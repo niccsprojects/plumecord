@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod release;
 pub mod sunbird;
 
@@ -126,6 +127,10 @@ pub enum XtaskError {
     BadKey(String),
     #[error("minisign: {0}")]
     Minisign(#[from] minisign::PError),
+    #[error("the audit cannot scan {0}: it is missing")]
+    AuditDirMissing(String),
+    #[error("the sunbird tree contains {0} forbidden markers")]
+    Audit(usize),
     #[error("manifest encoding: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -135,7 +140,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Sunbird(SunbirdCmd::Check) => return sunbird::check(),
         Command::Sunbird(SunbirdCmd::Apply) => return sunbird::apply(),
         Command::Sunbird(SunbirdCmd::Export) => return sunbird::export(),
-        Command::Sunbird(SunbirdCmd::Audit) => "sunbird audit",
+        Command::Sunbird(SunbirdCmd::Audit) => return audit::run(),
         Command::Keygen(args) => return release::keygen_command(args),
         Command::Manifest(args) => return release::manifest_command(args),
         Command::Sign(args) => return release::sign_command(args),

@@ -159,14 +159,14 @@ pub fn export() -> Result<(), XtaskError> {
     .map(drop)
 }
 
-pub fn check() -> Result<(), XtaskError> {
+pub(crate) fn with_patched<T>(
+    label: &str,
+    run: impl FnOnce(&Path) -> Result<T, XtaskError>,
+) -> Result<T, XtaskError> {
     let (submodule, patch_dir, pin) = paths()?;
-    let head = git(&root(), &["rev-parse", "HEAD:vendor/sunbird"])?;
-    if head != pin {
-        return Err(XtaskError::PinMismatch { head, pin });
-    }
     let patches = list_patches(&patch_dir)?;
-    let path = std::env::temp_dir().join(format!("plumecord-sunbird-check-{}", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("plumecord-sunbird-{label}-{}", std::process::id()));
     let guard = Worktree {
         submodule: submodule.clone(),
         path: path.clone(),
@@ -181,7 +181,16 @@ pub fn check() -> Result<(), XtaskError> {
             &pin,
         ],
     )?;
-    let result = am(&path, &patches, true);
+    let result = am(&path, &patches, true).and_then(|()| run(&path));
     drop(guard);
     result
+}
+
+pub fn check() -> Result<(), XtaskError> {
+    let pin = read_pin(&root().join("vendor/sunbird.pin"))?;
+    let head = git(&root(), &["rev-parse", "HEAD:vendor/sunbird"])?;
+    if head != pin {
+        return Err(XtaskError::PinMismatch { head, pin });
+    }
+    with_patched("check", |_| Ok(()))
 }
