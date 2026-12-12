@@ -3,10 +3,21 @@ use std::path::Path;
 
 use plumecord_discovery::{DiscordChannel, find_installs};
 
-fn phoenix(root: &Path, channel_dir: &str, exe: &str, version: &str) {
+fn build(root: &Path, channel_dir: &str, exe: &str, version: &str) {
     let dir = root.join(channel_dir).join(format!("phoenix-{version}"));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join(exe), b"").unwrap();
+}
+
+fn settings(root: &Path, channel_dir: &str, text: &str) {
+    let dir = root.join(channel_dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("launcher_settings.toml"), text).unwrap();
+}
+
+fn phoenix(root: &Path, channel_dir: &str, exe: &str, version: &str) {
+    build(root, channel_dir, exe, version);
+    settings(root, channel_dir, "distribution = \"phoenix\"\n");
 }
 
 fn pointer(root: &Path, channel_dir: &str, version: &str) {
@@ -39,7 +50,36 @@ fn ignores_electron_app_dirs() {
     let app = tmp.path().join("DiscordCanary").join("app-1.0.1424");
     fs::create_dir_all(&app).unwrap();
     fs::write(app.join("DiscordCanary.exe"), b"").unwrap();
+    settings(tmp.path(), "DiscordCanary", "distribution = \"phoenix\"\n");
     assert_eq!(find_installs(tmp.path()).len(), 0);
+}
+
+#[test]
+fn ignores_leftover_phoenix_when_on_electron() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Discord").join("app-1.0.9273");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("Discord.exe"), b"").unwrap();
+    build(tmp.path(), "Discord", "Discord.exe", "2.0.101321");
+    pointer(tmp.path(), "Discord", "2.0.101321");
+    assert_eq!(find_installs(tmp.path()).len(), 0);
+}
+
+#[test]
+fn ignores_non_phoenix_distribution() {
+    let tmp = tempfile::tempdir().unwrap();
+    build(tmp.path(), "Discord", "Discord.exe", "2.0.1");
+    for text in [
+        "distribution = \"electron\"\n",
+        "distribution = phoenix\n",
+        "other = \"phoenix\"\n",
+        "",
+    ] {
+        settings(tmp.path(), "Discord", text);
+        assert_eq!(find_installs(tmp.path()).len(), 0, "{text:?}");
+    }
+    settings(tmp.path(), "Discord", "  distribution=  \"phoenix\"  \r\n");
+    assert_eq!(find_installs(tmp.path()).len(), 1);
 }
 
 #[test]

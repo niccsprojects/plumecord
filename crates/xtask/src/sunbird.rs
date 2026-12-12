@@ -10,7 +10,7 @@ const IDENTITY: [&str; 4] = [
 ];
 const BRANCH: &str = "plumecord";
 
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
@@ -105,12 +105,18 @@ struct Worktree {
     path: PathBuf,
 }
 
-impl Drop for Worktree {
-    fn drop(&mut self) {
+impl Worktree {
+    fn remove(&self) {
         let path = self.path.display().to_string();
         let _ = git(&self.submodule, &["worktree", "remove", "--force", &path]);
         let _ = std::fs::remove_dir_all(&self.path);
         let _ = git(&self.submodule, &["worktree", "prune"]);
+    }
+}
+
+impl Drop for Worktree {
+    fn drop(&mut self) {
+        self.remove();
     }
 }
 
@@ -163,25 +169,33 @@ pub(crate) fn with_patched<T>(
     label: &str,
     run: impl FnOnce(&Path) -> Result<T, XtaskError>,
 ) -> Result<T, XtaskError> {
-    let (submodule, patch_dir, pin) = paths()?;
-    let patches = list_patches(&patch_dir)?;
     let path =
         std::env::temp_dir().join(format!("plumecord-sunbird-{label}-{}", std::process::id()));
+    with_patched_at(path, run)
+}
+
+pub(crate) fn with_patched_at<T>(
+    path: PathBuf,
+    run: impl FnOnce(&Path) -> Result<T, XtaskError>,
+) -> Result<T, XtaskError> {
+    let (submodule, patch_dir, pin) = paths()?;
+    let patches = list_patches(&patch_dir)?;
     let guard = Worktree {
         submodule: submodule.clone(),
-        path: path.clone(),
+        path,
     };
+    guard.remove();
     git(
         &submodule,
         &[
             "worktree",
             "add",
             "--detach",
-            &path.display().to_string(),
+            &guard.path.display().to_string(),
             &pin,
         ],
     )?;
-    let result = am(&path, &patches, true).and_then(|()| run(&path));
+    let result = am(&guard.path, &patches, true).and_then(|()| run(&guard.path));
     drop(guard);
     result
 }

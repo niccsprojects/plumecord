@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod dist;
+pub mod patched;
 pub mod release;
 pub mod sunbird;
 
@@ -44,6 +46,8 @@ pub enum SunbirdCmd {
     Export,
     #[command(about = "Audit the vendored tree for removed code paths")]
     Audit,
+    #[command(about = "Run the patched tree's tests and dependency checks")]
+    Test,
 }
 
 #[derive(Debug, Args)]
@@ -88,12 +92,28 @@ fn parse_channel(value: &str) -> Result<Channel, String> {
 }
 
 #[derive(Debug, Args)]
-pub struct DistArgs {}
+pub struct DistArgs {
+    #[arg(long, value_parser = parse_channel)]
+    pub channel: Channel,
+    #[arg(long)]
+    pub version: Version,
+    #[arg(long)]
+    pub serial: u64,
+    #[arg(long)]
+    pub downgrade_from: Vec<Version>,
+    #[arg(long, help = "Public key file to add to the trusted set")]
+    pub add_key: Vec<PathBuf>,
+    #[arg(long, help = "Public key file to revoke from the trusted set")]
+    pub revoke_key: Vec<PathBuf>,
+    #[arg(
+        long,
+        help = "Output directory, defaults to dist in the repository root"
+    )]
+    pub out: Option<PathBuf>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum XtaskError {
-    #[error("{0} is not implemented yet")]
-    NotImplemented(&'static str),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -131,20 +151,28 @@ pub enum XtaskError {
     AuditDirMissing(String),
     #[error("the sunbird tree contains {0} forbidden markers")]
     Audit(usize),
+    #[error(
+        "no release keys are pinned in crates/plumecord-update/src/pinned.rs, make them with `cargo xtask keygen` first"
+    )]
+    Unpinned,
+    #[error("{0}")]
+    Modules(String),
+    #[error("{0}")]
+    Build(String),
     #[error("manifest encoding: {0}")]
     Json(#[from] serde_json::Error),
 }
 
 pub fn run(command: &Command) -> Result<(), XtaskError> {
-    let name = match command {
-        Command::Sunbird(SunbirdCmd::Check) => return sunbird::check(),
-        Command::Sunbird(SunbirdCmd::Apply) => return sunbird::apply(),
-        Command::Sunbird(SunbirdCmd::Export) => return sunbird::export(),
-        Command::Sunbird(SunbirdCmd::Audit) => return audit::run(),
-        Command::Keygen(args) => return release::keygen_command(args),
-        Command::Manifest(args) => return release::manifest_command(args),
-        Command::Sign(args) => return release::sign_command(args),
-        Command::Dist(_) => "dist",
-    };
-    Err(XtaskError::NotImplemented(name))
+    match command {
+        Command::Sunbird(SunbirdCmd::Check) => sunbird::check(),
+        Command::Sunbird(SunbirdCmd::Apply) => sunbird::apply(),
+        Command::Sunbird(SunbirdCmd::Export) => sunbird::export(),
+        Command::Sunbird(SunbirdCmd::Audit) => audit::run(),
+        Command::Sunbird(SunbirdCmd::Test) => patched::test(),
+        Command::Keygen(args) => release::keygen_command(args),
+        Command::Manifest(args) => release::manifest_command(args),
+        Command::Sign(args) => release::sign_command(args),
+        Command::Dist(args) => dist::dist(args, &plumecord_update::TrustStore::pinned()),
+    }
 }

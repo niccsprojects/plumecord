@@ -40,6 +40,9 @@ fn find_channel(
     exe_name: &str,
 ) -> Option<PhoenixInstall> {
     let root = local_app_data.join(root);
+    if !is_phoenix_distribution(&root) {
+        return None;
+    }
     let mut builds: Vec<PhoenixInstall> = std::fs::read_dir(&root)
         .ok()?
         .flatten()
@@ -69,14 +72,22 @@ fn find_channel(
     Some(builds.swap_remove(index))
 }
 
-fn pointer_version(root: &Path) -> Option<Version> {
-    let text = std::fs::read_to_string(root.join("install-state").join("phoenix.toml")).ok()?;
+fn string_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;
-        if key.trim() != "next" {
+        if key.trim() != wanted {
             return None;
         }
-        let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
-        Version::parse(value).ok()
+        value.trim().strip_prefix('"')?.strip_suffix('"')
     })
+}
+
+fn is_phoenix_distribution(root: &Path) -> bool {
+    std::fs::read_to_string(root.join("launcher_settings.toml"))
+        .is_ok_and(|text| string_value(&text, "distribution") == Some("phoenix"))
+}
+
+fn pointer_version(root: &Path) -> Option<Version> {
+    let text = std::fs::read_to_string(root.join("install-state").join("phoenix.toml")).ok()?;
+    Version::parse(string_value(&text, "next")?).ok()
 }

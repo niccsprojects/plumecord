@@ -142,6 +142,21 @@ fn safe_segment(segment: &str) -> bool {
     !segment.is_empty() && !segment.ends_with(['.', ' ']) && !device
 }
 
+#[must_use]
+pub fn asset_name(path: &SafePath) -> String {
+    path.as_str().bytes().fold(
+        String::with_capacity(path.as_str().len()),
+        |mut name, byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-') {
+                name.push(char::from(byte));
+            } else {
+                let _ = write!(name, "_{byte:02X}");
+            }
+            name
+        },
+    )
+}
+
 impl FromStr for SafePath {
     type Err = UpdateError;
 

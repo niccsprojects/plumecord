@@ -20,6 +20,8 @@ pub const MARKERS: &[&str] = &[
     "sunbird.tools",
     "crc32fast",
     "listed_crc",
+    "switch_entrypoint",
+    "phoenix-switch",
 ];
 
 const CRATES: [&str; 7] = [

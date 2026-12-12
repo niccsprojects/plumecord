@@ -188,6 +188,11 @@ fn empty_store_trusts_nothing() {
 }
 
 #[test]
+fn pinned_store_holds_two_distinct_keys() {
+    assert_eq!(TrustStore::pinned().keys().len(), 2);
+}
+
+#[test]
 fn trust_store_serde_round_trip() {
     let (primary, backup) = (Signer::new(), Signer::new());
     let trust = store(&[&primary, &backup, &primary]);
