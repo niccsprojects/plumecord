@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
+pub mod release;
 pub mod sunbird;
 
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
+use plumecord_update::Channel;
+use semver::Version;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,13 +46,45 @@ pub enum SunbirdCmd {
 }
 
 #[derive(Debug, Args)]
-pub struct KeygenArgs {}
+pub struct KeygenArgs {
+    #[arg(long, help = "Directory outside the repository for the key files")]
+    pub out: PathBuf,
+}
 
 #[derive(Debug, Args)]
-pub struct ManifestArgs {}
+pub struct ManifestArgs {
+    #[arg(long)]
+    pub dist: PathBuf,
+    #[arg(long, value_parser = parse_channel)]
+    pub channel: Channel,
+    #[arg(long)]
+    pub version: Version,
+    #[arg(long)]
+    pub serial: u64,
+    #[arg(long)]
+    pub downgrade_from: Vec<Version>,
+    #[arg(long, help = "Public key file to add to the trusted set")]
+    pub add_key: Vec<PathBuf>,
+    #[arg(long, help = "Public key file to revoke from the trusted set")]
+    pub revoke_key: Vec<PathBuf>,
+}
 
 #[derive(Debug, Args)]
-pub struct SignArgs {}
+pub struct SignArgs {
+    #[arg(long)]
+    pub manifest: PathBuf,
+    #[arg(long, help = "Path to the password protected secret key file")]
+    pub key: PathBuf,
+}
+
+fn parse_channel(value: &str) -> Result<Channel, String> {
+    match value {
+        "alpha" => Ok(Channel::Alpha),
+        "beta" => Ok(Channel::Beta),
+        "stable" => Ok(Channel::Stable),
+        _ => Err("expected alpha, beta or stable".to_owned()),
+    }
+}
 
 #[derive(Debug, Args)]
 pub struct DistArgs {}
@@ -71,6 +108,26 @@ pub enum XtaskError {
     AmInProgress(String),
     #[error("git {args} failed\n{output}")]
     Git { args: String, output: String },
+    #[error("refusing to use {0}: it is inside the repository, keep secret keys outside it")]
+    InsideRepo(String),
+    #[error("refusing to overwrite {0}")]
+    WouldOverwrite(String),
+    #[error("key passwords must not be empty")]
+    EmptyPassword,
+    #[error("the passwords do not match")]
+    PasswordMismatch,
+    #[error("dist contains a path the update format refuses: {0}")]
+    UnsafePath(String),
+    #[error("dist contains paths that differ only by case: {0}")]
+    DuplicatePath(String),
+    #[error("signature check against the pinned keys failed: {0}")]
+    NotPinned(String),
+    #[error("unusable public key {0}")]
+    BadKey(String),
+    #[error("minisign: {0}")]
+    Minisign(#[from] minisign::PError),
+    #[error("manifest encoding: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 pub fn run(command: &Command) -> Result<(), XtaskError> {
@@ -79,9 +136,9 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Sunbird(SunbirdCmd::Apply) => return sunbird::apply(),
         Command::Sunbird(SunbirdCmd::Export) => return sunbird::export(),
         Command::Sunbird(SunbirdCmd::Audit) => "sunbird audit",
-        Command::Keygen(_) => "keygen",
-        Command::Manifest(_) => "manifest",
-        Command::Sign(_) => "sign",
+        Command::Keygen(args) => return release::keygen_command(args),
+        Command::Manifest(args) => return release::manifest_command(args),
+        Command::Sign(args) => return release::sign_command(args),
         Command::Dist(_) => "dist",
     };
     Err(XtaskError::NotImplemented(name))

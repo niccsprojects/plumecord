@@ -1,0 +1,82 @@
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+
+use semver::Version;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiscordChannel {
+    Stable,
+    Ptb,
+    Canary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoenixInstall {
+    pub channel: DiscordChannel,
+    pub version: Version,
+    pub dir: PathBuf,
+    pub exe: PathBuf,
+}
+
+const CHANNELS: [(DiscordChannel, &str, &str); 3] = [
+    (DiscordChannel::Stable, "Discord", "Discord.exe"),
+    (DiscordChannel::Ptb, "DiscordPTB", "DiscordPTB.exe"),
+    (DiscordChannel::Canary, "DiscordCanary", "DiscordCanary.exe"),
+];
+
+#[must_use]
+pub fn find_installs(local_app_data: &Path) -> Vec<PhoenixInstall> {
+    CHANNELS
+        .iter()
+        .filter_map(|&(channel, root, exe)| find_channel(local_app_data, channel, root, exe))
+        .collect()
+}
+
+fn find_channel(
+    local_app_data: &Path,
+    channel: DiscordChannel,
+    root: &str,
+    exe_name: &str,
+) -> Option<PhoenixInstall> {
+    let root = local_app_data.join(root);
+    let mut builds: Vec<PhoenixInstall> = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = Version::parse(name.to_str()?.strip_prefix("phoenix-")?).ok()?;
+            let dir = entry.path();
+            let exe = dir.join(exe_name);
+            exe.is_file().then_some(PhoenixInstall {
+                channel,
+                version,
+                dir,
+                exe,
+            })
+        })
+        .collect();
+    let pointed = pointer_version(&root);
+    let index = pointed
+        .and_then(|v| builds.iter().position(|b| b.version == v))
+        .or_else(|| {
+            builds
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.version.cmp(&b.1.version))
+                .map(|(i, _)| i)
+        })?;
+    Some(builds.swap_remove(index))
+}
+
+fn pointer_version(root: &Path) -> Option<Version> {
+    let text = std::fs::read_to_string(root.join("install-state").join("phoenix.toml")).ok()?;
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if key.trim() != "next" {
+            return None;
+        }
+        let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+        Version::parse(value).ok()
+    })
+}

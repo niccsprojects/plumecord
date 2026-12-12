@@ -1,0 +1,164 @@
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::malformed;
+use crate::manifest::SafePath;
+use crate::stage::StageError;
+
+pub const RESERVED_PREFIX: &str = ".plumecord-";
+pub const OLD_DIR: &str = ".plumecord-old";
+const DISCARD_DIR: &str = ".plumecord-discard";
+const JOURNAL: &str = ".plumecord-pending";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    Clean,
+    Finished,
+    RolledBack,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Journal {
+    pub serial: u64,
+    pub replaced: Vec<SafePath>,
+    pub added: Vec<SafePath>,
+}
+
+impl Journal {
+    pub fn write(&self, install_dir: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        write_atomic(&install_dir.join(JOURNAL), &bytes)
+    }
+
+    fn read(install_dir: &Path) -> Result<Option<Self>, StageError> {
+        match fs::read(install_dir.join(JOURNAL)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(malformed)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn undo(&self, install_dir: &Path) -> io::Result<()> {
+        let old = install_dir.join(OLD_DIR);
+        let discard = install_dir.join(DISCARD_DIR);
+        for path in &self.replaced {
+            let backup = resolve(&old, path);
+            if present(&backup) {
+                let target = resolve(install_dir, path);
+                displace(&target, &resolve(&discard, path))?;
+                fs::rename(&backup, &target)?;
+            }
+        }
+        for path in &self.added {
+            displace(&resolve(install_dir, path), &resolve(&discard, path))?;
+        }
+        clear(install_dir);
+        remove_journal(install_dir)
+    }
+}
+
+pub fn recover(install_dir: &Path, state_path: &Path) -> Result<Recovery, StageError> {
+    let Some(journal) = Journal::read(install_dir)? else {
+        clear(install_dir);
+        return Ok(Recovery::Clean);
+    };
+    if persisted_serial(state_path)?.is_some_and(|serial| serial >= journal.serial) {
+        clear(install_dir);
+        remove_journal(install_dir)?;
+        Ok(Recovery::Finished)
+    } else {
+        journal.undo(install_dir)?;
+        Ok(Recovery::RolledBack)
+    }
+}
+
+pub fn leftover(install_dir: &Path) -> Option<PathBuf> {
+    [OLD_DIR, DISCARD_DIR]
+        .into_iter()
+        .map(|dir| install_dir.join(dir))
+        .find(|dir| present(dir))
+}
+
+pub fn finish(install_dir: &Path) {
+    clear(install_dir);
+    let _ = remove_journal(install_dir);
+}
+
+pub fn persisted_serial(state_path: &Path) -> io::Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Serial {
+        serial: u64,
+    }
+    match fs::read(state_path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Serial>(&bytes)
+            .ok()
+            .map(|state| state.serial)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn is_reserved(path: &SafePath) -> bool {
+    path.as_str()
+        .get(..RESERVED_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(RESERVED_PREFIX))
+}
+
+pub fn resolve(base: &Path, path: &SafePath) -> PathBuf {
+    path.as_str()
+        .split('/')
+        .fold(base.to_path_buf(), |full, segment| full.join(segment))
+}
+
+pub fn present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+pub fn move_into(from: &Path, to: &Path) -> io::Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(from, to)
+}
+
+pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    let result = write_synced(&temp, bytes).and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn displace(target: &Path, aside: &Path) -> io::Result<()> {
+    if present(target) {
+        move_into(target, aside)?;
+    }
+    Ok(())
+}
+
+fn clear(install_dir: &Path) {
+    let _ = fs::remove_dir_all(install_dir.join(OLD_DIR));
+    let _ = fs::remove_dir_all(install_dir.join(DISCARD_DIR));
+}
+
+fn remove_journal(install_dir: &Path) -> io::Result<()> {
+    match fs::remove_file(install_dir.join(JOURNAL)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}

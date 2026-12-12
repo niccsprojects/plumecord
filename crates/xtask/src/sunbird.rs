@@ -14,7 +14,7 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn io_err(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> XtaskError {
+pub(crate) fn io_err(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> XtaskError {
     let context = context.into();
     move |source| XtaskError::Io { context, source }
 }
