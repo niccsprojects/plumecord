@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod compat;
+
 use semver::Version;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

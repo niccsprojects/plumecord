@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod commits;
 pub mod dist;
 pub mod patched;
 pub mod release;
@@ -34,6 +35,8 @@ pub enum Command {
     Sign(SignArgs),
     #[command(about = "Assemble release artifacts")]
     Dist(DistArgs),
+    #[command(about = "Check commit messages against the convention")]
+    Commits(CommitsArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -48,6 +51,12 @@ pub enum SunbirdCmd {
     Audit,
     #[command(about = "Run the patched tree's tests and dependency checks")]
     Test,
+}
+
+#[derive(Debug, Args)]
+pub struct CommitsArgs {
+    #[arg(long, help = "Git revision range, for example origin/main..HEAD")]
+    pub range: String,
 }
 
 #[derive(Debug, Args)]
@@ -151,6 +160,10 @@ pub enum XtaskError {
     AuditDirMissing(String),
     #[error("the sunbird tree contains {0} forbidden markers")]
     Audit(usize),
+    #[error("the patch series touches the module sdk: {0}")]
+    SdkPatched(String),
+    #[error("{0} commit messages break the convention")]
+    Commits(usize),
     #[error(
         "no release keys are pinned in crates/plumecord-update/src/pinned.rs, make them with `cargo xtask keygen` first"
     )]
@@ -174,5 +187,17 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Manifest(args) => release::manifest_command(args),
         Command::Sign(args) => release::sign_command(args),
         Command::Dist(args) => dist::dist(args, &plumecord_update::TrustStore::pinned()),
+        Command::Commits(args) => commits::run(&args.range),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_is_well_formed() {
+        Cli::command().debug_assert();
     }
 }

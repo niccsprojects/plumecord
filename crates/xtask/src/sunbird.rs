@@ -200,11 +200,73 @@ pub(crate) fn with_patched_at<T>(
     result
 }
 
+const SDK_PATHS: [&str; 3] = ["wit/", "crates/sdk/", "crates/sdk-macros/"];
+
+#[must_use]
+pub fn touches_sdk(patch: &str) -> Vec<String> {
+    let mut touched: Vec<String> = Vec::new();
+    for line in patch.lines() {
+        let Some(rest) = line.strip_prefix("diff --git ") else {
+            continue;
+        };
+        let rest = rest.replace('"', "");
+        let Some(pair) = rest
+            .strip_prefix("a/")
+            .and_then(|rest| rest.split_once(" b/"))
+        else {
+            continue;
+        };
+        for file in <[&str; 2]>::from(pair) {
+            if SDK_PATHS.iter().any(|dir| file.starts_with(dir))
+                && !touched.iter().any(|seen| seen == file)
+            {
+                touched.push(file.to_owned());
+            }
+        }
+    }
+    touched
+}
+
 pub fn check() -> Result<(), XtaskError> {
     let pin = read_pin(&root().join("vendor/sunbird.pin"))?;
     let head = git(&root(), &["rev-parse", "HEAD:vendor/sunbird"])?;
     if head != pin {
         return Err(XtaskError::PinMismatch { head, pin });
     }
+    let mut touched = Vec::new();
+    for patch in list_patches(&root().join("patches/sunbird"))? {
+        let text = std::fs::read_to_string(&patch).map_err(io_err(patch.display().to_string()))?;
+        touched.extend(touches_sdk(&text));
+    }
+    if !touched.is_empty() {
+        return Err(XtaskError::SdkPatched(touched.join(", ")));
+    }
     with_patched("check", |_| Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn series_must_not_touch_wit_or_sdk() {
+        let wit = "diff --git a/wit/ui.wit b/wit/ui.wit\n--- a/wit/ui.wit\n+++ b/wit/ui.wit\n";
+        assert_eq!(touches_sdk(wit), ["wit/ui.wit"]);
+        let runtime = "diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs\n";
+        assert_eq!(touches_sdk(runtime), Vec::<String>::new());
+        let sdk = "diff --git a/crates/sdk/src/lib.rs b/crates/sdk/src/lib.rs\n\
+                   diff --git a/crates/sdk-macros/src/lib.rs b/crates/sdk-macros/src/lib.rs\n\
+                   diff --git a/crates/sdkish/x.rs b/crates/sdkish/x.rs\n";
+        assert_eq!(
+            touches_sdk(sdk),
+            ["crates/sdk/src/lib.rs", "crates/sdk-macros/src/lib.rs"]
+        );
+        let renamed = "diff --git a/crates/runtime/a.wit b/wit/a.wit\n";
+        assert_eq!(touches_sdk(renamed), ["wit/a.wit"]);
+        let quoted = "diff --git \"a/wit/\\303\\274.wit\" \"b/wit/\\303\\274.wit\"\n";
+        assert_eq!(touches_sdk(quoted), ["wit/\\303\\274.wit"]);
+        let half = "diff --git a/crates/runtime/x.rs \"b/crates/sdk/\\303\\274.rs\"\n";
+        assert_eq!(touches_sdk(half), ["crates/sdk/\\303\\274.rs"]);
+    }
 }

@@ -4,11 +4,12 @@ use crate::XtaskError;
 use crate::dist::{TARGET, run};
 use crate::sunbird::{io_err, root, with_patched_at};
 
-pub const PACKAGES: [&str; 4] = [
+pub const PACKAGES: [&str; 5] = [
     "phoenix-inject",
     "phoenix-loader",
     "phoenix-runtime",
     "phoenix-runtime-desktop",
+    "phoenix-sigs",
 ];
 const DENY: &str = "patches/sunbird/deny.toml";
 

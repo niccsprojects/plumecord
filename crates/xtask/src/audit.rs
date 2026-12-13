@@ -18,7 +18,6 @@ pub const MARKERS: &[&str] = &[
     "dl2.discordapp",
     "DiscordPhoenix",
     "sunbird.tools",
-    "crc32fast",
     "listed_crc",
     "switch_entrypoint",
     "phoenix-switch",
@@ -36,9 +35,15 @@ pub const MARKERS: &[&str] = &[
     "fetch_catalog",
     "install_listed",
     "fetch_verified",
+    "builtin_analytics",
+    "BUILTIN_ANALYTICS",
+    "claim_startup",
+    "check_crc",
+    "expected_crc",
+    "download_released",
 ];
 
-const CRATES: [&str; 7] = [
+const CRATES: [&str; 9] = [
     "inject",
     "loader",
     "runtime",
@@ -46,6 +51,8 @@ const CRATES: [&str; 7] = [
     "ui-desktop",
     "sigs",
     "hook",
+    "patcher",
+    "sigscan",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
