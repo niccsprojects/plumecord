@@ -1,0 +1,760 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:32:11 +0100
+Subject: [PATCH] fix(read-all): read what discord shows as unread
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |  18 ++-
+ crates/plugin-harness/src/cache.rs            |  11 +-
+ crates/plugin-harness/src/discord.rs          |  56 +++++--
+ .../plugin-harness/tests/plugins/read_all.rs  |  33 +++++
+ crates/runtime-desktop/src/discord.rs         |  84 ++++++++++-
+ crates/runtime-desktop/src/read_state.rs      |   3 +-
+ crates/runtime-mobile/src/discord.rs          |  12 +-
+ crates/runtime-mobile/src/patches/mentions.rs |   2 +-
+ crates/runtime/src/discord.rs                 |  96 ++++++++++--
+ plugins/read-all/src/lib.rs                   | 137 ++++++++++++++++--
+ 10 files changed, 404 insertions(+), 48 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 4bad71c7..e45d60d5 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -1163,7 +1163,7 @@ impl App {
+          Read::Badges { user } => format!("https://discord.com/api/v9/users/{user}/badges"),
+       };
+       let sent = serde_json::to_vec(answer).expect("the answer is JSON");
+-      let got = match discord::watch_response("GET", &url) {
++      let got = match discord::watch_response("GET", &url, &[]) {
+          Some(watched) => discord::run_response_hooks(watched, 200, sent).1,
+          None => sent,
+       };
+@@ -1486,6 +1486,12 @@ impl Server {
+       self
+    }
+ 
++   #[must_use]
++   pub fn opt_in(self) -> Self {
++      RECORDER.discord(|discord| discord.opt_in_server(self.0));
++      self
++   }
++
+    /// With `members` members, `online` of them online.
+    #[must_use]
+    pub fn population(self, members: u64, online: u64) -> Self {
+@@ -1576,6 +1582,12 @@ impl Channel {
+       self
+    }
+ 
++   #[must_use]
++   pub fn opted_in(self) -> Self {
++      RECORDER.discord(|discord| discord.opt_into(self.0));
++      self
++   }
++
+    /// Puts it on screen, where a press takes place.
+    #[must_use]
+    pub fn open(self) -> Self {
+@@ -1593,6 +1605,10 @@ impl Channel {
+       RECORDER.discord(|discord| discord.post(self.0, 0));
+    }
+ 
++   pub fn message_after_hydration(self) {
++      RECORDER.discord(|discord| discord.post_after_hydration(self.0));
++   }
++
+    /// Someone posts a message in it that mentions the account.
+    pub fn ping(self) {
+       RECORDER.discord(|discord| discord.post(self.0, 1));
+diff --git a/crates/plugin-harness/src/cache.rs b/crates/plugin-harness/src/cache.rs
+index c1aca12e..f3e5385f 100644
+--- a/crates/plugin-harness/src/cache.rs
++++ b/crates/plugin-harness/src/cache.rs
+@@ -166,10 +166,11 @@ pub struct Channel {
+ /// A channel's row of `read_states`, keyed by the channel.
+ #[derive(Serialize, Deserialize)]
+ pub struct ReadState {
+-   pub ack_message_id: Option<String>,
+-   pub mention_count:  u32,
+-   pub badge_count:    u32,
+-   pub flags:          u64,
++   pub ack_message_id:  Option<String>,
++   pub last_message_id: Option<String>,
++   pub mention_count:   u32,
++   pub badge_count:     u32,
++   pub flags:           u64,
+ }
+ 
+ /// When a mute ends, `None` for good.
+@@ -183,6 +184,7 @@ pub struct ChannelOverride {
+    pub channel_id:  String,
+    pub muted:       bool,
+    pub mute_config: Option<MuteConfig>,
++   pub flags:       u64,
+ }
+ 
+ /// A server's row of `user_guild_settings`.
+@@ -191,6 +193,7 @@ pub struct GuildSettings {
+    pub guild_id:          String,
+    pub muted:             bool,
+    pub mute_config:       Option<MuteConfig>,
++   pub flags:             u64,
+    pub channel_overrides: Vec<ChannelOverride>,
+ }
+ 
+diff --git a/crates/plugin-harness/src/discord.rs b/crates/plugin-harness/src/discord.rs
+index 7e7e58f3..e62f47bc 100644
+--- a/crates/plugin-harness/src/discord.rs
++++ b/crates/plugin-harness/src/discord.rs
+@@ -30,11 +30,14 @@ struct Channel {
+    mentions: u32,
+    /// The newest message's id.
+    last:     Option<u64>,
++   opted_in: bool,
++   listed:   Option<u64>,
+ }
+ 
+ struct Server {
+    name:     String,
+    muted:    bool,
++   opt_in:   bool,
+    channels: Vec<u64>,
+    members:  Vec<(u64, Member)>,
+    /// How many members it has, and how many of them are online.
+@@ -252,6 +255,7 @@ impl Discord {
+       self.servers.push((id, Server {
+          name:     format!("server {}", self.servers.len() + 1),
+          muted:    false,
++         opt_in:   false,
+          channels: Vec::new(),
+          members:  Vec::new(),
+          counts:   (0, 0),
+@@ -355,7 +359,7 @@ impl Discord {
+             kind:            u8::from(server.is_none()),
+             flags:           0,
+             position:        0,
+-            last_message_id: channel.last.map(|last| last.to_string()),
++            last_message_id: channel.listed.or(channel.last).map(|last| last.to_string()),
+          })?);
+          if let Some(last) = channel.last {
+             let acked = if channel.unread { last - 1 } else { last };
+@@ -363,10 +367,11 @@ impl Discord {
+                Table::ReadStates,
+                cache::key(*id),
+                &cache::ReadState {
+-                  ack_message_id: Some(acked.to_string()),
+-                  mention_count:  channel.mentions,
+-                  badge_count:    0,
+-                  flags:          0,
++                  ack_message_id:  Some(acked.to_string()),
++                  last_message_id: Some(last.to_string()),
++                  mention_count:   channel.mentions,
++                  badge_count:     0,
++                  flags:           0,
+                },
+             )?);
+          }
+@@ -382,16 +387,18 @@ impl Discord {
+          let overrides = server
+             .channels
+             .iter()
+-            .filter(|id| self.channel(**id).is_some_and(|known| known.muted))
+-            .map(|channel| {
++            .filter_map(|id| Some((id, self.channel(*id)?)))
++            .filter(|(_, known)| known.muted || known.opted_in)
++            .map(|(channel, known)| {
+                cache::ChannelOverride {
+                   channel_id:  channel.to_string(),
+-                  muted:       true,
++                  muted:       known.muted,
+                   mute_config: None,
++                  flags:       if known.opted_in { OPT_IN_ENABLED } else { 0 },
+                }
+             })
+             .collect::<Vec<_>>();
+-         if server.muted || !overrides.is_empty() {
++         if server.muted || server.opt_in || !overrides.is_empty() {
+             rows.push(Row::new(
+                Table::GuildSettings,
+                cache::key(*id),
+@@ -399,6 +406,7 @@ impl Discord {
+                   guild_id:          id.to_string(),
+                   muted:             server.muted,
+                   mute_config:       None,
++                  flags:             if server.opt_in { OPT_IN_CHANNELS_ON } else { 0 },
+                   channel_overrides: overrides,
+                },
+             )?);
+@@ -493,6 +501,26 @@ impl Discord {
+       }
+    }
+ 
++   pub fn opt_in_server(&mut self, id: u64) {
++      if let Some(server) = self.server(id) {
++         server.opt_in = true;
++      }
++   }
++
++   pub fn opt_into(&mut self, id: u64) {
++      if let Some(channel) = self.channel_mut(id) {
++         channel.opted_in = true;
++      }
++   }
++
++   pub fn post_after_hydration(&mut self, id: u64) {
++      let listed = self.last_said.max(FIRST_SAID - 1);
++      self.post(id, 0);
++      if let Some(channel) = self.channel_mut(id) {
++         channel.listed.get_or_insert(listed);
++      }
++   }
++
+    /// A new message in channel `id` that mentions the account `mentions`
+    /// times.
+    pub fn post(&mut self, id: u64, mentions: u32) {
+@@ -521,9 +549,10 @@ impl Discord {
+       self.servers.iter().any(|(known, server)| {
+          *known == id
+             && !server.muted
+-            && self
+-               .of(server)
+-               .any(|channel| channel.unread && !channel.muted)
++            && self.of(server).any(|channel| {
++               let shown = channel.opted_in || !server.opt_in;
++               channel.unread && !channel.muted && shown
++            })
+       })
+    }
+ 
+@@ -559,6 +588,9 @@ impl Discord {
+ /// millisecond, since the arm64 clients draw decorations only on ids past 32 bits.
+ const FIRST_SAID: u64 = 347_155_200_000 << 22;
+ 
++const OPT_IN_CHANNELS_ON: u64 = 1 << 14;
++const OPT_IN_ENABLED: u64 = 1 << 12;
++
+ /// When everything this Discord holds was made.
+ const STAMP: &str = "2026-01-01T00:00:00.000000+00:00";
+ 
+diff --git a/crates/plugin-harness/tests/plugins/read_all.rs b/crates/plugin-harness/tests/plugins/read_all.rs
+index 489b1029..5d5d163e 100644
+--- a/crates/plugin-harness/tests/plugins/read_all.rs
++++ b/crates/plugin-harness/tests/plugins/read_all.rs
+@@ -26,3 +26,36 @@ scenario!(leaves_unread_dms_alone, |app| {
+       "No unread servers (1 unread DM left untouched)"
+    ]);
+ });
++
++scenario!(reads_news_only_its_read_state_holds, |app| {
++   let server = app.server();
++   server.channel().message_after_hydration();
++
++   app.button(MountSlot::ServerList).press();
++
++   assert!(!server.unread());
++   assert_eq!(app.toasts(), ["Marked 1 server as read"]);
++});
++
++scenario!(skips_channels_a_server_hides_until_opted_into, |app| {
++   let browsing = app.server().opt_in();
++   let hidden = browsing.channel();
++   hidden.message();
++   let picked = app.server().opt_in();
++   picked.channel().opted_in().ping();
++
++   app.button(MountSlot::ServerList).press();
++
++   assert!(hidden.unread() && !picked.unread());
++   assert_eq!(app.toasts(), ["Marked 1 server as read"]);
++});
++
++scenario!(leaves_opted_in_channels_quiet_for_a_week_alone, |app| {
++   let browsing = app.server().opt_in();
++   let quiet = browsing.channel().opted_in();
++   quiet.message();
++
++   app.button(MountSlot::ServerList).press();
++
++   assert_eq!(app.toasts(), ["No unread servers"]);
++});
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index 0b46f25d..5b3c88fd 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -817,7 +817,7 @@ unsafe fn finish(
+                &sent.url,
+                &sent.headers,
+                sent.body,
+-               watch_response(&sent.method, &sent.url),
++               watch_response(&sent.method, &sent.url, &sent.headers),
+             );
+          }
+       }))
+@@ -1722,6 +1722,38 @@ fn front_session_in(
+    Ok(request)
+ }
+ 
++pub fn sent_by_front() -> Result<impl Fn(&str) -> bool + Send + 'static, DiscordError> {
++   let files = phoenix_runtime::state().map(phoenix_runtime::State::files_dir);
++   sent_by_front_in(files.as_deref())
++}
++
++fn sent_by_front_in(
++   files: Option<&Path>,
++) -> Result<impl Fn(&str) -> bool + Send + use<>, DiscordError> {
++   let front = files
++      .and_then(phoenix_runtime::store::front_account)
++      .filter(|_| clients::kept());
++   match &front {
++      Some(front) if !clients::credentials_of(front).is_empty() => {},
++      None if files.is_some_and(|files| !phoenix_runtime::store::several_accounts(files)) => {},
++      _ => return Err(DiscordError::NoFrontAccount),
++   }
++   Ok(sent_by(front, clients::credentials_of))
++}
++
++fn sent_by(
++   front: Option<String>,
++   held: fn(&str) -> Vec<Vec<u8>>,
++) -> impl Fn(&str) -> bool + Send + use<> {
++   move |credential: &str| {
++      front.as_deref().is_none_or(|front| {
++         held(front)
++            .iter()
++            .any(|own| own.as_slice() == credential.as_bytes())
++      })
++   }
++}
++
+ /// Sends `method path` as the account in front, through Discord's API transport.
+ pub fn send(
+    method: &str,
+@@ -1877,6 +1909,56 @@ mod tests {
+       std::fs::remove_dir_all(&files).unwrap();
+    }
+ 
++   #[test]
++   fn only_the_account_in_front_answers_a_wait() {
++      let files = std::env::temp_dir().join(format!("phoenix-sent-by-{}", std::process::id()));
++      let _ = std::fs::remove_dir_all(&files);
++      let cache = |id: &str| {
++         let dir = files.join("store").join(id);
++         std::fs::create_dir_all(&dir).unwrap();
++         std::fs::File::create(dir.join("cache.sqlite")).unwrap();
++      };
++      let refused = |files: Option<&Path>| {
++         matches!(sent_by_front_in(files), Err(DiscordError::NoFrontAccount))
++      };
++      assert!(refused(None));
++      cache("1");
++      let sole = sent_by_front_in(Some(&files)).unwrap();
++      assert!(sole("a-1") && sole("b-1"));
++      cache("2");
++      assert!(refused(Some(&files)));
++      std::fs::write(
++         files.join("device_prefs.json"),
++         r#"{"desktop.main_account":"1"}"#,
++      )
++      .unwrap();
++      assert!(refused(Some(&files)));
++      std::fs::remove_dir_all(&files).unwrap();
++   }
++
++   #[test]
++   fn a_wait_reads_the_credential_when_a_request_goes_out() {
++      static HELD: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
++      let held = |user: &str| {
++         if user == "1" {
++            HELD.lock().unwrap().clone()
++         } else {
++            Vec::new()
++         }
++      };
++      let front = sent_by(Some("1".to_owned()), held);
++      let other = sent_by(Some("2".to_owned()), held);
++      assert!(!front("a-1"));
++      *HELD.lock().unwrap() = vec![b"a-1".to_vec()];
++      assert!(front("a-1") && !front("b-1") && !other("a-1"));
++      *HELD.lock().unwrap() = vec![b"a-2".to_vec()];
++      assert!(!front("a-1") && front("a-2"));
++      assert_eq!(
++         std::mem::size_of_val(&front),
++         std::mem::size_of::<(Option<String>, fn(&str) -> Vec<Vec<u8>>)>()
++      );
++   }
++
+    #[test]
+    fn rejects_relative_path_without_leading_slash() {
+       let err = send("GET", "users/@me", Vec::new(), Vec::new());
+diff --git a/crates/runtime-desktop/src/read_state.rs b/crates/runtime-desktop/src/read_state.rs
+index 19b06f64..f7215d69 100644
+--- a/crates/runtime-desktop/src/read_state.rs
++++ b/crates/runtime-desktop/src/read_state.rs
+@@ -85,7 +85,8 @@ pub fn mark_read(guilds: &[u64]) -> Result<(), DiscordError> {
+       what: "the server menu's Mark As Read",
+    })?;
+    let guilds = guilds.to_vec();
+-   let acked = phoenix_runtime::discord::await_response("POST", ACK);
++   let acked =
++      phoenix_runtime::discord::await_response("POST", ACK, crate::discord::sent_by_front()?);
+    let (done, ran) = mpsc::channel();
+    let task = Box::new(move |app: *mut c_void| {
+       let held = *WORKSPACE
+diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
+index ca3968d4..973cb74c 100644
+--- a/crates/runtime-mobile/src/discord.rs
++++ b/crates/runtime-mobile/src/discord.rs
+@@ -199,8 +199,8 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+       return Action::Pass;
+    };
+    let (method, url) = (method.to_owned(), url.to_owned());
+-   observe_call(&call, keys, &method, &url);
+    let headers = headers(&call.args, keys.headers);
++   observe_call(&call, keys, &method, &url, &headers);
+    match observe_request(&method, &url, &headers, &call.body).now_or_pass() {
+       RequestAction::Pass => Action::Pass,
+       RequestAction::Drop => Action::Drop,
+@@ -231,10 +231,16 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+ /// Notes what Android-only features want from one of Phoenix's own requests:
+ /// its response for `onResponse` hooks, a profile it fetches, and the
+ /// authorization a plugin waits for.
+-fn observe_call(call: &HostCall, keys: Numbers, method: &str, url: &str) {
++fn observe_call(
++   call: &HostCall,
++   keys: Numbers,
++   method: &str,
++   url: &str,
++   headers: &[(String, String)],
++) {
+    let id = call.args.field(keys.id).and_then(Value::as_i32);
+    if let Some(id) = id
+-      && let Some(in_flight) = watch_response(method, url)
++      && let Some(in_flight) = watch_response(method, url, headers)
+    {
+       track_response(key(id), in_flight);
+    }
+diff --git a/crates/runtime-mobile/src/patches/mentions.rs b/crates/runtime-mobile/src/patches/mentions.rs
+index 176f544d..1b1ca396 100644
+--- a/crates/runtime-mobile/src/patches/mentions.rs
++++ b/crates/runtime-mobile/src/patches/mentions.rs
+@@ -307,7 +307,7 @@ pub fn open(press: &Press, frame: &[u8]) {
+    match discord::send("GET", &path, Vec::new(), Vec::new()) {
+       Ok(response) if response.status == 200 => {
+          let url = format!("https://discord.com/api/v9{path}");
+-         if let Some(in_flight) = discord::watch_response("GET", &url) {
++         if let Some(in_flight) = discord::watch_response("GET", &url, &[]) {
+             let _ = discord::run_response_hooks(in_flight, response.status, response.body);
+          }
+       },
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index 4e84ea72..debf5585 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -469,20 +469,30 @@ pub struct InFlight {
+ static AWAITED: Mutex<Vec<Awaited>> = Mutex::new(Vec::new());
+ 
+ struct Awaited {
+-   method: &'static str,
+-   path:   &'static str,
+-   status: mpsc::Sender<i32>,
++   method:  &'static str,
++   path:    &'static str,
++   sent_by: Box<dyn Fn(&str) -> bool + Send>,
++   status:  mpsc::Sender<i32>,
++   at:      Instant,
+ }
+ 
+-/// The status of the next of Discord's own `method path` requests, which
+-/// tells a caller that Discord's code it ran did send it.
+-pub fn await_response(method: &'static str, path: &'static str) -> mpsc::Receiver<i32> {
++/// The status of the next of Discord's own `method path` requests whose
++/// credential `sent_by` accepts, which tells a caller that Discord's code it
++/// ran did send it.
++pub fn await_response(
++   method: &'static str,
++   path: &'static str,
++   sent_by: impl Fn(&str) -> bool + Send + 'static,
++) -> mpsc::Receiver<i32> {
+    let (status, receiver) = mpsc::channel();
+    let mut awaited = AWAITED.lock().unwrap_or_else(PoisonError::into_inner);
++   awaited.retain(|awaited| awaited.at.elapsed() < TIMEOUT);
+    awaited.push(Awaited {
+       method,
+       path,
++      sent_by: Box::new(sent_by),
+       status,
++      at: Instant::now(),
+    });
+    receiver
+ }
+@@ -569,16 +579,23 @@ pub fn observe_request(
+    })
+ }
+ 
+-/// The `onResponse` hooks waiting for the response to `method url`, if any.
++/// The `onResponse` hooks waiting for the response to `method url`, sent
++/// with `headers`, if any.
+ #[must_use]
+-pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
++pub fn watch_response(method: &str, url: &str, headers: &[(String, String)]) -> Option<InFlight> {
+    let path = api_path(url)?;
+    let hooks = matching_response_hooks(method, path);
+    let bare = path.split('?').next().unwrap_or(path);
++   let credential = authorization(headers);
+    let mut waiting = AWAITED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (answered, left) = mem::take(&mut *waiting)
+       .into_iter()
+-      .partition::<Vec<_>, _>(|awaited| awaited.method == method && awaited.path == bare);
++      .filter(|awaited| awaited.at.elapsed() < TIMEOUT)
++      .partition::<Vec<_>, _>(|awaited| {
++         awaited.method == method
++            && awaited.path == bare
++            && credential.is_some_and(|credential| (awaited.sent_by)(credential))
++      });
+    *waiting = left;
+    drop(waiting);
+    let awaited = answered
+@@ -907,6 +924,67 @@ mod tests {
+       ]
+    }
+ 
++   #[test]
++   fn a_wait_is_answered_only_by_a_request_its_account_sent() {
++      let url = format!("{BASE}/read-states/ack-bulk");
++      let acked = await_response("POST", "/read-states/ack-bulk", |credential| {
++         credential == "front"
++      });
++      let answering = |headers: &[(String, String)]| {
++         watch_response("POST", &url, headers).map(|mut in_flight| {
++            in_flight.hooks.clear();
++            in_flight
++         })
++      };
++      let answers = |headers: &[(String, String)]| {
++         answering(headers).map_or(0, |in_flight| in_flight.awaited.len())
++      };
++      assert_eq!(answers(&headers("background")), 0);
++      assert_eq!(answers(&[]), 0);
++      let in_flight = answering(&headers("front")).unwrap();
++      assert_eq!(in_flight.awaited.len(), 1);
++      let _ = run_response_hooks(in_flight, 204, Vec::new());
++      assert_eq!(acked.try_recv(), Ok(204));
++      assert_eq!(answers(&headers("front")), 0);
++   }
++
++   #[test]
++   fn a_wait_nobody_answers_is_dropped() {
++      let waiting = |path: &str| {
++         AWAITED
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .iter()
++            .any(|awaited| awaited.path == path)
++      };
++      let stale = |path: &'static str| {
++         let (status, _) = mpsc::channel();
++         AWAITED
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .push(Awaited {
++               method: "POST",
++               path,
++               sent_by: Box::new(|_| true),
++               status,
++               at: Instant::now()
++                  .checked_sub(TIMEOUT + Duration::from_secs(1))
++                  .unwrap(),
++            });
++      };
++      stale("/stale/watched");
++      let _ = watch_response("GET", &format!("{BASE}/elsewhere"), &[]);
++      assert!(!waiting("/stale/watched"));
++      stale("/stale/awaited");
++      let _fresh = await_response("POST", "/fresh", |_| true);
++      assert!(!waiting("/stale/awaited"));
++      assert!(waiting("/fresh"));
++      AWAITED
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .retain(|awaited| awaited.path != "/fresh");
++   }
++
+    fn sessions(credentials: &[&str]) -> Mutex<Sessions> {
+       let mut sessions = Sessions::default();
+       for credential in credentials {
+diff --git a/plugins/read-all/src/lib.rs b/plugins/read-all/src/lib.rs
+index 64052441..a47d9023 100644
+--- a/plugins/read-all/src/lib.rs
++++ b/plugins/read-all/src/lib.rs
+@@ -6,6 +6,7 @@ use std::cell::{
+ use exports::sunbird::plugin::ui_handler;
+ use sunbird::plugin::{
+    discord_write::mark_read,
++   host::sleep,
+    log::{
+       Level,
+       write,
+@@ -64,13 +65,22 @@ fn plural(count: usize, word: &str) -> String {
+    format!("{count} {word}{ending}")
+ }
+ 
+-/// The server, or `None` for a DM, of each channel with messages past its
+-/// read state or a mention in it.
+-const UNREAD: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') FROM channels c JOIN \
+-                      read_states r ON r.k = substr(c.k, -20) WHERE CAST(json_extract(CAST(c.v AS \
+-                      TEXT), '$.last_message_id') AS INTEGER) > CAST(json_extract(CAST(r.v AS \
+-                      TEXT), '$.ack_message_id') AS INTEGER) OR json_extract(CAST(r.v AS TEXT), \
+-                      '$.mention_count') > 0";
++/// The server (`None` for a DM), channel, newest message and ack of each
++/// channel with messages past its read state or a mention in it.
++const UNREAD: &str =
++   "SELECT guild, channel, newest, ack FROM (SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') \
++    AS guild, r.k AS channel, max(coalesce(CAST(json_extract(CAST(r.v AS TEXT), \
++    '$.last_message_id') AS INTEGER), 0), coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
++    '$.last_message_id') AS INTEGER), 0)) AS newest, CAST(json_extract(CAST(r.v AS TEXT), \
++    '$.ack_message_id') AS INTEGER) AS ack, json_extract(CAST(r.v AS TEXT), '$.mention_count') AS \
++    mentions, json_extract(CAST(c.v AS TEXT), '$.id') AS own, json_extract(CAST(c.v AS TEXT), \
++    '$.parent_id') AS category, CAST(s.v AS TEXT) AS settings FROM channels c JOIN read_states r \
++    ON r.k = substr(c.k, -20) LEFT JOIN user_guild_settings s ON s.k = substr(c.k, 1, 20)) WHERE \
++    (newest > ack OR mentions > 0) AND (coalesce(json_extract(settings, '$.flags'), 0) & 16384 = \
++    0 OR ((mentions > 0 OR newest > (CAST(strftime('%s', 'now', '-7 days') AS INTEGER) * 1000 - \
++    1420070400000) << 22) AND EXISTS (SELECT 1 FROM json_each(settings, '$.channel_overrides') o \
++    WHERE json_extract(o.value, '$.flags') & 4096 AND json_extract(o.value, '$.channel_id') IN \
++    (own, category))))";
+ 
+ /// Servers muted until a time still to come, or for good.
+ const MUTED: &str = "SELECT k FROM user_guild_settings WHERE json_extract(CAST(v AS TEXT), \
+@@ -94,10 +104,73 @@ async fn ids(query: &str) -> Result<Vec<Option<u64>>, String> {
+       .collect())
+ }
+ 
++struct Unread {
++   server:  Option<u64>,
++   channel: Option<u64>,
++   newest:  i64,
++   ack:     i64,
++}
++
++fn number(cell: &stores::Cell) -> i64 {
++   match cell {
++      stores::Cell::Integer(number) => *number,
++      _ => 0,
++   }
++}
++
++async fn unread() -> Result<Vec<Unread>, String> {
++   let rows = sql(UNREAD.to_owned(), Vec::new()).await?;
++   Ok(rows
++      .rows
++      .iter()
++      .map(|row| {
++         Unread {
++            server:  row.first().and_then(id),
++            channel: row.get(1).and_then(id),
++            newest:  row.get(2).map_or(0, number),
++            ack:     row.get(3).map_or(0, number),
++         }
++      })
++      .collect())
++}
++
++async fn still_unread(before: &[Unread], servers: &[u64], waits: &[u32]) -> Result<usize, String> {
++   let mut left = servers.len();
++   for &wait in waits {
++      if wait > 0 {
++         sleep(wait).await;
++      }
++      let mut stuck = unread()
++         .await?
++         .into_iter()
++         .filter(|now| {
++            before
++               .iter()
++               .any(|then| then.channel == now.channel && now.ack < then.newest)
++         })
++         .filter_map(|now| now.server)
++         .filter(|server| servers.binary_search(server).is_ok())
++         .collect::<Vec<u64>>();
++      stuck.sort_unstable();
++      stuck.dedup();
++      left = stuck.len();
++      if left == 0 {
++         break;
++      }
++   }
++   Ok(left)
++}
++
+ async fn read_all() -> Result<(), String> {
+-   let unread = ids(UNREAD).await?;
+-   let dms = unread.iter().filter(|server| server.is_none()).count();
+-   let mut servers = unread.into_iter().flatten().collect::<Vec<u64>>();
++   let before = unread().await?;
++   let dms = before
++      .iter()
++      .filter(|channel| channel.server.is_none())
++      .count();
++   let mut servers = before
++      .iter()
++      .filter_map(|channel| channel.server)
++      .collect::<Vec<u64>>();
+    servers.sort_unstable();
+    servers.dedup();
+ 
+@@ -141,17 +214,49 @@ async fn read_all() -> Result<(), String> {
+       return Ok(());
+    }
+ 
+-   let count = eligible.len();
+-   mark_read(eligible).await?;
++   let marked = mark_read(eligible.clone()).await;
++   let waits: &[u32] = if marked.is_ok() {
++      &[0, 250, 500, 1000, 2000, 4000]
++   } else {
++      &[0]
++   };
++   let left = match (still_unread(&before, &eligible, waits).await, &marked) {
++      (Ok(left), _) => left,
++      (Err(err), Ok(())) => {
++         write(Level::Warn, &format!("read-all: {err}"));
++         0
++      },
++      (Err(_), Err(err)) => return Err(err.clone()),
++   };
++   let cleared = eligible.len() - left;
+    let suffix = if skipped.is_empty() {
+       String::new()
+    } else {
+       format!(" ({skipped} skipped)")
+    };
+-   toast(&format!(
+-      "Marked {} as read{suffix}",
+-      plural(count, "server")
+-   ));
++   match marked {
++      Err(err) if cleared == 0 && err.ends_with("Discord did not send it") => {
++         write(Level::Info, &format!("read-all: {err}"));
++         toast(&format!(
++            "Nothing left that Discord can mark as read{suffix}"
++         ));
++         return Ok(());
++      },
++      Err(err) if cleared == 0 => return Err(err),
++      Err(err) => write(Level::Warn, &format!("read-all: {err}")),
++      Ok(()) => {},
++   }
++   let outcome = match (cleared, left) {
++      (_, 0) => format!("Marked {} as read", plural(cleared, "server")),
++      (0, _) => format!("{} stayed unread", plural(left, "server")),
++      _ => {
++         format!(
++            "Marked {} as read, {left} stayed unread",
++            plural(cleared, "server")
++         )
++      },
++   };
++   toast(&format!("{outcome}{suffix}"));
+    Ok(())
+ }
+ 
