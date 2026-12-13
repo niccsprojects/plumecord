@@ -22,6 +22,20 @@ pub const MARKERS: &[&str] = &[
     "listed_crc",
     "switch_entrypoint",
     "phoenix-switch",
+    "client_access",
+    "access_enforced",
+    "access_gate",
+    "ACCESS_GATE",
+    "access_evaluator",
+    "force_engine",
+    "install_discord",
+    "full.distro",
+    "updates/distributions",
+    "plugin_registry",
+    "sunbird-tools.github.io",
+    "fetch_catalog",
+    "install_listed",
+    "fetch_verified",
 ];
 
 const CRATES: [&str; 7] = [
