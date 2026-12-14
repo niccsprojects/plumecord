@@ -1,0 +1,19 @@
+#![forbid(unsafe_code)]
+
+mod codegen;
+mod error;
+mod index;
+mod model;
+mod validate;
+
+pub use codegen::codegen;
+#[cfg(feature = "toml")]
+pub use codegen::emit;
+pub use error::ManifestError;
+pub use index::{Index, build_index};
+pub use model::{
+    Backend, Grant, Module, ModuleId, Risk, Source, Status, Tier, Toggle, ToggleId, Upstream,
+};
+#[cfg(feature = "toml")]
+pub use validate::parse;
+pub use validate::{EXCLUDED, required_risks, validate};

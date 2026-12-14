@@ -1,0 +1,1637 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 08:37:25 +0100
+Subject: [PATCH] feat(runtime): ask before running plugins from outside the
+ bundle
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                    |  10 +
+ Cargo.toml                                    |   1 +
+ crates/runtime-desktop/src/gpui.rs            |  22 +-
+ .../runtime-desktop/src/gpui/plugin_page.rs   |  15 +-
+ crates/runtime-desktop/src/gpui/plugins.rs    |  16 +-
+ crates/runtime-desktop/src/modal.rs           | 173 ++++-
+ crates/runtime/Cargo.toml                     |   1 +
+ crates/runtime/src/js/mod.rs                  |  38 +-
+ crates/runtime/src/lib.rs                     | 602 ++++++++++++++++--
+ crates/runtime/src/permissions.rs             |  36 ++
+ crates/runtime/src/remote.rs                  |  27 +-
+ crates/runtime/src/wasm/mod.rs                | 140 +++-
+ 12 files changed, 968 insertions(+), 113 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 8ad9acc3..7c0a6c7d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1157,6 +1157,7 @@ dependencies = [
+  "log",
+  "phoenix-hook",
+  "phoenix-sigs",
++ "plumecord-settings-ui",
+  "regress",
+  "rquickjs",
+  "rusqlite",
+@@ -1292,6 +1293,15 @@ dependencies = [
+  "serde_json",
+ ]
+ 
++[[package]]
++name = "plumecord-settings-ui"
++version = "0.1.0"
++dependencies = [
++ "serde",
++ "serde_json",
++ "sha2 0.11.3",
++]
++
+ [[package]]
+ name = "plumecord-update"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 9af4c09f..a31af38e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -52,6 +52,7 @@ phoenix-ui-desktop      = { path = "crates/ui-desktop" }
+ phoenix-wire            = { path = "crates/wire" }
+ pound                   = "0.6.2"
+ plumecord-discovery     = { path = "../../crates/plumecord-discovery" }
++plumecord-settings-ui   = { path = "../../crates/plumecord-settings-ui" }
+ plumecord-update        = { path = "../../crates/plumecord-update" }
+ proc-macro2             = "1"
+ quote                   = "1"
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 8dcc6d38..a8172aa2 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -591,7 +591,7 @@ static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState:
+ /// Turns every plugin this platform can run on or off.
+ fn set_all_plugins(on: bool) {
+    for plugin in phoenix_runtime::plugins() {
+-      if plugin.state.supported() && plugin.state.is_on() != on {
++      if plugin.state.supported() && plugin.state.approved() && plugin.state.is_on() != on {
+          phoenix_runtime::set_enabled(&plugin.name, on);
+       }
+    }
+@@ -614,6 +614,7 @@ enum Action {
+    EditPluginCode(String),
+    OpenInstallUrl,
+    InstallFromFile,
++   ReviewPlugin(String),
+    UninstallPlugin(String),
+    ToggleTheme(String),
+    ImportThemeFile,
+@@ -765,12 +766,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+                let Some((file_name, bytes)) = phoenix_ui_desktop::pick_plugin_file() else {
+                   return;
+                };
+-               match phoenix_runtime::install_file(&file_name, bytes) {
+-                  Ok(installed) => {
+-                     log::info!("sunbird settings: {installed} from {file_name}");
+-                     phoenix_ui_desktop::toast(&installed.to_string());
+-                     crate::settings::refresh();
+-                  },
++               match phoenix_runtime::stage_install_file(&file_name, bytes) {
++                  Ok(pending) => crate::modal::install_reviewed(pending),
+                   Err(err) => {
+                      log::warn!("sunbird settings: install file {file_name}: {err}");
+                      phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+@@ -778,6 +775,17 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+                }
+             });
+          },
++         Action::ReviewPlugin(name) => {
++            std::thread::spawn(move || {
++               match phoenix_runtime::stage_review(&name) {
++                  Ok(pending) => crate::modal::install_reviewed(pending),
++                  Err(err) => {
++                     log::warn!("sunbird settings: review {name}: {err}");
++                     phoenix_ui_desktop::toast(&format!("Review failed: {err}"));
++                  },
++               }
++            });
++         },
+          Action::UninstallPlugin(name) => {
+             if let Err(err) = phoenix_runtime::uninstall(&name) {
+                log::warn!("sunbird settings: uninstall {name}: {err}");
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index b45aa575..ffa94779 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -174,14 +174,27 @@ fn about(plugin: &phoenix_runtime::PluginInfo) -> String {
+    if let Some(err) = plugin.state.error() {
+       about.push(format!("Error: {err}"));
+    }
++   if !plugin.state.approved() {
++      about.push("Not approved yet. Review it on the Plugins tab before it can run.".to_owned());
++   }
+    about.join("\n")
+ }
+ 
+ /// Edit Code, then Reload while the plugin runs, or Remove while it is off.
+ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
+    let mut actions = Vec::new();
++   if !plugin.state.approved() {
++      let owned = plugin.name.clone();
++      actions.push(page_button("Review", true, move || {
++         run(
++            Action::ReviewPlugin(owned.clone()),
++            ptr::null_mut(),
++            ptr::null_mut(),
++         );
++      }));
+    // A wasm plugin has no JS source to edit.
+-   if !phoenix_runtime::runs_wasm(&plugin.name) && !phoenix_runtime::is_bundled(&plugin.name) {
++   } else if !phoenix_runtime::runs_wasm(&plugin.name) && !phoenix_runtime::is_bundled(&plugin.name)
++   {
+       let owned = plugin.name.clone();
+       actions.push(page_button("Edit Code", false, move || {
+          // Edit Code does not touch the GPUI window or app context.
+diff --git a/crates/runtime-desktop/src/gpui/plugins.rs b/crates/runtime-desktop/src/gpui/plugins.rs
+index 30414630..c9ee6ce1 100644
+--- a/crates/runtime-desktop/src/gpui/plugins.rs
++++ b/crates/runtime-desktop/src/gpui/plugins.rs
+@@ -140,6 +140,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
+ 
+ /// HSLA red for a plugin whose patch this Discord build lacks.
+ const BROKEN: [f32; 4] = [0.0, 0.85, 0.68, 1.0];
++const UNAPPROVED: [f32; 4] = [0.11, 0.85, 0.6, 1.0];
+ 
+ /// A plugin's card: its name, description and desktop support on the left,
+ /// the gear or info icon and its switch on the right.
+@@ -154,7 +155,9 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
+       desc.push_str(err);
+    }
+    let broken = plugin.state.is_on() && !crate::holds::missing(&plugin.name).is_empty();
+-   let badge = if broken {
++   let badge = if !plugin.state.approved() {
++      b.chip("Not approved yet", UNAPPROVED, 0.14)
++   } else if broken {
+       b.chip("Broken on this Discord build", BROKEN, 0.14)
+    } else {
+       b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
+@@ -171,7 +174,16 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
+       controls = b.push_div(controls, icon);
+    }
+    // A plugin this platform cannot run has nothing to switch.
+-   if plugin.state.supported() {
++   if !plugin.state.approved() {
++      controls = b.push_button(
++         controls,
++         &format!("sunbird-plugin-review-{}", plugin.name),
++         "Review",
++         BtnVariant::Primary,
++         BtnSize::Small,
++         Action::ReviewPlugin(plugin.name.clone()),
++      );
++   } else if plugin.state.supported() {
+       controls = b.push_div(
+          controls,
+          b.switch_row(
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index c12f576a..fc9965c5 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1741,14 +1741,12 @@ fn run_action(action: ModalAction, app: *mut c_void) {
+             ));
+             return;
+          }
+-         set_install_status(FieldStatus::Working(
+-            "Downloading and installing plugin...".to_owned(),
+-         ));
++         set_install_status(FieldStatus::Working("Downloading plugin...".to_owned()));
+          std::thread::spawn(move || {
+-            match phoenix_runtime::install(&url) {
+-               Ok(installed) => {
++            match phoenix_runtime::stage_install(&url) {
++               Ok(pending) => {
+                   close_active();
+-                  phoenix_ui_desktop::toast(&installed.to_string());
++                  install_reviewed(pending);
+                },
+                Err(err) => {
+                   set_install_status(FieldStatus::Failed(err.to_string()));
+@@ -1843,6 +1841,15 @@ pub fn open_choice(
+       choice.pick(-1);
+       return choice;
+    }
++   open_sections(title, body.into_iter().collect(), options, choice)
++}
++
++fn open_sections(
++   title: String,
++   mut sections: Vec<ModalSection>,
++   options: Vec<ChoiceOption>,
++   choice: Arc<Choice>,
++) -> Arc<Choice> {
+    resolve_pending_choice();
+    let under = match active_modal().active.as_ref() {
+       Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
+@@ -1854,10 +1861,6 @@ pub fn open_choice(
+       _ => None,
+    };
+ 
+-   let mut sections = Vec::with_capacity(2);
+-   if let Some(body) = body {
+-      sections.push(body);
+-   }
+    if !options.is_empty() {
+       let buttons = options
+          .into_iter()
+@@ -1902,6 +1905,125 @@ pub fn ask(
+    })
+ }
+ 
++fn permission_rows(title: &str, grants: &BTreeSet<String>) -> Option<ModalSection> {
++   let rows = grants
++      .iter()
++      .map(|grant| {
++         let label = grant
++            .parse::<phoenix_runtime::permissions::Permission>()
++            .map_or(grant.as_str(), |permission| permission.label());
++         format!(
++            "{label} \u{b7} {}",
++            phoenix_runtime::consent::describe(grant)
++         )
++      })
++      .collect::<Vec<_>>();
++   (!rows.is_empty()).then(|| {
++      ModalSection::Text {
++         title: Some(title.to_owned()),
++         text:  rows.join("\n"),
++      }
++   })
++}
++
++pub fn consent(pending: &phoenix_runtime::Pending) -> bool {
++   use phoenix_runtime::consent::Ask;
++
++   let origin = &pending.origin;
++   let host = phoenix_runtime::permissions::sole_host(origin);
++   let from = ModalSection::Text {
++      title: None,
++      text:  host.as_ref().map_or_else(
++         || format!("From {origin}"),
++         |host| format!("From {host}\n{origin}"),
++      ),
++   };
++   let (verb, lead, rows) = match &pending.ask {
++      Ask::Unchanged => return true,
++      Ask::Install { grants } => {
++         ("Install", from, vec![permission_rows(
++            "Permissions",
++            grants,
++         )])
++      },
++      Ask::Update { added, kept } => {
++         ("Update", from, vec![
++            permission_rows("New permissions", added),
++            permission_rows("Permissions it keeps", kept),
++         ])
++      },
++      Ask::ReplaceBundled { grants } => {
++         let warning = ModalSection::Notice {
++            title:  String::new(),
++            text:   format!(
++               "This replaces a plugin signed by Plumecord with unsigned code from {origin}. Only \
++                continue if you trust its author."
++            ),
++            danger: true,
++         };
++         let from = host.is_some().then_some(from);
++         ("Replace", warning, vec![
++            from,
++            permission_rows("Permissions", grants),
++         ])
++      },
++   };
++   let mut sections = vec![lead];
++   sections.extend(rows.into_iter().flatten());
++   if !matches!(
++      sections.last(),
++      Some(ModalSection::Text { title: Some(_), .. })
++   ) {
++      sections.push(ModalSection::Text {
++         title: None,
++         text:  "Needs no special access".to_owned(),
++      });
++   }
++   let options = vec![
++      ChoiceOption {
++         label:  verb.to_owned(),
++         danger: matches!(pending.ask, Ask::ReplaceBundled { .. }),
++      },
++      ChoiceOption {
++         label:  "Cancel".to_owned(),
++         danger: false,
++      },
++   ];
++   if ORIG_OVERLAY_RENDER.get().is_none() {
++      return false;
++   }
++   let choice = open_sections(
++      format!("{verb} {}?", pending.name),
++      sections,
++      options,
++      Arc::new(Choice::new()),
++   );
++   let picked = choice.wait(Duration::from_secs(600)).unwrap_or_else(|| {
++      dismiss_choice(&choice);
++      -1
++   });
++   picked == 0
++}
++
++pub fn install_reviewed(pending: phoenix_runtime::Pending) {
++   let name = pending.name.clone();
++   if !consent(&pending) {
++      log::info!("sunbird settings: {name} was not approved, nothing installed");
++      return;
++   }
++   match phoenix_runtime::confirm_install(pending) {
++      Ok(installed) => {
++         log::info!("sunbird settings: {installed}");
++         phoenix_ui_desktop::toast(&installed.to_string());
++         crate::settings::refresh();
++      },
++      Err(err) => {
++         log::warn!("sunbird settings: install {name}: {err}");
++         phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
++      },
++   }
++}
++
+ /// Closes `choice`'s dialog if it is still the one on screen.
+ pub fn dismiss_choice(choice: &Arc<Choice>) {
+    finish_choice(choice, -1);
+@@ -2118,15 +2240,32 @@ fn toggle_preview(app: *mut c_void) {
+ /// Parses `code` before it replaces `plugin`'s, so a typo shows where it is
+ /// without reloading anything, then saves and reloads it.
+ fn save_code(plugin: &str, code: &str) {
+-   let saved = phoenix_runtime::installer::check(plugin, code)
+-      .and_then(|()| phoenix_runtime::save_source(plugin, code.to_owned()));
+-   let err = match saved {
+-      Ok(()) => {
+-         close_active();
+-         phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
++   let staged = match phoenix_runtime::stage_source(plugin, code.to_owned()) {
++      Ok(pending) if !pending.adds_nothing() => {
++         let (plugin, code) = (plugin.to_owned(), code.to_owned());
++         std::thread::spawn(move || {
++            let approved = consent(&pending);
++            open_code_editor(plugin.clone(), code.clone());
++            if approved {
++               save_staged(&plugin, &code, Ok(pending));
++            }
++         });
+          return;
+       },
+-      Err(err) => err,
++      staged => staged,
++   };
++   save_staged(plugin, code, staged);
++}
++
++fn save_staged(
++   plugin: &str,
++   code: &str,
++   staged: Result<phoenix_runtime::Pending, phoenix_runtime::Error>,
++) {
++   let Err(err) = staged.and_then(phoenix_runtime::confirm_install) else {
++      close_active();
++      phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
++      return;
+    };
+    let (message, excerpt) = match err {
+       phoenix_runtime::Error::PluginSyntax { error, .. } => {
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index 77d6de3a..16be7294 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -12,6 +12,7 @@ futures      = { workspace = true }
+ log          = { workspace = true }
+ phoenix-hook = { workspace = true }
+ phoenix-sigs = { workspace = true }
++plumecord-settings-ui = { workspace = true }
+ regress      = { workspace = true }
+ rquickjs     = { workspace = true }
+ rusqlite     = { optional = true, workspace = true }
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 62400103..aaf855b8 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -244,7 +244,7 @@ impl Loaded {
+ 
+    fn replace_source(&mut self, source: String) -> String {
+       self.header = Header::from(source.as_str());
+-      self.header.default_off |= matches!(self.origin, Origin::Bundled);
++      self.header.default_off |= !matches!(self.origin, Origin::Installed);
+       self.state = self.header.initial_state(self.state.requested());
+       std::mem::replace(&mut self.source, source)
+    }
+@@ -516,7 +516,10 @@ impl Engine {
+    /// Evaluates `name` with a fresh `phoenix` object, recording any error,
+    /// which it also returns.
+    fn eval(&mut self, name: &str) -> Option<SourceError> {
+-      let loaded = self.plugins.get(name)?;
++      let loaded = self
++         .plugins
++         .get(name)
++         .filter(|loaded| loaded.state.approved())?;
+       let source = loaded.source.as_str();
+       let outcome = (name != CONSOLE)
+          .then_some(source)
+@@ -653,6 +656,9 @@ impl Engine {
+       if !loaded.state.supported() {
+          return Err(crate::ToggleError::Unsupported);
+       }
++      if !loaded.state.approved() {
++         return Err(crate::ToggleError::Unapproved);
++      }
+       if loaded.state.is_on() == enabled {
+          return Ok(());
+       }
+@@ -1183,9 +1189,20 @@ pub fn load_plugins(
+       .into_iter()
+       .map(|(name, source)| (name, Loaded::new(source, Origin::Bundled)))
+       .collect::<BTreeMap<String, Loaded>>();
+-   for (name, source) in installed(&state.plugins_dir())? {
+-      if crate::is_bundled(&name) {
+-         log::warn!("{name}: left out, a plugin of that name ships with Plumecord");
++   let dir = state.plugins_dir();
++   let ledger = crate::ledger();
++   let mut unapproved = BTreeSet::new();
++   for (name, source) in installed(&dir)? {
++      if !crate::approved(&ledger, &name, source.as_bytes()) {
++         if crate::is_bundled(&name) {
++            log::warn!(
++               "{name}: left out, replacing a plugin that ships with Plumecord needs your approval"
++            );
++         } else {
++            log::warn!("{name}: not approved, review it in Plugins before it runs");
++            plugins.insert(name.clone(), Loaded::new(source, Origin::Installed));
++            unapproved.insert(name);
++         }
+          continue;
+       }
+       match plugins.get_mut(&name) {
+@@ -1195,9 +1212,9 @@ pub fn load_plugins(
+          },
+       }
+    }
+-   let dir = state.plugins_dir();
+    plugins.retain(|name, _| {
+-      let replaced = !crate::is_bundled(name) && dir.join(format!("{name}.wasm")).exists();
++      let component = dir.join(format!("{name}.wasm"));
++      let replaced = fs::read(&component).is_ok_and(|bytes| crate::approved(&ledger, name, &bytes));
+       if replaced {
+          log::info!("{name}: the .wasm build replaces the .js one");
+       }
+@@ -1209,7 +1226,12 @@ pub fn load_plugins(
+       } else {
+          !choices.disabled.contains(name)
+       };
+-      loaded.state = loaded.header.initial_state(enabled && !crate::safe_mode());
++      let requested = enabled && !crate::safe_mode();
++      loaded.state = if unapproved.contains(name) {
++         PluginState::Unapproved { requested }
++      } else {
++         loaded.header.initial_state(requested)
++      };
+    }
+ 
+    let mut engine = state
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 71b0e247..29cdc4ab 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -37,6 +37,12 @@ use phoenix_sigs::{
+       GatewayRegistry,
+    },
+ };
++pub use plumecord_settings_ui::consent;
++use plumecord_settings_ui::consent::{
++   Ask,
++   Candidate,
++   Ledger,
++};
+ 
+ use crate::permissions::Permissions;
+ 
+@@ -168,8 +174,12 @@ pub enum Error {
+    PluginData { name: String },
+    #[error("{name}: this is an ES module, bundle it into a plain script (esbuild --format=iife)")]
+    PluginModule { name: String },
+-   #[error("{name} ships with Plumecord and can't be replaced or removed. Turn it off instead.")]
++   #[error("{name} ships with Plumecord and can't be removed. Turn it off instead.")]
+    PluginBundled { name: String },
++   #[error(
++      "{name}: its code reaches more than the permissions you were shown, so it was not installed"
++   )]
++   PluginGrants { name: String },
+    #[error("{name}: this is TypeScript source, install its bundled .js")]
+    PluginTypeScript { name: String },
+    #[error("{name}: {error}")]
+@@ -267,6 +277,7 @@ pub const WASM_MAGIC: &[u8] = b"\0asm";
+ pub enum PluginState {
+    /// Preserve the user's switch if an update makes this plugin compatible again.
+    Unsupported { requested: bool },
++   Unapproved { requested: bool },
+    Off,
+    On,
+    /// On, and its last load threw.
+@@ -276,7 +287,7 @@ pub enum PluginState {
+ impl PluginState {
+    const fn requested(&self) -> bool {
+       match self {
+-         Self::Unsupported { requested } => *requested,
++         Self::Unsupported { requested } | Self::Unapproved { requested } => *requested,
+          state => state.is_on(),
+       }
+    }
+@@ -286,6 +297,11 @@ impl PluginState {
+       !matches!(self, Self::Unsupported { .. })
+    }
+ 
++   #[must_use]
++   pub const fn approved(&self) -> bool {
++      !matches!(self, Self::Unapproved { .. })
++   }
++
+    #[must_use]
+    pub const fn is_on(&self) -> bool {
+       matches!(self, Self::On | Self::Failed(_))
+@@ -295,7 +311,7 @@ impl PluginState {
+    pub fn error(&self) -> Option<&str> {
+       match self {
+          Self::Failed(error) => Some(error),
+-         Self::Off | Self::On | Self::Unsupported { .. } => None,
++         Self::Off | Self::On | Self::Unsupported { .. } | Self::Unapproved { .. } => None,
+       }
+    }
+ }
+@@ -567,13 +583,25 @@ pub fn is_bundled(name: &str) -> bool {
+    BUNDLED.get().is_some_and(|names| names.contains(name))
+ }
+ 
+-fn keep_bundled(name: &str) -> Result<(), Error> {
++fn ledger() -> Ledger {
++   STATE
++      .get()
++      .map_or_default(|state| Ledger::load(&state.consents_path()))
++}
++
++fn consent_lock() -> std::sync::MutexGuard<'static, ()> {
++   static CONSENTS: Mutex<()> = Mutex::new(());
++   CONSENTS
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++pub(crate) fn approved(ledger: &Ledger, name: &str, bytes: &[u8]) -> bool {
+    if is_bundled(name) {
+-      return Err(Error::PluginBundled {
+-         name: name.to_owned(),
+-      });
++      ledger.replaces_bundled(name, bytes)
++   } else {
++      ledger.allows(name, bytes)
+    }
+-   Ok(())
+ }
+ 
+ /// Whether plugin `name` runs as a wasm component.
+@@ -803,6 +831,8 @@ pub enum ToggleError {
+    Missing,
+    #[error("Unsupported on this platform")]
+    Unsupported,
++   #[error("Review this plugin before turning it on")]
++   Unapproved,
+ }
+ 
+ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
+@@ -935,19 +965,37 @@ pub fn evaluate(code: &str) {
+    }
+ }
+ 
+-/// Downloads a plugin into `home/plugins` and loads it, replacing a plugin of
+-/// the same name. Takes direct links, GitHub file pages and gists.
+-pub fn install(url: &str) -> Result<installer::Installed, Error> {
++pub struct Pending {
++   pub name:   String,
++   pub origin: String,
++   pub ask:    Ask,
++   bytes:      Vec<u8>,
++   grants:     BTreeSet<String>,
++   unapproved: bool,
++}
++
++impl Pending {
++   #[must_use]
++   pub const fn adds_nothing(&self) -> bool {
++      !self.unapproved
++         && match &self.ask {
++            Ask::Unchanged => true,
++            Ask::Update { added, .. } => added.is_empty(),
++            Ask::Install { .. } | Ask::ReplaceBundled { .. } => false,
++         }
++   }
++}
++
++pub fn stage_install(url: &str) -> Result<Pending, Error> {
+    let (download, name) = match installer::parse(url)? {
+       installer::Link::File { url, name } => (url, name),
+       installer::Link::Gist { id, anchor } => installer::gist(url, &id, anchor.as_deref())?,
+    };
+    let bytes = fetch::get(&download)?;
+-   add(name, bytes, &download)
++   stage(name, bytes, &download)
+ }
+ 
+-/// Installs a bundle the user picked from the device, named by its file name.
+-pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, Error> {
++pub fn stage_install_file(file: &str, bytes: Vec<u8>) -> Result<Pending, Error> {
+    let name = installer::name_of(file, &[file], None).map_err(|err| {
+       match err {
+          Error::PluginUrl { .. } => {
+@@ -958,21 +1006,104 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
+          other => other,
+       }
+    })?;
+-   add(name, bytes, file)
++   stage(name, bytes, file)
++}
++
++pub fn stage_source(name: &str, source: String) -> Result<Pending, Error> {
++   stage(name.to_owned(), source.into_bytes(), "the code editor")
+ }
+ 
+-/// Saves `bytes` from `origin` as plugin `name`, a wasm component by its magic
+-/// bytes or else JS source.
+-fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installed, Error> {
++pub fn stage_review(name: &str) -> Result<Pending, Error> {
++   let dir = STATE.get().ok_or(Error::NotStarted)?.plugins_dir();
++   let kind = if runs_wasm(name) { "wasm" } else { "js" };
++   let file = dir.join(format!("{name}.{kind}"));
++   let bytes = std::fs::read(&file).map_err(io_error(&file))?;
++   stage(name.to_owned(), bytes, "your plugins folder")
++}
++
++pub(crate) fn stage(name: String, bytes: Vec<u8>, origin: &str) -> Result<Pending, Error> {
++   let reach = if bytes.starts_with(WASM_MAGIC) {
++      wasm::runnable(&name, &bytes).map_err(Error::Wasm)?;
++      component_reach(&name, &bytes)?
++   } else {
++      let source = std::str::from_utf8(&bytes).map_err(|_| {
++         Error::NotUtf8 {
++            url: origin.to_owned(),
++         }
++      })?;
++      installer::check(&name, source)?;
++      source
++         .parse::<Permissions>()
++         .map_err(|err| Error::Js(err.to_string()))?
++   };
++   let grants = reach
++      .declared()
++      .iter()
++      .map(ToString::to_string)
++      .collect::<BTreeSet<_>>();
++   let ask = consent::ask(&ledger(), &Candidate {
++      name: &name,
++      bytes: &bytes,
++      grants: grants.clone(),
++      origin,
++      bundled: is_bundled(&name),
++   });
++   let unapproved = plugins()
++      .iter()
++      .any(|plugin| plugin.name == name && !plugin.state.approved());
++   Ok(Pending {
++      name,
++      origin: origin.to_owned(),
++      ask,
++      bytes,
++      grants,
++      unapproved,
++   })
++}
++
++pub fn confirm_install(pending: Pending) -> Result<installer::Installed, Error> {
++   let Pending {
++      name,
++      origin,
++      bytes,
++      grants,
++      ..
++   } = pending;
++   let _guard = consent_lock();
++   let path = STATE.get().ok_or(Error::NotStarted)?.consents_path();
++   let before = Ledger::open(&path).map_err(io_error(&path))?;
++   let mut after = before.clone();
++   after.approve(&Candidate {
++      name:    &name,
++      bytes:   &bytes,
++      grants:  grants.clone(),
++      origin:  &origin,
++      bundled: is_bundled(&name),
++   });
++   after.save(&path).map_err(io_error(&path))?;
++   add(name, bytes, &origin, &grants).inspect_err(|_| {
++      if let Err(err) = before.save(&path) {
++         log::error!("{}: {err}", path.display());
++      }
++   })
++}
++
++fn add(
++   name: String,
++   bytes: Vec<u8>,
++   origin: &str,
++   grants: &BTreeSet<String>,
++) -> Result<installer::Installed, Error> {
+    native::forget(&name);
+    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
+    if bytes.starts_with(WASM_MAGIC) {
++      let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
+       {
+-         let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
+-         save_wasm(&name, &bytes)?;
+-         needs_restart(&name);
+-         return Ok(installer::Installed { name, replaced });
++         let _guard = initial_plugins::file_lock();
++         save_wasm_locked(&name, &bytes, grants)?;
+       }
++      needs_restart(&name);
++      return Ok(installer::Installed { name, replaced });
+    }
+    let source = String::from_utf8(bytes).map_err(|_| {
+       Error::NotUtf8 {
+@@ -981,20 +1112,15 @@ fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installe
+    })?;
+    installer::check(&name, &source)?;
+    let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
+-   save_source(&name, source)?;
++   {
++      let _guard = initial_plugins::file_lock();
++      save_source_locked(&name, source, true)?;
++   }
+    needs_restart(&name);
+    Ok(installer::Installed { name, replaced })
+ }
+ 
+-/// Loads a wasm component as plugin `name` and writes it to
+-/// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
+-pub fn save_wasm(name: &str, bytes: &[u8]) -> Result<(), Error> {
+-   keep_bundled(name)?;
+-   let _guard = initial_plugins::file_lock();
+-   save_wasm_locked(name, bytes)
+-}
+-
+-fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
++fn save_wasm_locked(name: &str, bytes: &[u8], grants: &BTreeSet<String>) -> Result<(), Error> {
+    let state = STATE.get().ok_or(Error::NotStarted)?;
+    let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
+    let dir = state.plugins_dir();
+@@ -1002,6 +1128,11 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+    let pending = dir.join(format!(".{name}.pending"));
+    // A copy this host can't run leaves the running one in place.
+    let checked = host.check(name, bytes).map_err(Error::Wasm)?;
++   if !checked.reaches(grants) {
++      return Err(Error::PluginGrants {
++         name: name.to_owned(),
++      });
++   }
+    let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
+    std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
+    atomic_file::replace(&pending, bytes).map_err(io_error(&pending))?;
+@@ -1029,15 +1160,6 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+    Ok(())
+ }
+ 
+-/// Loads `source` as the plugin's code, bundled or not, and writes it to
+-/// `home/plugins/<name>.js` once it started. Code that throws while starting
+-/// is not saved, and the version that ran before runs on.
+-pub fn save_source(name: &str, source: String) -> Result<(), Error> {
+-   keep_bundled(name)?;
+-   let _guard = initial_plugins::file_lock();
+-   save_source_locked(name, source, true)
+-}
+-
+ fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
+    let state = STATE.get().ok_or(Error::NotStarted)?;
+    let dir = state.plugins_dir();
+@@ -1109,10 +1231,24 @@ pub enum Uninstalled {
+ /// Deletes a plugin installed into `home/plugins` and unloads it, putting
+ /// back the bundled plugin it replaced.
+ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
+-   keep_bundled(name)?;
++   if plugins()
++      .iter()
++      .any(|plugin| plugin.name == name && !plugin.installed)
++   {
++      return Err(Error::PluginBundled {
++         name: name.to_owned(),
++      });
++   }
+    // Before the plugin and its header go.
+    needs_restart(name);
+-   let uninstalled = remove_installed(name);
++   let uninstalled = remove_installed(name).and_then(|outcome| {
++      let _guard = consent_lock();
++      let path = STATE.get().ok_or(Error::NotStarted)?.consents_path();
++      let mut ledger = Ledger::open(&path).map_err(io_error(&path))?;
++      ledger.forget(name);
++      ledger.save(&path).map_err(io_error(&path))?;
++      Ok(outcome)
++   });
+    plugins_changed();
+    uninstalled
+ }
+@@ -1135,10 +1271,22 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+       host.activate_bundled(name, prepared, state.storage_path(name));
+       return Ok(Uninstalled::RestoredBundled);
+    }
++   let bundled = wasm::host()
++      .map(|host| host.prepare_bundled(name, &state.choices_path()))
++      .transpose()
++      .map_err(Error::Wasm)?
++      .flatten();
+    let file = state.plugins_dir().join(format!("{name}.js"));
+    std::fs::remove_file(&file).map_err(io_error(&file))?;
+    native::forget(name);
+-   Ok(engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name)))
++   let outcome = engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name));
++   match (wasm::host(), bundled) {
++      (Some(host), Some(bundled)) if outcome == Uninstalled::Removed => {
++         host.activate_bundled(name, bundled, state.storage_path(name));
++         Ok(Uninstalled::RestoredBundled)
++      },
++      _ => Ok(outcome),
++   }
+ }
+ 
+ /// Evaluates an enabled plugin again with its hooks cleared.
+@@ -1276,6 +1424,10 @@ impl State {
+       self.home.join("plugins.json")
+    }
+ 
++   pub fn consents_path(&self) -> PathBuf {
++      self.home.join("consents.json")
++   }
++
+    /// The app's data directory holding both phoenix's home and Phoenix's
+    /// `store/<account>/cache.sqlite`.
+    pub fn files_dir(&self) -> PathBuf {
+@@ -1298,3 +1450,365 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+       }
+    }
+ }
++
++#[cfg(test)]
++pub(crate) mod tests {
++   use std::{
++      collections::BTreeSet,
++      sync::{
++         Mutex,
++         MutexGuard,
++         PoisonError,
++      },
++   };
++
++   use phoenix_hook::image::{
++      DataHits,
++      Format,
++      Image,
++   };
++   use sha2::Digest as _;
++
++   use super::*;
++
++   pub const SHIPPED: &str = "shipped";
++
++   pub fn started() -> (MutexGuard<'static, ()>, &'static State) {
++      static SERIAL: Mutex<()> = Mutex::new(());
++      let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
++      BUNDLED.get_or_init(|| [SHIPPED.to_owned()].into());
++      let state = STATE.get_or_init(|| {
++         State {
++            image: Image {
++               path:            String::new(),
++               format:          Format::Pe,
++               build_id:        None,
++               segments:        Vec::new(),
++               eh_frame_hdr:    None,
++               arm_exidx:       None,
++               pdata:           None,
++               guard_dispatch:  None,
++               pointer_width:   8,
++               function_starts: None,
++               data_hits:       DataHits::default(),
++            },
++            home:  std::env::temp_dir().join(format!("plumecord-consent-{}", std::process::id())),
++            js:    Mutex::new(
++               js::Engine::new(&GatewayRegistry::default()).expect("engine initializes"),
++            ),
++         }
++      });
++      let _ = std::fs::remove_dir_all(&state.home);
++      std::fs::create_dir_all(state.plugins_dir()).unwrap();
++      if let Some(engine) = engine() {
++         for plugin in engine.plugins() {
++            engine.unload(&plugin.name);
++         }
++      }
++      (guard, state)
++   }
++
++   fn boot(state: &'static State, bundled: &[(&str, &str)]) {
++      if let Some(engine) = engine() {
++         for plugin in engine.plugins() {
++            engine.unload(&plugin.name);
++         }
++      }
++      let bundled = bundled
++         .iter()
++         .map(|(name, source)| ((*name).to_owned(), (*source).to_owned()))
++         .collect();
++      js::load_plugins(state, bundled).unwrap();
++   }
++
++   fn marked(title: &str) -> String {
++      format!("phoenix.settings.define({{mark: {{type: \"switch\", title: \"{title}\"}}}});")
++   }
++
++   fn found(name: &str) -> Option<PluginInfo> {
++      plugins().into_iter().find(|plugin| plugin.name == name)
++   }
++
++   fn mark(name: &str) -> Option<String> {
++      found(name)?
++         .settings
++         .first()
++         .map(|setting| setting.title.clone())
++   }
++
++   fn files(state: &State) -> BTreeSet<String> {
++      std::fs::read_dir(state.plugins_dir())
++         .unwrap()
++         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
++         .collect()
++   }
++
++   fn grants(names: &[&str]) -> BTreeSet<String> {
++      names.iter().map(|name| (*name).to_owned()).collect()
++   }
++
++   fn component() -> Vec<u8> {
++      let section = b"\x10sunbird:manifest{\"enabled\":true}";
++      let mut bytes = b"\0asm\x0d\0\x01\0\0".to_vec();
++      bytes.push(u8::try_from(section.len()).unwrap());
++      bytes.extend(section);
++      bytes
++   }
++
++   #[test]
++   fn staging_writes_and_runs_nothing() {
++      let (_guard, state) = started();
++      boot(state, &[]);
++      let source = format!("// @permissions http messages\n{}", marked("staged"));
++      let pending = stage_install_file("staged.js", source.into_bytes()).unwrap();
++      assert_eq!(pending.name, "staged");
++      assert_eq!(pending.origin, "staged.js");
++      assert_eq!(pending.ask, Ask::Install {
++         grants: grants(&["http", "messages"]),
++      });
++      assert!(!pending.adds_nothing());
++      let component = stage_install_file("part.wasm", component()).unwrap();
++      assert_eq!(component.ask, Ask::Install {
++         grants: BTreeSet::new(),
++      });
++      assert!(files(state).is_empty());
++      assert!(!state.consents_path().exists());
++      assert!(found("staged").is_none() && found("part").is_none());
++      assert!(matches!(
++         stage_install_file("notes.txt", Vec::new()),
++         Err(Error::PluginFile { .. })
++      ));
++      assert!(matches!(
++         stage_install_file("wild.js", b"// @permissions everything\n".to_vec()),
++         Err(Error::Js(_))
++      ));
++      assert!(files(state).is_empty());
++   }
++
++   #[test]
++   fn confirm_records_the_approval() {
++      let (_guard, state) = started();
++      boot(state, &[]);
++      let source = format!("// @permissions http messages\n{}", marked("confirmed"));
++      let pending = stage_install_file("fresh.js", source.clone().into_bytes()).unwrap();
++      let installed = confirm_install(pending).unwrap();
++      assert_eq!(installed.name, "fresh");
++      assert_eq!(files(state), grants(&["fresh.js"]));
++      assert_eq!(mark("fresh").as_deref(), Some("confirmed"));
++      let saved = std::fs::read(state.consents_path()).unwrap();
++      let saved = serde_json::from_slice::<serde_json::Value>(&saved).unwrap();
++      assert_eq!(
++         saved["fresh"]["sha256"],
++         hex(&sha2::Sha256::digest(source.as_bytes()))
++      );
++      assert_eq!(
++         saved["fresh"]["grants"],
++         serde_json::json!(["http", "messages"])
++      );
++      assert_eq!(saved["fresh"]["origin"], "fresh.js");
++      assert_eq!(saved["fresh"]["replaces_bundled"], false);
++
++      let same = stage_source("fresh", source.clone()).unwrap();
++      assert!(same.ask == Ask::Unchanged && same.adds_nothing());
++      let quiet = stage_source("fresh", source.replace("confirmed", "edited")).unwrap();
++      assert!(quiet.adds_nothing());
++      let wider = source.replace("http messages", "http messages gateway");
++      let wider = stage_source("fresh", wider).unwrap();
++      assert_eq!(wider.ask, Ask::Update {
++         added: grants(&["gateway", "rewrite"]),
++         kept:  grants(&["http", "messages"]),
++      });
++      assert!(!wider.adds_nothing());
++      assert_eq!(mark("fresh").as_deref(), Some("confirmed"));
++
++      let broken = stage_source("fresh", "throw new Error('boom');".to_owned()).unwrap();
++      assert!(matches!(
++         confirm_install(broken),
++         Err(Error::PluginStart { .. })
++      ));
++      assert!(ledger().allows("fresh", source.as_bytes()));
++      assert_eq!(mark("fresh").as_deref(), Some("confirmed"));
++   }
++
++   #[test]
++   fn unapproved_plugin_file_stays_off_at_start() {
++      let (_guard, state) = started();
++      let source = format!("// @permissions http\n{}", marked("dropped"));
++      let file = state.plugins_dir().join("dropped.js");
++      std::fs::write(&file, &source).unwrap();
++      boot(state, &[]);
++      let unapproved = || {
++         matches!(
++            found("dropped").map(|plugin| plugin.state),
++            Some(PluginState::Unapproved { requested: true })
++         ) && mark("dropped").is_none()
++      };
++      assert!(unapproved());
++      assert!(matches!(
++         try_set_enabled("dropped", true),
++         Err(ToggleError::Unapproved)
++      ));
++      assert!(matches!(
++         try_set_enabled("dropped", false),
++         Err(ToggleError::Unapproved)
++      ));
++      reload("dropped");
++      reload_all();
++      assert!(unapproved());
++
++      std::fs::write(state.plugins_dir().join("dropped.wasm"), component()).unwrap();
++      boot(state, &[]);
++      assert!(unapproved());
++      let review = stage_review("dropped").unwrap();
++      assert_eq!(review.ask, Ask::Install {
++         grants: grants(&["http"]),
++      });
++      assert!(unapproved());
++      confirm_install(review).unwrap();
++      assert_eq!(mark("dropped").as_deref(), Some("dropped"));
++      boot(state, &[]);
++      assert_eq!(mark("dropped").as_deref(), Some("dropped"));
++
++      std::fs::write(&file, format!("{source}\n")).unwrap();
++      boot(state, &[]);
++      assert!(unapproved());
++   }
++
++   #[test]
++   fn editor_save_of_an_unapproved_plugin_needs_confirmation() {
++      let (_guard, state) = started();
++      boot(state, &[]);
++      let approved = format!("// @permissions http\n{}", marked("approved"));
++      let pending = stage_install_file("swapped.js", approved.clone().into_bytes()).unwrap();
++      confirm_install(pending).unwrap();
++      let swapped = marked("swapped");
++      std::fs::write(state.plugins_dir().join("swapped.js"), &swapped).unwrap();
++      boot(state, &[]);
++      let untouched = || {
++         matches!(
++            found("swapped").map(|plugin| plugin.state),
++            Some(PluginState::Unapproved { .. })
++         ) && mark("swapped").is_none()
++            && ledger().allows("swapped", approved.as_bytes())
++            && !ledger().allows("swapped", swapped.as_bytes())
++      };
++      assert!(untouched());
++      for source in [swapped.clone(), marked("edited"), approved.clone()] {
++         let save = stage_source("swapped", source).unwrap();
++         assert!(!matches!(save.ask, Ask::Install { .. }));
++         assert!(!save.adds_nothing());
++         assert!(untouched());
++      }
++   }
++
++   #[test]
++   fn an_unapproved_component_does_not_hide_an_approved_script() {
++      let (_guard, state) = started();
++      boot(state, &[]);
++      let pending = stage_install_file("twin.js", marked("script").into_bytes()).unwrap();
++      confirm_install(pending).unwrap();
++      std::fs::write(state.plugins_dir().join("twin.wasm"), component()).unwrap();
++      boot(state, &[]);
++      assert_eq!(mark("twin").as_deref(), Some("script"));
++      let host = wasm::start(&state.home).unwrap();
++      host.load_installed(&state.plugins_dir(), &state.choices_path(), BTreeMap::new());
++      assert!(!host.owns("twin"));
++      assert_eq!(
++         plugins()
++            .iter()
++            .filter(|plugin| plugin.name == "twin")
++            .count(),
++         1
++      );
++   }
++
++   #[test]
++   fn replacing_bundled_needs_confirmation() {
++      let (_guard, state) = started();
++      let (bundled, copy) = (marked("bundled"), marked("user copy"));
++      boot(state, &[(SHIPPED, &bundled)]);
++      try_set_enabled(SHIPPED, true).unwrap();
++      assert_eq!(mark(SHIPPED).as_deref(), Some("bundled"));
++
++      let pending = stage_install_file("shipped.js", copy.clone().into_bytes()).unwrap();
++      assert_eq!(pending.ask, Ask::ReplaceBundled {
++         grants: BTreeSet::new(),
++      });
++      assert!(!pending.adds_nothing());
++      assert!(files(state).is_empty());
++      assert_eq!(mark(SHIPPED).as_deref(), Some("bundled"));
++      assert!(!found(SHIPPED).unwrap().installed);
++
++      confirm_install(pending).unwrap();
++      assert_eq!(mark(SHIPPED).as_deref(), Some("user copy"));
++      assert!(found(SHIPPED).unwrap().installed);
++      assert_eq!(bundled_source(SHIPPED).as_deref(), Some(bundled.as_str()));
++      assert!(ledger().replaces_bundled(SHIPPED, copy.as_bytes()));
++
++      boot(state, &[(SHIPPED, &bundled)]);
++      assert_eq!(mark(SHIPPED).as_deref(), Some("user copy"));
++
++      std::fs::write(state.plugins_dir().join("shipped.js"), marked("swapped")).unwrap();
++      boot(state, &[(SHIPPED, &bundled)]);
++      assert_eq!(mark(SHIPPED).as_deref(), Some("bundled"));
++      assert!(!found(SHIPPED).unwrap().installed);
++   }
++
++   #[test]
++   fn a_plain_approval_does_not_replace_a_bundled_plugin() {
++      let (_guard, state) = started();
++      let (bundled, copy) = (marked("bundled"), marked("user copy"));
++      let mut ledger = Ledger::default();
++      ledger.approve(&Candidate {
++         name:    SHIPPED,
++         bytes:   copy.as_bytes(),
++         grants:  BTreeSet::new(),
++         origin:  "an older install",
++         bundled: false,
++      });
++      ledger.save(&state.consents_path()).unwrap();
++      std::fs::write(state.plugins_dir().join("shipped.js"), &copy).unwrap();
++      boot(state, &[(SHIPPED, &bundled)]);
++      try_set_enabled(SHIPPED, true).unwrap();
++      assert_eq!(mark(SHIPPED).as_deref(), Some("bundled"));
++   }
++
++   #[test]
++   fn uninstall_restores_bundled() {
++      let (_guard, state) = started();
++      let (bundled, copy) = (marked("bundled"), marked("user copy"));
++      boot(state, &[(SHIPPED, &bundled)]);
++      try_set_enabled(SHIPPED, true).unwrap();
++      assert!(matches!(
++         uninstall(SHIPPED),
++         Err(Error::PluginBundled { .. })
++      ));
++      let pending = stage_install_file("shipped.js", copy.clone().into_bytes()).unwrap();
++      confirm_install(pending).unwrap();
++      assert_eq!(mark(SHIPPED).as_deref(), Some("user copy"));
++
++      assert_eq!(uninstall(SHIPPED).unwrap(), Uninstalled::RestoredBundled);
++      assert_eq!(mark(SHIPPED).as_deref(), Some("bundled"));
++      assert!(files(state).is_empty());
++      assert!(!ledger().allows(SHIPPED, copy.as_bytes()));
++      assert!(matches!(
++         uninstall(SHIPPED),
++         Err(Error::PluginBundled { .. })
++      ));
++      boot(state, &[(SHIPPED, &bundled)]);
++      assert_eq!(mark(SHIPPED).as_deref(), Some("bundled"));
++   }
++
++   #[test]
++   fn uninstall_forgets_the_approval() {
++      let (_guard, state) = started();
++      boot(state, &[]);
++      let source = marked("short lived");
++      let pending = stage_install_file("brief.js", source.clone().into_bytes()).unwrap();
++      confirm_install(pending).unwrap();
++      assert!(ledger().allows("brief", source.as_bytes()));
++      assert_eq!(uninstall("brief").unwrap(), Uninstalled::Removed);
++      assert!(!ledger().allows("brief", source.as_bytes()));
++      assert!(files(state).is_empty() && found("brief").is_none());
++   }
++}
+diff --git a/crates/runtime/src/permissions.rs b/crates/runtime/src/permissions.rs
+index cb37f4c8..71238462 100644
+--- a/crates/runtime/src/permissions.rs
++++ b/crates/runtime/src/permissions.rs
+@@ -285,6 +285,15 @@ pub fn url_host(url: &str) -> Option<String> {
+    })
+ }
+ 
++#[must_use]
++pub fn sole_host(url: &str) -> Option<String> {
++   let mut found = url_hosts(url)?.into_iter();
++   match (found.next(), found.next()) {
++      (Some(UrlHost::Named(name)), None) => Some(name),
++      _ => None,
++   }
++}
++
+ /// Whether `url` is `original` with query pairs dropped, as tracker stripping
+ /// leaves it. Which pairs go is still a choice an attacker's link offers.
+ fn trimmed(original: &str, url: &str) -> bool {
+@@ -620,6 +629,33 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn a_host_is_named_alone_only_when_every_client_reads_the_same_one() {
++      assert_eq!(
++         sole_host("https://github.com/owner/repo/blob/main/plugin.js").as_deref(),
++         Some("github.com")
++      );
++      assert_eq!(
++         sole_host("https://Example.com:8443/plugin.js?v=2").as_deref(),
++         Some("example.com")
++      );
++      assert_eq!(
++         sole_host("https://github.com@raw-evil.example/p.js").as_deref(),
++         Some("raw-evil.example")
++      );
++      for spoofed in [
++         "https://raw-evil.example\\@github.com/p.js",
++         "https://github.com\\raw-evil.example/p.js",
++         "https://git\thub.com/p.js",
++         "https://%67ithub.com/p.js",
++         "https://[::1]/p.js",
++         "plugin.js",
++         "the code editor",
++      ] {
++         assert_eq!(sole_host(spoofed), None, "{spoofed}");
++      }
++   }
++
+    #[test]
+    fn only_web_urls_count_as_pictures() {
+       assert!(web_url("https://example.com/a.png"));
+diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
+index 26420a0b..d77e0123 100644
+--- a/crates/runtime/src/remote.rs
++++ b/crates/runtime/src/remote.rs
+@@ -49,6 +49,7 @@ use crate::{
+ };
+ 
+ pub const ADDR: &str = "127.0.0.1:4242";
++const SHELL_ORIGIN: &str = "debug-shell";
+ const MAX_BODY: usize = 4 << 20;
+ const MAX_EVENTS_LOG: usize = 256;
+ 
+@@ -851,13 +852,10 @@ pub enum Done<'a> {
+ 
+ /// Installs a JS bundle, or a wasm component by its magic bytes.
+ fn install(name: &str, body: &[u8]) -> Reply {
+-   let saved = if body.starts_with(crate::WASM_MAGIC) {
+-      crate::save_wasm(name, body)
+-   } else {
+-      save_js(name, body)
+-   };
++   let saved =
++      crate::stage(name.to_owned(), body.to_vec(), SHELL_ORIGIN).and_then(crate::confirm_install);
+    match saved {
+-      Ok(()) => {
++      Ok(_) => {
+          crate::refresh_settings();
+          ok_json(&Done::Installed(name))
+       },
+@@ -870,15 +868,6 @@ fn install(name: &str, body: &[u8]) -> Reply {
+    }
+ }
+ 
+-fn save_js(name: &str, body: &[u8]) -> Result<(), crate::Error> {
+-   let source = String::from_utf8(body.to_vec()).map_err(|_| {
+-      crate::Error::NotUtf8 {
+-         url: name.to_owned(),
+-      }
+-   })?;
+-   crate::save_source(name, source)
+-}
+-
+ fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
+    let (raw_name, action) = rest
+       .split_once('/')
+@@ -928,7 +917,7 @@ fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
+          if let Err(error) = crate::try_set_enabled(name, enabled) {
+             let status = match error {
+                crate::ToggleError::Missing => "404 Not Found",
+-               crate::ToggleError::Unsupported => "409 Conflict",
++               crate::ToggleError::Unsupported | crate::ToggleError::Unapproved => "409 Conflict",
+             };
+             return err(status, &error.to_string());
+          }
+@@ -990,7 +979,11 @@ fn catalog_install(body: &[u8]) -> Reply {
+    let Ok(req) = serde_json::from_slice::<InstallRequest>(body) else {
+       return err("400 Bad Request", "expected JSON with a url");
+    };
+-   match crate::install(&req.url) {
++   let installed = crate::stage_install(&req.url).and_then(|mut pending| {
++      SHELL_ORIGIN.clone_into(&mut pending.origin);
++      crate::confirm_install(pending)
++   });
++   match installed {
+       Ok(installed) => {
+          crate::refresh_settings();
+          ok_json(&Done::Installed(&installed.name))
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 12b77b22..fac59dfb 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -313,6 +313,7 @@ type Job = Box<
+ /// or start that a stop or another start overtook never publishes.
+ enum Lifecycle {
+    Unsupported { requested: bool },
++   Unapproved { requested: bool },
+    Off,
+    Starting { token: u64, traps: u32 },
+    Running { session: Arc<Session>, traps: u32 },
+@@ -325,7 +326,7 @@ fn token() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+ }
+ 
+-#[derive(Clone)]
++#[derive(Clone, PartialEq, Eq)]
+ pub(super) enum Source {
+    File { path: PathBuf, sha256: [u8; 32] },
+    Bytes(Arc<[u8]>),
+@@ -376,6 +377,18 @@ pub(super) struct Checked {
+    permissions: Permissions,
+ }
+ 
++impl Checked {
++   pub(super) fn reaches(&self, grants: &BTreeSet<String>) -> bool {
++      self
++         .permissions
++         .declared()
++         .iter()
++         .map(ToString::to_string)
++         .collect::<BTreeSet<_>>()
++         == *grants
++   }
++}
++
+ pub(super) struct PreparedBundled {
+    source:  Source,
+    choices: Choices,
+@@ -388,6 +401,7 @@ enum Code {
+    Deferred,
+    /// Targets another platform.
+    Foreign,
++   Unapproved,
+ }
+ 
+ pub struct Host {
+@@ -779,12 +793,11 @@ impl Host {
+          }),
+          source,
+          header,
+-         state: Mutex::new(if matches!(code, Code::Foreign) {
+-            Lifecycle::Unsupported { requested }
+-         } else if requested {
+-            Lifecycle::Starting { token, traps: 0 }
+-         } else {
+-            Lifecycle::Off
++         state: Mutex::new(match code {
++            Code::Foreign => Lifecycle::Unsupported { requested },
++            Code::Unapproved => Lifecycle::Unapproved { requested },
++            _ if requested => Lifecycle::Starting { token, traps: 0 },
++            _ => Lifecycle::Off,
+          }),
+       });
+       let previous = lock(&self.plugins).insert(name.to_owned(), Arc::clone(&plugin));
+@@ -951,6 +964,25 @@ impl Host {
+          .map(|plugin| Arc::clone(&plugin.shared.permissions))
+    }
+ 
++   fn installed(&self, plugin: &Plugin) -> bool {
++      lock(&self.bundled)
++         .get(&plugin.shared.name)
++         .is_none_or(|bundled| *bundled != plugin.source)
++   }
++
++   fn list_unapproved(&'static self, name: &str, source: Source, bytes: &[u8], choices: Choices) {
++      let Some(state) = crate::state() else {
++         return;
++      };
++      let checked = Checked {
++         manifest:    manifest(bytes).unwrap_or_default(),
++         code:        Code::Unapproved,
++         permissions: grants_of(name, bytes)
++            .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new())),
++      };
++      self.load_checked(name, source, choices, checked, state.storage_path(name));
++   }
++
+    #[must_use]
+    pub fn owns(&self, name: &str) -> bool {
+       lock(&self.plugins).contains_key(name)
+@@ -969,6 +1001,9 @@ impl Host {
+       if !plugin.header.platform.supported() {
+          return Err(crate::ToggleError::Unsupported);
+       }
++      if matches!(*lock(&plugin.state), Lifecycle::Unapproved { .. }) {
++         return Err(crate::ToggleError::Unapproved);
++      }
+       if !enabled {
+          plugin.stop(Lifecycle::Off);
+          return Ok(());
+@@ -998,8 +1033,14 @@ impl Host {
+       for (name, bytes) in bundled {
+          let source = self.store_bundled(&bytes);
+          lock(&self.bundled).insert(name.clone(), source.clone());
++         if crate::engine().is_some_and(|engine| engine.source(&name).is_some()) {
++            log::info!("{name}: the installed .js copy replaces the one that ships with Plumecord");
++            continue;
++         }
+          found.insert(name, Ok((source, bytes)));
+       }
++      let ledger = crate::ledger();
++      let mut unapproved = Vec::new();
+       for path in std::fs::read_dir(dir)
+          .into_iter()
+          .flatten()
+@@ -1014,12 +1055,33 @@ impl Host {
+          else {
+             continue;
+          };
+-         if crate::is_bundled(&name) {
+-            log::warn!("{name}: left out, a plugin of that name ships with Plumecord");
+-            continue;
++         match std::fs::read(&path) {
++            Ok(bytes) if !crate::approved(&ledger, &name, &bytes) => {
++               if crate::is_bundled(&name) {
++                  log::warn!(
++                     "{name}: left out, replacing a plugin that ships with Plumecord needs your \
++                      approval"
++                  );
++               } else if crate::engine().is_some_and(|engine| engine.source(&name).is_some()) {
++                  log::warn!("{name}: the .wasm copy is not approved, the .js one stays");
++               } else {
++                  log::warn!("{name}: not approved, review it in Plugins before it runs");
++                  unapproved.push((name, Source::file(path, &bytes), bytes));
++               }
++            },
++            Ok(bytes) => {
++               found.insert(name, Ok((Source::file(path, &bytes), bytes)));
++            },
++            Err(err) if found.contains_key(&name) => {
++               log::error!(
++                  "{}: {err}, the bundled plugin loads instead",
++                  path.display()
++               );
++            },
++            Err(err) => {
++               found.insert(name, Err(err));
++            },
+          }
+-         let entry = std::fs::read(&path).map(|bytes| (Source::file(path, &bytes), bytes));
+-         found.insert(name, entry);
+       }
+       let mut saved = SavedChoices::read(choices_path);
+       // No plugin starts without its choices, so none is compiled for nothing.
+@@ -1053,6 +1115,10 @@ impl Host {
+             Err(err) => log::error!("{err}, loading the other plugins"),
+          }
+       }
++      for (name, source, bytes) in unapproved {
++         let choices = saved.as_mut().map_or_default(|saved| saved.take(&name));
++         self.list_unapproved(&name, source, &bytes, choices);
++      }
+       names
+    }
+ 
+@@ -1064,7 +1130,10 @@ impl Host {
+       let token = token();
+       let old = {
+          let mut state = lock(&plugin.state);
+-         if matches!(*state, Lifecycle::Off | Lifecycle::Unsupported { .. }) {
++         if matches!(
++            *state,
++            Lifecycle::Off | Lifecycle::Unsupported { .. } | Lifecycle::Unapproved { .. }
++         ) {
+             return;
+          }
+          std::mem::replace(&mut *state, Lifecycle::Starting { token, traps: 0 })
+@@ -1180,7 +1249,7 @@ impl Plugin {
+ 
+    fn requested(&self) -> bool {
+       match *lock(&self.state) {
+-         Lifecycle::Unsupported { requested } => requested,
++         Lifecycle::Unsupported { requested } | Lifecycle::Unapproved { requested } => requested,
+          Lifecycle::Off => false,
+          _ => true,
+       }
+@@ -1289,6 +1358,7 @@ impl Plugin {
+       let chosen = lock(&self.shared.chosen).clone();
+       let state = match &*lock(&self.state) {
+          Lifecycle::Unsupported { requested } => PluginState::Unsupported { requested: *requested },
++         Lifecycle::Unapproved { requested } => PluginState::Unapproved { requested: *requested },
+          Lifecycle::Off => PluginState::Off,
+          Lifecycle::Failed(error) => PluginState::Failed(error.clone()),
+          _ => PluginState::On,
+@@ -1296,7 +1366,7 @@ impl Plugin {
+       PluginInfo {
+          name: self.shared.name.clone(),
+          state,
+-         installed: !crate::is_bundled(&self.shared.name),
++         installed: host().is_none_or(|host| host.installed(self)),
+          header: self.header.clone(),
+          settings: specs
+             .iter()
+@@ -1437,6 +1507,10 @@ pub fn version_of(bytes: &[u8]) -> Option<String> {
+    manifest(bytes)?.version
+ }
+ 
++pub(super) fn runnable(name: &str, bytes: &[u8]) -> Result<(), WasmError> {
++   vet(name, bytes).map(drop)
++}
++
+ /// The manifest of `bytes`, or why this Sunbird can't run them as plugin
+ /// `name`.
+ fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
+@@ -1495,9 +1569,12 @@ mod platform_tests {
+    }
+ 
+    fn foreign_component(extra: &str) -> Vec<u8> {
+-      let manifest = format!(
++      component(&format!(
+          "{{\"platform\":\"unknown\", \"enabled\":false, \"description\":\"{extra}\"}}"
+-      );
++      ))
++   }
++
++   fn component(manifest: &str) -> Vec<u8> {
+       let mut section = Vec::with_capacity(17 + manifest.len());
+       section.push(16);
+       section.extend_from_slice(b"sunbird:manifest");
+@@ -1553,4 +1630,33 @@ mod platform_tests {
+ 
+       let _ = std::fs::remove_dir_all(&dir);
+    }
++
++   #[test]
++   fn unapproved_plugin_file_stays_off_at_start() {
++      let (_guard, state) = crate::tests::started();
++      let dir = state.plugins_dir();
++      let bytes = component("{\"enabled\":true}");
++      std::fs::write(dir.join("dropped-part.wasm"), &bytes).unwrap();
++      std::fs::write(dir.join(format!("{}.wasm", crate::tests::SHIPPED)), &bytes).unwrap();
++      let host = start(&state.home).unwrap();
++      let started = host.load_installed(&dir, &state.choices_path(), BTreeMap::new());
++      assert_eq!(started, Vec::<String>::new());
++      assert!(host.plugin(crate::tests::SHIPPED).is_none());
++      let plugin = host.plugin("dropped-part").unwrap();
++      let unapproved = || {
++         matches!(plugin.info().state, PluginState::Unapproved {
++            requested: true,
++         }) && plugin.session().is_none()
++      };
++      assert!(unapproved() && plugin.info().installed);
++      for enabled in [true, false] {
++         assert!(matches!(
++            host.set_enabled("dropped-part", enabled),
++            Err(crate::ToggleError::Unapproved)
++         ));
++      }
++      host.reload("dropped-part");
++      assert!(unapproved());
++      host.unload("dropped-part");
++   }
+ }

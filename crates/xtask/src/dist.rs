@@ -3,55 +3,89 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use plumecord_manifest::{Backend, Index, Status, build_index, parse};
 use plumecord_update::{TrustStore, asset_name};
-use serde_json::Value;
 
+use crate::module::crates;
+use crate::new_module::sunbird_plugin_grants;
 use crate::release::{build_manifest, key_changes, write_manifest};
 use crate::sunbird::{io_err, root, with_patched_at};
 use crate::{DistArgs, XtaskError};
 
 pub(crate) const TARGET: &str = "x86_64-pc-windows-msvc";
-const MODULES: &str = "crates/xtask/modules.json";
+const PAID_TWEAKS: [&str; 2] = ["UnlockStreamQuality", "SuperReactions"];
 const BINARIES: [(&str, &str); 2] = [
     ("phoenix-inject.exe", "plumecord.exe"),
     ("phoenix.dll", "plumecord.dll"),
 ];
 
-fn plugin_name(value: &Value) -> Option<String> {
-    let name = value.as_str()?;
-    let valid = !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    valid.then(|| name.to_owned())
+pub fn load_modules(dir: &Path) -> Result<Index, XtaskError> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(io_err(dir.display().to_string()))?
+        .flatten()
+        .map(|entry| entry.path().join("module.toml"))
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    let modules = paths
+        .iter()
+        .map(|path| {
+            let text = fs::read_to_string(path).map_err(io_err(path.display().to_string()))?;
+            parse(&text).map_err(|err| XtaskError::Modules(format!("{}: {err}", path.display())))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    build_index(modules).map_err(|err| XtaskError::Modules(format!("{}: {err}", dir.display())))
 }
 
-pub fn plugin_allowlist(modules_json: &Path) -> Result<BTreeSet<String>, XtaskError> {
-    let bytes = fs::read(modules_json).map_err(io_err(modules_json.display().to_string()))?;
-    let json: Value = serde_json::from_slice(&bytes)?;
-    let invalid = |what: String| XtaskError::Modules(format!("{}: {what}", modules_json.display()));
-    let modules = json["modules"]
-        .as_array()
-        .ok_or_else(|| invalid("modules is not a list".to_owned()))?;
-    let mut names = BTreeSet::new();
-    for module in modules {
-        let folded = &module["sunbirdPluginsFoldedIn"];
-        let Some(list) = folded.as_array() else {
-            if folded.is_null() {
-                continue;
-            }
-            return Err(invalid(format!(
-                "sunbirdPluginsFoldedIn {folded} is not a list"
-            )));
+#[must_use]
+pub fn plugin_allowlist(index: &Index) -> BTreeSet<String> {
+    index
+        .modules
+        .iter()
+        .flat_map(|module| &module.toggles)
+        .filter(|toggle| toggle.status == Status::Shipped)
+        .filter_map(|toggle| match &toggle.backend {
+            Backend::SunbirdPlugin { name, .. } => Some(name.clone()),
+            Backend::Module => None,
+        })
+        .collect()
+}
+
+pub fn cross_check(index: &Index, plugins_dir: &Path) -> Result<(), XtaskError> {
+    let mut problems = Vec::new();
+    for toggle in index.modules.iter().flat_map(|module| &module.toggles) {
+        let Backend::SunbirdPlugin { name, grants } = &toggle.backend else {
+            continue;
         };
-        for value in list {
-            names.insert(
-                plugin_name(value)
-                    .ok_or_else(|| invalid(format!("{value} is not a plugin name")))?,
-            );
+        let id = &toggle.id;
+        let path = plugins_dir.join(name).join("src/lib.rs");
+        let Ok(source) = fs::read_to_string(&path) else {
+            if toggle.status == Status::Shipped {
+                problems.push(format!(
+                    "toggle {id}: Sunbird plugin `{name}` has no {}",
+                    path.display()
+                ));
+            }
+            continue;
+        };
+        match sunbird_plugin_grants(&source) {
+            Ok(actual) if actual == *grants => {}
+            Ok(actual) => problems.push(format!(
+                "toggle {id} declares grants {grants:?} but Sunbird plugin `{name}` asks for {actual:?}"
+            )),
+            Err(why) => problems.push(format!("toggle {id}: {}: {why}", path.display())),
+        }
+        if !toggle.paid_unlock && PAID_TWEAKS.iter().any(|tweak| source.contains(tweak)) {
+            problems.push(format!(
+                "toggle {id} is backed by `{name}`, which unlocks a paid feature, so it must be a paid-unlock"
+            ));
         }
     }
-    Ok(names)
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(XtaskError::Modules(problems.join("\n")))
+    }
 }
 
 pub(crate) fn run(command: &mut Command) -> Result<(), XtaskError> {
@@ -81,7 +115,7 @@ fn copy(from: &Path, to: &Path) -> Result<(), XtaskError> {
         .map_err(io_err(format!("{} -> {}", from.display(), to.display())))
 }
 
-fn build(tree: &Path, target: &Path, plugins: &[&String], files: &Path) -> Result<(), XtaskError> {
+fn build(tree: &Path, target: &Path, plugins: &[PathBuf], files: &Path) -> Result<(), XtaskError> {
     cargo(
         tree,
         target,
@@ -109,7 +143,7 @@ fn build(tree: &Path, target: &Path, plugins: &[&String], files: &Path) -> Resul
         .current_dir(tree)
         .env("CARGO_TARGET_DIR", target)
         .env_remove("RUSTUP_TOOLCHAIN")
-        .args(plugins.iter().map(|name| tree.join("plugins").join(name)))
+        .args(plugins)
         .arg("--out")
         .arg(files.join("plugins")))
 }
@@ -130,20 +164,28 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     }
     let keys = key_changes(&args.add_key, &args.revoke_key)?;
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
-    let allowed = plugin_allowlist(&root.join(MODULES))?;
+    let modules = root.join("modules");
+    let index = load_modules(&modules)?;
+    let mut plugins: Vec<PathBuf> = crates(&modules);
     let out = std::path::absolute(args.out.clone().unwrap_or_else(|| root.join("dist")))
         .map_err(io_err("dist output directory"))?;
     let (files, release) = (out.join("files"), out.join("release"));
     reset(&files)?;
     reset(&release)?;
     let target = root.join("target/sunbird");
-    let skipped = with_patched_at(root.join("target/sunbird-tree"), |tree| {
-        let (present, skipped): (Vec<&String>, Vec<&String>) = allowed
-            .iter()
-            .partition(|name| tree.join("plugins").join(name).join("Cargo.toml").is_file());
-        build(tree, &target, &present, &files)?;
-        Ok(skipped.into_iter().cloned().collect::<Vec<_>>())
+    with_patched_at(root.join("target/sunbird-tree"), |tree| {
+        let sunbird = tree.join("plugins");
+        cross_check(&index, &sunbird)?;
+        plugins.extend(
+            plugin_allowlist(&index)
+                .iter()
+                .map(|name| sunbird.join(name)),
+        );
+        build(tree, &target, &plugins, &files)
     })?;
+    let modules_json = files.join("modules.json");
+    fs::write(&modules_json, index.to_json())
+        .map_err(io_err(modules_json.display().to_string()))?;
     let manifest = build_manifest(
         &files,
         args.channel,
@@ -160,13 +202,6 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
         )?;
     }
     let path = write_manifest(&release, &manifest)?;
-    if !skipped.is_empty() {
-        println!(
-            "Skipped {} folded-in plugins that are not Sunbird plugins: {}",
-            skipped.len(),
-            skipped.join(", ")
-        );
-    }
     println!(
         "Wrote {} ({} files). Sign it offline, then upload {}",
         path.display(),

@@ -1,0 +1,47 @@
+use std::collections::BTreeSet;
+
+use crate::model::Risk;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestError {
+    #[error("malformed manifest: {0}")]
+    Parse(String),
+    #[error("malformed id `{0}`")]
+    BadId(String),
+    #[error("toggle `{0}` is declared twice")]
+    DuplicateToggle(String),
+    #[error("toggle `{0}` has no risk label")]
+    EmptyRisk(String),
+    #[error("toggle `{0}` mixes cosmetic with other risk labels")]
+    CosmeticMixed(String),
+    #[error("toggle `{0}` is a paid unlock, so it must default off and carry account-risk")]
+    PaidUnlock(String),
+    #[error("toggle `{0}` carries account-risk, so it must default off")]
+    AccountRiskOn(String),
+    #[error(
+        "toggle `{toggle}` is missing the risk labels {} its grants need",
+        labels(missing)
+    )]
+    RiskBelowGrants {
+        toggle: String,
+        missing: BTreeSet<Risk>,
+    },
+    #[error("`{0}` asks for the native grant, which no module gets")]
+    NativeGrant(String),
+    #[error("`{0}` is excluded from Plumecord")]
+    Excluded(String),
+    #[error("module `{0}` is listed twice")]
+    DuplicateModule(String),
+    #[error("Sunbird plugin `{0}` backs more than one toggle")]
+    PluginClaimedTwice(String),
+    #[error("unsupported index schema {0}")]
+    SchemaUnsupported(u32),
+}
+
+fn labels(risks: &BTreeSet<Risk>) -> String {
+    risks
+        .iter()
+        .map(|risk| risk.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}

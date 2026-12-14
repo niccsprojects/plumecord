@@ -3,6 +3,8 @@
 pub mod audit;
 pub mod commits;
 pub mod dist;
+pub mod module;
+pub mod new_module;
 pub mod patched;
 pub mod release;
 pub mod sunbird;
@@ -37,6 +39,31 @@ pub enum Command {
     Dist(DistArgs),
     #[command(about = "Check commit messages against the convention")]
     Commits(CommitsArgs),
+    #[command(about = "Scaffold a module under modules/")]
+    NewModule(NewModuleArgs),
+    #[command(subcommand, about = "Work with the modules under modules/")]
+    Module(ModuleCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct NewModuleArgs {
+    #[arg(help = "Module id, prefilled from the module map when it names a module there")]
+    pub slug: String,
+    #[arg(long, help = "Display name, overrides the module map")]
+    pub name: Option<String>,
+    #[arg(long, help = "Write only module.toml")]
+    pub manifest_only: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModuleCmd {
+    #[command(about = "Validate every module.toml and check it against the Sunbird plugins")]
+    Check,
+    #[command(about = "Run module tests on Sunbird's plugin harness (Linux or macOS)")]
+    Test {
+        #[arg(help = "Modules or tests to run, all when empty")]
+        names: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -188,6 +215,9 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Sign(args) => release::sign_command(args),
         Command::Dist(args) => dist::dist(args, &plumecord_update::TrustStore::pinned()),
         Command::Commits(args) => commits::run(&args.range),
+        Command::NewModule(args) => new_module::run(args),
+        Command::Module(ModuleCmd::Check) => module::check(),
+        Command::Module(ModuleCmd::Test { names }) => module::test(names),
     }
 }
 
@@ -199,5 +229,20 @@ mod tests {
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_the_module_commands() {
+        let cli = Cli::try_parse_from(["xtask", "new-module", "demo", "--manifest-only"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::NewModule(NewModuleArgs { slug, name: None, manifest_only: true }) if slug == "demo"
+        ));
+        let cli = Cli::try_parse_from(["xtask", "module", "test", "a", "b"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Module(ModuleCmd::Test { names }) if names == ["a", "b"])
+        );
+        let cli = Cli::try_parse_from(["xtask", "module", "check"]).unwrap();
+        assert!(matches!(cli.command, Command::Module(ModuleCmd::Check)));
     }
 }

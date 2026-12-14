@@ -1,0 +1,372 @@
+use std::collections::BTreeSet;
+
+use plumecord_manifest::{
+    Backend, EXCLUDED, Grant, ManifestError, Risk, Source, Status, Tier, Upstream, parse,
+    required_risks,
+};
+
+fn manifest(id: &str, grants: &str, toggles: &str) -> String {
+    format!(
+        "id = \"{id}\"\nname = \"Privacy Shield\"\nsummary = \"Keeps Discord from watching you\"\n\
+         tier = \"P0\"\nversion = \"0.1.0\"\nauthors = [\"Plumecord contributors\"]\n\
+         grants = [{grants}]\n{toggles}"
+    )
+}
+
+fn toggle(id: &str, body: &str) -> String {
+    format!(
+        "\n[[toggle]]\nid = \"{id}\"\ntitle = \"Title\"\ndescription = \"Text\"\n\
+         status = \"shipped\"\n{body}\n"
+    )
+}
+
+fn cosmetic(id: &str) -> String {
+    toggle(id, "risk = [\"cosmetic\"]\ndefault = false")
+}
+
+fn plugin(id: &str, name: &str, grants: &str, risk: &str) -> String {
+    toggle(
+        id,
+        &format!(
+            "risk = [{risk}]\ndefault = false\n\
+             backend = {{ sunbird-plugin = {{ name = \"{name}\", grants = [{grants}] }} }}"
+        ),
+    )
+}
+
+fn single(body: &str) -> Result<plumecord_manifest::Module, ManifestError> {
+    parse(&manifest("privacy-shield", "", &toggle("Thing", body)))
+}
+
+#[test]
+fn parses_a_complete_manifest() {
+    let text = manifest(
+        "privacy-shield",
+        "\"gateway\"",
+        &format!(
+            "{}{}",
+            toggle(
+                "NoRPC",
+                "risk = [\"reads-data\"]\ndefault = true\n\
+                 upstream = { source = \"vencord\", plugin = \"NoRPC\", authors = [\"Cynthia\"] }",
+            ),
+            plugin(
+                "NoTrack",
+                "no-telemetry",
+                "\"discord_write\"",
+                "\"sends-requests\""
+            ),
+        ),
+    );
+    let module = parse(&text).unwrap();
+    assert_eq!(module.id.as_str(), "privacy-shield");
+    assert_eq!(module.name, "Privacy Shield");
+    assert_eq!(module.summary, "Keeps Discord from watching you");
+    assert_eq!(module.tier, Tier::P0);
+    assert_eq!(module.version, semver::Version::new(0, 1, 0));
+    assert_eq!(module.authors, ["Plumecord contributors"]);
+    assert_eq!(module.grants, BTreeSet::from([Grant::Gateway]));
+    assert_eq!(module.toggles.len(), 2);
+
+    let no_rpc = &module.toggles[0];
+    assert_eq!(no_rpc.id.as_str(), "NoRPC");
+    assert_eq!(no_rpc.title, "Title");
+    assert_eq!(no_rpc.description, "Text");
+    assert_eq!(no_rpc.risk, BTreeSet::from([Risk::ReadsData]));
+    assert!(no_rpc.default);
+    assert!(!no_rpc.paid_unlock);
+    assert_eq!(no_rpc.status, Status::Shipped);
+    assert_eq!(
+        no_rpc.upstream,
+        Some(Upstream {
+            source: Source::Vencord,
+            plugin: "NoRPC".into(),
+            authors: vec!["Cynthia".into()],
+        })
+    );
+    assert_eq!(no_rpc.backend, Backend::Module);
+
+    let no_track = &module.toggles[1];
+    assert_eq!(no_track.id.as_str(), "NoTrack");
+    assert_eq!(no_track.risk, BTreeSet::from([Risk::SendsRequests]));
+    assert_eq!(no_track.upstream, None);
+    assert_eq!(
+        no_track.backend,
+        Backend::SunbirdPlugin {
+            name: "no-telemetry".into(),
+            grants: BTreeSet::from([Grant::DiscordWrite]),
+        }
+    );
+}
+
+#[test]
+fn rejects_unknown_field() {
+    let top = format!("colour = \"red\"\n{}", manifest("a", "", &cosmetic("A")));
+    assert!(matches!(parse(&top), Err(ManifestError::Parse(_))));
+    let inner = manifest(
+        "a",
+        "",
+        &toggle("A", "risk = [\"cosmetic\"]\ndefault = false\nx = 1"),
+    );
+    assert!(matches!(parse(&inner), Err(ManifestError::Parse(_))));
+}
+
+#[test]
+fn rejects_bad_ids() {
+    let long = "a".repeat(49);
+    for id in ["Privacy Shield", "a--b", "", "-a", "a-", long.as_str()] {
+        assert_eq!(
+            parse(&manifest(id, "", &cosmetic("A"))),
+            Err(ManifestError::BadId(id.into())),
+            "{id:?}"
+        );
+    }
+    assert!(parse(&manifest(&"a".repeat(48), "", &cosmetic("A"))).is_ok());
+    let long = "A".repeat(65);
+    for id in [
+        "no track",
+        "",
+        "No-Track",
+        "3D",
+        "Self",
+        "type",
+        "fn",
+        long.as_str(),
+    ] {
+        assert_eq!(
+            parse(&manifest("a", "", &cosmetic(id))),
+            Err(ManifestError::BadId(id.into())),
+            "{id:?}"
+        );
+    }
+    assert!(parse(&manifest("a", "", &cosmetic(&"A".repeat(64)))).is_ok());
+    assert!(parse(&manifest("a", "", &cosmetic("D3"))).is_ok());
+    for name in ["No-Telemetry", "no_telemetry", "", "no telemetry"] {
+        assert_eq!(
+            parse(&manifest(
+                "a",
+                "",
+                &plugin("Fine", name, "", "\"cosmetic\"")
+            )),
+            Err(ManifestError::BadId(name.into())),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_duplicate_toggle_ids() {
+    let text = manifest("a", "", &format!("{}{}", cosmetic("A"), cosmetic("A")));
+    assert_eq!(
+        parse(&text),
+        Err(ManifestError::DuplicateToggle("A".into()))
+    );
+}
+
+#[test]
+fn rejects_cosmetic_mixed_with_other_labels() {
+    assert_eq!(
+        single("risk = [\"cosmetic\", \"reads-data\"]\ndefault = false"),
+        Err(ManifestError::CosmeticMixed("Thing".into()))
+    );
+}
+
+#[test]
+fn paid_unlock_must_be_off_and_account_risk() {
+    assert_eq!(
+        single("risk = [\"account-risk\"]\ndefault = true\npaid-unlock = true"),
+        Err(ManifestError::PaidUnlock("Thing".into()))
+    );
+    assert_eq!(
+        single("risk = [\"cosmetic\"]\ndefault = false\npaid-unlock = true"),
+        Err(ManifestError::PaidUnlock("Thing".into()))
+    );
+    let paid = single("risk = [\"account-risk\"]\ndefault = false\npaid-unlock = true").unwrap();
+    assert!(paid.toggles[0].paid_unlock);
+}
+
+#[test]
+fn account_risk_must_default_off() {
+    assert_eq!(
+        single("risk = [\"account-risk\"]\ndefault = true"),
+        Err(ManifestError::AccountRiskOn("Thing".into()))
+    );
+}
+
+#[test]
+fn risk_must_cover_grants() {
+    let below = |grants: &str, risk: &str| {
+        parse(&manifest(
+            "a",
+            "",
+            &plugin("Thing", "some-plugin", grants, risk),
+        ))
+    };
+    let missing = |risk: Risk| ManifestError::RiskBelowGrants {
+        toggle: "Thing".into(),
+        missing: BTreeSet::from([risk]),
+    };
+    assert_eq!(
+        below("\"discord_write\"", "\"reads-data\""),
+        Err(missing(Risk::SendsRequests))
+    );
+    assert_eq!(
+        below("\"http\"", "\"reads-data\""),
+        Err(missing(Risk::ThirdParty))
+    );
+    assert_eq!(
+        below("\"gateway\"", "\"sends-requests\""),
+        Err(missing(Risk::ReadsData))
+    );
+    assert!(below("\"gateway\", \"http\"", "\"reads-data\", \"third-party\"").is_ok());
+
+    let module_grants = manifest(
+        "a",
+        "\"http\"",
+        &toggle("Thing", "risk = [\"reads-data\"]\ndefault = false"),
+    );
+    assert_eq!(parse(&module_grants), Err(missing(Risk::ThirdParty)));
+
+    let plugin_ignores_module_grants = manifest(
+        "a",
+        "\"http\"",
+        &plugin("Thing", "some-plugin", "\"discord_read\"", "\"reads-data\""),
+    );
+    assert!(parse(&plugin_ignores_module_grants).is_ok());
+
+    assert_eq!(
+        required_risks(&BTreeSet::from([
+            Grant::Gateway,
+            Grant::Rewrite,
+            Grant::DiscordRead,
+            Grant::Messages,
+        ])),
+        BTreeSet::from([Risk::ReadsData])
+    );
+    assert_eq!(
+        required_risks(&BTreeSet::from([Grant::DiscordWrite, Grant::GatewaySend])),
+        BTreeSet::from([Risk::SendsRequests])
+    );
+    assert_eq!(
+        required_risks(&BTreeSet::from([Grant::Http])),
+        BTreeSet::from([Risk::ThirdParty])
+    );
+    assert!(required_risks(&BTreeSet::new()).is_empty());
+}
+
+#[test]
+fn native_grant_is_refused() {
+    assert_eq!(
+        parse(&manifest("a", "\"native\"", &cosmetic("A"))),
+        Err(ManifestError::NativeGrant("a".into()))
+    );
+    assert_eq!(
+        parse(&manifest(
+            "a",
+            "",
+            &plugin("Thing", "some-plugin", "\"native\"", "\"cosmetic\"")
+        )),
+        Err(ManifestError::NativeGrant("Thing".into()))
+    );
+}
+
+#[test]
+fn rejects_excluded_plugins() {
+    let upstream = |name: &str| {
+        toggle(
+            "Fine",
+            &format!(
+                "risk = [\"cosmetic\"]\ndefault = false\n\
+                 upstream = {{ source = \"equicord\", plugin = \"{name}\" }}"
+            ),
+        )
+    };
+    let excluded = |text: String, name: &str| {
+        assert_eq!(
+            parse(&text),
+            Err(ManifestError::Excluded(name.into())),
+            "{name:?}"
+        );
+    };
+    let pascal = |name: &str| -> String {
+        name.split('-')
+            .map(|part| part[..1].to_uppercase() + &part[1..])
+            .collect()
+    };
+    for &name in EXCLUDED {
+        let spellings = [
+            name.to_owned(),
+            name.to_uppercase(),
+            name.to_lowercase(),
+            pascal(name),
+        ];
+        for spelled in &spellings {
+            if spelled.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                excluded(manifest("a", "", &cosmetic(spelled)), spelled);
+            }
+            excluded(manifest("a", "", &upstream(spelled)), spelled);
+        }
+        let slug = name.to_lowercase();
+        excluded(
+            manifest("a", "", &plugin("Fine", &slug, "", "\"cosmetic\"")),
+            &slug,
+        );
+        if !slug.contains('-') {
+            excluded(manifest(&slug, "", &cosmetic("Fine")), &slug);
+        }
+    }
+    for name in ["EmojiSpam", "AlwaysSuper", "Questify", "Canary"] {
+        excluded(manifest("a", "", &cosmetic(name)), name);
+    }
+    for name in ["Fake Nitro", "fake_nitro", "fake-nitro", "Emoji Spam"] {
+        excluded(manifest("a", "", &upstream(name)), name);
+    }
+    for id in [
+        "questify",
+        "canary",
+        "fake-nitro",
+        "emoji-spam",
+        "always-super",
+    ] {
+        excluded(manifest(id, "", &cosmetic("Fine")), id);
+    }
+    excluded(
+        manifest("a", "", &plugin("Fine", "fake-nitro", "", "\"cosmetic\"")),
+        "fake-nitro",
+    );
+    assert!(parse(&manifest("a", "", &cosmetic("Canarywood"))).is_ok());
+    for name in ["F\u{430}ke Nitro", "", "Fake\tNitro", "Fake/Nitro"] {
+        assert_eq!(
+            parse(&manifest("a", "", &upstream(name))),
+            Err(ManifestError::BadId(name.into())),
+            "{name:?}"
+        );
+    }
+    assert!(parse(&manifest("a", "", &upstream("Better Folders_v2.1-x"))).is_ok());
+}
+
+#[test]
+fn planned_toggles_are_validated_too() {
+    let planned = |body: &str| {
+        parse(&manifest(
+            "a",
+            "",
+            &toggle("Later", body).replace("\"shipped\"", "\"planned\""),
+        ))
+    };
+    assert_eq!(
+        planned("risk = []\ndefault = false"),
+        Err(ManifestError::EmptyRisk("Later".into()))
+    );
+    assert_eq!(
+        planned("risk = [\"account-risk\"]\ndefault = true\npaid-unlock = true"),
+        Err(ManifestError::PaidUnlock("Later".into()))
+    );
+    assert_eq!(
+        planned("risk = [\"cosmetic\"]\ndefault = false")
+            .unwrap()
+            .toggles[0]
+            .status,
+        Status::Planned
+    );
+}
