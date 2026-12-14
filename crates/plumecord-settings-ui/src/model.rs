@@ -1,0 +1,330 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use plumecord_manifest::{Backend, Grant, Index, Module, Risk, Source, Status, Toggle, Upstream};
+
+use crate::search::matches;
+
+pub const ACCOUNT_RISK_WARNING: &str = "This turns on something Discord sells or restricts. Discord can see that your client is modified, and using this can put your account at risk. Turn it on anyway?";
+
+const NEEDS_REVIEW: &str = "Needs review after an engine update";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginView {
+    pub name: String,
+    pub on: bool,
+    pub error: Option<String>,
+    pub bundled: bool,
+    pub grants: BTreeSet<Grant>,
+    pub switches: BTreeMap<String, bool>,
+    pub unavailable: BTreeMap<String, String>,
+    pub has_settings: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Snapshot<'a> {
+    pub index: &'a Index,
+    pub plugins: &'a [PluginView],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleCard {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub on: usize,
+    pub total: usize,
+    pub unavailable: usize,
+    pub risks: Vec<Risk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToggleState {
+    Off,
+    On,
+    Unavailable(String),
+    Blocked(String),
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Plugin(String),
+    ModuleSwitch { plugin: String, key: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToggleRow {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub risks: Vec<Risk>,
+    pub state: ToggleState,
+    pub credit: Option<String>,
+    pub confirm_on: bool,
+    pub has_settings: bool,
+    pub enabled: bool,
+    pub target: Target,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    SetEnabled {
+        plugin: String,
+        on: bool,
+    },
+    SetSwitch {
+        plugin: String,
+        key: String,
+        on: bool,
+    },
+}
+
+impl<'a> Snapshot<'a> {
+    fn plugin(&self, name: &str) -> Option<&'a PluginView> {
+        self.plugins.iter().find(|plugin| plugin.name == name)
+    }
+
+    fn module(&self, id: &str) -> Option<&'a Module> {
+        self.index
+            .modules
+            .iter()
+            .find(|module| module.id.as_str() == id)
+    }
+}
+
+fn shipped(module: &Module) -> impl Iterator<Item = &Toggle> {
+    module
+        .toggles
+        .iter()
+        .filter(|toggle| toggle.status == Status::Shipped)
+}
+
+fn backing<'a>(module: &'a Module, toggle: &'a Toggle) -> (&'a str, &'a BTreeSet<Grant>) {
+    match &toggle.backend {
+        Backend::Module => (module.id.as_str(), &module.grants),
+        Backend::SunbirdPlugin { name, grants } => (name, grants),
+    }
+}
+
+fn switch_on(view: &PluginView, toggle: &Toggle) -> bool {
+    view.switches
+        .get(toggle.id.as_str())
+        .copied()
+        .unwrap_or(toggle.default)
+}
+
+fn state(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleState {
+    let (name, declared) = backing(module, toggle);
+    let Some(view) = snapshot.plugin(name) else {
+        return ToggleState::Missing;
+    };
+    if !exceeds(declared, &view.grants).is_empty() {
+        return ToggleState::Blocked(NEEDS_REVIEW.to_owned());
+    }
+    let module_switch = toggle.backend == Backend::Module;
+    if module_switch && !switch_on(view, toggle) {
+        return ToggleState::Off;
+    }
+    if let Some(error) = &view.error {
+        return ToggleState::Unavailable(error.clone());
+    }
+    if !view.on {
+        return ToggleState::Off;
+    }
+    match view.unavailable.get(toggle.id.as_str()) {
+        Some(reason) if module_switch => ToggleState::Unavailable(reason.clone()),
+        _ => ToggleState::On,
+    }
+}
+
+fn credit(upstream: &Upstream) -> String {
+    let source = match upstream.source {
+        Source::Vencord => "Vencord",
+        Source::Equicord => "Equicord",
+        Source::Sunbird => "Sunbird",
+    };
+    if upstream.authors.is_empty() {
+        format!("From {} ({source})", upstream.plugin)
+    } else {
+        format!(
+            "From {} by {} ({source})",
+            upstream.plugin,
+            upstream.authors.join(", ")
+        )
+    }
+}
+
+fn row(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleRow {
+    let (name, _) = backing(module, toggle);
+    let view = snapshot.plugin(name);
+    ToggleRow {
+        id: toggle.id.0.clone(),
+        title: toggle.title.clone(),
+        description: toggle.description.clone(),
+        risks: toggle.risk.iter().copied().collect(),
+        state: state(snapshot, module, toggle),
+        credit: toggle.upstream.as_ref().map(credit),
+        confirm_on: toggle.risk.contains(&Risk::AccountRisk),
+        has_settings: view.is_some_and(|view| view.has_settings),
+        enabled: view.is_some_and(|view| {
+            (view.on || view.error.is_some())
+                && (toggle.backend != Backend::Module || switch_on(view, toggle))
+        }),
+        target: match &toggle.backend {
+            Backend::Module => Target::ModuleSwitch {
+                plugin: module.id.0.clone(),
+                key: toggle.id.0.clone(),
+            },
+            Backend::SunbirdPlugin { name, .. } => Target::Plugin(name.clone()),
+        },
+    }
+}
+
+fn hit(module: &Module, toggle: &Toggle, query: &str) -> bool {
+    let mut fields = vec![
+        module.name.as_str(),
+        module.summary.as_str(),
+        toggle.title.as_str(),
+        toggle.id.as_str(),
+    ];
+    fields.extend(
+        toggle
+            .upstream
+            .as_ref()
+            .map(|upstream| upstream.plugin.as_str()),
+    );
+    if let Backend::SunbirdPlugin { name, .. } = &toggle.backend {
+        fields.push(name);
+    }
+    matches(query, &fields)
+}
+
+#[must_use]
+pub fn cards(snapshot: &Snapshot<'_>, query: &str) -> Vec<ModuleCard> {
+    snapshot
+        .index
+        .modules
+        .iter()
+        .filter(|module| shipped(module).any(|toggle| hit(module, toggle, query)))
+        .map(|module| {
+            let rows: Vec<_> = shipped(module)
+                .map(|toggle| row(snapshot, module, toggle))
+                .collect();
+            let count = |wanted: fn(&ToggleState) -> bool| {
+                rows.iter().filter(|row| wanted(&row.state)).count()
+            };
+            ModuleCard {
+                id: module.id.0.clone(),
+                name: module.name.clone(),
+                summary: module.summary.clone(),
+                on: count(|state| *state == ToggleState::On),
+                total: rows.len(),
+                unavailable: count(|state| {
+                    matches!(state, ToggleState::Unavailable(_) | ToggleState::Blocked(_))
+                }),
+                risks: rows
+                    .iter()
+                    .flat_map(|row| row.risks.iter().copied())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn page(snapshot: &Snapshot<'_>, module: &str, query: &str) -> Option<Vec<ToggleRow>> {
+    let module = snapshot.module(module)?;
+    Some(
+        shipped(module)
+            .filter(|toggle| hit(module, toggle, query))
+            .map(|toggle| row(snapshot, module, toggle))
+            .collect(),
+    )
+}
+
+#[must_use]
+pub fn third_party<'a>(snapshot: &Snapshot<'a>) -> Vec<&'a PluginView> {
+    snapshot
+        .plugins
+        .iter()
+        .filter(|plugin| {
+            snapshot.index.toggle_for_plugin(&plugin.name).is_none()
+                && (snapshot.module(&plugin.name).is_none() || !plugin.bundled)
+        })
+        .collect()
+}
+
+fn siblings<'a>(module: Option<&'a Module>, key: &'a str) -> impl Iterator<Item = &'a Toggle> {
+    module
+        .into_iter()
+        .flat_map(shipped)
+        .filter(move |toggle| toggle.backend == Backend::Module && toggle.id.as_str() != key)
+}
+
+#[must_use]
+pub fn calls(snapshot: &Snapshot<'_>, target: &Target, on: bool) -> Vec<Call> {
+    let (plugin, key) = match target {
+        Target::Plugin(plugin) => {
+            return vec![Call::SetEnabled {
+                plugin: plugin.clone(),
+                on,
+            }];
+        }
+        Target::ModuleSwitch { plugin, key } => (plugin, key),
+    };
+    let view = snapshot.plugin(plugin);
+    let module = snapshot.module(plugin);
+    let running = view.is_some_and(|view| view.on);
+    let set = Call::SetSwitch {
+        plugin: plugin.clone(),
+        key: key.clone(),
+        on,
+    };
+    let enabled = |on| Call::SetEnabled {
+        plugin: plugin.clone(),
+        on,
+    };
+    if on {
+        if running {
+            return vec![set];
+        }
+        let mut calls: Vec<Call> = siblings(module, key)
+            .filter(|toggle| {
+                toggle.default
+                    && view.is_none_or(|view| !view.switches.contains_key(toggle.id.as_str()))
+            })
+            .map(|toggle| Call::SetSwitch {
+                plugin: plugin.clone(),
+                key: toggle.id.0.clone(),
+                on: false,
+            })
+            .collect();
+        calls.extend([enabled(true), set]);
+        return calls;
+    }
+    let others_on =
+        view.is_some_and(|view| siblings(module, key).any(|toggle| switch_on(view, toggle)));
+    if running && !others_on {
+        vec![set, enabled(false)]
+    } else {
+        vec![set]
+    }
+}
+
+#[must_use]
+pub fn exceeds(declared: &BTreeSet<Grant>, actual: &BTreeSet<Grant>) -> BTreeSet<Grant> {
+    actual.difference(declared).copied().collect()
+}
+
+#[must_use]
+pub const fn risk_label(risk: Risk) -> &'static str {
+    match risk {
+        Risk::Cosmetic => "Cosmetic",
+        Risk::ReadsData => "Reads data",
+        Risk::SendsRequests => "Sends requests",
+        Risk::ThirdParty => "Third-party service",
+        Risk::AccountRisk => "Account risk",
+    }
+}
