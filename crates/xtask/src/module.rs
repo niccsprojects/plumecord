@@ -7,7 +7,7 @@ use plumecord_manifest::{Grant, Index};
 use crate::XtaskError;
 use crate::dist::{cross_check, load_modules, run};
 use crate::reach::{check_reach, declared};
-use crate::sunbird::{io_err, root, with_patched_at};
+use crate::sunbird::{io_err, root, with_patched, with_patched_at};
 
 const HARNESS: &str = "tools/module-harness";
 
@@ -195,7 +195,9 @@ pub fn check() -> Result<(), XtaskError> {
     refuse_unsafe(&crates(&modules))?;
     let index = load_modules(&modules)?;
     refuse_sends(&index, &modules)?;
-    cross_check(&index, &root.join("vendor/sunbird/plugins"))?;
+    with_patched("module-check", |tree| {
+        cross_check(&index, &tree.join("plugins"))
+    })?;
     let toggles: usize = index
         .modules
         .iter()

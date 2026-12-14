@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use plumecord_discovery::compat::{LaunchKind, Status, UpdateOutcome};
+use plumecord_discovery::compat::{
+    LaunchKind, Status, UPDATE_CHECK_FAILED, UPDATE_NOT_INSTALLED, UPDATE_ROLLED_BACK,
+    UpdateOutcome,
+};
 
 pub const STATUS_KEY: &str = "plumecord:status";
 
@@ -17,8 +20,10 @@ pub fn update_line(status: &Status, installed: &str) -> String {
     match status.update {
         UpdateOutcome::Current => format!("Plumecord {installed} is up to date"),
         UpdateOutcome::Updated => format!("Updated to {installed}"),
-        UpdateOutcome::Failed => match status.detail.lines().next().map(str::trim) {
-            Some(cause) if !cause.is_empty() => format!("Update failed. {cause}"),
+        UpdateOutcome::Failed => match status.detail.as_str() {
+            cause @ (UPDATE_CHECK_FAILED | UPDATE_ROLLED_BACK | UPDATE_NOT_INSTALLED) => {
+                format!("Update failed. {cause}")
+            }
             _ => "Update failed".to_owned(),
         },
         UpdateOutcome::Off => format!("Plumecord {installed}, updates are off"),

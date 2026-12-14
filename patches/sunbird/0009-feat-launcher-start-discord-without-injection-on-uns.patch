@@ -8,14 +8,14 @@ Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  Cargo.lock                            |   3 +
  crates/inject/Cargo.toml              |   1 +
- crates/inject/src/main.rs             | 419 +++++++++++++++++++++++---
+ crates/inject/src/main.rs             | 428 +++++++++++++++++++++++---
  crates/loader/src/lib.rs              |   4 +
  crates/runtime-desktop/src/lib.rs     |  23 ++
  crates/runtime-desktop/src/located.rs |  52 ++++
  crates/runtime/src/lib.rs             |   2 +
  crates/sigs/src/lib.rs                |   2 +
  crates/sigs/src/supported.rs          | 137 +++++++++
- 9 files changed, 602 insertions(+), 41 deletions(-)
+ 9 files changed, 611 insertions(+), 41 deletions(-)
  create mode 100644 crates/sigs/src/supported.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -52,7 +52,7 @@ index 6e571e5f..3c6dcdf6 100644
  plumecord-update    = { workspace = true }
  semver              = { workspace = true }
 diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
-index b8664e1a..772a674a 100644
+index b8664e1a..5de689d9 100644
 --- a/crates/inject/src/main.rs
 +++ b/crates/inject/src/main.rs
 @@ -78,6 +78,17 @@ mod windows {
@@ -197,7 +197,7 @@ index b8664e1a..772a674a 100644
 +         Launch::Inject => LaunchKind::Inject,
 +         Launch::Clean { reason, .. } => {
 +            match reason {
-+               Reason::Unsupported => LaunchKind::Unsupported,
++               Reason::Unsupported | Reason::Unfinished => LaunchKind::Unsupported,
 +               Reason::BootGuard => LaunchKind::BootGuard,
 +               Reason::Quarantined => LaunchKind::Quarantined,
 +               Reason::Asked => LaunchKind::Asked,
@@ -248,18 +248,18 @@ index b8664e1a..772a674a 100644
  
 -   fn take_env() -> bool {
 -      let relaunched = env::var_os(RELAUNCHED).is_some();
-+   fn take_env() -> Option<UpdateOutcome> {
++   fn take_env() -> Option<(UpdateOutcome, &'static str)> {
 +      let mark = env::var_os(RELAUNCHED)?;
        unsafe { env::remove_var(RELAUNCHED) };
 -      relaunched
 +      Some(relaunch_outcome(&mark))
 +   }
 +
-+   fn relaunch_outcome(mark: &OsStr) -> UpdateOutcome {
++   fn relaunch_outcome(mark: &OsStr) -> (UpdateOutcome, &'static str) {
 +      if mark == ROLLED_BACK {
-+         UpdateOutcome::Unchecked
++         (UpdateOutcome::Failed, compat::UPDATE_ROLLED_BACK)
 +      } else {
-+         UpdateOutcome::Updated
++         (UpdateOutcome::Updated, "")
 +      }
     }
  
@@ -396,7 +396,7 @@ index b8664e1a..772a674a 100644
        }
        command
           .spawn()
-@@ -818,45 +1014,72 @@ mod windows {
+@@ -818,45 +1014,75 @@ mod windows {
        })
     }
  
@@ -405,7 +405,7 @@ index b8664e1a..772a674a 100644
 +      local: &Path,
 +      home: &Path,
 +      app: &Path,
-+      relaunched: Option<UpdateOutcome>,
++      relaunched: Option<(UpdateOutcome, &'static str)>,
 +   ) -> misstep::Result<Option<(UpdateOutcome, String)>> {
        let (launcher, dll, state) = (home.join(LAUNCHER), home.join(LOADER), home.join(STATE));
        let recovered = recover(home, &state).map_err(|err| repair(home, &err))?;
@@ -422,10 +422,11 @@ index b8664e1a..772a674a 100644
 -      let note = if relaunched {
 -         "started by the launcher before it, with what is installed".to_owned()
 +      let quiet = |update: UpdateOutcome, note: &str| (update, note.to_owned(), String::new());
-+      let (update, note, detail) = if let Some(update) = relaunched {
-+         quiet(
++      let (update, note, detail) = if let Some((update, detail)) = relaunched {
++         (
 +            update,
-+            "started by the launcher before it, with what is installed",
++            "started by the launcher before it, with what is installed".to_owned(),
++            detail.to_owned(),
 +         )
        } else if dll.is_file() && !auto_update(local, app) {
 -         "updates are off".to_owned()
@@ -459,11 +460,13 @@ index b8664e1a..772a674a 100644
              },
              Err(Failure::Check(err)) => {
 -               format!("update check failed, keeping the current install: {}", describe(&err))
-+               let cause = describe(&err);
 +               (
 +                  UpdateOutcome::Failed,
-+                  format!("update check failed, keeping the current install: {cause}"),
-+                  cause,
++                  format!(
++                     "update check failed, keeping the current install: {}",
++                     describe(&err)
++                  ),
++                  compat::UPDATE_CHECK_FAILED.to_owned(),
 +               )
              },
              Err(Failure::Commit(StageError::RolledBack(err))) => {
@@ -471,7 +474,7 @@ index b8664e1a..772a674a 100644
 +               (
 +                  UpdateOutcome::Failed,
 +                  format!("update failed and was rolled back: {err}"),
-+                  err.to_string(),
++                  compat::UPDATE_ROLLED_BACK.to_owned(),
 +               )
              },
              Err(Failure::Commit(err)) => {
@@ -481,12 +484,12 @@ index b8664e1a..772a674a 100644
 +               (
 +                  UpdateOutcome::Failed,
 +                  format!("update failed, the install was settled: {recovered:?}"),
-+                  err.to_string(),
++                  compat::UPDATE_NOT_INSTALLED.to_owned(),
 +               )
              },
           }
        };
-@@ -868,7 +1091,7 @@ mod windows {
+@@ -868,7 +1094,7 @@ mod windows {
               antivirus can also block the download.",
           ));
        }
@@ -495,7 +498,7 @@ index b8664e1a..772a674a 100644
     }
  
     /// Whether `launcher.conf`, which Sunbird's settings write into its home
-@@ -1046,6 +1269,24 @@ mod windows {
+@@ -1046,6 +1272,30 @@ mod windows {
           assert!(!super::auto_update_in("auto_update = false\r\n"));
        }
  
@@ -505,22 +508,28 @@ index b8664e1a..772a674a 100644
 +
 +         assert_eq!(
 +            super::relaunch_outcome(super::UPDATED.as_ref()),
-+            UpdateOutcome::Updated
++            (UpdateOutcome::Updated, "")
 +         );
 +         assert_eq!(
 +            super::relaunch_outcome("1".as_ref()),
-+            UpdateOutcome::Updated
++            (UpdateOutcome::Updated, "")
 +         );
++      }
++
++      #[test]
++      fn rollback_relaunch_reports_the_failure() {
++         use plumecord_discovery::compat::UpdateOutcome;
++
 +         assert_eq!(
 +            super::relaunch_outcome(super::ROLLED_BACK.as_ref()),
-+            UpdateOutcome::Unchecked
++            (UpdateOutcome::Failed, "The update was rolled back")
 +         );
 +      }
 +
        #[test]
        fn takes_a_discord_folder() {
           let args = |list: &[&str]| {
-@@ -1067,6 +1308,102 @@ mod windows {
+@@ -1067,6 +1317,102 @@ mod windows {
           assert!(super::discord_arg(&mut args(&["--discord", ""])).is_err());
        }
  

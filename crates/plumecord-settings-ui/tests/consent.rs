@@ -97,6 +97,27 @@ fn bundled_name_asks_to_replace() {
 }
 
 #[test]
+fn update_of_a_replacing_plugin_warns_again() {
+    let mut ledger = Ledger::default();
+    let mut replacing = candidate("shipped", b"mine", &["messages"]);
+    replacing.bundled = true;
+    ledger.approve(&replacing);
+    assert_eq!(ask(&ledger, &replacing), Ask::Unchanged);
+
+    let mut newer = candidate("shipped", b"newer", &["messages"]);
+    newer.bundled = true;
+    assert_eq!(
+        ask(&ledger, &newer),
+        Ask::ReplaceBundled {
+            grants: grants(&["messages"])
+        }
+    );
+
+    newer.bundled = false;
+    assert!(matches!(ask(&ledger, &newer), Ask::Update { .. }));
+}
+
+#[test]
 fn unknown_name_is_not_allowed() {
     let mut ledger = Ledger::default();
     ledger.approve(&candidate("fresh", b"code", &[]));

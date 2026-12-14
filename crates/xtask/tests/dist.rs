@@ -6,6 +6,7 @@ use plumecord_update::{Channel, TrustStore};
 use semver::Version;
 use xtask::dist::{cross_check, dist, load_modules, plugin_allowlist};
 use xtask::module::{refuse_sends, sends};
+use xtask::sunbird::with_patched;
 use xtask::{DistArgs, XtaskError};
 
 fn root() -> PathBuf {
@@ -18,21 +19,26 @@ fn repo_index() -> Index {
 
 #[test]
 fn declared_grants_match_plugin_source() {
-    let index = repo_index();
-    cross_check(&index, &plugins()).unwrap_or_else(|err| panic!("{err}"));
-    let mut stripped = index;
-    let backend = stripped
-        .modules
-        .iter_mut()
-        .flat_map(|module| &mut module.toggles)
-        .find_map(|toggle| match &mut toggle.backend {
-            Backend::SunbirdPlugin { name, grants } if name == "member-count" => Some(grants),
-            _ => None,
-        })
-        .expect("member-count backs a toggle");
-    backend.clear();
-    let err = cross_check(&stripped, &plugins()).unwrap_err();
-    assert!(err.to_string().contains("member-count"), "{err}");
+    with_patched("grants-test", |tree| {
+        let plugins = tree.join("plugins");
+        let index = repo_index();
+        cross_check(&index, &plugins).unwrap_or_else(|err| panic!("{err}"));
+        let mut stripped = index;
+        let backend = stripped
+            .modules
+            .iter_mut()
+            .flat_map(|module| &mut module.toggles)
+            .find_map(|toggle| match &mut toggle.backend {
+                Backend::SunbirdPlugin { name, grants } if name == "member-count" => Some(grants),
+                _ => None,
+            })
+            .expect("member-count backs a toggle");
+        backend.clear();
+        let err = cross_check(&stripped, &plugins).unwrap_err();
+        assert!(err.to_string().contains("member-count"), "{err}");
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 fn paid_index(paid: bool) -> Index {

@@ -170,6 +170,46 @@ fn alive_discord_still_starts_clean_on_a_blocked_build() {
     );
 }
 
+#[test]
+fn unfinished_probe_starts_clean_once_then_probes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("compat.json");
+    let mut cache = CompatCache::default();
+    cache
+        .provisional(Stable, &stamp())
+        .unwrap()
+        .save(&path)
+        .unwrap();
+    assert_eq!(cache, CompatCache::default());
+
+    let mut aborted = CompatCache::load(&path);
+    assert!(aborted.provisional(Stable, &stamp()).is_none());
+    let launch = decide(Stable, &stamp(), &mut aborted, 0, false, || {
+        panic!("probed again")
+    });
+    assert_eq!(launch, clean(Reason::Unfinished, true));
+    let entry = aborted.entry(Stable).unwrap();
+    assert_eq!(entry.missing, [PROBE_UNFINISHED]);
+    let again = aborted.provisional(Stable, &stamp()).unwrap();
+    assert!(!again.entry(Stable).unwrap().notified);
+    assert_eq!(
+        decide(Stable, &stamp(), &mut aborted, 0, false, supported),
+        Launch::Inject
+    );
+
+    assert_eq!(
+        decide(Stable, &stamp(), &mut cache, 0, false, supported),
+        Launch::Inject
+    );
+    cache.save(&path).unwrap();
+    assert!(CompatCache::load(&path).entry(Stable).unwrap().supported);
+    let mut next = stamp();
+    next.engine = "bb".into();
+    let pending = cache.provisional(Stable, &next).unwrap();
+    assert!(!pending.entry(Stable).unwrap().supported);
+    assert!(pending.provisional(Canary, &stamp()).is_some());
+}
+
 fn write_state(path: &Path, version: &str, attempts: u32) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(

@@ -165,7 +165,7 @@ pub fn export() -> Result<(), XtaskError> {
     .map(drop)
 }
 
-pub(crate) fn with_patched<T>(
+pub fn with_patched<T>(
     label: &str,
     run: impl FnOnce(&Path) -> Result<T, XtaskError>,
 ) -> Result<T, XtaskError> {

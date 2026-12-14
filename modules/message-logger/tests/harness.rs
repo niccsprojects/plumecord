@@ -14,9 +14,14 @@ fn drawn(app: &App, id: u64) -> Vec<Rendered> {
 }
 
 fn shows_deleted(app: &App, id: u64) -> bool {
-    drawn(app, id)
+    let tinted = drawn(app, id)
         .iter()
-        .any(|rendered| rendered.tint == Some(RED) && rendered.text().starts_with("Deleted · "))
+        .any(|rendered| rendered.tint == Some(RED) && rendered.text().is_empty());
+    let marked = app
+        .decorations(Decoration::MessageHeader, id)
+        .iter()
+        .any(|rendered| rendered.tint.is_none() && rendered.text().starts_with("deleted "));
+    tinted && marked
 }
 
 fn history(app: &App, id: u64) -> Vec<String> {
@@ -50,7 +55,7 @@ scenario!(edit_keeps_the_earlier_text, |app| {
     assert!(
         versions
             .iter()
-            .any(|text| text.starts_with("first · edited ")),
+            .any(|text| text.starts_with("first (edited ")),
         "{versions:?}"
     );
     assert!(!shows_deleted(app, 900));
@@ -102,6 +107,28 @@ scenario!(remove_row_takes_the_message_away, |app| {
 
     assert!(!shows_deleted(app, 900));
     assert!(!row.shown_on(&message));
+});
+
+scenario!(turning_the_logger_off_lets_kept_deletes_through, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900).saying("see you tomorrow");
+    app.gateway(Event::MessageCreate, &message);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+
+    app.setting("MessageLogger").switch(false);
+
+    assert!(app.edited().is_some(), "the kept delete never reached Discord");
+});
+
+scenario!(turning_the_module_off_lets_kept_deletes_through, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900).in_channel(77).saying("elsewhere");
+    app.gateway(Event::MessageCreate, &message);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+
+    app.restart();
+
+    assert!(app.edited().is_some(), "the kept delete never reached Discord");
 });
 
 scenario!(logging_makes_no_requests, |app| {

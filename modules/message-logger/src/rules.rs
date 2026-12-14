@@ -72,6 +72,11 @@ pub fn shown_to(owner: Option<u64>, front: Option<u64>) -> bool {
 }
 
 #[must_use]
+pub fn released(logging: bool, kept: bool, owner: Option<u64>, front: Option<u64>) -> bool {
+    !logging || (!kept && shown_to(owner, front))
+}
+
+#[must_use]
 pub fn save_due(now: u64, last_save: u64, dirty: bool) -> bool {
     dirty
         && now

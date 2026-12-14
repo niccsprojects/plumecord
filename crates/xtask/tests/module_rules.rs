@@ -9,8 +9,8 @@ use blocklog::{BlockLog, FLUSH_MS, KEPT, Kind, WHAT_MAX, link_note};
 use logger_markup::{Mention, Names, mentions, plain};
 use logger_rules::{
     CAPS, Caps, Owner, PAGE, Query, SAVE_EVERY_MS, TEXT_MAX, Tab, attribute, clipped, export,
-    ghost_ping, in_tab, keep, matches, parse_ids, parse_query, read_back, save_due, shown,
-    shown_to, toggled,
+    ghost_ping, in_tab, keep, matches, parse_ids, parse_query, read_back, released, save_due,
+    shown, shown_to, toggled,
 };
 
 const AT: u64 = 1_800_000_000_000;
@@ -202,6 +202,31 @@ fn rows_from_one_account_never_show_to_another() {
         shown_to(None, Some(2)),
         "unattributed entries show for the session"
     );
+}
+
+#[test]
+fn turning_logging_off_releases_every_held_delete() {
+    for (kept, owner) in [
+        (true, Some(1)),
+        (true, None),
+        (false, Some(2)),
+        (false, None),
+    ] {
+        assert!(released(false, kept, owner, Some(1)));
+    }
+}
+
+#[test]
+fn held_deletes_go_back_once_the_front_account_stops_keeping_them() {
+    assert!(!released(true, true, Some(1), Some(1)));
+    assert!(!released(true, true, None, Some(1)));
+    assert!(released(true, false, Some(1), Some(1)));
+    assert!(released(true, false, None, Some(1)));
+    assert!(
+        !released(true, false, Some(2), Some(1)),
+        "another account's held deletes wait for that account"
+    );
+    assert!(!released(true, false, Some(2), None));
 }
 
 #[test]

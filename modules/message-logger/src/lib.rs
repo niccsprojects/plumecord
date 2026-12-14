@@ -10,13 +10,13 @@ use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Account, AccountScope, Status, Switchboard, Unavailable};
 use rules::{
     CAPS, Caps, Owner, SAVE_EVERY_MS, Tab, attribute, clipped, export, ghost_ping, keep, parse_ids,
-    read_back, save_due, shown_to, toggled,
+    read_back, released, save_due, shown_to, toggled,
 };
 use sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Request, Response, Route};
 use sunbird::plugin::discord_write::intercept_responses;
 use sunbird::plugin::entities::{Attachment, Body, Message, MessageFlags, User};
 use sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
-use sunbird::plugin::host::{current_user, defer, now, running_on, sleep};
+use sunbird::plugin::host::{current_user, defer, local_offset, now, running_on, sleep};
 use sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
@@ -61,12 +61,13 @@ enum Hook {
     ClearLog,
     Ghost,
     Pick(Tab),
+    DeletedAt,
     CopyText(u32),
     CopyLink(u32),
     Forget(u32),
 }
 
-const FIXED: [Hook; 30] = [
+const FIXED: [Hook; 31] = [
     Hook::History,
     Hook::Deleted,
     Hook::Create,
@@ -97,6 +98,7 @@ const FIXED: [Hook; 30] = [
     Hook::Pick(Tab::Deleted),
     Hook::Pick(Tab::Edited),
     Hook::Pick(Tab::GhostPings),
+    Hook::DeletedAt,
 ];
 const ROW_TAGS: u32 = 1 << 16;
 const ROW_BUTTONS: u32 = 3;
@@ -140,10 +142,12 @@ impl TryFrom<u32> for Hook {
 }
 
 const RED: u32 = 0xFFF2_3F43;
+const MUTED_RED: u32 = 0xB3F2_3F43;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
 const RESTORE_DELAY_MS: u32 = 300;
 const SAVED: &str = "history:";
+const HELD: &str = "held";
 const IGNORED: &str = "ignored:";
 const SAVED_CAPS: Caps = Caps {
     rows: CAPS.rows,
@@ -425,11 +429,21 @@ struct SavedRow {
     owner: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+struct HeldRow {
+    id: u64,
+    channel: u64,
+    guild: Option<u64>,
+    #[json(default)]
+    owner: Option<u64>,
+}
+
 struct Logger {
     _hooks: Vec<Subscription>,
     _interceptors: [Interceptor; 2],
     history: Decorator,
     deleted: Decorator,
+    deleted_at: Option<Decorator>,
     _menu: Vec<Action>,
 }
 
@@ -480,6 +494,7 @@ struct State {
     seen: HashMap<u64, Entry>,
     skipped: HashSet<u64>,
     account: Option<u64>,
+    held: HashMap<u64, HeldRow>,
 }
 
 impl State {
@@ -495,6 +510,17 @@ impl State {
             self.evict();
         }
         self.seen.entry(id).or_default()
+    }
+
+    fn hold(&mut self, id: u64, channel: Option<u64>, guild: Option<u64>, owner: Option<u64>) {
+        if let Some(channel) = channel {
+            self.held.entry(id).or_insert(HeldRow {
+                id,
+                channel,
+                guild,
+                owner,
+            });
+        }
     }
 
     fn evict(&mut self) {
@@ -539,7 +565,12 @@ fn redraw_history(id: Option<u64>) {
 }
 
 fn redraw_deleted(id: Option<u64>) {
-    with_held(|held| held.deleted.invalidate(id));
+    with_held(|held| {
+        held.deleted.invalidate(id);
+        if let Some(at) = &held.deleted_at {
+            at.invalidate(id);
+        }
+    });
 }
 
 fn redraw(id: Option<u64>) {
@@ -642,6 +673,7 @@ fn hooks() -> Result<Logger, String> {
             decorate(Hook::Deleted.into(), place, 1)?,
         )
     };
+    let deleted_at = decorate(Hook::DeletedAt.into(), Decoration::MessageHeader.name(), 1).ok();
     let mut menu = add_ignore_rows();
     menu.extend(
         [
@@ -673,6 +705,7 @@ fn hooks() -> Result<Logger, String> {
         _interceptors: [messages_get, delete_confirm],
         history,
         deleted,
+        deleted_at,
         _menu: menu,
     })
 }
@@ -698,6 +731,9 @@ fn sync() -> Status {
     });
     if !window_on() {
         window::close();
+    }
+    if reconcile() {
+        changed();
     }
     status
 }
@@ -1001,6 +1037,8 @@ fn kept_rows(account: u64, options: &Options) -> (usize, String) {
 }
 
 fn save() {
+    reconcile();
+    save_held();
     let Some(account) = current_user() else {
         return;
     };
@@ -1148,6 +1186,13 @@ fn bind(id: Option<u64>) {
     if STATE.with_borrow_mut(|state| state.account.replace(id)) == Some(id) {
         return;
     }
+    load_saved(id);
+    if reconcile() {
+        changed();
+    }
+}
+
+fn load_saved(id: u64) {
     let options = Options::load();
     if !options.keep_across_restarts {
         return;
@@ -1200,10 +1245,9 @@ fn ensure_account() {
 }
 
 fn clock(at: u64) -> String {
-    let secs = at / 1000;
-    let hour = (secs / 3600) % 24;
-    let minute = (secs / 60) % 60;
-    format!("{hour:02}:{minute:02}")
+    let offset = i64::from(local_offset(at).unwrap_or(0));
+    let minutes = (i64::try_from(at / 1000).unwrap_or(0) + offset).rem_euclid(86_400) / 60;
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn escape(text: &str) -> String {
@@ -1222,7 +1266,7 @@ fn after(text: &str, note: &str) -> String {
     if last.starts_with('#') || last.starts_with("-# ") || last.ends_with("```") {
         format!("{text}\n{note}")
     } else {
-        format!("{text} · {note}")
+        format!("{text} {note}")
     }
 }
 
@@ -1235,9 +1279,9 @@ fn history_markup(entry: &Entry) -> String {
             if change.removed {
                 format!("Removed {} · <t:{at}:t>", escape(&change.text))
             } else if change.text.trim().is_empty() {
-                format!("(empty) · edited <t:{at}:t>")
+                format!("(empty) (edited <t:{at}:t>)")
             } else {
-                after(&change.text, &format!("edited <t:{at}:t>"))
+                after(&change.text, &format!("(edited <t:{at}:t>)"))
             }
         })
         .collect::<Vec<_>>()
@@ -1259,7 +1303,7 @@ fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
                 } else {
                     &text
                 };
-                format!("{shown} · edited {}", clock(change.at))
+                format!("{shown} (edited {})", clock(change.at))
             }
         })
         .collect::<Vec<_>>()
@@ -1297,7 +1341,10 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
         entry.channel = channel;
         entry.guild = guild;
         entry.deleted_at.get_or_insert_with(now);
-        Some((!entry.changes.is_empty(), copy, entry.owner.is_none()))
+        let marked = (!entry.changes.is_empty(), copy, entry.owner.is_none());
+        let owner = entry.owner;
+        state.hold(id, channel, guild, owner);
+        Some(marked)
     });
     let Some((history, copy, unowned)) = marked else {
         return false;
@@ -1450,6 +1497,7 @@ async fn fill_deleted(id: u64) {
 
 fn unmark_deleted(id: u64) {
     let unmarked = STATE.with_borrow_mut(|state| {
+        state.held.remove(&id);
         state.seen.get_mut(&id).is_some_and(|entry| {
             entry.ghost = false;
             entry.deleted_at.take().is_some()
@@ -1469,10 +1517,101 @@ fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
     let guild = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
     let delete = format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild}}}"#);
     let queued = enqueue(Event::MessageDelete.name(), &delete).is_ok();
-    if !queued {
+    if queued {
+        STATE.with_borrow_mut(|state| state.held.remove(&id));
+    } else {
         write(Level::Warn, "Could not take down a kept message");
     }
     queued
+}
+
+fn take_down_all(rows: &[HeldRow]) {
+    let mut channels = HashMap::<(u64, Option<u64>), Vec<u64>>::new();
+    for row in rows {
+        channels
+            .entry((row.channel, row.guild))
+            .or_default()
+            .push(row.id);
+    }
+    for ((channel, guild), ids) in channels {
+        if let [id] = ids[..] {
+            take_down(id, Some(channel), guild);
+            continue;
+        }
+        let guild = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
+        let ids = ids
+            .iter()
+            .map(|id| format!(r#""{id}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bulk = format!(r#"{{"ids":[{ids}],"channel_id":"{channel}"{guild}}}"#);
+        if enqueue(Event::MessageDeleteBulk.name(), &bulk).is_err() {
+            write(Level::Warn, "Could not take down kept messages");
+        }
+    }
+}
+
+fn reconcile() -> bool {
+    let logging = host::wanted(Toggle::MessageLogger) && switch(KEEP_DELETED);
+    let rows = STATE.with_borrow_mut(|state| {
+        let gone = state
+            .held
+            .values()
+            .filter(|row| {
+                let kept = state
+                    .seen
+                    .get(&row.id)
+                    .filter(|entry| entry.deleted_at.is_some());
+                released(
+                    logging,
+                    kept.is_some(),
+                    kept.map_or(row.owner, |entry| entry.owner),
+                    state.account,
+                )
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        for row in &gone {
+            state.held.remove(&row.id);
+        }
+        gone
+    });
+    take_down_all(&rows);
+    !rows.is_empty()
+}
+
+fn load_held() {
+    let rows = storage::get(HELD)
+        .as_deref()
+        .and_then(Vec::<HeldRow>::parse)
+        .unwrap_or_default();
+    STATE.with_borrow_mut(|state| {
+        for row in rows {
+            state.held.entry(row.id).or_insert(row);
+        }
+    });
+}
+
+fn save_held() {
+    let rows = STATE.with_borrow(|state| {
+        state
+            .held
+            .values()
+            .map(|row| HeldRow {
+                owner: state
+                    .seen
+                    .get(&row.id)
+                    .and_then(|entry| entry.owner)
+                    .or(row.owner),
+                ..*row
+            })
+            .collect::<Vec<_>>()
+    });
+    if rows.is_empty() {
+        storage::delete(HELD);
+    } else if let Err(err) = storage::set(HELD, &rows.to_json()) {
+        write(Level::Warn, &format!("saving held deletes: {err:?}"));
+    }
 }
 
 enum Forgotten {
@@ -1525,7 +1664,7 @@ fn clear_saved() {
         state
             .seen
             .iter()
-            .filter(|(_, entry)| has_history(entry) && shown_to(entry.owner, Some(account)))
+            .filter(|(_, entry)| has_history(entry) && entry.owner == Some(account))
             .map(|(id, _)| *id)
             .collect::<Vec<_>>()
     });
@@ -1599,8 +1738,8 @@ fn deleted_in(channel_id: u64, page: &[Json], query: &[(String, String)]) -> Vec
         low = oldest;
         high = newest;
     }
-    STATE.with_borrow(|state| {
-        state
+    STATE.with_borrow_mut(|state| {
+        let merged = state
             .seen
             .iter()
             .filter(|&(id, entry)| {
@@ -1611,8 +1750,15 @@ fn deleted_in(channel_id: u64, page: &[Json], query: &[(String, String)]) -> Vec
                     && low.is_none_or(|low| *id > low)
                     && high.is_none_or(|high| *id < high)
             })
-            .filter_map(|(_, entry)| entry.message.as_deref().and_then(Json::parse))
-            .collect()
+            .filter_map(|(id, entry)| {
+                let message = entry.message.as_deref().and_then(Json::parse)?;
+                Some((*id, entry.guild, entry.owner, message))
+            })
+            .collect::<Vec<_>>();
+        for &(id, guild, owner, _) in &merged {
+            state.hold(id, Some(channel_id), guild, owner);
+        }
+        merged.into_iter().map(|(.., message)| message).collect()
     })
 }
 
@@ -2225,18 +2371,21 @@ fn render_history(id: u64, entry: &Entry) -> Rendered {
     }
 }
 
-fn render_deleted(at: u64) -> Rendered {
+const fn render_deleted() -> Rendered {
+    Rendered {
+        pieces: Vec::new(),
+        tint: Some(RED),
+    }
+}
+
+fn render_deleted_at(at: u64) -> Rendered {
     Rendered {
         pieces: vec![Piece {
-            text: if HOST_MARKUP.get() {
-                format!("Deleted · <t:{}:t>", at / 1000)
-            } else {
-                format!("Deleted · {}", clock(at))
-            },
-            color: Some(RED),
+            text: format!("deleted {}", clock(at)),
+            color: Some(MUTED_RED),
             icons: Vec::new(),
         }],
-        tint: Some(RED),
+        tint: None,
     }
 }
 
@@ -2250,6 +2399,7 @@ module! {
                 erase();
             }
             host::define(settings_page());
+            load_held();
             read_account();
             host::report(&sync());
             load_muted().await;
@@ -2325,7 +2475,7 @@ module! {
         }
 
         fn render(tag: Hook, id: u64) -> Option<Rendered> {
-            bind(current_user());
+            ensure_account();
             let options = Options::load();
             let entry = STATE.with_borrow(|state| {
                 state
@@ -2338,7 +2488,8 @@ module! {
                 Hook::History if options.keep_edits && !entry.changes.is_empty() => {
                     Some(render_history(id, &entry))
                 }
-                Hook::Deleted => entry.deleted_at.map(render_deleted),
+                Hook::Deleted => entry.deleted_at.map(|_| render_deleted()),
+                Hook::DeletedAt => entry.deleted_at.map(render_deleted_at),
                 _ => None,
             }
         }

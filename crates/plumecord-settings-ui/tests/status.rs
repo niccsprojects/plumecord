@@ -1,4 +1,6 @@
-use plumecord_discovery::compat::Status;
+use plumecord_discovery::compat::{
+    Status, UPDATE_CHECK_FAILED, UPDATE_NOT_INSTALLED, UPDATE_ROLLED_BACK,
+};
 use plumecord_settings_ui::status::{STATUS_KEY, build_line, parse_status, update_line};
 use serde_json::json;
 
@@ -51,16 +53,8 @@ fn update_line_for_each_outcome() {
     );
     assert_eq!(
         update_line(&status("failed", "inject"), "0.2.0"),
-        "Update failed. network unreachable"
+        "Update failed"
     );
-    let mut failed = status("failed", "inject");
-    failed.detail = "Could not reach the update server.\n\nDetails: dns".to_owned();
-    assert_eq!(
-        update_line(&failed, "0.2.0"),
-        "Update failed. Could not reach the update server."
-    );
-    failed.detail = String::new();
-    assert_eq!(update_line(&failed, "0.2.0"), "Update failed");
     assert_eq!(
         update_line(&status("off", "inject"), "0.2.0"),
         "Plumecord 0.2.0, updates are off"
@@ -98,6 +92,33 @@ fn update_line_for_each_outcome() {
     for launch in ["boot-guard", "quarantined", "asked"] {
         let line = build_line(&status("current", launch));
         assert!(line.starts_with("Discord 2.0.101321, "), "{line}");
+    }
+}
+
+#[test]
+fn failed_update_shows_no_raw_error() {
+    let mut failed = status("failed", "inject");
+    for cause in [
+        UPDATE_CHECK_FAILED,
+        UPDATE_ROLLED_BACK,
+        UPDATE_NOT_INSTALLED,
+    ] {
+        cause.clone_into(&mut failed.detail);
+        assert_eq!(
+            update_line(&failed, "0.2.0"),
+            format!("Update failed. {cause}")
+        );
+    }
+    assert_eq!(UPDATE_ROLLED_BACK, "The update was rolled back");
+    for raw in [
+        "",
+        "network unreachable",
+        "Could not reach the update server.\n\nDetails: dns",
+        "The update was rolled back: os error 5 at C:\\Users\\someone",
+        " The update was rolled back",
+    ] {
+        raw.clone_into(&mut failed.detail);
+        assert_eq!(update_line(&failed, "0.2.0"), "Update failed", "{raw}");
     }
 }
 

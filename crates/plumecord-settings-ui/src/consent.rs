@@ -130,6 +130,9 @@ pub fn ask(ledger: &Ledger, candidate: &Candidate<'_>) -> Ask {
         .filter(|approval| approval.replaces_bundled || !candidate.bundled);
     match approved {
         Some(approval) if approval.sha256 == sha256(candidate.bytes) => Ask::Unchanged,
+        _ if candidate.bundled => Ask::ReplaceBundled {
+            grants: candidate.grants.clone(),
+        },
         Some(approval) => Ask::Update {
             added: candidate
                 .grants
@@ -141,9 +144,6 @@ pub fn ask(ledger: &Ledger, candidate: &Candidate<'_>) -> Ask {
                 .intersection(&approval.grants)
                 .cloned()
                 .collect(),
-        },
-        None if candidate.bundled => Ask::ReplaceBundled {
-            grants: candidate.grants.clone(),
         },
         None => Ask::Install {
             grants: candidate.grants.clone(),

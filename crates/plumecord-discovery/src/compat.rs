@@ -10,6 +10,9 @@ use crate::{DiscordChannel, PhoenixInstall};
 
 pub const STRIKES_TO_QUARANTINE: u32 = 2;
 pub const PROBE_UNFINISHED: &str = "probe did not finish";
+pub const UPDATE_CHECK_FAILED: &str = "The update check did not finish";
+pub const UPDATE_ROLLED_BACK: &str = "The update was rolled back";
+pub const UPDATE_NOT_INSTALLED: &str = "The update could not be installed";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildStamp {
@@ -46,6 +49,7 @@ pub enum Probe {
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     Unsupported,
+    Unfinished,
     BootGuard,
     Quarantined,
     Asked,
@@ -72,6 +76,14 @@ pub struct ChannelEntry {
 }
 
 impl ChannelEntry {
+    fn unfinished(&self) -> bool {
+        self.missing == [PROBE_UNFINISHED]
+    }
+
+    fn settled(&self, stamp: &BuildStamp) -> bool {
+        self.stamp == *stamp && !(self.notified && self.unfinished())
+    }
+
     fn running_engine(self) -> Option<String> {
         self.injected_engine
             .or_else(|| self.last_injected.then_some(self.stamp.engine))
@@ -124,7 +136,7 @@ impl CompatCache {
     pub fn provisional(&self, channel: DiscordChannel, stamp: &BuildStamp) -> Option<Self> {
         if self
             .entry(channel)
-            .is_some_and(|entry| entry.stamp == *stamp)
+            .is_some_and(|entry| entry.settled(stamp))
         {
             return None;
         }
@@ -194,7 +206,7 @@ pub fn decide(
 ) -> Launch {
     let slot = cache.slot(channel);
     let entry = match slot {
-        Some(entry) if entry.stamp == *stamp => entry,
+        Some(entry) if entry.settled(stamp) => entry,
         slot => {
             let (supported, missing) = match catch_unwind(AssertUnwindSafe(probe)) {
                 Ok(Probe::Supported) => (true, Vec::new()),
@@ -214,7 +226,9 @@ pub fn decide(
             })
         }
     };
-    let reason = if !entry.supported {
+    let reason = if entry.unfinished() {
+        Reason::Unfinished
+    } else if !entry.supported {
         Reason::Unsupported
     } else if entry.quarantined {
         Reason::Quarantined
@@ -252,6 +266,9 @@ pub fn notice(reason: Reason, version: &Version) -> String {
     match reason {
         Reason::Unsupported => format!(
             "Plumecord is waiting for support for this Discord build ({version}). Discord starts without Plumecord until an update arrives."
+        ),
+        Reason::Unfinished => format!(
+            "Plumecord could not finish checking Discord {version}, so Discord starts without Plumecord this time. Start Discord again and Plumecord checks it once more."
         ),
         Reason::Quarantined => format!(
             "Discord {version} did not start cleanly with Plumecord twice. Discord starts without Plumecord until either one updates."
