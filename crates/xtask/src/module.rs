@@ -72,7 +72,7 @@ fn pack(tree: &Path, target: &Path, dirs: &[PathBuf], out: &Path) -> Result<(), 
         .arg(out))
 }
 
-fn refuse_unsafe(dirs: &[PathBuf]) -> Result<(), XtaskError> {
+pub(crate) fn refuse_unsafe(dirs: &[PathBuf]) -> Result<(), XtaskError> {
     let found: Vec<String> = dirs
         .iter()
         .flat_map(|dir| hand_written_unsafe(dir))

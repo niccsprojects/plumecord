@@ -51,8 +51,42 @@ fn update_line_for_each_outcome() {
     );
     assert_eq!(
         update_line(&status("failed", "inject"), "0.2.0"),
-        "Update check failed: network unreachable"
+        "Update failed. network unreachable"
     );
+    let mut failed = status("failed", "inject");
+    failed.detail = "Could not reach the update server.\n\nDetails: dns".to_owned();
+    assert_eq!(
+        update_line(&failed, "0.2.0"),
+        "Update failed. Could not reach the update server."
+    );
+    failed.detail = String::new();
+    assert_eq!(update_line(&failed, "0.2.0"), "Update failed");
+    assert_eq!(
+        update_line(&status("off", "inject"), "0.2.0"),
+        "Plumecord 0.2.0, updates are off"
+    );
+    assert_eq!(
+        update_line(&status("unpinned", "inject"), "0.2.0"),
+        "Plumecord 0.2.0, this build does not check for updates"
+    );
+    assert_eq!(
+        update_line(&status("unchecked", "inject"), "0.2.0"),
+        "Plumecord 0.2.0, updates were not checked on this start"
+    );
+    for outcome in [
+        "current",
+        "updated",
+        "failed",
+        "off",
+        "unpinned",
+        "unchecked",
+    ] {
+        let line = update_line(&status(outcome, "inject"), "0.2.0");
+        assert!(!line.contains(['\n', ':', '\u{2014}']), "{line}");
+        if outcome != "current" {
+            assert!(!line.contains("up to date"), "{line}");
+        }
+    }
     assert_eq!(
         build_line(&status("current", "inject")),
         "Discord 2.0.101321, supported"

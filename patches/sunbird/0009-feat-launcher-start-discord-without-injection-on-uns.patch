@@ -8,14 +8,14 @@ Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  Cargo.lock                            |   3 +
  crates/inject/Cargo.toml              |   1 +
- crates/inject/src/main.rs             | 326 ++++++++++++++++++++++++--
+ crates/inject/src/main.rs             | 419 +++++++++++++++++++++++---
  crates/loader/src/lib.rs              |   4 +
  crates/runtime-desktop/src/lib.rs     |  23 ++
  crates/runtime-desktop/src/located.rs |  52 ++++
  crates/runtime/src/lib.rs             |   2 +
  crates/sigs/src/lib.rs                |   2 +
- crates/sigs/src/supported.rs          | 137 +++++++++++
- 9 files changed, 526 insertions(+), 24 deletions(-)
+ crates/sigs/src/supported.rs          | 137 +++++++++
+ 9 files changed, 602 insertions(+), 41 deletions(-)
  create mode 100644 crates/sigs/src/supported.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -52,7 +52,7 @@ index 6e571e5f..3c6dcdf6 100644
  plumecord-update    = { workspace = true }
  semver              = { workspace = true }
 diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
-index b8664e1a..f905532c 100644
+index b8664e1a..772a674a 100644
 --- a/crates/inject/src/main.rs
 +++ b/crates/inject/src/main.rs
 @@ -78,6 +78,17 @@ mod windows {
@@ -94,7 +94,16 @@ index b8664e1a..f905532c 100644
           )
        };
     }
-@@ -416,6 +433,111 @@ mod windows {
+@@ -398,6 +415,8 @@ mod windows {
+    }
+ 
+    const RELAUNCHED: &str = "PLUMECORD_RELAUNCHED";
++   const UPDATED: &str = "updated";
++   const ROLLED_BACK: &str = "rolled-back";
+    /// Picks the Discord install like `--discord`. Discord inherits it, so
+    /// every restart through the launcher starts the same install.
+    const DISCORD_VAR: &str = "SUNBIRD_DISCORD";
+@@ -416,6 +435,138 @@ mod windows {
        Ok(Some(PathBuf::from(dir)))
     }
  
@@ -145,15 +154,42 @@ index b8664e1a..f905532c 100644
 +      };
 +      let attempts = crate::channel::root(&phoenix.dir)
 +         .map_or(0, |root| compat::boot_attempts(root, &phoenix.version));
-+      let path = home.join(COMPAT);
-+      let mut cache = CompatCache::load(&path);
-+      let launch = compat::decide(phoenix.channel, &stamp, &mut cache, attempts, || {
++      let mut cache = CompatCache::load(&home.join(COMPAT));
++      if let Some(pending) = cache.provisional(phoenix.channel, &stamp) {
++         save_compat(home, &pending);
++      }
++      let open = running(&phoenix.exe);
++      let alive = !open.is_empty();
++      close(open, false);
++      let launch = compat::decide(phoenix.channel, &stamp, &mut cache, attempts, alive, || {
 +         probe(phoenix_sigs::supported::check_file(&phoenix.exe))
 +      });
++      save_compat(home, &cache);
++      launch
++   }
++
++   fn save_compat(home: &Path, cache: &CompatCache) {
++      let path = home.join(COMPAT);
 +      if let Err(err) = cache.save(&path) {
 +         log(home, &format!("could not save {}: {err}", path.display()));
 +      }
-+      launch
++   }
++
++   fn mark_injected(home: &Path, channel: DiscordChannel) {
++      let mut cache = CompatCache::load(&home.join(COMPAT));
++      cache.mark_injected(channel);
++      save_compat(home, &cache);
++   }
++
++   fn close(open: Vec<(Handle, u32)>, wait: bool) {
++      for (process, _) in open {
++         if wait {
++            // SAFETY: opened with SYNCHRONIZE by `running`.
++            unsafe { WaitForSingleObject(process, 5000) };
++         }
++         // SAFETY: opened by `running`, closed once.
++         unsafe { CloseHandle(process) };
++      }
 +   }
 +
 +   const fn kind(launch: Launch) -> LaunchKind {
@@ -206,7 +242,29 @@ index b8664e1a..f905532c 100644
     /// Whether `args` hand the launcher a DLL: a dev run, which installs
     /// nothing, so it starts the saved Discord like the installed launcher.
     fn dev_run(args: &[OsString]) -> bool {
-@@ -534,6 +656,7 @@ mod windows {
+@@ -508,10 +659,18 @@ mod windows {
+       Ok(install)
+    }
+ 
+-   fn take_env() -> bool {
+-      let relaunched = env::var_os(RELAUNCHED).is_some();
++   fn take_env() -> Option<UpdateOutcome> {
++      let mark = env::var_os(RELAUNCHED)?;
+       unsafe { env::remove_var(RELAUNCHED) };
+-      relaunched
++      Some(relaunch_outcome(&mark))
++   }
++
++   fn relaunch_outcome(mark: &OsStr) -> UpdateOutcome {
++      if mark == ROLLED_BACK {
++         UpdateOutcome::Unchecked
++      } else {
++         UpdateOutcome::Updated
++      }
+    }
+ 
+    /// `launcher.conf` in Sunbird's home beside `app`'s data, which its
+@@ -534,6 +693,7 @@ mod windows {
           wait_for_exit(pid, Duration::from_secs(15));
        }
        let asked_app = discord_arg(&mut args)?;
@@ -214,8 +272,12 @@ index b8664e1a..f905532c 100644
        if args.peek().is_some_and(|arg| arg == "--uninstall") {
           uninstall(&local, &home);
           return Ok(());
-@@ -549,24 +672,58 @@ mod windows {
-          return relaunch(&installed, false);
+@@ -546,27 +706,61 @@ mod windows {
+       let (app, exe) = (&phoenix.dir, &phoenix.exe);
+       if installing {
+          install(&home, &installed, exe)?;
+-         return relaunch(&installed, false);
++         return relaunch(&installed, None);
        }
        let explicit = args.next_if(|arg| is_dll(arg));
 -      let (launcher, dll) = if let Some(path) = &explicit {
@@ -281,7 +343,23 @@ index b8664e1a..f905532c 100644
  
        // A second Discord hands off to the running one and exits, so Sunbird
        // would never run in the Discord the user sees.
-@@ -598,10 +755,16 @@ mod windows {
+@@ -585,23 +779,25 @@ mod windows {
+                unsafe { TerminateProcess(process, 0) };
+             }
+          }
+-         for (process, _) in open {
+-            if restart {
+-               // SAFETY: opened with SYNCHRONIZE by `running`.
+-               unsafe { WaitForSingleObject(process, 5000) };
+-            }
+-            // SAFETY: opened by `running`, closed once.
+-            unsafe { CloseHandle(process) };
++         close(open, restart);
++         if restart && checked.is_some() {
++            mark_injected(&home, phoenix.channel);
+          }
+          if !restart {
+             // Brings the running Discord forward, or leaves it as the user chose.
              if with_sunbird {
                 Command::new(exe).args(&args).current_dir(app).spawn()?;
              }
@@ -298,7 +376,27 @@ index b8664e1a..f905532c 100644
        set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()));
        launch(exe, app, &dll, &args).context(
           "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and open \
-@@ -818,7 +981,12 @@ mod windows {
+@@ -761,7 +957,7 @@ mod windows {
+       }
+    }
+ 
+-   fn relaunch(launcher: &Path, mark: bool) -> misstep::Result<()> {
++   fn relaunch(launcher: &Path, mark: Option<&str>) -> misstep::Result<()> {
+       let mut args = env::args_os().skip(1).peekable();
+       if args.next_if(|arg| arg == "--wait-pid").is_some() {
+          args.next();
+@@ -771,8 +967,8 @@ mod windows {
+          .arg("--wait-pid")
+          .arg(std::process::id().to_string())
+          .args(args);
+-      if mark {
+-         command.env(RELAUNCHED, "1");
++      if let Some(mark) = mark {
++         command.env(RELAUNCHED, mark);
+       }
+       command
+          .spawn()
+@@ -818,45 +1014,72 @@ mod windows {
        })
     }
  
@@ -307,56 +405,65 @@ index b8664e1a..f905532c 100644
 +      local: &Path,
 +      home: &Path,
 +      app: &Path,
-+      relaunched: bool,
++      relaunched: Option<UpdateOutcome>,
 +   ) -> misstep::Result<Option<(UpdateOutcome, String)>> {
        let (launcher, dll, state) = (home.join(LAUNCHER), home.join(LOADER), home.join(STATE));
        let recovered = recover(home, &state).map_err(|err| repair(home, &err))?;
        if recovered != Recovery::Clean {
-@@ -826,37 +994,51 @@ mod windows {
+          log(home, &format!("an interrupted update was settled: {recovered:?}"));
        }
-       if recovered == Recovery::RolledBack && !relaunched {
-          relaunch(&launcher, true)?;
+-      if recovered == Recovery::RolledBack && !relaunched {
+-         relaunch(&launcher, true)?;
 -         return Ok(false);
++      if recovered == Recovery::RolledBack && relaunched.is_none() {
++         relaunch(&launcher, Some(ROLLED_BACK))?;
 +         return Ok(None);
        }
 -      let note = if relaunched {
 -         "started by the launcher before it, with what is installed".to_owned()
-+      let current = |note: &str| (UpdateOutcome::Current, note.to_owned());
-+      let (update, note) = if relaunched {
-+         current("started by the launcher before it, with what is installed")
++      let quiet = |update: UpdateOutcome, note: &str| (update, note.to_owned(), String::new());
++      let (update, note, detail) = if let Some(update) = relaunched {
++         quiet(
++            update,
++            "started by the launcher before it, with what is installed",
++         )
        } else if dll.is_file() && !auto_update(local, app) {
 -         "updates are off".to_owned()
-+         current("updates are off")
++         quiet(UpdateOutcome::Off, "updates are off")
        } else if cfg!(not(target_arch = "x86_64")) {
 -         "this build has no release channel".to_owned()
-+         current("this build has no release channel")
++         quiet(
++            UpdateOutcome::Unchecked,
++            "this build has no release channel",
++         )
        } else {
           match check_for_update(home) {
              Ok(Outcome::Updated { launcher: true }) => {
                 log(home, "updated, starting the new launcher");
-                relaunch(&launcher, true)?;
+-               relaunch(&launcher, true)?;
 -               return Ok(false);
++               relaunch(&launcher, Some(UPDATED))?;
 +               return Ok(None);
-+            },
-+            Ok(Outcome::Updated { launcher: false }) => {
-+               (UpdateOutcome::Updated, "updated".to_owned())
              },
 -            Ok(Outcome::Updated { launcher: false }) => "updated".to_owned(),
 -            Ok(Outcome::Current) => "up to date".to_owned(),
-+            Ok(Outcome::Current) => current("up to date"),
++            Ok(Outcome::Updated { launcher: false }) => quiet(UpdateOutcome::Updated, "updated"),
++            Ok(Outcome::Current) => quiet(UpdateOutcome::Current, "up to date"),
              Ok(Outcome::Unpinned) => {
 -               "no release keys are pinned in this build, so it does not check for updates"
 -                  .to_owned()
-+               current("no release keys are pinned in this build, so it does not check for updates")
++               quiet(
++                  UpdateOutcome::Unpinned,
++                  "no release keys are pinned in this build, so it does not check for updates",
++               )
              },
              Err(Failure::Check(err)) => {
 -               format!("update check failed, keeping the current install: {}", describe(&err))
++               let cause = describe(&err);
 +               (
 +                  UpdateOutcome::Failed,
-+                  format!(
-+                     "update check failed, keeping the current install: {}",
-+                     describe(&err)
-+                  ),
++                  format!("update check failed, keeping the current install: {cause}"),
++                  cause,
 +               )
              },
              Err(Failure::Commit(StageError::RolledBack(err))) => {
@@ -364,6 +471,7 @@ index b8664e1a..f905532c 100644
 +               (
 +                  UpdateOutcome::Failed,
 +                  format!("update failed and was rolled back: {err}"),
++                  err.to_string(),
 +               )
              },
              Err(Failure::Commit(err)) => {
@@ -373,20 +481,46 @@ index b8664e1a..f905532c 100644
 +               (
 +                  UpdateOutcome::Failed,
 +                  format!("update failed, the install was settled: {recovered:?}"),
++                  err.to_string(),
 +               )
              },
           }
        };
-@@ -868,7 +1050,7 @@ mod windows {
+@@ -868,7 +1091,7 @@ mod windows {
               antivirus can also block the download.",
           ));
        }
 -      Ok(true)
-+      Ok(Some((update, note)))
++      Ok(Some((update, detail)))
     }
  
     /// Whether `launcher.conf`, which Sunbird's settings write into its home
-@@ -1067,6 +1249,102 @@ mod windows {
+@@ -1046,6 +1269,24 @@ mod windows {
+          assert!(!super::auto_update_in("auto_update = false\r\n"));
+       }
+ 
++      #[test]
++      fn relaunch_marks_say_what_the_first_launcher_did() {
++         use plumecord_discovery::compat::UpdateOutcome;
++
++         assert_eq!(
++            super::relaunch_outcome(super::UPDATED.as_ref()),
++            UpdateOutcome::Updated
++         );
++         assert_eq!(
++            super::relaunch_outcome("1".as_ref()),
++            UpdateOutcome::Updated
++         );
++         assert_eq!(
++            super::relaunch_outcome(super::ROLLED_BACK.as_ref()),
++            UpdateOutcome::Unchecked
++         );
++      }
++
+       #[test]
+       fn takes_a_discord_folder() {
+          let args = |list: &[&str]| {
+@@ -1067,6 +1308,102 @@ mod windows {
           assert!(super::discord_arg(&mut args(&["--discord", ""])).is_err());
        }
  
@@ -505,7 +639,7 @@ index 7be84d66..cef06d1a 100644
     log::info!("hooked Discord in {:?}", started.elapsed());
     let _ = std::thread::Builder::new()
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 42e30004..131192aa 100644
+index 4172390b..87035da4 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
 @@ -414,6 +414,12 @@ pub(crate) fn sret_wrap(addr: usize) -> Result<usize, &'static str> {

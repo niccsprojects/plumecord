@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::XtaskError;
 use crate::dist::{TARGET, run};
@@ -12,6 +12,14 @@ pub const PACKAGES: [&str; 5] = [
     "phoenix-sigs",
 ];
 const DENY: &str = "patches/sunbird/deny.toml";
+const HARNESS: &str = "tools/module-harness/Cargo.toml";
+pub const LOCK_ARGS: [&str; 5] = [
+    "metadata",
+    "--locked",
+    "--format-version",
+    "1",
+    "--manifest-path",
+];
 
 #[must_use]
 pub fn test_args() -> Vec<&'static str> {
@@ -31,6 +39,11 @@ pub fn test() -> Result<(), XtaskError> {
             .arg("--config")
             .arg(&deny)
             .arg("check"))?;
+        run(Command::new("cargo")
+            .current_dir(&root)
+            .stdout(Stdio::null())
+            .args(LOCK_ARGS)
+            .arg(root.join(HARNESS)))?;
         run(Command::new("cargo")
             .current_dir(tree)
             .env("CARGO_TARGET_DIR", &target)

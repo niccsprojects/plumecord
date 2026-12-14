@@ -7,6 +7,7 @@ use crate::search::matches;
 pub const ACCOUNT_RISK_WARNING: &str = "This turns on something Discord sells or restricts. Discord can see that your client is modified, and using this can put your account at risk. Turn it on anyway?";
 
 const NEEDS_REVIEW: &str = "Needs review after an engine update";
+const REPLACED: &str = "Replaced by your own copy, see Plugins";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginView {
@@ -81,7 +82,10 @@ pub enum Call {
 
 impl<'a> Snapshot<'a> {
     fn plugin(&self, name: &str) -> Option<&'a PluginView> {
-        self.plugins.iter().find(|plugin| plugin.name == name)
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.name == name)
+            .max_by_key(|plugin| plugin.bundled)
     }
 
     fn module(&self, id: &str) -> Option<&'a Module> {
@@ -118,6 +122,9 @@ fn state(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleSta
     let Some(view) = snapshot.plugin(name) else {
         return ToggleState::Missing;
     };
+    if !view.bundled {
+        return ToggleState::Blocked(REPLACED.to_owned());
+    }
     if !exceeds(declared, &view.grants).is_empty() {
         return ToggleState::Blocked(NEEDS_REVIEW.to_owned());
     }
@@ -156,7 +163,7 @@ fn credit(upstream: &Upstream) -> String {
 
 fn row(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleRow {
     let (name, _) = backing(module, toggle);
-    let view = snapshot.plugin(name);
+    let view = snapshot.plugin(name).filter(|view| view.bundled);
     ToggleRow {
         id: toggle.id.0.clone(),
         title: toggle.title.clone(),
@@ -250,8 +257,9 @@ pub fn third_party<'a>(snapshot: &Snapshot<'a>) -> Vec<&'a PluginView> {
         .plugins
         .iter()
         .filter(|plugin| {
-            snapshot.index.toggle_for_plugin(&plugin.name).is_none()
-                && (snapshot.module(&plugin.name).is_none() || !plugin.bundled)
+            !plugin.bundled
+                || snapshot.index.toggle_for_plugin(&plugin.name).is_none()
+                    && snapshot.module(&plugin.name).is_none()
         })
         .collect()
 }

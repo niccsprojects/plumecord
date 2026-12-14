@@ -41,6 +41,8 @@ pub const MARKERS: &[&str] = &[
     "check_crc",
     "expected_crc",
     "download_released",
+    "patch_page_visibility",
+    "settings_visibility",
 ];
 
 const CRATES: [&str; 9] = [

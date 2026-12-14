@@ -14,7 +14,17 @@ pub fn update_line(status: &Status, installed: &str) -> String {
     match status.update {
         UpdateOutcome::Current => format!("Plumecord {installed} is up to date"),
         UpdateOutcome::Updated => format!("Updated to {installed}"),
-        UpdateOutcome::Failed => format!("Update check failed: {}", status.detail),
+        UpdateOutcome::Failed => match status.detail.lines().next().map(str::trim) {
+            Some(cause) if !cause.is_empty() => format!("Update failed. {cause}"),
+            _ => "Update failed".to_owned(),
+        },
+        UpdateOutcome::Off => format!("Plumecord {installed}, updates are off"),
+        UpdateOutcome::Unpinned => {
+            format!("Plumecord {installed}, this build does not check for updates")
+        }
+        UpdateOutcome::Unchecked => {
+            format!("Plumecord {installed}, updates were not checked on this start")
+        }
     }
 }
 

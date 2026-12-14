@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{DiscordChannel, PhoenixInstall};
 
 pub const STRIKES_TO_QUARANTINE: u32 = 2;
+pub const PROBE_UNFINISHED: &str = "probe did not finish";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildStamp {
@@ -110,6 +111,33 @@ impl CompatCache {
         }
     }
 
+    #[must_use]
+    pub fn provisional(&self, channel: DiscordChannel, stamp: &BuildStamp) -> Option<Self> {
+        if self
+            .entry(channel)
+            .is_some_and(|entry| entry.stamp == *stamp)
+        {
+            return None;
+        }
+        let mut pending = self.clone();
+        *pending.slot(channel) = Some(ChannelEntry {
+            stamp: stamp.clone(),
+            supported: false,
+            missing: vec![PROBE_UNFINISHED.to_owned()],
+            strikes: 0,
+            quarantined: false,
+            notified: false,
+            last_injected: false,
+        });
+        Some(pending)
+    }
+
+    pub const fn mark_injected(&mut self, channel: DiscordChannel) {
+        if let Some(entry) = self.slot(channel) {
+            entry.last_injected = true;
+        }
+    }
+
     const fn slot(&mut self, channel: DiscordChannel) -> &mut Option<ChannelEntry> {
         match channel {
             DiscordChannel::Stable => &mut self.stable,
@@ -148,6 +176,7 @@ pub fn decide(
     stamp: &BuildStamp,
     cache: &mut CompatCache,
     attempts: u32,
+    alive: bool,
     probe: impl FnOnce() -> Probe,
 ) -> Launch {
     let slot = cache.slot(channel);
@@ -174,6 +203,8 @@ pub fn decide(
         Reason::Unsupported
     } else if entry.quarantined {
         Reason::Quarantined
+    } else if alive {
+        return Launch::Inject;
     } else if attempts >= 1 {
         let struck = entry.last_injected;
         entry.last_injected = false;
@@ -220,6 +251,9 @@ pub enum UpdateOutcome {
     Current,
     Updated,
     Failed,
+    Off,
+    Unpinned,
+    Unchecked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

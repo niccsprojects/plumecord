@@ -11,14 +11,14 @@ Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
  crates/runtime-desktop/src/gpui.rs            |  22 +-
  .../runtime-desktop/src/gpui/plugin_page.rs   |  15 +-
  crates/runtime-desktop/src/gpui/plugins.rs    |  16 +-
- crates/runtime-desktop/src/modal.rs           | 173 ++++-
+ crates/runtime-desktop/src/modal.rs           | 176 ++++-
  crates/runtime/Cargo.toml                     |   1 +
  crates/runtime/src/js/mod.rs                  |  38 +-
- crates/runtime/src/lib.rs                     | 602 ++++++++++++++++--
+ crates/runtime/src/lib.rs                     | 607 ++++++++++++++++--
  crates/runtime/src/permissions.rs             |  36 ++
  crates/runtime/src/remote.rs                  |  27 +-
  crates/runtime/src/wasm/mod.rs                | 140 +++-
- 12 files changed, 968 insertions(+), 113 deletions(-)
+ 12 files changed, 976 insertions(+), 113 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
 index 8ad9acc3..7c0a6c7d 100644
@@ -189,7 +189,7 @@ index 30414630..c9ee6ce1 100644
           controls,
           b.switch_row(
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index c12f576a..fc9965c5 100644
+index c12f576a..16225084 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
 @@ -1741,14 +1741,12 @@ fn run_action(action: ModalAction, app: *mut c_void) {
@@ -238,7 +238,7 @@ index c12f576a..fc9965c5 100644
     if !options.is_empty() {
        let buttons = options
           .into_iter()
-@@ -1902,6 +1905,125 @@ pub fn ask(
+@@ -1902,6 +1905,128 @@ pub fn ask(
     })
  }
  
@@ -275,6 +275,18 @@ index c12f576a..fc9965c5 100644
 +         |host| format!("From {host}\n{origin}"),
 +      ),
 +   };
++   let replace = |from: ModalSection, mut rows: Vec<Option<ModalSection>>| {
++      let warning = ModalSection::Notice {
++         title:  String::new(),
++         text:   format!(
++            "This replaces a plugin signed by Plumecord with unsigned code from {origin}. Only \
++             continue if you trust its author."
++         ),
++         danger: true,
++      };
++      rows.insert(0, host.is_some().then_some(from));
++      ("Replace", warning, rows)
++   };
 +   let (verb, lead, rows) = match &pending.ask {
 +      Ask::Unchanged => return true,
 +      Ask::Install { grants } => {
@@ -284,26 +296,17 @@ index c12f576a..fc9965c5 100644
 +         )])
 +      },
 +      Ask::Update { added, kept } => {
-+         ("Update", from, vec![
++         let rows = vec![
 +            permission_rows("New permissions", added),
 +            permission_rows("Permissions it keeps", kept),
-+         ])
++         ];
++         if pending.bundled {
++            replace(from, rows)
++         } else {
++            ("Update", from, rows)
++         }
 +      },
-+      Ask::ReplaceBundled { grants } => {
-+         let warning = ModalSection::Notice {
-+            title:  String::new(),
-+            text:   format!(
-+               "This replaces a plugin signed by Plumecord with unsigned code from {origin}. Only \
-+                continue if you trust its author."
-+            ),
-+            danger: true,
-+         };
-+         let from = host.is_some().then_some(from);
-+         ("Replace", warning, vec![
-+            from,
-+            permission_rows("Permissions", grants),
-+         ])
-+      },
++      Ask::ReplaceBundled { grants } => replace(from, vec![permission_rows("Permissions", grants)]),
 +   };
 +   let mut sections = vec![lead];
 +   sections.extend(rows.into_iter().flatten());
@@ -319,7 +322,7 @@ index c12f576a..fc9965c5 100644
 +   let options = vec![
 +      ChoiceOption {
 +         label:  verb.to_owned(),
-+         danger: matches!(pending.ask, Ask::ReplaceBundled { .. }),
++         danger: verb == "Replace",
 +      },
 +      ChoiceOption {
 +         label:  "Cancel".to_owned(),
@@ -364,7 +367,7 @@ index c12f576a..fc9965c5 100644
  /// Closes `choice`'s dialog if it is still the one on screen.
  pub fn dismiss_choice(choice: &Arc<Choice>) {
     finish_choice(choice, -1);
-@@ -2118,15 +2240,32 @@ fn toggle_preview(app: *mut c_void) {
+@@ -2118,15 +2243,32 @@ fn toggle_preview(app: *mut c_void) {
  /// Parses `code` before it replaces `plugin`'s, so a typo shows where it is
  /// without reloading anything, then saves and reloads it.
  fn save_code(plugin: &str, code: &str) {
@@ -502,7 +505,7 @@ index 62400103..aaf855b8 100644
  
     let mut engine = state
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 71b0e247..29cdc4ab 100644
+index 71b0e247..11f9dd6e 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -37,6 +37,12 @@ use phoenix_sigs::{
@@ -610,7 +613,7 @@ index 71b0e247..29cdc4ab 100644
  }
  
  fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
-@@ -935,19 +965,37 @@ pub fn evaluate(code: &str) {
+@@ -935,19 +965,38 @@ pub fn evaluate(code: &str) {
     }
  }
  
@@ -618,12 +621,13 @@ index 71b0e247..29cdc4ab 100644
 -/// the same name. Takes direct links, GitHub file pages and gists.
 -pub fn install(url: &str) -> Result<installer::Installed, Error> {
 +pub struct Pending {
-+   pub name:   String,
-+   pub origin: String,
-+   pub ask:    Ask,
-+   bytes:      Vec<u8>,
-+   grants:     BTreeSet<String>,
-+   unapproved: bool,
++   pub name:    String,
++   pub origin:  String,
++   pub ask:     Ask,
++   pub bundled: bool,
++   bytes:       Vec<u8>,
++   grants:      BTreeSet<String>,
++   unapproved:  bool,
 +}
 +
 +impl Pending {
@@ -654,7 +658,7 @@ index 71b0e247..29cdc4ab 100644
     let name = installer::name_of(file, &[file], None).map_err(|err| {
        match err {
           Error::PluginUrl { .. } => {
-@@ -958,21 +1006,104 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
+@@ -958,21 +1007,106 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
           other => other,
        }
     })?;
@@ -697,12 +701,13 @@ index 71b0e247..29cdc4ab 100644
 +      .iter()
 +      .map(ToString::to_string)
 +      .collect::<BTreeSet<_>>();
++   let bundled = is_bundled(&name);
 +   let ask = consent::ask(&ledger(), &Candidate {
 +      name: &name,
 +      bytes: &bytes,
 +      grants: grants.clone(),
 +      origin,
-+      bundled: is_bundled(&name),
++      bundled,
 +   });
 +   let unapproved = plugins()
 +      .iter()
@@ -711,6 +716,7 @@ index 71b0e247..29cdc4ab 100644
 +      name,
 +      origin: origin.to_owned(),
 +      ask,
++      bundled,
 +      bytes,
 +      grants,
 +      unapproved,
@@ -767,7 +773,7 @@ index 71b0e247..29cdc4ab 100644
     }
     let source = String::from_utf8(bytes).map_err(|_| {
        Error::NotUtf8 {
-@@ -981,20 +1112,15 @@ fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installe
+@@ -981,20 +1115,15 @@ fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installe
     })?;
     installer::check(&name, &source)?;
     let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
@@ -793,7 +799,7 @@ index 71b0e247..29cdc4ab 100644
     let state = STATE.get().ok_or(Error::NotStarted)?;
     let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
     let dir = state.plugins_dir();
-@@ -1002,6 +1128,11 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+@@ -1002,6 +1131,11 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
     let pending = dir.join(format!(".{name}.pending"));
     // A copy this host can't run leaves the running one in place.
     let checked = host.check(name, bytes).map_err(Error::Wasm)?;
@@ -805,7 +811,7 @@ index 71b0e247..29cdc4ab 100644
     let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
     std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
     atomic_file::replace(&pending, bytes).map_err(io_error(&pending))?;
-@@ -1029,15 +1160,6 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+@@ -1029,15 +1163,6 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
  }
  
@@ -821,7 +827,7 @@ index 71b0e247..29cdc4ab 100644
  fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
     let state = STATE.get().ok_or(Error::NotStarted)?;
     let dir = state.plugins_dir();
-@@ -1109,10 +1231,24 @@ pub enum Uninstalled {
+@@ -1109,10 +1234,24 @@ pub enum Uninstalled {
  /// Deletes a plugin installed into `home/plugins` and unloads it, putting
  /// back the bundled plugin it replaced.
  pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
@@ -848,7 +854,7 @@ index 71b0e247..29cdc4ab 100644
     plugins_changed();
     uninstalled
  }
-@@ -1135,10 +1271,22 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+@@ -1135,10 +1274,22 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
        host.activate_bundled(name, prepared, state.storage_path(name));
        return Ok(Uninstalled::RestoredBundled);
     }
@@ -872,7 +878,7 @@ index 71b0e247..29cdc4ab 100644
  }
  
  /// Evaluates an enabled plugin again with its hooks cleared.
-@@ -1276,6 +1424,10 @@ impl State {
+@@ -1276,6 +1427,10 @@ impl State {
        self.home.join("plugins.json")
     }
  
@@ -883,7 +889,7 @@ index 71b0e247..29cdc4ab 100644
     /// The app's data directory holding both phoenix's home and Phoenix's
     /// `store/<account>/cache.sqlite`.
     pub fn files_dir(&self) -> PathBuf {
-@@ -1298,3 +1450,365 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+@@ -1298,3 +1453,367 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
        }
     }
  }
@@ -1181,6 +1187,8 @@ index 71b0e247..29cdc4ab 100644
 +      assert!(found(SHIPPED).unwrap().installed);
 +      assert_eq!(bundled_source(SHIPPED).as_deref(), Some(bundled.as_str()));
 +      assert!(ledger().replaces_bundled(SHIPPED, copy.as_bytes()));
++      let newer = stage_install_file("shipped.js", marked("newer").into_bytes()).unwrap();
++      assert!(matches!(newer.ask, Ask::Update { .. }) && newer.bundled);
 +
 +      boot(state, &[(SHIPPED, &bundled)]);
 +      assert_eq!(mark(SHIPPED).as_deref(), Some("user copy"));

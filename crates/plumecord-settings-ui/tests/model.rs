@@ -307,3 +307,72 @@ fn third_party_lists_only_unmapped_plugins() {
         ["translate-more", "message-actions-fork", "message-actions"]
     );
 }
+
+fn own_copy(name: &str, on: bool) -> PluginView {
+    PluginView {
+        bundled: false,
+        has_settings: true,
+        ..plugin(name, on, &[Grant::DiscordWrite])
+    }
+}
+
+#[test]
+fn replaced_bundled_plugin_is_listed_as_the_users_copy() {
+    let plugins = replace(installed(), own_copy("no-telemetry", true));
+    let index = index();
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &plugins,
+    };
+    let listed: Vec<_> = third_party(&snapshot)
+        .into_iter()
+        .map(|plugin| plugin.name.as_str())
+        .collect();
+    assert_eq!(listed, ["no-telemetry"]);
+
+    let rows = rows(&plugins, "privacy-shield");
+    let replaced = row(&rows, "NoTelemetry");
+    assert_eq!(
+        replaced.state,
+        ToggleState::Blocked("Replaced by your own copy, see Plugins".to_owned())
+    );
+    assert!(!replaced.enabled && !replaced.has_settings);
+    assert_eq!(row(&rows, "ClearUrls").state, ToggleState::Off);
+    let cards = cards(&snapshot, "");
+    assert_eq!((cards[1].on, cards[1].unavailable), (0, 1));
+}
+
+#[test]
+fn replaced_module_blocks_its_switches() {
+    let copy = PluginView {
+        bundled: false,
+        ..module("message-actions", true, &[("QuickReply", true)])
+    };
+    let rows = rows(&replace(installed(), copy), "message-actions");
+    for id in ["QuickReply", "PaidThemes", "ReadAll"] {
+        assert!(
+            matches!(row(&rows, id).state, ToggleState::Blocked(_)),
+            "{id}"
+        );
+        assert!(!row(&rows, id).enabled, "{id}");
+    }
+}
+
+#[test]
+fn module_rows_prefer_the_bundled_entry() {
+    for copy_first in [true, false] {
+        let mut plugins = installed();
+        let at = if copy_first { 0 } else { plugins.len() };
+        plugins.insert(at, own_copy("no-telemetry", false));
+        let rows = rows(&plugins, "privacy-shield");
+        assert_eq!(row(&rows, "NoTelemetry").state, ToggleState::On);
+        assert!(row(&rows, "NoTelemetry").enabled);
+        let index = index();
+        let listed = third_party(&Snapshot {
+            index: &index,
+            plugins: &plugins,
+        });
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].bundled);
+    }
+}
