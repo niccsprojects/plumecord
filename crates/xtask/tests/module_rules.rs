@@ -1,7 +1,17 @@
 #[path = "../../../modules/privacy-shield/src/blocklog.rs"]
 mod blocklog;
+#[path = "../../../modules/message-logger/src/markup.rs"]
+mod logger_markup;
+#[path = "../../../modules/message-logger/src/rules.rs"]
+mod logger_rules;
 
 use blocklog::{BlockLog, FLUSH_MS, KEPT, Kind, WHAT_MAX, link_note};
+use logger_markup::{Mention, Names, mentions, plain};
+use logger_rules::{
+    CAPS, Caps, Owner, PAGE, Query, SAVE_EVERY_MS, TEXT_MAX, Tab, attribute, clipped, export,
+    ghost_ping, in_tab, keep, matches, parse_ids, parse_query, read_back, save_due, shown,
+    shown_to, toggled,
+};
 
 const AT: u64 = 1_800_000_000_000;
 
@@ -127,4 +137,316 @@ fn flush_is_due_once_per_30_seconds() {
     assert!(!log.flush_due(AT + FLUSH_MS - 1));
     assert!(log.flush_due(AT + FLUSH_MS));
     assert!(!log.flush_due(AT + 3 * FLUSH_MS), "nothing new since");
+}
+
+#[test]
+fn ids_split_on_commas_and_spaces() {
+    assert_eq!(parse_ids("1,2 3\t4\n5,, 6"), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(parse_ids(" , x, 7 "), [7]);
+    assert_eq!(parse_ids(""), [0_u64; 0]);
+}
+
+const DAY: u64 = 86_400_000;
+
+#[test]
+fn store_never_exceeds_its_caps() {
+    let rows = (0..3_000_u64)
+        .map(|at| (AT + at, 1_500))
+        .collect::<Vec<_>>();
+
+    let kept = keep(&rows, &CAPS, 0);
+
+    assert!(kept.len() <= CAPS.rows);
+    assert!(kept.iter().map(|&index| rows[index].1).sum::<usize>() <= CAPS.bytes);
+    assert_eq!(kept[0], 2_999);
+    assert_eq!(kept.len(), CAPS.bytes / 1_500);
+}
+
+#[test]
+fn oldest_rows_go_first() {
+    let caps = Caps {
+        rows: 2,
+        bytes: 100,
+    };
+    let rows = [(AT + 2, 10), (AT, 10), (AT + 3, 10), (AT + 1, 10)];
+
+    assert_eq!(keep(&rows, &caps, 0), [2, 0]);
+}
+
+#[test]
+fn one_huge_row_does_not_push_out_the_rest() {
+    let caps = Caps {
+        rows: 10,
+        bytes: 100,
+    };
+    let rows = [(AT, 10), (AT + 1, 10), (AT + 2, 500), (AT + 3, 10)];
+
+    assert_eq!(keep(&rows, &caps, 0), [3, 1, 0]);
+}
+
+#[test]
+fn rows_read_back_belong_to_the_key_account() {
+    assert_eq!(read_back(Some(1), 1), Some(1));
+    assert_eq!(read_back(None, 1), Some(1), "rows saved before owners");
+    assert_eq!(read_back(Some(2), 1), None);
+}
+
+#[test]
+fn rows_from_one_account_never_show_to_another() {
+    let owner = read_back(None, 1);
+
+    assert!(shown_to(owner, Some(1)));
+    assert!(!shown_to(owner, Some(2)));
+    assert!(!shown_to(owner, None));
+    assert!(
+        shown_to(None, Some(2)),
+        "unattributed entries show for the session"
+    );
+}
+
+#[test]
+fn old_rows_leave_after_the_retention_days() {
+    let cutoff = AT - 30 * DAY;
+    let rows = [(cutoff - 1, 10), (cutoff, 10), (AT, 10)];
+
+    assert_eq!(keep(&rows, &CAPS, cutoff), [2, 1]);
+}
+
+#[test]
+fn saves_are_debounced() {
+    assert_eq!(SAVE_EVERY_MS, 15_000);
+    assert!(!save_due(10_000, 0, true));
+    assert!(save_due(SAVE_EVERY_MS, 0, true));
+    assert!(!save_due(60_000, 0, false));
+    assert!(
+        save_due(0, AT, true),
+        "a clock that went back cannot wait it out"
+    );
+}
+
+#[test]
+fn toggled_adds_then_removes_an_id() {
+    let added = toggled("", 7);
+    assert_eq!(parse_ids(&added), [7]);
+    let both = toggled(&added, 9);
+    assert_eq!(parse_ids(&both), [7, 9]);
+    assert_eq!(parse_ids(&toggled(&both, 7)), [9]);
+    assert_eq!(parse_ids(&toggled("7, 7 x 9", 7)), [9]);
+}
+
+#[test]
+fn long_versions_are_cut() {
+    let long = "é".repeat(TEXT_MAX + 5);
+
+    assert_eq!(clipped(&long).chars().count(), TEXT_MAX);
+    assert_eq!(clipped("short"), "short");
+}
+
+#[test]
+fn export_wraps_rows_with_version_and_account() {
+    assert_eq!(
+        export(42, AT, "[{\"id\":\"1\"}]"),
+        format!(
+            "{{\"version\":1,\"account\":\"42\",\"exported_at\":{AT},\"messages\":[{{\"id\":\"1\"}}]}}"
+        )
+    );
+}
+
+const ME: u64 = 42;
+const THEM: u64 = 7;
+
+#[test]
+fn tabs_partition_rows() {
+    let rows = [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ];
+    let listed = |tab| {
+        rows.iter()
+            .filter(|&&(deleted, edited, ghost)| in_tab(tab, deleted, edited, ghost))
+            .count()
+    };
+
+    assert_eq!(listed(Tab::All), 4);
+    assert_eq!(listed(Tab::Deleted), 3);
+    assert_eq!(listed(Tab::Edited), 2);
+    assert_eq!(listed(Tab::GhostPings), 1);
+    assert!(!in_tab(Tab::All, false, false, false));
+}
+
+#[test]
+fn query_splits_filters_from_words() {
+    assert_eq!(
+        parse_query("  See from:12 in:34 server:56 TOMORROW from:bob "),
+        Query {
+            words: vec![
+                "see".to_owned(),
+                "tomorrow".to_owned(),
+                "from:bob".to_owned()
+            ],
+            from: Some(12),
+            channel: Some(34),
+            server: Some(56),
+        }
+    );
+    assert_eq!(parse_query(""), Query::default());
+}
+
+#[test]
+fn words_must_all_match() {
+    let query = parse_query("see TOMORROW");
+
+    assert!(matches(&query, "See you tomorrow", None, None, None));
+    assert!(!matches(&query, "see you later", None, None, None));
+    assert!(matches(&parse_query(" "), "anything", None, None, None));
+}
+
+#[test]
+fn pages_hold_a_page_of_rows_each() {
+    assert_eq!(shown(PAGE * 3, 1), PAGE);
+    assert_eq!(shown(PAGE * 3, 2), PAGE * 2);
+    assert_eq!(shown(PAGE + 1, 2), PAGE + 1);
+    assert_eq!(shown(0, 1), 0);
+}
+
+#[test]
+fn deleted_mention_of_me_is_a_ghost_ping() {
+    assert!(ghost_ping(true, &[THEM, ME], Some(THEM), Some(ME)));
+    assert!(!ghost_ping(true, &[THEM], Some(THEM), Some(ME)));
+}
+
+#[test]
+fn my_own_deleted_mention_is_not() {
+    assert!(!ghost_ping(true, &[ME], Some(ME), Some(ME)));
+}
+
+#[test]
+fn an_edit_is_not_a_ghost_ping() {
+    assert!(!ghost_ping(false, &[ME], Some(THEM), Some(ME)));
+}
+
+#[test]
+fn unknown_account_has_no_ghost_pings() {
+    assert!(!ghost_ping(true, &[ME], Some(THEM), None));
+    assert!(!ghost_ping(true, &[ME], None, Some(ME)));
+}
+
+struct Known;
+
+impl Names for Known {
+    fn user(&self, id: u64) -> Option<&str> {
+        (id == 1).then_some("Ada")
+    }
+
+    fn channel(&self, id: u64) -> Option<&str> {
+        (id == 2).then_some("general")
+    }
+
+    fn role(&self, id: u64) -> Option<&str> {
+        match id {
+            3 => Some("Mods"),
+            4 => Some("@everyone"),
+            _ => None,
+        }
+    }
+}
+
+fn show(text: &str) -> String {
+    plain(text, &Known, 1_765_000_000_000)
+}
+
+#[test]
+fn history_mentions_show_names() {
+    assert_eq!(show("hi <@1> and <@!1>"), "hi @Ada and @Ada");
+    assert_eq!(show("<#2> <@&3> <@&4>"), "#general @Mods @everyone");
+    assert_eq!(
+        show("<@9> <#9> <@&9>"),
+        "@unknown-user #unknown @deleted-role"
+    );
+    assert_eq!(
+        mentions("<@1> `<@2>` <#2> <@&3>"),
+        [
+            Mention::User(1),
+            Mention::User(2),
+            Mention::Channel(2),
+            Mention::Role(3),
+        ]
+    );
+}
+
+#[test]
+fn history_tokens_read_as_discord_shows_them() {
+    assert_eq!(show("<:blob:123> <a:party:456>"), ":blob: :party:");
+    assert_eq!(show("</ban user:789>"), "/ban user");
+    assert_eq!(show("<id:customize>"), "Channels & Roles");
+    assert_eq!(show("<https://example.com/a>"), "https://example.com/a");
+    assert_eq!(show("a < b > c"), "a < b > c");
+    assert_eq!(show("<t:0:F>"), "Thursday, January 1, 1970 00:00 UTC");
+    assert_eq!(show("<t:1765000000>"), "December 6, 2025 05:46 UTC");
+    assert_eq!(show("<t:1765000000:d>"), "12/06/2025");
+    assert_eq!(show("<t:1764996400:R>"), "1 hour ago");
+    assert_eq!(show("<t:1765172800:R>"), "in 2 days");
+}
+
+#[test]
+fn history_markdown_loses_its_marks() {
+    assert_eq!(
+        show("**bold** *it* _it_ __u__ ~~s~~ ||sp||"),
+        "bold it it u s sp"
+    );
+    assert_eq!(show("***both***"), "both");
+    assert_eq!(
+        show("snake_case_name 2*3*4 a * b * c"),
+        "snake_case_name 234 a * b * c"
+    );
+    assert_eq!(show("`<@1> **x**` \\*no\\*"), "<@1> **x** *no*");
+    assert_eq!(show("[site](https://example.com) [x](y)"), "site [x](y)");
+    assert_eq!(
+        show("# Title\n> quote **<@1>**\n- item\n-# small"),
+        "Title\nquote @Ada\n\u{2022} item\nsmall"
+    );
+    assert_eq!(
+        show("before\n```rs\nlet x = *y*;\n```\nafter"),
+        "before\nlet x = *y*;\nafter"
+    );
+    assert_eq!(show("**unclosed"), "**unclosed");
+}
+
+#[test]
+fn odd_history_text_never_panics() {
+    for text in [
+        "",
+        "<",
+        ">",
+        "<@",
+        "<@>",
+        "<t:>",
+        "<t:1:x>",
+        "<:a:>",
+        "[",
+        "[a](",
+        "`",
+        "``",
+        "```",
+        "*\u{e9}*",
+        "_\u{e9}_",
+        "\u{e9}_x_",
+        "\\",
+        "\\\u{e9}",
+        "**\u{e9}**\u{e9}",
+        "<t:-99999999999999:F>",
+        "<t:99999999999999:R>",
+        "||<@1>||",
+        "> ",
+        ">>> **a\nb**",
+        "  - \u{e9}",
+    ] {
+        let _ = show(text);
+        let _ = mentions(text);
+    }
+    assert_eq!(show("*\u{e9}*"), "\u{e9}");
+    let stars = "*a ".repeat(4000);
+    assert_eq!(show(&stars), stars);
 }

@@ -186,6 +186,21 @@ fn messages_handler_definition_passes() {
     assert_eq!(sends("fn send(x: u8) { send(x) }"), ["send("]);
 }
 
+#[test]
+fn repo_intercept_only_modules_never_send() {
+    let index = repo_index();
+    let intercepting: BTreeSet<&str> = index
+        .modules
+        .iter()
+        .filter(|module| module.intercept_only)
+        .map(|module| module.id.as_str())
+        .collect();
+    for id in ["privacy-shield", "message-logger"] {
+        assert!(intercepting.contains(id), "{intercepting:?}");
+    }
+    refuse_sends(&index, &root().join("modules")).unwrap_or_else(|err| panic!("{err}"));
+}
+
 fn intercepting(grants: &str) -> Index {
     let toml = format!(
         "id = \"shield\"\nname = \"Shield\"\nsummary = \"Shield\"\ntier = \"P0\"\n\
