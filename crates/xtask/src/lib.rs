@@ -7,6 +7,7 @@ pub mod dist;
 pub mod module;
 pub mod new_module;
 pub mod patched;
+pub mod reach;
 pub mod release;
 pub mod sunbird;
 
@@ -92,6 +93,14 @@ pub enum ModuleCmd {
     Test {
         #[arg(help = "Modules or tests to run, all when empty")]
         names: Vec<String>,
+    },
+    #[command(about = "Check what each module component reaches against its module.toml grants")]
+    Reach {
+        #[arg(
+            long,
+            help = "Check these packed plugins instead of building the module crates"
+        )]
+        dir: Option<PathBuf>,
     },
 }
 
@@ -263,6 +272,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::NewModule(args) => new_module::run(args),
         Command::Module(ModuleCmd::Check) => module::check(),
         Command::Module(ModuleCmd::Test { names }) => module::test(names),
+        Command::Module(ModuleCmd::Reach { dir }) => module::reach(dir.as_deref()),
         Command::Bench(args) => bench::run(args),
     }
 }
@@ -303,6 +313,10 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["xtask", "module", "check"]).unwrap();
         assert!(matches!(cli.command, Command::Module(ModuleCmd::Check)));
+        let cli = Cli::try_parse_from(["xtask", "module", "reach", "--dir", "plugins"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Module(ModuleCmd::Reach { dir: Some(dir) }) if dir == std::path::Path::new("plugins"))
+        );
     }
 
     #[test]

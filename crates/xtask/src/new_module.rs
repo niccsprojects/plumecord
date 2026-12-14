@@ -10,6 +10,7 @@ use plumecord_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::reach::implied;
 use crate::sunbird::{io_err, root};
 use crate::{NewModuleArgs, XtaskError};
 
@@ -218,6 +219,7 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
     }
     let source = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
     let grants = sunbird_plugin_grants(&source)
+        .map(implied)
         .map_err(|why| XtaskError::Modules(format!("{}: {why}", path.display())))?;
     let mut risk = required_risks(&grants, false);
     if risk.is_empty() {

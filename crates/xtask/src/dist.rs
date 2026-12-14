@@ -6,8 +6,9 @@ use std::process::Command;
 use plumecord_manifest::{Backend, Index, Status, build_index, parse};
 use plumecord_update::{TrustStore, asset_name};
 
-use crate::module::{crates, refuse_sends, refuse_unsafe};
+use crate::module::{crate_names, crates, refuse_sends, refuse_unsafe, verify_reach};
 use crate::new_module::sunbird_plugin_grants;
+use crate::reach::implied;
 use crate::release::{build_manifest, key_changes, write_manifest};
 use crate::sunbird::{io_err, root, with_patched_at};
 use crate::{DistArgs, XtaskError};
@@ -98,9 +99,9 @@ pub fn cross_check(index: &Index, plugins_dir: &Path) -> Result<(), XtaskError> 
             continue;
         };
         match sunbird_plugin_grants(&source) {
-            Ok(actual) if actual == *grants => {}
+            Ok(actual) if actual.is_subset(grants) && grants.is_subset(&implied(actual.clone())) => {}
             Ok(actual) => problems.push(format!(
-                "toggle {id} declares grants {grants:?} but Sunbird plugin `{name}` asks for {actual:?}"
+                "toggle {id} declares grants {grants:?} but Sunbird plugin `{name}` asks for {actual:?} and what that implies"
             )),
             Err(why) => problems.push(format!("toggle {id}: {}: {why}", path.display())),
         }
@@ -204,6 +205,8 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let modules = root.join("modules");
     let index = load_modules(&modules)?;
     let module_crates = crates(&modules);
+    let mut required = crate_names(&module_crates);
+    required.extend(plugin_allowlist(&index));
     refuse_unsafe(&module_crates)?;
     refuse_sends(&index, &modules)?;
     let out = std::path::absolute(args.out.clone().unwrap_or_else(|| root.join("dist")))
@@ -221,6 +224,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
             .collect();
         build(tree, &target, &[module_crates, plugins], &files)
     })?;
+    verify_reach(&index, &required, &files.join("plugins"))?;
     let modules_json = files.join("modules.json");
     fs::write(&modules_json, index.to_json())
         .map_err(io_err(modules_json.display().to_string()))?;

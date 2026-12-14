@@ -6,6 +6,7 @@ use plumecord_manifest::{Grant, Index};
 
 use crate::XtaskError;
 use crate::dist::{cross_check, load_modules, run};
+use crate::reach::{check_reach, declared};
 use crate::sunbird::{io_err, root, with_patched_at};
 
 const HARNESS: &str = "tools/module-harness";
@@ -132,7 +133,30 @@ pub fn test_filters(names: &[String]) -> Vec<String> {
     names.iter().map(|name| name.replace('-', "_")).collect()
 }
 
-fn pack(tree: &Path, target: &Path, dirs: &[PathBuf], out: &Path) -> Result<(), XtaskError> {
+#[must_use]
+pub fn crate_names(dirs: &[PathBuf]) -> Vec<String> {
+    dirs.iter()
+        .filter_map(|dir| dir.file_name()?.to_str().map(str::to_owned))
+        .collect()
+}
+
+pub(crate) fn verify_reach(
+    index: &Index,
+    required: &[String],
+    plugins: &Path,
+) -> Result<(), XtaskError> {
+    let checked = check_reach(&declared(index), required, plugins)?;
+    println!("{checked} components reach exactly what they declare");
+    Ok(())
+}
+
+fn pack(
+    tree: &Path,
+    target: &Path,
+    dirs: &[PathBuf],
+    out: &Path,
+    dev: bool,
+) -> Result<(), XtaskError> {
     if dirs.is_empty() {
         return Ok(());
     }
@@ -143,7 +167,7 @@ fn pack(tree: &Path, target: &Path, dirs: &[PathBuf], out: &Path) -> Result<(), 
         .current_dir(tree)
         .env("CARGO_TARGET_DIR", target)
         .env_remove("RUSTUP_TOOLCHAIN")
-        .arg("--dev")
+        .args(dev.then_some("--dev"))
         .args(dirs)
         .arg("--out")
         .arg(out))
@@ -220,7 +244,7 @@ pub(crate) fn prepare(
         fs::remove_dir_all(plugins).map_err(io_err(plugins.display().to_string()))?;
     }
     for group in dirs {
-        pack(tree, target, group, plugins)?;
+        pack(tree, target, group, plugins, true)?;
     }
     Ok(Prepared {
         stand_in: target.join("release").join(format!(
@@ -246,6 +270,7 @@ pub(crate) fn harness_env<'a>(
 pub fn test(names: &[String]) -> Result<(), XtaskError> {
     require_unix()?;
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
+    let index = load_modules(&root.join("modules"))?;
     let modules = crates(&root.join("modules"));
     let fixtures = crates(&root.join(HARNESS).join("fixtures"));
     refuse_unsafe(&modules)?;
@@ -254,6 +279,7 @@ pub fn test(names: &[String]) -> Result<(), XtaskError> {
     let plugins = root.join("target/module-tests/plugins");
     with_patched_at(root.join("target/sunbird-tree"), |tree| {
         let prepared = prepare(tree, &target, &plugins, &[&modules, &fixtures])?;
+        verify_reach(&index, &crate_names(&modules), &plugins)?;
         run(harness_env(
             Command::new("cargo")
                 .current_dir(&root)
@@ -267,4 +293,28 @@ pub fn test(names: &[String]) -> Result<(), XtaskError> {
         .arg("--")
         .args(test_filters(names)))
     })
+}
+
+pub fn reach(dir: Option<&Path>) -> Result<(), XtaskError> {
+    let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
+    let index = load_modules(&root.join("modules"))?;
+    let modules = crates(&root.join("modules"));
+    let required = crate_names(&modules);
+    if let Some(dir) = dir {
+        return verify_reach(&index, &required, dir);
+    }
+    refuse_unsafe(&modules)?;
+    let target = root.join("target/sunbird");
+    let plugins = root.join("target/module-reach/plugins");
+    with_patched_at(root.join("target/sunbird-tree"), |tree| {
+        run(Command::new("cargo")
+            .current_dir(tree)
+            .env("CARGO_TARGET_DIR", &target)
+            .args(["build", "--release", "--locked", "-p", "plugin-pack"]))?;
+        if plugins.exists() {
+            fs::remove_dir_all(&plugins).map_err(io_err(plugins.display().to_string()))?;
+        }
+        pack(tree, &target, &modules, &plugins, false)
+    })?;
+    verify_reach(&index, &required, &plugins)
 }
