@@ -1,0 +1,622 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:57:15 +0100
+Subject: [PATCH] feat(text-replace): add rule conditions, places and copy as
+ JSON
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |   5 +
+ crates/plugin-harness/src/discord.rs          |   2 +-
+ crates/plugin-harness/src/recorder.rs         |  10 +-
+ .../tests/plugins/text_replace.rs             |  90 +++++
+ plugins/Cargo.lock                            |   2 +-
+ plugins/text-replace/Cargo.toml               |   2 +-
+ plugins/text-replace/src/lib.rs               | 347 +++++++++++++++---
+ 7 files changed, 395 insertions(+), 63 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index fd8c308b..2359db14 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -1975,6 +1975,11 @@ impl Setting<'_> {
+    pub fn switch(&self, on: bool) {
+       self.choose(Chosen::Switch(on));
+    }
++
++   pub fn press(&self) {
++      phoenix_runtime::press(self.app.session.name(), self.key);
++      self.app.settle();
++   }
+ }
+ 
+ /// A button a plugin mounted.
+diff --git a/crates/plugin-harness/src/discord.rs b/crates/plugin-harness/src/discord.rs
+index 25bdfef8..7db52b33 100644
+--- a/crates/plugin-harness/src/discord.rs
++++ b/crates/plugin-harness/src/discord.rs
+@@ -910,7 +910,7 @@ impl Discord {
+       serde_json::to_vec(&blocked).unwrap_or_default()
+    }
+ 
+-   fn guild_of(&self, channel: u64) -> Option<String> {
++   pub fn guild_of(&self, channel: u64) -> Option<String> {
+       self
+          .servers
+          .iter()
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index c602af8a..f9651050 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -572,8 +572,16 @@ impl Platform for Recorder {
+    fn started(&self, _first_run: bool, _plugins: &[String]) {}
+ 
+    fn here(&self) -> Here {
++      let (channel, guild) = self.with(|state| {
++         let open = state.discord.open();
++         (
++            open.map(|channel| channel.to_string()),
++            open.and_then(|channel| state.discord.guild_of(channel)),
++         )
++      });
+       Here {
+-         channel: self.with(|state| state.discord.open().map(|channel| channel.to_string())),
++         channel,
++         guild,
+          ..Here::default()
+       }
+    }
+diff --git a/crates/plugin-harness/tests/plugins/text_replace.rs b/crates/plugin-harness/tests/plugins/text_replace.rs
+index 022519e2..1d1dcf12 100644
+--- a/crates/plugin-harness/tests/plugins/text_replace.rs
++++ b/crates/plugin-harness/tests/plugins/text_replace.rs
+@@ -1,5 +1,13 @@
+ use plugin_harness::scenario;
+ 
++const GUARDED: &str = r#"{
++   "stringRules": [
++      { "find": "lol", "replace": "laughing out loud", "onlyIfIncludes": "haha" },
++      { "find": "brb", "replace": "be right back", "onlyIfNotIncludes": "jk" }
++   ],
++   "regexRules": []
++}"#;
++
+ scenario!(replaces_a_literal, |app| {
+    app.setting("rules").text("brb=>be right back");
+ 
+@@ -24,3 +32,85 @@ scenario!(counts_rules_that_do_not_compile, |app| {
+    assert_eq!(app.toasts(), ["1 rule(s) have an invalid regex"]);
+    assert_eq!(app.send("brb").as_deref(), Some("be right back"));
+ });
++
++scenario!(rule_applies_only_when_its_condition_holds, |app| {
++   app.setting("rules").text(GUARDED);
++
++   assert_eq!(app.send("lol").as_deref(), Some("lol"));
++   assert_eq!(
++      app.send("haha lol").as_deref(),
++      Some("haha laughing out loud")
++   );
++   assert_eq!(app.send("brb").as_deref(), Some("be right back"));
++   assert_eq!(app.send("brb jk").as_deref(), Some("brb jk"));
++});
++
++scenario!(rule_stays_inside_its_scope, |app| {
++   let server = app.server();
++   let inside = server.channel();
++   let elsewhere = server.channel();
++   let dm = app.dm();
++   app.setting("rules").text(&format!(
++      r#"{{"stringRules":[
++         {{"find":"gm","replace":"good morning","onlyIn":"{}"}},
++         {{"find":"gn","replace":"good night","onlyIn":"{}"}}
++      ]}}"#,
++      server.id(),
++      dm.id()
++   ));
++
++   let _ = inside.open();
++   assert_eq!(app.send("gm gn").as_deref(), Some("good morning gn"));
++   let _ = elsewhere.open();
++   assert_eq!(app.send("gm gn").as_deref(), Some("good morning gn"));
++   let _ = dm.open();
++   assert_eq!(app.send("gm gn").as_deref(), Some("gm good night"));
++});
++
++scenario!(rules_round_trip_through_export, |app| {
++   app.setting("rules")
++      .text("brb=>be right back\n/colou?r/gi=>hue");
++
++   app.setting("export").press();
++
++   let copied = app.copied();
++   let [export] = copied.as_slice() else {
++      panic!("one copy, got {copied:?}");
++   };
++   assert!(export.contains("\"stringRules\""));
++   app.setting("rules").text("");
++   assert_eq!(app.send("brb, Colour").as_deref(), Some("brb, Colour"));
++
++   app.setting("rules").text(export);
++
++   assert_eq!(
++      app.send("brb, Colour").as_deref(),
++      Some("be right back, hue")
++   );
++});
++
++scenario!(conditions_survive_the_export, |app| {
++   app.setting("rules").text(GUARDED);
++
++   app.setting("export").press();
++   let export = app.copied().pop().expect("the rules are copied");
++   app.setting("rules").text(&export);
++
++   assert_eq!(app.send("lol").as_deref(), Some("lol"));
++   assert_eq!(
++      app.send("haha lol").as_deref(),
++      Some("haha laughing out loud")
++   );
++});
++
++scenario!(rules_for_others_messages_are_left_out, |app| {
++   app.setting("rules").text(
++      r#"{"stringRules":[{"find":"brb","replace":"be right back","scope":"othersMessages"}]}"#,
++   );
++
++   assert_eq!(
++      app.toasts(),
++      ["1 rule(s) for others' messages are left out"]
++   );
++   assert_eq!(app.send("brb").as_deref(), Some("brb"));
++});
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index f7f181ca..cc725f53 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -654,7 +654,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "text-replace"
+-version = "0.3.0"
++version = "0.4.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/text-replace/Cargo.toml b/plugins/text-replace/Cargo.toml
+index c3ce11cf..2786c95c 100644
+--- a/plugins/text-replace/Cargo.toml
++++ b/plugins/text-replace/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "text-replace"
+-version           = "0.3.0"
++version           = "0.4.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/text-replace/src/lib.rs b/plugins/text-replace/src/lib.rs
+index 93ec6bef..de76ca49 100644
+--- a/plugins/text-replace/src/lib.rs
++++ b/plugins/text-replace/src/lib.rs
+@@ -1,10 +1,11 @@
+ use std::{
+    cell::RefCell,
+-   str::FromStr,
++   fmt::Write,
+ };
+ 
+ use exports::sunbird::plugin::messages_handler::Verdict;
+ use sunbird::plugin::{
++   json::Value,
+    messages::{
+       SendHook,
+       hook_send,
+@@ -13,48 +14,115 @@ use sunbird::plugin::{
+       Pattern,
+       PatternFlags,
+    },
++   settings::{
++      self,
++      Kind,
++      Spec,
++   },
+    types::Place,
+-   ui::toast,
++   ui::{
++      copy,
++      current_place,
++      toast,
++   },
+ };
+ 
+-#[derive(sunbird_sdk::Settings)]
+-struct Options {
+-   #[setting(
+-      key = "rules",
+-      title = "Rules",
+-      description = "One per line, find=>replace. A find of /pattern/flags is a regex.",
+-      default = "",
+-      multiline
+-   )]
+-   rules: String,
++const RULES: &str = "rules";
++const EXPORT: &str = "export";
++
++fn define_page() {
++   settings::define(&[
++      Spec {
++         key:         RULES.to_owned(),
++         title:       "Rules".to_owned(),
++         description: Some(
++            "One per line, find=>replace. A find of /pattern/flags is a regex. Paste rules copied \
++             from Text Replace here to use them with their conditions and places"
++               .to_owned(),
++         ),
++         kind:        Kind::Multiline(String::new()),
++      },
++      Spec {
++         key:         EXPORT.to_owned(),
++         title:       "Copy rules".to_owned(),
++         description: Some(
++            "Copies every rule as JSON, the format Vencord's and Equicord's Text Replace export"
++               .to_owned(),
++         ),
++         kind:        Kind::Button(None),
++      },
++   ]);
+ }
+ 
+-/// One `find=>replace` line. A literal find becomes an escaped global regex, so
+-/// `$&` works in both forms.
+ struct Rule {
+-   pattern: Pattern,
+-   replace: String,
++   name:        String,
++   find:        String,
++   regex:       bool,
++   replace:     String,
++   only_if:     String,
++   only_if_not: String,
++   only_in:     Vec<u64>,
++   pattern:     Pattern,
+ }
+ 
+-impl FromStr for Rule {
+-   type Err = String;
++impl Rule {
++   fn new(find: &str, replace: &str, regex: bool) -> Result<Self, String> {
++      let pattern = if regex {
++         let (source, letters) = find
++            .strip_prefix('/')
++            .and_then(|rest| rest.rsplit_once('/'))
++            .filter(|(source, letters)| {
++               !source.is_empty() && letters.chars().all(|letter| letter.is_ascii_lowercase())
++            })
++            .unwrap_or((find, "g"));
++         Pattern::parse(source, flags(letters)?)?
++      } else {
++         Pattern::parse(&escape(find), PatternFlags::GLOBAL)?
++      };
++      Ok(Self {
++         name: String::new(),
++         find: find.to_owned(),
++         regex,
++         replace: replace.to_owned(),
++         only_if: String::new(),
++         only_if_not: String::new(),
++         only_in: Vec::new(),
++         pattern,
++      })
++   }
+ 
+-   fn from_str(line: &str) -> Result<Self, Self::Err> {
++   fn line(line: &str) -> Result<Self, String> {
+       let at = line.rfind("=>").ok_or("missing '=>'")?;
+       let find = line[..at].trim();
+-      let pattern = match find
++      let regex = find
+          .strip_prefix('/')
+          .and_then(|rest| rest.rsplit_once('/'))
+-         .filter(|(source, letters)| {
++         .is_some_and(|(source, letters)| {
+             !source.is_empty() && letters.chars().all(|letter| letter.is_ascii_lowercase())
+-         }) {
+-         Some((source, letters)) => Pattern::parse(source, flags(letters)?)?,
+-         None => Pattern::parse(&escape(find), PatternFlags::GLOBAL)?,
+-      };
+-      Ok(Self {
+-         pattern,
+-         replace: line[at + 2..].to_owned(),
+-      })
++         });
++      Self::new(find, &line[at + 2..], regex)
++   }
++
++   fn holds(&self, text: &str, place: &Place) -> bool {
++      (self.only_in.is_empty()
++         || [place.channel, place.guild]
++            .into_iter()
++            .flatten()
++            .any(|id| self.only_in.contains(&id)))
++         && (self.only_if.is_empty() || text.contains(&self.only_if))
++         && (self.only_if_not.is_empty() || !text.contains(&self.only_if_not))
++   }
++
++   fn apply(&self, text: &str) -> String {
++      let replace = self.replace.replace("\\n", "\n");
++      if self.regex {
++         return self.pattern.replace(text, &replace);
++      }
++      let out = self.pattern.replace(&format!(" {text} "), &replace);
++      let out = out.strip_prefix(char::is_whitespace).unwrap_or(&out);
++      out.strip_suffix(char::is_whitespace)
++         .unwrap_or(out)
++         .to_owned()
+    }
+ }
+ 
+@@ -85,72 +153,233 @@ fn escape(text: &str) -> String {
+    out
+ }
+ 
+-/// Every line with a `=>`, compiled. Broken rules stay out, and their count is
+-/// returned.
+-struct Rules(Vec<Rule>);
++fn quoted(text: &str) -> String {
++   let mut out = String::with_capacity(text.len() + 2);
++   out.push('"');
++   for letter in text.chars() {
++      match letter {
++         '"' => out.push_str("\\\""),
++         '\\' => out.push_str("\\\\"),
++         '\n' => out.push_str("\\n"),
++         '\r' => out.push_str("\\r"),
++         '\t' => out.push_str("\\t"),
++         letter if letter < ' ' => {
++            let _ = write!(out, "\\u{:04x}", u32::from(letter));
++         },
++         letter => out.push(letter),
++      }
++   }
++   out.push('"');
++   out
++}
++
++#[derive(Default)]
++struct Parsed {
++   rules:    Vec<Rule>,
++   broken:   usize,
++   others:   usize,
++   bad_json: bool,
++}
+ 
+-impl Rules {
+-   fn parse(text: &str) -> (Self, usize) {
+-      let mut broken = 0;
+-      let rules = text
+-         .lines()
+-         .filter(|line| line.contains("=>"))
+-         .filter_map(|line| line.parse().inspect_err(|_| broken += 1).ok())
+-         .collect();
+-      (Self(rules), broken)
++impl Parsed {
++   fn from_text(text: &str) -> Self {
++      if text.trim_start().starts_with('{') {
++         return Value::parse(text).map_or_else(
++            || {
++               Self {
++                  bad_json: true,
++                  ..Self::default()
++               }
++            },
++            |json| Self::from_json(&json),
++         );
++      }
++      let mut parsed = Self::default();
++      for line in text.lines().filter(|line| line.contains("=>")) {
++         parsed.keep(Rule::line(line));
++      }
++      parsed
+    }
+ 
+-   fn apply(&self, text: &str) -> Option<String> {
+-      let out = self.0.iter().fold(text.to_owned(), |out, rule| {
+-         rule.pattern.replace(&out, &rule.replace)
+-      });
++   fn from_json(json: &Value) -> Self {
++      let mut parsed = Self::default();
++      for (key, regex) in [("stringRules", false), ("regexRules", true)] {
++         for item in json.get(key).map(|list| list.items()).unwrap_or_default() {
++            let field = |name: &str| {
++               item
++                  .get(name)
++                  .and_then(|value| value.text())
++                  .unwrap_or_default()
++            };
++            let find = field("find");
++            if find.is_empty() {
++               continue;
++            }
++            if field("scope") == "othersMessages" {
++               parsed.others += 1;
++               continue;
++            }
++            parsed.keep(Rule::new(&find, &field("replace"), regex).map(|rule| {
++               Rule {
++                  name: field("name"),
++                  only_if: field("onlyIfIncludes"),
++                  only_if_not: field("onlyIfNotIncludes"),
++                  only_in: field("onlyIn")
++                     .split(|letter: char| letter == ',' || letter.is_whitespace())
++                     .filter_map(|id| id.parse().ok())
++                     .collect(),
++                  ..rule
++               }
++            }));
++         }
++      }
++      parsed
++   }
++
++   fn keep(&mut self, rule: Result<Rule, String>) {
++      match rule {
++         Ok(rule) => self.rules.push(rule),
++         Err(_) => self.broken += 1,
++      }
++   }
++
++   fn apply(&self, text: &str, place: Place) -> Option<String> {
++      let out = self.rules.iter().filter(|rule| !rule.find.is_empty()).fold(
++         text.to_owned(),
++         |out, rule| {
++            if rule.holds(&out, &place) {
++               rule.apply(&out)
++            } else {
++               out
++            }
++         },
++      );
+       (out != text).then_some(out)
+    }
++
++   fn export(&self) -> String {
++      let list = |regex: bool| {
++         self
++            .rules
++            .iter()
++            .filter(|rule| rule.regex == regex)
++            .map(|rule| {
++               let only_in = rule
++                  .only_in
++                  .iter()
++                  .map(u64::to_string)
++                  .collect::<Vec<_>>()
++                  .join(", ");
++               format!(
++                  r#"{{"name":{},"find":{},"replace":{},"onlyIfIncludes":{},"onlyIfNotIncludes":{},"scope":"myMessages","onlyIn":{}}}"#,
++                  quoted(&rule.name),
++                  quoted(&rule.find),
++                  quoted(&rule.replace),
++                  quoted(&rule.only_if),
++                  quoted(&rule.only_if_not),
++                  quoted(&only_in),
++               )
++            })
++            .collect::<Vec<_>>()
++            .join(",")
++      };
++      let text = format!(
++         r#"{{"stringRules":[{}],"regexRules":[{}]}}"#,
++         list(false),
++         list(true)
++      );
++      Value::parse(&text).map_or(text, |json| json.to_pretty_text())
++   }
++
++   fn warn(&self) {
++      if self.bad_json {
++         toast("The rules start like JSON but do not parse");
++      }
++      if self.broken > 0 {
++         toast(&format!("{} rule(s) have an invalid regex", self.broken));
++      }
++      if self.others > 0 {
++         toast(&format!(
++            "{} rule(s) for others' messages are left out",
++            self.others
++         ));
++      }
++   }
++}
++
++fn saved() -> String {
++   match settings::get(RULES) {
++      settings::Value::Text(text) => text,
++      _ => String::new(),
++   }
+ }
+ 
+ struct State {
+-   rules: Rules,
+-   _send: SendHook,
++   parsed: Parsed,
++   _send:  SendHook,
+ }
+ 
+ thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+ }
+ 
++fn place_of(place: Place) -> Place {
++   let here = current_place();
++   if place.guild.is_none() && here.channel == place.channel {
++      Place {
++         guild: here.guild,
++         ..place
++      }
++   } else {
++      place
++   }
++}
++
+ struct TextReplace;
+ 
+ #[sunbird_sdk::plugin(
+-   settings: Options,
+    grants: [messages],
+    description: "Rewrites your outgoing messages by find and replace rules",
+-   version: "0.3.0",
++   version: "0.4.0",
+    author: "amaanq",
+ )]
+ impl Plugin for TextReplace {
+    async fn init() -> Result<(), String> {
+-      let (rules, _) = Rules::parse(&Options::load().rules);
++      define_page();
+       STATE.set(Some(State {
+-         rules,
+-         _send: hook_send(0),
++         parsed: Parsed::from_text(&saved()),
++         _send:  hook_send(0),
+       }));
+       Ok(())
+    }
+ 
+-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
++   fn send(_tag: u32, text: String, place: Place) -> Verdict {
+       STATE
+-         .with_borrow(|state| state.as_ref()?.rules.apply(&text))
++         .with_borrow(|state| state.as_ref()?.parsed.apply(&text, place_of(place)))
+          .map_or(Verdict::Keep, Verdict::Replace)
+    }
+ 
+-   async fn setting_changed(_key: OptionsKey, options: Options) {
+-      let (rules, broken) = Rules::parse(&options.rules);
++   async fn setting_changed(key: String, value: settings::Value) {
++      let (RULES, settings::Value::Text(text)) = (key.as_str(), value) else {
++         return;
++      };
++      let parsed = Parsed::from_text(&text);
++      parsed.warn();
+       STATE.with_borrow_mut(|state| {
+          if let Some(state) = state {
+-            state.rules = rules;
++            state.parsed = parsed;
+          }
+       });
+-      if broken > 0 {
+-         toast(&format!("{broken} rule(s) have an invalid regex"));
++   }
++
++   async fn setting_pressed(key: String) {
++      if key != EXPORT {
++         return;
++      }
++      let text = STATE.with_borrow(|state| state.as_ref().map(|state| state.parsed.export()));
++      if let Some(text) = text {
++         copy(&text);
++         toast("Rules copied");
+       }
+    }
+ }
