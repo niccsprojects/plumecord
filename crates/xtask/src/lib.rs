@@ -76,6 +76,12 @@ pub struct NewModuleArgs {
     pub name: Option<String>,
     #[arg(long, help = "Write only module.toml")]
     pub manifest_only: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["manifest_only", "name"],
+        help = "Add the crate to a module that has only its module.toml, keeping it"
+    )]
+    pub adopt: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -276,8 +282,21 @@ mod tests {
         let cli = Cli::try_parse_from(["xtask", "new-module", "demo", "--manifest-only"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::NewModule(NewModuleArgs { slug, name: None, manifest_only: true }) if slug == "demo"
+            Command::NewModule(NewModuleArgs { slug, name: None, manifest_only: true, adopt: false }) if slug == "demo"
         ));
+        let cli = Cli::try_parse_from(["xtask", "new-module", "demo", "--adopt"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::NewModule(NewModuleArgs {
+                manifest_only: false,
+                adopt: true,
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["xtask", "new-module", "demo", "--adopt", "--manifest-only"])
+                .is_err()
+        );
         let cli = Cli::try_parse_from(["xtask", "module", "test", "a", "b"]).unwrap();
         assert!(
             matches!(cli.command, Command::Module(ModuleCmd::Test { names }) if names == ["a", "b"])

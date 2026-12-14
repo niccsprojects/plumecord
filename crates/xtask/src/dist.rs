@@ -20,21 +20,50 @@ const BINARIES: [(&str, &str); 2] = [
 ];
 
 pub fn load_modules(dir: &Path) -> Result<Index, XtaskError> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+    let refuse = |why: String| XtaskError::Modules(why);
+    let mut dirs: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(io_err(dir.display().to_string()))?
         .flatten()
-        .map(|entry| entry.path().join("module.toml"))
-        .filter(|path| path.is_file())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
         .collect();
-    paths.sort();
-    let modules = paths
+    dirs.sort();
+    let mut modules = Vec::new();
+    for module_dir in &dirs {
+        let path = module_dir.join("module.toml");
+        if !path.is_file() {
+            if module_dir.join("Cargo.toml").is_file() {
+                return Err(refuse(format!(
+                    "{} holds a crate but no module.toml",
+                    module_dir.display()
+                )));
+            }
+            continue;
+        }
+        let text = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
+        let module = parse(&text).map_err(|err| refuse(format!("{}: {err}", path.display())))?;
+        if module_dir.file_name().and_then(|name| name.to_str()) != Some(module.id.as_str()) {
+            return Err(refuse(format!(
+                "{}: module id `{}` differs from its directory",
+                path.display(),
+                module.id
+            )));
+        }
+        modules.push(module);
+    }
+    let index = build_index(modules).map_err(|err| refuse(format!("{}: {err}", dir.display())))?;
+    let plugins = plugin_allowlist(&index);
+    if let Some(module) = index
+        .modules
         .iter()
-        .map(|path| {
-            let text = fs::read_to_string(path).map_err(io_err(path.display().to_string()))?;
-            parse(&text).map_err(|err| XtaskError::Modules(format!("{}: {err}", path.display())))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    build_index(modules).map_err(|err| XtaskError::Modules(format!("{}: {err}", dir.display())))
+        .find(|module| plugins.contains(module.id.as_str()))
+    {
+        return Err(refuse(format!(
+            "module `{}` shares its name with an allow-listed Sunbird plugin",
+            module.id
+        )));
+    }
+    Ok(index)
 }
 
 #[must_use]
@@ -115,7 +144,12 @@ fn copy(from: &Path, to: &Path) -> Result<(), XtaskError> {
         .map_err(io_err(format!("{} -> {}", from.display(), to.display())))
 }
 
-fn build(tree: &Path, target: &Path, plugins: &[PathBuf], files: &Path) -> Result<(), XtaskError> {
+fn build(
+    tree: &Path,
+    target: &Path,
+    workspaces: &[Vec<PathBuf>],
+    files: &Path,
+) -> Result<(), XtaskError> {
     cargo(
         tree,
         target,
@@ -132,20 +166,23 @@ fn build(tree: &Path, target: &Path, plugins: &[PathBuf], files: &Path) -> Resul
     for (from, to) in BINARIES {
         copy(&built.join(from), &files.join(to))?;
     }
-    if plugins.is_empty() {
+    if workspaces.iter().all(Vec::is_empty) {
         return Ok(());
     }
     cargo(tree, target, &["-p", "plugin-pack"])?;
     let pack = target
         .join("release")
         .join(format!("plugin-pack{}", std::env::consts::EXE_SUFFIX));
-    run(Command::new(pack)
-        .current_dir(tree)
-        .env("CARGO_TARGET_DIR", target)
-        .env_remove("RUSTUP_TOOLCHAIN")
-        .args(plugins)
-        .arg("--out")
-        .arg(files.join("plugins")))
+    for plugins in workspaces.iter().filter(|plugins| !plugins.is_empty()) {
+        run(Command::new(&pack)
+            .current_dir(tree)
+            .env("CARGO_TARGET_DIR", target)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .args(plugins)
+            .arg("--out")
+            .arg(files.join("plugins")))?;
+    }
+    Ok(())
 }
 
 fn reset(dir: &Path) -> Result<(), XtaskError> {
@@ -166,8 +203,8 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let modules = root.join("modules");
     let index = load_modules(&modules)?;
-    let mut plugins: Vec<PathBuf> = crates(&modules);
-    refuse_unsafe(&plugins)?;
+    let module_crates = crates(&modules);
+    refuse_unsafe(&module_crates)?;
     refuse_sends(&index, &modules)?;
     let out = std::path::absolute(args.out.clone().unwrap_or_else(|| root.join("dist")))
         .map_err(io_err("dist output directory"))?;
@@ -178,12 +215,11 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     with_patched_at(root.join("target/sunbird-tree"), |tree| {
         let sunbird = tree.join("plugins");
         cross_check(&index, &sunbird)?;
-        plugins.extend(
-            plugin_allowlist(&index)
-                .iter()
-                .map(|name| sunbird.join(name)),
-        );
-        build(tree, &target, &plugins, &files)
+        let plugins = plugin_allowlist(&index)
+            .iter()
+            .map(|name| sunbird.join(name))
+            .collect();
+        build(tree, &target, &[module_crates, plugins], &files)
     })?;
     let modules_json = files.join("modules.json");
     fs::write(&modules_json, index.to_json())

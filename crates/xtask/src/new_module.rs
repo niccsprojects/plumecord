@@ -437,38 +437,36 @@ fn write(path: &Path, text: &str) -> Result<(), XtaskError> {
     fs::write(path, text).map_err(io_err(path.display().to_string()))
 }
 
-pub fn create(root: &Path, spec: &Spec) -> Result<Vec<PathBuf>, XtaskError> {
+fn check_slug(slug: &str) -> Result<(), XtaskError> {
     let refuse = |why: String| Err(XtaskError::Modules(why));
-    if !spec.slug.starts_with(|c: char| c.is_ascii_lowercase()) {
+    if !slug.starts_with(|c: char| c.is_ascii_lowercase()) {
         return refuse(format!(
-            "module slug `{}` must start with a lowercase letter",
-            spec.slug
+            "module slug `{slug}` must start with a lowercase letter"
         ));
     }
-    if KEYWORDS.contains(&crate_ident(&spec.slug).as_str()) {
+    if KEYWORDS.contains(&crate_ident(slug).as_str()) {
         return refuse(format!(
-            "module slug `{}` is a Rust keyword, so it cannot name the harness module",
-            spec.slug
+            "module slug `{slug}` is a Rust keyword, so it cannot name the harness module"
         ));
     }
-    let dir = root.join("modules").join(&spec.slug);
-    if dir.exists() {
-        return refuse(format!("{} already exists", dir.display()));
-    }
-    let files = scaffold(spec);
-    let manifest = &files[0].1;
-    if let Err(err) = plumecord_manifest::parse(manifest) {
-        return refuse(format!("the generated module.toml is invalid: {err}"));
-    }
-    let registry = if spec.manifest_only {
-        None
-    } else {
+    Ok(())
+}
+
+fn write_all(
+    root: &Path,
+    slug: &str,
+    files: &[(PathBuf, String)],
+    registered: bool,
+) -> Result<Vec<PathBuf>, XtaskError> {
+    let registry = if registered {
         let (workspace, tests) = (root.join(WORKSPACE), root.join(REGISTRY));
-        let (new_workspace, new_tests) = register(&read(&workspace)?, &read(&tests)?, &spec.slug);
+        let (new_workspace, new_tests) = register(&read(&workspace)?, &read(&tests)?, slug);
         Some([(workspace, new_workspace), (tests, new_tests)])
+    } else {
+        None
     };
     let mut written = Vec::new();
-    for (path, text) in &files {
+    for (path, text) in files {
         write(&root.join(path), text)?;
         written.push(path.clone());
     }
@@ -477,6 +475,58 @@ pub fn create(root: &Path, spec: &Spec) -> Result<Vec<PathBuf>, XtaskError> {
         written.push(path);
     }
     Ok(written)
+}
+
+pub fn create(root: &Path, spec: &Spec) -> Result<Vec<PathBuf>, XtaskError> {
+    check_slug(&spec.slug)?;
+    let dir = root.join("modules").join(&spec.slug);
+    if dir.exists() {
+        return Err(XtaskError::Modules(format!(
+            "{} already exists",
+            dir.display()
+        )));
+    }
+    let files = scaffold(spec);
+    if let Err(err) = plumecord_manifest::parse(&files[0].1) {
+        return Err(XtaskError::Modules(format!(
+            "the generated module.toml is invalid: {err}"
+        )));
+    }
+    write_all(root, &spec.slug, &files, !spec.manifest_only)
+}
+
+pub fn adopt(root: &Path, slug: &str) -> Result<Vec<PathBuf>, XtaskError> {
+    check_slug(slug)?;
+    let dir = root.join("modules").join(slug);
+    let manifest = dir.join("module.toml");
+    if !manifest.is_file() {
+        return Err(XtaskError::Modules(format!(
+            "{} is missing, so there is no module to adopt",
+            manifest.display()
+        )));
+    }
+    let module = plumecord_manifest::parse(&read(&manifest)?)
+        .map_err(|err| XtaskError::Modules(format!("{}: {err}", manifest.display())))?;
+    if module.id.as_str() != slug {
+        return Err(XtaskError::Modules(format!(
+            "{}: module id `{}` differs from its directory",
+            manifest.display(),
+            module.id
+        )));
+    }
+    if dir.join("Cargo.toml").exists() {
+        return Err(XtaskError::Modules(format!(
+            "{} already holds a crate",
+            dir.display()
+        )));
+    }
+    let mut spec = Spec::new(slug, false);
+    spec.name = module.name;
+    let files: Vec<(PathBuf, String)> = scaffold(&spec)
+        .into_iter()
+        .filter(|(path, _)| !path.ends_with("module.toml"))
+        .collect();
+    write_all(root, slug, &files, true)
 }
 
 pub fn spec(root: &Path, args: &NewModuleArgs) -> Result<Spec, XtaskError> {
@@ -495,8 +545,12 @@ pub fn spec(root: &Path, args: &NewModuleArgs) -> Result<Spec, XtaskError> {
 
 pub fn run(args: &NewModuleArgs) -> Result<(), XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
-    let spec = spec(&root, args)?;
-    for path in create(&root, &spec)? {
+    let written = if args.adopt {
+        adopt(&root, &args.slug)?
+    } else {
+        create(&root, &spec(&root, args)?)?
+    };
+    for path in written {
         println!("wrote {}", path.display());
     }
     Ok(())

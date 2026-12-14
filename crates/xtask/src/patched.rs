@@ -23,6 +23,15 @@ pub const LOCK_ARGS: [&str; 5] = [
     "--manifest-path",
 ];
 
+pub const CHECK_ARGS: [&str; 6] = [
+    "check",
+    "--locked",
+    "-p",
+    "plugin-harness",
+    "--all-targets",
+    "--quiet",
+];
+
 #[must_use]
 pub fn test_args() -> Vec<&'static str> {
     let mut args = vec!["test", "--locked", "--target", TARGET];
@@ -49,7 +58,11 @@ pub fn test() -> Result<(), XtaskError> {
         run(Command::new("cargo")
             .current_dir(tree)
             .env("CARGO_TARGET_DIR", &target)
-            .args(test_args()))
+            .args(test_args()))?;
+        run(Command::new("cargo")
+            .current_dir(tree)
+            .env("CARGO_TARGET_DIR", &target)
+            .args(CHECK_ARGS))
     })
 }
 

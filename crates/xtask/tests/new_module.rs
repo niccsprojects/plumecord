@@ -6,7 +6,7 @@ use serde_json::json;
 use xtask::NewModuleArgs;
 use xtask::module::hand_written_unsafe;
 use xtask::new_module::{
-    Spec, create, planned_risk, register, scaffold, slug, spec, sunbird_plugin_grants,
+    Spec, adopt, create, planned_risk, register, scaffold, slug, spec, sunbird_plugin_grants,
 };
 
 fn root() -> PathBuf {
@@ -159,6 +159,41 @@ fn creates_and_registers_a_module_without_unsafe() {
         hand_written_unsafe(&dir.path().join("modules/demo")),
         Vec::<PathBuf>::new()
     );
+}
+
+#[test]
+fn adopt_keeps_the_manifest_and_adds_the_crate() {
+    let dir = scratch_root();
+    assert!(adopt(dir.path(), "demo").is_err());
+    let manifest = scaffold(&Spec::new("demo", true)).remove(0).1 + "\n# kept as written\n";
+    let path = dir.path().join("modules/demo/module.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &manifest).unwrap();
+    adopt(dir.path(), "demo").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), manifest);
+    for file in ["Cargo.toml", "build.rs", "src/lib.rs", "tests/harness.rs"] {
+        assert!(
+            dir.path().join("modules/demo").join(file).is_file(),
+            "{file}"
+        );
+    }
+    let workspace = std::fs::read_to_string(dir.path().join("modules/Cargo.toml")).unwrap();
+    assert!(workspace.contains("\"demo\""), "{workspace}");
+    let registry =
+        std::fs::read_to_string(dir.path().join("tools/module-harness/tests/modules.rs")).unwrap();
+    assert!(registry.contains("mod demo;"), "{registry}");
+    assert!(adopt(dir.path(), "demo").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), manifest);
+}
+
+#[test]
+fn adopt_refuses_a_manifest_named_for_another_module() {
+    let dir = scratch_root();
+    let path = dir.path().join("modules/other/module.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, scaffold(&Spec::new("demo", true)).remove(0).1).unwrap();
+    assert!(adopt(dir.path(), "other").is_err());
+    assert!(!dir.path().join("modules/other/Cargo.toml").exists());
 }
 
 #[test]

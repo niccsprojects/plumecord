@@ -26,13 +26,13 @@ fn declared_grants_match_plugin_source() {
         .iter_mut()
         .flat_map(|module| &mut module.toggles)
         .find_map(|toggle| match &mut toggle.backend {
-            Backend::SunbirdPlugin { name, grants } if name == "no-telemetry" => Some(grants),
+            Backend::SunbirdPlugin { name, grants } if name == "member-count" => Some(grants),
             _ => None,
         })
-        .expect("no-telemetry backs a toggle");
+        .expect("member-count backs a toggle");
     backend.clear();
     let err = cross_check(&stripped, &plugins()).unwrap_err();
-    assert!(err.to_string().contains("no-telemetry"), "{err}");
+    assert!(err.to_string().contains("member-count"), "{err}");
 }
 
 fn paid_index(paid: bool) -> Index {
@@ -74,6 +74,69 @@ fn missing_plugins_fail_unless_planned() {
     let mut planned = paid_index(false);
     planned.modules[0].toggles[0].status = Status::Planned;
     cross_check(&planned, dir.path()).unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn module_toml(id: &str, plugin: Option<&str>) -> String {
+    let toggle = plugin.map_or_else(String::new, |plugin| {
+        format!(
+            "\n[[toggle]]\nid = \"Counts\"\ntitle = \"Counts\"\n\
+             description = \"Shows how many members a server has.\"\n\
+             shows = \"In the server's tooltip in the server list.\"\n\
+             risk = [\"cosmetic\"]\ndefault = false\nstatus = \"shipped\"\n\
+             backend = {{ sunbird-plugin = {{ name = \"{plugin}\" }} }}\n"
+        )
+    });
+    format!(
+        "id = \"{id}\"\nname = \"Demo\"\nsummary = \"Demo\"\ntier = \"P3\"\n\
+         version = \"0.1.0\"\nauthors = []\n{toggle}"
+    )
+}
+
+fn modules_dir(entries: &[(&str, Option<String>)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    for (name, manifest) in entries {
+        let module = dir.path().join(name);
+        std::fs::create_dir_all(&module).unwrap();
+        if let Some(manifest) = manifest {
+            std::fs::write(module.join("module.toml"), manifest).unwrap();
+        }
+    }
+    dir
+}
+
+#[test]
+fn module_id_must_match_its_directory() {
+    let dir = modules_dir(&[("demo", Some(module_toml("demo", None)))]);
+    load_modules(dir.path()).unwrap_or_else(|err| panic!("{err}"));
+    let dir = modules_dir(&[("demo", Some(module_toml("other", None)))]);
+    let err = load_modules(dir.path()).unwrap_err();
+    assert!(matches!(err, XtaskError::Modules(_)), "{err}");
+    assert!(err.to_string().contains("other"), "{err}");
+}
+
+#[test]
+fn crate_without_manifest_is_refused() {
+    let dir = modules_dir(&[("demo", None)]);
+    load_modules(dir.path()).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(dir.path().join("demo/Cargo.toml"), "[package]\n").unwrap();
+    let err = load_modules(dir.path()).unwrap_err();
+    assert!(matches!(err, XtaskError::Modules(_)), "{err}");
+    assert!(err.to_string().contains("demo"), "{err}");
+}
+
+#[test]
+fn module_may_not_share_a_plugin_name() {
+    let dir = modules_dir(&[("counts", Some(module_toml("counts", Some("member-count"))))]);
+    load_modules(dir.path()).unwrap_or_else(|err| panic!("{err}"));
+    let dir = modules_dir(&[
+        ("counts", Some(module_toml("counts", Some("member-count")))),
+        ("member-count", Some(module_toml("member-count", None))),
+    ]);
+    let err = load_modules(dir.path()).unwrap_err();
+    assert!(matches!(err, XtaskError::Modules(_)), "{err}");
+    assert!(err.to_string().contains("member-count"), "{err}");
 }
 
 #[test]
