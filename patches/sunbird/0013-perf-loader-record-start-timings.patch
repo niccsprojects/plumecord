@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 11:01:05 +0100
+Subject: [PATCH] perf(loader): record start timings
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/loader/Cargo.toml              |  1 +
+ crates/loader/src/lib.rs              | 61 ++++++++++++++++++++++-----
+ crates/runtime-desktop/src/lib.rs     |  6 +--
+ crates/runtime-desktop/src/located.rs | 12 +++---
+ 4 files changed, 61 insertions(+), 19 deletions(-)
+
+diff --git a/crates/loader/Cargo.toml b/crates/loader/Cargo.toml
+index add2de64..eb90a190 100644
+--- a/crates/loader/Cargo.toml
++++ b/crates/loader/Cargo.toml
+@@ -26,6 +26,7 @@ android_logger = { workspace = true }
+ 
+ [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+ phoenix-runtime-desktop = { workspace = true }
++serde_json              = { workspace = true }
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index cef06d1a..c06b0e3c 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -118,25 +118,59 @@ fn desktop() {
+    #[cfg(target_os = "linux")]
+    linux::name_timezone();
+    let started = std::time::Instant::now();
+-   match panic::catch_unwind(AssertUnwindSafe(|| {
++   let locators = match panic::catch_unwind(AssertUnwindSafe(|| {
+       phoenix_runtime_desktop::prepare(&home())
+    })) {
+-      Ok(Ok(())) => {},
+-      Ok(Err(err)) => log::error!("phoenix could not hook Discord: {err}"),
+-      Err(_) => log::error!("phoenix panicked while hooking Discord"),
+-   }
++      Ok(Ok(locators)) => locators,
++      Ok(Err(err)) => {
++         log::error!("phoenix could not hook Discord: {err}");
++         (0, 0)
++      },
++      Err(_) => {
++         log::error!("phoenix panicked while hooking Discord");
++         (0, 0)
++      },
++   };
+    if !phoenix_runtime_desktop::supported() {
+       log::error!("phoenix stays out of this Discord build");
+       return;
+    }
+    phoenix_runtime::native::load_early(&home());
+-   log::info!("hooked Discord in {:?}", started.elapsed());
++   let hooked = started.elapsed();
++   log::info!("hooked Discord in {hooked:?}");
+    let _ = std::thread::Builder::new()
+       .name("sunbird-init".to_owned())
+-      .spawn(run);
++      .spawn(move || {
++         let started = std::time::Instant::now();
++         let plugins = run();
++         record(hooked, started.elapsed(), locators, plugins);
++      });
+ }
+ 
+-fn run() {
++#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
++fn record(
++   hooked: std::time::Duration,
++   started: std::time::Duration,
++   (reused, found): (usize, usize),
++   plugins: Option<usize>,
++) {
++   let perf = serde_json::json!({
++      "hook_ms": hooked.as_secs_f64() * 1000.0,
++      "start_ms": started.as_secs_f64() * 1000.0,
++      "locators_reused": reused,
++      "locators_found": found,
++      "plugins": plugins.unwrap_or(0),
++      "started": plugins.is_some(),
++      "safe_mode": phoenix_runtime::safe_mode(),
++      "js": phoenix_runtime::js_started(),
++   });
++   let path = home().join("perf.json");
++   if let Err(err) = phoenix_runtime::located::save(&path, &perf) {
++      log::warn!("could not write {}: {err}", path.display());
++   }
++}
++
++fn run() -> Option<usize> {
+    // Unwinding out of a constructor aborts the host, so a bug here costs
+    // plugins, not the app.
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+@@ -161,9 +195,16 @@ fn run() {
+                .map_or_else(|| "no build ID".to_owned(), |id| id.to_string()),
+             started.plugins,
+          );
++         Some(started.plugins.len())
++      },
++      Ok(Err(err)) => {
++         log::error!("phoenix did not start: {err}");
++         None
++      },
++      Err(_) => {
++         log::error!("phoenix panicked while starting");
++         None
+       },
+-      Ok(Err(err)) => log::error!("phoenix did not start: {err}"),
+-      Err(_) => log::error!("phoenix panicked while starting"),
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index a836f48f..733c8a0e 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -429,7 +429,7 @@ pub fn supported() -> bool {
+ /// later from [`start`]'s thread never run. [`start`] picks up what this
+ /// hooked.
+ #[expect(clippy::too_many_lines, reason = "one line per feature, in install order")]
+-pub fn prepare(home: &Path) -> Result<(), Error> {
++pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    use health::{
+       critical,
+       feature,
+@@ -589,11 +589,11 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    }
+    feature("message", || message::install(&ix));
+    health::log_summary();
+-   located::save();
++   let locators = located::save();
+    // The indexes are tens of MB and nothing reads them after startup.
+    drop(ix);
+    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
+-   Ok(())
++   Ok(locators)
+ }
+ 
+ /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index b754226c..f9cb5715 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -677,21 +677,21 @@ pub fn get<T: Serialize + DeserializeOwned>(
+ 
+ /// Writes what changed for the next start, and logs how many results were
+ /// reused.
+-pub fn save() {
++pub fn save() -> (usize, usize) {
+    let Some(cache) = cache().take() else {
+-      return;
++      return (0, 0);
+    };
+    log::info!(
+       "locators: {} reused, {} found on this build",
+       cache.reused,
+       cache.found
+    );
+-   if !cache.changed {
+-      return;
+-   }
+-   if let Err(err) = write_cache(&cache.path, &cache.saved) {
++   if cache.changed
++      && let Err(err) = write_cache(&cache.path, &cache.saved)
++   {
+       log::warn!("locators: could not save {}: {err}", cache.path.display());
+    }
++   (cache.reused, cache.found)
+ }
+ 
+ /// This Discord file and these locators: the file's size and modification

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod bench;
 pub mod commits;
 pub mod dist;
 pub mod module;
@@ -43,6 +44,28 @@ pub enum Command {
     NewModule(NewModuleArgs),
     #[command(subcommand, about = "Work with the modules under modules/")]
     Module(ModuleCmd),
+    #[command(about = "Measure Plumecord against stock Discord on Windows")]
+    Bench(BenchArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..), help = "Stock and injected starts each, alternating")]
+    pub runs: u32,
+    #[arg(long, default_value_t = 75, value_parser = clap::value_parser!(u64).range(61..), help = "Seconds to wait after the window shows, above Sunbird's 60 second safe-mode threshold")]
+    pub settle: u64,
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..), help = "Seconds between the two idle samples")]
+    pub idle: u64,
+    #[arg(
+        long,
+        help = "Ask for 30 seconds of scrolling on the last pair and read Discord's jank record"
+    )]
+    pub scroll: bool,
+    #[arg(
+        long,
+        help = "Directory for report.json, defaults to target/bench in the repository root"
+    )]
+    pub out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -199,6 +222,8 @@ pub enum XtaskError {
     Modules(String),
     #[error("{0}")]
     Build(String),
+    #[error("{0}")]
+    Bench(String),
     #[error("manifest encoding: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -218,6 +243,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::NewModule(args) => new_module::run(args),
         Command::Module(ModuleCmd::Check) => module::check(),
         Command::Module(ModuleCmd::Test { names }) => module::test(names),
+        Command::Bench(args) => bench::run(args),
     }
 }
 
@@ -244,5 +270,22 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["xtask", "module", "check"]).unwrap();
         assert!(matches!(cli.command, Command::Module(ModuleCmd::Check)));
+    }
+
+    #[test]
+    fn bench_defaults_and_refuses_a_short_settle() {
+        let cli = Cli::try_parse_from(["xtask", "bench", "--scroll"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Bench(BenchArgs {
+                runs: 5,
+                settle: 75,
+                idle: 30,
+                scroll: true,
+                out: None
+            })
+        ));
+        assert!(Cli::try_parse_from(["xtask", "bench", "--settle", "60"]).is_err());
+        assert!(Cli::try_parse_from(["xtask", "bench", "--runs", "0"]).is_err());
     }
 }
