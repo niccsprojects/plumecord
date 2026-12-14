@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 18:49:34 +0100
+Subject: [PATCH] feat(new-guild-settings): show all channels and mute mobile
+ push
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |  45 ++++++--
+ .../tests/plugins/new_guild_settings.rs       |  69 +++++++++--
+ plugins/Cargo.lock                            |   2 +-
+ plugins/new-guild-settings/Cargo.toml         |   2 +-
+ plugins/new-guild-settings/src/lib.rs         | 107 ++++++++++++++----
+ 5 files changed, 183 insertions(+), 42 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 78b06df1..083880fd 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -99,6 +99,11 @@ pub enum Api {
+       server:            u64,
+       muted:             bool,
+       suppress_everyone: bool,
++      mobile_push:       bool,
++   },
++   GuildFlags {
++      server: u64,
++      flags:  u64,
+    },
+    /// The runtime's own read of the account's favorite GIFs.
+    FavoriteGifs,
+@@ -137,11 +142,6 @@ impl Api {
+          flags: u64,
+       }
+       #[derive(Deserialize)]
+-      struct Notifications {
+-         muted:             bool,
+-         suppress_everyone: bool,
+-      }
+-      #[derive(Deserialize)]
+       struct Sent {
+          content: String,
+       }
+@@ -201,13 +201,9 @@ impl Api {
+       }
+       if let (Method::Patch, ["users", "@me", "guilds", server, "settings"]) = (method, &parts[..])
+          && let Ok(server) = server.parse()
+-         && let Ok(set) = serde_json::from_slice::<Notifications>(body)
++         && let Some(set) = Self::guild_settings(server, body)
+       {
+-         return Some(Self::GuildSettings {
+-            server,
+-            muted: set.muted,
+-            suppress_everyone: set.suppress_everyone,
+-         });
++         return Some(set);
+       }
+       if method == Method::Get && path.starts_with("/users/@me/guilds?with_counts=true") {
+          return Some(Self::ServerCounts);
+@@ -235,6 +231,33 @@ impl Api {
+ }
+ 
+ impl Api {
++   fn guild_settings(server: u64, body: &[u8]) -> Option<Self> {
++      #[derive(Deserialize)]
++      struct Notifications {
++         muted:             bool,
++         suppress_everyone: bool,
++         mobile_push:       bool,
++      }
++      #[derive(Deserialize)]
++      struct Flags {
++         flags: u64,
++      }
++
++      if let Ok(set) = serde_json::from_slice::<Notifications>(body) {
++         return Some(Self::GuildSettings {
++            server,
++            muted: set.muted,
++            suppress_everyone: set.suppress_everyone,
++            mobile_push: set.mobile_push,
++         });
++      }
++      let set = serde_json::from_slice::<Flags>(body).ok()?;
++      Some(Self::GuildFlags {
++         server,
++         flags: set.flags,
++      })
++   }
++
+    /// The read of the stream Discord's API calls `key`.
+    fn stream(key: &str) -> Option<Self> {
+       let ids = key.split(':').collect::<Vec<&str>>();
+diff --git a/crates/plugin-harness/tests/plugins/new_guild_settings.rs b/crates/plugin-harness/tests/plugins/new_guild_settings.rs
+index a871680f..2fe9cc9f 100644
+--- a/crates/plugin-harness/tests/plugins/new_guild_settings.rs
++++ b/crates/plugin-harness/tests/plugins/new_guild_settings.rs
+@@ -6,18 +6,29 @@ use plugin_harness::{
+    scenario,
+ };
+ 
+-const fn quiet(muted: bool) -> Api {
++const OPT_IN_CHANNELS_OFF: u64 = 1 << 13;
++
++const fn notifications(server: u64, muted: bool, mobile_push: bool) -> Api {
+    Api::GuildSettings {
+-      server: 700,
++      server,
+       muted,
+       suppress_everyone: true,
++      mobile_push,
+    }
+ }
+ 
+-const NOW: Change = Change::Joined {
+-   server: 700,
+-   ago:    Duration::ZERO,
+-};
++const fn quiet(muted: bool) -> Api {
++   notifications(700, muted, false)
++}
++
++const fn joined(server: u64) -> Change {
++   Change::Joined {
++      server,
++      ago: Duration::ZERO,
++   }
++}
++
++const NOW: Change = joined(700);
+ 
+ scenario!(mutes_a_server_the_account_just_joined, |app| {
+    app.reply(quiet(true), 200);
+@@ -30,11 +41,12 @@ scenario!(mutes_a_server_the_account_just_joined, |app| {
+    assert_eq!(app.requests(), [quiet(true)]);
+ });
+ 
+-scenario!(leaves_a_server_joined_long_ago, |app| {
++scenario!(nothing_is_sent_for_servers_already_joined, |app| {
++   let server = app.server().opt_in();
+    app.change(Change::SignedIn);
+ 
+    app.change(Change::Joined {
+-      server: 700,
++      server: server.id(),
+       ago:    Duration::from_secs(86_400),
+    });
+ 
+@@ -50,3 +62,44 @@ scenario!(leaves_a_new_server_loud_when_set_to, |app| {
+ 
+    assert_eq!(app.requests(), [quiet(false)]);
+ });
++
++scenario!(joining_a_server_mutes_mobile_push_when_asked, |app| {
++   app.reply(quiet(true), 200);
++   app.reply(notifications(701, true, true), 200);
++   app.change(Change::SignedIn);
++
++   app.change(NOW);
++   app.setting("mobilePush").switch(false);
++   app.change(joined(701));
++
++   assert_eq!(app.requests(), [
++      quiet(true),
++      notifications(701, true, true)
++   ]);
++});
++
++scenario!(joining_a_server_shows_all_channels_when_asked, |app| {
++   let server = app.server().opt_in().id();
++   let shown = Api::GuildFlags {
++      server,
++      flags: OPT_IN_CHANNELS_OFF,
++   };
++   app.reply(notifications(server, true, false), 200);
++   app.reply(shown.clone(), 200);
++   app.change(Change::SignedIn);
++
++   app.change(joined(server));
++
++   assert_eq!(app.requests(), [notifications(server, true, false), shown]);
++});
++
++scenario!(keeps_the_picked_channels_when_set_to, |app| {
++   let server = app.server().opt_in().id();
++   app.reply(notifications(server, true, false), 200);
++   app.setting("showAllChannels").switch(false);
++   app.change(Change::SignedIn);
++
++   app.change(joined(server));
++
++   assert_eq!(app.requests(), [notifications(server, true, false)]);
++});
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 09bbbbed..a34483dc 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -334,7 +334,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "new-guild-settings"
+-version = "0.1.0"
++version = "0.2.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/new-guild-settings/Cargo.toml b/plugins/new-guild-settings/Cargo.toml
+index 18b8758a..830ea3e8 100644
+--- a/plugins/new-guild-settings/Cargo.toml
++++ b/plugins/new-guild-settings/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "new-guild-settings"
+-version           = "0.1.0"
++version           = "0.2.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/new-guild-settings/src/lib.rs b/plugins/new-guild-settings/src/lib.rs
+index 2e5e59cb..21fd393d 100644
+--- a/plugins/new-guild-settings/src/lib.rs
++++ b/plugins/new-guild-settings/src/lib.rs
+@@ -36,6 +36,8 @@ use sunbird_sdk::Event;
+ // Only guilds joined within this window of the local clock count as newly
+ // joined.
+ const RECENT_JOIN_MS: u64 = 120_000;
++const OPT_IN_CHANNELS_OFF: u64 = 1 << 13;
++const OPT_IN_CHANNELS_ON: u64 = 1 << 14;
+ 
+ #[derive(Clone, Copy, sunbird_sdk::Choice)]
+ enum MessageNotifications {
+@@ -115,6 +117,21 @@ struct Options {
+       default = false
+    )]
+    hide_muted_channels: bool,
++   #[setting(
++      key = "showAllChannels",
++      title = "Show all channels",
++      description = "Turns on Show All Channels in new servers that start you with only some of \
++                     their channels",
++      default = true
++   )]
++   show_all_channels:   bool,
++   #[setting(
++      key = "mobilePush",
++      title = "Mute mobile push notifications",
++      description = "Stops push notifications from new servers on your phone",
++      default = true
++   )]
++   mobile_push:         bool,
+ }
+ 
+ #[expect(
+@@ -129,10 +146,16 @@ struct GuildSettingsPatch {
+    mute_scheduled_events: bool,
+    notify_highlights:     u8,
+    hide_muted_channels:   bool,
++   mobile_push:           bool,
+    #[json(skip_if_none)]
+    message_notifications: Option<u8>,
+ }
+ 
++#[derive(sunbird_sdk::ToJson)]
++struct GuildFlagsPatch {
++   flags: u64,
++}
++
+ #[derive(Clone, Copy, sunbird_sdk::Tag)]
+ enum Hook {
+    Ready,
+@@ -341,34 +364,76 @@ fn parse_iso8601_ms(input: &str) -> Option<u64> {
+    u64::try_from(total_ms).ok()
+ }
+ 
++async fn all_channels_flags(guild_id: u64) -> Option<u64> {
++   let rows = sql(
++      "SELECT CAST(json_extract(CAST(v AS TEXT), '$.flags') AS INTEGER) AS flags FROM \
++       user_guild_settings WHERE k = ? LIMIT 1"
++         .to_owned(),
++      vec![format!("{guild_id:020}")],
++   )
++   .await
++   .inspect_err(|err| {
++      write(
++         Level::Warn,
++         &format!("could not read guild settings: {err}"),
++      )
++   })
++   .ok()?;
++   let Some(Cell::Integer(flags)) = rows.rows.first().and_then(|row| row.first()) else {
++      return None;
++   };
++   let flags = u64::try_from(*flags).ok()?;
++   (flags & OPT_IN_CHANNELS_ON != 0).then_some((flags & !OPT_IN_CHANNELS_ON) | OPT_IN_CHANNELS_OFF)
++}
++
+ async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>) -> bool {
+    let options = Options::load();
+    let message_notifications = options.messages.api_value();
+-   if !options.guild
+-      && !options.everyone
+-      && !options.role
+-      && !options.highlights
+-      && !options.events
+-      && !options.hide_muted_channels
+-      && message_notifications.is_none()
++   let notify = options.guild
++      || options.everyone
++      || options.role
++      || options.highlights
++      || options.events
++      || options.hide_muted_channels
++      || options.mobile_push
++      || message_notifications.is_some();
++   let mut applied = true;
++   if notify {
++      applied = patch_settings(
++         guild_id,
++         expected_account,
++         GuildSettingsPatch {
++            muted: options.guild,
++            suppress_everyone: options.everyone,
++            suppress_roles: options.role,
++            mute_scheduled_events: options.events,
++            // Discord highlight levels: 1 = disabled, 0 = default.
++            notify_highlights: u8::from(options.highlights),
++            hide_muted_channels: options.hide_muted_channels,
++            mobile_push: !options.mobile_push,
++            message_notifications,
++         }
++         .to_json(),
++      )
++      .await;
++   }
++   if options.show_all_channels
++      && let Some(flags) = all_channels_flags(guild_id).await
+    {
+-      return true;
++      applied &= patch_settings(
++         guild_id,
++         expected_account,
++         GuildFlagsPatch { flags }.to_json(),
++      )
++      .await;
+    }
++   applied
++}
++
++async fn patch_settings(guild_id: u64, expected_account: Option<u64>, body: String) -> bool {
+    if STATE.with_borrow(|state| state.self_id != expected_account) {
+       return false;
+    }
+-   let body = GuildSettingsPatch {
+-      muted: options.guild,
+-      suppress_everyone: options.everyone,
+-      suppress_roles: options.role,
+-      mute_scheduled_events: options.events,
+-      // Discord highlight levels: 1 = disabled, 0 = default.
+-      notify_highlights: u8::from(options.highlights),
+-      hide_muted_channels: options.hide_muted_channels,
+-      message_notifications,
+-   }
+-   .to_json();
+-
+    let request = Write {
+       method: WriteMethod::Patch,
+       path:   format!("/users/@me/guilds/{guild_id}/settings"),
+@@ -406,7 +471,7 @@ struct NewGuildSettings;
+    settings: Options,
+    grants: [gateway, discord_write],
+    description: "Automatically applies mute and notification settings when joining new servers",
+-   version: "0.1.0",
++   version: "0.2.0",
+    author: "RedBoardDev",
+ )]
+ impl Plugin for NewGuildSettings {

@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 18:34:23 +0100
+Subject: [PATCH] feat(counts): hide the Nitro offers count on the Home button
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/counts.rs |  52 +++++++++---
+ crates/runtime-desktop/src/holds.rs  |   1 +
+ crates/runtime-desktop/src/js/ui.rs  |   2 +-
+ crates/runtime-desktop/src/lib.rs    |   1 +
+ crates/runtime-mobile/src/lib.rs     |   1 +
+ crates/runtime/src/platform.rs       |   2 +
+ crates/sigs/src/locate.rs            |  13 +++
+ crates/sigs/src/locate/counts.rs     | 115 +++++++++++++++++++++++++++
+ 8 files changed, 177 insertions(+), 10 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/counts.rs b/crates/runtime-desktop/src/counts.rs
+index 51acef7d..c4d96514 100644
+--- a/crates/runtime-desktop/src/counts.rs
++++ b/crates/runtime-desktop/src/counts.rs
+@@ -26,13 +26,17 @@ use std::{
+ use phoenix_hook::image::Image;
+ use phoenix_sigs::{
+    Found,
+-   locate::counts::{
+-      self,
+-      Badges,
+-      FRIENDS_BADGE,
+-      FriendRequests,
+-      MESSAGE_REQUESTS_BADGE,
+-      TALLIES,
++   locate::{
++      CodePatch,
++      apply_all,
++      counts::{
++         self,
++         Badges,
++         FRIENDS_BADGE,
++         FriendRequests,
++         MESSAGE_REQUESTS_BADGE,
++         TALLIES,
++      },
+    },
+ };
+ 
+@@ -57,6 +61,8 @@ const STATE_NONE: u32 = 0;
+ 
+ static HIDE_FRIEND_REQUESTS: AtomicBool = AtomicBool::new(false);
+ static HIDE_MESSAGE_REQUESTS: AtomicBool = AtomicBool::new(false);
++static HIDE_OFFERS: AtomicBool = AtomicBool::new(false);
++static OFFERS: OnceLock<CodePatch> = OnceLock::new();
+ /// Linux builds draw each DM badge through its own copy of the badge.
+ const BADGES: usize = 2;
+ static BADGE: [OnceLock<BadgeFn>; BADGES] = [const { OnceLock::new() }; BADGES];
+@@ -74,6 +80,7 @@ const TALLY_DETOURS: [TallyFn; TALLIES] = [tally::<0>, tally::<1>];
+ pub enum Count {
+    FriendRequests,
+    MessageRequests,
++   PremiumOffers,
+ }
+ 
+ impl FromStr for Count {
+@@ -83,6 +90,7 @@ impl FromStr for Count {
+       match name {
+          "friendRequests" => Ok(Self::FriendRequests),
+          "messageRequests" => Ok(Self::MessageRequests),
++         "premiumOffers" => Ok(Self::PremiumOffers),
+          _ => Err(()),
+       }
+    }
+@@ -118,6 +126,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let tallies = crate::located::get("counts::relationship_counts", || {
+       counts::relationship_counts(ix)
+    });
++   if let Ok(home) = &home {
++      match crate::located::get("counts::home_offers", || counts::home_offers(ix, home)) {
++         Ok(patch) => {
++            let _ = OFFERS.set(patch);
++         },
++         Err(err) => log::warn!("pending counts: {err}, the Home button keeps its offers count"),
++      }
++   }
+ 
+    attach_badges(image, &found.badges);
+    // SAFETY: as above, for the count's ABI.
+@@ -256,20 +272,38 @@ unsafe fn attach<F: Copy>(
+ 
+ /// Hides each count in `hidden` and shows the others again.
+ pub fn hide(hidden: impl IntoIterator<Item = Count>) {
+-   let (mut friends, mut requests) = (false, false);
++   let (mut friends, mut requests, mut offers) = (false, false, false);
+    for count in hidden {
+       match count {
+          Count::FriendRequests => friends = true,
+          Count::MessageRequests => requests = true,
++         Count::PremiumOffers => offers = true,
+       }
+    }
+    let friends_changed = HIDE_FRIEND_REQUESTS.swap(friends, Ordering::AcqRel) != friends;
+    let requests_changed = HIDE_MESSAGE_REQUESTS.swap(requests, Ordering::AcqRel) != requests;
+-   if friends_changed || requests_changed {
++   let offers_changed = HIDE_OFFERS.swap(offers, Ordering::AcqRel) != offers;
++   if offers_changed {
++      write_offers(offers);
++   }
++   if friends_changed || requests_changed || offers_changed {
+       crate::accessories::invalidate_discord_windows();
+    }
+ }
+ 
++pub fn offers_found() -> bool {
++   OFFERS.get().is_some()
++}
++
++fn write_offers(on: bool) {
++   let (Some(patch), Some(state)) = (OFFERS.get(), phoenix_runtime::state()) else {
++      return;
++   };
++   if let Err(err) = unsafe { apply_all(&state.image, std::slice::from_ref(patch), on) } {
++      log::error!("pending counts: {err}");
++   }
++}
++
+ extern "C" fn badge<const N: usize>(
+    out: *mut u8,
+    id: *const u8,
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 450995f3..a37989cc 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -170,6 +170,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::SuperReactions => super_reactions::ready(),
+       Hold::HiddenCalls => call_buttons::ready(),
+       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
++      Hold::HiddenCount(Count::PremiumOffers) => counts::offers_found(),
+       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
+    };
+    note(owner, hold, taken);
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index e6a8d08c..442a7004 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -3066,7 +3066,7 @@ fn hide_count<'js>(ctx: &Ctx<'js>, plugin: &str, name: &str) -> rquickjs::Result
+    let count = name.parse::<Count>().map_err(|()| {
+       Exception::throw_type(
+          ctx,
+-         &format!("unknown count {name:?}, expected \"friendRequests\" or \"messageRequests\""),
++         &format!("unknown count {name:?}, expected \"friendRequests\", \"messageRequests\" or \"premiumOffers\""),
+       )
+    })?;
+    hold_handle(ctx, plugin, Hold::HiddenCount(count))
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 82b2b52f..48ab6fc6 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -961,6 +961,7 @@ impl Platform for Desktop {
+       let hold = match tweak {
+          Tweak::HideFriendRequestCount => Hold::HiddenCount(Count::FriendRequests),
+          Tweak::HideMessageRequestCount => Hold::HiddenCount(Count::MessageRequests),
++         Tweak::HidePremiumOffersCount => Hold::HiddenCount(Count::PremiumOffers),
+          Tweak::KeepDmCalls => Hold::CallIdleOff(Timer::DmCall),
+          Tweak::NoAfkMove => Hold::CallIdleOff(Timer::GuildAfk),
+          Tweak::SaveAvatars => Hold::AvatarViewer,
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 463d6cb3..7af7c6e9 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -291,6 +291,7 @@ impl Platform for Mobile {
+          Tweak::FavoriteMedia => Err(UiRefusal::NotOnThisPlatform),
+          Tweak::HideFriendRequestCount
+          | Tweak::HideMessageRequestCount
++         | Tweak::HidePremiumOffersCount
+          | Tweak::KeepDmCalls
+          | Tweak::NoAfkMove
+          | Tweak::SaveAvatars
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 39cf993a..d2d8bc2d 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -127,6 +127,7 @@ pub enum UiRefusal {
+ pub enum Tweak {
+    HideFriendRequestCount,
+    HideMessageRequestCount,
++   HidePremiumOffersCount,
+    KeepDmCalls,
+    NoAfkMove,
+    SaveAvatars,
+@@ -176,6 +177,7 @@ impl FromStr for Tweak {
+       Ok(match name {
+          "hide-friend-request-count" => Self::HideFriendRequestCount,
+          "hide-message-request-count" => Self::HideMessageRequestCount,
++         "hide-premium-offers-count" => Self::HidePremiumOffersCount,
+          "keep-dm-calls" => Self::KeepDmCalls,
+          "no-afk-move" => Self::NoAfkMove,
+          "save-avatars" => Self::SaveAvatars,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 9befb2c0..406ef4bf 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1688,6 +1688,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "home offers",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
++            return Ok("x86-64 only".to_owned());
++         }
++         let found = counts::pending_counts(ix)?;
++         let home = counts::home_count(ix, &found)?;
++         counts::home_offers(ix, &home).map(|patch| format!("{patch:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "unread badge",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/counts.rs b/crates/sigs/src/locate/counts.rs
+index a926e40e..054e9c00 100644
+--- a/crates/sigs/src/locate/counts.rs
++++ b/crates/sigs/src/locate/counts.rs
+@@ -1,11 +1,19 @@
+ //! What draws and computes Phoenix's pending friend and message request counts.
+ 
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Mnemonic,
++   OpKind,
++};
++
+ use crate::{
+    Found,
+    index::{
+       Func,
+       Index,
+       Isa,
++      Native,
+       Op,
+       Reg,
+       Step,
+@@ -14,8 +22,10 @@ use crate::{
+          self,
+          Val,
+       },
++      op::Cond,
+    },
+    locate::{
++      CodePatch,
+       entry_hookable,
+       regs_of,
+       stack_arity,
+@@ -294,6 +304,111 @@ pub fn home_badge(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
+    )
+ }
+ 
++const TEST_OPCODE: u8 = 0x85;
++const OFFERS_REACH: usize = 3;
++
++pub fn home_offers(ix: &Index<'_>, home: &Home) -> Found<CodePatch> {
++   if !matches!(ix.isa, Isa::X86_64 { .. }) {
++      return Err("the Home button's offers count is found on x86-64 only".into());
++   }
++   let sites = ix
++      .func(home.func)?
++      .callers()
++      .iter()
++      .filter_map(|func| offers_add(ix, func, home.func))
++      .collect::<Vec<_>>();
++   let [site] = sites[..] else {
++      return Err(format!(
++         "{} callers of the Home count add a count to it, not 1",
++         sites.len()
++      ));
++   };
++   CodePatch::at(ix, site, &[TEST_OPCODE])
++}
++
++fn offers_add(ix: &Index<'_>, func: &Func<'_>, home: usize) -> Option<usize> {
++   let steps = func.steps();
++   let call = steps.iter().position(|step| step.op == Op::Call(home))?;
++   let mut held = 1_u32 << ix.isa.ret();
++   for (at, step) in steps.iter().enumerate().skip(call + 1) {
++      if let Some((dst, src, opcode)) = add_regs(ix, step)
++         && held & 1 << dst != 0
++      {
++         return (first_call_out(ix, &steps[..at], src) && saturates(&steps[at + 1..], dst))
++            .then_some(opcode);
++      }
++      match step.op {
++         Op::Move { dst, src } if held & 1 << src != 0 => held |= 1 << dst,
++         Op::Call(_) => held &= !ix.isa.caller_saved(),
++         _ => held &= !step.writes,
++      }
++   }
++   None
++}
++
++fn add_regs(ix: &Index<'_>, step: &Step) -> Option<(Reg, Reg, usize)> {
++   if !matches!(step.native, Native::X86(Mnemonic::Add)) {
++      return None;
++   }
++   let code = ix.image.read(step.at, usize::from(step.len))?;
++   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
++   if insn.op_count() != 2
++      || insn.op0_kind() != OpKind::Register
++      || insn.op1_kind() != OpKind::Register
++      || insn.op0_register().size() != 4
++      || insn.op1_register().size() != 4
++   {
++      return None;
++   }
++   let rex = usize::from(matches!(code.first(), Some(0x40..=0x4F)));
++   if !matches!(code.get(rex), Some(0x01 | 0x03)) {
++      return None;
++   }
++   let reg = |register: iced_x86::Register| Reg::try_from(register.full_register().number()).ok();
++   Some((
++      reg(insn.op0_register())?,
++      reg(insn.op1_register())?,
++      step.at + rex,
++   ))
++}
++
++fn first_call_out(ix: &Index<'_>, before: &[Step], src: Reg) -> bool {
++   let Some(load) = before.iter().rposition(|step| step.writes & 1 << src != 0) else {
++      return false;
++   };
++   let Op::Load {
++      base,
++      offset,
++      size: 4,
++      ..
++   } = before[load].op
++   else {
++      return false;
++   };
++   let (Some(call), Some(reg)) = (
++      before
++         .iter()
++         .position(|step| matches!(step.op, Op::Call(_))),
++      ix.isa.slot(),
++   ) else {
++      return false;
++   };
++   call < load
++      && before[..call]
++         .iter()
++         .any(|step| step.op == Op::Offset { reg, base, offset })
++}
++
++fn saturates(after: &[Step], dst: Reg) -> bool {
++   after
++      .iter()
++      .take(OFFERS_REACH)
++      .find(|step| !matches!(step.op, Op::Imm { .. } | Op::Move { .. }))
++      .is_some_and(|step| {
++         matches!(step.op, Op::Select { cond: Cond::Hs | Cond::Lo, if_true, dst: to, .. } if if_true == dst || to == dst)
++      })
++}
++
+ /// The tally words the Friends page reads, `out[0..=4]`.
+ const TAB_WORDS: u8 = 0b1_1111;
+ 
