@@ -24,6 +24,7 @@ const KEYWORDS: &[&str] = &[
     "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
     "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
 ];
+const SHOWS_TO_WRITE: &str = "Say where on screen this shows and when, from the plugin's source";
 const HARNESS_PATH: (&str, &str) = ("#[path = \"../../../modules/", "/tests/harness.rs\"]");
 
 const CARGO_TOML: &str = include_str!("../templates/module/Cargo.toml.tpl");
@@ -68,7 +69,8 @@ fn example() -> Toggle {
     Toggle {
         id: ToggleId("Example".to_owned()),
         title: "Example".to_owned(),
-        description: "Keeps F1 from opening Discord's help page while on".to_owned(),
+        description: "Keeps F1 from opening Discord's help page.".to_owned(),
+        shows: "Nothing new on screen. F1 does nothing while this is on.".to_owned(),
         risk: BTreeSet::from([Risk::Cosmetic]),
         default: false,
         paid_unlock: false,
@@ -168,7 +170,7 @@ fn flag(entry: &Value, key: &str) -> bool {
 
 #[must_use]
 pub fn planned_risk(entry: &Value, grants: &BTreeSet<Grant>) -> BTreeSet<Risk> {
-    let mut risk = required_risks(grants);
+    let mut risk = required_risks(grants, false);
     if flag(entry, "paidUnlock") || flag(entry, "accountRisk") {
         risk.insert(Risk::AccountRisk);
     }
@@ -195,6 +197,7 @@ fn planned(entry: &Value, grants: &BTreeSet<Grant>) -> Option<Toggle> {
         id: ToggleId(toggle_id(name)),
         title: name.to_owned(),
         description: entry["note"].as_str().unwrap_or_default().to_owned(),
+        shows: String::new(),
         risk: planned_risk(entry, grants),
         default: false,
         paid_unlock: flag(entry, "paidUnlock"),
@@ -216,7 +219,7 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
     let source = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
     let grants = sunbird_plugin_grants(&source)
         .map_err(|why| XtaskError::Modules(format!("{}: {why}", path.display())))?;
-    let mut risk = required_risks(&grants);
+    let mut risk = required_risks(&grants, false);
     if risk.is_empty() {
         risk.insert(Risk::Cosmetic);
     }
@@ -224,6 +227,7 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
         title: id.clone(),
         id: ToggleId(id),
         description: sunbird_plugin_description(&source),
+        shows: SHOWS_TO_WRITE.to_owned(),
         risk,
         default: false,
         paid_unlock: false,
@@ -307,6 +311,7 @@ fn toggle_toml(toggle: &Toggle) -> String {
         format!("id = {}", quoted(&toggle.id)),
         format!("title = {}", quoted(&toggle.title)),
         format!("description = {}", quoted(&toggle.description)),
+        format!("shows = {}", quoted(&toggle.shows)),
         format!("risk = {}", quoted(&toggle.risk)),
         format!("default = {}", toggle.default),
     ];

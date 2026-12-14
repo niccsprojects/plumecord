@@ -11,6 +11,9 @@ pub fn parse_status(json: &str) -> BTreeMap<String, String> {
 
 #[must_use]
 pub fn update_line(status: &Status, installed: &str) -> String {
+    if status.restart_pending {
+        return format!("Restart Discord to finish the update to {installed}");
+    }
     match status.update {
         UpdateOutcome::Current => format!("Plumecord {installed} is up to date"),
         UpdateOutcome::Updated => format!("Updated to {installed}"),

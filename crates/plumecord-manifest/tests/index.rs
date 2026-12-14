@@ -10,7 +10,8 @@ fn module(id: &str, toggles: &[(&str, Option<&str>)]) -> Module {
     for (toggle, plugin) in toggles {
         let _ = write!(
             text,
-            "\n[[toggle]]\nid = \"{toggle}\"\ntitle = \"T\"\ndescription = \"D\"\n\
+            "\n[[toggle]]\nid = \"{toggle}\"\ntitle = \"T\"\ndescription = \"A toggle used in tests.\"\n\
+             shows = \"Nowhere, it only exists in tests.\"\n\
              risk = [\"cosmetic\"]\ndefault = false\nstatus = \"shipped\"\n"
         );
         if let Some(plugin) = plugin {

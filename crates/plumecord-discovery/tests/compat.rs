@@ -4,8 +4,8 @@ use std::path::Path;
 
 use plumecord_discovery::DiscordChannel::{Canary, Stable};
 use plumecord_discovery::compat::{
-    BuildStamp, CompatCache, Launch, LaunchKind, PROBE_UNFINISHED, Probe, Reason, Status,
-    UpdateOutcome, boot_attempts, decide, notice,
+    BuildStamp, ChannelEntry, CompatCache, Launch, LaunchKind, PROBE_UNFINISHED, Probe, Reason,
+    Status, UpdateOutcome, boot_attempts, decide, notice, restart_needed, restart_question,
 };
 use semver::Version;
 
@@ -211,6 +211,7 @@ fn status_round_trips() {
         detail: "ok".into(),
         discord: Version::new(2, 0, 1),
         launch: LaunchKind::BootGuard,
+        restart_pending: true,
     };
     let json = serde_json::to_string(&status).unwrap();
     assert!(json.contains("\"boot-guard\""));
@@ -230,4 +231,96 @@ fn notice_names_the_build() {
     );
     assert_eq!(notice(Reason::BootGuard, &v), "");
     assert_eq!(notice(Reason::Asked, &v), "");
+}
+
+fn injected(engine: Option<&str>) -> ChannelEntry {
+    ChannelEntry {
+        stamp: stamp(),
+        supported: true,
+        missing: Vec::new(),
+        strikes: 0,
+        quarantined: false,
+        notified: false,
+        last_injected: true,
+        injected_engine: engine.map(str::to_owned),
+    }
+}
+
+#[test]
+fn no_running_discord_does_not_ask() {
+    assert!(!restart_needed(Some(&injected(Some("aaa"))), "bbb", false));
+}
+
+#[test]
+fn never_injected_does_not_ask() {
+    assert!(!restart_needed(Some(&injected(None)), "bbb", true));
+    assert!(!restart_needed(None, "bbb", true));
+}
+
+#[test]
+fn mark_injected_records_the_engine() {
+    let mut cache = CompatCache::default();
+    decide(Stable, &stamp(), &mut cache, 0, false, supported);
+    assert_eq!(cache.entry(Stable).unwrap().injected_engine, None);
+    cache.mark_injected(Stable);
+    let entry = cache.entry(Stable).unwrap();
+    assert!(entry.last_injected);
+    assert_eq!(entry.injected_engine.as_deref(), Some("aa"));
+}
+
+#[test]
+fn new_stamp_keeps_the_running_engine() {
+    let calls = Cell::new(0);
+    let probe = || {
+        calls.set(calls.get() + 1);
+        supported()
+    };
+    let mut cache = CompatCache::default();
+    decide(Stable, &stamp(), &mut cache, 0, false, probe);
+    cache.mark_injected(Stable);
+    let mut next = stamp();
+    next.engine = "bb".into();
+    let pending = cache.provisional(Stable, &next).unwrap();
+    assert_eq!(
+        pending.entry(Stable).unwrap().injected_engine.as_deref(),
+        Some("aa")
+    );
+    assert_eq!(
+        decide(Stable, &next, &mut cache, 0, true, probe),
+        Launch::Inject
+    );
+    assert_eq!(calls.get(), 2);
+    let entry = cache.entry(Stable).unwrap();
+    assert_eq!(entry.stamp.engine, "bb");
+    assert_eq!(entry.injected_engine.as_deref(), Some("aa"));
+    assert!(restart_needed(Some(entry), "bb", true));
+    cache.mark_injected(Stable);
+    assert!(!restart_needed(cache.entry(Stable), "bb", true));
+}
+
+#[test]
+fn first_update_after_an_injected_start_asks() {
+    let old = |last_injected: bool| {
+        let json = format!(
+            r#"{{"stable":{{"stamp":{{"version":"2.0.101558","exe_len":10,"exe_modified_ns":20,"engine":"aa"}},"supported":true,"missing":[],"strikes":0,"quarantined":false,"notified":false,"last_injected":{last_injected}}}}}"#
+        );
+        serde_json::from_str::<CompatCache>(&json).unwrap()
+    };
+    let mut next = stamp();
+    next.engine = "bb".into();
+    let mut cache = old(true);
+    let pending = cache.provisional(Stable, &next).unwrap();
+    assert_eq!(
+        pending.entry(Stable).unwrap().injected_engine.as_deref(),
+        Some("aa")
+    );
+    decide(Stable, &next, &mut cache, 0, true, supported);
+    let entry = cache.entry(Stable).unwrap();
+    assert_eq!(entry.injected_engine.as_deref(), Some("aa"));
+    assert!(restart_needed(Some(entry), "bb", true));
+    let mut cache = old(false);
+    let pending = cache.provisional(Stable, &next).unwrap();
+    assert_eq!(pending.entry(Stable).unwrap().injected_engine, None);
+    decide(Stable, &next, &mut cache, 0, true, supported);
+    assert!(!restart_needed(cache.entry(Stable), "bb", true));
 }

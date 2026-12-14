@@ -167,7 +167,7 @@ fn row(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleRow {
     ToggleRow {
         id: toggle.id.0.clone(),
         title: toggle.title.clone(),
-        description: toggle.description.clone(),
+        description: toggle.explained(),
         risks: toggle.risk.iter().copied().collect(),
         state: state(snapshot, module, toggle),
         credit: toggle.upstream.as_ref().map(credit),

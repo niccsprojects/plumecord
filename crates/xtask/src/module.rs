@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use plumecord_manifest::{Grant, Index};
+
 use crate::XtaskError;
 use crate::dist::{cross_check, load_modules, run};
 use crate::sunbird::{io_err, root, with_patched_at};
@@ -13,8 +15,7 @@ fn has_unsafe(text: &str) -> bool {
         .any(|word| word == "unsafe")
 }
 
-#[must_use]
-pub fn hand_written_unsafe(dir: &Path) -> Vec<PathBuf> {
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -26,15 +27,91 @@ pub fn hand_written_unsafe(dir: &Path) -> Vec<PathBuf> {
                 if path.file_name().is_none_or(|name| name != "target") {
                     pending.push(path);
                 }
-            } else if path.extension().is_some_and(|ext| ext == "rs")
-                && fs::read_to_string(&path).is_ok_and(|text| has_unsafe(&text))
-            {
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
                 found.push(path);
             }
         }
     }
     found.sort();
     found
+}
+
+#[must_use]
+pub fn hand_written_unsafe(dir: &Path) -> Vec<PathBuf> {
+    rust_files(dir)
+        .into_iter()
+        .filter(|path| fs::read_to_string(path).is_ok_and(|text| has_unsafe(&text)))
+        .collect()
+}
+
+const SENDS: [&str; 5] = [
+    "gateway_send",
+    "mark_read",
+    "authorize",
+    "http::",
+    "discord_write::send",
+];
+const CALL: &str = "send(";
+
+const fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn calls_send(source: &str) -> bool {
+    source.match_indices(CALL).any(|(at, _)| {
+        let starts_word = |text: &str| text.bytes().last().is_none_or(|byte| !is_ident(byte));
+        let before = &source[..at];
+        let defines = before
+            .trim_end()
+            .strip_suffix("fn")
+            .is_some_and(starts_word);
+        starts_word(before) && !defines
+    })
+}
+
+#[must_use]
+pub fn sends(source: &str) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> = SENDS
+        .into_iter()
+        .filter(|token| source.contains(token))
+        .collect();
+    if calls_send(source) {
+        found.push(CALL);
+    }
+    found
+}
+
+pub fn refuse_sends(index: &Index, modules: &Path) -> Result<(), XtaskError> {
+    for module in index.modules.iter().filter(|module| module.intercept_only) {
+        let id = module.id.as_str();
+        if let Some(grant) = [Grant::GatewaySend, Grant::Http]
+            .into_iter()
+            .find(|grant| module.grants.contains(grant))
+        {
+            return Err(XtaskError::Modules(format!(
+                "module `{id}` is intercept-only and must not ask for the {} grant",
+                grant.ident()
+            )));
+        }
+        let src = modules.join(id).join("src");
+        if !src.is_dir() {
+            return Err(XtaskError::Modules(format!(
+                "module `{id}` is intercept-only, so {} must hold its code",
+                src.display()
+            )));
+        }
+        for path in rust_files(&src) {
+            let text = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
+            if let Some(token) = sends(&text).into_iter().next() {
+                return Err(XtaskError::ModuleSends {
+                    module: id.to_owned(),
+                    file: path.display().to_string(),
+                    token,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -93,6 +170,7 @@ pub fn check() -> Result<(), XtaskError> {
     let modules = root.join("modules");
     refuse_unsafe(&crates(&modules))?;
     let index = load_modules(&modules)?;
+    refuse_sends(&index, &modules)?;
     cross_check(&index, &root.join("vendor/sunbird/plugins"))?;
     let toggles: usize = index
         .modules
@@ -106,13 +184,67 @@ pub fn check() -> Result<(), XtaskError> {
     Ok(())
 }
 
-pub fn test(names: &[String]) -> Result<(), XtaskError> {
+pub(crate) fn require_unix() -> Result<(), XtaskError> {
     if cfg!(windows) {
         return Err(XtaskError::Build(
             "module tests need Linux or macOS, plugin-harness loads the stand-in with dlopen"
                 .to_owned(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) struct Prepared {
+    pub stand_in: PathBuf,
+}
+
+pub(crate) fn prepare(
+    tree: &Path,
+    target: &Path,
+    plugins: &Path,
+    dirs: &[&[PathBuf]],
+) -> Result<Prepared, XtaskError> {
+    run(Command::new("cargo")
+        .current_dir(tree)
+        .env("CARGO_TARGET_DIR", target)
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "stand-in",
+            "-p",
+            "plugin-pack",
+        ]))?;
+    if plugins.exists() {
+        fs::remove_dir_all(plugins).map_err(io_err(plugins.display().to_string()))?;
+    }
+    for group in dirs {
+        pack(tree, target, group, plugins)?;
+    }
+    Ok(Prepared {
+        stand_in: target.join("release").join(format!(
+            "{}stand_in{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        )),
+    })
+}
+
+pub(crate) fn harness_env<'a>(
+    command: &'a mut Command,
+    root: &Path,
+    stand_in: &Path,
+    plugins: &Path,
+) -> &'a mut Command {
+    command
+        .env("SUNBIRD_STAND_IN", stand_in)
+        .env("SUNBIRD_EVENTS", root.join(HARNESS).join("events"))
+        .env("SUNBIRD_PLUGINS", plugins)
+}
+
+pub fn test(names: &[String]) -> Result<(), XtaskError> {
+    require_unix()?;
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let modules = crates(&root.join("modules"));
     let fixtures = crates(&root.join(HARNESS).join("fixtures"));
@@ -120,38 +252,19 @@ pub fn test(names: &[String]) -> Result<(), XtaskError> {
     refuse_unsafe(&fixtures)?;
     let target = root.join("target/sunbird");
     let plugins = root.join("target/module-tests/plugins");
-    let stand_in = target.join("release").join(format!(
-        "{}stand_in{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    ));
     with_patched_at(root.join("target/sunbird-tree"), |tree| {
-        run(Command::new("cargo")
-            .current_dir(tree)
-            .env("CARGO_TARGET_DIR", &target)
-            .args([
-                "build",
-                "--release",
-                "--locked",
-                "-p",
-                "stand-in",
-                "-p",
-                "plugin-pack",
-            ]))?;
-        if plugins.exists() {
-            fs::remove_dir_all(&plugins).map_err(io_err(plugins.display().to_string()))?;
-        }
-        pack(tree, &target, &modules, &plugins)?;
-        pack(tree, &target, &fixtures, &plugins)?;
-        run(Command::new("cargo")
-            .current_dir(&root)
-            .env("CARGO_TARGET_DIR", &target)
-            .env("SUNBIRD_STAND_IN", &stand_in)
-            .env("SUNBIRD_EVENTS", root.join(HARNESS).join("events"))
-            .env("SUNBIRD_PLUGINS", &plugins)
-            .args(["test", "--locked", "--manifest-path"])
-            .arg(root.join(HARNESS).join("Cargo.toml"))
-            .arg("--")
-            .args(test_filters(names)))
+        let prepared = prepare(tree, &target, &plugins, &[&modules, &fixtures])?;
+        run(harness_env(
+            Command::new("cargo")
+                .current_dir(&root)
+                .env("CARGO_TARGET_DIR", &target),
+            &root,
+            &prepared.stand_in,
+            &plugins,
+        )
+        .args(["test", "--locked", "--manifest-path"])
+        .arg(root.join(HARNESS).join("Cargo.toml"))
+        .arg("--")
+        .args(test_filters(names)))
     })
 }

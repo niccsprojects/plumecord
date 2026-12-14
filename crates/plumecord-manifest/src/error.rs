@@ -26,6 +26,10 @@ pub enum ManifestError {
         toggle: String,
         missing: BTreeSet<Risk>,
     },
+    #[error(
+        "shipped toggle `{0}` needs a description and a `shows` line of at least 20 characters each"
+    )]
+    MissingShows(String),
     #[error("`{0}` asks for the native grant, which no module gets")]
     NativeGrant(String),
     #[error("`{0}` is excluded from Plumecord")]

@@ -13,10 +13,13 @@ fn manifest(id: &str, grants: &str, toggles: &str) -> String {
     )
 }
 
+const DESCRIPTION: &str = "Keeps Discord from tracking you.";
+const SHOWS: &str = "Nothing on screen, from the moment it is on.";
+
 fn toggle(id: &str, body: &str) -> String {
     format!(
-        "\n[[toggle]]\nid = \"{id}\"\ntitle = \"Title\"\ndescription = \"Text\"\n\
-         status = \"shipped\"\n{body}\n"
+        "\n[[toggle]]\nid = \"{id}\"\ntitle = \"Title\"\ndescription = \"{DESCRIPTION}\"\n\
+         shows = \"{SHOWS}\"\nstatus = \"shipped\"\n{body}\n"
     )
 }
 
@@ -71,7 +74,9 @@ fn parses_a_complete_manifest() {
     let no_rpc = &module.toggles[0];
     assert_eq!(no_rpc.id.as_str(), "NoRPC");
     assert_eq!(no_rpc.title, "Title");
-    assert_eq!(no_rpc.description, "Text");
+    assert_eq!(no_rpc.description, DESCRIPTION);
+    assert_eq!(no_rpc.shows, SHOWS);
+    assert!(!module.intercept_only);
     assert_eq!(no_rpc.risk, BTreeSet::from([Risk::ReadsData]));
     assert!(no_rpc.default);
     assert!(!no_rpc.paid_unlock);
@@ -235,23 +240,29 @@ fn risk_must_cover_grants() {
     assert!(parse(&plugin_ignores_module_grants).is_ok());
 
     assert_eq!(
-        required_risks(&BTreeSet::from([
-            Grant::Gateway,
-            Grant::Rewrite,
-            Grant::DiscordRead,
-            Grant::Messages,
-        ])),
+        required_risks(
+            &BTreeSet::from([
+                Grant::Gateway,
+                Grant::Rewrite,
+                Grant::DiscordRead,
+                Grant::Messages,
+            ]),
+            false
+        ),
         BTreeSet::from([Risk::ReadsData])
     );
     assert_eq!(
-        required_risks(&BTreeSet::from([Grant::DiscordWrite, Grant::GatewaySend])),
+        required_risks(
+            &BTreeSet::from([Grant::DiscordWrite, Grant::GatewaySend]),
+            false
+        ),
         BTreeSet::from([Risk::SendsRequests])
     );
     assert_eq!(
-        required_risks(&BTreeSet::from([Grant::Http])),
+        required_risks(&BTreeSet::from([Grant::Http]), false),
         BTreeSet::from([Risk::ThirdParty])
     );
-    assert!(required_risks(&BTreeSet::new()).is_empty());
+    assert!(required_risks(&BTreeSet::new(), false).is_empty());
 }
 
 #[test]
@@ -368,5 +379,104 @@ fn planned_toggles_are_validated_too() {
             .toggles[0]
             .status,
         Status::Planned
+    );
+}
+
+#[test]
+fn shipped_toggle_needs_description_and_shows() {
+    let shipped = |description: &str, shows: &str| {
+        parse(&manifest(
+            "a",
+            "",
+            &cosmetic("Thing")
+                .replace(DESCRIPTION, description)
+                .replace(SHOWS, shows),
+        ))
+    };
+    let missing = Err(ManifestError::MissingShows("Thing".into()));
+    assert_eq!(shipped(DESCRIPTION, ""), missing);
+    assert_eq!(shipped(DESCRIPTION, "In the chat bar"), missing);
+    assert_eq!(shipped("Hides ads", SHOWS), missing);
+    assert_eq!(shipped("", SHOWS), missing);
+    assert_eq!(shipped(DESCRIPTION, "                         "), missing);
+    let module = shipped(DESCRIPTION, "In the chat bar, always").unwrap();
+    assert_eq!(module.toggles[0].shows, "In the chat bar, always");
+    assert_eq!(
+        module.toggles[0].explained(),
+        format!("{DESCRIPTION} In the chat bar, always")
+    );
+    let unlisted = manifest(
+        "a",
+        "",
+        &cosmetic("Thing").replace(&format!("shows = \"{SHOWS}\"\n"), ""),
+    );
+    assert_eq!(parse(&unlisted), missing);
+}
+
+#[test]
+fn planned_toggle_may_leave_shows_empty() {
+    let planned = manifest(
+        "a",
+        "",
+        &cosmetic("Later")
+            .replace("\"shipped\"", "\"planned\"")
+            .replace(DESCRIPTION, "")
+            .replace(&format!("shows = \"{SHOWS}\"\n"), ""),
+    );
+    let module = parse(&planned).unwrap();
+    assert_eq!(module.toggles[0].shows, "");
+    assert_eq!(module.toggles[0].status, Status::Planned);
+}
+
+#[test]
+fn intercept_only_reads_discord_write_as_reads_data() {
+    assert_eq!(
+        required_risks(&BTreeSet::from([Grant::DiscordWrite]), true),
+        BTreeSet::from([Risk::ReadsData])
+    );
+    assert_eq!(
+        required_risks(&BTreeSet::from([Grant::DiscordWrite, Grant::Http]), true),
+        BTreeSet::from([Risk::ReadsData, Risk::ThirdParty])
+    );
+    assert_eq!(
+        required_risks(&BTreeSet::from([Grant::GatewaySend]), true),
+        BTreeSet::from([Risk::SendsRequests])
+    );
+    let reads = toggle("Thing", "risk = [\"reads-data\"]\ndefault = false");
+    let intercepting = format!(
+        "intercept-only = true\n{}",
+        manifest("a", "\"discord_write\"", &reads)
+    );
+    assert!(parse(&intercepting).unwrap().intercept_only);
+    assert_eq!(
+        parse(&manifest("a", "\"discord_write\"", &reads)),
+        Err(ManifestError::RiskBelowGrants {
+            toggle: "Thing".into(),
+            missing: BTreeSet::from([Risk::SendsRequests]),
+        })
+    );
+}
+
+#[test]
+fn intercept_only_does_not_soften_sunbird_plugins() {
+    let text = format!(
+        "intercept-only = true\n{}",
+        manifest(
+            "a",
+            "",
+            &plugin(
+                "Thing",
+                "some-plugin",
+                "\"discord_write\"",
+                "\"reads-data\""
+            ),
+        )
+    );
+    assert_eq!(
+        parse(&text),
+        Err(ManifestError::RiskBelowGrants {
+            toggle: "Thing".into(),
+            missing: BTreeSet::from([Risk::SendsRequests]),
+        })
     );
 }

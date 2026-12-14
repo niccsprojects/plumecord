@@ -101,6 +101,13 @@ pub enum SunbirdCmd {
     Audit,
     #[command(about = "Run the patched tree's tests and dependency checks")]
     Test,
+    #[command(
+        about = "Run the shipped Sunbird plugins' own scenarios on the harness (Linux or macOS)"
+    )]
+    PluginsTest {
+        #[arg(help = "Plugins to run, the allow-listed ones when empty")]
+        names: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -220,6 +227,12 @@ pub enum XtaskError {
     Unpinned,
     #[error("{0}")]
     Modules(String),
+    #[error("module `{module}` is intercept-only, but {file} uses `{token}`")]
+    ModuleSends {
+        module: String,
+        file: String,
+        token: &'static str,
+    },
     #[error("{0}")]
     Build(String),
     #[error("{0}")]
@@ -235,6 +248,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Sunbird(SunbirdCmd::Export) => sunbird::export(),
         Command::Sunbird(SunbirdCmd::Audit) => audit::run(),
         Command::Sunbird(SunbirdCmd::Test) => patched::test(),
+        Command::Sunbird(SunbirdCmd::PluginsTest { names }) => patched::plugins_test(names),
         Command::Keygen(args) => release::keygen_command(args),
         Command::Manifest(args) => release::manifest_command(args),
         Command::Sign(args) => release::sign_command(args),

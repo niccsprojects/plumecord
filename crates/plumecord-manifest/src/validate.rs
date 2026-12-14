@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::error::ManifestError;
-use crate::model::{Backend, Grant, Module, Risk, Toggle};
+use crate::model::{Backend, Grant, Module, Risk, Status, Toggle};
 
 pub const EXCLUDED: &[&str] = &[
     "Experiments",
@@ -26,13 +26,14 @@ pub fn parse(toml: &str) -> Result<Module, ManifestError> {
 }
 
 #[must_use]
-pub fn required_risks(grants: &BTreeSet<Grant>) -> BTreeSet<Risk> {
+pub fn required_risks(grants: &BTreeSet<Grant>, intercept_only: bool) -> BTreeSet<Risk> {
     grants
         .iter()
         .filter_map(|grant| match grant {
             Grant::Gateway | Grant::Rewrite | Grant::DiscordRead | Grant::Messages => {
                 Some(Risk::ReadsData)
             }
+            Grant::DiscordWrite if intercept_only => Some(Risk::ReadsData),
             Grant::DiscordWrite | Grant::GatewaySend => Some(Risk::SendsRequests),
             Grant::Http => Some(Risk::ThirdParty),
             Grant::Native => None,
@@ -85,6 +86,13 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     {
         return Err(ManifestError::Excluded(name.to_owned()));
     }
+    if let Some(toggle) = module
+        .toggles
+        .iter()
+        .find(|toggle| !explains_itself(toggle))
+    {
+        return Err(ManifestError::MissingShows(toggle.id.0.clone()));
+    }
     module.toggles.iter().try_for_each(check_risk)?;
     if module.grants.contains(&Grant::Native) {
         return Err(ManifestError::NativeGrant(module.id.0.clone()));
@@ -95,14 +103,11 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
         return Err(ManifestError::NativeGrant(toggle.id.0.clone()));
     }
     module.toggles.iter().try_for_each(|toggle| {
-        let grants = match &toggle.backend {
-            Backend::Module => &module.grants,
-            Backend::SunbirdPlugin { grants, .. } => grants,
+        let required = match &toggle.backend {
+            Backend::Module => required_risks(&module.grants, module.intercept_only),
+            Backend::SunbirdPlugin { grants, .. } => required_risks(grants, false),
         };
-        let missing: BTreeSet<Risk> = required_risks(grants)
-            .difference(&toggle.risk)
-            .copied()
-            .collect();
+        let missing: BTreeSet<Risk> = required.difference(&toggle.risk).copied().collect();
         if missing.is_empty() {
             Ok(())
         } else {
@@ -163,6 +168,14 @@ fn is_excluded(name: &str) -> bool {
     EXCLUDED
         .iter()
         .any(|excluded| exclusion_key(excluded).eq(exclusion_key(name)))
+}
+
+const EXPLAINED_MIN: usize = 20;
+
+fn explains_itself(toggle: &Toggle) -> bool {
+    let long_enough = |text: &str| text.trim().chars().count() >= EXPLAINED_MIN;
+    toggle.status == Status::Planned
+        || long_enough(&toggle.description) && long_enough(&toggle.shows)
 }
 
 fn check_risk(toggle: &Toggle) -> Result<(), ManifestError> {

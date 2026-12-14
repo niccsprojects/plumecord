@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 
 use crate::XtaskError;
-use crate::dist::{TARGET, run};
+use crate::dist::{TARGET, load_modules, plugin_allowlist, run};
+use crate::module::{harness_env, prepare, require_unix, test_filters};
 use crate::sunbird::{io_err, root, with_patched_at};
 
 pub const PACKAGES: [&str; 5] = [
@@ -49,4 +51,70 @@ pub fn test() -> Result<(), XtaskError> {
             .env("CARGO_TARGET_DIR", &target)
             .args(test_args()))
     })
+}
+
+#[must_use]
+pub fn plugin_filters(names: &BTreeSet<String>) -> Vec<String> {
+    let names: Vec<String> = names.iter().cloned().collect();
+    test_filters(&names)
+        .into_iter()
+        .map(|name| format!("{name}::"))
+        .collect()
+}
+
+pub fn plugins_test(names: &[String]) -> Result<(), XtaskError> {
+    require_unix()?;
+    let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
+    let wanted: BTreeSet<String> = if names.is_empty() {
+        plugin_allowlist(&load_modules(&root.join("modules"))?)
+    } else {
+        names.iter().cloned().collect()
+    };
+    let target = root.join("target/sunbird");
+    let plugins = root.join("target/plugin-tests/plugins");
+    with_patched_at(root.join("target/sunbird-tree"), |tree| {
+        let dirs: Vec<_> = wanted
+            .iter()
+            .map(|name| tree.join("plugins").join(name))
+            .collect();
+        if let Some(missing) = dirs.iter().find(|dir| !dir.is_dir()) {
+            return Err(XtaskError::Build(format!(
+                "no plugin at {}",
+                missing.display()
+            )));
+        }
+        let prepared = prepare(tree, &target, &plugins, &[&dirs])?;
+        run(harness_env(
+            Command::new("cargo")
+                .current_dir(tree)
+                .env("CARGO_TARGET_DIR", &target),
+            &root,
+            &prepared.stand_in,
+            &plugins,
+        )
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "plugin-harness",
+            "--test",
+            "plugins",
+            "--",
+        ])
+        .args(plugin_filters(&wanted)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::{Cli, Command, SunbirdCmd};
+
+    #[test]
+    fn filters_follow_the_allowlist() {
+        let names = BTreeSet::from(["member-count".to_owned(), "read-all".to_owned()]);
+        assert_eq!(plugin_filters(&names), ["member_count::", "read_all::"]);
+    }
 }

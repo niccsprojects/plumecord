@@ -67,6 +67,15 @@ pub struct ChannelEntry {
     pub quarantined: bool,
     pub notified: bool,
     pub last_injected: bool,
+    #[serde(default)]
+    pub injected_engine: Option<String>,
+}
+
+impl ChannelEntry {
+    fn running_engine(self) -> Option<String> {
+        self.injected_engine
+            .or_else(|| self.last_injected.then_some(self.stamp.engine))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +129,9 @@ impl CompatCache {
             return None;
         }
         let mut pending = self.clone();
-        *pending.slot(channel) = Some(ChannelEntry {
+        let slot = pending.slot(channel);
+        let injected_engine = slot.take().and_then(ChannelEntry::running_engine);
+        *slot = Some(ChannelEntry {
             stamp: stamp.clone(),
             supported: false,
             missing: vec![PROBE_UNFINISHED.to_owned()],
@@ -128,13 +139,15 @@ impl CompatCache {
             quarantined: false,
             notified: false,
             last_injected: false,
+            injected_engine,
         });
         Some(pending)
     }
 
-    pub const fn mark_injected(&mut self, channel: DiscordChannel) {
+    pub fn mark_injected(&mut self, channel: DiscordChannel) {
         if let Some(entry) = self.slot(channel) {
             entry.last_injected = true;
+            entry.injected_engine = Some(entry.stamp.engine.clone());
         }
     }
 
@@ -188,6 +201,7 @@ pub fn decide(
                 Ok(Probe::Unsupported { missing }) => (false, missing),
                 Err(_) => (false, vec!["probe panicked".to_owned()]),
             };
+            let injected_engine = slot.take().and_then(ChannelEntry::running_engine);
             slot.insert(ChannelEntry {
                 stamp: stamp.clone(),
                 supported,
@@ -196,6 +210,7 @@ pub fn decide(
                 quarantined: false,
                 notified: false,
                 last_injected: false,
+                injected_engine,
             })
         }
     };
@@ -245,6 +260,25 @@ pub fn notice(reason: Reason, version: &Version) -> String {
     }
 }
 
+#[must_use]
+pub fn restart_needed(
+    entry: Option<&ChannelEntry>,
+    installed_engine: &str,
+    injected_alive: bool,
+) -> bool {
+    injected_alive
+        && entry
+            .and_then(|entry| entry.injected_engine.as_deref())
+            .is_some_and(|running| running != installed_engine)
+}
+
+#[must_use]
+pub fn restart_question(installed: &str) -> String {
+    format!(
+        "Plumecord was updated to {installed}. Restart Discord to finish the update? A call you are in will end."
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateOutcome {
@@ -273,4 +307,6 @@ pub struct Status {
     pub detail: String,
     pub discord: Version,
     pub launch: LaunchKind,
+    #[serde(default)]
+    pub restart_pending: bool,
 }

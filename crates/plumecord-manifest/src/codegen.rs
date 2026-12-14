@@ -93,7 +93,7 @@ fn host(out: &mut String, toggles: &[&Toggle]) {
             }},",
             literal(toggle.id.as_str()),
             literal(&toggle.title),
-            literal(&toggle.description),
+            literal(&toggle.explained()),
             toggle.default,
         );
     }

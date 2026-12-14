@@ -12,7 +12,8 @@ grants = ["discord_write", "gateway"]
 [[toggle]]
 id = "NoRPC"
 title = "Hide what you play"
-description = "Say \"hi\" to nobody"
+description = "Say \"hi\" to nobody at all."
+shows = "Nothing on screen, from the moment it is on."
 risk = ["reads-data", "sends-requests"]
 default = true
 status = "shipped"
@@ -20,7 +21,8 @@ status = "shipped"
 [[toggle]]
 id = "QuietTyping"
 title = "Quiet typing"
-description = "No typing indicator"
+description = "Hides your typing indicator."
+shows = "A keyboard button in the chat bar."
 risk = ["reads-data", "sends-requests"]
 default = false
 status = "shipped"
@@ -36,7 +38,8 @@ status = "planned"
 [[toggle]]
 id = "NoTrack"
 title = "Bundled"
-description = "Backed by a plugin"
+description = "Backed by a Sunbird plugin."
+shows = "Wherever the plugin draws it."
 risk = ["sends-requests"]
 default = false
 status = "shipped"
@@ -66,7 +69,9 @@ fn codegen_emits_one_variant_per_shipped_module_toggle() {
 #[test]
 fn codegen_escapes_quotes_in_text() {
     let code = generated();
-    assert!(code.contains(r#"Some("Say \"hi\" to nobody".to_owned())"#));
+    assert!(code.contains(
+        r#"Some("Say \"hi\" to nobody at all. Nothing on screen, from the moment it is on.".to_owned())"#
+    ));
     assert!(code.contains(r#"description: "Keeps Discord from \"watching\" you""#));
 }
 

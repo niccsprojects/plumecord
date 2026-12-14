@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:16:20 +0100
+Subject: [PATCH] feat(launcher): ask to restart discord after an update
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/main.rs                  | 91 +++++++++++++++++-----
+ crates/runtime-desktop/src/gpui.rs         |  3 +
+ crates/runtime-desktop/src/gpui/general.rs |  6 +-
+ crates/runtime-desktop/src/managed.rs      | 40 ++++++++--
+ 4 files changed, 112 insertions(+), 28 deletions(-)
+
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 772a674a..64855692 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -474,9 +474,36 @@ mod windows {
+    const COMPAT: &str = "compat.json";
+    const STATUS: &str = "status.json";
+ 
++   fn engine(home: &Path) -> String {
++      crate::update::load_state(&home.join(STATE))
++         .map_or_else(|_| String::new(), |state| state.version.to_string())
++   }
++
++   fn loader_name(dll: &Path) -> &OsStr {
++      dll.file_name().unwrap_or_default()
++   }
++
++   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
++   enum Running {
++      BringForward,
++      AskInject,
++      AskFinish,
++   }
++
++   const fn running_step(with_plumecord: bool, stale: bool) -> Running {
++      match (with_plumecord, stale) {
++         (false, _) => Running::AskInject,
++         (true, true) => Running::AskFinish,
++         (true, false) => Running::BringForward,
++      }
++   }
++
++   fn pending_after(step: Running, answered_yes: bool) -> bool {
++      step == Running::AskFinish && !answered_yes
++   }
++
+    fn decide_launch(home: &Path, phoenix: &PhoenixInstall) -> Launch {
+-      let engine = crate::update::load_state(&home.join(STATE))
+-         .map_or_else(|_| String::new(), |state| state.version.to_string());
++      let engine = engine(home);
+       let Ok(stamp) = BuildStamp::of(phoenix, &engine) else {
+          return Launch::Inject;
+       };
+@@ -732,7 +759,7 @@ mod windows {
+             Some((update, detail)),
+          )
+       };
+-      let record = |launch: LaunchKind| {
++      let record = |launch: LaunchKind, restart_pending: bool| {
+          if let Some((update, detail)) = &checked {
+             write_status(&home, &Status {
+                checked_at: SystemTime::now()
+@@ -742,6 +769,7 @@ mod windows {
+                detail: detail.clone(),
+                discord: phoenix.version.clone(),
+                launch,
++               restart_pending,
+             });
+          }
+       };
+@@ -752,7 +780,7 @@ mod windows {
+             "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and \
+              open it again.",
+          )?;
+-         record(kind(decided));
++         record(kind(decided), false);
+          if let Some(text) = notify {
+             message(&text, NOTICE);
+          }
+@@ -766,13 +794,26 @@ mod windows {
+       // would never run in the Discord the user sees.
+       let open = running(exe);
+       if !open.is_empty() {
+-         let dll_name = dll.file_name().unwrap_or_default();
++         let dll_name = loader_name(&dll);
+          let with_sunbird = open.iter().any(|&(_, pid)| has_module(pid, dll_name));
+-         let restart = !with_sunbird
+-            && ask(
+-               "Discord is already running without Plumecord.\n\nRestart it with Plumecord? A \
+-                call you are in will end.",
++         let version = engine(&home);
++         let stale = checked.is_some()
++            && compat::restart_needed(
++               CompatCache::load(&home.join(COMPAT)).entry(phoenix.channel),
++               &version,
++               with_sunbird,
+             );
++         let step = running_step(with_sunbird, stale);
++         let restart = match step {
++            Running::BringForward => false,
++            Running::AskInject => {
++               ask(
++                  "Discord is already running without Plumecord.\n\nRestart it with Plumecord? \
++                   A call you are in will end.",
++               )
++            },
++            Running::AskFinish => ask(&compat::restart_question(&version)),
++         };
+          for &(process, _) in &open {
+             if restart {
+                // SAFETY: opened with TERMINATE by `running`.
+@@ -780,24 +821,27 @@ mod windows {
+             }
+          }
+          close(open, restart);
+-         if restart && checked.is_some() {
+-            mark_injected(&home, phoenix.channel);
+-         }
+          if !restart {
+             // Brings the running Discord forward, or leaves it as the user chose.
+             if with_sunbird {
+                Command::new(exe).args(&args).current_dir(app).spawn()?;
+             }
+-            record(if with_sunbird {
+-               LaunchKind::Inject
+-            } else {
+-               LaunchKind::Asked
+-            });
++            record(
++               if with_sunbird {
++                  LaunchKind::Inject
++               } else {
++                  LaunchKind::Asked
++               },
++               pending_after(step, restart),
++            );
+             return Ok(());
+          }
+       }
+ 
+-      record(LaunchKind::Inject);
++      if checked.is_some() {
++         mark_injected(&home, phoenix.channel);
++      }
++      record(LaunchKind::Inject, false);
+       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()));
+       launch(exe, app, &dll, &args).context(
+          "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and open \
+@@ -1434,5 +1478,16 @@ mod windows {
+          super::wait_for_exit(child.id(), std::time::Duration::from_secs(15));
+          assert!(child.try_wait().unwrap().is_some());
+       }
++
++      #[test]
++      fn stale_injected_discord_asks_to_finish() {
++         assert_eq!(super::running_step(true, true), super::Running::AskFinish);
++      }
++
++      #[test]
++      fn plain_discord_asks_to_inject() {
++         assert_eq!(super::running_step(false, false), super::Running::AskInject);
++         assert_eq!(super::running_step(false, true), super::Running::AskInject);
++      }
+    }
+ }
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index d01f3fc0..afff3fdd 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -554,6 +554,9 @@ pub fn selected_tab() -> Tab {
+ }
+ 
+ pub fn select_tab(tab: Tab) {
++   if tab == Tab::Updates {
++      crate::managed::refresh_updates();
++   }
+    let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    ui.tab = tab;
+    ui.module = None;
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 7569072e..b0228e89 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -155,12 +155,14 @@ fn startup_card(b: &Builder) -> RawDiv {
+ }
+ 
+ pub(super) fn updates_tab(b: &Builder, root: RawDiv) -> RawDiv {
+-   let status = crate::managed::status();
++   let updates = crate::managed::updates();
++   let status = updates.status.as_ref();
++   let installed = updates.release.as_deref().unwrap_or_else(|| release());
+    let mut lines = vec![(
+       "Plumecord",
+       status.map_or_else(
+          || format!("Version {} (build {})", release(), update::VERSION),
+-         |status| update_line(status, release()),
++         |status| update_line(status, installed),
+       ),
+    )];
+    if let Some((channel, serial)) = crate::managed::channel() {
+diff --git a/crates/runtime-desktop/src/managed.rs b/crates/runtime-desktop/src/managed.rs
+index 080439d5..343cdaba 100644
+--- a/crates/runtime-desktop/src/managed.rs
++++ b/crates/runtime-desktop/src/managed.rs
+@@ -8,7 +8,11 @@ use std::{
+       Path,
+       PathBuf,
+    },
+-   sync::OnceLock,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++   },
+ };
+ 
+ use phoenix_runtime::{
+@@ -84,15 +88,35 @@ pub fn channel() -> Option<&'static (String, u64)> {
+       .as_ref()
+ }
+ 
+-pub fn status() -> Option<&'static plumecord_discovery::compat::Status> {
+-   static STATUS: OnceLock<Option<plumecord_discovery::compat::Status>> = OnceLock::new();
++#[derive(Clone)]
++pub struct Updates {
++   pub status:  Option<plumecord_discovery::compat::Status>,
++   pub release: Option<String>,
++}
+ 
+-   STATUS
+-      .get_or_init(|| {
+-         let status = std::fs::read(install_dir()?.join("status.json")).ok()?;
++static UPDATES: Mutex<Option<Updates>> = Mutex::new(None);
++
++fn read_updates() -> Updates {
++   Updates {
++      status:  install_dir().and_then(|dir| {
++         let status = std::fs::read(dir.join("status.json")).ok()?;
+          serde_json::from_slice(&status).ok()
+-      })
+-      .as_ref()
++      }),
++      release: release(),
++   }
++}
++
++pub fn updates() -> Updates {
++   UPDATES
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .get_or_insert_with(read_updates)
++      .clone()
++}
++
++pub fn refresh_updates() {
++   let fresh = read_updates();
++   *UPDATES.lock().unwrap_or_else(PoisonError::into_inner) = Some(fresh);
+ }
+ 
+ pub fn module_index() -> Option<&'static plumecord_manifest::Index> {

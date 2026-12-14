@@ -49,6 +49,8 @@ pub struct Module {
     pub authors: Vec<String>,
     #[serde(default)]
     pub grants: BTreeSet<Grant>,
+    #[serde(default)]
+    pub intercept_only: bool,
     #[serde(default, rename = "toggle")]
     pub toggles: Vec<Toggle>,
 }
@@ -119,6 +121,8 @@ pub struct Toggle {
     pub id: ToggleId,
     pub title: String,
     pub description: String,
+    #[serde(default)]
+    pub shows: String,
     pub risk: BTreeSet<Risk>,
     pub default: bool,
     #[serde(default)]
@@ -128,6 +132,13 @@ pub struct Toggle {
     pub upstream: Option<Upstream>,
     #[serde(default)]
     pub backend: Backend,
+}
+
+impl Toggle {
+    #[must_use]
+    pub fn explained(&self) -> String {
+        format!("{} {}", self.description, self.shows)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

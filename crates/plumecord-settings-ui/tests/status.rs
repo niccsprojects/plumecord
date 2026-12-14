@@ -100,3 +100,27 @@ fn update_line_for_each_outcome() {
         assert!(line.starts_with("Discord 2.0.101321, "), "{line}");
     }
 }
+
+#[test]
+fn pending_restart_wins_the_update_line() {
+    let mut pending = status("updated", "inject");
+    assert_eq!(
+        update_line(&pending, "0.1.0-alpha.19"),
+        "Updated to 0.1.0-alpha.19"
+    );
+    pending.restart_pending = true;
+    for outcome in [
+        "current",
+        "updated",
+        "failed",
+        "off",
+        "unpinned",
+        "unchecked",
+    ] {
+        pending.update = status(outcome, "inject").update;
+        assert_eq!(
+            update_line(&pending, "0.1.0-alpha.19"),
+            "Restart Discord to finish the update to 0.1.0-alpha.19"
+        );
+    }
+}

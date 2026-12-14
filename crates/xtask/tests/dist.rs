@@ -5,6 +5,7 @@ use plumecord_manifest::{Backend, Index, Status, build_index, parse};
 use plumecord_update::{Channel, TrustStore};
 use semver::Version;
 use xtask::dist::{cross_check, dist, load_modules, plugin_allowlist};
+use xtask::module::{refuse_sends, sends};
 use xtask::{DistArgs, XtaskError};
 
 fn root() -> PathBuf {
@@ -43,7 +44,8 @@ fn paid_index(paid: bool) -> Index {
     let toml = format!(
         "id = \"streaming\"\nname = \"Streaming\"\nsummary = \"Streaming\"\ntier = \"P2\"\n\
          version = \"0.1.0\"\nauthors = []\n\n[[toggle]]\nid = \"StreamPlus\"\n\
-         title = \"Stream plus\"\ndescription = \"Better streams\"\n{flags}\n\
+         title = \"Stream plus\"\ndescription = \"Makes streams look better.\"\n\
+         shows = \"In every stream you watch.\"\n{flags}\n\
          status = \"shipped\"\nbackend = {{ sunbird-plugin = {{ name = \"stream-plus\" }} }}\n"
     );
     build_index(vec![parse(&toml).unwrap_or_else(|err| panic!("{err}"))]).unwrap()
@@ -93,4 +95,65 @@ fn dist_refuses_without_pinned_keys() {
     assert!(matches!(err, XtaskError::Unpinned), "{err}");
     assert!(err.to_string().contains("xtask keygen"));
     assert_eq!(std::fs::read(&marker).unwrap(), b"untouched");
+}
+
+const NONE: [&str; 0] = [];
+
+#[test]
+fn intercept_only_module_may_not_send() {
+    assert!(sends("discord_write::send(0, &message);").contains(&"discord_write::send"));
+    assert_eq!(sends("use sunbird::plugin::http::fetch;"), ["http::"]);
+    assert_eq!(sends("let id = gateway_send(op);"), ["gateway_send"]);
+    assert_eq!(sends("mark_read(channel).await;"), ["mark_read"]);
+    assert_eq!(sends("authorize(app).await;"), ["authorize"]);
+    assert_eq!(sends("send(text);"), ["send("]);
+    assert_eq!(sends("queue.send(text);"), ["send("]);
+    assert_eq!(sends("let hook = hook_send(0);"), NONE);
+    assert_eq!(sends("intercept_responses(0, &route);"), NONE);
+    assert_eq!(sends("fn resend() {}"), NONE);
+}
+
+#[test]
+fn messages_handler_definition_passes() {
+    assert_eq!(
+        sends("fn send(_tag: u32, text: String, _place: Place) -> Verdict {"),
+        NONE
+    );
+    assert_eq!(sends("fn\n    send(x: u8) {}"), NONE);
+    assert_eq!(sends("fn send(x: u8) { send(x) }"), ["send("]);
+}
+
+fn intercepting(grants: &str) -> Index {
+    let toml = format!(
+        "id = \"shield\"\nname = \"Shield\"\nsummary = \"Shield\"\ntier = \"P0\"\n\
+         version = \"0.1.0\"\nauthors = []\nintercept-only = true\ngrants = [{grants}]\n"
+    );
+    build_index(vec![parse(&toml).unwrap_or_else(|err| panic!("{err}"))]).unwrap()
+}
+
+#[test]
+fn check_refuses_an_intercept_only_module_that_sends() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = refuse_sends(&intercepting("\"discord_write\""), dir.path()).unwrap_err();
+    assert!(matches!(err, XtaskError::Modules(_)), "{err}");
+    let src = dir.path().join("shield/src/nested");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        dir.path().join("shield/src/lib.rs"),
+        "fn send(_tag: u32) {}\nfn f() { hook_send(0); }\n",
+    )
+    .unwrap();
+    refuse_sends(&intercepting("\"discord_write\""), dir.path())
+        .unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(src.join("out.rs"), "fn g() { mark_read(1); }\n").unwrap();
+    let err = refuse_sends(&intercepting("\"discord_write\""), dir.path()).unwrap_err();
+    assert!(
+        matches!(&err, XtaskError::ModuleSends { module, file, token }
+            if module == "shield" && file.ends_with("out.rs") && *token == "mark_read"),
+        "{err}"
+    );
+    for grant in ["\"gateway_send\"", "\"http\""] {
+        let err = refuse_sends(&intercepting(grant), dir.path()).unwrap_err();
+        assert!(matches!(err, XtaskError::Modules(_)), "{err}");
+    }
 }

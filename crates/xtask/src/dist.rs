@@ -6,7 +6,7 @@ use std::process::Command;
 use plumecord_manifest::{Backend, Index, Status, build_index, parse};
 use plumecord_update::{TrustStore, asset_name};
 
-use crate::module::{crates, refuse_unsafe};
+use crate::module::{crates, refuse_sends, refuse_unsafe};
 use crate::new_module::sunbird_plugin_grants;
 use crate::release::{build_manifest, key_changes, write_manifest};
 use crate::sunbird::{io_err, root, with_patched_at};
@@ -168,6 +168,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let index = load_modules(&modules)?;
     let mut plugins: Vec<PathBuf> = crates(&modules);
     refuse_unsafe(&plugins)?;
+    refuse_sends(&index, &modules)?;
     let out = std::path::absolute(args.out.clone().unwrap_or_else(|| root.join("dist")))
         .map_err(io_err("dist output directory"))?;
     let (files, release) = (out.join("files"), out.join("release"));
