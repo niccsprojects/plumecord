@@ -13,6 +13,11 @@ use logger_rules::{
     shown, shown_to, toggled,
 };
 
+use std::fs;
+
+use plumecord_manifest::{build_index, parse};
+use xtask::module::import_targets;
+
 const AT: u64 = 1_800_000_000_000;
 
 #[test]
@@ -474,4 +479,59 @@ fn odd_history_text_never_panics() {
     assert_eq!(show("*\u{e9}*"), "\u{e9}");
     let stars = "*a ".repeat(4000);
     assert_eq!(show(&stars), stars);
+}
+
+#[test]
+fn import_target_must_exist_in_the_backing_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plugins, modules) = (dir.path().join("plugins"), dir.path().join("modules"));
+    fs::create_dir_all(plugins.join("message-latency/src/ui")).unwrap();
+    fs::create_dir_all(modules.join("reading/src")).unwrap();
+    fs::write(
+        plugins.join("message-latency/src/ui/settings.rs"),
+        "setting(\n  key = \"threshold\",\n)\n",
+    )
+    .unwrap();
+    fs::write(
+        modules.join("reading/src/lib.rs"),
+        "const KEY: &str = \"mode\";\n",
+    )
+    .unwrap();
+    let manifest = |toggles: &str| {
+        parse(&format!(
+            "id = \"reading\"\nname = \"Reading\"\nsummary = \"Reading\"\ntier = \"P1\"\n\
+             version = \"1.0.0\"\nauthors = []\n{toggles}"
+        ))
+        .unwrap()
+    };
+    let toggle = |id: &str, extra: &str, rules: &str| {
+        format!(
+            "\n[[toggle]]\nid = \"{id}\"\ntitle = \"T\"\ndescription = \"A toggle used in tests.\"\n\
+             shows = \"Nowhere, it only exists in tests.\"\nrisk = [\"cosmetic\"]\ndefault = false\n\
+             status = \"shipped\"\n{extra}\n[toggle.import.{id}]\n{rules}\n"
+        )
+    };
+    let index = build_index(vec![manifest(&format!(
+        "{}{}",
+        toggle(
+            "MessageLatency",
+            "backend = { sunbird-plugin = { name = \"message-latency\" } }",
+            "latency = { to = \"threshold\" }\nshowBots = { to = \"showBots\" }\n\
+             mode = { to = \"mode\" }\nother = { skip = \"Phoenix shows this natively\" }",
+        ),
+        toggle(
+            "Reader",
+            "",
+            "mode = { to = \"mode\" }\nstyle = { to = \"style\" }"
+        ),
+    ))])
+    .unwrap();
+    assert_eq!(
+        import_targets(&index, &plugins, &modules),
+        [
+            "MessageLatency: mode",
+            "MessageLatency: showBots",
+            "Reader: style"
+        ]
+    );
 }

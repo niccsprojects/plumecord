@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::error::ManifestError;
-use crate::model::{Backend, Grant, Module, Risk, Status, Toggle};
+use crate::model::{Backend, Grant, Module, Risk, Rule, Status, Toggle};
 
 pub const EXCLUDED: &[&str] = &[
     "Experiments",
@@ -16,6 +16,33 @@ pub const EXCLUDED: &[&str] = &[
     "always-super",
     "canary",
 ];
+
+pub const SECRET_KEY_PARTS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "apikey",
+    "authkey",
+    "credential",
+    "cookie",
+    "webhook",
+    "authorization",
+    "privatekey",
+    "sessionid",
+    "oauth",
+];
+
+#[must_use]
+pub fn is_secret_key(key: &str) -> bool {
+    let folded: String = key
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    SECRET_KEY_PARTS.iter().any(|part| folded.contains(part))
+}
 
 #[cfg(feature = "toml")]
 pub fn parse(toml: &str) -> Result<Module, ManifestError> {
@@ -79,6 +106,7 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
         ]
         .into_iter()
         .flatten()
+        .chain(toggle.vencord.iter().map(String::as_str))
     });
     if let Some(name) = std::iter::once(module.id.as_str())
         .chain(names)
@@ -94,6 +122,7 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
         return Err(ManifestError::MissingShows(toggle.id.0.clone()));
     }
     module.toggles.iter().try_for_each(check_risk)?;
+    module.toggles.iter().try_for_each(check_import)?;
     if module.grants.contains(&Grant::Native) {
         return Err(ManifestError::NativeGrant(module.id.0.clone()));
     }
@@ -192,6 +221,54 @@ fn check_risk(toggle: &Toggle) -> Result<(), ManifestError> {
     }
     if account_risk && toggle.default {
         return Err(ManifestError::AccountRiskOn(id()));
+    }
+    Ok(())
+}
+
+const SKIP_REASON_MIN: usize = 10;
+
+fn rule_problem(rule: &Rule) -> Option<&'static str> {
+    if rule.to.is_some() == rule.skip.is_some() {
+        return Some("needs exactly one of to and skip");
+    }
+    if rule
+        .skip
+        .as_ref()
+        .is_some_and(|why| why.trim().chars().count() < SKIP_REASON_MIN)
+    {
+        return Some("skip needs a reason");
+    }
+    let converters = usize::from(rule.invert)
+        + usize::from(!rule.values.is_empty())
+        + usize::from(rule.split.is_some());
+    (converters > 1 || converters == 1 && rule.to.is_none()).then_some("one converter per rule")
+}
+
+fn check_import(toggle: &Toggle) -> Result<(), ManifestError> {
+    let names = toggle.vencord_names();
+    let failure = |key: &str, problem| ManifestError::ImportRule {
+        toggle: toggle.id.0.clone(),
+        key: key.to_owned(),
+        problem,
+    };
+    for (plugin, rules) in &toggle.import {
+        if !names.contains(&plugin.as_str()) {
+            return Err(failure(
+                plugin,
+                "import names a plugin the toggle does not take over",
+            ));
+        }
+        for (key, rule) in rules {
+            if is_secret_key(key) {
+                return Err(ManifestError::SecretImport {
+                    toggle: toggle.id.0.clone(),
+                    key: key.clone(),
+                });
+            }
+            if let Some(problem) = rule_problem(rule) {
+                return Err(failure(key, problem));
+            }
+        }
     }
     Ok(())
 }

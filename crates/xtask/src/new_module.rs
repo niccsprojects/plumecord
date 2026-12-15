@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,6 +78,8 @@ fn example() -> Toggle {
         status: Status::Shipped,
         upstream: None,
         backend: Backend::Module,
+        vencord: Vec::new(),
+        import: BTreeMap::new(),
     }
 }
 
@@ -209,6 +211,8 @@ fn planned(entry: &Value, grants: &BTreeSet<Grant>) -> Option<Toggle> {
             authors: Vec::new(),
         }),
         backend: Backend::Module,
+        vencord: Vec::new(),
+        import: BTreeMap::new(),
     })
 }
 
@@ -239,6 +243,8 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
             name: plugin.to_owned(),
             grants,
         },
+        vencord: Vec::new(),
+        import: BTreeMap::new(),
     }))
 }
 

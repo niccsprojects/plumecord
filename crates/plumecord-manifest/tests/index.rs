@@ -119,3 +119,56 @@ fn finds_the_toggle_for_a_plugin() {
     assert!(index.toggle_for_plugin("clear-urls").is_none());
     assert!(index.toggle_for_plugin("NoRPC").is_none());
 }
+
+fn aliased(id: &str, toggle: &str, vencord: &str) -> Module {
+    parse(&format!(
+        "id = \"{id}\"\nname = \"{id}\"\nsummary = \"About {id}\"\ntier = \"P1\"\n\
+         version = \"1.0.0\"\nauthors = []\n\n[[toggle]]\nid = \"{toggle}\"\ntitle = \"T\"\n\
+         description = \"A toggle used in tests.\"\nshows = \"Nowhere, it only exists in tests.\"\n\
+         risk = [\"cosmetic\"]\ndefault = false\nstatus = \"shipped\"\nvencord = [{vencord}]\n"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn vencord_name_claimed_twice_is_refused() {
+    assert_eq!(
+        build_index(vec![
+            aliased("a", "Translate", "\"Translate\", \"Translate+\""),
+            aliased("b", "TranslatePlus", "\"Translate+\""),
+        ]),
+        Err(ManifestError::VencordNameClaimedTwice("Translate+".into()))
+    );
+    assert_eq!(
+        build_index(vec![
+            module("a", &[("ClearUrls", None)]),
+            aliased("b", "Links", "\"ClearUrls\""),
+        ]),
+        Err(ManifestError::VencordNameClaimedTwice("ClearUrls".into()))
+    );
+}
+
+#[test]
+fn toggle_for_vencord_finds_aliases() {
+    let index = build_index(vec![
+        aliased(
+            "message-logger",
+            "MessageLogger",
+            "\"MessageLogger\", \"MessageLoggerEnhanced\"",
+        ),
+        module("declutter", &[("NoF1", None)]),
+    ])
+    .unwrap();
+    for name in ["MessageLogger", "MessageLoggerEnhanced"] {
+        let (module, toggle) = index.toggle_for_vencord(name).unwrap();
+        assert_eq!(module.id.as_str(), "message-logger");
+        assert_eq!(toggle.id.as_str(), "MessageLogger");
+    }
+    assert_eq!(
+        index.toggle_for_vencord("NoF1").unwrap().1.id.as_str(),
+        "NoF1"
+    );
+    assert!(index.toggle_for_vencord("messagelogger").is_none());
+    assert!(index.toggle_for_vencord("Translate").is_none());
+    assert_eq!(Index::from_json(&index.to_json()), Ok(index));
+}

@@ -38,6 +38,16 @@ pub enum ManifestError {
     DuplicateModule(String),
     #[error("Sunbird plugin `{0}` backs more than one toggle")]
     PluginClaimedTwice(String),
+    #[error("toggle `{toggle}` import rule `{key}`: {problem}")]
+    ImportRule {
+        toggle: String,
+        key: String,
+        problem: &'static str,
+    },
+    #[error("toggle `{toggle}` must not import `{key}`, it looks like a secret")]
+    SecretImport { toggle: String, key: String },
+    #[error("Vencord name `{0}` is claimed by more than one toggle")]
+    VencordNameClaimedTwice(String),
     #[error("unsupported index schema {0}")]
     SchemaUnsupported(u32),
 }

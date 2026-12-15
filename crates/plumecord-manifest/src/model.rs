@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use semver::Version;
@@ -132,9 +132,37 @@ pub struct Toggle {
     pub upstream: Option<Upstream>,
     #[serde(default)]
     pub backend: Backend,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vencord: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub import: BTreeMap<String, BTreeMap<String, Rule>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Rule {
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub skip: Option<String>,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub values: BTreeMap<String, String>,
+    #[serde(default)]
+    pub split: Option<String>,
 }
 
 impl Toggle {
+    #[must_use]
+    pub fn vencord_names(&self) -> Vec<&str> {
+        if self.vencord.is_empty() {
+            vec![self.id.as_str()]
+        } else {
+            self.vencord.iter().map(String::as_str).collect()
+        }
+    }
+
     #[must_use]
     pub fn explained(&self) -> String {
         format!("{} {}", self.description, self.shows)

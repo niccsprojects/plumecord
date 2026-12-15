@@ -4,6 +4,7 @@ pub mod audit;
 pub mod bench;
 pub mod commits;
 pub mod dist;
+pub mod import;
 pub mod module;
 pub mod new_module;
 pub mod patched;
@@ -47,6 +48,17 @@ pub enum Command {
     Module(ModuleCmd),
     #[command(about = "Measure Plumecord against stock Discord on Windows")]
     Bench(BenchArgs),
+    #[command(about = "Print what a Vencord import would change, without changing anything")]
+    ImportReport(ImportReportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ImportReportArgs {
+    #[arg(
+        long,
+        help = "Read this settings.json as a Vencord setup instead of searching for installs"
+    )]
+    pub from: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -274,6 +286,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Module(ModuleCmd::Test { names }) => module::test(names),
         Command::Module(ModuleCmd::Reach { dir }) => module::reach(dir.as_deref()),
         Command::Bench(args) => bench::run(args),
+        Command::ImportReport(args) => import::report(args.from.as_deref()),
     }
 }
 

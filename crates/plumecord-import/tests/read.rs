@@ -1,0 +1,412 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use plumecord_import::{
+    Install, Kind, MAX_BYTES, ReadError, Roots, Setup, Theme, Withheld, find, looks_secret, parse,
+    read,
+};
+use serde_json::json;
+
+const FIXTURE: &[u8] = include_bytes!("fixtures/secrets.json");
+const TOKEN: &str = "SYNTHETICxTOKENxPARTxONE.Gabcde.SYNTHETICxTOKENxPARTxTWO";
+
+fn themes() -> PathBuf {
+    PathBuf::from("themes")
+}
+
+fn setup() -> Setup {
+    parse(Kind::Vencord, &themes(), FIXTURE).unwrap()
+}
+
+fn debug(setup: &Setup) -> String {
+    format!("{setup:?}")
+}
+
+fn withheld(plugin: Option<&str>, key: &str) -> Withheld {
+    Withheld {
+        plugin: plugin.map(str::to_owned),
+        key: key.to_owned(),
+    }
+}
+
+fn install_in(root: &Path, bytes: &[u8]) -> Install {
+    let base = root.join(Kind::Vencord.folder());
+    fs::create_dir_all(base.join("settings")).unwrap();
+    fs::create_dir_all(base.join("themes")).unwrap();
+    let settings = base.join("settings").join("settings.json");
+    fs::write(&settings, bytes).unwrap();
+    Install {
+        kind: Kind::Vencord,
+        settings,
+        themes: base.join("themes"),
+    }
+}
+
+#[test]
+fn cloud_section_is_never_read() {
+    let setup = setup();
+    let text = debug(&setup);
+    assert!(!text.contains("cloud"), "{text}");
+    assert!(!setup.other_core.iter().any(|name| name == "cloud"));
+}
+
+#[test]
+fn secret_keys_are_withheld_by_name_only() {
+    let setup = setup();
+    assert!(
+        setup
+            .withheld
+            .contains(&withheld(Some("Translate"), "deeplApiKey"))
+    );
+    assert!(
+        !setup.plugins["Translate"]
+            .settings
+            .contains_key("deeplApiKey")
+    );
+    assert_eq!(setup.plugins["Translate"].settings["receivedOutput"], "en");
+    assert!(
+        setup
+            .withheld
+            .contains(&withheld(Some("SomePlugin"), "profile"))
+    );
+    let text = debug(&setup);
+    assert!(!text.contains("key-marker-2"), "{text}");
+    assert!(!text.contains("key-marker-3"), "{text}");
+}
+
+#[test]
+fn token_shaped_values_are_withheld() {
+    let setup = setup();
+    for key in ["note", "nested", "list"] {
+        assert!(
+            setup.withheld.contains(&withheld(Some("SomePlugin"), key)),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        setup.plugins["SomePlugin"].settings,
+        BTreeMap::from([("greeting".to_owned(), json!("hello"))])
+    );
+    let text = debug(&setup);
+    assert!(!text.contains("SYNTHETIC"), "{text}");
+    let serialized = serde_json::to_string(&setup.plugins).unwrap();
+    assert!(!serialized.contains("SYNTHETIC"));
+}
+
+#[test]
+fn token_shaped_keys_are_hidden() {
+    let bytes = format!(
+        r#"{{"{TOKEN}":1,"plugins":{{"{TOKEN}":{{"enabled":true}},"A":{{"{TOKEN}":true}}}}}}"#
+    );
+    let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
+    let text = debug(&setup);
+    assert!(!text.contains("SYNTHETIC"), "{text}");
+    assert_eq!(setup.plugins.len(), 1);
+    assert_eq!(setup.other_core, Vec::<String>::new());
+    assert!(setup.withheld.contains(&withheld(Some("A"), "(hidden)")));
+}
+
+#[test]
+fn secret_patterns_are_recognised() {
+    assert!(looks_secret(&json!(TOKEN)));
+    assert!(looks_secret(&json!(format!("my token is {TOKEN} ok"))));
+    assert!(looks_secret(&json!(format!("mfa.{}", "a".repeat(40)))));
+    assert!(looks_secret(&json!(
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
+    )));
+    assert!(looks_secret(&json!([1, [{"x": TOKEN}]])));
+    assert!(looks_secret(&json!({"apiKey": "plain"})));
+    assert!(looks_secret(&json!({ TOKEN: 1 })));
+    assert!(!looks_secret(&json!("mfa.short")));
+    assert!(!looks_secret(&json!("eyJ.only-one")));
+    assert!(!looks_secret(&json!("short.parts.here")));
+    assert!(!looks_secret(&json!("https://example.com/some.file.css")));
+    assert!(!looks_secret(
+        &json!({"showAuthor": true, "list": ["a", 1]})
+    ));
+}
+
+#[test]
+fn token_next_to_a_dot_is_withheld() {
+    let mfa = format!("mfa.{}", "a".repeat(40));
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln";
+    for text in [
+        format!("my token is {TOKEN}."),
+        format!("...{TOKEN}"),
+        format!("x.{TOKEN}"),
+        format!("x.{mfa}"),
+        format!("x.{jwt}"),
+        format!("see:{TOKEN}..."),
+        format!("jwt-{jwt}"),
+    ] {
+        assert!(looks_secret(&json!(text)), "{text}");
+        let bytes = json!({"plugins": {"A": {"note": text}}}).to_string();
+        let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
+        assert_eq!(setup.withheld, [withheld(Some("A"), "note")], "{text}");
+    }
+}
+
+#[test]
+fn common_credentials_are_withheld() {
+    for value in [
+        json!("https://discord.com/api/webhooks/123456789012345678/abcDEF-ghi_jkl"),
+        json!("https://canary.discordapp.com/api/v10/webhooks/1234/abc"),
+        json!("Bearer abcdefghij0123456789"),
+        json!("authorization: bearer abcdefghij0123456789"),
+        json!(format!("ghp_{}", "a".repeat(36))),
+        json!(format!("github_pat_{}", "a".repeat(30))),
+        json!(format!("sk-proj-{}", "a".repeat(30))),
+        json!(format!("xoxb-{}", "1".repeat(30))),
+        json!(format!("AIza{}", "a".repeat(35))),
+        json!("AKIAABCDEFGHIJKLMNOP"),
+        json!(format!("glpat-{}", "a".repeat(20))),
+    ] {
+        assert!(looks_secret(&value), "{value}");
+        let bytes = json!({"plugins": {"A": {"url": value}}}).to_string();
+        let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
+        assert_eq!(setup.withheld, [withheld(Some("A"), "url")], "{value}");
+    }
+    for key in [
+        "key",
+        "auth",
+        "accessKey",
+        "refresh",
+        "bearer",
+        "signingKey",
+    ] {
+        let bytes = json!({"plugins": {"A": {key: "opaque"}}}).to_string();
+        let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
+        assert_eq!(setup.withheld, [withheld(Some("A"), key)], "{key}");
+        assert!(looks_secret(&json!({ key: "opaque" })), "{key}");
+    }
+    for harmless in [
+        json!("Bot messages are hidden"),
+        json!("sk-SK"),
+        json!("https://discord.com/developers/docs/resources/webhook"),
+        json!({"keybind": "ctrl+k", "author": "x", "hotkey": "F1"}),
+    ] {
+        assert!(!looks_secret(&harmless), "{harmless}");
+    }
+}
+
+#[test]
+fn theme_link_with_a_token_is_withheld() {
+    let setup = setup();
+    assert!(setup.withheld.contains(&withheld(None, "themeLinks")));
+    assert!(
+        setup
+            .themes
+            .contains(&Theme::Link("https://x.example/good.css".to_owned()))
+    );
+    assert!(!debug(&setup).contains("token=abc"));
+    for link in [
+        "http://x.example/a.css",
+        "https://user:pw@x.example/a.css",
+        "https://x.example/a.css#access_token=abc",
+        "https://x.example/a.css?a=1&Api-Key=abc",
+        &format!("https://x.example/a.css?t={TOKEN}"),
+        &format!("https://x.example/{TOKEN}/a.css"),
+    ] {
+        let bytes = json!({"plugins": {}, "themeLinks": [link]}).to_string();
+        let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
+        assert_eq!(setup.themes, Vec::<Theme>::new(), "{link}");
+        assert_eq!(setup.withheld, [withheld(None, "themeLinks")], "{link}");
+    }
+}
+
+#[test]
+fn theme_names_cannot_leave_the_themes_folder() {
+    let setup = setup();
+    let files: Vec<_> = setup
+        .themes
+        .iter()
+        .filter_map(|theme| match theme {
+            Theme::File { name, path } => Some((name.as_str(), path.clone())),
+            Theme::Link(_) => None,
+        })
+        .collect();
+    assert_eq!(files, [("good.theme.css", themes().join("good.theme.css"))]);
+    let bytes = json!({"plugins": {}, "enabledThemes": ["..", ".", "", ".css", "C:x.css", "a\\b.css", "../x.css", "a/b.css", "CON", "nul.css", "com1.theme.css", "a.css. ", "x.css ", "theme.txt"]})
+        .to_string();
+    let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
+    assert_eq!(setup.themes, Vec::<Theme>::new());
+}
+
+#[test]
+fn core_settings_are_listed_by_name() {
+    let setup = setup();
+    assert_eq!(setup.auto_update, Some(true));
+    assert!(setup.quick_css);
+    assert_eq!(
+        setup.other_core,
+        ["autoUpdateNotification", "frameless", "notifications"]
+    );
+    assert!(!debug(&setup).contains("bottom-right"));
+}
+
+#[test]
+fn bom_is_accepted() {
+    let mut bytes = b"\xEF\xBB\xBF".to_vec();
+    bytes.extend_from_slice(FIXTURE);
+    assert_eq!(parse(Kind::Vencord, &themes(), &bytes).unwrap(), setup());
+}
+
+#[test]
+fn missing_enabled_means_off() {
+    let setup = setup();
+    assert!(!setup.plugins["SomePlugin"].on);
+    assert!(!setup.plugins["NoTypeTrust"].on);
+    assert!(setup.plugins["Translate"].on);
+    assert!(!setup.plugins["Translate"].settings.contains_key("enabled"));
+    assert_eq!(setup.enabled(), 2);
+}
+
+#[test]
+fn truncated_file_is_not_an_empty_setup() {
+    let half = &FIXTURE[..FIXTURE.len() / 2];
+    assert_eq!(
+        parse(Kind::Vencord, &themes(), half),
+        Err(ReadError::NotJson)
+    );
+    let root = tempfile::tempdir().unwrap();
+    let install = install_in(root.path(), half);
+    assert_eq!(read(&install), Err(ReadError::NotJson));
+}
+
+#[test]
+fn settings_without_plugins_are_refused() {
+    for bytes in [&b"[]"[..], b"\"x\"", b"{}", b"{\"plugins\": []}", b"null"] {
+        let error = parse(Kind::Vencord, &themes(), bytes).unwrap_err();
+        assert_eq!(error, ReadError::NoPlugins);
+        assert_eq!(error.to_string(), "The settings file has no plugins");
+    }
+}
+
+#[test]
+fn huge_file_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let install = install_in(root.path(), b"");
+    fs::File::options()
+        .write(true)
+        .open(&install.settings)
+        .unwrap()
+        .set_len(MAX_BYTES + 1)
+        .unwrap();
+    let error = read(&install).unwrap_err();
+    assert_eq!(error, ReadError::TooLarge);
+    assert_eq!(error.to_string(), "The settings file is larger than 4 MB");
+}
+
+#[test]
+fn missing_file_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let install = Install {
+        kind: Kind::Vencord,
+        settings: root.path().join("settings.json"),
+        themes: root.path().join("themes"),
+    };
+    let error = read(&install).unwrap_err();
+    assert_eq!(error, ReadError::Missing);
+    assert_eq!(error.to_string(), "The settings file is gone");
+}
+
+#[test]
+fn folder_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let install = Install {
+        kind: Kind::Vencord,
+        settings: root.path().to_owned(),
+        themes: root.path().join("themes"),
+    };
+    let error = read(&install).unwrap_err();
+    assert_eq!(error, ReadError::NotAFile);
+    assert_eq!(error.to_string(), "The settings file is not a plain file");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_link_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real.json");
+    fs::write(&real, FIXTURE).unwrap();
+    let dir = root.path().join("Vencord").join("settings");
+    fs::create_dir_all(&dir).unwrap();
+    if std::os::windows::fs::symlink_file(&real, dir.join("settings.json")).is_err() {
+        return;
+    }
+    assert_eq!(
+        find(&Roots(vec![root.path().to_owned()])),
+        Vec::<Install>::new()
+    );
+    let install = Install {
+        kind: Kind::Vencord,
+        settings: dir.join("settings.json"),
+        themes: root.path().join("Vencord").join("themes"),
+    };
+    assert_eq!(read(&install), Err(ReadError::NotAFile));
+}
+
+#[cfg(unix)]
+#[test]
+fn link_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real.json");
+    fs::write(&real, FIXTURE).unwrap();
+    let dir = root.path().join("Vencord").join("settings");
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("settings.json")).unwrap();
+    assert_eq!(
+        find(&Roots(vec![root.path().to_owned()])),
+        Vec::<Install>::new()
+    );
+    let install = Install {
+        kind: Kind::Vencord,
+        settings: dir.join("settings.json"),
+        themes: root.path().join("Vencord").join("themes"),
+    };
+    assert_eq!(read(&install), Err(ReadError::NotAFile));
+}
+
+type Listing = Vec<(PathBuf, Option<Vec<u8>>, SystemTime)>;
+
+fn listing(dir: &Path, out: &mut Listing) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let modified = meta.modified().unwrap();
+        if meta.is_dir() {
+            out.push((path.clone(), None, modified));
+            listing(&path, out);
+        } else {
+            out.push((path.clone(), Some(fs::read(&path).unwrap()), modified));
+        }
+    }
+}
+
+#[test]
+fn reading_leaves_the_vencord_folder_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let install = install_in(root.path(), FIXTURE);
+    fs::write(install.themes.join("good.theme.css"), b"body{}").unwrap();
+    fs::write(root.path().join("Vencord").join("quickCss.css"), b"a{}").unwrap();
+    let mut before = Vec::new();
+    listing(root.path(), &mut before);
+
+    let found = find(&Roots(vec![root.path().to_owned()]));
+    assert_eq!(found, std::slice::from_ref(&install));
+    let setup = read(&found[0]).unwrap();
+    assert_eq!(
+        setup,
+        parse(Kind::Vencord, &install.themes, FIXTURE).unwrap()
+    );
+
+    let mut after = Vec::new();
+    listing(root.path(), &mut after);
+    assert_eq!(before, after);
+}

@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use plumecord_manifest::{Grant, Index};
+use plumecord_manifest::{Backend, Grant, Index, Status};
 
 use crate::XtaskError;
 use crate::dist::{cross_check, load_modules, run};
@@ -189,6 +190,43 @@ pub(crate) fn refuse_unsafe(dirs: &[PathBuf]) -> Result<(), XtaskError> {
     }
 }
 
+#[must_use]
+pub fn import_targets(index: &Index, plugins: &Path, modules: &Path) -> Vec<String> {
+    let mut missing = Vec::new();
+    for module in &index.modules {
+        for toggle in module
+            .toggles
+            .iter()
+            .filter(|toggle| toggle.status == Status::Shipped && !toggle.import.is_empty())
+        {
+            let (src, plugin) = match &toggle.backend {
+                Backend::SunbirdPlugin { name, .. } => (plugins.join(name).join("src"), true),
+                Backend::Module => (modules.join(module.id.as_str()).join("src"), false),
+            };
+            let sources: Vec<String> = rust_files(&src)
+                .iter()
+                .filter_map(|path| fs::read_to_string(path).ok())
+                .collect();
+            for to in toggle
+                .import
+                .values()
+                .flat_map(BTreeMap::values)
+                .filter_map(|rule| rule.to.as_deref())
+            {
+                let needle = if plugin {
+                    format!("key = \"{to}\"")
+                } else {
+                    format!("\"{to}\"")
+                };
+                if !sources.iter().any(|source| source.contains(&needle)) {
+                    missing.push(format!("{}: {to}", toggle.id));
+                }
+            }
+        }
+    }
+    missing
+}
+
 pub fn check() -> Result<(), XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let modules = root.join("modules");
@@ -196,7 +234,16 @@ pub fn check() -> Result<(), XtaskError> {
     let index = load_modules(&modules)?;
     refuse_sends(&index, &modules)?;
     with_patched("module-check", |tree| {
-        cross_check(&index, &tree.join("plugins"))
+        cross_check(&index, &tree.join("plugins"))?;
+        let missing = import_targets(&index, &tree.join("plugins"), &modules);
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(XtaskError::Build(format!(
+                "import rules name settings the backing code lacks: {}",
+                missing.join(", ")
+            )))
+        }
     })?;
     let toggles: usize = index
         .modules

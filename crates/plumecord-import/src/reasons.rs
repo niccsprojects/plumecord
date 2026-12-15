@@ -1,0 +1,57 @@
+const AUTOMATION: &str = "Not in Plumecord, it acts on Discord for you without a click";
+const ELECTRON: &str = "Only works in the old Electron app";
+
+const REASONS: &[(&str, &str)] = &[
+    (
+        "FakeNitro",
+        "Not in Plumecord, it fakes paid Nitro features",
+    ),
+    (
+        "SpotifyCrack",
+        "Not in Plumecord, it gets around Spotify's paywall",
+    ),
+    (
+        "Experiments",
+        "Not in Plumecord, it unlocks Discord's internal staff tools",
+    ),
+    ("ScheduledMessages", AUTOMATION),
+    ("WaitForSlot", AUTOMATION),
+    ("TriviaAI", AUTOMATION),
+    ("FollowVoiceUser", AUTOMATION),
+    ("questify", AUTOMATION),
+    ("emoji-spam", AUTOMATION),
+    ("always-super", AUTOMATION),
+    ("ConsoleJanitor", ELECTRON),
+    ("CrashHandler", ELECTRON),
+    ("ConcatenatedModules", "A tool for the old Electron app"),
+    ("Summaries", "Discord removed this feature"),
+    (
+        "canary",
+        "Not in Plumecord, it changes which Discord build you get",
+    ),
+];
+
+const INTERNAL: &[&str] = &[
+    "Settings",
+    "SupportHelper",
+    "ConcatenatedComponentExtractor",
+];
+
+fn folded(name: &str) -> impl Iterator<Item = u8> + '_ {
+    name.bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| byte.to_ascii_lowercase())
+}
+
+#[must_use]
+pub fn reason(name: &str) -> Option<&'static str> {
+    REASONS
+        .iter()
+        .find(|(known, _)| folded(known).eq(folded(name)))
+        .map(|(_, reason)| *reason)
+}
+
+#[must_use]
+pub fn is_internal(name: &str) -> bool {
+    name.ends_with("API") || INTERNAL.contains(&name)
+}

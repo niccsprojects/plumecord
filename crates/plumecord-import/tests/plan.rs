@@ -1,0 +1,392 @@
+use std::collections::BTreeMap;
+
+use plumecord_import::{
+    Chosen, Kind, Plan, Plugin, SettingKind, Setup, Specs, Target, Withheld, plan, render,
+};
+use plumecord_manifest::Index;
+use plumecord_settings_ui::model::PluginView;
+use serde_json::{Value, json};
+
+fn shipped(id: &str, title: &str, extra: &Value) -> Value {
+    let mut toggle = json!({
+        "id": id,
+        "title": title,
+        "description": "Something long enough to explain",
+        "shows": "Something visible somewhere in Discord",
+        "risk": ["cosmetic"],
+        "default": false,
+        "status": "shipped"
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        toggle[key] = value.clone();
+    }
+    toggle
+}
+
+fn index() -> Index {
+    let index = json!({
+        "schema": 1,
+        "modules": [
+            {
+                "id": "chat",
+                "name": "Chat",
+                "summary": "Chat helpers",
+                "tier": "P1",
+                "version": "0.1.0",
+                "authors": [],
+                "toggle": [
+                    shipped("ClearUrls", "Clean links", &json!({
+                        "vencord": ["ClearURLs"],
+                        "backend": { "sunbird-plugin": { "name": "clear-urls" } },
+                        "import": { "ClearURLs": {
+                            "keep": { "to": "keep" },
+                            "mode": { "to": "mode", "values": { "0": "strict" } },
+                            "extra": { "skip": "Phoenix has no such list" }
+                        } }
+                    })),
+                    shipped("ReadAll", "Mark all read", &json!({})),
+                    shipped("NoAds", "Hide ads", &json!({})),
+                    shipped("BetterYouTubeEmbeds", "Better YouTube embeds", &json!({
+                        "vencord": ["BetterYouTubeEmbeds", "FixYoutubeEmbeds", "YoutubeAdblock"],
+                        "import": { "YoutubeAdblock": { "level": { "to": "level" } } }
+                    })),
+                    shipped("PaidThemes", "Paid themes", &json!({
+                        "risk": ["account-risk"],
+                        "paid-unlock": true
+                    })),
+                    shipped("OwnCopy", "Own copy", &json!({
+                        "backend": { "sunbird-plugin": { "name": "own-copy" } }
+                    })),
+                    shipped("Gone", "Gone plugin", &json!({
+                        "backend": { "sunbird-plugin": { "name": "gone" } }
+                    })),
+                    {
+                        "id": "Translate",
+                        "title": "Translate",
+                        "description": "",
+                        "risk": ["cosmetic"],
+                        "default": false,
+                        "status": "planned"
+                    }
+                ]
+            },
+            {
+                "id": "message-logger",
+                "name": "Message Logger",
+                "summary": "Keeps messages",
+                "tier": "P1",
+                "version": "0.1.0",
+                "authors": [],
+                "toggle": [
+                    shipped("MessageLogger", "Keep deleted messages", &json!({})),
+                    shipped("MessageLoggerEnhanced", "Message log window", &json!({}))
+                ]
+            }
+        ]
+    });
+    Index::from_json(&serde_json::to_vec(&index).unwrap()).unwrap()
+}
+
+fn view(name: &str, on: bool, bundled: bool, switches: &[(&str, bool)]) -> PluginView {
+    PluginView {
+        name: name.to_owned(),
+        on,
+        bundled,
+        switches: switches
+            .iter()
+            .map(|(key, on)| ((*key).to_owned(), *on))
+            .collect(),
+        ..PluginView::default()
+    }
+}
+
+fn installed() -> Vec<PluginView> {
+    vec![
+        view("clear-urls", false, true, &[]),
+        view("chat", true, true, &[("ReadAll", true), ("NoAds", true)]),
+        view("own-copy", true, false, &[]),
+        view("message-logger", false, true, &[]),
+    ]
+}
+
+fn setup(plugins: &[(&str, bool, Value)]) -> Setup {
+    Setup {
+        kind: Kind::Vencord,
+        plugins: plugins
+            .iter()
+            .map(|(name, on, settings)| {
+                let settings = settings
+                    .as_object()
+                    .map_or_else(BTreeMap::new, |map| map.clone().into_iter().collect());
+                ((*name).to_owned(), Plugin { on: *on, settings })
+            })
+            .collect(),
+        auto_update: None,
+        other_core: Vec::new(),
+        themes: Vec::new(),
+        quick_css: false,
+        withheld: Vec::new(),
+    }
+}
+
+fn run_with(setup: &Setup, specs: Option<&Specs>) -> Plan {
+    let index = index();
+    let plugins = installed();
+    plan(
+        setup,
+        &Target {
+            index: &index,
+            plugins: &plugins,
+            specs,
+        },
+    )
+}
+
+fn run(setup: &Setup) -> Plan {
+    run_with(setup, None)
+}
+
+fn lines<'a>(plan: &'a Plan, title: &str) -> Vec<&'a str> {
+    plan.report
+        .iter()
+        .filter(|section| section.title == title)
+        .flat_map(|section| section.lines.iter().map(String::as_str))
+        .collect()
+}
+
+fn change(plan: &Plan, toggle: &str) -> Option<bool> {
+    plan.changes
+        .iter()
+        .find(|change| change.toggle.as_str() == toggle)
+        .map(|change| change.on)
+}
+
+#[test]
+fn vencord_off_turns_it_off() {
+    let plan = run(&setup(&[
+        ("ReadAll", false, json!({})),
+        ("ClearURLs", false, json!({})),
+    ]));
+    assert_eq!(change(&plan, "ReadAll"), Some(false));
+    assert_eq!(change(&plan, "ClearUrls"), Some(false));
+    assert_eq!(lines(&plan, "Turned off"), ["Mark all read (Chat)"]);
+}
+
+#[test]
+fn plumecord_only_toggles_stay_as_they_are() {
+    let plan = run(&setup(&[("ReadAll", true, json!({}))]));
+    assert_eq!(change(&plan, "NoAds"), None);
+    assert_eq!(plan.confirm, []);
+    assert_eq!(plan.changes.len(), 1);
+    assert!(!render(&plan.report).contains("Hide ads"));
+}
+
+#[test]
+fn merged_names_turn_on_if_any_is_on() {
+    let plan = run(&setup(&[
+        ("BetterYouTubeEmbeds", false, json!({ "size": 2 })),
+        ("YoutubeAdblock", true, json!({ "level": 3 })),
+    ]));
+    assert_eq!(change(&plan, "BetterYouTubeEmbeds"), Some(true));
+    assert_eq!(
+        lines(&plan, "Turned on"),
+        ["YoutubeAdblock becomes Better YouTube embeds (Chat)"]
+    );
+    assert_eq!(plan.settings["chat"]["level"], Chosen::Number(3.0));
+    assert_eq!(
+        lines(&plan, "Settings not carried over"),
+        [
+            "BetterYouTubeEmbeds size: merged into Better YouTube embeds, YoutubeAdblock's settings were used"
+        ]
+    );
+}
+
+#[test]
+fn settings_follow_the_rules() {
+    let specs: Specs = BTreeMap::from([(
+        "clear-urls".to_owned(),
+        BTreeMap::from([(
+            "mode".to_owned(),
+            SettingKind::Select(vec!["strict".to_owned()]),
+        )]),
+    )]);
+    let setup = setup(&[(
+        "ClearURLs",
+        true,
+        json!({ "keep": true, "mode": 0, "extra": "a", "other": 1 }),
+    )]);
+    let dry = run(&setup);
+    assert_eq!(dry.settings["clear-urls"]["keep"], Chosen::Switch(true));
+    assert_eq!(
+        dry.settings["clear-urls"]["mode"],
+        Chosen::Text("strict".to_owned())
+    );
+    assert_eq!(
+        lines(&dry, "Settings not carried over"),
+        [
+            "ClearURLs extra: Phoenix has no such list",
+            "ClearURLs other: Plumecord has no such setting",
+        ]
+    );
+    let live = run_with(&setup, Some(&specs));
+    assert!(!live.settings["clear-urls"].contains_key("keep"));
+    assert!(
+        lines(&live, "Settings not carried over")
+            .contains(&"ClearURLs keep: Plumecord has no such setting")
+    );
+}
+
+#[test]
+fn account_risk_waits_for_confirmation() {
+    let plan = run(&setup(&[("PaidThemes", true, json!({}))]));
+    assert_eq!(change(&plan, "PaidThemes"), None);
+    assert_eq!(plan.confirm.len(), 1);
+    assert!(plan.confirm[0].on);
+    assert_eq!(
+        lines(&plan, "Needs your confirmation"),
+        ["Paid themes (Chat)"]
+    );
+    assert_eq!(lines(&plan, "Turned on"), [""; 0]);
+
+    let off = run(&setup(&[("PaidThemes", false, json!({}))]));
+    assert_eq!(change(&off, "PaidThemes"), Some(false));
+    assert_eq!(off.confirm, []);
+}
+
+#[test]
+fn planned_toggle_goes_to_pending_with_settings() {
+    let plan = run(&setup(&[(
+        "Translate",
+        true,
+        json!({ "service": "google" }),
+    )]));
+    assert_eq!(plan.pending.source, Some(Kind::Vencord));
+    assert_eq!(
+        plan.pending.plugins["Translate"].settings["service"],
+        json!("google")
+    );
+    assert!(plan.pending.plugins["Translate"].on);
+    assert_eq!(
+        lines(&plan, "Coming in a later update"),
+        ["Translate (Chat), Plumecord asks you once it arrives"]
+    );
+    assert_eq!(lines(&plan, "Not in Plumecord"), [""; 0]);
+}
+
+#[test]
+fn unknown_plugin_is_listed() {
+    let plan = run(&setup(&[
+        ("SomethingNew", true, json!({})),
+        ("SomethingOff", false, json!({})),
+    ]));
+    assert_eq!(
+        lines(&plan, "Not in Plumecord"),
+        ["SomethingNew: no Plumecord equivalent yet"]
+    );
+}
+
+#[test]
+fn internals_are_counted_not_listed() {
+    let plan = run(&setup(&[
+        ("CommandsAPI", true, json!({})),
+        ("Settings", true, json!({ "settingsLocation": "top" })),
+        ("NoticesAPI", false, json!({})),
+    ]));
+    assert_eq!(
+        lines(&plan, "Not in Plumecord"),
+        ["2 Vencord building blocks, Plumecord has its own"]
+    );
+}
+
+#[test]
+fn blocked_toggle_is_left_alone() {
+    let plan = run(&setup(&[
+        ("OwnCopy", false, json!({ "a": 1 })),
+        ("Gone", true, json!({})),
+    ]));
+    assert_eq!(change(&plan, "OwnCopy"), None);
+    assert_eq!(change(&plan, "Gone"), None);
+    assert!(plan.settings.is_empty());
+    assert_eq!(
+        lines(&plan, "Left as they are"),
+        [
+            "Own copy: Replaced by your own copy, see Plugins",
+            "Gone plugin: not installed",
+        ]
+    );
+    assert_eq!(lines(&plan, "Settings not carried over"), [""; 0]);
+}
+
+#[test]
+fn withheld_secret_is_reported_by_name() {
+    let mut setup = setup(&[("Translate", true, json!({}))]);
+    setup.withheld = vec![
+        Withheld {
+            plugin: Some("Translate".to_owned()),
+            key: "deeplApiKey".to_owned(),
+        },
+        Withheld {
+            plugin: None,
+            key: "themeLinks".to_owned(),
+        },
+    ];
+    let plan = run(&setup);
+    assert_eq!(
+        lines(&plan, "Settings not carried over"),
+        [
+            "Translate deeplApiKey: Not copied, it looks like a password or key",
+            "themeLinks: Not copied, it looks like a password or key",
+        ]
+    );
+}
+
+#[test]
+fn auto_update_is_never_touched() {
+    let mut setup = setup(&[]);
+    setup.auto_update = Some(false);
+    setup.other_core = vec!["frameless".to_owned(), "winCtrlQ".to_owned()];
+    let plan = run(&setup);
+    assert!(plan.changes.is_empty() && plan.confirm.is_empty() && plan.settings.is_empty());
+    assert_eq!(
+        lines(&plan, "Vencord settings"),
+        [
+            "Automatic updates are not imported, Plumecord keeps its own update setting",
+            "No Plumecord equivalent: frameless, winCtrlQ",
+        ]
+    );
+}
+
+#[test]
+fn enhanced_alone_turns_on_the_logger() {
+    let plan = run(&setup(&[("MessageLoggerEnhanced", true, json!({}))]));
+    assert_eq!(change(&plan, "MessageLogger"), Some(true));
+    assert_eq!(change(&plan, "MessageLoggerEnhanced"), Some(true));
+    assert_eq!(
+        lines(&plan, "Turned on"),
+        [
+            "Keep deleted messages (Message Logger)",
+            "Message log window (Message Logger)",
+        ]
+    );
+    let off = run(&setup(&[
+        ("MessageLogger", false, json!({})),
+        ("MessageLoggerEnhanced", false, json!({})),
+    ]));
+    assert_eq!(change(&off, "MessageLogger"), Some(false));
+}
+
+#[test]
+fn report_renders_sections_in_order() {
+    let mut setup = setup(&[
+        ("ReadAll", true, json!({})),
+        ("PaidThemes", true, json!({})),
+    ]);
+    setup.themes = vec![plumecord_import::Theme::Link(
+        "https://themes.example/a.css".to_owned(),
+    )];
+    setup.quick_css = true;
+    assert_eq!(
+        render(&run(&setup).report),
+        "## Needs your confirmation\n- Paid themes (Chat)\n\n## Turned on\n- Mark all read (Chat)\n\n## Themes\n- https://themes.example/a.css: the theme converter takes it over in a later update\n- QuickCSS is not imported\n"
+    );
+}

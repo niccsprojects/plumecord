@@ -25,7 +25,8 @@ pub fn build_index(mut modules: Vec<Module>) -> Result<Index, ManifestError> {
     if let Some(pair) = modules.windows(2).find(|pair| pair[0].id == pair[1].id) {
         return Err(ManifestError::DuplicateModule(pair[0].id.0.clone()));
     }
-    let (mut toggles, mut plugins) = (BTreeSet::new(), BTreeSet::new());
+    let (mut toggles, mut plugins, mut vencord) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for module in &modules {
         validate(module)?;
         for toggle in &module.toggles {
@@ -36,6 +37,13 @@ pub fn build_index(mut modules: Vec<Module>) -> Result<Index, ManifestError> {
                 && !plugins.insert(name.as_str())
             {
                 return Err(ManifestError::PluginClaimedTwice(name.clone()));
+            }
+            if let Some(name) = toggle
+                .vencord_names()
+                .into_iter()
+                .find(|name| !vencord.insert(*name))
+            {
+                return Err(ManifestError::VencordNameClaimedTwice(name.to_owned()));
             }
         }
     }
@@ -62,11 +70,20 @@ impl Index {
     }
 
     #[must_use]
-    pub fn toggle_for_plugin(&self, plugin: &str) -> Option<(&Module, &Toggle)> {
+    pub fn toggle_for_vencord(&self, name: &str) -> Option<(&Module, &Toggle)> {
+        self.toggles()
+            .find(|(_, toggle)| toggle.vencord_names().contains(&name))
+    }
+
+    fn toggles(&self) -> impl Iterator<Item = (&Module, &Toggle)> {
         self.modules
             .iter()
             .flat_map(|module| module.toggles.iter().map(move |toggle| (module, toggle)))
-            .find(|(_, toggle)| {
+    }
+
+    #[must_use]
+    pub fn toggle_for_plugin(&self, plugin: &str) -> Option<(&Module, &Toggle)> {
+        self.toggles().find(|(_, toggle)| {
                 matches!(&toggle.backend, Backend::SunbirdPlugin { name, .. } if name == plugin)
             })
     }

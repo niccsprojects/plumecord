@@ -12,8 +12,8 @@ pub use codegen::emit;
 pub use error::ManifestError;
 pub use index::{Index, build_index};
 pub use model::{
-    Backend, Grant, Module, ModuleId, Risk, Source, Status, Tier, Toggle, ToggleId, Upstream,
+    Backend, Grant, Module, ModuleId, Risk, Rule, Source, Status, Tier, Toggle, ToggleId, Upstream,
 };
 #[cfg(feature = "toml")]
 pub use validate::parse;
-pub use validate::{EXCLUDED, required_risks, validate};
+pub use validate::{EXCLUDED, SECRET_KEY_PARTS, is_secret_key, required_risks, validate};

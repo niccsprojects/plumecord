@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use plumecord_manifest::{
-    Backend, EXCLUDED, Grant, ManifestError, Risk, Source, Status, Tier, Upstream, parse,
-    required_risks,
+    Backend, EXCLUDED, Grant, ManifestError, Risk, Rule, Source, Status, Tier, Upstream,
+    is_secret_key, parse, required_risks,
 };
 
 fn manifest(id: &str, grants: &str, toggles: &str) -> String {
@@ -478,5 +478,156 @@ fn intercept_only_does_not_soften_sunbird_plugins() {
             toggle: "Thing".into(),
             missing: BTreeSet::from([Risk::SendsRequests]),
         })
+    );
+}
+
+fn importing(vencord: &str, tables: &str) -> Result<plumecord_manifest::Module, ManifestError> {
+    single(&format!(
+        "risk = [\"cosmetic\"]\ndefault = false\n{vencord}\n{tables}"
+    ))
+}
+
+fn rule_error(
+    key: &str,
+    problem: &'static str,
+) -> Result<plumecord_manifest::Module, ManifestError> {
+    Err(ManifestError::ImportRule {
+        toggle: "Thing".into(),
+        key: key.into(),
+        problem,
+    })
+}
+
+#[test]
+fn import_rules_parse() {
+    let module = importing(
+        "",
+        "[toggle.import.Thing]\nlatency = { to = \"threshold\" }\n\
+         method = { to = \"method\", values = { \"0\" = \"random\" } }\n\
+         detectDiscordKotlin = { skip = \"Phoenix has no Kotlin client to detect\" }",
+    )
+    .unwrap();
+    let rules = &module.toggles[0].import["Thing"];
+    assert_eq!(
+        rules["latency"],
+        Rule {
+            to: Some("threshold".into()),
+            ..Rule::default()
+        }
+    );
+    assert_eq!(rules["method"].values["0"], "random");
+    assert!(rules["detectDiscordKotlin"].skip.is_some());
+    assert!(matches!(
+        importing("", "[toggle.import.Thing]\nx = { to = \"y\", flip = true }"),
+        Err(ManifestError::Parse(_))
+    ));
+}
+
+#[test]
+fn rule_needs_to_or_skip() {
+    let both = "[toggle.import.Thing]\nx = { to = \"y\", skip = \"a reason that is long\" }";
+    let neither = "[toggle.import.Thing]\nx = {}";
+    for tables in [both, neither] {
+        assert_eq!(
+            importing("", tables),
+            rule_error("x", "needs exactly one of to and skip")
+        );
+    }
+}
+
+#[test]
+fn skip_needs_a_reason() {
+    assert_eq!(
+        importing("", "[toggle.import.Thing]\nx = { skip = \"  no  \" }"),
+        rule_error("x", "skip needs a reason")
+    );
+}
+
+#[test]
+fn one_converter_per_rule() {
+    let tables = [
+        "x = { to = \"y\", invert = true, split = \",\" }",
+        "x = { to = \"y\", invert = true, values = { \"0\" = \"a\" } }",
+        "x = { skip = \"Phoenix does this natively\", invert = true }",
+    ];
+    for table in tables {
+        assert_eq!(
+            importing("", &format!("[toggle.import.Thing]\n{table}")),
+            rule_error("x", "one converter per rule")
+        );
+    }
+    assert!(
+        importing(
+            "",
+            "[toggle.import.Thing]\nx = { to = \"y\", invert = true, values = {} }"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn import_table_must_name_a_vencord_name() {
+    assert_eq!(
+        importing(
+            "vencord = [\"ClearURLs\"]",
+            "[toggle.import.Thing]\nx = { to = \"y\" }"
+        ),
+        rule_error(
+            "Thing",
+            "import names a plugin the toggle does not take over"
+        )
+    );
+    assert!(
+        importing(
+            "vencord = [\"ClearURLs\"]",
+            "[toggle.import.ClearURLs]\nx = { to = \"y\" }"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn secret_keys_cannot_be_imported() {
+    for key in ["deeplApiKey", "authToken", "webhook_url"] {
+        assert_eq!(
+            importing(
+                "",
+                &format!("[toggle.import.Thing]\n{key} = {{ to = \"y\" }}")
+            ),
+            Err(ManifestError::SecretImport {
+                toggle: "Thing".into(),
+                key: key.into(),
+            })
+        );
+    }
+    assert!(is_secret_key("API-Key"));
+    assert!(is_secret_key("session_id"));
+    assert!(!is_secret_key("showAuthor"));
+    assert!(!is_secret_key("backgroundCheck"));
+}
+
+#[test]
+fn excluded_name_cannot_be_claimed() {
+    assert_eq!(
+        importing("vencord = [\"FakeNitro\"]", ""),
+        Err(ManifestError::Excluded("FakeNitro".into()))
+    );
+}
+
+#[test]
+fn planned_toggles_follow_the_import_rules() {
+    let text = manifest(
+        "a",
+        "",
+        &toggle(
+            "Thing",
+            "risk = [\"cosmetic\"]\ndefault = false\nstatus = \"planned\"\n\
+             [toggle.import.Thing]\nx = {}",
+        )
+        .replace("status = \"shipped\"\n", ""),
+    );
+    assert_eq!(
+        parse(&text),
+        rule_error("x", "needs exactly one of to and skip")
     );
 }

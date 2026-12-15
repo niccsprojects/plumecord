@@ -1,0 +1,440 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use plumecord_manifest::is_secret_key;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::locate::{Install, Kind};
+
+pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+const HIDDEN: &str = "(hidden)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    #[error("The settings file is gone")]
+    Missing,
+    #[error("The settings file is not a plain file")]
+    NotAFile,
+    #[error("The settings file is larger than 4 MB")]
+    TooLarge,
+    #[error("The settings file is not valid JSON")]
+    NotJson,
+    #[error("The settings file has no plugins")]
+    NoPlugins,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setup {
+    pub kind: Kind,
+    pub plugins: BTreeMap<String, Plugin>,
+    pub auto_update: Option<bool>,
+    pub other_core: Vec<String>,
+    pub themes: Vec<Theme>,
+    pub quick_css: bool,
+    pub withheld: Vec<Withheld>,
+}
+
+impl Setup {
+    #[must_use]
+    pub fn enabled(&self) -> usize {
+        self.plugins.values().filter(|plugin| plugin.on).count()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Plugin {
+    pub on: bool,
+    pub settings: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    File { name: String, path: PathBuf },
+    Link(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Withheld {
+    pub plugin: Option<String>,
+    pub key: String,
+}
+
+pub fn read(install: &Install) -> Result<Setup, ReadError> {
+    let meta = fs::symlink_metadata(&install.settings).map_err(|_| ReadError::Missing)?;
+    if !plain_file(&meta) {
+        return Err(ReadError::NotAFile);
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    let file = open(&install.settings, &meta)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ReadError::Missing)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    parse(install.kind, &install.themes, &bytes)
+}
+
+fn open(path: &Path, before: &Metadata) -> Result<File, ReadError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|_| ReadError::Missing)?;
+    let opened = file.metadata().map_err(|_| ReadError::Missing)?;
+    if plain_file(&opened) && same_file(before, &opened) {
+        Ok(file)
+    } else {
+        Err(ReadError::NotAFile)
+    }
+}
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(windows)]
+const UNSAFE_ATTRIBUTES: u32 = 0x0400 | 0x1000 | 0x0004_0000 | 0x0040_0000;
+
+#[cfg(windows)]
+pub fn plain_file(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_file() && meta.file_attributes() & UNSAFE_ATTRIBUTES == 0
+}
+
+#[cfg(not(windows))]
+pub fn plain_file(meta: &Metadata) -> bool {
+    meta.file_type().is_file()
+}
+
+#[cfg(unix)]
+fn same_file(before: &Metadata, opened: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    before.dev() == opened.dev() && before.ino() == opened.ino()
+}
+
+#[cfg(not(unix))]
+const fn same_file(_: &Metadata, _: &Metadata) -> bool {
+    true
+}
+
+pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut top = match serde_json::from_slice::<Top>(bytes) {
+        Ok(Top(top)) => top,
+        Err(_)
+            if bytes.trim_ascii_start().first() != Some(&b'{')
+                && serde_json::from_slice::<IgnoredAny>(bytes).is_ok() =>
+        {
+            return Err(ReadError::NoPlugins);
+        }
+        Err(_) => return Err(ReadError::NotJson),
+    };
+    let Some(Value::Object(raw)) = top.remove("plugins") else {
+        return Err(ReadError::NoPlugins);
+    };
+
+    let mut withheld = Vec::new();
+    let mut plugins = BTreeMap::new();
+    for (name, entry) in raw {
+        if secret_text(&name) {
+            withheld.push(Withheld {
+                plugin: Some(HIDDEN.to_owned()),
+                key: HIDDEN.to_owned(),
+            });
+        } else {
+            let plugin = plugin(&name, entry, &mut withheld);
+            plugins.insert(name, plugin);
+        }
+    }
+
+    let auto_update = top.remove("autoUpdate").and_then(|value| value.as_bool());
+    let quick_css = top.remove("useQuickCss").and_then(|value| value.as_bool()) == Some(true);
+    let mut found = Vec::new();
+    if let Some(names) = top.remove("enabledThemes") {
+        for name in strings(&names) {
+            if secret_text(name) {
+                withhold_core(&mut withheld, "enabledThemes");
+            } else if safe_theme_name(name) {
+                found.push(Theme::File {
+                    name: name.to_owned(),
+                    path: themes.join(name),
+                });
+            }
+        }
+    }
+    if let Some(links) = top.remove("themeLinks") {
+        for link in strings(&links) {
+            if safe_link(link) {
+                found.push(Theme::Link(link.to_owned()));
+            } else {
+                withhold_core(&mut withheld, "themeLinks");
+            }
+        }
+    }
+
+    let mut other_core = Vec::new();
+    for (name, _) in top {
+        if secret_text(&name) {
+            withhold_core(&mut withheld, HIDDEN);
+        } else {
+            other_core.push(name);
+        }
+    }
+    other_core.sort();
+
+    Ok(Setup {
+        kind,
+        plugins,
+        auto_update,
+        other_core,
+        themes: found,
+        quick_css,
+        withheld,
+    })
+}
+
+#[must_use]
+pub fn looks_secret(value: &Value) -> bool {
+    match value {
+        Value::String(text) => secret_text(text),
+        Value::Array(items) => items.iter().any(looks_secret),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, value)| secret_key(key) || secret_text(key) || looks_secret(value)),
+        _ => false,
+    }
+}
+
+fn plugin(name: &str, entry: Value, withheld: &mut Vec<Withheld>) -> Plugin {
+    let Value::Object(fields) = entry else {
+        return Plugin::default();
+    };
+    let mut on = false;
+    let mut settings = BTreeMap::new();
+    for (key, value) in fields {
+        if key == "enabled" {
+            on = value.as_bool() == Some(true);
+        } else if secret_text(&key) {
+            withheld.push(Withheld {
+                plugin: Some(name.to_owned()),
+                key: HIDDEN.to_owned(),
+            });
+        } else if secret_key(&key) || looks_secret(&value) {
+            withheld.push(Withheld {
+                plugin: Some(name.to_owned()),
+                key,
+            });
+        } else {
+            settings.insert(key, value);
+        }
+    }
+    Plugin { on, settings }
+}
+
+fn withhold_core(withheld: &mut Vec<Withheld>, key: &str) {
+    let entry = Withheld {
+        plugin: None,
+        key: key.to_owned(),
+    };
+    if !withheld.contains(&entry) {
+        withheld.push(entry);
+    }
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn safe_theme_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_lowercase();
+    let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    name.len() > 4
+        && name.to_ascii_lowercase().ends_with(".css")
+        && !device
+        && !name.contains("..")
+        && !name.contains(['/', '\\', ':', '\0'])
+}
+
+fn safe_link(link: &str) -> bool {
+    let Some(rest) = link.strip_prefix("https://") else {
+        return false;
+    };
+    let (path, extra) = rest.split_once(['?', '#']).unwrap_or((rest, ""));
+    let host = path.split('/').next().unwrap_or_default();
+    !host.is_empty()
+        && !host.contains('@')
+        && !extra.contains('%')
+        && !path.split('/').any(secret_text)
+        && !extra.split(['&', ';', '?', '#']).any(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            secret_key(key) || secret_text(key) || secret_text(value)
+        })
+}
+
+const KEY_NAMES: &[&str] = &[
+    "key",
+    "auth",
+    "refresh",
+    "bearer",
+    "pat",
+    "sig",
+    "signature",
+];
+
+const KEY_PARTS: &[&str] = &["accesskey", "signingkey", "bearer", "xamz"];
+
+const PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk-",
+    "xoxa-",
+    "xoxb-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+    "AIza",
+    "AKIA",
+    "glpat-",
+];
+
+fn secret_key(key: &str) -> bool {
+    let folded: String = key
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    is_secret_key(key)
+        || KEY_NAMES.contains(&folded.as_str())
+        || KEY_PARTS.iter().any(|part| folded.contains(part))
+}
+
+fn secret_text(text: &str) -> bool {
+    webhook(text)
+        || bearer(text)
+        || text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .any(secret_word)
+}
+
+fn webhook(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("hooks.slack.com/services/")
+        || lower
+            .match_indices("/webhooks/")
+            .any(|(at, found)| lower[at + found.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn bearer(text: &str) -> bool {
+    text.split_whitespace()
+        .zip(text.split_whitespace().skip(1))
+        .any(|(word, next)| word.eq_ignore_ascii_case("bearer") && next.len() >= 16)
+}
+
+fn secret_word(word: &str) -> bool {
+    let parts: Vec<&str> = word.split('.').collect();
+    if parts
+        .windows(3)
+        .any(|run| token_part(run[0], 20) && token_part(run[1], 5) && token_part(run[2], 20))
+    {
+        return true;
+    }
+    let mut start = 0;
+    for part in parts {
+        let rest = &word[start..];
+        if (part == "mfa" && rest.len() > 40)
+            || (part.contains("eyJ") && rest.matches('.').count() >= 2)
+            || (rest.len() >= 20 && PREFIXES.iter().any(|prefix| part.starts_with(prefix)))
+        {
+            return true;
+        }
+        start += part.len() + 1;
+    }
+    false
+}
+
+fn token_part(part: &str, min: usize) -> bool {
+    part.len() >= min
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+struct Top(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for Top {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(TopVisitor)
+    }
+}
+
+struct TopVisitor;
+
+impl<'de> Visitor<'de> for TopVisitor {
+    type Value = Top;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Top, A::Error> {
+        let mut map = Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if key == "cloud" {
+                access.next_value::<IgnoredAny>()?;
+            } else {
+                let value = access.next_value()?;
+                map.insert(key, value);
+            }
+        }
+        Ok(Top(map))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reparse_point_swapped_in_after_the_check_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real.json");
+        fs::write(&real, br#"{"plugins":{}}"#).unwrap();
+        let link = root.path().join("settings.json");
+        if std::os::windows::fs::symlink_file(&real, &link).is_err() {
+            return;
+        }
+        let checked = fs::symlink_metadata(&real).unwrap();
+        assert!(plain_file(&checked));
+        assert!(!plain_file(&fs::symlink_metadata(&link).unwrap()));
+        assert_eq!(open(&link, &checked).err(), Some(ReadError::NotAFile));
+        assert!(open(&real, &checked).is_ok());
+    }
+}
