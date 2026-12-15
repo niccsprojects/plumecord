@@ -156,6 +156,43 @@ fn confirmed_account_risk_turns_on() {
 }
 
 #[test]
+fn settings_overwrite_only_the_imported_keys() {
+    let current = json!({
+        "enabled": ["chat", "clear-urls"],
+        "settings": {
+            "clear-urls": { "keep": "old", "stale": 1 },
+            "chat": { "Alpha": true, "size": 3, "old": "x" },
+            "other": { "a": 1 }
+        }
+    });
+    let mut plan = plan(vec![], vec![]);
+    plan.settings = BTreeMap::from([
+        (
+            "clear-urls".to_owned(),
+            BTreeMap::from([("keep".to_owned(), Chosen::Text("new".to_owned()))]),
+        ),
+        (
+            "chat".to_owned(),
+            BTreeMap::from([
+                ("size".to_owned(), Chosen::Number(5.0)),
+                ("words".to_owned(), Chosen::List(vec!["a".to_owned()])),
+            ]),
+        ),
+    ]);
+    let file = apply(&current, &plan, &[]);
+    assert_eq!(
+        file["settings"]["clear-urls"],
+        json!({ "keep": "new", "stale": 1 })
+    );
+    assert_eq!(
+        file["settings"]["chat"],
+        json!({ "Alpha": true, "size": 5.0, "old": "x", "words": ["a"] })
+    );
+    assert_eq!(file["settings"]["other"], json!({ "a": 1 }));
+    assert_eq!(file["enabled"], json!(["chat", "clear-urls"]));
+}
+
+#[test]
 fn outside_plugins_are_untouched() {
     let current = json!({
         "enabled": ["my-plugin"],

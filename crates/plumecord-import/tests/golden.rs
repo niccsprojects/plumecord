@@ -1,9 +1,12 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use plumecord_import::{Kind, Setup, Target, bundled_off, parse, plan, reason, render};
-use plumecord_manifest::{EXCLUDED, Index, Status, build_index};
-use serde_json::Value;
+use plumecord_import::{Kind, Setup, Target, bundled_off, choices, parse, plan, reason, render};
+use plumecord_manifest::{Backend, EXCLUDED, Index, Status, build_index};
+use serde_json::{Value, json};
+
+const ERASING: [(&str, &str); 1] = [("message-logger", "keepAcrossRestarts")];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -122,4 +125,65 @@ fn every_dropped_name_has_a_reason_or_a_toggle() {
         .filter(|name| reason(name).is_none() && index.toggle_for_vencord(name).is_none())
         .collect();
     assert!(homeless.is_empty(), "no reason or toggle for {homeless:?}");
+}
+
+#[test]
+fn withheld_key_keeps_the_plumecord_value() {
+    let setup = parse(
+        Kind::Vencord,
+        Path::new("themes"),
+        &fs::read(fixtures().join("secrets.json")).unwrap(),
+    )
+    .unwrap();
+    let index = repo_index();
+    let plugins = bundled_off(&index);
+    let plan = plan(
+        &setup,
+        &Target {
+            index: &index,
+            plugins: &plugins,
+            specs: None,
+        },
+    );
+    let current = json!({
+        "settings": {
+            "translate": { "deeplApiKey": "mine", "service": "deepl", "target": "de" }
+        }
+    });
+    let file: Value = serde_json::from_slice(&choices(
+        current.to_string().as_bytes(),
+        &plan,
+        &BTreeSet::new(),
+        &index,
+    ))
+    .unwrap();
+    assert_eq!(
+        file["settings"]["translate"],
+        json!({ "deeplApiKey": "mine", "service": "deepl", "target": "en" })
+    );
+}
+
+#[test]
+fn no_rule_erases_saved_data() {
+    let index = repo_index();
+    let erasing: Vec<String> = index
+        .modules
+        .iter()
+        .flat_map(|module| module.toggles.iter().map(move |toggle| (module, toggle)))
+        .flat_map(|(module, toggle)| {
+            let backing = match &toggle.backend {
+                Backend::Module => module.id.as_str(),
+                Backend::SunbirdPlugin { name, .. } => name.as_str(),
+            };
+            toggle.import.iter().flat_map(move |(supplier, rules)| {
+                rules.iter().filter_map(move |(key, rule)| {
+                    let to = rule.to.as_deref()?;
+                    ERASING
+                        .contains(&(backing, to))
+                        .then(|| format!("{supplier} {key}"))
+                })
+            })
+        })
+        .collect();
+    assert!(erasing.is_empty(), "these erase saved data: {erasing:?}");
 }

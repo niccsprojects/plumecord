@@ -173,6 +173,11 @@ pub struct SignArgs {
     pub manifest: PathBuf,
     #[arg(long, help = "Path to the password protected secret key file")]
     pub key: PathBuf,
+    #[arg(
+        long,
+        help = "Read the key password from this file instead of prompting"
+    )]
+    pub password_file: Option<PathBuf>,
 }
 
 fn parse_channel(value: &str) -> Result<Channel, String> {

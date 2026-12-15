@@ -28,9 +28,7 @@ pub fn choices(
 
     let mut entries: BTreeMap<String, Object> = BTreeMap::new();
     for (plugin, chosen) in &plan.settings {
-        let kept = module_keys(index, plugin);
         let mut entry = take(&mut settings, plugin);
-        entry.retain(|key, _| kept.contains(&key.as_str()));
         entry.extend(
             chosen
                 .iter()
@@ -119,17 +117,6 @@ fn find<'a>(index: &'a Index, change: &Change) -> Option<(&'a Module, &'a Toggle
         .iter()
         .find(|toggle| toggle.id == change.toggle)?;
     Some((module, toggle))
-}
-
-fn module_keys<'a>(index: &'a Index, plugin: &str) -> Vec<&'a str> {
-    index
-        .modules
-        .iter()
-        .filter(|module| module.id.as_str() == plugin)
-        .flat_map(|module| &module.toggles)
-        .filter(|toggle| toggle.backend == Backend::Module)
-        .map(|toggle| toggle.id.as_str())
-        .collect()
 }
 
 fn switches(module: &Module) -> impl Iterator<Item = &Toggle> {

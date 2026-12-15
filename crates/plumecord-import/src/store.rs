@@ -165,6 +165,16 @@ pub fn latest(home: &Path) -> Option<PathBuf> {
 
 pub fn restore(home: &Path) -> io::Result<()> {
     let backup = latest(home).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    restore_from(home, &backup)
+}
+
+pub fn undo(home: &Path, backup: &Path) -> io::Result<()> {
+    restore_from(home, backup)?;
+    fs::remove_dir_all(backup)?;
+    sync_dir(backup.parent())
+}
+
+fn restore_from(home: &Path, backup: &Path) -> io::Result<()> {
     let saved: Vec<Option<Vec<u8>>> = SAVED
         .iter()
         .map(|name| existing(&backup.join(name)))

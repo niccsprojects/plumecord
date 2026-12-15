@@ -285,8 +285,13 @@ pub fn manifest_command(args: &ManifestArgs) -> Result<(), XtaskError> {
 }
 
 pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
-    let password =
-        rpassword::prompt_password("Key password: ").map_err(io_err("reading password"))?;
+    let password = match &args.password_file {
+        Some(path) => fs::read_to_string(path)
+            .map_err(io_err("reading password file"))?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned(),
+        None => rpassword::prompt_password("Key password: ").map_err(io_err("reading password"))?,
+    };
     let secret = SecretKey::from_file(&args.key, Some(password))?;
     let sig = sign_manifest(&args.manifest, &secret)?;
     println!("Wrote {}", sig.display());

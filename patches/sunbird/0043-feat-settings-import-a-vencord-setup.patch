@@ -10,10 +10,10 @@ Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
  crates/runtime-desktop/Cargo.toml            |   1 +
  crates/runtime-desktop/src/gpui.rs           |   8 +
  crates/runtime-desktop/src/gpui/general.rs   |  37 ++
- crates/runtime-desktop/src/gpui/modules.rs   |  59 ++-
- crates/runtime-desktop/src/lib.rs            |   2 +
- crates/runtime-desktop/src/vencord_import.rs | 486 +++++++++++++++++++
- 8 files changed, 580 insertions(+), 26 deletions(-)
+ crates/runtime-desktop/src/gpui/modules.rs   |  59 +-
+ crates/runtime-desktop/src/lib.rs            |  11 +-
+ crates/runtime-desktop/src/vencord_import.rs | 563 +++++++++++++++++++
+ 8 files changed, 664 insertions(+), 28 deletions(-)
  create mode 100644 crates/runtime-desktop/src/vencord_import.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -253,7 +253,7 @@ index 47d838b2..30c737ae 100644
     let loaded = loaded();
     if let Some(row) = row(&loaded, module, toggle)
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 306bafa9..ef15fd9c 100644
+index 306bafa9..cad51883 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
 @@ -98,6 +98,7 @@ mod toolbar;
@@ -264,20 +264,30 @@ index 306bafa9..ef15fd9c 100644
  #[cfg(windows)]
  #[path = "../../inject/src/version_info.rs"]
  mod version_info;
-@@ -1867,6 +1868,7 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
+@@ -1865,9 +1866,15 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
+ }
+ 
  fn restart_through_launcher() {
-    std::thread::spawn(|| {
+-   std::thread::spawn(|| {
++   restart_or(|| "Couldn't restart Plumecord");
++}
++
++fn restart_or(failed: impl FnOnce() -> &'static str + Send + 'static) {
++   std::thread::spawn(move || {
        if let Err(err) = recovery::restart() {
+-         phoenix_ui_desktop::toast(&format!("Couldn't restart Plumecord: {err}"));
++         let message = failed();
 +         phoenix_runtime::thaw_choices();
-          phoenix_ui_desktop::toast(&format!("Couldn't restart Plumecord: {err}"));
++         phoenix_ui_desktop::toast(&format!("{message}: {err}"));
        }
     });
+ }
 diff --git a/crates/runtime-desktop/src/vencord_import.rs b/crates/runtime-desktop/src/vencord_import.rs
 new file mode 100644
-index 00000000..4358b72f
+index 00000000..bc48f868
 --- /dev/null
 +++ b/crates/runtime-desktop/src/vencord_import.rs
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,563 @@
 +use std::{
 +   collections::BTreeSet,
 +   io,
@@ -321,9 +331,14 @@ index 00000000..4358b72f
 +   read,
 +   restore,
 +   snapshot,
++   undo,
 +   write_atomic,
 +};
-+use plumecord_manifest::ToggleId;
++use plumecord_manifest::{
++   Index,
++   Status,
++   ToggleId,
++};
 +
 +use crate::{
 +   gpui::modules,
@@ -343,6 +358,9 @@ index 00000000..4358b72f
 +const STOPPED: &str = "The import stopped before changing anything.";
 +const NOT_WRITTEN: &str = "The import could not be written, your settings were put back.";
 +const NOT_RESTORED: &str = "The restore did not finish. Press Restore again.";
++const NOT_APPLIED: &str = "Couldn't restart Plumecord, so the import was not applied";
++const NOT_PUT_BACK: &str =
++   "Couldn't restart Plumecord. Press Restore under General to put your settings back";
 +
 +static PAGE: AtomicU64 = AtomicU64::new(0);
 +static IMPORTING: AtomicBool = AtomicBool::new(false);
@@ -564,30 +582,62 @@ index 00000000..4358b72f
 +   else {
 +      return Err(STOPPED);
 +   };
++   let home = state.home.as_path();
 +   phoenix_runtime::save_now();
-+   let bytes = prepare(&state.home, &path, plan, &confirmed).map_err(|err| {
-+      log::error!("vencord import: stopped before the write, {}", err.kind());
++   let backup = snapshot(home, SystemTime::now()).map_err(|err| {
++      log::error!("vencord import: no snapshot, {}", err.kind());
 +      STOPPED
 +   })?;
++   HAS_BACKUP.store(true, Ordering::Release);
++   let bytes = prepare(home, &path, plan, &confirmed).map_err(|err| {
++      log::error!("vencord import: stopped before the write, {}", err.kind());
++      if put_back(home, &backup) {
++         STOPPED
++      } else {
++         NOT_RESTORED
++      }
++   })?;
 +   modal::close_page(PAGE.load(Ordering::Acquire));
++   let mut message = NOT_WRITTEN;
 +   let written = frozen(|| {
 +      write_atomic(&path, &bytes).inspect_err(|err| {
 +         log::error!("vencord import: the write failed, {}", err.kind());
-+         if let Err(err) = restore(&state.home) {
-+            log::error!("vencord import: the restore failed, {}", err.kind());
++         if !put_back(home, &backup) {
++            message = NOT_RESTORED;
 +         }
 +      })
 +   });
 +   if written.is_err() {
-+      return Err(NOT_WRITTEN);
++      return Err(message);
 +   }
 +   log::info!(
 +      "vencord import: written with {} of {} confirmations",
 +      confirmed.len(),
 +      plan.confirm.len()
 +   );
-+   crate::restart_through_launcher();
++   crate::restart_or(move || {
++      let message = if put_back(home, &backup) {
++         NOT_APPLIED
++      } else {
++         NOT_PUT_BACK
++      };
++      IMPORTING.store(false, Ordering::Release);
++      message
++   });
 +   Ok(())
++}
++
++fn put_back(home: &Path, backup: &Path) -> bool {
++   let undone = undo(home, backup)
++      .inspect_err(|err| {
++         log::error!(
++            "vencord import: putting the settings back failed, {}",
++            err.kind()
++         );
++      })
++      .is_ok();
++   HAS_BACKUP.store(latest(home).is_some(), Ordering::Release);
++   undone
 +}
 +
 +fn prepare(
@@ -596,11 +646,9 @@ index 00000000..4358b72f
 +   plan: &Plan,
 +   confirmed: &BTreeSet<ToggleId>,
 +) -> io::Result<Vec<u8>> {
-+   snapshot(home, SystemTime::now())?;
-+   HAS_BACKUP.store(true, Ordering::Release);
 +   let mut state = State::load(home);
 +   state.prompted = true;
-+   state.pending = merged(state.pending, &plan.pending);
++   state.pending = merged(state.pending, &plan.pending, modules::index());
 +   state.save(home)?;
 +   let current = match std::fs::read(path) {
 +      Ok(bytes) => bytes,
@@ -610,7 +658,12 @@ index 00000000..4358b72f
 +   Ok(choices(&current, plan, confirmed, modules::index()))
 +}
 +
-+fn merged(mut old: Pending, new: &Pending) -> Pending {
++fn merged(mut old: Pending, new: &Pending, index: &Index) -> Pending {
++   old.plugins.retain(|name, _| {
++      index
++         .toggle_for_vencord(name)
++         .is_some_and(|(_, toggle)| toggle.status == Status::Planned)
++   });
 +   old.source = new.source.or(old.source);
 +   old.plugins.extend(new.plugins.clone());
 +   for theme in &new.themes {
@@ -639,6 +692,7 @@ index 00000000..4358b72f
 +      SettingKind,
 +      Theme,
 +   };
++   use plumecord_manifest::Index;
 +   use plumecord_settings_ui::model::ACCOUNT_RISK_WARNING;
 +
 +   use super::{
@@ -708,6 +762,37 @@ index 00000000..4358b72f
 +      ]);
 +   }
 +
++   fn index() -> Index {
++      let toggle = |id: &str, status: &str| {
++         serde_json::json!({
++            "id": id,
++            "title": id,
++            "description": "Something long enough to explain",
++            "shows": "Something visible somewhere in Discord",
++            "risk": ["cosmetic"],
++            "default": false,
++            "status": status
++         })
++      };
++      let index = serde_json::json!({
++         "schema": 1,
++         "modules": [{
++            "id": "chat",
++            "name": "Chat",
++            "summary": "Chat helpers",
++            "tier": "P1",
++            "version": "0.1.0",
++            "authors": [],
++            "toggle": [
++               toggle("Earlier", "planned"),
++               toggle("Both", "planned"),
++               toggle("Shipped", "shipped")
++            ]
++         }]
++      });
++      Index::from_json(index.to_string().as_bytes()).unwrap()
++   }
++
 +   #[test]
 +   fn pending_keeps_what_an_earlier_import_remembered() {
 +      let plugin = |on| {
@@ -721,6 +806,7 @@ index 00000000..4358b72f
 +         plugins: [
 +            ("Earlier".to_owned(), plugin(true)),
 +            ("Both".to_owned(), plugin(false)),
++            ("Shipped".to_owned(), plugin(false)),
 +         ]
 +         .into(),
 +         themes:  vec![Theme::Link("https://a.example/one.css".to_owned())],
@@ -733,9 +819,10 @@ index 00000000..4358b72f
 +            Theme::Link("https://a.example/two.css".to_owned()),
 +         ],
 +      };
-+      let merged = merged(old, &new);
++      let merged = merged(old, &new, &index());
 +      assert_eq!(merged.source, Some(Kind::Equicord));
 +      assert!(merged.plugins["Earlier"].on && merged.plugins["Both"].on);
++      assert!(!merged.plugins.contains_key("Shipped"));
 +      assert_eq!(merged.themes.len(), 2);
 +   }
 +

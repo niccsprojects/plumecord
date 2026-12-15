@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plumecord_import::{
     BACKUPS, Chosen, Install, KEEP, Kind, Pending, Plugin, STATE_FILE, State, Target, and_list,
-    arrived, bundled_off, latest, restore, settle, should_prompt, snapshot, write_atomic,
+    arrived, bundled_off, latest, restore, settle, should_prompt, snapshot, undo, write_atomic,
 };
 use plumecord_manifest::Index;
 use serde_json::{Value, json};
@@ -180,6 +180,26 @@ fn latest_is_the_state_before_the_last_import() {
     assert_eq!(get(home, "plugins.json").unwrap(), b"first import");
     restore(home).unwrap();
     assert_eq!(get(home, "plugins.json").unwrap(), b"first import");
+}
+
+#[test]
+fn undone_import_leaves_the_earlier_backup_latest() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    put(home, "plugins.json", b"before");
+    let first = snapshot(home, at(0)).unwrap();
+    put(home, "plugins.json", b"first import");
+    let second = snapshot(home, at(1)).unwrap();
+    put(home, "plugins.json", b"half written");
+    pending(&[("Later", plugin(true, &json!({})))])
+        .save(home)
+        .unwrap();
+    undo(home, &second).unwrap();
+    assert_eq!(get(home, "plugins.json").unwrap(), b"first import");
+    assert!(State::load(home).pending.plugins.is_empty());
+    assert_eq!(latest(home), Some(first));
+    restore(home).unwrap();
+    assert_eq!(get(home, "plugins.json").unwrap(), b"before");
 }
 
 #[test]
