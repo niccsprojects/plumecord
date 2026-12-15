@@ -30,7 +30,7 @@ pub const SECRET_KEY_PARTS: &[&str] = &[
     "webhook",
     "authorization",
     "privatekey",
-    "sessionid",
+    "session",
     "oauth",
 ];
 
@@ -240,7 +240,8 @@ fn rule_problem(rule: &Rule) -> Option<&'static str> {
     }
     let converters = usize::from(rule.invert)
         + usize::from(!rule.values.is_empty())
-        + usize::from(rule.split.is_some());
+        + usize::from(rule.split.is_some())
+        + usize::from(rule.lines);
     (converters > 1 || converters == 1 && rule.to.is_none()).then_some("one converter per rule")
 }
 

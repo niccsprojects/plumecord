@@ -10,8 +10,8 @@ use crate::locate::Kind;
 use crate::read::{Plugin, Setup, Theme};
 use crate::reasons::{is_internal, reason};
 
-const LOGGER: &str = "MessageLogger";
-const ENHANCED: &str = "MessageLoggerEnhanced";
+pub const LOGGER: &str = "MessageLogger";
+pub const ENHANCED: &str = "MessageLoggerEnhanced";
 
 const TITLES: [&str; 9] = [
     "Needs your confirmation",
@@ -50,6 +50,7 @@ pub struct Change {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Pending {
     pub source: Option<Kind>,
     pub plugins: BTreeMap<String, Plugin>,
@@ -297,7 +298,7 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
     plan
 }
 
-fn carry(
+pub fn carry(
     rule: Option<&Rule>,
     value: &Value,
     backing: &str,

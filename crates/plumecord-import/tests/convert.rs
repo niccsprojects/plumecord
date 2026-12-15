@@ -132,6 +132,36 @@ fn split_makes_a_list() {
 }
 
 #[test]
+fn lines_put_each_comma_entry_on_its_own_line() {
+    let rule = Rule {
+        lines: true,
+        ..to("blockedWords")
+    };
+    assert_eq!(
+        convert(
+            &rule,
+            &json!(" spam, scam ,,eggs "),
+            Some(&SettingKind::Text)
+        ),
+        Ok(Chosen::Text("spam\nscam\neggs".to_owned()))
+    );
+    assert_eq!(
+        convert(
+            &rule,
+            &json!(r"fre+e\s*nitro,[a,b]{2,4}x,\d{,3},{{1,2}y,ba{d,z"),
+            Some(&SettingKind::Text)
+        ),
+        Ok(Chosen::Text(
+            "fre+e\\s*nitro\n[a,b]{2,4}x\n\\d{,3}\n{{1,2}y\nba{d\nz".to_owned()
+        ))
+    );
+    assert_eq!(
+        convert(&rule, &json!(true), None),
+        Err(Skip::NoMatch("true".to_owned()))
+    );
+}
+
+#[test]
 fn wrong_shape_is_reported_not_guessed() {
     assert_eq!(
         convert(&to("on"), &json!("true"), Some(&SettingKind::Switch)),

@@ -486,10 +486,16 @@ fn import_target_must_exist_in_the_backing_code() {
     let dir = tempfile::tempdir().unwrap();
     let (plugins, modules) = (dir.path().join("plugins"), dir.path().join("modules"));
     fs::create_dir_all(plugins.join("message-latency/src/ui")).unwrap();
+    fs::create_dir_all(plugins.join("member-count/src")).unwrap();
     fs::create_dir_all(modules.join("reading/src")).unwrap();
     fs::write(
         plugins.join("message-latency/src/ui/settings.rs"),
-        "setting(\n  key = \"threshold\",\n)\n",
+        "setting(\n  key = \"threshold\",\n)\nconst MODE: &str = \"mode\";\n",
+    )
+    .unwrap();
+    fs::write(
+        plugins.join("member-count/src/lib.rs"),
+        "const TOOL_TIP: &str = \"toolTip\";\ndefine(&[switch(TOOL_TIP)]);\n",
     )
     .unwrap();
     fs::write(
@@ -512,7 +518,7 @@ fn import_target_must_exist_in_the_backing_code() {
         )
     };
     let index = build_index(vec![manifest(&format!(
-        "{}{}",
+        "{}{}{}",
         toggle(
             "MessageLatency",
             "backend = { sunbird-plugin = { name = \"message-latency\" } }",
@@ -524,6 +530,11 @@ fn import_target_must_exist_in_the_backing_code() {
             "",
             "mode = { to = \"mode\" }\nstyle = { to = \"style\" }"
         ),
+        toggle(
+            "MemberCount",
+            "backend = { sunbird-plugin = { name = \"member-count\" } }",
+            "toolTip = { to = \"toolTip\" }\nmemberList = { to = \"memberList\" }",
+        ),
     ))])
     .unwrap();
     assert_eq!(
@@ -531,7 +542,8 @@ fn import_target_must_exist_in_the_backing_code() {
         [
             "MessageLatency: mode",
             "MessageLatency: showBots",
-            "Reader: style"
+            "Reader: style",
+            "MemberCount: memberList"
         ]
     );
 }

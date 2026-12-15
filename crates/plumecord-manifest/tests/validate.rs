@@ -548,6 +548,8 @@ fn one_converter_per_rule() {
     let tables = [
         "x = { to = \"y\", invert = true, split = \",\" }",
         "x = { to = \"y\", invert = true, values = { \"0\" = \"a\" } }",
+        "x = { to = \"y\", lines = true, split = \",\" }",
+        "x = { skip = \"Phoenix does this natively\", lines = true }",
         "x = { skip = \"Phoenix does this natively\", invert = true }",
     ];
     for table in tables {
@@ -602,6 +604,7 @@ fn secret_keys_cannot_be_imported() {
     }
     assert!(is_secret_key("API-Key"));
     assert!(is_secret_key("session_id"));
+    assert!(is_secret_key("kagiSession"));
     assert!(!is_secret_key("showAuthor"));
     assert!(!is_secret_key("backgroundCheck"));
 }

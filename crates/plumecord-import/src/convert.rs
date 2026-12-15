@@ -71,10 +71,50 @@ pub fn convert(rule: &Rule, value: &Value, kind: Option<&SettingKind>) -> Result
                 .map(|part| Value::String(part.to_owned()))
                 .collect(),
         )
+    } else if rule.lines {
+        Value::String(patterns(value.as_str().ok_or_else(no_match)?).join("\n"))
     } else {
         value.clone()
     };
     same(&converted, kind).ok_or_else(no_match)
+}
+
+fn patterns(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        let kept = match c {
+            '[' => rest.find(']'),
+            '{' => rest.find('}').filter(|&end| quantifier(&rest[1..end])),
+            _ => None,
+        };
+        if let Some(end) = kept {
+            at += end + 1;
+            continue;
+        }
+        if c == ',' {
+            parts.push(&text[start..at]);
+            start = at + 1;
+        }
+        at += c.len_utf8();
+    }
+    parts.push(&text[start..]);
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn quantifier(inner: &str) -> bool {
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    match inner.split_once(',') {
+        Some(("", max)) => !max.is_empty() && digits(max),
+        Some((min, max)) => digits(min) && digits(max),
+        None => !inner.is_empty() && digits(inner),
+    }
 }
 
 fn same(value: &Value, kind: Option<&SettingKind>) -> Option<Chosen> {

@@ -151,6 +151,8 @@ pub struct Rule {
     pub values: BTreeMap<String, String>,
     #[serde(default)]
     pub split: Option<String>,
+    #[serde(default)]
+    pub lines: bool,
 }
 
 impl Toggle {

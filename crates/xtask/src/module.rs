@@ -213,12 +213,11 @@ pub fn import_targets(index: &Index, plugins: &Path, modules: &Path) -> Vec<Stri
                 .flat_map(BTreeMap::values)
                 .filter_map(|rule| rule.to.as_deref())
             {
-                let needle = if plugin {
-                    format!("key = \"{to}\"")
-                } else {
-                    format!("\"{to}\"")
-                };
-                if !sources.iter().any(|source| source.contains(&needle)) {
+                let (key, literal) = (format!("key = \"{to}\""), format!("\"{to}\""));
+                if !sources.iter().any(|source| {
+                    source.contains(&key)
+                        || ((!plugin || source.contains("define(")) && source.contains(&literal))
+                }) {
                     missing.push(format!("{}: {to}", toggle.id));
                 }
             }

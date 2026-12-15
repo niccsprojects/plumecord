@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use plumecord_import::{Kind, Target, bundled_off, parse, plan, reason, render};
-use plumecord_manifest::{EXCLUDED, Index, build_index};
+use plumecord_import::{Kind, Setup, Target, bundled_off, parse, plan, reason, render};
+use plumecord_manifest::{EXCLUDED, Index, Status, build_index};
 use serde_json::Value;
 
 fn root() -> PathBuf {
@@ -27,15 +27,51 @@ fn repo_index() -> Index {
     build_index(modules).unwrap()
 }
 
-#[test]
-fn every_plugin_report_matches() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let setup = parse(
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn every_plugin() -> Setup {
+    parse(
         Kind::Vencord,
         Path::new("themes"),
-        &fs::read(fixtures.join("every-plugin.json")).unwrap(),
+        &fs::read(fixtures().join("every-plugin.json")).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn every_setting_has_a_rule() {
+    let index = repo_index();
+    let setup = every_plugin();
+    let missing: Vec<String> = setup
+        .plugins
+        .iter()
+        .filter_map(|(name, plugin)| {
+            let (_, toggle) = index.toggle_for_vencord(name)?;
+            (toggle.status == Status::Shipped).then(|| {
+                plugin
+                    .settings
+                    .keys()
+                    .filter(|key| {
+                        toggle
+                            .import
+                            .get(name)
+                            .is_none_or(|rules| !rules.contains_key(*key))
+                    })
+                    .map(|key| format!("{name} {key}"))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .collect();
+    assert!(missing.is_empty(), "no rule for {missing:?}");
+}
+
+#[test]
+fn every_plugin_report_matches() {
+    let fixtures = fixtures();
+    let setup = every_plugin();
     let index = repo_index();
     let plugins = bundled_off(&index);
     let report = render(
