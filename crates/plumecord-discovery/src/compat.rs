@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ pub const PROBE_UNFINISHED: &str = "probe did not finish";
 pub const UPDATE_CHECK_FAILED: &str = "The update check did not finish";
 pub const UPDATE_ROLLED_BACK: &str = "The update was rolled back";
 pub const UPDATE_NOT_INSTALLED: &str = "The update could not be installed";
+pub const RESTART: &str = "restart.json";
+pub const RESTART_WINDOW: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildStamp {
@@ -196,11 +198,49 @@ pub fn boot_attempts(channel_root: &Path, version: &Version) -> u32 {
         .unwrap_or(0)
 }
 
+#[derive(Serialize, Deserialize)]
+struct Restart {
+    version: Version,
+    at: u64,
+}
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+pub fn note_restart(home: &Path, exe: &Path, at: SystemTime) -> std::io::Result<()> {
+    let version = exe
+        .parent()
+        .and_then(crate::build_version)
+        .ok_or_else(|| std::io::Error::other("Discord's build folder has no version"))?;
+    let bytes = serde_json::to_vec(&Restart {
+        version,
+        at: unix_secs(at),
+    })
+    .map_err(std::io::Error::other)?;
+    std::fs::write(home.join(RESTART), bytes)
+}
+
+#[must_use]
+pub fn take_restart(home: &Path, version: &Version, now: SystemTime) -> bool {
+    let path = home.join(RESTART);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_slice::<Restart>(&bytes).is_ok_and(|restart| {
+        restart.version == *version
+            && unix_secs(now).abs_diff(restart.at) <= RESTART_WINDOW.as_secs()
+    })
+}
+
 pub fn decide(
     channel: DiscordChannel,
     stamp: &BuildStamp,
     cache: &mut CompatCache,
     attempts: u32,
+    intended: bool,
     alive: bool,
     probe: impl FnOnce() -> Probe,
 ) -> Launch {
@@ -234,7 +274,7 @@ pub fn decide(
         Reason::Quarantined
     } else if alive {
         return Launch::Inject;
-    } else if attempts >= 1 {
+    } else if attempts >= 1 && !intended {
         let struck = entry.last_injected;
         entry.last_injected = false;
         if struck {
@@ -250,7 +290,7 @@ pub fn decide(
         entry.notified = false;
         Reason::Quarantined
     } else {
-        if entry.last_injected {
+        if entry.last_injected && attempts == 0 {
             entry.strikes = 0;
         }
         entry.last_injected = true;

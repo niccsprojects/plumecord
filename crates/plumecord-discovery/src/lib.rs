@@ -49,9 +49,8 @@ fn find_channel(
         .ok()?
         .flatten()
         .filter_map(|entry| {
-            let name = entry.file_name();
-            let version = Version::parse(name.to_str()?.strip_prefix("phoenix-")?).ok()?;
             let dir = entry.path();
+            let version = build_version(&dir)?;
             let exe = dir.join(exe_name);
             exe.is_file().then_some(PhoenixInstall {
                 channel,
@@ -72,6 +71,10 @@ fn find_channel(
                 .map(|(i, _)| i)
         })?;
     Some(builds.swap_remove(index))
+}
+
+fn build_version(dir: &Path) -> Option<Version> {
+    Version::parse(dir.file_name()?.to_str()?.strip_prefix("phoenix-")?).ok()
 }
 
 fn string_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {

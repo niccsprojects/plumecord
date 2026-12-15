@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:43:24 +0100
+Subject: [PATCH] fix(runtime): keep a burst of deferred plugin calls whole
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime/src/wasm/imports.rs |   4 +-
+ crates/runtime/src/wasm/session.rs | 127 +++++++++++++++++++++++++----
+ 2 files changed, 112 insertions(+), 19 deletions(-)
+
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index df3c48fb..008e29ce 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -208,9 +208,7 @@ impl host::Host for Guest {
+       let Some(session) = self.session.upgrade() else {
+          return;
+       };
+-      session.run(Box::new(move |accessor, exports| {
+-         Box::pin(async move { exports.lifecycle.call_deferred(accessor, tag, id).await })
+-      }));
++      session.defer(tag, id);
+    }
+ }
+ 
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 6784d386..0b14717c 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -94,6 +94,45 @@ const IO_PER_PLUGIN: usize = 8;
+ const IDLE: Duration = Duration::from_secs(30);
+ const WITHHELD: usize = 4096;
+ const DELETES: [&str; 2] = ["MESSAGE_DELETE", "MESSAGE_DELETE_BULK"];
++const DEFERRED: usize = 65_536;
++
++enum Queued {
++   Host(Job),
++   Deferred(u32, u64),
++}
++
++#[derive(Default)]
++struct Pending {
++   work: VecDeque<Queued>,
++   host: usize,
++}
++
++impl Pending {
++   fn host(&mut self, job: Job) -> bool {
++      if self.host >= QUEUED {
++         return false;
++      }
++      self.host += 1;
++      self.work.push_back(Queued::Host(job));
++      true
++   }
++
++   fn defer(&mut self, tag: u32, id: u64) -> bool {
++      if self.work.len() - self.host >= DEFERRED {
++         return false;
++      }
++      self.work.push_back(Queued::Deferred(tag, id));
++      true
++   }
++
++   fn next(&mut self) -> Option<Queued> {
++      let work = self.work.pop_front()?;
++      if matches!(work, Queued::Host(_)) {
++         self.host -= 1;
++      }
++      Some(work)
++   }
++}
+ 
+ pub(crate) struct Live {
+    pub(crate) store:    Store<Guest>,
+@@ -108,7 +147,7 @@ pub struct Session {
+    /// callers wait out the holder for [`LOCK_WAIT`] at most.
+    held:              Mutex<bool>,
+    released:          Condvar,
+-   jobs:              Mutex<VecDeque<Job>>,
++   jobs:              Mutex<Pending>,
+    in_flight:         AtomicUsize,
+    scheduled:         AtomicBool,
+    withheld:          Mutex<VecDeque<(EventId, String)>>,
+@@ -122,7 +161,7 @@ impl Session {
+          live: Mutex::new(None),
+          held: Mutex::new(false),
+          released: Condvar::new(),
+-         jobs: Mutex::new(VecDeque::new()),
++         jobs: Mutex::new(Pending::default()),
+          in_flight: AtomicUsize::new(0),
+          scheduled: AtomicBool::new(false),
+          withheld: Mutex::new(VecDeque::new()),
+@@ -159,23 +198,30 @@ impl Session {
+ 
+    /// Drops the store, which drops every resource and so every registration.
+    pub(crate) fn close(&self) {
+-      lock(&self.jobs).clear();
++      *lock(&self.jobs) = Pending::default();
+       let dead = lock(&self.live).take();
+       drop(dead);
+    }
+ 
+    /// Queues async work, run by the executor.
+    pub(crate) fn run(self: &Arc<Self>, job: Job) {
+-      {
+-         let mut jobs = lock(&self.jobs);
+-         if jobs.len() >= QUEUED {
+-            log::warn!(
+-               "[{}] {QUEUED} callbacks queued, dropped one",
+-               self.shared.name
+-            );
+-            return;
+-         }
+-         jobs.push_back(job);
++      if !lock(&self.jobs).host(job) {
++         log::warn!(
++            "[{}] {QUEUED} callbacks queued, dropped one",
++            self.shared.name
++         );
++         return;
++      }
++      self.schedule();
++   }
++
++   pub(crate) fn defer(self: &Arc<Self>, tag: u32, id: u64) {
++      if !lock(&self.jobs).defer(tag, id) {
++         log::error!(
++            "[{}] {DEFERRED} deferred calls queued, dropped one",
++            self.shared.name
++         );
++         return;
+       }
+       self.schedule();
+    }
+@@ -191,7 +237,7 @@ impl Session {
+    /// Whether queued jobs wait on a free in-flight slot, which a finished
+    /// task frees without waking anything.
+    fn startable(&self) -> bool {
+-      !lock(&self.jobs).is_empty() && self.in_flight.load(Ordering::Acquire) < IN_FLIGHT
++      !lock(&self.jobs).work.is_empty() && self.in_flight.load(Ordering::Acquire) < IN_FLIGHT
+    }
+ 
+    /// Runs `call` on the caller's thread within [`BLOCKING_BUDGET`]. `None`
+@@ -299,8 +345,14 @@ impl Session {
+    fn drive(self: &Arc<Self>, live: &mut Live, clock: &Clock) -> Option<wasmtime::Error> {
+       let Live { store, instance } = live;
+       while self.in_flight.load(Ordering::Acquire) < IN_FLIGHT {
+-         let Some(job) = lock(&self.jobs).pop_front() else {
+-            break;
++         let job: Job = match lock(&self.jobs).next() {
++            Some(Queued::Host(job)) => job,
++            Some(Queued::Deferred(tag, id)) => {
++               Box::new(move |accessor, exports| {
++                  Box::pin(async move { exports.lifecycle.call_deferred(accessor, tag, id).await })
++               })
++            },
++            None => break,
+          };
+          let instance = Arc::clone(instance);
+          let session = Arc::downgrade(self);
+@@ -874,3 +926,46 @@ fn next_job(started: &mut bool) -> Option<Work> {
+    }
+    job
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn host_job() -> Job {
++      Box::new(|_, _| Box::pin(async { Ok(()) }))
++   }
++
++   #[test]
++   fn a_burst_of_deferred_calls_is_kept_whole_and_in_order() {
++      let mut pending = Pending::default();
++      let burst = 4 * QUEUED as u64;
++      for id in 0..burst {
++         assert!(pending.defer(7, id), "deferred call {id} was dropped");
++      }
++      for _ in 0..QUEUED {
++         assert!(pending.host(host_job()));
++      }
++      assert!(!pending.host(host_job()));
++      assert!(pending.defer(7, burst));
++      for id in 0..burst {
++         assert!(matches!(pending.next(), Some(Queued::Deferred(7, next)) if next == id));
++      }
++      for _ in 0..QUEUED {
++         assert!(matches!(pending.next(), Some(Queued::Host(_))));
++      }
++      assert!(pending.host(host_job()));
++      assert!(matches!(pending.next(), Some(Queued::Deferred(7, next)) if next == burst));
++      assert!(matches!(pending.next(), Some(Queued::Host(_))));
++      assert!(pending.next().is_none());
++   }
++
++   #[test]
++   fn deferred_calls_stop_at_their_own_bound() {
++      let mut pending = Pending::default();
++      for id in 0..DEFERRED as u64 {
++         assert!(pending.defer(1, id));
++      }
++      assert!(!pending.defer(1, 0));
++      assert!(pending.host(host_job()));
++   }
++}

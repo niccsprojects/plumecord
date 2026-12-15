@@ -1,11 +1,13 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use plumecord_discovery::DiscordChannel::{Canary, Stable};
 use plumecord_discovery::compat::{
-    BuildStamp, ChannelEntry, CompatCache, Launch, LaunchKind, PROBE_UNFINISHED, Probe, Reason,
-    Status, UpdateOutcome, boot_attempts, decide, notice, restart_needed, restart_question,
+    BuildStamp, ChannelEntry, CompatCache, Launch, LaunchKind, PROBE_UNFINISHED, Probe, RESTART,
+    RESTART_WINDOW, Reason, Status, UpdateOutcome, boot_attempts, decide, note_restart, notice,
+    restart_needed, restart_question, take_restart,
 };
 use semver::Version;
 
@@ -31,7 +33,7 @@ fn unsupported_build_starts_clean() {
     let calls = Cell::new(0);
     let mut cache = CompatCache::default();
     let mut run = || {
-        decide(Stable, &stamp(), &mut cache, 0, false, || {
+        decide(Stable, &stamp(), &mut cache, 0, false, false, || {
             calls.set(calls.get() + 1);
             Probe::Unsupported {
                 missing: vec!["x".into()],
@@ -46,7 +48,9 @@ fn unsupported_build_starts_clean() {
 #[test]
 fn probe_panic_counts_as_unsupported() {
     let mut cache = CompatCache::default();
-    let launch = decide(Stable, &stamp(), &mut cache, 0, false, || panic!("boom"));
+    let launch = decide(Stable, &stamp(), &mut cache, 0, false, false, || {
+        panic!("boom")
+    });
     assert_eq!(launch, clean(Reason::Unsupported, true));
     let entry = cache.entry(Stable).unwrap();
     assert_eq!(entry.missing, vec!["probe panicked".to_string()]);
@@ -68,13 +72,13 @@ fn new_engine_or_new_exe_probes_again() {
             supported()
         };
         for attempts in [0, 1, 0, 1] {
-            decide(Stable, &stamp(), &mut cache, attempts, false, probe);
+            decide(Stable, &stamp(), &mut cache, attempts, false, false, probe);
         }
         assert!(cache.entry(Stable).unwrap().quarantined);
         let mut next = stamp();
         change(&mut next);
         assert_eq!(
-            decide(Stable, &next, &mut cache, 0, false, probe),
+            decide(Stable, &next, &mut cache, 0, false, false, probe),
             Launch::Inject
         );
         assert_eq!(calls.get(), 2);
@@ -86,9 +90,78 @@ fn new_engine_or_new_exe_probes_again() {
 }
 
 #[test]
+fn crash_after_an_intended_restart_still_strikes() {
+    let mut cache = CompatCache::default();
+    let mut run = |attempts, intended| {
+        decide(
+            Stable,
+            &stamp(),
+            &mut cache,
+            attempts,
+            intended,
+            false,
+            supported,
+        )
+    };
+    assert_eq!(run(0, false), Launch::Inject);
+    assert_eq!(run(1, true), Launch::Inject);
+    assert_eq!(run(1, false), clean(Reason::BootGuard, false));
+    assert_eq!(run(0, false), Launch::Inject);
+    assert_eq!(run(1, true), Launch::Inject);
+    assert_eq!(run(1, false), clean(Reason::Quarantined, true));
+}
+
+#[test]
+fn restart_marker_is_taken_once_when_fresh_and_matching() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let version = Version::new(2, 0, 101_321);
+    let exe = home.join("phoenix-2.0.101321").join("Discord.exe");
+    let now = SystemTime::now();
+    assert!(!take_restart(home, &version, now));
+    note_restart(home, &exe, now).unwrap();
+    assert!(take_restart(home, &version, now + Duration::from_secs(5)));
+    assert!(!home.join(RESTART).exists());
+    assert!(!take_restart(home, &version, now));
+    assert!(note_restart(home, &home.join("Discord.exe"), now).is_err());
+}
+
+#[test]
+fn stale_or_foreign_restart_marker_is_ignored_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let version = Version::new(2, 0, 101_321);
+    let exe = home.join("phoenix-2.0.101321").join("Discord.exe");
+    let now = SystemTime::now();
+    note_restart(home, &exe, now).unwrap();
+    assert!(!take_restart(
+        home,
+        &version,
+        now + RESTART_WINDOW + Duration::from_secs(1)
+    ));
+    assert!(!home.join(RESTART).exists());
+    note_restart(home, &exe, now).unwrap();
+    assert!(!take_restart(home, &Version::new(2, 0, 101_322), now));
+    assert!(!home.join(RESTART).exists());
+    fs::write(home.join(RESTART), "garbage").unwrap();
+    assert!(!take_restart(home, &version, now));
+    assert!(!home.join(RESTART).exists());
+}
+
+#[test]
 fn healthy_injected_session_clears_strikes() {
     let mut cache = CompatCache::default();
-    let mut run = |attempts| decide(Stable, &stamp(), &mut cache, attempts, false, supported);
+    let mut run = |attempts| {
+        decide(
+            Stable,
+            &stamp(),
+            &mut cache,
+            attempts,
+            false,
+            false,
+            supported,
+        )
+    };
     assert_eq!(run(0), Launch::Inject);
     assert_eq!(run(1), clean(Reason::BootGuard, false));
     assert_eq!(run(0), Launch::Inject);
@@ -99,8 +172,17 @@ fn healthy_injected_session_clears_strikes() {
 #[test]
 fn starts_while_discord_is_alive_never_count_a_strike() {
     let mut cache = CompatCache::default();
-    let mut run =
-        |attempts, alive| decide(Stable, &stamp(), &mut cache, attempts, alive, supported);
+    let mut run = |attempts, alive| {
+        decide(
+            Stable,
+            &stamp(),
+            &mut cache,
+            attempts,
+            false,
+            alive,
+            supported,
+        )
+    };
     assert_eq!(run(0, false), Launch::Inject);
     for _ in 0..4 {
         assert_eq!(run(1, true), Launch::Inject);
@@ -109,7 +191,7 @@ fn starts_while_discord_is_alive_never_count_a_strike() {
     assert_eq!(entry.strikes, 0);
     assert!(entry.last_injected && !entry.quarantined);
     assert_eq!(
-        decide(Stable, &stamp(), &mut cache, 0, false, supported),
+        decide(Stable, &stamp(), &mut cache, 0, false, false, supported),
         Launch::Inject
     );
     assert_eq!(cache.entry(Stable).unwrap().strikes, 0);
@@ -118,13 +200,31 @@ fn starts_while_discord_is_alive_never_count_a_strike() {
 #[test]
 fn declined_restart_does_not_arm_a_strike() {
     let mut cache = CompatCache::default();
-    let mut run =
-        |attempts, alive| decide(Stable, &stamp(), &mut cache, attempts, alive, supported);
+    let mut run = |attempts, alive| {
+        decide(
+            Stable,
+            &stamp(),
+            &mut cache,
+            attempts,
+            false,
+            alive,
+            supported,
+        )
+    };
     assert_eq!(run(1, false), clean(Reason::BootGuard, false));
     assert_eq!(run(0, true), Launch::Inject);
     assert!(!cache.entry(Stable).unwrap().last_injected);
-    let mut run =
-        |attempts, alive| decide(Stable, &stamp(), &mut cache, attempts, alive, supported);
+    let mut run = |attempts, alive| {
+        decide(
+            Stable,
+            &stamp(),
+            &mut cache,
+            attempts,
+            false,
+            alive,
+            supported,
+        )
+    };
     assert_eq!(run(1, false), clean(Reason::BootGuard, false));
     assert_eq!(run(1, false), clean(Reason::BootGuard, false));
     assert_eq!(cache.entry(Stable).unwrap().strikes, 0);
@@ -136,16 +236,16 @@ fn accepted_restart_arms_the_next_strike() {
     cache.mark_injected(Stable);
     assert_eq!(cache, CompatCache::default());
     assert_eq!(
-        decide(Stable, &stamp(), &mut cache, 1, false, supported),
+        decide(Stable, &stamp(), &mut cache, 1, false, false, supported),
         clean(Reason::BootGuard, false)
     );
     assert_eq!(
-        decide(Stable, &stamp(), &mut cache, 0, true, supported),
+        decide(Stable, &stamp(), &mut cache, 0, false, true, supported),
         Launch::Inject
     );
     cache.mark_injected(Stable);
     assert_eq!(
-        decide(Stable, &stamp(), &mut cache, 1, false, supported),
+        decide(Stable, &stamp(), &mut cache, 1, false, false, supported),
         clean(Reason::BootGuard, false)
     );
     assert_eq!(cache.entry(Stable).unwrap().strikes, 1);
@@ -155,17 +255,25 @@ fn accepted_restart_arms_the_next_strike() {
 fn alive_discord_still_starts_clean_on_a_blocked_build() {
     let mut cache = CompatCache::default();
     for attempts in [0, 1, 0, 1] {
-        decide(Stable, &stamp(), &mut cache, attempts, false, supported);
+        decide(
+            Stable,
+            &stamp(),
+            &mut cache,
+            attempts,
+            false,
+            false,
+            supported,
+        );
     }
     assert_eq!(
-        decide(Stable, &stamp(), &mut cache, 0, true, supported),
+        decide(Stable, &stamp(), &mut cache, 0, false, true, supported),
         clean(Reason::Quarantined, false)
     );
     let unsupported = || Probe::Unsupported {
         missing: vec!["x".into()],
     };
     assert_eq!(
-        decide(Canary, &stamp(), &mut cache, 0, true, unsupported),
+        decide(Canary, &stamp(), &mut cache, 0, false, true, unsupported),
         clean(Reason::Unsupported, true)
     );
 }
@@ -184,7 +292,7 @@ fn unfinished_probe_starts_clean_once_then_probes_again() {
 
     let mut aborted = CompatCache::load(&path);
     assert!(aborted.provisional(Stable, &stamp()).is_none());
-    let launch = decide(Stable, &stamp(), &mut aborted, 0, false, || {
+    let launch = decide(Stable, &stamp(), &mut aborted, 0, false, false, || {
         panic!("probed again")
     });
     assert_eq!(launch, clean(Reason::Unfinished, true));
@@ -193,12 +301,12 @@ fn unfinished_probe_starts_clean_once_then_probes_again() {
     let again = aborted.provisional(Stable, &stamp()).unwrap();
     assert!(!again.entry(Stable).unwrap().notified);
     assert_eq!(
-        decide(Stable, &stamp(), &mut aborted, 0, false, supported),
+        decide(Stable, &stamp(), &mut aborted, 0, false, false, supported),
         Launch::Inject
     );
 
     assert_eq!(
-        decide(Stable, &stamp(), &mut cache, 0, false, supported),
+        decide(Stable, &stamp(), &mut cache, 0, false, false, supported),
         Launch::Inject
     );
     cache.save(&path).unwrap();
@@ -233,12 +341,12 @@ fn cache_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("compat.json");
     let mut cache = CompatCache::default();
-    decide(Stable, &stamp(), &mut cache, 0, false, || {
+    decide(Stable, &stamp(), &mut cache, 0, false, false, || {
         Probe::Unsupported {
             missing: vec!["a".into()],
         }
     });
-    decide(Canary, &stamp(), &mut cache, 0, false, supported);
+    decide(Canary, &stamp(), &mut cache, 0, false, false, supported);
     cache.save(&path).unwrap();
     assert_eq!(CompatCache::load(&path), cache);
 }
@@ -300,7 +408,7 @@ fn never_injected_does_not_ask() {
 #[test]
 fn mark_injected_records_the_engine() {
     let mut cache = CompatCache::default();
-    decide(Stable, &stamp(), &mut cache, 0, false, supported);
+    decide(Stable, &stamp(), &mut cache, 0, false, false, supported);
     assert_eq!(cache.entry(Stable).unwrap().injected_engine, None);
     cache.mark_injected(Stable);
     let entry = cache.entry(Stable).unwrap();
@@ -316,7 +424,7 @@ fn new_stamp_keeps_the_running_engine() {
         supported()
     };
     let mut cache = CompatCache::default();
-    decide(Stable, &stamp(), &mut cache, 0, false, probe);
+    decide(Stable, &stamp(), &mut cache, 0, false, false, probe);
     cache.mark_injected(Stable);
     let mut next = stamp();
     next.engine = "bb".into();
@@ -326,7 +434,7 @@ fn new_stamp_keeps_the_running_engine() {
         Some("aa")
     );
     assert_eq!(
-        decide(Stable, &next, &mut cache, 0, true, probe),
+        decide(Stable, &next, &mut cache, 0, false, true, probe),
         Launch::Inject
     );
     assert_eq!(calls.get(), 2);
@@ -354,13 +462,13 @@ fn first_update_after_an_injected_start_asks() {
         pending.entry(Stable).unwrap().injected_engine.as_deref(),
         Some("aa")
     );
-    decide(Stable, &next, &mut cache, 0, true, supported);
+    decide(Stable, &next, &mut cache, 0, false, true, supported);
     let entry = cache.entry(Stable).unwrap();
     assert_eq!(entry.injected_engine.as_deref(), Some("aa"));
     assert!(restart_needed(Some(entry), "bb", true));
     let mut cache = old(false);
     let pending = cache.provisional(Stable, &next).unwrap();
     assert_eq!(pending.entry(Stable).unwrap().injected_engine, None);
-    decide(Stable, &next, &mut cache, 0, true, supported);
+    decide(Stable, &next, &mut cache, 0, false, true, supported);
     assert!(!restart_needed(cache.entry(Stable), "bb", true));
 }

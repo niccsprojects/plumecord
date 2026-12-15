@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:43:26 +0100
+Subject: [PATCH] fix(new-guild-settings): follow the account in front
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              | 21 +++++
+ .../tests/plugins/new_guild_settings.rs       | 10 +++
+ plugins/new-guild-settings/src/lib.rs         | 88 +++++++------------
+ 3 files changed, 65 insertions(+), 54 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 6e7c3d48..f514a411 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -368,6 +368,7 @@ pub enum Change {
+    /// The gateway session starts, which names the account and this
+    /// device's voice session.
+    SignedIn,
++   SignedInElsewhere { server: u64 },
+    /// `user` joins voice channel `channel`, or leaves voice with `None`.
+    Voice { user: u64, channel: Option<u64> },
+    /// `user` is in voice channel `channel` with their microphone muted.
+@@ -510,6 +511,13 @@ impl MemberListUpdate {
+ struct Ready {
+    user:       ReadyUser,
+    session_id: &'static str,
++   #[serde(skip_serializing_if = "Vec::is_empty")]
++   guilds:     Vec<ReadyGuild>,
++}
++
++#[derive(Serialize)]
++struct ReadyGuild {
++   id: String,
+ }
+ 
+ #[derive(Serialize)]
+@@ -551,6 +559,19 @@ impl Change {
+                   id: ACCOUNT.to_string(),
+                },
+                session_id: SESSION,
++               guilds:     Vec::new(),
++            };
++            ("READY", serde_json::to_string(&ready))
++         },
++         Self::SignedInElsewhere { server } => {
++            let ready = Ready {
++               user:       ReadyUser {
++                  id: (ACCOUNT + 1).to_string(),
++               },
++               session_id: SESSION,
++               guilds:     vec![ReadyGuild {
++                  id: server.to_string(),
++               }],
+             };
+             ("READY", serde_json::to_string(&ready))
+          },
+diff --git a/crates/plugin-harness/tests/plugins/new_guild_settings.rs b/crates/plugin-harness/tests/plugins/new_guild_settings.rs
+index 2fe9cc9f..75fc1ebe 100644
+--- a/crates/plugin-harness/tests/plugins/new_guild_settings.rs
++++ b/crates/plugin-harness/tests/plugins/new_guild_settings.rs
+@@ -41,6 +41,16 @@ scenario!(mutes_a_server_the_account_just_joined, |app| {
+    assert_eq!(app.requests(), [quiet(true)]);
+ });
+ 
++scenario!(a_background_account_never_takes_over, |app| {
++   app.reply(quiet(true), 200);
++   app.change(Change::SignedIn);
++   app.change(Change::SignedInElsewhere { server: 700 });
++
++   app.change(NOW);
++
++   assert_eq!(app.requests(), [quiet(true)]);
++});
++
+ scenario!(nothing_is_sent_for_servers_already_joined, |app| {
+    let server = app.server().opt_in();
+    app.change(Change::SignedIn);
+diff --git a/plugins/new-guild-settings/src/lib.rs b/plugins/new-guild-settings/src/lib.rs
+index 21fd393d..06732b0f 100644
+--- a/plugins/new-guild-settings/src/lib.rs
++++ b/plugins/new-guild-settings/src/lib.rs
+@@ -165,10 +165,9 @@ enum Hook {
+ 
+ #[derive(Default)]
+ struct State {
+-   self_id:          Option<u64>,
+-   ready_subscribed: bool,
+-   known_guilds:     HashSet<u64>,
+-   in_flight:        HashSet<u64>,
++   self_id:      Option<u64>,
++   known_guilds: HashSet<u64>,
++   in_flight:    HashSet<u64>,
+ }
+ 
+ thread_local! {
+@@ -206,45 +205,38 @@ fn guild_owner(guild: &Json) -> Option<u64> {
+       .filter(|&owner| owner != 0)
+ }
+ 
+-async fn seed_known_guilds_from_cache() {
+-   let rows = match sql("SELECT k FROM guilds".to_owned(), Vec::new()).await {
+-      Ok(rows) => rows,
+-      Err(err) => {
+-         write(Level::Warn, &format!("could not read guilds cache: {err}"));
+-         return;
+-      },
+-   };
+-   let Some(col) = rows.columns.iter().position(|name| name == "k") else {
+-      return;
+-   };
+-   STATE.with_borrow_mut(|state| {
+-      for row in &rows.rows {
+-         if let Some(id) = row.get(col).and_then(cell_guild_id) {
+-            state.known_guilds.insert(id);
+-         }
+-      }
+-   });
+-}
+-
+ async fn sync_account() {
+-   if STATE.with_borrow(|state| state.ready_subscribed) {
++   let before = current_user();
++   if before.is_some() && STATE.with_borrow(|state| state.self_id == before) {
+       return;
+    }
+-   let Some(me) = current_user() else {
++   let rows = sql("SELECT k FROM guilds".to_owned(), Vec::new()).await;
++   let me = current_user();
++   if me.is_none() || before.is_some_and(|before| Some(before) != me) {
+       return;
++   }
++   let known = match rows {
++      Ok(rows) => {
++         let col = rows.columns.iter().position(|name| name == "k");
++         rows
++            .rows
++            .iter()
++            .filter_map(|row| row.get(col?).and_then(cell_guild_id))
++            .collect::<Vec<_>>()
++      },
++      Err(err) => {
++         write(Level::Warn, &format!("could not read guilds cache: {err}"));
++         Vec::new()
++      },
+    };
+-   let switched = STATE.with_borrow_mut(|state| {
+-      let switched = state.self_id.is_some_and(|prev| prev != me);
+-      if switched {
++   STATE.with_borrow_mut(|state| {
++      if state.self_id != me {
+          state.known_guilds.clear();
+          state.in_flight.clear();
++         state.self_id = me;
+       }
+-      state.self_id = Some(me);
+-      switched
++      state.known_guilds.extend(known);
+    });
+-   if switched {
+-      seed_known_guilds_from_cache().await;
+-   }
+ }
+ 
+ fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
+@@ -476,11 +468,6 @@ struct NewGuildSettings;
+ )]
+ impl Plugin for NewGuildSettings {
+    async fn init() -> Result<(), String> {
+-      STATE.with_borrow_mut(|state| {
+-         state.self_id = current_user();
+-      });
+-      seed_known_guilds_from_cache().await;
+-
+       let all = Filter {
+          channel: None,
+          guild:   None,
+@@ -489,15 +476,9 @@ impl Plugin for NewGuildSettings {
+       let mut hooks = Vec::with_capacity(3);
+       // Mobile Phoenix does not expose READY in its gateway registry; account
+       // switches are still detected via `current_user()` on guild events.
+-      let ready_subscribed = if matches!(running_on(), Platform::Android | Platform::Ios) {
+-         false
+-      } else {
++      if !matches!(running_on(), Platform::Android | Platform::Ios) {
+          hooks.push(subscribe(Hook::Ready.into(), Event::Ready.name(), all)?);
+-         true
+-      };
+-      STATE.with_borrow_mut(|state| {
+-         state.ready_subscribed = ready_subscribed;
+-      });
++      }
+       hooks.push(subscribe(
+          Hook::GuildCreate.into(),
+          Event::GuildCreate.name(),
+@@ -509,6 +490,7 @@ impl Plugin for NewGuildSettings {
+          all,
+       )?);
+       SUBSCRIPTIONS.set(hooks);
++      sync_account().await;
+       Ok(())
+    }
+ 
+@@ -516,18 +498,15 @@ impl Plugin for NewGuildSettings {
+       let json = payload.json();
+       match tag {
+          Hook::Ready => {
++            sync_account().await;
+             let me = json
+                .get("user")
+                .and_then(|user| user.get("id"))
+                .and_then(|id| id.unsigned())
+                .filter(|&id| id != 0);
+             STATE.with_borrow_mut(|state| {
+-               if let Some(me) = me {
+-                  if state.self_id.is_some_and(|prev| prev != me) {
+-                     state.known_guilds.clear();
+-                     state.in_flight.clear();
+-                  }
+-                  state.self_id = Some(me);
++               if me.is_none() || state.self_id != me {
++                  return;
+                }
+                if let Some(guilds) = json.get("guilds") {
+                   for guild in guilds.items() {
+@@ -567,7 +546,8 @@ impl Plugin for NewGuildSettings {
+             let owner_id = guild_owner(&json);
+ 
+             let expected_account = STATE.with_borrow_mut(|state| {
+-               if state.known_guilds.contains(&guild_id) || state.in_flight.contains(&guild_id) {
++               if state.self_id.is_none()
++                  || state.known_guilds.contains(&guild_id) || state.in_flight.contains(&guild_id) {
+                   return None;
+                }
+                // Mark stale joins and self-created servers as known without

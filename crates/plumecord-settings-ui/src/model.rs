@@ -4,7 +4,7 @@ use plumecord_manifest::{Backend, Grant, Index, Module, Risk, Source, Status, To
 
 use crate::search::matches;
 
-pub const ACCOUNT_RISK_WARNING: &str = "This turns on something Discord sells or restricts. Discord can see that your client is modified, and using this can put your account at risk. Turn it on anyway?";
+pub const ACCOUNT_RISK_WARNING: &str = "Discord can see that your client is modified, and using this can put your account at risk. Turn it on anyway?";
 
 const NEEDS_REVIEW: &str = "Needs review after an engine update";
 const REPLACED: &str = "Replaced by your own copy, see Plugins";
