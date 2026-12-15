@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use phoenix_runtime::Tweak;
 use plugin_harness::{App, Event, Message, Routine, scenario};
 
 const LINK: &str = "https://example.com/post?utm_source=mail&id=3";
@@ -147,6 +148,27 @@ scenario!(a_toggle_that_is_off_holds_no_hook, |app| {
 
     app.setting("NoTrack").switch(false);
     assert!(app.reports(Routine::Analytics));
+});
+
+scenario!(holds_the_rpc_server_off_only_while_no_rpc_is_on, |app| {
+    app.setting("NoTrack").switch(true);
+    assert_eq!(app.tweaks(), []);
+
+    app.setting("NoRPC").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::NoRpcServer]);
+
+    app.setting("NoRPC").switch(false);
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(keeps_working_where_the_rpc_server_cannot_be_held_off, |app| {
+    app.refuse("no-rpc-server");
+    app.setting("NoRPC").switch(true);
+    app.setting("NoTrack").switch(true);
+
+    assert_eq!(app.tweaks(), []);
+    assert!(app.running());
+    assert!(!app.reports(Routine::Analytics));
 });
 
 scenario!(blocking_makes_no_requests, |app| {

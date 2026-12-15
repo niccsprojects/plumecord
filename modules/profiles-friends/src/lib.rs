@@ -22,7 +22,7 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 const API: &str = "https://manti.vendicated.dev/api/reviewdb";
 const CLIENT_ID: u64 = 915_703_782_174_752_809;
-const CLIENT_MOD: &str = "plumecord";
+const CLIENT_MOD: &str = "fairecord";
 const PAGE_SIZE: u32 = 50;
 const MAX_LENGTH: usize = 500;
 const ERROR_COLOR: u32 = 0x00F2_3F42;

@@ -17,6 +17,7 @@ use sunbird::plugin::host::{defer, local_offset, now, sleep};
 use sunbird::plugin::messages::SendHook;
 use sunbird::plugin::settings::{self, Kind, Spec, SwitchSpec, Value};
 use sunbird::plugin::storage;
+use sunbird::plugin::tweaks;
 use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{
     Align, Button, ButtonStyle, Component, Mounted, Node, Space, Stack, Text, TextStyle, open_page,
@@ -41,6 +42,8 @@ enum Hook {
 
 const TOTALS: &str = "blocked:totals";
 const SHOW_BLOCKED: &str = "showBlocked";
+const NO_RPC: &str = "no-rpc-server";
+const NO_RPC_UNAVAILABLE: &str = "Discord's RPC server could not be turned off in this Discord build, so it starts as usual and apps can still reach it";
 const NOTHING_YET: &str = "Nothing blocked yet. Turn on a toggle and use Discord for a moment.";
 
 #[expect(
@@ -51,6 +54,7 @@ enum Held {
     NoTrack(Vec<Interceptor>),
     ClearUrls([Subscription; 2], SendHook),
     FileNames(Vec<Interceptor>),
+    NoRpc(tweaks::Held),
 }
 
 struct Page {
@@ -251,6 +255,9 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             Ok(Held::ClearUrls(rewrites, send))
         }
         Toggle::AnonymiseFileNames => Ok(Held::FileNames(file_names::hooks())),
+        Toggle::NoRPC => tweaks::take(NO_RPC)
+            .map(Held::NoRpc)
+            .map_err(|_| NO_RPC_UNAVAILABLE.into()),
     }
 }
 

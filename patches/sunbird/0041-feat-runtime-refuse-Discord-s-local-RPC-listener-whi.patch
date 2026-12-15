@@ -1,0 +1,652 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 10:26:28 +0100
+Subject: [PATCH] feat(runtime): refuse Discord's local RPC listener while a
+ plugin holds no-rpc-server
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/holds.rs |  20 ++
+ crates/runtime-desktop/src/lib.rs   |  11 +-
+ crates/runtime-desktop/src/rpc.rs   | 485 ++++++++++++++++++++++++++++
+ crates/runtime-mobile/src/lib.rs    |   3 +-
+ crates/runtime/src/platform.rs      |   2 +
+ 5 files changed, 519 insertions(+), 2 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/rpc.rs
+
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index a37989cc..2c59e049 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -61,6 +61,7 @@ pub enum Hold {
+    NoMessageFade,
+    CtrlEnterSend,
+    GifPaste,
++   NoRpcServer,
+ }
+ 
+ struct Held {
+@@ -95,6 +96,7 @@ impl Hold {
+          Self::NoMessageFade => "message fade",
+          Self::CtrlEnterSend => "message box keys",
+          Self::GifPaste => "GIF picker",
++         Self::NoRpcServer => "local RPC server",
+       }
+    }
+ }
+@@ -157,6 +159,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::GifPaste => crate::gif_paste::ready(),
+       #[cfg(not(any(x86_desktop, arm64_desktop)))]
+       Hold::GifPaste => false,
++      #[cfg(windows)]
++      Hold::NoRpcServer => crate::rpc::ready() && crate::rpc::remember(true),
++      #[cfg(not(windows))]
++      Hold::NoRpcServer => false,
+       Hold::QuickReactions(_) => reactions::ready(),
+       Hold::SoundVolume(_) => sound_volume::ready(),
+       Hold::HiddenGift => composer::hide_gift(true),
+@@ -234,6 +240,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::NativeTitlebar
+          | Hold::CtrlEnterSend
+          | Hold::GifPaste
++         | Hold::NoRpcServer
+          | Hold::StreamQuality
+          | Hold::SuperReactions
+          | Hold::HiddenCalls
+@@ -258,8 +265,21 @@ fn quick_reactions(held: &[Held]) -> Option<u8> {
+    })
+ }
+ 
++pub fn settle() {
++   remember_rpc(&HELD.lock().unwrap_or_else(PoisonError::into_inner));
++}
++
++fn remember_rpc(held: &[Held]) {
++   let wanted = held.iter().any(|entry| entry.hold == Hold::NoRpcServer);
++   #[cfg(windows)]
++   crate::rpc::remember(wanted);
++   #[cfg(not(windows))]
++   let _ = wanted;
++}
++
+ /// Sets the switches that take the whole set of holds at once.
+ fn apply(held: &[Held]) {
++   remember_rpc(held);
+    counts::hide(held.iter().filter_map(|entry| {
+       if let Hold::HiddenCount(count) = entry.hold { Some(count) } else { None }
+    }));
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 480390a1..306bafa9 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -76,6 +76,8 @@ mod recovery;
+ mod redraw;
+ #[cfg(windows)]
+ mod restart;
++#[cfg(any(windows, test))]
++mod rpc;
+ mod roles;
+ mod rows;
+ mod safe_mode;
+@@ -470,6 +472,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("restart", || restart::install(&image));
+    #[cfg(windows)]
++   feature("no_rpc_server", || rpc::install(&image, home));
++   #[cfg(windows)]
+    modal::install_redraw(&ix);
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    feature("targeted_redraw", || redraw::install(&image, &ix));
+@@ -985,6 +989,7 @@ impl Platform for Desktop {
+          Tweak::NoAnimationMessageFade if cfg!(x86_desktop) => Hold::NoMessageFade,
+          Tweak::CtrlEnterSend if cfg!(any(x86_desktop, target_os = "macos")) => Hold::CtrlEnterSend,
+          Tweak::GifPaste => Hold::GifPaste,
++         Tweak::NoRpcServer if cfg!(windows) => Hold::NoRpcServer,
+          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
+             Hold::QuickReactions(count)
+          },
+@@ -994,7 +999,8 @@ impl Platform for Desktop {
+          | Tweak::WheelLineHeight
+          | Tweak::NativeTitlebar
+          | Tweak::NoAnimationMessageFade
+-         | Tweak::CtrlEnterSend => {
++         | Tweak::CtrlEnterSend
++         | Tweak::NoRpcServer => {
+             return Err(UiRefusal::NotOnThisPlatform);
+          },
+          Tweak::NoF1 => Hold::NoF1,
+@@ -1257,6 +1263,9 @@ impl Platform for Desktop {
+          on_reload_all:    Some(Arc::new(phoenix_runtime::reload_all)),
+          on_safe_restart:  Some(Arc::new(safe_mode::restart_without_plugins)),
+       });
++      if safe_mode::reason().is_none() {
++         holds::settle();
++      }
+       if let Some(reason) = safe_mode::reason() {
+          let why = match reason {
+             safe_mode::Reason::Asked => "You restarted without plugins.",
+diff --git a/crates/runtime-desktop/src/rpc.rs b/crates/runtime-desktop/src/rpc.rs
+new file mode 100644
+index 00000000..cd061a60
+--- /dev/null
++++ b/crates/runtime-desktop/src/rpc.rs
+@@ -0,0 +1,485 @@
++use std::{
++   net::{
++      Ipv4Addr,
++      Ipv6Addr,
++   },
++   ops::RangeInclusive,
++};
++
++const PORTS: RangeInclusive<u16> = 6463..=6472;
++const PIPE: &str = "discord-ipc-";
++const AF_INET: u16 = 2;
++const AF_INET6: u16 = 23;
++
++fn refuses_address(address: &[u8]) -> bool {
++   let Some((family, rest)) = address.split_first_chunk::<2>() else {
++      return false;
++   };
++   let Some((port, rest)) = rest.split_first_chunk::<2>() else {
++      return false;
++   };
++   if !PORTS.contains(&u16::from_be_bytes(*port)) {
++      return false;
++   }
++   match u16::from_le_bytes(*family) {
++      AF_INET => {
++         rest
++            .first_chunk::<4>()
++            .is_some_and(|ip| Ipv4Addr::from(*ip).is_loopback())
++      },
++      AF_INET6 => {
++         rest
++            .get(4..20)
++            .and_then(|ip| <[u8; 16]>::try_from(ip).ok())
++            .is_some_and(|ip| Ipv6Addr::from(ip).to_canonical().is_loopback())
++      },
++      _ => false,
++   }
++}
++
++fn refuses_pipe(name: &[u16]) -> bool {
++   let name = String::from_utf16_lossy(name)
++      .to_ascii_lowercase()
++      .replace('/', "\\");
++   [r"\\.\pipe\", r"\\?\pipe\"]
++      .iter()
++      .find_map(|local| name.strip_prefix(local))
++      .is_some_and(|pipe| pipe.starts_with(PIPE))
++}
++
++#[cfg(windows)]
++pub use hook::{
++   install,
++   ready,
++   remember,
++};
++
++#[cfg(windows)]
++mod hook {
++   use std::{
++      ffi::c_void,
++      fs,
++      path::{
++         Path,
++         PathBuf,
++      },
++      ptr::null,
++      slice,
++      sync::{
++         OnceLock,
++         atomic::{
++            AtomicBool,
++            AtomicUsize,
++            Ordering,
++         },
++      },
++   };
++
++   use phoenix_hook::image::Image;
++
++   use super::{
++      refuses_address,
++      refuses_pipe,
++   };
++
++   const FLAG: &str = "no-rpc-server";
++   const LONGEST_ADDRESS: usize = 28;
++   const LONGEST_NAME: usize = 64;
++   const SOL_SOCKET: i32 = 0xFFFF;
++   const SO_TYPE: i32 = 0x1008;
++   const SOCK_STREAM: i32 = 1;
++   const SOCKET_KIND_LEN: i32 = 4;
++   const SOCKET_ERROR: i32 = -1;
++   const WSAEADDRINUSE: i32 = 10048;
++   const ERROR_ACCESS_DENIED: u32 = 5;
++   const INVALID_HANDLE: *mut c_void = usize::MAX as *mut c_void;
++   const PE32_PLUS: u16 = 0x020B;
++   const OPTIONAL_HEADER: usize = 24;
++   const IMPORT_DIRECTORY: usize = OPTIONAL_HEADER + 120;
++   const DESCRIPTOR: usize = 20;
++   const BY_ORDINAL: usize = 1 << 63;
++   const BIND_ORDINAL: usize = 2;
++
++   type Bind = unsafe extern "system" fn(usize, *const u8, i32) -> i32;
++   type CreateNamedPipe = unsafe extern "system" fn(
++      *const u16,
++      u32,
++      u32,
++      u32,
++      u32,
++      u32,
++      u32,
++      *const c_void,
++   ) -> *mut c_void;
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn GetModuleHandleW(name: *const u16) -> *mut c_void;
++      fn SetLastError(code: u32);
++   }
++
++   #[link(name = "ws2_32")]
++   unsafe extern "system" {
++      fn WSASetLastError(code: i32);
++      fn getsockopt(socket: usize, level: i32, name: i32, value: *mut u8, len: *mut i32) -> i32;
++   }
++
++   static HOME: OnceLock<PathBuf> = OnceLock::new();
++   static WANTED: AtomicBool = AtomicBool::new(false);
++   static READY: AtomicBool = AtomicBool::new(false);
++   static BIND: AtomicUsize = AtomicUsize::new(0);
++   static CREATE_NAMED_PIPE: AtomicUsize = AtomicUsize::new(0);
++
++   pub fn ready() -> bool {
++      READY.load(Ordering::Relaxed)
++   }
++
++   pub fn remember(on: bool) -> bool {
++      if WANTED.swap(on, Ordering::Relaxed) == on {
++         return true;
++      }
++      let Some(home) = HOME.get() else {
++         return false;
++      };
++      let flag = home.join(FLAG);
++      let outcome = if on {
++         fs::write(&flag, "")
++      } else {
++         fs::remove_file(&flag)
++      };
++      if let Err(err) = &outcome {
++         WANTED.store(!on, Ordering::Relaxed);
++         log::warn!(
++            "could not remember the local RPC switch in {}: {err}",
++            flag.display()
++         );
++      }
++      outcome.is_ok()
++   }
++
++   pub fn install(image: &Image<'static>, home: &Path) {
++      let wanted = home.join(FLAG).exists();
++      let _ = HOME.set(home.to_path_buf());
++      WANTED.store(wanted, Ordering::Relaxed);
++      match place(image, wanted) {
++         Ok(()) => READY.store(true, Ordering::Relaxed),
++         Err(err) => log::warn!("Discord's local RPC server stays as shipped: {err}"),
++      }
++   }
++
++   pub(super) fn own_base() -> usize {
++      unsafe { GetModuleHandleW(null()) }.addr()
++   }
++
++   pub(super) fn place(image: &Image<'static>, wanted: bool) -> Result<(), String> {
++      let base = own_base();
++      let bind = slots(image, base, "ws2_32.dll", "bind", Some(BIND_ORDINAL));
++      let pipe = slots(image, base, "kernel32.dll", "CreateNamedPipeW", None);
++      let original = |slots: &[usize]| slots.first().and_then(|slot| image.read_usize(*slot));
++      let (Some(bind_now), Some(pipe_now)) = (original(&bind), original(&pipe)) else {
++         return Err("its bind and CreateNamedPipeW imports were not found".to_owned());
++      };
++      if !wanted {
++         return Ok(());
++      }
++      BIND.store(bind_now, Ordering::Relaxed);
++      CREATE_NAMED_PIPE.store(pipe_now, Ordering::Relaxed);
++      let writes: Vec<_> = bind
++         .iter()
++         .map(|slot| (*slot, bind_detour as Bind as usize))
++         .chain(
++            pipe
++               .iter()
++               .map(|slot| (*slot, pipe_detour as CreateNamedPipe as usize)),
++         )
++         .collect();
++      unsafe { image.swap_words(&writes) }
++         .map(|_| log::info!("rpc: Discord's local RPC server is refused for this start"))
++         .map_err(|err| err.to_string())
++   }
++
++   fn import_directory(base: usize) -> Option<usize> {
++      if base == 0 {
++         return None;
++      }
++      let header = base + unsafe { ((base + 0x3C) as *const u32).read_unaligned() } as usize;
++      let magic = unsafe { ((header + OPTIONAL_HEADER) as *const u16).read_unaligned() };
++      let rva = unsafe { ((header + IMPORT_DIRECTORY) as *const u32).read_unaligned() } as usize;
++      (magic == PE32_PLUS && rva != 0).then_some(base + rva)
++   }
++
++   fn named(image: &Image<'_>, at: usize, name: &str) -> bool {
++      image
++         .read(at, name.len() + 1)
++         .and_then(|found| found.split_last())
++         .is_some_and(|(end, found)| *end == 0 && found.eq_ignore_ascii_case(name.as_bytes()))
++   }
++
++   pub(super) fn slots(
++      image: &Image<'_>,
++      base: usize,
++      library: &str,
++      symbol: &str,
++      ordinal: Option<usize>,
++   ) -> Vec<usize> {
++      let mut found = Vec::new();
++      let Some(mut descriptor) = import_directory(base) else {
++         return found;
++      };
++      while let Some(entry) = image.read(descriptor, DESCRIPTOR) {
++         let field = |at: usize| {
++            entry
++               .get(at..at + 4)
++               .and_then(|field| field.try_into().ok())
++               .map_or(0, u32::from_le_bytes) as usize
++         };
++         let (lookup, name, thunks) = (field(0), field(12), field(16));
++         if name == 0 || thunks == 0 {
++            break;
++         }
++         if lookup != 0 && named(image, base + name, library) {
++            let imports = (0..)
++               .map(|index| index * size_of::<usize>())
++               .map_while(|at| {
++                  Some((
++                     at,
++                     image.read_usize(base + lookup + at).filter(|by| *by != 0)?,
++                  ))
++               });
++            found.extend(imports.filter_map(|(at, by)| {
++               let wanted = if by & BY_ORDINAL == 0 {
++                  named(image, base + by + 2, symbol)
++               } else {
++                  ordinal == Some(by & 0xFFFF)
++               };
++               wanted.then_some(base + thunks + at)
++            }));
++         }
++         descriptor += DESCRIPTOR;
++      }
++      found
++   }
++
++   fn listens(socket: usize) -> bool {
++      let mut kind = 0i32;
++      let mut len = SOCKET_KIND_LEN;
++      let read = unsafe {
++         getsockopt(
++            socket,
++            SOL_SOCKET,
++            SO_TYPE,
++            (&raw mut kind).cast(),
++            &raw mut len,
++         )
++      };
++      read == 0 && kind == SOCK_STREAM
++   }
++
++   unsafe extern "system" fn bind_detour(socket: usize, address: *const u8, len: i32) -> i32 {
++      let seen = usize::try_from(len).unwrap_or(0).min(LONGEST_ADDRESS);
++      if !address.is_null()
++         && refuses_address(unsafe { slice::from_raw_parts(address, seen) })
++         && listens(socket)
++      {
++         log::info!("rpc: refused a port Discord's local RPC server asked for");
++         unsafe { WSASetLastError(WSAEADDRINUSE) };
++         return SOCKET_ERROR;
++      }
++      let original = unsafe { std::mem::transmute::<usize, Bind>(BIND.load(Ordering::Relaxed)) };
++      unsafe { original(socket, address, len) }
++   }
++
++   unsafe extern "system" fn pipe_detour(
++      name: *const u16,
++      open: u32,
++      mode: u32,
++      instances: u32,
++      outgoing: u32,
++      incoming: u32,
++      timeout: u32,
++      security: *const c_void,
++   ) -> *mut c_void {
++      if !name.is_null() {
++         let len = (0..LONGEST_NAME)
++            .find(|at| unsafe { name.add(*at).read() } == 0)
++            .unwrap_or(LONGEST_NAME);
++         if refuses_pipe(unsafe { slice::from_raw_parts(name, len) }) {
++            log::info!("rpc: refused a pipe Discord's local RPC server asked for");
++            unsafe { SetLastError(ERROR_ACCESS_DENIED) };
++            return INVALID_HANDLE;
++         }
++      }
++      let original = unsafe {
++         std::mem::transmute::<usize, CreateNamedPipe>(CREATE_NAMED_PIPE.load(Ordering::Relaxed))
++      };
++      unsafe {
++         original(
++            name, open, mode, instances, outgoing, incoming, timeout, security,
++         )
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      refuses_address,
++      refuses_pipe,
++   };
++
++   fn v4(ip: [u8; 4], port: u16) -> Vec<u8> {
++      [&[2, 0][..], &port.to_be_bytes(), &ip, &[0; 8]].concat()
++   }
++
++   fn v6(ip: [u8; 16], port: u16) -> Vec<u8> {
++      [&[23, 0][..], &port.to_be_bytes(), &[0; 4], &ip, &[0; 4]].concat()
++   }
++
++   fn pipe(name: &str) -> bool {
++      refuses_pipe(&name.encode_utf16().collect::<Vec<_>>())
++   }
++
++   #[test]
++   fn refuses_every_rpc_port_on_loopback_and_no_other() {
++      for port in 6463..=6472 {
++         assert!(refuses_address(&v4([127, 0, 0, 1], port)), "{port}");
++      }
++      for port in [0, 80, 443, 6462, 6473, 16463] {
++         assert!(!refuses_address(&v4([127, 0, 0, 1], port)), "{port}");
++      }
++      assert!(refuses_address(&v4([127, 8, 0, 9], 6463)));
++   }
++
++   #[test]
++   fn leaves_other_addresses_on_the_rpc_ports_alone() {
++      assert!(!refuses_address(&v4([0, 0, 0, 0], 6463)));
++      assert!(!refuses_address(&v4([192, 168, 1, 20], 6463)));
++      assert!(!refuses_address(&v6([0; 16], 6463)));
++   }
++
++   #[test]
++   fn refuses_the_rpc_ports_on_loopback_over_ipv6() {
++      let mut local = [0; 16];
++      local[15] = 1;
++      assert!(refuses_address(&v6(local, 6472)));
++      assert!(!refuses_address(&v6(local, 6473)));
++      let mut mapped = [0; 16];
++      mapped[10..].copy_from_slice(&[0xFF, 0xFF, 127, 0, 0, 1]);
++      assert!(refuses_address(&v6(mapped, 6463)));
++   }
++
++   #[test]
++   fn leaves_short_and_unknown_addresses_alone() {
++      assert!(!refuses_address(&[]));
++      assert!(!refuses_address(&[2, 0, 0x19]));
++      assert!(!refuses_address(&v4([127, 0, 0, 1], 6463)[..6]));
++      assert!(!refuses_address(&v6([0; 16], 6463)[..12]));
++      let mut unix = v4([127, 0, 0, 1], 6463);
++      unix[0] = 1;
++      assert!(!refuses_address(&unix));
++   }
++
++   #[test]
++   fn refuses_every_discord_ipc_pipe() {
++      for slot in 0..10 {
++         assert!(pipe(&format!(r"\\.\pipe\discord-ipc-{slot}")), "{slot}");
++      }
++      assert!(pipe(r"\\?\pipe\discord-ipc-0"));
++      assert!(pipe(r"\\.\PIPE\Discord-IPC-3"));
++      assert!(pipe("//./pipe/discord-ipc-0"));
++   }
++
++   #[test]
++   fn leaves_every_other_pipe_alone() {
++      assert!(!pipe(""));
++      assert!(!pipe("discord-ipc-0"));
++      assert!(!pipe(r"\\.\pipe\discord-ipc"));
++      assert!(!pipe(r"\\.\pipe\discord"));
++      assert!(!pipe(r"\\.\pipe\my-discord-ipc-0"));
++      assert!(!pipe(r"\\.\pipe\sub\discord-ipc-0"));
++      assert!(!pipe(r"\\server\pipe\discord-ipc-0"));
++      assert!(!pipe(r"\\.\pipe\mojo.1234.5678"));
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn finds_the_imports_of_the_running_program() {
++      use phoenix_hook::image::Image;
++
++      let image = unsafe { Image::loaded() }
++         .into_iter()
++         .next()
++         .expect("the test program is loaded");
++      let base = super::hook::own_base();
++      let found = super::hook::slots(&image, base, "KERNEL32.DLL", "GetModuleHandleW", None);
++      assert!(!found.is_empty());
++      assert!(
++         found
++            .iter()
++            .all(|slot| image.read_usize(*slot).is_some_and(|to| to != 0))
++      );
++      assert!(super::hook::slots(&image, base, "kernel32.dll", "NoSuchImport", None).is_empty());
++      assert!(super::hook::slots(&image, base, "nosuch.dll", "GetModuleHandleW", None).is_empty());
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn refuses_the_listener_of_the_running_program_and_nothing_else() {
++      use std::{
++         ffi::c_void,
++         io::ErrorKind,
++         net::{
++            TcpListener,
++            UdpSocket,
++         },
++      };
++
++      use phoenix_hook::image::Image;
++
++      #[link(name = "kernel32")]
++      unsafe extern "system" {
++         fn CreateNamedPipeW(
++            name: *const u16,
++            open: u32,
++            mode: u32,
++            instances: u32,
++            outgoing: u32,
++            incoming: u32,
++            timeout: u32,
++            security: *const c_void,
++         ) -> *mut c_void;
++         fn CloseHandle(handle: *mut c_void) -> i32;
++      }
++
++      let create = |name: &str| {
++         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
++         let handle =
++            unsafe { CreateNamedPipeW(name.as_ptr(), 3, 0, 1, 512, 512, 0, std::ptr::null()) };
++         let made = handle.addr() != usize::MAX;
++         if made {
++            unsafe { CloseHandle(handle) };
++         }
++         (made, std::io::Error::last_os_error().kind())
++      };
++      let free: Vec<u16> = (6463..=6472)
++         .filter(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
++         .collect();
++      let ours = format!(r"\\.\pipe\discord-ipc-test-{}", std::process::id());
++      assert!(create(&ours).0);
++
++      let image = unsafe { Image::loaded() }
++         .into_iter()
++         .next()
++         .expect("the test program is loaded");
++      super::hook::place(&image, true).expect("the hooks are placed");
++
++      for port in free {
++         let refused = TcpListener::bind(("127.0.0.1", port)).expect_err("the port is refused");
++         assert_eq!(refused.kind(), ErrorKind::AddrInUse, "{port}");
++         assert!(UdpSocket::bind(("127.0.0.1", port)).is_ok(), "{port}");
++      }
++      assert!(TcpListener::bind("127.0.0.1:0").is_ok());
++      assert_eq!(create(&ours), (false, ErrorKind::PermissionDenied));
++      assert!(create(&format!(r"\\.\pipe\sunbird-test-{}", std::process::id())).0);
++   }
++}
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 7af7c6e9..9b7d58d8 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -309,7 +309,8 @@ impl Platform for Mobile {
+          | Tweak::WheelLineHeight
+          | Tweak::NoAnimationMessageFade
+          | Tweak::CtrlEnterSend
+-         | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
++         | Tweak::GifPaste
++         | Tweak::NoRpcServer => Err(UiRefusal::NotOnThisPlatform),
+       }
+    }
+ 
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 7ef89569..eafe506f 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -158,6 +158,7 @@ pub enum Tweak {
+    /// A GIF chosen in the picker goes into the message box instead of being
+    /// sent.
+    GifPaste,
++   NoRpcServer,
+    /// The message hover bar shows this many quick reactions.
+    QuickReactions(u8),
+    /// Discord's own sounds play at this percentage of their volume.
+@@ -197,6 +198,7 @@ impl FromStr for Tweak {
+          "no-animation-message-fade" => Self::NoAnimationMessageFade,
+          "ctrl-enter-send" => Self::CtrlEnterSend,
+          "gif-paste" => Self::GifPaste,
++         "no-rpc-server" => Self::NoRpcServer,
+          _ => {
+             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
+                return percent.parse().map(Self::SoundVolume).map_err(drop);
