@@ -94,19 +94,86 @@ scenario!(toggle_off_lets_deletes_through, |app| {
     assert_eq!(drawn(app, 900), []);
 });
 
-scenario!(remove_row_takes_the_message_away, |app| {
+fn edit_logged(app: &App, id: u64) -> Message {
+    let message = Message::new(id).saying("first");
+    app.gateway(Event::MessageCreate, &message);
+    app.gateway(Event::MessageUpdate, &Message::new(id).saying("second"));
+    assert!(!history(app, id).is_empty());
+    message
+}
+
+scenario!(remove_history_row_is_hidden_on_a_plain_message, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900).saying("nothing happened");
+    app.gateway(Event::MessageCreate, &message);
+
+    assert!(!app.action_labeled(REMOVE_HISTORY).shown_on(&message));
+});
+
+scenario!(remove_history_lets_only_that_delete_through, |app| {
     app.setting("MessageLogger").switch(true);
     let message = Message::new(900).saying("see you tomorrow");
-    app.gateway(Event::MessageCreate, &message);
-    assert!(app.receive(Event::MessageDelete, &message).is_none());
-    assert!(shows_deleted(app, 900));
-    let row = app.action_labeled("Remove Deleted Message");
+    let other = Message::new(901).saying("lunch at noon");
+    for kept in [&message, &other] {
+        app.gateway(Event::MessageCreate, kept);
+        assert!(app.receive(Event::MessageDelete, kept).is_none());
+    }
+    let row = app.action_labeled(REMOVE_HISTORY);
     assert!(row.shown_on(&message));
 
     row.press(&message);
 
+    assert!(app.edited().is_some(), "the delete never reached Discord");
+    assert!(!shows_deleted(app, 900), "{:?}", drawn(app, 900));
+    assert!(!row.shown_on(&message));
+    assert!(shows_deleted(app, 901), "{:?}", drawn(app, 901));
+    assert!(row.shown_on(&other));
+});
+
+scenario!(remove_history_drops_only_that_messages_edits, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = edit_logged(app, 900);
+    let other = edit_logged(app, 901);
+    let row = app.action_labeled(REMOVE_HISTORY);
+    assert!(row.shown_on(&message));
+
+    row.press(&message);
+
+    assert_eq!(history(app, 900), Vec::<String>::new());
     assert!(!shows_deleted(app, 900));
     assert!(!row.shown_on(&message));
+    assert!(!history(app, 901).is_empty());
+    assert!(row.shown_on(&other));
+});
+
+scenario!(remove_history_is_gone_after_a_restart, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = in_known_channel(app, 900);
+    delete_logged(app, &message);
+    let server = app.server();
+    let other = Message::new(901)
+        .in_server(server)
+        .in_channel(server.channel().id())
+        .saying("lunch at noon");
+    app.cache(&other);
+    delete_logged(app, &other);
+
+    app.action_labeled(REMOVE_HISTORY).press(&message);
+    app.elapse(SAVE_WAIT);
+    app.restart();
+
+    assert!(!shows_deleted(app, 900), "{:?}", drawn(app, 900));
+    assert!(shows_deleted(app, 901), "{:?}", drawn(app, 901));
+});
+
+scenario!(clear_log_in_settings_still_asks_first, |app| {
+    app.setting("MessageLogger").switch(true);
+    delete_logged(app, &in_known_channel(app, 900));
+    app.pick(1);
+
+    app.setting("clearSaved").press();
+
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
 });
 
 scenario!(turning_the_logger_off_lets_kept_deletes_through, |app| {

@@ -11,11 +11,11 @@ use sunbird::plugin::json::Value as Json;
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
 use sunbird::plugin::storage;
-use sunbird::plugin::types::Place;
+use sunbird::plugin::types::{Icon, Place};
 use sunbird::plugin::ui::{
-    Action as Row, Align, Button, ButtonStyle, Choice, Component, Image, Input, InputStyle,
-    MenuTarget, MessageAction, Mounted, Node, ProfileTab, Space, Stack, Text, TextStyle,
-    add_menu_action, add_profile_tab, choose, open_page, toast,
+    Action as Row, Align, Badge as Pill, Button, ButtonStyle, Choice, Component, Image, Input,
+    InputStyle, MenuTarget, MessageAction, Mounted, Node, ProfileTab, Scroll, Space, Stack, Text,
+    TextStyle, add_menu_action, add_profile_tab, choose, mount, open_page, toast,
 };
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
@@ -26,11 +26,26 @@ const CLIENT_MOD: &str = "fairecord";
 const PAGE_SIZE: u32 = 50;
 const MAX_LENGTH: usize = 500;
 const ERROR_COLOR: u32 = 0x00F2_3F42;
+const POSITIVE_COLOR: u32 = 0x0023_A55A;
+const AVATAR: u32 = 40;
+const BADGE: u32 = 16;
+const BADGE_HOST: &str = "https://badges.vencord.dev/";
+const UP_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3l9 10h-5v8H8v-8H3z"/></svg>"#;
+const DOWN_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 21l9-10h-5V3H8v8H3z"/></svg>"#;
+const REPORT_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 2h2.5v20H4zM8 3h13l-3.5 5.5L21 14H8z"/></svg>"#;
+const BLOCK_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM6.2 7.9A7.2 7.2 0 0 0 16.1 17.8zM7.9 6.2l9.9 9.9A7.2 7.2 0 0 0 7.9 6.2z"/></svg>"#;
+const DELETE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 2h6l1 2h5v2.5H3V4h5zM5 8.5h14L18 22H6z"/></svg>"#;
+const LIST_HEIGHT: u32 = 420;
+const DEFAULT_AVATARS: u64 = 6;
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 const WARNING_FLAG: u32 = 2;
 const RELATIONSHIP_BLOCKED: u64 = 2;
 const SYSTEM_REVIEW: u32 = 3;
 const TAB: u32 = 1;
 const SERVER_ROW: u32 = 2;
+const USER_ROW: u32 = 3;
 const FIRST_TAG: u32 = 0x1000;
 
 const SHOW_WARNING: &str = "showWarning";
@@ -57,6 +72,7 @@ struct Sender {
 #[derive(sunbird_sdk::FromJson, Clone, Debug)]
 struct Badge {
     name: String,
+    icon: Option<String>,
 }
 
 #[derive(sunbird_sdk::FromJson, Clone, Debug)]
@@ -78,12 +94,6 @@ struct ReviewsPage {
     review_count: Option<u32>,
     #[json(rename = "hasNextPage")]
     has_next_page: Option<bool>,
-}
-
-#[derive(sunbird_sdk::FromJson, Default, Debug)]
-struct RatingReply {
-    #[json(default)]
-    rating: Option<f64>,
 }
 
 #[derive(sunbird_sdk::FromJson, Default, Debug)]
@@ -160,6 +170,7 @@ enum Press {
 #[derive(Clone, Copy)]
 enum Spot {
     Profile,
+    Person,
     Server,
 }
 
@@ -170,7 +181,6 @@ struct View {
     children: Vec<Node>,
     draft: String,
     page: Option<ReviewsPage>,
-    rating: Option<f64>,
     votes: Option<HashMap<u64, bool>>,
     offset: u32,
     notice: Option<String>,
@@ -180,6 +190,7 @@ struct View {
 struct Held {
     tab: ProfileTab,
     _row: Option<Row>,
+    _person: Option<Row>,
 }
 
 thread_local! {
@@ -336,7 +347,7 @@ async fn blocked_users() -> HashSet<String> {
         .collect()
 }
 
-type Loaded = (ReviewsPage, Option<f64>, Option<HashMap<u64, bool>>);
+type Loaded = (ReviewsPage, Option<HashMap<u64, bool>>);
 
 async fn load(account: u64, target: u64, offset: u32) -> Result<Loaded, String> {
     let flags = if flag(SHOW_WARNING) { 0 } else { WARNING_FLAG };
@@ -347,17 +358,8 @@ async fn load(account: u64, target: u64, offset: u32) -> Result<Loaded, String> 
         None,
     )
     .await?;
-    let rating = call::<RatingReply>(
-        account,
-        &format!("/users/{target}/rating"),
-        Method::Get,
-        None,
-    )
-    .await
-    .unwrap_or_default()
-    .rating;
     if token(account).is_none() {
-        return Ok((page, rating, None));
+        return Ok((page, None));
     }
     let votes = call::<VotesReply>(
         account,
@@ -375,7 +377,7 @@ async fn load(account: u64, target: u64, offset: u32) -> Result<Loaded, String> 
             .filter_map(|vote| Some((vote.review_id_a.or(vote.review_id_b)?, vote.is_upvote)))
             .collect()
     });
-    Ok((page, rating, votes))
+    Ok((page, votes))
 }
 
 async fn reload() {
@@ -406,9 +408,8 @@ async fn reload() {
             view.blocked = blocked;
         }
         match loaded {
-            Ok((page, rating, votes)) => {
+            Ok((page, votes)) => {
                 view.page = Some(page);
-                view.rating = rating;
                 view.votes = votes;
             }
             Err(err) => view.notice = Some(format!("Couldn't load reviews: {err}")),
@@ -423,7 +424,7 @@ async fn open(target: u64, place: Spot) {
         return;
     }
     forget_view();
-    let shown = column().and_then(|root| {
+    let shown = column(Space::Md, Align::Stretch).and_then(|root| {
         let loading = text("Loading…", TextStyle::Muted, None)?;
         root.insert(&loading, None);
         let mounted = match place {
@@ -434,6 +435,7 @@ async fn open(target: u64, place: Spot) {
                         .map(|held| held.tab.show(target, &root))
                 })
                 .ok_or_else(|| TURNED_OFF.to_owned())?,
+            Spot::Person => open_page("Reviews", &root),
             Spot::Server => open_page("Server reviews", &root),
         }
         .map_err(|err| err.name().to_owned())?;
@@ -444,7 +446,6 @@ async fn open(target: u64, place: Spot) {
             children: vec![loading],
             draft: String::new(),
             page: None,
-            rating: None,
             votes: None,
             offset: 0,
             notice: None,
@@ -476,6 +477,33 @@ fn text(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, Strin
     )
 }
 
+fn hint(node: Node, names: &[&str]) -> Node {
+    for name in names {
+        let _ = mount(&format!("hint:{name}"), &node);
+    }
+    node
+}
+
+fn glyph(
+    label: &str,
+    svg: &str,
+    style: ButtonStyle,
+    tint: Option<&str>,
+    tag: u32,
+) -> Result<Node, String> {
+    let node = make(
+        tag,
+        &Component::Button(Button {
+            label: label.to_owned(),
+            icon: Some(Icon::Svg(svg.to_owned())),
+            style,
+            active: tint.is_some() && style != ButtonStyle::Danger,
+            disabled: false,
+        }),
+    )?;
+    Ok(hint(hint(node, &["icon"]), tint.as_slice()))
+}
+
 fn button(label: &str, style: ButtonStyle, active: bool, tag: u32) -> Result<Node, String> {
     make(
         tag,
@@ -489,20 +517,26 @@ fn button(label: &str, style: ButtonStyle, active: bool, tag: u32) -> Result<Nod
     )
 }
 
-const fn stack() -> Stack {
-    Stack {
-        gap: Space::Sm,
-        align: Align::Start,
-        wrap: false,
-    }
+fn column(gap: Space, align: Align) -> Result<Node, String> {
+    make(
+        next_tag(),
+        &Component::Column(Stack {
+            gap,
+            align,
+            wrap: false,
+        }),
+    )
 }
 
-fn column() -> Result<Node, String> {
-    make(next_tag(), &Component::Column(stack()))
-}
-
-fn row(children: &[Node]) -> Result<Node, String> {
-    let row = make(next_tag(), &Component::Row(stack()))?;
+fn row(gap: Space, wrap: bool, children: &[Node]) -> Result<Node, String> {
+    let row = make(
+        next_tag(),
+        &Component::Row(Stack {
+            gap,
+            align: Align::Center,
+            wrap,
+        }),
+    )?;
     for child in children {
         row.insert(child, None);
     }
@@ -524,7 +558,12 @@ fn date(timestamp: u64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + u64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
+    let name = usize::try_from(month - 1)
+        .ok()
+        .and_then(|index| MONTHS.get(index))
+        .copied()
+        .unwrap_or_default();
+    format!("{day} {name} {year}")
 }
 
 fn discord_picture(url: &str) -> bool {
@@ -536,184 +575,298 @@ fn discord_picture(url: &str) -> bool {
     .any(|host| url.starts_with(host))
 }
 
+fn avatar(sender: &Sender) -> Result<Node, String> {
+    let url = sender
+        .profile_photo
+        .as_deref()
+        .filter(|url| discord_picture(url))
+        .map_or_else(
+            || {
+                let id = sender.discord_id.parse::<u64>().unwrap_or_default();
+                format!(
+                    "https://cdn.discordapp.com/embed/avatars/{}.png",
+                    (id >> 22) % DEFAULT_AVATARS
+                )
+            },
+            str::to_owned,
+        );
+    make(
+        next_tag(),
+        &Component::Image(Image {
+            url,
+            width: AVATAR,
+            height: AVATAR,
+        }),
+    )
+    .map(|node| hint(node, &["round"]))
+}
+
+fn badge(badge: &Badge) -> Result<Node, String> {
+    let Some(url) = badge
+        .icon
+        .as_deref()
+        .filter(|url| discord_picture(url) || url.starts_with(BADGE_HOST))
+    else {
+        return tag(&badge.name);
+    };
+    make(
+        next_tag(),
+        &Component::Image(Image {
+            url: url.to_owned(),
+            width: BADGE,
+            height: BADGE,
+        }),
+    )
+    .or_else(|_| tag(&badge.name))
+}
+
+fn tag(name: &str) -> Result<Node, String> {
+    Node::create_badge(
+        next_tag(),
+        &Pill {
+            text: name.to_owned(),
+            color: None,
+        },
+    )
+    .or_else(|_| text(name, TextStyle::Label, None))
+}
+
+fn actions(review: &Review, view: &View, me: Option<u64>) -> Result<Node, String> {
+    if me.is_some_and(|me| me.to_string() == review.sender.discord_id) {
+        let delete = glyph(
+            "Delete",
+            DELETE_ICON,
+            ButtonStyle::Danger,
+            Some("danger"),
+            register(Press::Delete(review.id)),
+        )?;
+        return row(Space::None, false, &[delete]).map(|bar| hint(bar, &["hover"]));
+    }
+    let vote = view
+        .votes
+        .as_ref()
+        .and_then(|votes| votes.get(&review.id).copied());
+    let color = vote.map(|up| if up { POSITIVE_COLOR } else { ERROR_COLOR });
+    let votes = row(
+        Space::Xs,
+        false,
+        &[
+            glyph(
+                "▲",
+                UP_ICON,
+                ButtonStyle::Secondary,
+                (vote == Some(true)).then_some("positive"),
+                register(Press::Vote(review.id, true)),
+            )?,
+            hint(
+                text(&review.score.to_string(), TextStyle::Muted, color)?,
+                &["text-sm"],
+            ),
+            glyph(
+                "▼",
+                DOWN_ICON,
+                ButtonStyle::Secondary,
+                (vote == Some(false)).then_some("danger"),
+                register(Press::Vote(review.id, false)),
+            )?,
+        ],
+    )?;
+    let moderation = row(
+        Space::None,
+        false,
+        &[
+            glyph(
+                "Report",
+                REPORT_ICON,
+                ButtonStyle::Secondary,
+                None,
+                register(Press::Report(review.id)),
+            )?,
+            glyph(
+                "Block",
+                BLOCK_ICON,
+                ButtonStyle::Secondary,
+                None,
+                register(Press::Block(
+                    review.sender.discord_id.clone(),
+                    review.sender.username.clone(),
+                )),
+            )?,
+        ],
+    )?;
+    row(Space::Xs, false, &[votes, moderation]).map(|bar| hint(bar, &["hover"]))
+}
+
 fn review_node(
     review: &Review,
     view: &View,
     me: Option<u64>,
     signed_in: bool,
 ) -> Result<Node, String> {
-    let entry = column()?;
-    let title = column()?;
-    title.insert(
-        &text(&review.sender.username, TextStyle::Label, None)?,
-        None,
-    );
+    let name = text(&review.sender.username, TextStyle::Body, None)?;
+    let mut named = vec![hint(name, &["message-name"])];
+    for shown in &review.sender.badges {
+        named.push(badge(shown)?);
+    }
+    let mut title = vec![row(Space::Xs, false, &named)?];
     if !flag(HIDE_TIMESTAMPS) && review.timestamp != 0 {
-        title.insert(
-            &text(&date(review.timestamp), TextStyle::Muted, None)?,
-            None,
-        );
+        let written = text(&date(review.timestamp), TextStyle::Label, None)?;
+        title.push(hint(written, &["message-time"]));
     }
-    let mut top = Vec::new();
-    if let Some(url) = review
-        .sender
-        .profile_photo
-        .as_deref()
-        .filter(|url| discord_picture(url))
-    {
-        top.push(make(
-            next_tag(),
-            &Component::Image(Image {
-                url: url.to_owned(),
-                width: 32,
-                height: 32,
-            }),
-        )?);
-    }
-    top.push(title);
-    entry.insert(&row(&top)?, None);
+    let said = column(Space::None, Align::Start)?;
+    said.insert(&row(Space::Sm, true, &title)?, None);
     if !review.comment.is_empty() {
-        entry.insert(&text(&review.comment, TextStyle::Body, None)?, None);
+        let comment = text(&review.comment, TextStyle::Body, None)?;
+        said.insert(&hint(comment, &["message-body"]), None);
     }
-    if !review.sender.badges.is_empty() {
-        let names = review
-            .sender
-            .badges
-            .iter()
-            .map(|badge| badge.name.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        entry.insert(&text(&names, TextStyle::Muted, None)?, None);
+    let entry = make(
+        next_tag(),
+        &Component::Row(Stack {
+            gap: Space::Lg,
+            align: Align::Start,
+            wrap: false,
+        }),
+    )
+    .map(|node| hint(node, &["message"]))?;
+    entry.insert(&avatar(&review.sender)?, None);
+    entry.insert(&said, None);
+    if signed_in && review.id != 0 {
+        entry.insert(&actions(review, view, me)?, None);
     }
-    if !signed_in || review.id == 0 || review.kind == SYSTEM_REVIEW {
-        return Ok(entry);
-    }
-    let vote = view
-        .votes
-        .as_ref()
-        .and_then(|votes| votes.get(&review.id).copied());
-    let up = button(
-        "▲",
-        ButtonStyle::Secondary,
-        vote == Some(true),
-        register(Press::Vote(review.id, true)),
-    )?;
-    let score = text(&review.score.to_string(), TextStyle::Muted, None)?;
-    let down = button(
-        "▼",
-        ButtonStyle::Secondary,
-        vote == Some(false),
-        register(Press::Vote(review.id, false)),
-    )?;
-    entry.insert(&row(&[up, score, down])?, None);
-    let actions = if me.is_some_and(|me| me.to_string() == review.sender.discord_id) {
-        vec![button(
-            "Delete review",
-            ButtonStyle::Danger,
-            false,
-            register(Press::Delete(review.id)),
-        )?]
-    } else {
-        vec![
-            button(
-                "Report review",
-                ButtonStyle::Danger,
-                false,
-                register(Press::Report(review.id)),
-            )?,
-            button(
-                &format!("Block {} on ReviewDB", review.sender.username),
-                ButtonStyle::Danger,
-                false,
-                register(Press::Block(
-                    review.sender.discord_id.clone(),
-                    review.sender.username.clone(),
-                )),
-            )?,
-        ]
-    };
-    entry.insert(&row(&actions)?, None);
     Ok(entry)
+}
+
+fn pager(view: &View, count: u32) -> Result<Option<Node>, String> {
+    let more = view
+        .page
+        .as_ref()
+        .and_then(|page| page.has_next_page)
+        .unwrap_or(false);
+    if view.offset == 0 && !more {
+        return Ok(None);
+    }
+    let current = view.offset / PAGE_SIZE + 1;
+    let pages = count.div_ceil(PAGE_SIZE);
+    let place = if pages >= current && pages > 1 {
+        format!("Page {current} of {pages}")
+    } else {
+        format!("Page {current}")
+    };
+    let mut nodes = Vec::new();
+    if view.offset > 0 {
+        let tag = register(Press::Page(view.offset.saturating_sub(PAGE_SIZE)));
+        nodes.push(button("Previous", ButtonStyle::Secondary, false, tag)?);
+    }
+    nodes.push(text(&place, TextStyle::Label, None)?);
+    if more {
+        let tag = register(Press::Page(view.offset + PAGE_SIZE));
+        nodes.push(button("Next", ButtonStyle::Secondary, false, tag)?);
+    }
+    row(Space::Sm, false, &nodes).map(Some)
+}
+
+fn composer(view: &View, mine: bool, signed_in: bool) -> Result<Node, String> {
+    if !signed_in {
+        let login = button(
+            "Log in to ReviewDB with Discord",
+            ButtonStyle::Primary,
+            false,
+            register(Press::Login),
+        )?;
+        return row(Space::Sm, false, &[login]);
+    }
+    let tag = register(Press::Send);
+    let input = make(
+        tag,
+        &Component::Input(Input {
+            initial: view.draft.clone(),
+            placeholder: if mine {
+                "Update your review"
+            } else {
+                "Write a review"
+            }
+            .to_owned(),
+            style: InputStyle::Plain,
+            multiline: false,
+        }),
+    )
+    .map(|node| hint(node, &["submit"]))?;
+    let send = button("Send", ButtonStyle::Primary, false, tag)?;
+    row(Space::Sm, false, &[input, send])
 }
 
 fn view_nodes(view: &View) -> Result<Vec<Node>, String> {
     let me = front();
     let signed_in = me.is_some_and(|account| token(account).is_some());
-    let reviews = view
+    let hide_blocked = flag(HIDE_BLOCKED);
+    let (notices, reviews): (Vec<&Review>, Vec<&Review>) = view
         .page
-        .as_ref()
-        .map_or(&[][..], |page| page.reviews.as_slice());
-    let count = view
-        .page
-        .as_ref()
-        .and_then(|page| page.review_count)
-        .unwrap_or_else(|| u32::try_from(reviews.len()).unwrap_or(u32::MAX));
-    let mut summary = format!("{count} review{}", if count == 1 { "" } else { "s" });
-    if let Some(rating) = view.rating {
-        summary = format!("{summary} · rating {rating}");
-    }
-    let mut nodes = vec![text(&summary, TextStyle::Muted, None)?];
-    if let Some(notice) = &view.notice {
-        nodes.push(text(notice, TextStyle::Muted, Some(ERROR_COLOR))?);
-    }
-    if signed_in {
-        let tag = register(Press::Send);
-        nodes.push(make(
-            tag,
-            &Component::Input(Input {
-                initial: view.draft.clone(),
-                placeholder: "Write a review".to_owned(),
-                style: InputStyle::Plain,
-                multiline: false,
-            }),
-        )?);
-        nodes.push(button("Send", ButtonStyle::Primary, false, tag)?);
-    } else {
-        nodes.push(button(
-            "Log in to ReviewDB with Discord",
-            ButtonStyle::Primary,
-            false,
-            register(Press::Login),
-        )?);
-    }
-    let shown = reviews
         .iter()
+        .flat_map(|page| &page.reviews)
         .filter(|review| {
-            !(flag(HIDE_BLOCKED)
+            !(hide_blocked
                 && view
                     .blocked
                     .as_ref()
                     .is_some_and(|blocked| blocked.contains(&review.sender.discord_id)))
         })
-        .collect::<Vec<_>>();
-    if view.page.is_some() && shown.is_empty() {
-        nodes.push(text("No reviews yet.", TextStyle::Muted, None)?);
-    }
-    for review in shown {
-        nodes.push(review_node(review, view, me, signed_in)?);
-    }
-    let mut pager = Vec::new();
-    if view.offset > 0 {
-        let tag = register(Press::Page(view.offset.saturating_sub(PAGE_SIZE)));
-        pager.push(button("Previous", ButtonStyle::Secondary, false, tag)?);
-    }
-    if view
+        .partition(|review| review.kind == SYSTEM_REVIEW);
+    let count = view
         .page
         .as_ref()
-        .and_then(|page| page.has_next_page)
-        .unwrap_or(false)
-    {
-        let tag = register(Press::Page(view.offset + PAGE_SIZE));
-        pager.push(button("Next", ButtonStyle::Secondary, false, tag)?);
+        .and_then(|page| page.review_count)
+        .unwrap_or_default();
+    let mut nodes = Vec::new();
+    let note =
+        |value: &str| text(value, TextStyle::Muted, None).map(|node| hint(node, &["text-sm"]));
+    let mut header = Vec::new();
+    if count > 0 && !reviews.is_empty() {
+        let unit = if count == 1 { "review" } else { "reviews" };
+        header.push(note(&format!("{count} {unit}"))?);
     }
-    if !pager.is_empty() {
-        nodes.push(row(&pager)?);
-        nodes.push(text(
-            &format!("Page {}", view.offset / PAGE_SIZE + 1),
-            TextStyle::Muted,
-            None,
-        )?);
+    for notice in notices.iter().filter(|notice| !notice.comment.is_empty()) {
+        header.push(note(&notice.comment)?);
     }
+    if !header.is_empty() {
+        let lines = column(Space::Xs, Align::Start)?;
+        for line in &header {
+            lines.insert(line, None);
+        }
+        nodes.push(lines);
+    }
+    if view.page.is_some() {
+        let list = if reviews.is_empty() {
+            let empty = hint(column(Space::None, Align::Center)?, &["center"]);
+            empty.insert(&note("No reviews yet")?, None);
+            empty
+        } else {
+            let list = column(Space::None, Align::Stretch)?;
+            for review in &reviews {
+                list.insert(&review_node(review, view, me, signed_in)?, None);
+            }
+            list
+        };
+        let scroll = make(
+            next_tag(),
+            &Component::Scroll(Scroll {
+                max_height: Some(LIST_HEIGHT),
+                columns: 1,
+            }),
+        )
+        .map(|node| hint(node, &["list"]))?;
+        scroll.insert(&list, None);
+        nodes.push(scroll);
+    }
+    nodes.extend(pager(view, count)?);
+    nodes.push(make(next_tag(), &Component::Divider)?);
+    if let Some(notice) = &view.notice {
+        nodes.push(text(notice, TextStyle::Muted, Some(ERROR_COLOR))?);
+    }
+    let mine = me.is_some_and(|me| {
+        let me = me.to_string();
+        reviews.iter().any(|review| review.sender.discord_id == me)
+    });
+    nodes.push(composer(view, mine, signed_in)?);
     Ok(nodes)
 }
 
@@ -1081,7 +1234,19 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                     );
                 })
                 .ok();
-            Ok(Held { tab, _row: row })
+            let person = add_menu_action(USER_ROW, MenuTarget::User, &action)
+                .inspect_err(|err| {
+                    write(
+                        Level::Warn,
+                        &format!("person menu is unavailable ({})", err.name()),
+                    );
+                })
+                .ok();
+            Ok(Held {
+                tab,
+                _row: row,
+                _person: person,
+            })
         }
     }
 }
@@ -1201,13 +1366,22 @@ module! {
                 Event::Opened(user) if tag == TAB => open(user, Spot::Profile).await,
                 Event::Press => press(tag).await,
                 Event::Input(text) => typed(tag, text),
+                Event::Submit(text) => {
+                    typed(tag, text);
+                    press(tag).await;
+                }
                 _ => {}
             }
         }
 
         async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
-            if on() && tag == SERVER_ROW && target == MenuTarget::Guild {
-                open(id, Spot::Server).await;
+            if !on() {
+                return;
+            }
+            match (tag, target) {
+                (SERVER_ROW, MenuTarget::Guild) => open(id, Spot::Server).await,
+                (USER_ROW, MenuTarget::User) => open(id, Spot::Person).await,
+                _ => {}
             }
         }
     }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use phoenix_runtime::MenuTarget;
+use phoenix_runtime::{Hints, MenuTarget};
 use plugin_harness::{App, scenario};
 use serde_json::{Value, json};
 
@@ -65,13 +65,66 @@ scenario!(profile_page_lists_reviews, |app| {
 
     let page = app.page();
     assert_eq!(page.title(), "Reviews");
-    assert!(page.texts().contains(&"Kind and helpful"));
-    assert!(page.texts().contains(&"alice"));
+    assert_eq!(
+        page.texts(),
+        ["1 review", "alice", "1 Jan 2026", "Kind and helpful"]
+    );
+    assert_eq!(
+        page.images(),
+        [format!(
+            "https://cdn.discordapp.com/avatars/{}/a.png",
+            author.id()
+        )]
+    );
     assert_eq!(page.buttons(), ["Log in to ReviewDB with Discord"]);
     let fetched = app.fetched();
     assert!(fetched.iter().all(|sent| sent.method == "GET"));
     assert!(fetched.iter().any(|sent| {
         sent.url == format!("{API}/users/{}/reviews?flags=0&offset=0", person.id())
+    }));
+    only_reviewdb(app);
+});
+
+scenario!(system_warning_is_a_notice_and_no_review, |app| {
+    app.setting("ReviewDB").switch(true);
+    let person = app.user();
+    let mut warning = review(0, 0, "Warning", "Be respectful to other users");
+    warning["type"] = json!(3);
+    answer(app, person.id(), &[warning]);
+
+    app.profile_tab("Reviews").open(person);
+
+    let page = app.page();
+    assert_eq!(
+        page.texts(),
+        ["Be respectful to other users", "No reviews yet"]
+    );
+    assert!(page.images().is_empty());
+    assert_eq!(page.hinted(Hints::CENTER), 1);
+    assert_eq!(page.hinted(Hints::LIST), 1);
+    assert_eq!(page.hinted(Hints::TEXT_SM), 2);
+    assert_eq!(page.buttons(), ["Log in to ReviewDB with Discord"]);
+});
+
+scenario!(person_menu_opens_their_reviews, |app| {
+    app.setting("ReviewDB").switch(true);
+    let person = app.user();
+    let author = app.user();
+    answer(
+        app,
+        person.id(),
+        &[review(9, author.id(), "bob", "Always helpful")],
+    );
+
+    app.menu_row(MenuTarget::User, "View Reviews")
+        .press(person.id());
+
+    let page = app.page();
+    assert_eq!(page.title(), "Reviews");
+    assert!(page.texts().contains(&"Always helpful"));
+    assert!(app.fetched().iter().any(|sent| {
+        sent.url
+            .starts_with(&format!("{API}/users/{}/reviews?", person.id()))
     }));
     only_reviewdb(app);
 });
@@ -156,7 +209,12 @@ scenario!(nothing_is_fetched_while_the_toggle_is_off, |app| {
 scenario!(no_review_is_posted_without_a_press, |app| {
     app.setting("ReviewDB").switch(true);
     let person = app.user();
-    answer(app, person.id(), &[]);
+    let author = app.user();
+    answer(
+        app,
+        person.id(),
+        &[review(5, author.id(), "carol", "Fair trader")],
+    );
     app.approve_authorization();
     app.web(
         &format!("{API}/auth"),
@@ -173,7 +231,14 @@ scenario!(no_review_is_posted_without_a_press, |app| {
 
     app.page()
         .press(button(app, "Log in to ReviewDB with Discord"));
-    app.page().type_text(0, "Great to work with");
+    let page = app.page();
+    assert_eq!(page.buttons(), ["▲", "▼", "Report", "Block", "Send"]);
+    assert_eq!(page.hinted(Hints::ICON), 4);
+    assert_eq!(page.hinted(Hints::HOVER), 1);
+    assert_eq!(page.hinted(Hints::SUBMIT), 1);
+    assert_eq!(page.hinted(Hints::POSITIVE), 0);
+    assert_eq!(page.hinted(Hints::DANGER), 0);
+    page.type_text(0, "Great to work with");
 
     assert!(app.fetched().iter().all(|sent| sent.method == "GET"));
 
@@ -191,5 +256,78 @@ scenario!(no_review_is_posted_without_a_press, |app| {
     assert_eq!(post.url, format!("{API}/users/{}/reviews", person.id()));
     assert!(post.body.contains("Great to work with"));
     assert!(post.body.contains("reviewdb-token"));
+    only_reviewdb(app);
+});
+
+scenario!(enter_sends_the_review, |app| {
+    app.setting("ReviewDB").switch(true);
+    let person = app.user();
+    let author = app.user();
+    answer(
+        app,
+        person.id(),
+        &[review(5, author.id(), "carol", "Fair trader")],
+    );
+    app.approve_authorization();
+    app.web(
+        &format!("{API}/auth"),
+        200,
+        &json!({ "success": true, "token": "reviewdb-token" }),
+    );
+
+    app.profile_tab("Reviews").open(person);
+    app.page()
+        .press(button(app, "Log in to ReviewDB with Discord"));
+    assert!(app.fetched().iter().all(|sent| sent.method == "GET"));
+
+    app.page().submit(0, "Sent with Enter");
+
+    let posted = app
+        .fetched()
+        .into_iter()
+        .filter(|sent| sent.method != "GET")
+        .collect::<Vec<_>>();
+    let [post] = &posted[..] else {
+        panic!("one review went out, not {posted:?}");
+    };
+    assert_eq!(post.method, "PUT");
+    assert_eq!(post.url, format!("{API}/users/{}/reviews", person.id()));
+    assert!(post.body.contains("Sent with Enter"));
+    only_reviewdb(app);
+});
+
+scenario!(a_review_is_shaped_like_a_message, |app| {
+    app.setting("ReviewDB").switch(true);
+    let person = app.user();
+    let author = app.user();
+    let mut shown = review(7, author.id(), "alice", "Kind and helpful");
+    shown["sender"]["badges"] = json!([
+        { "name": "Donor", "icon": "https://cdn.discordapp.com/emojis/1.webp" },
+        { "name": "Spin", "icon": "https://badges.vencord.dev/badges/reviewdb/2.gif" },
+        { "name": "Elsewhere", "icon": "https://example.com/3.png" },
+        { "name": "Bare" },
+    ]);
+    answer(app, person.id(), &[shown]);
+
+    app.profile_tab("Reviews").open(person);
+
+    let page = app.page();
+    assert_eq!(
+        page.images(),
+        [
+            format!("https://cdn.discordapp.com/avatars/{}/a.png", author.id()),
+            "https://cdn.discordapp.com/emojis/1.webp".to_owned(),
+            "https://badges.vencord.dev/badges/reviewdb/2.gif".to_owned(),
+        ]
+    );
+    assert_eq!(page.hinted(Hints::ROUND), 1);
+    assert_eq!(page.hinted(Hints::MESSAGE), 1);
+    assert_eq!(page.hinted(Hints::MESSAGE_NAME), 1);
+    assert_eq!(page.hinted(Hints::MESSAGE_TIME), 1);
+    assert_eq!(page.hinted(Hints::MESSAGE_BODY), 1);
+    assert_eq!(page.hinted(Hints::TEXT_SM), 1);
+    assert_eq!(page.hinted(Hints::LIST), 1);
+    assert_eq!(page.hinted(Hints::CENTER), 0);
+    assert_eq!(page.hinted(Hints::HOVER), 0);
     only_reviewdb(app);
 });

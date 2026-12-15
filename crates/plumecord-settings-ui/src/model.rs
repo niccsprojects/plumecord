@@ -67,6 +67,20 @@ pub struct ToggleRow {
     pub target: Target,
 }
 
+impl ToggleRow {
+    #[must_use]
+    pub fn info(&self) -> String {
+        info(self.risks.iter().copied(), self.credit.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAbout {
+    pub title: String,
+    pub info: String,
+    pub credited: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
     SetEnabled {
@@ -159,6 +173,65 @@ fn credit(upstream: &Upstream) -> String {
             upstream.authors.join(", ")
         )
     }
+}
+
+#[must_use]
+pub fn joined(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
+fn info(risks: impl Iterator<Item = Risk>, credit: Option<&str>) -> String {
+    let risks = risks.map(risk_label).collect::<Vec<_>>().join(", ");
+    joined(&[&risks, credit.unwrap_or_default()])
+}
+
+#[must_use]
+pub fn count_label(on: usize, total: usize) -> String {
+    format!("{on} / {total}")
+}
+
+fn filled(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+#[must_use]
+pub fn version_line(version: Option<&str>, author: Option<&str>) -> String {
+    match (filled(version), filled(author)) {
+        (Some(version), Some(author)) => format!("Version {version} by {author}"),
+        (Some(version), None) => format!("Version {version}"),
+        (None, Some(author)) => format!("By {author}"),
+        (None, None) => String::new(),
+    }
+}
+
+#[must_use]
+pub fn plugin_about(index: &Index, plugin: &str) -> Option<PluginAbout> {
+    if let Some((_, toggle)) = index.toggle_for_plugin(plugin) {
+        let credit = toggle.upstream.as_ref().map(credit);
+        return Some(PluginAbout {
+            title: toggle.title.clone(),
+            info: info(toggle.risk.iter().copied(), credit.as_deref()),
+            credited: credit.is_some(),
+        });
+    }
+    let module = index
+        .modules
+        .iter()
+        .find(|module| module.id.as_str() == plugin)?;
+    let risks: BTreeSet<Risk> = shipped(module)
+        .filter(|toggle| toggle.backend == Backend::Module)
+        .flat_map(|toggle| toggle.risk.iter().copied())
+        .collect();
+    Some(PluginAbout {
+        title: module.name.clone(),
+        info: info(risks.into_iter(), None),
+        credited: false,
+    })
 }
 
 fn row(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleRow {

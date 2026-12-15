@@ -6,7 +6,7 @@ use common::{index, installed, module, plugin};
 use plumecord_manifest::{Grant, Risk};
 use plumecord_settings_ui::model::{
     ACCOUNT_RISK_WARNING, Call, PluginView, Snapshot, Target, ToggleRow, ToggleState, calls, cards,
-    exceeds, page, risk_label, third_party,
+    count_label, exceeds, joined, page, plugin_about, risk_label, third_party, version_line,
 };
 
 fn row<'a>(rows: &'a [ToggleRow], id: &str) -> &'a ToggleRow {
@@ -375,4 +375,30 @@ fn module_rows_prefer_the_bundled_entry() {
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].bundled);
     }
+}
+
+#[test]
+fn row_info_lists_risks_then_credit() {
+    let rows = rows(&installed(), "privacy-shield");
+    assert_eq!(
+        row(&rows, "NoTelemetry").info(),
+        "Sends requests \u{b7} From NoTrack by Vendicated, Sqaaakoi (Vencord)"
+    );
+    assert_eq!(row(&rows, "ClearUrls").info(), "Reads data");
+}
+
+#[test]
+fn version_line_never_ends_in_an_empty_by() {
+    assert_eq!(
+        version_line(Some("0.3.0"), Some("amaanq")),
+        "Version 0.3.0 by amaanq"
+    );
+    assert_eq!(version_line(Some("0.1.0"), Some(" ")), "Version 0.1.0");
+    assert_eq!(version_line(Some("0.1.0"), None), "Version 0.1.0");
+    assert_eq!(version_line(None, Some("amaanq")), "By amaanq");
+    assert_eq!(version_line(Some(""), Some("")), "");
+    assert_eq!(
+        joined(&["", "Version 0.1.0", " ", "Reads data"]),
+        "Version 0.1.0 \u{b7} Reads data"
+    );
 }

@@ -45,8 +45,7 @@ enum Hook {
     DeleteConfirm,
     Restore,
     Names,
-    RemoveDeleted,
-    ClearLogs,
+    RemoveHistory,
     Fill,
     Attribute,
     Save,
@@ -67,7 +66,7 @@ enum Hook {
     Forget(u32),
 }
 
-const FIXED: [Hook; 31] = [
+const FIXED: [Hook; 30] = [
     Hook::History,
     Hook::Deleted,
     Hook::Create,
@@ -79,8 +78,7 @@ const FIXED: [Hook; 31] = [
     Hook::DeleteConfirm,
     Hook::Restore,
     Hook::Names,
-    Hook::RemoveDeleted,
-    Hook::ClearLogs,
+    Hook::RemoveHistory,
     Hook::Fill,
     Hook::Attribute,
     Hook::Save,
@@ -675,14 +673,11 @@ fn hooks() -> Result<Logger, String> {
     };
     let deleted_at = decorate(Hook::DeletedAt.into(), Decoration::MessageHeader.name(), 1).ok();
     let mut menu = add_ignore_rows();
-    menu.extend(
-        [
-            add_menu_row(Hook::RemoveDeleted, "Remove Deleted Message", true),
-            add_menu_row(Hook::ClearLogs, "Clear Message Logs", true),
-        ]
-        .into_iter()
-        .flatten(),
-    );
+    menu.extend(add_menu_row(
+        Hook::RemoveHistory,
+        "Remove Message History",
+        true,
+    ));
     let messages_get = intercept_responses(
         Hook::MessagesGet.into(),
         &Route {
@@ -1648,6 +1643,16 @@ fn forget(id: u64) -> Forgotten {
     forgotten
 }
 
+fn logged(id: u64) -> bool {
+    ensure_account();
+    let options = Options::load();
+    STATE.with_borrow(|state| {
+        state.seen.get(&id).is_some_and(|entry| {
+            has_history(entry) && !excluded_entry(&options, entry, state.account)
+        })
+    })
+}
+
 fn remove(id: u64) {
     if !matches!(forget(id), Forgotten::Nothing) {
         changed();
@@ -2527,29 +2532,20 @@ module! {
             let Some(id) = message.id() else {
                 return false;
             };
-            let shown: fn(&Entry) -> bool = match tag {
-                Hook::OpenLog => return true,
-                Hook::RemoveDeleted => |entry| entry.deleted_at.is_some(),
-                Hook::ClearLogs => has_history,
-                _ => return false,
-            };
-            ensure_account();
-            let options = Options::load();
-            STATE.with_borrow(|state| {
-                state.seen.get(&id).is_some_and(|entry| {
-                    shown(entry) && !excluded_entry(&options, entry, state.account)
-                })
-            })
+            match tag {
+                Hook::OpenLog => true,
+                Hook::RemoveHistory => logged(id),
+                _ => false,
+            }
         }
 
         async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
             match tag {
-                Hook::RemoveDeleted => {
-                    if let Some(id) = message.id() {
+                Hook::RemoveHistory => {
+                    if let Some(id) = message.id().filter(|&id| logged(id)) {
                         remove(id);
                     }
                 }
-                Hook::ClearLogs => confirm_clear().await,
                 Hook::OpenLog => window::open().await,
                 _ => {}
             }
