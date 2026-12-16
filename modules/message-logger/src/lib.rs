@@ -9,8 +9,8 @@ use exports::sunbird::plugin::rewrite_handler::Verdict;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Account, AccountScope, Status, Switchboard, Unavailable};
 use rules::{
-    CAPS, Caps, Owner, SAVE_EVERY_MS, Tab, attribute, clipped, export, ghost_ping, keep, parse_ids,
-    read_back, released, save_due, shown_to, toggled,
+    CAPS, Caps, Owner, SAVE_EVERY_MS, Tab, attribute, clipped, export, ghost_ping, keep, owed,
+    parse_ids, read_back, released, save_due, shown_to, toggled,
 };
 use sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Request, Response, Route};
 use sunbird::plugin::discord_write::intercept_responses;
@@ -61,12 +61,13 @@ enum Hook {
     Ghost,
     Pick(Tab),
     DeletedAt,
+    Bind,
     CopyText(u32),
     CopyLink(u32),
     Forget(u32),
 }
 
-const FIXED: [Hook; 30] = [
+const FIXED: [Hook; 31] = [
     Hook::History,
     Hook::Deleted,
     Hook::Create,
@@ -97,6 +98,7 @@ const FIXED: [Hook; 30] = [
     Hook::Pick(Tab::Edited),
     Hook::Pick(Tab::GhostPings),
     Hook::DeletedAt,
+    Hook::Bind,
 ];
 const ROW_TAGS: u32 = 1 << 16;
 const ROW_BUTTONS: u32 = 3;
@@ -492,6 +494,7 @@ struct State {
     seen: HashMap<u64, Entry>,
     skipped: HashSet<u64>,
     account: Option<u64>,
+    loaded: Option<u64>,
     held: HashMap<u64, HeldRow>,
 }
 
@@ -878,7 +881,7 @@ fn attachments_of(message: &Message) -> Vec<AttachmentData> {
         .collect()
 }
 
-fn remember(message: &Message) -> bool {
+fn remember(options: &Options, message: &Message) -> bool {
     let (Some(id), Some(content), Some(snapshot)) =
         (message.id(), message.content(), slim_json(message, None))
     else {
@@ -886,9 +889,8 @@ fn remember(message: &Message) -> bool {
     };
     let user = message.author();
     let author = user.as_ref().and_then(User::id);
-    let options = Options::load();
     STATE.with_borrow_mut(|state| {
-        if own(&options, author, state.account) {
+        if own(options, author, state.account) {
             return false;
         }
         let entry = state.slot(id);
@@ -1175,12 +1177,14 @@ fn merge(existing: &mut Entry, saved: Entry) {
 }
 
 fn bind(id: Option<u64>) {
-    let Some(id) = id else {
+    let Some(id) = STATE.with_borrow_mut(|state| {
+        state.account = id.or(state.account);
+        let owed = owed(state.loaded, state.account)?;
+        state.loaded = Some(owed);
+        Some(owed)
+    }) else {
         return;
     };
-    if STATE.with_borrow_mut(|state| state.account.replace(id)) == Some(id) {
-        return;
-    }
     load_saved(id);
     if reconcile() {
         changed();
@@ -1234,9 +1238,14 @@ fn read_account() {
 }
 
 fn ensure_account() {
-    if STATE.with_borrow(|state| state.account.is_none()) {
-        read_account();
+    if STATE.with_borrow(|state| state.account.is_some()) {
+        return;
     }
+    let Some(user) = current_user() else {
+        return;
+    };
+    STATE.with_borrow_mut(|state| state.account = Some(user));
+    defer(Hook::Bind.into(), user);
 }
 
 fn clock(at: u64) -> String {
@@ -1305,8 +1314,7 @@ fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
         .join("\n")
 }
 
-fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
-    let options = Options::load();
+fn mark_deleted(options: &Options, id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
     let marked = STATE.with_borrow_mut(|state| {
         if state.skipped.contains(&id) {
             return None;
@@ -1325,9 +1333,9 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
                     )
                 });
         let skipped = if copy {
-            own(&options, author, state.account) || excluded(&options, author, channel, guild, bot)
+            own(options, author, state.account) || excluded(options, author, channel, guild, bot)
         } else {
-            excluded(&options, None, channel, guild, None)
+            excluded(options, None, channel, guild, None)
         };
         if skipped {
             return None;
@@ -1807,7 +1815,7 @@ fn keep_removed(payload: &Payload, old: Option<&Entry>, removed: &[AttachmentDat
 
 fn take_in(options: &Options, message: &Message) -> bool {
     if !ignored(options, message) {
-        return remember(message);
+        return remember(options, message);
     }
     if let Some(id) = message.id() {
         STATE.with_borrow_mut(|state| state.skip(id));
@@ -1918,10 +1926,11 @@ fn on_delete(payload: &Payload) -> Verdict {
     let Some(id) = payload.id() else {
         return Verdict::Keep;
     };
-    if !Options::load().keep_deleted {
+    let options = Options::load();
+    if !options.keep_deleted {
         return Verdict::Keep;
     }
-    if mark_deleted(id, payload.channel(), payload.guild()) {
+    if mark_deleted(&options, id, payload.channel(), payload.guild()) {
         changed();
         Verdict::Drop
     } else {
@@ -1930,7 +1939,8 @@ fn on_delete(payload: &Payload) -> Verdict {
 }
 
 fn on_bulk(payload: &Payload) -> Verdict {
-    if !Options::load().keep_deleted {
+    let options = Options::load();
+    if !options.keep_deleted {
         return Verdict::Keep;
     }
     let bulk = payload.json();
@@ -1944,7 +1954,7 @@ fn on_bulk(payload: &Payload) -> Verdict {
     let guild = bulk.get("guild_id").and_then(|id| id.unsigned());
     let (marked, remaining): (Vec<u64>, Vec<u64>) = ids
         .into_iter()
-        .partition(|&id| mark_deleted(id, channel, guild));
+        .partition(|&id| mark_deleted(&options, id, channel, guild));
     if !marked.is_empty() {
         changed();
     }
@@ -2061,7 +2071,8 @@ async fn delete_confirmed(request: &Request, status: u16) {
     } else {
         message.guild
     };
-    if !Options::load().keep_deleted || !mark_deleted(message_id, Some(channel_id), guild) {
+    let options = Options::load();
+    if !options.keep_deleted || !mark_deleted(&options, message_id, Some(channel_id), guild) {
         if kept {
             remove(message_id);
         }
@@ -2524,6 +2535,7 @@ module! {
                 Hook::Attribute => attribute_entry(id).await,
                 Hook::Save => save_later().await,
                 Hook::Ghost => window::ghost_banner(id).await,
+                Hook::Bind => bind(None),
                 _ => {}
             }
         }

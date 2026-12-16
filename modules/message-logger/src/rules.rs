@@ -77,6 +77,14 @@ pub fn released(logging: bool, kept: bool, owner: Option<u64>, front: Option<u64
 }
 
 #[must_use]
+pub const fn owed(loaded: Option<u64>, account: Option<u64>) -> Option<u64> {
+    match (loaded, account) {
+        (Some(loaded), Some(account)) if loaded == account => None,
+        _ => account,
+    }
+}
+
+#[must_use]
 pub fn save_due(now: u64, last_save: u64, dirty: bool) -> bool {
     dirty
         && now
@@ -183,4 +191,96 @@ pub const PAGE: usize = 50;
 pub const fn shown(matching: usize, pages: usize) -> usize {
     let room = pages.saturating_mul(PAGE);
     if matching < room { matching } else { room }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::owed;
+
+    const LIB: &str = include_str!("lib.rs");
+    const BLOCKING: [&str; 4] = ["rewrite", "render", "action_visible", "menu_action_visible"];
+    const WHOLE_LOG: [&str; 7] = [
+        "load_saved",
+        "kept_rows",
+        "save",
+        "save_held",
+        "reconcile",
+        "export_log",
+        "clear_saved",
+    ];
+
+    fn ident(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn bodies() -> HashMap<&'static str, String> {
+        let mut found = HashMap::<&str, String>::new();
+        for (at, _) in LIB.match_indices("fn ") {
+            if LIB[..at].ends_with(ident) {
+                continue;
+            }
+            let rest = &LIB[at + 3..];
+            let name = &rest[..rest.find(|c| !ident(c)).unwrap_or(0)];
+            let Some(open) = rest
+                .find(['{', ';'])
+                .filter(|&open| &rest[open..=open] == "{")
+            else {
+                continue;
+            };
+            let mut depth = 0;
+            let end = rest[open..].char_indices().find_map(|(end, c)| {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(open + end + 1)
+            });
+            found
+                .entry(name)
+                .or_default()
+                .push_str(&rest[open..end.unwrap_or(rest.len())]);
+        }
+        found
+    }
+
+    fn calls(body: &str, name: &str) -> bool {
+        body.match_indices(&format!("{name}("))
+            .any(|(at, _)| !body[..at].ends_with(ident))
+    }
+
+    fn reached(from: &[&'static str]) -> HashSet<&'static str> {
+        let bodies = bodies();
+        let mut seen = from.iter().copied().collect::<HashSet<_>>();
+        let mut pending = from.to_vec();
+        while let Some(name) = pending.pop() {
+            let body = bodies.get(name).map_or("", String::as_str);
+            for &callee in bodies.keys() {
+                if calls(body, callee) && seen.insert(callee) {
+                    pending.push(callee);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn blocking_hooks_never_load_or_write_the_whole_log() {
+        let reached = reached(&BLOCKING);
+        assert!(reached.contains("mark_deleted") && reached.contains("ensure_account"));
+        for heavy in WHOLE_LOG {
+            assert!(!reached.contains(heavy), "a blocking hook reaches {heavy}");
+        }
+    }
+
+    #[test]
+    fn saved_history_loads_once_per_account_switch() {
+        assert_eq!(owed(None, None), None);
+        assert_eq!(owed(Some(1), None), None);
+        assert_eq!(owed(None, Some(1)), Some(1));
+        assert_eq!(owed(Some(1), Some(1)), None);
+        assert_eq!(owed(Some(1), Some(2)), Some(2));
+    }
 }

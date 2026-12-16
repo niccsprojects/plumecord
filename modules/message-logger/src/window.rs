@@ -8,8 +8,8 @@ use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Action, Align, Button, ButtonStyle, Component, Input, InputStyle, Mounted, Node, Select,
-    SelectEntry, Space, Stack, Text, TextStyle, copy, mount, notify, open_page, toast,
+    Action, Align, Button, ButtonStyle, Component, Image, Input, InputStyle, Mounted, Node, Scroll,
+    Select, SelectEntry, Space, Stack, Text, TextStyle, copy, mount, notify, open_page, toast,
 };
 use sunbird_sdk::Slot;
 
@@ -23,6 +23,12 @@ const TITLE: &str = "Message log";
 const RED: u32 = 0x00F2_3F43;
 const PLACES_LIMIT: usize = 1024;
 const BANNER_TEXT: usize = 200;
+const AVATAR: u32 = 40;
+const DEFAULT_AVATARS: u64 = 6;
+const LIST_HEIGHT: u32 = 420;
+const COPY_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 2h12a2 2 0 0 1 2 2v12h-2.5V4.5H8zM4 6h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/></svg>"#;
+const LINK_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 7H7a5 5 0 0 0 0 10h3v-2.2H7a2.8 2.8 0 0 1 0-5.6h3zM14 7h3a5 5 0 0 1 0 10h-3v-2.2h3a2.8 2.8 0 0 0 0-5.6h-3zM8 10.9h8v2.2H8z"/></svg>"#;
+const REMOVE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 2h6l1 2h5v2.5H3V4h5zM5 8.5h14L18 22H6z"/></svg>"#;
 const TABS: [(Tab, &str, &str); 4] = [
     (Tab::All, "all", "All"),
     (Tab::Deleted, "deleted", "Deleted"),
@@ -125,6 +131,47 @@ fn button(label: &str, tag: Hook, style: ButtonStyle, active: bool) -> Option<No
             disabled: false,
         }),
     )
+}
+
+fn hint(node: Node, names: &[&str]) -> Node {
+    for name in names {
+        let _ = mount(&format!("hint:{name}"), &node);
+    }
+    node
+}
+
+fn hinted(value: &str, style: TextStyle, color: Option<u32>, name: &str) -> Option<Node> {
+    text(value, style, color).map(|node| hint(node, &[name]))
+}
+
+fn line(gap: Space, wrap: bool) -> Option<Node> {
+    create(
+        Hook::Window,
+        &Component::Row(Stack {
+            gap,
+            align: Align::Center,
+            wrap,
+        }),
+    )
+}
+
+fn glyph(label: &str, svg: &str, tag: Hook, style: ButtonStyle) -> Option<Node> {
+    let node = create(
+        tag,
+        &Component::Button(Button {
+            label: label.to_owned(),
+            icon: Some(Icon::Svg(svg.to_owned())),
+            style,
+            active: false,
+            disabled: false,
+        }),
+    )?;
+    let tint: &[&str] = if style == ButtonStyle::Danger {
+        &["icon", "danger"]
+    } else {
+        &["icon"]
+    };
+    Some(hint(node, tint))
 }
 
 fn tab_buttons(current: Tab) -> Vec<Component> {
@@ -402,27 +449,55 @@ fn listed(front: u64, tab: Tab, query: &Query, pages: usize) -> (Vec<Shown>, usi
     (rows, total)
 }
 
-fn author_name(entry: &Entry) -> String {
-    let named = entry
+fn author_json(entry: &Entry) -> Option<Json> {
+    entry
         .message
         .as_deref()
-        .and_then(Json::parse)
-        .and_then(|snapshot| {
-            let author = snapshot.get("author")?;
-            let name = |key: &str| {
-                author
-                    .get(key)
-                    .and_then(|value| value.text())
-                    .filter(|text| !text.is_empty())
-            };
-            name("global_name").or_else(|| name("username"))
-        });
-    named
+        .and_then(Json::parse)?
+        .get("author")
+}
+
+fn named(author: Option<&Json>, entry: &Entry) -> String {
+    let name = |key: &str| {
+        author?
+            .get(key)
+            .and_then(|value| value.text())
+            .filter(|text| !text.is_empty())
+    };
+    name("global_name")
+        .or_else(|| name("username"))
         .or_else(|| {
             let author = entry.author?;
             NAMES.with_borrow(|names| names.users.get(&author).cloned())
         })
         .unwrap_or_else(|| "Someone".to_owned())
+}
+
+fn author_name(entry: &Entry) -> String {
+    named(author_json(entry).as_ref(), entry)
+}
+
+fn avatar_url(author: Option<&Json>, entry: &Entry) -> String {
+    let id = author
+        .and_then(|author| author.get("id")?.unsigned())
+        .or(entry.author);
+    let hash = author
+        .and_then(|author| author.get("avatar")?.text())
+        .filter(|hash| {
+            !hash.is_empty()
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        });
+    match (id, hash) {
+        (Some(id), Some(hash)) => {
+            format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=80")
+        }
+        _ => format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (id.unwrap_or_default() >> 22) % DEFAULT_AVATARS
+        ),
+    }
 }
 
 async fn places(channels: &[u64]) {
@@ -539,7 +614,7 @@ fn learn(rows: &[Shown]) {
     learn_names(found);
 }
 
-fn heading(entry: &Entry) -> String {
+fn meta(entry: &Entry) -> String {
     let what = entry.deleted_at.map_or_else(
         || {
             let at = entry.changes.last().map_or(0, |change| change.at);
@@ -548,20 +623,105 @@ fn heading(entry: &Entry) -> String {
         |at| format!("Deleted {}", when(at)),
     );
     let ghost = if entry.ghost { " · Ghost ping" } else { "" };
-    format!(
-        "{} · {} · {what}{ghost}",
-        author_name(entry),
-        place(entry, "Direct message")
-    )
+    format!("{} · {what}{ghost}", place(entry, "Direct message"))
+}
+
+fn earlier(entry: &Entry) -> impl Iterator<Item = String> {
+    entry.changes.iter().map(|change| {
+        if change.removed {
+            return format!("Removed {} ({})", change.text, when(change.at));
+        }
+        let earlier = shown_text(entry, &change.text);
+        let earlier = if earlier.trim().is_empty() {
+            "(empty)"
+        } else {
+            &earlier
+        };
+        format!("{earlier} (edited {})", when(change.at))
+    })
+}
+
+fn actions(index: u32, row: &Shown) -> Option<Node> {
+    let bar = line(Space::None, false)?;
+    bar.insert(
+        &glyph(
+            "Copy text",
+            COPY_ICON,
+            Hook::CopyText(index),
+            ButtonStyle::Secondary,
+        )?,
+        None,
+    );
+    if link(row.id, &row.entry).is_some() {
+        bar.insert(
+            &glyph(
+                "Copy link",
+                LINK_ICON,
+                Hook::CopyLink(index),
+                ButtonStyle::Secondary,
+            )?,
+            None,
+        );
+    }
+    bar.insert(
+        &glyph(
+            "Remove",
+            REMOVE_ICON,
+            Hook::Forget(index),
+            ButtonStyle::Danger,
+        )?,
+        None,
+    );
+    Some(hint(bar, &["hover"]))
 }
 
 fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     let entry = &row.entry;
+    let author = author_json(entry);
+    let message = hint(
+        create(
+            Hook::Window,
+            &Component::Row(Stack {
+                gap: Space::Lg,
+                align: Align::Start,
+                wrap: false,
+            }),
+        )?,
+        &["message"],
+    );
+    if let Some(avatar) = create(
+        Hook::Window,
+        &Component::Image(Image {
+            url: avatar_url(author.as_ref(), entry),
+            width: AVATAR,
+            height: AVATAR,
+        }),
+    ) {
+        message.insert(&hint(avatar, &["round"]), None);
+    }
     let column = create(
         Hook::Window,
-        &Component::Column(stack(Space::Xs, Align::Stretch)),
+        &Component::Column(Stack {
+            gap: Space::None,
+            align: Align::Start,
+            wrap: false,
+        }),
     )?;
-    column.insert(&text(&heading(entry), TextStyle::Label, None)?, None);
+    let head = line(Space::Sm, true)?;
+    head.insert(
+        &hinted(
+            &named(author.as_ref(), entry),
+            TextStyle::Body,
+            None,
+            "message-name",
+        )?,
+        None,
+    );
+    head.insert(
+        &hinted(&meta(entry), TextStyle::Label, None, "message-time")?,
+        None,
+    );
+    column.insert(&head, None);
     let shown = shown_text(entry, &entry.content);
     let body = if shown.trim().is_empty() {
         "(no text)"
@@ -569,7 +729,7 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
         &shown
     };
     let color = entry.deleted_at.is_some().then_some(RED);
-    column.insert(&text(body, TextStyle::Body, color)?, None);
+    column.insert(&hinted(body, TextStyle::Body, color, "message-body")?, None);
     if !entry.attachments.is_empty() {
         let files = entry
             .attachments
@@ -578,40 +738,24 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
             .collect::<Vec<_>>()
             .join(", ");
         column.insert(
-            &text(&format!("Attached {files}"), TextStyle::Muted, None)?,
+            &hinted(
+                &format!("Attached {files}"),
+                TextStyle::Label,
+                None,
+                "message-time",
+            )?,
             None,
         );
     }
-    for change in &entry.changes {
-        let line = if change.removed {
-            format!("Removed {} · {}", change.text, when(change.at))
-        } else {
-            let earlier = shown_text(entry, &change.text);
-            let earlier = if earlier.trim().is_empty() {
-                "(empty)"
-            } else {
-                &earlier
-            };
-            format!("{earlier} · edited {}", when(change.at))
-        };
-        column.insert(&text(&line, TextStyle::Muted, None)?, None);
+    for version in earlier(entry) {
+        column.insert(
+            &hinted(&version, TextStyle::Muted, None, "message-body")?,
+            None,
+        );
     }
-    let actions = create(
-        Hook::Window,
-        &Component::Row(stack(Space::Sm, Align::Center)),
-    )?;
-    for (label, tag, style) in [
-        ("Copy text", Hook::CopyText(index), ButtonStyle::Secondary),
-        ("Copy link", Hook::CopyLink(index), ButtonStyle::Secondary),
-        ("Remove", Hook::Forget(index), ButtonStyle::Danger),
-    ] {
-        if tag == Hook::CopyLink(index) && link(row.id, entry).is_none() {
-            continue;
-        }
-        actions.insert(&button(label, tag, style, false)?, None);
-    }
-    column.insert(&actions, None);
-    Some(column)
+    message.insert(&column, None);
+    message.insert(&actions(index, row)?, None);
+    Some(message)
 }
 
 const fn empty_text(tab: Tab, searching: bool) -> &'static str {
@@ -626,23 +770,48 @@ const fn empty_text(tab: Tab, searching: bool) -> &'static str {
     }
 }
 
-fn draw_body(tab: Tab, searching: bool, rows: &[Shown], more: bool, footer: &str) -> Option<Node> {
-    let body = create(
-        Hook::Window,
-        &Component::Column(stack(Space::Md, Align::Stretch)),
-    )?;
+fn draw_list(tab: Tab, searching: bool, rows: &[Shown], more: bool) -> Option<Node> {
+    let scroll = hint(
+        create(
+            Hook::Window,
+            &Component::Scroll(Scroll {
+                max_height: Some(LIST_HEIGHT),
+                columns: 1,
+            }),
+        )?,
+        &["list"],
+    );
     if rows.is_empty() {
-        body.insert(
-            &text(empty_text(tab, searching), TextStyle::Muted, None)?,
+        let empty = hint(
+            create(
+                Hook::Window,
+                &Component::Column(stack(Space::None, Align::Center)),
+            )?,
+            &["center"],
+        );
+        empty.insert(
+            &hinted(
+                empty_text(tab, searching),
+                TextStyle::Muted,
+                None,
+                "text-sm",
+            )?,
             None,
         );
+        scroll.insert(&empty, None);
+        return Some(scroll);
     }
+    let list = create(
+        Hook::Window,
+        &Component::Column(stack(Space::None, Align::Stretch)),
+    )?;
     for (index, row) in (0..).zip(rows) {
-        body.insert(&draw_row(index, row)?, None);
-        body.insert(&create(Hook::Window, &Component::Divider)?, None);
+        list.insert(&draw_row(index, row)?, None);
     }
+    scroll.insert(&list, None);
     if more {
-        body.insert(
+        let pager = line(Space::Sm, false)?;
+        pager.insert(
             &button(
                 &format!("Show {PAGE} more"),
                 Hook::More,
@@ -651,12 +820,20 @@ fn draw_body(tab: Tab, searching: bool, rows: &[Shown], more: bool, footer: &str
             )?,
             None,
         );
+        scroll.insert(&pager, None);
     }
-    let foot = create(
+    Some(scroll)
+}
+
+fn draw_body(tab: Tab, searching: bool, rows: &[Shown], more: bool, footer: &str) -> Option<Node> {
+    let body = create(
         Hook::Window,
-        &Component::Row(stack(Space::Sm, Align::Center)),
+        &Component::Column(stack(Space::Md, Align::Stretch)),
     )?;
-    foot.insert(&text(footer, TextStyle::Muted, None)?, None);
+    body.insert(&draw_list(tab, searching, rows, more)?, None);
+    body.insert(&create(Hook::Window, &Component::Divider)?, None);
+    let foot = line(Space::Md, false)?;
+    foot.insert(&hinted(footer, TextStyle::Muted, None, "text-sm")?, None);
     foot.insert(
         &button("Clear log", Hook::ClearLog, ButtonStyle::Danger, false)?,
         None,

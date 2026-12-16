@@ -469,10 +469,20 @@ scenario!(window_lists_deleted_and_edited, |app| {
     assert!(lists(app, "see you tomorrow"), "{shown:?}");
     assert!(shown.iter().any(|text| text == "second"), "{shown:?}");
     assert!(
-        shown.iter().any(|text| text.starts_with("first · edited ")),
+        shown.iter().any(|text| text.starts_with("first (edited ")),
         "{shown:?}"
     );
     assert!(lists(app, "2 messages, "), "{shown:?}");
+    let page = app.page();
+    let avatars = page.images();
+    assert_eq!(avatars.len(), 2, "{avatars:?}");
+    assert!(
+        avatars
+            .iter()
+            .all(|url| url.starts_with("https://cdn.discordapp.com/")),
+        "{avatars:?}"
+    );
+    assert_eq!(page.buttons().iter().filter(|label| **label == "Remove").count(), 2);
 });
 
 scenario!(search_narrows_the_list, |app| {
