@@ -11,6 +11,8 @@ pub mod patched;
 pub mod reach;
 pub mod release;
 pub mod sunbird;
+pub mod themes;
+pub mod tokens;
 
 use std::path::PathBuf;
 
@@ -51,6 +53,44 @@ pub enum Command {
     Bench(BenchArgs),
     #[command(about = "Print what a Vencord import would change, without changing anything")]
     ImportReport(ImportReportArgs),
+    #[command(about = "Regenerate Phoenix's token table from an installed Discord")]
+    PhoenixTokens(PhoenixTokensArgs),
+    #[command(about = "Regenerate Discord's web color primitives from its web stylesheet")]
+    WebPrimitives(WebPrimitivesArgs),
+    #[command(about = "Convert the Vencord themes offline and print each report")]
+    ThemeReport(ThemeReportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WebPrimitivesArgs {
+    #[arg(long, help = "Discord's web stylesheet, saved from discord.com")]
+    pub css: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ThemeReportArgs {
+    #[arg(long, help = "Themes folder, defaults to Vencord's in APPDATA")]
+    pub vencord: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Folder holding imported files, each named after its link"
+    )]
+    pub imports: Option<PathBuf>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Font families to treat as installed"
+    )]
+    pub fonts: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PhoenixTokensArgs {
+    #[arg(
+        long,
+        help = "Read this Discord.exe instead of the newest installed Stable"
+    )]
+    pub exe: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -292,6 +332,8 @@ pub enum XtaskError {
     Build(String),
     #[error("{0}")]
     Bench(String),
+    #[error("{0}")]
+    Tokens(String),
     #[error("manifest encoding: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -315,6 +357,13 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Module(ModuleCmd::Reach { dir }) => module::reach(dir.as_deref()),
         Command::Bench(args) => bench::run(args),
         Command::ImportReport(args) => import::report(args.from.as_deref()),
+        Command::PhoenixTokens(args) => tokens::generate(args.exe.as_deref()),
+        Command::WebPrimitives(args) => themes::web_primitives(&args.css),
+        Command::ThemeReport(args) => themes::report(
+            args.vencord.as_deref(),
+            args.imports.as_deref(),
+            &args.fonts,
+        ),
     }
 }
 
