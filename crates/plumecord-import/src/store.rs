@@ -21,7 +21,10 @@ pub const BACKUPS: &str = "import-backups";
 pub const KEEP: usize = 3;
 
 const PLUGINS_FILE: &str = "plugins.json";
-const SAVED: [&str; 2] = [PLUGINS_FILE, STATE_FILE];
+const THEMES_FILE: &str = "themes.json";
+const ADDED_THEMES: &str = "themes-added.json";
+const REPLACED_THEMES: &str = "themes-replaced";
+const SAVED: [&str; 3] = [PLUGINS_FILE, STATE_FILE, THEMES_FILE];
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -126,7 +129,58 @@ fn stage(home: &Path, staging: &Path) -> io::Result<()> {
             write_atomic(&staging.join(name), &bytes)?;
         }
     }
-    Ok(())
+    write_atomic(&staging.join(ADDED_THEMES), b"[]")
+}
+
+pub fn note_themes(backup: &Path, files: &[String]) -> io::Result<()> {
+    let bytes = serde_json::to_vec(files).map_err(io::Error::other)?;
+    write_atomic(&backup.join(ADDED_THEMES), &bytes)
+}
+
+#[must_use]
+pub fn noted_themes(backup: &Path) -> Vec<String> {
+    fs::read(backup.join(ADDED_THEMES))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn keep_theme(backup: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {
+    if file.is_empty() || file.starts_with('.') || file.contains(['/', '\\', ':', '\0']) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let folder = backup.join(REPLACED_THEMES);
+    fs::create_dir_all(&folder)?;
+    let path = folder.join(file);
+    if fs::symlink_metadata(&path).is_ok() {
+        return Ok(());
+    }
+    write_atomic(&path, bytes)
+}
+
+#[must_use]
+pub fn kept_themes(backup: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut kept: Vec<(String, Vec<u8>)> = fs::read_dir(backup.join(REPLACED_THEMES))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let bytes = fs::read(entry.path()).ok()?;
+            (!name.starts_with('.')).then_some((name, bytes))
+        })
+        .collect();
+    kept.sort_unstable();
+    kept
+}
+
+pub fn forget_themes(backup: &Path) -> io::Result<()> {
+    note_themes(backup, &[])?;
+    match fs::remove_dir_all(backup.join(REPLACED_THEMES)) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
 }
 
 fn existing(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -179,7 +233,11 @@ fn restore_from(home: &Path, backup: &Path) -> io::Result<()> {
         .iter()
         .map(|name| existing(&backup.join(name)))
         .collect::<io::Result<_>>()?;
+    let themed = fs::symlink_metadata(backup.join(ADDED_THEMES)).is_ok();
     for (name, bytes) in SAVED.iter().zip(saved) {
+        if *name == THEMES_FILE && !themed {
+            continue;
+        }
         let path = home.join(name);
         let bytes = if *name == STATE_FILE {
             Some(answered(bytes)?)

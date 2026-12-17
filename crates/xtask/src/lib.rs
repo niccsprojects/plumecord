@@ -4,6 +4,7 @@ pub mod audit;
 pub mod bench;
 pub mod commits;
 pub mod dist;
+pub mod emoji;
 pub mod import;
 pub mod module;
 pub mod new_module;
@@ -59,6 +60,19 @@ pub enum Command {
     WebPrimitives(WebPrimitivesArgs),
     #[command(about = "Convert the Vencord themes offline and print each report")]
     ThemeReport(ThemeReportArgs),
+    #[command(about = "Regenerate the emoji name table from EmojiReplace and an installed Discord")]
+    EmojiNames(EmojiNamesArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EmojiNamesArgs {
+    #[arg(long, help = "A checkout of mwittrien/BetterDiscordAddons")]
+    pub from: PathBuf,
+    #[arg(
+        long,
+        help = "Read this Discord.exe instead of the newest installed Stable"
+    )]
+    pub exe: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -367,6 +381,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::ImportReport(args) => import::report(args.from.as_deref()),
         Command::PhoenixTokens(args) => tokens::generate(args.exe.as_deref()),
         Command::WebPrimitives(args) => themes::web_primitives(&args.css),
+        Command::EmojiNames(args) => emoji::generate(&args.from, args.exe.as_deref()),
         Command::ThemeReport(args) => themes::report(
             args.vencord.as_deref(),
             args.imports.as_deref(),

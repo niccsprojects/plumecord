@@ -2,11 +2,14 @@
 
 mod color;
 mod convert;
+pub mod emoji;
+pub mod emoji_names;
 pub mod imports;
 pub mod library;
 pub mod read;
 mod report;
 mod scope;
+pub mod tint;
 pub mod tokens;
 pub mod web_primitives;
 

@@ -124,6 +124,7 @@ fn setup(plugins: &[(&str, bool, Value)]) -> Setup {
         auto_update: None,
         other_core: Vec::new(),
         themes: Vec::new(),
+        downloads: BTreeMap::new(),
         quick_css: false,
         withheld: Vec::new(),
     }
@@ -384,9 +385,14 @@ fn report_renders_sections_in_order() {
     setup.themes = vec![plumecord_import::Theme::Link(
         "https://themes.example/a.css".to_owned(),
     )];
+    setup.downloads = [(
+        "https://themes.example/a.css".to_owned(),
+        vec!["themes.example".to_owned()],
+    )]
+    .into();
     setup.quick_css = true;
     assert_eq!(
         render(&run(&setup).report),
-        "## Needs your confirmation\n- Paid themes (Chat)\n\n## Turned on\n- Mark all read (Chat)\n\n## Themes\n- https://themes.example/a.css: the theme converter takes it over in a later update\n- QuickCSS is not imported\n"
+        "## Needs your confirmation\n- Paid themes (Chat)\n\n## Turned on\n- Mark all read (Chat)\n\n## Themes\n- The import downloads your themes from themes.example\n- https://themes.example/a.css: added during the import\n- Plumecord turns the theme on once it is added\n- A theme that could not be added stays under Plumecord Settings, Themes, where Add tries again\n- QuickCSS is not imported\n"
     );
 }

@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:22:21 +0100
+Subject: [PATCH] feat(themes): tint discord's greys with a client theme color
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/holds.rs      |   7 ++
+ crates/runtime-desktop/src/lib.rs        |   6 +-
+ crates/runtime-desktop/src/mana_theme.rs | 139 +++++++++++++++++++++--
+ crates/runtime-mobile/src/lib.rs         |   1 +
+ crates/runtime/src/platform.rs           |  31 +++++
+ 5 files changed, 175 insertions(+), 9 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index a4a7a5f5..ce99eb12 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -63,6 +63,7 @@ pub enum Hold {
+    GifPaste,
+    NoRpcServer,
+    EmojiSet(u8),
++   ClientTheme(u32),
+ }
+ 
+ struct Held {
+@@ -99,6 +100,7 @@ impl Hold {
+          Self::GifPaste => "GIF picker",
+          Self::NoRpcServer => "local RPC server",
+          Self::EmojiSet(_) => "emoji sets",
++         Self::ClientTheme(_) => "theme colors",
+       }
+    }
+ }
+@@ -167,6 +169,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::NoRpcServer => false,
+       Hold::QuickReactions(_) => reactions::ready(),
+       Hold::EmojiSet(_) => crate::emoji_sets::ready(),
++      Hold::ClientTheme(_) => crate::mana_theme::is_supported(),
+       Hold::SoundVolume(_) => sound_volume::ready(),
+       Hold::HiddenGift => composer::hide_gift(true),
+       Hold::Spotify(tweak) => spotify::acquire(tweak),
+@@ -251,6 +254,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::NoF1
+          | Hold::SoundVolume(_)
+          | Hold::EmojiSet(_)
++         | Hold::ClientTheme(_)
+          | Hold::HiddenCount(_)
+          | Hold::CallIdleOff(_) => {},
+       }
+@@ -296,6 +300,9 @@ fn apply(held: &[Held]) {
+    crate::emoji_sets::set(held.iter().rev().find_map(|entry| {
+       if let Hold::EmojiSet(set) = entry.hold { Some(set) } else { None }
+    }));
++   crate::mana_theme::set_tint(held.iter().rev().find_map(|entry| {
++      if let Hold::ClientTheme(rgb) = entry.hold { Some(rgb) } else { None }
++   }));
+    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
+    #[cfg(x86_desktop)]
+    crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index f09282ad..3b79cdf6 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1001,7 +1001,11 @@ impl Platform for Desktop {
+          Tweak::EmojiSet(set) if usize::from(set) < plumecord_themes::imports::EMOJI_SETS.len() => {
+             Hold::EmojiSet(set)
+          },
+-         Tweak::QuickReactions(_) | Tweak::SoundVolume(_) | Tweak::EmojiSet(_) => {
++         Tweak::ClientTheme(rgb) if rgb <= 0x00ff_ffff => Hold::ClientTheme(rgb),
++         Tweak::QuickReactions(_)
++         | Tweak::SoundVolume(_)
++         | Tweak::EmojiSet(_)
++         | Tweak::ClientTheme(_) => {
+             return Err(UiRefusal::Failed);
+          },
+          Tweak::NoHaptics
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 80159679..7947dddd 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -227,6 +227,41 @@ impl CachedSpec {
+    }
+ }
+ 
++struct Tint {
++   rgb:   u32,
++   dark:  ResolvedPalette,
++   light: ResolvedPalette,
++}
++
++impl Tint {
++   fn new(rgb: u32) -> Self {
++      let pick = Color::from_rgba_u32(rgb << 8 | 0xff);
++      let spec = ThemeSpec::parse_css(&plumecord_themes::tint::sheet(pick));
++      Self {
++         rgb,
++         dark: spec.resolve(ThemeMode::Dark),
++         light: spec.resolve(ThemeMode::Light),
++      }
++   }
++
++   const fn for_mode(&self, base_mode: ThemeMode) -> &ResolvedPalette {
++      match base_mode {
++         ThemeMode::Dark => &self.dark,
++         ThemeMode::Light => &self.light,
++      }
++   }
++}
++
++fn layered<'a>(
++   tint: Option<&'a ResolvedPalette>,
++   theme: Option<&'a ResolvedPalette>,
++) -> impl Iterator<Item = (&'a String, &'a Color)> {
++   tint
++      .into_iter()
++      .chain(theme)
++      .flat_map(|palette| &palette.tokens)
++}
++
+ struct BaseSnapshot {
+    /// Unmodified `ManaTheme` bytes with `colors_ref` pointed at
+    /// `dummy_colors`, `pre_filter` preserved intact (with its `Arc` refcount
+@@ -248,6 +283,7 @@ struct ThemeState {
+    home:              Option<PathBuf>,
+    config:            ThemeConfig,
+    active_spec:       Option<CachedSpec>,
++   tint:              Option<Tint>,
+    /// Monotonic commit counter advanced under `STATE` on every theme/watch
+    /// mutation so stale reloads or overlapping applies cannot win out of order.
+    generation:        u64,
+@@ -281,6 +317,7 @@ impl Default for ThemeState {
+          home:                None,
+          config:              ThemeConfig::default(),
+          active_spec:         None,
++         tint:                None,
+          generation:          0,
+          ephemeral_active:    false,
+          base:                None,
+@@ -816,6 +853,20 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
+    Ok(true)
+ }
+ 
++pub fn set_tint(rgb: Option<u32>) {
++   let shown = |state: &ThemeState| state.tint.as_ref().map(|tint| tint.rgb);
++   if shown(&STATE.lock().unwrap_or_else(PoisonError::into_inner)) == rgb {
++      return;
++   }
++   let tint = rgb.map(Tint::new);
++   STATE.lock().unwrap_or_else(PoisonError::into_inner).tint = tint;
++   log::info!(
++      "mana theme: client theme color {}",
++      if rgb.is_some() { "set" } else { "cleared" }
++   );
++   request_apply();
++}
++
+ /// Drops the saved active theme from `themes.json`, keeping quick CSS, so a
+ /// theme a plugin replaced or cleared stays off at the next startup.
+ pub fn forget_saved() {
+@@ -1369,7 +1420,13 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+       };
+       let base_mode = base.base_mode;
+       let (colors, mode, hits, radius) =
+-         build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
++         build_active_colors(
++            hooks,
++            &base.colors,
++            base_mode,
++            state.tint.as_ref(),
++            state.active_spec.as_ref(),
++         );
+       let radius_bits = sync_radius_scale(radius);
+       let elements = crate::elements::flush(mode);
+       let repaint = radius_bits != state.flushed_radius_bits || elements || state.repaint;
+@@ -1519,8 +1576,13 @@ fn patch_window_theme(hooks: &Hooks, theme: *mut u8) {
+          (colors, mode)
+       },
+    };
+-   let (table, mode, hits, _) =
+-      build_active_colors(hooks, &base, base_mode, state.active_spec.as_ref());
++   let (table, mode, hits, _) = build_active_colors(
++      hooks,
++      &base,
++      base_mode,
++      state.tint.as_ref(),
++      state.active_spec.as_ref(),
++   );
+    // Discord can set a mode here that the global does not have. The window
+    // draws in it until a flush copies the global over every window's theme, so
+    // the repaint waits for one and does not ask for it.
+@@ -1646,7 +1708,13 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+       let orig_grad = base.orig_gradient_tag;
+       let orig_static = base.orig_static_colors_ptr;
+       let (colors, mode, hits, radius) =
+-         build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
++         build_active_colors(
++            hooks,
++            &base.colors,
++            base_mode,
++            state.tint.as_ref(),
++            state.active_spec.as_ref(),
++         );
+       sync_radius_scale(radius);
+       state.repaint |= crate::elements::flush(mode) && running;
+       let patched = if hits > 0 {
+@@ -1857,11 +1925,14 @@ fn build_active_colors(
+    hooks: &Hooks,
+    base: &AlignedBuf,
+    base_mode: ThemeMode,
++   tint: Option<&Tint>,
+    spec: Option<&CachedSpec>,
+ ) -> (AlignedBuf, ThemeMode, usize, Option<f32>) {
+    let mut table = base.clone();
++   let tint = tint.map(|tint| tint.for_mode(base_mode));
+    let Some(spec) = spec else {
+-      return (table, base_mode, 0, None);
++      let hits = write_tokens(hooks, &mut table, layered(tint, None));
++      return (table, base_mode, hits, None);
+    };
+    let mut resolved = spec.for_mode(base_mode);
+    // Its surfaces are translucent for the shader under them, and with none
+@@ -1874,15 +1945,24 @@ fn build_active_colors(
+       opaque = resolved.opaque(lowest);
+       resolved = &opaque;
+    }
++   let hits = write_tokens(hooks, &mut table, layered(tint, Some(resolved)));
++   (table, resolved.mode, hits, resolved.radius_scale)
++}
++
++fn write_tokens<'a>(
++   hooks: &Hooks,
++   table: &mut AlignedBuf,
++   tokens: impl Iterator<Item = (&'a String, &'a Color)>,
++) -> usize {
+    let mut hits = 0usize;
+-   for (name, color) in &resolved.tokens {
+-      if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
++   for (name, color) in tokens {
++      if let Some(ptr) = lookup_token_mut(hooks.get_mut, table, name) {
+          // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+          unsafe { ptr.write(color.to_rgba_u32()) };
+          hits += 1;
+       }
+    }
+-   (table, resolved.mode, hits, resolved.radius_scale)
++   hits
+ }
+ 
+ fn read_u64(buf: &[u8], at: usize) -> u64 {
+@@ -1930,11 +2010,14 @@ pub(crate) mod tests {
+       PENDING_APPLY,
+       STATE,
+       ThemeMode,
++      ThemeSpec,
++      Tint,
+       WATCH_STATE,
+       apply_file,
+       commit_generation,
+       flush_pending_inner,
+       handle_set_global,
++      layered,
+       load_persisted,
+       patch_window_theme,
+       poll_watched_once,
+@@ -1946,6 +2029,7 @@ pub(crate) mod tests {
+       set_css,
+       set_quick_css,
+       set_theme_settings,
++      set_tint,
+       show_saved,
+       sync_radius_scale,
+    };
+@@ -1959,6 +2043,7 @@ pub(crate) mod tests {
+          state.home = None;
+          state.config = ThemeConfig::default();
+          state.active_spec = None;
++         state.tint = None;
+          state.ephemeral_active = false;
+          drop(state);
+          show_saved(true);
+@@ -2046,6 +2131,44 @@ pub(crate) mod tests {
+       reset_for_test();
+    }
+ 
++   #[test]
++   fn a_theme_wins_over_the_client_theme_where_it_sets_a_color() {
++      use std::collections::BTreeMap;
++
++      use phoenix_themes::Color;
++
++      let colors = |tint, theme| {
++         layered(tint, theme)
++            .map(|(name, color)| (name.as_str(), *color))
++            .collect::<BTreeMap<&str, Color>>()
++      };
++      let tint = Tint::new(0x0058_65f2);
++      let dark = tint.for_mode(ThemeMode::Dark);
++      let alone = colors(Some(dark), None);
++      let base = alone["background-base-lower"];
++      for (have, want) in [(base.r, 0x58_u8), (base.g, 0x65), (base.b, 0xf2)] {
++         assert!(have.abs_diff(want) <= 1, "{base:?}");
++      }
++      assert!(alone.len() > 100);
++      assert!(!alone.contains_key("background-brand"));
++      assert_ne!(
++         tint.for_mode(ThemeMode::Light).tokens["text-muted"],
++         alone["text-muted"]
++      );
++
++      let theme = ThemeSpec::parse_css(
++         ".theme-dark { --background-base-lower: #101010; --background-brand: #23a55a; }",
++      )
++      .resolve(ThemeMode::Dark);
++      let both = colors(Some(dark), Some(&theme));
++      assert_eq!(both["background-base-lower"], Color::rgb(0x10, 0x10, 0x10));
++      assert_eq!(both["background-brand"], Color::rgb(0x23, 0xa5, 0x5a));
++      assert_eq!(both["background-base-lowest"], alone["background-base-lowest"]);
++      assert_eq!(both["text-muted"], alone["text-muted"]);
++      assert_eq!(colors(None, Some(&theme)).len(), theme.tokens.len());
++      assert!(colors(None, None).is_empty());
++   }
++
+    #[test]
+    fn hot_reload_reapplies_edits_and_survives_malformed_file() {
+       let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index b2c9de0d..668ae023 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -304,6 +304,7 @@ impl Platform for Mobile {
+          | Tweak::QuickReactions(_)
+          | Tweak::SoundVolume(_)
+          | Tweak::EmojiSet(_)
++         | Tweak::ClientTheme(_)
+          | Tweak::SpotifyKeepPlayingInVoice
+          | Tweak::SpotifyKeepActivityWhenIdle
+          | Tweak::UnlockStreamQuality
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index f84ffc13..1867b204 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -164,6 +164,7 @@ pub enum Tweak {
+    /// Discord's own sounds play at this percentage of their volume.
+    SoundVolume(u8),
+    EmojiSet(u8),
++   ClientTheme(u32),
+ }
+ 
+ /// The name of [`Tweak::QuickReactions`] before its count, like
+@@ -171,6 +172,7 @@ pub enum Tweak {
+ const QUICK_REACTIONS: &str = "quick-reactions-";
+ const SOUND_VOLUME: &str = "sound-volume-";
+ const EMOJI_SET: &str = "emoji-set-";
++const CLIENT_THEME: &str = "client-theme-";
+ 
+ /// The names wasm plugins take tweaks by, in `tweaks.take`.
+ impl FromStr for Tweak {
+@@ -208,6 +210,13 @@ impl FromStr for Tweak {
+             if let Some(set) = name.strip_prefix(EMOJI_SET) {
+                return set.parse().map(Self::EmojiSet).map_err(drop);
+             }
++            if let Some(hex) = name.strip_prefix(CLIENT_THEME) {
++               return u32::from_str_radix(hex, 16)
++                  .ok()
++                  .filter(|_| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
++                  .map(Self::ClientTheme)
++                  .ok_or(());
++            }
+             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
+             return count.parse().map(Self::QuickReactions).map_err(drop);
+          },
+@@ -1132,3 +1141,25 @@ pub trait Platform: Sync {
+    /// asks it again.
+    fn redecorate(&self, _decorator: &WasmDecorator, _id: Option<u64>) {}
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::Tweak;
++
++   #[test]
++   fn a_client_theme_tweak_names_six_hex_digits() {
++      assert_eq!("client-theme-5865f2".parse(), Ok(Tweak::ClientTheme(0x0058_65f2)));
++      assert_eq!("client-theme-313338".parse(), Ok(Tweak::ClientTheme(0x0031_3338)));
++      assert_eq!("client-theme-FFFFFF".parse(), Ok(Tweak::ClientTheme(0x00ff_ffff)));
++      for bad in [
++         "client-theme-",
++         "client-theme-fff",
++         "client-theme-5865f2ff",
++         "client-theme-+865f2",
++         "client-theme-5865g2",
++         "client-theme-#5865f",
++      ] {
++         assert_eq!(bad.parse::<Tweak>(), Err(()), "{bad}");
++      }
++   }
++}

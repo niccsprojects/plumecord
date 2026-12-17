@@ -410,3 +410,11 @@ fn reading_leaves_the_vencord_folder_untouched() {
     listing(root.path(), &mut after);
     assert_eq!(before, after);
 }
+
+const EMOJI_THEME: &[u8] = include_bytes!("fixtures/themes/EmojiReplace.theme.css");
+
+fn with_themes(enabled: &[&str], links: &[&str]) -> Vec<u8> {
+    json!({ "plugins": {}, "enabledThemes": enabled, "themeLinks": links })
+        .to_string()
+        .into_bytes()
+}

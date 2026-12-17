@@ -5,6 +5,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use plumecord_manifest::is_secret_key;
+use plumecord_themes::imports::emoji_set;
+use plumecord_themes::library::{link_host, peek};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -14,6 +16,8 @@ use crate::locate::{Install, Kind};
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 const HIDDEN: &str = "(hidden)";
+const EMOJI_SET: &str = "EmojiReplace";
+const LINK_MODES: [&str; 2] = ["@light ", "@dark "];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
@@ -36,6 +40,7 @@ pub struct Setup {
     pub auto_update: Option<bool>,
     pub other_core: Vec<String>,
     pub themes: Vec<Theme>,
+    pub downloads: BTreeMap<String, Vec<String>>,
     pub quick_css: bool,
     pub withheld: Vec<Withheld>,
 }
@@ -162,21 +167,34 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
     let auto_update = top.remove("autoUpdate").and_then(|value| value.as_bool());
     let quick_css = top.remove("useQuickCss").and_then(|value| value.as_bool()) == Some(true);
     let mut found = Vec::new();
+    let mut downloads = BTreeMap::new();
     if let Some(names) = top.remove("enabledThemes") {
         for name in strings(&names) {
             if secret_text(name) {
                 withhold_core(&mut withheld, "enabledThemes");
-            } else if safe_theme_name(name) {
-                found.push(Theme::File {
-                    name: name.to_owned(),
-                    path: themes.join(name),
-                });
+                continue;
             }
+            if !safe_theme_name(name) {
+                continue;
+            }
+            let seen = peek(themes, name).unwrap_or_default();
+            if let Some(set) = seen.emoji_set {
+                plugins.insert(EMOJI_SET.to_owned(), emoji_plugin(set));
+                continue;
+            }
+            downloads.insert(name.to_owned(), seen.hosts);
+            found.push(Theme::File {
+                name: name.to_owned(),
+                path: themes.join(name),
+            });
         }
     }
     if let Some(links) = top.remove("themeLinks") {
         for link in strings(&links) {
-            if safe_link(link) {
+            if let Some(set) = emoji_set(&format!("@import url({link});")) {
+                plugins.insert(EMOJI_SET.to_owned(), emoji_plugin(set));
+            } else if safe_link(link) {
+                downloads.insert(link.to_owned(), link_host(link).into_iter().collect());
                 found.push(Theme::Link(link.to_owned()));
             } else {
                 withhold_core(&mut withheld, "themeLinks");
@@ -200,6 +218,7 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
         auto_update,
         other_core,
         themes: found,
+        downloads,
         quick_css,
         withheld,
     })
@@ -279,7 +298,18 @@ fn safe_theme_name(name: &str) -> bool {
         && !name.contains(['/', '\\', ':', '\0'])
 }
 
+fn emoji_plugin(set: &str) -> Plugin {
+    Plugin {
+        on: true,
+        settings: [("set".to_owned(), Value::String(set.to_owned()))].into(),
+    }
+}
+
 fn safe_link(link: &str) -> bool {
+    let link = LINK_MODES
+        .iter()
+        .find_map(|mode| link.strip_prefix(mode))
+        .map_or(link, str::trim_start);
     let Some(rest) = link.strip_prefix("https://") else {
         return false;
     };

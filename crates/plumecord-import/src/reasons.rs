@@ -14,6 +14,10 @@ const REASONS: &[(&str, &str)] = &[
         "Experiments",
         "Not in Plumecord, it unlocks Discord's internal staff tools",
     ),
+    (
+        "FontLoader",
+        "Not in Plumecord, it downloads fonts from Google Fonts. Pick an installed font or add a font file under Look & Feel, Custom fonts",
+    ),
     ("ScheduledMessages", AUTOMATION),
     ("WaitForSlot", AUTOMATION),
     ("TriviaAI", AUTOMATION),

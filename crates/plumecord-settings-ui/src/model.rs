@@ -163,6 +163,7 @@ fn credit(upstream: &Upstream) -> String {
         Source::Vencord => "Vencord",
         Source::Equicord => "Equicord",
         Source::Sunbird => "Sunbird",
+        Source::BetterDiscord => "BetterDiscord",
     };
     if upstream.authors.is_empty() {
         format!("From {} ({source})", upstream.plugin)

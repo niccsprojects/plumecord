@@ -15,6 +15,7 @@ pub use plan::{Change, Pending, Plan, Section, Target, bundled_off, plan, render
 pub use read::{MAX_BYTES, Plugin, ReadError, Setup, Theme, Withheld, looks_secret, parse, read};
 pub use reasons::{is_internal, reason};
 pub use store::{
-    Arrived, BACKUPS, KEEP, STATE_FILE, State, and_list, arrived, latest, restore, settle,
-    should_prompt, snapshot, undo, write_atomic,
+    Arrived, BACKUPS, KEEP, STATE_FILE, State, and_list, arrived, forget_themes, keep_theme,
+    kept_themes, latest, note_themes, noted_themes, restore, settle, should_prompt, snapshot, undo,
+    write_atomic,
 };

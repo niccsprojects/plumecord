@@ -193,6 +193,7 @@ pub enum Source {
     Vencord,
     Equicord,
     Sunbird,
+    BetterDiscord,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,7 +13,7 @@ use phoenix_themes::store::{read_contained_theme, valid_theme_file};
 use serde::{Deserialize, Serialize};
 
 use crate::convert::{ConvertError, Converted, convert, host, shown};
-use crate::imports::{MAX_FILE, Refused, allowed, css_text, emoji_set, flatten};
+use crate::imports::{MAX_FILE, Outcome, Refused, allowed, css_text, emoji_set, flatten};
 use crate::{Report, ThemeMode};
 
 pub const LIBRARY: &str = "theme-sources.json";
@@ -157,6 +157,38 @@ pub fn vencord_themes(folders: &[(String, PathBuf)]) -> Vec<VencordTheme> {
     out
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Peek {
+    pub emoji_set: Option<&'static str>,
+    pub hosts: Vec<String>,
+}
+
+#[must_use]
+pub fn peek(folder: &Path, file: &str) -> Option<Peek> {
+    if !css_file(file) || !plain_folder(folder) {
+        return None;
+    }
+    let text = read_css(&folder.join(file)).ok()?;
+    let mut hosts = Vec::new();
+    let flat = flatten(&text, None, &mut |_| Err(String::new()));
+    for walked in &flat.walked {
+        let host = host(&walked.url);
+        if matches!(walked.outcome, Outcome::Failed(_)) && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    Some(Peek {
+        emoji_set: emoji_set(&text),
+        hosts,
+    })
+}
+
+#[must_use]
+pub fn link_host(link: &str) -> Option<String> {
+    let (_, _, url) = mode(link.trim());
+    allowed(url).ok().map(|()| host(url))
+}
+
 pub fn add(
     from: &From,
     dirs: &Dirs,
@@ -179,16 +211,13 @@ pub fn add(
             (from.clone(), file.clone(), converted)
         }
         From::Link { url } => {
-            let (prefix, only, url) = mode(url.trim());
+            let (_, only, url) = mode(url.trim());
             let url = url.split('#').next().unwrap_or_default();
             let text = download(url, fetch)?;
             no_emoji_set(&text)?;
             let converted = convert(&flatten(&text, Some(url), fetch), only, installed);
             let kept = url.split('?').next().unwrap_or_default();
-            let from = From::Link {
-                url: format!("{prefix}{kept}"),
-            };
-            (from, source_name(kept).to_owned(), converted)
+            (stored(from), source_name(kept).to_owned(), converted)
         }
     };
     let converted = converted.map_err(|error| match error {
@@ -224,6 +253,44 @@ pub fn remove(file: &str, dirs: &Dirs) -> Result<(), AddError> {
         Err(_) => return Err(AddError::Save),
     }
     library.save(&dirs.home).map_err(|_| AddError::Save)
+}
+
+#[must_use]
+pub fn held(from: &From, dirs: &Dirs) -> Option<(String, Vec<u8>)> {
+    let from = stored(from);
+    let (file, _) = Library::read(&dirs.home)
+        .ok()?
+        .themes
+        .into_iter()
+        .find(|(_, entry)| entry.from == from)?;
+    let mut bytes = Vec::new();
+    open(&dirs.themes.join(&file))
+        .ok()?
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some((file, bytes))
+}
+
+pub fn put_back(file: &str, bytes: &[u8], dirs: &Dirs) -> Result<(), AddError> {
+    if !valid_theme_file(file) {
+        return Err(AddError::Save);
+    }
+    fs::create_dir_all(&dirs.themes)
+        .and_then(|()| write_atomic(&dirs.themes.join(file), bytes))
+        .map_err(|_| AddError::Save)
+}
+
+fn stored(from: &From) -> From {
+    match from {
+        From::Link { url } => {
+            let (prefix, _, url) = mode(url.trim());
+            let kept = url.split(['#', '?']).next().unwrap_or_default();
+            From::Link {
+                url: format!("{prefix}{kept}"),
+            }
+        }
+        From::Vencord { .. } => from.clone(),
+    }
 }
 
 fn store(

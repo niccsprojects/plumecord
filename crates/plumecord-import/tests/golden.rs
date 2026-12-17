@@ -37,7 +37,7 @@ fn fixtures() -> PathBuf {
 fn every_plugin() -> Setup {
     parse(
         Kind::Vencord,
-        Path::new("themes"),
+        &fixtures().join("themes"),
         &fs::read(fixtures().join("every-plugin.json")).unwrap(),
     )
     .unwrap()

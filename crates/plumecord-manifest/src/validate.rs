@@ -15,6 +15,7 @@ pub const EXCLUDED: &[&str] = &[
     "emoji-spam",
     "always-super",
     "canary",
+    "FontLoader",
 ];
 
 pub const SECRET_KEY_PARTS: &[&str] = &[

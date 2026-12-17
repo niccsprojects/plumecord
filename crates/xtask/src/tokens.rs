@@ -34,8 +34,13 @@ pub fn generate(exe: Option<&Path>) -> Result<(), XtaskError> {
     let table = mana_table(&bytes).ok_or_else(|| {
         XtaskError::Tokens(format!("{} holds no Mana token table", exe.display()))
     })?;
-    let source = render(&table, &build)?;
-    let out = sunbird::root().join(OUT);
+    write(OUT, &render(&table, &build)?)?;
+    println!("Wrote {OUT} from Discord {build}");
+    Ok(())
+}
+
+pub(crate) fn write(out: &str, source: &str) -> Result<(), XtaskError> {
+    let out = sunbird::root().join(out);
     fs::write(&out, source).map_err(|source| XtaskError::Io {
         context: out.display().to_string(),
         source,
@@ -54,11 +59,10 @@ pub fn generate(exe: Option<&Path>) -> Result<(), XtaskError> {
             out.display()
         )));
     }
-    println!("Wrote {OUT} from Discord {build}");
     Ok(())
 }
 
-fn newest_stable() -> Result<(PathBuf, String), XtaskError> {
+pub(crate) fn newest_stable() -> Result<(PathBuf, String), XtaskError> {
     let local = std::env::var_os("LOCALAPPDATA")
         .ok_or_else(|| XtaskError::Tokens("LOCALAPPDATA is not set, pass --exe".to_owned()))?;
     find_installs(Path::new(&local))

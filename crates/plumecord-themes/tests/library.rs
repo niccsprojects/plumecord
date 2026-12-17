@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use plumecord_themes::library::{
-    AddError, Added, Dirs, Entry, From, LIBRARY, Library, add, refresh, remove, vencord_themes,
+    AddError, Added, Dirs, Entry, From, LIBRARY, Library, add, held, put_back, refresh, remove,
+    vencord_themes,
 };
 use tempfile::TempDir;
 

@@ -9,6 +9,7 @@ use crate::convert::{Chosen, Skip, Specs, convert};
 use crate::locate::Kind;
 use crate::read::{Plugin, Setup, Theme};
 use crate::reasons::{is_internal, reason};
+use crate::store::and_list;
 
 pub const LOGGER: &str = "MessageLogger";
 pub const ENHANCED: &str = "MessageLoggerEnhanced";
@@ -70,6 +71,7 @@ pub struct Plan {
     pub confirm: Vec<Change>,
     pub settings: BTreeMap<String, BTreeMap<String, Chosen>>,
     pub pending: Pending,
+    pub downloads: Vec<String>,
     pub report: Vec<Section>,
 }
 
@@ -206,19 +208,52 @@ impl Draft<'_> {
                 setup.other_core.join(", ")
             ));
         }
-        for theme in &setup.themes {
-            let name = match theme {
-                Theme::File { name, .. } => name,
-                Theme::Link(link) => link,
-            };
+        if !self.plan.downloads.is_empty() {
             self.lines[THEMES].push(format!(
-                "{name}: the theme converter takes it over in a later update"
+                "The import downloads your themes from {}",
+                and_list(&self.plan.downloads)
             ));
+        }
+        for theme in &setup.themes {
+            self.lines[THEMES].push(format!("{}: added during the import", label(theme)));
+        }
+        let shown = match setup.themes.len() {
+            0 => None,
+            1 => Some("Plumecord turns the theme on once it is added"),
+            _ => {
+                Some("Plumecord shows one theme at a time and turns on the first one it could add")
+            }
+        };
+        if let Some(shown) = shown {
+            self.lines[THEMES].extend([
+                shown.to_owned(),
+                "A theme that could not be added stays under Plumecord Settings, Themes, where Add tries again"
+                    .to_owned(),
+            ]);
         }
         if setup.quick_css {
             self.lines[THEMES].push("QuickCSS is not imported".to_owned());
         }
     }
+}
+
+fn label(theme: &Theme) -> &str {
+    match theme {
+        Theme::File { name, .. } => name,
+        Theme::Link(link) => link,
+    }
+}
+
+fn downloads(setup: &Setup) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for theme in &setup.themes {
+        for host in setup.downloads.get(label(theme)).into_iter().flatten() {
+            if !hosts.contains(host) {
+                hosts.push(host.clone());
+            }
+        }
+    }
+    hosts
 }
 
 #[must_use]
@@ -240,6 +275,7 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
                 plugins: BTreeMap::new(),
                 themes: setup.themes.clone(),
             },
+            downloads: downloads(setup),
             report: Vec::new(),
         },
         lines: Default::default(),
