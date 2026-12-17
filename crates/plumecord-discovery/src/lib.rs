@@ -28,6 +28,18 @@ const CHANNELS: [(DiscordChannel, &str, &str); 3] = [
 ];
 
 #[must_use]
+pub fn data_dir(channel_root: &Path) -> PathBuf {
+    let mut moved = channel_root.as_os_str().to_owned();
+    moved.push("-PhoenixData");
+    let moved = PathBuf::from(moved);
+    if moved.is_dir() {
+        moved
+    } else {
+        channel_root.join("phoenix")
+    }
+}
+
+#[must_use]
 pub fn find_installs(local_app_data: &Path) -> Vec<PhoenixInstall> {
     CHANNELS
         .iter()

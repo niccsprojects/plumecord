@@ -182,20 +182,11 @@ struct BootState {
 
 #[must_use]
 pub fn boot_attempts(channel_root: &Path, version: &Version) -> u32 {
-    let mut files = vec![channel_root.join("phoenix").join("boot-state")];
-    if let (Some(parent), Some(name)) = (channel_root.parent(), channel_root.file_name()) {
-        let mut data = name.to_owned();
-        data.push("-PhoenixData");
-        files.push(parent.join(data).join("boot-state"));
-    }
-    files
-        .iter()
-        .filter_map(|file| {
-            let state: BootState = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-            (state.version == *version).then_some(state.attempts)
-        })
-        .max()
-        .unwrap_or(0)
+    std::fs::read(crate::data_dir(channel_root).join("boot-state"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BootState>(&bytes).ok())
+        .filter(|state| state.version == *version)
+        .map_or(0, |state| state.attempts)
 }
 
 #[derive(Serialize, Deserialize)]

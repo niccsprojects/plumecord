@@ -9,6 +9,7 @@ use plumecord_discovery::compat::{
     RESTART_WINDOW, Reason, Status, UpdateOutcome, boot_attempts, decide, note_restart, notice,
     restart_needed, restart_question, take_restart,
 };
+use plumecord_discovery::data_dir;
 use semver::Version;
 
 fn stamp() -> BuildStamp {
@@ -325,6 +326,56 @@ fn write_state(path: &Path, version: &str, attempts: u32) {
         format!(r#"{{"schema":1,"version":"{version}","attempts":{attempts},"started_at":1}}"#),
     )
     .unwrap();
+}
+
+#[test]
+fn reads_boot_state_from_the_data_dir_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("DiscordCanary");
+    let old = root.join("phoenix").join("boot-state");
+    let moved = dir
+        .path()
+        .join("DiscordCanary-PhoenixData")
+        .join("boot-state");
+    let version = Version::new(2, 0, 101_558);
+    assert_eq!(boot_attempts(&root, &version), 0);
+    write_state(&old, "2.0.101558", 3);
+    assert_eq!(boot_attempts(&root, &version), 3);
+    assert_eq!(boot_attempts(&root, &Version::new(2, 0, 1)), 0);
+    fs::write(&old, r#"{"schema":2,"version":"2.0.101558","attempts":5}"#).unwrap();
+    assert_eq!(boot_attempts(&root, &version), 5);
+    write_state(&moved, "2.0.101558", 1);
+    assert_eq!(boot_attempts(&root, &version), 1);
+    fs::write(&moved, "garbage").unwrap();
+    assert_eq!(boot_attempts(&root, &version), 0);
+    fs::write(&moved, r#"{"schema":1,"version":"2.0.101558"}"#).unwrap();
+    assert_eq!(boot_attempts(&root, &version), 0);
+}
+
+#[test]
+fn data_dir_prefers_the_moved_folder_and_leaves_both_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Discord");
+    let old = root.join("phoenix");
+    let moved = dir.path().join("Discord-PhoenixData");
+    assert_eq!(data_dir(&root), old);
+    assert!(!old.exists() && !moved.exists());
+    fs::create_dir_all(old.join("plumecord")).unwrap();
+    fs::write(old.join("plumecord").join("plugins.json"), "old").unwrap();
+    assert_eq!(data_dir(&root), old);
+    fs::create_dir_all(moved.join("plumecord")).unwrap();
+    fs::write(moved.join("plumecord").join("plugins.json"), "new").unwrap();
+    assert_eq!(data_dir(&root), moved);
+    let read = |data: &std::path::Path| {
+        fs::read_to_string(data.join("plumecord").join("plugins.json")).unwrap()
+    };
+    assert_eq!(read(&moved), "new");
+    assert_eq!(read(&old), "old");
+    fs::remove_dir_all(&old).unwrap();
+    assert_eq!(data_dir(&root), moved);
+    assert!(!old.exists());
+    fs::write(dir.path().join("Discord-PhoenixData.move.lock"), "").unwrap();
+    assert_eq!(data_dir(&root), moved);
 }
 
 #[test]

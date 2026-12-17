@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:36:54 +0100
+Subject: [PATCH] fix(modal): hook the overlay list at the window root's own
+ call
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/modal.rs | 39 ++++++++++++++++++++---------
+ crates/sigs/src/locate/modal.rs     | 37 +++++++++++++++++++++++----
+ crates/sigscan/src/main.rs          |  3 ++-
+ 3 files changed, 61 insertions(+), 18 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index f2dd4da4..7fa116e1 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -2533,18 +2533,23 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+    if let Some(scope) = found.overlay_scope {
+       let _ = OVERLAY_SCOPE.set(scope);
+    }
+-   // SAFETY: runs from `prepare` before Discord threads execute;
+-   // `overlay_render_detour` forwards every argument of
+-   // `Workspace::render_overlays`'s sret ABI returning `Vec<AnyElement>` (via
+-   // `sret_callee`/`sret_caller` on arm64).
+-   let Some(orig) = (unsafe {
+-      crate::hook_sret::<OverlayRenderFn>(
+-         image,
+-         found.overlay_render,
+-         overlay_render_detour as *const () as usize,
+-         "desktop modal: overlay render hook failed",
+-      )
+-   }) else {
++   let orig = if let Some(site) = found.overlay_site {
++      hook_overlay_site(image, site)
++   } else {
++      // SAFETY: runs from `prepare` before Discord threads execute;
++      // `overlay_render_detour` forwards every argument of
++      // `Workspace::render_overlays`'s sret ABI returning `Vec<AnyElement>` (via
++      // `sret_callee`/`sret_caller` on arm64).
++      unsafe {
++         crate::hook_sret::<OverlayRenderFn>(
++            image,
++            found.overlay_render,
++            overlay_render_detour as *const () as usize,
++            "desktop modal: overlay render hook failed",
++         )
++      }
++   };
++   let Some(orig) = orig else {
+       return;
+    };
+    let _ = ORIG_OVERLAY_RENDER.set(orig);
+@@ -2559,6 +2564,16 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+    );
+ }
+ 
++fn hook_overlay_site(image: &Image<'static>, site: usize) -> Option<OverlayRenderFn> {
++   match unsafe { image.hook_call(site, &[], overlay_render_detour as *const () as usize) } {
++      Ok(list) => Some(unsafe { std::mem::transmute::<usize, OverlayRenderFn>(list) }),
++      Err(err) => {
++         log::warn!("desktop modal: overlay render call hook failed: {err}");
++         None
++      },
++   }
++}
++
+ /// Hooks the Settings layer's render, so modals opened over Settings draw
+ /// above it.
+ fn install_settings_layer(image: &Image<'static>, ix: &LazyIndex<'_>) {
+diff --git a/crates/sigs/src/locate/modal.rs b/crates/sigs/src/locate/modal.rs
+index 23ce5d30..62460d90 100644
+--- a/crates/sigs/src/locate/modal.rs
++++ b/crates/sigs/src/locate/modal.rs
+@@ -61,6 +61,7 @@ pub struct Modal {
+    /// Set when the hooked render is the overlay list itself, which other
+    /// windows call too, and only calls with this scope are the main window's.
+    pub overlay_scope:       Option<Scope>,
++   pub overlay_site:        Option<usize>,
+    pub vec_push_any:        VecPush,
+    pub modal_new:           usize,
+    pub modal_into_any:      usize,
+@@ -160,7 +161,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
+       .filter_map(|setter| ix.func(setter).ok())
+       .filter(|func| func.size() <= 0x180 && copies(ix.isa, &func.flat_steps(), size))
+       .collect::<Vec<_>>();
+-   let (overlay, overlay_args, overlay_scope) = overlay_render(ix)?;
++   let (overlay, overlay_args, overlay_scope, overlay_site) = overlay_render(ix)?;
+    if !OVERLAY_ARGS.contains(&overlay_args) {
+       return Err(format!(
+          "Workspace::render_overlays takes {overlay_args} arguments"
+@@ -176,6 +177,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
+       overlay_render: overlay.start,
+       overlay_args,
+       overlay_scope,
++      overlay_site,
+       vec_push_any,
+       modal_new,
+       modal_into_any,
+@@ -310,7 +312,9 @@ const OVERLAY_ARGS: std::ops::RangeInclusive<usize> = 4..=12;
+ /// sets the scope argument, so the thunk takes one argument fewer. From 101321
+ /// the arm64 thunk is a 16-byte tail call too short for sunhook's jump, so the
+ /// list is hooked and told the main window's calls by the scope the thunk sets.
+-fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<Scope>)> {
++fn overlay_render<'ix>(
++   ix: &'ix Index<'ix>,
++) -> Found<(Func<'ix>, usize, Option<Scope>, Option<usize>)> {
+    const THUNK: usize = 0x40;
+    let draw = overlay_draw(ix)?;
+    let arity = |func: &Func<'_>| stack_arity(ix, func).unwrap_or(5);
+@@ -319,9 +323,14 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<S
+       .callers()
+       .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
+    if lists.is_empty() {
+-      return Ok((draw, arity(&draw), None));
++      return Ok((draw, arity(&draw), None, None));
+    }
+    let list = lists.one("overlay list render")?;
++   if let Some(site) = window_root_site(ix, &list)
++      && let Some(args) = stack_arity(ix, &list)
++   {
++      return Ok((list, args, None, Some(site)));
++   }
+    let thunk = list
+       .callers()
+       .filter(|caller| caller.size() <= THUNK)
+@@ -330,11 +339,29 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<S
+       .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
+       .ok_or("overlay list render's arguments did not decode")?;
+    if entry_hookable(ix, thunk.start).is_ok() {
+-      return Ok((thunk, args, None));
++      return Ok((thunk, args, None, None));
+    }
+    let scope = thunk_scope(ix, &thunk).ok_or("the main window overlay thunk sets no scope")?;
+    entry_hookable(ix, list.start)?;
+-   Ok((list, args + 1, Some(scope)))
++   Ok((list, args + 1, Some(scope), None))
++}
++
++fn window_root_site(ix: &Index<'_>, list: &Func<'_>) -> Option<usize> {
++   if ix.isa == Isa::Aarch64 {
++      return None;
++   }
++   let root = list
++      .callers()
++      .and(&ix.source("ui/window_root.rs"))
++      .one("window root render")
++      .ok()?;
++   let mut sites = root
++      .steps()
++      .into_iter()
++      .filter(|step| step.op == Op::Call(list.start))
++      .map(|step| step.at);
++   let site = sites.next()?;
++   sites.next().is_none().then_some(site)
+ }
+ 
+ /// The constant a thunk passes in an argument register before it tails into
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index fb8445c5..b9c3df28 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -1244,11 +1244,12 @@ impl Tools<'_> {
+ 
+ fn modal_line(found: &locate::modal::Modal) -> String {
+    format!(
+-      "overlay {:#x} ({} args, scope {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
++      "overlay {:#x} ({} args, scope {:x?}, site {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
+        footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
+       found.overlay_render,
+       found.overlay_args,
+       found.overlay_scope,
++      found.overlay_site,
+       found.vec_push_any,
+       found.modal_new,
+       found.modal_into_any,

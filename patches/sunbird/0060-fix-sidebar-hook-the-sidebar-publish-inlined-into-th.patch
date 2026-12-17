@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amaan Qureshi <git@amaanq.com>
+Date: Sun, 13 Dec 2026 00:58:09 -0500
+Subject: [PATCH] fix(sidebar): hook the sidebar publish inlined into the
+ render
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+
+(cherry picked from commit 3b4e881e95e5ae9f402ff0605b58ce017c44731b)
+Signed-off-by: Amaan Qureshi <git@amaanq.com>
+---
+ crates/runtime-desktop/src/sidebar.rs |  6 ++-
+ crates/sigs/src/locate.rs             |  5 +-
+ crates/sigs/src/locate/channel.rs     | 72 ++++++++++++++++++++-------
+ 3 files changed, 61 insertions(+), 22 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/sidebar.rs b/crates/runtime-desktop/src/sidebar.rs
+index 226e1c4e..94bafb93 100644
+--- a/crates/runtime-desktop/src/sidebar.rs
++++ b/crates/runtime-desktop/src/sidebar.rs
+@@ -92,6 +92,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          found.publish,
+          publish_detour as *const () as usize,
+       )
++      && found.publish_site.is_none_or(|site| hook_width_call(image, site))
+       && match found.gate {
+          HandleGate::Call { covered, site } => hook_covered(image, covered, site),
+          HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
+@@ -131,13 +132,14 @@ fn hook_covered(image: &Image<'static>, _covered: usize, site: usize) -> bool {
+    }
+ }
+ 
+-/// Points `column`'s call of the width getter at [`column_width_detour`].
++/// Points a layout call of the width getter, `column`'s or the render's
++/// inlined `publish`'s, at [`column_width_detour`].
+ fn hook_width_call(image: &Image<'static>, site: usize) -> bool {
+    // SAFETY: runs from `prepare` before Discord's threads; the detour takes the
+    // getter's exact arguments and calls the getter through `WIDTH`.
+    match unsafe { image.hook_call(site, &[], column_width_detour as *const () as usize) } {
+       Ok(_) => {
+-         log::info!("channel sidebar: hooked the column's width call @ {site:#x}");
++         log::info!("channel sidebar: hooked a layout width call @ {site:#x}");
+          true
+       },
+       Err(err) => {
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 406ef4bf..67613a64 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1874,8 +1874,11 @@ pub const LOCATORS: &[Locator] = &[
+                format!("covered flag {:#x} -> {:x?}", patch.site, &patch.patched[..patch.len])
+             },
+          };
++         let inlined = found
++            .publish_site
++            .map_or_else(String::new, |site| format!(" (render call {site:#x})"));
+          Ok(format!(
+-            "width {}, column {} (call {:#x}), publish {}, {gate}, rail {:#x}",
++            "width {}, column {} (call {:#x}), publish {}{inlined}, {gate}, rail {:#x}",
+             hookable(ix, found.width)?,
+             hookable(ix, found.column)?,
+             found.column_site,
+diff --git a/crates/sigs/src/locate/channel.rs b/crates/sigs/src/locate/channel.rs
+index 1b1c8f28..9b7bb2e2 100644
+--- a/crates/sigs/src/locate/channel.rs
++++ b/crates/sigs/src/locate/channel.rs
+@@ -64,6 +64,9 @@ pub struct ChannelSidebar {
+    pub column_site:  usize,
+    /// `publish(&RootModel, target, &App)`.
+    pub publish:      usize,
++   /// `call width` in `Workspace::render`, on builds that inline `publish`
++   /// there (macOS x86-64 2.0.101557).
++   pub publish_site: Option<usize>,
+    /// `f32 rail()`, the server rail's width.
+    pub rail:         usize,
+    pub gate:         HandleGate,
+@@ -150,12 +153,13 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
+    if ix.func(rail)?.size() > SMALL {
+       return Err(format!("sidebar rail width {rail:#x} is no small function"));
+    }
+-   let gate = covered(ix, publish.start)?;
++   let (gate, publish_site) = covered(ix, &publish, width.start)?;
+    Ok(ChannelSidebar {
+       width: width.start,
+       column: column.start,
+       column_site,
+       publish: publish.start,
++      publish_site,
+       rail,
+       gate,
+    })
+@@ -196,13 +200,39 @@ fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, args: [Option<Reg
+ /// The call after `publish`'s in `Workspace::render`, the function loading the
+ /// resize handle's id soon after (build 2383 moved the load into a
+ /// `sidebar_resize` helper that `Workspace::render` alone calls there), and
+-/// its site.
+-fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
++/// its site. macOS x86-64 2.0.101557 inlines `publish` into the render, which
++/// then calls the width and, a call or two later, `publish`'s last callee, so
++/// that width call comes back too.
++fn covered(
++   ix: &Index<'_>,
++   publish: &Func<'_>,
++   width: usize,
++) -> Found<(HandleGate, Option<usize>)> {
++   const INLINED: usize = 3;
++   let tail = flat_calls(publish).last().map(|&(_, callee)| callee);
++   let publishes = |calls: &[(usize, usize)], at: usize| {
++      calls[at].1 == publish.start
++         || Some(calls[at].1) == tail
++            && calls[at.saturating_sub(INLINED)..at].iter().any(|&(_, callee)| callee == width)
++   };
+    let (mut load, id) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
+    let mut render = ix
+       .function(load)
+       .ok_or_else(|| format!("the sidebar handle id load at {load:#x} is in no function"))?;
+-   if !render.calls().contains(&publish)
++   let render_calls = |render: &Func<'_>| {
++      render
++         .steps()
++         .iter()
++         .filter_map(|step| {
++            match step.op {
++               Op::Call(callee) => Some((step.at, render.through_outlined(callee)?)),
++               _ => None,
++            }
++         })
++         .collect::<Vec<_>>()
++   };
++   let direct = render_calls(&render);
++   if !(0..direct.len()).any(|at| publishes(&direct, at))
+       && let [site] = ix.call_sites(render.start)[..]
+    {
+       load = site;
+@@ -211,21 +241,21 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
+          .ok_or_else(|| format!("the sidebar handle helper's call {site:#x} is in no function"))?;
+    }
+    let steps = render.steps();
+-   let calls = steps
+-      .iter()
+-      .filter_map(|step| {
+-         match step.op {
+-            Op::Call(callee) => Some((step.at, render.through_outlined(callee)?)),
+-            _ => None,
+-         }
+-      })
+-      .collect::<Vec<_>>();
+-   let after = calls
+-      .iter()
+-      .position(|&(_, callee)| callee == publish)
++   let calls = render_calls(&render);
++   let after = (0..calls.len())
++      .find(|&at| publishes(&calls, at))
+       .ok_or_else(|| format!("{render:?} loads the sidebar handle id but never publishes"))?;
++   let inlined = (calls[after].1 != publish.start)
++      .then(|| {
++         calls[after.saturating_sub(INLINED)..after]
++            .iter()
++            .rev()
++            .find(|&&(_, callee)| callee == width)
++            .map(|&(site, _)| site)
++      })
++      .flatten();
+    if let Some(patch) = field_gate(ix, &steps, calls[after].0) {
+-      return patch.map(HandleGate::Field);
++      return patch.map(|patch| (HandleGate::Field(patch), inlined));
+    }
+    let &(site, covered) = calls
+       .get(after + 1)
+@@ -249,7 +279,7 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
+          callers.len()
+       ));
+    }
+-   Ok(HandleGate::Call { covered, site })
++   Ok((HandleGate::Call { covered, site }, inlined))
+ }
+ 
+ /// The inlined gate: right after the publish at `publish_at` the render loads
+@@ -318,7 +348,7 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
+          .iter()
+          .find(|step| matches!(step.op, Op::Branch(_)))?
+    };
+-   let stores = steps
++   let mut stores = steps
+       .iter()
+       .enumerate()
+       .filter(|(_, step)| {
+@@ -326,6 +356,10 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
+             if in_frame(base) && stored == offset)
+       })
+       .collect::<Vec<_>>();
++   // macOS x86-64 2.0.101557 reuses the flag's slot for a pointer later.
++   if stores.len() > 1 {
++      stores.retain(|(_, step)| matches!(step.op, Op::Store { size: 1, .. }));
++   }
+    let [(store_at, store)] = stores[..] else {
+       return Some(Err(format!(
+          "the sidebar handle flag at sp+{offset:#x} has {} stores",

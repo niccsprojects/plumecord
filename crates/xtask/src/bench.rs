@@ -348,7 +348,7 @@ fn locate(local: &Path) -> Result<(PhoenixInstall, Target), XtaskError> {
         .parent()
         .ok_or_else(|| XtaskError::Bench(format!("{} has no parent", install.dir.display())))?
         .to_path_buf();
-    let data = root_dir.join("phoenix");
+    let data = plumecord_discovery::data_dir(&root_dir);
     let target = Target {
         process: install
             .exe
@@ -357,7 +357,7 @@ fn locate(local: &Path) -> Result<(PhoenixInstall, Target), XtaskError> {
             .unwrap_or("Discord")
             .to_owned(),
         launcher: local.join("Plumecord").join("plumecord.exe"),
-        perf_run: perf_run_path(local, &root_dir, &data),
+        perf_run: data.join("perf-run.json"),
         perf: data.join("plumecord").join("perf.json"),
         root: root_dir,
     };
