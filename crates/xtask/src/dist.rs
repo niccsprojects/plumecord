@@ -3,8 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use plumecord_discovery::{DiscordChannel, find_installs, installed_builds};
 use plumecord_manifest::{Backend, Index, Status, build_index, parse};
-use plumecord_update::{TrustStore, asset_name};
+use plumecord_update::{DISCORD_BUILDS, DiscordBuilds, TrustStore, asset_name};
+use semver::Version;
 
 use crate::module::{crate_names, crates, refuse_sends, refuse_unsafe, verify_reach};
 use crate::new_module::sunbird_plugin_grants;
@@ -196,6 +198,44 @@ fn reset(dir: &Path) -> Result<(), XtaskError> {
     fs::create_dir_all(dir).map_err(io_err(dir.display().to_string()))
 }
 
+#[must_use]
+pub fn discord_builds(
+    checked: impl IntoIterator<Item = (DiscordChannel, Version)>,
+) -> DiscordBuilds {
+    let mut builds = DiscordBuilds::default();
+    for (channel, version) in checked {
+        match channel {
+            DiscordChannel::Stable => &mut builds.stable,
+            DiscordChannel::Ptb => &mut builds.ptb,
+            DiscordChannel::Canary => &mut builds.canary,
+        }
+        .push(version);
+    }
+    for list in [&mut builds.stable, &mut builds.ptb, &mut builds.canary] {
+        list.sort();
+        list.dedup();
+    }
+    builds
+}
+
+fn installed_and_accepted(launcher: &Path) -> Vec<(DiscordChannel, Version)> {
+    let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)) else {
+        return Vec::new();
+    };
+    find_installs(Path::new(&local))
+        .iter()
+        .flat_map(installed_builds)
+        .filter(|build| {
+            Command::new(launcher)
+                .arg("--check")
+                .arg(&build.exe)
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .map(|build| (build.channel, build.version))
+        .collect()
+}
+
 pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     if trust.keys().is_empty() {
         return Err(XtaskError::Unpinned);
@@ -228,6 +268,21 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let modules_json = files.join("modules.json");
     fs::write(&modules_json, index.to_json())
         .map_err(io_err(modules_json.display().to_string()))?;
+    let mut checked = installed_and_accepted(&files.join(BINARIES[0].1));
+    checked.extend(args.discord_build.iter().cloned());
+    let builds = discord_builds(checked);
+    let builds_json = files.join(DISCORD_BUILDS);
+    fs::write(&builds_json, builds.to_json()).map_err(io_err(builds_json.display().to_string()))?;
+    let shown = |list: &[Version]| {
+        let list: Vec<String> = list.iter().map(Version::to_string).collect();
+        format!("[{}]", list.join(", "))
+    };
+    println!(
+        "Supported Discord builds: stable {}, ptb {}, canary {}",
+        shown(&builds.stable),
+        shown(&builds.ptb),
+        shown(&builds.canary)
+    );
     let manifest = build_manifest(
         &files,
         args.channel,

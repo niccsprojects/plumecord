@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod compat;
+pub mod hold;
 
 use semver::Version;
 
@@ -11,6 +12,17 @@ pub enum DiscordChannel {
     Stable,
     Ptb,
     Canary,
+}
+
+impl DiscordChannel {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Ptb => "ptb",
+            Self::Canary => "canary",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +69,24 @@ fn find_channel(
     if !is_phoenix_distribution(&root) {
         return None;
     }
-    let mut builds: Vec<PhoenixInstall> = std::fs::read_dir(&root)
-        .ok()?
+    let mut builds = builds_in(&root, channel, exe_name);
+    let pointed = pointer_version(&root);
+    let index = pointed
+        .and_then(|v| builds.iter().position(|b| b.version == v))
+        .or_else(|| {
+            builds
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.version.cmp(&b.1.version))
+                .map(|(i, _)| i)
+        })?;
+    Some(builds.swap_remove(index))
+}
+
+fn builds_in(root: &Path, channel: DiscordChannel, exe_name: &str) -> Vec<PhoenixInstall> {
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|entry| {
             let dir = entry.path();
@@ -71,18 +99,21 @@ fn find_channel(
                 exe,
             })
         })
-        .collect();
-    let pointed = pointer_version(&root);
-    let index = pointed
-        .and_then(|v| builds.iter().position(|b| b.version == v))
-        .or_else(|| {
-            builds
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.version.cmp(&b.1.version))
-                .map(|(i, _)| i)
-        })?;
-    Some(builds.swap_remove(index))
+        .collect()
+}
+
+#[must_use]
+pub fn installed_builds(install: &PhoenixInstall) -> Vec<PhoenixInstall> {
+    let found = install
+        .dir
+        .parent()
+        .zip(install.exe.file_name().and_then(|name| name.to_str()))
+        .map_or_default(|(root, exe_name)| builds_in(root, install.channel, exe_name));
+    if found.is_empty() {
+        vec![install.clone()]
+    } else {
+        found
+    }
 }
 
 fn build_version(dir: &Path) -> Option<Version> {

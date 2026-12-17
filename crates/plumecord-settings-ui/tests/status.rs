@@ -1,7 +1,8 @@
 use plumecord_discovery::compat::{
     Status, UPDATE_CHECK_FAILED, UPDATE_NOT_INSTALLED, UPDATE_ROLLED_BACK,
 };
-use plumecord_settings_ui::status::{STATUS_KEY, build_line, parse_status, update_line};
+use plumecord_discovery::hold::{HoldState, MAX_HOLD, Verdict};
+use plumecord_settings_ui::status::{STATUS_KEY, build_line, hold_line, parse_status, update_line};
 use serde_json::json;
 
 fn status(update: &str, launch: &str) -> Status {
@@ -144,4 +145,20 @@ fn pending_restart_wins_the_update_line() {
             "Restart Discord to finish the update to 0.1.0-alpha.19"
         );
     }
+}
+
+fn held(verdict: &str, held: bool, latest: Option<&str>) -> HoldState {
+    serde_json::from_value(json!({
+        "channel": "stable",
+        "running": "2.0.101652",
+        "verdict": verdict,
+        "held": held,
+        "since": 1000,
+        "latest": latest.map(|version| json!({
+            "version": version,
+            "required": false,
+            "checked_at": 1000,
+        })),
+    }))
+    .unwrap()
 }

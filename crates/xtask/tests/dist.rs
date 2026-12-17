@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use plumecord_manifest::{Backend, Index, Status, build_index, parse};
 use plumecord_update::{Channel, TrustStore};
 use semver::Version;
-use xtask::dist::{cross_check, dist, load_modules, plugin_allowlist};
+use xtask::dist::{cross_check, discord_builds, dist, load_modules, plugin_allowlist};
 use xtask::module::{refuse_sends, sends};
 use xtask::sunbird::with_patched;
 use xtask::{DistArgs, XtaskError};
@@ -158,6 +158,7 @@ fn dist_refuses_without_pinned_keys() {
         downgrade_from: Vec::new(),
         add_key: Vec::new(),
         revoke_key: Vec::new(),
+        discord_build: Vec::new(),
         out: Some(out.path().to_path_buf()),
     };
     let err = dist(&args, &TrustStore::default()).unwrap_err();
@@ -240,4 +241,54 @@ fn check_refuses_an_intercept_only_module_that_sends() {
         let err = refuse_sends(&intercepting(grant), dir.path()).unwrap_err();
         assert!(matches!(err, XtaskError::Modules(_)), "{err}");
     }
+}
+
+#[test]
+fn lists_checked_discord_builds_per_channel() {
+    use clap::Parser as _;
+    use plumecord_discovery::DiscordChannel;
+
+    let cli = xtask::Cli::try_parse_from([
+        "xtask",
+        "dist",
+        "--channel",
+        "alpha",
+        "--version",
+        "0.1.0",
+        "--serial",
+        "2",
+        "--discord-build",
+        "stable=2.0.101652",
+        "--discord-build",
+        "canary=2.0.101735",
+    ])
+    .unwrap();
+    let xtask::Command::Dist(args) = cli.command else {
+        panic!("not the dist command");
+    };
+    let mut checked = args.discord_build;
+    checked.push((DiscordChannel::Stable, Version::new(2, 0, 101_321)));
+    checked.push((DiscordChannel::Stable, Version::new(2, 0, 101_652)));
+    let builds = discord_builds(checked);
+    assert_eq!(
+        builds.stable,
+        [Version::new(2, 0, 101_321), Version::new(2, 0, 101_652)]
+    );
+    assert_eq!(builds.ptb, [] as [Version; 0]);
+    assert_eq!(builds.canary, [Version::new(2, 0, 101_735)]);
+    assert!(
+        xtask::Cli::try_parse_from([
+            "xtask",
+            "dist",
+            "--channel",
+            "alpha",
+            "--version",
+            "0.1.0",
+            "--serial",
+            "2",
+            "--discord-build",
+            "nightly=2.0.1",
+        ])
+        .is_err()
+    );
 }

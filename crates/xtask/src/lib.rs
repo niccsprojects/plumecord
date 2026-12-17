@@ -15,6 +15,7 @@ pub mod sunbird;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use plumecord_discovery::DiscordChannel;
 use plumecord_update::Channel;
 use semver::Version;
 
@@ -189,6 +190,21 @@ fn parse_channel(value: &str) -> Result<Channel, String> {
     }
 }
 
+fn parse_discord_build(value: &str) -> Result<(DiscordChannel, Version), String> {
+    let (channel, version) = value
+        .split_once('=')
+        .ok_or("expected <channel>=<version>, like stable=2.0.101652")?;
+    let channel = [
+        DiscordChannel::Stable,
+        DiscordChannel::Ptb,
+        DiscordChannel::Canary,
+    ]
+    .into_iter()
+    .find(|known| known.name() == channel)
+    .ok_or("expected stable, ptb or canary")?;
+    Ok((channel, version.parse().map_err(|err| format!("{err}"))?))
+}
+
 #[derive(Debug, Args)]
 pub struct DistArgs {
     #[arg(long, value_parser = parse_channel)]
@@ -203,6 +219,13 @@ pub struct DistArgs {
     pub add_key: Vec<PathBuf>,
     #[arg(long, help = "Public key file to revoke from the trusted set")]
     pub revoke_key: Vec<PathBuf>,
+    #[arg(
+        long,
+        value_parser = parse_discord_build,
+        value_name = "CHANNEL=VERSION",
+        help = "A Discord build this release was checked against elsewhere, added to the installed builds the built launcher accepts"
+    )]
+    pub discord_build: Vec<(DiscordChannel, Version)>,
     #[arg(
         long,
         help = "Output directory, defaults to dist in the repository root"
