@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:36:07 +0100
+Subject: [PATCH] feat(font-changer): pick any installed font or add a font
+ file
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |   7 +-
+ crates/plugin-harness/src/lib.rs              |  11 ++
+ crates/plugin-harness/src/session.rs          |  20 +++
+ .../tests/plugins/font_changer.rs             |  65 ++++++--
+ plugins/font-changer/src/lib.rs               | 155 +++++++++---------
+ 5 files changed, 170 insertions(+), 88 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 47f4ee2c..88d0ec53 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -2250,6 +2250,10 @@ impl ProfileTab<'_> {
+ /// When `body` fails as some client, with what that child printed, or when
+ /// there is no client to run as.
+ pub fn run(test: &str, body: impl FnOnce(&App)) {
++   run_stored(test, None, body);
++}
++
++pub fn run_stored(test: &str, stored: Option<&str>, body: impl FnOnce(&App)) {
+    // Without the test binary's own crate name, as the test harness spells it.
+    let test = test.split_once("::").map_or(test, |(_, rest)| rest);
+    let plugin = test
+@@ -2260,7 +2264,8 @@ pub fn run(test: &str, body: impl FnOnce(&App)) {
+ 
+    if let Some(host) = env::var(AS).ok().and_then(|host| host.parse::<Host>().ok()) {
+       let paths = Paths::from_env(host).unwrap_or_else(|err| panic!("{err}"));
+-      let session = Session::start(&paths, host, &plugin).unwrap_or_else(|err| panic!("{err}"));
++      let session = Session::start_stored(&paths, host, &plugin, stored)
++         .unwrap_or_else(|err| panic!("{err}"));
+       match session.state().unwrap_or_else(|err| panic!("{err}")) {
+          PluginState::Unsupported { .. } => {},
+          PluginState::On => body(&App { session, host }),
+diff --git a/crates/plugin-harness/src/lib.rs b/crates/plugin-harness/src/lib.rs
+index 1d314410..ea05ef36 100644
+--- a/crates/plugin-harness/src/lib.rs
++++ b/crates/plugin-harness/src/lib.rs
+@@ -40,6 +40,7 @@ pub use app::{
+    User,
+    UserAction,
+    run,
++   run_stored,
+ };
+ pub use discord::Device;
+ pub use live::Live;
+@@ -82,4 +83,14 @@ macro_rules! scenario {
+          );
+       }
+    };
++   ($name:ident, stored: $stored:expr, | $app:ident | $body:block) => {
++      #[test]
++      fn $name() {
++         $crate::run_stored(
++            concat!(module_path!(), "::", stringify!($name)),
++            Some($stored),
++            |$app: &$crate::App| $body,
++         );
++      }
++   };
+ }
+diff --git a/crates/plugin-harness/src/session.rs b/crates/plugin-harness/src/session.rs
+index e5747379..bd751ef6 100644
+--- a/crates/plugin-harness/src/session.rs
++++ b/crates/plugin-harness/src/session.rs
+@@ -126,6 +126,15 @@ pub struct Session {
+ impl Session {
+    /// Starts plugin `name` as `host`'s client and turns it on.
+    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
++      Self::start_stored(paths, host, name, None)
++   }
++
++   pub fn start_stored(
++      paths: &Paths,
++      host: Host,
++      name: &str,
++      stored: Option<&str>,
++   ) -> Result<Self, Error> {
+       let read = |path: &Path| {
+          fs::read(path).map_err(|source| {
+             Error::Io {
+@@ -149,6 +158,17 @@ impl Session {
+       };
+       fs::create_dir_all(&store).map_err(made)?;
+       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
++      if let Some(stored) = stored {
++         let dir = home.join("storage");
++         fs::create_dir_all(&dir)
++            .and_then(|()| fs::write(dir.join(format!("{name}.json")), stored))
++            .map_err(|source| {
++               Error::Io {
++                  path: dir.clone(),
++                  source,
++               }
++            })?;
++      }
+ 
+       RECORDER.run_as(host).map_err(Error::Calls)?;
+ 
+diff --git a/crates/plugin-harness/tests/plugins/font_changer.rs b/crates/plugin-harness/tests/plugins/font_changer.rs
+index b28c6c54..0e5e9b02 100644
+--- a/crates/plugin-harness/tests/plugins/font_changer.rs
++++ b/crates/plugin-harness/tests/plugins/font_changer.rs
+@@ -1,4 +1,7 @@
+-use phoenix_runtime::Look;
++use phoenix_runtime::{
++   Control,
++   Look,
++};
+ use plugin_harness::{
+    App,
+    Host,
+@@ -15,35 +18,73 @@ fn fonts(app: &App) -> (String, String) {
+    (main.clone(), mono.clone())
+ }
+ 
+-scenario!(sets_the_one_font_a_search_matches, |app| {
+-   // Phones pick a face from a list instead.
++fn select(key: &str) -> (Vec<(String, String)>, String) {
++   let plugin = phoenix_runtime::plugins()
++      .into_iter()
++      .find(|plugin| plugin.name == "font-changer")
++      .expect("font-changer is listed");
++   let setting = plugin
++      .settings
++      .into_iter()
++      .find(|setting| setting.key == key)
++      .expect("the setting");
++   let Control::Select { options, chosen } = setting.control else {
++      panic!("{key} is a select");
++   };
++   let options = options
++      .into_iter()
++      .map(|option| (option.value, option.label))
++      .collect();
++   (options, chosen)
++}
++
++scenario!(discords_font_comes_first, |app| {
+    if matches!(app.host(), Host::Android) {
+       return;
+    }
++   let listed = |value: &str, label: &str| (value.to_owned(), label.to_owned());
++   let every = vec![
++      listed("", "Discord's font"),
++      listed("Inter", "Inter"),
++      listed("Inter Display", "Inter Display"),
++      listed("JetBrains Mono", "JetBrains Mono"),
++   ];
+ 
+-   app.setting("mono").text("jetbrains");
++   assert_eq!(select("main"), (every.clone(), String::new()));
++   assert_eq!(select("mono"), (every, String::new()));
++   assert_eq!(fonts(app), (String::new(), String::new()));
++
++   app.setting("mono").pick("JetBrains Mono");
+ 
+    assert_eq!(fonts(app), (String::new(), "JetBrains Mono".to_owned()));
++   assert_eq!(select("mono").1, "JetBrains Mono");
+ });
+ 
+-scenario!(asks_which_font_when_a_search_matches_two, |app| {
++scenario!(old_search_pick_still_applies, stored: r#"{"main":"Inter Display"}"#, |app| {
+    if matches!(app.host(), Host::Android) {
+       return;
+    }
+-   app.pick(1);
++   assert_eq!(fonts(app).0, "Inter Display");
++   assert_eq!(select("main").1, "Inter Display");
+ 
+-   app.setting("main").text("int");
++   app.setting("main").pick("Inter");
++   assert_eq!(fonts(app).0, "Inter");
++   app.restart();
+ 
+-   assert_eq!(fonts(app).0, "Inter Display");
++   assert_eq!(fonts(app).0, "Inter");
++   assert_eq!(select("main").1, "Inter");
+ });
+ 
+-scenario!(keeps_the_fonts_when_nothing_matches, |app| {
++scenario!(removing_a_font_lists_the_fonts_again, |app| {
+    if matches!(app.host(), Host::Android) {
+       return;
+    }
+-   app.setting("main").text("inter display");
++   app.setting("main").pick("Inter");
++   let before = select("main");
+ 
+-   app.setting("main").text("comic sans");
++   app.setting("fontRemoved").press();
+ 
+-   assert_eq!(fonts(app).0, "Inter Display");
++   assert_eq!(select("main"), before);
++   assert_eq!(select("mono").1, "");
++   assert_eq!(fonts(app), ("Inter".to_owned(), String::new()));
+ });
+diff --git a/plugins/font-changer/src/lib.rs b/plugins/font-changer/src/lib.rs
+index ee64510b..fae1a826 100644
+--- a/plugins/font-changer/src/lib.rs
++++ b/plugins/font-changer/src/lib.rs
+@@ -32,11 +32,12 @@ use sunbird::plugin::{
+    },
+ };
+ 
+-/// The two font slots desktop has, by setting and storage key.
+-const SLOTS: [(&str, &str); 2] = [("main", "Main font"), ("mono", "Code font")];
++const SLOTS: [(&str, &str, &str); 2] = [
++   ("main", "Main font", "Used for all text except code"),
++   ("mono", "Code font", "Used in code blocks and inline code"),
++];
+ 
+ thread_local! {
+-   static FAMILIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static SHOWN: RefCell<Option<Look>> = const { RefCell::new(None) };
+ }
+ 
+@@ -56,22 +57,25 @@ fn row(label: &str) -> Choice {
+ }
+ 
+ /// Storage holds JSON, so a family is kept as a JSON string.
+-fn quoted(text: &str) -> String {
+-   format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+-}
+-
+ fn unquoted(json: &str) -> Option<String> {
+    let inner = json.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
+ }
+ 
++fn searched(slot: &str) -> Option<String> {
++   storage::get(slot).as_deref().and_then(unquoted)
++}
++
++fn picked(slot: &str) -> String {
++   searched(slot).unwrap_or_else(|| {
++      match get(slot) {
++         Value::Text(family) => family,
++         _ => String::new(),
++      }
++   })
++}
++
+ fn show_fonts() {
+-   let picked = |slot| {
+-      storage::get(slot)
+-         .as_deref()
+-         .and_then(unquoted)
+-         .unwrap_or_default()
+-   };
+    let look = set_fonts(&picked("main"), &picked("mono"));
+    SHOWN.set(None);
+    match look {
+@@ -80,68 +84,55 @@ fn show_fonts() {
+    }
+ }
+ 
+-/// The setting holds the search, and the family picked from its matches is stored.
+-async fn search(slot: &str, query: &str) {
+-   let wanted = query.trim().to_lowercase();
+-   if wanted.is_empty() {
+-      storage::delete(slot);
+-      return show_fonts();
+-   }
+-   let matches = FAMILIES.with_borrow(|families| {
+-      families
+-         .iter()
+-         .find(|name| name.to_lowercase() == wanted)
+-         .map_or_else(
+-            || {
+-               families
+-                  .iter()
+-                  .filter(|name| name.to_lowercase().contains(&wanted))
+-                  .cloned()
+-                  .collect()
+-            },
+-            |exact| vec![exact.clone()],
+-         )
+-   });
+-   let font = match matches.as_slice() {
+-      [] => {
+-         let _ = choose(
+-            Some("No fonts found".to_owned()),
+-            Some(query.to_owned()),
+-            vec![row("OK")],
+-         )
+-         .await;
+-         return;
+-      },
+-      [only] => only.clone(),
+-      many => {
+-         let shown = &many[..many.len().min(30)];
+-         let rows = shown.iter().map(|name| row(name)).collect();
+-         let title = format!("{} fonts", many.len());
+-         let Some(index) = choose(Some(title), None, rows).await else {
+-            return;
+-         };
+-         let Some(font) = shown.get(index as usize) else {
+-            return;
+-         };
+-         font.clone()
+-      },
++fn define_desktop(families: &[String]) {
++   let option = |value: &str, label: &str| {
++      settings::Choice {
++         value: value.to_owned(),
++         label: label.to_owned(),
++      }
+    };
+-   let _ = storage::set(slot, &quoted(&font));
+-   show_fonts();
++   let mut options = vec![option("", "Discord's font")];
++   options.extend(families.iter().map(|family| option(family, family)));
++   let mut specs: Vec<Spec> = SLOTS
++      .iter()
++      .map(|&(key, title, description)| {
++         let default = searched(key)
++            .filter(|family| families.contains(family))
++            .unwrap_or_default();
++         Spec {
++            key:         key.to_owned(),
++            title:       title.to_owned(),
++            description: Some(description.to_owned()),
++            kind:        Kind::Select(Select {
++               options: options.clone(),
++               default,
++            }),
++         }
++      })
++      .collect();
++   specs.push(Spec {
++      key:         "addFont".to_owned(),
++      title:       "Add a font file".to_owned(),
++      description: Some(
++         "Adds a .ttf or .otf file from this computer to both lists. Plumecord keeps its own copy"
++            .to_owned(),
++      ),
++      kind:        Kind::Button(None),
++   });
++   define(&specs);
+ }
+ 
+-fn define_desktop() {
+-   define(
+-      &SLOTS
+-         .map(|(key, title)| {
+-            Spec {
+-               key:         key.to_owned(),
+-               title:       title.to_owned(),
+-               description: Some("Font name to search for, empty for default".to_owned()),
+-               kind:        Kind::Text(String::new()),
+-            }
+-         }),
+-   );
++async fn add_font() {
++   match import_font().await {
++      Ok(true) => {
++         match fonts() {
++            Ok(families) => define_desktop(&families),
++            Err(err) => failed(&err),
++         }
++      },
++      Ok(false) => {},
++      Err(err) => failed(&err),
++   }
+ }
+ 
+ fn define_phone() {
+@@ -216,8 +207,7 @@ impl Plugin for FontChanger {
+    async fn init() -> Result<(), String> {
+       match fonts() {
+          Ok(families) => {
+-            FAMILIES.set(families);
+-            define_desktop();
++            define_desktop(&families);
+             show_fonts();
+          },
+          Err(LookError::NotOnThisPlatform) => {
+@@ -239,12 +229,27 @@ impl Plugin for FontChanger {
+       };
+       match key.as_str() {
+          "font" => select(face(&text), true).await,
+-         slot @ ("main" | "mono") => search(slot, &text).await,
++         "main" | "mono" => {
++            storage::delete(&key);
++            show_fonts();
++         },
+          _ => {},
+       }
+    }
+ 
+    async fn setting_pressed(key: String) {
++      if key == "addFont" {
++         return add_font().await;
++      }
++      if key == "fontRemoved" {
++         return match fonts() {
++            Ok(families) => {
++               define_desktop(&families);
++               show_fonts();
++            },
++            Err(err) => failed(&err),
++         };
++      }
+       if key != "import" {
+          return;
+       }

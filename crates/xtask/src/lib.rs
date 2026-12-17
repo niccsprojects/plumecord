@@ -318,6 +318,10 @@ pub enum XtaskError {
         "the patch series touches the themes crate, which builds from the pinned checkout: {0}"
     )]
     ThemesPatched(String),
+    #[error(
+        "vendor/sunbird/crates/themes is neither the pinned nor the patched themes crate, and it is compiled into the release: {0}"
+    )]
+    ThemesDrift(String),
     #[error("{0} commit messages break the convention")]
     Commits(usize),
     #[error(

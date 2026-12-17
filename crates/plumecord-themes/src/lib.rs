@@ -11,7 +11,7 @@ pub mod tokens;
 pub mod web_primitives;
 
 pub use color::evaluate;
-pub use convert::{ConvertError, Converted, LEGACY, SUNBIRD_ALIASES, cache_name, convert};
+pub use convert::{ConvertError, Converted, LEGACY, SUNBIRD_ALIASES, cache_name, convert, shown};
 pub use phoenix_themes::{Color, ThemeMode};
 pub use report::Report;
 

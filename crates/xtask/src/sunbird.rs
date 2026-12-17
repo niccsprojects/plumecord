@@ -242,6 +242,28 @@ fn touches(patch: &str, dirs: &[&str]) -> Vec<String> {
     touched
 }
 
+pub(crate) fn themes_crate_is_known(patched: &Path) -> Result<(), XtaskError> {
+    let (submodule, _, pin) = paths()?;
+    themes_match(&submodule, &pin, patched)
+}
+
+fn themes_match(submodule: &Path, pin: &str, patched: &Path) -> Result<(), XtaskError> {
+    const THEMES: &str = "crates/themes";
+    let tree = |dir: &Path, rev: &str| git(dir, &["rev-parse", &format!("{rev}:{THEMES}")]);
+    let changed = git(submodule, &["status", "--porcelain", "--", THEMES])?;
+    if !changed.is_empty() {
+        return Err(XtaskError::ThemesDrift(changed));
+    }
+    let have = tree(submodule, "HEAD")?;
+    if have == tree(submodule, pin)? || have == tree(patched, "HEAD")? {
+        Ok(())
+    } else {
+        Err(XtaskError::ThemesDrift(format!(
+            "{THEMES} is at tree {have}"
+        )))
+    }
+}
+
 pub fn check() -> Result<(), XtaskError> {
     let pin = read_pin(&root().join("vendor/sunbird.pin"))?;
     let head = git(&root(), &["rev-parse", "HEAD:vendor/sunbird"])?;
@@ -289,6 +311,56 @@ mod tests {
         assert_eq!(touches_sdk(quoted), ["wit/\\303\\274.wit"]);
         let half = "diff --git a/crates/runtime/x.rs \"b/crates/sdk/\\303\\274.rs\"\n";
         assert_eq!(touches_sdk(half), ["crates/sdk/\\303\\274.rs"]);
+    }
+
+    #[test]
+    fn themes_crate_must_be_the_pinned_or_the_patched_one() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let file = dir.join("crates/themes/src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let commit = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            git(dir, &["add", "-A"]).unwrap();
+            git(dir, &["commit", "-q", "-m", "chore(themes): step"]).unwrap();
+            git(dir, &["rev-parse", "HEAD"]).unwrap()
+        };
+        git(dir, &["init", "-q"]).unwrap();
+        let pin = commit("pinned");
+        themes_match(dir, &pin, dir).unwrap();
+
+        std::fs::write(&file, "edited by hand").unwrap();
+        assert!(matches!(
+            themes_match(dir, &pin, dir),
+            Err(XtaskError::ThemesDrift(_))
+        ));
+        std::fs::write(dir.join("crates/themes/new.rs"), "").unwrap();
+        std::fs::write(&file, "pinned").unwrap();
+        assert!(matches!(
+            themes_match(dir, &pin, dir),
+            Err(XtaskError::ThemesDrift(_))
+        ));
+        std::fs::remove_file(dir.join("crates/themes/new.rs")).unwrap();
+
+        let patched = tempfile::tempdir().unwrap();
+        git(
+            dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &patched.path().join("tree").display().to_string(),
+                &pin,
+            ],
+        )
+        .unwrap();
+        commit("patched");
+        assert!(matches!(
+            themes_match(dir, &pin, &patched.path().join("tree")),
+            Err(XtaskError::ThemesDrift(_))
+        ));
+        themes_match(dir, &pin, dir).unwrap();
     }
 
     #[test]

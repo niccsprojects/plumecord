@@ -469,6 +469,7 @@ pub fn host(url: &str) -> String {
     host.to_ascii_lowercase()
 }
 
+#[must_use]
 pub fn shown(text: &str) -> String {
     text.chars()
         .filter(|&c| !c.is_control() && !invisible(c))

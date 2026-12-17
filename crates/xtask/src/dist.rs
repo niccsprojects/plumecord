@@ -12,7 +12,7 @@ use crate::module::{crate_names, crates, refuse_sends, refuse_unsafe, verify_rea
 use crate::new_module::sunbird_plugin_grants;
 use crate::reach::implied;
 use crate::release::{build_manifest, key_changes, write_manifest};
-use crate::sunbird::{io_err, root, with_patched_at};
+use crate::sunbird::{io_err, root, themes_crate_is_known, with_patched_at};
 use crate::{DistArgs, XtaskError};
 
 pub(crate) const TARGET: &str = "x86_64-pc-windows-msvc";
@@ -252,10 +252,11 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let out = std::path::absolute(args.out.clone().unwrap_or_else(|| root.join("dist")))
         .map_err(io_err("dist output directory"))?;
     let (files, release) = (out.join("files"), out.join("release"));
-    reset(&files)?;
-    reset(&release)?;
     let target = root.join("target/sunbird");
     with_patched_at(root.join("target/sunbird-tree"), |tree| {
+        themes_crate_is_known(tree)?;
+        reset(&files)?;
+        reset(&release)?;
         let sunbird = tree.join("plugins");
         cross_check(&index, &sunbird)?;
         let plugins = plugin_allowlist(&index)
