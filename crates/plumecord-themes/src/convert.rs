@@ -84,6 +84,7 @@ const LAYOUT_PREFIXES: [&str; 12] = [
     "border-radius",
 ];
 const MODES: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
+const MAX_SHOWN: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Converted {
@@ -453,19 +454,45 @@ fn font(
         return Some(name);
     }
     match web.iter().find(|seen| seen.eq_ignore_ascii_case(&family)) {
-        Some(seen) => push_new(&mut report.web_fonts, (*seen).to_owned()),
-        None => push_new(&mut report.missing_fonts, family),
+        Some(seen) => push_new(&mut report.web_fonts, shown(seen)),
+        None => push_new(&mut report.missing_fonts, shown(&family)),
     }
     None
 }
 
-fn host(url: &str) -> String {
+pub fn host(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host = authority
         .rsplit_once(':')
         .map_or(authority, |(host, _)| host);
     host.to_ascii_lowercase()
+}
+
+pub fn shown(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() && !invisible(c))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_SHOWN)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+const fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
 }
 
 fn push_new(list: &mut Vec<String>, item: String) {
@@ -608,6 +635,7 @@ pub fn convert(
 
     let mut meta = parse_css(&flat.css).meta;
     meta.params.clear();
+    meta.name = shown(&meta.name);
     let css = render(&meta, &blocks, &report);
     let spec = ThemeSpec::parse_css(&css);
     let colors: BTreeSet<String> = MODES

@@ -201,9 +201,24 @@ pub(crate) fn with_patched_at<T>(
 }
 
 const SDK_PATHS: [&str; 3] = ["wit/", "crates/sdk/", "crates/sdk-macros/"];
+const THEMES_PATHS: [&str; 1] = ["crates/themes/"];
+const THEMES_PATCHED_BY: &str = "0004-";
 
 #[must_use]
 pub fn touches_sdk(patch: &str) -> Vec<String> {
+    touches(patch, &SDK_PATHS)
+}
+
+#[must_use]
+pub fn touches_themes(name: &str, patch: &str) -> Vec<String> {
+    if name.starts_with(THEMES_PATCHED_BY) {
+        Vec::new()
+    } else {
+        touches(patch, &THEMES_PATHS)
+    }
+}
+
+fn touches(patch: &str, dirs: &[&str]) -> Vec<String> {
     let mut touched: Vec<String> = Vec::new();
     for line in patch.lines() {
         let Some(rest) = line.strip_prefix("diff --git ") else {
@@ -217,7 +232,7 @@ pub fn touches_sdk(patch: &str) -> Vec<String> {
             continue;
         };
         for file in <[&str; 2]>::from(pair) {
-            if SDK_PATHS.iter().any(|dir| file.starts_with(dir))
+            if dirs.iter().any(|dir| file.starts_with(dir))
                 && !touched.iter().any(|seen| seen == file)
             {
                 touched.push(file.to_owned());
@@ -234,12 +249,18 @@ pub fn check() -> Result<(), XtaskError> {
         return Err(XtaskError::PinMismatch { head, pin });
     }
     let mut touched = Vec::new();
+    let mut themes = Vec::new();
     for patch in list_patches(&root().join("patches/sunbird"))? {
         let text = std::fs::read_to_string(&patch).map_err(io_err(patch.display().to_string()))?;
         touched.extend(touches_sdk(&text));
+        let name = patch.file_name().unwrap_or_default().to_string_lossy();
+        themes.extend(touches_themes(&name, &text));
     }
     if !touched.is_empty() {
         return Err(XtaskError::SdkPatched(touched.join(", ")));
+    }
+    if !themes.is_empty() {
+        return Err(XtaskError::ThemesPatched(themes.join(", ")));
     }
     with_patched("check", |_| Ok(()))
 }
@@ -268,5 +289,25 @@ mod tests {
         assert_eq!(touches_sdk(quoted), ["wit/\\303\\274.wit"]);
         let half = "diff --git a/crates/runtime/x.rs \"b/crates/sdk/\\303\\274.rs\"\n";
         assert_eq!(touches_sdk(half), ["crates/sdk/\\303\\274.rs"]);
+    }
+
+    #[test]
+    fn later_patches_must_not_touch_the_themes_crate() {
+        let themes = "diff --git a/crates/themes/src/css.rs b/crates/themes/src/css.rs\n";
+        assert_eq!(
+            touches_themes("0067-feat-x.patch", themes),
+            ["crates/themes/src/css.rs"]
+        );
+        assert_eq!(
+            touches_themes("0004-feat-x.patch", themes),
+            Vec::<String>::new()
+        );
+        let tab = "diff --git a/crates/runtime-desktop/src/gpui/themes.rs \
+                   b/crates/runtime-desktop/src/gpui/themes.rs\n";
+        assert_eq!(
+            touches_themes("0067-feat-x.patch", tab),
+            Vec::<String>::new()
+        );
+        assert_eq!(touches_sdk(themes), Vec::<String>::new());
     }
 }

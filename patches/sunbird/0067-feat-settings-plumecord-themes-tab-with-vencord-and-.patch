@@ -1,0 +1,1992 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:16:35 +0100
+Subject: [PATCH] feat(settings): plumecord themes tab with vencord and link
+ sources
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                   |   11 +
+ Cargo.toml                                   |    4 +-
+ crates/runtime-desktop/Cargo.toml            |    1 +
+ crates/runtime-desktop/src/fetch.rs          |   88 +-
+ crates/runtime-desktop/src/fetch/curl.rs     |   11 +-
+ crates/runtime-desktop/src/fetch/winhttp.rs  |   27 +-
+ crates/runtime-desktop/src/gpui.rs           |   31 +-
+ crates/runtime-desktop/src/gpui/modules.rs   |    2 +-
+ crates/runtime-desktop/src/gpui/page.rs      |    4 +-
+ crates/runtime-desktop/src/gpui/themes.rs    | 1245 +++++++++++++-----
+ crates/runtime-desktop/src/gpui_theme/mod.rs |   15 -
+ crates/runtime-desktop/src/looks.rs          |    5 -
+ crates/runtime-desktop/src/modal.rs          |   29 +
+ crates/runtime-desktop/src/settings.rs       |    6 +-
+ crates/runtime/src/fetch.rs                  |    8 +
+ 15 files changed, 1119 insertions(+), 368 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index a8112d9a..6316c975 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1183,6 +1183,7 @@ dependencies = [
+  "plumecord-import",
+  "plumecord-manifest",
+  "plumecord-settings-ui",
++ "plumecord-themes",
+  "rquickjs",
+  "serde",
+  "serde_json",
+@@ -1329,6 +1330,16 @@ dependencies = [
+  "sha2 0.11.3",
+ ]
+ 
++[[package]]
++name = "plumecord-themes"
++version = "0.1.0"
++dependencies = [
++ "phoenix-themes",
++ "serde",
++ "serde_json",
++ "thiserror",
++]
++
+ [[package]]
+ name = "plumecord-update"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 422aa24e..54fe3b90 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -15,7 +15,6 @@ members  = [
+   "crates/sigscan",
+   "crates/stand-in",
+   "crates/stand-in-demo",
+-  "crates/themes",
+   "crates/ui-desktop",
+   "crates/wire",
+ ]
+@@ -47,7 +46,7 @@ phoenix-hook            = { path = "crates/hook" }
+ phoenix-runtime         = { path = "crates/runtime" }
+ phoenix-runtime-desktop = { path = "crates/runtime-desktop" }
+ phoenix-sigs            = { path = "crates/sigs" }
+-phoenix-themes          = { path = "crates/themes" }
++phoenix-themes          = { path = "../../vendor/sunbird/crates/themes" }
+ phoenix-ui-desktop      = { path = "crates/ui-desktop" }
+ phoenix-wire            = { path = "crates/wire" }
+ pound                   = "0.6.2"
+@@ -55,6 +54,7 @@ plumecord-discovery     = { path = "../../crates/plumecord-discovery" }
+ plumecord-import        = { path = "../../crates/plumecord-import" }
+ plumecord-manifest      = { path = "../../crates/plumecord-manifest" }
+ plumecord-settings-ui   = { path = "../../crates/plumecord-settings-ui" }
++plumecord-themes        = { path = "../../crates/plumecord-themes" }
+ plumecord-update        = { path = "../../crates/plumecord-update" }
+ proc-macro2             = "1"
+ quote                   = "1"
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index a3fc3e92..b813a32c 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -16,6 +16,7 @@ plumecord-discovery = { workspace = true }
+ plumecord-import   = { workspace = true }
+ plumecord-manifest = { workspace = true }
+ plumecord-settings-ui = { workspace = true }
++plumecord-themes   = { workspace = true }
+ rquickjs           = { workspace = true }
+ serde              = { workspace = true }
+ serde_json         = { workspace = true }
+diff --git a/crates/runtime-desktop/src/fetch.rs b/crates/runtime-desktop/src/fetch.rs
+index f28e107f..5efe75d0 100644
+--- a/crates/runtime-desktop/src/fetch.rs
++++ b/crates/runtime-desktop/src/fetch.rs
+@@ -12,6 +12,14 @@ use phoenix_runtime::fetch::{
+ };
+ 
+ pub fn send(request: &Request) -> Result<Response, FetchError> {
++   send_capped(request, phoenix_runtime::fetch::LIMIT, false)
++}
++
++pub fn send_anonymous(request: &Request, limit: usize) -> Result<Response, FetchError> {
++   send_capped(request, limit, true)
++}
++
++fn send_capped(request: &Request, limit: usize, anonymous: bool) -> Result<Response, FetchError> {
+    // A line break would smuggle extra headers in. The value is never echoed,
+    // it may be a token.
+    if let Some((name, _)) = request.headers.iter().find(|(name, value)| {
+@@ -25,7 +33,83 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+       });
+    }
+    #[cfg(unix)]
+-   return curl::send(request);
++   return curl::send(request, limit, anonymous);
+    #[cfg(windows)]
+-   return winhttp::send(request);
++   return winhttp::send(request, limit, anonymous);
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      io::{
++         Read as _,
++         Write as _,
++      },
++      net::TcpListener,
++      thread,
++   };
++
++   use phoenix_runtime::fetch::{
++      FetchError,
++      Request,
++   };
++
++   use super::send_anonymous;
++
++   fn serve(len: usize) -> (String, thread::JoinHandle<usize>) {
++      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++      let url = format!(
++         "http://127.0.0.1:{}/a.css",
++         listener.local_addr().unwrap().port()
++      );
++      let server = thread::spawn(move || {
++         let (mut stream, _) = listener.accept().unwrap();
++         let mut head = Vec::new();
++         let mut byte = [0_u8; 1];
++         while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
++            head.push(byte[0]);
++         }
++         let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
++         assert!(!head.contains("cookie:") && !head.contains("authorization:"));
++         let start =
++            format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
++         let mut sent = 0;
++         if stream.write_all(start.as_bytes()).is_ok() {
++            let chunk = [b'a'; 16 << 10];
++            while sent < len {
++               let part = chunk.len().min(len - sent);
++               if stream.write_all(&chunk[..part]).is_err() {
++                  break;
++               }
++               sent += part;
++            }
++         }
++         sent
++      });
++      (url, server)
++   }
++
++   fn get(url: String) -> Request {
++      Request {
++         url,
++         method: "GET".to_owned(),
++         headers: Vec::new(),
++         body: None,
++         follow_redirects: false,
++      }
++   }
++
++   #[test]
++   fn a_capped_request_stops_reading_at_its_cap() {
++      const CAP: usize = 1 << 20;
++      let (url, server) = serve(CAP);
++      let whole = send_anonymous(&get(url), CAP).unwrap();
++      assert_eq!((whole.status, whole.body.len()), (200, CAP));
++      assert_eq!(server.join().unwrap(), CAP);
++
++      let (url, server) = serve(64 << 20);
++      let over = send_anonymous(&get(url), CAP);
++      assert!(matches!(over, Err(FetchError::TooLarge { .. })));
++      assert!(server.join().unwrap() < 32 << 20);
++   }
+ }
+diff --git a/crates/runtime-desktop/src/fetch/curl.rs b/crates/runtime-desktop/src/fetch/curl.rs
+index 7d4885c5..b868f85b 100644
+--- a/crates/runtime-desktop/src/fetch/curl.rs
++++ b/crates/runtime-desktop/src/fetch/curl.rs
+@@ -17,7 +17,6 @@ use std::{
+ 
+ use phoenix_runtime::fetch::{
+    FetchError,
+-   LIMIT,
+    Request,
+    Response,
+    TIMEOUT_MS,
+@@ -140,6 +139,7 @@ impl Drop for Headers<'_> {
+ struct Sink {
+    headers:   Vec<(String, String)>,
+    body:      Vec<u8>,
++   limit:     usize,
+    too_large: bool,
+ }
+ 
+@@ -185,7 +185,7 @@ extern "C" fn write_body(
+    let len = size.saturating_mul(count);
+    // SAFETY: `sink` is the `Sink` set as `CURLOPT_WRITEDATA` in `send`.
+    let sink = unsafe { &mut *sink.cast::<Sink>() };
+-   if sink.body.len().saturating_add(len) > LIMIT {
++   if sink.body.len().saturating_add(len) > sink.limit {
+       sink.too_large = true;
+       return 0;
+    }
+@@ -199,7 +199,7 @@ extern "C" fn write_body(
+ }
+ 
+ #[expect(clippy::too_many_lines, reason = "one curl request, opened to closed")]
+-pub fn send(request: &Request) -> Result<Response, FetchError> {
++pub fn send(request: &Request, limit: usize, _anonymous: bool) -> Result<Response, FetchError> {
+    let url = request.url.as_str();
+    let fail = |message: String| {
+       FetchError::Platform {
+@@ -264,8 +264,9 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+    };
+ 
+    let mut sink = Sink {
+-      headers:   Vec::new(),
+-      body:      Vec::new(),
++      headers: Vec::new(),
++      body: Vec::new(),
++      limit,
+       too_large: false,
+    };
+    let empty: &[u8] = &[];
+diff --git a/crates/runtime-desktop/src/fetch/winhttp.rs b/crates/runtime-desktop/src/fetch/winhttp.rs
+index 683e086b..49f59479 100644
+--- a/crates/runtime-desktop/src/fetch/winhttp.rs
++++ b/crates/runtime-desktop/src/fetch/winhttp.rs
+@@ -9,7 +9,6 @@ use std::{
+ 
+ use phoenix_runtime::fetch::{
+    FetchError,
+-   LIMIT,
+    Request,
+    Response,
+    TIMEOUT_MS,
+@@ -25,6 +24,11 @@ const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+ const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+ const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+ const WINHTTP_OPTION_IPV6_FAST_FALLBACK: u32 = 140;
++const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
++const WINHTTP_DISABLE_COOKIES: u32 = 1;
++const WINHTTP_DISABLE_AUTHENTICATION: u32 = 4;
++const WINHTTP_OPTION_AUTOLOGON_POLICY: u32 = 77;
++const WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH: u32 = 2;
+ const INTERNET_SCHEME_HTTP: i32 = 1;
+ const INTERNET_SCHEME_HTTPS: i32 = 2;
+ 
+@@ -193,7 +197,7 @@ fn last_error() -> String {
+    clippy::too_many_lines,
+    reason = "one WinHTTP request, opened to closed"
+ )]
+-pub fn send(request: &Request) -> Result<Response, FetchError> {
++pub fn send(request: &Request, limit: usize, anonymous: bool) -> Result<Response, FetchError> {
+    let url = request.url.as_str();
+    let wide_url = wide(url);
+    let mut host_buf = vec![0u16; 256];
+@@ -314,6 +318,23 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+          return Err(os_err(url, "WinHttpSetOption"));
+       }
+    }
++   if anonymous {
++      for (option, value) in [
++         (
++            WINHTTP_OPTION_DISABLE_FEATURE,
++            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
++         ),
++         (
++            WINHTTP_OPTION_AUTOLOGON_POLICY,
++            WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
++         ),
++      ] {
++         // SAFETY: `req.0` is a live request handle and `value` is a DWORD.
++         if unsafe { WinHttpSetOption(req.0, option, (&raw const value).cast(), 4) } == 0 {
++            return Err(os_err(url, "WinHttpSetOption"));
++         }
++      }
++   }
+ 
+    for (name, value) in &request.headers {
+       let line = wide(&format!("{name}: {value}\r\n"));
+@@ -418,7 +439,7 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+       }
+       let chunk_len = (available as usize).min(64 << 10);
+       let start = body.len();
+-      if start.saturating_add(chunk_len) > LIMIT {
++      if start.saturating_add(chunk_len) > limit {
+          return Err(FetchError::TooLarge {
+             url: url.to_owned(),
+          });
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index f013232a..b0c746eb 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -528,15 +528,6 @@ impl Tab {
+       }
+    }
+ 
+-   /// Whether the tab is listed: Themes only while a theme plugin is on.
+-   pub(crate) fn shown(self) -> bool {
+-      self != Self::Themes || crate::looks::themes_shown()
+-   }
+-
+-   fn or_modules(self) -> Self {
+-      if self.shown() { self } else { Self::Modules }
+-   }
+-
+    pub(crate) const fn id(self) -> &'static str {
+       match self {
+          Self::Modules => "plumecord-modules",
+@@ -553,13 +544,15 @@ pub fn selected_tab() -> Tab {
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+       .tab
+-      .or_modules()
+ }
+ 
+ pub fn select_tab(tab: Tab) {
+    if tab == Tab::Updates {
+       crate::managed::refresh_updates();
+    }
++   if tab == Tab::Themes {
++      themes::reload();
++   }
+    let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    ui.tab = tab;
+    ui.module = None;
+@@ -625,14 +618,12 @@ enum Action {
+    ReviewPlugin(String),
+    UninstallPlugin(String),
+    ToggleTheme(String),
+-   ImportThemeFile,
+-   ImportThemeUrl,
++   AddTheme(plumecord_themes::library::From),
++   AddThemeLink,
++   RefreshTheme(String),
+    DeleteTheme(String),
+-   /// Opens a theme's file in the system's text editor.
+-   EditTheme(String),
+    /// Opens a theme's `@param` settings.
+    ThemeSettings(String),
+-   OpenThemesFolder,
+    OpenPluginsFolder,
+    ImportVencord,
+    RestoreImport,
+@@ -799,12 +790,11 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+                log::warn!("sunbird settings: uninstall {name}: {err}");
+             }
+          },
+-         Action::ImportThemeFile => themes::import_file(),
+-         Action::ImportThemeUrl => themes::import_url(),
++         Action::AddTheme(from) => themes::add(from),
++         Action::AddThemeLink => themes::add_link(app),
++         Action::RefreshTheme(file) => themes::refresh(file),
+          Action::DeleteTheme(file) => themes::confirm_delete(file),
+-         Action::EditTheme(file) => themes::edit(file),
+          Action::ThemeSettings(file) => themes::open_settings(file),
+-         Action::OpenThemesFolder => themes::open_folder(),
+          Action::OpenPluginsFolder => plugins::open_folder(),
+          _ => {},
+       }
+@@ -2884,11 +2874,10 @@ pub fn render_sunbird_page(
+       .unwrap_or_else(PoisonError::into_inner)
+       .clear();
+ 
+-   let mut ui = UI_STATE
++   let ui = UI_STATE
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+       .clone();
+-   ui.tab = ui.tab.or_modules();
+    page::render(&b, &ui, sret, window, app);
+    true
+ }
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+index 4e3880f8..1bc25cb2 100644
+--- a/crates/runtime-desktop/src/gpui/modules.rs
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -392,7 +392,7 @@ fn wrap_row(b: &Builder, gap_px: f32) -> RawDiv {
+    row
+ }
+ 
+-fn shrink(b: &Builder, mut div: RawDiv) -> RawDiv {
++pub(super) fn shrink(b: &Builder, mut div: RawDiv) -> RawDiv {
+    b.style_div(&mut div, |s| {
+       s.length(s.at.min_size[0], gpui_px(0.0));
+       s.float(s.at.flex_shrink, 1.0);
+diff --git a/crates/runtime-desktop/src/gpui/page.rs b/crates/runtime-desktop/src/gpui/page.rs
+index 1532a01b..b0303134 100644
+--- a/crates/runtime-desktop/src/gpui/page.rs
++++ b/crates/runtime-desktop/src/gpui/page.rs
+@@ -48,7 +48,7 @@ pub(super) fn render(
+    column = match ui.tab {
+       Tab::Modules => modules::render_tab(b, column, &modules::loaded(), ui, window, app),
+       Tab::Plugins => plugins::render_tab(b, column, &modules::loaded()),
+-      Tab::Themes => themes::render_tab(b, column),
++      Tab::Themes => themes::render_tab(b, column, &ui.details, window, app),
+       Tab::General => general::render_tab(b, column),
+       Tab::Updates => general::updates_tab(b, column),
+    };
+@@ -60,7 +60,7 @@ pub(super) fn render(
+ /// The tab row shown when the native sidebar cannot host Sunbird's pages.
+ fn tabs(b: &Builder, ui: &UiState) -> RawDiv {
+    let mut bar = b.h_row(8.0, false);
+-   for tab in Tab::ALL.into_iter().filter(|tab| tab.shown()) {
++   for tab in Tab::ALL {
+       let variant = if ui.tab == tab {
+          BtnVariant::Primary
+       } else {
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index 636f6d79..d27da6e8 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -1,16 +1,19 @@
+-//! The Themes tab: the themes folder's files with a switch each, and the
+-//! buttons that import, edit, delete and reveal them. One theme shows at a time, as
+-//! `themes.json` keeps one, so turning one on turns the others off. A theme
+-//! with `@param` tags gets a gear, whose dialog saves what is picked in
+-//! `themes.json`.
++//! The Themes tab: the themes folder's files with a switch each, the themes
++//! a Vencord setup holds and a link box to add more. One theme shows at a
++//! time, as `themes.json` keeps one, so turning one on turns the others off.
++//! A theme with `@param` tags gets a gear, whose dialog saves what is picked
++//! in `themes.json`.
+ 
+ use std::{
+-   collections::BTreeMap,
+-   io::Read as _,
++   collections::{
++      BTreeMap,
++      BTreeSet,
++   },
++   ffi::c_void,
++   path::PathBuf,
+    sync::{
+       Arc,
+       Mutex,
+-      OnceLock,
+       PoisonError,
+       atomic::{
+          AtomicBool,
+@@ -18,7 +21,11 @@ use std::{
+          Ordering,
+       },
+    },
+-   time::Duration,
++   time::{
++      Duration,
++      SystemTime,
++      UNIX_EPOCH,
++   },
+ };
+ 
+ use phoenix_runtime::{
+@@ -35,7 +42,9 @@ use phoenix_runtime::{
+    TextStyle,
+    fetch::{
+       self,
++      FetchError,
+       Request,
++      Response,
+    },
+ };
+ use phoenix_themes::{
+@@ -43,16 +52,34 @@ use phoenix_themes::{
+    ParamKind,
+    Picked,
+    ThemeSpec,
+-   import::{
+-      self,
+-      MAX_THEME_BYTES,
+-   },
+    params::{
+       parse_hex,
+       to_hex,
+    },
+    read_contained_theme,
+ };
++use plumecord_import::{
++   Roots,
++   State,
++   Theme,
++   find,
++};
++use plumecord_themes::{
++   Report,
++   imports::{
++      MAX_FILE,
++      allowed,
++   },
++   library::{
++      self,
++      AddError,
++      Added,
++      Dirs,
++      From,
++      Library,
++      VencordTheme,
++   },
++};
+ use serde_json::Value;
+ 
+ use super::{
+@@ -60,15 +87,21 @@ use super::{
+    BtnSize,
+    BtnVariant,
+    Builder,
++   ROW_TEXT_PX,
+    RawDiv,
++   chrome::Theme as Palette,
++   fill_row,
++   gpui_px,
++   header_label,
++   keep_width,
++   modules::shrink,
+    plugins::{
+       GEAR_SVG,
+       card_text,
+-      frame,
+-      grid,
+    },
+ };
+ use crate::{
++   gpui_font,
+    gpui_theme::{
+       self,
+       ThemeFile,
+@@ -78,220 +111,592 @@ use crate::{
+       Owner,
+    },
+    mana_theme,
++   modal::{
++      ChoiceOption,
++      ModalSection,
++   },
+ };
+ 
+-/// What the last action did, shown above the themes until the next one.
+-enum Notice {
+-   Done(String),
+-   Failed(String),
++const SECTION_GAP_PX: f32 = 24.0;
++const SEPARATOR: &str = " \u{b7} ";
++const ON_IN_VENCORD: &str = "On in Vencord";
++const UNSUPPORTED: &str = "This Discord build can't be themed";
++const LOADING: &str = "Loading\u{2026}";
++const EMPTY: &str = "No themes yet. Add one from your Vencord setup or from a link";
++const LINK_TITLE: &str = "Theme link";
++const LINK_HELP: &str = "A direct link to a .theme.css file, raw or github.io, as in Vencord. \
++                         Plumecord downloads it now and again only when you press Refresh";
++const NO_INPUT: &str = "This Discord build can't draw a text box here";
++const TOO_LARGE: &str = "larger than 1 MB";
++const REFUSED: &str = "a link Plumecord does not open";
++const COMPOSER: &str = "composer";
++const ASK_FOR: Duration = Duration::from_secs(600);
++
++fn theme_request(url: &str) -> Request {
++   Request {
++      url:              url.to_owned(),
++      method:           "GET".to_owned(),
++      headers:          Vec::new(),
++      body:             None,
++      follow_redirects: false,
++   }
+ }
+ 
+-static NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
++fn link_policy(url: &str) -> bool {
++   allowed(url).is_ok()
++}
+ 
+-/// Shows `result` on the tab, and a failure as a toast too in case the page
+-/// is gone, then redraws the page.
+-fn report(result: Result<String, String>) {
+-   let notice = match result {
+-      Ok(done) => {
+-         log::info!("sunbird themes: {done}");
+-         Notice::Done(done)
+-      },
+-      Err(err) => {
+-         log::warn!("sunbird themes: {err}");
+-         phoenix_ui_desktop::toast(&err);
+-         Notice::Failed(err)
++fn fetch(url: &str) -> Result<Vec<u8>, String> {
++   fetch_by(url, |request| {
++      crate::fetch::send_anonymous(request, MAX_FILE)
++   })
++}
++
++fn fetch_by(
++   url: &str,
++   send: impl Fn(&Request) -> Result<Response, FetchError>,
++) -> Result<Vec<u8>, String> {
++   if !link_policy(url) {
++      return Err(REFUSED.to_owned());
++   }
++   let response =
++      fetch::send_within_by(theme_request(url), link_policy, send).map_err(|err| failure(&err))?;
++   if !(200..300).contains(&response.status) {
++      return Err(format!("HTTP {}", response.status));
++   }
++   if response.body.len() > MAX_FILE {
++      return Err(TOO_LARGE.to_owned());
++   }
++   Ok(response.body)
++}
++
++fn failure(err: &FetchError) -> String {
++   match err {
++      FetchError::Status { status, .. } => format!("HTTP {status}"),
++      FetchError::Platform { message, .. } => message.clone(),
++      FetchError::TooLarge { .. } => TOO_LARGE.to_owned(),
++      FetchError::Redirected { .. } => format!("redirected to {REFUSED}"),
++      _ => "the download could not start".to_owned(),
++   }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Mine {
++   file:        String,
++   name:        String,
++   description: String,
++   report:      Option<Report>,
++   settings:    bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Offer {
++   from:        From,
++   title:       String,
++   description: String,
++}
++
++#[derive(Default)]
++struct Lists {
++   mine:   Vec<Mine>,
++   offers: Vec<Offer>,
++}
++
++#[derive(Default)]
++struct LinkBox {
++   error: Option<String>,
++   clear: bool,
++}
++
++static LISTS: Mutex<Option<Arc<Lists>>> = Mutex::new(None);
++static TURN: AtomicU64 = AtomicU64::new(0);
++static BUSY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
++static LINK: Mutex<LinkBox> = Mutex::new(LinkBox {
++   error: None,
++   clear: false,
++});
++static WORK: Mutex<()> = Mutex::new(());
++
++fn stored(link: &str) -> &str {
++   let link = link.trim();
++   link.split(['#', '?']).next().unwrap_or(link)
++}
++
++fn host(link: &str) -> &str {
++   let url = link.rsplit(' ').next().unwrap_or(link);
++   let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
++   rest.split(['/', '?', '#']).next().unwrap_or(rest)
++}
++
++fn link_name(link: &str) -> &str {
++   let last = stored(link)
++      .trim_end_matches('/')
++      .rsplit('/')
++      .next()
++      .unwrap_or_default();
++   let name = last
++      .strip_suffix(".theme.css")
++      .or_else(|| last.strip_suffix(".css"))
++      .unwrap_or(last);
++   if name.is_empty() { host(link) } else { name }
++}
++
++fn source(from: &From) -> &str {
++   match from {
++      From::Vencord { setup, .. } => setup,
++      From::Link { url } => host(url),
++   }
++}
++
++fn key(from: &From) -> String {
++   match from {
++      From::Vencord { setup, file } => format!("vencord:{setup}/{file}"),
++      From::Link { url } => format!("link:{}", stored(url)),
++   }
++}
++
++fn file_key(file: &str) -> String {
++   format!("file:{file}")
++}
++
++fn same(theme: &Theme, from: &From, folders: &[(String, PathBuf)]) -> bool {
++   match (theme, from) {
++      (Theme::Link(link), From::Link { url }) => stored(link) == stored(url),
++      (Theme::File { path, .. }, From::Vencord { setup, file }) => {
++         folders
++            .iter()
++            .any(|(name, folder)| name == setup && *path == folder.join(file))
+       },
+-   };
+-   *NOTICE.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
+-   crate::settings::refresh();
++      _ => false,
++   }
+ }
+ 
+-/// Turns `file` on, replacing the theme showing, or off, back to Discord's
+-/// own colors. Applying writes `themes.json`, so it runs off the UI thread.
+-pub(super) fn toggle(file: String, on: bool) {
+-   std::thread::spawn(move || {
+-      let result = if on {
+-         looks::apply_file(Owner::Settings, &file).map(|()| format!("Theme {file} on"))
+-      } else if looks::active_file().as_deref() == Some(file.as_str()) {
+-         looks::clear_theme();
+-         Ok(format!("Theme {file} off"))
+-      } else {
+-         Ok(format!("Theme {file} is off"))
+-      };
+-      report(result);
+-   });
++fn mine(themes: Vec<ThemeFile>, library: &Library) -> Vec<Mine> {
++   let mut rows: Vec<Mine> = themes
++      .into_iter()
++      .map(|theme| {
++         let entry = library.themes.get(&theme.file);
++         let description = theme
++            .author
++            .iter()
++            .filter(|author| !author.trim().is_empty())
++            .map(|author| format!("by {}", author.trim()))
++            .chain(entry.map(|entry| format!("from {}", source(&entry.from))))
++            .collect::<Vec<_>>()
++            .join(SEPARATOR);
++         Mine {
++            name: theme.name,
++            description,
++            report: entry.map(|entry| entry.report.clone()),
++            settings: theme.settings,
++            file: theme.file,
++         }
++      })
++      .collect();
++   rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.file.clone()));
++   rows
+ }
+ 
+-fn delete(file: String) {
+-   std::thread::spawn(move || {
+-      if looks::active_file().as_deref() == Some(file.as_str()) {
+-         looks::clear_theme();
++fn offers(
++   vencord: &[VencordTheme],
++   pending: &[Theme],
++   folders: &[(String, PathBuf)],
++   library: &Library,
++) -> Vec<Offer> {
++   let added = |from: &From| library.themes.values().any(|entry| &entry.from == from);
++   let mut rows: Vec<(u8, Offer)> = Vec::new();
++   for link in pending.iter().filter_map(|theme| {
++      match theme {
++         Theme::Link(link) => Some(link.trim()),
++         Theme::File { .. } => None,
+       }
+-      // Held until the file is gone, so the theme's dialog closes here, or
+-      // one opening meanwhile finds the file missing and never shows.
+-      let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+-      let shown = {
+-         let mut slot = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner);
+-         if slot.as_ref().is_some_and(|settings| settings.file == file) {
+-            slot.take()
+-         } else {
+-            None
+-         }
++   }) {
++      let kept = From::Link {
++         url: stored(link).to_owned(),
+       };
+-      if let Some(shown) = shown {
+-         crate::modal::close_page(shown.shown);
+-         crate::modal::recycle_sliders(shown.tree);
++      if added(&kept) || rows.iter().any(|(_, row)| key(&row.from) == key(&kept)) {
++         continue;
+       }
+-      let forgot = {
+-         // After any save in flight and before the next, so a theme imported
+-         // again under this name starts from its defaults.
+-         let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+-         UNSAVED
+-            .lock()
+-            .unwrap_or_else(PoisonError::into_inner)
+-            .remove(&file);
+-         if mana_theme::theme_settings(&file).is_empty() {
+-            Ok(())
+-         } else {
+-            mana_theme::set_theme_settings(&file, Picked::new()).inspect_err(|_| {
+-               // Saved again later, like a pick whose save failed.
+-               UNSAVED
+-                  .lock()
+-                  .unwrap_or_else(PoisonError::into_inner)
+-                  .insert(file.clone(), Picked::new());
+-            })
+-         }
++      rows.push((0, Offer {
++         from:        From::Link {
++            url: link.to_owned(),
++         },
++         title:       link_name(link).to_owned(),
++         description: format!("{}{SEPARATOR}{ON_IN_VENCORD}", stored(link)),
++      }));
++   }
++   for theme in vencord.iter().filter(|theme| theme.emoji_set.is_none()) {
++      let from = From::Vencord {
++         setup: theme.setup.clone(),
++         file:  theme.file.clone(),
+       };
+-      let deleted = import::delete(&looks::themes_dir(), &file);
+-      drop(opening);
+-      if forgot.is_err() {
+-         save_soon();
++      if added(&from) {
++         continue;
+       }
+-      let result = deleted
+-         .map_err(|err| err.to_string())
+-         .and_then(|()| {
+-            forgot.map_err(|err| {
+-               format!("Deleted {file}, but its settings stay in themes.json for now: {err}")
+-            })
+-         })
+-         .map(|()| format!("Deleted {file}"));
+-      report(result);
+-   });
++      let on = pending.iter().any(|kept| same(kept, &from, folders));
++      let description = if on {
++         format!("{}{SEPARATOR}{ON_IN_VENCORD}", theme.file)
++      } else {
++         theme.file.clone()
++      };
++      rows.push((if on { 1 } else { 2 }, Offer {
++         from,
++         title: theme.name.clone(),
++         description,
++      }));
++   }
++   rows.sort_by_cached_key(|(rank, row)| (*rank, row.title.to_lowercase()));
++   rows.into_iter().map(|(_, row)| row).collect()
+ }
+ 
+-/// Checks `bytes` imported as `name` and saves them into the themes folder.
+-fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
+-   let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
+-   let replaced = import::save(&looks::themes_dir(), &theme).map_err(|err| err.to_string())?;
+-   let verb = if replaced { "Updated" } else { "Imported" };
+-   Ok(format!("{verb} {}", theme.file))
++fn report_lines(report: &Report) -> Vec<String> {
++   std::iter::once(report.carried())
++      .chain(report.left_out())
++      .chain(report.downloaded_line())
++      .collect()
+ }
+ 
+-pub(super) fn import_file() {
+-   std::thread::spawn(|| {
+-      let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::THEME) else {
+-         return;
+-      };
+-      let name = path
+-         .file_name()
+-         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+-      // One byte past the cap is enough to refuse it without reading it all.
+-      let mut bytes = Vec::new();
+-      let read = std::fs::File::open(&path).and_then(|file| {
+-         file
+-            .take(MAX_THEME_BYTES as u64 + 1)
+-            .read_to_end(&mut bytes)
+-      });
+-      let result = match read {
+-         Ok(_) => save(&name, &bytes),
+-         Err(err) => Err(format!("Reading {name}: {err}")),
+-      };
+-      report(result);
+-   });
++fn mine_header(lists: Option<&Lists>) -> String {
++   header_label("Your themes", lists.map_or(0, |lists| lists.mine.len()))
+ }
+ 
+-/// Asks for a link and imports the theme it serves, over HTTPS only and
+-/// without Discord's session.
+-pub(super) fn import_url() {
+-   crate::modal::open_prompt(crate::modal::Prompt {
+-      title:     "Theme link (https://.../name.theme.css)".to_owned(),
+-      on_submit: Arc::new(|url| report(download(&url))),
++fn offers_header(lists: Option<&Lists>) -> Option<String> {
++   lists
++      .filter(|lists| !lists.offers.is_empty())
++      .map(|lists| header_label("From Vencord", lists.offers.len()))
++}
++
++fn added_dialog(added: &Added, can_turn_on: bool) -> (String, ModalSection, Vec<ChoiceOption>) {
++   let turn_on = can_turn_on.then(|| {
++      ChoiceOption {
++         label:  "Turn on".to_owned(),
++         danger: false,
++      }
+    });
++   (
++      format!("Added {}", added.name),
++      ModalSection::Text {
++         title: None,
++         text:  report_lines(&added.report).join("\n"),
++      },
++      turn_on
++         .into_iter()
++         .chain([ChoiceOption {
++            label:  "Close".to_owned(),
++            danger: false,
++         }])
++         .collect(),
++   )
+ }
+ 
+-fn download(url: &str) -> Result<String, String> {
+-   if !url.starts_with("https://") {
+-      return Err("Theme links must start with https://".to_owned());
+-   }
+-   let request = Request {
+-      url:              url.to_owned(),
+-      method:           "GET".to_owned(),
+-      headers:          Vec::new(),
+-      body:             None,
+-      follow_redirects: false,
++fn delete_dialog(name: &str) -> (String, ModalSection, Vec<ChoiceOption>) {
++   (
++      format!("Delete {name}?"),
++      ModalSection::Text {
++         title: None,
++         text:  "The theme is removed from Plumecord. Add it again from Vencord or its link to \
++                 get it back"
++            .to_owned(),
++      },
++      vec![
++         ChoiceOption {
++            label:  "Delete".to_owned(),
++            danger: true,
++         },
++         ChoiceOption {
++            label:  "Cancel".to_owned(),
++            danger: false,
++         },
++      ],
++   )
++}
++
++fn dirs() -> Option<Dirs> {
++   let home = phoenix_runtime::state()?.home.clone();
++   Some(Dirs {
++      home,
++      themes: looks::themes_dir(),
++      vencord: find(&Roots::from_env())
++         .into_iter()
++         .map(|install| (install.kind.name().to_owned(), install.themes))
++         .collect(),
++   })
++}
++
++fn lists() -> Lists {
++   let Some(dirs) = dirs() else {
++      return Lists::default();
+    };
+-   let response = fetch::send_within(request, |next| next.starts_with("https://"))
+-      .map_err(|err| format!("Downloading the theme: {err}"))?;
+-   if !(200..300).contains(&response.status) {
+-      return Err(format!("Downloading the theme: HTTP {}", response.status));
++   let library = Library::load(&dirs.home);
++   Lists {
++      mine:   mine(gpui_theme::list(&dirs.themes), &library),
++      offers: offers(
++         &library::vencord_themes(&dirs.vencord),
++         &State::load(&dirs.home).pending.themes,
++         &dirs.vencord,
++         &library,
++      ),
+    }
+-   save(url, &response.body)
+ }
+ 
+-const PENCIL_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+-                          d=\"M4 16.5 L15.5 5 L19 8.5 L7.5 20 H4Z M16.9 3.6 L18.3 2.2 A1.4 1.4 0 \
+-                          0 1 20.3 2.2 L21.8 3.7 A1.4 1.4 0 0 1 21.8 5.7 L20.4 7.1Z\"/></svg>";
++fn read_lists() {
++   let turn = TURN.fetch_add(1, Ordering::AcqRel) + 1;
++   let lists = lists();
++   if TURN.load(Ordering::Acquire) == turn {
++      *LISTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(lists));
++   }
++   crate::settings::redraw();
++}
+ 
+-const TRASH_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+-                         d=\"M9 2 H15 V4 H20 V6 H4 V4 H9Z M5.5 7.5 H18.5 L17.4 20.2 A2 2 0 0 1 \
+-                         15.4 22 H8.6 A2 2 0 0 1 6.6 20.2Z\"/></svg>";
++pub(super) fn reload() {
++   std::thread::spawn(read_lists);
++}
+ 
+-/// Asks before deleting `file`: only importing it again brings it back.
+-pub(super) fn confirm_delete(file: String) {
+-   use crate::modal::{
+-      ModalButton,
+-      ModalSection,
+-      PageModalSpec,
+-   };
++fn begin(key: &str) -> bool {
++   BUSY
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .insert(key.to_owned())
++}
+ 
+-   let page_id = Arc::new(OnceLock::<u64>::new());
+-   let close_id = Arc::clone(&page_id);
+-   let id = crate::modal::open_page(PageModalSpec {
+-      title:    format!("Delete {file}?"),
+-      sections: vec![
+-         ModalSection::Text {
+-            title: None,
+-            text:  "The file is removed from the themes folder. Import it again to get it back."
+-               .to_owned(),
++fn end(key: &str) {
++   BUSY
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .remove(key);
++}
++
++fn busy(key: &str) -> bool {
++   BUSY
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .contains(key)
++}
++
++fn now() -> u64 {
++   SystemTime::now()
++      .duration_since(UNIX_EPOCH)
++      .map_or(0, |since| since.as_secs())
++}
++
++fn fail(err: &str) {
++   phoenix_ui_desktop::toast(err);
++   crate::settings::refresh();
++}
++
++fn forget_pending(dirs: &Dirs, from: &From) {
++   let mut state = State::load(&dirs.home);
++   let before = state.pending.themes.len();
++   state
++      .pending
++      .themes
++      .retain(|theme| !same(theme, from, &dirs.vencord));
++   if state.pending.themes.len() != before && state.save(&dirs.home).is_err() {
++      log::warn!("themes: the import's theme list was not updated");
++   }
++}
++
++fn work(
++   run: impl FnOnce(
++      &Dirs,
++      &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
++      &dyn Fn(&str) -> Option<String>,
++   ) -> Result<Added, AddError>,
++) -> Result<Added, AddError> {
++   let dirs = dirs().ok_or(AddError::Save)?;
++   let families = gpui_font::families();
++   let _turn = WORK.lock().unwrap_or_else(PoisonError::into_inner);
++   run(&dirs, &mut |url| fetch(url), &|family| {
++      families
++         .iter()
++         .find(|have| have.eq_ignore_ascii_case(family))
++         .cloned()
++   })
++}
++
++fn active() -> Option<String> {
++   looks::active_file().filter(|_| mana_theme::saved_shown() || looks::owns_file(&Owner::Settings))
++}
++
++fn add_from(from: From, composer: bool) {
++   let busy = if composer {
++      COMPOSER.to_owned()
++   } else {
++      key(&from)
++   };
++   if !begin(&busy) {
++      return;
++   }
++   if composer {
++      LINK.lock().unwrap_or_else(PoisonError::into_inner).error = None;
++   }
++   crate::settings::redraw();
++   std::thread::spawn(move || {
++      let result = work(|dirs, fetch, installed| {
++         let added = library::add(&from, dirs, fetch, installed, now())?;
++         forget_pending(dirs, &from);
++         Ok(added)
++      });
++      end(&busy);
++      match &result {
++         Ok(added) => {
++            log::info!(
++               "themes: added a theme with {} colors from {} hosts",
++               added.report.colors,
++               added.report.downloaded.len()
++            );
+          },
+-         ModalSection::Footer(vec![ModalButton {
+-            label:    "Delete".to_owned(),
+-            danger:   true,
+-            primary:  false,
+-            on_press: Arc::new(move || {
+-               if let Some(&id) = close_id.get() {
+-                  crate::modal::close_page(id);
+-               }
+-               delete(file.clone());
+-            }),
+-         }]),
+-      ],
++         Err(_) => log::warn!("themes: a theme was not added"),
++      }
++      if composer {
++         let mut link = LINK.lock().unwrap_or_else(PoisonError::into_inner);
++         link.error = result.as_ref().err().map(ToString::to_string);
++         link.clear = result.is_ok();
++      } else if let Err(err) = &result {
++         phoenix_ui_desktop::toast(&err.to_string());
++      }
++      read_lists();
++      if let Ok(added) = result {
++         let can_turn_on =
++            mana_theme::is_supported() && active().as_deref() != Some(added.file.as_str());
++         let (title, body, options) = added_dialog(&added, can_turn_on);
++         if crate::modal::ask(title, Some(body), options, ASK_FOR) == 0 && can_turn_on {
++            turn(&added.file, true);
++         }
++      }
+    });
+-   let _ = page_id.set(id);
+ }
+ 
+-/// The theme watcher applies what the editor saves to the theme in effect.
+-pub(super) fn edit(file: String) {
+-   if !phoenix_themes::valid_theme_file(&file) {
++pub(super) fn add(from: From) {
++   add_from(from, false);
++}
++
++pub(super) fn add_link(app: *mut c_void) {
++   let url = crate::modal::theme_link(app).unwrap_or_default();
++   add_from(From::Link { url }, true);
++}
++
++pub(super) fn refresh(file: String) {
++   let busy = file_key(&file);
++   if !begin(&busy) {
+       return;
+    }
+-   let path = looks::themes_dir().join(file);
+-   std::thread::spawn(move || gpui_theme::edit_file(&path));
++   crate::settings::redraw();
++   std::thread::spawn(move || {
++      let result =
++         work(|dirs, fetch, installed| library::refresh(&file, dirs, fetch, installed, now()));
++      end(&busy);
++      match result {
++         Ok(added) => {
++            log::info!(
++               "themes: refreshed a theme with {} colors from {} hosts",
++               added.report.colors,
++               added.report.downloaded.len()
++            );
++            phoenix_ui_desktop::toast(&format!("Refreshed {}", added.name));
++         },
++         Err(err) => {
++            log::warn!("themes: a theme was not refreshed");
++            phoenix_ui_desktop::toast(&err.to_string());
++         },
++      }
++      read_lists();
++   });
++}
++
++fn themes_toggle_on() -> bool {
++   phoenix_runtime::plugins()
++      .iter()
++      .any(|plugin| plugin.name == "desktop-themes" && plugin.state.is_on())
++}
++
++fn turn(file: &str, on: bool) {
++   if on {
++      match looks::apply_file(Owner::Settings, file) {
++         Ok(()) if !themes_toggle_on() => {
++            super::modules::set_toggle("look-feel", "DesktopThemes", true);
++         },
++         Ok(()) => {},
++         Err(err) => {
++            log::warn!("themes: a theme was not turned on");
++            phoenix_ui_desktop::toast(&err);
++         },
++      }
++   } else if active().as_deref() == Some(file) {
++      looks::clear_theme();
++   }
++   crate::settings::refresh();
++}
++
++pub(super) fn toggle(file: String, on: bool) {
++   std::thread::spawn(move || turn(&file, on));
++}
++
++fn delete(file: &str) {
++   let _work = WORK.lock().unwrap_or_else(PoisonError::into_inner);
++   if active().as_deref() == Some(file) {
++      looks::clear_theme();
++   }
++   let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
++   let shown = {
++      let mut slot = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner);
++      if slot.as_ref().is_some_and(|settings| settings.file == file) {
++         slot.take()
++      } else {
++         None
++      }
++   };
++   if let Some(shown) = shown {
++      crate::modal::close_page(shown.shown);
++      crate::modal::recycle_sliders(shown.tree);
++   }
++   let forgot = {
++      let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
++      UNSAVED
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .remove(file);
++      if mana_theme::theme_settings(file).is_empty() {
++         Ok(())
++      } else {
++         mana_theme::set_theme_settings(file, Picked::new()).inspect_err(|_| {
++            UNSAVED
++               .lock()
++               .unwrap_or_else(PoisonError::into_inner)
++               .insert(file.to_owned(), Picked::new());
++         })
++      }
++   };
++   let removed = dirs()
++      .ok_or(AddError::Save)
++      .and_then(|dirs| library::remove(file, &dirs));
++   drop(opening);
++   if forgot.is_err() {
++      save_soon();
++   }
++   match removed {
++      Ok(()) => log::info!("themes: deleted a theme"),
++      Err(err) => {
++         log::warn!("themes: a theme was not deleted");
++         phoenix_ui_desktop::toast(&err.to_string());
++      },
++   }
++   read_lists();
+ }
+ 
+-pub(super) fn open_folder() {
+-   let dir = looks::themes_dir();
+-   std::thread::spawn(move || gpui_theme::open_dir(&dir));
++pub(super) fn confirm_delete(file: String) {
++   let name = LISTS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .as_ref()
++      .and_then(|lists| lists.mine.iter().find(|row| row.file == file))
++      .map_or_else(|| file.clone(), |row| row.name.clone());
++   std::thread::spawn(move || {
++      let (title, body, options) = delete_dialog(&name);
++      if crate::modal::ask(title, Some(body), options, ASK_FOR) == 0 {
++         delete(&file);
++      }
++   });
+ }
+ 
+ /// The settings dialog on screen.
+@@ -335,23 +740,21 @@ const KEYS: u32 = 8;
+ pub(super) fn open_settings(file: String) {
+    std::thread::spawn(move || {
+       if !crate::modal::hooked() {
+-         return report(Err(
+-            "Theme settings need Discord's dialogs, which this build doesn't have".to_owned(),
+-         ));
++         return fail("Theme settings need Discord's dialogs, which this build doesn't have");
+       }
+       let read = read_contained_theme(&looks::themes_dir(), &file)
+          .and_then(|raw| ThemeSpec::parse_file(&file, &raw));
+       let spec = match read {
+          Ok(spec) if !spec.meta.params.is_empty() => spec,
+-         Ok(_) => return report(Err(format!("{file} has no settings"))),
+-         Err(err) => return report(Err(format!("Reading {file}: {err}"))),
++         Ok(_) => return fail(&format!("{file} has no settings")),
++         Err(err) => return fail(&format!("Reading {file}: {err}")),
+       };
+       let tree = NEXT_TREE.fetch_add(1, Ordering::Relaxed);
+       let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+       // Delete holds the lock until the file is gone: a file still here
+       // means delete comes later and closes this dialog.
+       if !looks::themes_dir().join(&file).is_file() {
+-         return report(Err(format!("{file} was deleted")));
++         return fail(&format!("{file} was deleted"));
+       }
+       // A pick not saved yet, or being saved, is newer than `themes.json`.
+       let unsaved = UNSAVED
+@@ -531,7 +934,7 @@ fn save_unsaved() {
+       .clone();
+    for (file, picked) in unsaved {
+       if let Err(err) = mana_theme::set_theme_settings(&file, picked.clone()) {
+-         report(Err(format!("Saving {file}'s settings: {err}")));
++         fail(&format!("Saving {file}'s settings: {err}"));
+          continue;
+       }
+       let mut unsaved = UNSAVED.lock().unwrap_or_else(PoisonError::into_inner);
+@@ -774,146 +1177,374 @@ const fn node(key: u32, kind: PageKind) -> PageNode {
+    }
+ }
+ 
+-/// The import buttons and the last action's result, then a card per theme.
+-pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
+-   let supported = mana_theme::is_supported();
+-   let root = b.push_div(root, toolbar(b, supported));
+-   let active = looks::active_file();
+-   let cards = gpui_theme::list(&looks::themes_dir())
+-      .into_iter()
+-      .map(|theme| card(b, theme, active.as_deref(), supported))
+-      .collect();
++fn section(b: &Builder, header: &str, body: RawDiv) -> RawDiv {
++   let mut section = b.v_stack(8.0);
++   if let Some(header) = b.section_header(header) {
++      section = b.push_div(section, header);
++   }
++   b.push_div(section, body)
++}
++
++fn message_card(b: &Builder, text: &str) -> RawDiv {
++   let card = b.card(8.0, 16.0, 8.0, 0.20);
+    b.push_div(
+-      root,
+-      grid(
+-         b,
+-         "Themes",
+-         cards,
+-         "Import a .theme.css file or link, or put one in the themes folder.",
+-      ),
++      card,
++      b.text_line(text, b.theme.muted, ROW_TEXT_PX)
++         .unwrap_or_else(|| b.text_block("Themes", text)),
+    )
+ }
+ 
+-/// What the switches do, the import and folder buttons, and the last
+-/// action's result.
+-fn toolbar(b: &Builder, supported: bool) -> RawDiv {
+-   let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
+-   let mut row = b.h_row(10.0, true);
+-   if let Some(about) = b.text_line(
+-      "One theme shows at a time. Turning it off brings back Discord's colors.",
+-      b.theme.muted,
+-      13.0,
+-   ) {
+-      row = b.push_div(row, about);
+-   }
+-   let mut actions = b.h_row(6.0, false);
+-   for (id, label, variant, action) in [
+-      (
+-         "sunbird-theme-import-file",
+-         "+ File",
+-         BtnVariant::Primary,
+-         Action::ImportThemeFile,
+-      ),
+-      (
+-         "sunbird-theme-import-url",
+-         "+ URL",
+-         BtnVariant::Secondary,
+-         Action::ImportThemeUrl,
+-      ),
+-      (
+-         "sunbird-theme-folder",
+-         "Open Folder",
+-         BtnVariant::Secondary,
+-         Action::OpenThemesFolder,
+-      ),
+-   ] {
+-      actions = b.push_button(actions, id, label, variant, BtnSize::Small, action);
+-   }
+-   row = b.push_div(row, actions);
+-   bar = b.push_div(bar, row);
+-
+-   let notice = NOTICE
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .as_ref()
+-      .map(|notice| {
+-         match notice {
+-            Notice::Done(text) => (text.clone(), b.theme.positive),
+-            Notice::Failed(text) => (text.clone(), b.theme.danger),
+-         }
+-      });
+-   let unsupported = (!supported).then(|| {
+-      (
+-         "This Discord build can't be themed, so themes can be managed but not shown.".to_owned(),
+-         b.theme.danger,
+-      )
++fn notice(b: &Builder, text: &str) -> Option<RawDiv> {
++   let danger = b.theme.danger;
++   let mut bar = b.text_line(text, b.theme.text, ROW_TEXT_PX)?;
++   b.style_div(&mut bar, |s| {
++      s.lengths(&s.at.padding, gpui_px(12.0));
++      s.lengths(&s.at.corner_radii, gpui_px(8.0));
++      s.lengths(&s.at.border_widths, gpui_px(1.0));
++      s.solid_background(Palette::alpha(danger, 0.10));
++      s.hsla(s.at.border_color, Palette::alpha(danger, 0.42));
+    });
+-   for (text, color) in unsupported.into_iter().chain(notice) {
+-      if let Some(line) = b.text_line(&text, color, 13.0) {
+-         bar = b.push_div(bar, line);
+-      }
+-   }
+-   bar
++   Some(bar)
+ }
+ 
+-/// A theme's name, description, author and file, with its delete button and
+-/// switch.
+-fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) -> RawDiv {
+-   let mut desc = theme.description.unwrap_or_default();
+-   for part in theme
+-      .author
+-      .map(|author| format!("by {author}"))
+-      .into_iter()
+-      .chain([theme.file.clone()])
+-   {
+-      if !desc.is_empty() {
+-         desc.push_str(" · ");
+-      }
+-      desc.push_str(&part);
++pub(super) fn render_tab(
++   b: &Builder,
++   root: RawDiv,
++   details: &BTreeSet<String>,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> RawDiv {
++   let supported = mana_theme::is_supported();
++   let lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   if lists.is_none() && TURN.load(Ordering::Acquire) == 0 {
++      reload();
++   }
++   let mut sections = b.v_stack(SECTION_GAP_PX);
++   if !supported && let Some(bar) = notice(b, UNSUPPORTED) {
++      sections = b.push_div(sections, bar);
+    }
+-   let text = card_text(b, &theme.name, &desc, None);
++   let active = active();
++   let themes = match lists.as_deref() {
++      None => message_card(b, LOADING),
++      Some(lists) if lists.mine.is_empty() => message_card(b, EMPTY),
++      Some(lists) => {
++         b.rows_card(lists.mine.iter().map(|row| {
++            theme_row(
++               b,
++               row,
++               active.as_deref() == Some(row.file.as_str()),
++               supported,
++               details.contains(&row.file),
++            )
++         }))
++      },
++   };
++   sections = b.push_div(sections, section(b, &mine_header(lists.as_deref()), themes));
++   if let (Some(lists), Some(header)) = (lists.as_deref(), offers_header(lists.as_deref())) {
++      let rows = lists
++         .offers
++         .iter()
++         .enumerate()
++         .map(|(at, offer)| offer_row(b, at, offer));
++      sections = b.push_div(sections, section(b, &header, b.rows_card(rows)));
++   }
++   sections = b.push_div(
++      sections,
++      section(
++         b,
++         &header_label("Add from a link", 0),
++         b.rows_card([link_row(b, window, app)]),
++      ),
++   );
++   b.push_div(root, sections)
++}
++
++fn theme_row(b: &Builder, row: &Mine, on: bool, supported: bool, open: bool) -> RawDiv {
++   let text = card_text(b, &row.name, &row.description, None);
+    let mut controls = b.h_row(8.0, false);
+-   if theme.settings
++   let info = row
++      .report
++      .as_ref()
++      .and_then(|_| b.info())
++      .map(|icon| b.clickable(icon, Action::ToggleDetails(row.file.clone())));
++   let shown = info.is_none() || open;
++   if let Some(info) = info {
++      controls = b.push_div(controls, info);
++   }
++   if row.settings
+       && let Some(gear) = b.icon_button(
+          GEAR_SVG,
+          "\u{2699}",
+-         Action::ThemeSettings(theme.file.clone()),
++         Action::ThemeSettings(row.file.clone()),
+       )
+    {
+       controls = b.push_div(controls, gear);
+    }
+-   for (svg, fallback, color, action) in [
+-      (PENCIL_SVG, "Edit", b.theme.muted, Action::EditTheme(theme.file.clone())),
+-      (TRASH_SVG, "Delete", b.theme.danger, Action::DeleteTheme(theme.file.clone())),
+-   ] {
+-      if let Some(icon) = b.tinted_icon_button(svg, fallback, color, action) {
+-         controls = b.push_div(controls, icon);
+-      }
+-   }
+    if supported {
+-      controls = b.push_div(
+-         controls,
+-         b.switch_row(
+-            &format!("sunbird-theme-{}", theme.file),
+-            "",
+-            None,
+-            active == Some(theme.file.as_str()),
+-            Action::ToggleTheme(theme.file),
+-         ),
++      let mut switch = b.switch_row(
++         &format!("plumecord-theme-{}", row.file),
++         "",
++         None,
++         on,
++         Action::ToggleTheme(row.file.clone()),
+       );
++      b.style_div(&mut switch, keep_width);
++      controls = b.push_div(controls, switch);
++   }
++   let mut block = b.push_div(b.v_stack(8.0), b.setting_row(text, controls));
++   let Some(report) = row.report.as_ref().filter(|_| shown) else {
++      return block;
++   };
++   let mut lines = b.v_stack(4.0);
++   for line in report_lines(report) {
++      if let Some(line) = b.text_line(&line, b.theme.muted, ROW_TEXT_PX) {
++         lines = b.push_div(lines, line);
++      }
++   }
++   block = b.push_div(block, shrink(b, lines));
++   let refresh = if busy(&file_key(&row.file)) {
++      "Refreshing\u{2026}"
++   } else {
++      "Refresh"
++   };
++   let mut actions = b.h_row(8.0, false);
++   actions = b.push_button(
++      actions,
++      &format!("plumecord-theme-refresh-{}", row.file),
++      refresh,
++      BtnVariant::Secondary,
++      BtnSize::Small,
++      Action::RefreshTheme(row.file.clone()),
++   );
++   actions = b.push_button(
++      actions,
++      &format!("plumecord-theme-delete-{}", row.file),
++      "Delete",
++      BtnVariant::Secondary,
++      BtnSize::Small,
++      Action::DeleteTheme(row.file.clone()),
++   );
++   b.push_div(block, actions)
++}
++
++const fn add_label(adding: bool) -> &'static str {
++   if adding { "Adding\u{2026}" } else { "Add" }
++}
++
++fn offer_row(b: &Builder, at: usize, offer: &Offer) -> RawDiv {
++   let text = card_text(b, &offer.title, &offer.description, None);
++   let control = b.push_button(
++      b.h_row(0.0, false),
++      &format!("plumecord-theme-add-{at}"),
++      add_label(busy(&key(&offer.from))),
++      BtnVariant::Secondary,
++      BtnSize::Small,
++      Action::AddTheme(offer.from.clone()),
++   );
++   b.setting_row(text, control)
++}
++
++fn link_row(b: &Builder, window: *mut c_void, app: *mut c_void) -> RawDiv {
++   let mut block = b.push_div(b.v_stack(8.0), card_text(b, LINK_TITLE, LINK_HELP, None));
++   let (clear, error) = {
++      let mut link = LINK.lock().unwrap_or_else(PoisonError::into_inner);
++      (std::mem::take(&mut link.clear), link.error.clone())
++   };
++   if let Some(mut field) = crate::modal::theme_link_field(app, window, clear) {
++      let mut input = b.raw_div();
++      b.style_div(&mut input, fill_row);
++      if b.push_any(&mut input, &mut field.element) {
++         let mut add = b.push_button(
++            b.h_row(0.0, false),
++            "plumecord-theme-link-add",
++            add_label(busy(COMPOSER)),
++            BtnVariant::Secondary,
++            BtnSize::Small,
++            Action::AddThemeLink,
++         );
++         b.style_div(&mut add, keep_width);
++         let composer = b.push_div(b.push_div(b.h_row(8.0, false), input), add);
++         block = b.push_div(block, composer);
++      }
++   } else if let Some(line) = b.text_line(NO_INPUT, b.theme.muted, ROW_TEXT_PX) {
++      block = b.push_div(block, line);
++   }
++   if let Some(line) = error.and_then(|error| b.text_line(&error, b.theme.danger, ROW_TEXT_PX)) {
++      block = b.push_div(block, shrink(b, line));
+    }
+-   frame(b, text, controls)
++   block
+ }
+ 
+ #[cfg(test)]
+ mod tests {
++   use std::{
++      cell::RefCell,
++      path::PathBuf,
++   };
++
++   use phoenix_runtime::fetch::{
++      FetchError,
++      Response,
++   };
++   use plumecord_import::Theme;
++   use plumecord_themes::{
++      Report,
++      imports::MAX_FILE,
++      library::{
++         Added,
++         Entry,
++         From,
++         Library,
++         VencordTheme,
++      },
++   };
++
+    use super::{
++      Lists,
++      added_dialog,
+       decimals,
++      delete_dialog,
++      fetch_by,
++      link_policy,
++      mine,
++      mine_header,
++      offers,
++      offers_header,
++      report_lines,
+       slider_fits,
+       snap,
++      theme_request,
+       written,
+       written_decimals,
+    };
++   use crate::{
++      gpui_theme::ThemeFile,
++      modal::ModalSection,
++   };
++
++   #[expect(
++      clippy::unnecessary_wraps,
++      reason = "what a sender answers, so tests can hand it over as is"
++   )]
++   fn answer(status: i32, location: Option<&str>, body: Vec<u8>) -> Result<Response, FetchError> {
++      Ok(Response {
++         status,
++         headers: location
++            .map(|to| ("Location".to_owned(), to.to_owned()))
++            .into_iter()
++            .collect(),
++         body,
++      })
++   }
++
++   #[test]
++   fn fetch_sends_no_headers() {
++      let request = theme_request("https://x.github.io/a.theme.css?v=1");
++      assert_eq!(request.url, "https://x.github.io/a.theme.css?v=1");
++      assert_eq!(request.method, "GET");
++      assert_eq!(request.headers.len(), 0);
++      assert!(request.body.is_none());
++      assert!(!request.follow_redirects);
++
++      let seen = RefCell::new(Vec::new());
++      let body = fetch_by("https://x.github.io/a.css", |request| {
++         seen.borrow_mut().push((
++            request.url.clone(),
++            request.method.clone(),
++            request.headers.len(),
++            request.body.is_some(),
++            request.follow_redirects,
++         ));
++         if request.url.ends_with("/a.css") {
++            answer(302, Some("https://y.github.io/b.css"), Vec::new())
++         } else {
++            answer(200, None, b"ok".to_vec())
++         }
++      });
++      assert_eq!(body.ok().as_deref(), Some(b"ok".as_slice()));
++      assert_eq!(seen.into_inner(), [
++         (
++            "https://x.github.io/a.css".to_owned(),
++            "GET".to_owned(),
++            0,
++            false,
++            false
++         ),
++         (
++            "https://y.github.io/b.css".to_owned(),
++            "GET".to_owned(),
++            0,
++            false,
++            false
++         ),
++      ]);
++   }
++
++   #[test]
++   fn redirect_policy_is_the_link_policy() {
++      for refused in [
++         "http://x.github.io/a.css",
++         "https://localhost/",
++         "https://10.0.0.1/",
++         "https://127.0.0.1/a.css",
++         "https://[::1]/a.css",
++         "https://user@x.dev/a.css",
++         "https://nas.local/a.css",
++      ] {
++         assert!(!link_policy(refused), "{refused}");
++         let calls = RefCell::new(0);
++         let result = fetch_by("https://x.github.io/a.css", |_| {
++            *calls.borrow_mut() += 1;
++            answer(302, Some(refused), b"secret".to_vec())
++         });
++         assert_eq!(
++            result.err().as_deref(),
++            Some("redirected to a link Plumecord does not open"),
++            "{refused}"
++         );
++         assert_eq!(calls.into_inner(), 1, "{refused}");
++
++         let calls = RefCell::new(0);
++         let result = fetch_by(refused, |_| {
++            *calls.borrow_mut() += 1;
++            answer(200, None, Vec::new())
++         });
++         assert_eq!(
++            result.err().as_deref(),
++            Some("a link Plumecord does not open"),
++            "{refused}"
++         );
++         assert_eq!(calls.into_inner(), 0, "{refused}");
++      }
++      assert!(link_policy("https://x.github.io/a.css"));
++      assert!(!link_policy("file:///c:/a.css"));
++
++      let calls = RefCell::new(0);
++      let result = fetch_by("https://x.github.io/a.css", |request| {
++         *calls.borrow_mut() += 1;
++         answer(302, Some(&format!("{}x", request.url)), Vec::new())
++      });
++      assert_eq!(result.err().as_deref(), Some("more than 10 redirects"));
++      assert_eq!(calls.into_inner(), 11);
++   }
++
++   #[test]
++   fn fetch_stops_at_the_file_cap() {
++      let exact = fetch_by("https://x.github.io/a.css", |_| {
++         answer(200, None, vec![b'a'; MAX_FILE])
++      });
++      assert_eq!(exact.ok().map(|body| body.len()), Some(MAX_FILE));
++      let over = fetch_by("https://x.github.io/a.css", |_| {
++         answer(200, None, vec![b'a'; MAX_FILE + 1])
++      });
++      assert_eq!(over.err().as_deref(), Some("larger than 1 MB"));
++      let stopped = fetch_by("https://x.github.io/a.css?token=secret", |request| {
++         Err(FetchError::TooLarge {
++            url: request.url.clone(),
++         })
++      });
++      assert_eq!(stopped.err().as_deref(), Some("larger than 1 MB"));
++   }
+ 
+    #[test]
+    fn fields_write_huge_and_tiny_numbers_short() {
+diff --git a/crates/runtime-desktop/src/gpui_theme/mod.rs b/crates/runtime-desktop/src/gpui_theme/mod.rs
+index 8a7ac7fa..ef5f7bb7 100644
+--- a/crates/runtime-desktop/src/gpui_theme/mod.rs
++++ b/crates/runtime-desktop/src/gpui_theme/mod.rs
+@@ -69,21 +69,6 @@ pub fn list(dir: &Path) -> Vec<ThemeFile> {
+       .collect()
+ }
+ 
+-/// Opens the file at `path` in the system's text editor (`open -t` on macOS,
+-/// the `.css` handler elsewhere), waiting like [`open_dir`].
+-pub fn edit_file(path: &Path) {
+-   let mut opener = if cfg!(windows) {
+-      std::process::Command::new("explorer")
+-   } else if cfg!(target_os = "macos") {
+-      let mut open = std::process::Command::new("open");
+-      open.arg("-t");
+-      open
+-   } else {
+-      std::process::Command::new("xdg-open")
+-   };
+-   let _ = opener.arg(path).status();
+-}
+-
+ /// Opens `dir` in the file manager. It waits for the opener, which exits once
+ /// the file manager starts, so the opener is reaped instead of staying a
+ /// zombie until Discord exits; every caller runs it on its own thread.
+diff --git a/crates/runtime-desktop/src/looks.rs b/crates/runtime-desktop/src/looks.rs
+index 5940e59f..5d07c379 100644
+--- a/crates/runtime-desktop/src/looks.rs
++++ b/crates/runtime-desktop/src/looks.rs
+@@ -114,11 +114,6 @@ pub fn release(owner: &Owner) {
+ /// shader-background imports none of it and reads `themes.json` itself.
+ const THEME_PLUGINS: [&str; 2] = ["desktop-themes", "shader-background"];
+ 
+-/// Whether the Themes tab shows, which it does while a theme plugin is on.
+-pub fn themes_shown() -> bool {
+-   mana_theme::saved_shown()
+-}
+-
+ fn any_theme_plugin<'a>(plugins: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
+    plugins
+       .into_iter()
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index e50b6581..e87cf614 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1048,6 +1048,7 @@ struct FieldEntities {
+    url:    Option<RawEntity>,
+    code:   Option<RawEntity>,
+    search: Option<RawEntity>,
++   theme:  Option<RawEntity>,
+ }
+ 
+ impl FieldEntities {
+@@ -1056,6 +1057,7 @@ impl FieldEntities {
+          FieldSlot::Url => &mut self.url,
+          FieldSlot::Code => &mut self.code,
+          FieldSlot::Search => &mut self.search,
++         FieldSlot::Theme => &mut self.theme,
+       }
+    }
+ }
+@@ -1065,6 +1067,7 @@ static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
+       url:    None,
+       code:   None,
+       search: None,
++      theme:  None,
+    })
+ });
+ 
+@@ -1243,6 +1246,7 @@ enum FieldSlot {
+    Url,
+    Code,
+    Search,
++   Theme,
+ }
+ 
+ /// A text box drawn on a page, and what it holds.
+@@ -1267,6 +1271,31 @@ pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField>
+    Some(PageField { element, text })
+ }
+ 
++pub fn theme_link_field(app: *mut c_void, window: *mut c_void, clear: bool) -> Option<PageField> {
++   const PLACEHOLDER: &str = "https://\u{2026}/name.theme.css";
++   let tf = FIELD_SYM.get()?;
++   // SAFETY: called from the settings section's render on the GPUI main
++   // thread, with its live `app` and `window`.
++   let ent = unsafe { ensure_field_entity(app, window, FieldSlot::Theme, PLACEHOLDER) }?;
++   if clear {
++      // SAFETY: as above, with none of this module's locks held.
++      unsafe { set_field_text(app, window, &ent, "") };
++   }
++   // SAFETY: as above, and the field's entity is not leased while the section
++   // renders.
++   let text = unsafe { read_field_text(app, &ent) }.unwrap_or_default();
++   // SAFETY: `ent` is the live link field's entity.
++   let element = unsafe { field_element(tf, ent, None, PLACEHOLDER) };
++   Some(PageField { element, text })
++}
++
++pub fn theme_link(app: *mut c_void) -> Option<String> {
++   if app.is_null() {
++      return None;
++   }
++   read_field(app, FieldSlot::Theme)
++}
++
+ #[derive(Clone)]
+ enum ModalAction {
+    Close,
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index aa492155..11f15e03 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -966,12 +966,8 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
+          (group.heading)(entry.as_mut_ptr(), &raw const heading);
+          push.push(list, entry.as_mut_ptr());
+       }
+-      // Each click selects its tab by position in `ALL`, so a hidden tab is
+-      // skipped only after the zip.
+       for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
+-         if tab.shown() {
+-            push_page(push, list, rows, tab, icon, click);
+-         }
++         push_page(push, list, rows, tab, icon, click);
+       }
+       // The decoded separator variant has only its tag.
+       let mut separator = Scratch::<MAX_ENTRY>::zeroed();
+diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
+index 2531bd57..67e54a28 100644
+--- a/crates/runtime/src/fetch.rs
++++ b/crates/runtime/src/fetch.rs
+@@ -78,8 +78,16 @@ const REDIRECTS: usize = 10;
+ /// [`send`] for a plugin, following redirects itself so each hop has to pass
+ /// `allowed` as the first URL did.
+ pub fn send_within(
++   request: Request,
++   allowed: impl Fn(&str) -> bool,
++) -> Result<Response, FetchError> {
++   send_within_by(request, allowed, send)
++}
++
++pub fn send_within_by(
+    mut request: Request,
+    allowed: impl Fn(&str) -> bool,
++   send: impl Fn(&Request) -> Result<Response, FetchError>,
+ ) -> Result<Response, FetchError> {
+    request.follow_redirects = false;
+    for _ in 0..=REDIRECTS {

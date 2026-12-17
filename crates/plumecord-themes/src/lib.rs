@@ -3,6 +3,7 @@
 mod color;
 mod convert;
 pub mod imports;
+pub mod library;
 pub mod read;
 mod report;
 mod scope;

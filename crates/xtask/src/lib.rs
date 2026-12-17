@@ -314,6 +314,10 @@ pub enum XtaskError {
     Audit(usize),
     #[error("the patch series touches the module sdk: {0}")]
     SdkPatched(String),
+    #[error(
+        "the patch series touches the themes crate, which builds from the pinned checkout: {0}"
+    )]
+    ThemesPatched(String),
     #[error("{0} commit messages break the convention")]
     Commits(usize),
     #[error(

@@ -7,6 +7,17 @@ pub const MAX_FILES: usize = 16;
 pub const MAX_DEPTH: usize = 3;
 pub const MAX_TOTAL: usize = 4 << 20;
 const MAX_WALKED: usize = 256;
+const MAX_HOST: usize = 253;
+const LOCAL_SUFFIXES: [&str; 8] = [
+    "localhost",
+    "local",
+    "lan",
+    "home",
+    "internal",
+    "intranet",
+    "corp",
+    "arpa",
+];
 
 pub const EMOJI_SETS: [&str; 13] = [
     "Apple",
@@ -39,6 +50,7 @@ pub enum Refused {
     NotHttps,
     Local,
     Relative,
+    Malformed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +76,9 @@ pub struct Flat {
 
 pub fn allowed(url: &str) -> Result<(), Refused> {
     let rest = url.strip_prefix("https://").ok_or(Refused::NotHttps)?;
+    if url.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(Refused::Malformed);
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.contains(['@', '\\']) || authority.starts_with('[') {
         return Err(Refused::Local);
@@ -80,8 +95,9 @@ pub fn allowed(url: &str) -> Result<(), Refused> {
         || last
             .strip_prefix("0x")
             .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let local = matches!(last, "localhost" | "local");
-    let malformed = host.split('.').any(str::is_empty)
+    let local = !host.contains('.') || LOCAL_SUFFIXES.contains(&last);
+    let malformed = host.len() > MAX_HOST
+        || host.split('.').any(str::is_empty)
         || !host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
@@ -127,8 +143,8 @@ pub fn flatten(
             .map(|url| without_fragment(url).to_owned())
             .into_iter()
             .collect(),
-        files: 0,
-        total: 0,
+        files: 1,
+        total: main.len(),
     };
     let css = walk.file(main, base, 0);
     Flat {
@@ -221,7 +237,7 @@ impl Walk<'_> {
     }
 }
 
-fn css_text(bytes: Vec<u8>) -> Result<String, String> {
+pub(crate) fn css_text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() > MAX_FILE {
         return Err("larger than 1 MB".to_owned());
     }
