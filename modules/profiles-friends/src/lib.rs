@@ -254,13 +254,13 @@ fn failure(err: FetchError) -> String {
 }
 
 async fn call<T: FromJson>(
-    account: u64,
+    account: Option<u64>,
     path: &str,
     method: Method,
     body: Option<String>,
 ) -> Result<T, String> {
     let mut headers = vec![("Accept".to_owned(), "application/json".to_owned())];
-    if let Some(token) = token(account) {
+    if let Some(token) = account.and_then(token) {
         headers.push(("Authorization".to_owned(), token));
     }
     let response = fetch(Request {
@@ -276,7 +276,9 @@ async fn call<T: FromJson>(
     let success = value.get("success").and_then(|field| field.boolean());
     let message = value.get("message").and_then(|field| field.text());
     if success == Some(false) && message.as_deref() == Some("Invalid Token") {
-        storage::delete(&token_key(account));
+        if let Some(account) = account {
+            storage::delete(&token_key(account));
+        }
         return Err("Your ReviewDB login expired, log in again".to_owned());
     }
     if success == Some(false) || !(200..300).contains(&response.status) {
@@ -349,7 +351,7 @@ async fn blocked_users() -> HashSet<String> {
 
 type Loaded = (ReviewsPage, Option<HashMap<u64, bool>>);
 
-async fn load(account: u64, target: u64, offset: u32) -> Result<Loaded, String> {
+async fn load(account: Option<u64>, target: u64, offset: u32) -> Result<Loaded, String> {
     let flags = if flag(SHOW_WARNING) { 0 } else { WARNING_FLAG };
     let page: ReviewsPage = call(
         account,
@@ -358,7 +360,7 @@ async fn load(account: u64, target: u64, offset: u32) -> Result<Loaded, String> 
         None,
     )
     .await?;
-    if token(account).is_none() {
+    if account.and_then(token).is_none() {
         return Ok((page, None));
     }
     let votes = call::<VotesReply>(
@@ -387,11 +389,9 @@ async fn reload() {
     }) else {
         return;
     };
-    let Some(account) = front() else {
-        return;
-    };
+    let account = front();
     let generation = GENERATION.get();
-    let blocked = if flag(HIDE_BLOCKED) && !known {
+    let blocked = if flag(HIDE_BLOCKED) && !known && account.is_some() {
         Some(blocked_users().await)
     } else {
         None
@@ -419,10 +419,6 @@ async fn reload() {
 }
 
 async fn open(target: u64, place: Spot) {
-    if front().is_none() {
-        toast(SIGNED_OUT);
-        return;
-    }
     forget_view();
     let shown = column(Space::Md, Align::Stretch).and_then(|root| {
         let loading = text("Loading…", TextStyle::Muted, None)?;
@@ -646,55 +642,40 @@ fn actions(review: &Review, view: &View, me: Option<u64>) -> Result<Node, String
         .votes
         .as_ref()
         .and_then(|votes| votes.get(&review.id).copied());
-    let color = vote.map(|up| if up { POSITIVE_COLOR } else { ERROR_COLOR });
-    let votes = row(
-        Space::Xs,
-        false,
-        &[
-            glyph(
-                "▲",
-                UP_ICON,
-                ButtonStyle::Secondary,
-                (vote == Some(true)).then_some("positive"),
-                register(Press::Vote(review.id, true)),
-            )?,
-            hint(
-                text(&review.score.to_string(), TextStyle::Muted, color)?,
-                &["text-sm"],
-            ),
-            glyph(
-                "▼",
-                DOWN_ICON,
-                ButtonStyle::Secondary,
-                (vote == Some(false)).then_some("danger"),
-                register(Press::Vote(review.id, false)),
-            )?,
-        ],
-    )?;
-    let moderation = row(
-        Space::None,
-        false,
-        &[
-            glyph(
-                "Report",
-                REPORT_ICON,
-                ButtonStyle::Secondary,
-                None,
-                register(Press::Report(review.id)),
-            )?,
-            glyph(
-                "Block",
-                BLOCK_ICON,
-                ButtonStyle::Secondary,
-                None,
-                register(Press::Block(
-                    review.sender.discord_id.clone(),
-                    review.sender.username.clone(),
-                )),
-            )?,
-        ],
-    )?;
-    row(Space::Xs, false, &[votes, moderation]).map(|bar| hint(bar, &["hover"]))
+    let bar = [
+        glyph(
+            "▲",
+            UP_ICON,
+            ButtonStyle::Secondary,
+            (vote == Some(true)).then_some("positive"),
+            register(Press::Vote(review.id, true)),
+        )?,
+        glyph(
+            "▼",
+            DOWN_ICON,
+            ButtonStyle::Secondary,
+            (vote == Some(false)).then_some("danger"),
+            register(Press::Vote(review.id, false)),
+        )?,
+        glyph(
+            "Report",
+            REPORT_ICON,
+            ButtonStyle::Secondary,
+            None,
+            register(Press::Report(review.id)),
+        )?,
+        glyph(
+            "Block",
+            BLOCK_ICON,
+            ButtonStyle::Secondary,
+            None,
+            register(Press::Block(
+                review.sender.discord_id.clone(),
+                review.sender.username.clone(),
+            )),
+        )?,
+    ];
+    row(Space::None, false, &bar).map(|bar| hint(bar, &["hover"]))
 }
 
 fn review_node(
@@ -709,9 +690,26 @@ fn review_node(
         named.push(badge(shown)?);
     }
     let mut title = vec![row(Space::Xs, false, &named)?];
+    let fact = |value: &str, color| {
+        text(value, TextStyle::Label, color).map(|node| hint(node, &["message-time"]))
+    };
+    let mut facts = Vec::new();
     if !flag(HIDE_TIMESTAMPS) && review.timestamp != 0 {
-        let written = text(&date(review.timestamp), TextStyle::Label, None)?;
-        title.push(hint(written, &["message-time"]));
+        facts.push(fact(&date(review.timestamp), None)?);
+    }
+    if review.id != 0 {
+        if !facts.is_empty() {
+            facts.push(fact("·", None)?);
+        }
+        let color = view
+            .votes
+            .as_ref()
+            .and_then(|votes| votes.get(&review.id))
+            .map(|&up| if up { POSITIVE_COLOR } else { ERROR_COLOR });
+        facts.push(fact(&review.score.to_string(), color)?);
+    }
+    if !facts.is_empty() {
+        title.push(row(Space::Xs, false, &facts)?);
     }
     let said = column(Space::None, Align::Start)?;
     said.insert(&row(Space::Sm, true, &title)?, None);
@@ -964,7 +962,7 @@ async fn submit() {
     .to_json();
     act(account, true, async move {
         let reply: Reply = call(
-            account,
+            Some(account),
             &format!("/users/{target}/reviews"),
             Method::Put,
             Some(body),
@@ -1002,7 +1000,7 @@ async fn vote(id: u64, up: bool) {
         let path = format!("/reviews/{id}/vote");
         if current == Some(up) {
             call::<Reply>(
-                account,
+                Some(account),
                 &path,
                 Method::Delete,
                 Some(TokenBody { token }.to_json()),
@@ -1014,7 +1012,7 @@ async fn vote(id: u64, up: bool) {
                 is_upvote: up,
             }
             .to_json();
-            call::<Reply>(account, &path, Method::Post, Some(body)).await?;
+            call::<Reply>(Some(account), &path, Method::Post, Some(body)).await?;
         }
         Ok(None)
     })
@@ -1051,7 +1049,7 @@ async fn report(id: u64) {
             reviewid: id,
         }
         .to_json();
-        let reply: Reply = call(account, "/reports", Method::Post, Some(body)).await?;
+        let reply: Reply = call(Some(account), "/reports", Method::Post, Some(body)).await?;
         Ok(Some(
             reply
                 .message
@@ -1073,7 +1071,7 @@ async fn set_block(
         discord_id,
     }
     .to_json();
-    let reply: Reply = call(account, "/blocks", Method::Patch, Some(body)).await?;
+    let reply: Reply = call(Some(account), "/blocks", Method::Patch, Some(body)).await?;
     Ok(Some(reply.message.unwrap_or_else(|| {
         if block { "Blocked" } else { "Unblocked" }.to_owned()
     })))
@@ -1108,7 +1106,13 @@ async fn delete_review(id: u64) {
             reviewid: id,
         }
         .to_json();
-        let reply: Reply = call(account, "/users/0/reviews", Method::Delete, Some(body)).await?;
+        let reply: Reply = call(
+            Some(account),
+            "/users/0/reviews",
+            Method::Delete,
+            Some(body),
+        )
+        .await?;
         Ok(Some(
             reply.message.unwrap_or_else(|| "Review deleted".to_owned()),
         ))
@@ -1120,7 +1124,7 @@ async fn show_blocks() {
     let Some((account, token)) = signed_in_account() else {
         return;
     };
-    let users = match call::<BlocksReply>(account, "/blocks", Method::Get, None).await {
+    let users = match call::<BlocksReply>(Some(account), "/blocks", Method::Get, None).await {
         Ok(reply) => reply.users,
         Err(err) => {
             toast(&err);

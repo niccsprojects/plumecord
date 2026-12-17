@@ -67,7 +67,7 @@ scenario!(profile_page_lists_reviews, |app| {
     assert_eq!(page.title(), "Reviews");
     assert_eq!(
         page.texts(),
-        ["1 review", "alice", "1 Jan 2026", "Kind and helpful"]
+        ["1 review", "alice", "1 Jan 2026", "·", "1", "Kind and helpful"]
     );
     assert_eq!(
         page.images(),
@@ -323,7 +323,7 @@ scenario!(a_review_is_shaped_like_a_message, |app| {
     assert_eq!(page.hinted(Hints::ROUND), 1);
     assert_eq!(page.hinted(Hints::MESSAGE), 1);
     assert_eq!(page.hinted(Hints::MESSAGE_NAME), 1);
-    assert_eq!(page.hinted(Hints::MESSAGE_TIME), 1);
+    assert_eq!(page.hinted(Hints::MESSAGE_TIME), 3);
     assert_eq!(page.hinted(Hints::MESSAGE_BODY), 1);
     assert_eq!(page.hinted(Hints::TEXT_SM), 1);
     assert_eq!(page.hinted(Hints::LIST), 1);

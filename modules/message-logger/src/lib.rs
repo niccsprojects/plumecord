@@ -146,6 +146,8 @@ const MUTED_RED: u32 = 0xB3F2_3F43;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
 const RESTORE_DELAY_MS: u32 = 300;
+const LOAD_SLICE: usize = 32;
+const LOAD_WAIT_MS: u32 = 20;
 const SAVED: &str = "history:";
 const HELD: &str = "held";
 const IGNORED: &str = "ignored:";
@@ -495,6 +497,7 @@ struct State {
     skipped: HashSet<u64>,
     account: Option<u64>,
     loaded: Option<u64>,
+    loading: bool,
     held: HashMap<u64, HeldRow>,
 }
 
@@ -637,7 +640,7 @@ fn ignore_shown(tag: Hook, target: MenuTarget, id: u64) -> bool {
     }
 }
 
-fn toggle_ignored(target: MenuTarget, id: u64) {
+async fn toggle_ignored(target: MenuTarget, id: u64) {
     let key = list_key(target);
     let list = toggled(&menu_ignored(key), id);
     if let Err(err) = storage::set(&format!("{IGNORED}{key}"), &list.to_json()) {
@@ -646,7 +649,7 @@ fn toggle_ignored(target: MenuTarget, id: u64) {
         return;
     }
     redraw(None);
-    save();
+    save().await;
 }
 
 fn hooks() -> Result<Logger, String> {
@@ -993,7 +996,7 @@ async fn save_later() {
     loop {
         sleep(u32::try_from(SAVE_EVERY_MS).unwrap_or(u32::MAX)).await;
         if save_due(now(), LAST_SAVE.get(), DIRTY.get()) {
-            save();
+            save().await;
         }
         if !DIRTY.get() {
             break;
@@ -1033,7 +1036,7 @@ fn kept_rows(account: u64, options: &Options) -> (usize, String) {
     (kept.len(), format!("[{json}]"))
 }
 
-fn save() {
+async fn save() {
     reconcile();
     save_held();
     let Some(account) = current_user() else {
@@ -1041,7 +1044,7 @@ fn save() {
     };
     DIRTY.set(false);
     LAST_SAVE.set(now());
-    bind(Some(account));
+    bound(account).await;
     let options = Options::load();
     if !options.keep_across_restarts {
         return;
@@ -1057,12 +1060,12 @@ fn save() {
     }
 }
 
-fn export_log() {
+async fn export_log() {
     let Some(account) = current_user() else {
         toast("Couldn't tell which account is signed in");
         return;
     };
-    bind(Some(account));
+    bound(account).await;
     let (count, rows) = kept_rows(account, &Options::load());
     copy(&export(account, now(), &rows));
     let ending = if count == 1 { "" } else { "s" };
@@ -1177,60 +1180,106 @@ fn merge(existing: &mut Entry, saved: Entry) {
 }
 
 fn bind(id: Option<u64>) {
-    let Some(id) = STATE.with_borrow_mut(|state| {
+    let start = STATE.with_borrow_mut(|state| {
         state.account = id.or(state.account);
-        let owed = owed(state.loaded, state.account)?;
-        state.loaded = Some(owed);
-        Some(owed)
-    }) else {
-        return;
-    };
-    load_saved(id);
-    if reconcile() {
-        changed();
+        !state.loading && owed(state.loaded, state.account).is_some()
+    });
+    if start {
+        defer(Hook::Bind.into(), 0);
     }
 }
 
-fn load_saved(id: u64) {
-    let options = Options::load();
-    if !options.keep_across_restarts {
+async fn bound(account: u64) {
+    STATE.with_borrow_mut(|state| state.account = Some(account));
+    load_history().await;
+    while STATE.with_borrow(|state| state.loading) {
+        sleep(LOAD_WAIT_MS).await;
+    }
+}
+
+async fn load_history() {
+    if STATE.with_borrow_mut(|state| std::mem::replace(&mut state.loading, true)) {
         return;
     }
-    let Some(rows) = storage::get(&format!("{SAVED}{id}"))
-        .as_deref()
-        .and_then(Vec::<SavedRow>::parse)
-    else {
-        return;
+    let mut loaded = false;
+    while let Some(id) = STATE.with_borrow_mut(|state| {
+        let owed = owed(state.loaded, state.account)?;
+        state.loaded = Some(owed);
+        Some(owed)
+    }) {
+        loaded |= load_saved(id).await;
+    }
+    STATE.with_borrow_mut(|state| state.loading = false);
+    if reconcile() {
+        changed();
+    }
+    if loaded {
+        redraw(None);
+        window::refresh().await;
+    }
+}
+
+async fn load_saved(id: u64) -> bool {
+    let options = Options::load();
+    if !options.keep_across_restarts {
+        return false;
+    }
+    let Some(text) = storage::get(&format!("{SAVED}{id}")) else {
+        return false;
     };
-    let sizes = rows
-        .iter()
-        .map(|row| {
-            (
+    sleep(0).await;
+    let Some(saved) = Json::parse(&text) else {
+        return false;
+    };
+    drop(text);
+    sleep(0).await;
+    let mut items = saved.items().into_iter();
+    drop(saved);
+    let mut rows = Vec::new();
+    let mut sizes = Vec::new();
+    loop {
+        sleep(0).await;
+        let slice = items.by_ref().take(LOAD_SLICE).collect::<Vec<_>>();
+        if slice.is_empty() {
+            break;
+        }
+        for row in slice.into_iter().filter_map(SavedRow::from_json) {
+            sizes.push((
                 last_at(row.deleted_at, &row.changes),
                 row.to_json().len() + 1,
-            )
-        })
-        .collect::<Vec<_>>();
+            ));
+            rows.push(row);
+        }
+    }
     let kept = keep(&sizes, &SAVED_CAPS, cutoff(&options))
         .into_iter()
         .collect::<HashSet<_>>();
-    STATE.with_borrow_mut(|state| {
-        for (index, row) in rows.into_iter().enumerate() {
-            if !kept.contains(&index) {
-                continue;
-            }
-            let row_id = row.id;
-            let Some(entry) = restored_row(row, id, &options) else {
-                continue;
-            };
-            match state.seen.get_mut(&row_id) {
-                Some(existing) => merge(existing, entry),
-                None => {
-                    state.seen.insert(row_id, entry);
+    let mut rows = rows
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| kept.contains(index))
+        .map(|(_, row)| row);
+    loop {
+        sleep(0).await;
+        let slice = rows.by_ref().take(LOAD_SLICE).collect::<Vec<_>>();
+        if slice.is_empty() {
+            return true;
+        }
+        let entries = slice
+            .into_iter()
+            .filter_map(|row| Some((row.id, restored_row(row, id, &options)?)))
+            .collect::<Vec<_>>();
+        STATE.with_borrow_mut(|state| {
+            for (row_id, entry) in entries {
+                match state.seen.get_mut(&row_id) {
+                    Some(existing) => merge(existing, entry),
+                    None => {
+                        state.seen.insert(row_id, entry);
+                    }
                 }
             }
-        }
-    });
+        });
+    }
 }
 
 fn read_account() {
@@ -1241,11 +1290,9 @@ fn ensure_account() {
     if STATE.with_borrow(|state| state.account.is_some()) {
         return;
     }
-    let Some(user) = current_user() else {
-        return;
-    };
-    STATE.with_borrow_mut(|state| state.account = Some(user));
-    defer(Hook::Bind.into(), user);
+    if let Some(user) = current_user() {
+        bind(Some(user));
+    }
 }
 
 fn clock(at: u64) -> String {
@@ -1667,12 +1714,12 @@ fn remove(id: u64) {
     }
 }
 
-fn clear_saved() {
+async fn clear_saved() {
     let Some(account) = current_user() else {
         toast("Couldn't tell which account is signed in");
         return;
     };
-    bind(Some(account));
+    bound(account).await;
     let ids = STATE.with_borrow(|state| {
         state
             .seen
@@ -1710,7 +1757,7 @@ async fn confirm_clear() {
     )
     .await;
     if picked == Some(0) {
-        clear_saved();
+        clear_saved().await;
     }
 }
 
@@ -2434,7 +2481,7 @@ module! {
             ) {
                 redraw(None);
             }
-            save();
+            save().await;
             if key == IGNORE_MUTED {
                 load_muted().await;
             }
@@ -2442,7 +2489,7 @@ module! {
 
         async fn setting_pressed(key: String) {
             match key.as_str() {
-                EXPORT_LOG => export_log(),
+                EXPORT_LOG => export_log().await,
                 CLEAR_SAVED => confirm_clear().await,
                 _ => {}
             }
@@ -2535,7 +2582,7 @@ module! {
                 Hook::Attribute => attribute_entry(id).await,
                 Hook::Save => save_later().await,
                 Hook::Ghost => window::ghost_banner(id).await,
-                Hook::Bind => bind(None),
+                Hook::Bind => load_history().await,
                 _ => {}
             }
         }
@@ -2569,7 +2616,7 @@ module! {
 
         async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
             if ignore_shown(tag, target, id) {
-                toggle_ignored(target, id);
+                toggle_ignored(target, id).await;
             }
         }
     }

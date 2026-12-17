@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:14:53 +0100
+Subject: [PATCH] fix(runtime): let a waiting blocking hook go before the
+ executor's next step
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime/src/wasm/session.rs | 110 +++++++++++++++++++++--------
+ 1 file changed, 82 insertions(+), 28 deletions(-)
+
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 0b14717c..a0502f43 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -145,8 +145,7 @@ pub struct Session {
+    live:              Mutex<Option<Live>>,
+    /// Whether the executor or a blocking caller holds `live`. Blocking
+    /// callers wait out the holder for [`LOCK_WAIT`] at most.
+-   held:              Mutex<bool>,
+-   released:          Condvar,
++   gate:              Gate,
+    jobs:              Mutex<Pending>,
+    in_flight:         AtomicUsize,
+    scheduled:         AtomicBool,
+@@ -159,8 +158,7 @@ impl Session {
+          shared,
+          plugin,
+          live: Mutex::new(None),
+-         held: Mutex::new(false),
+-         released: Condvar::new(),
++         gate: Gate::default(),
+          jobs: Mutex::new(Pending::default()),
+          in_flight: AtomicUsize::new(0),
+          scheduled: AtomicBool::new(false),
+@@ -283,28 +281,14 @@ impl Session {
+ 
+    /// Holds the store once its holder lets go, waiting `wait` at most.
+    fn hold(&self, wait: Option<Duration>) -> Option<Held<'_>> {
+-      let held = lock(&self.held);
+-      let mut held = match wait {
+-         Some(wait) => {
+-            let (held, _) = self
+-               .released
+-               .wait_timeout_while(held, wait, |held| *held)
+-               .unwrap_or_else(PoisonError::into_inner);
+-            if *held {
+-               log::warn!("[{}] busy past {wait:?}, hook skipped", self.shared.name);
+-               return None;
+-            }
+-            held
+-         },
+-         None => {
+-            self
+-               .released
+-               .wait_while(held, |held| *held)
+-               .unwrap_or_else(PoisonError::into_inner)
+-         },
+-      };
+-      *held = true;
+-      drop(held);
++      if !self.gate.enter(wait) {
++         log::warn!(
++            "[{}] busy past {:?}, hook skipped",
++            self.shared.name,
++            wait.unwrap_or_default()
++         );
++         return None;
++      }
+       Some(Held {
+          session: self,
+          live:    ManuallyDrop::new(lock(&self.live)),
+@@ -507,8 +491,51 @@ impl Drop for Held<'_> {
+    fn drop(&mut self) {
+       // SAFETY: `live` is dropped once, here, and never used after.
+       unsafe { ManuallyDrop::drop(&mut self.live) };
+-      *lock(&self.session.held) = false;
+-      self.session.released.notify_one();
++      self.session.gate.leave();
++   }
++}
++
++#[derive(Default)]
++struct Gate {
++   holders:  Mutex<Holders>,
++   released: Condvar,
++}
++
++#[derive(Default)]
++struct Holders {
++   held:    bool,
++   waiting: usize,
++}
++
++impl Gate {
++   fn enter(&self, wait: Option<Duration>) -> bool {
++      let mut holders = lock(&self.holders);
++      if let Some(wait) = wait {
++         holders.waiting += 1;
++         let (mut waited, _) = self
++            .released
++            .wait_timeout_while(holders, wait, |holders| holders.held)
++            .unwrap_or_else(PoisonError::into_inner);
++         waited.waiting -= 1;
++         if waited.held {
++            drop(waited);
++            self.released.notify_all();
++            return false;
++         }
++         holders = waited;
++      } else {
++         holders = self
++            .released
++            .wait_while(holders, |holders| holders.held || holders.waiting > 0)
++            .unwrap_or_else(PoisonError::into_inner);
++      }
++      holders.held = true;
++      true
++   }
++
++   fn leave(&self) {
++      lock(&self.holders).held = false;
++      self.released.notify_all();
+    }
+ }
+ 
+@@ -959,6 +986,33 @@ mod tests {
+       assert!(pending.next().is_none());
+    }
+ 
++   #[test]
++   fn a_waiting_hook_goes_before_the_executor_s_next_step() {
++      let gate = Arc::new(Gate::default());
++      assert!(gate.enter(None));
++      let hook = {
++         let gate = Arc::clone(&gate);
++         thread::spawn(move || {
++            let entered = gate.enter(Some(LOCK_WAIT));
++            if entered {
++               gate.leave();
++            }
++            entered
++         })
++      };
++      let until = Instant::now() + 5 * LOCK_WAIT;
++      while Instant::now() < until {
++         thread::sleep(Duration::from_millis(2));
++         gate.leave();
++         assert!(gate.enter(None));
++      }
++      gate.leave();
++      assert!(
++         hook.join().unwrap(),
++         "the hook waited out every executor step"
++      );
++   }
++
+    #[test]
+    fn deferred_calls_stop_at_their_own_bound() {
+       let mut pending = Pending::default();
