@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 
 pub mod compat;
+pub mod helper;
 pub mod hold;
+pub mod startup;
 
 use semver::Version;
 

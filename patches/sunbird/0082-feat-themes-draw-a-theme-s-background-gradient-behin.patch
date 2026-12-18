@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:47:22 +0100
+Subject: [PATCH] feat(themes): draw a theme's background gradient behind
+ discord
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/elements/layout.rs | 35 +++++++++++++
+ crates/runtime-desktop/src/elements/mod.rs    | 49 +++++++++++++++++++
+ crates/runtime-desktop/src/gpui.rs            | 20 ++++++++
+ crates/runtime-desktop/src/mana_theme.rs      | 22 +++++++++
+ 4 files changed, 126 insertions(+)
+
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index 6e2b5049..d884b545 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -456,6 +456,7 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
+    // SAFETY: the `Div`'s base style, as `interactivity` has it.
+    let base = LazyCell::new(|| unsafe { Boxed::open(base, found) });
+    let mut hover = None;
++   let own = has_id.then(|| stack.len().checked_sub(1).and_then(|last| stack.name(last))).flatten();
+    let styled = container(stack, depth, has_id, |rule| {
+       let boxed = match rule.block {
+          Block::Set => base.as_ref(),
+@@ -472,6 +473,11 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
+          write(&boxed.style, boxed.under, rule.props.iter());
+       }
+    });
++   if let Some(gradient) = own.and_then(super::gradient)
++      && let Some(boxed) = base.as_ref()
++   {
++      boxed.style.linear_background(gradient);
++   }
+    let Some((sheet, since)) = styled else {
+       return;
+    };
+@@ -1130,6 +1136,35 @@ mod tests {
+    /// With nothing in effect, a hook calls its original once with every
+    /// register the caller filled, answers what it answered, and keeps no
+    /// frame, even inside one.
++   #[test]
++   fn gradient_is_written_with_the_verified_layout() {
++      let at = offsets();
++      let mut bytes = vec![0xAAu8; at.bytes];
++      // SAFETY: a scratch refinement of `at.bytes` bytes.
++      let style = unsafe { Style::at(bytes.as_mut_ptr(), at) };
++      let (red, blue) = (Color::rgb(255, 0, 0), Color::rgba(0, 0, 255, 128));
++      style.linear_background(gpui::linear_gradient(
++         color_to_hsla(red, None),
++         color_to_hsla(blue, None),
++         90.0,
++      ));
++      let field = &bytes[at.background..at.background + 0x48];
++      let word = |offset: usize| u32::from_ne_bytes(field[offset..offset + 4].try_into().unwrap());
++      let float = |offset: usize| f32::from_bits(word(offset));
++      assert_eq!([word(0), word(4)], [1, 0]);
++      assert!((0x08..0x18).step_by(4).all(|offset| word(offset) == 0));
++      assert!((float(0x18) - 90.0).abs() < f32::EPSILON);
++      let stop = |offset: usize| std::array::from_fn::<f32, 4, _>(|at| float(offset + at * 4));
++      assert_eq!(stop(0x1C), color_to_hsla(red, None));
++      assert_eq!(float(0x2C), 0.0);
++      assert_eq!(stop(0x30), color_to_hsla(blue, None));
++      assert!((float(0x40) - 1.0).abs() < f32::EPSILON);
++      assert_eq!(word(0x44), 0);
++      assert!(bytes[..at.background].iter().all(|&byte| byte == 0xAA));
++      assert!(bytes[at.background + 0x48..].iter().all(|&byte| byte == 0xAA));
++      assert_eq!(style.solid(), None);
++   }
++
+    #[test]
+    fn a_hook_with_no_rules_passes_every_register_on() {
+       thread_local! {
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index d2d0cfbe..f803febc 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -430,6 +430,36 @@ fn paints_px(sheet: &Sheet) -> bool {
+    })
+ }
+ 
++static GRADIENT: Mutex<Option<[u8; phoenix_sigs::layout::BACKGROUND]>> = Mutex::new(None);
++static GRADIENT_ON: AtomicBool = AtomicBool::new(false);
++
++pub fn follow_gradient(root: Option<&BTreeMap<String, String>>) {
++   let gradient = root
++      .and_then(plumecord_themes::compile::background_gradient)
++      .map(|(from, to, angle)| {
++         crate::gpui::linear_gradient(
++            color_to_hsla(from, None),
++            color_to_hsla(to, None),
++            f32::from(angle),
++         )
++      });
++   GRADIENT_ON.store(gradient.is_some(), Ordering::Release);
++   *GRADIENT.lock().unwrap_or_else(PoisonError::into_inner) = gradient;
++}
++
++fn gradient(own: &[u8]) -> Option<[u8; phoenix_sigs::layout::BACKGROUND]> {
++   if !GRADIENT_ON.load(Ordering::Acquire)
++      || own != plumecord_themes::compile::GRADIENT_HOST.as_bytes()
++   {
++      return None;
++   }
++   *GRADIENT.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn running() -> bool {
++   FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
++}
++
+ /// Switches element rules off for the rest of the run, at once on the UI
+ /// thread and everywhere at the next flush.
+ fn off(why: String) {
+@@ -903,6 +933,25 @@ mod tests {
+       },
+    };
+ 
++   #[test]
++   fn background_gradient_follows_the_root() {
++      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++      let root = std::collections::BTreeMap::from([(
++         "--plumecord-background-gradient".to_owned(),
++         "#000000 #ffffff80 90".to_owned(),
++      )]);
++      super::follow_gradient(Some(&root));
++      let painted = super::gradient(b"app-body").expect("a gradient on app-body");
++      assert_eq!(painted, crate::gpui::linear_gradient(
++         mana_theme::color_to_hsla(Color::rgb(0, 0, 0), None),
++         mana_theme::color_to_hsla(Color::rgba(255, 255, 255, 128), None),
++         90.0,
++      ));
++      assert_eq!(super::gradient(b"chat-pane"), None);
++      super::follow_gradient(None);
++      assert_eq!(super::gradient(b"app-body"), None);
++   }
++
+    #[test]
+    fn a_recording_counts_each_path_most_often_first_up_to_its_limit_and_lights_one() {
+       let clear = || super::SEEN.lock().unwrap_or_else(PoisonError::into_inner).clear();
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index cc821a33..24b59cca 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -948,6 +948,19 @@ pub fn alloc_or_oom_addr() -> Option<usize> {
+    SYMBOLS.get().map(|sym| sym.alloc_or_oom as usize)
+ }
+ 
++pub fn linear_gradient(from: [f32; 4], to: [f32; 4], angle: f32) -> [u8; layout::BACKGROUND] {
++   let mut out = [0; layout::BACKGROUND];
++   out[..4].copy_from_slice(&1u32.to_ne_bytes());
++   let floats = [(0x18, angle), (0x2C, 0.0), (0x40, 1.0)]
++      .into_iter()
++      .chain(from.into_iter().enumerate().map(|(at, value)| (0x1C + at * 4, value)))
++      .chain(to.into_iter().enumerate().map(|(at, value)| (0x30 + at * 4, value)));
++   for (at, value) in floats {
++      out[at..at + 4].copy_from_slice(&value.to_ne_bytes());
++   }
++   out
++}
++
+ /// A `Div`'s `StyleRefinement`, written through the decoded field offsets.
+ pub struct Style {
+    ptr:    *mut u8,
+@@ -1036,6 +1049,13 @@ impl Style {
+          .map(|words| std::array::from_fn(|at| f32::from_bits(words[2 + at])))
+    }
+ 
++   pub fn linear_background(&self, gradient: [u8; layout::BACKGROUND]) {
++      let field = self.at.background;
++      if field + layout::BACKGROUND <= self.at.bytes {
++         self.put(field, gradient);
++      }
++   }
++
+    /// `Some(Background::Solid(hsla))`: tag `0`, the color at `+8`, and zeroed
+    /// gradient stops up to `+0x48`.
+    pub fn solid_background(&self, hsla: [f32; 4]) {
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index e12f4189..65742fad 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -201,6 +201,7 @@ struct CachedSpec {
+    /// resolves them again.
+    params:   bool,
+    elements: Arc<Elements>,
++   painted:  BTreeMap<String, String>,
+ }
+ 
+ impl CachedSpec {
+@@ -215,6 +216,12 @@ impl CachedSpec {
+             shader: spec.has_shader,
+             params: spec.reads_params(),
+             elements: Arc::new(elements),
++            painted: spec
++               .root
++               .iter()
++               .filter(|(name, _)| name.starts_with("--plumecord-"))
++               .map(|(name, value)| (name.clone(), value.clone()))
++               .collect(),
+          }
+       })
+    }
+@@ -1140,8 +1147,23 @@ fn publish_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
+       None => "quick CSS",
+    };
+    crate::elements::apply(cached.map(|c| &c.elements), source, state.home.as_deref());
++   crate::elements::follow_gradient(cached.map(|c| &c.painted));
+ }
+ 
++#[must_use]
++pub fn caps() -> plumecord_themes::compile::Caps {
++   let tokens = is_supported();
++   let rules = crate::elements::running();
++   plumecord_themes::compile::Caps {
++      tokens,
++      element_rules: rules,
++      fonts: tokens,
++      gradients: rules,
++      wallpaper: false,
++   }
++}
++
++
+ /// Lock-free active `--radius-scale` multiplier, or `None` when unset.
+ #[must_use]
+ pub fn radius_scale() -> Option<f32> {

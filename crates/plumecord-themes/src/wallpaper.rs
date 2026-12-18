@@ -1,0 +1,613 @@
+use std::cell::Cell;
+use std::fs::{self, OpenOptions};
+use std::io::{Cursor, ErrorKind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use png::{BitDepth, ColorType, Compression, Limits, Transformations};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
+
+use crate::store::{
+    Dirs, MAX_IMAGE, folder, image_path, is_sha, plain_file, read_plain, write_atomic,
+};
+
+pub const MAX_SIDE: u32 = 8192;
+pub const MAX_PIXELS: u64 = 24_000_000;
+pub const DRAW_SIDE: u32 = 2560;
+pub const BUCKET: u32 = 256;
+pub const MAX_CACHE: u64 = 256 << 20;
+pub const BLURS: [u8; 6] = [0, 5, 10, 20, 30, 40];
+const MAX_DIM: u8 = 90;
+const MAX_ENTRY: usize = (DRAW_SIDE as usize).pow(2) * 3 + (1 << 20);
+const MAX_SCANS: usize = 32;
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG: &[u8] = b"\xff\xd8\xff";
+const IEND: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
+const SEAL: &[u8; 4] = b"plCK";
+const SEAL_FORMAT: u8 = 1;
+const SEAL_DATA: usize = 33;
+const SEAL_LEN: usize = 12 + SEAL_DATA;
+const STALE_TEMP: Duration = Duration::from_secs(3600);
+
+thread_local! {
+    static DECODES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Png,
+    Jpeg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum ImageError {
+    #[error("The wallpaper is not a PNG or JPEG image")]
+    Type,
+    #[error("The wallpaper is larger than 12 MB or 24 megapixels")]
+    TooLarge,
+    #[error("The wallpaper is wider or taller than 8192 pixels")]
+    TooWide,
+    #[error("The wallpaper image is damaged")]
+    Damaged,
+    #[error("The wallpaper file is missing or can't be read")]
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct Rgb {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+#[must_use]
+pub fn decodes() -> u64 {
+    DECODES.with(Cell::get)
+}
+
+#[must_use]
+pub fn sniff(bytes: &[u8]) -> Option<Kind> {
+    if bytes.starts_with(PNG) {
+        Some(Kind::Png)
+    } else if bytes.starts_with(JPEG) {
+        Some(Kind::Jpeg)
+    } else {
+        None
+    }
+}
+
+pub fn dimensions(bytes: &[u8]) -> Result<(u32, u32), ImageError> {
+    let (width, height) = match sniff(bytes).ok_or(ImageError::Type)? {
+        Kind::Png => png_header(bytes),
+        Kind::Jpeg => jpeg_header(bytes),
+    }
+    .ok_or(ImageError::Damaged)?;
+    if width == 0 || height == 0 {
+        return Err(ImageError::Damaged);
+    }
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(ImageError::TooWide);
+    }
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(ImageError::TooLarge);
+    }
+    Ok((width, height))
+}
+
+#[must_use]
+pub fn bucket(area: (u32, u32)) -> (u32, u32) {
+    let (mut width, mut height) = (u64::from(area.0), u64::from(area.1));
+    let draw = u64::from(DRAW_SIDE);
+    let long = width.max(height);
+    if long > draw {
+        width = (width * draw).div_ceil(long);
+        height = (height * draw).div_ceil(long);
+    }
+    let round = |side: u64| {
+        let step = u64::from(BUCKET);
+        let rounded = side.div_ceil(step).max(1) * step;
+        u32::try_from(rounded.min(draw)).unwrap_or(DRAW_SIDE)
+    };
+    (round(width), round(height))
+}
+
+pub fn prepare(bytes: &[u8], size: (u32, u32), dim: f32, blur: u8) -> Result<Prepared, ImageError> {
+    let rgb = prepare_rgb(bytes, size, percent(dim), blur)?;
+    let pixels = rgb
+        .pixels
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[red, green, blue]| [red, green, blue, 255])
+        .collect();
+    Ok(Prepared {
+        width: rgb.width,
+        height: rgb.height,
+        pixels,
+    })
+}
+
+pub fn cached(
+    sha: &str,
+    size: (u32, u32),
+    dim: f32,
+    blur: u8,
+    dirs: &Dirs,
+) -> Result<Entry, ImageError> {
+    let original = image_path(sha, dirs).ok_or(ImageError::Missing)?;
+    let size = bucket(size);
+    let dim = step_dim(dim);
+    let blur = step_blur(blur);
+    let dir = folder(&dirs.store())
+        .and_then(|_| folder(&dirs.cache()))
+        .map_err(|_| ImageError::Missing)?;
+    let path = dir.join(format!(
+        "{sha}-{}x{}-d{dim:02}-b{blur:02}.png",
+        size.0, size.1
+    ));
+    if let Ok((width, height)) = load(&path).and_then(|bytes| dimensions(&bytes)) {
+        touch(&path);
+        return Ok(Entry {
+            path,
+            width,
+            height,
+        });
+    }
+    let bytes = read_plain(&original, MAX_IMAGE).map_err(|error| match error.kind() {
+        ErrorKind::FileTooLarge => ImageError::TooLarge,
+        _ => ImageError::Missing,
+    })?;
+    let rgb = prepare_rgb(&bytes, size, dim, blur)?;
+    drop(bytes);
+    let entry = seal(&rgb)?;
+    write_atomic(&path, &entry).map_err(|_| ImageError::Missing)?;
+    trim_dir(&dir, MAX_CACHE, Some(&path));
+    Ok(Entry {
+        path,
+        width: rgb.width,
+        height: rgb.height,
+    })
+}
+
+pub fn load(path: &Path) -> Result<Vec<u8>, ImageError> {
+    let bytes = read_plain(path, MAX_ENTRY).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => ImageError::Missing,
+        _ => ImageError::Damaged,
+    })?;
+    if sealed(&bytes) {
+        Ok(bytes)
+    } else {
+        Err(ImageError::Damaged)
+    }
+}
+
+pub fn trim(dirs: &Dirs, cap: u64) {
+    trim_dir(&dirs.cache(), cap, None);
+}
+
+#[must_use]
+pub fn step_blur(blur: u8) -> u8 {
+    BLURS
+        .iter()
+        .copied()
+        .min_by_key(|step| (step.abs_diff(blur), *step))
+        .unwrap_or(0)
+}
+
+#[must_use]
+pub fn step_dim(dim: f32) -> u8 {
+    let percent = percent(dim);
+    ((percent + 2) / 5 * 5).min(MAX_DIM)
+}
+
+fn percent(dim: f32) -> u8 {
+    let scaled = (dim * 100.0).round();
+    (0..=MAX_DIM)
+        .rev()
+        .find(|step| scaled >= f32::from(*step))
+        .unwrap_or(0)
+}
+
+fn prepare_rgb(bytes: &[u8], size: (u32, u32), dim: u8, blur: u8) -> Result<Rgb, ImageError> {
+    if bytes.len() > MAX_IMAGE {
+        return Err(ImageError::TooLarge);
+    }
+    let kind = sniff(bytes).ok_or(ImageError::Type)?;
+    let (width, height) = dimensions(bytes)?;
+    let target = bucket(size);
+    let (out_w, out_h) = scaled((width, height), target);
+    DECODES.with(|count| count.set(count.get() + 1));
+    let (pixels, channels) = catch_unwind(AssertUnwindSafe(|| match kind {
+        Kind::Png => decode_png(bytes, width, height),
+        Kind::Jpeg => decode_jpeg(bytes, width, height),
+    }))
+    .map_err(|_| ImageError::Damaged)??;
+    let mut rgb = downscale(&pixels, channels, (width, height), (out_w, out_h));
+    drop(pixels);
+    let radius = blur_radius(blur, target, (out_w, out_h));
+    if radius > 0 {
+        for _ in 0..3 {
+            box_blur(&mut rgb, out_w as usize, out_h as usize, radius);
+        }
+    }
+    if dim > 0 {
+        let keep = u32::from(100 - dim.min(100));
+        for value in &mut rgb {
+            *value = u8::try_from((u32::from(*value) * keep + 50) / 100).unwrap_or(u8::MAX);
+        }
+    }
+    Ok(Rgb {
+        width: out_w,
+        height: out_h,
+        pixels: rgb,
+    })
+}
+
+fn png_header(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(8..16)? != b"\0\0\0\x0dIHDR" {
+        return None;
+    }
+    Some((be32(bytes.get(16..20)?), be32(bytes.get(20..24)?)))
+}
+
+fn jpeg_header(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut at = 2;
+    loop {
+        if *bytes.get(at)? != 0xff {
+            return None;
+        }
+        while *bytes.get(at)? == 0xff {
+            at += 1;
+        }
+        let marker = *bytes.get(at)?;
+        at += 1;
+        match marker {
+            0x01 | 0xd0..=0xd7 => continue,
+            0xd8 | 0xd9 | 0xda | 0x00 => return None,
+            _ => {}
+        }
+        let length = usize::from(be16(bytes.get(at..at + 2)?));
+        if length < 2 {
+            return None;
+        }
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let frame = bytes.get(at + 2..at + length)?;
+            let height = be16(frame.get(1..3)?);
+            let width = be16(frame.get(3..5)?);
+            return Some((u32::from(width), u32::from(height)));
+        }
+        at += length;
+    }
+}
+
+const fn be16(bytes: &[u8]) -> u16 {
+    u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+const fn be32(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn decode_png(bytes: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, usize), ImageError> {
+    let frame_cap = usize::try_from(u64::from(width) * u64::from(height) * 4)
+        .map_err(|_| ImageError::TooLarge)?;
+    let mut decoder =
+        png::Decoder::new_with_limits(Cursor::new(bytes), Limits { bytes: frame_cap });
+    decoder.set_transformations(Transformations::normalize_to_color8());
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut reader = decoder.read_info().map_err(|_| ImageError::Damaged)?;
+    if reader.info().size() != (width, height) {
+        return Err(ImageError::Damaged);
+    }
+    let size = reader.output_buffer_size().ok_or(ImageError::TooLarge)?;
+    if size > frame_cap {
+        return Err(ImageError::TooLarge);
+    }
+    let mut pixels = vec![0; size];
+    let out = reader
+        .next_frame(&mut pixels)
+        .map_err(|_| ImageError::Damaged)?;
+    let channels = match out.color_type {
+        ColorType::Grayscale => 1,
+        ColorType::GrayscaleAlpha => 2,
+        ColorType::Rgb => 3,
+        ColorType::Rgba => 4,
+        ColorType::Indexed => return Err(ImageError::Damaged),
+    };
+    if (out.width, out.height) != (width, height)
+        || out.bit_depth != BitDepth::Eight
+        || out.line_size != width as usize * channels
+    {
+        return Err(ImageError::Damaged);
+    }
+    pixels.truncate(out.line_size * height as usize);
+    Ok((pixels, channels))
+}
+
+fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, usize), ImageError> {
+    let options = DecoderOptions::default()
+        .set_use_unsafe(false)
+        .set_strict_mode(true)
+        .set_max_width(width as usize)
+        .set_max_height(height as usize)
+        .jpeg_set_max_scans(MAX_SCANS)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().map_err(|_| ImageError::Damaged)?;
+    if decoder.dimensions() != Some((width as usize, height as usize)) {
+        return Err(ImageError::Damaged);
+    }
+    let expected = width as usize * height as usize * 3;
+    if decoder.output_buffer_size() != Some(expected) {
+        return Err(ImageError::Damaged);
+    }
+    let pixels = decoder.decode().map_err(|_| ImageError::Damaged)?;
+    if pixels.len() != expected {
+        return Err(ImageError::Damaged);
+    }
+    Ok((pixels, 3))
+}
+
+fn scaled(image: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+    let (w, h) = (u64::from(image.0), u64::from(image.1));
+    let (bw, bh) = (u64::from(target.0), u64::from(target.1));
+    let (mut out_w, mut out_h) = if bw * h >= bh * w {
+        (bw, (h * bw).div_ceil(w))
+    } else {
+        ((w * bh).div_ceil(h), bh)
+    };
+    if out_w > w || out_h > h {
+        (out_w, out_h) = (w, h);
+    }
+    let draw = u64::from(DRAW_SIDE);
+    if out_w.max(out_h) > draw {
+        if out_w >= out_h {
+            (out_w, out_h) = (draw, (out_h * draw / out_w).max(1));
+        } else {
+            (out_w, out_h) = ((out_w * draw / out_h).max(1), draw);
+        }
+    }
+    let side = |value: u64| u32::try_from(value).unwrap_or(DRAW_SIDE);
+    (side(out_w), side(out_h))
+}
+
+fn blur_radius(blur: u8, target: (u32, u32), out: (u32, u32)) -> usize {
+    let blur = u64::from(blur);
+    let along = |out: u32, target: u32| {
+        (blur * u64::from(out) + u64::from(target) / 2) / u64::from(target.max(1))
+    };
+    let radius = along(out.0, target.0).min(along(out.1, target.1)).min(blur);
+    usize::try_from(radius).unwrap_or(0)
+}
+
+fn downscale(src: &[u8], channels: usize, image: (u32, u32), out: (u32, u32)) -> Vec<u8> {
+    let (width, height) = (image.0 as usize, image.1 as usize);
+    let (out_w, out_h) = (out.0 as usize, out.1 as usize);
+    let column: Vec<usize> = (0..width).map(|x| x * out_w / width).collect();
+    let mut per_column = vec![0_u64; out_w];
+    for &target in &column {
+        per_column[target] += 1;
+    }
+    let mut sums = vec![0_u64; out_w * 3];
+    let mut pixels = Vec::with_capacity(out_w * out_h * 3);
+    let mut rows = 0_u64;
+    let mut current = 0;
+    let stride = width * channels;
+    for (y, line) in src.chunks_exact(stride).take(height).enumerate() {
+        let target = y * out_h / height;
+        if target != current {
+            flush(&mut sums, &per_column, rows, &mut pixels);
+            rows = 0;
+            current = target;
+        }
+        rows += 1;
+        for (px, &target) in line.chunks_exact(channels).zip(&column) {
+            let (rgb, alpha) = match *px {
+                [g] => ([g, g, g], 255),
+                [g, a] => ([g, g, g], a),
+                [r, g, b] => ([r, g, b], 255),
+                [r, g, b, a] => ([r, g, b], a),
+                _ => ([0; 3], 0),
+            };
+            let sum = &mut sums[target * 3..target * 3 + 3];
+            for (slot, value) in sum.iter_mut().zip(rgb) {
+                *slot += u64::from(value) * u64::from(alpha);
+            }
+        }
+    }
+    flush(&mut sums, &per_column, rows, &mut pixels);
+    pixels
+}
+
+fn flush(sums: &mut [u64], per_column: &[u64], rows: u64, pixels: &mut Vec<u8>) {
+    for (sum, count) in sums.as_chunks_mut::<3>().0.iter_mut().zip(per_column) {
+        let divisor = (count * rows * 255).max(1);
+        for slot in sum.iter_mut() {
+            pixels.push(u8::try_from((*slot + divisor / 2) / divisor).unwrap_or(u8::MAX));
+            *slot = 0;
+        }
+    }
+}
+
+fn box_blur(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
+    let mut line = Vec::new();
+    for y in 0..height {
+        blur_line(pixels, &mut line, y * width * 3, 3, width, radius);
+    }
+    for x in 0..width {
+        blur_line(pixels, &mut line, x * 3, width * 3, height, radius);
+    }
+}
+
+fn blur_line(
+    pixels: &mut [u8],
+    line: &mut Vec<[u32; 3]>,
+    start: usize,
+    step: usize,
+    len: usize,
+    radius: usize,
+) {
+    line.clear();
+    line.extend((0..len).map(|i| {
+        let at = start + i * step;
+        [
+            u32::from(pixels[at]),
+            u32::from(pixels[at + 1]),
+            u32::from(pixels[at + 2]),
+        ]
+    }));
+    let last = len - 1;
+    let width = u32::try_from(radius * 2 + 1).unwrap_or(u32::MAX);
+    let mut sum = [0_u32; 3];
+    for k in 0..=radius * 2 {
+        let px = line[k.saturating_sub(radius).min(last)];
+        for c in 0..3 {
+            sum[c] += px[c];
+        }
+    }
+    for i in 0..len {
+        let at = start + i * step;
+        for c in 0..3 {
+            pixels[at + c] = u8::try_from((sum[c] + width / 2) / width).unwrap_or(u8::MAX);
+        }
+        let add = line[(i + radius + 1).min(last)];
+        let remove = line[i.saturating_sub(radius)];
+        for c in 0..3 {
+            sum[c] = sum[c] + add[c] - remove[c];
+        }
+    }
+}
+
+fn seal(rgb: &Rgb) -> Result<Vec<u8>, ImageError> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, rgb.width, rgb.height);
+    encoder.set_color(ColorType::Rgb);
+    encoder.set_depth(BitDepth::Eight);
+    encoder.set_compression(Compression::Fast);
+    encoder
+        .write_header()
+        .and_then(|mut writer| {
+            writer.write_image_data(&rgb.pixels)?;
+            writer.finish()
+        })
+        .map_err(|_| ImageError::Damaged)?;
+    if !bytes.ends_with(IEND) {
+        return Err(ImageError::Damaged);
+    }
+    bytes.truncate(bytes.len() - IEND.len());
+    let mut data = vec![SEAL_FORMAT];
+    data.extend_from_slice(&Sha256::digest(&bytes));
+    bytes.extend_from_slice(&u32::try_from(SEAL_DATA).unwrap_or(0).to_be_bytes());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(SEAL);
+    crc.update(&data);
+    bytes.extend_from_slice(SEAL);
+    bytes.extend_from_slice(&data);
+    bytes.extend_from_slice(&crc.finalize().to_be_bytes());
+    bytes.extend_from_slice(IEND);
+    Ok(bytes)
+}
+
+fn sealed(bytes: &[u8]) -> bool {
+    let Some(body_len) = bytes.len().checked_sub(SEAL_LEN + IEND.len()) else {
+        return false;
+    };
+    let (body, tail) = bytes.split_at(body_len);
+    let (chunk, end) = tail.split_at(SEAL_LEN);
+    let data = &chunk[8..8 + SEAL_DATA];
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(SEAL);
+    crc.update(data);
+    end == IEND
+        && chunk[..4] == u32::try_from(SEAL_DATA).unwrap_or(0).to_be_bytes()
+        && chunk[4..8] == SEAL[..]
+        && chunk[8 + SEAL_DATA..] == crc.finalize().to_be_bytes()
+        && data[0] == SEAL_FORMAT
+        && data[1..] == Sha256::digest(body)[..]
+        && sniff(body) == Some(Kind::Png)
+        && png_header(body)
+            .is_some_and(|(w, h)| (1..=DRAW_SIDE).contains(&w) && (1..=DRAW_SIDE).contains(&h))
+}
+
+fn touch(path: &Path) {
+    if let Ok(file) = OpenOptions::new().append(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn entry_name(name: &str) -> bool {
+    name.len() > 69
+        && name.is_char_boundary(64)
+        && is_sha(&name[..64])
+        && name.as_bytes()[64] == b'-'
+        && has_extension(name, "png")
+}
+
+fn has_extension(name: &str, extension: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext == extension)
+}
+
+fn trim_dir(dir: &Path, cap: u64, keep: Option<&Path>) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        let Ok(name) = item.file_name().into_string() else {
+            continue;
+        };
+        let path = item.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !plain_file(&meta) {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if name.starts_with('.') && has_extension(&name, "tmp") {
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age > STALE_TEMP)
+            {
+                let _ = fs::remove_file(&path);
+            }
+        } else if entry_name(&name) {
+            let kept = keep.is_some_and(|keep| keep == path);
+            entries.push((kept, modified, meta.len(), path));
+        }
+    }
+    let mut total: u64 = entries.iter().map(|entry| entry.2).sum();
+    entries.sort_by_key(|entry| (entry.0, entry.1));
+    for (kept, _, len, path) in entries {
+        if total <= cap || kept {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
+}

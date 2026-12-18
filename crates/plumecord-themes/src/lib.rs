@@ -20,6 +20,7 @@ pub mod text;
 pub mod theme;
 pub mod tint;
 pub mod tokens;
+pub mod wallpaper;
 pub mod web_primitives;
 
 pub use color::evaluate;

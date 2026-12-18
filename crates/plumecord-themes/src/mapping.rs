@@ -508,12 +508,20 @@ pub const SLOTS: &[Slot] = &[
     needs("wallpaper.dim", "Wallpaper", Cap::Wallpaper),
     needs("wallpaper.blur", "Wallpaper", Cap::Wallpaper),
     needs("wallpaper.surfaces", "Wallpaper", Cap::Wallpaper),
-    needs("effects.accent-gradient", "Accent gradient", Cap::Gradients),
-    needs(
-        "effects.background-gradient",
-        "Background gradient",
-        Cap::Gradients,
-    ),
+    Slot {
+        key: "effects.accent-gradient",
+        label: "Accent gradient",
+        tokens: &[],
+        rules: &[],
+        support: Support::No(Why::Later),
+    },
+    Slot {
+        key: "effects.background-gradient",
+        label: "Background gradient",
+        tokens: &[],
+        rules: &[("#app-body", "background")],
+        support: Support::Needs(Cap::Gradients),
+    },
     rules(
         "layout.panels",
         "Floating panels",

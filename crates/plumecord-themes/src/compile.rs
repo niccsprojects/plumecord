@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use phoenix_themes::Color;
@@ -37,6 +38,19 @@ const PANEL_FILLS: [(&str, &str); 4] = [
     ("#chat-pane", "chat-background-default"),
     ("#app-right-side-panel", "background-base-lower"),
 ];
+
+pub const GRADIENT_HOST: &str = "app-body";
+
+#[must_use]
+pub fn background_gradient(root: &BTreeMap<String, String>) -> Option<(Color, Color, u16)> {
+    let value = root.get("--plumecord-background-gradient")?;
+    let [from, to, angle] = value.split_whitespace().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let color = crate::theme::hex;
+    let angle = angle.parse::<u16>().ok().filter(|angle| *angle < 360)?;
+    Some((color(from)?, color(to)?, angle))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools)]
@@ -287,7 +301,11 @@ fn root(css: &mut String, theme: &Theme) {
 fn rules(css: &mut String, theme: &Theme, table: &[u32; TOKENS.len()]) {
     let mut count = 0;
     for slot in SLOTS {
-        if slot.support != Support::Needs(Cap::ElementRules) || !is_set(theme, slot.key) {
+        let ruled = matches!(
+            slot.support,
+            Support::Needs(Cap::ElementRules | Cap::Gradients)
+        );
+        if !ruled || !is_set(theme, slot.key) {
             continue;
         }
         let mut blocks: Vec<(&str, String)> = Vec::new();
@@ -328,6 +346,11 @@ fn value(
     }
     if key.starts_with("layout.hide.") {
         return Some("none".to_owned());
+    }
+    if key == "effects.background-gradient" {
+        return theme
+            .background_gradient
+            .map(|gradient| gradient.from.to_hex());
     }
     match (key, property) {
         ("layout.panels", "background") if selector == "#app-body" => {

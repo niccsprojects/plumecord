@@ -4,7 +4,9 @@ use std::fs;
 use std::path::Path;
 
 use phoenix_themes::ThemeSpec;
-use plumecord_themes::compile::{COMPILER, Caps, MAX_RULES, compile, header, shown};
+use plumecord_themes::compile::{
+    COMPILER, Caps, GRADIENT_HOST, MAX_RULES, background_gradient, compile, header, shown,
+};
 use plumecord_themes::derive::{PAIRS, contrast, darker, low_contrast, resolve};
 use plumecord_themes::mapping::{Cap, SLOTS, Support, slot};
 use plumecord_themes::slots::{COLORS, CORNERS, HIDEABLE};
@@ -434,7 +436,7 @@ fn compiled_css_never_carries_theme_text() {
 #[test]
 fn missing_capabilities_are_reported_not_dropped() {
     let theme = read(&format!(
-        "plumecord-theme = 1\n[chat]\nheader = \"#202020\"\n[wallpaper]\nimage = \"{SHA}\"\n[effects.accent-gradient]\nfrom = \"#ff0000\"\nto = \"#00ff00\"\n[type]\nfont = \"Figtree\"\n[layout]\npanels = \"floating\"\nserver-list = \"right\"\n"
+        "plumecord-theme = 1\n[chat]\nheader = \"#202020\"\n[wallpaper]\nimage = \"{SHA}\"\n[effects.accent-gradient]\nfrom = \"#ff0000\"\nto = \"#00ff00\"\n[effects.background-gradient]\nfrom = \"#101010\"\nto = \"#303030\"\nangle = 45\n[type]\nfont = \"Figtree\"\n[layout]\npanels = \"floating\"\nserver-list = \"right\"\n"
     ));
     let caps = Caps {
         tokens: true,
@@ -452,19 +454,22 @@ fn missing_capabilities_are_reported_not_dropped() {
             "Font",
             "Wallpaper",
             "Accent gradient",
+            "Background gradient",
             "Floating panels",
             "Server list side"
         ]
     );
     assert_eq!(report.left_out[0].1, Cap::ElementRules.to_string());
+    assert_eq!(report.left_out[3].1, "Not in Plumecord yet");
+    assert_eq!(report.left_out[4].1, Cap::Gradients.to_string());
     assert_eq!(
-        report.left_out[5].1,
+        report.left_out[6].1,
         "This Discord build has no place for this"
     );
     assert_eq!(
         report.lines(),
         [
-            "Not shown on this Discord build: Chat header, Font, Wallpaper, Accent gradient, Floating panels, Server list side"
+            "Not shown on this Discord build: Chat header, Font, Wallpaper, Accent gradient, Background gradient, Floating panels, Server list side"
         ]
     );
     let css = compile(&theme, SHA, &all);
@@ -473,6 +478,8 @@ fn missing_capabilities_are_reported_not_dropped() {
         "#chat-pane {",
         "--plumecord-wallpaper:",
         "--plumecord-accent-gradient: #ff0000 #00ff00 180;",
+        "--plumecord-background-gradient: #101010 #303030 45;",
+        "#app-body { background: #101010; }",
         "src: local(\"Figtree\")",
     ] {
         assert!(css.contains(part), "{part}");
@@ -481,7 +488,7 @@ fn missing_capabilities_are_reported_not_dropped() {
     assert_eq!(
         fine.lines(),
         [
-            "Not shown on this Discord build: Server list side",
+            "Not shown on this Discord build: Accent gradient, Server list side",
             "Font Figtree is not installed"
         ]
     );
@@ -497,6 +504,37 @@ fn missing_capabilities_are_reported_not_dropped() {
             "Skipped 1 value that is not valid",
             "Kept but not used: 1 setting from a newer Plumecord"
         ]
+    );
+}
+
+#[test]
+fn background_gradient_reads_back_from_the_compiled_root() {
+    let theme = read(
+        "plumecord-theme = 1\n[effects.background-gradient]\nfrom = \"#10203040\"\nto = \"#ffffff\"\nangle = 270\n",
+    );
+    let css = compile(&theme, SHA, &all);
+    assert!(css.contains(&format!("#{GRADIENT_HOST} {{ background: #10203040; }}")));
+    let spec = ThemeSpec::parse_css(&css);
+    let problems = spec.elements().problems;
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        background_gradient(&spec.root),
+        Some((Color::rgba(0x10, 0x20, 0x30, 0x40), Color::WHITE, 270))
+    );
+    let mut root = spec.root;
+    for bad in [
+        "#fff #000 360",
+        "#fff #000",
+        "#fff red 90",
+        "#fff #000 90 1",
+    ] {
+        root.insert("--plumecord-background-gradient".to_owned(), bad.to_owned());
+        assert_eq!(background_gradient(&root), None, "{bad}");
+    }
+    let plain = compile(&read("plumecord-theme = 1\n"), SHA, &all);
+    assert_eq!(
+        background_gradient(&ThemeSpec::parse_css(&plain).root),
+        None
     );
 }
 

@@ -56,7 +56,7 @@ pub struct Dirs {
 }
 
 impl Dirs {
-    fn store(&self) -> PathBuf {
+    pub(crate) fn store(&self) -> PathBuf {
         self.home.join(DIR)
     }
 
@@ -66,6 +66,10 @@ impl Dirs {
 
     fn wallpapers(&self) -> PathBuf {
         self.store().join(WALLPAPERS)
+    }
+
+    pub(crate) fn cache(&self) -> PathBuf {
+        self.store().join(CACHE)
     }
 }
 
@@ -617,7 +621,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-fn read_plain(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_plain(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     if !plain_file(&meta) {
         return Err(ErrorKind::InvalidData.into());
@@ -635,7 +639,7 @@ fn read_plain(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn folder(path: &Path) -> Result<PathBuf, StoreError> {
+pub(crate) fn folder(path: &Path) -> Result<PathBuf, StoreError> {
     fs::create_dir_all(path).map_err(|_| StoreError::Save)?;
     fs::symlink_metadata(path)
         .ok()
@@ -759,7 +763,7 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn is_sha(text: &str) -> bool {
+pub(crate) fn is_sha(text: &str) -> bool {
     text.len() == 64
         && text
             .bytes()
