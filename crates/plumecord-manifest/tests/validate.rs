@@ -634,3 +634,151 @@ fn planned_toggles_follow_the_import_rules() {
         rule_error("x", "needs exactly one of to and skip")
     );
 }
+
+const WHERE: &str = "Open an image, then press Zoom In in the media viewer.";
+
+fn native(body: &str) -> Result<plumecord_manifest::Module, ManifestError> {
+    parse(&manifest(
+        "media-viewer",
+        "\"http\"",
+        &format!(
+            "\n[[toggle]]\nid = \"ImageZoom\"\ntitle = \"Image zoom\"\ndescription = \"\"\n\
+             status = \"native\"\n{body}\n"
+        ),
+    ))
+}
+
+fn native_error(problem: &'static str) -> ManifestError {
+    ManifestError::NativeToggle {
+        toggle: "ImageZoom".into(),
+        problem,
+    }
+}
+
+#[test]
+fn native_toggle_needs_where() {
+    let plain = format!("shows = \"{WHERE}\"\nrisk = [\"cosmetic\"]\ndefault = false");
+    let module = native(&plain).unwrap();
+    assert_eq!(module.toggles[0].status, Status::Native);
+    assert_eq!(module.toggles[0].grants, None);
+
+    assert_eq!(
+        native("risk = [\"cosmetic\"]\ndefault = false"),
+        Err(native_error(
+            "needs a `shows` line of at least 20 characters saying where Discord has it"
+        ))
+    );
+    assert_eq!(
+        native("shows = \"In the viewer.\"\nrisk = [\"cosmetic\"]\ndefault = false"),
+        Err(native_error(
+            "needs a `shows` line of at least 20 characters saying where Discord has it"
+        ))
+    );
+    assert_eq!(
+        native(&plain.replace("false", "true")),
+        Err(native_error("must default off, it has no switch"))
+    );
+    assert_eq!(
+        native(&plain.replace("cosmetic", "reads-data")),
+        Err(native_error(
+            "must be labeled cosmetic, Plumecord does nothing for it"
+        ))
+    );
+}
+
+#[test]
+fn native_toggle_cannot_hold_a_backend_or_import() {
+    let plain = format!("shows = \"{WHERE}\"\nrisk = [\"cosmetic\"]\ndefault = false");
+    assert_eq!(
+        native(&format!(
+            "{plain}\nbackend = {{ sunbird-plugin = {{ name = \"image-zoom\", grants = [] }} }}"
+        )),
+        Err(native_error("must not name a backend"))
+    );
+    assert_eq!(
+        native(&format!("{plain}\ngrants = []")),
+        Err(native_error("must not declare grants"))
+    );
+    assert_eq!(
+        native(&format!(
+            "{plain}\n[toggle.import.ImageZoom]\nsize = {{ to = \"size\" }}"
+        )),
+        Err(native_error(
+            "must not hold import rules, it has no settings"
+        ))
+    );
+    assert!(native(&format!("{plain}\nvencord = [\"ImageZoom\", \"Zoomify\"]")).is_ok());
+}
+
+fn granted(module: &str, body: &str) -> Result<plumecord_manifest::Module, ManifestError> {
+    parse(&manifest("a", module, &toggle("Thing", body)))
+}
+
+#[test]
+fn toggle_grants_must_be_in_the_module() {
+    assert_eq!(
+        granted(
+            "\"http\"",
+            "risk = [\"reads-data\", \"third-party\"]\ndefault = false\n\
+             grants = [\"gateway\", \"http\", \"messages\"]",
+        ),
+        Err(ManifestError::GrantsOutsideModule {
+            toggle: "Thing".into(),
+            extra: BTreeSet::from([Grant::Gateway, Grant::Messages]),
+        })
+    );
+    assert_eq!(
+        parse(&manifest(
+            "a",
+            "\"http\"",
+            &toggle(
+                "Thing",
+                "risk = [\"third-party\"]\ndefault = false\ngrants = [\"http\"]\n\
+                 backend = { sunbird-plugin = { name = \"some-plugin\", grants = [\"http\"] } }",
+            ),
+        )),
+        Err(ManifestError::ToggleGrants {
+            toggle: "Thing".into()
+        })
+    );
+    let module = granted(
+        "\"gateway\", \"http\"",
+        "risk = [\"third-party\"]\ndefault = false\ngrants = [\"http\"]",
+    )
+    .unwrap();
+    assert_eq!(
+        module.toggles[0].grants,
+        Some(BTreeSet::from([Grant::Http]))
+    );
+}
+
+#[test]
+fn toggle_grants_decide_its_risk() {
+    assert!(
+        granted(
+            "\"http\"",
+            "risk = [\"cosmetic\"]\ndefault = false\ngrants = []"
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        granted(
+            "\"gateway\", \"http\"",
+            "risk = [\"third-party\"]\ndefault = false\ngrants = [\"gateway\"]",
+        ),
+        Err(ManifestError::RiskBelowGrants {
+            toggle: "Thing".into(),
+            missing: BTreeSet::from([Risk::ReadsData]),
+        })
+    );
+    let intercepting = manifest(
+        "a",
+        "\"discord_write\", \"http\"",
+        &toggle(
+            "Thing",
+            "risk = [\"reads-data\"]\ndefault = false\ngrants = [\"discord_write\"]",
+        ),
+    )
+    .replacen("grants = [", "intercept-only = true\ngrants = [", 1);
+    assert!(parse(&intercepting).is_ok());
+}

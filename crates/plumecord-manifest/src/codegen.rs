@@ -21,7 +21,7 @@ fn toggle_set(out: &mut String, toggles: &[&Toggle]) {
 
     out.push_str("#[allow(non_camel_case_types)]\n#[derive(Clone, Copy, PartialEq, Eq, Debug)]\n");
     if ids.is_empty() {
-        out.push_str("pub enum Toggle {}\n\n");
+        out.push_str("#[allow(clippy::empty_enums)]\npub enum Toggle {}\n\n");
     } else {
         out.push_str("pub enum Toggle {\n");
         for id in &ids {

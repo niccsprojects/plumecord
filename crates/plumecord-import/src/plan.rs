@@ -14,9 +14,10 @@ use crate::store::and_list;
 pub const LOGGER: &str = "MessageLogger";
 pub const ENHANCED: &str = "MessageLoggerEnhanced";
 
-const TITLES: [&str; 9] = [
+const TITLES: [&str; 10] = [
     "Needs your confirmation",
     "Turned on",
+    "Built into Discord",
     "Turned off",
     "Coming in a later update",
     "Not in Plumecord",
@@ -27,13 +28,14 @@ const TITLES: [&str; 9] = [
 ];
 const CONFIRM: usize = 0;
 const ON: usize = 1;
-const OFF: usize = 2;
-const LATER: usize = 3;
-const MISSING: usize = 4;
-const LEFT: usize = 5;
-const SETTINGS: usize = 6;
-const CORE: usize = 7;
-const THEMES: usize = 8;
+const NATIVE: usize = 2;
+const OFF: usize = 3;
+const LATER: usize = 4;
+const MISSING: usize = 5;
+const LEFT: usize = 6;
+const SETTINGS: usize = 7;
+const CORE: usize = 8;
+const THEMES: usize = 9;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
@@ -79,7 +81,7 @@ struct Draft<'a> {
     setup: &'a Setup,
     specs: Option<&'a Specs>,
     plan: Plan,
-    lines: [Vec<String>; 9],
+    lines: [Vec<String>; 10],
 }
 
 impl Draft<'_> {
@@ -100,6 +102,17 @@ impl Draft<'_> {
                 .pending
                 .plugins
                 .insert(name.to_owned(), plugin.clone());
+        }
+    }
+
+    fn native(&mut self, module: &Module, toggle: &Toggle, present: &[&str]) {
+        if present.iter().any(|name| self.on(name)) {
+            self.lines[NATIVE].push(format!(
+                "{} ({}): {}",
+                toggle.title,
+                module.name,
+                toggle.shows.trim().trim_end_matches('.')
+            ));
         }
     }
 
@@ -294,9 +307,16 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
                 .into_iter()
                 .filter(|name| setup.plugins.contains_key(*name))
                 .collect();
-            if toggle.status == Status::Planned {
-                draft.planned(module, present);
-                continue;
+            match toggle.status {
+                Status::Planned => {
+                    draft.planned(module, present);
+                    continue;
+                }
+                Status::Native => {
+                    draft.native(module, toggle, &present);
+                    continue;
+                }
+                Status::Shipped => {}
             }
             let lifted = enhanced && toggle.id.as_str() == LOGGER;
             if present.is_empty() && !lifted {

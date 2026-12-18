@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::model::Risk;
+use crate::model::{Grant, Risk};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestError {
@@ -30,6 +30,21 @@ pub enum ManifestError {
         "shipped toggle `{0}` needs a description and a `shows` line of at least 20 characters each"
     )]
     MissingShows(String),
+    #[error("toggle `{toggle}` declares grants, which only a module-backed toggle may")]
+    ToggleGrants { toggle: String },
+    #[error(
+        "toggle `{toggle}` declares the grants {} its module lacks",
+        grants(extra)
+    )]
+    GrantsOutsideModule {
+        toggle: String,
+        extra: BTreeSet<Grant>,
+    },
+    #[error("native toggle `{toggle}` {problem}")]
+    NativeToggle {
+        toggle: String,
+        problem: &'static str,
+    },
     #[error("`{0}` asks for the native grant, which no module gets")]
     NativeGrant(String),
     #[error("`{0}` is excluded from Plumecord")]
@@ -56,6 +71,14 @@ fn labels(risks: &BTreeSet<Risk>) -> String {
     risks
         .iter()
         .map(|risk| risk.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn grants(grants: &BTreeSet<Grant>) -> String {
+    grants
+        .iter()
+        .map(|grant| grant.ident())
         .collect::<Vec<_>>()
         .join(", ")
 }

@@ -109,23 +109,27 @@ fn literal(value: u32) -> String {
 }
 
 fn render(table: &Value, build: &str) -> Result<String, XtaskError> {
-    let dark = colors(table, "dark")?;
-    let light = colors(table, "light")?;
-    let mut names: Vec<&String> = dark.keys().collect();
+    let mut names: Vec<&String> = colors(table, "dark")?.keys().collect();
     names.sort();
+    let count = names.len();
     let mut tokens = String::new();
-    let mut dark_values = String::new();
-    let mut light_values = String::new();
     for name in &names {
         let _ = write!(tokens, "{name:?},");
-        let _ = write!(dark_values, "{},", literal(rgba(name, dark.get(*name))?));
-        let _ = write!(light_values, "{},", literal(rgba(name, light.get(*name))?));
     }
-    let count = names.len();
-    Ok(format!(
-        "pub const BUILD: &str = {build:?};\n\
-         pub const TOKENS: [&str; {count}] = [{tokens}];\n\
-         pub const DARK: [u32; {count}] = [{dark_values}];\n\
-         pub const LIGHT: [u32; {count}] = [{light_values}];\n"
-    ))
+    let mut out = format!(
+        "pub const BUILD: &str = {build:?};\npub const TOKENS: [&str; {count}] = [{tokens}];\n"
+    );
+    for id in ["dark", "light", "midnight", "darker"] {
+        let colors = colors(table, id)?;
+        let mut values = String::new();
+        for name in &names {
+            let _ = write!(values, "{},", literal(rgba(name, colors.get(*name))?));
+        }
+        let _ = writeln!(
+            out,
+            "pub const {}: [u32; {count}] = [{values}];",
+            id.to_ascii_uppercase()
+        );
+    }
+    Ok(out)
 }

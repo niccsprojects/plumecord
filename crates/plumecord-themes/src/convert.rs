@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use phoenix_themes::aliases::build_token_map;
 use phoenix_themes::css::{parse_css, resolve_all_vars};
 use phoenix_themes::{Color, ThemeMeta, ThemeMode, ThemeSpec};
 
 use crate::imports::{Flat, Outcome, emoji_set};
 use crate::read::{declarations, statements};
 use crate::report::Report;
-use crate::scope::{Cond, Scope, container, global_mode, media_mode, split_top};
+use crate::scope::{
+    Cond, Flavor, Scope, container, global_mode, media_mode, split_top, surface, surface_family,
+};
 use crate::{evaluate, is_token, tokens, web_primitives};
 
-pub const LEGACY: [(&str, &str); 5] = [
+pub const LEGACY: [(&str, &str); 6] = [
+    ("bg-surface-overlay", "background-floating"),
     ("interactive-normal", "interactive-text-default"),
     ("interactive-hover", "interactive-text-hover"),
     ("interactive-active", "interactive-text-active"),
@@ -18,7 +22,10 @@ pub const LEGACY: [(&str, &str); 5] = [
     ("header-secondary", "text-muted"),
 ];
 
-pub const SUNBIRD_ALIASES: [&str; 13] = [
+pub const SUNBIRD_ALIASES: [&str; 16] = [
+    "bg-base-primary",
+    "bg-base-secondary",
+    "bg-base-tertiary",
     "background-primary",
     "background-secondary",
     "background-tertiary",
@@ -85,6 +92,7 @@ const LAYOUT_PREFIXES: [&str; 12] = [
 ];
 const MODES: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
 const MAX_SHOWN: usize = 64;
+const SURFACE: &str = "surface ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Converted {
@@ -121,7 +129,7 @@ enum Kind {
 }
 
 struct Global {
-    mode: Option<ThemeMode>,
+    scope: Scope,
     when: Vec<usize>,
     vars: Vec<(String, String)>,
 }
@@ -134,16 +142,26 @@ struct Counted {
 #[derive(Default)]
 struct Sheet {
     globals: Vec<Global>,
+    surfaces: Vec<Global>,
     counted: Vec<Counted>,
     conds: Vec<Cond>,
     defaults: Vec<(String, String)>,
     unread: usize,
 }
 
-struct Mode {
+struct State {
+    mode: ThemeMode,
+    flavor: Flavor,
     resolved: BTreeMap<String, String>,
     declared: BTreeSet<String>,
     holds: Vec<bool>,
+}
+
+#[derive(Default)]
+struct Written {
+    own: BTreeMap<String, String>,
+    derived: BTreeMap<String, String>,
+    base: BTreeMap<String, String>,
 }
 
 impl Sheet {
@@ -203,17 +221,16 @@ impl Sheet {
 
     fn rule(&mut self, head: &str, body: &str, mode: Option<ThemeMode>, when: &[usize]) {
         let found = declarations(body);
+        let in_media = |scope: Scope| mode.map_or(Some(scope), |media| scope.in_mode(media));
         let Some(scope) = global_mode(head) else {
             if !found.is_empty() {
                 self.count(kind(&found), when);
+                self.surface(head, &found, when, in_media);
             }
             return;
         };
-        let scope = match (mode, scope) {
-            (Some(media), Scope::One(scope)) if media != scope => return,
-            (Some(media), _) => Some(media),
-            (None, Scope::One(scope)) => Some(scope),
-            (None, Scope::Both) => None,
+        let Some(scope) = in_media(scope) else {
+            return;
         };
         let mut vars = Vec::new();
         let mut plain = Vec::new();
@@ -234,10 +251,42 @@ impl Sheet {
         }
         if !vars.is_empty() {
             self.globals.push(Global {
-                mode: scope,
+                scope,
                 when: when.to_vec(),
                 vars,
             });
+        }
+    }
+
+    fn surface(
+        &mut self,
+        head: &str,
+        found: &[(&str, &str)],
+        when: &[usize],
+        in_media: impl Fn(Scope) -> Option<Scope>,
+    ) {
+        let Some(value) = found
+            .iter()
+            .rev()
+            .find(|(name, _)| {
+                name.eq_ignore_ascii_case("background")
+                    || name.eq_ignore_ascii_case("background-color")
+            })
+            .map(|(_, value)| (*value).to_owned())
+            .filter(|value| !value.is_empty())
+        else {
+            return;
+        };
+        for selector in split_top(head, b',') {
+            if let Some((alias, scope)) = surface(selector)
+                && let Some(scope) = in_media(scope)
+            {
+                self.surfaces.push(Global {
+                    scope,
+                    when: when.to_vec(),
+                    vars: vec![(format!("{SURFACE}{alias}"), value.clone())],
+                });
+            }
         }
     }
 
@@ -248,36 +297,52 @@ impl Sheet {
         });
     }
 
+    fn flavor(&self) -> Flavor {
+        let scopes: Vec<Scope> = self
+            .globals
+            .iter()
+            .chain(&self.surfaces)
+            .map(|global| global.scope)
+            .collect();
+        Flavor::of(&scopes)
+    }
+
     fn vars(
         &self,
         mode: ThemeMode,
+        flavor: Flavor,
         holds: Option<&[bool]>,
     ) -> (BTreeMap<String, String>, BTreeSet<String>) {
-        let table = match mode {
-            ThemeMode::Dark => &tokens::DARK,
-            ThemeMode::Light => &tokens::LIGHT,
-        };
-        let mut raw: BTreeMap<String, String> =
-            web_primitives::PRIMITIVES
-                .iter()
-                .map(|(name, value)| (format!("--{name}"), (*value).to_owned()))
-                .chain(tokens::TOKENS.iter().zip(table).map(|(name, &rgba)| {
-                    (format!("--{name}"), Color::from_rgba_u32(rgba).to_hex())
-                }))
-                .chain(self.defaults.iter().cloned())
-                .collect();
+        let mut raw: BTreeMap<String, String> = web_primitives::PRIMITIVES
+            .iter()
+            .map(|(name, value)| (format!("--{name}"), (*value).to_owned()))
+            .chain(
+                tokens::TOKENS
+                    .iter()
+                    .zip(table(mode, flavor))
+                    .map(|(name, &rgba)| {
+                        (format!("--{name}"), Color::from_rgba_u32(rgba).to_hex())
+                    }),
+            )
+            .chain(self.defaults.iter().cloned())
+            .collect();
         let mut declared = BTreeSet::new();
-        for pass in [None, Some(mode)] {
-            let applying = self.globals.iter().filter(|global| {
-                global.mode == pass
-                    && holds.map_or(global.when.is_empty(), |holds| {
-                        global.when.iter().all(|&cond| holds[cond])
-                    })
-            });
-            for global in applying {
-                for (name, value) in &global.vars {
-                    raw.insert(name.clone(), value.clone());
-                    declared.insert(name.clone());
+        for both in [true, false] {
+            for (list, theirs) in [(&self.globals, true), (&self.surfaces, false)] {
+                let applying = list.iter().filter(|global| {
+                    global.scope.both_modes() == both
+                        && global.scope.applies(mode, flavor)
+                        && holds.map_or(global.when.is_empty(), |holds| {
+                            global.when.iter().all(|&cond| holds[cond])
+                        })
+                });
+                for global in applying {
+                    for (name, value) in &global.vars {
+                        raw.insert(name.clone(), value.clone());
+                        if theirs {
+                            declared.insert(name.clone());
+                        }
+                    }
                 }
             }
         }
@@ -301,11 +366,14 @@ impl Sheet {
         }
     }
 
-    fn mode(&self, mode: ThemeMode) -> Mode {
-        let (raw, declared) = self.vars(mode, None);
+    fn mode(&self, mode: ThemeMode) -> State {
+        let flavor = self.flavor();
+        let (raw, declared) = self.vars(mode, flavor, None);
         let resolved = resolve_all_vars(&raw);
         if self.conds.is_empty() {
-            return Mode {
+            return State {
+                mode,
+                flavor,
                 resolved,
                 declared,
                 holds: Vec::new(),
@@ -316,12 +384,23 @@ impl Sheet {
             .iter()
             .map(|cond| cond.holds(&resolved))
             .collect();
-        let (raw, declared) = self.vars(mode, Some(&holds));
-        Mode {
+        let (raw, declared) = self.vars(mode, flavor, Some(&holds));
+        State {
+            mode,
+            flavor,
             resolved: resolve_all_vars(&raw),
             declared,
             holds,
         }
+    }
+}
+
+const fn table(mode: ThemeMode, flavor: Flavor) -> &'static [u32; tokens::TOKENS.len()] {
+    match (mode, flavor) {
+        (ThemeMode::Light, _) => &tokens::LIGHT,
+        (ThemeMode::Dark, Flavor::Dark) => &tokens::DARK,
+        (ThemeMode::Dark, Flavor::Darker) => &tokens::DARKER,
+        (ThemeMode::Dark, Flavor::Midnight) => &tokens::MIDNIGHT,
     }
 }
 
@@ -371,7 +450,14 @@ fn image_url(value: &str) -> bool {
     false
 }
 
-fn written(mode: &Mode, gradients: &mut BTreeSet<String>) -> BTreeMap<String, String> {
+fn written(mode: &State, gradients: &mut BTreeSet<String>) -> Written {
+    let own = own(mode, gradients);
+    let derived = derived(mode, &own);
+    let base = base(mode, &own, &derived);
+    Written { own, derived, base }
+}
+
+fn own(mode: &State, gradients: &mut BTreeSet<String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for name in &mode.declared {
         let Some(bare) = name.strip_prefix("--") else {
@@ -401,6 +487,58 @@ fn written(mode: &Mode, gradients: &mut BTreeSet<String>) -> BTreeMap<String, St
         }
     }
     out
+}
+
+fn derived(mode: &State, own: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let backdrop = mode
+        .resolved
+        .get("--background-base-lowest")
+        .and_then(|value| evaluate(value))
+        .map(|color| color.with_alpha(u8::MAX));
+    let mut out = BTreeMap::new();
+    for (key, value) in mode.resolved.range(SURFACE.to_owned()..) {
+        let Some(alias) = key.strip_prefix(SURFACE) else {
+            break;
+        };
+        let set =
+            |name: &str| own.contains_key(name) || mode.declared.contains(&format!("--{name}"));
+        if set(alias) || surface_family(alias).iter().any(|token| set(token)) {
+            continue;
+        }
+        let Some(color) = evaluate(value).filter(|color| color.a > 0) else {
+            continue;
+        };
+        let color = match backdrop {
+            Some(backdrop) if color.a < u8::MAX => backdrop
+                .mix(color.with_alpha(u8::MAX), f32::from(color.a) / 255.0)
+                .with_alpha(u8::MAX),
+            _ => color,
+        };
+        out.insert(alias.to_owned(), color.to_hex());
+    }
+    out
+}
+
+fn base(
+    mode: &State,
+    own: &BTreeMap<String, String>,
+    derived: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    if mode.mode != ThemeMode::Dark || mode.flavor == Flavor::Dark {
+        return BTreeMap::new();
+    }
+    let written: BTreeMap<String, String> = own
+        .iter()
+        .chain(derived)
+        .map(|(name, value)| (format!("--{name}"), value.clone()))
+        .collect();
+    let covered = build_token_map(&written, mode.mode);
+    tokens::TOKENS
+        .iter()
+        .zip(table(mode.mode, mode.flavor).iter().zip(&tokens::DARK))
+        .filter(|(name, (base, dark))| base != dark && !covered.contains_key(**name))
+        .map(|(name, (&base, _))| ((*name).to_owned(), Color::from_rgba_u32(base).to_hex()))
+        .collect()
 }
 
 fn radius(value: &str) -> Option<String> {
@@ -531,6 +669,14 @@ fn comment(meta: &ThemeMeta) -> String {
     }
 }
 
+const fn flavor_name(flavor: Flavor) -> &'static str {
+    match flavor {
+        Flavor::Dark => "Dark",
+        Flavor::Darker => "Darker",
+        Flavor::Midnight => "Midnight",
+    }
+}
+
 const fn mode_name(mode: ThemeMode) -> &'static str {
     match mode {
         ThemeMode::Dark => "dark",
@@ -579,6 +725,40 @@ fn walk_report(flat: &Flat, report: &mut Report) {
     }
 }
 
+fn carried(
+    meta: &ThemeMeta,
+    blocks: Vec<(ThemeMode, Written)>,
+    flavor: Flavor,
+    report: &mut Report,
+) -> String {
+    let own: Vec<_> = blocks
+        .iter()
+        .map(|(mode, written)| (*mode, written.own.clone()))
+        .collect();
+    let spec = ThemeSpec::parse_css(&render(meta, &own, report));
+    let colors: BTreeSet<String> = MODES
+        .into_iter()
+        .flat_map(|mode| spec.resolve(mode).tokens.into_keys())
+        .filter(|name| is_token(name))
+        .collect();
+    report.colors = colors.len();
+    let mut all = Vec::new();
+    for (mode, written) in blocks {
+        for name in written.derived.keys() {
+            push_new(&mut report.derived, name.clone());
+        }
+        if !written.base.is_empty() {
+            report.base_colors = written.base.len();
+            report.base = Some(flavor_name(flavor).to_owned());
+        }
+        let mut values = written.own;
+        values.extend(written.derived);
+        values.extend(written.base);
+        all.push((mode, values));
+    }
+    render(meta, &all, report)
+}
+
 pub fn convert(
     flat: &Flat,
     only: Option<ThemeMode>,
@@ -614,7 +794,7 @@ pub fn convert(
     report.gradients = gradients.len();
     report.roundness = blocks
         .iter()
-        .any(|(_, values)| values.contains_key("radius-scale"));
+        .any(|(_, written)| written.own.contains_key("radius-scale"));
     sheet.tally(&holds, &mut report);
     walk_report(flat, &mut report);
     let dark = dark.unwrap_or_else(|| sheet.mode(ThemeMode::Dark));
@@ -637,15 +817,13 @@ pub fn convert(
     let mut meta = parse_css(&flat.css).meta;
     meta.params.clear();
     meta.name = shown(&meta.name);
-    let css = render(&meta, &blocks, &report);
+    let css = carried(&meta, blocks, dark.flavor, &mut report);
     let spec = ThemeSpec::parse_css(&css);
-    let colors: BTreeSet<String> = MODES
-        .into_iter()
-        .flat_map(|mode| spec.resolve(mode).tokens.into_keys())
-        .filter(|name| is_token(name))
-        .collect();
-    report.colors = colors.len();
-    if report.colors == 0 && !report.roundness {
+    if report.colors == 0
+        && report.derived.is_empty()
+        && report.base_colors == 0
+        && !report.roundness
+    {
         return Err(ConvertError::NoColors);
     }
     Ok(Converted {

@@ -18,6 +18,14 @@ const REASONS: &[(&str, &str)] = &[
         "FontLoader",
         "Not in Plumecord, it downloads fonts from Google Fonts. Pick an installed font or add a font file under Look & Feel, Custom fonts",
     ),
+    (
+        "OpenInMpv",
+        "Not in Plumecord, it starts a program on your computer, which Plumecord modules never do",
+    ),
+    (
+        "BetterAudioPlayer",
+        "Not in Plumecord, its visualizer redraws on every frame while audio plays",
+    ),
     ("ScheduledMessages", AUTOMATION),
     ("WaitForSlot", AUTOMATION),
     ("TriviaAI", AUTOMATION),

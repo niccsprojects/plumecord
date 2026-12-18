@@ -1,5 +1,9 @@
+#[path = "../../../modules/message-actions/src/actions.rs"]
+mod actions;
 #[path = "../../../modules/privacy-shield/src/blocklog.rs"]
 mod blocklog;
+#[path = "../../../modules/links-embeds/src/links.rs"]
+mod links;
 #[path = "../../../modules/message-logger/src/markup.rs"]
 mod logger_markup;
 #[path = "../../../modules/message-logger/src/rules.rs"]
@@ -546,4 +550,24 @@ fn import_target_must_exist_in_the_backing_code() {
             "MemberCount: memberList"
         ]
     );
+}
+
+#[test]
+fn discord_hosts_are_the_four_discord_uses() {
+    for host in [
+        "discord.com",
+        "PTB.discord.com",
+        "canary.discord.com",
+        "discordapp.com",
+    ] {
+        assert!(links::is_discord_host(host), "{host}");
+    }
+    for host in [
+        "discord.com.evil.example",
+        "cdn.discordapp.com",
+        "discord.gg",
+        "",
+    ] {
+        assert!(!links::is_discord_host(host), "{host}");
+    }
 }

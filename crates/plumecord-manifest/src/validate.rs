@@ -16,6 +16,8 @@ pub const EXCLUDED: &[&str] = &[
     "always-super",
     "canary",
     "FontLoader",
+    "OpenInMpv",
+    "BetterAudioPlayer",
 ];
 
 pub const SECRET_KEY_PARTS: &[&str] = &[
@@ -124,6 +126,11 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     }
     module.toggles.iter().try_for_each(check_risk)?;
     module.toggles.iter().try_for_each(check_import)?;
+    module.toggles.iter().try_for_each(check_native)?;
+    module
+        .toggles
+        .iter()
+        .try_for_each(|toggle| check_grants(module, toggle))?;
     if module.grants.contains(&Grant::Native) {
         return Err(ManifestError::NativeGrant(module.id.0.clone()));
     }
@@ -134,7 +141,11 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     }
     module.toggles.iter().try_for_each(|toggle| {
         let required = match &toggle.backend {
-            Backend::Module => required_risks(&module.grants, module.intercept_only),
+            Backend::Module if toggle.status == Status::Native => BTreeSet::new(),
+            Backend::Module => required_risks(
+                toggle.grants.as_ref().unwrap_or(&module.grants),
+                module.intercept_only,
+            ),
             Backend::SunbirdPlugin { grants, .. } => required_risks(grants, false),
         };
         let missing: BTreeSet<Risk> = required.difference(&toggle.risk).copied().collect();
@@ -204,8 +215,53 @@ const EXPLAINED_MIN: usize = 20;
 
 fn explains_itself(toggle: &Toggle) -> bool {
     let long_enough = |text: &str| text.trim().chars().count() >= EXPLAINED_MIN;
-    toggle.status == Status::Planned
+    toggle.status != Status::Shipped
         || long_enough(&toggle.description) && long_enough(&toggle.shows)
+}
+
+fn check_native(toggle: &Toggle) -> Result<(), ManifestError> {
+    if toggle.status != Status::Native {
+        return Ok(());
+    }
+    let problem = if toggle.default {
+        "must default off, it has no switch"
+    } else if toggle.risk != BTreeSet::from([Risk::Cosmetic]) {
+        "must be labeled cosmetic, Plumecord does nothing for it"
+    } else if toggle.grants.is_some() {
+        "must not declare grants"
+    } else if toggle.backend != Backend::Module {
+        "must not name a backend"
+    } else if !toggle.import.is_empty() {
+        "must not hold import rules, it has no settings"
+    } else if toggle.shows.trim().chars().count() < EXPLAINED_MIN {
+        "needs a `shows` line of at least 20 characters saying where Discord has it"
+    } else {
+        return Ok(());
+    };
+    Err(ManifestError::NativeToggle {
+        toggle: toggle.id.0.clone(),
+        problem,
+    })
+}
+
+fn check_grants(module: &Module, toggle: &Toggle) -> Result<(), ManifestError> {
+    let Some(grants) = &toggle.grants else {
+        return Ok(());
+    };
+    if toggle.backend != Backend::Module {
+        return Err(ManifestError::ToggleGrants {
+            toggle: toggle.id.0.clone(),
+        });
+    }
+    let extra: BTreeSet<Grant> = grants.difference(&module.grants).copied().collect();
+    if extra.is_empty() {
+        Ok(())
+    } else {
+        Err(ManifestError::GrantsOutsideModule {
+            toggle: toggle.id.0.clone(),
+            extra,
+        })
+    }
 }
 
 fn check_risk(toggle: &Toggle) -> Result<(), ManifestError> {

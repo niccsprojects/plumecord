@@ -98,3 +98,15 @@ fn codegen_without_shipped_toggles_still_compiles_shape() {
     assert!(code.contains("const ALL: &'static [Self] = &[];"));
     assert!(code.contains("match self {}"));
 }
+
+#[test]
+fn native_toggles_are_not_generated() {
+    let manifest = format!(
+        "{MANIFEST}\n[[toggle]]\nid = \"ImageZoom\"\ntitle = \"Image zoom\"\ndescription = \"\"\n\
+         shows = \"Open an image, then press Zoom In in the media viewer.\"\n\
+         risk = [\"cosmetic\"]\ndefault = false\nstatus = \"native\"\n"
+    );
+    let code = codegen(&parse(&manifest).unwrap());
+    assert!(!code.contains("ImageZoom"));
+    assert!(code.contains("const ALL: &'static [Self] = &[Self::NoRPC, Self::QuietTyping];"));
+}

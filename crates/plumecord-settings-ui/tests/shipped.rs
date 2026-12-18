@@ -3,7 +3,9 @@ use std::fs;
 use std::path::Path;
 
 use plumecord_manifest::{Backend, Index, Risk, Source, Status, build_index, parse};
-use plumecord_settings_ui::model::{PluginView, Snapshot, ToggleState, page, plugin_about};
+use plumecord_settings_ui::model::{
+    PluginView, Snapshot, ToggleState, calls, cards, page, plugin_about,
+};
 
 fn repo_index() -> Index {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
@@ -47,4 +49,63 @@ fn emoji_set_names_its_image_host() {
         toggle.import["EmojiReplace"]["set"].to.as_deref(),
         Some("set")
     );
+}
+
+#[test]
+fn native_rows_follow_switch_rows() {
+    let index = repo_index();
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &[],
+    };
+    let mut native = 0;
+    for module in &index.modules {
+        let rows = page(&snapshot, module.id.as_str(), "").unwrap();
+        let switches = rows.iter().take_while(|row| !row.built_in).count();
+        assert!(
+            rows[switches..].iter().all(|row| row.built_in),
+            "{}",
+            module.id
+        );
+        for row in &rows[switches..] {
+            let toggle = module
+                .toggles
+                .iter()
+                .find(|toggle| toggle.id.as_str() == row.id)
+                .unwrap();
+            assert_eq!(toggle.status, Status::Native, "{}", row.id);
+            assert_eq!(row.description, toggle.shows);
+            assert_eq!(row.state, ToggleState::Off);
+            assert!(row.risks.is_empty() && row.info().is_empty(), "{}", row.id);
+            assert!(!row.enabled && !row.has_settings && !row.confirm_on);
+            assert!(calls(&snapshot, &row.target, true).is_empty(), "{}", row.id);
+            assert!(
+                calls(&snapshot, &row.target, false).is_empty(),
+                "{}",
+                row.id
+            );
+            native += 1;
+        }
+    }
+    assert!(native >= 5);
+
+    let media = page(&snapshot, "media-viewer", "").unwrap();
+    let ids: Vec<&str> = media
+        .iter()
+        .filter(|row| row.built_in)
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "ImageZoom",
+            "PictureInPicture",
+            "MediaPlaybackSpeed",
+            "DirectFileDownload"
+        ]
+    );
+    let found = cards(&snapshot, "ImageZoom");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "media-viewer");
+    assert_eq!(found[0].total, 2);
 }

@@ -44,10 +44,93 @@ fn words(text: &str) -> Vec<&str> {
     text.split_ascii_whitespace().collect()
 }
 
+const LIGHT: u8 = 1;
+const DARK: u8 = 2;
+const DARKER: u8 = 4;
+const MIDNIGHT: u8 = 8;
+const DARKS: u8 = DARK | DARKER | MIDNIGHT;
+
+const SURFACES: [(&str, &str, &[&str]); 6] = [
+    ("guilds", "background-tertiary", &["background-base-lowest"]),
+    (
+        "privateChannels",
+        "background-secondary",
+        &["background-base-lower"],
+    ),
+    (
+        "sidebarList",
+        "background-secondary",
+        &["background-base-lower"],
+    ),
+    ("panels", "background-secondary-alt", &[]),
+    (
+        "chatContent",
+        "background-primary",
+        &["background-base-low", "chat-background-default"],
+    ),
+    ("channelTextArea", "channeltextarea-background", &[]),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    Both,
-    One(ThemeMode),
+pub enum Flavor {
+    Dark,
+    Darker,
+    Midnight,
+}
+
+impl Flavor {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Dark => DARK,
+            Self::Darker => DARKER,
+            Self::Midnight => MIDNIGHT,
+        }
+    }
+
+    #[must_use]
+    pub fn of(scopes: &[Scope]) -> Self {
+        let named = |flavor: Self| scopes.iter().any(|scope| scope.names(flavor));
+        [Self::Dark, Self::Midnight, Self::Darker]
+            .into_iter()
+            .find(|&flavor| named(flavor))
+            .unwrap_or(Self::Dark)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scope(u8);
+
+impl Scope {
+    pub const ALL: Self = Self(LIGHT | DARKS);
+
+    #[must_use]
+    pub const fn in_mode(self, mode: ThemeMode) -> Option<Self> {
+        let bits = self.0
+            & match mode {
+                ThemeMode::Dark => DARKS,
+                ThemeMode::Light => LIGHT,
+            };
+        if bits == 0 { None } else { Some(Self(bits)) }
+    }
+
+    #[must_use]
+    pub const fn both_modes(self) -> bool {
+        self.0 & LIGHT != 0 && self.0 & DARKS != 0
+    }
+
+    #[must_use]
+    pub const fn applies(self, mode: ThemeMode, flavor: Flavor) -> bool {
+        self.0
+            & match mode {
+                ThemeMode::Dark => flavor.bit(),
+                ThemeMode::Light => LIGHT,
+            }
+            != 0
+    }
+
+    const fn names(self, flavor: Flavor) -> bool {
+        self.0 & LIGHT == 0 && self.0 & flavor.bit() != 0
+    }
 }
 
 #[must_use]
@@ -56,27 +139,60 @@ pub fn global_mode(selectors: &str) -> Option<Scope> {
         .into_iter()
         .map(selector_mode)
         .collect::<Option<Vec<_>>>()?;
-    let plain: Vec<Option<ThemeMode>> = read
+    let plain: Vec<Option<u8>> = read
         .iter()
         .filter(|(_, classes)| *classes <= 1)
-        .map(|(mode, _)| *mode)
+        .map(|(class, _)| *class)
         .collect();
-    let modes = if plain.is_empty() {
-        read.iter().map(|(mode, _)| *mode).collect()
+    let classes = if plain.is_empty() {
+        read.iter().map(|(class, _)| *class).collect()
     } else {
         plain
     };
-    let first = *modes.first()?;
-    Some(
-        first
-            .filter(|_| modes.iter().all(|mode| *mode == first))
-            .map_or(Scope::Both, Scope::One),
-    )
+    let bits = classes
+        .iter()
+        .fold(0, |bits, class| bits | class.unwrap_or(Scope::ALL.0));
+    (bits != 0).then_some(Scope(bits))
 }
 
-fn selector_mode(selector: &str) -> Option<(Option<ThemeMode>, usize)> {
+#[must_use]
+pub fn surface_family(alias: &str) -> &'static [&'static str] {
+    SURFACES
+        .iter()
+        .find(|(_, name, _)| *name == alias)
+        .map_or(&[], |(_, _, family)| family)
+}
+
+#[must_use]
+pub fn surface(selector: &str) -> Option<(&'static str, Scope)> {
+    let selector = selector.trim();
+    let start = selector
+        .rfind(|c: char| c.is_ascii_whitespace() || c == '>')
+        .map_or(0, |at| at + 1);
+    let (ancestors, subject) = selector.split_at(start);
+    let class = subject.strip_prefix('.')?;
+    let (base, hash) = class.split_once(['_', '-'])?;
+    let hashed = !hash.is_empty()
+        && class
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    let &(_, alias, _) = SURFACES
+        .iter()
+        .find(|(name, _, _)| hashed && *name == base)?;
+    let ancestors = ancestors
+        .trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '>')
+        .trim();
+    let scope = if ancestors.is_empty() {
+        Scope::ALL
+    } else {
+        global_mode(ancestors)?
+    };
+    Some((alias, scope))
+}
+
+fn selector_mode(selector: &str) -> Option<(Option<u8>, usize)> {
     let kept = without_dropped(&selector.to_ascii_lowercase());
-    let mut mode = None;
+    let mut class = None;
     let mut classes = 0;
     let mut any = false;
     for compound in kept.split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')) {
@@ -86,17 +202,19 @@ fn selector_mode(selector: &str) -> Option<(Option<ThemeMode>, usize)> {
             }
             any = true;
             let found = match token {
-                ".theme-light" => Some(ThemeMode::Light),
-                ".theme-dark" | ".theme-darker" | ".theme-midnight" => Some(ThemeMode::Dark),
+                ".theme-light" => Some(LIGHT),
+                ".theme-dark" => Some(DARK),
+                ".theme-darker" => Some(DARKER),
+                ".theme-midnight" => Some(MIDNIGHT),
                 _ => None,
             };
             if found.is_some() {
-                mode = found;
+                class = found;
                 classes += 1;
             }
         }
     }
-    any.then_some((mode, classes))
+    any.then_some((class, classes))
 }
 
 fn simple_tokens(compound: &str) -> Vec<&str> {

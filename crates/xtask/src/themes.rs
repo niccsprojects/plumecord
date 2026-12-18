@@ -13,6 +13,17 @@ use plumecord_themes::{ConvertError, cache_name, convert, evaluate, is_token};
 use crate::{XtaskError, sunbird};
 
 const OUT: &str = "crates/plumecord-themes/src/web_primitives.rs";
+const SURFACES: [&str; 9] = [
+    "background-base-lowest",
+    "background-base-lower",
+    "background-base-low",
+    "chat-background-default",
+    "background-surface-high",
+    "background-secondary-alt",
+    "text-default",
+    "text-muted",
+    "background-brand",
+];
 
 fn io(context: &Path) -> impl FnOnce(std::io::Error) -> XtaskError + '_ {
     move |source| XtaskError::Io {
@@ -155,8 +166,14 @@ pub fn report(
                 {
                     println!("  {line}");
                 }
+                for name in &report.derived {
+                    println!("  derived {name}");
+                }
+                if let Some(base) = &report.base {
+                    println!("  base {base}, {} colors", report.base_colors);
+                }
                 let dark = ThemeSpec::parse_css(&converted.css).resolve(ThemeMode::Dark);
-                for token in ["background-base-low", "text-default"] {
+                for token in SURFACES {
                     let value = dark
                         .tokens
                         .get(token)

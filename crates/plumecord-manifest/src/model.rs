@@ -132,6 +132,8 @@ pub struct Toggle {
     pub upstream: Option<Upstream>,
     #[serde(default)]
     pub backend: Backend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<BTreeSet<Grant>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vencord: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -176,6 +178,7 @@ impl Toggle {
 pub enum Status {
     Shipped,
     Planned,
+    Native,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

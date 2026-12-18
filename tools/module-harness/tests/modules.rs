@@ -1,3 +1,9 @@
+#[path = "../../../modules/links-embeds/tests/harness.rs"]
+mod links_embeds;
+#[path = "../../../modules/media-viewer/tests/harness.rs"]
+mod media_viewer;
+#[path = "../../../modules/message-actions/tests/harness.rs"]
+mod message_actions;
 #[path = "../../../modules/message-logger/tests/harness.rs"]
 mod message_logger;
 #[path = "../../../modules/privacy-shield/tests/harness.rs"]

@@ -79,6 +79,7 @@ fn example() -> Toggle {
         upstream: None,
         backend: Backend::Module,
         vencord: Vec::new(),
+        grants: None,
         import: BTreeMap::new(),
     }
 }
@@ -212,6 +213,7 @@ fn planned(entry: &Value, grants: &BTreeSet<Grant>) -> Option<Toggle> {
         }),
         backend: Backend::Module,
         vencord: Vec::new(),
+        grants: None,
         import: BTreeMap::new(),
     })
 }
@@ -244,6 +246,7 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
             grants,
         },
         vencord: Vec::new(),
+        grants: None,
         import: BTreeMap::new(),
     }))
 }

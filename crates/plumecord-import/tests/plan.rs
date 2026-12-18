@@ -67,6 +67,16 @@ fn index() -> Index {
                         "risk": ["cosmetic"],
                         "default": false,
                         "status": "planned"
+                    },
+                    {
+                        "id": "ImageZoom",
+                        "title": "Image zoom",
+                        "description": "",
+                        "shows": "Discord's media viewer zooms images itself. Open an image, then press Zoom In.",
+                        "risk": ["cosmetic"],
+                        "default": false,
+                        "status": "native",
+                        "vencord": ["ImageZoom", "Zoomify"]
                     }
                 ]
             },
@@ -395,4 +405,35 @@ fn report_renders_sections_in_order() {
         render(&run(&setup).report),
         "## Needs your confirmation\n- Paid themes (Chat)\n\n## Turned on\n- Mark all read (Chat)\n\n## Themes\n- The import downloads your themes from themes.example\n- https://themes.example/a.css: added during the import\n- Plumecord turns the theme on once it is added\n- A theme that could not be added stays under Plumecord Settings, Themes, where Add tries again\n- QuickCSS is not imported\n"
     );
+}
+
+#[test]
+fn native_plugin_is_listed_as_built_in() {
+    let on = run(&setup(&[
+        ("ReadAll", true, json!({})),
+        ("ImageZoom", true, json!({ "zoom": 2, "size": 100 })),
+    ]));
+    assert_eq!(
+        lines(&on, "Built into Discord"),
+        [
+            "Image zoom (Chat): Discord's media viewer zooms images itself. Open an image, then press Zoom In"
+        ]
+    );
+    assert_eq!(change(&on, "ImageZoom"), None);
+    assert_eq!(on.confirm, []);
+    assert!(on.settings.is_empty());
+    assert!(!on.pending.plugins.contains_key("ImageZoom"));
+    assert_eq!(lines(&on, "Coming in a later update"), [""; 0]);
+    assert_eq!(lines(&on, "Not in Plumecord"), [""; 0]);
+    assert_eq!(lines(&on, "Settings not carried over"), [""; 0]);
+    assert!(render(&on.report).starts_with(
+        "## Turned on\n- Mark all read (Chat)\n\n## Built into Discord\n- Image zoom (Chat): "
+    ));
+
+    let alias = run(&setup(&[("Zoomify", true, json!({}))]));
+    assert_eq!(lines(&alias, "Built into Discord").len(), 1);
+
+    let off = run(&setup(&[("ImageZoom", false, json!({ "zoom": 2 }))]));
+    assert_eq!(off.report, []);
+    assert_eq!(off.changes, []);
 }

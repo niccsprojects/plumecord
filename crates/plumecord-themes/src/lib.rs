@@ -51,6 +51,23 @@ mod tests {
     }
 
     #[test]
+    fn midnight_and_darker_are_discords_tables() {
+        let at = |table: &[u32; tokens::TOKENS.len()], name: &str| {
+            Color::from_rgba_u32(table[tokens::TOKENS.binary_search(&name).unwrap()]).to_hex()
+        };
+        for name in [
+            "background-base-low",
+            "background-base-lowest",
+            "app-frame-background",
+        ] {
+            assert_eq!(at(&tokens::MIDNIGHT, name), "#000000", "{name}");
+        }
+        assert_eq!(at(&tokens::MIDNIGHT, "chat-background-default"), "#101013");
+        assert_eq!(at(&tokens::DARKER, "background-base-low"), "#202024");
+        assert_eq!(at(&tokens::DARKER, "background-brand"), "#5865f2");
+    }
+
+    #[test]
     fn light_differs_from_dark() {
         let dark = phoenix_default("background-base-low", ThemeMode::Dark).unwrap();
         let light = phoenix_default("background-base-low", ThemeMode::Light).unwrap();

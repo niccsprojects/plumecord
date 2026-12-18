@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Report {
     pub colors: usize,
+    pub derived: Vec<String>,
+    pub base: Option<String>,
+    pub base_colors: usize,
     pub roundness: bool,
     pub font: Option<String>,
     pub code_font: Option<String>,
@@ -38,6 +41,16 @@ impl Report {
         let mut items: Vec<String> = counted(self.colors, "color", "colors")
             .into_iter()
             .collect();
+        items.extend(counted(
+            self.derived.len(),
+            "color read from rules for Discord's web app",
+            "colors read from rules for Discord's web app",
+        ));
+        items.extend(
+            self.base
+                .iter()
+                .map(|base| format!("Discord's {base} theme underneath")),
+        );
         if self.roundness {
             items.push("corner roundness".to_owned());
         }

@@ -53,6 +53,7 @@ pub enum Target {
     ModuleSwitch { plugin: String, key: String },
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToggleRow {
     pub id: String,
@@ -64,6 +65,7 @@ pub struct ToggleRow {
     pub confirm_on: bool,
     pub has_settings: bool,
     pub enabled: bool,
+    pub built_in: bool,
     pub target: Target,
 }
 
@@ -115,6 +117,13 @@ fn shipped(module: &Module) -> impl Iterator<Item = &Toggle> {
         .toggles
         .iter()
         .filter(|toggle| toggle.status == Status::Shipped)
+}
+
+fn native(module: &Module) -> impl Iterator<Item = &Toggle> {
+    module
+        .toggles
+        .iter()
+        .filter(|toggle| toggle.status == Status::Native)
 }
 
 fn backing<'a>(module: &'a Module, toggle: &'a Toggle) -> (&'a str, &'a BTreeSet<Grant>) {
@@ -251,12 +260,32 @@ fn row(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleRow {
             (view.on || view.error.is_some())
                 && (toggle.backend != Backend::Module || switch_on(view, toggle))
         }),
+        built_in: false,
         target: match &toggle.backend {
             Backend::Module => Target::ModuleSwitch {
                 plugin: module.id.0.clone(),
                 key: toggle.id.0.clone(),
             },
             Backend::SunbirdPlugin { name, .. } => Target::Plugin(name.clone()),
+        },
+    }
+}
+
+fn built_in_row(module: &Module, toggle: &Toggle) -> ToggleRow {
+    ToggleRow {
+        id: toggle.id.0.clone(),
+        title: toggle.title.clone(),
+        description: toggle.shows.clone(),
+        risks: Vec::new(),
+        state: ToggleState::Off,
+        credit: None,
+        confirm_on: false,
+        has_settings: false,
+        enabled: false,
+        built_in: true,
+        target: Target::ModuleSwitch {
+            plugin: module.id.0.clone(),
+            key: toggle.id.0.clone(),
         },
     }
 }
@@ -286,7 +315,11 @@ pub fn cards(snapshot: &Snapshot<'_>, query: &str) -> Vec<ModuleCard> {
         .index
         .modules
         .iter()
-        .filter(|module| shipped(module).any(|toggle| hit(module, toggle, query)))
+        .filter(|module| {
+            shipped(module)
+                .chain(native(module))
+                .any(|toggle| hit(module, toggle, query))
+        })
         .map(|module| {
             let rows: Vec<_> = shipped(module)
                 .map(|toggle| row(snapshot, module, toggle))
@@ -321,6 +354,11 @@ pub fn page(snapshot: &Snapshot<'_>, module: &str, query: &str) -> Option<Vec<To
         shipped(module)
             .filter(|toggle| hit(module, toggle, query))
             .map(|toggle| row(snapshot, module, toggle))
+            .chain(
+                native(module)
+                    .filter(|toggle| hit(module, toggle, query))
+                    .map(|toggle| built_in_row(module, toggle)),
+            )
             .collect(),
     )
 }
@@ -358,6 +396,9 @@ pub fn calls(snapshot: &Snapshot<'_>, target: &Target, on: bool) -> Vec<Call> {
     };
     let view = snapshot.plugin(plugin);
     let module = snapshot.module(plugin);
+    if module.is_some_and(|module| native(module).any(|toggle| toggle.id.as_str() == key)) {
+        return Vec::new();
+    }
     let running = view.is_some_and(|view| view.on);
     let set = Call::SetSwitch {
         plugin: plugin.clone(),
