@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use phoenix_themes::Hsla;
 
@@ -31,12 +32,15 @@ fn neutral(shade: usize) -> Option<Color> {
         .and_then(|(_, hex)| color(hex))
 }
 
+fn greys() -> &'static [Color] {
+    static GREYS: OnceLock<Vec<Color>> = OnceLock::new();
+    GREYS.get_or_init(|| (1..=SHADES).filter_map(neutral).collect())
+}
+
 #[must_use]
 pub fn is_neutral(default: Color) -> bool {
     let opaque = default.with_alpha(255);
-    opaque != Color::WHITE
-        && opaque != Color::rgb(0, 0, 0)
-        && (1..=SHADES).any(|shade| neutral(shade) == Some(opaque))
+    opaque != Color::WHITE && opaque != Color::rgb(0, 0, 0) && greys().contains(&opaque)
 }
 
 #[must_use]
@@ -52,11 +56,6 @@ pub fn tint(default: Color, pick: Color, base: Color) -> Color {
 
 #[must_use]
 pub fn sheet(pick: Color) -> String {
-    let greys: Vec<Color> = (1..=SHADES).filter_map(neutral).collect();
-    let grey = |default: Color| {
-        let opaque = default.with_alpha(255);
-        opaque != Color::WHITE && opaque != Color::rgb(0, 0, 0) && greys.contains(&opaque)
-    };
     let mut css = String::new();
     for (class, table, base) in [
         (".theme-dark", &DARK, DARK_BASE),
@@ -69,7 +68,7 @@ pub fn sheet(pick: Color) -> String {
         css.push_str(" {\n");
         for (name, packed) in TOKENS.iter().zip(table) {
             let default = Color::from_rgba_u32(*packed);
-            if grey(default) {
+            if is_neutral(default) {
                 let _ = writeln!(css, "  --{name}: {};", tint(default, pick, base).to_hex());
             }
         }

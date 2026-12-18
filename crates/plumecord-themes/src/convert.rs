@@ -6,11 +6,13 @@ use phoenix_themes::css::{parse_css, resolve_all_vars};
 use phoenix_themes::{Color, ThemeMeta, ThemeMode, ThemeSpec};
 
 use crate::imports::{Flat, Outcome, emoji_set};
+use crate::link::authority as host;
 use crate::read::{declarations, statements};
 use crate::report::Report;
 use crate::scope::{
     Cond, Flavor, Scope, container, global_mode, media_mode, split_top, surface, surface_family,
 };
+use crate::text::shown;
 use crate::{evaluate, is_token, tokens, web_primitives};
 
 pub const LEGACY: [(&str, &str); 6] = [
@@ -91,7 +93,6 @@ const LAYOUT_PREFIXES: [&str; 12] = [
     "border-radius",
 ];
 const MODES: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
-const MAX_SHOWN: usize = 64;
 const SURFACE: &str = "surface ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -596,42 +597,6 @@ fn font(
         None => push_new(&mut report.missing_fonts, shown(&family)),
     }
     None
-}
-
-pub fn host(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host);
-    host.to_ascii_lowercase()
-}
-
-#[must_use]
-pub fn shown(text: &str) -> String {
-    text.chars()
-        .filter(|&c| !c.is_control() && !invisible(c))
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(MAX_SHOWN)
-        .collect::<String>()
-        .trim_end()
-        .to_owned()
-}
-
-const fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-    )
 }
 
 fn push_new(list: &mut Vec<String>, item: String) {

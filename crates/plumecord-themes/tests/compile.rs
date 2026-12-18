@@ -1,0 +1,565 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use phoenix_themes::ThemeSpec;
+use plumecord_themes::compile::{COMPILER, Caps, MAX_RULES, compile, header, shown};
+use plumecord_themes::derive::{PAIRS, contrast, darker, low_contrast, resolve};
+use plumecord_themes::mapping::{Cap, SLOTS, Support, slot};
+use plumecord_themes::slots::{COLORS, CORNERS, HIDEABLE};
+use plumecord_themes::text::plain;
+use plumecord_themes::theme::{FORMAT, Theme, merge, parse};
+use plumecord_themes::tint::is_neutral;
+use plumecord_themes::{Color, ThemeMode, is_token, tokens};
+
+const SHA: &str = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12";
+
+const fn none(_: &str) -> Option<String> {
+    None
+}
+
+fn all(family: &str) -> Option<String> {
+    (!family.is_empty()).then(|| family.to_owned())
+}
+
+fn read(text: &str) -> Theme {
+    parse(text.as_bytes()).unwrap()
+}
+
+fn fixture(name: &str) -> Theme {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/themes")
+        .join(name)
+        .join("theme.toml");
+    parse(&fs::read(path).unwrap()).unwrap()
+}
+
+fn resolved(css: &str, mode: ThemeMode) -> BTreeMap<String, Color> {
+    ThemeSpec::parse_css(css).resolve(mode).tokens
+}
+
+fn at(table: &[u32; tokens::TOKENS.len()], name: &str) -> Color {
+    Color::from_rgba_u32(table[tokens::TOKENS.binary_search(&name).unwrap()])
+}
+
+fn element_rules(css: &str) -> Vec<&str> {
+    css.lines()
+        .filter(|line| line.starts_with('#') && line.contains('{'))
+        .collect()
+}
+
+fn schema_keys() -> Vec<String> {
+    let mut keys: Vec<String> = COLORS.iter().map(|key| (*key).to_owned()).collect();
+    keys.push("shape.radius".to_owned());
+    keys.extend(CORNERS.iter().map(|name| format!("shape.corners.{name}")));
+    for key in [
+        "type.font",
+        "type.code-font",
+        "type.size",
+        "density.messages",
+        "density.lists",
+        "wallpaper.image",
+        "wallpaper.data",
+        "wallpaper.area",
+        "wallpaper.fit",
+        "wallpaper.dim",
+        "wallpaper.blur",
+        "wallpaper.surfaces",
+        "effects.accent-gradient",
+        "effects.background-gradient",
+        "layout.panels",
+        "layout.gap",
+        "layout.server-list",
+        "layout.member-list",
+        "layout.channel-list-width",
+        "layout.member-list-width",
+        "layout.chat-max-width",
+        "layout.messages",
+        "layout.header.height",
+        "layout.composer.floating",
+    ] {
+        keys.push(key.to_owned());
+    }
+    keys.extend(HIDEABLE.iter().map(|name| format!("layout.hide.{name}")));
+    keys
+}
+
+fn everything() -> Theme {
+    let mut text = String::from("plumecord-theme = 1\nname = \"All\"\n");
+    let mut table = "";
+    for (index, key) in COLORS.iter().enumerate() {
+        let (owner, name) = key.split_once('.').unwrap();
+        if owner != table {
+            let _ = writeln!(text, "[{owner}]");
+            table = owner;
+        }
+        let _ = writeln!(
+            text,
+            "{name} = \"#{:02x}{:02x}40\"",
+            index * 4,
+            250 - index * 3
+        );
+    }
+    text.push_str("[shape]\nradius = 1.5\n[shape.corners]\n");
+    for name in CORNERS {
+        let _ = writeln!(text, "{name} = 12");
+    }
+    let hide: Vec<String> = HIDEABLE.iter().map(|name| format!("\"{name}\"")).collect();
+    let _ = write!(
+        text,
+        "[layout]\npanels = \"floating\"\ngap = 10\nserver-list = \"right\"\nmember-list = \"left\"\nchannel-list-width = 200\nmember-list-width = 300\nchat-max-width = 900\nmessages = \"compact\"\nhide = [{}]\n[layout.header]\nheight = 56\n[layout.composer]\nfloating = true\n",
+        hide.join(", ")
+    );
+    read(&text)
+}
+
+#[test]
+fn every_schema_key_has_a_slot() {
+    let keys = schema_keys();
+    for key in &keys {
+        assert!(slot(key).is_some(), "{key}");
+    }
+    for (index, slot) in SLOTS.iter().enumerate() {
+        assert!(keys.iter().any(|key| key == slot.key), "{}", slot.key);
+        assert!(
+            SLOTS[..index].iter().all(|other| other.key != slot.key),
+            "{} twice",
+            slot.key
+        );
+        for name in slot.tokens {
+            assert!(is_token(name), "{} names {name}", slot.key);
+        }
+        for (selector, property) in slot.rules {
+            assert!(selector.starts_with('#') && !property.is_empty());
+        }
+        if let Support::No(_) = slot.support {
+            assert!(
+                slot.tokens.is_empty() && slot.rules.is_empty(),
+                "{}",
+                slot.key
+            );
+        }
+    }
+    for key in [
+        "layout.server-list",
+        "layout.member-list",
+        "layout.channel-list-width",
+        "layout.messages",
+        "type.size",
+        "density.messages",
+    ] {
+        assert!(
+            matches!(slot(key).unwrap().support, Support::No(_)),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        slot("type.font").unwrap().support,
+        Support::Needs(Cap::Fonts)
+    );
+    assert_eq!(
+        Support::No(plumecord_themes::mapping::Why::NoHook),
+        slot("status.streaming").unwrap().support
+    );
+}
+
+#[test]
+fn palette_only_theme_sets_every_token() {
+    let theme = fixture("palette-only");
+    let css = compile(&theme, SHA, &none);
+    let dark = resolved(&css, ThemeMode::Dark);
+    let table = resolve(&theme);
+    for (name, packed) in tokens::TOKENS.iter().zip(&table) {
+        assert!(css.contains(&format!("  --{name}: ")), "{name}");
+        assert_eq!(
+            dark.get(*name),
+            Some(&Color::from_rgba_u32(*packed)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        at(&table, "background-brand"),
+        theme.colors["palette.accent"]
+    );
+    assert_eq!(at(&table, "text-default"), theme.colors["palette.text"]);
+    assert_eq!(
+        at(&table, "chat-background-default"),
+        theme.colors["palette.background"]
+    );
+    assert_eq!(
+        at(&table, "background-surface-high"),
+        theme.colors["palette.surface"]
+    );
+    assert_eq!(element_rules(&css), Vec::<&str>::new());
+}
+
+#[test]
+fn background_keeps_the_grey_steps() {
+    let theme = read("plumecord-theme = 1\n[palette]\nbackground = \"#20304a\"\n");
+    let table = resolve(&theme);
+    let pick = Color::rgb(0x20, 0x30, 0x4a).to_hsla();
+    let anchor = at(&tokens::DARK, "chat-background-default").to_hsla().l;
+    let mut tinted = 0;
+    for (index, packed) in tokens::DARK.iter().enumerate() {
+        let default = Color::from_rgba_u32(*packed);
+        let out = Color::from_rgba_u32(table[index]);
+        if !is_neutral(default) {
+            assert_eq!(out, default, "{}", tokens::TOKENS[index]);
+            continue;
+        }
+        tinted += 1;
+        let step = default.to_hsla().l - anchor;
+        let expected = (pick.l + step).clamp(0.0, 1.0);
+        assert!(
+            (out.to_hsla().l - expected).abs() < 0.01,
+            "{}",
+            tokens::TOKENS[index]
+        );
+        assert_eq!(out.a, default.a);
+    }
+    assert!(tinted > 20);
+    let lower = at(&table, "background-base-lower").to_hsla().l;
+    let low = at(&table, "background-base-low").to_hsla().l;
+    assert!(lower < low);
+}
+
+#[test]
+fn named_slot_beats_palette_and_tokens_beat_both() {
+    let theme = read(
+        "plumecord-theme = 1\n[palette]\ntext = \"#aaaaaa\"\n[text]\nnormal = \"#bbbbbb\"\n[tokens]\ntext-default = \"#cccccc\"\n",
+    );
+    let table = resolve(&theme);
+    assert_eq!(at(&table, "text-default"), Color::rgb(0xcc, 0xcc, 0xcc));
+    assert_eq!(
+        at(&table, "interactive-text-default"),
+        Color::rgb(0xbb, 0xbb, 0xbb)
+    );
+    assert_eq!(at(&table, "icon-default"), Color::rgb(0xaa, 0xaa, 0xaa));
+}
+
+#[test]
+fn derived_steps_are_as_pinned() {
+    let theme = read(
+        "plumecord-theme = 1\n[palette]\nbackground = \"#101418\"\ntext = \"#e0e4ea\"\naccent = \"#2f81f7\"\nborder = \"#ffffff20\"\n",
+    );
+    let table = resolve(&theme);
+    let text = Color::rgb(0xe0, 0xe4, 0xea);
+    let background = at(&table, "chat-background-default");
+    assert_eq!(background, Color::rgb(0x10, 0x14, 0x18));
+    assert_eq!(at(&table, "text-muted"), text.mix(background, 0.4));
+    assert_eq!(at(&table, "text-strong"), text.mix(Color::WHITE, 0.3));
+    let accent = Color::rgb(0x2f, 0x81, 0xf7);
+    assert_eq!(
+        at(&table, "control-primary-background-hover"),
+        darker(accent, 0.08)
+    );
+    assert_eq!(
+        at(&table, "control-primary-background-active"),
+        darker(accent, 0.16)
+    );
+    assert_eq!(at(&table, "mention-background"), accent.with_alpha(0x3d));
+    assert_eq!(
+        at(&table, "message-highlight-background-hover"),
+        accent.with_alpha(0x1f)
+    );
+    let lightness = |color: Color| plumecord_themes::derive::oklab(color)[0];
+    assert!((lightness(accent) - lightness(darker(accent, 0.08)) - 0.08).abs() < 0.01);
+    assert_eq!(
+        at(&table, "control-primary-text-default"),
+        Color::rgb(0, 0, 0)
+    );
+    let deep = read("plumecord-theme = 1\n[palette]\naccent = \"#1f3a8a\"\n");
+    assert_eq!(
+        at(&resolve(&deep), "control-primary-text-default"),
+        Color::WHITE
+    );
+    let yellow = read("plumecord-theme = 1\n[palette]\naccent = \"#ffe14d\"\n");
+    assert_eq!(
+        at(&resolve(&yellow), "control-primary-text-default"),
+        Color::rgb(0, 0, 0)
+    );
+    assert_eq!(
+        at(&table, "border-subtle"),
+        Color::rgba(255, 255, 255, 0x20)
+    );
+    assert_eq!(
+        at(&table, "border-strong"),
+        Color::rgba(255, 255, 255, 0x40)
+    );
+    let light = read("plumecord-theme = 1\nbase = \"light\"\n[palette]\ntext = \"#303030\"\n");
+    let dark_text = Color::rgb(0x30, 0x30, 0x30);
+    assert_eq!(
+        at(&resolve(&light), "text-strong"),
+        dark_text.mix(Color::rgb(0, 0, 0), 0.3)
+    );
+}
+
+#[test]
+fn base_tables_are_used() {
+    for (base, table) in [
+        ("dark", &tokens::DARK),
+        ("darker", &tokens::DARKER),
+        ("midnight", &tokens::MIDNIGHT),
+        ("light", &tokens::LIGHT),
+    ] {
+        let theme = read(&format!("plumecord-theme = 1\nbase = \"{base}\"\n"));
+        assert_eq!(&resolve(&theme), table, "{base}");
+    }
+    assert_eq!(resolve(&read("plumecord-theme = 1\n")), tokens::DARK);
+}
+
+#[test]
+fn floating_panels_write_their_rules() {
+    let theme = read(
+        "plumecord-theme = 1\n[shape.corners]\npanels = 14\n[layout]\npanels = \"floating\"\ngap = 6\n",
+    );
+    let css = compile(&theme, SHA, &none);
+    let rules = element_rules(&css);
+    for panel in [
+        "#rail-scroll",
+        "#sidebar-nav",
+        "#chat-pane",
+        "#app-right-side-panel",
+    ] {
+        let rule = rules
+            .iter()
+            .find(|rule| rule.starts_with(&format!("{panel} {{")))
+            .unwrap();
+        for part in [
+            "margin-block: 6px;",
+            "margin-inline-start: 6px;",
+            "border-radius: 14px;",
+            "overflow: hidden;",
+            "background: #",
+        ] {
+            assert!(rule.contains(part), "{rule}");
+        }
+    }
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.starts_with("#app-body { background: #")
+                && rule.contains("padding-inline-end: 6px;"))
+    );
+    assert!(rules.contains(&"#user-panels-card { border-radius: 14px; }"));
+    assert_eq!(
+        element_rules(&compile(
+            &read("plumecord-theme = 1\n[layout]\npanels = \"attached\"\ngap = 6\n"),
+            SHA,
+            &none
+        )),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn hidden_pieces_write_display_none() {
+    let names: Vec<String> = HIDEABLE.iter().map(|name| format!("\"{name}\"")).collect();
+    let theme = read(&format!(
+        "plumecord-theme = 1\n[layout]\nhide = [{}]\n",
+        names.join(", ")
+    ));
+    let css = compile(&theme, SHA, &none);
+    for selector in [
+        "#channel-header-topic",
+        "#gift-button-mount",
+        "#help-link",
+        "#user-panel-settings",
+    ] {
+        assert!(
+            css.contains(&format!("{selector} {{ display: none; }}")),
+            "{selector}"
+        );
+    }
+    assert_eq!(element_rules(&css).len(), HIDEABLE.len());
+}
+
+#[test]
+fn compiled_css_never_carries_theme_text() {
+    let theme = fixture("hostile");
+    let css = compile(&theme, SHA, &all);
+    let (comment, rest) = css.split_once("*/").unwrap();
+    assert!(comment.starts_with("/**\n"));
+    assert!(!comment.contains('\u{202e}'));
+    for line in comment
+        .lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+    {
+        assert!(line.starts_with(" * @"), "{line}");
+    }
+    assert_eq!(
+        comment
+            .lines()
+            .filter(|line| line.starts_with(" * @plumecord"))
+            .count(),
+        1
+    );
+    for bad in [
+        "url(",
+        "@import",
+        "*/",
+        "evil",
+        "red;",
+        "body",
+        "!important",
+    ] {
+        assert!(!rest.contains(bad), "{bad} in\n{rest}");
+    }
+    for line in rest.lines() {
+        let fine = line.starts_with("  --")
+            || line == "}"
+            || line == " */"
+            || line.is_empty()
+            || line.ends_with(" {")
+            || (line.starts_with('#') && line.ends_with(" }") && line.matches('{').count() == 1)
+            || line.starts_with("@font-face { font-family: \"gg sans");
+        assert!(fine, "{line}");
+    }
+    for face in rest.lines().filter(|line| line.starts_with("@font-face")) {
+        let family = face
+            .split("local(\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert_eq!(plain(family).as_deref(), Some(family));
+    }
+    let shown = shown(&theme, &Caps::ALL, &all);
+    assert!(shown.skipped >= 3, "{:?}", theme.skipped);
+}
+
+#[test]
+fn missing_capabilities_are_reported_not_dropped() {
+    let theme = read(&format!(
+        "plumecord-theme = 1\n[chat]\nheader = \"#202020\"\n[wallpaper]\nimage = \"{SHA}\"\n[effects.accent-gradient]\nfrom = \"#ff0000\"\nto = \"#00ff00\"\n[type]\nfont = \"Figtree\"\n[layout]\npanels = \"floating\"\nserver-list = \"right\"\n"
+    ));
+    let caps = Caps {
+        tokens: true,
+        element_rules: false,
+        fonts: false,
+        gradients: false,
+        wallpaper: false,
+    };
+    let report = shown(&theme, &caps, &all);
+    let labels: Vec<&str> = report.left_out.iter().map(|(label, _)| *label).collect();
+    assert_eq!(
+        labels,
+        [
+            "Chat header",
+            "Font",
+            "Wallpaper",
+            "Accent gradient",
+            "Floating panels",
+            "Server list side"
+        ]
+    );
+    assert_eq!(report.left_out[0].1, Cap::ElementRules.to_string());
+    assert_eq!(
+        report.left_out[5].1,
+        "This Discord build has no place for this"
+    );
+    assert_eq!(
+        report.lines(),
+        [
+            "Not shown on this Discord build: Chat header, Font, Wallpaper, Accent gradient, Floating panels, Server list side"
+        ]
+    );
+    let css = compile(&theme, SHA, &all);
+    for part in [
+        "#channel-header { background: #202020; }",
+        "#chat-pane {",
+        "--plumecord-wallpaper:",
+        "--plumecord-accent-gradient: #ff0000 #00ff00 180;",
+        "src: local(\"Figtree\")",
+    ] {
+        assert!(css.contains(part), "{part}");
+    }
+    let fine = shown(&theme, &Caps::ALL, &none);
+    assert_eq!(
+        fine.lines(),
+        [
+            "Not shown on this Discord build: Server list side",
+            "Font Figtree is not installed"
+        ]
+    );
+    assert!(!compile(&theme, SHA, &none).contains("@font-face"));
+    let counted = shown(
+        &read("plumecord-theme = 1\nfuture = 1\n[shape]\nradius = 7\n"),
+        &Caps::ALL,
+        &none,
+    );
+    assert_eq!(
+        counted.lines(),
+        [
+            "Skipped 1 value that is not valid",
+            "Kept but not used: 1 setting from a newer Plumecord"
+        ]
+    );
+}
+
+#[test]
+fn look_over_theme_compiles_as_merge() {
+    let theme = fixture("full");
+    let look = read(
+        "plumecord-theme = 1\n[palette]\naccent = \"#ff8800\"\n[layout]\nchat-max-width = 800\n",
+    );
+    let merged = merge(&theme, &look);
+    let css = compile(&merged, SHA, &all);
+    assert!(css.contains("--background-brand: #ff8800;"));
+    assert!(css.contains("#chat-messages { max-width: 800px;"));
+    assert_eq!(resolve(&merged), resolve(&merge(&theme, &look)));
+}
+
+#[test]
+fn compiled_theme_reads_back_in_sunbird() {
+    for name in ["palette-only", "full", "layout", "hostile"] {
+        let css = compile(&fixture(name), SHA, &all);
+        let spec = ThemeSpec::parse_css(&css);
+        let dark = spec.resolve(ThemeMode::Dark);
+        for token in tokens::TOKENS {
+            assert!(dark.tokens.contains_key(token), "{name}: {token}");
+        }
+        let problems = spec.elements().problems;
+        assert!(problems.is_empty(), "{name}: {problems:?}");
+    }
+    let everything = compile(&everything(), SHA, &all);
+    let problems = ThemeSpec::parse_css(&everything).elements().problems;
+    assert!(problems.is_empty(), "{problems:?}");
+    let radius = ThemeSpec::parse_css(&everything)
+        .resolve(ThemeMode::Dark)
+        .radius_scale;
+    assert_eq!(radius, Some(1.5));
+}
+
+#[test]
+fn header_reads_back() {
+    let css = compile(&fixture("hostile"), SHA, &none);
+    assert_eq!(header(&css), Some((FORMAT, COMPILER, SHA.to_owned())));
+    assert_eq!(header(":root { --x: #fff; }"), None);
+    let odd = compile(&fixture("palette-only"), "not hex! ", &none);
+    assert_eq!(header(&odd), Some((FORMAT, COMPILER, "e".to_owned())));
+}
+
+#[test]
+fn low_contrast_finds_grey_on_grey() {
+    let grey =
+        read("plumecord-theme = 1\n[palette]\nbackground = \"#666666\"\ntext = \"#777777\"\n");
+    let found = low_contrast(&grey);
+    assert!(
+        found
+            .iter()
+            .any(|(front, back, ratio)| *front == "text.normal"
+                && *back == "chat.background"
+                && *ratio < 4.5),
+        "{found:?}"
+    );
+    let crisp = read(
+        "plumecord-theme = 1\n[palette]\nbackground = \"#000000\"\ntext = \"#ffffff\"\naccent = \"#2f81f7\"\n[member-list]\nbackground = \"#000000\"\n",
+    );
+    assert_eq!(low_contrast(&crisp), Vec::new());
+    assert!((contrast(Color::WHITE, Color::rgb(0, 0, 0)) - 21.0).abs() < 0.01);
+    assert_eq!(PAIRS.len(), 9);
+}

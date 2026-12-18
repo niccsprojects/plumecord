@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+pub use crate::link::{Refused, allowed};
 use crate::read::spans;
 
 pub const MAX_FILE: usize = phoenix_themes::import::MAX_THEME_BYTES;
@@ -7,17 +8,6 @@ pub const MAX_FILES: usize = 16;
 pub const MAX_DEPTH: usize = 3;
 pub const MAX_TOTAL: usize = 4 << 20;
 const MAX_WALKED: usize = 256;
-const MAX_HOST: usize = 253;
-const LOCAL_SUFFIXES: [&str; 8] = [
-    "localhost",
-    "local",
-    "lan",
-    "home",
-    "internal",
-    "intranet",
-    "corp",
-    "arpa",
-];
 
 pub const EMOJI_SETS: [&str; 13] = [
     "Apple",
@@ -45,14 +35,6 @@ const FONT_HOSTS: [&str; 5] = [
 ];
 const FONT_FILES: [&str; 4] = [".woff", ".woff2", ".ttf", ".otf"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
-    NotHttps,
-    Local,
-    Relative,
-    Malformed,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Read,
@@ -72,39 +54,6 @@ pub struct Walked {
 pub struct Flat {
     pub css: String,
     pub walked: Vec<Walked>,
-}
-
-pub fn allowed(url: &str) -> Result<(), Refused> {
-    let rest = url.strip_prefix("https://").ok_or(Refused::NotHttps)?;
-    if url.chars().any(|c| c.is_control() || c == ' ') {
-        return Err(Refused::Malformed);
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.contains(['@', '\\']) || authority.starts_with('[') {
-        return Err(Refused::Local);
-    }
-    let host = match authority.rsplit_once(':') {
-        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
-        Some(_) => return Err(Refused::Local),
-        None => authority,
-    };
-    let host = host.to_ascii_lowercase();
-    let host = host.strip_suffix('.').unwrap_or(&host);
-    let last = host.rsplit('.').next().unwrap_or_default();
-    let numeric = last.bytes().all(|byte| byte.is_ascii_digit())
-        || last
-            .strip_prefix("0x")
-            .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let local = !host.contains('.') || LOCAL_SUFFIXES.contains(&last);
-    let malformed = host.len() > MAX_HOST
-        || host.split('.').any(str::is_empty)
-        || !host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if numeric || local || malformed {
-        return Err(Refused::Local);
-    }
-    Ok(())
 }
 
 #[must_use]

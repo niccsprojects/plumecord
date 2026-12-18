@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use phoenix_themes::ThemeSpec;
 use phoenix_themes::css::parse_css;
@@ -12,8 +9,11 @@ use phoenix_themes::import::{ImportError, Imported, delete, save, source_name, t
 use phoenix_themes::store::{read_contained_theme, valid_theme_file};
 use serde::{Deserialize, Serialize};
 
-use crate::convert::{ConvertError, Converted, convert, host, shown};
-use crate::imports::{MAX_FILE, Outcome, Refused, allowed, css_text, emoji_set, flatten};
+use crate::convert::{ConvertError, Converted, convert};
+use crate::imports::{MAX_FILE, Outcome, css_text, emoji_set, flatten};
+use crate::link::{Refused, allowed, authority as host, github_page};
+use crate::store::{open_plain, plain_dir, plain_file, write_atomic};
+use crate::text::shown;
 use crate::{Report, ThemeMode};
 
 pub const LIBRARY: &str = "theme-sources.json";
@@ -23,8 +23,6 @@ const MAX_SUFFIX: usize = 999;
 const MAX_LISTED: usize = 200;
 const LIGHT: &str = "@light ";
 const DARK: &str = "@dark ";
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -420,22 +418,6 @@ fn download(
     Ok(without_bom(text))
 }
 
-fn github_page(url: &str) -> bool {
-    let host = host(url);
-    let path = url
-        .strip_prefix("https://")
-        .and_then(|rest| rest.find(['/', '?', '#']).map(|at| &rest[at..]))
-        .unwrap_or_default();
-    matches!(host.trim_end_matches('.'), "github.com" | "www.github.com")
-        && path
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .split('/')
-            .nth(3)
-            == Some("blob")
-}
-
 fn base_name(source: &str, meta_name: &str) -> String {
     theme_file_name(strip_ext(source, ".json").unwrap_or(source), meta_name)
 }
@@ -512,80 +494,12 @@ fn without_bom(text: String) -> String {
 }
 
 fn open(path: &Path) -> Result<File, AddError> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path).map_err(|_| AddError::Missing)?;
-    let opened = file.metadata().map_err(|_| AddError::Missing)?;
-    if plain_file(&opened) {
-        Ok(file)
-    } else {
-        Err(AddError::Missing)
-    }
+    open_plain(path).map_err(|_| AddError::Missing)
 }
-
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-#[cfg(windows)]
-const UNSAFE_ATTRIBUTES: u32 = 0x0400 | 0x1000 | 0x0004_0000 | 0x0040_0000;
 
 fn plain_folder(folder: &Path) -> bool {
     [Some(folder), folder.parent()].into_iter().all(|dir| {
         dir.and_then(|dir| fs::symlink_metadata(dir).ok())
             .is_some_and(|meta| plain_dir(&meta))
     })
-}
-
-#[cfg(windows)]
-fn plain_dir(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    meta.is_dir() && meta.file_attributes() & UNSAFE_ATTRIBUTES == 0
-}
-
-#[cfg(not(windows))]
-fn plain_dir(meta: &Metadata) -> bool {
-    meta.is_dir()
-}
-
-#[cfg(windows)]
-fn plain_file(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    meta.file_type().is_file() && meta.file_attributes() & UNSAFE_ATTRIBUTES == 0
-}
-
-#[cfg(not(windows))]
-fn plain_file(meta: &Metadata) -> bool {
-    meta.file_type().is_file()
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
-    let mut temp = OsString::from(".");
-    temp.push(name);
-    temp.push(format!(
-        ".{}-{}.tmp",
-        process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temp = path.with_file_name(temp);
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written
 }

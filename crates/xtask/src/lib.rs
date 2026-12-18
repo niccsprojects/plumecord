@@ -9,6 +9,7 @@ pub mod import;
 pub mod module;
 pub mod new_module;
 pub mod patched;
+pub mod probe;
 pub mod reach;
 pub mod release;
 pub mod sunbird;
@@ -62,6 +63,27 @@ pub enum Command {
     ThemeReport(ThemeReportArgs),
     #[command(about = "Regenerate the emoji name table from EmojiReplace and an installed Discord")]
     EmojiNames(EmojiNamesArgs),
+    #[command(about = "Write the probe themes that label every theme area, and print the legend")]
+    ThemeProbe(ThemeProbeArgs),
+    #[command(about = "Compile a Plumecord theme file and print the Sunbird stylesheet")]
+    ThemeCompile(ThemeCompileArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ThemeProbeArgs {
+    #[arg(
+        long,
+        help = "Directory for probe.theme.css and probe-layout.theme.css"
+    )]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ThemeCompileArgs {
+    #[arg(help = "A .theme.toml file")]
+    pub file: PathBuf,
+    #[arg(long, help = "A look to merge over the theme")]
+    pub look: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -382,6 +404,8 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::PhoenixTokens(args) => tokens::generate(args.exe.as_deref()),
         Command::WebPrimitives(args) => themes::web_primitives(&args.css),
         Command::EmojiNames(args) => emoji::generate(&args.from, args.exe.as_deref()),
+        Command::ThemeProbe(args) => probe::theme_probe(&args.out),
+        Command::ThemeCompile(args) => probe::theme_compile(&args.file, args.look.as_deref()),
         Command::ThemeReport(args) => themes::report(
             args.vencord.as_deref(),
             args.imports.as_deref(),
