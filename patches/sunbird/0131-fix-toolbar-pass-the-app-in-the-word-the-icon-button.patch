@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:06:44 +0100
+Subject: [PATCH] fix(toolbar): pass the app in the word the icon button
+ builder reads
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/toolbar.rs | 85 +++++++++++++++++++++++----
+ 1 file changed, 72 insertions(+), 13 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/toolbar.rs b/crates/runtime-desktop/src/toolbar.rs
+index 3fcc7017..1cd73c26 100644
+--- a/crates/runtime-desktop/src/toolbar.rs
++++ b/crates/runtime-desktop/src/toolbar.rs
+@@ -39,16 +39,15 @@ use crate::gpui::{
+    SharedString,
+ };
+ 
+-/// `button(out, id, id_len, icon, tooltip, selected, _, cx) -> out`.
+ type ButtonFn = unsafe extern "C" fn(
+    *mut u8,
+    *const u8,
+    usize,
+    u32,
+    *mut SharedString,
+-   u8,
+-   u8,
+-   *mut c_void,
++   usize,
++   usize,
++   usize,
+ ) -> *mut u8;
+ /// `append(out, &mut toolbar, &mut button) -> out`.
+ type AppendFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
+@@ -69,6 +68,8 @@ static APPEND: OnceLock<AppendFn> = OnceLock::new();
+ static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
+ static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
+ static TOOLBAR_SIZE: AtomicUsize = AtomicUsize::new(0);
++static CX_WORD: AtomicUsize = AtomicUsize::new(0);
++const LEGACY_CX_WORD: usize = 7;
+ static READY: AtomicBool = AtomicBool::new(false);
+ static BUTTONS: RwLock<Vec<HeaderButton>> = RwLock::new(Vec::new());
+ static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+@@ -99,6 +100,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+             return;
+          },
+       };
++   let cx_word = match builder_cx_word(image, found.button) {
++      Ok(word) => word,
++      Err(err) => {
++         log::warn!("header buttons: {err}, none are drawn");
++         return;
++      },
++   };
++   CX_WORD.store(cx_word, Ordering::Release);
+    MEMBERS_ID.store(found.members_id, Ordering::Release);
+    ON_CLICK.store(found.on_click, Ordering::Release);
+    TOOLBAR_SIZE.store(found.toolbar_size, Ordering::Release);
+@@ -116,6 +125,30 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    READY.store(hooked, Ordering::Release);
+ }
+ 
++fn builder_cx_word(image: &Image<'static>, button: usize) -> Result<usize, String> {
++   if !crate::X86_CODE {
++      return Ok(LEGACY_CX_WORD);
++   }
++   let words = phoenix_hook::x86::stack_arity(image, button)
++      .map_err(|err| format!("the button builder's arguments are unreadable ({err})"))?;
++   cx_word(words).ok_or_else(|| format!("the button builder reads {words} argument words"))
++}
++
++const fn cx_word(words: usize) -> Option<usize> {
++   match words {
++      7 | 8 => Some(words - 1),
++      _ => None,
++   }
++}
++
++fn tail_words(cx: usize) -> (usize, usize) {
++   if CX_WORD.load(Ordering::Acquire) == LEGACY_CX_WORD {
++      (0, cx)
++   } else {
++      (cx, 0)
++   }
++}
++
+ /// Hooks `target` with `detour` and stores its original in `slot`.
+ fn hook<F: Copy + crate::arity::Arity>(
+    image: &Image<'static>,
+@@ -189,16 +222,20 @@ unsafe extern "C" fn button_detour(
+    id_len: usize,
+    icon: u32,
+    tooltip: *mut SharedString,
+-   selected: u8,
+-   flag: u8,
+-   cx: *mut c_void,
++   selected: usize,
++   seventh: usize,
++   eighth: usize,
+ ) -> *mut u8 {
+    if id as usize == MEMBERS_ID.load(Ordering::Acquire) {
+-      APP.set(cx as usize);
++      APP.set(if CX_WORD.load(Ordering::Acquire) == LEGACY_CX_WORD {
++         eighth
++      } else {
++         seventh
++      });
+    }
+    let button = *BUTTON.wait();
+    // SAFETY: forwards the builder's own arguments.
+-   unsafe { button(out, id, id_len, icon, tooltip, selected, flag, cx) }
++   unsafe { button(out, id, id_len, icon, tooltip, selected, seventh, eighth) }
+ }
+ 
+ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut u8) -> *mut u8 {
+@@ -214,7 +251,7 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut
+       .unwrap_or_else(PoisonError::into_inner)
+       .clone();
+    for button in &buttons {
+-      let _ = std::panic::catch_unwind(|| add(toolbar, button, cx as *mut c_void));
++      let _ = std::panic::catch_unwind(|| add(toolbar, button, cx));
+    }
+    toolbar
+ }
+@@ -222,7 +259,7 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut
+ /// Builds `button` like the member list button and adds it to `toolbar`,
+ /// which `append` pushes into in place before moving it to a separate return
+ /// slot.
+-fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
++fn add(toolbar: *mut u8, button: &HeaderButton, cx: usize) {
+    let (Some(build), Some(append)) = (BUTTON.get(), APPEND.get()) else {
+       return;
+    };
+@@ -230,6 +267,7 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
+    let mut raw = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
+    let mut out = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
+    let mut tooltip = SharedString::from_str(&button.label);
++   let (seventh, eighth) = tail_words(cx);
+    // SAFETY: Discord's builder with the member list button's argument
+    // shapes; it moves `tooltip` into the button and writes at most the
+    // decoded button size, which fits `raw`.
+@@ -241,8 +279,8 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
+          u32::from(button.icon),
+          &raw mut tooltip,
+          0,
+-         0,
+-         cx,
++         seventh,
++         eighth,
+       );
+    }
+    // `tooltip` now belongs to the button, which has no Drop of ours to run.
+@@ -304,3 +342,24 @@ fn worker() -> &'static mpsc::Sender<u64> {
+       tx
+    })
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn the_app_is_the_last_word_the_builder_reads() {
++      assert_eq!(cx_word(7), Some(6));
++      assert_eq!(cx_word(8), Some(LEGACY_CX_WORD));
++      assert_eq!(cx_word(6), None);
++      assert_eq!(cx_word(9), None);
++   }
++
++   #[test]
++   fn a_seven_word_builder_gets_the_app_in_its_seventh_word() {
++      CX_WORD.store(6, Ordering::Release);
++      assert_eq!(tail_words(0xA99), (0xA99, 0));
++      CX_WORD.store(LEGACY_CX_WORD, Ordering::Release);
++      assert_eq!(tail_words(0xA99), (0, 0xA99));
++   }
++}

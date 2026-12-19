@@ -1,0 +1,607 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:16:06 +0100
+Subject: [PATCH] feat(launcher): hold every discord update until a plumecord
+ release lists it
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/helper.rs                |  74 ++++++++--
+ crates/inject/src/main.rs                  | 153 +++++++++++++--------
+ crates/inject/src/update.rs                |   1 -
+ crates/runtime-desktop/src/gpui/general.rs |  34 ++---
+ crates/runtime-desktop/src/lib.rs          |  46 ++++++-
+ 5 files changed, 218 insertions(+), 90 deletions(-)
+
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index fd892840..61bc313a 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -26,6 +26,7 @@ use std::{
+ };
+ 
+ use plumecord_discovery::{
++   PhoenixInstall,
+    compat::Status,
+    helper::{
+       self,
+@@ -33,6 +34,10 @@ use plumecord_discovery::{
+       Response,
+       Start,
+    },
++   hold::{
++      self,
++      HoldState,
++   },
+    startup::{
+       ALWAYS_KEY,
+       HELPER_ARG,
+@@ -55,6 +60,7 @@ use crate::{
+       running,
+       saved_root,
+       select,
++      supported_builds,
+       wide,
+    },
+ };
+@@ -67,6 +73,7 @@ const EVENT_OBJECT_CREATE: u32 = 0x8000;
+ const WINEVENT_SKIPOWNPROCESS: u32 = 0x2;
+ const OBJID_WINDOW: i32 = 0;
+ const CHILDID_SELF: i32 = 0;
++const WM_TIMER: u32 = 0x0113;
+ const WM_APP: u32 = 0x8000;
+ const WM_STOP: u32 = WM_APP + 1;
+ const WM_SEEN: u32 = WM_APP + 2;
+@@ -160,6 +167,8 @@ unsafe extern "system" {
+       flags: u32,
+    ) -> i32;
+    fn UnregisterWait(wait: Handle) -> i32;
++   fn SetTimer(window: Handle, id: usize, milliseconds: u32, timer: *const c_void) -> usize;
++   fn KillTimer(window: Handle, id: usize) -> i32;
+ }
+ 
+ pub fn created_at(process: Handle) -> u64 {
+@@ -280,6 +289,7 @@ struct Helper<'a> {
+    offered:  HashMap<u32, Vanilla>,
+    backoff:  Backoff,
+    launcher: Option<(Child, Handle)>,
++   timer:    usize,
+ }
+ 
+ fn build_of(image: &Path) -> Option<semver::Version> {
+@@ -292,9 +302,9 @@ fn same(a: &Path, b: &Path) -> bool {
+ }
+ 
+ impl Helper<'_> {
+-   fn root(&self) -> Option<PathBuf> {
++   fn install(&self) -> Option<PhoenixInstall> {
+       match select(self.local, saved_root(self.home).as_deref()) {
+-         Selection::Start(install) => install.dir.parent().map(Path::to_owned),
++         Selection::Start(install) => Some(install),
+          Selection::NeedsPhoenix => None,
+       }
+    }
+@@ -321,17 +331,26 @@ impl Helper<'_> {
+       let Some(build) = build_of(&image) else {
+          return;
+       };
+-      let in_channel = self
+-         .root()
+-         .zip(image.parent().and_then(Path::parent))
+-         .is_some_and(|(root, parent)| same(&root, parent));
+-      if !in_channel {
++      let Some(install) = self.install().filter(|install| {
++         install
++            .dir
++            .parent()
++            .zip(image.parent().and_then(Path::parent))
++            .is_some_and(|(root, parent)| same(root, parent))
++      }) else {
+          return;
+-      }
++      };
++      let moved_off = hold::moved_off(
++         self.home,
++         install.channel,
++         &build,
++         &supported_builds(self.home, install.channel),
++      );
+       let start = Start {
+          by_launcher:       helper::started_by_launcher(self.home, pid, created)
+             || has_module(pid, OsStr::new(LOADER)),
+          plumecord_running: Self::plumecord_running(&image, pid),
++         moved_off,
+          age:               Duration::from_nanos(now().saturating_sub(created).saturating_mul(100)),
+          build:             &build,
+       };
+@@ -349,6 +368,9 @@ impl Helper<'_> {
+          &mut self.backoff,
+          seconds,
+       );
++      if moved_off {
++         self.watch_support(!start.by_launcher);
++      }
+       match response {
+          Response::Ignore => {
+             if self.backoff.stopped() && !start.by_launcher && !start.plumecord_running {
+@@ -370,6 +392,40 @@ impl Helper<'_> {
+       }
+    }
+ 
++   fn watch_support(&mut self, now: bool) {
++      if self.timer == 0 {
++         let every = u32::try_from(hold::CHECK_EVERY.as_millis()).unwrap_or(u32::MAX);
++         self.timer = unsafe { SetTimer(ptr::null_mut(), 0, every, ptr::null()) };
++      }
++      if now {
++         self.check_support();
++      }
++   }
++
++   fn timer_fired(&mut self) {
++      if HoldState::load(self.home).is_some_and(|saved| saved.moved_off.is_some())
++         && self.install().is_some()
++      {
++         self.check_support();
++      } else {
++         unsafe { KillTimer(ptr::null_mut(), self.timer) };
++         self.timer = 0;
++      }
++   }
++
++   fn check_support(&self) {
++      if let Err(err) = Command::new(self.home.join(LAUNCHER))
++         .arg(hold::SUPPORT_CHECK_ARG)
++         .current_dir(self.home)
++         .spawn()
++      {
++         log(
++            self.home,
++            &format!("helper: could not ask the launcher about Discord support: {err}"),
++         );
++      }
++   }
++
+    fn offer(&mut self, pid: u32, vanilla: Vanilla) {
+       self.offered.insert(pid, vanilla);
+       std::thread::spawn(move || {
+@@ -487,6 +543,7 @@ pub fn run(local: &Path, home: &Path) -> misstep::Result<()> {
+       offered: HashMap::new(),
+       backoff: Backoff::default(),
+       launcher: None,
++      timer: 0,
+    };
+    let mut msg = Msg {
+       window:  ptr::null_mut(),
+@@ -504,6 +561,7 @@ pub fn run(local: &Path, home: &Path) -> misstep::Result<()> {
+             helper.consider(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
+          },
+          (true, WM_LAUNCHER_DONE) => helper.launcher_done(),
++         (true, WM_TIMER) => helper.timer_fired(),
+          (true, WM_ANSWER) => {
+             helper.answered(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
+          },
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 9a6855e4..33ef92c8 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -84,6 +84,7 @@ mod windows {
+       hold::{
+          self,
+          HoldState,
++         Verdict,
+       },
+       compat::{
+          self,
+@@ -735,6 +736,7 @@ mod windows {
+       if let Some(pid) = wait_pid(&mut args)? {
+          wait_for_exit(pid, Duration::from_secs(15));
+       }
++      let check = args.next_if(|arg| arg == hold::SUPPORT_CHECK_ARG).is_some();
+       let asked_app = discord_arg(&mut args)?;
+       let asked = no_inject(&mut args);
+       if args.peek().is_some_and(|arg| arg == "--uninstall") {
+@@ -764,6 +766,7 @@ mod windows {
+          intended
+       };
+       let explicit = args.next_if(|arg| is_dll(arg));
++      let mut back = false;
+       let (launcher, dll, decided, checked) = if let Some(path) = &explicit {
+          restarted(&phoenix);
+          hold_env(false);
+@@ -782,13 +785,34 @@ mod windows {
+             return Ok(());
+          };
+          let builds = plumecord_discovery::installed_builds(&phoenix);
+-         let (plan, latest) = plan_hold(&home, &conf, &phoenix, &builds, unix_now(), |url| {
+-            crate::http::bytes(url, FEED_TIMEOUT, FEED_CAP)
+-               .inspect_err(|err| {
+-                  log(&home, &format!("discord updates: no answer from Discord's feed: {err}"));
+-               })
+-               .ok()
+-         });
++         let (plan, latest, moved_off) =
++            plan_hold(&home, &conf, &phoenix, &builds, unix_now(), |url| {
++               crate::http::bytes(url, FEED_TIMEOUT, FEED_CAP)
++                  .inspect_err(|err| {
++                     log(&home, &format!("discord updates: no answer from Discord's feed: {err}"));
++                  })
++                  .ok()
++            });
++         back = moved_off.is_some() && plan.verdict != Verdict::MovedOff;
++         if back {
++            log(
++               &home,
++               &format!(
++                  "discord updates: Plumecord supports Discord {} now, so it starts with Plumecord \
++                   again",
++                  phoenix.version
++               ),
++            );
++         }
++         if check && (!back || !discord_open(&phoenix.exe)) {
++            if back && let Some(mut saved) = HoldState::load(&home) {
++               saved.moved_off = None;
++               if let Err(err) = saved.save(&home) {
++                  log(&home, &format!("could not save {}: {err}", hold::STATE));
++               }
++            }
++            return Ok(());
++         }
+          if plan.start != phoenix.version
+             && let Some(older) = builds.into_iter().find(|build| build.version == plan.start)
+          {
+@@ -802,14 +826,20 @@ mod windows {
+             phoenix = older;
+          }
+          let intended = restarted(&phoenix);
+-         let decided = asked.unwrap_or_else(|| decide_launch(&home, &phoenix, intended));
++         let moved = (plan.verdict == Verdict::MovedOff).then_some(Launch::Clean {
++            reason: Reason::Asked,
++            notify: false,
++         });
++         let decided = asked
++            .or(moved)
++            .unwrap_or_else(|| decide_launch(&home, &phoenix, intended));
+          let state = HoldState {
+-            channel: phoenix.channel.name().to_owned(),
+-            running: phoenix.version.clone(),
+-            verdict: plan.verdict,
+-            held:    plan.verdict.holds() && decided == Launch::Inject,
+-            since:   plan.since,
++            channel:   phoenix.channel.name().to_owned(),
++            running:   phoenix.version.clone(),
++            verdict:   plan.verdict,
++            held:      plan.verdict.holds() && decided == Launch::Inject,
+             latest,
++            moved_off: moved_off.filter(|_| plan.verdict == Verdict::MovedOff),
+          };
+          hold_env(state.held);
+          if let Err(err) = state.save(&home) {
+@@ -875,6 +905,11 @@ mod windows {
+          let step = running_step(with_sunbird, stale);
+          let restart = match step {
+             Running::BringForward => false,
++            Running::AskInject if back => ask(&format!(
++               "Plumecord supports Discord {} now.\n\nRestart Discord to use it? A call you are in \
++                will end.",
++               phoenix.version
++            )),
+             Running::AskInject => {
+                !login
+                   && ask(
+@@ -895,7 +930,7 @@ mod windows {
+             // Brings the running Discord forward, or leaves it as the user chose.
+             if with_sunbird {
+                Command::new(exe).args(&args).current_dir(app).spawn()?;
+-            } else if login {
++            } else if login || check {
+                return Ok(());
+             }
+             record(
+@@ -1275,7 +1310,7 @@ mod windows {
+          .map_or(0, |since| since.as_secs())
+    }
+ 
+-   fn supported_builds(home: &Path, channel: DiscordChannel) -> Vec<semver::Version> {
++   pub fn supported_builds(home: &Path, channel: DiscordChannel) -> Vec<semver::Version> {
+       let listed = crate::update::load_state(&home.join(STATE))
+          .ok()
+          .and_then(|state| {
+@@ -1297,10 +1332,11 @@ mod windows {
+       builds: &[PhoenixInstall],
+       now: u64,
+       fetch: impl FnOnce(&str) -> Option<Vec<u8>>,
+-   ) -> (hold::Plan, Option<hold::Latest>) {
++   ) -> (hold::Plan, Option<hold::Latest>, Option<semver::Version>) {
+       let enabled = !conf_off(conf, hold::CONF_KEY);
+-      let saved = HoldState::load(home).filter(|saved| saved.channel == phoenix.channel.name());
++      let saved = HoldState::load_for(home, phoenix.channel);
+       let cached = saved.as_ref().and_then(|saved| saved.latest.clone());
++      let moved_off = saved.and_then(|saved| saved.moved_off);
+       let fresh = cached
+          .as_ref()
+          .is_some_and(|latest| now.abs_diff(latest.checked_at) < hold::CHECK_EVERY.as_secs());
+@@ -1315,16 +1351,21 @@ mod windows {
+          builds.iter().map(|build| build.version.clone()).collect();
+       let plan = hold::plan(&hold::Inputs {
+          enabled,
+-         asked: hold::take_release(home, now),
+          expired: crate::channel::root(&phoenix.dir).is_some_and(hold::build_expired),
+          next: &phoenix.version,
+          installed: &installed,
+          supported: &supported_builds(home, phoenix.channel),
+          latest: latest.as_ref(),
+-         since: saved.map(|saved| saved.since),
+-         now,
++         moved_off: moved_off.as_ref(),
+       });
+-      (plan, latest)
++      (plan, latest, moved_off)
++   }
++
++   fn discord_open(exe: &Path) -> bool {
++      let open = running(exe);
++      let any = !open.is_empty();
++      close(open, false);
++      any
+    }
+ 
+    fn hold_env(held: bool) {
+@@ -1347,8 +1388,8 @@ mod windows {
+       if state.held {
+          format!(
+             "discord updates: HELD on this start with {}={} ({:?}, running {}, Discord's newest \
+-             is {newest}). Turn it off under Plumecord Settings, General, Startup, or with \
+-             {}=false in launcher.conf",
++             is {newest}). Turn it off under Plumecord Settings, Updates, or with {}=false in \
++             launcher.conf",
+             hold::SWITCH_VAR,
+             hold::SWITCH_VALUE,
+             state.verdict,
+@@ -1569,57 +1610,61 @@ mod windows {
+          };
+          assert_eq!(phoenix.version, semver::Version::new(2, 0, 101_700));
+          let builds = plumecord_discovery::installed_builds(&phoenix);
+-         let feed = br#"{"full":{"host_version":[2,0,101700]},"required_update":false}"#;
+-         let (plan, latest) = super::plan_hold(&home, "", &phoenix, &builds, NOW, |url| {
+-            assert!(url.starts_with("https://updates.discord.com/"));
+-            Some(feed.to_vec())
+-         });
++         let feed = br#"{"full":{"host_version":[2,0,101700]},"required_update":true}"#;
++         let (plan, latest, moved_off) =
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, |url| {
++               assert!(url.starts_with("https://updates.discord.com/"));
++               Some(feed.to_vec())
++            });
+          assert_eq!(plan.verdict, Verdict::Holding);
+          assert_eq!(plan.start, semver::Version::new(2, 0, 101_652));
+          assert_eq!(latest.unwrap().version, semver::Version::new(2, 0, 101_700));
++         assert_eq!(moved_off, None);
+ 
+-         let (silent, _) = super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| None);
++         let (silent, ..) = super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| None);
+          assert_eq!(silent.verdict, Verdict::Holding);
+ 
+          let off = "hold_discord_updates=false\n";
+-         let (plan, _) = super::plan_hold(&home, off, &phoenix, &builds, NOW, |_| {
++         let (plan, ..) = super::plan_hold(&home, off, &phoenix, &builds, NOW, |_| {
+             panic!("the feed is not asked while the hold is off")
+          });
+          assert_eq!(plan.verdict, Verdict::Off);
+          assert_eq!(plan.start, phoenix.version);
+ 
+-         hold::note_release(&home, NOW).unwrap();
+-         let (plan, _) =
+-            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
+-         assert_eq!(plan.verdict, Verdict::Asked);
+-         assert_eq!(plan.start, phoenix.version);
+-
+-         let required = br#"{"full":{"host_version":[2,0,101700]},"required_update":true}"#;
+-         let (plan, _) =
+-            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(required.to_vec()));
+-         assert_eq!(plan.verdict, Verdict::Required);
+-
+          HoldState {
+-            channel: "stable".to_owned(),
+-            running: plan.start,
+-            verdict: Verdict::Holding,
+-            held:    true,
+-            since:   NOW - hold::MAX_HOLD.as_secs(),
+-            latest:  hold::parse_latest(feed, NOW),
++            channel:   "stable".to_owned(),
++            running:   semver::Version::new(2, 0, 101_652),
++            verdict:   Verdict::Holding,
++            held:      true,
++            latest:    hold::parse_latest(feed, NOW - 365 * 24 * 60 * 60),
++            moved_off: None,
+          }
+          .save(&home)
+          .unwrap();
+-         let (plan, _) = super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| {
+-            panic!("a fresh answer is not asked for again")
+-         });
+-         assert_eq!(plan.verdict, Verdict::TimedOut);
+-         std::fs::remove_file(home.join(hold::STATE)).unwrap();
++         let (plan, ..) =
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
++         assert_eq!(plan.verdict, Verdict::Holding);
++
++         HoldState::move_off(&home).unwrap();
++         let (plan, _, moved_off) =
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
++         assert_eq!(plan.verdict, Verdict::MovedOff);
++         assert_eq!(plan.start, phoenix.version);
++         assert_eq!(moved_off, Some(semver::Version::new(2, 0, 101_652)));
+ 
+-         std::fs::write(home.join(DISCORD_BUILDS), b"{\"stable\":[\"2.0.101700\"]}").unwrap();
+-         let (plan, _) =
++         let listed: &[u8] = b"{\"stable\":[\"2.0.101700\"]}";
++         std::fs::write(home.join(DISCORD_BUILDS), listed).unwrap();
++         let (tampered, ..) =
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
++         assert_eq!(tampered.verdict, Verdict::MovedOff);
++         state.files.insert(DISCORD_BUILDS.parse().unwrap(), Sha256Hex::of(listed));
++         std::fs::write(home.join(super::STATE), serde_json::to_vec(&state).unwrap()).unwrap();
++         let (plan, _, moved_off) =
+             super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
+          assert_eq!(plan.start, phoenix.version);
+          assert_eq!(plan.verdict, Verdict::Holding);
++         assert!(moved_off.is_some());
++         std::fs::remove_file(home.join(hold::STATE)).unwrap();
+ 
+          assert_eq!(before, (files_under(&stable), files_under(&data)));
+          std::fs::remove_dir_all(local).unwrap();
+diff --git a/crates/inject/src/update.rs b/crates/inject/src/update.rs
+index e0723585..9b532241 100644
+--- a/crates/inject/src/update.rs
++++ b/crates/inject/src/update.rs
+@@ -104,7 +104,6 @@ fn launcher_owned(path: &SafePath) -> bool {
+       LOCK,
+       DATA,
+       plumecord_discovery::hold::STATE,
+-      plumecord_discovery::hold::RELEASE,
+    ]
+       .iter()
+       .any(|owned| head.eq_ignore_ascii_case(owned))
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 5114ee71..6754cc27 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -5,6 +5,7 @@ use std::{
+ 
+ use phoenix_runtime::update;
+ use plumecord_settings_ui::status::{
++   MOVE_OFF,
+    build_line,
+    hold_line,
+    update_line,
+@@ -151,20 +152,6 @@ fn startup_rows(b: &Builder) -> Vec<RawDiv> {
+       config.auto_update,
+       Action::SetStartupSetting(|config, on| config.auto_update = on),
+    ));
+-   #[cfg(windows)]
+-   rows.push(b.switch_setting(
+-      "plumecord-hold-discord-updates",
+-      "Hold Discord updates",
+-      &format!(
+-         "Starts Discord with its own updater off while Plumecord does not support Discord's \
+-          newest build yet, then offers the update under Updates. Applies when Discord is \
+-          started through Plumecord, from the next start on. Discord updates anyway after {} \
+-          days, or when it requires the update.",
+-         plumecord_discovery::hold::MAX_HOLD.as_secs() / (24 * 60 * 60)
+-      ),
+-      config.hold_discord_updates,
+-      Action::SetStartupSetting(|config, on| config.hold_discord_updates = on),
+-   ));
+    let failed = crate::health::snapshot().feature_failures();
+    if !failed.is_empty() {
+       let names = failed
+@@ -434,6 +421,16 @@ pub(super) fn updates_tab(b: &Builder, root: RawDiv) -> RawDiv {
+       .map(|(title, text)| b.value_setting(title, text));
+    let mut actions = vec![updates_row(b)];
+    actions.extend(updates.hold.as_ref().map(|hold| discord_updates_row(b, hold)));
++   #[cfg(windows)]
++   actions.push(b.switch_setting(
++      "plumecord-hold-discord-updates",
++      "Hold Discord updates",
++      "Keeps Discord on a build Plumecord supports, even when Discord calls its update required, \
++       and lets it update once a Plumecord release supports the newest build. Applies when \
++       Discord starts through Plumecord, from the next start on.",
++      crate::config::load().hold_discord_updates,
++      Action::SetStartupSetting(|config, on| config.hold_discord_updates = on),
++   ));
+    actions.push(b.action_setting(
+       "plumecord-reload-all",
+       "Plugins",
+@@ -448,16 +445,13 @@ pub(super) fn updates_tab(b: &Builder, root: RawDiv) -> RawDiv {
+ }
+ 
+ fn discord_updates_row(b: &Builder, hold: &plumecord_discovery::hold::HoldState) -> RawDiv {
+-   let now = std::time::SystemTime::now()
+-      .duration_since(std::time::SystemTime::UNIX_EPOCH)
+-      .map_or(0, |since| since.as_secs());
+-   let line = hold_line(hold, now);
+-   if hold.held && hold.verdict == plumecord_discovery::hold::Verdict::Offer {
++   let line = hold_line(hold);
++   if hold.waiting() {
+       b.action_setting(
+          "plumecord-update-discord",
+          "Discord updates",
+          &line,
+-         "Update Discord",
++         MOVE_OFF,
+          Action::UpdateDiscord,
+       )
+    } else {
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 18d5adb6..8bb4d6f6 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1355,6 +1355,7 @@ impl Platform for Desktop {
+       #[cfg(windows)]
+       std::thread::spawn(|| {
+          std::thread::sleep(Duration::from_secs(8));
++         hold_notice();
+          discord_startup_notice();
+       });
+       match phoenix_ui_desktop::claim_links() {
+@@ -1973,20 +1974,51 @@ fn restart_through_launcher() {
+ }
+ 
+ fn update_discord() {
+-   let now = std::time::SystemTime::now()
+-      .duration_since(std::time::SystemTime::UNIX_EPOCH)
+-      .map_or(0, |since| since.as_secs());
+-   let noted = managed::install_dir()
++   let moved = managed::install_dir()
+       .ok_or_else(|| "the Plumecord launcher is not installed".to_owned())
+       .and_then(|home| {
+-         plumecord_discovery::hold::note_release(home, now).map_err(|err| err.to_string())
++         plumecord_discovery::hold::HoldState::move_off(home).map_err(|err| err.to_string())
+       });
+-   match noted {
++   match moved {
+       Ok(()) => restart_or(|| "Couldn't restart Discord"),
+-      Err(err) => phoenix_ui_desktop::toast(&format!("Couldn't release Discord's update: {err}")),
++      Err(err) => phoenix_ui_desktop::toast(&format!("Couldn't update Discord: {err}")),
+    }
+ }
+ 
++#[cfg(windows)]
++fn hold_notice() {
++   use plumecord_settings_ui::status::{
++      DISMISS,
++      HOLD_NOTICE_TITLE,
++      MOVE_OFF,
++   };
++
++   static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++   let Some(hold) = managed::updates().hold else {
++      return;
++   };
++   let Some(body) = plumecord_settings_ui::status::hold_notice(&hold, &SHOWN) else {
++      return;
++   };
++   let expired = hold.verdict == plumecord_discovery::hold::Verdict::Expired;
++   let _ = notices::show_when_ready(
++      notices::Notice {
++         source:    "Plumecord".to_owned(),
++         title:     HOLD_NOTICE_TITLE.to_owned(),
++         body:      Some(body),
++         accent:    None,
++         duration:  None,
++         pressable: false,
++         picture:   None,
++         actions:   vec![
++            notices::NoticeAction::new(MOVE_OFF, expired, update_discord),
++            notices::NoticeAction::new(DISMISS, false, || {}),
++         ],
++      },
++      Duration::from_secs(30),
++   );
++}
++
+ fn restart_or(failed: impl FnOnce() -> &'static str + Send + 'static) {
+    std::thread::spawn(move || {
+       if let Err(err) = recovery::restart() {

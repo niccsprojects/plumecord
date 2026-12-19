@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use plumecord_discovery::compat::{
     LaunchKind, Status, UPDATE_CHECK_FAILED, UPDATE_NOT_INSTALLED, UPDATE_ROLLED_BACK,
     UpdateOutcome,
 };
-use plumecord_discovery::hold::{HoldState, MAX_HOLD, Verdict};
+use plumecord_discovery::hold::{HoldState, Verdict};
 
 pub const STATUS_KEY: &str = "plumecord:status";
 
@@ -49,48 +50,65 @@ pub fn build_line(status: &Status) -> String {
     format!("Discord {}, {state}", status.discord)
 }
 
+pub const HOLD_NOTICE_TITLE: &str = "Discord update waiting";
+pub const MOVE_OFF: &str = "Update now without Plumecord";
+pub const DISMISS: &str = "Dismiss";
+const WILL_UPDATE: &str = "Plumecord will update Discord once it supports the new version.";
+
 #[must_use]
-pub fn hold_line(state: &HoldState, now: u64) -> String {
-    let newer = state
-        .latest
-        .as_ref()
-        .filter(|latest| latest.version > state.running)
-        .map(|latest| &latest.version);
-    let newest = newer.map_or_else(
-        || "a newer build".to_owned(),
-        |build| format!("build {build}"),
+pub fn hold_notice(state: &HoldState, shown: &AtomicBool) -> Option<String> {
+    if !state.waiting() || shown.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    Some(if state.verdict == Verdict::Expired {
+        format!(
+            "Discord {} has expired. {WILL_UPDATE} Update now to keep using Discord without Plumecord until then.",
+            state.running
+        )
+    } else {
+        WILL_UPDATE.to_owned()
+    })
+}
+
+#[must_use]
+pub fn hold_line(state: &HoldState) -> String {
+    let running = &state.running;
+    let waits = state.newer().map_or_else(
+        || "Its update waits until Plumecord supports it".to_owned(),
+        |newest| format!("Discord {newest} waits until Plumecord supports it"),
     );
     match state.verdict {
         Verdict::Off => "Not held. Discord updates itself as usual".to_owned(),
-        Verdict::Asked => "Discord is updating itself on this start, as you asked".to_owned(),
-        Verdict::Required => format!("Discord requires {newest}, so it updates itself"),
-        Verdict::Expired => "This Discord build expired, so it updates itself".to_owned(),
-        Verdict::TimedOut => format!(
-            "Held for {} days, the limit, so Discord updates itself now",
-            MAX_HOLD.as_secs() / DAY
+        Verdict::MovedOff => {
+            let target = state
+                .latest
+                .as_ref()
+                .map(|latest| &latest.version)
+                .filter(|newest| *newest > running)
+                .unwrap_or(running);
+            if state.moved_off.as_ref().is_some_and(|left| target <= left) {
+                "Moved off Plumecord until it supports a newer Discord build".to_owned()
+            } else {
+                format!("Moved off Plumecord until it supports Discord {target}")
+            }
+        }
+        Verdict::Supported => state.newer().map_or_else(
+            || "Plumecord supports Discord's newest build, so Discord updates itself".to_owned(),
+            |newest| format!("Plumecord supports Discord {newest}, so Discord updates itself"),
         ),
-        Verdict::Holding | Verdict::Offer if !state.held => {
+        Verdict::Holding | Verdict::Expired if !state.held => {
             "Not held on this start, because Discord runs without Plumecord".to_owned()
         }
-        Verdict::Offer => format!(
-            "Plumecord supports Discord {newest} now. Press Update Discord to restart it with its own updater on"
-        ),
-        Verdict::Holding => newer.map_or_else(
+        Verdict::Expired => format!("Discord {running} has expired. {waits}"),
+        Verdict::Holding => state.newer().map_or_else(
             || {
                 format!(
-                    "Discord {} is the newest build. Newer ones wait until Plumecord supports them",
-                    state.running
+                    "Discord {running} is the newest build. Newer builds wait until Plumecord supports them"
                 )
             },
-            |build| {
-                let left = (state.since + MAX_HOLD.as_secs()).saturating_sub(now);
-                format!(
-                    "Discord {build} is out and waits until Plumecord supports it, at most {} more days",
-                    left.div_ceil(DAY)
-                )
+            |newest| {
+                format!("Held at Discord {running}. Discord {newest} waits until Plumecord supports it")
             },
         ),
     }
 }
-
-const DAY: u64 = 24 * 60 * 60;

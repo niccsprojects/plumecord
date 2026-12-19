@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:43:35 +0100
+Subject: [PATCH] fix(plugin-harness): fire due timers when a scenario lets
+ time pass
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs     |  3 +-
+ crates/plugin-harness/src/session.rs |  9 ++++-
+ crates/runtime/src/wasm/imports.rs   |  3 +-
+ crates/runtime/src/wasm/session.rs   | 49 ++++++++++++++++++++++++++++
+ 4 files changed, 60 insertions(+), 4 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 03569ea9..07b2ad9c 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -1506,8 +1506,7 @@ impl App {
+    ///
+    /// When the plugin is still running ten seconds later.
+    pub fn elapse(&self, time: Duration) {
+-      thread::sleep(time);
+-      self.session.wait().expect("the plugin settles");
++      self.session.elapse(time).expect("the plugin settles");
+    }
+ 
+    /// What a double tap on `message` starts, `None` when the plugin leaves
+diff --git a/crates/plugin-harness/src/session.rs b/crates/plugin-harness/src/session.rs
+index bd751ef6..abba80ff 100644
+--- a/crates/plugin-harness/src/session.rs
++++ b/crates/plugin-harness/src/session.rs
+@@ -20,7 +20,10 @@ use phoenix_runtime::{
+    Code,
+    Plugin,
+    PluginState,
+-   wasm::session::settle,
++   wasm::session::{
++      elapse,
++      settle,
++   },
+ };
+ use phoenix_sigs::registry::{
+    GatewayEntry,
+@@ -203,6 +206,10 @@ impl Session {
+       settle(SETTLE).then_some(()).ok_or(Error::Busy)
+    }
+ 
++   pub fn elapse(&self, time: Duration) -> Result<(), Error> {
++      elapse(time, SETTLE).then_some(()).ok_or(Error::Busy)
++   }
++
+    /// Turns the plugin on or off as its switch in settings does.
+    pub fn turn(&self, on: bool) -> Result<(), Error> {
+       phoenix_runtime::set_enabled(&self.name, on);
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 8f855579..ba623303 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -134,6 +134,7 @@ use crate::{
+          detach,
+          exec,
+          off_thread,
++         skew,
+       },
+       tabs::ProfileTab,
+    },
+@@ -194,7 +195,7 @@ impl host::Host for Guest {
+    }
+ 
+    fn now(&mut self) -> u64 {
+-      SystemTime::now()
++      (SystemTime::now() + skew())
+          .duration_since(UNIX_EPOCH)
+          .map_or(0, |since| {
+             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index e765c19a..12346cb3 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -833,6 +833,55 @@ pub fn settle(limit: Duration) -> bool {
+    }
+ }
+ 
++static SKEW: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn skew() -> Duration {
++   Duration::from_nanos(SKEW.load(Ordering::Acquire))
++}
++
++#[must_use]
++pub fn elapse(time: Duration, limit: Duration) -> bool {
++   let mut left = time;
++   loop {
++      if !settle(limit) {
++         return false;
++      }
++      let Some(exec) = exec() else {
++         return true;
++      };
++      {
++         let mut timers = lock(&exec.timers);
++         let next = timers
++            .keys()
++            .next()
++            .map(|&(at, _)| at.saturating_duration_since(Instant::now()));
++         let due = next.is_some_and(|next| next <= left);
++         let wait = next.filter(|_| due).unwrap_or(left);
++         left -= wait;
++         SKEW.fetch_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX), Ordering::AcqRel);
++         *timers = std::mem::take(&mut *timers)
++            .into_iter()
++            .map(|((at, id), timer)| ((at.checked_sub(wait).unwrap_or(at), id), timer))
++            .collect();
++         if !due {
++            return true;
++         }
++      }
++      exec.thread.unpark();
++      let deadline = Instant::now() + limit;
++      while lock(&exec.timers)
++         .keys()
++         .next()
++         .is_some_and(|&(at, _)| at <= Instant::now())
++      {
++         if Instant::now() >= deadline {
++            return false;
++         }
++         thread::sleep(Duration::from_micros(200));
++      }
++   }
++}
++
+ type Work = Box<dyn FnOnce() + Send>;
+ 
+ /// A plugin's I/O jobs on the pool and those waiting for one of its

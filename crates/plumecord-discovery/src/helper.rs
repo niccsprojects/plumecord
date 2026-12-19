@@ -16,6 +16,7 @@ const KEEP: usize = 16;
 pub struct Start<'a> {
     pub by_launcher: bool,
     pub plumecord_running: bool,
+    pub moved_off: bool,
     pub age: Duration,
     pub build: &'a Version,
 }
@@ -52,7 +53,7 @@ pub fn decide(
     backoff: &mut Backoff,
     now: u64,
 ) -> Response {
-    if start.by_launcher || start.plumecord_running || backoff.stopped {
+    if start.by_launcher || start.plumecord_running || start.moved_off || backoff.stopped {
         return Response::Ignore;
     }
     let started_clean = |last: &Status| {
@@ -123,6 +124,7 @@ mod tests {
         Start {
             by_launcher: false,
             plumecord_running: false,
+            moved_off: false,
             age: Duration::from_secs(age),
             build,
         }
@@ -304,6 +306,23 @@ mod tests {
                 ),
                 Response::Restart
             );
+        }
+    }
+
+    #[test]
+    fn a_start_moved_off_plumecord_is_left_alone() {
+        let build = build();
+        let moved = Start {
+            moved_off: true,
+            ..vanilla(&build, 1)
+        };
+        for always in [true, false] {
+            let mut backoff = Backoff::default();
+            assert_eq!(
+                decide(&moved, always, None, &mut backoff, NOW),
+                Response::Ignore
+            );
+            assert!(!backoff.stopped());
         }
     }
 

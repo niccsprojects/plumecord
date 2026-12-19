@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: KingReneW <kingrenew@gmail.com>
+Date: Tue, 15 Dec 2026 11:08:58 -0500
+Subject: [PATCH] fix(members): fix member list redraws and inline non-blocking
+ decorations
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+
+(cherry picked from commit 974bb04686715c6fa1d0f82fb7b39930d9d6ff19)
+Signed-off-by: Amaan Qureshi <git@amaanq.com>
+---
+ crates/runtime-desktop/src/accessories.rs |  2 +-
+ crates/runtime-desktop/src/members.rs     | 67 ++++++++++++++++++++---
+ crates/runtime-desktop/src/redraw.rs      |  7 +++
+ crates/runtime/src/lib.rs                 |  7 +++
+ crates/runtime/src/wasm/decorations.rs    | 60 +++++++++++++++++---
+ crates/runtime/src/wasm/session.rs        | 45 +++++++++++++--
+ 6 files changed, 164 insertions(+), 24 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 5ef0b06f..16bcb351 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -528,7 +528,7 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
+ 
+ /// What one inline render may cost Discord's frame before renders move to
+ /// workers.
+-const INLINE_BUDGET: Duration = Duration::from_millis(2);
++pub const INLINE_BUDGET: Duration = Duration::from_millis(2);
+ 
+ /// What `message-header` decorators drew for `message_id`, for its header.
+ pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index 3c684bd9..cbf2ac85 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -84,7 +84,12 @@ impl Place {
+       match self {
+          Self::Members => {
+             #[cfg(any(x86_desktop, target_os = "macos"))]
+-            redraw::invalidate_or_fallback(&[Target::Members, Target::Dms]);
++            if redraw::has_target(Target::Members) {
++               redraw::invalidate_or_fallback(&[Target::Members, Target::Dms]);
++            } else {
++               let _ = redraw::invalidate(&[Target::Dms]);
++               crate::accessories::invalidate_discord_windows();
++            }
+             #[cfg(not(any(x86_desktop, target_os = "macos")))]
+             crate::accessories::invalidate_discord_windows();
+          },
+@@ -238,7 +243,8 @@ impl Decorations {
+             .name(name.to_owned())
+             .spawn(move || {
+                while let Ok(id) = rx.recv() {
+-                  let mut any_drawn = false;
++                  const FLUSH_EVERY: usize = 16;
++                  let mut drawn_since_flush = 0usize;
+                   for uid in batch(id, &rx) {
+                      if !self.active() {
+                         break;
+@@ -279,9 +285,15 @@ impl Decorations {
+                         map.replace_at(uid, revision, CacheEntry::Ready(items))
+                            .is_some()
+                      });
+-                     any_drawn |= published && drawn;
++                     if published && drawn {
++                        drawn_since_flush += 1;
++                        if drawn_since_flush >= FLUSH_EVERY {
++                           drawn_since_flush = 0;
++                           self.place.redraw();
++                        }
++                     }
+                   }
+-                  if any_drawn {
++                  if drawn_since_flush > 0 {
+                      self.place.redraw();
+                   }
+                }
+@@ -312,12 +324,49 @@ impl Decorations {
+       if !queue {
+          return None;
+       }
+-      let Some(mut items) = render_now(&self.slow, |engine| {
+-         crate::js::ui::render_decorations(engine, self.place, user_id)
+-      }) else {
+-         let _ = self.ensure_worker().send(user_id);
+-         return None;
++      let mut items = if self.active.load(Ordering::Relaxed) > 0 {
++         let Some(items) = render_now(&self.slow, |engine| {
++            crate::js::ui::render_decorations(engine, self.place, user_id)
++         }) else {
++            let _ = self.ensure_worker().send(user_id);
++            return None;
++         };
++         items
++      } else {
++         Vec::new()
+       };
++      if self.wasm_active() && !self.slow.load(Ordering::Relaxed) {
++         let started = std::time::Instant::now();
++         let mut wasm_items = Vec::new();
++         let mut complete = true;
++         for &(decoration, side) in self.place.wasm() {
++            let Some(rendered) = phoenix_runtime::wasm_try_decorate(decoration, user_id) else {
++               complete = false;
++               break;
++            };
++            wasm_items.extend(
++               rendered
++                  .into_iter()
++                  .map(|entry| RenderedAccessory::from_wasm(&entry, side)),
++            );
++         }
++         if started.elapsed() > crate::accessories::INLINE_BUDGET
++            && !self.slow.swap(true, Ordering::Relaxed)
++         {
++            log::warn!(
++               "desktop decorations: inline wasm render took {:?}, moving to worker",
++               started.elapsed()
++            );
++         }
++         if complete {
++            items.extend(wasm_items);
++            items.sort_by_key(|a| a.priority);
++            if let Ok(mut map) = self.cache.write() {
++               map.insert(user_id, CacheEntry::Ready(items.clone()));
++            }
++            return (!items.is_empty()).then_some(items);
++         }
++      }
+       items.sort_by_key(|a| a.priority);
+       self.store_js(user_id, items.clone());
+       (!items.is_empty()).then_some(items)
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index 883c9410..dc18bb40 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -285,6 +285,13 @@ pub fn register(target: Target, entity: EntityId) {
+    }
+ }
+ 
++pub fn has_target(target: Target) -> bool {
++   queue()
++      .registrations
++      .iter()
++      .any(|&(registered, _)| registered == target)
++}
++
+ pub fn invalidate(targets: &[Target]) -> bool {
+    invalidate_with(|queue| queue.enqueue(targets))
+ }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index d551dcf2..62a6a83f 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -712,6 +712,13 @@ pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
+    wasm::decorations::render(decoration, id)
+ }
+ 
++/// Non-blocking variant of [`wasm_decorate`] for UI-thread fast paths:
++/// returns `None` when any active plugin store lock is currently held.
++#[must_use]
++pub fn wasm_try_decorate(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
++   wasm::decorations::try_render(decoration, id)
++}
++
+ /// What wasm decorator `decorator` draws for `id`. Blocks on its plugin, so
+ /// call it off Discord's UI threads.
+ #[must_use]
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index 0e8279c7..b914bc12 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -161,11 +161,44 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
+    drawn
+ }
+ 
++/// Non-blocking variant of [`render`]: returns `None` if any active decorator's
++/// plugin store is currently busy so the caller can fall back to a worker.
++#[must_use]
++pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
++   if !active(decoration) {
++      return Some(Vec::new());
++   }
++   let decorators = lock(&REGISTRATIONS)
++      .iter()
++      .filter(|registration| registration.decorator.decoration == decoration)
++      .map(|registration| registration.decorator.id)
++      .collect::<Vec<_>>();
++   let mut drawn = Vec::new();
++   for decorator in decorators {
++      if let Some(rendered) = render_one_with(decorator, id, false).ok()? {
++         drawn.push(rendered);
++      }
++   }
++   drawn.sort_by_key(|rendered| rendered.priority);
++   Some(drawn)
++}
++
+ /// What `decorator` draws for `id`, or `None` when it draws nothing or its
+ /// plugin is busy, stopped or trapped. Plugins may register or drop
+ /// decorators, so the lock goes before calling them.
+ #[must_use]
+ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
++   render_one_with(decorator, id, true).ok().flatten()
++}
++
++/// The decorator is gone, or its plugin is busy, stopped or trapped.
++struct Unavailable;
++
++fn render_one_with(
++   decorator: u64,
++   id: u64,
++   blocking: bool,
++) -> Result<Option<Rendered>, Unavailable> {
+    let (session, tag, priority) = lock(&REGISTRATIONS)
+       .iter()
+       .find(|registration| registration.decorator.id == decorator)
+@@ -175,13 +208,22 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
+             registration.tag,
+             registration.decorator.priority,
+          )
+-      })?;
+-   let rendered = session.upgrade()?.blocking(async |accessor, exports| {
+-      match exports.ui.as_ref() {
+-         Some(handler) => handler.call_render(accessor, tag, id).await,
+-         None => Ok(None),
+-      }
+-   })??;
++      })
++      .ok_or(Unavailable)?;
++   let session = session.upgrade().ok_or(Unavailable)?;
++   let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
++                     exports: &crate::wasm::Exports| match exports.ui.as_ref() {
++      Some(handler) => handler.call_render(accessor, tag, id).await,
++      None => Ok(None),
++   };
++   let called = if blocking {
++      session.blocking(call)
++   } else {
++      session.try_blocking(call)
++   };
++   let Some(rendered) = called.ok_or(Unavailable)? else {
++      return Ok(None);
++   };
+    let pieces = rendered
+       .pieces
+       .into_iter()
+@@ -194,11 +236,11 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
+       })
+       .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
+       .collect::<Vec<_>>();
+-   (!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
++   Ok((!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
+       priority,
+       pieces,
+       tint: rendered.tint,
+-   })
++   }))
+ }
+ 
+ impl From<ui::Glyph> for Glyph {
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index a0502f43..e765c19a 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -240,16 +240,30 @@ impl Session {
+ 
+    /// Runs `call` on the caller's thread within [`BLOCKING_BUDGET`]. `None`
+    /// when the store is gone, busy past [`LOCK_WAIT`], or trapped.
+-   #[expect(
+-      clippy::significant_drop_tightening,
+-      reason = "`live` moves into `release`, which drops it"
+-   )]
+    pub(crate) fn blocking<R>(
+       self: &Arc<Self>,
+       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
++   ) -> Option<R> {
++      let live = self.hold(Some(LOCK_WAIT))?;
++      self.run_held(live, call)
++   }
++
++   /// Like [`Self::blocking`], returning `None` immediately when the session
++   /// lock is held so UI threads never wait on plugins.
++   pub(crate) fn try_blocking<R>(
++      self: &Arc<Self>,
++      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
++   ) -> Option<R> {
++      let live = self.try_hold()?;
++      self.run_held(live, call)
++   }
++
++   fn run_held<R>(
++      self: &Arc<Self>,
++      mut live: Held<'_>,
++      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+    ) -> Option<R> {
+       let host = host()?;
+-      let mut live = self.hold(Some(LOCK_WAIT))?;
+       let Live { store, instance } = live.as_mut()?;
+       let instance = Arc::clone(instance);
+       store.data_mut().blocking = true;
+@@ -279,6 +293,16 @@ impl Session {
+       value
+    }
+ 
++   fn try_hold(&self) -> Option<Held<'_>> {
++      if !self.gate.try_enter() {
++         return None;
++      }
++      Some(Held {
++         session: self,
++         live:    ManuallyDrop::new(lock(&self.live)),
++      })
++   }
++
+    /// Holds the store once its holder lets go, waiting `wait` at most.
+    fn hold(&self, wait: Option<Duration>) -> Option<Held<'_>> {
+       if !self.gate.enter(wait) {
+@@ -533,6 +557,17 @@ impl Gate {
+       true
+    }
+ 
++   fn try_enter(&self) -> bool {
++      let Ok(mut holders) = self.holders.try_lock() else {
++         return false;
++      };
++      if holders.held {
++         return false;
++      }
++      holders.held = true;
++      true
++   }
++
+    fn leave(&self) {
+       lock(&self.holders).held = false;
+       self.released.notify_all();

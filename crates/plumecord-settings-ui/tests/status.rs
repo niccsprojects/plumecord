@@ -1,8 +1,13 @@
 use plumecord_discovery::compat::{
     Status, UPDATE_CHECK_FAILED, UPDATE_NOT_INSTALLED, UPDATE_ROLLED_BACK,
 };
-use plumecord_discovery::hold::{HoldState, MAX_HOLD, Verdict};
-use plumecord_settings_ui::status::{STATUS_KEY, build_line, hold_line, parse_status, update_line};
+use std::sync::atomic::AtomicBool;
+
+use plumecord_discovery::hold::{HoldState, Verdict};
+use plumecord_settings_ui::status::{
+    HOLD_NOTICE_TITLE, MOVE_OFF, STATUS_KEY, build_line, hold_line, hold_notice, parse_status,
+    update_line,
+};
 use serde_json::json;
 
 fn status(update: &str, launch: &str) -> Status {
@@ -153,12 +158,94 @@ fn held(verdict: &str, held: bool, latest: Option<&str>) -> HoldState {
         "running": "2.0.101652",
         "verdict": verdict,
         "held": held,
-        "since": 1000,
         "latest": latest.map(|version| json!({
             "version": version,
-            "required": false,
             "checked_at": 1000,
         })),
     }))
     .unwrap()
+}
+
+#[test]
+fn the_hold_line_says_what_is_held_and_what_waits() {
+    assert_eq!(
+        hold_line(&held("holding", true, Some("2.0.101700"))),
+        "Held at Discord 2.0.101652. Discord 2.0.101700 waits until Plumecord supports it"
+    );
+    assert_eq!(
+        hold_line(&held("holding", true, Some("2.0.101652"))),
+        "Discord 2.0.101652 is the newest build. Newer builds wait until Plumecord supports them"
+    );
+    assert_eq!(
+        hold_line(&held("holding", true, None)),
+        "Discord 2.0.101652 is the newest build. Newer builds wait until Plumecord supports them"
+    );
+    assert_eq!(
+        hold_line(&held("supported", false, Some("2.0.101700"))),
+        "Plumecord supports Discord 2.0.101700, so Discord updates itself"
+    );
+    assert_eq!(
+        hold_line(&held("expired", true, Some("2.0.101700"))),
+        "Discord 2.0.101652 has expired. Discord 2.0.101700 waits until Plumecord supports it"
+    );
+    assert_eq!(
+        hold_line(&held("holding", false, Some("2.0.101700"))),
+        "Not held on this start, because Discord runs without Plumecord"
+    );
+    let mut moved = held("moved-off", false, Some("2.0.101700"));
+    moved.moved_off = Some(moved.running.clone());
+    assert_eq!(
+        hold_line(&moved),
+        "Moved off Plumecord until it supports Discord 2.0.101700"
+    );
+    moved.latest = None;
+    assert_eq!(
+        hold_line(&moved),
+        "Moved off Plumecord until it supports a newer Discord build"
+    );
+    for (verdict, on) in [
+        ("off", false),
+        ("supported", false),
+        ("expired", false),
+        ("holding", false),
+        ("moved-off", false),
+    ] {
+        let line = hold_line(&held(verdict, on, Some("2.0.101700")));
+        assert!(!line.is_empty() && !line.ends_with('.'), "{line}");
+    }
+    for verdict in ["offer", "asked", "required", "timed-out"] {
+        assert!(
+            serde_json::from_value::<Verdict>(json!(verdict)).is_err(),
+            "{verdict}"
+        );
+    }
+}
+
+#[test]
+fn the_hold_notice_shows_once_per_start() {
+    let shown = AtomicBool::new(false);
+    assert_eq!(
+        hold_notice(&held("holding", true, Some("2.0.101652")), &shown),
+        None
+    );
+    assert_eq!(
+        hold_notice(&held("holding", false, Some("2.0.101700")), &shown),
+        None
+    );
+    assert_eq!(
+        hold_notice(&held("holding", true, Some("2.0.101700")), &shown).as_deref(),
+        Some("Plumecord will update Discord once it supports the new version.")
+    );
+    assert_eq!(
+        hold_notice(&held("holding", true, Some("2.0.101700")), &shown),
+        None
+    );
+    assert_eq!(
+        hold_notice(&held("expired", true, None), &AtomicBool::new(false)).as_deref(),
+        Some(
+            "Discord 2.0.101652 has expired. Plumecord will update Discord once it supports the new version. Update now to keep using Discord without Plumecord until then."
+        )
+    );
+    assert_eq!(HOLD_NOTICE_TITLE, "Discord update waiting");
+    assert_eq!(MOVE_OFF, "Update now without Plumecord");
 }

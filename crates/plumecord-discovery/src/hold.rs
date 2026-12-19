@@ -6,15 +6,13 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::DiscordChannel;
-use crate::compat::RESTART_WINDOW;
 
-pub const MAX_HOLD: Duration = Duration::from_hours(7 * 24);
 pub const CHECK_EVERY: Duration = Duration::from_hours(1);
 pub const SWITCH_VAR: &str = "DISCORD_DESKTOP_ENGINE_URL";
 pub const SWITCH_VALUE: &str = "held-by-plumecord";
 pub const CONF_KEY: &str = "hold_discord_updates";
 pub const STATE: &str = "hold.json";
-pub const RELEASE: &str = "hold-release.json";
+pub const SUPPORT_CHECK_ARG: &str = "--support-check";
 const LOG_TAIL: u64 = 256 << 10;
 const EXPIRY_MARKS: [&str; 2] = ["Build expired", "desktop_access_gate_blocked"];
 
@@ -29,7 +27,6 @@ pub fn feed_url(channel: DiscordChannel) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Latest {
     pub version: Version,
-    pub required: bool,
     pub checked_at: u64,
 }
 
@@ -38,8 +35,6 @@ pub fn parse_latest(json: &[u8], checked_at: u64) -> Option<Latest> {
     #[derive(Deserialize)]
     struct Feed {
         full: Full,
-        #[serde(default)]
-        required_update: bool,
     }
     #[derive(Deserialize)]
     struct Full {
@@ -49,7 +44,6 @@ pub fn parse_latest(json: &[u8], checked_at: u64) -> Option<Latest> {
     let [major, minor, patch] = feed.full.host_version;
     Some(Latest {
         version: Version::new(major, minor, patch),
-        required: feed.required_update,
         checked_at,
     })
 }
@@ -59,38 +53,33 @@ pub fn parse_latest(json: &[u8], checked_at: u64) -> Option<Latest> {
 pub enum Verdict {
     Off,
     Holding,
-    Offer,
-    Asked,
-    Required,
+    Supported,
     Expired,
-    TimedOut,
+    MovedOff,
 }
 
 impl Verdict {
     #[must_use]
     pub const fn holds(self) -> bool {
-        matches!(self, Self::Holding | Self::Offer)
+        matches!(self, Self::Holding | Self::Expired)
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'a> {
     pub enabled: bool,
-    pub asked: bool,
     pub expired: bool,
     pub next: &'a Version,
     pub installed: &'a [Version],
     pub supported: &'a [Version],
     pub latest: Option<&'a Latest>,
-    pub since: Option<u64>,
-    pub now: u64,
+    pub moved_off: Option<&'a Version>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub start: Version,
     pub verdict: Verdict,
-    pub since: u64,
 }
 
 fn backstop<'a>(next: &'a Version, installed: &'a [Version], supported: &[Version]) -> &'a Version {
@@ -105,35 +94,43 @@ fn backstop<'a>(next: &'a Version, installed: &'a [Version], supported: &[Versio
 }
 
 #[must_use]
+pub fn still_moved_off(left: &Version, running: &Version, supported: &[Version]) -> bool {
+    running <= left || !supported.contains(running)
+}
+
+#[must_use]
+pub fn moved_off(
+    home: &Path,
+    channel: DiscordChannel,
+    running: &Version,
+    supported: &[Version],
+) -> bool {
+    HoldState::load_for(home, channel)
+        .and_then(|saved| saved.moved_off)
+        .is_some_and(|left| still_moved_off(&left, running, supported))
+}
+
+#[must_use]
 pub fn plan(inputs: &Inputs<'_>) -> Plan {
     let held = backstop(inputs.next, inputs.installed, inputs.supported);
     let newer = inputs.latest.filter(|latest| latest.version > *held);
-    let current = inputs
-        .latest
-        .filter(|_| held == inputs.next && newer.is_none());
-    let since = current
-        .map(|latest| latest.checked_at)
-        .or(inputs.since)
-        .map_or(inputs.now, |since| since.min(inputs.now));
-    let verdict = if !inputs.enabled {
+    let verdict = if inputs
+        .moved_off
+        .is_some_and(|left| still_moved_off(left, inputs.next, inputs.supported))
+    {
+        Verdict::MovedOff
+    } else if !inputs.enabled {
         Verdict::Off
-    } else if inputs.asked {
-        Verdict::Asked
+    } else if newer.is_some_and(|latest| inputs.supported.contains(&latest.version)) {
+        Verdict::Supported
     } else if inputs.expired {
         Verdict::Expired
-    } else if newer.is_some_and(|latest| latest.required) {
-        Verdict::Required
-    } else if inputs.now - since >= MAX_HOLD.as_secs() {
-        Verdict::TimedOut
-    } else if newer.is_some_and(|latest| inputs.supported.contains(&latest.version)) {
-        Verdict::Offer
     } else {
         Verdict::Holding
     };
     Plan {
         start: if verdict.holds() { held } else { inputs.next }.clone(),
         verdict,
-        since,
     }
 }
 
@@ -143,8 +140,9 @@ pub struct HoldState {
     pub running: Version,
     pub verdict: Verdict,
     pub held: bool,
-    pub since: u64,
     pub latest: Option<Latest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_off: Option<Version>,
 }
 
 impl HoldState {
@@ -153,31 +151,37 @@ impl HoldState {
         serde_json::from_slice(&std::fs::read(home.join(STATE)).ok()?).ok()
     }
 
+    #[must_use]
+    pub fn load_for(home: &Path, channel: DiscordChannel) -> Option<Self> {
+        Self::load(home).filter(|saved| saved.channel == channel.name())
+    }
+
     pub fn save(&self, home: &Path) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(home.join(STATE), bytes)
     }
-}
 
-#[derive(Serialize, Deserialize)]
-struct Release {
-    at: u64,
-}
+    #[must_use]
+    pub fn newer(&self) -> Option<&Version> {
+        self.latest
+            .as_ref()
+            .map(|latest| &latest.version)
+            .filter(|newest| **newest > self.running)
+    }
 
-pub fn note_release(home: &Path, now: u64) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(&Release { at: now }).map_err(std::io::Error::other)?;
-    std::fs::write(home.join(RELEASE), bytes)
-}
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        self.held && (self.verdict == Verdict::Expired || self.newer().is_some())
+    }
 
-#[must_use]
-pub fn take_release(home: &Path, now: u64) -> bool {
-    let path = home.join(RELEASE);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return false;
-    };
-    let _ = std::fs::remove_file(&path);
-    serde_json::from_slice::<Release>(&bytes)
-        .is_ok_and(|release| now.abs_diff(release.at) <= RESTART_WINDOW.as_secs())
+    pub fn move_off(home: &Path) -> std::io::Result<()> {
+        let mut state = Self::load(home)
+            .ok_or_else(|| std::io::Error::other("the launcher wrote no hold state"))?;
+        state.moved_off = Some(state.running.clone());
+        state.verdict = Verdict::MovedOff;
+        state.held = false;
+        state.save(home)
+    }
 }
 
 #[must_use]
