@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod bench;
 pub mod commits;
+pub mod discord;
 pub mod dist;
 pub mod emoji;
 pub mod import;
@@ -67,6 +68,13 @@ pub enum Command {
     ThemeProbe(ThemeProbeArgs),
     #[command(about = "Compile a Plumecord theme file and print the Sunbird stylesheet")]
     ThemeCompile(ThemeCompileArgs),
+    #[command(
+        subcommand,
+        about = "Follow Discord's Phoenix builds and release support for new ones"
+    )]
+    Discord(discord::DiscordCmd),
+    #[command(subcommand, about = "Edit a discord-builds.json list")]
+    DiscordBuilds(discord::DiscordBuildsCmd),
 }
 
 #[derive(Debug, Args)]
@@ -231,6 +239,11 @@ pub struct CommitsArgs {
 pub struct KeygenArgs {
     #[arg(long, help = "Directory outside the repository for the key files")]
     pub out: PathBuf,
+    #[arg(
+        long,
+        help = "Write only the revocable CI signing key, ci.key and ci.pub"
+    )]
+    pub ci: bool,
 }
 
 #[derive(Debug, Args)]
@@ -385,6 +398,8 @@ pub enum XtaskError {
     Bench(String),
     #[error("{0}")]
     Tokens(String),
+    #[error("{0}")]
+    Discord(String),
     #[error("manifest encoding: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -413,6 +428,8 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::EmojiNames(args) => emoji::generate(&args.from, args.exe.as_deref()),
         Command::ThemeProbe(args) => probe::theme_probe(&args.out),
         Command::ThemeCompile(args) => probe::theme_compile(&args.file, args.look.as_deref()),
+        Command::Discord(command) => discord::run(command),
+        Command::DiscordBuilds(command) => discord::run_builds(command),
         Command::ThemeReport(args) => themes::report(
             args.vencord.as_deref(),
             args.imports.as_deref(),

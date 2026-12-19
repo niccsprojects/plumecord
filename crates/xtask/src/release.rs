@@ -14,7 +14,6 @@ use crate::sunbird::io_err;
 use crate::{KeygenArgs, ManifestArgs, SignArgs, XtaskError};
 
 const MANIFEST_NAME: &str = "manifest.json";
-const KEY_FILES: [&str; 4] = ["primary.key", "primary.pub", "backup.key", "backup.pub"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedKeys {
@@ -197,27 +196,28 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), XtaskError> {
         .map_err(io_err(path.display().to_string()))
 }
 
-pub fn keygen(
-    dir: &Path,
-    primary_password: &str,
-    backup_password: &str,
-) -> Result<GeneratedKeys, XtaskError> {
-    if primary_password.is_empty() || backup_password.is_empty() {
+fn generate(dir: &Path, keys: &[(&str, &str)]) -> Result<Vec<String>, XtaskError> {
+    if keys.iter().any(|(_, password)| password.is_empty()) {
         return Err(XtaskError::EmptyPassword);
     }
     ensure_outside_repo(dir)?;
-    if let Some(existing) = KEY_FILES.iter().map(|n| dir.join(n)).find(|p| p.exists()) {
+    if let Some(existing) = keys
+        .iter()
+        .flat_map(|(stem, _)| [format!("{stem}.key"), format!("{stem}.pub")])
+        .map(|name| dir.join(name))
+        .find(|path| path.exists())
+    {
         return Err(XtaskError::WouldOverwrite(existing.display().to_string()));
     }
     let mut pairs = Vec::new();
-    for password in [primary_password, backup_password] {
+    for (_, password) in keys {
         pairs.push(KeyPair::generate_encrypted_keypair(
             KeyAlgorithm::Ed25519,
-            Some(password.to_owned()),
+            Some((*password).to_owned()),
         )?);
     }
     fs::create_dir_all(dir).map_err(io_err(dir.display().to_string()))?;
-    for (pair, stem) in pairs.iter().zip(["primary", "backup"]) {
+    for (pair, (stem, _)) in pairs.iter().zip(keys) {
         write_new(
             &dir.join(format!("{stem}.key")),
             &pair.sk.to_box(None)?.to_bytes(),
@@ -227,14 +227,33 @@ pub fn keygen(
             &pair.pk.to_box()?.to_bytes(),
         )?;
     }
-    let primary = pairs[0].pk.to_base64();
-    let backup = pairs[1].pk.to_base64();
+    Ok(pairs.iter().map(|pair| pair.pk.to_base64()).collect())
+}
+
+pub fn keygen(
+    dir: &Path,
+    primary_password: &str,
+    backup_password: &str,
+) -> Result<GeneratedKeys, XtaskError> {
+    let mut keys = generate(
+        dir,
+        &[("primary", primary_password), ("backup", backup_password)],
+    )?
+    .into_iter();
+    let (primary, backup) = (
+        keys.next().unwrap_or_default(),
+        keys.next().unwrap_or_default(),
+    );
     Ok(GeneratedKeys {
         primary_id: KeyId::of(&primary),
         backup_id: KeyId::of(&backup),
         primary,
         backup,
     })
+}
+
+pub fn keygen_ci(dir: &Path, password: &str) -> Result<String, XtaskError> {
+    Ok(generate(dir, &[("ci", password)])?.remove(0))
 }
 
 fn prompt_new_password(label: &str) -> Result<String, XtaskError> {
@@ -250,6 +269,18 @@ fn prompt_new_password(label: &str) -> Result<String, XtaskError> {
 
 pub fn keygen_command(args: &KeygenArgs) -> Result<(), XtaskError> {
     ensure_outside_repo(&args.out)?;
+    if args.ci {
+        let ci = keygen_ci(&args.out, &prompt_new_password("CI")?)?;
+        println!("CI key written to {}", args.out.display());
+        println!("Paste into crates/plumecord-update/src/pinned.rs\n");
+        println!("pub const CI: &str = \"{ci}\";");
+        println!("\nKey id {}", KeyId::of(&ci));
+        println!(
+            "Store ci.key as the secret PLUMECORD_CI_KEY and its password as PLUMECORD_CI_KEY_PASSWORD, then release once with the primary and --add-key {}",
+            args.out.join("ci.pub").display()
+        );
+        return Ok(());
+    }
     let primary = prompt_new_password("primary")?;
     let backup = prompt_new_password("backup")?;
     let keys = keygen(&args.out, &primary, &backup)?;

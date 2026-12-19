@@ -91,11 +91,19 @@ pub struct TrustStore {
 impl TrustStore {
     #[must_use]
     pub fn pinned() -> Self {
-        if pinned::PRIMARY == "UNSET" || pinned::BACKUP == "UNSET" {
-            return Self::default();
-        }
-        Self::from_public_keys([pinned::PRIMARY, pinned::BACKUP])
+        Self::from_pins(pinned::PRIMARY, pinned::BACKUP, pinned::CI)
             .expect("pinned keys are valid minisign public keys")
+    }
+
+    pub fn from_pins(primary: &str, backup: &str, ci: &str) -> Result<Self, UpdateError> {
+        if primary == pinned::UNSET || backup == pinned::UNSET {
+            return Ok(Self::default());
+        }
+        Self::from_public_keys(
+            [primary, backup, ci]
+                .into_iter()
+                .filter(|key| *key != pinned::UNSET),
+        )
     }
 
     pub fn from_public_keys<I, S>(public_keys: I) -> Result<Self, UpdateError>

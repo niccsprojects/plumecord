@@ -130,7 +130,7 @@ pub(crate) fn run(command: &mut Command) -> Result<(), XtaskError> {
     }
 }
 
-fn cargo(tree: &Path, target: &Path, args: &[&str]) -> Result<(), XtaskError> {
+pub(crate) fn cargo(tree: &Path, target: &Path, args: &[&str]) -> Result<(), XtaskError> {
     run(Command::new("cargo")
         .current_dir(tree)
         .env("CARGO_TARGET_DIR", target)
