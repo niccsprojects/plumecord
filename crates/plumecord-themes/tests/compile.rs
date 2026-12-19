@@ -5,13 +5,14 @@ use std::path::Path;
 
 use phoenix_themes::ThemeSpec;
 use plumecord_themes::compile::{
-    COMPILER, Caps, GRADIENT_HOST, MAX_RULES, background_gradient, compile, header, shown,
+    COMPILER, Caps, GRADIENT_HOST, MAX_RULES, Painted, background_gradient, compile, header,
+    painted, shown, wallpaper_host, wallpaper_surfaces,
 };
 use plumecord_themes::derive::{PAIRS, contrast, darker, low_contrast, resolve};
 use plumecord_themes::mapping::{Cap, SLOTS, Support, slot};
 use plumecord_themes::slots::{COLORS, CORNERS, HIDEABLE};
 use plumecord_themes::text::plain;
-use plumecord_themes::theme::{FORMAT, Theme, merge, parse};
+use plumecord_themes::theme::{Area, FORMAT, Fit, Theme, merge, parse};
 use plumecord_themes::tint::is_neutral;
 use plumecord_themes::{Color, ThemeMode, is_token, tokens};
 
@@ -480,6 +481,7 @@ fn missing_capabilities_are_reported_not_dropped() {
         "--plumecord-accent-gradient: #ff0000 #00ff00 180;",
         "--plumecord-background-gradient: #101010 #303030 45;",
         "#app-body { background: #101010; }",
+        "#chat-pane::before { content: \"\"; position: absolute; inset: 0px; }",
         "src: local(\"Figtree\")",
     ] {
         assert!(css.contains(part), "{part}");
@@ -536,6 +538,43 @@ fn background_gradient_reads_back_from_the_compiled_root() {
         background_gradient(&ThemeSpec::parse_css(&plain).root),
         None
     );
+}
+
+#[test]
+fn wallpaper_reads_back_from_the_compiled_root() {
+    let theme = read(&format!(
+        "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\narea = \"window\"\nfit = \"contain\"\ndim = 0.35\nblur = 12\n"
+    ));
+    let css = compile(&theme, SHA, &all);
+    assert!(css.contains("#app-body::before { content: \"\"; position: absolute; inset: 0px; }"));
+    let spec = ThemeSpec::parse_css(&css);
+    let problems = spec.elements().problems;
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        painted(&spec.root),
+        Some(Painted {
+            sha: SHA.to_owned(),
+            area: Area::Window,
+            fit: Fit::Contain,
+            dim: 0.35,
+            blur: 12,
+        })
+    );
+    assert_eq!(wallpaper_host(Area::Window), GRADIENT_HOST);
+    assert_eq!(wallpaper_host(Area::Chat), "chat-pane");
+    assert_eq!(wallpaper_surfaces(Area::Chat).count(), 8);
+    assert!(wallpaper_surfaces(Area::Window).any(|name| name == "background-base-lower"));
+    let mut root = spec.root;
+    for (key, value) in [
+        ("--plumecord-wallpaper", "\"ABC\""),
+        ("--plumecord-wallpaper", "\"../../etc\""),
+    ] {
+        root.insert(key.to_owned(), value.to_owned());
+        assert_eq!(painted(&root), None, "{value}");
+    }
+    let plain = compile(&read("plumecord-theme = 1\n"), SHA, &all);
+    assert!(!plain.contains("::before"));
+    assert_eq!(painted(&ThemeSpec::parse_css(&plain).root), None);
 }
 
 #[test]

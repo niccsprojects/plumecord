@@ -6,8 +6,9 @@ use phoenix_themes::Color;
 use crate::derive::{index, resolve, token};
 use crate::mapping::{Cap, SLOTS, Support};
 use crate::slots::is_color_slot;
+use crate::store::is_sha;
 use crate::text::{capped, plain};
-use crate::theme::{Area, FORMAT, MemberList, Messages, Panels, Side, Theme, Wallpaper, Word};
+use crate::theme::{Area, FORMAT, Fit, MemberList, Messages, Panels, Side, Theme, Wallpaper, Word};
 use crate::tokens::TOKENS;
 
 pub const COMPILER: u32 = 1;
@@ -40,6 +41,64 @@ const PANEL_FILLS: [(&str, &str); 4] = [
 ];
 
 pub const GRADIENT_HOST: &str = "app-body";
+
+#[must_use]
+pub const fn wallpaper_host(area: Area) -> &'static str {
+    match area {
+        Area::Chat => "chat-pane",
+        Area::Window => "app-body",
+    }
+}
+
+pub fn wallpaper_surfaces(area: Area) -> impl Iterator<Item = &'static str> {
+    let window: &[&str] = match area {
+        Area::Chat => &[],
+        Area::Window => &WINDOW_SURFACES,
+    };
+    CHAT_SURFACES.into_iter().chain(window.iter().copied())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Painted {
+    pub sha: String,
+    pub area: Area,
+    pub fit: Fit,
+    pub dim: f32,
+    pub blur: u8,
+}
+
+#[must_use]
+pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
+    let get = |name: &str| {
+        root.get(&format!("--plumecord-wallpaper{name}"))
+            .map(|value| value.trim())
+    };
+    let sha = get("")?.trim_matches('"');
+    if !is_sha(sha) {
+        return None;
+    }
+    let word = |name: &str| get(name).unwrap_or_default();
+    let area = Area::WORDS
+        .iter()
+        .find(|(text, _)| *text == word("-area"))?
+        .1;
+    let fit = Fit::WORDS.iter().find(|(text, _)| *text == word("-fit"))?.1;
+    let dim = get("-dim")
+        .and_then(|text| text.parse::<f32>().ok())
+        .filter(|dim| (0.0..=0.9).contains(dim))
+        .unwrap_or(0.0);
+    let blur = get("-blur")
+        .and_then(|text| text.parse::<u8>().ok())
+        .filter(|blur| *blur <= 40)
+        .unwrap_or(0);
+    Some(Painted {
+        sha: sha.to_owned(),
+        area,
+        fit,
+        dim,
+        blur,
+    })
+}
 
 #[must_use]
 pub fn background_gradient(root: &BTreeMap<String, String>) -> Option<(Color, Color, u16)> {
@@ -326,6 +385,15 @@ fn rules(css: &mut String, theme: &Theme, table: &[u32; TOKENS.len()]) {
             let _ = writeln!(css, "{selector} {{{body} }}");
             count += 1;
         }
+    }
+    if let Some((wallpaper, _)) = wallpaper(theme)
+        && count < MAX_RULES
+    {
+        let _ = writeln!(
+            css,
+            "#{}::before {{ content: \"\"; position: absolute; inset: 0px; }}",
+            wallpaper_host(wallpaper.area)
+        );
     }
 }
 

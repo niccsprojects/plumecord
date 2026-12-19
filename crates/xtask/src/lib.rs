@@ -153,6 +153,13 @@ pub struct BenchArgs {
     pub scroll: bool,
     #[arg(
         long,
+        value_enum,
+        default_value = "default",
+        help = "Budgets to hold: default, wallpaper (a wallpaper theme on, 41 MB idle memory) or layout (floating panels)"
+    )]
+    pub profile: bench::Profile,
+    #[arg(
+        long,
         help = "Directory for report.json, defaults to target/bench in the repository root"
     )]
     pub out: Option<PathBuf>,
@@ -466,9 +473,19 @@ mod tests {
                 settle: 75,
                 idle: 30,
                 scroll: true,
+                profile: bench::Profile::Default,
                 out: None
             })
         ));
+        let cli = Cli::try_parse_from(["xtask", "bench", "--profile", "wallpaper"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Bench(BenchArgs {
+                profile: bench::Profile::Wallpaper,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["xtask", "bench", "--profile", "fancy"]).is_err());
         assert!(Cli::try_parse_from(["xtask", "bench", "--settle", "60"]).is_err());
         assert!(Cli::try_parse_from(["xtask", "bench", "--runs", "0"]).is_err());
     }

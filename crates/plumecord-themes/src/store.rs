@@ -68,7 +68,8 @@ impl Dirs {
         self.store().join(WALLPAPERS)
     }
 
-    pub(crate) fn cache(&self) -> PathBuf {
+    #[must_use]
+    pub fn cache(&self) -> PathBuf {
         self.store().join(CACHE)
     }
 }

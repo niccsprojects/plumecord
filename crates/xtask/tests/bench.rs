@@ -1,6 +1,6 @@
 use xtask::bench::{
-    BUDGETS, Budgets, Report, Sample, confirm_injected, median, parse_perf_run, parse_process,
-    records_perf, report,
+    BUDGETS, Budgets, Profile, Report, Sample, confirm_injected, median, parse_perf_run,
+    parse_process, records_perf, report,
 };
 
 const MB: u64 = 1024 * 1024;
@@ -27,6 +27,31 @@ fn row<'a>(report: &'a Report, name: &str) -> &'a xtask::bench::Row {
         .iter()
         .find(|row| row.name == name)
         .unwrap_or_else(|| panic!("no {name} row in {:?}", report.rows))
+}
+
+#[test]
+fn wallpaper_profile_has_its_memory_budget() {
+    let wallpaper = Profile::Wallpaper.budgets();
+    assert_eq!(wallpaper.idle_memory_bytes, 41 * MB);
+    assert_eq!(
+        Budgets {
+            idle_memory_bytes: BUDGETS.idle_memory_bytes,
+            ..wallpaper
+        },
+        BUDGETS
+    );
+    assert_eq!(Profile::Layout.budgets(), BUDGETS);
+    assert_eq!(Profile::Default.budgets(), BUDGETS);
+    let clean = [sample(1000.0, 200 * MB, 0.0, Some(0.0))];
+    let injected = [sample(1010.0, 240 * MB, 0.1, Some(0.5))];
+    assert!(report(&clean, &injected, &[], &wallpaper).pass);
+    assert!(!report(&clean, &injected, &[], &BUDGETS).pass);
+    assert_eq!(
+        serde_json::to_value(Profile::Wallpaper).unwrap(),
+        "wallpaper"
+    );
+    assert_eq!(Profile::Wallpaper.name(), "wallpaper");
+    assert!(Profile::Default.setup().is_none());
 }
 
 #[test]

@@ -37,6 +37,50 @@ pub const BUDGETS: Budgets = Budgets {
     jank_per_1000: 1.0,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    #[default]
+    Default,
+    Wallpaper,
+    Layout,
+}
+
+impl Profile {
+    #[must_use]
+    pub const fn budgets(self) -> Budgets {
+        match self {
+            Self::Wallpaper => Budgets {
+                idle_memory_bytes: 41 * 1024 * 1024,
+                ..BUDGETS
+            },
+            Self::Default | Self::Layout => BUDGETS,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Wallpaper => "wallpaper",
+            Self::Layout => "layout",
+        }
+    }
+
+    #[must_use]
+    pub const fn setup(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Wallpaper => Some(
+                "Before it starts, pick a theme with a 2560 x 1440 or larger wallpaper behind the chat and open a busy channel",
+            ),
+            Self::Layout => Some(
+                "Before it starts, pick Nightfall, whose floating panels exercise the layout rules, and open a busy channel",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Row {
     pub name: &'static str,
@@ -275,10 +319,18 @@ pub fn run(args: &BenchArgs) -> Result<(), XtaskError> {
             "Plumecord {plumecord} does not record its starts, install {FIRST_PERF_RECORD} or newer"
         )));
     }
+    let budgets = args.profile.budgets();
     println!(
-        "Benchmarking {:?} {} with Plumecord {plumecord}, {} stock and {} injected starts.",
-        install.channel, install.version, args.runs, args.runs
+        "Benchmarking {:?} {} with Plumecord {plumecord}, {} stock and {} injected starts, profile {}.",
+        install.channel,
+        install.version,
+        args.runs,
+        args.runs,
+        args.profile.name()
     );
+    if let Some(setup) = args.profile.setup() {
+        println!("{setup}.");
+    }
     println!(
         "Each start waits {} s, samples idle for {} s, then closes the window. Leave Discord alone{}.",
         args.settle,
@@ -300,7 +352,8 @@ pub fn run(args: &BenchArgs) -> Result<(), XtaskError> {
         first_start,
     } = collect(&target, args)?;
 
-    let report = report(&clean, &injected, &hook_ms, &BUDGETS);
+    let report = report(&clean, &injected, &hook_ms, &budgets);
+    println!("Profile {}", args.profile.name());
     print!("{}", table(&report));
     println!(
         "{}",
@@ -322,7 +375,8 @@ pub fn run(args: &BenchArgs) -> Result<(), XtaskError> {
         "settle_s": args.settle,
         "idle_s": args.idle,
         "scroll": args.scroll,
-        "budgets": BUDGETS,
+        "profile": args.profile,
+        "budgets": budgets,
         "cpu_unit": "percent of one core",
         "logical_cores": std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         "samples": { "stock": clean, "injected": injected },
