@@ -16,6 +16,14 @@ use crate::sunbird::{io_err, root, themes_crate_is_known, with_patched_at};
 use crate::{DistArgs, XtaskError};
 
 pub(crate) const TARGET: &str = "x86_64-pc-windows-msvc";
+pub(crate) const BINARY_ARGS: [&str; 6] = [
+    "--target",
+    TARGET,
+    "-p",
+    "phoenix-inject",
+    "-p",
+    "phoenix-loader",
+];
 const PAID_TWEAKS: [&str; 2] = ["UnlockStreamQuality", "SuperReactions"];
 const BINARIES: [(&str, &str); 2] = [
     ("phoenix-inject.exe", "plumecord.exe"),
@@ -153,18 +161,7 @@ fn build(
     workspaces: &[Vec<PathBuf>],
     files: &Path,
 ) -> Result<(), XtaskError> {
-    cargo(
-        tree,
-        target,
-        &[
-            "--target",
-            TARGET,
-            "-p",
-            "phoenix-inject",
-            "-p",
-            "phoenix-loader",
-        ],
-    )?;
+    cargo(tree, target, &BINARY_ARGS)?;
     let built = target.join(TARGET).join("release");
     for (from, to) in BINARIES {
         copy(&built.join(from), &files.join(to))?;

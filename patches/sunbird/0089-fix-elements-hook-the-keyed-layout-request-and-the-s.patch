@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:20:04 +0100
+Subject: [PATCH] fix(elements): hook the keyed layout request and the single
+ scene insert
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/elements/layout.rs |   9 +-
+ crates/runtime-desktop/src/elements/mod.rs    |  10 +-
+ crates/runtime-desktop/src/elements/paint.rs  |   2 +-
+ crates/runtime-desktop/src/elements/win64.rs  |  61 +++++----
+ crates/sigs/src/locate.rs                     |  16 ++-
+ crates/sigs/src/locate/elements.rs            |  89 +++++++++----
+ crates/sigs/src/locate/paint.rs               | 122 ++++++++++++++----
+ 7 files changed, 226 insertions(+), 83 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index f5f4f3d2..f30fd2bc 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -109,13 +109,16 @@ fn adding() -> bool {
+ /// # Safety
+ /// `call` is Discord's, of the layout engine's entry.
+ unsafe fn request_layout(call: Call) -> usize {
+-   let rem = call.float(0, 2);
++   let key = usize::from(FOUND.get().is_some_and(|found| found.nodes.keyed));
++   let rem = call.float(0, 2 + key);
+    if (4.0..=256.0).contains(&rem) {
+       let _ = REM.try_with(|cell| cell.set(rem));
+    }
+    // SAFETY: the style the engine is handed, `&mut Style`, and the number of
+    // children.
+-   guard("styling a layout node", || unsafe { style_node(call.x[1], call.int(3, 2)) });
++   guard("styling a layout node", || unsafe {
++      style_node(call.int(1 + key, 0), call.int(3 + key, 2));
++   });
+    // SAFETY: the caller's call.
+    unsafe { NODE.pass(&call) }
+ }
+@@ -1182,7 +1185,7 @@ mod tests {
+       }
+       let original = hook!("original", note).detour as *mut std::ffi::c_void;
+       let passed = Call {
+-         x: [1, 2, 3, 4, 5, 6, 7, 8],
++         x: std::array::from_fn(|at| at + 1),
+          d: std::array::from_fn(|at| f64::from(9 + u8::try_from(at).unwrap_or(0))),
+       };
+       FRAMES.set(vec![Frame::default()]);
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index f803febc..7d6b39b1 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -745,6 +745,12 @@ type PassFn = unsafe extern "C-unwind" fn(
+ #[cfg(all(windows, target_arch = "x86_64"))]
+ type PassFn = unsafe extern "C" fn();
+ 
++const PLACES: usize = if cfg!(all(windows, target_arch = "x86_64")) {
++   phoenix_sigs::locate::PLACES_WIN64
++} else {
++   8
++};
++
+ /// Win64 has four float registers, each standing for an argument's place.
+ const FLOATS: usize = if cfg!(all(windows, target_arch = "x86_64")) { 4 } else { 8 };
+ 
+@@ -755,7 +761,7 @@ const FLOATS: usize = if cfg!(all(windows, target_arch = "x86_64")) { 4 } else {
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ #[repr(C)]
+ struct Call {
+-   x: [usize; 8],
++   x: [usize; PLACES],
+    d: [f64; FLOATS],
+ }
+ 
+@@ -1023,7 +1029,7 @@ mod tests {
+       }
+       let hook = hook!("panics", panics);
+       let call = Call {
+-         x: [0; 8],
++         x: [0; super::PLACES],
+          d: [0.0; super::FLOATS],
+       };
+       // SAFETY: the detour reads nothing.
+diff --git a/crates/runtime-desktop/src/elements/paint.rs b/crates/runtime-desktop/src/elements/paint.rs
+index 80a7431e..b97ff102 100644
+--- a/crates/runtime-desktop/src/elements/paint.rs
++++ b/crates/runtime-desktop/src/elements/paint.rs
+@@ -97,7 +97,7 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
+ ///
+ /// # Safety
+ /// `x` are the arguments of the hooked paint function `kind`.
+-unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
++unsafe fn repaint(kind: usize, x: &mut [usize]) {
+    let window = x[0];
+    let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
+    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
+diff --git a/crates/runtime-desktop/src/elements/win64.rs b/crates/runtime-desktop/src/elements/win64.rs
+index cb60452a..a0bb53af 100644
+--- a/crates/runtime-desktop/src/elements/win64.rs
++++ b/crates/runtime-desktop/src/elements/win64.rs
+@@ -5,11 +5,13 @@
+ //! [`enter`] reads every place into a [`Call`] and [`forward`] puts them back,
+ //! each with unwind info, since Discord's Rust unwinds through them.
+ //!
+-//! [`Call::x`] holds the eight places, the first four from the integer
++//! [`Call::x`] holds the twelve places, the first four from the integer
+ //! registers, and [`Call::d`] the four float registers.
+ 
+ use super::Call;
+ 
++const _: () = assert!(super::PLACES == 12);
++
+ unsafe extern "C-unwind" {
+    /// Entered by a hook's detour with its `fn(&Call) -> usize` in `rax`.
+    #[link_name = "sunbird_elements_enter"]
+@@ -21,13 +23,13 @@ unsafe extern "C-unwind" {
+ /// Calls `target` with the places of `call`.
+ ///
+ /// # Safety
+-/// `target` takes what `call` holds, in at most eight places.
++/// `target` takes what `call` holds, in at most twelve places.
+ pub unsafe fn forward(target: unsafe extern "C" fn(), call: &Call) -> usize {
+    // SAFETY: forwarded from the caller.
+    unsafe { sunbird_elements_forward(target, call) }
+ }
+ 
+-// `Call` is `#[repr(C)]`: `x` at 0, `d` at 0x40. A caller's place `n` is at
++// `Call` is `#[repr(C)]`: `x` at 0, `d` at 0x60. A caller's place `n` is at
+ // `rsp + 8 + 8 * n` on entry, under the return address.
+ std::arch::global_asm!(
+    ".text",
+@@ -37,28 +39,36 @@ std::arch::global_asm!(
+    ".seh_proc sunbird_elements_enter",
+    "sunbird_elements_enter:",
+    // Home space, then the `Call`, keeping `rsp` 16-byte aligned for the call.
+-   "sub rsp, 0x88",
+-   ".seh_stackalloc 0x88",
++   "sub rsp, 0xA8",
++   ".seh_stackalloc 0xA8",
+    ".seh_endprologue",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+-   "mov rcx, [rsp + 0xB0]",
++   "mov rcx, [rsp + 0xD0]",
+    "mov [rsp + 0x40], rcx",
+-   "mov rcx, [rsp + 0xB8]",
++   "mov rcx, [rsp + 0xD8]",
+    "mov [rsp + 0x48], rcx",
+-   "mov rcx, [rsp + 0xC0]",
++   "mov rcx, [rsp + 0xE0]",
+    "mov [rsp + 0x50], rcx",
+-   "mov rcx, [rsp + 0xC8]",
++   "mov rcx, [rsp + 0xE8]",
+    "mov [rsp + 0x58], rcx",
+-   "movsd qword ptr [rsp + 0x60], xmm0",
+-   "movsd qword ptr [rsp + 0x68], xmm1",
+-   "movsd qword ptr [rsp + 0x70], xmm2",
+-   "movsd qword ptr [rsp + 0x78], xmm3",
++   "mov rcx, [rsp + 0xF0]",
++   "mov [rsp + 0x60], rcx",
++   "mov rcx, [rsp + 0xF8]",
++   "mov [rsp + 0x68], rcx",
++   "mov rcx, [rsp + 0x100]",
++   "mov [rsp + 0x70], rcx",
++   "mov rcx, [rsp + 0x108]",
++   "mov [rsp + 0x78], rcx",
++   "movsd qword ptr [rsp + 0x80], xmm0",
++   "movsd qword ptr [rsp + 0x88], xmm1",
++   "movsd qword ptr [rsp + 0x90], xmm2",
++   "movsd qword ptr [rsp + 0x98], xmm3",
+    "lea rcx, [rsp + 0x20]",
+    "call rax",
+-   "add rsp, 0x88",
++   "add rsp, 0xA8",
+    "ret",
+    ".seh_endproc",
+    "",
+@@ -67,9 +77,8 @@ std::arch::global_asm!(
+    ".p2align 4",
+    ".seh_proc sunbird_elements_forward",
+    "sunbird_elements_forward:",
+-   // Home space and places four to seven, aligned for the call.
+-   "sub rsp, 0x48",
+-   ".seh_stackalloc 0x48",
++   "sub rsp, 0x68",
++   ".seh_stackalloc 0x68",
+    ".seh_endprologue",
+    "mov rax, rcx",
+    "mov rcx, [rdx + 0x20]",
+@@ -80,16 +89,24 @@ std::arch::global_asm!(
+    "mov [rsp + 0x30], rcx",
+    "mov rcx, [rdx + 0x38]",
+    "mov [rsp + 0x38], rcx",
+-   "movsd xmm0, qword ptr [rdx + 0x40]",
+-   "movsd xmm1, qword ptr [rdx + 0x48]",
+-   "movsd xmm2, qword ptr [rdx + 0x50]",
+-   "movsd xmm3, qword ptr [rdx + 0x58]",
++   "mov rcx, [rdx + 0x40]",
++   "mov [rsp + 0x40], rcx",
++   "mov rcx, [rdx + 0x48]",
++   "mov [rsp + 0x48], rcx",
++   "mov rcx, [rdx + 0x50]",
++   "mov [rsp + 0x50], rcx",
++   "mov rcx, [rdx + 0x58]",
++   "mov [rsp + 0x58], rcx",
++   "movsd xmm0, qword ptr [rdx + 0x60]",
++   "movsd xmm1, qword ptr [rdx + 0x68]",
++   "movsd xmm2, qword ptr [rdx + 0x70]",
++   "movsd xmm3, qword ptr [rdx + 0x78]",
+    "mov rcx, [rdx]",
+    "mov r8, [rdx + 0x10]",
+    "mov r9, [rdx + 0x18]",
+    "mov rdx, [rdx + 0x08]",
+    "call rax",
+-   "add rsp, 0x48",
++   "add rsp, 0x68",
+    "ret",
+    ".seh_endproc",
+ );
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 60f4b36a..4a826d4d 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1490,7 +1490,12 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| {
+          on_elements_target(ix, || {
+             let found = elements::node_layout(ix)?;
+-            Ok(format!("request {}, {:x?}", hookable(ix, found.request)?, found.style))
++            let keyed = if found.keyed { " keyed" } else { "" };
++            Ok(format!(
++               "request {}{keyed}, {:x?}",
++               hookable(ix, found.request)?,
++               found.style
++            ))
+          })
+       },
+    },
+@@ -2745,6 +2750,8 @@ pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+    highest.map(|arg| arg + 1)
+ }
+ 
++pub const PLACES_WIN64: usize = 12;
++
+ /// Whether a hook that passes eight arguments on, as the element rule hooks
+ /// do, hands `func` all of its own: none read past the eighth integer one,
+ /// which arm64 and System V pass on the stack, or the eighth of any kind on
+@@ -2752,7 +2759,10 @@ pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+ /// stack is read by an SSE instruction, which [`stack_arity`] leaves out.
+ #[cfg(desktop_locators)]
+ pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
+-   const PASSED: usize = 8;
++   let passed = match ix.isa {
++      crate::index::Isa::X86_64 { win64: true } => PLACES_WIN64,
++      _ => 8,
++   };
+    let mut floats = None::<usize>;
+    if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+       crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
+@@ -2770,7 +2780,7 @@ pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
+       });
+    }
+    match stack_arity(ix, func).max(floats) {
+-      Some(arity) if arity > PASSED => {
++      Some(arity) if arity > passed => {
+          Err(format!(
+             "{func:?} takes {arity} arguments, more than a hook passes on"
+          ))
+diff --git a/crates/sigs/src/locate/elements.rs b/crates/sigs/src/locate/elements.rs
+index 6f858528..af473753 100644
+--- a/crates/sigs/src/locate/elements.rs
++++ b/crates/sigs/src/locate/elements.rs
+@@ -30,6 +30,7 @@ use crate::{
+       },
+       image::ImgBuilders,
+       kept,
++      memory_operand,
+       off_stack,
+       one_decoded,
+       passes_on,
+@@ -683,6 +684,8 @@ pub struct NodeLayout {
+    /// registers.
+    pub request: usize,
+    pub style:   NodeStyle,
++   #[serde(default)]
++   pub keyed:   bool,
+ }
+ 
+ /// The fields of the full `Style` a `node` rule writes, encoded as their
+@@ -709,42 +712,65 @@ pub struct NodeStyle {
+ /// field or the address of it handed to a helper.
+ pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
+    const HEAD: usize = 24;
+-   let found = ix
++   let named = ix
+       .literal(b"we should avoid taffy layout errors")
+-      .and(&ix.source("src/taffy.rs"))
++      .and(&ix.source("src/taffy.rs"));
++   let found = named
++      .iter()
+       .filter(|func| {
+          [(1, 0), (2, 2), (3, 2)]
+             .into_iter()
+             .all(|(arg, floats)| kept(ix, func, ix.isa.int_arg(arg, floats), HEAD))
+             && !boxes_children(ix, func)
+       })
+-      .iter()
+       .map(|func| func.start)
+       .collect::<Vec<_>>();
+-   let request = one("TaffyLayoutEngine::request_layout", &found)?;
+-   passes_on(ix, &ix.func(request)?)?;
+-   let to_taffy = ix.func(request)?.call(0)?;
+-   let style = node_style(ix)?;
+-   let read = reads(ix, &to_taffy);
+-   let fields = [
+-      style.display,
+-      style.position,
+-      style.padding[0],
+-      style.margin[0],
+-      style.inset[0],
+-      style.gap[0],
+-      style.size[0],
+-      style.min_size[0],
+-      style.max_size[0],
+-   ];
+-   for field in fields {
+-      if !read.contains(&field) {
+-         return Err(format!("{to_taffy:?} reads no Style field at {field:#x}"));
++   let style = node_style(ix);
++   let fields = |style: &NodeStyle| {
++      [
++         style.display,
++         style.position,
++         style.padding[0],
++         style.margin[0],
++         style.inset[0],
++         style.gap[0],
++         style.size[0],
++         style.min_size[0],
++         style.max_size[0],
++      ]
++   };
++   if let Ok(request) = one("TaffyLayoutEngine::request_layout", &found) {
++      passes_on(ix, &ix.func(request)?)?;
++      let to_taffy = ix.func(request)?.call(0)?;
++      let style = style?;
++      let read = reads(ix, &to_taffy, ix.isa.slot_arg(0), false);
++      for field in fields(&style) {
++         if !read.contains(&field) {
++            return Err(format!("{to_taffy:?} reads no Style field at {field:#x}"));
++         }
+       }
++      return Ok(NodeLayout {
++         request,
++         style,
++         keyed: false,
++      });
+    }
++   let style = style?;
++   let keyed = named
++      .iter()
++      .filter(|func| {
++         let read = reads(ix, func, ix.isa.arg(2), true);
++         [1, 2].into_iter().all(|arg| kept(ix, func, arg, HEAD))
++            && fields(&style).iter().all(|field| read.contains(field))
++      })
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   let request = one("TaffyLayoutEngine::request_layout", &keyed)?;
++   passes_on(ix, &ix.func(request)?)?;
+    Ok(NodeLayout {
+       request,
+       style,
++      keyed: true,
+    })
+ }
+ 
+@@ -879,15 +905,26 @@ fn refine_copies(ix: &Index<'_>, steps: Vec<Step>) -> Vec<(usize, usize, u8)> {
+    copies
+ }
+ 
+-/// The offsets a function returning through a slot loads through its first
+-/// argument, or a register holding it, or takes the address of.
+-fn reads(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
+-   let Some(arg) = ix.isa.slot_arg(0) else {
++fn reads(ix: &Index<'_>, func: &Func<'_>, arg: Option<Reg>, wide: bool) -> Vec<usize> {
++   let Some(arg) = arg else {
+       return Vec::new();
+    };
++   let wide = wide && matches!(ix.isa, crate::index::Isa::X86_64 { .. });
+    let mut offsets = Vec::new();
+    flow::follow(ix.isa, &func.steps(), arg, |step, holds| {
+       match step.op {
++         Op::Other if wide => {
++            let vector = ix.image.read(step.at, usize::from(step.len)).and_then(|code| {
++               let insn = iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE).decode();
++               memory_operand(&insn)
++            });
++            if let Some((base, offset, size @ 9..)) = vector
++               && holds(base)
++               && let Ok(at) = usize::try_from(offset)
++            {
++               offsets.extend(at..at + size);
++            }
++         },
+          Op::Load { base, offset, .. } | Op::Offset { base, offset, .. } if holds(base) => {
+             offsets.extend(usize::try_from(offset));
+          },
+diff --git a/crates/sigs/src/locate/paint.rs b/crates/sigs/src/locate/paint.rs
+index 3f9aaabb..209827b8 100644
+--- a/crates/sigs/src/locate/paint.rs
++++ b/crates/sigs/src/locate/paint.rs
+@@ -129,28 +129,33 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
+          Some((inserts, crate::one("paint_glyph", &glyph).ok()?))
+       })
+       .collect::<Vec<_>>();
+-   let [(ref inserts, glyph)] = found[..] else {
+-      return Err(format!(
+-         "paint_image and paint_glyph share {} inserts",
+-         found.len()
+-      ));
++   let (painters, glyph, svg) = match found[..] {
++      [(ref inserts, glyph)] => {
++         let painters = inserts.callers();
++         let shared = inserted(&glyph, inserts);
++         let svg = painters
++            .iter()
++            .copied()
++            .filter(|func| func.start != glyph.start)
++            .filter(|func| matches!(inserted(func, inserts)[..], [one] if shared.contains(&one)))
++            .collect::<Vec<_>>();
++         (painters, glyph, crate::one("paint_svg", &svg)?)
++      },
++      [] => one_insert(ix, &image)?,
++      _ => {
++         return Err(format!(
++            "paint_image and paint_glyph share {} inserts",
++            found.len()
++         ));
++      },
+    };
+-   let painters = inserts.callers();
+-   let shared = inserted(&glyph, inserts);
+-   let svg = painters
+-      .iter()
+-      .copied()
+-      .filter(|func| func.start != glyph.start)
+-      .filter(|func| matches!(inserted(func, inserts)[..], [one] if shared.contains(&one)))
+-      .collect::<Vec<_>>();
+-   let svg = crate::one("paint_svg", &svg)?;
+    let quads = painters
+       .iter()
+       .copied()
+       .filter_map(|func| {
+          let steps = func.steps();
+          let read = (1..8)
+-            .filter(|&index| reads(ix, &steps, index) != (0, false))
++            .filter(|&index| reads(ix, &steps, index, 1) != (0, false))
+             .collect::<Vec<_>>();
+          let index = crate::one("quad", &read).ok()?;
+          Some((func, index, quad_shape(ix, &func, ix.isa.arg(index)?).ok()?))
+@@ -176,23 +181,88 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
+    })
+ }
+ 
++fn one_insert<'ix>(
++   ix: &'ix Index<'ix>,
++   image: &Func<'ix>,
++) -> Found<(Funcs<'ix>, Func<'ix>, Func<'ix>)> {
++   const HEAD: usize = 24;
++   const ENOUGH: usize = 8;
++   let svgs = ix.source("src/elements/svg.rs");
++   let mut calls = image.calls();
++   calls.sort_unstable();
++   calls.dedup();
++   let found = calls
++      .into_iter()
++      .filter_map(|call| {
++         let insert = ix.func(call).ok()?;
++         if insert.calls().len() < ENOUGH {
++            return None;
++         }
++         let painters = insert.callers();
++         let paints = |func: &Func<'_>| painters.iter().any(|painter| painter.start == func.start);
++         let glyph = painters
++            .iter()
++            .copied()
++            .filter(|func| {
++               func.start != image.start
++                  && kept(ix, func, ix.isa.int_arg(1, 2), HEAD)
++                  && kept(ix, func, ix.isa.int_arg(2, 2), HEAD)
++                  && subject(ix, &func.steps(), "paint_glyph's color").is_ok()
++                  && func.calls().into_iter().any(|callee| {
++                     callee != insert.start
++                        && ix.func(callee).is_ok_and(|atlas| {
++                           let users = atlas.callers();
++                           users.len() == 2 && users.iter().all(&paints)
++                        })
++                  })
++            })
++            .collect::<Vec<_>>();
++         let svg = painters
++            .iter()
++            .copied()
++            .filter(|func| {
++               func.start != image.start
++                  && svgs.iter().any(|caller| caller.calls().contains(&func.start))
++            })
++            .collect::<Vec<_>>();
++         Some((
++            painters,
++            crate::one("paint_glyph", &glyph).ok()?,
++            crate::one("paint_svg", &svg).ok()?,
++         ))
++      })
++      .collect::<Vec<_>>();
++   match <[_; 1]>::try_from(found) {
++      Ok([found]) => Ok(found),
++      Err(found) => {
++         Err(format!(
++            "paint_image and paint_glyph share {} inserts",
++            found.len()
++         ))
++      },
++   }
++}
++
+ /// The pointer a rule changes in a paint function: the one argument through
+ /// which it, or a function it hands it to, reads exactly the 16 bytes of an
+ /// `Hsla` or a set of corners. Bounds and a matrix lead to more ([`reads`]).
+ fn subject(ix: &Index<'_>, steps: &[Step], what: &str) -> Found<usize> {
+-   let found = (1..8)
+-      .filter(|&index| reads(ix, steps, index) == (u16::MAX, false))
+-      .collect::<Vec<_>>();
+-   crate::one(what, &found)
++   let found = |depth| {
++      (1..8)
++         .filter(|&index| reads(ix, steps, index, depth) == (u16::MAX, false))
++         .collect::<Vec<_>>()
++   };
++   let direct = found(1);
++   crate::one(what, &if direct.is_empty() { found(2) } else { direct })
+ }
+ 
+ /// What `steps` read through integer argument `index`: which of its first 16
+ /// bytes, a bit each, and whether it leads to more than a color or corners:
+ /// they read past those, or add its last two floats, the size of bounds, to
+ /// others. Arguments past the registers are on the stack.
+-fn reads(ix: &Index<'_>, steps: &[Step], index: usize) -> (u16, bool) {
++fn reads(ix: &Index<'_>, steps: &[Step], index: usize, depth: u8) -> (u16, bool) {
+    if let Some(arg) = ix.isa.arg(index) {
+-      return reads_through(ix, steps, arg, true);
++      return reads_through(ix, steps, arg, depth);
+    }
+    let regs = regs_of(ix, steps);
+    steps
+@@ -212,7 +282,7 @@ fn reads(ix: &Index<'_>, steps: &[Step], index: usize) -> (u16, bool) {
+             return None;
+          };
+          (stack_arg(ix, slot + offset) == Some(index))
+-            .then(|| reads_through(ix, &steps[at + 1..], reg, true))
++            .then(|| reads_through(ix, &steps[at + 1..], reg, depth))
+       })
+       .fold((0, false), |(within, past), read| {
+          (within | read.0, past || read.1)
+@@ -220,11 +290,11 @@ fn reads(ix: &Index<'_>, steps: &[Step], index: usize) -> (u16, bool) {
+ }
+ 
+ /// What `steps` read through `arg`, a register holding it, and, when
+-/// `callees`, a function they hand it to.
+-fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, callees: bool) -> (u16, bool) {
++/// `depth` calls down, the functions they hand it to.
++fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, depth: u8) -> (u16, bool) {
+    let (mut within, mut past, mut held) = (0u16, false, Held::default());
+    flow::follow(ix.isa, steps, arg, |step, holds| {
+-      if callees
++      if depth > 0
+          && let Op::Call(callee) = step.op
+          && let Ok(callee) = ix.func(callee)
+       {
+@@ -233,7 +303,7 @@ fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, callees: bool) -> (u1
+             .filter_map(|index| ix.isa.arg(index))
+             .filter(|&arg| holds(arg))
+          {
+-            let (them, beyond) = reads_through(ix, &steps, arg, false);
++            let (them, beyond) = reads_through(ix, &steps, arg, depth - 1);
+             within |= them;
+             past |= beyond;
+          }

@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:49:25 +0100
+Subject: [PATCH] fix(menus): find the person menu rows and the reply and edit
+ items
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/sigs/src/locate/chat.rs | 81 ++++++++++++++++++++++++----------
+ crates/sigs/src/locate/menu.rs | 33 +++++++++++++-
+ 2 files changed, 89 insertions(+), 25 deletions(-)
+
+diff --git a/crates/sigs/src/locate/chat.rs b/crates/sigs/src/locate/chat.rs
+index 72b79e17..24dcd52f 100644
+--- a/crates/sigs/src/locate/chat.rs
++++ b/crates/sigs/src/locate/chat.rs
+@@ -236,23 +236,13 @@ fn item_id(ix: &Index<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
+          }
+          match regs[index][usize::from(action)] {
+             Val::Imm(number) => action_id(ix, callee, usize::try_from(number).ok()?),
+-            _ => None,
++            _ => action_id(ix, callee, case_of(ix, builder, steps[at].at)?),
+          }
+       })
+ }
+ 
+-/// What `func`, an action's id function, returns for action `number`: the
+-/// `&'static str` the case its jump table picks returns. x86 tables hold each
+-/// case's offset from the table as an `i32`.
+-fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
+-   const CASES: usize = 256;
+-   const LONGEST: u64 = 64;
+-   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+-      return None;
+-   }
+-   let func = ix.function(func)?;
+-   let steps = func.steps();
+-   let table = steps.iter().enumerate().find_map(|(at, step)| {
++fn case_table(steps: &[Step]) -> Option<usize> {
++   steps.iter().enumerate().find_map(|(at, step)| {
+       let Op::Addr { reg, target } = step.op else {
+          return None;
+       };
+@@ -263,21 +253,66 @@ fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
+             matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
+          })
+          .then_some(target)
+-   })?;
++   })
++}
++
++fn case_targets(ix: &Index<'_>, func: &Func<'_>, table: usize) -> Vec<usize> {
++   const CASES: usize = 256;
++   (0..CASES)
++      .map_while(|index| {
++         let offset = i32::from_le_bytes(ix.image.read(table + 4 * index, 4)?.try_into().ok()?);
++         let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
++         (func.start..func.end).contains(&target).then_some(target)
++      })
++      .collect()
++}
++
++fn case_of(ix: &Index<'_>, builder: &Func<'_>, site: usize) -> Option<usize> {
++   if !matches!(ix.isa, Isa::X86_64 { .. }) {
++      return None;
++   }
++   let targets = case_targets(ix, builder, case_table(&builder.steps())?);
++   let block = targets.iter().copied().filter(|&target| target <= site).max()?;
++   let mut cases = targets.iter().enumerate().filter(|&(_, &target)| target == block);
++   match (cases.next(), cases.next()) {
++      (Some((number, _)), None) => Some(number),
++      _ => None,
++   }
++}
++
++/// What `func`, an action's id function, returns for action `number`: the
++/// `&'static str` the case its jump table picks returns. x86 tables hold each
++/// case's offset from the table as an `i32`.
++fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
++   const CASES: usize = 256;
++   const LONGEST: u64 = 64;
++   const HOPS: usize = 4;
++   if !matches!(ix.isa, Isa::X86_64 { .. }) {
++      return None;
++   }
++   let func = ix.function(func)?;
+    if number >= CASES {
+       return None;
+    }
+-   let mut case = None;
+-   for index in 0..=number {
+-      let offset = i32::from_le_bytes(ix.image.read(table + 4 * index, 4)?.try_into().ok()?);
+-      let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
+-      if !(func.start..func.end).contains(&target) {
+-         return None;
++   let mut at = *case_targets(ix, &func, case_table(&func.steps())?).get(number)?;
++   let mut block = Vec::new();
++   for _ in 0..HOPS {
++      let steps = crate::index::op::decode(ix.image, ix.isa, at, func.end);
++      let end = steps
++         .iter()
++         .take(8)
++         .position(|step| matches!(step.op, Op::Ret | Op::Jump(_)))?;
++      block.extend_from_slice(&steps[..end]);
++      match steps[end].op {
++         Op::Jump(target) if (func.start..func.end).contains(&target) => at = target,
++         Op::Ret => {
++            block.push(steps[end]);
++            break;
++         },
++         _ => return None,
+       }
+-      case = Some(target);
+    }
+-   let block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
+-   let ret = block.iter().take(8).position(|step| step.op == Op::Ret)?;
++   let ret = block.iter().position(|step| step.op == Op::Ret)?;
+    let regs = crate::locate::regs_of(ix, &block[..=ret]);
+    // A `&str` comes back in the first two return registers.
+    let (Val::Addr(text), Val::Imm(size @ 1..=LONGEST)) = (regs[ret][0], regs[ret][2]) else {
+diff --git a/crates/sigs/src/locate/menu.rs b/crates/sigs/src/locate/menu.rs
+index df2281a8..c27b571b 100644
+--- a/crates/sigs/src/locate/menu.rs
++++ b/crates/sigs/src/locate/menu.rs
+@@ -1142,8 +1142,12 @@ const MENU_HEAD: usize = 64;
+ /// argument, which is what tells a snowflake from a pointer.
+ #[cfg(desktop_locators)]
+ fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
++   takes_id(ix, what, builder_of(ix, what, ids)?)
++}
++
++#[cfg(desktop_locators)]
++fn takes_id(ix: &Index<'_>, what: &str, build: usize) -> Found<usize> {
+    let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
+-   let build = builder_of(ix, what, ids)?;
+    crate::locate::hookable(ix, build)?;
+    let func = ix.func(build)?;
+    if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+@@ -1263,7 +1267,11 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
+                items: None,
+             })
+          },
+-         Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
++         Err(err) => {
++            item_menu(ix, build)
++               .or_else(|other| outer_menu(ix, what, build, item_size).map_err(|_| other))
++               .map_err(|other| format!("{what} menu: {err}; {other}"))
++         },
+       }
+    };
+    let menus = TargetMenus {
+@@ -1285,6 +1293,27 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
+    }
+ }
+ 
++#[cfg(desktop_locators)]
++fn outer_menu(ix: &Index<'_>, what: &str, inner: usize, item_size: usize) -> Found<TargetMenu> {
++   let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
++   let callers = ix.func(inner)?.callers();
++   let outer = callers.one(&format!("the {what} menu builder's caller"))?;
++   let build = takes_id(ix, what, outer.start)?;
++   let mut hands_on = false;
++   flow::follow(ix.isa, &outer.flat_steps(), id, |step, holds| {
++      hands_on |= step.op == Op::Call(inner) && holds(id);
++   });
++   if !hands_on {
++      return Err(format!("the {what} menu builder's caller keeps the id"));
++   }
++   Ok(TargetMenu {
++      build,
++      rows: menu_rows(ix, build, item_size)?,
++      id_arg: 0,
++      items: None,
++   })
++}
++
+ /// Linux arm64 2498 loads the channel menu's row ids in helpers reached
+ /// through thunks, which [`builder_of`] does not follow.
+ #[cfg(desktop_locators)]

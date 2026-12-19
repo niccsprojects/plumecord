@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 
 use crate::XtaskError;
-use crate::dist::{TARGET, load_modules, plugin_allowlist, run};
+use crate::dist::{BINARY_ARGS, TARGET, cargo, load_modules, plugin_allowlist, run};
 use crate::module::{harness_env, prepare, require_unix, test_filters};
 use crate::sunbird::{io_err, root, with_patched_at};
 
@@ -62,7 +62,8 @@ pub fn test() -> Result<(), XtaskError> {
         run(Command::new("cargo")
             .current_dir(tree)
             .env("CARGO_TARGET_DIR", &target)
-            .args(CHECK_ARGS))
+            .args(CHECK_ARGS))?;
+        cargo(tree, &target, &BINARY_ARGS)
     })
 }
 
