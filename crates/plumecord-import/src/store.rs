@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::convert::Chosen;
 use crate::locate::Install;
 use crate::plan::{Change, ENHANCED, LOGGER, Pending, Target, carry};
+use crate::read::plain_dir;
 
 pub const STATE_FILE: &str = "import.json";
 pub const BACKUPS: &str = "import-backups";
@@ -25,6 +26,7 @@ const THEMES_FILE: &str = "themes.json";
 const ADDED_THEMES: &str = "themes-added.json";
 const REPLACED_THEMES: &str = "themes-replaced";
 const SAVED: [&str; 3] = [PLUGINS_FILE, STATE_FILE, THEMES_FILE];
+const OURS: &str = "plumecord-";
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -129,7 +131,7 @@ fn stage(home: &Path, staging: &Path) -> io::Result<()> {
             write_atomic(&staging.join(name), &bytes)?;
         }
     }
-    write_atomic(&staging.join(ADDED_THEMES), b"[]")
+    Ok(())
 }
 
 pub fn note_themes(backup: &Path, files: &[String]) -> io::Result<()> {
@@ -143,6 +145,33 @@ pub fn noted_themes(backup: &Path) -> Vec<String> {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+pub fn take_back_themes(backup: &Path, themes: &Path) -> io::Result<usize> {
+    let noted = noted_themes(backup);
+    if noted.is_empty() || !fs::symlink_metadata(themes).is_ok_and(|meta| plain_dir(&meta)) {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for file in noted {
+        let lower = file.to_ascii_lowercase();
+        if lower.starts_with('.')
+            || lower.starts_with(OURS)
+            || !Path::new(&file)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
+            || file.contains(['/', '\\', ':', '\0'])
+        {
+            continue;
+        }
+        let path = themes.join(&file);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    note_themes(backup, &[])?;
+    Ok(removed)
 }
 
 pub fn keep_theme(backup: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {

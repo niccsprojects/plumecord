@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+pub use crate::emoji::{SETS as EMOJI_SETS, set_in_css as emoji_set};
 pub use crate::link::{Refused, allowed};
 use crate::read::spans;
 
@@ -9,23 +10,6 @@ pub const MAX_DEPTH: usize = 3;
 pub const MAX_TOTAL: usize = 4 << 20;
 const MAX_WALKED: usize = 256;
 
-pub const EMOJI_SETS: [&str; 13] = [
-    "Apple",
-    "BlobMoji",
-    "Facebook",
-    "Google",
-    "Huawei",
-    "JoyPixels",
-    "Microsoft",
-    "Microsoft-3D",
-    "OpenMoji",
-    "Samsung",
-    "Samsung-Old",
-    "Toss",
-    "WhatsApp",
-];
-const EMOJI_BASE: &str =
-    "https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/";
 const FONT_HOSTS: [&str; 5] = [
     "fonts.googleapis.com",
     "fonts.bunny.net",
@@ -65,18 +49,6 @@ pub fn font_family(url: &str) -> Option<String> {
     let family = value.split(':').next()?.replace('+', " ");
     let family = family.trim();
     (!family.is_empty()).then(|| family.to_owned())
-}
-
-#[must_use]
-pub fn emoji_set(css: &str) -> Option<&'static str> {
-    spans(css)
-        .iter()
-        .filter(|span| span.statement.body.is_none())
-        .filter_map(|span| import_url(span.statement.head))
-        .find_map(|url| {
-            let name = url.trim().strip_prefix(EMOJI_BASE)?.strip_suffix(".css")?;
-            EMOJI_SETS.iter().copied().find(|set| *set == name)
-        })
 }
 
 #[must_use]

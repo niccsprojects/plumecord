@@ -16,6 +16,6 @@ pub use read::{MAX_BYTES, Plugin, ReadError, Setup, Theme, Withheld, looks_secre
 pub use reasons::{is_internal, reason};
 pub use store::{
     Arrived, BACKUPS, KEEP, STATE_FILE, State, and_list, arrived, forget_themes, keep_theme,
-    kept_themes, latest, note_themes, noted_themes, restore, settle, should_prompt, snapshot, undo,
-    write_atomic,
+    kept_themes, latest, note_themes, noted_themes, restore, settle, should_prompt, snapshot,
+    take_back_themes, undo, write_atomic,
 };

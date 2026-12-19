@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use plumecord_import::{
     BACKUPS, Chosen, Install, KEEP, Kind, Pending, Plugin, STATE_FILE, State, Target, and_list,
     arrived, bundled_off, forget_themes, keep_theme, kept_themes, latest, note_themes,
-    noted_themes, restore, settle, should_prompt, snapshot, undo, write_atomic,
+    noted_themes, restore, settle, should_prompt, snapshot, take_back_themes, undo, write_atomic,
 };
 use plumecord_manifest::Index;
 use serde_json::{Value, json};
@@ -434,4 +434,38 @@ fn names_read_naturally() {
     assert_eq!(and_list(&names(&["A"])), "A");
     assert_eq!(and_list(&names(&["A", "B"])), "A and B");
     assert_eq!(and_list(&names(&["A", "B", "C"])), "A, B and C");
+}
+
+#[test]
+fn only_an_older_import_backup_puts_the_theme_choice_back() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    put(home, "plugins.json", b"old");
+    put(home, "themes.json", b"{\"active\":\"mine.theme.css\"}");
+    let backup = snapshot(home, at(0)).unwrap();
+    assert!(!backup.join("themes-added.json").exists());
+    put(home, "plugins.json", b"new");
+    put(home, "themes.json", b"{\"active\":\"later.theme.css\"}");
+    restore(home).unwrap();
+    assert_eq!(get(home, "plugins.json").unwrap(), b"old");
+    assert_eq!(
+        get(home, "themes.json").unwrap(),
+        b"{\"active\":\"later.theme.css\"}"
+    );
+
+    note_themes(&backup, &[]).unwrap();
+    restore(home).unwrap();
+    assert_eq!(
+        get(home, "themes.json").unwrap(),
+        b"{\"active\":\"mine.theme.css\"}"
+    );
+
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh = fresh.path();
+    put(fresh, "plugins.json", b"{}");
+    let backup = snapshot(fresh, at(0)).unwrap();
+    note_themes(&backup, &[]).unwrap();
+    put(fresh, "themes.json", b"{\"active\":\"imported.theme.css\"}");
+    restore(fresh).unwrap();
+    assert!(get(fresh, "themes.json").is_none());
 }

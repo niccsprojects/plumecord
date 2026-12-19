@@ -10,7 +10,7 @@ use phoenix_themes::store::{read_contained_theme, valid_theme_file};
 use serde::{Deserialize, Serialize};
 
 use crate::convert::{ConvertError, Converted, convert};
-use crate::imports::{MAX_FILE, Outcome, css_text, emoji_set, flatten};
+use crate::imports::{MAX_FILE, css_text, emoji_set, flatten};
 use crate::link::{Refused, allowed, authority as host, github_page};
 use crate::store::{open_plain, plain_dir, plain_file, write_atomic};
 use crate::text::shown;
@@ -153,32 +153,6 @@ pub fn vencord_themes(folders: &[(String, PathBuf)]) -> Vec<VencordTheme> {
     }
     out.sort_by(|a, b| (&a.name, &a.setup, &a.file).cmp(&(&b.name, &b.setup, &b.file)));
     out
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Peek {
-    pub emoji_set: Option<&'static str>,
-    pub hosts: Vec<String>,
-}
-
-#[must_use]
-pub fn peek(folder: &Path, file: &str) -> Option<Peek> {
-    if !css_file(file) || !plain_folder(folder) {
-        return None;
-    }
-    let text = read_css(&folder.join(file)).ok()?;
-    let mut hosts = Vec::new();
-    let flat = flatten(&text, None, &mut |_| Err(String::new()));
-    for walked in &flat.walked {
-        let host = host(&walked.url);
-        if matches!(walked.outcome, Outcome::Failed(_)) && !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    Some(Peek {
-        emoji_set: emoji_set(&text),
-        hosts,
-    })
 }
 
 #[must_use]

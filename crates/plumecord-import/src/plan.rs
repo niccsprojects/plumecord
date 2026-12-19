@@ -9,7 +9,6 @@ use crate::convert::{Chosen, Skip, Specs, convert};
 use crate::locate::Kind;
 use crate::read::{Plugin, Setup, Theme};
 use crate::reasons::{is_internal, reason};
-use crate::store::and_list;
 
 pub const LOGGER: &str = "MessageLogger";
 pub const ENHANCED: &str = "MessageLoggerEnhanced";
@@ -221,52 +220,14 @@ impl Draft<'_> {
                 setup.other_core.join(", ")
             ));
         }
-        if !self.plan.downloads.is_empty() {
-            self.lines[THEMES].push(format!(
-                "The import downloads your themes from {}",
-                and_list(&self.plan.downloads)
-            ));
-        }
-        for theme in &setup.themes {
-            self.lines[THEMES].push(format!("{}: added during the import", label(theme)));
-        }
-        let shown = match setup.themes.len() {
-            0 => None,
-            1 => Some("Plumecord turns the theme on once it is added"),
-            _ => {
-                Some("Plumecord shows one theme at a time and turns on the first one it could add")
-            }
-        };
-        if let Some(shown) = shown {
-            self.lines[THEMES].extend([
-                shown.to_owned(),
-                "A theme that could not be added stays under Plumecord Settings, Themes, where Add tries again"
-                    .to_owned(),
-            ]);
+        if setup.themes > 0 {
+            self.lines[THEMES]
+                .push("Vencord themes aren't supported, pick a Plumecord theme".to_owned());
         }
         if setup.quick_css {
             self.lines[THEMES].push("QuickCSS is not imported".to_owned());
         }
     }
-}
-
-fn label(theme: &Theme) -> &str {
-    match theme {
-        Theme::File { name, .. } => name,
-        Theme::Link(link) => link,
-    }
-}
-
-fn downloads(setup: &Setup) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for theme in &setup.themes {
-        for host in setup.downloads.get(label(theme)).into_iter().flatten() {
-            if !hosts.contains(host) {
-                hosts.push(host.clone());
-            }
-        }
-    }
-    hosts
 }
 
 #[must_use]
@@ -285,10 +246,9 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
             settings: BTreeMap::new(),
             pending: Pending {
                 source: Some(setup.kind),
-                plugins: BTreeMap::new(),
-                themes: setup.themes.clone(),
+                ..Pending::default()
             },
-            downloads: downloads(setup),
+            downloads: Vec::new(),
             report: Vec::new(),
         },
         lines: Default::default(),

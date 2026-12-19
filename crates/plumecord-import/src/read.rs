@@ -5,8 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use plumecord_manifest::is_secret_key;
-use plumecord_themes::imports::emoji_set;
-use plumecord_themes::library::{link_host, peek};
+use plumecord_themes::emoji::{set_in_css, set_in_link};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -14,6 +13,7 @@ use serde_json::{Map, Value};
 use crate::locate::{Install, Kind};
 
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_THEME: u64 = 1 << 20;
 
 const HIDDEN: &str = "(hidden)";
 const EMOJI_SET: &str = "EmojiReplace";
@@ -39,8 +39,7 @@ pub struct Setup {
     pub plugins: BTreeMap<String, Plugin>,
     pub auto_update: Option<bool>,
     pub other_core: Vec<String>,
-    pub themes: Vec<Theme>,
-    pub downloads: BTreeMap<String, Vec<String>>,
+    pub themes: usize,
     pub quick_css: bool,
     pub withheld: Vec<Withheld>,
 }
@@ -123,6 +122,17 @@ pub fn plain_file(meta: &Metadata) -> bool {
     meta.file_type().is_file()
 }
 
+#[cfg(windows)]
+pub fn plain_dir(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.is_dir() && meta.file_attributes() & UNSAFE_ATTRIBUTES == 0
+}
+
+#[cfg(not(windows))]
+pub fn plain_dir(meta: &Metadata) -> bool {
+    meta.is_dir()
+}
+
 #[cfg(unix)]
 fn same_file(before: &Metadata, opened: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -166,36 +176,27 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
 
     let auto_update = top.remove("autoUpdate").and_then(|value| value.as_bool());
     let quick_css = top.remove("useQuickCss").and_then(|value| value.as_bool()) == Some(true);
-    let mut found = Vec::new();
-    let mut downloads = BTreeMap::new();
+    let mut themes_on = 0;
     if let Some(names) = top.remove("enabledThemes") {
         for name in strings(&names) {
             if secret_text(name) {
                 withhold_core(&mut withheld, "enabledThemes");
-                continue;
+            } else if safe_theme_name(name) {
+                match emoji_file(themes, name) {
+                    Some(set) => {
+                        plugins.insert(EMOJI_SET.to_owned(), emoji_plugin(set));
+                    }
+                    None => themes_on += 1,
+                }
             }
-            if !safe_theme_name(name) {
-                continue;
-            }
-            let seen = peek(themes, name).unwrap_or_default();
-            if let Some(set) = seen.emoji_set {
-                plugins.insert(EMOJI_SET.to_owned(), emoji_plugin(set));
-                continue;
-            }
-            downloads.insert(name.to_owned(), seen.hosts);
-            found.push(Theme::File {
-                name: name.to_owned(),
-                path: themes.join(name),
-            });
         }
     }
     if let Some(links) = top.remove("themeLinks") {
         for link in strings(&links) {
-            if let Some(set) = emoji_set(&format!("@import url({link});")) {
+            if let Some(set) = set_in_link(link) {
                 plugins.insert(EMOJI_SET.to_owned(), emoji_plugin(set));
             } else if safe_link(link) {
-                downloads.insert(link.to_owned(), link_host(link).into_iter().collect());
-                found.push(Theme::Link(link.to_owned()));
+                themes_on += 1;
             } else {
                 withhold_core(&mut withheld, "themeLinks");
             }
@@ -217,8 +218,7 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
         plugins,
         auto_update,
         other_core,
-        themes: found,
-        downloads,
+        themes: themes_on,
         quick_css,
         withheld,
     })
@@ -296,6 +296,28 @@ fn safe_theme_name(name: &str) -> bool {
         && !device
         && !name.contains("..")
         && !name.contains(['/', '\\', ':', '\0'])
+}
+
+fn emoji_file(themes: &Path, name: &str) -> Option<&'static str> {
+    let plain_folder = [Some(themes), themes.parent()].into_iter().all(|dir| {
+        dir.and_then(|dir| fs::symlink_metadata(dir).ok())
+            .is_some_and(|meta| plain_dir(&meta))
+    });
+    if !plain_folder {
+        return None;
+    }
+    let path = themes.join(name);
+    let meta = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|meta| plain_file(meta) && meta.len() <= MAX_THEME)?;
+    let mut bytes = Vec::new();
+    open(&path, &meta)
+        .ok()?
+        .take(MAX_THEME + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    set_in_css(std::str::from_utf8(bytes).ok()?)
 }
 
 fn emoji_plugin(set: &str) -> Plugin {

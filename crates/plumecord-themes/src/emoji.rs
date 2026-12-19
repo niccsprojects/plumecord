@@ -1,9 +1,23 @@
 use std::fmt::Write as _;
 
 use crate::emoji_names::{NAMES, STEMS};
-use crate::imports::EMOJI_SETS;
 
 pub const HOST: &str = "mwittrien.github.io";
+pub const SETS: [&str; 13] = [
+    "Apple",
+    "BlobMoji",
+    "Facebook",
+    "Google",
+    "Huawei",
+    "JoyPixels",
+    "Microsoft",
+    "Microsoft-3D",
+    "OpenMoji",
+    "Samsung",
+    "Samsung-Old",
+    "Toss",
+    "WhatsApp",
+];
 pub const CATEGORIES: [&str; 8] = [
     "people", "nature", "food", "activity", "travel", "objects", "symbols", "flags",
 ];
@@ -11,6 +25,7 @@ pub const MAX_IMAGE: usize = 256 * 1024;
 pub const MAX_CACHE: u64 = 128 << 20;
 pub const MAX_SIDE: u32 = 160;
 
+const BASE: &str = "https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/";
 const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 const IHDR: [u8; 8] = [0, 0, 0, 13, b'I', b'H', b'D', b'R'];
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -34,7 +49,66 @@ pub fn name(stem: &str) -> Option<&'static str> {
 
 #[must_use]
 pub fn set(name: &str) -> Option<&'static str> {
-    EMOJI_SETS.iter().copied().find(|known| *known == name)
+    SETS.iter().copied().find(|known| *known == name)
+}
+
+#[must_use]
+pub fn set_in_link(url: &str) -> Option<&'static str> {
+    set(url.trim().strip_prefix(BASE)?.strip_suffix(".css")?)
+}
+
+#[must_use]
+pub fn set_in_css(css: &str) -> Option<&'static str> {
+    let mut text = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(open) = rest.find("/*") {
+        text.push_str(&rest[..open]);
+        text.push(' ');
+        let after = &rest[open + 2..];
+        rest = after.find("*/").map_or("", |close| &after[close + 2..]);
+    }
+    text.push_str(rest);
+    let mut depth = 0_usize;
+    text.split_inclusive([';', '{', '}']).find_map(|piece| {
+        let top = depth == 0;
+        match piece.as_bytes().last() {
+            Some(b'{') => depth += 1,
+            Some(b'}') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if !top || piece.ends_with(['{', '}']) {
+            return None;
+        }
+        set_in_link(import_url(piece.trim_end_matches(';').trim())?)
+    })
+}
+
+fn import_url(head: &str) -> Option<&str> {
+    let keyword = head.get(..7)?;
+    let rest = &head[7..];
+    if !keyword.eq_ignore_ascii_case("@import")
+        || rest
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    let rest = rest.trim_start();
+    if rest
+        .get(..4)
+        .is_some_and(|word| word.eq_ignore_ascii_case("url("))
+    {
+        let inner = rest[4..].trim_start();
+        return quoted(inner).or_else(|| Some(inner[..inner.find(')')?].trim()));
+    }
+    quoted(rest)
+}
+
+fn quoted(text: &str) -> Option<&str> {
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = &text[1..];
+    Some(&inner[..inner.find(quote)?])
 }
 
 #[must_use]

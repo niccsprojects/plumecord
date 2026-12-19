@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use plumecord_import::{
-    Chosen, Kind, Plan, Plugin, SettingKind, Setup, Specs, Target, Withheld, plan, render,
+    Chosen, Kind, Pending, Plan, Plugin, Section, SettingKind, Setup, Specs, Target, Withheld,
+    plan, render,
 };
 use plumecord_manifest::Index;
 use plumecord_settings_ui::model::PluginView;
@@ -133,8 +134,7 @@ fn setup(plugins: &[(&str, bool, Value)]) -> Setup {
             .collect(),
         auto_update: None,
         other_core: Vec::new(),
-        themes: Vec::new(),
-        downloads: BTreeMap::new(),
+        themes: 0,
         quick_css: false,
         withheld: Vec::new(),
     }
@@ -392,18 +392,11 @@ fn report_renders_sections_in_order() {
         ("ReadAll", true, json!({})),
         ("PaidThemes", true, json!({})),
     ]);
-    setup.themes = vec![plumecord_import::Theme::Link(
-        "https://themes.example/a.css".to_owned(),
-    )];
-    setup.downloads = [(
-        "https://themes.example/a.css".to_owned(),
-        vec!["themes.example".to_owned()],
-    )]
-    .into();
+    setup.themes = 1;
     setup.quick_css = true;
     assert_eq!(
         render(&run(&setup).report),
-        "## Needs your confirmation\n- Paid themes (Chat)\n\n## Turned on\n- Mark all read (Chat)\n\n## Themes\n- The import downloads your themes from themes.example\n- https://themes.example/a.css: added during the import\n- Plumecord turns the theme on once it is added\n- A theme that could not be added stays under Plumecord Settings, Themes, where Add tries again\n- QuickCSS is not imported\n"
+        "## Needs your confirmation\n- Paid themes (Chat)\n\n## Turned on\n- Mark all read (Chat)\n\n## Themes\n- Vencord themes aren't supported, pick a Plumecord theme\n- QuickCSS is not imported\n"
     );
 }
 

@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use plumecord_import::{
-    Install, Kind, MAX_BYTES, ReadError, Roots, Setup, Theme, Withheld, find, looks_secret, parse,
-    read,
+    Install, Kind, MAX_BYTES, ReadError, Roots, Setup, Withheld, find, looks_secret, parse, read,
 };
 use serde_json::json;
 
@@ -195,11 +194,7 @@ fn common_credentials_are_withheld() {
 fn theme_link_with_a_token_is_withheld() {
     let setup = setup();
     assert!(setup.withheld.contains(&withheld(None, "themeLinks")));
-    assert!(
-        setup
-            .themes
-            .contains(&Theme::Link("https://x.example/good.css".to_owned()))
-    );
+    assert_eq!(setup.themes, 2);
     assert!(!debug(&setup).contains("token=abc"));
     for link in [
         "http://x.example/a.css",
@@ -211,27 +206,17 @@ fn theme_link_with_a_token_is_withheld() {
     ] {
         let bytes = json!({"plugins": {}, "themeLinks": [link]}).to_string();
         let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
-        assert_eq!(setup.themes, Vec::<Theme>::new(), "{link}");
+        assert_eq!(setup.themes, 0, "{link}");
         assert_eq!(setup.withheld, [withheld(None, "themeLinks")], "{link}");
     }
 }
 
 #[test]
 fn theme_names_cannot_leave_the_themes_folder() {
-    let setup = setup();
-    let files: Vec<_> = setup
-        .themes
-        .iter()
-        .filter_map(|theme| match theme {
-            Theme::File { name, path } => Some((name.as_str(), path.clone())),
-            Theme::Link(_) => None,
-        })
-        .collect();
-    assert_eq!(files, [("good.theme.css", themes().join("good.theme.css"))]);
     let bytes = json!({"plugins": {}, "enabledThemes": ["..", ".", "", ".css", "C:x.css", "a\\b.css", "../x.css", "a/b.css", "CON", "nul.css", "com1.theme.css", "a.css. ", "x.css ", "theme.txt"]})
         .to_string();
     let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
-    assert_eq!(setup.themes, Vec::<Theme>::new());
+    assert_eq!(setup.themes, 0);
 }
 
 #[test]
@@ -417,4 +402,72 @@ fn with_themes(enabled: &[&str], links: &[&str]) -> Vec<u8> {
     json!({ "plugins": {}, "enabledThemes": enabled, "themeLinks": links })
         .to_string()
         .into_bytes()
+}
+
+#[test]
+fn emoji_replace_file_and_link_still_become_the_emoji_set() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("EmojiReplace.theme.css"), EMOJI_THEME).unwrap();
+    let setup = parse(
+        Kind::Vencord,
+        root.path(),
+        &with_themes(&["EmojiReplace.theme.css"], &[]),
+    )
+    .unwrap();
+    assert_eq!(setup.themes, 0);
+    let plugin = &setup.plugins["EmojiReplace"];
+    assert!(plugin.on);
+    assert_eq!(plugin.settings, [("set".to_owned(), json!("Apple"))].into());
+
+    let base = "https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base";
+    let set = format!("{base}/Google.css");
+    let unknown = format!("{base}/Nokia.css");
+    let setup = parse(
+        Kind::Vencord,
+        root.path(),
+        &with_themes(&[], &[&set, &unknown]),
+    )
+    .unwrap();
+    assert_eq!(setup.themes, 1);
+    assert_eq!(
+        setup.plugins["EmojiReplace"].settings,
+        [("set".to_owned(), json!("Google"))].into()
+    );
+}
+
+#[test]
+fn themes_are_counted_not_stored() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("folder.css")).unwrap();
+    fs::write(root.path().join("binary.theme.css"), [0xff, 0xfe, 0x00]).unwrap();
+    fs::write(
+        root.path().join("night.theme.css"),
+        "@import url(https://a.github.io/one.css);",
+    )
+    .unwrap();
+    let names = [
+        "gone.theme.css",
+        "folder.css",
+        "binary.theme.css",
+        "night.theme.css",
+    ];
+    let links = [
+        "@light https://x.example/day.theme.css",
+        "@dark https://y.example/night.theme.css",
+        "https://127.0.0.1/a.css",
+    ];
+    let setup = parse(Kind::Vencord, root.path(), &with_themes(&names, &links)).unwrap();
+    assert_eq!(setup.themes, 7);
+    assert!(!setup.plugins.contains_key("EmojiReplace"));
+    let text = debug(&setup);
+    for kept in ["night", "github.io", "x.example", "127.0.0.1"] {
+        assert!(!text.contains(kept), "{text}");
+    }
+    for bad in [
+        "@light http://x.example/a.css",
+        "@sepia https://x.example/a.css",
+    ] {
+        let setup = parse(Kind::Vencord, &themes(), &with_themes(&[], &[bad])).unwrap();
+        assert_eq!(setup.themes, 0, "{bad}");
+    }
 }

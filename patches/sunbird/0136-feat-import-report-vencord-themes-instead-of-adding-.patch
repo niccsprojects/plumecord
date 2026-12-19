@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 23:15:00 +0100
+Subject: [PATCH] feat(import): report vencord themes instead of adding them
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/vencord_import.rs | 152 +++++--------------
+ 1 file changed, 35 insertions(+), 117 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/vencord_import.rs b/crates/runtime-desktop/src/vencord_import.rs
+index 392fa5e0..808594e0 100644
+--- a/crates/runtime-desktop/src/vencord_import.rs
++++ b/crates/runtime-desktop/src/vencord_import.rs
+@@ -24,7 +24,6 @@ use phoenix_runtime::{
+    PluginInfo,
+ };
+ use plumecord_import::{
+-   Change,
+    Install,
+    Kind,
+    Pending,
+@@ -40,17 +39,14 @@ use plumecord_import::{
+    arrived,
+    choices,
+    find,
+-   forget_themes,
+-   kept_themes,
+    latest,
+-   note_themes,
+-   noted_themes,
+    plan,
+    read,
+    restore,
+    settle,
+    should_prompt,
+    snapshot,
++   take_back_themes,
+    undo,
+    write_atomic,
+ };
+@@ -61,10 +57,7 @@ use plumecord_manifest::{
+ };
+ 
+ use crate::{
+-   gpui::{
+-      modules,
+-      themes,
+-   },
++   gpui::modules,
+    modal::{
+       self,
+       ChoiceOption,
+@@ -84,9 +77,6 @@ const NOT_RESTORED: &str = "The restore did not finish. Press Restore again.";
+ const NOT_APPLIED: &str = "Couldn't restart Plumecord, so the import was not applied";
+ const NOT_PUT_BACK: &str =
+    "Couldn't restart Plumecord. Press Restore under General to put your settings back";
+-const DOWNLOADING: &str = "Downloading your themes\u{2026}";
+-const THEMES_MODULE: &str = "look-feel";
+-const THEMES_TOGGLE: &str = "DesktopThemes";
+ 
+ static PAGE: AtomicU64 = AtomicU64::new(0);
+ static IMPORTING: AtomicBool = AtomicBool::new(false);
+@@ -298,14 +288,7 @@ pub fn restore_previous() {
+       return;
+    };
+    let restored = frozen(|| {
+-      let backup = latest(&state.home);
+-      let added = backup.as_deref().map(noted_themes).unwrap_or_default();
+-      let replaced = backup.as_deref().map(kept_themes).unwrap_or_default();
+-      restore(&state.home)?;
+-      themes::remove_imported(&added, &replaced);
+-      if let Some(backup) = backup.filter(|_| !added.is_empty() || !replaced.is_empty()) {
+-         forget_themes(&backup).ok();
+-      }
++      restore_in(&state.home, &crate::looks::themes_dir())?;
+       crate::looks::reload_saved();
+       Ok(())
+    });
+@@ -318,6 +301,21 @@ pub fn restore_previous() {
+    }
+ }
+ 
++fn restore_in(home: &Path, themes: &Path) -> io::Result<()> {
++   let backup = latest(home);
++   restore(home)?;
++   if let Some(backup) = backup {
++      match take_back_themes(&backup, themes) {
++         Ok(0) => {},
++         Ok(removed) => {
++            log::info!("vencord import: took back {removed} themes an older import added")
++         },
++         Err(err) => log::warn!("vencord import: older imported themes stay, {}", err.kind()),
++      }
++   }
++   Ok(())
++}
++
+ fn frozen<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    phoenix_runtime::freeze_choices();
+    let done = work();
+@@ -441,15 +439,10 @@ fn review(setup: &Setup) {
+ 
+ fn page(plan: &Arc<Plan>, work: fn(&Plan)) -> PageModalSpec {
+    let kind = plan.source.name();
+-   let mut text = format!(
++   let text = format!(
+       "Plumecord will match your {kind} setup exactly. Plugins that are off there turn off here \
+        too. Your current settings are saved first, and you can restore them under General."
+    );
+-   if !plan.downloads.is_empty() {
+-      text.push_str(" It also downloads your themes from ");
+-      text.push_str(&and_list(&plan.downloads));
+-      text.push('.');
+-   }
+    let mut sections = vec![ModalSection::Notice {
+       title: String::new(),
+       text,
+@@ -507,8 +500,6 @@ fn apply(plan: &Plan) -> Result<(), &'static str> {
+       STOPPED
+    })?;
+    HAS_BACKUP.store(true, Ordering::Release);
+-   let (plan, failed) = with_themes(plan, &backup);
+-   let plan = &plan;
+    let bytes = prepare(home, &path, plan, &confirmed).map_err(|err| {
+       log::error!("vencord import: stopped before the write, {}", err.kind());
+       if put_back(home, &backup) {
+@@ -535,9 +526,6 @@ fn apply(plan: &Plan) -> Result<(), &'static str> {
+       confirmed.len(),
+       plan.confirm.len()
+    );
+-   if !failed.is_empty() {
+-      notice(&failed_text(&failed));
+-   }
+    crate::restart_or(move || {
+       let message = if put_back(home, &backup) {
+          NOT_APPLIED
+@@ -550,73 +538,7 @@ fn apply(plan: &Plan) -> Result<(), &'static str> {
+    Ok(())
+ }
+ 
+-fn with_themes(plan: &Plan, backup: &Path) -> (Plan, Vec<(String, String)>) {
+-   let mut plan = plan.clone();
+-   if plan.pending.themes.is_empty() {
+-      return (plan, Vec::new());
+-   }
+-   if !plan.downloads.is_empty() {
+-      phoenix_ui_desktop::toast(DOWNLOADING);
+-   }
+-   let imported = themes::import(
+-      &plan.pending.themes,
+-      plan.source.name(),
+-      &plan.downloads,
+-      backup,
+-   );
+-   if let Err(err) = note_themes(backup, &imported.fresh) {
+-      log::error!(
+-         "vencord import: the added themes were not noted, {}",
+-         err.kind()
+-      );
+-   }
+-   let shown = imported
+-      .added
+-      .first()
+-      .is_some_and(|first| themes::turn_on_imported(&first.file));
+-   if shown && let Some(change) = themes_toggle(modules::index()) {
+-      plan.changes.push(change);
+-   }
+-   plan.pending.themes = imported.left;
+-   (plan, imported.failed)
+-}
+-
+-fn themes_toggle(index: &Index) -> Option<Change> {
+-   let module = index
+-      .modules
+-      .iter()
+-      .find(|module| module.id.as_str() == THEMES_MODULE)?;
+-   let toggle = module
+-      .toggles
+-      .iter()
+-      .find(|toggle| toggle.id.as_str() == THEMES_TOGGLE)?;
+-   Some(Change {
+-      module: module.id.clone(),
+-      toggle: toggle.id.clone(),
+-      title:  toggle.title.clone(),
+-      on:     true,
+-   })
+-}
+-
+-fn failed_text(failed: &[(String, String)]) -> String {
+-   let count = match failed.len() {
+-      1 => "1 theme could not be added.".to_owned(),
+-      many => format!("{many} themes could not be added."),
+-   };
+-   std::iter::once(count)
+-      .chain(failed.iter().map(|(theme, why)| format!("{theme}: {why}")))
+-      .chain(std::iter::once(
+-         "You find them under Plumecord Settings, Themes, where Add tries again. Discord restarts \
+-          now."
+-            .to_owned(),
+-      ))
+-      .collect::<Vec<_>>()
+-      .join("\n")
+-}
+-
+ fn put_back(home: &Path, backup: &Path) -> bool {
+-   let added = noted_themes(backup);
+-   let replaced = kept_themes(backup);
+    let undone = undo(home, backup)
+       .inspect_err(|err| {
+          log::error!(
+@@ -625,8 +547,6 @@ fn put_back(home: &Path, backup: &Path) -> bool {
+          );
+       })
+       .is_ok();
+-   themes::remove_imported(&added, &replaced);
+-   crate::looks::reload_saved();
+    HAS_BACKUP.store(latest(home).is_some(), Ordering::Release);
+    undone
+ }
+@@ -657,11 +577,6 @@ fn merged(mut old: Pending, new: &Pending, index: &Index) -> Pending {
+    });
+    old.source = new.source.or(old.source);
+    old.plugins.extend(new.plugins.clone());
+-   for theme in &new.themes {
+-      if !old.themes.contains(theme) {
+-         old.themes.push(theme.clone());
+-      }
+-   }
+    old
+ }
+ 
+@@ -703,7 +618,7 @@ mod tests {
+       Section,
+       SettingKind,
+       State,
+-      Theme,
++      Target,
+    };
+    use plumecord_manifest::Index;
+    use plumecord_settings_ui::model::ACCOUNT_RISK_WARNING;
+@@ -711,15 +626,14 @@ mod tests {
+    use super::{
+       Next,
+       arrival_text,
+-      failed_text,
+       frozen,
+       merged,
+       next,
+       page,
+       prompt_text,
++      restore_in,
+       setup_label,
+       specs,
+-      themes_toggle,
+       unreadable,
+    };
+    use crate::{
+@@ -822,28 +736,24 @@ mod tests {
+          }
+       };
+       let old = Pending {
+-         source:  Some(Kind::Vencord),
++         source: Some(Kind::Vencord),
+          plugins: [
+             ("Earlier".to_owned(), plugin(true)),
+             ("Both".to_owned(), plugin(false)),
+             ("Shipped".to_owned(), plugin(false)),
+          ]
+          .into(),
+-         themes:  vec![Theme::Link("https://a.example/one.css".to_owned())],
++         ..Pending::default()
+       };
+       let new = Pending {
+-         source:  Some(Kind::Equicord),
++         source: Some(Kind::Equicord),
+          plugins: [("Both".to_owned(), plugin(true))].into(),
+-         themes:  vec![
+-            Theme::Link("https://a.example/one.css".to_owned()),
+-            Theme::Link("https://a.example/two.css".to_owned()),
+-         ],
++         ..Pending::default()
+       };
+       let merged = merged(old, &new, &index());
+       assert_eq!(merged.source, Some(Kind::Equicord));
+       assert!(merged.plugins["Earlier"].on && merged.plugins["Both"].on);
+       assert!(!merged.plugins.contains_key("Shipped"));
+-      assert_eq!(merged.themes.len(), 2);
+    }
+ 
+    fn install(kind: Kind) -> Install {
+@@ -858,9 +768,9 @@ mod tests {
+       State {
+          prompted,
+          pending: Pending {
+-            source:  Some(Kind::Vencord),
++            source: Some(Kind::Vencord),
+             plugins: [("Later".to_owned(), Plugin::default())].into(),
+-            themes:  Vec::new(),
++            ..Pending::default()
+          },
+       }
+    }
+@@ -1022,6 +932,14 @@ mod tests {
+       assert!(buttons.len() == 1 && buttons[0].primary && !buttons[0].danger);
+    }
+ 
++   fn scratch(name: &str) -> std::path::PathBuf {
++      let dir =
++         std::env::temp_dir().join(format!("plumecord-import-{name}-{}", std::process::id()));
++      let _ = std::fs::remove_dir_all(&dir);
++      std::fs::create_dir_all(&dir).unwrap();
++      dir
++   }
++
+    #[test]
+    fn texts_name_the_setup() {
+       assert_eq!(

@@ -1,5 +1,6 @@
 use plumecord_themes::emoji::{
-    CATEGORIES, HOST, MAX_IMAGE, MAX_SIDE, category, image_url, is_png, name, set, svg,
+    CATEGORIES, HOST, MAX_IMAGE, MAX_SIDE, SETS, category, image_url, is_png, name, set,
+    set_in_css, set_in_link, svg,
 };
 use plumecord_themes::emoji_names::{NAMES, STEMS};
 
@@ -131,4 +132,56 @@ fn a_png_is_wrapped_as_an_svg_image() {
     assert!(svg(b"ab").contains("base64,YWI=\""));
     assert!(svg(b"abc").contains("base64,YWJj\""));
     assert!(svg(b"a").contains("base64,YQ==\""));
+}
+
+#[test]
+fn emoji_replace_is_recognised() {
+    let owner = "/**\n * @name Late Shift\n * @author mira\n * @version 2.1.0\n */\n\n\
+        /*\n\tother set, off\n\
+        \t@import url(https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/Google.css);\n*/\n\n\
+        /* picked set */\n\
+        @import url(https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/Apple.css);\n\
+        /* end */";
+    assert_eq!(set_in_css(owner), Some("Apple"));
+    let base = "https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/";
+    assert_eq!(
+        set_in_css(&format!("@import url('{base}Microsoft-3D.css');")),
+        Some("Microsoft-3D")
+    );
+    for set in SETS {
+        assert_eq!(
+            set_in_css(&format!("@import \"{base}{set}.css\";")),
+            Some(set)
+        );
+    }
+    for css in [
+        format!("@import url({base}apple.css);"),
+        format!("@import url({base}Twemoji.css);"),
+        format!("@import url({base}Apple.css.css);"),
+        format!("/* @import url({base}Apple.css); */"),
+        format!("a {{ @import url({base}Apple.css); }}"),
+        "@import url(http://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/Apple.css);"
+            .to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(set_in_css(&css), None, "{css}");
+    }
+}
+
+#[test]
+fn emoji_replace_links_are_recognised() {
+    let base = "https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/";
+    assert_eq!(
+        set_in_link(&format!(" {base}Samsung-Old.css ")),
+        Some("Samsung-Old")
+    );
+    for link in [
+        format!("{base}apple.css"),
+        format!("{base}Apple.css?x=1"),
+        format!("{base}Apple"),
+        "https://example.com/Apple.css".to_owned(),
+        format!("@dark {base}Apple.css"),
+    ] {
+        assert_eq!(set_in_link(&link), None, "{link}");
+    }
 }
