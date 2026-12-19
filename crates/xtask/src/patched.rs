@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::XtaskError;
@@ -42,29 +43,36 @@ pub fn test_args() -> Vec<&'static str> {
 pub fn test() -> Result<(), XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let target = root.join("target/sunbird");
-    let deny = root.join(DENY);
-    with_patched_at(root.join("target/sunbird-tree"), |tree| {
-        run(Command::new("cargo")
-            .current_dir(tree)
-            .arg("deny")
-            .arg("--config")
-            .arg(&deny)
-            .arg("check"))?;
-        run(Command::new("cargo")
-            .current_dir(&root)
-            .stdout(Stdio::null())
-            .args(LOCK_ARGS)
-            .arg(root.join(HARNESS)))?;
-        run(Command::new("cargo")
-            .current_dir(tree)
-            .env("CARGO_TARGET_DIR", &target)
-            .args(test_args()))?;
-        run(Command::new("cargo")
-            .current_dir(tree)
-            .env("CARGO_TARGET_DIR", &target)
-            .args(CHECK_ARGS))?;
-        cargo(tree, &target, &BINARY_ARGS)
+    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
+        test_in(&root, tree, &target)
     })
+}
+
+pub(crate) fn test_in(root: &Path, tree: &Path, target: &Path) -> Result<(), XtaskError> {
+    deny_in(root, tree)?;
+    run(Command::new("cargo")
+        .current_dir(root)
+        .stdout(Stdio::null())
+        .args(LOCK_ARGS)
+        .arg(root.join(HARNESS)))?;
+    run(Command::new("cargo")
+        .current_dir(tree)
+        .env("CARGO_TARGET_DIR", target)
+        .args(test_args()))?;
+    run(Command::new("cargo")
+        .current_dir(tree)
+        .env("CARGO_TARGET_DIR", target)
+        .args(CHECK_ARGS))?;
+    cargo(tree, target, &BINARY_ARGS)
+}
+
+pub(crate) fn deny_in(root: &Path, tree: &Path) -> Result<(), XtaskError> {
+    run(Command::new("cargo")
+        .current_dir(tree)
+        .arg("deny")
+        .arg("--config")
+        .arg(root.join(DENY))
+        .arg("check"))
 }
 
 #[must_use]
@@ -86,7 +94,7 @@ pub fn plugins_test(names: &[String]) -> Result<(), XtaskError> {
     };
     let target = root.join("target/sunbird");
     let plugins = root.join("target/plugin-tests/plugins");
-    with_patched_at(root.join("target/sunbird-tree"), |tree| {
+    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
         let dirs: Vec<_> = wanted
             .iter()
             .map(|name| tree.join("plugins").join(name))

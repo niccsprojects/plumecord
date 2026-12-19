@@ -2,10 +2,12 @@
 
 pub mod audit;
 pub mod bench;
+pub mod cache;
 pub mod commits;
 pub mod discord;
 pub mod dist;
 pub mod emoji;
+pub mod gate;
 pub mod import;
 pub mod module;
 pub mod new_module;
@@ -16,6 +18,7 @@ pub mod release;
 pub mod sunbird;
 pub mod themes;
 pub mod tokens;
+pub mod tree;
 
 use std::path::PathBuf;
 
@@ -75,6 +78,25 @@ pub enum Command {
     Discord(discord::DiscordCmd),
     #[command(subcommand, about = "Edit a discord-builds.json list")]
     DiscordBuilds(discord::DiscordBuildsCmd),
+    #[command(about = "Run the checks the changes since a base revision need, or every check")]
+    Gate(GateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct GateArgs {
+    #[arg(
+        long,
+        default_value = "origin/main",
+        help = "Revision to compare against, the last pushed main by default"
+    )]
+    pub base: String,
+    #[arg(
+        long,
+        help = "Run every check: Sunbird with release binaries, workspace, modules, Linux and commits"
+    )]
+    pub full: bool,
+    #[arg(long, help = "Print what would run and why, without running it")]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -212,14 +234,46 @@ pub enum ModuleCmd {
 pub enum SunbirdCmd {
     #[command(about = "Check the Sunbird pin and patch series")]
     Check,
-    #[command(about = "Check out the pin and apply the patch series on branch plumecord")]
-    Apply,
-    #[command(about = "Export commits on branch plumecord as the patch series")]
-    Export,
+    #[command(
+        about = "Check out the pin and apply the patch series on branch plumecord, or in a separate tree"
+    )]
+    Apply {
+        #[arg(
+            long,
+            help = "Create target/tree-<TREE> on branch plumecord-<TREE> instead of using vendor/sunbird"
+        )]
+        tree: Option<String>,
+    },
+    #[command(
+        about = "Export commits on branch plumecord, or a tree's commits, as the patch series"
+    )]
+    Export {
+        #[arg(
+            long,
+            help = "Export this tree: fixups keep their numbers, new commits take the next free ones"
+        )]
+        tree: Option<String>,
+    },
+    #[command(about = "Remove a tree with its branch and target directory")]
+    Drop {
+        #[arg(long)]
+        tree: String,
+        #[arg(
+            long,
+            help = "Drop it even when it holds commits that are not exported"
+        )]
+        force: bool,
+    },
     #[command(about = "Audit the vendored tree for removed code paths")]
     Audit,
     #[command(about = "Run the patched tree's tests and dependency checks")]
-    Test,
+    Test {
+        #[arg(
+            long,
+            help = "Test this tree's checkout as it is, in its own target directory"
+        )]
+        tree: Option<String>,
+    },
     #[command(
         about = "Run the shipped Sunbird plugins' own scenarios on the harness (Linux or macOS)"
     )]
@@ -395,6 +449,12 @@ pub enum XtaskError {
     #[error("{0}")]
     Build(String),
     #[error("{0}")]
+    Tree(String),
+    #[error(
+        "refusing to export, patches changed by another task since this tree was created\n{0}\ncreate a new tree from the current series, cherry-pick this tree's commits there and export that"
+    )]
+    TreeConflict(String),
+    #[error("{0}")]
     Bench(String),
     #[error("{0}")]
     Tokens(String),
@@ -407,10 +467,14 @@ pub enum XtaskError {
 pub fn run(command: &Command) -> Result<(), XtaskError> {
     match command {
         Command::Sunbird(SunbirdCmd::Check) => sunbird::check(),
-        Command::Sunbird(SunbirdCmd::Apply) => sunbird::apply(),
-        Command::Sunbird(SunbirdCmd::Export) => sunbird::export(),
+        Command::Sunbird(SunbirdCmd::Apply { tree: None }) => sunbird::apply(),
+        Command::Sunbird(SunbirdCmd::Apply { tree: Some(name) }) => tree::apply(name),
+        Command::Sunbird(SunbirdCmd::Export { tree: None }) => sunbird::export(),
+        Command::Sunbird(SunbirdCmd::Export { tree: Some(name) }) => tree::export(name),
+        Command::Sunbird(SunbirdCmd::Drop { tree, force }) => tree::remove(tree, *force),
         Command::Sunbird(SunbirdCmd::Audit) => audit::run(),
-        Command::Sunbird(SunbirdCmd::Test) => patched::test(),
+        Command::Sunbird(SunbirdCmd::Test { tree: None }) => patched::test(),
+        Command::Sunbird(SunbirdCmd::Test { tree: Some(name) }) => tree::test(name),
         Command::Sunbird(SunbirdCmd::PluginsTest { names }) => patched::plugins_test(names),
         Command::Keygen(args) => release::keygen_command(args),
         Command::Manifest(args) => release::manifest_command(args),
@@ -430,6 +494,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::ThemeCompile(args) => probe::theme_compile(&args.file, args.look.as_deref()),
         Command::Discord(command) => discord::run(command),
         Command::DiscordBuilds(command) => discord::run_builds(command),
+        Command::Gate(args) => gate::gate(args),
         Command::ThemeReport(args) => themes::report(
             args.vencord.as_deref(),
             args.imports.as_deref(),
@@ -446,6 +511,33 @@ mod tests {
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_the_tree_and_gate_commands() {
+        let cli = Cli::try_parse_from(["xtask", "sunbird", "apply", "--tree", "ui"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Sunbird(SunbirdCmd::Apply { tree: Some(name) }) if name == "ui")
+        );
+        let cli = Cli::try_parse_from(["xtask", "sunbird", "export"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Sunbird(SunbirdCmd::Export { tree: None })
+        ));
+        let cli =
+            Cli::try_parse_from(["xtask", "sunbird", "drop", "--tree", "ui", "--force"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Sunbird(SunbirdCmd::Drop { tree, force: true }) if tree == "ui")
+        );
+        assert!(Cli::try_parse_from(["xtask", "sunbird", "drop"]).is_err());
+        let cli = Cli::try_parse_from(["xtask", "gate"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Gate(GateArgs { base, full: false, dry_run: false }) if base == "origin/main")
+        );
+        let cli = Cli::try_parse_from(["xtask", "gate", "--full", "--base", "HEAD~3"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Gate(GateArgs { base, full: true, .. }) if base == "HEAD~3")
+        );
     }
 
     #[test]

@@ -325,7 +325,7 @@ pub fn test(names: &[String]) -> Result<(), XtaskError> {
     refuse_unsafe(&fixtures)?;
     let target = root.join("target/sunbird");
     let plugins = root.join("target/module-tests/plugins");
-    with_patched_at(root.join("target/sunbird-tree"), |tree| {
+    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
         let prepared = prepare(tree, &target, &plugins, &[&modules, &fixtures])?;
         verify_reach(&index, &crate_names(&modules), &plugins)?;
         run(harness_env(
@@ -354,7 +354,7 @@ pub fn reach(dir: Option<&Path>) -> Result<(), XtaskError> {
     refuse_unsafe(&modules)?;
     let target = root.join("target/sunbird");
     let plugins = root.join("target/module-reach/plugins");
-    with_patched_at(root.join("target/sunbird-tree"), |tree| {
+    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
         run(Command::new("cargo")
             .current_dir(tree)
             .env("CARGO_TARGET_DIR", &target)

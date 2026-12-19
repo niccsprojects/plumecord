@@ -633,7 +633,7 @@ pub struct Sigscan {
 pub fn build_sigscan() -> Result<Sigscan, XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let target = root.join("target/sunbird");
-    with_patched_at(root.join("target/sunbird-tree"), |tree| {
+    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
         let supported = tree.join("crates/sigs/src/supported.rs");
         let source =
             fs::read_to_string(&supported).map_err(io_err(supported.display().to_string()))?;

@@ -129,6 +129,12 @@ pub fn cross_check(index: &Index, plugins_dir: &Path) -> Result<(), XtaskError> 
 }
 
 pub(crate) fn run(command: &mut Command) -> Result<(), XtaskError> {
+    let _slot = crate::cache::slot()?;
+    exec(command)
+}
+
+pub(crate) fn exec(command: &mut Command) -> Result<(), XtaskError> {
+    crate::cache::wrap(command);
     let label = format!("{command:?}");
     let status = command.status().map_err(io_err(label.clone()))?;
     if status.success() {
@@ -250,7 +256,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
         .map_err(io_err("dist output directory"))?;
     let (files, release) = (out.join("files"), out.join("release"));
     let target = root.join("target/sunbird");
-    with_patched_at(root.join("target/sunbird-tree"), |tree| {
+    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
         themes_crate_is_known(tree)?;
         reset(&files)?;
         reset(&release)?;

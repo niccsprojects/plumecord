@@ -8,7 +8,7 @@ const IDENTITY: [&str; 4] = [
     "-c",
     "user.email=plumecord@users.noreply.github.com",
 ];
-const BRANCH: &str = "plumecord";
+pub(crate) const BRANCH: &str = "plumecord";
 
 pub(crate) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -30,7 +30,7 @@ pub fn read_pin(path: &Path) -> Result<String, XtaskError> {
     }
 }
 
-fn number(path: &Path) -> u64 {
+pub(crate) fn number(path: &Path) -> u64 {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(|name| {
@@ -46,7 +46,7 @@ pub fn sort_patches(files: &mut [PathBuf]) {
     files.sort_by(|a, b| number(a).cmp(&number(b)).then_with(|| a.cmp(b)));
 }
 
-fn list_patches(dir: &Path) -> Result<Vec<PathBuf>, XtaskError> {
+pub(crate) fn list_patches(dir: &Path) -> Result<Vec<PathBuf>, XtaskError> {
     let mut files = Vec::new();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -63,7 +63,7 @@ fn list_patches(dir: &Path) -> Result<Vec<PathBuf>, XtaskError> {
     Ok(files)
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, XtaskError> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, XtaskError> {
     let output = Command::new("git")
         .args(IDENTITY)
         .args(["-c", "core.autocrlf=false"])
@@ -86,7 +86,11 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, XtaskError> {
     }
 }
 
-fn am(dir: &Path, patches: &[PathBuf], abort_on_failure: bool) -> Result<(), XtaskError> {
+pub(crate) fn am(
+    dir: &Path,
+    patches: &[PathBuf],
+    abort_on_failure: bool,
+) -> Result<(), XtaskError> {
     if patches.is_empty() {
         return Ok(());
     }
@@ -108,7 +112,10 @@ struct Worktree {
 impl Worktree {
     fn remove(&self) {
         let path = self.path.display().to_string();
-        let _ = git(&self.submodule, &["worktree", "remove", "--force", &path]);
+        let _ = git(
+            &self.submodule,
+            &["worktree", "remove", "--force", "--force", &path],
+        );
         let _ = std::fs::remove_dir_all(&self.path);
         let _ = git(&self.submodule, &["worktree", "prune"]);
     }
@@ -120,7 +127,7 @@ impl Drop for Worktree {
     }
 }
 
-fn paths() -> Result<(PathBuf, PathBuf, String), XtaskError> {
+pub(crate) fn paths() -> Result<(PathBuf, PathBuf, String), XtaskError> {
     let root = root();
     let pin = read_pin(&root.join("vendor/sunbird.pin"))?;
     Ok((
@@ -157,6 +164,7 @@ pub fn export() -> Result<(), XtaskError> {
             "--zero-commit",
             "--no-signature",
             "--no-numbered",
+            "--abbrev=8",
             "-o",
             &out,
             &range,
@@ -171,10 +179,71 @@ pub fn with_patched<T>(
 ) -> Result<T, XtaskError> {
     let path =
         std::env::temp_dir().join(format!("plumecord-sunbird-{label}-{}", std::process::id()));
-    with_patched_at(path, run)
+    patched_at(path, run)
+}
+
+fn series_key(pin: &str, patches: &[PathBuf]) -> Result<String, XtaskError> {
+    let mut all = pin.as_bytes().to_vec();
+    for path in patches {
+        all.extend(path.file_name().unwrap_or_default().as_encoded_bytes());
+        all.extend(std::fs::read(path).map_err(io_err(path.display().to_string()))?);
+    }
+    Ok(crate::tree::digest(&all))
+}
+
+fn owns(path: &Path) -> bool {
+    let Ok(admin) = git(path, &["rev-parse", "--absolute-git-dir"]) else {
+        return false;
+    };
+    let back = std::fs::read_to_string(Path::new(&admin).join("gitdir")).unwrap_or_default();
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    real(Path::new(back.trim())).is_some_and(|back| Some(back) == real(&path.join(".git")))
 }
 
 pub(crate) fn with_patched_at<T>(
+    path: &Path,
+    run: impl FnOnce(&Path) -> Result<T, XtaskError>,
+) -> Result<T, XtaskError> {
+    let _lock = crate::cache::exclusive(path)?;
+    let (submodule, patch_dir, pin) = paths()?;
+    let series = series_key(&pin, &list_patches(&patch_dir)?)?;
+    let stamp = path.with_extension("series");
+    let present = path.join(".git").exists() && owns(path);
+    if present && std::fs::read_to_string(&stamp).is_ok_and(|seen| seen == series) {
+        git(path, &["reset", "-q", "--hard"])?;
+    } else {
+        let commit = patched_at(path.with_extension("scratch"), |tree| {
+            git(tree, &["rev-parse", "HEAD"])
+        })?;
+        if present {
+            git(path, &["checkout", "-q", "--detach", "-f", &commit])?;
+        } else {
+            match std::fs::remove_dir_all(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(io_err(path.display().to_string())(err));
+                }
+                _ => {}
+            }
+            git(&submodule, &["worktree", "prune"])?;
+            git(
+                &submodule,
+                &[
+                    "worktree",
+                    "add",
+                    "--lock",
+                    "--detach",
+                    &path.display().to_string(),
+                    &commit,
+                ],
+            )?;
+        }
+    }
+    git(path, &["clean", "-q", "-f", "-d"])?;
+    std::fs::write(&stamp, &series).map_err(io_err(stamp.display().to_string()))?;
+    run(path)
+}
+
+fn patched_at<T>(
     path: PathBuf,
     run: impl FnOnce(&Path) -> Result<T, XtaskError>,
 ) -> Result<T, XtaskError> {
@@ -218,7 +287,7 @@ pub fn touches_themes(name: &str, patch: &str) -> Vec<String> {
     }
 }
 
-fn touches(patch: &str, dirs: &[&str]) -> Vec<String> {
+pub(crate) fn touches(patch: &str, dirs: &[&str]) -> Vec<String> {
     let mut touched: Vec<String> = Vec::new();
     for line in patch.lines() {
         let Some(rest) = line.strip_prefix("diff --git ") else {

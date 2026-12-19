@@ -1,4 +1,4 @@
-param([switch]$Rebuild)
+param([switch]$Rebuild, [string]$Steps)
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
 $toolchain = (Select-String -Path "$repo\rust-toolchain.toml" -Pattern 'channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $image = "plumecord-linux-check:$toolchain"
@@ -6,16 +6,18 @@ if ($Rebuild -or -not (docker image ls -q $image)) {
     docker build -t $image --build-arg "TOOLCHAIN=$toolchain" "$PSScriptRoot"
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
-$steps = @(
-    'cargo clippy --manifest-path modules/Cargo.toml --target wasm32-unknown-unknown -- -D warnings',
-    'cargo xtask module test',
-    'cargo xtask sunbird plugins-test'
-) -join ' && '
+if (-not $Steps) {
+    $Steps = @(
+        'cargo clippy --manifest-path modules/Cargo.toml --target wasm32-unknown-unknown -- -D warnings',
+        'cargo xtask module test',
+        'cargo xtask sunbird plugins-test'
+    ) -join ' && '
+}
 docker run --rm `
     -v "${repo}:/work" `
     -v plumecord-linux-target:/work/target `
     -v plumecord-linux-modules-target:/work/modules/target `
     -v plumecord-linux-cargo:/usr/local/cargo/registry `
     -e CARGO_TERM_COLOR=never `
-    $image bash -c "set -euo pipefail; $steps"
+    $image bash -c "set -euo pipefail; $Steps"
 exit $LASTEXITCODE
