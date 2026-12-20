@@ -17,12 +17,14 @@ use crate::compile::{COMPILER, compile, header};
 use crate::link::{Refused, allowed, github_page, host};
 use crate::text::{capped, shown};
 use crate::theme::{
-    FORMAT, FormatError, MAX_FILE, MAX_TEXT, Theme, merge, parse, write, write_shared,
+    FORMAT, FormatError, MAX_FILE, MAX_TEXT, Theme, fits, merge, parse, write, write_shared,
 };
+use crate::wallpaper::{ImageError, Kind};
 
 pub const DIR: &str = "plumecord-themes";
 pub const WALLPAPERS: &str = "wallpapers";
 pub const CACHE: &str = "cache";
+pub const SHARED: &str = "shared";
 pub const OLD: &str = "themes-old";
 pub const ACTIVE: &str = "plumecord-active.theme.css";
 pub const LOOK: &str = "look.toml";
@@ -44,8 +46,6 @@ const MAX_STATE: usize = 64 << 10;
 const MAX_OLD: usize = 1 << 20;
 const MINE: &str = " (mine)";
 const COPY: &str = " copy";
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
-const JPEG: &[u8] = b"\xff\xd8\xff";
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -161,6 +161,8 @@ pub enum StoreError {
     Missing,
     #[error("Could not save the theme")]
     Save,
+    #[error("This theme is too large to save. Remove some of its unknown entries")]
+    TooLarge,
     #[error("Plumecord is still busy with another theme")]
     Busy,
 }
@@ -261,7 +263,8 @@ pub fn set_look(look: &Theme, dirs: &Dirs, installed: Installed) -> Result<(), S
     intake(&mut look, dirs)?;
     let before = image_of(&self::look(dirs));
     let store = folder(&dirs.store())?;
-    write_atomic(&store.join(LOOK), write(&look).as_bytes()).map_err(|_| StoreError::Save)?;
+    let text = rendered(&look, dirs)?;
+    write_atomic(&store.join(LOOK), text.as_bytes()).map_err(|_| StoreError::Save)?;
     if before != image_of(&look) {
         release(before.as_deref(), dirs);
     }
@@ -323,6 +326,7 @@ pub fn save(theme: &Theme, slug: Option<&str>, dirs: &Dirs) -> Result<String, St
     }
     let mut theme = theme.clone();
     intake(&mut theme, dirs)?;
+    let text = rendered(&theme, dirs)?;
     let store = folder(&dirs.store())?;
     let (slug, before) = match slug {
         Some(slug) => {
@@ -334,11 +338,8 @@ pub fn save(theme: &Theme, slug: Option<&str>, dirs: &Dirs) -> Result<String, St
         }
         None => (free_slug(&theme.name, dirs)?, None),
     };
-    write_atomic(
-        &store.join(format!("{slug}{EXT}")),
-        write(&theme).as_bytes(),
-    )
-    .map_err(|_| StoreError::Save)?;
+    write_atomic(&store.join(format!("{slug}{EXT}")), text.as_bytes())
+        .map_err(|_| StoreError::Save)?;
     if before != image_of(&theme) {
         release(before.as_deref(), dirs);
     }
@@ -412,13 +413,15 @@ pub fn keep_image(bytes: &[u8], dirs: &Dirs) -> Result<String, StoreError> {
     if bytes.len() > MAX_IMAGE {
         return Err(StoreError::ImageTooLarge);
     }
-    let ext = if bytes.starts_with(PNG) {
-        "png"
-    } else if bytes.starts_with(JPEG) {
-        "jpg"
-    } else {
-        return Err(StoreError::ImageType);
+    let ext = match crate::wallpaper::sniff(bytes) {
+        Some(Kind::Png) => "png",
+        Some(Kind::Jpeg) => "jpg",
+        None => return Err(StoreError::ImageType),
     };
+    crate::wallpaper::dimensions(bytes).map_err(|error| match error {
+        ImageError::TooLarge | ImageError::TooWide => StoreError::ImageTooLarge,
+        _ => StoreError::ImageType,
+    })?;
     let sha = hex(&Sha256::digest(bytes));
     let wallpapers = folder(&dirs.store()).and_then(|_| folder(&dirs.wallpapers()))?;
     let path = wallpapers.join(format!("{sha}.{ext}"));
@@ -449,7 +452,33 @@ pub fn export(id: &Id, dirs: &Dirs, with_wallpaper: bool) -> Result<String, Stor
     if image.is_none() {
         theme.wallpaper = None;
     }
-    Ok(write_shared(&theme, image.as_deref()))
+    let text = write_shared(&theme, image.as_deref());
+    if fits(text.as_bytes()) {
+        Ok(text)
+    } else {
+        Err(StoreError::TooLarge)
+    }
+}
+
+pub fn export_file(id: &Id, dirs: &Dirs, with_wallpaper: bool) -> Result<PathBuf, StoreError> {
+    let text = export(id, dirs, with_wallpaper)?;
+    let slug = match id {
+        Id::BuiltIn(slug) => slug,
+        Id::Mine(slug) => slug.as_str(),
+    };
+    let shared = folder(&dirs.store()).and_then(|store| folder(&store.join(SHARED)))?;
+    let path = shared.join(format!("{slug}{EXT}"));
+    write_atomic(&path, text.as_bytes()).map_err(|_| StoreError::Save)?;
+    Ok(path)
+}
+
+fn rendered(theme: &Theme, dirs: &Dirs) -> Result<String, StoreError> {
+    let text = write(theme);
+    if text.len() > MAX_TEXT {
+        release(image_of(theme).as_deref(), dirs);
+        return Err(StoreError::TooLarge);
+    }
+    Ok(text)
 }
 
 pub fn duplicate(id: &Id, dirs: &Dirs) -> Result<String, StoreError> {
@@ -508,7 +537,12 @@ pub fn migrate(dirs: &Dirs, active: Option<&str>) -> Migrated {
     };
     let mut moved = Vec::new();
     let mut complete = true;
-    let candidates = match names(&dirs.themes) {
+    let listed = match fs::symlink_metadata(&dirs.themes) {
+        Ok(meta) if plain_dir(&meta) => names(&dirs.themes),
+        Ok(_) => Err(ErrorKind::InvalidData.into()),
+        Err(error) => Err(error),
+    };
+    let candidates = match listed {
         Ok(names) => names,
         Err(error) => {
             complete = error.kind() == ErrorKind::NotFound;
@@ -658,7 +692,7 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
 
 fn raw_state(dirs: &Dirs) -> Result<Map<String, Value>, StoreError> {
     match read_plain(&dirs.store().join(STATE), MAX_STATE) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Save),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Map::new()),
         Err(_) => Err(StoreError::Save),
     }

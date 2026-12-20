@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use plumecord_import::{
     BACKUPS, Chosen, Install, KEEP, Kind, Pending, Plugin, STATE_FILE, State, Target, and_list,
     arrived, bundled_off, forget_themes, keep_theme, kept_themes, latest, note_themes,
-    noted_themes, restore, settle, should_prompt, snapshot, take_back_themes, undo, write_atomic,
+    noted_themes, put_back_themes, restore, settle, should_prompt, snapshot, take_back_themes,
+    undo, write_atomic,
 };
 use plumecord_manifest::Index;
 use serde_json::{Value, json};

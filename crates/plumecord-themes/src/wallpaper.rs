@@ -132,13 +132,15 @@ pub fn bucket(area: (u32, u32)) -> (u32, u32) {
 }
 
 pub fn prepare(bytes: &[u8], size: (u32, u32), dim: f32, blur: u8) -> Result<Prepared, ImageError> {
-    let rgb = prepare_rgb(bytes, size, percent(dim), blur)?;
+    let rgb = prepare_rgb(bytes, size, blur)?;
+    let keep = u32::from(100 - percent(dim));
+    let shade = |value: u8| u8::try_from((u32::from(value) * keep + 50) / 100).unwrap_or(u8::MAX);
     let pixels = rgb
         .pixels
         .as_chunks::<3>()
         .0
         .iter()
-        .flat_map(|&[red, green, blue]| [red, green, blue, 255])
+        .flat_map(|&[red, green, blue]| [shade(red), shade(green), shade(blue), 255])
         .collect();
     Ok(Prepared {
         width: rgb.width,
@@ -150,21 +152,17 @@ pub fn prepare(bytes: &[u8], size: (u32, u32), dim: f32, blur: u8) -> Result<Pre
 pub fn cached(
     sha: &str,
     size: (u32, u32),
-    dim: f32,
     blur: u8,
     dirs: &Dirs,
+    live: &[PathBuf],
 ) -> Result<Entry, ImageError> {
     let original = image_path(sha, dirs).ok_or(ImageError::Missing)?;
     let size = bucket(size);
-    let dim = step_dim(dim);
     let blur = step_blur(blur);
     let dir = folder(&dirs.store())
         .and_then(|_| folder(&dirs.cache()))
         .map_err(|_| ImageError::Missing)?;
-    let path = dir.join(format!(
-        "{sha}-{}x{}-d{dim:02}-b{blur:02}.png",
-        size.0, size.1
-    ));
+    let path = dir.join(format!("{sha}-{}x{}-b{blur:02}.png", size.0, size.1));
     if let Ok((width, height)) = load(&path).and_then(|bytes| dimensions(&bytes)) {
         touch(&path);
         return Ok(Entry {
@@ -177,11 +175,15 @@ pub fn cached(
         ErrorKind::FileTooLarge => ImageError::TooLarge,
         _ => ImageError::Missing,
     })?;
-    let rgb = prepare_rgb(&bytes, size, dim, blur)?;
+    let rgb = prepare_rgb(&bytes, size, blur)?;
     drop(bytes);
     let entry = seal(&rgb)?;
     write_atomic(&path, &entry).map_err(|_| ImageError::Missing)?;
-    trim_dir(&dir, MAX_CACHE, Some(&path));
+    trim_dir(
+        &dir,
+        MAX_CACHE,
+        &[live, std::slice::from_ref(&path)].concat(),
+    );
     Ok(Entry {
         path,
         width: rgb.width,
@@ -201,8 +203,8 @@ pub fn load(path: &Path) -> Result<Vec<u8>, ImageError> {
     }
 }
 
-pub fn trim(dirs: &Dirs, cap: u64) {
-    trim_dir(&dirs.cache(), cap, None);
+pub fn trim(dirs: &Dirs, cap: u64, live: &[PathBuf]) {
+    trim_dir(&dirs.cache(), cap, live);
 }
 
 #[must_use]
@@ -214,12 +216,6 @@ pub fn step_blur(blur: u8) -> u8 {
         .unwrap_or(0)
 }
 
-#[must_use]
-pub fn step_dim(dim: f32) -> u8 {
-    let percent = percent(dim);
-    ((percent + 2) / 5 * 5).min(MAX_DIM)
-}
-
 fn percent(dim: f32) -> u8 {
     let scaled = (dim * 100.0).round();
     (0..=MAX_DIM)
@@ -228,7 +224,7 @@ fn percent(dim: f32) -> u8 {
         .unwrap_or(0)
 }
 
-fn prepare_rgb(bytes: &[u8], size: (u32, u32), dim: u8, blur: u8) -> Result<Rgb, ImageError> {
+fn prepare_rgb(bytes: &[u8], size: (u32, u32), blur: u8) -> Result<Rgb, ImageError> {
     if bytes.len() > MAX_IMAGE {
         return Err(ImageError::TooLarge);
     }
@@ -248,12 +244,6 @@ fn prepare_rgb(bytes: &[u8], size: (u32, u32), dim: u8, blur: u8) -> Result<Rgb,
     if radius > 0 {
         for _ in 0..3 {
             box_blur(&mut rgb, out_w as usize, out_h as usize, radius);
-        }
-    }
-    if dim > 0 {
-        let keep = u32::from(100 - dim.min(100));
-        for value in &mut rgb {
-            *value = u8::try_from((u32::from(*value) * keep + 50) / 100).unwrap_or(u8::MAX);
         }
     }
     Ok(Rgb {
@@ -570,7 +560,7 @@ fn has_extension(name: &str, extension: &str) -> bool {
         .is_some_and(|ext| ext == extension)
 }
 
-fn trim_dir(dir: &Path, cap: u64, keep: Option<&Path>) {
+fn trim_dir(dir: &Path, cap: u64, keep: &[PathBuf]) {
     let Ok(read) = fs::read_dir(dir) else {
         return;
     };
@@ -596,7 +586,7 @@ fn trim_dir(dir: &Path, cap: u64, keep: Option<&Path>) {
                 let _ = fs::remove_file(&path);
             }
         } else if entry_name(&name) {
-            let kept = keep.is_some_and(|keep| keep == path);
+            let kept = keep.contains(&path);
             entries.push((kept, modified, meta.len(), path));
         }
     }

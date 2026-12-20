@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:09:00 +0100
+Subject: [PATCH] fix(wallpaper): draw dim as an overlay and keep live cache
+ files
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../runtime-desktop/src/gpui/themes/work.rs   |  2 +-
+ crates/runtime-desktop/src/wallpaper.rs       | 65 ++++++++++++++++---
+ 2 files changed, 56 insertions(+), 11 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui/themes/work.rs b/crates/runtime-desktop/src/gpui/themes/work.rs
+index 8245f868..c94fd91a 100644
+--- a/crates/runtime-desktop/src/gpui/themes/work.rs
++++ b/crates/runtime-desktop/src/gpui/themes/work.rs
+@@ -591,7 +591,7 @@ fn refresh_thumb(dirs: &Dirs) {
+       want
+    };
+    let made = want.as_ref().and_then(|(sha, blur)| {
+-      let entry = images::cached(sha, THUMB, 0.0, *blur, dirs).ok()?;
++      let entry = images::cached(sha, THUMB, *blur, dirs, &crate::wallpaper::live_files()).ok()?;
+       let name = entry.path.file_name()?.to_str()?;
+       Some(Thumb {
+          asset: format!("{}{name}", crate::wallpaper::THUMBS),
+diff --git a/crates/runtime-desktop/src/wallpaper.rs b/crates/runtime-desktop/src/wallpaper.rs
+index 2b26aa67..494a814d 100644
+--- a/crates/runtime-desktop/src/wallpaper.rs
++++ b/crates/runtime-desktop/src/wallpaper.rs
+@@ -76,7 +76,6 @@ struct Want {
+ struct Key {
+    sha:    String,
+    bucket: (u32, u32),
+-   dim:    u8,
+    blur:   u8,
+ }
+ 
+@@ -85,7 +84,6 @@ impl Key {
+       Self {
+          sha:    painted.sha.clone(),
+          bucket: cache::bucket(size),
+-         dim:    cache::step_dim(painted.dim),
+          blur:   cache::step_blur(painted.blur),
+       }
+    }
+@@ -131,6 +129,7 @@ struct Draw {
+    under:  Option<Layer>,
+    over:   Layer,
+    fit:    Fit,
++   dim:    f32,
+    window: Option<Window>,
+ }
+ 
+@@ -177,6 +176,10 @@ impl State {
+          .chain(self.fading.iter().map(|(texture, _)| texture))
+    }
+ 
++   fn files(&self) -> Vec<PathBuf> {
++      self.live().map(|texture| texture.file.clone()).collect()
++   }
++
+    fn follow(&mut self, want: Option<Want>, supported: bool) -> (bool, bool) {
+       if self.want == want {
+          return (false, false);
+@@ -270,7 +273,11 @@ impl State {
+    }
+ 
+    fn frame(&mut self, window: Option<Window>, now: Instant) -> (Option<Draw>, bool) {
+-      let Some(fit) = self.want.as_ref().map(|want| want.painted.fit) else {
++      let Some((fit, dim)) = self
++         .want
++         .as_ref()
++         .map(|want| (want.painted.fit, want.painted.dim))
++      else {
+          return (None, false);
+       };
+       if let Some(window) = window {
+@@ -314,6 +321,7 @@ impl State {
+             under: self.fading.as_ref().map(|(fading, _)| layer(fading)),
+             over: layer(shown),
+             fit,
++            dim,
+             window: self.window,
+          }
+       });
+@@ -390,6 +398,16 @@ pub fn fill(own: &[u8], div: &mut RawDiv) {
+             gpui::push_any(div, &mut image);
+          }
+       }
++      if draw.dim > 0.0
++         && let Some(mut shade) = gpui::raw_div()
++      {
++         gpui::style_div(&mut shade, |style| {
++            style.set(style.at.position, ABSOLUTE);
++            style.lengths(&style.at.inset, gpui::gpui_px(0.0));
++            style.solid_background([0.0, 0.0, 0.0, draw.dim]);
++         });
++         *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), shade);
++      }
+    });
+ }
+ 
+@@ -440,6 +458,10 @@ pub fn asset(path: &str) -> Option<Vec<u8>> {
+    }
+ }
+ 
++pub fn live_files() -> Vec<PathBuf> {
++   lock(&STATE).files()
++}
++
+ pub fn thumb(path: &str) -> Option<Vec<u8>> {
+    let name = path.strip_prefix(THUMBS)?;
+    let plain = name.ends_with(".png")
+@@ -516,14 +538,9 @@ fn work(state: &'static Mutex<State>) {
+          held.working = false;
+          return;
+       };
++      let live = held.files();
+       drop(held);
+-      let result = cache::cached(
+-         &key.sha,
+-         key.bucket,
+-         f32::from(key.dim) / 100.0,
+-         key.blur,
+-         &dirs(&home),
+-      );
++      let result = cache::cached(&key.sha, key.bucket, key.blur, &dirs(&home), &live);
+       let done = lock(state).prepared(&key, result);
+       match done {
+          Done::Superseded => {},
+@@ -848,6 +865,34 @@ mod tests {
+       assert_eq!(cache::decodes(), 0);
+    }
+ 
++   #[test]
++   fn dim_is_drawn_over_the_same_texture() {
++      let home = home("dim");
++      let state = ready(&home, "dim", '8');
++      let before = shown(frame(state, WIDE, Instant::now()).0.as_ref());
++      let files = lock(state).files();
++      let decoded = cache::decodes();
++      for dim in [0.0, 0.45, 0.9] {
++         let mut darker = want(&home, &sha('8'));
++         darker.painted.dim = dim;
++         assert_eq!(lock(state).follow(Some(darker), true), (false, false));
++         let (draw, work) = frame(state, WIDE, Instant::now());
++         assert!(!work);
++         assert_eq!(shown(draw.as_ref()), before);
++         assert!(
++            draw.is_some_and(|draw| (draw.dim - dim).abs() < f32::EPSILON && draw.under.is_none())
++         );
++         assert_eq!(lock(state).files(), files);
++      }
++      assert_eq!(cache::decodes(), decoded);
++      assert_eq!(
++         fs::read_dir(home.join("plumecord-themes/cache"))
++            .unwrap()
++            .count(),
++         1
++      );
++   }
++
+    #[test]
+    fn at_most_two_textures_live() {
+       let home = home("two");

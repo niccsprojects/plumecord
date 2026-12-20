@@ -5,18 +5,18 @@ use plumecord_themes::Color;
 use plumecord_themes::compile::{COMPILER, header};
 use plumecord_themes::link::{Refused, allowed, host};
 use plumecord_themes::store::{
-    ACTIVE, Added, DIR, Dirs, Id, LOOK, MAX_IMAGE, MIGRATED, Migrated, OLD, OldTheme, STATE,
-    StoreError, WALLPAPERS, add_bytes, add_file, add_link, bake, compile_active, current, delete,
-    delete_old, duplicate, export, image_path, keep_image, list, look, migrate, old, save, select,
-    set_advanced, set_look, stale, state,
+    ACTIVE, Added, DIR, Dirs, Id, LOOK, MAX_IMAGE, MIGRATED, Migrated, OLD, OldTheme, SHARED,
+    STATE, StoreError, WALLPAPERS, add_bytes, add_file, add_link, bake, compile_active, current,
+    delete, delete_old, duplicate, export, export_file, image_path, keep_image, list, look,
+    migrate, old, save, select, set_advanced, set_look, stale, state,
 };
 use plumecord_themes::theme::{
-    FORMAT, FormatError, MAX_FILE, Theme, Wallpaper, parse, write_shared,
+    FORMAT, FormatError, MAX_FILE, MAX_TEXT, Theme, Wallpaper, parse, write_shared,
 };
 use tempfile::TempDir;
 
 const MINE: &str = "plumecord-theme = 1\nname = \"Mine\"\n[palette]\naccent = \"#2f81f7\"\n";
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR wallpaper bytes";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01 wallpaper bytes";
 const RED: Color = Color::rgb(0xe0, 0x30, 0x30);
 
 struct Setup {
@@ -371,6 +371,92 @@ fn local_link_is_never_fetched() {
     }
 }
 
+fn swollen() -> String {
+    let mut text = String::from("plumecord-theme = 1\nname = \"Big\"\nx = [1");
+    while text.len() < MAX_TEXT - 64 {
+        text.push_str(",1");
+    }
+    text.push_str("]\n");
+    text
+}
+
+#[test]
+fn theme_that_grows_past_the_cap_is_refused_at_save() {
+    let s = setup();
+    let text = swollen();
+    assert!(parse(text.as_bytes()).is_ok());
+    assert_eq!(
+        add_bytes(text.as_bytes(), &s.dirs),
+        Err(StoreError::TooLarge)
+    );
+    assert_eq!(
+        StoreError::TooLarge.to_string(),
+        "This theme is too large to save. Remove some of its unknown entries"
+    );
+    let saved = files(&store(&s.dirs));
+    assert!(
+        !saved.iter().any(|name| name.ends_with(".theme.toml")),
+        "{saved:?}"
+    );
+    let mut pictured = parse(text.as_bytes()).unwrap();
+    pictured.wallpaper = Some(Wallpaper {
+        data: Some(PNG.to_vec()),
+        ..Wallpaper::default()
+    });
+    assert_eq!(save(&pictured, None, &s.dirs), Err(StoreError::TooLarge));
+    assert_eq!(
+        files(&store(&s.dirs).join(WALLPAPERS)),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn export_file_lands_in_the_shared_folder() {
+    let s = setup();
+    let added = add_bytes(MINE.as_bytes(), &s.dirs).unwrap();
+    let path = export_file(&mine(&added.slug), &s.dirs, false).unwrap();
+    assert_eq!(
+        path,
+        s.dirs.home.join(DIR).join(SHARED).join("mine.theme.toml")
+    );
+    let text = fs::read(&path).unwrap();
+    assert_eq!(parse(&text).unwrap().name, "Mine");
+    assert_eq!(
+        export_file(&mine(&added.slug), &s.dirs, true).unwrap(),
+        path
+    );
+    assert_eq!(list(&s.dirs).unwrap().len(), 4);
+    assert_eq!(
+        export_file(&mine("absent"), &s.dirs, false),
+        Err(StoreError::Missing)
+    );
+}
+
+#[test]
+fn export_refuses_what_import_would_refuse() {
+    let s = setup();
+    let mut image = PNG.to_vec();
+    image.resize(MAX_IMAGE, 0);
+    let theme = Theme {
+        name: "Huge".to_owned(),
+        wallpaper: Some(Wallpaper {
+            data: Some(image.clone()),
+            ..Wallpaper::default()
+        }),
+        ..Theme::default()
+    };
+    let slug = save(&theme, None, &s.dirs).unwrap();
+    let exported = export(&mine(&slug), &s.dirs, true).unwrap();
+    assert!(exported.len() <= MAX_FILE);
+    let back = parse(exported.as_bytes()).unwrap();
+    assert_eq!(back.wallpaper.unwrap().data, Some(image));
+    fs::write(store(&s.dirs).join("swollen.theme.toml"), swollen()).unwrap();
+    assert_eq!(
+        export(&mine("swollen"), &s.dirs, false),
+        Err(StoreError::TooLarge)
+    );
+}
+
 #[test]
 fn oversized_answer_is_refused() {
     let s = setup();
@@ -470,7 +556,7 @@ fn image_path_takes_only_hashes() {
     let sha = keep_image(PNG, &s.dirs).unwrap();
     assert_eq!(keep_image(PNG, &s.dirs).unwrap(), sha);
     assert!(image_path(&sha, &s.dirs).is_some());
-    let jpeg = b"\xff\xd8\xff\xe0 jpeg";
+    let jpeg = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0 jpeg";
     let jpeg_sha = keep_image(jpeg, &s.dirs).unwrap();
     assert!(
         image_path(&jpeg_sha, &s.dirs)
@@ -493,6 +579,13 @@ fn image_path_takes_only_hashes() {
     let mut huge = PNG.to_vec();
     huge.resize(MAX_IMAGE + 1, 0);
     assert_eq!(keep_image(&huge, &s.dirs), Err(StoreError::ImageTooLarge));
+    let mut wide = PNG.to_vec();
+    wide[16..20].copy_from_slice(&9000_u32.to_be_bytes());
+    assert_eq!(keep_image(&wide, &s.dirs), Err(StoreError::ImageTooLarge));
+    assert_eq!(
+        keep_image(b"\x89PNG\r\n\x1a\n then anything", &s.dirs),
+        Err(StoreError::ImageType)
+    );
     assert_eq!(files(&store(&s.dirs).join(WALLPAPERS)).len(), 2);
 }
 
@@ -539,6 +632,24 @@ fn deleting_the_selected_theme_selects_nothing() {
     assert!(look(&s.dirs).colors.is_empty());
     assert_eq!(delete(&added.slug, &s.dirs), Err(StoreError::Missing));
     assert_eq!(list(&s.dirs).unwrap().len(), 3);
+}
+
+#[test]
+fn damaged_state_is_kept() {
+    let s = setup();
+    fs::create_dir_all(store(&s.dirs)).unwrap();
+    let path = store(&s.dirs).join(STATE);
+    fs::write(&path, "{\"theme\": \"mine/kept\", \"adv").unwrap();
+    assert_eq!(state(&s.dirs), plumecord_themes::store::State::default());
+    assert_eq!(set_advanced(true, &s.dirs), Err(StoreError::Save));
+    assert_eq!(
+        select(Some(&Id::BuiltIn("amoled")), &s.dirs, &none),
+        Err(StoreError::Save)
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "{\"theme\": \"mine/kept\", \"adv"
+    );
 }
 
 #[test]
@@ -725,28 +836,45 @@ fn active_old_theme_is_reported() {
     assert!(!migrate(&missing.dirs, Some("gone.theme.css")).active_was_old);
 }
 
-#[test]
-fn linked_old_folder_stops_the_migration() {
-    let s = setup();
-    legacy(&s);
-    let elsewhere = s.dirs.home.join("elsewhere");
-    fs::create_dir(&elsewhere).unwrap();
-    let old_dir = s.dirs.home.join(OLD);
+fn junction(link: &Path, target: &Path) {
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&elsewhere, &old_dir).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
     assert!(
         std::process::Command::new("cmd")
             .arg("/C")
             .arg("mklink")
             .arg("/J")
-            .arg(&old_dir)
-            .arg(&elsewhere)
+            .arg(link)
+            .arg(target)
             .output()
             .unwrap()
             .status
             .success()
     );
+}
+
+#[test]
+fn linked_themes_folder_stops_the_migration() {
+    let s = setup();
+    legacy(&s);
+    let elsewhere = s.dirs.home.join("elsewhere");
+    fs::rename(&s.dirs.themes, &elsewhere).unwrap();
+    junction(&s.dirs.themes, &elsewhere);
+    let before = files(&elsewhere);
+    assert!(!migrate(&s.dirs, Some("hand.theme.css")).active_was_old);
+    assert_eq!(files(&elsewhere), before);
+    assert_eq!(files(&s.dirs.home.join(OLD)), ["theme-sources.json"]);
+    assert!(!store(&s.dirs).join(MIGRATED).exists());
+}
+
+#[test]
+fn linked_old_folder_stops_the_migration() {
+    let s = setup();
+    legacy(&s);
+    let elsewhere = s.dirs.home.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    junction(&s.dirs.home.join(OLD), &elsewhere);
     assert_eq!(
         migrate(&s.dirs, Some("hand.theme.css")),
         Migrated::default()

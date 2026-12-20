@@ -547,6 +547,7 @@ fn wallpaper_reads_back_from_the_compiled_root() {
     ));
     let css = compile(&theme, SHA, &all);
     assert!(css.contains("#app-body::before { content: \"\"; position: absolute; inset: 0px; }"));
+    assert!(css.contains("#chat-pane { background: #00000000; }"));
     let spec = ThemeSpec::parse_css(&css);
     let problems = spec.elements().problems;
     assert!(problems.is_empty(), "{problems:?}");
@@ -572,6 +573,22 @@ fn wallpaper_reads_back_from_the_compiled_root() {
         root.insert(key.to_owned(), value.to_owned());
         assert_eq!(painted(&root), None, "{value}");
     }
+    let chat = compile(
+        &read(&format!(
+            "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\n"
+        )),
+        SHA,
+        &all,
+    );
+    assert!(chat.contains("#chat-pane::before") && !chat.contains("#chat-pane { background"));
+    let floating = compile(
+        &read(&format!(
+            "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\narea = \"window\"\n[layout]\npanels = \"floating\"\n"
+        )),
+        SHA,
+        &all,
+    );
+    assert!(!floating.contains("#chat-pane { background: #00000000; }"));
     let plain = compile(&read("plumecord-theme = 1\n"), SHA, &all);
     assert!(!plain.contains("::before"));
     assert_eq!(painted(&ThemeSpec::parse_css(&plain).root), None);

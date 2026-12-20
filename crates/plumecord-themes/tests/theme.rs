@@ -121,6 +121,50 @@ fn oversized_file_is_refused_before_parsing() {
 }
 
 #[test]
+fn hostile_file_is_refused_before_parsing() {
+    let mut hostile = String::from("plumecord-theme = 1\n# [wallpaper]\ndata = 1\nx = [1");
+    while hostile.len() < 16 << 20 {
+        hostile.push_str(",1");
+    }
+    hostile.push_str("]\n");
+    let started = std::time::Instant::now();
+    assert_eq!(parse(hostile.as_bytes()), Err(FormatError::TooLarge));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    for disguised in [
+        "plumecord-theme = 1\n[other]\ndata = \"AAAA\"\n",
+        "plumecord-theme = 1\nnote = \"\"\"\n[wallpaper]\ndata = \"AAAA\"\n\"\"\"\n",
+        "plumecord-theme = 1\n[wallpaper.more]\ndata = \"AAAA\"\n",
+    ] {
+        let padded = format!("{disguised}{}", "#".repeat(MAX_TEXT));
+        assert_eq!(
+            parse(padded.as_bytes()),
+            Err(FormatError::TooLarge),
+            "{disguised}"
+        );
+    }
+}
+
+#[test]
+fn embedded_wallpaper_is_split_out_before_parsing() {
+    let image = "A".repeat(1 << 20);
+    let text = format!(
+        "\u{feff}plumecord-theme = 1\nname = \"Pic\"\n[wallpaper]\ndim = 0.3\n  data = \"{image}\"  \r\n[layout]\ngap = 4\n"
+    );
+    let theme = parse(text.as_bytes()).unwrap();
+    let wallpaper = theme.wallpaper.unwrap();
+    assert_eq!(wallpaper.data.map(|data| data.len()), Some(3 << 18));
+    assert!((wallpaper.dim - 0.3).abs() < f32::EPSILON);
+    assert_eq!(theme.layout.gap, Some(4));
+    let twice = "plumecord-theme = 1\n[wallpaper]\ndata = \"AAAA\"\ndata = \"AAAA\"\n";
+    assert!(parse(twice.as_bytes()).is_err());
+    let late = "plumecord-theme = 1\n[wallpaper]\ndata = \"AAAA\"\n[wallpaper]\nfit = \"tile\"\n";
+    assert!(matches!(
+        parse(late.as_bytes()),
+        Err(FormatError::Damaged { .. })
+    ));
+}
+
+#[test]
 fn deep_nesting_is_refused_without_parsing() {
     for text in [
         format!("plumecord-theme = 1\nx = {}", "[".repeat(10_000)),

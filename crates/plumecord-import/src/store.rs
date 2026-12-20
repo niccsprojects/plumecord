@@ -27,6 +27,8 @@ const ADDED_THEMES: &str = "themes-added.json";
 const REPLACED_THEMES: &str = "themes-replaced";
 const SAVED: [&str; 3] = [PLUGINS_FILE, STATE_FILE, THEMES_FILE];
 const OURS: &str = "plumecord-";
+const OLD_EXT: &str = ".theme.css";
+const MAX_SUFFIX: usize = 999;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -172,6 +174,38 @@ pub fn take_back_themes(backup: &Path, themes: &Path) -> io::Result<usize> {
     }
     note_themes(backup, &[])?;
     Ok(removed)
+}
+
+pub fn put_back_themes(backup: &Path, old: &Path) -> io::Result<usize> {
+    let kept = kept_themes(backup);
+    if kept.is_empty() {
+        return Ok(0);
+    }
+    fs::create_dir_all(old)?;
+    if !fs::symlink_metadata(old).is_ok_and(|meta| plain_dir(&meta)) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (file, bytes) in &kept {
+        let ext = if file.to_ascii_lowercase().ends_with(OLD_EXT) {
+            OLD_EXT.len()
+        } else {
+            file.rfind('.').map_or(0, |at| file.len() - at)
+        };
+        let (stem, ext) = file.split_at(file.len() - ext);
+        let target = (1..=MAX_SUFFIX)
+            .map(|n| {
+                if n == 1 {
+                    old.join(file)
+                } else {
+                    old.join(format!("{stem}-{n}{ext}"))
+                }
+            })
+            .find(|target| fs::symlink_metadata(target).is_err())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))?;
+        write_atomic(&target, bytes)?;
+    }
+    forget_themes(backup)?;
+    Ok(kept.len())
 }
 
 pub fn keep_theme(backup: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {

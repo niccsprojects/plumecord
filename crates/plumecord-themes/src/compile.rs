@@ -11,7 +11,7 @@ use crate::text::{capped, plain};
 use crate::theme::{Area, FORMAT, Fit, MemberList, Messages, Panels, Side, Theme, Wallpaper, Word};
 use crate::tokens::TOKENS;
 
-pub const COMPILER: u32 = 1;
+pub const COMPILER: u32 = 2;
 pub const MAX_RULES: usize = 256;
 
 const MAX_META: usize = 280;
@@ -394,6 +394,10 @@ fn rules(css: &mut String, theme: &Theme, table: &[u32; TOKENS.len()]) {
             "#{}::before {{ content: \"\"; position: absolute; inset: 0px; }}",
             wallpaper_host(wallpaper.area)
         );
+        let floating = theme.layout.panels == Some(Panels::Floating);
+        if wallpaper.area == Area::Window && !floating && count + 1 < MAX_RULES {
+            css.push_str("#chat-pane { background: #00000000; }\n");
+        }
     }
 }
 

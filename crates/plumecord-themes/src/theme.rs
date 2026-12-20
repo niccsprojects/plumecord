@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::{Display, Write as _};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -13,11 +14,12 @@ use crate::text::{capped, plain};
 
 pub const FORMAT: u32 = 1;
 pub const MAX_TEXT: usize = 256 * 1024;
-pub const MAX_FILE: usize = 16 << 20;
+pub const MAX_FILE: usize = MAX_TEXT + MAX_DATA;
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_TOKENS: usize = 1024;
 pub const MAX_HIDE: usize = 32;
 const MAX_IMAGE: usize = 12 << 20;
+const MAX_DATA: usize = MAX_IMAGE.div_ceil(3) * 4;
 const MAX_UNKNOWN: usize = 64;
 const MAX_NAME: usize = 64;
 const MAX_AUTHOR: usize = 64;
@@ -33,6 +35,8 @@ const SECTIONS: [&str; 7] = [
     "effects",
     "layout",
 ];
+
+type Split = (Range<usize>, Range<usize>);
 
 pub(crate) trait Word: Copy + PartialEq + 'static {
     const WORDS: &'static [(&'static str, Self)];
@@ -157,18 +161,25 @@ pub enum FormatError {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Theme, FormatError> {
-    if bytes.len() > MAX_FILE || (bytes.len() > MAX_TEXT && !holds_wallpaper_data(bytes)) {
-        return Err(FormatError::TooLarge);
-    }
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).map_err(|_| FormatError::NotText)?;
+    let found = sized(bytes)?;
+    let (rest, data) = match &found {
+        Some((line, value)) => {
+            let mut rest = Vec::with_capacity(bytes.len() - line.len());
+            rest.extend_from_slice(&bytes[..line.start]);
+            rest.extend_from_slice(&bytes[line.end..]);
+            (Cow::Owned(rest), Some(&bytes[value.clone()]))
+        }
+        None => (Cow::Borrowed(bytes), None),
+    };
+    let text = std::str::from_utf8(&rest).map_err(|_| FormatError::NotText)?;
     if vencord(text) {
         return Err(FormatError::Vencord);
     }
     if too_deep(text.as_bytes()) {
         return Err(FormatError::TooDeep);
     }
-    let root = text
+    let mut root = text
         .parse::<Table>()
         .map_err(|error| FormatError::Damaged {
             line: line_of(text, error.span().map_or(0, |span| span.start)),
@@ -182,15 +193,36 @@ pub fn parse(bytes: &[u8]) -> Result<Theme, FormatError> {
             u32::try_from(format).unwrap_or(u32::MAX),
         ));
     }
-    let data = root
-        .get("wallpaper")
-        .and_then(|wallpaper| wallpaper.get("data"))
-        .and_then(Value::as_str)
-        .map_or(0, str::len);
-    if text.len().saturating_sub(data) > MAX_TEXT {
-        return Err(FormatError::TooLarge);
+    if let (Some((line, _)), Some(data)) = (&found, data) {
+        let damaged = FormatError::Damaged {
+            line: line_of(text, line.start),
+        };
+        let Some(Value::Table(wallpaper)) = root.get_mut("wallpaper") else {
+            return Err(damaged);
+        };
+        if wallpaper.contains_key("data") {
+            return Err(damaged);
+        }
+        let data = std::str::from_utf8(data).map_err(|_| FormatError::NotText)?;
+        wallpaper.insert("data".to_owned(), Value::String(data.to_owned()));
     }
     Ok(read(&root))
+}
+
+pub(crate) fn fits(bytes: &[u8]) -> bool {
+    sized(bytes).is_ok()
+}
+
+fn sized(bytes: &[u8]) -> Result<Option<Split>, FormatError> {
+    if bytes.len() > MAX_FILE {
+        return Err(FormatError::TooLarge);
+    }
+    let found = data_line(bytes);
+    let data = found.as_ref().map_or(0, |(_, value)| value.len());
+    if bytes.len() - data > MAX_TEXT || data > MAX_DATA {
+        return Err(FormatError::TooLarge);
+    }
+    Ok(found)
 }
 
 #[must_use]
@@ -258,13 +290,85 @@ fn overlay(base: &mut Table, top: &Table) {
     }
 }
 
-fn holds_wallpaper_data(bytes: &[u8]) -> bool {
-    bytes.windows(11).any(|window| window == b"[wallpaper]")
-        && bytes.split(|&b| b == b'\n').any(|line| {
-            line.trim_ascii_start()
-                .strip_prefix(b"data")
-                .is_some_and(|rest| rest.trim_ascii_start().starts_with(b"="))
-        })
+fn data_line(bytes: &[u8]) -> Option<Split> {
+    let mut found = None;
+    let mut wallpaper = false;
+    let mut depth = 0_usize;
+    let mut start = true;
+    let mut at = 0;
+    while at < bytes.len() {
+        if start && depth == 0 {
+            start = false;
+            let line = at;
+            while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+                at += 1;
+            }
+            if bytes.get(at) == Some(&b'[') {
+                let (_, end) = header_depth(bytes, at);
+                wallpaper = &bytes[at..end] == b"[wallpaper]";
+                at = end;
+            } else if wallpaper && let Some((value, end)) = data_value(bytes, at) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((line..end, value));
+                at = end;
+            }
+            continue;
+        }
+        match bytes[at] {
+            b'"' | b'\'' => {
+                at = past_string(bytes, at);
+                continue;
+            }
+            b'#' => {
+                while at < bytes.len() && bytes[at] != b'\n' {
+                    at += 1;
+                }
+                continue;
+            }
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            b'\n' => start = true,
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
+fn data_value(bytes: &[u8], at: usize) -> Option<(Range<usize>, usize)> {
+    let blank = |at: &mut usize, also: &[u8]| {
+        while bytes
+            .get(*at)
+            .is_some_and(|b| matches!(b, b' ' | b'\t') || also.contains(b))
+        {
+            *at += 1;
+        }
+    };
+    let mut at = at;
+    if !bytes[at..].starts_with(b"data") {
+        return None;
+    }
+    at += 4;
+    blank(&mut at, &[]);
+    (bytes.get(at) == Some(&b'=')).then_some(())?;
+    at += 1;
+    blank(&mut at, &[]);
+    (bytes.get(at) == Some(&b'"')).then_some(())?;
+    at += 1;
+    let value = at;
+    while bytes
+        .get(at)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        at += 1;
+    }
+    let value = value..at;
+    (bytes.get(at) == Some(&b'"')).then_some(())?;
+    at += 1;
+    blank(&mut at, b"\r");
+    matches!(bytes.get(at), None | Some(b'\n')).then_some((value, at))
 }
 
 fn vencord(text: &str) -> bool {
