@@ -31,6 +31,8 @@ pub const LOOK: &str = "look.toml";
 pub const STATE: &str = "state.json";
 pub const MIGRATED: &str = ".migrated-5b";
 pub const MAX_IMAGE: usize = 12 << 20;
+const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "gif", "webp"];
+const LOCAL: &str = "local";
 
 const EXT: &str = ".theme.toml";
 const OLD_EXT: &str = ".theme.css";
@@ -151,7 +153,7 @@ pub enum StoreError {
     Download { host: String },
     #[error("This is a Vencord theme. Plumecord can't use Vencord themes, pick a Plumecord theme")]
     Vencord,
-    #[error("The wallpaper is not a PNG or JPEG image")]
+    #[error("The wallpaper is not a PNG, JPEG, GIF or WebP image")]
     ImageType,
     #[error("The wallpaper is larger than 12 MB")]
     ImageTooLarge,
@@ -416,6 +418,8 @@ pub fn keep_image(bytes: &[u8], dirs: &Dirs) -> Result<String, StoreError> {
     let ext = match crate::wallpaper::sniff(bytes) {
         Some(Kind::Png) => "png",
         Some(Kind::Jpeg) => "jpg",
+        Some(Kind::Gif) => "gif",
+        Some(Kind::Webp) => "webp",
         None => return Err(StoreError::ImageType),
     };
     crate::wallpaper::dimensions(bytes).map_err(|error| match error {
@@ -432,12 +436,24 @@ pub fn keep_image(bytes: &[u8], dirs: &Dirs) -> Result<String, StoreError> {
     Ok(sha)
 }
 
+pub fn keep_local_image(bytes: &[u8], dirs: &Dirs) -> Result<String, StoreError> {
+    let sha = keep_image(bytes, dirs)?;
+    write_atomic(&dirs.wallpapers().join(format!("{sha}.{LOCAL}")), &[])
+        .map_err(|_| StoreError::Save)?;
+    Ok(sha)
+}
+
+#[must_use]
+pub fn shareable(sha: &str, dirs: &Dirs) -> bool {
+    is_sha(sha) && fs::symlink_metadata(dirs.wallpapers().join(format!("{sha}.{LOCAL}"))).is_err()
+}
+
 #[must_use]
 pub fn image_path(sha: &str, dirs: &Dirs) -> Option<PathBuf> {
     if !is_sha(sha) {
         return None;
     }
-    ["png", "jpg"]
+    IMAGE_EXTENSIONS
         .iter()
         .map(|ext| dirs.wallpapers().join(format!("{sha}.{ext}")))
         .find(|path| fs::symlink_metadata(path).is_ok_and(|meta| plain_file(&meta)))
@@ -446,7 +462,7 @@ pub fn image_path(sha: &str, dirs: &Dirs) -> Option<PathBuf> {
 pub fn export(id: &Id, dirs: &Dirs, with_wallpaper: bool) -> Result<String, StoreError> {
     let mut theme = load(id, dirs)?;
     let image = image_of(&theme)
-        .filter(|_| with_wallpaper)
+        .filter(|sha| with_wallpaper && shareable(sha, dirs))
         .and_then(|sha| image_path(&sha, dirs))
         .and_then(|path| read_plain(&path, MAX_IMAGE).ok());
     if image.is_none() {
@@ -763,7 +779,7 @@ fn release(sha: Option<&str>, dirs: &Dirs) {
     if named(sha, dirs) {
         return;
     }
-    for ext in ["png", "jpg"] {
+    for ext in IMAGE_EXTENSIONS.iter().chain([&LOCAL]) {
         let _ = fs::remove_file(dirs.wallpapers().join(format!("{sha}.{ext}")));
     }
 }

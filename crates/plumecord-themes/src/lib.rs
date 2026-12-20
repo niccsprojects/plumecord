@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod anim;
 pub mod builtin;
 mod color;
 pub mod compile;
@@ -21,6 +22,7 @@ pub mod theme;
 pub mod tint;
 pub mod tokens;
 pub mod wallpaper;
+pub mod wallpaper_engine;
 pub mod web_primitives;
 
 pub use color::evaluate;

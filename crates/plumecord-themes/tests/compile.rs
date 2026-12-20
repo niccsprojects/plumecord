@@ -559,8 +559,16 @@ fn wallpaper_reads_back_from_the_compiled_root() {
             fit: Fit::Contain,
             dim: 0.35,
             blur: 12,
+            animate: true,
         })
     );
+    assert!(!css.contains("-animate"));
+    let still = read(&format!(
+        "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\nanimate = false\n"
+    ));
+    let css = compile(&still, SHA, &all);
+    assert!(css.contains("--plumecord-wallpaper-animate: off"));
+    assert!(painted(&ThemeSpec::parse_css(&css).root).is_some_and(|painted| !painted.animate));
     assert_eq!(wallpaper_host(Area::Window), GRADIENT_HOST);
     assert_eq!(wallpaper_host(Area::Chat), "chat-pane");
     assert_eq!(wallpaper_surfaces(Area::Chat).count(), 8);

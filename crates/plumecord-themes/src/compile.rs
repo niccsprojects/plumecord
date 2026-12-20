@@ -65,6 +65,7 @@ pub struct Painted {
     pub fit: Fit,
     pub dim: f32,
     pub blur: u8,
+    pub animate: bool,
 }
 
 #[must_use]
@@ -97,6 +98,7 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
         fit,
         dim,
         blur,
+        animate: get("-animate") != Some("off"),
     })
 }
 
@@ -334,6 +336,9 @@ fn root(css: &mut String, theme: &Theme) {
             float(wallpaper.dim)
         ));
         lines.push(format!("--plumecord-wallpaper-blur: {}", wallpaper.blur));
+        if !wallpaper.animate {
+            lines.push("--plumecord-wallpaper-animate: off".to_owned());
+        }
     }
     for (name, gradient) in [
         ("background-gradient", theme.background_gradient),

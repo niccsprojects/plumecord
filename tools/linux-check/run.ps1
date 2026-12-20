@@ -13,7 +13,10 @@ if (-not $Steps) {
         'cargo xtask sunbird plugins-test'
     ) -join ' && '
 }
+$cpus = [Math]::Max(1, [int][Math]::Floor([Environment]::ProcessorCount / 2))
 docker run --rm `
+    --cpus=$cpus `
+    --cpu-shares=256 `
     -v "${repo}:/work" `
     -v plumecord-linux-target:/work/target `
     -v plumecord-linux-modules-target:/work/modules/target `

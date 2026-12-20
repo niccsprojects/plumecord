@@ -145,6 +145,50 @@ fn age(path: &Path, seconds_ago: u64) {
 }
 
 #[test]
+fn only_known_image_types_pass() {
+    for (bytes, kind) in [
+        (&b"GIF89a\x10\x00\x10\x00\x80\x00\x00"[..], Kind::Gif),
+        (&b"RIFF\x24\x00\x00\x00WEBPVP8 "[..], Kind::Webp),
+    ] {
+        assert_eq!(sniff(bytes), Some(kind));
+        assert!(prepare(bytes, (512, 512), 0.0, 0).is_err());
+    }
+    let refused: [&[u8]; 6] = [
+        b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00",
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>",
+        b"<?xml version=\"1.0\"?><svg/>",
+        b"\x89PNG\r\n",
+        b"\xff\xd8",
+        b"",
+    ];
+    for bytes in refused {
+        assert_eq!(sniff(bytes), None);
+        assert_eq!(dimensions(bytes), Err(ImageError::Type));
+        assert_eq!(prepare(bytes, (512, 512), 0.0, 0), Err(ImageError::Type));
+    }
+    let pixels = gradient(48, 32);
+    let png = rgb_png(48, 32, &pixels);
+    let jpeg = jpeg_of(48, 32, &pixels, false);
+    let progressive = jpeg_of(48, 32, &pixels, true);
+    assert_eq!(sniff(&png), Some(Kind::Png));
+    assert_eq!(sniff(&jpeg), Some(Kind::Jpeg));
+    for bytes in [&png, &jpeg, &progressive] {
+        assert_eq!(dimensions(bytes), Ok((48, 32)));
+        let prepared = prepare(bytes, (512, 512), 0.0, 0).unwrap();
+        assert_eq!((prepared.width, prepared.height), (48, 32));
+        assert_eq!(prepared.pixels.len(), 48 * 32 * 4);
+        assert!(
+            prepared
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255)
+        );
+    }
+}
+
+#[test]
 fn dimension_bomb_is_refused_before_decoding() {
     let before = decodes();
     let idat = chunk(*b"IDAT", &[0x78, 0x01, 0x03, 0x00, 0, 0, 0, 1]);
@@ -294,8 +338,8 @@ fn same_bucket_is_decoded_once() {
     let (_temp, dirs) = setup();
     let sha = store(&rgb_png(1200, 900, &gradient(1200, 900)), &dirs);
     let before = decodes();
-    let first = cached(&sha, (1000, 700), 7, &dirs, &[]).unwrap();
-    let second = cached(&sha, (1020, 760), 5, &dirs, &[]).unwrap();
+    let first = cached(&sha, (1000, 700), 7, false, &dirs, &[]).unwrap();
+    let second = cached(&sha, (1020, 760), 5, false, &dirs, &[]).unwrap();
     assert_eq!(decodes() - before, 1);
     assert_eq!(first, second);
     assert_eq!((first.width, first.height), (1024, 768));
@@ -308,15 +352,15 @@ fn same_bucket_is_decoded_once() {
         first.path.file_name().unwrap().to_str().unwrap(),
         format!("{sha}-1024x768-b05.png")
     );
-    let other = cached(&sha, (2000, 1200), 5, &dirs, &[]).unwrap();
+    let other = cached(&sha, (2000, 1200), 5, false, &dirs, &[]).unwrap();
     assert_ne!(other.path, first.path);
     assert_eq!(decodes() - before, 2);
     assert_eq!(
-        cached(&"0".repeat(64), (1000, 700), 0, &dirs, &[]),
+        cached(&"0".repeat(64), (1000, 700), 0, false, &dirs, &[]),
         Err(ImageError::Missing)
     );
     assert_eq!(
-        cached("../x", (1000, 700), 0, &dirs, &[]),
+        cached("../x", (1000, 700), 0, false, &dirs, &[]),
         Err(ImageError::Missing)
     );
     assert_eq!(step_blur(7), 5);
@@ -328,7 +372,7 @@ fn same_bucket_is_decoded_once() {
 fn damaged_cache_entry_is_rebuilt() {
     let (_temp, dirs) = setup();
     let sha = store(&rgb_png(300, 200, &noise(300 * 200 * 3, 3)), &dirs);
-    let Entry { path, .. } = cached(&sha, (300, 200), 0, &dirs, &[]).unwrap();
+    let Entry { path, .. } = cached(&sha, (300, 200), 0, false, &dirs, &[]).unwrap();
     let good = fs::read(&path).unwrap();
     let flip = |at: usize| {
         let mut bytes = good.clone();
@@ -351,7 +395,7 @@ fn damaged_cache_entry_is_rebuilt() {
         fs::write(&path, &damaged).unwrap();
         assert_eq!(load(&path), Err(ImageError::Damaged));
         let before = decodes();
-        let entry = cached(&sha, (300, 200), 0, &dirs, &[]).unwrap();
+        let entry = cached(&sha, (300, 200), 0, false, &dirs, &[]).unwrap();
         assert_eq!(decodes() - before, 1);
         assert_eq!(entry.path, path);
         assert_eq!(fs::read(&path).unwrap(), good);
@@ -364,9 +408,9 @@ fn damaged_cache_entry_is_rebuilt() {
 fn cache_is_trimmed_oldest_first() {
     let (_temp, dirs) = setup();
     let sha = store(&rgb_png(900, 900, &noise(900 * 900 * 3, 11)), &dirs);
-    let one = cached(&sha, (256, 256), 0, &dirs, &[]).unwrap();
-    let two = cached(&sha, (512, 512), 0, &dirs, &[]).unwrap();
-    let three = cached(&sha, (768, 768), 0, &dirs, &[]).unwrap();
+    let one = cached(&sha, (256, 256), 0, false, &dirs, &[]).unwrap();
+    let two = cached(&sha, (512, 512), 0, false, &dirs, &[]).unwrap();
+    let three = cached(&sha, (768, 768), 0, false, &dirs, &[]).unwrap();
     let cache = dirs.home.join("plumecord-themes").join("cache");
     let other = cache.join("notes.bin");
     fs::write(&other, vec![1; 4096]).unwrap();
@@ -377,7 +421,7 @@ fn cache_is_trimmed_oldest_first() {
     age(&two.path, 200);
     age(&three.path, 100);
     let before = decodes();
-    assert_eq!(cached(&sha, (256, 256), 0, &dirs, &[]).unwrap(), one);
+    assert_eq!(cached(&sha, (256, 256), 0, false, &dirs, &[]).unwrap(), one);
     assert_eq!(decodes(), before);
     let size = |entry: &Entry| fs::metadata(&entry.path).unwrap().len();
     trim(&dirs, size(&one) + size(&three), &[]);
@@ -400,9 +444,9 @@ fn cache_is_trimmed_oldest_first() {
 fn live_entries_are_never_trimmed() {
     let (_temp, dirs) = setup();
     let sha = store(&rgb_png(900, 900, &noise(900 * 900 * 3, 13)), &dirs);
-    let shown = cached(&sha, (256, 256), 0, &dirs, &[]).unwrap();
-    let fading = cached(&sha, (512, 512), 0, &dirs, &[]).unwrap();
-    let idle = cached(&sha, (768, 768), 0, &dirs, &[]).unwrap();
+    let shown = cached(&sha, (256, 256), 0, false, &dirs, &[]).unwrap();
+    let fading = cached(&sha, (512, 512), 0, false, &dirs, &[]).unwrap();
+    let idle = cached(&sha, (768, 768), 0, false, &dirs, &[]).unwrap();
     age(&shown.path, 300);
     age(&fading.path, 200);
     age(&idle.path, 100);

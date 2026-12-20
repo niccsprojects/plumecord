@@ -7,10 +7,10 @@ Subject: [PATCH] fix(plugin-harness): fire due timers when a scenario lets
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  crates/plugin-harness/src/app.rs     |  3 +-
- crates/plugin-harness/src/session.rs |  9 ++++-
+ crates/plugin-harness/src/session.rs | 11 +++-
  crates/runtime/src/wasm/imports.rs   |  3 +-
- crates/runtime/src/wasm/session.rs   | 49 ++++++++++++++++++++++++++++
- 4 files changed, 60 insertions(+), 4 deletions(-)
+ crates/runtime/src/wasm/session.rs   | 75 ++++++++++++++++++++++++++--
+ 4 files changed, 84 insertions(+), 8 deletions(-)
 
 diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
 index 03569ea9..07b2ad9c 100644
@@ -27,22 +27,31 @@ index 03569ea9..07b2ad9c 100644
  
     /// What a double tap on `message` starts, `None` when the plugin leaves
 diff --git a/crates/plugin-harness/src/session.rs b/crates/plugin-harness/src/session.rs
-index bd751ef6..abba80ff 100644
+index bd751ef6..d3370df8 100644
 --- a/crates/plugin-harness/src/session.rs
 +++ b/crates/plugin-harness/src/session.rs
-@@ -20,7 +20,10 @@ use phoenix_runtime::{
+@@ -20,7 +20,11 @@ use phoenix_runtime::{
     Code,
     Plugin,
     PluginState,
 -   wasm::session::settle,
 +   wasm::session::{
 +      elapse,
++      manual_time,
 +      settle,
 +   },
  };
  use phoenix_sigs::registry::{
     GatewayEntry,
-@@ -203,6 +206,10 @@ impl Session {
+@@ -171,6 +175,7 @@ impl Session {
+       }
+ 
+       RECORDER.run_as(host).map_err(Error::Calls)?;
++      manual_time();
+ 
+       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
+       let image = phoenix_runtime::target().map_err(start)?;
+@@ -203,6 +208,10 @@ impl Session {
        settle(SETTLE).then_some(()).ok_or(Error::Busy)
     }
  
@@ -75,17 +84,69 @@ index 8f855579..ba623303 100644
           .map_or(0, |since| {
              u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
-index e765c19a..12346cb3 100644
+index e765c19a..765bd447 100644
 --- a/crates/runtime/src/wasm/session.rs
 +++ b/crates/runtime/src/wasm/session.rs
-@@ -833,6 +833,55 @@ pub fn settle(limit: Duration) -> bool {
+@@ -759,7 +759,7 @@ impl Exec {
+ 
+    fn add(&self, wait: Duration, timer: Timer) {
+       static NEXT: AtomicU64 = AtomicU64::new(0);
+-      let at = Instant::now() + wait;
++      let at = clock() + wait;
+       lock(&self.timers).insert((at, NEXT.fetch_add(1, Ordering::Relaxed)), timer);
+       self.thread.unpark();
+    }
+@@ -770,7 +770,7 @@ impl Exec {
+       loop {
+          self.busy.store(true, Ordering::Release);
+          WORK.fetch_add(1, Ordering::AcqRel);
+-         let now = Instant::now();
++         let now = clock();
+          let (due, next) = {
+             let mut timers = lock(&self.timers);
+             let waiting = timers.split_off(&(now, u64::MAX));
+@@ -794,7 +794,7 @@ impl Exec {
+             continue;
+          }
+          self.busy.store(false, Ordering::Release);
+-         match next {
++         match next.filter(|_| MANUAL.get().is_none()) {
+             Some(at) => thread::park_timeout(at.saturating_duration_since(Instant::now())),
+             None => thread::park(),
+          }
+@@ -809,7 +809,13 @@ fn settled() -> bool {
+       return true;
+    };
+    let before = WORK.load(Ordering::Acquire);
+-   let quiet = lock(&exec.ready).is_empty() && !exec.busy.load(Ordering::Acquire) && {
++   let quiet = lock(&exec.ready).is_empty()
++      && !exec.busy.load(Ordering::Acquire)
++      && lock(&exec.timers)
++         .keys()
++         .next()
++         .is_none_or(|&(at, _)| at > clock())
++      && {
+       let pool = lock(&POOL_STATE.work);
+       pool.queue.is_empty() && pool.starting == 0 && pool.idle == pool.threads
+    };
+@@ -833,6 +839,67 @@ pub fn settle(limit: Duration) -> bool {
     }
  }
  
 +static SKEW: AtomicU64 = AtomicU64::new(0);
 +
++static MANUAL: OnceLock<Instant> = OnceLock::new();
++
 +pub(crate) fn skew() -> Duration {
 +   Duration::from_nanos(SKEW.load(Ordering::Acquire))
++}
++
++pub fn manual_time() {
++   MANUAL.get_or_init(Instant::now);
++}
++
++fn clock() -> Instant {
++   MANUAL.get().map_or_else(Instant::now, |&start| start + skew())
 +}
 +
 +#[must_use]
@@ -103,15 +164,17 @@ index e765c19a..12346cb3 100644
 +         let next = timers
 +            .keys()
 +            .next()
-+            .map(|&(at, _)| at.saturating_duration_since(Instant::now()));
++            .map(|&(at, _)| at.saturating_duration_since(clock()));
 +         let due = next.is_some_and(|next| next <= left);
 +         let wait = next.filter(|_| due).unwrap_or(left);
 +         left -= wait;
 +         SKEW.fetch_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX), Ordering::AcqRel);
-+         *timers = std::mem::take(&mut *timers)
-+            .into_iter()
-+            .map(|((at, id), timer)| ((at.checked_sub(wait).unwrap_or(at), id), timer))
-+            .collect();
++         if MANUAL.get().is_none() {
++            *timers = std::mem::take(&mut *timers)
++               .into_iter()
++               .map(|((at, id), timer)| ((at.checked_sub(wait).unwrap_or(at), id), timer))
++               .collect();
++         }
 +         if !due {
 +            return true;
 +         }
@@ -121,7 +184,7 @@ index e765c19a..12346cb3 100644
 +      while lock(&exec.timers)
 +         .keys()
 +         .next()
-+         .is_some_and(|&(at, _)| at <= Instant::now())
++         .is_some_and(|&(at, _)| at <= clock())
 +      {
 +         if Instant::now() >= deadline {
 +            return false;

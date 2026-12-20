@@ -87,6 +87,7 @@ pub struct Wallpaper {
     pub dim: f32,
     pub blur: u8,
     pub surfaces: f32,
+    pub animate: bool,
 }
 
 impl Default for Wallpaper {
@@ -99,6 +100,7 @@ impl Default for Wallpaper {
             dim: 0.0,
             blur: 0,
             surfaces: 0.8,
+            animate: true,
         }
     }
 }
@@ -795,6 +797,9 @@ fn wallpaper(r: &mut Reader, path: &[&str], value: &Value) -> Option<Wallpaper> 
             "fit" => wallpaper.fit = r.word(full, value).unwrap_or(wallpaper.fit),
             "dim" => wallpaper.dim = r.float(full, value, 0.0..=0.9).unwrap_or(wallpaper.dim),
             "blur" => wallpaper.blur = r.int(full, value, 0..=40).unwrap_or(wallpaper.blur),
+            "animate" => {
+                wallpaper.animate = r.check(full, value.as_bool()).unwrap_or(wallpaper.animate);
+            }
             "surfaces" => {
                 wallpaper.surfaces = r
                     .float(full, value, 0.3..=1.0)
@@ -1178,6 +1183,9 @@ fn wallpaper_section(out: &mut Out, theme: &Theme, image: Option<&[u8]>, kept: O
     lines.push(("dim", float(wallpaper.dim)));
     lines.push(("blur", number(wallpaper.blur)));
     lines.push(("surfaces", float(wallpaper.surfaces)));
+    if !wallpaper.animate {
+        lines.push(("animate", "false".to_owned()));
+    }
     let start = out.text.len();
     out.section("wallpaper", &lines, kept, &[]);
     if let Some(image) = image

@@ -13,6 +13,7 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
+use crate::anim::{self, ANIM_PIXELS, ANIM_SIDE, MAX_FRAMES, MAX_SHEET, SHEET_SIDE};
 use crate::store::{
     Dirs, MAX_IMAGE, folder, image_path, is_sha, plain_file, read_plain, write_atomic,
 };
@@ -24,11 +25,15 @@ pub const BUCKET: u32 = 256;
 pub const MAX_CACHE: u64 = 256 << 20;
 pub const BLURS: [u8; 6] = [0, 5, 10, 20, 30, 40];
 const MAX_DIM: u8 = 90;
-const MAX_ENTRY: usize = (DRAW_SIDE as usize).pow(2) * 3 + (1 << 20);
+const MAX_ENTRY: usize = 52 << 20;
 const MAX_SCANS: usize = 32;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG: &[u8] = b"\xff\xd8\xff";
+const GIF87: &[u8] = b"GIF87a";
+const GIF89: &[u8] = b"GIF89a";
+const STRIP: &[u8; 4] = b"plAN";
+const STRIP_FORMAT: u8 = 1;
 const IEND: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
 const SEAL: &[u8; 4] = b"plCK";
 const SEAL_FORMAT: u8 = 1;
@@ -44,11 +49,13 @@ thread_local! {
 pub enum Kind {
     Png,
     Jpeg,
+    Gif,
+    Webp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum ImageError {
-    #[error("The wallpaper is not a PNG or JPEG image")]
+    #[error("The wallpaper is not a PNG, JPEG, GIF or WebP image")]
     Type,
     #[error("The wallpaper is larger than 12 MB or 24 megapixels")]
     TooLarge,
@@ -72,6 +79,26 @@ pub struct Entry {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
+    pub strip: Option<Strip>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Strip {
+    pub columns: u32,
+    pub cell: (u32, u32),
+    pub delays: Vec<u16>,
+}
+
+impl Strip {
+    #[must_use]
+    pub fn origin(&self, frame: usize) -> (u32, u32) {
+        let frame = u32::try_from(frame % self.delays.len().max(1)).unwrap_or(0);
+        let columns = self.columns.max(1);
+        (
+            (frame % columns) * (self.cell.0 + 2) + 1,
+            (frame / columns) * (self.cell.1 + 2) + 1,
+        )
+    }
 }
 
 struct Rgb {
@@ -91,6 +118,10 @@ pub fn sniff(bytes: &[u8]) -> Option<Kind> {
         Some(Kind::Png)
     } else if bytes.starts_with(JPEG) {
         Some(Kind::Jpeg)
+    } else if bytes.starts_with(GIF87) || bytes.starts_with(GIF89) {
+        Some(Kind::Gif)
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some(Kind::Webp)
     } else {
         None
     }
@@ -100,6 +131,8 @@ pub fn dimensions(bytes: &[u8]) -> Result<(u32, u32), ImageError> {
     let (width, height) = match sniff(bytes).ok_or(ImageError::Type)? {
         Kind::Png => png_header(bytes),
         Kind::Jpeg => jpeg_header(bytes),
+        Kind::Gif => gif_header(bytes),
+        Kind::Webp => webp_header(bytes),
     }
     .ok_or(ImageError::Damaged)?;
     if width == 0 || height == 0 {
@@ -153,6 +186,7 @@ pub fn cached(
     sha: &str,
     size: (u32, u32),
     blur: u8,
+    animate: bool,
     dirs: &Dirs,
     live: &[PathBuf],
 ) -> Result<Entry, ImageError> {
@@ -162,22 +196,42 @@ pub fn cached(
     let dir = folder(&dirs.store())
         .and_then(|_| folder(&dirs.cache()))
         .map_err(|_| ImageError::Missing)?;
-    let path = dir.join(format!("{sha}-{}x{}-b{blur:02}.png", size.0, size.1));
-    if let Ok((width, height)) = load(&path).and_then(|bytes| dimensions(&bytes)) {
-        touch(&path);
-        return Ok(Entry {
-            path,
+    let moving = if animate { "-a" } else { "" };
+    let path = dir.join(format!(
+        "{sha}-{}x{}-b{blur:02}{moving}.png",
+        size.0, size.1
+    ));
+    if let Ok(entry) = load(&path).and_then(|bytes| {
+        let (width, height) = dimensions(&bytes)?;
+        Ok(Entry {
+            path: path.clone(),
             width,
             height,
-        });
+            strip: strip_of(&bytes),
+        })
+    }) {
+        touch(&path);
+        return Ok(entry);
     }
     let bytes = read_plain(&original, MAX_IMAGE).map_err(|error| match error.kind() {
         ErrorKind::FileTooLarge => ImageError::TooLarge,
         _ => ImageError::Missing,
     })?;
-    let rgb = prepare_rgb(&bytes, size, blur)?;
+    let sheet = animate
+        .then(|| sheet(&bytes, size, blur))
+        .flatten()
+        .and_then(|(rgb, strip)| {
+            let entry = seal(&rgb, Some(&strip)).ok()?;
+            (entry.len() <= MAX_ENTRY).then_some((rgb, strip, entry))
+        });
+    let (rgb, strip, entry) = if let Some((rgb, strip, entry)) = sheet {
+        (rgb, Some(strip), entry)
+    } else {
+        let rgb = prepare_rgb(&bytes, size, blur)?;
+        let entry = seal(&rgb, None)?;
+        (rgb, None, entry)
+    };
     drop(bytes);
-    let entry = seal(&rgb)?;
     write_atomic(&path, &entry).map_err(|_| ImageError::Missing)?;
     trim_dir(
         &dir,
@@ -188,7 +242,50 @@ pub fn cached(
         path,
         width: rgb.width,
         height: rgb.height,
+        strip,
     })
+}
+
+#[must_use]
+pub fn animated(sha: &str, dirs: &Dirs) -> bool {
+    image_path(sha, dirs)
+        .and_then(|path| read_plain(&path, MAX_IMAGE).ok())
+        .is_some_and(|bytes| moves(&bytes))
+}
+
+#[must_use]
+pub fn moves(bytes: &[u8]) -> bool {
+    sniff(bytes).is_some_and(|kind| anim::timeline(bytes, kind).is_some())
+}
+
+fn sheet(bytes: &[u8], target: (u32, u32), blur: u8) -> Option<(Rgb, Strip)> {
+    let kind = sniff(bytes)?;
+    let (width, height) = dimensions(bytes).ok()?;
+    if width > ANIM_SIDE || height > ANIM_SIDE || u64::from(width) * u64::from(height) > ANIM_PIXELS
+    {
+        return None;
+    }
+    let plan = anim::plan(&anim::timeline(bytes, kind)?)?;
+    let grid = anim::grid(scaled((width, height), target), plan.keep.len())?;
+    let radius = blur_radius(blur, target, grid.cell);
+    DECODES.with(|count| count.set(count.get() + 1));
+    let pixels = catch_unwind(AssertUnwindSafe(|| {
+        anim::sheet(bytes, kind, (width, height), &plan, &grid, radius)
+    }))
+    .ok()?
+    .ok()?;
+    Some((
+        Rgb {
+            width: grid.sheet.0,
+            height: grid.sheet.1,
+            pixels,
+        },
+        Strip {
+            columns: grid.columns,
+            cell: grid.cell,
+            delays: plan.delays,
+        },
+    ))
 }
 
 pub fn load(path: &Path) -> Result<Vec<u8>, ImageError> {
@@ -236,6 +333,7 @@ fn prepare_rgb(bytes: &[u8], size: (u32, u32), blur: u8) -> Result<Rgb, ImageErr
     let (pixels, channels) = catch_unwind(AssertUnwindSafe(|| match kind {
         Kind::Png => decode_png(bytes, width, height),
         Kind::Jpeg => decode_jpeg(bytes, width, height),
+        Kind::Gif | Kind::Webp => anim::first(bytes, kind, (width, height)),
     }))
     .map_err(|_| ImageError::Damaged)??;
     let mut rgb = downscale(&pixels, channels, (width, height), (out_w, out_h));
@@ -290,11 +388,49 @@ fn jpeg_header(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-const fn be16(bytes: &[u8]) -> u16 {
+fn gif_header(bytes: &[u8]) -> Option<(u32, u32)> {
+    let size = bytes.get(6..10)?;
+    Some((
+        u32::from(u16::from_le_bytes([size[0], size[1]])),
+        u32::from(u16::from_le_bytes([size[2], size[3]])),
+    ))
+}
+
+fn webp_header(bytes: &[u8]) -> Option<(u32, u32)> {
+    let le24 = |at: usize| {
+        bytes
+            .get(at..at + 3)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0]))
+    };
+    match bytes.get(12..16)? {
+        b"VP8X" => Some((le24(24)? + 1, le24(27)? + 1)),
+        b"VP8L" => {
+            if *bytes.get(20)? != 0x2f {
+                return None;
+            }
+            let b = bytes.get(21..25)?;
+            let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        b"VP8 " => {
+            if bytes.get(23..26)? != b"\x9d\x01\x2a" {
+                return None;
+            }
+            let b = bytes.get(26..30)?;
+            Some((
+                u32::from(u16::from_le_bytes([b[0], b[1]]) & 0x3fff),
+                u32::from(u16::from_le_bytes([b[2], b[3]]) & 0x3fff),
+            ))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) const fn be16(bytes: &[u8]) -> u16 {
     u16::from_be_bytes([bytes[0], bytes[1]])
 }
 
-const fn be32(bytes: &[u8]) -> u32 {
+pub(crate) const fn be32(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
@@ -391,7 +527,12 @@ fn blur_radius(blur: u8, target: (u32, u32), out: (u32, u32)) -> usize {
     usize::try_from(radius).unwrap_or(0)
 }
 
-fn downscale(src: &[u8], channels: usize, image: (u32, u32), out: (u32, u32)) -> Vec<u8> {
+pub(crate) fn downscale(
+    src: &[u8],
+    channels: usize,
+    image: (u32, u32),
+    out: (u32, u32),
+) -> Vec<u8> {
     let (width, height) = (image.0 as usize, image.1 as usize);
     let (out_w, out_h) = (out.0 as usize, out.1 as usize);
     let column: Vec<usize> = (0..width).map(|x| x * out_w / width).collect();
@@ -440,7 +581,7 @@ fn flush(sums: &mut [u64], per_column: &[u64], rows: u64, pixels: &mut Vec<u8>) 
     }
 }
 
-fn box_blur(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
+pub(crate) fn box_blur(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
     let mut line = Vec::new();
     for y in 0..height {
         blur_line(pixels, &mut line, y * width * 3, 3, width, radius);
@@ -489,7 +630,73 @@ fn blur_line(
     }
 }
 
-fn seal(rgb: &Rgb) -> Result<Vec<u8>, ImageError> {
+fn chunk(bytes: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) -> Result<(), ImageError> {
+    let len = u32::try_from(data.len()).map_err(|_| ImageError::TooLarge)?;
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&kind);
+    crc.update(data);
+    bytes.extend_from_slice(&len.to_be_bytes());
+    bytes.extend_from_slice(&kind);
+    bytes.extend_from_slice(data);
+    bytes.extend_from_slice(&crc.finalize().to_be_bytes());
+    Ok(())
+}
+
+fn strip_data(strip: &Strip) -> Option<Vec<u8>> {
+    let narrow = |value: u32| u16::try_from(value).ok().map(u16::to_be_bytes);
+    let mut data = vec![STRIP_FORMAT];
+    data.extend(narrow(strip.columns)?);
+    data.extend(narrow(strip.cell.0)?);
+    data.extend(narrow(strip.cell.1)?);
+    data.extend(u16::try_from(strip.delays.len()).ok()?.to_be_bytes());
+    data.extend(strip.delays.iter().flat_map(|delay| delay.to_be_bytes()));
+    Some(data)
+}
+
+fn strip_of(bytes: &[u8]) -> Option<Strip> {
+    let (sheet_w, sheet_h) = png_header(bytes)?;
+    let mut at = PNG.len();
+    let data = loop {
+        let head = bytes.get(at..at + 8)?;
+        let len = usize::try_from(be32(&head[..4])).ok()?;
+        if &head[4..8] == STRIP {
+            break bytes.get(at + 8..at + 8 + len)?;
+        }
+        if &head[4..8] == b"IEND" {
+            return None;
+        }
+        at = at.checked_add(12)?.checked_add(len)?;
+    };
+    let [format, c0, c1, w0, w1, h0, h1, n0, n1, rest @ ..] = data else {
+        return None;
+    };
+    let count = usize::from(u16::from_be_bytes([*n0, *n1]));
+    if *format != STRIP_FORMAT || rest.len() != count * 2 {
+        return None;
+    }
+    let strip = Strip {
+        columns: u32::from(u16::from_be_bytes([*c0, *c1])),
+        cell: (
+            u32::from(u16::from_be_bytes([*w0, *w1])),
+            u32::from(u16::from_be_bytes([*h0, *h1])),
+        ),
+        delays: rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
+            .collect(),
+    };
+    let rows = u32::try_from(count).ok()?.div_ceil(strip.columns.max(1));
+    let fits = strip.columns > 0
+        && strip.cell.0 > 0
+        && strip.cell.1 > 0
+        && u64::from(strip.columns) * u64::from(strip.cell.0 + 2) <= u64::from(sheet_w)
+        && u64::from(rows) * u64::from(strip.cell.1 + 2) <= u64::from(sheet_h);
+    (fits && (2..=MAX_FRAMES).contains(&count)).then_some(strip)
+}
+
+fn seal(rgb: &Rgb, strip: Option<&Strip>) -> Result<Vec<u8>, ImageError> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, rgb.width, rgb.height);
     encoder.set_color(ColorType::Rgb);
@@ -506,6 +713,13 @@ fn seal(rgb: &Rgb) -> Result<Vec<u8>, ImageError> {
         return Err(ImageError::Damaged);
     }
     bytes.truncate(bytes.len() - IEND.len());
+    if let Some(strip) = strip {
+        chunk(
+            &mut bytes,
+            *STRIP,
+            &strip_data(strip).ok_or(ImageError::TooLarge)?,
+        )?;
+    }
     let mut data = vec![SEAL_FORMAT];
     data.extend_from_slice(&Sha256::digest(&bytes));
     bytes.extend_from_slice(&u32::try_from(SEAL_DATA).unwrap_or(0).to_be_bytes());
@@ -536,8 +750,11 @@ fn sealed(bytes: &[u8]) -> bool {
         && data[0] == SEAL_FORMAT
         && data[1..] == Sha256::digest(body)[..]
         && sniff(body) == Some(Kind::Png)
-        && png_header(body)
-            .is_some_and(|(w, h)| (1..=DRAW_SIDE).contains(&w) && (1..=DRAW_SIDE).contains(&h))
+        && png_header(body).is_some_and(|(w, h)| {
+            (1..=SHEET_SIDE).contains(&w)
+                && (1..=SHEET_SIDE).contains(&h)
+                && u64::from(w) * u64::from(h) * 4 <= MAX_SHEET
+        })
 }
 
 fn touch(path: &Path) {

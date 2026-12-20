@@ -194,6 +194,12 @@ impl Seen {
     fn path(&mut self, path: &str, touched: &BTreeMap<String, Vec<String>>, cx: &Context) {
         let parts: Vec<&str> = path.split('/').collect();
         let category = match parts.as_slice() {
+            _ if Path::new(path).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
+            }) =>
+            {
+                "other"
+            }
             ["vendor", "sunbird.pin" | "sunbird"] | ["rust-toolchain.toml"] => "full",
             ["Cargo.toml" | "Cargo.lock"] | [".cargo", ..] => "workspace",
             ["deny.toml"] => "deny",
@@ -430,10 +436,8 @@ fn changed(root: &Path, base: &str) -> Result<(String, Vec<String>), XtaskError>
             &merge_base,
         ],
     )?;
-    let untracked = git(root, &["ls-files", "--others", "--exclude-standard"])?;
     let files: BTreeSet<String> = diff
         .lines()
-        .chain(untracked.lines())
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect();
@@ -706,6 +710,47 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn notes_inside_crates_modules_and_tools_run_only_the_cheap_checks() {
+        assert_eq!(
+            kinds(
+                &[
+                    "crates/plumecord-sdk/README.md",
+                    "modules/message-logger/NOTES.txt",
+                    "tools/linux-check/README.md",
+                    "patches/sunbird/README.md",
+                    "vendor/sunbird/README.md",
+                ],
+                &[]
+            ),
+            CHEAP
+        );
+    }
+
+    #[test]
+    fn changes_are_commits_since_the_base_and_tracked_edits_only() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let write = |path: &str| {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, path).unwrap();
+        };
+        write("crates/a/src/lib.rs");
+        write("crates/b/src/lib.rs");
+        git(root, &["init", "-q", "-b", "main"]).unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-q", "-m", "base"]).unwrap();
+        write("modules/m/src/lib.rs");
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-q", "-m", "next"]).unwrap();
+        std::fs::write(root.join("crates/b/src/lib.rs"), "edited").unwrap();
+        write("crates/c/README.md");
+        write("crates/c/src/lib.rs");
+        let (_, files) = changed(root, "HEAD~1").unwrap();
+        assert_eq!(files, ["crates/b/src/lib.rs", "modules/m/src/lib.rs"]);
     }
 
     #[test]
