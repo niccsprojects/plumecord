@@ -14,6 +14,7 @@ pub const SHEET_SIDE: u32 = 8192;
 pub const ANIM_SIDE: u32 = 4096;
 pub const ANIM_PIXELS: u64 = 8_388_608;
 pub const MIN_CELL: u32 = 480;
+pub const MAX_WORK: u64 = 1_500_000_000;
 pub const STEPS: [u16; 6] = [33, 42, 50, 67, 84, 100];
 const SLOW: u16 = 100;
 const LONGEST: u32 = 60_000;
@@ -54,6 +55,13 @@ pub fn plan(source: &[u16]) -> Option<Plan> {
         .map(|&step| merge(source, step))
         .find(|plan| plan.keep.len() <= MAX_FRAMES)
         .filter(|plan| plan.keep.len() > 1)
+}
+
+#[must_use]
+pub fn affordable(plan: &Plan, canvas: (u32, u32)) -> bool {
+    plan.keep.last().is_some_and(|last| {
+        (*last as u64 + 1) * u64::from(canvas.0) * u64::from(canvas.1) <= MAX_WORK
+    })
 }
 
 fn merge(source: &[u16], step: u16) -> Plan {
@@ -498,5 +506,24 @@ fn webp_frames(bytes: &[u8], canvas: (u32, u32), emit: &mut Emit) -> Result<(), 
             return Ok(());
         }
         index += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_WORK, Plan, affordable};
+
+    #[test]
+    fn decode_work_is_capped_per_sheet() {
+        let plan = |last: usize| Plan {
+            keep: vec![0, last],
+            delays: vec![50, 50],
+        };
+        let canvas = (4096, 2048);
+        let pixels = 4096 * 2048;
+        let fits = usize::try_from(MAX_WORK / pixels).unwrap();
+        assert!(affordable(&plan(fits - 1), canvas));
+        assert!(!affordable(&plan(fits), canvas));
+        assert!(affordable(&plan(1000), (64, 48)));
     }
 }

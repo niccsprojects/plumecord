@@ -192,7 +192,7 @@ fn gif_becomes_one_sealed_sheet() {
         entry
             .path
             .to_string_lossy()
-            .ends_with(&format!("{sha}-512x512-b00-a.png"))
+            .ends_with(&format!("{sha}-b00-a.png"))
     );
     let strip = entry.strip.clone().unwrap();
     assert_eq!(strip.delays, vec![50; 6]);
@@ -204,6 +204,25 @@ fn gif_becomes_one_sealed_sheet() {
     let again = cached(&sha, (512, 512), 0, true, &dirs, &[]).unwrap();
     assert_eq!(again, entry);
     assert_eq!(decodes() - before, 1);
+}
+
+#[test]
+fn resizing_reuses_one_sheet_for_every_window_size() {
+    let (_temp, dirs) = setup();
+    let sha = keep_image(&solid_gif((640, 360), 120, 4), &dirs).unwrap();
+    let before = decodes();
+    let first = cached(&sha, (512, 512), 0, true, &dirs, &[]).unwrap();
+    for size in [
+        (1280, 720),
+        (1920, 1080),
+        (2560, 1440),
+        (800, 600),
+        (3840, 2160),
+    ] {
+        assert_eq!(cached(&sha, size, 0, true, &dirs, &[]).unwrap(), first);
+    }
+    assert_eq!(decodes() - before, 1);
+    assert_eq!(fs::read_dir(dirs.cache()).unwrap().count(), 1);
 }
 
 #[test]

@@ -196,40 +196,41 @@ pub fn cached(
     let dir = folder(&dirs.store())
         .and_then(|_| folder(&dirs.cache()))
         .map_err(|_| ImageError::Missing)?;
-    let moving = if animate { "-a" } else { "" };
-    let path = dir.join(format!(
-        "{sha}-{}x{}-b{blur:02}{moving}.png",
-        size.0, size.1
-    ));
-    if let Ok(entry) = load(&path).and_then(|bytes| {
-        let (width, height) = dimensions(&bytes)?;
-        Ok(Entry {
-            path: path.clone(),
-            width,
-            height,
-            strip: strip_of(&bytes),
-        })
-    }) {
-        touch(&path);
-        return Ok(entry);
+    let still = |suffix: &str| {
+        dir.join(format!(
+            "{sha}-{}x{}-b{blur:02}{suffix}.png",
+            size.0, size.1
+        ))
+    };
+    let (moving, path) = if animate {
+        (
+            Some(dir.join(format!("{sha}-b{blur:02}-a.png"))),
+            still("-f"),
+        )
+    } else {
+        (None, still(""))
+    };
+    for known in moving.iter().chain([&path]) {
+        if let Ok(entry) = read_entry(known) {
+            touch(known);
+            return Ok(entry);
+        }
     }
     let bytes = read_plain(&original, MAX_IMAGE).map_err(|error| match error.kind() {
         ErrorKind::FileTooLarge => ImageError::TooLarge,
         _ => ImageError::Missing,
     })?;
-    let sheet = animate
-        .then(|| sheet(&bytes, size, blur))
-        .flatten()
-        .and_then(|(rgb, strip)| {
-            let entry = seal(&rgb, Some(&strip)).ok()?;
-            (entry.len() <= MAX_ENTRY).then_some((rgb, strip, entry))
-        });
-    let (rgb, strip, entry) = if let Some((rgb, strip, entry)) = sheet {
-        (rgb, Some(strip), entry)
+    let sheet = moving.and_then(|moving| {
+        let (rgb, strip) = sheet(&bytes, blur)?;
+        let entry = seal(&rgb, Some(&strip)).ok()?;
+        (entry.len() <= MAX_ENTRY).then_some((moving, rgb, strip, entry))
+    });
+    let (path, rgb, strip, entry) = if let Some((moving, rgb, strip, entry)) = sheet {
+        (moving, rgb, Some(strip), entry)
     } else {
         let rgb = prepare_rgb(&bytes, size, blur)?;
         let entry = seal(&rgb, None)?;
-        (rgb, None, entry)
+        (path, rgb, None, entry)
     };
     drop(bytes);
     write_atomic(&path, &entry).map_err(|_| ImageError::Missing)?;
@@ -246,6 +247,17 @@ pub fn cached(
     })
 }
 
+fn read_entry(path: &Path) -> Result<Entry, ImageError> {
+    let bytes = load(path)?;
+    let (width, height) = dimensions(&bytes)?;
+    Ok(Entry {
+        path: path.to_owned(),
+        width,
+        height,
+        strip: strip_of(&bytes),
+    })
+}
+
 #[must_use]
 pub fn animated(sha: &str, dirs: &Dirs) -> bool {
     image_path(sha, dirs)
@@ -255,19 +267,29 @@ pub fn animated(sha: &str, dirs: &Dirs) -> bool {
 
 #[must_use]
 pub fn moves(bytes: &[u8]) -> bool {
-    sniff(bytes).is_some_and(|kind| anim::timeline(bytes, kind).is_some())
+    sniff(bytes).is_some_and(|kind| timeline(bytes, kind).is_some())
 }
 
-fn sheet(bytes: &[u8], target: (u32, u32), blur: u8) -> Option<(Rgb, Strip)> {
+fn timeline(bytes: &[u8], kind: Kind) -> Option<Vec<u16>> {
+    catch_unwind(AssertUnwindSafe(|| anim::timeline(bytes, kind)))
+        .ok()
+        .flatten()
+}
+
+fn sheet(bytes: &[u8], blur: u8) -> Option<(Rgb, Strip)> {
     let kind = sniff(bytes)?;
     let (width, height) = dimensions(bytes).ok()?;
     if width > ANIM_SIDE || height > ANIM_SIDE || u64::from(width) * u64::from(height) > ANIM_PIXELS
     {
         return None;
     }
-    let plan = anim::plan(&anim::timeline(bytes, kind)?)?;
-    let grid = anim::grid(scaled((width, height), target), plan.keep.len())?;
-    let radius = blur_radius(blur, target, grid.cell);
+    let plan = anim::plan(&timeline(bytes, kind)?)?;
+    if !anim::affordable(&plan, (width, height)) {
+        return None;
+    }
+    let natural = scaled((width, height), (DRAW_SIDE, DRAW_SIDE));
+    let grid = anim::grid(natural, plan.keep.len())?;
+    let radius = blur_radius(blur, natural, grid.cell);
     DECODES.with(|count| count.set(count.get() + 1));
     let pixels = catch_unwind(AssertUnwindSafe(|| {
         anim::sheet(bytes, kind, (width, height), &plan, &grid, radius)

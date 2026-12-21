@@ -146,7 +146,7 @@ pub struct Theme {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FormatError {
-    #[error("The theme file is larger than 16 MB")]
+    #[error("The theme file is too large")]
     TooLarge,
     #[error("This is not a theme file")]
     NotText,

@@ -221,7 +221,7 @@ fn missing_format_is_not_a_theme() {
     );
     assert_eq!(
         FormatError::TooLarge.to_string(),
-        "The theme file is larger than 16 MB"
+        "The theme file is too large"
     );
     assert_eq!(
         FormatError::TooDeep.to_string(),

@@ -280,14 +280,15 @@ pub fn select(id: Option<&Id>, dirs: &Dirs, installed: Installed) -> Result<(), 
     let mut raw = raw_state(dirs)?;
     let before = raw.get("theme").and_then(Value::as_str).map(str::to_owned);
     let after = id.map(Id::to_string);
-    if before != after {
-        drop_look(dirs)?;
-    }
+    let moved = before != after;
     match after {
         Some(after) => raw.insert("theme".to_owned(), Value::String(after)),
         None => raw.remove("theme"),
     };
     save_state(&raw, dirs)?;
+    if moved {
+        drop_look(dirs)?;
+    }
     compile_active(dirs, installed)
 }
 

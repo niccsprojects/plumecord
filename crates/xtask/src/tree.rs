@@ -132,6 +132,18 @@ pub fn plan(
     }
 }
 
+fn refreshed(
+    series: &[(String, Vec<u8>)],
+    canonical: &[(String, Vec<u8>)],
+) -> Vec<(String, Vec<u8>)> {
+    series
+        .iter()
+        .zip(canonical)
+        .filter(|((_, now), (_, fresh))| now != fresh)
+        .map(|((file, _), (_, fresh))| (file.clone(), fresh.clone()))
+        .collect()
+}
+
 fn dir(name: &str) -> Result<PathBuf, XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     Ok(root.join("target/trees").join(name))
@@ -311,7 +323,7 @@ fn restore(backups: &Backups) {
 
 pub fn export(name: &str) -> Result<(), XtaskError> {
     let (dir, state) = load(name)?;
-    let (_, patch_dir, _) = paths()?;
+    let (_, patch_dir, pin) = paths()?;
     let _lock = export_lock()?;
     let plan = pending(name, &dir, &state)?;
     if plan.is_empty() {
@@ -319,12 +331,28 @@ pub fn export(name: &str) -> Result<(), XtaskError> {
         return Ok(());
     }
     let backups = write_plan(&patch_dir, &plan)?;
-    if let Err(err) = with_patched(&format!("export-{name}"), |_| Ok(())) {
-        restore(&backups);
-        return Err(XtaskError::Tree(format!(
-            "patches/sunbird with tree {name}'s patches does not apply, nothing was changed. Patches added by another task meet these: create a new tree, cherry-pick branch {}'s commits there, export that\n{err}",
-            branch(name)
-        )));
+    let canonical = match with_patched(&format!("export-{name}"), |tree| exported(&dir, tree, &pin))
+    {
+        Ok(canonical) => canonical,
+        Err(err) => {
+            restore(&backups);
+            return Err(XtaskError::Tree(format!(
+                "patches/sunbird with tree {name}'s patches does not apply, nothing was changed. Patches added by another task meet these: create a new tree, cherry-pick branch {}'s commits there, export that\n{err}",
+                branch(name)
+            )));
+        }
+    };
+    let series = list_patches(&patch_dir)?
+        .iter()
+        .map(|path| {
+            let bytes = fs::read(path).map_err(io_err(path.display().to_string()))?;
+            Ok((file_name(path), bytes))
+        })
+        .collect::<Result<Vec<_>, XtaskError>>()?;
+    for (file, bytes) in refreshed(&series, &canonical) {
+        let path = patch_dir.join(&file);
+        fs::write(&path, bytes).map_err(io_err(path.display().to_string()))?;
+        println!("refreshed {file}");
     }
     save(
         &dir,
@@ -533,5 +561,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, XtaskError::Tree(_)));
+    }
+
+    #[test]
+    fn export_refreshes_a_later_patch_that_only_applies_with_an_offset() {
+        let series = exported(&[
+            ("0001-feat-a.patch", "a"),
+            ("0002-feat-b.patch", "b at line 393"),
+        ]);
+        let canonical = exported(&[
+            ("0001-feat-a.patch", "a"),
+            ("0002-feat-b-renamed.patch", "b at line 287"),
+        ]);
+        assert_eq!(
+            refreshed(&series, &canonical),
+            [("0002-feat-b.patch".to_owned(), b"b at line 287".to_vec())]
+        );
+        assert_eq!(refreshed(&canonical, &canonical), Vec::new());
     }
 }
