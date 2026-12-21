@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:23:11 +0100
+Subject: [PATCH] fix(sigs): find favorite media's 18 argument renderer and its
+ poster sites
+
+---
+ crates/runtime-desktop/src/favorite_media.rs  | 17 +++--
+ crates/sigs/src/locate/favorite_media.rs      | 68 ++++++++++++-------
+ crates/sigs/src/locate/favorite_media/flow.rs | 23 ++++++-
+ 3 files changed, 80 insertions(+), 28 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index e942c2ae..74f59770 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -79,6 +79,7 @@ type RenderFn = unsafe extern "C" fn(
+    usize,
+    u8,
+    usize,
++   usize,
+ ) -> usize;
+ /// `(builder, clickable, captures)`, the captures holding the `MediaItem`
+ /// second.
+@@ -167,8 +168,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let _ = FOUND.set(found);
+    // Installation runs before Discord starts its threads, and each locator
+    // checks the ABI its detour below takes.
+-   // SAFETY: the renderer reads exactly seventeen arguments, three of them
+-   // floats, a byte flag in the thirteenth, and the MediaItem animation.
++   // SAFETY: the renderer reads seventeen arguments, or eighteen with a byte
++   // before the last from 101989, three of them floats, a byte flag in the
++   // thirteenth, and the MediaItem animation. A seventeen argument renderer
++   // ignores the eighteenth the detour forwards.
+    if let Some(orig) = unsafe {
+       crate::hook_sret(
+          image,
+@@ -737,8 +740,14 @@ extern "C" fn render(
+    a14: usize,
+    a15: usize,
+    a16: u8,
+-   context: usize,
++   a17: usize,
++   a18: usize,
+ ) -> usize {
++   let context = if FOUND.get().is_some_and(|found| found.render_args == 18) {
++      a18
++   } else {
++      a17
++   };
+    let play = if play == 0
+       && !item.is_null()
+       && ENABLED.load(Ordering::Acquire)
+@@ -761,7 +770,7 @@ extern "C" fn render(
+    let result = unsafe {
+       RENDER.wait()(
+          message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12, play, a14, a15,
+-         a16, context,
++         a16, a17, a18,
+       )
+    };
+    RENDERING_MEDIA.set(outer);
+diff --git a/crates/sigs/src/locate/favorite_media.rs b/crates/sigs/src/locate/favorite_media.rs
+index a513b1f4..4208ed70 100644
+--- a/crates/sigs/src/locate/favorite_media.rs
++++ b/crates/sigs/src/locate/favorite_media.rs
+@@ -72,6 +72,7 @@ pub struct FavoriteMedia {
+    pub embed_animated_call: usize,
+    pub animated_test:       AnimatedTest,
+    pub render:              usize,
++   pub render_args:         u8,
+    pub clickable:           usize,
+    pub click_flag:          ClickFlag,
+    pub animation:           usize,
+@@ -327,7 +328,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
+    };
+    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
+    let video = video_star(ix, abi, accessory, animated).ok();
+-   let render = attachment_renderer(ix, animation)?;
++   let (render, render_args) = attachment_renderer(ix, animation)?;
+    let poster = video
+       .as_ref()
+       .and_then(|video| poster_star(ix, abi, render, video).ok());
+@@ -352,6 +353,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
+          Err(()) => AnimatedTest::Extension,
+       },
+       render,
++      render_args,
+       clickable,
+       click_flag,
+       animation,
+@@ -641,7 +643,9 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
+ 
+ /// The render's `into_any(out, root)` calls on its return slot each follow
+ /// a `children` call. The animated branch's pushes the accessory from the
+-/// selector's `out` slot; the player branch's never reads it.
++/// selector's `out` slot; the player branch's never reads it. 101989 also
++/// finishes an early placeholder, whose last call before it takes no child
++/// slot.
+ fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
+    let mut player = Vec::new();
+    let mut animated = 0;
+@@ -658,13 +662,17 @@ fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
+       if (earlier.index..last.index).any(|n| body.slot(n) == Some(out)) {
+          animated += 1;
+       } else {
+-         player.push((body.code[call.index].ip(), last.target));
++         let child = matches!(last.int(2), Some(Val::Frame(_)));
++         player.push((body.code[call.index].ip(), last.target, child));
+       }
+    }
+    if animated != 1 {
+       return Err(format!("{animated} animated video finishes"));
+    }
+-   let (finish, children) = crate::one("video player finish", &player)?;
++   if player.len() > 1 {
++      player.retain(|&(_, _, child)| child);
++   }
++   let (finish, children, _) = crate::one("video player finish", &player)?;
+    Ok((
+       at_usize(finish)?,
+       children.ok_or("video children call has no target")?,
+@@ -750,15 +758,17 @@ fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
+    Ok((target, format, render.start))
+ }
+ 
+-/// Discord's attachment media renderer. Its thirteenth argument asks for
+-/// animated playback, the only route to the animated component that draws the
+-/// GIF star; without it every item becomes a plain image.
+-fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<usize> {
+-   Ok(ix
++/// Discord's attachment media renderer and how many arguments it takes. Its
++/// thirteenth argument asks for animated playback, the only route to the
++/// animated component that draws the GIF star; without it every item becomes
++/// a plain image.
++fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<(usize, u8)> {
++   let found = ix
+       .literal(b"media-{}")
+-      .filter(|func| renderer_abi(ix, *func, animation))
+-      .one("attachment media renderer")?
+-      .start)
++      .iter()
++      .filter_map(|func| Some((func.start, renderer_abi(ix, *func, animation)?)))
++      .collect::<Vec<_>>();
++   crate::one("attachment media renderer", &found)
+ }
+ 
+ /// The renderer's media wrapper takes `!playing` as its first byte argument:
+@@ -832,8 +842,9 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<(usize, C
+ 
+ /// The renderer takes seventeen arguments, three of them floats: it reads the
+ /// last from the stack, a byte from the thirteenth (the playback flag) and
+-/// tests the `MediaItem`'s optional animation.
+-fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
++/// tests the `MediaItem`'s optional animation. 101989 adds a byte before the
++/// last, making eighteen.
++fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<u8> {
+    let (ints, play) = match ix.isa {
+       Isa::X86_64 { win64: true } => (17, 0x68),
+       _ => (14, 0x20),
+@@ -852,12 +863,16 @@ fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
+          reads_play |= at + offset == play && matches!(step.native, Native::X86(Mnemonic::Mov));
+       }
+    });
+-   reads_play
+-      && locate::stack_arity(ix, &func) == Some(ints)
+-      && steps.iter().any(|s| {
+-         matches!(s.op, Op::CmpMem { offset, size: 8, value: u64::MAX, .. }
+-            if usize::try_from(offset).ok() == Some(animation))
+-      })
++   let tests_animation = steps.iter().any(|s| {
++      matches!(s.op, Op::CmpMem { offset, size: 8, value: u64::MAX, .. }
++         if usize::try_from(offset).ok() == Some(animation))
++   });
++   let args = match locate::stack_arity(ix, &func)?.checked_sub(ints)? {
++      0 => 17,
++      1 => 18,
++      _ => return None,
++   };
++   (reads_play && tests_animation).then_some(args)
+ }
+ 
+ /// The selector `(out, window, metadata, id, format, allowed, selected,
+@@ -1296,6 +1311,8 @@ fn video_builder_call(ix: &Index<'_>, body: &Body, flow: &Flow) -> Found<usize>
+ 
+ /// Where the renderer's cover gets its last child, see [`cover`]. 2.0.100825
+ /// builds the cover in a helper the renderer calls, which loads the id.
++/// 101989 names a second node after the cover in another helper, which adds
++/// it no node child.
+ fn play_cover(ix: &Index<'_>, abi: Abi, body: &Body, flow: &Flow, shared: usize) -> Found<usize> {
+    let inline = cover_id(ix, abi, flow, shared).and_then(|id| cover(body, flow, id));
+    if inline.is_ok() {
+@@ -1315,18 +1332,23 @@ fn play_cover(ix: &Index<'_>, abi: Abi, body: &Body, flow: &Flow, shared: usize)
+       .collect::<Vec<_>>();
+    helpers.sort_unstable();
+    helpers.dedup();
+-   let sites = helpers
++   let mut sites = helpers
+       .into_iter()
+       .filter_map(|helper| {
+          let body = Body::at(ix, abi, helper)?;
+          let flow = body.flow(ix);
+-         cover(&body, &flow, cover_id(ix, abi, &flow, shared).ok()?).ok()
++         let id = cover_id(ix, abi, &flow, shared).ok()?;
++         let site = cover(&body, &flow, id).ok()?;
++         Some((site, site as u64 != body.code[flow.calls[id].index].ip()))
+       })
+       .collect::<Vec<_>>();
+    if sites.is_empty() {
+       return inline;
+    }
+-   only(sites, "play cover helpers")
++   if sites.len() > 1 {
++      sites.retain(|&(_, child)| child);
++   }
++   only(sites, "play cover helpers").map(|(site, _)| site)
+ }
+ 
+ const PLAY_COVER: &[u8] = b"attachment-play-cover";
+diff --git a/crates/sigs/src/locate/favorite_media/flow.rs b/crates/sigs/src/locate/favorite_media/flow.rs
+index e1195fa8..d6a5ba43 100644
+--- a/crates/sigs/src/locate/favorite_media/flow.rs
++++ b/crates/sigs/src/locate/favorite_media/flow.rs
+@@ -314,7 +314,10 @@ impl Body {
+    }
+ 
+    /// Follows values through the body in order. Control flow is not
+-   /// merged: after a jump or return only callee-saved registers keep theirs.
++   /// merged: after a jump or return only callee-saved registers keep theirs,
++   /// or the registers every forward branch to the next instruction agreed on
++   /// when one did (101989 moves the video component's register in a branch
++   /// that returns early).
+    #[expect(clippy::too_many_lines, reason = "one pass over each instruction kind")]
+    pub fn flow(&self, ix: &Index<'_>) -> Flow {
+       let abi = self.abi;
+@@ -329,7 +332,24 @@ impl Body {
+       }
+       let mut flow = Flow::default();
+       let mut info = InstructionInfoFactory::new();
++      let mut entries = HashMap::<u64, HashMap<Register, Val>>::new();
++      let mut exited = false;
+       for (n, insn) in self.code.iter().enumerate() {
++         if exited && let Some(regs) = entries.get(&insn.ip()) {
++            state.regs.clone_from(regs);
++         }
++         exited = false;
++         if matches!(
++            insn.flow_control(),
++            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
++         ) && insn.near_branch_target() > insn.ip()
++         {
++            let regs = &state.regs;
++            entries
++               .entry(insn.near_branch_target())
++               .and_modify(|kept| kept.retain(|reg, val| regs.get(reg) == Some(val)))
++               .or_insert_with(|| regs.clone());
++         }
+          let depth = self.depth.get(n).copied().flatten();
+          // A struct built in the frame is often filled through a register
+          // holding its address.
+@@ -564,6 +584,7 @@ impl Body {
+             FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
+          ) {
+             state.regs.retain(|reg, _| abi.saved.contains(reg));
++            exited = true;
+          }
+       }
+       flow

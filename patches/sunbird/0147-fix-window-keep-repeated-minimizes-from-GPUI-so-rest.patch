@@ -7,13 +7,13 @@ Subject: [PATCH] fix(window): keep repeated minimizes from GPUI so restored
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  crates/ui-desktop/src/lib.rs      |   1 +
- crates/ui-desktop/src/minimize.rs | 184 ++++++++++++++++++++++++++++++
+ crates/ui-desktop/src/minimize.rs | 317 ++++++++++++++++++++++++++++++
  crates/ui-desktop/src/webview.rs  |   1 +
- 3 files changed, 186 insertions(+)
+ 3 files changed, 319 insertions(+)
  create mode 100644 crates/ui-desktop/src/minimize.rs
 
 diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
-index 1596b0c3..44f11693 100644
+index 7d7c518b..242cff18 100644
 --- a/crates/ui-desktop/src/lib.rs
 +++ b/crates/ui-desktop/src/lib.rs
 @@ -9,6 +9,7 @@
@@ -26,10 +26,10 @@ index 1596b0c3..44f11693 100644
  #[cfg(windows)] mod windows;
 diff --git a/crates/ui-desktop/src/minimize.rs b/crates/ui-desktop/src/minimize.rs
 new file mode 100644
-index 00000000..875d0a0b
+index 00000000..8aea3811
 --- /dev/null
 +++ b/crates/ui-desktop/src/minimize.rs
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,317 @@
 +use std::{
 +   cell::RefCell,
 +   ffi::c_void,
@@ -37,10 +37,17 @@ index 00000000..875d0a0b
 +};
 +
 +const WM_SIZE: u32 = 0x0005;
++const WM_ENABLE: u32 = 0x000A;
++const WM_QUERYOPEN: u32 = 0x0013;
 +const WM_NCDESTROY: u32 = 0x0082;
++const WM_SYSCOMMAND: u32 = 0x0112;
++const SC_MINIMIZE: usize = 0xF020;
++const SC_RESTORE: usize = 0xF120;
 +const SIZE_MINIMIZED: usize = 1;
 +const GWLP_WNDPROC: i32 = -4;
++const GW_OWNER: u32 = 4;
 +const REMEMBERED: usize = 64;
++const LISTED: usize = 12;
 +
 +type Handle = *mut c_void;
 +
@@ -56,6 +63,17 @@ index 00000000..875d0a0b
 +      lparam: isize,
 +   ) -> isize;
 +   fn DefWindowProcW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
++   fn EnumWindows(each: unsafe extern "system" fn(Handle, isize) -> i32, data: isize) -> i32;
++   fn GetWindowThreadProcessId(window: Handle, pid: *mut u32) -> u32;
++   fn GetWindow(window: Handle, relation: u32) -> Handle;
++   fn IsWindowEnabled(window: Handle) -> i32;
++   fn IsWindowVisible(window: Handle) -> i32;
++   fn IsIconic(window: Handle) -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn GetCurrentProcessId() -> u32;
 +}
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,14 +158,118 @@ index 00000000..875d0a0b
 +}
 +
 +fn is_gpui(window: Handle) -> bool {
-+   let mut class = [0u16; 32];
-+   let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), 32) };
-+   usize::try_from(len).is_ok_and(|len| {
-+      class[..len.min(32)]
-+         .iter()
-+         .copied()
-+         .eq("Zed::Window".encode_utf16())
-+   })
++   class_name(window) == "Zed::Window"
++}
++
++fn class_name(window: Handle) -> String {
++   let mut class = [0u16; 64];
++   let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), 64) };
++   usize::try_from(len).map_or_else(
++      |_| String::new(),
++      |len| String::from_utf16_lossy(&class[..len.min(64)]),
++   )
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Command {
++   Minimize,
++   Restore,
++   Other,
++}
++
++const fn command(wparam: usize) -> Command {
++   match wparam & 0xFFF0 {
++      SC_MINIMIZE => Command::Minimize,
++      SC_RESTORE => Command::Restore,
++      _ => Command::Other,
++   }
++}
++
++struct Search {
++   main:  Handle,
++   pid:   u32,
++   found: Vec<String>,
++}
++
++unsafe extern "system" fn each_window(window: Handle, data: isize) -> i32 {
++   let search = unsafe { &mut *(data as *mut Search) };
++   let mut pid = 0;
++   unsafe { GetWindowThreadProcessId(window, &raw mut pid) };
++   if pid != search.pid || ptr::eq(window, search.main) || unsafe { IsWindowEnabled(window) } == 0 {
++      return 1;
++   }
++   let owned = ptr::eq(unsafe { GetWindow(window, GW_OWNER) }, search.main);
++   let visible = unsafe { IsWindowVisible(window) } != 0;
++   if owned || visible {
++      let tags = match (owned, visible) {
++         (true, true) => " owned",
++         (true, false) => " owned hidden",
++         _ => "",
++      };
++      search.found.push(format!("{}{tags}", class_name(window)));
++   }
++   i32::from(search.found.len() < LISTED)
++}
++
++fn enabled_windows(main: Handle) -> String {
++   let mut search = Search {
++      main,
++      pid: unsafe { GetCurrentProcessId() },
++      found: Vec::new(),
++   };
++   unsafe { EnumWindows(each_window, (&raw mut search) as isize) };
++   if search.found.is_empty() {
++      "none".to_owned()
++   } else {
++      search.found.join(", ")
++   }
++}
++
++fn state(window: Handle) -> &'static str {
++   if unsafe { IsIconic(window) } == 0 {
++      "shown"
++   } else {
++      "minimized"
++   }
++}
++
++fn note_before(window: Handle, message: u32, wparam: usize) {
++   match message {
++      WM_ENABLE if wparam == 0 => {
++         log::warn!(
++            "window: disabled while {}, enabled windows: {}",
++            state(window),
++            enabled_windows(window)
++         );
++      },
++      WM_ENABLE => log::info!("window: enabled while {}", state(window)),
++      WM_SYSCOMMAND => {
++         match command(wparam) {
++            Command::Minimize => log::info!("window: minimize asked"),
++            Command::Restore if unsafe { IsWindowEnabled(window) } == 0 => {
++               log::warn!(
++                  "window: restore asked while disabled, enabled windows: {}",
++                  enabled_windows(window)
++               );
++            },
++            Command::Restore => log::info!("window: restore asked"),
++            Command::Other => {},
++         }
++      },
++      _ => {},
++   }
++}
++
++fn note_after(window: Handle, message: u32, wparam: usize, result: isize) {
++   match message {
++      WM_QUERYOPEN if result == 0 => {
++         log::warn!("window: GPUI refused to leave the minimized state");
++      },
++      WM_SYSCOMMAND if command(wparam) == Command::Restore && unsafe { IsIconic(window) } != 0 => {
++         log::warn!("window: still minimized after a restore request");
++      },
++      _ => {},
++   }
 +}
 +
 +unsafe extern "system" fn size_guard(
@@ -194,7 +316,10 @@ index 00000000..875d0a0b
 +      },
 +      Step::Pass => {},
 +   }
-+   unsafe { CallWindowProcW(proc, window, message, wparam, lparam) }
++   note_before(window, message, wparam);
++   let result = unsafe { CallWindowProcW(proc, window, message, wparam, lparam) };
++   note_after(window, message, wparam, result);
++   result
 +}
 +
 +#[cfg(test)]
@@ -213,16 +338,24 @@ index 00000000..875d0a0b
 +      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Minimized);
 +      assert_eq!(sizes.size(SIZE_RESTORED), Step::Restored { repeats: 0 });
 +   }
++
++   #[test]
++   fn system_commands_ignore_the_low_bits_windows_sets() {
++      assert_eq!(command(SC_RESTORE), Command::Restore);
++      assert_eq!(command(SC_RESTORE | 0x2), Command::Restore);
++      assert_eq!(command(SC_MINIMIZE | 0x1), Command::Minimize);
++      assert_eq!(command(0xF060), Command::Other);
++   }
 +}
 diff --git a/crates/ui-desktop/src/webview.rs b/crates/ui-desktop/src/webview.rs
-index 4c016657..850c1688 100644
+index cea04b80..aaecc46e 100644
 --- a/crates/ui-desktop/src/webview.rs
 +++ b/crates/ui-desktop/src/webview.rs
-@@ -82,6 +82,7 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
+@@ -84,6 +84,7 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
        // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
        // which the hook may rewrite before the thread dispatches it.
        let msg = unsafe { &mut *(lparam as *mut Msg) };
 +      crate::minimize::guard(msg.hwnd);
-       if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam) {
-          // Taken: Discord gets nothing to dispatch.
-          msg.message = WM_NULL;
+       let taken = match msg.message {
+          WM_KEYDOWN if msg.wparam == VK_ESCAPE && crate::take_input(crate::Input::Escape) => true,
+          WM_KEYDOWN | WM_SYSKEYDOWN => take_key(msg.wparam, msg.lparam),

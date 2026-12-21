@@ -87,7 +87,22 @@ fn codegen_macro_carries_grants_and_version() {
     ));
     assert!(code.contains("version: \"1.2.3\""));
     assert!(code.contains("author: \"Ana, Ben\""));
-    assert!(code.contains("enabled: false)]"));
+}
+
+#[test]
+fn a_module_with_a_toggle_on_by_default_starts_by_default() {
+    assert!(generated().contains("enabled: true)]"));
+}
+
+#[test]
+fn a_planned_toggle_on_by_default_does_not_start_the_module() {
+    let manifest = MANIFEST
+        .replace("default = true", "default = false")
+        .replace(
+            "default = false\nstatus = \"planned\"",
+            "default = true\nstatus = \"planned\"",
+        );
+    assert!(codegen(&parse(&manifest).unwrap()).contains("enabled: false)]"));
 }
 
 #[test]

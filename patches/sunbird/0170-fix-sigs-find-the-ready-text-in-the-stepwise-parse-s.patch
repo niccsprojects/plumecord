@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:23:53 +0100
+Subject: [PATCH] fix(sigs): find the ready text in the stepwise parse's reader
+
+---
+ crates/sigs/src/locate/ready.rs | 96 ++++++++++++++++++++++++++-------
+ 1 file changed, 76 insertions(+), 20 deletions(-)
+
+diff --git a/crates/sigs/src/locate/ready.rs b/crates/sigs/src/locate/ready.rs
+index ac54f5ae..774e4a27 100644
+--- a/crates/sigs/src/locate/ready.rs
++++ b/crates/sigs/src/locate/ready.rs
+@@ -5,8 +5,10 @@ use crate::{
+    index::{
+       Func,
+       Index,
++      Isa,
+       Op,
+       Reg,
++      Step,
+       Value,
+       flow,
+    },
+@@ -55,15 +57,16 @@ pub fn supplemental_text(ix: &Index<'_>, handler: usize) -> Found<usize> {
+    Ok(first)
+ }
+ 
+-/// The session's READY parse for text under 2 MB, `fn(out, ptr, len) -> out`:
+-/// the caller of [`ready_parse`] that stores the text it takes into its reader
+-/// as it opens.
+ pub fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
+    let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
+    let len = ix.isa.slot_arg(1).ok_or("no length argument register")?;
++   let field = text_field(ix.isa, &parse.head(HEAD), ptr);
+    parse
+       .callers()
+-      .filter(|func| stores_text(func, ptr, len))
++      .filter(|func| {
++         stores_text(func, ptr, len)
++            || field.is_some_and(|at| text_field(ix.isa, &func.head(HEAD), ptr) == Some(at))
++      })
+       .one("READY text parse")
+       .map(|func| func.start)
+ }
+@@ -73,7 +76,7 @@ pub fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct ReadySource {
+    /// The handler, a future's poll `fn(out, self, cx) -> out` that passes the
+-   /// text to [`ready_text`].
++   /// text, or the reader it stored the text in, to [`ready_text`].
+    pub handler: usize,
+    /// `fn(&Arc<Frame>) -> &str`. Discord reads READY's text through it again
+    /// after the parse to hydrate guilds from the spans the parse recorded.
+@@ -81,7 +84,7 @@ pub struct ReadySource {
+ }
+ 
+ /// The caller of [`ready_text`] at `text` and the call whose result it passes
+-/// as the text.
++/// as the text, or the leaf call whose returned text it stores.
+ pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
+    let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
+    let ret = ix.isa.ret();
+@@ -94,31 +97,84 @@ pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
+       let Some(at) = steps.iter().position(|step| step.at == site) else {
+          continue;
+       };
+-      let Some(call) = steps[..at].iter().rposition(flow::calls) else {
+-         continue;
+-      };
+-      let Op::Call(source) = steps[call].op else {
+-         continue;
+-      };
+-      let mut fed = false;
+-      flow::follow(ix.isa, &steps[call + 1..=at], ret, |step, holds| {
+-         if step.at == site {
+-            fed = holds(ptr);
++      if let Some(call) = steps[..at].iter().rposition(flow::calls)
++         && let Op::Call(source) = steps[call].op
++      {
++         let mut fed = false;
++         flow::follow(ix.isa, &steps[call + 1..=at], ret, |step, holds| {
++            if step.at == site {
++               fed = holds(ptr);
++            }
++         });
++         if fed {
++            found.push((caller.start, source));
++            continue;
++         }
++      }
++      for (call, step) in steps.iter().enumerate() {
++         if let Op::Call(source) = step.op
++            && stores_returned(ix.isa, &steps[call + 1..])
++            && ix.func(source).is_ok_and(|func| func.calls().is_empty())
++         {
++            found.push((caller.start, source));
+          }
+-      });
+-      if fed {
+-         found.push((caller.start, source));
+       }
+    }
+    let (handler, text) = crate::only(found, "READY text source")?;
+    Ok(ReadySource { handler, text })
+ }
+ 
++fn stores_returned(isa: Isa, steps: &[Step]) -> bool {
++   let len = match isa {
++      Isa::X86_64 { .. } => 2,
++      Isa::Aarch64 | Isa::Thumb2 => 1,
++   };
++   let end = steps.iter().position(flow::calls).unwrap_or(steps.len());
++   stored_pair(&steps[..end], isa.ret(), len)
++}
++
++fn text_field(isa: Isa, steps: &[Step], arg: Reg) -> Option<isize> {
++   let mut loaded = Vec::new();
++   let mut found = None;
++   flow::follow(isa, steps, arg, |step, holds| {
++      if found.is_some() {
++         return;
++      }
++      match step.op {
++         Op::LoadPair {
++            base,
++            offset,
++            size: 8,
++            ..
++         } if holds(base) => found = Some(offset),
++         Op::Load {
++            base,
++            offset,
++            size: 8,
++            ..
++         } if holds(base) => {
++            found = if loaded.contains(&(offset - 8)) {
++               Some(offset - 8)
++            } else {
++               loaded.contains(&(offset + 8)).then_some(offset)
++            };
++            loaded.push(offset);
++         },
++         _ => {},
++      }
++   });
++   found
++}
++
+ /// Whether `func` stores `ptr` and `len` as it got them to adjacent words.
+ fn stores_text(func: &Func<'_>, ptr: Reg, len: Reg) -> bool {
++   stored_pair(&func.head(HEAD), ptr, len)
++}
++
++fn stored_pair(steps: &[Step], ptr: Reg, len: Reg) -> bool {
+    let mut live = 1_u32 << ptr | 1 << len;
+    let mut stored = Vec::<(Reg, Reg, isize)>::new();
+-   for step in func.head(HEAD) {
++   for step in steps {
+       let mut store = |value: Reg, base: Reg, offset: isize| {
+          if live & 1 << value != 0 {
+             stored.push((value, base, offset));

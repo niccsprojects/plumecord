@@ -12,7 +12,11 @@ pub fn codegen(module: &Module) -> String {
     let mut out = String::new();
     toggle_set(&mut out, &toggles);
     host(&mut out, &toggles);
-    module_macro(&mut out, module);
+    module_macro(
+        &mut out,
+        module,
+        toggles.iter().any(|toggle| toggle.default),
+    );
     out
 }
 
@@ -115,7 +119,7 @@ fn host(out: &mut String, toggles: &[&Toggle]) {
     );
 }
 
-fn module_macro(out: &mut String, module: &Module) {
+fn module_macro(out: &mut String, module: &Module, starts: bool) {
     let grants = module
         .grants
         .iter()
@@ -126,7 +130,7 @@ fn module_macro(out: &mut String, module: &Module) {
         out,
         "macro_rules! module {{
     ($(tags: $tags:path,)? $(settings: $settings:ident,)? impl $($rest:tt)*) => {{
-        #[::sunbird_sdk::plugin($(tags: $tags,)? $(settings: $settings,)? grants: [{grants}], description: {}, version: {}, author: {}, enabled: false)]
+        #[::sunbird_sdk::plugin($(tags: $tags,)? $(settings: $settings,)? grants: [{grants}], description: {}, version: {}, author: {}, enabled: {starts})]
         impl $($rest)*
     }};
 }}",

@@ -8,16 +8,21 @@ Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  Cargo.lock                                    |  48 +-
  crates/runtime-desktop/Cargo.toml             |   3 +
- crates/runtime-desktop/src/elements/layout.rs |   2 +-
- .../runtime-desktop/src/gpui/themes/editor.rs |  44 +-
- .../src/gpui/themes/editor_page.rs            |   2 +
- crates/runtime-desktop/src/gpui/themes/tab.rs |  74 +++-
- .../runtime-desktop/src/gpui/themes/work.rs   | 106 ++++-
- crates/runtime-desktop/src/os.rs              |  44 ++
+ crates/runtime-desktop/src/elements/layout.rs |  72 +-
+ crates/runtime-desktop/src/elements/path.rs   |   2 +
+ crates/runtime-desktop/src/gpui/themes.rs     |   5 +-
+ .../runtime-desktop/src/gpui/themes/editor.rs |  53 +-
+ .../src/gpui/themes/editor_page.rs            |   3 +
+ .../src/gpui/themes/preview.rs                |  40 +-
+ crates/runtime-desktop/src/gpui/themes/tab.rs | 338 +++++++-
+ .../runtime-desktop/src/gpui/themes/work.rs   | 390 ++++++++-
+ crates/runtime-desktop/src/modal.rs           |   3 +
+ crates/runtime-desktop/src/os.rs              |  50 +-
  crates/runtime-desktop/src/redraw.rs          |   1 +
- crates/runtime-desktop/src/wallpaper.rs       | 415 ++++++++++++++++--
- crates/ui-desktop/src/lib.rs                  |   2 +-
- 11 files changed, 696 insertions(+), 45 deletions(-)
+ crates/runtime-desktop/src/wallpaper.rs       | 739 +++++++++++++++++-
+ crates/ui-desktop/src/lib.rs                  |  19 +-
+ crates/ui-desktop/src/webview.rs              |  14 +-
+ 16 files changed, 1667 insertions(+), 113 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
 index 72b4f304..f127439b 100644
@@ -143,10 +148,94 @@ index b813a32c..d81d5891 100644
  [lints]
  workspace = true
 diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
-index 9302f710..2e77f58d 100644
+index 9302f710..1077377b 100644
 --- a/crates/runtime-desktop/src/elements/layout.rs
 +++ b/crates/runtime-desktop/src/elements/layout.rs
-@@ -615,7 +615,7 @@ fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Optio
+@@ -481,6 +481,11 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
+    {
+       boxed.style.linear_background(gradient);
+    }
++   if let Some(host) = crate::wallpaper::host() {
++      unstack(depth, own == Some(host), || {
++         base.as_ref().map(|boxed| &boxed.style)
++      });
++   }
+    let Some((sheet, since)) = styled else {
+       return;
+    };
+@@ -502,6 +507,71 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
+    });
+ }
+ 
++const VEILED: u8 = 12;
++const SOLID: f32 = 0.995;
++const CLEAR: f32 = 0.005;
++const SAME: f32 = 0.004;
++
++fn rgb([hue, saturation, light, _]: [f32; 4]) -> [f32; 3] {
++   let reach = saturation * light.min(1.0 - light);
++   let part = |shift: f32| {
++      let at = (shift + hue * 12.0).rem_euclid(12.0);
++      light - reach * (at - 3.0).min(9.0 - at).clamp(-1.0, 1.0)
++   };
++   [part(0.0), part(8.0), part(4.0)]
++}
++
++fn alike(a: [f32; 4], b: [f32; 4]) -> bool {
++   (a[3] - b[3]).abs() <= SAME
++      && rgb(a)
++         .iter()
++         .zip(rgb(b))
++         .all(|(a, b)| (a - b).abs() <= SAME)
++}
++
++fn veiled(under: Option<[f32; 4]>, own: Option<[f32; 4]>) -> (Option<[f32; 4]>, bool) {
++   match own {
++      None => (under, false),
++      Some(fill) if fill[3] >= SOLID => (None, false),
++      Some(fill) if fill[3] <= CLEAR => (under, false),
++      Some(fill) => {
++         let stacked = under.is_some_and(|under| alike(under, fill));
++         (if stacked { under } else { Some(fill) }, stacked)
++      },
++   }
++}
++
++fn unstack<'a>(depth: usize, hosts: bool, style: impl FnOnce() -> Option<&'a Style>) {
++   let _ = FRAMES.try_with(|frames| {
++      let Ok(mut frames) = frames.try_borrow_mut() else {
++         return;
++      };
++      let parent = depth
++         .checked_sub(1)
++         .and_then(|parent| frames.get(parent))
++         .copied()
++         .unwrap_or_default();
++      let level = match parent.level {
++         0 => u8::from(hosts),
++         level => level.saturating_add(1),
++      };
++      let mut veil = parent.veil;
++      if (1..=VEILED).contains(&level)
++         && let Some(style) = style()
++      {
++         let (next, stacked) = veiled(veil, style.solid());
++         if stacked {
++            style.solid_background([0.0; 4]);
++         }
++         veil = next;
++      }
++      if let Some(frame) = frames.get_mut(depth) {
++         frame.level = level;
++         frame.veil = veil;
++      }
++   });
++}
++
+ /// Runs `apply` for each rule that matches the `Div` whose frame is `depth`,
+ /// once the frame has what the `Div` adds to the path: the elements inside it
+ /// need that of a sheet without container rules too. The rules in effect and
+@@ -615,7 +685,7 @@ fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Optio
     if ending == Target::Before
        && let Some(own) = stack.name(len - 1)
     {
@@ -155,11 +244,55 @@ index 9302f710..2e77f58d 100644
     }
     if !content.is_empty() {
        let mut text = gpui::str_to_any(content)?;
+diff --git a/crates/runtime-desktop/src/elements/path.rs b/crates/runtime-desktop/src/elements/path.rs
+index fe76522a..3086ab05 100644
+--- a/crates/runtime-desktop/src/elements/path.rs
++++ b/crates/runtime-desktop/src/elements/path.rs
+@@ -132,6 +132,8 @@ pub struct Frame {
+    pub names:  NameSet,
+    /// Whether a `::before` and an `::after` were added to its children.
+    pub added:  [bool; 2],
++   pub level:  u8,
++   pub veil:   Option<[f32; 4]>,
+ }
+ 
+ /// The deepest path read.
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index 71c18900..e02570d7 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -27,7 +27,6 @@ pub(super) use tab::{
+    peek_pill,
+    render_tab,
+ };
+-pub(crate) use work::load_saved;
+ pub(super) use work::{
+    Act,
+    act,
+@@ -35,6 +34,10 @@ pub(super) use work::{
+    reload,
+    switched,
+ };
++pub(crate) use work::{
++   adjust_ended,
++   load_saved,
++};
+ 
+ const MAX_FILE: usize = phoenix_themes::import::MAX_THEME_BYTES;
+ const TOO_LARGE: &str = "larger than 1 MB";
 diff --git a/crates/runtime-desktop/src/gpui/themes/editor.rs b/crates/runtime-desktop/src/gpui/themes/editor.rs
-index 7645ef92..a1212f50 100644
+index 7645ef92..fb4a492c 100644
 --- a/crates/runtime-desktop/src/gpui/themes/editor.rs
 +++ b/crates/runtime-desktop/src/gpui/themes/editor.rs
-@@ -412,6 +412,8 @@ pub(in crate::gpui) enum Edit {
+@@ -27,6 +27,7 @@ use plumecord_themes::{
+       low_contrast,
+       resolve,
+    },
++   framing::Framing,
+    mapping::{
+       Cap,
+       Support,
+@@ -412,10 +413,13 @@ pub(in crate::gpui) enum Edit {
     Hide(&'static str),
     PickImage,
     RemoveImage,
@@ -168,7 +301,12 @@ index 7645ef92..a1212f50 100644
     Area(Area),
     Fit(Fit),
     Dim(f32),
-@@ -681,6 +683,7 @@ fn apply(theme: &mut Theme, edit: &Edit) -> bool {
+    Blur(u8),
++   Frame(Framing),
+    Surfaces(f32),
+    Blend,
+    Gradient(Option<Gradient>),
+@@ -681,6 +685,7 @@ fn apply(theme: &mut Theme, edit: &Edit) -> bool {
              .collect();
        },
        Edit::RemoveImage => theme.wallpaper = None,
@@ -176,7 +314,21 @@ index 7645ef92..a1212f50 100644
        Edit::Area(area) => wallpaper(theme, &|wallpaper| wallpaper.area = *area),
        Edit::Fit(fit) => wallpaper(theme, &|wallpaper| wallpaper.fit = *fit),
        Edit::Dim(dim) => wallpaper(theme, &|wallpaper| wallpaper.dim = dim.clamp(0.0, 0.9)),
-@@ -1302,7 +1305,11 @@ fn megabytes(bytes: u64) -> u64 {
+@@ -694,6 +699,13 @@ fn apply(theme: &mut Theme, edit: &Edit) -> bool {
+             wallpaper.surfaces = share.clamp(0.3, 1.0);
+          });
+       },
++      Edit::Frame(framing) => {
++         let framing = framing.settled();
++         wallpaper(theme, &|wallpaper| {
++            wallpaper.zoom = framing.zoom;
++            wallpaper.focus = framing.focus;
++         });
++      },
+       Edit::Gradient(gradient) => theme.background_gradient = *gradient,
+       Edit::Angle(angle) => {
+          if let Some(gradient) = theme.background_gradient.as_mut() {
+@@ -1302,7 +1314,11 @@ fn megabytes(bytes: u64) -> u64 {
  
  fn wallpaper_bytes(theme: &Theme) -> Option<u64> {
     let sha = theme.wallpaper.as_ref()?.image.as_deref()?;
@@ -189,7 +341,7 @@ index 7645ef92..a1212f50 100644
     Some(std::fs::metadata(path).ok()?.len())
  }
  
-@@ -1474,18 +1481,36 @@ fn delete(slug: String) {
+@@ -1474,18 +1490,36 @@ fn delete(slug: String) {
  }
  
  fn pick_image() {
@@ -230,7 +382,7 @@ index 7645ef92..a1212f50 100644
              let needs_preview = with_editor(|editor, lists, look| {
                 with_image(&mut editor.draft.theme, sha);
                 editor.restage(lists, look);
-@@ -1526,6 +1551,7 @@ pub(super) fn act(edit: Edit) {
+@@ -1526,6 +1560,7 @@ pub(super) fn act(edit: Edit) {
        Edit::Duplicate(id) => duplicate(id),
        Edit::Delete(slug) => delete(slug),
        Edit::PickImage => pick_image(),
@@ -238,7 +390,7 @@ index 7645ef92..a1212f50 100644
        Edit::Details(slug) => {
           let mut ui = work::ui();
           ui.details = (ui.details.as_deref() != Some(slug.as_str())).then_some(slug);
-@@ -2159,11 +2185,11 @@ mod tests {
+@@ -2159,11 +2194,11 @@ mod tests {
     fn refused_image_toasts_and_changes_nothing() {
        let home = home("refused");
        let dirs = home_dirs(&home);
@@ -255,10 +407,10 @@ index 7645ef92..a1212f50 100644
        let cut = home.join("cut.png");
        std::fs::write(&cut, &PNG[..40]).expect("written");
 diff --git a/crates/runtime-desktop/src/gpui/themes/editor_page.rs b/crates/runtime-desktop/src/gpui/themes/editor_page.rs
-index 67fa9284..a5db51ff 100644
+index 67fa9284..b138cf72 100644
 --- a/crates/runtime-desktop/src/gpui/themes/editor_page.rs
 +++ b/crates/runtime-desktop/src/gpui/themes/editor_page.rs
-@@ -1004,6 +1004,8 @@ impl Page<'_> {
+@@ -1004,10 +1004,13 @@ impl Page<'_> {
           let acts = WallActs {
              pick:     edit(Edit::PickImage),
              remove:   edit(Edit::RemoveImage),
@@ -267,19 +419,175 @@ index 67fa9284..a5db51ff 100644
              area:     |area| edit(Edit::Area(area)),
              fit:      |fit| edit(Edit::Fit(fit)),
              dim:      |dim| edit(Edit::Dim(dim)),
+             blur:     |blur| edit(Edit::Blur(blur)),
++            frame:    |framing| edit(Edit::Frame(framing)),
+             surfaces: Some(|share| edit(Edit::Surfaces(share))),
+          };
+          let behind = self.editor.paint.chat;
+diff --git a/crates/runtime-desktop/src/gpui/themes/preview.rs b/crates/runtime-desktop/src/gpui/themes/preview.rs
+index d50ff3b1..c3ca8e39 100644
+--- a/crates/runtime-desktop/src/gpui/themes/preview.rs
++++ b/crates/runtime-desktop/src/gpui/themes/preview.rs
+@@ -1,12 +1,14 @@
+ use phoenix_themes::Color;
+ use plumecord_themes::{
+    derive::resolve,
++   framing::Framing,
+    mapping::slot,
+    theme::{
+       Area,
+       Fit,
+       Panels,
+       Theme,
++      Wallpaper,
+    },
+    tokens::TOKENS,
+ };
+@@ -119,7 +121,10 @@ pub(super) fn paint(theme: &Theme) -> Paint {
+          color("titlebar.background", "background-base-lowest"),
+          window,
+       ),
+-      rail:         plain(color("server-list.background", "background-base-lowest")),
++      rail:         over(
++         color("server-list.background", "background-base-lowest"),
++         window,
++      ),
+       channels:     over(color("sidebar.background", "background-base-lower"), window),
+       user_panel:   over(color("sidebar.user-panel", "background-base-lower"), window),
+       chat:         over(color("chat.background", "background-base-low"), true),
+@@ -217,8 +222,16 @@ fn placed(fit: Fit, image: (f32, f32), area: (f32, f32)) -> Option<(f32, f32)> {
+          let scale = area.1 * 0.6 / image.1;
+          Some((image.0 * scale, image.1 * scale))
+       },
+-      Fit::Cover | Fit::Tile => Some(cover(image, area)),
++      Fit::Cover | Fit::Tile | Fit::Custom => Some(cover(image, area)),
++   }
++}
++
++pub(super) fn framing_of(wallpaper: &Wallpaper) -> Framing {
++   Framing {
++      zoom:  wallpaper.zoom,
++      focus: wallpaper.focus,
+    }
++   .settled()
+ }
+ 
+ fn px(value: u32) -> f32 {
+@@ -230,11 +243,17 @@ fn px(value: u32) -> f32 {
+ pub(super) fn wall_layer(
+    b: &Builder,
+    thumb: &Thumb,
+-   fit: Fit,
+-   dim: f32,
++   wallpaper: &Wallpaper,
+    area: (f32, f32),
+ ) -> Option<RawDiv> {
++   let (fit, dim) = (wallpaper.fit, wallpaper.dim.clamp(0.0, 0.9));
+    let image = (px(thumb.size.0), px(thumb.size.1));
++   let framing = framing_of(wallpaper);
++   let (zoom, focus) = if fit == Fit::Custom {
++      (framing.zoom, framing.focus)
++   } else {
++      (1.0, (0.5, 0.5))
++   };
+    let mut picture = image_styled(&thumb.asset, |s| {
+       s.set(s.at.position, ABSOLUTE);
+       s.float(s.at.flex_shrink, 0.0);
+@@ -243,10 +262,11 @@ pub(super) fn wall_layer(
+          s.lengths(&s.at.size, fraction(1.0));
+          return;
+       };
+-      s.length(s.at.inset[0], fraction(0.5));
+-      s.length(s.at.inset[3], fraction(0.5));
+-      s.length(s.at.margin[0], gpui_px(-height / 2.0));
+-      s.length(s.at.margin[3], gpui_px(-width / 2.0));
++      let (width, height) = (width * zoom, height * zoom);
++      s.length(s.at.inset[0], fraction(focus.1));
++      s.length(s.at.inset[3], fraction(focus.0));
++      s.length(s.at.margin[0], gpui_px(-height * focus.1));
++      s.length(s.at.margin[3], gpui_px(-width * focus.0));
+       s.length(s.at.size[0], gpui_px(width));
+       s.length(s.at.size[1], gpui_px(height));
+    })?;
+@@ -453,6 +473,7 @@ mod tests {
+       let solid = paint(&theme);
+       theme.wallpaper = Some(Wallpaper {
+          image: Some("ab".repeat(32)),
++         area: Area::Chat,
+          dim: 0.3,
+          surfaces: 0.5,
+          ..Wallpaper::default()
+@@ -467,7 +488,8 @@ mod tests {
+       theme.wallpaper.as_mut().expect("set").area = Area::Window;
+       let window = paint(&theme);
+       assert!(window.channels[3] < solid.channels[3]);
+-      assert!((window.rail[3] - solid.rail[3]).abs() < f32::EPSILON);
++      assert!((window.rail[3] - solid.rail[3] * 0.5).abs() < 0.01);
++      assert!((chat.rail[3] - solid.rail[3]).abs() < f32::EPSILON);
+       theme.wallpaper.as_mut().expect("set").image = None;
+       assert_eq!(paint(&theme).wall, None);
+    }
 diff --git a/crates/runtime-desktop/src/gpui/themes/tab.rs b/crates/runtime-desktop/src/gpui/themes/tab.rs
-index 75a2de10..8dd8fe27 100644
+index 75a2de10..814164c6 100644
 --- a/crates/runtime-desktop/src/gpui/themes/tab.rs
 +++ b/crates/runtime-desktop/src/gpui/themes/tab.rs
-@@ -22,6 +22,7 @@ use plumecord_themes::{
+@@ -8,6 +8,7 @@ use phoenix_themes::{
+    color::Hsla as Hsl,
+ };
+ use plumecord_themes::{
++   framing::Framing,
+    store::{
+       Id,
+       OldTheme,
+@@ -17,11 +18,15 @@ use plumecord_themes::{
+       Fit,
+       Theme,
+       Wallpaper,
++      ZOOM,
+    },
+    wallpaper::{
        BLURS,
++      SOFT,
++      soft,
        step_blur,
     },
 +   wallpaper_engine::Offer,
  };
  
  use super::{
-@@ -102,7 +103,14 @@ const ADD_HELP: &str = "A .theme.toml file, a link to one, or the text of a them
+@@ -36,6 +41,7 @@ use super::{
+       Paint,
+       START,
+       add_tile,
++      framing_of,
+       label,
+       sized,
+       styled,
+@@ -53,9 +59,12 @@ use super::{
+       Entry,
+       HEX_FIELD,
+       Lists,
++      Reframe,
+       SAVING,
++      SCREEN,
+       Ui,
+       add_cleared,
++      adjust_now,
+       font_options,
+       hex_shown,
+       holds,
+@@ -90,6 +99,10 @@ use crate::{
+       color_to_hsla,
+    },
+    modal,
++   os::{
++      DesktopOs as _,
++      Os,
++   },
+ };
+ 
+ const SECTION_GAP: f32 = 24.0;
+@@ -102,7 +115,17 @@ const ADD_HELP: &str = "A .theme.toml file, a link to one, or the text of a them
  const ADD_PLACEHOLDER: &str = "https://\u{2026} or paste a theme";
  pub(super) const NO_INPUT: &str = "This Discord build can't draw a text box here";
  pub(super) const HEX_PLACEHOLDER: &str = "#rrggbb";
@@ -292,10 +600,34 @@ index 75a2de10..8dd8fe27 100644
 +const ENGINE_LEFT_OUT: &str = "Scene, web and application wallpapers can't be used in Discord";
 +const VIDEO_LATER: &str = "Video wallpapers come in a later update";
 +const ENGINE_ROWS: usize = 30;
++const ADJUST_HELP: &str = "Drag to move, scroll to zoom";
++const ZOOMS: usize = 71;
++const PLACES: usize = 41;
  const NO_WALLPAPERS: &str = "Wallpapers are off on this Discord build";
  pub(super) const NO_FONTS: &str = "Font changes are off on this Discord build";
  pub(super) const FONT_NOTE: &str = "Text already on screen changes after Discord restarts";
-@@ -866,6 +874,8 @@ fn wallpaper_card(b: &Builder, ui: &Ui, lists: &Lists, merged: &Theme, paint: &P
+@@ -845,15 +868,11 @@ fn thumbnail(b: &Builder, ui: &Ui, behind: Hsla, wallpaper: Option<&Wallpaper>)
+          }
+       },
+       Some(wallpaper) => {
+-         if let Some(layer) = ui.thumb.as_ref().and_then(|thumb| {
+-            wall_layer(
+-               b,
+-               thumb,
+-               wallpaper.fit,
+-               wallpaper.dim.clamp(0.0, 0.9),
+-               (158.0, 88.0),
+-            )
+-         }) {
++         if let Some(layer) = ui
++            .thumb
++            .as_ref()
++            .and_then(|thumb| wall_layer(b, thumb, wallpaper, (158.0, 88.0)))
++         {
+             frame = b.push_div(frame, layer);
+          }
+       },
+@@ -866,10 +885,13 @@ fn wallpaper_card(b: &Builder, ui: &Ui, lists: &Lists, merged: &Theme, paint: &P
     let acts = WallActs {
        pick:     Act::PickImage,
        remove:   Act::RemoveImage,
@@ -304,7 +636,12 @@ index 75a2de10..8dd8fe27 100644
        area:     Act::Area,
        fit:      Act::Fit,
        dim:      Act::Dim,
-@@ -886,6 +896,8 @@ fn wallpaper_card(b: &Builder, ui: &Ui, lists: &Lists, merged: &Theme, paint: &P
+       blur:     Act::Blur,
++      frame:    Act::Frame,
+       surfaces: None,
+    };
+    let body = wallpaper_block(b, ui, on, merged, paint.chat, &acts);
+@@ -886,10 +908,13 @@ fn wallpaper_card(b: &Builder, ui: &Ui, lists: &Lists, merged: &Theme, paint: &P
  pub(super) struct WallActs {
     pub pick:     Act,
     pub remove:   Act,
@@ -313,7 +650,12 @@ index 75a2de10..8dd8fe27 100644
     pub area:     fn(Area) -> Act,
     pub fit:      fn(Fit) -> Act,
     pub dim:      fn(f32) -> Act,
-@@ -931,6 +943,15 @@ pub(super) fn wallpaper_block(
+    pub blur:     fn(u8) -> Act,
++   pub frame:    fn(Framing) -> Act,
+    pub surfaces: Option<fn(f32) -> Act>,
+ }
+ 
+@@ -931,6 +956,15 @@ pub(super) fn wallpaper_block(
           acts.pick.clone()
        }),
     );
@@ -329,8 +671,15 @@ index 75a2de10..8dd8fe27 100644
     if wallpaper.is_some() {
        buttons = button(
           b,
-@@ -944,6 +965,10 @@ pub(super) fn wallpaper_block(
-    let side = push_line(b, side, IMAGE_NOTE, b.theme.muted, FINE_PX);
+@@ -941,9 +975,16 @@ pub(super) fn wallpaper_block(
+       );
+    }
+    let side = b.push_div(b.v_stack(8.0), buttons);
+-   let side = push_line(b, side, IMAGE_NOTE, b.theme.muted, FINE_PX);
++   let mut side = push_line(b, side, IMAGE_NOTE, b.theme.muted, FINE_PX);
++   if wallpaper.is_some() && ui.soft {
++      side = push_line(b, side, SOFT, b.theme.muted, FINE_PX);
++   }
     let mut body = b.v_stack(16.0);
     body = b.push_div(body, b.push_div(top, side));
 +   if ui.engine.found && ui.engine.open {
@@ -340,7 +689,118 @@ index 75a2de10..8dd8fe27 100644
     if let Some(wallpaper) = wallpaper {
        body = b.push_div(body, b.divider());
        let mut lines = b.v_stack(12.0);
-@@ -1029,6 +1054,21 @@ pub(super) fn wallpaper_block(
+@@ -972,23 +1013,97 @@ pub(super) fn wallpaper_block(
+          ("Fill", Fit::Cover),
+          ("Fit", Fit::Contain),
+          ("Center", Fit::Center),
++         ("Custom", Fit::Custom),
+       ];
+-      lines = b.push_div(
+-         lines,
+-         control_line(
++      let custom = wallpaper.fit == Fit::Custom;
++      let mut fit = b.h_row(8.0, false);
++      fit = b.push_div(
++         fit,
++         segmented(
+             b,
+-            "Fit",
+-            112.0,
+-            false,
+-            segmented(
+-               b,
+-               fits
+-                  .into_iter()
+-                  .map(|(name, fit)| (name, wallpaper.fit == fit, live((acts.fit)(fit))))
+-                  .collect(),
+-            ),
++            fits
++               .into_iter()
++               .map(|(name, fit)| (name, wallpaper.fit == fit, live((acts.fit)(fit))))
++               .collect(),
+          ),
+       );
++      if custom && modal::can_peek() {
++         fit = button(
++            b,
++            fit,
++            "plumecord-theme-adjust",
++            "Adjust",
++            live(Act::Adjust(Reframe::Start)),
++         );
++      }
++      lines = b.push_div(lines, control_line(b, "Fit", 112.0, false, fit));
++      if custom {
++         let framing = framing_of(wallpaper);
++         let span = ZOOM.1 - ZOOM.0;
++         let places = (PLACES - 1) as f32;
++         let zooms = (ZOOMS - 1) as f32;
++         lines = b.push_div(
++            lines,
++            control_line(
++               b,
++               "Zoom",
++               112.0,
++               true,
++               slider(
++                  b,
++                  &Slider {
++                     count: ZOOMS,
++                     at:    stop((framing.zoom - ZOOM.0) / span, ZOOMS),
++                     marks: &[(0, "50%"), (10, "100%"), (ZOOMS - 1, "400%")],
++                     tint:  None,
++                  },
++                  |at| {
++                     live((acts.frame)(Framing {
++                        zoom: (at as f32 / zooms).mul_add(span, ZOOM.0),
++                        ..framing
++                     }))
++                  },
++               ),
++            ),
++         );
++         for (name, ends, across) in [
++            ("Left to right", ["Left", "Right"], true),
++            ("Top to bottom", ["Top", "Bottom"], false),
++         ] {
++            let now = if across {
++               framing.focus.0
++            } else {
++               framing.focus.1
++            };
++            lines = b.push_div(
++               lines,
++               control_line(
++                  b,
++                  name,
++                  112.0,
++                  true,
++                  slider(
++                     b,
++                     &Slider {
++                        count: PLACES,
++                        at:    stop(now, PLACES),
++                        marks: &[(0, ends[0]), (PLACES - 1, ends[1])],
++                        tint:  None,
++                     },
++                     |at| {
++                        let share = at as f32 / places;
++                        let focus = if across {
++                           (share, framing.focus.1)
++                        } else {
++                           (framing.focus.0, share)
++                        };
++                        live((acts.frame)(Framing { focus, ..framing }))
++                     },
++                  ),
++               ),
++            );
++         }
++      }
+       let last = (DIMS - 1) as f32;
+       lines = b.push_div(
+          lines,
+@@ -1029,6 +1144,21 @@ pub(super) fn wallpaper_block(
              ),
           ),
        );
@@ -362,10 +822,19 @@ index 75a2de10..8dd8fe27 100644
        if let Some(surfaces) = acts.surfaces {
           let share = ((wallpaper.surfaces.clamp(0.3, 1.0) - 0.3) / 0.05).round() as usize;
           lines = b.push_div(
-@@ -1056,6 +1096,38 @@ pub(super) fn wallpaper_block(
+@@ -1056,6 +1186,51 @@ pub(super) fn wallpaper_block(
     if on { body } else { faded(b, body) }
  }
  
++pub(super) fn measured(size: (u32, u32), screen: (u32, u32)) -> String {
++   let pixels = format!("{} x {} pixels", size.0, size.1);
++   if soft(size, screen) {
++      format!("{pixels}. {SOFT}")
++   } else {
++      pixels
++   }
++}
++
 +fn engine_list(b: &Builder, ui: &Ui, pick: fn(u64) -> Act, live: &dyn Fn(Act) -> Act) -> RawDiv {
 +   let mut list = b.v_stack(8.0);
 +   let Some(items) = ui.engine.items.as_deref() else {
@@ -375,9 +844,13 @@ index 75a2de10..8dd8fe27 100644
 +      list = push_line(b, list, ENGINE_EMPTY, b.theme.text, ROW_TEXT_PX);
 +      return push_line(b, list, ENGINE_LEFT_OUT, b.theme.muted, FINE_PX);
 +   }
++   let screen = crate::wallpaper::window_size().unwrap_or(SCREEN);
 +   for item in items.iter().take(ENGINE_ROWS) {
 +      let mut text = b.v_stack(2.0);
 +      text = push_line(b, text, &item.title, b.theme.text, ROW_TEXT_PX);
++      if let Some(size) = item.size {
++         text = push_line(b, text, &measured(size, screen), b.theme.muted, FINE_PX);
++      }
 +      if item.offer != Offer::Image {
 +         text = push_line(b, text, VIDEO_LATER, b.theme.muted, FINE_PX);
 +      }
@@ -401,11 +874,172 @@ index 75a2de10..8dd8fe27 100644
  #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
+@@ -1235,7 +1410,30 @@ fn peek_row(b: &Builder) -> Option<RawDiv> {
+    Some(b.setting_row(text, control))
+ }
+ 
++fn pill(b: &Builder, gap: f32, across: f32, down: f32) -> RawDiv {
++   styled(b, b.h_row(gap, false), |s| {
++      s.pad_xy(across, down);
++      s.lengths(&s.at.corner_radii, gpui_px(18.0));
++      s.lengths(&s.at.border_widths, gpui_px(1.0));
++      s.hsla(s.at.border_color, Palette::alpha(b.theme.border, 0.40));
++      s.solid_background(Palette::alpha(b.theme.code, 1.0));
++   })
++}
++
++fn docked(b: &Builder, pill: RawDiv) -> RawDiv {
++   let holder = styled(b, b.h_row(0.0, false), |s| {
++      s.set(s.at.position, ABSOLUTE);
++      s.lengths(&[s.at.inset[1], s.at.inset[3]], gpui_px(0.0));
++      s.length(s.at.inset[2], gpui_px(28.0));
++      s.set(s.at.justify_content, CENTER);
++   });
++   b.push_div(holder, pill)
++}
++
+ pub(in crate::gpui) fn peek_pill(b: &Builder) -> Option<RawDiv> {
++   if let Some(framing) = adjust_now() {
++      return Some(adjust_layer(b, framing));
++   }
+    let text = label(
+       b,
+       "Back to Settings",
+@@ -1244,21 +1442,65 @@ pub(in crate::gpui) fn peek_pill(b: &Builder) -> Option<RawDiv> {
+       18.0,
+       Some(600.0),
+    )?;
+-   let pill = styled(b, b.h_row(0.0, false), |s| {
+-      s.pad_xy(16.0, 9.0);
+-      s.lengths(&s.at.corner_radii, gpui_px(18.0));
+-      s.lengths(&s.at.border_widths, gpui_px(1.0));
+-      s.hsla(s.at.border_color, Palette::alpha(b.theme.border, 0.40));
+-      s.solid_background(Palette::alpha(b.theme.code, 1.0));
+-   });
+-   let pill = b.clickable(b.push_div(pill, text), theme(Act::Peek));
+-   let holder = styled(b, b.h_row(0.0, false), |s| {
++   let pill = b.clickable(b.push_div(pill(b, 0.0, 16.0, 9.0), text), theme(Act::Peek));
++   Some(docked(b, pill))
++}
++
++pub(super) fn percent(zoom: f32) -> String {
++   format!("{:.0}%", zoom * 100.0)
++}
++
++fn adjust_layer(b: &Builder, framing: Framing) -> RawDiv {
++   let mut catcher = styled(b, b.raw_div(), |s| {
+       s.set(s.at.position, ABSOLUTE);
+-      s.lengths(&[s.at.inset[1], s.at.inset[3]], gpui_px(0.0));
+-      s.length(s.at.inset[2], gpui_px(28.0));
++      s.lengths(&s.at.inset, gpui_px(0.0));
++   });
++   catcher = b.clickable(catcher, theme(Act::Adjust(Reframe::Grab)));
++   modal::swallow_presses(&mut catcher);
++   let step = |row: RawDiv, id: &str, text: &str, step: Reframe| {
++      button(b, row, id, text, Act::Adjust(step))
++   };
++   let mut bar = pill(b, 8.0, 12.0, 8.0);
++   if Os::pointer().is_some() {
++      bar = push_line(b, bar, ADJUST_HELP, b.theme.muted, FINE_PX);
++   }
++   bar = step(bar, "plumecord-adjust-out", "\u{2212}", Reframe::Zoom(-1));
++   let zoom = styled(b, b.h_row(0.0, false), |s| {
++      s.length(s.at.size[0], gpui_px(44.0));
++      s.float(s.at.flex_shrink, 0.0);
+       s.set(s.at.justify_content, CENTER);
+    });
+-   Some(b.push_div(holder, pill))
++   bar = b.push_div(
++      bar,
++      match label(
++         b,
++         &percent(framing.zoom),
++         b.theme.text,
++         ROW_TEXT_PX,
++         18.0,
++         Some(600.0),
++      ) {
++         Some(text) => b.push_div(zoom, text),
++         None => zoom,
++      },
++   );
++   bar = step(bar, "plumecord-adjust-in", "+", Reframe::Zoom(1));
++   bar = step(bar, "plumecord-adjust-reset", "Reset", Reframe::Reset);
++   bar = step(bar, "plumecord-adjust-cancel", "Cancel", Reframe::Cancel);
++   bar = b.push_button(
++      bar,
++      "plumecord-adjust-done",
++      "Done",
++      BtnVariant::Primary,
++      BtnSize::Small,
++      theme(Act::Adjust(Reframe::Done)),
++   );
++   modal::swallow_presses(&mut bar);
++   let root = styled(b, b.raw_div(), |s| {
++      s.set(s.at.position, ABSOLUTE);
++      s.lengths(&s.at.inset, gpui_px(0.0));
++   });
++   b.push_div(b.push_div(root, catcher), docked(b, bar))
+ }
+ 
+ fn mine_card(b: &Builder, ui: &Ui, lists: &Lists) -> RawDiv {
+@@ -1470,14 +1712,19 @@ mod tests {
+          },
+       },
+       HUES,
++      PLACES,
+       Part,
+       ROLE,
+       SHARES,
++      ZOOM,
++      ZOOMS,
+       hex6,
+       hue_act,
+       hue_stop,
++      measured,
+       old_note,
+       origin,
++      percent,
+       plan,
+       role,
+       share,
+@@ -1623,4 +1870,23 @@ mod tests {
+       assert_eq!(hue_act(6, [0.0, 0.0, 1.0]), Act::Hsl([0.25, 0.6, 0.5]));
+       assert_eq!(hue_act(12, [0.1, 0.4, 0.3]), Act::Hsl([0.5, 0.4, 0.3]));
+    }
++
++   #[test]
++   fn a_small_picture_is_named_with_its_size() {
++      assert_eq!(
++         measured((256, 256), (1920, 1080)),
++         "256 x 256 pixels. Small picture, it looks soft at this size"
++      );
++      assert_eq!(measured((1920, 1080), (1920, 1080)), "1920 x 1080 pixels");
++      assert_eq!(measured((1000, 600), (1920, 1080)), "1000 x 600 pixels");
++      assert_eq!(
++         measured((1000, 600), (2560, 1440)),
++         "1000 x 600 pixels. Small picture, it looks soft at this size"
++      );
++      assert_eq!(percent(1.0), "100%");
++      assert_eq!(percent(0.55), "55%");
++      assert_eq!(percent(4.0), "400%");
++      assert_eq!(stop((1.0 - ZOOM.0) / (ZOOM.1 - ZOOM.0), ZOOMS), 10);
++      assert_eq!(stop(0.5, PLACES), 20);
++   }
+ }
 diff --git a/crates/runtime-desktop/src/gpui/themes/work.rs b/crates/runtime-desktop/src/gpui/themes/work.rs
-index a6699b92..c8c21a34 100644
+index a6699b92..7d30191b 100644
 --- a/crates/runtime-desktop/src/gpui/themes/work.rs
 +++ b/crates/runtime-desktop/src/gpui/themes/work.rs
-@@ -63,6 +63,10 @@ use plumecord_themes::{
+@@ -42,6 +42,7 @@ use plumecord_themes::{
+       shown,
+    },
+    derive::low_contrast,
++   framing::Framing,
+    link,
+    mapping::slot,
+    store::{
+@@ -63,6 +64,10 @@ use plumecord_themes::{
        merge,
     },
     wallpaper as images,
@@ -416,7 +1050,17 @@ index a6699b92..c8c21a34 100644
  };
  
  use super::{
-@@ -132,6 +136,9 @@ pub(in crate::gpui) enum Act {
+@@ -114,6 +119,9 @@ pub(super) const ASK_FOR: Duration = Duration::from_secs(600);
+ const NOTICE_WAIT: Duration = Duration::from_secs(120);
+ const NOTICE_STAYS: Duration = Duration::from_secs(30);
+ const THUMB: (u32, u32) = (320, 180);
++const ZOOM_STEP: f32 = 0.1;
++const NOTCH: f32 = 120.0;
++pub(super) const SCREEN: (u32, u32) = (1920, 1080);
+ const MAX_SAVED: u64 = 1 << 20;
+ const LEGACY_TITLE: &str = "Your Vencord theme is off";
+ const LEGACY_BODY: &str = "Vencord themes aren't supported anymore, pick a Plumecord theme under \
+@@ -132,10 +140,15 @@ pub(in crate::gpui) enum Act {
     Custom,
     PickImage,
     RemoveImage,
@@ -426,7 +1070,52 @@ index a6699b92..c8c21a34 100644
     Area(Area),
     Fit(Fit),
     Dim(f32),
-@@ -185,6 +192,14 @@ impl Lists {
+    Blur(u8),
++   Frame(Framing),
++   Adjust(Reframe),
+    Corners(f32),
+    FontMenu,
+    Font(Option<String>),
+@@ -152,6 +165,38 @@ pub(in crate::gpui) enum Act {
+    },
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(in crate::gpui) enum Reframe {
++   Start,
++   Grab,
++   Zoom(i8),
++   Reset,
++   Done,
++   Cancel,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) struct Adjust {
++   pub start: Framing,
++   pub now:   Framing,
++   pub image: (f32, f32),
++   pub area:  (f32, f32),
++   pub whole: bool,
++}
++
++impl Adjust {
++   pub(super) fn drag(&mut self, from: Framing, by: (f32, f32)) {
++      self.now = from.moved(self.image, self.area, by);
++   }
++
++   pub(super) fn zoom(&mut self, steps: f32, at: Option<(f32, f32)>) {
++      let middle = (self.area.0 / 2.0, self.area.1 / 2.0);
++      let at = at.filter(|_| self.whole).unwrap_or(middle);
++      let zoom = steps.mul_add(ZOOM_STEP, self.now.zoom);
++      self.now = self.now.zoomed(self.image, self.area, zoom, at);
++   }
++}
++
+ #[derive(Clone, Debug, PartialEq)]
+ pub(super) struct Entry {
+    pub id:    Id,
+@@ -185,6 +230,14 @@ impl Lists {
     }
  }
  
@@ -441,16 +1130,17 @@ index a6699b92..c8c21a34 100644
  #[derive(Clone, Default)]
  pub(super) struct Ui {
     pub lists:      Option<Arc<Lists>>,
-@@ -205,6 +220,8 @@ pub(super) struct Ui {
+@@ -205,6 +258,9 @@ pub(super) struct Ui {
     pub asked:      bool,
     pub editor:     Option<Editor>,
     pub details:    Option<String>,
 +   pub moving:     bool,
++   pub soft:       bool,
 +   pub engine:     Engine,
  }
  
  impl Ui {
-@@ -467,6 +484,7 @@ fn edit(look: &mut Theme, base: &Theme, act: &Act) -> bool {
+@@ -467,10 +523,18 @@ fn edit(look: &mut Theme, base: &Theme, act: &Act) -> bool {
              .is_some_and(|wallpaper| wallpaper.image.is_some());
           look.wallpaper = theirs.then(Wallpaper::default);
        },
@@ -458,7 +1148,18 @@ index a6699b92..c8c21a34 100644
        Act::Area(area) => wallpaper(&|wallpaper| wallpaper.area = *area),
        Act::Fit(fit) => wallpaper(&|wallpaper| wallpaper.fit = *fit),
        Act::Dim(dim) => wallpaper(&|wallpaper| wallpaper.dim = dim.clamp(0.0, 0.9)),
-@@ -628,9 +646,48 @@ pub(super) fn read_lists() {
+       Act::Blur(blur) => wallpaper(&|wallpaper| wallpaper.blur = images::step_blur(*blur)),
++      Act::Frame(framing) => {
++         let framing = framing.settled();
++         wallpaper(&|wallpaper| {
++            wallpaper.zoom = framing.zoom;
++            wallpaper.focus = framing.focus;
++         });
++      },
+       Act::Corners(radius) => look.radius = Some(radius.clamp(0.0, 2.5)),
+       Act::Font(font) => look.font.clone_from(font),
+       Act::Reset => *look = Theme::default(),
+@@ -628,9 +692,48 @@ pub(super) fn read_lists() {
        }
     }
     refresh_thumb(&dirs);
@@ -507,13 +1208,17 @@ index a6699b92..c8c21a34 100644
  pub(super) fn refresh_thumb(dirs: &Dirs) {
     let want = {
        let ui = ui();
-@@ -640,8 +697,19 @@ pub(super) fn refresh_thumb(dirs: &Dirs) {
+@@ -640,8 +743,24 @@ pub(super) fn refresh_thumb(dirs: &Dirs) {
        }
        want
     };
 +   let moving = want
 +      .as_ref()
 +      .is_some_and(|(sha, _)| images::animated(sha, dirs));
++   let soft = want
++      .as_ref()
++      .and_then(|(sha, _)| images::size(sha, dirs))
++      .is_some_and(|size| images::soft(size, crate::wallpaper::window_size().unwrap_or(SCREEN)));
     let made = want.as_ref().and_then(|(sha, blur)| {
 -      let entry = images::cached(sha, THUMB, *blur, dirs, &crate::wallpaper::live_files()).ok()?;
 +      let entry = images::cached(
@@ -521,6 +1226,7 @@ index a6699b92..c8c21a34 100644
 +         THUMB,
 +         *blur,
 +         false,
++         images::Reach::Natural,
 +         dirs,
 +         &crate::wallpaper::live_files(),
 +      )
@@ -528,15 +1234,16 @@ index a6699b92..c8c21a34 100644
        let name = entry.path.file_name()?.to_str()?;
        Some(Thumb {
           asset: format!("{}{name}", crate::wallpaper::THUMBS),
-@@ -651,6 +719,7 @@ pub(super) fn refresh_thumb(dirs: &Dirs) {
+@@ -651,6 +770,8 @@ pub(super) fn refresh_thumb(dirs: &Dirs) {
     let mut ui = ui();
     ui.thumb_key = want;
     ui.thumb = made;
 +   ui.moving = moving;
++   ui.soft = soft;
  }
  
  pub(in crate::gpui) fn reload() {
-@@ -1057,6 +1126,13 @@ pub(super) fn checked(path: &Path) -> Result<Vec<u8>, String> {
+@@ -1057,6 +1178,13 @@ pub(super) fn checked(path: &Path) -> Result<Vec<u8>, String> {
     if bytes.len() > MAX_IMAGE {
        return Err(too_large());
     }
@@ -550,7 +1257,7 @@ index a6699b92..c8c21a34 100644
     images::sniff(&bytes).ok_or_else(|| images::ImageError::Type.to_string())?;
     images::dimensions(&bytes).map_err(|error| error.to_string())?;
     images::prepare(&bytes, THUMB, 0.0, 0).map_err(|error| error.to_string())?;
-@@ -1064,14 +1140,31 @@ pub(super) fn checked(path: &Path) -> Result<Vec<u8>, String> {
+@@ -1064,14 +1192,31 @@ pub(super) fn checked(path: &Path) -> Result<Vec<u8>, String> {
  }
  
  fn pick_image() {
@@ -586,7 +1293,7 @@ index a6699b92..c8c21a34 100644
        });
        end(CHOOSING);
        match kept {
-@@ -1084,6 +1177,7 @@ fn pick_image() {
+@@ -1084,6 +1229,7 @@ fn pick_image() {
                    .as_deref()
                    .and_then(Lists::base)
                    .map(|entry| entry.theme.clone());
@@ -594,7 +1301,7 @@ index a6699b92..c8c21a34 100644
                 base.is_some_and(|base| {
                    let before = ui.look.clone();
                    with_image(&mut ui.look, &base, sha);
-@@ -1195,6 +1289,8 @@ pub(in crate::gpui) fn act(pressed: Act, app: *mut c_void) {
+@@ -1195,11 +1341,14 @@ pub(in crate::gpui) fn act(pressed: Act, app: *mut c_void) {
           ui.font_open = !ui.font_open;
        },
        Act::PickImage => pick_image(),
@@ -603,20 +1310,340 @@ index a6699b92..c8c21a34 100644
        Act::Bake => bake(),
        Act::Advanced(on) => advanced(on),
        Act::DeleteOld(file) => delete_old(file),
-diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
-index dbd176ad..79d395a5 100644
---- a/crates/runtime-desktop/src/os.rs
-+++ b/crates/runtime-desktop/src/os.rs
-@@ -60,6 +60,10 @@ pub trait DesktopOs {
-       None
+       Act::Edit(edit) => editor::act(edit),
+       Act::Peek => crate::modal::set_peek(!crate::modal::peeking()),
++      Act::Adjust(step) => adjust(step),
+       Act::Slide { acts, at, cell } => {
+          let Some(first) = acts.get(at).cloned() else {
+             return;
+@@ -1214,6 +1363,140 @@ pub(in crate::gpui) fn act(pressed: Act, app: *mut c_void) {
+ }
+ 
+ static DRAG: AtomicU64 = AtomicU64::new(0);
++static ADJUST: Mutex<Option<Adjust>> = Mutex::new(None);
++static GRAB: AtomicU64 = AtomicU64::new(0);
++
++fn adjusting() -> MutexGuard<'static, Option<Adjust>> {
++   ADJUST.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub(super) fn adjust_now() -> Option<Framing> {
++   adjusting().as_ref().map(|adjust| adjust.now)
++}
++
++pub(crate) fn adjust_ended() {
++   if adjusting().take().is_some() {
++      GRAB.fetch_add(1, Ordering::AcqRel);
++      crate::wallpaper::frame_live(None, false);
++   }
++}
++
++fn begun(shown: crate::wallpaper::Shown) -> Adjust {
++   Adjust {
++      start: shown.framing,
++      now:   shown.framing,
++      image: shown.image,
++      area:  shown.area,
++      whole: shown.whole,
++   }
++}
++
++fn finish(done: &Adjust) -> Option<Framing> {
++   let framing = done.now.settled();
++   (framing != done.start.settled()).then_some(framing)
++}
++
++fn adjust(step: Reframe) {
++   match step {
++      Reframe::Start => {
++         let Some(shown) = crate::wallpaper::seen() else {
++            return;
++         };
++         let begun = begun(shown);
++         *adjusting() = Some(begun);
++         crate::wallpaper::frame_live(Some(begun.now), false);
++         crate::modal::set_peek(true);
++      },
++      Reframe::Grab => grab(),
++      Reframe::Zoom(steps) => {
++         turn(|adjust| adjust.zoom(f32::from(steps), None));
++      },
++      Reframe::Reset => {
++         turn(|adjust| adjust.now = Framing::default());
++      },
++      Reframe::Done => {
++         let Some(done) = adjusting().take() else {
++            return;
++         };
++         GRAB.fetch_add(1, Ordering::AcqRel);
++         match finish(&done) {
++            Some(framing) => {
++               crate::wallpaper::frame_live(Some(framing), true);
++               if ui().editor.is_some() {
++                  editor::act(Edit::Frame(framing));
++               } else {
++                  change(&Act::Frame(framing));
++               }
++            },
++            None => crate::wallpaper::frame_live(None, false),
++         }
++         crate::modal::set_peek(false);
++      },
++      Reframe::Cancel => crate::modal::set_peek(false),
++   }
++}
++
++fn turn(change: impl FnOnce(&mut Adjust)) -> bool {
++   let now = {
++      let mut adjusting = adjusting();
++      let Some(adjust) = adjusting.as_mut() else {
++         return false;
++      };
++      change(adjust);
++      adjust.now
++   };
++   crate::wallpaper::frame_live(Some(now), false);
++   true
++}
++
++fn grab() {
++   let (Some(start), Some(from)) = (Os::pointer(), adjust_now()) else {
++      return;
++   };
++   let turn_id = GRAB.fetch_add(1, Ordering::AcqRel) + 1;
++   std::thread::spawn(move || {
++      let began = Instant::now();
++      let mut last = start;
++      while GRAB.load(Ordering::Acquire) == turn_id
++         && began.elapsed() < DRAG_FOR
++         && Os::primary_held() == Some(true)
++      {
++         std::thread::sleep(DRAG_EVERY);
++         let Some(at) = Os::pointer() else {
++            break;
++         };
++         if at == last {
++            continue;
++         }
++         last = at;
++         #[expect(clippy::cast_precision_loss, reason = "a pointer move in pixels")]
++         let by = ((at.0 - start.0) as f32, (at.1 - start.1) as f32);
++         if !turn(|adjust| adjust.drag(from, by)) {
++            break;
++         }
++      }
++   });
++}
++
++fn input(input: phoenix_ui_desktop::Input) -> bool {
++   if adjust_now().is_none() {
++      return false;
++   }
++   match input {
++      phoenix_ui_desktop::Input::Escape => {
++         std::thread::spawn(|| {
++            adjust(Reframe::Cancel);
++            crate::settings::redraw();
++         });
++      },
++      phoenix_ui_desktop::Input::Wheel(delta) => {
++         let at = crate::wallpaper::pointer();
++         turn(|adjust| adjust.zoom(f32::from(delta) / NOTCH, at));
++         crate::settings::redraw();
++      },
++   }
++   true
++}
+ 
+ fn dragged(from: usize, moved: f32, cell: f32, count: usize) -> usize {
+    let last = count.saturating_sub(1);
+@@ -1230,7 +1513,7 @@ fn dragged(from: usize, moved: f32, cell: f32, count: usize) -> usize {
+ }
+ 
+ fn drag(acts: Arc<[Act]>, from: usize, cell: f32) {
+-   let Some(start) = Os::pointer_x() else {
++   let Some((start, _)) = Os::pointer() else {
+       return;
+    };
+    let turn = DRAG.fetch_add(1, Ordering::AcqRel) + 1;
+@@ -1242,7 +1525,7 @@ fn drag(acts: Arc<[Act]>, from: usize, cell: f32) {
+          && Os::primary_held() == Some(true)
+       {
+          std::thread::sleep(DRAG_EVERY);
+-         let Some(x) = Os::pointer_x() else {
++         let Some((x, _)) = Os::pointer() else {
+             break;
+          };
+          #[expect(clippy::cast_precision_loss, reason = "a pointer move in pixels")]
+@@ -1333,6 +1616,7 @@ fn refresh_stale(dirs: &Dirs) {
+ }
+ 
+ pub(crate) fn load_saved(home: &Path) {
++   phoenix_ui_desktop::set_input_handler(input);
+    let dirs = home_dirs(home);
+    let was_old = moved_old(&dirs);
+    mana_theme::load_persisted(home);
+@@ -1370,6 +1654,7 @@ mod tests {
+    use phoenix_themes::Color;
+    use plumecord_themes::{
+       compile::Caps,
++      framing::Framing,
+       store::{
+          self,
+          Id,
+@@ -1393,10 +1678,12 @@ mod tests {
+       Source,
+       Step,
+       Switch,
++      begun,
+       delete_dialog,
+       download_by,
+       dragged,
+       edit,
++      finish,
+       font_options,
+       holds,
+       home_dirs,
+@@ -1674,7 +1961,7 @@ mod tests {
+       for act in [
+          Act::Accent(Some(Color::rgb(0x1A, 0xBC, 0x9C))),
+          Act::Hsl([0.5, 0.5, 0.5]),
+-         Act::Area(Area::Window),
++         Act::Area(Area::Chat),
+          Act::Fit(Fit::Contain),
+          Act::Dim(0.3),
+          Act::Blur(12),
+@@ -1689,7 +1976,7 @@ mod tests {
+          look.wallpaper,
+          Some(Wallpaper {
+             image: Some(sha),
+-            area: Area::Window,
++            area: Area::Chat,
+             fit: Fit::Contain,
+             dim: 0.3,
+             blur: 10,
+@@ -1726,6 +2013,91 @@ mod tests {
+       assert_eq!(look.wallpaper, Some(Wallpaper::default()));
     }
  
-+   fn steam_path() -> Option<std::path::PathBuf> {
++   #[test]
++   fn a_new_wallpaper_covers_the_whole_window() {
++      let base = Theme::default();
++      let mut look = Theme::default();
++      with_image(&mut look, &base, "ab".repeat(32));
++      let area = |look: &Theme| look.wallpaper.as_ref().map(|wallpaper| wallpaper.area);
++      assert_eq!(area(&look), Some(Area::Window));
++      assert!(!edit(&mut look, &base, &Act::Area(Area::Window)));
++      assert!(edit(&mut look, &base, &Act::Area(Area::Chat)));
++      with_image(&mut look, &base, "cd".repeat(32));
++      assert_eq!(area(&look), Some(Area::Chat));
++      assert!(edit(&mut look, &base, &Act::RemoveImage));
++      with_image(&mut look, &base, "ef".repeat(32));
++      assert_eq!(area(&look), Some(Area::Window));
++      let theirs = Theme {
++         wallpaper: Some(Wallpaper {
++            image: Some("12".repeat(32)),
++            area: Area::Chat,
++            ..Wallpaper::default()
++         }),
++         ..Theme::default()
++      };
++      let mut look = Theme::default();
++      with_image(&mut look, &theirs, "34".repeat(32));
++      assert_eq!(area(&look), Some(Area::Chat));
++   }
++
++   #[test]
++   fn adjust_moves_zooms_and_cancels_without_touching_the_look() {
++      let base = Theme::default();
++      let mut look = Theme::default();
++      with_image(&mut look, &base, "ab".repeat(32));
++      let saved = Framing {
++         zoom:  1.5,
++         focus: (0.25, 0.75),
++      };
++      assert!(edit(&mut look, &base, &Act::Fit(Fit::Custom)));
++      assert!(edit(&mut look, &base, &Act::Frame(saved)));
++      let before = look.clone();
++      let shown = crate::wallpaper::Shown {
++         image:   (1600.0, 900.0),
++         area:    (1920.0, 1080.0),
++         whole:   true,
++         framing: saved,
++      };
++      let mut adjust = begun(shown);
++      assert_eq!(finish(&adjust), None);
++      let from = adjust.now;
++      adjust.drag(from, (240.0, -90.0));
++      assert_ne!(adjust.now.focus, saved.focus);
++      assert!((adjust.now.zoom - 1.5).abs() < f32::EPSILON);
++      adjust.zoom(3.0, Some((0.0, 0.0)));
++      assert!((adjust.now.zoom - 1.8).abs() < 0.001);
++      adjust.zoom(-100.0, None);
++      assert!((adjust.now.zoom - 0.5).abs() < f32::EPSILON);
++      assert_eq!(adjust.start, saved);
++      assert_eq!(look, before);
++      let behind = begun(crate::wallpaper::Shown {
++         whole: false,
++         ..shown
++      });
++      let (mut at_pointer, mut in_middle) = (behind, behind);
++      at_pointer.zoom(5.0, Some((0.0, 0.0)));
++      in_middle.zoom(5.0, None);
++      assert_eq!(at_pointer.now, in_middle.now);
++      let mut adjust = begun(shown);
++      adjust.zoom(5.0, None);
++      let done = finish(&adjust).expect("changed");
++      assert!(edit(&mut look, &base, &Act::Frame(done)));
++      let wallpaper = look.wallpaper.as_ref().expect("kept");
++      assert_eq!((wallpaper.zoom, wallpaper.focus), (2.0, done.focus));
++      adjust.now = Framing::default();
++      assert_eq!(finish(&adjust), Some(Framing::default()));
++      assert!(edit(
++         &mut look,
++         &base,
++         &Act::Frame(Framing {
++            zoom:  99.0,
++            focus: (-1.0, 2.0),
++         })
++      ));
++      let wallpaper = look.wallpaper.as_ref().expect("kept");
++      assert_eq!((wallpaper.zoom, wallpaper.focus), (4.0, (0.0, 1.0)));
++   }
++
+    #[test]
+    fn a_theme_with_invisible_text_is_not_turned_on() {
+       let ink = Color::rgb(20, 20, 20);
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index de043e9e..9779644f 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -692,6 +692,9 @@ pub fn peeking() -> bool {
+ }
+ 
+ pub fn set_peek(on: bool) {
++   if !on {
++      gpui::themes::adjust_ended();
++   }
+    if PEEK.swap(on, Ordering::AcqRel) != on {
+       crate::settings::redraw();
+    }
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index dbd176ad..69a8b23c 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -56,7 +56,11 @@ pub trait DesktopOs {
+    /// Whether the primary mouse button is down right now, where the OS says.
+    fn primary_held() -> Option<bool>;
+ 
+-   fn pointer_x() -> Option<i32> {
++   fn pointer() -> Option<(i32, i32)> {
 +      None
 +   }
 +
-    /// Called on the UI thread before a double click reaches plugins.
-    fn tap_modifiers() -> phoenix_runtime::TapModifiers;
++   fn steam_path() -> Option<std::path::PathBuf> {
+       None
+    }
  
 @@ -130,6 +134,19 @@ mod windows {
        fn GetSystemMetrics(index: i32) -> i32;
@@ -638,10 +1665,18 @@ index dbd176ad..79d395a5 100644
     pub struct Windows;
  
     impl DesktopOs for Windows {
-@@ -199,6 +216,33 @@ mod windows {
-          (unsafe { GetCursorPos(&raw mut point) } != 0).then_some(point[0])
+@@ -193,10 +210,37 @@ mod windows {
+          Some(state < 0)
        }
  
+-      fn pointer_x() -> Option<i32> {
++      fn pointer() -> Option<(i32, i32)> {
+          let mut point = [0_i32; 2];
+          // SAFETY: `point` is a `POINT` the call fills in.
+-         (unsafe { GetCursorPos(&raw mut point) } != 0).then_some(point[0])
++         (unsafe { GetCursorPos(&raw mut point) } != 0).then_some((point[0], point[1]))
++      }
++
 +      fn steam_path() -> Option<std::path::PathBuf> {
 +         const CURRENT_USER: isize = -2_147_483_647;
 +         const STRING: u32 = 0x2;
@@ -667,11 +1702,9 @@ index dbd176ad..79d395a5 100644
 +         let text = String::from_utf16(&buffer[..chars]).ok()?;
 +         let text = text.trim_end_matches('\0');
 +         (!text.is_empty()).then(|| std::path::PathBuf::from(text))
-+      }
-+
+       }
+ 
        fn hung() -> bool {
-          let mut found = (std::process::id(), false);
-          // SAFETY: `hung_window` reads and writes `found` only during this
 diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
 index 8dbd8e29..9aaac05a 100644
 --- a/crates/runtime-desktop/src/redraw.rs
@@ -685,26 +1718,40 @@ index 8dbd8e29..9aaac05a 100644
  
  /// Work for [`with_app`], handed the live `&mut App`.
 diff --git a/crates/runtime-desktop/src/wallpaper.rs b/crates/runtime-desktop/src/wallpaper.rs
-index 8bbae996..27fbd0e1 100644
+index 8bbae996..6ab5705e 100644
 --- a/crates/runtime-desktop/src/wallpaper.rs
 +++ b/crates/runtime-desktop/src/wallpaper.rs
-@@ -12,6 +12,7 @@ use std::{
+@@ -12,9 +12,12 @@ use std::{
        PoisonError,
        atomic::{
           AtomicBool,
++         AtomicU8,
 +         AtomicUsize,
           Ordering,
        },
     },
-@@ -41,6 +42,7 @@ use plumecord_themes::{
++   thread::Thread,
+    time::{
+       Duration,
+       Instant,
+@@ -33,6 +36,7 @@ use plumecord_themes::{
+       wallpaper_host,
+       wallpaper_surfaces,
+    },
++   framing::Framing,
+    store::Dirs,
+    theme::{
+       Area,
+@@ -41,6 +45,8 @@ use plumecord_themes::{
     wallpaper::{
        self as cache,
        Entry,
++      Reach,
 +      Strip,
     },
  };
  
-@@ -51,11 +53,17 @@ use crate::{
+@@ -51,11 +57,16 @@ use crate::{
        Style,
     },
     notices,
@@ -715,22 +1762,23 @@ index 8bbae996..27fbd0e1 100644
  pub const THUMBS: &str = "sunbird/thumb/";
  const WORKER: &str = "plumecord-wallpaper";
 +const CLOCK: &str = "plumecord-wallpaper-clock";
-+const NAP: Duration = Duration::from_millis(250);
 +const PAUSED: Duration = Duration::from_millis(500);
 +const SIGNALS: Duration = Duration::from_secs(1);
 +const LATE: Duration = Duration::from_secs(1);
  const SETTLE: Duration = Duration::from_millis(300);
  const FADE: Duration = Duration::from_millis(500);
  const HIDDEN: u8 = 2;
-@@ -65,6 +73,7 @@ const OUTSIDE: &str = "The prepared wallpaper is outside the wallpaper cache";
+@@ -65,6 +76,9 @@ const OUTSIDE: &str = "The prepared wallpaper is outside the wallpaper cache";
  
  static STATE: Mutex<State> = Mutex::new(State::new());
  static WANTED: AtomicBool = AtomicBool::new(false);
 +static FRAME: AtomicUsize = AtomicUsize::new(0);
++static HOST: AtomicU8 = AtomicU8::new(0);
++static LIVE: Mutex<Option<(Framing, bool)>> = Mutex::new(None);
  
  #[derive(Clone, Debug, PartialEq)]
  struct Want {
-@@ -74,17 +83,19 @@ struct Want {
+@@ -74,17 +88,21 @@ struct Want {
  
  #[derive(Clone, Debug, PartialEq, Eq)]
  struct Key {
@@ -741,6 +1789,7 @@ index 8bbae996..27fbd0e1 100644
 +   bucket:  (u32, u32),
 +   blur:    u8,
 +   animate: bool,
++   reach:   Reach,
  }
  
  impl Key {
@@ -753,10 +1802,11 @@ index 8bbae996..27fbd0e1 100644
 +         bucket:  cache::bucket(size),
 +         blur:    cache::step_blur(painted.blur),
 +         animate: painted.animate,
++         reach:   painted.fit.into(),
        }
     }
  }
-@@ -95,6 +106,7 @@ struct Texture {
+@@ -95,6 +113,7 @@ struct Texture {
     asset: Arc<str>,
     file:  PathBuf,
     size:  (u32, u32),
@@ -764,7 +1814,7 @@ index 8bbae996..27fbd0e1 100644
  }
  
  impl Texture {
-@@ -108,6 +120,7 @@ impl Texture {
+@@ -108,6 +127,7 @@ impl Texture {
           asset: Arc::from(format!("{PREFIX}{name}")),
           file: entry.path.clone(),
           size: (entry.width, entry.height),
@@ -772,7 +1822,7 @@ index 8bbae996..27fbd0e1 100644
        })
     }
  }
-@@ -122,6 +135,7 @@ struct Window {
+@@ -122,15 +142,25 @@ struct Window {
  struct Layer {
     asset: Arc<str>,
     size:  (u32, u32),
@@ -780,52 +1830,125 @@ index 8bbae996..27fbd0e1 100644
  }
  
  #[derive(Clone, Debug)]
-@@ -151,6 +165,7 @@ struct State {
+ struct Draw {
+-   under:  Option<Layer>,
+-   over:   Layer,
+-   fit:    Fit,
+-   dim:    f32,
+-   window: Option<Window>,
++   under:   Option<Layer>,
++   over:    Layer,
++   fit:     Fit,
++   dim:     f32,
++   window:  Option<Window>,
++   framing: Framing,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Shown {
++   pub image:   (f32, f32),
++   pub area:    (f32, f32),
++   pub whole:   bool,
++   pub framing: Framing,
+ }
+ 
+ #[derive(Debug, PartialEq, Eq)]
+@@ -151,6 +181,8 @@ struct State {
     failed:  bool,
     window:  Option<Window>,
     resized: Option<Instant>,
 +   clock:   Option<Arc<str>>,
++   ticker:  Option<Thread>,
  }
  
  impl State {
-@@ -165,6 +180,7 @@ impl State {
+@@ -165,9 +197,47 @@ impl State {
           failed:  false,
           window:  None,
           resized: None,
 +         clock:   None,
++         ticker:  None,
++      }
++   }
++
++   fn hush(&mut self) {
++      self.clock = None;
++      if let Some(ticker) = self.ticker.take() {
++         ticker.unpark();
        }
     }
  
-@@ -191,6 +207,7 @@ impl State {
++   fn framing(&self) -> Option<(Fit, Framing)> {
++      let painted = &self.want.as_ref()?.painted;
++      let saved = Framing {
++         zoom:  painted.zoom,
++         focus: painted.focus,
++      };
++      Some(match *lock_live() {
++         Some((live, _)) => (Fit::Custom, live),
++         None if painted.fit == Fit::Custom => (Fit::Custom, saved),
++         None => (painted.fit, Framing::default()),
++      })
++   }
++
++   fn seen(&self) -> Option<Shown> {
++      let want = self.want.as_ref()?;
++      let shown = self.shown.as_ref()?;
++      let window = self.window?;
++      let image = shown.strip.as_ref().map_or(shown.size, |strip| strip.cell);
++      Some(Shown {
++         image:   (float(image.0), float(image.1)),
++         area:    (float(window.size.0), float(window.size.1)),
++         whole:   want.painted.area == Area::Window,
++         framing: Framing {
++            zoom:  want.painted.zoom,
++            focus: want.painted.focus,
++         },
++      })
++   }
++
+    fn live(&self) -> impl Iterator<Item = &Texture> {
+       self
+          .shown
+@@ -191,6 +261,7 @@ impl State {
           self.next = None;
           self.fading = None;
           self.asked = None;
-+         self.clock = None;
++         self.hush();
           return (false, false);
        }
        if !supported {
-@@ -272,6 +289,20 @@ impl State {
+@@ -272,11 +343,25 @@ impl State {
           .is_some_and(|want| !self.failed && own == wallpaper_host(want.painted.area).as_bytes())
     }
  
+-   fn frame(&mut self, window: Option<Window>, now: Instant) -> (Option<Draw>, bool) {
+-      let Some((fit, dim)) = self
+-         .want
 +   fn play(&mut self) -> Option<(Arc<str>, Arc<Strip>)> {
 +      let moving = self
 +         .shown
-+         .as_ref()
+          .as_ref()
+-         .map(|want| (want.painted.fit, want.painted.dim))
 +         .and_then(|shown| Some((Arc::clone(&shown.asset), Arc::clone(shown.strip.as_ref()?))));
 +      let asset = moving.as_ref().map(|(asset, _)| Arc::clone(asset));
 +      if self.clock == asset {
 +         return None;
 +      }
++      self.hush();
 +      self.clock = asset;
 +      FRAME.store(0, Ordering::Relaxed);
 +      moving
 +   }
 +
-    fn frame(&mut self, window: Option<Window>, now: Instant) -> (Option<Draw>, bool) {
-       let Some((fit, dim)) = self
-          .want
-@@ -293,7 +324,7 @@ impl State {
++   fn frame(&mut self, window: Option<Window>, now: Instant) -> (Option<Draw>, bool) {
++      let Some(((fit, framing), dim)) = self
++         .framing()
++         .zip(self.want.as_ref().map(|want| want.painted.dim))
+       else {
+          return (None, false);
+       };
+@@ -293,7 +378,7 @@ impl State {
              .next
              .as_ref()
              .or(self.shown.as_ref())
@@ -834,7 +1957,7 @@ index 8bbae996..27fbd0e1 100644
           let asked = self.asked.as_ref().map(|key| key.bucket);
           let settled = self.shown.is_none()
              || self
-@@ -314,6 +345,7 @@ impl State {
+@@ -314,6 +399,7 @@ impl State {
           Layer {
              asset: Arc::clone(&texture.asset),
              size:  texture.size,
@@ -842,7 +1965,67 @@ index 8bbae996..27fbd0e1 100644
           }
        };
        let draw = self.shown.as_ref().map(|shown| {
-@@ -372,29 +404,48 @@ pub fn scale() -> f32 {
+@@ -323,6 +409,7 @@ impl State {
+             fit,
+             dim,
+             window: self.window,
++            framing,
+          }
+       });
+       (draw, work)
+@@ -333,6 +420,35 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++fn lock_live() -> MutexGuard<'static, Option<(Framing, bool)>> {
++   LIVE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn host() -> Option<&'static [u8]> {
++   match HOST.load(Ordering::Relaxed) {
++      1 => Some(wallpaper_host(Area::Chat).as_bytes()),
++      2 => Some(wallpaper_host(Area::Window).as_bytes()),
++      _ => None,
++   }
++}
++
++pub fn seen() -> Option<Shown> {
++   lock(&STATE).seen()
++}
++
++pub fn window_size() -> Option<(u32, u32)> {
++   lock(&STATE).window.map(|window| window.size)
++}
++
++pub fn pointer() -> Option<(f32, f32)> {
++   window::pointer()
++}
++
++pub fn frame_live(framing: Option<Framing>, until_applied: bool) {
++   *lock_live() = framing.map(|framing| (framing.settled(), until_applied));
++   crate::redraw::invalidate_or_fallback(&[Target::Wallpaper]);
++}
++
+ fn dirs(home: &Path) -> Dirs {
+    Dirs {
+       home:   home.to_owned(),
+@@ -349,7 +465,15 @@ pub fn supported() -> bool {
+ 
+ pub fn follow(root: Option<&BTreeMap<String, String>>, home: Option<&Path>) {
+    let want = want(root, home);
++   lock_live().take_if(|(_, until_applied)| *until_applied);
+    WANTED.store(want.is_some(), Ordering::Release);
++   let host = want.as_ref().map_or(0, |want| {
++      match want.painted.area {
++         Area::Chat => 1,
++         Area::Window => 2,
++      }
++   });
++   HOST.store(host, Ordering::Relaxed);
+    let (work, off) = lock(&STATE).follow(want, supported());
+    if off {
+       tell("Wallpapers are off on this Discord build");
+@@ -372,31 +496,50 @@ pub fn scale() -> f32 {
     window::measure().map_or(1.0, |window| window.scale)
  }
  
@@ -870,7 +2053,7 @@ index 8bbae996..27fbd0e1 100644
     let Some(draw) = draw else {
        return;
     };
-+   if draw.over.strip.is_some() && window != 0 {
++   if window != 0 && (draw.over.strip.is_some() || lock_live().is_some()) {
 +      unsafe {
 +         crate::redraw::capture(
 +            Target::Wallpaper,
@@ -886,23 +2069,34 @@ index 8bbae996..27fbd0e1 100644
     gpui::with_app(crate::redraw::app(), || {
        for layer in draw.under.iter().chain([&draw.over]) {
 +         if let Some(strip) = &layer.strip {
-+            if let Some(clip) = film(layer, strip, frame, draw.fit, draw.window) {
++            if let Some(clip) = film(layer, strip, frame, &draw) {
 +               *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), clip);
 +            }
 +            continue;
 +         }
           let image = gpui::image_styled(&layer.asset, |style| {
-             place(style, draw.fit, layer.size, draw.window);
+-            place(style, draw.fit, layer.size, draw.window);
++            place(style, layer.size, &draw);
           });
-@@ -419,20 +470,65 @@ fn float(value: u32) -> f32 {
+          if let Some(mut image) = image {
+             gpui::push_any(div, &mut image);
+@@ -419,29 +562,84 @@ fn float(value: u32) -> f32 {
     u16::try_from(value).map_or_else(|_| f32::from(u16::MAX), f32::from)
  }
  
-+fn sized(fit: Fit, image: (u32, u32), window: Option<Window>) -> Option<(f32, f32)> {
+-fn place(style: &Style, fit: Fit, image: (u32, u32), window: Option<Window>) {
++fn sized(image: (u32, u32), draw: &Draw) -> Option<(f32, f32)> {
 +   let (width, height) = (float(image.0), float(image.1));
-+   window.map(|Window { size, scale }| {
++   let fit = draw.fit;
++   draw.window.map(|Window { size, scale }| {
 +      if fit == Fit::Center {
 +         return (width / scale, height / scale);
++      }
++      if fit == Fit::Custom {
++         let placed = draw
++            .framing
++            .place((width, height), (float(size.0), float(size.1)));
++         return (placed.size.0 / scale, placed.size.1 / scale);
 +      }
 +      let (across, down) = (
 +         float(size.0) / scale / width,
@@ -917,14 +2111,16 @@ index 8bbae996..27fbd0e1 100644
 +   })
 +}
 +
-+fn film(
-+   layer: &Layer,
-+   strip: &Strip,
-+   frame: usize,
-+   fit: Fit,
-+   window: Option<Window>,
-+) -> Option<RawDiv> {
-+   let shown = sized(fit, strip.cell, window)?;
++fn focus(draw: &Draw) -> (f32, f32) {
++   if draw.fit == Fit::Custom {
++      draw.framing.settled().focus
++   } else {
++      (0.5, 0.5)
++   }
++}
++
++fn film(layer: &Layer, strip: &Strip, frame: usize, draw: &Draw) -> Option<RawDiv> {
++   let shown = sized(strip.cell, draw)?;
 +   let ratio = shown.0 / float(strip.cell.0);
 +   let (left, top) = strip.origin(frame);
 +   let mut image = gpui::image_styled(&layer.asset, |style| {
@@ -938,7 +2134,7 @@ index 8bbae996..27fbd0e1 100644
 +   })?;
 +   let mut clip = gpui::raw_div()?;
 +   gpui::style_div(&mut clip, |style| {
-+      at_size(style, Some(shown));
++      at_size(style, Some(shown), focus(draw));
 +      style.set(style.at.overflow_x, HIDDEN);
 +      style.set(style.at.overflow_y, HIDDEN);
 +   });
@@ -946,14 +2142,15 @@ index 8bbae996..27fbd0e1 100644
 +   Some(clip)
 +}
 +
- fn place(style: &Style, fit: Fit, image: (u32, u32), window: Option<Window>) {
++fn place(style: &Style, image: (u32, u32), draw: &Draw) {
 +   at_size(
 +      style,
-+      sized(fit, image, window).filter(|_| fit != Fit::Contain),
++      sized(image, draw).filter(|_| draw.fit != Fit::Contain),
++      focus(draw),
 +   );
 +}
 +
-+fn at_size(style: &Style, sized: Option<(f32, f32)>) {
++fn at_size(style: &Style, sized: Option<(f32, f32)>, focus: (f32, f32)) {
     let at = style.at;
     style.set(at.position, ABSOLUTE);
     style.float(at.flex_shrink, 0.0);
@@ -970,7 +2167,20 @@ index 8bbae996..27fbd0e1 100644
     let Some((width, height)) = sized else {
        style.lengths(&at.inset, gpui::gpui_px(0.0));
        style.lengths(&at.size, gpui::fraction(1.0));
-@@ -544,7 +640,14 @@ fn work(state: &'static Mutex<State>) {
+       return;
+    };
+-   style.length(at.inset[0], gpui::fraction(0.5));
+-   style.length(at.inset[3], gpui::fraction(0.5));
+-   style.length(at.margin[0], gpui::gpui_px(-height / 2.0));
+-   style.length(at.margin[3], gpui::gpui_px(-width / 2.0));
++   style.length(at.inset[0], gpui::fraction(focus.1));
++   style.length(at.inset[3], gpui::fraction(focus.0));
++   style.length(at.margin[0], gpui::gpui_px(-height * focus.1));
++   style.length(at.margin[3], gpui::gpui_px(-width * focus.0));
+    style.length(at.size[0], gpui::gpui_px(width));
+    style.length(at.size[1], gpui::gpui_px(height));
+ }
+@@ -544,7 +742,15 @@ fn work(state: &'static Mutex<State>) {
        };
        let live = held.files();
        drop(held);
@@ -980,13 +2190,14 @@ index 8bbae996..27fbd0e1 100644
 +         key.bucket,
 +         key.blur,
 +         key.animate,
++         key.reach,
 +         &dirs(&home),
 +         &live,
 +      );
        let done = lock(state).prepared(&key, result);
        match done {
           Done::Superseded => {},
-@@ -557,6 +660,75 @@ fn work(state: &'static Mutex<State>) {
+@@ -557,6 +763,99 @@ fn work(state: &'static Mutex<State>) {
     }
  }
  
@@ -1017,12 +2228,31 @@ index 8bbae996..27fbd0e1 100644
 +}
 +
 +fn clock(state: &'static Mutex<State>, asset: Arc<str>, strip: Arc<Strip>) {
++   let playing = Arc::clone(&asset);
 +   let spawned = std::thread::Builder::new()
 +      .name(CLOCK.to_owned())
 +      .spawn(move || tick(state, &asset, &strip));
-+   if let Err(err) = spawned {
-+      log::warn!("wallpaper: no clock thread, the wallpaper stands still: {err}");
++   match spawned {
++      Ok(handle) => {
++         let mut state = lock(state);
++         if state
++            .clock
++            .as_ref()
++            .is_some_and(|clock| Arc::ptr_eq(clock, &playing))
++         {
++            state.ticker = Some(handle.thread().clone());
++         }
++      },
++      Err(err) => log::warn!("wallpaper: no clock thread, the wallpaper stands still: {err}"),
 +   }
++}
++
++fn step(frame: usize, count: usize, played: u32, plays: u32) -> Option<(usize, u32)> {
++   if frame + 1 < count {
++      return Some((frame + 1, played));
++   }
++   let played = played.saturating_add(1);
++   (plays == 0 || played < plays).then_some((0, played))
 +}
 +
 +fn tick(state: &'static Mutex<State>, asset: &Arc<str>, strip: &Strip) {
@@ -1030,6 +2260,7 @@ index 8bbae996..27fbd0e1 100644
 +   let mut due = Instant::now();
 +   let mut checked: Option<Instant> = None;
 +   let mut moving = false;
++   let mut played = 0;
 +   while owns(state, asset) {
 +      let now = Instant::now();
 +      if checked.is_none_or(|at| now.duration_since(at) >= SIGNALS) {
@@ -1037,7 +2268,7 @@ index 8bbae996..27fbd0e1 100644
 +         checked = Some(now);
 +      }
 +      if !moving {
-+         std::thread::sleep(PAUSED);
++         std::thread::park_timeout(PAUSED);
 +         due = Instant::now();
 +         continue;
 +      }
@@ -1049,12 +2280,16 @@ index 8bbae996..27fbd0e1 100644
 +         if left.is_zero() {
 +            break;
 +         }
-+         std::thread::sleep(left.min(NAP));
++         std::thread::park_timeout(left);
 +         if !owns(state, asset) {
 +            return;
 +         }
 +      }
-+      FRAME.store((frame + 1) % count, Ordering::Relaxed);
++      let Some((next, turns)) = step(frame, count, played, strip.plays) else {
++         return;
++      };
++      played = turns;
++      FRAME.store(next, Ordering::Relaxed);
 +      crate::redraw::invalidate_or_fallback(&[Target::Wallpaper]);
 +   }
 +}
@@ -1062,7 +2297,7 @@ index 8bbae996..27fbd0e1 100644
  fn tell(why: &str) {
     static TOLD: Once = Once::new();
     log::warn!("wallpaper: {why}");
-@@ -571,6 +743,76 @@ fn tell(why: &str) {
+@@ -571,6 +870,76 @@ fn tell(why: &str) {
     });
  }
  
@@ -1139,7 +2374,42 @@ index 8bbae996..27fbd0e1 100644
  #[cfg(windows)]
  mod window {
     use std::cell::Cell;
-@@ -747,11 +989,12 @@ mod tests {
+@@ -597,6 +966,23 @@ mod window {
+       fn GetClassNameW(window: isize, name: *mut u16, len: i32) -> i32;
+       fn IsWindowVisible(window: isize) -> i32;
+       fn GetDpiForWindow(window: isize) -> u32;
++      fn GetCursorPos(point: *mut [i32; 2]) -> i32;
++      fn ScreenToClient(window: isize, point: *mut [i32; 2]) -> i32;
++   }
++
++   pub fn pointer() -> Option<(f32, f32)> {
++      let window = FOUND
++         .try_with(Cell::get)
++         .ok()
++         .filter(|window| *window != 0)?;
++      let mut point = [0_i32; 2];
++      // SAFETY: `point` is a `POINT` both calls fill in, and a window that is
++      // gone makes the second call fail.
++      let inside = unsafe {
++         GetCursorPos(&raw mut point) != 0 && ScreenToClient(window, &raw mut point) != 0
++      };
++      let part = |value: i32| i16::try_from(value).ok().map(f32::from);
++      inside.then(|| part(point[0]).zip(part(point[1]))).flatten()
+    }
+ 
+    #[link(name = "kernel32")]
+@@ -674,6 +1060,10 @@ mod window {
+          scale: 1.0,
+       })
+    }
++
++   pub const fn pointer() -> Option<(f32, f32)> {
++      None
++   }
+ }
+ 
+ #[cfg(test)]
+@@ -747,11 +1137,14 @@ mod tests {
     fn want(home: &Path, sha: &str) -> Want {
        Want {
           painted: Painted {
@@ -1154,10 +2424,12 @@ index 8bbae996..27fbd0e1 100644
 +            dim:     0.2,
 +            blur:    0,
 +            animate: true,
++            zoom:    1.0,
++            focus:   (0.5, 0.5),
           },
           home:    home.to_owned(),
        }
-@@ -965,6 +1208,124 @@ mod tests {
+@@ -965,6 +1358,268 @@ mod tests {
        assert!(file.starts_with(home.join("plumecord-themes/cache")));
     }
  
@@ -1245,7 +2517,7 @@ index 8bbae996..27fbd0e1 100644
 +      let draw = draw.expect("drawn");
 +      let strip = draw.over.strip.clone().expect("a sheet");
 +      assert_eq!(strip.delays.len(), 4);
-+      assert!(draw.over.asset.ends_with("-a.png"));
++      assert!(draw.over.asset.ends_with("-a2.png"));
 +      let played = lock(state).play().expect("a clock");
 +      assert!(Arc::ptr_eq(&played.0, &draw.over.asset));
 +      assert!(lock(state).play().is_none());
@@ -1262,6 +2534,150 @@ index 8bbae996..27fbd0e1 100644
 +      assert!(lock(state).play().is_none());
 +      lock(state).follow(None, true);
 +      assert!(lock(state).clock.is_none());
++   }
++
++   #[test]
++   fn the_texture_follows_the_windows_physical_pixels() {
++      let home = home("physical");
++      let state = ready(&home, "physical", 'c');
++      let mut now = Instant::now();
++      for (points, scale) in [
++         ((1280, 720), 1.0_f32),
++         ((1280, 720), 1.5),
++         ((1920, 1080), 2.0),
++      ] {
++         let window = Window {
++            size: (
++               (float(points.0) * scale).round() as u32,
++               (float(points.1) * scale).round() as u32,
++            ),
++            scale,
++         };
++         frame(state, window, now);
++         now += SETTLE * 2;
++         frame(state, window, now);
++         let (draw, work) = frame(state, window, now);
++         assert!(!work, "{window:?}");
++         let draw = draw.expect("drawn");
++         let key = lock(state).shown.as_ref().expect("shown").key.clone();
++         assert_eq!(key.bucket, cache::bucket(window.size));
++         assert_eq!(key.reach, cache::Reach::Cover);
++         let shrink = (2560.0 / float(window.size.0.max(window.size.1))).min(1.0);
++         assert!(
++            float(draw.over.size.0) >= float(window.size.0) * shrink - 1.0,
++            "{draw:?}"
++         );
++         assert!(
++            float(draw.over.size.1) >= float(window.size.1) * shrink - 1.0,
++            "{draw:?}"
++         );
++         assert!(draw.over.size.0.max(draw.over.size.1) <= cache::DRAW_SIDE);
++         let (width, height) = sized(draw.over.size, &draw).expect("sized");
++         assert!(width >= float(points.0) - 0.5 && height >= float(points.1) - 0.5);
++         assert!(
++            (width - float(points.0)).abs() < 1.0 || (height - float(points.1)).abs() < 1.0,
++            "{width} {height}"
++         );
++      }
++      let mut centered = want(&home, &sha('c'));
++      centered.painted.fit = Fit::Center;
++      assert!(follow(state, Some(centered)));
++      let (draw, _) = frame(state, WIDE, now + SETTLE * 4);
++      assert_eq!(draw.expect("drawn").over.size, (64, 64));
++   }
++
++   #[test]
++   fn a_custom_fit_is_placed_by_zoom_and_focus() {
++      let draw = |fit, zoom, focus| {
++         Draw {
++            under: None,
++            over: Layer {
++               asset: Arc::from("a"),
++               size:  (1600, 900),
++               strip: None,
++            },
++            fit,
++            dim: 0.0,
++            window: Some(Window {
++               size:  (2880, 1620),
++               scale: 1.5,
++            }),
++            framing: Framing { zoom, focus },
++         }
++      };
++      let near = |draw: &Draw, width: f32, height: f32| {
++         sized((1600, 900), draw)
++            .is_some_and(|size| (size.0 - width).abs() < 0.01 && (size.1 - height).abs() < 0.01)
++      };
++      let custom = draw(Fit::Custom, 2.0, (0.25, 0.75));
++      assert!(near(&custom, 3840.0, 2160.0));
++      assert_eq!(focus(&custom), (0.25, 0.75));
++      let cover = draw(Fit::Cover, 2.0, (0.25, 0.75));
++      assert!(near(&cover, 1920.0, 1080.0));
++      assert_eq!(focus(&cover), (0.5, 0.5));
++      let wild = draw(Fit::Custom, 90.0, (-4.0, f32::NAN));
++      assert!(near(&wild, 7680.0, 4320.0));
++      assert_eq!(focus(&wild), (0.0, 0.5));
++   }
++
++   #[test]
++   fn cancel_puts_the_saved_framing_back() {
++      let _global = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++      let home = home("live");
++      let state = fresh();
++      let mut saved = want(&home, &sha('d'));
++      saved.painted.fit = Fit::Custom;
++      saved.painted.zoom = 2.0;
++      saved.painted.focus = (0.2, 0.8);
++      lock(state).follow(Some(saved), true);
++      let kept = Framing {
++         zoom:  2.0,
++         focus: (0.2, 0.8),
++      };
++      assert_eq!(lock(state).framing(), Some((Fit::Custom, kept)));
++      let moved = Framing {
++         zoom:  3.1,
++         focus: (0.9, 0.1),
++      };
++      frame_live(Some(moved), false);
++      assert_eq!(lock(state).framing(), Some((Fit::Custom, moved)));
++      frame_live(None, false);
++      assert_eq!(lock(state).framing(), Some((Fit::Custom, kept)));
++      lock(state).follow(Some(want(&home, &sha('d'))), true);
++      frame_live(Some(moved), false);
++      assert_eq!(lock(state).framing(), Some((Fit::Custom, moved)));
++      frame_live(None, false);
++      assert_eq!(
++         lock(state).framing(),
++         Some((Fit::Cover, Framing::default()))
++      );
++      frame_live(Some(moved), true);
++      super::follow(None, Some(&home));
++      assert_eq!(*lock_live(), None);
++      frame_live(Some(moved), false);
++      super::follow(None, Some(&home));
++      assert!(lock_live().is_some());
++      frame_live(None, false);
++   }
++
++   #[test]
++   fn a_finite_loop_count_stops_on_the_last_frame() {
++      let run = |plays: u32| {
++         let (mut frame, mut played, mut shown) = (0, 0, vec![0]);
++         while let Some((next, turns)) = step(frame, 3, played, plays) {
++            (frame, played) = (next, turns);
++            shown.push(frame);
++            if shown.len() > 12 {
++               break;
++            }
++         }
++         shown
++      };
++      assert_eq!(run(1), [0, 1, 2]);
++      assert_eq!(run(2), [0, 1, 2, 0, 1, 2]);
++      assert_eq!(run(0).len(), 13);
++      assert_eq!(step(0, 1, 0, 1), None);
++      assert_eq!(step(0, 1, 0, 0), Some((0, 1)));
 +   }
 +
 +   fn owns_now(state: &'static Mutex<State>, asset: &Arc<str>) -> bool {
@@ -1282,7 +2698,7 @@ index 8bbae996..27fbd0e1 100644
     #[test]
     fn locator_miss_keeps_the_rest_of_the_theme() {
        let _global = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-@@ -987,7 +1348,7 @@ mod tests {
+@@ -987,7 +1642,7 @@ mod tests {
        assert!(flatten(&palette, Color::rgb(0, 0, 0)).is_some());
        lock(&STATE).failed = true;
        let mut div = gpui::RawDiv::zeroed();
@@ -1292,10 +2708,34 @@ index 8bbae996..27fbd0e1 100644
        super::follow(None, Some(&home));
     }
 diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
-index debc6c04..1596b0c3 100644
+index debc6c04..7d7c518b 100644
 --- a/crates/ui-desktop/src/lib.rs
 +++ b/crates/ui-desktop/src/lib.rs
-@@ -356,7 +356,7 @@ impl Pick {
+@@ -302,6 +302,23 @@ fn take_shortcut(shortcut: Shortcut) -> bool {
+       .is_some_and(|handler| handler(shortcut))
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Input {
++   Escape,
++   Wheel(i16),
++}
++
++static INPUT_HANDLER: OnceLock<fn(Input) -> bool> = OnceLock::new();
++
++pub fn set_input_handler(handler: fn(Input) -> bool) {
++   let _ = INPUT_HANDLER.set(handler);
++}
++
++#[cfg(windows)]
++fn take_input(input: Input) -> bool {
++   INPUT_HANDLER.get().is_some_and(|handler| handler(input))
++}
++
+ static TAKE_F1: AtomicBool = AtomicBool::new(false);
+ 
+ /// Has the platform key hooks drop F1 before Discord sees it while `on`.
+@@ -356,7 +373,7 @@ impl Pick {
     pub const WALLPAPER: Self = Self {
        title:      "Choose a Wallpaper",
        label:      "Images",
@@ -1304,3 +2744,49 @@ index debc6c04..1596b0c3 100644
     };
     pub const FONT: Self = Self {
        title:      "Add a Font File (.ttf, .otf)",
+diff --git a/crates/ui-desktop/src/webview.rs b/crates/ui-desktop/src/webview.rs
+index 4c016657..cea04b80 100644
+--- a/crates/ui-desktop/src/webview.rs
++++ b/crates/ui-desktop/src/webview.rs
+@@ -23,6 +23,7 @@ use std::{
+ const WM_NULL: u32 = 0x0000;
+ const WM_KEYDOWN: u32 = 0x0100;
+ const WM_SYSKEYDOWN: u32 = 0x0104;
++const WM_MOUSEWHEEL: u32 = 0x020A;
+ const WH_GETMESSAGE: i32 = 3;
+ const HC_ACTION: i32 = 0;
+ /// The message is leaving the queue, so each key press is seen once.
+@@ -36,6 +37,7 @@ const VK_RCONTROL: i32 = 0xA3;
+ const VK_LMENU: i32 = 0xA4;
+ const VK_RMENU: i32 = 0xA5;
+ const VK_F1: usize = 0x70;
++const VK_ESCAPE: usize = 0x1B;
+ 
+ static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+ 
+@@ -82,7 +84,13 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
+       // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
+       // which the hook may rewrite before the thread dispatches it.
+       let msg = unsafe { &mut *(lparam as *mut Msg) };
+-      if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam) {
++      let taken = match msg.message {
++         WM_KEYDOWN if msg.wparam == VK_ESCAPE && crate::take_input(crate::Input::Escape) => true,
++         WM_KEYDOWN | WM_SYSKEYDOWN => take_key(msg.wparam, msg.lparam),
++         WM_MOUSEWHEEL => crate::take_input(crate::Input::Wheel(wheel(msg.wparam))),
++         _ => false,
++      };
++      if taken {
+          // Taken: Discord gets nothing to dispatch.
+          msg.message = WM_NULL;
+       }
+@@ -91,6 +99,10 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+ }
+ 
++fn wheel(wparam: usize) -> i16 {
++   u16::try_from((wparam >> 16) & 0xFFFF).map_or(0, u16::cast_signed)
++}
++
+ /// Whether a key press is Sunbird's: `Ctrl+Shift+X`, a plugin's shortcut, or F1
+ /// while the `no-f1` tweak holds it.
+ fn take_key(wparam: usize, lparam: isize) -> bool {

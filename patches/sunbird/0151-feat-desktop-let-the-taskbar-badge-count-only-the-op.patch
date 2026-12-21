@@ -6,29 +6,36 @@ Subject: [PATCH] feat(desktop): let the taskbar badge count only the open
 
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
- crates/runtime-desktop/src/account_badge.rs | 121 ++++++++++++++++++++
- crates/runtime-desktop/src/holds.rs         |   5 +
+ crates/runtime-desktop/src/account_badge.rs | 272 ++++++++++++++++++++
+ crates/runtime-desktop/src/clients.rs       |   2 +-
+ crates/runtime-desktop/src/holds.rs         |  23 ++
  crates/runtime-desktop/src/lib.rs           |   3 +
  crates/runtime-desktop/src/located.rs       |   5 +
  crates/runtime-mobile/src/lib.rs            |   3 +-
  crates/runtime/src/platform.rs              |   2 +
- crates/sigs/src/locate.rs                   |  11 ++
- crates/sigs/src/locate/badge.rs             |  46 ++++++++
- 8 files changed, 195 insertions(+), 1 deletion(-)
+ crates/sigs/src/locate.rs                   |  11 +
+ crates/sigs/src/locate/badge.rs             |  46 ++++
+ 9 files changed, 365 insertions(+), 2 deletions(-)
  create mode 100644 crates/runtime-desktop/src/account_badge.rs
 
 diff --git a/crates/runtime-desktop/src/account_badge.rs b/crates/runtime-desktop/src/account_badge.rs
 new file mode 100644
-index 00000000..024913fa
+index 00000000..592cc93f
 --- /dev/null
 +++ b/crates/runtime-desktop/src/account_badge.rs
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,272 @@
 +use std::{
-+   ops::Range,
++   fmt::Write,
++   hash::{
++      DefaultHasher,
++      Hash,
++      Hasher,
++   },
 +   sync::{
 +      OnceLock,
 +      atomic::{
 +         AtomicBool,
++         AtomicU64,
 +         Ordering,
 +      },
 +   },
@@ -48,11 +55,20 @@ index 00000000..024913fa
 +   app:   usize,
 +}
 +
-+type MapFn = unsafe extern "C" fn(*mut u8, *const Sources) -> *mut u8;
++#[repr(C)]
++struct Badges {
++   cap: usize,
++   ptr: *mut Badge,
++   len: usize,
++}
++
++type Badge = [u32; 2];
++
++type MapFn = unsafe extern "C" fn(*mut Badges, *const Sources) -> *mut Badges;
 +
 +static MAP: OnceLock<MapFn> = OnceLock::new();
 +static OPEN_ONLY: AtomicBool = AtomicBool::new(false);
-+static UNMATCHED: AtomicBool = AtomicBool::new(false);
++static LOGGED: AtomicU64 = AtomicU64::new(0);
 +
 +pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 +   let func = match crate::located::ACCOUNT_BADGES.get(ix) {
@@ -75,19 +91,49 @@ index 00000000..024913fa
 +}
 +
 +pub fn set(on: bool) {
-+   OPEN_ONLY.store(on, Ordering::Release);
++   if OPEN_ONLY.swap(on, Ordering::AcqRel) != on {
++      log::info!(
++         "account badge: {}, the taskbar follows on Discord's next badge update",
++         if on {
++            "counting the open account"
++         } else {
++            "counting every account"
++         }
++      );
++   }
 +}
 +
-+extern "C" fn map(out: *mut u8, sources: *const Sources) -> *mut u8 {
++pub fn narrowing() -> bool {
++   OPEN_ONLY.load(Ordering::Acquire)
++}
++
++extern "C" fn map(out: *mut Badges, sources: *const Sources) -> *mut Badges {
 +   let original = *MAP.wait();
-+   let open = if OPEN_ONLY.load(Ordering::Acquire) {
-+      front_user()
-+   } else {
-+      None
++   let made = unsafe { original(out, sources) };
++   unsafe { narrow(&*sources, &mut *out) };
++   made
++}
++
++unsafe fn narrow(sources: &Sources, badges: &mut Badges) {
++   let Some(len) = (sources.end as usize).checked_sub(sources.start as usize) else {
++      return;
 +   };
-+   let narrowed = open.and_then(|user| unsafe { narrow(&*sources, user) });
-+   let sources = narrowed.as_ref().map_or(sources, std::ptr::from_ref);
-+   unsafe { original(out, sources) }
++   if badges.len == 0 || badges.ptr.is_null() {
++      return;
++   }
++   let items = unsafe { std::slice::from_raw_parts(sources.start, len) };
++   let pairs = unsafe { std::slice::from_raw_parts_mut(badges.ptr, badges.len) };
++   let accounts = accounts(items);
++   let on = narrowing();
++   let open = if on { front_user() } else { None };
++   let keep = accounts
++      .as_deref()
++      .and_then(|accounts| pick(accounts, pairs, open));
++   report(accounts.as_deref(), pairs, on, open, keep);
++   if let Some(at) = keep {
++      pairs[0] = pairs[at];
++      badges.len = 1;
++   }
 +}
 +
 +fn front_user() -> Option<u64> {
@@ -95,30 +141,94 @@ index 00000000..024913fa
 +   phoenix_runtime::store::front_account(&files)?.parse().ok()
 +}
 +
-+unsafe fn narrow(sources: &Sources, user: u64) -> Option<Sources> {
-+   let len = (sources.end as usize).checked_sub(sources.start as usize)?;
-+   let items = unsafe { std::slice::from_raw_parts(sources.start, len) };
-+   let Some(range) = source_of(items, user) else {
-+      if !UNMATCHED.swap(true, Ordering::Relaxed) {
-+         log::warn!("account badge: no badge source is the open account's, counting every account");
-+      }
-+      return None;
-+   };
-+   Some(Sources {
-+      start: unsafe { sources.start.add(range.start) },
-+      end:   unsafe { sources.start.add(range.end) },
-+      app:   sources.app,
-+   })
-+}
-+
-+fn source_of(items: &[u8], user: u64) -> Option<Range<usize>> {
++fn accounts(items: &[u8]) -> Option<Vec<u64>> {
 +   let (whole, []) = items.as_chunks::<SOURCE_SIZE>() else {
 +      return None;
 +   };
-+   let at = whole
++   whole
 +      .iter()
-+      .position(|item| item[SOURCE_ACCOUNT..SOURCE_ACCOUNT + 8] == user.to_le_bytes())?;
-+   Some(at * SOURCE_SIZE..(at + 1) * SOURCE_SIZE)
++      .map(|item| {
++         item[SOURCE_ACCOUNT..SOURCE_ACCOUNT + 8]
++            .try_into()
++            .ok()
++            .map(u64::from_le_bytes)
++      })
++      .collect()
++}
++
++fn pick(accounts: &[u64], pairs: &[Badge], open: Option<u64>) -> Option<usize> {
++   if accounts.len() != pairs.len() {
++      return None;
++   }
++   let open = open?;
++   accounts.iter().position(|&account| account == open)
++}
++
++fn shown(pairs: &[Badge]) -> String {
++   let mut dot = false;
++   let mut count = 0_u32;
++   for &[state, value] in pairs {
++      match state {
++         0 => {},
++         1 => dot = true,
++         _ => count = count.saturating_add(value),
++      }
++   }
++   match (count, dot) {
++      (0, true) => "a dot".to_owned(),
++      (0, false) => "nothing".to_owned(),
++      (count, _) => count.to_string(),
++   }
++}
++
++fn summary(
++   accounts: Option<&[u64]>,
++   pairs: &[Badge],
++   on: bool,
++   open: Option<u64>,
++   keep: Option<usize>,
++) -> String {
++   let mut line = String::from("account badge: ");
++   match accounts {
++      Some(accounts) if accounts.len() == pairs.len() => {
++         for (at, (&account, pair)) in accounts.iter().zip(pairs).enumerate() {
++            if at > 0 {
++               line.push_str(", ");
++            }
++            let _ = write!(line, "{} {}", crate::clients::tag(account), shown(&[*pair]));
++            if Some(account) == open {
++               line.push_str(" (open)");
++            }
++         }
++      },
++      _ => {
++         let _ = write!(line, "{} counts that match no account", pairs.len());
++      },
++   }
++   let reason = match (on, open, keep) {
++      (_, _, Some(_)) => "the open account",
++      (false, ..) => "every account, the toggle is off",
++      (true, None, _) => "every account, the open account is unknown",
++      (true, Some(_), None) => "every account, no badge source is the open account's",
++   };
++   let chosen = keep.map_or_else(|| shown(pairs), |at| shown(&pairs[at..=at]));
++   let _ = write!(line, "; the taskbar shows {chosen}, counting {reason}");
++   line
++}
++
++fn report(
++   accounts: Option<&[u64]>,
++   pairs: &[Badge],
++   on: bool,
++   open: Option<u64>,
++   keep: Option<usize>,
++) {
++   let mut hasher = DefaultHasher::new();
++   (accounts, pairs, on, open, keep).hash(&mut hasher);
++   let key = hasher.finish() | 1;
++   if LOGGED.swap(key, Ordering::Relaxed) != key {
++      log::info!("{}", summary(accounts, pairs, on, open, keep));
++   }
 +}
 +
 +#[cfg(test)]
@@ -137,15 +247,70 @@ index 00000000..024913fa
 +         .collect()
 +   }
 +
++   fn counts(values: &[u32]) -> Vec<Badge> {
++      values
++         .iter()
++         .map(|&value| [u32::from(value > 0) * 2, value])
++         .collect()
++   }
++
 +   #[test]
 +   fn refuses_a_list_that_is_not_whole_sources() {
 +      let mut items = sources(&[OPEN]);
 +      items.push(0);
-+      assert_eq!(source_of(&items, OPEN), None);
++      assert_eq!(accounts(&items), None);
++   }
++
++   #[test]
++   fn counts_every_account_when_counts_and_sources_differ() {
++      assert_eq!(pick(&[OPEN, 22], &counts(&[0]), Some(OPEN)), None);
++   }
++
++   #[test]
++   fn shows_what_discords_fold_would() {
++      assert_eq!(shown(&counts(&[4, 0, 3])), "7");
++      assert_eq!(shown(&[[1, 0], [0, 0]]), "a dot");
++      assert_eq!(shown(&[[1, 0], [2, 2]]), "2");
++      assert_eq!(shown(&[[0, 0]]), "nothing");
++      assert_eq!(shown(&[[2, u32::MAX], [2, 1]]), u32::MAX.to_string());
++   }
++
++   #[test]
++   fn the_log_names_each_account_and_the_choice() {
++      let pairs = counts(&[4, 1, 5]);
++      let line = summary(Some(&[11, OPEN, 33]), &pairs, true, Some(OPEN), Some(1));
++      assert!(
++         line.contains(&format!("{} 1 (open)", crate::clients::tag(OPEN))),
++         "{line}"
++      );
++      assert!(
++         line.ends_with("the taskbar shows 1, counting the open account"),
++         "{line}"
++      );
++      let line = summary(Some(&[11, OPEN, 33]), &pairs, false, None, None);
++      assert!(
++         line.ends_with("shows 10, counting every account, the toggle is off"),
++         "{line}"
++      );
++      let line = summary(None, &pairs, true, Some(OPEN), None);
++      assert!(line.contains("3 counts that match no account"), "{line}");
 +   }
 +}
+diff --git a/crates/runtime-desktop/src/clients.rs b/crates/runtime-desktop/src/clients.rs
+index 66981b8e..49aaa38e 100644
+--- a/crates/runtime-desktop/src/clients.rs
++++ b/crates/runtime-desktop/src/clients.rs
+@@ -249,7 +249,7 @@ fn unresolved(located: bool, kept: usize, observed: Option<Observed>) -> Option<
+    })
+ }
+ 
+-fn tag(user: u64) -> String {
++pub fn tag(user: u64) -> String {
+    let hash = user
+       .to_le_bytes()
+       .iter()
 diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
-index ce99eb12..76c5c88d 100644
+index ce99eb12..7a587bfc 100644
 --- a/crates/runtime-desktop/src/holds.rs
 +++ b/crates/runtime-desktop/src/holds.rs
 @@ -62,6 +62,7 @@ pub enum Hold {
@@ -188,6 +353,28 @@ index ce99eb12..76c5c88d 100644
     counts::hide(held.iter().filter_map(|entry| {
        if let Hold::HiddenCount(count) = entry.hold { Some(count) } else { None }
     }));
+@@ -322,3 +327,21 @@ fn apply(held: &[Held]) {
+    }));
+    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn the_badge_hold_narrows_the_taskbar_badge() {
++      let held = Held {
++         id:    1,
++         owner: "notifications-pings".to_owned(),
++         hold:  Hold::OpenAccountBadge,
++      };
++      apply(std::slice::from_ref(&held));
++      assert!(crate::account_badge::narrowing());
++      apply(&[]);
++      assert!(!crate::account_badge::narrowing());
++   }
++}
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
 index 8528b821..6addba99 100644
 --- a/crates/runtime-desktop/src/lib.rs

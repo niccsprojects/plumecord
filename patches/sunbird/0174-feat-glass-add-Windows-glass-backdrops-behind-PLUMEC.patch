@@ -1,0 +1,586 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:26:44 +0100
+Subject: [PATCH] feat(glass): add Windows glass backdrops behind
+ PLUMECORD_BACKDROP
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/elements/layout.rs |   2 +
+ crates/runtime-desktop/src/glass.rs           | 520 ++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs             |   2 +
+ crates/runtime-desktop/src/mana_theme.rs      |   8 +
+ 4 files changed, 532 insertions(+)
+ create mode 100644 crates/runtime-desktop/src/glass.rs
+
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index 30eded9e..b993bc5d 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -347,6 +347,8 @@ unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
+       let _ = WINDOW.try_with(|cell| cell.set(window));
+       #[cfg(windows)]
+       crate::video_probe::follow();
++      #[cfg(windows)]
++      crate::glass::follow();
+    }
+    if let Some(found) = FOUND.get()
+       && !div.is_null()
+diff --git a/crates/runtime-desktop/src/glass.rs b/crates/runtime-desktop/src/glass.rs
+new file mode 100644
+index 00000000..854b6d32
+--- /dev/null
++++ b/crates/runtime-desktop/src/glass.rs
+@@ -0,0 +1,520 @@
++use std::fmt;
++
++const SYSTEM_BACKDROP_BUILD: u32 = 22621;
++const ACCENT_BUILD: u32 = 17134;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Mode {
++   Mica,
++   MicaAlt,
++   Acrylic,
++   Blur,
++}
++
++impl Mode {
++   pub fn parse(text: &str) -> Option<Self> {
++      match text.trim().to_ascii_lowercase().as_str() {
++         "mica" => Some(Self::Mica),
++         "mica-alt" | "mica_alt" | "micaalt" => Some(Self::MicaAlt),
++         "acrylic" => Some(Self::Acrylic),
++         "blur" => Some(Self::Blur),
++         _ => None,
++      }
++   }
++
++   const fn backdrop(self) -> Option<u32> {
++      match self {
++         Self::Mica => Some(2),
++         Self::Acrylic => Some(3),
++         Self::MicaAlt => Some(4),
++         Self::Blur => None,
++      }
++   }
++}
++
++impl fmt::Display for Mode {
++   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++      f.write_str(match self {
++         Self::Mica => "mica",
++         Self::MicaAlt => "mica-alt",
++         Self::Acrylic => "acrylic",
++         Self::Blur => "blur",
++      })
++   }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Plan {
++   Backdrop(u32),
++   Accent,
++   Off,
++}
++
++impl fmt::Display for Plan {
++   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++      match self {
++         Self::Backdrop(2) => f.write_str("DWMSBT_MAINWINDOW"),
++         Self::Backdrop(3) => f.write_str("DWMSBT_TRANSIENTWINDOW"),
++         Self::Backdrop(4) => f.write_str("DWMSBT_TABBEDWINDOW"),
++         Self::Backdrop(other) => write!(f, "DWMSBT {other}"),
++         Self::Accent => f.write_str("ACCENT_ENABLE_ACRYLICBLURBEHIND"),
++         Self::Off => f.write_str("nothing"),
++      }
++   }
++}
++
++pub const fn plan(mode: Mode, build: u32) -> Plan {
++   match mode.backdrop() {
++      Some(kind) if build >= SYSTEM_BACKDROP_BUILD => Plan::Backdrop(kind),
++      _ if build >= ACCENT_BUILD => Plan::Accent,
++      _ => Plan::Off,
++   }
++}
++
++#[cfg(windows)] pub use os::follow;
++
++#[cfg(windows)]
++mod os {
++   use std::{
++      cell::RefCell,
++      ffi::c_void,
++      sync::OnceLock,
++      time::{
++         Duration,
++         Instant,
++      },
++   };
++
++   use super::{
++      Mode,
++      Plan,
++      plan,
++   };
++
++   const VAR: &str = "PLUMECORD_BACKDROP";
++   const RECHECK: Duration = Duration::from_secs(1);
++   const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
++   const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
++   const WCA_ACCENT_POLICY: u32 = 19;
++   const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
++
++   #[repr(C)]
++   struct Margins {
++      left:   i32,
++      right:  i32,
++      top:    i32,
++      bottom: i32,
++   }
++
++   #[repr(C)]
++   #[derive(Default)]
++   struct Accent {
++      state:     u32,
++      flags:     u32,
++      gradient:  u32,
++      animation: u32,
++   }
++
++   #[repr(C)]
++   struct Attribute {
++      kind: u32,
++      data: *mut c_void,
++      size: usize,
++   }
++
++   #[repr(C)]
++   struct Version {
++      size:     u32,
++      major:    u32,
++      minor:    u32,
++      build:    u32,
++      platform: u32,
++      service:  [u16; 128],
++   }
++
++   #[repr(C)]
++   #[derive(Default)]
++   struct Rect {
++      left:   i32,
++      top:    i32,
++      right:  i32,
++      bottom: i32,
++   }
++
++   type CompositionFn = unsafe extern "system" fn(isize, *mut Attribute) -> i32;
++
++   #[link(name = "dwmapi")]
++   unsafe extern "system" {
++      fn DwmSetWindowAttribute(window: isize, kind: u32, data: *const c_void, size: u32) -> i32;
++      fn DwmGetWindowAttribute(window: isize, kind: u32, data: *mut c_void, size: u32) -> i32;
++      fn DwmExtendFrameIntoClientArea(window: isize, margins: *const Margins) -> i32;
++   }
++
++   #[link(name = "user32")]
++   unsafe extern "system" {
++      fn EnumThreadWindows(
++         thread: u32,
++         cb: unsafe extern "system" fn(isize, isize) -> i32,
++         data: isize,
++      ) -> i32;
++      fn GetClassNameW(window: isize, name: *mut u16, max: i32) -> i32;
++      fn GetClientRect(window: isize, rect: *mut Rect) -> i32;
++      fn GetForegroundWindow() -> isize;
++      fn IsWindow(window: isize) -> i32;
++      fn IsWindowVisible(window: isize) -> i32;
++   }
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn GetCurrentThreadId() -> u32;
++      fn GetModuleHandleW(name: *const u16) -> *mut c_void;
++      fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
++   }
++
++   #[link(name = "ntdll")]
++   unsafe extern "system" {
++      fn RtlGetVersion(info: *mut Version) -> i32;
++   }
++
++   #[derive(Default)]
++   #[expect(clippy::struct_excessive_bools)]
++   struct Glass {
++      window:    isize,
++      checked:   Option<Instant>,
++      active:    Option<bool>,
++      dark:      Option<bool>,
++      applied:   bool,
++      reset:     bool,
++      contested: bool,
++      failed:    bool,
++      idle:      bool,
++   }
++
++   thread_local! {
++      static GLASS: RefCell<Glass> = RefCell::new(Glass::default());
++   }
++
++   fn build() -> u32 {
++      let mut info = Version {
++         size:     u32::try_from(size_of::<Version>()).unwrap_or_default(),
++         major:    0,
++         minor:    0,
++         build:    0,
++         platform: 0,
++         service:  [0; 128],
++      };
++      unsafe { RtlGetVersion(&raw mut info) };
++      info.build
++   }
++
++   fn setting() -> Option<(Mode, Plan)> {
++      static SETTING: OnceLock<Option<(Mode, Plan)>> = OnceLock::new();
++      *SETTING.get_or_init(|| {
++         let text = std::env::var(VAR).ok()?;
++         let Some(mode) = Mode::parse(&text) else {
++            log::warn!(
++               "glass: {VAR}={text:?} is not mica, mica-alt, acrylic or blur, Discord stays opaque"
++            );
++            return None;
++         };
++         let build = build();
++         let chosen = plan(mode, build);
++         match (mode, chosen) {
++            (Mode::Blur, Plan::Accent) | (_, Plan::Backdrop(_)) => {
++               log::info!("glass: {mode} on Windows build {build} applies {chosen}");
++            },
++            (_, Plan::Accent) => {
++               log::warn!(
++                  "glass: {mode} needs Windows build 22621, build {build} falls back to blur \
++                   ({chosen})"
++               );
++            },
++            (_, Plan::Off) => {
++               log::warn!(
++                  "glass: {mode} needs Windows build 17134 or later, build {build} stays opaque"
++               );
++            },
++         }
++         (chosen != Plan::Off).then_some((mode, chosen))
++      })
++   }
++
++   fn wide(text: &str) -> Vec<u16> {
++      text.encode_utf16().chain([0]).collect()
++   }
++
++   fn area(window: isize) -> i64 {
++      let mut rect = Rect::default();
++      if unsafe { GetClientRect(window, &raw mut rect) } == 0 {
++         return 0;
++      }
++      i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top)
++   }
++
++   unsafe extern "system" fn largest(window: isize, data: isize) -> i32 {
++      let best = unsafe { &mut *(data as *mut (isize, i64)) };
++      let mut class = [0u16; 32];
++      let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), 32) };
++      let zed = usize::try_from(len).is_ok_and(|len| {
++         class[..len.min(32)]
++            .iter()
++            .copied()
++            .eq("Zed::Window".encode_utf16())
++      });
++      if zed && unsafe { IsWindowVisible(window) } != 0 {
++         let size = area(window);
++         if size > best.1 {
++            *best = (window, size);
++         }
++      }
++      1
++   }
++
++   fn main_window() -> isize {
++      let mut best = (0isize, 0i64);
++      unsafe {
++         EnumThreadWindows(
++            GetCurrentThreadId(),
++            largest,
++            (&raw mut best).addr().cast_signed(),
++         );
++      }
++      best.0
++   }
++
++   fn composition(name: &[u8]) -> Option<CompositionFn> {
++      let user32 = unsafe { GetModuleHandleW(wide("user32.dll").as_ptr()) };
++      if user32.is_null() {
++         return None;
++      }
++      let found = unsafe { GetProcAddress(user32, name.as_ptr()) };
++      (!found.is_null())
++         .then(|| unsafe { std::mem::transmute::<*mut c_void, CompositionFn>(found) })
++   }
++
++   fn accent_state(window: isize) -> Option<u32> {
++      static GET: OnceLock<Option<CompositionFn>> = OnceLock::new();
++      let get = (*GET.get_or_init(|| composition(b"GetWindowCompositionAttribute\0")))?;
++      let mut accent = Accent::default();
++      let mut attribute = Attribute {
++         kind: WCA_ACCENT_POLICY,
++         data: (&raw mut accent).cast(),
++         size: size_of::<Accent>(),
++      };
++      (unsafe { get(window, &raw mut attribute) } != 0).then_some(accent.state)
++   }
++
++   fn set_accent(window: isize) -> Result<(), String> {
++      static SET: OnceLock<Option<CompositionFn>> = OnceLock::new();
++      let set = (*SET.get_or_init(|| composition(b"SetWindowCompositionAttribute\0")))
++         .ok_or("user32 has no SetWindowCompositionAttribute")?;
++      let mut accent = Accent {
++         state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
++         ..Accent::default()
++      };
++      let mut attribute = Attribute {
++         kind: WCA_ACCENT_POLICY,
++         data: (&raw mut accent).cast(),
++         size: size_of::<Accent>(),
++      };
++      if unsafe { set(window, &raw mut attribute) } == 0 {
++         return Err(format!(
++            "SetWindowCompositionAttribute failed with {}",
++            std::io::Error::last_os_error()
++         ));
++      }
++      Ok(())
++   }
++
++   fn read_u32(window: isize, kind: u32) -> Option<u32> {
++      let mut value = 0u32;
++      let hr = unsafe { DwmGetWindowAttribute(window, kind, (&raw mut value).cast(), 4) };
++      (hr >= 0).then_some(value)
++   }
++
++   fn write_u32(window: isize, kind: u32, value: u32) -> Result<(), String> {
++      let hr = unsafe { DwmSetWindowAttribute(window, kind, (&raw const value).cast(), 4) };
++      if hr < 0 {
++         return Err(format!(
++            "DwmSetWindowAttribute({kind}, {value}) failed with {hr:#010x}"
++         ));
++      }
++      Ok(())
++   }
++
++   fn set_backdrop(window: isize, kind: u32) -> Result<(), String> {
++      let sheet = Margins {
++         left:   -1,
++         right:  -1,
++         top:    -1,
++         bottom: -1,
++      };
++      let hr = unsafe { DwmExtendFrameIntoClientArea(window, &raw const sheet) };
++      if hr < 0 {
++         return Err(format!(
++            "DwmExtendFrameIntoClientArea failed with {hr:#010x}"
++         ));
++      }
++      write_u32(window, DWMWA_SYSTEMBACKDROP_TYPE, kind)
++   }
++
++   impl Glass {
++      fn follow(&mut self, mode: Mode, chosen: Plan) {
++         if self.failed {
++            return;
++         }
++         if self.window == 0 || unsafe { IsWindow(self.window) } == 0 {
++            let window = main_window();
++            if window == 0 {
++               return;
++            }
++            *self = Self {
++               window,
++               ..Self::default()
++            };
++         }
++         self.focus(mode, chosen);
++         if self.checked.is_some_and(|at| at.elapsed() < RECHECK) {
++            return;
++         }
++         self.checked = Some(Instant::now());
++         self.theme();
++         if let Err(error) = self.apply(chosen) {
++            log::warn!("glass: {error} on {:#x}, Discord stays opaque", self.window);
++            self.failed = true;
++         }
++      }
++
++      fn focus(&mut self, mode: Mode, chosen: Plan) {
++         let active = unsafe { GetForegroundWindow() } == self.window;
++         if self.active == Some(active) {
++            return;
++         }
++         self.active = Some(active);
++         if active || self.idle {
++            return;
++         }
++         self.idle = true;
++         match chosen {
++            Plan::Backdrop(3) => {
++               log::info!(
++                  "glass: {mode} window lost focus, Windows draws acrylic as a solid fill until \
++                   it is focused again"
++               );
++            },
++            Plan::Backdrop(_) => {
++               log::info!(
++                  "glass: {mode} window lost focus, Windows draws the inactive Mica tint until it \
++                   is focused again"
++               );
++            },
++            Plan::Accent | Plan::Off => {
++               log::info!("glass: {mode} window lost focus, the blur stays");
++            },
++         }
++      }
++
++      fn theme(&mut self) {
++         let Some(dark) = crate::mana_theme::dark() else {
++            return;
++         };
++         let shown = read_u32(self.window, DWMWA_USE_IMMERSIVE_DARK_MODE).map(|value| value != 0);
++         if shown == Some(dark) && self.dark == Some(dark) {
++            return;
++         }
++         if self.dark == Some(dark) && !self.contested {
++            log::info!(
++               "glass: something set dark mode to {shown:?}, setting {dark} again each second"
++            );
++            self.contested = true;
++         }
++         match write_u32(self.window, DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)) {
++            Ok(()) => {
++               if self.dark != Some(dark) {
++                  log::info!("glass: dark mode {dark} on {:#x}", self.window);
++               }
++               self.dark = Some(dark);
++            },
++            Err(error) => log::warn!("glass: {error}, the backdrop keeps Windows' tint"),
++         }
++      }
++
++      fn apply(&mut self, chosen: Plan) -> Result<(), String> {
++         let current = match chosen {
++            Plan::Backdrop(kind) => read_u32(self.window, DWMWA_SYSTEMBACKDROP_TYPE) == Some(kind),
++            Plan::Accent => accent_state(self.window) == Some(ACCENT_ENABLE_ACRYLICBLURBEHIND),
++            Plan::Off => return Ok(()),
++         };
++         if current {
++            return Ok(());
++         }
++         if self.applied && !self.reset {
++            log::info!(
++               "glass: something reset {chosen} on {:#x}, applying it again each second",
++               self.window
++            );
++            self.reset = true;
++         }
++         match chosen {
++            Plan::Backdrop(kind) => set_backdrop(self.window, kind)?,
++            Plan::Accent => set_accent(self.window)?,
++            Plan::Off => {},
++         }
++         if !self.applied {
++            log::info!("glass: applied {chosen} on {:#x}", self.window);
++         }
++         self.applied = true;
++         Ok(())
++      }
++   }
++
++   pub fn follow() {
++      let Some((mode, chosen)) = setting() else {
++         return;
++      };
++      let _ = GLASS.try_with(|glass| {
++         if let Ok(mut glass) = glass.try_borrow_mut() {
++            glass.follow(mode, chosen);
++         }
++      });
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      Mode,
++      Plan,
++      plan,
++   };
++
++   #[test]
++   fn parses_each_mode_and_refuses_others() {
++      assert_eq!(Mode::parse("mica"), Some(Mode::Mica));
++      assert_eq!(Mode::parse(" Mica-Alt "), Some(Mode::MicaAlt));
++      assert_eq!(Mode::parse("mica_alt"), Some(Mode::MicaAlt));
++      assert_eq!(Mode::parse("ACRYLIC"), Some(Mode::Acrylic));
++      assert_eq!(Mode::parse("blur"), Some(Mode::Blur));
++      assert_eq!(Mode::parse(""), None);
++      assert_eq!(Mode::parse("1"), None);
++      assert_eq!(Mode::parse("transparent"), None);
++   }
++
++   #[test]
++   fn windows_11_22h2_gets_system_backdrops() {
++      assert_eq!(plan(Mode::Mica, 22621), Plan::Backdrop(2));
++      assert_eq!(plan(Mode::Acrylic, 26300), Plan::Backdrop(3));
++      assert_eq!(plan(Mode::MicaAlt, 22631), Plan::Backdrop(4));
++      assert_eq!(plan(Mode::Blur, 26300), Plan::Accent);
++   }
++
++   #[test]
++   fn older_builds_fall_back_to_blur_then_nothing() {
++      for mode in [Mode::Mica, Mode::MicaAlt, Mode::Acrylic, Mode::Blur] {
++         assert_eq!(plan(mode, 22000), Plan::Accent);
++         assert_eq!(plan(mode, 19045), Plan::Accent);
++         assert_eq!(plan(mode, 17134), Plan::Accent);
++         assert_eq!(plan(mode, 16299), Plan::Off);
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 6addba99..d4f7aa9a 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -38,6 +38,8 @@ mod folder_icons;
+ mod forward;
+ mod frames;
+ mod gateway_send;
++#[cfg(any(windows, test))]
++mod glass;
+ mod gif_menu;
+ #[cfg(any(x86_desktop, arm64_desktop))]
+ mod gif_paste;
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 9065d0d6..5c09f3b2 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -1496,6 +1496,14 @@ pub(crate) fn request_apply() {
+    crate::backdrop::check_soon();
+ }
+ 
++#[cfg(windows)]
++pub fn dark() -> Option<bool> {
++   STATE
++      .try_lock()
++      .ok()
++      .map(|state| state.active_mode == ThemeMode::Dark)
++}
++
+ /// Whether the theme showing has a `@shader background`.
+ pub fn background_shader() -> bool {
+    STATE
