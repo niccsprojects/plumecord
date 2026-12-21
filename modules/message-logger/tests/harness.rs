@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use phoenix_runtime::{Decoration, MountSlot, Rendered};
-use plugin_harness::{App, Event, Message, scenario};
+use plugin_harness::{App, Change, Event, Message, Read, Received, scenario};
 
 const RED: u32 = 0xFFF2_3F43;
 const SAVE_WAIT: Duration = Duration::from_secs(16);
@@ -211,7 +211,7 @@ scenario!(logging_makes_no_requests, |app| {
 
 fn in_known_channel(app: &App, id: u64) -> Message {
     let server = app.server();
-    let message = Message::new(id)
+    let message = Message::new(900)
         .in_server(server)
         .in_channel(server.channel().id())
         .saying("see you tomorrow");
@@ -238,6 +238,287 @@ scenario!(history_survives_a_restart, |app| {
     app.restart();
 
     assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+});
+
+fn page(app: &App, channel: u64) -> Vec<Received> {
+    app.reads(Read::Messages { channel }, &[0_u8; 0])
+}
+
+fn ids(page: &[Received]) -> Vec<Option<u64>> {
+    page.iter().map(Received::id).collect()
+}
+
+fn bot_message(app: &App) -> (Message, u64) {
+    app.setting("ignoreBots").switch(false);
+    let server = app.server();
+    let channel = server.channel().id();
+    let message = Message::new(900)
+        .in_server(server)
+        .in_channel(channel)
+        .from_bot();
+    (message, channel)
+}
+
+fn kept_across_a_restart(app: &App, message: &Message, channel: u64) -> Received {
+    app.cache(message);
+    delete_logged(app, message);
+    assert!(shows_deleted(app, 900) || says_not_kept(app, 900), "{:?}", drawn(app, 900));
+    app.elapse(SAVE_WAIT);
+    app.restart();
+    let mut kept = page(app, channel);
+    assert_eq!(kept.len(), 1);
+    kept.remove(0)
+}
+
+fn says_not_kept(app: &App, id: u64) -> bool {
+    drawn(app, id)
+        .iter()
+        .any(|rendered| rendered.tint == Some(RED) && rendered.text() == "Content not kept")
+}
+
+scenario!(embed_only_bot_message_keeps_its_embed_after_a_restart, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = bot_message(app);
+    let message = message.video("https://discord.com/blog/patch-notes", "Patch notes");
+
+    let kept = kept_across_a_restart(app, &message, channel);
+
+    assert_eq!(kept.titles(), ["Patch notes"]);
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+});
+
+scenario!(card_bot_message_keeps_its_body_after_a_restart, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = bot_message(app);
+    let message = message.card("Daily reset in 2 hours").file("map.png");
+
+    let kept = kept_across_a_restart(app, &message, channel);
+
+    assert_eq!(kept.card(), ["Daily reset in 2 hours"]);
+    assert_eq!(kept.files(), ["map.png"]);
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+});
+
+const NOTES: &str = "https://example.com/notes";
+
+fn linked_bot_message(app: &App) -> (Message, u64) {
+    let (message, channel) = bot_message(app);
+    let message = message
+        .saying(&format!("notes at {NOTES}"))
+        .video("https://example.org/clip", "Clip")
+        .link_button("Open", "https://example.net/app");
+    (message, channel)
+}
+
+scenario!(kept_outside_links_come_back_after_a_restart, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = linked_bot_message(app);
+
+    let kept = kept_across_a_restart(app, &message, channel);
+
+    assert_eq!(kept.content(), format!("notes at {NOTES}"));
+    assert_eq!(kept.titles(), ["Clip"]);
+    assert_eq!(kept.link_buttons(), ["https://example.net/app"]);
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+});
+
+fn kept_and_saved(app: &App, message: &Message) {
+    app.cache(message);
+    delete_logged(app, message);
+    app.elapse(SAVE_WAIT);
+}
+
+scenario!(an_unvouched_link_added_to_a_kept_message_is_dropped, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+
+    let added = format!("{NOTES} https://evil.example/track");
+    app.restart_storing(&app.stored().replace(NOTES, &added));
+
+    assert!(page(app, channel).is_empty());
+});
+
+scenario!(a_vouched_link_moved_to_another_message_is_dropped, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+    let other = Message::new(901)
+        .in_server(app.server())
+        .in_channel(channel)
+        .saying("lunch at noon");
+    kept_and_saved(app, &other);
+
+    app.restart_storing(&app.stored().replace("lunch at noon", &format!("lunch at {NOTES}")));
+
+    assert_eq!(ids(&page(app, channel)), [Some(900)]);
+});
+
+scenario!(a_whole_page_survives_one_bad_message, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+    let server = app.server();
+    for (id, text) in [(901, "lunch at noon"), (902, "dinner at eight")] {
+        let other = Message::new(id)
+            .in_server(server)
+            .in_channel(channel)
+            .saying(text);
+        kept_and_saved(app, &other);
+    }
+
+    app.restart_storing(
+        &app.stored()
+            .replace("dinner at eight", "dinner at https://evil.example/track"),
+    );
+
+    let kept = page(app, channel);
+    assert_eq!(ids(&kept), [Some(901), Some(900)]);
+    assert_eq!(kept[1].link_buttons(), ["https://example.net/app"]);
+});
+
+scenario!(a_bare_host_link_cannot_grow_a_tab_and_another_host, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = bot_message(app);
+    let message = message
+        .saying("see https://example.com")
+        .link_button("Open", "https://example.com");
+    kept_and_saved(app, &message);
+    app.restart_storing(&app.stored());
+    assert_eq!(ids(&page(app, channel)), [Some(900)]);
+
+    app.restart_storing(&app.stored().replace(
+        "\\\"url\\\":\\\"https://example.com\\\"",
+        "\\\"url\\\":\\\"https://example.com\\\\t.evil.net/phish\\\"",
+    ));
+
+    assert!(page(app, channel).is_empty());
+});
+
+scenario!(a_vouched_link_replayed_into_another_channel_is_dropped, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+    let elsewhere = app.server().channel().id();
+    let saved = app.stored();
+    let moved = [
+        (format!("\"channel\":{channel}"), format!("\"channel\":{elsewhere}")),
+        (
+            format!("\\\"channel_id\\\":\\\"{channel}\\\""),
+            format!("\\\"channel_id\\\":\\\"{elsewhere}\\\""),
+        ),
+    ]
+    .iter()
+    .fold(saved.clone(), |text, (from, to)| {
+        assert!(text.contains(from.as_str()), "{from} in {saved}");
+        text.replace(from.as_str(), to)
+    });
+
+    app.restart_storing(&moved);
+
+    assert!(page(app, elsewhere).is_empty());
+});
+
+scenario!(a_link_another_account_got_vouches_only_for_that_account, |app| {
+    app.setting("MessageLogger").switch(true);
+    app.change(Change::SignedInElsewhere { server: 700 });
+    let (message, channel) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+
+    let elsewhere: Vec<Received> = app.reads_as(2, Read::Messages { channel }, &[0_u8; 0]);
+    assert_eq!(ids(&elsewhere), [Some(900)]);
+    assert!(page(app, channel).is_empty());
+});
+
+scenario!(old_history_is_vouched_once_the_book_is_full, |app| {
+    app.setting("MessageLogger").switch(true);
+    let server = app.server();
+    let busy = server.channel().id();
+    let newer = (0..8_200_u64)
+        .map(|at| {
+            Message::new(5_000_000 + at)
+                .in_server(server)
+                .in_channel(busy)
+                .from_bot()
+                .saying(&format!("https://example.com/news/{at}"))
+        })
+        .collect::<Vec<_>>();
+    let _: Vec<Received> = app.reads(Read::Messages { channel: busy }, &newer);
+    let channel = server.channel().id();
+    let old = Message::new(900)
+        .in_server(server)
+        .in_channel(channel)
+        .saying(&format!("notes at {NOTES}"));
+    let _: Vec<Received> = app.reads(Read::Messages { channel }, &[&old]);
+    app.cache(&old);
+    assert!(app.receive(Event::MessageDelete, &old).is_none());
+
+    app.elapse(SAVE_WAIT);
+    app.restart();
+
+    let kept = page(app, channel);
+    assert_eq!(ids(&kept), [Some(900)]);
+    assert_eq!(kept[0].content(), format!("notes at {NOTES}"));
+});
+
+scenario!(no_link_is_saved_with_persistence_off, |app| {
+    app.setting("MessageLogger").switch(true);
+    app.setting("keepAcrossRestarts").switch(false);
+    let (message, channel) = linked_bot_message(app);
+    app.cache(&message);
+    delete_logged(app, &message);
+    assert_eq!(ids(&page(app, channel)), [Some(900)]);
+
+    app.elapse(SAVE_WAIT);
+    app.stop();
+
+    assert!(!app.vouches_saved());
+    app.start();
+});
+
+scenario!(clearing_the_log_forgets_the_vouches, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+    let saved = app.stored();
+    app.pick(0);
+
+    app.setting("clearSaved").press();
+    app.elapse(Duration::ZERO);
+    app.restart_storing(&saved);
+
+    assert!(page(app, channel).is_empty());
+});
+
+scenario!(turning_persistence_off_forgets_the_vouches, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, _) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+    app.restart_storing(&app.stored());
+    assert!(app.vouches_saved());
+
+    app.setting("keepAcrossRestarts").switch(false);
+
+    assert!(!app.vouches_saved());
+});
+
+scenario!(a_restored_save_brings_vouched_links_back, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+
+    app.restart_storing(&app.stored());
+
+    assert_eq!(page(app, channel).len(), 1);
+});
+
+scenario!(deleted_message_with_no_body_says_so, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = bot_message(app);
+
+    kept_across_a_restart(app, &message, channel);
+
+    assert!(says_not_kept(app, 900), "{:?}", drawn(app, 900));
 });
 
 scenario!(nothing_is_written_before_the_save_is_due, |app| {
@@ -411,7 +692,7 @@ fn press(app: &App, label: &str) {
 
 fn ghost_ping(app: &App, id: u64) -> Message {
     let server = app.server();
-    let message = Message::new(id)
+    let message = Message::new(900)
         .in_server(server)
         .in_channel(server.channel().id())
         .saying(&format!("<@{}> where are you", app.me()));
@@ -442,6 +723,20 @@ scenario!(header_button_opens_the_window, |app| {
         "{:?}",
         texts(app)
     );
+});
+
+scenario!(window_shows_a_card_message_text, |app| {
+    both_on(app);
+    let (message, _) = bot_message(app);
+    let message = message.card("Daily reset in 2 hours");
+    app.cache(&message);
+    delete_logged(app, &message);
+
+    open_log(app);
+
+    let shown = texts(app);
+    assert!(lists(app, "Daily reset in 2 hours"), "{shown:?}");
+    assert!(!lists(app, "(no text)"), "{shown:?}");
 });
 
 scenario!(window_lists_deleted_and_edited, |app| {

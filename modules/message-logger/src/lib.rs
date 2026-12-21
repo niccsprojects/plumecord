@@ -250,18 +250,32 @@ const LISTS: [(&str, &str, &str); 3] = [
     ),
 ];
 
-const UNUSED_FIELDS: [&str; 10] = [
+const UNUSED_FIELDS: [&str; 9] = [
     "member",
     "reactions",
     "interaction",
     "interaction_metadata",
-    "components",
     "resolved",
     "thread",
     "application",
     "activity",
     "call",
 ];
+
+const BODY_FIELDS: [&str; 8] = [
+    "content",
+    "attachments",
+    "embeds",
+    "sticker_items",
+    "stickers",
+    "components",
+    "poll",
+    "message_snapshots",
+];
+const CHAT_TYPES: [u64; 4] = [0, 19, 20, 23];
+const LOADING: u64 = 1 << 7;
+const NOT_KEPT: &str = "Content not kept";
+const VOUCHES: &str = "plumecord:vouches";
 
 const UNUSED_AUTHOR_FIELDS: [&str; 5] = [
     "avatar_decoration_data",
@@ -1078,6 +1092,13 @@ fn erase() {
             storage::delete(&key);
         }
     }
+    storage::delete(VOUCHES);
+}
+
+fn keep_vouches() {
+    if let Err(err) = storage::set(VOUCHES, "true") {
+        write(Level::Warn, &format!("keeping link vouches: {err:?}"));
+    }
 }
 
 #[expect(
@@ -1732,6 +1753,7 @@ async fn clear_saved() {
         forget(id);
     }
     storage::delete(&format!("{SAVED}{account}"));
+    storage::delete(&format!("{VOUCHES}:{account}"));
 }
 
 async fn confirm_clear() {
@@ -2434,9 +2456,38 @@ fn render_history(id: u64, entry: &Entry) -> Rendered {
     }
 }
 
-const fn render_deleted() -> Rendered {
+fn body_lost(snapshot: &str) -> bool {
+    let Some(message) = Json::parse(snapshot) else {
+        return false;
+    };
+    let number = |key: &str| message.get(key).and_then(|value| value.unsigned());
+    let shown = |value: Json| match value.kind() {
+        JsonKind::Null => false,
+        JsonKind::Array => !value.items().is_empty(),
+        JsonKind::Text => value.text().is_some_and(|text| !text.trim().is_empty()),
+        _ => true,
+    };
+    CHAT_TYPES.contains(&number("type").unwrap_or(0))
+        && number("flags").unwrap_or(0) & LOADING == 0
+        && !message
+            .fields(&BODY_FIELDS.map(str::to_owned))
+            .into_iter()
+            .flatten()
+            .any(shown)
+}
+
+fn render_deleted(entry: &Entry) -> Rendered {
+    let pieces = if entry.message.as_deref().is_some_and(body_lost) {
+        vec![Piece {
+            text: NOT_KEPT.to_owned(),
+            color: Some(MUTED_RED),
+            icons: Vec::new(),
+        }]
+    } else {
+        Vec::new()
+    };
     Rendered {
-        pieces: Vec::new(),
+        pieces,
         tint: Some(RED),
     }
 }
@@ -2458,7 +2509,9 @@ module! {
     tags: Hook,
     impl Plugin for MessageLogger {
         async fn init() -> Result<(), String> {
-            if !Options::load().keep_across_restarts {
+            if Options::load().keep_across_restarts {
+                keep_vouches();
+            } else {
                 erase();
             }
             host::define(settings_page());
@@ -2471,9 +2524,12 @@ module! {
 
         async fn setting_changed(key: String, _value: Value) {
             host::report(&sync());
-            if key == KEEP_ACROSS_RESTARTS && !Options::load().keep_across_restarts {
-                erase();
-                return;
+            if key == KEEP_ACROSS_RESTARTS {
+                if !Options::load().keep_across_restarts {
+                    erase();
+                    return;
+                }
+                keep_vouches();
             }
             if matches!(
                 key.as_str(),
@@ -2551,7 +2607,7 @@ module! {
                 Hook::History if options.keep_edits && !entry.changes.is_empty() => {
                     Some(render_history(id, &entry))
                 }
-                Hook::Deleted => entry.deleted_at.map(|_| render_deleted()),
+                Hook::Deleted => entry.deleted_at.map(|_| render_deleted(&entry)),
                 Hook::DeletedAt => entry.deleted_at.map(render_deleted_at),
                 _ => None,
             }

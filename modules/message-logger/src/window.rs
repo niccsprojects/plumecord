@@ -604,6 +604,26 @@ fn shown_text(entry: &Entry, text: &str) -> String {
     })
 }
 
+fn card_text(entry: &Entry) -> String {
+    let mut left = entry
+        .message
+        .as_deref()
+        .and_then(Json::parse)
+        .and_then(|snapshot| snapshot.get("components"))
+        .map_or_default(|components| components.items());
+    left.reverse();
+    let mut texts = Vec::new();
+    while let Some(component) = left.pop() {
+        if let Some(text) = component.get("content").and_then(|content| content.text()) {
+            texts.push(text);
+        }
+        if let Some(inner) = component.get("components") {
+            left.extend(inner.items().into_iter().rev());
+        }
+    }
+    texts.join("\n")
+}
+
 fn learn(rows: &[Shown]) {
     let mut found = Names::default();
     for row in rows {
@@ -722,7 +742,12 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
         None,
     );
     column.insert(&head, None);
-    let shown = shown_text(entry, &entry.content);
+    let text = if entry.content.trim().is_empty() {
+        card_text(entry)
+    } else {
+        entry.content.clone()
+    };
+    let shown = shown_text(entry, &text);
     let body = if shown.trim().is_empty() {
         "(no text)"
     } else {
