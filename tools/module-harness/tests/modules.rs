@@ -6,6 +6,8 @@ mod media_viewer;
 mod message_actions;
 #[path = "../../../modules/message-logger/tests/harness.rs"]
 mod message_logger;
+#[path = "../../../modules/notifications-pings/tests/harness.rs"]
+mod notifications_pings;
 #[path = "../../../modules/privacy-shield/tests/harness.rs"]
 mod privacy_shield;
 #[path = "../../../modules/profiles-friends/tests/harness.rs"]

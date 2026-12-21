@@ -191,7 +191,7 @@ fn build(
     Ok(())
 }
 
-fn reset(dir: &Path) -> Result<(), XtaskError> {
+pub(crate) fn reset(dir: &Path) -> Result<(), XtaskError> {
     match fs::remove_dir_all(dir) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
             return Err(io_err(dir.display().to_string())(err));
@@ -219,6 +219,20 @@ pub fn discord_builds(
         list.dedup();
     }
     builds
+}
+
+#[must_use]
+pub fn supported_line(builds: &DiscordBuilds) -> String {
+    let shown = |list: &[Version]| {
+        let list: Vec<String> = list.iter().map(Version::to_string).collect();
+        format!("[{}]", list.join(", "))
+    };
+    format!(
+        "stable {}, ptb {}, canary {}",
+        shown(&builds.stable),
+        shown(&builds.ptb),
+        shown(&builds.canary)
+    )
 }
 
 fn installed_and_accepted(launcher: &Path) -> Vec<(DiscordChannel, Version)> {
@@ -277,16 +291,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let builds = discord_builds(checked);
     let builds_json = files.join(DISCORD_BUILDS);
     fs::write(&builds_json, builds.to_json()).map_err(io_err(builds_json.display().to_string()))?;
-    let shown = |list: &[Version]| {
-        let list: Vec<String> = list.iter().map(Version::to_string).collect();
-        format!("[{}]", list.join(", "))
-    };
-    println!(
-        "Supported Discord builds: stable {}, ptb {}, canary {}",
-        shown(&builds.stable),
-        shown(&builds.ptb),
-        shown(&builds.canary)
-    );
+    println!("Supported Discord builds: {}", supported_line(&builds));
     let manifest = build_manifest(
         &files,
         args.channel,

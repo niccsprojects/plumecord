@@ -209,7 +209,10 @@ pub(crate) fn with_patched_at<T>(
     let series = series_key(&pin, &list_patches(&patch_dir)?)?;
     let stamp = path.with_extension("series");
     let present = path.join(".git").exists() && owns(path);
-    if present && std::fs::read_to_string(&stamp).is_ok_and(|seen| seen == series) {
+    let head = || git(path, &["rev-parse", "HEAD"]).unwrap_or_default();
+    if present
+        && std::fs::read_to_string(&stamp).is_ok_and(|seen| seen == format!("{series}\n{}", head()))
+    {
         git(path, &["reset", "-q", "--hard"])?;
     } else {
         let commit = patched_at(path.with_extension("scratch"), |tree| {
@@ -244,7 +247,8 @@ pub(crate) fn with_patched_at<T>(
         }
     }
     git(path, &["clean", "-q", "-f", "-d"])?;
-    std::fs::write(&stamp, &series).map_err(io_err(stamp.display().to_string()))?;
+    std::fs::write(&stamp, format!("{series}\n{}", head()))
+        .map_err(io_err(stamp.display().to_string()))?;
     run(path)
 }
 
@@ -274,7 +278,7 @@ fn patched_at<T>(
     result
 }
 
-const SDK_PATHS: [&str; 3] = ["wit/", "crates/sdk/", "crates/sdk-macros/"];
+pub(crate) const SDK_PATHS: [&str; 3] = ["wit/", "crates/sdk/", "crates/sdk-macros/"];
 const THEMES_PATHS: [&str; 1] = ["crates/themes/"];
 const THEMES_PATCHED_BY: &str = "0004-";
 

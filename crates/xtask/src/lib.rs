@@ -4,11 +4,13 @@ pub mod audit;
 pub mod bench;
 pub mod cache;
 pub mod commits;
+pub mod compat;
 pub mod discord;
 pub mod dist;
 pub mod emoji;
 pub mod gate;
 pub mod import;
+pub mod locators;
 pub mod module;
 pub mod new_module;
 pub mod patched;
@@ -18,6 +20,7 @@ pub mod release;
 pub mod sunbird;
 pub mod tokens;
 pub mod tree;
+pub mod upstream;
 
 use std::path::PathBuf;
 
@@ -50,6 +53,10 @@ pub enum Command {
     Dist(DistArgs),
     #[command(about = "Pack the signed release into Plumecord-Setup.exe")]
     Setup(SetupArgs),
+    #[command(
+        about = "Release support for new Discord builds the published release already handles, without a rebuild"
+    )]
+    Compat(compat::CompatArgs),
     #[command(about = "Check commit messages against the convention")]
     Commits(CommitsArgs),
     #[command(about = "Scaffold a module under modules/")]
@@ -75,6 +82,11 @@ pub enum Command {
     Discord(discord::DiscordCmd),
     #[command(subcommand, about = "Edit a discord-builds.json list")]
     DiscordBuilds(discord::DiscordBuildsCmd),
+    #[command(
+        subcommand,
+        about = "Suggest fixes for locators a new Discord build breaks"
+    )]
+    Locators(locators::LocatorsCmd),
     #[command(about = "Run the checks the changes since a base revision need, or every check")]
     Gate(GateArgs),
 }
@@ -254,6 +266,25 @@ pub enum SunbirdCmd {
     PluginsTest {
         #[arg(help = "Plugins to run, the allow-listed ones when empty")]
         names: Vec<String>,
+    },
+    #[command(
+        about = "List upstream Sunbird commits since the last review, locator and Discord build fixes first"
+    )]
+    Upstream {
+        #[arg(
+            long = "try",
+            num_args = 1..,
+            value_name = "SHA",
+            help = "Cherry-pick these commits in order onto the patch series in a throwaway tree and report which apply"
+        )]
+        picks: Vec<String>,
+        #[arg(
+            long,
+            value_name = "REV",
+            conflicts_with = "picks",
+            help = "Record REV as reviewed in vendor/sunbird.reviewed, so the next listing starts after it"
+        )]
+        reviewed: Option<String>,
     },
 }
 
@@ -440,6 +471,8 @@ pub enum XtaskError {
     #[error("{0}")]
     Bench(String),
     #[error("{0}")]
+    Upstream(String),
+    #[error("{0}")]
     Tokens(String),
     #[error("{0}")]
     Discord(String),
@@ -459,11 +492,15 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Sunbird(SunbirdCmd::Test { tree: None }) => patched::test(),
         Command::Sunbird(SunbirdCmd::Test { tree: Some(name) }) => tree::test(name),
         Command::Sunbird(SunbirdCmd::PluginsTest { names }) => patched::plugins_test(names),
+        Command::Sunbird(SunbirdCmd::Upstream { picks, reviewed }) => {
+            upstream::run(picks, reviewed.as_deref())
+        }
         Command::Keygen(args) => release::keygen_command(args),
         Command::Manifest(args) => release::manifest_command(args),
         Command::Sign(args) => release::sign_command(args),
         Command::Dist(args) => dist::dist(args, &plumecord_update::TrustStore::pinned()),
         Command::Setup(args) => release::setup_command(args),
+        Command::Compat(args) => compat::compat_command(args),
         Command::Commits(args) => commits::run(&args.range),
         Command::NewModule(args) => new_module::run(args),
         Command::Module(ModuleCmd::Check) => module::check(),
@@ -477,6 +514,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::ThemeCompile(args) => probe::theme_compile(&args.file, args.look.as_deref()),
         Command::Discord(command) => discord::run(command),
         Command::DiscordBuilds(command) => discord::run_builds(command),
+        Command::Locators(locators::LocatorsCmd::Suggest(args)) => locators::suggest(args),
         Command::Gate(args) => gate::gate(args),
     }
 }
@@ -508,6 +546,23 @@ mod tests {
             matches!(cli.command, Command::Sunbird(SunbirdCmd::Drop { tree, force: true }) if tree == "ui")
         );
         assert!(Cli::try_parse_from(["xtask", "sunbird", "drop"]).is_err());
+        let cli =
+            Cli::try_parse_from(["xtask", "sunbird", "upstream", "--try", "a1", "b2"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Sunbird(SunbirdCmd::Upstream { picks, reviewed: None }) if picks == ["a1", "b2"])
+        );
+        assert!(
+            Cli::try_parse_from([
+                "xtask",
+                "sunbird",
+                "upstream",
+                "--try",
+                "a",
+                "--reviewed",
+                "b"
+            ])
+            .is_err()
+        );
         let cli = Cli::try_parse_from(["xtask", "gate"]).unwrap();
         assert!(
             matches!(cli.command, Command::Gate(GateArgs { base, full: false, dry_run: false }) if base == "origin/main")

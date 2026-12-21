@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: verstummter <gerrit@boobs.rip>
+Date: Wed, 16 Dec 2026 21:39:37 +0100
+Subject: [PATCH] fix(loader): restore files from the homes Discord set aside
+ as unmerged
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+
+(cherry picked from commit 11c5bd57cdd264e7aa1a46341c23fba3fdd8796e)
+---
+ crates/loader/src/lib.rs | 127 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 124 insertions(+), 3 deletions(-)
+
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index c06b0e3c..52719f43 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -114,7 +114,10 @@ extern "C" fn init() {
+ fn desktop() {
+    logging();
+    #[cfg(windows)]
+-   windows::name_timezone();
++   {
++      windows::name_timezone();
++      windows::restore_set_aside(&home());
++   }
+    #[cfg(target_os = "linux")]
+    linux::name_timezone();
+    let started = std::time::Instant::now();
+@@ -423,10 +426,17 @@ mod unix {
+ #[cfg(windows)]
+ mod windows {
+    use std::{
++      cmp::Reverse,
+       env,
+       fs,
+-      io::Write as _,
+-      path::PathBuf,
++      io::{
++         self,
++         Write as _,
++      },
++      path::{
++         Path,
++         PathBuf,
++      },
+       sync::{
+          Mutex,
+          PoisonError,
+@@ -434,6 +444,77 @@ mod windows {
+       time::SystemTime,
+    };
+ 
++   const RESTORED: &[&str] = &[
++      "plugins",
++      "plugins.json",
++      "storage",
++      "themes",
++      "themes.json",
++      "themes-old",
++      "vouches",
++      "launcher.conf",
++   ];
++
++   pub fn restore_set_aside(home: &Path) {
++      let Some(data) = home.parent() else { return };
++      let (Some(parent), Some(name), Some(folder)) =
++         (data.parent(), data.file_name(), home.file_name())
++      else {
++         return;
++      };
++      let mut prefix = name.to_os_string();
++      prefix.push(".unmerged-");
++      let mut restored = folder.to_os_string();
++      restored.push(".restored");
++      let (Some(prefix), Ok(entries)) = (prefix.to_str(), fs::read_dir(parent)) else {
++         return;
++      };
++      let mut set_aside: Vec<_> = entries
++         .flatten()
++         .filter_map(|entry| {
++            let n: u32 = entry
++               .file_name()
++               .to_str()?
++               .strip_prefix(prefix)?
++               .parse()
++               .ok()?;
++            Some((n, entry.path().join(folder)))
++         })
++         .filter(|(_, old)| old.is_dir())
++         .collect();
++      set_aside.sort_unstable_by_key(|(n, _)| Reverse(*n));
++      for (_, old) in set_aside {
++         let marked = old.with_file_name(&restored);
++         if let Err(err) = fs::rename(&old, &marked) {
++            log::warn!("couldn't mark {} restored: {err}", old.display());
++            continue;
++         }
++         let copied = RESTORED
++            .iter()
++            .try_for_each(|kept| copy_missing(&marked.join(kept), &home.join(kept)));
++         match copied {
++            Ok(()) => log::info!("restored Plumecord's files from {}", marked.display()),
++            Err(err) => {
++               log::warn!("couldn't restore {}: {err}", marked.display());
++               let _ = fs::rename(&marked, &old);
++            },
++         }
++      }
++   }
++
++   fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
++      if from.is_dir() {
++         fs::create_dir_all(to)?;
++         for entry in fs::read_dir(from)? {
++            let entry = entry?;
++            copy_missing(&entry.path(), &to.join(entry.file_name()))?;
++         }
++      } else if from.is_file() && !to.exists() {
++         fs::copy(from, to)?;
++      }
++      Ok(())
++   }
++
+    const LOG: &str = "runtime.log";
+    const LOG_BEFORE: &str = "runtime.log.old";
+    const LOG_LIMIT: u64 = 1 << 20;
+@@ -509,6 +590,46 @@ mod windows {
+          drop(kept);
+          fs::remove_dir_all(&home).unwrap();
+       }
++
++      #[test]
++      fn restores_set_aside_homes_without_overwriting() {
++         let root = std::env::temp_dir().join(format!("plumecord-unmerged-{}", std::process::id()));
++         let _ = fs::remove_dir_all(&root);
++         let data = root.join("DiscordCanary-PhoenixData");
++         let home = data.join("plumecord");
++         fs::create_dir_all(home.join("plugins")).unwrap();
++         fs::write(home.join("plugins/kept.wasm"), "live").unwrap();
++         for (n, plugin) in [(1, "older.wasm"), (2, "newer.wasm")] {
++            let old = root.join(format!("DiscordCanary-PhoenixData.unmerged-{n}/plumecord"));
++            fs::create_dir_all(old.join("plugins")).unwrap();
++            fs::write(old.join("plugins/kept.wasm"), "set aside").unwrap();
++            fs::write(old.join("plugins").join(plugin), "set aside").unwrap();
++            fs::write(old.join("plugins.json"), n.to_string()).unwrap();
++            fs::write(old.join("consents.json"), "{}").unwrap();
++         }
++         let unmarkable = root.join("DiscordCanary-PhoenixData.unmerged-3");
++         fs::create_dir_all(unmarkable.join("plumecord/plugins")).unwrap();
++         fs::write(unmarkable.join("plumecord/plugins/removed.wasm"), "set aside").unwrap();
++         fs::create_dir_all(unmarkable.join("plumecord.restored")).unwrap();
++         fs::write(unmarkable.join("plumecord.restored/taken"), "").unwrap();
++
++         super::restore_set_aside(&home);
++
++         let read = |path: &str| fs::read_to_string(home.join(path)).ok();
++         assert_eq!(read("plugins/kept.wasm").as_deref(), Some("live"));
++         assert_eq!(read("plugins/older.wasm").as_deref(), Some("set aside"));
++         assert_eq!(read("plugins/newer.wasm").as_deref(), Some("set aside"));
++         assert_eq!(read("plugins.json").as_deref(), Some("2"));
++         assert_eq!(read("consents.json"), None);
++         assert_eq!(read("plugins/removed.wasm"), None);
++         assert!(unmarkable.join("plumecord").is_dir());
++         for n in [1, 2] {
++            let old = root.join(format!("DiscordCanary-PhoenixData.unmerged-{n}"));
++            assert!(!old.join("plumecord").exists());
++            assert!(old.join("plumecord.restored").is_dir());
++         }
++         fs::remove_dir_all(&root).unwrap();
++      }
+    }
+ 
+    /// `DYNAMIC_TIME_ZONE_INFORMATION`.

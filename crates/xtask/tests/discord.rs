@@ -227,8 +227,8 @@ fn the_next_release_moves_serial_and_version_forward() {
     let added = [(DiscordChannel::Stable, version("2.0.101989"))];
     let next = next_release(&current(), &added).unwrap();
     assert_eq!(next.serial, 10);
-    assert_eq!(next.version, version("0.1.0-alpha.3+ci.10"));
-    assert_eq!(next.tag, "v0.1.0-alpha.3+ci.10");
+    assert_eq!(next.version, version("0.1.0-alpha.3+compat.10"));
+    assert_eq!(next.tag, "v0.1.0-alpha.3+compat.10");
     assert!(next.version > current().version);
     assert_eq!(
         next.builds.stable,

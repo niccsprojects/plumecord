@@ -16,6 +16,7 @@ use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::compat;
 use crate::dist::{self, discord_builds};
 use crate::release::verify_signed;
 use crate::sunbird::{io_err, root, with_patched_at};
@@ -31,12 +32,13 @@ const USER_AGENT: &str =
     "Plumecord-DiscordPipeline/1 (+https://github.com/niccsprojects/plumecord)";
 const MANIFEST_CAP: u64 = 64 << 10;
 const RELEASE_CAP: u64 = 1 << 20;
+const ASSET_TIME: Duration = Duration::from_mins(10);
 const PACKAGE_CAP: u64 = 1 << 30;
 pub const EXE_CAP: u64 = 1 << 30;
 const SHORT: Duration = Duration::from_secs(30);
 const PACKAGE_TIME: Duration = Duration::from_mins(20);
 const SCAN_TIME: Duration = Duration::from_mins(20);
-const CHECK_TIME: Duration = Duration::from_mins(5);
+pub(crate) const CHECK_TIME: Duration = Duration::from_mins(5);
 const PLAN: &str = "plan.json";
 const REPORT: &str = "report.md";
 const BODY_CAP: usize = 60_000;
@@ -231,7 +233,11 @@ fn curl(cap: u64, time: Duration, follow: bool) -> Command {
 }
 
 fn get(url: &str, cap: u64, follow: bool) -> Result<Vec<u8>, XtaskError> {
-    let output = curl(cap, SHORT, follow)
+    get_within(url, cap, SHORT, follow)
+}
+
+fn get_within(url: &str, cap: u64, time: Duration, follow: bool) -> Result<Vec<u8>, XtaskError> {
+    let output = curl(cap, time, follow)
         .arg(url)
         .output()
         .map_err(io_err("curl"))?;
@@ -543,6 +549,31 @@ pub fn read_release(
     })
 }
 
+pub fn download_release(url: &str, dir: &Path) -> Result<(), XtaskError> {
+    let url = url.trim_end_matches('/');
+    fs::create_dir_all(dir).map_err(io_err(dir.display().to_string()))?;
+    let manifest = get(&format!("{url}/manifest.json"), RELEASE_CAP, true)?;
+    let minisig = get(&format!("{url}/manifest.json.minisig"), RELEASE_CAP, true)?;
+    let text = String::from_utf8(minisig.clone())
+        .map_err(|_| fail("the published signature is not text"))?;
+    let verified = verify_manifest(&manifest, &text, &TrustStore::pinned())
+        .map_err(|err| fail(format!("the published manifest: {err}")))?;
+    for entry in &verified.manifest().files {
+        let name = asset_name(&entry.path);
+        let bytes = get_within(&format!("{url}/{name}"), entry.size, ASSET_TIME, true)?;
+        let path = dir.join(&name);
+        fs::write(&path, bytes).map_err(io_err(path.display().to_string()))?;
+    }
+    for (name, bytes) in [
+        ("manifest.json", &manifest),
+        ("manifest.json.minisig", &minisig),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, bytes).map_err(io_err(path.display().to_string()))?;
+    }
+    Ok(())
+}
+
 pub fn current_release(url: &str) -> Result<Current, XtaskError> {
     let url = url.trim_end_matches('/');
     let manifest = get(&format!("{url}/manifest.json"), RELEASE_CAP, true).map_err(|err| {
@@ -576,7 +607,7 @@ pub fn next_release(
         .ok_or_else(|| fail("the release serial is exhausted"))?;
     let mut version = current.version.clone();
     version.build =
-        BuildMetadata::new(&format!("ci.{serial}")).map_err(|err| fail(err.to_string()))?;
+        BuildMetadata::new(&format!("compat.{serial}")).map_err(|err| fail(err.to_string()))?;
     Ok(Next {
         serial,
         tag: format!("v{version}"),
@@ -589,7 +620,7 @@ pub fn next_release(
     })
 }
 
-fn run_bounded(
+pub(crate) fn run_bounded(
     command: &mut Command,
     limit: Duration,
     log: &Path,
@@ -667,24 +698,6 @@ impl Sigscan {
     }
 }
 
-fn launcher_accepts(launcher: &Path, exe: &Path) -> Result<Result<(), String>, XtaskError> {
-    let log = exe.with_extension("launcher.txt");
-    let (status, output) = run_bounded(
-        Command::new(launcher).arg("--check").arg(exe),
-        CHECK_TIME,
-        &log,
-    )?;
-    let _ = fs::remove_file(&log);
-    Ok(if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "the built launcher refused it ({status}): {}",
-            output.trim()
-        ))
-    })
-}
-
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
@@ -727,6 +740,9 @@ pub fn section(
             cell(&row.name),
             cell(&row.detail)
         );
+    }
+    if scan.feature.is_empty() {
+        return out;
     }
     let missed: Vec<&Row> = scan.feature.iter().filter(|row| !row.ok).collect();
     let _ = writeln!(
@@ -863,15 +879,62 @@ pub fn stage(args: &StageArgs) -> Result<(), XtaskError> {
     Ok(())
 }
 
+#[must_use]
+pub fn passed_unchanged() -> Scan {
+    Scan {
+        critical: vec![Row {
+            name: "published launcher check".to_owned(),
+            ok: true,
+            detail: "every critical locator passes with the published Plumecord, released without a rebuild".to_owned(),
+        }],
+        feature: Vec::new(),
+    }
+}
+
+fn try_compat(
+    args: &StageArgs,
+    out: &Path,
+    work: &Path,
+    fresh: &[(Latest, PathBuf)],
+) -> Result<Option<Next>, XtaskError> {
+    let dir = work.join("published");
+    download_release(&args.channel_url, &dir)?;
+    let published = compat::read_published(&dir, &TrustStore::pinned())?;
+    let builds: Vec<compat::Build> = fresh
+        .iter()
+        .map(|(latest, exe)| compat::Build {
+            channel: latest.channel,
+            version: latest.version.clone(),
+            exe: exe.clone(),
+        })
+        .collect();
+    let fresh = published.unlisted(&builds);
+    let refused = compat::refusals(&published, &fresh, &mut |launcher, build| {
+        compat::launcher_check(
+            launcher,
+            &build.exe,
+            &build.exe.with_extension("launcher.txt"),
+        )
+    })?;
+    if !refused.is_empty() {
+        println!("The published Plumecord refuses a new build, so it is rebuilt from source");
+        return Ok(None);
+    }
+    let next = published.next(&fresh)?;
+    if !args.dry_run {
+        published.write(&next, &out.join("dist").join("release"))?;
+    }
+    Ok(Some(next))
+}
+
 fn check_and_build(
     args: &StageArgs,
     out: &Path,
     work: &Path,
     current: &Current,
 ) -> Result<(Vec<Checked>, Next), XtaskError> {
-    let mut sigscan: Option<Sigscan> = None;
     let mut checked = Vec::new();
-    let mut exes = Vec::new();
+    let mut fresh = Vec::new();
     let mut channels = args.channel.clone();
     channels.sort_by_key(|channel| channel.name());
     channels.dedup();
@@ -898,11 +961,25 @@ fn check_and_build(
             latest.version
         );
         let exe = fetch(&latest, &work.join(channel.name()))?;
-        let tool = match sigscan {
-            Some(ref tool) => tool,
-            None => sigscan.insert(build_sigscan()?),
-        };
-        let (scan, raw) = tool.scan(&exe)?;
+        fresh.push((latest, exe));
+    }
+    if fresh.is_empty() {
+        return Ok((checked, next_release(current, &[])?));
+    }
+    if let Some(next) = try_compat(args, out, work, &fresh)? {
+        checked.extend(fresh.into_iter().map(|(latest, _)| Checked {
+            latest,
+            verdict: Verdict::Publish,
+            scan: Some(passed_unchanged()),
+            raw: String::new(),
+            refused: None,
+        }));
+        return Ok((checked, next));
+    }
+    let sigscan = build_sigscan()?;
+    let mut exes = Vec::new();
+    for (latest, exe) in fresh {
+        let (scan, raw) = sigscan.scan(&exe)?;
         checked.push(Checked {
             verdict: verdict(false, Some(&scan)),
             latest,
@@ -935,7 +1012,7 @@ fn check_and_build(
         },
         &TrustStore::pinned(),
     )?;
-    let launcher = dist_out.join("files").join("plumecord.exe");
+    let launcher = dist_out.join("files").join(compat::LAUNCHER);
     for (checked, exe) in checked
         .iter_mut()
         .filter(|checked| checked.scan.is_some())
@@ -944,9 +1021,13 @@ fn check_and_build(
         if checked.verdict != Verdict::Publish {
             continue;
         }
-        if let Err(why) = launcher_accepts(&launcher, exe)? {
+        let misses = compat::launcher_check(&launcher, exe, &exe.with_extension("launcher.txt"))?;
+        if !misses.is_empty() {
             checked.verdict = Verdict::Block;
-            checked.refused = Some(why);
+            checked.refused = Some(format!(
+                "the built launcher refused it: {}",
+                misses.join(", ")
+            ));
         }
     }
     Ok((checked, next))
