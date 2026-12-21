@@ -24,6 +24,8 @@ const MAX_UNKNOWN: usize = 64;
 const MAX_NAME: usize = 64;
 const MAX_AUTHOR: usize = 64;
 const MAX_DESCRIPTION: usize = 280;
+pub const SURFACES: f32 = 0.6;
+pub const ZOOM: (f32, f32) = (0.5, 4.0);
 const UNTITLED: &str = "Untitled theme";
 const HEADER: &str = "# Plumecord theme, format 1";
 const SECTIONS: [&str; 7] = [
@@ -63,7 +65,13 @@ macro_rules! words {
 }
 
 words!(Base { Dark = "dark", Darker = "darker", Midnight = "midnight", Light = "light" });
-words!(Fit { Cover = "cover", Contain = "contain", Tile = "tile", Center = "center" });
+words!(Fit {
+    Cover = "cover",
+    Contain = "contain",
+    Tile = "tile",
+    Center = "center",
+    Custom = "custom",
+});
 words!(Area { Chat = "chat", Window = "window" });
 words!(Spacing { Tight = "tight", Normal = "normal", Roomy = "roomy" });
 words!(Panels { Attached = "attached", Floating = "floating" });
@@ -88,6 +96,8 @@ pub struct Wallpaper {
     pub blur: u8,
     pub surfaces: f32,
     pub animate: bool,
+    pub zoom: f32,
+    pub focus: (f32, f32),
 }
 
 impl Default for Wallpaper {
@@ -95,12 +105,14 @@ impl Default for Wallpaper {
         Self {
             image: None,
             data: None,
-            area: Area::Chat,
+            area: Area::Window,
             fit: Fit::Cover,
             dim: 0.0,
             blur: 0,
-            surfaces: 0.8,
+            surfaces: SURFACES,
             animate: true,
+            zoom: 1.0,
+            focus: (0.5, 0.5),
         }
     }
 }
@@ -562,6 +574,14 @@ fn decode(text: &str) -> Option<Vec<u8>> {
         .filter(|data| data.len() <= MAX_IMAGE)
 }
 
+fn real(value: &Value) -> Option<f64> {
+    match value {
+        Value::Float(number) => Some(*number),
+        Value::Integer(number) => i32::try_from(*number).ok().map(f64::from),
+        _ => None,
+    }
+}
+
 #[expect(clippy::cast_possible_truncation)]
 fn hundredths(value: f64) -> f32 {
     ((value * 100.0).round() / 100.0) as f32
@@ -615,16 +635,15 @@ impl Reader {
     }
 
     fn float(&mut self, path: &[&str], value: &Value, range: RangeInclusive<f64>) -> Option<f32> {
-        let number = match value {
-            Value::Float(number) => Some(*number),
-            Value::Integer(number) => i32::try_from(*number).ok().map(f64::from),
-            _ => None,
-        };
+        let number = real(value).filter(|number| range.contains(number));
+        self.check(path, number.map(hundredths))
+    }
+
+    fn fine(&mut self, path: &[&str], value: &Value) -> Option<f32> {
+        let number = real(value).filter(|number| (0.0..=1.0).contains(number));
         self.check(
             path,
-            number
-                .filter(|number| range.contains(number))
-                .map(hundredths),
+            number.map(|number| hundredths(number * 100.0) / 100.0),
         )
     }
 
@@ -805,6 +824,13 @@ fn wallpaper(r: &mut Reader, path: &[&str], value: &Value) -> Option<Wallpaper> 
                     .float(full, value, 0.3..=1.0)
                     .unwrap_or(wallpaper.surfaces);
             }
+            "zoom" => {
+                wallpaper.zoom = r
+                    .float(full, value, f64::from(ZOOM.0)..=f64::from(ZOOM.1))
+                    .unwrap_or(wallpaper.zoom);
+            }
+            "x" => wallpaper.focus.0 = r.fine(full, value).unwrap_or(wallpaper.focus.0),
+            "y" => wallpaper.focus.1 = r.fine(full, value).unwrap_or(wallpaper.focus.1),
             _ => return false,
         }
         true
@@ -967,6 +993,10 @@ fn number(value: impl Display) -> String {
 
 fn float(value: f32) -> String {
     format!("{:.2}", f64::from(value))
+}
+
+fn fine(value: f32) -> String {
+    format!("{:.4}", f64::from(value))
 }
 
 fn pair<T>(
@@ -1183,6 +1213,12 @@ fn wallpaper_section(out: &mut Out, theme: &Theme, image: Option<&[u8]>, kept: O
     lines.push(("dim", float(wallpaper.dim)));
     lines.push(("blur", number(wallpaper.blur)));
     lines.push(("surfaces", float(wallpaper.surfaces)));
+    let framed = (wallpaper.zoom, wallpaper.focus) != (1.0, (0.5, 0.5));
+    if wallpaper.fit == Fit::Custom || framed {
+        lines.push(("zoom", float(wallpaper.zoom)));
+        lines.push(("x", fine(wallpaper.focus.0)));
+        lines.push(("y", fine(wallpaper.focus.1)));
+    }
     if !wallpaper.animate {
         lines.push(("animate", "false".to_owned()));
     }

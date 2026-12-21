@@ -17,6 +17,7 @@ use crate::anim::{self, ANIM_PIXELS, ANIM_SIDE, MAX_FRAMES, MAX_SHEET, SHEET_SID
 use crate::store::{
     Dirs, MAX_IMAGE, folder, image_path, is_sha, plain_file, read_plain, write_atomic,
 };
+use crate::theme::Fit;
 
 pub const MAX_SIDE: u32 = 8192;
 pub const MAX_PIXELS: u64 = 24_000_000;
@@ -24,6 +25,9 @@ pub const DRAW_SIDE: u32 = 2560;
 pub const BUCKET: u32 = 256;
 pub const MAX_CACHE: u64 = 256 << 20;
 pub const BLURS: [u8; 6] = [0, 5, 10, 20, 30, 40];
+pub const SOFT: &str = "Small picture, it looks soft at this size";
+const SOFT_RATIO: u64 = 2;
+const SHEET_GROWTH: u32 = 4;
 const MAX_DIM: u8 = 90;
 const MAX_ENTRY: usize = 52 << 20;
 const MAX_SCANS: usize = 32;
@@ -33,7 +37,8 @@ const JPEG: &[u8] = b"\xff\xd8\xff";
 const GIF87: &[u8] = b"GIF87a";
 const GIF89: &[u8] = b"GIF89a";
 const STRIP: &[u8; 4] = b"plAN";
-const STRIP_FORMAT: u8 = 1;
+const STRIP_FORMAT: u8 = 2;
+const WEIGHT: i32 = 1 << 12;
 const IEND: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
 const SEAL: &[u8; 4] = b"plCK";
 const SEAL_FORMAT: u8 = 1;
@@ -86,7 +91,35 @@ pub struct Entry {
 pub struct Strip {
     pub columns: u32,
     pub cell: (u32, u32),
-    pub delays: Vec<u16>,
+    pub delays: Vec<u32>,
+    pub plays: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Natural,
+    Inside,
+    Cover,
+}
+
+impl Reach {
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::Natural => "",
+            Self::Inside => "-i",
+            Self::Cover => "-c",
+        }
+    }
+}
+
+impl From<Fit> for Reach {
+    fn from(fit: Fit) -> Self {
+        match fit {
+            Fit::Center => Self::Natural,
+            Fit::Contain => Self::Inside,
+            Fit::Cover | Fit::Tile | Fit::Custom => Self::Cover,
+        }
+    }
 }
 
 impl Strip {
@@ -164,8 +197,17 @@ pub fn bucket(area: (u32, u32)) -> (u32, u32) {
     (round(width), round(height))
 }
 
+#[must_use]
+pub fn soft(image: (u32, u32), area: (u32, u32)) -> bool {
+    let (w, h) = (u64::from(image.0.max(1)), u64::from(image.1.max(1)));
+    let (aw, ah) = (u64::from(area.0), u64::from(area.1));
+    let shrink = aw.max(ah).max(u64::from(DRAW_SIDE));
+    let draw = u64::from(DRAW_SIDE);
+    aw * draw > w * SOFT_RATIO * shrink || ah * draw > h * SOFT_RATIO * shrink
+}
+
 pub fn prepare(bytes: &[u8], size: (u32, u32), dim: f32, blur: u8) -> Result<Prepared, ImageError> {
-    let rgb = prepare_rgb(bytes, size, blur)?;
+    let rgb = prepare_rgb(bytes, size, blur, Reach::Natural)?;
     let keep = u32::from(100 - percent(dim));
     let shade = |value: u8| u8::try_from((u32::from(value) * keep + 50) / 100).unwrap_or(u8::MAX);
     let pixels = rgb
@@ -187,6 +229,7 @@ pub fn cached(
     size: (u32, u32),
     blur: u8,
     animate: bool,
+    reach: Reach,
     dirs: &Dirs,
     live: &[PathBuf],
 ) -> Result<Entry, ImageError> {
@@ -198,13 +241,15 @@ pub fn cached(
         .map_err(|_| ImageError::Missing)?;
     let still = |suffix: &str| {
         dir.join(format!(
-            "{sha}-{}x{}-b{blur:02}{suffix}.png",
-            size.0, size.1
+            "{sha}-{}x{}-b{blur:02}{suffix}{}.png",
+            size.0,
+            size.1,
+            reach.suffix()
         ))
     };
     let (moving, path) = if animate {
         (
-            Some(dir.join(format!("{sha}-b{blur:02}-a.png"))),
+            Some(dir.join(format!("{sha}-b{blur:02}-a2.png"))),
             still("-f"),
         )
     } else {
@@ -221,14 +266,16 @@ pub fn cached(
         _ => ImageError::Missing,
     })?;
     let sheet = moving.and_then(|moving| {
-        let (rgb, strip) = sheet(&bytes, blur)?;
-        let entry = seal(&rgb, Some(&strip)).ok()?;
-        (entry.len() <= MAX_ENTRY).then_some((moving, rgb, strip, entry))
+        [true, false].into_iter().find_map(|grow| {
+            let (rgb, strip) = sheet(&bytes, blur, grow)?;
+            let entry = seal(&rgb, Some(&strip)).ok()?;
+            (entry.len() <= MAX_ENTRY).then(|| (moving.clone(), rgb, strip, entry))
+        })
     });
     let (path, rgb, strip, entry) = if let Some((moving, rgb, strip, entry)) = sheet {
         (moving, rgb, Some(strip), entry)
     } else {
-        let rgb = prepare_rgb(&bytes, size, blur)?;
+        let rgb = prepare_rgb(&bytes, size, blur, reach)?;
         let entry = seal(&rgb, None)?;
         (path, rgb, None, entry)
     };
@@ -266,31 +313,45 @@ pub fn animated(sha: &str, dirs: &Dirs) -> bool {
 }
 
 #[must_use]
+pub fn size(sha: &str, dirs: &Dirs) -> Option<(u32, u32)> {
+    let bytes = read_plain(&image_path(sha, dirs)?, MAX_IMAGE).ok()?;
+    dimensions(&bytes).ok()
+}
+
+#[must_use]
 pub fn moves(bytes: &[u8]) -> bool {
     sniff(bytes).is_some_and(|kind| timeline(bytes, kind).is_some())
 }
 
-fn timeline(bytes: &[u8], kind: Kind) -> Option<Vec<u16>> {
+fn timeline(bytes: &[u8], kind: Kind) -> Option<anim::Timeline> {
     catch_unwind(AssertUnwindSafe(|| anim::timeline(bytes, kind)))
         .ok()
         .flatten()
 }
 
-fn sheet(bytes: &[u8], blur: u8) -> Option<(Rgb, Strip)> {
+fn sheet(bytes: &[u8], blur: u8, grow: bool) -> Option<(Rgb, Strip)> {
     let kind = sniff(bytes)?;
     let (width, height) = dimensions(bytes).ok()?;
     if width > ANIM_SIDE || height > ANIM_SIDE || u64::from(width) * u64::from(height) > ANIM_PIXELS
     {
         return None;
     }
-    let plan = anim::plan(&timeline(bytes, kind)?)?;
-    if !anim::affordable(&plan, (width, height)) {
+    let timeline = timeline(bytes, kind)?;
+    if !anim::affordable(timeline.delays.len(), (width, height)) {
         return None;
     }
-    let natural = scaled((width, height), (DRAW_SIDE, DRAW_SIDE));
-    let grid = anim::grid(natural, plan.keep.len())?;
-    let radius = blur_radius(blur, natural, grid.cell);
     DECODES.with(|count| count.set(count.get() + 1));
+    let held = catch_unwind(AssertUnwindSafe(|| {
+        anim::held(bytes, kind, (width, height), timeline.delays.len())
+    }))
+    .ok()?
+    .ok()?;
+    let plan = anim::plan(&anim::holds(&timeline.delays, &held))?;
+    let reach = if grow { Reach::Inside } else { Reach::Natural };
+    let side = DRAW_SIDE.min(width.max(height).saturating_mul(SHEET_GROWTH));
+    let ideal = fitted((width, height), (side, side), reach);
+    let grid = anim::grid(ideal, width.max(height), plan.keep.len())?;
+    let radius = blur_radius(blur, ideal, grid.cell);
     let pixels = catch_unwind(AssertUnwindSafe(|| {
         anim::sheet(bytes, kind, (width, height), &plan, &grid, radius)
     }))
@@ -306,6 +367,7 @@ fn sheet(bytes: &[u8], blur: u8) -> Option<(Rgb, Strip)> {
             columns: grid.columns,
             cell: grid.cell,
             delays: plan.delays,
+            plays: timeline.plays,
         },
     ))
 }
@@ -343,14 +405,14 @@ fn percent(dim: f32) -> u8 {
         .unwrap_or(0)
 }
 
-fn prepare_rgb(bytes: &[u8], size: (u32, u32), blur: u8) -> Result<Rgb, ImageError> {
+fn prepare_rgb(bytes: &[u8], size: (u32, u32), blur: u8, reach: Reach) -> Result<Rgb, ImageError> {
     if bytes.len() > MAX_IMAGE {
         return Err(ImageError::TooLarge);
     }
     let kind = sniff(bytes).ok_or(ImageError::Type)?;
     let (width, height) = dimensions(bytes)?;
     let target = bucket(size);
-    let (out_w, out_h) = scaled((width, height), target);
+    let (out_w, out_h) = fitted((width, height), target, reach);
     DECODES.with(|count| count.set(count.get() + 1));
     let (pixels, channels) = catch_unwind(AssertUnwindSafe(|| match kind {
         Kind::Png => decode_png(bytes, width, height),
@@ -358,7 +420,7 @@ fn prepare_rgb(bytes: &[u8], size: (u32, u32), blur: u8) -> Result<Rgb, ImageErr
         Kind::Gif | Kind::Webp => anim::first(bytes, kind, (width, height)),
     }))
     .map_err(|_| ImageError::Damaged)??;
-    let mut rgb = downscale(&pixels, channels, (width, height), (out_w, out_h));
+    let mut rgb = resized(&pixels, channels, (width, height), (out_w, out_h));
     drop(pixels);
     let radius = blur_radius(blur, target, (out_w, out_h));
     if radius > 0 {
@@ -517,17 +579,20 @@ fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, usize)
     Ok((pixels, 3))
 }
 
-fn scaled(image: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+fn fitted(image: (u32, u32), target: (u32, u32), reach: Reach) -> (u32, u32) {
     let (w, h) = (u64::from(image.0), u64::from(image.1));
     let (bw, bh) = (u64::from(target.0), u64::from(target.1));
-    let (mut out_w, mut out_h) = if bw * h >= bh * w {
-        (bw, (h * bw).div_ceil(w))
-    } else {
-        ((w * bh).div_ceil(h), bh)
+    let across = (bw, (h * bw).div_ceil(w));
+    let down = ((w * bh).div_ceil(h), bh);
+    let wide = bw * h >= bh * w;
+    let (cover, inside) = if wide { (across, down) } else { (down, across) };
+    let grows = |size: (u64, u64)| size.0 > w || size.1 > h;
+    let (mut out_w, mut out_h) = match reach {
+        _ if !grows(cover) => cover,
+        Reach::Cover => cover,
+        Reach::Inside if grows(inside) => inside,
+        Reach::Inside | Reach::Natural => (w, h),
     };
-    if out_w > w || out_h > h {
-        (out_w, out_h) = (w, h);
-    }
     let draw = u64::from(DRAW_SIDE);
     if out_w.max(out_h) > draw {
         if out_w >= out_h {
@@ -547,6 +612,83 @@ fn blur_radius(blur: u8, target: (u32, u32), out: (u32, u32)) -> usize {
     };
     let radius = along(out.0, target.0).min(along(out.1, target.1)).min(blur);
     usize::try_from(radius).unwrap_or(0)
+}
+
+pub(crate) fn resized(src: &[u8], channels: usize, image: (u32, u32), out: (u32, u32)) -> Vec<u8> {
+    let small = (out.0.min(image.0), out.1.min(image.1));
+    let rgb = downscale(src, channels, image, small);
+    if small == out {
+        rgb
+    } else {
+        enlarge(&rgb, small, out)
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::manual_midpoint,
+    clippy::suboptimal_flops
+)]
+fn taps(from: usize, to: usize) -> Vec<([usize; 4], [i32; 4])> {
+    let last = from - 1;
+    (0..to)
+        .map(|at| {
+            let center = (at as f64 + 0.5) * from as f64 / to as f64 - 0.5;
+            let base = center.floor();
+            let t = center - base;
+            let curve = [
+                ((2.0 - t) * t - 1.0) * t / 2.0,
+                ((3.0 * t - 5.0) * t * t + 2.0) / 2.0,
+                ((4.0 - 3.0 * t) * t + 1.0) * t / 2.0,
+                (t - 1.0) * t * t / 2.0,
+            ];
+            let mut weights = curve.map(|weight| (weight * f64::from(WEIGHT)).round() as i32);
+            weights[1] += WEIGHT - weights.iter().sum::<i32>();
+            let base = base as i64;
+            let index = [-1, 0, 1, 2].map(|step| (base + step).clamp(0, last as i64) as usize);
+            (index, weights)
+        })
+        .collect()
+}
+
+#[must_use]
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn enlarge(src: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
+    let (fw, fh) = (from.0 as usize, from.1 as usize);
+    let (tw, th) = (to.0 as usize, to.1 as usize);
+    if fw == 0 || fh == 0 || src.len() < fw * fh * 3 {
+        return vec![0; tw * th * 3];
+    }
+    let across = taps(fw, tw);
+    let mut wide = vec![0_i16; tw * fh * 3];
+    for (line, out) in src.chunks_exact(fw * 3).zip(wide.chunks_exact_mut(tw * 3)) {
+        for ((index, weights), px) in across.iter().zip(out.as_chunks_mut::<3>().0) {
+            for (c, value) in px.iter_mut().enumerate() {
+                let sum: i32 = index
+                    .iter()
+                    .zip(weights)
+                    .map(|(at, weight)| i32::from(line[at * 3 + c]) * weight)
+                    .sum();
+                *value = ((sum + 128) >> 8) as i16;
+            }
+        }
+    }
+    let mut pixels = Vec::with_capacity(tw * th * 3);
+    for (index, weights) in taps(fh, th) {
+        let rows = index.map(|row| &wide[row * tw * 3..(row + 1) * tw * 3]);
+        for at in 0..tw * 3 {
+            let sum: i32 = rows
+                .iter()
+                .zip(&weights)
+                .map(|(row, weight)| i32::from(row[at]) * weight)
+                .sum();
+            pixels.push(((sum + (1 << 15)) >> 16).clamp(0, 255) as u8);
+        }
+    }
+    pixels
 }
 
 pub(crate) fn downscale(
@@ -671,6 +813,7 @@ fn strip_data(strip: &Strip) -> Option<Vec<u8>> {
     data.extend(narrow(strip.cell.0)?);
     data.extend(narrow(strip.cell.1)?);
     data.extend(u16::try_from(strip.delays.len()).ok()?.to_be_bytes());
+    data.extend(strip.plays.to_be_bytes());
     data.extend(strip.delays.iter().flat_map(|delay| delay.to_be_bytes()));
     Some(data)
 }
@@ -689,11 +832,27 @@ fn strip_of(bytes: &[u8]) -> Option<Strip> {
         }
         at = at.checked_add(12)?.checked_add(len)?;
     };
-    let [format, c0, c1, w0, w1, h0, h1, n0, n1, rest @ ..] = data else {
+    let [
+        format,
+        c0,
+        c1,
+        w0,
+        w1,
+        h0,
+        h1,
+        n0,
+        n1,
+        p0,
+        p1,
+        p2,
+        p3,
+        rest @ ..,
+    ] = data
+    else {
         return None;
     };
     let count = usize::from(u16::from_be_bytes([*n0, *n1]));
-    if *format != STRIP_FORMAT || rest.len() != count * 2 {
+    if *format != STRIP_FORMAT || rest.len() != count * 4 {
         return None;
     }
     let strip = Strip {
@@ -703,11 +862,12 @@ fn strip_of(bytes: &[u8]) -> Option<Strip> {
             u32::from(u16::from_be_bytes([*h0, *h1])),
         ),
         delays: rest
-            .as_chunks::<2>()
+            .as_chunks::<4>()
             .0
             .iter()
-            .map(|pair| u16::from_be_bytes(*pair))
+            .map(|word| u32::from_be_bytes(*word))
             .collect(),
+        plays: u32::from_be_bytes([*p0, *p1, *p2, *p3]),
     };
     let rows = u32::try_from(count).ok()?.div_ceil(strip.columns.max(1));
     let fits = strip.columns > 0

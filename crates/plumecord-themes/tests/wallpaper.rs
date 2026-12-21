@@ -5,9 +5,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use flate2::{Compress, Compression as Level, FlushCompress};
 use plumecord_themes::store::{Dirs, keep_image};
+use plumecord_themes::theme::Fit;
 use plumecord_themes::wallpaper::{
-    BUCKET, DRAW_SIDE, Entry, ImageError, Kind, MAX_CACHE, bucket, cached, decodes, dimensions,
-    load, prepare, sniff, step_blur, trim,
+    BUCKET, DRAW_SIDE, Entry, ImageError, Kind, MAX_CACHE, Reach, bucket, cached, decodes,
+    dimensions, enlarge, load, prepare, sniff, soft, step_blur, trim,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -334,12 +335,48 @@ fn buckets_round_up_and_cap() {
 }
 
 #[test]
+fn small_pictures_grow_through_catmull_rom() {
+    let flat = enlarge(&[90; 4 * 3 * 3], (4, 3), (40, 31));
+    assert_eq!(flat.len(), 40 * 31 * 3);
+    assert!(flat.iter().all(|value| *value == 90));
+    let ramp: Vec<u8> = (0..12_u8).flat_map(|x| [x * 20; 3]).collect();
+    let grown = enlarge(&ramp, (12, 1), (36, 1));
+    for (x, px) in grown.as_chunks::<3>().0.iter().enumerate().take(32).skip(4) {
+        let thrice = i32::from(px[0]) * 3;
+        let exact = i32::try_from(x).unwrap() * 20 - 20;
+        assert!((thrice - exact).abs() <= 3, "{x}");
+    }
+    assert!(
+        grown
+            .as_chunks::<3>()
+            .0
+            .windows(2)
+            .all(|pair| pair[0][0] <= pair[1][0])
+    );
+    let edge: Vec<u8> = (0..12)
+        .flat_map(|x| [if x < 6 { 100 } else { 200 }; 3])
+        .collect();
+    let grown = enlarge(&edge, (12, 1), (36, 1));
+    let reds: Vec<u8> = grown.as_chunks::<3>().0.iter().map(|px| px[0]).collect();
+    for source in 0..12 {
+        assert_eq!(reds[source * 3 + 1], edge[source * 3], "{source}");
+    }
+    assert!(reds.iter().any(|value| *value < 100) && reds.iter().any(|value| *value > 200));
+    assert!(reds.iter().all(|value| (90..=210).contains(value)));
+    let dark = enlarge(&[0, 0, 0, 255, 255, 255], (2, 1), (9, 1));
+    assert_eq!((dark[0], dark[8 * 3]), (0, 255));
+    let tall = enlarge(&ramp, (1, 12), (1, 36));
+    let wide = enlarge(&ramp, (12, 1), (36, 1));
+    assert!(tall.iter().zip(&wide).all(|(a, b)| a.abs_diff(*b) <= 1));
+}
+
+#[test]
 fn same_bucket_is_decoded_once() {
     let (_temp, dirs) = setup();
     let sha = store(&rgb_png(1200, 900, &gradient(1200, 900)), &dirs);
     let before = decodes();
-    let first = cached(&sha, (1000, 700), 7, false, &dirs, &[]).unwrap();
-    let second = cached(&sha, (1020, 760), 5, false, &dirs, &[]).unwrap();
+    let first = cached(&sha, (1000, 700), 7, false, Reach::Natural, &dirs, &[]).unwrap();
+    let second = cached(&sha, (1020, 760), 5, false, Reach::Natural, &dirs, &[]).unwrap();
     assert_eq!(decodes() - before, 1);
     assert_eq!(first, second);
     assert_eq!((first.width, first.height), (1024, 768));
@@ -352,15 +389,23 @@ fn same_bucket_is_decoded_once() {
         first.path.file_name().unwrap().to_str().unwrap(),
         format!("{sha}-1024x768-b05.png")
     );
-    let other = cached(&sha, (2000, 1200), 5, false, &dirs, &[]).unwrap();
+    let other = cached(&sha, (2000, 1200), 5, false, Reach::Natural, &dirs, &[]).unwrap();
     assert_ne!(other.path, first.path);
     assert_eq!(decodes() - before, 2);
     assert_eq!(
-        cached(&"0".repeat(64), (1000, 700), 0, false, &dirs, &[]),
+        cached(
+            &"0".repeat(64),
+            (1000, 700),
+            0,
+            false,
+            Reach::Natural,
+            &dirs,
+            &[]
+        ),
         Err(ImageError::Missing)
     );
     assert_eq!(
-        cached("../x", (1000, 700), 0, false, &dirs, &[]),
+        cached("../x", (1000, 700), 0, false, Reach::Natural, &dirs, &[]),
         Err(ImageError::Missing)
     );
     assert_eq!(step_blur(7), 5);
@@ -372,7 +417,8 @@ fn same_bucket_is_decoded_once() {
 fn damaged_cache_entry_is_rebuilt() {
     let (_temp, dirs) = setup();
     let sha = store(&rgb_png(300, 200, &noise(300 * 200 * 3, 3)), &dirs);
-    let Entry { path, .. } = cached(&sha, (300, 200), 0, false, &dirs, &[]).unwrap();
+    let Entry { path, .. } =
+        cached(&sha, (300, 200), 0, false, Reach::Natural, &dirs, &[]).unwrap();
     let good = fs::read(&path).unwrap();
     let flip = |at: usize| {
         let mut bytes = good.clone();
@@ -395,7 +441,7 @@ fn damaged_cache_entry_is_rebuilt() {
         fs::write(&path, &damaged).unwrap();
         assert_eq!(load(&path), Err(ImageError::Damaged));
         let before = decodes();
-        let entry = cached(&sha, (300, 200), 0, false, &dirs, &[]).unwrap();
+        let entry = cached(&sha, (300, 200), 0, false, Reach::Natural, &dirs, &[]).unwrap();
         assert_eq!(decodes() - before, 1);
         assert_eq!(entry.path, path);
         assert_eq!(fs::read(&path).unwrap(), good);
@@ -408,9 +454,9 @@ fn damaged_cache_entry_is_rebuilt() {
 fn cache_is_trimmed_oldest_first() {
     let (_temp, dirs) = setup();
     let sha = store(&rgb_png(900, 900, &noise(900 * 900 * 3, 11)), &dirs);
-    let one = cached(&sha, (256, 256), 0, false, &dirs, &[]).unwrap();
-    let two = cached(&sha, (512, 512), 0, false, &dirs, &[]).unwrap();
-    let three = cached(&sha, (768, 768), 0, false, &dirs, &[]).unwrap();
+    let one = cached(&sha, (256, 256), 0, false, Reach::Natural, &dirs, &[]).unwrap();
+    let two = cached(&sha, (512, 512), 0, false, Reach::Natural, &dirs, &[]).unwrap();
+    let three = cached(&sha, (768, 768), 0, false, Reach::Natural, &dirs, &[]).unwrap();
     let cache = dirs.home.join("plumecord-themes").join("cache");
     let other = cache.join("notes.bin");
     fs::write(&other, vec![1; 4096]).unwrap();
@@ -421,7 +467,10 @@ fn cache_is_trimmed_oldest_first() {
     age(&two.path, 200);
     age(&three.path, 100);
     let before = decodes();
-    assert_eq!(cached(&sha, (256, 256), 0, false, &dirs, &[]).unwrap(), one);
+    assert_eq!(
+        cached(&sha, (256, 256), 0, false, Reach::Natural, &dirs, &[]).unwrap(),
+        one
+    );
     assert_eq!(decodes(), before);
     let size = |entry: &Entry| fs::metadata(&entry.path).unwrap().len();
     trim(&dirs, size(&one) + size(&three), &[]);
@@ -444,9 +493,9 @@ fn cache_is_trimmed_oldest_first() {
 fn live_entries_are_never_trimmed() {
     let (_temp, dirs) = setup();
     let sha = store(&rgb_png(900, 900, &noise(900 * 900 * 3, 13)), &dirs);
-    let shown = cached(&sha, (256, 256), 0, false, &dirs, &[]).unwrap();
-    let fading = cached(&sha, (512, 512), 0, false, &dirs, &[]).unwrap();
-    let idle = cached(&sha, (768, 768), 0, false, &dirs, &[]).unwrap();
+    let shown = cached(&sha, (256, 256), 0, false, Reach::Natural, &dirs, &[]).unwrap();
+    let fading = cached(&sha, (512, 512), 0, false, Reach::Natural, &dirs, &[]).unwrap();
+    let idle = cached(&sha, (768, 768), 0, false, Reach::Natural, &dirs, &[]).unwrap();
     age(&shown.path, 300);
     age(&fading.path, 200);
     age(&idle.path, 100);

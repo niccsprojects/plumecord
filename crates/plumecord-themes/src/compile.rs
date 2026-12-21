@@ -8,10 +8,12 @@ use crate::mapping::{Cap, SLOTS, Support};
 use crate::slots::is_color_slot;
 use crate::store::is_sha;
 use crate::text::{capped, plain};
-use crate::theme::{Area, FORMAT, Fit, MemberList, Messages, Panels, Side, Theme, Wallpaper, Word};
+use crate::theme::{
+    Area, FORMAT, Fit, MemberList, Messages, Panels, Side, Theme, Wallpaper, Word, ZOOM,
+};
 use crate::tokens::TOKENS;
 
-pub const COMPILER: u32 = 2;
+pub const COMPILER: u32 = 3;
 pub const MAX_RULES: usize = 256;
 
 const MAX_META: usize = 280;
@@ -40,6 +42,28 @@ const PANEL_FILLS: [(&str, &str); 4] = [
     ("#app-right-side-panel", "background-base-lower"),
 ];
 
+const CARD: (&str, &str) = ("#user-panels-card", "background-surface-high");
+const VEILED: [&str; 4] = [
+    "chat.header",
+    "sidebar.header",
+    "sidebar.user-panel",
+    "member-list.background",
+];
+const SOLID: [(&str, &str, &str); 4] = [
+    ("settings.background", "#us-content", "background-base-low"),
+    (
+        "settings.background",
+        "#settings-content-viewport",
+        "background-base-low",
+    ),
+    ("settings.sidebar", "#us-sidebar", "background-base-lower"),
+    (
+        "settings.sidebar",
+        "#settings-sidebar",
+        "background-base-lower",
+    ),
+];
+
 pub const GRADIENT_HOST: &str = "app-body";
 
 #[must_use]
@@ -66,6 +90,8 @@ pub struct Painted {
     pub dim: f32,
     pub blur: u8,
     pub animate: bool,
+    pub zoom: f32,
+    pub focus: (f32, f32),
 }
 
 #[must_use]
@@ -92,6 +118,12 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
         .and_then(|text| text.parse::<u8>().ok())
         .filter(|blur| *blur <= 40)
         .unwrap_or(0);
+    let part = |name: &str, low: f32, high: f32, unset: f32| {
+        get(name)
+            .and_then(|text| text.parse::<f32>().ok())
+            .filter(|value| (low..=high).contains(value))
+            .unwrap_or(unset)
+    };
     Some(Painted {
         sha: sha.to_owned(),
         area,
@@ -99,6 +131,8 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
         dim,
         blur,
         animate: get("-animate") != Some("off"),
+        zoom: part("-zoom", ZOOM.0, ZOOM.1, 1.0),
+        focus: (part("-x", 0.0, 1.0, 0.5), part("-y", 0.0, 1.0, 0.5)),
     })
 }
 
@@ -213,18 +247,12 @@ pub fn shown(theme: &Theme, caps: &Caps, installed: &dyn Fn(&str) -> Option<Stri
 
 #[must_use]
 pub fn compile(theme: &Theme, sha: &str, installed: &dyn Fn(&str) -> Option<String>) -> String {
-    let mut table = resolve(theme);
+    let solid = resolve(theme);
+    let mut table = solid;
     if let Some((wallpaper, _)) = wallpaper(theme) {
-        let window: &[&str] = match wallpaper.area {
-            Area::Chat => &[],
-            Area::Window => &WINDOW_SURFACES,
-        };
-        for name in CHAT_SURFACES.iter().chain(window) {
+        for name in wallpaper_surfaces(wallpaper.area) {
             if let Some(at) = index(name) {
-                let color = Color::from_rgba_u32(table[at]);
-                table[at] = color
-                    .with_alpha(times(color.a, wallpaper.surfaces))
-                    .to_rgba_u32();
+                table[at] = veil(Color::from_rgba_u32(table[at]), wallpaper).to_rgba_u32();
             }
         }
     }
@@ -254,7 +282,7 @@ pub fn compile(theme: &Theme, sha: &str, installed: &dyn Fn(&str) -> Option<Stri
         let _ = write!(css, "{class} {{\n{body}}}\n");
     }
     root(&mut css, theme);
-    rules(&mut css, theme, &table);
+    rules(&mut css, theme, &table, &solid);
     for (family, chosen) in [("gg sans", &theme.font), ("gg sans mono", &theme.code_font)] {
         if let Some(found) = chosen.as_deref().and_then(|chosen| face(chosen, installed)) {
             let _ = writeln!(
@@ -301,6 +329,16 @@ fn times(alpha: u8, by: f32) -> u8 {
     (f32::from(alpha) * by.clamp(0.0, 1.0)).round() as u8
 }
 
+fn veil(color: Color, wallpaper: &Wallpaper) -> Color {
+    color.with_alpha(times(color.a, wallpaper.surfaces))
+}
+
+fn window(theme: &Theme) -> Option<&Wallpaper> {
+    wallpaper(theme)
+        .map(|(wallpaper, _)| wallpaper)
+        .filter(|wallpaper| wallpaper.area == Area::Window)
+}
+
 fn wallpaper(theme: &Theme) -> Option<(&Wallpaper, String)> {
     let wallpaper = theme.wallpaper.as_ref()?;
     let image = wallpaper.image.as_deref()?;
@@ -336,6 +374,18 @@ fn root(css: &mut String, theme: &Theme) {
             float(wallpaper.dim)
         ));
         lines.push(format!("--plumecord-wallpaper-blur: {}", wallpaper.blur));
+        if wallpaper.fit == Fit::Custom {
+            lines.push(format!(
+                "--plumecord-wallpaper-zoom: {}",
+                float(wallpaper.zoom)
+            ));
+            for (axis, at) in [("x", wallpaper.focus.0), ("y", wallpaper.focus.1)] {
+                lines.push(format!(
+                    "--plumecord-wallpaper-{axis}: {:.4}",
+                    f64::from(at)
+                ));
+            }
+        }
         if !wallpaper.animate {
             lines.push("--plumecord-wallpaper-animate: off".to_owned());
         }
@@ -362,7 +412,12 @@ fn root(css: &mut String, theme: &Theme) {
     }
 }
 
-fn rules(css: &mut String, theme: &Theme, table: &[u32; TOKENS.len()]) {
+fn rules(
+    css: &mut String,
+    theme: &Theme,
+    table: &[u32; TOKENS.len()],
+    solid: &[u32; TOKENS.len()],
+) {
     let mut count = 0;
     for slot in SLOTS {
         let ruled = matches!(
@@ -374,7 +429,7 @@ fn rules(css: &mut String, theme: &Theme, table: &[u32; TOKENS.len()]) {
         }
         let mut blocks: Vec<(&str, String)> = Vec::new();
         for (selector, property) in slot.rules {
-            let Some(value) = value(theme, table, slot.key, selector, property) else {
+            let Some(value) = value(theme, table, solid, slot.key, selector, property) else {
                 continue;
             };
             let declaration = format!(" {property}: {value};");
@@ -391,24 +446,42 @@ fn rules(css: &mut String, theme: &Theme, table: &[u32; TOKENS.len()]) {
             count += 1;
         }
     }
-    if let Some((wallpaper, _)) = wallpaper(theme)
-        && count < MAX_RULES
-    {
-        let _ = writeln!(
-            css,
-            "#{}::before {{ content: \"\"; position: absolute; inset: 0px; }}",
-            wallpaper_host(wallpaper.area)
-        );
-        let floating = theme.layout.panels == Some(Panels::Floating);
-        if wallpaper.area == Area::Window && !floating && count + 1 < MAX_RULES {
-            css.push_str("#chat-pane { background: #00000000; }\n");
+    let Some((wallpaper, _)) = wallpaper(theme) else {
+        return;
+    };
+    let mut extra = vec![format!(
+        "#{}::before {{ content: \"\"; position: absolute; inset: 0px; }}",
+        wallpaper_host(wallpaper.area)
+    )];
+    let fill =
+        |selector: &str, color: Color| format!("{selector} {{ background: {}; }}", color.to_hex());
+    if wallpaper.area == Area::Window {
+        if theme.layout.panels != Some(Panels::Floating) {
+            extra.extend(
+                PANEL_FILLS
+                    .iter()
+                    .map(|(panel, name)| fill(panel, veil(token(solid, name), wallpaper))),
+            );
         }
+        if !is_set(theme, "sidebar.user-panel") {
+            extra.push(fill(CARD.0, veil(token(solid, CARD.1), wallpaper)));
+        }
+    }
+    extra.extend(
+        SOLID
+            .iter()
+            .filter(|(key, ..)| !is_set(theme, key))
+            .map(|(_, selector, name)| fill(selector, token(solid, name))),
+    );
+    for rule in extra.into_iter().take(MAX_RULES - count) {
+        let _ = writeln!(css, "{rule}");
     }
 }
 
 fn value(
     theme: &Theme,
     table: &[u32; TOKENS.len()],
+    solid: &[u32; TOKENS.len()],
     key: &str,
     selector: &str,
     property: &str,
@@ -416,7 +489,12 @@ fn value(
     let layout = &theme.layout;
     let corner = |name: &str, fallback: u8| theme.corners.get(name).copied().unwrap_or(fallback);
     if is_color_slot(key) {
-        return theme.colors.get(key).map(|color| color.to_hex());
+        let veiled = window(theme).filter(|_| VEILED.contains(&key));
+        return theme.colors.get(key).map(|color| {
+            veiled
+                .map_or(*color, |wallpaper| veil(*color, wallpaper))
+                .to_hex()
+        });
     }
     if let Some(name) = key.strip_prefix("shape.corners.") {
         return theme.corners.get(name).map(px);
@@ -430,18 +508,19 @@ fn value(
             .map(|gradient| gradient.from.to_hex());
     }
     match (key, property) {
-        ("layout.panels", "background") if selector == "#app-body" => {
-            let window = wallpaper(theme).is_some_and(|(w, _)| w.area == Area::Window);
-            (!window).then(|| token(table, "background-base-lowest").to_hex())
-        }
+        ("layout.panels", "background") if selector == "#app-body" => window(theme)
+            .is_none()
+            .then(|| token(table, "background-base-lowest").to_hex()),
         ("layout.panels", "background") => {
-            let host = selector == "#chat-pane"
-                && wallpaper(theme).is_some_and(|(w, _)| w.area == Area::Chat);
-            PANEL_FILLS
-                .iter()
-                .find(|(panel, _)| *panel == selector)
-                .map(|(_, name)| token(table, name))
-                .map(|fill| if host { fill.with_alpha(255) } else { fill }.to_hex())
+            let (_, name) = PANEL_FILLS.iter().find(|(panel, _)| *panel == selector)?;
+            let fill = match wallpaper(theme) {
+                Some((wallpaper, _)) if wallpaper.area == Area::Window => {
+                    veil(token(solid, name), wallpaper)
+                }
+                Some(_) if selector == "#chat-pane" => token(solid, name),
+                _ => token(table, name),
+            };
+            Some(fill.to_hex())
         }
         ("layout.panels", "border-radius") => Some(px(corner("panels", PANEL_RADIUS))),
         ("layout.panels", "overflow") => Some("hidden".to_owned()),

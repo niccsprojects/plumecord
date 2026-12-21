@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plumecord_themes::store::{Dirs, image_path, keep_image};
-use plumecord_themes::wallpaper::{ImageError, moves};
+use plumecord_themes::wallpaper::{ImageError, moves, soft};
 use plumecord_themes::wallpaper_engine::{APP, MAX_PROJECT, Offer, folders, item, libraries, scan};
 
 const NONE: [PathBuf; 0] = [];
@@ -172,6 +172,50 @@ fn scan_lists_items_read_only_and_copies_through_intake() {
     assert_eq!(items[3].bytes(), Err(ImageError::Missing));
     assert_eq!(fs::read(one.join("100/preview.gif")).unwrap(), moving);
     assert_eq!(scan(&[]), Vec::new());
+}
+
+fn sized_gif(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut bytes, width, height, &[]).unwrap();
+        encoder
+            .write_frame(&gif::Frame {
+                width,
+                height,
+                palette: Some(vec![9, 9, 9]),
+                buffer: vec![0; usize::from(width) * usize::from(height)].into(),
+                ..gif::Frame::default()
+            })
+            .unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn the_largest_listed_picture_is_offered_with_its_size() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("300");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("still.gif"), sized_gif(64, 36)).unwrap();
+    fs::write(folder.join("preview.gif"), sized_gif(400, 300)).unwrap();
+    let project = |file: &str, preview: &str| {
+        format!(r#"{{"type":"video","title":"Both","file":"{file}","preview":"{preview}"}}"#)
+    };
+    let both = item(300, &folder, project("still.gif", "preview.gif").as_bytes()).unwrap();
+    assert_eq!((both.offer, both.size), (Offer::Preview, Some((400, 300))));
+    assert_eq!(both.bytes().unwrap(), sized_gif(400, 300));
+    let swapped = item(300, &folder, project("preview.gif", "still.gif").as_bytes()).unwrap();
+    assert_eq!(
+        (swapped.offer, swapped.size),
+        (Offer::Image, Some((400, 300)))
+    );
+    let gone = item(300, &folder, project("lost.png", "lost.gif").as_bytes()).unwrap();
+    assert_eq!((gone.offer, gone.size), (Offer::Image, None));
+    fs::write(folder.join("junk.gif"), b"GIF89a").unwrap();
+    let junk = item(300, &folder, project("junk.gif", "still.gif").as_bytes()).unwrap();
+    assert_eq!((junk.offer, junk.size), (Offer::Preview, Some((64, 36))));
+    assert!(soft(both.size.unwrap(), (1920, 1080)));
+    assert!(!soft((1920, 1080), (1920, 1080)));
 }
 
 #[test]

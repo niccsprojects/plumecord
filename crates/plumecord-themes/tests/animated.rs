@@ -3,7 +3,7 @@ use std::fs;
 
 use plumecord_themes::store::{Dirs, keep_image};
 use plumecord_themes::wallpaper::{
-    Entry, ImageError, Kind, Strip, cached, decodes, dimensions, load, moves, prepare, sniff,
+    Entry, ImageError, Kind, Reach, Strip, cached, decodes, dimensions, load, moves, prepare, sniff,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -35,10 +35,16 @@ struct GifFrame {
 }
 
 fn gif_of(size: (u16, u16), frames: &[GifFrame]) -> Vec<u8> {
+    gif_played(size, frames, Some(gif::Repeat::Infinite))
+}
+
+fn gif_played(size: (u16, u16), frames: &[GifFrame], repeat: Option<gif::Repeat>) -> Vec<u8> {
     let mut bytes = Vec::new();
     {
         let mut encoder = gif::Encoder::new(&mut bytes, size.0, size.1, &[]).unwrap();
-        encoder.set_repeat(gif::Repeat::Infinite).unwrap();
+        if let Some(repeat) = repeat {
+            encoder.set_repeat(repeat).unwrap();
+        }
         for frame in frames {
             let (left, top, width, height) = frame.rect;
             encoder
@@ -187,21 +193,22 @@ fn gif_becomes_one_sealed_sheet() {
     assert!(moves(&gif));
     let sha = keep_image(&gif, &dirs).unwrap();
     let before = decodes();
-    let entry = cached(&sha, (512, 512), 0, true, &dirs, &[]).unwrap();
+    let entry = cached(&sha, (512, 512), 0, true, Reach::Natural, &dirs, &[]).unwrap();
     assert!(
         entry
             .path
             .to_string_lossy()
-            .ends_with(&format!("{sha}-b00-a.png"))
+            .ends_with(&format!("{sha}-b00-a2.png"))
     );
     let strip = entry.strip.clone().unwrap();
     assert_eq!(strip.delays, vec![50; 6]);
-    assert_eq!(strip.cell, (64, 48));
+    assert_eq!(strip.plays, 0);
+    assert_eq!(strip.cell, (256, 192));
     assert_caps(&entry);
     for (frame, color) in COLORS.iter().enumerate() {
         assert!(near(frame_color(&entry, &strip, frame), *color), "{frame}");
     }
-    let again = cached(&sha, (512, 512), 0, true, &dirs, &[]).unwrap();
+    let again = cached(&sha, (512, 512), 0, true, Reach::Natural, &dirs, &[]).unwrap();
     assert_eq!(again, entry);
     assert_eq!(decodes() - before, 1);
 }
@@ -211,7 +218,7 @@ fn resizing_reuses_one_sheet_for_every_window_size() {
     let (_temp, dirs) = setup();
     let sha = keep_image(&solid_gif((640, 360), 120, 4), &dirs).unwrap();
     let before = decodes();
-    let first = cached(&sha, (512, 512), 0, true, &dirs, &[]).unwrap();
+    let first = cached(&sha, (512, 512), 0, true, Reach::Natural, &dirs, &[]).unwrap();
     for size in [
         (1280, 720),
         (1920, 1080),
@@ -219,7 +226,10 @@ fn resizing_reuses_one_sheet_for_every_window_size() {
         (800, 600),
         (3840, 2160),
     ] {
-        assert_eq!(cached(&sha, size, 0, true, &dirs, &[]).unwrap(), first);
+        assert_eq!(
+            cached(&sha, size, 0, true, Reach::Natural, &dirs, &[]).unwrap(),
+            first
+        );
     }
     assert_eq!(decodes() - before, 1);
     assert_eq!(fs::read_dir(dirs.cache()).unwrap().count(), 1);
@@ -243,7 +253,7 @@ fn apng_and_webp_animate_too() {
     for bytes in [apng, webp] {
         assert!(moves(&bytes));
         let sha = keep_image(&bytes, &dirs).unwrap();
-        let entry = cached(&sha, (256, 256), 0, true, &dirs, &[]).unwrap();
+        let entry = cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[]).unwrap();
         let strip = entry.strip.clone().unwrap();
         assert_eq!(strip.delays, vec![80; 3]);
         assert_caps(&entry);
@@ -258,7 +268,7 @@ fn animate_off_and_stills_keep_the_first_frame() {
     let (_temp, dirs) = setup();
     let gif = solid_gif((64, 48), 4, 10);
     let sha = keep_image(&gif, &dirs).unwrap();
-    let entry = cached(&sha, (512, 512), 0, false, &dirs, &[]).unwrap();
+    let entry = cached(&sha, (512, 512), 0, false, Reach::Natural, &dirs, &[]).unwrap();
     assert_eq!(entry.strip, None);
     assert!(near(entry_pixel(&entry, (5, 5)), COLORS[0]));
     assert!(near(pixel(&gif, (5, 5)), COLORS[0]));
@@ -268,7 +278,9 @@ fn animate_off_and_stills_keep_the_first_frame() {
     assert!(!moves(&one));
     let sha = keep_image(&one, &dirs).unwrap();
     assert_eq!(
-        cached(&sha, (512, 512), 0, true, &dirs, &[]).unwrap().strip,
+        cached(&sha, (512, 512), 0, true, Reach::Natural, &dirs, &[])
+            .unwrap()
+            .strip,
         None
     );
 }
@@ -277,13 +289,13 @@ fn animate_off_and_stills_keep_the_first_frame() {
 fn fast_frames_merge_to_thirty_fps() {
     let (_temp, dirs) = setup();
     let sha = keep_image(&solid_gif((16, 16), 20, 2), &dirs).unwrap();
-    let strip = cached(&sha, (256, 256), 0, true, &dirs, &[])
+    let strip = cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[])
         .unwrap()
         .strip
         .unwrap();
     assert_eq!(strip.delays, vec![40; 10]);
     let sha = keep_image(&solid_gif((16, 16), 4, 1), &dirs).unwrap();
-    let strip = cached(&sha, (256, 256), 0, true, &dirs, &[])
+    let strip = cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[])
         .unwrap()
         .strip
         .unwrap();
@@ -291,10 +303,113 @@ fn fast_frames_merge_to_thirty_fps() {
 }
 
 #[test]
+fn long_animations_slow_down_and_keep_their_length() {
+    let (_temp, dirs) = setup();
+    let sha = keep_image(&solid_gif((8, 8), 300, 4), &dirs).unwrap();
+    let entry = cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[]).unwrap();
+    assert_eq!(entry.strip.as_ref().unwrap().delays, vec![120; 100]);
+    assert_caps(&entry);
+    let sha = keep_image(&solid_gif((8, 8), 1000, 4), &dirs).unwrap();
+    let entry = cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[]).unwrap();
+    let strip = entry.strip.clone().unwrap();
+    assert_caps(&entry);
+    assert_eq!(strip.delays.iter().sum::<u32>(), 40_000);
+    assert!(strip.delays.len() > 60);
+    let sha = keep_image(&solid_gif((8, 8), 2100, 4), &dirs).unwrap();
+    assert_eq!(
+        cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[])
+            .unwrap()
+            .strip,
+        None
+    );
+}
+
+fn framed(colors: &[(usize, u16)]) -> Vec<GifFrame> {
+    colors
+        .iter()
+        .map(|&(color, delay)| GifFrame {
+            color: COLORS[color],
+            delay,
+            rect: (0, 0, 16, 16),
+        })
+        .collect()
+}
+
+#[test]
+fn every_frame_keeps_its_own_delay() {
+    let (_temp, dirs) = setup();
+    let gif = gif_of((16, 16), &framed(&[(0, 4), (1, 200), (2, 4), (3, 9000)]));
+    let sha = keep_image(&gif, &dirs).unwrap();
+    let entry = cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[]).unwrap();
+    let strip = entry.strip.clone().unwrap();
+    assert_eq!(strip.delays, [40, 2000, 40, 90_000]);
+    for (frame, color) in COLORS[..4].iter().enumerate() {
+        assert!(near(frame_color(&entry, &strip, frame), *color));
+    }
+}
+
+#[test]
+fn a_held_picture_takes_one_cell() {
+    let (_temp, dirs) = setup();
+    let mut frames = vec![(0, 5), (1, 5)];
+    frames.extend([(2, 5); 200]);
+    frames.push((3, 5));
+    let sha = keep_image(&gif_of((16, 16), &framed(&frames)), &dirs).unwrap();
+    let entry = cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[]).unwrap();
+    let strip = entry.strip.clone().unwrap();
+    assert_eq!(strip.delays, [50, 50, 10_000, 50]);
+    assert_eq!(strip.columns, 4);
+    assert!(near(frame_color(&entry, &strip, 2), COLORS[2]));
+    assert!(near(frame_color(&entry, &strip, 3), COLORS[3]));
+    let still = gif_of((16, 16), &framed(&[(4, 5); 30]));
+    assert!(moves(&still));
+    let sha = keep_image(&still, &dirs).unwrap();
+    assert_eq!(
+        cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[])
+            .unwrap()
+            .strip,
+        None
+    );
+}
+
+#[test]
+fn the_files_own_loop_count_is_kept() {
+    let (_temp, dirs) = setup();
+    let frames = framed(&[(0, 5), (1, 5)]);
+    let plays = |bytes: &[u8]| {
+        let sha = keep_image(bytes, &dirs).unwrap();
+        cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[])
+            .unwrap()
+            .strip
+            .unwrap()
+            .plays
+    };
+    assert_eq!(plays(&gif_played((16, 16), &frames, None)), 1);
+    assert_eq!(
+        plays(&gif_played((16, 16), &frames, Some(gif::Repeat::Finite(3)))),
+        3
+    );
+    assert_eq!(
+        plays(&gif_played((16, 16), &frames, Some(gif::Repeat::Infinite))),
+        0
+    );
+    let mut once = apng_of((40, 30), &COLORS[..3], 80);
+    let actl = once.windows(4).position(|kind| kind == b"acTL").unwrap();
+    once[actl + 8..actl + 12].copy_from_slice(&1_u32.to_be_bytes());
+    let crc = crc32fast::hash(&once[actl..actl + 12]);
+    once[actl + 12..actl + 16].copy_from_slice(&crc.to_be_bytes());
+    assert_eq!(plays(&once), 1);
+    let mut twice = webp_of((40, 30), &[(COLORS[0], (0, 0)), (COLORS[1], (0, 0))], 80);
+    let anim = twice.windows(4).position(|kind| kind == b"ANIM").unwrap();
+    twice[anim + 12] = 2;
+    assert_eq!(plays(&twice), 2);
+}
+
+#[test]
 fn a_full_sheet_stays_inside_its_caps() {
     let (_temp, dirs) = setup();
     let sha = keep_image(&solid_gif((640, 360), 120, 4), &dirs).unwrap();
-    let entry = cached(&sha, (2560, 1440), 0, true, &dirs, &[]).unwrap();
+    let entry = cached(&sha, (2560, 1440), 0, true, Reach::Natural, &dirs, &[]).unwrap();
     assert_caps(&entry);
     let strip = entry.strip.clone().unwrap();
     assert_eq!(strip.delays.len(), 120);
@@ -331,7 +446,7 @@ fn hostile_animations_fall_back_to_a_still() {
         ("webp outside", webp_outside),
     ] {
         let sha = keep_image(&bytes, &dirs).unwrap();
-        let entry = cached(&sha, (256, 256), 0, true, &dirs, &[]);
+        let entry = cached(&sha, (256, 256), 0, true, Reach::Natural, &dirs, &[]);
         let entry = entry.unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(entry.strip, None, "{name}");
     }
@@ -360,7 +475,7 @@ proptest! {
         }
         let (_temp, dirs) = setup();
         if let Ok(sha) = keep_image(&bytes, &dirs)
-            && let Ok(entry) = cached(&sha, size, blur, true, &dirs, &[])
+            && let Ok(entry) = cached(&sha, size, blur, true, Reach::Natural, &dirs, &[])
             && entry.strip.is_some()
         {
             assert_caps(&entry);

@@ -1,12 +1,12 @@
 use std::cmp::Ordering;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::store::{MAX_IMAGE, plain_dir, read_plain};
-use crate::wallpaper::ImageError;
+use crate::store::{MAX_IMAGE, open_plain, plain_dir, plain_file, read_plain};
+use crate::wallpaper::{ImageError, dimensions};
 
 pub const APP: &str = "431960";
 pub const MAX_ITEMS: usize = 500;
@@ -16,6 +16,7 @@ const MAX_LIBRARIES: usize = 32;
 const MAX_DEPTH: usize = 8;
 const MAX_TITLE: usize = 80;
 const MAX_NAME: usize = 255;
+const HEAD: u64 = 512 << 10;
 const IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 const MOVING: [&str; 2] = ["gif", "webp"];
 const NEVER: [&str; 3] = ["scene", "web", "application"];
@@ -32,6 +33,7 @@ pub struct Item {
     pub id: u64,
     pub title: String,
     pub offer: Offer,
+    pub size: Option<(u32, u32)>,
     file: Option<String>,
     folder: PathBuf,
 }
@@ -193,6 +195,20 @@ fn plain_name(name: &str, allowed: &[&str]) -> bool {
             .is_some_and(|ext| allowed.iter().any(|known| ext.eq_ignore_ascii_case(known)))
 }
 
+fn measure(path: &Path) -> Option<(u32, u32)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !plain_file(&meta) || meta.len() > MAX_IMAGE as u64 {
+        return None;
+    }
+    let mut head = Vec::new();
+    open_plain(path)
+        .ok()?
+        .take(HEAD)
+        .read_to_end(&mut head)
+        .ok()?;
+    dimensions(&head).ok()
+}
+
 fn title(value: Option<&Value>, id: u64) -> String {
     let text: String = value
         .and_then(Value::as_str)
@@ -226,19 +242,33 @@ pub fn item(id: u64, folder: &Path, project: &[u8]) -> Option<Item> {
             .filter(|name| plain_name(name, allowed))
             .map(str::to_owned)
     };
-    let (offer, file) = if let Some(file) = name("file", &IMAGES) {
-        (Offer::Image, Some(file))
-    } else if let Some(preview) = name("preview", &MOVING) {
-        (Offer::Preview, Some(preview))
-    } else if kind == "video" {
-        (Offer::Later, None)
-    } else {
-        return None;
+    let listed = [
+        (Offer::Image, name("file", &IMAGES)),
+        (Offer::Preview, name("preview", &MOVING)),
+    ];
+    let area = |size: Option<(u32, u32)>| size.map_or(0, |(w, h)| u64::from(w) * u64::from(h));
+    let mut best = None;
+    let mut size = None;
+    for (offer, file) in listed {
+        let Some(file) = file else {
+            continue;
+        };
+        let measured = measure(&folder.join(&file));
+        if best.is_none() || area(measured) > area(size) {
+            best = Some((offer, file));
+            size = measured;
+        }
+    }
+    let (offer, file) = match best {
+        Some((offer, file)) => (offer, Some(file)),
+        None if kind == "video" => (Offer::Later, None),
+        None => return None,
     };
     Some(Item {
         id,
         title: title(json.get("title"), id),
         offer,
+        size,
         file,
         folder: folder.to_path_buf(),
     })

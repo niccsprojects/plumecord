@@ -1,11 +1,11 @@
 use std::io::Cursor;
 use std::num::NonZeroU64;
 
-use gif::{ColorOutput, DecodeOptions, DisposalMethod, MemoryLimit};
+use gif::{ColorOutput, DecodeOptions, DisposalMethod, MemoryLimit, Repeat};
 use image_webp::WebPDecoder;
 use png::{BitDepth, BlendOp, ColorType, DisposeOp, Limits, Transformations};
 
-use crate::wallpaper::{ImageError, Kind, be16, be32, box_blur, downscale};
+use crate::wallpaper::{ImageError, Kind, be16, be32, box_blur, resized};
 
 pub const MAX_FRAMES: usize = 120;
 pub const MAX_SOURCE_FRAMES: usize = 2048;
@@ -14,17 +14,23 @@ pub const SHEET_SIDE: u32 = 8192;
 pub const ANIM_SIDE: u32 = 4096;
 pub const ANIM_PIXELS: u64 = 8_388_608;
 pub const MIN_CELL: u32 = 480;
-pub const MAX_WORK: u64 = 1_500_000_000;
-pub const STEPS: [u16; 6] = [33, 42, 50, 67, 84, 100];
-const SLOW: u16 = 100;
-const LONGEST: u32 = 60_000;
+pub const MAX_WORK: u64 = 3_000_000_000;
+pub const STEPS: [u32; 6] = [33, 42, 50, 67, 84, 100];
+pub const LONGEST: u32 = 3_600_000;
+const SLOW: u32 = 100;
 
 type Emit<'a> = dyn FnMut(usize, &[u8], usize) -> bool + 'a;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Timeline {
+    pub delays: Vec<u32>,
+    pub plays: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub keep: Vec<usize>,
-    pub delays: Vec<u16>,
+    pub delays: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,41 +41,59 @@ pub struct Grid {
 }
 
 #[must_use]
-pub fn timeline(bytes: &[u8], kind: Kind) -> Option<Vec<u16>> {
-    let delays = match kind {
+pub fn timeline(bytes: &[u8], kind: Kind) -> Option<Timeline> {
+    let (delays, plays) = match kind {
         Kind::Gif => gif_delays(bytes)?,
         Kind::Png => apng_delays(bytes)?,
         Kind::Webp => webp_delays(bytes)?,
         Kind::Jpeg => return None,
     };
-    (delays.len() > 1).then_some(delays)
+    (delays.len() > 1).then_some(Timeline { delays, plays })
 }
 
 #[must_use]
-pub fn plan(source: &[u16]) -> Option<Plan> {
-    if source.len() < 2 || source.len() > MAX_SOURCE_FRAMES {
+pub fn holds(delays: &[u32], held: &[bool]) -> Vec<(usize, u32)> {
+    let mut frames: Vec<(usize, u32)> = Vec::new();
+    for (index, &ms) in delays.iter().enumerate() {
+        match frames.last_mut() {
+            Some(last) if held.get(index) == Some(&true) => last.1 = last.1.saturating_add(ms),
+            _ => frames.push((index, ms)),
+        }
+    }
+    frames
+}
+
+#[must_use]
+pub fn plan(frames: &[(usize, u32)]) -> Option<Plan> {
+    if frames.len() < 2 || frames.len() > MAX_SOURCE_FRAMES {
         return None;
     }
-    STEPS
-        .iter()
-        .map(|&step| merge(source, step))
-        .find(|plan| plan.keep.len() <= MAX_FRAMES)
-        .filter(|plan| plan.keep.len() > 1)
+    let mut step = STEPS[0];
+    let mut tried = 0;
+    loop {
+        let plan = merge(frames, step);
+        if plan.keep.len() <= MAX_FRAMES {
+            return (plan.keep.len() > 1).then_some(plan);
+        }
+        tried += 1;
+        step = STEPS
+            .get(tried)
+            .copied()
+            .unwrap_or_else(|| step.saturating_add(step / 4));
+    }
 }
 
 #[must_use]
-pub fn affordable(plan: &Plan, canvas: (u32, u32)) -> bool {
-    plan.keep.last().is_some_and(|last| {
-        (*last as u64 + 1) * u64::from(canvas.0) * u64::from(canvas.1) <= MAX_WORK
-    })
+pub fn affordable(frames: usize, canvas: (u32, u32)) -> bool {
+    frames as u64 * 2 * u64::from(canvas.0) * u64::from(canvas.1) <= MAX_WORK
 }
 
-fn merge(source: &[u16], step: u16) -> Plan {
+fn merge(frames: &[(usize, u32)], step: u32) -> Plan {
     let mut plan = Plan {
         keep: Vec::new(),
         delays: Vec::new(),
     };
-    for (index, &ms) in source.iter().enumerate() {
+    for &(index, ms) in frames {
         match plan.delays.last_mut() {
             Some(last) if *last < step => *last = last.saturating_add(ms),
             _ => {
@@ -81,16 +105,32 @@ fn merge(source: &[u16], step: u16) -> Plan {
     plan
 }
 
+pub fn held(
+    bytes: &[u8],
+    kind: Kind,
+    canvas: (u32, u32),
+    count: usize,
+) -> Result<Vec<bool>, ImageError> {
+    let mut held = Vec::with_capacity(count);
+    let mut before: Vec<u8> = Vec::new();
+    frames(bytes, kind, canvas, &mut |_, pixels: &[u8], _| {
+        held.push(before == pixels);
+        before.clear();
+        before.extend_from_slice(pixels);
+        held.len() < count
+    })?;
+    Ok(held)
+}
+
 #[must_use]
-pub fn grid(natural: (u32, u32), count: usize) -> Option<Grid> {
+pub fn grid(ideal: (u32, u32), natural_long: u32, count: usize) -> Option<Grid> {
     let count = u32::try_from(count).ok().filter(|count| *count > 0)?;
-    let (width, height) = (u64::from(natural.0), u64::from(natural.1));
+    let (width, height) = (u64::from(ideal.0), u64::from(ideal.1));
     if width == 0 || height == 0 {
         return None;
     }
-    let natural_long = width.max(height);
-    let floor = u64::from(MIN_CELL).min(natural_long);
-    let mut long = natural_long;
+    let floor = u64::from(MIN_CELL.min(natural_long)).min(width.max(height));
+    let mut long = width.max(height);
     loop {
         let (w, h) = if width >= height {
             (long, (height * long / width).max(1))
@@ -130,7 +170,7 @@ pub fn sheet(
     let mut slot = 0;
     let mut emit = |index: usize, pixels: &[u8], channels: usize| {
         if plan.keep.get(slot) == Some(&index) {
-            let mut cell = downscale(pixels, channels, canvas, grid.cell);
+            let mut cell = resized(pixels, channels, canvas, grid.cell);
             if radius > 0 {
                 for _ in 0..3 {
                     box_blur(
@@ -213,15 +253,17 @@ const fn channels(size: usize, canvas: (u32, u32)) -> Result<usize, ImageError> 
     }
 }
 
-fn delay(ms: u32) -> u16 {
+const fn delay(ms: u32) -> u32 {
     if ms <= 10 {
         SLOW
+    } else if ms > LONGEST {
+        LONGEST
     } else {
-        u16::try_from(ms.min(LONGEST)).unwrap_or(u16::MAX)
+        ms
     }
 }
 
-fn gif_delays(bytes: &[u8]) -> Option<Vec<u16>> {
+fn gif_delays(bytes: &[u8]) -> Option<(Vec<u32>, u32)> {
     let mut options = DecodeOptions::new();
     options.skip_frame_decoding(true);
     let mut decoder = options.read_info(Cursor::new(bytes)).ok()?;
@@ -232,25 +274,33 @@ fn gif_delays(bytes: &[u8]) -> Option<Vec<u16>> {
             break;
         }
     }
-    Some(delays)
+    let plays = match decoder.repeat() {
+        Repeat::Infinite => 0,
+        Repeat::Finite(count) => u32::from(count.max(1)),
+    };
+    Some((delays, plays))
 }
 
-fn apng_delays(bytes: &[u8]) -> Option<Vec<u16>> {
+fn apng_delays(bytes: &[u8]) -> Option<(Vec<u32>, u32)> {
     let mut at = 8;
     let mut animated = false;
+    let mut plays = 0;
     let mut delays = Vec::new();
     while let Some(head) = bytes.get(at..at + 8) {
         let len = usize::try_from(be32(&head[..4])).ok()?;
         let data = bytes.get(at + 8..at.checked_add(8)?.checked_add(len)?)?;
         match &head[4..8] {
-            b"acTL" => animated = true,
+            b"acTL" => {
+                animated = true;
+                plays = be32(data.get(4..8)?);
+            }
             b"fcTL" if animated => {
                 let num = u32::from(be16(data.get(20..22)?));
                 let den = match be16(data.get(22..24)?) {
                     0 => 100,
                     den => u32::from(den),
                 };
-                delays.push(delay(num * 1000 / den));
+                delays.push(delay(num.saturating_mul(1000) / den));
                 if delays.len() > MAX_SOURCE_FRAMES {
                     break;
                 }
@@ -261,17 +311,22 @@ fn apng_delays(bytes: &[u8]) -> Option<Vec<u16>> {
         }
         at = at.checked_add(12)?.checked_add(len)?;
     }
-    animated.then_some(delays)
+    animated.then_some((delays, plays))
 }
 
-fn webp_delays(bytes: &[u8]) -> Option<Vec<u16>> {
+fn webp_delays(bytes: &[u8]) -> Option<(Vec<u32>, u32)> {
     if bytes.get(12..16)? != b"VP8X" || bytes.get(20)? & 0x02 == 0 {
         return None;
     }
     let mut at = 12;
+    let mut plays = 0;
     let mut delays = Vec::new();
     while let Some(head) = bytes.get(at..at + 8) {
         let len = usize::try_from(u32::from_le_bytes([head[4], head[5], head[6], head[7]])).ok()?;
+        if &head[..4] == b"ANIM" {
+            let data = bytes.get(at + 12..at + 14)?;
+            plays = u32::from(u16::from_le_bytes([data[0], data[1]]));
+        }
         if &head[..4] == b"ANMF" {
             let data = bytes.get(at + 8..at + 24)?;
             delays.push(delay(u32::from_le_bytes([data[12], data[13], data[14], 0])));
@@ -281,7 +336,7 @@ fn webp_delays(bytes: &[u8]) -> Option<Vec<u16>> {
         }
         at = at.checked_add(8)?.checked_add(len)?.checked_add(len & 1)?;
     }
-    Some(delays)
+    Some((delays, plays))
 }
 
 fn inside(canvas: (u32, u32), left: u32, top: u32, width: u32, height: u32) -> bool {
@@ -511,19 +566,44 @@ fn webp_frames(bytes: &[u8], canvas: (u32, u32), emit: &mut Emit) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_WORK, Plan, affordable};
+    use super::{LONGEST, MAX_FRAMES, MAX_WORK, affordable, holds, plan};
 
     #[test]
     fn decode_work_is_capped_per_sheet() {
-        let plan = |last: usize| Plan {
-            keep: vec![0, last],
-            delays: vec![50, 50],
-        };
         let canvas = (4096, 2048);
         let pixels = 4096 * 2048;
-        let fits = usize::try_from(MAX_WORK / pixels).unwrap();
-        assert!(affordable(&plan(fits - 1), canvas));
-        assert!(!affordable(&plan(fits), canvas));
-        assert!(affordable(&plan(1000), (64, 48)));
+        let fits = usize::try_from(MAX_WORK / pixels / 2).unwrap();
+        assert!(affordable(fits, canvas));
+        assert!(!affordable(fits + 1, canvas));
+        assert!(affordable(2000, (64, 48)));
+    }
+
+    #[test]
+    fn a_long_hold_takes_one_cell() {
+        let delays = [50; 400];
+        let mut held = [true; 400];
+        for moving in [0, 1, 2, 399] {
+            held[moving] = false;
+        }
+        let frames = holds(&delays, &held);
+        assert_eq!(frames, [(0, 50), (1, 50), (2, 50 * 397), (399, 50)]);
+        let plan = plan(&frames).unwrap();
+        assert_eq!(plan.keep, [0, 1, 2, 399]);
+        assert_eq!(plan.delays.iter().sum::<u32>(), 50 * 400);
+    }
+
+    #[test]
+    fn too_many_frames_merge_evenly_and_keep_the_duration() {
+        let delays: Vec<u32> = (0..1500).map(|index| 100 + index % 7).collect();
+        let total: u32 = delays.iter().sum();
+        let plan = plan(&holds(&delays, &[])).unwrap();
+        assert!(plan.keep.len() <= MAX_FRAMES && plan.keep.len() > MAX_FRAMES / 2);
+        assert_eq!(plan.delays.iter().sum::<u32>(), total);
+        assert!(*plan.keep.last().unwrap() > 1500 - 1500 / 60);
+        let (short, long) = (
+            *plan.delays[..plan.delays.len() - 1].iter().min().unwrap(),
+            *plan.delays.iter().max().unwrap(),
+        );
+        assert!(long - short <= 110, "{short} {long}");
     }
 }

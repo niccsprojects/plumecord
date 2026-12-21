@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 use plumecord_themes::Color;
 use plumecord_themes::slots::{COLORS, CORNERS, HIDEABLE};
 use plumecord_themes::theme::{
-    Area, Base, FormatError, MAX_HIDE, MAX_TEXT, MAX_TOKENS, MemberList, Messages, Panels, Side,
-    Spacing, Theme, merge, parse, write, write_shared,
+    Area, Base, Fit, FormatError, MAX_HIDE, MAX_TEXT, MAX_TOKENS, MemberList, Messages, Panels,
+    SURFACES, Side, Spacing, Theme, Wallpaper, merge, parse, write, write_shared,
 };
 use plumecord_themes::{text, tokens};
 use proptest::prelude::*;
@@ -94,6 +94,61 @@ fn every_schema_key_round_trips() {
     let written = write(&theme);
     assert_eq!(read(&written), theme);
     assert_eq!(write(&read(&written)), written);
+}
+
+#[test]
+fn a_new_wallpaper_covers_the_whole_window() {
+    let fresh = Wallpaper::default();
+    assert_eq!((fresh.area, fresh.fit), (Area::Window, Fit::Cover));
+    assert_eq!(
+        (fresh.surfaces, fresh.zoom, fresh.focus),
+        (SURFACES, 1.0, (0.5, 0.5))
+    );
+    let bare = read(&format!(
+        "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\n"
+    ));
+    assert_eq!(bare.wallpaper.as_ref().unwrap().area, Area::Window);
+    assert!(write(&bare).contains("area = \"window\"\n"));
+    let saved = read(&format!(
+        "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\narea = \"chat\"\nfit = \"cover\"\ndim = 0.00\nblur = 0\nsurfaces = 0.80\n"
+    ));
+    let kept = saved.wallpaper.as_ref().unwrap();
+    assert_eq!((kept.area, kept.surfaces), (Area::Chat, 0.8));
+    assert_eq!(read(&write(&saved)), saved);
+}
+
+#[test]
+fn custom_framing_round_trips() {
+    let text = format!(
+        "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\nfit = \"custom\"\nzoom = 1.75\nx = 0.1234\ny = 1\n"
+    );
+    let theme = read(&text);
+    assert!(theme.skipped.is_empty(), "{:?}", theme.skipped);
+    let wallpaper = theme.wallpaper.as_ref().unwrap();
+    assert_eq!(
+        (wallpaper.fit, wallpaper.zoom, wallpaper.focus),
+        (Fit::Custom, 1.75, (0.1234, 1.0))
+    );
+    let written = write(&theme);
+    assert!(written.contains("fit = \"custom\"\n"));
+    assert!(written.contains("zoom = 1.75\nx = 0.1234\ny = 1.0000\n"));
+    assert_eq!(read(&written), theme);
+    assert_eq!(write(&read(&written)), written);
+    let plain = read(&text.replace("custom", "cover"));
+    assert_eq!(read(&write(&plain)), plain);
+    assert!(write(&plain).contains("zoom = 1.75"));
+    assert!(
+        !write(&read(&format!(
+            "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\n"
+        )))
+        .contains("zoom")
+    );
+    let wild = read(&format!(
+        "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\nfit = \"custom\"\nzoom = 40\nx = -1\ny = \"top\"\n"
+    ));
+    let wallpaper = wild.wallpaper.as_ref().unwrap();
+    assert_eq!((wallpaper.zoom, wallpaper.focus), (1.0, (0.5, 0.5)));
+    assert_eq!(wild.skipped.len(), 3, "{:?}", wild.skipped);
 }
 
 #[test]

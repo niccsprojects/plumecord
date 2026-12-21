@@ -312,6 +312,21 @@ fn base_tables_are_used() {
     assert_eq!(resolve(&read("plumecord-theme = 1\n")), tokens::DARK);
 }
 
+fn fill(css: &str, selector: &str) -> Color {
+    let line = css
+        .lines()
+        .rfind(|line| line.starts_with(&format!("{selector} {{")) && line.contains("background: #"))
+        .unwrap_or_else(|| panic!("no background on {selector}"));
+    let hex = line
+        .split("background: #")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .unwrap_or_default();
+    let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+    let alpha = if hex.len() == 8 { byte(6) } else { 255 };
+    Color::rgb(byte(0), byte(2), byte(4)).with_alpha(alpha)
+}
+
 #[test]
 fn floating_panels_write_their_rules() {
     let theme = read(
@@ -437,7 +452,7 @@ fn compiled_css_never_carries_theme_text() {
 #[test]
 fn missing_capabilities_are_reported_not_dropped() {
     let theme = read(&format!(
-        "plumecord-theme = 1\n[chat]\nheader = \"#202020\"\n[wallpaper]\nimage = \"{SHA}\"\n[effects.accent-gradient]\nfrom = \"#ff0000\"\nto = \"#00ff00\"\n[effects.background-gradient]\nfrom = \"#101010\"\nto = \"#303030\"\nangle = 45\n[type]\nfont = \"Figtree\"\n[layout]\npanels = \"floating\"\nserver-list = \"right\"\n"
+        "plumecord-theme = 1\n[chat]\nheader = \"#202020\"\n[wallpaper]\nimage = \"{SHA}\"\narea = \"chat\"\n[effects.accent-gradient]\nfrom = \"#ff0000\"\nto = \"#00ff00\"\n[effects.background-gradient]\nfrom = \"#101010\"\nto = \"#303030\"\nangle = 45\n[type]\nfont = \"Figtree\"\n[layout]\npanels = \"floating\"\nserver-list = \"right\"\n"
     ));
     let caps = Caps {
         tokens: true,
@@ -547,7 +562,6 @@ fn wallpaper_reads_back_from_the_compiled_root() {
     ));
     let css = compile(&theme, SHA, &all);
     assert!(css.contains("#app-body::before { content: \"\"; position: absolute; inset: 0px; }"));
-    assert!(css.contains("#chat-pane { background: #00000000; }"));
     let spec = ThemeSpec::parse_css(&css);
     let problems = spec.elements().problems;
     assert!(problems.is_empty(), "{problems:?}");
@@ -560,8 +574,26 @@ fn wallpaper_reads_back_from_the_compiled_root() {
             dim: 0.35,
             blur: 12,
             animate: true,
+            zoom: 1.0,
+            focus: (0.5, 0.5),
         })
     );
+    let custom = read(&format!(
+        "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\nfit = \"custom\"\nzoom = 2.5\nx = 0.125\ny = 0.9\n"
+    ));
+    let css = compile(&custom, SHA, &all);
+    assert!(css.contains("--plumecord-wallpaper-zoom: 2.50;"));
+    assert!(css.contains("--plumecord-wallpaper-x: 0.1250;"));
+    let framed = painted(&ThemeSpec::parse_css(&css).root).unwrap();
+    assert_eq!(
+        (framed.fit, framed.zoom, framed.focus),
+        (Fit::Custom, 2.5, (0.125, 0.9))
+    );
+    let mut wild = ThemeSpec::parse_css(&css).root;
+    wild.insert("--plumecord-wallpaper-zoom".to_owned(), "40".to_owned());
+    wild.insert("--plumecord-wallpaper-x".to_owned(), "NaN".to_owned());
+    let framed = painted(&wild).unwrap();
+    assert_eq!((framed.zoom, framed.focus), (1.0, (0.5, 0.9)));
     assert!(!css.contains("-animate"));
     let still = read(&format!(
         "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\nanimate = false\n"
@@ -583,20 +615,12 @@ fn wallpaper_reads_back_from_the_compiled_root() {
     }
     let chat = compile(
         &read(&format!(
-            "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\n"
+            "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\narea = \"chat\"\n"
         )),
         SHA,
         &all,
     );
     assert!(chat.contains("#chat-pane::before") && !chat.contains("#chat-pane { background"));
-    let floating = compile(
-        &read(&format!(
-            "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\narea = \"window\"\n[layout]\npanels = \"floating\"\n"
-        )),
-        SHA,
-        &all,
-    );
-    assert!(!floating.contains("#chat-pane { background: #00000000; }"));
     let plain = compile(&read("plumecord-theme = 1\n"), SHA, &all);
     assert!(!plain.contains("::before"));
     assert_eq!(painted(&ThemeSpec::parse_css(&plain).root), None);
