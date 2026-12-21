@@ -7,11 +7,15 @@ Subject: [PATCH] feat(glass): add Windows glass backdrops behind
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  crates/runtime-desktop/src/elements/layout.rs |   2 +
- crates/runtime-desktop/src/glass.rs           | 520 ++++++++++++++++++
- crates/runtime-desktop/src/lib.rs             |   2 +
+ crates/runtime-desktop/src/glass.rs           | 693 ++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs             |   4 +
+ crates/runtime-desktop/src/located.rs         |   5 +
  crates/runtime-desktop/src/mana_theme.rs      |   8 +
- 4 files changed, 532 insertions(+)
+ crates/sigs/src/locate.rs                     |  21 +
+ crates/sigs/src/locate/appearance.rs          | 122 +++
+ 7 files changed, 855 insertions(+)
  create mode 100644 crates/runtime-desktop/src/glass.rs
+ create mode 100644 crates/sigs/src/locate/appearance.rs
 
 diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
 index 30eded9e..b993bc5d 100644
@@ -28,10 +32,10 @@ index 30eded9e..b993bc5d 100644
        && !div.is_null()
 diff --git a/crates/runtime-desktop/src/glass.rs b/crates/runtime-desktop/src/glass.rs
 new file mode 100644
-index 00000000..854b6d32
+index 00000000..183510ae
 --- /dev/null
 +++ b/crates/runtime-desktop/src/glass.rs
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,693 @@
 +use std::fmt;
 +
 +const SYSTEM_BACKDROP_BUILD: u32 = 22621;
@@ -105,7 +109,44 @@ index 00000000..854b6d32
 +   }
 +}
 +
-+#[cfg(windows)] pub use os::follow;
++pub const OPAQUE: u8 = 0;
++pub const TRANSPARENT: u8 = 1;
++pub const BLURRED: u8 = 2;
++pub const MICA: u8 = 3;
++pub const MICA_ALT: u8 = 4;
++
++pub const fn appearance(chosen: Plan) -> u8 {
++   match chosen {
++      Plan::Backdrop(4) => MICA_ALT,
++      Plan::Backdrop(_) => MICA,
++      Plan::Accent => BLURRED,
++      Plan::Off => OPAQUE,
++   }
++}
++
++pub const fn wanted(glass: Option<(Mode, Plan)>, probe: bool) -> Option<(u8, Option<(Mode, Plan)>)> {
++   match (glass, probe) {
++      (Some((mode, chosen)), _) => Some((appearance(chosen), Some((mode, chosen)))),
++      (None, true) => Some((TRANSPARENT, None)),
++      (None, false) => None,
++   }
++}
++
++pub const fn appearance_name(value: u8) -> &'static str {
++   match value {
++      OPAQUE => "Opaque",
++      TRANSPARENT => "Transparent",
++      BLURRED => "Blurred",
++      MICA => "MicaBackdrop",
++      MICA_ALT => "MicaAltBackdrop",
++      _ => "unknown",
++   }
++}
++
++#[cfg(windows)] pub use os::{
++   follow,
++   install,
++};
 +
 +#[cfg(windows)]
 +mod os {
@@ -119,9 +160,14 @@ index 00000000..854b6d32
 +      },
 +   };
 +
++   use phoenix_hook::x86;
++   use phoenix_sigs::locate::appearance::WindowAppearance;
++
 +   use super::{
++      ACCENT_BUILD,
 +      Mode,
 +      Plan,
++      appearance_name,
 +      plan,
 +   };
 +
@@ -131,6 +177,11 @@ index 00000000..854b6d32
 +   const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 +   const WCA_ACCENT_POLICY: u32 = 19;
 +   const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
++   const GWLP_USERDATA: i32 = -21;
++
++   type SetFn = unsafe extern "C" fn(*const usize, u8);
++
++   static SETTER: OnceLock<WindowAppearance> = OnceLock::new();
 +
 +   #[repr(C)]
 +   struct Margins {
@@ -194,6 +245,7 @@ index 00000000..854b6d32
 +      fn GetClassNameW(window: isize, name: *mut u16, max: i32) -> i32;
 +      fn GetClientRect(window: isize, rect: *mut Rect) -> i32;
 +      fn GetForegroundWindow() -> isize;
++      fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
 +      fn IsWindow(window: isize) -> i32;
 +      fn IsWindowVisible(window: isize) -> i32;
 +   }
@@ -217,8 +269,11 @@ index 00000000..854b6d32
 +      checked:   Option<Instant>,
 +      active:    Option<bool>,
 +      dark:      Option<bool>,
++      framed:    bool,
++      unframed:  bool,
 +      applied:   bool,
 +      reset:     bool,
++      unread:    bool,
 +      contested: bool,
 +      failed:    bool,
 +      idle:      bool,
@@ -265,12 +320,37 @@ index 00000000..854b6d32
 +            },
 +            (_, Plan::Off) => {
 +               log::warn!(
-+                  "glass: {mode} needs Windows build 17134 or later, build {build} stays opaque"
++                  "glass: {mode} needs Windows build {ACCENT_BUILD} or later, build {build} stays \
++                   opaque"
 +               );
 +            },
 +         }
 +         (chosen != Plan::Off).then_some((mode, chosen))
 +      })
++   }
++
++   fn wanted() -> Option<(u8, Option<(Mode, Plan)>)> {
++      super::wanted(setting(), crate::video_probe::on())
++   }
++
++   pub fn install(ix: &crate::located::LazyIndex<'_>) {
++      if wanted().is_none() {
++         return;
++      }
++      match crate::located::WINDOW_APPEARANCE
++         .get(ix)
++         .and_then(|found| ix.calls::<SetFn>(found.set).map(|()| found))
++      {
++         Ok(found) => {
++            let _ = SETTER.set(found);
++         },
++         Err(error) => {
++            log::warn!(
++               "glass: GPUI's window appearance setter wasn't found ({error}), Discord's frame \
++                stays opaque"
++            );
++         },
++      }
 +   }
 +
 +   fn wide(text: &str) -> Vec<u16> {
@@ -316,6 +396,25 @@ index 00000000..854b6d32
 +      best.0
 +   }
 +
++   fn word(at: usize) -> Option<usize> {
++      x86::read_memory(at, 8)
++         .and_then(|bytes| bytes.try_into().ok())
++         .map(usize::from_le_bytes)
++   }
++
++   fn state(window: isize, found: &WindowAppearance) -> Option<usize> {
++      let data = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) }.cast_unsigned();
++      let rc = word(data).filter(|&rc| rc != 0 && rc != usize::MAX)?;
++      word(rc).filter(|&strong| strong != 0)?;
++      (word(rc.checked_add(found.hwnd)?)? == window.cast_unsigned()).then_some(rc)
++   }
++
++   fn current(rc: usize, found: &WindowAppearance) -> Option<u8> {
++      x86::read_memory(rc.checked_add(found.appearance)?, 1)?
++         .first()
++         .copied()
++   }
++
 +   fn composition(name: &[u8]) -> Option<CompositionFn> {
 +      let user32 = unsafe { GetModuleHandleW(wide("user32.dll").as_ptr()) };
 +      if user32.is_null() {
@@ -336,28 +435,6 @@ index 00000000..854b6d32
 +         size: size_of::<Accent>(),
 +      };
 +      (unsafe { get(window, &raw mut attribute) } != 0).then_some(accent.state)
-+   }
-+
-+   fn set_accent(window: isize) -> Result<(), String> {
-+      static SET: OnceLock<Option<CompositionFn>> = OnceLock::new();
-+      let set = (*SET.get_or_init(|| composition(b"SetWindowCompositionAttribute\0")))
-+         .ok_or("user32 has no SetWindowCompositionAttribute")?;
-+      let mut accent = Accent {
-+         state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-+         ..Accent::default()
-+      };
-+      let mut attribute = Attribute {
-+         kind: WCA_ACCENT_POLICY,
-+         data: (&raw mut accent).cast(),
-+         size: size_of::<Accent>(),
-+      };
-+      if unsafe { set(window, &raw mut attribute) } == 0 {
-+         return Err(format!(
-+            "SetWindowCompositionAttribute failed with {}",
-+            std::io::Error::last_os_error()
-+         ));
-+      }
-+      Ok(())
 +   }
 +
 +   fn read_u32(window: isize, kind: u32) -> Option<u32> {
@@ -393,7 +470,7 @@ index 00000000..854b6d32
 +   }
 +
 +   impl Glass {
-+      fn follow(&mut self, mode: Mode, chosen: Plan) {
++      fn follow(&mut self, want: u8, glass: Option<(Mode, Plan)>) {
 +         if self.failed {
 +            return;
 +         }
@@ -407,16 +484,67 @@ index 00000000..854b6d32
 +               ..Self::default()
 +            };
 +         }
-+         self.focus(mode, chosen);
++         if let Some((mode, chosen)) = glass {
++            self.focus(mode, chosen);
++         }
 +         if self.checked.is_some_and(|at| at.elapsed() < RECHECK) {
 +            return;
 +         }
 +         self.checked = Some(Instant::now());
-+         self.theme();
-+         if let Err(error) = self.apply(chosen) {
++         let applied = self.frame(want).and_then(|()| {
++            glass.map_or(Ok(()), |(_, chosen)| {
++               self.theme();
++               self.apply(chosen, want)
++            })
++         });
++         if let Err(error) = applied {
 +            log::warn!("glass: {error} on {:#x}, Discord stays opaque", self.window);
 +            self.failed = true;
 +         }
++      }
++
++      fn set(&self, want: u8, force: bool) -> Result<u8, String> {
++         let found = SETTER
++            .get()
++            .ok_or("GPUI's window appearance setter isn't located")?;
++         let rc =
++            state(self.window, found).ok_or("the window's GPUI state doesn't hold its handle")?;
++         let was = current(rc, found).ok_or("GPUI's appearance byte isn't readable")?;
++         if force || was != want {
++            let set = unsafe { std::mem::transmute::<usize, SetFn>(found.set) };
++            let holder = rc;
++            unsafe { set(&raw const holder, want) };
++            crate::mana_theme::repaint_soon();
++         }
++         Ok(was)
++      }
++
++      fn frame(&mut self, want: u8) -> Result<(), String> {
++         let was = self.set(want, false)?;
++         if was == want {
++            self.framed = true;
++            return Ok(());
++         }
++         if !self.framed {
++            log::info!(
++               "glass: GPUI's appearance on {:#x} was {}, set it to {} so the frame clears \
++                transparent",
++               self.window,
++               appearance_name(was),
++               appearance_name(want)
++            );
++         } else if !self.unframed {
++            log::info!(
++               "glass: something set GPUI's appearance on {:#x} back to {}, setting {} again each \
++                second",
++               self.window,
++               appearance_name(was),
++               appearance_name(want)
++            );
++            self.unframed = true;
++         }
++         self.framed = true;
++         Ok(())
 +      }
 +
 +      fn focus(&mut self, mode: Mode, chosen: Plan) {
@@ -473,26 +601,53 @@ index 00000000..854b6d32
 +         }
 +      }
 +
-+      fn apply(&mut self, chosen: Plan) -> Result<(), String> {
-+         let current = match chosen {
-+            Plan::Backdrop(kind) => read_u32(self.window, DWMWA_SYSTEMBACKDROP_TYPE) == Some(kind),
-+            Plan::Accent => accent_state(self.window) == Some(ACCENT_ENABLE_ACRYLICBLURBEHIND),
-+            Plan::Off => return Ok(()),
-+         };
-+         if current {
-+            return Ok(());
-+         }
-+         if self.applied && !self.reset {
-+            log::info!(
-+               "glass: something reset {chosen} on {:#x}, applying it again each second",
-+               self.window
-+            );
-+            self.reset = true;
-+         }
++      fn apply(&mut self, chosen: Plan, want: u8) -> Result<(), String> {
 +         match chosen {
-+            Plan::Backdrop(kind) => set_backdrop(self.window, kind)?,
-+            Plan::Accent => set_accent(self.window)?,
-+            Plan::Off => {},
++            Plan::Backdrop(kind) => {
++               let current = read_u32(self.window, DWMWA_SYSTEMBACKDROP_TYPE);
++               if self.applied && current == Some(kind) {
++                  return Ok(());
++               }
++               if self.applied && !self.reset {
++                  log::info!(
++                     "glass: something set the system backdrop on {:#x} to {current:?}, applying \
++                      {chosen} again each second",
++                     self.window
++                  );
++                  self.reset = true;
++               }
++               set_backdrop(self.window, kind)?;
++            },
++            Plan::Accent => {
++               if self.unread {
++                  return Ok(());
++               }
++               match accent_state(self.window) {
++                  None => {
++                     log::info!(
++                        "glass: Windows doesn't read the accent of {:#x} back, GPUI's {} call \
++                         stands unchecked",
++                        self.window,
++                        appearance_name(want)
++                     );
++                     self.unread = true;
++                  },
++                  Some(ACCENT_ENABLE_ACRYLICBLURBEHIND) => {},
++                  Some(state) => {
++                     if !self.reset {
++                        log::info!(
++                           "glass: the accent of {:#x} reads {state}, not {chosen}, calling \
++                            GPUI's {} again each second",
++                           self.window,
++                           appearance_name(want)
++                        );
++                        self.reset = true;
++                     }
++                     self.set(want, true)?;
++                  },
++               }
++            },
++            Plan::Off => return Ok(()),
 +         }
 +         if !self.applied {
 +            log::info!("glass: applied {chosen} on {:#x}", self.window);
@@ -503,12 +658,15 @@ index 00000000..854b6d32
 +   }
 +
 +   pub fn follow() {
-+      let Some((mode, chosen)) = setting() else {
++      let Some((want, glass)) = wanted() else {
 +         return;
 +      };
-+      let _ = GLASS.try_with(|glass| {
-+         if let Ok(mut glass) = glass.try_borrow_mut() {
-+            glass.follow(mode, chosen);
++      if SETTER.get().is_none() {
++         return;
++      }
++      let _ = GLASS.try_with(|cell| {
++         if let Ok(mut state) = cell.try_borrow_mut() {
++            state.follow(want, glass);
 +         }
 +      });
 +   }
@@ -517,10 +675,29 @@ index 00000000..854b6d32
 +#[cfg(test)]
 +mod tests {
 +   use super::{
++      BLURRED,
++      MICA,
++      MICA_ALT,
 +      Mode,
++      OPAQUE,
 +      Plan,
++      TRANSPARENT,
++      appearance,
++      appearance_name,
 +      plan,
++      wanted,
 +   };
++
++   #[test]
++   fn each_plan_asks_gpui_for_an_appearance_that_clears_transparent() {
++      assert_eq!(appearance(Plan::Backdrop(2)), MICA);
++      assert_eq!(appearance(Plan::Backdrop(3)), MICA);
++      assert_eq!(appearance(Plan::Backdrop(4)), MICA_ALT);
++      assert_eq!(appearance(Plan::Accent), BLURRED);
++      assert_eq!(appearance(Plan::Off), OPAQUE);
++      assert_eq!(appearance_name(TRANSPARENT), "Transparent");
++      assert_eq!(appearance_name(9), "unknown");
++   }
 +
 +   #[test]
 +   fn parses_each_mode_and_refuses_others() {
@@ -553,7 +730,7 @@ index 00000000..854b6d32
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 6addba99..d4f7aa9a 100644
+index 6addba99..122eb7c9 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
 @@ -38,6 +38,8 @@ mod folder_icons;
@@ -565,6 +742,31 @@ index 6addba99..d4f7aa9a 100644
  mod gif_menu;
  #[cfg(any(x86_desktop, arm64_desktop))]
  mod gif_paste;
+@@ -581,6 +583,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+    feature("element_rules", || elements::install(&image, &ix));
+    feature("window_frames", || frames::install(&ix));
++   #[cfg(windows)]
++   feature("window_appearance", || glass::install(&ix));
+    feature("os_redraw", || Os::install(&image, &ix));
+    #[cfg(target_os = "macos")]
+    feature("krisp", || krisp::install(&image));
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index 29c09864..51655e43 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -380,6 +380,11 @@ pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
+    Locator::new("frames::window_frames", |ix| {
+       phoenix_sigs::locate::frames::window_frames(ix)
+    });
++#[cfg(windows)]
++pub static WINDOW_APPEARANCE: Locator<phoenix_sigs::locate::appearance::WindowAppearance> =
++   Locator::new("appearance::window_appearance", |ix| {
++      phoenix_sigs::locate::appearance::window_appearance(ix)
++   });
+ pub static MARK_READ: Locator<MarkRead> = Locator::new("menu::mark_read", |ix| menu::mark_read(ix));
+ pub static WORKSPACE_CLIENT: Locator<menu::WorkspaceClient> =
+    Locator::new("menu::workspace_client", |ix| menu::workspace_client(ix));
 diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
 index 9065d0d6..5c09f3b2 100644
 --- a/crates/runtime-desktop/src/mana_theme.rs
@@ -584,3 +786,170 @@ index 9065d0d6..5c09f3b2 100644
  /// Whether the theme showing has a `@shader background`.
  pub fn background_shader() -> bool {
     STATE
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index e6b5f76e..56590d15 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -4,6 +4,8 @@
+ #[cfg(desktop_locators)]
+ pub mod abi;
+ #[cfg(desktop_locators)]
++pub mod appearance;
++#[cfg(desktop_locators)]
+ pub mod autocomplete;
+ #[cfg(desktop_locators)]
+ pub mod badge;
+@@ -1615,6 +1617,25 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "window appearance",
++      families: DESKTOP,
++      run:      |ix| {
++         if ix.isa == (Isa::X86_64 { win64: true }) {
++            appearance::window_appearance(ix).and_then(|found| {
++               Ok(format!(
++                  "set {}, appearance +{:#x}, hwnd +{:#x}",
++                  hookable(ix, found.set)?,
++                  found.appearance,
++                  found.hwnd
++               ))
++            })
++         } else {
++            Ok("Windows x86-64 only".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "optimistic delete",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/appearance.rs b/crates/sigs/src/locate/appearance.rs
+new file mode 100644
+index 00000000..5ac338d2
+--- /dev/null
++++ b/crates/sigs/src/locate/appearance.rs
+@@ -0,0 +1,122 @@
++use std::time::{
++   Duration,
++   Instant,
++};
++
++use serde::{
++   Deserialize,
++   Serialize,
++};
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Reg,
++      Value,
++   },
++   one,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct WindowAppearance {
++   pub set:        usize,
++   pub appearance: usize,
++   pub hwnd:       usize,
++}
++
++const RCX: Reg = 1;
++const ACCENT_CALLS: usize = 3;
++const MOST_CALLERS: usize = 64;
++const BUDGET: Duration = Duration::from_secs(2);
++
++fn bounded<T, R>(
++   items: &[T],
++   most: usize,
++   budget: Duration,
++   mut each: impl FnMut(&T) -> Option<R>,
++) -> Found<Vec<R>> {
++   if items.len() > most {
++      return Err(format!(
++         "{} candidates for the window appearance setter, more than the {most} it reads",
++         items.len()
++      ));
++   }
++   let started = Instant::now();
++   let mut kept = Vec::new();
++   for item in items {
++      if started.elapsed() >= budget {
++         return Err(format!(
++            "the window appearance search gave up after {budget:?}"
++         ));
++      }
++      kept.extend(each(item));
++   }
++   Ok(kept)
++}
++
++pub fn window_appearance(ix: &Index<'_>) -> Found<WindowAppearance> {
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("the window appearance is located on Windows x86-64 only".to_owned());
++   }
++   let accents = ix.literal(b"SetWindowCompositionAttribute");
++   let callers = accents.callers();
++   let callers = callers.iter().collect::<Vec<_>>();
++   let found = bounded(&callers, MOST_CALLERS, BUDGET, |func| {
++      let calls = func.calls();
++      accents
++         .iter()
++         .any(|accent| calls.iter().filter(|&&at| at == accent.start).count() >= ACCENT_CALLS)
++         .then(|| fields(func).map(|(appearance, hwnd)| (func.start, appearance, hwnd)))
++         .flatten()
++   })?;
++   let (set, appearance, hwnd) = one("window appearance setter", &found)?;
++   Ok(WindowAppearance {
++      set,
++      appearance,
++      hwnd,
++   })
++}
++
++fn fields(func: &Func<'_>) -> Option<(usize, usize)> {
++   let mut ops = func
++      .head(12)
++      .into_iter()
++      .map(|step| step.op)
++      .filter(|op| matches!(op, Op::Load { .. } | Op::Store { .. }));
++   let Some(Op::Load {
++      reg: window,
++      base: RCX,
++      offset: 0,
++      size: 8,
++   }) = ops.next()
++   else {
++      return None;
++   };
++   let Some(Op::Store {
++      value: Value::Reg(_),
++      base,
++      offset: appearance,
++      size: 1,
++   }) = ops.next()
++   else {
++      return None;
++   };
++   let Some(Op::Load {
++      reg: RCX,
++      base: hwnd_base,
++      offset: hwnd,
++      size: 8,
++   }) = ops.next()
++   else {
++      return None;
++   };
++   (base == window && hwnd_base == window).then_some(())?;
++   Some((
++      usize::try_from(appearance).ok()?,
++      usize::try_from(hwnd).ok()?,
++   ))
++}

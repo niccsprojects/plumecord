@@ -15,6 +15,7 @@ pub mod text;
 pub mod theme;
 pub mod tint;
 pub mod tokens;
+pub mod video;
 pub mod wallpaper;
 pub mod wallpaper_engine;
 

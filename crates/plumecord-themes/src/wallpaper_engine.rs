@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::store::{MAX_IMAGE, open_plain, plain_dir, plain_file, read_plain};
+use crate::video;
 use crate::wallpaper::{ImageError, dimensions};
 
 pub const APP: &str = "431960";
@@ -25,6 +26,7 @@ const NEVER: [&str; 3] = ["scene", "web", "application"];
 pub enum Offer {
     Image,
     Preview,
+    Still,
     Later,
 }
 
@@ -41,13 +43,26 @@ pub struct Item {
 impl Item {
     pub fn bytes(&self) -> Result<Vec<u8>, ImageError> {
         let name = self.file.as_deref().ok_or(ImageError::Missing)?;
-        if !fs::symlink_metadata(&self.folder).is_ok_and(|meta| plain_dir(&meta)) {
+        if self.offer == Offer::Still
+            || !fs::symlink_metadata(&self.folder).is_ok_and(|meta| plain_dir(&meta))
+        {
             return Err(ImageError::Missing);
         }
         read_plain(&self.folder.join(name), MAX_IMAGE).map_err(|error| match error.kind() {
             ErrorKind::FileTooLarge => ImageError::TooLarge,
             _ => ImageError::Missing,
         })
+    }
+
+    #[must_use]
+    pub fn video(&self) -> Option<PathBuf> {
+        let name = self
+            .file
+            .as_deref()
+            .filter(|_| self.offer == Offer::Still)?;
+        fs::symlink_metadata(&self.folder)
+            .is_ok_and(|meta| plain_dir(&meta))
+            .then(|| self.folder.join(name))
     }
 }
 
@@ -246,6 +261,19 @@ pub fn item(id: u64, folder: &Path, project: &[u8]) -> Option<Item> {
         (Offer::Image, name("file", &IMAGES)),
         (Offer::Preview, name("preview", &MOVING)),
     ];
+    if kind == "video"
+        && let Some(file) = name("file", &video::EXTENSIONS)
+        && let Ok(size) = video::probe(&folder.join(&file))
+    {
+        return Some(Item {
+            id,
+            title: title(json.get("title"), id),
+            offer: Offer::Still,
+            size: Some(size),
+            file: Some(file),
+            folder: folder.to_path_buf(),
+        });
+    }
     let area = |size: Option<(u32, u32)>| size.map_or(0, |(w, h)| u64::from(w) * u64::from(h));
     let mut best = None;
     let mut size = None;

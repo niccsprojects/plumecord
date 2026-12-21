@@ -245,3 +245,81 @@ fn local_images_never_leave_in_an_export() {
     assert!(!text.contains(&sha));
     assert!(image_path(&sha, &dirs).is_some());
 }
+
+fn mp4(size: (u32, u32)) -> Vec<u8> {
+    let bx = |kind: &[u8; 4], body: &[u8]| {
+        [
+            &u32::try_from(body.len() + 8).unwrap().to_be_bytes()[..],
+            kind,
+            body,
+        ]
+        .concat()
+    };
+    let mut tkhd = vec![0; 76];
+    tkhd.extend_from_slice(&(size.0 << 16).to_be_bytes());
+    tkhd.extend_from_slice(&(size.1 << 16).to_be_bytes());
+    let hdlr = [&[0; 8][..], b"vide", &[0; 13]].concat();
+    let trak = bx(
+        b"trak",
+        &[bx(b"tkhd", &tkhd), bx(b"mdia", &bx(b"hdlr", &hdlr))].concat(),
+    );
+    [
+        bx(b"ftyp", b"isom\0\0\0\0mp41"),
+        bx(b"mdat", &[0; 32]),
+        bx(b"moov", &trak),
+    ]
+    .concat()
+}
+
+#[test]
+fn video_items_with_a_readable_file_offer_a_still() {
+    let temp = tempfile::tempdir().unwrap();
+    let moving = gif();
+    let big = mp4((3840, 2160));
+    put(
+        temp.path(),
+        "1",
+        "video-gif.json",
+        &[("rain.mp4", &big), ("preview.gif", &moving)],
+    );
+    put(
+        temp.path(),
+        "2",
+        "video-jpg.json",
+        &[("ocean.mp4", &big), ("preview.jpg", b"\xff\xd8\xff")],
+    );
+    put(
+        temp.path(),
+        "3",
+        "video-gif.json",
+        &[("rain.mp4", &mp4((7680, 4320))), ("preview.gif", &moving)],
+    );
+    put(
+        temp.path(),
+        "4",
+        "video-jpg.json",
+        &[("ocean.mp4", b"not a video")],
+    );
+    put(temp.path(), "5", "image-bom.json", &[("cat.gif", &moving)]);
+    let read = |id: &str, project: &str| item(1, &temp.path().join(id), &fixture(project)).unwrap();
+    let rain = read("1", "video-gif.json");
+    assert_eq!((rain.offer, rain.size), (Offer::Still, Some((3840, 2160))));
+    assert_eq!(rain.video(), Some(temp.path().join("1").join("rain.mp4")));
+    assert_eq!(rain.bytes(), Err(ImageError::Missing));
+    let ocean = read("2", "video-jpg.json");
+    assert_eq!(
+        (ocean.offer, ocean.size),
+        (Offer::Still, Some((3840, 2160)))
+    );
+    let huge = read("3", "video-gif.json");
+    assert_eq!((huge.offer, huge.video()), (Offer::Preview, None));
+    let junk = read("4", "video-jpg.json");
+    assert_eq!(
+        (junk.offer, junk.size, junk.video()),
+        (Offer::Later, None, None)
+    );
+    assert_eq!(read("5", "image-bom.json").video(), None);
+    fs::remove_dir_all(temp.path().join("2")).unwrap();
+    assert_eq!(ocean.video(), None);
+    assert_eq!(fs::read(temp.path().join("1/rain.mp4")).unwrap(), big);
+}
