@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Component, Path, PathBuf};
@@ -319,7 +319,59 @@ pub fn manifest_command(args: &ManifestArgs) -> Result<(), XtaskError> {
     Ok(())
 }
 
+pub fn review(manifest_path: &Path) -> Result<Manifest, XtaskError> {
+    let release = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let json = fs::read(manifest_path).map_err(io_err(manifest_path.display().to_string()))?;
+    let manifest: Manifest = serde_json::from_slice(&json)?;
+    let mut expected: BTreeSet<String> = [MANIFEST_NAME, SIGNATURE_NAME].map(str::to_owned).into();
+    for entry in &manifest.files {
+        let name = asset_name(&entry.path);
+        let path = release.join(&name);
+        let bytes = fs::read(&path).map_err(io_err(path.display().to_string()))?;
+        verify_file(entry, &bytes).map_err(|err| XtaskError::Build(format!("{name}: {err}")))?;
+        expected.insert(name);
+    }
+    let listing = fs::read_dir(release).map_err(io_err(release.display().to_string()))?;
+    let extra: Vec<String> = listing
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !expected.contains(name))
+        .collect();
+    if !extra.is_empty() {
+        return Err(XtaskError::Build(format!(
+            "{} holds files the manifest does not list: {}",
+            release.display(),
+            extra.join(", ")
+        )));
+    }
+    Ok(manifest)
+}
+
+#[must_use]
+pub fn summary(manifest: &Manifest) -> String {
+    let mut lines = vec![
+        format!("Version  {}", manifest.version),
+        format!("Serial   {}", manifest.serial),
+        format!("Channel  {}", manifest.channel),
+        format!("Files    {}, every one matches", manifest.files.len()),
+    ];
+    for key in &manifest.keys.add {
+        lines.push(format!("ADDS KEY    {} {key}", KeyId::of(key)));
+    }
+    for id in &manifest.keys.revoke {
+        lines.push(format!("REVOKES KEY {id}"));
+    }
+    if manifest.keys.add.is_empty() && manifest.keys.revoke.is_empty() {
+        lines.push("Keys     no changes".to_owned());
+    }
+    for version in &manifest.downgrade_allowed_from {
+        lines.push(format!("Allows a downgrade from {version}"));
+    }
+    lines.join("\n")
+}
+
 pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
+    println!("{}", summary(&review(&args.manifest)?));
     let password = match &args.password_file {
         Some(path) => fs::read_to_string(path)
             .map_err(io_err("reading password file"))?
@@ -328,7 +380,14 @@ pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
         None => rpassword::prompt_password("Key password: ").map_err(io_err("reading password"))?,
     };
     let secret = SecretKey::from_file(&args.key, Some(password))?;
+    let reviewed = review(&args.manifest)?;
     let sig = sign_manifest(&args.manifest, &secret)?;
+    if review(&args.manifest)? != reviewed {
+        let _ = fs::remove_file(&sig);
+        return Err(XtaskError::Build(
+            "the release changed while it was signed, nothing is signed".to_owned(),
+        ));
+    }
     println!("Wrote {}", sig.display());
     verify_signed(&args.manifest, &TrustStore::pinned()).map_err(|e| {
         XtaskError::NotPinned(format!("{e} (signature was written to {})", sig.display()))

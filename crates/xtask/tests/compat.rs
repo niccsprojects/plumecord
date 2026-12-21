@@ -389,3 +389,36 @@ fn the_pipeline_reports_a_release_without_a_rebuild() {
     assert!(text.contains("| published launcher check | ok |"), "{text}");
     assert!(!text.contains("Feature locators"), "{text}");
 }
+
+#[test]
+fn a_typed_version_must_be_the_one_in_the_exe() {
+    use xtask::compat::check_typed_version;
+
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("Discord.exe");
+    let mut image = vec![0u8; 0x400];
+    image[0x200..0x208].copy_from_slice(b".rsrc\0\0\0");
+    image[0x210..0x214].copy_from_slice(&0x100u32.to_le_bytes());
+    image[0x214..0x218].copy_from_slice(&0x300u32.to_le_bytes());
+    let text: Vec<u8> = "ProductVersion\0\u{0}2.0.101989\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    image[0x340..0x340 + text.len()].copy_from_slice(&text);
+    std::fs::write(&exe, &image).unwrap();
+    let typed = |version: &str| {
+        check_typed_version(&Build {
+            channel: DiscordChannel::Stable,
+            version: version.parse().unwrap(),
+            exe: exe.clone(),
+        })
+    };
+    typed("2.0.101989").unwrap();
+    let err = typed("2.0.999999").unwrap_err().to_string();
+    assert!(
+        err.contains("is Discord 2.0.101989, not 2.0.999999"),
+        "{err}"
+    );
+    std::fs::write(&exe, b"MZ").unwrap();
+    assert!(typed("2.0.101989").is_err());
+}

@@ -3,13 +3,13 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use plumecord_discovery::DiscordChannel::{Canary, Stable};
+use plumecord_discovery::DiscordChannel::{self, Canary, Stable};
 use plumecord_discovery::compat::{
-    BuildStamp, ChannelEntry, CompatCache, Launch, LaunchKind, PROBE_UNFINISHED, Probe, RESTART,
-    RESTART_WINDOW, Reason, Status, UpdateOutcome, boot_attempts, decide, note_restart, notice,
+    Boot, BuildStamp, ChannelEntry, CompatCache, Launch, LaunchKind, PROBE_UNFINISHED, Probe,
+    RESTART, RESTART_WINDOW, Reason, Status, UpdateOutcome, boot_attempts, note_restart, notice,
     restart_needed, restart_question, take_restart,
 };
-use plumecord_discovery::data_dir;
+use plumecord_discovery::{compat, data_dir};
 use semver::Version;
 
 fn stamp() -> BuildStamp {
@@ -19,6 +19,24 @@ fn stamp() -> BuildStamp {
         exe_modified_ns: 20,
         engine: "aa".into(),
     }
+}
+
+fn decide(
+    channel: DiscordChannel,
+    stamp: &BuildStamp,
+    cache: &mut CompatCache,
+    attempts: u32,
+    intended: bool,
+    alive: bool,
+    probe: impl FnOnce() -> Probe,
+) -> Launch {
+    let boot = Boot {
+        attempts,
+        intended,
+        alive,
+        ..Boot::default()
+    };
+    compat::decide(channel, stamp, cache, &boot, probe)
 }
 
 const fn supported() -> Probe {

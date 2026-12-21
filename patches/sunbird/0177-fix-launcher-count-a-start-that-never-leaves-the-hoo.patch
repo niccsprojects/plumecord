@@ -1,0 +1,885 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:55:44 +0100
+Subject: [PATCH] fix(launcher): count a start that never leaves the hooks as
+ failed
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/helper.rs |  57 ++++--
+ crates/inject/src/main.rs   | 171 +++++++++++++++--
+ crates/inject/src/signal.rs |  23 +++
+ crates/inject/src/start.rs  | 371 ++++++++++++++++++++++++++++++++++++
+ crates/loader/src/lib.rs    |  10 +
+ 5 files changed, 604 insertions(+), 28 deletions(-)
+ create mode 100644 crates/inject/src/signal.rs
+ create mode 100644 crates/inject/src/start.rs
+
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index e10779d4..ea0ee8ae 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -34,6 +34,7 @@ use plumecord_discovery::{
+       self,
+       Status,
+    },
++   boot::STILL_STARTING,
+    helper::{
+       self,
+       Backoff,
+@@ -56,6 +57,7 @@ use crate::{
+       LOADER,
+    },
+    windows::{
++      NOTICE,
+       Selection,
+       ask,
+       close,
+@@ -63,6 +65,7 @@ use crate::{
+       conf_path,
+       has_module,
+       log,
++      message,
+       running,
+       saved_root,
+       select,
+@@ -197,6 +200,10 @@ fn now() -> u64 {
+    now
+ }
+ 
++pub fn age(created: u64) -> Duration {
++   Duration::from_nanos(now().saturating_sub(created).saturating_mul(100))
++}
++
+ fn post(message: u32, wparam: usize, lparam: isize) {
+    unsafe { PostThreadMessageW(MAIN_THREAD.load(Ordering::Acquire), message, wparam, lparam) };
+ }
+@@ -307,6 +314,16 @@ fn same(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+ }
+ 
++fn end_plain(image: &Path) {
++   let open = running(image);
++   for &(process, other) in &open {
++      if !has_module(other, OsStr::new(LOADER)) && !crate::start::in_hooks(other) {
++         unsafe { TerminateProcess(process, 0) };
++      }
++   }
++   close(open, true);
++}
++
+ impl Helper<'_> {
+    fn install(&self) -> Option<PhoenixInstall> {
+       match select(self.local, saved_root(self.home).as_deref()) {
+@@ -315,13 +332,16 @@ impl Helper<'_> {
+       }
+    }
+ 
+-   fn plumecord_running(image: &Path, pid: u32) -> bool {
++   fn others(&self, image: &Path, pid: u32) -> (bool, bool) {
+       let open = running(image);
+-      let found = open
++      let others: Vec<_> = open.iter().copied().filter(|&(_, other)| other != pid).collect();
++      let found = others
+          .iter()
+-         .any(|&(_, other)| other != pid && has_module(other, OsStr::new(LOADER)));
++         .any(|&(_, other)| has_module(other, OsStr::new(LOADER)));
++      let starting =
++         crate::start::unfinished(self.home, &others).is_some_and(|start| !start.hung);
+       close(open, false);
+-      found
++      (found, starting)
+    }
+ 
+    fn consider(&mut self, pid: u32, existing: bool) {
+@@ -352,12 +372,14 @@ impl Helper<'_> {
+          &build,
+          &supported_builds(self.home, install.channel),
+       );
++      let (plumecord_running, plumecord_starting) = self.others(&image, pid);
+       let start = Start {
+          by_launcher:       helper::started_by_launcher(self.home, pid, created)
+             || has_module(pid, OsStr::new(LOADER)),
+-         plumecord_running: Self::plumecord_running(&image, pid),
++         plumecord_running,
++         plumecord_starting,
+          moved_off,
+-         age:               Duration::from_nanos(now().saturating_sub(created).saturating_mul(100)),
++         age:               age(created),
+          build:             &build,
+       };
+       let conf = image.parent().map_or_else(String::new, |app| {
+@@ -393,6 +415,17 @@ impl Helper<'_> {
+             );
+             self.restart(&image, pid);
+          },
++         Response::Yield => {
++            log(
++               self.home,
++               &format!(
++                  "helper: Discord {build} started without Plumecord while it was still starting \
++                   with it, ending the plain one"
++               ),
++            );
++            end_plain(&image);
++            std::thread::spawn(|| message(STILL_STARTING, NOTICE));
++         },
+          Response::Offer if !existing => self.offer(pid, Vanilla { image, created }),
+          Response::Offer => {},
+       }
+@@ -459,13 +492,7 @@ impl Helper<'_> {
+    }
+ 
+    fn restart(&mut self, image: &Path, pid: u32) {
+-      let open = running(image);
+-      for &(process, other) in &open {
+-         if !has_module(other, OsStr::new(LOADER)) {
+-            unsafe { TerminateProcess(process, 0) };
+-         }
+-      }
+-      close(open, true);
++      end_plain(image);
+       if let Err(err) = compat::note_restart(self.home, image, SystemTime::now()) {
+          log(
+             self.home,
+@@ -498,6 +525,10 @@ impl Helper<'_> {
+       let Some((mut child, wait)) = self.launcher.take() else {
+          return;
+       };
++      if matches!(child.try_wait(), Ok(None)) {
++         self.launcher = Some((child, wait));
++         return;
++      }
+       unsafe { UnregisterWait(wait) };
+       let failed = child
+          .try_wait()
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index a1f809a7..e4d3d784 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -31,6 +31,8 @@
+ #[cfg(windows)] mod hkcu;
+ #[cfg(windows)] mod http;
+ #[cfg(windows)] mod shortcuts;
++#[cfg(windows)] mod signal;
++#[cfg(windows)] mod start;
+ #[cfg(windows)] mod still;
+ #[cfg(windows)] mod update;
+ 
+@@ -86,6 +88,12 @@ mod windows {
+    use plumecord_discovery::{
+       DiscordChannel,
+       PhoenixInstall,
++      boot::{
++         DID_NOT_FINISH,
++         LIMITS,
++         LastStart,
++         STILL_STARTING,
++      },
+       hold::{
+          self,
+          HoldState,
+@@ -93,6 +101,7 @@ mod windows {
+       },
+       compat::{
+          self,
++         Boot,
+          BuildStamp,
+          CompatCache,
+          Launch,
+@@ -206,9 +215,9 @@ mod windows {
+       message(text, 0x10);
+    }
+ 
+-   const NOTICE: u32 = 0x40 | 0x1_0000 | 0x4_0000;
++   pub const NOTICE: u32 = 0x40 | 0x1_0000 | 0x4_0000;
+ 
+-   fn message(text: &str, kind: u32) {
++   pub fn message(text: &str, kind: u32) {
+       // SAFETY: both strings are NUL-terminated and outlive the call.
+       unsafe {
+          MessageBoxW(
+@@ -518,19 +527,61 @@ mod windows {
+       let open = running(&phoenix.exe);
+       let alive = !open.is_empty();
+       close(open, false);
++      let last = LastStart::load(home);
++      let boot = Boot {
++         attempts,
++         intended,
++         alive,
++         last: last.as_ref(),
++         logon: crate::start::logon(),
++      };
+       let launch = compat::decide(
+          phoenix.channel,
+          &stamp,
+          &mut cache,
+-         attempts,
+-         intended,
+-         alive,
++         &boot,
+          || probe(phoenix_sigs::supported::check_file(&phoenix.exe)),
+       );
+       save_compat(home, &cache);
++      if launch != Launch::Inject {
++         LastStart::forget(home);
++      }
+       launch
+    }
+ 
++   fn past_an_unfinished_start(home: &Path, exe: &Path, quiet: bool) -> bool {
++      let open = running(exe);
++      let Some(start) = crate::start::unfinished(home, &open) else {
++         close(open, false);
++         return true;
++      };
++      log(
++         home,
++         &format!("discord is still starting with Plumecord, hung: {}", start.hung),
++      );
++      if quiet || !start.hung {
++         close(open, false);
++         if !quiet {
++            message(STILL_STARTING, NOTICE);
++         }
++         return false;
++      }
++      let end = ask(DID_NOT_FINISH);
++      if crate::start::unfinished(home, &open).is_none() {
++         close(open, false);
++         return true;
++      }
++      if end {
++         crate::start::give_up(home);
++         for &(process, _) in &open {
++            // SAFETY: opened with TERMINATE by `running`.
++            unsafe { TerminateProcess(process, 0) };
++         }
++      }
++      close(open, end);
++      end
++   }
++
+    fn save_compat(home: &Path, cache: &CompatCache) {
+       let path = home.join(COMPAT);
+       if let Err(err) = cache.save(&path) {
+@@ -592,7 +643,12 @@ mod windows {
+       }
+    }
+ 
+-   fn launch_clean(exe: &Path, app: &Path, args: &[OsString], home: &Path) -> misstep::Result<()> {
++   fn launch_clean(
++      exe: &Path,
++      app: &Path,
++      args: &[OsString],
++      home: &Path,
++   ) -> misstep::Result<Started> {
+       unsafe {
+          env::remove_var("SUNBIRD_RESTART_EXE");
+          env::remove_var("SUNBIRD_RESTART_ARGS");
+@@ -764,6 +820,9 @@ mod windows {
+          intended
+       };
+       let explicit = args.next_if(|arg| is_dll(arg));
++      if explicit.is_none() && !past_an_unfinished_start(&home, &phoenix.exe, login || check) {
++         return Ok(());
++      }
+       let mut back = false;
+       let (launcher, dll, decided, checked) = if let Some(path) = &explicit {
+          restarted(&phoenix);
+@@ -945,6 +1004,12 @@ mod windows {
+          if !restart {
+             // Brings the running Discord forward, or leaves it as the user chose.
+             if with_sunbird {
++               if !past_an_unfinished_start(&home, exe, true) {
++                  if !login {
++                     message(STILL_STARTING, NOTICE);
++                  }
++                  return Ok(());
++               }
+                Command::new(exe).args(&args).current_dir(app).spawn()?;
+             } else if login || check {
+                return Ok(());
+@@ -966,10 +1031,26 @@ mod windows {
+       }
+       record(LaunchKind::Inject, false);
+       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()));
+-      launch(exe, app, Some(&dll), &args, &home).context(
++      let started = launch(exe, app, Some(&dll), &args, &home).context(
+          "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and open \
+           it again.",
+-      )
++      )?;
++      if checked.is_some()
++         && let Ok(stamp) = BuildStamp::of(&phoenix, &engine(&home))
++      {
++         let start = LastStart::begin(
++            LastStart::load(&home).as_ref(),
++            &stamp,
++            started.pid,
++            started.created,
++            crate::start::logon(),
++         );
++         if let Err(err) = start.save(&home) {
++            log(&home, &format!("could not note the start of Discord: {err}"));
++         }
++         crate::start::watch(&home, start, started.process, started.hooked, LIMITS);
++      }
++      Ok(())
+    }
+ 
+    fn expired_question(plan: &hold::Plan, latest: Option<&hold::Latest>) -> Option<String> {
+@@ -983,6 +1064,24 @@ mod windows {
+       })
+    }
+ 
++   struct Started {
++      process: Handle,
++      hooked:  Handle,
++      pid:     u32,
++      created: u64,
++   }
++
++   impl Drop for Started {
++      fn drop(&mut self) {
++         for handle in [self.process, self.hooked] {
++            if !handle.is_null() {
++               // SAFETY: this struct owns both handles.
++               unsafe { CloseHandle(handle) };
++            }
++         }
++      }
++   }
++
+    fn set_restart_env(launcher: &Path, explicit_dll: Option<&Path>) {
+       let mut restart_args = Vec::new();
+       if let Some(dll) = explicit_dll {
+@@ -1004,7 +1103,7 @@ mod windows {
+       dll: Option<&Path>,
+       args: &[OsString],
+       home: &Path,
+-   ) -> misstep::Result<()> {
++   ) -> misstep::Result<Started> {
+       let mut command = Vec::new();
+       append_quoted(&mut command, exe.as_os_str());
+       for arg in args {
+@@ -1043,6 +1142,16 @@ mod windows {
+       if let Err(err) = plumecord_discovery::helper::record_start(home, info.process_id, created) {
+          log(home, &format!("could not note the start of Discord: {err}"));
+       }
++      let started = Started {
++         process: info.process,
++         hooked: if dll.is_some() {
++            crate::signal::event(info.process_id)
++         } else {
++            ptr::null_mut()
++         },
++         pid: info.process_id,
++         created,
++      };
+       let queued = dll.map_or(Ok(()), |dll| queue_load(&info, &wide(dll)));
+       if queued.is_err() {
+          // SAFETY: `info.process` is the suspended child created above.
+@@ -1051,14 +1160,11 @@ mod windows {
+          // SAFETY: `info.thread` is the child's suspended main thread.
+          unsafe { ResumeThread(info.thread) };
+       }
+-      // SAFETY: both handles came from CreateProcessW and are closed once.
+-      unsafe {
+-         CloseHandle(info.thread);
+-         CloseHandle(info.process);
+-      }
++      // SAFETY: the handle came from CreateProcessW and is closed once.
++      unsafe { CloseHandle(info.thread) };
+       queued?;
+       println!("started Discord (pid {})", info.process_id);
+-      Ok(())
++      Ok(started)
+    }
+ 
+    /// Copies `dll` into the child and queues `LoadLibraryW` on its main
+@@ -1951,6 +2057,41 @@ mod windows {
+          std::fs::remove_dir_all(home).unwrap();
+       }
+ 
++      #[test]
++      fn a_second_start_waits_for_a_discord_still_in_the_hooks() {
++         let local = std::env::temp_dir().join(format!("plumecord-second-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&local);
++         let build = local.join("Discord").join("phoenix-2.0.101989");
++         std::fs::create_dir_all(&build).unwrap();
++         std::fs::write(local.join("Discord").join("Update.exe"), "").unwrap();
++         let exe = build.join("Discord.exe");
++         let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
++         std::fs::copy(windows.join("System32").join("PING.EXE"), &exe).unwrap();
++         let past = || super::past_an_unfinished_start(&local, &exe, true);
++         assert!(past());
++         let mut discord = std::process::Command::new(&exe)
++            .args(["-n", "60", "127.0.0.1"])
++            .stdout(std::process::Stdio::null())
++            .spawn()
++            .unwrap();
++         assert!(past(), "a Discord without Plumecord is not waited for");
++         let hooks = crate::signal::event(discord.id());
++         assert!(!past());
++         assert!(discord.try_wait().unwrap().is_none(), "the start was ended");
++         #[link(name = "kernel32")]
++         unsafe extern "system" {
++            fn SetEvent(event: super::Handle) -> i32;
++         }
++         // SAFETY: the event opened above.
++         unsafe { SetEvent(hooks) };
++         assert!(past());
++         // SAFETY: as above, closed once.
++         unsafe { super::CloseHandle(hooks) };
++         discord.kill().unwrap();
++         discord.wait().unwrap();
++         let _ = std::fs::remove_dir_all(local);
++      }
++
+       #[test]
+       fn an_expired_build_asks_only_when_a_newer_one_is_out() {
+          use plumecord_discovery::hold::{
+diff --git a/crates/inject/src/signal.rs b/crates/inject/src/signal.rs
+new file mode 100644
+index 00000000..86c191dc
+--- /dev/null
++++ b/crates/inject/src/signal.rs
+@@ -0,0 +1,23 @@
++use std::{
++   ffi::c_void,
++   ptr,
++};
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn CreateEventW(
++      attributes: *const c_void,
++      manual: i32,
++      initial: i32,
++      name: *const u16,
++   ) -> *mut c_void;
++}
++
++pub fn name(pid: u32) -> Vec<u16> {
++   format!(r"Local\PlumecordStart-{pid}").encode_utf16().chain([0]).collect()
++}
++
++pub fn event(pid: u32) -> *mut c_void {
++   // SAFETY: the name is NUL-terminated and outlives the call.
++   unsafe { CreateEventW(ptr::null(), 1, 0, name(pid).as_ptr()) }
++}
+diff --git a/crates/inject/src/start.rs b/crates/inject/src/start.rs
+new file mode 100644
+index 00000000..2183b1a2
+--- /dev/null
++++ b/crates/inject/src/start.rs
+@@ -0,0 +1,371 @@
++use std::{
++   ffi::{
++      OsStr,
++      c_void,
++   },
++   path::Path,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use plumecord_discovery::boot::{
++   Event,
++   LIMITS,
++   LastStart,
++   Limits,
++   Stage,
++};
++
++use crate::{
++   signal,
++   update::LOADER,
++   windows::{
++      has_module,
++      log,
++   },
++};
++
++type Handle = *mut c_void;
++
++const SYNCHRONIZE: u32 = 0x0010_0000;
++const TOKEN_QUERY: u32 = 0x8;
++const TOKEN_STATISTICS: i32 = 10;
++const SM_SHUTTINGDOWN: i32 = 0x2000;
++const WAIT_TIMEOUT: u32 = 258;
++const INFINITE: u32 = u32::MAX;
++const LOADS_WITHIN: Duration = Duration::from_secs(10);
++const GIVE_UP: Duration = Duration::from_mins(10);
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
++   fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
++   fn WaitForMultipleObjects(
++      count: u32,
++      handles: *const Handle,
++      all: i32,
++      milliseconds: u32,
++   ) -> u32;
++   fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
++   fn GetCurrentProcess() -> Handle;
++   fn CloseHandle(handle: Handle) -> i32;
++}
++
++#[link(name = "advapi32")]
++unsafe extern "system" {
++   fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
++   fn GetTokenInformation(
++      token: Handle,
++      class: i32,
++      info: *mut c_void,
++      len: u32,
++      needed: *mut u32,
++   ) -> i32;
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn GetSystemMetrics(index: i32) -> i32;
++}
++
++pub fn logon() -> u64 {
++   let mut token = std::ptr::null_mut();
++   // SAFETY: `token` receives a handle closed below.
++   if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
++      return 0;
++   }
++   let mut statistics = [0u64; 7];
++   let mut needed = 0;
++   // SAFETY: `statistics` is as large as the 56 byte struct.
++   let read = unsafe {
++      GetTokenInformation(
++         token,
++         TOKEN_STATISTICS,
++         statistics.as_mut_ptr().cast(),
++         56,
++         &raw mut needed,
++      )
++   };
++   // SAFETY: opened above, closed once.
++   unsafe { CloseHandle(token) };
++   if read == 0 { 0 } else { statistics[1] }
++}
++
++pub fn in_hooks(pid: u32) -> bool {
++   let name = signal::name(pid);
++   // SAFETY: the name is NUL-terminated.
++   let event = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
++   if event.is_null() {
++      return false;
++   }
++   // SAFETY: opened above with SYNCHRONIZE, closed once.
++   unsafe {
++      let unset = WaitForSingleObject(event, 0) == WAIT_TIMEOUT;
++      CloseHandle(event);
++      unset
++   }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Unfinished {
++   pub hung: bool,
++}
++
++pub fn unfinished(home: &Path, open: &[(Handle, u32)]) -> Option<Unfinished> {
++   open.iter().find_map(|&(process, pid)| {
++      let created = crate::helper::created_at(process);
++      let age = crate::helper::age(created);
++      if !in_hooks(pid) || age > LOADS_WITHIN && !has_module(pid, OsStr::new(LOADER)) {
++         return None;
++      }
++      let noted = LastStart::load(home).is_some_and(|last| {
++         (last.pid, last.created, last.stage) == (pid, created, Stage::Failed)
++      });
++      Some(Unfinished {
++         hung: noted || age > GIVE_UP,
++      })
++   })
++}
++
++pub fn give_up(home: &Path) {
++   let Some(last) = LastStart::load(home) else {
++      return;
++   };
++   note(home, &last.after(Event::Overdue, Duration::ZERO, LIMITS));
++}
++
++fn note(home: &Path, start: &LastStart) {
++   if let Err(err) = start.update(home) {
++      log(home, &format!("could not note how Discord started: {err}"));
++   }
++}
++
++fn millis(left: Duration) -> u32 {
++   u32::try_from(left.as_millis()).unwrap_or(INFINITE - 1)
++}
++
++pub fn watch(home: &Path, start: LastStart, process: Handle, hooked: Handle, limits: Limits) -> Stage {
++   let began = Instant::now();
++   let mut start = start;
++   let mut settles = limits.steady;
++   let objects = [hooked, process];
++   loop {
++      let (waiting, wait) = match start.stage {
++         Stage::Starting => (&objects[..], millis(limits.hung.saturating_sub(began.elapsed()))),
++         Stage::Failed => (&objects[..], INFINITE),
++         Stage::Hooked => (&objects[1..], millis(settles.saturating_sub(began.elapsed()))),
++         stage => return stage,
++      };
++      // SAFETY: both handles stay open for the call.
++      let woke = unsafe {
++         WaitForMultipleObjects(
++            u32::from(waiting.len() == 2) + 1,
++            waiting.as_ptr(),
++            0,
++            wait,
++         )
++      };
++      let age = began.elapsed();
++      let event = match (woke, waiting.len(), start.stage) {
++         (0, 2, _) => {
++            settles = age + limits.steady;
++            Event::Hooked
++         },
++         (0, 1, _) | (1, 2, _) => {
++            let mut code = 0;
++            // SAFETY: `process` is open with full access.
++            unsafe { GetExitCodeProcess(process, &raw mut code) };
++            Event::Exited {
++               code,
++               // SAFETY: a query without arguments to check.
++               signing_out: unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0,
++            }
++         },
++         (WAIT_TIMEOUT, _, Stage::Hooked) => Event::Steady,
++         (WAIT_TIMEOUT, ..) => Event::Overdue,
++         _ => return start.stage,
++      };
++      let next = start.after(event, age, limits);
++      if next != start {
++         note(home, &next);
++         log(
++            home,
++            &format!("discord {}: {:?} after {} ms", next.stamp.version, next.stage, age.as_millis()),
++         );
++      }
++      start = next;
++      if matches!(event, Event::Exited { .. }) {
++         return start.stage;
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      os::windows::io::AsRawHandle as _,
++      process::{
++         Child,
++         Command,
++         Stdio,
++      },
++   };
++
++   use plumecord_discovery::compat::BuildStamp;
++
++   use super::*;
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn SetEvent(event: Handle) -> i32;
++   }
++
++   const QUICK: Limits = Limits {
++      hung:   Duration::from_millis(400),
++      steady: Duration::from_millis(300),
++   };
++
++   struct Fake {
++      home:   std::path::PathBuf,
++      child:  Child,
++      hooked: usize,
++      start:  LastStart,
++   }
++
++   impl Fake {
++      fn new(name: &str, command: &str) -> Self {
++         let home = std::env::temp_dir().join(format!("plumecord-{name}-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&home);
++         std::fs::create_dir_all(&home).unwrap();
++         let child = Command::new("cmd")
++            .args(["/c", command])
++            .stdout(Stdio::null())
++            .spawn()
++            .unwrap();
++         let stamp = BuildStamp {
++            version:         semver::Version::new(2, 0, 101_989),
++            exe_len:         1,
++            exe_modified_ns: 1,
++            engine:          "0.1.0-beta.14".to_owned(),
++         };
++         let created = crate::helper::created_at(child.as_raw_handle());
++         let start = LastStart::begin(None, &stamp, child.id(), created, logon());
++         start.save(&home).unwrap();
++         Self {
++            home,
++            hooked: signal::event(child.id()).addr(),
++            child,
++            start,
++         }
++      }
++
++      fn hooked(&self) -> Handle {
++         std::ptr::with_exposed_provenance_mut(self.hooked)
++      }
++
++      fn watch(&self, limits: Limits) -> Stage {
++         let stage = watch(
++            &self.home,
++            self.start.clone(),
++            self.child.as_raw_handle(),
++            self.hooked(),
++            limits,
++         );
++         assert_eq!(LastStart::load(&self.home).unwrap().stage, stage);
++         stage
++      }
++
++      fn set_after(&self, wait: Duration) -> std::thread::JoinHandle<()> {
++         let event = self.hooked;
++         std::thread::spawn(move || {
++            std::thread::sleep(wait);
++            unsafe { SetEvent(std::ptr::with_exposed_provenance_mut(event)) };
++         })
++      }
++
++      fn seen(&self) -> Option<Unfinished> {
++         unfinished(&self.home, &[(self.child.as_raw_handle(), self.child.id())])
++      }
++   }
++
++   impl Drop for Fake {
++      fn drop(&mut self) {
++         let _ = Command::new("taskkill")
++            .args(["/t", "/f", "/pid", &self.child.id().to_string()])
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .status();
++         let _ = self.child.wait();
++         let _ = unsafe { CloseHandle(self.hooked()) };
++         let _ = std::fs::remove_dir_all(&self.home);
++      }
++   }
++
++   #[test]
++   fn a_start_through_its_hooks_settles() {
++      let fake = Fake::new("start-steady", WAITS);
++      assert_eq!(fake.seen(), Some(Unfinished { hung: false }));
++      let set = fake.set_after(Duration::from_millis(100));
++      assert_eq!(fake.watch(QUICK), Stage::Steady);
++      set.join().unwrap();
++      assert_eq!(fake.seen(), None);
++   }
++
++   #[test]
++   fn a_slow_start_that_finishes_counts_as_started() {
++      let fake = Fake::new("start-slow", WAITS);
++      let set = fake.set_after(Duration::from_millis(900));
++      assert_eq!(fake.watch(QUICK), Stage::Steady);
++      set.join().unwrap();
++      let log = std::fs::read_to_string(fake.home.join(crate::update::LOG)).unwrap();
++      let at = |stage: &str| log.find(stage).unwrap_or_else(|| panic!("no {stage} in {log}"));
++      assert!(at("Failed") < at("Hooked") && at("Hooked") < at("Steady"), "{log}");
++   }
++
++   #[test]
++   fn a_hung_start_is_noted_while_it_still_hangs() {
++      let fake = Fake::new("start-hung", WAITS);
++      let pid = fake.child.id();
++      let home = fake.home.clone();
++      let ends = std::thread::spawn(move || {
++         std::thread::sleep(Duration::from_millis(900));
++         let noted = LastStart::load(&home).unwrap().stage;
++         let _ = Command::new("taskkill")
++            .args(["/t", "/f", "/pid", &pid.to_string()])
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .status();
++         noted
++      });
++      assert_eq!(fake.watch(QUICK), Stage::Failed);
++      assert_eq!(ends.join().unwrap(), Stage::Failed);
++   }
++
++   #[test]
++   fn a_hung_start_is_reported_to_the_next_click() {
++      let fake = Fake::new("start-click", WAITS);
++      assert_eq!(fake.seen(), Some(Unfinished { hung: false }));
++      give_up(&fake.home);
++      assert_eq!(fake.seen(), Some(Unfinished { hung: true }));
++   }
++
++   #[test]
++   fn a_start_ended_early_is_not_a_failure() {
++      let fake = Fake::new("start-early", "exit 1");
++      assert_eq!(fake.watch(LIMITS), Stage::EndedEarly);
++   }
++
++   #[test]
++   fn a_start_that_ends_after_its_hooks_is_told_apart_by_its_code() {
++      for (code, stage) in [("0", Stage::Quit), ("1", Stage::Dropped)] {
++         let fake = Fake::new(
++            &format!("start-exit-{code}"),
++            &format!("ping -n 1 127.0.0.1 >nul & exit {code}"),
++         );
++         fake.set_after(Duration::ZERO).join().unwrap();
++         assert_eq!(fake.watch(LIMITS), stage, "exit {code}");
++      }
++   }
++}
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index 52719f43..7a94fb8d 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -11,6 +11,9 @@
+ #[cfg(windows)]
+ #[path = "../../inject/src/channel.rs"]
+ mod channel;
++#[cfg(windows)]
++#[path = "../../inject/src/signal.rs"]
++mod signal;
+ #[cfg(target_os = "android")] mod faults;
+ 
+ use std::{
+@@ -59,14 +62,21 @@ pub unsafe extern "system" fn DllMain(
+          thread: *mut std::ffi::c_void,
+          data: usize,
+       ) -> u32;
++      fn SetEvent(event: *mut std::ffi::c_void) -> i32;
+    }
+ 
+    // Indexing joins threads, which block on the loader lock DllMain holds
+    // until it returns. The injector loads this library from an APC on
+    // Discord's suspended main thread, so an APC queued here runs right after
+    // LoadLibraryW returns, still before Discord's entry point.
++   //
++   // The launcher waits for the event, and the handle stays open so that a
++   // later launcher finds it too.
+    unsafe extern "system" fn hook(_: usize) {
++      let through = signal::event(std::process::id());
+       desktop();
++      // SAFETY: this process's own event, or null, which only fails.
++      unsafe { SetEvent(through) };
+    }
+ 
+    if reason == DLL_PROCESS_ATTACH {

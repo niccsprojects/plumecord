@@ -346,3 +346,85 @@ fn commit_resolves_interrupted_commit_first() {
     fixture.assert_updated();
     fixture.assert_clean();
 }
+
+#[test]
+fn a_repair_replaces_files_at_the_same_serial_and_never_goes_back() {
+    let fixture = Fixture::new("repair");
+    fs::remove_file(fixture.install.join("bin/plumecord.dll")).unwrap();
+    write(&fixture.install, "mods/core.wasm", "damaged");
+    let staged = |files: &[(&str, &str)]| {
+        stage(
+            &entries(files),
+            &mut |entry| content_of(entry.path.as_str()),
+            &fixture.staging,
+        )
+        .unwrap()
+    };
+    let broken = [UPDATE[0], UPDATE[1]];
+    assert!(matches!(
+        staged(&broken).commit(&fixture.install, &fixture.state_path, &fixture.old),
+        Err(StageError::Update(UpdateError::ReplayedSerial { .. }))
+    ));
+    staged(&broken)
+        .repair(&fixture.install, &fixture.state_path, &fixture.old)
+        .unwrap();
+    assert_eq!(
+        read(&fixture.install, "bin/plumecord.dll").as_deref(),
+        Some("dll2")
+    );
+    assert_eq!(
+        read(&fixture.install, "mods/core.wasm").as_deref(),
+        Some("core2")
+    );
+    let mut older = fixture.old.clone();
+    older.serial -= 1;
+    assert!(matches!(
+        staged(&broken).repair(&fixture.install, &fixture.state_path, &older),
+        Err(StageError::Update(UpdateError::ReplayedSerial { .. }))
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn files_still_in_use_never_block_the_next_update() {
+    use std::process::{Child, Command, Stdio};
+
+    fn run(exe: &Path) -> Child {
+        Command::new(exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    let fixture = Fixture::new("in-use");
+    let exe = fixture.install.join("plumecord.exe");
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let program = fs::read(system.join("System32").join("PING.EXE")).unwrap();
+    let mut running = Vec::new();
+    fs::write(&exe, &program).unwrap();
+    for serial in 8..12 {
+        running.push(run(&exe));
+        let entry = FileEntry {
+            path: "plumecord.exe".parse().unwrap(),
+            sha256: Sha256Hex::of(&program),
+            size: program.len() as u64,
+        };
+        let mut next = fixture.old.clone();
+        next.serial = serial;
+        stage(&[entry], &mut |_| Ok(program.clone()), &fixture.staging)
+            .unwrap()
+            .commit(&fixture.install, &fixture.state_path, &next)
+            .unwrap_or_else(|err| panic!("serial {serial}: {err}"));
+        assert!(!fixture.install.join(".plumecord-old").exists());
+    }
+    for mut child in running {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert_eq!(
+        recover(&fixture.install, &fixture.state_path).unwrap(),
+        Recovery::Clean
+    );
+    assert!(!fixture.install.join(".plumecord-trash").exists());
+}

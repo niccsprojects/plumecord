@@ -6,24 +6,24 @@ Subject: [PATCH] feat(launcher): restart discord through plumecord when it
 
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
- crates/inject/build.rs         |  57 ++++
+ crates/inject/build.rs         |  60 ++++
  crates/inject/src/appid.rs     |  96 ++++++
  crates/inject/src/helper.rs    | 572 +++++++++++++++++++++++++++++++++
  crates/inject/src/hkcu.rs      | 125 +++++++
- crates/inject/src/main.rs      | 293 ++++++++---------
+ crates/inject/src/main.rs      | 308 ++++++++----------
  crates/inject/src/shortcuts.rs | 165 +++++++---
  crates/loader/build.rs         |   1 +
  crates/loader/winres.rs        | 107 ++++--
- 8 files changed, 1189 insertions(+), 227 deletions(-)
+ 8 files changed, 1195 insertions(+), 239 deletions(-)
  create mode 100644 crates/inject/src/appid.rs
  create mode 100644 crates/inject/src/helper.rs
  create mode 100644 crates/inject/src/hkcu.rs
 
 diff --git a/crates/inject/build.rs b/crates/inject/build.rs
-index 812abb7e..62a42587 100644
+index 812abb7e..d77b5533 100644
 --- a/crates/inject/build.rs
 +++ b/crates/inject/build.rs
-@@ -25,11 +25,68 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
+@@ -25,11 +25,71 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
  </assembly>
  "#;
  
@@ -83,6 +83,9 @@ index 812abb7e..62a42587 100644
 +}
 +
  fn main() {
++   if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
++      println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
++   }
 +   let icons: Vec<(u8, Vec<u8>)> = SIDES.iter().map(|&side| (side, emblem(side))).collect();
     winres::embed(
        winres::Kind::App,
@@ -904,7 +907,7 @@ index 00000000..2d0f1868
 +   }
 +}
 diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
-index 2a061bfe..9a6855e4 100644
+index da15ad7e..cc68b50d 100644
 --- a/crates/inject/src/main.rs
 +++ b/crates/inject/src/main.rs
 @@ -24,8 +24,11 @@
@@ -1096,16 +1099,33 @@ index 2a061bfe..9a6855e4 100644
        Start(PhoenixInstall),
        NeedsPhoenix,
     }
-@@ -651,7 +640,7 @@ mod windows {
-       }
+@@ -643,21 +632,12 @@ mod windows {
+       same(&install.dir) || install.dir.parent().is_some_and(same)
     }
  
+-   const fn preference(channel: DiscordChannel) -> u8 {
+-      match channel {
+-         DiscordChannel::Canary => 2,
+-         DiscordChannel::Ptb => 1,
+-         DiscordChannel::Stable => 0,
+-      }
+-   }
+-
 -   fn select(local: &Path, chosen: Option<&Path>) -> Selection {
 +   pub fn select(local: &Path, chosen: Option<&Path>) -> Selection {
        let installs = plumecord_discovery::find_installs(local);
        let named = chosen.and_then(|dir| installs.iter().position(|install| names(install, dir)));
-       let mut installs = installs.into_iter();
-@@ -712,7 +701,7 @@ mod windows {
+-      let mut installs = installs.into_iter();
+-      named
+-         .and_then(|index| installs.nth(index))
+-         .or_else(|| installs.max_by_key(|install| preference(install.channel)))
++      installs
++         .into_iter()
++         .nth(named.unwrap_or(0))
+          .map_or(Selection::NeedsPhoenix, Selection::Start)
+    }
+ 
+@@ -714,7 +694,7 @@ mod windows {
  
     /// `launcher.conf` in Sunbird's home beside `app`'s data, which its
     /// settings write (`crates/runtime-desktop/src/config.rs`).
@@ -1114,7 +1134,7 @@ index 2a061bfe..9a6855e4 100644
        crate::discord::data_dir(local, app)
           .join(DATA)
           .join("launcher.conf")
-@@ -736,6 +725,13 @@ mod windows {
+@@ -738,6 +718,13 @@ mod windows {
           println!("{}", missing.join("\n"));
           std::process::exit(3);
        }
@@ -1128,9 +1148,9 @@ index 2a061bfe..9a6855e4 100644
        if let Some(pid) = wait_pid(&mut args)? {
           wait_for_exit(pid, Duration::from_secs(15));
        }
-@@ -751,9 +747,15 @@ mod windows {
+@@ -753,9 +740,15 @@ mod windows {
        let mut args = args.into_iter().peekable();
-       let mut phoenix = discord_install(&local, &home, asked_app.as_deref(), installing)?;
+       let mut phoenix = discord_install(&local, &home, asked_app.as_deref(), installing, login)?;
        if installing {
 -         install(&home, &installed, &phoenix.exe)?;
 +         install(&home, &installed)?;
@@ -1145,7 +1165,7 @@ index 2a061bfe..9a6855e4 100644
        let restarted = |phoenix: &PhoenixInstall| {
           let intended = compat::take_restart(&home, &phoenix.version, SystemTime::now());
           if intended {
-@@ -775,10 +777,10 @@ mod windows {
+@@ -777,10 +770,10 @@ mod windows {
           let Turn::Ours(turn) = take_turn(&home)? else {
              return Ok(());
           };
@@ -1157,7 +1177,7 @@ index 2a061bfe..9a6855e4 100644
           let builds = plumecord_discovery::installed_builds(&phoenix);
           let (plan, latest) = plan_hold(&home, &conf, &phoenix, &builds, unix_now(), |url| {
              crate::http::bytes(url, FEED_TIMEOUT, FEED_CAP)
-@@ -838,9 +840,12 @@ mod windows {
+@@ -840,9 +833,12 @@ mod windows {
        };
        let (app, exe) = (&phoenix.dir, &phoenix.exe);
        args.next_if(|arg| arg == "--");
@@ -1172,7 +1192,7 @@ index 2a061bfe..9a6855e4 100644
              "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and \
               open it again.",
           )?;
-@@ -871,10 +876,11 @@ mod windows {
+@@ -873,10 +869,11 @@ mod windows {
           let restart = match step {
              Running::BringForward => false,
              Running::AskInject => {
@@ -1188,7 +1208,7 @@ index 2a061bfe..9a6855e4 100644
              },
              Running::AskFinish => ask(&compat::restart_question(&version)),
           };
-@@ -889,6 +895,8 @@ mod windows {
+@@ -891,6 +888,8 @@ mod windows {
              // Brings the running Discord forward, or leaves it as the user chose.
              if with_sunbird {
                 Command::new(exe).args(&args).current_dir(app).spawn()?;
@@ -1197,7 +1217,7 @@ index 2a061bfe..9a6855e4 100644
              }
              record(
                 if with_sunbird {
-@@ -907,7 +915,7 @@ mod windows {
+@@ -909,7 +908,7 @@ mod windows {
        }
        record(LaunchKind::Inject, false);
        set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()));
@@ -1206,7 +1226,7 @@ index 2a061bfe..9a6855e4 100644
           "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and open \
            it again.",
        )
-@@ -931,8 +939,9 @@ mod windows {
+@@ -944,8 +943,9 @@ mod windows {
     fn launch(
        exe: &Path,
        app: &Path,
@@ -1217,7 +1237,7 @@ index 2a061bfe..9a6855e4 100644
     ) -> misstep::Result<()> {
        let mut command = Vec::new();
        append_quoted(&mut command, exe.as_os_str());
-@@ -968,7 +977,11 @@ mod windows {
+@@ -981,7 +981,11 @@ mod windows {
           ) != 0
        })?;
  
@@ -1230,7 +1250,7 @@ index 2a061bfe..9a6855e4 100644
        if queued.is_err() {
           // SAFETY: `info.process` is the suspended child created above.
           unsafe { TerminateProcess(info.process, 1) };
-@@ -982,11 +995,7 @@ mod windows {
+@@ -995,11 +999,7 @@ mod windows {
           CloseHandle(info.process);
        }
        queued?;
@@ -1243,7 +1263,7 @@ index 2a061bfe..9a6855e4 100644
        Ok(())
     }
  
-@@ -1027,7 +1036,7 @@ mod windows {
+@@ -1040,7 +1040,7 @@ mod windows {
        check(unsafe { QueueUserAPC(load, info.thread, remote as usize) } != 0)
     }
  
@@ -1252,7 +1272,7 @@ index 2a061bfe..9a6855e4 100644
        if !launcher.is_file() {
           fs::create_dir_all(home)
              .and_then(|()| fs::copy(env::current_exe()?, launcher))
-@@ -1035,10 +1044,40 @@ mod windows {
+@@ -1048,10 +1048,40 @@ mod windows {
                 format!("Plumecord couldn't install itself into {}.", home.display())
              })?;
        }
@@ -1294,7 +1314,7 @@ index 2a061bfe..9a6855e4 100644
     enum Turn {
        Ours(fs::File),
        Taken,
-@@ -1084,7 +1123,7 @@ mod windows {
+@@ -1097,7 +1127,7 @@ mod windows {
        Ok(())
     }
  
@@ -1303,7 +1323,7 @@ index 2a061bfe..9a6855e4 100644
        use io::Write as _;
  
        const LIMIT: u64 = 256 << 10;
-@@ -1215,11 +1254,15 @@ mod windows {
+@@ -1241,11 +1271,15 @@ mod windows {
        !conf_off(conf, "auto_update")
     }
  
@@ -1321,7 +1341,7 @@ index 2a061bfe..9a6855e4 100644
        })
     }
  
-@@ -1328,98 +1371,38 @@ mod windows {
+@@ -1354,98 +1388,38 @@ mod windows {
           .is_some_and(|(a, b)| a == b)
     }
  

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::XtaskError;
-use crate::dist::{BINARY_ARGS, TARGET, cargo, load_modules, plugin_allowlist, run};
+use crate::dist::{TARGET, cargo_binaries, load_modules, plugin_allowlist, run};
 use crate::module::{harness_env, prepare, require_unix, test_filters};
 use crate::sunbird::{io_err, root, with_patched_at};
 
@@ -63,7 +63,7 @@ pub(crate) fn test_in(root: &Path, tree: &Path, target: &Path) -> Result<(), Xta
         .current_dir(tree)
         .env("CARGO_TARGET_DIR", target)
         .args(CHECK_ARGS))?;
-    cargo(tree, target, &BINARY_ARGS)
+    cargo_binaries(tree, target)
 }
 
 pub(crate) fn deny_in(root: &Path, tree: &Path) -> Result<(), XtaskError> {
@@ -132,6 +132,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+    use crate::dist::BINARY_ARGS;
     use crate::{Cli, Command, SunbirdCmd};
 
     #[test]

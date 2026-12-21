@@ -12,10 +12,18 @@ use crate::module::{crate_names, crates, refuse_sends, refuse_unsafe, verify_rea
 use crate::new_module::sunbird_plugin_grants;
 use crate::reach::implied;
 use crate::release::{build_manifest, key_changes, write_manifest};
-use crate::sunbird::{io_err, root, themes_crate_is_known, with_patched_at};
+use crate::sunbird::{git, io_err, root, themes_crate_is_known, with_patched_at};
 use crate::{DistArgs, XtaskError};
 
 pub(crate) const TARGET: &str = "x86_64-pc-windows-msvc";
+const LICENSES: [(&str, &str); 2] = [
+    ("LICENSE", "LICENSE.txt"),
+    ("vendor/sunbird/LICENSE", "LICENSE-Sunbird.txt"),
+];
+pub const SOURCE: &str = "SOURCE.txt";
+pub const SOURCE_TEXT: &str = "Plumecord and its plugins are licensed under the GPL 3.0 or later (LICENSE.txt). The Sunbird engine and Plumecord's changes to it are licensed under the EUPL 1.2 (LICENSE-Sunbird.txt). Ask the person who gave you Plumecord, or github.com/niccdevs, for the source code and you get it free of charge.\r\n";
+const RELEASE_PATHS: [&str; 3] = ["patches", "crates", "modules"];
+const REFUSED_IMPORTS: [&str; 3] = ["vcruntime", "msvcp", "msvcr"];
 pub(crate) const BINARY_ARGS: [&str; 6] = [
     "--target",
     TARGET,
@@ -161,16 +169,144 @@ fn copy(from: &Path, to: &Path) -> Result<(), XtaskError> {
         .map_err(io_err(format!("{} -> {}", from.display(), to.display())))
 }
 
+pub(crate) fn cargo_binaries(tree: &Path, target: &Path) -> Result<(), XtaskError> {
+    let flags = format!(
+        "target.{TARGET}.rustflags={}",
+        serde_json::to_string(&release_flags(tree)?)?
+    );
+    let mut args = vec!["--config", &flags];
+    args.extend(BINARY_ARGS);
+    cargo(tree, target, &args)
+}
+
+pub fn release_flags(tree: &Path) -> Result<Vec<String>, XtaskError> {
+    let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
+    let home = std::env::home_dir().unwrap_or_default();
+    let cargo_home =
+        std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
+    let mut flags = vec!["-Ctarget-feature=+crt-static".to_owned()];
+    for (from, to) in [
+        (home.as_path(), "home"),
+        (&cargo_home, "cargo"),
+        (&root, "plumecord"),
+        (tree, "sunbird"),
+    ] {
+        flags.push(format!("--remap-path-prefix={}={to}", from.display()));
+    }
+    Ok(flags)
+}
+
+pub fn imports(image: &[u8]) -> Option<Vec<String>> {
+    let word = |at: usize| {
+        let bytes = image.get(at..at.checked_add(4)?)?;
+        usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    };
+    let half = |at: usize| {
+        let bytes = image.get(at..at.checked_add(2)?)?;
+        Some(usize::from(u16::from_le_bytes(bytes.try_into().ok()?)))
+    };
+    let pe = word(0x3c)?;
+    if image.get(..2)? != b"MZ" || image.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let optional = pe + 24;
+    if half(optional)? != 0x20b {
+        return None;
+    }
+    let sections = optional + half(pe + 20)?;
+    let count = half(pe + 6)?;
+    let offset = |rva: usize| {
+        (0..count).find_map(|index| {
+            let section = sections + index * 40;
+            let inside = rva.checked_sub(word(section + 12)?)?;
+            (inside < word(section + 16)?).then_some(word(section + 20)? + inside)
+        })
+    };
+    let mut found = Vec::new();
+    for (directory, size, name) in [(1, 20, 12), (13, 32, 4)] {
+        let table = word(optional + 112 + directory * 8)?;
+        if table == 0 {
+            continue;
+        }
+        let mut entry = offset(table)?;
+        loop {
+            let name = word(entry + name)?;
+            if name == 0 {
+                break;
+            }
+            let text = image
+                .get(offset(name)?..)?
+                .split(|byte| *byte == 0)
+                .next()?;
+            found.push(String::from_utf8_lossy(text).to_ascii_lowercase());
+            entry += size;
+        }
+    }
+    Some(found)
+}
+
+pub fn refuse_runtime_imports(name: &str, image: &[u8]) -> Result<(), XtaskError> {
+    let imports = imports(image)
+        .ok_or_else(|| XtaskError::Build(format!("{name} has no readable import list")))?;
+    println!("{name} imports {}", imports.join(", "));
+    let refused: Vec<&str> = imports
+        .iter()
+        .map(String::as_str)
+        .filter(|import| REFUSED_IMPORTS.iter().any(|dll| import.starts_with(dll)))
+        .collect();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(XtaskError::Build(format!(
+            "{name} imports {}, which a clean Windows does not have. Build it with crt-static",
+            refused.join(", ")
+        )))
+    }
+}
+
+pub fn clean_commit(root: &Path) -> Result<String, XtaskError> {
+    let mut args = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+    args.extend(RELEASE_PATHS);
+    let dirty: Vec<String> = git(root, &args)?
+        .lines()
+        .filter(|line| {
+            Path::new(line.trim_end_matches('"'))
+                .extension()
+                .is_none_or(|ext| ext != "md")
+        })
+        .map(str::to_owned)
+        .collect();
+    if dirty.is_empty() {
+        git(root, &["rev-parse", "HEAD"])
+    } else {
+        Err(XtaskError::Build(format!(
+            "commit or put away these changes first, a release is built from a commit\n{}",
+            dirty.join("\n")
+        )))
+    }
+}
+
+pub fn write_legal(root: &Path, files: &Path) -> Result<(), XtaskError> {
+    for (from, to) in LICENSES {
+        copy(&root.join(from), &files.join(to))?;
+    }
+    let path = files.join(SOURCE);
+    fs::write(&path, SOURCE_TEXT).map_err(io_err(path.display().to_string()))
+}
+
 fn build(
     tree: &Path,
     target: &Path,
     workspaces: &[Vec<PathBuf>],
     files: &Path,
 ) -> Result<(), XtaskError> {
-    cargo(tree, target, &BINARY_ARGS)?;
+    cargo_binaries(tree, target)?;
     let built = target.join(TARGET).join("release");
     for (from, to) in BINARIES {
-        copy(&built.join(from), &files.join(to))?;
+        let from = built.join(from);
+        let image = fs::read(&from).map_err(io_err(from.display().to_string()))?;
+        refuse_runtime_imports(to, &image)?;
+        copy(&from, &files.join(to))?;
     }
     if workspaces.iter().all(Vec::is_empty) {
         return Ok(());
@@ -259,6 +395,8 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     }
     let keys = key_changes(&args.add_key, &args.revoke_key)?;
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
+    let commit = clean_commit(&root)?;
+    println!("Building {} from commit {commit}", args.version);
     let modules = root.join("modules");
     let index = load_modules(&modules)?;
     let module_crates = crates(&modules);
@@ -286,6 +424,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let modules_json = files.join("modules.json");
     fs::write(&modules_json, index.to_json())
         .map_err(io_err(modules_json.display().to_string()))?;
+    write_legal(&root, &files)?;
     let mut checked = installed_and_accepted(&files.join(BINARIES[0].1));
     checked.extend(args.discord_build.iter().cloned());
     let builds = discord_builds(checked);
@@ -308,8 +447,16 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
         )?;
     }
     let path = write_manifest(&release, &manifest)?;
+    if clean_commit(&root)? != commit {
+        return Err(XtaskError::Build(format!(
+            "the repository moved off {commit} while this was building, run dist again"
+        )));
+    }
+    let record = out.join("commit.txt");
+    let line = format!("{} serial {} {commit}\n", args.version, args.serial);
+    fs::write(&record, line).map_err(io_err(record.display().to_string()))?;
     println!(
-        "Wrote {} ({} files). Sign it offline, then upload {}",
+        "Wrote {} ({} files) from commit {commit}. Sign it offline, then upload {}",
         path.display(),
         manifest.files.len(),
         release.display()

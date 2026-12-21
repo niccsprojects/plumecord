@@ -16,6 +16,7 @@ const KEEP: usize = 16;
 pub struct Start<'a> {
     pub by_launcher: bool,
     pub plumecord_running: bool,
+    pub plumecord_starting: bool,
     pub moved_off: bool,
     pub age: Duration,
     pub build: &'a Version,
@@ -26,6 +27,7 @@ pub enum Response {
     Ignore,
     Restart,
     Offer,
+    Yield,
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +55,9 @@ pub fn decide(
     backoff: &mut Backoff,
     now: u64,
 ) -> Response {
+    if start.plumecord_starting && !start.by_launcher && always && start.age <= ACT_WINDOW {
+        return Response::Yield;
+    }
     if start.by_launcher || start.plumecord_running || start.moved_off || backoff.stopped {
         return Response::Ignore;
     }
@@ -124,6 +129,7 @@ mod tests {
         Start {
             by_launcher: false,
             plumecord_running: false,
+            plumecord_starting: false,
             moved_off: false,
             age: Duration::from_secs(age),
             build,
@@ -165,6 +171,36 @@ mod tests {
             );
         }
         assert!(!backoff.stopped());
+    }
+
+    #[test]
+    fn a_vanilla_start_gives_way_to_a_plumecord_start_in_progress() {
+        let build = build();
+        let starting = Start {
+            plumecord_running: true,
+            plumecord_starting: true,
+            ..vanilla(&build, 2)
+        };
+        let answer =
+            |start: &Start<'_>, always| decide(start, always, None, &mut Backoff::default(), NOW);
+        assert_eq!(answer(&starting, true), Response::Yield);
+        assert_eq!(answer(&starting, false), Response::Ignore);
+        for start in [
+            Start {
+                by_launcher: true,
+                ..starting
+            },
+            Start {
+                age: ACT_WINDOW + Duration::from_secs(1),
+                ..starting
+            },
+            Start {
+                plumecord_starting: false,
+                ..starting
+            },
+        ] {
+            assert_eq!(answer(&start, true), Response::Ignore);
+        }
     }
 
     #[test]

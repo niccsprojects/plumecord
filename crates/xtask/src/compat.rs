@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -285,6 +286,60 @@ pub fn compat(
     Ok((next, manifest))
 }
 
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+pub fn exe_version(exe: &Path) -> Result<Version, XtaskError> {
+    let context = || exe.display().to_string();
+    let unreadable = || fail(format!("{} names no version", exe.display()));
+    let mut file = fs::File::open(exe).map_err(io_err(context()))?;
+    let mut head = Vec::new();
+    (&mut file)
+        .take(4096)
+        .read_to_end(&mut head)
+        .map_err(io_err(context()))?;
+    let word = |at: usize| {
+        let bytes = head.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let section = head
+        .windows(8)
+        .position(|name| name == b".rsrc\0\0\0")
+        .and_then(|at| Some((word(at + 16)?, word(at + 20)?)));
+    let (size, start) = section.ok_or_else(unreadable)?;
+    let mut resources = Vec::new();
+    file.seek(SeekFrom::Start(u64::from(start)))
+        .and_then(|_| file.take(u64::from(size)).read_to_end(&mut resources))
+        .map_err(io_err(context()))?;
+    let key = utf16("ProductVersion\0");
+    let at = resources
+        .windows(key.len())
+        .position(|found| found == key)
+        .ok_or_else(unreadable)?;
+    let units: Vec<u16> = resources[at + key.len()..]
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+        .skip_while(|unit| *unit == 0)
+        .take_while(|unit| *unit != 0)
+        .take(64)
+        .collect();
+    Version::parse(String::from_utf16_lossy(&units).trim()).map_err(|_| unreadable())
+}
+
+pub fn check_typed_version(build: &Build) -> Result<(), XtaskError> {
+    let real = exe_version(&build.exe)?;
+    if real == build.version {
+        Ok(())
+    } else {
+        Err(fail(format!(
+            "{} is Discord {real}, not {}",
+            build.exe.display(),
+            build.version
+        )))
+    }
+}
+
 fn installed() -> Vec<Build> {
     let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)) else {
         return Vec::new();
@@ -308,6 +363,7 @@ pub fn compat_command(args: &CompatArgs) -> Result<(), XtaskError> {
     let builds = if args.exes.is_empty() {
         installed()
     } else {
+        args.exes.iter().try_for_each(check_typed_version)?;
         args.exes.clone()
     };
     if builds.is_empty() {

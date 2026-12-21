@@ -9,7 +9,8 @@ use plumecord_update::{
 use semver::Version;
 use xtask::XtaskError;
 use xtask::release::{
-    build_manifest, build_setup, key_changes, keygen, sign_manifest, verify_signed, write_manifest,
+    build_manifest, build_setup, key_changes, keygen, review, sign_manifest, summary,
+    verify_signed, write_manifest,
 };
 
 fn write(root: &Path, rel: &str, bytes: &[u8]) {
@@ -238,4 +239,58 @@ fn the_setup_carries_a_signed_beta_release_an_alpha_install_admits() {
 
     fs::write(release.join("plumecord.dll"), b"MZ other").unwrap();
     assert!(build_setup(&release, &out, &installed.trust).is_err());
+}
+
+#[test]
+fn signing_reviews_every_asset_and_names_key_changes() {
+    let dist = tempfile::tempdir().unwrap();
+    let (files, release) = (dist.path().join("files"), dist.path().join("release"));
+    write(&files, "plumecord.exe", b"MZ launcher");
+    write(&files, "plugins/a.wasm", b"wasm");
+    let added = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+    let revoked = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+    let revoked = KeyId::of(&revoked.pk.to_base64());
+    let mut manifest = build_manifest(
+        &files,
+        Channel::Alpha,
+        "0.1.0-beta.14".parse().unwrap(),
+        66,
+        Vec::new(),
+        KeyChanges::default(),
+    )
+    .unwrap();
+    fs::create_dir_all(&release).unwrap();
+    let path = write_manifest(&release, &manifest).unwrap();
+    assert!(review(&path).is_err(), "assets are missing");
+    write(&release, "plumecord.exe", b"MZ launcher");
+    write(&release, &asset_name(&manifest.files[0].path), b"wasm");
+    let text = summary(&review(&path).unwrap());
+    assert!(
+        text.contains("0.1.0-beta.14") && text.contains("66"),
+        "{text}"
+    );
+    assert!(text.contains("no changes"), "{text}");
+
+    manifest.keys = KeyChanges {
+        add: vec![added.pk.to_base64()],
+        revoke: vec![revoked.clone()],
+    };
+    write_manifest(&release, &manifest).unwrap();
+    let text = summary(&review(&path).unwrap());
+    assert!(
+        text.contains(&format!("ADDS KEY    {}", KeyId::of(&added.pk.to_base64()))),
+        "{text}"
+    );
+    assert!(text.contains(&format!("REVOKES KEY {revoked}")), "{text}");
+
+    write(&release, "stray.dll", b"MZ");
+    assert!(review(&path).unwrap_err().to_string().contains("stray.dll"));
+    fs::remove_file(release.join("stray.dll")).unwrap();
+    write(&release, "plumecord.exe", b"MZ swapped!");
+    assert!(
+        review(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("plumecord.exe")
+    );
 }

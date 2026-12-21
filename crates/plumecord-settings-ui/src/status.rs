@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use plumecord_discovery::compat::{
     LaunchKind, Status, UPDATE_CHECK_FAILED, UPDATE_NOT_INSTALLED, UPDATE_ROLLED_BACK,
-    UpdateOutcome,
+    UPDATES_BY_SETUP, UpdateOutcome,
 };
 use plumecord_discovery::hold::{HoldState, Verdict};
 
@@ -31,6 +31,9 @@ pub fn update_line(status: &Status, installed: &str) -> String {
         UpdateOutcome::Off => format!("Plumecord {installed}, updates are off"),
         UpdateOutcome::Unpinned => {
             format!("Plumecord {installed}, this build does not check for updates")
+        }
+        UpdateOutcome::Unchecked if status.detail == UPDATES_BY_SETUP => {
+            format!("Plumecord {installed}. {UPDATES_BY_SETUP}")
         }
         UpdateOutcome::Unchecked => {
             format!("Plumecord {installed}, updates were not checked on this start")

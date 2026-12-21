@@ -1,5 +1,5 @@
 use plumecord_discovery::compat::{
-    Status, UPDATE_CHECK_FAILED, UPDATE_NOT_INSTALLED, UPDATE_ROLLED_BACK,
+    Status, UPDATE_CHECK_FAILED, UPDATE_NOT_INSTALLED, UPDATE_ROLLED_BACK, UPDATES_BY_SETUP,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -99,6 +99,16 @@ fn update_line_for_each_outcome() {
         let line = build_line(&status("current", launch));
         assert!(line.starts_with("Discord 2.0.101321, "), "{line}");
     }
+}
+
+#[test]
+fn a_missing_update_address_does_not_look_like_a_fault() {
+    let mut unchecked = status("unchecked", "inject");
+    UPDATES_BY_SETUP.clone_into(&mut unchecked.detail);
+    assert_eq!(
+        update_line(&unchecked, "0.2.0"),
+        "Plumecord 0.2.0. New versions come as a setup for now"
+    );
 }
 
 #[test]

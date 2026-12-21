@@ -6,10 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+use crate::boot::{LastStart, Stage};
 use crate::{DiscordChannel, PhoenixInstall};
 
 pub const STRIKES_TO_QUARANTINE: u32 = 2;
 pub const PROBE_UNFINISHED: &str = "probe did not finish";
+pub const UPDATES_BY_SETUP: &str = "New versions come as a setup for now";
 pub const UPDATE_CHECK_FAILED: &str = "The update check did not finish";
 pub const UPDATE_ROLLED_BACK: &str = "The update was rolled back";
 pub const UPDATE_NOT_INSTALLED: &str = "The update could not be installed";
@@ -226,13 +228,48 @@ pub fn take_restart(home: &Path, version: &Version, now: SystemTime) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Boot<'a> {
+    pub attempts: u32,
+    pub intended: bool,
+    pub alive: bool,
+    pub last: Option<&'a LastStart>,
+    pub logon: u64,
+}
+
+struct Judged {
+    failed: bool,
+    healthy: bool,
+    foreign: bool,
+}
+
+fn judge(boot: &Boot<'_>, stamp: &BuildStamp) -> Judged {
+    let last = boot.last.filter(|last| last.stamp == *stamp);
+    let tried = boot.attempts >= 1;
+    let unasked = tried && !boot.intended;
+    let judged = |failed, healthy, foreign| Judged {
+        failed,
+        healthy,
+        foreign,
+    };
+    match last.map(|last| last.stage) {
+        Some(Stage::Failed) => judged(true, false, false),
+        Some(Stage::Quit) => judged(false, true, false),
+        Some(Stage::Steady) => judged(false, true, unasked),
+        Some(Stage::Starting | Stage::EndedEarly) => judged(false, false, unasked),
+        Some(Stage::Dropped) => judged(tried, !tried, false),
+        Some(Stage::Hooked) if last.is_some_and(|last| last.logon != boot.logon) => {
+            judged(false, !tried, false)
+        }
+        Some(Stage::Hooked) | None => judged(unasked, !tried, false),
+    }
+}
+
 pub fn decide(
     channel: DiscordChannel,
     stamp: &BuildStamp,
     cache: &mut CompatCache,
-    attempts: u32,
-    intended: bool,
-    alive: bool,
+    boot: &Boot<'_>,
     probe: impl FnOnce() -> Probe,
 ) -> Launch {
     let slot = cache.slot(channel);
@@ -257,35 +294,36 @@ pub fn decide(
             })
         }
     };
+    let judged = judge(boot, stamp);
     let reason = if entry.unfinished() {
         Reason::Unfinished
     } else if !entry.supported {
         Reason::Unsupported
     } else if entry.quarantined {
         Reason::Quarantined
-    } else if alive {
+    } else if boot.alive {
         return Launch::Inject;
-    } else if attempts >= 1 && !intended {
-        let struck = entry.last_injected;
-        entry.last_injected = false;
-        if struck {
+    } else {
+        let injected = std::mem::replace(&mut entry.last_injected, false);
+        if injected && judged.healthy {
+            entry.strikes = 0;
+        }
+        if injected && judged.failed {
             entry.strikes += 1;
         }
-        if entry.strikes < STRIKES_TO_QUARANTINE {
+        if entry.strikes >= STRIKES_TO_QUARANTINE {
+            entry.quarantined = true;
+            entry.notified = false;
+            Reason::Quarantined
+        } else if judged.failed || judged.foreign {
             return Launch::Clean {
                 reason: Reason::BootGuard,
                 notify: false,
             };
+        } else {
+            entry.last_injected = true;
+            return Launch::Inject;
         }
-        entry.quarantined = true;
-        entry.notified = false;
-        Reason::Quarantined
-    } else {
-        if entry.last_injected && attempts == 0 {
-            entry.strikes = 0;
-        }
-        entry.last_injected = true;
-        return Launch::Inject;
     };
     let notify = !entry.notified;
     entry.notified = true;

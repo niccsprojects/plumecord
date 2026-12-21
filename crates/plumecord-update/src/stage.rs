@@ -62,6 +62,25 @@ impl Staged {
         state_path: &Path,
         new_state: &InstallState,
     ) -> Result<(), StageError> {
+        self.apply(install_dir, state_path, new_state, false)
+    }
+
+    pub fn repair(
+        self,
+        install_dir: &Path,
+        state_path: &Path,
+        new_state: &InstallState,
+    ) -> Result<(), StageError> {
+        self.apply(install_dir, state_path, new_state, true)
+    }
+
+    fn apply(
+        self,
+        install_dir: &Path,
+        state_path: &Path,
+        new_state: &InstallState,
+        same_serial: bool,
+    ) -> Result<(), StageError> {
         journal::recover(install_dir, state_path)?;
         if let Some(dir) = journal::leftover(install_dir) {
             return Err(io::Error::new(
@@ -71,7 +90,7 @@ impl Staged {
             .into());
         }
         if let Some(seen) = journal::persisted_serial(state_path)?
-            && seen >= new_state.serial
+            && (seen > new_state.serial || (seen == new_state.serial && !same_serial))
         {
             return Err(UpdateError::ReplayedSerial {
                 seen,

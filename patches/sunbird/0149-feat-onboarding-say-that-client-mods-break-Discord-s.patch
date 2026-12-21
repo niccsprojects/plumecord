@@ -5,25 +5,191 @@ Subject: [PATCH] feat(onboarding): say that client mods break Discord's terms
 
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
- crates/runtime-desktop/src/onboarding.rs | 8 ++++++++
- 1 file changed, 8 insertions(+)
+ crates/runtime-desktop/src/onboarding.rs | 67 +++++++++++++++++++-----
+ crates/runtime-desktop/src/os.rs         | 26 +++++++++
+ crates/runtime-desktop/src/settings.rs   | 10 ++++
+ 3 files changed, 90 insertions(+), 13 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
-index f4fb055c..2d5ef33d 100644
+index f4fb055c..ebf84e20 100644
 --- a/crates/runtime-desktop/src/onboarding.rs
 +++ b/crates/runtime-desktop/src/onboarding.rs
-@@ -96,6 +96,14 @@ fn spec() -> PageModalSpec {
+@@ -32,12 +32,17 @@ use crate::{
+       ModalSection,
+       PageModalSpec,
+    },
++   os::{
++      DesktopOs as _,
++      Os,
++   },
+ };
+ 
+ /// How long Discord's window may take to draw its first frame after sign-in.
+ const WINDOW_WAIT: Duration = Duration::from_secs(12);
+-/// How long an opened modal may take to reach a frame.
++/// How long an opened modal may take to reach a frame while the window shows.
+ const RENDER_WAIT: Duration = Duration::from_secs(5);
++const RENDER_POLL: Duration = Duration::from_millis(250);
+ 
+ static PAGE: AtomicU64 = AtomicU64::new(0);
+ static ANSWERED: AtomicBool = AtomicBool::new(false);
+@@ -67,7 +72,13 @@ pub fn wait_for_window() {
+ fn run() {
+    wait_for_window();
+    open();
+-   thread::sleep(RENDER_WAIT);
++   let mut left = RENDER_WAIT;
++   while !left.is_zero() && !modal::rendered() && !ANSWERED.load(Ordering::Acquire) {
++      thread::sleep(RENDER_POLL);
++      if Os::window_shown() {
++         left = left.saturating_sub(RENDER_POLL);
++      }
++   }
+    if modal::rendered() || ANSWERED.load(Ordering::Acquire) {
+       return;
+    }
+@@ -96,10 +107,19 @@ fn spec() -> PageModalSpec {
     PageModalSpec {
        title:    "Welcome to Plumecord".to_owned(),
        sections: vec![
 +         ModalSection::Notice {
 +            title:  String::new(),
 +            text:   "Client mods like Plumecord are against Discord's Terms of Service. Discord \
-+                     can see that your client is modified, and that can put your account at risk. \
-+                     Every feature starts off until you turn it on."
++                     can see that your client is modified, and that can put your account at risk."
 +               .to_owned(),
 +            danger: true,
 +         },
           ModalSection::Text {
              title: None,
-             text:  "Plumecord is running inside Discord. Choose how it starts; you can change \
+-            text:  "Plumecord is running inside Discord. Choose how it starts; you can change \
+-                    this any time in User Settings -> Plumecord Settings -> General."
++            text:  "Plumecord is running inside Discord, and almost every feature starts off. \
++                    Only Open account badge is on. It makes the taskbar badge count the open \
++                    account alone. You can change everything in User Settings under Plumecord \
++                    Settings."
+                .to_owned(),
+          },
+          switch(
+@@ -118,20 +138,41 @@ fn spec() -> PageModalSpec {
+          ),
+          ModalSection::Buttons {
+             title:   None,
+-            buttons: vec![ModalButton {
+-               label:    "Save & Continue".to_owned(),
+-               danger:   false,
+-               primary:  true,
+-               on_press: Arc::new(|| {
+-                  modal::close_page(PAGE.load(Ordering::Acquire));
+-                  finish();
+-               }),
+-            }],
++            buttons: buttons(),
+          },
+       ],
+    }
+ }
+ 
++fn buttons() -> Vec<ModalButton> {
++   let done = || {
++      modal::close_page(PAGE.load(Ordering::Acquire));
++      finish();
++   };
++   #[cfg_attr(not(any(x86_desktop, target_os = "macos")), expect(unused_mut))]
++   let mut buttons = vec![ModalButton {
++      label:    "Save & Continue".to_owned(),
++      danger:   false,
++      primary:  true,
++      on_press: Arc::new(done),
++   }];
++   #[cfg(any(x86_desktop, target_os = "macos"))]
++   if crate::gpui_shortcuts::ready() {
++      buttons.push(ModalButton {
++         label:    "Open Plumecord Settings".to_owned(),
++         danger:   false,
++         primary:  false,
++         on_press: Arc::new(move || {
++            done();
++            if !crate::settings::open_from_outside() {
++               phoenix_ui_desktop::toast("Open User Settings, then Plumecord Settings");
++            }
++         }),
++      });
++   }
++   buttons
++}
++
+ fn toggle(change: impl FnOnce(&mut LauncherConfig)) {
+    config::update(change);
+    if !modal::replace_page(PAGE.load(Ordering::Acquire), spec()) {
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index 69a8b23c..bbc69c9b 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -73,6 +73,10 @@ pub trait DesktopOs {
+    fn hung() -> bool {
+       false
+    }
++
++   fn window_shown() -> bool {
++      true
++   }
+ }
+ 
+ #[cfg(target_os = "linux")] pub use linux::Linux as Os;
+@@ -109,6 +113,7 @@ mod windows {
+       fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
+       fn IsHungAppWindow(hwnd: isize) -> i32;
++      fn IsIconic(hwnd: isize) -> i32;
+    }
+ 
+    #[repr(C)]
+@@ -250,6 +255,27 @@ mod windows {
+          unsafe { EnumWindows(hung_window, (&raw mut found).addr().cast_signed()) };
+          found.1
+       }
++
++      fn window_shown() -> bool {
++         let mut found = (std::process::id(), false);
++         // SAFETY: `shown_window` reads and writes `found` only during this
++         // call.
++         unsafe { EnumWindows(shown_window, (&raw mut found).addr().cast_signed()) };
++         found.1
++      }
++   }
++
++   unsafe extern "system" fn shown_window(hwnd: isize, lparam: isize) -> i32 {
++      // SAFETY: `lparam` is the `(pid, shown)` `window_shown` passed.
++      let found = unsafe { &mut *(lparam as *mut (u32, bool)) };
++      let mut pid = 0u32;
++      // SAFETY: Win32 queries on a window handle EnumWindows passed.
++      let shown = unsafe {
++         GetWindowThreadProcessId(hwnd, &raw mut pid);
++         pid == found.0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0
++      };
++      found.1 |= shown;
++      i32::from(!shown)
+    }
+ 
+    /// Sets the flag in `lparam`'s `(pid, hung)` when `hwnd` is one of that
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index 7fdb1008..573dde14 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -1077,6 +1077,16 @@ unsafe extern "C" fn entry_clicked(
+    open();
+ }
+ 
++#[cfg(any(x86_desktop, target_os = "macos"))]
++pub fn open_from_outside() -> bool {
++   if !crate::gpui_shortcuts::ready() || !hooked() {
++      return false;
++   }
++   open();
++   crate::gpui_shortcuts::press_after_input(&[b","]);
++   true
++}
++
+ /// Shows Sunbird and has the sidebar's redraw select the Privacy page under it.
+ fn open() {
+    crate::modal::set_peek(false);

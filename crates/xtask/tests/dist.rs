@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use plumecord_manifest::{Backend, Index, Status, build_index, parse};
 use plumecord_update::{Channel, TrustStore};
 use semver::Version;
-use xtask::dist::{cross_check, discord_builds, dist, load_modules, plugin_allowlist};
+use xtask::dist::{
+    SOURCE, SOURCE_TEXT, clean_commit, cross_check, discord_builds, dist, imports, load_modules,
+    plugin_allowlist, refuse_runtime_imports, release_flags, write_legal,
+};
 use xtask::module::{refuse_sends, sends};
 use xtask::sunbird::with_patched;
 use xtask::{DistArgs, XtaskError};
@@ -291,4 +294,110 @@ fn lists_checked_discord_builds_per_channel() {
         ])
         .is_err()
     );
+}
+
+#[test]
+fn the_welcome_names_every_toggle_that_starts_on() {
+    let on: Vec<String> = repo_index()
+        .modules
+        .iter()
+        .flat_map(|module| &module.toggles)
+        .filter(|toggle| toggle.status == Status::Shipped && toggle.default)
+        .map(|toggle| toggle.title.clone())
+        .collect();
+    assert_eq!(on, ["Open account badge"]);
+}
+
+fn image(delayed: bool, dll: &str) -> Vec<u8> {
+    let mut image = vec![0u8; 0x400];
+    let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
+    let word = |value: u32| value.to_le_bytes();
+    put(0, b"MZ");
+    put(0x3c, &word(0x40));
+    put(0x40, b"PE\0\0");
+    put(0x46, &1u16.to_le_bytes());
+    put(0x54, &0xf0u16.to_le_bytes());
+    put(0x58, &0x20bu16.to_le_bytes());
+    let (directory, name) = if delayed { (13, 4) } else { (1, 12) };
+    put(0x58 + 112 + directory * 8, &word(0x1000));
+    put(0x148 + 12, &word(0x1000));
+    put(0x148 + 16, &word(0x200));
+    put(0x148 + 20, &word(0x200));
+    put(0x200 + name, &word(0x1100));
+    put(0x300, dll.as_bytes());
+    image
+}
+
+#[test]
+fn a_binary_that_needs_the_visual_c_runtime_is_refused() {
+    for delayed in [false, true] {
+        assert_eq!(
+            imports(&image(delayed, "KERNEL32.dll")).unwrap(),
+            ["kernel32.dll"]
+        );
+        refuse_runtime_imports("plumecord.exe", &image(delayed, "KERNEL32.dll")).unwrap();
+        let err = refuse_runtime_imports("plumecord.exe", &image(delayed, "VCRUNTIME140.dll"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("plumecord.exe imports vcruntime140.dll"),
+            "{err}"
+        );
+    }
+    assert!(refuse_runtime_imports("plumecord.dll", b"MZ").is_err());
+}
+
+#[test]
+fn release_binaries_carry_their_runtime_and_no_user_paths() {
+    let flags = release_flags(Path::new("tree")).unwrap();
+    assert_eq!(flags[0], "-Ctarget-feature=+crt-static");
+    let home = std::env::home_dir().unwrap();
+    assert!(flags.contains(&format!("--remap-path-prefix={}=home", home.display())));
+    assert_eq!(flags.last().unwrap(), "--remap-path-prefix=tree=sunbird");
+}
+
+#[test]
+fn a_release_needs_committed_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Plumecord",
+                "-c",
+                "user.email=plumecord@users.noreply.github.com",
+            ])
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            done.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    };
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    git(&["init", "--quiet"]);
+    write("crates/a/src/lib.rs", "");
+    write("docs/a.toml", "");
+    git(&["add", "crates/a/src/lib.rs"]);
+    git(&["commit", "--quiet", "-m", "feat: a"]);
+    write("crates/a/README.md", "notes");
+    assert_eq!(
+        clean_commit(dir.path()).unwrap(),
+        git(&["rev-parse", "HEAD"])
+    );
+    write("patches/sunbird/0001-a.patch", "new");
+    let err = clean_commit(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("patches/sunbird/0001-a.patch"), "{err}");
+    std::fs::remove_file(dir.path().join("patches/sunbird/0001-a.patch")).unwrap();
+    write("crates/a/src/lib.rs", "changed");
+    assert!(clean_commit(dir.path()).is_err());
 }

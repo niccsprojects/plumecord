@@ -11,6 +11,7 @@ use crate::stage::StageError;
 pub const RESERVED_PREFIX: &str = ".plumecord-";
 pub const OLD_DIR: &str = ".plumecord-old";
 const DISCARD_DIR: &str = ".plumecord-discard";
+const TRASH_DIR: &str = ".plumecord-trash";
 const JOURNAL: &str = ".plumecord-pending";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,8 +153,30 @@ fn displace(target: &Path, aside: &Path) -> io::Result<()> {
 }
 
 fn clear(install_dir: &Path) {
-    let _ = fs::remove_dir_all(install_dir.join(OLD_DIR));
-    let _ = fs::remove_dir_all(install_dir.join(DISCARD_DIR));
+    let trash = install_dir.join(TRASH_DIR);
+    let _ = fs::remove_dir_all(&trash);
+    for dir in [OLD_DIR, DISCARD_DIR].map(|name| install_dir.join(name)) {
+        if fs::remove_dir_all(&dir).is_err() && present(&dir) {
+            set_aside(&dir, &trash);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+fn set_aside(dir: &Path, trash: &Path) {
+    for item in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = item.path();
+        if item.file_type().is_ok_and(|kind| kind.is_dir()) {
+            set_aside(&path, trash);
+        } else if fs::remove_file(&path).is_err() {
+            let free = (0u32..)
+                .map(|n| trash.join(n.to_string()))
+                .find(|target| !present(target));
+            if let Some(target) = free {
+                let _ = move_into(&path, &target);
+            }
+        }
+    }
 }
 
 fn remove_journal(install_dir: &Path) -> io::Result<()> {

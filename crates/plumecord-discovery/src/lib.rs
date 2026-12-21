@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod boot;
 pub mod compat;
 pub mod helper;
 pub mod hold;
@@ -51,6 +52,20 @@ pub fn data_dir(channel_root: &Path) -> PathBuf {
     } else {
         channel_root.join("phoenix")
     }
+}
+
+#[must_use]
+pub fn data_dirs(local_app_data: &Path) -> Vec<PathBuf> {
+    CHANNELS
+        .iter()
+        .flat_map(|&(_, root, _)| {
+            [
+                local_app_data.join(format!("{root}-PhoenixData")),
+                local_app_data.join(root).join("phoenix"),
+            ]
+        })
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 #[must_use]

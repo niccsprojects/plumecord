@@ -7,11 +7,11 @@ Subject: [PATCH] feat(launcher): install from a setup and undo every change on
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  crates/inject/src/hkcu.rs         |  10 +-
- crates/inject/src/main.rs         | 218 +++++++++++++++++++++++++-----
- crates/inject/src/update.rs       |  61 +++++++++
+ crates/inject/src/main.rs         | 347 +++++++++++++++++++++++++++---
+ crates/inject/src/update.rs       | 158 ++++++++++++--
  crates/runtime-desktop/src/lib.rs |   2 +-
  crates/ui-desktop/src/windows.rs  |   4 +-
- 5 files changed, 260 insertions(+), 35 deletions(-)
+ 5 files changed, 466 insertions(+), 55 deletions(-)
 
 diff --git a/crates/inject/src/hkcu.rs b/crates/inject/src/hkcu.rs
 index 2d0f1868..23feeab7 100644
@@ -58,7 +58,7 @@ index 2d0f1868..23feeab7 100644
        let len = u32::try_from(data.len()).map_err(io::Error::other)?;
        done(unsafe {
 diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
-index 4c88f2f4..b9cfc192 100644
+index 545fc608..a1f809a7 100644
 --- a/crates/inject/src/main.rs
 +++ b/crates/inject/src/main.rs
 @@ -107,6 +107,7 @@ mod windows {
@@ -69,7 +69,7 @@ index 4c88f2f4..b9cfc192 100644
        },
     };
     use plumecord_update::{
-@@ -744,9 +745,8 @@ mod windows {
+@@ -737,9 +738,8 @@ mod windows {
        let check = args.next_if(|arg| arg == hold::SUPPORT_CHECK_ARG).is_some();
        let asked_app = discord_arg(&mut args)?;
        let asked = no_inject(&mut args);
@@ -81,66 +81,137 @@ index 4c88f2f4..b9cfc192 100644
        }
        let args: Vec<OsString> = args.collect();
        let installed = home.join(LAUNCHER);
-@@ -1077,22 +1077,65 @@ mod windows {
+@@ -747,8 +747,8 @@ mod windows {
+       let mut args = args.into_iter().peekable();
+       let mut phoenix = discord_install(&local, &home, asked_app.as_deref(), installing, login)?;
+       if installing {
+-         install(&home, &installed)?;
+-         return relaunch(&installed, None);
++         let mark = install(&home, &installed)?;
++         return relaunch(&installed, mark);
+       }
+       let conf = fs::read_to_string(conf_path(&local, &phoenix.dir)).unwrap_or_default();
+       if login && conf_off(&conf, "auto_start") {
+@@ -1098,16 +1098,110 @@ mod windows {
+       check(unsafe { QueueUserAPC(load, info.thread, remote as usize) } != 0)
     }
  
-    fn install(home: &Path, launcher: &Path) -> misstep::Result<()> {
+-   fn install(home: &Path, launcher: &Path) -> misstep::Result<()> {
 -      if !launcher.is_file() {
 -         fs::create_dir_all(home)
 -            .and_then(|()| fs::copy(env::current_exe()?, launcher))
 -            .with_context(|| {
 -               format!("Plumecord couldn't install itself into {}.", home.display())
 -            })?;
++   fn install(home: &Path, launcher: &Path) -> misstep::Result<Option<&'static str>> {
 +      let exe = env::current_exe()?;
 +      let failed = || format!("Plumecord couldn't install itself into {}.", home.display());
 +      fs::create_dir_all(home).with_context(failed)?;
 +      let bundled = fs::read(&exe)
 +         .ok()
 +         .and_then(|bytes| plumecord_update::setup::unpack(&bytes));
++      let mut mark = None;
 +      if let Some(assets) = bundled {
-+         install_bundled(home, &assets).with_context(failed)?;
++         crate::helper::stop();
++         match install_bundled(home, &assets, SETUP_WAIT).with_context(failed)? {
++            Setup::Installed => mark = Some(UPDATED),
++            Setup::Current => {},
++            Setup::Newer(text) => message(&text, NOTICE),
++            Setup::Kept(text) => alert(&text),
++         }
 +      } else if !launcher.is_file() {
 +         fs::copy(&exe, launcher).with_context(failed)?;
        }
        let _ = crate::shortcuts::sync(launcher, home, true);
-       Ok(())
-    }
- 
-+   fn install_bundled(
-+      home: &Path,
-+      assets: &std::collections::BTreeMap<String, Vec<u8>>,
-+   ) -> misstep::Result<()> {
-+      let Turn::Ours(_turn) = take_turn(home)? else {
-+         return Ok(());
-+      };
-+      let state = home.join(STATE);
-+      recover(home, &state).map_err(|err| repair(home, &err))?;
-+      let failure = match crate::update::install_bundled(home, assets) {
-+         Ok(outcome) => {
-+            log(
-+               home,
-+               &format!("installed the release in the setup: {outcome:?}"),
-+            );
-+            return Ok(());
-+         },
-+         Err(Failure::Check(err)) => describe(&err),
-+         Err(Failure::Commit(err)) => {
+-      Ok(())
++      Ok(mark)
++   }
++
++   const SETUP_WAIT: Duration = Duration::from_secs(20);
++
++   #[derive(Debug, PartialEq, Eq)]
++   enum Setup {
++      Installed,
++      Current,
++      Newer(String),
++      Kept(String),
++   }
++
++   type Assets = std::collections::BTreeMap<String, Vec<u8>>;
++
++   fn setup_release(assets: &Assets) -> Option<(u64, String)> {
++      let manifest = assets.get(crate::update::MANIFEST)?;
++      let manifest: serde_json::Value = serde_json::from_slice(manifest).ok()?;
++      Some((
++         manifest.get("serial")?.as_u64()?,
++         manifest.get("version")?.as_str()?.to_owned(),
++      ))
++   }
++
++   fn wait_for_turn(home: &Path, limit: Duration) -> misstep::Result<Turn> {
++      let began = std::time::Instant::now();
++      loop {
++         let turn = take_turn(home)?;
++         if matches!(turn, Turn::Ours(_)) || began.elapsed() >= limit {
++            return Ok(turn);
++         }
++         std::thread::sleep(Duration::from_millis(200));
++      }
++   }
++
++   fn install_bundled(home: &Path, assets: &Assets, wait: Duration) -> misstep::Result<Setup> {
++      let failure = match wait_for_turn(home, wait)? {
++         Turn::Taken => "another Plumecord is still updating or starting Discord".to_owned(),
++         Turn::Ours(_turn) => {
++            let state = home.join(STATE);
 +            recover(home, &state).map_err(|err| repair(home, &err))?;
-+            err.to_string()
++            match crate::update::install_bundled(home, assets) {
++               Ok(outcome) => {
++                  log(
++                     home,
++                     &format!("installed the release in the setup: {outcome:?}"),
++                  );
++                  return Ok(match outcome {
++                     Outcome::Updated { .. } => Setup::Installed,
++                     Outcome::Current | Outcome::Unpinned | Outcome::NoChannel => Setup::Current,
++                  });
++               },
++               Err(Failure::Check(err)) => describe(&err),
++               Err(Failure::Commit(err)) => {
++                  recover(home, &state).map_err(|err| repair(home, &err))?;
++                  err.to_string()
++               },
++            }
 +         },
 +      };
 +      log(
 +         home,
 +         &format!("the release in the setup was not installed: {failure}"),
 +      );
-+      if home.join(LAUNCHER).is_file() && home.join(LOADER).is_file() {
-+         return Ok(());
++      if !home.join(LAUNCHER).is_file() || !home.join(LOADER).is_file() {
++         return Err(misstep::Report::msg(failure));
 +      }
-+      Err(misstep::Report::msg(failure))
-+   }
-+
++      let installed = crate::update::load_state(&home.join(STATE)).ok();
++      let release = setup_release(assets);
++      Ok(match (installed, release) {
++         (Some(installed), Some((serial, version))) if installed.serial > serial => {
++            Setup::Newer(format!(
++               "Plumecord {} is installed and newer than this setup ({version}), so nothing was \
++                changed.",
++               installed.version
++            ))
++         },
++         _ => {
++            Setup::Kept(format!(
++               "This setup could not install its Plumecord, so the one you had stays.\n\nClose \
++                Discord and run the setup again.\n\nDetails: {failure}"
++            ))
++         },
++      })
+    }
+ 
     fn entry_points(home: &Path, launcher: &Path, updated: bool) {
-       crate::helper::ensure(home, updated);
+@@ -1115,6 +1209,12 @@ mod windows {
        if let Err(err) = startup::sync_run_entry(&Hkcu, launcher) {
           log(home, &format!("could not write the login entry: {err}"));
        }
@@ -153,7 +224,7 @@ index 4c88f2f4..b9cfc192 100644
        if let Err(err) = crate::shortcuts::sync(launcher, home, false) {
           log(
              home,
-@@ -1417,39 +1460,87 @@ mod windows {
+@@ -1452,39 +1552,88 @@ mod windows {
           .is_some_and(|(a, b)| a == b)
     }
  
@@ -201,9 +272,9 @@ index 4c88f2f4..b9cfc192 100644
 +         }
 +         close(open, quit);
 +      }
-+      let mut data: Vec<PathBuf> = plumecord_discovery::find_installs(local)
++      let mut data: Vec<PathBuf> = plumecord_discovery::data_dirs(local)
 +         .iter()
-+         .map(|install| crate::discord::data_dir(local, &install.dir).join(DATA))
++         .map(|dir| dir.join(DATA))
 +         .filter(|dir| dir.is_dir() && !dir.starts_with(home))
 +         .collect();
 +      data.sort();
@@ -249,9 +320,10 @@ index 4c88f2f4..b9cfc192 100644
 -            ));
 -         },
 +      if left.is_empty() {
-+         alert(&format!(
-+            "Plumecord is uninstalled. Discord itself was not changed.{unpin}"
-+         ));
++         message(
++            &format!("Plumecord is uninstalled. Discord itself was not changed.{unpin}"),
++            NOTICE,
++         );
 +      } else {
 +         alert(&format!(
 +            "Plumecord is uninstalled, but some of its files are still in use. Quit Discord and \
@@ -263,7 +335,71 @@ index 4c88f2f4..b9cfc192 100644
     }
  
     #[cfg(test)]
-@@ -1857,5 +1948,70 @@ mod windows {
+@@ -1745,6 +1894,63 @@ mod windows {
+          std::fs::remove_dir_all(local).unwrap();
+       }
+ 
++      fn setup_assets(serial: u64, version: &str) -> super::Assets {
++         let manifest = serde_json::json!({
++            "schema": 1,
++            "channel": "alpha",
++            "serial": serial,
++            "version": version,
++            "files": [],
++         });
++         super::Assets::from([
++            ("manifest.json".to_owned(), serde_json::to_vec(&manifest).unwrap()),
++            ("manifest.json.minisig".to_owned(), b"not a signature".to_vec()),
++         ])
++      }
++
++      #[test]
++      fn a_setup_that_installs_nothing_says_so() {
++         use std::time::Duration;
++
++         use super::Setup;
++
++         let home = std::env::temp_dir().join(format!("plumecord-kept-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&home);
++         std::fs::create_dir_all(&home).unwrap();
++         let setup = |serial, version: &str| {
++            super::install_bundled(&home, &setup_assets(serial, version), Duration::ZERO)
++         };
++         assert!(setup(9, "0.1.0-beta.14").is_err());
++         std::fs::write(home.join(super::LAUNCHER), "MZ").unwrap();
++         std::fs::write(home.join(super::LOADER), "MZ").unwrap();
++         let mut state = crate::update::load_state(&home.join(super::STATE)).unwrap();
++         state.serial = 8;
++         state.version = "0.1.0-beta.13".parse().unwrap();
++         std::fs::write(home.join(super::STATE), serde_json::to_vec(&state).unwrap()).unwrap();
++
++         let Ok(Setup::Kept(text)) = setup(9, "0.1.0-beta.14") else {
++            panic!("an unsigned setup said nothing");
++         };
++         assert!(text.starts_with("This setup could not install its Plumecord"), "{text}");
++         let turn = super::take_turn(&home).unwrap();
++         let Ok(Setup::Kept(text)) = setup(9, "0.1.0-beta.14") else {
++            panic!("a setup that never got its turn said nothing");
++         };
++         assert!(text.contains("another Plumecord is still updating"), "{text}");
++         drop(turn);
++         state.serial = 10;
++         std::fs::write(home.join(super::STATE), serde_json::to_vec(&state).unwrap()).unwrap();
++         assert_eq!(
++            setup(9, "0.1.0-beta.12").unwrap(),
++            Setup::Newer(
++               "Plumecord 0.1.0-beta.13 is installed and newer than this setup (0.1.0-beta.12), \
++                so nothing was changed."
++                  .to_owned()
++            )
++         );
++         std::fs::remove_dir_all(home).unwrap();
++      }
++
+       #[test]
+       fn an_expired_build_asks_only_when_a_newer_one_is_out() {
+          use plumecord_discovery::hold::{
+@@ -1961,5 +2167,76 @@ mod windows {
           assert_eq!(super::running_step(false, false), super::Running::AskInject);
           assert_eq!(super::running_step(false, true), super::Running::AskInject);
        }
@@ -277,6 +413,7 @@ index 4c88f2f4..b9cfc192 100644
 +
 +         use plumecord_discovery::compat::{
 +            UPDATE_CHECK_FAILED,
++            UPDATES_BY_SETUP,
 +            UpdateOutcome,
 +         };
 +
@@ -303,13 +440,22 @@ index 4c88f2f4..b9cfc192 100644
 +            .local_addr()
 +            .unwrap()
 +            .port();
-+         for (port, why) in [(served, "HTTP 404"), (offline, "")] {
++         let failed = "update check failed, keeping the current install";
++         for (port, outcome, detail, why) in [
++            (
++               served,
++               UpdateOutcome::Unchecked,
++               UPDATES_BY_SETUP,
++               "no release is published at the update address",
++            ),
++            (offline, UpdateOutcome::Failed, UPDATE_CHECK_FAILED, failed),
++         ] {
 +            let _ = std::fs::remove_file(home.join(super::LOG));
 +            unsafe { std::env::set_var(super::URL_VAR, format!("http://127.0.0.1:{port}")) };
 +            let started = super::prepare(&local, &home, &local.join("app"), None).unwrap();
 +            assert_eq!(
 +               started,
-+               Some((UpdateOutcome::Failed, UPDATE_CHECK_FAILED.to_owned()))
++               Some((outcome, detail.to_owned()))
 +            );
 +            let log = std::fs::read_to_string(home.join(super::LOG)).unwrap();
 +            let entries = log.lines().filter(|line| {
@@ -318,10 +464,6 @@ index 4c88f2f4..b9cfc192 100644
 +                  .is_some_and(|(at, _)| at.parse::<u64>().is_ok())
 +            });
 +            assert_eq!(entries.count(), 1, "{log}");
-+            assert!(
-+               log.contains("update check failed, keeping the current install"),
-+               "{log}"
-+            );
 +            assert!(log.contains(why), "{log}");
 +         }
 +         unsafe { std::env::remove_var(super::URL_VAR) };
@@ -335,10 +477,141 @@ index 4c88f2f4..b9cfc192 100644
     }
  }
 diff --git a/crates/inject/src/update.rs b/crates/inject/src/update.rs
-index 9b532241..21630640 100644
+index 43afb1d3..883a97f4 100644
 --- a/crates/inject/src/update.rs
 +++ b/crates/inject/src/update.rs
-@@ -208,6 +208,20 @@ pub fn update(home: &Path, state: &InstallState, fetch: Fetch<'_>) -> Result<Out
+@@ -26,6 +26,7 @@ use plumecord_update::{
+    asset_name,
+    decide,
+    stage,
++   verify_file,
+    verify_manifest,
+ };
+ 
+@@ -117,29 +118,37 @@ fn installed_at(home: &Path, path: &SafePath) -> PathBuf {
+       .fold(home.to_path_buf(), |full, segment| full.join(segment))
+ }
+ 
++fn first_state() -> InstallState {
++   InstallState {
++      serial:  0,
++      version: semver::Version::new(0, 0, 0),
++      channel: CHANNEL,
++      trust:   TrustStore::pinned(),
++      files:   BTreeMap::new(),
++   }
++}
++
+ pub fn load_state(path: &Path) -> misstep::Result<InstallState> {
+    match fs::read(path) {
+       Ok(bytes) => {
+          Ok(serde_json::from_slice(&bytes)
+             .with_context(|| format!("{} is damaged", path.display()))?)
+       },
+-      Err(err) if err.kind() == io::ErrorKind::NotFound => {
+-         Ok(InstallState {
+-            serial:  0,
+-            version: semver::Version::new(0, 0, 0),
+-            channel: CHANNEL,
+-            trust:   TrustStore::pinned(),
+-            files:   BTreeMap::new(),
+-         })
+-      },
++      Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(first_state()),
+       Err(err) => Err(err).with_context(|| format!("reading {}", path.display()))?,
+    }
+ }
+ 
+ type Fetch<'a> = &'a mut dyn FnMut(&str, usize, Duration) -> io::Result<Vec<u8>>;
+ 
++fn intact(home: &Path, entry: &FileEntry) -> bool {
++   fs::read(installed_at(home, &entry.path)).is_ok_and(|bytes| verify_file(entry, &bytes).is_ok())
++}
++
+ fn admitted(
++   home: &Path,
+    state: &InstallState,
++   repair: bool,
+    fetch: Fetch<'_>,
+ ) -> misstep::Result<Option<(Vec<FileEntry>, InstallState)>> {
+    let manifest = fetch(MANIFEST, MANIFEST_CAP, CHECK_TIMEOUT).context("fetching the manifest")?;
+@@ -147,17 +156,31 @@ fn admitted(
+       .context("fetching the manifest signature")?;
+    let minisig = String::from_utf8(minisig).context("the manifest signature is not text")?;
+    let verified = verify_manifest(&manifest, &minisig, &state.trust)?;
+-   let changed = match decide(&verified, state) {
+-      Ok(Decision::UpToDate) => Vec::new(),
+-      Ok(Decision::Update { changed, .. }) => changed,
+-      Err(UpdateError::ReplayedSerial { seen, got }) if seen == got => return Ok(None),
++   let (mut changed, same) = match decide(&verified, state) {
++      Ok(Decision::UpToDate) => (Vec::new(), false),
++      Ok(Decision::Update { changed, .. }) => (changed, false),
++      Err(UpdateError::ReplayedSerial { seen, got }) if seen == got => (Vec::new(), true),
+       Err(err) => return Err(err.into()),
+    };
++   if repair {
++      changed = verified
++         .manifest()
++         .files
++         .iter()
++         .filter(|entry| !intact(home, entry))
++         .cloned()
++         .collect();
++   }
++   if same && changed.is_empty() {
++      return Ok(None);
++   }
+    if let Some(entry) = changed.iter().find(|entry| launcher_owned(&entry.path)) {
+       misstep::bail!("the manifest lists {}, which belongs to the launcher", entry.path);
+    }
+    let mut next = state.clone();
+-   apply_key_changes(&verified, &mut next)?;
++   if !same {
++      apply_key_changes(&verified, &mut next)?;
++   }
+    let manifest = verified.manifest();
+    next.serial = manifest.serial;
+    next.version = manifest.version.clone();
+@@ -170,10 +193,20 @@ fn admitted(
+ }
+ 
+ pub fn update(home: &Path, state: &InstallState, fetch: Fetch<'_>) -> Result<Outcome, Failure> {
++   apply(home, state, false, fetch)
++}
++
++fn apply(
++   home: &Path,
++   state: &InstallState,
++   repair: bool,
++   fetch: Fetch<'_>,
++) -> Result<Outcome, Failure> {
+    if state.trust.keys().is_empty() {
+       return Ok(Outcome::Unpinned);
+    }
+-   let Some((changed, next)) = admitted(state, &mut *fetch).map_err(Failure::Check)? else {
++   let Some((changed, next)) = admitted(home, state, repair, &mut *fetch).map_err(Failure::Check)?
++   else {
+       return Ok(Outcome::Current);
+    };
+    let staging = home.join(STAGING);
+@@ -187,7 +220,15 @@ pub fn update(home: &Path, state: &InstallState, fetch: Fetch<'_>) -> Result<Out
+       &staging,
+    );
+    let committed = match staged {
+-      Ok(staged) => staged.commit(home, &home.join(STATE), &next).map_err(Failure::Commit),
++      Ok(staged) => {
++         let state = home.join(STATE);
++         if repair {
++            staged.repair(home, &state, &next)
++         } else {
++            staged.commit(home, &state, &next)
++         }
++         .map_err(Failure::Commit)
++      },
+       Err(err) => Err(Failure::Check(err.into())),
+    };
+    let _ = fs::remove_dir_all(&staging);
+@@ -209,6 +250,20 @@ pub fn update(home: &Path, state: &InstallState, fetch: Fetch<'_>) -> Result<Out
     })
  }
  
@@ -346,8 +619,8 @@ index 9b532241..21630640 100644
 +   home: &Path,
 +   assets: &BTreeMap<String, Vec<u8>>,
 +) -> Result<Outcome, Failure> {
-+   let state = load_state(&home.join(STATE)).map_err(Failure::Check)?;
-+   update(home, &state, &mut |name, cap, _| {
++   let state = load_state(&home.join(STATE)).unwrap_or_else(|_| first_state());
++   apply(home, &state, true, &mut |name, cap, _| {
 +      assets
 +         .get(name)
 +         .filter(|bytes| bytes.len() <= cap)
@@ -359,7 +632,7 @@ index 9b532241..21630640 100644
  #[cfg(test)]
  mod tests {
     use std::collections::BTreeMap;
-@@ -426,4 +440,51 @@ mod tests {
+@@ -427,4 +482,75 @@ mod tests {
        assert!(!launcher_owned(&path("plugins/state.json")));
        assert!(!launcher_owned(&path("plumecord.dll")));
     }
@@ -408,6 +681,30 @@ index 9b532241..21630640 100644
 +         install_bundled(&home, &assets),
 +         Ok(Outcome::Current)
 +      ));
++      let before = snapshot(&home);
++      let plugin = home.join("plugins").join("hello.js");
++      let breaks: [&dyn Fn(); 3] = [
++         &|| fs::remove_file(home.join("plumecord.dll")).unwrap(),
++         &|| fs::write(home.join("plumecord.dll"), b"MZ cut").unwrap(),
++         &|| {
++            fs::remove_file(home.join("plumecord.dll")).unwrap();
++            fs::write(&plugin, b"other").unwrap();
++         },
++      ];
++      for broken in breaks {
++         broken();
++         let mut wrong = assets.clone();
++         wrong.insert("plumecord.dll".to_owned(), b"MZ forged".to_vec());
++         assert!(matches!(
++            install_bundled(&home, &wrong),
++            Err(Failure::Check(_))
++         ));
++         assert!(matches!(
++            install_bundled(&home, &assets),
++            Ok(Outcome::Updated { launcher: false })
++         ));
++         assert_eq!(snapshot(&home), before);
++      }
 +      fs::remove_dir_all(home).unwrap();
 +   }
  }
