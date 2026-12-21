@@ -13,27 +13,43 @@ use crate::theme::{
 };
 use crate::tokens::TOKENS;
 
-pub const COMPILER: u32 = 3;
+pub const COMPILER: u32 = 5;
 pub const MAX_RULES: usize = 256;
 
 const MAX_META: usize = 280;
 const GAP: u8 = 8;
 const PANEL_RADIUS: u8 = 8;
 const COMPOSER_RADIUS: u8 = 8;
-const CHAT_SURFACES: [&str; 8] = [
-    "background-base-low",
-    "chat-background-default",
-    "chat-background",
+const INSETS: [&str; 5] = [
     "chat-input-background",
     "channeltextarea-background",
     "redesign-chat-input-background",
     "embed-background",
     "background-code",
 ];
-const WINDOW_SURFACES: [&str; 3] = [
-    "background-base-lower",
-    "background-secondary-alt",
+const WINDOW_INSETS: [&str; 1] = ["card-background-default"];
+const UNTINTED: Color = Color::rgba(0, 0, 0, 153);
+const TINT: &str = "chat-background-default";
+const PAGES: [&str; 12] = [
     "app-frame-background",
+    "background-base-low",
+    "background-base-lower",
+    "background-base-lowest",
+    "background-secondary-alt",
+    "channel-background-default",
+    "chat-background",
+    "chat-background-default",
+    "chat-banner-bg",
+    "panel-bg",
+    "standalone-channel-content-background",
+    "tab-bar-background",
+];
+const THEMED_PAGES: [&str; 1] = ["member-list.background"];
+const POPOUTS: [&str; 4] = [
+    "background-surface-high",
+    "background-surface-higher",
+    "background-surface-highest",
+    "modal-background",
 ];
 const PANEL_FILLS: [(&str, &str); 4] = [
     ("#rail-scroll", "background-base-lowest"),
@@ -43,26 +59,7 @@ const PANEL_FILLS: [(&str, &str); 4] = [
 ];
 
 const CARD: (&str, &str) = ("#user-panels-card", "background-surface-high");
-const VEILED: [&str; 4] = [
-    "chat.header",
-    "sidebar.header",
-    "sidebar.user-panel",
-    "member-list.background",
-];
-const SOLID: [(&str, &str, &str); 4] = [
-    ("settings.background", "#us-content", "background-base-low"),
-    (
-        "settings.background",
-        "#settings-content-viewport",
-        "background-base-low",
-    ),
-    ("settings.sidebar", "#us-sidebar", "background-base-lower"),
-    (
-        "settings.sidebar",
-        "#settings-sidebar",
-        "background-base-lower",
-    ),
-];
+const VEILED: [&str; 3] = ["chat.header", "sidebar.header", "sidebar.user-panel"];
 
 pub const GRADIENT_HOST: &str = "app-body";
 
@@ -77,9 +74,9 @@ pub const fn wallpaper_host(area: Area) -> &'static str {
 pub fn wallpaper_surfaces(area: Area) -> impl Iterator<Item = &'static str> {
     let window: &[&str] = match area {
         Area::Chat => &[],
-        Area::Window => &WINDOW_SURFACES,
+        Area::Window => &WINDOW_INSETS,
     };
-    CHAT_SURFACES.into_iter().chain(window.iter().copied())
+    INSETS.into_iter().chain(window.iter().copied())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +89,10 @@ pub struct Painted {
     pub animate: bool,
     pub zoom: f32,
     pub focus: (f32, f32),
+    pub tint: Color,
+    pub pages: Vec<Color>,
+    pub popouts: Vec<Color>,
+    pub panes: bool,
 }
 
 #[must_use]
@@ -124,6 +125,12 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
             .filter(|value| (low..=high).contains(value))
             .unwrap_or(unset)
     };
+    let colors = |name: &str| {
+        let text = get(name).unwrap_or_default();
+        text.split_whitespace()
+            .filter_map(crate::theme::hex)
+            .collect::<Vec<_>>()
+    };
     Some(Painted {
         sha: sha.to_owned(),
         area,
@@ -133,6 +140,10 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
         animate: get("-animate") != Some("off"),
         zoom: part("-zoom", ZOOM.0, ZOOM.1, 1.0),
         focus: (part("-x", 0.0, 1.0, 0.5), part("-y", 0.0, 1.0, 0.5)),
+        tint: colors("-tint").first().copied().unwrap_or(UNTINTED),
+        pages: colors("-pages"),
+        popouts: colors("-popouts"),
+        panes: get("-panes") == Some("on"),
     })
 }
 
@@ -281,7 +292,7 @@ pub fn compile(theme: &Theme, sha: &str, installed: &dyn Fn(&str) -> Option<Stri
     for class in [".theme-dark", ".theme-light"] {
         let _ = write!(css, "{class} {{\n{body}}}\n");
     }
-    root(&mut css, theme);
+    root(&mut css, theme, &solid);
     rules(&mut css, theme, &table, &solid);
     for (family, chosen) in [("gg sans", &theme.font), ("gg sans mono", &theme.code_font)] {
         if let Some(found) = chosen.as_deref().and_then(|chosen| face(chosen, installed)) {
@@ -333,6 +344,19 @@ fn veil(color: Color, wallpaper: &Wallpaper) -> Color {
     color.with_alpha(times(color.a, wallpaper.surfaces))
 }
 
+fn distinct(colors: impl Iterator<Item = Color>) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for word in colors
+        .filter(|color| color.a == u8::MAX)
+        .map(|color| color.to_hex())
+    {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    words.join(" ")
+}
+
 fn window(theme: &Theme) -> Option<&Wallpaper> {
     wallpaper(theme)
         .map(|(wallpaper, _)| wallpaper)
@@ -354,7 +378,7 @@ fn px(value: impl std::fmt::Display) -> String {
     format!("{value}px")
 }
 
-fn root(css: &mut String, theme: &Theme) {
+fn root(css: &mut String, theme: &Theme, solid: &[u32; TOKENS.len()]) {
     let mut lines = Vec::new();
     if let Some(radius) = theme.radius {
         lines.push(format!("--radius-scale: {}", float(radius)));
@@ -385,6 +409,24 @@ fn root(css: &mut String, theme: &Theme) {
                     f64::from(at)
                 ));
             }
+        }
+        let themed = THEMED_PAGES
+            .iter()
+            .filter_map(|key| theme.colors.get(*key).copied());
+        let pages = PAGES.iter().map(|name| token(solid, name));
+        let popouts = POPOUTS.iter().map(|name| token(solid, name));
+        let tint = veil(token(solid, TINT), wallpaper);
+        for (name, colors) in [
+            ("tint", tint.to_hex()),
+            ("pages", distinct(pages.chain(themed))),
+            ("popouts", distinct(popouts)),
+        ] {
+            if !colors.is_empty() {
+                lines.push(format!("--plumecord-wallpaper-{name}: {colors}"));
+            }
+        }
+        if wallpaper.area == Area::Window && is_set(theme, "layout.panels") {
+            lines.push("--plumecord-wallpaper-panes: on".to_owned());
         }
         if !wallpaper.animate {
             lines.push("--plumecord-wallpaper-animate: off".to_owned());
@@ -453,26 +495,13 @@ fn rules(
         "#{}::before {{ content: \"\"; position: absolute; inset: 0px; }}",
         wallpaper_host(wallpaper.area)
     )];
-    let fill =
-        |selector: &str, color: Color| format!("{selector} {{ background: {}; }}", color.to_hex());
-    if wallpaper.area == Area::Window {
-        if theme.layout.panels != Some(Panels::Floating) {
-            extra.extend(
-                PANEL_FILLS
-                    .iter()
-                    .map(|(panel, name)| fill(panel, veil(token(solid, name), wallpaper))),
-            );
-        }
-        if !is_set(theme, "sidebar.user-panel") {
-            extra.push(fill(CARD.0, veil(token(solid, CARD.1), wallpaper)));
-        }
+    if wallpaper.area == Area::Window && !is_set(theme, "sidebar.user-panel") {
+        extra.push(format!(
+            "{} {{ background: {}; }}",
+            CARD.0,
+            veil(token(solid, CARD.1), wallpaper).to_hex()
+        ));
     }
-    extra.extend(
-        SOLID
-            .iter()
-            .filter(|(key, ..)| !is_set(theme, key))
-            .map(|(_, selector, name)| fill(selector, token(solid, name))),
-    );
     for rule in extra.into_iter().take(MAX_RULES - count) {
         let _ = writeln!(css, "{rule}");
     }
@@ -512,13 +541,11 @@ fn value(
             .is_none()
             .then(|| token(table, "background-base-lowest").to_hex()),
         ("layout.panels", "background") => {
-            let (_, name) = PANEL_FILLS.iter().find(|(panel, _)| *panel == selector)?;
-            let fill = match wallpaper(theme) {
-                Some((wallpaper, _)) if wallpaper.area == Area::Window => {
-                    veil(token(solid, name), wallpaper)
-                }
-                Some(_) if selector == "#chat-pane" => token(solid, name),
-                _ => token(table, name),
+            let fill = if let Some(wallpaper) = window(theme) {
+                veil(token(solid, TINT), wallpaper)
+            } else {
+                let (_, name) = PANEL_FILLS.iter().find(|(panel, _)| *panel == selector)?;
+                token(table, name)
             };
             Some(fill.to_hex())
         }

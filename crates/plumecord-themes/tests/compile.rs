@@ -312,6 +312,39 @@ fn base_tables_are_used() {
     assert_eq!(resolve(&read("plumecord-theme = 1\n")), tokens::DARK);
 }
 
+#[test]
+fn wallpaper_leaves_page_tokens_solid_and_thins_what_sits_on_them() {
+    let make = |area: &str| {
+        read(&format!(
+            "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\narea = \"{area}\"\nsurfaces = 0.6\n"
+        ))
+    };
+    let chat = resolved(&compile(&make("chat"), SHA, &none), ThemeMode::Dark);
+    let window = resolved(&compile(&make("window"), SHA, &none), ThemeMode::Dark);
+    for tokens in [&chat, &window] {
+        assert_eq!(tokens["embed-background"].a, 153);
+        assert_eq!(tokens["chat-background-default"].a, 255);
+        assert_eq!(tokens["background-base-lower"].a, 255);
+        assert_eq!(tokens["background-base-lowest"].a, 255);
+    }
+    assert_eq!(chat["card-background-default"].a, 255);
+    assert_eq!(window["card-background-default"].a, 153);
+    let floating = |area: &str| {
+        let mut theme = make(area);
+        theme.layout.panels = Some(plumecord_themes::theme::Panels::Floating);
+        compile(&theme, SHA, &none)
+    };
+    assert!(floating("chat").contains("#chat-pane { margin-block: 8px; margin-inline-start: 8px; border-radius: 8px; overflow: hidden; background: #393a41; }"));
+    assert!(floating("window").contains("background: #393a4199; }"));
+    assert!(!floating("window").contains("#app-body { background"));
+    let css = compile(&make("window"), SHA, &none);
+    assert!(css.contains(&format!("--plumecord-wallpaper: \"{SHA}\";")));
+    assert!(css.contains("--plumecord-wallpaper-area: window;"));
+    let no_image = read("plumecord-theme = 1\n[wallpaper]\nsurfaces = 0.6\n");
+    let plain = resolved(&compile(&no_image, SHA, &none), ThemeMode::Dark);
+    assert_eq!(plain["chat-background-default"].a, 255);
+}
+
 fn fill(css: &str, selector: &str) -> Color {
     let line = css
         .lines()
@@ -325,6 +358,150 @@ fn fill(css: &str, selector: &str) -> Color {
     let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
     let alpha = if hex.len() == 8 { byte(6) } else { 255 };
     Color::rgb(byte(0), byte(2), byte(4)).with_alpha(alpha)
+}
+
+const LOOK: &str = "plumecord-theme = 1\n[palette]\naccent = \"#1abc9c\"\n[wallpaper]\nimage = \"ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12\"\narea = \"window\"\nfit = \"cover\"\nsurfaces = 0.60\n";
+
+fn wallpapered(more: &str, area: &str) -> String {
+    let theme = read(&format!(
+        "plumecord-theme = 1\n{more}\n[wallpaper]\nimage = \"{SHA}\"\narea = \"{area}\"\nsurfaces = 0.5\n"
+    ));
+    compile(&theme, SHA, &none)
+}
+
+fn behind(css: &str) -> Painted {
+    let spec = ThemeSpec::parse_css(css);
+    let problems = spec.elements().problems;
+    assert!(problems.is_empty(), "{problems:?}");
+    painted(&spec.root).expect("a wallpaper")
+}
+
+#[test]
+fn a_wallpaper_carries_one_tint_and_the_page_colors() {
+    let plain = resolve(&read("plumecord-theme = 1\n"));
+    let chat = at(&plain, "chat-background-default");
+    for area in ["chat", "window"] {
+        for layout in ["", "[layout]\npanels = \"floating\""] {
+            let css = wallpapered(layout, area);
+            let painted = behind(&css);
+            assert_eq!(painted.tint, chat.with_alpha(128), "{area} {layout}");
+            assert_eq!(
+                painted.panes,
+                area == "window" && !layout.is_empty(),
+                "{area} {layout}"
+            );
+            for page in [
+                "background-base-lowest",
+                "background-base-lower",
+                "background-base-low",
+                "chat-background-default",
+                "app-frame-background",
+                "tab-bar-background",
+            ] {
+                assert!(painted.pages.contains(&at(&plain, page)), "{page}");
+            }
+            for popout in [
+                "background-surface-high",
+                "background-surface-higher",
+                "background-surface-highest",
+                "modal-background",
+            ] {
+                assert!(painted.popouts.contains(&at(&plain, popout)), "{popout}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wallpaper_leaves_settings_popouts_and_pages_solid() {
+    for area in ["chat", "window"] {
+        let css = wallpapered("", area);
+        let tokens = resolved(&css, ThemeMode::Dark);
+        let plain = resolve(&read("plumecord-theme = 1\n"));
+        for solid in [
+            "background-base-lowest",
+            "background-base-lower",
+            "background-base-low",
+            "chat-background-default",
+            "background-surface-high",
+            "background-surface-higher",
+            "background-surface-highest",
+            "modal-background",
+        ] {
+            assert_eq!(tokens[solid], at(&plain, solid), "{solid} {area}");
+        }
+        assert!(!css.contains("#us-content {"));
+        assert!(!css.contains("#rail-scroll {"));
+        assert!(!css.contains("#chat-pane {"));
+    }
+    let card = at(
+        &resolve(&read("plumecord-theme = 1\n")),
+        "background-surface-high",
+    );
+    assert_eq!(
+        fill(&wallpapered("", "window"), "#user-panels-card"),
+        card.with_alpha(128)
+    );
+    assert!(!wallpapered("", "chat").contains("#user-panels-card {"));
+}
+
+#[test]
+fn floating_panels_each_carry_the_tint() {
+    let css = wallpapered("[layout]\npanels = \"floating\"", "window");
+    let tint = behind(&css).tint;
+    for panel in [
+        "#rail-scroll",
+        "#sidebar-nav",
+        "#chat-pane",
+        "#app-right-side-panel",
+    ] {
+        assert_eq!(fill(&css, panel), tint, "{panel}");
+    }
+    let css = wallpapered("[layout]\npanels = \"floating\"", "chat");
+    assert_eq!(fill(&css, "#chat-pane").a, 255);
+}
+
+#[test]
+fn a_themes_own_colors_stay_over_the_tint() {
+    let themed = "[chat]\nheader = \"#102030\"\n[sidebar]\nheader = \"#203040\"\nuser-panel = \"#304050\"\n[member-list]\nbackground = \"#405060\"\n[settings]\nbackground = \"#506070\"";
+    let css = wallpapered(themed, "window");
+    for (surface, color) in [
+        ("#channel-header", Color::rgb(0x10, 0x20, 0x30)),
+        ("#guild-header-row", Color::rgb(0x20, 0x30, 0x40)),
+        ("#user-panels-host", Color::rgb(0x30, 0x40, 0x50)),
+    ] {
+        assert_eq!(fill(&css, surface), color.with_alpha(128), "{surface}");
+    }
+    assert!(!css.contains("#user-panels-card {"));
+    assert_eq!(fill(&css, "#us-content"), Color::rgb(0x50, 0x60, 0x70));
+    assert!(behind(&css).pages.contains(&Color::rgb(0x40, 0x50, 0x60)));
+    assert_eq!(
+        fill(&wallpapered(themed, "chat"), "#channel-header"),
+        Color::rgb(0x10, 0x20, 0x30)
+    );
+}
+
+#[test]
+fn built_in_themes_tell_popouts_from_pages() {
+    let look = read(LOOK);
+    for built in plumecord_themes::builtin::BUILT_IN {
+        let theme = merge(&parse(built.toml.as_bytes()).unwrap(), &look);
+        let painted = behind(&compile(&theme, SHA, &none));
+        assert_eq!(painted.tint.a, 153, "{}", built.slug);
+        assert!(
+            painted.pages.contains(&painted.tint.with_alpha(255)),
+            "{}",
+            built.slug
+        );
+        assert!(
+            painted
+                .popouts
+                .iter()
+                .all(|popout| !painted.pages.contains(popout)),
+            "{} {painted:?}",
+            built.slug
+        );
+    }
 }
 
 #[test]
@@ -565,9 +742,10 @@ fn wallpaper_reads_back_from_the_compiled_root() {
     let spec = ThemeSpec::parse_css(&css);
     let problems = spec.elements().problems;
     assert!(problems.is_empty(), "{problems:?}");
+    let back = painted(&spec.root).unwrap();
     assert_eq!(
-        painted(&spec.root),
-        Some(Painted {
+        back,
+        Painted {
             sha: SHA.to_owned(),
             area: Area::Window,
             fit: Fit::Contain,
@@ -576,7 +754,11 @@ fn wallpaper_reads_back_from_the_compiled_root() {
             animate: true,
             zoom: 1.0,
             focus: (0.5, 0.5),
-        })
+            tint: Color::rgba(0x39, 0x3a, 0x41, 153),
+            pages: back.pages.clone(),
+            popouts: back.popouts.clone(),
+            panes: false,
+        }
     );
     let custom = read(&format!(
         "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\nfit = \"custom\"\nzoom = 2.5\nx = 0.125\ny = 0.9\n"
@@ -603,8 +785,8 @@ fn wallpaper_reads_back_from_the_compiled_root() {
     assert!(painted(&ThemeSpec::parse_css(&css).root).is_some_and(|painted| !painted.animate));
     assert_eq!(wallpaper_host(Area::Window), GRADIENT_HOST);
     assert_eq!(wallpaper_host(Area::Chat), "chat-pane");
-    assert_eq!(wallpaper_surfaces(Area::Chat).count(), 8);
-    assert!(wallpaper_surfaces(Area::Window).any(|name| name == "background-base-lower"));
+    assert_eq!(wallpaper_surfaces(Area::Chat).count(), 5);
+    assert!(wallpaper_surfaces(Area::Window).all(|name| name != "background-base-lower"));
     let mut root = spec.root;
     for (key, value) in [
         ("--plumecord-wallpaper", "\"ABC\""),
