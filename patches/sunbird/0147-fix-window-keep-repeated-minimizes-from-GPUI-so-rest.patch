@@ -7,9 +7,9 @@ Subject: [PATCH] fix(window): keep repeated minimizes from GPUI so restored
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  crates/ui-desktop/src/lib.rs      |   1 +
- crates/ui-desktop/src/minimize.rs | 317 ++++++++++++++++++++++++++++++
+ crates/ui-desktop/src/minimize.rs | 540 ++++++++++++++++++++++++++++++
  crates/ui-desktop/src/webview.rs  |   1 +
- 3 files changed, 319 insertions(+)
+ 3 files changed, 542 insertions(+)
  create mode 100644 crates/ui-desktop/src/minimize.rs
 
 diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
@@ -26,10 +26,10 @@ index 7d7c518b..242cff18 100644
  #[cfg(windows)] mod windows;
 diff --git a/crates/ui-desktop/src/minimize.rs b/crates/ui-desktop/src/minimize.rs
 new file mode 100644
-index 00000000..8aea3811
+index 00000000..59b85354
 --- /dev/null
 +++ b/crates/ui-desktop/src/minimize.rs
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,540 @@
 +use std::{
 +   cell::RefCell,
 +   ffi::c_void,
@@ -37,9 +37,15 @@ index 00000000..8aea3811
 +};
 +
 +const WM_SIZE: u32 = 0x0005;
++const WM_ACTIVATE: u32 = 0x0006;
 +const WM_ENABLE: u32 = 0x000A;
 +const WM_QUERYOPEN: u32 = 0x0013;
++const WM_SHOWWINDOW: u32 = 0x0018;
++const WM_ACTIVATEAPP: u32 = 0x001C;
++const WM_WINDOWPOSCHANGING: u32 = 0x0046;
++const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 +const WM_NCDESTROY: u32 = 0x0082;
++const WM_NCACTIVATE: u32 = 0x0086;
 +const WM_SYSCOMMAND: u32 = 0x0112;
 +const SC_MINIMIZE: usize = 0xF020;
 +const SC_RESTORE: usize = 0xF120;
@@ -48,6 +54,7 @@ index 00000000..8aea3811
 +const GW_OWNER: u32 = 4;
 +const REMEMBERED: usize = 64;
 +const LISTED: usize = 12;
++const TRACED: usize = 40;
 +
 +type Handle = *mut c_void;
 +
@@ -80,7 +87,7 @@ index 00000000..8aea3811
 +enum Step {
 +   Pass,
 +   Minimized,
-+   Restored { repeats: u32 },
++   Restored { repeats: u32, resend: bool },
 +   Repeat { first: bool },
 +}
 +
@@ -88,10 +95,11 @@ index 00000000..8aea3811
 +struct Sizes {
 +   minimized: bool,
 +   repeats:   u32,
++   shown:     Option<isize>,
 +}
 +
 +impl Sizes {
-+   const fn size(&mut self, wparam: usize) -> Step {
++   const fn size(&mut self, wparam: usize, lparam: isize) -> Step {
 +      match (wparam == SIZE_MINIMIZED, self.minimized) {
 +         (true, true) => {
 +            self.repeats = self.repeats.saturating_add(1);
@@ -105,19 +113,122 @@ index 00000000..8aea3811
 +         },
 +         (false, true) => {
 +            let repeats = self.repeats;
++            let resend = !matches!(self.shown, Some(shown) if shown == lparam);
 +            self.minimized = false;
 +            self.repeats = 0;
-+            Step::Restored { repeats }
++            self.shown = Some(lparam);
++            Step::Restored { repeats, resend }
 +         },
-+         (false, false) => Step::Pass,
++         (false, false) => {
++            self.shown = Some(lparam);
++            Step::Pass
++         },
 +      }
 +   }
++}
++
++type Params = [isize; 5];
++
++#[derive(Default)]
++struct Trace {
++   lines: usize,
++   seen:  Vec<(u32, Option<Params>)>,
++}
++
++impl Trace {
++   fn note(&mut self, message: u32, params: Option<Params>) -> Option<bool> {
++      if self.lines >= TRACED {
++         return None;
++      }
++      match self.seen.iter_mut().find(|(id, _)| *id == message) {
++         Some((_, last)) if *last == params => return None,
++         Some((_, last)) => *last = params,
++         None => self.seen.push((message, params)),
++      }
++      self.lines += 1;
++      Some(self.lines == TRACED)
++   }
++}
++
++#[repr(C)]
++struct WindowPos {
++   window: Handle,
++   after:  Handle,
++   x:      i32,
++   y:      i32,
++   cx:     i32,
++   cy:     i32,
++   flags:  u32,
++}
++
++const fn params(message: u32, wparam: usize, lparam: isize) -> Option<Params> {
++   match message {
++      WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED if lparam != 0 => {
++         let pos = unsafe { &*(lparam as *const WindowPos) };
++         Some([
++            pos.flags.cast_signed() as isize,
++            pos.x as isize,
++            pos.y as isize,
++            pos.cx as isize,
++            pos.cy as isize,
++         ])
++      },
++      WM_SYSCOMMAND | WM_ACTIVATE | WM_NCACTIVATE | WM_ACTIVATEAPP | WM_SHOWWINDOW
++      | WM_QUERYOPEN | WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
++         Some([wparam.cast_signed(), lparam, 0, 0, 0])
++      },
++      _ => None,
++   }
++}
++
++const fn message_name(message: u32) -> Option<&'static str> {
++   Some(match message {
++      WM_ACTIVATE => "WM_ACTIVATE",
++      WM_ENABLE => "WM_ENABLE",
++      WM_QUERYOPEN => "WM_QUERYOPEN",
++      WM_SHOWWINDOW => "WM_SHOWWINDOW",
++      WM_ACTIVATEAPP => "WM_ACTIVATEAPP",
++      WM_WINDOWPOSCHANGING => "WM_WINDOWPOSCHANGING",
++      WM_WINDOWPOSCHANGED => "WM_WINDOWPOSCHANGED",
++      WM_NCACTIVATE => "WM_NCACTIVATE",
++      WM_SYSCOMMAND => "WM_SYSCOMMAND",
++      _ => return None,
++   })
++}
++
++fn trace_line(message: u32, params: Option<Params>, result: isize, last: bool) -> String {
++   let name = message_name(message).map_or_else(|| format!("0x{message:04X}"), str::to_owned);
++   let detail = match (message, params) {
++      (WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED, Some([flags, x, y, cx, cy])) => {
++         format!(" flags 0x{flags:X} at {x},{y} size {cx}x{cy}")
++      },
++      (WM_ACTIVATE, Some([wparam, lparam, ..])) if lparam != 0 => {
++         format!(
++            " wParam 0x{wparam:X} lParam 0x{lparam:X} {}",
++            class_name(lparam as Handle)
++         )
++      },
++      (_, Some([wparam, lparam, ..])) => format!(" wParam 0x{wparam:X} lParam 0x{lparam:X}"),
++      (_, None) => String::new(),
++   };
++   let returned = if matches!(message, WM_QUERYOPEN | WM_NCACTIVATE | WM_ACTIVATE) {
++      format!(", returned {result}")
++   } else {
++      String::new()
++   };
++   let last = if last {
++      " (last line for this minimize)"
++   } else {
++      ""
++   };
++   format!("window: while minimized {name}{detail}{returned}{last}")
 +}
 +
 +struct Seen {
 +   window: Handle,
 +   proc:   Option<isize>,
 +   sizes:  Sizes,
++   trace:  Trace,
 +}
 +
 +thread_local! {
@@ -153,6 +264,7 @@ index 00000000..8aea3811
 +         window,
 +         proc,
 +         sizes: Sizes::default(),
++         trace: Trace::default(),
 +      });
 +   });
 +}
@@ -284,23 +396,33 @@ index 00000000..8aea3811
 +         let at = seen
 +            .iter()
 +            .position(|known| ptr::eq(known.window, window))?;
-+         let proc = seen[at].proc?;
++         let known = &mut seen[at];
++         let proc = known.proc?;
 +         let step = if message == WM_SIZE {
-+            seen[at].sizes.size(wparam)
++            known.sizes.size(wparam, lparam)
 +         } else {
 +            Step::Pass
++         };
++         if step == Step::Minimized {
++            known.trace = Trace::default();
++         }
++         let traced = if message != WM_SIZE && known.sizes.minimized {
++            let params = params(message, wparam, lparam);
++            known.trace.note(message, params).map(|last| (params, last))
++         } else {
++            None
 +         };
 +         if message == WM_NCDESTROY {
 +            seen.swap_remove(at);
 +         }
-+         Some((proc, step))
++         Some((proc, step, traced))
 +      })
 +      .ok()
 +      .flatten();
-+   let Some((proc, step)) = found else {
++   let Some((proc, step, traced)) = found else {
 +      return unsafe { DefWindowProcW(window, message, wparam, lparam) };
 +   };
-+   match step {
++   let resend = match step {
 +      Step::Repeat { first } => {
 +         if first {
 +            log::warn!(
@@ -310,14 +432,29 @@ index 00000000..8aea3811
 +         }
 +         return 0;
 +      },
-+      Step::Minimized => log::info!("window: minimized"),
-+      Step::Restored { repeats } => {
-+         log::info!("window: restored ({repeats} repeated minimizes held back)");
++      Step::Minimized => {
++         log::info!("window: minimized");
++         false
 +      },
-+      Step::Pass => {},
-+   }
++      Step::Restored { repeats, resend } => {
++         log::info!("window: restored ({repeats} repeated minimizes held back)");
++         resend
++      },
++      Step::Pass => false,
++   };
 +   note_before(window, message, wparam);
 +   let result = unsafe { CallWindowProcW(proc, window, message, wparam, lparam) };
++   if resend {
++      unsafe { CallWindowProcW(proc, window, message, wparam, lparam) };
++      log::info!(
++         "window: resized after restore to {}x{}",
++         lparam & 0xFFFF,
++         (lparam >> 16) & 0xFFFF
++      );
++   }
++   if let Some((params, last)) = traced {
++      log::info!("{}", trace_line(message, params, result, last));
++   }
 +   note_after(window, message, wparam, result);
 +   result
 +}
@@ -326,17 +463,103 @@ index 00000000..8aea3811
 +mod tests {
 +   use super::*;
 +
++   const SMALL: isize = 0x0510 | (0x02D8 << 16);
++   const FULL: isize = 0x0A00 | (0x0570 << 16);
++
 +   #[test]
 +   fn a_second_minimize_never_reaches_gpui_until_a_restore() {
 +      let mut sizes = Sizes::default();
-+      assert_eq!(sizes.size(SIZE_RESTORED), Step::Pass);
-+      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Minimized);
-+      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Repeat { first: true });
-+      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Repeat { first: false });
-+      assert_eq!(sizes.size(SIZE_MAXIMIZED), Step::Restored { repeats: 2 });
-+      assert_eq!(sizes.size(SIZE_RESTORED), Step::Pass);
-+      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Minimized);
-+      assert_eq!(sizes.size(SIZE_RESTORED), Step::Restored { repeats: 0 });
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Repeat { first: true });
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Repeat { first: false });
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Restored {
++         repeats: 2,
++         resend:  false,
++      });
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Restored {
++         repeats: 0,
++         resend:  false,
++      });
++   }
++
++   #[test]
++   fn a_restore_at_a_new_size_resends_it_once() {
++      let mut sizes = Sizes::default();
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Restored {
++         repeats: 0,
++         resend:  true,
++      });
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Restored {
++         repeats: 0,
++         resend:  false,
++      });
++   }
++
++   #[test]
++   fn each_message_is_traced_once_unless_its_params_change() {
++      let mut trace = Trace::default();
++      let restore = params(WM_SYSCOMMAND, SC_RESTORE, 0);
++      assert_eq!(trace.note(0x0113, params(0x0113, 1, 0)), Some(false));
++      assert_eq!(trace.note(0x0113, params(0x0113, 2, 0)), None);
++      assert_eq!(trace.note(WM_SYSCOMMAND, restore), Some(false));
++      assert_eq!(trace.note(WM_SYSCOMMAND, restore), None);
++      assert_eq!(
++         trace.note(WM_SYSCOMMAND, params(WM_SYSCOMMAND, SC_MINIMIZE, 0)),
++         Some(false)
++      );
++      assert_eq!(trace.note(WM_SYSCOMMAND, restore), Some(false));
++   }
++
++   #[test]
++   fn a_minimized_period_traces_at_most_forty_lines() {
++      let mut trace = Trace::default();
++      for id in 0..39 {
++         assert_eq!(trace.note(0x0400 + id, None), Some(false));
++      }
++      assert_eq!(
++         trace.note(WM_QUERYOPEN, params(WM_QUERYOPEN, 0, 0)),
++         Some(true)
++      );
++      assert_eq!(trace.note(WM_NCACTIVATE, params(WM_NCACTIVATE, 1, 0)), None);
++   }
++
++   #[test]
++   fn window_positions_are_traced_by_their_contents() {
++      let pos = WindowPos {
++         window: ptr::null_mut(),
++         after:  ptr::null_mut(),
++         x:      -32000,
++         y:      -32000,
++         cx:     160,
++         cy:     28,
++         flags:  0x8000,
++      };
++      let moved = WindowPos {
++         flags: 0x0001,
++         ..pos
++      };
++      let first = params(WM_WINDOWPOSCHANGING, 0, ptr::from_ref(&pos) as isize);
++      assert_eq!(first, Some([0x8000, -32000, -32000, 160, 28]));
++      assert_ne!(
++         params(WM_WINDOWPOSCHANGING, 0, ptr::from_ref(&moved) as isize),
++         first
++      );
++      assert_eq!(
++         trace_line(WM_WINDOWPOSCHANGED, first, 0, true),
++         "window: while minimized WM_WINDOWPOSCHANGED flags 0x8000 at -32000,-32000 size 160x28 \
++          (last line for this minimize)"
++      );
++      assert_eq!(
++         trace_line(WM_QUERYOPEN, params(WM_QUERYOPEN, 0, 0), 1, false),
++         "window: while minimized WM_QUERYOPEN wParam 0x0 lParam 0x0, returned 1"
++      );
 +   }
 +
 +   #[test]
