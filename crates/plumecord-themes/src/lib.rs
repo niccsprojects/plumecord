@@ -2,19 +2,12 @@
 
 mod anim;
 pub mod builtin;
-mod color;
 pub mod compile;
-mod convert;
 pub mod derive;
 pub mod emoji;
 pub mod emoji_names;
-pub mod imports;
-pub mod library;
 pub mod link;
 pub mod mapping;
-pub mod read;
-mod report;
-mod scope;
 pub mod slots;
 pub mod store;
 pub mod text;
@@ -23,12 +16,8 @@ pub mod tint;
 pub mod tokens;
 pub mod wallpaper;
 pub mod wallpaper_engine;
-pub mod web_primitives;
 
-pub use color::evaluate;
-pub use convert::{ConvertError, Converted, LEGACY, SUNBIRD_ALIASES, cache_name, convert};
 pub use phoenix_themes::{Color, ThemeMode};
-pub use report::Report;
 pub use text::shown;
 
 #[must_use]

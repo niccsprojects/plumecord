@@ -931,7 +931,7 @@ fn link_checks_live_in_link() {
     );
     assert_eq!(host("https://localhost/x"), None);
     assert_eq!(
-        plumecord_themes::imports::allowed("https://localhost/x"),
+        plumecord_themes::link::allowed("https://localhost/x"),
         Err(Refused::Local)
     );
 }

@@ -224,6 +224,11 @@ pub(crate) fn with_patched_at<T>(
                 }
                 _ => {}
             }
+            git(
+                &submodule,
+                &["worktree", "unlock", &path.display().to_string()],
+            )
+            .ok();
             git(&submodule, &["worktree", "prune"])?;
             git(
                 &submodule,

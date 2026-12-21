@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Component, Path, PathBuf};
@@ -6,14 +7,17 @@ use std::process::Command;
 use minisign::{KeyAlgorithm, KeyPair, SecretKey};
 use plumecord_update::{
     Channel, FileEntry, KeyChanges, KeyId, Manifest, SafePath, Sha256Hex, TrustStore, TrustedKey,
-    verify_manifest,
+    asset_name, verify_file, verify_manifest,
 };
 use semver::Version;
 
 use crate::sunbird::io_err;
-use crate::{KeygenArgs, ManifestArgs, SignArgs, XtaskError};
+use crate::{KeygenArgs, ManifestArgs, SetupArgs, SignArgs, XtaskError};
 
 const MANIFEST_NAME: &str = "manifest.json";
+const SIGNATURE_NAME: &str = "manifest.json.minisig";
+const LAUNCHER: &str = "plumecord.exe";
+pub const SETUP_NAME: &str = "Plumecord-Setup.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedKeys {
@@ -330,5 +334,45 @@ pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
         XtaskError::NotPinned(format!("{e} (signature was written to {})", sig.display()))
     })?;
     println!("Verified against the pinned keys");
+    Ok(())
+}
+
+pub fn build_setup(release: &Path, out: &Path, trust: &TrustStore) -> Result<(), XtaskError> {
+    let manifest_path = release.join(MANIFEST_NAME);
+    verify_signed(&manifest_path, trust)?;
+    let read = |name: &str| {
+        let path = release.join(name);
+        fs::read(&path).map_err(io_err(path.display().to_string()))
+    };
+    let json = read(MANIFEST_NAME)?;
+    let manifest: Manifest = serde_json::from_slice(&json)?;
+    let mut assets = BTreeMap::new();
+    for entry in &manifest.files {
+        let name = asset_name(&entry.path);
+        let bytes = read(&name)?;
+        verify_file(entry, &bytes).map_err(|err| XtaskError::Build(format!("{name}: {err}")))?;
+        assets.insert(name, bytes);
+    }
+    let launcher = manifest
+        .files
+        .iter()
+        .find(|entry| entry.path.as_str() == LAUNCHER)
+        .map(|entry| assets[&asset_name(&entry.path)].clone())
+        .ok_or_else(|| XtaskError::Build(format!("the manifest lists no {LAUNCHER}")))?;
+    assets.insert(SIGNATURE_NAME.to_owned(), read(SIGNATURE_NAME)?);
+    assets.insert(MANIFEST_NAME.to_owned(), json);
+    fs::write(out, plumecord_update::setup::pack(&launcher, &assets))
+        .map_err(io_err(out.display().to_string()))
+}
+
+pub fn setup_command(args: &SetupArgs) -> Result<(), XtaskError> {
+    let dist = args
+        .dist
+        .clone()
+        .unwrap_or_else(|| crate::sunbird::root().join("dist"));
+    let out = dist.join(SETUP_NAME);
+    build_setup(&dist.join("release"), &out, &TrustStore::pinned())?;
+    let size = fs::metadata(&out).map_or(0, |meta| meta.len());
+    println!("Wrote {} ({} MB)", out.display(), size >> 20);
     Ok(())
 }

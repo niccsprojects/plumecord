@@ -6,6 +6,7 @@ mod error;
 mod journal;
 mod manifest;
 pub mod pinned;
+pub mod setup;
 mod stage;
 mod trust;
 

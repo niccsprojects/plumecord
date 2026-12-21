@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use plumecord_manifest::is_secret_key;
 use plumecord_themes::emoji::{set_in_css, set_in_link};
@@ -55,12 +55,6 @@ impl Setup {
 pub struct Plugin {
     pub on: bool,
     pub settings: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Theme {
-    File { name: String, path: PathBuf },
-    Link(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

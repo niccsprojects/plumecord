@@ -2,11 +2,14 @@ use std::fs;
 use std::path::Path;
 
 use minisign::{KeyAlgorithm, KeyPair};
-use plumecord_update::{Channel, KeyChanges, KeyId, Sha256Hex, TrustStore, verify_manifest};
+use plumecord_update::{
+    Channel, Decision, InstallState, KeyChanges, KeyId, Sha256Hex, TrustStore, asset_name, decide,
+    verify_manifest,
+};
 use semver::Version;
 use xtask::XtaskError;
 use xtask::release::{
-    build_manifest, key_changes, keygen, sign_manifest, verify_signed, write_manifest,
+    build_manifest, build_setup, key_changes, keygen, sign_manifest, verify_signed, write_manifest,
 };
 
 fn write(root: &Path, rel: &str, bytes: &[u8]) {
@@ -168,4 +171,71 @@ fn manifest_key_changes_round_trip() {
 
     fs::write(&revoke_file, b"not a key").unwrap();
     assert!(key_changes(&[], &[revoke_file]).is_err());
+}
+
+#[test]
+fn the_setup_carries_a_signed_beta_release_an_alpha_install_admits() {
+    let dist = tempfile::tempdir().unwrap();
+    let (files, release) = (dist.path().join("files"), dist.path().join("release"));
+    write(&files, "plumecord.exe", b"MZ launcher");
+    write(&files, "plumecord.dll", b"MZ loader");
+    write(&files, "plugins/no-ads.wasm", b"wasm");
+    let version: Version = "0.1.0-beta.1".parse().unwrap();
+    let manifest = build_manifest(
+        &files,
+        Channel::Alpha,
+        version.clone(),
+        52,
+        Vec::new(),
+        KeyChanges::default(),
+    )
+    .unwrap();
+    fs::create_dir_all(&release).unwrap();
+    for entry in &manifest.files {
+        let bytes = fs::read(files.join(entry.path.as_str())).unwrap();
+        fs::write(release.join(asset_name(&entry.path)), bytes).unwrap();
+    }
+    let path = write_manifest(&release, &manifest).unwrap();
+    let pair = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+    let store = TrustStore::from_public_keys([pair.pk.to_base64()]).unwrap();
+    let out = dist.path().join("Plumecord-Setup.exe");
+    assert!(build_setup(&release, &out, &store).is_err());
+    sign_manifest(&path, &pair.sk).unwrap();
+    assert!(build_setup(&release, &out, &TrustStore::default()).is_err());
+    build_setup(&release, &out, &store).unwrap();
+
+    let setup = fs::read(&out).unwrap();
+    assert!(setup.starts_with(b"MZ launcher"));
+    let assets = plumecord_update::setup::unpack(&setup).unwrap();
+    let names: Vec<&str> = assets.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "manifest.json",
+            "manifest.json.minisig",
+            "plugins_2Fno-ads.wasm",
+            "plumecord.dll",
+            "plumecord.exe"
+        ]
+    );
+    let verified = verify_manifest(
+        &assets["manifest.json"],
+        std::str::from_utf8(&assets["manifest.json.minisig"]).unwrap(),
+        &store,
+    )
+    .unwrap();
+    let installed = InstallState {
+        serial: 51,
+        version: "0.1.0-alpha.51".parse().unwrap(),
+        channel: Channel::Alpha,
+        trust: store,
+        files: std::collections::BTreeMap::new(),
+    };
+    let Ok(Decision::Update { to, .. }) = decide(&verified, &installed) else {
+        panic!("an alpha install refused the beta release");
+    };
+    assert_eq!(to, version);
+
+    fs::write(release.join("plumecord.dll"), b"MZ other").unwrap();
+    assert!(build_setup(&release, &out, &installed.trust).is_err());
 }

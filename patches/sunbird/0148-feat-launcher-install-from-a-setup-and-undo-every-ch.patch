@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:19:21 +0100
+Subject: [PATCH] feat(launcher): install from a setup and undo every change on
+ uninstall
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/hkcu.rs         |  10 +-
+ crates/inject/src/main.rs         | 218 +++++++++++++++++++++++++-----
+ crates/inject/src/update.rs       |  61 +++++++++
+ crates/runtime-desktop/src/lib.rs |   2 +-
+ crates/ui-desktop/src/windows.rs  |   4 +-
+ 5 files changed, 260 insertions(+), 35 deletions(-)
+
+diff --git a/crates/inject/src/hkcu.rs b/crates/inject/src/hkcu.rs
+index 2d0f1868..23feeab7 100644
+--- a/crates/inject/src/hkcu.rs
++++ b/crates/inject/src/hkcu.rs
+@@ -11,8 +11,10 @@ use plumecord_discovery::startup::{
+ const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
+ const RRF_RT_REG_SZ: u32 = 0x2;
+ const RRF_RT_REG_BINARY: u32 = 0x8;
++const RRF_RT_REG_DWORD: u32 = 0x10;
+ const REG_SZ: u32 = 1;
+ const REG_BINARY: u32 = 3;
++const REG_DWORD: u32 = 4;
+ const NOT_FOUND: i32 = 2;
+ 
+ #[link(name = "advapi32")]
+@@ -63,7 +65,7 @@ impl Registry for Hkcu {
+             HKEY_CURRENT_USER,
+             key.as_ptr(),
+             name.as_ptr(),
+-            RRF_RT_REG_SZ | RRF_RT_REG_BINARY,
++            RRF_RT_REG_SZ | RRF_RT_REG_BINARY | RRF_RT_REG_DWORD,
+             &raw mut kind,
+             data.as_mut_ptr().cast(),
+             &raw mut len,
+@@ -76,6 +78,11 @@ impl Registry for Hkcu {
+       if kind == REG_BINARY {
+          return Some(Value::Binary(data));
+       }
++      if kind == REG_DWORD {
++         return Some(Value::Dword(u32::from_le_bytes(
++            data.get(..4)?.try_into().ok()?,
++         )));
++      }
+       let units: Vec<u16> = data
+          .as_chunks::<2>()
+          .0
+@@ -99,6 +106,7 @@ impl Registry for Hkcu {
+             )
+          },
+          Value::Binary(bytes) => (REG_BINARY, bytes.clone()),
++         Value::Dword(number) => (REG_DWORD, number.to_le_bytes().to_vec()),
+       };
+       let len = u32::try_from(data.len()).map_err(io::Error::other)?;
+       done(unsafe {
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 33ef92c8..a7bfa7f5 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -102,6 +102,7 @@ mod windows {
+          HELPER_ARG,
+          LOGIN_ARG,
+          SHORTCUTS_ARG,
++         UNINSTALL_ARG,
+       },
+    };
+    use plumecord_update::{
+@@ -739,9 +740,8 @@ mod windows {
+       let check = args.next_if(|arg| arg == hold::SUPPORT_CHECK_ARG).is_some();
+       let asked_app = discord_arg(&mut args)?;
+       let asked = no_inject(&mut args);
+-      if args.peek().is_some_and(|arg| arg == "--uninstall") {
+-         uninstall(&local, &home);
+-         return Ok(());
++      if args.peek().is_some_and(|arg| arg == UNINSTALL_ARG) {
++         return uninstall(&local, &home);
+       }
+       let args: Vec<OsString> = args.collect();
+       let installed = home.join(LAUNCHER);
+@@ -1072,22 +1072,65 @@ mod windows {
+    }
+ 
+    fn install(home: &Path, launcher: &Path) -> misstep::Result<()> {
+-      if !launcher.is_file() {
+-         fs::create_dir_all(home)
+-            .and_then(|()| fs::copy(env::current_exe()?, launcher))
+-            .with_context(|| {
+-               format!("Plumecord couldn't install itself into {}.", home.display())
+-            })?;
++      let exe = env::current_exe()?;
++      let failed = || format!("Plumecord couldn't install itself into {}.", home.display());
++      fs::create_dir_all(home).with_context(failed)?;
++      let bundled = fs::read(&exe)
++         .ok()
++         .and_then(|bytes| plumecord_update::setup::unpack(&bytes));
++      if let Some(assets) = bundled {
++         install_bundled(home, &assets).with_context(failed)?;
++      } else if !launcher.is_file() {
++         fs::copy(&exe, launcher).with_context(failed)?;
+       }
+       let _ = crate::shortcuts::sync(launcher, home, true);
+       Ok(())
+    }
+ 
++   fn install_bundled(
++      home: &Path,
++      assets: &std::collections::BTreeMap<String, Vec<u8>>,
++   ) -> misstep::Result<()> {
++      let Turn::Ours(_turn) = take_turn(home)? else {
++         return Ok(());
++      };
++      let state = home.join(STATE);
++      recover(home, &state).map_err(|err| repair(home, &err))?;
++      let failure = match crate::update::install_bundled(home, assets) {
++         Ok(outcome) => {
++            log(
++               home,
++               &format!("installed the release in the setup: {outcome:?}"),
++            );
++            return Ok(());
++         },
++         Err(Failure::Check(err)) => describe(&err),
++         Err(Failure::Commit(err)) => {
++            recover(home, &state).map_err(|err| repair(home, &err))?;
++            err.to_string()
++         },
++      };
++      log(
++         home,
++         &format!("the release in the setup was not installed: {failure}"),
++      );
++      if home.join(LAUNCHER).is_file() && home.join(LOADER).is_file() {
++         return Ok(());
++      }
++      Err(misstep::Report::msg(failure))
++   }
++
+    fn entry_points(home: &Path, launcher: &Path, updated: bool) {
+       crate::helper::ensure(home, updated);
+       if let Err(err) = startup::sync_run_entry(&Hkcu, launcher) {
+          log(home, &format!("could not write the login entry: {err}"));
+       }
++      if let Err(err) = startup::sync_uninstall_entry(&Hkcu, launcher, home, &engine(home)) {
++         log(
++            home,
++            &format!("could not write the installed apps entry: {err}"),
++         );
++      }
+       if let Err(err) = crate::shortcuts::sync(launcher, home, false) {
+          log(
+             home,
+@@ -1412,39 +1455,87 @@ mod windows {
+          .is_some_and(|(a, b)| a == b)
+    }
+ 
+-   /// Stops the helper, removes the shortcuts, the Run entry, the toast app
+-   /// id and `home`, and hands `discord://` links back to Discord's own
+-   /// launcher when they open Plumecord's. Files a running Discord or
+-   /// launcher still holds stay until they exit, and the user is told so.
+-   fn uninstall(local: &Path, home: &Path) {
+-      crate::helper::stop();
++   fn uninstall(local: &Path, home: &Path) -> misstep::Result<()> {
+       let launcher = home.join(LAUNCHER);
+-      let pin = crate::shortcuts::pinned(home);
+-      let _ = crate::shortcuts::remove(&launcher, home);
++      let exe = env::current_exe()?;
++      if same_file(&exe, &launcher) {
++         let copy = env::temp_dir().join(format!("plumecord-uninstall-{}.exe", std::process::id()));
++         fs::copy(&exe, &copy)
++            .and_then(|_| {
++               Command::new(&copy)
++                  .arg("--wait-pid")
++                  .arg(std::process::id().to_string())
++                  .arg(UNINSTALL_ARG)
++                  .spawn()
++            })
++            .context("Plumecord couldn't start its uninstall.")?;
++         return Ok(());
++      }
+       let build = match select(local, saved_root(home).as_deref()) {
+          Selection::Start(install) => Some(install.exe),
+          Selection::NeedsPhoenix => None,
+       };
+-      let _ = startup::uninstall(&Hkcu, &launcher, build.as_deref());
++      if let Some(exe) = &build {
++         let open = running(exe);
++         let injected = open
++            .iter()
++            .any(|&(_, pid)| has_module(pid, OsStr::new(LOADER)));
++         let quit = injected
++            && ask(
++               "Discord is running with Plumecord.\n\nQuit Discord to finish uninstalling? A call \
++                you are in will end.",
++            );
++         for &(process, _) in open.iter().filter(|_| quit) {
++            unsafe { TerminateProcess(process, 0) };
++         }
++         close(open, quit);
++      }
++      let mut data: Vec<PathBuf> = plumecord_discovery::find_installs(local)
++         .iter()
++         .map(|install| crate::discord::data_dir(local, &install.dir).join(DATA))
++         .filter(|dir| dir.is_dir() && !dir.starts_with(home))
++         .collect();
++      data.sort();
++      data.dedup();
++      let keep = !data.is_empty()
++         && ask(
++            "Keep your Plumecord settings, plugins and themes?\n\nYes keeps them for a later \
++             install. No deletes them. Discord's own data stays either way.",
++         );
++      crate::helper::stop();
++      let pin = crate::shortcuts::pinned(home);
++      let _ = crate::shortcuts::remove(&launcher, home);
++      let _ = startup::uninstall(&Hkcu, &launcher, home, build.as_deref());
++      let mut left = Vec::new();
++      for dir in data
++         .into_iter()
++         .filter(|_| !keep)
++         .chain([home.to_path_buf()])
++      {
++         match fs::remove_dir_all(&dir) {
++            Err(err) if err.kind() != io::ErrorKind::NotFound => {
++               left.push(format!("{} ({err})", dir.display()));
++            },
++            _ => {},
++         }
++      }
+       let unpin = if pin.is_some() {
+          "\n\nWindows keeps a taskbar pin until you unpin it, so unpin Plumecord there."
+       } else {
+          ""
+       };
+-      match fs::remove_dir_all(home) {
+-         Err(err) if err.kind() != io::ErrorKind::NotFound => {
+-            alert(&format!(
+-               "The shortcuts are removed, but {} could not be deleted ({err}). Quit Discord and \
+-                delete it.{unpin}",
+-               home.display()
+-            ));
+-         },
+-         _ => {
+-            alert(&format!(
+-               "Plumecord is uninstalled. Discord itself was not changed.{unpin}"
+-            ));
+-         },
++      if left.is_empty() {
++         alert(&format!(
++            "Plumecord is uninstalled. Discord itself was not changed.{unpin}"
++         ));
++      } else {
++         alert(&format!(
++            "Plumecord is uninstalled, but some of its files are still in use. Quit Discord and \
++             delete these folders.\n\n{}{unpin}",
++            left.join("\n")
++         ));
+       }
++      Ok(())
+    }
+ 
+    #[cfg(test)]
+@@ -1852,5 +1943,70 @@ mod windows {
+          assert_eq!(super::running_step(false, false), super::Running::AskInject);
+          assert_eq!(super::running_step(false, true), super::Running::AskInject);
+       }
++
++      #[test]
++      fn an_unreachable_channel_starts_the_installed_release_and_logs_one_line() {
++         use std::io::{
++            Read as _,
++            Write as _,
++         };
++
++         use plumecord_discovery::compat::{
++            UPDATE_CHECK_FAILED,
++            UpdateOutcome,
++         };
++
++         let local = std::env::temp_dir().join(format!("plumecord-offline-{}", std::process::id()));
++         let home = local.join("Plumecord");
++         let _ = std::fs::remove_dir_all(&local);
++         std::fs::create_dir_all(&home).unwrap();
++         std::fs::write(home.join(super::LOADER), "MZ installed loader").unwrap();
++         let private = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++         let served = private.local_addr().unwrap().port();
++         let answering = std::thread::spawn(move || {
++            for stream in private.incoming().take(1) {
++               let mut stream = stream.unwrap();
++               let _ = stream.read(&mut [0; 4096]);
++               stream
++                  .write_all(
++                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                  )
++                  .unwrap();
++            }
++         });
++         let offline = std::net::TcpListener::bind("127.0.0.1:0")
++            .unwrap()
++            .local_addr()
++            .unwrap()
++            .port();
++         for (port, why) in [(served, "HTTP 404"), (offline, "")] {
++            let _ = std::fs::remove_file(home.join(super::LOG));
++            unsafe { std::env::set_var(super::URL_VAR, format!("http://127.0.0.1:{port}")) };
++            let started = super::prepare(&local, &home, &local.join("app"), None).unwrap();
++            assert_eq!(
++               started,
++               Some((UpdateOutcome::Failed, UPDATE_CHECK_FAILED.to_owned()))
++            );
++            let log = std::fs::read_to_string(home.join(super::LOG)).unwrap();
++            let entries = log.lines().filter(|line| {
++               line
++                  .split_once(' ')
++                  .is_some_and(|(at, _)| at.parse::<u64>().is_ok())
++            });
++            assert_eq!(entries.count(), 1, "{log}");
++            assert!(
++               log.contains("update check failed, keeping the current install"),
++               "{log}"
++            );
++            assert!(log.contains(why), "{log}");
++         }
++         unsafe { std::env::remove_var(super::URL_VAR) };
++         answering.join().unwrap();
++         assert_eq!(
++            std::fs::read(home.join(super::LOADER)).unwrap(),
++            b"MZ installed loader"
++         );
++         std::fs::remove_dir_all(local).unwrap();
++      }
+    }
+ }
+diff --git a/crates/inject/src/update.rs b/crates/inject/src/update.rs
+index 9b532241..21630640 100644
+--- a/crates/inject/src/update.rs
++++ b/crates/inject/src/update.rs
+@@ -208,6 +208,20 @@ pub fn update(home: &Path, state: &InstallState, fetch: Fetch<'_>) -> Result<Out
+    })
+ }
+ 
++pub fn install_bundled(
++   home: &Path,
++   assets: &BTreeMap<String, Vec<u8>>,
++) -> Result<Outcome, Failure> {
++   let state = load_state(&home.join(STATE)).map_err(Failure::Check)?;
++   update(home, &state, &mut |name, cap, _| {
++      assets
++         .get(name)
++         .filter(|bytes| bytes.len() <= cap)
++         .cloned()
++         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("the setup has no {name}")))
++   })
++}
++
+ #[cfg(test)]
+ mod tests {
+    use std::collections::BTreeMap;
+@@ -426,4 +440,51 @@ mod tests {
+       assert!(!launcher_owned(&path("plugins/state.json")));
+       assert!(!launcher_owned(&path("plumecord.dll")));
+    }
++
++   #[test]
++   fn a_setup_installs_its_signed_release_into_an_empty_home() {
++      let home = std::env::temp_dir().join(format!("plumecord-setup-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&home);
++      fs::create_dir_all(&home).unwrap();
++      let fresh = InstallState {
++         serial: 0,
++         version: semver::Version::new(0, 0, 0),
++         ..state()
++      };
++      fs::write(home.join(STATE), serde_json::to_vec(&fresh).unwrap()).unwrap();
++      let mut assets = BTreeMap::from([
++         ("manifest.json".to_owned(), FIRST.as_bytes().to_vec()),
++         (
++            "manifest.json.minisig".to_owned(),
++            FIRST_SIGNED.as_bytes().to_vec(),
++         ),
++         ("plumecord.dll".to_owned(), b"MZ forged".to_vec()),
++         ("plugins_2Fhello.js".to_owned(), PLUGIN.to_vec()),
++      ]);
++      assert!(matches!(
++         install_bundled(&home, &assets),
++         Err(Failure::Check(_))
++      ));
++      assert!(!home.join("plumecord.dll").exists());
++      assets.insert("plumecord.dll".to_owned(), LOADER.to_vec());
++      assert!(matches!(
++         install_bundled(&home, &assets),
++         Ok(Outcome::Updated { launcher: false })
++      ));
++      assert_eq!(fs::read(home.join("plumecord.dll")).unwrap(), LOADER);
++      assert_eq!(
++         fs::read(home.join("plugins").join("hello.js")).unwrap(),
++         PLUGIN
++      );
++      let installed = load_state(&home.join(STATE)).unwrap();
++      assert_eq!(
++         (installed.serial, installed.version.to_string()),
++         (1, "0.1.0-alpha.1".to_owned())
++      );
++      assert!(matches!(
++         install_bundled(&home, &assets),
++         Ok(Outcome::Current)
++      ));
++      fs::remove_dir_all(home).unwrap();
++   }
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index cc4a0b85..8528b821 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1936,7 +1936,7 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
+ 
+ #[cfg(windows)]
+ fn turn_off_discord_startup() {
+-   match phoenix_ui_desktop::turn_off_discord_startup() {
++   match phoenix_ui_desktop::turn_off_discord_startup(managed::install_dir()) {
+       Ok(()) => phoenix_ui_desktop::toast("Discord no longer opens on its own when you sign in."),
+       Err(err) => {
+          phoenix_ui_desktop::toast(&format!("Couldn't turn off Discord's own startup: {err}"));
+diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
+index 0b5184df..636b42e5 100644
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -287,7 +287,7 @@ pub fn discord_startup() -> DiscordStartup {
+    })
+ }
+ 
+-pub fn turn_off_discord_startup() -> Result<(), Error> {
++pub fn turn_off_discord_startup(home: Option<&std::path::Path>) -> Result<(), Error> {
+    let name = discord_run_name().ok_or_else(|| {
+       Error::Platform {
+          message: "this Discord's name is unknown".to_owned(),
+@@ -296,7 +296,7 @@ pub fn turn_off_discord_startup() -> Result<(), Error> {
+    let now = SystemTime::now()
+       .duration_since(UNIX_EPOCH)
+       .unwrap_or_default();
+-   startup::turn_off_discord_startup(&hkcu::Hkcu, &name, now).map_err(|err| {
++   startup::turn_off_discord_startup(&hkcu::Hkcu, &name, now, home).map_err(|err| {
+       Error::Platform {
+          message: format!("StartupApproved: {err}"),
+       }

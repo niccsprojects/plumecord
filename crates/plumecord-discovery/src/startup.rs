@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 pub const LOGIN_ARG: &str = "--login";
 pub const HELPER_ARG: &str = "--helper";
@@ -13,6 +17,9 @@ pub const APPROVED_KEY: &str =
 pub const RUN_VALUE: &str = "Plumecord";
 pub const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
 pub const APP_ID_KEY: &str = r"Software\Classes\AppUserModelId\Plumecord.Plumecord";
+pub const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Plumecord";
+pub const UNINSTALL_ARG: &str = "--uninstall";
+pub const STARTUP_RECORD: &str = "discord-startup.json";
 pub const ALWAYS_KEY: &str = "always_with_plumecord";
 pub const SHORTCUT_FILE: &str = "shortcut-name.txt";
 pub const DEFAULT_SHORTCUT: &str = "Plumecord";
@@ -33,6 +40,7 @@ const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 pub enum Value {
     Text(String),
     Binary(Vec<u8>),
+    Dword(u32),
 }
 
 pub trait Registry {
@@ -67,14 +75,60 @@ pub fn discord_startup(registry: &impl Registry, name: &str) -> DiscordStartup {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct TurnedOff {
+    before: Option<Vec<u8>>,
+    wrote: Vec<u8>,
+}
+
+fn startup_record(home: &Path) -> BTreeMap<String, TurnedOff> {
+    fs::read(home.join(STARTUP_RECORD))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 pub fn turn_off_discord_startup(
     registry: &impl Registry,
     name: &str,
     since_unix: Duration,
+    home: Option<&Path>,
 ) -> io::Result<()> {
+    let before = match registry.get(APPROVED_KEY, name) {
+        Some(Value::Binary(state)) => Some(state),
+        _ => None,
+    };
     let mut state = vec![3, 0, 0, 0];
     state.extend(filetime(since_unix).to_le_bytes());
-    registry.set(APPROVED_KEY, name, &Value::Binary(state))
+    registry.set(APPROVED_KEY, name, &Value::Binary(state.clone()))?;
+    let Some(home) = home else {
+        return Ok(());
+    };
+    let mut record = startup_record(home);
+    record
+        .entry(name.to_owned())
+        .and_modify(|off| off.wrote.clone_from(&state))
+        .or_insert(TurnedOff {
+            before,
+            wrote: state,
+        });
+    fs::write(
+        home.join(STARTUP_RECORD),
+        serde_json::to_vec(&record).map_err(io::Error::other)?,
+    )
+}
+
+pub fn restore_discord_startup(registry: &impl Registry, home: &Path) -> io::Result<()> {
+    for (name, off) in startup_record(home) {
+        if registry.get(APPROVED_KEY, &name) != Some(Value::Binary(off.wrote)) {
+            continue;
+        }
+        match off.before {
+            Some(state) => registry.set(APPROVED_KEY, &name, &Value::Binary(state))?,
+            None => registry.delete(APPROVED_KEY, &name)?,
+        }
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -95,6 +149,38 @@ pub fn sync_run_entry(registry: &impl Registry, launcher: &Path) -> io::Result<(
         return Ok(());
     }
     registry.set(RUN_KEY, RUN_VALUE, &wanted)
+}
+
+#[must_use]
+pub fn uninstall_entry(launcher: &Path, home: &Path, version: &str) -> [(&'static str, Value); 8] {
+    let text = |value: String| Value::Text(value);
+    [
+        ("DisplayName", text(DEFAULT_SHORTCUT.to_owned())),
+        ("DisplayVersion", text(version.to_owned())),
+        ("Publisher", text("Plumecord contributors".to_owned())),
+        ("DisplayIcon", text(launcher.display().to_string())),
+        ("InstallLocation", text(home.display().to_string())),
+        (
+            "UninstallString",
+            text(format!("\"{}\" {UNINSTALL_ARG}", launcher.display())),
+        ),
+        ("NoModify", Value::Dword(1)),
+        ("NoRepair", Value::Dword(1)),
+    ]
+}
+
+pub fn sync_uninstall_entry(
+    registry: &impl Registry,
+    launcher: &Path,
+    home: &Path,
+    version: &str,
+) -> io::Result<()> {
+    for (name, value) in uninstall_entry(launcher, home, version) {
+        if registry.get(UNINSTALL_KEY, name).as_ref() != Some(&value) {
+            registry.set(UNINSTALL_KEY, name, &value)?;
+        }
+    }
+    Ok(())
 }
 
 fn channel_root(build_exe: &Path) -> Option<&Path> {
@@ -165,12 +251,15 @@ pub fn release_links(
 pub fn uninstall(
     registry: &impl Registry,
     launcher: &Path,
+    home: &Path,
     build_exe: Option<&Path>,
 ) -> io::Result<()> {
     let run = registry.delete(RUN_KEY, RUN_VALUE);
     let app_id = registry.delete_key(APP_ID_KEY);
     let links = release_links(registry, launcher, build_exe);
-    run.and(app_id).and(links)
+    let startup = restore_discord_startup(registry, home);
+    let entry = registry.delete_key(UNINSTALL_KEY);
+    run.and(app_id).and(links).and(startup).and(entry)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,7 +414,7 @@ mod tests {
         let run = text(r#""C:\Discord\Discord.exe" --processStart Discord.exe"#);
         let fake = Fake::with(&[(RUN_KEY, "Discord", run.clone())]);
         let now = Duration::from_hours(500_000);
-        turn_off_discord_startup(&fake, "Discord", now).unwrap();
+        turn_off_discord_startup(&fake, "Discord", now, None).unwrap();
         let Some(Value::Binary(state)) = fake.get(APPROVED_KEY, "Discord") else {
             panic!("no StartupApproved value");
         };
@@ -426,7 +515,7 @@ mod tests {
             (APP_ID_KEY, "DisplayName", text("Plumecord")),
             (LINK_KEY, "", text(&claimed_command(launcher))),
         ]);
-        uninstall(&fake, launcher, Some(&build)).unwrap();
+        uninstall(&fake, launcher, dir.path(), Some(&build)).unwrap();
         assert_eq!(fake.get(RUN_KEY, RUN_VALUE), None);
         assert_eq!(fake.get(APP_ID_KEY, "DisplayName"), None);
         assert_eq!(
@@ -436,7 +525,65 @@ mod tests {
         assert_eq!(fake.get(RUN_KEY, "Discord"), Some(discord_run));
         assert_eq!(fake.get(APPROVED_KEY, "Discord"), Some(approved));
         assert_eq!(fake.keys().len(), 3);
-        uninstall(&Fake::default(), launcher, None).unwrap();
+        uninstall(&Fake::default(), launcher, dir.path(), None).unwrap();
+    }
+
+    #[test]
+    fn uninstall_gives_discord_its_startup_back_only_while_nobody_changed_it() {
+        let home = tempfile::tempdir().unwrap();
+        let launcher = Path::new(LAUNCHER);
+        let run = text(r#""C:\Discord\Discord.exe" --processStart Discord.exe"#);
+        let enabled = Value::Binary(vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let fake = Fake::with(&[
+            (RUN_KEY, "Discord", run.clone()),
+            (RUN_KEY, "DiscordCanary", run.clone()),
+            (APPROVED_KEY, "DiscordCanary", enabled.clone()),
+        ]);
+        let now = Duration::from_hours(500_000);
+        turn_off_discord_startup(&fake, "Discord", now, Some(home.path())).unwrap();
+        turn_off_discord_startup(&fake, "DiscordCanary", now, Some(home.path())).unwrap();
+        turn_off_discord_startup(&fake, "DiscordCanary", now * 2, Some(home.path())).unwrap();
+        assert_eq!(discord_startup(&fake, "Discord"), DiscordStartup::Off);
+        uninstall(&fake, launcher, home.path(), None).unwrap();
+        assert_eq!(fake.get(APPROVED_KEY, "Discord"), None);
+        assert_eq!(fake.get(APPROVED_KEY, "DiscordCanary"), Some(enabled));
+        assert_eq!(
+            discord_startup(&fake, "Discord"),
+            DiscordStartup::On(r#""C:\Discord\Discord.exe" --processStart Discord.exe"#.to_owned())
+        );
+        assert_eq!(fake.get(RUN_KEY, "Discord"), Some(run));
+
+        turn_off_discord_startup(&fake, "Discord", now, Some(home.path())).unwrap();
+        let user = Value::Binary(vec![3, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9]);
+        fake.set(APPROVED_KEY, "Discord", &user).unwrap();
+        uninstall(&fake, launcher, home.path(), None).unwrap();
+        assert_eq!(fake.get(APPROVED_KEY, "Discord"), Some(user));
+    }
+
+    #[test]
+    fn the_installed_apps_entry_is_written_once_and_removed_on_uninstall() {
+        let home = tempfile::tempdir().unwrap();
+        let launcher = Path::new(LAUNCHER);
+        let fake = Fake::default();
+        sync_uninstall_entry(&fake, launcher, home.path(), "0.1.0-beta.1").unwrap();
+        assert_eq!(
+            fake.get(UNINSTALL_KEY, "UninstallString"),
+            Some(text(&format!("\"{LAUNCHER}\" --uninstall")))
+        );
+        assert_eq!(
+            fake.get(UNINSTALL_KEY, "DisplayName"),
+            Some(text("Plumecord"))
+        );
+        assert_eq!(fake.get(UNINSTALL_KEY, "NoModify"), Some(Value::Dword(1)));
+        assert_eq!(fake.keys().len(), 8);
+        sync_uninstall_entry(&fake, launcher, home.path(), "0.1.0-beta.2").unwrap();
+        assert_eq!(
+            fake.get(UNINSTALL_KEY, "DisplayVersion"),
+            Some(text("0.1.0-beta.2"))
+        );
+        assert_eq!(fake.keys().len(), 8);
+        uninstall(&fake, launcher, home.path(), None).unwrap();
+        assert_eq!(fake.keys(), Vec::<(String, String)>::new());
     }
 
     #[test]

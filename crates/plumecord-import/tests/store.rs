@@ -49,7 +49,6 @@ fn pending(plugins: &[(&str, Plugin)]) -> State {
                 .iter()
                 .map(|(name, plugin)| ((*name).to_owned(), plugin.clone()))
                 .collect(),
-            themes: Vec::new(),
         },
     }
 }

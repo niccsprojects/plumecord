@@ -34,7 +34,7 @@ fn urls_are_built_only_from_known_parts() {
     for &(name, _) in NAMES {
         let url = image_url("Apple", name).expect(name);
         assert!(url.starts_with(&format!("https://{HOST}/")), "{url}");
-        assert!(plumecord_themes::imports::allowed(&url).is_ok(), "{url}");
+        assert!(plumecord_themes::link::allowed(&url).is_ok(), "{url}");
     }
 }
 

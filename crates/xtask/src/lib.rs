@@ -48,6 +48,8 @@ pub enum Command {
     Sign(SignArgs),
     #[command(about = "Assemble release artifacts")]
     Dist(DistArgs),
+    #[command(about = "Pack the signed release into Plumecord-Setup.exe")]
+    Setup(SetupArgs),
     #[command(about = "Check commit messages against the convention")]
     Commits(CommitsArgs),
     #[command(about = "Scaffold a module under modules/")]
@@ -303,6 +305,15 @@ pub struct SignArgs {
     pub password_file: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    #[arg(
+        long,
+        help = "The dist directory holding a signed release/, default dist"
+    )]
+    pub dist: Option<PathBuf>,
+}
+
 fn parse_channel(value: &str) -> Result<Channel, String> {
     match value {
         "alpha" => Ok(Channel::Alpha),
@@ -452,6 +463,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Manifest(args) => release::manifest_command(args),
         Command::Sign(args) => release::sign_command(args),
         Command::Dist(args) => dist::dist(args, &plumecord_update::TrustStore::pinned()),
+        Command::Setup(args) => release::setup_command(args),
         Command::Commits(args) => commits::run(&args.range),
         Command::NewModule(args) => new_module::run(args),
         Command::Module(ModuleCmd::Check) => module::check(),

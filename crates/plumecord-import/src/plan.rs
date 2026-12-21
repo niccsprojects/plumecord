@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::convert::{Chosen, Skip, Specs, convert};
 use crate::locate::Kind;
-use crate::read::{Plugin, Setup, Theme};
+use crate::read::{Plugin, Setup};
 use crate::reasons::{is_internal, reason};
 
 pub const LOGGER: &str = "MessageLogger";
@@ -56,7 +56,6 @@ pub struct Change {
 pub struct Pending {
     pub source: Option<Kind>,
     pub plugins: BTreeMap<String, Plugin>,
-    pub themes: Vec<Theme>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +71,6 @@ pub struct Plan {
     pub confirm: Vec<Change>,
     pub settings: BTreeMap<String, BTreeMap<String, Chosen>>,
     pub pending: Pending,
-    pub downloads: Vec<String>,
     pub report: Vec<Section>,
 }
 
@@ -248,7 +246,6 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
                 source: Some(setup.kind),
                 ..Pending::default()
             },
-            downloads: Vec::new(),
             report: Vec::new(),
         },
         lines: Default::default(),

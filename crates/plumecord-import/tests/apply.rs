@@ -64,7 +64,6 @@ fn plan(changes: Vec<Change>, confirm: Vec<Change>) -> Plan {
         confirm,
         settings: BTreeMap::new(),
         pending: Pending::default(),
-        downloads: Vec::new(),
         report: Vec::new(),
     }
 }

@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:09:15 +0100
+Subject: [PATCH] fix(window): keep repeated minimizes from GPUI so restored
+ windows draw
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/ui-desktop/src/lib.rs      |   1 +
+ crates/ui-desktop/src/minimize.rs | 184 ++++++++++++++++++++++++++++++
+ crates/ui-desktop/src/webview.rs  |   1 +
+ 3 files changed, 186 insertions(+)
+ create mode 100644 crates/ui-desktop/src/minimize.rs
+
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index 1596b0c3..44f11693 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -9,6 +9,7 @@
+ 
+ #[cfg(target_os = "linux")] mod linux;
+ #[cfg(target_os = "macos")] mod macos;
++#[cfg(windows)] mod minimize;
+ #[cfg(windows)] mod webview;
+ #[cfg(windows)] pub use webview::alt_gr_down;
+ #[cfg(windows)] mod windows;
+diff --git a/crates/ui-desktop/src/minimize.rs b/crates/ui-desktop/src/minimize.rs
+new file mode 100644
+index 00000000..875d0a0b
+--- /dev/null
++++ b/crates/ui-desktop/src/minimize.rs
+@@ -0,0 +1,184 @@
++use std::{
++   cell::RefCell,
++   ffi::c_void,
++   ptr,
++};
++
++const WM_SIZE: u32 = 0x0005;
++const WM_NCDESTROY: u32 = 0x0082;
++const SIZE_MINIMIZED: usize = 1;
++const GWLP_WNDPROC: i32 = -4;
++const REMEMBERED: usize = 64;
++
++type Handle = *mut c_void;
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn GetClassNameW(window: Handle, name: *mut u16, len: i32) -> i32;
++   fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
++   fn CallWindowProcW(
++      proc: isize,
++      window: Handle,
++      message: u32,
++      wparam: usize,
++      lparam: isize,
++   ) -> isize;
++   fn DefWindowProcW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Step {
++   Pass,
++   Minimized,
++   Restored { repeats: u32 },
++   Repeat { first: bool },
++}
++
++#[derive(Default)]
++struct Sizes {
++   minimized: bool,
++   repeats:   u32,
++}
++
++impl Sizes {
++   const fn size(&mut self, wparam: usize) -> Step {
++      match (wparam == SIZE_MINIMIZED, self.minimized) {
++         (true, true) => {
++            self.repeats = self.repeats.saturating_add(1);
++            Step::Repeat {
++               first: self.repeats == 1,
++            }
++         },
++         (true, false) => {
++            self.minimized = true;
++            Step::Minimized
++         },
++         (false, true) => {
++            let repeats = self.repeats;
++            self.minimized = false;
++            self.repeats = 0;
++            Step::Restored { repeats }
++         },
++         (false, false) => Step::Pass,
++      }
++   }
++}
++
++struct Seen {
++   window: Handle,
++   proc:   Option<isize>,
++   sizes:  Sizes,
++}
++
++thread_local! {
++   static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
++}
++
++pub fn guard(window: Handle) {
++   if window.is_null() {
++      return;
++   }
++   let known = SEEN
++      .try_with(|seen| {
++         seen.try_borrow().map_or(true, |seen| {
++            seen.iter().any(|known| ptr::eq(known.window, window))
++         })
++      })
++      .unwrap_or(true);
++   if known {
++      return;
++   }
++   let ours = (size_guard as *const () as usize).cast_signed();
++   let proc = is_gpui(window)
++      .then(|| unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, ours) })
++      .filter(|&old| old != 0);
++   let _ = SEEN.try_with(|seen| {
++      let Ok(mut seen) = seen.try_borrow_mut() else {
++         return;
++      };
++      if seen.len() >= REMEMBERED {
++         seen.retain(|known| known.proc.is_some());
++      }
++      seen.push(Seen {
++         window,
++         proc,
++         sizes: Sizes::default(),
++      });
++   });
++}
++
++fn is_gpui(window: Handle) -> bool {
++   let mut class = [0u16; 32];
++   let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), 32) };
++   usize::try_from(len).is_ok_and(|len| {
++      class[..len.min(32)]
++         .iter()
++         .copied()
++         .eq("Zed::Window".encode_utf16())
++   })
++}
++
++unsafe extern "system" fn size_guard(
++   window: Handle,
++   message: u32,
++   wparam: usize,
++   lparam: isize,
++) -> isize {
++   let found = SEEN
++      .try_with(|seen| {
++         let mut seen = seen.try_borrow_mut().ok()?;
++         let at = seen
++            .iter()
++            .position(|known| ptr::eq(known.window, window))?;
++         let proc = seen[at].proc?;
++         let step = if message == WM_SIZE {
++            seen[at].sizes.size(wparam)
++         } else {
++            Step::Pass
++         };
++         if message == WM_NCDESTROY {
++            seen.swap_remove(at);
++         }
++         Some((proc, step))
++      })
++      .ok()
++      .flatten();
++   let Some((proc, step)) = found else {
++      return unsafe { DefWindowProcW(window, message, wparam, lparam) };
++   };
++   match step {
++      Step::Repeat { first } => {
++         if first {
++            log::warn!(
++               "window: Windows sent another minimize while minimized, kept from GPUI so the \
++                window still draws on restore"
++            );
++         }
++         return 0;
++      },
++      Step::Minimized => log::info!("window: minimized"),
++      Step::Restored { repeats } => {
++         log::info!("window: restored ({repeats} repeated minimizes held back)");
++      },
++      Step::Pass => {},
++   }
++   unsafe { CallWindowProcW(proc, window, message, wparam, lparam) }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_second_minimize_never_reaches_gpui_until_a_restore() {
++      let mut sizes = Sizes::default();
++      assert_eq!(sizes.size(SIZE_RESTORED), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Repeat { first: true });
++      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Repeat { first: false });
++      assert_eq!(sizes.size(SIZE_MAXIMIZED), Step::Restored { repeats: 2 });
++      assert_eq!(sizes.size(SIZE_RESTORED), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_RESTORED), Step::Restored { repeats: 0 });
++   }
++}
+diff --git a/crates/ui-desktop/src/webview.rs b/crates/ui-desktop/src/webview.rs
+index 4c016657..850c1688 100644
+--- a/crates/ui-desktop/src/webview.rs
++++ b/crates/ui-desktop/src/webview.rs
+@@ -82,6 +82,7 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
+       // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
+       // which the hook may rewrite before the thread dispatches it.
+       let msg = unsafe { &mut *(lparam as *mut Msg) };
++      crate::minimize::guard(msg.hwnd);
+       if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam) {
+          // Taken: Discord gets nothing to dispatch.
+          msg.message = WM_NULL;
