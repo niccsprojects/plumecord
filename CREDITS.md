@@ -87,13 +87,17 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Keep image links | ImageLink | Kyuuhachi, Sqaaakoi |
 | Load missing replies | ValidReply | newwares |
 | Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
+| More in role menus | BetterRoleContext | Vendicated, goodbee, NightmareSan |
 | Mutual groups | MutualGroupDMs | amia |
 | No mosaic | NoMosaic | AutumnVN |
+| Owner crown | ForceOwnerCrown | D3SOX, Nickyux |
+| Platform icons | PlatformIndicators | kemo, sunnie, Nuckyz, Vendicated |
 | Quick mention | QuickMention | kemo |
 | Quick reply | QuickReply | fawn, Vendicated, pylix |
 | Quieter Spotify embeds | FixSpotifyEmbeds | Vendicated |
 | Relationship notifier | RelationshipNotifier | nick |
 | Reply timestamps | ReplyTimestamp | Kyuuhachi |
+| Round status dots | ColorSighted | lewisakura |
 | Search engine | ReplaceGoogleSearch | Moxxie, Ethan |
 | Server info | ServerInfo | Vendicated, Nuckyz |
 | Show all message buttons | ShowAllMessageButtons | Nuckyz |

@@ -634,6 +634,80 @@ scenario!(turning_hide_media_off_gives_everything_back, |app| {
     assert!(app.edited().expect("and hidden again").files().is_empty());
 });
 
+const LOGGER: &str = "message-logger";
+
+fn comes_back_deleted(app: &App, toggles: [(&str, &'static str); 2], hide: &str) -> Vec<Received> {
+    let server = app.server();
+    let channel = server.channel().open().id();
+    let at = |id| Message::new(id).in_server(server).in_channel(channel);
+    let message = at(50).saying("spoiler").file("cat.png");
+    app.cache(&message);
+    for (plugin, toggle) in toggles {
+        app.setting_of(plugin, toggle).switch(true);
+    }
+    app.gateway(Event::MessageCreate, &message);
+    row(app, hide).press(&message);
+    let _ = app.took();
+    assert!(
+        app.receive(Event::MessageDelete, &message).is_none(),
+        "the logger keeps it"
+    );
+    let _ = app.took();
+
+    let page = json!([json_of(&at(60)), json_of(&at(40))]);
+    let read: Vec<Value> = app.reads(Read::Messages { channel }, &page);
+    let ids = read.iter().map(|message| &message["id"]).collect::<Vec<_>>();
+    assert_eq!(ids, ["60", "50", "40"], "the logger puts it back");
+    app.elapse(Duration::from_secs(1));
+    app.took()
+}
+
+const ACTIONS: &str = "message-actions";
+const LOGS: (&str, &str) = (LOGGER, "MessageLogger");
+
+scenario!(hidden_message_stays_hidden_when_deleted_logger_first, beside: LOGGER, |app| {
+    let taken = comes_back_deleted(app, [LOGS, (ACTIONS, "HideMessages")], "Hide message");
+    assert!(gone(&taken, 50));
+});
+
+scenario!(hidden_message_stays_hidden_when_deleted_logger_last, beside: LOGGER, |app| {
+    let taken = comes_back_deleted(app, [(ACTIONS, "HideMessages"), LOGS], "Hide message");
+    assert!(gone(&taken, 50));
+});
+
+scenario!(hidden_media_stays_hidden_when_deleted_logger_first, beside: LOGGER, |app| {
+    let taken = comes_back_deleted(app, [LOGS, (ACTIONS, "HideMedia")], "Hide media");
+    assert!(gone(&taken, 50) && taken.iter().all(|message| message.files().is_empty()));
+});
+
+scenario!(hidden_media_stays_hidden_when_deleted_logger_last, beside: LOGGER, |app| {
+    let taken = comes_back_deleted(app, [(ACTIONS, "HideMedia"), LOGS], "Hide media");
+    assert!(gone(&taken, 50) && taken.iter().all(|message| message.files().is_empty()));
+});
+
+scenario!(what_returns_after_a_delete_or_an_edit_is_hidden_again, |app| {
+    app.setting("HideMessages").switch(true);
+    app.setting("HideMedia").switch(true);
+    let message = Message::new(50);
+    let media = Message::new(60).file("cat.png");
+    row(app, "Hide message").press(&message);
+    row(app, "Hide media").press(&media);
+
+    app.gateway(Event::MessageUpdate, &Message::new(60));
+    let _ = app.took();
+    app.elapse(Duration::from_millis(600));
+    let taken = app.took();
+    assert!(gone(&taken, 60), "a file removed by an edit can be put back");
+    assert!(taken.iter().all(|message| message.files().is_empty()));
+
+    for (id, deleted) in [(50, &message), (60, &media)] {
+        app.gateway(Event::MessageDelete, deleted);
+        let _ = app.took();
+        app.elapse(Duration::from_secs(1));
+        assert!(gone(&app.took(), id), "a missed delete can be put back");
+    }
+});
+
 scenario!(nothing_is_sent_to_discord, |app| {
     app.setting("HideMessages").switch(true);
     app.setting("HideMedia").switch(true);

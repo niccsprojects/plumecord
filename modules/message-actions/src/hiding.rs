@@ -26,6 +26,7 @@ pub const NO_BUTTON: &str = "hidePopoverButton";
 const MAX_MEDIA: usize = 500;
 const MAX_COPIES: usize = 200;
 const SETTLE_MS: [u32; 2] = [100, 500];
+const DELETED_MS: [u32; 2] = [500, 2_000];
 const SILENT: u64 = 1 << 12;
 const SNAPSHOTS: &str = "message_snapshots";
 const MEDIA: [&str; 3] = ["attachments", "embeds", "sticker_items"];
@@ -186,7 +187,12 @@ pub fn message_hooks() -> Result<Hooks, String> {
 
 pub fn media_hooks() -> Result<Hooks, String> {
     let hooks = Hooks {
-        _events: watch(&[(Hook::MediaUpdate, Event::MessageUpdate.name())]).ok_or(NO_EVENTS)?,
+        _events: watch(&[
+            (Hook::MediaUpdate, Event::MessageUpdate.name()),
+            (Hook::MediaDelete, Event::MessageDelete.name()),
+            (Hook::MediaBulk, Event::MessageDeleteBulk.name()),
+        ])
+        .ok_or(NO_EVENTS)?,
         _history: history(Hook::MediaPage),
         _rows: vec![
             message_row(Hook::HideMedia, "Hide media", "Image")?,
@@ -354,31 +360,55 @@ pub fn messages_off() {
     }
 }
 
-pub fn message_changed(payload: &Payload) {
+pub async fn message_changed(payload: &Payload) {
     let Some(id) = payload.id() else {
         return;
     };
     if let Some(spot) = lists(|_, lists| lists.messages.get(id)).flatten() {
         drop_copy(id);
         take_off(&[spot]);
+        keep_off(&[spot], SETTLE_MS).await;
     }
 }
 
-pub fn message_deleted(payload: &Payload) {
-    if let Some(id) = payload.id() {
-        drop_copy(id);
-    }
-    for id in items(&payload.json(), "ids")
-        .iter()
-        .filter_map(Json::unsigned)
-    {
-        drop_copy(id);
+fn deleted_ids(payload: &Payload) -> Vec<u64> {
+    let bulk = items(&payload.json(), "ids");
+    payload
+        .id()
+        .into_iter()
+        .chain(bulk.iter().filter_map(Json::unsigned))
+        .collect()
+}
+
+pub async fn message_deleted(payload: &Payload) {
+    let ids = deleted_ids(payload);
+    ids.iter().copied().for_each(drop_copy);
+    let hidden = lists(|_, lists| {
+        ids.iter()
+            .filter_map(|id| lists.messages.get(*id))
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    if !hidden.is_empty() {
+        keep_off(&hidden, DELETED_MS).await;
     }
 }
 
-async fn settle(toggle: Toggle, again: impl Fn()) {
+async fn keep_off(spots: &[Spot], waits: [u32; 2]) {
+    settle(Toggle::HideMessages, waits, || {
+        let still = spots
+            .iter()
+            .copied()
+            .filter(|spot| hides_message(spot.id))
+            .collect::<Vec<_>>();
+        take_off(&still);
+    })
+    .await;
+}
+
+async fn settle(toggle: Toggle, waits: [u32; 2], again: impl Fn()) {
     let user = current_user();
-    for wait in SETTLE_MS {
+    for wait in waits {
         sleep(wait).await;
         if !is_on(toggle) || current_user() != user {
             return;
@@ -408,15 +438,7 @@ pub async fn messages_page(request: &Request, body: &Body) {
     if found.is_empty() {
         return;
     }
-    settle(Toggle::HideMessages, || {
-        let still = found
-            .iter()
-            .copied()
-            .filter(|spot| hides_message(spot.id))
-            .collect::<Vec<_>>();
-        take_off(&still);
-    })
-    .await;
+    keep_off(&found, SETTLE_MS).await;
     say_once(
         Level::Info,
         "hide: kept messages hidden in a channel that was opened, told once",
@@ -467,37 +489,29 @@ fn object(kept: &[(&str, String)]) -> String {
 }
 
 fn strip(spot: Spot, kept: &Json) -> bool {
-    let emptied = media(kept)
-        .into_iter()
-        .filter_map(|(key, value)| {
-            if key != SNAPSHOTS {
-                return Some((key, "[]".to_owned()));
-            }
-            let copy = Json::parse(&format!("{{\"{SNAPSHOTS}\":{value}}}"))?;
-            for message in forwarded(&copy) {
-                for key in MEDIA {
-                    if message.get(key).is_some() {
-                        message.set(key, "[]");
-                    }
+    let mut emptied = MEDIA.map(|key| format!("\"{key}\":[]")).to_vec();
+    if let Some(snapshots) = kept.get(SNAPSHOTS)
+        && let Some(copy) = Json::parse(&format!("{{\"{SNAPSHOTS}\":{}}}", snapshots.to_text()))
+    {
+        for message in forwarded(&copy) {
+            for key in MEDIA {
+                if message.get(key).is_some() {
+                    message.set(key, "[]");
                 }
             }
-            Some((key, copy.get(SNAPSHOTS)?.to_text()))
-        })
-        .collect::<Vec<_>>();
-    if emptied.is_empty() {
-        return true;
+        }
+        if let Some(snapshots) = copy.get(SNAPSHOTS) {
+            emptied.push(format!("\"{SNAPSHOTS}\":{}", snapshots.to_text()));
+        }
     }
-    update(
-        spot,
-        &fields(emptied.iter().map(|(key, value)| (*key, value.as_str()))),
-    )
+    update(spot, &emptied.join(","))
 }
 
-fn kept_media() -> Vec<(Spot, Json)> {
+fn kept_of(spots: impl IntoIterator<Item = Spot>) -> Vec<(Spot, Json)> {
     lists(|user, lists| {
-        lists
-            .media
-            .spots()
+        spots
+            .into_iter()
+            .filter(|spot| lists.media.contains(spot.id))
             .filter_map(|spot| {
                 let kept = storage::get(&kept_key(user, spot.id))?;
                 Some((spot, Json::parse(&kept)?))
@@ -505,6 +519,10 @@ fn kept_media() -> Vec<(Spot, Json)> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+fn kept_media() -> Vec<(Spot, Json)> {
+    kept_of(lists(|_, lists| lists.media.spots().collect::<Vec<_>>()).unwrap_or_default())
 }
 
 fn give_back(spot: Spot, kept: &Json) -> bool {
@@ -630,12 +648,32 @@ fn refresh(spot: Spot, message: &Json) {
     });
 }
 
-pub fn media_changed(payload: &Payload) {
+pub async fn media_changed(payload: &Payload) {
     if let Some(spot) = media_spot(payload.id()) {
-        let message = payload.json();
-        refresh(spot, &message);
-        strip(spot, &message);
+        refresh(spot, &payload.json());
+        strip_kept(&[spot]);
+        keep_stripped(&[spot], SETTLE_MS).await;
     }
+}
+
+pub async fn media_deleted(payload: &Payload) {
+    let hidden = deleted_ids(payload)
+        .into_iter()
+        .filter_map(|id| media_spot(Some(id)))
+        .collect::<Vec<_>>();
+    if !hidden.is_empty() {
+        keep_stripped(&hidden, DELETED_MS).await;
+    }
+}
+
+fn strip_kept(spots: &[Spot]) {
+    for (spot, kept) in kept_of(spots.iter().copied()) {
+        strip(spot, &kept);
+    }
+}
+
+async fn keep_stripped(spots: &[Spot], waits: [u32; 2]) {
+    settle(Toggle::HideMedia, waits, || strip_kept(spots)).await;
 }
 
 pub async fn media_page(body: &Body) {
@@ -649,14 +687,7 @@ pub async fn media_page(body: &Body) {
     if found.is_empty() {
         return;
     }
-    settle(Toggle::HideMedia, || {
-        for (spot, kept) in kept_media() {
-            if found.contains(&spot) {
-                strip(spot, &kept);
-            }
-        }
-    })
-    .await;
+    keep_stripped(&found, SETTLE_MS).await;
     say_once(
         Level::Info,
         "hide media: kept media hidden in a channel that was opened, told once",

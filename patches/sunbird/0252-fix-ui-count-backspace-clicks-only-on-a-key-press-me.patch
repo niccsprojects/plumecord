@@ -1,0 +1,768 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:36:29 +0100
+Subject: [PATCH] fix(ui): count backspace clicks only on a key press meant for
+ them
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/backspace.rs      | 330 +++++++++++++++++++
+ crates/runtime-desktop/src/ctrl_enter.rs     |  37 ++-
+ crates/runtime-desktop/src/double_click.rs   |  50 ++-
+ crates/runtime-desktop/src/gpui_shortcuts.rs |  42 +++
+ crates/runtime-desktop/src/holds.rs          |   4 +-
+ crates/runtime-desktop/src/lib.rs            |   2 +
+ crates/runtime-desktop/src/modal.rs          |  26 ++
+ crates/runtime-desktop/src/os.rs             |   8 +-
+ crates/runtime-desktop/src/pin_confirm.rs    |   3 +
+ crates/ui-desktop/src/lib.rs                 |   1 +
+ crates/ui-desktop/src/minimize.rs            |  22 ++
+ 11 files changed, 502 insertions(+), 23 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/backspace.rs
+
+diff --git a/crates/runtime-desktop/src/backspace.rs b/crates/runtime-desktop/src/backspace.rs
+new file mode 100644
+index 00000000..85630148
+--- /dev/null
++++ b/crates/runtime-desktop/src/backspace.rs
+@@ -0,0 +1,330 @@
++use std::{
++   cell::RefCell,
++   ffi::c_void,
++};
++
++use crate::{
++   composer,
++   ctrl_enter::{
++      self,
++      Focus,
++   },
++   double_click,
++   gpui_shortcuts,
++   modal,
++   os::{
++      DesktopOs,
++      Os,
++   },
++   pin_confirm,
++};
++
++const EDITS: usize = 32;
++
++type Activation = (usize, u32);
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Input {
++   Backspace {
++      alone: bool,
++   },
++   Up,
++   Enter,
++   Other,
++}
++
++#[derive(Default)]
++struct Press(Option<(usize, Activation)>);
++
++impl Press {
++   fn input(
++      &mut self,
++      input: Input,
++      window: usize,
++      activation: Option<Activation>,
++      down: bool,
++      nothing_to_erase: impl FnOnce() -> bool,
++   ) {
++      let here = activation.map(|activation| (window, activation));
++      let held = match input {
++         Input::Backspace { alone: true } => here,
++         Input::Backspace { alone: false } => None,
++         _ => self.0.filter(|&held| Some(held) == here),
++      };
++      self.0 = held.filter(|_| down && nothing_to_erase());
++   }
++
++   fn take(&mut self, window: usize) -> bool {
++      self.0.take().is_some_and(|(pressed, _)| pressed == window)
++   }
++}
++
++struct Edit {
++   message: Option<u64>,
++   channel: Option<u64>,
++   before:  Option<u64>,
++   field:   Option<u64>,
++}
++
++#[derive(Default)]
++struct Edits(Vec<Edit>);
++
++impl Edits {
++   fn begin(&mut self, message: Option<u64>, channel: Option<u64>, focused: Option<u64>) {
++      let own = |edit: &Edit| edit.message == message && edit.field == focused;
++      let before = focused.filter(|_| !self.0.iter().any(own));
++      self
++         .0
++         .retain(|edit| edit.message != message || edit.message.is_none());
++      if self.0.len() == EDITS {
++         self.0.remove(0);
++      }
++      self.0.push(Edit {
++         message,
++         channel,
++         before,
++         field: None,
++      });
++   }
++
++   fn focused(&mut self, focused: u64) {
++      for edit in &mut self.0 {
++         if edit.field.is_none() && edit.before != Some(focused) {
++            edit.field = Some(focused);
++         }
++      }
++   }
++
++   fn nothing_opened(&mut self) {
++      self
++         .0
++         .retain(|edit| edit.message.is_some() || edit.field.is_some());
++   }
++
++   fn cover(&mut self, message: u64, channel: Option<u64>, open: impl Fn(u64) -> bool) -> bool {
++      self.0.retain(|edit| edit.field.is_none_or(&open));
++      self.0.iter().any(|edit| {
++         edit.message.map_or_else(
++            || edit.channel.is_none() || channel.is_none() || edit.channel == channel,
++            |edited| edited == message,
++         )
++      })
++   }
++}
++
++#[derive(Default)]
++struct State {
++   press:   Press,
++   edits:   Edits,
++   focused: Option<u64>,
++}
++
++thread_local! {
++   static STATE: RefCell<State> = RefCell::default();
++}
++
++pub fn ready() -> bool {
++   let missing = [
++      (gpui_shortcuts::ready(), "key presses are not seen"),
++      (
++         ctrl_enter::sees_message_boxes(),
++         "the message box is not found",
++      ),
++      (modal::reads_editors(), "the message box can't be read"),
++      (pin_confirm::ready(), "edits are not seen"),
++   ]
++   .into_iter()
++   .find_map(|(found, missing)| (!found).then_some(missing));
++   if let Some(missing) = missing {
++      log::warn!("backspace clicks: {missing}, they do nothing");
++   }
++   missing.is_none()
++}
++
++/// # Safety
++///
++/// `window` and `app` are the live `&mut Window` and `&mut App` the input is
++/// being dispatched with, on the UI thread.
++pub unsafe fn input(window: *const c_void, app: *mut c_void, input: Input) {
++   let follow = double_click::waits_for_backspace()
++      || STATE.with_borrow(|state| state.edits.0.iter().any(|edit| edit.field.is_none()));
++   if !follow {
++      return;
++   }
++   // SAFETY: the caller's live window.
++   let focus = unsafe { ctrl_enter::focus_of(window) };
++   // SAFETY: the caller's live app, whose editor nothing leases between two
++   // inputs.
++   let nothing_to_erase = || {
++      match focus {
++         Focus::Nothing => true,
++         Focus::Editor(editor) => {
++            ctrl_enter::suggesting(editor) == Some(false)
++               && unsafe {
++                  modal::editor_lives(app, editor)
++                     && modal::editor_text(app, (&raw const editor).cast())
++                        .is_some_and(|text| text.is_empty())
++               }
++         },
++         Focus::Unknown => false,
++      }
++   };
++   STATE.with_borrow_mut(|state| {
++      state.focused = match focus {
++         Focus::Editor(editor) => Some(editor),
++         _ => None,
++      };
++      let in_message_box = state
++         .focused
++         .is_some_and(|editor| ctrl_enter::suggesting(editor).is_some());
++      if let Some(editor) = state.focused.filter(|_| !in_message_box) {
++         state.edits.focused(editor);
++      }
++      match input {
++         Input::Enter if in_message_box => state.edits.nothing_opened(),
++         Input::Up if nothing_to_erase() => {
++            state
++               .edits
++               .begin(None, composer::input::drawn_channel(), state.focused);
++         },
++         _ => {},
++      }
++      state.press.input(
++         input,
++         window.addr(),
++         phoenix_ui_desktop::activation(),
++         Os::backspace() == [true; 2],
++         nothing_to_erase,
++      );
++   });
++}
++
++pub fn editing(message: u64) {
++   STATE.with_borrow_mut(|state| state.edits.begin(Some(message), None, state.focused));
++}
++
++/// # Safety
++///
++/// `app` is the live `&mut App` of that click, on the UI thread.
++pub unsafe fn take(window: *const c_void, message: u64, app: *mut c_void) -> bool {
++   // SAFETY: the caller's live app.
++   let open = |editor| {
++      ctrl_enter::suggesting(editor).is_some() || unsafe { modal::editor_lives(app, editor) }
++   };
++   STATE.with_borrow_mut(|state| {
++      let State { press, edits, .. } = state;
++      press.take(window.addr()) && !edits.cover(message, composer::input::drawn_channel(), open)
++   })
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const DISCORD: usize = 1;
++   const ACTIVE: Option<Activation> = Some((7, 1));
++   const PRESSED: Input = Input::Backspace { alone: true };
++
++   fn see(press: &mut Press, input: Input, down: bool, empty: bool) {
++      press.input(input, DISCORD, ACTIVE, down, || empty);
++   }
++
++   #[test]
++   fn a_click_with_backspace_pressed_in_the_window_counts() {
++      let mut press = Press::default();
++      see(&mut press, PRESSED, true, true);
++      for _ in 0..3 {
++         see(&mut press, Input::Other, true, true);
++      }
++      assert!(press.take(DISCORD));
++   }
++
++   #[test]
++   fn a_click_made_before_the_key_went_down_does_not_count() {
++      let mut press = Press::default();
++      see(&mut press, Input::Other, true, true);
++      assert!(!press.take(DISCORD));
++      see(&mut press, PRESSED, true, false);
++      see(&mut press, Input::Other, true, true);
++      assert!(!press.take(DISCORD), "the key erases in the message box");
++   }
++
++   #[test]
++   fn backspace_held_for_another_program_does_not_count() {
++      let mut press = Press::default();
++      see(&mut press, Input::Other, true, true);
++      assert!(!press.take(DISCORD));
++
++      see(&mut press, PRESSED, true, true);
++      press.input(Input::Other, DISCORD, Some((7, 3)), true, || true);
++      assert!(!press.take(DISCORD));
++
++      see(&mut press, PRESSED, true, true);
++      press.input(Input::Other, DISCORD, None, true, || true);
++      assert!(!press.take(DISCORD), "the window is not known to be active");
++
++      see(&mut press, PRESSED, true, true);
++      assert!(!press.take(DISCORD + 1), "another Discord window");
++   }
++
++   #[test]
++   fn the_message_being_edited_is_left_alone() {
++      const BOX: u64 = 10;
++      const FIELD: u64 = 11;
++      let mut edits = Edits::default();
++      assert!(!edits.cover(1, None, |_| true));
++
++      edits.begin(Some(1), None, Some(BOX));
++      assert!(edits.cover(1, None, |_| false), "its box is not drawn yet");
++      assert!(!edits.cover(2, None, |_| true));
++      edits.focused(FIELD);
++      assert!(edits.cover(1, None, |field| field == FIELD));
++
++      edits.begin(Some(1), None, Some(FIELD));
++      edits.focused(FIELD);
++      assert!(edits.cover(1, None, |field| field == FIELD));
++      assert!(!edits.cover(1, None, |_| false), "the box closed");
++   }
++
++   #[test]
++   fn up_covers_its_channel_until_the_edit_closes() {
++      let mut edits = Edits::default();
++      edits.begin(None, Some(5), Some(10));
++      assert!(edits.cover(1, Some(5), |_| true));
++      assert!(!edits.cover(1, Some(6), |_| true));
++      edits.nothing_opened();
++      assert!(!edits.cover(1, Some(5), |_| true));
++
++      edits.begin(None, Some(5), Some(10));
++      edits.focused(11);
++      edits.nothing_opened();
++      assert!(edits.cover(1, Some(5), |_| true));
++      assert!(!edits.cover(1, Some(5), |_| false));
++   }
++
++   #[test]
++   fn a_fast_second_click_does_not_count_until_the_key_was_let_go() {
++      let mut press = Press::default();
++      see(&mut press, PRESSED, true, true);
++      see(&mut press, Input::Other, true, true);
++      assert!(press.take(DISCORD));
++      see(&mut press, Input::Other, true, true);
++      assert!(!press.take(DISCORD));
++
++      see(&mut press, Input::Other, false, true);
++      see(&mut press, PRESSED, true, true);
++      assert!(press.take(DISCORD), "a new press");
++   }
++
++   #[test]
++   fn a_key_let_go_or_with_a_modifier_does_not_count() {
++      let mut press = Press::default();
++      see(&mut press, PRESSED, true, true);
++      see(&mut press, Input::Other, false, true);
++      see(&mut press, Input::Other, true, true);
++      assert!(!press.take(DISCORD));
++      see(&mut press, PRESSED, true, true);
++      see(&mut press, Input::Backspace { alone: false }, true, true);
++      assert!(!press.take(DISCORD));
++   }
++}
+diff --git a/crates/runtime-desktop/src/ctrl_enter.rs b/crates/runtime-desktop/src/ctrl_enter.rs
+index 0d2cc8ec..28e9da2b 100644
+--- a/crates/runtime-desktop/src/ctrl_enter.rs
++++ b/crates/runtime-desktop/src/ctrl_enter.rs
+@@ -70,6 +70,12 @@ pub fn ready() -> bool {
+    ORIGINAL.get().is_some() && crate::gpui_shortcuts::ready() && crate::composer::input::located()
+ }
+ 
++pub enum Focus {
++   Nothing,
++   Editor(u64),
++   Unknown,
++}
++
+ #[cfg(windows)]
+ pub fn sees_message_boxes() -> bool {
+    ORIGINAL.get().is_some() && crate::composer::input::located()
+@@ -164,8 +170,24 @@ pub unsafe fn swaps(window: *const c_void) -> bool {
+ ///
+ /// As for [`swaps`].
+ pub unsafe fn in_message_box(window: *const c_void) -> bool {
++   // SAFETY: the caller's guarantee.
++   matches!(unsafe { focus_of(window) }, Focus::Editor(editor) if suggesting(editor) == Some(false))
++}
++
++pub fn suggesting(entity: u64) -> Option<bool> {
++   MESSAGE_BOXES
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .find_map(|&(known, suggesting)| (known == entity).then_some(suggesting))
++}
++
++/// # Safety
++///
++/// As for [`swaps`].
++pub unsafe fn focus_of(window: *const c_void) -> Focus {
+    let Some(layout) = FOCUS.get() else {
+-      return false;
++      return Focus::Unknown;
+    };
+    // SAFETY: the caller's live `Window`, whose `Option<FocusId>` sits at
+    // `focused` with a zero first half for `None`.
+@@ -177,17 +199,12 @@ pub unsafe fn in_message_box(window: *const c_void) -> bool {
+          .read_unaligned()
+    };
+    if id[0] == 0 {
+-      return false;
++      return Focus::Nothing;
+    }
+-   let entity = EDITORS
++   EDITORS
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+       .iter()
+-      .find_map(|&(known, entity)| (known == id).then_some(entity));
+-   entity.is_some_and(|entity| {
+-      MESSAGE_BOXES
+-         .lock()
+-         .unwrap_or_else(PoisonError::into_inner)
+-         .contains(&(entity, false))
+-   })
++      .find_map(|&(known, entity)| (known == id).then_some(Focus::Editor(entity)))
++      .unwrap_or(Focus::Unknown)
+ }
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index ab3dc430..cec51847 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -124,11 +124,26 @@ pub fn click_of(plugin: &str, tag: u32) -> TapClick {
+       .map_or(TapClick::Double, |(.., click)| *click)
+ }
+ 
+-const fn click_at(count: u64, bubbled: bool, reached: bool, backspace: bool) -> Option<TapClick> {
++#[cfg(windows)]
++pub fn waits_for_backspace() -> bool {
++   HELD
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .any(|(.., click)| *click == TapClick::Backspace)
++}
++
++fn click_at(
++   count: u64,
++   bubbled: bool,
++   reached: bool,
++   held: bool,
++   pressed: impl FnOnce() -> bool,
++) -> Option<TapClick> {
+    match (count, bubbled) {
+-      (1, true) if backspace => Some(TapClick::Backspace),
+-      (2, false) if reached && !backspace => Some(TapClick::Double),
+-      (3, false) if reached && !backspace => Some(TapClick::Triple),
++      (1, true) if held && pressed() => Some(TapClick::Backspace),
++      (2, false) if reached && !held => Some(TapClick::Double),
++      (3, false) if reached && !held => Some(TapClick::Triple),
+       _ => None,
+    }
+ }
+@@ -385,7 +400,17 @@ unsafe fn row_press(
+          PRESSED_ROW.set(Some(row));
+       }
+       let reached = PRESSED_ROW.get() == Some(row);
+-      let Some(click) = click_at(count, bubbled, reached, Os::backspace_held()) else {
++      let pressed = || {
++         #[cfg(windows)]
++         {
++            // SAFETY: the live `&mut App` GPUI handed this listener.
++            unsafe { crate::backspace::take(window, message, app.cast()) }
++         }
++         #[cfg(not(windows))]
++         false
++      };
++      let held = Os::backspace().contains(&true);
++      let Some(click) = click_at(count, bubbled, reached, held, pressed) else {
+          return;
+       };
+       let modifiers = Os::tap_modifiers();
+@@ -423,21 +448,30 @@ mod tests {
+ 
+    #[test]
+    fn a_click_is_one_gesture_at_most() {
+-      let at = |count, bubbled| click_at(count, bubbled, true, false);
++      let at = |count, bubbled| click_at(count, bubbled, true, false, || true);
+       assert_eq!([at(1, false), at(1, true)], [None, None]);
+       assert_eq!([at(2, false), at(2, true)], [Some(TapClick::Double), None]);
+       assert_eq!([at(3, false), at(3, true)], [Some(TapClick::Triple), None]);
+       assert_eq!(at(4, false), None);
+-      assert_eq!(click_at(2, false, false, false), None, "the edit box kept the press");
++      assert_eq!(
++         click_at(2, false, false, false, || true),
++         None,
++         "the edit box kept the press"
++      );
+    }
+ 
+    #[test]
+    fn holding_backspace_counts_the_first_press_alone() {
+-      let at = |count, bubbled| click_at(count, bubbled, true, true);
++      let at = |count, bubbled| click_at(count, bubbled, true, true, || true);
+       assert_eq!([at(1, false), at(1, true)], [None, Some(TapClick::Backspace)]);
+       for count in 2..5 {
+          assert_eq!([at(count, false), at(count, true)], [None, None]);
+       }
++      assert_eq!(
++         click_at(1, true, true, true, || false),
++         None,
++         "the key was not meant for the click"
++      );
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index 43f04fd2..1b085668 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -13,6 +13,7 @@ use std::{
+ use phoenix_hook::image::Image;
+ use phoenix_sigs::locate::gpui::KeyDown;
+ 
++#[cfg(windows)] use crate::backspace::Input;
+ use crate::shortcuts::{self, Modifiers};
+ 
+ type Dispatch = unsafe fn(*mut c_void, *mut u8, *mut c_void) -> (bool, bool);
+@@ -123,10 +124,51 @@ pub fn press_after_input(keys: &'static [&'static [u8; 1]]) {
+    *AFTER.lock().unwrap_or_else(PoisonError::into_inner) = keys;
+ }
+ 
++/// # Safety
++///
++/// `event` is null or the live `PlatformInput` being dispatched.
++#[cfg(windows)]
++unsafe fn backspace_input(event: *const u8, layout: &KeyDown) -> Input {
++   // SAFETY: the caller's live event, whose tag opens it.
++   if event.is_null() || unsafe { event.cast::<u32>().read_unaligned() } != layout.tag {
++      return Input::Other;
++   }
++   // SAFETY: a key-down holds its key string, four modifiers and repeat flag
++   // at the located offsets, and the string's bytes live as long as it does.
++   let (key, bare, repeats) = unsafe {
++      let ptr = event
++         .add(layout.key + 8)
++         .cast::<*const u8>()
++         .read_unaligned();
++      if ptr.is_null() {
++         return Input::Other;
++      }
++      let len = event.add(layout.key + 16).cast::<usize>().read_unaligned();
++      (
++         std::slice::from_raw_parts(ptr, len),
++         [layout.control, layout.alt, layout.shift, layout.platform]
++            .into_iter()
++            .all(|at| event.add(at).read() == 0),
++         event.add(layout.held).read() != 0,
++      )
++   };
++   match key {
++      b"backspace" if !repeats => Input::Backspace { alone: bare },
++      b"up" if bare => Input::Up,
++      b"enter" if bare => Input::Enter,
++      _ => Input::Other,
++   }
++}
++
+ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
+    let original = *ORIGINAL.wait();
+    let layout = KEY_DOWN.wait();
+    let mut copy = false;
++   // SAFETY: this dispatcher's live window, event and app.
++   #[cfg(windows)]
++   unsafe {
++      crate::backspace::input(window, app, backspace_input(event, layout));
++   }
+    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
+    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
+       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 62e1438d..cf137ae4 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -258,7 +258,9 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::AttachmentAction(_) => crate::attachment_actions::ready(),
+       #[cfg(windows)]
+-      Hold::BackspaceClick(_) | Hold::TripleClick(_) => crate::double_click::ready(),
++      Hold::BackspaceClick(_) => crate::double_click::ready() && crate::backspace::ready(),
++      #[cfg(windows)]
++      Hold::TripleClick(_) => crate::double_click::ready(),
+       #[cfg(windows)]
+       Hold::HoverAction(_) => crate::hover_actions::ready(),
+       #[cfg(windows)]
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 090334e0..7eed0773 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -28,6 +28,8 @@ mod composer;
+ mod config;
+ mod context_menu;
+ mod counts;
++#[cfg(windows)]
++mod backspace;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod ctrl_enter;
+ mod discord;
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 4a53b267..b7495568 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1882,6 +1882,13 @@ pub fn hooked() -> bool {
+    ORIG_OVERLAY_RENDER.get().is_some()
+ }
+ 
++#[cfg(windows)]
++pub fn reads_editors() -> bool {
++   FIELD_SYM
++      .get()
++      .is_some_and(|tf| tf.layout.editor_id.is_some())
++}
++
+ /// Whether pages can read GPUI entities, which a slider's state is.
+ pub fn has_entities() -> bool {
+    FIELD_SYM.get().is_some()
+@@ -2965,6 +2972,25 @@ pub unsafe fn editor_text(app: *mut c_void, entity: *const u8) -> Option<String>
+    Some(unsafe { field_text(tf, field.as_ptr().cast(), app) })
+ }
+ 
++/// # Safety
++///
++/// On GPUI's thread with a live `app`.
++#[cfg(windows)]
++pub unsafe fn editor_lives(app: *mut c_void, entity: u64) -> bool {
++   // SAFETY: an id is its two halves.
++   let [id_lo, id_hi] = unsafe { (&raw const entity).cast::<[u32; 2]>().read() };
++   // SAFETY: the caller's guarantee. The map gives null for an id it does not
++   // hold.
++   let editor = unsafe {
++      field_ptr(app, &RawEntity {
++         id_lo,
++         id_hi,
++         rest: [0; 3],
++      })
++   };
++   !editor.is_null()
++}
++
+ unsafe fn read_field_text(app: *mut c_void, entity: &RawEntity) -> Option<String> {
+    let tf = FIELD_SYM.get()?;
+    // SAFETY: called on the GPUI main thread with a live `app`, and `entity`
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index f2983258..020ecca4 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -67,8 +67,8 @@ pub trait DesktopOs {
+    /// Called on the UI thread before a double click reaches plugins.
+    fn tap_modifiers() -> phoenix_runtime::TapModifiers;
+ 
+-   fn backspace_held() -> bool {
+-      false
++   fn backspace() -> [bool; 2] {
++      [false; 2]
+    }
+ 
+    /// Whether a visible Discord window has stopped answering, where the OS
+@@ -166,10 +166,10 @@ mod windows {
+          phoenix_runtime::TapModifiers { ctrl, shift }
+       }
+ 
+-      fn backspace_held() -> bool {
++      fn backspace() -> [bool; 2] {
+          const VK_BACK: i32 = 0x08;
+          // SAFETY: no preconditions.
+-         unsafe { GetAsyncKeyState(VK_BACK) < 0 }
++         unsafe { [GetKeyState(VK_BACK) < 0, GetAsyncKeyState(VK_BACK) < 0] }
+       }
+ 
+       fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
+diff --git a/crates/runtime-desktop/src/pin_confirm.rs b/crates/runtime-desktop/src/pin_confirm.rs
+index 8c9a6429..5e642e61 100644
+--- a/crates/runtime-desktop/src/pin_confirm.rs
++++ b/crates/runtime-desktop/src/pin_confirm.rs
+@@ -84,6 +84,9 @@ fn skips(command: u8, pin: u8, shift: u8) -> u8 {
+ unsafe extern "C" fn run_detour(pane: usize, command: u8, message: u64, shift: u8) {
+    let Runner { run, pin } = RUNNER.wait();
+    crate::quick_reply::started(command, message);
++   if u64::from(command) == phoenix_sigs::locate::chat::EDIT {
++      crate::backspace::editing(message);
++   }
+    // SAFETY: forwards the runner's own arguments, `skip` as Shift sets it.
+    unsafe { run(pane, command, message, skips(command, *pin, shift)) };
+ }
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index fcd6e207..b59c32ba 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -10,6 +10,7 @@
+ #[cfg(target_os = "linux")] mod linux;
+ #[cfg(target_os = "macos")] mod macos;
+ #[cfg(windows)] mod minimize;
++#[cfg(windows)] pub use minimize::activation;
+ #[cfg(windows)] mod webview;
+ #[cfg(windows)] pub use webview::alt_gr_down;
+ #[cfg(windows)] mod windows;
+diff --git a/crates/ui-desktop/src/minimize.rs b/crates/ui-desktop/src/minimize.rs
+index 83d5242a..e6e6a05a 100644
+--- a/crates/ui-desktop/src/minimize.rs
++++ b/crates/ui-desktop/src/minimize.rs
+@@ -6,6 +6,7 @@ use std::{
+ 
+ const WM_SIZE: u32 = 0x0005;
+ const WM_ACTIVATE: u32 = 0x0006;
++const WM_KILLFOCUS: u32 = 0x0008;
+ const WM_ENABLE: u32 = 0x000A;
+ const WM_QUERYOPEN: u32 = 0x0013;
+ const WM_SHOWWINDOW: u32 = 0x0018;
+@@ -42,6 +43,7 @@ struct Rect {
+ 
+ #[link(name = "user32")]
+ unsafe extern "system" {
++   fn GetActiveWindow() -> Handle;
+    fn GetClassNameW(window: Handle, name: *mut u16, len: i32) -> i32;
+    fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
+    fn CallWindowProcW(
+@@ -224,12 +226,28 @@ struct Seen {
+    sizes:   Sizes,
+    trace:   Trace,
+    settled: usize,
++   turns:   u32,
+ }
+ 
+ thread_local! {
+    static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+ }
+ 
++#[must_use]
++pub fn activation() -> Option<(usize, u32)> {
++   let window = unsafe { GetActiveWindow() };
++   SEEN
++      .try_with(|seen| {
++         let seen = seen.try_borrow().ok()?;
++         let known = seen
++            .iter()
++            .find(|known| ptr::eq(known.window, window) && known.proc.is_some())?;
++         Some((window.addr(), known.turns))
++      })
++      .ok()
++      .flatten()
++}
++
+ pub fn guard(window: Handle) {
+    if window.is_null() {
+       return;
+@@ -261,6 +279,7 @@ pub fn guard(window: Handle) {
+          sizes: Sizes::attached(unsafe { IsIconic(window) } != 0),
+          trace: Trace::default(),
+          settled: 0,
++         turns: 0,
+       });
+    });
+    if proc.is_some() {
+@@ -452,6 +471,9 @@ unsafe extern "system" fn size_guard(
+             .position(|known| ptr::eq(known.window, window))?;
+          let known = &mut seen[at];
+          let proc = known.proc?;
++         if matches!(message, WM_ACTIVATE | WM_KILLFOCUS) {
++            known.turns = known.turns.wrapping_add(1);
++         }
+          let step = if message == WM_SIZE {
+             known.sizes.size(wparam, lparam)
+          } else {

@@ -14,3 +14,5 @@ mod privacy_shield;
 mod profiles_friends;
 #[path = "../../../modules/server-tools/tests/harness.rs"]
 mod server_tools;
+#[path = "../../../modules/user-display/tests/harness.rs"]
+mod user_display;

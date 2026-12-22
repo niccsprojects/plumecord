@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:25:29 +0100
+Subject: [PATCH] fix(runtime): show observers a response after every change to
+ it
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs     | 38 ++++++++++++++++++++++------
+ crates/plugin-harness/src/lib.rs     | 11 ++++++++
+ crates/plugin-harness/src/session.rs | 23 ++++++++++++-----
+ crates/runtime/src/wasm/imports.rs   | 27 ++++++++++++++++++--
+ 4 files changed, 82 insertions(+), 17 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index a37bd37d..8199e6e1 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -1945,8 +1945,21 @@ impl App {
+ 
+    /// The plugin's setting `key`, as its settings page changes it.
+    #[must_use]
+-   pub const fn setting(&self, key: &'static str) -> Setting<'_> {
+-      Setting { app: self, key }
++   pub fn setting(&self, key: &'static str) -> Setting<'_> {
++      self.setting_of(self.session.name(), key)
++   }
++
++   #[must_use]
++   pub const fn setting_of<'app>(
++      &'app self,
++      plugin: &'app str,
++      key: &'static str,
++   ) -> Setting<'app> {
++      Setting {
++         app: self,
++         plugin,
++         key,
++      }
+    }
+ 
+    /// Stars a GIF, so it is one of the account's favorites.
+@@ -2531,13 +2544,14 @@ impl Page<'_> {
+ 
+ /// One of a plugin's settings.
+ pub struct Setting<'app> {
+-   app: &'app App,
+-   key: &'static str,
++   app:    &'app App,
++   plugin: &'app str,
++   key:    &'static str,
+ }
+ 
+ impl Setting<'_> {
+    fn choose(&self, value: Chosen) {
+-      phoenix_runtime::set_setting(self.app.session.name(), self.key, value);
++      phoenix_runtime::set_setting(self.plugin, self.key, value);
+       self.app.settle();
+    }
+ 
+@@ -2578,7 +2592,7 @@ impl Setting<'_> {
+    }
+ 
+    pub fn press(&self) {
+-      phoenix_runtime::press(self.app.session.name(), self.key);
++      phoenix_runtime::press(self.plugin, self.key);
+       self.app.settle();
+    }
+ }
+@@ -2775,10 +2789,18 @@ impl ProfileTab<'_> {
+ /// When `body` fails as some client, with what that child printed, or when
+ /// there is no client to run as.
+ pub fn run(test: &str, body: impl FnOnce(&App)) {
+-   run_stored(test, None, body);
++   run_with(test, None, None, body);
+ }
+ 
+ pub fn run_stored(test: &str, stored: Option<&str>, body: impl FnOnce(&App)) {
++   run_with(test, stored, None, body);
++}
++
++pub fn run_beside(test: &str, beside: &str, body: impl FnOnce(&App)) {
++   run_with(test, None, Some(beside), body);
++}
++
++fn run_with(test: &str, stored: Option<&str>, beside: Option<&str>, body: impl FnOnce(&App)) {
+    // Without the test binary's own crate name, as the test harness spells it.
+    let test = test.split_once("::").map_or(test, |(_, rest)| rest);
+    let plugin = test
+@@ -2789,7 +2811,7 @@ pub fn run_stored(test: &str, stored: Option<&str>, body: impl FnOnce(&App)) {
+ 
+    if let Some(host) = env::var(AS).ok().and_then(|host| host.parse::<Host>().ok()) {
+       let paths = Paths::from_env(host).unwrap_or_else(|err| panic!("{err}"));
+-      let session = Session::start_stored(&paths, host, &plugin, stored)
++      let session = Session::start_with(&paths, host, &plugin, stored, beside)
+          .unwrap_or_else(|err| panic!("{err}"));
+       match session.state().unwrap_or_else(|err| panic!("{err}")) {
+          PluginState::Unsupported { .. } => {},
+diff --git a/crates/plugin-harness/src/lib.rs b/crates/plugin-harness/src/lib.rs
+index eb899955..a70db6a0 100644
+--- a/crates/plugin-harness/src/lib.rs
++++ b/crates/plugin-harness/src/lib.rs
+@@ -41,6 +41,7 @@ pub use app::{
+    User,
+    UserAction,
+    run,
++   run_beside,
+    run_stored,
+ };
+ pub use discord::Device;
+@@ -94,4 +95,14 @@ macro_rules! scenario {
+          );
+       }
+    };
++   ($name:ident, beside: $beside:expr, | $app:ident | $body:block) => {
++      #[test]
++      fn $name() {
++         $crate::run_beside(
++            concat!(module_path!(), "::", stringify!($name)),
++            $beside,
++            |$app: &$crate::App| $body,
++         );
++      }
++   };
+ }
+diff --git a/crates/plugin-harness/src/session.rs b/crates/plugin-harness/src/session.rs
+index 91b63deb..1289d348 100644
+--- a/crates/plugin-harness/src/session.rs
++++ b/crates/plugin-harness/src/session.rs
+@@ -132,14 +132,15 @@ pub struct Session {
+ impl Session {
+    /// Starts plugin `name` as `host`'s client and turns it on.
+    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
+-      Self::start_stored(paths, host, name, None)
++      Self::start_with(paths, host, name, None, None)
+    }
+ 
+-   pub fn start_stored(
++   pub fn start_with(
+       paths: &Paths,
+       host: Host,
+       name: &str,
+       stored: Option<&str>,
++      beside: Option<&str>,
+    ) -> Result<Self, Error> {
+       let read = |path: &Path| {
+          fs::read(path).map_err(|source| {
+@@ -151,7 +152,15 @@ impl Session {
+       };
+       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
+       let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
+-      let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
++      let bundled = std::iter::once(name)
++         .chain(beside)
++         .map(|name| {
++            Ok(Plugin {
++               name: name.to_owned(),
++               code: Code::Wasm(read(&paths.plugins.join(format!("{name}.wasm")))?),
++            })
++         })
++         .collect::<Result<Vec<_>, Error>>()?;
+       let files = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
+       let home = files.join("sunbird");
+       // The runtime looks for the account's cache before it asks the platform.
+@@ -182,10 +191,6 @@ impl Session {
+       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
+       let image = phoenix_runtime::target().map_err(start)?;
+       let registry = phoenix_runtime::hook_walked(&image, registry).map_err(start)?;
+-      let bundled = vec![Plugin {
+-         name: name.to_owned(),
+-         code: Code::Wasm(bytes),
+-      }];
+       phoenix_runtime::start_hooked(&RECORDER, image, registry, home, bundled)
+          .map_err(start)?;
+       let session = Self {
+@@ -197,6 +202,10 @@ impl Session {
+       session.wait()?;
+       // A plugin that is off by default starts only once the user turns it on.
+       session.turn(true)?;
++      if let Some(beside) = beside {
++         phoenix_runtime::set_enabled(beside, true);
++         session.wait()?;
++      }
+       Ok(session)
+    }
+ 
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 0a154f00..33345762 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -1746,8 +1746,13 @@ impl Draft {
+    }
+ }
+ 
+-/// Runs the wasm response hooks among `matched`, in order, and returns the
+-/// response the client sees.
++fn lookers_last<T>(mut watches: Vec<T>, writes: impl Fn(&T) -> bool) -> Vec<T> {
++   watches.sort_by_key(|watch| !writes(watch));
++   watches
++}
++
++/// Runs the wasm response hooks among `matched`, writers first, and returns
++/// the response the client sees.
+ #[must_use]
+ pub fn intercept_response(
+    matched: &[u64],
+@@ -1768,6 +1773,7 @@ pub fn intercept_response(
+       .filter(|watch| matched.contains(&watch.id) && endpoint::is(&watch.endpoint, path))
+       .map(|watch| (watch.session.clone(), watch.tag, watch.writes))
+       .collect::<Vec<_>>();
++   let watches = lookers_last(watches, |&(.., writes)| writes);
+    let mut draft = Draft::new(status, body);
+    for (session, tag, writes) in watches {
+       let Some(session) = session.upgrade() else {
+@@ -3053,6 +3059,23 @@ mod tests {
+       written,
+    };
+ 
++   #[test]
++   fn lookers_see_a_response_after_every_change() {
++      let order = |watches: &[(u32, bool)]| {
++         super::lookers_last(watches.to_vec(), |&(_, writes)| writes)
++            .into_iter()
++            .map(|(tag, _)| tag)
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(order(&[(1, false), (2, true)]), [2, 1]);
++      assert_eq!(order(&[(2, true), (1, false)]), [2, 1]);
++      assert_eq!(
++         order(&[(1, false), (2, true), (3, false), (4, true)]),
++         [2, 4, 1, 3],
++         "each kind keeps its order"
++      );
++   }
++
+    #[test]
+    fn an_update_repeats_only_its_own_messages_links() {
+       let message = |id: &str, channel: &str| {

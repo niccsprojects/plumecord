@@ -64,6 +64,8 @@ enum Hook {
     ShowEmbed,
     Mention,
     Download,
+    MediaDelete,
+    MediaBulk,
 }
 
 #[expect(
@@ -603,9 +605,10 @@ module! {
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
             match tag {
-                Hook::HiddenUpdate => return hiding::message_changed(payload),
-                Hook::HiddenDelete | Hook::HiddenBulk => return hiding::message_deleted(payload),
-                Hook::MediaUpdate => return hiding::media_changed(payload),
+                Hook::HiddenUpdate => return hiding::message_changed(payload).await,
+                Hook::HiddenDelete | Hook::HiddenBulk => return hiding::message_deleted(payload).await,
+                Hook::MediaUpdate => return hiding::media_changed(payload).await,
+                Hook::MediaDelete | Hook::MediaBulk => return hiding::media_deleted(payload).await,
                 Hook::ReplyCreate => return replies::created(payload),
                 Hook::ReplyDelete | Hook::ReplyBulk => return replies::deleted(payload),
                 _ => {}

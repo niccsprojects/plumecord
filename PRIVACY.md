@@ -42,11 +42,10 @@ Some features send Discord requests with your account that its own app would not
 
 On their own, while the feature is on
 
-- New login alerts reads your list of signed-in devices when Discord starts and then every 20 minutes. You can set 5 to 60. Discord's app reads it only when you open that list
-- Fix unknown mentions loads the profile of someone mentioned in a new or loaded message when Discord does not know them, for at most three people per message
+- New login alerts reads your list of signed-in devices when Discord starts and then every 60 minutes. You can set it to check more often, down to every 5 minutes. Discord's app reads it only when you open that list
+- Fix unknown mentions loads the profile of someone mentioned in a new or loaded message when Discord does not know them, for at most three people per message. It asks at most once a second and waits when Discord tells it to
 - Message link embeds loads messages that a new or loaded message links to. Message tooltips loads the message a link or reply on screen is about, Load missing replies the original of a reply. All three together ask at most once a second, once per message, and only in channels you can read
 - Hide blocked messages and Block keywords load up to 300 more old messages when a page you scroll to had some to hide
-- Member count asks for the member counts of all your servers when you point at a server you have not opened lately, at most every five minutes
 - New server defaults changes the notification settings of a server right after you join it
 
 When you press something
@@ -59,7 +58,7 @@ When you press something
 - Logging in to ReviewDB asks Discord to confirm your account
 - The `/debug` command posts your recent Plumecord log, your Windows and Discord version and the list of features you use into the open channel
 
-Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know and your servers' member totals come from what Discord already keeps on your PC. No request goes out for them.
+Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know and the member and online numbers of your servers come from what Discord already keeps on your PC or gets by itself. No request goes out for them.
 
 ## Only when you do it
 
