@@ -64,6 +64,10 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             "force-owner-crown",
             "the crown in the member list was not found in this Discord build",
         ),
+        Toggle::MentionAvatars => switch(
+            "mention-avatars",
+            "the mentions in messages were not found in this Discord build",
+        ),
         Toggle::ColorSighted => switch(
             "round-status-dots",
             "the status dots were not found in this Discord build",

@@ -98,10 +98,11 @@ scenario!(each_place_has_its_own_switch, |app| {
     assert!(colors(app, Decoration::AuthorName, HER).is_empty());
 });
 
-scenario!(crown_and_dots_are_held_only_while_on, |app| {
+scenario!(marks_beside_names_are_held_only_while_on, |app| {
     for (toggle, tweak) in [
         ("ForceOwnerCrown", Tweak::ForceOwnerCrown),
         ("ColorSighted", Tweak::RoundStatusDots),
+        ("MentionAvatars", Tweak::MentionAvatars),
     ] {
         app.setting(toggle).switch(true);
         assert_eq!(app.tweaks(), [tweak]);

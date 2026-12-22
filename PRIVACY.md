@@ -58,7 +58,7 @@ When you press something
 - Logging in to ReviewDB asks Discord to confirm your account
 - The `/debug` command posts your recent Plumecord log, your Windows and Discord version and the list of features you use into the open channel
 
-Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know and the member and online numbers of your servers come from what Discord already keeps on your PC or gets by itself. No request goes out for them.
+Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know, your favorite emoji and the member and online numbers of your servers come from what Discord already keeps on your PC or gets by itself. No request goes out for them. Who reacted shows people Discord itself loaded when you pointed at a reaction, and loads only their small avatars.
 
 ## Only when you do it
 
@@ -67,6 +67,7 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Downloading a voice message opens Discord's file server in your browser
 - Pressing the eye beside a zip downloads that file from Discord's file server to list what is inside. Nothing is saved
 - Opening Server Info loads the server icon and the avatars it lists from Discord's file server. Everything else in it comes from what Discord already keeps on your PC
+- Pictures in mentions makes Discord load the small profile picture or role icon of whoever a message mentions, from Discord's file server. Which picture it is comes from what Discord already keeps on your PC
 - Pressing the copy button beside a text file downloads that file from Discord's file server and copies its text. Nothing is saved
 - Download all attachments downloads the files of that message from Discord's file server, after you chose where to save them. Export message saves one message as text. Neither writes anything before you picked a place. Windows treats the saved files as downloads, except on drives that can't store that, such as FAT sticks, and then the message after saving says so
 

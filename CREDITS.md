@@ -76,8 +76,11 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Feature | Plugin | Authors |
 |---|---|---|
 | Client theme | ClientTheme | Nuckyz |
+| Code colors | ShikiCodeblocks | Vap0r1ze |
 | Copy file contents | CopyFileContents | Obsidian, Nuckyz |
+| Don't round times | DontRoundMyTimestamps | Lexi |
 | Download voice messages | VoiceDownload | puv |
+| Favorite emoji first | FavoriteEmojiFirst | Syncxv, Vendicated |
 | Full quality images | FixImagesQuality | Nuckyz, Vendicated |
 | Full search context | FullSearchContext | Vendicated, Syncxv |
 | GIF descriptions | BetterGifAltText | Vendicated |
@@ -89,8 +92,10 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
 | More in role menus | BetterRoleContext | Vendicated, goodbee, NightmareSan |
 | Mutual groups | MutualGroupDMs | amia |
+| No gap under code blocks | FixCodeblockGap | Grzesiek11 |
 | No mosaic | NoMosaic | AutumnVN |
 | Owner crown | ForceOwnerCrown | D3SOX, Nickyux |
+| Pictures in mentions | MentionAvatars | Vendicated, SerStars |
 | Platform icons | PlatformIndicators | kemo, sunnie, Nuckyz, Vendicated |
 | Quick mention | QuickMention | kemo |
 | Quick reply | QuickReply | fawn, Vendicated, pylix |
@@ -103,6 +108,9 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Show all message buttons | ShowAllMessageButtons | Nuckyz |
 | Show paused invites | ShowHiddenThings | Dolfies |
 | Unlocked avatar zoom | UnlockedAvatarZoom | nakoyasha |
+| Who reacted | WhoReacted | Vendicated, Kanna, newwares, paige, BioTomateDE |
+
+Code colors takes its colors from the VS Code, GitHub, One Dark Pro, One Light, Dracula, Monokai, Nord, Solarized and Catppuccin themes, all MIT.
 
 ## Equicord
 

@@ -2,6 +2,8 @@
 mod actions;
 #[path = "../../../modules/privacy-shield/src/blocklog.rs"]
 mod blocklog;
+#[path = "../../../modules/expressions/src/faces.rs"]
+mod faces;
 #[path = "../../../modules/links-embeds/src/links.rs"]
 mod links;
 #[path = "../../../modules/message-actions/src/local.rs"]
@@ -13,6 +15,7 @@ mod logger_rules;
 
 use actions::{Activity, Person, Row};
 use blocklog::{BlockLog, FLUSH_MS, KEPT, Kind, WHAT_MAX, link_note};
+use faces::{Emoji, Known as Reactors, emoji_in};
 use links::{Access, Linked, ListMode, MessageLink, Overwrite, Picture};
 use local::{
     Hidden, MAX_HIDDEN, MAX_LINKS, Seen, Spot, bare_links, first_reply, label, mentioned, place_in,
@@ -1137,4 +1140,81 @@ fn other_text_is_untouched() {
     ] {
         assert_eq!(links::normalize(text), None, "{text}");
     }
+}
+
+fn emoji(id: Option<u64>, name: &str) -> Emoji {
+    Emoji {
+        id,
+        name: name.to_owned(),
+    }
+}
+
+#[test]
+fn an_emoji_is_read_from_the_address_of_its_reactors() {
+    let read = |path: &str| emoji_in(path);
+    let base = "/channels/1/messages/2/reactions/";
+    assert_eq!(
+        read(&format!("{base}%F0%9F%91%8D?limit=100&type=0")),
+        Some(emoji(None, "\u{1f44d}"))
+    );
+    for path in ["pog%3A123", "pog:123?limit=3"] {
+        assert_eq!(
+            read(&format!("{base}{path}")),
+            Some(emoji(Some(123), "pog"))
+        );
+    }
+    for odd in ["", "%", "%F0", "%zz", "%ff"] {
+        assert_eq!(read(&format!("{base}{odd}")), None, "{odd}");
+    }
+    assert_eq!(read("/channels/1/messages/2"), None);
+}
+
+#[test]
+fn people_come_and_go_with_their_reaction() {
+    let mut known = Reactors::default();
+    let (joy, pog) = (emoji(None, "joy"), emoji(Some(5), "pog"));
+    assert_eq!(joy.picture(), None);
+    assert_eq!(
+        pog.picture().as_deref(),
+        Some("https://cdn.discordapp.com/emojis/5.webp?size=32")
+    );
+    assert!(!known.add(1, &joy, 7), "nobody knows their avatar");
+    known.meet(7, Some("a_b"));
+    known.meet(8, None);
+    assert!(known.add(1, &joy, 7));
+    assert!(!known.add(1, &joy, 7));
+    assert!(known.add(1, &joy, 8));
+    assert!(known.add(1, &emoji(Some(5), "renamed"), 7));
+    assert_eq!(known.reactions(1).len(), 2);
+    assert_eq!(known.reactions(1)[0].people, [7, 8]);
+    assert_eq!(
+        known.face(7),
+        Some("https://cdn.discordapp.com/avatars/7/a_b.webp?size=32")
+    );
+    assert_eq!(
+        known.face(8),
+        Some("https://cdn.discordapp.com/embed/avatars/0.png")
+    );
+
+    assert!(known.remove(1, &joy, Some(7)));
+    assert!(!known.remove(1, &joy, Some(7)));
+    assert_eq!(known.reactions(1)[0].people, [8]);
+    assert!(known.remove(1, &pog, None));
+    assert_eq!(known.reactions(1).len(), 1);
+    assert!(known.clear(1));
+    assert!(known.reactions(1).is_empty());
+}
+
+#[test]
+fn old_messages_and_strangers_are_let_go() {
+    let mut known = Reactors::default();
+    let joy = emoji(None, "joy");
+    for at in 0..5_000 {
+        known.meet(at, None);
+        assert!(known.add(at, &joy, at), "{at}");
+    }
+    assert!(known.reactions(4_699).is_empty());
+    assert_eq!(known.reactions(4_700).len(), 1);
+    assert!(known.face(0).is_none());
+    assert!(known.face(4_999).is_some());
 }

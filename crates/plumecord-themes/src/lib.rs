@@ -2,6 +2,7 @@
 
 mod anim;
 pub mod builtin;
+pub mod code;
 pub mod compile;
 pub mod derive;
 pub mod emoji;
