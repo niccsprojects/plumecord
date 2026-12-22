@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:44:29 +0100
+Subject: [PATCH] fix(badges): fetch only the badge art the badge plugin
+ registered
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/badges.rs | 292 +++++++++++++++++++++------
+ crates/runtime-desktop/src/lib.rs    |   4 +
+ crates/runtime/src/lib.rs            |   5 +
+ crates/runtime/src/platform.rs       |   4 +
+ crates/runtime/src/wasm/imports.rs   |   8 +-
+ crates/runtime/src/wasm/mod.rs       |   5 +
+ 6 files changed, 256 insertions(+), 62 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/badges.rs b/crates/runtime-desktop/src/badges.rs
+index 4dca5913..18b97c83 100644
+--- a/crates/runtime-desktop/src/badges.rs
++++ b/crates/runtime-desktop/src/badges.rs
+@@ -7,11 +7,17 @@
+ //!
+ //! On Desktop Phoenix, image fetches run through `libdiscord_media::fetch`
+ //! (building its own `reqwest::RequestBuilder`, separate from
+-//! `ReqwestTransport::send`). Hooking `libdiscord_media::fetch` and unwrapping
+-//! `/badge-icons/phx_u_<hex>` back to the real `https://` URL makes custom
+-//! badges render natively in both profile popouts and the Badge Directory.
++//! `ReqwestTransport::send`). Hooking it and fetching the art's real URL makes
++//! custom badges render natively in both profile popouts and the Badge
++//! Directory.
++//!
++//! Anyone can post a link whose path spells such a hex, and its preview is
++//! fetched the same way, so the hook decodes nothing. [`rename`] puts a random
++//! name in place of the hex while the plugin's answer is on its way to
++//! Discord, and the hook only looks that name up.
+ 
+ use std::{
++   collections::HashMap,
+    ffi::c_void,
+    panic::{
+       self,
+@@ -19,15 +25,107 @@ use std::{
+    },
+    slice,
+    str,
+-   sync::OnceLock,
++   sync::{
++      LazyLock,
++      Mutex,
++      OnceLock,
++      PoisonError,
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
++use phoenix_runtime::{
++   permissions::badge_target,
++   remote::random_token,
++};
+ use phoenix_sigs::locate;
++use serde_json::Value;
++
++const PLUGIN: &str = "global-badges";
++const MARK: &str = "phx_u_";
++const CDN: &str = "https://cdn.discordapp.com/badge-icons/";
++const HOSTS: [&str; 2] = [CDN, "https://media.discordapp.net/badge-icons/"];
++const MOST: usize = 2048;
++const LONGEST: usize = 1024;
++
++static ART: LazyLock<Mutex<Art>> = LazyLock::new(Mutex::default);
++
++#[derive(Default)]
++struct Art {
++   urls:  HashMap<String, &'static str>,
++   names: HashMap<&'static str, String>,
++}
+ 
+-use crate::gpui;
++impl Art {
++   fn name(&mut self, url: &str) -> Option<&str> {
++      if !self.names.contains_key(url) {
++         if self.names.len() >= MOST || url.len() > LONGEST {
++            return None;
++         }
++         let url: &'static str = Box::leak(url.to_owned().into_boxed_str());
++         let name = random_token();
++         self.urls.insert(name.clone(), url);
++         self.names.insert(url, name);
++      }
++      self.names.get(url).map(String::as_str)
++   }
++
++   fn renamed(&mut self, text: &str) -> Option<String> {
++      let (before, rest) = [CDN, ""]
++         .into_iter()
++         .find_map(|before| Some((before, text.strip_prefix(before)?.strip_prefix(MARK)?)))?;
++      let (hex, after) = rest.split_at(rest.find('.').unwrap_or(rest.len()));
++      let url = badge_target(hex)?;
++      Some(format!("{before}{MARK}{}{after}", self.name(&url)?))
++   }
+ 
+-const MARKER: &str = "/badge-icons/phx_u_";
++   fn rename(&mut self, json: &str) -> Option<String> {
++      if !json.contains(MARK) {
++         return None;
++      }
++      let mut root = serde_json::from_str::<Value>(json).ok()?;
++      let mut changed = false;
++      for value in root
++         .get_mut("badges")?
++         .as_array_mut()?
++         .iter_mut()
++         .filter_map(Value::as_object_mut)
++         .flat_map(serde_json::Map::values_mut)
++      {
++         if let Some(name) = value.as_str().and_then(|text| self.renamed(text)) {
++            *value = Value::String(name);
++            changed = true;
++         }
++      }
++      changed.then(|| root.to_string())
++   }
++
++   fn wanted(&self, url: &str) -> Option<&'static str> {
++      let rest = HOSTS
++         .iter()
++         .find_map(|host| url.strip_prefix(host))?
++         .strip_prefix(MARK)?;
++      let name = rest.split(['.', '?', '#']).next()?;
++      self.urls.get(name).copied()
++   }
++}
++
++pub fn rename(plugin: &str, json: &str) -> Option<String> {
++   if plugin != PLUGIN || ORIG_MEDIA_FETCH.get().is_none() {
++      return None;
++   }
++   ART.lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .rename(json)
++}
++
++fn wanted(url: &str, on: impl FnOnce() -> bool) -> Option<&'static str> {
++   let art = ART
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .wanted(url)?;
++   on().then_some(art)
++}
+ 
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+@@ -79,27 +177,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    log::info!("desktop badges: hooked libdiscord_media::fetch @ {func:#x}");
+ }
+ 
+-fn decode_hex_url(hex: &str) -> Option<String> {
+-   if hex.is_empty() || !hex.len().is_multiple_of(2) {
+-      return None;
+-   }
+-   let mut bytes = Vec::with_capacity(hex.len() / 2);
+-   for pair in hex.as_bytes().as_chunks::<2>().0 {
+-      let hi = (pair[0] as char).to_digit(16)?;
+-      let lo = (pair[1] as char).to_digit(16)?;
+-      bytes.push(u8::try_from((hi << 4) | lo).ok()?);
+-   }
+-   let url = String::from_utf8(bytes).ok()?;
+-   url.starts_with("https://").then_some(url)
+-}
+-
+-fn unwrap_badge_url(url: &str) -> Option<String> {
+-   let pos = url.find(MARKER)?;
+-   let rest = &url[pos + MARKER.len()..];
+-   let hex = rest.split(['.', '?', '#']).next().unwrap_or(rest);
+-   decode_hex_url(hex)
+-}
+-
+ unsafe fn media_fetch_detour(
+    this: *const c_void,
+    url_ptr: *const u8,
+@@ -114,24 +191,22 @@ unsafe fn media_fetch_detour(
+       .copied()
+       .expect("media_fetch_detour only runs after install");
+ 
+-   let rewritten = if !url_ptr.is_null() && url_len > MARKER.len() && url_len <= 8192 {
++   let art = if url_ptr.is_null() {
++      None
++   } else {
+       panic::catch_unwind(AssertUnwindSafe(|| {
+          // SAFETY: `url_ptr..url_ptr + url_len` is a valid `&str` passed by
+          // `libdiscord_media`.
+          let bytes = unsafe { slice::from_raw_parts(url_ptr, url_len) };
+-         let url = str::from_utf8(bytes).ok()?;
+-         let decoded = unwrap_badge_url(url)?;
+-         // The returned future borrows `&str` across `.await` points, so intern
+-         // it to `'static` lifetime (bounded by distinct badge URLs seen).
+-         Some(gpui::intern_str(&decoded))
++         wanted(str::from_utf8(bytes).ok()?, || {
++            phoenix_runtime::wasm_requested(PLUGIN)
++         })
+       }))
+       .ok()
+       .flatten()
+-   } else {
+-      None
+    };
+ 
+-   if let Some(real_url) = rewritten {
++   if let Some(real_url) = art {
+       // SAFETY: `real_url` is a `'static` UTF-8 string slice.
+       return unsafe {
+          orig(
+@@ -151,37 +226,132 @@ unsafe fn media_fetch_detour(
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::fmt::Write;
++   use std::fmt::Write as _;
++
++   use serde_json::json;
+ 
+    use super::*;
+ 
+-   #[test]
+-   fn unwraps_valid_https_badge_urls() {
+-      let real = "https://badges.equicord.org/icon.png";
+-      let hex = real.bytes().fold(String::new(), |mut hex, b| {
+-         let _ = write!(hex, "{b:02x}");
++   const REAL: &str = "https://badges.equicord.org/icon.png";
++
++   fn hex(text: &str) -> String {
++      text.bytes().fold(String::new(), |mut hex, byte| {
++         let _ = write!(hex, "{byte:02x}");
+          hex
+-      });
+-      let wrapped = format!("https://cdn.discordapp.com/badge-icons/phx_u_{hex}.png?size=64");
+-      assert_eq!(unwrap_badge_url(&wrapped).as_deref(), Some(real));
++      })
++   }
++
++   fn profile(url: &str) -> String {
++      json!({
++         "user": { "bio": format!("{CDN}{MARK}{}.png", hex(url)) },
++         "badges": [
++            { "id": "1", "icon": format!("{MARK}{}", hex(url)), "simple_icon_url": url },
++            { "id": "2", "icon": "0123abcd", "badge_id": u64::MAX },
++         ],
++      })
++      .to_string()
++   }
++
++   fn icon(json: &str) -> String {
++      let root = serde_json::from_str::<Value>(json).unwrap();
++      root["badges"][0]["icon"].as_str().unwrap().to_owned()
+    }
+ 
+    #[test]
+-   fn rejects_non_https_or_malformed_badge_urls() {
+-      let http = "http://example.com/a.png";
+-      let hex = http.bytes().fold(String::new(), |mut hex, b| {
+-         let _ = write!(hex, "{b:02x}");
+-         hex
+-      });
+-      let wrapped = format!("https://cdn.discordapp.com/badge-icons/phx_u_{hex}.png");
+-      assert_eq!(unwrap_badge_url(&wrapped), None);
+-      assert_eq!(
+-         unwrap_badge_url("https://cdn.discordapp.com/badge-icons/phx_u_zz.png"),
+-         None
+-      );
+-      assert_eq!(
+-         unwrap_badge_url("https://cdn.discordapp.com/badge-icons/normal.png"),
+-         None
+-      );
++   fn a_badge_of_the_plugin_is_fetched_from_its_own_host() {
++      let mut art = Art::default();
++      let renamed = art.rename(&profile(REAL)).unwrap();
++      let icon = icon(&renamed);
++      assert!(!icon.contains(&hex(REAL)));
++      for url in [
++         format!("{CDN}{icon}.png"),
++         format!("{CDN}{icon}.png?size=64"),
++         format!("{}{icon}.webp?size=64", HOSTS[1]),
++      ] {
++         assert_eq!(art.wanted(&url), Some(REAL), "{url}");
++      }
++      let before = serde_json::from_str::<Value>(&profile(REAL)).unwrap();
++      let after = serde_json::from_str::<Value>(&renamed).unwrap();
++      assert_eq!(after["user"], before["user"]);
++      assert_eq!(after["badges"][1], before["badges"][1]);
++      assert_eq!(after["badges"][0]["simple_icon_url"], REAL);
++      assert_eq!(art.rename(&profile(REAL)), Some(renamed));
++   }
++
++   #[test]
++   fn a_badge_list_keeps_the_kind_of_its_art() {
++      let mut art = Art::default();
++      let still = format!("{CDN}{MARK}{}.png", hex(REAL));
++      let moving = format!("{CDN}{MARK}{}.gif", hex(REAL));
++      let list = json!({ "badges": [{ "still": still, "moving": moving }] }).to_string();
++      let root = serde_json::from_str::<Value>(&art.rename(&list).unwrap()).unwrap();
++      for (key, end) in [("still", ".png"), ("moving", ".gif")] {
++         let url = root["badges"][0][key].as_str().unwrap();
++         assert!(url.ends_with(end), "{url}");
++         assert_eq!(art.wanted(url), Some(REAL));
++      }
++   }
++
++   #[test]
++   fn nothing_from_outside_is_replaced() {
++      let mut art = Art::default();
++      let icon = icon(&art.rename(&profile(REAL)).unwrap());
++      let hidden = hex("https://tracker.example/v?chat=1");
++      let proxy = "https://images-ext-1.discordapp.net/external/aB-c_1/https";
++      for url in [
++         format!("{proxy}/evil.example/badge-icons/{MARK}{hidden}.png?format=webp&width=400"),
++         format!("https://evil.example/badge-icons/{MARK}{hidden}.png"),
++         format!("{CDN}{MARK}{hidden}.png"),
++         format!("{CDN}{MARK}{}.png", hex(REAL)),
++         format!("{proxy}/evil.example/badge-icons/{icon}.png"),
++         format!("https://evil.example/badge-icons/{icon}.png"),
++         format!("{proxy}/cdn.discordapp.com/badge-icons/{icon}.png"),
++         format!("https://cdn.discordapp.com.evil.example/badge-icons/{icon}.png"),
++         format!("{CDN}0123abcd.png"),
++         String::new(),
++      ] {
++         assert_eq!(art.wanted(&url), None, "{url}");
++      }
++   }
++
++   #[test]
++   fn only_badges_are_renamed() {
++      let mut art = Art::default();
++      for json in [
++         json!({ "user": { "bio": format!("{MARK}{}", hex(REAL)) }, "badges": [] }),
++         json!({ "badges": [{ "icon": format!("{MARK}zz") }] }),
++         json!({ "badges": [{ "icon": format!("{MARK}{}", hex("http://example.com/a.png")) }] }),
++         json!([format!("{MARK}{}", hex(REAL))]),
++      ] {
++         assert_eq!(art.rename(&json.to_string()), None, "{json}");
++      }
++      assert_eq!(art.rename("phx_u_ is no JSON"), None);
++      assert!(art.urls.is_empty());
++      assert_eq!(rename("another-plugin", &profile(REAL)), None);
++   }
++
++   #[test]
++   fn nothing_is_replaced_while_the_toggle_is_off() {
++      let icon = icon(&ART.lock().unwrap().rename(&profile(REAL)).unwrap());
++      let url = format!("{CDN}{icon}.png");
++      assert_eq!(wanted(&url, || true), Some(REAL));
++      assert_eq!(wanted(&url, || false), None);
++      assert!(!phoenix_runtime::wasm_requested(PLUGIN));
++   }
++
++   #[test]
++   fn the_art_kept_is_bounded() {
++      let mut art = Art::default();
++      for at in 0..MOST {
++         assert!(
++            art.name(&format!("https://badges.equicord.org/{at}"))
++               .is_some()
++         );
++      }
++      assert_eq!(art.name("https://badges.equicord.org/more"), None);
++      assert!(art.name("https://badges.equicord.org/0").is_some());
++      let long = format!("https://badges.equicord.org/{}", "a".repeat(LONGEST));
++      assert_eq!(Art::default().name(&long), None);
++      assert_eq!((art.urls.len(), art.names.len()), (MOST, MOST));
+    }
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index a9f244af..44cc0dc1 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -809,6 +809,10 @@ impl Platform for Desktop {
+          .map_or(FrontAccount::Untracked, FrontAccount::User)
+    }
+ 
++   fn rename_badges(&self, plugin: &str, json: &str) -> Option<String> {
++      badges::rename(plugin, json)
++   }
++
+    fn account_holding(&self, credential: &str) -> Option<u64> {
+       if !clients::kept() {
+          return None;
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index bb82f25e..1ffa6f9c 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -716,6 +716,11 @@ pub fn wasm_decorate(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+    wasm::decorations::render(decoration, id)
+ }
+ 
++#[must_use]
++pub fn wasm_requested(plugin: &str) -> bool {
++   wasm::host().is_some_and(|host| host.requested(plugin))
++}
++
+ /// Non-blocking variant of [`wasm_decorate`] for UI-thread fast paths:
+ /// returns `None` when any active plugin store lock is currently held.
+ #[must_use]
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 7d67d4f2..f9b36aec 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -852,6 +852,10 @@ pub trait Platform: Sync {
+       None
+    }
+ 
++   fn rename_badges(&self, _plugin: &str, _json: &str) -> Option<String> {
++      None
++   }
++
+    /// The OS and CPU plugins are matched against, as `std::env::consts`
+    /// names them.
+    fn host(&self) -> (&'static str, &'static str) {
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index b6316585..8bb611b8 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -1837,9 +1837,15 @@ pub fn intercept_response(
+          }
+          continue;
+       };
+-      if !kept || pruned {
++      let renamed = ["profile", "badges"]
++         .iter()
++         .any(|name| endpoint::is(&discord::Endpoint::Named((*name).to_owned()), path))
++         .then(|| crate::platform()?.rename_badges(&session.shared.name, &text))
++         .flatten();
++      if !kept || pruned || renamed.is_some() {
+          draft.doc = None;
+       }
++      let text = renamed.unwrap_or(text);
+       draft.status = new_status;
+       draft.bytes = Arc::new(text.into_bytes());
+    }
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 9f9f8122..021e065e 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1213,6 +1213,11 @@ impl Host {
+       }));
+    }
+ 
++   #[must_use]
++   pub fn requested(&self, name: &str) -> bool {
++      self.plugin(name).is_some_and(|plugin| plugin.requested())
++   }
++
+    #[must_use]
+    pub fn occupy(&self, name: &str) -> Option<session::Occupied> {
+       Some(self.plugin(name)?.session()?.occupy())

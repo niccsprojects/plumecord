@@ -1,20 +1,36 @@
+mod files;
+mod gifs;
 mod media;
+mod zip;
 
 use std::cell::RefCell;
 
+use exports::sunbird::plugin::rewrite_handler::Verdict;
+use exports::sunbird::plugin::ui_handler::Event;
 use plumecord_sdk::{Status, Switchboard, Unavailable};
-use sunbird::plugin::entities::Message;
+use sunbird::plugin::discord::{Request, Response};
+use sunbird::plugin::entities::{Body, Message};
+use sunbird::plugin::gateway::Payload;
 use sunbird::plugin::log::{Level, write};
-use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use sunbird::plugin::settings::{
+    Choice as Pick, Kind, Select, Spec, SwitchSpec, Value, get as setting,
+};
 use sunbird::plugin::tweaks::{Held as Switch, take};
-use sunbird::plugin::types::Icon;
+use sunbird::plugin::types::{Icon, Place};
 use sunbird::plugin::ui::{Action, Choice, MessageAction, add_message_action, open_url};
+
+use gifs::Gifs;
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
-#[derive(Clone, Copy, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
     Voice,
+    Zip,
+    ZipDialog,
+    ZipPart,
+    ZipMore,
+    Gif,
 }
 
 #[expect(
@@ -24,7 +40,14 @@ enum Hook {
 enum Held {
     Switch(Switch),
     VoiceRow(Action),
+    Zip(Action, Option<Switch>),
+    Gifs(Gifs),
+    Zoom(String, Switch),
 }
+
+const ZOOM: &str = "zoomMultiplier";
+const ZOOMS: [&str; 6] = ["2", "4", "6", "8", "10", "16"];
+const DEFAULT_ZOOM: &str = "4";
 
 struct Extra {
     toggle: Toggle,
@@ -64,7 +87,42 @@ const EXTRAS: [Extra; 3] = [
 
 thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
+    static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static HELD_EXTRAS: RefCell<[Option<Switch>; EXTRAS.len()]> = const { RefCell::new([const { None }; EXTRAS.len()]) };
+}
+
+fn once(level: Level, line: &str) {
+    SAID.with_borrow_mut(|said| {
+        if !said.iter().any(|known| known == line) {
+            write(level, line);
+            said.push(line.to_owned());
+        }
+    });
+}
+
+fn zoom() -> String {
+    match setting(ZOOM) {
+        Value::Text(zoom) if ZOOMS.contains(&zoom.as_str()) => zoom,
+        _ => DEFAULT_ZOOM.to_owned(),
+    }
+}
+
+fn zoom_setting() -> Spec {
+    Spec {
+        key: ZOOM.to_owned(),
+        title: "Largest zoom".to_owned(),
+        description: Some("How far the crop step zooms in, Discord stops at 2 times".to_owned()),
+        kind: Kind::Select(Select {
+            options: ZOOMS
+                .iter()
+                .map(|&zoom| Pick {
+                    value: zoom.to_owned(),
+                    label: format!("{zoom} times"),
+                })
+                .collect(),
+            default: DEFAULT_ZOOM.to_owned(),
+        }),
+    }
 }
 
 fn settings() -> Vec<Spec> {
@@ -79,7 +137,23 @@ fn settings() -> Vec<Spec> {
                 holds: None,
             }),
         })
+        .chain([zoom_setting()])
         .collect()
+}
+
+fn zip_button() -> Result<Held, Unavailable> {
+    let action = add_message_action(Hook::Zip.into(), &zip::row()).map_err(|_| {
+        Unavailable::from(
+            "neither the file attachments nor the message menu was found in this Discord build",
+        )
+    })?;
+    let beside = take(&format!("attachment-action-{}", u32::from(Hook::Zip)))
+        .inspect_err(|err| {
+            let line = format!("zip preview: no button beside files, {}", err.name());
+            once(Level::Warn, &line);
+        })
+        .ok();
+    Ok(Held::Zip(action, beside))
 }
 
 fn voice_row() -> MessageAction {
@@ -97,6 +171,21 @@ fn voice_row() -> MessageAction {
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     let (switch, missing) = match toggle {
+        Toggle::ZipPreview => return zip_button(),
+        Toggle::BetterGifAltText => {
+            return gifs::hook().map(Held::Gifs).map_err(|_| {
+                "messages could not be read in this Discord build, so GIFs get no description"
+                    .into()
+            });
+        }
+        Toggle::UnlockedAvatarZoom => {
+            let zoom = zoom();
+            return take(&format!("avatar-crop-zoom-{zoom}"))
+                .map(|held| Held::Zoom(zoom, held))
+                .map_err(|_| {
+                    "the crop step was not found in this Discord build, so it zooms 2 times".into()
+                });
+        }
         Toggle::FixImagesQuality => (
             "original-images",
             "Discord's image links could not be changed in this Discord build, so images load at Discord's size",
@@ -131,7 +220,15 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
 
 fn sync() -> Status {
     SWITCHBOARD.with_borrow_mut(|switchboard| {
+        let zooms = Toggle::UnlockedAvatarZoom;
+        let picked = zoom();
+        if matches!(switchboard.held(zooms), Some(Held::Zoom(held, _)) if *held != picked) {
+            switchboard.sync(|toggle| toggle != zooms && host::wanted(toggle), enable);
+        }
         let status = switchboard.sync(host::wanted, enable);
+        if !switchboard.is_on(Toggle::ZipPreview) {
+            zip::close();
+        }
         HELD_EXTRAS.with_borrow_mut(|held| {
             for (extra, held) in EXTRAS.iter().zip(held) {
                 let wanted = switchboard.is_on(extra.toggle)
@@ -177,11 +274,42 @@ module! {
             host::report(&sync());
         }
 
-        fn action_visible(_tag: Hook, message: &Message) -> bool {
-            recording(message).is_some()
+        fn action_visible(tag: Hook, message: &Message) -> bool {
+            match tag {
+                Hook::Zip => zip::shows_on(message),
+                Hook::Voice => recording(message).is_some(),
+                _ => false,
+            }
         }
 
-        async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+        fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+            if let Some(message) = payload.message() {
+                gifs::describe(&message);
+            }
+            Verdict::Keep
+        }
+
+        async fn discord_rewrite_response(
+            _tag: Hook,
+            _request: Request,
+            status: u16,
+            body: &Body,
+        ) -> Option<Response> {
+            if status == 200 {
+                gifs::describe_all(body);
+            }
+            None
+        }
+
+        async fn ui_event(tag: Hook, event: Event, _place: Place) {
+            zip::event(tag, &event);
+        }
+
+        async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+            if tag == Hook::Zip {
+                zip::preview(message).await;
+                return;
+            }
             if let Some(url) = recording(message)
                 && let Err(err) = open_url(&url)
             {

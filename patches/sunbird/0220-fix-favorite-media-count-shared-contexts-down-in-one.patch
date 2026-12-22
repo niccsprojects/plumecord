@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:44:29 +0100
+Subject: [PATCH] fix(favorite-media): count shared contexts down in one
+ checked place
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/favorite_media.rs | 62 +++++++++++++++-----
+ crates/runtime-desktop/src/gpui.rs           | 14 +++++
+ crates/runtime-desktop/src/redraw.rs         |  5 +-
+ crates/stand-in/src/leyline.rs               | 55 +++++++++++++++++
+ 4 files changed, 118 insertions(+), 18 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index 091c3a69..bb2fdd99 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -945,28 +945,33 @@ impl Drop for Star {
+             PosterContext::Copied { drop, .. } => RcDrop::Full(drop),
+             PosterContext::Shared { drop, .. } => drop,
+          };
+-         let context = self.context.as_mut_ptr();
+          // SAFETY: the clone or provider gave us one owned context on the UI thread.
+-         unsafe {
+-            if let Some(target) = release_target(context, drop) {
+-               std::mem::transmute::<usize, ContextDropFn>(target)(context);
+-            }
+-         }
++         unsafe { release_context(self.context.as_mut_ptr(), drop) };
++      }
++   }
++}
++
++/// # Safety
++/// The slot owns the context, for `Last` as one strong count of a live Rc on
++/// this thread.
++unsafe fn release_context(context: *mut u8, drop: RcDrop) {
++   // SAFETY: the caller's, and the target takes the slot.
++   unsafe {
++      if let Some(target) = release_target(context, drop) {
++         std::mem::transmute::<usize, ContextDropFn>(target)(context);
+       }
+    }
+ }
+ 
+ /// # Safety
+-///
+ /// For `Last`, the slot owns one strong count of a live Rc on this thread.
+ unsafe fn release_target(context: *const u8, drop: RcDrop) -> Option<usize> {
+    match drop {
+       RcDrop::Full(target) => Some(target),
+       RcDrop::Last(target) => {
+          // SAFETY: the Rc's first word is its strong count.
+-         let strong = unsafe { &*context.cast::<*const Cell<usize>>().read_unaligned() };
+-         strong.set(strong.get() - 1);
+-         (strong.get() == 0).then_some(target)
++         unsafe { gpui::release_rc(context.cast::<*mut usize>().read_unaligned()) }
++            .then_some(target)
+       },
+    }
+ }
+@@ -1206,26 +1211,55 @@ unsafe extern "C" fn call_star(
+ mod tests {
+    use phoenix_sigs::locate::favorite_media::GifLayout;
+ 
++   use stand_in::leyline;
++
+    use super::{
+-      Cell,
+       Favorite,
+       RcDrop,
++      release_context,
+       release_target,
+       still_image,
+    };
+ 
++   fn row_and_posters(release: unsafe fn(*mut u8)) -> Vec<String> {
++      // SAFETY: the row owns its context until `context_leave`, and each
++      // poster one count of it that `release` gives back.
++      unsafe {
++         let row = leyline::context_new();
++         let mut posters = [leyline::context_share(row), leyline::context_share(row)];
++         for poster in &mut posters {
++            release(poster.as_mut_ptr().cast());
++         }
++         let mut redrawn = leyline::context_share(row);
++         release(redrawn.as_mut_ptr().cast());
++         leyline::context_leave(row);
++      }
++      leyline::audit()
++   }
++
++   #[test]
++   fn posters_leave_the_rows_context_to_the_row() {
++      let faults = row_and_posters(|context| {
++         let drop_slow = leyline::context_drop_slow as *const () as usize;
++         // SAFETY: `row_and_posters` hands over one count.
++         unsafe { release_context(context, RcDrop::Last(drop_slow)) };
++      });
++      assert_eq!(faults, Vec::<String>::new());
++   }
++
+    #[test]
+    fn only_the_last_poster_releases_the_shared_context() {
+-      let strong = Cell::new(2usize);
+-      let rc = &raw const strong;
++      let mut strong = 2usize;
++      let rc = &raw mut strong;
+       let slot = (&raw const rc).cast();
+       // SAFETY: the slot points to the live count for both releases.
+       unsafe {
+          assert_eq!(release_target(slot, RcDrop::Full(1)), Some(1));
+          assert_eq!(release_target(slot, RcDrop::Last(2)), None);
+          assert_eq!(release_target(slot, RcDrop::Last(2)), Some(2));
++         assert_eq!(release_target(slot, RcDrop::Last(2)), None);
+       }
+-      assert_eq!(strong.get(), 0);
++      assert_eq!(strong, 0);
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 07659221..35acb0e6 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2113,6 +2113,20 @@ pub fn rc_box<T>(alloc: AllocOrOomFn, capture: Box<T>) -> *mut RcInner {
+    rc
+ }
+ 
++/// # Safety
++/// `strong` is the live count of an `Rc` this thread owns one count of.
++#[must_use]
++pub const unsafe fn release_rc(strong: *mut usize) -> bool {
++   // SAFETY: the caller's.
++   unsafe {
++      let Some(left) = strong.read().checked_sub(1) else {
++         return false;
++      };
++      strong.write(left);
++      left == 0
++   }
++}
++
+ /// Allocates an `RcInner { strong: 1, weak: 1, action_id: value }` on
+ /// `Discord.exe`'s own heap so Discord's `Rc::drop` frees it cleanly.
+ pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index 0ecc93f7..bedf503d 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -448,10 +448,7 @@ impl Drop for AppGuard {
+             .byte_add(fields.borrow_flag)
+             .cast::<isize>()
+             .write(0);
+-         let strong = self.cell;
+-         let count = strong.read() - 1;
+-         strong.write(count);
+-         if count == 0 {
++         if crate::gpui::release_rc(self.cell) {
+             (self.layout.strong_drop)(&raw const self.cell);
+          }
+       }
+diff --git a/crates/stand-in/src/leyline.rs b/crates/stand-in/src/leyline.rs
+index cca94cb1..8d1c71ec 100644
+--- a/crates/stand-in/src/leyline.rs
++++ b/crates/stand-in/src/leyline.rs
+@@ -268,6 +268,61 @@ unsafe fn content_drop(content: usize) {
+    }
+ }
+ 
++const CONTEXT_BYTES: usize = 0x30;
++
++#[must_use]
++pub unsafe fn context_new() -> usize {
++   let rc = unsafe { alloc(CONTEXT_BYTES, 8) }.addr();
++   unsafe {
++      put(rc, 1);
++      put(rc + 8, 1);
++   }
++   rc
++}
++
++fn context_live(rc: usize, what: &str) -> bool {
++   let live = HEAP.with_borrow(|heap| heap.live.contains_key(&rc));
++   if !live {
++      fault(format!("{what} a context that is already freed"));
++   }
++   live
++}
++
++#[must_use]
++pub unsafe fn context_share(rc: usize) -> [usize; 2] {
++   if context_live(rc, "shares") {
++      unsafe { put(rc, word(rc) + 1) };
++   }
++   [rc, 0]
++}
++
++pub unsafe extern "C" fn context_drop_slow(slot: *mut u8) {
++   let rc = address(unsafe { word(slot.addr()) });
++   if !context_live(rc, "drops") {
++      return;
++   }
++   let owners = unsafe { word(rc) };
++   if owners != 0 {
++      fault(format!("context dropped with {owners} owners"));
++   }
++   unsafe {
++      put(rc + 8, word(rc + 8) - 1);
++      dealloc(rc as *mut u8, CONTEXT_BYTES, 8);
++   }
++}
++
++pub unsafe fn context_leave(rc: usize) {
++   if !context_live(rc, "leaves") {
++      return;
++   }
++   let left = unsafe { word(rc) } - 1;
++   unsafe { put(rc, left) };
++   if left == 0 {
++      let mut slot = [rc, 0];
++      unsafe { context_drop_slow(slot.as_mut_ptr().cast()) };
++   }
++}
++
+ pub type DrawnRow = (f32, u8, Vec<(Vec<usize>, f32)>);
+ 
+ #[must_use]

@@ -105,7 +105,7 @@ fn native_rows_follow_switch_rows() {
     let found = cards(&snapshot, "ImageZoom");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "media-viewer");
-    assert_eq!(found[0].total, 7);
+    assert_eq!(found[0].total, 10);
 }
 
 #[test]

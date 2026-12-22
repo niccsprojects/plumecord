@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:44:30 +0100
+Subject: [PATCH] fix(ready): keep every account's rewritten READY alive
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/ready.rs | 227 ++++++++++++++++++++++------
+ 1 file changed, 184 insertions(+), 43 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/ready.rs b/crates/runtime-desktop/src/ready.rs
+index 2febb134..0d9f9bfe 100644
+--- a/crates/runtime-desktop/src/ready.rs
++++ b/crates/runtime-desktop/src/ready.rs
+@@ -14,6 +14,11 @@
+ 
+ use std::{
+    cell::Cell,
++   collections::VecDeque,
++   hash::{
++      DefaultHasher,
++      Hasher as _,
++   },
+    sync::{
+       Mutex,
+       OnceLock,
+@@ -36,20 +41,18 @@ type SourceFn = unsafe fn(*const u8) -> (*const u8, usize);
+ /// Largest READY rewritten. Above it Phoenix streams READY in entries, which
+ /// no rewrite has been tried on.
+ const TEXT_MAX: usize = 2 * 1024 * 1024;
+-/// How many rewritten READYs stay alive, so a hydration of the previous one
+-/// still reading its JSON never reads freed memory.
+-const KEPT: usize = 2;
++const KEPT_MAX: usize = 64 * 1024 * 1024;
++const SEEN_MOST: usize = 16;
+ /// Bytes of each end of a READY's original text kept to recognize its frame.
+ const ENDS: usize = 64;
+ 
+ static HANDLER: OnceLock<HandlerFn> = OnceLock::new();
+ static SUPPLEMENTAL: OnceLock<SupplementalFn> = OnceLock::new();
+ static SOURCE: OnceLock<SourceFn> = OnceLock::new();
+-/// The last rewritten READYs, newest last.
+-static REWRITTEN: Mutex<Vec<Rewrite>> = Mutex::new(Vec::new());
+-/// The last READY text plugin hooks saw, so the handler's later reads of the
++static REWRITTEN: Mutex<Kept> = Mutex::new(Kept::new());
++/// The last READY texts plugin hooks saw, so the handler's later reads of the
+ /// same frame don't run them again when they kept it as it was.
+-static SEEN: Mutex<Option<Text>> = Mutex::new(None);
++static SEEN: Mutex<VecDeque<Text>> = Mutex::new(VecDeque::new());
+ 
+ thread_local! {
+    /// Whether this thread is inside the READY handler, whose frame reads are
+@@ -57,35 +60,104 @@ thread_local! {
+    static IN_HANDLER: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+-/// A frame's original text, by address, length and ends.
++/// A frame's original text, by address, length, ends and hash.
+ #[derive(PartialEq, Eq)]
+ struct Text {
+    at:   (usize, usize),
+-   /// The text's ends, so a later frame that reuses its buffer at the same
+-   /// length is not taken for it.
+    ends: Vec<u8>,
++   hash: u64,
+ }
+ 
+ impl Text {
+    fn of(text: &[u8]) -> Self {
+-      let ends = if text.len() <= 2 * ENDS {
++      Self {
++         at:   (text.as_ptr() as usize, text.len()),
++         ends: Self::ends(text),
++         hash: Self::hash(text),
++      }
++   }
++
++   fn ends(text: &[u8]) -> Vec<u8> {
++      if text.len() <= 2 * ENDS {
+          text.to_vec()
+       } else {
+          [&text[..ENDS], &text[text.len() - ENDS..]].concat()
+-      };
+-      Self {
+-         at: (text.as_ptr() as usize, text.len()),
+-         ends,
+       }
+    }
++
++   fn hash(text: &[u8]) -> u64 {
++      let mut hasher = DefaultHasher::new();
++      hasher.write(text);
++      hasher.finish()
++   }
++
++   fn is(&self, text: &[u8], whole: bool) -> bool {
++      self.at == (text.as_ptr() as usize, text.len())
++         && self.ends == Self::ends(text)
++         && (!whole || self.hash == Self::hash(text))
++   }
+ }
+ 
+-/// A READY's rewritten JSON and the original text its frame still holds.
++/// A READY's rewritten JSON and the original text its frame holds.
+ struct Rewrite {
+    from: Text,
+    json: String,
+ }
+ 
++struct Kept {
++   all:   Vec<Rewrite>,
++   bytes: usize,
++}
++
++impl Kept {
++   const fn new() -> Self {
++      Self {
++         all:   Vec::new(),
++         bytes: 0,
++      }
++   }
++
++   const fn full(&self) -> bool {
++      self.bytes >= KEPT_MAX
++   }
++
++   fn add(&mut self, from: Text, json: String) -> (*const u8, usize) {
++      let at = (json.as_ptr(), json.len());
++      self.bytes += json.len();
++      self.all.push(Rewrite { from, json });
++      at
++   }
++
++   fn replaced_by(&mut self, text: &[u8]) {
++      let at = text.as_ptr() as usize;
++      for rewrite in &mut self.all {
++         if rewrite.from.at.0 == at {
++            rewrite.from.at = (0, 0);
++         }
++      }
++   }
++
++   fn find(&self, text: &[u8], whole: bool) -> Option<(*const u8, usize)> {
++      self
++         .all
++         .iter()
++         .rev()
++         .find(|rewrite| rewrite.from.is(text, whole))
++         .map(|rewrite| (rewrite.json.as_ptr(), rewrite.json.len()))
++   }
++}
++
++fn unseen(seen: &mut VecDeque<Text>, text: &[u8]) -> bool {
++   if seen.iter().any(|known| known.is(text, true)) {
++      return false;
++   }
++   if seen.len() == SEEN_MOST {
++      seen.pop_front();
++   }
++   seen.push_back(Text::of(text));
++   true
++}
++
+ /// Hooks the session's READY handler and the frame text accessor it reads
+ /// READY through from [`crate::prepare`], once the registry is read and before
+ /// Discord's threads run.
+@@ -137,18 +209,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+ 
+ /// The JSON standing in for the frame text at `ptr`, if it was rewritten.
+ fn swapped(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+-   REWRITTEN
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .iter()
+-      .rev()
+-      .find(|rewrite| {
+-         // SAFETY: Phoenix's accessor just returned this text from a live
+-         // frame.
+-         rewrite.from.at == (ptr as usize, len)
+-            && rewrite.from == Text::of(unsafe { std::slice::from_raw_parts(ptr, len) })
+-      })
+-      .map(|rewrite| (rewrite.json.as_ptr(), rewrite.json.len()))
++   let kept = REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
++   if ptr.is_null() || kept.all.is_empty() {
++      return None;
++   }
++   // SAFETY: Phoenix's accessor just returned this text from a live frame.
++   kept.find(
++      unsafe { std::slice::from_raw_parts(ptr, len) },
++      IN_HANDLER.get(),
++   )
+ }
+ 
+ /// Runs plugin hooks on READY's text at `ptr` once, and keeps their JSON for
+@@ -160,29 +229,31 @@ fn rewrite(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    }
+    // SAFETY: Phoenix's accessor just returned this text from a live frame.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+-   let text = Text::of(bytes);
+-   {
+-      let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+-      if seen.as_ref() == Some(&text) {
+-         return None;
+-      }
+-      *seen = Some(Text::of(bytes));
++   if !unseen(
++      &mut SEEN.lock().unwrap_or_else(PoisonError::into_inner),
++      bytes,
++   ) {
++      return None;
+    }
++   let full = {
++      let mut kept = REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
++      kept.replaced_by(bytes);
++      kept.full()
++   };
+    let original = std::str::from_utf8(bytes).ok()?;
+-   if len > TEXT_MAX {
++   if len > TEXT_MAX || full {
+       log::warn!("ready: READY of {} KB passes unrewritten", len / 1024);
+       gateway::observe(event, original);
+       return None;
+    }
+    let json = gateway::intercept(event, original)?;
+    log::info!("ready: READY rewritten ({} KB)", len / 1024);
+-   let at = (json.as_ptr(), json.len());
+-   let mut kept = REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+-   kept.push(Rewrite { from: text, json });
+-   let stale = kept.len().saturating_sub(KEPT);
+-   kept.drain(..stale);
+-   drop(kept);
+-   Some(at)
++   Some(
++      REWRITTEN
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .add(Text::of(bytes), json),
++   )
+ }
+ 
+ extern "C" fn handler_ready(out: *mut u8, this: usize, cx: usize, rest: usize) -> *mut u8 {
+@@ -255,3 +326,73 @@ extern "C" fn supplemental_parse(out: *mut u8, ptr: *const u8, len: usize) -> *m
+    // SAFETY: the trampoline runs the original parse with Phoenix's arguments.
+    unsafe { original(out, ptr, len) }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn read((ptr, len): (*const u8, usize)) -> String {
++      // SAFETY: `Kept` frees nothing while the test holds it.
++      String::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()).unwrap()
++   }
++
++   #[test]
++   fn every_account_keeps_its_rewritten_ready() {
++      let frames = (0..6)
++         .map(|account| format!("{{\"user\":{account}}}{}", " ".repeat(300)))
++         .collect::<Vec<_>>();
++      let mut kept = Kept::new();
++      let handed = frames
++         .iter()
++         .enumerate()
++         .map(|(account, frame)| {
++            kept.add(Text::of(frame.as_bytes()), format!("rewritten {account}"))
++         })
++         .collect::<Vec<_>>();
++      for (account, (frame, handed)) in frames.iter().zip(handed).enumerate() {
++         assert_eq!(read(handed), format!("rewritten {account}"));
++         for whole in [true, false] {
++            assert_eq!(kept.find(frame.as_bytes(), whole), Some(handed));
++         }
++      }
++   }
++
++   #[test]
++   fn a_frame_in_an_older_ones_buffer_is_not_taken_for_it() {
++      let mut buffer = vec![b' '; 1000];
++      let mut kept = Kept::new();
++      let mut seen = VecDeque::new();
++      assert!(unseen(&mut seen, &buffer));
++      let first = kept.add(Text::of(&buffer), "first".to_owned());
++      assert!(!unseen(&mut seen, &buffer));
++
++      buffer[500] = b'x';
++      assert_eq!(kept.find(&buffer, true), None);
++      assert!(unseen(&mut seen, &buffer));
++      kept.replaced_by(&buffer);
++      assert_eq!(kept.find(&buffer, false), None);
++      let second = kept.add(Text::of(&buffer), "second".to_owned());
++      for whole in [true, false] {
++         assert_eq!(kept.find(&buffer, whole), Some(second));
++      }
++      assert_eq!(read(first), "first");
++   }
++
++   #[test]
++   fn seen_and_kept_readys_are_bounded() {
++      let frames = (0..=SEEN_MOST).map(|at| at.to_string()).collect::<Vec<_>>();
++      let mut seen = VecDeque::new();
++      assert!(
++         frames
++            .iter()
++            .all(|frame| unseen(&mut seen, frame.as_bytes()))
++      );
++      assert_eq!(seen.len(), SEEN_MOST);
++
++      let mut kept = Kept::new();
++      assert!(!kept.full());
++      kept.bytes = KEPT_MAX - 1;
++      kept.add(Text::of(b"frame"), "{}".to_owned());
++      assert!(kept.full());
++   }
++}
