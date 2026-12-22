@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use plumecord_themes::player::{
-    Bar, CLEAR_FOR, Change, Command, Guard, Pause, RELEASE_AFTER, RESTARTS, Rect, Report,
-    START_WITHIN, STEADY_AFTER, Show, Step, target, visible,
+    Bar, CLEAR_FOR, COUNT_FOR, Change, Command, Guard, Intake, Late, Pause, RELEASE_AFTER,
+    RESTARTS, Rect, Report, START_WITHIN, STEADY_AFTER, Show, Step, Tally, target, visible,
 };
 use plumecord_themes::video::VideoError;
 
@@ -157,8 +157,9 @@ fn lines_survive_the_pipe_and_odd_ones_are_refused() {
     ] {
         assert_eq!(Command::parse(&command.to_string()), Some(command));
     }
-    let report = Report::Ready((3840, 2160));
-    assert_eq!(Report::parse(&report.to_string()), Some(report));
+    for report in [Report::Ready((3840, 2160)), Report::Late(LATE)] {
+        assert_eq!(Report::parse(&report.to_string()), Some(report));
+    }
     for bad in [
         "",
         "ready",
@@ -166,11 +167,80 @@ fn lines_survive_the_pipe_and_odd_ones_are_refused() {
         "ready 1 99999",
         "ready 1 2 3",
         "ready -1 2",
+        "late 0 5 9",
+        "late 6 5 9",
+        "late 1 5",
+        "late 1 5 99999999999",
         "x",
     ] {
         assert_eq!(Report::parse(bad), None, "{bad}");
         assert_eq!(Command::parse(bad), None, "{bad}");
     }
+}
+
+const LATE: Late = Late {
+    late: 14,
+    frames: 1800,
+    worst: Duration::from_millis(180),
+};
+
+fn count(slow: impl Fn(u32) -> Duration, frames: u32) -> Vec<Late> {
+    let mut now = Instant::now();
+    let mut tally = Tally::default();
+    (0..frames)
+        .filter_map(|frame| {
+            now += FRAME + slow(frame);
+            tally.shown(now, FRAME * frame)
+        })
+        .collect()
+}
+
+const FRAME: Duration = Duration::from_millis(40);
+
+#[test]
+fn late_frames_are_told_once_a_minute_and_a_smooth_minute_is_silent() {
+    let ms = Duration::from_millis;
+    assert_eq!(count(|_| Duration::ZERO, 10_000), []);
+    assert_eq!(
+        count(|frame| ms(u64::from(frame % 2) * 15), 10_000),
+        [],
+        "a frame a little off is not late"
+    );
+    let told = count(|frame| ms(if frame == 9 { 180 } else { 0 }), 10_000);
+    let [only] = told[..] else {
+        panic!("{told:?}");
+    };
+    assert_eq!((only.late, only.worst), (1, ms(180)));
+    assert_eq!(
+        count(|_| ms(40), 3001).len(),
+        4,
+        "four minutes, four reports"
+    );
+}
+
+#[test]
+fn a_pause_is_no_late_frame() {
+    let now = Instant::now();
+    let mut tally = Tally::default();
+    assert_eq!(tally.shown(now, Duration::ZERO), None);
+    tally.rest();
+    assert_eq!(tally.shown(now + 2 * COUNT_FOR, FRAME), None);
+}
+
+#[test]
+fn a_talkative_player_is_heard_once_a_minute() {
+    let now = Instant::now();
+    let mut intake = Intake::default();
+    let (ready, late) = (Report::Ready((16, 16)), Report::Late(LATE));
+    assert!(intake.lets(now, ready));
+    assert!(!intake.lets(now, ready));
+    assert!(intake.lets(now, late));
+    assert!(!intake.lets(now + 30 * SECOND, late));
+    assert!(intake.lets(now + 59 * SECOND, late));
+    assert_eq!(
+        LATE.to_string(),
+        "14 of 1800 frames came late, worst 180 ms"
+    );
 }
 
 #[test]

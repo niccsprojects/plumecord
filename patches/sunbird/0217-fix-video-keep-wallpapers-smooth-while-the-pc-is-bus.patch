@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:42:44 +0100
+Subject: [PATCH] fix(video): keep wallpapers smooth while the pc is busy
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/player.rs                | 69 +++++++++++++++++++---
+ crates/inject/src/still.rs                 |  8 +--
+ crates/inject/tests/player.rs              |  3 +
+ crates/runtime-desktop/src/video.rs        | 24 ++++++--
+ crates/runtime-desktop/src/video/launch.rs |  4 +-
+ 5 files changed, 87 insertions(+), 21 deletions(-)
+
+diff --git a/crates/inject/src/player.rs b/crates/inject/src/player.rs
+index 6373f7cd..c070a78e 100644
+--- a/crates/inject/src/player.rs
++++ b/crates/inject/src/player.rs
+@@ -37,6 +37,7 @@ use plumecord_themes::{
+    player::{
+       Command,
+       Report,
++      Tally,
+       target,
+    },
+    video::{
+@@ -82,7 +83,13 @@ use crate::{
+ };
+ 
+ const QUEUE: usize = 3;
+-const LATE: Duration = Duration::from_millis(150);
++const SLACK: Duration = Duration::from_millis(4);
++const NORMAL_PRIORITY: u32 = 0x20;
++const POWER_THROTTLING: i32 = 4;
++const EXECUTION_SPEED: u32 = 1;
++const TIMER_RESOLUTION: u32 = 4;
++const HIGHEST: i32 = 2;
++const PLAYBACK: &str = "Playback";
+ const BGRA: u32 = 87;
+ const RENDER_TARGET_OUTPUT: u32 = 0x20;
+ const FLIP_SEQUENTIAL: u32 = 3;
+@@ -124,6 +131,10 @@ unsafe extern "system" {
+       name: *const u16,
+    ) -> Handle;
+    fn SetEvent(event: Handle) -> i32;
++   fn GetCurrentProcess() -> Handle;
++   fn GetCurrentThread() -> Handle;
++   fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
++   fn SetProcessInformation(process: Handle, class: i32, info: *const c_void, size: u32) -> i32;
+    fn CreateWaitableTimerExW(
+       attributes: *mut c_void,
+       name: *const u16,
+@@ -323,6 +334,31 @@ const unsafe extern "system" fn stream_clone(_: *mut Stream, _: *mut Raw) -> Hr
+    E_NOTIMPL
+ }
+ 
++type Schedule = unsafe extern "system" fn(*const u16, *mut u32) -> Handle;
++
++fn full_speed() {
++   let state = [1, EXECUTION_SPEED | TIMER_RESOLUTION, 0_u32];
++   unsafe {
++      SetProcessInformation(
++         GetCurrentProcess(),
++         POWER_THROTTLING,
++         state.as_ptr().cast(),
++         12,
++      );
++   }
++}
++
++fn raise() {
++   let name: Vec<u16> = PLAYBACK.encode_utf16().chain([0]).collect();
++   let mut index = 0;
++   let scheduled = module("avrt.dll")
++      .and_then(|avrt| unsafe { export::<Schedule>(avrt, b"AvSetMmThreadCharacteristicsW\0") })
++      .is_some_and(|schedule| !unsafe { schedule(name.as_ptr(), &raw mut index) }.is_null());
++   if !scheduled {
++      unsafe { SetThreadPriority(GetCurrentThread(), HIGHEST) };
++   }
++}
++
+ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+@@ -395,7 +431,9 @@ pub fn run(args: &[OsString]) -> i32 {
+ }
+ 
+ fn play(args: &[OsString]) -> Result<(), VideoError> {
+-   confine(None).ok_or(VideoError::Failed)?;
++   confine(None, NORMAL_PRIORITY).ok_or(VideoError::Failed)?;
++   full_speed();
++   raise();
+    let number = |at: usize| {
+       args
+          .get(at)
+@@ -458,6 +496,7 @@ fn play(args: &[OsString]) -> Result<(), VideoError> {
+       next: 0,
+       wanted: None,
+       said: false,
++      tally: Tally::default(),
+    }
+    .run()
+ }
+@@ -494,6 +533,7 @@ struct Show {
+    next:     i64,
+    wanted:   Option<(u32, u32)>,
+    said:     bool,
++   tally:    Tally,
+ }
+ 
+ impl Show {
+@@ -509,6 +549,7 @@ impl Show {
+          }
+          let commands = mem::take(&mut shared.commands);
+          let head = shared.frames.front().map(|frame| frame.at);
++         let filled = shared.frames.len() >= QUEUE;
+          drop(shared);
+          let told = !commands.is_empty();
+          for command in commands {
+@@ -518,19 +559,20 @@ impl Show {
+             continue;
+          }
+          let first = !self.said;
+-         let Some(at) = head.filter(|_| self.playing || first) else {
++         let Some(at) = head
++            .filter(|_| self.playing || first)
++            .filter(|_| first || filled || self.began.is_some())
++         else {
++            if head.is_none() {
++               self.began = None;
++            }
+             self.wait(None);
+             continue;
+          };
+          let now = Instant::now();
+          let due = self
+             .began
+-            .map(|(began, from)| began + ticks(at - from))
+-            .filter(|due| now < *due + LATE)
+-            .unwrap_or_else(|| {
+-               self.began = Some((now, at));
+-               now
+-            });
++            .map_or(now, |(began, from)| began + ticks(at - from));
+          if due > now {
+             self.wait(Some(due - now));
+             continue;
+@@ -542,10 +584,17 @@ impl Show {
+          self.next = frame.place + 1;
+          let source = frame.shape.shown();
+          self.out.show(&frame, self.wanted.unwrap_or(source))?;
++         let shown = Instant::now();
++         if self.began.is_none() || shown > due + SLACK {
++            self.began = Some((shown, at));
++         }
+          if first {
+             self.said = true;
+             say(Report::Ready(source))?;
+          }
++         if let Some(late) = self.tally.shown(shown, ticks(at)) {
++            say(Report::Late(late))?;
++         }
+       }
+    }
+ 
+@@ -557,6 +606,7 @@ impl Show {
+             }
+             self.playing = true;
+             self.began = None;
++            self.tally.rest();
+          },
+          Command::Pause => self.playing = false,
+          Command::Release => {
+@@ -586,6 +636,7 @@ impl Show {
+       let board = Arc::clone(&self.board);
+       let from = self.next;
+       self.decoding = Some(std::thread::spawn(move || {
++         raise();
+          let failed = pump(&board, reader, turn, from).err();
+          let mut shared = lock(&board.shared);
+          if shared.turn == turn {
+diff --git a/crates/inject/src/still.rs b/crates/inject/src/still.rs
+index c7facab8..ea3d7228 100644
+--- a/crates/inject/src/still.rs
++++ b/crates/inject/src/still.rs
+@@ -164,7 +164,7 @@ pub fn run(path: Option<&OsStr>) -> i32 {
+ }
+ 
+ fn still(path: &Path) -> Result<Vec<u8>, VideoError> {
+-   confine(Some(PROCESS_SECONDS)).ok_or(VideoError::Failed)?;
++   confine(Some(PROCESS_SECONDS), LOW_PRIORITY).ok_or(VideoError::Failed)?;
+    video::probe(path)?;
+    let api = Api::load().ok_or(VideoError::Failed)?;
+    unsafe { CoInitializeEx(ptr::null_mut(), 0) };
+@@ -179,10 +179,10 @@ fn still(path: &Path) -> Result<Vec<u8>, VideoError> {
+    video::still(&bgra, width, height)
+ }
+ 
+-pub fn confine(seconds: Option<i64>) -> Option<()> {
++pub fn confine(seconds: Option<i64>, priority: u32) -> Option<()> {
+    unsafe {
+       let process = GetCurrentProcess();
+-      SetPriorityClass(process, LOW_PRIORITY);
++      SetPriorityClass(process, priority);
+       let job = CreateJobObjectW(ptr::null_mut(), ptr::null());
+       if job.is_null() {
+          return None;
+@@ -196,7 +196,7 @@ pub fn confine(seconds: Option<i64>) -> Option<()> {
+             | LIMIT_DIE_ON_EXCEPTION
+             | LIMIT_KILL_ON_CLOSE,
+          active: 1,
+-         priority: LOW_PRIORITY,
++         priority,
+          process_memory: PROCESS_MEMORY,
+          ..Limits::default()
+       };
+diff --git a/crates/inject/tests/player.rs b/crates/inject/tests/player.rs
+index eff1592b..7ff2ee4f 100644
+--- a/crates/inject/tests/player.rs
++++ b/crates/inject/tests/player.rs
+@@ -37,6 +37,7 @@ const LOW: u32 = 0x1000;
+ const INTEGRITY: i32 = 25;
+ const CHILD_POLICY: i32 = 13;
+ const QUERY: u32 = 0x0400;
++const NORMAL_PRIORITY: u32 = 0x20;
+ const TOKEN_QUERY: u32 = 8;
+ 
+ #[link(name = "dcomp", kind = "raw-dylib")]
+@@ -51,6 +52,7 @@ unsafe extern "system" {
+ #[link(name = "kernel32")]
+ unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut c_void;
++   fn GetPriorityClass(process: *mut c_void) -> u32;
+    fn IsProcessInJob(process: *mut c_void, job: *mut c_void, out: *mut i32) -> i32;
+    fn GetProcessMitigationPolicy(
+       process: *mut c_void,
+@@ -136,6 +138,7 @@ fn the_player_is_confined_plays_and_leaves_with_its_pipe() {
+    let process = unsafe { OpenProcess(QUERY, 0, child.id) };
+    assert!(!process.is_null());
+    assert_eq!(integrity(process), LOW);
++   assert_eq!(unsafe { GetPriorityClass(process) }, NORMAL_PRIORITY);
+    let (mut in_job, mut children) = (0, 0);
+    unsafe {
+       IsProcessInJob(process, ptr::null_mut(), &raw mut in_job);
+diff --git a/crates/runtime-desktop/src/video.rs b/crates/runtime-desktop/src/video.rs
+index 89e7aea6..35123a64 100644
+--- a/crates/runtime-desktop/src/video.rs
++++ b/crates/runtime-desktop/src/video.rs
+@@ -43,6 +43,7 @@ use plumecord_themes::{
+       Change,
+       Command,
+       Guard,
++      Intake,
+       Pause,
+       Report,
+       Show,
+@@ -73,7 +74,7 @@ const THREAD: &str = "plumecord-video";
+ const POLL: Duration = Duration::from_millis(500);
+ const LINGER: Duration = Duration::from_millis(500);
+ const EXIT: Duration = Duration::from_secs(2);
+-const MOST_REPORTED: u64 = 4096;
++const LONGEST_REPORT: u64 = 64;
+ const MOST_TOLD: u32 = 60;
+ const MOST_MISSED: u32 = 60;
+ const NO_LAYER: &str = "the wallpaper layer isn't in Discord's frame";
+@@ -283,6 +284,9 @@ impl Director {
+                crate::redraw::invalidate_or_fallback(&[Target::Wallpaper]);
+             }
+          },
++         Event::Report(run, Report::Late(late)) if run == self.run => {
++            log::info!("video wallpaper: {late}");
++         },
+          Event::Ended(run) if run == self.run && self.child.is_some() => {
+             let since = Instant::now();
+             let code = loop {
+@@ -453,12 +457,20 @@ impl Director {
+       let spawned = std::thread::Builder::new()
+          .name(THREAD.to_owned())
+          .spawn(move || {
+-            let lines = BufReader::new(reports.take(MOST_REPORTED)).lines();
+-            for report in lines
+-               .map_while(Result::ok)
+-               .filter_map(|line| Report::parse(&line))
++            let mut reports = BufReader::new(reports);
++            let mut intake = Intake::default();
++            let mut line = Vec::new();
++            while reports
++               .by_ref()
++               .take(LONGEST_REPORT)
++               .read_until(b'\n', &mut line)
++               .is_ok_and(|read| read > 0)
+             {
+-               let _ = events.send(Event::Report(run, report));
++               let report = std::str::from_utf8(&line).ok().and_then(Report::parse);
++               if let Some(report) = report.filter(|report| intake.lets(Instant::now(), *report)) {
++                  let _ = events.send(Event::Report(run, report));
++               }
++               line.clear();
+             }
+             let _ = events.send(Event::Ended(run));
+          });
+diff --git a/crates/runtime-desktop/src/video/launch.rs b/crates/runtime-desktop/src/video/launch.rs
+index 8b38d04f..702f8a5a 100644
+--- a/crates/runtime-desktop/src/video/launch.rs
++++ b/crates/runtime-desktop/src/video/launch.rs
+@@ -20,7 +20,7 @@ type Handle = *mut c_void;
+ 
+ const EXTENDED_STARTUP: u32 = 0x0008_0000;
+ const NO_WINDOW: u32 = 0x0800_0000;
+-const BELOW_NORMAL: u32 = 0x4000;
++const NORMAL_PRIORITY: u32 = 0x20;
+ const USE_HANDLES: u32 = 0x100;
+ const INHERIT: u32 = 1;
+ const READ_FILE: u32 = 0x0012_0089;
+@@ -302,7 +302,7 @@ pub fn start(helper: &Path, file: &File, surface: &Owned) -> io::Result<Child> {
+          ptr::null(),
+          ptr::null(),
+          1,
+-         EXTENDED_STARTUP | NO_WINDOW | BELOW_NORMAL,
++         EXTENDED_STARTUP | NO_WINDOW | NORMAL_PRIORITY,
+          ptr::null(),
+          ptr::null(),
+          &raw const startup,

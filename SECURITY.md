@@ -1,40 +1,35 @@
-# Security policy
+# Security
 
-## Reporting a vulnerability
+## Report a problem
 
-Report security problems privately through [GitHub security advisories](https://github.com/niccsprojects/plumecord/security/advisories/new). Do not open a public issue, pull request or discussion for them.
+Use a [private advisory](https://github.com/niccsprojects/plumecord/security/advisories/new). Please don't open a public issue for it.
 
-Useful details in a report:
+Helpful to know:
 
-- Affected component (installer, launcher, update channel, a module, the vendored Sunbird tree)
-- Plumecord version and Discord build
-- Steps to reproduce or a proof of concept
-- The impact you expect
+- Which part it is (setup, launcher, updates, a feature, the Sunbird engine)
+- Your Plumecord and Discord versions
+- The steps, and what an attacker could do with it
 
-You get a first response within seven days. Fixes ship as a signed release, and the advisory is published once users have had time to update. Reporters are credited unless they ask not to be.
+One person maintains Plumecord in their free time. Expect a first answer within a week. A fix ships as a signed release and the advisory is published after it. You are credited unless you don't want that.
 
-## Scope
+## What counts
 
-In scope:
+- Getting past the signature, hash or version checks of the updater
+- A plugin that can do more than its dialog said
+- Any way for a plugin, theme or import to get at the Discord token
+- Running code through a theme, imported settings or a plugin file
+- Problems in Sunbird as Plumecord ships it. With your consent they are passed on to Sunbird
 
-- Bypassing update signature, hash or version checks, including downgrades
-- A plugin gaining permissions without the consent dialog
-- Any path that exposes the Discord token or account data to a plugin or to the network
-- Code execution through themes, imported Vencord settings or plugin manifests
-- Issues in the vendored Sunbird tree that Plumecord ships
+## What does not
 
-Out of scope:
+- Discord's own client and servers. Reproduce it without Plumecord, then report it to Discord
+- Warnings or bans by Discord for using a client mod
+- SmartScreen's warning about the setup, which has no paid certificate
 
-- Discord's own client or servers. Report those to Discord
-- Accounts flagged for using a client mod. That is a Terms of Service matter, not a vulnerability
-- SmartScreen warnings on unsigned 1.0 builds. These are expected and documented
+Only the latest release gets fixes.
 
-Issues that also affect upstream Sunbird are passed on to its maintainers with the reporter's consent.
+## How releases are signed
 
-## Supported versions
+Every release has a list of its files with their SHA-256, signed with an ed25519 key in minisign format. The launcher carries the public keys. It refuses files that don't match, older releases and unknown keys, and the setup goes through the same check. The secret keys are not in this repository.
 
-Only the latest release gets security fixes.
-
-## Release signing
-
-Releases are signed offline with an ed25519 key in minisign format. The public keys, a primary and an offline backup, are pinned in the launcher, the runtime and the install scripts. Signing keys are never stored in this repository, in CI or in environment variables.
+This protects updates, not your first download. For that, compare the setup's SHA-256 with the release page.

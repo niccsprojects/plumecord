@@ -19,7 +19,7 @@ pub fn settings() -> Vec<Spec> {
         spec(
             METRICS,
             "Block client metrics",
-            "Performance and error counters",
+            "Performance and error counters, not crash reports",
             switch_kind(true),
         ),
     ]

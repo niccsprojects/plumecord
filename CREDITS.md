@@ -1,0 +1,117 @@
+# Credits
+
+Plumecord builds on other people's work. Each feature also shows its origin on its settings page.
+
+## Sunbird
+
+[Sunbird](https://github.com/sunbird-tools/sunbird) by its contributors, EUPL-1.2. The launcher, the loader, the runtime and the plugins below are Sunbird's work with changes by Plumecord. Patches taken from Sunbird name their author in `patches/sunbird`.
+
+| Feature | Plugin | Authors |
+|---|---|---|
+| Anonymous file names | anonymise-file-names | sh-ayu, amaanq, RedBoardDev |
+| Badges from other mods | global-badges | iFlex0x, wolfieeeeeeee |
+| Block Discord analytics | no-telemetry | Toxin.Zero, Fluxenite |
+| Block keywords | block-keywords | Toxin.Zero |
+| Blur NSFW | blur-nsfw | toxin.zero |
+| Call timer | call-timer | pieter0101 |
+| Clean links | clear-urls | amaanq |
+| Collapse channel list | collapse-channels | mynameistito |
+| Ctrl+Enter to send | ctrl-enter-send | Sunbird contributors |
+| Custom fonts | font-changer | klfnn |
+| DeArrow | dearrow | amaanq |
+| Disable F1 help | no-f1 | Rum1ka |
+| Double-click to join | double-click-voice-channel | BitokuSH |
+| Expand roles | always-expand-roles | michei69 |
+| Favorite any media | favorite-anything | TheUnrealZaka, Nouvborne |
+| Fewer animations | no-animations | sin-ack |
+| Fix social embeds | fix-embeds | cmdr-chara |
+| Fix unknown mentions | valid-user | yuax |
+| Full size stream preview | bigger-stream-preview | amaanq |
+| Game activity button | game-activity-toggle | yeongaori |
+| GIF names | gif-names | vimjoyer |
+| GIF shuffle | gif-shuffle | amaanq |
+| Hide blocked messages | no-blocked-messages | Nachtasyl |
+| Hide message bar buttons | hide-composer-buttons | mantikafasi |
+| Hide Nitro and Shop | no-ads | Jack |
+| Hide request badges | no-pending-count | 0Allu |
+| Keep deleted and edited messages | message-logger | amaanq |
+| Mark all as read | read-all | acasamit, toxin.zero |
+| Member count | member-count | acasamit |
+| Message delay | message-latency | amaanq |
+| More quick reactions | more-quick-reactions | MLB-11 |
+| New login alerts | session-notifier | andruhan123YT, after Vencord's BetterSessions by amia |
+| New server defaults | new-guild-settings | RedBoardDev |
+| No reply pings | no-reply-mention | amaanq |
+| Notification volume | notification-volume | verstummter |
+| Online counts | server-list-indicators | hadros, after Vencord's ServerListIndicators by Rini |
+| Paste GIFs | gif-paste | Sunbird contributors |
+| Plain profiles | no-profile-themes | amaanq |
+| Quick delete | quick-delete | UX-ZERO, amaanq |
+| Reverse image search | reverse-image-search | Lil Poop |
+| ReviewDB | reviewdb | mantikafasi |
+| Send timestamps | send-timestamps | amaanq |
+| Show or hide embeds | unsuppress-embeds | hakuxyz, amaanq |
+| Show usernames | show-me-your-name | vimjoyer |
+| Silent messages | silent-message-toggle | Lil Poop |
+| Silent typing | silent-typing | mantikafasi, TANK-49 |
+| Spotify tweaks | spotify-tweaks | spikers |
+| Stay in calls | disable-call-idle | catboysense |
+| Text replace | text-replace | amaanq |
+| Themes | desktop-themes | sh-ayu |
+| Timeout duration | show-timeout-duration | hakuxyz, after Valenced's ShowTimeoutDuration by Palm |
+| Translate | translate | amaanq |
+| Typing in channel list | typing-indicator | mantikafasi |
+| View icons | view-icons | acasamit |
+| View raw | view-raw | cmdr-chara |
+| Voice indicator | voice-indicator | Renan Giuliasse, amaanq |
+
+Online counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0, and Game activity button uses Vencord's icon.
+
+## Vencord
+
+[Vencord](https://github.com/Vendicated/Vencord) by Vendicated and contributors, GPL-3.0-or-later. These features follow its plugins.
+
+| Feature | Plugin | Authors |
+|---|---|---|
+| Client theme | ClientTheme | Nuckyz |
+| Download voice messages | VoiceDownload | puv |
+| Full quality images | FixImagesQuality | Nuckyz, Vendicated |
+| Full search context | FullSearchContext | Vendicated, Syncxv |
+| Image file names | ImageFilename | Vendicated |
+| Keep image links | ImageLink | Kyuuhachi, Sqaaakoi |
+| Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
+| No mosaic | NoMosaic | AutumnVN |
+| Quieter Spotify embeds | FixSpotifyEmbeds | Vendicated |
+
+## Equicord
+
+[Equicord](https://github.com/Equicord/Equicord) by its contributors, GPL-3.0-or-later. These features follow its plugins.
+
+| Feature | Plugin | Authors |
+|---|---|---|
+| Better YouTube embeds | BetterYouTubeEmbeds | coolelectronics, lillith, Vendicated, arHSM |
+| Copy mention | CopyUserMention | Cortex, castdrian |
+| Copy profile colors | CopyProfileColors | Crxa, Cortex, gir0fa |
+| Copy status links | CopyStatusUrls | sadan |
+| Message log window and ghost pings | MessageLoggerEnhanced | Syncxv, Key |
+| Turn off Discord's RPC server | NoRPC | Cynosphere |
+
+## BetterDiscord
+
+| Feature | Plugin | Authors |
+|---|---|---|
+| Emoji set | EmojiReplace | DevilBro |
+
+Emoji set loads its pictures from [BetterDiscordAddons](https://github.com/mwittrien/BetterDiscordAddons), GPL-2.0. Plumecord ships none of them, and the emoji designs belong to their makers.
+
+## Services
+
+- ReviewDB by mantikafasi
+- DeArrow by Ajay Ramachandran and its community
+- Badges from other mods by Equicord
+
+## Libraries
+
+The Rust crates in the program and their licences are in `THIRD-PARTY.txt`, which is in every release and in the installed folder.
+
+Discord is a trademark of Discord Inc. Plumecord is not affiliated with it.

@@ -1,15 +1,17 @@
 # Contributing
 
-Plumecord is a private project in early development. Contributions are welcome once the repository is public; until then this guide describes how the existing work is done.
+Bug reports help most during the beta. Please open an issue before you write anything larger than a small fix.
 
-## Ground rules
+## Not accepted
 
-- No automation, no access-gate bypass, nothing that reads account state or tokens. Pull requests that cross these lines are closed
-- Ported code keeps its licence and its original authors
+- Anything that sends, reacts, joins or accepts without a direct action by the user
+- Anything that gets around Discord's access checks or hides Plumecord from Discord
+- Anything that reads the Discord token
+- Ported code without its licence, source and authors
 
 ## Setup
 
-Install [rustup](https://rustup.rs). The pinned nightly toolchain, its components and the `wasm32-unknown-unknown` target install on the first cargo call.
+Install [rustup](https://rustup.rs). It gets the pinned toolchain on the first cargo call.
 
 ```sh
 git clone --recurse-submodules https://github.com/niccsprojects/plumecord
@@ -17,41 +19,47 @@ cd plumecord
 cargo test --workspace
 ```
 
-## Before opening a pull request
+That covers `crates/`. Modules also need clang and `wasm-opt` from Binaryen. The launcher and the runtime build only on Windows, with the C++ tools of Visual Studio and clang.
 
-These are the checks CI runs:
+## Before a pull request
 
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
 cargo test --workspace
+cargo xtask module check
 ```
 
-`cargo deny` is installed with `cargo install cargo-deny --version 0.22.3 --locked`, the version CI uses.
+Please run these yourself. The checks on GitHub are started by hand, so a pull request without a result is normal.
 
-## Code style
+## Code
 
-- Edition 2024, `#![forbid(unsafe_code)]` in every Plumecord crate
-- Clippy `pedantic` and `nursery` lints are on for the whole workspace
-- No comments in code, doc comments included.
-- New dependencies go into `[workspace.dependencies]` in the root `Cargo.toml` and must pass `cargo deny check`. Allowed licences are those compatible with GPL-3.0 and EUPL-1.2
-
-## Commits
-
-Commits follow [Conventional Commits](https://www.conventionalcommits.org) with a short subject and no body:
-
-```
-feat(update): reject manifests signed by a revoked key
-fix(launcher): handle missing Phoenix install
-```
-
-Stage files explicitly. Never commit `.env` files, `*.key` or `*.minisign` files.
+- `#![forbid(unsafe_code)]` in `crates/`, `#![deny(unsafe_code)]` in `modules/`
+- No comments in the Rust code of `crates/` and `modules/`
+- New dependencies must pass `cargo deny check`
+- A feature after another mod's plugin names the plugin and its authors as `upstream` in `module.toml`
 
 ## Changes to Sunbird
 
-The vendored Sunbird tree is never edited in place. Changes go into the patch series, stay under EUPL-1.2 and should be written so they can be offered upstream.
+`vendor/sunbird` is never edited in place. Changes are patches in `patches/sunbird` and stay under EUPL-1.2.
+
+```sh
+cargo xtask sunbird apply --tree mychange
+cargo xtask sunbird export --tree mychange
+cargo xtask sunbird drop --tree mychange
+```
+
+Edit and commit in `target/tree-mychange` between the first two. A patch taken from Sunbird keeps its author, names that author's copyright and says what was changed.
+
+## Commits
+
+One line after [Conventional Commits](https://www.conventionalcommits.org), at most 80 characters, no body.
+
+```
+fix(launcher): handle a missing Discord install
+```
 
 ## Licence
 
-By contributing you agree that your work is licensed under GPL-3.0-or-later, or EUPL-1.2 for patches to Sunbird.
+Your work is licensed under GPL-3.0-or-later, or under EUPL-1.2 for patches to Sunbird.

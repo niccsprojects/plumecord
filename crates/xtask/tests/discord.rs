@@ -431,9 +431,9 @@ fn every_workflow_job_waits_for_the_owner_switch() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/discord.yml");
     let workflow = fs::read_to_string(path).unwrap();
     let (triggers, jobs) = workflow.split_once("\njobs:\n").unwrap();
-    assert!(triggers.contains("\n  schedule:\n"));
     assert!(triggers.contains("\n  workflow_dispatch:\n"));
     for event in [
+        "schedule:",
         "push:",
         "pull_request",
         "pull_request_target",

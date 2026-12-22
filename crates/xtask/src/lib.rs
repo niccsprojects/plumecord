@@ -13,10 +13,12 @@ pub mod import;
 pub mod locators;
 pub mod module;
 pub mod new_module;
+pub mod notices;
 pub mod patched;
 pub mod probe;
 pub mod reach;
 pub mod release;
+pub mod source;
 pub mod sunbird;
 pub mod tokens;
 pub mod tree;
@@ -452,6 +454,8 @@ pub enum XtaskError {
     Unpinned,
     #[error("{0}")]
     Modules(String),
+    #[error("the licence notices are incomplete\n{0}")]
+    Notices(String),
     #[error("module `{module}` is intercept-only, but {file} uses `{token}`")]
     ModuleSends {
         module: String,

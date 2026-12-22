@@ -4,15 +4,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use plumecord_discovery::{DiscordChannel, find_installs, installed_builds};
-use plumecord_manifest::{Backend, Index, Status, build_index, parse};
+use plumecord_manifest::{Backend, Index, Source, Status, Upstream, build_index, parse};
 use plumecord_update::{DISCORD_BUILDS, DiscordBuilds, TrustStore, asset_name};
 use semver::Version;
 
 use crate::module::{crate_names, crates, refuse_sends, refuse_unsafe, verify_reach};
 use crate::new_module::sunbird_plugin_grants;
+use crate::notices::{THIRD_PARTY, third_party};
 use crate::reach::implied;
 use crate::release::{build_manifest, key_changes, write_manifest};
-use crate::sunbird::{git, io_err, root, themes_crate_is_known, with_patched_at};
+use crate::source::{SOURCE, source_text, write_archive};
+use crate::sunbird::{git, io_err, read_pin, root, themes_crate_is_known, with_patched_at};
 use crate::{DistArgs, XtaskError};
 
 pub(crate) const TARGET: &str = "x86_64-pc-windows-msvc";
@@ -20,8 +22,6 @@ const LICENSES: [(&str, &str); 2] = [
     ("LICENSE", "LICENSE.txt"),
     ("vendor/sunbird/LICENSE", "LICENSE-Sunbird.txt"),
 ];
-pub const SOURCE: &str = "SOURCE.txt";
-pub const SOURCE_TEXT: &str = "Plumecord and its plugins are licensed under the GPL 3.0 or later (LICENSE.txt). The Sunbird engine and Plumecord's changes to it are licensed under the EUPL 1.2 (LICENSE-Sunbird.txt). Ask the person who gave you Plumecord, or github.com/niccdevs, for the source code and you get it free of charge.\r\n";
 const RELEASE_PATHS: [&str; 3] = ["patches", "crates", "modules"];
 const REFUSED_IMPORTS: [&str; 3] = ["vcruntime", "msvcp", "msvcr"];
 pub(crate) const BINARY_ARGS: [&str; 6] = [
@@ -123,6 +123,11 @@ pub fn cross_check(index: &Index, plugins_dir: &Path) -> Result<(), XtaskError> 
             )),
             Err(why) => problems.push(format!("toggle {id}: {}: {why}", path.display())),
         }
+        if toggle.status == Status::Shipped
+            && let Err(why) = credited(toggle.upstream.as_ref(), name, &source)
+        {
+            problems.push(format!("toggle {id}: {why}"));
+        }
         if !toggle.paid_unlock && PAID_TWEAKS.iter().any(|tweak| source.contains(tweak)) {
             problems.push(format!(
                 "toggle {id} is backed by `{name}`, which unlocks a paid feature, so it must be a paid-unlock"
@@ -133,6 +138,26 @@ pub fn cross_check(index: &Index, plugins_dir: &Path) -> Result<(), XtaskError> 
         Ok(())
     } else {
         Err(XtaskError::Modules(problems.join("\n")))
+    }
+}
+
+fn credited(upstream: Option<&Upstream>, name: &str, source: &str) -> Result<(), String> {
+    let author = source
+        .split_once("sunbird_sdk::plugin(")
+        .and_then(|(_, rest)| rest.split_once("author:"))
+        .and_then(|(_, rest)| rest.split('"').nth(1))
+        .unwrap_or_default();
+    let Some(upstream) = upstream else {
+        return Err(format!("name where `{name}` comes from as its upstream"));
+    };
+    if ["", "Plumecord", "Sunbird"].contains(&author) || upstream.source != Source::Sunbird {
+        return Ok(());
+    }
+    let first = author.split(',').next().unwrap_or_default().trim();
+    if upstream.plugin == name && upstream.authors.iter().any(|listed| listed == first) {
+        Ok(())
+    } else {
+        Err(format!("its upstream must be `{name}` by {author}"))
     }
 }
 
@@ -287,12 +312,20 @@ pub fn clean_commit(root: &Path) -> Result<String, XtaskError> {
     }
 }
 
-pub fn write_legal(root: &Path, files: &Path) -> Result<(), XtaskError> {
+pub fn write_legal(
+    root: &Path,
+    files: &Path,
+    notices: &str,
+    source: &str,
+) -> Result<(), XtaskError> {
     for (from, to) in LICENSES {
         copy(&root.join(from), &files.join(to))?;
     }
-    let path = files.join(SOURCE);
-    fs::write(&path, SOURCE_TEXT).map_err(io_err(path.display().to_string()))
+    for (name, text) in [(THIRD_PARTY, notices), (SOURCE, source)] {
+        let path = files.join(name);
+        fs::write(&path, text).map_err(io_err(path.display().to_string()))?;
+    }
+    Ok(())
 }
 
 fn build(
@@ -401,31 +434,34 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let modules = root.join("modules");
     let index = load_modules(&modules)?;
     let module_crates = crates(&modules);
-    let mut required = crate_names(&module_crates);
-    required.extend(plugin_allowlist(&index));
+    let own: BTreeSet<String> = crate_names(&module_crates).into_iter().collect();
+    let bundled = plugin_allowlist(&index);
+    let required: Vec<String> = own.union(&bundled).cloned().collect();
     refuse_unsafe(&module_crates)?;
     refuse_sends(&index, &modules)?;
     let out = std::path::absolute(args.out.clone().unwrap_or_else(|| root.join("dist")))
         .map_err(io_err("dist output directory"))?;
     let (files, release) = (out.join("files"), out.join("release"));
     let target = root.join("target/sunbird");
-    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
+    let (notices, archive) = with_patched_at(&root.join("target/sunbird-tree"), |tree| {
         themes_crate_is_known(tree)?;
+        let notices = third_party(&root, tree, &bundled, &own)?;
         reset(&files)?;
         reset(&release)?;
         let sunbird = tree.join("plugins");
         cross_check(&index, &sunbird)?;
-        let plugins = plugin_allowlist(&index)
-            .iter()
-            .map(|name| sunbird.join(name))
-            .collect();
-        build(tree, &target, &[module_crates, plugins], &files)
+        let plugins = bundled.iter().map(|name| sunbird.join(name)).collect();
+        build(tree, &target, &[module_crates, plugins], &files)?;
+        let archive = write_archive(&root, tree, &commit, &args.version, &out)?;
+        Ok((notices, archive))
     })?;
     verify_reach(&index, &required, &files.join("plugins"))?;
     let modules_json = files.join("modules.json");
     fs::write(&modules_json, index.to_json())
         .map_err(io_err(modules_json.display().to_string()))?;
-    write_legal(&root, &files)?;
+    let pin = read_pin(&root.join("vendor/sunbird.pin"))?;
+    let source = source_text(&args.version, &commit, &pin, &own, &bundled);
+    write_legal(&root, &files, &notices, &source)?;
     let mut checked = installed_and_accepted(&files.join(BINARIES[0].1));
     checked.extend(args.discord_build.iter().cloned());
     let builds = discord_builds(checked);
@@ -457,10 +493,11 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let line = format!("{} serial {} {commit}\n", args.version, args.serial);
     fs::write(&record, line).map_err(io_err(record.display().to_string()))?;
     println!(
-        "Wrote {} ({} files) from commit {commit}. Sign it offline, then upload {}",
+        "Wrote {} ({} files) from commit {commit}. Sign it offline, then upload {} and pass on {} with every setup",
         path.display(),
         manifest.files.len(),
-        release.display()
+        release.display(),
+        archive.display()
     );
     Ok(())
 }

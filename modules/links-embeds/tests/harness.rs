@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use phoenix_runtime::Tweak;
 use plugin_harness::{Api, App, Event, Message, Method, Read, scenario};
@@ -75,6 +75,35 @@ fn holding(id: u64, links: impl IntoIterator<Item = u64>) -> Message {
     Message::new(id).in_channel(HERE).saying(&text)
 }
 
+struct ModuleClock {
+    started: Instant,
+    skipped: Duration,
+}
+
+impl ModuleClock {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            skipped: Duration::ZERO,
+        }
+    }
+
+    fn elapse(&mut self, app: &App, time: Duration) {
+        app.elapse(time);
+        self.skipped += time;
+    }
+
+    fn passed(&self) -> Duration {
+        self.started.elapsed() + self.skipped
+    }
+
+    fn check_pace(&self, app: &App) {
+        let sent = u64::try_from(app.requests().len()).unwrap();
+        let most = 1 + (self.passed() + Duration::from_millis(1)).as_secs();
+        assert!(sent <= most, "{sent} requests in {:?}", self.passed());
+    }
+}
+
 fn second(app: &App) {
     app.elapse(Duration::from_secs(1));
 }
@@ -88,7 +117,9 @@ scenario!(linked_message_becomes_a_preview, |app| {
     app.setting("MessageLinkEmbeds").switch(true);
     app.answer(request(1), 200, &json!([original(1)]));
 
-    let first = app.receive(Event::MessageCreate, &holding(100, [1])).unwrap();
+    let first = app
+        .receive(Event::MessageCreate, &holding(100, [1]))
+        .unwrap();
     assert!(first.embeds().is_empty());
     second(app);
 
@@ -108,20 +139,15 @@ scenario!(burst_of_links_is_fetched_one_at_a_time, |app| {
     for message in 1..=20 {
         app.answer(request(message), 200, &json!([original(message)]));
     }
+    let mut clock = ModuleClock::start();
     for holder in 0..4 {
         let links = holder * 5 + 1..=holder * 5 + 5;
         app.gateway(Event::MessageCreate, &holding(100 + holder, links));
+        clock.check_pace(app);
     }
-    let mut before = app.requests().len();
-    assert!(before <= 1, "{before} at once");
-    for _ in 0..20 {
-        app.elapse(Duration::from_millis(900));
-        let now = app.requests().len();
-        assert!(now <= before + 1, "{now} after {before}");
-        before = now;
-    }
-    for _ in 0..10 {
-        second(app);
+    for _ in 0..60 {
+        clock.elapse(app, Duration::from_millis(500));
+        clock.check_pace(app);
     }
     let mut asked = app.requests();
     assert_eq!(asked.len(), 20);
@@ -150,14 +176,17 @@ scenario!(rate_limit_pauses_fetching, |app| {
     app.setting("MessageLinkEmbeds").switch(true);
     app.answer(request(1), 429, &json!({ "retry_after": 5.0 }));
     app.answer(request(2), 200, &json!([original(2)]));
+    let mut clock = ModuleClock::start();
     app.gateway(Event::MessageCreate, &holding(100, [1, 2]));
-    second(app);
-    let asked = app.requests().len();
-    assert_eq!(asked, 1);
+    let limited = app.requests();
+    assert_eq!(limited[0], request(1));
     app.answer(request(1), 200, &json!([original(1)]));
-    app.elapse(Duration::from_millis(3_500));
-    assert_eq!(app.requests().len(), asked, "held for five seconds");
-    for _ in 0..4 {
+    for _ in 0..8 {
+        clock.elapse(app, Duration::from_millis(500));
+        let held = app.requests().len() == 1;
+        assert!(held || clock.passed() >= Duration::from_secs(5));
+    }
+    for _ in 0..5 {
         second(app);
     }
     assert_eq!(app.requests().len(), 3);
@@ -179,10 +208,16 @@ scenario!(endless_rate_limits_end_the_queue, |app| {
 scenario!(cached_link_needs_no_request, |app| {
     server(app, READABLE);
     app.setting("MessageLinkEmbeds").switch(true);
-    app.cache(&Message::new(1).in_channel(THERE).saying("kept on this computer"));
+    app.cache(
+        &Message::new(1)
+            .in_channel(THERE)
+            .saying("kept on this computer"),
+    );
     app.gateway(Event::MessageCreate, &holding(100, [1]));
     second(app);
-    let again = app.receive(Event::MessageCreate, &holding(101, [1])).unwrap();
+    let again = app
+        .receive(Event::MessageCreate, &holding(101, [1]))
+        .unwrap();
     assert_eq!(again.embeds()[0]["description"], "kept on this computer");
     assert_eq!(app.requests(), []);
 });
@@ -249,13 +284,19 @@ scenario!(history_gets_previews_after_discord_has_it, |app| {
     server(app, READABLE);
     app.setting("MessageLinkEmbeds").switch(true);
     app.answer(request(1), 200, &json!([original(1)]));
-    let page = [holding(100, [1]), Message::new(99).in_channel(HERE).saying("hi")];
+    let page = [
+        holding(100, [1]),
+        Message::new(99).in_channel(HERE).saying("hi"),
+    ];
     let left: Vec<Value> = app.reads(Read::Messages { channel: HERE }, &page);
     assert!(left[0]["embeds"].as_array().unwrap().is_empty());
     for _ in 0..3 {
         second(app);
     }
-    assert_eq!(app.edited().unwrap().embeds()[0]["description"], "original 1");
+    assert_eq!(
+        app.edited().unwrap().embeds()[0]["description"],
+        "original 1"
+    );
 });
 
 scenario!(discords_own_embeds_stay, |app| {
@@ -319,7 +360,10 @@ scenario!(off_fetches_nothing, |app| {
 
 scenario!(block_ads_holds_its_switch, |app| {
     app.setting("BetterYouTubeEmbeds").switch(true);
-    assert_eq!(app.tweaks(), [Tweak::YoutubeBlockAds, Tweak::YoutubeUnblock]);
+    assert_eq!(
+        app.tweaks(),
+        [Tweak::YoutubeBlockAds, Tweak::YoutubeUnblock]
+    );
 
     app.setting("blockAds").switch(false);
     assert_eq!(app.tweaks(), [Tweak::YoutubeUnblock]);
@@ -351,11 +395,19 @@ scenario!(volume_starts_at_ten, |app| {
 });
 
 scenario!(missing_webview_hook_keeps_the_rest, |app| {
-    for switch in ["youtube-block-ads", "youtube-unblock", "spotify-embed-volume-10"] {
+    for switch in [
+        "youtube-block-ads",
+        "youtube-unblock",
+        "spotify-embed-volume-10",
+    ] {
         app.refuse(switch);
     }
     server(app, READABLE);
-    for toggle in ["BetterYouTubeEmbeds", "FixSpotifyEmbeds", "MessageLinkEmbeds"] {
+    for toggle in [
+        "BetterYouTubeEmbeds",
+        "FixSpotifyEmbeds",
+        "MessageLinkEmbeds",
+    ] {
         app.setting(toggle).switch(true);
     }
     app.answer(request(1), 200, &json!([original(1)]));

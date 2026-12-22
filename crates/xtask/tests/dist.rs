@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use plumecord_manifest::{Backend, Index, Status, build_index, parse};
+use plumecord_manifest::{Backend, Index, Source, Status, Upstream, build_index, parse};
 use plumecord_update::{Channel, TrustStore};
 use semver::Version;
 use xtask::dist::{
-    SOURCE, SOURCE_TEXT, clean_commit, cross_check, discord_builds, dist, imports, load_modules,
-    plugin_allowlist, refuse_runtime_imports, release_flags, write_legal,
+    clean_commit, cross_check, discord_builds, dist, imports, load_modules, plugin_allowlist,
+    refuse_runtime_imports, release_flags, write_legal,
 };
 use xtask::module::{refuse_sends, sends};
 use xtask::sunbird::with_patched;
@@ -55,7 +55,8 @@ fn paid_index(paid: bool) -> Index {
          version = \"0.1.0\"\nauthors = []\n\n[[toggle]]\nid = \"StreamPlus\"\n\
          title = \"Stream plus\"\ndescription = \"Makes streams look better\"\n\
          shows = \"In every stream you watch.\"\n{flags}\n\
-         status = \"shipped\"\nbackend = {{ sunbird-plugin = {{ name = \"stream-plus\" }} }}\n"
+         status = \"shipped\"\nupstream = {{ source = \"sunbird\", plugin = \"stream-plus\" }}\n\
+         backend = {{ sunbird-plugin = {{ name = \"stream-plus\" }} }}\n"
     );
     build_index(vec![parse(&toml).unwrap_or_else(|err| panic!("{err}"))]).unwrap()
 }
@@ -65,14 +66,41 @@ fn paid_tweak_users_are_marked_paid() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("stream-plus/src");
     std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(
-        src.join("lib.rs"),
-        "sunbird_sdk::plugin!(description: \"x\");\nfn f() { Tweak::UnlockStreamQuality; }\n",
-    )
-    .unwrap();
+    let source = |author: &str| {
+        let text = format!(
+            "#[sunbird_sdk::plugin({author}description: \"x\")]\nfn f() {{ Tweak::UnlockStreamQuality; }}\n"
+        );
+        std::fs::write(src.join("lib.rs"), text).unwrap();
+    };
+    source("");
     let err = cross_check(&paid_index(false), dir.path()).unwrap_err();
     assert!(err.to_string().contains("StreamPlus"), "{err}");
     cross_check(&paid_index(true), dir.path()).unwrap_or_else(|err| panic!("{err}"));
+    source("author: \"ada, bob\", ");
+    let err = cross_check(&paid_index(true), dir.path()).unwrap_err();
+    assert!(err.to_string().contains("by ada, bob"), "{err}");
+    let mut credited = paid_index(true);
+    credited.modules[0].toggles[0].upstream = Some(Upstream {
+        source: Source::Sunbird,
+        plugin: "stream-plus".to_owned(),
+        authors: vec!["ada".to_owned(), "bob".to_owned()],
+    });
+    cross_check(&credited, dir.path()).unwrap_or_else(|err| panic!("{err}"));
+    credited.modules[0].toggles[0].upstream = None;
+    let err = cross_check(&credited, dir.path()).unwrap_err();
+    assert!(err.to_string().contains("StreamPlus"), "{err}");
+}
+
+#[test]
+fn every_shipped_toggle_names_its_origin() {
+    let own: Vec<String> = repo_index()
+        .modules
+        .iter()
+        .flat_map(|module| &module.toggles)
+        .filter(|toggle| toggle.status == Status::Shipped && toggle.upstream.is_none())
+        .map(|toggle| toggle.id.to_string())
+        .collect();
+    assert_eq!(own, ["OpenAccountBadge"]);
 }
 
 #[test]
@@ -354,6 +382,17 @@ fn release_binaries_carry_their_runtime_and_no_user_paths() {
     let home = std::env::home_dir().unwrap();
     assert!(flags.contains(&format!("--remap-path-prefix={}=home", home.display())));
     assert_eq!(flags.last().unwrap(), "--remap-path-prefix=tree=sunbird");
+}
+
+#[test]
+fn releases_carry_every_licence_and_the_source_note() {
+    let files = tempfile::tempdir().unwrap();
+    write_legal(&root(), files.path(), "notices", "source").unwrap();
+    let read = |name: &str| std::fs::read_to_string(files.path().join(name)).unwrap();
+    assert!(read("LICENSE.txt").contains("GNU GENERAL PUBLIC LICENSE"));
+    assert!(read("LICENSE-Sunbird.txt").contains("EUROPEAN UNION PUBLIC LICENCE"));
+    assert_eq!(read("THIRD-PARTY.txt"), "notices");
+    assert_eq!(read("SOURCE.txt"), "source");
 }
 
 #[test]

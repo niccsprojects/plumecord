@@ -17,9 +17,32 @@ pub enum Command {
     Size((u32, u32)),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Late {
+    pub late: u32,
+    pub frames: u32,
+    pub worst: Duration,
+}
+
+impl fmt::Display for Late {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            late,
+            frames,
+            worst,
+        } = self;
+        write!(
+            f,
+            "{late} of {frames} frames came late, worst {} ms",
+            worst.as_millis()
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Report {
     Ready((u32, u32)),
+    Late(Late),
 }
 
 fn sides(width: &str, height: &str) -> Option<(u32, u32)> {
@@ -60,6 +83,14 @@ impl Report {
     pub fn parse(line: &str) -> Option<Self> {
         match line.split_ascii_whitespace().collect::<Vec<_>>()[..] {
             ["ready", width, height] => sides(width, height).map(Self::Ready),
+            ["late", late, frames, worst] => {
+                let (late, frames) = (late.parse().ok()?, frames.parse().ok()?);
+                (1..=frames).contains(&late).then_some(Self::Late(Late {
+                    late,
+                    frames,
+                    worst: Duration::from_millis(worst.parse::<u32>().ok()?.into()),
+                }))
+            }
             _ => None,
         }
     }
@@ -69,6 +100,69 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ready((width, height)) => write!(f, "ready {width} {height}"),
+            Self::Late(Late {
+                late,
+                frames,
+                worst,
+            }) => write!(f, "late {late} {frames} {}", worst.as_millis()),
+        }
+    }
+}
+
+pub const COUNT_FOR: Duration = Duration::from_secs(60);
+const HEARD_AFTER: Duration = Duration::from_secs(55);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tally {
+    since: Option<Instant>,
+    last: Option<(Instant, Duration)>,
+    count: Late,
+}
+
+impl Tally {
+    pub const fn rest(&mut self) {
+        self.last = None;
+    }
+
+    pub fn shown(&mut self, now: Instant, at: Duration) -> Option<Late> {
+        let since = *self.since.get_or_insert(now);
+        self.count.frames += 1;
+        if let Some((before, from)) = self.last.replace((now, at)) {
+            let length = at.saturating_sub(from);
+            let over = now.duration_since(before).saturating_sub(length);
+            if over > length / 2 {
+                self.count.late += 1;
+                self.count.worst = self.count.worst.max(over);
+            }
+        }
+        if now.duration_since(since) < COUNT_FOR {
+            return None;
+        }
+        self.since = Some(now);
+        let count = std::mem::take(&mut self.count);
+        (count.late > 0).then_some(count)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Intake {
+    ready: bool,
+    late: Option<Instant>,
+}
+
+impl Intake {
+    pub fn lets(&mut self, now: Instant, report: Report) -> bool {
+        match report {
+            Report::Ready(_) => !std::mem::replace(&mut self.ready, true),
+            Report::Late(_) => {
+                let due = self
+                    .late
+                    .is_none_or(|last| now.duration_since(last) >= HEARD_AFTER);
+                if due {
+                    self.late = Some(now);
+                }
+                due
+            }
         }
     }
 }
