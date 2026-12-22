@@ -12,25 +12,30 @@ Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
  crates/inject/src/main.rs                     |    5 +
  crates/inject/src/still.rs                    |  671 +++++++++
  crates/runtime-desktop/Cargo.toml             |    3 +
- crates/runtime-desktop/src/elements/cover.rs  |  654 +++++++++
+ crates/runtime-desktop/src/elements/cover.rs  |  676 +++++++++
  crates/runtime-desktop/src/elements/layout.rs |    2 +-
- crates/runtime-desktop/src/elements/mod.rs    |    7 +-
- crates/runtime-desktop/src/elements/paint.rs  |   53 +-
+ crates/runtime-desktop/src/elements/mod.rs    |    8 +-
+ crates/runtime-desktop/src/elements/paint.rs  |   63 +-
+ crates/runtime-desktop/src/elements/panes.rs  |  463 ++++++
  crates/runtime-desktop/src/gpui/themes.rs     |    5 +-
  .../runtime-desktop/src/gpui/themes/editor.rs |  203 ++-
  .../src/gpui/themes/editor_page.rs            |    5 +-
  .../src/gpui/themes/preview.rs                |   59 +-
  crates/runtime-desktop/src/gpui/themes/tab.rs |  496 ++++++-
  .../runtime-desktop/src/gpui/themes/work.rs   |  650 ++++++++-
+ .../src/gpui_theme/geometry.rs                |    6 +-
+ crates/runtime-desktop/src/gpui_theme/mod.rs  |    2 +-
+ .../runtime-desktop/src/gpui_theme/radius.rs  |   98 +-
  crates/runtime-desktop/src/modal.rs           |   61 +
  crates/runtime-desktop/src/os.rs              |   50 +-
  crates/runtime-desktop/src/redraw.rs          |    2 +
  crates/runtime-desktop/src/wallpaper.rs       | 1268 +++++++++++++++--
  crates/ui-desktop/src/lib.rs                  |   19 +-
  crates/ui-desktop/src/webview.rs              |   14 +-
- 22 files changed, 4010 insertions(+), 268 deletions(-)
+ 26 files changed, 4573 insertions(+), 307 deletions(-)
  create mode 100644 crates/inject/src/still.rs
  create mode 100644 crates/runtime-desktop/src/elements/cover.rs
+ create mode 100644 crates/runtime-desktop/src/elements/panes.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
 index 72b4f304..8377215a 100644
@@ -886,10 +891,10 @@ index b813a32c..d81d5891 100644
  workspace = true
 diff --git a/crates/runtime-desktop/src/elements/cover.rs b/crates/runtime-desktop/src/elements/cover.rs
 new file mode 100644
-index 00000000..07b2eb58
+index 00000000..e9dd2ddb
 --- /dev/null
 +++ b/crates/runtime-desktop/src/elements/cover.rs
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,676 @@
 +use std::{
 +   cell::RefCell,
 +   collections::HashSet,
@@ -910,7 +915,6 @@ index 00000000..07b2eb58
 +const EDGE: f32 = 2.0;
 +const ROUND: f32 = 1.0;
 +const ACROSS: f32 = 0.9;
-+const COVERED: f32 = 0.6;
 +const MOST_TOLD: usize = 300;
 +const OVERLAYS: [&[u8]; 11] = [
 +   b"chat-divider",
@@ -948,17 +952,17 @@ index 00000000..07b2eb58
 +   pub plain:  bool,
 +}
 +
-+#[derive(Debug)]
-+struct Under {
-+   window: usize,
-+   host:   Floats,
-+   tinted: Vec<Floats>,
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Shade {
++   Clear,
++   Pane(Floats),
 +}
 +
 +#[derive(Debug, Default)]
-+struct Cover {
++pub struct Cover {
 +   plan:     Option<Plan>,
-+   under:    Option<Under>,
++   hosts:    Vec<(usize, Floats)>,
++   laying:   bool,
 +   pictures: usize,
 +   told:     HashSet<u64>,
 +}
@@ -1016,27 +1020,20 @@ index 00000000..07b2eb58
 +   covers && (before(0, -EDGE) || after(0, EDGE) || whole && before(1, -EDGE))
 +}
 +
-+impl Under {
-+   fn covered(&self, bounds: Floats) -> bool {
-+      let area = overlaps(bounds, self.host);
-+      area > 0.0
-+         && self
-+            .tinted
-+            .iter()
-+            .any(|tinted| overlaps(bounds, *tinted) >= area * COVERED)
-+   }
++fn across(bounds: Floats, host: Floats) -> bool {
++   bounds[0] <= host[0] + EDGE && bounds[2] >= host[2] * ACROSS
 +}
 +
 +fn judge(
 +   plan: &Plan,
-+   under: &Under,
++   host: Floats,
 +   fill: &Fill,
 +   place: impl FnOnce() -> Place,
 +) -> (Verdict, bool) {
 +   let alpha = fill.solid[3];
-+   let big = fill.bounds[3] * 2.0 >= under.host[3]
++   let big = fill.bounds[3] * 2.0 >= host[3]
 +      && (!fill.plain || alpha >= SOLID)
-+      && overlaps(fill.bounds, under.host) > 0.0;
++      && overlaps(fill.bounds, host) > 0.0;
 +   if fill.plain && alpha <= CLEAR {
 +      return (Verdict::Pass, false);
 +   }
@@ -1054,12 +1051,11 @@ index 00000000..07b2eb58
 +      Place::Outside => Verdict::Kept("it is not part of the page"),
 +      Place::Overlay => Verdict::Kept("it floats over the page"),
 +      Place::Page if !fill.plain => Verdict::Kept("it is a gradient"),
-+      Place::Page if larger(fill.bounds, under.host, plan.whole) => {
++      Place::Page if larger(fill.bounds, host, plan.whole) => {
 +         Verdict::Kept("it reaches past the wallpaper")
 +      },
 +      Place::Page if !surface => Verdict::Kept("it is a card"),
-+      Place::Page if under.covered(fill.bounds) => Verdict::Cleared,
-+      Place::Page if big && fill.bounds[2] >= under.host[2] * ACROSS => Verdict::Cleared,
++      Place::Page if !plan.panes || big && across(fill.bounds, host) => Verdict::Cleared,
 +      Place::Page => Verdict::Tinted,
 +   };
 +   let shown = big || matches!(verdict, Verdict::Cleared | Verdict::Tinted);
@@ -1087,12 +1083,7 @@ index 00000000..07b2eb58
 +}
 +
 +pub fn lay(plan: Option<Plan>) {
-+   let _ = COVER.try_with(|cover| {
-+      let mut cover = cover.borrow_mut();
-+      cover.plan = plan;
-+      cover.under = None;
-+      cover.pictures = 0;
-+   });
++   let _ = COVER.try_with(|cover| cover.borrow_mut().lay(plan));
 +}
 +
 +pub fn pictured(stack: impl FnOnce() -> Option<Stack<'static>>) {
@@ -1104,15 +1095,21 @@ index 00000000..07b2eb58
 +   fill: &Fill,
 +   epoch: u64,
 +   stack: impl Fn() -> Option<Stack<'static>>,
-+) -> Option<Floats> {
++) -> Option<Shade> {
 +   COVER
 +      .try_with(|cover| cover.borrow_mut().painted(window, fill, epoch, &stack))
 +      .ok()?
 +}
 +
 +impl Cover {
++   pub fn lay(&mut self, plan: Option<Plan>) {
++      self.plan = plan;
++      self.laying = true;
++      self.pictures = 0;
++   }
++
 +   fn pictured(&mut self, stack: impl FnOnce() -> Option<Stack<'static>>) {
-+      let Some(plan) = self.plan.as_ref().filter(|_| self.under.is_none()) else {
++      let Some(plan) = self.plan.as_ref().filter(|_| self.laying) else {
 +         return;
 +      };
 +      if stack().is_some_and(|stack| stack.names(0).any(|name| name == plan.host)) {
@@ -1126,22 +1123,16 @@ index 00000000..07b2eb58
 +      fill: &Fill,
 +      epoch: u64,
 +      stack: &dyn Fn() -> Option<Stack<'static>>,
-+   ) -> Option<Floats> {
++   ) -> Option<Shade> {
 +      let plan = self.plan.as_ref().filter(|plan| plan.epoch == epoch)?;
 +      if fill.radii.iter().all(|radius| MARKED.contains(radius)) {
 +         crate::wallpaper::hosted(window, fill.bounds);
 +         if self.pictures >= plan.layers {
 +            crate::wallpaper::visible(&plan.picture);
 +         }
-+         self.under = Some(Under {
-+            window,
-+            host: fill.bounds,
-+            tinted: if plan.panes {
-+               Vec::new()
-+            } else {
-+               vec![fill.bounds]
-+            },
-+         });
++         self.laying = false;
++         self.hosts.retain(|(known, _)| *known != window);
++         self.hosts.push((window, fill.bounds));
 +         if self.told.insert(0) {
 +            log::info!(
 +               "wallpaper: drawn under #{} at {}, tint {}{}",
@@ -1153,8 +1144,11 @@ index 00000000..07b2eb58
 +         }
 +         return None;
 +      }
-+      let under = self.under.as_mut().filter(|under| under.window == window)?;
-+      let (verdict, shown) = judge(plan, under, fill, || {
++      if self.laying {
++         return None;
++      }
++      let (_, host) = *self.hosts.iter().find(|(known, _)| *known == window)?;
++      let (verdict, shown) = judge(plan, host, fill, || {
 +         stack().map_or(Place::Outside, |stack| place(stack.names(0), plan.host))
 +      });
 +      if shown && self.told.len() < MOST_TOLD {
@@ -1165,11 +1159,8 @@ index 00000000..07b2eb58
 +      }
 +      match verdict {
 +         Verdict::Pass | Verdict::Kept(_) => None,
-+         Verdict::Cleared => Some([0.0; 4]),
-+         Verdict::Tinted => {
-+            under.tinted.push(fill.bounds);
-+            Some(plan.tint)
-+         },
++         Verdict::Cleared => Some(Shade::Clear),
++         Verdict::Tinted => Some(Shade::Pane(plan.tint)),
 +      }
 +   }
 +}
@@ -1239,7 +1230,7 @@ index 00000000..07b2eb58
 +   let what = match verdict {
 +      Verdict::Kept(why) => format!("kept, {why}"),
 +      Verdict::Cleared => "cleared".to_owned(),
-+      Verdict::Tinted => "tinted".to_owned(),
++      Verdict::Tinted => "shares the tint".to_owned(),
 +      Verdict::Pass => "passed".to_owned(),
 +   };
 +   format!(
@@ -1249,28 +1240,31 @@ index 00000000..07b2eb58
 +}
 +
 +#[cfg(test)]
-+mod tests {
++pub mod tests {
 +   use phoenix_themes::Color;
 +
 +   use super::*;
 +   use crate::{
-+      elements::path::tests::stack,
++      elements::{
++         panes::TAG,
++         path::tests::stack,
++      },
 +      mana_theme::color_to_hsla,
 +   };
 +
-+   const WINDOW: usize = 7;
-+   const HOST: Floats = [0.0, 32.0, 1280.0, 688.0];
-+   const RAIL: Floats = [0.0, 32.0, 72.0, 688.0];
-+   const LIST: Floats = [72.0, 32.0, 240.0, 688.0];
-+   const PAGE: Floats = [312.0, 32.0, 968.0, 688.0];
++   pub const WINDOW: usize = 7;
++   pub const HOST: Floats = [0.0, 32.0, 1280.0, 688.0];
++   pub const RAIL: Floats = [0.0, 32.0, 72.0, 688.0];
++   pub const LIST: Floats = [72.0, 32.0, 240.0, 688.0];
++   pub const PAGE: Floats = [312.0, 32.0, 968.0, 688.0];
 +   const HEADER: Floats = [312.0, 32.0, 968.0, 48.0];
-+   const BLACK: Color = Color::rgb(0, 0, 0);
++   pub const BLACK: Color = Color::rgb(0, 0, 0);
 +
 +   fn solid(color: Color) -> Floats {
 +      color_to_hsla(color, None)
 +   }
 +
-+   fn plan(panes: bool) -> Plan {
++   pub fn plan(panes: bool) -> Plan {
 +      Plan {
 +         host: b"app-body",
 +         whole: true,
@@ -1284,7 +1278,7 @@ index 00000000..07b2eb58
 +      }
 +   }
 +
-+   fn fill(bounds: Floats, color: Color, radius: f32) -> Fill {
++   pub fn fill(bounds: Floats, color: Color, radius: f32) -> Fill {
 +      Fill {
 +         bounds,
 +         radii: [radius; 4],
@@ -1293,30 +1287,45 @@ index 00000000..07b2eb58
 +      }
 +   }
 +
-+   struct Scene(Cover);
++   pub struct Scene(pub Cover);
 +
 +   impl Scene {
-+      fn new(plan: Plan, host: Floats) -> Self {
-+         let mut cover = Cover {
++      pub fn new(plan: Plan, host: Floats) -> Self {
++         let mut scene = Self(Cover {
 +            plan: Some(plan),
 +            ..Cover::default()
-+         };
++         });
++         scene.mark(WINDOW, host);
++         scene
++      }
++
++      pub fn mark(&mut self, window: usize, host: Floats) {
 +         let mark = Fill {
 +            radii: [MARK; 4],
 +            ..fill(host, BLACK.with_alpha(153), 0.0)
 +         };
-+         assert_eq!(cover.painted(WINDOW, &mark, 1, &|| None), None);
-+         Self(cover)
++         assert!(self.0.painted(window, &mark, 1, &|| None).is_none());
 +      }
 +
-+      fn paint(&mut self, path: &[&'static str], fill: &Fill) -> Option<Floats> {
++      pub fn shaded(&mut self, window: usize, path: &'static [u8], fill: &Fill) -> Option<Shade> {
++         self.0.painted(window, fill, 1, &|| Some(Stack::new(path)))
++      }
++
++      pub fn shade(&mut self, path: &[&'static str], fill: &Fill) -> (Floats, Floats) {
++         match self.paint(path, fill) {
++            None => (fill.solid, [0.0; 4]),
++            Some(Shade::Clear) => ([0.0; 4], [0.0; 4]),
++            Some(Shade::Pane(tint)) => (tint, TAG),
++         }
++      }
++
++      fn paint(&mut self, path: &[&'static str], fill: &Fill) -> Option<Shade> {
 +         let names = path.iter().copied().map(Some).collect::<Vec<_>>();
-+         let bytes: &'static [u8] = stack(&names).leak();
-+         self.0.painted(WINDOW, fill, 1, &|| Some(Stack::new(bytes)))
++         self.shaded(WINDOW, stack(&names).leak(), fill)
 +      }
 +   }
 +
-+   const CLEARED: Option<Floats> = Some([0.0; 4]);
++   const CLEARED: Option<Shade> = Some(Shade::Clear);
 +
 +   #[test]
 +   fn attached_pages_get_the_one_tint_however_they_nest() {
@@ -1324,7 +1333,7 @@ index 00000000..07b2eb58
 +      let hard_coded = Color::rgb(0x23, 0x41, 0x17);
 +      for (bounds, color, path) in [
 +         (HOST, BLACK, &["app-body"][..]),
-+         (RAIL, BLACK, &["app-body", "rail-scroll"]),
++         (RAIL, BLACK, &["app-body", "rail"]),
 +         (LIST, BLACK, &["app-body", "sidebar-nav"]),
 +         (PAGE, hard_coded, &["app-body"]),
 +         (PAGE, BLACK, &["app-body", "chat-pane"]),
@@ -1444,6 +1453,26 @@ index 00000000..07b2eb58
 +   }
 +
 +   #[test]
++   fn floating_panels_share_the_tint() {
++      let tint = Some(Shade::Pane(plan(true).tint));
++      let mut scene = Scene::new(plan(true), HOST);
++      let clear = BLACK.with_alpha(153);
++      let full_page = [72.0, 32.0, 1208.0, 688.0];
++      for (path, bounds, color, wanted) in [
++         (&["app-body", "app-body-row"][..], HOST, BLACK, CLEARED),
++         (&["app-body", "rail"], RAIL, clear, tint),
++         (&["app-body", "sidebar"], LIST, BLACK, tint),
++         (&["app-body", "sidebar-nav"], LIST, clear, tint),
++         (&["app-body"], PAGE, BLACK, tint),
++         (&["app-body", "channel-header"], HEADER, BLACK, tint),
++         (&["app-body", "chat-pane"], [320.0, 88.0, 952.0, 624.0], clear, tint),
++         (&["app-body"], full_page, BLACK, tint),
++      ] {
++         assert_eq!(scene.paint(path, &fill(bounds, color, 0.0)), wanted, "{path:?} {bounds:?}");
++      }
++   }
++
++   #[test]
 +   fn behind_the_chat_leaves_the_rest_alone() {
 +      let chat = Plan {
 +         host: b"chat-pane",
@@ -1481,10 +1510,8 @@ index 00000000..07b2eb58
 +
 +   #[test]
 +   fn only_the_wallpapers_own_pictures_count() {
-+      let mut cover = Cover {
-+         plan: Some(plan(false)),
-+         ..Cover::default()
-+      };
++      let mut cover = Cover::default();
++      cover.lay(Some(plan(false)));
 +      let own: &'static [u8] =
 +         stack(&[Some("workspace"), Some("app-body"), Some("picture")]).leak();
 +      let other: &'static [u8] = stack(&[Some("workspace"), Some("app-title")]).leak();
@@ -1518,8 +1545,8 @@ index 00000000..07b2eb58
 +         None,
 +         "an older wallpaper"
 +      );
-+      scene.0.under = None;
-+      assert_eq!(scene.0.painted(WINDOW, &page, 1, &path), None);
++      scene.0.lay(Some(plan(false)));
++      assert_eq!(scene.0.painted(WINDOW, &page, 1, &path), None, "laid out, not painted");
 +   }
 +
 +   #[test]
@@ -1558,18 +1585,21 @@ index 9302f710..2e77f58d 100644
     if !content.is_empty() {
        let mut text = gpui::str_to_any(content)?;
 diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
-index 9fc6b53e..0be696b3 100644
+index 9fc6b53e..f7b4a04c 100644
 --- a/crates/runtime-desktop/src/elements/mod.rs
 +++ b/crates/runtime-desktop/src/elements/mod.rs
-@@ -82,6 +82,7 @@ macro_rules! hook {
+@@ -82,8 +82,10 @@ macro_rules! hook {
     }};
  }
  
 +pub mod cover;
  mod layout;
  mod paint;
++pub mod panes;
  mod path;
-@@ -388,9 +389,9 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
+ #[cfg(all(windows, target_arch = "x86_64"))]
+ mod win64;
+@@ -388,9 +390,9 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
        (&layout::NODE, ending(Target::Node) || sheet.is_some_and(paints_px)),
        (&layout::SVG, ending(Target::Svg)),
        (glyph, ending(Target::Text)),
@@ -1581,7 +1611,7 @@ index 9fc6b53e..0be696b3 100644
     ]
  }
  
-@@ -1021,8 +1022,6 @@ mod tests {
+@@ -1021,8 +1023,6 @@ mod tests {
        reset();
     }
  
@@ -1591,18 +1621,24 @@ index 9fc6b53e..0be696b3 100644
     fn a_panic_unwinds_through_a_hook() {
        unsafe fn panics(_: Call) -> usize {
 diff --git a/crates/runtime-desktop/src/elements/paint.rs b/crates/runtime-desktop/src/elements/paint.rs
-index b97ff102..21227a80 100644
+index b97ff102..71ac97e3 100644
 --- a/crates/runtime-desktop/src/elements/paint.rs
 +++ b/crates/runtime-desktop/src/elements/paint.rs
-@@ -36,6 +36,7 @@ use crate::{
+@@ -36,8 +36,13 @@ use crate::{
        Call,
        FOUND,
        Hook,
-+      cover,
++      cover::{
++         self,
++         Shade,
++      },
        guard,
        layout::at_zoom,
++      panes,
        path::{
-@@ -88,7 +89,17 @@ struct Memo {
+          DEEPEST,
+          Stack,
+@@ -88,7 +93,17 @@ struct Memo {
  /// `call` is Discord's, of the paint function `KIND`.
  unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
     // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
@@ -1621,7 +1657,7 @@ index b97ff102..21227a80 100644
     // SAFETY: the caller's call, its subject at most swapped for a copy.
     unsafe { HOOKS[KIND].pass(&call) }
  }
-@@ -145,6 +156,46 @@ unsafe fn repaint(kind: usize, x: &mut [usize]) {
+@@ -145,6 +160,52 @@ unsafe fn repaint(kind: usize, x: &mut [usize]) {
     });
  }
  
@@ -1654,10 +1690,16 @@ index b97ff102..21227a80 100644
 +   };
 +   // SAFETY: the window being painted.
 +   let stack = || unsafe { found.stack(window) };
-+   if let Some(solid) = cover::painted(window, &fill, crate::wallpaper::epoch(), stack) {
++   if let Some(shade) = cover::painted(window, &fill, crate::wallpaper::epoch(), stack) {
 +      // SAFETY: the quad read above.
 +      let mut copy = unsafe { Quad::read(quad, shape) };
-+      copy.set(shape.solid(), solid);
++      match shade {
++         Shade::Clear => copy.set(shape.solid(), [0.0; 4]),
++         Shade::Pane(tint) => {
++            copy.set(shape.solid(), tint);
++            copy.set(shape.background + panes::TAG_IN_BACKGROUND, panes::TAG);
++         },
++      }
 +      *subject = QUAD_COPY.with(|cell| {
 +         cell.set(copy.bytes);
 +         cell.as_ptr() as usize
@@ -1668,6 +1710,475 @@ index b97ff102..21227a80 100644
  /// Brings `memo` up to date with the rules of `sheet`, of `generation`,
  /// ending in hook `kind`'s target that match the names on `stack`.
  fn matched(memo: &mut Memo, sheet: &Sheet, generation: u64, kind: usize, stack: Stack<'_>) {
+diff --git a/crates/runtime-desktop/src/elements/panes.rs b/crates/runtime-desktop/src/elements/panes.rs
+new file mode 100644
+index 00000000..a30231d5
+--- /dev/null
++++ b/crates/runtime-desktop/src/elements/panes.rs
+@@ -0,0 +1,463 @@
++use crate::gpui_theme::geometry::{
++   QUAD_SIZE,
++   read4,
++   write4,
++};
++
++type Floats = [f32; 4];
++
++pub const TAG: Floats = [1_142.25, 1_142.5, 1_142.75, 0.0];
++pub const TAG_IN_BACKGROUND: usize = 28;
++
++const BOUNDS: usize = 8;
++const MASK: usize = 24;
++const BACKGROUND: usize = 40;
++const SOLID: usize = BACKGROUND + 8;
++const TAGGED: usize = BACKGROUND + TAG_IN_BACKGROUND;
++const SEAM: f32 = 0.5;
++
++#[derive(Clone, Copy, PartialEq)]
++struct Area {
++   from: [f32; 2],
++   to:   [f32; 2],
++}
++
++impl Area {
++   fn read(quad: &[u8], at: usize) -> Self {
++      let [x, y, width, height] = read4(quad, at);
++      Self {
++         from: [x, y],
++         to:   [x + width, y + height],
++      }
++   }
++
++   fn floats(self) -> Floats {
++      let ([x, y], [right, bottom]) = (self.from, self.to);
++      [x, y, (right - x).max(0.0), (bottom - y).max(0.0)]
++   }
++
++   fn shared(self, other: Self) -> Self {
++      Self {
++         from: [0, 1].map(|axis| self.from[axis].max(other.from[axis])),
++         to:   [0, 1].map(|axis| self.to[axis].min(other.to[axis])),
++      }
++   }
++
++   fn empty(self) -> bool {
++      [0, 1]
++         .into_iter()
++         .any(|axis| self.to[axis] - self.from[axis] <= SEAM)
++   }
++
++   fn sides(self, hole: Self) -> [Self; 4] {
++      let before = |axis: usize| {
++         let mut side = self;
++         side.to[axis] = hole.from[axis];
++         side
++      };
++      let after = |axis: usize| {
++         let mut side = self;
++         side.from[axis] = hole.to[axis];
++         side
++      };
++      [before(0), after(0), before(1), after(1)]
++   }
++
++   fn without(self, hole: Self) -> Option<Self> {
++      let mut left = self.sides(hole).into_iter().filter(|side| !side.empty());
++      let Some(rest) = left.next() else {
++         return Some(Self {
++            to: self.from,
++            ..self
++         });
++      };
++      left.next().is_none().then_some(rest)
++   }
++
++   fn most_without(self, hole: Self) -> Self {
++      let size = |side: &Self| {
++         let [_, _, width, height] = side.floats();
++         width * height
++      };
++      self
++         .sides(hole)
++         .into_iter()
++         .max_by(|a, b| size(a).total_cmp(&size(b)))
++         .unwrap_or(self)
++   }
++}
++
++struct Tint {
++   quad:  usize,
++   whole: Area,
++   left:  Area,
++}
++
++fn share(under: &mut Tint, over: &mut Tint) {
++   let hole = under.left.shared(over.left);
++   if hole.empty() {
++      return;
++   }
++   let (below, above) = (under.left.without(hole), over.left.without(hole));
++   match (below, above) {
++      (_, Some(rest)) if rest.empty() => over.left = rest,
++      (Some(rest), _) if rest.empty() => under.left = rest,
++      (_, Some(rest)) => over.left = rest,
++      (Some(rest), None) => under.left = rest,
++      (None, None) => over.left = over.left.most_without(hole),
++   }
++}
++
++pub fn settle(quads: &mut [u8], mut save: impl FnMut(usize, Floats)) {
++   let tag = [TAG[0], TAG[1], TAG[2]].map(f32::to_le_bytes);
++   let tag = tag.as_flattened();
++   let mut tints = Vec::<Tint>::new();
++   for (index, quad) in quads.as_chunks::<QUAD_SIZE>().0.iter().enumerate() {
++      if quad[TAGGED..TAGGED + tag.len()] != *tag || read4(quad, SOLID)[3] <= 0.0 {
++         continue;
++      }
++      let whole = Area::read(quad, BOUNDS).shared(Area::read(quad, MASK));
++      let mut over = Tint {
++         quad: index * QUAD_SIZE,
++         whole,
++         left: whole,
++      };
++      for under in &mut tints {
++         share(under, &mut over);
++      }
++      tints.push(over);
++   }
++   for Tint { quad, whole, left } in tints {
++      let (at, value) = if left.empty() {
++         let [hue, saturation, light, _] = read4(quads, quad + SOLID);
++         (quad + SOLID, [hue, saturation, light, 0.0])
++      } else if left != whole {
++         (quad + MASK, left.floats())
++      } else {
++         continue;
++      };
++      save(at, read4(quads, at));
++      write4(quads, at, value);
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use phoenix_themes::Color;
++
++   use super::*;
++   use crate::elements::{
++      cover::{
++         Floats,
++         tests::{
++            BLACK,
++            HOST,
++            LIST,
++            PAGE,
++            RAIL,
++            Scene,
++            WINDOW,
++            fill,
++            plan,
++         },
++      },
++      path::tests::stack,
++   };
++
++   const SHUT: f32 = 0.4;
++   const CHAT: Floats = [320.0, 96.0, 720.0, 616.0];
++   const ASIDE: Floats = [1048.0, 96.0, 224.0, 616.0];
++   const PANE: &[&str] = &["app-body", "chat-pane"];
++   const TOP: &[&str] = &["app-body"];
++
++   type Quad = [u8; QUAD_SIZE];
++
++   #[derive(Clone, Default)]
++   struct Frame(Vec<Quad>);
++
++   struct Screen {
++      cover: Scene,
++      now:   Frame,
++      last:  Frame,
++   }
++
++   impl Screen {
++      fn new() -> Self {
++         let mut screen = Self {
++            cover: Scene::new(plan(true), HOST),
++            now:   Frame::default(),
++            last:  Frame::default(),
++         };
++         screen.cover.0.lay(Some(plan(true)));
++         screen
++      }
++
++      fn next(&mut self) {
++         self.last = std::mem::take(&mut self.now);
++      }
++
++      fn mark(&mut self) {
++         self.cover.mark(WINDOW, HOST);
++      }
++
++      fn paint(&mut self, path: &[&'static str], bounds: Floats) {
++         self.clipped(path, bounds, HOST);
++      }
++
++      fn clipped(&mut self, path: &[&'static str], bounds: Floats, mask: Floats) {
++         let color = BLACK.with_alpha(if path == TOP { 255 } else { 153 });
++         let quad = self.quad(path, bounds, mask, color, 0.0);
++         self.now.0.push(quad);
++      }
++
++      fn quad(
++         &mut self,
++         path: &[&'static str],
++         bounds: Floats,
++         mask: Floats,
++         color: Color,
++         radius: f32,
++      ) -> Quad {
++         let fill = fill(bounds, color, radius);
++         let (solid, tag) = self.cover.shade(path, &fill);
++         let mut quad = [0; QUAD_SIZE];
++         write4(&mut quad, 8, bounds);
++         write4(&mut quad, 24, mask);
++         write4(&mut quad, 48, solid);
++         write4(&mut quad, 68, tag);
++         write4(&mut quad, 128, [radius; 4]);
++         quad
++      }
++
++      fn replay(&mut self, bounds: Floats) {
++         let same = |quad: &&Quad| quad[8..24] == *bounds.map(f32::to_le_bytes).as_flattened();
++         self.now.0.extend(self.last.0.iter().filter(same));
++      }
++
++      fn check(&self, panes: &[Floats], when: &str) {
++         let drawn = self.now.drawn();
++         let mut wrong = Vec::new();
++         for x in (4_u16..1280).step_by(8) {
++            for y in (36_u16..720).step_by(8) {
++               let at = (f32::from(x), f32::from(y));
++               let want = if panes.iter().any(|pane| holds(*pane, at)) {
++                  SHUT
++               } else {
++                  1.0
++               };
++               let through = through(&drawn, at);
++               if (through - want).abs() > 0.01 {
++                  wrong.push((at, through, want));
++               }
++            }
++         }
++         assert!(
++            wrong.is_empty(),
++            "{when}: {} spots, first (at, through, wanted) {:?}",
++            wrong.len(),
++            wrong[0]
++         );
++      }
++   }
++
++   impl Frame {
++      fn drawn(&self) -> Vec<Quad> {
++         let mut bytes = self.0.concat();
++         settle(&mut bytes, |_, _| {});
++         bytes.as_chunks::<QUAD_SIZE>().0.to_vec()
++      }
++   }
++
++   fn holds([x, y, width, height]: Floats, at: (f32, f32)) -> bool {
++      (x..x + width).contains(&at.0) && (y..y + height).contains(&at.1)
++   }
++
++   fn through(quads: &[Quad], at: (f32, f32)) -> f32 {
++      quads
++         .iter()
++         .filter(|quad| holds(read4(&quad[..], 8), at) && holds(read4(&quad[..], 24), at))
++         .map(|quad| 1.0 - read4(&quad[..], 48)[3])
++         .product()
++   }
++
++   #[test]
++   fn a_pane_painted_alone_keeps_its_tint() {
++      let mut screen = Screen::new();
++      screen.mark();
++      screen.paint(&["app-body", "sidebar-nav"], LIST);
++      screen.paint(TOP, PAGE);
++      screen.check(&[LIST, PAGE], "first frame");
++      screen.next();
++      screen.paint(&["app-body", "sidebar-nav"], LIST);
++      screen.replay(PAGE);
++      screen.check(&[LIST, PAGE], "the list alone");
++   }
++
++   #[test]
++   fn a_pane_painted_over_a_replayed_page_adds_no_tint() {
++      let mut screen = Screen::new();
++      screen.mark();
++      screen.paint(TOP, PAGE);
++      screen.paint(PANE, CHAT);
++      screen.check(&[PAGE], "first frame");
++      screen.next();
++      screen.mark();
++      screen.replay(PAGE);
++      screen.paint(PANE, CHAT);
++      screen.check(&[PAGE], "the chat over the replayed page");
++   }
++
++   #[test]
++   fn any_mix_of_painted_and_replayed_views_gives_one_tint() {
++      const VIEWS: [(&[&str], Floats); 5] = [
++         (&["app-body", "rail"], RAIL),
++         (&["app-body", "sidebar-nav"], LIST),
++         (TOP, PAGE),
++         (PANE, CHAT),
++         (&["app-body", "dm-profile-aside"], ASIDE),
++      ];
++      let mut screen = Screen::new();
++      screen.mark();
++      for (path, bounds) in VIEWS {
++         screen.paint(path, bounds);
++      }
++      for painted in (0..64_u32).chain((0..64).rev()) {
++         screen.next();
++         if painted & 32 != 0 {
++            screen.mark();
++         }
++         for (index, (path, bounds)) in VIEWS.into_iter().enumerate() {
++            if painted & (1 << index) == 0 {
++               screen.replay(bounds);
++            } else {
++               screen.paint(path, bounds);
++            }
++         }
++         screen.check(&[RAIL, LIST, PAGE], &format!("painted {painted:06b}"));
++      }
++   }
++
++   #[test]
++   fn a_pane_may_come_before_its_wrapper() {
++      let mut screen = Screen::new();
++      screen.mark();
++      screen.paint(PANE, CHAT);
++      screen.paint(TOP, PAGE);
++      screen.check(&[PAGE], "the wrapper last");
++   }
++
++   #[test]
++   fn panes_that_come_move_grow_and_go_leave_nothing_behind() {
++      let mut screen = Screen::new();
++      let wide = [320.0, 96.0, 952.0, 616.0];
++      let moved = [400.0, 96.0, 720.0, 616.0];
++      screen.mark();
++      screen.paint(PANE, CHAT);
++      screen.check(&[CHAT], "alone");
++      screen.next();
++      screen.paint(TOP, PAGE);
++      screen.replay(CHAT);
++      screen.check(&[PAGE], "a wrapper comes");
++      screen.next();
++      screen.replay(CHAT);
++      screen.check(&[CHAT], "the wrapper goes");
++      screen.next();
++      screen.paint(PANE, moved);
++      screen.check(&[moved], "it moves");
++      screen.next();
++      screen.paint(PANE, wide);
++      screen.check(&[wide], "it grows");
++      screen.next();
++      screen.paint(PANE, CHAT);
++      screen.paint(&["app-body", "dm-profile-aside"], ASIDE);
++      screen.check(&[CHAT, ASIDE], "it makes room");
++      screen.next();
++      screen.replay(ASIDE);
++      screen.check(&[ASIDE], "it goes");
++   }
++
++   #[test]
++   fn a_strip_two_panes_share_is_tinted_once() {
++      let over = [304.0, 96.0, 720.0, 616.0];
++      for panes in [[LIST, over], [over, LIST]] {
++         let mut screen = Screen::new();
++         screen.mark();
++         for pane in panes {
++            screen.paint(PANE, pane);
++         }
++         screen.check(&panes, "side by side");
++      }
++      let mut screen = Screen::new();
++      let slot = [72.0, 32.0, 240.0, 688.0];
++      let pushed = [80.0, 40.0, 240.0, 688.0];
++      screen.mark();
++      screen.clipped(&["app-body", "sidebar-nav"], pushed, slot);
++      screen.paint(TOP, PAGE);
++      screen.check(
++         &[[80.0, 40.0, 232.0, 688.0], PAGE],
++         "a list cut off by its slot",
++      );
++   }
++
++   #[test]
++   fn a_second_window_keeps_its_own_panes() {
++      let mut cover = Scene::new(plan(true), HOST);
++      let path: &'static [u8] = stack(&[Some("app-body"), Some("chat-pane")]).leak();
++      let chat = fill(CHAT, BLACK, 0.0);
++      cover.0.lay(Some(plan(true)));
++      cover.mark(WINDOW + 1, HOST);
++      for window in [WINDOW, WINDOW + 1, WINDOW] {
++         assert!(
++            cover.shaded(window, path, &chat).is_some(),
++            "window {window}"
++         );
++      }
++   }
++
++   #[test]
++   fn rounded_panes_come_in_pieces() {
++      const INSET: f32 = 3.0;
++      let split = |screen: &mut Screen, [x, y, width, height]: Floats| {
++         let (inner, across) = (height - INSET - INSET, width - INSET - INSET);
++         for (mask, radius) in [
++            ([x + INSET, y + INSET, across, inner], 0.0),
++            ([x, y, width, INSET], 8.0),
++            ([x, y + height - INSET, width, INSET], 8.0),
++            ([x, y + INSET, INSET, inner], 8.0),
++            ([x + width - INSET, y + INSET, INSET, inner], 8.0),
++         ] {
++            let bounds = [x, y, width, height];
++            let quad = screen.quad(PANE, bounds, mask, BLACK.with_alpha(153), radius);
++            screen.now.0.push(quad);
++         }
++      };
++      for order in [[PAGE, CHAT, ASIDE], [ASIDE, CHAT, PAGE]] {
++         let mut screen = Screen::new();
++         screen.mark();
++         for pane in order {
++            split(&mut screen, pane);
++         }
++         screen.check(&[PAGE], "in pieces");
++      }
++   }
++
++   #[test]
++   fn settling_can_be_undone_and_repeated() {
++      let mut screen = Screen::new();
++      screen.mark();
++      screen.paint(PANE, CHAT);
++      screen.paint(TOP, PAGE);
++      screen.paint(PANE, [304.0, 96.0, 720.0, 616.0]);
++      let before = screen.now.0.concat();
++      let (mut quads, mut saved) = (before.clone(), Vec::new());
++      settle(&mut quads, |at, value| saved.push((at, value)));
++      let once = quads.clone();
++      assert_ne!(once, before);
++      settle(&mut quads, |_, _| panic!("changed again"));
++      assert_eq!(quads, once);
++      for (at, value) in saved.into_iter().rev() {
++         write4(&mut quads, at, value);
++      }
++      assert_eq!(quads, before);
++   }
++}
 diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
 index 71c18900..e02570d7 100644
 --- a/crates/runtime-desktop/src/gpui/themes.rs
@@ -4015,6 +4526,237 @@ index a6699b92..e3f598f7 100644
     #[test]
     fn a_missing_font_is_listed_as_not_installed() {
        let home = home("fonts");
+diff --git a/crates/runtime-desktop/src/gpui_theme/geometry.rs b/crates/runtime-desktop/src/gpui_theme/geometry.rs
+index a85144d8..65666c86 100644
+--- a/crates/runtime-desktop/src/gpui_theme/geometry.rs
++++ b/crates/runtime-desktop/src/gpui_theme/geometry.rs
+@@ -4,7 +4,7 @@
+ //! the new curve. Merging them into one rounded piece and emptying the rest
+ //! instead left white boxes around controls on Windows.
+ 
+-pub(super) const QUAD_SIZE: usize = 160;
++pub const QUAD_SIZE: usize = 160;
+ const MAX_RADIUS: f32 = 64.0;
+ 
+ #[derive(Clone, Copy)]
+@@ -269,7 +269,7 @@ pub(super) fn scaled_radii(bounds: [f32; 4], radii: [f32; 4], scale: f32) -> [f3
+    })
+ }
+ 
+-pub(super) fn read4(buf: &[u8], at: usize) -> [f32; 4] {
++pub fn read4(buf: &[u8], at: usize) -> [f32; 4] {
+    std::array::from_fn(|i| {
+       f32::from_le_bytes(
+          buf[at + 4 * i..at + 4 * i + 4]
+@@ -279,7 +279,7 @@ pub(super) fn read4(buf: &[u8], at: usize) -> [f32; 4] {
+    })
+ }
+ 
+-pub(super) fn write4(buf: &mut [u8], at: usize, value: [f32; 4]) {
++pub fn write4(buf: &mut [u8], at: usize, value: [f32; 4]) {
+    for (i, x) in value.iter().enumerate() {
+       buf[at + 4 * i..at + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+    }
+diff --git a/crates/runtime-desktop/src/gpui_theme/mod.rs b/crates/runtime-desktop/src/gpui_theme/mod.rs
+index 2179c503..34eed4ce 100644
+--- a/crates/runtime-desktop/src/gpui_theme/mod.rs
++++ b/crates/runtime-desktop/src/gpui_theme/mod.rs
+@@ -14,7 +14,7 @@ use std::path::{
+ use phoenix_hook::image::Image;
+ use plumecord_themes::shown;
+ 
+-mod geometry;
++pub mod geometry;
+ mod radius;
+ 
+ /// Whether native libraries' draw callbacks run, as the renderer draw is
+diff --git a/crates/runtime-desktop/src/gpui_theme/radius.rs b/crates/runtime-desktop/src/gpui_theme/radius.rs
+index 8e052870..e1a75f60 100644
+--- a/crates/runtime-desktop/src/gpui_theme/radius.rs
++++ b/crates/runtime-desktop/src/gpui_theme/radius.rs
+@@ -73,7 +73,7 @@ struct GeometryGuard {
+ 
+ impl Drop for GeometryGuard {
+    fn drop(&mut self) {
+-      for &(at, orig) in &self.saved {
++      for &(at, orig) in self.saved.iter().rev() {
+          // SAFETY: `at` was validated as a live geometry field inside one of
+          // the scene's primitive lists for the duration of `draw`.
+          unsafe {
+@@ -104,6 +104,24 @@ const unsafe fn vec_at(scene: usize, at: usize) -> Option<(usize, usize, usize)>
+    }
+ }
+ 
++/// # Safety
++///
++/// `scene + at` must be a live `Vec` of them not accessed concurrently.
++unsafe fn primitives<'a>(scene: usize, at: usize, size: usize) -> Option<&'a mut [u8]> {
++   // SAFETY: forwarded from the caller.
++   let (cap, ptr, len) = unsafe { vec_at(scene, at)? };
++   if ptr == 0
++      || len > cap
++      || len > MAX_PRIMITIVES
++      || !ptr.is_multiple_of(std::mem::align_of::<f32>())
++   {
++      return None;
++   }
++   let byte_len = len.checked_mul(size)?;
++   // SAFETY: `ptr` holds `len` live primitives of `size` bytes.
++   Some(unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, byte_len) })
++}
++
+ /// Repairs split quads and scales primitive radii in the `Vec` at `scene + at`,
+ /// recording original geometry fields in `saved`.
+ ///
+@@ -119,21 +137,9 @@ unsafe fn scale_list(
+    saved: &mut Vec<(*mut u8, [f32; 4])>,
+ ) -> Option<()> {
+    // SAFETY: forwarded from the caller.
+-   let (cap, ptr, len) = unsafe { vec_at(scene, at)? };
+-   if ptr == 0
+-      || len > cap
+-      || len > MAX_PRIMITIVES
+-      || !ptr.is_multiple_of(std::mem::align_of::<f32>())
+-   {
+-      return None;
+-   }
+-   let byte_len = len.checked_mul(layout.size)?;
+-   // Rollback uses the original allocation pointer, which outlives the
+-   // temporary mutable borrows used to update masks and radii.
+-   let base = ptr as *mut u8;
++   let items = unsafe { primitives(scene, at, layout.size)? };
++   let base = items.as_mut_ptr();
+    let mut save = |offset, original| saved.push((base.wrapping_add(offset), original));
+-   // SAFETY: `ptr` holds `len` live primitives of `layout.size` bytes.
+-   let items = unsafe { std::slice::from_raw_parts_mut(base, byte_len) };
+    if layout.size == QUAD_SIZE && scale > 1.0 {
+       repair_quad_partitions(items, scale, &mut save);
+    }
+@@ -151,15 +157,18 @@ unsafe fn scale_list(
+ }
+ 
+ /// Scales corner radii in `scene`'s quads, shadows and clip shapes when
+-/// `--radius-scale` is active and not `1.0`, returning a [`GeometryGuard`]
+-/// that restores the original values on drop.
++/// `--radius-scale` is active and not `1.0`, and leaves one tint wherever
++/// panels over a wallpaper overlap, returning a [`GeometryGuard`] that
++/// restores the original values on drop.
+ ///
+ /// # Safety
+ ///
+ /// `scene` must be a live `&gpui::Scene` pointer not accessed concurrently.
+-unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
+-   let scale = crate::mana_theme::radius_scale()?;
+-   if !scale.is_finite() || (scale - 1.0).abs() <= 0.001 {
++unsafe fn adjust_scene(scene: usize) -> Option<GeometryGuard> {
++   let scale = crate::mana_theme::radius_scale()
++      .filter(|scale| scale.is_finite() && (scale - 1.0).abs() > 0.001);
++   let panes = crate::wallpaper::wanted();
++   if scale.is_none() && !panes {
+       return None;
+    }
+    let found = SCENE.get()?;
+@@ -169,17 +178,22 @@ unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
+    let mut guard = GeometryGuard { saved: Vec::new() };
+    // A panic must not unwind into the renderer.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-      // SAFETY: `scene` is live for the duration of `draw`, and both
+-      // offsets were decoded from the renderer binary.
++      // SAFETY: `scene` is live for the duration of `draw`, and the offsets
++      // were decoded from the renderer binary.
+       unsafe {
+-         scale_list(scene, found.quads, &QUAD, scale, &mut guard.saved);
+-         if let Some(shadows) = found.shadows {
+-            scale_list(scene, shadows, &SHADOW, scale, &mut guard.saved);
++         if let Some(scale) = scale {
++            scale_list(scene, found.quads, &QUAD, scale, &mut guard.saved);
++            if let Some(shadows) = found.shadows {
++               scale_list(scene, shadows, &SHADOW, scale, &mut guard.saved);
++            }
++            // Clipped primitives round with their parent quad, so its clip
++            // follows the quad's scaled corners.
++            if let Some(clips) = found.clips {
++               scale_list(scene, clips, &CLIP, scale, &mut guard.saved);
++            }
+          }
+-         // Clipped primitives round with their parent quad, so its clip
+-         // follows the quad's scaled corners.
+-         if let Some(clips) = found.clips {
+-            scale_list(scene, clips, &CLIP, scale, &mut guard.saved);
++         if panes {
++            settle_panes(scene, found.quads, &mut guard.saved);
+          }
+       }
+    }))
+@@ -187,24 +201,38 @@ unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
+    (!guard.saved.is_empty()).then_some(guard)
+ }
+ 
++/// # Safety
++///
++/// `scene + at` must be a live `Vec` of quads not accessed concurrently.
++unsafe fn settle_panes(scene: usize, at: usize, saved: &mut Vec<(*mut u8, [f32; 4])>) {
++   // SAFETY: forwarded from the caller.
++   let Some(quads) = (unsafe { primitives(scene, at, QUAD_SIZE) }) else {
++      return;
++   };
++   let base = quads.as_mut_ptr();
++   crate::elements::panes::settle(quads, |offset, original| {
++      saved.push((base.wrapping_add(offset), original));
++   });
++}
++
+ #[cfg(windows)]
+ thread_local! {
+    /// The scene the draw entry hook scaled on this thread while it runs.
+    static SCALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+ }
+ 
+-/// [`scale_scene_radii`], unless the draw entry hook already scaled `scene`.
++/// [`adjust_scene`], unless the draw entry hook already scaled `scene`.
+ ///
+ /// # Safety
+ ///
+-/// As for [`scale_scene_radii`].
++/// As for [`adjust_scene`].
+ #[cfg(windows)]
+ unsafe fn scale_once(scene: usize) -> Option<GeometryGuard> {
+    if SCALED.get() == scene {
+       return None;
+    }
+    // SAFETY: forwarded from the caller.
+-   unsafe { scale_scene_radii(scene) }
++   unsafe { adjust_scene(scene) }
+ }
+ 
+ /// Linux `WgpuRenderer::draw` takes six integer registers (`rdi..r9` or
+@@ -239,7 +267,7 @@ mod abi {
+       };
+       // SAFETY: `a1` (`rsi` or `x1`) is `&Scene`; `_guard` restores radii on
+       // exit.
+-      let _guard = unsafe { super::scale_scene_radii(a1) };
++      let _guard = unsafe { super::adjust_scene(a1) };
+       let _draw = super::NativeDraw::enter(a0);
+       // SAFETY: forwarding all six register arguments to `orig`.
+       unsafe { orig(a0, a1, a2, a3, a4, a5) }
+@@ -288,7 +316,7 @@ mod abi {
+       };
+       // SAFETY: `a1` (`rdx`) is `&Scene`; `_guard` restores radii on exit,
+       // after `SCALED` is put back.
+-      let _guard = unsafe { super::scale_scene_radii(a1) };
++      let _guard = unsafe { super::adjust_scene(a1) };
+       let outer = super::SCALED.replace(a1);
+       // SAFETY: forwarding Win64 register arguments to `orig`.
+       let ret = unsafe { orig(a0, a1, a2, a3) };
+@@ -318,7 +346,7 @@ mod abi {
+          return;
+       };
+       // SAFETY: `a1` is `&Scene`; `_guard` restores radii on exit.
+-      let _guard = unsafe { super::scale_scene_radii(a1) };
++      let _guard = unsafe { super::adjust_scene(a1) };
+       let _draw = super::NativeDraw::enter(a0);
+       // SAFETY: forwarding `(renderer, scene)` to `orig`.
+       unsafe { orig(a0, a1) };
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
 index de043e9e..c5bbdc21 100644
 --- a/crates/runtime-desktop/src/modal.rs
@@ -4207,7 +4949,7 @@ index 8dbd8e29..0ecc93f7 100644
  
  /// Work for [`with_app`], handed the live `&mut App`.
 diff --git a/crates/runtime-desktop/src/wallpaper.rs b/crates/runtime-desktop/src/wallpaper.rs
-index 8bbae996..0a64dbb2 100644
+index 8bbae996..4089a94d 100644
 --- a/crates/runtime-desktop/src/wallpaper.rs
 +++ b/crates/runtime-desktop/src/wallpaper.rs
 @@ -12,9 +12,12 @@ use std::{
@@ -4598,7 +5340,7 @@ index 8bbae996..0a64dbb2 100644
 +      Some(Plan {
 +         host:    wallpaper_host(painted.area).as_bytes(),
 +         whole:   painted.area == Area::Window,
-+         panes:   painted.panes,
++         panes:   painted.panes && crate::gpui_theme::draw_hooked(),
 +         tint:    color_to_hsla(painted.tint, None),
 +         epoch:   epoch(),
 +         picture: Arc::clone(&draw.over.asset),

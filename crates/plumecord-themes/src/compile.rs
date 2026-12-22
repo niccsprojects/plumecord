@@ -52,7 +52,7 @@ const POPOUTS: [&str; 4] = [
     "modal-background",
 ];
 const PANEL_FILLS: [(&str, &str); 4] = [
-    ("#rail-scroll", "background-base-lowest"),
+    ("#rail", "background-base-lowest"),
     ("#sidebar-nav", "background-base-lower"),
     ("#chat-pane", "chat-background-default"),
     ("#app-right-side-panel", "background-base-lower"),
@@ -145,6 +145,12 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
         popouts: colors("-popouts"),
         panes: get("-panes") == Some("on"),
     })
+}
+
+#[must_use]
+pub fn plays(root: &BTreeMap<String, String>) -> bool {
+    root.get("--plumecord-wallpaper-video")
+        .is_some_and(|value| value.trim() == "on")
 }
 
 #[must_use]
@@ -394,7 +400,11 @@ fn root(css: &mut String, theme: &Theme, solid: &[u32; TOKENS.len()]) {
             "--plumecord-wallpaper-dim: {}",
             float(wallpaper.dim)
         ));
-        lines.push(format!("--plumecord-wallpaper-blur: {}", wallpaper.blur));
+        let blur = if wallpaper.plays() { 0 } else { wallpaper.blur };
+        lines.push(format!("--plumecord-wallpaper-blur: {blur}"));
+        if wallpaper.plays() {
+            lines.push("--plumecord-wallpaper-video: on".to_owned());
+        }
         if wallpaper.fit == Fit::Custom {
             lines.push(format!(
                 "--plumecord-wallpaper-zoom: {}",

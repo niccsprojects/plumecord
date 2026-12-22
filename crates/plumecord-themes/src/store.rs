@@ -33,6 +33,8 @@ pub const MIGRATED: &str = ".migrated-5b";
 pub const MAX_IMAGE: usize = 12 << 20;
 const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "gif", "webp"];
 const LOCAL: &str = "local";
+const VIDEO: &str = "video";
+const MAX_PATH: usize = 32 << 10;
 
 const EXT: &str = ".theme.toml";
 const TOML: &str = ".toml";
@@ -166,6 +168,8 @@ pub enum StoreError {
     ImageType,
     #[error("The wallpaper is larger than 12 MB")]
     ImageTooLarge,
+    #[error("The path to this video can't be saved")]
+    VideoPath,
     #[error("Built-in themes can't be changed. Edit a copy instead")]
     BuiltIn,
     #[error("This theme is gone from Plumecord's themes folder")]
@@ -508,6 +512,30 @@ pub fn keep_local_image(bytes: &[u8], dirs: &Dirs) -> Result<String, StoreError>
     write_atomic(&dirs.wallpapers().join(format!("{sha}.{LOCAL}")), &[])
         .map_err(|_| StoreError::Save)?;
     Ok(sha)
+}
+
+pub fn keep_video(still: &[u8], video: &Path, dirs: &Dirs) -> Result<String, StoreError> {
+    let path = video.to_str().ok_or(StoreError::VideoPath)?;
+    if !video.is_absolute() || path.len() > MAX_PATH {
+        return Err(StoreError::VideoPath);
+    }
+    let sha = keep_local_image(still, dirs)?;
+    write_atomic(
+        &dirs.wallpapers().join(format!("{sha}.{VIDEO}")),
+        path.as_bytes(),
+    )
+    .map_err(|_| StoreError::Save)?;
+    Ok(sha)
+}
+
+#[must_use]
+pub fn video_of(sha: &str, dirs: &Dirs) -> Option<PathBuf> {
+    if !is_sha(sha) {
+        return None;
+    }
+    let bytes = read_plain(&dirs.wallpapers().join(format!("{sha}.{VIDEO}")), MAX_PATH).ok()?;
+    let path = PathBuf::from(String::from_utf8(bytes).ok()?);
+    path.is_absolute().then_some(path)
 }
 
 #[must_use]
@@ -860,7 +888,7 @@ fn release(sha: Option<&str>, dirs: &Dirs) {
     if named(sha, dirs) {
         return;
     }
-    for ext in IMAGE_EXTENSIONS.iter().chain([&LOCAL]) {
+    for ext in IMAGE_EXTENSIONS.iter().chain([&LOCAL, &VIDEO]) {
         let _ = fs::remove_file(dirs.wallpapers().join(format!("{sha}.{ext}")));
     }
 }

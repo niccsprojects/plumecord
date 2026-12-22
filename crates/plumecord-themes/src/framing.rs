@@ -1,4 +1,4 @@
-use crate::theme::ZOOM;
+use crate::theme::{Fit, ZOOM};
 
 const STILL: f32 = 0.5;
 
@@ -106,5 +106,36 @@ impl Framing {
             ),
         }
         .settled()
+    }
+}
+
+#[must_use]
+pub fn laid(
+    fit: Fit,
+    framing: Framing,
+    image: (f32, f32),
+    area: (f32, f32),
+    host: (f32, f32),
+) -> Placed {
+    let (width, height) = (image.0.max(1.0), image.1.max(1.0));
+    let (across, down) = (area.0 / width, area.1 / height);
+    let ratio = match fit {
+        Fit::Custom => across.max(down) * framing.settled().zoom,
+        Fit::Center => 1.0,
+        Fit::Contain => across.min(down),
+        Fit::Cover | Fit::Tile => across.max(down),
+    };
+    let focus = if fit == Fit::Custom {
+        framing.settled().focus
+    } else {
+        (0.5, 0.5)
+    };
+    let size = (width * ratio, height * ratio);
+    Placed {
+        size,
+        origin: (
+            ((host.0 - size.0) * focus.0).round(),
+            ((host.1 - size.1) * focus.1).round(),
+        ),
     }
 }

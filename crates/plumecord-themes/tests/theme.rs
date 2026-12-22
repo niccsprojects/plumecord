@@ -34,7 +34,7 @@ fn full() -> String {
     );
     let _ = writeln!(
         text,
-        "\n[wallpaper]\nimage = \"{SHA}\"\narea = \"window\"\nfit = \"tile\"\ndim = 0.4\nblur = 10\nsurfaces = 0.7"
+        "\n[wallpaper]\nimage = \"{SHA}\"\narea = \"window\"\nfit = \"tile\"\ndim = 0.4\nblur = 10\nsurfaces = 0.7\nvideo = true"
     );
     text.push_str(
         "\n[effects.accent-gradient]\nfrom = \"#ff0000\"\nto = \"#0000ff\"\nangle = 45\n",
@@ -77,6 +77,7 @@ fn every_schema_key_round_trips() {
     assert_eq!(theme.density_messages, Some(Spacing::Tight));
     let wallpaper = theme.wallpaper.as_ref().unwrap();
     assert_eq!(wallpaper.image.as_deref(), Some(SHA));
+    assert!(wallpaper.video && wallpaper.plays());
     assert_eq!(wallpaper.area, Area::Window);
     assert_eq!(
         (wallpaper.dim, wallpaper.blur, wallpaper.surfaces),

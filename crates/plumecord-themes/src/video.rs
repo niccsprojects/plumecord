@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -45,7 +46,7 @@ pub enum VideoError {
     TooLarge,
     #[error("The video is larger than 4096 x 2304")]
     TooWide,
-    #[error("The video uses a format other than H.264, HEVC or VP9")]
+    #[error("The video uses a format other than H.264, HEVC, VP9 or AV1")]
     Codec,
     #[error("The video file is missing or can't be read")]
     Missing,
@@ -93,6 +94,10 @@ pub fn allowed(size: (u32, u32)) -> bool {
 }
 
 pub fn probe(path: &Path) -> Result<(u32, u32), VideoError> {
+    open(path).map(|(_, size)| size)
+}
+
+pub fn open(path: &Path) -> Result<(File, (u32, u32)), VideoError> {
     let mut file = open_plain(path).map_err(|_| VideoError::Missing)?;
     let len = file.metadata().map_err(|_| VideoError::Missing)?.len();
     if len > MAX_VIDEO {
@@ -100,7 +105,7 @@ pub fn probe(path: &Path) -> Result<(u32, u32), VideoError> {
     }
     let size = measure(&mut file, len)?;
     if allowed(size) {
-        Ok(size)
+        Ok((file, size))
     } else {
         Err(VideoError::TooWide)
     }

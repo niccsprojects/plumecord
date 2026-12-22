@@ -323,3 +323,40 @@ fn video_items_with_a_readable_file_offer_a_still() {
     assert_eq!(ocean.video(), None);
     assert_eq!(fs::read(temp.path().join("1/rain.mp4")).unwrap(), big);
 }
+
+#[test]
+fn a_video_is_kept_by_its_path_and_goes_with_its_last_theme() {
+    use plumecord_themes::store::{self, Id, StoreError, keep_video, shareable, video_of};
+    use plumecord_themes::theme::{Theme, Wallpaper};
+
+    let home = tempfile::tempdir().unwrap();
+    let dirs = Dirs {
+        home: home.path().join("home"),
+        themes: home.path().join("themes"),
+    };
+    let video = home.path().join("my film ä.mp4");
+    fs::write(&video, b"the video").unwrap();
+    let sha = keep_video(&gif(), &video, &dirs).unwrap();
+    assert_eq!(video_of(&sha, &dirs).as_deref(), Some(video.as_path()));
+    assert!(!shareable(&sha, &dirs));
+    let theme = Theme {
+        name: "Moving".to_owned(),
+        wallpaper: Some(Wallpaper {
+            image: Some(sha.clone()),
+            video: true,
+            ..Wallpaper::default()
+        }),
+        ..Theme::default()
+    };
+    let slug = store::save(&theme, None, &dirs).unwrap();
+    let shared = store::export(&Id::Mine(slug.clone()), &dirs, true).unwrap();
+    assert!(!shared.contains("film") && !shared.contains("wallpaper"));
+    store::delete(&slug, &dirs).unwrap();
+    assert_eq!(video_of(&sha, &dirs), None);
+    assert_eq!(fs::read(&video).unwrap(), b"the video");
+    assert_eq!(
+        keep_video(&gif(), std::path::Path::new("film.mp4"), &dirs),
+        Err(StoreError::VideoPath)
+    );
+    assert_eq!(video_of("../film", &dirs), None);
+}

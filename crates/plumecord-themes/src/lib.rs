@@ -9,6 +9,7 @@ pub mod emoji_names;
 pub mod framing;
 pub mod link;
 pub mod mapping;
+pub mod player;
 pub mod slots;
 pub mod store;
 pub mod text;

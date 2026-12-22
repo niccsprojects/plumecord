@@ -1,0 +1,5403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:03:36 +0100
+Subject: [PATCH] feat(wallpaper): play videos under Discord's frame
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .gitignore                                    |    2 +
+ crates/inject/src/main.rs                     |    7 +-
+ crates/inject/src/player.rs                   | 1137 +++++++++++++++++
+ crates/inject/src/still.rs                    |  101 +-
+ crates/inject/testdata/short-mp4.bin          |  Bin 0 -> 6549 bytes
+ crates/inject/tests/player.rs                 |  162 +++
+ crates/runtime-desktop/src/elements/cover.rs  |    6 +-
+ crates/runtime-desktop/src/elements/layout.rs |    2 +-
+ crates/runtime-desktop/src/elements/mod.rs    |    1 +
+ crates/runtime-desktop/src/elements/paint.rs  |   52 +-
+ crates/runtime-desktop/src/elements/under.rs  |  340 +++++
+ crates/runtime-desktop/src/glass.rs           |   86 +-
+ .../runtime-desktop/src/gpui/themes/editor.rs |   37 +-
+ .../src/gpui/themes/editor_page.rs            |    2 +-
+ crates/runtime-desktop/src/gpui/themes/tab.rs |  138 +-
+ .../runtime-desktop/src/gpui/themes/work.rs   |  148 ++-
+ .../runtime-desktop/src/gpui_theme/radius.rs  |   20 +
+ crates/runtime-desktop/src/lib.rs             |    5 +-
+ crates/runtime-desktop/src/managed.rs         |   13 +
+ crates/runtime-desktop/src/video.rs           |  641 ++++++++++
+ crates/runtime-desktop/src/video/frame.rs     |  115 ++
+ crates/runtime-desktop/src/video/launch.rs    |  351 +++++
+ crates/runtime-desktop/src/video/none.rs      |   17 +
+ crates/runtime-desktop/src/video/surface.rs   |  410 ++++++
+ crates/runtime-desktop/src/video/watch.rs     |  172 +++
+ crates/runtime-desktop/src/video_probe.rs     |  289 -----
+ crates/runtime-desktop/src/wallpaper.rs       |  149 ++-
+ crates/ui-desktop/src/lib.rs                  |    4 +-
+ 28 files changed, 3898 insertions(+), 509 deletions(-)
+ create mode 100644 crates/inject/src/player.rs
+ create mode 100644 crates/inject/testdata/short-mp4.bin
+ create mode 100644 crates/inject/tests/player.rs
+ create mode 100644 crates/runtime-desktop/src/elements/under.rs
+ create mode 100644 crates/runtime-desktop/src/video.rs
+ create mode 100644 crates/runtime-desktop/src/video/frame.rs
+ create mode 100644 crates/runtime-desktop/src/video/launch.rs
+ create mode 100644 crates/runtime-desktop/src/video/none.rs
+ create mode 100644 crates/runtime-desktop/src/video/surface.rs
+ create mode 100644 crates/runtime-desktop/src/video/watch.rs
+ delete mode 100644 crates/runtime-desktop/src/video_probe.rs
+
+diff --git a/.gitignore b/.gitignore
+index a14d7d68..2bcdc816 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -40,6 +40,8 @@
+ !crates/plugin-harness/tests/
+ !crates/plugin-harness/tests/plugins/
+ !crates/plugin-harness/tests/plugins/*.rs
++!crates/inject/tests/
++!crates/inject/tests/*.rs
+ !crates/inject/testdata/
+ !crates/inject/testdata/*.bin
+ !crates/runtime/phoenix.d.ts
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index f5251eb2..cb2738f6 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -34,15 +34,20 @@
+ #[cfg(windows)] mod signal;
+ #[cfg(all(windows, test))] mod stand_in;
+ #[cfg(windows)] mod start;
++#[cfg(windows)] mod player;
+ #[cfg(windows)] mod still;
+ #[cfg(windows)] mod update;
+ 
+ #[cfg(windows)]
+ fn main() {
+    let mut args = std::env::args_os().skip(1);
+-   if args.next().is_some_and(|arg| arg == plumecord_themes::video::STILL_ARG) {
++   let asked = args.next();
++   if asked.as_deref().is_some_and(|arg| arg == plumecord_themes::video::STILL_ARG) {
+       std::process::exit(still::run(args.next().as_deref()));
+    }
++   if asked.is_some_and(|arg| arg == plumecord_themes::player::PLAYER_ARG) {
++      std::process::exit(player::run(&args.collect::<Vec<_>>()));
++   }
+    misstep::install_panic_hook();
+    if let Err(err) = windows::run() {
+       windows::alert(&windows::describe(&err));
+diff --git a/crates/inject/src/player.rs b/crates/inject/src/player.rs
+new file mode 100644
+index 00000000..6373f7cd
+--- /dev/null
++++ b/crates/inject/src/player.rs
+@@ -0,0 +1,1137 @@
++use std::{
++   collections::VecDeque,
++   ffi::{
++      OsString,
++      c_void,
++   },
++   fs::File,
++   io::{
++      BufRead as _,
++      Write as _,
++   },
++   mem,
++   os::windows::{
++      fs::FileExt as _,
++      io::FromRawHandle as _,
++   },
++   ptr,
++   sync::{
++      Arc,
++      Condvar,
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicU32,
++         Ordering,
++      },
++   },
++   thread::JoinHandle,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use plumecord_themes::{
++   player::{
++      Command,
++      Report,
++      target,
++   },
++   video::{
++      self,
++      VideoError,
++   },
++};
++
++use crate::{
++   appid::Guid,
++   still::{
++      ALL_STREAMS,
++      AV01,
++      Api,
++      CoInitializeEx,
++      Com,
++      D3D_MANAGER,
++      END_OF_STREAM,
++      H264,
++      HARDWARE_TRANSFORMS,
++      HEVC,
++      Handle,
++      Hr,
++      MF_MT_FRAME_SIZE,
++      MF_MT_MAJOR_TYPE,
++      MF_MT_SUBTYPE,
++      MF_VERSION,
++      MFSTARTUP_LITE,
++      READER_ERROR,
++      Raw,
++      VIDEO_STREAM,
++      VIDEO_TYPE,
++      VP90,
++      confine,
++      crop,
++      export,
++      gpu,
++      module,
++      out_com,
++      seek,
++      split,
++   },
++};
++
++const QUEUE: usize = 3;
++const LATE: Duration = Duration::from_millis(150);
++const BGRA: u32 = 87;
++const RENDER_TARGET_OUTPUT: u32 = 0x20;
++const FLIP_SEQUENTIAL: u32 = 3;
++const IGNORE_ALPHA: u32 = 3;
++const HIGH_RESOLUTION: u32 = 2;
++const TIMER_ACCESS: u32 = 0x1F_0003;
++const FOREVER: u32 = 0xFFFF_FFFF;
++const FRAME_TIME: i64 = 333_333;
++const E_NOINTERFACE: Hr = 0x8000_4002_u32.cast_signed();
++const E_NOTIMPL: Hr = 0x8000_4001_u32.cast_signed();
++const E_FAIL: Hr = 0x8000_4005_u32.cast_signed();
++
++const NV12: Guid = Guid::new(0x3231_564E_0000_0010_8000_00AA_0038_9B71);
++const P010: Guid = Guid::new(0x3031_3050_0000_0010_8000_00AA_0038_9B71);
++const LOW_LATENCY: Guid = Guid::new(0x9C27_891A_ED7A_40E1_88E8_B227_27A0_24EE);
++const CONTENT_TYPE: Guid = Guid::new(0xFC35_8289_3CB6_460C_A424_B668_1260_375A);
++const ROTATION: Guid = Guid::new(0xC380_465D_2271_428C_9B83_ECEA_3B4A_85C1);
++const YUV_MATRIX: Guid = Guid::new(0x3E23_D450_2C75_4D25_A00E_B916_70D1_2327);
++const NOMINAL_RANGE: Guid = Guid::new(0xC21B_8EE5_B956_4071_8DAF_325E_DF5C_AB11);
++const IID_UNKNOWN: Guid = Guid::new(0x0000_0000_0000_0000_C000_0000_0000_0046);
++const IID_SEQUENTIAL: Guid = Guid::new(0x0C73_3A30_2A1C_11CE_ADE5_00AA_0044_773D);
++const IID_STREAM: Guid = Guid::new(0x0000_000C_0000_0000_C000_0000_0000_0046);
++const IID_ATTRIBUTES: Guid = Guid::new(0x2CD2_D921_C447_44A7_A13C_4ADA_BFC2_47E3);
++const IID_DXGI_BUFFER: Guid = Guid::new(0xE717_4CFA_1C9E_48B1_8866_6262_26BF_C258);
++const IID_DXGI_DEVICE: Guid = Guid::new(0x6007_896C_3244_4AFD_BF18_A6D3_BEDA_5023);
++const IID_TEXTURE: Guid = Guid::new(0x6F15_AAF2_D208_4E89_9AB4_4895_35D3_4F9C);
++const IID_VIDEO_DEVICE: Guid = Guid::new(0x10EC_4D5B_975A_4689_B9E4_D0AA_C30F_E333);
++const IID_VIDEO_CONTEXT: Guid = Guid::new(0xA7F0_26DA_A5F8_4487_A564_15E3_4357_651E);
++const IID_FACTORY_MEDIA: Guid = Guid::new(0x41E7_D1F2_A591_4F7B_A2E5_FA9C_843E_1C12);
++const IID_CHAIN: Guid = Guid::new(0xA8BE_2AC4_199F_4946_B331_7959_9FB9_8DE7);
++const IID_FACTORY: Guid = Guid::new(0x7B71_66EC_21C7_44AE_B21A_C9AE_321A_E369);
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn CreateEventW(
++      attributes: *const c_void,
++      manual: i32,
++      initial: i32,
++      name: *const u16,
++   ) -> Handle;
++   fn SetEvent(event: Handle) -> i32;
++   fn CreateWaitableTimerExW(
++      attributes: *mut c_void,
++      name: *const u16,
++      flags: u32,
++      access: u32,
++   ) -> Handle;
++   fn SetWaitableTimer(
++      timer: Handle,
++      due: *const i64,
++      period: i32,
++      done: *const c_void,
++      data: *const c_void,
++      resume: i32,
++   ) -> i32;
++   fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, wait: u32) -> u32;
++}
++
++#[repr(C)]
++struct StreamTable {
++   query:   unsafe extern "system" fn(*mut Stream, *const Guid, *mut Raw) -> Hr,
++   add_ref: unsafe extern "system" fn(*mut Stream) -> u32,
++   release: unsafe extern "system" fn(*mut Stream) -> u32,
++   read:    unsafe extern "system" fn(*mut Stream, *mut u8, u32, *mut u32) -> Hr,
++   write:   unsafe extern "system" fn(*mut Stream, *const u8, u32, *mut u32) -> Hr,
++   seek:    unsafe extern "system" fn(*mut Stream, i64, u32, *mut u64) -> Hr,
++   resize:  unsafe extern "system" fn(*mut Stream, u64) -> Hr,
++   copy:    unsafe extern "system" fn(*mut Stream, Raw, u64, *mut u64, *mut u64) -> Hr,
++   commit:  unsafe extern "system" fn(*mut Stream, u32) -> Hr,
++   revert:  unsafe extern "system" fn(*mut Stream) -> Hr,
++   lock:    unsafe extern "system" fn(*mut Stream, u64, u64, u32) -> Hr,
++   unlock:  unsafe extern "system" fn(*mut Stream, u64, u64, u32) -> Hr,
++   stat:    unsafe extern "system" fn(*mut Stream, *mut Stat, u32) -> Hr,
++   clone:   unsafe extern "system" fn(*mut Stream, *mut Raw) -> Hr,
++}
++
++#[repr(C)]
++struct Stream {
++   table: &'static StreamTable,
++   count: AtomicU32,
++   file:  Arc<File>,
++   len:   u64,
++   at:    Mutex<u64>,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Stat {
++   name:     usize,
++   kind:     u32,
++   size:     u64,
++   times:    [u64; 3],
++   mode:     u32,
++   locks:    u32,
++   class:    [u32; 4],
++   state:    u32,
++   reserved: u32,
++}
++
++static STREAM: StreamTable = StreamTable {
++   query:   stream_query,
++   add_ref: stream_add_ref,
++   release: stream_release,
++   read:    stream_read,
++   write:   stream_write,
++   seek:    stream_seek,
++   resize:  stream_resize,
++   copy:    stream_copy,
++   commit:  stream_commit,
++   revert:  stream_revert,
++   lock:    stream_lock,
++   unlock:  stream_lock,
++   stat:    stream_stat,
++   clone:   stream_clone,
++};
++
++unsafe extern "system" fn stream_query(this: *mut Stream, iid: *const Guid, out: *mut Raw) -> Hr {
++   unsafe {
++      if [IID_UNKNOWN, IID_SEQUENTIAL, IID_STREAM].contains(&*iid) {
++         stream_add_ref(this);
++         out.write(this.cast());
++         0
++      } else {
++         out.write(ptr::null_mut());
++         E_NOINTERFACE
++      }
++   }
++}
++
++unsafe extern "system" fn stream_add_ref(this: *mut Stream) -> u32 {
++   unsafe { (*this).count.fetch_add(1, Ordering::Relaxed) + 1 }
++}
++
++unsafe extern "system" fn stream_release(this: *mut Stream) -> u32 {
++   unsafe {
++      let left = (*this).count.fetch_sub(1, Ordering::AcqRel) - 1;
++      if left == 0 {
++         drop(Box::from_raw(this));
++      }
++      left
++   }
++}
++
++unsafe extern "system" fn stream_read(
++   this: *mut Stream,
++   into: *mut u8,
++   len: u32,
++   read: *mut u32,
++) -> Hr {
++   let stream = unsafe { &*this };
++   let mut at = lock(&stream.at);
++   let mut taken = 0;
++   while taken < len as usize {
++      let rest = unsafe { std::slice::from_raw_parts_mut(into.add(taken), len as usize - taken) };
++      match stream.file.seek_read(rest, *at) {
++         Ok(0) => break,
++         Ok(count) => {
++            taken += count;
++            *at += count as u64;
++         },
++         Err(_) => return E_FAIL,
++      }
++   }
++   drop(at);
++   if !read.is_null() {
++      unsafe { read.write(u32::try_from(taken).unwrap_or(0)) };
++   }
++   i32::from(taken < len as usize)
++}
++
++unsafe extern "system" fn stream_seek(this: *mut Stream, by: i64, from: u32, out: *mut u64) -> Hr {
++   let stream = unsafe { &*this };
++   let mut at = lock(&stream.at);
++   let base = match from {
++      0 => 0,
++      1 => *at,
++      2 => stream.len,
++      _ => return E_FAIL,
++   };
++   let Some(next) = base.checked_add_signed(by) else {
++      return E_FAIL;
++   };
++   *at = next;
++   drop(at);
++   if !out.is_null() {
++      unsafe { out.write(next) };
++   }
++   0
++}
++
++unsafe extern "system" fn stream_stat(this: *mut Stream, out: *mut Stat, _: u32) -> Hr {
++   unsafe {
++      out.write(Stat {
++         kind: 2,
++         size: (*this).len,
++         ..Stat::default()
++      });
++   }
++   0
++}
++
++const unsafe extern "system" fn stream_write(
++   _: *mut Stream,
++   _: *const u8,
++   _: u32,
++   _: *mut u32,
++) -> Hr {
++   E_NOTIMPL
++}
++
++const unsafe extern "system" fn stream_resize(_: *mut Stream, _: u64) -> Hr {
++   E_NOTIMPL
++}
++
++const unsafe extern "system" fn stream_copy(
++   _: *mut Stream,
++   _: Raw,
++   _: u64,
++   _: *mut u64,
++   _: *mut u64,
++) -> Hr {
++   E_NOTIMPL
++}
++
++const unsafe extern "system" fn stream_commit(_: *mut Stream, _: u32) -> Hr {
++   0
++}
++
++const unsafe extern "system" fn stream_revert(_: *mut Stream) -> Hr {
++   E_NOTIMPL
++}
++
++const unsafe extern "system" fn stream_lock(_: *mut Stream, _: u64, _: u64, _: u32) -> Hr {
++   E_NOTIMPL
++}
++
++const unsafe extern "system" fn stream_clone(_: *mut Stream, _: *mut Raw) -> Hr {
++   E_NOTIMPL
++}
++
++fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
++   held.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++struct Media {
++   api:    Api,
++   stream: unsafe extern "system" fn(Raw, *mut Raw) -> Hr,
++   file:   Arc<File>,
++   len:    u64,
++   kind:   &'static str,
++}
++
++#[derive(Clone, Copy)]
++struct Shape {
++   coded: (u32, u32),
++   crop:  (u32, u32, u32, u32),
++   turn:  u32,
++   color: u32,
++}
++
++impl Shape {
++   const fn shown(&self) -> (u32, u32) {
++      let (_, _, width, height) = self.crop;
++      if self.turn % 2 == 1 {
++         (height, width)
++      } else {
++         (width, height)
++      }
++   }
++}
++
++struct Frame {
++   sample: Com,
++   shape:  Shape,
++   at:     i64,
++   place:  i64,
++}
++
++#[expect(clippy::non_send_fields_in_send_ty, reason = "a free-threaded sample")]
++unsafe impl Send for Frame {}
++
++struct Reader(Com);
++
++#[expect(clippy::non_send_fields_in_send_ty, reason = "a free-threaded reader")]
++unsafe impl Send for Reader {}
++
++#[derive(Default)]
++struct Shared {
++   frames:   VecDeque<Frame>,
++   commands: VecDeque<Command>,
++   failed:   Option<VideoError>,
++   turn:     u64,
++   gone:     bool,
++}
++
++struct Board {
++   shared: Mutex<Shared>,
++   room:   Condvar,
++   event:  usize,
++}
++
++impl Board {
++   fn tell(&self) {
++      unsafe { SetEvent(ptr::with_exposed_provenance_mut(self.event)) };
++   }
++}
++
++pub fn run(args: &[OsString]) -> i32 {
++   play(args).err().map_or(0, VideoError::code)
++}
++
++fn play(args: &[OsString]) -> Result<(), VideoError> {
++   confine(None).ok_or(VideoError::Failed)?;
++   let number = |at: usize| {
++      args
++         .get(at)
++         .and_then(|arg| arg.to_str()?.parse::<usize>().ok())
++         .filter(|handle| *handle != 0)
++         .ok_or(VideoError::Missing)
++   };
++   let (file, surface) = (number(0)?, number(1)?);
++   let mut file = unsafe { File::from_raw_handle(ptr::with_exposed_provenance_mut(file)) };
++   let len = file.metadata().map_err(|_| VideoError::Missing)?.len();
++   if !video::allowed(video::measure(&mut file, len)?) {
++      return Err(VideoError::TooWide);
++   }
++   let mut magic = [0; 8];
++   file
++      .seek_read(&mut magic, 0)
++      .map_err(|_| VideoError::Missing)?;
++   unsafe { CoInitializeEx(ptr::null_mut(), 0) };
++   let api = Api::load().ok_or(VideoError::Failed)?;
++   if unsafe { (api.startup)(MF_VERSION, MFSTARTUP_LITE) } < 0 {
++      return Err(VideoError::Failed);
++   }
++   let stream = module("mfplat.dll")
++      .and_then(|plat| unsafe { export(plat, b"MFCreateMFByteStreamOnStream\0") })
++      .ok_or(VideoError::Failed)?;
++   let media = Arc::new(Media {
++      api,
++      stream,
++      file: Arc::new(file),
++      len,
++      kind: if &magic[4..] == b"ftyp" {
++         "video/mp4"
++      } else {
++         "video/webm"
++      },
++   });
++   let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
++   let timer = unsafe {
++      CreateWaitableTimerExW(ptr::null_mut(), ptr::null(), HIGH_RESOLUTION, TIMER_ACCESS)
++   };
++   if event.is_null() || timer.is_null() {
++      return Err(VideoError::Failed);
++   }
++   let board = Arc::new(Board {
++      shared: Mutex::default(),
++      room:   Condvar::new(),
++      event:  event.expose_provenance(),
++   });
++   listen(Arc::clone(&board));
++   let (manager, device) = gpu(&media.api).ok_or(VideoError::Codec)?;
++   Show {
++      media,
++      board,
++      manager,
++      out: Out::new(device, surface)?,
++      timer,
++      decoding: None,
++      playing: false,
++      began: None,
++      next: 0,
++      wanted: None,
++      said: false,
++   }
++   .run()
++}
++
++fn listen(board: Arc<Board>) {
++   std::thread::spawn(move || {
++      for line in std::io::stdin().lock().lines().map_while(Result::ok) {
++         if let Some(command) = Command::parse(&line) {
++            lock(&board.shared).commands.push_back(command);
++            board.tell();
++         }
++      }
++      lock(&board.shared).gone = true;
++      board.tell();
++   });
++}
++
++fn say(report: Report) -> Result<(), VideoError> {
++   let mut out = std::io::stdout().lock();
++   writeln!(out, "{report}")
++      .and_then(|()| out.flush())
++      .map_err(|_| VideoError::Failed)
++}
++
++struct Show {
++   media:    Arc<Media>,
++   board:    Arc<Board>,
++   manager:  Com,
++   out:      Out,
++   timer:    Handle,
++   decoding: Option<JoinHandle<()>>,
++   playing:  bool,
++   began:    Option<(Instant, i64)>,
++   next:     i64,
++   wanted:   Option<(u32, u32)>,
++   said:     bool,
++}
++
++impl Show {
++   fn run(mut self) -> Result<(), VideoError> {
++      self.decode()?;
++      loop {
++         let mut shared = lock(&self.board.shared);
++         if shared.gone {
++            return Ok(());
++         }
++         if let Some(error) = shared.failed {
++            return Err(error);
++         }
++         let commands = mem::take(&mut shared.commands);
++         let head = shared.frames.front().map(|frame| frame.at);
++         drop(shared);
++         let told = !commands.is_empty();
++         for command in commands {
++            self.obey(command)?;
++         }
++         if told {
++            continue;
++         }
++         let first = !self.said;
++         let Some(at) = head.filter(|_| self.playing || first) else {
++            self.wait(None);
++            continue;
++         };
++         let now = Instant::now();
++         let due = self
++            .began
++            .map(|(began, from)| began + ticks(at - from))
++            .filter(|due| now < *due + LATE)
++            .unwrap_or_else(|| {
++               self.began = Some((now, at));
++               now
++            });
++         if due > now {
++            self.wait(Some(due - now));
++            continue;
++         }
++         let Some(frame) = lock(&self.board.shared).frames.pop_front() else {
++            continue;
++         };
++         self.board.room.notify_one();
++         self.next = frame.place + 1;
++         let source = frame.shape.shown();
++         self.out.show(&frame, self.wanted.unwrap_or(source))?;
++         if first {
++            self.said = true;
++            say(Report::Ready(source))?;
++         }
++      }
++   }
++
++   fn obey(&mut self, command: Command) -> Result<(), VideoError> {
++      match command {
++         Command::Play => {
++            if self.decoding.is_none() {
++               self.decode()?;
++            }
++            self.playing = true;
++            self.began = None;
++         },
++         Command::Pause => self.playing = false,
++         Command::Release => {
++            self.playing = false;
++            self.release();
++         },
++         Command::Size(size) => self.wanted = Some(size),
++      }
++      Ok(())
++   }
++
++   fn release(&mut self) {
++      let mut shared = lock(&self.board.shared);
++      shared.turn += 1;
++      shared.frames.clear();
++      drop(shared);
++      self.board.room.notify_all();
++      if let Some(decoding) = self.decoding.take() {
++         let _ = decoding.join();
++      }
++      self.out.trim();
++   }
++
++   fn decode(&mut self) -> Result<(), VideoError> {
++      let reader = open(&self.media, &self.manager)?;
++      let turn = lock(&self.board.shared).turn;
++      let board = Arc::clone(&self.board);
++      let from = self.next;
++      self.decoding = Some(std::thread::spawn(move || {
++         let failed = pump(&board, reader, turn, from).err();
++         let mut shared = lock(&board.shared);
++         if shared.turn == turn {
++            shared.failed = failed;
++         }
++         drop(shared);
++         board.tell();
++      }));
++      Ok(())
++   }
++
++   fn wait(&self, time: Option<Duration>) {
++      if let Some(time) = time {
++         let due = -i64::try_from(time.as_nanos() / 100).unwrap_or(FRAME_TIME);
++         unsafe { SetWaitableTimer(self.timer, &raw const due, 0, ptr::null(), ptr::null(), 0) };
++      }
++      let handles = [
++         ptr::with_exposed_provenance_mut(self.board.event),
++         self.timer,
++      ];
++      let count = if time.is_some() { 2 } else { 1 };
++      unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, FOREVER) };
++   }
++}
++
++fn ticks(time: i64) -> Duration {
++   Duration::from_nanos(u64::try_from(time).unwrap_or(0) * 100)
++}
++
++fn open(media: &Media, manager: &Com) -> Result<Reader, VideoError> {
++   let api = &media.api;
++   let stream = Box::into_raw(Box::new(Stream {
++      table: &STREAM,
++      count: AtomicU32::new(1),
++      file:  Arc::clone(&media.file),
++      len:   media.len,
++      at:    Mutex::new(0),
++   }));
++   let stream = Com(stream.cast());
++   let bytes = out_com(|out| unsafe { (media.stream)(stream.0, out) }).ok_or(VideoError::Failed)?;
++   if let Some(about) = bytes.query(&IID_ATTRIBUTES) {
++      let text: Vec<u16> = media.kind.encode_utf16().chain([0]).collect();
++      let set: unsafe extern "system" fn(Raw, *const Guid, *const u16) -> Hr =
++         unsafe { about.slot(25) };
++      unsafe { set(about.0, &CONTENT_TYPE, text.as_ptr()) };
++   }
++   let attributes = out_com(|out| unsafe { (api.attributes)(out, 4) }).ok_or(VideoError::Failed)?;
++   let set = attributes.set_u32(&HARDWARE_TRANSFORMS, 1)
++      && attributes.set_u32(&LOW_LATENCY, 1)
++      && attributes.set_unknown(&D3D_MANAGER, manager);
++   if !set {
++      return Err(VideoError::Failed);
++   }
++   let reader =
++      out_com(|out| unsafe { (api.reader)(bytes.0, attributes.0, out) }).ok_or(VideoError::Type)?;
++   let select: unsafe extern "system" fn(Raw, u32, i32) -> Hr = unsafe { reader.slot(4) };
++   unsafe {
++      select(reader.0, ALL_STREAMS, 0);
++      if select(reader.0, VIDEO_STREAM, 1) < 0 {
++         return Err(VideoError::Codec);
++      }
++   }
++   let native: unsafe extern "system" fn(Raw, u32, u32, *mut Raw) -> Hr = unsafe { reader.slot(5) };
++   let first =
++      out_com(|out| unsafe { native(reader.0, VIDEO_STREAM, 0, out) }).ok_or(VideoError::Codec)?;
++   let codec = first.get_guid(&MF_MT_SUBTYPE).ok_or(VideoError::Codec)?;
++   if ![H264, HEVC, VP90, AV01].contains(&codec) {
++      return Err(VideoError::Codec);
++   }
++   let stored = first.get_u64(&MF_MT_FRAME_SIZE).map(split);
++   if !stored.is_some_and(video::allowed) {
++      return Err(VideoError::TooWide);
++   }
++   let set: unsafe extern "system" fn(Raw, u32, *mut u32, Raw) -> Hr = unsafe { reader.slot(7) };
++   let formats = if [HEVC, AV01].contains(&codec) {
++      [P010, NV12]
++   } else {
++      [NV12, P010]
++   };
++   let taken = formats.iter().any(|format| {
++      out_com(|out| unsafe { (api.media_type)(out) }).is_some_and(|wanted| {
++         wanted.set_guid(&MF_MT_MAJOR_TYPE, &VIDEO_TYPE)
++            && wanted.set_guid(&MF_MT_SUBTYPE, format)
++            && unsafe { set(reader.0, VIDEO_STREAM, ptr::null_mut(), wanted.0) } >= 0
++      })
++   });
++   if taken {
++      Ok(Reader(reader))
++   } else {
++      Err(VideoError::Codec)
++   }
++}
++
++fn get_u32(from: &Com, key: &Guid) -> Option<u32> {
++   let mut out = 0;
++   let get: unsafe extern "system" fn(Raw, *const Guid, *mut u32) -> Hr = unsafe { from.slot(7) };
++   (unsafe { get(from.0, key, &raw mut out) } >= 0).then_some(out)
++}
++
++const fn color(matrix: u32, full: bool, lines: u32) -> u32 {
++   match (matrix, full) {
++      (4 | 5, false) => 10,
++      (4 | 5, true) => 11,
++      (2, false) => 6,
++      (2, true) => 7,
++      (0, false) if lines <= 576 => 6,
++      (0, true) if lines <= 576 => 7,
++      (_, false) => 8,
++      (_, true) => 9,
++   }
++}
++
++fn shape(reader: &Com) -> Result<Shape, VideoError> {
++   let current: unsafe extern "system" fn(Raw, u32, *mut Raw) -> Hr = unsafe { reader.slot(6) };
++   let kind =
++      out_com(|out| unsafe { current(reader.0, VIDEO_STREAM, out) }).ok_or(VideoError::Failed)?;
++   let coded = kind
++      .get_u64(&MF_MT_FRAME_SIZE)
++      .map(split)
++      .ok_or(VideoError::Failed)?;
++   let crop = crop(&kind, coded);
++   if !video::allowed((crop.2, crop.3)) {
++      return Err(VideoError::TooWide);
++   }
++   Ok(Shape {
++      coded,
++      crop,
++      turn: get_u32(&kind, &ROTATION).unwrap_or(0) / 90 % 4,
++      color: color(
++         get_u32(&kind, &YUV_MATRIX).unwrap_or(0),
++         get_u32(&kind, &NOMINAL_RANGE) == Some(1),
++         crop.3,
++      ),
++   })
++}
++
++fn pump(board: &Board, reader: Reader, turn: u64, mut from: i64) -> Result<(), VideoError> {
++   let reader = reader.0;
++   let mut shape = shape(&reader)?;
++   let sample: unsafe extern "system" fn(
++      Raw,
++      u32,
++      u32,
++      *mut u32,
++      *mut u32,
++      *mut i64,
++      *mut Raw,
++   ) -> Hr = unsafe { reader.slot(9) };
++   let (mut base, mut end) = (0, 0);
++   let mut origin = None;
++   if from > 0 {
++      seek(&reader, from.unsigned_abs());
++   }
++   loop {
++      let (mut index, mut flags, mut time) = (0, 0, 0);
++      let mut raw = ptr::null_mut();
++      let result = unsafe {
++         sample(
++            reader.0,
++            VIDEO_STREAM,
++            0,
++            &raw mut index,
++            &raw mut flags,
++            &raw mut time,
++            &raw mut raw,
++         )
++      };
++      let taken = Com::new(raw);
++      if result < 0 || flags & READER_ERROR != 0 {
++         return Err(VideoError::Codec);
++      }
++      if flags & END_OF_STREAM != 0 {
++         if end == base && from == 0 {
++            return Err(VideoError::Codec);
++         }
++         base = end;
++         origin = None;
++         from = 0;
++         seek(&reader, 0);
++         continue;
++      }
++      let Some(taken) = taken else {
++         continue;
++      };
++      if flags & 0x30 != 0 {
++         shape = self::shape(&reader)?;
++      }
++      let mut length = 0;
++      let duration: unsafe extern "system" fn(Raw, *mut i64) -> Hr = unsafe { taken.slot(37) };
++      if unsafe { duration(taken.0, &raw mut length) } < 0 || length <= 0 {
++         length = FRAME_TIME;
++      }
++      if time < from {
++         continue;
++      }
++      let at = base + time - *origin.get_or_insert(time);
++      end = at + length;
++      let mut shared = lock(&board.shared);
++      while shared.frames.len() >= QUEUE && shared.turn == turn {
++         shared = board
++            .room
++            .wait(shared)
++            .unwrap_or_else(PoisonError::into_inner);
++      }
++      if shared.turn != turn {
++         return Ok(());
++      }
++      shared.frames.push_back(Frame {
++         sample: taken,
++         shape,
++         at,
++         place: time,
++      });
++      drop(shared);
++      board.tell();
++   }
++}
++
++#[repr(C)]
++struct ChainDesc {
++   width:   u32,
++   height:  u32,
++   format:  u32,
++   stereo:  i32,
++   sample:  [u32; 2],
++   usage:   u32,
++   buffers: u32,
++   scaling: u32,
++   effect:  u32,
++   alpha:   u32,
++   flags:   u32,
++}
++
++#[repr(C)]
++struct ContentDesc {
++   format:   u32,
++   in_rate:  [u32; 2],
++   in_size:  [u32; 2],
++   out_rate: [u32; 2],
++   out_size: [u32; 2],
++   usage:    u32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct InputView {
++   fourcc:    u32,
++   dimension: u32,
++   mip:       u32,
++   slice:     u32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct OutputView {
++   dimension: u32,
++   mip:       u32,
++   slice:     u32,
++   count:     u32,
++}
++
++#[repr(C)]
++struct Lane {
++   enable:       i32,
++   output:       u32,
++   input:        u32,
++   past:         u32,
++   future:       u32,
++   past_views:   *const Raw,
++   view:         Raw,
++   future_views: *const Raw,
++   past_right:   *const Raw,
++   right:        Raw,
++   future_right: *const Raw,
++}
++
++fn stretch(chain: &Com, size: (u32, u32), shown: (u32, u32)) -> Result<(), VideoError> {
++   let chain = chain.query(&IID_CHAIN).ok_or(VideoError::Failed)?;
++   let set: unsafe extern "system" fn(Raw, *const [f32; 6]) -> Hr = unsafe { chain.slot(34) };
++   #[expect(clippy::cast_precision_loss, reason = "a side of a video")]
++   let ratio = |shown: u32, side: u32| shown as f32 / side as f32;
++   let matrix = [
++      ratio(shown.0, size.0),
++      0.0,
++      0.0,
++      ratio(shown.1, size.1),
++      0.0,
++      0.0,
++   ];
++   if unsafe { set(chain.0, &raw const matrix) } < 0 {
++      return Err(VideoError::Failed);
++   }
++   Ok(())
++}
++
++struct Processor {
++   list:   Com,
++   engine: Com,
++   from:   (u32, u32),
++   size:   (u32, u32),
++}
++
++struct Out {
++   device:    Com,
++   immediate: Com,
++   context:   Com,
++   video:     Com,
++   dxgi:      Com,
++   factory:   Com,
++   surface:   usize,
++   chain:     Option<(Com, (u32, u32))>,
++   engine:    Option<Processor>,
++}
++
++impl Out {
++   fn new(device: Com, surface: usize) -> Result<Self, VideoError> {
++      let immediate: unsafe extern "system" fn(Raw, *mut Raw) = unsafe { device.slot(40) };
++      let immediate = out_com(|out| {
++         unsafe { immediate(device.0, out) };
++         0
++      })
++      .ok_or(VideoError::Failed)?;
++      let context = immediate
++         .query(&IID_VIDEO_CONTEXT)
++         .ok_or(VideoError::Codec)?;
++      let video = device.query(&IID_VIDEO_DEVICE).ok_or(VideoError::Codec)?;
++      let dxgi = device.query(&IID_DXGI_DEVICE).ok_or(VideoError::Failed)?;
++      let adapter: unsafe extern "system" fn(Raw, *mut Raw) -> Hr = unsafe { dxgi.slot(7) };
++      let factory = out_com(|out| unsafe { adapter(dxgi.0, out) })
++         .and_then(|adapter| {
++            let parent: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> Hr =
++               unsafe { adapter.slot(6) };
++            out_com(|out| unsafe { parent(adapter.0, &IID_FACTORY, out) })
++         })
++         .and_then(|factory| factory.query(&IID_FACTORY_MEDIA))
++         .ok_or(VideoError::Failed)?;
++      Ok(Self {
++         device,
++         immediate,
++         context,
++         video,
++         dxgi,
++         factory,
++         surface,
++         chain: None,
++         engine: None,
++      })
++   }
++
++   fn trim(&mut self) {
++      self.engine = None;
++      let flush: unsafe extern "system" fn(Raw) = unsafe { self.immediate.slot(111) };
++      unsafe { flush(self.immediate.0) };
++      let trim: unsafe extern "system" fn(Raw) = unsafe { self.dxgi.slot(17) };
++      unsafe { trim(self.dxgi.0) };
++   }
++
++   fn chain(&mut self, size: (u32, u32), shown: (u32, u32)) -> Result<(), VideoError> {
++      if self.chain.as_ref().is_some_and(|(_, held)| *held == size) {
++         return Ok(());
++      }
++      if let Some((chain, held)) = &mut self.chain {
++         let resize: unsafe extern "system" fn(Raw, u32, u32, u32, u32, u32) -> Hr =
++            unsafe { chain.slot(13) };
++         if unsafe { resize(chain.0, 0, size.0, size.1, 0, 0) } < 0 {
++            return Err(VideoError::Failed);
++         }
++         *held = size;
++         return stretch(chain, size, shown);
++      }
++      let desc = ChainDesc {
++         width:   size.0,
++         height:  size.1,
++         format:  BGRA,
++         stereo:  0,
++         sample:  [1, 0],
++         usage:   RENDER_TARGET_OUTPUT,
++         buffers: 2,
++         scaling: 0,
++         effect:  FLIP_SEQUENTIAL,
++         alpha:   IGNORE_ALPHA,
++         flags:   0,
++      };
++      let create: unsafe extern "system" fn(
++         Raw,
++         Raw,
++         Handle,
++         *const ChainDesc,
++         Raw,
++         *mut Raw,
++      ) -> Hr = unsafe { self.factory.slot(3) };
++      let surface = ptr::with_exposed_provenance_mut(self.surface);
++      let chain = out_com(|out| unsafe {
++         create(
++            self.factory.0,
++            self.device.0,
++            surface,
++            &raw const desc,
++            ptr::null_mut(),
++            out,
++         )
++      })
++      .ok_or(VideoError::Failed)?;
++      stretch(&chain, size, shown)?;
++      self.chain = Some((chain, size));
++      Ok(())
++   }
++
++   fn engine(&mut self, shape: &Shape, size: (u32, u32)) -> Option<&Processor> {
++      if self
++         .engine
++         .as_ref()
++         .is_none_or(|held| held.from != shape.coded || held.size != size)
++      {
++         let desc = ContentDesc {
++            format:   0,
++            in_rate:  [60, 1],
++            in_size:  shape.coded.into(),
++            out_rate: [60, 1],
++            out_size: size.into(),
++            usage:    0,
++         };
++         let list: unsafe extern "system" fn(Raw, *const ContentDesc, *mut Raw) -> Hr =
++            unsafe { self.video.slot(10) };
++         let list = out_com(|out| unsafe { list(self.video.0, &raw const desc, out) })?;
++         let engine: unsafe extern "system" fn(Raw, Raw, u32, *mut Raw) -> Hr =
++            unsafe { self.video.slot(4) };
++         let engine = out_com(|out| unsafe { engine(self.video.0, list.0, 0, out) })?;
++         self.setup(&engine, shape, size);
++         self.engine = Some(Processor {
++            list,
++            engine,
++            from: shape.coded,
++            size,
++         });
++      }
++      self.engine.as_ref()
++   }
++
++   fn setup(&self, engine: &Com, shape: &Shape, size: (u32, u32)) {
++      let context = &self.context;
++      let edge = |side: u32| side.cast_signed();
++      let (x, y, width, height) = shape.crop;
++      let from = [edge(x), edge(y), edge(x + width), edge(y + height)];
++      let into = [0, 0, edge(size.0), edge(size.1)];
++      unsafe {
++         let frame: unsafe extern "system" fn(Raw, Raw, u32, u32) = context.slot(27);
++         frame(context.0, engine.0, 0, 0);
++         let source: unsafe extern "system" fn(Raw, Raw, u32, i32, *const [i32; 4]) =
++            context.slot(30);
++         source(context.0, engine.0, 0, 1, &raw const from);
++         let target: unsafe extern "system" fn(Raw, Raw, u32, i32, *const [i32; 4]) =
++            context.slot(31);
++         target(context.0, engine.0, 0, 1, &raw const into);
++         let auto: unsafe extern "system" fn(Raw, Raw, u32, i32) = context.slot(37);
++         auto(context.0, engine.0, 0, 0);
++         let turn: unsafe extern "system" fn(Raw, Raw, u32, i32, u32) = context.slot(63);
++         turn(
++            context.0,
++            engine.0,
++            0,
++            i32::from(shape.turn != 0),
++            shape.turn,
++         );
++         let shown: unsafe extern "system" fn(Raw, Raw, u32) = context.slot(70);
++         shown(context.0, engine.0, 0);
++         let stored: unsafe extern "system" fn(Raw, Raw, u32, u32) = context.slot(74);
++         stored(context.0, engine.0, 0, shape.color);
++      }
++   }
++
++   fn show(&mut self, frame: &Frame, wanted: (u32, u32)) -> Result<(), VideoError> {
++      let size = target(frame.shape.shown(), wanted);
++      self.chain(size, frame.shape.shown())?;
++      self.engine(&frame.shape, size).ok_or(VideoError::Codec)?;
++      let (Some((chain, _)), Some(engine)) = (&self.chain, &self.engine) else {
++         return Err(VideoError::Failed);
++      };
++      let buffer: unsafe extern "system" fn(Raw, u32, *mut Raw) -> Hr =
++         unsafe { frame.sample.slot(40) };
++      let buffer = out_com(|out| unsafe { buffer(frame.sample.0, 0, out) })
++         .and_then(|buffer| buffer.query(&IID_DXGI_BUFFER))
++         .ok_or(VideoError::Codec)?;
++      let texture: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> Hr =
++         unsafe { buffer.slot(3) };
++      let texture =
++         out_com(|out| unsafe { texture(buffer.0, &IID_TEXTURE, out) }).ok_or(VideoError::Codec)?;
++      let mut slice = 0;
++      let index: unsafe extern "system" fn(Raw, *mut u32) -> Hr = unsafe { buffer.slot(4) };
++      unsafe { index(buffer.0, &raw mut slice) };
++      let back: unsafe extern "system" fn(Raw, u32, *const Guid, *mut Raw) -> Hr =
++         unsafe { chain.slot(9) };
++      let back =
++         out_com(|out| unsafe { back(chain.0, 0, &IID_TEXTURE, out) }).ok_or(VideoError::Failed)?;
++      let from = InputView {
++         dimension: 1,
++         slice,
++         ..InputView::default()
++      };
++      let into = OutputView {
++         dimension: 1,
++         ..OutputView::default()
++      };
++      let input: unsafe extern "system" fn(Raw, Raw, Raw, *const InputView, *mut Raw) -> Hr =
++         unsafe { self.video.slot(8) };
++      let input = out_com(|out| unsafe {
++         input(self.video.0, texture.0, engine.list.0, &raw const from, out)
++      })
++      .ok_or(VideoError::Codec)?;
++      let output: unsafe extern "system" fn(Raw, Raw, Raw, *const OutputView, *mut Raw) -> Hr =
++         unsafe { self.video.slot(9) };
++      let output = out_com(|out| unsafe {
++         output(self.video.0, back.0, engine.list.0, &raw const into, out)
++      })
++      .ok_or(VideoError::Codec)?;
++      let lane = Lane {
++         enable:       1,
++         output:       0,
++         input:        0,
++         past:         0,
++         future:       0,
++         past_views:   ptr::null(),
++         view:         input.0,
++         future_views: ptr::null(),
++         past_right:   ptr::null(),
++         right:        ptr::null_mut(),
++         future_right: ptr::null(),
++      };
++      let blt: unsafe extern "system" fn(Raw, Raw, Raw, u32, u32, *const Lane) -> Hr =
++         unsafe { self.context.slot(53) };
++      let present: unsafe extern "system" fn(Raw, u32, u32) -> Hr = unsafe { chain.slot(8) };
++      let done = unsafe {
++         blt(
++            self.context.0,
++            engine.engine.0,
++            output.0,
++            0,
++            1,
++            &raw const lane,
++         ) >= 0
++            && present(chain.0, 0, 0) >= 0
++      };
++      if done {
++         Ok(())
++      } else {
++         Err(VideoError::Failed)
++      }
++   }
++}
+diff --git a/crates/inject/src/still.rs b/crates/inject/src/still.rs
+index be46def1..c7facab8 100644
+--- a/crates/inject/src/still.rs
++++ b/crates/inject/src/still.rs
+@@ -19,17 +19,17 @@ use plumecord_themes::video::{
+ 
+ use crate::appid::Guid;
+ 
+-type Handle = *mut c_void;
+-type Raw = *mut c_void;
+-type Hr = i32;
++pub type Handle = *mut c_void;
++pub type Raw = *mut c_void;
++pub type Hr = i32;
+ 
+-const VIDEO_STREAM: u32 = 0xFFFF_FFFC;
+-const ALL_STREAMS: u32 = 0xFFFF_FFFE;
++pub const VIDEO_STREAM: u32 = 0xFFFF_FFFC;
++pub const ALL_STREAMS: u32 = 0xFFFF_FFFE;
+ const MEDIA_SOURCE: u32 = 0xFFFF_FFFF;
+-const READER_ERROR: u32 = 0x1;
+-const END_OF_STREAM: u32 = 0x2;
+-const MF_VERSION: u32 = 0x0002_0070;
+-const MFSTARTUP_LITE: u32 = 1;
++pub const READER_ERROR: u32 = 0x1;
++pub const END_OF_STREAM: u32 = 0x2;
++pub const MF_VERSION: u32 = 0x0002_0070;
++pub const MFSTARTUP_LITE: u32 = 1;
+ const VT_I8: u16 = 20;
+ const VT_UI8: u16 = 21;
+ const MAX_READS: usize = 64;
+@@ -44,7 +44,7 @@ const LIMIT_PROCESS_MEMORY: u32 = 0x100;
+ const LIMIT_DIE_ON_EXCEPTION: u32 = 0x400;
+ const LIMIT_KILL_ON_CLOSE: u32 = 0x2000;
+ const UI_ALL: u32 = 0xFF;
+-const PROCESS_TIME: i64 = 30 * 10_000_000;
++const PROCESS_SECONDS: i64 = 30;
+ const PROCESS_MEMORY: usize = 1 << 30;
+ const TOKEN_QUERY: u32 = 0x8;
+ const TOKEN_ADJUST_DEFAULT: u32 = 0x80;
+@@ -59,18 +59,19 @@ const D3D_SDK: u32 = 7;
+ 
+ const GUID_NULL: Guid = Guid::new(0);
+ const MF_PD_DURATION: Guid = Guid::new(0x6C99_0D33_BB8E_477A_8598_0D5D_96FC_D88A);
+-const MF_MT_MAJOR_TYPE: Guid = Guid::new(0x48EB_A18E_F8C9_4687_BF11_0A74_C9F9_6A8F);
+-const MF_MT_SUBTYPE: Guid = Guid::new(0xF7E3_4C9A_42E8_4714_B74B_CB29_D72C_35E5);
+-const MF_MT_FRAME_SIZE: Guid = Guid::new(0x1652_C33D_D6B2_4012_B834_7203_0849_A37D);
++pub const MF_MT_MAJOR_TYPE: Guid = Guid::new(0x48EB_A18E_F8C9_4687_BF11_0A74_C9F9_6A8F);
++pub const MF_MT_SUBTYPE: Guid = Guid::new(0xF7E3_4C9A_42E8_4714_B74B_CB29_D72C_35E5);
++pub const MF_MT_FRAME_SIZE: Guid = Guid::new(0x1652_C33D_D6B2_4012_B834_7203_0849_A37D);
+ const MF_MT_APERTURE: Guid = Guid::new(0xD738_8766_18FE_48C6_A177_EE89_4867_C8C4);
+ const ADVANCED_PROCESSING: Guid = Guid::new(0x0F81_DA2C_B537_4672_A8B2_A681_B173_07A3);
+-const HARDWARE_TRANSFORMS: Guid = Guid::new(0xA634_A91C_822B_41B9_A494_4DE4_6436_12B0);
+-const D3D_MANAGER: Guid = Guid::new(0xEC82_2DA2_E1E9_4B29_A0D8_563C_719F_5269);
+-const VIDEO_TYPE: Guid = Guid::new(0x7364_6976_0000_0010_8000_00AA_0038_9B71);
++pub const HARDWARE_TRANSFORMS: Guid = Guid::new(0xA634_A91C_822B_41B9_A494_4DE4_6436_12B0);
++pub const D3D_MANAGER: Guid = Guid::new(0xEC82_2DA2_E1E9_4B29_A0D8_563C_719F_5269);
++pub const VIDEO_TYPE: Guid = Guid::new(0x7364_6976_0000_0010_8000_00AA_0038_9B71);
+ const RGB32: Guid = Guid::new(0x0000_0016_0000_0010_8000_00AA_0038_9B71);
+-const H264: Guid = Guid::new(0x3436_3248_0000_0010_8000_00AA_0038_9B71);
+-const HEVC: Guid = Guid::new(0x4356_4548_0000_0010_8000_00AA_0038_9B71);
+-const VP90: Guid = Guid::new(0x3039_5056_0000_0010_8000_00AA_0038_9B71);
++pub const H264: Guid = Guid::new(0x3436_3248_0000_0010_8000_00AA_0038_9B71);
++pub const HEVC: Guid = Guid::new(0x4356_4548_0000_0010_8000_00AA_0038_9B71);
++pub const VP90: Guid = Guid::new(0x3039_5056_0000_0010_8000_00AA_0038_9B71);
++pub const AV01: Guid = Guid::new(0x3130_5641_0000_0010_8000_00AA_0038_9B71);
+ const IID_2D_BUFFER: Guid = Guid::new(0x7DC9_D5F9_9ED9_44EC_9BBF_0600_BB58_9FBB);
+ const IID_MULTITHREAD: Guid = Guid::new(0x9B7E_4E00_342C_4106_A19F_4F27_04F6_89F0);
+ 
+@@ -109,7 +110,7 @@ unsafe extern "system" {
+ 
+ #[link(name = "ole32")]
+ unsafe extern "system" {
+-   fn CoInitializeEx(reserved: *mut c_void, model: u32) -> Hr;
++   pub fn CoInitializeEx(reserved: *mut c_void, model: u32) -> Hr;
+ }
+ 
+ #[repr(C)]
+@@ -163,7 +164,7 @@ pub fn run(path: Option<&OsStr>) -> i32 {
+ }
+ 
+ fn still(path: &Path) -> Result<Vec<u8>, VideoError> {
+-   confine().ok_or(VideoError::Failed)?;
++   confine(Some(PROCESS_SECONDS)).ok_or(VideoError::Failed)?;
+    video::probe(path)?;
+    let api = Api::load().ok_or(VideoError::Failed)?;
+    unsafe { CoInitializeEx(ptr::null_mut(), 0) };
+@@ -178,7 +179,7 @@ fn still(path: &Path) -> Result<Vec<u8>, VideoError> {
+    video::still(&bgra, width, height)
+ }
+ 
+-fn confine() -> Option<()> {
++pub fn confine(seconds: Option<i64>) -> Option<()> {
+    unsafe {
+       let process = GetCurrentProcess();
+       SetPriorityClass(process, LOW_PRIORITY);
+@@ -187,8 +188,8 @@ fn confine() -> Option<()> {
+          return None;
+       }
+       let limits = Limits {
+-         process_time: PROCESS_TIME,
+-         flags: LIMIT_PROCESS_TIME
++         process_time: seconds.unwrap_or(0) * 10_000_000,
++         flags: seconds.map_or(0, |_| LIMIT_PROCESS_TIME)
+             | LIMIT_ACTIVE_PROCESS
+             | LIMIT_PRIORITY_CLASS
+             | LIMIT_PROCESS_MEMORY
+@@ -248,13 +249,13 @@ fn confine() -> Option<()> {
+    }
+ }
+ 
+-struct Api {
+-   startup:    unsafe extern "system" fn(u32, u32) -> Hr,
+-   attributes: unsafe extern "system" fn(*mut Raw, u32) -> Hr,
+-   media_type: unsafe extern "system" fn(*mut Raw) -> Hr,
++pub struct Api {
++   pub startup:    unsafe extern "system" fn(u32, u32) -> Hr,
++   pub attributes: unsafe extern "system" fn(*mut Raw, u32) -> Hr,
++   pub media_type: unsafe extern "system" fn(*mut Raw) -> Hr,
+    file:       unsafe extern "system" fn(u32, u32, u32, *const u16, *mut Raw) -> Hr,
+-   manager:    unsafe extern "system" fn(*mut u32, *mut Raw) -> Hr,
+-   reader:     unsafe extern "system" fn(Raw, Raw, *mut Raw) -> Hr,
++   pub manager:    unsafe extern "system" fn(*mut u32, *mut Raw) -> Hr,
++   pub reader:     unsafe extern "system" fn(Raw, Raw, *mut Raw) -> Hr,
+    d3d11: Option<
+       unsafe extern "system" fn(
+          Raw,
+@@ -271,19 +272,19 @@ struct Api {
+    >,
+ }
+ 
+-fn module(name: &str) -> Option<Handle> {
++pub fn module(name: &str) -> Option<Handle> {
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), SYSTEM32) };
+    (!module.is_null()).then_some(module)
+ }
+ 
+-unsafe fn export<F: Copy>(module: Handle, name: &[u8]) -> Option<F> {
++pub unsafe fn export<F: Copy>(module: Handle, name: &[u8]) -> Option<F> {
+    let found = unsafe { GetProcAddress(module, name.as_ptr()) };
+    (!found.is_null()).then(|| unsafe { mem::transmute_copy::<*mut c_void, F>(&found) })
+ }
+ 
+ impl Api {
+-   fn load() -> Option<Self> {
++   pub fn load() -> Option<Self> {
+       let plat = module("mfplat.dll")?;
+       let readwrite = module("mfreadwrite.dll")?;
+       unsafe {
+@@ -300,21 +301,21 @@ impl Api {
+    }
+ }
+ 
+-struct Com(Raw);
++pub struct Com(pub Raw);
+ 
+ impl Com {
+-   fn new(raw: Raw) -> Option<Self> {
+-      (!raw.is_null()).then_some(Self(raw))
++   pub fn new(raw: Raw) -> Option<Self> {
++      (!raw.is_null()).then(|| Self(raw))
+    }
+ 
+-   unsafe fn slot<F: Copy>(&self, index: usize) -> F {
++   pub unsafe fn slot<F: Copy>(&self, index: usize) -> F {
+       unsafe {
+          let table = *self.0.cast::<*const *mut c_void>();
+          mem::transmute_copy::<*mut c_void, F>(&*table.add(index))
+       }
+    }
+ 
+-   fn query(&self, iid: &Guid) -> Option<Self> {
++   pub fn query(&self, iid: &Guid) -> Option<Self> {
+       let mut out = ptr::null_mut();
+       let query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> Hr =
+          unsafe { self.slot(0) };
+@@ -323,37 +324,37 @@ impl Com {
+          .flatten()
+    }
+ 
+-   fn set_u32(&self, key: &Guid, value: u32) -> bool {
++   pub fn set_u32(&self, key: &Guid, value: u32) -> bool {
+       let set: unsafe extern "system" fn(Raw, *const Guid, u32) -> Hr = unsafe { self.slot(21) };
+       unsafe { set(self.0, key, value) >= 0 }
+    }
+ 
+-   fn set_guid(&self, key: &Guid, value: &Guid) -> bool {
++   pub fn set_guid(&self, key: &Guid, value: &Guid) -> bool {
+       let set: unsafe extern "system" fn(Raw, *const Guid, *const Guid) -> Hr =
+          unsafe { self.slot(24) };
+       unsafe { set(self.0, key, value) >= 0 }
+    }
+ 
+-   fn set_unknown(&self, key: &Guid, value: &Self) -> bool {
++   pub fn set_unknown(&self, key: &Guid, value: &Self) -> bool {
+       let set: unsafe extern "system" fn(Raw, *const Guid, Raw) -> Hr = unsafe { self.slot(27) };
+       unsafe { set(self.0, key, value.0) >= 0 }
+    }
+ 
+-   fn get_u64(&self, key: &Guid) -> Option<u64> {
++   pub fn get_u64(&self, key: &Guid) -> Option<u64> {
+       let mut out = 0;
+       let get: unsafe extern "system" fn(Raw, *const Guid, *mut u64) -> Hr =
+          unsafe { self.slot(8) };
+       (unsafe { get(self.0, key, &raw mut out) } >= 0).then_some(out)
+    }
+ 
+-   fn get_guid(&self, key: &Guid) -> Option<Guid> {
++   pub fn get_guid(&self, key: &Guid) -> Option<Guid> {
+       let mut out = Guid::new(0);
+       let get: unsafe extern "system" fn(Raw, *const Guid, *mut Guid) -> Hr =
+          unsafe { self.slot(10) };
+       (unsafe { get(self.0, key, &raw mut out) } >= 0).then_some(out)
+    }
+ 
+-   fn get_blob(&self, key: &Guid, out: &mut [u8]) -> Option<usize> {
++   pub fn get_blob(&self, key: &Guid, out: &mut [u8]) -> Option<usize> {
+       let mut len = 0;
+       let get: unsafe extern "system" fn(Raw, *const Guid, *mut u8, u32, *mut u32) -> Hr =
+          unsafe { self.slot(15) };
+@@ -377,7 +378,7 @@ struct Session {
+    _device:  Option<Com>,
+ }
+ 
+-fn out_com(call: impl FnOnce(*mut Raw) -> Hr) -> Option<Com> {
++pub fn out_com(call: impl FnOnce(*mut Raw) -> Hr) -> Option<Com> {
+    let mut raw = ptr::null_mut();
+    if call(&raw mut raw) < 0 {
+       return None;
+@@ -385,7 +386,7 @@ fn out_com(call: impl FnOnce(*mut Raw) -> Hr) -> Option<Com> {
+    Com::new(raw)
+ }
+ 
+-fn gpu(api: &Api) -> Option<(Com, Com)> {
++pub fn gpu(api: &Api) -> Option<(Com, Com)> {
+    let create = api.d3d11?;
+    let mut level = 0;
+    let device = out_com(|out| unsafe {
+@@ -436,7 +437,7 @@ fn open(api: &Api, path: &[u16], hardware: bool) -> Option<Session> {
+    })
+ }
+ 
+-const fn split(packed: u64) -> (u32, u32) {
++pub const fn split(packed: u64) -> (u32, u32) {
+    let [w0, w1, w2, w3, h0, h1, h2, h3] = packed.to_be_bytes();
+    (
+       u32::from_be_bytes([w0, w1, w2, w3]),
+@@ -444,7 +445,7 @@ const fn split(packed: u64) -> (u32, u32) {
+    )
+ }
+ 
+-fn crop(kind: &Com, frame: (u32, u32)) -> (u32, u32, u32, u32) {
++pub fn crop(kind: &Com, frame: (u32, u32)) -> (u32, u32, u32, u32) {
+    let mut area = [0; 16];
+    let full = (0, 0, frame.0, frame.1);
+    if kind.get_blob(&MF_MT_APERTURE, &mut area) != Some(16) {
+@@ -484,7 +485,7 @@ fn configure(api: &Api, reader: &Com) -> Result<Shape, VideoError> {
+    let first =
+       out_com(|out| unsafe { native(reader.0, VIDEO_STREAM, 0, out) }).ok_or(VideoError::Codec)?;
+    let codec = first.get_guid(&MF_MT_SUBTYPE).ok_or(VideoError::Codec)?;
+-   if ![H264, HEVC, VP90].contains(&codec) {
++   if ![H264, HEVC, VP90, AV01].contains(&codec) {
+       return Err(VideoError::Codec);
+    }
+    let stored = first
+@@ -536,7 +537,7 @@ fn duration(reader: &Com) -> Option<u64> {
+       .then_some(value.value)
+ }
+ 
+-fn seek(reader: &Com, at: u64) -> bool {
++pub fn seek(reader: &Com, at: u64) -> bool {
+    let Ok(at) = i64::try_from(at) else {
+       return false;
+    };
+diff --git a/crates/inject/testdata/short-mp4.bin b/crates/inject/testdata/short-mp4.bin
+new file mode 100644
+index 0000000000000000000000000000000000000000..6459c29d4617180cbd0f33b3dd8551389d3d6b04
+GIT binary patch
+literal 6549
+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
+Y*WTZ^TO3n8qD4qovM$L(o2!}s53(5aKL7v#
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/inject/tests/player.rs b/crates/inject/tests/player.rs
+new file mode 100644
+index 00000000..eff1592b
+--- /dev/null
++++ b/crates/inject/tests/player.rs
+@@ -0,0 +1,162 @@
++#![cfg(windows)]
++
++use std::{
++   ffi::c_void,
++   fs::File,
++   io::{
++      BufRead as _,
++      BufReader,
++      Write as _,
++   },
++   path::Path,
++   ptr,
++   thread::sleep,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use plumecord_themes::{
++   player::{
++      Command,
++      Report,
++   },
++   video::VideoError,
++};
++
++#[path = "../../runtime-desktop/src/video/launch.rs"]
++mod launch;
++
++use launch::{
++   Child,
++   Owned,
++};
++
++const LOW: u32 = 0x1000;
++const INTEGRITY: i32 = 25;
++const CHILD_POLICY: i32 = 13;
++const QUERY: u32 = 0x0400;
++const TOKEN_QUERY: u32 = 8;
++
++#[link(name = "dcomp", kind = "raw-dylib")]
++unsafe extern "system" {
++   fn DCompositionCreateSurfaceHandle(
++      access: u32,
++      security: *const c_void,
++      out: *mut *mut c_void,
++   ) -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut c_void;
++   fn IsProcessInJob(process: *mut c_void, job: *mut c_void, out: *mut i32) -> i32;
++   fn GetProcessMitigationPolicy(
++      process: *mut c_void,
++      policy: i32,
++      out: *mut u32,
++      size: usize,
++   ) -> i32;
++}
++
++#[link(name = "advapi32")]
++unsafe extern "system" {
++   fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
++   fn GetTokenInformation(
++      token: *mut c_void,
++      kind: i32,
++      out: *mut c_void,
++      size: u32,
++      used: *mut u32,
++   ) -> i32;
++   fn GetSidSubAuthority(sid: *mut c_void, at: u32) -> *mut u32;
++}
++
++fn start(video: &str) -> Child {
++   let mut raw = ptr::null_mut();
++   assert!(unsafe { DCompositionCreateSurfaceHandle(3, ptr::null(), &raw mut raw) } >= 0);
++   let surface = Owned::new(raw).expect("a surface");
++   let file = File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join(video)).expect("a file");
++   let helper = Path::new(env!("CARGO_BIN_EXE_phoenix-inject"));
++   launch::start(helper, &file, &surface).expect("a player")
++}
++
++fn ended(child: &Child) -> i32 {
++   let since = Instant::now();
++   loop {
++      if let Some(code) = child.ended() {
++         return code;
++      }
++      assert!(since.elapsed() < Duration::from_secs(10), "still running");
++      sleep(Duration::from_millis(10));
++   }
++}
++
++fn integrity(process: *mut c_void) -> u32 {
++   let mut token = ptr::null_mut();
++   let mut label = [0_usize; 16];
++   let mut used = 0;
++   unsafe {
++      assert_ne!(OpenProcessToken(process, TOKEN_QUERY, &raw mut token), 0);
++      assert_ne!(
++         GetTokenInformation(
++            token,
++            INTEGRITY,
++            label.as_mut_ptr().cast(),
++            128,
++            &raw mut used
++         ),
++         0
++      );
++      *GetSidSubAuthority(ptr::with_exposed_provenance_mut(label[0]), 0)
++   }
++}
++
++#[test]
++fn a_file_that_is_no_video_is_refused() {
++   assert_eq!(ended(&start("Cargo.toml")), VideoError::Type.code());
++}
++
++#[test]
++fn the_player_is_confined_plays_and_leaves_with_its_pipe() {
++   let mut child = start("testdata/short-mp4.bin");
++   let mut line = String::new();
++   let mut reports = BufReader::new(child.reports.take().expect("reports"));
++   reports.read_line(&mut line).expect("a line");
++   if line.is_empty() {
++      assert_eq!(
++         ended(&child),
++         VideoError::Codec.code(),
++         "no GPU to decode on"
++      );
++      return;
++   }
++   assert_eq!(Report::parse(&line), Some(Report::Ready((320, 180))));
++   let process = unsafe { OpenProcess(QUERY, 0, child.id) };
++   assert!(!process.is_null());
++   assert_eq!(integrity(process), LOW);
++   let (mut in_job, mut children) = (0, 0);
++   unsafe {
++      IsProcessInJob(process, ptr::null_mut(), &raw mut in_job);
++      GetProcessMitigationPolicy(process, CHILD_POLICY, &raw mut children, 4);
++   }
++   assert_eq!((in_job, children & 1), (1, 1));
++   for command in [
++      Command::Size((160, 90)),
++      Command::Play,
++      Command::Pause,
++      Command::Release,
++      Command::Play,
++   ] {
++      writeln!(child.input.as_ref().expect("an input"), "{command}").expect("a pipe");
++      sleep(Duration::from_millis(300));
++      assert_eq!(child.ended(), None, "{command}");
++   }
++   let used = child.busy().expect("the time used");
++   assert!(used > Duration::ZERO && used < Duration::from_secs(5));
++   child.input = None;
++   line.clear();
++   assert_eq!(reports.read_line(&mut line).expect("the end"), 0);
++   assert_eq!(ended(&child), 0);
++}
+diff --git a/crates/runtime-desktop/src/elements/cover.rs b/crates/runtime-desktop/src/elements/cover.rs
+index e9dd2ddb..3c73bbd2 100644
+--- a/crates/runtime-desktop/src/elements/cover.rs
++++ b/crates/runtime-desktop/src/elements/cover.rs
+@@ -102,6 +102,10 @@ fn alike(a: [f32; 3], b: [f32; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= SAME)
+ }
+ 
++pub fn marked(fill: &Fill) -> bool {
++   fill.radii.iter().all(|radius| MARKED.contains(radius))
++}
++
+ pub fn small(bounds: Floats) -> bool {
+    bounds[2] < LEAST.0 || bounds[3] < LEAST.1
+ }
+@@ -228,7 +232,7 @@ impl Cover {
+       stack: &dyn Fn() -> Option<Stack<'static>>,
+    ) -> Option<Shade> {
+       let plan = self.plan.as_ref().filter(|plan| plan.epoch == epoch)?;
+-      if fill.radii.iter().all(|radius| MARKED.contains(radius)) {
++      if marked(fill) {
+          crate::wallpaper::hosted(window, fill.bounds);
+          if self.pictures >= plan.layers {
+             crate::wallpaper::visible(&plan.picture);
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index 236eb46f..aa83e0c5 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -346,7 +346,7 @@ unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
+    if depth == 0 {
+       let _ = WINDOW.try_with(|cell| cell.set(window));
+       #[cfg(windows)]
+-      crate::video_probe::follow();
++      crate::video::sync();
+       #[cfg(windows)]
+       crate::glass::follow();
+    }
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index f7b4a04c..10f76f97 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -87,6 +87,7 @@ mod layout;
+ mod paint;
+ pub mod panes;
+ mod path;
++pub mod under;
+ #[cfg(all(windows, target_arch = "x86_64"))]
+ mod win64;
+ 
+diff --git a/crates/runtime-desktop/src/elements/paint.rs b/crates/runtime-desktop/src/elements/paint.rs
+index 71ac97e3..60cda562 100644
+--- a/crates/runtime-desktop/src/elements/paint.rs
++++ b/crates/runtime-desktop/src/elements/paint.rs
+@@ -49,6 +49,7 @@ use crate::{
+       },
+       sheet,
+       tint,
++      under,
+    },
+    mana_theme::color_to_hsla,
+ };
+@@ -189,21 +190,17 @@ unsafe fn uncover(x: &mut [usize]) {
+    };
+    // SAFETY: the window being painted.
+    let stack = || unsafe { found.stack(window) };
+-   if let Some(shade) = cover::painted(window, &fill, crate::wallpaper::epoch(), stack) {
+-      // SAFETY: the quad read above.
+-      let mut copy = unsafe { Quad::read(quad, shape) };
+-      match shade {
+-         Shade::Clear => copy.set(shape.solid(), [0.0; 4]),
+-         Shade::Pane(tint) => {
+-            copy.set(shape.solid(), tint);
+-            copy.set(shape.background + panes::TAG_IN_BACKGROUND, panes::TAG);
+-         },
+-      }
+-      *subject = QUAD_COPY.with(|cell| {
+-         cell.set(copy.bytes);
+-         cell.as_ptr() as usize
+-      });
++   let recolor = cover::painted(window, &fill, crate::wallpaper::epoch(), stack);
++   if recolor.is_none() && !cover::marked(&fill) {
++      return;
+    }
++   // SAFETY: the quad read above.
++   let mut copy = unsafe { Quad::read(quad, shape) };
++   copy.shade(recolor, window);
++   *subject = QUAD_COPY.with(|cell| {
++      cell.set(copy.bytes);
++      cell.as_ptr() as usize
++   });
+ }
+ 
+ /// Brings `memo` up to date with the rules of `sheet`, of `generation`,
+@@ -294,6 +291,21 @@ impl Quad {
+       }
+    }
+ 
++   fn shade(&mut self, shade: Option<Shade>, window: usize) {
++      let (solid, tag) = (
++         self.shape.solid(),
++         self.shape.background + panes::TAG_IN_BACKGROUND,
++      );
++      match shade {
++         Some(Shade::Clear) => self.set(solid, [0.0; 4]),
++         Some(Shade::Pane(tint)) => {
++            self.set(solid, tint);
++            self.set(tag, panes::TAG);
++         },
++         None => self.set(tag, under::tag(window)),
++      }
++   }
++
+    fn filled(&self) -> bool {
+       let background = self.shape.background;
+       self.bytes[background..background + 4] != [0; 4] || self.get(self.shape.solid())[3] > 0.0
+@@ -389,6 +401,18 @@ mod tests {
+       quad
+    }
+ 
++   #[test]
++   fn the_wallpaper_layer_is_tagged_and_keeps_its_tint() {
++      let tint = [0.0, 0.0, 0.0, 0.6];
++      let mut layer = quad(tint, [0.0; 4]);
++      layer.shade(None, 0x70);
++      assert_eq!(layer.get(layer.shape.solid()), tint);
++      let tag = layer.shape.background + panes::TAG_IN_BACKGROUND;
++      assert_eq!(layer.get(tag), under::tag(0x70));
++      layer.shade(Some(Shade::Clear), 0x70);
++      assert_eq!(layer.get(layer.shape.solid()), [0.0; 4]);
++   }
++
+    #[test]
+    fn a_box_changes_only_the_part_it_has() {
+       let white = Prop::Background(Color::rgb(255, 255, 255));
+diff --git a/crates/runtime-desktop/src/elements/under.rs b/crates/runtime-desktop/src/elements/under.rs
+new file mode 100644
+index 00000000..4ec462d0
+--- /dev/null
++++ b/crates/runtime-desktop/src/elements/under.rs
+@@ -0,0 +1,340 @@
++use super::cover::{
++   Floats,
++   rgb,
++};
++use crate::gpui_theme::geometry::{
++   QUAD_SIZE,
++   read4,
++   write4,
++};
++
++const TAG: [f32; 3] = [1_143.25, 1_143.5, 1_143.75];
++const BOUNDS: usize = 8;
++const MASK: usize = 24;
++const BACKGROUND: usize = 40;
++const SOLID: usize = BACKGROUND + 8;
++const TAGGED: usize = BACKGROUND + super::panes::TAG_IN_BACKGROUND;
++const OPAQUE: f32 = 0.995;
++const CLEAR: f32 = 0.005;
++const MOST: usize = 64;
++const IDS: usize = 0x000F_FFFF;
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Layer {
++   pub id:     f32,
++   pub bounds: Floats,
++   order:      (u32, usize),
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Below {
++   pub bounds: Floats,
++   pub color:  [f32; 3],
++   at:         usize,
++}
++
++#[expect(clippy::cast_precision_loss, reason = "20 bits fit")]
++pub const fn id(window: usize) -> f32 {
++   ((window >> 4) & IDS) as f32
++}
++
++pub const fn tag(window: usize) -> Floats {
++   [TAG[0], TAG[1], TAG[2], id(window)]
++}
++
++fn order(quad: &[u8]) -> u32 {
++   quad
++      .first_chunk::<4>()
++      .map_or(0, |bytes| u32::from_le_bytes(*bytes))
++}
++
++fn shared(a: Floats, b: Floats) -> Option<Floats> {
++   let from = [a[0].max(b[0]), a[1].max(b[1])];
++   let to = [
++      (a[0] + a[2]).min(b[0] + b[2]),
++      (a[1] + a[3]).min(b[1] + b[3]),
++   ];
++   (to[0] > from[0] && to[1] > from[1])
++      .then(|| [from[0], from[1], to[0] - from[0], to[1] - from[1]])
++}
++
++pub fn find(quads: &[u8]) -> Option<Layer> {
++   let tag = TAG.map(f32::to_le_bytes);
++   let tag = tag.as_flattened();
++   quads
++      .as_chunks::<QUAD_SIZE>()
++      .0
++      .iter()
++      .enumerate()
++      .filter(|(_, quad)| quad[TAGGED..TAGGED + tag.len()] == *tag)
++      .map(|(index, quad)| {
++         Layer {
++            id:     read4(quad, TAGGED)[3],
++            bounds: read4(quad, BOUNDS),
++            order:  (order(quad), index),
++         }
++      })
++      .min_by_key(|layer| layer.order)
++}
++
++pub fn below(quads: &[u8], layer: &Layer) -> Option<Vec<Below>> {
++   let mut found: Vec<Below> = Vec::new();
++   for (index, quad) in quads.as_chunks::<QUAD_SIZE>().0.iter().enumerate() {
++      if (order(quad), index) >= layer.order || quad[BACKGROUND..BACKGROUND + 4] != [0; 4] {
++         continue;
++      }
++      let solid = read4(quad, SOLID);
++      let Some(bounds) = shared(read4(quad, BOUNDS), read4(quad, MASK))
++         .filter(|bounds| solid[3] > CLEAR && shared(*bounds, layer.bounds).is_some())
++      else {
++         continue;
++      };
++      if found.len() == MOST {
++         return None;
++      }
++      let color = rgb(solid);
++      let under = found
++         .last()
++         .map(|below| below.color)
++         .filter(|_| solid[3] < OPAQUE);
++      found.push(Below {
++         bounds,
++         color: under.map_or(color, |under| {
++            std::array::from_fn(|part| (color[part] - under[part]).mul_add(solid[3], under[part]))
++         }),
++         at: index * QUAD_SIZE + SOLID,
++      });
++   }
++   Some(found)
++}
++
++pub fn clear(quads: &mut [u8], below: &[Below], mut save: impl FnMut(usize, Floats)) {
++   for fill in below {
++      let solid = read4(quads, fill.at);
++      save(fill.at, solid);
++      write4(quads, fill.at, [solid[0], solid[1], solid[2], 0.0]);
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use phoenix_themes::Color;
++
++   use super::*;
++   use crate::elements::{
++      cover::{
++         self,
++         tests::{
++            BLACK,
++            HOST,
++            LIST,
++            PAGE,
++            Scene,
++            WINDOW,
++            fill,
++            plan,
++         },
++      },
++      panes,
++   };
++
++   const FULL: Floats = [0.0, 0.0, 1280.0, 720.0];
++   const TITLE: Floats = [0.0, 0.0, 1280.0, 32.0];
++   const BUTTON: Floats = [600.0, 200.0, 90.0, 32.0];
++   const DIALOG: Floats = [200.0, 80.0, 800.0, 560.0];
++   const TEAL: Color = Color::rgb(0x10, 0xC0, 0xB0);
++
++   type Quad = [u8; QUAD_SIZE];
++
++   #[derive(Clone, Copy)]
++   enum View {
++      Fill(&'static [&'static str], Floats, Color),
++      Layer,
++   }
++
++   const VIEWS: [View; 8] = [
++      View::Fill(&["root"], FULL, BLACK),
++      View::Fill(&["root", "workspace"], FULL, BLACK),
++      View::Layer,
++      View::Fill(&["app-body", "sidebar-nav"], LIST, BLACK),
++      View::Fill(&["app-body"], PAGE, BLACK),
++      View::Fill(&["app-body", "button"], BUTTON, TEAL),
++      View::Fill(&["root", "title"], TITLE, BLACK),
++      View::Fill(&["workspace", "layer", "settings"], DIALOG, BLACK),
++   ];
++
++   struct Screen {
++      cover: Scene,
++      now:   Vec<(usize, Quad)>,
++      last:  Vec<(usize, Quad)>,
++   }
++
++   impl Screen {
++      fn new() -> Self {
++         let mut cover = Scene::new(plan(false), HOST);
++         cover.0.lay(Some(plan(false)));
++         Self {
++            cover,
++            now: Vec::new(),
++            last: Vec::new(),
++         }
++      }
++
++      fn add(&mut self, view: usize, mut quad: Quad) {
++         let bounds = read4(&quad[..], BOUNDS);
++         let next = self
++            .now
++            .iter()
++            .filter(|(_, known)| shared(read4(&known[..], BOUNDS), bounds).is_some())
++            .map(|(_, known)| order(known) + 1)
++            .max()
++            .unwrap_or(1);
++         quad[..4].copy_from_slice(&next.to_le_bytes());
++         self.now.push((view, quad));
++      }
++
++      fn paint(&mut self, view: usize, window: usize) {
++         let (path, fill) = match VIEWS[view] {
++            View::Fill(path, bounds, color) => (path, fill(bounds, color, 0.0)),
++            View::Layer => {
++               let fill = cover::Fill {
++                  radii: [cover::MARK; 4],
++                  ..fill(HOST, BLACK.with_alpha(153), 0.0)
++               };
++               (&["app-body"][..], fill)
++            },
++         };
++         let (solid, pane) = self.cover.shade(path, &fill);
++         let mut quad = [0; QUAD_SIZE];
++         write4(&mut quad, BOUNDS, fill.bounds);
++         write4(&mut quad, MASK, FULL);
++         write4(&mut quad, SOLID, solid);
++         let tagged = if cover::marked(&fill) {
++            tag(window)
++         } else {
++            pane
++         };
++         write4(&mut quad, TAGGED, tagged);
++         self.add(view, quad);
++      }
++
++      fn replay(&mut self, view: usize) {
++         let old = self
++            .last
++            .iter()
++            .filter(|(known, _)| *known == view)
++            .copied()
++            .collect::<Vec<_>>();
++         for (_, quad) in old {
++            self.add(view, quad);
++         }
++      }
++
++      fn next(&mut self) {
++         self.last = std::mem::take(&mut self.now);
++      }
++
++      fn scene(&self) -> (Vec<usize>, Vec<u8>) {
++         let mut sorted = self.now.clone();
++         sorted.sort_by_key(|(_, quad)| order(quad));
++         (
++            sorted.iter().map(|(view, _)| *view).collect(),
++            sorted.iter().flat_map(|(_, quad)| *quad).collect(),
++         )
++      }
++
++      fn check(&self, when: &str) {
++         let (views, mut quads) = self.scene();
++         let before = quads.clone();
++         panes::settle(&mut quads, |_, _| {});
++         let layer = find(&quads).expect("the layer");
++         assert_eq!((layer.id, layer.bounds), (id(WINDOW), HOST), "{when}");
++         let fills = below(&quads, &layer).expect("a few fills");
++         let mut saved = Vec::new();
++         clear(&mut quads, &fills, |at, old| saved.push((at, old)));
++         for (at, view) in views.iter().enumerate() {
++            let alpha = |quads: &[u8]| read4(quads, at * QUAD_SIZE + SOLID)[3];
++            let want = if *view < 2 { 0.0 } else { alpha(&before) };
++            assert!((alpha(&quads) - want).abs() < 0.001, "{when}: view {view}");
++         }
++         for (at, old) in saved.into_iter().rev() {
++            write4(&mut quads, at, old);
++         }
++         assert!(quads == before, "{when}: the scene is put back");
++      }
++   }
++
++   #[test]
++   fn only_fills_below_the_layer_go_however_the_frame_was_put_together() {
++      let mut screen = Screen::new();
++      for view in 0..VIEWS.len() {
++         screen.paint(view, WINDOW);
++      }
++      screen.check("the first frame");
++      for painted in (0..256_u32).chain((0..256).rev()) {
++         screen.next();
++         if painted & 4 != 0 {
++            screen.cover.0.lay(Some(plan(false)));
++         }
++         for view in 0..VIEWS.len() {
++            if painted & (1 << view) == 0 {
++               screen.replay(view);
++            } else {
++               screen.paint(view, WINDOW);
++            }
++         }
++         screen.check(&format!("views {painted:08b} painted"));
++      }
++   }
++
++   #[test]
++   fn without_the_layer_nothing_is_found() {
++      let mut screen = Screen::new();
++      for view in [0, 1, 3, 4, 5, 6, 7] {
++         screen.paint(view, WINDOW);
++      }
++      assert_eq!(find(&screen.scene().1), None);
++   }
++
++   #[test]
++   fn the_layer_names_its_window() {
++      let mut screen = Screen::new();
++      let other = 0x0001_2345_6780;
++      screen.paint(0, other);
++      screen.paint(2, other);
++      let layer = find(&screen.scene().1).expect("the layer");
++      assert!(
++         layer.id.to_bits() == id(other).to_bits()
++            && layer.id.to_bits() != id(WINDOW << 4).to_bits()
++      );
++   }
++
++   #[test]
++   fn a_scene_with_too_much_below_the_layer_is_left_alone() {
++      let mut screen = Screen::new();
++      for _ in 0..=MOST {
++         screen.paint(0, WINDOW);
++      }
++      screen.paint(2, WINDOW);
++      let (_, quads) = screen.scene();
++      let layer = find(&quads).expect("the layer");
++      assert_eq!(below(&quads, &layer), None);
++   }
++
++   #[test]
++   fn a_see_through_fill_is_mixed_with_the_one_under_it() {
++      let mut quads = [[0; QUAD_SIZE]; 3];
++      for (at, (light, alpha)) in [(0.1, 1.0), (0.3, 0.5), (0.0, 0.6)].into_iter().enumerate() {
++         quads[at][0] = 1;
++         write4(&mut quads[at], BOUNDS, FULL);
++         write4(&mut quads[at], MASK, if at == 0 { FULL } else { HOST });
++         write4(&mut quads[at], SOLID, [0.0, 0.0, light, alpha]);
++      }
++      write4(&mut quads[2], TAGGED, tag(WINDOW));
++      let quads = quads.concat();
++      let below = below(&quads, &find(&quads).expect("the layer")).expect("two fills");
++      assert_eq!(below.len(), 2);
++      assert_eq!((below[0].bounds, below[1].bounds), (FULL, HOST));
++      assert!((below[1].color[0] - 0.2).abs() < 0.001);
++   }
++}
+diff --git a/crates/runtime-desktop/src/glass.rs b/crates/runtime-desktop/src/glass.rs
+index 183510ae..74b398d8 100644
+--- a/crates/runtime-desktop/src/glass.rs
++++ b/crates/runtime-desktop/src/glass.rs
+@@ -86,11 +86,11 @@ pub const fn appearance(chosen: Plan) -> u8 {
+    }
+ }
+ 
+-pub const fn wanted(glass: Option<(Mode, Plan)>, probe: bool) -> Option<(u8, Option<(Mode, Plan)>)> {
+-   match (glass, probe) {
+-      (Some((mode, chosen)), _) => Some((appearance(chosen), Some((mode, chosen)))),
+-      (None, true) => Some((TRANSPARENT, None)),
+-      (None, false) => None,
++pub const fn cleared(now: u8, on: bool, glass: bool) -> Option<u8> {
++   match (now, on) {
++      (OPAQUE, true) => Some(TRANSPARENT),
++      (TRANSPARENT, false) if !glass => Some(OPAQUE),
++      _ => None,
+    }
+ }
+ 
+@@ -106,6 +106,8 @@ pub const fn appearance_name(value: u8) -> &'static str {
+ }
+ 
+ #[cfg(windows)] pub use os::{
++   clear,
++   clearable,
+    follow,
+    install,
+ };
+@@ -291,14 +293,7 @@ mod os {
+       })
+    }
+ 
+-   fn wanted() -> Option<(u8, Option<(Mode, Plan)>)> {
+-      super::wanted(setting(), crate::video_probe::on())
+-   }
+-
+    pub fn install(ix: &crate::located::LazyIndex<'_>) {
+-      if wanted().is_none() {
+-         return;
+-      }
+       match crate::located::WINDOW_APPEARANCE
+          .get(ix)
+          .and_then(|found| ix.calls::<SetFn>(found.set).map(|()| found))
+@@ -307,7 +302,7 @@ mod os {
+             let _ = SETTER.set(found);
+          },
+          Err(error) => {
+-            log::warn!(
++            log::info!(
+                "glass: GPUI's window appearance setter wasn't found ({error}), Discord's frame \
+                 stays opaque"
+             );
+@@ -431,8 +426,31 @@ mod os {
+       write_u32(window, DWMWA_SYSTEMBACKDROP_TYPE, kind)
+    }
+ 
++   fn set(window: isize, want: impl FnOnce(u8) -> Option<u8>) -> Result<u8, String> {
++      let found = SETTER
++         .get()
++         .ok_or("GPUI's window appearance setter isn't located")?;
++      let rc = state(window, found).ok_or("the window's GPUI state doesn't hold its handle")?;
++      let was = current(rc, found).ok_or("GPUI's appearance byte isn't readable")?;
++      if let Some(want) = want(was) {
++         let set = unsafe { std::mem::transmute::<usize, SetFn>(found.set) };
++         let holder = rc;
++         unsafe { set(&raw const holder, want) };
++         crate::mana_theme::repaint_soon();
++      }
++      Ok(was)
++   }
++
++   pub fn clearable() -> bool {
++      SETTER.get().is_some()
++   }
++
++   pub fn clear(window: isize, on: bool) -> Result<(), String> {
++      set(window, |was| super::cleared(was, on, setting().is_some())).map(|_| ())
++   }
++
+    impl Glass {
+-      fn follow(&mut self, want: u8, glass: Option<(Mode, Plan)>) {
++      fn follow(&mut self, want: u8, (mode, chosen): (Mode, Plan)) {
+          if self.failed {
+             return;
+          }
+@@ -446,18 +464,14 @@ mod os {
+                ..Self::default()
+             };
+          }
+-         if let Some((mode, chosen)) = glass {
+-            self.focus(mode, chosen);
+-         }
++         self.focus(mode, chosen);
+          if self.checked.is_some_and(|at| at.elapsed() < RECHECK) {
+             return;
+          }
+          self.checked = Some(Instant::now());
+          let applied = self.frame(want).and_then(|()| {
+-            glass.map_or(Ok(()), |(_, chosen)| {
+-               self.theme();
+-               self.apply(chosen, want)
+-            })
++            self.theme();
++            self.apply(chosen, want)
+          });
+          if let Err(error) = applied {
+             log::warn!("glass: {error} on {:#x}, Discord stays opaque", self.window);
+@@ -466,19 +480,7 @@ mod os {
+       }
+ 
+       fn set(&self, want: u8, force: bool) -> Result<u8, String> {
+-         let found = SETTER
+-            .get()
+-            .ok_or("GPUI's window appearance setter isn't located")?;
+-         let rc =
+-            state(self.window, found).ok_or("the window's GPUI state doesn't hold its handle")?;
+-         let was = current(rc, found).ok_or("GPUI's appearance byte isn't readable")?;
+-         if force || was != want {
+-            let set = unsafe { std::mem::transmute::<usize, SetFn>(found.set) };
+-            let holder = rc;
+-            unsafe { set(&raw const holder, want) };
+-            crate::mana_theme::repaint_soon();
+-         }
+-         Ok(was)
++         set(self.window, |was| (force || was != want).then_some(want))
+       }
+ 
+       fn frame(&mut self, want: u8) -> Result<(), String> {
+@@ -620,7 +622,7 @@ mod os {
+    }
+ 
+    pub fn follow() {
+-      let Some((want, glass)) = wanted() else {
++      let Some((mode, chosen)) = setting() else {
+          return;
+       };
+       if SETTER.get().is_none() {
+@@ -628,7 +630,7 @@ mod os {
+       }
+       let _ = GLASS.try_with(|cell| {
+          if let Ok(mut state) = cell.try_borrow_mut() {
+-            state.follow(want, glass);
++            state.follow(super::appearance(chosen), (mode, chosen));
+          }
+       });
+    }
+@@ -646,10 +648,20 @@ mod tests {
+       TRANSPARENT,
+       appearance,
+       appearance_name,
++      cleared,
+       plan,
+-      wanted,
+    };
+ 
++   #[test]
++   fn a_video_clears_the_frame_and_gives_it_back() {
++      assert_eq!(cleared(OPAQUE, true, false), Some(TRANSPARENT));
++      assert_eq!(cleared(TRANSPARENT, true, false), None);
++      assert_eq!(cleared(TRANSPARENT, false, false), Some(OPAQUE));
++      assert_eq!(cleared(OPAQUE, false, false), None);
++      assert_eq!(cleared(MICA, true, true), None);
++      assert_eq!(cleared(MICA, false, true), None);
++   }
++
+    #[test]
+    fn each_plan_asks_gpui_for_an_appearance_that_clears_transparent() {
+       assert_eq!(appearance(Plan::Backdrop(2)), MICA);
+diff --git a/crates/runtime-desktop/src/gpui/themes/editor.rs b/crates/runtime-desktop/src/gpui/themes/editor.rs
+index ff20c3f7..489aa820 100644
+--- a/crates/runtime-desktop/src/gpui/themes/editor.rs
++++ b/crates/runtime-desktop/src/gpui/themes/editor.rs
+@@ -414,7 +414,7 @@ pub(in crate::gpui) enum Edit {
+    Hide(&'static str),
+    PickImage,
+    RemoveImage,
+-   EngineUse(u64),
++   EngineUse(u64, work::Take),
+    Animate(bool),
+    Area(Area),
+    Fit(Fit),
+@@ -1544,35 +1544,20 @@ fn delete(slug: String) {
+    });
+ }
+ 
+-fn pick_image() {
+-   keep(
+-      || {
+-         phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::WALLPAPER)
+-            .map(|path| work::checked(&path))
+-      },
+-      false,
+-   );
+-}
+-
+-fn keep(source: impl FnOnce() -> Option<Result<Vec<u8>, String>> + Send + 'static, local: bool) {
++fn keep(source: impl FnOnce() -> Option<Result<work::Picked, String>> + Send + 'static) {
+    if !work::begin(CHOOSING) {
+       return;
+    }
+    std::thread::spawn(move || {
+-      let kept = source().map(|bytes| {
+-         let bytes = bytes?;
+-         work::job(|dirs, _| {
+-            if local {
+-               store::keep_local_image(&bytes, dirs)
+-            } else {
+-               store::keep_image(&bytes, dirs)
+-            }
+-         })
+-         .map_err(|error| error.to_string())
++      let kept = source().map(|picked| {
++         let picked = picked?;
++         work::job(|dirs, _| picked.store(dirs))
++            .map(|sha| (sha, picked.plays()))
++            .map_err(|error| error.to_string())
+       });
+       work::end(CHOOSING);
+       match kept {
+-         Some(Ok(sha)) => {
++         Some(Ok((sha, plays))) => {
+             log::info!("themes: a wallpaper was kept for a draft");
+             let tones = work::tones_of(&sha);
+             work::ui().engine.open = false;
+@@ -1580,6 +1565,7 @@ fn keep(source: impl FnOnce() -> Option<Result<Vec<u8>, String>> + Send + 'stati
+             let needs_preview = with_editor(|editor, lists, look| {
+                editor.picked.push(sha.clone());
+                with_image(&mut editor.draft.theme, sha, tones);
++               work::play(&mut editor.draft.theme, plays);
+                editor.restage(lists, look);
+                editor.needs_preview()
+             });
+@@ -1618,8 +1604,8 @@ pub(super) fn act(edit: Edit) {
+       Edit::Export(id) => export(id),
+       Edit::Duplicate(id) => duplicate(id),
+       Edit::Delete(slug) => delete(slug),
+-      Edit::PickImage => pick_image(),
+-      Edit::EngineUse(id) => keep(move || Some(work::engine_bytes(id)), true),
++      Edit::PickImage => keep(work::file_pick),
++      Edit::EngineUse(id, take) => keep(move || Some(work::engine_pick(id, take))),
+       Edit::Details(slug) => {
+          let mut ui = work::ui();
+          ui.details = (ui.details.as_deref() != Some(slug.as_str())).then_some(slug);
+@@ -1652,6 +1638,7 @@ pub(super) fn switched(edit: Edit, on: bool) {
+    match edit {
+       Edit::Use(id) => work::pick(on.then_some(id)),
+       Edit::Composer(_) => change(&Edit::Composer(on)),
++      Edit::Animate(_) => change(&Edit::Animate(on)),
+       Edit::Blend => {
+          let gradient = with_editor(|editor, _, _| on.then(|| blend(&editor.table)));
+          if let Some(gradient) = gradient {
+diff --git a/crates/runtime-desktop/src/gpui/themes/editor_page.rs b/crates/runtime-desktop/src/gpui/themes/editor_page.rs
+index d6b3710c..53ae7a0d 100644
+--- a/crates/runtime-desktop/src/gpui/themes/editor_page.rs
++++ b/crates/runtime-desktop/src/gpui/themes/editor_page.rs
+@@ -1005,7 +1005,7 @@ impl Page<'_> {
+             pick:     edit(Edit::PickImage),
+             remove:   edit(Edit::RemoveImage),
+             animate:  |on| edit(Edit::Animate(on)),
+-            engine:   |id| edit(Edit::EngineUse(id)),
++            engine:   |id, take| edit(Edit::EngineUse(id, take)),
+             area:     |area| edit(Edit::Area(area)),
+             fit:      |fit| edit(Edit::Fit(fit)),
+             dim:      |dim| edit(Edit::Dim(dim)),
+diff --git a/crates/runtime-desktop/src/gpui/themes/tab.rs b/crates/runtime-desktop/src/gpui/themes/tab.rs
+index 9488e8b8..bca83047 100644
+--- a/crates/runtime-desktop/src/gpui/themes/tab.rs
++++ b/crates/runtime-desktop/src/gpui/themes/tab.rs
+@@ -62,6 +62,7 @@ use super::{
+       HEX_FIELD,
+       Lists,
+       Reframe,
++      Take,
+       SAVING,
+       SCREEN,
+       Ui,
+@@ -117,13 +118,18 @@ const ADD_HELP: &str = "A .theme.toml file, a link to one, or the text of a them
+ const ADD_PLACEHOLDER: &str = "https://\u{2026} or paste a theme";
+ pub(super) const NO_INPUT: &str = "This Discord build can't draw a text box here";
+ pub(super) const HEX_PLACEHOLDER: &str = "#rrggbb";
+-const IMAGE_NOTE: &str = "PNG, JPEG, GIF or WebP, up to 12 MB";
++const IMAGE_NOTE: &str = "PNG, JPEG, GIF or WebP up to 12 MB, or an MP4 or WebM video";
+ const ANIMATE_NOTE: &str =
+    "Pauses when Discord is in the background, on battery or with Windows animations off";
+ const ENGINE_READING: &str = "Reading your Wallpaper Engine folder\u{2026}";
+ const ENGINE_EMPTY: &str = "Nothing here can be used yet";
+ const ENGINE_LEFT_OUT: &str = "Scene, web and application wallpapers can't be used in Discord";
+-const VIDEO_LATER: &str = "Moving video comes in a later update";
++const VIDEO_NOTE: &str = "Plays from your own file, so keep the file where it is";
++const PLAY_NOTE: &str =
++   "Off shows the still. Pauses when Discord is hidden, behind a full-screen app, on battery or \
++    with Windows animations off";
++const SHARP_NOTE: &str = "Videos play without blur. With Animate off, the still can be blurred";
++const VIDEO_OUT: &str = "This video can't be played here";
+ const ENGINE_ROWS: usize = 30;
+ const ADJUST_HELP: &str = "Drag to move, scroll to zoom";
+ const ZOOMS: usize = 71;
+@@ -942,7 +948,7 @@ pub(super) struct WallActs {
+    pub pick:     Act,
+    pub remove:   Act,
+    pub animate:  fn(bool) -> Act,
+-   pub engine:   fn(u64) -> Act,
++   pub engine:   fn(u64, Take) -> Act,
+    pub area:     fn(Area) -> Act,
+    pub fit:      fn(Fit) -> Act,
+    pub dim:      fn(f32) -> Act,
+@@ -1012,6 +1018,17 @@ pub(super) fn wallpaper_block(
+    if wallpaper.is_some() && ui.soft {
+       side = push_line(b, side, SOFT, b.theme.muted, FINE_PX);
+    }
++   if let Some(wallpaper) = wallpaper.filter(|wallpaper| wallpaper.video) {
++      let trouble = wallpaper
++         .image
++         .as_deref()
++         .filter(|_| wallpaper.animate)
++         .and_then(crate::video::trouble);
++      side = match trouble {
++         Some(trouble) => push_line(b, side, trouble, b.theme.danger, ROW_TEXT_PX),
++         None => push_line(b, side, VIDEO_NOTE, b.theme.muted, FINE_PX),
++      };
++   }
+    let mut body = b.v_stack(16.0);
+    body = b.push_div(body, b.push_div(top, side));
+    if ui.engine.found && ui.engine.open {
+@@ -1158,26 +1175,23 @@ pub(super) fn wallpaper_block(
+          ),
+       );
+       let blur = step_blur(wallpaper.blur);
+-      lines = b.push_div(
+-         lines,
+-         control_line(
++      let sharp = wallpaper.plays();
++      let blurring = if sharp {
++         push_line(b, b.h_row(0.0, false), SHARP_NOTE, b.theme.muted, FINE_PX)
++      } else {
++         slider(
+             b,
+-            "Blur",
+-            112.0,
+-            true,
+-            slider(
+-               b,
+-               &Slider {
+-                  count: BLURS.len(),
+-                  at:    BLURS.iter().position(|step| *step == blur).unwrap_or(0),
+-                  marks: &[(0, "Off"), (BLURS.len() - 1, "40 px")],
+-                  tint:  None,
+-               },
+-               |at| live((acts.blur)(BLURS[at.min(BLURS.len() - 1)])),
+-            ),
+-         ),
+-      );
+-      if ui.moving {
++            &Slider {
++               count: BLURS.len(),
++               at:    BLURS.iter().position(|step| *step == blur).unwrap_or(0),
++               marks: &[(0, "Off"), (BLURS.len() - 1, "40 px")],
++               tint:  None,
++            },
++            |at| live((acts.blur)(BLURS[at.min(BLURS.len() - 1)])),
++         )
++      };
++      lines = b.push_div(lines, control_line(b, "Blur", 112.0, !sharp, blurring));
++      if ui.moving || wallpaper.video {
+          let mut control = b.h_row(12.0, false);
+          control = b.push_div(
+             control,
+@@ -1189,7 +1203,12 @@ pub(super) fn wallpaper_block(
+                theme(live((acts.animate)(!wallpaper.animate))),
+             ),
+          );
+-         control = push_line(b, control, ANIMATE_NOTE, b.theme.muted, FINE_PX);
++         let note = if wallpaper.video {
++            PLAY_NOTE
++         } else {
++            ANIMATE_NOTE
++         };
++         control = push_line(b, control, note, b.theme.muted, FINE_PX);
+          lines = b.push_div(lines, control_line(b, "Animate", 112.0, false, control));
+       }
+       let share = ((wallpaper.surfaces.clamp(0.3, 1.0) - 0.3) / 0.05).round() as usize;
+@@ -1236,22 +1255,19 @@ pub(super) fn engine_note(
+ ) -> Option<String> {
+    match (offer, size) {
+       (Offer::Image, size) => size.map(|size| measured(size, screen)),
+-      (Offer::Still, Some((width, height))) => {
+-         Some(format!("{width} x {height} video. {VIDEO_LATER}"))
+-      },
+-      (Offer::Preview, Some((width, height))) => {
+-         Some(format!("{width} x {height} preview. {VIDEO_LATER}"))
+-      },
+-      _ => Some(VIDEO_LATER.to_owned()),
++      (Offer::Still, Some((width, height))) => Some(format!("{width} x {height} video")),
++      (Offer::Preview, Some((width, height))) => Some(format!("{width} x {height} preview")),
++      (Offer::Later, _) => Some(VIDEO_OUT.to_owned()),
++      _ => None,
+    }
+ }
+ 
+-pub(super) const fn engine_action(offer: Offer) -> Option<&'static str> {
++pub(super) const fn engine_actions(offer: Offer) -> &'static [(&'static str, Take)] {
+    match offer {
+-      Offer::Image => Some("Use"),
+-      Offer::Preview => Some("Use preview"),
+-      Offer::Still => Some("Use a still"),
+-      Offer::Later => None,
++      Offer::Image => &[("Use", Take::Picture)],
++      Offer::Preview => &[("Use preview", Take::Picture)],
++      Offer::Still => &[("Use video", Take::Video), ("Use a still", Take::Picture)],
++      Offer::Later => &[],
+    }
+ }
+ 
+@@ -1260,7 +1276,7 @@ const fn engine_shown(items: usize, more: usize) -> usize {
+    if count < items { count } else { items }
+ }
+ 
+-fn engine_list(b: &Builder, ui: &Ui, pick: fn(u64) -> Act, live: &dyn Fn(Act) -> Act) -> RawDiv {
++fn engine_list(b: &Builder, ui: &Ui, pick: fn(u64, Take) -> Act, live: &dyn Fn(Act) -> Act) -> RawDiv {
+    let mut list = b.v_stack(8.0);
+    let Some(items) = ui.engine.items.as_deref() else {
+       return push_line(b, list, ENGINE_READING, b.theme.muted, FINE_PX);
+@@ -1280,10 +1296,14 @@ fn engine_list(b: &Builder, ui: &Ui, pick: fn(u64) -> Act, live: &dyn Fn(Act) ->
+       let mut row = b.h_row(12.0, true);
+       row = b.push_div(row, styled(b, text, fill_row));
+       let id = format!("plumecord-theme-engine-{}", item.id);
+-      row = match engine_action(item.offer) {
+-         Some(label) => button(b, row, &id, label, live(pick(item.id))),
+-         None => faded(b, row),
+-      };
++      let actions = engine_actions(item.offer);
++      if actions.is_empty() {
++         row = faded(b, row);
++      }
++      for (at, (label, take)) in actions.iter().enumerate() {
++         let id = format!("{id}-{at}");
++         row = button(b, row, &id, label, live(pick(item.id, *take)));
++      }
+       list = b.push_div(list, row);
+    }
+    if items.len() > ENGINE_ROWS {
+@@ -1824,7 +1844,7 @@ mod tests {
+       ZOOM,
+       ZOOMS,
+       cell_width,
+-      engine_action,
++      engine_actions,
+       engine_note,
+       grip_share,
+       hex6,
+@@ -2035,4 +2055,40 @@ mod tests {
+       assert_eq!(stop((1.0 - ZOOM.0) / (ZOOM.1 - ZOOM.0), ZOOMS), 10);
+       assert_eq!(stop(0.5, PLACES), 20);
+    }
++
++   #[test]
++   fn video_items_offer_the_video_and_a_still() {
++      let screen = (2560, 1440);
++      assert_eq!(
++         engine_note(Offer::Still, Some((3840, 2160)), screen).as_deref(),
++         Some("3840 x 2160 video")
++      );
++      assert_eq!(engine_actions(Offer::Still), [
++         ("Use video", super::Take::Video),
++         ("Use a still", super::Take::Picture),
++      ]);
++      assert_eq!(
++         engine_note(Offer::Preview, Some((192, 192)), screen).as_deref(),
++         Some("192 x 192 preview")
++      );
++      assert_eq!(
++         engine_note(Offer::Image, Some((192, 192)), screen).as_deref(),
++         Some("192 x 192 pixels. Small picture, it looks soft at this size")
++      );
++      assert_eq!(engine_note(Offer::Image, None, screen), None);
++      assert_eq!(
++         engine_note(Offer::Later, None, screen).as_deref(),
++         Some("This video can't be played here")
++      );
++      assert_eq!(engine_actions(Offer::Later), []);
++      for offer in [Offer::Image, Offer::Preview, Offer::Still] {
++         assert_ne!(engine_actions(offer), []);
++         assert!(
++            !engine_note(offer, Some((3840, 2160)), screen)
++               .unwrap()
++               .contains(SOFT)
++               || offer == Offer::Image
++         );
++      }
++   }
+ }
+diff --git a/crates/runtime-desktop/src/gpui/themes/work.rs b/crates/runtime-desktop/src/gpui/themes/work.rs
+index e3f598f7..eb88e63e 100644
+--- a/crates/runtime-desktop/src/gpui/themes/work.rs
++++ b/crates/runtime-desktop/src/gpui/themes/work.rs
+@@ -3,7 +3,10 @@ use std::{
+    collections::BTreeSet,
+    ffi::c_void,
+    io::Read as _,
+-   path::Path,
++   path::{
++      Path,
++      PathBuf,
++   },
+    sync::{
+       Arc,
+       LazyLock,
+@@ -152,7 +155,7 @@ pub(in crate::gpui) enum Act {
+    RemoveImage,
+    Animate(bool),
+    Engine,
+-   EngineUse(u64),
++   EngineUse(u64, Take),
+    EngineMore,
+    Area(Area),
+    Fit(Fit),
+@@ -178,6 +181,40 @@ pub(in crate::gpui) enum Act {
+    },
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(in crate::gpui) enum Take {
++   Picture,
++   Video,
++}
++
++#[derive(Debug)]
++pub(super) struct Picked {
++   bytes: Vec<u8>,
++   local: bool,
++   video: Option<PathBuf>,
++}
++
++impl Picked {
++   pub(super) fn store(&self, dirs: &Dirs) -> Result<String, StoreError> {
++      match &self.video {
++         Some(video) => store::keep_video(&self.bytes, video, dirs),
++         None if self.local => store::keep_local_image(&self.bytes, dirs),
++         None => store::keep_image(&self.bytes, dirs),
++      }
++   }
++
++   pub(super) const fn plays(&self) -> bool {
++      self.video.is_some()
++   }
++}
++
++pub(super) const fn play(theme: &mut Theme, on: bool) {
++   if let Some(wallpaper) = &mut theme.wallpaper {
++      wallpaper.video = on;
++      wallpaper.animate |= on;
++   }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(in crate::gpui) enum Reframe {
+    Start,
+@@ -614,6 +651,7 @@ pub(super) fn placed(theme: Theme, sha: String, tones: Option<Tones>) -> Option<
+    let mut shown = Theme {
+       wallpaper: Some(Wallpaper {
+          image: Some(sha),
++         video: false,
+          data: None,
+          ..held
+       }),
+@@ -817,7 +855,7 @@ fn engine_toggle() {
+    }
+ }
+ 
+-pub(super) fn engine_bytes(id: u64) -> Result<Vec<u8>, String> {
++pub(super) fn engine_pick(id: u64, take: Take) -> Result<Picked, String> {
+    let item = ui()
+       .engine
+       .items
+@@ -828,10 +866,43 @@ pub(super) fn engine_bytes(id: u64) -> Result<Vec<u8>, String> {
+       let path = item
+          .video()
+          .ok_or_else(|| video::VideoError::Missing.to_string())?;
+-      return checked_bytes(still(&path).map_err(|error| error.to_string())?);
++      return filmed(path, take);
+    }
+    let bytes = item.bytes().map_err(|error| error.to_string())?;
+-   checked_bytes(bytes)
++   Ok(Picked {
++      bytes: checked_bytes(bytes)?,
++      local: true,
++      video: None,
++   })
++}
++
++fn filmed(path: PathBuf, take: Take) -> Result<Picked, String> {
++   let bytes = checked_bytes(still(&path).map_err(|error| error.to_string())?)?;
++   Ok(Picked {
++      bytes,
++      local: true,
++      video: (take == Take::Video).then_some(path),
++   })
++}
++
++pub(super) fn file_pick() -> Option<Result<Picked, String>> {
++   let path = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::WALLPAPER)?;
++   let film = path.extension().is_some_and(|kind| {
++      video::EXTENSIONS
++         .iter()
++         .any(|known| kind.eq_ignore_ascii_case(known))
++   });
++   Some(if film {
++      filmed(path, Take::Video)
++   } else {
++      checked(&path).map(|bytes| {
++         Picked {
++            bytes,
++            local: false,
++            video: None,
++         }
++      })
++   })
+ }
+ 
+ #[cfg(windows)]
+@@ -841,16 +912,7 @@ fn still(path: &std::path::Path) -> Result<Vec<u8>, video::VideoError> {
+    const NO_WINDOW: u32 = 0x0800_0000;
+    const LOW_PRIORITY: u32 = 0x4000;
+    video::probe(path)?;
+-   let helper = match crate::managed::loader() {
+-      crate::managed::Loader::Managed(dll) => dll.parent().map(|dir| dir.join("plumecord.exe")),
+-      crate::managed::Loader::Development(dll) => {
+-         dll.as_deref()
+-            .and_then(std::path::Path::parent)
+-            .map(|dir| dir.join("phoenix-inject.exe"))
+-      },
+-   }
+-   .filter(|helper| helper.is_file())
+-   .ok_or(video::VideoError::Failed)?;
++   let helper = crate::managed::helper().ok_or(video::VideoError::Failed)?;
+    let mut command = std::process::Command::new(helper);
+    command
+       .arg(video::STILL_ARG)
+@@ -1342,36 +1404,21 @@ pub(super) fn checked_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    Ok(bytes)
+ }
+ 
+-fn pick_image() {
+-   keep(
+-      || {
+-         phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::WALLPAPER)
+-            .map(|path| checked(&path))
+-      },
+-      false,
+-   );
+-}
+-
+-fn keep(source: impl FnOnce() -> Option<Result<Vec<u8>, String>> + Send + 'static, local: bool) {
++fn keep(source: impl FnOnce() -> Option<Result<Picked, String>> + Send + 'static) {
+    if !begin(CHOOSING) {
+       return;
+    }
+    ui().wall_error = None;
+    std::thread::spawn(move || {
+-      let kept = source().map(|bytes| {
+-         let bytes = bytes?;
+-         job(|dirs, _| {
+-            if local {
+-               store::keep_local_image(&bytes, dirs)
+-            } else {
+-               store::keep_image(&bytes, dirs)
+-            }
+-         })
+-         .map_err(|error| error.to_string())
++      let kept = source().map(|picked| {
++         let picked = picked?;
++         job(|dirs, _| picked.store(dirs))
++            .map(|sha| (sha, picked.plays()))
++            .map_err(|error| error.to_string())
+       });
+       end(CHOOSING);
+       match kept {
+-         Some(Ok(sha)) => {
++         Some(Ok((sha, plays))) => {
+             log::info!("themes: a wallpaper was kept");
+             let tones = tones_of(&sha);
+             let changed = {
+@@ -1385,6 +1432,7 @@ fn keep(source: impl FnOnce() -> Option<Result<Vec<u8>, String>> + Send + 'stati
+                base.is_some_and(|base| {
+                   let before = ui.look.clone();
+                   with_image(&mut ui.look, &base, sha, tones);
++                  play(&mut ui.look, plays);
+                   ui.repaint();
+                   ui.look != before
+                })
+@@ -1493,10 +1541,10 @@ pub(in crate::gpui) fn act(pressed: Act, app: *mut c_void) {
+          let mut ui = ui();
+          ui.font_open = !ui.font_open;
+       },
+-      Act::PickImage => pick_image(),
++      Act::PickImage => keep(file_pick),
+       Act::Engine => engine_toggle(),
+       Act::EngineMore => ui().engine.more += 1,
+-      Act::EngineUse(id) => keep(move || Some(engine_bytes(id)), true),
++      Act::EngineUse(id, take) => keep(move || Some(engine_pick(id, take))),
+       Act::Bake => bake(),
+       Act::Advanced(on) => advanced(on),
+       Act::DeleteOld(file) => delete_old(file),
+@@ -1703,6 +1751,7 @@ pub(in crate::gpui) fn switched(act: Act, on: bool) {
+    match act {
+       Act::Advanced(_) => advanced(on),
+       Act::Edit(edit) => editor::switched(edit, on),
++      Act::Animate(_) => self::act(Act::Animate(on), std::ptr::null_mut()),
+       _ => {},
+    }
+ }
+@@ -1856,6 +1905,7 @@ mod tests {
+       switch_dialog,
+       switching,
+       unreadable,
++      play,
+       with_image,
+    };
+    use crate::modal::ModalSection;
+@@ -2221,6 +2271,26 @@ mod tests {
+       assert_eq!(area(&look), Some(Area::Chat));
+    }
+ 
++   #[test]
++   fn use_video_plays_and_a_still_or_a_picture_ends_it() {
++      let base = Theme::default();
++      let mut look = Theme::default();
++      let sha = "ab".repeat(32);
++      let plays = |look: &Theme| look.wallpaper.as_ref().is_some_and(Wallpaper::plays);
++      with_image(&mut look, &base, sha.clone(), None);
++      play(&mut look, true);
++      assert!(plays(&look));
++      assert!(edit(&mut look, &base, &Act::Animate(false)));
++      assert!(!plays(&look));
++      with_image(&mut look, &base, sha.clone(), None);
++      play(&mut look, true);
++      assert!(plays(&look), "choosing a video turns Animate on again");
++      with_image(&mut look, &base, sha, None);
++      play(&mut look, false);
++      assert!(!plays(&look), "the same video as a still");
++      assert!(look.wallpaper.is_some_and(|wallpaper| wallpaper.animate));
++   }
++
+    #[test]
+    fn adjust_moves_zooms_and_cancels_without_touching_the_look() {
+       let base = Theme::default();
+diff --git a/crates/runtime-desktop/src/gpui_theme/radius.rs b/crates/runtime-desktop/src/gpui_theme/radius.rs
+index e1a75f60..625b2ab4 100644
+--- a/crates/runtime-desktop/src/gpui_theme/radius.rs
++++ b/crates/runtime-desktop/src/gpui_theme/radius.rs
+@@ -194,6 +194,8 @@ unsafe fn adjust_scene(scene: usize) -> Option<GeometryGuard> {
+          }
+          if panes {
+             settle_panes(scene, found.quads, &mut guard.saved);
++            #[cfg(windows)]
++            lift_layer(scene, found.quads, &mut guard.saved);
+          }
+       }
+    }))
+@@ -215,6 +217,24 @@ unsafe fn settle_panes(scene: usize, at: usize, saved: &mut Vec<(*mut u8, [f32;
+    });
+ }
+ 
++/// # Safety
++///
++/// `scene + at` must be a live `Vec` of quads not accessed concurrently.
++#[cfg(windows)]
++unsafe fn lift_layer(scene: usize, at: usize, saved: &mut Vec<(*mut u8, [f32; 4])>) {
++   if !crate::video::wanted() {
++      return;
++   }
++   // SAFETY: forwarded from the caller.
++   let Some(quads) = (unsafe { primitives(scene, at, QUAD_SIZE) }) else {
++      return;
++   };
++   let base = quads.as_mut_ptr();
++   crate::video::drawn(quads, |offset, original| {
++      saved.push((base.wrapping_add(offset), original));
++   });
++}
++
+ #[cfg(windows)]
+ thread_local! {
+    /// The scene the draw entry hook scaled on this thread while it runs.
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index d1340f33..18dbc80c 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -110,7 +110,10 @@ mod vencord_import;
+ #[path = "../../inject/src/version_info.rs"]
+ mod version_info;
+ #[cfg(windows)]
+-mod video_probe;
++mod video;
++#[cfg(not(windows))]
++#[path = "video/none.rs"]
++mod video;
+ mod views;
+ #[cfg(any(x86_desktop, arm64_desktop))]
+ mod voice_join;
+diff --git a/crates/runtime-desktop/src/managed.rs b/crates/runtime-desktop/src/managed.rs
+index a1594944..01f1f831 100644
+--- a/crates/runtime-desktop/src/managed.rs
++++ b/crates/runtime-desktop/src/managed.rs
+@@ -50,6 +50,19 @@ pub fn loader() -> &'static Loader {
+    })
+ }
+ 
++#[cfg(windows)]
++pub fn helper() -> Option<PathBuf> {
++   match loader() {
++      Loader::Managed(dll) => dll.parent().map(|dir| dir.join("plumecord.exe")),
++      Loader::Development(dll) => {
++         dll.as_deref()
++            .and_then(Path::parent)
++            .map(|dir| dir.join("phoenix-inject.exe"))
++      },
++   }
++   .filter(|helper| helper.is_file())
++}
++
+ pub fn install_dir() -> Option<&'static Path> {
+    match loader() {
+       Loader::Managed(path) => path.parent(),
+diff --git a/crates/runtime-desktop/src/video.rs b/crates/runtime-desktop/src/video.rs
+new file mode 100644
+index 00000000..89e7aea6
+--- /dev/null
++++ b/crates/runtime-desktop/src/video.rs
+@@ -0,0 +1,641 @@
++mod frame;
++mod launch;
++mod surface;
++mod watch;
++
++use std::{
++   cell::RefCell,
++   io::{
++      BufRead as _,
++      BufReader,
++      Read as _,
++      Write as _,
++   },
++   path::PathBuf,
++   sync::{
++      Arc,
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         AtomicIsize,
++         AtomicU32,
++         AtomicU64,
++         Ordering,
++      },
++      mpsc::{
++         Receiver,
++         RecvTimeoutError,
++         Sender,
++         channel,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use plumecord_themes::{
++   framing::Placed,
++   player::{
++      Change,
++      Command,
++      Guard,
++      Pause,
++      Report,
++      Show,
++      Step,
++   },
++   video::{
++      self,
++      VideoError,
++   },
++};
++
++use self::{
++   launch::{
++      Child,
++      Owned,
++   },
++   surface::{
++      Scene,
++      Surface,
++   },
++};
++use crate::{
++   elements::under,
++   redraw::Target,
++};
++
++const THREAD: &str = "plumecord-video";
++const POLL: Duration = Duration::from_millis(500);
++const LINGER: Duration = Duration::from_millis(500);
++const EXIT: Duration = Duration::from_secs(2);
++const MOST_REPORTED: u64 = 4096;
++const MOST_TOLD: u32 = 60;
++const MOST_MISSED: u32 = 60;
++const NO_LAYER: &str = "the wallpaper layer isn't in Discord's frame";
++const GONE: &str = "The video file is gone, so the still is shown";
++const REFUSED: &str = "This video can't be played here, so the still is shown";
++const UNSUPPORTED: &str = "Videos can't play on this Discord build, so the still is shown";
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Want {
++   pub sha:  String,
++   pub path: Option<PathBuf>,
++}
++
++#[derive(Clone)]
++struct Live {
++   run:    u64,
++   handle: Arc<Owned>,
++   source: (u32, u32),
++}
++
++enum Event {
++   Want,
++   Report(u64, Report),
++   Ended(u64),
++   Lost(u64, String),
++}
++
++#[derive(Default)]
++struct Desk {
++   want:    Option<Want>,
++   events:  Option<Sender<Event>>,
++   live:    Option<Live>,
++   trouble: Option<&'static str>,
++}
++
++static DESK: Mutex<Desk> = Mutex::new(Desk {
++   want:    None,
++   events:  None,
++   live:    None,
++   trouble: None,
++});
++static WANTED: AtomicBool = AtomicBool::new(false);
++static COVERING: AtomicBool = AtomicBool::new(false);
++static CHILD: AtomicIsize = AtomicIsize::new(0);
++static PARENT: AtomicIsize = AtomicIsize::new(0);
++static SHOWN: AtomicU64 = AtomicU64::new(0);
++static MISSED: AtomicU32 = AtomicU32::new(0);
++
++#[derive(Default)]
++struct Screen {
++   run:     u64,
++   parent:  isize,
++   surface: Option<Surface>,
++   laid:    bool,
++   leaving: Vec<Surface>,
++}
++
++thread_local! {
++   static SCREEN: RefCell<Screen> = RefCell::default();
++}
++
++fn desk() -> MutexGuard<'static, Desk> {
++   DESK.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn wanted() -> bool {
++   WANTED.load(Ordering::Acquire)
++}
++
++pub fn covering() -> bool {
++   COVERING.load(Ordering::Acquire)
++}
++
++pub fn trouble(sha: &str) -> Option<&'static str> {
++   let desk = desk();
++   let ours = desk.want.as_ref().is_some_and(|want| want.sha == sha);
++   desk.trouble.filter(|_| ours)
++}
++
++pub fn follow(want: Option<Want>) {
++   let mut desk = desk();
++   if desk.want == want {
++      return;
++   }
++   WANTED.store(want.is_some(), Ordering::Release);
++   desk.want = want;
++   desk.trouble = None;
++   if desk.events.is_none() {
++      if desk.want.is_none() {
++         return;
++      }
++      let (events, inbox) = channel();
++      let sender = events.clone();
++      let spawned = std::thread::Builder::new()
++         .name(THREAD.to_owned())
++         .spawn(move || Director::new(sender).run(&inbox));
++      if let Err(err) = spawned {
++         log::warn!("video wallpaper: no thread, the still is shown: {err}");
++         return;
++      }
++      desk.events = Some(events);
++   }
++   if let Some(events) = &desk.events {
++      let _ = events.send(Event::Want);
++   }
++}
++
++fn reason(error: VideoError) -> String {
++   match error {
++      VideoError::Failed => "the player failed".to_owned(),
++      VideoError::Timeout => "the player showed no picture in time".to_owned(),
++      error => error.to_string(),
++   }
++}
++
++fn send(event: Event) {
++   if let Some(events) = &desk().events {
++      let _ = events.send(event);
++   }
++}
++
++struct Director {
++   events:  Sender<Event>,
++   want:    Option<Want>,
++   show:    Show,
++   guard:   Guard,
++   child:   Option<Child>,
++   handle:  Option<Arc<Owned>>,
++   leaving: Vec<(Child, Instant)>,
++   run:     u64,
++   size:    u64,
++   asked:   u64,
++   why:     Option<Pause>,
++   told:    u32,
++}
++
++impl Director {
++   fn new(events: Sender<Event>) -> Self {
++      Self {
++         events,
++         want: None,
++         show: Show::default(),
++         guard: Guard::default(),
++         child: None,
++         handle: None,
++         leaving: Vec::new(),
++         run: 0,
++         size: 0,
++         asked: 0,
++         why: None,
++         told: 0,
++      }
++   }
++
++   fn run(mut self, inbox: &Receiver<Event>) {
++      loop {
++         let idle = self.leaving.is_empty() && (self.want.is_none() || self.show.over());
++         let event = if idle {
++            inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
++         } else {
++            inbox.recv_timeout(POLL)
++         };
++         match event {
++            Ok(event) => self.take(event),
++            Err(RecvTimeoutError::Timeout) => {},
++            Err(RecvTimeoutError::Disconnected) => return,
++         }
++         self.leaving.retain_mut(|(child, since)| {
++            if since.elapsed() >= LINGER {
++               child.input = None;
++            }
++            since.elapsed() < LINGER + EXIT && child.ended().is_none()
++         });
++         self.tick();
++      }
++   }
++
++   fn take(&mut self, event: Event) {
++      let now = Instant::now();
++      match event {
++         Event::Want => {
++            let want = desk().want.clone();
++            if want != self.want {
++               self.stop();
++               self.want = want;
++               self.show = Show::default();
++               self.guard = Guard::default();
++               self.why = None;
++            }
++         },
++         Event::Report(run, Report::Ready(source)) if run == self.run => {
++            let Some(handle) = self.handle.clone() else {
++               return;
++            };
++            if let Some(step) = self.show.ready(now) {
++               desk().live = Some(Live {
++                  run,
++                  handle,
++                  source,
++               });
++               let id = self.child.as_ref().map_or(0, |child| child.id);
++               self.say(&format!(
++                  "playing, {} x {}, player process {id}",
++                  source.0, source.1
++               ));
++               self.act(step);
++               crate::redraw::invalidate_or_fallback(&[Target::Wallpaper]);
++            }
++         },
++         Event::Ended(run) if run == self.run && self.child.is_some() => {
++            let since = Instant::now();
++            let code = loop {
++               let code = self.child.as_ref().and_then(Child::ended);
++               if code.is_some() || since.elapsed() >= EXIT {
++                  break code;
++               }
++               std::thread::sleep(Duration::from_millis(10));
++            };
++            self.fail(code.map_or(VideoError::Failed, VideoError::from_code), None);
++         },
++         Event::Lost(run, why) if run == self.run && self.child.is_some() => {
++            self.fail(VideoError::Failed, Some(&why));
++         },
++         _ => {},
++      }
++   }
++
++   fn say(&mut self, text: &str) {
++      self.told += 1;
++      if self.told <= MOST_TOLD {
++         log::info!("video wallpaper: {text}");
++      }
++   }
++
++   fn fail(&mut self, error: VideoError, why: Option<&str>) {
++      let step = self.show.failed(Instant::now(), error);
++      if step == Step::Stop {
++         let why = why.map_or_else(|| reason(error), str::to_owned);
++         log::warn!("video wallpaper: {why}, starting it again");
++      }
++      self.act(step);
++   }
++
++   fn stop(&mut self) {
++      desk().live = None;
++      self.run += 1;
++      self.handle = None;
++      if let Some(child) = self.child.take() {
++         self.leaving.push((child, Instant::now()));
++      }
++      surface::check(CHILD.load(Ordering::Acquire));
++      crate::redraw::invalidate_or_fallback(&[Target::Wallpaper]);
++   }
++
++   fn tick(&mut self) {
++      if self.want.is_none() || self.show.over() {
++         return;
++      }
++      let now = Instant::now();
++      let window = PARENT.load(Ordering::Acquire);
++      if window == 0 {
++         return;
++      }
++      if let Some(change) = self.guard.tick(now, frame::bar(window)) {
++         self.turn(change);
++      }
++      if self.guard.barred() {
++         return;
++      }
++      let why = watch::pause(window);
++      if why != self.why {
++         self.why = why;
++         if self.show.shown() {
++            let text = why.map_or_else(|| "goes on".to_owned(), |why| format!("paused, {why}"));
++            self.say(&text);
++         }
++      }
++      if let Some(step) = self.show.tick(now, why) {
++         if step == Step::Stop {
++            log::warn!(
++               "video wallpaper: {}, starting it again",
++               reason(VideoError::Timeout)
++            );
++         }
++         self.act(step);
++      }
++      if let Some(busy) = self.child.as_ref().and_then(Child::busy)
++         && let Some(step) = self.show.used(now, busy)
++      {
++         self.act(step);
++      }
++      let size = SHOWN.load(Ordering::Acquire);
++      if self.show.shown() && size != 0 && size != self.asked && size == self.size {
++         self.asked = size;
++         let part = |bits: u64| u32::try_from(bits & 0xFFFF_FFFF).unwrap_or(0);
++         self.act(Step::Tell(Command::Size((part(size >> 32), part(size)))));
++      }
++      self.size = size;
++   }
++
++   fn turn(&mut self, change: Change) {
++      let trouble = match change {
++         Change::Barred(bar) => {
++            self.stop();
++            self.show = Show::default();
++            self.why = None;
++            log::warn!("video wallpaper: {bar}. The still is shown");
++            Some(bar.card())
++         },
++         Change::Open => {
++            self.say("Discord's frame can be transparent again");
++            None
++         },
++      };
++      desk().trouble = trouble;
++      crate::settings::redraw();
++   }
++
++   fn act(&mut self, step: Step) {
++      match step {
++         Step::Start => {
++            if let Err(error) = self.start() {
++               let step = self.show.failed(Instant::now(), error);
++               self.act(step);
++            }
++         },
++         Step::Tell(command) => {
++            if let Some(input) = self.child.as_mut().and_then(|child| child.input.as_mut()) {
++               let _ = writeln!(input, "{command}");
++            }
++         },
++         Step::Stop => self.stop(),
++         Step::GiveUp(error) => {
++            self.stop();
++            log::warn!("video wallpaper: {}. The still is shown", reason(error));
++            desk().trouble = Some(if error == VideoError::Missing {
++               GONE
++            } else {
++               REFUSED
++            });
++            crate::settings::redraw();
++         },
++      }
++   }
++
++   fn start(&mut self) -> Result<(), VideoError> {
++      if !crate::glass::clearable() {
++         log::warn!(
++            "video wallpaper: Discord's frame can't be made clear on this build. The still is \
++             shown"
++         );
++         desk().trouble = Some(UNSUPPORTED);
++         crate::settings::redraw();
++         self.want = None;
++         return Ok(());
++      }
++      let path = self
++         .want
++         .as_ref()
++         .and_then(|want| want.path.as_deref())
++         .ok_or(VideoError::Missing)?;
++      let (file, _) = video::open(path)?;
++      let helper = crate::managed::helper().ok_or(VideoError::Failed)?;
++      let handle = surface::handle().map_err(|error| {
++         log::warn!("video wallpaper: {error}");
++         VideoError::Failed
++      })?;
++      let mut child = launch::start(&helper, &file, &handle).map_err(|error| {
++         log::warn!("video wallpaper: the player didn't start: {error}");
++         VideoError::Failed
++      })?;
++      self.run += 1;
++      self.asked = 0;
++      let run = self.run;
++      let events = self.events.clone();
++      let reports = child.reports.take().ok_or(VideoError::Failed)?;
++      let spawned = std::thread::Builder::new()
++         .name(THREAD.to_owned())
++         .spawn(move || {
++            let lines = BufReader::new(reports.take(MOST_REPORTED)).lines();
++            for report in lines
++               .map_while(Result::ok)
++               .filter_map(|line| Report::parse(&line))
++            {
++               let _ = events.send(Event::Report(run, report));
++            }
++            let _ = events.send(Event::Ended(run));
++         });
++      if spawned.is_err() {
++         return Err(VideoError::Failed);
++      }
++      self.child = Some(child);
++      self.handle = Some(Arc::new(handle));
++      Ok(())
++   }
++}
++
++pub fn sync() {
++   let window = crate::wallpaper::handle();
++   if window != 0 {
++      PARENT.store(window, Ordering::Release);
++   }
++   if !wanted() && CHILD.load(Ordering::Acquire) == 0 {
++      return;
++   }
++   let live = desk().live.clone();
++   let _ = SCREEN.try_with(|screen| {
++      if let Ok(mut screen) = screen.try_borrow_mut() {
++         screen.sync(window, live.as_ref());
++      }
++   });
++}
++
++pub fn check() {
++   sync();
++}
++
++pub fn expire() {
++   let gone = SCREEN
++      .try_with(|screen| {
++         screen
++            .try_borrow_mut()
++            .map(|mut screen| std::mem::take(&mut screen.leaving))
++      })
++      .ok()
++      .and_then(Result::ok);
++   drop(gone);
++}
++
++pub fn expected() {
++   if CHILD.load(Ordering::Acquire) != 0 {
++      MISSED.fetch_add(1, Ordering::AcqRel);
++   }
++}
++
++pub fn drawn(quads: &mut [u8], save: impl FnMut(usize, [f32; 4])) {
++   let Some(layer) = under::find(quads).filter(|layer| crate::wallpaper::owns_layer(layer.id))
++   else {
++      return;
++   };
++   let Some(below) = under::below(quads, &layer) else {
++      return;
++   };
++   MISSED.store(0, Ordering::Release);
++   let source = desk().live.as_ref().map(|live| live.source);
++   let stage = source.and_then(|source| crate::wallpaper::stage(layer.bounds, source, &below));
++   if let Some(stage) = stage {
++      lay(stage);
++   }
++   if covering() {
++      under::clear(quads, &below, save);
++   }
++}
++
++pub struct Stage {
++   pub window: (i32, i32),
++   pub host:   surface::Box4,
++   pub placed: Placed,
++   pub source: (u32, u32),
++   pub under:  Vec<(surface::Box4, u32)>,
++}
++
++fn lay(stage: Stage) {
++   let _ = SCREEN.try_with(|screen| {
++      if let Ok(mut screen) = screen.try_borrow_mut() {
++         screen.lay(stage);
++      }
++   });
++}
++
++impl Screen {
++   fn leave(&mut self) {
++      if COVERING.swap(false, Ordering::AcqRel)
++         && let Err(error) = crate::glass::clear(self.parent, false)
++      {
++         log::warn!("video wallpaper: {error}");
++      }
++      self.laid = false;
++      if let Some(surface) = self.surface.take() {
++         surface.linger();
++         self.leaving.push(surface);
++      }
++      CHILD.store(0, Ordering::Release);
++   }
++
++   fn sync(&mut self, window: isize, live: Option<&Live>) {
++      let current = live.is_some_and(|live| live.run == self.run)
++         && self.parent == window
++         && self.surface.as_ref().is_some_and(Surface::alive);
++      if !current {
++         self.leave();
++      }
++      let Some(live) = live.filter(|_| window != 0) else {
++         return;
++      };
++      if !current {
++         match Surface::new(window, &live.handle) {
++            Ok(surface) => {
++               CHILD.store(surface.window, Ordering::Release);
++               self.surface = Some(surface);
++               self.run = live.run;
++               self.parent = window;
++               MISSED.store(0, Ordering::Release);
++            },
++            Err(why) => send(Event::Lost(live.run, why)),
++         }
++         return;
++      }
++      if MISSED.load(Ordering::Acquire) >= MOST_MISSED {
++         self.leave();
++         send(Event::Lost(live.run, NO_LAYER.to_owned()));
++         return;
++      }
++      if !self.laid {
++         return;
++      }
++      match crate::glass::clear(window, true) {
++         Ok(()) => COVERING.store(true, Ordering::Release),
++         Err(why) => {
++            self.leave();
++            send(Event::Lost(live.run, why));
++         },
++      }
++   }
++
++   #[expect(
++      clippy::cast_possible_truncation,
++      clippy::cast_sign_loss,
++      clippy::cast_precision_loss,
++      reason = "sides of a window and a video"
++   )]
++   fn lay(&mut self, stage: Stage) {
++      let Some(surface) = &mut self.surface else {
++         return;
++      };
++      let (size, origin) = (stage.placed.size, stage.placed.origin);
++      let whole = |part: f32| part.round().clamp(1.0, 16_384.0) as u64;
++      SHOWN.store(whole(size.0) << 32 | whole(size.1), Ordering::Release);
++      let laid = surface.lay(Scene {
++         window: stage.window,
++         clip:   stage.host,
++         at:     (
++            stage.host[0] as f32 + origin.0,
++            stage.host[1] as f32 + origin.1,
++         ),
++         scale:  (
++            size.0 / stage.source.0.max(1) as f32,
++            size.1 / stage.source.1.max(1) as f32,
++         ),
++         under:  stage.under,
++      });
++      match laid {
++         Ok(()) => {
++            if !std::mem::replace(&mut self.laid, true) {
++               crate::redraw::invalidate(&[Target::Wallpaper]);
++            }
++         },
++         Err(why) => {
++            let run = self.run;
++            self.leave();
++            send(Event::Lost(run, why));
++         },
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/video/frame.rs b/crates/runtime-desktop/src/video/frame.rs
+new file mode 100644
+index 00000000..438a5bab
+--- /dev/null
++++ b/crates/runtime-desktop/src/video/frame.rs
+@@ -0,0 +1,115 @@
++use std::{
++   ffi::c_void,
++   mem,
++   ptr,
++};
++
++use plumecord_themes::player::Bar;
++
++type Raw = *mut c_void;
++type Hr = i32;
++
++const NEAREST: u32 = 2;
++const GWL_EXSTYLE: i32 = -20;
++const WS_EX_NOREDIRECTIONBITMAP: isize = 0x0020_0000;
++const MOST_ADAPTERS: u32 = 16;
++const MOST_OUTPUTS: u32 = 32;
++const PQ_BT2020: u32 = 12;
++static FACTORY: [u8; 16] = [
++   0x78, 0xAE, 0x0A, 0x77, 0x6F, 0xF2, 0xBA, 0x4D, 0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87,
++];
++static OUTPUT: [u8; 16] = [
++   0xE8, 0x46, 0x83, 0x06, 0xEC, 0xAA, 0x84, 0x4B, 0xAD, 0xD7, 0x13, 0x7F, 0x51, 0x3F, 0x77, 0xA1,
++];
++
++#[repr(C)]
++#[derive(Default)]
++struct About {
++   name:     [u64; 8],
++   desktop:  [i32; 4],
++   attached: i32,
++   rotation: u32,
++   monitor:  isize,
++   bits:     u32,
++   color:    u32,
++   light:    [f32; 11],
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn IsWindow(window: isize) -> i32;
++   fn MonitorFromWindow(window: isize, flags: u32) -> isize;
++   fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
++}
++
++#[link(name = "dxgi", kind = "raw-dylib")]
++unsafe extern "system" {
++   fn CreateDXGIFactory1(iid: *const [u8; 16], out: *mut Raw) -> Hr;
++}
++
++struct Com(Raw);
++
++impl Com {
++   fn made(call: impl FnOnce(*mut Raw) -> Hr) -> Option<Self> {
++      let mut raw = ptr::null_mut();
++      (call(&raw mut raw) >= 0 && !raw.is_null()).then(|| Self(raw))
++   }
++
++   unsafe fn slot<F: Copy>(&self, index: usize) -> F {
++      unsafe {
++         let table = *self.0.cast::<*const *mut c_void>();
++         mem::transmute_copy::<*mut c_void, F>(&*table.add(index))
++      }
++   }
++
++   fn child(&self, slot: usize, at: u32) -> Option<Self> {
++      let list: unsafe extern "system" fn(Raw, u32, *mut Raw) -> Hr = unsafe { self.slot(slot) };
++      Self::made(|out| unsafe { list(self.0, at, out) })
++   }
++}
++
++impl Drop for Com {
++   fn drop(&mut self) {
++      unsafe {
++         let release: unsafe extern "system" fn(Raw) -> u32 = self.slot(2);
++         release(self.0);
++      }
++   }
++}
++
++fn about(output: &Com) -> Option<About> {
++   let query: unsafe extern "system" fn(Raw, *const [u8; 16], *mut Raw) -> Hr =
++      unsafe { output.slot(0) };
++   let output = Com::made(|out| unsafe { query(output.0, &raw const OUTPUT, out) })?;
++   let mut about = About::default();
++   let read: unsafe extern "system" fn(Raw, *mut About) -> Hr = unsafe { output.slot(27) };
++   (unsafe { read(output.0, &raw mut about) } >= 0).then_some(about)
++}
++
++fn color(monitor: isize) -> Option<u32> {
++   let factory = Com::made(|out| unsafe { CreateDXGIFactory1(&raw const FACTORY, out) })?;
++   (0..MOST_ADAPTERS)
++      .map_while(|at| factory.child(12, at))
++      .flat_map(|adapter| {
++         (0..MOST_OUTPUTS)
++            .map_while(|at| adapter.child(7, at))
++            .collect::<Vec<_>>()
++      })
++      .filter_map(|output| about(&output))
++      .find(|about| about.monitor == monitor)
++      .map(|about| about.color)
++}
++
++pub fn bar(window: isize) -> Option<Bar> {
++   if unsafe { IsWindow(window) } == 0 {
++      return None;
++   }
++   if unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } & WS_EX_NOREDIRECTIONBITMAP == 0 {
++      return Some(Bar::Plain);
++   }
++   match color(unsafe { MonitorFromWindow(window, NEAREST) }) {
++      Some(PQ_BT2020) => Some(Bar::Hdr),
++      Some(_) => None,
++      None => Some(Bar::Unknown),
++   }
++}
+diff --git a/crates/runtime-desktop/src/video/launch.rs b/crates/runtime-desktop/src/video/launch.rs
+new file mode 100644
+index 00000000..8b38d04f
+--- /dev/null
++++ b/crates/runtime-desktop/src/video/launch.rs
+@@ -0,0 +1,351 @@
++use std::{
++   ffi::c_void,
++   fs::File,
++   io,
++   mem,
++   os::windows::{
++      ffi::OsStrExt as _,
++      io::{
++         AsRawHandle as _,
++         FromRawHandle as _,
++      },
++   },
++   path::Path,
++   ptr,
++};
++
++use plumecord_themes::player::PLAYER_ARG;
++
++type Handle = *mut c_void;
++
++const EXTENDED_STARTUP: u32 = 0x0008_0000;
++const NO_WINDOW: u32 = 0x0800_0000;
++const BELOW_NORMAL: u32 = 0x4000;
++const USE_HANDLES: u32 = 0x100;
++const INHERIT: u32 = 1;
++const READ_FILE: u32 = 0x0012_0089;
++const SAME_ACCESS: u32 = 2;
++const HANDLE_LIST: usize = 0x0002_0002;
++const MITIGATIONS: usize = 0x0002_0007;
++const JOB_LIST: usize = 0x0002_000D;
++const CHILD_POLICY: usize = 0x0002_000E;
++const NO_CHILDREN: u32 = 1;
++const NO_EXTENSION_POINTS: u64 = 1 << 32;
++const NO_REMOTE_IMAGES: u64 = 1 << 52;
++const NO_LOW_IMAGES: u64 = 1 << 56;
++const JOB_ACCOUNTING: i32 = 1;
++const JOB_EXTENDED_LIMITS: i32 = 9;
++const KILL_ON_CLOSE: u32 = 0x2000;
++const LIMIT_FLAGS: usize = 16;
++const LIMITS: usize = 144;
++
++#[repr(C)]
++struct Security {
++   size:       u32,
++   descriptor: *mut c_void,
++   inherit:    i32,
++}
++
++#[repr(C)]
++struct Startup {
++   size:       u32,
++   reserved:   *mut u16,
++   desktop:    *mut u16,
++   title:      *mut u16,
++   place:      [u32; 7],
++   flags:      u32,
++   show:       u16,
++   extra:      u16,
++   extra_data: *mut u8,
++   input:      Handle,
++   output:     Handle,
++   error:      Handle,
++   attributes: *mut c_void,
++}
++
++#[repr(C)]
++struct Made {
++   handle:    Handle,
++   thread:    Handle,
++   id:        u32,
++   thread_id: u32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Accounting {
++   user:       i64,
++   kernel:     i64,
++   period:     [i64; 2],
++   faults:     u32,
++   total:      u32,
++   active:     u32,
++   terminated: u32,
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn CreatePipe(
++      read: *mut Handle,
++      write: *mut Handle,
++      security: *const Security,
++      size: u32,
++   ) -> i32;
++   fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
++   fn GetCurrentProcess() -> Handle;
++   fn DuplicateHandle(
++      from: Handle,
++      handle: Handle,
++      into: Handle,
++      out: *mut Handle,
++      access: u32,
++      inherit: i32,
++      options: u32,
++   ) -> i32;
++   fn CreateJobObjectW(security: *const Security, name: *const u16) -> Handle;
++   fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: u32) -> i32;
++   fn QueryInformationJobObject(
++      job: Handle,
++      class: i32,
++      info: *mut c_void,
++      len: u32,
++      used: *mut u32,
++   ) -> i32;
++   fn InitializeProcThreadAttributeList(
++      list: *mut c_void,
++      count: u32,
++      flags: u32,
++      size: *mut usize,
++   ) -> i32;
++   fn UpdateProcThreadAttribute(
++      list: *mut c_void,
++      flags: u32,
++      attribute: usize,
++      value: *const c_void,
++      size: usize,
++      previous: *mut c_void,
++      used: *mut usize,
++   ) -> i32;
++   fn DeleteProcThreadAttributeList(list: *mut c_void);
++   fn CreateProcessW(
++      name: *const u16,
++      command: *mut u16,
++      process: *const Security,
++      thread: *const Security,
++      inherit: i32,
++      flags: u32,
++      environment: *const c_void,
++      folder: *const u16,
++      startup: *const Startup,
++      out: *mut Made,
++   ) -> i32;
++   fn WaitForSingleObject(handle: Handle, wait: u32) -> u32;
++   fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
++   fn CloseHandle(handle: Handle) -> i32;
++}
++
++#[derive(Debug)]
++pub struct Owned(usize);
++
++impl Owned {
++   pub fn new(handle: *mut c_void) -> Option<Self> {
++      (!handle.is_null()).then(|| Self(handle.expose_provenance()))
++   }
++
++   pub const fn raw(&self) -> *mut c_void {
++      ptr::with_exposed_provenance_mut(self.0)
++   }
++}
++
++impl Drop for Owned {
++   fn drop(&mut self) {
++      unsafe { CloseHandle(self.raw()) };
++   }
++}
++
++#[derive(Debug)]
++pub struct Child {
++   pub id:      u32,
++   pub input:   Option<File>,
++   pub reports: Option<File>,
++   process:     Owned,
++   job:         Owned,
++}
++
++fn failed<T>() -> io::Result<T> {
++   Err(io::Error::last_os_error())
++}
++
++fn pipe(child_reads: bool) -> io::Result<(Owned, File)> {
++   let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
++   if unsafe { CreatePipe(&raw mut read, &raw mut write, ptr::null(), 0) } == 0 {
++      return failed();
++   }
++   let (theirs, ours) = if child_reads {
++      (read, write)
++   } else {
++      (write, read)
++   };
++   let ours = unsafe { File::from_raw_handle(ours) };
++   let theirs = Owned::new(theirs).ok_or_else(io::Error::last_os_error)?;
++   if unsafe { SetHandleInformation(theirs.raw(), INHERIT, INHERIT) } == 0 {
++      return failed();
++   }
++   Ok((theirs, ours))
++}
++
++fn lent(handle: *mut c_void, access: u32, options: u32) -> io::Result<Owned> {
++   let mut out = ptr::null_mut();
++   let us = unsafe { GetCurrentProcess() };
++   if unsafe { DuplicateHandle(us, handle, us, &raw mut out, access, 1, options) } == 0 {
++      return failed();
++   }
++   Owned::new(out).ok_or_else(io::Error::last_os_error)
++}
++
++fn job() -> io::Result<Owned> {
++   let job = Owned::new(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) })
++      .ok_or_else(io::Error::last_os_error)?;
++   let mut limits = [0_u64; LIMITS / 8];
++   limits[LIMIT_FLAGS / 8] = u64::from(KILL_ON_CLOSE);
++   let set = unsafe {
++      SetInformationJobObject(
++         job.raw(),
++         JOB_EXTENDED_LIMITS,
++         limits.as_ptr().cast(),
++         u32::try_from(LIMITS).unwrap_or(0),
++      )
++   };
++   if set == 0 { failed() } else { Ok(job) }
++}
++
++struct Attributes(Vec<usize>);
++
++impl Attributes {
++   fn new(count: u32) -> io::Result<Self> {
++      let mut size = 0;
++      unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &raw mut size) };
++      let mut list = vec![0_usize; size.div_ceil(size_of::<usize>()).max(1)];
++      let made = unsafe {
++         InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), count, 0, &raw mut size)
++      };
++      if made == 0 { failed() } else { Ok(Self(list)) }
++   }
++
++   fn set<T>(&mut self, attribute: usize, value: &[T]) -> io::Result<()> {
++      let set = unsafe {
++         UpdateProcThreadAttribute(
++            self.0.as_mut_ptr().cast(),
++            0,
++            attribute,
++            value.as_ptr().cast(),
++            mem::size_of_val(value),
++            ptr::null_mut(),
++            ptr::null_mut(),
++         )
++      };
++      if set == 0 { failed() } else { Ok(()) }
++   }
++}
++
++impl Drop for Attributes {
++   fn drop(&mut self) {
++      unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
++   }
++}
++
++pub fn start(helper: &Path, file: &File, surface: &Owned) -> io::Result<Child> {
++   let (input, tell) = pipe(true)?;
++   let (output, reports) = pipe(false)?;
++   let file = lent(file.as_raw_handle(), READ_FILE, 0)?;
++   let surface = lent(surface.raw(), 0, SAME_ACCESS)?;
++   let job = job()?;
++   let handles = [input.raw(), output.raw(), file.raw(), surface.raw()];
++   let jobs = [job.raw()];
++   let mut attributes = Attributes::new(4)?;
++   attributes.set(HANDLE_LIST, &handles)?;
++   attributes.set(JOB_LIST, &jobs)?;
++   let mitigations = [NO_EXTENSION_POINTS | NO_REMOTE_IMAGES | NO_LOW_IMAGES];
++   attributes.set(MITIGATIONS, &mitigations)?;
++   let children = [NO_CHILDREN];
++   attributes.set(CHILD_POLICY, &children)?;
++   let startup = Startup {
++      size:       u32::try_from(size_of::<Startup>()).unwrap_or(0),
++      reserved:   ptr::null_mut(),
++      desktop:    ptr::null_mut(),
++      title:      ptr::null_mut(),
++      place:      [0; 7],
++      flags:      USE_HANDLES,
++      show:       0,
++      extra:      0,
++      extra_data: ptr::null_mut(),
++      input:      input.raw(),
++      output:     output.raw(),
++      error:      ptr::null_mut(),
++      attributes: attributes.0.as_mut_ptr().cast(),
++   };
++   let name: Vec<u16> = helper.as_os_str().encode_wide().chain([0]).collect();
++   let mut command: Vec<u16> = std::iter::once(u16::from(b'"'))
++      .chain(helper.as_os_str().encode_wide())
++      .chain(format!("\" {PLAYER_ARG} {} {}\0", file.0, surface.0).encode_utf16())
++      .collect();
++   let mut made = Made {
++      handle:    ptr::null_mut(),
++      thread:    ptr::null_mut(),
++      id:        0,
++      thread_id: 0,
++   };
++   let started = unsafe {
++      CreateProcessW(
++         name.as_ptr(),
++         command.as_mut_ptr(),
++         ptr::null(),
++         ptr::null(),
++         1,
++         EXTENDED_STARTUP | NO_WINDOW | BELOW_NORMAL,
++         ptr::null(),
++         ptr::null(),
++         &raw const startup,
++         &raw mut made,
++      )
++   };
++   if started == 0 {
++      return failed();
++   }
++   unsafe { CloseHandle(made.thread) };
++   Ok(Child {
++      id: made.id,
++      input: Some(tell),
++      reports: Some(reports),
++      process: Owned::new(made.handle).ok_or_else(io::Error::last_os_error)?,
++      job,
++   })
++}
++
++impl Child {
++   pub fn ended(&self) -> Option<i32> {
++      if unsafe { WaitForSingleObject(self.process.raw(), 0) } != 0 {
++         return None;
++      }
++      let mut code = 0;
++      unsafe { GetExitCodeProcess(self.process.raw(), &raw mut code) };
++      Some(code.cast_signed())
++   }
++
++   pub fn busy(&self) -> Option<std::time::Duration> {
++      let mut used = Accounting::default();
++      let read = unsafe {
++         QueryInformationJobObject(
++            self.job.raw(),
++            JOB_ACCOUNTING,
++            (&raw mut used).cast(),
++            u32::try_from(size_of::<Accounting>()).unwrap_or(0),
++            ptr::null_mut(),
++         )
++      };
++      (read != 0).then(|| {
++         let ticks = u64::try_from(used.user + used.kernel).unwrap_or(0);
++         std::time::Duration::from_nanos(ticks * 100)
++      })
++   }
++}
+diff --git a/crates/runtime-desktop/src/video/none.rs b/crates/runtime-desktop/src/video/none.rs
+new file mode 100644
+index 00000000..40f9d3a8
+--- /dev/null
++++ b/crates/runtime-desktop/src/video/none.rs
+@@ -0,0 +1,17 @@
++use std::path::PathBuf;
++
++#[expect(dead_code, reason = "only Windows plays videos")]
++pub struct Want {
++   pub sha:  String,
++   pub path: Option<PathBuf>,
++}
++
++pub const fn covering() -> bool {
++   false
++}
++
++pub const fn trouble(_: &str) -> Option<&'static str> {
++   None
++}
++
++pub fn follow(_: Option<Want>) {}
+diff --git a/crates/runtime-desktop/src/video/surface.rs b/crates/runtime-desktop/src/video/surface.rs
+new file mode 100644
+index 00000000..ea02abe8
+--- /dev/null
++++ b/crates/runtime-desktop/src/video/surface.rs
+@@ -0,0 +1,410 @@
++use std::{
++   cell::RefCell,
++   collections::HashMap,
++   ffi::c_void,
++   mem,
++   ptr,
++};
++
++use super::launch::Owned;
++
++type Raw = *mut c_void;
++type Hr = i32;
++pub type Box4 = [i32; 4];
++
++const CLASS: &str = "PlumecordVideoWallpaper";
++const TITLE: &str = "Plumecord video wallpaper";
++const WS_CHILD: u32 = 0x4000_0000;
++const WS_DISABLED: u32 = 0x0800_0000;
++const WS_EX_LAYERED: u32 = 0x0008_0000;
++const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
++const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
++const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
++const LWA_ALPHA: u32 = 2;
++const HWND_BOTTOM: isize = 1;
++const SWP_NOACTIVATE: u32 = 0x0010;
++const SWP_SHOWWINDOW: u32 = 0x0040;
++const WM_DESTROY: u32 = 0x0002;
++const WM_PAINT: u32 = 0x000F;
++const WM_ERASEBKGND: u32 = 0x0014;
++const WM_NCHITTEST: u32 = 0x0084;
++const WM_TIMER: u32 = 0x0113;
++const WM_CHECK: u32 = 0x8001;
++const LEAVE_AFTER: u32 = 300;
++const HTTRANSPARENT: isize = -1;
++const CLASS_EXISTS: u32 = 1410;
++const SURFACE_ACCESS: u32 = 3;
++static DEVICE: [u8; 16] = [
++   0x3A, 0xA9, 0x7E, 0xC3, 0xAA, 0xE7, 0x0D, 0x45, 0xB1, 0x6F, 0x97, 0x46, 0xCB, 0x04, 0x07, 0xF3,
++];
++const LINEAR: u32 = 1;
++const HARD_EDGE: u32 = 1;
++
++#[repr(C)]
++struct WindowClass {
++   size:       u32,
++   style:      u32,
++   proc:       unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
++   extra:      i32,
++   own_extra:  i32,
++   instance:   *mut c_void,
++   icon:       isize,
++   cursor:     isize,
++   background: isize,
++   menu:       *const u16,
++   name:       *const u16,
++   small_icon: isize,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Paint {
++   context:  isize,
++   erase:    i32,
++   rect:     Box4,
++   restore:  i32,
++   update:   i32,
++   reserved: [u8; 32],
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn RegisterClassExW(class: *const WindowClass) -> u16;
++   fn CreateWindowExW(
++      ex: u32,
++      class: *const u16,
++      title: *const u16,
++      style: u32,
++      x: i32,
++      y: i32,
++      width: i32,
++      height: i32,
++      parent: isize,
++      menu: isize,
++      instance: *mut c_void,
++      param: *const c_void,
++   ) -> isize;
++   fn SetLayeredWindowAttributes(window: isize, key: u32, alpha: u8, flags: u32) -> i32;
++   fn SetWindowPos(
++      window: isize,
++      after: isize,
++      x: i32,
++      y: i32,
++      width: i32,
++      height: i32,
++      flags: u32,
++   ) -> i32;
++   fn IsWindow(window: isize) -> i32;
++   fn PostMessageW(window: isize, message: u32, wparam: usize, lparam: isize) -> i32;
++   fn SetTimer(
++      window: isize,
++      id: usize,
++      after: u32,
++      call: Option<unsafe extern "system" fn(isize, u32, usize, u32)>,
++   ) -> usize;
++   fn DestroyWindow(window: isize) -> i32;
++   fn DefWindowProcW(window: isize, message: u32, wparam: usize, lparam: isize) -> isize;
++   fn InvalidateRect(window: isize, rect: *const c_void, erase: i32) -> i32;
++   fn UpdateWindow(window: isize) -> i32;
++   fn BeginPaint(window: isize, paint: *mut Paint) -> isize;
++   fn EndPaint(window: isize, paint: *const Paint) -> i32;
++   fn FillRect(context: isize, rect: *const Box4, brush: isize) -> i32;
++}
++
++#[link(name = "gdi32")]
++unsafe extern "system" {
++   fn CreateSolidBrush(color: u32) -> isize;
++   fn DeleteObject(object: isize) -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn GetModuleHandleW(name: *const u16) -> *mut c_void;
++   fn GetLastError() -> u32;
++}
++
++#[link(name = "dcomp", kind = "raw-dylib")]
++unsafe extern "system" {
++   fn DCompositionCreateDevice3(rendering: Raw, iid: *const [u8; 16], out: *mut Raw) -> Hr;
++   fn DCompositionCreateSurfaceHandle(access: u32, security: *const c_void, out: *mut Raw) -> Hr;
++}
++
++struct Com(Raw);
++
++impl Com {
++   unsafe fn slot<F: Copy>(&self, index: usize) -> F {
++      unsafe {
++         let table = *self.0.cast::<*const *mut c_void>();
++         mem::transmute_copy::<*mut c_void, F>(&*table.add(index))
++      }
++   }
++}
++
++impl Drop for Com {
++   fn drop(&mut self) {
++      unsafe {
++         let release: unsafe extern "system" fn(Raw) -> u32 = self.slot(2);
++         release(self.0);
++      }
++   }
++}
++
++fn made(what: &str, call: impl FnOnce(*mut Raw) -> Hr) -> Result<Com, String> {
++   let mut raw = ptr::null_mut();
++   let result = call(&raw mut raw);
++   if result < 0 || raw.is_null() {
++      return Err(format!("{what} failed with {result:#010x}"));
++   }
++   Ok(Com(raw))
++}
++
++fn done(what: &str, result: Hr) -> Result<(), String> {
++   if result < 0 {
++      Err(format!("{what} failed with {result:#010x}"))
++   } else {
++      Ok(())
++   }
++}
++
++pub fn handle() -> Result<Owned, String> {
++   let mut raw = ptr::null_mut();
++   done("DCompositionCreateSurfaceHandle", unsafe {
++      DCompositionCreateSurfaceHandle(SURFACE_ACCESS, ptr::null(), &raw mut raw)
++   })?;
++   Owned::new(raw).ok_or_else(|| "DCompositionCreateSurfaceHandle gave nothing".to_owned())
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct Scene {
++   pub window: (i32, i32),
++   pub clip:   Box4,
++   pub at:     (f32, f32),
++   pub scale:  (f32, f32),
++   pub under:  Vec<(Box4, u32)>,
++}
++
++pub struct Surface {
++   pub window: isize,
++   scene:      Scene,
++   root:       Com,
++   picture:    Com,
++   _content:   Com,
++   _target:    Com,
++   device:     Com,
++}
++
++thread_local! {
++   static UNDER: RefCell<HashMap<isize, Vec<(Box4, u32)>>> = RefCell::default();
++}
++
++fn wide(text: &str) -> Vec<u16> {
++   text.encode_utf16().chain([0]).collect()
++}
++
++fn paint(window: isize) {
++   let mut paint = Paint::default();
++   let context = unsafe { BeginPaint(window, &raw mut paint) };
++   let _ = UNDER.try_with(|under| {
++      if let Ok(under) = under.try_borrow()
++         && let Some(fills) = under.get(&window)
++      {
++         for (bounds, color) in fills {
++            unsafe {
++               let brush = CreateSolidBrush(*color);
++               FillRect(context, &raw const *bounds, brush);
++               DeleteObject(brush);
++            }
++         }
++      }
++   });
++   unsafe { EndPaint(window, &raw const paint) };
++}
++
++unsafe extern "system" fn proc(window: isize, message: u32, wparam: usize, lparam: isize) -> isize {
++   match message {
++      WM_NCHITTEST => HTTRANSPARENT,
++      WM_ERASEBKGND => 1,
++      WM_PAINT => {
++         paint(window);
++         0
++      },
++      WM_CHECK => {
++         super::check();
++         0
++      },
++      WM_TIMER => {
++         super::expire();
++         0
++      },
++      WM_DESTROY => {
++         let _ = UNDER.try_with(|under| under.try_borrow_mut().map(|mut all| all.remove(&window)));
++         0
++      },
++      _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
++   }
++}
++
++fn window(parent: isize) -> Result<isize, String> {
++   let name = wide(CLASS);
++   let title = wide(TITLE);
++   let instance = unsafe { GetModuleHandleW(ptr::null()) };
++   let class = WindowClass {
++      size: u32::try_from(size_of::<WindowClass>()).unwrap_or(0),
++      style: 0,
++      proc,
++      extra: 0,
++      own_extra: 0,
++      instance,
++      icon: 0,
++      cursor: 0,
++      background: 0,
++      menu: ptr::null(),
++      name: name.as_ptr(),
++      small_icon: 0,
++   };
++   if unsafe { RegisterClassExW(&raw const class) } == 0 {
++      let error = unsafe { GetLastError() };
++      if error != CLASS_EXISTS {
++         return Err(format!("RegisterClassExW failed with {error}"));
++      }
++   }
++   let child = unsafe {
++      CreateWindowExW(
++         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
++         name.as_ptr(),
++         title.as_ptr(),
++         WS_CHILD | WS_DISABLED,
++         0,
++         0,
++         1,
++         1,
++         parent,
++         0,
++         instance,
++         ptr::null(),
++      )
++   };
++   if child == 0 {
++      return Err(format!("CreateWindowExW failed with {}", unsafe {
++         GetLastError()
++      }));
++   }
++   unsafe { SetLayeredWindowAttributes(child, 0, 255, LWA_ALPHA) };
++   Ok(child)
++}
++
++pub fn check(window: isize) {
++   if window != 0 {
++      unsafe { PostMessageW(window, WM_CHECK, 0, 0) };
++   }
++}
++
++impl Surface {
++   pub fn new(parent: isize, handle: &Owned) -> Result<Self, String> {
++      let window = window(parent)?;
++      Self::dressed(window, handle).inspect_err(|_| {
++         unsafe { DestroyWindow(window) };
++      })
++   }
++
++   fn dressed(window: isize, handle: &Owned) -> Result<Self, String> {
++      let device = made("DCompositionCreateDevice3", |out| unsafe {
++         DCompositionCreateDevice3(ptr::null_mut(), &raw const DEVICE, out)
++      })?;
++      let visual = || {
++         let create: unsafe extern "system" fn(Raw, *mut Raw) -> Hr = unsafe { device.slot(7) };
++         made("CreateVisual", |out| unsafe { create(device.0, out) })
++      };
++      let target: unsafe extern "system" fn(Raw, isize, i32, *mut Raw) -> Hr =
++         unsafe { device.slot(6) };
++      let target = made("CreateTargetForHwnd", |out| unsafe {
++         target(device.0, window, 1, out)
++      })?;
++      let open: unsafe extern "system" fn(Raw, Raw, *mut Raw) -> Hr = unsafe { device.slot(10) };
++      let content = made("CreateSurfaceFromHandle", |out| unsafe {
++         open(device.0, handle.raw(), out)
++      })?;
++      let (root, picture) = (visual()?, visual()?);
++      unsafe {
++         let show: unsafe extern "system" fn(Raw, Raw) -> Hr = picture.slot(15);
++         done("SetContent", show(picture.0, content.0))?;
++         let smooth: unsafe extern "system" fn(Raw, u32) -> Hr = picture.slot(11);
++         smooth(picture.0, LINEAR);
++         let edge: unsafe extern "system" fn(Raw, u32) -> Hr = picture.slot(12);
++         edge(picture.0, HARD_EDGE);
++         let add: unsafe extern "system" fn(Raw, Raw, i32, Raw) -> Hr = root.slot(16);
++         done("AddVisual", add(root.0, picture.0, 1, ptr::null_mut()))?;
++         let plant: unsafe extern "system" fn(Raw, Raw) -> Hr = target.slot(3);
++         done("SetRoot", plant(target.0, root.0))?;
++      }
++      Ok(Self {
++         window,
++         scene: Scene::default(),
++         root,
++         picture,
++         _content: content,
++         _target: target,
++         device,
++      })
++   }
++
++   pub fn linger(&self) {
++      unsafe { SetTimer(self.window, 1, LEAVE_AFTER, None) };
++   }
++
++   pub fn alive(&self) -> bool {
++      unsafe { IsWindow(self.window) != 0 }
++   }
++
++   pub fn lay(&mut self, scene: Scene) -> Result<(), String> {
++      if self.scene == scene {
++         return Ok(());
++      }
++      if self.scene.window != scene.window {
++         let (width, height) = scene.window;
++         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
++         if unsafe { SetWindowPos(self.window, HWND_BOTTOM, 0, 0, width, height, flags) } == 0 {
++            return Err(format!("SetWindowPos failed with {}", unsafe {
++               GetLastError()
++            }));
++         }
++      }
++      if self.scene.window != scene.window || self.scene.under != scene.under {
++         let _ = UNDER.try_with(|under| {
++            under
++               .try_borrow_mut()
++               .map(|mut all| all.insert(self.window, scene.under.clone()))
++         });
++         unsafe {
++            InvalidateRect(self.window, ptr::null(), 0);
++            UpdateWindow(self.window);
++         }
++      }
++      #[expect(clippy::cast_precision_loss, reason = "a side of a window")]
++      let clip = scene.clip.map(|side| side as f32);
++      let matrix = [
++         scene.scale.0,
++         0.0,
++         0.0,
++         scene.scale.1,
++         scene.at.0,
++         scene.at.1,
++      ];
++      unsafe {
++         let cut: unsafe extern "system" fn(Raw, *const [f32; 4]) -> Hr = self.root.slot(14);
++         done("SetClip", cut(self.root.0, &raw const clip))?;
++         let place: unsafe extern "system" fn(Raw, *const [f32; 6]) -> Hr = self.picture.slot(8);
++         done("SetTransform", place(self.picture.0, &raw const matrix))?;
++         let commit: unsafe extern "system" fn(Raw) -> Hr = self.device.slot(3);
++         done("Commit", commit(self.device.0))?;
++      }
++      self.scene = scene;
++      Ok(())
++   }
++}
++
++impl Drop for Surface {
++   fn drop(&mut self) {
++      unsafe { DestroyWindow(self.window) };
++   }
++}
+diff --git a/crates/runtime-desktop/src/video/watch.rs b/crates/runtime-desktop/src/video/watch.rs
+new file mode 100644
+index 00000000..2168c761
+--- /dev/null
++++ b/crates/runtime-desktop/src/video/watch.rs
+@@ -0,0 +1,172 @@
++use std::ffi::c_void;
++
++use plumecord_themes::player::{
++   Pause,
++   Rect,
++   visible,
++};
++
++const CLOAKED: u32 = 14;
++const FRAME_BOUNDS: u32 = 9;
++const GWL_STYLE: i32 = -16;
++const GWL_EXSTYLE: i32 = -20;
++const WS_CAPTION: isize = 0x00C0_0000;
++const SEE_THROUGH: isize = 0x0008_0000 | 0x0000_0020 | 0x0020_0000;
++const NEAREST: u32 = 2;
++const DESKTOPS: [&str; 2] = ["Progman", "WorkerW"];
++
++#[repr(C)]
++#[derive(Default)]
++struct Monitor {
++   size:   u32,
++   bounds: [i32; 4],
++   work:   [i32; 4],
++   flags:  u32,
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn EnumWindows(each: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
++   fn EnumDisplayMonitors(
++      context: isize,
++      clip: *const [i32; 4],
++      each: unsafe extern "system" fn(isize, isize, *const [i32; 4], isize) -> i32,
++      data: isize,
++   ) -> i32;
++   fn GetForegroundWindow() -> isize;
++   fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
++   fn GetClassNameW(window: isize, name: *mut u16, max: i32) -> i32;
++   fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
++   fn GetWindowRect(window: isize, rect: *mut [i32; 4]) -> i32;
++   fn IsIconic(window: isize) -> i32;
++   fn IsZoomed(window: isize) -> i32;
++   fn IsWindowVisible(window: isize) -> i32;
++   fn MonitorFromWindow(window: isize, flags: u32) -> isize;
++   fn GetMonitorInfoW(monitor: isize, info: *mut Monitor) -> i32;
++}
++
++#[link(name = "dwmapi")]
++unsafe extern "system" {
++   fn DwmGetWindowAttribute(window: isize, kind: u32, data: *mut c_void, size: u32) -> i32;
++}
++
++const fn rect([left, top, right, bottom]: [i32; 4]) -> Rect {
++   Rect {
++      left,
++      top,
++      right,
++      bottom,
++   }
++}
++
++fn bounds(window: isize) -> Rect {
++   let mut out = [0; 4];
++   let read = unsafe { DwmGetWindowAttribute(window, FRAME_BOUNDS, (&raw mut out).cast(), 16) };
++   if read < 0 {
++      unsafe { GetWindowRect(window, &raw mut out) };
++   }
++   rect(out)
++}
++
++fn cloaked(window: isize) -> bool {
++   let mut out = 0_u32;
++   unsafe { DwmGetWindowAttribute(window, CLOAKED, (&raw mut out).cast(), 4) >= 0 && out != 0 }
++}
++
++struct Above {
++   window: isize,
++   found:  Vec<Rect>,
++}
++
++unsafe extern "system" fn above(window: isize, data: isize) -> i32 {
++   let above =
++      unsafe { &mut *std::ptr::with_exposed_provenance_mut::<Above>(data.cast_unsigned()) };
++   if window == above.window {
++      return 0;
++   }
++   let solid = unsafe {
++      IsWindowVisible(window) != 0
++         && IsIconic(window) == 0
++         && GetWindowLongPtrW(window, GWL_EXSTYLE) & SEE_THROUGH == 0
++   };
++   if solid && !cloaked(window) {
++      above.found.push(bounds(window));
++   }
++   1
++}
++
++unsafe extern "system" fn screen(_: isize, _: isize, at: *const [i32; 4], data: isize) -> i32 {
++   unsafe {
++      let all = &mut *std::ptr::with_exposed_provenance_mut::<Vec<Rect>>(data.cast_unsigned());
++      all.push(rect(*at));
++   }
++   1
++}
++
++fn covered(window: isize) -> bool {
++   let mut over = Above {
++      window,
++      found: Vec::new(),
++   };
++   let mut screens: Vec<Rect> = Vec::new();
++   unsafe {
++      EnumWindows(above, (&raw mut over).expose_provenance().cast_signed());
++      EnumDisplayMonitors(
++         0,
++         std::ptr::null(),
++         screen,
++         (&raw mut screens).expose_provenance().cast_signed(),
++      );
++   }
++   !screens.is_empty() && !visible(bounds(window), &screens, &over.found)
++}
++
++fn full_screen() -> bool {
++   let front = unsafe { GetForegroundWindow() };
++   if front == 0 {
++      return false;
++   }
++   let mut process = 0;
++   unsafe { GetWindowThreadProcessId(front, &raw mut process) };
++   if process == std::process::id() {
++      return false;
++   }
++   let mut class = [0_u16; 64];
++   let len = unsafe { GetClassNameW(front, class.as_mut_ptr(), 64) };
++   let class = String::from_utf16_lossy(&class[..usize::try_from(len).unwrap_or(0).min(64)]);
++   if DESKTOPS.contains(&class.as_str()) {
++      return false;
++   }
++   let framed = unsafe {
++      IsZoomed(front) != 0 && GetWindowLongPtrW(front, GWL_STYLE) & WS_CAPTION == WS_CAPTION
++   };
++   let mut info = Monitor {
++      size: u32::try_from(size_of::<Monitor>()).unwrap_or(0),
++      ..Monitor::default()
++   };
++   let read = unsafe { GetMonitorInfoW(MonitorFromWindow(front, NEAREST), &raw mut info) };
++   !framed && read != 0 && bounds(front).holds(rect(info.bounds))
++}
++
++pub fn pause(window: isize) -> Option<Pause> {
++   let (battery, animations) = crate::wallpaper::power();
++   if window == 0 || unsafe { IsWindowVisible(window) } == 0 || cloaked(window) {
++      return Some(Pause::Hidden);
++   }
++   if unsafe { IsIconic(window) } != 0 {
++      return Some(Pause::Minimized);
++   }
++   if !animations {
++      return Some(Pause::Animations);
++   }
++   if battery {
++      return Some(Pause::Battery);
++   }
++   if full_screen() {
++      return Some(Pause::FullScreen);
++   }
++   if covered(window) {
++      return Some(Pause::Covered);
++   }
++   crate::modal::settings_cover().then_some(Pause::Settings)
++}
+diff --git a/crates/runtime-desktop/src/video_probe.rs b/crates/runtime-desktop/src/video_probe.rs
+deleted file mode 100644
+index 925a6b12..00000000
+--- a/crates/runtime-desktop/src/video_probe.rs
++++ /dev/null
+@@ -1,289 +0,0 @@
+-use std::{
+-   cell::Cell,
+-   ffi::c_void,
+-   ptr,
+-   sync::OnceLock,
+-};
+-
+-const CLASS: &str = "PlumecordVideoWallpaper";
+-const WS_CHILD: u32 = 0x4000_0000;
+-const WS_VISIBLE: u32 = 0x1000_0000;
+-const WS_DISABLED: u32 = 0x0800_0000;
+-const WS_EX_LAYERED: u32 = 0x0008_0000;
+-const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+-const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+-const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
+-const LWA_ALPHA: u32 = 2;
+-const HWND_BOTTOM: isize = 1;
+-const SWP_NOACTIVATE: u32 = 0x0010;
+-const WM_DESTROY: u32 = 0x0002;
+-const WM_NCHITTEST: u32 = 0x0084;
+-const HTTRANSPARENT: isize = -1;
+-const MAGENTA: u32 = 0x00FF_00FF;
+-const CLASS_EXISTS: u32 = 1410;
+-
+-#[repr(C)]
+-#[derive(Default)]
+-struct Rect {
+-   left:   i32,
+-   top:    i32,
+-   right:  i32,
+-   bottom: i32,
+-}
+-
+-#[repr(C)]
+-struct WindowClass {
+-   size:       u32,
+-   style:      u32,
+-   proc:       unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+-   extra:      i32,
+-   own_extra:  i32,
+-   instance:   *mut c_void,
+-   icon:       isize,
+-   cursor:     isize,
+-   background: isize,
+-   menu:       *const u16,
+-   name:       *const u16,
+-   small_icon: isize,
+-}
+-
+-#[link(name = "user32")]
+-unsafe extern "system" {
+-   fn EnumThreadWindows(
+-      thread: u32,
+-      cb: unsafe extern "system" fn(isize, isize) -> i32,
+-      data: isize,
+-   ) -> i32;
+-   fn GetClassNameW(window: isize, name: *mut u16, max: i32) -> i32;
+-   fn GetClientRect(window: isize, rect: *mut Rect) -> i32;
+-   fn IsWindow(window: isize) -> i32;
+-   fn IsWindowVisible(window: isize) -> i32;
+-   fn RegisterClassExW(class: *const WindowClass) -> u16;
+-   fn CreateWindowExW(
+-      ex: u32,
+-      class: *const u16,
+-      title: *const u16,
+-      style: u32,
+-      x: i32,
+-      y: i32,
+-      width: i32,
+-      height: i32,
+-      parent: isize,
+-      menu: isize,
+-      instance: *mut c_void,
+-      param: *const c_void,
+-   ) -> isize;
+-   fn SetLayeredWindowAttributes(window: isize, key: u32, alpha: u8, flags: u32) -> i32;
+-   fn SetWindowPos(
+-      window: isize,
+-      after: isize,
+-      x: i32,
+-      y: i32,
+-      width: i32,
+-      height: i32,
+-      flags: u32,
+-   ) -> i32;
+-   fn DestroyWindow(window: isize) -> i32;
+-   fn DefWindowProcW(window: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+-}
+-
+-#[link(name = "gdi32")]
+-unsafe extern "system" {
+-   fn CreateSolidBrush(color: u32) -> isize;
+-}
+-
+-#[link(name = "kernel32")]
+-unsafe extern "system" {
+-   fn GetCurrentThreadId() -> u32;
+-   fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+-   fn GetLastError() -> u32;
+-}
+-
+-#[derive(Clone, Copy, Default)]
+-struct Probe {
+-   parent: isize,
+-   child:  isize,
+-   size:   (i32, i32),
+-   failed: bool,
+-}
+-
+-thread_local! {
+-   static PROBE: Cell<Probe> = Cell::new(Probe::default());
+-}
+-
+-pub fn on() -> bool {
+-   static ON: OnceLock<bool> = OnceLock::new();
+-   *ON.get_or_init(|| std::env::var_os("PLUMECORD_VIDEO_PROBE").is_some_and(|value| value == "1"))
+-}
+-
+-fn wide(text: &str) -> Vec<u16> {
+-   text.encode_utf16().chain([0]).collect()
+-}
+-
+-fn client(window: isize) -> Option<(i32, i32)> {
+-   let mut rect = Rect::default();
+-   if window == 0 || unsafe { GetClientRect(window, &raw mut rect) } == 0 {
+-      return None;
+-   }
+-   Some((rect.right - rect.left, rect.bottom - rect.top)).filter(|&(w, h)| w > 0 && h > 0)
+-}
+-
+-unsafe extern "system" fn largest(window: isize, data: isize) -> i32 {
+-   let best = unsafe { &mut *(data as *mut (isize, i64)) };
+-   let mut class = [0u16; 32];
+-   let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), 32) };
+-   let zed = usize::try_from(len).is_ok_and(|len| {
+-      class[..len.min(32)]
+-         .iter()
+-         .copied()
+-         .eq("Zed::Window".encode_utf16())
+-   });
+-   if zed
+-      && unsafe { IsWindowVisible(window) } != 0
+-      && let Some((width, height)) = client(window)
+-   {
+-      let area = i64::from(width) * i64::from(height);
+-      if area > best.1 {
+-         *best = (window, area);
+-      }
+-   }
+-   1
+-}
+-
+-fn main_window() -> isize {
+-   let mut best = (0isize, 0i64);
+-   unsafe {
+-      EnumThreadWindows(
+-         GetCurrentThreadId(),
+-         largest,
+-         (&raw mut best).addr().cast_signed(),
+-      );
+-   }
+-   best.0
+-}
+-
+-unsafe extern "system" fn proc(window: isize, message: u32, wparam: usize, lparam: isize) -> isize {
+-   match message {
+-      WM_NCHITTEST => HTTRANSPARENT,
+-      WM_DESTROY => {
+-         log::info!("video probe: destroyed {window:#x}");
+-         0
+-      },
+-      _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+-   }
+-}
+-
+-fn create(parent: isize, (width, height): (i32, i32)) -> Result<isize, String> {
+-   let name = wide(CLASS);
+-   let instance = unsafe { GetModuleHandleW(ptr::null()) };
+-   let class = WindowClass {
+-      size: u32::try_from(size_of::<WindowClass>()).unwrap_or(0),
+-      style: 0,
+-      proc,
+-      extra: 0,
+-      own_extra: 0,
+-      instance,
+-      icon: 0,
+-      cursor: 0,
+-      background: unsafe { CreateSolidBrush(MAGENTA) },
+-      menu: ptr::null(),
+-      name: name.as_ptr(),
+-      small_icon: 0,
+-   };
+-   if unsafe { RegisterClassExW(&raw const class) } == 0 {
+-      let error = unsafe { GetLastError() };
+-      if error != CLASS_EXISTS {
+-         return Err(format!("RegisterClassExW failed with {error}"));
+-      }
+-   }
+-   let title = wide("Plumecord video probe");
+-   let child = unsafe {
+-      CreateWindowExW(
+-         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
+-         name.as_ptr(),
+-         title.as_ptr(),
+-         WS_CHILD | WS_VISIBLE | WS_DISABLED,
+-         0,
+-         0,
+-         width,
+-         height,
+-         parent,
+-         0,
+-         instance,
+-         ptr::null(),
+-      )
+-   };
+-   if child == 0 {
+-      return Err(format!("CreateWindowExW failed with {}", unsafe {
+-         GetLastError()
+-      }));
+-   }
+-   let placed = unsafe {
+-      SetLayeredWindowAttributes(child, 0, 255, LWA_ALPHA) != 0
+-         && SetWindowPos(child, HWND_BOTTOM, 0, 0, width, height, SWP_NOACTIVATE) != 0
+-   };
+-   if !placed {
+-      let error = unsafe { GetLastError() };
+-      unsafe { DestroyWindow(child) };
+-      return Err(format!("placing the child failed with {error}"));
+-   }
+-   Ok(child)
+-}
+-
+-pub fn follow() {
+-   if !on() {
+-      return;
+-   }
+-   let Ok(mut probe) = PROBE.try_with(Cell::get) else {
+-      return;
+-   };
+-   if probe.failed {
+-      return;
+-   }
+-   if unsafe { IsWindow(probe.parent) } == 0 {
+-      probe = Probe {
+-         parent: main_window(),
+-         ..Probe::default()
+-      };
+-   }
+-   let Some(size) = client(probe.parent) else {
+-      let _ = PROBE.try_with(|cell| cell.set(probe));
+-      return;
+-   };
+-   if probe.child == 0 || unsafe { IsWindow(probe.child) } == 0 {
+-      match create(probe.parent, size) {
+-         Ok(child) => {
+-            log::info!(
+-               "video probe: created {child:#x} under {:#x} at {}x{}",
+-               probe.parent,
+-               size.0,
+-               size.1
+-            );
+-            probe.child = child;
+-         },
+-         Err(error) => {
+-            log::warn!(
+-               "video probe: {error}, parent {:#x} at {}x{}",
+-               probe.parent,
+-               size.0,
+-               size.1
+-            );
+-            probe.failed = true;
+-         },
+-      }
+-   } else if probe.size != size {
+-      unsafe {
+-         SetWindowPos(
+-            probe.child,
+-            HWND_BOTTOM,
+-            0,
+-            0,
+-            size.0,
+-            size.1,
+-            SWP_NOACTIVATE,
+-         )
+-      };
+-   }
+-   probe.size = size;
+-   let _ = PROBE.try_with(|cell| cell.set(probe));
+-}
+diff --git a/crates/runtime-desktop/src/wallpaper.rs b/crates/runtime-desktop/src/wallpaper.rs
+index 0cd05f82..f05d895c 100644
+--- a/crates/runtime-desktop/src/wallpaper.rs
++++ b/crates/runtime-desktop/src/wallpaper.rs
+@@ -33,11 +33,15 @@ use plumecord_themes::{
+    compile::{
+       Painted,
+       painted,
++      plays,
+       wallpaper_host,
+       wallpaper_surfaces,
+    },
+    framing::Framing,
+-   store::Dirs,
++   store::{
++      self,
++      Dirs,
++   },
+    theme::{
+       Area,
+       Fit,
+@@ -64,6 +68,11 @@ use crate::{
+    notices,
+    redraw::Target,
+ };
++#[cfg(windows)]
++use crate::elements::under::{
++   self,
++   Below,
++};
+ 
+ pub const PREFIX: &str = "sunbird/wallpaper/";
+ pub const THUMBS: &str = "sunbird/thumb/";
+@@ -486,6 +495,43 @@ impl State {
+       })
+    }
+ 
++   #[cfg(windows)]
++   fn owns(&self, id: f32) -> bool {
++      self
++         .holder
++         .is_some_and(|(holder, _)| under::id(holder).to_bits() == id.to_bits())
++   }
++
++   #[cfg(windows)]
++   fn stage(
++      &self,
++      layer: [f32; 4],
++      source: (u32, u32),
++      below: &[Below],
++   ) -> Option<crate::video::Stage> {
++      let (fit, framing) = self.framing()?;
++      let size = self.window?.size;
++      let area = self.area()?;
++      let pair = |(width, height): (u32, u32)| (float(width), float(height));
++      let whole = |[x, y, width, height]: [f32; 4]| [x, y, x + width, y + height].map(edge);
++      Some(crate::video::Stage {
++         window: (size.0.cast_signed(), size.1.cast_signed()),
++         host: whole(layer),
++         placed: plumecord_themes::framing::laid(
++            fit,
++            framing,
++            pair(source),
++            pair(area),
++            (layer[2], layer[3]),
++         ),
++         source,
++         under: below
++            .iter()
++            .map(|below| (whole(below.bounds), color_ref(below.color)))
++            .collect(),
++      })
++   }
++
+    fn play(&mut self) -> Option<(Arc<str>, Arc<Strip>)> {
+       let moving = self
+          .shown
+@@ -644,6 +690,17 @@ pub fn supported() -> bool {
+ 
+ pub fn follow(root: Option<&BTreeMap<String, String>>, home: Option<&Path>) {
+    let want = want(root, home);
++   crate::video::follow(
++      want
++         .as_ref()
++         .filter(|_| root.is_some_and(plays) && supported())
++         .map(|want| {
++            crate::video::Want {
++               path: store::video_of(&want.painted.sha, &dirs(&want.home)),
++               sha:  want.painted.sha.clone(),
++            }
++         }),
++   );
+    lock_live().take_if(|(_, until_applied)| *until_applied);
+    WANTED.store(want.is_some(), Ordering::Release);
+    let (work, off) = {
+@@ -674,12 +731,34 @@ pub fn visible(asset: &Arc<str>) {
+    lock(&STATE).see(asset);
+ }
+ 
+-pub fn hosted(window: usize, [_, _, width, height]: [f32; 4]) {
++pub fn hosted(window: usize, bounds: [f32; 4]) {
++   let [_, _, width, height] = bounds;
+    if lock(&STATE).host(window, (width, height), Instant::now()) {
+       crate::redraw::invalidate(&[Target::Wallpaper]);
+    }
+ }
+ 
++#[cfg(windows)]
++pub fn owns_layer(id: f32) -> bool {
++   lock(&STATE).owns(id)
++}
++
++#[cfg(windows)]
++pub fn stage(layer: [f32; 4], source: (u32, u32), below: &[Below]) -> Option<crate::video::Stage> {
++   lock(&STATE).stage(layer, source, below)
++}
++
++#[cfg(windows)]
++pub fn handle() -> isize {
++   window::handle()
++}
++
++#[cfg(windows)]
++pub fn power() -> (bool, bool) {
++   let signals = signals::read();
++   (signals.battery || signals.saver, signals.animations)
++}
++
+ pub fn scale() -> f32 {
+    window::measure(None).map_or(1.0, |window| window.scale)
+ }
+@@ -688,7 +767,7 @@ pub fn fill(own: &[u8], div: &mut RawDiv, window: usize) {
+    if !wanted() {
+       return;
+    }
+-   let (draw, plan, work, play) = {
++   let (draw, plan, work, play, main) = {
+       let mut state = lock(&STATE);
+       if !state.hosts(own) {
+          return;
+@@ -697,12 +776,14 @@ pub fn fill(own: &[u8], div: &mut RawDiv, window: usize) {
+          cover::lay(None);
+          return;
+       }
+-      let window = window::measure(state.whole());
+-      let (draw, work) = state.frame(window, Instant::now());
++      let measured = window::measure(state.whole());
++      let (draw, work) = state.frame(measured, Instant::now());
+       let plan = draw.as_ref().and_then(|draw| state.plan(draw));
+-      (draw, plan, work, state.play())
++      let main = state.holder.is_none_or(|(holder, _)| holder == window);
++      (draw, plan, work, state.play(), main)
+    };
+    cover::lay(plan.clone());
++   let playing = main && crate::video::covering();
+    if work {
+       start(&STATE);
+    }
+@@ -720,13 +801,17 @@ pub fn fill(own: &[u8], div: &mut RawDiv, window: usize) {
+    let Some((draw, plan)) = draw.zip(plan) else {
+       return;
+    };
++   #[cfg(windows)]
++   if main {
++      crate::video::expected();
++   }
+    let frame = FRAME.load(Ordering::Relaxed);
+    gpui::style_div(div, |style| {
+       style.set(style.at.overflow_x, HIDDEN);
+       style.set(style.at.overflow_y, HIDDEN);
+    });
+    gpui::with_app(crate::redraw::app(), || {
+-      for layer in draw.under.iter().chain([&draw.over]) {
++      for layer in draw.under.iter().chain([&draw.over]).filter(|_| !playing) {
+          if let Some(strip) = &layer.strip {
+             if let Some(clip) = film(layer, strip, frame, &draw) {
+                *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), clip);
+@@ -774,6 +859,23 @@ fn pixels(side: f32) -> u32 {
+    side.round().clamp(1.0, f32::from(u16::MAX)) as u32
+ }
+ 
++#[cfg(windows)]
++#[expect(clippy::cast_possible_truncation, reason = "a side of a window")]
++fn edge(side: f32) -> i32 {
++   side.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i32
++}
++
++#[cfg(windows)]
++#[expect(
++   clippy::cast_possible_truncation,
++   clippy::cast_sign_loss,
++   reason = "a share of 255"
++)]
++fn color_ref([red, green, blue]: [f32; 3]) -> u32 {
++   let part = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
++   part(red) | part(green) << 8 | part(blue) << 16
++}
++
+ fn snapped(size: (f32, f32), draw: &Draw) -> (f32, f32) {
+    let (across, down) = focus(draw);
+    let (Some(host), Some(Window { scale, .. })) = (draw.host, draw.window) else {
+@@ -1254,6 +1356,10 @@ mod window {
+       static FOUND: Cell<isize> = const { Cell::new(0) };
+    }
+ 
++   pub fn handle() -> isize {
++      FOUND.try_with(Cell::get).unwrap_or(0)
++   }
++
+    fn client(window: isize) -> Option<(u32, u32)> {
+       let mut rect = Rect::default();
+       if window == 0 || unsafe { GetClientRect(window, &raw mut rect) } == 0 {
+@@ -2052,4 +2158,33 @@ mod tests {
+       assert!(lock(&STATE).live().count() == 0 && !lock(&STATE).working);
+       super::follow(None, Some(&home));
+    }
++
++   #[cfg(windows)]
++   #[test]
++   fn a_video_lies_where_its_still_does() {
++      let state = fresh();
++      let layer = [0.0, 48.0, 1920.0, 1032.0];
++      let mut wanted = want(Path::new("home"), &sha('a'));
++      wanted.painted.area = Area::Window;
++      {
++         let mut state = lock(state);
++         state.want = Some(wanted);
++         state.window = Some(Window {
++            size:  (1920, 1080),
++            scale: 1.5,
++         });
++         state.host(0x70, (1280.0, 688.0), Instant::now());
++         assert!(state.owns(under::id(0x70)));
++         assert!(!state.owns(under::id(0x80)), "a popped-out window");
++      }
++      let laid = lock(state).stage(layer, (3840, 2160), &[]).expect("a place");
++      assert_eq!(laid.window, (1920, 1080));
++      assert_eq!(laid.host, [0, 48, 1920, 1080]);
++      assert_eq!(laid.placed.size, (1920.0, 1080.0));
++      assert_eq!(laid.placed.origin, (0.0, -24.0));
++      assert_eq!(color_ref([1.0, 0.5, 0.0]), 0x0000_80FF);
++      lock(state).want.as_mut().expect("set").painted.fit = Fit::Center;
++      let centered = lock(state).stage(layer, (3840, 2160), &[]).expect("a place");
++      assert_eq!(centered.placed.size, (3840.0, 2160.0));
++   }
+ }
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index 242cff18..aa737e9b 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -373,8 +373,8 @@ impl Pick {
+    };
+    pub const WALLPAPER: Self = Self {
+       title:      "Choose a Wallpaper",
+-      label:      "Images",
+-      extensions: &["png", "jpg", "jpeg", "gif", "webp"],
++      label:      "Images and videos",
++      extensions: &["png", "jpg", "jpeg", "gif", "webp", "mp4", "m4v", "webm"],
+    };
+    pub const FONT: Self = Self {
+       title:      "Add a Font File (.ttf, .otf)",

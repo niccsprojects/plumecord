@@ -89,6 +89,7 @@ pub struct Gradient {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wallpaper {
     pub image: Option<String>,
+    pub video: bool,
     pub data: Option<Vec<u8>>,
     pub area: Area,
     pub fit: Fit,
@@ -100,10 +101,18 @@ pub struct Wallpaper {
     pub focus: (f32, f32),
 }
 
+impl Wallpaper {
+    #[must_use]
+    pub const fn plays(&self) -> bool {
+        self.video && self.animate && self.image.is_some()
+    }
+}
+
 impl Default for Wallpaper {
     fn default() -> Self {
         Self {
             image: None,
+            video: false,
             data: None,
             area: Area::Window,
             fit: Fit::Cover,
@@ -816,6 +825,7 @@ fn wallpaper(r: &mut Reader, path: &[&str], value: &Value) -> Option<Wallpaper> 
             "fit" => wallpaper.fit = r.word(full, value).unwrap_or(wallpaper.fit),
             "dim" => wallpaper.dim = r.float(full, value, 0.0..=0.9).unwrap_or(wallpaper.dim),
             "blur" => wallpaper.blur = r.int(full, value, 0..=40).unwrap_or(wallpaper.blur),
+            "video" => wallpaper.video = r.check(full, value.as_bool()).unwrap_or(false),
             "animate" => {
                 wallpaper.animate = r.check(full, value.as_bool()).unwrap_or(wallpaper.animate);
             }
@@ -1208,6 +1218,9 @@ fn wallpaper_section(out: &mut Out, theme: &Theme, image: Option<&[u8]>, kept: O
     };
     let mut lines = Vec::new();
     pair(&mut lines, "image", wallpaper.image.as_deref(), quoted);
+    if wallpaper.video {
+        lines.push(("video", "true".to_owned()));
+    }
     lines.push(("area", quoted(wallpaper.area.word())));
     lines.push(("fit", quoted(wallpaper.fit.word())));
     lines.push(("dim", float(wallpaper.dim)));

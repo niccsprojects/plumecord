@@ -94,12 +94,8 @@ const fn no(key: &'static str, label: &'static str) -> Slot {
     }
 }
 
-const PANELS: [&str; 4] = [
-    "#rail-scroll",
-    "#sidebar-nav",
-    "#chat-pane",
-    "#app-right-side-panel",
-];
+const RAIL: &str = "#rail";
+const PANELS: [&str; 3] = ["#sidebar-nav", "#chat-pane", "#app-right-side-panel"];
 
 pub const SLOTS: &[Slot] = &[
     yes("palette.background", "Background", &[]),
@@ -528,6 +524,7 @@ pub const SLOTS: &[Slot] = &[
         &[
             ("#app-body", "background"),
             ("#app-body", "padding-inline-end"),
+            (RAIL, "background"),
             (PANELS[0], "margin-block"),
             (PANELS[0], "margin-inline-start"),
             (PANELS[0], "border-radius"),
@@ -543,11 +540,6 @@ pub const SLOTS: &[Slot] = &[
             (PANELS[2], "border-radius"),
             (PANELS[2], "overflow"),
             (PANELS[2], "background"),
-            (PANELS[3], "margin-block"),
-            (PANELS[3], "margin-inline-start"),
-            (PANELS[3], "border-radius"),
-            (PANELS[3], "overflow"),
-            (PANELS[3], "background"),
             ("#user-panels-card", "border-radius"),
         ],
     ),

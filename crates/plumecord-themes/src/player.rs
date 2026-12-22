@@ -1,0 +1,404 @@
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use crate::video::VideoError;
+
+pub const PLAYER_ARG: &str = "--video-player";
+pub const MAX_LINES: u32 = 1440;
+const LEAST: u32 = 16;
+const MOST: u32 = 16_384;
+const MOST_PARTS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Play,
+    Pause,
+    Release,
+    Size((u32, u32)),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    Ready((u32, u32)),
+}
+
+fn sides(width: &str, height: &str) -> Option<(u32, u32)> {
+    let side = |text: &str| {
+        text.parse::<u32>()
+            .ok()
+            .filter(|side| (1..=MOST).contains(side))
+    };
+    Some((side(width)?, side(height)?))
+}
+
+impl Command {
+    #[must_use]
+    pub fn parse(line: &str) -> Option<Self> {
+        match line.split_ascii_whitespace().collect::<Vec<_>>()[..] {
+            ["play"] => Some(Self::Play),
+            ["pause"] => Some(Self::Pause),
+            ["release"] => Some(Self::Release),
+            ["size", width, height] => sides(width, height).map(Self::Size),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Play => f.write_str("play"),
+            Self::Pause => f.write_str("pause"),
+            Self::Release => f.write_str("release"),
+            Self::Size((width, height)) => write!(f, "size {width} {height}"),
+        }
+    }
+}
+
+impl Report {
+    #[must_use]
+    pub fn parse(line: &str) -> Option<Self> {
+        match line.split_ascii_whitespace().collect::<Vec<_>>()[..] {
+            ["ready", width, height] => sides(width, height).map(Self::Ready),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ready((width, height)) => write!(f, "ready {width} {height}"),
+        }
+    }
+}
+
+#[must_use]
+pub fn target(source: (u32, u32), shown: (u32, u32)) -> (u32, u32) {
+    let (width, height) = (u64::from(source.0.max(1)), u64::from(source.1.max(1)));
+    let lines = u64::from(shown.1)
+        .max((u64::from(shown.0) * height).div_ceil(width))
+        .min(height)
+        .clamp(u64::from(LEAST), u64::from(MAX_LINES));
+    let even = |side: u64| u32::try_from(side.next_multiple_of(2)).unwrap_or(MOST);
+    (
+        even((width * lines).div_ceil(height).max(u64::from(LEAST))),
+        even(lines),
+    )
+}
+
+pub const RELEASE_AFTER: Duration = Duration::from_secs(30);
+pub const START_WITHIN: Duration = Duration::from_secs(8);
+pub const STEADY_AFTER: Duration = Duration::from_secs(60);
+pub const RESTARTS: u32 = 3;
+pub const CLEAR_FOR: Duration = Duration::from_secs(3);
+const RESTART_AFTER: Duration = Duration::from_secs(2);
+const BUSY_FOR: Duration = Duration::from_secs(10);
+const BUSY_SHARE: f64 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    Minimized,
+    Hidden,
+    Covered,
+    FullScreen,
+    Battery,
+    Animations,
+    Settings,
+}
+
+impl fmt::Display for Pause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Minimized => "Discord is minimized",
+            Self::Hidden => "Discord is not visible",
+            Self::Covered => "other windows cover Discord",
+            Self::FullScreen => "a full-screen app is in front",
+            Self::Battery => "the PC runs on battery",
+            Self::Animations => "Windows animations are off",
+            Self::Settings => "Settings cover the wallpaper",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar {
+    Hdr,
+    Unknown,
+    Plain,
+}
+
+impl Bar {
+    #[must_use]
+    pub const fn card(self) -> &'static str {
+        match self {
+            Self::Hdr => "HDR is on for Discord's monitor, so the still is shown",
+            Self::Unknown => {
+                "Plumecord can't tell if HDR is on for this monitor, so the still is shown"
+            }
+            Self::Plain => {
+                "Videos can't play with Discord's graphics settings on this PC, so the still is shown"
+            }
+        }
+    }
+}
+
+impl fmt::Display for Bar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Hdr => "HDR is on for Discord's monitor",
+            Self::Unknown => "the monitor's color space can't be read",
+            Self::Plain => "Discord's window draws without DirectComposition",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Barred(Bar),
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Guard {
+    bar: Option<Bar>,
+    clear: Option<Instant>,
+}
+
+impl Guard {
+    #[must_use]
+    pub const fn barred(&self) -> bool {
+        self.bar.is_some()
+    }
+
+    pub fn tick(&mut self, now: Instant, seen: Option<Bar>) -> Option<Change> {
+        if let Some(bar) = seen {
+            self.clear = None;
+            return (self.bar.replace(bar) != Some(bar)).then_some(Change::Barred(bar));
+        }
+        self.bar?;
+        let since = *self.clear.get_or_insert(now);
+        if now.duration_since(since) < CLEAR_FOR {
+            return None;
+        }
+        *self = Self::default();
+        Some(Change::Open)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Start,
+    Tell(Command),
+    Stop,
+    GiveUp(VideoError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Starting(Instant),
+    Playing(Instant),
+    Paused(Instant),
+    Released,
+    Waiting(Instant),
+    Over,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Show {
+    phase: Phase,
+    failures: u32,
+    measured: Option<(Instant, Duration)>,
+}
+
+impl Default for Show {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Idle,
+            failures: 0,
+            measured: None,
+        }
+    }
+}
+
+impl Show {
+    #[must_use]
+    pub const fn shown(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Playing(_) | Phase::Paused(_) | Phase::Released
+        )
+    }
+
+    #[must_use]
+    pub const fn over(&self) -> bool {
+        matches!(self.phase, Phase::Over)
+    }
+
+    pub fn tick(&mut self, now: Instant, pause: Option<Pause>) -> Option<Step> {
+        let startable = pause.is_none_or(|why| why == Pause::Settings);
+        match self.phase {
+            Phase::Idle if startable => Some(self.start(now)),
+            Phase::Waiting(until) if startable && now >= until => Some(self.start(now)),
+            Phase::Starting(since) if now.duration_since(since) >= START_WITHIN => {
+                Some(self.failed(now, VideoError::Timeout))
+            }
+            Phase::Playing(since) => {
+                if now.duration_since(since) >= STEADY_AFTER {
+                    self.failures = 0;
+                }
+                pause.map(|_| {
+                    self.phase = Phase::Paused(now);
+                    self.measured = None;
+                    Step::Tell(Command::Pause)
+                })
+            }
+            Phase::Paused(_) | Phase::Released if pause.is_none() => {
+                self.phase = Phase::Playing(now);
+                Some(Step::Tell(Command::Play))
+            }
+            Phase::Paused(since) if now.duration_since(since) >= RELEASE_AFTER => {
+                self.phase = Phase::Released;
+                Some(Step::Tell(Command::Release))
+            }
+            _ => None,
+        }
+    }
+
+    const fn start(&mut self, now: Instant) -> Step {
+        self.phase = Phase::Starting(now);
+        self.measured = None;
+        Step::Start
+    }
+
+    pub const fn ready(&mut self, now: Instant) -> Option<Step> {
+        if !matches!(self.phase, Phase::Starting(_)) {
+            return None;
+        }
+        self.phase = Phase::Playing(now);
+        Some(Step::Tell(Command::Play))
+    }
+
+    pub fn failed(&mut self, now: Instant, error: VideoError) -> Step {
+        let hopeless = matches!(
+            error,
+            VideoError::Type
+                | VideoError::TooLarge
+                | VideoError::TooWide
+                | VideoError::Codec
+                | VideoError::Missing
+        );
+        self.failures += 1;
+        self.measured = None;
+        if hopeless || self.failures > RESTARTS {
+            self.phase = Phase::Over;
+            return Step::GiveUp(error);
+        }
+        self.phase = Phase::Waiting(now + RESTART_AFTER * (1 << (self.failures - 1)));
+        Step::Stop
+    }
+
+    pub fn used(&mut self, now: Instant, busy: Duration) -> Option<Step> {
+        if !matches!(self.phase, Phase::Playing(_)) {
+            return None;
+        }
+        let Some((since, before)) = self.measured else {
+            self.measured = Some((now, busy));
+            return None;
+        };
+        let passed = now.duration_since(since);
+        if passed < BUSY_FOR {
+            return None;
+        }
+        self.measured = Some((now, busy));
+        let share = busy.saturating_sub(before).as_secs_f64() / passed.as_secs_f64();
+        (share > BUSY_SHARE).then(|| {
+            self.phase = Phase::Over;
+            Step::GiveUp(VideoError::Codec)
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    #[must_use]
+    pub const fn empty(self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+
+    #[must_use]
+    pub fn shared(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
+    #[must_use]
+    pub const fn holds(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+
+    fn without(self, other: Self) -> impl Iterator<Item = Self> {
+        let hole = self.shared(other);
+        let parts = if hole.empty() {
+            [self, Self::default(), Self::default(), Self::default()]
+        } else {
+            [
+                Self {
+                    bottom: hole.top,
+                    ..self
+                },
+                Self {
+                    top: hole.bottom,
+                    ..self
+                },
+                Self {
+                    top: hole.top,
+                    bottom: hole.bottom,
+                    right: hole.left,
+                    ..self
+                },
+                Self {
+                    top: hole.top,
+                    bottom: hole.bottom,
+                    left: hole.right,
+                    ..self
+                },
+            ]
+        };
+        parts.into_iter().filter(|part| !part.empty())
+    }
+}
+
+#[must_use]
+pub fn visible(window: Rect, screens: &[Rect], above: &[Rect]) -> bool {
+    let mut left: Vec<Rect> = screens
+        .iter()
+        .map(|screen| window.shared(*screen))
+        .filter(|part| !part.empty())
+        .collect();
+    for cover in above {
+        left = left
+            .into_iter()
+            .flat_map(|part| part.without(*cover))
+            .collect();
+        if left.is_empty() || left.len() > MOST_PARTS {
+            break;
+        }
+    }
+    !left.is_empty()
+}

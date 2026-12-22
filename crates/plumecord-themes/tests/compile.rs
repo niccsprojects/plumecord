@@ -433,7 +433,7 @@ fn a_wallpaper_leaves_settings_popouts_and_pages_solid() {
             assert_eq!(tokens[solid], at(&plain, solid), "{solid} {area}");
         }
         assert!(!css.contains("#us-content {"));
-        assert!(!css.contains("#rail-scroll {"));
+        assert!(!css.contains("#rail {"));
         assert!(!css.contains("#chat-pane {"));
     }
     let card = at(
@@ -452,7 +452,7 @@ fn floating_panels_each_carry_the_tint() {
     let css = wallpapered("[layout]\npanels = \"floating\"", "window");
     let tint = behind(&css).tint;
     for panel in [
-        "#rail-scroll",
+        "#rail",
         "#sidebar-nav",
         "#chat-pane",
         "#app-right-side-panel",
@@ -513,12 +513,12 @@ fn floating_panels_write_their_rules() {
     );
     let css = compile(&theme, SHA, &none);
     let rules = element_rules(&css);
-    for panel in [
-        "#rail-scroll",
-        "#sidebar-nav",
-        "#chat-pane",
-        "#app-right-side-panel",
-    ] {
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.starts_with("#rail { background: #"))
+    );
+    for panel in ["#sidebar-nav", "#chat-pane", "#app-right-side-panel"] {
         let rule = rules
             .iter()
             .find(|rule| rule.starts_with(&format!("{panel} {{")))
@@ -785,6 +785,20 @@ fn wallpaper_reads_back_from_the_compiled_root() {
     let css = compile(&still, SHA, &all);
     assert!(css.contains("--plumecord-wallpaper-animate: off"));
     assert!(painted(&ThemeSpec::parse_css(&css).root).is_some_and(|painted| !painted.animate));
+    for (animate, plays, blur) in [("", true, 0), ("animate = false\n", false, 12)] {
+        let video = read(&format!(
+            "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\nvideo = true\nblur = 12\n{animate}"
+        ));
+        let css = compile(&video, SHA, &all);
+        let root = ThemeSpec::parse_css(&css).root;
+        assert_eq!(
+            (
+                plumecord_themes::compile::plays(&root),
+                painted(&root).unwrap().blur
+            ),
+            (plays, blur)
+        );
+    }
     assert_eq!(wallpaper_host(Area::Window), GRADIENT_HOST);
     assert_eq!(wallpaper_host(Area::Chat), "chat-pane");
     assert_eq!(wallpaper_surfaces(Area::Chat).count(), 5);

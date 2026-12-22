@@ -1,4 +1,5 @@
 use plumecord_themes::framing::Framing;
+use plumecord_themes::theme::Fit;
 use plumecord_themes::theme::ZOOM;
 
 const IMAGE: (f32, f32) = (1600.0, 900.0);
@@ -145,4 +146,35 @@ fn zooming_keeps_the_point_under_the_pointer() {
     }
     .zoomed(IMAGE, area, 4.0, (0.0, 0.0));
     assert_eq!((corner.zoom, corner.focus), (4.0, (0.0, 0.0)));
+}
+
+#[test]
+fn a_video_is_laid_like_its_still() {
+    let lay = |fit, host| {
+        plumecord_themes::framing::laid(
+            fit,
+            Framing {
+                zoom: 2.0,
+                focus: (0.0, 1.0),
+            },
+            (3840.0, 2160.0),
+            (2560.0, 1440.0),
+            host,
+        )
+    };
+    let host = (2560.0, 1405.0);
+    let cover = lay(Fit::Cover, host);
+    assert_eq!((cover.size, cover.origin), ((2560.0, 1440.0), (0.0, -18.0)));
+    let custom = lay(Fit::Custom, host);
+    assert_eq!(
+        (custom.size, custom.origin),
+        ((5120.0, 2880.0), (0.0, -1475.0))
+    );
+    let center = lay(Fit::Center, host);
+    assert_eq!(
+        (center.size, center.origin),
+        ((3840.0, 2160.0), (-640.0, -378.0))
+    );
+    let tall = lay(Fit::Contain, (2560.0, 1440.0));
+    assert_eq!((tall.size, tall.origin), ((2560.0, 1440.0), (0.0, 0.0)));
 }
