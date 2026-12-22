@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:05:08 +0100
+Subject: [PATCH] test(harness): answer with a body, send any event and open
+ submenus
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs      | 63 +++++++++++++++++++++++----
+ crates/plugin-harness/src/cache.rs    |  2 +-
+ crates/plugin-harness/src/discord.rs  | 13 +++++-
+ crates/plugin-harness/src/recorder.rs | 20 ++++-----
+ 4 files changed, 78 insertions(+), 20 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 7de7bd19..5754183d 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -847,7 +847,7 @@ pub struct Received {
+    #[serde(default)]
+    author:      ReceivedAuthor,
+    #[serde(default)]
+-   embeds:      Vec<ReceivedEmbed>,
++   embeds:      Vec<serde_json::Value>,
+    #[serde(default)]
+    attachments: Vec<ReceivedFile>,
+    #[serde(default)]
+@@ -861,11 +861,6 @@ struct Mentioned {
+    id: String,
+ }
+ 
+-#[derive(Deserialize)]
+-struct ReceivedEmbed {
+-   title: Option<String>,
+-}
+-
+ #[derive(Default, Deserialize)]
+ struct ReceivedAuthor {
+    avatar_decoration_data: Option<AvatarDecoration>,
+@@ -910,10 +905,20 @@ impl Received {
+       self
+          .embeds
+          .iter()
+-         .map(|embed| embed.title.as_deref().unwrap_or_default())
++         .map(|embed| {
++            embed
++               .get("title")
++               .and_then(serde_json::Value::as_str)
++               .unwrap_or_default()
++         })
+          .collect()
+    }
+ 
++   #[must_use]
++   pub fn embeds(&self) -> &[serde_json::Value] {
++      &self.embeds
++   }
++
+    /// Its author's avatar still has its decoration.
+    #[must_use]
+    pub const fn decorated(&self) -> bool {
+@@ -1267,7 +1272,17 @@ impl App {
+    /// Answers the plugin's `request` to Discord with `status` from here on.
+    /// Without an answer a request fails as it does offline.
+    pub fn reply(&self, request: Api, status: u16) {
+-      RECORDER.reply(request, status);
++      RECORDER.reply(request, status, None);
++   }
++
++   /// [`App::reply`] with the JSON Discord sends along.
++   ///
++   /// # Panics
++   ///
++   /// When `body` is not JSON.
++   pub fn answer(&self, request: Api, status: u16, body: &impl Serialize) {
++      let body = serde_json::to_vec(body).expect("the answer is JSON");
++      RECORDER.reply(request, status, Some(body));
+    }
+ 
+    /// The row the plugin added to the message menu.
+@@ -1843,6 +1858,11 @@ impl App {
+       }
+    }
+ 
++   pub fn store(&self, table: &str, key: &str, value: &impl Serialize) {
++      let value = serde_json::to_vec(value).expect("the row is JSON");
++      RECORDER.discord(|discord| discord.store(table, key, value));
++   }
++
+    pub fn uncache(&self, message: &Message) {
+       if let Ok(id) = message.id.parse() {
+          RECORDER.discord(|discord| discord.uncache_message(id));
+@@ -1872,6 +1892,17 @@ impl App {
+       );
+    }
+ 
++   pub fn event(&self, name: &str, data: &impl Serialize) {
++      let data = serde_json::to_string(data).expect("the event is JSON");
++      assert!(
++         self
++            .session
++            .receive(&format!(r#"{{"t":{name:?},"d":{data}}}"#))
++            .expect("the plugin settles"),
++         "the Discord build has no {name}"
++      );
++   }
++
+    pub fn member_list(&self, server: u64, list: &'static str, online: u64, synced: bool) {
+       let update = MemberListUpdate::new(server, list, online, synced);
+       let frame = format!(
+@@ -2521,6 +2552,22 @@ impl MenuRow<'_> {
+       phoenix_runtime::wasm_menu_press(self.id, None, self.target, id);
+       self.app.settle();
+    }
++
++   #[must_use]
++   pub fn rows(&self, id: u64) -> Vec<(u32, String)> {
++      phoenix_runtime::wasm_menu_children(self.id, self.target, id)
++         .unwrap_or_default()
++         .into_iter()
++         .zip(0..)
++         .filter(|(row, _)| !row.label.is_empty())
++         .map(|(row, at)| (at, row.label))
++         .collect()
++   }
++
++   pub fn press_row(&self, row: u32, id: u64) {
++      phoenix_runtime::wasm_menu_press(self.id, Some(row), self.target, id);
++      self.app.settle();
++   }
+ }
+ 
+ pub struct ProfileTab<'app> {
+diff --git a/crates/plugin-harness/src/cache.rs b/crates/plugin-harness/src/cache.rs
+index 149912cf..af74b94d 100644
+--- a/crates/plugin-harness/src/cache.rs
++++ b/crates/plugin-harness/src/cache.rs
+@@ -259,7 +259,7 @@ pub fn write(database: &Path, rows: &[Row]) -> rusqlite::Result<()> {
+    }
+    for Row(table, key, value) in rows {
+       all.execute(
+-         &format!("INSERT INTO {} (k, v) VALUES (?1, ?2)", table.name()),
++         &format!("INSERT OR REPLACE INTO {} (k, v) VALUES (?1, ?2)", table.name()),
+          (key, value),
+       )?;
+    }
+diff --git a/crates/plugin-harness/src/discord.rs b/crates/plugin-harness/src/discord.rs
+index 5c5b6c49..ec245e38 100644
+--- a/crates/plugin-harness/src/discord.rs
++++ b/crates/plugin-harness/src/discord.rs
+@@ -114,6 +114,7 @@ pub struct Discord {
+    /// The users the account blocks.
+    blocked:   Vec<u64>,
+    cached:    Vec<(u64, u64, String)>,
++   stored:    Vec<(String, String, Vec<u8>)>,
+ }
+ 
+ struct Said {
+@@ -154,6 +155,12 @@ impl Discord {
+       self.cached.push((channel, id, json));
+    }
+ 
++   pub fn store(&mut self, table: &str, key: &str, value: Vec<u8>) {
++      self
++         .stored
++         .push((table.to_owned(), key.to_owned(), value));
++   }
++
+    pub fn uncache_message(&mut self, id: u64) {
+       self.cached.retain(|&(_, known, _)| known != id);
+    }
+@@ -507,9 +514,13 @@ impl Discord {
+    /// Writes what the account sees into the cache at `database`, for the
+    /// plugins' SQL to read.
+    pub fn save(&self, database: &Path) -> Result<(), StoreError> {
+-      let rows = self
++      let mut rows = self
+          .rows()
+          .map_err(|err| StoreError::Backend(Box::new(err)))?;
++      rows.extend(self.stored.iter().filter_map(|(name, key, value)| {
++         let table = Table::ALL.into_iter().find(|table| table.name() == name)?;
++         Some(Row(table, key.clone(), value.clone()))
++      }));
+       cache::write(database, &rows).map_err(|err| StoreError::Backend(Box::new(err)))
+    }
+ 
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index cc57769b..6883cecf 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -97,7 +97,7 @@ struct State {
+    /// Menu rows by the menu they sit in, with their labels.
+    actions:  Vec<(MenuTarget, String, u64)>,
+    /// The status each scripted Discord request gets.
+-   replies:  Vec<(Api, u16)>,
++   replies:  Vec<(Api, u16, Option<Vec<u8>>)>,
+    requests: Vec<Api>,
+    toasts:   Vec<String>,
+    /// The links the plugins opened in the browser.
+@@ -255,8 +255,8 @@ impl Recorder {
+       Ok(())
+    }
+ 
+-   pub fn reply(&self, request: Api, status: u16) {
+-      self.with(|state| state.replies.push((request, status)));
++   pub fn reply(&self, request: Api, status: u16, body: Option<Vec<u8>>) {
++      self.with(|state| state.replies.push((request, status, body)));
+    }
+ 
+    /// The id and label of the row the plugins last added to `menu`.
+@@ -518,21 +518,21 @@ impl Platform for Recorder {
+       }
+ 
+       let answer = request.answer();
+-      let status = self.with(|state| {
+-         let status = state
++      let reply = self.with(|state| {
++         let reply = state
+             .replies
+             .iter()
+             .rev()
+-            .find(|(known, _)| *known == request)
+-            .map(|(_, status)| *status);
++            .find(|(known, ..)| *known == request)
++            .map(|(_, status, body)| (*status, body.clone()));
+          state.requests.push(request);
+-         status
++         reply
+       });
+-      let status = status.ok_or(DiscordError::NoSession)?;
++      let (status, body) = reply.ok_or(DiscordError::NoSession)?;
+       Ok(Response {
+          status:  i32::from(status),
+          headers: Vec::new(),
+-         body:    if status == 200 { answer } else { Vec::new() },
++         body:    body.unwrap_or(if status == 200 { answer } else { Vec::new() }),
+       })
+    }
+ 

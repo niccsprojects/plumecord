@@ -1,0 +1,843 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:25:44 +0100
+Subject: [PATCH] feat(embeds): add plumecord scripts to youtube and spotify
+ embeds
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+Its scripts are from Vencord, Copyright (c) 2023-2026 Vendicated and contributors, GPL-3.0-or-later.
+---
+ crates/runtime-desktop/src/embed_scripts.rs   | 334 ++++++++++++++++++
+ .../src/embed_scripts/spotify_volume.js       |  15 +
+ .../src/embed_scripts/youtube_ads.js          |  51 +++
+ .../src/embed_scripts/youtube_unblock.js      |  37 ++
+ crates/runtime-desktop/src/holds.rs           |  22 ++
+ crates/runtime-desktop/src/lib.rs             |  12 +-
+ crates/runtime-mobile/src/lib.rs              |   5 +-
+ crates/runtime/src/platform.rs                |  30 ++
+ crates/sigs/src/locate.rs                     |  19 +
+ crates/sigs/src/locate/embed_player.rs        | 126 +++++++
+ 10 files changed, 649 insertions(+), 2 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/embed_scripts.rs
+ create mode 100644 crates/runtime-desktop/src/embed_scripts/spotify_volume.js
+ create mode 100644 crates/runtime-desktop/src/embed_scripts/youtube_ads.js
+ create mode 100644 crates/runtime-desktop/src/embed_scripts/youtube_unblock.js
+ create mode 100644 crates/sigs/src/locate/embed_player.rs
+
+diff --git a/crates/runtime-desktop/src/embed_scripts.rs b/crates/runtime-desktop/src/embed_scripts.rs
+new file mode 100644
+index 00000000..fab943e2
+--- /dev/null
++++ b/crates/runtime-desktop/src/embed_scripts.rs
+@@ -0,0 +1,334 @@
++use std::{
++   ffi::c_void,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::embed_player::{
++   self,
++   EmbedPlayer,
++};
++
++const YOUTUBE_ADS: &str = include_str!("embed_scripts/youtube_ads.js");
++const YOUTUBE_UNBLOCK: &str = include_str!("embed_scripts/youtube_unblock.js");
++const SPOTIFY_VOLUME: &str = include_str!("embed_scripts/spotify_volume.js");
++const VOLUME: &str = "__VOLUME__";
++
++type AddScriptFn =
++   unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, usize) -> *mut c_void;
++
++static ADD: OnceLock<(AddScriptFn, EmbedPlayer)> = OnceLock::new();
++static STATE: Mutex<State> = Mutex::new(State {
++   held:  Held::NONE,
++   texts: Vec::new(),
++   told:  Held::NONE,
++});
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Held {
++   pub block_ads:      bool,
++   pub unblock:        bool,
++   pub spotify_volume: Option<u8>,
++}
++
++impl Held {
++   const NONE: Self = Self {
++      block_ads:      false,
++      unblock:        false,
++      spotify_volume: None,
++   };
++}
++
++struct State {
++   held:  Held,
++   texts: Vec<(Held, &'static str)>,
++   told:  Held,
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::get("embed_player::embed_player", || {
++      embed_player::embed_player(ix)
++   }) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("embed players: {err}, players in embeds stay as they are");
++         return;
++      },
++   };
++   if let Some(orig) = unsafe {
++      crate::hook::<AddScriptFn>(
++         image,
++         found.add_script,
++         add_detour as *const () as usize,
++         "embed players: hook failed",
++      )
++   } {
++      let _ = ADD.set((orig, found));
++      log::info!("embed players: hooked their scripts @ {:#x}", found.add_script);
++   }
++}
++
++pub fn ready() -> bool {
++   ADD.get().is_some()
++}
++
++pub fn enable(held: Held) {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner).held = held;
++}
++
++fn scripts(held: Held) -> Vec<String> {
++   [
++      held.block_ads.then(|| YOUTUBE_ADS.to_owned()),
++      held.unblock.then(|| YOUTUBE_UNBLOCK.to_owned()),
++      held
++         .spotify_volume
++         .map(|percent| SPOTIFY_VOLUME.replace(VOLUME, &percent.min(100).to_string())),
++   ]
++   .into_iter()
++   .flatten()
++   .collect()
++}
++
++impl State {
++   fn text(&mut self, discords: &str) -> Option<&'static str> {
++      let held = self.held;
++      if held == Held::NONE {
++         return None;
++      }
++      if let Some((_, text)) = self.texts.iter().find(|(known, _)| *known == held) {
++         return Some(text);
++      }
++      let mut text = discords.to_owned();
++      for script in scripts(held) {
++         text.push('\n');
++         text.push_str(&script);
++      }
++      let text = &*Box::leak(text.into_boxed_str());
++      self.texts.push((held, text));
++      Some(text)
++   }
++}
++
++fn replaced(player: &EmbedPlayer, text: *const u8, len: usize) -> Option<&'static str> {
++   if text.addr() != player.script || len != player.script_len {
++      return None;
++   }
++   // SAFETY: Discord's own string literal, at the address and length `sigs`
++   // read from the code that passes it.
++   let discords = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, len) }).ok()?;
++   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
++   let text = state.text(discords)?;
++   if state.told != state.held {
++      state.told = state.held;
++      log::info!("embed players: added {:?} to a player", state.held);
++   }
++   Some(text)
++}
++
++unsafe extern "C" fn add_detour(
++   out: *mut c_void,
++   attributes: *mut c_void,
++   text: *const u8,
++   len: usize,
++) -> *mut c_void {
++   let (add, player) = ADD.wait();
++   let ours = std::panic::catch_unwind(|| replaced(player, text, len))
++      .ok()
++      .flatten();
++   let (text, len) = ours.map_or((text, len), |ours| (ours.as_ptr(), ours.len()));
++   // SAFETY: forwards the call with a string that is never freed, as the
++   // literal it stands in for.
++   unsafe { add(out, attributes, text, len) }
++}
++
++#[cfg(test)]
++mod tests {
++   use rquickjs::{
++      Context,
++      Runtime,
++   };
++
++   use super::*;
++
++   const ALL: Held = Held {
++      block_ads:      true,
++      unblock:        true,
++      spotify_volume: Some(10),
++   };
++
++   fn touched(host: &str, path: &str, held: Held) -> String {
++      let runtime = Runtime::new().expect("a runtime");
++      let context = Context::full(&runtime).expect("a context");
++      context.with(|ctx| {
++         let page = format!(
++            "var window = globalThis, loads = 0, posted = 0;
++             var location = {{ hostname: {host:?}, pathname: {path:?}, origin: 'https://' + {host:?} }};
++             function addEventListener(name) {{ if (name === 'load') loads++; }}
++             function postMessage() {{ posted++; }}
++             class Response {{ text() {{}} json() {{}} }}
++             class Audio {{ play() {{ return this.volume; }} }}
++             var text = Response.prototype.text, play = Audio.prototype.play;"
++         );
++         ctx.eval::<(), _>(page).expect("the page");
++         for script in scripts(held) {
++            ctx.eval::<(), _>(script).expect("the script runs");
++         }
++         ctx.eval::<String, _>(
++            "[Response.prototype.text !== text && 'ads', loads === 1 && 'unblock',
++              Audio.prototype.play !== play && 'volume ' + new Audio().play(),
++              posted > 0 && 'posted'].filter(Boolean).join(', ')",
++         )
++         .expect("the answer")
++      })
++   }
++
++   #[test]
++   fn script_runs_only_on_its_hosts() {
++      const VIDEO: &str = "/embed/dQw4w9WgXcQ";
++      for host in [
++         "youtube.com",
++         "www.youtube.com",
++         "youtube-nocookie.com",
++         "www.youtube-nocookie.com",
++      ] {
++         assert_eq!(touched(host, VIDEO, ALL), "ads, unblock", "{host}");
++      }
++      assert_eq!(touched("open.spotify.com", "/embed/track/1", ALL), "volume 0.1");
++      for host in [
++         "youtube.com.evil.dev",
++         "evilyoutube.com",
++         "m.youtube.com",
++         "consent.youtube.com",
++         "accounts.spotify.com",
++         "twitch.tv",
++         "www.tiktok.com",
++         "discord.com",
++         "localhost",
++         "",
++      ] {
++         assert_eq!(touched(host, VIDEO, ALL), "", "{host}");
++      }
++      assert_eq!(touched("www.youtube.com", "/watch", ALL), "");
++      assert_eq!(touched("open.spotify.com", "/", ALL), "");
++   }
++
++   #[test]
++   fn each_switch_adds_only_its_script() {
++      const VIDEO: &str = "/embed/dQw4w9WgXcQ";
++      let ads = Held {
++         block_ads: true,
++         ..Held::NONE
++      };
++      assert_eq!(touched("www.youtube.com", VIDEO, ads), "ads");
++      let volume = Held {
++         spotify_volume: Some(100),
++         ..Held::NONE
++      };
++      assert_eq!(touched("open.spotify.com", "/embed/track/1", volume), "volume 1");
++      assert_eq!(touched("www.youtube.com", VIDEO, volume), "");
++   }
++
++   #[test]
++   fn player_answers_lose_their_ads_and_nothing_else() {
++      let context = Context::full(&Runtime::new().expect("a runtime")).expect("a context");
++      context.with(|ctx| {
++         ctx.eval::<(), _>(
++            "var window = globalThis, got = [];
++             var location = { hostname: 'www.youtube.com', pathname: '/embed/dQw4w9WgXcQ',
++                              origin: 'https://www.youtube.com' };
++             var answer = { adPlacements: [1], playerAds: [2], adSlots: [3], videoDetails: 'kept' };
++             class Response {
++                constructor(url) { this.url = url; }
++                async text() { return JSON.stringify(answer); }
++                async json() { return JSON.parse(JSON.stringify(answer)); }
++             }",
++         )
++         .expect("the page");
++         ctx.eval::<(), _>(YOUTUBE_ADS).expect("the script runs");
++         ctx.eval::<(), _>(
++            "(async () => {
++                const player = new Response('https://www.youtube.com/youtubei/v1/player?key=1');
++                const other = new Response('https://www.youtube.com/youtubei/v1/next');
++                got.push(await player.text(), JSON.stringify(await player.json()),
++                         String((await other.text()).includes('adSlots')));
++             })();",
++         )
++         .expect("the reads start");
++         ctx.drain_jobs().expect("the reads end");
++         let kept = r#"{"videoDetails":"kept"}"#;
++         assert_eq!(
++            ctx.eval::<Vec<String>, _>("got").expect("the answers"),
++            [kept, kept, "true"]
++         );
++      });
++   }
++
++   #[test]
++   fn a_blocked_video_moves_once_and_a_playing_one_stays() {
++      let moved = |host: &str, referrer: &str, status: &str| {
++         let context = Context::full(&Runtime::new().expect("a runtime")).expect("a context");
++         context.with(|ctx| {
++            let page = format!(
++               "var window = globalThis, did = '', load;
++                var location = {{ hostname: {host:?}, pathname: '/embed/dQw4w9WgXcQ',
++                   href: 'https://' + {host:?} + '/embed/dQw4w9WgXcQ',
++                   reload() {{ did += 'reload'; }}, replace(url) {{ did += url.hostname; }} }};
++                var document = {{ referrer: {referrer:?} }};
++                class URL {{ constructor(href) {{ this.href = href; }} }}
++                var ytcfg = {{ get: () => ({{ embedded_player_response:
++                   JSON.stringify({{ previewPlayabilityStatus: {status} }}) }}) }};
++                function addEventListener(name, run) {{ load = run; }}"
++            );
++            ctx.eval::<(), _>(page).expect("the page");
++            ctx.eval::<(), _>(YOUTUBE_UNBLOCK).expect("the script runs");
++            ctx.eval::<String, _>("load(); did").expect("the page loads")
++         })
++      };
++      const DENIED: &str = "{ errorCode: 'PLAYABILITY_ERROR_CODE_EMBEDDER_IDENTITY_DENIED' }";
++      const PLAYS: &str = "{ status: 'OK' }";
++      let (plain, quiet) = ("www.youtube.com", "www.youtube-nocookie.com");
++      assert_eq!(moved(plain, "", DENIED), quiet);
++      assert_eq!(moved(plain, "", PLAYS), "");
++      assert_eq!(moved(quiet, "https://www.youtube.com/", DENIED), "reload");
++      assert_eq!(moved(quiet, "https://www.youtube-nocookie.com/", DENIED), "");
++      assert_eq!(moved(quiet, "https://www.youtube.com/", PLAYS), "");
++   }
++
++   #[test]
++   fn scripts_never_touch_cookies_or_storage() {
++      for script in [YOUTUBE_ADS, YOUTUBE_UNBLOCK, SPOTIFY_VOLUME] {
++         for word in ["cookie\"", ".cookie", "localStorage", "sessionStorage", "indexedDB", "fetch(", "XMLHttp", "postMessage", "eval(", "import"] {
++            assert!(!script.contains(word), "{word}");
++         }
++      }
++   }
++
++   #[test]
++   fn no_switch_no_script() {
++      let discords = "(function () {})();";
++      let player = EmbedPlayer {
++         add_script: 0,
++         script:     discords.as_ptr().addr(),
++         script_len: discords.len(),
++      };
++      let asked = |text: &str| replaced(&player, text.as_ptr(), text.len());
++      enable(Held::NONE);
++      assert_eq!(asked(discords), None);
++
++      enable(ALL);
++      let first = asked(discords).expect("ours comes along");
++      assert!(first.starts_with(discords));
++      assert!(first.len() > discords.len());
++      assert!(!first.contains(VOLUME));
++      let again = asked(discords).expect("and again");
++      assert_eq!(first.as_ptr(), again.as_ptr(), "made once");
++      assert_eq!(asked("another page's script"), None);
++
++      enable(Held::NONE);
++      assert_eq!(asked(discords), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/embed_scripts/spotify_volume.js b/crates/runtime-desktop/src/embed_scripts/spotify_volume.js
+new file mode 100644
+index 00000000..845c24bd
+--- /dev/null
++++ b/crates/runtime-desktop/src/embed_scripts/spotify_volume.js
+@@ -0,0 +1,15 @@
++/*
++ * Vencord, a Discord client mod
++ * Copyright (c) 2023 Vendicated and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++(function () {
++  if (location.hostname !== "open.spotify.com" || location.pathname.indexOf("/embed/") !== 0) return;
++
++  const original = Audio.prototype.play;
++  Audio.prototype.play = function () {
++    this.volume = __VOLUME__ / 100;
++    return original.apply(this, arguments);
++  };
++})();
+diff --git a/crates/runtime-desktop/src/embed_scripts/youtube_ads.js b/crates/runtime-desktop/src/embed_scripts/youtube_ads.js
+new file mode 100644
+index 00000000..79fb6dc1
+--- /dev/null
++++ b/crates/runtime-desktop/src/embed_scripts/youtube_ads.js
+@@ -0,0 +1,51 @@
++/*
++ * Vencord, a Discord client mod
++ * Copyright (c) 2026 Vendicated and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++(function () {
++  if (["youtube.com", "www.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"].indexOf(location.hostname) < 0 ||
++      location.pathname.indexOf("/embed/") !== 0) return;
++
++  const installed = Symbol.for("Vencord.YoutubeAdblock");
++  if (window[installed]) return;
++  window[installed] = true;
++
++  const playerUrl = `${location.origin}/youtubei/v1/player`;
++  const adFields = ["adPlacements", "playerAds", "adSlots"];
++  const readText = Response.prototype.text;
++  const readJson = Response.prototype.json;
++
++  function isPlayerResponse(url) {
++    return url === playerUrl || url.startsWith(`${playerUrl}?`);
++  }
++
++  function removeAds(data) {
++    if (!data || typeof data !== "object") return false;
++    let changed = false;
++    for (const field of adFields) {
++      if (Object.hasOwn(data, field)) {
++        delete data[field];
++        changed = true;
++      }
++    }
++    return changed;
++  }
++
++  Response.prototype.text = async function () {
++    const text = await readText.call(this);
++    if (!isPlayerResponse(this.url)) return text;
++    try {
++      const data = JSON.parse(text);
++      if (removeAds(data)) return JSON.stringify(data);
++    } catch {}
++    return text;
++  };
++
++  Response.prototype.json = async function () {
++    const data = await readJson.call(this);
++    if (isPlayerResponse(this.url)) removeAds(data);
++    return data;
++  };
++})();
+diff --git a/crates/runtime-desktop/src/embed_scripts/youtube_unblock.js b/crates/runtime-desktop/src/embed_scripts/youtube_unblock.js
+new file mode 100644
+index 00000000..92e913c7
+--- /dev/null
++++ b/crates/runtime-desktop/src/embed_scripts/youtube_unblock.js
+@@ -0,0 +1,37 @@
++/*
++ * Vencord, a Discord client mod
++ * Copyright (c) 2026 Vendicated and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++(function () {
++  if (["youtube.com", "www.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"].indexOf(location.hostname) < 0 ||
++      !/^\/embed\/[\w-]{11}$/.test(location.pathname)) return;
++
++  addEventListener("load", function () {
++    const embed = window.ytcfg?.get("PLAYER_VARS")?.embedded_player_response;
++    if (typeof embed !== "string") return;
++
++    let playability;
++    try {
++      playability = JSON.parse(embed).previewPlayabilityStatus;
++    } catch {
++      return;
++    }
++
++    const identityDenied = playability?.errorCode === "PLAYABILITY_ERROR_CODE_EMBEDDER_IDENTITY_DENIED";
++    if (location.hostname === "www.youtube-nocookie.com") {
++      if (identityDenied && document.referrer.startsWith("https://www.youtube.com/")) location.reload();
++      return;
++    }
++
++    const interstitial = playability?.errorScreen?.playerInterstitialRenderer?.content?.interstitialViewModel;
++    const embeddingBlocked =
++      playability?.status === "UNPLAYABLE" && interstitial?.description?.content?.includes("feature=emb_err_woyt");
++    if (identityDenied || embeddingBlocked) {
++      const url = new URL(location.href);
++      url.hostname = "www.youtube-nocookie.com";
++      location.replace(url);
++    }
++  }, { once: true });
++})();
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index ee01b8a3..1fa55769 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -72,6 +72,9 @@ pub enum Hold {
+    ImageFullUrl,
+    VoiceDownload,
+    FullSearchContext,
++   YoutubeBlockAds,
++   YoutubeUnblock,
++   SpotifyEmbedVolume(u8),
+    EmojiSet(u8),
+    ClientTheme(u32),
+ }
+@@ -119,6 +122,8 @@ impl Hold {
+          Self::ImageFullUrl => "links on images",
+          Self::VoiceDownload => "voice messages",
+          Self::FullSearchContext => "the menu of search results",
++         Self::YoutubeBlockAds | Self::YoutubeUnblock => "YouTube players",
++         Self::SpotifyEmbedVolume(_) => "Spotify players",
+          Self::EmojiSet(_) => "emoji sets",
+          Self::ClientTheme(_) => "theme colors",
+       }
+@@ -218,6 +223,12 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::FullSearchContext => crate::search_menu::ready(),
+       #[cfg(not(windows))]
+       Hold::FullSearchContext => false,
++      #[cfg(windows)]
++      Hold::YoutubeBlockAds | Hold::YoutubeUnblock | Hold::SpotifyEmbedVolume(_) => {
++         crate::embed_scripts::ready()
++      },
++      #[cfg(not(windows))]
++      Hold::YoutubeBlockAds | Hold::YoutubeUnblock | Hold::SpotifyEmbedVolume(_) => false,
+       Hold::QuickReactions(_) => reactions::ready(),
+       Hold::EmojiSet(_) => crate::emoji_sets::ready(),
+       Hold::ClientTheme(_) => crate::mana_theme::is_supported(),
+@@ -308,6 +319,9 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::ImageFullUrl
+          | Hold::VoiceDownload
+          | Hold::FullSearchContext
++         | Hold::YoutubeBlockAds
++         | Hold::YoutubeUnblock
++         | Hold::SpotifyEmbedVolume(_)
+          | Hold::StreamQuality
+          | Hold::SuperReactions
+          | Hold::HiddenCalls
+@@ -403,6 +417,14 @@ fn apply(held: &[Held]) {
+    crate::search_menu::enable(
+       held.iter().any(|entry| entry.hold == Hold::FullSearchContext),
+    );
++   #[cfg(windows)]
++   crate::embed_scripts::enable(crate::embed_scripts::Held {
++      block_ads:      held.iter().any(|entry| entry.hold == Hold::YoutubeBlockAds),
++      unblock:        held.iter().any(|entry| entry.hold == Hold::YoutubeUnblock),
++      spotify_volume: held.iter().rev().find_map(|entry| {
++         if let Hold::SpotifyEmbedVolume(percent) = entry.hold { Some(percent) } else { None }
++      }),
++   });
+    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
+    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
+    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 7648518f..a9f244af 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -31,6 +31,8 @@ mod elements;
+ mod double_click;
+ #[cfg(windows)]
+ mod drawn;
++#[cfg(windows)]
++mod embed_scripts;
+ mod emoji;
+ mod emoji_sets;
+ #[cfg(x86_desktop)]
+@@ -599,6 +601,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("mosaic", || mosaic::install(&image, &ix));
+    #[cfg(windows)]
++   feature("embed_scripts", || embed_scripts::install(&image, &ix));
++   #[cfg(windows)]
+    feature("image_links", || image_links::install(&image, &ix));
+    #[cfg(windows)]
+    feature("image_names", || image_names::install(&image, &ix));
+@@ -1075,6 +1079,9 @@ impl Platform for Desktop {
+          Tweak::ImageFullUrl if cfg!(windows) => Hold::ImageFullUrl,
+          Tweak::VoiceDownload if cfg!(windows) => Hold::VoiceDownload,
+          Tweak::FullSearchContext if cfg!(windows) => Hold::FullSearchContext,
++         Tweak::YoutubeBlockAds if cfg!(windows) => Hold::YoutubeBlockAds,
++         Tweak::YoutubeUnblock if cfg!(windows) => Hold::YoutubeUnblock,
++         Tweak::SpotifyEmbedVolume(percent) if cfg!(windows) => Hold::SpotifyEmbedVolume(percent),
+          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
+             Hold::QuickReactions(count)
+          },
+@@ -1103,7 +1110,10 @@ impl Platform for Desktop {
+          | Tweak::ImageFilename
+          | Tweak::ImageFullUrl
+          | Tweak::VoiceDownload
+-         | Tweak::FullSearchContext => {
++         | Tweak::FullSearchContext
++         | Tweak::YoutubeBlockAds
++         | Tweak::YoutubeUnblock
++         | Tweak::SpotifyEmbedVolume(_) => {
+             return Err(UiRefusal::NotOnThisPlatform);
+          },
+          Tweak::NoF1 => Hold::NoF1,
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 97e80559..b65d88b7 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -322,7 +322,10 @@ impl Platform for Mobile {
+          | Tweak::ImageFilename
+          | Tweak::ImageFullUrl
+          | Tweak::VoiceDownload
+-         | Tweak::FullSearchContext => Err(UiRefusal::NotOnThisPlatform),
++         | Tweak::FullSearchContext
++         | Tweak::YoutubeBlockAds
++         | Tweak::YoutubeUnblock
++         | Tweak::SpotifyEmbedVolume(_) => Err(UiRefusal::NotOnThisPlatform),
+       }
+    }
+ 
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index f6aa1ee1..7d67d4f2 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -169,6 +169,9 @@ pub enum Tweak {
+    ImageFullUrl,
+    VoiceDownload,
+    FullSearchContext,
++   YoutubeBlockAds,
++   YoutubeUnblock,
++   SpotifyEmbedVolume(u8),
+    /// The message hover bar shows this many quick reactions.
+    QuickReactions(u8),
+    /// Discord's own sounds play at this percentage of their volume.
+@@ -181,6 +184,7 @@ pub enum Tweak {
+ /// `quick-reactions-5`.
+ const QUICK_REACTIONS: &str = "quick-reactions-";
+ const SOUND_VOLUME: &str = "sound-volume-";
++const SPOTIFY_EMBED_VOLUME: &str = "spotify-embed-volume-";
+ const EMOJI_SET: &str = "emoji-set-";
+ const CLIENT_THEME: &str = "client-theme-";
+ 
+@@ -223,10 +227,22 @@ impl FromStr for Tweak {
+          "image-full-url" => Self::ImageFullUrl,
+          "voice-download" => Self::VoiceDownload,
+          "full-search-context" => Self::FullSearchContext,
++         "youtube-block-ads" => Self::YoutubeBlockAds,
++         "youtube-unblock" => Self::YoutubeUnblock,
+          _ => {
+             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
+                return percent.parse().map(Self::SoundVolume).map_err(drop);
+             }
++            if let Some(percent) = name.strip_prefix(SPOTIFY_EMBED_VOLUME) {
++               return percent
++                  .parse()
++                  .ok()
++                  .filter(|value: &u8| {
++                     *value <= 100 && value.is_multiple_of(5) && value.to_string() == percent
++                  })
++                  .map(Self::SpotifyEmbedVolume)
++                  .ok_or(());
++            }
+             if let Some(set) = name.strip_prefix(EMOJI_SET) {
+                return set.parse().map(Self::EmojiSet).map_err(drop);
+             }
+@@ -1169,6 +1185,20 @@ pub trait Platform: Sync {
+ mod tests {
+    use super::Tweak;
+ 
++   #[test]
++   fn volume_name_is_from_the_closed_list() {
++      let volume = |name: &str| name.parse::<Tweak>().ok();
++      for percent in (0..=100).step_by(5) {
++         assert_eq!(
++            volume(&format!("spotify-embed-volume-{percent}")),
++            Some(Tweak::SpotifyEmbedVolume(percent))
++         );
++      }
++      for rest in ["", "3", "105", "010", "+5", "-5", "5.0", "10;alert(1)"] {
++         assert_eq!(volume(&format!("spotify-embed-volume-{rest}")), None, "{rest}");
++      }
++   }
++
+    #[test]
+    fn a_client_theme_tweak_names_six_hex_digits() {
+       assert_eq!("client-theme-5865f2".parse(), Ok(Tweak::ClientTheme(0x0058_65f2)));
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index ae86eef8..ef065980 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -63,6 +63,8 @@ pub mod http;
+ #[cfg(desktop_locators)]
+ pub mod image;
+ #[cfg(desktop_locators)]
++pub mod embed_player;
++#[cfg(desktop_locators)]
+ pub mod image_link;
+ #[cfg(desktop_locators)]
+ pub mod macos;
+@@ -1873,6 +1875,23 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "embed player scripts",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = embed_player::embed_player(ix)?;
++         Ok(format!(
++            "{}, script {:#x}..+{:#x}",
++            hookable(ix, found.add_script)?,
++            found.script,
++            found.script_len
++         ))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "image link rule",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/embed_player.rs b/crates/sigs/src/locate/embed_player.rs
+new file mode 100644
+index 00000000..d96be377
+--- /dev/null
++++ b/crates/sigs/src/locate/embed_player.rs
+@@ -0,0 +1,126 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const SCRIPT: &[u8] = b"(function () {\n  if (!/(^|\\.)tiktok\\.com$/.test(location.hostname)";
++const SCRIPT_END: &[u8] = b"})();";
++const REACH: usize = 6;
++const WORDS: usize = 4;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct EmbedPlayer {
++   pub add_script: usize,
++   pub script:     usize,
++   pub script_len: usize,
++}
++
++pub fn embed_player(ix: &Index<'_>) -> Found<EmbedPlayer> {
++   let script = crate::only(ix.text(SCRIPT), "embed player script")?;
++   let mut found = ix
++      .loaders(script..script + 1)
++      .iter()
++      .filter_map(|func| passed(&insns(ix, func), script))
++      .collect::<Vec<_>>();
++   found.dedup();
++   let [(add_script, script_len)] = found[..] else {
++      return Err(format!("{} calls take the embed player script, not 1", found.len()));
++   };
++   let whole = ix
++      .image
++      .read(script, script_len)
++      .is_some_and(|text| text.is_ascii() && text.ends_with(SCRIPT_END));
++   if !whole {
++      return Err("the embed player script has another length".to_owned());
++   }
++   let add = ix.func(add_script)?;
++   let words = phoenix_hook::x86::stack_arity(ix.image, add_script)?;
++   if words > WORDS {
++      return Err(format!("{add:?} takes {words} arguments, not {WORDS}"));
++   }
++   if !keeps_borrowed(ix, &add) {
++      return Err(format!("{add:?} does not keep the script as a borrowed string"));
++   }
++   Ok(EmbedPlayer {
++      add_script,
++      script,
++      script_len,
++   })
++}
++
++fn passed(body: &[Instruction], script: usize) -> Option<(usize, usize)> {
++   let at = body.iter().position(|insn| {
++      insn.mnemonic() == Mnemonic::Lea
++         && insn.op0_register() == Register::R8
++         && insn.is_ip_rel_memory_operand()
++         && usize::try_from(insn.ip_rel_memory_address()) == Ok(script)
++   })?;
++   let next = body[at + 1..].iter().take(REACH);
++   let len = next.clone().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_register() == Register::R9D
++         && insn.op1_kind() == OpKind::Immediate32)
++         .then(|| usize::try_from(insn.immediate32()).ok())?
++   })?;
++   let call = next
++      .clone()
++      .find(|insn| insn.mnemonic() == Mnemonic::Call && insn.op0_kind() == OpKind::NearBranch64)?;
++   Some((usize::try_from(call.near_branch64()).ok()?, len))
++}
++
++fn keeps_borrowed(ix: &Index<'_>, add: &Func<'_>) -> bool {
++   let body = insns(ix, add);
++   let kept = |from: Register| {
++      body
++         .iter()
++         .find(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Register
++               && insn.op1_kind() == OpKind::Register
++               && insn.op1_register() == from
++         })
++         .map(Instruction::op0_register)
++   };
++   let (Some(text), Some(len)) = (kept(Register::R8), kept(Register::R9)) else {
++      return false;
++   };
++   let slot = |insn: &Instruction| {
++      (insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_index_scale() == 8
++         && insn.memory_index() != Register::None)
++         .then(|| {
++            (
++               insn.memory_base(),
++               insn.memory_index(),
++               insn.memory_displacement64(),
++            )
++         })
++   };
++   let Some((base, index, at)) = body.iter().find_map(|insn| {
++      slot(insn).filter(|_| {
++         insn.op1_kind() == OpKind::Immediate32to64 && insn.immediate(1) == u64::MAX
++      })
++   }) else {
++      return false;
++   };
++   let stores = |value: Register, offset: u64| {
++      body.iter().any(|insn| {
++         slot(insn) == Some((base, index, at + offset))
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == value
++      })
++   };
++   stores(text, 8) && stores(len, 16)
++}

@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:50:02 +0100
+Subject: [PATCH] fix(hook): do not wait for idle threads on a busy PC
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/hook/src/awake.rs      | 203 ++++++++++++++++++++++++++++++++++
+ crates/hook/src/lib.rs        |   2 +
+ crates/hook/src/shadowhook.rs |   4 +
+ 3 files changed, 209 insertions(+)
+ create mode 100644 crates/hook/src/awake.rs
+
+diff --git a/crates/hook/src/awake.rs b/crates/hook/src/awake.rs
+new file mode 100644
+index 00000000..4420ca41
+--- /dev/null
++++ b/crates/hook/src/awake.rs
+@@ -0,0 +1,203 @@
++use std::ffi::c_void;
++
++type Handle = *mut c_void;
++
++const SET_LIMITED_INFORMATION: u32 = 0x0400;
++const QUERY_LIMITED_INFORMATION: u32 = 0x0800;
++const HIGHEST: i32 = 2;
++const PRIORITY_ERROR: i32 = i32::MAX;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn GetCurrentProcess() -> Handle;
++   fn GetCurrentThreadId() -> u32;
++   fn GetThreadId(thread: Handle) -> u32;
++   fn GetThreadPriority(thread: Handle) -> i32;
++   fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
++   fn CloseHandle(handle: Handle) -> i32;
++}
++
++#[link(name = "ntdll", kind = "raw-dylib")]
++unsafe extern "system" {
++   fn NtGetNextThread(
++      process: Handle,
++      thread: Handle,
++      access: u32,
++      attributes: u32,
++      flags: u32,
++      next: *mut Handle,
++   ) -> i32;
++}
++
++struct Thread(Handle);
++
++impl Drop for Thread {
++   fn drop(&mut self) {
++      // SAFETY: the handle came from `NtGetNextThread` and is closed once.
++      unsafe { CloseHandle(self.0) };
++   }
++}
++
++pub struct Awake(Vec<(Thread, i32)>);
++
++impl Awake {
++   pub fn raise() -> Self {
++      let mut raised = Vec::new();
++      let mut last: Option<Thread> = None;
++      loop {
++         let mut next = std::ptr::null_mut();
++         let after = last
++            .as_ref()
++            .map_or(std::ptr::null_mut(), |thread| thread.0);
++         // SAFETY: `after` is null or an open thread handle, and `next` is
++         // writable.
++         let status = unsafe {
++            NtGetNextThread(
++               GetCurrentProcess(),
++               after,
++               SET_LIMITED_INFORMATION | QUERY_LIMITED_INFORMATION,
++               0,
++               0,
++               &raw mut next,
++            )
++         };
++         if let Some((thread, priority)) = last.take().and_then(raise) {
++            raised.push((thread, priority));
++         }
++         if status != 0 {
++            return Self(raised);
++         }
++         last = Some(Thread(next));
++      }
++   }
++}
++
++fn raise(thread: Thread) -> Option<(Thread, i32)> {
++   // SAFETY: the handle is open and may read and set the priority.
++   unsafe {
++      let priority = GetThreadPriority(thread.0);
++      let lower = priority != PRIORITY_ERROR && priority < HIGHEST;
++      (lower
++         && GetThreadId(thread.0) != GetCurrentThreadId()
++         && SetThreadPriority(thread.0, HIGHEST) != 0)
++         .then_some((thread, priority))
++   }
++}
++
++impl Drop for Awake {
++   fn drop(&mut self) {
++      for (thread, priority) in &self.0 {
++         // SAFETY: as in `raise`.
++         unsafe { SetThreadPriority(thread.0, *priority) };
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      hint::black_box,
++      os::windows::io::AsRawHandle as _,
++      ptr::NonNull,
++      sync::mpsc,
++      time::{
++         Duration,
++         Instant,
++      },
++   };
++
++   use super::{
++      Awake,
++      GetCurrentProcess,
++      GetThreadPriority,
++      HIGHEST,
++      Handle,
++      SetThreadPriority,
++   };
++   use crate::Hook as _;
++
++   const IDLE: i32 = -15;
++   const NORMAL: i32 = 0;
++
++   unsafe extern "system" {
++      fn GetCurrentThread() -> Handle;
++      fn SetPriorityClass(process: Handle, class: u32) -> i32;
++   }
++
++   #[test]
++   fn threads_are_raised_and_get_their_priority_back() {
++      let (stop, wait) = mpsc::channel::<()>();
++      let thread = std::thread::spawn(move || wait.recv());
++      let handle = thread.as_raw_handle().cast();
++      // SAFETY: the join handle keeps the thread handle open.
++      let priority = || unsafe { GetThreadPriority(handle) };
++      // SAFETY: as above.
++      unsafe { SetThreadPriority(handle, IDLE) };
++      // SAFETY: the pseudo handle is always valid.
++      let own = || unsafe { GetThreadPriority(GetCurrentThread()) };
++      let before = own();
++
++      let awake = Awake::raise();
++      assert_eq!(priority(), HIGHEST);
++      assert_eq!(own(), before);
++      drop(awake);
++
++      assert_eq!(priority(), IDLE);
++      drop(stop);
++      assert!(thread.join().is_ok());
++   }
++
++   #[inline(never)]
++   extern "C" fn target(value: u64) -> u64 {
++      black_box(value).wrapping_mul(3).wrapping_add(black_box(7))
++   }
++
++   extern "C" fn detour(value: u64) -> u64 {
++      value
++   }
++
++   #[test]
++   #[ignore = "keeps every core busy for a few seconds"]
++   fn a_busy_pc_does_not_hold_up_a_hook() {
++      let end = Instant::now() + Duration::from_secs(8);
++      let cores = std::thread::available_parallelism().map_or(8, usize::from);
++      // SAFETY: the pseudo handle is always valid.
++      unsafe { SetPriorityClass(GetCurrentProcess(), 0x20) };
++      let threads: Vec<_> = (0..cores)
++         .map(|_| (NORMAL, true))
++         .chain((0..8).map(|_| (IDLE, false)))
++         .map(|(priority, busy)| {
++            std::thread::spawn(move || {
++               // SAFETY: the pseudo handle is always valid.
++               unsafe { SetThreadPriority(GetCurrentThread(), priority) };
++               while Instant::now() < end {
++                  if !busy {
++                     std::thread::sleep(Duration::from_millis(5));
++                  }
++               }
++            })
++         })
++         .collect();
++      std::thread::sleep(Duration::from_millis(500));
++
++      let target = NonNull::new(target as *mut _).unwrap();
++      let detour = NonNull::new(detour as *mut _).unwrap();
++      let plain = Instant::now();
++      crate::Inline::attach_and_detach_unraised(target, detour);
++      let plain = plain.elapsed();
++      let raised = Instant::now();
++      // SAFETY: `target` is a function of the detour's shape nothing else runs.
++      unsafe {
++         crate::Inline::attach(target, detour)
++            .unwrap()
++            .detach()
++            .unwrap();
++      };
++      let raised = raised.elapsed();
++      println!("plain {plain:?}, raised {raised:?}");
++      assert!(raised < Duration::from_millis(500), "{raised:?}");
++      for thread in threads {
++         thread.join().unwrap();
++      }
++   }
++}
+diff --git a/crates/hook/src/lib.rs b/crates/hook/src/lib.rs
+index 36db7cea..a8f646ea 100644
+--- a/crates/hook/src/lib.rs
++++ b/crates/hook/src/lib.rs
+@@ -15,6 +15,8 @@ use std::{
+ // scanning uses dl_iterate_phdr on Unix and PE module enumeration on Windows.
+ #[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
+ pub mod arm64;
++#[cfg(windows)]
++mod awake;
+ pub mod image;
+ pub mod pattern;
+ pub mod sorted;
+diff --git a/crates/hook/src/shadowhook.rs b/crates/hook/src/shadowhook.rs
+index 382f1c87..bfd92092 100644
+--- a/crates/hook/src/shadowhook.rs
++++ b/crates/hook/src/shadowhook.rs
+@@ -89,6 +89,8 @@ impl ShadowHook {
+       slot: *mut *mut c_void,
+    ) -> Result<Self, Error> {
+       init()?;
++      #[cfg(windows)]
++      let _awake = crate::awake::Awake::raise();
+       // SAFETY: forwarded from the caller.
+       let stub = unsafe { shadowhook_hook_func_addr(target.as_ptr(), detour.as_ptr(), slot) };
+       let attach_error = || {
+@@ -122,6 +124,8 @@ impl Hook for ShadowHook {
+    }
+ 
+    unsafe fn detach(self) -> Result<(), Error> {
++      #[cfg(windows)]
++      let _awake = crate::awake::Awake::raise();
+       // SAFETY: the stub came from shadowhook_hook_func_addr and is unhooked
+       // once.
+       if unsafe { shadowhook_unhook(self.stub.as_ptr()) } == 0 {

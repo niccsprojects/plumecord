@@ -29,6 +29,8 @@ pub enum Recovery {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Journal {
     pub serial: u64,
+    #[serde(default)]
+    pub repair: bool,
     pub replaced: Vec<SafePath>,
     pub added: Vec<SafePath>,
 }
@@ -71,7 +73,9 @@ pub fn recover(install_dir: &Path, state_path: &Path) -> Result<Recovery, StageE
         clear(install_dir);
         return Ok(Recovery::Clean);
     };
-    if persisted_serial(state_path)?.is_some_and(|serial| serial >= journal.serial) {
+    let finished =
+        |serial| serial > journal.serial || (serial == journal.serial && !journal.repair);
+    if persisted_serial(state_path)?.is_some_and(finished) {
         clear(install_dir);
         remove_journal(install_dir)?;
         Ok(Recovery::Finished)
@@ -89,8 +93,8 @@ pub fn leftover(install_dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn finish(install_dir: &Path) {
-    clear(install_dir);
     let _ = remove_journal(install_dir);
+    clear(install_dir);
 }
 
 pub fn persisted_serial(state_path: &Path) -> io::Result<Option<u64>> {
@@ -131,9 +135,15 @@ pub fn move_into(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    patiently(|| fs::rename(from, to))
+}
+
+fn patiently(change: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    cut::step()?;
     let mut left = BUSY_RETRIES;
     loop {
-        match fs::rename(from, to) {
+        match change() {
             Err(error) if left > 0 && briefly_busy(&error) => {
                 left -= 1;
                 std::thread::sleep(BUSY_PAUSE);
@@ -155,6 +165,8 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    #[cfg(test)]
+    cut::step()?;
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()
@@ -179,6 +191,10 @@ fn displace(target: &Path, aside: &Path) -> io::Result<()> {
 }
 
 fn clear(install_dir: &Path) {
+    #[cfg(test)]
+    if cut::step().is_err() {
+        return;
+    }
     let trash = install_dir.join(TRASH_DIR);
     let _ = fs::remove_dir_all(&trash);
     for dir in [OLD_DIR, DISCARD_DIR].map(|name| install_dir.join(name)) {
@@ -205,9 +221,36 @@ fn set_aside(dir: &Path, trash: &Path) {
     }
 }
 
-fn remove_journal(install_dir: &Path) -> io::Result<()> {
-    match fs::remove_file(install_dir.join(JOURNAL)) {
+pub fn remove_journal(install_dir: &Path) -> io::Result<()> {
+    match patiently(|| fs::remove_file(install_dir.join(JOURNAL))) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+pub mod cut {
+    use std::cell::Cell;
+    use std::io;
+
+    thread_local! {
+        static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    pub fn after(steps: usize) {
+        LEFT.set(steps);
+    }
+
+    pub fn happened() -> bool {
+        LEFT.replace(usize::MAX) == 0
+    }
+
+    pub fn step() -> io::Result<()> {
+        let left = LEFT.get();
+        if left == 0 {
+            return Err(io::Error::other("the power went out"));
+        }
+        LEFT.set(left - 1);
+        Ok(())
     }
 }

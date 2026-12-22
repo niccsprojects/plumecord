@@ -9,7 +9,9 @@ mod logger_markup;
 #[path = "../../../modules/message-logger/src/rules.rs"]
 mod logger_rules;
 
+use actions::{Activity, Person, Row};
 use blocklog::{BlockLog, FLUSH_MS, KEPT, Kind, WHAT_MAX, link_note};
+use links::{Access, Linked, ListMode, MessageLink, Overwrite, Picture};
 use logger_markup::{Mention, Names, mentions, plain};
 use logger_rules::{
     CAPS, Caps, Owner, PAGE, Query, SAVE_EVERY_MS, TEXT_MAX, Tab, attribute, clipped, export,
@@ -552,6 +554,74 @@ fn import_target_must_exist_in_the_backing_code() {
     );
 }
 
+fn activity(session: &str, application: u64, buttons: &[&str]) -> Activity {
+    Activity {
+        session: session.to_owned(),
+        application,
+        buttons: buttons.iter().map(|&label| label.to_owned()).collect(),
+    }
+}
+
+#[test]
+fn colors_are_six_digit_hex() {
+    assert_eq!(actions::profile_colors(0, 0xff), "#000000, #0000ff");
+    assert_eq!(
+        actions::profile_colors(0xff12_3456, 0x00ab_cdef),
+        "#123456, #abcdef"
+    );
+}
+
+#[test]
+fn buttons_keep_their_order() {
+    let found = actions::status_buttons(
+        7,
+        &[
+            activity("abc", 5, &["Watch", " Join "]),
+            activity("def", 6, &["Listen"]),
+        ],
+    );
+    let shown = found
+        .iter()
+        .map(|button| (button.label.as_str(), button.path.as_str(), button.index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shown,
+        [
+            ("Watch", "/users/7/sessions/abc/activities/5/metadata", 0),
+            ("Join", "/users/7/sessions/abc/activities/5/metadata", 1),
+            ("Listen", "/users/7/sessions/def/activities/6/metadata", 0),
+        ]
+    );
+}
+
+#[test]
+fn a_hostile_session_never_reaches_a_path() {
+    for session in ["", "a/b", "../..", "a?x=1", "a b", &"a".repeat(65)] {
+        assert_eq!(
+            actions::status_buttons(7, &[activity(session, 5, &["Watch"])]),
+            [],
+            "{session}"
+        );
+    }
+}
+
+#[test]
+fn only_web_links_are_copied() {
+    for url in ["https://example.com/a", "HTTP://example.com"] {
+        assert!(actions::is_web_link(url), "{url}");
+    }
+    for url in [
+        "",
+        "javascript:alert(1)",
+        "https://a b",
+        "http",
+        "ftp://a",
+        "\u{e9}https://",
+    ] {
+        assert!(!actions::is_web_link(url), "{url}");
+    }
+}
+
 #[test]
 fn discord_hosts_are_the_four_discord_uses() {
     for host in [
@@ -570,4 +640,299 @@ fn discord_hosts_are_the_four_discord_uses() {
     ] {
         assert!(!links::is_discord_host(host), "{host}");
     }
+}
+
+const fn link(guild: Option<u64>, channel: u64, message: u64) -> MessageLink {
+    MessageLink {
+        guild,
+        channel,
+        message,
+    }
+}
+
+#[test]
+fn finds_links_on_every_discord_host() {
+    for host in links::DISCORD_HOSTS {
+        assert_eq!(
+            links::message_links(&format!("see https://{host}/channels/1/2/3, ok")),
+            [link(Some(1), 2, 3)],
+            "{host}"
+        );
+    }
+    assert_eq!(
+        links::message_links("https://discord.com/channels/@me/2/3?x=1"),
+        [link(None, 2, 3)]
+    );
+    assert_eq!(
+        link(None, 2, 3).url(),
+        "https://discord.com/channels/@me/2/3"
+    );
+    assert_eq!(
+        link(Some(1), 2, 3).url(),
+        "https://discord.com/channels/1/2/3"
+    );
+    for text in [
+        "",
+        "https://discord.com/channels/1/2",
+        "https://discord.com/channels/1/2/",
+        "https://discord.com/channels/1/2/x",
+        "https://discord.com/channels/1/2/3/4",
+        "https://discord.com/channels/0/2/3",
+        "https://discord.com/channels/1/2/99999999999999999999999",
+        "https://discord.com/channels/../2/3",
+        "http://discord.com/channels/1/2/3",
+        "https://discord.com.evil.example/channels/1/2/3",
+        "https://me@discord.com/channels/1/2/3",
+        "https://cdn.discordapp.com/channels/1/2/3",
+        "xhttps://discord.com/channels/1/2/3",
+    ] {
+        assert_eq!(links::message_links(text), [], "{text}");
+    }
+}
+
+#[test]
+fn angle_bracket_links_are_skipped() {
+    assert_eq!(
+        links::message_links(
+            "<https://discord.com/channels/1/2/3> https://discord.com/channels/1/2/4"
+        ),
+        [link(Some(1), 2, 4)]
+    );
+    assert_eq!(
+        links::message_links("[here](https://discord.com/channels/1/2/3)"),
+        [link(Some(1), 2, 3)]
+    );
+}
+
+#[test]
+fn five_links_at_most() {
+    let text = (1..=20)
+        .map(|id| format!("https://discord.com/channels/1/2/{id}\n"))
+        .collect::<String>();
+    let found = links::message_links(&text);
+    assert_eq!(found.len(), links::MOST_LINKS);
+    assert_eq!(found[4].message, 5);
+    assert_eq!(
+        links::message_links(&"https://discord.com/channels/1/2/3 ".repeat(200)),
+        [link(Some(1), 2, 3)]
+    );
+}
+
+#[test]
+fn odd_text_never_panics_the_link_search() {
+    for text in [
+        "https://discord.com/channels/\u{e9}/2/3",
+        "\u{e9}https://discord.com/channels/1/2/3\u{e9}",
+        "`",
+        "```",
+        "||",
+        "\\`https://",
+        "https://https://https://",
+    ] {
+        let _ = links::message_links(text);
+    }
+    let long = "`".repeat(4_000) + &"https://discord.com/channels/".repeat(200);
+    let _ = links::message_links(&long);
+}
+
+#[test]
+fn whitelist_and_blacklist_follow_ids() {
+    let found = link(Some(1), 2, 3);
+    let ids = links::parse_ids(" 1, 9 x,");
+    assert_eq!(ids, [1, 9]);
+    assert!(!links::allowed(&found, 7, ListMode::Blacklist, &ids));
+    assert!(links::allowed(&found, 7, ListMode::Whitelist, &ids));
+    for listed in [1, 2, 7] {
+        assert!(!links::allowed(&found, 7, ListMode::Blacklist, &[listed]));
+        assert!(links::allowed(&found, 7, ListMode::Whitelist, &[listed]));
+    }
+    assert!(links::allowed(&found, 7, ListMode::Blacklist, &[]));
+    assert!(!links::allowed(&found, 7, ListMode::Whitelist, &[]));
+    assert!(links::allowed(&found, 7, ListMode::Blacklist, &[3]));
+}
+
+const VIEW: u64 = 1 << 10;
+const CONNECT: u64 = 1 << 20;
+const HISTORY: u64 = 1 << 16;
+
+fn access(everyone: u64) -> Access {
+    Access {
+        me: 7,
+        owner: Some(8),
+        guild: 1,
+        roles: vec![(1, everyone), (20, 0), (21, 0)],
+        mine: Some(vec![20]),
+        overwrites: Vec::new(),
+        voice: false,
+    }
+}
+
+const fn overwrite(id: u64, member: bool, allow: u64, deny: u64) -> Overwrite {
+    Overwrite {
+        id,
+        member,
+        allow,
+        deny,
+    }
+}
+
+#[test]
+fn a_channel_is_readable_only_as_discord_decides() {
+    let read = VIEW | HISTORY;
+    assert!(links::can_read(&access(read)));
+    assert!(!links::can_read(&access(0)));
+    assert!(!links::can_read(&access(VIEW)), "no message history");
+    assert!(!links::can_read(&access(HISTORY)));
+
+    let with = |overwrites: &[Overwrite]| Access {
+        overwrites: overwrites.to_vec(),
+        ..access(read)
+    };
+    let hidden = overwrite(1, false, 0, VIEW);
+    assert!(!links::can_read(&with(&[hidden])));
+    assert!(links::can_read(&with(&[
+        hidden,
+        overwrite(20, false, VIEW, 0)
+    ])));
+    assert!(
+        !links::can_read(&with(&[hidden, overwrite(21, false, VIEW, 0)])),
+        "a role I do not have"
+    );
+    assert!(links::can_read(&with(&[
+        hidden,
+        overwrite(7, true, VIEW, 0)
+    ])));
+    assert!(
+        !links::can_read(&with(&[
+            hidden,
+            overwrite(20, false, VIEW, 0),
+            overwrite(7, true, 0, VIEW)
+        ])),
+        "my own overwrite comes last"
+    );
+    assert!(
+        !links::can_read(&with(&[hidden, overwrite(7, false, VIEW, 0)])),
+        "a role with my id is not me"
+    );
+}
+
+#[test]
+fn owners_and_admins_read_everything() {
+    let hidden = vec![overwrite(1, false, 0, VIEW)];
+    assert!(links::can_read(&Access {
+        owner: Some(7),
+        overwrites: hidden.clone(),
+        ..access(0)
+    }));
+    assert!(links::can_read(&Access {
+        roles: vec![(1, 0), (20, 1 << 3)],
+        overwrites: hidden,
+        ..access(0)
+    }));
+}
+
+#[test]
+fn what_is_unknown_is_not_readable() {
+    assert!(!links::can_read(&Access::default()));
+    assert!(!links::can_read(&Access {
+        mine: None,
+        ..access(VIEW | HISTORY)
+    }));
+    assert!(!links::can_read(&Access {
+        roles: vec![(20, VIEW | HISTORY)],
+        ..access(0)
+    }));
+    let voice = Access {
+        voice: true,
+        ..access(VIEW | HISTORY)
+    };
+    assert!(!links::can_read(&voice));
+    assert!(links::can_read(&Access {
+        voice: true,
+        ..access(VIEW | HISTORY | CONNECT)
+    }));
+}
+
+#[test]
+fn embed_keeps_discords_description_limit() {
+    let long = embed(
+        &Linked {
+            content: "\u{e4}".repeat(5_000),
+            ..Linked::default()
+        },
+        None,
+    );
+    let text = long["description"].as_str().unwrap();
+    assert_eq!(text.chars().count(), links::DESCRIPTION_MAX);
+}
+
+#[test]
+fn previews_never_link_outside_discord() {
+    for (text, plain) in [
+        (
+            "see https://example.com/a?b=1 now",
+            "see example.com/a?b=1 now",
+        ),
+        ("HTTP://example.com", "example.com"),
+        ("[here](https://evil.example/x)", "[here](evil.example/x)"),
+        ("https:\\\\evil.example", "evil.example"),
+        ("https:evil.example", "evil.example"),
+        ("hthttps://tps://evil.example/", "evil.example/"),
+        ("hthttps:tps://evil.example/", "evil.example/"),
+        (
+            "https://discord.com@evil.example/",
+            "discord.com@evil.example/",
+        ),
+        (
+            "https://discord.com.evil.example/",
+            "discord.com.evil.example/",
+        ),
+        ("https://discord.gg", "discord.gg"),
+        ("\u{e9}:https:\u{e9}", "\u{e9}:\u{e9}"),
+        ("12:30 a:b", "12:30 a:b"),
+    ] {
+        assert_eq!(links::without_outside_links(text), plain, "{text}");
+    }
+    for kept in [
+        "https://discord.com/channels/1/2/3",
+        "https://discord.gg/abc",
+        "https://cdn.discordapp.com/attachments/1/2/a.png?ex=1",
+    ] {
+        assert_eq!(links::without_outside_links(kept), kept);
+    }
+    let shown = embed(
+        &Linked {
+            author: "https://evil.example".to_owned(),
+            content: "https://evil.example/a".to_owned(),
+            ..Linked::default()
+        },
+        Some("http://evil.example"),
+    )
+    .to_string();
+    assert!(!shown.contains("//evil"), "{shown}");
+}
+
+#[test]
+fn pictures_load_only_through_discord() {
+    let some = |url: &str| Some(url.to_owned());
+    let cdn = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=1";
+    let proxy = "https://images-ext-1.discordapp.net/external/abc/https/example.com/a.png";
+    let same = |url: &str| Some((url.to_owned(), url.to_owned()));
+    assert_eq!(
+        links::discord_media(some(cdn), some(proxy)),
+        Some((cdn.to_owned(), proxy.to_owned()))
+    );
+    assert_eq!(links::discord_media(some(cdn), None), same(cdn));
+    assert_eq!(
+        links::discord_media(some("https://example.com/a.png"), some(proxy)),
+        same(proxy)
+    );
+    assert_eq!(
+        links::discord_media(some("https://example.com/a.png"), None),
+        None
+    );
+    assert_eq!(
+        links::discord_media(None, some("http://cdn.discordapp.com/a")),
+        None
+    );
 }

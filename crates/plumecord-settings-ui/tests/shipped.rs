@@ -128,6 +128,7 @@ fn only_toggles_with_an_outside_service_are_tagged() {
             "Translate",
             "FixEmbeds",
             "Dearrow",
+            "BetterYouTubeEmbeds",
             "EmojiReplace",
             "ReverseImageSearch",
             "ReviewDB",

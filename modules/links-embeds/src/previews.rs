@@ -1,0 +1,714 @@
+use std::cell::{Cell as Flag, RefCell};
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use plumecord_sdk::{Pacer, retry_after_ms};
+
+use crate::exports::sunbird::plugin::rewrite_handler::Verdict;
+use crate::links::{
+    self, Access, Linked, ListMode, MessageLink, Overwrite, Picture, allowed, can_read,
+    discord_media, embed_json, message_links,
+};
+use crate::sunbird::plugin::discord::{Interceptor, Method, Route, get, observe};
+use crate::sunbird::plugin::entities::Body;
+use crate::sunbird::plugin::gateway::{Filter, GatewayError, Payload, Subscription};
+use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
+use crate::sunbird::plugin::json::{Kind as JsonKind, Value as Json};
+use crate::sunbird::plugin::log::{Level, write};
+use crate::sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
+use crate::sunbird::plugin::settings::{Choice, Kind, Select, Spec, Value, get as setting};
+use crate::sunbird::plugin::stores::{Cell, find_message, sql};
+use crate::{Hook, Toggle, is_on};
+use sunbird_sdk::{Api, Event};
+
+const GAP_MS: u64 = 1_000;
+const HISTORY_MS: u32 = 500;
+const SAVED_MS: u32 = 5_000;
+const LONGEST_SLEEP_MS: u64 = 3_600_000;
+const MOST_FOUND: usize = 500;
+const MOST_SHOWN: usize = 500;
+const MOST_WAITING: usize = 100;
+const MOST_REFUSED: u8 = 3;
+const SUPPRESS_EMBEDS: u64 = 1 << 2;
+const IS_SPOILER: u64 = 1 << 3;
+const LIST_MODE: &str = "listMode";
+const ID_LIST: &str = "idList";
+const WHITELIST: &str = "whitelist";
+
+const PLACE: &str = "SELECT CAST(c.v AS TEXT), CAST(p.v AS TEXT), \
+    json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'), \
+    json_extract(CAST(g.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.roles') \
+    FROM channels c LEFT JOIN guilds g ON g.k = ?2 LEFT JOIN members m ON m.k = ?2 || ':' || ?3 \
+    LEFT JOIN channels p ON p.k = ?2 || ':' || printf('%020d', \
+    CAST(json_extract(CAST(c.v AS TEXT), '$.parent_id') AS INTEGER)) \
+    WHERE c.k = ?2 || ':' || ?1 LIMIT 1";
+
+pub struct Hooks {
+    _events: Vec<Subscription>,
+    _history: Interceptor,
+}
+
+struct Shown {
+    id: u64,
+    channel: u64,
+    guild: Option<u64>,
+    author: u64,
+    links: Vec<MessageLink>,
+    own: Vec<String>,
+    suppressed: bool,
+    previewed: bool,
+}
+
+struct Found {
+    link: MessageLink,
+    linked: Linked,
+    place: Place,
+}
+
+#[derive(Clone)]
+struct Place {
+    name: Option<String>,
+    age_restricted: bool,
+}
+
+struct Job {
+    link: MessageLink,
+    holder: u64,
+    history: bool,
+}
+
+#[derive(Default)]
+struct State {
+    shown: VecDeque<Shown>,
+    found: VecDeque<Found>,
+    waiting: VecDeque<Job>,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
+    static BUSY: Flag<bool> = const { Flag::new(false) };
+    static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+}
+
+fn say_once(level: Level, text: &'static str) {
+    if SAID.with_borrow_mut(|said| said.insert(text)) {
+        write(level, text);
+    }
+}
+
+pub fn settings() -> Vec<Spec> {
+    let choice = |value: &str, label: &str| Choice {
+        value: value.to_owned(),
+        label: label.to_owned(),
+    };
+    vec![
+        Spec {
+            key: LIST_MODE.to_owned(),
+            title: "ID list".to_owned(),
+            description: Some("What happens to links from the people and places below".to_owned()),
+            kind: Kind::Select(Select {
+                options: vec![
+                    choice("blacklist", "Never preview them"),
+                    choice(WHITELIST, "Only preview them"),
+                ],
+                default: "blacklist".to_owned(),
+            }),
+        },
+        Spec {
+            key: ID_LIST.to_owned(),
+            title: "IDs".to_owned(),
+            description: Some("Server, channel or user IDs, separated by commas".to_owned()),
+            kind: Kind::Text(String::new()),
+        },
+    ]
+}
+
+pub fn hooks() -> Result<Hooks, String> {
+    let all = Filter {
+        channel: None,
+        guild: None,
+        author: None,
+    };
+    let events = [
+        (Hook::Create, Event::MessageCreate),
+        (Hook::Update, Event::MessageUpdate),
+        (Hook::Delete, Event::MessageDelete),
+    ]
+    .into_iter()
+    .map(|(hook, event)| intercept(hook.into(), event.name(), all))
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|_| "this Discord build does not hand out messages, so links get no preview")?;
+    Ok(Hooks {
+        _events: events,
+        _history: observe(
+            Hook::History.into(),
+            &Route {
+                method: Some(Method::Get),
+                endpoint: Api::Messages.into(),
+            },
+        ),
+    })
+}
+
+fn listed(link: &MessageLink, author: u64) -> bool {
+    let text = |key| match setting(key) {
+        Value::Text(text) => text,
+        _ => String::new(),
+    };
+    let mode = if text(LIST_MODE) == WHITELIST {
+        ListMode::Whitelist
+    } else {
+        ListMode::Blacklist
+    };
+    allowed(link, author, mode, &links::parse_ids(&text(ID_LIST)))
+}
+
+fn text(json: &Json, key: &str) -> Option<String> {
+    json.get(key)?.text().filter(|text| !text.is_empty())
+}
+
+fn unsigned(json: &Json, key: &str) -> Option<u64> {
+    json.get(key)?.unsigned()
+}
+
+fn items(json: &Json, key: &str) -> Vec<Json> {
+    json.get(key).map_or_default(|list| list.items())
+}
+
+impl State {
+    fn found(&self, link: &MessageLink) -> Option<&Found> {
+        self.found.iter().find(|found| found.link == *link)
+    }
+
+    fn note(&mut self, message: &Json) -> Option<u64> {
+        let id = unsigned(message, "id")?;
+        let old = self
+            .shown
+            .iter()
+            .position(|shown| shown.id == id)
+            .and_then(|at| self.shown.remove(at));
+        let content = message.get("content").and_then(|content| content.text());
+        let channel = unsigned(message, "channel_id")?;
+        let author = message
+            .get("author")
+            .and_then(|author| unsigned(&author, "id"))
+            .or_else(|| old.as_ref().map(|old| old.author))?;
+        let links = match (&content, &old) {
+            (Some(content), _) => message_links(content)
+                .into_iter()
+                .filter(|link| (link.channel, link.message) != (channel, id))
+                .filter(|link| listed(link, author))
+                .collect::<Vec<_>>(),
+            (None, Some(old)) => old.links.clone(),
+            (None, None) => return None,
+        };
+        if links.is_empty() {
+            return None;
+        }
+        let ours = links.iter().map(MessageLink::url).collect::<Vec<_>>();
+        let own = match (message.get("embeds"), &old) {
+            (Some(embeds), _) => embeds
+                .items()
+                .iter()
+                .filter(|embed| text(embed, "url").is_none_or(|url| !ours.contains(&url)))
+                .map(Json::to_text)
+                .collect(),
+            (None, Some(old)) => old.own.clone(),
+            (None, None) => Vec::new(),
+        };
+        let suppressed = unsigned(message, "flags").map_or_else(
+            || old.as_ref().is_some_and(|old| old.suppressed),
+            |flags| flags & SUPPRESS_EMBEDS != 0,
+        );
+        if self.shown.len() >= MOST_SHOWN {
+            self.shown.pop_front();
+        }
+        self.shown.push_back(Shown {
+            id,
+            channel,
+            guild: unsigned(message, "guild_id").or_else(|| old.as_ref().and_then(|old| old.guild)),
+            author,
+            links,
+            own,
+            suppressed,
+            previewed: old.is_some_and(|old| old.previewed),
+        });
+        Some(id)
+    }
+
+    fn embeds(&self, shown: &Shown) -> Option<String> {
+        if shown.suppressed {
+            return None;
+        }
+        let ours = shown
+            .links
+            .iter()
+            .filter_map(|link| self.found(link))
+            .filter(|found| !found.place.age_restricted || found.link.channel == shown.channel)
+            .map(|found| embed_json(&found.link, &found.linked, found.place.name.as_deref()))
+            .collect::<Vec<_>>();
+        (!ours.is_empty()).then(|| {
+            let all = shown.own.iter().chain(&ours).cloned().collect::<Vec<_>>();
+            format!("[{}]", all.join(","))
+        })
+    }
+
+    fn wait_for(&mut self, id: u64, history: bool) -> bool {
+        let Some(shown) = self.shown.iter().find(|shown| shown.id == id) else {
+            return false;
+        };
+        if shown.suppressed {
+            return false;
+        }
+        let holder = shown.channel;
+        let mut missing = shown
+            .links
+            .iter()
+            .filter(|link| self.found(link).is_none())
+            .filter(|link| !PACER.with_borrow(|pacer| pacer.is_failed(key(link))))
+            .filter(|link| !self.waiting.iter().any(|job| job.link == **link))
+            .copied()
+            .collect::<Vec<_>>();
+        if !history {
+            missing.reverse();
+        }
+        for link in missing {
+            if self.waiting.len() >= MOST_WAITING {
+                self.waiting.pop_back();
+            }
+            let job = Job {
+                link,
+                holder,
+                history,
+            };
+            if history {
+                self.waiting.push_back(job);
+            } else {
+                self.waiting.push_front(job);
+            }
+        }
+        !self.waiting.is_empty()
+    }
+
+    fn update(&mut self, id: u64) -> Option<String> {
+        let at = self.shown.iter().position(|shown| shown.id == id)?;
+        let embeds = self.embeds(&self.shown[at])?;
+        let shown = &mut self.shown[at];
+        shown.previewed = true;
+        Some(partial(shown, &embeds))
+    }
+}
+
+fn partial(shown: &Shown, embeds: &str) -> String {
+    let guild = shown
+        .guild
+        .map_or_default(|guild| format!("\"guild_id\":\"{guild}\","));
+    format!(
+        "{{\"id\":\"{}\",\"channel_id\":\"{}\",{guild}\"embeds\":{embeds}}}",
+        shown.id, shown.channel
+    )
+}
+
+fn key(link: &MessageLink) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    link.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
+    if tag == Hook::Delete {
+        if let Some(id) = payload.id() {
+            STATE.with_borrow_mut(|state| state.shown.retain(|shown| shown.id != id));
+        }
+        return Verdict::Keep;
+    }
+    let known = payload.id().is_some_and(|id| {
+        STATE.with_borrow(|state| state.shown.iter().any(|shown| shown.id == id))
+    });
+    if !known
+        && !payload
+            .content()
+            .is_some_and(|content| content.contains("/channels/"))
+    {
+        return Verdict::Keep;
+    }
+    let message = payload.json();
+    let (embeds, load) = STATE.with_borrow_mut(|state| {
+        let Some(id) = state.note(&message) else {
+            return (None, false);
+        };
+        let load = state.wait_for(id, false);
+        let embeds = state.shown.back().and_then(|shown| state.embeds(shown));
+        (embeds, load)
+    });
+    if let Some(embeds) = embeds
+        && (tag == Hook::Create || message.get("embeds").is_some())
+        && message.set("embeds", &embeds)
+        && set_raw_json(payload, &message.to_text()).is_ok()
+    {
+        STATE.with_borrow_mut(|state| {
+            if let Some(shown) = state.shown.back_mut() {
+                shown.previewed = true;
+            }
+        });
+        added();
+    }
+    if load {
+        defer(Hook::Load.into(), 0);
+    }
+    Verdict::Keep
+}
+
+fn added() {
+    say_once(
+        Level::Info,
+        "message links: added a preview to a message, told once",
+    );
+}
+
+fn deliver(id: u64, last: bool) {
+    let Some(update) = STATE.with_borrow_mut(|state| state.update(id)) else {
+        return;
+    };
+    match enqueue(Event::MessageUpdate.name(), &update) {
+        Ok(()) => added(),
+        Err(GatewayError::Refused) if !last => defer(Hook::Again.into(), id),
+        Err(err) => write(
+            Level::Warn,
+            &format!("message links: a preview was not taken ({err:?})"),
+        ),
+    }
+}
+
+pub async fn again(id: u64) {
+    sleep(SAVED_MS).await;
+    if is_on(Toggle::MessageLinkEmbeds) {
+        deliver(id, true);
+    }
+}
+
+pub async fn history(channel: Option<u64>, status: u16, body: &Body) {
+    if status != 200 {
+        return;
+    }
+    let ids = STATE.with_borrow_mut(|state| {
+        state
+            .waiting
+            .retain(|job| !job.history || Some(job.holder) == channel);
+        body.messages()
+            .iter()
+            .filter(|message| {
+                message
+                    .content()
+                    .is_some_and(|content| content.contains("/channels/"))
+            })
+            .filter_map(|message| state.note(&message.json()))
+            .collect::<Vec<_>>()
+    });
+    if ids.is_empty() {
+        return;
+    }
+    let user = current_user();
+    sleep(HISTORY_MS).await;
+    if !is_on(Toggle::MessageLinkEmbeds) || current_user() != user {
+        return;
+    }
+    for &id in &ids {
+        deliver(id, false);
+        STATE.with_borrow_mut(|state| state.wait_for(id, true));
+    }
+    load().await;
+}
+
+pub async fn load() {
+    if BUSY.replace(true) {
+        return;
+    }
+    let mut refused = 0;
+    while let Some(job) = STATE.with_borrow_mut(|state| state.waiting.pop_front()) {
+        if !is_on(Toggle::MessageLinkEmbeds) {
+            break;
+        }
+        let link = job.link;
+        if PACER.with_borrow(|pacer| pacer.is_failed(key(&link))) {
+            continue;
+        }
+        if STATE.with_borrow(|state| state.found(&link).is_none()) {
+            let user = current_user();
+            let Some(place) = place(&link).await else {
+                say_once(
+                    Level::Info,
+                    "message links: left out a link into a channel this account can't read, told once",
+                );
+                continue;
+            };
+            let linked = match stored(&link).await {
+                Some(linked) => Asked::Found(linked),
+                None => ask(&link, user).await,
+            };
+            match linked {
+                Asked::Found(linked) if current_user() == user => {
+                    refused = 0;
+                    STATE.with_borrow_mut(|state| {
+                        if state.found.len() >= MOST_FOUND {
+                            state.found.pop_front();
+                        }
+                        state.found.push_back(Found {
+                            link,
+                            linked,
+                            place,
+                        });
+                    });
+                }
+                Asked::Wait if refused < MOST_REFUSED => {
+                    refused += 1;
+                    STATE.with_borrow_mut(|state| state.waiting.push_front(job));
+                    continue;
+                }
+                Asked::Wait => {
+                    write(
+                        Level::Warn,
+                        "message links: Discord keeps asking to wait, the links on screen get no preview",
+                    );
+                    STATE.with_borrow_mut(|state| state.waiting.clear());
+                    break;
+                }
+                Asked::Found(_) | Asked::Nothing => continue,
+            }
+        }
+        let holders = STATE.with_borrow(|state| {
+            state
+                .shown
+                .iter()
+                .filter(|shown| shown.links.contains(&link))
+                .map(|shown| shown.id)
+                .collect::<Vec<_>>()
+        });
+        for id in holders {
+            deliver(id, false);
+        }
+    }
+    BUSY.set(false);
+}
+
+enum Asked {
+    Found(Linked),
+    Nothing,
+    Wait,
+}
+
+async fn ask(link: &MessageLink, user: Option<u64>) -> Asked {
+    let Some(start) = PACER.with_borrow_mut(|pacer| pacer.next(now())) else {
+        return Asked::Nothing;
+    };
+    loop {
+        let left = start.saturating_sub(now()).min(LONGEST_SLEEP_MS);
+        let Ok(left @ 1..) = u32::try_from(left) else {
+            break;
+        };
+        sleep(left).await;
+    }
+    if !is_on(Toggle::MessageLinkEmbeds) || current_user() != user {
+        PACER.with_borrow_mut(|pacer| pacer.done(now()));
+        return Asked::Nothing;
+    }
+    say_once(
+        Level::Info,
+        "message links: asked Discord for a linked message, told once",
+    );
+    let answer = get(format!(
+        "/channels/{}/messages?around={}&limit=1",
+        link.channel, link.message
+    ))
+    .await;
+    PACER.with_borrow_mut(|pacer| {
+        let at = now();
+        pacer.done(at);
+        let Ok(response) = answer else {
+            return Asked::Nothing;
+        };
+        let body = Json::parse(&response.body);
+        match response.status {
+            200 => {
+                let linked = body
+                    .map_or_default(|body| body.items())
+                    .iter()
+                    .find(|message| unsigned(message, "id") == Some(link.message))
+                    .and_then(linked);
+                linked.map_or_else(
+                    || {
+                        pacer.failed(key(link));
+                        Asked::Nothing
+                    },
+                    Asked::Found,
+                )
+            }
+            429 => {
+                let wait = retry_after_ms(body.and_then(|body| body.get("retry_after")?.number()));
+                pacer.pause_until(at.saturating_add(wait));
+                write(
+                    Level::Warn,
+                    &format!("message links: Discord asked to wait {wait} ms"),
+                );
+                Asked::Wait
+            }
+            400..500 => {
+                pacer.failed(key(link));
+                Asked::Nothing
+            }
+            _ => Asked::Nothing,
+        }
+    })
+}
+
+async fn stored(link: &MessageLink) -> Option<Linked> {
+    let message = find_message(link.message).await?;
+    if message.channel() != Some(link.channel) {
+        return None;
+    }
+    linked(&message.json())
+}
+
+fn cell(row: &[Cell], at: usize) -> Option<Json> {
+    match row.get(at)? {
+        Cell::Text(text) => Json::parse(text),
+        _ => None,
+    }
+}
+
+fn ids(list: &Json) -> Vec<u64> {
+    list.items().iter().filter_map(Json::unsigned).collect()
+}
+
+async fn place(link: &MessageLink) -> Option<Place> {
+    let me = current_user()?;
+    let guild = link.guild.unwrap_or_default();
+    let args = [link.channel, guild, me].map(|id| format!("{id:020}"));
+    let rows = sql(PLACE.to_owned(), args.to_vec())
+        .await
+        .inspect_err(|_| {
+            say_once(
+                Level::Warn,
+                "message links: the channel list can't be read, links get no preview, told once",
+            );
+        })
+        .ok()?;
+    let row = rows.rows.first()?;
+    let channel = cell(row, 0)?;
+    let parent = cell(row, 1);
+    let kind = unsigned(&channel, "type")?;
+    let flag = |json: &Json| json.get("nsfw").and_then(|flag| flag.boolean()) == Some(true);
+    let place = Place {
+        name: link.guild.and_then(|_| text(&channel, "name")),
+        age_restricted: flag(&channel) || parent.as_ref().is_some_and(flag),
+    };
+    if link.guild.is_none() {
+        return matches!(kind, 1 | 3).then_some(place);
+    }
+    let thread = matches!(kind, 10..=12);
+    let ruled = if thread { parent? } else { channel };
+    let bits = |json: &Json, key| unsigned(json, key).unwrap_or_default();
+    let roles = cell(row, 3)?;
+    let roles = match roles.kind() {
+        JsonKind::Object => roles.entries().into_iter().map(|(_, role)| role).collect(),
+        _ => roles.items(),
+    };
+    let access = Access {
+        me,
+        owner: match row.get(2) {
+            Some(Cell::Text(owner)) => owner.parse().ok(),
+            _ => None,
+        },
+        guild,
+        roles: roles
+            .iter()
+            .filter_map(|role| Some((unsigned(role, "id")?, unsigned(role, "permissions")?)))
+            .collect(),
+        mine: cell(row, 4).as_ref().map(ids),
+        overwrites: items(&ruled, "permission_overwrites")
+            .iter()
+            .filter_map(|rule| {
+                Some(Overwrite {
+                    id: unsigned(rule, "id")?,
+                    member: unsigned(rule, "type")? == 1,
+                    allow: bits(rule, "allow"),
+                    deny: bits(rule, "deny"),
+                })
+            })
+            .collect(),
+        voice: matches!(kind, 2 | 13),
+    };
+    can_read(&access).then_some(place)
+}
+
+fn picture(media: &Json) -> Option<Picture> {
+    let (url, proxy_url) = discord_media(text(media, "url"), text(media, "proxy_url"))?;
+    Some(Picture {
+        url,
+        proxy_url,
+        width: unsigned(media, "width"),
+        height: unsigned(media, "height"),
+    })
+}
+
+fn first_picture(message: &Json, files: &[Json]) -> Option<Picture> {
+    let shown = |file: &&Json| {
+        text(file, "content_type").is_some_and(|kind| kind.starts_with("image/"))
+            && unsigned(file, "flags").unwrap_or_default() & IS_SPOILER == 0
+            && text(file, "filename").is_none_or(|name| !name.starts_with("SPOILER_"))
+    };
+    files.iter().find(shown).and_then(picture).or_else(|| {
+        items(message, "embeds")
+            .iter()
+            .filter(|embed| text(embed, "type").as_deref() == Some("image"))
+            .find_map(|embed| picture(&embed.get("thumbnail").or_else(|| embed.get("image"))?))
+    })
+}
+
+fn avatar(author: &Json) -> Option<String> {
+    let id = unsigned(author, "id")?;
+    let hash = text(author, "avatar").filter(|hash| {
+        hash.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    });
+    Some(hash.map_or_else(
+        || {
+            format!(
+                "https://cdn.discordapp.com/embed/avatars/{}.png",
+                (id >> 22) % 6
+            )
+        },
+        |hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
+    ))
+}
+
+fn linked(message: &Json) -> Option<Linked> {
+    let author = message.get("author")?;
+    let files = items(message, "attachments");
+    Some(Linked {
+        author: text(&author, "global_name").or_else(|| text(&author, "username"))?,
+        avatar: avatar(&author),
+        content: text(message, "content").unwrap_or_default(),
+        files: files.len(),
+        picture: first_picture(message, &files),
+        timestamp: text(message, "timestamp").filter(|time| {
+            let time = time.as_bytes();
+            time.len() >= 19 && time[4] == b'-' && time[10] == b'T' && time.is_ascii()
+        }),
+    })
+}
+
+pub fn forget() {
+    STATE.take();
+}
+
+pub fn take_back() {
+    let state = STATE.take();
+    for shown in state.shown.iter().filter(|shown| shown.previewed) {
+        let _ = enqueue(
+            Event::MessageUpdate.name(),
+            &partial(shown, &format!("[{}]", shown.own.join(","))),
+        );
+    }
+}
