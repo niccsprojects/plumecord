@@ -1,0 +1,578 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:51:04 +0100
+Subject: [PATCH] feat(ui): plugins can answer backspace and triple clicks on
+ messages
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs           | 14 ++++
+ crates/plugin-harness/src/recorder.rs      | 15 ++++
+ crates/runtime-desktop/src/double_click.rs | 93 +++++++++++++++++++---
+ crates/runtime-desktop/src/holds.rs        | 23 ++++++
+ crates/runtime-desktop/src/lib.rs          |  8 ++
+ crates/runtime-desktop/src/modal.rs        |  5 ++
+ crates/runtime-desktop/src/os.rs           | 10 +++
+ crates/runtime-mobile/src/lib.rs           |  2 +
+ crates/runtime/src/lib.rs                  |  8 +-
+ crates/runtime/src/platform.rs             | 26 ++++++
+ crates/runtime/src/wasm/actions.rs         | 17 +++-
+ crates/runtime/src/wasm/imports.rs         |  8 +-
+ 12 files changed, 215 insertions(+), 14 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 078c0fb6..1bd3562b 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -30,6 +30,8 @@ use phoenix_runtime::{
+    PageSpec,
+    PluginState,
+    Rendered,
++   TapClick,
++   TapModifiers,
+    Tweak,
+    arguments::Input,
+    discord::{
+@@ -1867,6 +1869,18 @@ impl App {
+       phoenix_runtime::wasm_double_tap(&message.json(), None)
+    }
+ 
++   #[must_use]
++   pub fn click(
++      &self,
++      message: &Message,
++      click: TapClick,
++      modifiers: TapModifiers,
++   ) -> Option<Gesture> {
++      let gesture = phoenix_runtime::wasm_click(&message.json(), modifiers, click);
++      self.settle();
++      gesture
++   }
++
+    /// Has the user take option `option` of the next picker the plugin
+    /// shows. A picker with no answer waiting is dismissed.
+    pub fn pick(&self, option: u32) {
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 2fc6ec3c..07b03594 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -48,6 +48,7 @@ use phoenix_runtime::{
+    Platform,
+    ShortcutSpec,
+    ThemeInfo,
++   TapClick,
+    Tweak,
+    UiRefusal,
+    WasmAction,
+@@ -949,6 +950,20 @@ impl Platform for Recorder {
+       Ok(())
+    }
+ 
++   fn tap_click(&self, _plugin: &str, tag: u32) -> TapClick {
++      self.with(|state| {
++         state
++            .tweaks
++            .iter()
++            .find_map(|(_, held)| match *held {
++               Tweak::BackspaceClick(held) if held == tag => Some(TapClick::Backspace),
++               Tweak::TripleClick(held) if held == tag => Some(TapClick::Triple),
++               _ => None,
++            })
++            .unwrap_or_default()
++      })
++   }
++
+    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
+       if !self.asked("double_taps", format!("double_taps {on:?}")) {
+          return Err(UiRefusal::NotOnThisPlatform);
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index dae499ed..b1f0efaa 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -20,7 +20,10 @@ use std::{
+    },
+ };
+ 
+-use phoenix_runtime::Gesture;
++use phoenix_runtime::{
++   Gesture,
++   TapClick,
++};
+ 
+ use crate::{
+    gpui::{
+@@ -46,6 +49,7 @@ const PRESS_WINDOW: Duration = Duration::from_secs(2);
+ 
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
++static HELD: Mutex<Vec<(String, u32, TapClick)>> = Mutex::new(Vec::new());
+ thread_local! {
+    // A child such as the edit box can keep a press from bubbling to the row.
+    static PRESSED_ROW: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+@@ -93,21 +97,54 @@ pub fn set_active(active: bool) {
+ 
+ /// Whether a wasm plugin asks about double clicks.
+ pub fn set_wasm_active(active: bool) {
+-   WASM_ACTIVE.store(active, Ordering::Release);
++   if WASM_ACTIVE.swap(active, Ordering::AcqRel) != active {
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++   }
+ }
+ 
+ pub fn active() -> bool {
+    ACTIVE.load(Ordering::Acquire) || WASM_ACTIVE.load(Ordering::Acquire)
+ }
+ 
+-/// The menu item a wasm plugin picks for a double click on `message`.
+-fn wasm_item(message: u64, modifiers: phoenix_runtime::TapModifiers) -> Option<String> {
++#[cfg(windows)]
++pub fn ready() -> bool {
++   modal::listens_mouse_down()
++}
++
++pub fn hold(held: Vec<(String, u32, TapClick)>) {
++   *HELD.lock().unwrap_or_else(PoisonError::into_inner) = held;
++}
++
++pub fn click_of(plugin: &str, tag: u32) -> TapClick {
++   HELD
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .find(|(owner, held, _)| owner == plugin && *held == tag)
++      .map_or(TapClick::Double, |(.., click)| *click)
++}
++
++const fn click_at(count: u64, bubbled: bool, reached: bool, backspace: bool) -> Option<TapClick> {
++   match (count, bubbled) {
++      (1, true) if backspace => Some(TapClick::Backspace),
++      (2, false) if reached && !backspace => Some(TapClick::Double),
++      (3, false) if reached && !backspace => Some(TapClick::Triple),
++      _ => None,
++   }
++}
++
++/// The menu item a wasm plugin picks for a click on `message`.
++fn wasm_item(
++   message: u64,
++   modifiers: phoenix_runtime::TapModifiers,
++   click: TapClick,
++) -> Option<String> {
+    if !WASM_ACTIVE.load(Ordering::Acquire) {
+       return None;
+    }
+    let json = crate::rows::json(message)
+       .map_or_else(|| format!("{{\"id\":\"{message}\"}}"), |json| json.to_string());
+-   let item = match phoenix_runtime::wasm_double_tap(&json, Some(modifiers))? {
++   let item = match phoenix_runtime::wasm_click(&json, modifiers, click)? {
+       Gesture::Reply => "reply",
+       Gesture::Edit => "edit",
+    };
+@@ -334,17 +371,19 @@ unsafe fn row_press(
+       }
+       let message = data as u64;
+       let row = (window as usize, message);
+-      if count == 1 && phase == modal::PHASE_BUBBLE {
++      let bubbled = phase == modal::PHASE_BUBBLE;
++      if count == 1 && bubbled {
+          PRESSED_ROW.set(Some(row));
+-         return;
+       }
+-      if count != 2 || phase != modal::PHASE_CAPTURE || PRESSED_ROW.take() != Some(row) {
++      let reached = PRESSED_ROW.get() == Some(row);
++      let Some(click) = click_at(count, bubbled, reached, Os::backspace_held()) else {
+          return;
+-      }
++      };
+       let modifiers = Os::tap_modifiers();
+       let Some(item) = phoenix_runtime::engine()
++         .filter(|_| click == TapClick::Double)
+          .and_then(|engine| crate::js::ui::double_tap(&engine, message))
+-         .or_else(|| wasm_item(message, modifiers))
++         .or_else(|| wasm_item(message, modifiers, click))
+       else {
+          return;
+       };
+@@ -368,3 +407,37 @@ unsafe fn row_press(
+       unsafe { event.add(BUTTON).write(RIGHT) };
+    });
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_click_is_one_gesture_at_most() {
++      let at = |count, bubbled| click_at(count, bubbled, true, false);
++      assert_eq!([at(1, false), at(1, true)], [None, None]);
++      assert_eq!([at(2, false), at(2, true)], [Some(TapClick::Double), None]);
++      assert_eq!([at(3, false), at(3, true)], [Some(TapClick::Triple), None]);
++      assert_eq!(at(4, false), None);
++      assert_eq!(click_at(2, false, false, false), None, "the edit box kept the press");
++   }
++
++   #[test]
++   fn holding_backspace_counts_the_first_press_alone() {
++      let at = |count, bubbled| click_at(count, bubbled, true, true);
++      assert_eq!([at(1, false), at(1, true)], [None, Some(TapClick::Backspace)]);
++      for count in 2..5 {
++         assert_eq!([at(count, false), at(count, true)], [None, None]);
++      }
++   }
++
++   #[test]
++   fn a_tap_asks_about_double_clicks_unless_held() {
++      hold(vec![("taptap".to_owned(), 1, TapClick::Backspace)]);
++      assert_eq!(click_of("taptap", 1), TapClick::Backspace);
++      assert_eq!(click_of("taptap", 0), TapClick::Double);
++      assert_eq!(click_of("other", 1), TapClick::Double);
++      hold(Vec::new());
++      assert_eq!(click_of("taptap", 1), TapClick::Double);
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 8dcfaa57..b73a38dd 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -11,6 +11,7 @@ use std::sync::{
+ };
+ 
+ use phoenix_runtime::{
++   TapClick,
+    links::Link,
+    save::Saving,
+ };
+@@ -86,6 +87,8 @@ pub enum Hold {
+    AttachmentAction(u32),
+    Save(Saving, u32),
+    HoverAction(u32),
++   BackspaceClick(u32),
++   TripleClick(u32),
+    AvatarCropZoom(u8),
+    EmojiSet(u8),
+    ClientTheme(u32),
+@@ -143,6 +146,7 @@ impl Hold {
+          Self::AttachmentAction(_) => "file attachments",
+          Self::Save(..) => "saving files",
+          Self::HoverAction(_) => "the bar over messages",
++         Self::BackspaceClick(_) | Self::TripleClick(_) => "clicks on messages",
+          Self::AvatarCropZoom(_) => "avatar cropping",
+          Self::EmojiSet(_) => "emoji sets",
+          Self::ClientTheme(_) => "theme colors",
+@@ -244,6 +248,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::AttachmentAction(_) => crate::attachment_actions::ready(),
+       #[cfg(windows)]
++      Hold::BackspaceClick(_) | Hold::TripleClick(_) => crate::double_click::ready(),
++      #[cfg(windows)]
+       Hold::HoverAction(_) => crate::hover_actions::ready(),
+       #[cfg(windows)]
+       Hold::AvatarCropZoom(_) => crate::avatar_crop::ready(),
+@@ -251,6 +257,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::VoiceDownload
+       | Hold::AttachmentAction(_)
+       | Hold::HoverAction(_)
++      | Hold::BackspaceClick(_)
++      | Hold::TripleClick(_)
+       | Hold::AvatarCropZoom(_) => false,
+       #[cfg(windows)]
+       Hold::Link(link) => crate::link_open::ready(link) || crate::link_look::ready(link),
+@@ -385,6 +393,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::SpotifyEmbedVolume(_)
+          | Hold::AttachmentAction(_)
+          | Hold::HoverAction(_)
++         | Hold::BackspaceClick(_)
++         | Hold::TripleClick(_)
+          | Hold::AvatarCropZoom(_)
+          | Hold::StreamQuality
+          | Hold::SuperReactions
+@@ -520,6 +530,19 @@ fn apply(held: &[Held]) {
+    );
+    #[cfg(windows)]
+    crate::pin_confirm::skip(held.iter().any(|entry| entry.hold == Hold::SkipPinConfirm));
++   crate::double_click::hold(
++      held
++         .iter()
++         .filter_map(|entry| {
++            let (tag, click) = match entry.hold {
++               Hold::BackspaceClick(tag) => (tag, TapClick::Backspace),
++               Hold::TripleClick(tag) => (tag, TapClick::Triple),
++               _ => return None,
++            };
++            Some((entry.owner.clone(), tag, click))
++         })
++         .collect(),
++   );
+    #[cfg(windows)]
+    crate::hover_actions::hold(
+       held
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index a5b8548f..88bca8e9 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1127,6 +1127,8 @@ impl Platform for Desktop {
+          Tweak::AttachmentAction(tag) if cfg!(windows) => Hold::AttachmentAction(tag),
+          Tweak::Save(saving, tag) if cfg!(windows) => Hold::Save(saving, tag),
+          Tweak::HoverAction(tag) if cfg!(windows) => Hold::HoverAction(tag),
++         Tweak::BackspaceClick(tag) if cfg!(windows) => Hold::BackspaceClick(tag),
++         Tweak::TripleClick(tag) if cfg!(windows) => Hold::TripleClick(tag),
+          #[cfg(windows)]
+          Tweak::AvatarCropZoom(most) if avatar_crop::STEPS.contains(&most) => {
+             Hold::AvatarCropZoom(most)
+@@ -1166,6 +1168,8 @@ impl Platform for Desktop {
+          | Tweak::AttachmentAction(_)
+          | Tweak::Save(..)
+          | Tweak::HoverAction(_)
++         | Tweak::BackspaceClick(_)
++         | Tweak::TripleClick(_)
+          | Tweak::VoiceDownload
+          | Tweak::Link(_)
+          | Tweak::FullSearchContext
+@@ -1243,6 +1247,10 @@ impl Platform for Desktop {
+       Ok(())
+    }
+ 
++   fn tap_click(&self, plugin: &str, tag: u32) -> phoenix_runtime::TapClick {
++      double_click::click_of(plugin, tag)
++   }
++
+    fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
+       #[cfg(any(x86_desktop, arm64_desktop))]
+       {
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 52d91eb3..cba21263 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1574,6 +1574,11 @@ pub fn hovered(hitbox: *const c_void, window: *const c_void) -> bool {
+       .is_some_and(|sym| unsafe { (sym.is_hovered)(hitbox, window) })
+ }
+ 
++#[cfg(windows)]
++pub fn listens_mouse_down() -> bool {
++   DISMISS_SYM.get().is_some()
++}
++
+ /// Ends the mouse event `app` is dispatching (`cx.stop_propagation()`), so no
+ /// later listener sees it. False when `propagate_event` was not located.
+ ///
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index bbc69c9b..f2983258 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -67,6 +67,10 @@ pub trait DesktopOs {
+    /// Called on the UI thread before a double click reaches plugins.
+    fn tap_modifiers() -> phoenix_runtime::TapModifiers;
+ 
++   fn backspace_held() -> bool {
++      false
++   }
++
+    /// Whether a visible Discord window has stopped answering, where the OS
+    /// can tell.
+    // ponytail: Windows only; Linux and macOS have no cheap hung-window query.
+@@ -162,6 +166,12 @@ mod windows {
+          phoenix_runtime::TapModifiers { ctrl, shift }
+       }
+ 
++      fn backspace_held() -> bool {
++         const VK_BACK: i32 = 0x08;
++         // SAFETY: no preconditions.
++         unsafe { GetAsyncKeyState(VK_BACK) < 0 }
++      }
++
+       fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
+ 
+       fn set_force_update(message: u32) {
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 596d559b..25266ea3 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -326,6 +326,8 @@ impl Platform for Mobile {
+          | Tweak::AttachmentAction(_)
+          | Tweak::Save(..)
+          | Tweak::HoverAction(_)
++         | Tweak::BackspaceClick(_)
++         | Tweak::TripleClick(_)
+          | Tweak::AvatarCropZoom(_)
+          | Tweak::FullSearchContext
+          | Tweak::JumpLinks
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 6766b1fd..73046a70 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -119,6 +119,7 @@ pub use platform::{
+    ShortcutSpec,
+    SliderMark,
+    Space,
++   TapClick,
+    TapModifiers,
+    TextStyle,
+    ThemeInfo,
+@@ -777,7 +778,12 @@ pub fn wasm_sticker_pick(sticker: u64, channel: Option<u64>) -> bool {
+ /// plugin in turn.
+ #[must_use]
+ pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
+-   wasm::actions::double_tapped(message, modifiers)
++   wasm::actions::tapped(message, modifiers, TapClick::Double)
++}
++
++#[must_use]
++pub fn wasm_click(message: &str, modifiers: TapModifiers, click: TapClick) -> Option<Gesture> {
++   wasm::actions::tapped(message, Some(modifiers), click)
+ }
+ 
+ /// Asks wasm plugins registered with `ui.hook-voice-join-requests` whether joining
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index ad00f52e..cde7b9ac 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -184,6 +184,8 @@ pub enum Tweak {
+    AttachmentAction(u32),
+    Save(Saving, u32),
+    HoverAction(u32),
++   BackspaceClick(u32),
++   TripleClick(u32),
+    AvatarCropZoom(u8),
+    /// The message hover bar shows this many quick reactions.
+    QuickReactions(u8),
+@@ -206,6 +208,8 @@ const SAVES: [(&str, Saving); 3] = [
+    ("save-files-", Saving::Files),
+ ];
+ const HOVER_ACTION: &str = "hover-action-";
++const BACKSPACE_CLICK: &str = "backspace-click-";
++const TRIPLE_CLICK: &str = "triple-click-";
+ const AVATAR_CROP_ZOOM: &str = "avatar-crop-zoom-";
+ const EMOJI_SET: &str = "emoji-set-";
+ const CLIENT_THEME: &str = "client-theme-";
+@@ -270,6 +274,12 @@ impl FromStr for Tweak {
+             if let Some(tag) = name.strip_prefix(HOVER_ACTION) {
+                return tag.parse().map(Self::HoverAction).map_err(drop);
+             }
++            if let Some(tag) = name.strip_prefix(BACKSPACE_CLICK) {
++               return tag.parse().map(Self::BackspaceClick).map_err(drop);
++            }
++            if let Some(tag) = name.strip_prefix(TRIPLE_CLICK) {
++               return tag.parse().map(Self::TripleClick).map_err(drop);
++            }
+             if let Some(most) = name.strip_prefix(AVATAR_CROP_ZOOM) {
+                return most.parse().map(Self::AvatarCropZoom).map_err(drop);
+             }
+@@ -800,6 +810,14 @@ pub enum Gesture {
+    Edit,
+ }
+ 
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum TapClick {
++   #[default]
++   Double,
++   Backspace,
++   Triple,
++}
++
+ /// Keyboard state captured before dispatching a desktop double click.
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct TapModifiers {
+@@ -1090,6 +1108,10 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   fn tap_click(&self, _plugin: &str, _tag: u32) -> TapClick {
++      TapClick::Double
++   }
++
+    /// Turns voice channel join interception on or off. On, each user-initiated
+    /// join reaches [`crate::wasm_voice_join`].
+    fn voice_joins(&self, _on: bool) -> Result<(), UiRefusal> {
+@@ -1276,12 +1298,16 @@ mod tests {
+    fn an_attachment_action_names_its_tag() {
+       assert_eq!("attachment-action-3".parse(), Ok(Tweak::AttachmentAction(3)));
+       assert_eq!("hover-action-3".parse(), Ok(Tweak::HoverAction(3)));
++      assert_eq!("backspace-click-1".parse(), Ok(Tweak::BackspaceClick(1)));
++      assert_eq!("triple-click-2".parse(), Ok(Tweak::TripleClick(2)));
+       assert_eq!("avatar-crop-zoom-16".parse(), Ok(Tweak::AvatarCropZoom(16)));
+       for bad in [
+          "attachment-action-",
+          "attachment-action-x",
+          "attachment-action--1",
+          "hover-action-",
++         "backspace-click-",
++         "triple-click-x",
+          "hover-action--1",
+          "avatar-crop-zoom-",
+          "avatar-crop-zoom-256",
+diff --git a/crates/runtime/src/wasm/actions.rs b/crates/runtime/src/wasm/actions.rs
+index 1e5b8599..05cb529f 100644
+--- a/crates/runtime/src/wasm/actions.rs
++++ b/crates/runtime/src/wasm/actions.rs
+@@ -25,6 +25,7 @@ use crate::{
+    IconSpec,
+    MenuTarget,
+    PickedGif,
++   TapClick,
+    TapModifiers,
+    WasmAction,
+    WasmGifAction,
+@@ -249,6 +250,7 @@ fn saving(session: &Session, tag: u32) -> Option<crate::save::Saving> {
+ #[derive(Clone)]
+ struct Tap {
+    id:       u64,
++   plugin:   String,
+    session:  Weak<Session>,
+    tag:      u32,
+    modifier: Option<ui::TapModifier>,
+@@ -260,6 +262,7 @@ static TAPS: Mutex<Vec<Tap>> = Mutex::new(Vec::new());
+ /// removal racing a first addition can't leave them off.
+ pub(crate) fn add_tap(
+    id: u64,
++   plugin: String,
+    session: Weak<Session>,
+    tag: u32,
+    modifier: Option<ui::TapModifier>,
+@@ -271,6 +274,7 @@ pub(crate) fn add_tap(
+    }
+    taps.push(Tap {
+       id,
++      plugin,
+       session,
+       tag,
+       modifier,
+@@ -290,8 +294,17 @@ pub(crate) fn remove_tap(id: u64) {
+ }
+ 
+ #[must_use]
+-pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
+-   let taps = lock(&TAPS).clone();
++pub fn tapped(
++   message: &str,
++   modifiers: Option<TapModifiers>,
++   click: TapClick,
++) -> Option<Gesture> {
++   let platform = crate::platform()?;
++   let mut taps = lock(&TAPS).clone();
++   taps.retain(|tap| platform.tap_click(&tap.plugin, tap.tag) == click);
++   if taps.is_empty() {
++      return None;
++   }
+    let lease = lease_of(message);
+    let gesture = taps.into_iter().find_map(|tap| {
+       if !accepts_modifier(tap.modifier, modifiers) {
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 4bab20c0..2602810a 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -2771,7 +2771,13 @@ impl ui::Host for Guest {
+       modifier: Option<ui::TapModifier>,
+    ) -> Result<Resource<Mounted>, ui::UiError> {
+       let id = next_id();
+-      actions::add_tap(id, self.session.clone(), tag, modifier)?;
++      actions::add_tap(
++         id,
++         self.plugin.name.clone(),
++         self.session.clone(),
++         tag,
++         modifier,
++      )?;
+       self
+          .table
+          .push(Mounted::DoubleTap(id))

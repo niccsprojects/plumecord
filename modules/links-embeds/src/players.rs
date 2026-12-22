@@ -4,7 +4,7 @@ use crate::links::volume_step;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
-use crate::{Toggle, is_on};
+use crate::{Toggle, is_on, opening};
 
 const VOLUME: &str = "volume";
 const VOLUME_DEFAULT: f64 = 10.0;
@@ -88,6 +88,7 @@ pub fn sync() {
     if is_on(Toggle::FixSpotifyEmbeds) {
         wanted.push(volume_switch());
     }
+    wanted.extend(opening::wanted());
     HELD.with_borrow_mut(|held| {
         for name in &wanted {
             if held.iter().any(|(known, _)| known == name) {

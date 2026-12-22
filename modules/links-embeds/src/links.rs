@@ -117,6 +117,40 @@ fn covered(text: &str) -> Vec<Range<usize>> {
     spans
 }
 
+fn address(text: &str) -> &str {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '|' | '`' | '"'))
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['.', ',', '!', '?', ';', ':', ']', '\'', '*', '~', '_'])
+}
+
+#[must_use]
+pub fn normalize(text: &str) -> Option<String> {
+    if !text.contains("/channels/") {
+        return None;
+    }
+    let code = covered(text)
+        .into_iter()
+        .filter(|span| text[span.start..].starts_with('`'))
+        .collect::<Vec<_>>();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (start, _) in text.match_indices(SCHEME) {
+        let host = start + SCHEME.len();
+        let found = address(&text[start..]);
+        if code.iter().any(|span| span.contains(&start)) || MessageLink::parse(found).is_none() {
+            continue;
+        }
+        let end = host + found[SCHEME.len()..].find('/').unwrap_or_default();
+        if text[host..end] != *DISCORD_HOSTS[0] {
+            out.push_str(&text[done..host]);
+            out.push_str(DISCORD_HOSTS[0]);
+            done = end;
+        }
+    }
+    (done > 0).then(|| out + &text[done..])
+}
+
 #[must_use]
 pub fn message_links(text: &str) -> Vec<MessageLink> {
     let mut found = Vec::new();
@@ -130,14 +164,7 @@ pub fn message_links(text: &str) -> Vec<MessageLink> {
         if hidden {
             continue;
         }
-        let url = text[start..]
-            .split(|c: char| {
-                c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '|' | '`' | '"')
-            })
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(['.', ',', '!', '?', ';', ':', ']', '\'', '*', '~', '_']);
-        if let Some(link) = MessageLink::parse(url)
+        if let Some(link) = MessageLink::parse(address(&text[start..]))
             && !found.contains(&link)
         {
             found.push(link);
@@ -307,7 +334,8 @@ pub fn discord_media(url: Option<String>, proxy_url: Option<String>) -> Option<(
     Some((url, proxy))
 }
 
-fn quoted(text: &str) -> String {
+#[must_use]
+pub fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {

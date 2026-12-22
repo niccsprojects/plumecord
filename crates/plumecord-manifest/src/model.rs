@@ -150,6 +150,8 @@ pub struct Toggle {
     pub default: bool,
     #[serde(default)]
     pub paid_unlock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
     pub status: Status,
     #[serde(default)]
     pub upstream: Option<Upstream>,

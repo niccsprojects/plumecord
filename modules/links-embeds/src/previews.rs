@@ -18,7 +18,7 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
 use crate::sunbird::plugin::settings::{Choice, Kind, Select, Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
-use crate::{Hook, Toggle, is_on};
+use crate::{Hook, Toggle, is_on, replies};
 use sunbird_sdk::{Api, Event};
 
 const GAP_MS: u64 = 1_000;
@@ -43,9 +43,32 @@ const PLACE: &str = "SELECT CAST(c.v AS TEXT), CAST(p.v AS TEXT), \
     CAST(json_extract(CAST(c.v AS TEXT), '$.parent_id') AS INTEGER)) \
     WHERE c.k = ?2 || ':' || ?1 LIMIT 1";
 
-pub struct Hooks {
+struct Hooks {
     _events: Vec<Subscription>,
     _history: Interceptor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Preview,
+    Reply,
+    Tip,
+}
+
+impl Want {
+    fn is_on(self) -> bool {
+        is_on(match self {
+            Self::Preview => Toggle::MessageLinkEmbeds,
+            Self::Reply => Toggle::ValidReply,
+            Self::Tip => Toggle::MessageLinkTooltip,
+        })
+    }
+}
+
+pub struct Original {
+    pub linked: Linked,
+    pub names: Vec<(u64, String)>,
+    pub quote: Option<String>,
 }
 
 struct Shown {
@@ -61,20 +84,21 @@ struct Shown {
 
 struct Found {
     link: MessageLink,
-    linked: Linked,
+    original: Original,
     place: Place,
 }
 
 #[derive(Clone)]
-struct Place {
+pub struct Place {
     name: Option<String>,
-    age_restricted: bool,
+    pub age_restricted: bool,
 }
 
 struct Job {
     link: MessageLink,
     holder: u64,
     history: bool,
+    want: Want,
 }
 
 #[derive(Default)]
@@ -86,12 +110,13 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    static WATCH: RefCell<Option<Hooks>> = const { RefCell::new(None) };
     static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
     static BUSY: Flag<bool> = const { Flag::new(false) };
     static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
 }
 
-fn say_once(level: Level, text: &'static str) {
+pub fn say_once(level: Level, text: &'static str) {
     if SAID.with_borrow_mut(|said| said.insert(text)) {
         write(level, text);
     }
@@ -124,7 +149,24 @@ pub fn settings() -> Vec<Spec> {
     ]
 }
 
-pub fn hooks() -> Result<Hooks, String> {
+pub fn watch() -> Result<(), String> {
+    if WATCH.with_borrow(Option::is_none) {
+        WATCH.set(Some(hooks()?));
+    }
+    Ok(())
+}
+
+pub fn sync() {
+    let on = |want: Want| want.is_on();
+    if ![Want::Preview, Want::Reply, Want::Tip].into_iter().any(on) {
+        WATCH.take();
+    }
+    if !Want::Preview.is_on() {
+        take_back();
+    }
+}
+
+fn hooks() -> Result<Hooks, String> {
     let all = Filter {
         channel: None,
         guild: None,
@@ -138,7 +180,9 @@ pub fn hooks() -> Result<Hooks, String> {
     .into_iter()
     .map(|(hook, event)| intercept(hook.into(), event.name(), all))
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|_| "this Discord build does not hand out messages, so links get no preview")?;
+    .map_err(
+        |_| "this Discord build does not hand out messages, so links and replies stay as they are",
+    )?;
     Ok(Hooks {
         _events: events,
         _history: observe(
@@ -164,15 +208,15 @@ fn listed(link: &MessageLink, author: u64) -> bool {
     allowed(link, author, mode, &links::parse_ids(&text(ID_LIST)))
 }
 
-fn text(json: &Json, key: &str) -> Option<String> {
+pub fn text(json: &Json, key: &str) -> Option<String> {
     json.get(key)?.text().filter(|text| !text.is_empty())
 }
 
-fn unsigned(json: &Json, key: &str) -> Option<u64> {
+pub fn unsigned(json: &Json, key: &str) -> Option<u64> {
     json.get(key)?.unsigned()
 }
 
-fn items(json: &Json, key: &str) -> Vec<Json> {
+pub fn items(json: &Json, key: &str) -> Vec<Json> {
     json.get(key).map_or_default(|list| list.items())
 }
 
@@ -246,7 +290,13 @@ impl State {
             .iter()
             .filter_map(|link| self.found(link))
             .filter(|found| !found.place.age_restricted || found.link.channel == shown.channel)
-            .map(|found| embed_json(&found.link, &found.linked, found.place.name.as_deref()))
+            .map(|found| {
+                embed_json(
+                    &found.link,
+                    &found.original.linked,
+                    found.place.name.as_deref(),
+                )
+            })
             .collect::<Vec<_>>();
         (!ours.is_empty()).then(|| {
             let all = shown.own.iter().chain(&ours).cloned().collect::<Vec<_>>();
@@ -267,7 +317,12 @@ impl State {
             .iter()
             .filter(|link| self.found(link).is_none())
             .filter(|link| !PACER.with_borrow(|pacer| pacer.is_failed(key(link))))
-            .filter(|link| !self.waiting.iter().any(|job| job.link == **link))
+            .filter(|link| {
+                !self
+                    .waiting
+                    .iter()
+                    .any(|job| job.link == **link && job.want == Want::Preview)
+            })
             .copied()
             .collect::<Vec<_>>();
         if !history {
@@ -281,6 +336,7 @@ impl State {
                 link,
                 holder,
                 history,
+                want: Want::Preview,
             };
             if history {
                 self.waiting.push_back(job);
@@ -316,11 +372,40 @@ fn key(link: &MessageLink) -> u64 {
     hasher.finish()
 }
 
+pub fn queue(link: MessageLink, want: Want) -> bool {
+    if PACER.with_borrow(|pacer| pacer.is_failed(key(&link))) {
+        return false;
+    }
+    STATE.with_borrow_mut(|state| {
+        let known = |job: &Job| job.link == link && job.want == want;
+        if !state.waiting.iter().any(known) && state.waiting.len() < MOST_WAITING {
+            state.waiting.push_back(Job {
+                link,
+                holder: 0,
+                history: false,
+                want,
+            });
+        }
+    });
+    true
+}
+
+fn watches_replies() -> bool {
+    Want::Reply.is_on() || Want::Tip.is_on()
+}
+
 pub fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
     if tag == Hook::Delete {
         if let Some(id) = payload.id() {
+            replies::deleted(id);
             STATE.with_borrow_mut(|state| state.shown.retain(|shown| shown.id != id));
         }
+        return Verdict::Keep;
+    }
+    if watches_replies() && replies::note(&payload.json()) {
+        defer(Hook::Load.into(), 0);
+    }
+    if !Want::Preview.is_on() {
         return Verdict::Keep;
     }
     let known = payload.id().is_some_and(|id| {
@@ -392,6 +477,19 @@ pub async fn history(channel: Option<u64>, status: u16, body: &Body) {
     if status != 200 {
         return;
     }
+    if watches_replies() {
+        let load = body
+            .messages()
+            .iter()
+            .filter(|message| replies::note(&message.json()))
+            .count();
+        if load > 0 {
+            defer(Hook::Load.into(), 0);
+        }
+    }
+    if !Want::Preview.is_on() {
+        return;
+    }
     let ids = STATE.with_borrow_mut(|state| {
         state
             .waiting
@@ -427,8 +525,8 @@ pub async fn load() {
     }
     let mut refused = 0;
     while let Some(job) = STATE.with_borrow_mut(|state| state.waiting.pop_front()) {
-        if !is_on(Toggle::MessageLinkEmbeds) {
-            break;
+        if !job.want.is_on() {
+            continue;
         }
         let link = job.link;
         if PACER.with_borrow(|pacer| pacer.is_failed(key(&link))) {
@@ -443,12 +541,12 @@ pub async fn load() {
                 );
                 continue;
             };
-            let linked = match stored(&link).await {
-                Some(linked) => Asked::Found(linked),
-                None => ask(&link, user).await,
+            let original = match stored(&link).await {
+                Some(original) => Asked::Found(Box::new(original)),
+                None => ask(&link, user, job.want).await,
             };
-            match linked {
-                Asked::Found(linked) if current_user() == user => {
+            match original {
+                Asked::Found(original) if current_user() == user => {
                     refused = 0;
                     STATE.with_borrow_mut(|state| {
                         if state.found.len() >= MOST_FOUND {
@@ -456,7 +554,7 @@ pub async fn load() {
                         }
                         state.found.push_back(Found {
                             link,
-                            linked,
+                            original: *original,
                             place,
                         });
                     });
@@ -477,6 +575,11 @@ pub async fn load() {
                 Asked::Found(_) | Asked::Nothing => continue,
             }
         }
+        STATE.with_borrow(|state| {
+            if let Some(found) = state.found(&link) {
+                replies::loaded(&link, &found.original, &found.place);
+            }
+        });
         let holders = STATE.with_borrow(|state| {
             state
                 .shown
@@ -493,12 +596,12 @@ pub async fn load() {
 }
 
 enum Asked {
-    Found(Linked),
+    Found(Box<Original>),
     Nothing,
     Wait,
 }
 
-async fn ask(link: &MessageLink, user: Option<u64>) -> Asked {
+async fn ask(link: &MessageLink, user: Option<u64>, want: Want) -> Asked {
     let Some(start) = PACER.with_borrow_mut(|pacer| pacer.next(now())) else {
         return Asked::Nothing;
     };
@@ -509,7 +612,7 @@ async fn ask(link: &MessageLink, user: Option<u64>) -> Asked {
         };
         sleep(left).await;
     }
-    if !is_on(Toggle::MessageLinkEmbeds) || current_user() != user {
+    if !want.is_on() || current_user() != user {
         PACER.with_borrow_mut(|pacer| pacer.done(now()));
         return Asked::Nothing;
     }
@@ -535,21 +638,21 @@ async fn ask(link: &MessageLink, user: Option<u64>) -> Asked {
                     .map_or_default(|body| body.items())
                     .iter()
                     .find(|message| unsigned(message, "id") == Some(link.message))
-                    .and_then(linked);
+                    .and_then(original);
                 linked.map_or_else(
                     || {
                         pacer.failed(key(link));
                         Asked::Nothing
                     },
-                    Asked::Found,
+                    |original| Asked::Found(Box::new(original)),
                 )
             }
             429 => {
-                let wait = retry_after_ms(body.and_then(|body| body.get("retry_after")?.number()));
-                pacer.pause_until(at.saturating_add(wait));
+                let pause = retry_after_ms(body.and_then(|body| body.get("retry_after")?.number()));
+                pacer.pause_until(at.saturating_add(pause));
                 write(
                     Level::Warn,
-                    &format!("message links: Discord asked to wait {wait} ms"),
+                    &format!("message links: Discord asked to wait {pause} ms"),
                 );
                 Asked::Wait
             }
@@ -562,12 +665,12 @@ async fn ask(link: &MessageLink, user: Option<u64>) -> Asked {
     })
 }
 
-async fn stored(link: &MessageLink) -> Option<Linked> {
+async fn stored(link: &MessageLink) -> Option<Original> {
     let message = find_message(link.message).await?;
     if message.channel() != Some(link.channel) {
         return None;
     }
-    linked(&message.json())
+    original(&message.json())
 }
 
 fn cell(row: &[Cell], at: usize) -> Option<Json> {
@@ -683,6 +786,21 @@ fn avatar(author: &Json) -> Option<String> {
     ))
 }
 
+fn original(message: &Json) -> Option<Original> {
+    Some(Original {
+        linked: linked(message)?,
+        names: if Want::Tip.is_on() {
+            replies::names(message)
+        } else {
+            Vec::new()
+        },
+        quote: Want::Reply
+            .is_on()
+            .then(|| replies::quote(message))
+            .flatten(),
+    })
+}
+
 fn linked(message: &Json) -> Option<Linked> {
     let author = message.get("author")?;
     let files = items(message, "attachments");
@@ -703,9 +821,12 @@ pub fn forget() {
     STATE.take();
 }
 
-pub fn take_back() {
-    let state = STATE.take();
-    for shown in state.shown.iter().filter(|shown| shown.previewed) {
+fn take_back() {
+    let shown = STATE.with_borrow_mut(|state| {
+        state.waiting.retain(|job| job.want != Want::Preview);
+        std::mem::take(&mut state.shown)
+    });
+    for shown in shown.iter().filter(|shown| shown.previewed) {
         let _ = enqueue(
             Event::MessageUpdate.name(),
             &partial(shown, &format!("[{}]", shown.own.join(","))),

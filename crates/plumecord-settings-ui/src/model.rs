@@ -63,7 +63,7 @@ pub struct ToggleRow {
     pub risks: Vec<Risk>,
     pub state: ToggleState,
     pub credit: Option<String>,
-    pub confirm_on: bool,
+    pub confirm: Option<String>,
     pub third_party: bool,
     pub settings: BTreeSet<String>,
     pub enabled: bool,
@@ -226,7 +226,11 @@ fn row(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleRow {
         state: state(snapshot, module, toggle),
         credit: toggle.upstream.as_ref().map(credit),
         third_party: toggle.third_party(),
-        confirm_on: toggle.risk.contains(&Risk::AccountRisk),
+        confirm: if toggle.risk.contains(&Risk::AccountRisk) {
+            Some(ACCOUNT_RISK_WARNING.to_owned())
+        } else {
+            toggle.confirm.clone()
+        },
         settings: view
             .into_iter()
             .flat_map(|view| &view.settings)
@@ -257,7 +261,7 @@ fn built_in_row(module: &Module, toggle: &Toggle) -> ToggleRow {
         risks: Vec::new(),
         state: ToggleState::Off,
         credit: None,
-        confirm_on: false,
+        confirm: None,
         third_party: false,
         settings: BTreeSet::new(),
         enabled: false,

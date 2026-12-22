@@ -126,6 +126,7 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     }
     check_text(module)?;
     module.toggles.iter().try_for_each(check_risk)?;
+    module.toggles.iter().try_for_each(check_confirm)?;
     module.toggles.iter().try_for_each(check_import)?;
     module.toggles.iter().try_for_each(check_native)?;
     module
@@ -321,6 +322,28 @@ fn check_risk(toggle: &Toggle) -> Result<(), ManifestError> {
         return Err(ManifestError::AccountRiskOn(id()));
     }
     Ok(())
+}
+
+const CONFIRM_MAX: usize = 200;
+
+fn check_confirm(toggle: &Toggle) -> Result<(), ManifestError> {
+    let Some(text) = &toggle.confirm else {
+        return Ok(());
+    };
+    let length = text.trim().chars().count();
+    let problem = if toggle.default {
+        "must default off"
+    } else if toggle.risk.contains(&Risk::AccountRisk) {
+        "must not carry account-risk, which asks with its own warning"
+    } else if !(EXPLAINED_MIN..=CONFIRM_MAX).contains(&length) || text.contains(['\n', '\r']) {
+        "needs one line of 20 to 200 characters saying what is lost"
+    } else {
+        return Ok(());
+    };
+    Err(ManifestError::Confirm {
+        toggle: toggle.id.0.clone(),
+        problem,
+    })
 }
 
 const SKIP_REASON_MIN: usize = 10;

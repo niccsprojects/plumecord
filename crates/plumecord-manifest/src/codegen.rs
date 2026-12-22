@@ -78,6 +78,7 @@ fn host(out: &mut String, toggles: &[&Toggle]) {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = \"generated, one entry per toggle\")]
     pub fn define(extra: Vec<crate::sunbird::plugin::settings::Spec>) {
         let mut specs = vec![\n",
     );

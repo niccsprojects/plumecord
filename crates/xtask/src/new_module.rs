@@ -75,6 +75,7 @@ fn example() -> Toggle {
         risk: BTreeSet::from([Risk::Cosmetic]),
         default: false,
         paid_unlock: false,
+        confirm: None,
         status: Status::Shipped,
         upstream: None,
         backend: Backend::Module,
@@ -221,6 +222,7 @@ fn planned(entry: &Value, grants: &BTreeSet<Grant>) -> Option<Toggle> {
         risk: planned_risk(entry, grants),
         default: false,
         paid_unlock: flag(entry, "paidUnlock"),
+        confirm: None,
         status: Status::Planned,
         upstream: Some(Upstream {
             source,
@@ -257,6 +259,7 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
         risk,
         default: false,
         paid_unlock: false,
+        confirm: None,
         status: Status::Shipped,
         upstream: None,
         backend: Backend::SunbirdPlugin {

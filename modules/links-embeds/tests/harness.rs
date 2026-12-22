@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use phoenix_runtime::Tweak;
+use phoenix_runtime::links::Link;
+use phoenix_runtime::{Decoration, Tweak};
 use plugin_harness::{Api, App, Event, Message, Method, Read, scenario};
 use serde_json::{Value, json};
 
@@ -419,4 +420,347 @@ scenario!(missing_webview_hook_keeps_the_rest, |app| {
     assert!(stored.contains("so YouTube's stay as they are"));
     assert!(stored.contains("so Spotify's stay as they are"));
     assert!(!stored.contains("does not hand out messages"));
+});
+
+const FRESH: u64 = 9_000;
+
+fn reply(id: u64, original: u64, carried: Option<&Value>) -> Value {
+    let mut reply = json!({
+        "id": id.to_string(),
+        "channel_id": THERE.to_string(),
+        "guild_id": GUILD.to_string(),
+        "type": 19,
+        "content": "yes",
+        "timestamp": "2026-12-22T10:00:00.000000+00:00",
+        "author": { "id": "78", "username": "him", "global_name": null, "avatar": null },
+        "mentions": [],
+        "attachments": [],
+        "embeds": [],
+        "message_reference": {
+            "type": 0,
+            "message_id": original.to_string(),
+            "channel_id": THERE.to_string(),
+            "guild_id": GUILD.to_string(),
+        },
+    });
+    if let Some(carried) = carried {
+        reply["referenced_message"] = carried.clone();
+    }
+    reply
+}
+
+fn tooltip(app: &App, place: Decoration, id: u64) -> Option<String> {
+    let drawn = app.decorations(place, id);
+    Some(drawn.first()?.pieces.first()?.text.clone())
+}
+
+fn links(names: &[&str]) -> Vec<Tweak> {
+    names
+        .iter()
+        .map(|name| Tweak::Link(name.parse::<Link>().unwrap()))
+        .collect()
+}
+
+scenario!(missing_reply_is_fetched_once, |app| {
+    server(app, READABLE);
+    app.setting("ValidReply").switch(true);
+    let mut message = original(1);
+    message["content"] = json!("look at https://example.com/a");
+    message["embeds"] = json!([{ "type": "link", "url": "https://example.com/a" }]);
+    app.answer(request(1), 200, &json!([message]));
+    for id in [FRESH, FRESH + 1] {
+        app.event("MESSAGE_CREATE", &reply(id, 1, None));
+        second(app);
+        let taken = app
+            .took()
+            .into_iter()
+            .filter(|taken| taken.answered().is_object())
+            .collect::<Vec<_>>();
+        assert_eq!(taken.len(), 1, "each reply gets its original once");
+        assert_eq!(taken[0].id(), Some(id));
+        assert_eq!(taken[0].answered()["id"], "1");
+        assert_eq!(taken[0].answered()["content"], "look at example.com/a");
+        assert_eq!(taken[0].answered()["embeds"], json!([]));
+    }
+    assert_eq!(app.requests(), [request(1)]);
+});
+
+scenario!(a_reply_discord_knows_is_left_alone, |app| {
+    server(app, READABLE);
+    app.setting("ValidReply").switch(true);
+    app.event("MESSAGE_CREATE", &reply(FRESH, 1, Some(&original(1))));
+    app.event("MESSAGE_CREATE", &reply(FRESH + 1, 2, Some(&Value::Null)));
+    second(app);
+    assert_eq!(app.requests(), []);
+});
+
+scenario!(a_missing_reply_that_fails_is_not_asked_again, |app| {
+    server(app, READABLE);
+    app.setting("ValidReply").switch(true);
+    app.reply(request(1), 404);
+    for id in 0..3 {
+        app.event("MESSAGE_CREATE", &reply(FRESH + id, 1, None));
+        second(app);
+    }
+    assert_eq!(app.requests(), [request(1)]);
+});
+
+scenario!(a_reply_in_a_hidden_channel_is_never_asked, |app| {
+    server(app, "0");
+    app.setting("ValidReply").switch(true);
+    app.setting("MessageLinkTooltip").switch(true);
+    app.event("MESSAGE_CREATE", &reply(FRESH, 1, None));
+    second(app);
+    assert_eq!(tooltip(app, Decoration::ReplyTooltip, 1), None);
+    assert_eq!(app.requests(), []);
+});
+
+scenario!(replies_tooltips_and_previews_share_one_pace, |app| {
+    server(app, READABLE);
+    for toggle in ["ValidReply", "MessageLinkTooltip", "MessageLinkEmbeds"] {
+        app.setting(toggle).switch(true);
+    }
+    for message in 1..=9 {
+        app.answer(request(message), 200, &json!([original(message)]));
+    }
+    let mut clock = ModuleClock::start();
+    app.gateway(Event::MessageCreate, &holding(100, 1..=3));
+    for at in 4..=6 {
+        app.event("MESSAGE_CREATE", &reply(FRESH + at, at, None));
+    }
+    app.gateway(Event::MessageCreate, &holding(101, 7..=9));
+    for at in 1..=9 {
+        let _ = tooltip(app, Decoration::LinkTooltip, at);
+        clock.check_pace(app);
+    }
+    for _ in 0..30 {
+        clock.elapse(app, Duration::from_millis(500));
+        clock.check_pace(app);
+    }
+    assert_eq!(app.requests().len(), 9, "each message is loaded once");
+});
+
+scenario!(one_rate_limit_holds_every_request, |app| {
+    server(app, READABLE);
+    app.setting("ValidReply").switch(true);
+    app.setting("MessageLinkEmbeds").switch(true);
+    app.answer(request(1), 429, &json!({ "retry_after": 5.0 }));
+    app.answer(request(2), 200, &json!([original(2)]));
+    let mut clock = ModuleClock::start();
+    app.event("MESSAGE_CREATE", &reply(FRESH, 1, None));
+    app.gateway(Event::MessageCreate, &holding(100, [2]));
+    assert_eq!(app.requests(), [request(1)]);
+    app.answer(request(1), 200, &json!([original(1)]));
+    for _ in 0..8 {
+        clock.elapse(app, Duration::from_millis(500));
+        assert!(app.requests().len() == 1 || clock.passed() >= Duration::from_secs(5));
+    }
+    for _ in 0..5 {
+        second(app);
+    }
+    assert_eq!(app.requests().len(), 3);
+});
+
+scenario!(tooltip_uses_the_cache_first, |app| {
+    server(app, READABLE);
+    app.setting("MessageLinkTooltip").switch(true);
+    app.cache(&Message::new(1).in_channel(THERE).saying("kept here"));
+    app.gateway(Event::MessageCreate, &holding(100, [1]));
+    let shown = tooltip(app, Decoration::LinkTooltip, 1).expect("the tooltip has a text");
+    assert!(shown.ends_with("\nkept here"), "{shown}");
+    assert_eq!(app.requests(), []);
+});
+
+scenario!(tooltip_loads_a_linked_message_once, |app| {
+    server(app, READABLE);
+    app.setting("MessageLinkTooltip").switch(true);
+    app.answer(request(1), 200, &json!([original(1)]));
+    app.gateway(Event::MessageCreate, &holding(100, [1]));
+    assert_eq!(app.requests(), [], "nothing is loaded before it shows");
+    for _ in 0..3 {
+        let _ = tooltip(app, Decoration::LinkTooltip, 1);
+        second(app);
+    }
+    assert_eq!(
+        tooltip(app, Decoration::LinkTooltip, 1).as_deref(),
+        Some("Her\noriginal 1")
+    );
+    assert_eq!(app.requests(), [request(1)]);
+});
+
+scenario!(a_reply_brings_its_own_tooltip, |app| {
+    server(app, "0");
+    app.setting("MessageLinkTooltip").switch(true);
+    let mut message = original(1);
+    message["content"] = json!("<@77> ||secret||");
+    message["mentions"] = json!([{ "id": "77", "username": "her", "global_name": "Her" }]);
+    app.event("MESSAGE_CREATE", &reply(FRESH, 1, Some(&message)));
+    assert_eq!(
+        tooltip(app, Decoration::ReplyTooltip, 1).as_deref(),
+        Some("Her\n@Her (spoiler)")
+    );
+    assert_eq!(app.requests(), []);
+    app.event(
+        "MESSAGE_DELETE",
+        &json!({ "id": "1", "channel_id": THERE.to_string(), "guild_id": GUILD.to_string() }),
+    );
+    assert_eq!(tooltip(app, Decoration::ReplyTooltip, 1), None);
+});
+
+scenario!(tooltip_switches_follow_settings, |app| {
+    server(app, READABLE);
+    let message = original(1);
+    let shows = || {
+        app.event("MESSAGE_CREATE", &reply(FRESH, 1, Some(&message)));
+        [Decoration::LinkTooltip, Decoration::ReplyTooltip]
+            .map(|place| !app.decorations(place, 1).is_empty())
+    };
+    assert_eq!(shows(), [false, false]);
+    app.setting("MessageLinkTooltip").switch(true);
+    assert_eq!(shows(), [true, true]);
+    app.setting("onLink").switch(false);
+    assert_eq!(shows(), [false, true]);
+    app.setting("onReply").switch(false);
+    assert_eq!(shows(), [false, false]);
+    app.setting("onLink").switch(true);
+    assert_eq!(shows(), [true, false]);
+    app.setting("MessageLinkTooltip").switch(false);
+    assert_eq!(shows(), [false, false]);
+});
+
+scenario!(previews_off_keeps_the_other_requests, |app| {
+    server(app, READABLE);
+    app.setting("ValidReply").switch(true);
+    app.setting("MessageLinkEmbeds").switch(true);
+    for message in 1..=4 {
+        app.answer(request(message), 200, &json!([original(message)]));
+    }
+    app.gateway(Event::MessageCreate, &holding(100, [1, 2]));
+    app.event("MESSAGE_CREATE", &reply(FRESH, 4, None));
+    app.setting("MessageLinkEmbeds").switch(false);
+    for _ in 0..6 {
+        second(app);
+    }
+    let asked = app.requests();
+    assert!(asked.contains(&request(4)));
+    assert!(asked.len() <= 2, "{asked:?}");
+});
+
+scenario!(reply_stamp_needs_no_request, |app| {
+    app.setting("ReplyTimestamp").switch(true);
+    assert_eq!(app.tweaks(), links(&["reply-timestamps"]));
+    assert_eq!(app.requests(), []);
+    app.setting("ReplyTimestamp").switch(false);
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(sent_message_links_lose_ptb, |app| {
+    let ptb = "https://ptb.discord.com/channels/1/2/3";
+    assert_eq!(app.send(ptb).as_deref(), Some(ptb));
+    app.setting("NormalizeMessageLinks").switch(true);
+    assert_eq!(
+        app.send(ptb).as_deref(),
+        Some("https://discord.com/channels/1/2/3")
+    );
+    assert_eq!(app.send("hello").as_deref(), Some("hello"));
+    app.setting("NormalizeMessageLinks").switch(false);
+    assert_eq!(app.send(ptb).as_deref(), Some(ptb));
+});
+
+scenario!(apps_open_only_with_their_switch, |app| {
+    app.setting("OpenInApp").switch(true);
+    assert_eq!(app.tweaks(), [], "every app is off at first");
+    app.setting("spotify").switch(true);
+    app.setting("telegram").switch(true);
+    assert_eq!(
+        app.tweaks(),
+        links(&["open-in-app-spotify", "open-in-app-telegram"])
+    );
+    app.setting("spotify").switch(false);
+    assert_eq!(app.tweaks(), links(&["open-in-app-telegram"]));
+    app.setting("OpenInApp").switch(false);
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(programs_need_their_own_switch, |app| {
+    assert_eq!(app.tweaks(), []);
+    app.setting("AlwaysTrust").switch(true);
+    assert_eq!(app.tweaks(), links(&["skip-link-warning"]));
+    app.setting("file").switch(true);
+    assert_eq!(
+        app.tweaks(),
+        links(&["skip-file-warning", "skip-link-warning"])
+    );
+    app.setting("domain").switch(false);
+    assert_eq!(app.tweaks(), [], "programs never go without websites");
+    app.setting("AlwaysTrust").switch(false);
+    app.setting("domain").switch(true);
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(the_picked_engine_searches, |app| {
+    app.setting("ReplaceGoogleSearch").switch(true);
+    assert_eq!(app.tweaks(), links(&["search-engine-duckduckgo"]));
+    app.setting("replacementEngine").pick("Kagi");
+    assert_eq!(app.tweaks(), links(&["search-engine-kagi"]));
+    app.setting("replacementEngine").pick("custom");
+    assert_eq!(app.tweaks(), [], "Google stays without an address");
+    app.setting("customEngineURL")
+        .text("http://example.com/?q=");
+    assert_eq!(app.tweaks(), []);
+    app.setting("customEngineURL")
+        .text("https://example.com/?q=");
+    assert_eq!(
+        app.tweaks(),
+        links(&["search-engine-https://example.com/?q="])
+    );
+});
+
+scenario!(colors_follow_their_lines, |app| {
+    app.setting("UrlHighlighter").switch(true);
+    assert_eq!(app.tweaks(), []);
+    app.setting("patterns")
+        .text("*.example.com #ff0000\nnonsense\ngithub #00FF00");
+    assert_eq!(
+        app.tweaks(),
+        links(&[
+            "link-color-ff0000-*.example.com",
+            "link-color-00ff00-github"
+        ])
+    );
+    app.setting("patterns").text("");
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(missing_link_hooks_keep_the_rest, |app| {
+    for switch in [
+        "open-in-app-spotify",
+        "skip-link-warning",
+        "search-engine-duckduckgo",
+        "reply-timestamps",
+        "link-color-ffffff-example.com",
+    ] {
+        app.refuse(switch);
+    }
+    for toggle in [
+        "OpenInApp",
+        "AlwaysTrust",
+        "ReplaceGoogleSearch",
+        "ReplyTimestamp",
+        "UrlHighlighter",
+        "NormalizeMessageLinks",
+    ] {
+        app.setting(toggle).switch(true);
+    }
+    assert_eq!(app.tweaks(), []);
+    let stored = app.stored();
+    assert!(stored.contains("so links open as before"));
+    assert!(stored.contains("so it stays"));
+    assert!(stored.contains("so it shows no time"));
+    assert!(stored.contains("so they keep their color"));
+    assert_eq!(
+        app.send("https://ptb.discord.com/channels/1/2/3")
+            .as_deref(),
+        Some("https://discord.com/channels/1/2/3")
+    );
 });

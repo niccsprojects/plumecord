@@ -10,6 +10,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 |---|---|---|
 | Anonymous file names | anonymise-file-names | sh-ayu, amaanq, RedBoardDev |
 | Badges from other mods | global-badges | iFlex0x, wolfieeeeeeee |
+| Better forwards | send-and-forget | amaanq |
 | Block Discord analytics | no-telemetry | Toxin.Zero, Fluxenite |
 | Block keywords | block-keywords | Toxin.Zero |
 | Blur NSFW | blur-nsfw | toxin.zero |
@@ -37,6 +38,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | Keep deleted and edited messages | message-logger | amaanq |
 | Mark all as read | read-all | acasamit, toxin.zero |
 | Member count | member-count | acasamit |
+| Message click actions | taptap | mantikafasi |
 | Message delay | message-latency | amaanq |
 | More quick reactions | more-quick-reactions | MLB-11 |
 | New login alerts | session-notifier | andruhan123YT, after Vencord's BetterSessions by amia |
@@ -74,16 +76,23 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Feature | Plugin | Authors |
 |---|---|---|
 | Client theme | ClientTheme | Nuckyz |
+| Copy file contents | CopyFileContents | Obsidian, Nuckyz |
 | Download voice messages | VoiceDownload | puv |
 | Full quality images | FixImagesQuality | Nuckyz, Vendicated |
-| Copy file contents | CopyFileContents | Obsidian, Nuckyz |
 | Full search context | FullSearchContext | Vendicated, Syncxv |
 | GIF descriptions | BetterGifAltText | Vendicated |
+| Hide media | HideMedia | Vendicated, c0nnorgg |
 | Image file names | ImageFilename | Vendicated |
 | Keep image links | ImageLink | Kyuuhachi, Sqaaakoi |
+| Load missing replies | ValidReply | newwares |
 | Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
 | No mosaic | NoMosaic | AutumnVN |
+| Quick mention | QuickMention | kemo |
+| Quick reply | QuickReply | fawn, Vendicated, pylix |
 | Quieter Spotify embeds | FixSpotifyEmbeds | Vendicated |
+| Reply timestamps | ReplyTimestamp | Kyuuhachi |
+| Search engine | ReplaceGoogleSearch | Moxxie, Ethan |
+| Show all message buttons | ShowAllMessageButtons | Nuckyz |
 | Unlocked avatar zoom | UnlockedAvatarZoom | nakoyasha |
 
 ## Equicord
@@ -92,13 +101,24 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 
 | Feature | Plugin | Authors |
 |---|---|---|
+| Always trust links | AlwaysTrust | zt, Trwy |
+| Better forwards | BetterForwards | thororen, sadan, nin0dev, VillainsRule, Davri |
 | Better YouTube embeds | BetterYouTubeEmbeds | coolelectronics, lillith, Vendicated, arHSM |
 | Copy mention | CopyUserMention | Cortex, castdrian |
 | Copy profile colors | CopyProfileColors | Crxa, Cortex, gir0fa |
 | Copy status links | CopyStatusUrls | sadan |
 | Download all attachments | DownloadAllAttachments | dhopcs, ShaunLWM |
 | Export messages | ExportMessages | veygax, dat_insanity |
+| Find reply | FindReply | newwares |
+| Hide messages | HideMessages | yash |
+| Link colors | UrlHighlighter | prism |
+| Message click actions | MessageClickActions | Vendicated, keircn, ZcraftElite, omaw |
 | Message log window and ghost pings | MessageLoggerEnhanced | Syncxv, Key |
+| Message tooltips | MessageLinkTooltip | Kyuuhachi |
+| Open links in apps | OpenInApp | Vendicated, surgedevs |
+| Pin without asking | BypassPinPrompt | thororen |
+| Plain message links | NormalizeMessageLinks | bb010g |
+| Show message embeds | ShowMessageEmbeds | Suffocate |
 | Turn off Discord's RPC server | NoRPC | Cynosphere |
 | Zip preview | ZipPreview | justjxke |
 

@@ -75,7 +75,7 @@ fn native_rows_follow_switch_rows() {
             assert_eq!(row.description, toggle.shows);
             assert_eq!(row.state, ToggleState::Off);
             assert!(row.risks.is_empty() && row.info().is_empty(), "{}", row.id);
-            assert!(!row.enabled && row.settings.is_empty() && !row.confirm_on);
+            assert!(!row.enabled && row.settings.is_empty() && row.confirm.is_none());
             assert!(calls(&snapshot, &row.target, true).is_empty(), "{}", row.id);
             assert!(
                 calls(&snapshot, &row.target, false).is_empty(),

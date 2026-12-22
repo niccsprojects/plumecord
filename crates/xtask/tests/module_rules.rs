@@ -4,6 +4,8 @@ mod actions;
 mod blocklog;
 #[path = "../../../modules/links-embeds/src/links.rs"]
 mod links;
+#[path = "../../../modules/message-actions/src/local.rs"]
+mod local;
 #[path = "../../../modules/message-logger/src/markup.rs"]
 mod logger_markup;
 #[path = "../../../modules/message-logger/src/rules.rs"]
@@ -12,6 +14,9 @@ mod logger_rules;
 use actions::{Activity, Person, Row};
 use blocklog::{BlockLog, FLUSH_MS, KEPT, Kind, WHAT_MAX, link_note};
 use links::{Access, Linked, ListMode, MessageLink, Overwrite, Picture};
+use local::{
+    Hidden, MAX_HIDDEN, MAX_LINKS, Seen, Spot, bare_links, first_reply, label, mentioned, place_in,
+};
 use logger_markup::{Mention, Names, mentions, plain};
 use logger_rules::{
     CAPS, Caps, Owner, PAGE, Query, SAVE_EVERY_MS, TEXT_MAX, Tab, attribute, clipped, export,
@@ -936,4 +941,200 @@ fn pictures_load_only_through_discord() {
         links::discord_media(None, some("http://cdn.discordapp.com/a")),
         None
     );
+}
+
+const fn spot(id: u64) -> Spot {
+    Spot {
+        id,
+        channel: 9,
+        guild: None,
+    }
+}
+
+#[test]
+fn hidden_list_drops_the_oldest_past_the_cap() {
+    let mut hidden = Hidden::new(MAX_HIDDEN);
+    for id in 1..=MAX_HIDDEN as u64 {
+        assert_eq!(hidden.hide(spot(id)), None);
+    }
+    assert_eq!(hidden.hide(spot(3)), None, "hiding twice drops nothing");
+    assert_eq!(hidden.hide(spot(u64::MAX)), Some(spot(1)));
+    assert!(!hidden.contains(1));
+    assert!(hidden.contains(2) && hidden.contains(u64::MAX));
+    assert_eq!(hidden.show_all().len(), MAX_HIDDEN);
+    assert_eq!(hidden.show_all(), []);
+}
+
+#[test]
+fn hidden_list_survives_saving_and_skips_damage() {
+    let mut hidden = Hidden::new(3);
+    hidden.hide(Spot {
+        guild: Some(5),
+        ..spot(1)
+    });
+    hidden.hide(spot(2));
+    assert_eq!(hidden.save(), "1:9:5,2:9:0");
+    let read = Hidden::load(3, "1:9:5,oops,7,2:9:0,3:9:0:4,");
+    assert_eq!(
+        read.spots().collect::<Vec<_>>(),
+        hidden.spots().collect::<Vec<_>>()
+    );
+    assert_eq!(hidden.show(1).and_then(|spot| spot.guild), Some(5));
+    assert_eq!(hidden.show(1), None);
+}
+
+const fn reply(id: u64, to: u64, replied: u64) -> Seen {
+    Seen {
+        id,
+        channel: 9,
+        author: 50,
+        reply_to: Some(to),
+        replied: Some(replied),
+        mentions: Vec::new(),
+    }
+}
+
+#[test]
+fn pings_count_only_when_asked() {
+    let ping = Seen {
+        id: 11,
+        channel: 9,
+        author: 50,
+        mentions: mentioned("hey <@7> and <@!8>, not <@&6> or <@x>"),
+        ..Seen::default()
+    };
+    assert_eq!(ping.mentions, [7, 8]);
+    assert_eq!(
+        first_reply(spot(10), 7, [&ping], false, true),
+        None,
+        "a ping is no reply"
+    );
+    assert_eq!(first_reply(spot(10), 7, [&ping], true, false), Some(11));
+}
+
+#[test]
+fn only_links_without_a_preview_are_offered() {
+    let shown = |urls: &[&str]| urls.iter().map(|&url| url.to_owned()).collect::<Vec<_>>();
+    let text = "see https://example.com/a. (https://example.com/b_(c)) `https://no.example/code` \
+                <https://example.com/d> https://example.com/a http nothttp https://";
+    assert_eq!(
+        bare_links(text, &[]),
+        [
+            "https://example.com/a",
+            "https://example.com/b_(c)",
+            "https://example.com/d",
+        ]
+    );
+    assert_eq!(
+        bare_links(
+            text,
+            &shown(&["https://www.example.com/a/", "https://example.com/d"])
+        ),
+        ["https://example.com/b_(c)"]
+    );
+    for (link, embed) in [
+        (
+            "https://youtu.be/dQw4w9WgXcQ?t=5",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&start=5",
+        ),
+        ("https://x.com/a/status/1", "https://twitter.com/a/status/1"),
+        (
+            "https://www.tiktok.com/@a/video/1",
+            "https://www.tiktok.com/@a/video/1?enable_tiktok_webview=true",
+        ),
+    ] {
+        assert_eq!(
+            bare_links(link, &shown(&[embed])),
+            Vec::<String>::new(),
+            "{link}"
+        );
+        assert_eq!(
+            place_in(&format!("https://a.example {link}"), embed),
+            Some(1)
+        );
+    }
+    let many = (0..40)
+        .map(|n| format!("https://e.example/{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(bare_links(&many, &[]).len(), MAX_LINKS);
+}
+
+#[test]
+fn odd_text_never_panics_the_embed_search() {
+    for text in [
+        "http",
+        "https://ä.ö",
+        "httpä://",
+        "https://youtu.be/ääääääääää",
+        "https://youtube.com/watch?v=ä",
+        "`http`http`",
+        "https://.)))",
+        "<@",
+        "<@>",
+        "<@!",
+    ] {
+        let _ = bare_links(text, &[text.to_owned()]);
+        let _ = (mentioned(text), label(text), place_in(text, text));
+    }
+    assert_eq!(
+        label(&format!("https://{}", "ä".repeat(80)))
+            .chars()
+            .count(),
+        60
+    );
+}
+
+#[test]
+fn jump_links_name_server_or_direct_messages() {
+    assert_eq!(spot(3).link(), "https://discord.com/channels/@me/9/3");
+    let in_server = Spot {
+        guild: Some(4),
+        ..spot(3)
+    };
+    assert_eq!(in_server.link(), "https://discord.com/channels/4/9/3");
+    assert_eq!(
+        in_server.head(),
+        r#""id":"3","channel_id":"9","guild_id":"4""#
+    );
+}
+
+const LINK_PATH: &str = "channels/1/2/3";
+
+#[test]
+fn ptb_and_canary_links_become_discord_com() {
+    for host in ["ptb.discord.com", "canary.discord.com", "discordapp.com"] {
+        assert_eq!(
+            links::normalize(&format!("see https://{host}/{LINK_PATH}, ok?")).as_deref(),
+            Some("see https://discord.com/channels/1/2/3, ok?")
+        );
+    }
+    let both =
+        format!("<https://ptb.discord.com/{LINK_PATH}> ||https://canary.discord.com/{LINK_PATH}||");
+    assert_eq!(
+        links::normalize(&both).as_deref(),
+        Some("<https://discord.com/channels/1/2/3> ||https://discord.com/channels/1/2/3||")
+    );
+    assert_eq!(
+        links::normalize(&format!("ü https://ptb.discord.com/{LINK_PATH} ü")).as_deref(),
+        Some("ü https://discord.com/channels/1/2/3 ü")
+    );
+}
+
+#[test]
+fn other_text_is_untouched() {
+    for text in [
+        "",
+        "hello",
+        "https://discord.com/channels/1/2/3",
+        "https://ptb.discord.com/channels/1/2",
+        "https://ptb.discord.com/invite/abc",
+        "http://ptb.discord.com/channels/1/2/3",
+        "https://ptb.discord.com.evil.example/channels/1/2/3",
+        "https://evil.example/?u=//ptb.discord.com/channels/1/2/3",
+        "`https://ptb.discord.com/channels/1/2/3`",
+        "```\nhttps://canary.discord.com/channels/1/2/3\n```",
+    ] {
+        assert_eq!(links::normalize(text), None, "{text}");
+    }
 }

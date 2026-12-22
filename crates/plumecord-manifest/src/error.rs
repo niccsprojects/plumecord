@@ -20,6 +20,11 @@ pub enum ManifestError {
     PaidUnlock(String),
     #[error("toggle `{0}` carries account-risk, so it must default off")]
     AccountRiskOn(String),
+    #[error("toggle `{toggle}` asks before it turns on, so it {problem}")]
+    Confirm {
+        toggle: String,
+        problem: &'static str,
+    },
     #[error(
         "toggle `{toggle}` is missing the risk labels {} its grants need",
         labels(missing)

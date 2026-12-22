@@ -23,6 +23,7 @@ Discord keeps sending what it always sends. Its client checks for mods, and its 
 | Badges from other mods | badges.equicord.org | A request for the full badge list every six hours while you use it, never for a single person |
 | Badge pictures | equicord.org, badges.vencord.dev, gb.obamabot.me, nekocord.dev, codeberg.org, paicord.llsc12.me | A request for the picture when you open a profile with such a badge |
 | Emoji set | mwittrien.github.io | The name of each emoji the first time it is drawn |
+| Search engine | The search engine you pick, or the address you enter | The text you search for, opened in your browser, when you press the row |
 | Reverse image search | Google Lens, Yandex, Bing, TinEye, SauceNAO or IQDB | The image's link, opened in your browser |
 | Fix social embeds | Mirror sites such as fixupx.com, kkinstagram.com and tnktok.com | Nothing from Plumecord. The links you send point to the mirror, so Discord and everyone who opens them contacts it |
 | Better YouTube embeds, Quieter Spotify embeds | None besides YouTube and Spotify | A script by Plumecord runs inside their player |
@@ -37,7 +38,7 @@ Discord keeps sending what it always sends. Its client checks for mods, and its 
 
 ## Extra requests to Discord
 
-Some features ask Discord for things with your account that you would otherwise open yourself. New login alerts reads your list of signed-in devices every 20 minutes. Message link embeds loads linked messages. Fix unknown mentions loads people. Copy status links asks for the link behind a status button. Full size stream preview loads the preview.
+Some features ask Discord for things with your account that you would otherwise open yourself. New login alerts reads your list of signed-in devices every 20 minutes. Message link embeds loads linked messages. Message tooltips loads the message a link or reply on screen is about, and Load missing replies the original of a reply. Each is loaded once, and only from channels you can read. Fix unknown mentions loads people. Copy status links asks for the link behind a status button. Message click actions deletes your message when you click it while holding Backspace, and pins or reacts to a message if you pick that. Full size stream preview loads the preview. Show embed sends the link you press it for to Discord, which then loads the page behind it.
 
 ## Only when you do it
 
@@ -51,6 +52,7 @@ Some features ask Discord for things with your account that you would otherwise 
 ## What stays on your PC
 
 - Message Logger keeps deleted and edited messages for 30 days by default, in files that are not encrypted. They are other people's words, so think before you share them
+- Hide messages and Hide media keep the IDs of what you hid, and Hide media a copy of the file links and embeds, so it can show them again. Discord and other people never learn what you hide
 - Translate keys and the ReviewDB token are kept in files that are not encrypted either
 - `launcher.log` and `runtime.log` can contain user IDs and your Windows user name
 

@@ -1,0 +1,1000 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:45:34 +0100
+Subject: [PATCH] feat(ui): plugin buttons in the bar over a message
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs            |  23 ++
+ crates/plugin-harness/src/recorder.rs       |  48 +++
+ crates/runtime-desktop/src/context_menu.rs  |  59 ++-
+ crates/runtime-desktop/src/double_click.rs  |   8 +
+ crates/runtime-desktop/src/holds.rs         |  23 +-
+ crates/runtime-desktop/src/hover_actions.rs | 400 ++++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs           |  10 +
+ crates/runtime-desktop/src/rows.rs          |   2 +-
+ crates/runtime-mobile/src/lib.rs            |   1 +
+ crates/runtime/src/platform.rs              |  15 +
+ crates/sigs/src/locate.rs                   |  16 +
+ crates/sigs/src/locate/hover_bar.rs         |  80 ++++
+ crates/sigs/src/located.rs                  |   6 +
+ 13 files changed, 688 insertions(+), 3 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/hover_actions.rs
+ create mode 100644 crates/sigs/src/locate/hover_bar.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 61d1e0e4..078c0fb6 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -1377,6 +1377,29 @@ impl App {
+       }
+    }
+ 
++   #[must_use]
++   pub fn hover_bar(&self, message: &Message) -> Vec<String> {
++      RECORDER
++         .hover_bar()
++         .into_iter()
++         .filter(|(id, _, conditional)| {
++            !conditional
++               || phoenix_runtime::wasm_action_asked(*id, &message.json())
++                  .expect("the plugin answers whether its button shows")
++         })
++         .map(|(_, label, _)| label)
++         .collect()
++   }
++
++   #[must_use]
++   pub fn hover_button(&self, label: &str) -> Option<Action<'_>> {
++      Some(Action {
++         app:   self,
++         id:    RECORDER.hover_button(label)?,
++         label: label.to_owned(),
++      })
++   }
++
+    #[must_use]
+    pub fn action_labeled(&self, label: &str) -> Action<'_> {
+       let id = RECORDER
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index df368f18..2fc6ec3c 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -101,6 +101,7 @@ struct State {
+    calls:    BTreeSet<String>,
+    /// Menu rows by the menu they sit in, with their labels.
+    actions:  Vec<(MenuTarget, String, u64)>,
++   hovering: Vec<WasmAction>,
+    tags:     BTreeMap<u64, u32>,
+    /// The status each scripted Discord request gets.
+    replies:  Vec<(Api, u16, Option<Vec<u8>>)>,
+@@ -158,6 +159,15 @@ impl State {
+       })
+    }
+ 
++   fn hovers(&self, id: u64) -> bool {
++      self.tags.get(&id).is_some_and(|&tag| {
++         self
++            .tweaks
++            .iter()
++            .any(|(_, held)| *held == Tweak::HoverAction(tag))
++      })
++   }
++
+    const fn next(&mut self) -> u64 {
+       self.holds += 1;
+       self.holds
+@@ -236,6 +246,7 @@ impl Recorder {
+             host:     Host::Linux,
+             calls:    BTreeSet::new(),
+             actions:  Vec::new(),
++            hovering: Vec::new(),
+             tags:     BTreeMap::new(),
+             replies:  Vec::new(),
+             requests: Vec::new(),
+@@ -313,6 +324,40 @@ impl Recorder {
+                   && named == label
+                   && state.kept.contains(&format!("action {id}"))
+                   && !state.beside(*id)
++                  && !state.hovers(*id)
++            })
++            .map(|(.., id)| *id)
++      })
++   }
++
++   pub fn hover_bar(&self) -> Vec<(u64, String, bool)> {
++      self.with(|state| {
++         let mut held = state
++            .hovering
++            .iter()
++            .filter(|action| {
++               state.kept.contains(&format!("action {}", action.id)) && state.hovers(action.id)
++            })
++            .collect::<Vec<_>>();
++         held.sort_by_key(|action| action.place());
++         held
++            .into_iter()
++            .map(|action| (action.id, action.row.label.clone(), action.conditional))
++            .collect()
++      })
++   }
++
++   pub fn hover_button(&self, label: &str) -> Option<u64> {
++      self.with(|state| {
++         state
++            .actions
++            .iter()
++            .rev()
++            .find(|(menu, named, id)| {
++               *menu == MenuTarget::Message
++                  && named == label
++                  && state.kept.contains(&format!("action {id}"))
++                  && state.hovers(*id)
+             })
+             .map(|(.., id)| *id)
+       })
+@@ -672,6 +717,9 @@ impl Platform for Recorder {
+             .actions
+             .push((action.target, action.row.label.clone(), action.id));
+          state.tags.insert(action.id, action.tag);
++         if action.target == MenuTarget::Message && action.row.icon.is_some() {
++            state.hovering.push(action.clone());
++         }
+       });
+       Ok(())
+    }
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 4129f896..94cc2127 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -597,6 +597,8 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
+                   .lock()
+                   .unwrap_or_else(PoisonError::into_inner)
+                   .invalidate_target(on);
++               #[cfg(windows)]
++               crate::hover_actions::pressed();
+             }
+          });
+       tx
+@@ -1307,12 +1309,67 @@ fn is_action_visible(action: &ActionMeta, target: Target) -> bool {
+ fn drawn_elsewhere(action: &ActionMeta) -> bool {
+    #[cfg(windows)]
+    if let Owner::Wasm { action, .. } = action.owner {
+-      return crate::attachment_actions::draws(action);
++      return crate::attachment_actions::draws(action)
++         || crate::hover_actions::drawn(action).is_some();
+    }
+    let _ = action;
+    false
+ }
+ 
++#[cfg(windows)]
++pub struct HoverRow {
++   pub action: u64,
++   pub label:  String,
++   pub icon:   &'static str,
++}
++
++#[cfg(windows)]
++pub fn hover_rows(message: u64) -> Vec<HoverRow> {
++   let drawn = |action: &ActionMeta| {
++      let Owner::Wasm { action: id, child: None } = action.owner else {
++         return None;
++      };
++      crate::hover_actions::drawn(id)
++   };
++   let mut held = ACTIONS.read().map_or_else(
++      |_| Vec::new(),
++      |actions| {
++         actions
++            .iter()
++            .filter_map(|action| Some((action.clone(), drawn(action)?)))
++            .collect::<Vec<_>>()
++      },
++   );
++   held.sort_by(|(_, (one, _)), (_, (other, _))| one.cmp(other));
++   held
++      .into_iter()
++      .filter(|(action, _)| is_action_visible(action, hovered_message(message)))
++      .map(|(action, (_, icon))| {
++         HoverRow {
++            action: action.id,
++            label: action.label,
++            icon,
++         }
++      })
++      .collect()
++}
++
++#[cfg(windows)]
++const fn hovered_message(message: u64) -> Target {
++   Target::Message {
++      id:      message,
++      channel: 0,
++   }
++}
++
++#[cfg(windows)]
++pub fn press(action: u64, message: u64) {
++   let _ = ensure_worker().send(PendingClick {
++      action,
++      target: hovered_message(message),
++   });
++}
++
+ /// The actions registered for `target`'s menu, and the top-level ones it
+ /// shows.
+ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index bc919c8e..8987e15f 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -288,6 +288,14 @@ pub mod pane {
+    }
+ }
+ 
++/// # Safety
++/// `event` is the live `MouseDownEvent` GPUI handed a listener.
++#[cfg(windows)]
++pub const unsafe fn is_left(event: *const u8) -> bool {
++   // SAFETY: the caller's guarantee.
++   unsafe { event.add(BUTTON).read() == LEFT }
++}
++
+ /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`. The
+ /// capture phase reaches this wrapper before the row's own bubble listener,
+ /// which opens the menu on a right press.
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 0990d2a6..10a8d700 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -83,6 +83,7 @@ pub enum Hold {
+    SpotifyEmbedVolume(u8),
+    AttachmentAction(u32),
+    Save(Saving, u32),
++   HoverAction(u32),
+    AvatarCropZoom(u8),
+    EmojiSet(u8),
+    ClientTheme(u32),
+@@ -137,6 +138,7 @@ impl Hold {
+          Self::SpotifyEmbedVolume(_) => "Spotify players",
+          Self::AttachmentAction(_) => "file attachments",
+          Self::Save(..) => "saving files",
++         Self::HoverAction(_) => "the bar over messages",
+          Self::AvatarCropZoom(_) => "avatar cropping",
+          Self::EmojiSet(_) => "emoji sets",
+          Self::ClientTheme(_) => "theme colors",
+@@ -238,9 +240,14 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::AttachmentAction(_) => crate::attachment_actions::ready(),
+       #[cfg(windows)]
++      Hold::HoverAction(_) => crate::hover_actions::ready(),
++      #[cfg(windows)]
+       Hold::AvatarCropZoom(_) => crate::avatar_crop::ready(),
+       #[cfg(not(windows))]
+-      Hold::VoiceDownload | Hold::AttachmentAction(_) | Hold::AvatarCropZoom(_) => false,
++      Hold::VoiceDownload
++      | Hold::AttachmentAction(_)
++      | Hold::HoverAction(_)
++      | Hold::AvatarCropZoom(_) => false,
+       #[cfg(windows)]
+       Hold::Link(link) => crate::link_open::ready(link) || crate::link_look::ready(link),
+       #[cfg(not(windows))]
+@@ -367,6 +374,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::YoutubeUnblock
+          | Hold::SpotifyEmbedVolume(_)
+          | Hold::AttachmentAction(_)
++         | Hold::HoverAction(_)
+          | Hold::AvatarCropZoom(_)
+          | Hold::StreamQuality
+          | Hold::SuperReactions
+@@ -497,6 +505,19 @@ fn apply(held: &[Held]) {
+       crate::link_look::hold(&links);
+    }
+    #[cfg(windows)]
++   crate::hover_actions::hold(
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::HoverAction(tag) = entry.hold {
++               Some((entry.owner.clone(), tag))
++            } else {
++               None
++            }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
+    crate::avatar_crop::set(held.iter().rev().find_map(|entry| {
+       if let Hold::AvatarCropZoom(largest) = entry.hold { Some(largest) } else { None }
+    }));
+diff --git a/crates/runtime-desktop/src/hover_actions.rs b/crates/runtime-desktop/src/hover_actions.rs
+new file mode 100644
+index 00000000..410fb00c
+--- /dev/null
++++ b/crates/runtime-desktop/src/hover_actions.rs
+@@ -0,0 +1,400 @@
++use std::{
++   cell::Cell,
++   collections::HashMap,
++   ffi::c_void,
++   sync::{
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::{
++   MenuTarget,
++   WasmAction,
++};
++use phoenix_sigs::locate::hover_bar::HoverBar;
++
++use crate::{
++   composer::buttons,
++   context_menu::{
++      self,
++      HoverRow,
++   },
++   favorite_media,
++   gpui::{
++      self,
++      RawAnyElement,
++      RcFnVtbl,
++   },
++   modal,
++   told::Told,
++};
++
++type BarFn = unsafe extern "C" fn(*const u8, usize, u8) -> usize;
++type FrameFn = unsafe extern "C" fn(usize, u8) -> usize;
++
++const NAME: &str = "plumecord-hover";
++const MAX_KNOWN: usize = 1024;
++const BUTTON_PX: f32 = 28.0;
++const ICON_PX: f32 = 20.0;
++const RADIUS_PX: f32 = 4.0;
++const HOVER_ALPHA: f32 = 0.12;
++const CENTER: u8 = 4;
++
++struct Offered {
++   id:     u64,
++   place:  (i32, String, u32),
++   plugin: String,
++   tag:    u32,
++   icon:   &'static str,
++}
++
++static FOUND: OnceLock<HoverBar> = OnceLock::new();
++static BAR: OnceLock<BarFn> = OnceLock::new();
++static FRAME: OnceLock<FrameFn> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static HELD: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
++static OFFERED: Mutex<Vec<Offered>> = Mutex::new(Vec::new());
++static PRESSES: LazyLock<Mutex<HashMap<usize, (u64, u64)>>> = LazyLock::new(Mutex::default);
++static TOLD: Told = Told::new();
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++
++thread_local! {
++   static BUILDING: Cell<Option<u64>> = const { Cell::new(None) };
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++   mutex.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::HOVER_BAR.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("hover bar: {err}, plugins get no buttons there");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   // SAFETY: the locator checked how many arguments each reads, and both
++   // return the node they built.
++   unsafe {
++      if let Some(orig) = crate::hook::<BarFn>(
++         image,
++         found.bar,
++         bar_detour as *const () as usize,
++         "hover bar: bar",
++      ) {
++         let _ = BAR.set(orig);
++      }
++      if let Some(orig) = crate::hook::<FrameFn>(
++         image,
++         found.frame,
++         frame_detour as *const () as usize,
++         "hover bar: frame",
++      ) {
++         let _ = FRAME.set(orig);
++      }
++   }
++   if BAR.get().is_some() && FRAME.get().is_some() {
++      log::info!(
++         "hover bar: hooked @ {:#x} and {:#x}",
++         found.bar,
++         found.frame
++      );
++   }
++}
++
++pub fn ready() -> bool {
++   let missing = [
++      (
++         BAR.get().is_some() && FRAME.get().is_some(),
++         "the bar is not hooked",
++      ),
++      (
++         favorite_media::takes_components(),
++         "nothing can be added to the bar",
++      ),
++      (buttons::tooltips_ready(), "tooltips are not found"),
++   ]
++   .into_iter()
++   .find_map(|(found, missing)| (!found).then_some(missing));
++   if let Some(missing) = missing {
++      log::warn!("hover bar: {missing}, plugins get no buttons there");
++   }
++   missing.is_none()
++}
++
++pub fn on() -> bool {
++   ON.load(Ordering::Acquire)
++}
++
++pub fn hold(held: Vec<(String, u32)>) {
++   let mut holding = lock(&HELD);
++   if *holding == held {
++      return;
++   }
++   ON.store(!held.is_empty(), Ordering::Release);
++   *holding = held;
++   drop(holding);
++   TOLD.forget();
++   redraw();
++}
++
++fn redraw() {
++   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++}
++
++pub fn added(action: &WasmAction) {
++   let icon = action.row.icon.as_ref().and_then(crate::icons::path);
++   let (MenuTarget::Message, Some(icon)) = (action.target, icon) else {
++      return;
++   };
++   lock(&OFFERED).push(Offered {
++      id: action.id,
++      place: action.place(),
++      plugin: action.plugin.clone(),
++      tag: action.tag,
++      icon,
++   });
++   if on() {
++      redraw();
++   }
++}
++
++pub fn removed(action: u64) {
++   lock(&OFFERED).retain(|offered| offered.id != action);
++   if on() {
++      redraw();
++   }
++}
++
++pub fn drawn(action: u64) -> Option<((i32, String, u32), &'static str)> {
++   if !on() {
++      return None;
++   }
++   let held = lock(&HELD);
++   lock(&OFFERED)
++      .iter()
++      .find(|offered| offered.id == action)
++      .filter(|offered| {
++         held
++            .iter()
++            .any(|(plugin, tag)| *plugin == offered.plugin && *tag == offered.tag)
++      })
++      .map(|offered| (offered.place.clone(), offered.icon))
++}
++
++pub fn pressed() {
++   if on() {
++      redraw();
++   }
++}
++
++fn remember(action: u64, message: u64) -> usize {
++   let key = favorite_media::key(format!("{action}-{message}").as_bytes());
++   let token = usize::try_from(key).unwrap_or(usize::MAX) | 1;
++   let mut presses = lock(&PRESSES);
++   if presses.len() >= MAX_KNOWN && !presses.contains_key(&token) {
++      presses.clear();
++   }
++   presses.insert(token, (action, message));
++   drop(presses);
++   token
++}
++
++unsafe extern "C" fn bar_detour(props: *const u8, theme: usize, flag: u8) -> usize {
++   if on()
++      && !props.is_null()
++      && let Some(found) = FOUND.get()
++   {
++      // SAFETY: both bars read these eight bytes of their props first.
++      let message = unsafe { props.add(found.message_at).cast::<u64>().read_unaligned() };
++      BUILDING.set(Some(message));
++   }
++   let node = unsafe { BAR.wait()(props, theme, flag) };
++   BUILDING.set(None);
++   node
++}
++
++unsafe extern "C" fn frame_detour(theme: usize, flag: u8) -> usize {
++   let node = unsafe { FRAME.wait()(theme, flag) };
++   let Some(message) = BUILDING.take().filter(|_| node != 0) else {
++      return node;
++   };
++   std::panic::catch_unwind(|| with_buttons(node, message)).unwrap_or(node)
++}
++
++fn with_buttons(node: usize, message: u64) -> usize {
++   if crate::rows::json(message).is_none() {
++      if TOLD.first(1) {
++         log::warn!("hover bar: the message under the pointer is not known, told once");
++      }
++      return node;
++   }
++   context_menu::hover_rows(message)
++      .into_iter()
++      .fold(node, |node, row| {
++         let key = format!("{NAME}-{message:x}-{:x}", row.action);
++         let draw = Box::new(move || {
++            let drawn = button(&row, remember(row.action, message));
++            if drawn.is_none() {
++               if TOLD.first(2) {
++                  log::warn!("hover bar: a button could not be built, told once");
++               }
++            } else if TOLD.first(0) {
++               log::info!("hover bar: drew a button");
++            }
++            drawn
++         });
++         // SAFETY: the node Discord just built and pushes its own to next.
++         unsafe { crate::drawn::append(node, &key, draw) }
++      })
++}
++
++fn button(row: &HoverRow, token: usize) -> Option<RawAnyElement> {
++   let icon_color = crate::mana_theme::sunbird_palette().icon;
++   let color = crate::mana_theme::color_to_hsla(icon_color, None);
++   let mut icon = gpui::svg_any(row.icon, gpui::zoomed(ICON_PX), color)?;
++   let mut cell = gpui::flex(gpui::raw_div()?)?;
++   gpui::pointing(&mut cell);
++   gpui::style_div(&mut cell, |s| {
++      s.lengths(&s.at.size, gpui::zoomed(BUTTON_PX));
++      s.lengths(&s.at.min_size, gpui::zoomed(BUTTON_PX));
++      s.lengths(&s.at.corner_radii, gpui::zoomed(RADIUS_PX));
++      s.set(s.at.align_items, CENTER);
++      s.set(s.at.justify_content, CENTER);
++   });
++   let id = gpui::intern_str(&format!("{NAME}-{:x}", row.action));
++   if gpui::supports_hover_style() {
++      gpui::hover_style(&mut cell, gpui::intern_str(&format!("{id}-icon")), |s| {
++         s.hsla(
++            s.at.background,
++            crate::mana_theme::color_to_hsla(icon_color, Some(HOVER_ALPHA)),
++         );
++      });
++   }
++   gpui::push_any(&mut cell, &mut icon);
++   modal::listen_mouse_down(&mut cell, std::ptr::without_provenance_mut(token), &PRESS);
++   buttons::labeled(cell, id, &row.label, |_| {})
++}
++
++/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
++unsafe fn press(
++   data: *const u8,
++   event: *mut u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
++         return;
++      }
++      // SAFETY: GPUI passes the live `MouseDownEvent`.
++      if !unsafe { crate::double_click::is_left(event) } {
++         return;
++      }
++      let Some((action, message)) = lock(&PRESSES).get(&data.addr()).copied() else {
++         log::warn!("hover bar: the pressed button has no message");
++         return;
++      };
++      unsafe { modal::stop_propagation(app) };
++      context_menu::press(action, message);
++   });
++}
++
++#[cfg(test)]
++mod tests {
++   use phoenix_runtime::{
++      ChoiceSpec,
++      IconSpec,
++   };
++
++   use super::*;
++
++   fn action(id: u64, plugin: &str, tag: u32, icon: Option<IconSpec>) -> WasmAction {
++      WasmAction {
++         id,
++         plugin: plugin.to_owned(),
++         tag,
++         row: ChoiceSpec {
++            label: format!("action {id}"),
++            icon,
++            danger: false,
++         },
++         priority: 0,
++         conditional: false,
++         children: Vec::new(),
++         target: MenuTarget::Message,
++      }
++   }
++
++   fn icon_of(id: u64) -> Option<&'static str> {
++      drawn(id).map(|(_, icon)| icon)
++   }
++
++   fn offer(id: u64, plugin: &str, tag: u32) {
++      lock(&OFFERED).push(Offered {
++         id,
++         place: (0, plugin.to_owned(), tag),
++         plugin: plugin.to_owned(),
++         tag,
++         icon: "icons/eye.svg",
++      });
++   }
++
++   #[test]
++   fn only_holders_get_hover_buttons() {
++      offer(9_001, "message-actions", 3);
++      offer(9_002, "media-viewer", 3);
++      offer(9_003, "message-actions", 4);
++      assert_eq!(icon_of(9_001), None);
++
++      hold(vec![("message-actions".to_owned(), 3)]);
++      assert_eq!(icon_of(9_001), Some("icons/eye.svg"));
++      assert_eq!([icon_of(9_002), icon_of(9_003)], [None, None]);
++
++      let bare = action(9_004, "message-actions", 3, None);
++      added(&bare);
++      assert_eq!(
++         icon_of(9_004),
++         None,
++         "an action without an icon stays in the menu"
++      );
++
++      removed(9_001);
++      assert_eq!(icon_of(9_001), None);
++      hold(Vec::new());
++      assert!(!on());
++   }
++
++   #[test]
++   fn buttons_keep_their_order_however_they_were_turned_on() {
++      let later = action(9_100, "message-actions", 27, None);
++      let earlier = action(9_200, "message-actions", 11, None);
++      let mut first = action(9_300, "video-tools", 1, None);
++      first.priority = -1;
++      let mut drawn = [&later, &earlier, &first];
++      drawn.sort_by_key(|action| action.place());
++      assert_eq!(drawn.map(|action| action.id), [9_300, 9_200, 9_100]);
++   }
++
++   #[test]
++   fn a_button_presses_its_action_on_its_message() {
++      let first = remember(1, 22);
++      assert_eq!(remember(1, 22), first);
++      assert_ne!(remember(2, 22), first);
++      assert_ne!(remember(1, 23), first);
++      assert_eq!(lock(&PRESSES).get(&first), Some(&(1, 22)));
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 30d37953..a359ba30 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -62,6 +62,8 @@ mod gpui_theme;
+ mod headers;
+ mod health;
+ mod holds;
++#[cfg(windows)]
++mod hover_actions;
+ mod icons;
+ #[cfg(windows)]
+ mod image_links;
+@@ -626,6 +628,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("attachment_actions", || attachment_actions::install(&image, &ix));
+    #[cfg(windows)]
++   feature("hover_actions", || hover_actions::install(&image, &ix));
++   #[cfg(windows)]
+    feature("avatar_crop", || avatar_crop::install(&image, &ix));
+    #[cfg(windows)]
+    feature("link_open", || link_open::install(&image, &ix));
+@@ -1112,6 +1116,7 @@ impl Platform for Desktop {
+          Tweak::SpotifyEmbedVolume(percent) if cfg!(windows) => Hold::SpotifyEmbedVolume(percent),
+          Tweak::AttachmentAction(tag) if cfg!(windows) => Hold::AttachmentAction(tag),
+          Tweak::Save(saving, tag) if cfg!(windows) => Hold::Save(saving, tag),
++         Tweak::HoverAction(tag) if cfg!(windows) => Hold::HoverAction(tag),
+          #[cfg(windows)]
+          Tweak::AvatarCropZoom(most) if avatar_crop::STEPS.contains(&most) => {
+             Hold::AvatarCropZoom(most)
+@@ -1150,6 +1155,7 @@ impl Platform for Desktop {
+          | Tweak::ImageFullUrl
+          | Tweak::AttachmentAction(_)
+          | Tweak::Save(..)
++         | Tweak::HoverAction(_)
+          | Tweak::VoiceDownload
+          | Tweak::Link(_)
+          | Tweak::FullSearchContext
+@@ -1740,6 +1746,8 @@ impl Platform for Desktop {
+       context_menu::wasm_added(action);
+       #[cfg(windows)]
+       attachment_actions::added(action);
++      #[cfg(windows)]
++      hover_actions::added(action);
+       Ok(())
+    }
+ 
+@@ -1747,6 +1755,8 @@ impl Platform for Desktop {
+       context_menu::wasm_removed(action.id);
+       #[cfg(windows)]
+       attachment_actions::removed(action.id);
++      #[cfg(windows)]
++      hover_actions::removed(action.id);
+    }
+ 
+    fn gif_action_added(&self, action: &WasmGifAction) -> Result<(), UiRefusal> {
+diff --git a/crates/runtime-desktop/src/rows.rs b/crates/runtime-desktop/src/rows.rs
+index 69834f08..d9f90e56 100644
+--- a/crates/runtime-desktop/src/rows.rs
++++ b/crates/runtime-desktop/src/rows.rs
+@@ -32,7 +32,7 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
+ /// `message` points to the live `Message` the row renders, for the call.
+ pub unsafe fn rendering(message: *const u8, id: u64) {
+    #[cfg(windows)]
+-   let buttons = crate::attachment_actions::on();
++   let buttons = crate::attachment_actions::on() || crate::hover_actions::on();
+    #[cfg(not(windows))]
+    let buttons = false;
+    if !buttons && !crate::accessories::active() && !crate::members::HEADERS.active() {
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index a73b6e95..57b7b16b 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -325,6 +325,7 @@ impl Platform for Mobile {
+          | Tweak::Link(_)
+          | Tweak::AttachmentAction(_)
+          | Tweak::Save(..)
++         | Tweak::HoverAction(_)
+          | Tweak::AvatarCropZoom(_)
+          | Tweak::FullSearchContext
+          | Tweak::JumpLinks
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 89f17e7f..0f13c8c3 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -180,6 +180,7 @@ pub enum Tweak {
+    SpotifyEmbedVolume(u8),
+    AttachmentAction(u32),
+    Save(Saving, u32),
++   HoverAction(u32),
+    AvatarCropZoom(u8),
+    /// The message hover bar shows this many quick reactions.
+    QuickReactions(u8),
+@@ -201,6 +202,7 @@ const SAVES: [(&str, Saving); 3] = [
+    ("save-media-", Saving::Media),
+    ("save-files-", Saving::Files),
+ ];
++const HOVER_ACTION: &str = "hover-action-";
+ const AVATAR_CROP_ZOOM: &str = "avatar-crop-zoom-";
+ const EMOJI_SET: &str = "emoji-set-";
+ const CLIENT_THEME: &str = "client-theme-";
+@@ -260,6 +262,9 @@ impl FromStr for Tweak {
+             {
+                return tag.parse().map(|tag| Self::Save(saving, tag)).map_err(drop);
+             }
++            if let Some(tag) = name.strip_prefix(HOVER_ACTION) {
++               return tag.parse().map(Self::HoverAction).map_err(drop);
++            }
+             if let Some(most) = name.strip_prefix(AVATAR_CROP_ZOOM) {
+                return most.parse().map(Self::AvatarCropZoom).map_err(drop);
+             }
+@@ -709,6 +714,13 @@ pub struct WasmAction {
+    pub target:      MenuTarget,
+ }
+ 
++impl WasmAction {
++   #[must_use]
++   pub fn place(&self) -> (i32, String, u32) {
++      (self.priority, self.plugin.clone(), self.tag)
++   }
++}
++
+ /// A wasm plugin's row in the menu a GIF in the GIF picker opens.
+ #[derive(Clone, Debug)]
+ pub struct WasmGifAction {
+@@ -1258,11 +1270,14 @@ mod tests {
+    #[test]
+    fn an_attachment_action_names_its_tag() {
+       assert_eq!("attachment-action-3".parse(), Ok(Tweak::AttachmentAction(3)));
++      assert_eq!("hover-action-3".parse(), Ok(Tweak::HoverAction(3)));
+       assert_eq!("avatar-crop-zoom-16".parse(), Ok(Tweak::AvatarCropZoom(16)));
+       for bad in [
+          "attachment-action-",
+          "attachment-action-x",
+          "attachment-action--1",
++         "hover-action-",
++         "hover-action--1",
+          "avatar-crop-zoom-",
+          "avatar-crop-zoom-256",
+       ] {
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index e01abd7c..362a06aa 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -65,6 +65,8 @@ pub mod header;
+ #[cfg(desktop_locators)]
+ pub mod hosted;
+ #[cfg(desktop_locators)]
++pub mod hover_bar;
++#[cfg(desktop_locators)]
+ pub mod http;
+ #[cfg(desktop_locators)]
+ pub mod image;
+@@ -1947,6 +1949,20 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "message hover bar",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = hover_bar::hover_bar(ix)?;
++         hookable(ix, found.bar)?;
++         hookable(ix, found.frame)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "avatar crop",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/hover_bar.rs b/crates/sigs/src/locate/hover_bar.rs
+new file mode 100644
+index 00000000..f6f6f122
+--- /dev/null
++++ b/crates/sigs/src/locate/hover_bar.rs
+@@ -0,0 +1,80 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const FRAME: &[u8] = b"hover-bar-frame";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct HoverBar {
++   pub bar:        usize,
++   pub frame:      usize,
++   pub message_at: usize,
++}
++
++pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
++   let frame = ix.literal(FRAME).one("message hover bar frame")?;
++   let sets = frame.callers();
++   let sets = sets.iter().copied().collect::<Vec<_>>();
++   let [first, second] = sets[..] else {
++      return Err(format!("{} functions draw a hover bar, not 2", sets.len()));
++   };
++   let bar = match (reaches(ix, &first, &second), reaches(ix, &second, &first)) {
++      (true, false) => first,
++      (false, true) => second,
++      _ => return Err("neither hover bar hands over to the other".to_owned()),
++   };
++   let ids = [first, second].map(|set| first_field(&insns(ix, &set)));
++   let [Some(message_at), Some(other)] = ids else {
++      return Err("a hover bar does not read its message first".to_owned());
++   };
++   if message_at != other {
++      return Err(format!("the hover bars read {message_at:#x} and {other:#x} first"));
++   }
++   for func in [bar.start, frame.start] {
++      let words = phoenix_hook::x86::stack_arity(ix.image, func)?;
++      if words != 0 {
++         return Err(format!("{func:#x} reads {words} argument words"));
++      }
++   }
++   Ok(HoverBar {
++      bar: bar.start,
++      frame: frame.start,
++      message_at,
++   })
++}
++
++fn reaches(ix: &Index<'_>, from: &Func<'_>, to: &Func<'_>) -> bool {
++   insns(ix, from)
++      .iter()
++      .any(|insn| insn.is_jmp_short_or_near() && insn.near_branch64() == to.start as u64)
++}
++
++fn first_field(body: &[Instruction]) -> Option<usize> {
++   body
++      .iter()
++      .take_while(|insn| {
++         insn.mnemonic() != Mnemonic::Call
++            && !(insn.op0_kind() == OpKind::Register && insn.op0_register() == Register::RCX)
++      })
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op0_register().is_gpr64()
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == Register::RCX
++            && insn.memory_index() == Register::None
++      })
++      .and_then(|insn| usize::try_from(insn.memory_displacement64()).ok())
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 7dc05b44..3d521813 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -771,6 +771,10 @@ pub static ATTACHMENT_CARD: Locator<locate::attachment_card::AttachmentCard> =
+    Locator::new("attachment_card::attachment_card", |ix| {
+       locate::attachment_card::attachment_card(ix)
+    });
++pub static HOVER_BAR: Locator<locate::hover_bar::HoverBar> =
++   Locator::new("hover_bar::hover_bar", |ix| {
++      locate::hover_bar::hover_bar(ix)
++   });
+ pub static AVATAR_CROP: Locator<locate::avatar_crop::AvatarCrop> =
+    Locator::new("avatar_crop::avatar_crop", |ix| {
+       locate::avatar_crop::avatar_crop(ix)
+@@ -810,6 +814,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &ATTACHMENT_CARD,
+    #[cfg(windows)]
++   &HOVER_BAR,
++   #[cfg(windows)]
+    &AVATAR_CROP,
+    #[cfg(windows)]
+    &LINK_OPEN,

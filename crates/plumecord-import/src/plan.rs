@@ -129,7 +129,7 @@ impl Draft<'_> {
             title: toggle.title.clone(),
             on: wanted,
         };
-        if wanted && row.confirm_on {
+        if wanted && row.confirm.is_some() {
             self.lines[CONFIRM].push(place);
             self.plan.confirm.push(change);
             return;

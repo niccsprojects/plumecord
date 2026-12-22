@@ -1,16 +1,22 @@
 mod links;
+mod opening;
 mod players;
 mod previews;
+mod replies;
+mod rules;
 
 use std::cell::RefCell;
 
+use exports::sunbird::plugin::messages_handler::Verdict as SendVerdict;
 use exports::sunbird::plugin::rewrite_handler::Verdict;
 use plumecord_sdk::{Status, Switchboard, Unavailable};
-use previews::Hooks;
 use sunbird::plugin::discord::Request;
 use sunbird::plugin::entities::Body;
 use sunbird::plugin::gateway::Payload;
+use sunbird::plugin::messages::{SendHook, hook_send};
 use sunbird::plugin::settings::Value;
+use sunbird::plugin::types::Place;
+use sunbird::plugin::ui::Rendered;
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
@@ -22,12 +28,16 @@ enum Hook {
     History,
     Load,
     Again,
+    Send,
+    Tip,
+    LinkTip,
+    ReplyTip,
 }
 
 #[expect(dead_code, reason = "hooks stay while their toggle holds them")]
 enum Held {
-    Previews(Hooks),
-    Players,
+    Switches,
+    Sending(SendHook),
 }
 
 thread_local! {
@@ -39,22 +49,21 @@ fn is_on(toggle: Toggle) -> bool {
 }
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
-    match toggle {
-        Toggle::MessageLinkEmbeds => previews::hooks().map(Held::Previews).map_err(Unavailable),
-        Toggle::BetterYouTubeEmbeds => players::youtube()
-            .map(|()| Held::Players)
-            .map_err(Unavailable::from),
-        Toggle::FixSpotifyEmbeds => players::spotify()
-            .map(|()| Held::Players)
-            .map_err(Unavailable::from),
-    }
+    let ready = match toggle {
+        Toggle::NormalizeMessageLinks => return Ok(Held::Sending(hook_send(Hook::Send.into()))),
+        Toggle::MessageLinkEmbeds | Toggle::ValidReply => previews::watch(),
+        Toggle::MessageLinkTooltip => replies::enable_tooltips(),
+        Toggle::BetterYouTubeEmbeds => players::youtube().map_err(str::to_owned),
+        Toggle::FixSpotifyEmbeds => players::spotify().map_err(str::to_owned),
+        toggle => opening::enable(toggle).map_err(str::to_owned),
+    };
+    ready.map(|()| Held::Switches).map_err(Unavailable)
 }
 
 fn sync() -> Status {
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
-    if !is_on(Toggle::MessageLinkEmbeds) {
-        previews::take_back();
-    }
+    previews::sync();
+    replies::sync();
     players::sync();
     status
 }
@@ -67,6 +76,8 @@ module! {
         async fn init() -> Result<(), String> {
             let mut settings = previews::settings();
             settings.extend(players::settings());
+            settings.extend(replies::settings());
+            settings.extend(opening::settings());
             host::define(settings);
             host::report(&sync());
             Ok(())
@@ -78,7 +89,16 @@ module! {
 
         async fn account_switched(_user: u64) {
             previews::forget();
+            replies::forget();
             host::report(&sync());
+        }
+
+        fn send(_tag: Hook, text: String, _place: Place) -> SendVerdict {
+            links::normalize(&text).map_or(SendVerdict::Keep, SendVerdict::Replace)
+        }
+
+        fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+            replies::render(id)
         }
 
         fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
@@ -93,6 +113,7 @@ module! {
             match tag {
                 Hook::Load => previews::load().await,
                 Hook::Again => previews::again(id).await,
+                Hook::Tip => replies::find(id).await,
                 _ => {}
             }
         }

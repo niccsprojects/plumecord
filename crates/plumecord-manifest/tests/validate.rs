@@ -199,6 +199,41 @@ fn account_risk_must_default_off() {
 }
 
 #[test]
+fn asking_toggle_must_default_off_and_say_why() {
+    let asking = |risk: &str, default: bool, text: &str| {
+        single(&format!(
+            "risk = [\"{risk}\"]\ndefault = {default}\nconfirm = \"{text}\""
+        ))
+    };
+    let why = "Discord no longer asks you. Turn it on anyway?";
+    let refused = |problem| {
+        Err(ManifestError::Confirm {
+            toggle: "Thing".into(),
+            problem,
+        })
+    };
+    assert_eq!(asking("cosmetic", true, why), refused("must default off"));
+    assert_eq!(
+        asking("account-risk", false, why),
+        refused("must not carry account-risk, which asks with its own warning")
+    );
+    for text in [
+        "",
+        "Sure?",
+        "Two lines of text\\nare one too many",
+        &"x".repeat(201),
+    ] {
+        assert_eq!(
+            asking("cosmetic", false, text),
+            refused("needs one line of 20 to 200 characters saying what is lost"),
+            "{text}"
+        );
+    }
+    let module = asking("cosmetic", false, why).unwrap();
+    assert_eq!(module.toggles[0].confirm.as_deref(), Some(why));
+}
+
+#[test]
 fn risk_must_cover_grants() {
     let below = |grants: &str, risk: &str| {
         parse(&manifest(

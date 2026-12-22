@@ -157,10 +157,34 @@ fn absent_plugin_is_missing() {
 }
 
 #[test]
+fn asking_toggle_asks_with_its_own_text() {
+    let mut index = index();
+    let toggle = index
+        .modules
+        .iter_mut()
+        .flat_map(|module| &mut module.toggles)
+        .find(|toggle| toggle.id.as_str() == "QuickReply")
+        .unwrap();
+    toggle.confirm = Some("Replies go out at once".to_owned());
+    let plugins = installed();
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &plugins,
+    };
+    let rows = page(&snapshot, "message-actions", "").unwrap();
+    let quick = row(&rows, "QuickReply");
+    assert_eq!(quick.confirm.as_deref(), Some("Replies go out at once"));
+    assert!(!quick.risks.contains(&Risk::AccountRisk));
+}
+
+#[test]
 fn account_risk_toggle_asks_before_turning_on() {
     let rows = rows(&installed(), "message-actions");
-    assert!(row(&rows, "PaidThemes").confirm_on);
-    assert!(!row(&rows, "QuickReply").confirm_on);
+    assert_eq!(
+        row(&rows, "PaidThemes").confirm.as_deref(),
+        Some(ACCOUNT_RISK_WARNING)
+    );
+    assert_eq!(row(&rows, "QuickReply").confirm, None);
     assert_eq!(
         row(&rows, "PaidThemes").target,
         Target::ModuleSwitch {

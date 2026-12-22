@@ -1,6 +1,11 @@
 mod actions;
 mod files;
+mod hiding;
+mod local;
+mod quick;
+mod replies;
 mod transfer;
+mod unfurl;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -8,7 +13,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use actions::{Activity, Person, ROWS, Row, StatusButton};
 use plumecord_sdk::{Pacer, Status, Switchboard, Unavailable, retry_after_ms};
-use sunbird::plugin::discord::{Interceptor, Method, Request, Route, get, observe};
+use sunbird::plugin::discord::{
+    Interceptor, Method, Request, RequestError, Response, Route, get, observe,
+};
 use sunbird::plugin::entities::{Body, Message};
 use sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
 use sunbird::plugin::host::{now, sleep};
@@ -18,7 +25,8 @@ use sunbird::plugin::settings::Value;
 use sunbird::plugin::tweaks::{Held as Switch, take};
 use sunbird::plugin::types::Icon;
 use sunbird::plugin::ui::{
-    Action, Choice, MenuTarget, MessageAction, add_menu_action, copy, current_place, toast,
+    Action, Choice, MenuTarget, MessageAction, Rendered, add_menu_action, add_message_action, copy,
+    current_place, toast,
 };
 use sunbird_sdk::{Api, Event};
 
@@ -36,6 +44,24 @@ enum Hook {
     Export,
     Download,
     CopyFile,
+    HideMessage,
+    HideButton,
+    HiddenUpdate,
+    HiddenDelete,
+    HiddenBulk,
+    HiddenPage,
+    HideMedia,
+    ShowMedia,
+    MediaNote,
+    MediaUpdate,
+    MediaPage,
+    JumpToReply,
+    ReplyCreate,
+    ReplyDelete,
+    ReplyBulk,
+    ReplyPage,
+    ShowEmbed,
+    Mention,
 }
 
 #[expect(
@@ -49,6 +75,10 @@ enum Held {
     Colors(Interceptor),
     Save(Action, Switch),
     CopyFile(Action, Option<Switch>),
+    Hiding(hiding::Hooks),
+    Replies(replies::Hooks),
+    Embeds(Action),
+    Button(Action, Option<Switch>),
 }
 
 const GAP_MS: u64 = 1_000;
@@ -96,6 +126,62 @@ fn say_once(level: Level, text: &'static str) {
 
 fn is_on(toggle: Toggle) -> bool {
     SWITCHBOARD.with_borrow(|switchboard| switchboard.is_on(toggle))
+}
+
+fn with_hooks(toggle: Toggle, work: impl FnOnce(&hiding::Hooks)) {
+    SWITCHBOARD.with_borrow(|switchboard| {
+        if let Some(Held::Hiding(hooks)) = switchboard.held(toggle) {
+            work(hooks);
+        }
+    });
+}
+
+fn message_row(hook: Hook, label: &str, icon: &str) -> Result<Action, String> {
+    let action = MessageAction {
+        row: Choice {
+            label: label.to_owned(),
+            icon: Some(Icon::Mana(icon.to_owned())),
+            danger: false,
+        },
+        priority: 0,
+        conditional: true,
+        children: Vec::new(),
+    };
+    add_message_action(hook.into(), &action)
+        .map_err(|_| "the message menu was not found in this Discord build".to_owned())
+}
+
+fn in_hover_bar(hook: Hook) -> Option<Switch> {
+    let held = take(&format!("hover-action-{}", u32::from(hook))).ok();
+    if held.is_none() {
+        say_once(
+            Level::Info,
+            "hover bar: not available, its buttons stay in the message menu, told once",
+        );
+    }
+    held
+}
+
+fn watch(events: &[(Hook, &str)]) -> Option<Vec<Subscription>> {
+    let all = Filter {
+        channel: None,
+        guild: None,
+        author: None,
+    };
+    events
+        .iter()
+        .map(|&(hook, event)| subscribe(hook.into(), event, all).ok())
+        .collect()
+}
+
+fn history(hook: Hook) -> Interceptor {
+    observe(
+        hook.into(),
+        &Route {
+            method: Some(Method::Get),
+            endpoint: Api::Messages.into(),
+        },
+    )
 }
 
 fn put<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
@@ -163,6 +249,12 @@ fn presences() -> Result<Vec<Subscription>, Unavailable> {
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
+        Toggle::ShowAllMessageButtons => quick::all_buttons().map(Held::Switch),
+        Toggle::BypassPinPrompt => quick::pin_at_once().map(Held::Switch),
+        Toggle::QuickReply => quick::reply_keys().map(Held::Switch),
+        Toggle::QuickMention => quick::mention_button()
+            .map(|(row, bar)| Held::Button(row, bar))
+            .map_err(Unavailable),
         Toggle::FullSearchContext => take("full-search-context").map(Held::Switch).map_err(|_| {
             Unavailable::from(
                 "the menu of search results was not found in this Discord build, so it stays short",
@@ -192,15 +284,23 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::CopyFileContents => {
             transfer::copy_button().map(|(row, beside)| Held::CopyFile(row, beside))
         }
+        Toggle::HideMessages => hiding::message_hooks()
+            .map(Held::Hiding)
+            .map_err(Unavailable),
+        Toggle::HideMedia => hiding::media_hooks().map(Held::Hiding).map_err(Unavailable),
+        Toggle::FindReply => replies::hooks().map(Held::Replies).map_err(Unavailable),
+        Toggle::ShowMessageEmbeds => unfurl::row().map(Held::Embeds).map_err(Unavailable),
     }
 }
 
 fn sync() -> Status {
+    let hid_media = is_on(Toggle::HideMedia);
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
     if !COPY_TOGGLES.into_iter().any(is_on) {
         COPY_ROW.take();
     }
     transfer::sync();
+    quick::sync();
     PEOPLE.with_borrow_mut(|people| {
         if !is_on(Toggle::CopyStatusUrls) {
             people.activities.clear();
@@ -212,6 +312,15 @@ fn sync() -> Status {
             people.server_colors.clear();
         }
     });
+    if !is_on(Toggle::HideMessages) {
+        hiding::messages_off();
+    }
+    if hid_media && !is_on(Toggle::HideMedia) {
+        hiding::media_off();
+    }
+    if !is_on(Toggle::FindReply) {
+        replies::forget();
+    }
     status
 }
 
@@ -344,16 +453,14 @@ fn known_urls(user: u64, button: &StatusButton) -> Option<Vec<String>> {
     })
 }
 
-async fn ask(user: u64, button: &StatusButton) -> Result<Vec<String>, &'static str> {
-    let mut hasher = DefaultHasher::new();
-    button.path.hash(&mut hasher);
-    let id = hasher.finish();
-    if PACER.with_borrow(|pacer| pacer.is_failed(id)) {
-        return Err(GONE);
-    }
+fn is_refused(id: u64) -> bool {
+    PACER.with_borrow(|pacer| pacer.is_failed(id))
+}
+
+async fn turn() -> Result<(), &'static str> {
     let at = now();
     let Some(start) = PACER.with_borrow_mut(|pacer| pacer.next(at)) else {
-        return Err("Still getting the last link, try again in a moment");
+        return Err("Still waiting for Discord, try again in a moment");
     };
     if let Ok(wait) = u32::try_from(start.saturating_sub(at))
         && wait > 0
@@ -367,10 +474,13 @@ async fn ask(user: u64, button: &StatusButton) -> Result<Vec<String>, &'static s
         }
         sleep(wait).await;
     }
-    let answer = get(button.path.clone()).await;
+    Ok(())
+}
+
+fn answered(id: u64, answer: &Result<Response, RequestError>) {
     PACER.with_borrow_mut(|pacer| {
         pacer.done(now());
-        match &answer {
+        match answer {
             Ok(response) if response.status == 429 => {
                 let seconds =
                     Json::parse(&response.body).and_then(|body| body.get("retry_after")?.number());
@@ -380,6 +490,18 @@ async fn ask(user: u64, button: &StatusButton) -> Result<Vec<String>, &'static s
             Ok(_) | Err(_) => {}
         }
     });
+}
+
+async fn ask(user: u64, button: &StatusButton) -> Result<Vec<String>, &'static str> {
+    let mut hasher = DefaultHasher::new();
+    button.path.hash(&mut hasher);
+    let id = hasher.finish();
+    if is_refused(id) {
+        return Err(GONE);
+    }
+    turn().await?;
+    let answer = get(button.path.clone()).await;
+    answered(id, &answer);
     let response = match answer {
         Ok(response) if response.status == 200 => response,
         Ok(response) => {
@@ -445,36 +567,46 @@ module! {
     tags: Hook,
     impl Plugin for Module {
         async fn init() -> Result<(), String> {
-            host::define(transfer::settings());
+            let mut settings = hiding::settings();
+            settings.extend(replies::settings());
+            settings.extend(transfer::settings());
+            settings.extend(quick::settings());
+            host::define(settings);
             host::report(&sync());
+            hiding::started();
             Ok(())
         }
 
-        async fn setting_changed(_key: String, _value: Value) {
+        async fn setting_changed(key: String, _value: Value) {
             host::report(&sync());
-        }
-
-        async fn setting_pressed(key: String) {
-            if key == transfer::COPY_FRIENDS {
-                transfer::copy_friends().await;
+            if key == hiding::NO_BUTTON {
+                hiding::sync_button();
             }
         }
 
-        fn action_visible(tag: Hook, message: &Message) -> bool {
-            tag == Hook::CopyFile && transfer::has_text_file(message)
-        }
-
-        async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
-            if tag == Hook::CopyFile {
-                transfer::copy_text_file(message).await;
+        async fn setting_pressed(key: String) {
+            match key.as_str() {
+                hiding::SHOW_HIDDEN => hiding::show_messages(),
+                transfer::COPY_FRIENDS => transfer::copy_friends().await,
+                _ => {}
             }
         }
 
         async fn account_switched(_user: u64) {
+            hiding::forget_copies();
+            replies::forget();
             host::report(&sync());
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
+            match tag {
+                Hook::HiddenUpdate => return hiding::message_changed(payload),
+                Hook::HiddenDelete | Hook::HiddenBulk => return hiding::message_deleted(payload),
+                Hook::MediaUpdate => return hiding::media_changed(payload),
+                Hook::ReplyCreate => return replies::created(payload),
+                Hook::ReplyDelete | Hook::ReplyBulk => return replies::deleted(payload),
+                _ => {}
+            }
             let json = payload.json();
             match tag {
                 Hook::Presence => note_presence(user_of(&json), &json),
@@ -500,13 +632,51 @@ module! {
             }
         }
 
-        async fn discord_response(_tag: Hook, request: Request, status: u16, body: &Body) {
-            if status == 200
-                && let Some(user) = request.user
+        async fn discord_response(tag: Hook, request: Request, status: u16, body: &Body) {
+            if status != 200 {
+                return;
+            }
+            match tag {
+                Hook::HiddenPage => return hiding::messages_page(&request, body).await,
+                Hook::MediaPage => return hiding::media_page(body).await,
+                Hook::ReplyPage => return replies::page(body),
+                _ => {}
+            }
+            if let Some(user) = request.user
                 && let Some(profile) = body.json()
             {
                 note_profile(user, &profile);
             }
+        }
+
+        fn action_visible(tag: Hook, message: &Message) -> bool {
+            match tag {
+                Hook::HideMedia => hiding::media_row_shown(true, message),
+                Hook::ShowMedia => hiding::media_row_shown(false, message),
+                Hook::JumpToReply => replies::row_shown(message),
+                Hook::ShowEmbed => unfurl::row_shown(message),
+                Hook::CopyFile => transfer::has_text_file(message),
+                Hook::HideMessage | Hook::HideButton => true,
+                Hook::Mention => quick::can_mention(message),
+                _ => false,
+            }
+        }
+
+        async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+            match tag {
+                Hook::HideMessage | Hook::HideButton => hiding::hide_message(message),
+                Hook::HideMedia => hiding::hide_media(message),
+                Hook::ShowMedia => hiding::show_media(message),
+                Hook::JumpToReply => replies::jump(message),
+                Hook::ShowEmbed => unfurl::show(message).await,
+                Hook::CopyFile => transfer::copy_text_file(message).await,
+                Hook::Mention => quick::mention(message),
+                _ => {}
+            }
+        }
+
+        fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+            hiding::note(id)
         }
 
         fn menu_action_visible(_tag: Hook, _target: MenuTarget, user: u64) -> bool {

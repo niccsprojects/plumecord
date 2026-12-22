@@ -55,6 +55,9 @@ fn index() -> Index {
                         "risk": ["account-risk"],
                         "paid-unlock": true
                     })),
+                    shipped("NoQuestions", "No questions", &json!({
+                        "confirm": "Discord no longer asks you. Turn it on anyway?"
+                    })),
                     shipped("OwnCopy", "Own copy", &json!({
                         "backend": { "sunbird-plugin": { "name": "own-copy" } }
                     })),
@@ -262,6 +265,18 @@ fn account_risk_waits_for_confirmation() {
     let off = run(&setup(&[("PaidThemes", false, json!({}))]));
     assert_eq!(change(&off, "PaidThemes"), Some(false));
     assert_eq!(off.confirm, []);
+}
+
+#[test]
+fn asking_toggle_waits_for_confirmation() {
+    let plan = run(&setup(&[("NoQuestions", true, json!({}))]));
+    assert_eq!(change(&plan, "NoQuestions"), None);
+    assert!(plan.confirm[0].on);
+    assert_eq!(
+        lines(&plan, "Needs your confirmation"),
+        ["No questions (Chat)"]
+    );
+    assert_eq!(lines(&plan, "Turned on"), [""; 0]);
 }
 
 #[test]

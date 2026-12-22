@@ -1,0 +1,712 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:16:35 +0100
+Subject: [PATCH] feat(ui): reply and edit with ctrl and the arrow keys
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/cache.rs          |   5 +
+ crates/runtime-desktop/src/ctrl_enter.rs     |  15 +-
+ crates/runtime-desktop/src/double_click.rs   |  11 +-
+ crates/runtime-desktop/src/gpui_shortcuts.rs |  43 ++-
+ crates/runtime-desktop/src/holds.rs          |  20 +-
+ crates/runtime-desktop/src/lib.rs            |   6 +
+ crates/runtime-desktop/src/pin_confirm.rs    |  37 ++-
+ crates/runtime-desktop/src/quick_reply.rs    | 259 +++++++++++++++++++
+ crates/runtime-desktop/src/rows.rs           |  18 +-
+ crates/runtime-mobile/src/lib.rs             |   2 +
+ crates/runtime/src/lib.rs                    |   5 +
+ crates/runtime/src/platform.rs               |   4 +
+ crates/sigs/src/locate/chat.rs               |   4 +-
+ 13 files changed, 413 insertions(+), 16 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/quick_reply.rs
+
+diff --git a/crates/runtime-desktop/src/cache.rs b/crates/runtime-desktop/src/cache.rs
+index 1acfc5d6..2474b97c 100644
+--- a/crates/runtime-desktop/src/cache.rs
++++ b/crates/runtime-desktop/src/cache.rs
+@@ -31,6 +31,11 @@ impl<V> BoundedCache<V> {
+       self.entries.get(&key).map(|(_, value)| value)
+    }
+ 
++   #[cfg(windows)]
++   pub fn iter(&self) -> impl Iterator<Item = (u64, &V)> {
++      self.entries.iter().map(|(&key, (_, value))| (key, value))
++   }
++
+    pub fn contains_key(&self, key: u64) -> bool {
+       self.entries.contains_key(&key)
+    }
+diff --git a/crates/runtime-desktop/src/ctrl_enter.rs b/crates/runtime-desktop/src/ctrl_enter.rs
+index 4f487b38..0d2cc8ec 100644
+--- a/crates/runtime-desktop/src/ctrl_enter.rs
++++ b/crates/runtime-desktop/src/ctrl_enter.rs
+@@ -70,6 +70,11 @@ pub fn ready() -> bool {
+    ORIGINAL.get().is_some() && crate::gpui_shortcuts::ready() && crate::composer::input::located()
+ }
+ 
++#[cfg(windows)]
++pub fn sees_message_boxes() -> bool {
++   ORIGINAL.get().is_some() && crate::composer::input::located()
++}
++
+ pub fn enable(on: bool) {
+    ON.store(on, Ordering::Release);
+ }
+@@ -151,7 +156,15 @@ pub unsafe fn focus(window: *mut u8, entity: u64) {
+ ///
+ /// `window` is the live `&mut Window` a key is being dispatched to.
+ pub unsafe fn swaps(window: *const c_void) -> bool {
+-   let Some(layout) = FOCUS.get().filter(|_| ON.load(Ordering::Acquire)) else {
++   // SAFETY: the caller's guarantee.
++   ON.load(Ordering::Acquire) && unsafe { in_message_box(window) }
++}
++
++/// # Safety
++///
++/// As for [`swaps`].
++pub unsafe fn in_message_box(window: *const c_void) -> bool {
++   let Some(layout) = FOCUS.get() else {
+       return false;
+    };
+    // SAFETY: the caller's live `Window`, whose `Option<FocusId>` sits at
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index b1f0efaa..ab3dc430 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -258,13 +258,22 @@ pub mod pane {
+       }
+    }
+ 
++   #[cfg(windows)]
++   pub fn ready() -> bool {
++      COMMANDS.get().is_some()
++   }
++
+    /// Notes the pane drawing `message`'s row, from `frames`: arguments the row
+    /// render is handed that point into its list's stack frame, which holds the
+    /// pane's handle (0xe0 past the third argument on Windows, 0xb70 on Linux).
+    /// Only a handle of the pane's own type counts, so a candidate that is no
+    /// pointer at all finds nothing.
+    pub fn note(message: u64, frames: &[usize]) {
+-      if message == 0 || !super::active() {
++      #[cfg(windows)]
++      let wanted = super::active() || crate::quick_reply::on();
++      #[cfg(not(windows))]
++      let wanted = super::active();
++      if message == 0 || !wanted {
+          return;
+       }
+       let Some(commands) = COMMANDS.get() else {
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index b4b31840..43f04fd2 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -61,6 +61,25 @@ pub fn ready() -> bool {
+ /// `window` and `app` are the live `&mut Window` and `&mut App` of a GPUI
+ /// listener running on the UI thread.
+ pub unsafe fn press(window: *mut c_void, app: *mut c_void, key: &'static [u8; 1]) -> bool {
++   // SAFETY: the caller's guarantee.
++   unsafe { strike(window, app, key, true) }
++}
++
++/// # Safety
++///
++/// As for [`press`].
++#[cfg(windows)]
++pub unsafe fn escape(window: *mut c_void, app: *mut c_void) -> bool {
++   // SAFETY: the caller's guarantee.
++   unsafe { strike(window, app, b"escape", false) }
++}
++
++unsafe fn strike(
++   window: *mut c_void,
++   app: *mut c_void,
++   key: &'static [u8],
++   shortcut: bool,
++) -> bool {
+    /// `Option<String>::None`: a capacity past `isize::MAX`.
+    const NONE: usize = 1 << 63;
+    let (Some(&original), Some(layout)) = (ORIGINAL.get(), KEY_DOWN.get()) else {
+@@ -74,13 +93,13 @@ pub unsafe fn press(window: *mut c_void, app: *mut c_void, key: &'static [u8; 1]
+    // Capacity 0: dropping the event frees nothing of ours.
+    put(layout.key, 0);
+    put(layout.key + 8, key.as_ptr().addr());
+-   put(layout.key + 16, 1);
++   put(layout.key + 16, key.len());
+    put(layout.key_char, NONE);
+    event[if cfg!(target_os = "macos") {
+       layout.platform
+    } else {
+       layout.control
+-   }] = 1;
++   }] = u8::from(shortcut);
+    // SAFETY: a key-down laid out as the locator verified, which the
+    // dispatcher takes and drops; the caller vouches for `window` and `app`.
+    let (_, handled) = unsafe { original(window, event.as_mut_ptr(), app) };
+@@ -162,6 +181,26 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+          // SAFETY: forwards the host's live window, owned event, and app.
+          return unsafe { original(window, event, app) };
+       }
++      #[cfg(windows)]
++      if !ptr.is_null() {
++         // SAFETY: the key string owns len live bytes until the event is dropped.
++         let key = unsafe { std::slice::from_raw_parts(ptr, len) };
++         let up = key == b"up";
++         if ctrl
++            && alt == 0
++            && !extra_modifier
++            && (up || key == b"down")
++            // SAFETY: this dispatcher's live window and app.
++            && unsafe { crate::quick_reply::pressed(window, app, up, shift == 1) }
++         {
++            // SAFETY: this call takes ownership of the same input the original would drop.
++            unsafe { (DROP_EVENT.wait())(event) };
++            return (false, true);
++         }
++         if bare && (enter || key == b"escape") {
++            crate::quick_reply::let_go();
++         }
++      }
+       if (ctrl || alt == 1) && !extra_modifier && !alt_gr()
+          && (1..=32).contains(&len) && !ptr.is_null()
+       {
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index b73a38dd..f86cf530 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -81,6 +81,8 @@ pub enum Hold {
+    JumpLinks,
+    ShowAllMessageButtons,
+    SkipPinConfirm,
++   QuickReply,
++   QuickReplyNoPing,
+    YoutubeBlockAds,
+    YoutubeUnblock,
+    SpotifyEmbedVolume(u8),
+@@ -141,6 +143,7 @@ impl Hold {
+          Self::JumpLinks => "links to messages",
+          Self::ShowAllMessageButtons => "the buttons over messages",
+          Self::SkipPinConfirm => "pinning",
++         Self::QuickReply | Self::QuickReplyNoPing => "replying with keys",
+          Self::YoutubeBlockAds | Self::YoutubeUnblock => "YouTube players",
+          Self::SpotifyEmbedVolume(_) => "Spotify players",
+          Self::AttachmentAction(_) => "file attachments",
+@@ -269,9 +272,15 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::ShowAllMessageButtons => crate::hover_buttons::ready(),
+       #[cfg(windows)]
+-      Hold::SkipPinConfirm => crate::pin_confirm::ready(),
++      Hold::SkipPinConfirm | Hold::QuickReplyNoPing => crate::pin_confirm::ready(),
++      #[cfg(windows)]
++      Hold::QuickReply => crate::quick_reply::ready(),
+       #[cfg(not(windows))]
+-      Hold::FullSearchContext | Hold::ShowAllMessageButtons | Hold::SkipPinConfirm => false,
++      Hold::FullSearchContext
++      | Hold::ShowAllMessageButtons
++      | Hold::SkipPinConfirm
++      | Hold::QuickReply
++      | Hold::QuickReplyNoPing => false,
+       Hold::JumpLinks => cfg!(windows),
+       #[cfg(windows)]
+       Hold::YoutubeBlockAds | Hold::YoutubeUnblock | Hold::SpotifyEmbedVolume(_) => {
+@@ -388,6 +397,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::JumpLinks
+          | Hold::ShowAllMessageButtons
+          | Hold::SkipPinConfirm
++         | Hold::QuickReply
++         | Hold::QuickReplyNoPing
+          | Hold::YoutubeBlockAds
+          | Hold::YoutubeUnblock
+          | Hold::SpotifyEmbedVolume(_)
+@@ -529,6 +540,11 @@ fn apply(held: &[Held]) {
+       held.iter().any(|entry| entry.hold == Hold::ShowAllMessageButtons),
+    );
+    #[cfg(windows)]
++   crate::quick_reply::enable(
++      held.iter().any(|entry| entry.hold == Hold::QuickReply),
++      held.iter().any(|entry| entry.hold == Hold::QuickReplyNoPing),
++   );
++   #[cfg(windows)]
+    crate::pin_confirm::skip(held.iter().any(|entry| entry.hold == Hold::SkipPinConfirm));
+    crate::double_click::hold(
+       held
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 88bca8e9..7c54da68 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -104,6 +104,8 @@ mod pending_delete;
+ mod pin_confirm;
+ #[cfg(x86_desktop)]
+ mod profiles;
++#[cfg(windows)]
++mod quick_reply;
+ mod reactions;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod read_state;
+@@ -1121,6 +1123,8 @@ impl Platform for Desktop {
+          Tweak::JumpLinks if cfg!(windows) => Hold::JumpLinks,
+          Tweak::ShowAllMessageButtons if cfg!(windows) => Hold::ShowAllMessageButtons,
+          Tweak::SkipPinConfirm if cfg!(windows) => Hold::SkipPinConfirm,
++         Tweak::QuickReply if cfg!(windows) => Hold::QuickReply,
++         Tweak::QuickReplyNoPing if cfg!(windows) => Hold::QuickReplyNoPing,
+          Tweak::YoutubeBlockAds if cfg!(windows) => Hold::YoutubeBlockAds,
+          Tweak::YoutubeUnblock if cfg!(windows) => Hold::YoutubeUnblock,
+          Tweak::SpotifyEmbedVolume(percent) if cfg!(windows) => Hold::SpotifyEmbedVolume(percent),
+@@ -1176,6 +1180,8 @@ impl Platform for Desktop {
+          | Tweak::JumpLinks
+          | Tweak::ShowAllMessageButtons
+          | Tweak::SkipPinConfirm
++         | Tweak::QuickReply
++         | Tweak::QuickReplyNoPing
+          | Tweak::YoutubeBlockAds
+          | Tweak::YoutubeUnblock
+          | Tweak::SpotifyEmbedVolume(_) => {
+diff --git a/crates/runtime-desktop/src/pin_confirm.rs b/crates/runtime-desktop/src/pin_confirm.rs
+index 9ba49a24..8c9a6429 100644
+--- a/crates/runtime-desktop/src/pin_confirm.rs
++++ b/crates/runtime-desktop/src/pin_confirm.rs
+@@ -2,11 +2,14 @@
+ //! `skip-pin-confirm` tweak: its own Pin runs as if Shift were held
+ //! ([`phoenix_sigs::locate::chat::pin_command`]).
+ 
+-use std::sync::{
+-   OnceLock,
+-   atomic::{
+-      AtomicBool,
+-      Ordering,
++use std::{
++   cell::Cell,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
+    },
+ };
+ 
+@@ -24,6 +27,9 @@ struct Runner {
+ 
+ static RUNNER: OnceLock<Runner> = OnceLock::new();
+ static SKIP: AtomicBool = AtomicBool::new(false);
++thread_local! {
++   static AS_WITH_SHIFT: Cell<bool> = const { Cell::new(false) };
++}
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let found = match crate::located::PIN_COMMAND.get(ix) {
+@@ -47,7 +53,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          run,
+          pin: found.command,
+       });
+-      log::info!("pin confirm: hooked the message commands @ {:#x}", found.run);
++      log::info!(
++         "pin confirm: hooked the message commands @ {:#x}",
++         found.run
++      );
+    }
+ }
+ 
+@@ -59,14 +68,22 @@ pub fn skip(on: bool) {
+    SKIP.store(on, Ordering::Relaxed);
+ }
+ 
++pub fn as_with_shift<T>(command: impl FnOnce() -> T) -> T {
++   AS_WITH_SHIFT.set(true);
++   let done = command();
++   AS_WITH_SHIFT.set(false);
++   done
++}
++
+ /// Whether `command` runs without a question: as Shift says, and always for
+ /// Pin while the tweak is held.
+ fn skips(command: u8, pin: u8, shift: u8) -> u8 {
+-   shift | u8::from(command == pin && SKIP.load(Ordering::Relaxed))
++   shift | u8::from(AS_WITH_SHIFT.get() || command == pin && SKIP.load(Ordering::Relaxed))
+ }
+ 
+ unsafe extern "C" fn run_detour(pane: usize, command: u8, message: u64, shift: u8) {
+    let Runner { run, pin } = RUNNER.wait();
++   crate::quick_reply::started(command, message);
+    // SAFETY: forwards the runner's own arguments, `skip` as Shift sets it.
+    unsafe { run(pane, command, message, skips(command, *pin, shift)) };
+ }
+@@ -86,4 +103,10 @@ mod tests {
+       assert_eq!(skips(DELETE, PIN, 1), 1);
+       skip(false);
+    }
++
++   #[test]
++   fn a_silent_reply_is_silent_once() {
++      assert_eq!(as_with_shift(|| skips(0, 10, 0)), 1);
++      assert_eq!(skips(0, 10, 0), 0);
++   }
+ }
+diff --git a/crates/runtime-desktop/src/quick_reply.rs b/crates/runtime-desktop/src/quick_reply.rs
+new file mode 100644
+index 00000000..33a36dfd
+--- /dev/null
++++ b/crates/runtime-desktop/src/quick_reply.rs
+@@ -0,0 +1,259 @@
++//! After Vencord's `QuickReply` by fawn, Vendicated and pylix.
++use std::{
++   ffi::c_void,
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_sigs::locate::chat;
++use serde_json::Value as Json;
++
++use crate::{
++   composer,
++   ctrl_enter,
++   double_click::pane,
++   gpui_shortcuts,
++   pin_confirm,
++};
++
++const REPLYABLE: [u64; 4] = [0, 19, 20, 23];
++const EDITABLE: [u64; 2] = [0, 19];
++const EPHEMERAL: u64 = 1 << 6;
++
++#[derive(Default)]
++struct At {
++   channel: u64,
++   reply:   Option<u64>,
++   edit:    Option<u64>,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum Step {
++   To(u64),
++   LetGo,
++   Stay,
++}
++
++static ON: AtomicBool = AtomicBool::new(false);
++static NO_PING: AtomicBool = AtomicBool::new(false);
++static AT: Mutex<At> = Mutex::new(At {
++   channel: 0,
++   reply:   None,
++   edit:    None,
++});
++
++fn at() -> MutexGuard<'static, At> {
++   AT.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn ready() -> bool {
++   let missing = [
++      (gpui_shortcuts::ready(), "key presses are not seen"),
++      (
++         ctrl_enter::sees_message_boxes(),
++         "the message box is not found",
++      ),
++      (pane::ready(), "Discord's Reply and Edit are not found"),
++   ]
++   .into_iter()
++   .find_map(|(found, missing)| (!found).then_some(missing));
++   if let Some(missing) = missing {
++      log::warn!("quick reply: {missing}, the keys do nothing");
++   }
++   missing.is_none()
++}
++
++pub fn on() -> bool {
++   ON.load(Ordering::Acquire)
++}
++
++pub fn enable(on: bool, no_ping: bool) {
++   NO_PING.store(no_ping, Ordering::Release);
++   if ON.swap(on, Ordering::AcqRel) != on {
++      let_go();
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++   }
++}
++
++pub fn started(command: u8, message: u64) {
++   if !on() {
++      return;
++   }
++   match u64::from(command) {
++      chat::REPLY => at().reply = Some(message),
++      chat::EDIT => at().edit = Some(message),
++      _ => {},
++   }
++}
++
++pub fn let_go() {
++   let mut at = at();
++   (at.reply, at.edit) = (None, None);
++}
++
++/// # Safety
++///
++/// `window` and `app` are the live `&mut Window` and `&mut App` the key is
++/// being dispatched with, on the UI thread.
++pub unsafe fn pressed(window: *mut c_void, app: *mut c_void, up: bool, edit: bool) -> bool {
++   if !on() {
++      return false;
++   }
++   let Some(channel) = composer::input::drawn_channel() else {
++      return false;
++   };
++   let from = {
++      let mut at = at();
++      if at.channel != channel {
++         *at = At {
++            channel,
++            ..At::default()
++         };
++      }
++      if edit { at.edit } else { at.reply }
++   };
++   if !(unsafe { ctrl_enter::in_message_box(window) } || edit && from.is_some()) {
++      return false;
++   }
++   let me = edit.then(phoenix_runtime::current_user).flatten();
++   if edit && me.is_none() {
++      return false;
++   }
++   let messages = crate::rows::noted()
++      .into_iter()
++      .filter(|(_, json)| takes(json, channel, me))
++      .map(|(id, _)| id)
++      .collect::<Vec<_>>();
++   match step(messages, from, up) {
++      Step::To(message) => {
++         let item = if edit { "edit" } else { "reply" };
++         let run = || pane::run(item, message, window, app.cast());
++         let silent = !edit && NO_PING.load(Ordering::Acquire);
++         let ran = if silent {
++            pin_confirm::as_with_shift(run)
++         } else {
++            run()
++         };
++         if ran {
++            let mut at = at();
++            let held = if edit { &mut at.edit } else { &mut at.reply };
++            *held = Some(message);
++         }
++      },
++      Step::LetGo => {
++         let_go();
++         // SAFETY: the caller's live window and app.
++         unsafe { gpui_shortcuts::escape(window, app) };
++      },
++      Step::Stay => {},
++   }
++   true
++}
++
++fn takes(json: &str, channel: u64, me: Option<u64>) -> bool {
++   let Ok(message) = serde_json::from_str::<Json>(json) else {
++      return false;
++   };
++   let id = |value: Option<&Json>| {
++      let value = value?;
++      value.as_u64().or_else(|| value.as_str()?.parse().ok())
++   };
++   let number = |key: &str| message.get(key).and_then(Json::as_u64).unwrap_or(0);
++   let kinds = if me.is_some() {
++      &EDITABLE[..]
++   } else {
++      &REPLYABLE[..]
++   };
++   let author = message.get("author").and_then(|author| author.get("id"));
++   id(message.get("channel_id")) == Some(channel)
++      && kinds.contains(&number("type"))
++      && number("flags") & EPHEMERAL == 0
++      && (me.is_none() || id(author) == me)
++}
++
++fn step(mut messages: Vec<u64>, from: Option<u64>, up: bool) -> Step {
++   messages.sort_unstable();
++   let Some(&newest) = messages.last() else {
++      return Step::Stay;
++   };
++   let Some(at) = from.and_then(|from| messages.binary_search(&from).ok()) else {
++      return Step::To(newest);
++   };
++   if up {
++      at.checked_sub(1)
++         .map_or(Step::Stay, |older| Step::To(messages[older]))
++   } else {
++      messages
++         .get(at + 1)
++         .map_or(Step::LetGo, |&newer| Step::To(newer))
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn json(channel: u64, author: u64, kind: u64, flags: u64) -> String {
++      serde_json::json!({
++         "channel_id": channel.to_string(),
++         "author": { "id": author.to_string() },
++         "type": kind,
++         "flags": flags,
++      })
++      .to_string()
++   }
++
++   #[test]
++   fn keys_walk_the_messages_and_let_go_past_the_newest() {
++      let messages = || vec![30, 10, 20];
++      assert_eq!(step(messages(), None, true), Step::To(30));
++      assert_eq!(step(messages(), None, false), Step::To(30));
++      assert_eq!(step(messages(), Some(30), true), Step::To(20));
++      assert_eq!(step(messages(), Some(10), true), Step::Stay);
++      assert_eq!(step(messages(), Some(10), false), Step::To(20));
++      assert_eq!(step(messages(), Some(30), false), Step::LetGo);
++      assert_eq!(step(messages(), Some(25), true), Step::To(30));
++      assert_eq!(step(Vec::new(), None, true), Step::Stay);
++   }
++
++   #[test]
++   fn only_messages_that_take_a_reply_here_are_picked() {
++      assert!(takes(&json(1, 5, 0, 0), 1, None));
++      assert!(takes(&json(1, 5, 19, 0), 1, None));
++      assert!(!takes(&json(2, 5, 0, 0), 1, None), "another channel");
++      assert!(!takes(&json(1, 5, 7, 0), 1, None), "someone joined");
++      assert!(!takes(&json(1, 5, 20, EPHEMERAL), 1, None));
++      assert!(!takes("not json", 1, None));
++   }
++
++   #[test]
++   fn only_my_own_messages_are_edited() {
++      assert!(takes(&json(1, 5, 0, 0), 1, Some(5)));
++      assert!(!takes(&json(1, 6, 0, 0), 1, Some(5)));
++      assert!(!takes(&json(1, 5, 20, 0), 1, Some(5)));
++   }
++
++   #[test]
++   fn a_reply_started_by_hand_is_where_the_keys_go_on() {
++      ON.store(true, Ordering::Release);
++      started(0, 77);
++      started(1, 78);
++      started(10, 79);
++      let held = || {
++         let at = at();
++         (at.reply, at.edit)
++      };
++      let before = held();
++      let_go();
++      ON.store(false, Ordering::Release);
++      assert_eq!(before, (Some(77), Some(78)));
++      assert_eq!(held(), (None, None));
++   }
++}
+diff --git a/crates/runtime-desktop/src/rows.rs b/crates/runtime-desktop/src/rows.rs
+index ad9f2409..e859ed1f 100644
+--- a/crates/runtime-desktop/src/rows.rs
++++ b/crates/runtime-desktop/src/rows.rs
+@@ -26,7 +26,10 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
+ // TapTap needs the author even when no plugin decorates messages.
+ fn needs_message() -> bool {
+    #[cfg(windows)]
+-   if crate::attachment_actions::on() || crate::hover_actions::on() {
++   if crate::attachment_actions::on()
++      || crate::hover_actions::on()
++      || crate::quick_reply::on()
++   {
+       return true;
+    }
+    crate::double_click::active()
+@@ -65,6 +68,19 @@ pub fn json(id: u64) -> Option<Arc<str>> {
+    LIVE.read().ok()?.get(id)?.1.clone()
+ }
+ 
++#[cfg(windows)]
++pub fn noted() -> Vec<(u64, Arc<str>)> {
++   LIVE.read().map_or_else(
++      |_| Vec::new(),
++      |live| {
++         live
++            .iter()
++            .filter_map(|(id, (_, json))| Some((id, json.clone()?)))
++            .collect()
++      },
++   )
++}
++
+ #[cfg(test)]
+ mod tests {
+    #[test]
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 25266ea3..184d99b2 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -333,6 +333,8 @@ impl Platform for Mobile {
+          | Tweak::JumpLinks
+          | Tweak::ShowAllMessageButtons
+          | Tweak::SkipPinConfirm
++         | Tweak::QuickReply
++         | Tweak::QuickReplyNoPing
+          | Tweak::YoutubeBlockAds
+          | Tweak::YoutubeUnblock
+          | Tweak::SpotifyEmbedVolume(_) => Err(UiRefusal::NotOnThisPlatform),
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 73046a70..a198ea7e 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -786,6 +786,11 @@ pub fn wasm_click(message: &str, modifiers: TapModifiers, click: TapClick) -> Op
+    wasm::actions::tapped(message, Some(modifiers), click)
+ }
+ 
++#[must_use]
++pub fn current_user() -> Option<u64> {
++   account::current_user()
++}
++
+ /// Asks wasm plugins registered with `ui.hook-voice-join-requests` whether joining
+ /// `channel` should proceed. Blocks on each plugin in turn; returns `false` if
+ /// any plugin cancels the join.
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index cde7b9ac..d14dcd07 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -178,6 +178,8 @@ pub enum Tweak {
+    ShowAllMessageButtons,
+    /// Pinning and unpinning a message skips Discord's confirmation.
+    SkipPinConfirm,
++   QuickReply,
++   QuickReplyNoPing,
+    YoutubeBlockAds,
+    YoutubeUnblock,
+    SpotifyEmbedVolume(u8),
+@@ -256,6 +258,8 @@ impl FromStr for Tweak {
+          "jump-links" => Self::JumpLinks,
+          "show-all-message-buttons" => Self::ShowAllMessageButtons,
+          "skip-pin-confirm" => Self::SkipPinConfirm,
++         "quick-reply" => Self::QuickReply,
++         "quick-reply-no-ping" => Self::QuickReplyNoPing,
+          "youtube-block-ads" => Self::YoutubeBlockAds,
+          "youtube-unblock" => Self::YoutubeUnblock,
+          _ => {
+diff --git a/crates/sigs/src/locate/chat.rs b/crates/sigs/src/locate/chat.rs
+index 0ce84887..b7900910 100644
+--- a/crates/sigs/src/locate/chat.rs
++++ b/crates/sigs/src/locate/chat.rs
+@@ -30,8 +30,8 @@ pub struct PaneCommands {
+ }
+ 
+ /// `MessageCommand` numbers, as `chat/message_command.rs` matches them.
+-const REPLY: u64 = 0;
+-const EDIT: u64 = 1;
++pub const REPLY: u64 = 0;
++pub const EDIT: u64 = 1;
+ const PIN: u64 = 10;
+ 
+ /// `chat/message_command.rs` runs a command on the pane.
