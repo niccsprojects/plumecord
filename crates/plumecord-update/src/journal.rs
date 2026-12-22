@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,10 @@ pub const RESERVED_PREFIX: &str = ".plumecord-";
 pub const OLD_DIR: &str = ".plumecord-old";
 const DISCARD_DIR: &str = ".plumecord-discard";
 const TRASH_DIR: &str = ".plumecord-trash";
+const ACCESS_DENIED: i32 = 5;
+const SHARING_VIOLATION: i32 = 32;
+const BUSY_RETRIES: u32 = 20;
+const BUSY_PAUSE: Duration = Duration::from_millis(50);
 const JOURNAL: &str = ".plumecord-pending";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +55,7 @@ impl Journal {
             if present(&backup) {
                 let target = resolve(install_dir, path);
                 displace(&target, &resolve(&discard, path))?;
-                fs::rename(&backup, &target)?;
+                rename(&backup, &target)?;
             }
         }
         for path in &self.added {
@@ -122,7 +127,28 @@ pub fn move_into(from: &Path, to: &Path) -> io::Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::rename(from, to)
+    rename(from, to)
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    let mut left = BUSY_RETRIES;
+    loop {
+        match fs::rename(from, to) {
+            Err(error) if left > 0 && briefly_busy(&error) => {
+                left -= 1;
+                std::thread::sleep(BUSY_PAUSE);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn briefly_busy(error: &io::Error) -> bool {
+    cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(ACCESS_DENIED | SHARING_VIOLATION)
+        )
 }
 
 pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -138,7 +164,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
     let temp = PathBuf::from(temp);
-    let result = write_synced(&temp, bytes).and_then(|()| fs::rename(&temp, path));
+    let result = write_synced(&temp, bytes).and_then(|()| rename(&temp, path));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -169,7 +195,7 @@ fn set_aside(dir: &Path, trash: &Path) {
         if item.file_type().is_ok_and(|kind| kind.is_dir()) {
             set_aside(&path, trash);
         } else if fs::remove_file(&path).is_err() {
-            let free = (0u32..)
+            let free = (0..10_000u32)
                 .map(|n| trash.join(n.to_string()))
                 .find(|target| !present(target));
             if let Some(target) = free {

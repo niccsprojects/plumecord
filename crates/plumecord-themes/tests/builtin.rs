@@ -105,7 +105,7 @@ fn built_ins_parse_without_problems() {
 #[test]
 fn built_ins_have_no_low_contrast_pairs() {
     for (slug, theme) in themes() {
-        assert_eq!(low_contrast(&theme), Vec::new(), "{slug}");
+        assert_eq!(low_contrast(&theme, None), Vec::new(), "{slug}");
         let table = resolve(&theme);
         let chat = at(&table, "chat-background-default").with_alpha(255);
         let mut backs: Vec<(String, Color)> = SURFACES

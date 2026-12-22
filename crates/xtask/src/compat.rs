@@ -318,8 +318,10 @@ pub fn exe_version(exe: &Path) -> Result<Version, XtaskError> {
         .position(|found| found == key)
         .ok_or_else(unreadable)?;
     let units: Vec<u16> = resources[at + key.len()..]
-        .chunks_exact(2)
-        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
         .skip_while(|unit| *unit == 0)
         .take_while(|unit| *unit != 0)
         .take(64)

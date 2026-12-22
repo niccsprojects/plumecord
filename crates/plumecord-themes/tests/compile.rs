@@ -8,7 +8,9 @@ use plumecord_themes::compile::{
     COMPILER, Caps, GRADIENT_HOST, MAX_RULES, Painted, background_gradient, compile, header,
     painted, shown, wallpaper_host, wallpaper_surfaces,
 };
-use plumecord_themes::derive::{PAIRS, contrast, darker, low_contrast, resolve};
+use plumecord_themes::derive::{
+    PAIRS, Tones, contrast, darker, hard_over_picture, low_contrast, resolve, starting_tint,
+};
 use plumecord_themes::mapping::{Cap, SLOTS, Support, slot};
 use plumecord_themes::slots::{COLORS, CORNERS, HIDEABLE};
 use plumecord_themes::text::plain;
@@ -855,7 +857,7 @@ fn header_reads_back() {
 fn low_contrast_finds_grey_on_grey() {
     let grey =
         read("plumecord-theme = 1\n[palette]\nbackground = \"#666666\"\ntext = \"#777777\"\n");
-    let found = low_contrast(&grey);
+    let found = low_contrast(&grey, None);
     assert!(
         found
             .iter()
@@ -867,7 +869,82 @@ fn low_contrast_finds_grey_on_grey() {
     let crisp = read(
         "plumecord-theme = 1\n[palette]\nbackground = \"#000000\"\ntext = \"#ffffff\"\naccent = \"#2f81f7\"\n[member-list]\nbackground = \"#000000\"\n",
     );
-    assert_eq!(low_contrast(&crisp), Vec::new());
+    assert_eq!(low_contrast(&crisp, None), Vec::new());
     assert!((contrast(Color::WHITE, Color::rgb(0, 0, 0)) - 21.0).abs() < 0.01);
     assert_eq!(PAIRS.len(), 9);
+}
+
+const WHITE: Tones = Tones {
+    dark: Color::WHITE,
+    bright: Color::WHITE,
+};
+
+fn over_picture(slug: &str, more: &str) -> Theme {
+    let base = plumecord_themes::builtin::built_in(slug).unwrap();
+    let look = read(&format!(
+        "plumecord-theme = 1\n[wallpaper]\nimage = \"{SHA}\"\n{more}"
+    ));
+    merge(&base, &look)
+}
+
+#[test]
+fn the_contrast_hint_sees_the_picture() {
+    let theme = over_picture("amoled", "surfaces = 0.6\n");
+    assert_eq!(low_contrast(&theme, None), []);
+    let low = low_contrast(&theme, Some(WHITE));
+    let of = |front: &str, back: &str| {
+        low.iter()
+            .find(|(f, b, _)| (*f, *b) == (front, back))
+            .map(|(.., ratio)| (ratio * 10.0).round() / 10.0)
+    };
+    assert_eq!(of("text.normal", "chat.background"), Some(4.0));
+    assert_eq!(of("text.muted", "sidebar.background"), Some(1.8));
+    assert_eq!(of("text.normal", "popouts.background"), None);
+    let chat = over_picture("amoled", "area = \"chat\"\n");
+    let low = low_contrast(&chat, Some(WHITE));
+    assert!(low.iter().all(|(_, back, _)| *back == "chat.background"));
+    assert!(hard_over_picture(&chat, WHITE));
+    assert!(!hard_over_picture(
+        &over_picture("amoled", "dim = 0.75\n"),
+        WHITE
+    ));
+}
+
+#[test]
+fn a_new_wallpaper_starts_readable_on_any_picture() {
+    let grey = Color::rgb(0x80, 0x80, 0x80);
+    let sky = Color::rgb(0x87, 0xce, 0xeb);
+    let black = Color::rgb(0, 0, 0);
+    for slug in ["amoled", "carbon", "nightfall"] {
+        for tone in [Color::WHITE, sky, grey, black] {
+            let tones = Tones {
+                dark: tone,
+                bright: tone,
+            };
+            let mut theme = over_picture(slug, "");
+            let tint = starting_tint(&theme, tones);
+            theme.wallpaper.as_mut().unwrap().surfaces = tint;
+            assert_eq!(
+                low_contrast(&theme, Some(tones)),
+                [],
+                "{slug} {tone:?} {tint}"
+            );
+            assert!((0.6..=0.95).contains(&tint));
+            if tone == black {
+                assert!((tint - 0.6).abs() < f32::EPSILON, "{slug}");
+            }
+        }
+    }
+    let light = read(&format!(
+        "plumecord-theme = 1\nbase = \"light\"\n[wallpaper]\nimage = \"{SHA}\"\n"
+    ));
+    let mixed = Tones {
+        dark: black,
+        bright: Color::WHITE,
+    };
+    assert!(starting_tint(&light, mixed) > 0.7);
+    let hopeless = read(&format!(
+        "plumecord-theme = 1\n[text]\nnormal = \"#3a3a40\"\nmuted = \"#3a3a40\"\n[wallpaper]\nimage = \"{SHA}\"\n"
+    ));
+    assert!((starting_tint(&hopeless, WHITE) - 0.6).abs() < f32::EPSILON);
 }

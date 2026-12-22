@@ -1,10 +1,13 @@
 use std::time::Duration;
 
-use phoenix_runtime::{Decoration, MountSlot, Rendered};
+use phoenix_runtime::{Chosen, Decoration, MountSlot, Rendered};
 use plugin_harness::{App, Change, Event, Message, Read, Received, scenario};
 
 const RED: u32 = 0xFFF2_3F43;
 const SAVE_WAIT: Duration = Duration::from_secs(16);
+const RESTORED: Duration = Duration::from_secs(1);
+const LOOKED_AGAIN: Duration = Duration::from_secs(5);
+const GAVE_UP: Duration = Duration::from_mins(10);
 
 fn drawn(app: &App, id: u64) -> Vec<Rendered> {
     [Decoration::MessageContentMarkup, Decoration::MessageContent]
@@ -874,4 +877,328 @@ scenario!(the_window_makes_no_requests, |app| {
 
     assert!(!lists(app, "where are you"), "{:?}", texts(app));
     assert_eq!(app.requests(), []);
+});
+
+fn open_channel(app: &App) -> u64 {
+    app.server().channel().open().id()
+}
+
+scenario!(delete_during_a_busy_step_is_kept, |app| {
+    app.setting("MessageLogger").switch(true);
+    let channel = open_channel(app);
+    let message = Message::new(900).in_channel(channel).saying("see you");
+    app.gateway(Event::MessageCreate, &message);
+
+    app.busy().gateway(Event::MessageDelete, &message);
+
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+    app.elapse(RESTORED);
+    let back = app.took();
+    assert_eq!(ids(&back), [Some(900)]);
+    assert_eq!(back[0].content(), "see you");
+    assert!(back[0].silent());
+    app.elapse(RESTORED);
+    assert_eq!(ids(&app.took()), []);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+});
+
+scenario!(delete_missed_elsewhere_comes_back_with_its_page, |app| {
+    app.setting("MessageLogger").switch(true);
+    let elsewhere = app.server().channel().id();
+    open_channel(app);
+    let message = Message::new(900).in_channel(elsewhere).saying("see you");
+    app.gateway(Event::MessageCreate, &message);
+
+    app.busy().gateway(Event::MessageDelete, &message);
+    app.elapse(RESTORED);
+
+    assert_eq!(ids(&app.took()), []);
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+    assert_eq!(ids(&page(app, elsewhere)), [Some(900)]);
+});
+
+scenario!(bulk_delete_during_a_busy_step_is_kept, |app| {
+    app.setting("MessageLogger").switch(true);
+    let channel = open_channel(app);
+    for id in [900, 901] {
+        app.gateway(
+            Event::MessageCreate,
+            &Message::new(id).in_channel(channel).saying("see you"),
+        );
+    }
+
+    app.busy().change(Change::BulkDeleted {
+        channel,
+        messages: [900, 901],
+    });
+
+    for id in [900, 901] {
+        assert!(shows_deleted(app, id), "{:?}", drawn(app, id));
+    }
+    app.elapse(RESTORED);
+    assert_eq!(app.took().len(), 2);
+});
+
+scenario!(edit_during_a_busy_step_keeps_the_earlier_text_once, |app| {
+    app.setting("MessageLogger").switch(true);
+    let first = Message::new(900).saying("first").file("beach.png");
+    app.gateway(Event::MessageCreate, &first);
+    let second = Message::new(900).saying("second").edited(1);
+
+    app.busy().gateway(Event::MessageUpdate, &second);
+
+    let versions = history(app, 900).join("\n");
+    assert_eq!(versions.matches("first").count(), 1, "{versions}");
+    assert_eq!(versions.matches("beach.png").count(), 1, "{versions}");
+    let shown = app.took();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].files(), ["beach.png"]);
+
+    app.gateway(Event::MessageUpdate, &second);
+    app.gateway(
+        Event::MessageUpdate,
+        &Message::new(900).saying("third").edited(2),
+    );
+    let versions = history(app, 900).join("\n");
+    assert_eq!(versions.matches("first").count(), 1, "{versions}");
+    assert_eq!(versions.matches("second").count(), 1, "{versions}");
+});
+
+scenario!(everything_missed_in_one_busy_step_is_kept, |app| {
+    app.setting("MessageLogger").switch(true);
+    let channel = open_channel(app);
+    let message = |text: &str| Message::new(900).in_channel(channel).saying(text);
+
+    let busy = app.busy();
+    busy.gateway(Event::MessageCreate, &message("first"));
+    busy.gateway(Event::MessageUpdate, &message("second").edited(1));
+    busy.gateway(Event::MessageDelete, &message("second").edited(1));
+    drop(busy);
+
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+    let versions = history(app, 900).join("\n");
+    assert_eq!(versions.matches("first").count(), 1, "{versions}");
+    app.elapse(RESTORED);
+    assert_eq!(app.took()[0].content(), "second");
+});
+
+scenario!(delete_missed_before_the_logger_goes_off_stays_deleted, |app| {
+    app.setting("MessageLogger").switch(true);
+    let channel = open_channel(app);
+    let message = Message::new(900).in_channel(channel).saying("see you");
+    app.gateway(Event::MessageCreate, &message);
+
+    app.busy().gateway(Event::MessageDelete, &message);
+    app.setting("MessageLogger").switch(false);
+    app.elapse(RESTORED);
+
+    assert!(app.took().iter().all(|event| event.content().is_empty()));
+    assert_eq!(drawn(app, 900), []);
+});
+
+scenario!(delete_of_an_ignored_bot_missed_while_busy_goes_through, |app| {
+    app.setting("MessageLogger").switch(true);
+    let channel = open_channel(app);
+    let message = Message::new(900).in_channel(channel).from_bot().saying("hi");
+    app.gateway(Event::MessageCreate, &message);
+
+    app.busy().gateway(Event::MessageDelete, &message);
+    app.elapse(RESTORED);
+
+    assert_eq!(ids(&app.took()), []);
+    assert_eq!(drawn(app, 900), []);
+});
+
+fn only_cached(app: &App) -> Message {
+    app.setting("MessageLogger").switch(true);
+    let server = app.server();
+    let message = Message::new(900)
+        .in_server(server)
+        .in_channel(server.channel().open().id())
+        .saying("see you tomorrow");
+    app.cache(&message);
+    message
+}
+
+scenario!(delete_is_kept_while_the_cache_cannot_be_read, |app| {
+    let message = only_cached(app);
+    app.break_cache(true);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+
+    assert_eq!(ids(&app.took()), [], "the kept delete was let through");
+    app.break_cache(false);
+    app.elapse(LOOKED_AGAIN);
+
+    assert_eq!(ids(&app.took()), []);
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+    assert!(export(app).contains("see you tomorrow"));
+});
+
+scenario!(delete_outlasts_every_retry_and_fills_on_the_next_sign_in, |app| {
+    let message = only_cached(app);
+    app.break_cache(true);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+    app.elapse(GAVE_UP);
+    let asked = app.queries();
+    app.elapse(GAVE_UP);
+    assert_eq!(app.queries(), asked, "the lookup never stops");
+    assert_eq!(ids(&app.took()), [], "the kept delete was let through");
+
+    app.break_cache(false);
+    app.change(Change::SignedIn);
+    app.elapse(LOOKED_AGAIN);
+
+    assert!(export(app).contains("see you tomorrow"));
+});
+
+scenario!(my_own_message_is_let_go_once_the_cache_reads_again, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900)
+        .by(app.me())
+        .in_channel(app.server().channel().id())
+        .saying("mine");
+    app.cache(&message);
+    app.break_cache(true);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+
+    app.break_cache(false);
+    app.elapse(LOOKED_AGAIN);
+
+    assert_eq!(ids(&app.took()), [Some(900)]);
+    assert_eq!(drawn(app, 900), []);
+});
+
+scenario!(clearing_the_log_erases_a_message_still_being_looked_up, |app| {
+    let message = only_cached(app);
+    app.break_cache(true);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+    app.pick(0);
+    app.setting("clearSaved").press();
+    app.break_cache(false);
+    app.elapse(GAVE_UP);
+
+    assert_eq!(drawn(app, 900), []);
+    assert!(!app.stored().contains("see you tomorrow"));
+});
+
+scenario!(delete_of_a_cached_message_missed_while_busy_comes_back, |app| {
+    let message = only_cached(app);
+
+    app.busy().gateway(Event::MessageDelete, &message);
+    app.elapse(RESTORED);
+
+    let back = app.took();
+    assert_eq!(ids(&back), [Some(900)]);
+    assert_eq!(back[0].content(), "see you tomorrow");
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+});
+
+scenario!(drawing_skipped_while_busy_is_asked_for_again, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900).saying("see you");
+    app.gateway(Event::MessageCreate, &message);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+    let before = app.redrawn(900);
+
+    let busy = app.busy();
+    assert!(!busy.draws(Decoration::MessageHeader, 900));
+    assert!(!busy.draws(Decoration::MessageHeader, 900));
+    assert_eq!(app.redrawn(900), before);
+    drop(busy);
+
+    assert_eq!(app.redrawn(900), before + 1);
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+});
+
+fn many_deleted(app: &App, count: u64) -> u64 {
+    app.setting("MessageLogger").switch(true);
+    let server = app.server();
+    let channel = server.channel().id();
+    let messages = (0..count)
+        .map(|at| {
+            Message::new(1_000 + at)
+                .in_server(server)
+                .in_channel(channel)
+                .saying(&format!("kept {at};"))
+        })
+        .collect::<Vec<_>>();
+    for message in &messages {
+        app.cache(message);
+    }
+    for message in &messages {
+        delete_logged(app, message);
+    }
+    channel
+}
+
+scenario!(a_save_in_slices_keeps_every_row_once, |app| {
+    many_deleted(app, 250);
+    app.elapse(SAVE_WAIT);
+    app.restart();
+
+    let log = export(app);
+    for at in 0..250 {
+        assert_eq!(log.matches(&format!(r#""content":"kept {at};""#)).count(), 1);
+    }
+});
+
+fn set_soon(key: &str, on: bool) {
+    phoenix_runtime::set_setting("message-logger", key, Chosen::Switch(on));
+}
+
+scenario!(erasing_during_a_save_leaves_nothing_saved, |app| {
+    many_deleted(app, 250);
+    for wait in [2, 5, 10, 20, 40] {
+        app.setting("keepAcrossRestarts").switch(true);
+        assert!(app.stored().contains("kept 249;"));
+
+        set_soon("ignoreBots", wait % 2 == 0);
+        std::thread::sleep(Duration::from_millis(wait));
+        set_soon("keepAcrossRestarts", false);
+        app.elapse(SAVE_WAIT);
+
+        assert!(!app.stored().contains("kept "), "after {wait} ms");
+    }
+});
+
+scenario!(a_full_page_gets_its_deleted_messages_back_in_order, |app| {
+    let channel = many_deleted(app, 60);
+    let shown = (1_000..1_060)
+        .rev()
+        .step_by(2)
+        .map(|id| Message::new(id).in_channel(channel).saying("fresh"))
+        .collect::<Vec<_>>();
+
+    let page: Vec<Received> = app.reads(Read::Messages { channel }, &shown);
+
+    let expected = (1_000..1_060).rev().map(Some).collect::<Vec<_>>();
+    assert_eq!(ids(&page), expected);
+});
+
+scenario!(missed_delete_is_saved_after_discord_dropped_its_row, |app| {
+    let message = only_cached(app);
+    app.gateway(Event::MessageCreate, &message);
+    app.cache(
+        &Message::new(901)
+            .in_server(app.server())
+            .in_channel(message.channel()),
+    );
+    app.uncache(&message);
+
+    app.busy().gateway(Event::MessageDelete, &message);
+    app.elapse(SAVE_WAIT);
+    app.restart();
+
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+});
+
+scenario!(missed_delete_in_a_hidden_channel_is_never_saved, |app| {
+    let message = only_cached(app);
+    app.gateway(Event::MessageCreate, &message);
+    app.uncache(&message);
+
+    app.busy().gateway(Event::MessageDelete, &message);
+    app.elapse(SAVE_WAIT);
+
+    assert!(!app.stored().contains("see you tomorrow"));
 });

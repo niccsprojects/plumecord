@@ -217,8 +217,8 @@ fn tabs(root: &Node) -> Option<Tabs> {
     Some(Tabs::Buttons(nodes))
 }
 
-fn footer(front: u64) -> String {
-    let (count, json) = kept_rows(front, &Options::load());
+async fn footer(front: u64) -> String {
+    let (count, json) = kept_rows(front, &Options::load()).await;
     let ending = if count == 1 { "" } else { "s" };
     let used = if count == 0 { 0 } else { json.len() };
     format!(
@@ -237,7 +237,7 @@ fn size(bytes: usize) -> String {
     }
 }
 
-fn build(front: u64) -> Option<Window> {
+fn build(footer: String) -> Option<Window> {
     let root = create(
         Hook::Window,
         &Component::Column(stack(Space::Md, Align::Stretch)),
@@ -270,7 +270,7 @@ fn build(front: u64) -> Option<Window> {
         tab: Tab::All,
         query: Query::default(),
         pages: 1,
-        footer: footer(front),
+        footer,
         rows: Vec::new(),
     })
 }
@@ -281,12 +281,16 @@ pub async fn open() {
         toast("Couldn't tell which account is signed in");
         return;
     };
-    let Some(window) = build(front) else {
+    let Some(window) = build(footer(front).await) else {
         toast("Couldn't open the message log");
         return;
     };
     WINDOW.set(Some(window));
-    redraw().await;
+    if current_user() == Some(front) {
+        redraw().await;
+    } else {
+        refresh().await;
+    }
 }
 
 pub fn close() {
@@ -294,11 +298,14 @@ pub fn close() {
 }
 
 pub async fn refresh() {
+    if WINDOW.with_borrow(Option::is_none) {
+        return;
+    }
     let Some(front) = current_user() else {
         close();
         return;
     };
-    let footer = footer(front);
+    let footer = footer(front).await;
     if WINDOW
         .with_borrow_mut(|window| window.as_mut().map(|window| window.footer = footer))
         .is_some()

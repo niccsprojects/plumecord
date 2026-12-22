@@ -2,7 +2,7 @@ use phoenix_themes::Color;
 
 use crate::mapping::{SLOTS, slot};
 use crate::slots::is_color_slot;
-use crate::theme::{Base, Theme};
+use crate::theme::{Area, Base, SURFACES, Theme};
 use crate::tint::{is_neutral, tint};
 use crate::tokens::{DARK, DARKER, LIGHT, MIDNIGHT, TOKENS};
 
@@ -30,6 +30,8 @@ const PROBES: [(&str, &str); 8] = [
 ];
 
 const BLACK: Color = Color::rgb(0, 0, 0);
+
+const TINTS: [f32; 8] = [SURFACES, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95];
 
 const ACCENT_TINTS: [&str; 3] = [
     "mention-background",
@@ -205,23 +207,88 @@ fn flat(over: Color, under: Color) -> Color {
         .mix(over.with_alpha(255), f32::from(over.a) / 255.0)
 }
 
-#[must_use]
-pub fn low_contrast(theme: &Theme) -> Vec<(&'static str, &'static str, f32)> {
-    let table = resolve(theme);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tones {
+    pub dark: Color,
+    pub bright: Color,
+}
+
+fn covered(theme: &Theme, back: &str) -> bool {
+    theme
+        .wallpaper
+        .as_ref()
+        .filter(|wallpaper| wallpaper.image.is_some())
+        .is_some_and(|wallpaper| match wallpaper.area {
+            Area::Chat => back == "chat.background",
+            Area::Window => matches!(
+                back,
+                "chat.background" | "sidebar.background" | "member-list.background"
+            ),
+        })
+}
+
+fn ratio(
+    theme: &Theme,
+    table: &[u32; TOKENS.len()],
+    pair: (&str, &str),
+    tones: Option<Tones>,
+) -> f32 {
     let color = |key: &str| {
         theme.colors.get(key).copied().unwrap_or_else(|| {
             PROBES
                 .iter()
                 .find(|(probe, _)| *probe == key)
-                .map_or(Color::TRANSPARENT, |(_, name)| token(&table, name))
+                .map_or(Color::TRANSPARENT, |(_, name)| token(table, name))
         })
     };
+    let (front, back) = pair;
+    let on = |back: Color| contrast(flat(color(front), back), back);
+    match (&theme.wallpaper, tones) {
+        (Some(wallpaper), Some(tones)) if covered(theme, back) => {
+            let tint = token(table, "chat-background-default").with_alpha(255);
+            let over =
+                |tone: Color| on(tone.mix(BLACK, wallpaper.dim).mix(tint, wallpaper.surfaces));
+            over(tones.dark).min(over(tones.bright))
+        }
+        _ => on(color(back).with_alpha(255)),
+    }
+}
+
+#[must_use]
+pub fn low_contrast(theme: &Theme, tones: Option<Tones>) -> Vec<(&'static str, &'static str, f32)> {
+    let table = resolve(theme);
     PAIRS
         .iter()
         .filter_map(|&(front, back, min)| {
-            let back_color = color(back).with_alpha(255);
-            let ratio = contrast(flat(color(front), back_color), back_color);
+            let ratio = ratio(theme, &table, (front, back), tones);
             (ratio < min).then_some((front, back, ratio))
         })
         .collect()
+}
+
+#[must_use]
+pub fn hard_over_picture(theme: &Theme, tones: Tones) -> bool {
+    let solid = low_contrast(theme, None);
+    low_contrast(theme, Some(tones))
+        .iter()
+        .any(|(front, back, _)| {
+            covered(theme, back)
+                && !solid
+                    .iter()
+                    .any(|(known, on, _)| (known, on) == (front, back))
+        })
+}
+
+#[must_use]
+pub fn starting_tint(theme: &Theme, tones: Tones) -> f32 {
+    let mut theme = theme.clone();
+    TINTS
+        .into_iter()
+        .find(|tint| {
+            if let Some(wallpaper) = &mut theme.wallpaper {
+                wallpaper.surfaces = *tint;
+            }
+            !hard_over_picture(&theme, tones)
+        })
+        .unwrap_or(TINTS[TINTS.len() - 1])
 }

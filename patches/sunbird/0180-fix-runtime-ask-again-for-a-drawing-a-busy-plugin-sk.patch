@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:47:52 +0100
+Subject: [PATCH] fix(runtime): ask again for a drawing a busy plugin skipped
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs             |  4 +-
+ crates/runtime-desktop/src/accessories.rs    | 13 +++-
+ crates/runtime-desktop/src/member_header.rs  |  6 +-
+ crates/runtime-desktop/src/members.rs        | 15 +++-
+ crates/runtime-desktop/src/server_tooltip.rs |  7 +-
+ crates/runtime/src/lib.rs                    |  5 +-
+ crates/runtime/src/wasm/decorations.rs       | 79 ++++++++++++++------
+ crates/runtime/src/wasm/session.rs           | 28 ++++---
+ 8 files changed, 113 insertions(+), 44 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 40af17ee..444aff53 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -707,7 +707,7 @@ impl Busy<'_> {
+ 
+    #[must_use]
+    pub fn draws(&self, spot: Decoration, id: u64) -> bool {
+-      !phoenix_runtime::wasm_decorate(spot, id).is_empty()
++      phoenix_runtime::wasm_decorate(spot, id).is_some_and(|drawn| !drawn.is_empty())
+    }
+ 
+    fn deliver(&self, name: &str, frame: &str) {
+@@ -1933,7 +1933,7 @@ impl App {
+       // The first draw can start work that ends in a redraw.
+       drop(phoenix_runtime::wasm_decorate(spot, id));
+       self.session.wait().expect("the plugin settles");
+-      phoenix_runtime::wasm_decorate(spot, id)
++      phoenix_runtime::wasm_decorate(spot, id).expect("the plugin is free")
+    }
+ 
+    /// The requests the plugin sent to Discord's API, in order.
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index c09caabb..0e137ef4 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -439,6 +439,15 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
+                   }) else {
+                      continue;
+                   };
++                  let Some(drawn) = MESSAGE_PLACES
++                     .into_iter()
++                     .map(|decoration| {
++                        Some((decoration, phoenix_runtime::wasm_decorate(decoration, mid)?))
++                     })
++                     .collect::<Option<Vec<_>>>()
++                  else {
++                     continue;
++                  };
+                   let mut items = if partial {
+                      Vec::new()
+                   } else {
+@@ -446,9 +455,9 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
+                         crate::js::ui::render_accessories(&engine, mid, revision)
+                      })
+                   };
+-                  for decoration in MESSAGE_PLACES {
++                  for (decoration, drawn) in drawn {
+                      items.extend(
+-                        phoenix_runtime::wasm_decorate(decoration, mid)
++                        drawn
+                            .iter()
+                            .map(|rendered| RenderedAccessory::of_message(decoration, rendered, mid)),
+                      );
+diff --git a/crates/runtime-desktop/src/member_header.rs b/crates/runtime-desktop/src/member_header.rs
+index f37cd632..338a29fe 100644
+--- a/crates/runtime-desktop/src/member_header.rs
++++ b/crates/runtime-desktop/src/member_header.rs
+@@ -158,7 +158,11 @@ fn ask(guild: u64) -> bool {
+ fn render_requests(rx: &mpsc::Receiver<u64>) {
+    while let Ok(guild) = rx.recv() {
+       for guild in batch(guild, rx) {
+-         let rows = phoenix_runtime::wasm_decorate(Decoration::MemberListHeader, guild)
++         let Some(drawn) = phoenix_runtime::wasm_decorate(Decoration::MemberListHeader, guild)
++         else {
++            continue;
++         };
++         let rows = drawn
+             .into_iter()
+             .map(|rendered| rendered.pieces.iter().map(RenderedAccessory::piece_of).collect())
+             .collect::<Rows>();
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index 5e11da4b..16b63242 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -259,6 +259,17 @@ impl Decorations {
+                      }) else {
+                         continue;
+                      };
++                     let Some(drawn) = self
++                        .place
++                        .wasm()
++                        .iter()
++                        .map(|&(decoration, side)| {
++                           Some((phoenix_runtime::wasm_decorate(decoration, uid)?, side))
++                        })
++                        .collect::<Option<Vec<_>>>()
++                     else {
++                        continue;
++                     };
+                      let mut items = if partial {
+                         Vec::new()
+                      } else {
+@@ -266,9 +277,9 @@ impl Decorations {
+                            crate::js::ui::render_decorations(&engine, self.place, uid)
+                         })
+                      };
+-                     for &(decoration, side) in self.place.wasm() {
++                     for (drawn, side) in drawn {
+                         items.extend(
+-                           phoenix_runtime::wasm_decorate(decoration, uid)
++                           drawn
+                               .into_iter()
+                               .map(|rendered| RenderedAccessory::from_wasm(&rendered, side)),
+                         );
+diff --git a/crates/runtime-desktop/src/server_tooltip.rs b/crates/runtime-desktop/src/server_tooltip.rs
+index ddd59eb8..5a8183f6 100644
+--- a/crates/runtime-desktop/src/server_tooltip.rs
++++ b/crates/runtime-desktop/src/server_tooltip.rs
+@@ -324,10 +324,15 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
+          let Some(seen) = CACHE.read().ok().and_then(|cache| cache.revision(guild)) else {
+             continue;
+          };
++         let Some(drawn) =
++            phoenix_runtime::wasm_decorate(phoenix_runtime::Decoration::ServerTooltip, guild)
++         else {
++            continue;
++         };
+          let mut rows = phoenix_runtime::engine()
+             .map_or_default(|engine| crate::js::ui::render_server_tooltip(&engine, guild));
+          rows.extend(
+-            phoenix_runtime::wasm_decorate(phoenix_runtime::Decoration::ServerTooltip, guild)
++            drawn
+                .into_iter()
+                .map(|rendered| rendered.pieces.iter().map(RenderedAccessory::piece_of).collect()),
+          );
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index ba8b13c3..bb82f25e 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -709,9 +709,10 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
+ }
+ 
+ /// What every wasm decorator at `decoration` draws for `id`, by priority.
+-/// Blocks on each plugin, so call it off Discord's UI threads.
++/// Blocks on each plugin, so call it off Discord's UI threads. `None` when one
++/// stayed busy, which redecorates `id` once that plugin is free.
+ #[must_use]
+-pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
++pub fn wasm_decorate(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+    wasm::decorations::render(decoration, id)
+ }
+ 
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index b62e9093..dc0b40ad 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -2,14 +2,17 @@
+ //! channels and server tooltips, asked for per item by the platforms'
+ //! drawing workers.
+ 
+-use std::sync::{
+-   Mutex,
+-   Weak,
+-   atomic::{
+-      AtomicU64,
+-      AtomicUsize,
+-      Ordering,
++use std::{
++   sync::{
++      Mutex,
++      Weak,
++      atomic::{
++         AtomicU64,
++         AtomicUsize,
++         Ordering,
++      },
+    },
++   time::Duration,
+ };
+ 
+ use wasmtime::component::Resource;
+@@ -141,24 +144,47 @@ pub fn active(decoration: Decoration) -> bool {
+    COUNTS[slot(decoration)].load(Ordering::Acquire) > 0
+ }
+ 
+-/// What each plugin decorating at `decoration` draws for `id`, by priority.
++const RENDER_WAIT: Duration = Duration::from_millis(250);
++
++/// What each plugin decorating at `decoration` draws for `id`, by priority, or
++/// `None` when one stayed busy past [`RENDER_WAIT`].
+ #[must_use]
+ #[expect(
+    clippy::needless_collect,
+    reason = "plugins may register or drop decorators, so the lock goes before calling them"
+ )]
+-pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
++pub fn render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+    let decorators = lock(&REGISTRATIONS)
+       .iter()
+       .filter(|registration| registration.decorator.decoration == decoration)
+       .map(|registration| registration.decorator.id)
+       .collect::<Vec<_>>();
+-   let mut drawn = decorators
+-      .into_iter()
+-      .filter_map(|decorator| render_one(decorator, id))
+-      .collect::<Vec<_>>();
++   let mut drawn = Vec::new();
++   let mut busy = false;
++   for decorator in decorators {
++      match render_one_with(decorator, id, true) {
++         Ok(rendered) => drawn.extend(rendered),
++         Err(Unavailable::Busy) => busy = true,
++         Err(Unavailable::Gone) => {},
++      }
++   }
+    drawn.sort_by_key(|rendered| rendered.priority);
+-   drawn
++   (!busy).then_some(drawn)
++}
++
++pub(crate) fn redecorate(owed: impl IntoIterator<Item = (u64, u64)>) {
++   let Some(platform) = crate::platform() else {
++      return;
++   };
++   for (decorator, id) in owed {
++      let found = lock(&REGISTRATIONS)
++         .iter()
++         .find(|registration| registration.decorator.id == decorator)
++         .map(|registration| registration.decorator.clone());
++      if let Some(found) = found {
++         platform.redecorate(&found, Some(id));
++      }
++   }
+ }
+ 
+ /// Non-blocking variant of [`render`]: returns `None` if any active decorator's
+@@ -191,8 +217,11 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
+    render_one_with(decorator, id, true).ok().flatten()
+ }
+ 
+-/// The decorator is gone, or its plugin is busy, stopped or trapped.
+-struct Unavailable;
++enum Unavailable {
++   Busy,
++   /// The decorator is gone, or its plugin stopped or trapped.
++   Gone,
++}
+ 
+ fn render_one_with(
+    decorator: u64,
+@@ -209,19 +238,25 @@ fn render_one_with(
+             registration.decorator.priority,
+          )
+       })
+-      .ok_or(Unavailable)?;
+-   let session = session.upgrade().ok_or(Unavailable)?;
++      .ok_or(Unavailable::Gone)?;
++   let session = session.upgrade().ok_or(Unavailable::Gone)?;
+    let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
+                      exports: &crate::wasm::Exports| match exports.ui.as_ref() {
+       Some(handler) => handler.call_render(accessor, tag, id).await,
+       None => Ok(None),
+    };
+-   let called = if blocking {
+-      session.blocking("render", call)
++   let held = if blocking {
++      session.wait_for("render", RENDER_WAIT)
+    } else {
+-      session.try_blocking("render", call)
++      session.try_hold()
++   };
++   let Some(held) = held else {
++      if blocking {
++         session.owe(decorator, id);
++      }
++      return Err(Unavailable::Busy);
+    };
+-   let Some(rendered) = called.ok_or(Unavailable)? else {
++   let Some(rendered) = session.run_held(held, "render", call).ok_or(Unavailable::Gone)? else {
+       return Ok(None);
+    };
+    let pieces = rendered
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 6e6f4172..a8264392 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -14,6 +14,7 @@
+ use std::{
+    collections::{
+       BTreeMap,
++      HashSet,
+       VecDeque,
+    },
+    mem::ManuallyDrop,
+@@ -66,6 +67,7 @@ use crate::wasm::{
+    Job,
+    Plugin,
+    Shared,
++   decorations,
+    host,
+    lock,
+ };
+@@ -150,6 +152,7 @@ pub struct Session {
+    in_flight:         AtomicUsize,
+    scheduled:         AtomicBool,
+    withheld:          Mutex<VecDeque<(EventId, String)>>,
++   owed:              Mutex<HashSet<(u64, u64)>>,
+ }
+ 
+ impl Session {
+@@ -163,6 +166,7 @@ impl Session {
+          in_flight: AtomicUsize::new(0),
+          scheduled: AtomicBool::new(false),
+          withheld: Mutex::new(VecDeque::new()),
++         owed: Mutex::new(HashSet::new()),
+       }
+    }
+ 
+@@ -249,18 +253,16 @@ impl Session {
+       self.run_held(live, what, call)
+    }
+ 
+-   /// Like [`Self::blocking`], returning `None` immediately when the session
+-   /// lock is held so UI threads never wait on plugins.
+-   pub(crate) fn try_blocking<R>(
+-      self: &Arc<Self>,
+-      what: &str,
+-      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+-   ) -> Option<R> {
+-      let live = self.try_hold()?;
+-      self.run_held(live, what, call)
++   pub(crate) fn wait_for(&self, what: &str, wait: Duration) -> Option<Held<'_>> {
++      self.hold(Some((wait, what)))
++   }
++
++   pub(crate) fn owe(self: &Arc<Self>, decorator: u64, id: u64) {
++      lock(&self.owed).insert((decorator, id));
++      self.schedule();
+    }
+ 
+-   fn run_held<R>(
++   pub(crate) fn run_held<R>(
+       self: &Arc<Self>,
+       mut live: Held<'_>,
+       what: &str,
+@@ -296,7 +298,7 @@ impl Session {
+       value
+    }
+ 
+-   fn try_hold(&self) -> Option<Held<'_>> {
++   pub(crate) fn try_hold(&self) -> Option<Held<'_>> {
+       if !self.gate.try_enter() {
+          return None;
+       }
+@@ -339,6 +341,8 @@ impl Session {
+       };
+       let failed = live.as_mut().and_then(|live| self.drive(live, clock));
+       self.release(live, failed);
++      let owed = std::mem::take(&mut *lock(&self.owed));
++      decorations::redecorate(owed);
+    }
+ 
+    /// Lets go of the store, dropping it when its guest trapped or `init`
+@@ -511,7 +515,7 @@ impl Drop for Occupied {
+ }
+ 
+ /// A session's store while one thread holds it.
+-struct Held<'session> {
++pub(crate) struct Held<'session> {
+    session: &'session Session,
+    live:    ManuallyDrop<MutexGuard<'session, Option<Live>>>,
+ }

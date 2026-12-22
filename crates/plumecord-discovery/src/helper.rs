@@ -13,6 +13,7 @@ pub const STARTS: &str = "starts.txt";
 const KEEP: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct Start<'a> {
     pub by_launcher: bool,
     pub plumecord_running: bool,

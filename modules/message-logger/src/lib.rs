@@ -26,7 +26,7 @@ use sunbird::plugin::stores::{Cell, sql};
 use sunbird::plugin::types::{Place, Platform};
 use sunbird::plugin::ui::{
     Action, Choice, Decorator, MenuTarget, MessageAction, Piece, Rendered, UiError,
-    add_menu_action, add_message_action, choose, copy, decorate, toast,
+    add_menu_action, add_message_action, choose, copy, current_place, decorate, toast,
 };
 use sunbird_sdk::{Api, Decoration, Event};
 
@@ -62,12 +62,14 @@ enum Hook {
     Pick(Tab),
     DeletedAt,
     Bind,
+    BringBack,
+    LookAgain,
     CopyText(u32),
     CopyLink(u32),
     Forget(u32),
 }
 
-const FIXED: [Hook; 31] = [
+const FIXED: [Hook; 33] = [
     Hook::History,
     Hook::Deleted,
     Hook::Create,
@@ -99,6 +101,8 @@ const FIXED: [Hook; 31] = [
     Hook::Pick(Tab::GhostPings),
     Hook::DeletedAt,
     Hook::Bind,
+    Hook::BringBack,
+    Hook::LookAgain,
 ];
 const ROW_TAGS: u32 = 1 << 16;
 const ROW_BUTTONS: u32 = 3;
@@ -146,7 +150,11 @@ const MUTED_RED: u32 = 0xB3F2_3F43;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
 const RESTORE_DELAY_MS: u32 = 300;
+const LOOK_AGAIN_MS: u32 = 2_000;
+const LOOKS: u32 = 6;
 const LOAD_SLICE: usize = 32;
+const PAGE_SLICE: usize = 8;
+const SAVE_SLICE: usize = 100;
 const LOAD_WAIT_MS: u32 = 20;
 const SAVED: &str = "history:";
 const HELD: &str = "held";
@@ -274,6 +282,7 @@ const BODY_FIELDS: [&str; 8] = [
 ];
 const CHAT_TYPES: [u64; 4] = [0, 19, 20, 23];
 const LOADING: u64 = 1 << 7;
+const SILENT: u64 = 1 << 12;
 const NOT_KEPT: &str = "Content not kept";
 const VOUCHES: &str = "plumecord:vouches";
 
@@ -513,6 +522,9 @@ struct State {
     loaded: Option<u64>,
     loading: bool,
     held: HashMap<u64, HeldRow>,
+    gone: HashSet<u64>,
+    dropped: HashSet<u64>,
+    unresolved: HashMap<u64, u32>,
 }
 
 impl State {
@@ -563,6 +575,8 @@ thread_local! {
     static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
     static DIRTY: Flag<bool> = const { Flag::new(false) };
     static ARMED: Flag<bool> = const { Flag::new(false) };
+    static LOOKING: Flag<bool> = const { Flag::new(false) };
+    static SAVE: Flag<u64> = const { Flag::new(0) };
     static LAST_SAVE: Flag<u64> = const { Flag::new(0) };
 }
 
@@ -672,13 +686,16 @@ fn hooks() -> Result<Logger, String> {
         guild: None,
         author: None,
     };
-    let mut hooks = vec![
-        intercept(Hook::Create.into(), Event::MessageCreate.name(), all)?,
-        intercept(Hook::Update.into(), Event::MessageUpdate.name(), all)?,
-        intercept(Hook::Delete.into(), Event::MessageDelete.name(), all)?,
-        intercept(Hook::Bulk.into(), Event::MessageDeleteBulk.name(), all)?,
-        subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
-    ];
+    let mut hooks = vec![subscribe(Hook::Ready.into(), Event::Ready.name(), all)?];
+    for (tag, event) in [
+        (Hook::Create, Event::MessageCreate),
+        (Hook::Update, Event::MessageUpdate),
+        (Hook::Delete, Event::MessageDelete),
+        (Hook::Bulk, Event::MessageDeleteBulk),
+    ] {
+        hooks.push(intercept(tag.into(), event.name(), all)?);
+        hooks.push(subscribe(tag.into(), event.name(), all)?);
+    }
     hooks.extend(subscribe(Hook::Mutes.into(), USER_GUILD_SETTINGS_UPDATE, all).ok());
     let (history, deleted) = if let Ok(history) = decorate(Hook::History.into(), MARKUP, 1) {
         HOST_MARKUP.set(true);
@@ -878,7 +895,11 @@ fn unused_fields() -> Vec<String> {
 }
 
 fn edited_timestamp(snapshot: &str) -> Option<String> {
-    let ts = Json::parse(snapshot)?.get("edited_timestamp")?.text()?;
+    edited_at(&Json::parse(snapshot)?)
+}
+
+fn edited_at(message: &Json) -> Option<String> {
+    let ts = message.get("edited_timestamp")?.text()?;
     Some(
         ts.strip_suffix('Z')
             .map_or_else(|| ts.clone(), |base| format!("{base}+00:00")),
@@ -1019,24 +1040,38 @@ async fn save_later() {
     ARMED.set(false);
 }
 
-fn kept_rows(account: u64, options: &Options) -> (usize, String) {
-    let rows = STATE.with_borrow(|state| {
+fn new_save() -> u64 {
+    SAVE.set(SAVE.get() + 1);
+    SAVE.get()
+}
+
+async fn kept_rows(account: u64, options: &Options) -> (usize, String) {
+    let ids = STATE.with_borrow(|state| {
         state
             .seen
             .iter()
-            .filter(|(_, entry)| {
-                entry.owner == Some(account)
-                    && has_history(entry)
-                    && !excluded_entry(options, entry, Some(account))
-            })
-            .map(|(id, entry)| {
-                (
-                    last_at(entry.deleted_at, &entry.changes),
-                    saved_row(*id, entry).to_json(),
-                )
-            })
+            .filter(|(_, entry)| entry.owner == Some(account) && has_history(entry))
+            .map(|(id, _)| *id)
             .collect::<Vec<_>>()
     });
+    let mut rows = Vec::with_capacity(ids.len());
+    for slice in ids.chunks(SAVE_SLICE) {
+        sleep(0).await;
+        STATE.with_borrow(|state| {
+            rows.extend(slice.iter().filter_map(|id| {
+                let entry = state.seen.get(id).filter(|entry| {
+                    entry.owner == Some(account)
+                        && has_history(entry)
+                        && !excluded_entry(options, entry, Some(account))
+                })?;
+                Some((
+                    last_at(entry.deleted_at, &entry.changes),
+                    saved_row(*id, entry).to_json(),
+                ))
+            }));
+        });
+    }
+    sleep(0).await;
     let sizes = rows
         .iter()
         .map(|(at, json)| (*at, json.len() + 1))
@@ -1064,7 +1099,12 @@ async fn save() {
         return;
     }
     let key = format!("{SAVED}{account}");
-    let (count, rows) = kept_rows(account, &options);
+    let save = new_save();
+    let (count, rows) = kept_rows(account, &options).await;
+    if SAVE.get() != save {
+        changed();
+        return;
+    }
     if count == 0 {
         storage::delete(&key);
         return;
@@ -1080,13 +1120,14 @@ async fn export_log() {
         return;
     };
     bound(account).await;
-    let (count, rows) = kept_rows(account, &Options::load());
+    let (count, rows) = kept_rows(account, &Options::load()).await;
     copy(&export(account, now(), &rows));
     let ending = if count == 1 { "" } else { "s" };
     toast(&format!("Copied {count} logged message{ending}"));
 }
 
 fn erase() {
+    new_save();
     for key in storage::keys() {
         if key.starts_with(SAVED) {
             storage::delete(&key);
@@ -1434,7 +1475,7 @@ fn mark_deleted(options: &Options, id: u64, channel: Option<u64>, guild: Option<
     true
 }
 
-async fn cached(id: u64, channel: Option<u64>) -> Option<Entry> {
+async fn cached(id: u64, channel: Option<u64>) -> Result<Option<Entry>, String> {
     let mut lookups = Vec::new();
     if let Some(channel) = channel {
         lookups.push((
@@ -1449,18 +1490,17 @@ async fn cached(id: u64, channel: Option<u64>) -> Option<Entry> {
     for (query, key) in lookups {
         let rows = sql(query.to_owned(), vec![key])
             .await
-            .inspect_err(|err| write(Level::Warn, &format!("reading message {id}: {err:?}")))
-            .ok()?;
+            .inspect_err(|err| write(Level::Warn, &format!("reading message {id}: {err:?}")))?;
         if let Some(entry) = rows
             .rows
             .first()
             .and_then(|row| cell_text(row.first()))
             .and_then(|text| entry_from_json(id, &text))
         {
-            return Some(entry);
+            return Ok(Some(entry));
         }
     }
-    None
+    Ok(None)
 }
 
 fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
@@ -1512,17 +1552,26 @@ fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
     })
 }
 
-async fn fill(id: u64, channel: Option<u64>) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filled {
+    Yes,
+    Missing,
+    Unreadable,
+}
+
+async fn fill(id: u64, channel: Option<u64>) -> Filled {
     if STATE.with_borrow(|state| {
         state
             .seen
             .get(&id)
             .is_some_and(|entry| entry.message.is_some())
     }) {
-        return true;
+        return Filled::Yes;
     }
-    let Some(found) = cached(id, channel).await else {
-        return false;
+    let found = match cached(id, channel).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return Filled::Missing,
+        Err(_) => return Filled::Unreadable,
     };
     STATE.with_borrow_mut(|state| {
         let entry = state.slot(id);
@@ -1537,10 +1586,67 @@ async fn fill(id: u64, channel: Option<u64>) -> bool {
         entry.bot = found.bot;
         entry.message = found.message;
     });
-    true
+    Filled::Yes
 }
 
-async fn fill_deleted(id: u64) {
+fn look_later(id: u64) {
+    let waiting = STATE.with_borrow_mut(|state| {
+        let kept = state.seen.get(&id).is_some_and(has_history);
+        kept && *state.unresolved.entry(id).or_insert(0) < LOOKS
+    });
+    if waiting && !LOOKING.replace(true) {
+        defer(Hook::LookAgain.into(), 0);
+    }
+}
+
+fn look_anew() {
+    let waiting = STATE.with_borrow_mut(|state| {
+        state.unresolved.values_mut().for_each(|looks| *looks = 0);
+        !state.unresolved.is_empty()
+    });
+    if waiting && !LOOKING.replace(true) {
+        defer(Hook::LookAgain.into(), 0);
+    }
+}
+
+async fn look_again() {
+    while let Some(looks) = STATE.with_borrow(|state| {
+        let looks = state.unresolved.values().copied().min()?;
+        (looks < LOOKS).then_some(looks)
+    }) {
+        sleep(LOOK_AGAIN_MS << looks).await;
+        if !host::wanted(Toggle::MessageLogger) {
+            STATE.with_borrow_mut(|state| state.unresolved.clear());
+            break;
+        }
+        ensure_account();
+        let due = STATE.with_borrow_mut(|state| {
+            state
+                .unresolved
+                .extract_if(|_, looks| *looks < LOOKS)
+                .collect::<Vec<_>>()
+        });
+        for (id, looks) in due {
+            fill_deleted(id, true).await;
+            attribute_entry(id).await;
+            STATE.with_borrow_mut(|state| {
+                if let Some(again) = state.unresolved.get_mut(&id) {
+                    *again = looks + 1;
+                }
+            });
+        }
+    }
+    LOOKING.set(false);
+}
+
+async fn elsewhere(channel: Option<u64>) -> bool {
+    match channel {
+        Some(channel) => channel_known(host::account(), channel).await != Some(true),
+        None => false,
+    }
+}
+
+async fn fill_deleted(id: u64, again: bool) {
     let Some(channel) = STATE.with_borrow(|state| {
         state
             .seen
@@ -1552,16 +1658,28 @@ async fn fill_deleted(id: u64) {
     };
     let filled = fill(id, channel).await;
     let options = Options::load();
+    let unsure = match filled {
+        Filled::Yes => false,
+        Filled::Missing => again && elsewhere(channel).await,
+        Filled::Unreadable => true,
+    };
+    if unsure || (options.ignore_self && STATE.with_borrow(|state| state.account.is_none())) {
+        look_later(id);
+        return;
+    }
     let kept = STATE.with_borrow(|state| {
         state.seen.get(&id).is_some_and(|entry| {
             entry.deleted_at.is_some() && !excluded_entry(&options, entry, state.account)
         })
     });
-    if !kept || (!filled && (!desktop() || options.ignore_self)) {
+    if !kept || (filled != Filled::Yes && (!desktop() || options.ignore_self)) {
         forget(id);
     } else {
         redraw(Some(id));
         spot_ghost(id);
+        if STATE.with_borrow(|state| state.gone.contains(&id)) {
+            defer(Hook::BringBack.into(), id);
+        }
     }
     changed();
 }
@@ -1569,6 +1687,8 @@ async fn fill_deleted(id: u64) {
 fn unmark_deleted(id: u64) {
     let unmarked = STATE.with_borrow_mut(|state| {
         state.held.remove(&id);
+        state.gone.remove(&id);
+        state.dropped.remove(&id);
         state.seen.get_mut(&id).is_some_and(|entry| {
             entry.ghost = false;
             entry.deleted_at.take().is_some()
@@ -1696,6 +1816,9 @@ enum Forgotten {
 
 fn forget(id: u64) -> Forgotten {
     let forgotten = STATE.with_borrow_mut(|state| {
+        state.gone.remove(&id);
+        state.dropped.remove(&id);
+        state.unresolved.remove(&id);
         let Some(entry) = state.seen.get_mut(&id).filter(|entry| has_history(entry)) else {
             return Forgotten::Nothing;
         };
@@ -1707,6 +1830,9 @@ fn forget(id: u64) -> Forgotten {
         state.seen.remove(&id);
         Forgotten::Deleted { channel, guild }
     });
+    if !matches!(forgotten, Forgotten::Nothing) {
+        new_save();
+    }
     match forgotten {
         Forgotten::Nothing => {}
         Forgotten::Live => redraw(Some(id)),
@@ -1745,13 +1871,14 @@ async fn clear_saved() {
         state
             .seen
             .iter()
-            .filter(|(_, entry)| has_history(entry) && entry.owner == Some(account))
+            .filter(|(_, entry)| has_history(entry) && shown_to(entry.owner, Some(account)))
             .map(|(id, _)| *id)
             .collect::<Vec<_>>()
     });
     for id in ids {
         forget(id);
     }
+    new_save();
     storage::delete(&format!("{SAVED}{account}"));
     storage::delete(&format!("{VOUCHES}:{account}"));
 }
@@ -1862,14 +1989,13 @@ fn removed_attachments(old: &Entry, message: &Message) -> Vec<AttachmentData> {
         .collect()
 }
 
-fn keep_removed(payload: &Payload, old: Option<&Entry>, removed: &[AttachmentData]) {
+fn with_removed(message: &Json, old: Option<&Entry>, removed: &[AttachmentData]) -> Vec<Json> {
     let original = old
         .and_then(|entry| entry.message.as_deref())
         .and_then(Json::parse)
         .and_then(|value| value.get("attachments"))
         .map_or_else(Vec::new, |value| value.items());
-    let value = payload.json();
-    let mut attachments = value
+    let mut attachments = message
         .get("attachments")
         .map_or_else(Vec::new, |value| value.items());
     attachments.extend(original.into_iter().filter(|attachment| {
@@ -1878,8 +2004,17 @@ fn keep_removed(payload: &Payload, old: Option<&Entry>, removed: &[AttachmentDat
             .and_then(|id| id.unsigned())
             .is_some_and(|id| removed.iter().any(|gone| gone.id == id))
     }));
-    value.set("attachments", &attachments.to_json());
-    let _ = set_raw_json(payload, &value.to_text());
+    attachments
+}
+
+fn put_back(id: u64, channel: u64, guild: Option<u64>, attachments: &[Json]) {
+    let guild = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
+    let attachments = attachments.to_json();
+    let update =
+        format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild},"attachments":{attachments}}}"#);
+    if enqueue(Event::MessageUpdate.name(), &update).is_err() {
+        write(Level::Warn, "Could not put removed attachments back");
+    }
 }
 
 fn take_in(options: &Options, message: &Message) -> bool {
@@ -1898,7 +2033,48 @@ fn on_create(payload: &Payload) {
     }
 }
 
-fn on_update(payload: &Payload) {
+fn on_missed_create(payload: &Payload) {
+    let known = payload
+        .message()
+        .and_then(|message| message.id())
+        .is_none_or(|id| {
+            STATE.with_borrow(|state| {
+                state.skipped.contains(&id)
+                    || state
+                        .seen
+                        .get(&id)
+                        .is_some_and(|entry| entry.message.is_some())
+            })
+        });
+    if !known
+        && let Some(message) = payload.message()
+        && take_in(&Options::load(), &message)
+    {
+        changed();
+    }
+}
+
+fn on_missed_update(payload: &Payload) {
+    let edited = edited_at(&payload.json());
+    let missed = payload
+        .message()
+        .and_then(|message| message.id())
+        .is_some_and(|id| {
+            STATE.with_borrow(|state| {
+                state.seen.get(&id).is_none_or(|entry| {
+                    entry
+                        .message
+                        .as_deref()
+                        .is_some_and(|known| edited_timestamp(known) < edited)
+                })
+            })
+        });
+    if missed {
+        on_update(payload, true);
+    }
+}
+
+fn on_update(payload: &Payload, late: bool) {
     let Some(message) = payload.message() else {
         return;
     };
@@ -1948,7 +2124,14 @@ fn on_update(payload: &Payload) {
         });
     }
     if !removed.is_empty() && options.keep_attachments {
-        keep_removed(payload, old.as_ref(), &removed);
+        let value = payload.json();
+        let attachments = with_removed(&value, old.as_ref(), &removed);
+        if late {
+            put_back(id, channel, message.guild(), &attachments);
+        } else {
+            value.set("attachments", &attachments.to_json());
+            let _ = set_raw_json(payload, &value.to_text());
+        }
         changes.push(Change {
             text: clipped(
                 &removed
@@ -2007,12 +2190,15 @@ fn on_delete(payload: &Payload) -> Verdict {
     }
 }
 
-fn on_bulk(payload: &Payload) -> Verdict {
-    let options = Options::load();
-    if !options.keep_deleted {
-        return Verdict::Keep;
-    }
-    let bulk = payload.json();
+fn on_missed_delete(id: u64) {
+    STATE.with_borrow_mut(|state| {
+        state.gone.insert(id);
+        state.dropped.insert(id);
+    });
+    defer(Hook::BringBack.into(), id);
+}
+
+fn mark_bulk(options: &Options, bulk: &Json) -> (Vec<u64>, Vec<u64>) {
     let ids = bulk
         .get("ids")
         .map_or_else(Vec::new, |value| value.items())
@@ -2023,10 +2209,20 @@ fn on_bulk(payload: &Payload) -> Verdict {
     let guild = bulk.get("guild_id").and_then(|id| id.unsigned());
     let (marked, remaining): (Vec<u64>, Vec<u64>) = ids
         .into_iter()
-        .partition(|&id| mark_deleted(&options, id, channel, guild));
+        .partition(|&id| mark_deleted(options, id, channel, guild));
     if !marked.is_empty() {
         changed();
     }
+    (marked, remaining)
+}
+
+fn on_bulk(payload: &Payload) -> Verdict {
+    let options = Options::load();
+    if !options.keep_deleted {
+        return Verdict::Keep;
+    }
+    let bulk = payload.json();
+    let (marked, remaining) = mark_bulk(&options, &bulk);
     if remaining.is_empty() {
         return Verdict::Drop;
     }
@@ -2048,7 +2244,7 @@ fn channel_of(request: &Request) -> Option<u64> {
     })
 }
 
-fn messages_page(request: &Request, status: u16, body: &Body) -> Option<Response> {
+async fn messages_page(request: &Request, status: u16, body: &Body) -> Option<Response> {
     if !(200..300).contains(&status) {
         return None;
     }
@@ -2058,11 +2254,18 @@ fn messages_page(request: &Request, status: u16, body: &Body) -> Option<Response
     }
     let options = Options::load();
     let mut refreshed = false;
-    for message in body.messages() {
-        refreshed |= take_in(&options, &message);
+    for slice in body.messages().chunks(PAGE_SLICE) {
+        sleep(0).await;
+        for message in slice {
+            refreshed |= take_in(&options, message);
+        }
     }
     if refreshed {
         changed();
+    }
+    sleep(0).await;
+    if !host::wanted(Toggle::MessageLogger) {
+        return None;
     }
     let page = list.items();
     if page.iter().any(|item| {
@@ -2115,9 +2318,9 @@ async fn delete_confirmed(request: &Request, status: u16) {
             .get(&message_id)
             .is_some_and(|entry| entry.deleted_at.is_some())
     });
-    if !fill(message_id, Some(channel_id)).await {
+    if fill(message_id, Some(channel_id)).await != Filled::Yes {
         if kept {
-            fill_deleted(message_id).await;
+            fill_deleted(message_id, false).await;
         }
         return;
     }
@@ -2153,13 +2356,39 @@ async fn delete_confirmed(request: &Request, status: u16) {
     }
 }
 
-async fn restore(id: u64) {
-    sleep(RESTORE_DELAY_MS).await;
-    let options = Options::load();
-    if !options.keep_deleted {
+fn on_missed(tag: Hook, payload: &Payload) {
+    if !host::wanted(Toggle::MessageLogger) {
         return;
     }
-    let Some(restored) = STATE
+    ensure_account();
+    match tag {
+        Hook::Create => on_missed_create(payload),
+        Hook::Update => on_missed_update(payload),
+        Hook::Delete => {
+            if matches!(on_delete(payload), Verdict::Drop)
+                && let Some(id) = payload.id()
+            {
+                on_missed_delete(id);
+            }
+        }
+        Hook::Bulk => {
+            let options = Options::load();
+            if options.keep_deleted {
+                for id in mark_bulk(&options, &payload.json()).0 {
+                    on_missed_delete(id);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn restorable(id: u64) -> Option<Json> {
+    let options = Options::load();
+    if !options.keep_deleted || !host::wanted(Toggle::MessageLogger) {
+        return None;
+    }
+    STATE
         .with_borrow(|state| {
             let entry = state
                 .seen
@@ -2170,11 +2399,36 @@ async fn restore(id: u64) {
                 .flatten()
         })
         .and_then(|message| Json::parse(&message))
-    else {
+}
+
+async fn restore(id: u64) {
+    sleep(RESTORE_DELAY_MS).await;
+    if let Some(message) = restorable(id) {
+        show_again(&message);
+    }
+}
+
+async fn bring_back(id: u64) {
+    sleep(RESTORE_DELAY_MS).await;
+    let Some(message) = restorable(id) else {
         return;
     };
-    restored.set("nonce", "null");
-    if enqueue(Event::MessageCreate.name(), &restored.to_text()).is_err() {
+    let gone = STATE.with_borrow_mut(|state| state.gone.remove(&id));
+    let channel = message.get("channel_id").and_then(|id| id.unsigned());
+    if !gone || channel.is_none() || current_place().channel != channel {
+        return;
+    }
+    let flags = message
+        .get("flags")
+        .and_then(|flags| flags.unsigned())
+        .unwrap_or(0);
+    message.set("flags", &(flags | SILENT).to_string());
+    show_again(&message);
+}
+
+fn show_again(message: &Json) {
+    message.set("nonce", "null");
+    if enqueue(Event::MessageCreate.name(), &message.to_text()).is_err() {
         write(Level::Warn, "Could not restore a deleted message");
     }
 }
@@ -2212,6 +2466,25 @@ async fn channel_known(front: Account, channel: u64) -> Option<bool> {
     Some(known)
 }
 
+async fn channel_read(channel: u64) -> Option<bool> {
+    sql(
+        "SELECT 1 FROM messages WHERE k >= ? AND k < ? LIMIT 1".to_owned(),
+        vec![format!("{channel:020}:"), format!("{channel:020};")],
+    )
+    .await
+    .inspect_err(|err| write(Level::Warn, &format!("reading channel {channel}: {err:?}")))
+    .ok()
+    .map(|found| !found.rows.is_empty())
+}
+
+async fn held(id: u64, channel: u64) -> Option<bool> {
+    let held = cached(id, Some(channel)).await.ok()?.is_some();
+    if !held && STATE.with_borrow(|state| state.dropped.contains(&id)) {
+        return channel_read(channel).await;
+    }
+    Some(held)
+}
+
 async fn attribute_entry(id: u64) {
     let Some(channel) = STATE.with_borrow(|state| {
         state
@@ -2222,15 +2495,18 @@ async fn attribute_entry(id: u64) {
     }) else {
         return;
     };
-    let front = host::account();
-    let known = match channel {
-        Some(channel) if channel_known(front, channel).await == Some(true) => {
-            let held = cached(id, Some(channel)).await.is_some();
-            (host::account() == front).then_some(held)
-        }
-        Some(_) => Some(false),
-        None => None,
+    let Some(channel) = channel else {
+        return;
     };
+    let front = host::account();
+    let known = match channel_known(front, channel).await {
+        Some(true) => held(id, channel).await.filter(|_| host::account() == front),
+        known => known,
+    };
+    if front_id(front).is_none() || known.is_none() {
+        look_later(id);
+        return;
+    }
     let owner = attribute(front_id(front), known);
     if owner == Owner::Unknown {
         return;
@@ -2554,6 +2830,7 @@ module! {
         async fn account_switched(_user: u64) {
             host::report(&sync());
             read_account();
+            look_anew();
             load_muted().await;
             window::refresh().await;
         }
@@ -2570,7 +2847,7 @@ module! {
                     Verdict::Keep
                 }
                 Hook::Update => {
-                    on_update(payload);
+                    on_update(payload, false);
                     Verdict::Keep
                 }
                 Hook::Delete => on_delete(payload),
@@ -2579,16 +2856,18 @@ module! {
             }
         }
 
-        async fn gateway_event(tag: Hook, _payload: &Payload) {
+        async fn gateway_event(tag: Hook, payload: &Payload) {
             match tag {
                 Hook::Ready => {
                     read_account();
+                    look_anew();
                     load_muted().await;
                 }
                 Hook::Mutes => {
                     sleep(MUTES_SETTLE_MS).await;
                     load_muted().await;
                 }
+                Hook::Create | Hook::Update | Hook::Delete | Hook::Bulk => on_missed(tag, payload),
                 _ => {}
             }
         }
@@ -2621,7 +2900,7 @@ module! {
         ) -> Option<Response> {
             ensure_account();
             match tag {
-                Hook::MessagesGet => messages_page(&request, status, body),
+                Hook::MessagesGet => messages_page(&request, status, body).await,
                 Hook::DeleteConfirm => {
                     delete_confirmed(&request, status).await;
                     None
@@ -2633,8 +2912,10 @@ module! {
         async fn deferred(tag: Hook, id: u64) {
             match tag {
                 Hook::Names => resolve_names(id).await,
-                Hook::Fill => fill_deleted(id).await,
+                Hook::Fill => fill_deleted(id, false).await,
+                Hook::LookAgain => look_again().await,
                 Hook::Restore => restore(id).await,
+                Hook::BringBack => bring_back(id).await,
                 Hook::Attribute => attribute_entry(id).await,
                 Hook::Save => save_later().await,
                 Hook::Ghost => window::ghost_banner(id).await,

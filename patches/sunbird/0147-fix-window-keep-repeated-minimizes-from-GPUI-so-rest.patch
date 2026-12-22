@@ -7,9 +7,9 @@ Subject: [PATCH] fix(window): keep repeated minimizes from GPUI so restored
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
  crates/ui-desktop/src/lib.rs      |   1 +
- crates/ui-desktop/src/minimize.rs | 540 ++++++++++++++++++++++++++++++
+ crates/ui-desktop/src/minimize.rs | 649 ++++++++++++++++++++++++++++++
  crates/ui-desktop/src/webview.rs  |   1 +
- 3 files changed, 542 insertions(+)
+ 3 files changed, 651 insertions(+)
  create mode 100644 crates/ui-desktop/src/minimize.rs
 
 diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
@@ -26,10 +26,10 @@ index 7d7c518b..242cff18 100644
  #[cfg(windows)] mod windows;
 diff --git a/crates/ui-desktop/src/minimize.rs b/crates/ui-desktop/src/minimize.rs
 new file mode 100644
-index 00000000..59b85354
+index 00000000..83d5242a
 --- /dev/null
 +++ b/crates/ui-desktop/src/minimize.rs
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,649 @@
 +use std::{
 +   cell::RefCell,
 +   ffi::c_void,
@@ -47,16 +47,30 @@ index 00000000..59b85354
 +const WM_NCDESTROY: u32 = 0x0082;
 +const WM_NCACTIVATE: u32 = 0x0086;
 +const WM_SYSCOMMAND: u32 = 0x0112;
++const WM_TIMER: u32 = 0x0113;
 +const SC_MINIMIZE: usize = 0xF020;
 +const SC_RESTORE: usize = 0xF120;
++const SIZE_RESTORED: usize = 0;
 +const SIZE_MINIMIZED: usize = 1;
++const SIZE_MAXIMIZED: usize = 2;
 +const GWLP_WNDPROC: i32 = -4;
 +const GW_OWNER: u32 = 4;
 +const REMEMBERED: usize = 64;
 +const LISTED: usize = 12;
 +const TRACED: usize = 40;
++const SETTLE: usize = 0x504C_4D43;
++const SETTLES: [u32; 3] = [400, 1_500, 5_000];
 +
 +type Handle = *mut c_void;
++
++#[repr(C)]
++#[derive(Default)]
++struct Rect {
++   left:   i32,
++   top:    i32,
++   right:  i32,
++   bottom: i32,
++}
 +
 +#[link(name = "user32")]
 +unsafe extern "system" {
@@ -76,6 +90,10 @@ index 00000000..59b85354
 +   fn IsWindowEnabled(window: Handle) -> i32;
 +   fn IsWindowVisible(window: Handle) -> i32;
 +   fn IsIconic(window: Handle) -> i32;
++   fn IsZoomed(window: Handle) -> i32;
++   fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
++   fn SetTimer(window: Handle, id: usize, millis: u32, proc: *const c_void) -> usize;
++   fn KillTimer(window: Handle, id: usize) -> i32;
 +}
 +
 +#[link(name = "kernel32")]
@@ -99,6 +117,14 @@ index 00000000..59b85354
 +}
 +
 +impl Sizes {
++   const fn attached(minimized: bool) -> Self {
++      Self {
++         minimized,
++         repeats: 0,
++         shown: None,
++      }
++   }
++
 +   const fn size(&mut self, wparam: usize, lparam: isize) -> Step {
 +      match (wparam == SIZE_MINIMIZED, self.minimized) {
 +         (true, true) => {
@@ -225,10 +251,11 @@ index 00000000..59b85354
 +}
 +
 +struct Seen {
-+   window: Handle,
-+   proc:   Option<isize>,
-+   sizes:  Sizes,
-+   trace:  Trace,
++   window:  Handle,
++   proc:    Option<isize>,
++   sizes:   Sizes,
++   trace:   Trace,
++   settled: usize,
 +}
 +
 +thread_local! {
@@ -263,10 +290,65 @@ index 00000000..59b85354
 +      seen.push(Seen {
 +         window,
 +         proc,
-+         sizes: Sizes::default(),
++         sizes: Sizes::attached(unsafe { IsIconic(window) } != 0),
 +         trace: Trace::default(),
++         settled: 0,
 +      });
 +   });
++   if proc.is_some() {
++      unsafe { SetTimer(window, SETTLE, SETTLES[0], ptr::null()) };
++   }
++}
++
++const fn settle_size(shown: bool, client: &Rect) -> Option<isize> {
++   if !shown || client.right <= 0 || client.bottom <= 0 {
++      return None;
++   }
++   Some((client.right as isize & 0xFFFF) | ((client.bottom as isize & 0xFFFF) << 16))
++}
++
++fn settle(window: Handle) {
++   unsafe { KillTimer(window, SETTLE) };
++   let shown = unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 };
++   let mut client = Rect::default();
++   unsafe { GetClientRect(window, &raw mut client) };
++   let size = settle_size(shown, &client);
++   let found = SEEN
++      .try_with(|seen| {
++         let mut seen = seen.try_borrow_mut().ok()?;
++         let known = seen
++            .iter_mut()
++            .find(|known| ptr::eq(known.window, window))?;
++         let proc = known.proc?;
++         if let Some(size) = size {
++            known.settled += 1;
++            known.sizes.shown = Some(size);
++         }
++         Some((proc, known.settled))
++      })
++      .ok()
++      .flatten();
++   let Some((proc, settled)) = found else {
++      return;
++   };
++   if let Some(size) = size {
++      let kind = if unsafe { IsZoomed(window) } != 0 {
++         SIZE_MAXIMIZED
++      } else {
++         SIZE_RESTORED
++      };
++      unsafe { CallWindowProcW(proc, window, WM_SIZE, kind, size) };
++      if settled == 1 {
++         log::info!(
++            "window: size sent again after the start, {}x{}",
++            client.right,
++            client.bottom
++         );
++      }
++   }
++   if let Some(&millis) = SETTLES.get(settled) {
++      unsafe { SetTimer(window, SETTLE, millis, ptr::null()) };
++   }
 +}
 +
 +fn is_gpui(window: Handle) -> bool {
@@ -390,6 +472,10 @@ index 00000000..59b85354
 +   wparam: usize,
 +   lparam: isize,
 +) -> isize {
++   if message == WM_TIMER && wparam == SETTLE {
++      settle(window);
++      return 0;
++   }
 +   let found = SEEN
 +      .try_with(|seen| {
 +         let mut seen = seen.try_borrow_mut().ok()?;
@@ -503,6 +589,17 @@ index 00000000..59b85354
 +   }
 +
 +   #[test]
++   fn a_window_minimized_before_the_guard_keeps_repeats_from_gpui() {
++      let mut sizes = Sizes::attached(true);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Repeat { first: true });
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Restored {
++         repeats: 1,
++         resend:  true,
++      });
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Pass);
++   }
++
++   #[test]
 +   fn each_message_is_traced_once_unless_its_params_change() {
 +      let mut trace = Trace::default();
 +      let restore = params(WM_SYSCOMMAND, SC_RESTORE, 0);
@@ -560,6 +657,18 @@ index 00000000..59b85354
 +         trace_line(WM_QUERYOPEN, params(WM_QUERYOPEN, 0, 0), 1, false),
 +         "window: while minimized WM_QUERYOPEN wParam 0x0 lParam 0x0, returned 1"
 +      );
++   }
++
++   #[test]
++   fn a_started_window_gets_its_real_size_only_while_it_shows() {
++      let full = Rect {
++         right: 2560,
++         bottom: 1440,
++         ..Rect::default()
++      };
++      assert_eq!(settle_size(true, &full), Some(2560 | (1440 << 16)));
++      assert_eq!(settle_size(false, &full), None);
++      assert_eq!(settle_size(true, &Rect::default()), None);
 +   }
 +
 +   #[test]

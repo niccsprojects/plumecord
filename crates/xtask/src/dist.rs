@@ -196,6 +196,7 @@ pub fn release_flags(tree: &Path) -> Result<Vec<String>, XtaskError> {
     Ok(flags)
 }
 
+#[must_use]
 pub fn imports(image: &[u8]) -> Option<Vec<String>> {
     let word = |at: usize| {
         let bytes = image.get(at..at.checked_add(4)?)?;

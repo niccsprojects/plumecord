@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:47:41 +0100
+Subject: [PATCH] test(harness): keep a plugin busy and break the cache it
+ reads
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs      | 140 +++++++++++++++++++++++++-
+ crates/plugin-harness/src/discord.rs  |   4 +
+ crates/plugin-harness/src/lib.rs      |   1 +
+ crates/plugin-harness/src/recorder.rs |   9 ++
+ crates/plugin-harness/src/session.rs  |  16 ++-
+ crates/runtime/src/wasm/mod.rs        |   5 +
+ crates/runtime/src/wasm/session.rs    |  14 +++
+ 7 files changed, 182 insertions(+), 7 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index de56ecd2..40af17ee 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -35,7 +35,10 @@ use phoenix_runtime::{
+       self,
+       RequestAction,
+    },
+-   wasm::commands,
++   wasm::{
++      commands,
++      session::Occupied,
++   },
+ };
+ use serde::{
+    Deserialize,
+@@ -396,6 +399,7 @@ pub enum Change {
+    JoinedElsewhere { server: u64 },
+    /// Channel `channel` appears, marked age-restricted.
+    AgeRestricted { channel: u64 },
++   BulkDeleted { channel: u64, messages: [u64; 2] },
+    /// `user` starts typing in `channel`.
+    Typing { user: u64, channel: u64 },
+    /// The account blocks `user`.
+@@ -470,6 +474,13 @@ struct NewChannel {
+    nsfw: bool,
+ }
+ 
++#[derive(Serialize)]
++struct BulkDelete {
++   ids:     [String; 2],
++   #[serde(rename = "channel_id")]
++   channel: String,
++}
++
+ #[derive(Serialize)]
+ struct TypingStart {
+    #[serde(rename = "user_id")]
+@@ -615,6 +626,13 @@ impl Change {
+             };
+             ("CHANNEL_CREATE", serde_json::to_string(&channel))
+          },
++         Self::BulkDeleted { channel, messages } => {
++            let bulk = BulkDelete {
++               ids:     messages.map(|id| id.to_string()),
++               channel: channel.to_string(),
++            };
++            ("MESSAGE_DELETE_BULK", serde_json::to_string(&bulk))
++         },
+          Self::Typing { user, channel } => {
+             let typing = TypingStart {
+                user:    user.to_string(),
+@@ -673,6 +691,42 @@ pub enum Event {
+    MessageDelete,
+ }
+ 
++pub struct Busy<'a> {
++   app:  &'a App,
++   held: Option<Occupied>,
++}
++
++impl Busy<'_> {
++   pub fn gateway(&self, event: Event, message: &Message) {
++      self.deliver(event.name(), &event.frame(message));
++   }
++
++   pub fn change(&self, change: Change) {
++      self.deliver("event for the change", &change.frame());
++   }
++
++   #[must_use]
++   pub fn draws(&self, spot: Decoration, id: u64) -> bool {
++      !phoenix_runtime::wasm_decorate(spot, id).is_empty()
++   }
++
++   fn deliver(&self, name: &str, frame: &str) {
++      assert!(
++         self.app.session.deliver(frame),
++         "the Discord build has no {name}"
++      );
++   }
++}
++
++impl Drop for Busy<'_> {
++   fn drop(&mut self) {
++      drop(self.held.take());
++      if !thread::panicking() {
++         self.app.session.wait().expect("the plugin settles");
++      }
++   }
++}
++
+ impl Event {
+    const fn name(self) -> &'static str {
+       match self {
+@@ -681,6 +735,10 @@ impl Event {
+          Self::MessageDelete => "MESSAGE_DELETE",
+       }
+    }
++
++   fn frame(self, message: &Message) -> String {
++      format!(r#"{{"t":{:?},"d":{}}}"#, self.name(), message.json())
++   }
+ }
+ 
+ const SUPPRESS_EMBEDS: u64 = 1 << 2;
+@@ -793,6 +851,8 @@ pub struct Received {
+    attachments: Vec<ReceivedFile>,
+    #[serde(default)]
+    components:  Vec<serde_json::Value>,
++   #[serde(default)]
++   flags:       u64,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -828,6 +888,11 @@ impl Received {
+          .or_else(|| self.id.as_str()?.parse().ok())
+    }
+ 
++   #[must_use]
++   pub const fn silent(&self) -> bool {
++      self.flags & SUPPRESS_NOTIFICATIONS != 0
++   }
++
+    /// The users it says it mentions, which is who Discord can name in it.
+    #[must_use]
+    pub fn mentions(&self) -> Vec<u64> {
+@@ -994,6 +1059,8 @@ pub struct Message {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guild_id:   Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
++   edited_timestamp: Option<String>,
++   #[serde(skip_serializing_if = "Option::is_none")]
+    nonce:      Option<String>,
+    flags:      u64,
+    embeds:     Vec<Embed>,
+@@ -1019,6 +1086,7 @@ impl Message {
+          content:    String::new(),
+          timestamp:  timestamp(SystemTime::now()),
+          guild_id:   None,
++         edited_timestamp: None,
+          nonce:      None,
+          flags:      0,
+          embeds:     Vec::new(),
+@@ -1139,6 +1207,17 @@ impl Message {
+       self
+    }
+ 
++   #[must_use]
++   pub fn channel(&self) -> u64 {
++      self.channel_id.parse().unwrap_or_default()
++   }
++
++   #[must_use]
++   pub fn edited(mut self, second: u8) -> Self {
++      self.edited_timestamp = Some(format!("2026-01-01T00:00:{second:02}.000000+00:00"));
++      self
++   }
++
+    /// The snowflake the sending client made up, which dates the send.
+    #[must_use]
+    pub fn nonce(mut self, nonce: u64) -> Self {
+@@ -1699,20 +1778,69 @@ impl App {
+    ///
+    /// When the Discord build has no such event.
+    pub fn gateway(&self, event: Event, message: &Message) {
+-      let frame = format!(r#"{{"t":{:?},"d":{}}}"#, event.name(), message.json());
+       assert!(
+-         self.session.receive(&frame).expect("the plugin settles"),
++         self.session.receive(&event.frame(message)).expect("the plugin settles"),
+          "the Discord build has no {}",
+          event.name()
+       );
+    }
+ 
++   #[must_use]
++   pub fn busy(&self) -> Busy<'_> {
++      Busy {
++         app:  self,
++         held: Some(self.session.occupy().expect("the plugin runs")),
++      }
++   }
++
++   pub fn break_cache(&self, broken: bool) {
++      RECORDER.break_cache(broken);
++   }
++
++   #[must_use]
++   pub fn took(&self) -> Vec<Received> {
++      while self.session.taken().is_some() {}
++      self.change(Change::Typing {
++         user:    ACCOUNT + 1,
++         channel: 1,
++      });
++      let mut taken = std::iter::from_fn(|| self.session.taken())
++         .map(|payload| serde_json::from_str(&payload).expect("Discord takes objects"))
++         .collect::<Vec<_>>();
++      taken.pop();
++      taken
++   }
++
++   #[must_use]
++   pub fn queries(&self) -> usize {
++      RECORDER
++         .trace()
++         .iter()
++         .filter(|line| line.starts_with("query "))
++         .count()
++   }
++
++   #[must_use]
++   pub fn redrawn(&self, id: u64) -> usize {
++      RECORDER
++         .trace()
++         .iter()
++         .filter(|line| line.starts_with("redecorate ") && line.ends_with(&format!("Some({id})")))
++         .count()
++   }
++
+    pub fn cache(&self, message: &Message) {
+       if let (Ok(channel), Ok(id)) = (message.channel_id.parse(), message.id.parse()) {
+          RECORDER.discord(|discord| discord.cache_message(channel, id, message.json()));
+       }
+    }
+ 
++   pub fn uncache(&self, message: &Message) {
++      if let Ok(id) = message.id.parse() {
++         RECORDER.discord(|discord| discord.uncache_message(id));
++      }
++   }
++
+    /// Delivers `change` from the gateway.
+    ///
+    /// # Panics
+@@ -1768,11 +1896,13 @@ impl App {
+    /// When the plugin leaves a payload that is no message.
+    #[must_use]
+    pub fn receive(&self, event: Event, message: &Message) -> Option<Received> {
+-      let frame = format!(r#"{{"t":{:?},"d":{}}}"#, event.name(), message.json());
+       // An earlier event's payload is still there when the plugin drops this
+       // one.
+       while self.session.taken().is_some() {}
+-      self.session.receive(&frame).expect("the plugin settles");
++      self
++         .session
++         .receive(&event.frame(message))
++         .expect("the plugin settles");
+       let taken = self.session.taken()?;
+       Some(serde_json::from_str(&taken).expect("the plugin leaves a message"))
+    }
+diff --git a/crates/plugin-harness/src/discord.rs b/crates/plugin-harness/src/discord.rs
+index 51e7ce5a..5c5b6c49 100644
+--- a/crates/plugin-harness/src/discord.rs
++++ b/crates/plugin-harness/src/discord.rs
+@@ -154,6 +154,10 @@ impl Discord {
+       self.cached.push((channel, id, json));
+    }
+ 
++   pub fn uncache_message(&mut self, id: u64) {
++      self.cached.retain(|&(_, known, _)| known != id);
++   }
++
+    pub const fn open_channel(&mut self, channel: u64) {
+       self.open = Some(channel);
+    }
+diff --git a/crates/plugin-harness/src/lib.rs b/crates/plugin-harness/src/lib.rs
+index ea05ef36..eb899955 100644
+--- a/crates/plugin-harness/src/lib.rs
++++ b/crates/plugin-harness/src/lib.rs
+@@ -21,6 +21,7 @@ pub use app::{
+    Api,
+    App,
+    Banner,
++   Busy,
+    Button,
+    Change,
+    Channel,
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index e8e74ee8..909579a5 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -128,6 +128,7 @@ struct State {
+    tabs:     Vec<(String, u64)>,
+    fetched:  Vec<Fetched>,
+    approves: bool,
++   broken:   bool,
+ }
+ 
+ fn fill(fields: &mut BTreeMap<u32, String>, node: &PageNode) {
+@@ -239,6 +240,7 @@ impl Recorder {
+             tabs:     Vec::new(),
+             fetched:  Vec::new(),
+             approves: false,
++            broken:   false,
+          }
+       }))
+    }
+@@ -438,6 +440,10 @@ impl Recorder {
+       self.with(|state| state.refused.insert(name.to_owned()));
+    }
+ 
++   pub fn break_cache(&self, broken: bool) {
++      self.with(|state| state.broken = broken);
++   }
++
+    fn refuses(&self, named: impl Fn(&str) -> bool) -> bool {
+       self.with(|state| state.refused.iter().any(|name| named(name)))
+    }
+@@ -477,6 +483,9 @@ impl Platform for Recorder {
+ 
+    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+       record(format!("query {sql}"));
++      if self.with(|state| state.broken) {
++         return Err(StoreError::Ambiguous);
++      }
+       self.with(|state| state.discord.save(database))?;
+       phoenix_runtime::store::sqlite(database, sql, args)
+    }
+diff --git a/crates/plugin-harness/src/session.rs b/crates/plugin-harness/src/session.rs
+index 76bfcd15..91b63deb 100644
+--- a/crates/plugin-harness/src/session.rs
++++ b/crates/plugin-harness/src/session.rs
+@@ -20,7 +20,9 @@ use phoenix_runtime::{
+    Code,
+    Plugin,
+    PluginState,
++   wasm::host,
+    wasm::session::{
++      Occupied,
+       elapse,
+       manual_time,
+       settle,
+@@ -239,12 +241,22 @@ impl Session {
+    /// `false` when the build has no such event or its handler refused the
+    /// payload.
+    pub fn receive(&self, frame: &str) -> Result<bool, Error> {
+-      // SAFETY: the stand-in reads `len` bytes of the frame and keeps none.
+-      let taken = unsafe { (self.receive)(frame.as_ptr(), frame.len()) };
++      let taken = self.deliver(frame);
+       self.wait()?;
+       Ok(taken)
+    }
+ 
++   #[must_use]
++   pub fn deliver(&self, frame: &str) -> bool {
++      // SAFETY: the stand-in reads `len` bytes of the frame and keeps none.
++      unsafe { (self.receive)(frame.as_ptr(), frame.len()) }
++   }
++
++   #[must_use]
++   pub fn occupy(&self) -> Option<Occupied> {
++      host()?.occupy(&self.name)
++   }
++
+    /// The oldest payload Discord took and this has not returned yet, as the
+    /// plugin left it. `None` once there is none left.
+    #[must_use]
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 5e6e614f..67e23f06 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1213,6 +1213,11 @@ impl Host {
+       }));
+    }
+ 
++   #[must_use]
++   pub fn occupy(&self, name: &str) -> Option<session::Occupied> {
++      Some(self.plugin(name)?.session()?.occupy())
++   }
++
+    /// Tells every running plugin that exports `account-handler` that `user`
+    /// came to the front.
+    pub fn account_switched(&self, user: u64) {
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 1de2f139..6e6f4172 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -324,6 +324,12 @@ impl Session {
+       })
+    }
+ 
++   #[must_use]
++   pub(crate) fn occupy(self: &Arc<Self>) -> Occupied {
++      self.gate.enter(None);
++      Occupied(Arc::clone(self))
++   }
++
+    /// One executor step: starts queued jobs and polls the store until no task
+    /// can progress without the host.
+    fn step(self: &Arc<Self>, clock: &Clock) {
+@@ -496,6 +502,14 @@ fn thread_cpu() -> Option<Duration> {
+    (ok != 0).then(|| Duration::from_nanos((kernel + user).saturating_mul(100)))
+ }
+ 
++pub struct Occupied(Arc<Session>);
++
++impl Drop for Occupied {
++   fn drop(&mut self) {
++      self.0.gate.leave();
++   }
++}
++
+ /// A session's store while one thread holds it.
+ struct Held<'session> {
+    session: &'session Session,

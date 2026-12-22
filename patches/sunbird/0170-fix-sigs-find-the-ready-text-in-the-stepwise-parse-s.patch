@@ -4,14 +4,14 @@ Date: Mon, 21 Dec 2026 16:23:53 +0100
 Subject: [PATCH] fix(sigs): find the ready text in the stepwise parse's reader
 
 ---
- crates/sigs/src/locate/ready.rs | 96 ++++++++++++++++++++++++++-------
- 1 file changed, 76 insertions(+), 20 deletions(-)
+ crates/sigs/src/locate/ready.rs | 209 +++++++++++++++++++++++++++++---
+ 1 file changed, 189 insertions(+), 20 deletions(-)
 
 diff --git a/crates/sigs/src/locate/ready.rs b/crates/sigs/src/locate/ready.rs
-index ac54f5ae..774e4a27 100644
+index ac54f5ae..4badca4a 100644
 --- a/crates/sigs/src/locate/ready.rs
 +++ b/crates/sigs/src/locate/ready.rs
-@@ -5,8 +5,10 @@ use crate::{
+@@ -5,10 +5,15 @@ use crate::{
     index::{
        Func,
        Index,
@@ -20,9 +20,15 @@ index ac54f5ae..774e4a27 100644
        Reg,
 +      Step,
        Value,
-       flow,
+-      flow,
++      flow::{
++         self,
++         Val,
++      },
     },
-@@ -55,15 +57,16 @@ pub fn supplemental_text(ix: &Index<'_>, handler: usize) -> Found<usize> {
+ };
+ 
+@@ -55,15 +60,16 @@ pub fn supplemental_text(ix: &Index<'_>, handler: usize) -> Found<usize> {
     Ok(first)
  }
  
@@ -43,7 +49,7 @@ index ac54f5ae..774e4a27 100644
        .one("READY text parse")
        .map(|func| func.start)
  }
-@@ -73,7 +76,7 @@ pub fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
+@@ -73,7 +79,7 @@ pub fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
  #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
  pub struct ReadySource {
     /// The handler, a future's poll `fn(out, self, cx) -> out` that passes the
@@ -52,16 +58,21 @@ index ac54f5ae..774e4a27 100644
     pub handler: usize,
     /// `fn(&Arc<Frame>) -> &str`. Discord reads READY's text through it again
     /// after the parse to hydrate guilds from the spans the parse recorded.
-@@ -81,7 +84,7 @@ pub struct ReadySource {
+@@ -81,10 +87,12 @@ pub struct ReadySource {
  }
  
  /// The caller of [`ready_text`] at `text` and the call whose result it passes
 -/// as the text.
-+/// as the text, or the leaf call whose returned text it stores.
++/// as the text, or the leaf call whose returned text it stores in the reader
++/// it copies to the parse.
  pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
     let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
     let ret = ix.isa.ret();
-@@ -94,31 +97,84 @@ pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
++   let field = text_field(ix.isa, &ix.func(text)?.head(HEAD), ptr);
+    let mut found = Vec::new();
+    for site in ix.call_sites(text) {
+       let Some(caller) = ix.function(site) else {
+@@ -94,31 +102,128 @@ pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
        let Some(at) = steps.iter().position(|step| step.at == site) else {
           continue;
        };
@@ -69,12 +80,6 @@ index ac54f5ae..774e4a27 100644
 -         continue;
 -      };
 -      let Op::Call(source) = steps[call].op else {
--         continue;
--      };
--      let mut fed = false;
--      flow::follow(ix.isa, &steps[call + 1..=at], ret, |step, holds| {
--         if step.at == site {
--            fed = holds(ptr);
 +      if let Some(call) = steps[..at].iter().rposition(flow::calls)
 +         && let Op::Call(source) = steps[call].op
 +      {
@@ -89,9 +94,17 @@ index ac54f5ae..774e4a27 100644
 +            continue;
 +         }
 +      }
-+      for (call, step) in steps.iter().enumerate() {
++      let Some(field) = field else {
+          continue;
+       };
+-      let mut fed = false;
+-      flow::follow(ix.isa, &steps[call + 1..=at], ret, |step, holds| {
+-         if step.at == site {
+-            fed = holds(ptr);
++      for (call, step) in steps[..at].iter().enumerate() {
 +         if let Op::Call(source) = step.op
-+            && stores_returned(ix.isa, &steps[call + 1..])
++            && let Some(stored) = stores_returned(ix.isa, &steps[call + 1..at])
++            && copies_reader(ix.isa, &steps[..=at], field, stored)
 +            && ix.func(source).is_ok_and(|func| func.calls().is_empty())
 +         {
 +            found.push((caller.start, source));
@@ -105,7 +118,47 @@ index ac54f5ae..774e4a27 100644
     Ok(ReadySource { handler, text })
  }
  
-+fn stores_returned(isa: Isa, steps: &[Step]) -> bool {
++fn copies_reader(isa: Isa, steps: &[Step], field: isize, stored: isize) -> bool {
++   let (Some(to), Some(from), Some(size), Some(reader)) =
++      (isa.arg(0), isa.arg(1), isa.arg(2), isa.slot_arg(0))
++   else {
++      return false;
++   };
++   let mut calls = Vec::new();
++   flow::walk(isa, steps, |at, step, regs| {
++      if flow::calls(step) {
++         calls.push((at, *regs));
++      }
++   });
++   let Some((_, parse)) = calls.pop() else {
++      return false;
++   };
++   let passed = parse[usize::from(reader)];
++   let covers = |size: Val| {
++      matches!(size, Val::Imm(size) if isize::try_from(size).is_ok_and(|size| size >= field + 16))
++   };
++   let Some((copy, _)) = calls.into_iter().rfind(|(_, regs)| {
++      matches!(passed, Val::Stack(_))
++         && regs[usize::from(to)] == passed
++         && covers(regs[usize::from(size)])
++   }) else {
++      return false;
++   };
++   let source = steps[..copy]
++      .iter()
++      .rfind(|step| step.writes & 1 << from != 0)
++      .map(|step| step.op);
++   let starts = |op: Op, reg: Reg| {
++      matches!(op, Op::Offset { reg: into, offset, .. } if into == reg && offset + field == stored)
++   };
++   match source {
++      Some(Op::Move { src, .. }) => steps[..copy].iter().any(|step| starts(step.op, src)),
++      Some(op) => starts(op, from),
++      None => false,
++   }
++}
++
++fn stores_returned(isa: Isa, steps: &[Step]) -> Option<isize> {
 +   let len = match isa {
 +      Isa::X86_64 { .. } => 2,
 +      Isa::Aarch64 | Isa::Thumb2 => 1,
@@ -149,10 +202,10 @@ index ac54f5ae..774e4a27 100644
 +
  /// Whether `func` stores `ptr` and `len` as it got them to adjacent words.
  fn stores_text(func: &Func<'_>, ptr: Reg, len: Reg) -> bool {
-+   stored_pair(&func.head(HEAD), ptr, len)
++   stored_pair(&func.head(HEAD), ptr, len).is_some()
 +}
 +
-+fn stored_pair(steps: &[Step], ptr: Reg, len: Reg) -> bool {
++fn stored_pair(steps: &[Step], ptr: Reg, len: Reg) -> Option<isize> {
     let mut live = 1_u32 << ptr | 1 << len;
     let mut stored = Vec::<(Reg, Reg, isize)>::new();
 -   for step in func.head(HEAD) {
@@ -160,3 +213,74 @@ index ac54f5ae..774e4a27 100644
        let mut store = |value: Reg, base: Reg, offset: isize| {
           if live & 1 << value != 0 {
              stored.push((value, base, offset));
+@@ -146,5 +251,69 @@ fn stores_text(func: &Func<'_>, ptr: Reg, len: Reg) -> bool {
+    }
+    stored
+       .iter()
+-      .any(|&(value, base, offset)| value == ptr && stored.contains(&(len, base, offset + 8)))
++      .find(|&&(value, base, offset)| value == ptr && stored.contains(&(len, base, offset + 8)))
++      .map(|&(.., offset)| offset)
++}
++
++#[cfg(all(test, desktop_locators))]
++mod tests {
++   use iced_x86::Mnemonic;
++
++   use super::*;
++   use crate::index::Native;
++
++   const ISA: Isa = Isa::X86_64 { win64: true };
++   const FIELD: isize = 0x120;
++   const SELF: Reg = 14;
++   const READER: Reg = 3;
++   const COPY: Reg = 12;
++
++   fn step(at: usize, writes: u32, mnemonic: Mnemonic, op: Op) -> Step {
++      Step {
++         at,
++         len: 1,
++         op,
++         writeback: None,
++         writes,
++         native: Native::X86(mnemonic),
++      }
++   }
++
++   fn poll(source: isize, size: u64, passed: Reg) -> Vec<Step> {
++      let arg = |index| ISA.arg(index).unwrap_or_default();
++      let offset = |reg: Reg, base: Reg, offset: isize| {
++         (1_u32 << reg, Mnemonic::Lea, Op::Offset { reg, base, offset })
++      };
++      let copy = |dst: Reg, src: Reg| (1_u32 << dst, Mnemonic::Mov, Op::Move { dst, src });
++      let call = |target| (0, Mnemonic::Call, Op::Call(target));
++      [
++         offset(READER, SELF, source),
++         offset(COPY, ISA.sp(), 0x558),
++         offset(13, ISA.sp(), 0x900),
++         (1_u32 << arg(2), Mnemonic::Mov, Op::Imm {
++            reg:   arg(2),
++            value: size,
++         }),
++         copy(arg(0), COPY),
++         copy(arg(1), READER),
++         call(0x100),
++         offset(arg(0), ISA.sp(), 0x698),
++         copy(arg(1), passed),
++         call(0x200),
++      ]
++      .into_iter()
++      .enumerate()
++      .map(|(at, (writes, mnemonic, op))| step(at, writes, mnemonic, op))
++      .collect()
++   }
++
++   #[test]
++   fn text_counts_only_when_the_parse_gets_the_reader_it_sits_in() {
++      let stored = 0x1A0;
++      assert!(copies_reader(ISA, &poll(0x80, 0x140, COPY), FIELD, stored));
++      assert!(!copies_reader(ISA, &poll(0x88, 0x140, COPY), FIELD, stored));
++      assert!(!copies_reader(ISA, &poll(0x80, 0x120, COPY), FIELD, stored));
++      assert!(!copies_reader(ISA, &poll(0x80, 0x140, 13), FIELD, stored));
++      assert!(!copies_reader(ISA, &poll(0x80, 0x140, COPY), FIELD, 0x40));
++   }
+ }

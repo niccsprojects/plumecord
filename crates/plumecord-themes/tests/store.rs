@@ -6,9 +6,9 @@ use plumecord_themes::compile::{COMPILER, header};
 use plumecord_themes::link::{Refused, allowed, host};
 use plumecord_themes::store::{
     ACTIVE, Added, DIR, Dirs, Id, LOOK, MAX_IMAGE, MIGRATED, Migrated, OLD, OldTheme, SHARED,
-    STATE, StoreError, WALLPAPERS, add_bytes, add_file, add_link, bake, compile_active, current,
-    delete, delete_old, duplicate, export, export_file, image_path, keep_image, list, look,
-    migrate, old, save, select, set_advanced, set_look, stale, state,
+    STATE, StoreError, WALLPAPERS, add_bytes, add_file, add_link, bake, broken, compile_active,
+    current, delete, delete_old, duplicate, export, export_file, forget_image, image_path,
+    keep_image, list, look, migrate, old, save, select, set_advanced, set_look, stale, state,
 };
 use plumecord_themes::theme::{
     FORMAT, FormatError, MAX_FILE, MAX_TEXT, Theme, Wallpaper, parse, write_shared,
@@ -129,9 +129,12 @@ fn look_resets_on_a_theme_switch() {
             .contains("#e03030")
     );
     select(Some(&Id::BuiltIn("amoled")), &s.dirs, &none).unwrap();
-    assert_eq!(look(&s.dirs).colors.get("palette.accent"), Some(&RED));
+    assert_eq!(
+        look(&s.dirs).unwrap().colors.get("palette.accent"),
+        Some(&RED)
+    );
     select(Some(&Id::BuiltIn("carbon")), &s.dirs, &none).unwrap();
-    assert!(look(&s.dirs).colors.is_empty());
+    assert!(look(&s.dirs).unwrap().colors.is_empty());
     assert!(!store(&s.dirs).join(LOOK).exists());
     assert_eq!(
         current(&s.dirs).unwrap().colors.get("palette.accent"),
@@ -153,7 +156,7 @@ fn bake_saves_the_merge_and_clears_the_look() {
     let slug = bake(&s.dirs, &none).unwrap();
     assert_eq!(slug, "carbon-mine");
     assert_eq!(state(&s.dirs).theme, Some(mine(&slug)));
-    assert!(look(&s.dirs).colors.is_empty());
+    assert!(look(&s.dirs).unwrap().colors.is_empty());
     let baked = current(&s.dirs).unwrap();
     assert_eq!(baked.name, "Carbon (mine)");
     assert_eq!(baked.colors.get("palette.accent"), Some(&RED));
@@ -626,10 +629,13 @@ fn deleting_the_selected_theme_selects_nothing() {
     set_look(&accent(RED), &s.dirs, &none).unwrap();
     delete(&other.slug, &s.dirs).unwrap();
     assert_eq!(state(&s.dirs).theme, Some(mine(&added.slug)));
-    assert_eq!(look(&s.dirs).colors.get("palette.accent"), Some(&RED));
+    assert_eq!(
+        look(&s.dirs).unwrap().colors.get("palette.accent"),
+        Some(&RED)
+    );
     delete(&added.slug, &s.dirs).unwrap();
     assert_eq!(state(&s.dirs).theme, None);
-    assert!(look(&s.dirs).colors.is_empty());
+    assert!(look(&s.dirs).unwrap().colors.is_empty());
     assert_eq!(delete(&added.slug, &s.dirs), Err(StoreError::Missing));
     assert_eq!(list(&s.dirs).unwrap().len(), 3);
 }
@@ -934,4 +940,124 @@ fn link_checks_live_in_link() {
         plumecord_themes::link::allowed("https://localhost/x"),
         Err(Refused::Local)
     );
+}
+
+#[test]
+fn a_damaged_look_is_never_written_over() {
+    let s = setup();
+    select(Some(&Id::BuiltIn("amoled")), &s.dirs, &none).unwrap();
+    let sha = keep_image(PNG, &s.dirs).unwrap();
+    let damaged = format!("plumecord-theme = 1\n[wallpaper]\nimage = \"{sha}\"\nfit = \"cov");
+    fs::write(store(&s.dirs).join(LOOK), &damaged).unwrap();
+    assert!(look(&s.dirs).is_err());
+    assert!(current(&s.dirs).is_some());
+    let listed = broken(&s.dirs);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].file, LOOK);
+    set_look(&accent(RED), &s.dirs, &none).unwrap();
+    assert_eq!(look(&s.dirs).unwrap(), {
+        let mut held = accent(RED);
+        held.name = look(&s.dirs).unwrap().name;
+        held.kept = look(&s.dirs).unwrap().kept;
+        held
+    });
+    let kept = store(&s.dirs).join("look-broken.toml");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), damaged);
+    assert!(image_path(&sha, &s.dirs).is_some());
+    fs::write(store(&s.dirs).join(LOOK), "x = [").unwrap();
+    select(Some(&Id::BuiltIn("carbon")), &s.dirs, &none).unwrap();
+    assert_eq!(
+        fs::read_to_string(store(&s.dirs).join("look-broken-2.toml")).unwrap(),
+        "x = ["
+    );
+    assert_eq!(fs::read_to_string(&kept).unwrap(), damaged);
+    forget_image(&sha, &s.dirs);
+    assert!(image_path(&sha, &s.dirs).is_some());
+    assert_eq!(broken(&s.dirs), []);
+}
+
+#[test]
+fn a_look_that_cannot_be_read_blocks_the_save() {
+    let s = setup();
+    select(Some(&Id::BuiltIn("amoled")), &s.dirs, &none).unwrap();
+    let at = store(&s.dirs).join(LOOK);
+    fs::create_dir_all(&at).unwrap();
+    assert!(look(&s.dirs).is_err());
+    assert!(set_look(&accent(RED), &s.dirs, &none).is_err());
+    assert!(select(Some(&Id::BuiltIn("carbon")), &s.dirs, &none).is_err());
+    assert_eq!(state(&s.dirs).theme, Some(Id::BuiltIn("amoled")));
+    assert!(at.is_dir());
+}
+
+#[test]
+fn broken_themes_are_named_with_their_reason() {
+    let s = setup();
+    add_bytes(MINE.as_bytes(), &s.dirs).unwrap();
+    for (file, text) in [
+        ("torn.theme.toml", "plumecord-theme = 1\nname = \"To"),
+        (
+            "newer.theme.toml",
+            "plumecord-theme = 99\nname = \"Newer\"\n",
+        ),
+        ("My Theme.theme.toml", MINE),
+        ("notes.txt", "not a theme"),
+    ] {
+        fs::write(store(&s.dirs).join(file), text).unwrap();
+    }
+    let found = broken(&s.dirs);
+    let files: Vec<&str> = found.iter().map(|broken| broken.file.as_str()).collect();
+    assert_eq!(
+        files,
+        ["My Theme.theme.toml", "newer.theme.toml", "torn.theme.toml"]
+    );
+    assert!(found[0].why.contains("name"), "{found:?}");
+    assert!(found[1].why.contains("newer"), "{found:?}");
+    assert!(found[2].why.contains("damaged near line"), "{found:?}");
+    assert_eq!(list(&s.dirs).unwrap().len(), 4);
+    assert!(store(&s.dirs).join("torn.theme.toml").exists());
+}
+
+#[test]
+fn exporting_again_keeps_the_earlier_file() {
+    let s = setup();
+    add_bytes(MINE.as_bytes(), &s.dirs).unwrap();
+    let first = export_file(&mine("mine"), &s.dirs, false).unwrap();
+    assert_eq!(export_file(&mine("mine"), &s.dirs, false).unwrap(), first);
+    let before = fs::read(&first).unwrap();
+    save(&accent(RED), Some("mine"), &s.dirs).unwrap();
+    let second = export_file(&mine("mine"), &s.dirs, false).unwrap();
+    assert_eq!(second.file_name().unwrap(), "mine-2.theme.toml");
+    assert_eq!(fs::read(&first).unwrap(), before);
+    assert_ne!(fs::read(&second).unwrap(), before);
+}
+
+#[test]
+fn a_dropped_draft_picture_goes_unless_something_names_it() {
+    let s = setup();
+    let sha = keep_image(PNG, &s.dirs).unwrap();
+    let mut theme = accent(RED);
+    theme.wallpaper = Some(Wallpaper {
+        image: Some(sha.clone()),
+        ..Wallpaper::default()
+    });
+    let slug = save(&theme, None, &s.dirs).unwrap();
+    forget_image(&sha, &s.dirs);
+    assert!(image_path(&sha, &s.dirs).is_some());
+    fs::remove_file(store(&s.dirs).join(format!("{slug}.theme.toml"))).unwrap();
+    forget_image("../state", &s.dirs);
+    forget_image(&sha, &s.dirs);
+    assert_eq!(image_path(&sha, &s.dirs), None);
+}
+
+#[test]
+fn a_draft_too_large_to_save_keeps_its_picture() {
+    let s = setup();
+    let sha = keep_image(PNG, &s.dirs).unwrap();
+    let mut theme = parse(swollen().as_bytes()).unwrap();
+    theme.wallpaper = Some(Wallpaper {
+        image: Some(sha.clone()),
+        ..Wallpaper::default()
+    });
+    assert_eq!(save(&theme, None, &s.dirs), Err(StoreError::TooLarge));
+    assert!(image_path(&sha, &s.dirs).is_some());
 }

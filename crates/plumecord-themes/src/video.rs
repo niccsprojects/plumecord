@@ -9,7 +9,7 @@ use png::{BitDepth, ColorType, Compression};
 use thiserror::Error;
 
 use crate::store::{MAX_IMAGE, open_plain};
-use crate::wallpaper::{DRAW_SIDE, downscale};
+use crate::wallpaper::shrink;
 
 pub const STILL_ARG: &str = "--video-still";
 pub const EXTENSIONS: [&str; 3] = ["mp4", "m4v", "webm"];
@@ -429,19 +429,19 @@ pub fn still(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, VideoError
         .iter()
         .flat_map(|&[b, g, r, _]| [r, g, b])
         .collect();
-    let mut side = DRAW_SIDE;
+    let mut side = width.max(height);
     loop {
         let out = fit((width, height), side);
         let pixels = if out == (width, height) {
             Cow::Borrowed(rgb.as_slice())
         } else {
-            Cow::Owned(downscale(&rgb, 3, (width, height), out))
+            Cow::Owned(shrink(&rgb, 3, (width, height), out))
         };
         let png = encode(&pixels, out)?;
         if png.len() <= MAX_IMAGE {
             return Ok(png);
         }
-        side = side * 3 / 4;
+        side = side * 7 / 8;
         if side < MIN_SIDE {
             return Err(VideoError::TooLarge);
         }

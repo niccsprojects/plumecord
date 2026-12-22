@@ -35,6 +35,9 @@ const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "gif", "webp"];
 const LOCAL: &str = "local";
 
 const EXT: &str = ".theme.toml";
+const TOML: &str = ".toml";
+const BROKEN_LOOK: (&str, &str) = ("look-broken", TOML);
+const ODD_NAME: &str = "Its file name may only have small letters, numbers and single dashes";
 const OLD_EXT: &str = ".theme.css";
 const OURS: &str = "plumecord-";
 const SOURCES: &str = "theme-sources.json";
@@ -126,6 +129,12 @@ pub struct OldTheme {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broken {
+    pub file: String,
+    pub why: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Added {
     pub slug: String,
     pub name: String,
@@ -163,6 +172,8 @@ pub enum StoreError {
     Missing,
     #[error("Could not save the theme")]
     Save,
+    #[error("The file is there but can't be opened")]
+    Unreadable,
     #[error("This theme is too large to save. Remove some of its unknown entries")]
     TooLarge,
     #[error("Plumecord is still busy with another theme")]
@@ -252,20 +263,72 @@ pub fn old(dirs: &Dirs) -> Vec<OldTheme> {
         .collect()
 }
 
+pub fn look(dirs: &Dirs) -> Result<Theme, StoreError> {
+    match read_plain(&dirs.store().join(LOOK), MAX_TEXT) {
+        Ok(bytes) => Ok(parse(&bytes)?),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Theme::default()),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => Err(FormatError::TooLarge.into()),
+        Err(_) => Err(StoreError::Unreadable),
+    }
+}
+
+fn replaceable_look(dirs: &Dirs) -> Result<Option<String>, StoreError> {
+    match look(dirs) {
+        Ok(look) => Ok(image_of(&look)),
+        Err(StoreError::Unreadable) => Err(StoreError::Unreadable),
+        Err(_) => {
+            let store = dirs.store();
+            let (stem, ext) = BROKEN_LOOK;
+            let kept = free_file(&store, stem, ext)?;
+            fs::rename(store.join(LOOK), kept).map_err(|_| StoreError::Save)?;
+            Ok(None)
+        }
+    }
+}
+
+fn free_file(folder: &Path, stem: &str, ext: &str) -> Result<PathBuf, StoreError> {
+    (1..=MAX_SUFFIX)
+        .map(|n| folder.join(numbered(stem, n) + ext))
+        .find(|path| is_gone(path))
+        .ok_or(StoreError::Save)
+}
+
+fn numbered(stem: &str, n: usize) -> String {
+    if n == 1 {
+        stem.to_owned()
+    } else {
+        format!("{stem}-{n}")
+    }
+}
+
 #[must_use]
-pub fn look(dirs: &Dirs) -> Theme {
-    read_plain(&dirs.store().join(LOOK), MAX_TEXT)
-        .ok()
-        .and_then(|bytes| parse(&bytes).ok())
-        .unwrap_or_default()
+pub fn broken(dirs: &Dirs) -> Vec<Broken> {
+    let mut files = names(&dirs.store()).unwrap_or_default();
+    files.retain(|name| name.ends_with(EXT));
+    files.sort();
+    files.truncate(MAX_LISTED);
+    let themes = files.into_iter().filter_map(|file| {
+        let slug = file.strip_suffix(EXT)?;
+        let why = if mine_slug(slug) {
+            load(&Id::Mine(slug.to_owned()), dirs).err()?.to_string()
+        } else {
+            ODD_NAME.to_owned()
+        };
+        Some(Broken { file, why })
+    });
+    let look = look(dirs).err().map(|error| Broken {
+        file: LOOK.to_owned(),
+        why: error.to_string(),
+    });
+    themes.chain(look).collect()
 }
 
 pub fn set_look(look: &Theme, dirs: &Dirs, installed: Installed) -> Result<(), StoreError> {
     let mut look = look.clone();
-    intake(&mut look, dirs)?;
-    let before = image_of(&self::look(dirs));
+    let taken = intake(&mut look, dirs)?;
     let store = folder(&dirs.store())?;
-    let text = rendered(&look, dirs)?;
+    let text = rendered(&look, taken, dirs)?;
+    let before = replaceable_look(dirs)?;
     write_atomic(&store.join(LOOK), text.as_bytes()).map_err(|_| StoreError::Save)?;
     if before != image_of(&look) {
         release(before.as_deref(), dirs);
@@ -276,6 +339,9 @@ pub fn set_look(look: &Theme, dirs: &Dirs, installed: Installed) -> Result<(), S
 pub fn select(id: Option<&Id>, dirs: &Dirs, installed: Installed) -> Result<(), StoreError> {
     if let Some(id) = id {
         load(id, dirs)?;
+    }
+    if matches!(look(dirs), Err(StoreError::Unreadable)) {
+        return Err(StoreError::Unreadable);
     }
     let mut raw = raw_state(dirs)?;
     let before = raw.get("theme").and_then(Value::as_str).map(str::to_owned);
@@ -295,7 +361,7 @@ pub fn select(id: Option<&Id>, dirs: &Dirs, installed: Installed) -> Result<(), 
 #[must_use]
 pub fn current(dirs: &Dirs) -> Option<Theme> {
     let theme = load(&state(dirs).theme?, dirs).ok()?;
-    Some(merge(&theme, &look(dirs)))
+    Some(merge(&theme, &look(dirs).unwrap_or_default()))
 }
 
 pub fn compile_active(dirs: &Dirs, installed: Installed) -> Result<(), StoreError> {
@@ -328,8 +394,8 @@ pub fn save(theme: &Theme, slug: Option<&str>, dirs: &Dirs) -> Result<String, St
         }
     }
     let mut theme = theme.clone();
-    intake(&mut theme, dirs)?;
-    let text = rendered(&theme, dirs)?;
+    let taken = intake(&mut theme, dirs)?;
+    let text = rendered(&theme, taken, dirs)?;
     let store = folder(&dirs.store())?;
     let (slug, before) = match slug {
         Some(slug) => {
@@ -352,7 +418,7 @@ pub fn save(theme: &Theme, slug: Option<&str>, dirs: &Dirs) -> Result<String, St
 pub fn bake(dirs: &Dirs, installed: Installed) -> Result<String, StoreError> {
     let id = state(dirs).theme.ok_or(StoreError::Missing)?;
     let theme = load(&id, dirs)?;
-    let mut baked = merge(&theme, &look(dirs));
+    let mut baked = merge(&theme, &look(dirs)?);
     baked.name = format!("{}{MINE}", capped(&theme.name, MAX_NAME - MINE.len()));
     let slug = save(&baked, None, dirs)?;
     select(Some(&Id::Mine(slug.clone())), dirs, installed)?;
@@ -484,15 +550,24 @@ pub fn export_file(id: &Id, dirs: &Dirs, with_wallpaper: bool) -> Result<PathBuf
         Id::Mine(slug) => slug.as_str(),
     };
     let shared = folder(&dirs.store()).and_then(|store| folder(&store.join(SHARED)))?;
-    let path = shared.join(format!("{slug}{EXT}"));
+    let same = (1..=MAX_SUFFIX)
+        .map(|n| shared.join(numbered(slug, n) + EXT))
+        .take_while(|path| !is_gone(path))
+        .find(|path| read_plain(path, MAX_FILE).is_ok_and(|held| held == text.as_bytes()));
+    if let Some(path) = same {
+        return Ok(path);
+    }
+    let path = free_file(&shared, slug, EXT)?;
     write_atomic(&path, text.as_bytes()).map_err(|_| StoreError::Save)?;
     Ok(path)
 }
 
-fn rendered(theme: &Theme, dirs: &Dirs) -> Result<String, StoreError> {
+fn rendered(theme: &Theme, taken: bool, dirs: &Dirs) -> Result<String, StoreError> {
     let text = write(theme);
     if text.len() > MAX_TEXT {
-        release(image_of(theme).as_deref(), dirs);
+        if taken {
+            release(image_of(theme).as_deref(), dirs);
+        }
         return Err(StoreError::TooLarge);
     }
     Ok(text)
@@ -722,7 +797,7 @@ fn save_state(raw: &Map<String, Value>, dirs: &Dirs) -> Result<(), StoreError> {
 }
 
 fn drop_look(dirs: &Dirs) -> Result<(), StoreError> {
-    let before = image_of(&look(dirs));
+    let before = replaceable_look(dirs)?;
     match fs::remove_file(dirs.store().join(LOOK)) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -760,17 +835,22 @@ fn mine_slugs(dirs: &Dirs) -> Result<Vec<String>, StoreError> {
     Ok(slugs)
 }
 
-fn intake(theme: &mut Theme, dirs: &Dirs) -> Result<(), StoreError> {
+fn intake(theme: &mut Theme, dirs: &Dirs) -> Result<bool, StoreError> {
     if let Some(wallpaper) = theme.wallpaper.as_mut()
         && let Some(data) = wallpaper.data.take()
     {
         wallpaper.image = Some(keep_image(&data, dirs)?);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn image_of(theme: &Theme) -> Option<String> {
     theme.wallpaper.as_ref()?.image.clone()
+}
+
+pub fn forget_image(sha: &str, dirs: &Dirs) {
+    release(Some(sha), dirs);
 }
 
 fn release(sha: Option<&str>, dirs: &Dirs) {
@@ -792,13 +872,10 @@ fn named(sha: &str, dirs: &Dirs) -> bool {
             .any(|window| window == sha.as_bytes()),
         Err(error) => error.kind() != ErrorKind::NotFound,
     };
-    if holds(&dirs.store().join(LOOK)) {
-        return true;
-    }
     names(&dirs.store()).map_or(true, |names| {
         names
             .iter()
-            .filter(|name| name.ends_with(EXT))
+            .filter(|name| name.ends_with(TOML))
             .any(|name| holds(&dirs.store().join(name)))
     })
 }
@@ -860,13 +937,7 @@ fn slug(name: &str) -> String {
 fn free_slug(name: &str, dirs: &Dirs) -> Result<String, StoreError> {
     let base = slug(name);
     (1..=MAX_SUFFIX)
-        .map(|n| {
-            if n == 1 {
-                base.clone()
-            } else {
-                format!("{base}-{n}")
-            }
-        })
+        .map(|n| numbered(&base, n))
         .find(|candidate| !is_built_in(candidate) && is_gone(&dirs.mine(candidate)))
         .ok_or(StoreError::Save)
 }

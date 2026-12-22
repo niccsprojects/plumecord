@@ -93,12 +93,19 @@ fn merge(frames: &[(usize, u32)], step: u32) -> Plan {
         keep: Vec::new(),
         delays: Vec::new(),
     };
+    let mut longest = 0;
     for &(index, ms) in frames {
-        match plan.delays.last_mut() {
-            Some(last) if *last < step => *last = last.saturating_add(ms),
+        match plan.keep.last_mut().zip(plan.delays.last_mut()) {
+            Some((kept, total)) if *total < step && ms < step => {
+                *total = total.saturating_add(ms);
+                if ms > longest {
+                    (*kept, longest) = (index, ms);
+                }
+            }
             _ => {
                 plan.keep.push(index);
                 plan.delays.push(ms);
+                longest = ms;
             }
         }
     }
@@ -576,6 +583,26 @@ mod tests {
         assert!(affordable(fits, canvas));
         assert!(!affordable(fits + 1, canvas));
         assert!(affordable(2000, (64, 48)));
+    }
+
+    #[test]
+    fn the_longest_frame_stands_for_the_ones_folded_into_it() {
+        let shown = |delays: &[u32]| {
+            let plan = plan(&holds(delays, &[])).unwrap();
+            plan.keep.into_iter().zip(plan.delays).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(&[40, 20, 3000, 40]),
+            [(0, 40), (1, 20), (2, 3000), (3, 40)]
+        );
+        assert_eq!(shown(&[10, 20, 20, 40]), [(1, 50), (3, 40)]);
+        let many = [20, 20, 20, 900].repeat(100);
+        let plan = plan(&holds(&many, &[])).unwrap();
+        assert!(plan.keep.len() <= MAX_FRAMES, "{}", plan.keep.len());
+        assert_eq!(plan.delays.iter().sum::<u32>(), many.iter().sum::<u32>());
+        for (index, ms) in plan.keep.iter().zip(&plan.delays) {
+            assert!(*ms < 900 || index % 4 == 3, "{index} {ms}");
+        }
     }
 
     #[test]

@@ -198,12 +198,12 @@ fn gif_becomes_one_sealed_sheet() {
         entry
             .path
             .to_string_lossy()
-            .ends_with(&format!("{sha}-b00-a2.png"))
+            .ends_with(&format!("{sha}-b00-a3.png"))
     );
     let strip = entry.strip.clone().unwrap();
     assert_eq!(strip.delays, vec![50; 6]);
     assert_eq!(strip.plays, 0);
-    assert_eq!(strip.cell, (256, 192));
+    assert_eq!(strip.cell, (128, 96));
     assert_caps(&entry);
     for (frame, color) in COLORS.iter().enumerate() {
         assert!(near(frame_color(&entry, &strip, frame), *color), "{frame}");

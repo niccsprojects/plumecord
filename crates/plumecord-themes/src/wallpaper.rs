@@ -5,6 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use phoenix_themes::Color;
 use png::{BitDepth, ColorType, Compression, Limits, Transformations};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -14,6 +15,7 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 use crate::anim::{self, ANIM_PIXELS, ANIM_SIDE, MAX_FRAMES, MAX_SHEET, SHEET_SIDE};
+use crate::derive::Tones;
 use crate::store::{
     Dirs, MAX_IMAGE, folder, image_path, is_sha, plain_file, read_plain, write_atomic,
 };
@@ -26,8 +28,13 @@ pub const BUCKET: u32 = 256;
 pub const MAX_CACHE: u64 = 256 << 20;
 pub const BLURS: [u8; 6] = [0, 5, 10, 20, 30, 40];
 pub const SOFT: &str = "Small picture, it looks soft at this size";
-const SOFT_RATIO: u64 = 2;
-const SHEET_GROWTH: u32 = 4;
+const SOFT_RATIO: u32 = 2;
+const SHEET_GROWTH: u32 = 2;
+const GLANCE: (u32, u32) = (320, 180);
+const TONE_CELL: u32 = 16;
+const TONE_SPARE: usize = 20;
+const STILLS: &str = "s2";
+const SHEETS: &str = "a3";
 const MAX_DIM: u8 = 90;
 const MAX_ENTRY: usize = 52 << 20;
 const MAX_SCANS: usize = 32;
@@ -198,16 +205,22 @@ pub fn bucket(area: (u32, u32)) -> (u32, u32) {
 }
 
 #[must_use]
+pub fn aim(area: (u32, u32), blur: u8, reach: Reach) -> (u32, u32) {
+    if step_blur(blur) > 0 || reach == Reach::Natural {
+        return bucket(area);
+    }
+    (area.0.clamp(1, SHEET_SIDE), area.1.clamp(1, SHEET_SIDE))
+}
+
+#[must_use]
 pub fn soft(image: (u32, u32), area: (u32, u32)) -> bool {
-    let (w, h) = (u64::from(image.0.max(1)), u64::from(image.1.max(1)));
-    let (aw, ah) = (u64::from(area.0), u64::from(area.1));
-    let shrink = aw.max(ah).max(u64::from(DRAW_SIDE));
-    let draw = u64::from(DRAW_SIDE);
-    aw * draw > w * SOFT_RATIO * shrink || ah * draw > h * SOFT_RATIO * shrink
+    let past =
+        |image: u32, area: u32| u64::from(area) > u64::from(image.max(1)) * u64::from(SOFT_RATIO);
+    past(image.0, area.0) || past(image.1, area.1)
 }
 
 pub fn prepare(bytes: &[u8], size: (u32, u32), dim: f32, blur: u8) -> Result<Prepared, ImageError> {
-    let rgb = prepare_rgb(bytes, size, blur, Reach::Natural)?;
+    let rgb = prepare_rgb(bytes, bucket(size), blur, Reach::Natural)?;
     let keep = u32::from(100 - percent(dim));
     let shade = |value: u8| u8::try_from((u32::from(value) * keep + 50) / 100).unwrap_or(u8::MAX);
     let pixels = rgb
@@ -234,14 +247,14 @@ pub fn cached(
     live: &[PathBuf],
 ) -> Result<Entry, ImageError> {
     let original = image_path(sha, dirs).ok_or(ImageError::Missing)?;
-    let size = bucket(size);
+    let size = aim(size, blur, reach);
     let blur = step_blur(blur);
     let dir = folder(&dirs.store())
         .and_then(|_| folder(&dirs.cache()))
         .map_err(|_| ImageError::Missing)?;
     let still = |suffix: &str| {
         dir.join(format!(
-            "{sha}-{}x{}-b{blur:02}{suffix}{}.png",
+            "{sha}-{}x{}-b{blur:02}{suffix}{}-{STILLS}.png",
             size.0,
             size.1,
             reach.suffix()
@@ -249,7 +262,7 @@ pub fn cached(
     };
     let (moving, path) = if animate {
         (
-            Some(dir.join(format!("{sha}-b{blur:02}-a2.png"))),
+            Some(dir.join(format!("{sha}-b{blur:02}-{SHEETS}.png"))),
             still("-f"),
         )
     } else {
@@ -319,6 +332,33 @@ pub fn size(sha: &str, dirs: &Dirs) -> Option<(u32, u32)> {
 }
 
 #[must_use]
+pub fn tones(sha: &str, dirs: &Dirs, live: &[PathBuf]) -> Option<Tones> {
+    let entry = cached(sha, GLANCE, 0, false, Reach::Natural, dirs, live).ok()?;
+    let bytes = load(&entry.path).ok()?;
+    let (pixels, channels) = decode_png(&bytes, entry.width, entry.height).ok()?;
+    let cells = (
+        entry.width.div_ceil(TONE_CELL),
+        entry.height.div_ceil(TONE_CELL),
+    );
+    let small = shrink(&pixels, channels, (entry.width, entry.height), cells);
+    let mut tones: Vec<Color> = small
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[r, g, b]| Color::rgb(r, g, b))
+        .collect();
+    tones.sort_by(|a, b| {
+        let light = |color: &Color| color.contrast_ratio(Color::rgb(0, 0, 0));
+        light(a).total_cmp(&light(b))
+    });
+    let spare = tones.len() / TONE_SPARE;
+    Some(Tones {
+        dark: *tones.get(spare)?,
+        bright: *tones.get(tones.len().checked_sub(spare + 1)?)?,
+    })
+}
+
+#[must_use]
 pub fn moves(bytes: &[u8]) -> bool {
     sniff(bytes).is_some_and(|kind| timeline(bytes, kind).is_some())
 }
@@ -349,7 +389,7 @@ fn sheet(bytes: &[u8], blur: u8, grow: bool) -> Option<(Rgb, Strip)> {
     let plan = anim::plan(&anim::holds(&timeline.delays, &held))?;
     let reach = if grow { Reach::Inside } else { Reach::Natural };
     let side = DRAW_SIDE.min(width.max(height).saturating_mul(SHEET_GROWTH));
-    let ideal = fitted((width, height), (side, side), reach);
+    let ideal = fitted((width, height), (side, side), reach, false);
     let grid = anim::grid(ideal, width.max(height), plan.keep.len())?;
     let radius = blur_radius(blur, ideal, grid.cell);
     let pixels = catch_unwind(AssertUnwindSafe(|| {
@@ -405,14 +445,19 @@ fn percent(dim: f32) -> u8 {
         .unwrap_or(0)
 }
 
-fn prepare_rgb(bytes: &[u8], size: (u32, u32), blur: u8, reach: Reach) -> Result<Rgb, ImageError> {
+fn prepare_rgb(
+    bytes: &[u8],
+    target: (u32, u32),
+    blur: u8,
+    reach: Reach,
+) -> Result<Rgb, ImageError> {
     if bytes.len() > MAX_IMAGE {
         return Err(ImageError::TooLarge);
     }
     let kind = sniff(bytes).ok_or(ImageError::Type)?;
     let (width, height) = dimensions(bytes)?;
-    let target = bucket(size);
-    let (out_w, out_h) = fitted((width, height), target, reach);
+    let sharp = blur == 0 && reach != Reach::Natural;
+    let (out_w, out_h) = fitted((width, height), target, reach, sharp);
     DECODES.with(|count| count.set(count.get() + 1));
     let (pixels, channels) = catch_unwind(AssertUnwindSafe(|| match kind {
         Kind::Png => decode_png(bytes, width, height),
@@ -579,7 +624,7 @@ fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, usize)
     Ok((pixels, 3))
 }
 
-fn fitted(image: (u32, u32), target: (u32, u32), reach: Reach) -> (u32, u32) {
+fn fitted(image: (u32, u32), target: (u32, u32), reach: Reach, sharp: bool) -> (u32, u32) {
     let (w, h) = (u64::from(image.0), u64::from(image.1));
     let (bw, bh) = (u64::from(target.0), u64::from(target.1));
     let across = (bw, (h * bw).div_ceil(w));
@@ -588,18 +633,30 @@ fn fitted(image: (u32, u32), target: (u32, u32), reach: Reach) -> (u32, u32) {
     let (cover, inside) = if wide { (across, down) } else { (down, across) };
     let grows = |size: (u64, u64)| size.0 > w || size.1 > h;
     let (mut out_w, mut out_h) = match reach {
+        Reach::Inside if sharp => inside,
         _ if !grows(cover) => cover,
         Reach::Cover => cover,
         Reach::Inside if grows(inside) => inside,
         Reach::Inside | Reach::Natural => (w, h),
     };
     let draw = u64::from(DRAW_SIDE);
-    if out_w.max(out_h) > draw {
+    let growth = u64::from(SOFT_RATIO);
+    let longest = match sharp {
+        true if out_w <= w * growth && out_h <= h * growth => u64::from(SHEET_SIDE),
+        true => draw.max(w.max(h)).min(u64::from(SHEET_SIDE)),
+        false => draw,
+    };
+    if out_w.max(out_h) > longest {
         if out_w >= out_h {
-            (out_w, out_h) = (draw, (out_h * draw / out_w).max(1));
+            (out_w, out_h) = (longest, (out_h * longest / out_w).max(1));
         } else {
-            (out_w, out_h) = ((out_w * draw / out_h).max(1), draw);
+            (out_w, out_h) = ((out_w * longest / out_h).max(1), longest);
         }
+    }
+    let most = MAX_SHEET / 4;
+    if out_w * out_h > most {
+        let across = (most * out_w / out_h).isqrt().max(1);
+        (out_w, out_h) = (across, (across * out_h / out_w).max(1));
     }
     let side = |value: u64| u32::try_from(value).unwrap_or(DRAW_SIDE);
     (side(out_w), side(out_h))
@@ -616,7 +673,7 @@ fn blur_radius(blur: u8, target: (u32, u32), out: (u32, u32)) -> usize {
 
 pub(crate) fn resized(src: &[u8], channels: usize, image: (u32, u32), out: (u32, u32)) -> Vec<u8> {
     let small = (out.0.min(image.0), out.1.min(image.1));
-    let rgb = downscale(src, channels, image, small);
+    let rgb = shrink(src, channels, image, small);
     if small == out {
         rgb
     } else {
@@ -691,33 +748,33 @@ pub fn enlarge(src: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
     pixels
 }
 
-pub(crate) fn downscale(
-    src: &[u8],
-    channels: usize,
-    image: (u32, u32),
-    out: (u32, u32),
-) -> Vec<u8> {
+fn shares(from: usize, to: usize) -> Vec<(usize, u64, u64)> {
+    (0..from)
+        .map(|at| {
+            let (start, end) = (at * to, (at + 1) * to);
+            let first = start / from;
+            let edge = ((first + 1) * from).min(end);
+            (first, (edge - start) as u64, (end - edge) as u64)
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn shrink(src: &[u8], channels: usize, image: (u32, u32), out: (u32, u32)) -> Vec<u8> {
     let (width, height) = (image.0 as usize, image.1 as usize);
     let (out_w, out_h) = (out.0 as usize, out.1 as usize);
-    let column: Vec<usize> = (0..width).map(|x| x * out_w / width).collect();
-    let mut per_column = vec![0_u64; out_w];
-    for &target in &column {
-        per_column[target] += 1;
-    }
+    let across = shares(width, out_w);
+    let whole = (width as u64) * (height as u64) * 255;
+    let mut row = vec![0_u64; out_w * 3];
     let mut sums = vec![0_u64; out_w * 3];
     let mut pixels = Vec::with_capacity(out_w * out_h * 3);
-    let mut rows = 0_u64;
-    let mut current = 0;
-    let stride = width * channels;
-    for (y, line) in src.chunks_exact(stride).take(height).enumerate() {
-        let target = y * out_h / height;
-        if target != current {
-            flush(&mut sums, &per_column, rows, &mut pixels);
-            rows = 0;
-            current = target;
-        }
-        rows += 1;
-        for (px, &target) in line.chunks_exact(channels).zip(&column) {
+    let mut filled = 0;
+    let lines = src
+        .chunks_exact(width * channels)
+        .zip(shares(height, out_h));
+    for (line, (_, here, next)) in lines {
+        row.fill(0);
+        for (px, &(target, own, over)) in line.chunks_exact(channels).zip(&across) {
             let (rgb, alpha) = match *px {
                 [g] => ([g, g, g], 255),
                 [g, a] => ([g, g, g], a),
@@ -725,24 +782,27 @@ pub(crate) fn downscale(
                 [r, g, b, a] => ([r, g, b], a),
                 _ => ([0; 3], 0),
             };
-            let sum = &mut sums[target * 3..target * 3 + 3];
-            for (slot, value) in sum.iter_mut().zip(rgb) {
-                *slot += u64::from(value) * u64::from(alpha);
+            for (c, value) in rgb.into_iter().enumerate() {
+                let value = u64::from(value) * u64::from(alpha);
+                row[target * 3 + c] += value * own;
+                if over > 0 {
+                    row[target * 3 + 3 + c] += value * over;
+                }
             }
         }
-    }
-    flush(&mut sums, &per_column, rows, &mut pixels);
-    pixels
-}
-
-fn flush(sums: &mut [u64], per_column: &[u64], rows: u64, pixels: &mut Vec<u8>) {
-    for (sum, count) in sums.as_chunks_mut::<3>().0.iter_mut().zip(per_column) {
-        let divisor = (count * rows * 255).max(1);
-        for slot in sum.iter_mut() {
-            pixels.push(u8::try_from((*slot + divisor / 2) / divisor).unwrap_or(u8::MAX));
-            *slot = 0;
+        for (sum, value) in sums.iter_mut().zip(&row) {
+            *sum += value * here;
+        }
+        filled += here;
+        if filled == height as u64 {
+            for (sum, value) in sums.iter_mut().zip(&row) {
+                pixels.push(u8::try_from((*sum + whole / 2) / whole).unwrap_or(u8::MAX));
+                *sum = value * next;
+            }
+            filled = next;
         }
     }
+    pixels
 }
 
 pub(crate) fn box_blur(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
@@ -997,6 +1057,61 @@ fn trim_dir(dir: &Path, cap: u64, keep: &[PathBuf]) {
         }
         if fs::remove_file(&path).is_ok() {
             total -= len;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SHEET, Reach, SHEET_SIDE, aim, fitted};
+
+    fn drawn(image: (u32, u32), window: (u32, u32), reach: Reach) -> (u32, u32) {
+        fitted(image, aim(window, 0, reach), reach, true)
+    }
+
+    #[test]
+    fn a_still_matches_the_windows_real_pixels() {
+        for (image, window, size) in [
+            ((1920, 1080), (1920, 1080), (1920, 1080)),
+            ((2560, 1440), (2560, 1440), (2560, 1440)),
+            ((3840, 2160), (2560, 1440), (2560, 1440)),
+            ((3840, 2160), (5120, 1440), (5120, 2880)),
+            ((5120, 1440), (5120, 1440), (5120, 1440)),
+            ((3840, 2160), (1707, 1001), (1780, 1001)),
+            ((400, 300), (1920, 1080), (1920, 1440)),
+            ((400, 300), (1200, 700), (1200, 900)),
+            ((400, 300), (5120, 1440), (2560, 1920)),
+        ] {
+            assert_eq!(
+                drawn(image, window, Reach::Cover),
+                size,
+                "{image:?} in {window:?}"
+            );
+        }
+        for (image, size) in [
+            ((3840, 2160), (2560, 1440)),
+            ((7680, 1000), (5120, 667)),
+            ((1000, 1000), (1440, 1440)),
+        ] {
+            assert_eq!(drawn(image, (5120, 1440), Reach::Inside), size, "{image:?}");
+        }
+    }
+
+    #[test]
+    fn no_still_outgrows_a_texture() {
+        for image in [
+            (3000, 6000),
+            (8192, 2900),
+            (2900, 8192),
+            (4896, 4896),
+            (90, 8192),
+        ] {
+            for window in [(5120, 1440), (7680, 4320), (1440, 5120), (1, 1)] {
+                let (width, height) = drawn(image, window, Reach::Cover);
+                assert!(width >= 1 && height >= 1);
+                assert!(width.max(height) <= SHEET_SIDE, "{image:?} {window:?}");
+                assert!(u64::from(width) * u64::from(height) * 4 <= MAX_SHEET);
+            }
         }
     }
 }

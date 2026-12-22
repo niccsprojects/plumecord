@@ -8,7 +8,7 @@ use plumecord_themes::store::{Dirs, keep_image};
 use plumecord_themes::theme::Fit;
 use plumecord_themes::wallpaper::{
     BUCKET, DRAW_SIDE, Entry, ImageError, Kind, MAX_CACHE, Reach, bucket, cached, decodes,
-    dimensions, enlarge, load, prepare, sniff, soft, step_blur, trim,
+    dimensions, enlarge, load, prepare, sniff, soft, step_blur, tones, trim,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -334,6 +334,67 @@ fn buckets_round_up_and_cap() {
     assert_eq!((prepared.width, prepared.height), (32, 2560));
 }
 
+fn sized(sha: &str, window: (u32, u32), fit: Fit, dirs: &Dirs) -> (u32, u32) {
+    let entry = cached(sha, window, 0, false, fit.into(), dirs, &[]).unwrap();
+    (entry.width, entry.height)
+}
+
+#[test]
+fn a_still_matches_the_windows_real_pixels() {
+    let (_temp, dirs) = setup();
+    let of =
+        |width: u32, height: u32| store(&rgb_png(width, height, &gradient(width, height)), &dirs);
+    for (image, window, drawn) in [
+        ((1920, 1080), (1920, 1080), (1920, 1080)),
+        ((800, 600), (1200, 700), (1200, 900)),
+    ] {
+        let sha = of(image.0, image.1);
+        assert_eq!(sized(&sha, window, Fit::Cover, &dirs), drawn, "{image:?}");
+    }
+    let small = of(400, 300);
+    assert_eq!(
+        sized(&small, (1920, 1080), Fit::Contain, &dirs),
+        (1440, 1080)
+    );
+    assert_eq!(sized(&small, (1920, 1080), Fit::Center, &dirs), (400, 300));
+    assert_eq!(sized(&small, (320, 180), Fit::Center, &dirs), (400, 300));
+    let blurred = cached(&small, (1920, 1080), 10, false, Reach::Cover, &dirs, &[]).unwrap();
+    assert_eq!((blurred.width, blurred.height), (2048, 1536));
+}
+
+#[test]
+fn a_picture_that_grows_past_twice_its_size_is_soft() {
+    assert!(soft((400, 300), (1920, 1080)));
+    assert!(soft((1000, 1000), (1920, 2400)));
+    assert!(soft((1280, 720), (7680, 4320)));
+    assert!(soft((2559, 1440), (5120, 1440)));
+    assert!(!soft((2560, 1440), (5120, 1440)));
+    assert!(!soft((1280, 720), (2560, 1440)));
+    assert!(!soft((960, 540), (1920, 1080)));
+}
+
+#[test]
+fn shrinking_weighs_every_source_pixel_by_its_share() {
+    let ramp = [0, 51, 102, 153, 204, 255];
+    let across: Vec<u8> = ramp.iter().flat_map(|value| [*value; 3]).collect();
+    let small = |width: u32, height: u32, to: (u32, u32)| {
+        let bytes = rgb_png(width, height, &across);
+        let prepared = plumecord_themes::wallpaper::shrink(&across, 3, (width, height), to);
+        assert_eq!(
+            prepared.len(),
+            (to.0 * to.1 * 3) as usize,
+            "{}",
+            bytes.len()
+        );
+        prepared.chunks(3).map(|px| px[0]).collect::<Vec<_>>()
+    };
+    assert_eq!(small(6, 1, (4, 1)), [17, 85, 170, 238]);
+    assert_eq!(small(1, 6, (1, 4)), [17, 85, 170, 238]);
+    assert_eq!(small(6, 1, (3, 1)), [26, 128, 230]);
+    assert_eq!(small(6, 1, (6, 1)), ramp);
+    assert_eq!(small(6, 1, (1, 1)), [128]);
+}
+
 #[test]
 fn small_pictures_grow_through_catmull_rom() {
     let flat = enlarge(&[90; 4 * 3 * 3], (4, 3), (40, 31));
@@ -387,7 +448,7 @@ fn same_bucket_is_decoded_once() {
     );
     assert_eq!(
         first.path.file_name().unwrap().to_str().unwrap(),
-        format!("{sha}-1024x768-b05.png")
+        format!("{sha}-1024x768-b05-s2.png")
     );
     let other = cached(&sha, (2000, 1200), 5, false, Reach::Natural, &dirs, &[]).unwrap();
     assert_ne!(other.path, first.path);
@@ -605,4 +666,29 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn tones_are_the_dark_and_bright_parts_of_the_picture() {
+    let (_temp, dirs) = setup();
+    let (width, height) = (640_u32, 360_u32);
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let value = match (x, y) {
+                (0..=3, 0..=3) => 255,
+                (0..200, _) => 10,
+                (200..440, _) => 90,
+                _ => 200,
+            };
+            pixels.extend([value; 3]);
+        }
+    }
+    let sha = store(&rgb_png(width, height, &pixels), &dirs);
+    let tones = tones(&sha, &dirs, &[]).unwrap();
+    assert_eq!((tones.dark.r, tones.bright.r), (10, 200));
+    assert_eq!(
+        plumecord_themes::wallpaper::tones(&"0".repeat(64), &dirs, &[]),
+        None
+    );
 }

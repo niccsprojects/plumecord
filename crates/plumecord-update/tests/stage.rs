@@ -386,27 +386,80 @@ fn a_repair_replaces_files_at_the_same_serial_and_never_goes_back() {
 
 #[cfg(windows)]
 #[test]
+fn a_file_held_for_a_moment_does_not_undo_the_update() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("held");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(fixture.install.join("bin/plumecord.dll"))
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    stage(
+        &entries(&UPDATE),
+        &mut |entry| content_of(entry.path.as_str()),
+        &fixture.staging,
+    )
+    .unwrap()
+    .commit(
+        &fixture.install,
+        &fixture.state_path,
+        &new_state(&fixture.old),
+    )
+    .unwrap();
+    release.join().unwrap();
+    assert_eq!(
+        read(&fixture.install, "bin/plumecord.dll").as_deref(),
+        Some("dll2")
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn files_still_in_use_never_block_the_next_update() {
+    use std::os::windows::process::CommandExt as _;
     use std::process::{Child, Command, Stdio};
 
-    fn run(exe: &Path) -> Child {
-        Command::new(exe)
-            .args(["-n", "60", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap()
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    struct Running(Child);
+
+    impl Running {
+        fn new(exe: &Path) -> Self {
+            Self(
+                Command::new(exe)
+                    .args(["-n", "30", "127.0.0.1"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     let fixture = Fixture::new("in-use");
-    let exe = fixture.install.join("plumecord.exe");
+    let exe = fixture.install.join("stand-in.exe");
     let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     let program = fs::read(system.join("System32").join("PING.EXE")).unwrap();
     let mut running = Vec::new();
     fs::write(&exe, &program).unwrap();
     for serial in 8..12 {
-        running.push(run(&exe));
+        running.push(Running::new(&exe));
         let entry = FileEntry {
-            path: "plumecord.exe".parse().unwrap(),
+            path: "stand-in.exe".parse().unwrap(),
             sha256: Sha256Hex::of(&program),
             size: program.len() as u64,
         };
@@ -418,10 +471,7 @@ fn files_still_in_use_never_block_the_next_update() {
             .unwrap_or_else(|err| panic!("serial {serial}: {err}"));
         assert!(!fixture.install.join(".plumecord-old").exists());
     }
-    for mut child in running {
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
+    drop(running);
     assert_eq!(
         recover(&fixture.install, &fixture.state_path).unwrap(),
         Recovery::Clean

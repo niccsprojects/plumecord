@@ -131,7 +131,7 @@ pub fn theme_compile(file: &Path, look: Option<&Path>) -> Result<(), XtaskError>
     for line in shown(&theme, &Caps::ALL, &installed).lines() {
         eprintln!("{line}");
     }
-    for (front, back, ratio) in low_contrast(&theme) {
+    for (front, back, ratio) in low_contrast(&theme, None) {
         eprintln!("Low contrast: {front} on {back} is {ratio:.2}");
     }
     Ok(())

@@ -346,10 +346,7 @@ fn veil(color: Color, wallpaper: &Wallpaper) -> Color {
 
 fn distinct(colors: impl Iterator<Item = Color>) -> String {
     let mut words: Vec<String> = Vec::new();
-    for word in colors
-        .filter(|color| color.a == u8::MAX)
-        .map(|color| color.to_hex())
-    {
+    for word in colors.filter(|color| color.a == u8::MAX).map(Color::to_hex) {
         if !words.contains(&word) {
             words.push(word);
         }

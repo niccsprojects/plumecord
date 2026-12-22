@@ -234,10 +234,10 @@ fn a_4k_frame_becomes_a_sharp_still_inside_the_intake_caps() {
     let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
     let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
     let info = reader.next_frame(&mut pixels).unwrap();
-    assert_eq!((info.width, info.height), (2560, 1440));
-    let at = |x: usize, y: usize| &pixels[(y * 2560 + x) * 3..(y * 2560 + x) * 3 + 3];
-    assert!(at(2559, 0)[0] > 240 && at(2559, 0)[2] < 10);
-    assert!(at(0, 1439)[2] > 240 && at(0, 1439)[0] < 10);
+    assert_eq!((info.width, info.height), (width, height));
+    let at = |x: usize, y: usize| &pixels[(y * 3840 + x) * 3..(y * 3840 + x) * 3 + 3];
+    assert!(at(3839, 0)[0] > 240 && at(3839, 0)[2] < 10);
+    assert!(at(0, 2159)[2] > 240 && at(0, 2159)[0] < 10);
     assert_eq!(at(0, 0)[1], 40);
     assert_eq!(still(&bgra[4..], width, height), Err(VideoError::Failed));
     assert_eq!(still(&[], 5000, 100), Err(VideoError::TooWide));
