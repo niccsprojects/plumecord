@@ -53,7 +53,7 @@ fn paid_index(paid: bool) -> Index {
     let toml = format!(
         "id = \"streaming\"\nname = \"Streaming\"\nsummary = \"Streaming\"\ntier = \"P2\"\n\
          version = \"0.1.0\"\nauthors = []\n\n[[toggle]]\nid = \"StreamPlus\"\n\
-         title = \"Stream plus\"\ndescription = \"Makes streams look better.\"\n\
+         title = \"Stream plus\"\ndescription = \"Makes streams look better\"\n\
          shows = \"In every stream you watch.\"\n{flags}\n\
          status = \"shipped\"\nbackend = {{ sunbird-plugin = {{ name = \"stream-plus\" }} }}\n"
     );
@@ -89,7 +89,7 @@ fn module_toml(id: &str, plugin: Option<&str>) -> String {
     let toggle = plugin.map_or_else(String::new, |plugin| {
         format!(
             "\n[[toggle]]\nid = \"Counts\"\ntitle = \"Counts\"\n\
-             description = \"Shows how many members a server has.\"\n\
+             description = \"Shows how many members a server has\"\n\
              shows = \"In the server's tooltip in the server list.\"\n\
              risk = [\"cosmetic\"]\ndefault = false\nstatus = \"shipped\"\n\
              backend = {{ sunbird-plugin = {{ name = \"{plugin}\" }} }}\n"

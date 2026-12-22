@@ -3,9 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use plumecord_manifest::{Backend, Index, Risk, Source, Status, build_index, parse};
-use plumecord_settings_ui::model::{
-    PluginView, Snapshot, ToggleState, calls, cards, page, plugin_about,
-};
+use plumecord_settings_ui::model::{PluginView, Snapshot, ToggleState, calls, cards, page};
 
 fn repo_index() -> Index {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
@@ -40,7 +38,7 @@ fn emoji_set_names_its_image_host() {
             .shows
             .contains("mwittrien.github.io, a third-party site")
     );
-    assert!(toggle.shows.contains("the first time each emoji shows"));
+    assert!(toggle.shows.contains("load once each"));
     assert_eq!(
         toggle.upstream.as_ref().map(|upstream| upstream.source),
         Some(Source::BetterDiscord)
@@ -77,7 +75,7 @@ fn native_rows_follow_switch_rows() {
             assert_eq!(row.description, toggle.shows);
             assert_eq!(row.state, ToggleState::Off);
             assert!(row.risks.is_empty() && row.info().is_empty(), "{}", row.id);
-            assert!(!row.enabled && !row.has_settings && !row.confirm_on);
+            assert!(!row.enabled && row.settings.is_empty() && !row.confirm_on);
             assert!(calls(&snapshot, &row.target, true).is_empty(), "{}", row.id);
             assert!(
                 calls(&snapshot, &row.target, false).is_empty(),
@@ -107,5 +105,37 @@ fn native_rows_follow_switch_rows() {
     let found = cards(&snapshot, "ImageZoom");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "media-viewer");
-    assert_eq!(found[0].total, 2);
+    assert_eq!(found[0].total, 7);
+}
+
+#[test]
+fn only_toggles_with_an_outside_service_are_tagged() {
+    let index = repo_index();
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &[],
+    };
+    let tagged: Vec<String> = index
+        .modules
+        .iter()
+        .flat_map(|module| page(&snapshot, module.id.as_str(), "").unwrap())
+        .filter(|row| row.third_party)
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(
+        tagged,
+        [
+            "Translate",
+            "FixEmbeds",
+            "Dearrow",
+            "EmojiReplace",
+            "ReverseImageSearch",
+            "ReviewDB",
+            "GlobalBadges",
+        ]
+    );
+    let rows = page(&snapshot, "expressions", "").unwrap();
+    let names = rows.iter().find(|row| row.id == "GifNames").unwrap();
+    assert!(names.risks.contains(&Risk::ThirdParty));
+    assert!(!names.info().contains("Third-party"));
 }

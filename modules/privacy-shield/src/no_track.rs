@@ -13,13 +13,13 @@ pub fn settings() -> Vec<Spec> {
         spec(
             SCIENCE,
             "Block analytics events",
-            "POST /science, Discord's batched usage events, while Block Discord analytics is on",
+            "Discord's reports on how you use the app",
             switch_kind(true),
         ),
         spec(
             METRICS,
             "Block client metrics",
-            "POST /metrics/v2, performance and error counters, while Block Discord analytics is on",
+            "Performance and error counters",
             switch_kind(true),
         ),
     ]

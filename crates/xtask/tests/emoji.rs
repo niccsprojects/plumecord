@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use xtask::emoji::{css_names, records, render, stem};
+use plumecord_themes::emoji_names::{STEMS, UNNAMED};
+use xtask::emoji::{Emoji, GAPS, is_gap, records, render, stem};
 
 #[test]
 fn stems_follow_twemoji() {
@@ -29,44 +30,124 @@ fn image(rdata: &[u8], base: u64, rva: u32) -> Vec<u8> {
     exe
 }
 
-#[test]
-fn emoji_records_are_read_from_a_binary() {
+fn registry(emoji: &[(&str, &[&str], u8)], hole: Option<usize>) -> Vec<u8> {
     let base = 0x1_4000_0000_u64;
     let rva = 0x1000_u32;
-    let at = |offset: u64| base + u64::from(rva) + offset;
-    let mut rdata = vec![0_u8; 0x100];
-    let text = "\u{1f600}grinninggrinning_face";
-    rdata[0x80..0x80 + text.len()].copy_from_slice(text.as_bytes());
-    let words = [
-        at(0x80),
-        4,
-        at(0x40),
-        2,
-        0x1_003d,
-        0,
-        0,
-        0,
-        at(0x84),
-        8,
-        at(0x8c),
-        13,
-    ];
-    for (index, word) in words.iter().enumerate() {
-        rdata[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    let mut rows = Vec::new();
+    let mut lists = Vec::new();
+    let mut text = Vec::new();
+    let lists_at = emoji.len() * 48;
+    let text_at = lists_at
+        + emoji
+            .iter()
+            .map(|(_, names, _)| names.len() * 16)
+            .sum::<usize>();
+    let at = |offset: usize| base + u64::from(rva) + u64::try_from(offset).unwrap();
+    for (index, (surrogates, names, category)) in emoji.iter().enumerate() {
+        let mut row = Vec::new();
+        for word in [
+            at(text_at + text.len()),
+            surrogates.len() as u64,
+            at(lists_at + lists.len()),
+            names.len() as u64,
+            u64::from(*category) << 48 | 0x1_003c,
+            0,
+        ] {
+            row.extend(word.to_le_bytes());
+        }
+        if hole == Some(index) {
+            row.fill(0);
+        }
+        rows.extend(row);
+        text.extend(surrogates.bytes());
+        for name in *names {
+            lists.extend(at(text_at + text.len()).to_le_bytes());
+            lists.extend((name.len() as u64).to_le_bytes());
+            text.extend(name.bytes());
+        }
     }
-    let found = records(&image(&rdata, base, rva));
-    assert_eq!(
-        found,
-        [(
-            "1f600".to_owned(),
-            vec!["grinning".to_owned(), "grinning_face".to_owned()]
-        )]
-    );
-    assert_eq!(records(b"MZ"), Vec::new());
-    assert_eq!(records(&[]), Vec::new());
+    rows.extend(lists);
+    rows.extend(text);
+    rows.resize(rows.len().next_multiple_of(8), 0);
+    image(&rows, base, rva)
+}
 
-    let names = BTreeMap::from([("grinning_face".to_owned(), "people".to_owned())]);
-    let table = render(&names, &found);
-    assert!(table.contains("(\"grinning_face\", \"people\")"));
-    assert!(table.contains("(\"1f600\", \"grinning_face\")"));
+fn emoji(stem: &str, names: &[&str], category: Option<&'static str>) -> Emoji {
+    Emoji {
+        stem: stem.to_owned(),
+        names: names.iter().map(|&name| name.to_owned()).collect(),
+        category,
+    }
+}
+
+const REGISTRY: &[(&str, &[&str], u8)] = &[
+    ("\u{1f600}", &["grinning", "grinning_face"], 0),
+    ("\u{1fa85}", &["pi\u{f1}ata"], 3),
+    ("\u{1f1fa}\u{1f1f8}", &["flag_us"], 7),
+    ("\u{1f3fb}", &["skin-tone-1"], 8),
+];
+
+#[test]
+fn emoji_records_are_read_from_a_binary() {
+    assert_eq!(
+        records(&registry(REGISTRY, None)),
+        [
+            emoji("1f600", &["grinning", "grinning_face"], Some("people")),
+            emoji("1fa85", &["pi\u{f1}ata"], Some("activity")),
+            emoji("1f1fa-1f1f8", &["flag_us"], Some("flags")),
+            emoji("1f3fb", &["skin-tone-1"], None),
+        ]
+    );
+    assert_eq!(records(&registry(REGISTRY, Some(1))).len(), 2);
+    assert_eq!(records(b"MZ"), []);
+    assert_eq!(records(&[]), []);
+}
+
+#[test]
+fn the_table_holds_named_emoji_and_lists_the_rest() {
+    let found = records(&registry(REGISTRY, None));
+    let table = render(&found, &["pi\u{f1}ata", "skin-tone-1"], "2.0.1").unwrap();
+    for part in [
+        "BUILD: &str = \"2.0.1\"",
+        "NAMES: &[(&str, &str)] = &[(\"flag_us\", \"flags\"),(\"grinning\", \"people\"),]",
+        "STEMS: &[(&str, &str)] = &[(\"1f1fa-1f1f8\", \"flag_us\"),(\"1f600\", \"grinning\"),]",
+        "UNNAMED: &[(&str, &str)] = &[(\"1f3fb\", \"skin-tone-1\"),(\"1fa85\", \"pi\u{f1}ata\"),]",
+    ] {
+        assert!(table.contains(part), "{part} in {table}");
+    }
+}
+
+#[test]
+fn emoji_without_a_usable_name_must_be_a_listed_gap() {
+    let found = records(&registry(REGISTRY, None));
+    assert!(render(&found, &["pi*", "skin-tone-1"], "2.0.1").is_ok());
+    for gaps in [
+        &["skin-tone-1"][..],
+        &["pi\u{f1}ata"],
+        &["pi\u{f1}ata", "skin-tone-1", "gone"],
+    ] {
+        assert!(render(&found, gaps, "2.0.1").is_err(), "{gaps:?}");
+    }
+    let twice = [found[0].clone(), found[0].clone()];
+    assert!(render(&twice, &[], "2.0.1").is_err());
+}
+
+#[test]
+fn every_emoji_of_the_shipped_build_has_a_name_or_is_a_known_gap() {
+    for &(stem, name) in UNNAMED {
+        assert!(is_gap(GAPS, name), "{stem} {name}");
+    }
+    for &(stem, name) in STEMS {
+        assert!(!is_gap(GAPS, name), "{stem} {name}");
+    }
+    for gap in GAPS {
+        assert!(
+            UNNAMED.iter().any(|&(_, name)| is_gap(&[gap], name)),
+            "{gap}"
+        );
+    }
+    let stems: BTreeSet<&str> = STEMS.iter().chain(UNNAMED).map(|&(stem, _)| stem).collect();
+    assert_eq!(stems.len(), STEMS.len() + UNNAMED.len());
+    assert_eq!(stems.len(), 3975);
+    assert_eq!(UNNAMED.len(), 616);
 }

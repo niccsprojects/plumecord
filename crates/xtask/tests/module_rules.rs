@@ -516,7 +516,7 @@ fn import_target_must_exist_in_the_backing_code() {
     };
     let toggle = |id: &str, extra: &str, rules: &str| {
         format!(
-            "\n[[toggle]]\nid = \"{id}\"\ntitle = \"T\"\ndescription = \"A toggle used in tests.\"\n\
+            "\n[[toggle]]\nid = \"{id}\"\ntitle = \"T\"\ndescription = \"A toggle used in tests\"\n\
              shows = \"Nowhere, it only exists in tests.\"\nrisk = [\"cosmetic\"]\ndefault = false\n\
              status = \"shipped\"\n{extra}\n[toggle.import.{id}]\n{rules}\n"
         )

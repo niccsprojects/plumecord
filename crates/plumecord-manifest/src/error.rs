@@ -14,6 +14,8 @@ pub enum ManifestError {
     EmptyRisk(String),
     #[error("toggle `{0}` mixes cosmetic with other risk labels")]
     CosmeticMixed(String),
+    #[error("toggle `{0}` rules out an outside service but has no third-party label")]
+    OutsideService(String),
     #[error("toggle `{0}` is a paid unlock, so it must default off and carry account-risk")]
     PaidUnlock(String),
     #[error("toggle `{0}` carries account-risk, so it must default off")]
@@ -30,6 +32,8 @@ pub enum ManifestError {
         "shipped toggle `{0}` needs a description and a `shows` line of at least 20 characters each"
     )]
     MissingShows(String),
+    #[error("`{id}` {problem}")]
+    Wordy { id: String, problem: &'static str },
     #[error("toggle `{toggle}` declares grants, which only a module-backed toggle may")]
     ToggleGrants { toggle: String },
     #[error(

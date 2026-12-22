@@ -193,49 +193,49 @@ const SWITCHES: [(&str, &str, &str, bool); 8] = [
     (
         KEEP_DELETED,
         "Keep deleted messages",
-        "Keep deleted messages, in red",
+        "Shown in red",
         true,
     ),
     (
         KEEP_EDITS,
         "Keep edit history",
-        "Show earlier versions under edited messages",
+        "Earlier versions show under the message",
         true,
     ),
     (
         KEEP_ATTACHMENTS,
         "Keep removed attachments",
-        "Leave attachments an edit took off the message in place",
+        "Attachments an edit took off the message stay",
         true,
     ),
     (
         IGNORE_BOTS,
         "Ignore bots",
-        "Skip messages sent by bots",
+        "Their deleted and edited messages are not kept",
         true,
     ),
     (
         IGNORE_SELF,
         "Ignore my messages",
-        "Skip edits and deletes of messages you sent",
+        "What you delete or edit yourself is not kept",
         true,
     ),
     (
         IGNORE_MUTED,
         "Ignore muted channels",
-        "Skip messages in channels and servers you muted",
+        "Channels and servers you muted are not kept",
         false,
     ),
     (
         KEEP_ACROSS_RESTARTS,
         "Keep history across restarts",
-        "Save deleted messages and edit history on this device, up to 2,000 messages or 2 MB per account. Turning it off erases what was saved",
+        "Saves them on this PC. Turning it off erases what was saved",
         true,
     ),
     (
         NOTIFY_GHOST_PINGS,
         "Banner for ghost pings",
-        "Shows a banner on this device when someone deletes a message that mentioned you. Needs the message log window",
+        "When someone deletes a message that mentioned you",
         false,
     ),
 ];
@@ -331,13 +331,13 @@ fn settings_page() -> Vec<Spec> {
     specs.push(spec(
         EXPORT_LOG,
         "Copy log as JSON",
-        Some("Copies this account's logged messages to the clipboard"),
+        Some("Everything kept for this account, to your clipboard"),
         Kind::Button(None),
     ));
     specs.push(spec(
         CLEAR_SAVED,
         "Clear log",
-        Some("Forgets this account's logged messages on this device"),
+        Some("Forgets what was kept for this account on this PC"),
         Kind::Button(None),
     ));
     specs

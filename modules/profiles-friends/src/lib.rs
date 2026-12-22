@@ -1289,35 +1289,35 @@ fn settings_page() -> Vec<Spec> {
         switch(
             SHOW_WARNING,
             "Show ReviewDB's warning",
-            "ReviewDB's reminder to be respectful above the reviews.",
+            "Its reminder to be respectful, above the reviews",
             true,
         ),
         switch(
             HIDE_TIMESTAMPS,
             "Hide dates",
-            "Leaves out when each review was written.",
+            "No dates next to reviews",
             false,
         ),
         switch(
             HIDE_BLOCKED,
             "Hide reviews from people you blocked",
-            "Reads who you blocked on Discord when you open reviews.",
+            "Reads who you blocked on Discord when you open reviews",
             true,
         ),
         press_spec(
             LOGIN,
             "Log in to ReviewDB",
-            "Opens Discord's own authorize screen. ReviewDB learns your Discord username, id and avatar. The login stays with the Discord account you use now.",
+            "ReviewDB learns your Discord username, ID and avatar",
         ),
         press_spec(
             LOGOUT,
             "Log out of ReviewDB",
-            "Forgets the ReviewDB login of the Discord account you use now.",
+            "Forgets the login of the Discord account you use now",
         ),
         press_spec(
             BLOCKS,
             "Blocked ReviewDB users",
-            "Lists the people you blocked on ReviewDB, so you can unblock them.",
+            "People you blocked on ReviewDB, to unblock them",
         ),
     ]
 }

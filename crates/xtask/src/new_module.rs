@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plumecord_manifest::{
-    Backend, EXCLUDED, Grant, Risk, Source, Status, Tier, Toggle, ToggleId, Upstream,
-    required_risks,
+    Backend, DESCRIPTION_MAX, EXCLUDED, Grant, Risk, SUMMARY_MAX, Source, Status, Tier, Toggle,
+    ToggleId, Upstream, required_risks,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -70,7 +70,7 @@ fn example() -> Toggle {
     Toggle {
         id: ToggleId("Example".to_owned()),
         title: "Example".to_owned(),
-        description: "Keeps F1 from opening Discord's help page.".to_owned(),
+        description: "Keeps F1 from opening Discord's help page".to_owned(),
         shows: "Nothing new on screen. F1 does nothing while this is on.".to_owned(),
         risk: BTreeSet::from([Risk::Cosmetic]),
         default: false,
@@ -80,6 +80,8 @@ fn example() -> Toggle {
         backend: Backend::Module,
         vencord: Vec::new(),
         grants: None,
+        settings: Vec::new(),
+        outside_service: true,
         import: BTreeMap::new(),
     }
 }
@@ -158,6 +160,20 @@ pub fn sunbird_plugin_grants(source: &str) -> Result<BTreeSet<Grant>, String> {
         .collect()
 }
 
+fn brief(text: &str, most: usize) -> String {
+    let mut short = String::new();
+    for word in text.split_whitespace() {
+        if short.chars().count() + 1 + word.chars().count() > most {
+            break;
+        }
+        if !short.is_empty() {
+            short.push(' ');
+        }
+        short.push_str(word);
+    }
+    short.trim_end_matches(['.', ',', ':', ';']).to_owned()
+}
+
 fn sunbird_plugin_description(source: &str) -> String {
     let attribute = attribute_from(source);
     attribute
@@ -200,7 +216,7 @@ fn planned(entry: &Value, grants: &BTreeSet<Grant>) -> Option<Toggle> {
     Some(Toggle {
         id: ToggleId(toggle_id(name)),
         title: name.to_owned(),
-        description: entry["note"].as_str().unwrap_or_default().to_owned(),
+        description: brief(entry["note"].as_str().unwrap_or_default(), DESCRIPTION_MAX),
         shows: String::new(),
         risk: planned_risk(entry, grants),
         default: false,
@@ -214,6 +230,8 @@ fn planned(entry: &Value, grants: &BTreeSet<Grant>) -> Option<Toggle> {
         backend: Backend::Module,
         vencord: Vec::new(),
         grants: None,
+        settings: Vec::new(),
+        outside_service: true,
         import: BTreeMap::new(),
     })
 }
@@ -234,7 +252,7 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
     Ok(Some(Toggle {
         title: id.clone(),
         id: ToggleId(id),
-        description: sunbird_plugin_description(&source),
+        description: brief(&sunbird_plugin_description(&source), DESCRIPTION_MAX),
         shows: SHOWS_TO_WRITE.to_owned(),
         risk,
         default: false,
@@ -247,6 +265,8 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
         },
         vencord: Vec::new(),
         grants: None,
+        settings: Vec::new(),
+        outside_service: true,
         import: BTreeMap::new(),
     }))
 }
@@ -265,7 +285,7 @@ pub fn prefill(spec: &mut Spec, map: &Value, plugins: &Path) -> Result<bool, Xta
         name.clone_into(&mut spec.name);
     }
     if let Some(summary) = module["summary"].as_str() {
-        summary.clone_into(&mut spec.summary);
+        spec.summary = brief(summary, SUMMARY_MAX);
     }
     if let Ok(tier) = serde_json::from_value(module["moduleTier"].clone()) {
         spec.tier = tier;

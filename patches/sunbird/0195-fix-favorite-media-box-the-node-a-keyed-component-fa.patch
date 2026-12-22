@@ -1,0 +1,805 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:56:01 +0100
+Subject: [PATCH] fix(favorite-media): box the node a keyed component falls
+ back to
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                    |   1 +
+ crates/runtime-desktop/Cargo.toml             |   1 +
+ crates/runtime-desktop/src/drawn.rs           | 114 ++++++-
+ crates/runtime-desktop/src/favorite_media.rs  |  51 +--
+ crates/runtime-desktop/src/gpui.rs            |  23 +-
+ crates/sigs/src/locate/favorite_media.rs      |  80 ++++-
+ crates/sigs/src/locate/favorite_media/flow.rs |   2 +
+ crates/stand-in/Cargo.toml                    |   2 +-
+ crates/stand-in/src/leyline.rs                | 296 ++++++++++++++++++
+ crates/stand-in/src/lib.rs                    |   2 +
+ 10 files changed, 529 insertions(+), 43 deletions(-)
+ create mode 100644 crates/stand-in/src/leyline.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 8377215a..23d7aac8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1252,6 +1252,7 @@ dependencies = [
+  "rquickjs",
+  "serde",
+  "serde_json",
++ "stand-in",
+ ]
+ 
+ [[package]]
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index d81d5891..96a4d25a 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -26,6 +26,7 @@ libc = { workspace = true }
+ 
+ [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dev-dependencies]
+ gif = "0.14"
++stand-in = { path = "../stand-in" }
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/runtime-desktop/src/drawn.rs b/crates/runtime-desktop/src/drawn.rs
+index 070f5880..aaf88853 100644
+--- a/crates/runtime-desktop/src/drawn.rs
++++ b/crates/runtime-desktop/src/drawn.rs
+@@ -6,10 +6,15 @@ use std::{
+    },
+ };
+ 
+-use crate::gpui::{
+-   self,
+-   RawAnyElement,
+-   RcFnVtbl,
++use phoenix_sigs::locate::favorite_media::PosterStar;
++
++use crate::{
++   favorite_media,
++   gpui::{
++      self,
++      RawAnyElement,
++      RcFnVtbl,
++   },
+ };
+ 
+ pub type Draw = Box<dyn Fn() -> Option<RawAnyElement>>;
+@@ -20,9 +25,21 @@ static VTABLE: RcFnVtbl = RcFnVtbl {
+ };
+ 
+ pub unsafe fn append(node: usize, key: &str, draw: Draw) -> usize {
+-   gpui::alloc_rc_box(Box::new(draw))
+-      .and_then(|rc| unsafe { crate::favorite_media::append_component(node, key, rc, &VTABLE) })
+-      .unwrap_or(node)
++   let (Some(parts), Some(alloc)) = (favorite_media::components(), gpui::allocator()) else {
++      return node;
++   };
++   unsafe { append_with(parts, alloc, node, key, draw) }
++}
++
++unsafe fn append_with(
++   parts: &PosterStar,
++   alloc: gpui::AllocOrOomFn,
++   node: usize,
++   key: &str,
++   draw: Draw,
++) -> usize {
++   let rc = gpui::rc_box(alloc, Box::new(draw));
++   unsafe { favorite_media::push_component(node, key, rc, &VTABLE, parts, alloc) }
+ }
+ 
+ unsafe extern "C" fn drop_draw(data: *mut *mut Draw) {
+@@ -42,3 +59,86 @@ unsafe extern "C" fn call_draw(
+    }
+    out
+ }
++
++#[cfg(test)]
++mod tests {
++   use std::rc::Rc;
++
++   use phoenix_sigs::locate::favorite_media::{
++      PosterComponent,
++      PosterContext,
++   };
++   use stand_in::leyline;
++
++   use super::*;
++
++   fn parts() -> PosterStar {
++      PosterStar {
++         cover:        0,
++         node_new:     leyline::node_new as *const () as usize,
++         component:    PosterComponent::Id {
++            key:       leyline::shared_string as *const () as usize,
++            component: leyline::component as *const () as usize,
++            boxed:     Some(leyline::BOXED_NODE),
++         },
++         push:         leyline::component_push as *const () as usize,
++         element_size: leyline::COMPONENT_BYTES,
++         context:      PosterContext::Shared {
++            data:   0,
++            method: 0,
++            drop:   0,
++         },
++      }
++   }
++
++   fn draw_and_drop(parts: &PosterStar, key: &str) -> (usize, Vec<String>) {
++      let held = Rc::new(());
++      let drawn = Rc::clone(&held);
++      unsafe {
++         let node = leyline::node_new();
++         assert_eq!(
++            append_with(
++               parts,
++               leyline::alloc_or_oom,
++               node,
++               key,
++               Box::new(move || {
++                  let _ = &drawn;
++                  None
++               }),
++            ),
++            node
++         );
++         let [component] = leyline::children(node)[..] else {
++            panic!("the node has one component");
++         };
++         let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
++         leyline::component_call(component, out.as_mut_ptr().cast());
++         leyline::node_drop(node);
++      }
++      (Rc::strong_count(&held), leyline::audit())
++   }
++
++   #[test]
++   fn a_component_is_dropped_the_way_discord_drops_it() {
++      for key in ["short", "plumecord-voice-download-1445566778899001122"] {
++         assert_eq!(draw_and_drop(&parts(), key), (1, Vec::new()));
++      }
++   }
++
++   #[test]
++   fn the_stand_in_catches_a_node_passed_as_its_fallback() {
++      let mut parts = parts();
++      let PosterComponent::Id { boxed, .. } = &mut parts.component else {
++         unreachable!()
++      };
++      *boxed = None;
++      let (_, faults) = draw_and_drop(&parts, "short");
++      assert!(
++         faults
++            .iter()
++            .any(|fault| fault.contains("content of tag 1 at 0xa8")),
++         "{faults:?}"
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index 672af736..4493dbd7 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -1046,21 +1046,15 @@ unsafe fn add_poster_star(node: usize, media: Media, found: &FavoriteMedia) -> O
+    let key = format!("sunbird-star-{:x}", key(&star.favorite.src));
+    // Discord frees the `Rc`, and drops the Star through `STAR_VTABLE`.
+    let rc = gpui::alloc_rc_u64(Box::into_raw(star) as u64)?;
+-   unsafe { push_component(node, &key, rc, &STAR_VTABLE, poster) }
++   Some(unsafe { push_component(node, &key, rc, &STAR_VTABLE, poster, gpui::allocator()?) })
+ }
+ 
+ pub fn takes_components() -> bool {
+    COVER.get().is_some() && gpui::located() && gpui::supports_push_any()
+ }
+ 
+-pub unsafe fn append_component(
+-   node: usize,
+-   key: &str,
+-   rc: *mut gpui::RcInner,
+-   vtable: &'static RcFnVtbl,
+-) -> Option<usize> {
+-   let poster = FOUND.get()?.poster.as_ref()?;
+-   unsafe { push_component(node, key, rc, vtable, poster) }
++pub fn components() -> Option<&'static PosterStar> {
++   FOUND.get()?.poster.as_ref()
+ }
+ 
+ pub unsafe fn media_url(item: *const u8) -> Option<String> {
+@@ -1069,13 +1063,14 @@ pub unsafe fn media_url(item: *const u8) -> Option<String> {
+    std::str::from_utf8(url).ok().map(str::to_owned)
+ }
+ 
+-unsafe fn push_component(
++pub unsafe fn push_component(
+    node: usize,
+    key: &str,
+    rc: *mut gpui::RcInner,
+    vtable: &'static RcFnVtbl,
+    poster: &PosterStar,
+-) -> Option<usize> {
++   alloc: gpui::AllocOrOomFn,
++) -> usize {
+    let mut element = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+    // SAFETY: the locator checked these; the component takes the Rc and node
+    // (and moves the id the key helper made, or the fallback holding the boxed
+@@ -1096,12 +1091,7 @@ unsafe fn push_component(
+             );
+          },
+          PosterComponent::Fallback { component, tag, .. } => {
+-            let mut boxed = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+-            let fallback = gpui::alloc_box_usize(fallback)?;
+-            boxed
+-               .as_mut_ptr()
+-               .cast::<[u64; 2]>()
+-               .write_unaligned([tag, fallback as u64]);
++            let mut boxed = boxed_node(alloc, tag, fallback);
+             std::mem::transmute::<usize, ComponentFn>(component)(
+                element.as_mut_ptr(),
+                key.as_ptr(),
+@@ -1111,29 +1101,44 @@ unsafe fn push_component(
+                boxed.as_mut_ptr() as usize,
+             );
+          },
+-         PosterComponent::Id { key: make_id, component } => {
++         PosterComponent::Id {
++            key: make_id,
++            component,
++            boxed,
++         } => {
+             let mut id = Scratch::<64>::zeroed();
+             std::mem::transmute::<usize, StringFn>(make_id)(
+                id.as_mut_ptr(),
+                key.as_ptr(),
+                key.len(),
+             );
++            let mut boxed = boxed.map(|tag| boxed_node(alloc, tag, fallback));
+             std::mem::transmute::<usize, IdComponentFn>(component)(
+                element.as_mut_ptr(),
+                id.as_ptr(),
+                rc,
+                vtable,
+-               fallback,
++               boxed
++                  .as_mut()
++                  .map_or(fallback, |boxed| boxed.as_mut_ptr() as usize),
+             );
+          },
+       }
+-      Some(std::mem::transmute::<usize, PushFn>(poster.push)(
+-         node,
+-         element.as_mut_ptr(),
+-      ))
++      std::mem::transmute::<usize, PushFn>(poster.push)(node, element.as_mut_ptr())
+    }
+ }
+ 
++fn boxed_node(
++   alloc: gpui::AllocOrOomFn,
++   tag: u64,
++   node: usize,
++) -> Scratch<POSTER_ELEMENT_CAP> {
++   let mut boxed = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
++   boxed.put(0, tag);
++   boxed.put(size_of::<u64>(), gpui::alloc_box_usize(alloc, node));
++   boxed
++}
++
+ unsafe extern "C" fn drop_star(data: *mut *mut Star) {
+    // SAFETY: Discord drops the value once, the Box `add_poster_star` leaked.
+    drop(unsafe { Box::from_raw(data.read()) });
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 0a49fc63..b4a91ea7 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2095,10 +2095,14 @@ pub fn argb_to_hsla(argb: u32) -> [f32; 4] {
+ 
+ /// Stores a closure's boxed capture in a host Rc. The supplied vtable must drop the Box.
+ pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
+-   let rc = alloc_rc_u64(0)?;
++   Some(rc_box(allocator()?, capture))
++}
++
++pub fn rc_box<T>(alloc: AllocOrOomFn, capture: Box<T>) -> *mut RcInner {
++   let rc = rc_in(alloc, 0);
+    // SAFETY: the newly allocated Rc has one pointer-sized, aligned data word.
+    unsafe { (&raw mut (*rc).action_id).cast::<*mut T>().write(Box::into_raw(capture)) };
+-   Some(rc)
++   rc
+ }
+ 
+ /// Allocates an `RcInner { strong: 1, weak: 1, action_id: value }` on
+@@ -2110,14 +2114,13 @@ pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
+ /// Boxes `value` on Discord's own heap, for a `Box<usize>` Discord frees.
+ #[cfg(x86_desktop)]
+ #[expect(clippy::cast_ptr_alignment, reason = "allocated with usize's alignment")]
+-pub fn alloc_box_usize(value: usize) -> Option<*mut usize> {
+-   let sym = SYMBOLS.get()?;
++pub fn alloc_box_usize(alloc: AllocOrOomFn, value: usize) -> *mut usize {
+    // SAFETY: Discord's `alloc_or_oom(align, size)`, which aborts rather than
+    // return null.
+    unsafe {
+-      let ptr = (sym.alloc_or_oom)(align_of::<usize>(), size_of::<usize>()).cast::<usize>();
++      let ptr = alloc(align_of::<usize>(), size_of::<usize>()).cast::<usize>();
+       ptr.write(value);
+-      Some(ptr)
++      ptr
+    }
+ }
+ 
+@@ -2125,11 +2128,11 @@ pub fn alloc_box_usize(value: usize) -> Option<*mut usize> {
+    clippy::cast_ptr_alignment,
+    reason = "allocated with `RcInner`'s alignment"
+ )]
+-fn rc_u64(sym: &GpuiSymbols, value: u64) -> *mut RcInner {
++fn rc_in(alloc: AllocOrOomFn, value: u64) -> *mut RcInner {
+    // SAFETY: Discord's `alloc_or_oom(align, size)`, which aborts rather than
+    // return null, for a 24-byte `RcInner` laid out like `RcBox<u64>`.
+    unsafe {
+-      let ptr = (sym.alloc_or_oom)(align_of::<RcInner>(), size_of::<RcInner>()).cast::<RcInner>();
++      let ptr = alloc(align_of::<RcInner>(), size_of::<RcInner>()).cast::<RcInner>();
+       ptr.write(RcInner {
+          strong:    1,
+          weak:      1,
+@@ -2139,6 +2142,10 @@ fn rc_u64(sym: &GpuiSymbols, value: u64) -> *mut RcInner {
+    }
+ }
+ 
++fn rc_u64(sym: &GpuiSymbols, value: u64) -> *mut RcInner {
++   rc_in(sym.alloc_or_oom, value)
++}
++
+ /// Whether `div_push_any` resolved, which every native modal needs to take
+ /// Discord's own `Modal` element as a child.
+ #[must_use]
+diff --git a/crates/sigs/src/locate/favorite_media.rs b/crates/sigs/src/locate/favorite_media.rs
+index 4208ed70..65285e33 100644
+--- a/crates/sigs/src/locate/favorite_media.rs
++++ b/crates/sigs/src/locate/favorite_media.rs
+@@ -1123,10 +1123,12 @@ pub enum PosterComponent {
+    Str(usize),
+    /// `key(&mut id, key, len)`, then `component(out, &id, rc, vtable, node)
+    /// -> out`, which moves the id. 101557 inlines the `&str` constructor on
+-   /// Windows and macOS.
++   /// Windows and macOS. With a `boxed` tag the last argument is
++   /// `&(tag, Box<node>)`, which moves too (101989).
+    Id {
+       key:       usize,
+       component: usize,
++      boxed:     Option<u64>,
+    },
+    /// `(out, key, len, rc, vtable, &fallback) -> out`, the fallback an enum
+    /// of up to `size` bytes whose variant `tag` holds the node boxed at +8
+@@ -1632,9 +1634,79 @@ fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<PosterCompone
+    if let Some(start) = found.into_iter().min_by_key(|&start| start.abs_diff(keyed)) {
+       return Ok(PosterComponent::Str(start));
+    }
+-   id_component(ix, abi, keyed, element)
+-      .map(|component| PosterComponent::Id { key, component })
+-      .or_else(|err| fallback_component(ix, abi, (keyed, key, element)).map_err(|_| err))
++   match id_component(ix, abi, keyed, element) {
++      Ok(component) => {
++         Ok(PosterComponent::Id {
++            key,
++            component,
++            boxed: id_fallback(ix, abi, component, element)?,
++         })
++      },
++      Err(err) => fallback_component(ix, abi, (keyed, key, element)).map_err(|_| err),
++   }
++}
++
++fn id_fallback(
++   ix: &Index<'_>,
++   abi: Abi,
++   component: usize,
++   element: usize,
++) -> Found<Option<u64>> {
++   const FALLBACK: usize = 4;
++   let mut callers = ix
++      .call_sites(component)
++      .into_iter()
++      .filter_map(|site| ix.function(site))
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   callers.sort_unstable();
++   callers.dedup();
++   let mut boxed = Vec::new();
++   for caller in callers {
++      let Some(body) = Body::at(ix, abi, caller) else {
++         continue;
++      };
++      let flow = body.flow(ix);
++      for call in flow.calls.iter().filter(|c| c.target == Some(component)) {
++         let last = |slot: i64| {
++            flow
++               .fills
++               .iter()
++               .filter(|fill| fill.slot == slot && fill.size == 8 && fill.index < call.index)
++               .max_by_key(|fill| fill.index)
++               .map(|fill| fill.value)
++         };
++         boxed.push(match call.int(FALLBACK) {
++            Some(Val::Ret(_)) => None,
++            Some(Val::Frame(slot)) => {
++               let (Some(Val::Imm(tag)), Some(Val::Ret(_))) = (last(slot), last(slot + 8)) else {
++                  return Err("node component's fallback is not a boxed node".to_owned());
++               };
++               Some(tag)
++            },
++            _ => return Err("node component's fallback is unknown".to_owned()),
++         });
++      }
++   }
++   boxed.sort_unstable();
++   boxed.dedup();
++   let boxed = only(boxed, "node component fallbacks")?;
++   if boxed.is_some() != reads_argument(ix, element) {
++      return Err("node component's fallback and its reader disagree".to_owned());
++   }
++   Ok(boxed)
++}
++
++fn reads_argument(ix: &Index<'_>, element: usize) -> bool {
++   const HEAD: usize = 24;
++   let (Some(value), Ok(func)) = (ix.isa.arg(1), ix.func(element)) else {
++      return false;
++   };
++   func
++      .head(HEAD)
++      .iter()
++      .take_while(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_)))
++      .any(|step| matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == value))
+ }
+ 
+ /// The keyed constructor's sibling that makes the key from its second and
+diff --git a/crates/sigs/src/locate/favorite_media/flow.rs b/crates/sigs/src/locate/favorite_media/flow.rs
+index d6a5ba43..9f57b131 100644
+--- a/crates/sigs/src/locate/favorite_media/flow.rs
++++ b/crates/sigs/src/locate/favorite_media/flow.rs
+@@ -211,6 +211,7 @@ pub struct Store {
+ 
+ /// A store of a named value into a frame slot.
+ pub struct Fill {
++   pub index: usize,
+    pub slot:  i64,
+    pub value: Val,
+    pub size:  usize,
+@@ -562,6 +563,7 @@ impl Body {
+             match value {
+                Some(value) => {
+                   flow.fills.push(Fill {
++                     index: n,
+                      slot,
+                      value,
+                      size,
+diff --git a/crates/stand-in/Cargo.toml b/crates/stand-in/Cargo.toml
+index 0aaa8b3c..3d3e7e7c 100644
+--- a/crates/stand-in/Cargo.toml
++++ b/crates/stand-in/Cargo.toml
+@@ -6,7 +6,7 @@ license.workspace = true
+ version.workspace = true
+ 
+ [lib]
+-crate-type = [ "cdylib" ]
++crate-type = [ "cdylib", "rlib" ]
+ name       = "stand_in"
+ 
+ [dependencies]
+diff --git a/crates/stand-in/src/leyline.rs b/crates/stand-in/src/leyline.rs
+new file mode 100644
+index 00000000..211a57c9
+--- /dev/null
++++ b/crates/stand-in/src/leyline.rs
+@@ -0,0 +1,296 @@
++#![expect(
++   clippy::missing_safety_doc,
++   reason = "each stands in for a Discord function and takes its arguments"
++)]
++
++use std::{
++   alloc::Layout,
++   cell::RefCell,
++   collections::HashMap,
++   ffi::c_void,
++};
++
++pub const NODE_BYTES: usize = 0x110;
++pub const COMPONENT_BYTES: usize = 0x168;
++pub const BOXED_NODE: u64 = 5;
++
++const CONTENT: usize = 0x28;
++const CONTENT_BYTES: usize = 0x100;
++const COMPONENT_KEY: usize = 0x128;
++const WRAPPER_BYTES: usize = 0x20;
++const ROW_BYTES: usize = 0x20;
++const PLAIN_TAGS: u64 = 5;
++const INLINE_MOST: usize = 23;
++const SHARED: u8 = 0x19;
++const ABSENT: u8 = 0xFF;
++const UNWRITTEN: u8 = 0xAA;
++const TEXTS_IN_CONTENT: [usize; 5] = [0x28, 0x40, 0x78, 0x90, 0xA8];
++
++#[derive(Default)]
++struct Heap {
++   live:     HashMap<usize, (usize, usize)>,
++   faults:   Vec<String>,
++   children: HashMap<usize, Vec<usize>>,
++}
++
++thread_local! {
++   static HEAP: RefCell<Heap> = RefCell::default();
++}
++
++fn fault(what: String) {
++   HEAP.with_borrow_mut(|heap| heap.faults.push(what));
++}
++
++const unsafe fn word(at: usize) -> u64 {
++   unsafe { (at as *const u64).read_unaligned() }
++}
++
++const unsafe fn put(at: usize, value: u64) {
++   unsafe { (at as *mut u64).write_unaligned(value) };
++}
++
++fn address(value: u64) -> usize {
++   usize::try_from(value).unwrap_or(usize::MAX)
++}
++
++#[must_use]
++pub unsafe extern "C" fn alloc(size: usize, align: usize) -> *mut u8 {
++   let layout = Layout::from_size_align(size.max(1), align).unwrap();
++   let at = unsafe { std::alloc::alloc(layout) };
++   unsafe { at.write_bytes(UNWRITTEN, size) };
++   HEAP.with_borrow_mut(|heap| heap.live.insert(at.addr(), (size, align)));
++   at
++}
++
++#[must_use]
++pub unsafe extern "C" fn alloc_or_oom(align: usize, size: usize) -> *mut u8 {
++   unsafe { alloc(size, align) }
++}
++
++pub unsafe extern "C" fn dealloc(at: *mut u8, size: usize, align: usize) {
++   match HEAP.with_borrow_mut(|heap| heap.live.remove(&at.addr())) {
++      Some(had) if had == (size, align) => unsafe {
++         std::alloc::dealloc(at, Layout::from_size_align(size.max(1), align).unwrap());
++      },
++      Some(had) => fault(format!("freed {:?} as {:?}", had, (size, align))),
++      None => fault(format!("freed {size} bytes that are not live")),
++   }
++}
++
++#[must_use]
++pub fn audit() -> Vec<String> {
++   HEAP.with_borrow_mut(|heap| {
++      let mut faults = std::mem::take(&mut heap.faults);
++      let mut live = heap.live.drain().map(|(_, had)| had).collect::<Vec<_>>();
++      live.sort_unstable();
++      faults.extend(live.iter().map(|had| format!("leaked {had:?}")));
++      heap.children.clear();
++      faults
++   })
++}
++
++#[must_use]
++pub unsafe extern "C" fn node_new() -> usize {
++   const NEVER_WRITTEN: [std::ops::Range<usize>; 2] = [0xA8..0xB0, 0xF0..0xF8];
++   let node = unsafe { alloc(NODE_BYTES, 8) }.addr();
++   for at in (0..NODE_BYTES).step_by(8) {
++      if !NEVER_WRITTEN.iter().any(|range| range.contains(&at)) {
++         unsafe { put(node + at, 0) };
++      }
++   }
++   unsafe {
++      put(node, 1);
++      put(node + 8, 1);
++   }
++   node
++}
++
++pub unsafe fn node_drop(node: usize) {
++   let children = HEAP.with_borrow_mut(|heap| heap.children.remove(&node));
++   for component in children.into_iter().flatten() {
++      unsafe {
++         component_drop(component);
++         dealloc(component as *mut u8, COMPONENT_BYTES, 8);
++      }
++   }
++   unsafe { dealloc(node as *mut u8, NODE_BYTES, 8) };
++}
++
++#[must_use]
++pub unsafe fn children(node: usize) -> Vec<usize> {
++   HEAP.with_borrow(|heap| heap.children.get(&node).cloned().unwrap_or_default())
++}
++
++pub unsafe extern "C" fn shared_string(out: *mut u8, text: *const u8, len: usize) -> *mut u8 {
++   unsafe {
++      if len <= INLINE_MOST {
++         out.write(u8::try_from(len).unwrap());
++         out.add(1).copy_from_nonoverlapping(text, len);
++      } else {
++         let inner = alloc((len + 16).next_multiple_of(8), 8);
++         put(inner.addr(), 1);
++         put(inner.addr() + 8, 1);
++         inner.add(16).copy_from_nonoverlapping(text, len);
++         out.write(SHARED);
++         put(out.addr() + 8, inner.addr() as u64);
++         put(out.addr() + 16, len as u64);
++      }
++   }
++   out
++}
++
++unsafe fn shared_string_drop(at: usize, what: &str) {
++   let tag = unsafe { (at as *const u8).read() };
++   if tag < SHARED || tag == ABSENT {
++      return;
++   }
++   let (inner, len) = unsafe { (address(word(at + 8)), address(word(at + 16))) };
++   if !HEAP.with_borrow(|heap| heap.live.contains_key(&inner)) {
++      fault(format!(
++         "{what} drops a string at {inner:#x} that is no string"
++      ));
++      return;
++   }
++   let left = unsafe { word(inner) } - 1;
++   unsafe { put(inner, left) };
++   if left == 0 {
++      unsafe { dealloc(inner as *mut u8, (len + 16).next_multiple_of(8), 8) };
++   }
++}
++
++pub unsafe extern "C" fn component(
++   out: *mut u8,
++   key: *const u8,
++   rc: *mut c_void,
++   vtable: *const c_void,
++   fallback: usize,
++) -> *mut u8 {
++   let at = out.addr();
++   unsafe {
++      let wrapper = alloc(WRAPPER_BYTES, 8).addr();
++      put(wrapper, 1);
++      put(wrapper + 8, 1);
++      put(wrapper + 0x10, rc.addr() as u64);
++      put(wrapper + 0x18, vtable.addr() as u64);
++      key.copy_to_nonoverlapping(out.add(COMPONENT_KEY), 24);
++      let tag = word(fallback);
++      if tag == BOXED_NODE {
++         let boxed = address(word(fallback + 8));
++         put(at + CONTENT, tag);
++         put(at + CONTENT + 8, word(boxed));
++         dealloc(boxed as *mut u8, 8, 8);
++      } else {
++         (fallback as *const u8).copy_to_nonoverlapping(out.add(CONTENT), CONTENT_BYTES);
++      }
++      put(at, 0);
++      put(at + 8, wrapper as u64);
++      out.add(0x140).write(ABSENT);
++      put(at + 0x158, 8);
++      put(at + 0x160, 0);
++   }
++   out
++}
++
++pub unsafe extern "C" fn component_push(node: usize, component: *mut u8) -> usize {
++   let kept = unsafe { alloc(COMPONENT_BYTES, 8) };
++   unsafe { component.copy_to_nonoverlapping(kept, COMPONENT_BYTES) };
++   HEAP.with_borrow_mut(|heap| heap.children.entry(node).or_default().push(kept.addr()));
++   node
++}
++
++unsafe fn closure(component: usize) -> (usize, usize, [u64; 7]) {
++   let wrapper = address(unsafe { word(component + 8) });
++   let (rc, vtable) = unsafe { (address(word(wrapper + 0x10)), address(word(wrapper + 0x18))) };
++   (
++      wrapper,
++      rc,
++      std::array::from_fn(|at| unsafe { word(vtable + 8 * at) }),
++   )
++}
++
++pub unsafe fn component_call(component: usize, out: *mut c_void) {
++   type Call = unsafe extern "C" fn(*mut c_void, *const c_void, usize, usize) -> *mut c_void;
++   let (_, rc, vtable) = unsafe { closure(component) };
++   let call = unsafe { std::mem::transmute::<usize, Call>(address(vtable[5])) };
++   unsafe { call(out, (rc + 0x10) as *const c_void, 0, 0) };
++}
++
++unsafe fn component_drop(component: usize) {
++   type Drop = unsafe extern "C" fn(*mut c_void);
++   unsafe {
++      let (wrapper, rc, vtable) = closure(component);
++      let [drop, size, align, ..] = vtable;
++      if drop != 0 {
++         std::mem::transmute::<usize, Drop>(address(drop))((rc + 0x10) as *mut c_void);
++      }
++      let align = address(align).max(8);
++      dealloc(
++         rc as *mut u8,
++         (address(size) + 0x10).next_multiple_of(align),
++         align,
++      );
++      dealloc(wrapper as *mut u8, WRAPPER_BYTES, 8);
++      content_drop(component + CONTENT);
++      shared_string_drop(component + COMPONENT_KEY, "component key");
++   }
++}
++
++unsafe fn content_drop(content: usize) {
++   match unsafe { word(content) } {
++      BOXED_NODE => unsafe { node_drop(address(word(content + 8))) },
++      tag if tag < PLAIN_TAGS => {
++         for at in TEXTS_IN_CONTENT {
++            unsafe {
++               shared_string_drop(content + at, &format!("content of tag {tag} at {at:#x}"));
++            }
++         }
++      },
++      tag => fault(format!("content has the tag {tag}")),
++   }
++}
++
++pub type DrawnRow = (f32, u8, Vec<(Vec<usize>, f32)>);
++
++#[must_use]
++pub unsafe fn rows_draw(ptr: *const u8, len: usize) -> Vec<DrawnRow> {
++   let list = |at: usize| unsafe { (address(word(at + 8)), address(word(at + 16))) };
++   let px = |at: usize| unsafe { ((at + 0x18) as *const f32).read() };
++   (0..len)
++      .map(|row| {
++         let row = ptr.addr() + row * ROW_BYTES;
++         let (cells, count) = list(row);
++         let cells = (0..count)
++            .map(|cell| {
++               let cell = cells + cell * ROW_BYTES;
++               let (media, count) = list(cell);
++               let media = (0..count)
++                  .map(|at| address(unsafe { word(media + 8 * at) }))
++                  .collect();
++               (media, px(cell))
++            })
++            .collect();
++         (
++            px(row),
++            unsafe { ((row + 0x1C) as *const u8).read() },
++            cells,
++         )
++      })
++      .collect()
++}
++
++pub unsafe fn rows_drop(cap: usize, ptr: *mut u8, len: usize) {
++   let free = |cap: usize, at: usize, size: usize| {
++      if cap != 0 {
++         unsafe { dealloc(at as *mut u8, cap * size, 8) };
++      }
++   };
++   for row in (0..len).map(|row| ptr.addr() + row * ROW_BYTES) {
++      let [cap, cells, count] = std::array::from_fn(|at| address(unsafe { word(row + 8 * at) }));
++      for cell in (0..count).map(|cell| cells + cell * ROW_BYTES) {
++         let [cap, media, _] = std::array::from_fn(|at| address(unsafe { word(cell + 8 * at) }));
++         free(cap, media, 8);
++      }
++      free(cap, cells, ROW_BYTES);
++   }
++   free(cap, ptr.addr(), ROW_BYTES);
++}
+diff --git a/crates/stand-in/src/lib.rs b/crates/stand-in/src/lib.rs
+index 03655314..0eac0a4c 100644
+--- a/crates/stand-in/src/lib.rs
++++ b/crates/stand-in/src/lib.rs
+@@ -8,6 +8,8 @@
+ //! signature. `stand_in_gateway_receive` plays the websocket, taking one
+ //! gateway frame `{"t": EVENT, "d": {...}}` and dispatching it.
+ 
++#[cfg(target_pointer_width = "64")] pub mod leyline;
++
+ use std::{
+    collections::VecDeque,
+    ffi::c_void,

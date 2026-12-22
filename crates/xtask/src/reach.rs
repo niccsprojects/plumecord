@@ -90,12 +90,10 @@ pub fn declared(index: &Index) -> BTreeMap<String, BTreeSet<Grant>> {
             .filter(|toggle| toggle.status == Status::Shipped)
         {
             let (name, grants) = match &toggle.backend {
-                Backend::Module => (module.id.as_str(), &module.grants),
-                Backend::SunbirdPlugin { name, grants } => (name.as_str(), grants),
+                Backend::Module => (module.id.as_str(), module.component_grants()),
+                Backend::SunbirdPlugin { name, grants } => (name.as_str(), grants.clone()),
             };
-            declared
-                .entry(name.to_owned())
-                .or_insert_with(|| grants.clone());
+            declared.entry(name.to_owned()).or_insert(grants);
         }
     }
     declared

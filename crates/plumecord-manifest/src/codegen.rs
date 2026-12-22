@@ -97,7 +97,7 @@ fn host(out: &mut String, toggles: &[&Toggle]) {
             }},",
             literal(toggle.id.as_str()),
             literal(&toggle.title),
-            literal(&toggle.explained()),
+            literal(&toggle.description),
             toggle.default,
         );
     }
@@ -121,7 +121,7 @@ fn host(out: &mut String, toggles: &[&Toggle]) {
 
 fn module_macro(out: &mut String, module: &Module, starts: bool) {
     let grants = module
-        .grants
+        .component_grants()
         .iter()
         .map(|grant| grant.ident())
         .collect::<Vec<_>>()

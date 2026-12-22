@@ -55,6 +55,29 @@ pub struct Module {
     pub toggles: Vec<Toggle>,
 }
 
+impl Module {
+    #[must_use]
+    pub fn shows_setting(&self, toggle: &Toggle, setting: &str) -> bool {
+        toggle.backend != Backend::Module
+            || toggle.claims(setting)
+            || !self.toggles.iter().any(|toggle| toggle.claims(setting))
+    }
+
+    #[must_use]
+    pub fn component_grants(&self) -> BTreeSet<Grant> {
+        let shipped = self
+            .toggles
+            .iter()
+            .filter(|toggle| toggle.status == Status::Shipped && toggle.backend == Backend::Module)
+            .map(|toggle| toggle.grants.as_ref())
+            .collect::<Option<Vec<_>>>();
+        match shipped {
+            Some(sets) if !sets.is_empty() => sets.into_iter().flatten().copied().collect(),
+            _ => self.grants.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Tier {
     P0,
@@ -135,6 +158,10 @@ pub struct Toggle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<BTreeSet<Grant>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<String>,
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub outside_service: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vencord: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub import: BTreeMap<String, BTreeMap<String, Rule>>,
@@ -157,7 +184,30 @@ pub struct Rule {
     pub lines: bool,
 }
 
+const fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_yes(value: &bool) -> bool {
+    *value
+}
+
 impl Toggle {
+    #[must_use]
+    pub fn third_party(&self) -> bool {
+        self.outside_service && self.risk.contains(&Risk::ThirdParty)
+    }
+
+    fn claims(&self, setting: &str) -> bool {
+        self.settings.iter().any(|key| key == setting)
+            || self
+                .import
+                .values()
+                .flat_map(BTreeMap::values)
+                .any(|rule| rule.to.as_deref() == Some(setting))
+    }
+
     #[must_use]
     pub fn vencord_names(&self) -> Vec<&str> {
         if self.vencord.is_empty() {
@@ -165,11 +215,6 @@ impl Toggle {
         } else {
             self.vencord.iter().map(String::as_str).collect()
         }
-    }
-
-    #[must_use]
-    pub fn explained(&self) -> String {
-        format!("{} {}", self.description, self.shows)
     }
 }
 

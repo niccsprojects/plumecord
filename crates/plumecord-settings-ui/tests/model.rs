@@ -6,7 +6,7 @@ use common::{index, installed, module, plugin};
 use plumecord_manifest::{Grant, Risk};
 use plumecord_settings_ui::model::{
     ACCOUNT_RISK_WARNING, Call, PluginView, Snapshot, Target, ToggleRow, ToggleState, calls, cards,
-    count_label, exceeds, joined, page, plugin_about, risk_label, third_party, version_line,
+    exceeds, joined, page, risk_label, third_party, version_line,
 };
 
 fn row<'a>(rows: &'a [ToggleRow], id: &str) -> &'a ToggleRow {
@@ -311,7 +311,7 @@ fn third_party_lists_only_unmapped_plugins() {
 fn own_copy(name: &str, on: bool) -> PluginView {
     PluginView {
         bundled: false,
-        has_settings: true,
+        settings: ["theme".to_owned()].into(),
         ..plugin(name, on, &[Grant::DiscordWrite])
     }
 }
@@ -336,7 +336,7 @@ fn replaced_bundled_plugin_is_listed_as_the_users_copy() {
         replaced.state,
         ToggleState::Blocked("Replaced by your own copy, see Plugins".to_owned())
     );
-    assert!(!replaced.enabled && !replaced.has_settings);
+    assert!(!replaced.enabled && replaced.settings.is_empty());
     assert_eq!(row(&rows, "ClearUrls").state, ToggleState::Off);
     let cards = cards(&snapshot, "");
     assert_eq!((cards[1].on, cards[1].unavailable), (0, 1));
@@ -378,6 +378,14 @@ fn module_rows_prefer_the_bundled_entry() {
 }
 
 #[test]
+fn row_keeps_its_description_and_about_apart() {
+    let rows = rows(&installed(), "privacy-shield");
+    let row = row(&rows, "NoTelemetry");
+    assert_eq!(row.description, "Stops analytics events");
+    assert_eq!(row.about, "Nothing on screen, from the moment it is on");
+}
+
+#[test]
 fn row_info_lists_risks_then_credit() {
     let rows = rows(&installed(), "privacy-shield");
     assert_eq!(
@@ -401,4 +409,38 @@ fn version_line_never_ends_in_an_empty_by() {
         joined(&["", "Version 0.1.0", " ", "Reads data"]),
         "Version 0.1.0 \u{b7} Reads data"
     );
+}
+
+#[test]
+fn a_setting_shows_only_with_the_toggles_that_name_it() {
+    let view = module(
+        "message-actions",
+        true,
+        &[("QuickReply", true), ("ReadAll", false)],
+    );
+    let mut index = index();
+    let module = index
+        .modules
+        .iter_mut()
+        .find(|module| module.id.as_str() == "message-actions")
+        .unwrap();
+    module.toggles[0].settings = vec!["prefix".to_owned()];
+    let plugins = [PluginView {
+        settings: ["prefix".to_owned(), "shared".to_owned()].into(),
+        ..view
+    }];
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &plugins,
+    };
+    let rows = page(&snapshot, "message-actions", "").unwrap();
+    let keys = |id: &str| {
+        row(&rows, id)
+            .settings
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys("QuickReply"), ["prefix", "shared"]);
+    assert_eq!(keys("ReadAll"), ["shared"]);
 }

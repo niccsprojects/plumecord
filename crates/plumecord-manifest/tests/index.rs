@@ -10,7 +10,7 @@ fn module(id: &str, toggles: &[(&str, Option<&str>)]) -> Module {
     for (toggle, plugin) in toggles {
         let _ = write!(
             text,
-            "\n[[toggle]]\nid = \"{toggle}\"\ntitle = \"T\"\ndescription = \"A toggle used in tests.\"\n\
+            "\n[[toggle]]\nid = \"{toggle}\"\ntitle = \"T\"\ndescription = \"A toggle used in tests\"\n\
              shows = \"Nowhere, it only exists in tests.\"\n\
              risk = [\"cosmetic\"]\ndefault = false\nstatus = \"shipped\"\n"
         );
@@ -124,7 +124,7 @@ fn aliased(id: &str, toggle: &str, vencord: &str) -> Module {
     parse(&format!(
         "id = \"{id}\"\nname = \"{id}\"\nsummary = \"About {id}\"\ntier = \"P1\"\n\
          version = \"1.0.0\"\nauthors = []\n\n[[toggle]]\nid = \"{toggle}\"\ntitle = \"T\"\n\
-         description = \"A toggle used in tests.\"\nshows = \"Nowhere, it only exists in tests.\"\n\
+         description = \"A toggle used in tests\"\nshows = \"Nowhere, it only exists in tests.\"\n\
          risk = [\"cosmetic\"]\ndefault = false\nstatus = \"shipped\"\nvencord = [{vencord}]\n"
     ))
     .unwrap()

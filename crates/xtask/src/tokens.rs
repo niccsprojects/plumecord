@@ -23,10 +23,7 @@ pub fn mana_table(bytes: &[u8]) -> Option<Value> {
 }
 
 pub fn generate(exe: Option<&Path>) -> Result<(), XtaskError> {
-    let (exe, build) = match exe {
-        Some(exe) => (exe.to_path_buf(), build_of(exe)?),
-        None => newest_stable()?,
-    };
+    let (exe, build) = exe_and_build(exe)?;
     let bytes = fs::read(&exe).map_err(|source| XtaskError::Io {
         context: exe.display().to_string(),
         source,
@@ -60,6 +57,13 @@ pub(crate) fn write(out: &str, source: &str) -> Result<(), XtaskError> {
         )));
     }
     Ok(())
+}
+
+pub(crate) fn exe_and_build(exe: Option<&Path>) -> Result<(PathBuf, String), XtaskError> {
+    match exe {
+        Some(exe) => Ok((exe.to_path_buf(), build_of(exe)?)),
+        None => newest_stable(),
+    }
 }
 
 pub(crate) fn newest_stable() -> Result<(PathBuf, String), XtaskError> {

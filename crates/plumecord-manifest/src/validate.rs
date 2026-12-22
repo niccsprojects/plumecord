@@ -124,6 +124,7 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     {
         return Err(ManifestError::MissingShows(toggle.id.0.clone()));
     }
+    check_text(module)?;
     module.toggles.iter().try_for_each(check_risk)?;
     module.toggles.iter().try_for_each(check_import)?;
     module.toggles.iter().try_for_each(check_native)?;
@@ -211,6 +212,43 @@ fn is_excluded(name: &str) -> bool {
         .any(|excluded| exclusion_key(excluded).eq(exclusion_key(name)))
 }
 
+pub const SUMMARY_MAX: usize = 45;
+pub const DESCRIPTION_MAX: usize = 70;
+const SHOWS_MAX: usize = 200;
+
+fn check_text(module: &Module) -> Result<(), ManifestError> {
+    let over = |text: &str, most: usize| text.chars().count() > most;
+    let one_line = |text: &str| !text.contains(['\n', '\r']);
+    let wordy = |id: &str, problem| {
+        Err(ManifestError::Wordy {
+            id: id.to_owned(),
+            problem,
+        })
+    };
+    if over(&module.summary, SUMMARY_MAX) || !one_line(&module.summary) {
+        return wordy(
+            module.id.as_str(),
+            "needs a summary of one line and at most 45 characters",
+        );
+    }
+    for toggle in &module.toggles {
+        let id = toggle.id.as_str();
+        if over(&toggle.description, DESCRIPTION_MAX) || !one_line(&toggle.description) {
+            return wordy(
+                id,
+                "needs a description of one line and at most 70 characters",
+            );
+        }
+        if toggle.description.trim_end().ends_with('.') {
+            return wordy(id, "needs a description without a period at its end");
+        }
+        if over(&toggle.shows, SHOWS_MAX) {
+            return wordy(id, "needs a `shows` text of at most 200 characters");
+        }
+    }
+    Ok(())
+}
+
 const EXPLAINED_MIN: usize = 20;
 
 fn explains_itself(toggle: &Toggle) -> bool {
@@ -271,6 +309,9 @@ fn check_risk(toggle: &Toggle) -> Result<(), ManifestError> {
     }
     if toggle.risk.contains(&Risk::Cosmetic) && toggle.risk.len() > 1 {
         return Err(ManifestError::CosmeticMixed(id()));
+    }
+    if !toggle.outside_service && !toggle.risk.contains(&Risk::ThirdParty) {
+        return Err(ManifestError::OutsideService(id()));
     }
     let account_risk = toggle.risk.contains(&Risk::AccountRisk);
     if toggle.paid_unlock && (toggle.default || !account_risk) {

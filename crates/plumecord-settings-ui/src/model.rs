@@ -18,7 +18,7 @@ pub struct PluginView {
     pub grants: BTreeSet<Grant>,
     pub switches: BTreeMap<String, bool>,
     pub unavailable: BTreeMap<String, String>,
-    pub has_settings: bool,
+    pub settings: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,11 +59,13 @@ pub struct ToggleRow {
     pub id: String,
     pub title: String,
     pub description: String,
+    pub about: String,
     pub risks: Vec<Risk>,
     pub state: ToggleState,
     pub credit: Option<String>,
     pub confirm_on: bool,
-    pub has_settings: bool,
+    pub third_party: bool,
+    pub settings: BTreeSet<String>,
     pub enabled: bool,
     pub built_in: bool,
     pub target: Target,
@@ -72,15 +74,18 @@ pub struct ToggleRow {
 impl ToggleRow {
     #[must_use]
     pub fn info(&self) -> String {
-        info(self.risks.iter().copied(), self.credit.as_deref())
+        let risks: Vec<_> = self
+            .risks
+            .iter()
+            .copied()
+            .filter(|risk| *risk != Risk::ThirdParty || self.third_party)
+            .map(risk_label)
+            .collect();
+        joined(&[
+            &risks.join(", "),
+            self.credit.as_deref().unwrap_or_default(),
+        ])
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginAbout {
-    pub title: String,
-    pub info: String,
-    pub credited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,16 +200,6 @@ pub fn joined(parts: &[&str]) -> String {
         .join(" \u{b7} ")
 }
 
-fn info(risks: impl Iterator<Item = Risk>, credit: Option<&str>) -> String {
-    let risks = risks.map(risk_label).collect::<Vec<_>>().join(", ");
-    joined(&[&risks, credit.unwrap_or_default()])
-}
-
-#[must_use]
-pub fn count_label(on: usize, total: usize) -> String {
-    format!("{on} / {total}")
-}
-
 fn filled(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
 }
@@ -219,43 +214,25 @@ pub fn version_line(version: Option<&str>, author: Option<&str>) -> String {
     }
 }
 
-#[must_use]
-pub fn plugin_about(index: &Index, plugin: &str) -> Option<PluginAbout> {
-    if let Some((_, toggle)) = index.toggle_for_plugin(plugin) {
-        let credit = toggle.upstream.as_ref().map(credit);
-        return Some(PluginAbout {
-            title: toggle.title.clone(),
-            info: info(toggle.risk.iter().copied(), credit.as_deref()),
-            credited: credit.is_some(),
-        });
-    }
-    let module = index
-        .modules
-        .iter()
-        .find(|module| module.id.as_str() == plugin)?;
-    let risks: BTreeSet<Risk> = shipped(module)
-        .filter(|toggle| toggle.backend == Backend::Module)
-        .flat_map(|toggle| toggle.risk.iter().copied())
-        .collect();
-    Some(PluginAbout {
-        title: module.name.clone(),
-        info: info(risks.into_iter(), None),
-        credited: false,
-    })
-}
-
 fn row(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleRow {
     let (name, _) = backing(module, toggle);
     let view = snapshot.plugin(name).filter(|view| view.bundled);
     ToggleRow {
         id: toggle.id.0.clone(),
         title: toggle.title.clone(),
-        description: toggle.explained(),
+        description: toggle.description.clone(),
+        about: toggle.shows.clone(),
         risks: toggle.risk.iter().copied().collect(),
         state: state(snapshot, module, toggle),
         credit: toggle.upstream.as_ref().map(credit),
+        third_party: toggle.third_party(),
         confirm_on: toggle.risk.contains(&Risk::AccountRisk),
-        has_settings: view.is_some_and(|view| view.has_settings),
+        settings: view
+            .into_iter()
+            .flat_map(|view| &view.settings)
+            .filter(|key| module.shows_setting(toggle, key))
+            .cloned()
+            .collect(),
         enabled: view.is_some_and(|view| {
             (view.on || view.error.is_some())
                 && (toggle.backend != Backend::Module || switch_on(view, toggle))
@@ -276,11 +253,13 @@ fn built_in_row(module: &Module, toggle: &Toggle) -> ToggleRow {
         id: toggle.id.0.clone(),
         title: toggle.title.clone(),
         description: toggle.shows.clone(),
+        about: String::new(),
         risks: Vec::new(),
         state: ToggleState::Off,
         credit: None,
         confirm_on: false,
-        has_settings: false,
+        third_party: false,
+        settings: BTreeSet::new(),
         enabled: false,
         built_in: true,
         target: Target::ModuleSwitch {

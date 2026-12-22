@@ -13,7 +13,7 @@ fn manifest(id: &str, grants: &str, toggles: &str) -> String {
     )
 }
 
-const DESCRIPTION: &str = "Keeps Discord from tracking you.";
+const DESCRIPTION: &str = "Keeps Discord from tracking you";
 const SHOWS: &str = "Nothing on screen, from the moment it is on.";
 
 fn toggle(id: &str, body: &str) -> String {
@@ -401,16 +401,62 @@ fn shipped_toggle_needs_description_and_shows() {
     assert_eq!(shipped(DESCRIPTION, "                         "), missing);
     let module = shipped(DESCRIPTION, "In the chat bar, always").unwrap();
     assert_eq!(module.toggles[0].shows, "In the chat bar, always");
-    assert_eq!(
-        module.toggles[0].explained(),
-        format!("{DESCRIPTION} In the chat bar, always")
-    );
     let unlisted = manifest(
         "a",
         "",
         &cosmetic("Thing").replace(&format!("shows = \"{SHOWS}\"\n"), ""),
     );
     assert_eq!(parse(&unlisted), missing);
+}
+
+#[test]
+fn a_toggle_can_say_it_reaches_no_outside_service() {
+    let tagged = "risk = [\"third-party\"]\ndefault = false";
+    let module = single(tagged).unwrap();
+    assert!(module.toggles[0].third_party());
+    let module = single(&format!("{tagged}\noutside-service = false")).unwrap();
+    assert!(!module.toggles[0].third_party());
+    assert!(module.toggles[0].risk.contains(&Risk::ThirdParty));
+    let module = single("risk = [\"cosmetic\"]\ndefault = false").unwrap();
+    assert!(!module.toggles[0].third_party());
+    assert_eq!(
+        single("risk = [\"cosmetic\"]\ndefault = false\noutside-service = false"),
+        Err(ManifestError::OutsideService("Thing".into()))
+    );
+}
+
+#[test]
+fn texts_stay_short() {
+    let with = |from: &str, to: &str| {
+        parse(&manifest("a", "", &cosmetic("Thing")).replace(from, to)).map(drop)
+    };
+    let wordy = |id: &str, problem| {
+        Err(ManifestError::Wordy {
+            id: id.to_owned(),
+            problem,
+        })
+    };
+    let summary = "Keeps Discord from watching you";
+    let long = "needs a summary of one line and at most 45 characters";
+    assert_eq!(with(summary, &"ä".repeat(45)), Ok(()));
+    assert_eq!(with(summary, &"ä".repeat(46)), wordy("a", long));
+    assert_eq!(with(summary, "Two\\nlines"), wordy("a", long));
+    let long = "needs a description of one line and at most 70 characters";
+    assert_eq!(with(DESCRIPTION, &"ä".repeat(70)), Ok(()));
+    assert_eq!(with(DESCRIPTION, &"ä".repeat(71)), wordy("Thing", long));
+    assert_eq!(
+        with(DESCRIPTION, "Keeps Discord\\nfrom tracking you"),
+        wordy("Thing", long)
+    );
+    assert_eq!(
+        with(DESCRIPTION, "Keeps Discord from tracking you."),
+        wordy("Thing", "needs a description without a period at its end")
+    );
+    assert_eq!(with(SHOWS, &"ä".repeat(200)), Ok(()));
+    assert_eq!(
+        with(SHOWS, &"ä".repeat(201)),
+        wordy("Thing", "needs a `shows` text of at most 200 characters")
+    );
 }
 
 #[test]
@@ -749,6 +795,25 @@ fn toggle_grants_must_be_in_the_module() {
     assert_eq!(
         module.toggles[0].grants,
         Some(BTreeSet::from([Grant::Http]))
+    );
+}
+
+#[test]
+fn component_grants_follow_the_shipped_toggles() {
+    let shipped = granted(
+        "\"gateway\", \"http\"",
+        "risk = [\"third-party\"]\ndefault = false\ngrants = [\"http\"]",
+    )
+    .unwrap();
+    assert_eq!(shipped.component_grants(), BTreeSet::from([Grant::Http]));
+    let unscoped = granted(
+        "\"gateway\", \"http\"",
+        "risk = [\"reads-data\", \"third-party\"]\ndefault = false",
+    )
+    .unwrap();
+    assert_eq!(
+        unscoped.component_grants(),
+        BTreeSet::from([Grant::Gateway, Grant::Http])
     );
 }
 

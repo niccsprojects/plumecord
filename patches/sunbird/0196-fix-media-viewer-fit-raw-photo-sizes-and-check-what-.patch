@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:56:01 +0100
+Subject: [PATCH] fix(media-viewer): fit raw photo sizes and check what discord
+ hands over
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/mosaic.rs          | 42 ++++++++++++++++---
+ crates/runtime-desktop/src/original_images.rs |  8 ++--
+ crates/runtime-desktop/src/voice_download.rs  | 11 +++--
+ crates/sigs/src/locate/mosaic.rs              | 31 +++++++++++---
+ 4 files changed, 75 insertions(+), 17 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/mosaic.rs b/crates/runtime-desktop/src/mosaic.rs
+index 87b624ad..e1df2de4 100644
+--- a/crates/runtime-desktop/src/mosaic.rs
++++ b/crates/runtime-desktop/src/mosaic.rs
+@@ -144,6 +144,11 @@ fn filler(row: f32, media: f32) -> Option<f32> {
+    (rest > 0.0).then_some(rest)
+ }
+ 
++fn fitted((media, height): (f32, f32), row: f32, tallest: f32) -> (f32, f32) {
++   let scale = (row / media).min(tallest / height).min(1.0);
++   (media * scale, height * scale)
++}
++
+ unsafe fn rows(alloc: HostAllocFn, width: f32, sizes: &[(f32, f32)]) -> Option<List> {
+    let usable = |px: f32| px.is_finite() && px >= 1.0;
+    if !usable(width) || !sizes.iter().all(|&(w, h)| usable(w) && usable(h)) {
+@@ -180,6 +185,7 @@ unsafe fn one_per_row(args: *const u8, media: *const u8, count: usize) -> Option
+    let width = f32::from_ne_bytes(unsafe { args.add(found.width).cast::<[u8; 4]>().read() });
+    let sizes = (0..count)
+       .map(|at| unsafe { size(args, media.add(at * found.attachment)) })
++      .map(|size| fitted(size, width, found.tallest))
+       .collect::<Vec<_>>();
+    unsafe { rows(alloc, width, &sizes) }
+ }
+@@ -228,7 +234,7 @@ unsafe extern "C" fn tile_detour(
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::alloc::Layout;
++   use stand_in::leyline;
+ 
+    use super::*;
+ 
+@@ -236,21 +242,47 @@ mod tests {
+       std::ptr::null_mut()
+    }
+ 
++   fn drawn(list: List) -> Vec<leyline::DrawnRow> {
++      let rows = unsafe { leyline::rows_draw(list.ptr, list.len) };
++      unsafe { leyline::rows_drop(list.cap, list.ptr, list.len) };
++      assert_eq!(leyline::audit(), Vec::<String>::new());
++      rows
++   }
++
+    #[test]
+    fn every_attachment_gets_its_own_row_at_its_own_size() {
+-      let rows = unsafe { rows(alloc, 550.0, &[(200.0, 350.0), (550.0, 300.0)]) }.unwrap();
+-      assert_eq!(read(rows), [
++      let rows = unsafe { rows(leyline::alloc, 550.0, &[(200.0, 350.0), (550.0, 300.0)]) };
++      assert_eq!(drawn(rows.unwrap()), [
+          (350.0, KEEP_ASPECT, vec![(vec![0], 200.0), (vec![], 346.0)]),
+          (300.0, KEEP_ASPECT, vec![(vec![1], 550.0)]),
+       ]);
+    }
+ 
++   #[test]
++   fn discord_frees_every_row_it_is_given() {
++      for count in 2..=MOST {
++         let sizes = vec![(157.5, 350.0); count];
++         let rows = unsafe { rows(leyline::alloc, 550.0, &sizes) }.unwrap();
++         assert_eq!(drawn(rows).len(), count);
++      }
++   }
++
++   #[test]
++   fn a_raw_photo_size_is_fitted_like_a_lone_image() {
++      assert_eq!(fitted((1080.0, 2400.0), 550.0, 350.0), (157.5, 350.0));
++      assert_eq!(fitted((1920.0, 1080.0), 550.0, 350.0), (550.0, 309.375));
++      assert_eq!(fitted((157.5, 350.0), 550.0, 350.0), (157.5, 350.0));
++      assert_eq!(fitted((80.0, 40.0), 550.0, 350.0), (80.0, 40.0));
++   }
++
+    #[test]
+    fn an_unknown_size_keeps_discords_grid() {
+       for size in [(0.0, 300.0), (200.0, f32::NAN), (f32::INFINITY, 1.0)] {
+-         assert!(unsafe { rows(alloc, 550.0, &[(200.0, 200.0), size]) }.is_none());
++         let size = fitted(size, 550.0, 350.0);
++         assert!(unsafe { rows(leyline::alloc, 550.0, &[(200.0, 200.0), size]) }.is_none());
+       }
+-      assert!(unsafe { rows(alloc, 0.0, &[(200.0, 200.0)]) }.is_none());
++      assert!(unsafe { rows(leyline::alloc, 0.0, &[(200.0, 200.0)]) }.is_none());
++      assert_eq!(leyline::audit(), Vec::<String>::new());
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/original_images.rs b/crates/runtime-desktop/src/original_images.rs
+index 9b6a3ed7..33f1d0fb 100644
+--- a/crates/runtime-desktop/src/original_images.rs
++++ b/crates/runtime-desktop/src/original_images.rs
+@@ -133,17 +133,19 @@ unsafe fn rewrite(out: *mut u8) {
+    if out.is_null() {
+       return;
+    }
+-   let (ptr, len) = unsafe {
++   let (cap, ptr, len) = unsafe {
+       (
++         out.cast::<[u8; WORD]>().read(),
+          out.add(WORD).cast::<[u8; WORD]>().read(),
+          out.add(2 * WORD).cast::<[u8; WORD]>().read(),
+       )
+    };
+-   let (ptr, len) = (
++   let (cap, ptr, len) = (
++      usize::from_ne_bytes(cap),
+       usize::from_ne_bytes(ptr) as *const u8,
+       usize::from_ne_bytes(len),
+    );
+-   if ptr.is_null() || len > MAX_URL {
++   if ptr.is_null() || len > MAX_URL || cap < len || isize::try_from(cap).is_err() {
+       return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+diff --git a/crates/runtime-desktop/src/voice_download.rs b/crates/runtime-desktop/src/voice_download.rs
+index daea50bf..a139c289 100644
+--- a/crates/runtime-desktop/src/voice_download.rs
++++ b/crates/runtime-desktop/src/voice_download.rs
+@@ -38,6 +38,7 @@ const HOSTS: [&str; 2] = [
+ const MAX_URL: usize = 4096;
+ const MAX_KNOWN: usize = 512;
+ const ARC_TEXT: usize = 2 * size_of::<usize>();
++const ALIGN: usize = align_of::<usize>();
+ const POSITION_ABSOLUTE: u8 = 1;
+ const ALIGN_CENTER: u8 = 4;
+ const LEFT: usize = 3;
+@@ -103,18 +104,20 @@ fn icon() -> Option<&'static str> {
+ unsafe fn shared_text(field: *const u8) -> Option<String> {
+    let (text, len) = unsafe {
+       (
+-         field.cast::<*const u8>().read_unaligned(),
++         field.cast::<usize>().read_unaligned(),
+          field
+             .add(size_of::<usize>())
+             .cast::<usize>()
+             .read_unaligned(),
+       )
+    };
+-   if text.is_null() || len > MAX_URL {
++   if text == 0 || !text.is_multiple_of(ALIGN) || !(1..=MAX_URL).contains(&len) {
+       return None;
+    }
+-   let bytes = unsafe { std::slice::from_raw_parts(text.add(ARC_TEXT), len) };
+-   std::str::from_utf8(bytes).ok().map(str::to_owned)
++   let bytes = phoenix_hook::x86::read_memory(text + ARC_TEXT, len)?;
++   String::from_utf8(bytes)
++      .ok()
++      .filter(|text| text.len() == len)
+ }
+ 
+ fn recording(texts: &[String]) -> Option<&str> {
+diff --git a/crates/sigs/src/locate/mosaic.rs b/crates/sigs/src/locate/mosaic.rs
+index 2547b4ed..0d0b410d 100644
+--- a/crates/sigs/src/locate/mosaic.rs
++++ b/crates/sigs/src/locate/mosaic.rs
+@@ -30,6 +30,7 @@ pub struct Mosaic {
+    pub width:      usize,
+    pub attachment: usize,
+    pub radius:     f32,
++   pub tallest:    f32,
+ }
+ 
+ pub fn mosaic(ix: &Index<'_>) -> Found<Mosaic> {
+@@ -90,6 +91,25 @@ pub fn mosaic(ix: &Index<'_>) -> Found<Mosaic> {
+             })
+       })
+       .one("lone media size")?;
++   let tallest = crate::only(
++      insns(ix, &size)
++         .iter()
++         .filter(|insn| {
++            insn.mnemonic() == Mnemonic::Movss
++               && insn.op0_register() == Register::XMM3
++               && insn.is_ip_rel_memory_operand()
++         })
++         .filter_map(|insn| usize::try_from(insn.ip_rel_memory_address()).ok())
++         .collect(),
++      "lone media height limit",
++   )?;
++   let tallest = ix
++      .image
++      .read(tallest, size_of::<f32>())
++      .and_then(|bytes| bytes.try_into().ok())
++      .map(f32::from_le_bytes)
++      .filter(|px| (100.0..2000.0).contains(px))
++      .ok_or("lone media height limit is no pixel count")?;
+    let radius = crate::only(
+       insns(ix, &grid)
+          .iter()
+@@ -104,12 +124,13 @@ pub fn mosaic(ix: &Index<'_>) -> Found<Mosaic> {
+       "lone media corner radius",
+    )?;
+    Ok(Mosaic {
+-      layout:     layout.start,
+-      size:       size.start,
+-      tile:       tile.start,
+-      width:      usize::try_from(width).map_err(|err| err.to_string())?,
++      layout: layout.start,
++      size: size.start,
++      tile: tile.start,
++      width: usize::try_from(width).map_err(|err| err.to_string())?,
+       attachment: usize::try_from(attachment).map_err(|err| err.to_string())?,
+-      radius:     f32::from_bits(radius),
++      radius: f32::from_bits(radius),
++      tallest,
+    })
+ }
+ 

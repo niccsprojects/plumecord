@@ -33,10 +33,21 @@ const BLACK: Color = Color::rgb(0, 0, 0);
 
 const TINTS: [f32; 8] = [SURFACES, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95];
 
-const ACCENT_TINTS: [&str; 3] = [
+const ACCENT_TINTS: [&str; 14] = [
     "mention-background",
     "message-highlight-background-default",
     "message-highlight-background-hover",
+    "reaction-background-reacted-default",
+    "reaction-background-reacted-hover",
+    "togglebutton-background-selected",
+    "togglebutton-background-selected-hover",
+    "togglebutton-border-active",
+    "polls-voted-fill",
+    "datepicker-range-background-default",
+    "datepicker-range-background-hover",
+    "standard-tab-gradient-inner-ring",
+    "standard-tab-gradient-outer-ring",
+    "background-code",
 ];
 
 pub(crate) fn index(name: &str) -> Option<usize> {
@@ -68,6 +79,11 @@ pub fn resolve(theme: &Theme) -> [u32; TOKENS.len()] {
         Base::Light => &LIGHT,
     };
     let mut table = *base;
+    let toward = if theme.base == Some(Base::Light) {
+        BLACK
+    } else {
+        Color::WHITE
+    };
     let palette = |key: &str| theme.colors.get(&format!("palette.{key}")).copied();
     if let Some(background) = palette("background") {
         let anchor = token(base, "chat-background-default");
@@ -87,11 +103,6 @@ pub fn resolve(theme: &Theme) -> [u32; TOKENS.len()] {
     }
     if let Some(text) = palette("text") {
         let background = token(&table, "chat-background-default").with_alpha(255);
-        let toward = if theme.base == Some(Base::Light) {
-            BLACK
-        } else {
-            Color::WHITE
-        };
         set(&mut table, tokens_of("palette.text"), text);
         set(
             &mut table,
@@ -108,6 +119,11 @@ pub fn resolve(theme: &Theme) -> [u32; TOKENS.len()] {
         for name in ACCENT_TINTS {
             set(&mut table, &[name], accent.with_alpha(token(base, name).a));
         }
+        set(
+            &mut table,
+            &["reaction-text-reacted-default"],
+            accent.mix(toward, 0.4),
+        );
     }
     if let Some(border) = palette("border") {
         set(&mut table, tokens_of("palette.border"), border);

@@ -67,7 +67,7 @@ pub fn settings() -> Vec<Spec> {
         spec(
             METHOD,
             "Anonymising method",
-            "How uploaded file names are generated",
+            "How the new name is made",
             Kind::Select(Select {
                 options: METHODS
                     .iter()
@@ -82,26 +82,25 @@ pub fn settings() -> Vec<Spec> {
         spec(
             LENGTH,
             "Random characters length",
-            "Length of the random name when using random characters (1 to 32)",
+            "For random names, from 1 to 32",
             Kind::Number(DEFAULT_LENGTH),
         ),
         spec(
             CONSISTENT,
             "Consistent name",
-            "File name used when the consistent method is selected",
+            "For the consistent method",
             Kind::Text(DEFAULT_NAME.to_owned()),
         ),
         spec(
             PREFIX,
             "Prefix",
-            "Optional prefix added before the generated name",
+            "Goes before the new name",
             Kind::Text(String::new()),
         ),
         spec(
             DATE_FORMAT,
             "Date format",
-            "Name used when the timestamp method is selected, in local time. %Y year, %m month, \
-             %d day, %H hour, %M minute, %S second",
+            "Like %Y-%m-%d_%H-%M-%S, in your local time",
             Kind::Text(DEFAULT_DATE_FORMAT.to_owned()),
         ),
     ]

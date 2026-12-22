@@ -69,7 +69,7 @@ pub enum Command {
     ImportReport(ImportReportArgs),
     #[command(about = "Regenerate Phoenix's token table from an installed Discord")]
     PhoenixTokens(PhoenixTokensArgs),
-    #[command(about = "Regenerate the emoji name table from EmojiReplace and an installed Discord")]
+    #[command(about = "Regenerate the emoji name table from an installed Discord")]
     EmojiNames(EmojiNamesArgs),
     #[command(about = "Write the probe themes that label every theme area, and print the legend")]
     ThemeProbe(ThemeProbeArgs),
@@ -127,8 +127,6 @@ pub struct ThemeCompileArgs {
 
 #[derive(Debug, Args)]
 pub struct EmojiNamesArgs {
-    #[arg(long, help = "A checkout of mwittrien/BetterDiscordAddons")]
-    pub from: PathBuf,
     #[arg(
         long,
         help = "Read this Discord.exe instead of the newest installed Stable"
@@ -509,7 +507,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Bench(args) => bench::run(args),
         Command::ImportReport(args) => import::report(args.from.as_deref()),
         Command::PhoenixTokens(args) => tokens::generate(args.exe.as_deref()),
-        Command::EmojiNames(args) => emoji::generate(&args.from, args.exe.as_deref()),
+        Command::EmojiNames(args) => emoji::generate(args.exe.as_deref()),
         Command::ThemeProbe(args) => probe::theme_probe(&args.out),
         Command::ThemeCompile(args) => probe::theme_compile(&args.file, args.look.as_deref()),
         Command::Discord(command) => discord::run(command),

@@ -281,7 +281,7 @@ module! {
                     vec![spec(
                         SHOW_BLOCKED,
                         "Show what was blocked",
-                        "What Privacy Shield kept from Discord and out of links since Discord started, with totals since install. The list stays on this device",
+                        "Since Discord started, plus totals. The list stays on this PC",
                         Kind::Button(None),
                     )],
                 ]

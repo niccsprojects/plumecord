@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:46:11 +0100
+Subject: [PATCH] fix(settings): name switches without a label and calm the
+ titles
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui.rs         | 26 +++++-
+ crates/runtime-desktop/src/gpui/general.rs |  6 +-
+ crates/runtime-desktop/src/gpui/hosted.rs  | 98 ++++++++++++++++++----
+ crates/runtime-desktop/src/gpui/modules.rs |  4 +-
+ crates/sigs/src/locate/hosted/switch.rs    | 54 ++++++------
+ plugins/emoji-replace/src/lib.rs           |  7 +-
+ 6 files changed, 140 insertions(+), 55 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 267100f3..0a49fc63 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1515,7 +1515,7 @@ impl Builder {
+          self.theme.strong,
+          self.px(PAGE_TITLE_PX),
+          self.px(30.0),
+-         Some(600.0),
++         Some(500.0),
+       )
+    }
+ 
+@@ -1623,10 +1623,28 @@ impl Builder {
+       Some(self.push_div(self.push_div(self.v_stack(8.0), header), card))
+    }
+ 
+-   fn value_setting(&self, title: &str, value: &str) -> RawDiv {
++   fn note_setting(&self, title: &str, note: &str) -> RawDiv {
+       self
+-         .setting_text(title, Some(value))
+-         .unwrap_or_else(|| self.text_block(title, value))
++         .setting_text(title, Some(note))
++         .unwrap_or_else(|| self.text_block(title, note))
++   }
++
++   fn value_setting(&self, title: &str, value: &str) -> RawDiv {
++      let (Some(mut title_div), Some(mut value_div)) = (
++         self.setting_text(title, None),
++         self.text_line(value, self.theme.text, ROW_TITLE_PX),
++      ) else {
++         return self.text_block(title, value);
++      };
++      self.style_div(&mut title_div, keep_width);
++      self.style_div(&mut value_div, |s| {
++         s.length(s.at.min_size[0], gpui_px(0.0));
++         s.float(s.at.flex_shrink, 1.0);
++      });
++      let height = self.px(30.0);
++      let mut row = self.h_row(ROW_GAP_PX, true);
++      self.style_div(&mut row, |s| s.length(s.at.min_size[1], height));
++      self.push_div(self.push_div(row, title_div), value_div)
+    }
+ 
+    fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index d7962990..37deb867 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -28,9 +28,9 @@ const SECTION_GAP_PX: f32 = 40.0;
+ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
+    let mut sections = b.v_stack(SECTION_GAP_PX);
+    for (title, rows) in [
+-      ("Developer", developer_rows(b)),
+       ("Startup", startup_rows(b)),
+       ("Import", import_rows(b)),
++      ("Developer", developer_rows(b)),
+    ] {
+       sections = b.push_div(sections, b.section(title, rows));
+    }
+@@ -178,7 +178,7 @@ fn startup_rows(b: &Builder) -> Vec<RawDiv> {
+          .map(|patch| patch.name)
+          .collect::<Vec<_>>()
+          .join(", ");
+-      rows.push(b.value_setting(
++      rows.push(b.note_setting(
+          "Patch Health",
+          &format!(
+             "Off on this Discord build: {names}"
+@@ -466,7 +466,7 @@ fn discord_updates_row(b: &Builder, hold: &plumecord_discovery::hold::HoldState)
+          Action::UpdateDiscord,
+       )
+    } else {
+-      b.value_setting("Discord updates", &line)
++      b.note_setting("Discord updates", &line)
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/gpui/hosted.rs b/crates/runtime-desktop/src/gpui/hosted.rs
+index f77854f0..6c02e09c 100644
+--- a/crates/runtime-desktop/src/gpui/hosted.rs
++++ b/crates/runtime-desktop/src/gpui/hosted.rs
+@@ -374,10 +374,28 @@ pub(super) fn checkbox_rc(
+ type SwitchNewFn = unsafe extern "C" fn(*mut Raw, *const u8, usize, bool) -> *mut Raw;
+ 
+ struct SwitchSymbols {
+-   new:       SwitchNewFn,
+-   into_any:  IntoAnyFn,
++   new:      SwitchNewFn,
++   into_any: IntoAnyFn,
++   fields:   SwitchFields,
++}
++
++struct SwitchFields {
+    on_change: usize,
+-   label:     Option<usize>,
++   name:      Option<usize>,
++}
++
++impl SwitchFields {
++   fn fill(&self, raw: &mut Raw, name: &str, rc_ptr: *mut RcInner, vtbl: *const RcFnVtbl) {
++      const UNSET: u8 = 0xFF;
++      if let Some(at) = self.name
++         && !name.is_empty()
++         && raw.bytes().get(at) == Some(&UNSET)
++      {
++         raw.put(at, SharedString::from_str(name));
++      }
++      raw.put(self.on_change, rc_ptr);
++      raw.put(self.on_change + 8, vtbl);
++   }
+ }
+ 
+ static SWITCH: OnceLock<SwitchSymbols> = OnceLock::new();
+@@ -401,10 +419,12 @@ fn locate_switch(ix: &crate::located::LazyIndex<'_>) {
+    };
+    let symbols = unsafe {
+       SwitchSymbols {
+-         new:       std::mem::transmute::<usize, SwitchNewFn>(found.new),
+-         into_any:  std::mem::transmute::<usize, IntoAnyFn>(found.into_any),
+-         on_change: found.on_change,
+-         label:     found.label,
++         new:      std::mem::transmute::<usize, SwitchNewFn>(found.new),
++         into_any: std::mem::transmute::<usize, IntoAnyFn>(found.into_any),
++         fields:   SwitchFields {
++            on_change: found.on_change,
++            name:      found.name,
++         },
+       }
+    };
+    let _ = SWITCH.set(symbols);
+@@ -422,20 +442,12 @@ pub(super) fn switch_rc(
+    vtbl: *const RcFnVtbl,
+    rc_ptr: *mut RcInner,
+ ) -> Option<RawAnyElement> {
+-   const UNSET: u8 = 0xFF;
+    let found = SWITCH.get()?;
+    let sym = SYMBOLS.get()?;
+    let id = intern(id);
+    let mut raw = Raw::zeroed();
+    unsafe { (found.new)(&raw mut raw, id.as_ptr(), id.len(), checked) };
+-   if let Some(label) = found.label
+-      && !name.is_empty()
+-      && raw.bytes().get(label) == Some(&UNSET)
+-   {
+-      raw.put(label, SharedString::from_str(name));
+-   }
+-   raw.put(found.on_change, rc_ptr);
+-   raw.put(found.on_change + 8, vtbl);
++   found.fields.fill(&mut raw, name, rc_ptr, vtbl);
+    let mut out = MaybeUninit::<RawAnyElement>::uninit();
+    unsafe {
+       (found.into_any)(out.as_mut_ptr(), &raw mut raw, sym.caller_loc);
+@@ -809,3 +821,57 @@ pub fn segmented(
+       Some(out.assume_init())
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use std::ptr;
++
++   use super::{
++      Raw,
++      SharedString,
++      SwitchFields,
++   };
++
++   const LABEL: usize = 0x98;
++   const NAME: usize = 0x218;
++   const ON_CHANGE: usize = 0x248;
++   const SIZE: usize = 0x260;
++
++   fn filled(name: &str, at: Option<usize>) -> Raw {
++      let mut raw = Raw::zeroed();
++      for field in [LABEL, NAME] {
++         raw.put(field, 0xFF_u8);
++      }
++      let fields = SwitchFields {
++         on_change: ON_CHANGE,
++         name:      at,
++      };
++      fields.fill(&mut raw, name, ptr::dangling_mut(), ptr::dangling());
++      raw
++   }
++
++   #[test]
++   fn a_switch_gets_a_name_and_no_label() {
++      let raw = filled("Themes", Some(NAME));
++      let changed: Vec<usize> = (0..SIZE).filter(|&at| raw.bytes()[at] != 0).collect();
++      assert!(
++         changed
++            .iter()
++            .all(|at| *at == LABEL || (NAME..NAME + 24).contains(at) || *at >= ON_CHANGE)
++      );
++      assert_eq!(raw.bytes()[LABEL], 0xFF);
++      let text = unsafe {
++         let (text, len) = SharedString::text_at(raw.as_ptr().add(NAME)).unwrap();
++         std::slice::from_raw_parts(text, len)
++      };
++      assert_eq!(text, b"Themes");
++   }
++
++   #[test]
++   fn a_build_without_the_name_field_gets_no_text() {
++      for raw in [filled("Themes", None), filled("", Some(NAME))] {
++         assert_eq!((raw.bytes()[LABEL], raw.bytes()[NAME]), (0xFF, 0xFF));
++         assert_ne!(raw.bytes()[ON_CHANGE..ON_CHANGE + 16], [0; 16]);
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+index 064f7fb4..1aaaaa8a 100644
+--- a/crates/runtime-desktop/src/gpui/modules.rs
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -24,7 +24,6 @@ use plumecord_manifest::{
+    Grant,
+    Index,
+    Module,
+-   Risk,
+ };
+ use plumecord_settings_ui::{
+    model::{
+@@ -542,7 +541,7 @@ fn toggle_text(b: &Builder, row: &ToggleRow) -> RawDiv {
+       return b.text_block(&row.title, note(row));
+    };
+    let mut head = b.push_div(b.h_row(8.0, false), shrink(b, title));
+-   if row.risks.contains(&Risk::ThirdParty)
++   if row.third_party
+       && let Some(tag) = b.tag("Third-party")
+    {
+       head = b.push_div(head, tag);
+@@ -697,6 +696,7 @@ mod tests {
+             },
+             credit: None,
+             confirm_on: false,
++            third_party: false,
+             settings: BTreeSet::new(),
+             enabled: !built_in,
+             built_in,
+diff --git a/crates/sigs/src/locate/hosted/switch.rs b/crates/sigs/src/locate/hosted/switch.rs
+index 0a0bdba8..b27d84b6 100644
+--- a/crates/sigs/src/locate/hosted/switch.rs
++++ b/crates/sigs/src/locate/hosted/switch.rs
+@@ -17,7 +17,6 @@ use crate::{
+       gpui_layout::handler_store,
+       hosted::{
+          checkbox::{
+-            Site,
+             names,
+             slotted,
+          },
+@@ -25,6 +24,7 @@ use crate::{
+          into_any,
+          is_addr,
+       },
++      copies,
+       regs_of,
+    },
+ };
+@@ -34,6 +34,7 @@ const ANCHORS: [&[u8]; 3] = [
+    b"devtools-slayer-storefront-nitro-override",
+    b"devtools-slayer-storefront-self-activity",
+ ];
++const NAMED: &[u8] = b"sharing-popout-switch";
+ const NAMES: [&[u8]; 2] = [b"leyline::hosted::Switch", b"mana_html::hosted::Switch"];
+ 
+ #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+@@ -41,7 +42,7 @@ pub struct Switch {
+    pub new:       usize,
+    pub into_any:  usize,
+    pub on_change: usize,
+-   pub label:     Option<usize>,
++   pub name:      Option<usize>,
+    pub size:      usize,
+ }
+ 
+@@ -109,35 +110,38 @@ fn read(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Switch>> {
+       new,
+       into_any,
+       on_change,
+-      label: calls[made + 1..set].iter().find_map(|call| label_field(ix, call, size)),
++      name: name_field(ix, new, size),
+       size,
+    }))
+ }
+ 
+-fn label_field(ix: &Index<'_>, site: &Site, size: usize) -> Option<usize> {
+-   const HEAD: usize = 16;
++fn name_field(ix: &Index<'_>, new: usize, size: usize) -> Option<usize> {
+    const STRING: usize = 24;
+-   if !matches!(site.call.args[..2], [Val::Stack(_), Val::Stack(_)])
+-      || !matches!(site.slot, Val::Stack(_))
+-   {
+-      return None;
+-   }
+-   let this = ix.isa.slot_arg(0)?;
+-   let steps = ix.func(site.call.callee).ok()?.steps();
+-   steps
++   let (page, _, hit) = anchored(ix, NAMED).ok()?;
++   let steps = page.flat_steps();
++   let regs = regs_of(ix, &steps);
++   let from = steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Addr { target, .. } if target == hit))?;
++   slotted(ix, &steps, &regs, from)
+       .iter()
+-      .take(HEAD)
+-      .take_while(|step| !matches!(step.op, Op::Call(_)))
+-      .find_map(|step| {
+-         match step.op {
+-            Op::Load {
+-               base,
+-               offset,
+-               size: 1,
+-               ..
+-            } if base == this => usize::try_from(offset).ok(),
+-            _ => None,
+-         }
++      .skip_while(|call| call.call.callee != new)
++      .skip(1)
++      .take_while(|call| handler_store(ix, call.call.callee).is_none())
++      .find_map(|call| {
++         let this = ix.isa.slot_arg(0)?;
++         let setter = ix.func(call.call.callee).ok()?.steps();
++         let regs = regs_of(ix, &setter);
++         copies(ix, &setter, &regs)
++            .iter()
++            .any(|copied| copied.len == size)
++            .then_some(())?;
++         setter.iter().find_map(|step| {
++            match step.op {
++               Op::Offset { base, offset, .. } if base == this => usize::try_from(offset).ok(),
++               _ => None,
++            }
++         })
+       })
+       .filter(|field| field.is_multiple_of(align_of::<usize>()) && field + STRING <= size)
+ }
+diff --git a/plugins/emoji-replace/src/lib.rs b/plugins/emoji-replace/src/lib.rs
+index 9171dd6c..957cb44c 100644
+--- a/plugins/emoji-replace/src/lib.rs
++++ b/plugins/emoji-replace/src/lib.rs
+@@ -70,11 +70,8 @@ impl Plugin for EmojiReplace {
+    async fn init() -> Result<(), String> {
+       define(&[Spec {
+          key:         "set".to_owned(),
+-         title:       "Emoji set".to_owned(),
+-         description: Some(
+-            "Images load from mwittrien.github.io, a third-party site"
+-               .to_owned(),
+-         ),
++         title:       "Style".to_owned(),
++         description: None,
+          kind:        Kind::Select(Select {
+             options: SETS
+                .iter()
