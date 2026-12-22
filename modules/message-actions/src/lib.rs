@@ -1,4 +1,6 @@
 mod actions;
+mod files;
+mod transfer;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -7,7 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use actions::{Activity, Person, ROWS, Row, StatusButton};
 use plumecord_sdk::{Pacer, Status, Switchboard, Unavailable, retry_after_ms};
 use sunbird::plugin::discord::{Interceptor, Method, Request, Route, get, observe};
-use sunbird::plugin::entities::Body;
+use sunbird::plugin::entities::{Body, Message};
 use sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
 use sunbird::plugin::host::{now, sleep};
 use sunbird::plugin::json::Value as Json;
@@ -22,7 +24,7 @@ use sunbird_sdk::{Api, Event};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
-#[derive(Clone, Copy, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
     Copy,
     Presence,
@@ -31,6 +33,9 @@ enum Hook {
     Members,
     List,
     Profile,
+    Export,
+    Download,
+    CopyFile,
 }
 
 #[expect(
@@ -42,6 +47,8 @@ enum Held {
     Mention,
     Status(Vec<Subscription>),
     Colors(Interceptor),
+    Save(Action, Switch),
+    CopyFile(Action, Option<Switch>),
 }
 
 const GAP_MS: u64 = 1_000;
@@ -176,6 +183,15 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                 },
             )))
         }
+        Toggle::ExportMessages => {
+            transfer::export_row().map(|(row, switch)| Held::Save(row, switch))
+        }
+        Toggle::DownloadAllAttachments => {
+            transfer::download_row().map(|(row, switch)| Held::Save(row, switch))
+        }
+        Toggle::CopyFileContents => {
+            transfer::copy_button().map(|(row, beside)| Held::CopyFile(row, beside))
+        }
     }
 }
 
@@ -184,6 +200,7 @@ fn sync() -> Status {
     if !COPY_TOGGLES.into_iter().any(is_on) {
         COPY_ROW.take();
     }
+    transfer::sync();
     PEOPLE.with_borrow_mut(|people| {
         if !is_on(Toggle::CopyStatusUrls) {
             people.activities.clear();
@@ -428,13 +445,29 @@ module! {
     tags: Hook,
     impl Plugin for Module {
         async fn init() -> Result<(), String> {
-            host::define(Vec::new());
+            host::define(transfer::settings());
             host::report(&sync());
             Ok(())
         }
 
         async fn setting_changed(_key: String, _value: Value) {
             host::report(&sync());
+        }
+
+        async fn setting_pressed(key: String) {
+            if key == transfer::COPY_FRIENDS {
+                transfer::copy_friends().await;
+            }
+        }
+
+        fn action_visible(tag: Hook, message: &Message) -> bool {
+            tag == Hook::CopyFile && transfer::has_text_file(message)
+        }
+
+        async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+            if tag == Hook::CopyFile {
+                transfer::copy_text_file(message).await;
+            }
         }
 
         async fn account_switched(_user: u64) {
@@ -463,7 +496,7 @@ module! {
                         }
                     }
                 }
-                Hook::Copy | Hook::Profile => {}
+                _ => {}
             }
         }
 

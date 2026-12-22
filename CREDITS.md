@@ -76,6 +76,7 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Client theme | ClientTheme | Nuckyz |
 | Download voice messages | VoiceDownload | puv |
 | Full quality images | FixImagesQuality | Nuckyz, Vendicated |
+| Copy file contents | CopyFileContents | Obsidian, Nuckyz |
 | Full search context | FullSearchContext | Vendicated, Syncxv |
 | GIF descriptions | BetterGifAltText | Vendicated |
 | Image file names | ImageFilename | Vendicated |
@@ -95,6 +96,8 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Copy mention | CopyUserMention | Cortex, castdrian |
 | Copy profile colors | CopyProfileColors | Crxa, Cortex, gir0fa |
 | Copy status links | CopyStatusUrls | sadan |
+| Download all attachments | DownloadAllAttachments | dhopcs, ShaunLWM |
+| Export messages | ExportMessages | veygax, dat_insanity |
 | Message log window and ghost pings | MessageLoggerEnhanced | Syncxv, Key |
 | Turn off Discord's RPC server | NoRPC | Cynosphere |
 | Zip preview | ZipPreview | justjxke |

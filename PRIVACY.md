@@ -45,6 +45,8 @@ Some features ask Discord for things with your account that you would otherwise 
 - Installing a plugin by link contacts GitHub or the site in the link. Such a plugin can reach other services if you allow it in the dialog
 - Downloading a voice message opens Discord's file server in your browser
 - Pressing the eye beside a zip downloads that file from Discord's file server to list what is inside. Nothing is saved
+- Pressing the copy button beside a text file downloads that file from Discord's file server and copies its text. Nothing is saved
+- Download all attachments downloads the files of that message from Discord's file server, after you chose where to save them. Export message saves one message as text. Neither writes anything before you picked a place. Windows treats the saved files as downloads, except on drives that can't store that, such as FAT sticks
 
 ## What stays on your PC
 

@@ -1,6 +1,7 @@
 use crate::XtaskError;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const IDENTITY: [&str; 4] = [
     "-c",
@@ -64,15 +65,32 @@ pub(crate) fn list_patches(dir: &Path) -> Result<Vec<PathBuf>, XtaskError> {
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, XtaskError> {
-    let output = Command::new("git")
+    git_reading(dir, args, &[])
+}
+
+fn git_reading(dir: &Path, args: &[&str], input: &[u8]) -> Result<String, XtaskError> {
+    let mut child = Command::new("git")
         .args(IDENTITY)
         .args(["-c", "core.autocrlf=false"])
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(io_err("git"))?;
+    let sent = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(input));
+    let output = child.wait_with_output().map_err(io_err("git"))?;
     if output.status.success() {
+        sent.map_err(io_err("git"))?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
         Err(XtaskError::Git {
@@ -94,14 +112,17 @@ pub(crate) fn am(
     if patches.is_empty() {
         return Ok(());
     }
-    let files: Vec<String> = patches.iter().map(|p| p.display().to_string()).collect();
-    let mut args = vec!["am", "--3way"];
-    args.extend(files.iter().map(String::as_str));
-    git(dir, &args).map(drop).inspect_err(|_| {
-        if abort_on_failure {
-            let _ = git(dir, &["am", "--abort"]);
-        }
-    })
+    let mut series = Vec::new();
+    for path in patches {
+        series.extend(std::fs::read(path).map_err(io_err(path.display().to_string()))?);
+    }
+    git_reading(dir, &["am", "--3way"], &series)
+        .map(drop)
+        .inspect_err(|_| {
+            if abort_on_failure {
+                let _ = git(dir, &["am", "--abort"]);
+            }
+        })
 }
 
 struct Worktree {

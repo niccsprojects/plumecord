@@ -11,7 +11,9 @@ use plumecord_update::{
 };
 use semver::Version;
 
-use crate::discord::{CHECK_TIME, Current, Next, listed, next_release, run_bounded};
+use crate::discord::{
+    CHECK_TIME, Current, Next, Sigscan, build_sigscan, listed, next_release, run_bounded,
+};
 use crate::dist::{reset, supported_line};
 use crate::release::write_manifest;
 use crate::sunbird::{io_err, root};
@@ -229,6 +231,52 @@ fn located(tables: &Path) -> Result<Vec<(String, Vec<u8>)>, XtaskError> {
 }
 
 #[must_use]
+pub fn table_source(table: &[u8]) -> Option<String> {
+    let table: serde_json::Value = serde_json::from_slice(table).ok()?;
+    let (source, _) = table.pointer("/saved/key")?.as_str()?.rsplit_once(':')?;
+    Some(source.to_owned())
+}
+
+fn sources(dir: &Path, prefix: &str) -> Vec<(PathBuf, String)> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+        .filter_map(|entry| Some((entry.path(), table_source(&fs::read(entry.path()).ok()?)?)))
+        .collect()
+}
+
+pub fn ship_located(
+    sigscan: &mut Option<Sigscan>,
+    published: &Path,
+    exe: &Path,
+    tables: &Path,
+) -> Result<(), XtaskError> {
+    let shipped = sources(published, &format!("{TABLES}_2F"));
+    if shipped.is_empty() {
+        println!("The published release ships no locations, so none are added");
+        return Ok(());
+    }
+    if sigscan.is_none() {
+        *sigscan = Some(build_sigscan()?);
+    }
+    if let Some(sigscan) = sigscan {
+        sigscan.ship(exe, tables)?;
+    }
+    for (path, source) in sources(tables, "") {
+        if shipped.iter().all(|(_, known)| *known != source) {
+            println!(
+                "The locators changed since the published release, so {} stays out and the first start searches this Discord itself. Check out the published commit to ship it",
+                path.display()
+            );
+            fs::remove_file(&path).map_err(io_err(path.display().to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+#[must_use]
 pub fn check_result(code: Option<i32>, output: &str) -> Vec<String> {
     let named: Vec<String> = output
         .lines()
@@ -247,14 +295,9 @@ pub fn check_result(code: Option<i32>, output: &str) -> Vec<String> {
     }
 }
 
-pub fn launcher_check(
-    launcher: &Path,
-    exe: &Path,
-    tables: &Path,
-    log: &Path,
-) -> Result<Vec<String>, XtaskError> {
+pub fn launcher_check(launcher: &Path, exe: &Path, log: &Path) -> Result<Vec<String>, XtaskError> {
     let (status, output) = run_bounded(
-        Command::new(launcher).arg("--check").arg(exe).arg(tables),
+        Command::new(launcher).arg("--check").arg(exe),
         CHECK_TIME,
         log,
     )?;
@@ -415,6 +458,7 @@ pub fn compat_command(args: &CompatArgs) -> Result<(), XtaskError> {
     let release = out.join("release");
     let tables = out.join(TABLES);
     reset(&tables)?;
+    let mut sigscan = None;
     let (next, manifest) = compat(
         &args.from,
         &builds,
@@ -427,7 +471,11 @@ pub fn compat_command(args: &CompatArgs) -> Result<(), XtaskError> {
                 build.channel.name(),
                 build.version
             ));
-            launcher_check(launcher, &build.exe, &tables, &log)
+            let misses = launcher_check(launcher, &build.exe, &log)?;
+            if misses.is_empty() {
+                ship_located(&mut sigscan, &args.from, &build.exe, &tables)?;
+            }
+            Ok(misses)
         },
     )?;
     println!("Supported Discord builds: {}", supported_line(&next.builds));

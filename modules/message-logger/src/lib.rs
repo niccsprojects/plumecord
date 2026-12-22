@@ -9,8 +9,8 @@ use exports::sunbird::plugin::rewrite_handler::Verdict;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Account, AccountScope, Status, Switchboard, Unavailable};
 use rules::{
-    CAPS, Caps, Owner, SAVE_EVERY_MS, Tab, attribute, clipped, export, ghost_ping, keep, owed,
-    parse_ids, read_back, released, save_due, shown_to, toggled,
+    CAPS, Caps, Owner, Rows, SAVE_EVERY_MS, Tab, attribute, clipped, elements, export, ghost_ping,
+    keep, owed, parse_ids, read_back, released, save_due, shown_to, toggled,
 };
 use sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Request, Response, Route};
 use sunbird::plugin::discord_write::intercept_responses;
@@ -155,6 +155,7 @@ const LOOKS: u32 = 6;
 const LOAD_SLICE: usize = 32;
 const PAGE_SLICE: usize = 8;
 const SAVE_SLICE: usize = 100;
+const SAVED_SLACK: usize = 65_536;
 const LOAD_WAIT_MS: u32 = 20;
 const SAVED: &str = "history:";
 const HELD: &str = "held";
@@ -578,6 +579,7 @@ thread_local! {
     static LOOKING: Flag<bool> = const { Flag::new(false) };
     static SAVE: Flag<u64> = const { Flag::new(0) };
     static LAST_SAVE: Flag<u64> = const { Flag::new(0) };
+    static SAVED_LEN: Flag<usize> = const { Flag::new(0) };
 }
 
 fn with_held(work: impl FnOnce(&Logger)) {
@@ -1046,43 +1048,35 @@ fn new_save() -> u64 {
 }
 
 async fn kept_rows(account: u64, options: &Options) -> (usize, String) {
-    let ids = STATE.with_borrow(|state| {
+    let cutoff = cutoff(options);
+    let mut order = STATE.with_borrow(|state| {
         state
             .seen
             .iter()
             .filter(|(_, entry)| entry.owner == Some(account) && has_history(entry))
-            .map(|(id, _)| *id)
+            .map(|(id, entry)| (last_at(entry.deleted_at, &entry.changes), *id))
+            .filter(|(at, _)| *at >= cutoff)
             .collect::<Vec<_>>()
     });
-    let mut rows = Vec::with_capacity(ids.len());
-    for slice in ids.chunks(SAVE_SLICE) {
+    order.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let mut rows = Rows::new(SAVED_CAPS, SAVED_LEN.get() + SAVED_SLACK);
+    for slice in order.chunks(SAVE_SLICE) {
         sleep(0).await;
         STATE.with_borrow(|state| {
-            rows.extend(slice.iter().filter_map(|id| {
-                let entry = state.seen.get(id).filter(|entry| {
+            for (_, id) in slice {
+                if let Some(entry) = state.seen.get(id).filter(|entry| {
                     entry.owner == Some(account)
                         && has_history(entry)
                         && !excluded_entry(options, entry, Some(account))
-                })?;
-                Some((
-                    last_at(entry.deleted_at, &entry.changes),
-                    saved_row(*id, entry).to_json(),
-                ))
-            }));
+                }) {
+                    rows.add(|out| saved_row(*id, entry).write_json(out));
+                }
+            }
         });
     }
-    sleep(0).await;
-    let sizes = rows
-        .iter()
-        .map(|(at, json)| (*at, json.len() + 1))
-        .collect::<Vec<_>>();
-    let kept = keep(&sizes, &SAVED_CAPS, cutoff(options));
-    let json = kept
-        .iter()
-        .map(|&index| rows[index].1.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    (kept.len(), format!("[{json}]"))
+    let (count, json) = rows.finish();
+    SAVED_LEN.set(json.len());
+    (count, json)
 }
 
 async fn save() {
@@ -1289,14 +1283,8 @@ async fn load_saved(id: u64) -> bool {
     let Some(text) = storage::get(&format!("{SAVED}{id}")) else {
         return false;
     };
-    sleep(0).await;
-    let Some(saved) = Json::parse(&text) else {
-        return false;
-    };
-    drop(text);
-    sleep(0).await;
-    let mut items = saved.items().into_iter();
-    drop(saved);
+    SAVED_LEN.set(text.len());
+    let mut items = elements(&text);
     let mut rows = Vec::new();
     let mut sizes = Vec::new();
     loop {
@@ -1305,14 +1293,15 @@ async fn load_saved(id: u64) -> bool {
         if slice.is_empty() {
             break;
         }
-        for row in slice.into_iter().filter_map(SavedRow::from_json) {
-            sizes.push((
-                last_at(row.deleted_at, &row.changes),
-                row.to_json().len() + 1,
-            ));
-            rows.push(row);
+        for item in slice {
+            if let Some(row) = Json::parse(item).and_then(SavedRow::from_json) {
+                sizes.push((last_at(row.deleted_at, &row.changes), item.len() + 1));
+                rows.push(row);
+            }
         }
     }
+    drop(items);
+    drop(text);
     let kept = keep(&sizes, &SAVED_CAPS, cutoff(&options))
         .into_iter()
         .collect::<HashSet<_>>();

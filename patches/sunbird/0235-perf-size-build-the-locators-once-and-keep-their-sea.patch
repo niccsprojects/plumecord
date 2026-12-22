@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:21:57 +0100
+Subject: [PATCH] perf(size): build the locators once and keep their searches
+ out of the launcher
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/main.rs    |  7 -------
+ crates/sigs/src/located.rs   | 39 ++++++++++++++++++++++++++----------
+ crates/sigs/src/supported.rs | 35 +++++++++++++++++++++-----------
+ 3 files changed, 51 insertions(+), 30 deletions(-)
+
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 36b43d3e..2d63745c 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -818,13 +818,6 @@ mod windows {
+          let Probe::Unsupported { missing } =
+             probe(phoenix_sigs::supported::check_file(Path::new(&exe)))
+          else {
+-            if let Some(tables) = args.next().map(PathBuf::from) {
+-               let (name, table) =
+-                  phoenix_sigs::located::ship(Path::new(&exe)).map_err(misstep::Report::msg)?;
+-               fs::create_dir_all(&tables)
+-                  .with_context(|| format!("making {}", tables.display()))?;
+-               fs::write(tables.join(&name), table).with_context(|| format!("writing {name}"))?;
+-            }
+             return Ok(());
+          };
+          println!("{}", missing.join("\n"));
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 65245cf1..230ccbec 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -229,6 +229,7 @@ impl<'img> Deref for LazyIndex<'img> {
+ pub struct Locator<T> {
+    name:    &'static str,
+    locate:  fn(&LazyIndex<'_>) -> Found<T>,
++   find:    fn(&Self, &LazyIndex<'_>) -> Found<T>,
+    running: Mutex<()>,
+ }
+ 
+@@ -237,11 +238,12 @@ impl<T: Serialize + DeserializeOwned> Locator<T> {
+       Self {
+          name,
+          locate,
++         find: Self::find,
+          running: Mutex::new(()),
+       }
+    }
+ 
+-   pub fn get(&self, ix: &LazyIndex<'_>) -> Found<T> {
++   fn find(&self, ix: &LazyIndex<'_>) -> Found<T> {
+       if let Some(found) = saved(self.name) {
+          return found;
+       }
+@@ -252,13 +254,19 @@ impl<T: Serialize + DeserializeOwned> Locator<T> {
+    }
+ }
+ 
++impl<T> Locator<T> {
++   pub fn get(&self, ix: &LazyIndex<'_>) -> Found<T> {
++      (self.find)(self, ix)
++   }
++}
++
+ /// A [`Locator`] of any result.
+ trait Prefetch: Sync {
+    fn name(&self) -> &'static str;
+    fn run(&self, ix: &LazyIndex<'_>);
+ }
+ 
+-impl<T: Serialize + DeserializeOwned> Prefetch for Locator<T> {
++impl<T> Prefetch for Locator<T> {
+    fn name(&self) -> &'static str {
+       self.name
+    }
+@@ -1100,14 +1108,21 @@ pub fn load(image: &Image<'_>, home: &Path, shipped: Option<&Path>) {
+ }
+ 
+ fn saved<T: DeserializeOwned>(name: &str) -> Option<Found<T>> {
+-   let value = cache()
++   let found = serde_json::from_value::<Found<T>>(kept(name)?).ok()?;
++   reused();
++   Some(found)
++}
++
++fn kept(name: &str) -> Option<Value> {
++   cache()
+       .as_ref()
+-      .and_then(|cache| cache.saved.results.get(name).cloned())?;
+-   let found = serde_json::from_value::<Found<T>>(value).ok()?;
++      .and_then(|cache| cache.saved.results.get(name).cloned())
++}
++
++fn reused() {
+    if let Some(cache) = cache().as_mut() {
+       cache.reused += 1;
+    }
+-   Some(found)
+ }
+ 
+ thread_local! {
+@@ -1156,19 +1171,21 @@ pub fn get<T: Serialize + DeserializeOwned>(
+    if let Some(found) = saved(name) {
+       return found;
+    }
+-   let outer = ELSEWHERE.replace(Duration::ZERO);
+-   let started = Instant::now();
++   let (outer, started) = (ELSEWHERE.replace(Duration::ZERO), Instant::now());
+    let found = resolving(name, locate);
+-   let took = started.elapsed();
++   keep(name, outer, started.elapsed(), serde_json::to_value(&found).ok());
++   found
++}
++
++fn keep(name: &'static str, outer: Duration, took: Duration, value: Option<Value>) {
+    let own = took.saturating_sub(ELSEWHERE.replace(outer + took));
+    if let Some(cache) = cache().as_mut()
+-      && let Ok(value) = serde_json::to_value(&found)
++      && let Some(value) = value
+    {
+       cache.saved.results.insert(name.to_owned(), value);
+       cache.changed = true;
+       cache.found.push((name, own));
+    }
+-   found
+ }
+ 
+ /// Writes what changed for the next start, and logs how many results were
+diff --git a/crates/sigs/src/supported.rs b/crates/sigs/src/supported.rs
+index 6879ffcb..a7fad40d 100644
+--- a/crates/sigs/src/supported.rs
++++ b/crates/sigs/src/supported.rs
+@@ -19,13 +19,24 @@ pub const CRITICAL: [&str; 10] = [
+    "settings page select",
+ ];
+ 
+-fn listed(ix: &Index<'_>, name: &str) -> Found<()> {
+-   locate::LOCATORS
+-      .iter()
+-      .find(|locator| locator.name == name)
+-      .ok_or_else(|| format!("no locator {name:?}"))
+-      .and_then(|locator| (locator.run)(ix))
+-      .map(drop)
++const fn listed(name: &str) -> for<'ix> fn(&'ix Index<'ix>) -> Found<String> {
++   let mut at = 0;
++   while at < locate::LOCATORS.len() {
++      if same(locate::LOCATORS[at].name, name) {
++         return locate::LOCATORS[at].run;
++      }
++      at += 1;
++   }
++   panic!("no locator has this name")
++}
++
++const fn same(a: &str, b: &str) -> bool {
++   let (a, b) = (a.as_bytes(), b.as_bytes());
++   let mut at = 0;
++   while at < a.len() && at < b.len() && a[at] == b[at] {
++      at += 1;
++   }
++   a.len() == b.len() && at == a.len()
+ }
+ 
+ fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+@@ -48,7 +59,7 @@ pub fn critical(image: &Image<'_>, ix: &Index<'_>) -> Vec<(&'static str, Found<(
+             .and_then(|http| locate::entry_moved(image, http.send_fn))
+             .map(drop)
+       });
+-      let builders = scope.spawn(|| listed(ix, CRITICAL[3]));
++      let builders = scope.spawn(|| const { listed(CRITICAL[3]) }(ix).map(drop));
+       let gpui = scope.spawn(|| {
+          let gpui = locate::gpui::gpui(ix).map_err(|_| "needs the GPUI builders".to_owned());
+          let layouts = gpui
+@@ -63,10 +74,10 @@ pub fn critical(image: &Image<'_>, ix: &Index<'_>) -> Vec<(&'static str, Found<(
+          });
+          [layouts.map(drop), modal.map(drop)]
+       });
+-      let section = scope.spawn(|| listed(ix, CRITICAL[6]));
+-      let rows = scope.spawn(|| listed(ix, CRITICAL[7]));
+-      let changed = scope.spawn(|| listed(ix, CRITICAL[8]));
+-      let select = scope.spawn(|| listed(ix, CRITICAL[9]));
++      let section = scope.spawn(|| const { listed(CRITICAL[6]) }(ix).map(drop));
++      let rows = scope.spawn(|| const { listed(CRITICAL[7]) }(ix).map(drop));
++      let changed = scope.spawn(|| const { listed(CRITICAL[8]) }(ix).map(drop));
++      let select = scope.spawn(|| const { listed(CRITICAL[9]) }(ix).map(drop));
+       let [registry, word] = joined(registry);
+       let [layouts, modal] = joined(gpui);
+       let found = [

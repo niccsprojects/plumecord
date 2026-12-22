@@ -59,6 +59,70 @@ pub fn keep(rows: &[(u64, usize)], caps: &Caps, cutoff: u64) -> Vec<usize> {
     order
 }
 
+pub struct Rows {
+    json: String,
+    count: usize,
+    caps: Caps,
+}
+
+impl Rows {
+    #[must_use]
+    pub fn new(caps: Caps, room: usize) -> Self {
+        let mut json = String::with_capacity(room);
+        json.push('[');
+        Self {
+            json,
+            count: 0,
+            caps,
+        }
+    }
+
+    pub fn add(&mut self, write: impl FnOnce(&mut String)) {
+        if self.count == self.caps.rows {
+            return;
+        }
+        let start = self.json.len();
+        if self.count > 0 {
+            self.json.push(',');
+        }
+        write(&mut self.json);
+        if self.json.len() > self.caps.bytes {
+            self.json.truncate(start);
+        } else {
+            self.count += 1;
+        }
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> (usize, String) {
+        self.json.push(']');
+        (self.count, self.json)
+    }
+}
+
+pub fn elements(array: &str) -> impl Iterator<Item = &str> {
+    let mut rest = array.trim().strip_prefix('[').unwrap_or_default();
+    std::iter::from_fn(move || {
+        let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
+        let end = rest.bytes().position(|byte| {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' if quoted => escaped = true,
+                b'"' => quoted = !quoted,
+                _ if quoted => {}
+                b'{' | b'[' => depth += 1,
+                b',' | b']' if depth == 0 => return true,
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            false
+        })?;
+        let item = rest[..end].trim();
+        rest = &rest[end + 1..];
+        (!item.is_empty()).then_some(item)
+    })
+}
+
 #[must_use]
 pub fn read_back(saved_owner: Option<u64>, account: u64) -> Option<u64> {
     saved_owner
@@ -197,7 +261,7 @@ pub const fn shown(matching: usize, pages: usize) -> usize {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use super::owed;
+    use super::{Caps, Rows, elements, keep, owed};
 
     const LIB: &str = include_str!("lib.rs");
     const BLOCKING: [&str; 4] = ["rewrite", "render", "action_visible", "menu_action_visible"];
@@ -282,5 +346,17 @@ mod tests {
         assert_eq!(owed(None, Some(1)), Some(1));
         assert_eq!(owed(Some(1), Some(1)), None);
         assert_eq!(owed(Some(1), Some(2)), Some(2));
+    }
+
+    #[test]
+    fn a_saved_log_splits_into_the_rows_it_was_written_from() {
+        let rows = [r#"{"a":"],[\\\"{","b":[1,{"c":2}]}"#, r#"{"ü":"\\"}"#, "3"];
+        assert_eq!(
+            elements(&format!(" [{}] ", rows.join(" , "))).collect::<Vec<_>>(),
+            rows
+        );
+        for empty in ["", "[]", "[ ]", "{}", "null", "[{\"a\":1"] {
+            assert_eq!(elements(empty).count(), 0, "{empty}");
+        }
     }
 }

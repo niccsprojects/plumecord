@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:21:57 +0100
+Subject: [PATCH] fix(redraw): leave the window alone when a plugin sets an
+ unchanged button
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/accessories.rs  | 30 +++++++++++----
+ crates/runtime-desktop/src/composer.rs     | 45 +++++++++++++++++-----
+ crates/runtime-desktop/src/folder_icons.rs |  4 ++
+ crates/runtime-desktop/src/gif_picker.rs   |  4 +-
+ crates/runtime-desktop/src/redraw.rs       |  3 ++
+ crates/runtime-desktop/src/server_list.rs  | 28 +++++++++++++-
+ crates/runtime-desktop/src/toolbar.rs      | 21 +++++++---
+ crates/runtime-desktop/src/user_panel.rs   | 10 +++--
+ crates/runtime/src/platform.rs             |  2 +-
+ 9 files changed, 119 insertions(+), 28 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index c6c5c09c..4b099de9 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -611,9 +611,9 @@ pub const fn argb_to_rgba(argb: u32) -> u32 {
+ #[track_caller]
+ pub fn invalidate_discord_windows() {
+    const GAP: Duration = Duration::from_millis(100);
+-   count_redraw(std::panic::Location::caller());
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    static WORKER: OnceLock<mpsc::Sender<()>> = OnceLock::new();
++   count_redraw(std::panic::Location::caller());
+    if PENDING.swap(true, Ordering::AcqRel) {
+       return;
+    }
+@@ -636,23 +636,39 @@ pub fn invalidate_discord_windows() {
+    }
+ }
+ 
++type Asked = std::sync::Mutex<Option<(std::time::Instant, u32, u32)>>;
++
+ fn count_redraw(caller: &std::panic::Location<'_>) {
++   static ASKED: Asked = std::sync::Mutex::new(None);
++   count(&ASKED, 30, caller, || "whole redraws asked for".to_owned());
++}
++
++#[cfg(any(x86_desktop, target_os = "macos"))]
++pub fn count_repaint(targets: &[crate::redraw::Target], caller: &std::panic::Location<'_>) {
++   static ASKED: Asked = std::sync::Mutex::new(None);
++   count(&ASKED, 120, caller, || format!("single repaints asked for, now of {targets:?},"));
++}
++
++fn count(
++   asked: &Asked,
++   many: u32,
++   caller: &std::panic::Location<'_>,
++   what: impl FnOnce() -> String,
++) {
+    const MINUTE: Duration = Duration::from_secs(60);
+-   const MANY: u32 = 30;
+    const MOST_TOLD: u32 = 20;
+-   static ASKED: std::sync::Mutex<Option<(std::time::Instant, u32, u32)>> =
+-      std::sync::Mutex::new(None);
+-   let mut asked = ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++   let mut asked = asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    let (since, count, told) = asked.get_or_insert((now, 0, 0));
+    if now.duration_since(*since) >= MINUTE {
+       (*since, *count) = (now, 0);
+    }
+    *count += 1;
+-   if *count == MANY && *told < MOST_TOLD {
++   if *count == many && *told < MOST_TOLD {
+       *told += 1;
+       log::info!(
+-         "desktop redraw: {MANY} whole redraws asked for in {:?}, the last by {}:{}",
++         "desktop redraw: {many} {} in {:?}, the last by {}:{}",
++         what(),
+          now.duration_since(*since),
+          caller.file(),
+          caller.line()
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index e58fa141..b8f77d43 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -268,6 +268,7 @@ pub mod buttons {
+ 
+    /// A plugin button as the render draws it: its icon, else its label, in
+    /// its `tint` while it has one.
++   #[derive(PartialEq, Eq)]
+    pub struct Button {
+       pub id:    u64,
+       pub label: String,
+@@ -302,17 +303,19 @@ pub mod buttons {
+ 
+    static ORIG: OnceLock<RenderFn> = OnceLock::new();
+ 
+-   /// Adds or replaces the button with `button.id` in `place` and redraws.
++   /// Adds or replaces the button with `button.id` in `place` and redraws when
++   /// that changes what shows. Plugins set theirs again on every event.
+    pub fn set(place: Place, button: Button) {
+       let mut buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
+       match buttons.iter_mut().find(|known| known.id == button.id) {
++         Some(known) if *known == button => return,
+          Some(known) => *known = button,
+          None => buttons.push(button),
+       }
+       drop(buttons);
+       match place {
+          Place::Composer => invalidate_composers(),
+-         Place::Account => accessories::invalidate_discord_windows(),
++         Place::Account => invalidate_account_row(),
+       }
+    }
+ 
+@@ -340,12 +343,20 @@ pub mod buttons {
+          buttons.len() != before
+       });
+       if account_changed {
+-         accessories::invalidate_discord_windows();
+-      } else if composer_changed {
++         invalidate_account_row();
++      }
++      if composer_changed {
+          invalidate_composers();
+       }
+    }
+ 
++   fn invalidate_account_row() {
++      #[cfg(any(x86_desktop, target_os = "macos"))]
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::AccountRow]);
++      #[cfg(not(any(x86_desktop, target_os = "macos")))]
++      accessories::invalidate_discord_windows();
++   }
++
+    pub(super) fn invalidate_composers() {
+       accessories::invalidate_discord_windows();
+    }
+@@ -622,7 +633,21 @@ pub mod buttons {
+       ..RcFnVtbl::for_u64(call_account_node as *const c_void)
+    };
+ 
+-   fn render_account_element(app: usize) -> Option<RawAnyElement> {
++   /// # Safety
++   ///
++   /// `window` and `app` are the live ones of the account row's component.
++   unsafe fn render_account_element(window: usize, app: usize) -> Option<RawAnyElement> {
++      #[cfg(any(x86_desktop, target_os = "macos"))]
++      // SAFETY: the caller supplies both on GPUI's UI thread.
++      unsafe {
++         crate::redraw::observe_app(ptr::with_exposed_provenance_mut(app));
++         crate::redraw::capture(
++            crate::redraw::Target::AccountRow,
++            ptr::with_exposed_provenance_mut(window),
++         );
++      }
++      #[cfg(not(any(x86_desktop, target_os = "macos")))]
++      let _ = window;
+       let element = panic::catch_unwind(AssertUnwindSafe(|| {
+          gpui::with_app(ptr::with_exposed_provenance_mut(app), || {
+             let row = build_account_row(false)?;
+@@ -639,10 +664,11 @@ pub mod buttons {
+    unsafe extern "C" fn call_account_node(
+       out: *mut RawAnyElement,
+       _data: *const u64,
+-      _window: usize,
++      window: usize,
+       app: usize,
+    ) -> *mut RawAnyElement {
+-      if let Some(element) = render_account_element(app) {
++      // SAFETY: GPUI calls the component with its live Window and App.
++      if let Some(element) = unsafe { render_account_element(window, app) } {
+          // SAFETY: `out` is Discord's `AnyElement` return slot.
+          unsafe { out.write(element) };
+       }
+@@ -654,10 +680,11 @@ pub mod buttons {
+    #[cfg(arm64_desktop)]
+    unsafe extern "C" fn call_account_node(
+       _data: *const u64,
+-      _window: usize,
++      window: usize,
+       app: usize,
+    ) -> RawAnyElement {
+-      render_account_element(app).unwrap_or_else(RawAnyElement::zeroed)
++      // SAFETY: GPUI calls the component with its live Window and App.
++      unsafe { render_account_element(window, app) }.unwrap_or_else(RawAnyElement::zeroed)
+    }
+ 
+    static ORIG_EMOJI: OnceLock<RenderFn> = OnceLock::new();
+diff --git a/crates/runtime-desktop/src/folder_icons.rs b/crates/runtime-desktop/src/folder_icons.rs
+index b1172f22..47491e9e 100644
+--- a/crates/runtime-desktop/src/folder_icons.rs
++++ b/crates/runtime-desktop/src/folder_icons.rs
+@@ -193,6 +193,10 @@ pub fn set(id: u64, folder: u64, url: &str) -> bool {
+       return false;
+    };
+    let mut icons = ICONS.write().unwrap_or_else(PoisonError::into_inner);
++   let shown = icons.iter().rev().find(|&&(_, held, _)| held == key);
++   if shown.is_some_and(|(held, _, shown)| *held == id && **shown == *url) {
++      return true;
++   }
+    icons.retain(|&(held, ..)| held != id);
+    icons.push((id, key, url.into()));
+    ANY.store(true, Ordering::Release);
+diff --git a/crates/runtime-desktop/src/gif_picker.rs b/crates/runtime-desktop/src/gif_picker.rs
+index 722090e9..4dee0cf2 100644
+--- a/crates/runtime-desktop/src/gif_picker.rs
++++ b/crates/runtime-desktop/src/gif_picker.rs
+@@ -401,13 +401,15 @@ pub fn buttons_ready() -> bool {
+    SEARCH_BAR.get().is_some() || ROW_CHILD.get().is_some()
+ }
+ 
+-/// Adds or replaces the button with `button.id` and redraws.
++/// Adds or replaces the button with `button.id` and redraws when that changes
++/// what shows.
+ pub fn set_button(button: Button, menu: Vec<MenuEntry>) {
+    let mut buttons = lock(&BUTTONS);
+    match buttons
+       .iter_mut()
+       .find(|known| known.button.id == button.id)
+    {
++      Some(known) if known.button == button && known.menu == menu => return,
+       Some(known) => {
+          let chosen = |menu: &[MenuEntry]| menu.iter().position(|row| row.on);
+          if chosen(&known.menu) != chosen(&menu) {
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index 2fff33ad..406d46ee 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -40,6 +40,7 @@ pub enum Target {
+    ServerRail,
+    ServerTooltip(u64),
+    MemberListHeader,
++   AccountRow,
+    View(usize),
+    Settings,
+    SettingsLayer,
+@@ -318,7 +319,9 @@ pub fn has_target(target: Target) -> bool {
+       .any(|&(registered, _)| registered == target)
+ }
+ 
++#[track_caller]
+ pub fn invalidate(targets: &[Target]) -> bool {
++   crate::accessories::count_repaint(targets, std::panic::Location::caller());
+    invalidate_with(|queue| queue.enqueue(targets))
+ }
+ 
+diff --git a/crates/runtime-desktop/src/server_list.rs b/crates/runtime-desktop/src/server_list.rs
+index 0b40233a..6344658e 100644
+--- a/crates/runtime-desktop/src/server_list.rs
++++ b/crates/runtime-desktop/src/server_list.rs
+@@ -53,6 +53,7 @@ use crate::{
+ };
+ 
+ /// A plugin's button, as drawn.
++#[derive(PartialEq, Eq)]
+ pub struct Button {
+    pub id:    u64,
+    pub label: String,
+@@ -158,9 +159,13 @@ pub fn ready() -> bool {
+    ORIGINAL.get().is_some() && HEIGHTS.get().is_some()
+ }
+ 
+-/// Adds or replaces the button with `button.id` and redraws.
++/// Adds or replaces the button with `button.id` and redraws when that changes
++/// what shows.
+ pub fn set(button: Button) {
+    let mut buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
++   if buttons.contains(&button) {
++      return;
++   }
+    // A new label can wrap to another line, so Home's height changes too.
+    if let Some(known) = buttons.iter_mut().find(|known| known.id == button.id) {
+       *known = button;
+@@ -393,3 +398,24 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
+       },
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_button_set_again_unchanged_asks_for_nothing() {
++      let button = |label: &str| Button {
++         id:    u64::MAX,
++         label: label.to_owned(),
++         ghost: false,
++      };
++      set(button("one"));
++      assert!(REMEASURE.swap(false, Ordering::AcqRel));
++      set(button("one"));
++      assert!(!REMEASURE.load(Ordering::Acquire));
++      set(button("two"));
++      assert!(REMEASURE.swap(false, Ordering::AcqRel));
++      remove(&[u64::MAX]);
++   }
++}
+diff --git a/crates/runtime-desktop/src/toolbar.rs b/crates/runtime-desktop/src/toolbar.rs
+index 79de0ad9..0540938c 100644
+--- a/crates/runtime-desktop/src/toolbar.rs
++++ b/crates/runtime-desktop/src/toolbar.rs
+@@ -170,10 +170,16 @@ pub fn ready() -> bool {
+    READY.load(Ordering::Acquire)
+ }
+ 
+-/// Draws `id`'s button with `icon` and `label`, or changes it.
++/// Draws `id`'s button with `icon` and `label`, or changes it, and redraws
++/// when that changes what shows.
+ pub fn set(id: u64, icon: u16, label: String, priority: i32) {
+    let mut buttons = BUTTONS.write().unwrap_or_else(PoisonError::into_inner);
+    match buttons.iter_mut().find(|button| button.id == id) {
++      Some(button)
++         if button.icon == icon && button.label == label && button.priority == priority =>
++      {
++         return;
++      },
+       Some(button) => {
+          button.icon = icon;
+          button.label = label;
+@@ -206,11 +212,14 @@ pub fn get(id: u64) -> Option<HeaderButton> {
+ 
+ /// Stops drawing `id`'s button.
+ pub fn remove(id: u64) {
+-   BUTTONS
+-      .write()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .retain(|button| button.id != id);
+-   crate::accessories::invalidate_discord_windows();
++   let mut buttons = BUTTONS.write().unwrap_or_else(PoisonError::into_inner);
++   let before = buttons.len();
++   buttons.retain(|button| button.id != id);
++   let gone = buttons.len() != before;
++   drop(buttons);
++   if gone {
++      crate::accessories::invalidate_discord_windows();
++   }
+ }
+ 
+ unsafe extern "C" fn button_detour(
+diff --git a/crates/runtime-desktop/src/user_panel.rs b/crates/runtime-desktop/src/user_panel.rs
+index 49bffe1f..fcc69b13 100644
+--- a/crates/runtime-desktop/src/user_panel.rs
++++ b/crates/runtime-desktop/src/user_panel.rs
+@@ -66,6 +66,7 @@ static ANCHOR: OnceLock<Anchor> = OnceLock::new();
+ static APP_ARG: OnceLock<usize> = OnceLock::new();
+ 
+ /// A button on a plugin panel: its icon, else its label.
++#[derive(PartialEq, Eq)]
+ pub struct Button {
+    pub id:     u64,
+    pub label:  String,
+@@ -76,6 +77,7 @@ pub struct Button {
+ }
+ 
+ /// A bar filled to `value` (0 to 1), with `start` and `end` under its ends.
++#[derive(PartialEq)]
+ pub struct Progress {
+    pub value: f32,
+    pub start: String,
+@@ -83,6 +85,7 @@ pub struct Progress {
+ }
+ 
+ /// A plugin panel as the render draws it.
++#[derive(PartialEq)]
+ pub struct Panel {
+    pub id:       u64,
+    /// A URL drawn square before the title and subtitle, as tall as both.
+@@ -342,12 +345,13 @@ pub fn is_anchor(id: &[u8]) -> bool {
+    ANCHOR.get().is_some_and(|anchor| anchor.id() == id)
+ }
+ 
+-/// Adds or replaces the panel with `panel.id` and redraws. Panels stay in id
+-/// order (the order they were added), so one hidden and shown again keeps its
+-/// place.
++/// Adds or replaces the panel with `panel.id` and redraws when that changes
++/// what shows. Panels stay in id order (the order they were added), so one
++/// hidden and shown again keeps its place.
+ pub fn set(panel: Panel) {
+    let mut panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+    match panels.binary_search_by_key(&panel.id, |known| known.id) {
++      Ok(at) if panels[at] == panel => return,
+       Ok(at) => panels[at] = panel,
+       Err(at) => panels.insert(at, panel),
+    }
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 402d6f3d..228dde05 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -83,7 +83,7 @@ pub struct ButtonSpec {
+ }
+ 
+ /// A row in a mounted button's dropdown, sending `toggled` to `tag` when pressed.
+-#[derive(Clone, Debug)]
++#[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct MenuEntry {
+    pub label: String,
+    pub on:    bool,

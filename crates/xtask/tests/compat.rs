@@ -13,7 +13,7 @@ use plumecord_update::{
 };
 use semver::Version;
 use tempfile::TempDir;
-use xtask::compat::{Build, TABLES, check_result, compat};
+use xtask::compat::{Build, TABLES, check_result, compat, ship_located, table_source};
 use xtask::discord::{Verdict as PipelineVerdict, passed_unchanged, section};
 use xtask::release::{build_manifest, write_manifest};
 use xtask::{Cli, Command, XtaskError};
@@ -475,4 +475,27 @@ fn a_typed_version_must_be_the_one_in_the_exe() {
     );
     std::fs::write(&exe, b"MZ").unwrap();
     assert!(typed("2.0.101989").is_err());
+}
+
+#[test]
+fn locations_name_the_locators_that_found_them() {
+    let table = br#"{"saved":{"key":"0c4f:21ef73b8-d64eaf4b2a2d67bb","results":{}},"checks":{}}"#;
+    assert_eq!(table_source(table).as_deref(), Some("0c4f"));
+    assert_eq!(table_source(b"good build"), None);
+    assert_eq!(table_source(br#"{"saved":{"key":"0c4f"}}"#), None);
+}
+
+#[test]
+fn a_release_without_locations_gets_none_added() {
+    let fixture = Fixture::new();
+    let tables = fixture.out(TABLES);
+    let mut sigscan = None;
+    ship_located(
+        &mut sigscan,
+        &fixture.release(),
+        &fixture.stable().exe,
+        &tables,
+    )
+    .unwrap();
+    assert!(sigscan.is_none() && !tables.exists());
 }

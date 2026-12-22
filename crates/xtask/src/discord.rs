@@ -696,6 +696,26 @@ impl Sigscan {
         let _ = fs::remove_file(&log);
         Ok((parse_check(&output, &self.critical), output))
     }
+
+    pub fn ship(&self, exe: &Path, tables: &Path) -> Result<(), XtaskError> {
+        fs::create_dir_all(tables).map_err(io_err(tables.display().to_string()))?;
+        let log = tables.with_extension("txt");
+        let (status, output) = run_bounded(
+            Command::new(&self.exe).arg(exe).arg("ship").arg(tables),
+            SCAN_TIME,
+            &log,
+        )?;
+        let _ = fs::remove_file(&log);
+        if status.success() {
+            Ok(())
+        } else {
+            Err(fail(format!(
+                "sigscan could not locate {} for the release: {}",
+                exe.display(),
+                output.trim()
+            )))
+        }
+    }
 }
 
 fn cell(text: &str) -> String {
@@ -911,8 +931,13 @@ fn try_compat(
     let fresh = published.unlisted(&builds);
     let tables = work.join(compat::TABLES);
     dist::reset(&tables)?;
+    let mut sigscan = None;
     let refused = compat::refusals(&published, &fresh, &mut |launcher, build| {
-        launcher_misses(launcher, &build.exe, &tables)
+        let misses = launcher_misses(launcher, &build.exe)?;
+        if misses.is_empty() && !args.dry_run {
+            compat::ship_located(&mut sigscan, &dir, &build.exe, &tables)?;
+        }
+        Ok(misses)
     })?;
     if !refused.is_empty() {
         println!("The published Plumecord refuses a new build, so it is rebuilt from source");
@@ -925,8 +950,8 @@ fn try_compat(
     Ok(Some(next))
 }
 
-fn launcher_misses(launcher: &Path, exe: &Path, tables: &Path) -> Result<Vec<String>, XtaskError> {
-    compat::launcher_check(launcher, exe, tables, &exe.with_extension("launcher.txt"))
+fn launcher_misses(launcher: &Path, exe: &Path) -> Result<Vec<String>, XtaskError> {
+    compat::launcher_check(launcher, exe, &exe.with_extension("launcher.txt"))
 }
 
 fn check_and_build(
@@ -1024,7 +1049,7 @@ fn check_and_build(
         if checked.verdict != Verdict::Publish {
             continue;
         }
-        let misses = launcher_misses(&launcher, exe, &work.join(compat::TABLES))?;
+        let misses = launcher_misses(&launcher, exe)?;
         if !misses.is_empty() {
             checked.verdict = Verdict::Block;
             checked.refused = Some(format!(

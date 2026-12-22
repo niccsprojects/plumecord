@@ -1,0 +1,2091 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:42:45 +0100
+Subject: [PATCH] feat(save): save a message or its files where the user picks
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                  |    1 +
+ crates/plugin-harness/src/app.rs            |   14 +
+ crates/plugin-harness/src/recorder.rs       |   66 +-
+ crates/runtime-desktop/src/beside.rs        |    5 +-
+ crates/runtime-desktop/src/fetch.rs         |  101 ++
+ crates/runtime-desktop/src/fetch/winhttp.rs |   52 +-
+ crates/runtime-desktop/src/holds.rs         |   39 +-
+ crates/runtime-desktop/src/lib.rs           |   15 +
+ crates/runtime-mobile/src/lib.rs            |    1 +
+ crates/runtime/Cargo.toml                   |    1 +
+ crates/runtime/src/attachments.rs           |    5 +
+ crates/runtime/src/lib.rs                   |    1 +
+ crates/runtime/src/platform.rs              |   25 +
+ crates/runtime/src/save.rs                  | 1284 +++++++++++++++++++
+ crates/runtime/src/wasm/actions.rs          |   11 +
+ crates/ui-desktop/src/windows.rs            |   29 +-
+ 16 files changed, 1626 insertions(+), 24 deletions(-)
+ create mode 100644 crates/runtime/src/save.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 6a17e1a8..3a259301 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1215,6 +1215,7 @@ name = "phoenix-runtime"
+ version = "0.8.2"
+ dependencies = [
+  "base64",
++ "crc32fast",
+  "flub",
+  "futures",
+  "libc",
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 2b40a07c..f31787d4 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -3,6 +3,7 @@
+ use std::{
+    collections::BTreeMap,
+    env,
++   path::Path,
+    process::Command,
+    thread,
+    time::{
+@@ -1728,6 +1729,10 @@ impl App {
+       if picking {
+          thread::sleep(ANSWER);
+       }
++      while phoenix_runtime::save::busy() && waited < PICKER {
++         thread::sleep(POLL);
++         waited += POLL;
++      }
+       self.session.wait().expect("the plugin settles");
+    }
+ 
+@@ -1747,6 +1752,15 @@ impl App {
+       RECORDER.web(url, status, body.to_vec());
+    }
+ 
++   pub fn save_to(&self, path: Option<&Path>) {
++      RECORDER.save_to(path.map(Path::to_owned));
++   }
++
++   #[must_use]
++   pub fn proposed(&self) -> Vec<String> {
++      RECORDER.proposed()
++   }
++
+    /// Runs the plugin's slash command `name` with `typed` after it, and
+    /// returns what it leaves to do. A reply is toasted.
+    ///
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 76aa5244..df368f18 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -13,7 +13,11 @@ use std::{
+       Display,
+       Formatter,
+    },
+-   path::Path,
++   io::Write,
++   path::{
++      Path,
++      PathBuf,
++   },
+    str::FromStr,
+    sync::{
+       Mutex,
+@@ -63,6 +67,7 @@ use phoenix_runtime::{
+       Response,
+    },
+    permissions::Permissions,
++   save::Saving,
+    store::{
+       Rows,
+       StoreError,
+@@ -125,6 +130,8 @@ struct State {
+    /// Mounted buttons by slot, as last drawn.
+    buttons:  Vec<(MountSlot, ButtonSpec, u64)>,
+    refused:  BTreeSet<String>,
++   save_to:  Option<PathBuf>,
++   proposed: Vec<String>,
+    discord:  Discord,
+    tabs:     Vec<(String, u64)>,
+    fetched:  Vec<Fetched>,
+@@ -247,6 +254,8 @@ impl Recorder {
+             picks:    VecDeque::new(),
+             buttons:  Vec::new(),
+             refused:  BTreeSet::new(),
++            save_to:  None,
++            proposed: Vec::new(),
+             discord:  Discord::default(),
+             tabs:     Vec::new(),
+             fetched:  Vec::new(),
+@@ -405,6 +414,14 @@ impl Recorder {
+       self.with(|state| state.inserted.clone())
+    }
+ 
++   pub fn save_to(&self, path: Option<PathBuf>) {
++      self.with(|state| state.save_to = path);
++   }
++
++   pub fn proposed(&self) -> Vec<String> {
++      self.with(|state| state.proposed.clone())
++   }
++
+    pub fn picks_waiting(&self) -> bool {
+       self.with(|state| !state.picks.is_empty())
+    }
+@@ -525,7 +542,10 @@ impl Platform for Recorder {
+          String::from_utf8_lossy(&body)
+       ));
+       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
++      let scripted =
++         self.with(|state| state.replies.iter().any(|(known, ..)| *known == request));
+       let read = match request {
++         _ if scripted => None,
+          Api::FavoriteGifs => Some(self.with(|state| state.discord.favorites_reply())),
+          Api::ServerCounts => Some(self.with(|state| state.discord.counted_reply())),
+          Api::Sessions => Some(self.with(|state| state.discord.sessions_reply())),
+@@ -1031,6 +1051,50 @@ impl Platform for Recorder {
+       Ok(holding)
+    }
+ 
++   fn save_path(&self, suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
++      if !self.asked("save_path", format!("save_path {suggested:?}")) {
++         return Err(UiRefusal::NotOnThisPlatform);
++      }
++      Ok(self.with(|state| {
++         state.proposed.push(suggested.to_owned());
++         state.save_to.clone()
++      }))
++   }
++
++   fn saves(&self, _plugin: &str, tag: u32) -> Option<Saving> {
++      self.with(|state| {
++         state.tweaks.iter().rev().find_map(|(_, held)| {
++            match held {
++               Tweak::Save(saving, of) if *of == tag => Some(*saving),
++               _ => None,
++            }
++         })
++      })
++   }
++
++   fn download(&self, url: &str, limit: u64, out: &mut dyn Write) -> Result<(), FetchError> {
++      let response = self.send(&Request {
++         url:              url.to_owned(),
++         method:           "GET".to_owned(),
++         headers:          Vec::new(),
++         body:             None,
++         follow_redirects: false,
++         limit:            usize::try_from(limit).unwrap_or(usize::MAX),
++      })?;
++      if response.status != 200 {
++         return Err(FetchError::Status {
++            url:    url.to_owned(),
++            status: response.status,
++         });
++      }
++      out.write_all(&response.body).map_err(|err| {
++         FetchError::Platform {
++            url:     url.to_owned(),
++            message: err.to_string(),
++         }
++      })
++   }
++
+    fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
+       if !self.asked("hide", format!("hide {plugin:?} {id:?}")) {
+          return Err(UiRefusal::NotOnThisPlatform);
+diff --git a/crates/runtime-desktop/src/beside.rs b/crates/runtime-desktop/src/beside.rs
+index f4f6c0e5..5f6efd6d 100644
+--- a/crates/runtime-desktop/src/beside.rs
++++ b/crates/runtime-desktop/src/beside.rs
+@@ -1,3 +1,4 @@
++use phoenix_runtime::attachments::HOSTS;
+ use phoenix_sigs::locate::{
+    favorite_media::PosterStar,
+    gpui_layout::StyleOffsets,
+@@ -17,10 +18,6 @@ use crate::{
+ 
+ type StyleFn = unsafe extern "C" fn(*mut usize) -> *mut u8;
+ 
+-const HOSTS: [&str; 2] = [
+-   "https://cdn.discordapp.com/",
+-   "https://media.discordapp.net/",
+-];
+ const MAX_URL: usize = 4096;
+ const ARC_TEXT: usize = 2 * size_of::<usize>();
+ const ALIGN: usize = align_of::<usize>();
+diff --git a/crates/runtime-desktop/src/fetch.rs b/crates/runtime-desktop/src/fetch.rs
+index 684a8fc4..e4c6972b 100644
+--- a/crates/runtime-desktop/src/fetch.rs
++++ b/crates/runtime-desktop/src/fetch.rs
+@@ -56,6 +56,76 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+    send_capped(request, request.limit, None)
+ }
+ 
++#[cfg(windows)]
++pub fn download(
++   url: &str,
++   limit: u64,
++   out: &mut dyn std::io::Write,
++) -> Result<(), FetchError> {
++   let request = Request {
++      url:              url.to_owned(),
++      method:           "GET".to_owned(),
++      headers:          Vec::new(),
++      body:             None,
++      follow_redirects: false,
++      limit:            usize::try_from(limit).unwrap_or(usize::MAX),
++   };
++   let mut len = 0_u64;
++   let mut counted = Counted {
++      out,
++      len: &mut len,
++   };
++   let (status, headers) = winhttp::send_into(&request, request.limit, None, &mut counted)?;
++   if status != 200 {
++      return Err(FetchError::Status {
++         url: request.url,
++         status,
++      });
++   }
++   let promised = headers
++      .iter()
++      .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
++      .and_then(|(_, len)| len.parse::<u64>().ok());
++   if promised.is_some_and(|promised| promised != len) {
++      return Err(FetchError::Platform {
++         url:     request.url,
++         message: "ended early".to_owned(),
++      });
++   }
++   Ok(())
++}
++
++#[cfg(unix)]
++pub fn download(
++   url: &str,
++   _limit: u64,
++   _out: &mut dyn std::io::Write,
++) -> Result<(), FetchError> {
++   Err(FetchError::Platform {
++      url:     url.to_owned(),
++      message: "downloads are not on this platform".to_owned(),
++   })
++}
++
++#[cfg(windows)]
++struct Counted<'a> {
++   out: &'a mut dyn std::io::Write,
++   len: &'a mut u64,
++}
++
++#[cfg(windows)]
++impl std::io::Write for Counted<'_> {
++   fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++      let wrote = self.out.write(bytes)?;
++      *self.len += wrote as u64;
++      Ok(wrote)
++   }
++
++   fn flush(&mut self) -> std::io::Result<()> {
++      self.out.flush()
++   }
++}
++
+ pub fn send_anonymous(
+    request: &Request,
+    limit: usize,
+@@ -266,6 +336,37 @@ mod tests {
+       assert!(server.join().unwrap() < 32 << 20);
+    }
+ 
++   #[cfg(windows)]
++   #[test]
++   fn a_download_is_written_as_it_arrives() {
++      const LEN: usize = 200 << 10;
++      let (url, server) = serve(OK, LEN, None);
++      let mut out = Vec::new();
++      super::download(&url, LEN as u64, &mut out).unwrap();
++      assert_eq!((out.len(), server.join().unwrap()), (LEN, LEN));
++
++      let (url, server) = serve(OK, 64 << 20, None);
++      let mut out = Vec::new();
++      let over = super::download(&url, LEN as u64, &mut out);
++      assert!(matches!(over, Err(FetchError::TooLarge { .. })));
++      assert!(out.len() <= LEN && server.join().unwrap() < 32 << 20);
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn a_download_follows_no_redirect_and_no_error() {
++      for start in [
++         "HTTP/1.1 302 Found\r\nLocation: https://example.com/b\r\n",
++         "HTTP/1.1 404 Not Found\r\n",
++         "HTTP/1.1 206 Partial Content\r\n",
++      ] {
++         let (url, server) = serve(start, 10, None);
++         let refused = super::download(&url, 1 << 20, &mut Vec::new());
++         assert!(matches!(refused, Err(FetchError::Status { .. })), "{start}");
++         server.join().unwrap();
++      }
++   }
++
+    #[test]
+    fn a_redirect_body_is_not_read() {
+       let (url, server) = serve(
+diff --git a/crates/runtime-desktop/src/fetch/winhttp.rs b/crates/runtime-desktop/src/fetch/winhttp.rs
+index c8d27641..4a98216a 100644
+--- a/crates/runtime-desktop/src/fetch/winhttp.rs
++++ b/crates/runtime-desktop/src/fetch/winhttp.rs
+@@ -3,7 +3,10 @@
+ 
+ use std::{
+    ffi::c_void,
+-   io,
++   io::{
++      self,
++      Write,
++   },
+    ptr,
+ };
+ 
+@@ -193,15 +196,30 @@ fn last_error() -> String {
+       )
+ }
+ 
++pub fn send(
++   request: &Request,
++   limit: usize,
++   quiet: Option<&super::Quiet>,
++) -> Result<Response, FetchError> {
++   let mut body = Vec::new();
++   let (status, headers) = send_into(request, limit, quiet, &mut body)?;
++   Ok(Response {
++      status,
++      headers,
++      body,
++   })
++}
++
+ #[expect(
+    clippy::too_many_lines,
+    reason = "one WinHTTP request, opened to closed"
+ )]
+-pub fn send(
++pub fn send_into(
+    request: &Request,
+    limit: usize,
+    quiet: Option<&super::Quiet>,
+-) -> Result<Response, FetchError> {
++   out: &mut dyn Write,
++) -> Result<(i32, Vec<(String, String)>), FetchError> {
+    let url = request.url.as_str();
+    let late = || quiet.is_some_and(|quiet| quiet.left_ms() == 0);
+    let wide_url = wide(url);
+@@ -437,7 +455,8 @@ pub fn send(
+       .collect();
+    let status = i32::try_from(status).unwrap_or(0);
+ 
+-   let mut body = Vec::new();
++   let mut chunk = vec![0_u8; 64 << 10];
++   let mut total = 0_usize;
+    let moved = quiet.is_some()
+       && !request.follow_redirects
+       && super::redirects(status)
+@@ -459,20 +478,18 @@ pub fn send(
+       if available == 0 {
+          break;
+       }
+-      let chunk_len = (available as usize).min(64 << 10);
+-      let start = body.len();
+-      if start.saturating_add(chunk_len) > limit {
++      let chunk_len = (available as usize).min(chunk.len());
++      if total.saturating_add(chunk_len) > limit {
+          return Err(FetchError::TooLarge {
+             url: url.to_owned(),
+          });
+       }
+-      body.resize(start + chunk_len, 0);
+       let mut read = 0u32;
+-      // SAFETY: `body[start..]` has `chunk_len` writable bytes.
++      // SAFETY: `chunk` has at least `chunk_len` writable bytes.
+       if unsafe {
+          WinHttpReadData(
+             req.0,
+-            body[start..].as_mut_ptr().cast(),
++            chunk.as_mut_ptr().cast(),
+             u32::try_from(chunk_len).unwrap_or(64 << 10),
+             &raw mut read,
+          )
+@@ -480,15 +497,18 @@ pub fn send(
+       {
+          return Err(os_err(url, "WinHttpReadData"));
+       }
+-      body.truncate(start + read as usize);
+       if read == 0 {
+          break;
+       }
++      let part = &chunk[..(read as usize).min(chunk_len)];
++      out.write_all(part).map_err(|err| {
++         FetchError::Platform {
++            url:     url.to_owned(),
++            message: err.to_string(),
++         }
++      })?;
++      total += part.len();
+    }
+ 
+-   Ok(Response {
+-      status,
+-      headers,
+-      body,
+-   })
++   Ok((status, headers))
+ }
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index dda1a6e8..010bf1a3 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -10,6 +10,8 @@ use std::sync::{
+    },
+ };
+ 
++use phoenix_runtime::save::Saving;
++
+ #[cfg(all(target_os = "linux", x86_desktop))] use crate::wheel;
+ use crate::{
+    avatar_viewer,
+@@ -76,6 +78,7 @@ pub enum Hold {
+    YoutubeUnblock,
+    SpotifyEmbedVolume(u8),
+    AttachmentAction(u32),
++   Save(Saving, u32),
+    AvatarCropZoom(u8),
+    EmojiSet(u8),
+    ClientTheme(u32),
+@@ -127,6 +130,7 @@ impl Hold {
+          Self::YoutubeBlockAds | Self::YoutubeUnblock => "YouTube players",
+          Self::SpotifyEmbedVolume(_) => "Spotify players",
+          Self::AttachmentAction(_) => "file attachments",
++         Self::Save(..) => "saving files",
+          Self::AvatarCropZoom(_) => "avatar cropping",
+          Self::EmojiSet(_) => "emoji sets",
+          Self::ClientTheme(_) => "theme colors",
+@@ -253,7 +257,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::HiddenCalls => call_buttons::ready(),
+       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
+       Hold::HiddenCount(Count::PremiumOffers) => counts::offers_found(),
+-      Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
++      Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 | Hold::Save(..) => true,
+    };
+    note(owner, hold, taken);
+    if !taken {
+@@ -277,6 +281,21 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+    Some(id)
+ }
+ 
++pub fn saves(owner: &str, tag: u32) -> Option<Saving> {
++   saved_by(&HELD.lock().unwrap_or_else(PoisonError::into_inner), owner, tag)
++}
++
++fn saved_by(held: &[Held], owner: &str, tag: u32) -> Option<Saving> {
++   held
++      .iter()
++      .rev()
++      .filter(|held| held.owner == owner)
++      .find_map(|held| match held.hold {
++         Hold::Save(saving, of) if of == tag => Some(saving),
++         _ => None,
++      })
++}
++
+ /// Drops the hold [`take`] returned `id` for.
+ pub fn release(id: u64) {
+    drop_where(|held| held.id == id);
+@@ -326,6 +345,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::ImageFilename
+          | Hold::ImageFullUrl
+          | Hold::VoiceDownload
++         | Hold::Save(..)
+          | Hold::FullSearchContext
+          | Hold::YoutubeBlockAds
+          | Hold::YoutubeUnblock
+@@ -465,6 +485,23 @@ fn apply(held: &[Held]) {
+ mod tests {
+    use super::*;
+ 
++   #[test]
++   fn a_save_belongs_to_the_plugin_and_action_that_took_it() {
++      let mut held = [Saving::Media, Saving::Files]
++         .map(|saving| Held {
++            id:    0,
++            owner: "one".to_owned(),
++            hold:  Hold::Save(saving, 7),
++         })
++         .into_iter()
++         .collect::<Vec<_>>();
++      assert_eq!(saved_by(&held, "one", 7), Some(Saving::Files));
++      held.pop();
++      assert_eq!(saved_by(&held, "one", 7), Some(Saving::Media));
++      assert_eq!(saved_by(&held, "one", 8), None);
++      assert_eq!(saved_by(&held, "other", 7), None);
++   }
++
+    #[test]
+    fn the_badge_hold_narrows_the_taskbar_badge() {
+       let held = Held {
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 31d78960..25f7460a 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1100,6 +1100,7 @@ impl Platform for Desktop {
+          Tweak::YoutubeUnblock if cfg!(windows) => Hold::YoutubeUnblock,
+          Tweak::SpotifyEmbedVolume(percent) if cfg!(windows) => Hold::SpotifyEmbedVolume(percent),
+          Tweak::AttachmentAction(tag) if cfg!(windows) => Hold::AttachmentAction(tag),
++         Tweak::Save(saving, tag) if cfg!(windows) => Hold::Save(saving, tag),
+          #[cfg(windows)]
+          Tweak::AvatarCropZoom(most) if avatar_crop::STEPS.contains(&most) => {
+             Hold::AvatarCropZoom(most)
+@@ -1133,6 +1134,7 @@ impl Platform for Desktop {
+          | Tweak::ImageFilename
+          | Tweak::ImageFullUrl
+          | Tweak::AttachmentAction(_)
++         | Tweak::Save(..)
+          | Tweak::VoiceDownload
+          | Tweak::FullSearchContext
+          | Tweak::YoutubeBlockAds
+@@ -1286,6 +1288,19 @@ impl Platform for Desktop {
+       phoenix_ui_desktop::save_path(suggested).map_err(|_| UiRefusal::Failed)
+    }
+ 
++   fn saves(&self, plugin: &str, tag: u32) -> Option<phoenix_runtime::save::Saving> {
++      holds::saves(plugin, tag)
++   }
++
++   fn download(
++      &self,
++      url: &str,
++      limit: u64,
++      out: &mut dyn std::io::Write,
++   ) -> Result<(), FetchError> {
++      fetch::download(url, limit, out)
++   }
++
+    fn font_families(&self) -> Result<Vec<String>, LookError> {
+       if !gpui_font::is_supported() {
+          return Err(LookError::NotOnThisPlatform);
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index db86cf26..66ef3fb1 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -323,6 +323,7 @@ impl Platform for Mobile {
+          | Tweak::ImageFullUrl
+          | Tweak::VoiceDownload
+          | Tweak::AttachmentAction(_)
++         | Tweak::Save(..)
+          | Tweak::AvatarCropZoom(_)
+          | Tweak::FullSearchContext
+          | Tweak::YoutubeBlockAds
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index 16be7294..5103ac5e 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -7,6 +7,7 @@ version.workspace = true
+ 
+ [dependencies]
+ base64       = { workspace = true }
++crc32fast    = { workspace = true }
+ flub         = { workspace = true }
+ futures      = { workspace = true }
+ log          = { workspace = true }
+diff --git a/crates/runtime/src/attachments.rs b/crates/runtime/src/attachments.rs
+index 83500303..cc052455 100644
+--- a/crates/runtime/src/attachments.rs
++++ b/crates/runtime/src/attachments.rs
+@@ -3,6 +3,11 @@ use serde_json::{
+    json,
+ };
+ 
++pub const HOSTS: [&str; 2] = [
++   "https://cdn.discordapp.com/",
++   "https://media.discordapp.net/",
++];
++
+ #[must_use]
+ pub fn named(url: &str) -> Option<(u64, &str)> {
+    let path = url.split(['?', '#']).next()?;
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index b8c49d46..624b9be8 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -70,6 +70,7 @@ mod platform;
+ mod plugin_platform;
+ pub mod presence;
+ pub mod remote;
++pub mod save;
+ pub mod store;
+ pub mod traffic;
+ pub mod update;
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 99e255cf..402d6f3d 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -5,6 +5,7 @@
+ 
+ use std::{
+    ffi::c_void,
++   io::Write,
+    path::{
+       Path,
+       PathBuf,
+@@ -36,6 +37,7 @@ use crate::{
+    },
+    permissions::Permissions,
+    remote,
++   save::Saving,
+    store::{
+       Rows,
+       StoreError,
+@@ -176,6 +178,7 @@ pub enum Tweak {
+    YoutubeUnblock,
+    SpotifyEmbedVolume(u8),
+    AttachmentAction(u32),
++   Save(Saving, u32),
+    AvatarCropZoom(u8),
+    /// The message hover bar shows this many quick reactions.
+    QuickReactions(u8),
+@@ -191,6 +194,11 @@ const QUICK_REACTIONS: &str = "quick-reactions-";
+ const SOUND_VOLUME: &str = "sound-volume-";
+ const SPOTIFY_EMBED_VOLUME: &str = "spotify-embed-volume-";
+ const ATTACHMENT_ACTION: &str = "attachment-action-";
++const SAVES: [(&str, Saving); 3] = [
++   ("save-message-", Saving::Message),
++   ("save-media-", Saving::Media),
++   ("save-files-", Saving::Files),
++];
+ const AVATAR_CROP_ZOOM: &str = "avatar-crop-zoom-";
+ const EMOJI_SET: &str = "emoji-set-";
+ const CLIENT_THEME: &str = "client-theme-";
+@@ -243,6 +251,12 @@ impl FromStr for Tweak {
+             if let Some(tag) = name.strip_prefix(ATTACHMENT_ACTION) {
+                return tag.parse().map(Self::AttachmentAction).map_err(drop);
+             }
++            if let Some((tag, saving)) = SAVES
++               .iter()
++               .find_map(|(prefix, saving)| Some((name.strip_prefix(prefix)?, *saving)))
++            {
++               return tag.parse().map(|tag| Self::Save(saving, tag)).map_err(drop);
++            }
+             if let Some(most) = name.strip_prefix(AVATAR_CROP_ZOOM) {
+                return most.parse().map(Self::AvatarCropZoom).map_err(drop);
+             }
+@@ -1081,6 +1095,17 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   fn saves(&self, _plugin: &str, _tag: u32) -> Option<Saving> {
++      None
++   }
++
++   fn download(&self, url: &str, _limit: u64, _out: &mut dyn Write) -> Result<(), FetchError> {
++      Err(FetchError::Platform {
++         url:     url.to_owned(),
++         message: "downloads are not on this platform".to_owned(),
++      })
++   }
++
+    fn font_families(&self) -> Result<Vec<String>, LookError> {
+       Err(LookError::NotOnThisPlatform)
+    }
+diff --git a/crates/runtime/src/save.rs b/crates/runtime/src/save.rs
+new file mode 100644
+index 00000000..e2814859
+--- /dev/null
++++ b/crates/runtime/src/save.rs
+@@ -0,0 +1,1284 @@
++use std::{
++   collections::HashSet,
++   fmt::Write as _,
++   fs::{
++      self,
++      File,
++   },
++   io::{
++      self,
++      Seek,
++      SeekFrom,
++      Write,
++   },
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::atomic::{
++      AtomicBool,
++      Ordering,
++   },
++   time::SystemTime,
++};
++
++use serde_json::Value as Json;
++
++use crate::{
++   attachments,
++   fetch::FetchError,
++   platform::Platform,
++};
++
++const MAX_NAME: usize = 120;
++const MAX_EXTENSION: usize = 16;
++const MAX_FILE: u64 = 500 << 20;
++const MAX_SAVE: u64 = 1 << 30;
++const MEDIA: [&str; 17] = [
++   "apng", "avi", "avif", "bmp", "gif", "heic", "heif", "jpeg", "jpg", "jxl", "m4v", "mkv", "mov",
++   "mp4", "png", "webm", "webp",
++];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Saving {
++   Message,
++   Media,
++   Files,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Refused {
++   TooLarge,
++   Exists,
++   Disk,
++   Failed,
++}
++
++impl Refused {
++   const fn text(self, saving: Saving) -> &'static str {
++      match (self, saving) {
++         (Self::TooLarge, _) => "These files are too large to save together",
++         (Self::Exists, _) => "A file with that name just appeared there, nothing was saved",
++         (Self::Disk | Self::Failed, Saving::Message) => "Could not save the message",
++         (Self::Disk | Self::Failed, _) => "Could not save the attachments",
++      }
++   }
++}
++
++impl From<io::Error> for Refused {
++   fn from(err: io::Error) -> Self {
++      match err.kind() {
++         io::ErrorKind::AlreadyExists => Self::Exists,
++         _ => Self::Disk,
++      }
++   }
++}
++
++#[derive(Clone)]
++struct Picked {
++   path:    PathBuf,
++   replace: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Mark {
++   Kept,
++   NoRoom,
++   Failed,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++struct Saved {
++   name:    String,
++   missing: usize,
++   of:      usize,
++}
++
++trait Desk {
++   fn pick(&self, suggested: &str) -> Result<Option<Picked>, Refused>;
++   fn download(&self, url: &str, limit: u64, out: &mut dyn Write) -> Result<(), FetchError>;
++
++   fn mark(&self, path: &Path, file: &File) -> Mark {
++      mark(path, file)
++   }
++}
++
++impl Desk for &dyn Platform {
++   fn pick(&self, suggested: &str) -> Result<Option<Picked>, Refused> {
++      let path = self.save_path(suggested).map_err(|_| Refused::Failed)?;
++      Ok(path.map(|path| {
++         Picked {
++            replace: path.exists(),
++            path,
++         }
++      }))
++   }
++
++   fn download(&self, url: &str, limit: u64, out: &mut dyn Write) -> Result<(), FetchError> {
++      Platform::download(*self, url, limit, out)
++   }
++}
++
++struct Attached {
++   name: String,
++   url:  String,
++   size: u64,
++}
++
++const fn hidden(letter: char) -> bool {
++   matches!(
++      letter,
++      '\u{ad}'
++         | '\u{61c}'
++         | '\u{200b}'..='\u{200f}'
++         | '\u{2028}'..='\u{202e}'
++         | '\u{2060}'..='\u{206f}'
++         | '\u{feff}'
++   )
++}
++
++fn split(name: &str) -> (&str, &str) {
++   name
++      .rfind('.')
++      .filter(|&at| at > 0 && (2..=MAX_EXTENSION).contains(&name[at..].chars().count()))
++      .map_or((name, ""), |at| name.split_at(at))
++}
++
++fn is_device(name: &str) -> bool {
++   let stem = name.split('.').next().unwrap_or_default();
++   let stem = stem.trim_end().to_uppercase();
++   matches!(
++      stem.as_str(),
++      "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
++   ) || ["COM", "LPT"].iter().any(|port| {
++      stem.strip_prefix(port).is_some_and(|number| {
++         let mut letters = number.chars();
++         letters.next().is_some_and(|n| "0123456789¹²³".contains(n)) && letters.next().is_none()
++      })
++   })
++}
++
++fn clean_name(name: &str) -> String {
++   let name = name
++      .split_whitespace()
++      .collect::<Vec<_>>()
++      .join(" ")
++      .replace(
++         |letter: char| letter.is_control() || hidden(letter) || r#"\/:*?"<>|%"#.contains(letter),
++         "_",
++      );
++   let name = name.trim_end_matches(['.', ' ']);
++   let device = if is_device(name) { "_" } else { "" };
++   let (stem, extension) = split(name);
++   let room = MAX_NAME - device.len() - extension.chars().count();
++   let stem = stem.chars().take(room).collect::<String>();
++   let name = format!("{device}{stem}{extension}");
++   let name = name.trim_end_matches(['.', ' ']);
++   if name.is_empty() {
++      "file".to_owned()
++   } else {
++      name.to_owned()
++   }
++}
++
++fn numbered(name: &str, used: &mut HashSet<String>) -> String {
++   let mut next = name.to_owned();
++   let mut count = 1_u32;
++   while !used.insert(next.to_lowercase()) {
++      count += 1;
++      let (stem, extension) = split(name);
++      next = format!("{stem} ({count}){extension}");
++   }
++   next
++}
++
++fn is_media(name: &str) -> bool {
++   let extension = split(name).1.trim_start_matches('.');
++   MEDIA
++      .iter()
++      .any(|media| extension.eq_ignore_ascii_case(media))
++}
++
++fn list<'json>(json: &'json Json, key: &str) -> impl Iterator<Item = &'json Json> {
++   json[key].as_array().into_iter().flatten()
++}
++
++fn forwarded(message: &Json) -> impl Iterator<Item = &Json> {
++   list(message, "message_snapshots").map(|snapshot| &snapshot["message"])
++}
++
++fn attached(message: &Json, saving: Saving) -> Option<Vec<Attached>> {
++   std::iter::once(message)
++      .chain(forwarded(message))
++      .flat_map(|message| list(message, "attachments"))
++      .map(|file| {
++         let url = file["url"].as_str()?;
++         let at_discord = attachments::HOSTS.iter().any(|host| url.starts_with(host));
++         if !at_discord || attachments::named(url).is_none() {
++            return None;
++         }
++         Some(Attached {
++            name: clean_name(file["filename"].as_str()?),
++            url:  url.to_owned(),
++            size: file["size"].as_u64().unwrap_or(0),
++         })
++      })
++      .filter(|file| {
++         saving != Saving::Media || file.as_ref().is_none_or(|file| is_media(&file.name))
++      })
++      .collect()
++}
++
++#[must_use]
++pub fn fits(saving: Saving, message: &str) -> bool {
++   let message = serde_json::from_str::<Json>(message).unwrap_or(Json::Null);
++   match saving {
++      Saving::Message => id_of(&message).is_ok(),
++      Saving::Media | Saving::Files => {
++         attached(&message, saving).is_some_and(|files| !files.is_empty())
++      },
++   }
++}
++
++fn id_of(message: &Json) -> Result<u64, Refused> {
++   message["id"]
++      .as_str()
++      .and_then(|id| id.parse().ok())
++      .ok_or(Refused::Failed)
++}
++
++fn sent(message: &Json) -> Option<(&str, &str)> {
++   let sent = message["timestamp"].as_str()?;
++   let shaped = |text: &str, shape: &str| {
++      text.bytes().zip(shape.bytes()).all(|(byte, like)| {
++         if like == b'0' {
++            byte.is_ascii_digit()
++         } else {
++            byte == like
++         }
++      })
++   };
++   let (day, time) = (sent.get(..10)?, sent.get(11..19)?);
++   let utc = sent.ends_with("+00:00") || sent.ends_with('Z');
++   (utc && shaped(day, "0000-00-00") && shaped(time, "00:00:00")).then_some((day, time))
++}
++
++fn body(message: &Json) -> String {
++   let text = |json: &Json, key: &str| json[key].as_str().unwrap_or_default().to_owned();
++   let mut out = text(message, "content");
++   for (at, file) in list(message, "attachments").enumerate() {
++      if at == 0 {
++         out.push_str("\n  Attachments:");
++      }
++      let _ = write!(
++         out,
++         "\n    - {} ({})",
++         text(file, "filename"),
++         text(file, "url")
++      );
++   }
++   for (at, embed) in list(message, "embeds").enumerate() {
++      if at == 0 {
++         out.push_str("\n  Embeds:");
++      }
++      for (label, key) in [
++         ("Title", "title"),
++         ("Description", "description"),
++         ("URL", "url"),
++      ] {
++         let value = text(embed, key);
++         if !value.is_empty() {
++            let _ = write!(out, "\n    {label}: {value}");
++         }
++      }
++   }
++   for message in forwarded(message) {
++      out.push_str("\n  Forwarded: ");
++      out.push_str(&body(message));
++   }
++   out
++}
++
++fn message_text(message: &Json) -> String {
++   let at = sent(message).map_or_else(String::new, |(day, time)| format!("[{day} {time} UTC] "));
++   let author = &message["author"];
++   let name = author["username"].as_str().unwrap_or("Unknown");
++   let tag = author["discriminator"]
++      .as_str()
++      .filter(|tag| *tag != "0")
++      .map_or_else(String::new, |tag| format!("#{tag}"));
++   format!("{at}{name}{tag}: {}", body(message))
++}
++
++struct Capped<W> {
++   out:  W,
++   sum:  crc32fast::Hasher,
++   len:  u64,
++   cap:  u64,
++   over: bool,
++   disk: bool,
++}
++
++impl<W: Write> Write for Capped<W> {
++   fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++      if bytes.len() as u64 > self.cap - self.len {
++         self.over = true;
++         return Err(io::Error::other("larger than allowed"));
++      }
++      let wrote = self.out.write(bytes).inspect_err(|_| self.disk = true)?;
++      self.sum.update(&bytes[..wrote]);
++      self.len += wrote as u64;
++      Ok(wrote)
++   }
++
++   fn flush(&mut self) -> io::Result<()> {
++      self.out.flush()
++   }
++}
++
++fn fetched(
++   desk: &impl Desk,
++   url: &str,
++   left: &mut u64,
++   out: impl Write,
++) -> Result<(u32, u64), Refused> {
++   let mut out = Capped {
++      out,
++      sum: crc32fast::Hasher::new(),
++      len: 0,
++      cap: MAX_FILE.min(*left),
++      over: false,
++      disk: false,
++   };
++   let done = desk.download(url, out.cap, &mut out);
++   if out.disk {
++      return Err(Refused::Disk);
++   }
++   if out.over || matches!(done, Err(FetchError::TooLarge { .. })) {
++      return Err(Refused::TooLarge);
++   }
++   done.map_err(|err| {
++      match err {
++         FetchError::Status { status, .. } => {
++            log::warn!("save: Discord's file server answered {status}");
++         },
++         _ => log::warn!("save: a file could not be downloaded"),
++      }
++      Refused::Failed
++   })?;
++   *left -= out.len;
++   Ok((out.sum.finalize(), out.len))
++}
++
++fn described(name: &str, (sum, len): (u32, u32)) -> Vec<u8> {
++   const STORED_SINCE_2_0: [u8; 2] = [20, 0];
++   const NAMES_ARE_UTF_8: [u8; 2] = [0, 8];
++   const STORED: [u8; 2] = [0, 0];
++   const MIDNIGHT: [u8; 2] = [0, 0];
++   const FIRST_OF_1980: [u8; 2] = [0x21, 0];
++   let name_len = u16::try_from(name.len()).unwrap_or(0);
++   let mut out = [
++      STORED_SINCE_2_0,
++      NAMES_ARE_UTF_8,
++      STORED,
++      MIDNIGHT,
++      FIRST_OF_1980,
++   ]
++   .concat();
++   for word in [sum, len, len] {
++      out.extend(word.to_le_bytes());
++   }
++   out.extend(name_len.to_le_bytes());
++   out.extend([0; 2]);
++   out
++}
++
++fn zip(files: &[Attached], desk: &impl Desk, out: &mut File) -> Result<usize, Refused> {
++   let word = |at: u64| u32::try_from(at).map_err(|_| Refused::TooLarge);
++   let mut left = MAX_SAVE;
++   let mut used = HashSet::new();
++   let mut directory = Vec::new();
++   let mut count = 0_u16;
++   let mut why = Refused::Failed;
++   for file in files {
++      let name = numbered(&file.name, &mut used);
++      let start = out.stream_position()?;
++      let header = |of| {
++         [
++            b"PK\x03\x04".as_slice(),
++            &described(&name, of),
++            name.as_bytes(),
++         ]
++         .concat()
++      };
++      out.write_all(&header((0, 0)))?;
++      let (sum, len) = match fetched(desk, &file.url, &mut left, &mut *out) {
++         Ok(of) => of,
++         Err(Refused::Disk) => return Err(Refused::Disk),
++         Err(refused) => {
++            why = refused;
++            out.set_len(start)?;
++            out.seek(SeekFrom::Start(start))?;
++            continue;
++         },
++      };
++      let of = (sum, word(len)?);
++      out.seek(SeekFrom::Start(start))?;
++      out.write_all(&header(of))?;
++      out.seek(SeekFrom::End(0))?;
++      directory.extend([b"PK\x01\x02".as_slice(), &[20, 0], &described(&name, of)].concat());
++      directory.extend([0; 10]);
++      directory.extend(word(start)?.to_le_bytes());
++      directory.extend(name.as_bytes());
++      count = count.checked_add(1).ok_or(Refused::TooLarge)?;
++   }
++   if count == 0 {
++      return Err(why);
++   }
++   let start = word(out.stream_position()?)?;
++   out.write_all(&directory)?;
++   let mut end = b"PK\x05\x06\0\0\0\0".to_vec();
++   end.extend(count.to_le_bytes());
++   end.extend(count.to_le_bytes());
++   end.extend(word(directory.len() as u64)?.to_le_bytes());
++   end.extend(start.to_le_bytes());
++   end.extend([0; 2]);
++   out.write_all(&end)?;
++   Ok(files.len() - usize::from(count))
++}
++
++#[cfg_attr(not(windows), allow(dead_code, reason = "only Windows marks files"))]
++fn no_room(err: &io::Error, streams: Option<bool>) -> bool {
++   const ERROR_INVALID_NAME: i32 = 123;
++   streams.map_or_else(
++      || err.raw_os_error() == Some(ERROR_INVALID_NAME),
++      |streams| !streams,
++   )
++}
++
++#[cfg(windows)]
++fn keeps_streams(file: &File) -> Option<bool> {
++   use std::{
++      ffi::c_void,
++      os::windows::io::AsRawHandle as _,
++      ptr,
++   };
++
++   const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn GetVolumeInformationByHandleW(
++         file: *mut c_void,
++         name: *mut u16,
++         name_len: u32,
++         serial: *mut u32,
++         longest_name: *mut u32,
++         flags: *mut u32,
++         system: *mut u16,
++         system_len: u32,
++      ) -> i32;
++   }
++
++   let mut flags = 0;
++   // SAFETY: `file` is open for the whole call, `flags` is the only output
++   // asked for, and the others may be null.
++   let known = unsafe {
++      GetVolumeInformationByHandleW(
++         file.as_raw_handle(),
++         ptr::null_mut(),
++         0,
++         ptr::null_mut(),
++         ptr::null_mut(),
++         &raw mut flags,
++         ptr::null_mut(),
++         0,
++      )
++   };
++   (known != 0).then_some(flags & FILE_NAMED_STREAMS != 0)
++}
++
++#[cfg(windows)]
++fn mark(path: &Path, file: &File) -> Mark {
++   let mut stream = path.as_os_str().to_owned();
++   stream.push(":Zone.Identifier");
++   match fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
++      Ok(()) => Mark::Kept,
++      Err(err) if no_room(&err, keeps_streams(file)) => Mark::NoRoom,
++      Err(_) => Mark::Failed,
++   }
++}
++
++#[cfg(not(windows))]
++const fn mark(_path: &Path, _file: &File) -> Mark {
++   Mark::Kept
++}
++
++fn place<T>(
++   picked: &Picked,
++   desk: &impl Desk,
++   write: impl FnOnce(&mut File) -> Result<T, Refused>,
++) -> Result<T, Refused> {
++   static TOLD: AtomicBool = AtomicBool::new(false);
++
++   let path = picked.path.as_path();
++   let plain = path
++      .file_name()
++      .is_some_and(|name| !name.to_string_lossy().contains(':'));
++   if !path.is_absolute() || !plain {
++      return Err(Refused::Failed);
++   }
++   let now = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
++   let target = if picked.replace {
++      path.with_file_name(format!("plumecord-{}.part", now.as_nanos()))
++   } else {
++      path.to_owned()
++   };
++   let mut file = File::options().write(true).create_new(true).open(&target)?;
++   let marked = match desk.mark(&target, &file) {
++      Mark::Kept => Ok(()),
++      Mark::NoRoom => {
++         if !TOLD.swap(true, Ordering::Relaxed) {
++            log::info!("save: this drive keeps no download mark, saved without it, told once");
++         }
++         Ok(())
++      },
++      Mark::Failed => Err(Refused::Disk),
++   };
++   let done = marked.and_then(|()| write(&mut file)).and_then(|done| {
++      file.sync_all()?;
++      Ok(done)
++   });
++   drop(file);
++   let done = done.and_then(|done| {
++      if picked.replace {
++         fs::rename(&target, path)?;
++      }
++      Ok(done)
++   });
++   if done.is_err() && fs::remove_file(&target).is_err() {
++      log::warn!("save: an unfinished file could not be removed");
++   }
++   done
++}
++
++fn save(saving: Saving, message: &Json, desk: &impl Desk) -> Result<Option<Saved>, Refused> {
++   let id = id_of(message)?;
++   let put = |suggested: &str, of, fill: &dyn Fn(&mut File) -> Result<usize, Refused>| {
++      let Some(picked) = desk.pick(suggested)? else {
++         return Ok(None);
++      };
++      let missing = place(&picked, desk, |file| fill(file))?;
++      let name = picked.path.file_name().unwrap_or_default();
++      Ok(Some(Saved {
++         name: name.to_string_lossy().into_owned(),
++         missing,
++         of,
++      }))
++   };
++   if saving == Saving::Message {
++      let day = sent(message).map_or_else(String::new, |(day, _)| format!("-{day}"));
++      let text = message_text(message);
++      return put(&format!("message-{id}{day}.txt"), 1, &|file| {
++         file.write_all(text.as_bytes())?;
++         Ok(0)
++      });
++   }
++   let files = attached(message, saving).ok_or(Refused::Failed)?;
++   let total = files
++      .iter()
++      .fold(0_u64, |total, file| total.saturating_add(file.size));
++   if total > MAX_SAVE || files.iter().any(|file| file.size > MAX_FILE) {
++      return Err(Refused::TooLarge);
++   }
++   match files.as_slice() {
++      [] => Err(Refused::Failed),
++      [file] => {
++         put(&file.name, 1, &|out| {
++            fetched(desk, &file.url, &mut MAX_SAVE.clone(), out)?;
++            Ok(0)
++         })
++      },
++      files => {
++         put(&format!("attachments-{id}.zip"), files.len(), &|out| {
++            zip(files, desk, out)
++         })
++      },
++   }
++}
++
++fn told(saving: Saving, saved: Result<Option<Saved>, Refused>) -> Option<String> {
++   match saved {
++      Ok(saved) => {
++         let Saved { name, missing, of } = saved?;
++         log::info!("save: wrote a file, {missing} of {of} missing");
++         Some(match missing {
++            0 => format!("Saved {name}"),
++            1 => format!("Saved {name}, 1 of {of} files is missing"),
++            _ => format!("Saved {name}, {missing} of {of} files are missing"),
++         })
++      },
++      Err(refused) => {
++         log::warn!("save: refused, {refused:?}");
++         Some(refused.text(saving).to_owned())
++      },
++   }
++}
++
++static BUSY: AtomicBool = AtomicBool::new(false);
++
++struct Busy;
++
++impl Drop for Busy {
++   fn drop(&mut self) {
++      BUSY.store(false, Ordering::Release);
++   }
++}
++
++#[must_use]
++pub fn busy() -> bool {
++   BUSY.load(Ordering::Acquire)
++}
++
++pub(crate) fn start(saving: Saving, message: &str) {
++   let Some(platform) = crate::platform() else {
++      return;
++   };
++   if BUSY.swap(true, Ordering::AcqRel) {
++      platform.toast("Another save is not finished yet");
++      return;
++   }
++   let busy = Busy;
++   let message = serde_json::from_str::<Json>(message).unwrap_or(Json::Null);
++   let spawned = std::thread::Builder::new()
++      .name("plumecord-save".to_owned())
++      .spawn(move || {
++         let _busy = busy;
++         if let Some(toast) = told(saving, save(saving, &message, &platform)) {
++            platform.toast(&toast);
++         }
++      });
++   if spawned.is_err() {
++      platform.toast(Refused::Failed.text(saving));
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      cell::RefCell,
++      sync::{
++         Mutex,
++         PoisonError,
++      },
++   };
++
++   use serde_json::json;
++
++   use super::*;
++
++   const CDN: &str = "https://cdn.discordapp.com/attachments/1";
++
++   struct Fake {
++      picked:    Option<PathBuf>,
++      replace:   bool,
++      marks:     Option<Mark>,
++      body:      Vec<u8>,
++      suggested: RefCell<Vec<String>>,
++      asked:     RefCell<Vec<String>>,
++   }
++
++   impl Desk for Fake {
++      fn pick(&self, suggested: &str) -> Result<Option<Picked>, Refused> {
++         self.suggested.borrow_mut().push(suggested.to_owned());
++         Ok(self.picked.clone().map(|path| {
++            Picked {
++               path,
++               replace: self.replace,
++            }
++         }))
++      }
++
++      fn mark(&self, path: &Path, file: &File) -> Mark {
++         self.marks.unwrap_or_else(|| mark(path, file))
++      }
++
++      fn download(&self, url: &str, _limit: u64, out: &mut dyn Write) -> Result<(), FetchError> {
++         self.asked.borrow_mut().push(url.to_owned());
++         if url.ends_with("gone.png") {
++            return Err(FetchError::Status {
++               url:    url.to_owned(),
++               status: 404,
++            });
++         }
++         out.write_all(&self.body).map_err(|err| {
++            FetchError::Platform {
++               url:     url.to_owned(),
++               message: err.to_string(),
++            }
++         })
++      }
++   }
++
++   fn fake(picked: Option<PathBuf>) -> Fake {
++      Fake {
++         picked,
++         replace: false,
++         marks: None,
++         body: b"bytes".to_vec(),
++         suggested: RefCell::default(),
++         asked: RefCell::default(),
++      }
++   }
++
++   fn whole(name: &str, of: usize) -> Saved {
++      Saved {
++         name: name.to_owned(),
++         missing: 0,
++         of,
++      }
++   }
++
++   #[cfg(windows)]
++   fn marked(path: &Path) -> bool {
++      let mut stream = path.as_os_str().to_owned();
++      stream.push(":Zone.Identifier");
++      fs::read_to_string(stream).is_ok_and(|mark| mark == "[ZoneTransfer]\r\nZoneId=3\r\n")
++   }
++
++   fn keep_logs() -> impl Fn() -> String {
++      static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
++
++      struct Keep;
++      impl log::Log for Keep {
++         fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
++            true
++         }
++
++         fn log(&self, record: &log::Record<'_>) {
++            let line = record.args().to_string();
++            LOGGED
++               .lock()
++               .unwrap_or_else(PoisonError::into_inner)
++               .push(line);
++         }
++
++         fn flush(&self) {}
++      }
++
++      let _ = log::set_logger(&Keep);
++      log::set_max_level(log::LevelFilter::Trace);
++      || {
++         LOGGED
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .join("\n")
++      }
++   }
++
++   struct Dir(PathBuf);
++
++   impl Dir {
++      fn new(test: &str) -> Self {
++         let dir = std::env::temp_dir().join(format!("plumecord-{test}-{}", std::process::id()));
++         let _ = fs::remove_dir_all(&dir);
++         fs::create_dir(&dir).unwrap();
++         Self(dir)
++      }
++
++      fn names(&self) -> Vec<String> {
++         let mut names = fs::read_dir(&self.0)
++            .unwrap()
++            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
++            .collect::<Vec<_>>();
++         names.sort();
++         names
++      }
++   }
++
++   impl Drop for Dir {
++      fn drop(&mut self) {
++         let _ = fs::remove_dir_all(&self.0);
++      }
++   }
++
++   fn message(names: &[&str]) -> Json {
++      let files = names
++         .iter()
++         .enumerate()
++         .map(|(id, name)| {
++            json!({ "id": id.to_string(), "filename": name, "size": 5, "url": format!("{CDN}/{id}/{name}") })
++         })
++         .collect::<Vec<_>>();
++      json!({
++         "id": "42",
++         "content": "hello\nthere",
++         "timestamp": "2026-12-22T14:03:05.123000+00:00",
++         "author": { "username": "someone", "discriminator": "0" },
++         "attachments": files,
++      })
++   }
++
++   fn unzipped(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
++      let short =
++         |at: usize| usize::from(u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
++      let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
++      let long = |at: usize| usize::try_from(word(at)).unwrap();
++      let end = bytes.len() - 22;
++      assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
++      let mut at = long(end + 16);
++      assert_eq!(at + long(end + 12), end);
++      let mut files = Vec::new();
++      for _ in 0..short(end + 10) {
++         assert_eq!(&bytes[at..at + 4], b"PK\x01\x02");
++         let (len, name_len, local) = (long(at + 24), short(at + 28), long(at + 42));
++         let name = String::from_utf8(bytes[at + 46..at + 46 + name_len].to_vec()).unwrap();
++         assert_eq!(&bytes[local..local + 4], b"PK\x03\x04");
++         assert_eq!(bytes[local + 6..local + 26], bytes[at + 8..at + 28]);
++         assert_eq!(&bytes[local + 30..local + 30 + name_len], name.as_bytes());
++         let from = local + 30 + name_len;
++         let body = bytes[from..from + len].to_vec();
++         assert_eq!(crc32fast::hash(&body), word(at + 16));
++         files.push((name, body));
++         at += 46 + name_len;
++      }
++      assert_eq!(at, end);
++      files
++   }
++
++   #[test]
++   fn hostile_names_are_sanitised() {
++      for (name, clean) in [
++         ("image.png", "image.png"),
++         ("東京 ü.png", "東京 ü.png"),
++         ("CON.png", "_CON.png"),
++         ("con", "_con"),
++         ("nul .txt", "_nul .txt"),
++         ("LPT1.tar.gz", "_LPT1.tar.gz"),
++         ("com¹.log", "_com¹.log"),
++         ("COM12.webm", "COM12.webm"),
++         ("a:b.jpg", "a_b.jpg"),
++         ("a.txt:Zone.Identifier", "a.txt_Zone.Identifier"),
++         ("..\\x.exe", ".._x.exe"),
++         ("../../x.exe", ".._.._x.exe"),
++         ("C:\\Windows\\x.dll", "C__Windows_x.dll"),
++         ("%APPDATA%x.exe", "_APPDATA_x.exe"),
++         ("x. ", "x"),
++         ("x...", "x"),
++         ("a\0b\u{7}c.png", "a_b_c.png"),
++         ("photo\u{202e}gnp.exe", "photo_gnp.exe"),
++         ("a\u{200b}b\u{2066}.png", "a_b_.png"),
++         (
++            "cute.png                                .exe",
++            "cute.png .exe",
++         ),
++         ("line\r\nbreak.png", "line break.png"),
++         ("..", "file"),
++         ("", "file"),
++         (" ", "file"),
++      ] {
++         assert_eq!(clean_name(name), clean, "{name:?}");
++      }
++      let long = clean_name(&format!("{}.png", "x".repeat(300)));
++      assert_eq!(
++         (long.chars().count(), long.ends_with("x.png")),
++         (MAX_NAME, true)
++      );
++      assert_eq!(clean_name(&"é".repeat(300)).chars().count(), MAX_NAME);
++      assert_eq!(
++         clean_name(&format!("a.{}", "b".repeat(300)))
++            .chars()
++            .count(),
++         MAX_NAME
++      );
++   }
++
++   #[test]
++   fn duplicate_names_are_numbered() {
++      let mut used = HashSet::new();
++      let names = [
++         "image.png",
++         "IMAGE.png",
++         "image.png",
++         "image (2).png",
++         "none",
++         "none",
++      ]
++      .map(|name| numbered(&clean_name(name), &mut used));
++      assert_eq!(names, [
++         "image.png",
++         "IMAGE (2).png",
++         "image (3).png",
++         "image (2) (2).png",
++         "none",
++         "none (2)"
++      ]);
++   }
++
++   #[test]
++   fn nothing_is_written_without_a_picked_path() {
++      for saving in [Saving::Message, Saving::Media, Saving::Files] {
++         let desk = fake(None);
++         assert_eq!(save(saving, &message(&["a.png", "b.png"]), &desk), Ok(None));
++         assert_eq!(desk.suggested.borrow().len(), 1);
++         assert!(
++            desk.asked.borrow().is_empty(),
++            "a cancelled dialog downloads nothing"
++         );
++      }
++      for odd in ["relative.txt", "a.txt:stream"] {
++         let dir = Dir::new("odd");
++         let path = if odd.contains(':') {
++            dir.0.join(odd)
++         } else {
++            odd.into()
++         };
++         let desk = fake(Some(path));
++         assert_eq!(
++            save(Saving::Message, &message(&[]), &desk),
++            Err(Refused::Failed)
++         );
++         assert!(dir.names().is_empty() && !Path::new(odd).exists());
++      }
++   }
++
++   #[test]
++   fn one_file_is_saved_as_itself() {
++      let dir = Dir::new("one");
++      let path = dir.0.join("mine.png");
++      let desk = fake(Some(path.clone()));
++      let saved = save(Saving::Media, &message(&["CON.png", "notes.txt"]), &desk);
++      assert_eq!(saved, Ok(Some(whole("mine.png", 1))));
++      assert_eq!(*desk.suggested.borrow(), ["_CON.png"]);
++      assert_eq!(*desk.asked.borrow(), [format!("{CDN}/0/CON.png")]);
++      assert_eq!(fs::read(path).unwrap(), b"bytes");
++      assert_eq!(dir.names(), ["mine.png"]);
++   }
++
++   #[test]
++   fn several_files_are_one_zip() {
++      let dir = Dir::new("zip");
++      let path = dir.0.join("all.zip");
++      let desk = fake(Some(path.clone()));
++      let names = ["image.png", "image.png", "..\\ü.exe"];
++      save(Saving::Files, &message(&names), &desk).unwrap();
++      assert_eq!(*desk.suggested.borrow(), ["attachments-42.zip"]);
++      let bytes = b"bytes".to_vec();
++      assert_eq!(unzipped(&fs::read(path).unwrap()), [
++         ("image.png".to_owned(), bytes.clone()),
++         ("image (2).png".to_owned(), bytes.clone()),
++         (".._ü.exe".to_owned(), bytes),
++      ]);
++      assert_eq!(dir.names(), ["all.zip"]);
++   }
++
++   #[test]
++   fn files_that_fail_are_left_out_and_counted() {
++      let dir = Dir::new("partial");
++      let path = dir.0.join("all.zip");
++      let desk = fake(Some(path.clone()));
++      let names = ["a.png", "gone.png", "b.png", "gone.png"];
++      let saved = save(Saving::Media, &message(&names), &desk).unwrap();
++      let bytes = b"bytes".to_vec();
++      assert_eq!(unzipped(&fs::read(path).unwrap()), [
++         ("a.png".to_owned(), bytes.clone()),
++         ("b.png".to_owned(), bytes),
++      ]);
++      let toast = told(Saving::Media, Ok(saved)).unwrap();
++      assert_eq!(toast, "Saved all.zip, 2 of 4 files are missing");
++      let one = save(Saving::Media, &message(&names[..3]), &Fake {
++         replace: true,
++         ..desk
++      });
++      let toast = told(Saving::Media, one).unwrap();
++      assert_eq!(toast, "Saved all.zip, 1 of 3 files is missing");
++   }
++
++   #[test]
++   fn nothing_stays_when_every_download_fails() {
++      let dir = Dir::new("failed");
++      let desk = fake(Some(dir.0.join("all.zip")));
++      for names in [&["gone.png"][..], &["gone.png", "gone.png"]] {
++         let failed = save(Saving::Media, &message(names), &desk);
++         assert_eq!(failed, Err(Refused::Failed));
++         assert_eq!(dir.names(), Vec::<String>::new());
++      }
++   }
++
++   #[test]
++   fn a_disk_that_fails_stops_the_save() {
++      struct Full;
++      impl Write for Full {
++         fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
++            Err(io::Error::other("full"))
++         }
++
++         fn flush(&mut self) -> io::Result<()> {
++            Ok(())
++         }
++      }
++
++      let refused = fetched(&fake(None), CDN, &mut 99, Full);
++      assert_eq!(refused.err(), Some(Refused::Disk));
++   }
++
++   #[test]
++   fn a_file_the_user_agreed_to_replace_is_swapped_at_the_end() {
++      let dir = Dir::new("swap");
++      let path = dir.0.join("mine.png");
++      fs::write(&path, "older").unwrap();
++      let desk = Fake {
++         replace: true,
++         ..fake(Some(path.clone()))
++      };
++      let failed = save(Saving::Media, &message(&["gone.png"]), &desk);
++      assert_eq!(failed, Err(Refused::Failed));
++      assert_eq!(fs::read(&path).unwrap(), b"older");
++      assert_eq!(dir.names(), ["mine.png"]);
++
++      let picked = Picked {
++         path:    path.clone(),
++         replace: true,
++      };
++      place(&picked, &desk, |file| {
++         file.write_all(b"half")?;
++         assert_eq!(fs::read(&path)?, b"older");
++         assert_eq!(dir.names().len(), 2);
++         Ok(())
++      })
++      .unwrap();
++      assert_eq!(fs::read(&path).unwrap(), b"half");
++
++      save(Saving::Media, &message(&["a.png"]), &desk).unwrap();
++      assert_eq!(fs::read(&path).unwrap(), b"bytes");
++      assert_eq!(dir.names(), ["mine.png"]);
++      #[cfg(windows)]
++      assert!(marked(&path));
++   }
++
++   #[test]
++   fn a_drive_without_room_for_the_mark_saves_without_it() {
++      let logged = keep_logs();
++      let dir = Dir::new("fat");
++      let path = dir.0.join("a.png");
++      let desk = Fake {
++         marks: Some(Mark::NoRoom),
++         ..fake(Some(path.clone()))
++      };
++      let saved = save(Saving::Media, &message(&["a.png"]), &desk);
++      assert_eq!(saved, Ok(Some(whole("a.png", 1))));
++      assert_eq!(fs::read(&path).unwrap(), b"bytes");
++      #[cfg(windows)]
++      assert!(!marked(&path));
++      let again = Fake {
++         picked: Some(dir.0.join("again.png")),
++         ..desk
++      };
++      save(Saving::Media, &message(&["a.png"]), &again).unwrap();
++      assert_eq!(logged().matches("keeps no download mark").count(), 1);
++
++      let desk = Fake {
++         marks: Some(Mark::Failed),
++         ..fake(Some(dir.0.join("b.png")))
++      };
++      let refused = save(Saving::Media, &message(&["b.png"]), &desk);
++      assert_eq!(refused, Err(Refused::Disk));
++      assert!(desk.asked.borrow().is_empty());
++      assert_eq!(dir.names(), ["a.png", "again.png"]);
++   }
++
++   #[test]
++   fn only_a_drive_without_streams_has_no_room_for_the_mark() {
++      let (name, denied) = (
++         io::Error::from_raw_os_error(123),
++         io::Error::from_raw_os_error(5),
++      );
++      for err in [&name, &denied] {
++         assert!(no_room(err, Some(false)));
++         assert!(!no_room(err, Some(true)));
++      }
++      assert!(no_room(&name, None) && !no_room(&denied, None));
++      #[cfg(windows)]
++      {
++         let dir = Dir::new("streams");
++         let file = File::create(dir.0.join("a")).unwrap();
++         assert_eq!(keeps_streams(&file), Some(true), "the test runs on NTFS");
++      }
++   }
++
++   #[test]
++   fn no_byte_link_or_name_reaches_a_log_or_error_toast() {
++      let logged = keep_logs();
++      let dir = Dir::new("quiet");
++      let mut desk = fake(Some(dir.0.join("mine.zip")));
++      desk.body = b"secretbytes".to_vec();
++      let toasts = [["gone.png", "gone.png"], ["secretname.png", "gone.png"]].map(|names| {
++         let saved = save(Saving::Files, &message(&names), &desk);
++         told(Saving::Files, saved).unwrap()
++      });
++      assert_eq!(toasts, [
++         "Could not save the attachments",
++         "Saved mine.zip, 1 of 2 files is missing"
++      ]);
++      let logged = logged();
++      assert!(logged.contains("save: wrote a file") && logged.contains("answered 404"));
++      assert!(
++         !logged.contains("secret") && !logged.contains(CDN),
++         "{logged}"
++      );
++   }
++
++   #[test]
++   fn a_file_the_dialog_did_not_ask_about_is_kept() {
++      let dir = Dir::new("kept");
++      let path = dir.0.join("mine.txt");
++      fs::write(&path, "older").unwrap();
++      let desk = fake(Some(path.clone()));
++      assert_eq!(
++         save(Saving::Message, &message(&[]), &desk),
++         Err(Refused::Exists)
++      );
++      assert_eq!(
++         save(Saving::Media, &message(&["a.png"]), &desk),
++         Err(Refused::Exists)
++      );
++      assert!(desk.asked.borrow().is_empty());
++      assert_eq!(fs::read(path).unwrap(), b"older");
++   }
++
++   #[test]
++   fn the_mark_comes_before_the_first_byte() {
++      let dir = Dir::new("early");
++      let picked = Picked {
++         path:    dir.0.join("a.png"),
++         replace: false,
++      };
++      place(&picked, &fake(None), |file| {
++         assert_eq!(file.metadata()?.len(), 0);
++         #[cfg(windows)]
++         assert!(marked(&picked.path));
++         Ok(())
++      })
++      .unwrap();
++   }
++
++   #[test]
++   fn non_cdn_attachment_is_refused() {
++      let mut one = message(&["a.png", "b.png"]);
++      assert!(fits(Saving::Media, &one.to_string()));
++      for url in [
++         "https://example.com/attachments/1/2/a.png",
++         "http://cdn.discordapp.com/attachments/1/2/a.png",
++         "https://cdn.discordapp.com.example.com/attachments/1/2/a.png",
++         "https://cdn.discordapp.com@example.com/attachments/1/2/a.png",
++         "https://cdn.discordapp.com/icons/1/a.png",
++         "file:///C:/attachments/1/2/a.png",
++         "",
++      ] {
++         one["attachments"][1]["url"] = json!(url);
++         let desk = fake(Some(std::env::temp_dir().join("plumecord-never.zip")));
++         assert_eq!(
++            save(Saving::Media, &one, &desk),
++            Err(Refused::Failed),
++            "{url}"
++         );
++         assert!(desk.suggested.borrow().is_empty() && desk.asked.borrow().is_empty());
++         assert!(!fits(Saving::Media, &one.to_string()));
++      }
++   }
++
++   #[test]
++   fn oversized_attachment_stops_the_save() {
++      let mut large = message(&["a.png", "b.png", "c.png"]);
++      large["attachments"][1]["size"] = json!(MAX_FILE + 1);
++      let desk = fake(Some(std::env::temp_dir().join("plumecord-never.zip")));
++      assert_eq!(save(Saving::Media, &large, &desk), Err(Refused::TooLarge));
++      for at in 0..3 {
++         large["attachments"][at]["size"] = json!(MAX_FILE);
++      }
++      assert_eq!(save(Saving::Media, &large, &desk), Err(Refused::TooLarge));
++      large["attachments"][0]["size"] = json!(u64::MAX);
++      assert_eq!(save(Saving::Media, &large, &desk), Err(Refused::TooLarge));
++      assert!(desk.suggested.borrow().is_empty() && desk.asked.borrow().is_empty());
++   }
++
++   #[test]
++   fn a_download_past_its_cap_is_cut_off() {
++      let desk = fake(None);
++      let mut left = 5;
++      let mut out = Vec::new();
++      let sum = fetched(&desk, CDN, &mut left, &mut out).unwrap();
++      assert_eq!((left, sum.1, out.as_slice()), (0, 5, b"bytes".as_slice()));
++
++      let (mut left, mut out) = (4, Vec::new());
++      assert_eq!(
++         fetched(&desk, CDN, &mut left, &mut out).err(),
++         Some(Refused::TooLarge)
++      );
++      assert!(out.len() <= 4);
++   }
++
++   #[test]
++   fn only_media_without_the_file_type_switch() {
++      let names = |saving, files: &[&str]| {
++         attached(&message(files), saving)
++            .unwrap()
++            .into_iter()
++            .map(|file| file.name)
++            .collect::<Vec<_>>()
++      };
++      let files = ["a.PNG", "b.mp4", "c.exe", "d.svg", "e.png.exe", "png"];
++      assert_eq!(names(Saving::Media, &files), ["a.PNG", "b.mp4"]);
++      assert_eq!(names(Saving::Files, &files).len(), files.len());
++      let mut lying = message(&["c.exe"]);
++      lying["attachments"][0]["content_type"] = json!("image/png");
++      assert!(!fits(Saving::Media, &lying.to_string()));
++      assert!(fits(Saving::Files, &lying.to_string()));
++      assert!(fits(Saving::Message, &message(&[]).to_string()));
++      assert!(!fits(Saving::Files, &message(&[]).to_string()));
++      assert!(!fits(Saving::Message, "not json"));
++   }
++
++   #[test]
++   fn forwarded_files_are_saved_too() {
++      let mut forward = message(&[]);
++      forward["message_snapshots"] = json!([{ "message": message(&["a.png"]) }]);
++      assert_eq!(attached(&forward, Saving::Media).unwrap().len(), 1);
++   }
++
++   #[test]
++   fn message_text_matches_equicord_layout() {
++      let mut one = message(&["a.png"]);
++      one["embeds"] = json!([{ "title": "T", "description": "D", "url": "https://example.com" }]);
++      assert_eq!(
++         message_text(&one),
++         format!(
++            "[2026-12-22 14:03:05 UTC] someone: hello\nthere\n  Attachments:\n    - a.png \
++             ({CDN}/0/a.png)\n  Embeds:\n    Title: T\n    Description: D\n    URL: \
++             https://example.com"
++         )
++      );
++      one = message(&[]);
++      one["author"]["discriminator"] = json!("1234");
++      one["message_snapshots"] = json!([{ "message": { "content": "older" } }]);
++      assert_eq!(
++         message_text(&one),
++         "[2026-12-22 14:03:05 UTC] someone#1234: hello\nthere\n  Forwarded: older"
++      );
++   }
++
++   #[test]
++   fn the_message_file_is_named_by_id_and_date() {
++      let desk = fake(None);
++      let mut one = message(&[]);
++      save(Saving::Message, &one, &desk).unwrap();
++      one["timestamp"] = json!("../../../../x");
++      save(Saving::Message, &one, &desk).unwrap();
++      one["id"] = json!("../x");
++      assert_eq!(save(Saving::Message, &one, &desk), Err(Refused::Failed));
++      assert_eq!(*desk.suggested.borrow(), [
++         "message-42-2026-12-22.txt",
++         "message-42.txt"
++      ]);
++   }
++}
+diff --git a/crates/runtime/src/wasm/actions.rs b/crates/runtime/src/wasm/actions.rs
+index c8043426..1e5b8599 100644
+--- a/crates/runtime/src/wasm/actions.rs
++++ b/crates/runtime/src/wasm/actions.rs
+@@ -242,6 +242,10 @@ fn registered(id: u64) -> Option<(Arc<Session>, u32)> {
+       .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
+ }
+ 
++fn saving(session: &Session, tag: u32) -> Option<crate::save::Saving> {
++   crate::platform()?.saves(&session.plugin.upgrade()?.shared.name, tag)
++}
++
+ #[derive(Clone)]
+ struct Tap {
+    id:       u64,
+@@ -398,6 +402,9 @@ fn lease_of(message: &str) -> Lease {
+ #[must_use]
+ pub fn asked(id: u64, message: &str) -> Option<bool> {
+    let (session, tag) = registered(id)?;
++   if let Some(saving) = saving(&session, tag) {
++      return Some(crate::save::fits(saving, message));
++   }
+    let lease = lease_of(message);
+    let root = lease.root();
+    let shown = session.blocking("message menu", async |accessor, exports| {
+@@ -491,6 +498,10 @@ pub fn press(id: u64, child: Option<u32>, message: &str) {
+    let Some((session, tag)) = registered(id) else {
+       return;
+    };
++   if let Some(saving) = saving(&session, tag) {
++      crate::save::start(saving, message);
++      return;
++   }
+    let lease = lease_of(message);
+    session.run("message press", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
+index abfd305f..4c656f9f 100644
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -343,6 +343,7 @@ unsafe extern "system" {
+ 
+ const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+ const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
++const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+ const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+ const OFN_EXPLORER: u32 = 0x0008_0000;
+ 
+@@ -888,6 +889,17 @@ fn shell_execute(target: &str) -> Result<(), Error> {
+    Ok(())
+ }
+ 
++const fn dialog_flags(saving: bool) -> u32 {
++   OFN_PATHMUSTEXIST
++      | OFN_NOCHANGEDIR
++      | OFN_EXPLORER
++      | if saving {
++         OFN_OVERWRITEPROMPT
++      } else {
++         OFN_FILEMUSTEXIST
++      }
++}
++
+ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+    use std::os::windows::ffi::OsStringExt as _;
+ 
+@@ -922,7 +934,7 @@ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error>
+       n_max_file_title:    0,
+       lpstr_initial_dir:   ptr::null(),
+       lpstr_title:         title.as_ptr(),
+-      flags:               OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
++      flags:               dialog_flags(save.is_some()),
+       n_file_offset:       0,
+       n_file_extension:    0,
+       lpstr_def_ext:       def_ext.as_ptr(),
+@@ -939,7 +951,6 @@ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error>
+       if save.is_some() {
+          GetSaveFileNameW(&raw mut ofn)
+       } else {
+-         ofn.flags |= OFN_FILEMUSTEXIST;
+          GetOpenFileNameW(&raw mut ofn)
+       }
+    };
+@@ -1862,3 +1873,17 @@ mod toast {
+       })
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn the_save_dialog_asks_before_a_file_is_replaced() {
++      assert_eq!(OFN_OVERWRITEPROMPT, 2);
++      assert_ne!(dialog_flags(true) & OFN_OVERWRITEPROMPT, 0);
++      assert_eq!(dialog_flags(true) & OFN_FILEMUSTEXIST, 0);
++      assert_eq!(dialog_flags(false) & OFN_OVERWRITEPROMPT, 0);
++      assert_ne!(dialog_flags(false) & OFN_FILEMUSTEXIST, 0);
++   }
++}

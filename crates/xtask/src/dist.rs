@@ -3,12 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use plumecord_discovery::{DiscordChannel, find_installs, installed_builds};
+use plumecord_discovery::{DiscordChannel, PhoenixInstall, find_installs, installed_builds};
 use plumecord_manifest::{Backend, Index, Source, Status, Upstream, build_index, parse};
 use plumecord_update::{DISCORD_BUILDS, DiscordBuilds, TrustStore, asset_name};
 use semver::Version;
 
 use crate::compat::TABLES;
+use crate::discord::build_sigscan;
 use crate::module::{crate_names, crates, refuse_sends, refuse_unsafe, verify_reach};
 use crate::new_module::sunbird_plugin_grants;
 use crate::notices::{THIRD_PARTY, third_party};
@@ -406,24 +407,22 @@ pub fn supported_line(builds: &DiscordBuilds) -> String {
     )
 }
 
-fn accepts(launcher: &Path, exe: &Path, tables: &Path) -> bool {
+fn accepts(launcher: &Path, exe: &Path) -> bool {
     Command::new(launcher)
         .arg("--check")
         .arg(exe)
-        .arg(tables)
         .status()
         .is_ok_and(|status| status.success())
 }
 
-fn installed_and_accepted(launcher: &Path, tables: &Path) -> Vec<(DiscordChannel, Version)> {
+fn installed_and_accepted(launcher: &Path) -> Vec<PhoenixInstall> {
     let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)) else {
         return Vec::new();
     };
     find_installs(Path::new(&local))
         .iter()
         .flat_map(installed_builds)
-        .filter(|build| accepts(launcher, &build.exe, tables))
-        .map(|build| (build.channel, build.version))
+        .filter(|build| accepts(launcher, &build.exe))
         .collect()
 }
 
@@ -466,11 +465,25 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let pin = read_pin(&root.join("vendor/sunbird.pin"))?;
     let source = source_text(&args.version, &commit, &pin, &own, &bundled);
     write_legal(&root, &files, &notices, &source)?;
-    let (launcher, tables) = (files.join(BINARIES[0].1), files.join(TABLES));
-    let mut checked = installed_and_accepted(&launcher, &tables);
-    for exe in &args.discord_exe {
-        accepts(&launcher, exe, &tables);
+    let launcher = files.join(BINARIES[0].1);
+    let installed = installed_and_accepted(&launcher);
+    let mut located: Vec<&Path> = args
+        .discord_exe
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|exe| accepts(&launcher, exe))
+        .collect();
+    located.extend(installed.iter().map(|build| build.exe.as_path()));
+    if !located.is_empty() {
+        let sigscan = build_sigscan()?;
+        for exe in located {
+            sigscan.ship(exe, &files.join(TABLES))?;
+        }
     }
+    let mut checked: Vec<_> = installed
+        .into_iter()
+        .map(|build| (build.channel, build.version))
+        .collect();
     checked.extend(args.discord_build.iter().cloned());
     let builds = discord_builds(checked);
     let builds_json = files.join(DISCORD_BUILDS);
