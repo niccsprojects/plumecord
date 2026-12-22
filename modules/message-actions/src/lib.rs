@@ -32,6 +32,8 @@ use sunbird_sdk::{Api, Event};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
+plumecord_sdk::relationships!(crate::sunbird::plugin);
+
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
     Copy,
@@ -42,7 +44,6 @@ enum Hook {
     List,
     Profile,
     Export,
-    Download,
     CopyFile,
     HideMessage,
     HideButton,
@@ -62,6 +63,7 @@ enum Hook {
     ReplyPage,
     ShowEmbed,
     Mention,
+    Download,
 }
 
 #[expect(
@@ -74,6 +76,7 @@ enum Held {
     Status(Vec<Subscription>),
     Colors(Interceptor),
     Save(Action, Switch),
+    Download(Action, Switch, Option<Switch>),
     CopyFile(Action, Option<Switch>),
     Hiding(hiding::Hooks),
     Replies(replies::Hooks),
@@ -279,7 +282,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             transfer::export_row().map(|(row, switch)| Held::Save(row, switch))
         }
         Toggle::DownloadAllAttachments => {
-            transfer::download_row().map(|(row, switch)| Held::Save(row, switch))
+            transfer::download_row().map(|(row, switch, bar)| Held::Download(row, switch, bar))
         }
         Toggle::CopyFileContents => {
             transfer::copy_button().map(|(row, beside)| Held::CopyFile(row, beside))

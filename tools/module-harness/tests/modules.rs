@@ -12,3 +12,5 @@ mod notifications_pings;
 mod privacy_shield;
 #[path = "../../../modules/profiles-friends/tests/harness.rs"]
 mod profiles_friends;
+#[path = "../../../modules/server-tools/tests/harness.rs"]
+mod server_tools;

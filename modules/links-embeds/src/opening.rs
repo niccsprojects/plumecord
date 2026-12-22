@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use crate::rules::{APPS, CUSTOM, ENGINES, color_switches, engine_switch};
 use crate::sunbird::plugin::settings::{
     Choice, Kind, Select, Spec, SwitchSpec, Value, get as setting,
@@ -7,6 +9,7 @@ use crate::{Toggle, is_on};
 
 const DOMAIN: &str = "domain";
 const FILE: &str = "file";
+const PROGRAMS_SWITCH: &str = "skip-file-warning";
 const ENGINE: &str = "replacementEngine";
 const ENGINE_ADDRESS: &str = "customEngineURL";
 const PATTERNS: &str = "patterns";
@@ -21,6 +24,10 @@ const TITLES: [&str; APPS.len()] = [
 ];
 const NO_LINKS: &str =
     "what a pressed link does was not found in this Discord build, so links open as before";
+
+thread_local! {
+    static PROGRAMS: Cell<bool> = const { Cell::new(false) };
+}
 
 fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
     Spec {
@@ -57,10 +64,16 @@ pub fn settings() -> Vec<Spec> {
         "Any website opens at once, links to programs still ask",
         true,
     ));
+    let programs = take(PROGRAMS_SWITCH).is_ok();
+    PROGRAMS.set(programs);
     specs.push(switch(
         FILE,
         "Programs too",
-        "Files that can harm your PC download at once. Needs Websites",
+        if programs {
+            "Files that can harm your PC download at once. Needs Websites"
+        } else {
+            "Not available on this Discord build, programs always ask"
+        },
         false,
     ));
     specs.push(Spec {
@@ -134,8 +147,8 @@ pub fn wanted() -> Vec<String> {
     }
     if is_on(Toggle::AlwaysTrust) && !matches!(setting(DOMAIN), Value::Switch(false)) {
         wanted.push("skip-link-warning".to_owned());
-        if is_set(FILE) {
-            wanted.push("skip-file-warning".to_owned());
+        if PROGRAMS.get() && is_set(FILE) {
+            wanted.push(PROGRAMS_SWITCH.to_owned());
         }
     }
     if is_on(Toggle::ReplaceGoogleSearch) {

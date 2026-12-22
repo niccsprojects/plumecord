@@ -9,11 +9,10 @@ use crate::sunbird::plugin::entities::Message;
 use crate::sunbird::plugin::http::{FetchError, Method, Request, fetch};
 use crate::sunbird::plugin::log::Level;
 use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
-use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{Action, Choice, MessageAction, add_message_action, copy, toast};
-use crate::{Hook, Toggle, is_on, items, say_once};
+use crate::{Hook, Toggle, in_hover_bar, is_on, items, relationships, say_once};
 
 const EVERY_TYPE: &str = "downloadAllFileTypes";
 pub const COPY_FRIENDS: &str = "copyFriendsList";
@@ -22,12 +21,6 @@ const NO_MENU: &str = "the message menu was not found in this Discord build";
 const NO_DIALOG: &str = "Plumecord can't ask where to save a file on this system";
 const NOT_DOWNLOADED: &str = "This file could not be downloaded";
 const NO_FRIENDS: &str = "Discord has no friends list on this PC right now";
-const FRIENDS: &str = "SELECT \
-    json_extract(CAST(r.v AS TEXT), '$.type'), \
-    json_extract(CAST(u.v AS TEXT), '$.username'), \
-    json_extract(CAST(u.v AS TEXT), '$.discriminator') \
-    FROM relationships r LEFT JOIN users u ON u.k = r.k \
-    WHERE json_extract(CAST(r.v AS TEXT), '$.type') BETWEEN 1 AND 4 ORDER BY r.k";
 
 thread_local! {
     static EVERY: RefCell<Option<Switch>> = const { RefCell::new(None) };
@@ -80,9 +73,10 @@ pub fn export_row() -> Result<(Action, Switch), Unavailable> {
     saving(Hook::Export, &row("Export message", None), "message")
 }
 
-pub fn download_row() -> Result<(Action, Switch), Unavailable> {
+pub fn download_row() -> Result<(Action, Switch, Option<Switch>), Unavailable> {
     let row = row("Download all attachments", Some("Download"));
-    saving(Hook::Download, &row, "media")
+    let (action, switch) = saving(Hook::Download, &row, "media")?;
+    Ok((action, switch, in_hover_bar(Hook::Download)))
 }
 
 pub fn copy_button() -> Result<(Action, Option<Switch>), Unavailable> {
@@ -177,39 +171,29 @@ pub async fn copy_text_file(message: &Message) {
     }
 }
 
-fn contact(row: &[Field]) -> Option<Contact> {
-    let text = |at: usize| match row.get(at) {
-        Some(Field::Text(text)) => Some(text.clone()),
-        _ => None,
-    };
-    let Some(Field::Integer(kind)) = row.first() else {
-        return None;
-    };
-    Some(Contact {
-        kind: u64::try_from(*kind).ok()?,
-        username: text(1)?,
-        discriminator: text(2),
-    })
-}
-
 pub async fn copy_friends() {
     if !is_on(Toggle::ExportMessages) {
         toast("Turn on Export messages first");
         return;
     }
-    let rows = sql(FRIENDS.to_owned(), Vec::new())
-        .await
-        .map_or_default(|found| found.rows);
-    let contacts = rows
-        .iter()
-        .filter_map(|row| contact(row))
+    let known = relationships::stored().await.unwrap_or_default();
+    let listed = known.iter().filter(|one| (1..=4).contains(&one.kind));
+    let contacts = listed
+        .clone()
+        .filter_map(|one| {
+            Some(Contact {
+                kind: one.kind,
+                username: one.username.clone()?,
+                discriminator: one.discriminator.clone(),
+            })
+        })
         .collect::<Vec<_>>();
     if contacts.is_empty() {
         toast(NO_FRIENDS);
         return;
     }
     copy(&contact_list(&contacts));
-    match rows.len() - contacts.len() {
+    match listed.count() - contacts.len() {
         0 => toast("Copied"),
         unknown => toast(&format!("Copied, {unknown} without a known name left out")),
     }

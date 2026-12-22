@@ -201,7 +201,7 @@ scenario!(cancelled_dialog_saves_and_loads_nothing, |app| {
     app.web_bytes(CDN, 200, b"bytes");
     let message = Message::new(9).file("a.png").file("b.png");
     app.action_labeled(EXPORT).press(&message);
-    app.action_labeled(DOWNLOAD).press(&message);
+    row(app, DOWNLOAD).press(&message);
     assert_eq!(app.proposed().len(), 2);
     assert!(app.fetched().is_empty());
     assert_eq!(app.toasts(), Vec::<String>::new());
@@ -221,7 +221,7 @@ scenario!(message_is_exported_where_picked, |app| {
 scenario!(download_takes_media_until_every_type_is_on, |app| {
     app.setting("DownloadAllAttachments").switch(true);
     app.web_bytes(CDN, 200, b"bytes");
-    let row = app.action_labeled(DOWNLOAD);
+    let row = row(app, DOWNLOAD);
     let mixed = Message::new(9).file("CON.png").file("tool.exe");
     assert!(row.shown_on(&mixed));
     assert!(!row.shown_on(&Message::new(9)));
@@ -249,7 +249,7 @@ scenario!(download_keeps_what_worked, |app| {
     app.web_bytes(CDN, 200, b"bytes");
     app.web_bytes("https://cdn.discordapp.com/attachments/9/2/", 404, b"");
     let path = picks(app, "some.zip");
-    app.action_labeled(DOWNLOAD)
+    row(app, DOWNLOAD)
         .press(&Message::new(9).file("a.png").file("b.png").file("c.png"));
     assert!(taken(&path).is_some_and(|zip| zip.starts_with(b"PK")));
     assert!(app.toasts()[0].ends_with("1 of 3 files is missing"));
@@ -259,7 +259,7 @@ scenario!(file_agreed_to_be_replaced_survives_a_failure, |app| {
     app.setting("DownloadAllAttachments").switch(true);
     let path = picks(app, "again.png");
     std::fs::write(&path, "older").expect("a file");
-    let row = app.action_labeled(DOWNLOAD);
+    let row = row(app, DOWNLOAD);
     app.web_bytes(CDN, 404, b"");
     row.press(&Message::new(9).file("a.png"));
     assert_eq!(std::fs::read(&path).expect("the old file"), b"older");
@@ -272,7 +272,7 @@ scenario!(failed_download_leaves_nothing, |app| {
     app.setting("DownloadAllAttachments").switch(true);
     app.web_bytes(CDN, 404, b"");
     let path = picks(app, "gone.png");
-    app.action_labeled(DOWNLOAD)
+    row(app, DOWNLOAD)
         .press(&Message::new(9).file("a.png"));
     assert_eq!(taken(&path), None);
     assert_eq!(app.toasts(), ["Could not save the attachments"]);
@@ -367,7 +367,7 @@ scenario!(only_cdn_urls_are_fetched, |app| {
     app.setting("DownloadAllAttachments").switch(true);
     copies(app, "a.txt", b"hello");
     let path = picks(app, "cdn.png");
-    app.action_labeled(DOWNLOAD)
+    row(app, DOWNLOAD)
         .press(&Message::new(9).file("a.png"));
     let _ = taken(&path);
     assert_eq!(app.fetched().len(), 2);
@@ -598,6 +598,30 @@ scenario!(media_comes_back_when_shown_again, |app| {
     assert!(!gone(&opens_channel(app, &[&message]), 60));
 });
 
+scenario!(export_has_the_media_that_is_hidden, |app| {
+    app.setting("HideMedia").switch(true);
+    app.setting("ExportMessages").switch(true);
+    let message = Message::new(60)
+        .saying("look")
+        .file("cat.png")
+        .video("https://www.youtube.com/watch?v=x", "A video");
+    row(app, "Hide media").press(&message);
+    assert!(app.edited().expect("the media goes").files().is_empty());
+
+    let path = picks(app, "hidden.txt");
+    app.action_labeled(EXPORT)
+        .press(&Message::new(60).saying("look"));
+    let text = String::from_utf8(taken(&path).expect("a file")).expect("text");
+    assert!(text.contains("look") && text.contains("cat.png") && text.contains("A video"));
+    assert!(app.edited().is_none(), "it stays hidden in Discord");
+
+    let path = picks(app, "other.txt");
+    app.action_labeled(EXPORT)
+        .press(&Message::new(61).saying("bare"));
+    let text = String::from_utf8(taken(&path).expect("a file")).expect("text");
+    assert!(!text.contains("cat.png"));
+});
+
 scenario!(turning_hide_media_off_gives_everything_back, |app| {
     app.setting("HideMedia").switch(true);
     let message = Message::new(60).file("cat.png");
@@ -730,7 +754,7 @@ scenario!(unfurl_waits_when_discord_says_so, |app| {
     assert!(app.edited().is_none());
 });
 
-const MENTION: u32 = 27;
+const MENTION: u32 = 26;
 
 scenario!(mention_button_types_the_mention, |app| {
     assert!(app.hover_button("Mention").is_none());
@@ -814,7 +838,13 @@ fn bar_buttons(app: &App) -> Vec<Tweak> {
 }
 
 scenario!(buttons_over_messages_keep_one_order, |app| {
-    let mut toggles = ["HideMessages", "HideMedia", "FindReply", "QuickMention"];
+    let mut toggles = [
+        "HideMessages",
+        "HideMedia",
+        "FindReply",
+        "QuickMention",
+        "DownloadAllAttachments",
+    ];
     let message = Message::new(50).by(HER).file("cat.png");
     for _ in 0..2 {
         for toggle in toggles {
@@ -823,7 +853,12 @@ scenario!(buttons_over_messages_keep_one_order, |app| {
         app.event("MESSAGE_CREATE", &replying(80, 50));
         assert_eq!(
             app.hover_bar(&message),
-            ["Hide message", "Hide media", "Jump to reply", "Mention"]
+            ["Hide message", "Hide media", "Jump to reply", "Mention", DOWNLOAD]
+        );
+        assert_eq!(
+            app.hover_bar(&Message::new(51).file("tool.exe")),
+            ["Hide message", "Hide media", "Mention"],
+            "no image or video to save"
         );
         assert_eq!(
             app.hover_bar(&Message::new(51)),
@@ -839,7 +874,13 @@ scenario!(buttons_over_messages_keep_one_order, |app| {
 });
 
 scenario!(each_button_over_a_message_does_its_own_thing, |app| {
-    for toggle in ["QuickMention", "FindReply", "HideMedia", "HideMessages"] {
+    for toggle in [
+        "DownloadAllAttachments",
+        "QuickMention",
+        "FindReply",
+        "HideMedia",
+        "HideMessages",
+    ] {
         app.setting(toggle).switch(true);
     }
     app.event("MESSAGE_CREATE", &replying(80, 50));
@@ -850,6 +891,12 @@ scenario!(each_button_over_a_message_does_its_own_thing, |app| {
     assert_eq!(app.inserted(), ["<@420> "]);
     assert!(app.opened().is_empty() && app.edited().is_none());
 
+    app.web_bytes(CDN, 200, b"bytes");
+    let path = picks(app, "bar.png");
+    press(DOWNLOAD);
+    assert_eq!(taken(&path).as_deref(), Some(b"bytes".as_slice()));
+    assert!(app.opened().is_empty() && app.edited().is_none());
+
     press("Jump to reply");
     assert_eq!(app.opened(), ["https://discord.com/channels/@me/1/80"]);
 
@@ -857,7 +904,7 @@ scenario!(each_button_over_a_message_does_its_own_thing, |app| {
     assert!(app.edited().expect("the media goes").files().is_empty());
     assert_eq!(
         app.hover_bar(&message),
-        ["Hide message", "Show media", "Jump to reply", "Mention"],
+        ["Hide message", "Show media", "Jump to reply", "Mention", DOWNLOAD],
         "Show media takes the place of Hide media"
     );
     press("Show media");
@@ -876,11 +923,18 @@ scenario!(without_the_bar_every_button_is_in_the_menu, |app| {
     for tag in 0..64 {
         app.refuse(&format!("hover-action-{tag}"));
     }
-    for toggle in ["QuickMention", "FindReply", "HideMedia", "HideMessages"] {
+    for toggle in [
+        "DownloadAllAttachments",
+        "QuickMention",
+        "FindReply",
+        "HideMedia",
+        "HideMessages",
+    ] {
         app.setting(toggle).switch(true);
     }
     assert!(app.hover_bar(&Message::new(50).file("cat.png")).is_empty());
     for label in [
+        DOWNLOAD,
         "Mention",
         "Jump to reply",
         "Hide media",

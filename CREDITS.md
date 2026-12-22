@@ -83,16 +83,21 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | GIF descriptions | BetterGifAltText | Vendicated |
 | Hide media | HideMedia | Vendicated, c0nnorgg |
 | Image file names | ImageFilename | Vendicated |
+| Implicit relationships | ImplicitRelationships | Dolfies |
 | Keep image links | ImageLink | Kyuuhachi, Sqaaakoi |
 | Load missing replies | ValidReply | newwares |
 | Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
+| Mutual groups | MutualGroupDMs | amia |
 | No mosaic | NoMosaic | AutumnVN |
 | Quick mention | QuickMention | kemo |
 | Quick reply | QuickReply | fawn, Vendicated, pylix |
 | Quieter Spotify embeds | FixSpotifyEmbeds | Vendicated |
+| Relationship notifier | RelationshipNotifier | nick |
 | Reply timestamps | ReplyTimestamp | Kyuuhachi |
 | Search engine | ReplaceGoogleSearch | Moxxie, Ethan |
+| Server info | ServerInfo | Vendicated, Nuckyz |
 | Show all message buttons | ShowAllMessageButtons | Nuckyz |
+| Show paused invites | ShowHiddenThings | Dolfies |
 | Unlocked avatar zoom | UnlockedAvatarZoom | nakoyasha |
 
 ## Equicord

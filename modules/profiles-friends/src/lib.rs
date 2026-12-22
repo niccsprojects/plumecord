@@ -1,16 +1,20 @@
+mod people;
+
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 
 use exports::sunbird::plugin::ui_handler::Event;
-use plumecord_sdk::{Account, Status, Switchboard, Unavailable};
-use sunbird::plugin::discord::get as discord_get;
+use plumecord_sdk::{Account, Relationship, Relationships, Status, Switchboard, Unavailable};
 use sunbird::plugin::discord_write::authorize;
+use sunbird::plugin::gateway::{Payload, Subscription};
+use sunbird::plugin::host::current_user;
 use sunbird::plugin::http::{FetchError, Method, Request, fetch};
 use sunbird::plugin::json::Value as Json;
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
 use sunbird::plugin::storage;
+use sunbird::plugin::tweaks::Held as Hold;
 use sunbird::plugin::types::{Icon, Place};
 use sunbird::plugin::ui::{
     Action as Row, Align, Badge as Pill, Button, ButtonStyle, Choice, Component, Image, Input,
@@ -19,6 +23,9 @@ use sunbird::plugin::ui::{
 };
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
+
+plumecord_sdk::relationships!(crate::sunbird::plugin);
+plumecord_sdk::group_chats!(crate::sunbird::plugin);
 
 const API: &str = "https://manti.vendicated.dev/api/reviewdb";
 const CLIENT_ID: u64 = 915_703_782_174_752_809;
@@ -41,11 +48,12 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const WARNING_FLAG: u32 = 2;
-const RELATIONSHIP_BLOCKED: u64 = 2;
 const SYSTEM_REVIEW: u32 = 3;
 const TAB: u32 = 1;
 const SERVER_ROW: u32 = 2;
 const USER_ROW: u32 = 3;
+const PEOPLE: u32 = 4;
+const GROUPS_ROW: u32 = 5;
 const FIRST_TAG: u32 = 0x1000;
 
 const SHOW_WARNING: &str = "showWarning";
@@ -184,13 +192,23 @@ struct View {
     votes: Option<HashMap<u64, bool>>,
     offset: u32,
     notice: Option<String>,
-    blocked: Option<HashSet<String>>,
 }
 
-struct Held {
+struct Reviews {
     tab: ProfileTab,
     _row: Option<Row>,
     _person: Option<Row>,
+    _people: Vec<Subscription>,
+}
+
+#[expect(
+    dead_code,
+    reason = "each hook is held for as long as its toggle is on"
+)]
+enum Held {
+    Reviews(Reviews),
+    Groups(Row, Hold),
+    Implicit(Hold),
 }
 
 thread_local! {
@@ -199,10 +217,15 @@ thread_local! {
     static PRESSES: RefCell<HashMap<u32, Press>> = RefCell::new(HashMap::new());
     static NEXT_TAG: Cell<u32> = const { Cell::new(FIRST_TAG) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
+    static KNOWN: RefCell<Relationships> = const { RefCell::new(Relationships::new()) };
+}
+
+fn is_on(toggle: Toggle) -> bool {
+    SWITCHBOARD.with_borrow(|switchboard| switchboard.is_on(toggle))
 }
 
 fn on() -> bool {
-    SWITCHBOARD.with_borrow(|switchboard| switchboard.is_on(Toggle::ReviewDB))
+    is_on(Toggle::ReviewDB)
 }
 
 fn front() -> Option<u64> {
@@ -335,20 +358,6 @@ async fn sign_in(account: u64) -> Result<(), String> {
     storage::set(&token_key(account), &token.to_json()).map_err(|_| failed())
 }
 
-async fn blocked_users() -> HashSet<String> {
-    let Ok(response) = discord_get("/users/@me/relationships".to_owned()).await else {
-        return HashSet::new();
-    };
-    Json::parse(&response.body)
-        .map_or_else(Vec::new, |list| list.items())
-        .into_iter()
-        .filter(|item| {
-            item.get("type").and_then(|kind| kind.unsigned()) == Some(RELATIONSHIP_BLOCKED)
-        })
-        .filter_map(|item| item.get("id").and_then(|id| id.text()))
-        .collect()
-}
-
 type Loaded = (ReviewsPage, Option<HashMap<u64, bool>>);
 
 async fn load(account: Option<u64>, target: u64, offset: u32) -> Result<Loaded, String> {
@@ -383,19 +392,22 @@ async fn load(account: Option<u64>, target: u64, offset: u32) -> Result<Loaded, 
 }
 
 async fn reload() {
-    let Some((target, offset, known)) = VIEW.with_borrow(|view| {
-        view.as_ref()
-            .map(|view| (view.target, view.offset, view.blocked.is_some()))
-    }) else {
+    let Some((target, offset)) =
+        VIEW.with_borrow(|view| view.as_ref().map(|view| (view.target, view.offset)))
+    else {
         return;
     };
     let account = front();
     let generation = GENERATION.get();
-    let blocked = if flag(HIDE_BLOCKED) && !known && account.is_some() {
-        Some(blocked_users().await)
-    } else {
-        None
-    };
+    if flag(HIDE_BLOCKED)
+        && !KNOWN.with_borrow(|known| known.knows(current_user()))
+        && let Err(err) = relationships::load(&KNOWN).await
+    {
+        write(
+            Level::Warn,
+            &format!("reading who is blocked on Discord: {err}"),
+        );
+    }
     let loaded = load(account, target, offset).await;
     if GENERATION.get() != generation {
         return;
@@ -404,9 +416,6 @@ async fn reload() {
         let Some(view) = view.as_mut() else {
             return;
         };
-        if blocked.is_some() {
-            view.blocked = blocked;
-        }
         match loaded {
             Ok((page, votes)) => {
                 view.page = Some(page);
@@ -428,7 +437,10 @@ async fn open(target: u64, place: Spot) {
                 .with_borrow(|switchboard| {
                     switchboard
                         .held(Toggle::ReviewDB)
-                        .map(|held| held.tab.show(target, &root))
+                        .and_then(|held| match held {
+                            Held::Reviews(reviews) => Some(reviews.tab.show(target, &root)),
+                            Held::Groups(..) | Held::Implicit(_) => None,
+                        })
                 })
                 .ok_or_else(|| TURNED_OFF.to_owned())?,
             Spot::Person => open_page("Reviews", &root),
@@ -445,7 +457,6 @@ async fn open(target: u64, place: Spot) {
             votes: None,
             offset: 0,
             notice: None,
-            blocked: None,
         })
     });
     match shown {
@@ -793,6 +804,12 @@ fn composer(view: &View, mine: bool, signed_in: bool) -> Result<Node, String> {
     row(Space::Sm, false, &[input, send])
 }
 
+fn is_blocked(author: &str) -> bool {
+    author.parse().is_ok_and(|author| {
+        KNOWN.with_borrow(|known| known.get(author).is_some_and(Relationship::blocked))
+    })
+}
+
 fn view_nodes(view: &View) -> Result<Vec<Node>, String> {
     let me = front();
     let signed_in = me.is_some_and(|account| token(account).is_some());
@@ -801,13 +818,7 @@ fn view_nodes(view: &View) -> Result<Vec<Node>, String> {
         .page
         .iter()
         .flat_map(|page| &page.reviews)
-        .filter(|review| {
-            !(hide_blocked
-                && view
-                    .blocked
-                    .as_ref()
-                    .is_some_and(|blocked| blocked.contains(&review.sender.discord_id)))
-        })
+        .filter(|review| !(hide_blocked && is_blocked(&review.sender.discord_id)))
         .partition(|review| review.kind == SYSTEM_REVIEW);
     let count = view
         .page
@@ -1246,12 +1257,29 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                     );
                 })
                 .ok();
-            Ok(Held {
+            KNOWN.set(Relationships::new());
+            let people = relationships::follow(PEOPLE)
+                .inspect_err(|err| {
+                    write(
+                        Level::Warn,
+                        &format!("blocks made later are missed ({})", err.name()),
+                    );
+                })
+                .unwrap_or_default();
+            Ok(Held::Reviews(Reviews {
                 tab,
                 _row: row,
                 _person: person,
-            })
+                _people: people,
+            }))
         }
+        Toggle::MutualGroupDMs => {
+            let row = people::groups_row(GROUPS_ROW).map_err(Unavailable)?;
+            people::jumps()
+                .map(|jumps| Held::Groups(row, jumps))
+                .map_err(Unavailable)
+        }
+        Toggle::ImplicitRelationships => people::jumps().map(Held::Implicit).map_err(Unavailable),
     }
 }
 
@@ -1259,6 +1287,9 @@ fn sync() -> Status {
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
     if !on() {
         forget_view();
+    }
+    if !is_on(Toggle::MutualGroupDMs) && !is_on(Toggle::ImplicitRelationships) {
+        people::close();
     }
     status
 }
@@ -1301,7 +1332,7 @@ fn settings_page() -> Vec<Spec> {
         switch(
             HIDE_BLOCKED,
             "Hide reviews from people you blocked",
-            "Reads who you blocked on Discord when you open reviews",
+            "Uses the list of blocked people Discord keeps on your PC",
             true,
         ),
         press_spec(
@@ -1327,7 +1358,9 @@ struct ProfilesFriends;
 module! {
     impl Plugin for ProfilesFriends {
         async fn init() -> Result<(), String> {
-            host::define(settings_page());
+            let mut settings = settings_page();
+            settings.extend(people::settings());
+            host::define(settings);
             host::report(&sync());
             Ok(())
         }
@@ -1342,6 +1375,14 @@ module! {
         }
 
         async fn setting_pressed(key: String) {
+            if key == people::SHOW {
+                if is_on(Toggle::ImplicitRelationships) {
+                    people::show_implicit().await;
+                } else {
+                    toast("Turn on ImplicitRelationships first");
+                }
+                return;
+            }
             if key == LOGOUT {
                 logout();
                 return;
@@ -1359,11 +1400,18 @@ module! {
 
         async fn account_switched(_user: u64) {
             forget_view();
+            people::close();
             host::report(&sync());
         }
 
+        async fn gateway_event(tag: u32, payload: &Payload) {
+            if tag == PEOPLE {
+                relationships::take(&KNOWN, payload);
+            }
+        }
+
         async fn ui_event(tag: u32, event: Event, _place: Place) {
-            if !on() {
+            if people::event(tag, &event) || !on() {
                 return;
             }
             match event {
@@ -1378,7 +1426,17 @@ module! {
             }
         }
 
+        fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
+            tag != GROUPS_ROW || people::groups_shown(id)
+        }
+
         async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
+            if tag == GROUPS_ROW {
+                if is_on(Toggle::MutualGroupDMs) {
+                    people::show_groups(id).await;
+                }
+                return;
+            }
             if !on() {
                 return;
             }

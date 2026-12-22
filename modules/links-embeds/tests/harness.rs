@@ -698,6 +698,31 @@ scenario!(programs_need_their_own_switch, |app| {
     assert_eq!(app.tweaks(), []);
 });
 
+scenario!(
+    programs_too_is_unavailable_without_the_blocked_check,
+    |app| {
+        let described = || {
+            phoenix_runtime::plugins()
+                .into_iter()
+                .find(|plugin| plugin.name == "links-embeds")
+                .unwrap()
+                .settings
+                .into_iter()
+                .find(|setting| setting.key == "file")
+                .and_then(|setting| setting.description)
+                .unwrap()
+        };
+        assert!(described().starts_with("Files that can harm your PC"));
+        app.refuse("skip-file-warning");
+        app.restart();
+        assert!(described().starts_with("Not available on this Discord build"));
+        app.setting("AlwaysTrust").switch(true);
+        app.setting("file").switch(true);
+        assert_eq!(app.tweaks(), links(&["skip-link-warning"]));
+        assert!(!app.stored().contains("so links open as before"));
+    }
+);
+
 scenario!(the_picked_engine_searches, |app| {
     app.setting("ReplaceGoogleSearch").switch(true);
     assert_eq!(app.tweaks(), links(&["search-engine-duckduckgo"]));

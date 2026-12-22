@@ -38,7 +38,28 @@ Discord keeps sending what it always sends. Its client checks for mods, and its 
 
 ## Extra requests to Discord
 
-Some features ask Discord for things with your account that you would otherwise open yourself. New login alerts reads your list of signed-in devices every 20 minutes. Message link embeds loads linked messages. Message tooltips loads the message a link or reply on screen is about, and Load missing replies the original of a reply. Each is loaded once, and only from channels you can read. Fix unknown mentions loads people. Copy status links asks for the link behind a status button. Message click actions deletes your message when you click it while holding Backspace, and pins or reacts to a message if you pick that. Full size stream preview loads the preview. Show embed sends the link you press it for to Discord, which then loads the page behind it.
+Some features send Discord requests with your account that its own app would not send at that moment. Except for `/debug`, each one is off until you turn it on.
+
+On their own, while the feature is on
+
+- New login alerts reads your list of signed-in devices when Discord starts and then every 20 minutes. You can set 5 to 60. Discord's app reads it only when you open that list
+- Fix unknown mentions loads the profile of someone mentioned in a new or loaded message when Discord does not know them, for at most three people per message
+- Message link embeds loads messages that a new or loaded message links to. Message tooltips loads the message a link or reply on screen is about, Load missing replies the original of a reply. All three together ask at most once a second, once per message, and only in channels you can read
+- Hide blocked messages and Block keywords load up to 300 more old messages when a page you scroll to had some to hide
+- Member count asks for the member counts of all your servers when you point at a server you have not opened lately, at most every five minutes
+- New server defaults changes the notification settings of a server right after you join it
+
+When you press something
+
+- Full size stream preview loads the preview, Copy status links asks for the link behind a status button
+- Show embed sends the link you press it for to Discord, which then loads the page behind it
+- GIF shuffle sends a favorite GIF. It reads your favorites from Discord only if none are stored on your PC
+- Quick delete, Show or hide embeds and Mark all as read do what they say
+- Message click actions deletes your message when you click it while holding Backspace, and pins or reacts to a message if you pick that
+- Logging in to ReviewDB asks Discord to confirm your account
+- The `/debug` command posts your recent Plumecord log, your Windows and Discord version and the list of features you use into the open channel
+
+Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know and your servers' member totals come from what Discord already keeps on your PC. No request goes out for them.
 
 ## Only when you do it
 
@@ -46,12 +67,14 @@ Some features ask Discord for things with your account that you would otherwise 
 - Installing a plugin by link contacts GitHub or the site in the link. Such a plugin can reach other services if you allow it in the dialog
 - Downloading a voice message opens Discord's file server in your browser
 - Pressing the eye beside a zip downloads that file from Discord's file server to list what is inside. Nothing is saved
+- Opening Server Info loads the server icon and the avatars it lists from Discord's file server. Everything else in it comes from what Discord already keeps on your PC
 - Pressing the copy button beside a text file downloads that file from Discord's file server and copies its text. Nothing is saved
-- Download all attachments downloads the files of that message from Discord's file server, after you chose where to save them. Export message saves one message as text. Neither writes anything before you picked a place. Windows treats the saved files as downloads, except on drives that can't store that, such as FAT sticks
+- Download all attachments downloads the files of that message from Discord's file server, after you chose where to save them. Export message saves one message as text. Neither writes anything before you picked a place. Windows treats the saved files as downloads, except on drives that can't store that, such as FAT sticks, and then the message after saving says so
 
 ## What stays on your PC
 
 - Message Logger keeps deleted and edited messages for 30 days by default, in files that are not encrypted. They are other people's words, so think before you share them
+- Relationship notifier keeps the IDs and names of your friends, incoming friend requests, servers and groups, one list per account, in files that are not encrypted. Turning it off deletes the lists. Nobody is told that you compare them
 - Hide messages and Hide media keep the IDs of what you hid, and Hide media a copy of the file links and embeds, so it can show them again. Discord and other people never learn what you hide
 - Translate keys and the ReviewDB token are kept in files that are not encrypted either
 - `launcher.log` and `runtime.log` can contain user IDs and your Windows user name
