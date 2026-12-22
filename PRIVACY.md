@@ -44,6 +44,7 @@ Some features ask Discord for things with your account that you would otherwise 
 - Adding a theme by link contacts the site in the link
 - Installing a plugin by link contacts GitHub or the site in the link. Such a plugin can reach other services if you allow it in the dialog
 - Downloading a voice message opens Discord's file server in your browser
+- Pressing the eye beside a zip downloads that file from Discord's file server to list what is inside. Nothing is saved
 
 ## What stays on your PC
 

@@ -392,6 +392,11 @@ pub struct DistArgs {
     pub discord_build: Vec<(DiscordChannel, Version)>,
     #[arg(
         long,
+        help = "A Discord.exe that is not installed here, to ship what Plumecord locates in it"
+    )]
+    pub discord_exe: Vec<PathBuf>,
+    #[arg(
+        long,
         help = "Output directory, defaults to dist in the repository root"
     )]
     pub out: Option<PathBuf>,

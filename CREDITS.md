@@ -77,11 +77,13 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Download voice messages | VoiceDownload | puv |
 | Full quality images | FixImagesQuality | Nuckyz, Vendicated |
 | Full search context | FullSearchContext | Vendicated, Syncxv |
+| GIF descriptions | BetterGifAltText | Vendicated |
 | Image file names | ImageFilename | Vendicated |
 | Keep image links | ImageLink | Kyuuhachi, Sqaaakoi |
 | Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
 | No mosaic | NoMosaic | AutumnVN |
 | Quieter Spotify embeds | FixSpotifyEmbeds | Vendicated |
+| Unlocked avatar zoom | UnlockedAvatarZoom | nakoyasha |
 
 ## Equicord
 
@@ -95,6 +97,7 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Copy status links | CopyStatusUrls | sadan |
 | Message log window and ghost pings | MessageLoggerEnhanced | Syncxv, Key |
 | Turn off Discord's RPC server | NoRPC | Cynosphere |
+| Zip preview | ZipPreview | justjxke |
 
 ## BetterDiscord
 

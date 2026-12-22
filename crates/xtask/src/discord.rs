@@ -909,12 +909,10 @@ fn try_compat(
         })
         .collect();
     let fresh = published.unlisted(&builds);
+    let tables = work.join(compat::TABLES);
+    dist::reset(&tables)?;
     let refused = compat::refusals(&published, &fresh, &mut |launcher, build| {
-        compat::launcher_check(
-            launcher,
-            &build.exe,
-            &build.exe.with_extension("launcher.txt"),
-        )
+        launcher_misses(launcher, &build.exe, &tables)
     })?;
     if !refused.is_empty() {
         println!("The published Plumecord refuses a new build, so it is rebuilt from source");
@@ -922,9 +920,13 @@ fn try_compat(
     }
     let next = published.next(&fresh)?;
     if !args.dry_run {
-        published.write(&next, &out.join("dist").join("release"))?;
+        published.write(&next, &out.join("dist").join("release"), &tables)?;
     }
     Ok(Some(next))
+}
+
+fn launcher_misses(launcher: &Path, exe: &Path, tables: &Path) -> Result<Vec<String>, XtaskError> {
+    compat::launcher_check(launcher, exe, tables, &exe.with_extension("launcher.txt"))
 }
 
 fn check_and_build(
@@ -1008,6 +1010,7 @@ fn check_and_build(
             add_key: Vec::new(),
             revoke_key: Vec::new(),
             discord_build: entries(&next.builds),
+            discord_exe: exes.clone(),
             out: Some(dist_out.clone()),
         },
         &TrustStore::pinned(),
@@ -1021,7 +1024,7 @@ fn check_and_build(
         if checked.verdict != Verdict::Publish {
             continue;
         }
-        let misses = compat::launcher_check(&launcher, exe, &exe.with_extension("launcher.txt"))?;
+        let misses = launcher_misses(&launcher, exe, &work.join(compat::TABLES))?;
         if !misses.is_empty() {
             checked.verdict = Verdict::Block;
             checked.refused = Some(format!(

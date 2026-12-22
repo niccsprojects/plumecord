@@ -190,6 +190,7 @@ fn dist_refuses_without_pinned_keys() {
         add_key: Vec::new(),
         revoke_key: Vec::new(),
         discord_build: Vec::new(),
+        discord_exe: Vec::new(),
         out: Some(out.path().to_path_buf()),
     };
     let err = dist(&args, &TrustStore::default()).unwrap_err();

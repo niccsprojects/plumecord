@@ -8,6 +8,7 @@ use plumecord_manifest::{Backend, Index, Source, Status, Upstream, build_index, 
 use plumecord_update::{DISCORD_BUILDS, DiscordBuilds, TrustStore, asset_name};
 use semver::Version;
 
+use crate::compat::TABLES;
 use crate::module::{crate_names, crates, refuse_sends, refuse_unsafe, verify_reach};
 use crate::new_module::sunbird_plugin_grants;
 use crate::notices::{THIRD_PARTY, third_party};
@@ -405,20 +406,23 @@ pub fn supported_line(builds: &DiscordBuilds) -> String {
     )
 }
 
-fn installed_and_accepted(launcher: &Path) -> Vec<(DiscordChannel, Version)> {
+fn accepts(launcher: &Path, exe: &Path, tables: &Path) -> bool {
+    Command::new(launcher)
+        .arg("--check")
+        .arg(exe)
+        .arg(tables)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn installed_and_accepted(launcher: &Path, tables: &Path) -> Vec<(DiscordChannel, Version)> {
     let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)) else {
         return Vec::new();
     };
     find_installs(Path::new(&local))
         .iter()
         .flat_map(installed_builds)
-        .filter(|build| {
-            Command::new(launcher)
-                .arg("--check")
-                .arg(&build.exe)
-                .status()
-                .is_ok_and(|status| status.success())
-        })
+        .filter(|build| accepts(launcher, &build.exe, tables))
         .map(|build| (build.channel, build.version))
         .collect()
 }
@@ -462,7 +466,11 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let pin = read_pin(&root.join("vendor/sunbird.pin"))?;
     let source = source_text(&args.version, &commit, &pin, &own, &bundled);
     write_legal(&root, &files, &notices, &source)?;
-    let mut checked = installed_and_accepted(&files.join(BINARIES[0].1));
+    let (launcher, tables) = (files.join(BINARIES[0].1), files.join(TABLES));
+    let mut checked = installed_and_accepted(&launcher, &tables);
+    for exe in &args.discord_exe {
+        accepts(&launcher, exe, &tables);
+    }
     checked.extend(args.discord_build.iter().cloned());
     let builds = discord_builds(checked);
     let builds_json = files.join(DISCORD_BUILDS);

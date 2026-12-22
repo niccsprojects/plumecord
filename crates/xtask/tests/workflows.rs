@@ -14,7 +14,7 @@ fn workflows() -> Vec<(String, String)> {
         })
         .collect();
     found.sort();
-    assert!(!found.is_empty());
+    assert_ne!(found, []);
     found
 }
 

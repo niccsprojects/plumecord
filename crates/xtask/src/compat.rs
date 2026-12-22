@@ -20,6 +20,7 @@ use crate::{XtaskError, parse_discord_build};
 const MANIFEST: &str = "manifest.json";
 const SIGNATURE: &str = "manifest.json.minisig";
 pub const LAUNCHER: &str = "plumecord.exe";
+pub const TABLES: &str = "locations";
 const REFUSED: i32 = 3;
 
 #[derive(Debug, Args)]
@@ -153,7 +154,12 @@ impl Published {
         next_release(&self.current(), &added)
     }
 
-    pub fn write(&self, next: &Next, release: &Path) -> Result<Manifest, XtaskError> {
+    pub fn write(
+        &self,
+        next: &Next,
+        release: &Path,
+        tables: &Path,
+    ) -> Result<Manifest, XtaskError> {
         let from =
             std::path::absolute(&self.dir).map_err(io_err(self.dir.display().to_string()))?;
         let to = std::path::absolute(release).map_err(io_err(release.display().to_string()))?;
@@ -164,9 +170,14 @@ impl Published {
             )));
         }
         reset(&to)?;
-        let mut files: Vec<FileEntry> = Vec::with_capacity(self.manifest.files.len() + 1);
+        let mut added = located(tables)?;
+        added.push((DISCORD_BUILDS.to_owned(), next.builds.to_json()));
+        let mut files: Vec<FileEntry> = Vec::with_capacity(self.manifest.files.len() + added.len());
         for entry in &self.manifest.files {
-            if entry.path.as_str() == DISCORD_BUILDS {
+            if added
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(entry.path.as_str()))
+            {
                 continue;
             }
             let path = to.join(asset_name(&entry.path));
@@ -174,17 +185,16 @@ impl Published {
                 .map_err(io_err(path.display().to_string()))?;
             files.push(entry.clone());
         }
-        let json = next.builds.to_json();
-        let path: SafePath = DISCORD_BUILDS
-            .parse()
-            .map_err(|err| fail(format!("{err}")))?;
-        let asset = to.join(asset_name(&path));
-        fs::write(&asset, &json).map_err(io_err(asset.display().to_string()))?;
-        files.push(FileEntry {
-            path,
-            sha256: Sha256Hex::of(&json),
-            size: json.len() as u64,
-        });
+        for (name, bytes) in added {
+            let path: SafePath = name.parse().map_err(|err| fail(format!("{err}")))?;
+            let asset = to.join(asset_name(&path));
+            fs::write(&asset, &bytes).map_err(io_err(asset.display().to_string()))?;
+            files.push(FileEntry {
+                path,
+                sha256: Sha256Hex::of(&bytes),
+                size: bytes.len() as u64,
+            });
+        }
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let manifest = Manifest {
             schema: self.manifest.schema,
@@ -198,6 +208,24 @@ impl Published {
         write_manifest(&to, &manifest)?;
         Ok(manifest)
     }
+}
+
+fn located(tables: &Path) -> Result<Vec<(String, Vec<u8>)>, XtaskError> {
+    let entries = match fs::read_dir(tables) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(io_err(tables.display().to_string()))?,
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io_err(tables.display().to_string()))?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| fail(format!("{} has no plain name", entry.path().display())))?;
+        found.push((format!("{TABLES}/{name}"), read(tables, name)?));
+    }
+    found.sort();
+    Ok(found)
 }
 
 #[must_use]
@@ -219,9 +247,14 @@ pub fn check_result(code: Option<i32>, output: &str) -> Vec<String> {
     }
 }
 
-pub fn launcher_check(launcher: &Path, exe: &Path, log: &Path) -> Result<Vec<String>, XtaskError> {
+pub fn launcher_check(
+    launcher: &Path,
+    exe: &Path,
+    tables: &Path,
+    log: &Path,
+) -> Result<Vec<String>, XtaskError> {
     let (status, output) = run_bounded(
-        Command::new(launcher).arg("--check").arg(exe),
+        Command::new(launcher).arg("--check").arg(exe).arg(tables),
         CHECK_TIME,
         log,
     )?;
@@ -255,6 +288,7 @@ pub fn compat(
     from: &Path,
     builds: &[Build],
     release: &Path,
+    tables: &Path,
     trust: &TrustStore,
     check: &mut Check<'_>,
 ) -> Result<(Next, Manifest), XtaskError> {
@@ -282,7 +316,7 @@ pub fn compat(
         )));
     }
     let next = published.next(&fresh)?;
-    let manifest = published.write(&next, release)?;
+    let manifest = published.write(&next, release, tables)?;
     Ok((next, manifest))
 }
 
@@ -379,10 +413,13 @@ pub fn compat_command(args: &CompatArgs) -> Result<(), XtaskError> {
     .map_err(io_err("compat output directory"))?;
     fs::create_dir_all(&out).map_err(io_err(out.display().to_string()))?;
     let release = out.join("release");
+    let tables = out.join(TABLES);
+    reset(&tables)?;
     let (next, manifest) = compat(
         &args.from,
         &builds,
         &release,
+        &tables,
         &trust,
         &mut |launcher, build| {
             let log = out.join(format!(
@@ -390,7 +427,7 @@ pub fn compat_command(args: &CompatArgs) -> Result<(), XtaskError> {
                 build.channel.name(),
                 build.version
             ));
-            launcher_check(launcher, &build.exe, &log)
+            launcher_check(launcher, &build.exe, &tables, &log)
         },
     )?;
     println!("Supported Discord builds: {}", supported_line(&next.builds));

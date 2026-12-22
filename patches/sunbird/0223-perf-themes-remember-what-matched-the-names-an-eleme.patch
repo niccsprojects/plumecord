@@ -1,0 +1,1243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:08:16 +0100
+Subject: [PATCH] perf(themes): remember what matched the names an element sits
+ under
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/double_click.rs    |   6 +-
+ crates/runtime-desktop/src/elements/cover.rs  |  59 ++++-
+ crates/runtime-desktop/src/elements/layout.rs |  76 ++++--
+ crates/runtime-desktop/src/elements/memo.rs   | 229 ++++++++++++++++++
+ crates/runtime-desktop/src/elements/mod.rs    |  45 +++-
+ crates/runtime-desktop/src/elements/paint.rs  | 124 +++++-----
+ crates/runtime-desktop/src/elements/path.rs   |  65 ++++-
+ crates/runtime-desktop/src/lib.rs             |   2 +
+ crates/runtime-desktop/src/mana_theme.rs      |  45 +++-
+ crates/runtime-desktop/src/theme_folder.rs    | 140 +++++++++++
+ crates/runtime-desktop/src/views.rs           |  11 +-
+ 11 files changed, 666 insertions(+), 136 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/elements/memo.rs
+ create mode 100644 crates/runtime-desktop/src/theme_folder.rs
+
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index b579fd20..bc919c8e 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -221,12 +221,12 @@ pub mod pane {
+    /// Only a handle of the pane's own type counts, so a candidate that is no
+    /// pointer at all finds nothing.
+    pub fn note(message: u64, frames: &[usize]) {
++      if message == 0 || !super::active() {
++         return;
++      }
+       let Some(commands) = COMMANDS.get() else {
+          return;
+       };
+-      if message == 0 {
+-         return;
+-      }
+       let mut panes = PANES.lock().unwrap_or_else(PoisonError::into_inner);
+       if panes.contains_key(&message) {
+          return;
+diff --git a/crates/runtime-desktop/src/elements/cover.rs b/crates/runtime-desktop/src/elements/cover.rs
+index 3c73bbd2..6a55f77e 100644
+--- a/crates/runtime-desktop/src/elements/cover.rs
++++ b/crates/runtime-desktop/src/elements/cover.rs
+@@ -4,7 +4,10 @@ use std::{
+    sync::Arc,
+ };
+ 
+-use super::path::Stack;
++use super::{
++   memo::Memo,
++   path::Stack,
++};
+ 
+ pub type Floats = [f32; 4];
+ 
+@@ -68,6 +71,13 @@ pub struct Cover {
+    laying:   bool,
+    pictures: usize,
+    told:     HashSet<u64>,
++   seen:     Memo<Seen>,
++}
++
++#[derive(Debug, Default)]
++struct Seen {
++   place: Place,
++   told:  Option<([u32; 4], usize)>,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -78,10 +88,22 @@ enum Verdict {
+    Tinted,
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++impl Verdict {
++   const fn code(self) -> usize {
++      match self {
++         Self::Kept(why) => why.len(),
++         Self::Cleared => 1,
++         Self::Tinted => 2,
++         Self::Pass => 3,
++      }
++   }
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ enum Place {
+    Page,
+    Overlay,
++   #[default]
+    Outside,
+ }
+ 
+@@ -92,7 +114,14 @@ thread_local! {
+ pub fn rgb([hue, saturation, light, _]: Floats) -> [f32; 3] {
+    let reach = saturation * light.min(1.0 - light);
+    let part = |shift: f32| {
+-      let at = (shift + hue * 12.0).rem_euclid(12.0);
++      let at = shift + hue * 12.0;
++      let at = if (0.0..12.0).contains(&at) {
++         at
++      } else if (12.0..24.0).contains(&at) {
++         at - 12.0
++      } else {
++         at.rem_euclid(12.0)
++      };
+       light - reach * (at - 3.0).min(9.0 - at).clamp(-1.0, 1.0)
+    };
+    [part(0.0), part(8.0), part(4.0)]
+@@ -255,10 +284,22 @@ impl Cover {
+          return None;
+       }
+       let (_, host) = *self.hosts.iter().find(|(known, _)| *known == window)?;
++      let (memo, mut seen) = (&mut self.seen, None);
+       let (verdict, shown) = judge(plan, host, fill, || {
+-         stack().map_or(Place::Outside, |stack| place(stack.names(0), plan.host))
++         let Some(stack) = stack() else {
++            return Place::Outside;
++         };
++         let found = memo.get(plan.epoch, stack, |seen| {
++            *seen = Seen {
++               place: place(stack.names(0), plan.host),
++               told:  None,
++            };
++         });
++         seen.insert(found).place
+       });
+-      if shown && self.told.len() < MOST_TOLD {
++      let look = Some((fill.solid.map(f32::to_bits), verdict.code()));
++      let known = || seen.is_some_and(|seen| std::mem::replace(&mut seen.told, look) == look);
++      if shown && !known() && self.told.len() < MOST_TOLD {
+          let key = key(stack(), fill, verdict);
+          if self.told.insert(key) {
+             log::info!("{}", told(stack(), fill, verdict));
+@@ -276,17 +317,11 @@ fn key(stack: Option<Stack<'_>>, fill: &Fill, verdict: Verdict) -> u64 {
+    const SEED: u64 = 0xCBF2_9CE4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01B3;
+    let mix = |hash: u64, word: u64| (hash ^ word).wrapping_mul(PRIME);
+-   let why = match verdict {
+-      Verdict::Kept(why) => why.len(),
+-      Verdict::Cleared => 1,
+-      Verdict::Tinted => 2,
+-      Verdict::Pass => 3,
+-   };
+    let color = rgb(fill.solid)
+       .into_iter()
+       .chain([fill.solid[3]])
+       .map(|part| u64::from((part * 255.0).round().to_bits()));
+-   let words = color.chain([why as u64]).fold(SEED, mix);
++   let words = color.chain([verdict.code() as u64]).fold(SEED, mix);
+    stack
+       .iter()
+       .flat_map(|stack| stack.names(0))
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index aa83e0c5..ea96900a 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -14,6 +14,7 @@ use std::{
+    cell::{
+       Cell,
+       LazyCell,
++      RefCell,
+    },
+    ptr,
+    rc::Rc,
+@@ -54,7 +55,7 @@ use crate::{
+       InEffect,
+       guard,
+       inspecting,
+-      lays_out,
++      memo::Memo,
+       path::{
+          self,
+          DEEPEST,
+@@ -86,6 +87,7 @@ thread_local! {
+    /// How many added `::before` and `::after` are being laid out: no rule
+    /// applies inside one.
+    static ADDING: Cell<u32> = const { Cell::new(0) };
++   static ADDS: RefCell<Memo<[bool; 2]>> = RefCell::default();
+    /// The rem size the layout engine was last handed.
+    static REM: Cell<f32> = const { Cell::new(16.0) };
+ }
+@@ -143,7 +145,7 @@ unsafe fn leaf_rules(
+    target: Target,
+    window: usize,
+ ) -> Option<(Rc<InEffect>, &'static Found, Stack<'static>)> {
+-   let sheet = sheet(|sheet| sheet.index.any_ending_in(target)).filter(|_| !adding())?;
++   let sheet = sheet(|sheet| sheet.any_ending_in(target)).filter(|_| !adding())?;
+    let found = FOUND.get()?;
+    // SAFETY: forwarded from the caller.
+    let stack = unsafe { found.stack(window) }?;
+@@ -292,7 +294,7 @@ impl Drop for Leave {
+ unsafe fn enter(call: &Call) -> Leave {
+    let mut leave = Leave::default();
+    let inspecting = inspecting();
+-   let styling = sheet(lays_out).is_some();
++   let styling = sheet(|sheet| sheet.laying).is_some();
+    if adding() || !(inspecting || styling) {
+       return leave;
+    }
+@@ -320,11 +322,12 @@ unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
+    leave.depth = FRAMES
+       .try_with(|frames| {
+          let mut frames = frames.try_borrow_mut().ok()?;
+-         let child = frames.last().and_then(|parent| {
++         let child = frames.last_mut().and_then(|parent| {
+             // SAFETY: the parent `Div`, whose layout is under way and which
+             // reads its children without changing them.
+             let children = unsafe { crate::views::children(parent.div as *mut u8) }?;
+-            let index = crate::views::holding(children, div)?;
++            let index = crate::views::holding(children, div, parent.next)?;
++            parent.next = index + 1;
+             Some(place(index, children.len(), parent.added))
+          });
+          if child == Some(None) {
+@@ -488,8 +491,12 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
+    let Some((sheet, since)) = styled else {
+       return;
+    };
+-   let [before, after] =
+-      [Target::Before, Target::After].map(|ending| added(&sheet, stack, since, ending));
++   let wanted = adds(&sheet, stack, since);
++   if wanted == [false; 2] {
++      return;
++   }
++   let [before, after] = [(Target::Before, wanted[0]), (Target::After, wanted[1])]
++      .map(|(ending, wanted)| wanted.then(|| added(&sheet, stack, ending)).flatten());
+    let added = [before.is_some(), after.is_some()];
+    if added == [false; 2] {
+       return;
+@@ -516,7 +523,7 @@ fn container(
+    has_id: bool,
+    apply: impl FnMut(&Rule),
+ ) -> Option<(Rc<InEffect>, usize)> {
+-   let sheet = sheet(lays_out)?;
++   let sheet = sheet(|sheet| sheet.laying)?;
+    let len = stack.len();
+    let own = has_id.then(|| len.checked_sub(1).and_then(|last| stack.name(last))).flatten();
+    let (names, since) = FRAMES
+@@ -572,16 +579,28 @@ fn apply_matching(
+    }
+ }
+ 
+-/// The `::before` or `::after` (`ending`) of the `Div` laid out first under
+-/// the names pushed since the `since` of its parent, the last of them its
+-/// own, if a rule that sets `content` matches it: a `Div` styled by each rule
+-/// that does, holding the last content. Painted things are found by names
+-/// alone, and so is this.
+-fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Option<RawAnyElement> {
++/// Whether a `::before` and an `::after` go into the `Div` laid out first
++/// under the names pushed since the `since` of its parent, the last of them its
++/// own. Painted things are found by names alone, and so are these.
++fn adds(sheet: &InEffect, stack: Stack<'_>, since: usize) -> [bool; 2] {
++   const ENDINGS: [Target; 2] = [Target::Before, Target::After];
+    let len = stack.len();
+-   if len <= since || stack.name(len - 1).is_none() || !sheet.index.any_ending_in(ending) {
+-      return None;
++   if !ENDINGS.into_iter().any(|ending| sheet.any_ending_in(ending))
++      || len <= since
++      || stack.name(len - 1).is_none()
++   {
++      return [false; 2];
+    }
++   ADDS
++      .try_with(|memo| {
++         *memo.borrow_mut().get(sheet.generation, stack, |found| {
++            *found = ENDINGS.map(|ending| !matching(sheet, stack, ending).is_empty());
++         })
++      })
++      .unwrap_or_default()
++}
++
++fn matching<'a>(sheet: &'a Sheet, stack: Stack<'_>, ending: Target) -> Vec<&'a Prop> {
+    let names = || stack.names(0).take(DEEPEST - 1);
+    let mut present = NameSet::default();
+    names().for_each(|name| present.insert_name(name));
+@@ -591,7 +610,9 @@ fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Optio
+       .map(|number| &sheet.rules[number as usize])
+       .filter(|rule| present.contains(&rule.required))
+       .peekable();
+-   rules.peek()?;
++   if rules.peek().is_none() {
++      return Vec::new();
++   }
+    let level = |name, target| {
+       Level {
+          name,
+@@ -604,10 +625,17 @@ fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Optio
+       .map(|name| level(name, Target::Div))
+       .chain([level(&[][..], Target::Box)])
+       .collect::<Vec<_>>();
+-   let props = rules
++   rules
+       .filter(|rule| rule.selector.matches(&path))
+       .flat_map(|rule| rule.props.iter())
+-      .collect::<Vec<_>>();
++      .collect()
++}
++
++/// The `::before` or `::after` (`ending`) of the `Div` `stack` ends at, if a
++/// rule that sets `content` matches it: a `Div` styled by each rule that does,
++/// holding the last content.
++fn added(sheet: &Sheet, stack: Stack<'_>, ending: Target) -> Option<RawAnyElement> {
++   let props = matching(sheet, stack, ending);
+    let content = props.iter().rev().find_map(|prop| {
+       match prop {
+          Prop::Content(text) => Some(text),
+@@ -617,7 +645,7 @@ fn added(sheet: &Sheet, stack: Stack<'_>, since: usize, ending: Target) -> Optio
+    let mut div = gpui::raw_div()?;
+    gpui::style_div(&mut div, |style| write(style, None, props.iter().copied()));
+    if ending == Target::Before
+-      && let Some(own) = stack.name(len - 1)
++      && let Some(own) = stack.len().checked_sub(1).and_then(|last| stack.name(last))
+    {
+       crate::wallpaper::fill(own, &mut div, WINDOW.try_with(Cell::get).unwrap_or(0));
+    }
+@@ -985,7 +1013,7 @@ const fn is_block_of(_: *const u8, _: usize) -> bool {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub mod tests {
+    use std::{
+       rc::Rc,
+       sync::Arc,
+@@ -1214,11 +1242,7 @@ mod tests {
+    fn a_node_is_below_every_div_though_no_rule_styles_one() {
+       let css = "#list > node { gap: 1px; }\n#list > div > node { gap: 2px; }";
+       let elements = Arc::new(ThemeSpec::parse_css(css).elements());
+-      IN_EFFECT.set(Some(Rc::new(InEffect {
+-         elements,
+-         mode: ThemeMode::Dark,
+-         generation: 1,
+-      })));
++      IN_EFFECT.set(Some(Rc::new(InEffect::new(elements, ThemeMode::Dark, 1))));
+       let bytes = stack(&[Some("list")]);
+       let stack = Stack::new(&bytes);
+       let frame = Frame::default();
+diff --git a/crates/runtime-desktop/src/elements/memo.rs b/crates/runtime-desktop/src/elements/memo.rs
+new file mode 100644
+index 00000000..7152d749
+--- /dev/null
++++ b/crates/runtime-desktop/src/elements/memo.rs
+@@ -0,0 +1,229 @@
++use crate::elements::path::{
++   Id,
++   Stack,
++};
++
++const SLOTS: usize = 1024;
++const PLACES: usize = 4;
++const CHOOSING: usize = 4;
++
++#[derive(Debug)]
++enum Kept {
++   Unnamed,
++   Static(usize, usize),
++   Text(usize, usize),
++}
++
++#[derive(Debug, Default)]
++struct Slot<T> {
++   names: Vec<Kept>,
++   text:  Vec<u8>,
++   found: T,
++}
++
++impl<T> Slot<T> {
++   fn is(&self, stack: Stack<'_>) -> bool {
++      !self.names.is_empty()
++         && self.names.len() == stack.len()
++         && self.names.iter().rev().zip(stack.ids().rev()).all(|(kept, id)| {
++            match (kept, id) {
++               (Kept::Unnamed, Id::Unnamed) => true,
++               (&Kept::Static(at, len), Id::Static(now, now_len)) => at == now && len == now_len,
++               (&Kept::Text(from, to), Id::Text(text)) => self.text[from..to] == *text,
++               _ => false,
++            }
++         })
++   }
++
++   fn reads_the_same(&self, stack: Stack<'_>) -> bool {
++      self.names.iter().enumerate().all(|(index, kept)| {
++         match kept {
++            &Kept::Text(from, to) => {
++               matches!(stack.id(index), Some(Id::Text(text)) if self.text[from..to] == *text)
++            },
++            Kept::Unnamed | Kept::Static(..) => true,
++         }
++      })
++   }
++
++   fn keep(&mut self, stack: Stack<'_>) {
++      let Self { names, text, .. } = self;
++      text.clear();
++      names.extend(stack.ids().map(|id| {
++         match id {
++            Id::Unnamed => Kept::Unnamed,
++            Id::Static(at, len) => Kept::Static(at, len),
++            Id::Text(name) => {
++               let from = text.len();
++               text.extend_from_slice(name);
++               Kept::Text(from, text.len())
++            },
++         }
++      }));
++   }
++}
++
++#[derive(Debug)]
++pub struct Memo<T> {
++   generation: u64,
++   last:       usize,
++   turn:       usize,
++   entries:    Vec<u8>,
++   slots:      Vec<Slot<T>>,
++}
++
++impl<T> Default for Memo<T> {
++   fn default() -> Self {
++      Self {
++         generation: 0,
++         last:       0,
++         turn:       0,
++         entries:    Vec::new(),
++         slots:      Vec::new(),
++      }
++   }
++}
++
++impl<T: Default> Memo<T> {
++   pub fn get(&mut self, generation: u64, stack: Stack<'_>, find: impl FnOnce(&mut T)) -> &mut T {
++      if self.generation != generation {
++         self.slots.clear();
++         self.entries.clear();
++         self.generation = generation;
++      }
++      let again = !self.entries.is_empty()
++         && self.entries == stack.bytes()
++         && self.slots[self.last].reads_the_same(stack);
++      if !again {
++         if self.slots.is_empty() {
++            self.slots.resize_with(SLOTS, Slot::default);
++         }
++         self.entries.clear();
++         let first = place(stack);
++         let places = || (0..PLACES).map(|next| (first + next) % SLOTS);
++         if let Some(known) = places().find(|&at| self.slots[at].is(stack)) {
++            self.last = known;
++         } else {
++            self.last = places()
++               .find(|&at| self.slots[at].names.is_empty())
++               .unwrap_or((first + self.turn % PLACES) % SLOTS);
++            self.turn = self.turn.wrapping_add(1);
++            let slot = &mut self.slots[self.last];
++            slot.names.clear();
++            find(&mut slot.found);
++            slot.keep(stack);
++         }
++         self.entries.extend_from_slice(stack.bytes());
++      }
++      &mut self.slots[self.last].found
++   }
++}
++
++fn place(stack: Stack<'_>) -> usize {
++   const PRIME: u64 = 0x9E37_79B9_7F4A_7C15;
++   let mix = |hash: u64, word: u64| (hash.rotate_left(23) ^ word).wrapping_mul(PRIME);
++   let hash = stack
++      .ids()
++      .rev()
++      .take(CHOOSING)
++      .fold(stack.len() as u64, |hash, id| {
++         match id {
++            Id::Unnamed => mix(hash, 0),
++            Id::Static(at, _) => mix(hash, at as u64),
++            Id::Text(text) => {
++               text.rchunks(8).take(3).fold(hash, |hash, part| {
++                  let mut word = [0; 8];
++                  word[..part.len()].copy_from_slice(part);
++                  mix(hash, u64::from_le_bytes(word))
++               })
++            },
++         }
++      });
++   (hash >> 32) as usize % SLOTS
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::elements::path::tests::{
++      heap,
++      stack,
++   };
++
++   fn finds(memo: &mut Memo<u32>, generation: u64, bytes: &[u8]) -> bool {
++      let mut found = false;
++      memo.get(generation, Stack::new(bytes), |_| found = true);
++      found
++   }
++
++   #[test]
++   fn a_find_is_kept_while_the_names_are_the_same() {
++      let row = |id: &str| [stack(&[Some("app"), None]), heap(id)].concat();
++      let mut memo = Memo::default();
++      assert!(finds(&mut memo, 1, &row("message-1")));
++      assert!(
++         !finds(&mut memo, 1, &row("message-1")),
++         "another block, the same name"
++      );
++      assert!(finds(&mut memo, 1, &row("message-2")));
++      assert!(!finds(&mut memo, 1, &row("message-1")), "both are kept");
++      assert!(
++         finds(&mut memo, 1, &stack(&[Some("app"), None])),
++         "a shorter one"
++      );
++      assert!(
++         finds(&mut memo, 1, &stack(&[None, Some("app")])),
++         "the names elsewhere"
++      );
++      assert!(finds(&mut memo, 2, &row("message-1")), "other rules");
++   }
++
++   #[test]
++   fn a_name_changed_in_place_is_another() {
++      let mut bytes = heap("message-1");
++      let mut memo = Memo::default();
++      assert!(finds(&mut memo, 1, &bytes));
++      let at = usize::from_ne_bytes(bytes[16..24].try_into().unwrap());
++      // SAFETY: the test's own block, `heap` leaked it for writing.
++      unsafe { *std::ptr::with_exposed_provenance_mut::<u8>(at + 16 + 8) = b'2' };
++      assert!(finds(&mut memo, 1, &bytes));
++      bytes[8] = 3;
++      bytes[9..12].copy_from_slice(b"abc");
++      assert!(finds(&mut memo, 1, &bytes), "inline");
++      bytes[12] = b'x';
++      assert!(!finds(&mut memo, 1, &bytes), "past an inline name's end");
++   }
++
++   #[test]
++   fn no_more_stacks_are_kept_than_there_are_places() {
++      let mut memo = Memo::<u32>::default();
++      for index in 0..SLOTS * 2 {
++         finds(&mut memo, 1, &heap(&format!("message-{index}")));
++      }
++      assert_eq!(memo.slots.len(), SLOTS);
++   }
++
++   #[test]
++   fn a_busy_frame_is_looked_up_once() {
++      let rows = (0..250)
++         .map(|index| crate::elements::bench::row(&format!("message-content-13{index:017}")))
++         .collect::<Vec<_>>();
++      let mut memo = Memo::<u32>::default();
++      let mut frame = || {
++         rows
++            .iter()
++            .map(|row| (0..20).filter(|_| finds(&mut memo, 1, row)).count())
++            .sum::<usize>()
++      };
++      assert_eq!(frame(), 250);
++      let again = frame();
++      assert!(again <= 12, "{again} looked up again");
++   }
++
++   #[test]
++   fn an_empty_stack_is_never_kept() {
++      let mut memo = Memo::default();
++      assert!(finds(&mut memo, 1, &[]));
++      assert!(finds(&mut memo, 1, &[]));
++   }
++}
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index 10f76f97..6f683b71 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -81,9 +81,9 @@ macro_rules! hook {
+       }
+    }};
+ }
+-
+ pub mod cover;
+ mod layout;
++mod memo;
+ mod paint;
+ pub mod panes;
+ mod path;
+@@ -648,13 +648,7 @@ impl Flushed {
+       let generation = self.generation;
+       let repaint = fonts || self.showing.is_some() || showing.is_some();
+       self.showing = showing.clone().map(|elements| (elements, mode));
+-      IN_EFFECT.set(showing.map(|elements| {
+-         Rc::new(InEffect {
+-            elements,
+-            mode,
+-            generation,
+-         })
+-      }));
++      IN_EFFECT.set(showing.map(|elements| Rc::new(InEffect::new(elements, mode, generation))));
+       // Cloned, since a hook that does not go in takes it.
+       let now = sheet(|_| true);
+       sync(now.as_deref().map(Deref::deref));
+@@ -871,6 +865,39 @@ struct InEffect {
+    mode:       ThemeMode,
+    /// Counts what the flush put in effect, for what is kept per sheet.
+    generation: u64,
++   ending:     u16,
++   laying:     bool,
++}
++
++impl InEffect {
++   fn new(elements: Arc<Elements>, mode: ThemeMode, generation: u64) -> Self {
++      let sheet = elements.get(mode);
++      let ending = [
++         Target::Svg,
++         Target::Node,
++         Target::Text,
++         Target::Image,
++         Target::Icon,
++         Target::Box,
++         Target::Before,
++         Target::After,
++      ]
++      .into_iter()
++      .filter(|&target| sheet.index.any_ending_in(target))
++      .fold(0, |bits, target| bits | 1 << target as u16);
++      let laying = lays_out(sheet);
++      Self {
++         elements,
++         mode,
++         generation,
++         ending,
++         laying,
++      }
++   }
++
++   const fn any_ending_in(&self, target: Target) -> bool {
++      self.ending & 1 << target as u16 != 0
++   }
+ }
+ 
+ impl Deref for InEffect {
+@@ -900,7 +927,7 @@ fn tint(under: [f32; 4], by: Color) -> [f32; 4] {
+ 
+ /// The rules in effect, if there are any and they are `wanted`. Asked for
+ /// every glyph painted, so it clones nothing to say no.
+-fn sheet(wanted: impl FnOnce(&Sheet) -> bool) -> Option<Rc<InEffect>> {
++fn sheet(wanted: impl FnOnce(&InEffect) -> bool) -> Option<Rc<InEffect>> {
+    IN_EFFECT
+       .try_with(|now| now.borrow().as_ref().filter(|sheet| wanted(sheet)).cloned())
+       .ok()
+diff --git a/crates/runtime-desktop/src/elements/paint.rs b/crates/runtime-desktop/src/elements/paint.rs
+index 60cda562..9f4a8251 100644
+--- a/crates/runtime-desktop/src/elements/paint.rs
++++ b/crates/runtime-desktop/src/elements/paint.rs
+@@ -9,7 +9,6 @@
+ 
+ use std::cell::{
+    Cell,
+-   LazyCell,
+    RefCell,
+ };
+ 
+@@ -36,12 +35,14 @@ use crate::{
+       Call,
+       FOUND,
+       Hook,
++      InEffect,
+       cover::{
+          self,
+          Shade,
+       },
+       guard,
+       layout::at_zoom,
++      memo::Memo,
+       panes,
+       path::{
+          DEEPEST,
+@@ -75,19 +76,8 @@ thread_local! {
+    static FLOATS: Cell<Floats> = const { Cell::new([0.0; 4]) };
+    static QUAD_COPY: Cell<[u8; layout::PAINT_QUAD_CAP]> =
+       const { Cell::new([0; layout::PAINT_QUAD_CAP]) };
+-   /// The rules each hook matched for the names on the last ID stack it saw.
+-   /// The glyphs of one run of text come one after another under the same
+-   /// stack.
+-   static MEMO: RefCell<[Memo; 4]> = RefCell::new(Default::default());
+-}
+-
+-#[derive(Default)]
+-struct Memo {
+-   /// The generation of the rules in effect the memo is of.
+-   sheet: u64,
+-   /// Copied, since a name the stack held may be gone by the next call.
+-   names: Vec<Box<[u8]>>,
+-   rules: Vec<u32>,
++   /// The rules each hook matched for the names on an ID stack.
++   static MEMO: RefCell<[Memo<Vec<u32>>; 4]> = RefCell::default();
+ }
+ 
+ /// # Safety
+@@ -115,7 +105,7 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
+ /// `x` are the arguments of the hooked paint function `kind`.
+ unsafe fn repaint(kind: usize, x: &mut [usize]) {
+    let window = x[0];
+-   let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
++   let wanted = |sheet: &InEffect| sheet.any_ending_in(ENDINGS[kind]);
+    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
+       return;
+    };
+@@ -123,30 +113,44 @@ unsafe fn repaint(kind: usize, x: &mut [usize]) {
+    let Some(stack) = (unsafe { found.stack(window) }) else {
+       return;
+    };
+-   let subject = found.paints.subject[kind];
++   let subject = &mut x[found.paints.subject[kind]];
++   // SAFETY: the argument the hooked function reads, of the shape `paints`
++   // read.
++   unsafe { swap(kind, &sheet, stack, subject, &found.paints.shape) };
++}
++
++/// # Safety
++/// `subject` is null or what the paint function `kind` reads, a `PaintQuad` of
++/// `shape` for a quad.
++unsafe fn swap(
++   kind: usize,
++   sheet: &InEffect,
++   stack: Stack<'_>,
++   subject: &mut usize,
++   shape: &'static QuadShape,
++) {
+    let _ = MEMO.try_with(|memo| {
+       let mut memo = memo.borrow_mut();
+-      let memo = &mut memo[kind];
+-      matched(memo, &sheet, sheet.generation, kind, stack);
+-      let props = memo.rules.iter().flat_map(|&rule| sheet.rules[rule as usize].props.iter());
+-      if memo.rules.is_empty() || x[subject] == 0 {
++      let rules = memo[kind].get(sheet.generation, stack, |rules| matched(rules, sheet, kind, stack));
++      let props = rules.iter().flat_map(|&rule| sheet.rules[rule as usize].props.iter());
++      if rules.is_empty() || *subject == 0 {
+          return;
+       }
+       if kind == QUAD {
+-         // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+-         let host = unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) };
++         // SAFETY: `paint_quad`'s `&PaintQuad`, of the caller's shape.
++         let host = unsafe { Quad::read(*subject as *const u8, shape) };
+          let mut quad = host;
+          for prop in props {
+             restyle(&mut quad, &host, prop);
+          }
+-         x[subject] = QUAD_COPY.with(|cell| {
++         *subject = QUAD_COPY.with(|cell| {
+             cell.set(quad.bytes);
+             cell.as_ptr() as usize
+          });
+          return;
+       }
+       // SAFETY: the color or corner radii the function reads, four floats.
+-      let mut floats = unsafe { (x[subject] as *const Floats).read_unaligned() };
++      let mut floats = unsafe { (*subject as *const Floats).read_unaligned() };
+       for prop in props {
+          match prop {
+             Prop::TextColor(color) => floats = color_to_hsla(*color, None),
+@@ -154,7 +158,7 @@ unsafe fn repaint(kind: usize, x: &mut [usize]) {
+             _ => {},
+          }
+       }
+-      x[subject] = FLOATS.with(|cell| {
++      *subject = FLOATS.with(|cell| {
+          cell.set(floats);
+          cell.as_ptr() as usize
+       });
+@@ -203,38 +207,39 @@ unsafe fn uncover(x: &mut [usize]) {
+    });
+ }
+ 
+-/// Brings `memo` up to date with the rules of `sheet`, of `generation`,
+-/// ending in hook `kind`'s target that match the names on `stack`.
+-fn matched(memo: &mut Memo, sheet: &Sheet, generation: u64, kind: usize, stack: Stack<'_>) {
++/// Puts the rules of `sheet` ending in hook `kind`'s target that match the
++/// names on `stack` in `rules`.
++fn matched(rules: &mut Vec<u32>, sheet: &Sheet, kind: usize, stack: Stack<'_>) {
++   rules.clear();
+    let names = || stack.names(0).take(DEEPEST);
+-   if memo.sheet == generation && names().eq(memo.names.iter().map(|name| &**name)) {
+-      return;
+-   }
+-   memo.sheet = generation;
+-   memo.names = names().map(Box::from).collect();
+-   memo.rules.clear();
+    let mut present = NameSet::default();
+    names().for_each(|name| present.insert_name(name));
+-   let path = LazyCell::new(|| {
+-      let level = |name, target| {
+-         Level {
+-            name,
+-            target,
+-            container: false,
+-            ..Level::EMPTY
++   let mut path = [Level::EMPTY; DEEPEST + 1];
++   let mut count = 0;
++   for number in sheet.index.ending_in(ENDINGS[kind]) {
++      let rule = &sheet.rules[number as usize];
++      if !present.contains(&rule.required) {
++         continue;
++      }
++      if count == 0 {
++         let level = |name, target| {
++            Level {
++               name,
++               target,
++               container: false,
++               ..Level::EMPTY
++            }
++         };
++         let above = names().map(|name| level(name, Target::Div));
++         for (slot, level) in path.iter_mut().zip(above.chain([level(&[], ENDINGS[kind])])) {
++            *slot = level;
++            count += 1;
+          }
+-      };
+-      names()
+-         .map(|name| level(name, Target::Div))
+-         .chain([level(&[], ENDINGS[kind])])
+-         .collect::<Vec<_>>()
+-   });
+-   memo
+-      .rules
+-      .extend(sheet.index.ending_in(ENDINGS[kind]).filter(|&number| {
+-         let rule = &sheet.rules[number as usize];
+-         present.contains(&rule.required) && rule.selector.matches(&path)
+-      }));
++      }
++      if rule.selector.matches(&path[..count]) {
++         rules.push(number);
++      }
++   }
+ }
+ 
+ /// The pixels a length of a painted part comes to: `px` follow Discord's
+@@ -363,7 +368,7 @@ fn restyle(quad: &mut Quad, host: &Quad, prop: &Prop) {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub mod tests {
+    use phoenix_themes::{
+       Color,
+       ThemeSpec,
+@@ -376,12 +381,11 @@ mod tests {
+    #[test]
+    fn matching_follows_the_names() {
+       let elements = ThemeSpec::parse_css("#a::box { background: #ffffff; }").elements();
+-      let named = stack(&[Some("a")]);
+-      let mut memo = Memo::default();
+-      matched(&mut memo, &elements.dark, 1, QUAD, Stack::new(&named));
+-      assert_eq!(memo.rules.len(), 1);
+-      matched(&mut memo, &elements.dark, 1, QUAD, Stack::new(&stack(&[Some("b")])));
+-      assert_eq!(memo.rules, Vec::<u32>::new());
++      let mut rules = Vec::new();
++      matched(&mut rules, &elements.dark, QUAD, Stack::new(&stack(&[Some("a")])));
++      assert_eq!(rules.len(), 1);
++      matched(&mut rules, &elements.dark, QUAD, Stack::new(&stack(&[Some("b")])));
++      assert_eq!(rules, Vec::<u32>::new());
+    }
+ 
+    fn quad(background: Floats, widths: Floats) -> Quad {
+diff --git a/crates/runtime-desktop/src/elements/path.rs b/crates/runtime-desktop/src/elements/path.rs
+index fe76522a..4f6817c9 100644
+--- a/crates/runtime-desktop/src/elements/path.rs
++++ b/crates/runtime-desktop/src/elements/path.rs
+@@ -60,6 +60,13 @@ pub struct Stack<'a> {
+    names: &'a Names,
+ }
+ 
++#[derive(Clone, Copy, Debug)]
++pub enum Id<'a> {
++   Unnamed,
++   Static(usize, usize),
++   Text(&'a [u8]),
++}
++
+ impl<'a> Stack<'a> {
+    /// The ID stack of `window`, laid out as `at` says.
+    ///
+@@ -94,15 +101,8 @@ impl<'a> Stack<'a> {
+    /// length and place make sense, else none.
+    pub fn name(&self, index: usize) -> Option<&'a [u8]> {
+       let entry = self.bytes.get(index * self.entry..(index + 1) * self.entry)?;
+-      let (_, at) = self.names.variants.into_iter().find(|&(tag, at)| {
+-         entry[0] == tag && at + size_of::<SharedString>() <= entry.len()
+-      })?;
+-      // SAFETY: 24 bytes of the entry, checked above.
+-      let (ptr, len) = unsafe { SharedString::text_at(entry[at..].as_ptr()) }?;
+-      let fits = match entry[at] {
+-         SharedString::STATIC => self.names.in_image(ptr, len),
+-         _ => true,
+-      };
++      let (tag, ptr, len) = self.text(entry)?;
++      let fits = tag != SharedString::STATIC || self.names.in_image(ptr, len);
+       // SAFETY: the `SharedString`'s own bytes while its entry is on the
+       // stack, the window's ID stack holding the ID that owns them: a static
+       // name's inside Discord's image, checked above, an `Arc`'s after the
+@@ -112,6 +112,39 @@ impl<'a> Stack<'a> {
+       (fits && (1..=LONGEST).contains(&len)).then(|| unsafe { slice::from_raw_parts(ptr, len) })
+    }
+ 
++   fn text(&self, entry: &'a [u8]) -> Option<(u8, *const u8, usize)> {
++      let (_, at) = self.names.variants.into_iter().find(|&(tag, at)| {
++         entry[0] == tag && at + size_of::<SharedString>() <= entry.len()
++      })?;
++      // SAFETY: 24 bytes of the entry, checked above.
++      let (ptr, len) = unsafe { SharedString::text_at(entry[at..].as_ptr()) }?;
++      Some((entry[at], ptr, len))
++   }
++
++   pub const fn bytes(&self) -> &'a [u8] {
++      self.bytes
++   }
++
++   fn id_of(&self, entry: &'a [u8]) -> Id<'a> {
++      match self.text(entry) {
++         Some((SharedString::STATIC, ptr, len)) => Id::Static(ptr.addr(), len),
++         // SAFETY: as in `name`, which takes no static one here.
++         Some((_, ptr, len)) if (1..=LONGEST).contains(&len) => {
++            Id::Text(unsafe { slice::from_raw_parts(ptr, len) })
++         },
++         _ => Id::Unnamed,
++      }
++   }
++
++   pub fn id(&self, index: usize) -> Option<Id<'a>> {
++      let entry = self.bytes.get(index * self.entry..(index + 1) * self.entry)?;
++      Some(self.id_of(entry))
++   }
++
++   pub fn ids(&self) -> impl DoubleEndedIterator<Item = Id<'a>> + '_ {
++      self.bytes.chunks_exact(self.entry).map(|entry| self.id_of(entry))
++   }
++
+    pub fn names(&self, from: usize) -> impl Iterator<Item = &'a [u8]> + '_ {
+       (from..self.len()).filter_map(|index| self.name(index))
+    }
+@@ -132,6 +165,7 @@ pub struct Frame {
+    pub names:  NameSet,
+    /// Whether a `::before` and an `::after` were added to its children.
+    pub added:  [bool; 2],
++   pub next:   usize,
+ }
+ 
+ /// The deepest path read.
+@@ -218,6 +252,19 @@ pub mod tests {
+       bytes
+    }
+ 
++   pub fn heap(name: &str) -> Vec<u8> {
++      let arc = vec![1_u64; 2 + name.len().div_ceil(8)].leak();
++      let at = arc.as_mut_ptr().cast::<u8>();
++      // SAFETY: the bytes after the two counts, `name.len()` of them.
++      unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), at.add(16), name.len()) };
++      let mut entry = vec![0_u8; ENTRY];
++      entry[0] = 2;
++      entry[8] = SharedString::ARC;
++      entry[16..24].copy_from_slice(&(at as usize).to_ne_bytes());
++      entry[24..32].copy_from_slice(&name.len().to_ne_bytes());
++      entry
++   }
++
+    #[test]
+    fn a_path_has_the_names_and_a_level_for_each_unnamed_container() {
+       let bytes = stack(&[Some("app"), Some("mana::Avatar"), Some("face"), None]);
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 44cc0dc1..34edab26 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -113,6 +113,8 @@ mod spotify;
+ mod sticker;
+ mod stream;
+ mod super_reactions;
++#[cfg(windows)]
++mod theme_folder;
+ #[cfg(target_os = "linux")]
+ mod titlebar;
+ #[cfg(windows)]
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 8a733f06..065d51f5 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -650,6 +650,8 @@ fn publish_watch(gen_id: u64, next: Option<WatchedTheme>) {
+    slot.watched = next;
+    cvar.notify_one();
+    drop(slot);
++   #[cfg(windows)]
++   WATCH_BELL.ring();
+    if should_spawn
+       && !WATCHER_STARTED.swap(true, Ordering::AcqRel)
+       && let Err(err) = std::thread::Builder::new()
+@@ -669,13 +671,13 @@ impl Drop for WatcherExitGuard {
+    }
+ }
+ 
+-/// Runs one metadata check for `watched`. A changed file applies only once
+-/// its `mtime` and length held for a whole poll interval, so a save still
+-/// being written is never read.
+-fn poll_watched_once(watched: &WatchedTheme) {
++/// Runs one metadata check for `watched`: whether there is nothing left to
++/// apply. A changed file applies only once its `mtime` and length held for a
++/// whole poll interval, so a save still being written is never read.
++fn poll_watched_once(watched: &WatchedTheme) -> bool {
+    let current = file_stamp(&watched.themes_dir, &watched.file);
+    if current.is_none() || current == watched.stamp {
+-      return;
++      return true;
+    }
+    let applied = if current == watched.pending {
+       match reload_watched(watched) {
+@@ -704,27 +706,44 @@ fn poll_watched_once(watched: &WatchedTheme) {
+       }
+    }
+    drop(slot);
++   false
+ }
+ 
++#[cfg(windows)]
++static WATCH_BELL: LazyLock<crate::theme_folder::Bell> =
++   LazyLock::new(crate::theme_folder::Bell::new);
++
+ fn watch_loop() {
+    const POLL_INTERVAL: Duration = Duration::from_millis(600);
+    let _exit_guard = WatcherExitGuard;
+    let (lock, cvar) = &*WATCH_STATE;
++   #[cfg(windows)]
++   let mut folder: Option<crate::theme_folder::Folder> = None;
+    loop {
+       let watched = {
+          let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+-         while guard.watched.is_none() {
++         loop {
++            if let Some(watched) = &guard.watched {
++               break watched.clone();
++            }
+             guard = cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
+          }
+-         let (next_guard, _) = cvar
+-            .wait_timeout(guard, POLL_INTERVAL)
+-            .unwrap_or_else(PoisonError::into_inner);
+-         guard = next_guard;
+-         guard.watched.clone()
+       };
+-      if let Some(watched) = watched {
+-         poll_watched_once(&watched);
++      #[cfg(windows)]
++      if !folder.as_ref().is_some_and(|folder| folder.is(&watched.themes_dir)) {
++         folder = crate::theme_folder::Folder::open(&watched.themes_dir);
++      }
++      let settled = poll_watched_once(&watched);
++      #[cfg(windows)]
++      if settled && let Some(open) = &folder {
++         if !open.wait(&WATCH_BELL) {
++            folder = None;
++         }
++         continue;
+       }
++      let _ = settled;
++      let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
++      drop(cvar.wait_timeout(guard, POLL_INTERVAL));
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/theme_folder.rs b/crates/runtime-desktop/src/theme_folder.rs
+new file mode 100644
+index 00000000..7db412a1
+--- /dev/null
++++ b/crates/runtime-desktop/src/theme_folder.rs
+@@ -0,0 +1,140 @@
++use std::{
++   os::windows::ffi::OsStrExt as _,
++   path::{
++      Path,
++      PathBuf,
++   },
++};
++
++type Handle = *mut std::ffi::c_void;
++
++const NAMES: u32 = 0x1;
++const SIZES: u32 = 0x8;
++const WRITES: u32 = 0x10;
++const FOREVER: u32 = u32::MAX;
++const INVALID: Handle = std::ptr::without_provenance_mut(usize::MAX);
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn CreateEventW(security: *const u8, manual: i32, set: i32, name: *const u16) -> Handle;
++   fn SetEvent(event: Handle) -> i32;
++   fn FindFirstChangeNotificationW(path: *const u16, below: i32, what: u32) -> Handle;
++   fn FindNextChangeNotification(change: Handle) -> i32;
++   fn FindCloseChangeNotification(change: Handle) -> i32;
++   fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, millis: u32) -> u32;
++}
++
++pub struct Bell(Handle);
++
++// SAFETY: an event handle, which any thread may set and wait for.
++unsafe impl Send for Bell {}
++// SAFETY: as above.
++unsafe impl Sync for Bell {}
++
++impl Bell {
++   pub fn new() -> Self {
++      // SAFETY: an unnamed event that resets itself, kept for the run.
++      Self(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) })
++   }
++
++   pub fn ring(&self) {
++      if !self.0.is_null() {
++         // SAFETY: the live event.
++         unsafe { SetEvent(self.0) };
++      }
++   }
++}
++
++pub struct Folder {
++   path:   PathBuf,
++   change: Handle,
++}
++
++impl Folder {
++   pub fn open(path: &Path) -> Option<Self> {
++      let wide = path
++         .as_os_str()
++         .encode_wide()
++         .chain([0])
++         .collect::<Vec<_>>();
++      // SAFETY: a path that ends in a zero.
++      let change =
++         unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, NAMES | SIZES | WRITES) };
++      (!change.is_null() && change != INVALID).then(|| {
++         Self {
++            path: path.to_owned(),
++            change,
++         }
++      })
++   }
++
++   pub fn is(&self, path: &Path) -> bool {
++      self.path == path
++   }
++
++   pub fn wait(&self, bell: &Bell) -> bool {
++      const CHANGED: u32 = 0;
++      const RUNG: u32 = 1;
++      if bell.0.is_null() {
++         return false;
++      }
++      let handles = [self.change, bell.0];
++      // SAFETY: two live handles.
++      match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, FOREVER) } {
++         // SAFETY: the live change handle, armed again before anyone looks.
++         CHANGED => unsafe { FindNextChangeNotification(self.change) != 0 },
++         RUNG => true,
++         _ => false,
++      }
++   }
++}
++
++impl Drop for Folder {
++   fn drop(&mut self) {
++      // SAFETY: the handle `open` got, closed once.
++      unsafe { FindCloseChangeNotification(self.change) };
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      sync::{
++         Arc,
++         mpsc,
++      },
++      time::Duration,
++   };
++
++   use super::*;
++
++   #[test]
++   fn a_wait_ends_with_a_change_or_the_bell() {
++      let dir = std::env::temp_dir().join(format!("plumecord-folder-{}", std::process::id()));
++      std::fs::create_dir_all(&dir).unwrap();
++      let bell = Arc::new(Bell::new());
++      let (tell, told) = mpsc::channel();
++      let waiter = std::thread::spawn({
++         let (dir, bell) = (dir.clone(), Arc::clone(&bell));
++         move || {
++            let folder = Folder::open(&dir).expect("a folder");
++            tell.send(true).unwrap();
++            tell.send(folder.wait(&bell)).unwrap();
++            tell.send(folder.wait(&bell)).unwrap();
++         }
++      });
++      let limit = Duration::from_secs(20);
++      assert_eq!(told.recv_timeout(limit), Ok(true), "opened");
++      assert!(
++         told.recv_timeout(Duration::from_millis(100)).is_err(),
++         "nothing changed"
++      );
++      bell.ring();
++      assert_eq!(told.recv_timeout(limit), Ok(true), "the bell");
++      std::fs::write(dir.join("a.theme.css"), "a").unwrap();
++      assert_eq!(told.recv_timeout(limit), Ok(true), "a change");
++      waiter.join().unwrap();
++      std::fs::remove_dir_all(&dir).unwrap();
++      assert!(Folder::open(&dir).is_none(), "no folder");
++   }
++}
+diff --git a/crates/runtime-desktop/src/views.rs b/crates/runtime-desktop/src/views.rs
+index 40e07d73..2182557f 100644
+--- a/crates/runtime-desktop/src/views.rs
++++ b/crates/runtime-desktop/src/views.rs
+@@ -406,11 +406,14 @@ pub unsafe fn children<'a>(div: *mut u8) -> Option<&'a [RawAnyElement]> {
+ /// Which of `children` holds the `Div` at `div` in its arena allocation, where
+ /// a `Div` element keeps it: a `Stateful<Div>` is that `Div` and keeps it in
+ /// the same place. A `Div` a component renders is in an allocation of its own.
+-pub fn holding(children: &[RawAnyElement], div: *const u8) -> Option<usize> {
++/// Child `likely` is looked at before all of them.
++pub fn holding(children: &[RawAnyElement], div: *const u8, likely: usize) -> Option<usize> {
+    let (_, offset) = div_shape()?;
+-   children
+-      .iter()
+-      .position(|child| words(child)[1].wrapping_add(offset) == div.addr())
++   let holds = |child: &RawAnyElement| words(child)[1].wrapping_add(offset) == div.addr();
++   if children.get(likely).is_some_and(holds) {
++      return Some(likely);
++   }
++   children.iter().position(holds)
+ }
+ 
+ /// Puts `before` first and `after` last among `root`'s children, the rest

@@ -707,8 +707,9 @@ fn angle_bracket_links_are_skipped() {
 #[test]
 fn five_links_at_most() {
     let text = (1..=20)
-        .map(|id| format!("https://discord.com/channels/1/2/{id}\n"))
-        .collect::<String>();
+        .map(|id| format!("https://discord.com/channels/1/2/{id}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let found = links::message_links(&text);
     assert_eq!(found.len(), links::MOST_LINKS);
     assert_eq!(found[4].message, 5);
@@ -917,15 +918,15 @@ fn pictures_load_only_through_discord() {
     let some = |url: &str| Some(url.to_owned());
     let cdn = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=1";
     let proxy = "https://images-ext-1.discordapp.net/external/abc/https/example.com/a.png";
-    let same = |url: &str| Some((url.to_owned(), url.to_owned()));
+    let twice = |url: &str| Some((url.to_owned(), url.to_owned()));
     assert_eq!(
         links::discord_media(some(cdn), some(proxy)),
         Some((cdn.to_owned(), proxy.to_owned()))
     );
-    assert_eq!(links::discord_media(some(cdn), None), same(cdn));
+    assert_eq!(links::discord_media(some(cdn), None), twice(cdn));
     assert_eq!(
         links::discord_media(some("https://example.com/a.png"), some(proxy)),
-        same(proxy)
+        twice(proxy)
     );
     assert_eq!(
         links::discord_media(some("https://example.com/a.png"), None),

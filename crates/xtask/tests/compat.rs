@@ -13,7 +13,7 @@ use plumecord_update::{
 };
 use semver::Version;
 use tempfile::TempDir;
-use xtask::compat::{Build, check_result, compat};
+use xtask::compat::{Build, TABLES, check_result, compat};
 use xtask::discord::{Verdict as PipelineVerdict, passed_unchanged, section};
 use xtask::release::{build_manifest, write_manifest};
 use xtask::{Cli, Command, XtaskError};
@@ -34,6 +34,7 @@ struct Fixture {
     dir: TempDir,
     pair: KeyPair,
     trust: TrustStore,
+    ships: bool,
 }
 
 impl Fixture {
@@ -76,7 +77,12 @@ impl Fixture {
         fs::write(exes.join("DiscordPTB.exe"), b"bad build").unwrap();
         fs::write(exes.join("DiscordCanary.exe"), b"good canary").unwrap();
         let trust = TrustStore::from_public_keys([pair.pk.to_base64()]).unwrap();
-        Self { dir, pair, trust }
+        Self {
+            dir,
+            pair,
+            trust,
+            ships: false,
+        }
     }
 
     fn release(&self) -> PathBuf {
@@ -105,15 +111,27 @@ impl Fixture {
         builds: &[Build],
         out: &Path,
     ) -> Result<(xtask::discord::Next, Manifest), XtaskError> {
-        compat(from, builds, out, &self.trust, &mut |launcher, build| {
-            assert_eq!(fs::read(launcher).unwrap(), b"published launcher");
-            let bytes = fs::read(&build.exe).unwrap();
-            Ok(if bytes.starts_with(b"bad") {
-                vec!["http transport".to_owned()]
-            } else {
-                Vec::new()
-            })
-        })
+        let tables = out.with_file_name(TABLES);
+        compat(
+            from,
+            builds,
+            out,
+            &tables,
+            &self.trust,
+            &mut |launcher, build| {
+                assert_eq!(fs::read(launcher).unwrap(), b"published launcher");
+                let bytes = fs::read(&build.exe).unwrap();
+                if self.ships {
+                    fs::create_dir_all(&tables).unwrap();
+                    fs::write(tables.join(format!("{}.json", build.version)), &bytes).unwrap();
+                }
+                Ok(if bytes.starts_with(b"bad") {
+                    vec!["http transport".to_owned()]
+                } else {
+                    Vec::new()
+                })
+            },
+        )
     }
 }
 
@@ -193,6 +211,40 @@ fn reuses_every_asset_and_moves_serial_and_version_forward() {
         [version("2.0.101652"), version("2.0.101989")]
     );
     assert_eq!(builds.canary, [version("2.0.102028")]);
+}
+
+#[test]
+fn what_the_launcher_located_ships_once_and_stays() {
+    let mut fixture = Fixture::new();
+    fixture.ships = true;
+    let first = fixture.out("compat");
+    let (_, manifest) = fixture
+        .run(&fixture.release(), &[fixture.stable()], &first)
+        .unwrap();
+    let tables = |manifest: &Manifest| -> Vec<String> {
+        manifest
+            .files
+            .iter()
+            .map(|entry| entry.path.as_str().to_owned())
+            .filter(|path| path.starts_with(TABLES))
+            .collect()
+    };
+    assert_eq!(tables(&manifest), ["locations/2.0.101989.json"]);
+    let shipped = first.join(asset_name(&"locations/2.0.101989.json".parse().unwrap()));
+    assert_eq!(fs::read(&shipped).unwrap(), b"good build");
+
+    sign(&first.join("manifest.json"), &fixture.pair);
+    let canary = fixture.build(DiscordChannel::Canary, "2.0.102028", "DiscordCanary.exe");
+    let again = fixture.out("again");
+    let (_, later) = fixture.run(&first, &[canary], &again).unwrap();
+    assert_eq!(
+        tables(&later),
+        ["locations/2.0.101989.json", "locations/2.0.102028.json"]
+    );
+    assert_eq!(
+        fs::read(again.join(shipped.file_name().unwrap())).unwrap(),
+        b"good build"
+    );
 }
 
 #[test]
@@ -309,6 +361,7 @@ fn refuses_a_tampered_or_untrusted_release_and_nothing_new() {
             &stranger.release(),
             &[fixture.stable()],
             &out,
+            &out.with_file_name(TABLES),
             &fixture.trust,
             &mut |_, _| panic!("an untrusted release is never checked")
         )
@@ -320,6 +373,7 @@ fn refuses_a_tampered_or_untrusted_release_and_nothing_new() {
             &fixture.release(),
             &[fixture.stable()],
             &out,
+            &out.with_file_name(TABLES),
             &fixture.trust,
             &mut |_, _| panic!("a tampered release is never checked")
         )
