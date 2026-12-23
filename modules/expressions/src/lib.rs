@@ -19,11 +19,14 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 enum Hook {
     Faces,
     Read,
+    Look,
     Add,
+    AddMany,
     Remove,
     Clear,
     ClearEmoji,
     Delete,
+    Ready,
 }
 
 enum Held {
@@ -59,6 +62,10 @@ fn redraw(id: Option<u64>) {
     });
 }
 
+fn is_watching() -> bool {
+    SWITCHBOARD.with_borrow(|switchboard| switchboard.held(Toggle::WhoReacted).is_some())
+}
+
 struct Module;
 
 module! {
@@ -85,9 +92,7 @@ module! {
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
-            if let Some(id) = reactors::event(tag, &payload.json()) {
-                redraw(Some(id));
-            }
+            reactors::event(tag, &payload.json()).await;
         }
 
         async fn discord_response(_tag: Hook, request: Request, status: u16, body: &Body) {
@@ -96,6 +101,10 @@ module! {
             {
                 redraw(Some(id));
             }
+        }
+
+        async fn deferred(_tag: Hook, id: u64) {
+            reactors::look(id).await;
         }
     }
 }

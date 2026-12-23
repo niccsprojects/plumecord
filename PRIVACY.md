@@ -45,6 +45,7 @@ On their own, while the feature is on
 - New login alerts reads your list of signed-in devices when Discord starts and then every 60 minutes. You can set it to check more often, down to every 5 minutes. Discord's app reads it only when you open that list
 - Fix unknown mentions loads the profile of someone mentioned in a new or loaded message when Discord does not know them, for at most three people per message. It asks at most once a second and waits when Discord tells it to
 - Message link embeds loads messages that a new or loaded message links to. Message tooltips loads the message a link or reply on screen is about, Load missing replies the original of a reply. All three together ask at most once a second, once per message, and only in channels you can read
+- Who reacted loads who gave a reaction that is on your screen, up to ten people for each. It asks once per reaction and again only when that reaction changes, at most once a second, and waits when Discord tells it to. The small avatars come from Discord's file server. Messages with more than 8 different reactions are left out
 - Hide blocked messages and Block keywords load up to 300 more old messages when a page you scroll to had some to hide
 - New server defaults changes the notification settings of a server right after you join it
 
@@ -58,7 +59,7 @@ When you press something
 - Logging in to ReviewDB asks Discord to confirm your account
 - The `/debug` command posts your recent Plumecord log, your Windows and Discord version and the list of features you use into the open channel
 
-Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know, your favorite emoji and the member and online numbers of your servers come from what Discord already keeps on your PC or gets by itself. No request goes out for them. Who reacted shows people Discord itself loaded when you pointed at a reaction, and loads only their small avatars.
+Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know, your favorite emoji and the member and online numbers of your servers come from what Discord already keeps on your PC or gets by itself. No request goes out for them.
 
 ## Only when you do it
 

@@ -1249,12 +1249,17 @@ fn emoji(id: Option<u64>, name: &str) -> Emoji {
     Emoji {
         id,
         name: name.to_owned(),
+        burst: false,
     }
+}
+
+fn reaction(name: &str, count: usize) -> faces::Reaction {
+    faces::Reaction::new(emoji(None, name), count)
 }
 
 #[test]
 fn an_emoji_is_read_from_the_address_of_its_reactors() {
-    let read = |path: &str| emoji_in(path);
+    let read = |path: &str| emoji_in(path, false);
     let base = "/channels/1/messages/2/reactions/";
     assert_eq!(
         read(&format!("{base}%F0%9F%91%8D?limit=100&type=0")),
@@ -1273,39 +1278,134 @@ fn an_emoji_is_read_from_the_address_of_its_reactors() {
 }
 
 #[test]
+fn an_emoji_has_one_address_and_one_name_in_its_pill() {
+    for (emoji, path, key) in [
+        (emoji(None, "\u{1f44d}"), "%F0%9F%91%8D", "\u{1f44d}"),
+        (emoji(Some(123), "po_g"), "po_g%3A123", "123"),
+        (emoji(Some(123), ""), "_%3A123", "123"),
+        (emoji(None, "a/../b?c"), "a%2F%2E%2E%2Fb%3Fc", "a/../b?c"),
+    ] {
+        for burst in [false, true] {
+            let emoji = Emoji {
+                burst,
+                ..emoji.clone()
+            };
+            let mut known = Reactors::default();
+            known.look(2, 1, vec![faces::Reaction::new(emoji.clone(), 1)]);
+            known.is_drawn(2);
+            let job = known.next().unwrap();
+            assert_eq!(
+                job.path,
+                format!(
+                    "/channels/1/messages/2/reactions/{path}?limit=10&type={}",
+                    u8::from(burst)
+                )
+            );
+            let sign = if burst { "+" } else { "" };
+            assert_eq!(emoji.key(), format!("{sign}{key}"));
+        }
+    }
+}
+
+#[test]
 fn people_come_and_go_with_their_reaction() {
     let mut known = Reactors::default();
     let (joy, pog) = (emoji(None, "joy"), emoji(Some(5), "pog"));
-    assert_eq!(joy.picture(), None);
-    assert_eq!(
-        pog.picture().as_deref(),
-        Some("https://cdn.discordapp.com/emojis/5.webp?size=32")
-    );
-    assert!(!known.add(1, &joy, 7), "nobody knows their avatar");
+    let faces = |known: &Reactors| {
+        known
+            .faces(1)
+            .into_iter()
+            .map(|(key, faces)| (key, faces.len()))
+            .collect::<Vec<_>>()
+    };
+    assert!(!known.joined(1, &joy, 7), "nobody looked at the message");
+    known.look(1, 9, Vec::new());
+    known.is_drawn(1);
     known.meet(7, Some("a_b"));
     known.meet(8, None);
-    assert!(known.add(1, &joy, 7));
-    assert!(!known.add(1, &joy, 7));
-    assert!(known.add(1, &joy, 8));
-    assert!(known.add(1, &emoji(Some(5), "renamed"), 7));
-    assert_eq!(known.reactions(1).len(), 2);
-    assert_eq!(known.reactions(1)[0].people, [7, 8]);
+    assert!(known.joined(1, &joy, 7));
+    assert!(!known.joined(1, &joy, 7));
+    assert!(known.joined(1, &joy, 8));
+    assert!(known.joined(1, &pog, 7));
+    assert_eq!(faces(&known), [("joy".to_owned(), 2), ("5".to_owned(), 1)]);
     assert_eq!(
-        known.face(7),
-        Some("https://cdn.discordapp.com/avatars/7/a_b.webp?size=32")
+        known.faces(1)[0].1,
+        [
+            "https://cdn.discordapp.com/avatars/7/a_b.webp?size=40",
+            "https://cdn.discordapp.com/embed/avatars/0.png",
+        ]
     );
-    assert_eq!(
-        known.face(8),
-        Some("https://cdn.discordapp.com/embed/avatars/0.png")
-    );
+    assert!(!known.has_work());
 
-    assert!(known.remove(1, &joy, Some(7)));
-    assert!(!known.remove(1, &joy, Some(7)));
-    assert_eq!(known.reactions(1)[0].people, [8]);
-    assert!(known.remove(1, &pog, None));
-    assert_eq!(known.reactions(1).len(), 1);
-    assert!(known.clear(1));
-    assert!(known.reactions(1).is_empty());
+    assert!(known.joined(1, &joy, 9), "a stranger counts");
+    assert_eq!(faces(&known)[0].1, 2);
+    assert_eq!(known.next().unwrap().emoji, joy);
+    known.meet(9, None);
+    assert!(!known.has_work());
+
+    assert!(known.left(1, &joy, 7));
+    assert_eq!(faces(&known)[0].1, 2);
+    assert!(known.clear_emoji(1, &pog));
+    assert_eq!(faces(&known), [("joy".to_owned(), 2)]);
+    assert!(known.left(1, &joy, 8));
+    assert!(known.left(1, &joy, 9));
+    assert!(!known.left(1, &joy, 9));
+    assert_eq!(faces(&known).len(), 0);
+    assert!(!known.clear(1));
+}
+
+#[test]
+fn a_reaction_is_loaded_only_while_drawn_and_only_once() {
+    let mut known = Reactors::default();
+    let joy = emoji(None, "joy");
+    known.look(1, 9, vec![reaction("joy", 200)]);
+    known.look(2, 9, vec![reaction("joy", 1)]);
+    known.look(3, 9, vec![reaction("joy", 0)]);
+    assert!(!known.has_work());
+    for id in 1..=3 {
+        known.is_drawn(id);
+    }
+    assert_eq!(known.next().unwrap().message, 2);
+    assert!(!known.answered(2, &joy, &[]));
+    assert_eq!(known.next().unwrap().message, 1);
+    known.look_away();
+    assert!(!known.has_work());
+    known.is_drawn(1);
+    for person in 10..20 {
+        known.meet(person, None);
+    }
+    assert!(known.answered(1, &joy, &(10..20).collect::<Vec<_>>()));
+    assert!(!known.has_work());
+    assert_eq!(known.faces(1)[0].1.len(), 5);
+
+    for person in 10..15 {
+        assert!(known.left(1, &joy, person));
+        assert!(!known.has_work(), "five are still known");
+    }
+    assert!(known.left(1, &joy, 15));
+    assert!(known.has_work(), "four are known of many");
+}
+
+#[test]
+fn a_message_with_many_different_reactions_shows_nobody() {
+    let mut known = Reactors::default();
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let mut reactions = names.map(|name| reaction(name, 1)).to_vec();
+    reactions.push(faces::Reaction::new(
+        Emoji {
+            burst: true,
+            ..emoji(None, "a")
+        },
+        1,
+    ));
+    known.look(1, 9, reactions.clone());
+    known.is_drawn(1);
+    assert!(known.has_work(), "a super reaction is no other emoji");
+    reactions.push(reaction("i", 1));
+    known.look(2, 9, reactions);
+    known.look_away();
+    known.is_drawn(2);
+    assert!(!known.has_work());
 }
 
 #[test]
@@ -1314,10 +1414,15 @@ fn old_messages_and_strangers_are_let_go() {
     let joy = emoji(None, "joy");
     for at in 0..5_000 {
         known.meet(at, None);
-        assert!(known.add(at, &joy, at), "{at}");
+        known.look(at, 9, Vec::new());
+        assert!(known.joined(at, &joy, at), "{at}");
     }
-    assert!(known.reactions(4_699).is_empty());
-    assert_eq!(known.reactions(4_700).len(), 1);
-    assert!(known.face(0).is_none());
-    assert!(known.face(4_999).is_some());
+    assert_eq!(known.faces(4_699).len(), 0);
+    assert_eq!(known.faces(4_700).len(), 1);
+    assert!(!known.is_met(0));
+    assert!(known.is_met(4_999));
+    assert!(!known.is_looked_at(4_699));
+    assert!(known.is_looked_at(4_700));
+    known.delete(4_700);
+    assert!(!known.is_looked_at(4_700));
 }

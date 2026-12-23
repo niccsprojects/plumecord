@@ -1,145 +1,326 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write;
 
 const CDN: &str = "https://cdn.discordapp.com";
 const MOST_MESSAGES: usize = 300;
-const MOST_FACES: usize = 1_000;
+const MOST_FACES: usize = 2_000;
 const MOST_PEOPLE: usize = 100;
-const MOST_REACTIONS: usize = 20;
+pub const MOST_REACTIONS: usize = 8;
+pub const MOST_SHOWN: usize = 5;
+pub const ASKED_FOR: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Emoji {
     pub id: Option<u64>,
     pub name: String,
+    pub burst: bool,
 }
 
 impl Emoji {
     fn is(&self, other: &Self) -> bool {
+        self.burst == other.burst && self.is_drawn_as(other)
+    }
+
+    fn is_drawn_as(&self, other: &Self) -> bool {
         match (self.id, other.id) {
             (None, None) => self.name == other.name,
             (one, two) => one == two,
         }
     }
 
-    pub fn picture(&self) -> Option<String> {
-        Some(format!("{CDN}/emojis/{}.webp?size=32", self.id?))
+    pub fn key(&self) -> String {
+        let sign = if self.burst { "+" } else { "" };
+        self.id.map_or_else(
+            || format!("{sign}{}", self.name),
+            |id| format!("{sign}{id}"),
+        )
+    }
+
+    fn address(&self) -> String {
+        let name = self.id.map_or_else(
+            || self.name.clone(),
+            |id| {
+                let name = if self.name.is_empty() {
+                    "_"
+                } else {
+                    &self.name
+                };
+                format!("{name}:{id}")
+            },
+        );
+        let mut address = String::with_capacity(name.len() * 3);
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                address.push(char::from(byte));
+            } else {
+                let _ = write!(address, "%{byte:02X}");
+            }
+        }
+        address
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reaction {
     pub emoji: Emoji,
-    pub people: Vec<u64>,
+    pub count: usize,
+    people: Vec<u64>,
+    asked: bool,
+}
+
+impl Reaction {
+    pub const fn new(emoji: Emoji, count: usize) -> Self {
+        Self {
+            emoji,
+            count,
+            people: Vec::new(),
+            asked: false,
+        }
+    }
+
+    fn faces<'a>(&self, faces: &'a HashMap<u64, String>) -> Vec<&'a str> {
+        self.people
+            .iter()
+            .filter_map(|person| faces.get(person))
+            .map(String::as_str)
+            .take(MOST_SHOWN)
+            .collect()
+    }
+
+    fn is_short(&self, faces: &HashMap<u64, String>) -> bool {
+        !self.asked && self.faces(faces).len() < self.count.min(MOST_SHOWN)
+    }
+}
+
+struct Message {
+    channel: u64,
+    reactions: Vec<Reaction>,
+}
+
+impl Message {
+    fn is_shown(&self) -> bool {
+        self.reactions
+            .iter()
+            .enumerate()
+            .filter(|(at, reaction)| {
+                !self.reactions[..*at]
+                    .iter()
+                    .any(|before| before.emoji.is_drawn_as(&reaction.emoji))
+            })
+            .count()
+            <= MOST_REACTIONS
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub message: u64,
+    pub emoji: Emoji,
+    pub path: String,
 }
 
 #[derive(Default)]
 pub struct Known {
-    messages: HashMap<u64, Vec<Reaction>>,
+    messages: HashMap<u64, Message>,
     order: VecDeque<u64>,
     faces: HashMap<u64, String>,
+    on_screen: HashSet<u64>,
 }
 
 impl Known {
+    pub fn is_met(&self, person: u64) -> bool {
+        self.faces.contains_key(&person)
+    }
+
     pub fn meet(&mut self, person: u64, avatar: Option<&str>) {
-        if self.faces.len() >= MOST_FACES && !self.faces.contains_key(&person) {
-            let shown = &self.messages;
-            self.faces.retain(|id, _| {
-                shown
-                    .values()
-                    .flatten()
-                    .any(|reaction| reaction.people.contains(id))
-            });
+        if self.faces.len() >= MOST_FACES && !self.is_met(person) {
+            let shown = self
+                .messages
+                .values()
+                .flat_map(|message| &message.reactions)
+                .flat_map(|reaction| reaction.people.iter().copied())
+                .collect::<HashSet<_>>();
+            self.faces.retain(|id, _| shown.contains(id));
         }
-        if self.faces.len() < MOST_FACES || self.faces.contains_key(&person) {
-            self.faces.insert(person, avatar_url(person, avatar));
-        }
+        self.faces.insert(person, avatar_url(person, avatar));
     }
 
-    pub fn add(&mut self, message: u64, emoji: &Emoji, person: u64) -> bool {
-        if !self.faces.contains_key(&person) {
-            return false;
+    pub fn look(&mut self, id: u64, channel: u64, reactions: Vec<Reaction>) {
+        if self.messages.contains_key(&id) {
+            return;
         }
-        if !self.messages.contains_key(&message) {
-            self.order.push_back(message);
-            if self.order.len() > MOST_MESSAGES
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.messages.remove(&oldest);
-            }
+        self.order.push_back(id);
+        if self.order.len() > MOST_MESSAGES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.messages.remove(&oldest);
         }
-        let reactions = self.messages.entry(message).or_default();
-        let known = reactions
-            .iter()
-            .position(|reaction| reaction.emoji.is(emoji));
-        let at = known.unwrap_or_else(|| {
-            reactions.push(Reaction {
-                emoji: emoji.clone(),
-                people: Vec::new(),
-            });
-            reactions.len() - 1
-        });
-        if reactions.len() > MOST_REACTIONS {
-            reactions.pop();
-            return false;
-        }
-        let people = &mut reactions[at].people;
-        let new = people.len() < MOST_PEOPLE && !people.contains(&person);
-        if new {
-            people.push(person);
-        }
-        new
+        self.messages.insert(id, Message { channel, reactions });
     }
 
-    pub fn remove(&mut self, message: u64, emoji: &Emoji, person: Option<u64>) -> bool {
-        let Some(reactions) = self.messages.get_mut(&message) else {
+    pub fn is_looked_at(&self, id: u64) -> bool {
+        self.messages.contains_key(&id)
+    }
+
+    fn reaction(&mut self, id: u64, emoji: &Emoji) -> Option<&mut Reaction> {
+        self.messages
+            .get_mut(&id)?
+            .reactions
+            .iter_mut()
+            .find(|reaction| reaction.emoji.is(emoji))
+    }
+
+    pub fn joined(&mut self, id: u64, emoji: &Emoji, person: u64) -> bool {
+        let met = self.is_met(person);
+        let Some(message) = self.messages.get_mut(&id) else {
             return false;
         };
-        let Some(at) = reactions
+        let at = message
+            .reactions
             .iter()
             .position(|reaction| reaction.emoji.is(emoji))
-        else {
+            .unwrap_or_else(|| {
+                message.reactions.push(Reaction::new(emoji.clone(), 0));
+                message.reactions.len() - 1
+            });
+        let reaction = &mut message.reactions[at];
+        if reaction.people.contains(&person) {
+            return false;
+        }
+        reaction.count += 1;
+        reaction.asked &= met;
+        if reaction.people.len() < MOST_PEOPLE {
+            reaction.people.push(person);
+        }
+        true
+    }
+
+    pub fn left(&mut self, id: u64, emoji: &Emoji, person: u64) -> bool {
+        let Some(reaction) = self.reaction(id, emoji) else {
             return false;
         };
-        let people = &mut reactions[at].people;
-        let before = people.len();
-        people.retain(|known| person.is_some_and(|person| *known != person));
-        let changed = people.len() != before;
-        if people.is_empty() {
-            reactions.remove(at);
+        let before = reaction.people.len();
+        reaction.count = reaction.count.saturating_sub(1);
+        reaction.people.retain(|known| *known != person);
+        if reaction.people.len() != before {
+            reaction.asked = false;
         }
-        if reactions.is_empty() {
-            self.clear(message);
+        if reaction.count == 0 {
+            self.cleared_of(id, emoji);
         }
-        changed
+        true
     }
 
-    pub fn clear(&mut self, message: u64) -> bool {
-        self.order.retain(|known| *known != message);
-        self.messages.remove(&message).is_some()
+    fn cleared_of(&mut self, id: u64, emoji: &Emoji) {
+        if let Some(message) = self.messages.get_mut(&id) {
+            message.reactions.retain(|known| !known.emoji.is(emoji));
+        }
     }
 
-    pub fn reactions(&self, message: u64) -> &[Reaction] {
-        self.messages.get(&message).map_or(&[], Vec::as_slice)
+    pub fn clear_emoji(&mut self, id: u64, emoji: &Emoji) -> bool {
+        self.messages.get_mut(&id).is_some_and(|message| {
+            let before = message.reactions.len();
+            message
+                .reactions
+                .retain(|known| !known.emoji.is_drawn_as(emoji));
+            message.reactions.len() != before
+        })
     }
 
-    pub fn face(&self, person: u64) -> Option<&str> {
-        self.faces.get(&person).map(String::as_str)
+    pub fn clear(&mut self, id: u64) -> bool {
+        self.messages
+            .get_mut(&id)
+            .is_some_and(|message| !std::mem::take(&mut message.reactions).is_empty())
+    }
+
+    pub fn delete(&mut self, id: u64) {
+        self.order.retain(|known| *known != id);
+        self.messages.remove(&id);
+        self.on_screen.remove(&id);
+    }
+
+    pub fn answered(&mut self, id: u64, emoji: &Emoji, people: &[u64]) -> bool {
+        let Some(reaction) = self.reaction(id, emoji) else {
+            return false;
+        };
+        reaction.asked = true;
+        let before = reaction.people.len();
+        for person in people {
+            if reaction.people.len() < MOST_PEOPLE && !reaction.people.contains(person) {
+                reaction.people.push(*person);
+            }
+        }
+        reaction.people.len() != before
+    }
+
+    pub fn is_drawn(&mut self, id: u64) {
+        self.on_screen.insert(id);
+    }
+
+    pub fn look_away(&mut self) {
+        self.on_screen.clear();
+    }
+
+    pub fn has_work(&self) -> bool {
+        self.next().is_some()
+    }
+
+    pub fn next(&self) -> Option<Job> {
+        let (id, message, reaction) = self
+            .on_screen
+            .iter()
+            .filter_map(|id| Some((*id, self.messages.get(id)?)))
+            .filter(|(_, message)| message.is_shown())
+            .filter_map(|(id, message)| {
+                let short = message
+                    .reactions
+                    .iter()
+                    .find(|known| known.is_short(&self.faces))?;
+                Some((id, message, short))
+            })
+            .max_by_key(|(id, ..)| *id)?;
+        Some(Job {
+            message: id,
+            emoji: reaction.emoji.clone(),
+            path: format!(
+                "/channels/{}/messages/{id}/reactions/{}?limit={ASKED_FOR}&type={}",
+                message.channel,
+                reaction.emoji.address(),
+                u8::from(reaction.emoji.burst),
+            ),
+        })
+    }
+
+    pub fn faces(&self, id: u64) -> Vec<(String, Vec<&str>)> {
+        self.messages
+            .get(&id)
+            .filter(|message| message.is_shown())
+            .map_or_default(|message| {
+                message
+                    .reactions
+                    .iter()
+                    .map(|reaction| (reaction.emoji.key(), reaction.faces(&self.faces)))
+                    .filter(|(_, faces)| !faces.is_empty())
+                    .collect()
+            })
     }
 }
 
 fn avatar_url(person: u64, avatar: Option<&str>) -> String {
     avatar.map_or_else(
         || format!("{CDN}/embed/avatars/{}.png", (person >> 22) % 6),
-        |hash| format!("{CDN}/avatars/{person}/{hash}.webp?size=32"),
+        |hash| format!("{CDN}/avatars/{person}/{hash}.webp?size=40"),
     )
 }
 
-pub fn emoji_in(path: &str) -> Option<Emoji> {
+pub fn emoji_in(path: &str, burst: bool) -> Option<Emoji> {
     let (_, rest) = path.split_once("/reactions/")?;
     let text = decoded(rest.split(['?', '/']).next()?)?;
     let custom = text
         .rsplit_once(':')
         .and_then(|(name, id)| Some((name.to_owned(), id.parse().ok()?)));
     let (name, id) = custom.map_or((text, None), |(name, id)| (name, Some(id)));
-    (!name.is_empty()).then_some(Emoji { id, name })
+    (!name.is_empty()).then_some(Emoji { id, name, burst })
 }
 
 fn decoded(text: &str) -> Option<String> {

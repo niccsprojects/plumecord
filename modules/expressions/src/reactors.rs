@@ -1,25 +1,37 @@
-use std::cell::RefCell;
+use std::cell::{Cell as Flag, RefCell};
+use std::collections::HashSet;
 
-use plumecord_sdk::Unavailable;
+use plumecord_sdk::{Pacer, Unavailable, retry_after_ms};
 use sunbird_sdk::Event;
 
-use crate::Hook;
-use crate::faces::{Emoji, Known, emoji_in};
-use crate::sunbird::plugin::discord::{Endpoint, Interceptor, Method, Request, Route, observe};
+use crate::faces::{Emoji, Job, Known, Reaction, emoji_in};
+use crate::sunbird::plugin::discord::{
+    Endpoint, Interceptor, Method, Request, Route, get, observe,
+};
 use crate::sunbird::plugin::entities::Body;
 use crate::sunbird::plugin::gateway::{Filter, Subscription, subscribe};
+use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
+use crate::sunbird::plugin::stores::{Cell, find_message, sql};
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
+use crate::{Hook, is_watching, redraw};
 
 const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8" fill="currentColor"/></svg>"#;
-const MOST_REACTIONS: usize = 8;
-const MOST_FACES: usize = 5;
-const EVENTS: [(Hook, &str); 4] = [
+const GAP_MS: u64 = 1_000;
+const LOOK_MS: u32 = 400;
+const LONGEST_SLEEP_MS: u64 = 3_600_000;
+const MOST_REFUSED: u8 = 3;
+const REFUSED_MS: u64 = 600_000;
+const AVATARS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.avatar') FROM users \
+    WHERE k IN (SELECT printf('%020d', value) FROM json_each(?))";
+const EVENTS: [(Hook, &str); 6] = [
     (Hook::Add, "MESSAGE_REACTION_ADD"),
+    (Hook::AddMany, "MESSAGE_REACTION_ADD_MANY"),
     (Hook::Remove, "MESSAGE_REACTION_REMOVE"),
     (Hook::Clear, "MESSAGE_REACTION_REMOVE_ALL"),
     (Hook::ClearEmoji, "MESSAGE_REACTION_REMOVE_EMOJI"),
+    (Hook::Ready, "READY"),
 ];
 
 pub struct Watch {
@@ -42,13 +54,22 @@ impl Drop for Watch {
 
 thread_local! {
     static KNOWN: RefCell<Known> = RefCell::new(Known::default());
-    static TOLD: RefCell<bool> = const { RefCell::new(false) };
+    static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
+    static BUSY: Flag<bool> = const { Flag::new(false) };
+    static REFUSED: Flag<u8> = const { Flag::new(0) };
+    static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+}
+
+fn say_once(level: Level, text: &'static str) {
+    if SAID.with_borrow_mut(|said| said.insert(text)) {
+        write(level, text);
+    }
 }
 
 pub fn watch() -> Result<Watch, Unavailable> {
-    let decorator = decorate(Hook::Faces.into(), "message-content", 0).map_err(|_| {
-        Unavailable::from("messages were not found in this Discord build, so no avatars show")
-    })?;
+    let missing = "reactions were not found in this Discord build, so no avatars show";
+    let decorator =
+        decorate(Hook::Faces.into(), "reaction-pill", 0).map_err(|_| Unavailable::from(missing))?;
     let all = Filter {
         channel: None,
         guild: None,
@@ -57,11 +78,11 @@ pub fn watch() -> Result<Watch, Unavailable> {
     let events = EVENTS
         .into_iter()
         .chain([(Hook::Delete, Event::MessageDelete.name())])
-        .map(|(hook, event)| subscribe(hook.into(), event, all))
+        .map(|(hook, event)| (hook, subscribe(hook.into(), event, all)))
+        .filter(|(hook, held)| held.is_ok() || !matches!(hook, Hook::AddMany | Hook::Ready))
+        .map(|(_, held)| held)
         .collect::<Result<_, _>>()
-        .map_err(|_| {
-            Unavailable::from("reactions were not found in this Discord build, so no avatars show")
-        })?;
+        .map_err(|_| Unavailable::from(missing))?;
     Ok(Watch {
         decorator,
         _read: observe(
@@ -87,11 +108,11 @@ fn text(json: &Json, key: &str) -> Option<String> {
     json.get(key)?.text().filter(|text| !text.is_empty())
 }
 
-fn emoji_of(json: &Json) -> Option<Emoji> {
+fn emoji_of(json: &Json, burst: bool) -> Option<Emoji> {
     let emoji = json.get("emoji")?;
     let id = unsigned(&emoji, "id");
     let name = text(&emoji, "name").unwrap_or_default();
-    (id.is_some() || !name.is_empty()).then_some(Emoji { id, name })
+    (id.is_some() || !name.is_empty()).then_some(Emoji { id, name, burst })
 }
 
 fn meet(known: &mut Known, user: &Json) -> Option<u64> {
@@ -100,97 +121,282 @@ fn meet(known: &mut Known, user: &Json) -> Option<u64> {
     Some(id)
 }
 
-pub fn event(hook: Hook, json: &Json) -> Option<u64> {
-    KNOWN.with_borrow_mut(|known| {
+fn joined(json: &Json) -> Option<(u64, Vec<(Emoji, u64)>)> {
+    let message = unsigned(json, "message_id")?;
+    let burst = json.get("burst").and_then(|burst| burst.boolean()) == Some(true);
+    if let Some(reactions) = json.get("reactions") {
+        let people = reactions
+            .items()
+            .iter()
+            .filter_map(|reaction| Some((emoji_of(reaction, burst)?, reaction.get("users")?)))
+            .flat_map(|(emoji, users)| {
+                users
+                    .items()
+                    .iter()
+                    .filter_map(Json::unsigned)
+                    .map(|user| (emoji.clone(), user))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        return Some((message, people));
+    }
+    if let Some(user) = json.get("member").and_then(|member| member.get("user")) {
+        KNOWN.with_borrow_mut(|known| meet(known, &user));
+    }
+    let person = (emoji_of(json, burst)?, unsigned(json, "user_id")?);
+    Some((message, vec![person]))
+}
+
+pub async fn event(hook: Hook, json: &Json) {
+    if hook == Hook::Ready {
+        forget();
+        redraw(None);
+        return;
+    }
+    if matches!(hook, Hook::Add | Hook::AddMany) {
+        let Some((message, people)) = joined(json) else {
+            return;
+        };
+        let (changed, strangers) = KNOWN.with_borrow_mut(|known| {
+            if !known.is_looked_at(message) {
+                return (false, Vec::new());
+            }
+            let mut changed = false;
+            for (emoji, person) in &people {
+                changed |= known.joined(message, emoji, *person);
+            }
+            let strangers = people
+                .iter()
+                .map(|(_, person)| *person)
+                .filter(|person| !known.is_met(*person))
+                .collect::<Vec<_>>();
+            (changed, strangers)
+        });
+        if !strangers.is_empty() {
+            recall(&strangers).await;
+        }
+        if changed {
+            redraw(Some(message));
+        }
+        return;
+    }
+    let changed = KNOWN.with_borrow_mut(|known| {
         if hook == Hook::Delete {
-            known.clear(unsigned(json, "id")?);
+            known.delete(unsigned(json, "id")?);
             return None;
         }
         let message = unsigned(json, "message_id")?;
+        let burst = json.get("burst").and_then(|burst| burst.boolean()) == Some(true);
         let changed = match hook {
             Hook::Clear => known.clear(message),
-            Hook::ClearEmoji => known.remove(message, &emoji_of(json)?, None),
-            Hook::Remove => {
-                known.remove(message, &emoji_of(json)?, Some(unsigned(json, "user_id")?))
-            }
-            _ => {
-                if let Some(user) = json.get("member").and_then(|member| member.get("user")) {
-                    meet(known, &user);
-                }
-                known.add(message, &emoji_of(json)?, unsigned(json, "user_id")?)
-            }
+            Hook::ClearEmoji => known.clear_emoji(message, &emoji_of(json, burst)?),
+            _ => known.left(message, &emoji_of(json, burst)?, unsigned(json, "user_id")?),
         };
         changed.then_some(message)
-    })
+    });
+    if changed.is_some() {
+        redraw(changed);
+    }
+}
+
+async fn recall(people: &[u64]) {
+    let Ok(rows) = sql(AVATARS.to_owned(), vec![format!("{people:?}")]).await else {
+        return;
+    };
+    KNOWN.with_borrow_mut(|known| {
+        for row in &rows.rows {
+            let id = match row.first() {
+                Some(Cell::Text(id)) => id.parse().ok(),
+                Some(Cell::Integer(id)) => u64::try_from(*id).ok(),
+                _ => None,
+            };
+            let avatar = match row.get(1) {
+                Some(Cell::Text(avatar)) => Some(avatar.as_str()),
+                _ => None,
+            };
+            if let Some(id) = id {
+                known.meet(id, avatar);
+            }
+        }
+    });
 }
 
 pub fn read(request: &Request, body: &Body) -> Option<u64> {
     let message = request.message?;
-    let emoji = emoji_in(&request.path)?;
-    let users = body.json()?.items();
-    let changed = KNOWN.with_borrow_mut(|known| {
-        let mut changed = false;
-        for user in &users {
-            changed |= meet(known, user).is_some_and(|id| known.add(message, &emoji, id));
+    let burst = request
+        .query
+        .iter()
+        .any(|(key, value)| key == "type" && value == "1");
+    let emoji = emoji_in(&request.path, burst)?;
+    keep(message, &emoji, &body.json()?).then_some(message)
+}
+
+fn keep(message: u64, emoji: &Emoji, users: &Json) -> bool {
+    KNOWN.with_borrow_mut(|known| {
+        if !known.is_looked_at(message) {
+            return false;
         }
-        changed
-    });
-    if changed && !TOLD.replace(true) {
-        write(
-            Level::Info,
-            "who reacted: kept the people Discord loaded for a reaction, told once",
+        let people = users
+            .items()
+            .iter()
+            .filter_map(|user| meet(known, user))
+            .collect::<Vec<_>>();
+        known.answered(message, emoji, &people)
+    })
+}
+
+fn reactions_of(message: &Json) -> Vec<Reaction> {
+    let number = |json: &Json, key: &str| {
+        unsigned(json, key).map_or(0, |count| usize::try_from(count).unwrap_or(usize::MAX))
+    };
+    message
+        .get("reactions")
+        .map_or_default(|list| list.items())
+        .iter()
+        .flat_map(|reaction| {
+            let details = reaction.get("count_details");
+            let super_ones = details.as_ref().map_or_else(
+                || number(reaction, "burst_count"),
+                |json| number(json, "burst"),
+            );
+            let plain = details.as_ref().map_or_else(
+                || number(reaction, "count").saturating_sub(super_ones),
+                |json| number(json, "normal"),
+            );
+            [(false, plain), (true, super_ones)]
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .filter_map(|(burst, count)| Some(Reaction::new(emoji_of(reaction, burst)?, count)))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+pub async fn look(id: u64) {
+    if KNOWN.with_borrow(|known| known.is_looked_at(id)) {
+        load().await;
+        return;
+    }
+    let user = current_user();
+    let Some(message) = find_message(id).await else {
+        say_once(
+            Level::Warn,
+            "who reacted: a message on screen was not found, its reactions stay plain, told once",
         );
+        return;
+    };
+    let Some(channel) = message.channel() else {
+        return;
+    };
+    if !is_watching() || current_user() != user {
+        return;
     }
-    changed.then_some(message)
+    let reactions = reactions_of(&message.json());
+    KNOWN.with_borrow_mut(|known| known.look(id, channel, reactions));
+    load().await;
 }
 
-fn picture(uri: String) -> Glyph {
-    Glyph {
-        art: GlyphArt::Svg(DOT.to_owned()),
-        color: None,
-        uri: Some(uri),
+async fn sleep_until(at: u64) {
+    loop {
+        let left = at.saturating_sub(now()).min(LONGEST_SLEEP_MS);
+        let Ok(left @ 1..) = u32::try_from(left) else {
+            return;
+        };
+        sleep(left).await;
     }
 }
 
-const fn words(text: String) -> Piece {
-    Piece {
-        text,
-        color: None,
-        icons: Vec::new(),
+async fn load() {
+    if BUSY.replace(true) {
+        return;
     }
+    while is_watching() && KNOWN.with_borrow(Known::has_work) {
+        let Some(start) = PACER.with_borrow_mut(|pacer| pacer.next(now())) else {
+            break;
+        };
+        sleep_until(start.saturating_sub(u64::from(LOOK_MS))).await;
+        KNOWN.with_borrow_mut(Known::look_away);
+        redraw(None);
+        sleep(LOOK_MS).await;
+        sleep_until(start).await;
+        let job = KNOWN.with_borrow(Known::next).filter(|_| is_watching());
+        let Some(job) = job else {
+            PACER.with_borrow_mut(|pacer| pacer.done(now()));
+            break;
+        };
+        if ask(&job).await {
+            redraw(Some(job.message));
+        }
+    }
+    BUSY.set(false);
+}
+
+async fn ask(job: &Job) -> bool {
+    say_once(
+        Level::Info,
+        "who reacted: asked Discord who gave a reaction on screen, told once",
+    );
+    let user = current_user();
+    let answer = get(job.path.clone()).await;
+    let at = now();
+    PACER.with_borrow_mut(|pacer| pacer.done(at));
+    if current_user() != user || !is_watching() {
+        return false;
+    }
+    let body = answer
+        .as_ref()
+        .ok()
+        .and_then(|response| Json::parse(&response.body));
+    let status = answer.map_or(0, |response| response.status);
+    if status == 429 {
+        let refused = REFUSED.get() + 1;
+        let asked = retry_after_ms(body.and_then(|body| body.get("retry_after")?.number()));
+        let pause = if refused < MOST_REFUSED {
+            REFUSED.set(refused);
+            asked
+        } else {
+            REFUSED.set(0);
+            asked.max(REFUSED_MS)
+        };
+        PACER.with_borrow_mut(|pacer| pacer.pause_until(at.saturating_add(pause)));
+        write(
+            Level::Warn,
+            &format!("who reacted: Discord asked to wait, the next request is in {pause} ms"),
+        );
+        return false;
+    }
+    REFUSED.set(0);
+    if status == 200
+        && let Some(users) = body
+    {
+        return keep(job.message, &job.emoji, &users);
+    }
+    KNOWN.with_borrow_mut(|known| known.answered(job.message, &job.emoji, &[]))
 }
 
 pub fn render(id: u64) -> Option<Rendered> {
-    KNOWN.with_borrow(|known| {
+    let (pieces, look) = KNOWN.with_borrow_mut(|known| {
+        known.is_drawn(id);
         let pieces = known
-            .reactions(id)
-            .iter()
-            .take(MOST_REACTIONS)
-            .flat_map(|reaction| {
-                let emoji = reaction.emoji.picture().map_or_else(
-                    || words(reaction.emoji.name.clone()),
-                    |uri| Piece {
-                        icons: vec![picture(uri)],
-                        ..words(String::new())
-                    },
-                );
-                let faces = Piece {
-                    icons: reaction
-                        .people
-                        .iter()
-                        .filter_map(|person| known.face(*person))
-                        .take(MOST_FACES)
-                        .map(|uri| picture(uri.to_owned()))
-                        .collect(),
-                    ..words(String::new())
-                };
-                let more = reaction.people.len().saturating_sub(MOST_FACES);
-                [Some(emoji), Some(faces)]
+            .faces(id)
+            .into_iter()
+            .map(|(text, faces)| Piece {
+                text,
+                color: None,
+                icons: faces
                     .into_iter()
-                    .chain([(more > 0).then(|| words(format!("+{more}")))])
-                    .flatten()
+                    .map(|uri| Glyph {
+                        art: GlyphArt::Svg(DOT.to_owned()),
+                        color: None,
+                        uri: Some(uri.to_owned()),
+                    })
+                    .collect(),
             })
             .collect::<Vec<_>>();
-        (!pieces.is_empty()).then_some(Rendered { pieces, tint: None })
-    })
+        (pieces, !known.is_looked_at(id) || known.has_work())
+    });
+    if look && (!BUSY.get() || KNOWN.with_borrow(|known| !known.is_looked_at(id))) {
+        defer(Hook::Look.into(), id);
+    }
+    (!pieces.is_empty()).then_some(Rendered { pieces, tint: None })
 }
