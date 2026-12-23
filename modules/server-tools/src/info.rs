@@ -29,7 +29,8 @@ const SERVER: &str = "SELECT \
     json_extract(g, '$.properties.description'), \
     json_extract(g, '$.properties.icon'), \
     json_extract(g, '$.properties.owner_id'), \
-    (SELECT coalesce(json_extract(CAST(v AS TEXT), '$.global_name'), \
+    (SELECT coalesce(json_extract(CAST(v AS TEXT), '$.global_name') || ' (' || \
+        json_extract(CAST(v AS TEXT), '$.username') || ')', \
         json_extract(CAST(v AS TEXT), '$.username')) FROM users \
         WHERE k = substr('00000000000000000000' || json_extract(g, '$.properties.owner_id'), -20)), \
     strftime('%d %m %Y', ((CAST(k AS INTEGER) >> 22) + 1420070400000) / 1000, 'unixepoch', 'localtime'), \

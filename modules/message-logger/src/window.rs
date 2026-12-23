@@ -15,7 +15,7 @@ use sunbird_sdk::Slot;
 
 use crate::rules::{CAPS, PAGE, Query, Tab, in_tab, matches, parse_query, shown};
 use crate::{
-    Entry, Hook, InGuild, NAMES, Names, Options, STATE, add_menu_row, cell_text, confirm_clear,
+    Entry, Hook, InGuild, Kept, NAMES, Names, Options, STATE, add_menu_row, cell_text, confirm_clear,
     excluded_entry, has_history, kept_rows, last_at, learn_names, markup, names_in, remove, rows,
 };
 
@@ -218,11 +218,16 @@ fn tabs(root: &Node) -> Option<Tabs> {
 }
 
 async fn footer(front: u64) -> String {
-    let (count, json) = kept_rows(front, &Options::load()).await;
+    let Kept { count, json, bots } = kept_rows(front, &Options::load()).await;
     let ending = if count == 1 { "" } else { "s" };
     let used = if count == 0 { 0 } else { json.len() };
+    let bots = if bots == 0 {
+        String::new()
+    } else {
+        format!(", {} from bots", size(bots))
+    };
     format!(
-        "{count} message{ending}, {} of {}",
+        "{count} message{ending}, {} of {}{bots}",
         size(used),
         size(CAPS.bytes)
     )

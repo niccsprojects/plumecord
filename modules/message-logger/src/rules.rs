@@ -28,9 +28,27 @@ pub fn parse_ids(list: &str) -> Vec<u64> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
 pub struct Caps {
     pub rows: usize,
     pub bytes: usize,
+}
+
+impl Caps {
+    #[must_use]
+    pub const fn for_bots(self) -> Self {
+        Self {
+            rows: self.rows / 4,
+            bytes: self.bytes / 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Size {
+    pub at: u64,
+    pub bytes: usize,
+    pub bot: bool,
 }
 
 pub const CAPS: Caps = Caps {
@@ -41,28 +59,37 @@ pub const SAVE_EVERY_MS: u64 = 15_000;
 pub const TEXT_MAX: usize = 4_000;
 
 #[must_use]
-pub fn keep(rows: &[(u64, usize)], caps: &Caps, cutoff: u64) -> Vec<usize> {
+pub fn keep(rows: &[Size], caps: &Caps, cutoff: u64) -> Vec<usize> {
     let mut order = (0..rows.len())
-        .filter(|&index| rows[index].0 >= cutoff)
+        .filter(|&index| rows[index].at >= cutoff)
         .collect::<Vec<_>>();
-    order.sort_by_key(|&index| std::cmp::Reverse(rows[index].0));
-    let mut total = 0;
+    order.sort_by_key(|&index| (rows[index].bot, std::cmp::Reverse(rows[index].at)));
+    let mut whole = *caps;
+    let mut bots = caps.for_bots();
     order.retain(|&index| {
-        let size = rows[index].1;
-        let fits = total + size <= caps.bytes;
-        if fits {
-            total += size;
+        let Size { bytes, bot, .. } = rows[index];
+        let fits = |left: &Caps| left.rows > 0 && left.bytes >= bytes;
+        if !fits(&whole) || (bot && !fits(&bots)) {
+            return false;
         }
-        fits
+        for left in [Some(&mut whole), bot.then_some(&mut bots)]
+            .into_iter()
+            .flatten()
+        {
+            left.rows -= 1;
+            left.bytes -= bytes;
+        }
+        true
     });
-    order.truncate(caps.rows);
     order
 }
 
 pub struct Rows {
     json: String,
     count: usize,
+    whole: Caps,
     caps: Caps,
+    full: bool,
 }
 
 impl Rows {
@@ -73,12 +100,14 @@ impl Rows {
         Self {
             json,
             count: 0,
+            full: caps.rows == 0,
+            whole: caps,
             caps,
         }
     }
 
     pub fn add(&mut self, write: impl FnOnce(&mut String)) {
-        if self.count == self.caps.rows {
+        if self.full {
             return;
         }
         let start = self.json.len();
@@ -88,9 +117,29 @@ impl Rows {
         write(&mut self.json);
         if self.json.len() > self.caps.bytes {
             self.json.truncate(start);
+            self.full = true;
         } else {
             self.count += 1;
+            self.full = self.count == self.caps.rows;
         }
+    }
+
+    pub fn share(&mut self, more: Caps) {
+        self.caps = Caps {
+            rows: self.whole.rows.min(self.count + more.rows),
+            bytes: self.whole.bytes.min(self.json.len() + more.bytes),
+        };
+        self.full = self.count >= self.caps.rows;
+    }
+
+    #[must_use]
+    pub const fn full(&self) -> bool {
+        self.full
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.json.len()
     }
 
     #[must_use]
@@ -261,7 +310,7 @@ pub const fn shown(matching: usize, pages: usize) -> usize {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use super::{Caps, Rows, elements, keep, owed};
+    use super::{Caps, Rows, Size, elements, keep, owed};
 
     const LIB: &str = include_str!("lib.rs");
     const BLOCKING: [&str; 4] = ["rewrite", "render", "action_visible", "menu_action_visible"];
@@ -357,6 +406,81 @@ mod tests {
         );
         for empty in ["", "[]", "[ ]", "{}", "null", "[{\"a\":1"] {
             assert_eq!(elements(empty).count(), 0, "{empty}");
+        }
+    }
+
+    #[test]
+    fn rows_are_written_until_the_first_one_over_a_cap() {
+        let rows = ["aaaa", "bbbbbbbbb", "cc", "d", "ee", "f"];
+        for bytes in 1..30 {
+            for count in 0..7 {
+                let mut written = Rows::new(Caps { rows: count, bytes }, 0);
+                let mut wrote = 0;
+                for row in rows {
+                    written.add(|out| {
+                        wrote += 1;
+                        out.push_str(row);
+                    });
+                }
+                let mut total = 0;
+                let kept = rows
+                    .into_iter()
+                    .take(count)
+                    .take_while(|row| {
+                        total += row.len() + 1;
+                        total <= bytes
+                    })
+                    .collect::<Vec<_>>();
+                let over = usize::from(kept.len() < count.min(rows.len()));
+                assert_eq!(wrote, kept.len() + over, "rows {count}, bytes {bytes}");
+                assert_eq!(
+                    written.finish(),
+                    (kept.len(), format!("[{}]", kept.join(",")))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bots_get_a_quarter_and_people_all_the_room() {
+        let caps = Caps {
+            rows: 100,
+            bytes: 1_000,
+        };
+        let row = |at, bot| Size { at, bytes: 10, bot };
+        let kept = |rows: &[Size]| {
+            let kept = keep(rows, &caps, 0);
+            let bots = kept.iter().filter(|&&index| rows[index].bot).count();
+            (kept.len() - bots, bots)
+        };
+        let mut rows = vec![row(1, false)];
+        rows.extend((2..2_002).map(|at| row(at, true)));
+        assert_eq!(kept(&rows), (1, 25), "a person's old row outlives bots");
+        assert_eq!(keep(&rows, &caps, 0)[1], 2_000, "the newest bot rows stay");
+        rows.extend((0..90).map(|at| row(at, false)));
+        assert_eq!(kept(&rows), (91, 9), "bots get what people leave");
+        rows.extend((0..90).map(|at| row(at, false)));
+        assert_eq!(kept(&rows), (100, 0));
+
+        let mut written = Rows::new(caps, 0);
+        for _ in 0..3 {
+            written.add(|out| out.push_str("123456789"));
+        }
+        let people = written.bytes();
+        written.share(caps.for_bots());
+        while !written.full() {
+            written.add(|out| out.push_str("123456789"));
+        }
+        assert!(written.bytes() - people <= caps.for_bots().bytes);
+        assert_eq!(written.finish().0, 3 + 25);
+    }
+
+    #[test]
+    fn hooks_on_discord_s_thread_leave_new_and_edited_messages_alone() {
+        let reached = reached(&["rewrite"]);
+        assert!(reached.contains("on_delete") && reached.contains("on_bulk"));
+        for watched in ["on_create", "on_update", "remember"] {
+            assert!(!reached.contains(watched), "rewrite reaches {watched}");
         }
     }
 }

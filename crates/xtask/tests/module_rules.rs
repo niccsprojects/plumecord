@@ -22,7 +22,7 @@ use local::{
 };
 use logger_markup::{Mention, Names, mentions, plain};
 use logger_rules::{
-    CAPS, Caps, Owner, PAGE, Query, SAVE_EVERY_MS, TEXT_MAX, Tab, attribute, clipped, export,
+    CAPS, Caps, Owner, PAGE, Query, SAVE_EVERY_MS, Size, TEXT_MAX, Tab, attribute, clipped, export,
     ghost_ping, in_tab, keep, matches, parse_ids, parse_query, read_back, released, save_due,
     shown, shown_to, toggled,
 };
@@ -167,16 +167,24 @@ fn ids_split_on_commas_and_spaces() {
 
 const DAY: u64 = 86_400_000;
 
+const fn person(at: u64, bytes: usize) -> Size {
+    Size {
+        at,
+        bytes,
+        bot: false,
+    }
+}
+
 #[test]
 fn store_never_exceeds_its_caps() {
     let rows = (0..3_000_u64)
-        .map(|at| (AT + at, 1_500))
+        .map(|at| person(AT + at, 1_500))
         .collect::<Vec<_>>();
 
     let kept = keep(&rows, &CAPS, 0);
 
     assert!(kept.len() <= CAPS.rows);
-    assert!(kept.iter().map(|&index| rows[index].1).sum::<usize>() <= CAPS.bytes);
+    assert!(kept.iter().map(|&index| rows[index].bytes).sum::<usize>() <= CAPS.bytes);
     assert_eq!(kept[0], 2_999);
     assert_eq!(kept.len(), CAPS.bytes / 1_500);
 }
@@ -187,7 +195,12 @@ fn oldest_rows_go_first() {
         rows: 2,
         bytes: 100,
     };
-    let rows = [(AT + 2, 10), (AT, 10), (AT + 3, 10), (AT + 1, 10)];
+    let rows = [
+        person(AT + 2, 10),
+        person(AT, 10),
+        person(AT + 3, 10),
+        person(AT + 1, 10),
+    ];
 
     assert_eq!(keep(&rows, &caps, 0), [2, 0]);
 }
@@ -198,7 +211,12 @@ fn one_huge_row_does_not_push_out_the_rest() {
         rows: 10,
         bytes: 100,
     };
-    let rows = [(AT, 10), (AT + 1, 10), (AT + 2, 500), (AT + 3, 10)];
+    let rows = [
+        person(AT, 10),
+        person(AT + 1, 10),
+        person(AT + 2, 500),
+        person(AT + 3, 10),
+    ];
 
     assert_eq!(keep(&rows, &caps, 0), [3, 1, 0]);
 }
@@ -251,7 +269,7 @@ fn held_deletes_go_back_once_the_front_account_stops_keeping_them() {
 #[test]
 fn old_rows_leave_after_the_retention_days() {
     let cutoff = AT - 30 * DAY;
-    let rows = [(cutoff - 1, 10), (cutoff, 10), (AT, 10)];
+    let rows = [person(cutoff - 1, 10), person(cutoff, 10), person(AT, 10)];
 
     assert_eq!(keep(&rows, &CAPS, cutoff), [2, 1]);
 }

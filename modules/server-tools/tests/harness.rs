@@ -129,7 +129,7 @@ scenario!(server_info_lists_the_facts, |app| {
     assert_eq!(app.page().title(), "Birds");
     let texts = shown(app);
     for pair in [
-        ["Server Owner", "Olive"],
+        ["Server Owner", "Olive (olive)"],
         ["Joined At", "1 Jan 2026"],
         ["Vanity Link", "-"],
         ["Preferred Locale", "en-US"],

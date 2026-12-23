@@ -206,6 +206,9 @@ scenario!(logging_makes_no_requests, |app| {
     let message = Message::new(900).saying("first").file("beach.png");
     app.gateway(Event::MessageCreate, &message);
     app.gateway(Event::MessageUpdate, &Message::new(900).saying("second"));
+    let back = app.took();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].files(), ["beach.png"]);
     assert!(app.receive(Event::MessageDelete, &message).is_none());
 
     assert!(shows_deleted(app, 900));
@@ -214,7 +217,7 @@ scenario!(logging_makes_no_requests, |app| {
 
 fn in_known_channel(app: &App, id: u64) -> Message {
     let server = app.server();
-    let message = Message::new(900)
+    let message = Message::new(id)
         .in_server(server)
         .in_channel(server.channel().id())
         .saying("see you tomorrow");
@@ -695,7 +698,7 @@ fn press(app: &App, label: &str) {
 
 fn ghost_ping(app: &App, id: u64) -> Message {
     let server = app.server();
-    let message = Message::new(900)
+    let message = Message::new(id)
         .in_server(server)
         .in_channel(server.channel().id())
         .saying(&format!("<@{}> where are you", app.me()));
@@ -982,6 +985,70 @@ scenario!(everything_missed_in_one_busy_step_is_kept, |app| {
     assert_eq!(app.took()[0].content(), "second");
 });
 
+scenario!(a_delete_that_overtakes_its_message_keeps_it, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = in_known_channel(app, 900);
+    app.break_cache(true);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+    assert!(says_not_kept(app, 900) || shows_deleted(app, 900));
+
+    app.gateway(Event::MessageCreate, &message);
+
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+    app.break_cache(false);
+    app.elapse(LOOKED_AGAIN);
+    app.elapse(SAVE_WAIT);
+    assert!(app.stored().contains("see you tomorrow"));
+});
+
+scenario!(a_delete_that_overtakes_an_ignored_message_lets_it_go, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = in_known_channel(app, 900).from_bot();
+    app.break_cache(true);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+    assert_ne!(drawn(app, 900), []);
+
+    app.gateway(Event::MessageCreate, &message);
+
+    assert_eq!(drawn(app, 900), []);
+    assert_eq!(ids(&app.took()), [Some(900)], "Discord takes it down too");
+    app.elapse(SAVE_WAIT);
+    assert!(!app.stored().contains("see you tomorrow"));
+});
+
+scenario!(a_delete_that_overtakes_my_own_message_lets_it_go, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = in_known_channel(app, 900).by(app.me());
+    app.break_cache(true);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+    assert_ne!(drawn(app, 900), []);
+
+    app.gateway(Event::MessageCreate, &message);
+
+    assert_eq!(drawn(app, 900), []);
+    assert_eq!(ids(&app.took()), [Some(900)], "Discord takes it down too");
+});
+
+scenario!(an_embed_that_arrives_later_reaches_the_kept_copy, |app| {
+    app.setting("MessageLogger").switch(true);
+    let plain = in_known_channel(app, 900);
+    app.gateway(Event::MessageCreate, &plain);
+    let carded = in_channel_of(&plain).embed();
+
+    app.gateway(Event::MessageUpdate, &carded);
+    assert!(app.receive(Event::MessageDelete, &carded).is_none());
+
+    assert_eq!(history(app, 900), Vec::<String>::new());
+    app.elapse(SAVE_WAIT);
+    assert!(app.stored().contains("example.com"));
+});
+
+fn in_channel_of(message: &Message) -> Message {
+    Message::new(900)
+        .in_channel(message.channel())
+        .saying("see you tomorrow")
+}
+
 scenario!(delete_missed_before_the_logger_goes_off_stays_deleted, |app| {
     app.setting("MessageLogger").switch(true);
     let channel = open_channel(app);
@@ -1130,6 +1197,80 @@ fn many_deleted(app: &App, count: u64) -> u64 {
     }
     channel
 }
+
+fn saved_ids(app: &App) -> Vec<u64> {
+    let stored: serde_json::Value = serde_json::from_str(&app.stored()).unwrap();
+    let logs = stored.as_object().unwrap().iter();
+    logs.filter(|(key, _)| key.starts_with("history:"))
+        .flat_map(|(_, rows)| rows.as_array().unwrap())
+        .map(|row| row["id"].as_u64().unwrap())
+        .collect()
+}
+
+scenario!(an_old_full_log_loads_and_shrinks_without_losing_a_person, |app| {
+    app.setting("ignoreBots").switch(false);
+    app.setting("MessageLogger").switch(true);
+    let message = in_known_channel(app, 900);
+    delete_logged(app, &message);
+    app.elapse(SAVE_WAIT);
+    let mut stored: serde_json::Value = serde_json::from_str(&app.stored()).unwrap();
+    let key = stored
+        .as_object()
+        .unwrap()
+        .keys()
+        .find(|key| key.starts_with("history:"))
+        .unwrap()
+        .clone();
+    let person = stored[&key][0].clone();
+    let at = person["deleted_at"].as_u64().unwrap();
+    let card = "x".repeat(1_500);
+    let mut rows = (0..1_100_u64)
+        .map(|index| {
+            let mut row = person.clone();
+            let mut snapshot: serde_json::Value =
+                serde_json::from_str(person["message"].as_str().unwrap()).unwrap();
+            let id = 10_000 + index;
+            snapshot["id"] = id.to_string().into();
+            snapshot["author"]["bot"] = true.into();
+            snapshot["content"] = card.as_str().into();
+            row["id"] = id.into();
+            row["bot"] = true.into();
+            row["deleted_at"] = (at + 1 + index).into();
+            row["message"] = snapshot.to_string().into();
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut old = person.clone();
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(person["message"].as_str().unwrap()).unwrap();
+    snapshot["referenced_message"] = serde_json::json!({
+        "id": "901", "channel_id": snapshot["channel_id"], "type": 0, "content": "the question",
+        "author": snapshot["author"], "timestamp": snapshot["timestamp"], "attachments": [],
+        "embeds": [{ "type": "rich", "description": "heavy card" }], "components": [],
+    });
+    old["message"] = snapshot.to_string().into();
+    rows.push(old);
+    stored[&key] = rows.into();
+    let full = stored.to_string();
+    assert!(full.len() > 1_700_000, "{}", full.len());
+
+    app.restart_storing(&full);
+    app.elapse(Duration::ZERO);
+    assert!(shows_deleted(app, 900), "the person's row, the oldest of all");
+    let newer = Message::new(902)
+        .in_channel(message.channel())
+        .saying("one more");
+    delete_logged(app, &newer);
+    app.elapse(SAVE_WAIT);
+
+    let saved = app.stored();
+    let ids = saved_ids(app);
+    assert!(ids.contains(&900));
+    assert!(ids.contains(&11_099), "the newest bot row");
+    assert!(!ids.contains(&10_000), "the oldest bot row");
+    assert!(saved.len() < 600_000, "{}", saved.len());
+    assert!(saved.contains("the question") && !saved.contains("heavy card"));
+});
 
 scenario!(a_save_in_slices_keeps_every_row_once, |app| {
     many_deleted(app, 250);

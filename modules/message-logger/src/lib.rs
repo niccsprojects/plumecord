@@ -9,8 +9,8 @@ use exports::sunbird::plugin::rewrite_handler::Verdict;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Account, AccountScope, Status, Switchboard, Unavailable};
 use rules::{
-    CAPS, Caps, Owner, Rows, SAVE_EVERY_MS, Tab, attribute, clipped, elements, export, ghost_ping,
-    keep, owed, parse_ids, read_back, released, save_due, shown_to, toggled,
+    CAPS, Caps, Owner, Rows, SAVE_EVERY_MS, Size, Tab, attribute, clipped, elements, export,
+    ghost_ping, keep, owed, parse_ids, read_back, released, save_due, shown_to, toggled,
 };
 use sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Request, Response, Route};
 use sunbird::plugin::discord_write::intercept_responses;
@@ -156,6 +156,7 @@ const LOAD_SLICE: usize = 32;
 const PAGE_SLICE: usize = 8;
 const SAVE_SLICE: usize = 100;
 const SAVED_SLACK: usize = 65_536;
+const SLOW_SAVE_MS: u64 = 1_000;
 const LOAD_WAIT_MS: u32 = 20;
 const SAVED: &str = "history:";
 const HELD: &str = "held";
@@ -281,6 +282,7 @@ const BODY_FIELDS: [&str; 8] = [
     "poll",
     "message_snapshots",
 ];
+const QUOTED_CARDS: [&str; 3] = ["embeds", "components", "message_snapshots"];
 const CHAT_TYPES: [u64; 4] = [0, 19, 20, 23];
 const LOADING: u64 = 1 << 7;
 const SILENT: u64 = 1 << 12;
@@ -438,6 +440,12 @@ struct Entry {
     ghost: bool,
 }
 
+impl Entry {
+    fn by_bot(&self) -> bool {
+        self.bot == Some(true)
+    }
+}
+
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct SavedRow {
     id: u64,
@@ -558,10 +566,10 @@ impl State {
         let mut ids = self
             .seen
             .iter()
-            .map(|(id, entry)| (has_history(entry), *id))
+            .map(|(id, entry)| (has_history(entry), !entry.by_bot(), *id))
             .collect::<Vec<_>>();
         ids.sort_unstable();
-        for (_, id) in ids.into_iter().take(LIMIT / 8) {
+        for (.., id) in ids.into_iter().take(LIMIT / 8) {
             self.seen.remove(&id);
         }
     }
@@ -695,8 +703,13 @@ fn hooks() -> Result<Logger, String> {
         (Hook::Delete, Event::MessageDelete),
         (Hook::Bulk, Event::MessageDeleteBulk),
     ] {
-        hooks.push(intercept(tag.into(), event.name(), all)?);
         hooks.push(subscribe(tag.into(), event.name(), all)?);
+    }
+    for (tag, event) in [
+        (Hook::Delete, Event::MessageDelete),
+        (Hook::Bulk, Event::MessageDeleteBulk),
+    ] {
+        hooks.push(intercept(tag.into(), event.name(), all)?);
     }
     hooks.extend(subscribe(Hook::Mutes.into(), USER_GUILD_SETTINGS_UPDATE, all).ok());
     let (history, deleted) = if let Ok(history) = decorate(Hook::History.into(), MARKUP, 1) {
@@ -885,7 +898,29 @@ fn slim_json(message: &Message, previous: Option<&str>) -> Option<String> {
     copy.get("timestamp")?.text()?;
     copy.get("author")?.get("id")?.unsigned()?;
     copy.remove_deep(&unused_fields(), None);
+    slim_quoted(&copy);
     Some(copy.to_text())
+}
+
+fn slim_quoted(message: &Json) -> bool {
+    let Some(quoted) = message.get("referenced_message") else {
+        return false;
+    };
+    let text = quoted.get("content").and_then(|content| content.text());
+    if text.is_none_or(|text| text.trim().is_empty()) {
+        return false;
+    }
+    let mut slimmed = false;
+    for key in QUOTED_CARDS {
+        if quoted
+            .get(key)
+            .is_some_and(|cards| !cards.items().is_empty())
+        {
+            quoted.set(key, "[]");
+            slimmed = true;
+        }
+    }
+    slimmed
 }
 
 fn unused_fields() -> Vec<String> {
@@ -1032,8 +1067,12 @@ fn changed() {
 async fn save_later() {
     loop {
         sleep(u32::try_from(SAVE_EVERY_MS).unwrap_or(u32::MAX)).await;
-        if save_due(now(), LAST_SAVE.get(), DIRTY.get()) {
+        let started = now();
+        if save_due(started, LAST_SAVE.get(), DIRTY.get()) {
             save().await;
+            if DIRTY.get() && now().saturating_sub(started) > SLOW_SAVE_MS {
+                sleep(u32::try_from(SAVE_EVERY_MS).unwrap_or(u32::MAX)).await;
+            }
         }
         if !DIRTY.get() {
             break;
@@ -1047,23 +1086,50 @@ fn new_save() -> u64 {
     SAVE.get()
 }
 
-async fn kept_rows(account: u64, options: &Options) -> (usize, String) {
+struct Kept {
+    count: usize,
+    json: String,
+    bots: usize,
+}
+
+async fn kept_rows(account: u64, options: &Options) -> Kept {
     let cutoff = cutoff(options);
     let mut order = STATE.with_borrow(|state| {
         state
             .seen
             .iter()
             .filter(|(_, entry)| entry.owner == Some(account) && has_history(entry))
-            .map(|(id, entry)| (last_at(entry.deleted_at, &entry.changes), *id))
-            .filter(|(at, _)| *at >= cutoff)
+            .map(|(id, entry)| {
+                (
+                    entry.by_bot(),
+                    last_at(entry.deleted_at, &entry.changes),
+                    *id,
+                )
+            })
+            .filter(|(_, at, _)| *at >= cutoff)
             .collect::<Vec<_>>()
     });
-    order.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    order.sort_by_key(|(bot, at, _)| (*bot, std::cmp::Reverse(*at)));
+    let (people, bots) = order.split_at(order.partition_point(|(bot, ..)| !bot));
     let mut rows = Rows::new(SAVED_CAPS, SAVED_LEN.get() + SAVED_SLACK);
+    write_rows(&mut rows, people, account, options).await;
+    let from_people = rows.bytes();
+    rows.share(SAVED_CAPS.for_bots());
+    write_rows(&mut rows, bots, account, options).await;
+    let bots = rows.bytes() - from_people;
+    let (count, json) = rows.finish();
+    SAVED_LEN.set(json.len());
+    Kept { count, json, bots }
+}
+
+async fn write_rows(rows: &mut Rows, order: &[(bool, u64, u64)], account: u64, options: &Options) {
     for slice in order.chunks(SAVE_SLICE) {
+        if rows.full() {
+            break;
+        }
         sleep(0).await;
         STATE.with_borrow(|state| {
-            for (_, id) in slice {
+            for (.., id) in slice {
                 if let Some(entry) = state.seen.get(id).filter(|entry| {
                     entry.owner == Some(account)
                         && has_history(entry)
@@ -1074,9 +1140,6 @@ async fn kept_rows(account: u64, options: &Options) -> (usize, String) {
             }
         });
     }
-    let (count, json) = rows.finish();
-    SAVED_LEN.set(json.len());
-    (count, json)
 }
 
 async fn save() {
@@ -1094,7 +1157,7 @@ async fn save() {
     }
     let key = format!("{SAVED}{account}");
     let save = new_save();
-    let (count, rows) = kept_rows(account, &options).await;
+    let Kept { count, json, .. } = kept_rows(account, &options).await;
     if SAVE.get() != save {
         changed();
         return;
@@ -1103,7 +1166,7 @@ async fn save() {
         storage::delete(&key);
         return;
     }
-    if let Err(err) = storage::set(&key, &rows) {
+    if let Err(err) = storage::set(&key, &json) {
         write(Level::Warn, &format!("saving history: {err:?}"));
     }
 }
@@ -1114,8 +1177,8 @@ async fn export_log() {
         return;
     };
     bound(account).await;
-    let (count, rows) = kept_rows(account, &Options::load()).await;
-    copy(&export(account, now(), &rows));
+    let Kept { count, json, .. } = kept_rows(account, &Options::load()).await;
+    copy(&export(account, now(), &json));
     let ending = if count == 1 { "" } else { "s" };
     toast(&format!("Copied {count} logged message{ending}"));
 }
@@ -1154,12 +1217,15 @@ fn cutoff(options: &Options) -> u64 {
     }
 }
 
-fn restored_row(row: SavedRow, account: u64, options: &Options) -> Option<Entry> {
+fn restored_row(mut row: SavedRow, account: u64, options: &Options) -> Option<Entry> {
     let owner = read_back(row.owner, account)?;
     if !row.changes.iter().all(|change| change.at > 0) {
         return None;
     }
     let snapshot = row.message.as_deref().and_then(Json::parse);
+    if let Some(snapshot) = snapshot.as_ref().filter(|snapshot| slim_quoted(snapshot)) {
+        row.message = Some(snapshot.to_text());
+    }
     let bot = row.bot.or_else(|| {
         let author = snapshot.as_ref()?.get("author")?;
         author.get("id")?.unsigned()?;
@@ -1295,7 +1361,11 @@ async fn load_saved(id: u64) -> bool {
         }
         for item in slice {
             if let Some(row) = Json::parse(item).and_then(SavedRow::from_json) {
-                sizes.push((last_at(row.deleted_at, &row.changes), item.len() + 1));
+                sizes.push(Size {
+                    at: last_at(row.deleted_at, &row.changes),
+                    bytes: item.len() + 1,
+                    bot: row.bot == Some(true),
+                });
                 rows.push(row);
             }
         }
@@ -2017,53 +2087,44 @@ fn take_in(options: &Options, message: &Message) -> bool {
 }
 
 fn on_create(payload: &Payload) {
-    if let Some(message) = payload.message() {
-        take_in(&Options::load(), &message);
-    }
-}
-
-fn on_missed_create(payload: &Payload) {
-    let known = payload
+    let Some((message, id)) = payload
         .message()
-        .and_then(|message| message.id())
-        .is_none_or(|id| {
-            STATE.with_borrow(|state| {
-                state.skipped.contains(&id)
-                    || state
-                        .seen
-                        .get(&id)
-                        .is_some_and(|entry| entry.message.is_some())
-            })
-        });
-    if !known
-        && let Some(message) = payload.message()
-        && take_in(&Options::load(), &message)
-    {
+        .and_then(|message| message.id().map(|id| (message, id)))
+    else {
+        return;
+    };
+    let (known, deleted) = STATE.with_borrow(|state| {
+        let entry = state.seen.get(&id);
+        (
+            state.skipped.contains(&id) || entry.is_some_and(|entry| entry.message.is_some()),
+            entry.is_some_and(|entry| entry.deleted_at.is_some()),
+        )
+    });
+    if known {
+        return;
+    }
+    let options = Options::load();
+    if take_in(&options, &message) {
+        if deleted {
+            redraw(Some(id));
+            spot_ghost(id);
+        }
+        changed();
+    } else if deleted && unwanted(&options, &message) {
+        forget(id);
         changed();
     }
 }
 
-fn on_missed_update(payload: &Payload) {
-    let edited = edited_at(&payload.json());
-    let missed = payload
-        .message()
-        .and_then(|message| message.id())
-        .is_some_and(|id| {
-            STATE.with_borrow(|state| {
-                state.seen.get(&id).is_none_or(|entry| {
-                    entry
-                        .message
-                        .as_deref()
-                        .is_some_and(|known| edited_timestamp(known) < edited)
-                })
-            })
-        });
-    if missed {
-        on_update(payload, true);
-    }
+fn unwanted(options: &Options, message: &Message) -> bool {
+    let author = message.author().and_then(|author| author.id());
+    ignored(options, message)
+        || (options.ignore_self
+            && author.is_some()
+            && author == STATE.with_borrow(|state| state.account))
 }
 
-fn on_update(payload: &Payload, late: bool) {
+fn on_update(payload: &Payload) {
     let Some(message) = payload.message() else {
         return;
     };
@@ -2077,10 +2138,14 @@ fn on_update(payload: &Payload, late: bool) {
         return;
     }
     let author = message.author().and_then(|author| author.id());
+    let edited = edited_at(&payload.json());
     let Some((old, author)) = STATE.with_borrow(|state| {
         let old = state.seen.get(&id);
         let author = author.or_else(|| old.and_then(|entry| entry.author));
-        (!own(&options, author, state.account)).then(|| (old.cloned(), author))
+        let newer = old
+            .and_then(|entry| entry.message.as_deref())
+            .is_some_and(|known| edited_timestamp(known) > edited);
+        (!newer && !own(&options, author, state.account)).then(|| (old.cloned(), author))
     }) else {
         return;
     };
@@ -2113,14 +2178,8 @@ fn on_update(payload: &Payload, late: bool) {
         });
     }
     if !removed.is_empty() && options.keep_attachments {
-        let value = payload.json();
-        let attachments = with_removed(&value, old.as_ref(), &removed);
-        if late {
-            put_back(id, channel, message.guild(), &attachments);
-        } else {
-            value.set("attachments", &attachments.to_json());
-            let _ = set_raw_json(payload, &value.to_text());
-        }
+        let attachments = with_removed(&payload.json(), old.as_ref(), &removed);
+        put_back(id, channel, message.guild(), &attachments);
         changes.push(Change {
             text: clipped(
                 &removed
@@ -2351,8 +2410,8 @@ fn on_missed(tag: Hook, payload: &Payload) {
     }
     ensure_account();
     match tag {
-        Hook::Create => on_missed_create(payload),
-        Hook::Update => on_missed_update(payload),
+        Hook::Create => on_create(payload),
+        Hook::Update => on_update(payload),
         Hook::Delete => {
             if matches!(on_delete(payload), Verdict::Drop)
                 && let Some(id) = payload.id()
@@ -2831,14 +2890,6 @@ module! {
         fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
             ensure_account();
             match tag {
-                Hook::Create => {
-                    on_create(payload);
-                    Verdict::Keep
-                }
-                Hook::Update => {
-                    on_update(payload, false);
-                    Verdict::Keep
-                }
                 Hook::Delete => on_delete(payload),
                 Hook::Bulk => on_bulk(payload),
                 _ => Verdict::Keep,
