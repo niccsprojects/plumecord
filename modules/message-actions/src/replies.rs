@@ -15,6 +15,7 @@ use crate::{Hook, history, in_hover_bar, items, message_row, say_once, watch};
 use sunbird_sdk::Event;
 
 const MAX_SEEN: usize = 4_000;
+const REPLY: u64 = 19;
 const INCLUDE_PINGS: &str = "includePings";
 const INCLUDE_AUTHOR: &str = "includeAuthor";
 const HIDE_BUTTON: &str = "hideButtonIfNoReply";
@@ -97,13 +98,15 @@ fn note(message: &Message) {
     ) else {
         return;
     };
+    let is_reply = message.json().get("type").and_then(|kind| kind.unsigned()) == Some(REPLY);
     let seen = Seen {
         id,
         channel,
         author,
-        reply_to: message.reply_to(),
+        reply_to: message.reply_to().filter(|_| is_reply),
         replied: message
             .referenced()
+            .filter(|_| is_reply)
             .and_then(|replied| replied.author()?.id()),
         mentions: mentioned(&message.content().unwrap_or_default()),
     };

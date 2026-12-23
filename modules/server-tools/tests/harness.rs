@@ -126,7 +126,7 @@ scenario!(server_info_lists_the_facts, |app| {
     let server = birds(app);
     app.menu_row(MenuTarget::Guild, "Server Info").press(server);
 
-    assert_eq!(app.page().title(), "Birds");
+    assert_eq!(app.page().title(), "Server Info");
     let texts = shown(app);
     for pair in [
         ["Server Owner", "Olive (olive)"],
@@ -152,6 +152,30 @@ scenario!(server_info_lists_the_facts, |app| {
         ]
     );
     assert_eq!(app.requests(), []);
+});
+
+scenario!(people_and_the_owner_open_their_profile, |app| {
+    app.setting("ServerInfo").switch(true);
+    let server = birds(app);
+    app.menu_row(MenuTarget::Guild, "Server Info").press(server);
+    app.page().press_part(2);
+    assert!(!app.page_open());
+    app.menu_row(MenuTarget::Guild, "Server Info").press(server);
+    app.page().pick("friends");
+    app.page().press_part(1);
+    assert!(!app.page_open());
+    let profile = |user: u64| format!("https://discord.com/users/{user}");
+    assert_eq!(app.opened(), [profile(STRANGER), profile(FRIEND)]);
+});
+
+scenario!(pictures_open_large_and_go_back, |app| {
+    app.setting("ServerInfo").switch(true);
+    let server = birds(app);
+    app.menu_row(MenuTarget::Guild, "Server Info").press(server);
+    app.page().press_part(0);
+    assert!(shown(app).contains(&"Click the picture to go back".to_owned()));
+    app.page().press_part(1);
+    assert!(shown(app).contains(&"Server Owner".to_owned()));
 });
 
 scenario!(unknown_server_says_so, |app| {
@@ -233,7 +257,13 @@ scenario!(tabs_list_people_in_the_server, |app| {
         app.page().pick(tab);
         assert_eq!(
             shown(app),
-            ["Only people Discord has loaded on this PC", name, username]
+            [
+                "Birds",
+                "All about birds",
+                "Only people Discord has loaded on this PC",
+                name,
+                username
+            ]
         );
     }
     app.page().pick("server");

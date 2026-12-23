@@ -5,7 +5,7 @@ use plumecord_settings_ui::model::{PluginView, Snapshot, ToggleRow, ToggleState,
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::convert::{Chosen, Skip, Specs, convert};
+use crate::convert::{Chosen, Skip, Specs, bundled, convert};
 use crate::locate::Kind;
 use crate::read::{Plugin, Setup};
 use crate::reasons::{is_internal, reason};
@@ -155,11 +155,8 @@ impl Draft<'_> {
             let rule = rules.and_then(|rules| rules.get(key));
             match carry(rule, value, backing, self.specs) {
                 Ok((to, chosen)) => {
-                    self.plan
-                        .settings
-                        .entry(backing.to_owned())
-                        .or_default()
-                        .insert(to, chosen);
+                    let settings = self.plan.settings.entry(backing.to_owned()).or_default();
+                    keep(settings, rule, key, to, chosen);
                 }
                 Err(skip) => self.lines[SETTINGS].push(format!("{supplier} {key}: {skip}")),
             }
@@ -329,6 +326,24 @@ pub fn carry(
     };
     let chosen = convert(rule, value, kind)?;
     Ok((rule.to.clone().unwrap_or_default(), chosen))
+}
+
+pub fn keep(
+    settings: &mut BTreeMap<String, Chosen>,
+    rule: Option<&Rule>,
+    key: &str,
+    to: String,
+    chosen: Chosen,
+) {
+    let chosen = match chosen {
+        Chosen::Text(rules) if rule.is_some_and(|rule| rule.bundle) => {
+            bundled(settings.get(&to), key, &rules)
+        }
+        chosen => Some(chosen),
+    };
+    if let Some(chosen) = chosen {
+        settings.insert(to, chosen);
+    }
 }
 
 #[must_use]

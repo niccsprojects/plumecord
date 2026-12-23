@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::card::Card;
 use crate::exports::sunbird::plugin::ui_handler::Event;
 use crate::sunbird::plugin::host::current_user;
 use crate::sunbird::plugin::log::{Level, write};
@@ -17,6 +18,7 @@ use crate::{
     text,
 };
 
+pub const MUTUAL_GROUPS: &str = "Mutual Groups";
 pub const SHOW: &str = "showImplicitRelationships";
 const BY_AFFINITY: &str = "sortByAffinity";
 const PAGE: usize = 50;
@@ -43,8 +45,7 @@ struct Entry {
     picture: String,
     title: String,
     detail: String,
-    chat: Option<u64>,
-    press: &'static str,
+    opens: String,
 }
 
 struct Shown {
@@ -54,7 +55,7 @@ struct Shown {
     more: Option<(u32, Node)>,
     entries: Vec<Entry>,
     drawn: usize,
-    chats: HashMap<u32, u64>,
+    presses: HashMap<u32, String>,
     closed: u32,
 }
 
@@ -92,7 +93,7 @@ pub fn groups_row(tag: u32) -> Result<Action, String> {
         MenuTarget::User,
         &MessageAction {
             row: Choice {
-                label: "Mutual Groups".to_owned(),
+                label: MUTUAL_GROUPS.to_owned(),
                 icon: None,
                 danger: false,
             },
@@ -115,6 +116,30 @@ fn default_picture(id: u64) -> String {
     )
 }
 
+fn count_of(groups: usize) -> String {
+    match groups {
+        0 => "No Mutual Groups".to_owned(),
+        1 => "1 Mutual Group".to_owned(),
+        count => format!("{count} Mutual Groups"),
+    }
+}
+
+pub async fn groups_card(user: u64) -> Result<Card, String> {
+    let groups = group_chats::with(Some(user)).await?;
+    if groups.is_empty() {
+        return Ok(Card::default());
+    }
+    Ok(Card {
+        title: Some(count_of(groups.len())),
+        count: groups.len(),
+        faces: groups
+            .iter()
+            .map(|group| group.picture().unwrap_or_else(|| default_picture(group.id)))
+            .collect(),
+        ..Card::default()
+    })
+}
+
 pub async fn show_groups(user: u64) {
     let groups = match group_chats::with(Some(user)).await {
         Ok(groups) => groups,
@@ -128,11 +153,7 @@ pub async fn show_groups(user: u64) {
         Level::Info,
         &format!("mutual groups: found {}", groups.len()),
     );
-    let title = match groups.len() {
-        0 => "No Mutual Groups".to_owned(),
-        1 => "1 Mutual Group".to_owned(),
-        count => format!("{count} Mutual Groups"),
-    };
+    let title = count_of(groups.len());
     let none = groups
         .is_empty()
         .then(|| "You don't have any group chats in common".to_owned());
@@ -145,8 +166,7 @@ pub async fn show_groups(user: u64) {
                 members => format!("{members} Members"),
             },
             title: group.name,
-            chat: Some(group.id),
-            press: "Open",
+            opens: format!("https://discord.com/channels/@me/{}", group.id),
         })
         .collect();
     show(title, none, entries);
@@ -166,8 +186,10 @@ fn person(row: &[Field]) -> Option<Entry> {
         ),
         title: text(2).unwrap_or_else(|| username.clone()),
         detail: username,
-        chat: text(4).and_then(|chat| chat.parse().ok()),
-        press: "Message",
+        opens: text(4).map_or_else(
+            || format!("https://discord.com/users/{id}"),
+            |chat| format!("https://discord.com/channels/@me/{chat}"),
+        ),
     })
 }
 
@@ -266,7 +288,7 @@ fn open(title: String, subtitle: Option<String>, entries: Vec<Entry>) -> Result<
         more: None,
         entries,
         drawn: 0,
-        chats: HashMap::new(),
+        presses: HashMap::new(),
         closed,
     })
 }
@@ -277,9 +299,7 @@ impl Shown {
         for entry in &self.entries[self.drawn..end] {
             let press = next_tag();
             self.list.insert(&line(entry, press)?, None);
-            if let Some(chat) = entry.chat {
-                self.chats.insert(press, chat);
-            }
+            self.presses.insert(press, entry.opens.clone());
         }
         self.drawn = end;
         if end == self.entries.len() {
@@ -320,11 +340,17 @@ fn line(entry: &Entry, press: u32) -> Result<Node, String> {
         &hint(text(&entry.detail, TextStyle::Muted, None)?, &["text-sm"]),
         None,
     );
-    let mut parts = vec![hint(picture, &["round"]), words];
-    if entry.chat.is_some() {
-        parts.push(button(entry.press, ButtonStyle::Secondary, false, press)?);
-    }
-    row(Space::Md, false, &parts)
+    let line = make(
+        press,
+        &Component::Row(Stack {
+            gap: Space::Md,
+            align: Align::Center,
+            wrap: false,
+        }),
+    )?;
+    line.insert(&hint(picture, &["round"]), None);
+    line.insert(&words, None);
+    Ok(hint(line, &["press"]))
 }
 
 pub fn close() {
@@ -332,7 +358,7 @@ pub fn close() {
 }
 
 pub fn event(tag: u32, event: &Event) -> bool {
-    let chat = SHOWN.with_borrow_mut(|shown| {
+    let opens = SHOWN.with_borrow_mut(|shown| {
         let shown = shown.as_mut()?;
         match event {
             Event::Dismissed if tag == shown.closed => Some(None),
@@ -342,22 +368,22 @@ pub fn event(tag: u32, event: &Event) -> bool {
                 }
                 None
             }
-            Event::Press => shown.chats.get(&tag).copied().map(Some),
+            Event::Press => shown.presses.get(&tag).cloned().map(Some),
             _ => None,
         }
     });
-    let Some(chat) = chat else {
+    let Some(opens) = opens else {
         return false;
     };
     close();
-    if let Some(chat) = chat
-        && let Err(err) = open_url(&format!("https://discord.com/channels/@me/{chat}"))
+    if let Some(opens) = opens
+        && let Err(err) = open_url(&opens)
     {
         write(
             Level::Warn,
-            &format!("people: Discord did not open the chat ({})", err.name()),
+            &format!("people: Discord did not open it ({})", err.name()),
         );
-        toast("Couldn't open the chat");
+        toast("Discord could not open it");
     }
     true
 }

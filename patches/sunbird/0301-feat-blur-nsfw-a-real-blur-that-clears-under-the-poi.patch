@@ -1,0 +1,1796 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:14:51 +0100
+Subject: [PATCH] feat(blur-nsfw): a real blur that clears under the pointer
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../plugin-harness/tests/plugins/blur_nsfw.rs |  77 +-
+ crates/runtime-desktop/src/favorite_media.rs  |   4 +
+ crates/runtime-desktop/src/holds.rs           |  19 +
+ crates/runtime-desktop/src/image_names.rs     |   5 +
+ crates/runtime-desktop/src/lib.rs             |   8 +
+ crates/runtime-desktop/src/media_blur.rs      | 692 ++++++++++++++++++
+ crates/runtime-desktop/src/rows.rs            |   3 +-
+ crates/runtime-mobile/src/lib.rs              |   2 +
+ crates/runtime/src/lib.rs                     |   1 +
+ crates/runtime/src/platform.rs                |  69 ++
+ crates/sigs/src/locate.rs                     |  15 +
+ crates/sigs/src/locate/media_blur.rs          | 110 +++
+ crates/sigs/src/located.rs                    |   4 +
+ plugins/blur-nsfw/src/lib.rs                  | 468 ++----------
+ 14 files changed, 1049 insertions(+), 428 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/media_blur.rs
+ create mode 100644 crates/sigs/src/locate/media_blur.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/blur_nsfw.rs b/crates/plugin-harness/tests/plugins/blur_nsfw.rs
+index 06315c80..f8ca04ad 100644
+--- a/crates/plugin-harness/tests/plugins/blur_nsfw.rs
++++ b/crates/plugin-harness/tests/plugins/blur_nsfw.rs
+@@ -1,45 +1,54 @@
++use phoenix_runtime::{
++   BlurMedia,
++   Tweak,
++};
+ use plugin_harness::{
+-   Change,
+-   Event,
+-   Message,
++   App,
+    scenario,
+ };
+ 
+-fn post(channel: u64) -> Message {
+-   Message::new(900)
+-      .in_channel(channel)
+-      .file("photo.png")
+-      .file("clip.mp4")
+-      .file("notes.txt")
+-}
+-
+-scenario!(spoilers_media_in_an_age_restricted_channel, |app| {
+-   app.change(Change::AgeRestricted { channel: 500 });
++const DEFAULT: BlurMedia = BlurMedia {
++   pixels:     10,
++   images:     true,
++   videos:     true,
++   gifs:       true,
++   everywhere: false,
++   not_own:    false,
++};
+ 
+-   let shown = app
+-      .receive(Event::MessageCreate, &post(500))
+-      .expect("Discord takes the message");
++fn blurs(app: &App, media: BlurMedia, clear: &[u64]) {
++   let held = std::iter::once(Tweak::BlurMedia(media))
++      .chain(clear.iter().map(|&id| Tweak::BlurMediaNot(id)))
++      .collect::<Vec<_>>();
++   assert_eq!(app.tweaks(), held);
++}
+ 
+-   assert_eq!(shown.spoilered(), ["photo.png", "clip.mp4"]);
++scenario!(blurs_every_kind_of_media_by_itself, |app| {
++   blurs(&app, DEFAULT, &[]);
+ });
+ 
+-scenario!(leaves_other_channels_alone, |app| {
+-   app.change(Change::AgeRestricted { channel: 500 });
+-
+-   let shown = app
+-      .receive(Event::MessageCreate, &post(501))
+-      .expect("Discord takes the message");
+-
+-   assert_eq!(shown.spoilered(), [""; 0]);
++scenario!(each_setting_reaches_the_blur, |app| {
++   app.setting("blurAmount").number(24.6);
++   app.setting("blurGifs").switch(false);
++   app.setting("blurAllChannels").switch(true);
++   app.setting("ignoreOwnMessages").switch(true);
++   app.setting("ignoredChannels").text("70, 8\n70 nothing");
++   blurs(
++      &app,
++      BlurMedia {
++         pixels: 25,
++         gifs: false,
++         everywhere: true,
++         not_own: true,
++         ..DEFAULT
++      },
++      &[70, 8],
++   );
+ });
+ 
+-scenario!(leaves_the_kinds_that_are_switched_off, |app| {
+-   app.change(Change::AgeRestricted { channel: 500 });
+-   app.setting("blurVideos").switch(false);
+-
+-   let shown = app
+-      .receive(Event::MessageCreate, &post(500))
+-      .expect("Discord takes the message");
+-
+-   assert_eq!(shown.spoilered(), ["photo.png"]);
++scenario!(an_odd_strength_stays_in_its_bounds, |app| {
++   for (typed, pixels) in [(-4.0, 0), (900.0, 100)] {
++      app.setting("blurAmount").number(typed);
++      blurs(&app, BlurMedia { pixels, ..DEFAULT }, &[]);
++   }
+ });
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index 2a98c328..bd262abc 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -1085,6 +1085,10 @@ pub fn components() -> Option<&'static PosterStar> {
+    FOUND.get()?.poster.as_ref()
+ }
+ 
++pub fn url_offset() -> Option<usize> {
++   Some(FOUND.get()?.url)
++}
++
+ pub unsafe fn media_url(item: *const u8) -> Option<String> {
+    let found = FOUND.get().filter(|_| !item.is_null())?;
+    let url = unsafe { http_string(item.add(found.url)) }?;
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 3959015e..1ecd8410 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -96,6 +96,8 @@ pub enum Hold {
+    VoiceLine,
+    FoldMessages,
+    ReplyPing(ReplyPing),
++   BlurMedia(phoenix_runtime::BlurMedia),
++   BlurMediaNot(u64),
+    ChannelLeft(u32),
+    ButtonScope(ButtonScope),
+    TextAction(u32),
+@@ -179,6 +181,7 @@ impl Hold {
+          Self::FoldMessages => "the line of blocked messages",
+          Self::QuickReply | Self::QuickReplyNoPing => "replying with keys",
+          Self::ReplyPing(_) => "the switch above a reply",
++         Self::BlurMedia(_) | Self::BlurMediaNot(_) => "pictures in messages",
+          Self::ChannelLeft(_) => "the open channel",
+          Self::ButtonScope(_) => "the buttons in the message box",
+          Self::TextAction(_) => "the menu of a message",
+@@ -352,6 +355,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::ReplyPing(_) => crate::pin_confirm::ready(),
+       #[cfg(windows)]
++      Hold::BlurMedia(_) | Hold::BlurMediaNot(_) => crate::media_blur::ready(),
++      #[cfg(windows)]
+       Hold::ChannelLeft(_) => composer::input::located(),
+       #[cfg(windows)]
+       Hold::ButtonScope(_) => composer::first::hooked(),
+@@ -374,6 +379,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       | Hold::RoundStatusDots
+       | Hold::SkipPinConfirm
+       | Hold::QuickReply
++      | Hold::BlurMedia(_)
++      | Hold::BlurMediaNot(_)
+       | Hold::VoiceLine
+       | Hold::FoldMessages
+       | Hold::QuickReplyNoPing
+@@ -513,6 +520,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::RoundStatusDots
+          | Hold::SkipPinConfirm
+          | Hold::QuickReply
++         | Hold::BlurMedia(_)
++         | Hold::BlurMediaNot(_)
+          | Hold::VoiceLine
+          | Hold::FoldMessages
+          | Hold::QuickReplyNoPing
+@@ -709,6 +718,16 @@ fn apply(held: &[Held]) {
+       crate::link_look::hold(&links);
+    }
+    #[cfg(windows)]
++   crate::media_blur::set(
++      held.iter().rev().find_map(|entry| {
++         if let Hold::BlurMedia(media) = entry.hold { Some(media) } else { None }
++      }),
++      held
++         .iter()
++         .filter_map(|entry| if let Hold::BlurMediaNot(id) = entry.hold { Some(id) } else { None })
++         .collect(),
++   );
++   #[cfg(windows)]
+    crate::hover_buttons::show_all(
+       held.iter().any(|entry| entry.hold == Hold::ShowAllMessageButtons),
+    );
+diff --git a/crates/runtime-desktop/src/image_names.rs b/crates/runtime-desktop/src/image_names.rs
+index 05539dc6..dbf7127f 100644
+--- a/crates/runtime-desktop/src/image_names.rs
++++ b/crates/runtime-desktop/src/image_names.rs
+@@ -45,6 +45,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    }
+ }
+ 
++pub fn hooked() -> bool {
++   ITEM.get().is_some()
++}
++
+ pub fn ready() -> bool {
+    ITEM.get().is_some() && crate::favorite_media::takes_components() && buttons::tooltips_ready()
+ }
+@@ -138,6 +142,7 @@ unsafe extern "C" fn item_detour(
+          a16, a17, a18,
+       )
+    };
++   let node = crate::media_blur::cover(node, message as u64, item);
+    if !NAMES.load(Ordering::Acquire) {
+       return node;
+    }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 12f12877..79741106 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -109,6 +109,8 @@ mod looks;
+ pub mod mana_theme;
+ mod managed;
+ mod markup;
++#[cfg(windows)]
++mod media_blur;
+ mod member_header;
+ mod members;
+ mod message;
+@@ -688,6 +690,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("image_names", || image_names::install(&image, &ix));
+    #[cfg(windows)]
++   feature("media_blur", || media_blur::install(&image, &ix));
++   #[cfg(windows)]
+    feature("voice_download", || voice_download::install(&image, &ix));
+    #[cfg(windows)]
+    feature("attachment_actions", || attachment_actions::install(&image, &ix));
+@@ -1266,6 +1270,8 @@ impl Platform for Desktop {
+          Tweak::FoldMessages if cfg!(windows) => Hold::FoldMessages,
+          Tweak::QuickReplyNoPing if cfg!(windows) => Hold::QuickReplyNoPing,
+          Tweak::ReplyPing(rule) if cfg!(windows) => Hold::ReplyPing(rule),
++         Tweak::BlurMedia(media) if cfg!(windows) => Hold::BlurMedia(media),
++         Tweak::BlurMediaNot(id) if cfg!(windows) => Hold::BlurMediaNot(id),
+          Tweak::ChannelLeft(tag) if cfg!(windows) => Hold::ChannelLeft(tag),
+          Tweak::ButtonScope(scope) if cfg!(windows) => Hold::ButtonScope(scope),
+          Tweak::TextAction(tag) if cfg!(windows) => Hold::TextAction(tag),
+@@ -1356,6 +1362,8 @@ impl Platform for Desktop {
+          | Tweak::RoundStatusDots
+          | Tweak::SkipPinConfirm
+          | Tweak::QuickReply
++         | Tweak::BlurMedia(_)
++         | Tweak::BlurMediaNot(_)
+          | Tweak::VoiceLine
+          | Tweak::FoldMessages
+          | Tweak::QuickReplyNoPing
+diff --git a/crates/runtime-desktop/src/media_blur.rs b/crates/runtime-desktop/src/media_blur.rs
+new file mode 100644
+index 00000000..324135ec
+--- /dev/null
++++ b/crates/runtime-desktop/src/media_blur.rs
+@@ -0,0 +1,692 @@
++use std::{
++   collections::HashMap,
++   panic::{
++      AssertUnwindSafe,
++      catch_unwind,
++   },
++   path::Path,
++   sync::{
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      RwLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++      mpsc,
++   },
++   thread,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::{
++   image::Image,
++   x86::read_memory,
++};
++use phoenix_runtime::{
++   BlurMedia,
++   store::{
++      self,
++      Cell,
++      StoreError,
++   },
++};
++use phoenix_sigs::locate::{
++   code_block::CodeBlock,
++   media_blur::{
++      MediaBlur,
++      REFINEMENT_CAP,
++   },
++};
++
++use crate::{
++   cache::{
++      BoundedCache,
++      batch,
++   },
++   favorite_media,
++   gpui::{
++      self,
++      Scratch,
++      SharedString,
++      Style,
++   },
++   redraw::{
++      Target,
++      invalidate_or_fallback,
++   },
++   told::Told,
++};
++
++type EmbedFn =
++   unsafe extern "C" fn(u64, usize, *const u8, f32, usize, usize, usize, usize, usize) -> usize;
++type NodeFn = unsafe extern "C" fn() -> usize;
++type ChildFn = unsafe extern "C" fn(usize, usize) -> usize;
++type StyleFn = unsafe extern "C" fn(*mut usize) -> *mut u8;
++type BlurFn = unsafe extern "C" fn(usize, f32) -> usize;
++type GroupFn = unsafe extern "C" fn(usize, *const u8, usize) -> usize;
++type RefineFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
++type HoverFn = unsafe extern "C" fn(*mut u8, *mut SharedString, *mut u8);
++
++const GROUP: &str = "plumecord-blur";
++const POSITION_ABSOLUTE: u8 = 1;
++const HIDDEN: u8 = 1;
++const RADIUS_PX: f32 = 8.0;
++const LONGEST_URL: usize = 4096;
++const MOST_MESSAGES: usize = 2048;
++const FRESH: Duration = Duration::from_mins(1);
++const AGAIN: Duration = Duration::from_secs(2);
++
++const CHANNEL: &str = "SELECT json_extract(CAST(v AS TEXT), '$.nsfw'), json_extract(CAST(v AS \
++                       TEXT), '$.parent_id') FROM channels WHERE k LIKE '%:' || ? LIMIT 1";
++
++const GIFS: [&str; 2] = ["gif", "gifv"];
++const GIF_HOSTS: [&str; 3] = ["tenor.com/", "giphy.com/", "klipy.com/"];
++const VIDEOS: [&str; 6] = ["mp4", "mov", "webm", "mkv", "m4v", "avi"];
++
++const DREW: u64 = 0;
++const NOT_BUILT: u64 = 1;
++const NOT_READ: u64 = 2;
++const DRAWS: u64 = 3;
++const CLEAR: u64 = 4;
++const NO_STEPS: u64 = 5;
++
++static FOUND: OnceLock<(MediaBlur, CodeBlock)> = OnceLock::new();
++static EMBED: OnceLock<EmbedFn> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static LOOK: RwLock<Option<Look>> = RwLock::new(None);
++static SEEN: LazyLock<Mutex<BoundedCache<Known>>> =
++   LazyLock::new(|| Mutex::new(BoundedCache::new(MOST_MESSAGES)));
++static WORKER: OnceLock<Mutex<mpsc::Sender<u64>>> = OnceLock::new();
++static TOLD: Told = Told::new();
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Look {
++   media:   BlurMedia,
++   ignored: Vec<u64>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Media {
++   Image,
++   Video,
++   Gif,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct Place {
++   channel:    u64,
++   parent:     Option<u64>,
++   restricted: bool,
++   own:        bool,
++}
++
++struct Known {
++   place: Option<Place>,
++   asked: Instant,
++}
++
++impl Look {
++   fn blurs(&self, media: Media, place: Option<Place>) -> bool {
++      let wanted = match media {
++         Media::Image => self.media.images,
++         Media::Video => self.media.videos,
++         Media::Gif => self.media.gifs,
++      };
++      wanted
++         && place.is_none_or(|place| {
++            let ignored = |id| self.ignored.contains(&id);
++            (place.restricted || self.media.everywhere)
++               && !(place.own && self.media.not_own)
++               && !ignored(place.channel)
++               && !place.parent.is_some_and(ignored)
++         })
++   }
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let located = crate::located::MEDIA_BLUR
++      .get(ix)
++      .and_then(|found| Ok((found, crate::located::CODE_BLOCK.get(ix)?)));
++   let found = match located {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("media blur: {err}, media stays clear");
++         return;
++      },
++   };
++   let embed = found.0.embed;
++   let _ = FOUND.set(found);
++   // SAFETY: the locator read how many words it takes, the fourth and the
++   // fifth being numbers, which go on as they came.
++   if let Some(orig) = unsafe {
++      crate::hook::<EmbedFn>(
++         image,
++         embed,
++         embed_detour as *const () as usize,
++         "media blur: hook failed",
++      )
++   } {
++      let _ = EMBED.set(orig);
++      log::info!("media blur: hooked the media of embeds @ {embed:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   EMBED.get().is_some()
++      && crate::image_names::hooked()
++      && favorite_media::components().is_some()
++      && gpui::style_offsets().is_some()
++}
++
++pub fn on() -> bool {
++   ON.load(Ordering::Acquire)
++}
++
++pub fn set(media: Option<BlurMedia>, ignored: Vec<u64>) {
++   let look = media.map(|media| Look { media, ignored });
++   let changed = {
++      let mut now = LOOK.write().unwrap_or_else(PoisonError::into_inner);
++      let changed = *now != look;
++      ON.store(look.is_some(), Ordering::Release);
++      *now = look;
++      changed
++   };
++   if changed {
++      TOLD.forget();
++      invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++fn seen() -> MutexGuard<'static, BoundedCache<Known>> {
++   SEEN.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn place(message: u64) -> Option<Place> {
++   let now = Instant::now();
++   let mut seen = seen();
++   let known = seen.get(message);
++   let place = known.and_then(|known| known.place);
++   if known.is_none_or(|known| now.duration_since(known.asked) >= FRESH) {
++      seen.insert(message, Known { place, asked: now });
++      drop(seen);
++      ask(message);
++   }
++   place
++}
++
++fn ask(message: u64) {
++   let sender = WORKER.get_or_init(|| {
++      let (sender, asked) = mpsc::channel::<u64>();
++      let spawned = thread::Builder::new()
++         .name("plumecord-media-blur".to_owned())
++         .spawn(move || answer(&asked));
++      if let Err(err) = spawned {
++         log::warn!("media blur: no thread to read channels on: {err}");
++      }
++      Mutex::new(sender)
++   });
++   let _ = sender
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .send(message);
++}
++
++fn answer(asked: &mpsc::Receiver<u64>) {
++   while let Ok(first) = asked.recv() {
++      let messages = batch(first, asked);
++      let places = loop {
++         match read(&messages) {
++            Ok(places) => break places,
++            Err(err) => {
++               if TOLD.first(NOT_READ) {
++                  log::warn!("media blur: {err}, reading the channels again soon");
++               }
++               thread::sleep(AGAIN);
++            },
++         }
++      };
++      if learn(&mut seen(), &places) && on() {
++         invalidate_or_fallback(&[Target::Messages]);
++      }
++   }
++}
++
++fn learn(seen: &mut BoundedCache<Known>, places: &[(u64, Place)]) -> bool {
++   let mut changed = false;
++   for &(message, place) in places {
++      let Some(known) = seen.get(message) else {
++         continue;
++      };
++      if known.place != Some(place) {
++         let asked = known.asked;
++         seen.insert(message, Known {
++            place: Some(place),
++            asked,
++         });
++         changed = true;
++      }
++   }
++   changed
++}
++
++fn read(messages: &[u64]) -> Result<Vec<(u64, Place)>, StoreError> {
++   let files = phoenix_runtime::state()
++      .ok_or(StoreError::NotStarted)?
++      .files_dir();
++   let database = store::database_once_named(&files)?;
++   let me = phoenix_runtime::current_user();
++   let mut channels = HashMap::new();
++   messages
++      .iter()
++      .map(|&message| {
++         let json = crate::rows::json(message)
++            .and_then(|json| serde_json::from_str(&json).ok())
++            .or_else(|| store::message(&files, message));
++         let Some((channel, author)) = json.as_ref().and_then(sent) else {
++            return Ok((message, Place::default()));
++         };
++         if !channels.contains_key(&channel) {
++            channels.insert(channel, restricted(&database, channel)?);
++         }
++         let (restricted, parent) = channels[&channel];
++         Ok((message, Place {
++            channel,
++            parent,
++            restricted,
++            own: author.is_some() && author == me,
++         }))
++      })
++      .collect()
++}
++
++fn sent(message: &serde_json::Value) -> Option<(u64, Option<u64>)> {
++   let id = |value: &serde_json::Value| {
++      value
++         .as_u64()
++         .or_else(|| value.as_str().and_then(|id| id.parse().ok()))
++   };
++   Some((id(&message["channel_id"])?, id(&message["author"]["id"])))
++}
++
++fn restricted(database: &Path, channel: u64) -> Result<(bool, Option<u64>), StoreError> {
++   let read = |id: u64| -> Result<(bool, Option<u64>), StoreError> {
++      let rows = store::query(database, CHANNEL, &[format!("{id:020}")])?.rows;
++      Ok(rows.first().map_or((false, None), |row| {
++         let restricted = matches!(row.first(), Some(Cell::Integer(1)));
++         let parent = match row.get(1) {
++            Some(Cell::Integer(id)) => u64::try_from(*id).ok(),
++            Some(cell) => cell.text().and_then(|id| id.parse().ok()),
++            None => None,
++         };
++         (restricted, parent)
++      }))
++   };
++   let (own, parent) = read(channel)?;
++   let above = match parent {
++      Some(parent) if !own => read(parent)?.0,
++      _ => false,
++   };
++   Ok((own || above, parent))
++}
++
++fn address(item: usize) -> Option<String> {
++   let at = favorite_media::url_offset()?;
++   let words = read_memory(item + at, 24)?;
++   let word = |at: usize| {
++      Some(usize::from_ne_bytes(
++         words.get(at..at + 8)?.try_into().ok()?,
++      ))
++   };
++   let (cap, ptr, len) = (word(0)?, word(8)?, word(16)?);
++   (1..=LONGEST_URL.min(cap)).contains(&len).then_some(())?;
++   String::from_utf8(read_memory(ptr, len)?).ok()
++}
++
++fn media(url: &str) -> Media {
++   let url = url.to_ascii_lowercase();
++   let path = url.split(['?', '#']).next().unwrap_or_default();
++   let ends = |endings: &[&str]| {
++      path
++         .rsplit_once('.')
++         .is_some_and(|(_, ending)| endings.contains(&ending))
++   };
++   if ends(&GIFS) || GIF_HOSTS.iter().any(|host| url.contains(host)) {
++      Media::Gif
++   } else if ends(&VIDEOS) {
++      Media::Video
++   } else {
++      Media::Image
++   }
++}
++
++pub fn cover(node: usize, message: u64, item: *const u8) -> usize {
++   if !on() || item.is_null() {
++      return node;
++   }
++   if TOLD.first(DRAWS) {
++      log::info!("media blur: Discord draws a picture or video, told once");
++   }
++   let covered = catch_unwind(AssertUnwindSafe(|| {
++      let kind = address(item.addr()).map_or(Media::Image, |url| media(&url));
++      let pixels = {
++         let look = LOOK.read().unwrap_or_else(PoisonError::into_inner);
++         let look = look.as_ref()?;
++         let place = place(message);
++         if !look.blurs(kind, place) {
++            if TOLD.first(CLEAR) {
++               log::info!(
++                  "media blur: left one clear, age-restricted channel: {}, told once",
++                  place.is_some_and(|place| place.restricted)
++               );
++            }
++            return None;
++         }
++         look.media.pixels
++      };
++      let Some(steps) = Steps::found() else {
++         if TOLD.first(NO_STEPS) {
++            log::warn!("media blur: a step to build one is missing, media stays clear");
++         }
++         return None;
++      };
++      let covered = steps.cover(node, f32::from(pixels));
++      if TOLD.first(DREW) {
++         log::info!("media blur: blurred a picture or video");
++      }
++      Some(covered)
++   }));
++   match covered {
++      Ok(covered) => covered.unwrap_or(node),
++      Err(_) => {
++         if TOLD.first(NOT_BUILT) {
++            log::warn!("media blur: a blur could not be built, told once");
++         }
++         node
++      },
++   }
++}
++
++struct Steps {
++   node:        NodeFn,
++   child:       ChildFn,
++   style:       StyleFn,
++   blur:        BlurFn,
++   group:       GroupFn,
++   interactive: StyleFn,
++   refine:      RefineFn,
++   hover:       HoverFn,
++   hidden:      usize,
++}
++
++impl Steps {
++   fn found() -> Option<Self> {
++      let (blur, code) = FOUND.get()?;
++      let node = favorite_media::components()?.node_new;
++      // SAFETY: the locators read what each takes from Discord's own calls.
++      Some(unsafe {
++         Self {
++            node:        std::mem::transmute::<usize, NodeFn>(node),
++            child:       std::mem::transmute::<usize, ChildFn>(code.child),
++            style:       std::mem::transmute::<usize, StyleFn>(code.style),
++            blur:        std::mem::transmute::<usize, BlurFn>(blur.blur),
++            group:       std::mem::transmute::<usize, GroupFn>(blur.group),
++            interactive: std::mem::transmute::<usize, StyleFn>(blur.interactive),
++            refine:      std::mem::transmute::<usize, RefineFn>(blur.refine),
++            hover:       std::mem::transmute::<usize, HoverFn>(blur.hover),
++            hidden:      blur.hidden,
++         }
++      })
++   }
++
++   fn over(&self) -> usize {
++      // SAFETY: Discord's own steps, on a node this module owns.
++      unsafe {
++         let mut node = (self.node)();
++         let style = (self.style)(&raw mut node);
++         if let Some(at) = gpui::style_offsets()
++            && !style.is_null()
++         {
++            let s = Style::at(style, at);
++            s.set(s.at.position, POSITION_ABSOLUTE);
++            s.lengths(&s.at.inset, gpui::gpui_px(0.0));
++            s.lengths(&s.at.corner_radii, gpui::gpui_px(RADIUS_PX));
++         }
++         node
++      }
++   }
++
++   fn cover(&self, node: usize, pixels: f32) -> usize {
++      // SAFETY: Discord's own steps, on nodes this module owns and the media
++      // it was just given. A node hides through a style of its own, made and
++      // sized as the locator read it, which the last step takes over.
++      unsafe {
++         let place = (self.group)(self.over(), GROUP.as_ptr(), GROUP.len());
++         let mut blurred = (self.blur)(self.over(), pixels);
++         let mut style = Scratch::<REFINEMENT_CAP>::zeroed();
++         (self.refine)(style.as_mut_ptr());
++         style.put(self.hidden, HIDDEN);
++         let mut name = SharedString::from_static(GROUP);
++         (self.hover)(
++            (self.interactive)(&raw mut blurred),
++            &raw mut name,
++            style.as_mut_ptr(),
++         );
++         (self.child)(node, (self.child)(place, blurred))
++      }
++   }
++}
++
++unsafe extern "C" fn embed_detour(
++   message: u64,
++   index: usize,
++   item: *const u8,
++   width: f32,
++   height: usize,
++   radii: usize,
++   spoiler: usize,
++   link: usize,
++   context: usize,
++) -> usize {
++   // SAFETY: Discord's own arguments.
++   let node = unsafe {
++      EMBED.wait()(
++         message, index, item, width, height, radii, spoiler, link, context,
++      )
++   };
++   cover(node, message, item)
++}
++
++#[cfg(test)]
++mod tests {
++   use std::cell::RefCell;
++
++   use super::*;
++
++   const HERE: u64 = 1 << 50;
++
++   const fn all() -> BlurMedia {
++      BlurMedia {
++         pixels:     10,
++         images:     true,
++         videos:     true,
++         gifs:       true,
++         everywhere: false,
++         not_own:    false,
++      }
++   }
++
++   fn look(media: BlurMedia, ignored: &[u64]) -> Look {
++      Look {
++         media,
++         ignored: ignored.to_vec(),
++      }
++   }
++
++   fn at(restricted: bool, own: bool) -> Option<Place> {
++      Some(Place {
++         channel: HERE,
++         parent: Some(HERE + 1),
++         restricted,
++         own,
++      })
++   }
++
++   #[test]
++   fn only_restricted_channels_are_blurred_unless_all_are() {
++      let look_here = look(all(), &[]);
++      for media in [Media::Image, Media::Video, Media::Gif] {
++         assert!(look_here.blurs(media, at(true, false)));
++         assert!(!look_here.blurs(media, at(false, false)));
++         assert!(look_here.blurs(media, None), "not known yet");
++      }
++      let everywhere = BlurMedia {
++         everywhere: true,
++         ..all()
++      };
++      assert!(look(everywhere, &[]).blurs(Media::Image, at(false, false)));
++   }
++
++   #[test]
++   fn a_listed_channel_or_category_stays_clear() {
++      for id in [HERE, HERE + 1] {
++         assert!(!look(all(), &[id]).blurs(Media::Image, at(true, false)));
++      }
++      assert!(look(all(), &[HERE + 2]).blurs(Media::Image, at(true, false)));
++   }
++
++   #[test]
++   fn each_kind_and_own_messages_can_be_left_out() {
++      let media = BlurMedia {
++         gifs: false,
++         not_own: true,
++         ..all()
++      };
++      let look = look(media, &[]);
++      assert!(!look.blurs(Media::Gif, at(true, false)));
++      assert!(look.blurs(Media::Video, at(true, false)));
++      assert!(!look.blurs(Media::Video, at(true, true)));
++   }
++
++   #[test]
++   fn an_address_says_what_it_shows() {
++      let cdn = "https://cdn.discordapp.com/attachments/1/2";
++      for (url, shown) in [
++         (format!("{cdn}/a.PNG?ex=1.mp4"), Media::Image),
++         (format!("{cdn}/a.mp4?ex=1"), Media::Video),
++         (format!("{cdn}/a.gif"), Media::Gif),
++         (
++            "https://media.tenor.com/abc/dance.mp4".to_owned(),
++            Media::Gif,
++         ),
++         (String::new(), Media::Image),
++      ] {
++         assert_eq!(media(&url), shown, "{url}");
++      }
++   }
++
++   #[test]
++   fn a_message_says_where_it_is() {
++      let message = serde_json::json!({ "channel_id": "5", "author": { "id": 6 } });
++      assert_eq!(sent(&message), Some((5, Some(6))));
++      assert_eq!(
++         sent(&serde_json::json!({ "channel_id": 5 })),
++         Some((5, None))
++      );
++      assert_eq!(sent(&serde_json::json!({})), None);
++   }
++
++   #[test]
++   fn what_was_read_redraws_only_when_new() {
++      let mut seen = BoundedCache::new(4);
++      seen.insert(1, Known {
++         place: None,
++         asked: Instant::now(),
++      });
++      let place = at(true, false).unwrap();
++      assert!(learn(&mut seen, &[(1, place)]));
++      assert!(!learn(&mut seen, &[(1, place), (2, place)]));
++      assert!(learn(&mut seen, &[(1, Place::default())]));
++   }
++
++   thread_local! {
++      static TREE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
++   }
++
++   fn change(node: usize, change: impl FnOnce(&str) -> String) -> usize {
++      TREE.with_borrow_mut(|tree| tree[node - 1] = change(&tree[node - 1]));
++      node
++   }
++
++   unsafe extern "C" fn node() -> usize {
++      TREE.with_borrow_mut(|tree| {
++         tree.push("node".to_owned());
++         tree.len()
++      })
++   }
++
++   unsafe extern "C" fn child(node: usize, child: usize) -> usize {
++      let child = TREE.with_borrow(|tree| tree[child - 1].clone());
++      change(node, |text| format!("{text}({child})"))
++   }
++
++   unsafe extern "C" fn style(_node: *mut usize) -> *mut u8 {
++      std::ptr::null_mut()
++   }
++
++   unsafe extern "C" fn interactive(node: *mut usize) -> *mut u8 {
++      node.cast()
++   }
++
++   unsafe extern "C" fn blur(node: usize, pixels: f32) -> usize {
++      change(node, |text| format!("{text} blur {pixels}"))
++   }
++
++   unsafe extern "C" fn group(node: usize, name: *const u8, len: usize) -> usize {
++      let name = unsafe { std::str::from_utf8(std::slice::from_raw_parts(name, len)) }.unwrap();
++      change(node, |text| format!("{text} group {name}"))
++   }
++
++   unsafe extern "C" fn refine(out: *mut u8) -> *mut u8 {
++      unsafe { out.write_bytes(0xFF, 0x280) };
++      out
++   }
++
++   unsafe extern "C" fn hover(node: *mut u8, name: *mut SharedString, style: *mut u8) {
++      unsafe {
++         let name = gpui::shared_str(name).unwrap();
++         assert_eq!(style.add(0x271).read(), 0xFF);
++         let hidden = style.add(0x272).read();
++         change(node.cast::<usize>().read(), |text| {
++            format!("{text} over {name} hidden {hidden}")
++         });
++      }
++   }
++
++   #[test]
++   fn the_blur_lies_over_the_media_and_hides_under_the_pointer() {
++      let steps = Steps {
++         node,
++         child,
++         style,
++         blur,
++         group,
++         interactive,
++         refine,
++         hover,
++         hidden: 0x272,
++      };
++      let media = unsafe { node() };
++      assert_eq!(steps.cover(media, 10.0), media);
++      assert_eq!(
++         TREE.with_borrow(|tree| tree[media - 1].clone()),
++         "node(node group plumecord-blur(node blur 10 over plumecord-blur hidden 1))"
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/rows.rs b/crates/runtime-desktop/src/rows.rs
+index 7d68b8e4..16a9b9e6 100644
+--- a/crates/runtime-desktop/src/rows.rs
++++ b/crates/runtime-desktop/src/rows.rs
+@@ -26,7 +26,8 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
+ // TapTap needs the author even when no plugin decorates messages.
+ fn needs_message() -> bool {
+    #[cfg(windows)]
+-   if phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::ReactionPill)
++   if crate::media_blur::on()
++      || phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::ReactionPill)
+       || crate::message_rows::on()
+       || crate::attachment_actions::on()
+       || crate::hover_actions::on()
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 0ebb70eb..17fb0b83 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -351,6 +351,8 @@ impl Platform for Mobile {
+          | Tweak::RoundStatusDots
+          | Tweak::SkipPinConfirm
+          | Tweak::QuickReply
++         | Tweak::BlurMedia(_)
++         | Tweak::BlurMediaNot(_)
+          | Tweak::VoiceLine
+          | Tweak::FoldMessages
+          | Tweak::QuickReplyNoPing
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 536d8c43..5b6214c4 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -85,6 +85,7 @@ pub mod wasm;
+ pub use platform::{
+    Align,
+    BannerPicture,
++   BlurMedia,
+    ButtonSpec,
+    ButtonStyle,
+    ChoiceSpec,
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index e37495b1..b18d3147 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -192,6 +192,8 @@ pub enum Tweak {
+    FoldMessages,
+    QuickReplyNoPing,
+    ReplyPing(ReplyPing),
++   BlurMedia(BlurMedia),
++   BlurMediaNot(u64),
+    ChannelLeft(u32),
+    ButtonScope(ButtonScope),
+    TextAction(u32),
+@@ -295,6 +297,38 @@ pub struct ButtonScope {
+    pub shows: bool,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[expect(clippy::struct_excessive_bools, reason = "each is a setting of its own")]
++pub struct BlurMedia {
++   pub pixels:     u8,
++   pub images:     bool,
++   pub videos:     bool,
++   pub gifs:       bool,
++   pub everywhere: bool,
++   pub not_own:    bool,
++}
++
++impl FromStr for BlurMedia {
++   type Err = ();
++
++   fn from_str(name: &str) -> Result<Self, ()> {
++      let (pixels, marks) = name.split_once('-').ok_or(())?;
++      let pixels = pixels.parse().map_err(drop)?;
++      if pixels > 100 || marks.chars().any(|mark| !"ivgeo".contains(mark)) {
++         return Err(());
++      }
++      let has = |mark| marks.contains(mark);
++      Ok(Self {
++         pixels,
++         images: has('i'),
++         videos: has('v'),
++         gifs: has('g'),
++         everywhere: has('e'),
++         not_own: has('o'),
++      })
++   }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum ReplyPing {
+    Off,
+@@ -328,6 +362,8 @@ const EMOJI_SET: &str = "emoji-set-";
+ const CLIENT_THEME: &str = "client-theme-";
+ const CODE_THEME: &str = "code-theme-";
+ const REPLY_PING_LISTED: &str = "reply-ping-listed-";
++const BLUR_MEDIA_NOT: &str = "blur-media-not-";
++const BLUR_MEDIA: &str = "blur-media-";
+ const CHANNEL_LEFT: &str = "channel-left-";
+ const BUTTON_IN: &str = "button-in-";
+ const BUTTON_NOT_IN: &str = "button-not-in-";
+@@ -448,6 +484,12 @@ impl FromStr for Tweak {
+             if let Some(tag) = name.strip_prefix(TRIPLE_CLICK) {
+                return tag.parse().map(Self::TripleClick).map_err(drop);
+             }
++            if let Some(id) = name.strip_prefix(BLUR_MEDIA_NOT) {
++               return id.parse().map(Self::BlurMediaNot).map_err(drop);
++            }
++            if let Some(media) = name.strip_prefix(BLUR_MEDIA) {
++               return media.parse().map(Self::BlurMedia);
++            }
+             if let Some(id) = name.strip_prefix(REPLY_PING_LISTED) {
+                return id
+                   .parse()
+@@ -1553,6 +1595,7 @@ pub trait Platform: Sync {
+ #[cfg(test)]
+ mod tests {
+    use super::{
++      BlurMedia,
+       ButtonScope,
+       CodeLook,
+       MenuRow,
+@@ -1578,6 +1621,32 @@ mod tests {
+       }
+    }
+ 
++   #[test]
++   fn a_media_blur_names_its_strength_and_kinds() {
++      assert_eq!("blur-media-not-42".parse(), Ok(Tweak::BlurMediaNot(42)));
++      assert_eq!(
++         "blur-media-25-ive".parse(),
++         Ok(Tweak::BlurMedia(BlurMedia {
++            pixels:     25,
++            images:     true,
++            videos:     true,
++            gifs:       false,
++            everywhere: true,
++            not_own:    false,
++         }))
++      );
++      for bad in [
++         "blur-media-",
++         "blur-media-10",
++         "blur-media-101-i",
++         "blur-media-10-x",
++         "blur-media-not-",
++         "blur-media-not-x",
++      ] {
++         assert_eq!(bad.parse::<Tweak>(), Err(()), "{bad}");
++      }
++   }
++
+    #[test]
+    fn a_reply_ping_lists_ids() {
+       assert_eq!("reply-ping-off".parse(), Ok(Tweak::ReplyPing(ReplyPing::Off)));
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 3ba6b9be..046f2dfb 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -68,6 +68,8 @@ pub mod frames;
+ #[cfg(desktop_locators)]
+ pub mod code_block;
+ #[cfg(desktop_locators)]
++pub mod media_blur;
++#[cfg(desktop_locators)]
+ pub mod gateway;
+ #[cfg(desktop_locators)]
+ pub mod gif_menu;
+@@ -1561,6 +1563,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "media blur",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = media_blur::media_blur(ix)?;
++         hookable(ix, found.embed)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "code block",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/media_blur.rs b/crates/sigs/src/locate/media_blur.rs
+new file mode 100644
+index 00000000..b3f94a7d
+--- /dev/null
++++ b/crates/sigs/src/locate/media_blur.rs
+@@ -0,0 +1,110 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   code_block,
++   mosaic::insns,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const COVER: &[u8] = b"spoiler-cover";
++const OPENS: &[u8] = b"click to open image dialog";
++const BLURRED: &[u8] = b"fp-backdrop-blur";
++const EMBED_WORDS: usize = 9;
++pub const REFINEMENT_CAP: usize = 0x400;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct MediaBlur {
++   pub embed:       usize,
++   pub blur:        usize,
++   pub group:       usize,
++   pub interactive: usize,
++   pub name:        usize,
++   pub refine:      usize,
++   pub size:        usize,
++   pub hidden:      usize,
++   pub hover:       usize,
++}
++
++pub fn media_blur(ix: &Index<'_>) -> Found<MediaBlur> {
++   let embed = ix
++      .literal(COVER)
++      .and(&ix.literal(OPENS))
++      .one("media of an embed")?;
++   match phoenix_hook::x86::stack_arity(ix.image, embed.start)? {
++      EMBED_WORDS => {},
++      words => return Err(format!("{embed:?} reads {words} argument words")),
++   }
++   let blur = ix
++      .funcs(ix.literal(BLURRED).iter().flat_map(Func::calls))
++      .filter(|func| sets_radius(&insns(ix, func)))
++      .one("step that blurs what is under a node")?;
++   let code = code_block::code_block(ix)?;
++   let reveal = ix.func(code.reveal)?;
++   let other = || format!("{reveal:?} shows a node another way");
++   let calls = reveal.calls();
++   let [interactive, name, refine, _, show, hover] = calls[..] else {
++      return Err(other());
++   };
++   let hidden = stored(&insns(ix, &ix.func(show)?), 0).ok_or_else(other)?;
++   if stored(&insns(ix, &ix.func(code.hide)?), 1) != Some(hidden) {
++      return Err(other());
++   }
++   let size = insns(ix, &reveal)
++      .iter()
++      .find(|insn| {
++         insn.op_count() == 2
++            && insn.op0_register() == Register::R8D
++            && insn.op1_kind() == OpKind::Immediate32
++      })
++      .map(|insn| insn.immediate32() as usize)
++      .filter(|size| (hidden + 1..=REFINEMENT_CAP).contains(size))
++      .ok_or_else(other)?;
++   Ok(MediaBlur {
++      embed: embed.start,
++      blur: blur.start,
++      group: code.group,
++      interactive,
++      name,
++      refine,
++      size,
++      hidden,
++      hover,
++   })
++}
++
++fn sets_radius(body: &[Instruction]) -> bool {
++   body.iter().any(|insn| insn.mnemonic() == Mnemonic::Seta)
++      && body.windows(2).any(|pair| {
++         let [tag, value] = pair else { return false };
++         tag.mnemonic() == Mnemonic::Mov
++            && value.mnemonic() == Mnemonic::Movss
++            && [tag, value]
++               .iter()
++               .all(|insn| insn.op0_kind() == OpKind::Memory)
++            && tag.memory_base() == value.memory_base()
++            && tag.memory_base() != Register::RBP
++            && value.memory_displacement64() == tag.memory_displacement64() + 4
++      })
++}
++
++fn stored(body: &[Instruction], value: u8) -> Option<usize> {
++   let insn = body.iter().find(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Immediate8
++         && !matches!(insn.memory_base(), Register::RBP | Register::RSP)
++         && insn.immediate8() == value
++   })?;
++   usize::try_from(insn.memory_displacement64()).ok()
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 8da34e73..20d4e43d 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -889,6 +889,8 @@ pub static RELATIVE_TIME: Locator<locate::reading::RelativeTime> =
+    Locator::new("reading::relative_time", |ix| {
+       locate::reading::relative_time(ix)
+    });
++pub static MEDIA_BLUR: Locator<locate::media_blur::MediaBlur> =
++   Locator::new("media_blur::media_blur", |ix| locate::media_blur::media_blur(ix));
+ pub static CODE_BLOCK: Locator<locate::code_block::CodeBlock> =
+    Locator::new("code_block::code_block", |ix| locate::code_block::code_block(ix));
+ pub static CODE_FENCE: Locator<locate::reading::CodeFence> =
+@@ -968,6 +970,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &CODE_BLOCK,
+    #[cfg(windows)]
++   &MEDIA_BLUR,
++   #[cfg(windows)]
+    &SEARCH_MENU,
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    &RICH_TEXT_FOCUS,
+diff --git a/plugins/blur-nsfw/src/lib.rs b/plugins/blur-nsfw/src/lib.rs
+index cc779b11..19a6f376 100644
+--- a/plugins/blur-nsfw/src/lib.rs
++++ b/plugins/blur-nsfw/src/lib.rs
+@@ -1,45 +1,43 @@
+ use std::{
+    cell::RefCell,
+-   collections::HashSet,
++   collections::BTreeSet,
+ };
+ 
+-use exports::sunbird::plugin::rewrite_handler;
+ use sunbird::plugin::{
+-   discord::{
+-      Interceptor,
+-      Method,
+-      Request,
+-      Route,
++   tweaks::{
++      Held,
++      take,
+    },
+-   discord_write::intercept_responses,
+-   entities::{
+-      Attachment,
+-      AttachmentFlags,
+-      Body,
+-      Embed,
+-      Message,
+-   },
+-   gateway::{
+-      Filter,
+-      Payload,
+-      Subscription,
+-      subscribe,
+-   },
+-   host::current_user,
+-   log::{
+-      Level,
+-      write,
+-   },
+-   rewrite::intercept,
+-   stores::sql,
+-};
+-use sunbird_sdk::{
+-   Api,
+-   Event,
++   ui::toast,
+ };
+ 
++const MISSING: &str =
++   "Pictures in messages were not found in this Discord build, so they stay clear";
++
+ #[derive(sunbird_sdk::Settings)]
+ struct Options {
++   #[setting(
++      key = "blurAmount",
++      title = "Strength",
++      description = "How many pixels wide the blur is, up to 100",
++      default = 10.0
++   )]
++   amount:              f64,
++   #[setting(
++      key = "blurAllChannels",
++      title = "Blur in all channels",
++      description = "Not only in age-restricted ones",
++      default = false
++   )]
++   all_channels:        bool,
++   #[setting(
++      key = "ignoredChannels",
++      title = "Channels to leave clear",
++      description = "Channel or category IDs, split by commas or spaces",
++      default = "",
++      multiline
++   )]
++   ignored:             String,
+    #[setting(
+       key = "blurImages",
+       title = "Blur images",
+@@ -70,386 +68,70 @@ struct Options {
+    ignore_own_messages: bool,
+ }
+ 
+-#[derive(Clone, Copy, sunbird_sdk::Tag)]
+-enum Hook {
+-   MessageCreate,
+-   MessageUpdate,
+-   Ready,
+-   GuildCreate,
+-   ChannelCreate,
+-   ChannelUpdate,
+-   ChannelMessagesGet,
+-   ChannelMessagesPost,
+-   ChannelPinsGet,
+-   Search,
+-   MessagePatch,
+-}
+-
+-thread_local! {
+-   static STATE: RefCell<State> = RefCell::new(State::new());
+-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+-   static RESPONSES: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+-}
+-
+-struct State {
+-   nsfw:    HashSet<u64>,
+-   self_id: Option<u64>,
+-}
+-
+-impl State {
+-   fn new() -> State {
+-      State {
+-         nsfw:    HashSet::new(),
+-         self_id: None,
+-      }
+-   }
+-
+-   fn record(&mut self, channel: &sunbird::plugin::entities::Channel) {
+-      let Some(id) = channel.id() else {
+-         return;
+-      };
+-      if channel.nsfw() {
+-         self.nsfw.insert(id);
+-      } else {
+-         self.nsfw.remove(&id);
+-      }
+-   }
+-}
+-
+-fn ext_after_dot(url: &str, exts: &[&str]) -> bool {
+-   let lower = url.to_ascii_lowercase();
+-   let Some(dot) = lower.rfind('.') else {
+-      return false;
+-   };
+-   let rest = &lower[dot + 1..];
+-   for ext in exts {
+-      if rest == *ext {
+-         return true;
+-      }
+-      if let Some(after) = rest.strip_prefix(ext)
+-         && (after.is_empty() || after.starts_with('?') || after.starts_with('#'))
+-      {
+-         return true;
+-      }
+-   }
+-   false
+-}
+-
+-fn media_urls(media: &sunbird::plugin::entities::Media) -> Vec<String> {
+-   let mut out = Vec::new();
+-   if let Some(url) = media.url()
+-      && !url.is_empty()
+-   {
+-      out.push(url);
+-   }
+-   if let Some(url) = media.proxy_url()
+-      && !url.is_empty()
+-   {
+-      out.push(url);
+-   }
+-   out
+-}
+-
+-fn is_gif_urls(urls: &[String]) -> bool {
+-   urls.iter().any(|url| {
+-      let lower = url.to_ascii_lowercase();
+-      ext_after_dot(url, &["gif", "gifv"])
+-         || lower.contains("tenor.com/")
+-         || lower.contains("giphy.com/")
+-         || lower.contains("klipy.com/")
+-   })
+-}
+-
+-fn attachment_urls(attachment: &Attachment) -> Vec<String> {
+-   let mut out = Vec::new();
+-   if let Some(url) = attachment.url()
+-      && !url.is_empty()
+-   {
+-      out.push(url);
+-   }
+-   if let Some(url) = attachment.proxy_url()
+-      && !url.is_empty()
+-   {
+-      out.push(url);
+-   }
+-   if let Some(filename) = attachment.filename()
+-      && !filename.is_empty()
+-   {
+-      out.push(filename);
+-   }
+-   out
+-}
+-
+-fn is_gif_attachment(attachment: &Attachment) -> bool {
+-   if attachment
+-      .content_type()
+-      .is_some_and(|content_type| content_type.eq_ignore_ascii_case("image/gif"))
+-   {
+-      return true;
+-   }
+-   is_gif_urls(&attachment_urls(attachment))
+-}
+-
+-fn is_gif_embed(embed: &Embed) -> bool {
+-   if embed
+-      .kind()
+-      .is_some_and(|kind| kind.eq_ignore_ascii_case("gif") || kind.eq_ignore_ascii_case("gifv"))
+-   {
+-      return true;
+-   }
+-   let mut urls = Vec::new();
+-   if let Some(url) = embed.url()
+-      && !url.is_empty()
+-   {
+-      urls.push(url);
+-   }
+-   for media in [embed.image(), embed.video(), embed.thumbnail()]
+-      .into_iter()
+-      .flatten()
+-   {
+-      urls.extend(media_urls(&media));
+-   }
+-   is_gif_urls(&urls)
+-}
+-
+-fn is_kind(attachment: &Attachment, kind: &str) -> bool {
+-   attachment.content_type().is_some_and(|content_type| {
+-      content_type
+-         .to_ascii_lowercase()
+-         .starts_with(&format!("{kind}/"))
+-   })
+-}
+-
+-fn spoiler_attachment(attachment: &Attachment) -> bool {
+-   let flags = attachment.flags();
+-   if flags.contains(AttachmentFlags::IS_SPOILER) {
+-      return false;
+-   }
+-   attachment.set_flags(flags | AttachmentFlags::IS_SPOILER).is_ok()
+-}
+-
+-fn spoiler_link(message: &Message, url: &str) -> bool {
+-   let Some(content) = message.content() else {
+-      return false;
+-   };
+-   if url.is_empty() || !content.contains(url) || content.contains(&format!("|| {url} ||")) {
+-      return false;
+-   }
+-   let new = content
+-      .split(url)
+-      .collect::<Vec<_>>()
+-      .join(&format!("|| {url} ||"));
+-   message.set_content(&new).is_ok()
+-}
+-
+-fn conceal(message: &Message) -> bool {
+-   if Options::load().ignore_own_messages {
+-      let self_id = STATE.with_borrow(|state| state.self_id);
+-      if let Some(self_id) = self_id
+-         && let Some(author) = message.author()
+-         && author.id() == Some(self_id)
+-      {
+-         return false;
+-      }
+-   }
+-   let mut changed = false;
+-   for attachment in message.attachments() {
+-      let options = Options::load();
+-      let hide = if is_gif_attachment(&attachment) {
+-         options.blur_gifs
+-      } else {
+-         (options.blur_images && is_kind(&attachment, "image"))
+-            || (options.blur_videos && is_kind(&attachment, "video"))
+-      };
+-      if hide && spoiler_attachment(&attachment) {
+-         changed = true;
+-      }
+-   }
+-   let mut embed_links = Vec::new();
+-   for embed in message.embeds() {
+-      let video = embed
+-         .video()
+-         .is_some_and(|media| !media_urls(&media).is_empty());
+-      let image = [embed.image(), embed.thumbnail()]
++impl Options {
++   fn tweaks(&self) -> Vec<String> {
++      let marks = [
++         (self.blur_images, 'i'),
++         (self.blur_videos, 'v'),
++         (self.blur_gifs, 'g'),
++         (self.all_channels, 'e'),
++         (self.ignore_own_messages, 'o'),
++      ];
++      let marks = marks
+          .into_iter()
+-         .flatten()
+-         .any(|media| !media_urls(&media).is_empty());
+-      let embed_url = embed.url().unwrap_or_default();
+-      let options = Options::load();
+-      let hide = if is_gif_embed(&embed) {
+-         options.blur_gifs
++         .filter_map(|(on, mark)| on.then_some(mark))
++         .collect::<String>();
++      let pixels = if self.amount.is_finite() {
++         self.amount.clamp(0.0, 100.0).round()
+       } else {
+-         (options.blur_videos
+-            && (embed.kind().is_some_and(|kind| kind == "video")
+-               || video
+-               || ext_after_dot(&embed_url, &["mp4", "mov", "webm", "mkv", "m4v", "avi"])))
+-            || (options.blur_images && image)
++         10.0
+       };
+-      if hide {
+-         embed_links.push(embed_url);
+-      }
+-   }
+-   for embed_url in embed_links {
+-      if spoiler_link(message, &embed_url) {
+-         changed = true;
+-      }
+-   }
+-   for snapshot in message.snapshots() {
+-      if conceal(&snapshot) {
+-         changed = true;
+-      }
++      self
++         .ignored
++         .split(|letter: char| !letter.is_ascii_digit())
++         .filter_map(|id| id.parse::<u64>().ok())
++         .collect::<BTreeSet<_>>()
++         .into_iter()
++         .map(|id| format!("blur-media-not-{id}"))
++         .chain([format!("blur-media-{pixels}-{marks}")])
++         .collect()
+    }
+-   changed
+ }
+ 
+-fn apply(message: &Message) -> bool {
+-   let Some(channel) = message.channel() else {
+-      return false;
+-   };
+-   if !STATE.with_borrow(|state| state.nsfw.contains(&channel)) {
+-      return false;
+-   }
+-   let replied = message
+-      .referenced()
+-      .is_some_and(|referenced| conceal(&referenced));
+-   conceal(message) || replied
++thread_local! {
++   static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
+ }
+ 
+-fn cache_ids(rows: &sunbird::plugin::stores::Rows) -> Vec<u64> {
+-   let Some(column) = rows.columns.iter().position(|name| name == "k") else {
+-      return Vec::new();
+-   };
+-   let mut out = Vec::new();
+-   for row in &rows.rows {
+-      let Some(cell) = row.get(column) else {
+-         continue;
+-      };
+-      let text = match cell {
+-         sunbird::plugin::stores::Cell::Text(text) => Some(text.clone()),
+-         sunbird::plugin::stores::Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+-         sunbird::plugin::stores::Cell::Integer(id) => Some(id.to_string()),
+-         _ => None,
+-      };
+-      // Store keys are `guild:channel`, each id zero-padded to 20 digits.
+-      if let Some(text) = text
+-         && let Some(channel) = text.rsplit(':').next()
+-         && let Ok(id) = channel.parse::<u64>()
+-      {
+-         out.push(id);
+-      }
+-   }
+-   out
++fn hold(options: &Options) -> Result<(), String> {
++   let held = options
++      .tweaks()
++      .iter()
++      .map(|name| take(name))
++      .collect::<Result<Vec<_>, _>>()
++      .map_err(|_| MISSING.to_owned())?;
++   drop(HELD.replace(held));
++   Ok(())
+ }
+ 
+ struct BlurNsfw;
+ 
+ #[sunbird_sdk::plugin(
+-      grants: [rewrite, discord_write],
+-   description: "Blurs images, videos, and GIFs in NSFW channels until clicked",
+-   version: "0.3.1",
+-   author: "toxin.zero",
+-   tags: Hook,
+    settings: Options,
++   grants: [],
++   description: "Blurs images, videos and GIFs in age-restricted channels until you point at them \
++                 (Desktop)",
++   version: "0.4.0",
++   author: "toxin.zero",
++   platform: "desktop",
+ )]
+ impl Plugin for BlurNsfw {
+    async fn init() -> Result<(), String> {
+-      STATE.with_borrow_mut(|state| {
+-         state.self_id = current_user();
+-      });
+-
+-      let all = Filter {
+-         channel: None,
+-         guild:   None,
+-         author:  None,
+-      };
+-      let mut hooks = vec![
+-         intercept(Hook::MessageCreate.into(), Event::MessageCreate.name(), all)?,
+-         intercept(Hook::MessageUpdate.into(), Event::MessageUpdate.name(), all)?,
+-         subscribe(Hook::GuildCreate.into(), Event::GuildCreate.name(), all)?,
+-         subscribe(Hook::ChannelCreate.into(), Event::ChannelCreate.name(), all)?,
+-         subscribe(Hook::ChannelUpdate.into(), Event::ChannelUpdate.name(), all)?,
+-      ];
+-      // Mobile Phoenix never passes READY through the gateway, and the
+-      // channel cache read below covers it there.
+-      hooks.extend(subscribe(Hook::Ready.into(), Event::Ready.name(), all).ok());
+-      HOOKS.set(hooks);
+-
+-      let responses = vec![
+-         intercept_responses(Hook::ChannelMessagesGet.into(), &Route {
+-            method:   Some(Method::Get),
+-            endpoint: Api::Messages.into(),
+-         }),
+-         intercept_responses(Hook::ChannelMessagesPost.into(), &Route {
+-            method:   Some(Method::Post),
+-            endpoint: Api::Messages.into(),
+-         }),
+-         intercept_responses(Hook::ChannelPinsGet.into(), &Route {
+-            method:   Some(Method::Get),
+-            endpoint: Api::Pins.into(),
+-         }),
+-         intercept_responses(Hook::Search.into(), &Route {
+-            method:   None,
+-            endpoint: Api::Search.into(),
+-         }),
+-         intercept_responses(Hook::MessagePatch.into(), &Route {
+-            method:   Some(Method::Patch),
+-            endpoint: Api::Message.into(),
+-         }),
+-      ];
+-
+-      RESPONSES.set(responses);
+-
+-      // The channel cache is read once at startup; the hooks read the set
+-      // synchronously.
+-      match sql(
+-         "SELECT k FROM channels WHERE json_extract(CAST(v AS TEXT), '$.nsfw') = 1".to_owned(),
+-         Vec::new(),
+-      )
+-      .await
+-      {
+-         Ok(rows) => {
+-            for id in cache_ids(&rows) {
+-               STATE.with_borrow_mut(|state| {
+-                  state.nsfw.insert(id);
+-               });
+-            }
+-         },
+-         Err(err) => write(Level::Warn, &format!("reading the channel cache: {err}")),
+-      }
+-      Ok(())
+-   }
+-
+-   fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
+-      let Some(message) = payload.message() else {
+-         return rewrite_handler::Verdict::Keep;
+-      };
+-      apply(&message);
+-      rewrite_handler::Verdict::Keep
+-   }
+-
+-   async fn gateway_event(tag: Hook, payload: &Payload) {
+-      match tag {
+-         Hook::Ready | Hook::GuildCreate | Hook::ChannelCreate | Hook::ChannelUpdate => {
+-            for channel in payload.channels() {
+-               STATE.with_borrow_mut(|state| state.record(&channel));
+-            }
+-         },
+-         _ => {},
+-      }
++      hold(&Options::load())
+    }
+ 
+-   async fn discord_rewrite_response(
+-      _tag: Hook,
+-      _request: Request,
+-      status: u16,
+-      body: &Body,
+-   ) -> Option<sunbird::plugin::discord::Response> {
+-      if !(200..300).contains(&status) {
+-         return None;
+-      }
+-      for message in body.messages() {
+-         apply(&message);
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      if let Err(err) = hold(&options) {
++         toast(&err);
+       }
+-      None
+    }
+ }

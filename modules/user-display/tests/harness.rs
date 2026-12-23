@@ -1,5 +1,5 @@
 use phoenix_runtime::{Decoration, MenuTarget, Tweak};
-use plugin_harness::{App, scenario};
+use plugin_harness::{App, Event, Host, Message, scenario};
 use serde_json::{Value, json};
 
 const HER: u64 = 2_000_000_000_001;
@@ -66,7 +66,56 @@ scenario!(icons_in_messages_say_what_they_are, |app| {
             .collect::<String>()
     };
     assert_eq!(named(Decoration::AuthorName), "Embedded (Console or Game)");
-    assert_eq!(named(Decoration::MemberName), "");
+    assert_eq!(named(Decoration::MemberName), "Embedded (Console or Game)");
+});
+
+scenario!(a_header_holds_everyones_marks, beside: ["message-logger", "message-latency"], |app| {
+    const SENT: u64 = 100_000_000_000 << 22;
+    const LATE: u64 = 4_000 << 22;
+    app.setting("PlatformIndicators").switch(true);
+    app.setting_of("message-logger", "MessageLogger").switch(true);
+    person(app, HER, false);
+    status(app, HER, &json!({ "desktop": "online" }));
+    let id = SENT + LATE;
+    let message = Message::new(id).by(HER).nonce(SENT).saying("see you");
+    let says = |place, of| {
+        app.decorations(place, of)
+            .iter()
+            .map(|drawn| drawn.text())
+            .collect::<String>()
+    };
+    let marked = |app| {
+        colors(app, Decoration::AuthorName, HER);
+        assert_eq!(colors(app, Decoration::AuthorName, HER), [GREEN]);
+        if matches!(app.host(), Host::Windows | Host::Linux) {
+            assert_eq!(
+                says(Decoration::MessageHeaderStart, id),
+                "This message was sent with a delay of 4 seconds."
+            );
+        }
+    };
+
+    app.gateway(Event::MessageCreate, &message);
+    marked(app);
+    assert_eq!(says(Decoration::MessageTime, id), "");
+
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+    marked(app);
+    assert!(says(Decoration::MessageTime, id).starts_with("deleted "));
+});
+
+scenario!(another_account_signing_in_again_forgets_nobody, |app| {
+    app.setting("PlatformIndicators").switch(true);
+    person(app, HER, false);
+    status(app, HER, &json!({ "desktop": "online" }));
+    colors(app, Decoration::MemberName, HER);
+    for session in ["first", "second"] {
+        app.event(
+            "READY",
+            &json!({ "user": { "id": "2000000000003" }, "session_id": session, "sessions": [] }),
+        );
+        assert_eq!(colors(app, Decoration::MemberName, HER), [GREEN]);
+    }
 });
 
 scenario!(bots_and_strangers_show_nothing, |app| {
@@ -126,6 +175,15 @@ scenario!(marks_beside_names_are_held_only_while_on, |app| {
     }
 });
 
+scenario!(the_at_goes_only_while_mentions_have_pictures, |app| {
+    app.setting("showAtSymbol").switch(false);
+    assert_eq!(app.tweaks(), []);
+    app.setting("MentionAvatars").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::MentionAvatars, Tweak::MentionNoAt]);
+    app.setting("showAtSymbol").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::MentionAvatars]);
+});
+
 scenario!(a_role_gives_its_color_and_icon, |app| {
     app.store(
         "guilds",
@@ -183,6 +241,12 @@ scenario!(a_role_lists_who_has_it, |app| {
     assert_eq!(app.page().title(), "Red");
     assert_eq!(app.page().texts(), ["Hera", "hera"]);
     assert_eq!(app.requests(), []);
+    app.page().press_part(0);
+    assert!(!app.page_open());
+    assert_eq!(app.opened(), [format!("https://discord.com/users/{HER}")]);
+
+    app.menu_row(MenuTarget::User, "View Role Members")
+        .press(RED);
     app.setting("BetterRoleContext").switch(false);
     assert!(!app.page_open());
 });

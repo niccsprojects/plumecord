@@ -4,42 +4,58 @@ use std::collections::{HashMap, HashSet};
 
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use crate::sunbird::plugin::host::{current_user, local_offset, now};
-use crate::sunbird::plugin::json::Value as Json;
+use crate::sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
+use crate::sunbird::plugin::settings::{Value, get as setting};
+use crate::sunbird::plugin::storage;
+use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Action, Align, Button, ButtonStyle, Component, Image, Input, InputStyle, Mounted, Node, Scroll,
-    Select, SelectEntry, Space, Stack, Text, TextStyle, copy, mount, notify, open_page, toast,
+    Action, Align, Button, ButtonStyle, Choice, Component, Image, Input, InputStyle, Mounted, Node,
+    Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, choose, copy, mount, notify,
+    open_page, open_url, toast,
 };
 use sunbird_sdk::Slot;
 
-use crate::rules::{CAPS, PAGE, Query, Tab, in_tab, matches, parse_query, shown};
+use crate::clearing::forget_all;
+use crate::rules::{CAPS, Key, PAGE, Query, Subject, Tab, in_tab, matches, parse_query, shown};
 use crate::{
-    Entry, Hook, InGuild, Kept, NAMES, Names, Options, STATE, add_menu_row, cell_text,
-    confirm_clear, excluded_entry, has_history, kept_rows, last_at, learn_names, markup, names_in,
-    remove, rows,
+    Entry, Hook, InGuild, Kept, NAMES, Names, Options, PER_PAGE, SHOW_BUTTON, SORT_NEWEST, STATE,
+    Toggle, cell_text, confirm_clear, excluded_entry, has_history, host, kept_rows, last_at,
+    learn_names, markup, menus, names_in, remove, rows, switch,
 };
 
 const TITLE: &str = "Message log";
 const RED: u32 = 0x00F2_3F43;
 const PLACES_LIMIT: usize = 1024;
 const BANNER_TEXT: usize = 200;
+const DISCORD_FILES: [&str; 3] = [
+    "https://cdn.discordapp.com/",
+    "https://media.discordapp.net/",
+    "https://images-ext-1.discordapp.net/",
+];
 const AVATAR: u32 = 40;
 const DEFAULT_AVATARS: u64 = 6;
 const LIST_HEIGHT: u32 = 420;
 const COPY_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 2h12a2 2 0 0 1 2 2v12h-2.5V4.5H8zM4 6h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/></svg>"#;
-const LINK_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 7H7a5 5 0 0 0 0 10h3v-2.2H7a2.8 2.8 0 0 1 0-5.6h3zM14 7h3a5 5 0 0 1 0 10h-3v-2.2h3a2.8 2.8 0 0 0 0-5.6h-3zM8 10.9h8v2.2H8z"/></svg>"#;
 const REMOVE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 2h6l1 2h5v2.5H3V4h5zM5 8.5h14L18 22H6z"/></svg>"#;
+const JUMP_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 10.7h12.6l-4.4-4.4L13 4.5l7.5 7.5-7.5 7.5-1.8-1.8 4.4-4.4H3z"/></svg>"#;
+const PERSON_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10zm0 2c-5 0-9 2.6-9 6v2h18v-2c0-3.4-4-6-9-6z"/></svg>"#;
+const MORE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 10a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm7 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm7 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/></svg>"#;
 const TABS: [(Tab, &str, &str); 4] = [
-    (Tab::All, "all", "All"),
     (Tab::Deleted, "deleted", "Deleted"),
     (Tab::Edited, "edited", "Edited"),
-    (Tab::GhostPings, "ghost", "Ghost pings"),
+    (Tab::GhostPings, "ghost", "Ghost Pinged"),
+    (Tab::All, "all", "All"),
 ];
+const NEWEST: &str = "newestFirst";
+const PICTURES: usize = 4;
+const PICTURE_WIDTH: u64 = 240;
+const PICTURE_HEIGHT: u64 = 180;
 
 pub struct EntryPoints {
-    _button: Option<Mounted>,
-    _row: Option<Action>,
+    _menus: Vec<Action>,
+    _jump: Option<Switch>,
 }
 
 enum Tabs {
@@ -55,8 +71,16 @@ struct Window {
     tab: Tab,
     query: Query,
     pages: usize,
+    newest: bool,
     footer: String,
     rows: Vec<u64>,
+}
+
+#[derive(Clone, Default)]
+struct Spot {
+    channel: Option<String>,
+    server: Option<String>,
+    guild: u64,
 }
 
 struct Shown {
@@ -66,34 +90,52 @@ struct Shown {
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
     static DRAWS: Flag<u64> = const { Flag::new(0) };
-    static PLACES: RefCell<HashMap<u64, Option<String>>> = RefCell::new(HashMap::new());
+    static PLACES: RefCell<HashMap<u64, Spot>> = RefCell::new(HashMap::new());
 }
 
 pub fn entry_points() -> Result<EntryPoints, String> {
-    let button = create(
-        Hook::OpenLog,
-        &Component::Button(Button {
-            label: TITLE.to_owned(),
-            icon: Some(Icon::Mana("ClipboardList".to_owned())),
-            style: ButtonStyle::Icon,
-            active: false,
-            disabled: false,
-        }),
-    )
-    .and_then(|node| {
-        mount(Slot::HeaderActions.name(), &node)
-            .inspect_err(|err| write(Level::Info, &format!("no header button ({err:?})")))
-            .ok()
-    });
-    let row = add_menu_row(Hook::OpenLog, "Open Message Log", None, false);
-    if button.is_none() && row.is_none() {
+    show_button();
+    let menus = menus::offer();
+    if menus.is_empty() && BUTTON.with_borrow(Option::is_none) {
         return Err("This Discord build has no place for the Message log button".to_owned());
     }
     Ok(EntryPoints {
-        _button: button,
-        _row: row,
+        _menus: menus,
+        _jump: take("jump-links")
+            .inspect_err(|err| write(Level::Info, &format!("jumping opens links ({err:?})")))
+            .ok(),
     })
+}
+
+impl Drop for EntryPoints {
+    fn drop(&mut self) {
+        BUTTON.set(None);
+    }
+}
+
+pub fn show_button() {
+    let button = (switch(SHOW_BUTTON) && host::wanted(Toggle::MessageLoggerEnhanced))
+        .then(|| {
+            create(
+                Hook::OpenLog,
+                &Component::Button(Button {
+                    label: "Open Logs".to_owned(),
+                    icon: Some(Icon::Mana("ClipboardList".to_owned())),
+                    style: ButtonStyle::Icon,
+                    active: false,
+                    disabled: false,
+                }),
+            )
+        })
+        .flatten()
+        .and_then(|node| {
+            mount(Slot::HeaderActions.name(), &node)
+                .inspect_err(|err| write(Level::Info, &format!("no header button ({err:?})")))
+                .ok()
+        });
+    BUTTON.set(button);
 }
 
 pub fn create(tag: Hook, component: &Component) -> Option<Node> {
@@ -209,7 +251,7 @@ fn tabs(root: &Node) -> Option<Tabs> {
         &Component::Row(stack(Space::Sm, Align::Center)),
     )?;
     let mut nodes = Vec::new();
-    for (&(tab, ..), component) in TABS.iter().zip(tab_buttons(Tab::All)) {
+    for (&(tab, ..), component) in TABS.iter().zip(tab_buttons(TABS[0].0)) {
         let node = create(Hook::Pick(tab), &component)?;
         bar.insert(&node, None);
         nodes.push(node);
@@ -243,7 +285,7 @@ fn size(bytes: usize) -> String {
     }
 }
 
-fn build(footer: String) -> Option<Window> {
+fn build(footer: String, filter: &str) -> Option<Window> {
     let root = create(
         Hook::Window,
         &Component::Column(stack(Space::Md, Align::Stretch)),
@@ -252,8 +294,8 @@ fn build(footer: String) -> Option<Window> {
     let search = create(
         Hook::Search,
         &Component::Input(Input {
-            initial: String::new(),
-            placeholder: "Search, or narrow with from:<user id> in:<channel id> server:<server id>"
+            initial: filter.to_owned(),
+            placeholder: "Filter messages, like user: channel: server: has: before: after:"
                 .to_owned(),
             style: InputStyle::Search,
             multiline: false,
@@ -273,21 +315,40 @@ fn build(footer: String) -> Option<Window> {
         root,
         body,
         tabs,
-        tab: Tab::All,
-        query: Query::default(),
+        tab: TABS[0].0,
+        query: parse_query(filter),
         pages: 1,
+        newest: newest_first(),
         footer,
         rows: Vec::new(),
     })
 }
 
-pub async fn open() {
+fn page_size() -> usize {
+    match setting(PER_PAGE) {
+        Value::Number(count) => (1..=500_u16)
+            .rev()
+            .find(|size| f64::from(*size) <= count)
+            .map_or(PAGE, usize::from),
+        _ => PAGE,
+    }
+}
+
+fn newest_first() -> bool {
+    storage::get(NEWEST).map_or_else(|| switch(SORT_NEWEST), |kept| kept == "true")
+}
+
+pub fn forget_sorting() {
+    storage::delete(NEWEST);
+}
+
+pub async fn open(filter: &str) {
     close();
     let Some(front) = current_user() else {
         toast("Couldn't tell which account is signed in");
         return;
     };
-    let Some(window) = build(footer(front).await) else {
+    let Some(window) = build(footer(front).await, filter) else {
         toast("Couldn't open the message log");
         return;
     };
@@ -356,7 +417,7 @@ fn pick(tab: Tab) {
 
 pub async fn event(tag: Hook, event: UiEvent) {
     match (tag, event) {
-        (Hook::OpenLog, UiEvent::Press) => open().await,
+        (Hook::OpenLog, UiEvent::Press) => open("").await,
         (Hook::Window, UiEvent::Dismissed) => close(),
         (Hook::Tabs, UiEvent::Input(value)) => {
             if let Some(&(tab, ..)) = TABS.iter().find(|(_, known, _)| *known == value) {
@@ -385,20 +446,39 @@ pub async fn event(tag: Hook, event: UiEvent) {
             });
             redraw().await;
         }
+        (Hook::Sort, UiEvent::Press) => {
+            WINDOW.with_borrow_mut(|window| {
+                if let Some(window) = window.as_mut() {
+                    window.newest = !window.newest;
+                    let _ = storage::set(NEWEST, if window.newest { "true" } else { "false" });
+                }
+            });
+            redraw().await;
+        }
+        (Hook::ClearVisible, UiEvent::Press) => clear_visible().await,
         (Hook::ClearLog, UiEvent::Press) => {
             confirm_clear().await;
             refresh().await;
+        }
+        (Hook::Jump(row), UiEvent::Press) => {
+            if let Some(link) = row_id(row).and_then(|id| link(id, &entry(id)?)) {
+                go(&link);
+            }
+        }
+        (Hook::Profile(row), UiEvent::Press) => {
+            if let Some(author) = row_id(row).and_then(entry).and_then(|entry| entry.author) {
+                go(&format!("https://discord.com/users/{author}"));
+            }
+        }
+        (Hook::MoreOf(row), UiEvent::Press) => {
+            if let Some(id) = row_id(row) {
+                more(id).await;
+            }
         }
         (Hook::CopyText(row), UiEvent::Press) => {
             if let Some(entry) = row_id(row).and_then(entry) {
                 copy(&entry.content);
                 toast("Copied the text");
-            }
-        }
-        (Hook::CopyLink(row), UiEvent::Press) => {
-            if let Some(link) = row_id(row).and_then(|id| link(id, &entry(id)?)) {
-                copy(&link);
-                toast("Copied the link");
             }
         }
         (Hook::Forget(row), UiEvent::Press) => {
@@ -411,6 +491,170 @@ pub async fn event(tag: Hook, event: UiEvent) {
     }
 }
 
+fn go(link: &str) {
+    if open_url(link).is_ok() {
+        close();
+    } else {
+        toast("Discord didn't open it");
+    }
+}
+
+async fn more(id: u64) {
+    let Some(entry) = entry(id) else {
+        return;
+    };
+    let ids = [
+        ("Copy Message Link", link(id, &entry)),
+        ("Copy User ID", entry.author.map(|id| id.to_string())),
+        ("Copy Message ID", Some(id.to_string())),
+        ("Copy Channel ID", entry.channel.map(|id| id.to_string())),
+        ("Copy Server ID", entry.guild.map(|id| id.to_string())),
+    ];
+    let rows = ids
+        .into_iter()
+        .filter_map(|(label, value)| Some((label, value?)))
+        .collect::<Vec<_>>();
+    let options = rows
+        .iter()
+        .map(|(label, _)| Choice {
+            label: (*label).to_owned(),
+            icon: None,
+            danger: false,
+        })
+        .collect();
+    let picked = choose(Some(author_name(&entry)), None, options).await;
+    if let Some((label, value)) = picked
+        .and_then(|at| usize::try_from(at).ok())
+        .and_then(|at| rows.get(at))
+    {
+        copy(value);
+        toast(&label.replacen("Copy", "Copied", 1));
+    }
+}
+
+async fn clear_visible() {
+    let ids =
+        WINDOW.with_borrow(|window| window.as_ref().map_or_default(|window| window.rows.clone()));
+    if ids.is_empty() {
+        return;
+    }
+    let ending = if ids.len() == 1 { "" } else { "s" };
+    let options = [("Clear", true), ("Cancel", false)]
+        .map(|(label, danger)| Choice {
+            label: label.to_owned(),
+            icon: None,
+            danger,
+        })
+        .to_vec();
+    let picked = choose(
+        Some("Clear Logs".to_owned()),
+        Some(format!(
+            "Are you sure you want to clear {} log{ending}?",
+            ids.len()
+        )),
+        options,
+    )
+    .await;
+    if picked == Some(0) {
+        forget_all(&ids);
+        refresh().await;
+    }
+}
+
+fn holds(entry: &Entry) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let snapshot = entry.message.as_deref().and_then(Json::parse);
+    let list = |key: &str| {
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.get(key))
+            .map_or_default(|list| list.items())
+    };
+    let (files, embeds) = (list("attachments"), list("embeds"));
+    let file = |kind: &str| {
+        files.iter().any(|file| {
+            file.get("content_type")
+                .and_then(|value| value.text())
+                .is_some_and(|value| value.starts_with(kind))
+        })
+    };
+    let embed = |keys: &[&str]| {
+        embeds.iter().any(|embed| {
+            keys.iter().any(|key| {
+                embed
+                    .get(key)
+                    .is_some_and(|value| value.kind() != JsonKind::Null)
+            })
+        })
+    };
+    for (name, holds) in [
+        ("attachment", !entry.attachments.is_empty()),
+        ("image", file("image") || embed(&["image", "thumbnail"])),
+        ("video", file("video") || embed(&["video"])),
+        ("embed", !embeds.is_empty()),
+        (
+            "link",
+            entry.content.contains("http://") || entry.content.contains("https://"),
+        ),
+    ] {
+        if holds {
+            found.push(name);
+        }
+    }
+    found
+}
+
+fn names_of(entry: &Entry) -> Vec<String> {
+    let author = author_json(entry);
+    let mut names = ["global_name", "username"]
+        .into_iter()
+        .filter_map(|key| author.as_ref()?.get(key)?.text())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        names.push(named(author.as_ref(), entry));
+    }
+    names
+}
+
+fn subject(id: u64, entry: &Entry, query: &Query) -> Subject {
+    let spot = entry
+        .channel
+        .and_then(|channel| PLACES.with_borrow(|places| places.get(&channel).cloned()))
+        .unwrap_or_default();
+    Subject {
+        id,
+        text: searchable(entry),
+        author: entry.author,
+        author_names: if query.asks(Key::User) {
+            names_of(entry)
+        } else {
+            Vec::new()
+        },
+        channel: entry.channel,
+        channel_name: spot.channel,
+        server: entry.guild,
+        server_name: spot.server,
+        has: if query.asks(Key::Has) {
+            holds(entry)
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn logged_channels(front: u64) -> Vec<u64> {
+    STATE.with_borrow(|state| {
+        state
+            .seen
+            .values()
+            .filter(|entry| entry.owner == Some(front) && has_history(entry))
+            .filter_map(|entry| entry.channel)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    })
+}
+
 fn searchable(entry: &Entry) -> String {
     let mut text = entry.content.clone();
     for change in &entry.changes {
@@ -420,13 +664,13 @@ fn searchable(entry: &Entry) -> String {
     text
 }
 
-fn listed(front: u64, tab: Tab, query: &Query, pages: usize) -> (Vec<Shown>, usize) {
+fn listed(front: u64, tab: Tab, query: &Query, pages: usize, newest: bool) -> (Vec<Shown>, usize) {
     let options = Options::load();
     let mut ids = STATE.with_borrow(|state| {
         state
             .seen
             .iter()
-            .filter(|(_, entry)| {
+            .filter(|(id, entry)| {
                 entry.owner == Some(front)
                     && has_history(entry)
                     && !excluded_entry(&options, entry, Some(front))
@@ -436,20 +680,17 @@ fn listed(front: u64, tab: Tab, query: &Query, pages: usize) -> (Vec<Shown>, usi
                         !entry.changes.is_empty(),
                         entry.ghost,
                     )
-                    && matches(
-                        query,
-                        &searchable(entry),
-                        entry.author,
-                        entry.channel,
-                        entry.guild,
-                    )
+                    && (*query == Query::default() || matches(query, &subject(**id, entry, query)))
             })
             .map(|(id, entry)| (last_at(entry.deleted_at, &entry.changes), *id))
             .collect::<Vec<_>>()
     });
     let total = ids.len();
     ids.sort_unstable_by_key(|&key| Reverse(key));
-    ids.truncate(shown(total, pages));
+    if !newest {
+        ids.reverse();
+    }
+    ids.truncate(shown(total, pages, page_size()));
     let rows = ids
         .into_iter()
         .filter_map(|(_, id)| {
@@ -569,22 +810,34 @@ async fn places(channels: &[u64]) {
             places.clear();
         }
         for (channel, guild, name) in found {
-            let place = match (guild, name, guild_names.get(&guild)) {
-                (0, name, _) => name,
-                (_, Some(name), Some(server)) => Some(format!("#{name} in {server}")),
-                (_, Some(name), None) => Some(format!("#{name}")),
-                (_, None, Some(server)) => Some(server.clone()),
-                (_, None, None) => Some("a server".to_owned()),
-            };
-            places.insert(channel, place);
+            places.insert(
+                channel,
+                Spot {
+                    channel: name,
+                    server: guild_names.get(&guild).cloned(),
+                    guild,
+                },
+            );
         }
     });
+}
+
+impl Spot {
+    fn label(&self) -> Option<String> {
+        match (self.guild, &self.channel, &self.server) {
+            (0, name, _) => name.clone(),
+            (_, Some(name), Some(server)) => Some(format!("#{name} in {server}")),
+            (_, Some(name), None) => Some(format!("#{name}")),
+            (_, None, Some(server)) => Some(server.clone()),
+            (_, None, None) => Some("a server".to_owned()),
+        }
+    }
 }
 
 fn place(entry: &Entry, direct: &str) -> String {
     let known = entry
         .channel
-        .and_then(|channel| PLACES.with_borrow(|places| places.get(&channel).cloned()));
+        .and_then(|channel| PLACES.with_borrow(|places| places.get(&channel).map(Spot::label)));
     match known {
         Some(Some(place)) => place,
         None if entry.guild.is_some() => "a server".to_owned(),
@@ -676,36 +929,134 @@ fn earlier(entry: &Entry) -> impl Iterator<Item = String> {
 
 fn actions(index: u32, row: &Shown) -> Option<Node> {
     let bar = line(Space::None, false)?;
-    bar.insert(
-        &glyph(
-            "Copy text",
+    let linked = link(row.id, &row.entry).is_some();
+    let buttons = [
+        (
+            linked,
+            "Jump To Message",
+            JUMP_ICON,
+            Hook::Jump(index),
+            ButtonStyle::Secondary,
+        ),
+        (
+            row.entry.author.is_some(),
+            "Open user profile",
+            PERSON_ICON,
+            Hook::Profile(index),
+            ButtonStyle::Secondary,
+        ),
+        (
+            true,
+            "Copy Content",
             COPY_ICON,
             Hook::CopyText(index),
             ButtonStyle::Secondary,
-        )?,
-        None,
-    );
-    if link(row.id, &row.entry).is_some() {
-        bar.insert(
-            &glyph(
-                "Copy link",
-                LINK_ICON,
-                Hook::CopyLink(index),
-                ButtonStyle::Secondary,
+        ),
+        (
+            true,
+            "More",
+            MORE_ICON,
+            Hook::MoreOf(index),
+            ButtonStyle::Secondary,
+        ),
+        (
+            true,
+            "Delete Log",
+            REMOVE_ICON,
+            Hook::Forget(index),
+            ButtonStyle::Danger,
+        ),
+    ];
+    for (_, label, icon, tag, style) in buttons.into_iter().filter(|(fits, ..)| *fits) {
+        bar.insert(&glyph(label, icon, tag, style)?, None);
+    }
+    Some(hint(bar, &["hover"]))
+}
+
+fn fitted(width: u64, height: u64) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (mut wide, mut high) = (width.min(PICTURE_WIDTH), height);
+    high = high * wide / width;
+    if high > PICTURE_HEIGHT {
+        wide = wide * PICTURE_HEIGHT / high;
+        high = PICTURE_HEIGHT;
+    }
+    Some((
+        u32::try_from(wide.max(1)).ok()?,
+        u32::try_from(high.max(1)).ok()?,
+    ))
+}
+
+fn pictures(snapshot: &Json) -> Vec<Node> {
+    let list = |key: &str| snapshot.get(key).map_or_default(|list: Json| list.items());
+    let embedded = list("embeds")
+        .into_iter()
+        .filter_map(|embed| embed.get("image").or_else(|| embed.get("thumbnail")));
+    list("attachments")
+        .into_iter()
+        .filter(|file| {
+            file.get("content_type")
+                .and_then(|kind| kind.text())
+                .is_some_and(|kind| kind.starts_with("image/"))
+        })
+        .filter(|file| {
+            !file
+                .get("filename")
+                .and_then(|name| name.text())
+                .is_some_and(|name| name.starts_with("SPOILER_"))
+        })
+        .chain(embedded)
+        .filter_map(|picture| {
+            let number = |key: &str| picture.get(key).and_then(|value| value.unsigned());
+            let (width, height) = fitted(number("width")?, number("height")?)?;
+            let url = ["proxy_url", "url"]
+                .into_iter()
+                .find_map(|key| picture.get(key)?.text())
+                .filter(|url| DISCORD_FILES.iter().any(|host| url.starts_with(host)))?;
+            create(
+                Hook::Window,
+                &Component::Image(Image { url, width, height }),
+            )
+        })
+        .take(PICTURES)
+        .collect()
+}
+
+fn embed_text(snapshot: &Json) -> Vec<String> {
+    snapshot
+        .get("embeds")
+        .map_or_default(|embeds| embeds.items())
+        .iter()
+        .flat_map(|embed| {
+            ["title", "description"]
+                .into_iter()
+                .filter_map(|key| embed.get(key)?.text())
+                .filter(|text| !text.trim().is_empty())
+        })
+        .collect()
+}
+
+fn add_media(column: &Node, entry: &Entry) -> Option<()> {
+    let Some(snapshot) = entry.message.as_deref().and_then(Json::parse) else {
+        return Some(());
+    };
+    for text in embed_text(&snapshot) {
+        column.insert(
+            &hinted(
+                &shown_text(entry, &text),
+                TextStyle::Muted,
+                None,
+                "message-body",
             )?,
             None,
         );
     }
-    bar.insert(
-        &glyph(
-            "Remove",
-            REMOVE_ICON,
-            Hook::Forget(index),
-            ButtonStyle::Danger,
-        )?,
-        None,
-    );
-    Some(hint(bar, &["hover"]))
+    for picture in pictures(&snapshot) {
+        column.insert(&picture, None);
+    }
+    Some(())
 }
 
 fn draw_row(index: u32, row: &Shown) -> Option<Node> {
@@ -785,6 +1136,7 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
             None,
         );
     }
+    add_media(&column, entry)?;
     for version in earlier(entry) {
         column.insert(
             &hinted(&version, TextStyle::Muted, None, "message-body")?,
@@ -850,12 +1202,7 @@ fn draw_list(tab: Tab, searching: bool, rows: &[Shown], more: bool) -> Option<No
     if more {
         let pager = line(Space::Sm, false)?;
         pager.insert(
-            &button(
-                &format!("Show {PAGE} more"),
-                Hook::More,
-                ButtonStyle::Secondary,
-                false,
-            )?,
+            &button("Load More", Hook::More, ButtonStyle::Secondary, false)?,
             None,
         );
         scroll.insert(&pager, None);
@@ -863,7 +1210,14 @@ fn draw_list(tab: Tab, searching: bool, rows: &[Shown], more: bool) -> Option<No
     Some(scroll)
 }
 
-fn draw_body(tab: Tab, searching: bool, rows: &[Shown], more: bool, footer: &str) -> Option<Node> {
+fn draw_body(
+    tab: Tab,
+    searching: bool,
+    rows: &[Shown],
+    more: bool,
+    newest: bool,
+    footer: &str,
+) -> Option<Node> {
     let body = create(
         Hook::Window,
         &Component::Column(stack(Space::Md, Align::Stretch)),
@@ -872,8 +1226,28 @@ fn draw_body(tab: Tab, searching: bool, rows: &[Shown], more: bool, footer: &str
     body.insert(&create(Hook::Window, &Component::Divider)?, None);
     let foot = line(Space::Md, false)?;
     foot.insert(&hinted(footer, TextStyle::Muted, None, "text-sm")?, None);
+    let sort = if newest {
+        "Sort Oldest First"
+    } else {
+        "Sort Newest First"
+    };
     foot.insert(
-        &button("Clear log", Hook::ClearLog, ButtonStyle::Danger, false)?,
+        &button(sort, Hook::Sort, ButtonStyle::Secondary, false)?,
+        None,
+    );
+    if !rows.is_empty() {
+        foot.insert(
+            &button(
+                "Clear Visible Logs",
+                Hook::ClearVisible,
+                ButtonStyle::Secondary,
+                false,
+            )?,
+            None,
+        );
+    }
+    foot.insert(
+        &button("Clear All Logs", Hook::ClearLog, ButtonStyle::Danger, false)?,
         None,
     );
     body.insert(&foot, None);
@@ -881,12 +1255,13 @@ fn draw_body(tab: Tab, searching: bool, rows: &[Shown], more: bool, footer: &str
 }
 
 async fn redraw() {
-    let Some((tab, query, pages, footer)) = WINDOW.with_borrow(|window| {
+    let Some((tab, query, pages, newest, footer)) = WINDOW.with_borrow(|window| {
         window.as_ref().map(|window| {
             (
                 window.tab,
                 window.query.clone(),
                 window.pages,
+                window.newest,
                 window.footer.clone(),
             )
         })
@@ -899,7 +1274,10 @@ async fn redraw() {
     };
     let draw = DRAWS.get() + 1;
     DRAWS.set(draw);
-    let (rows, total) = listed(front, tab, &query, pages);
+    if query.asks(Key::Channel) || query.asks(Key::Server) {
+        places(&logged_channels(front)).await;
+    }
+    let (rows, total) = listed(front, tab, &query, pages, newest);
     let channels = rows
         .iter()
         .filter_map(|row| row.entry.channel)
@@ -910,7 +1288,7 @@ async fn redraw() {
     }
     learn(&rows);
     let searching = query != Query::default();
-    let Some(body) = draw_body(tab, searching, &rows, total > rows.len(), &footer) else {
+    let Some(body) = draw_body(tab, searching, &rows, total > rows.len(), newest, &footer) else {
         return;
     };
     WINDOW.with_borrow_mut(|window| {

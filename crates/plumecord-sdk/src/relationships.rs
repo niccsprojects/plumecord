@@ -90,7 +90,7 @@ macro_rules! relationships {
     ($($host:tt)+) => {
         #[allow(dead_code)]
         mod relationships {
-            use std::cell::RefCell;
+            use std::cell::{Cell, RefCell};
             use std::thread::LocalKey;
 
             use $crate::{RELATIONSHIPS, Relationship, Relationships};
@@ -98,9 +98,9 @@ macro_rules! relationships {
             use $($host)+::gateway::{
                 Filter, GatewayError, Payload, Subscription, subscribe,
             };
-            use $($host)+::host::current_user;
+            use $($host)+::host::{current_user, sleep};
             use $($host)+::json::Value;
-            use $($host)+::stores::{Cell, sql};
+            use $($host)+::stores::{Cell as Field, sql};
 
             const READY: &str = "READY";
             const REMOVED: &str = "RELATIONSHIP_REMOVE";
@@ -122,6 +122,24 @@ macro_rules! relationships {
                     return Err("another account came to the front".to_owned());
                 }
                 known.with_borrow_mut(|known| known.store(account, list));
+                Ok(())
+            }
+
+            pub async fn settle(known: &'static Known) -> Result<(), String> {
+                const SETTLED_MS: u32 = 45_000;
+                thread_local! {
+                    static CHANGES: Cell<u64> = const { Cell::new(0) };
+                }
+                let change = CHANGES.get() + 1;
+                CHANGES.set(change);
+                sleep(SETTLED_MS).await;
+                let Some(account) = current_user() else {
+                    return Err("no account is in front".to_owned());
+                };
+                let list = stored().await?;
+                if CHANGES.get() == change && current_user() == Some(account) {
+                    known.with_borrow_mut(|known| known.signed_in(account, list));
+                }
                 Ok(())
             }
 
@@ -190,13 +208,13 @@ macro_rules! relationships {
                 })
             }
 
-            fn from_row(row: &[Cell]) -> Option<Relationship> {
+            fn from_row(row: &[Field]) -> Option<Relationship> {
                 let text = |at: usize| match row.get(at) {
-                    Some(Cell::Text(text)) => Some(text.clone()),
+                    Some(Field::Text(text)) => Some(text.clone()),
                     _ => None,
                 };
                 let number = |at: usize| match row.get(at) {
-                    Some(Cell::Integer(number)) => u64::try_from(*number).ok(),
+                    Some(Field::Integer(number)) => u64::try_from(*number).ok(),
                     _ => None,
                 };
                 Some(Relationship {

@@ -72,11 +72,59 @@ pub fn convert(rule: &Rule, value: &Value, kind: Option<&SettingKind>) -> Result
                 .collect(),
         )
     } else if rule.lines {
-        Value::String(patterns(value.as_str().ok_or_else(no_match)?).join("\n"))
+        Value::String(match value {
+            Value::Array(items) => colored(items).join("\n"),
+            _ => patterns(value.as_str().ok_or_else(no_match)?).join("\n"),
+        })
+    } else if rule.bundle {
+        Value::String(find_rules(value.as_array().ok_or_else(no_match)?).to_string())
     } else {
         value.clone()
     };
     same(&converted, kind).ok_or_else(no_match)
+}
+
+fn find_rules(rules: &[Value]) -> Value {
+    rules
+        .iter()
+        .filter(|rule| {
+            rule.get("find")
+                .and_then(Value::as_str)
+                .is_some_and(|find| !find.is_empty())
+        })
+        .cloned()
+        .map(|mut rule| {
+            if let Some(fields) = rule.as_object_mut() {
+                fields.remove("id");
+            }
+            rule
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn bundled(before: Option<&Chosen>, key: &str, rules: &str) -> Option<Chosen> {
+    let rules: Value = serde_json::from_str(rules).ok()?;
+    if rules.as_array()?.is_empty() {
+        return None;
+    }
+    let mut bundle = match before {
+        Some(Chosen::Text(text)) => serde_json::from_str(text).unwrap_or_default(),
+        _ => serde_json::Map::new(),
+    };
+    bundle.insert(key.to_owned(), rules);
+    Some(Chosen::Text(Value::Object(bundle).to_string()))
+}
+
+fn colored(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let part = |name: &str| Some(item.get(name)?.as_str()?.trim());
+            let pattern = part("pattern").filter(|pattern| !pattern.is_empty())?;
+            Some(format!("{pattern} {}", part("color")?))
+        })
+        .collect()
 }
 
 fn patterns(text: &str) -> Vec<&str> {

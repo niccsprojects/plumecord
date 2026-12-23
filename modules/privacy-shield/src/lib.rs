@@ -11,7 +11,7 @@ use exports::sunbird::plugin::ui_handler::Event;
 use exports::sunbird::plugin::{messages_handler, rewrite_handler};
 use plumecord_sdk::{Status, Switchboard, Unavailable};
 use sunbird::plugin::discord::{Interceptor, Request};
-use sunbird::plugin::entities::Body;
+use sunbird::plugin::entities::{Body, Message};
 use sunbird::plugin::gateway::{Payload, Subscription};
 use sunbird::plugin::host::{defer, local_offset, now, sleep};
 use sunbird::plugin::messages::SendHook;
@@ -26,11 +26,12 @@ use sunbird::plugin::ui::{
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
-#[derive(Clone, Copy, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
     Science,
     Metrics,
     Links,
+    LinkEdit,
     Upload,
     Message,
     Edit,
@@ -38,6 +39,8 @@ enum Hook {
     Page,
     Refresh,
     Clear,
+    Anonymous,
+    Normal,
 }
 
 const TOTALS: &str = "blocked:totals";
@@ -52,8 +55,8 @@ const NOTHING_YET: &str = "Nothing blocked yet. Turn on a toggle and use Discord
 )]
 enum Held {
     NoTrack(Vec<Interceptor>),
-    ClearUrls([Subscription; 2], SendHook),
-    FileNames(Vec<Interceptor>),
+    ClearUrls([Subscription; 2], SendHook, Interceptor),
+    FileNames(Vec<Interceptor>, file_names::Buttons),
     NoRpc(tweaks::Held),
 }
 
@@ -251,10 +254,13 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
         Toggle::NoTrack => Ok(Held::NoTrack(no_track::hooks())),
         Toggle::ClearUrls => {
-            let (rewrites, send) = clear_urls::hooks().map_err(Unavailable)?;
-            Ok(Held::ClearUrls(rewrites, send))
+            let (rewrites, send, edits) = clear_urls::hooks().map_err(Unavailable)?;
+            Ok(Held::ClearUrls(rewrites, send, edits))
         }
-        Toggle::AnonymiseFileNames => Ok(Held::FileNames(file_names::hooks())),
+        Toggle::AnonymiseFileNames => Ok(Held::FileNames(
+            file_names::hooks(),
+            file_names::buttons(),
+        )),
         Toggle::NoRPC => tweaks::take(NO_RPC)
             .map(Held::NoRpc)
             .map_err(|_| NO_RPC_UNAVAILABLE.into()),
@@ -329,9 +335,17 @@ module! {
             }
         }
 
+        fn action_visible(tag: Hook, message: &Message) -> bool {
+            file_names::button_shown(tag, message)
+        }
+
+        async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+            file_names::turn(message);
+        }
+
         fn discord_request(tag: Hook, request: Request, body: &Body) -> RequestVerdict {
             match tag {
-                Hook::Science | Hook::Metrics => no_track::verdict(tag, &request),
+                Hook::Science | Hook::Metrics => no_track::verdict(tag, &request, body),
                 Hook::Upload => {
                     file_names::rename_uploads(body);
                     RequestVerdict::Keep
@@ -340,9 +354,11 @@ module! {
                     file_names::rename_message_attachments(body);
                     RequestVerdict::Keep
                 }
-                Hook::Links | Hook::Flush | Hook::Page | Hook::Refresh | Hook::Clear => {
+                Hook::LinkEdit => {
+                    clear_urls::edited(body);
                     RequestVerdict::Keep
                 }
+                _ => RequestVerdict::Keep,
             }
         }
 

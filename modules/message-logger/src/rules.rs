@@ -266,49 +266,132 @@ pub const fn in_tab(tab: Tab, deleted: bool, edited: bool, ghost: bool) -> bool 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Server,
+    Channel,
+    User,
+    Message,
+    Has,
+    Before,
+    After,
+    Near,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Term {
+    pub key: Key,
+    pub value: String,
+    pub not: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
     pub words: Vec<String>,
-    pub from: Option<u64>,
-    pub channel: Option<u64>,
-    pub server: Option<u64>,
+    pub terms: Vec<Term>,
+}
+
+impl Query {
+    #[must_use]
+    pub fn asks(&self, key: Key) -> bool {
+        self.terms.iter().any(|term| term.key == key)
+    }
 }
 
 #[must_use]
 pub fn parse_query(input: &str) -> Query {
     let mut query = Query::default();
     for word in input.split_whitespace() {
-        let filter = word.split_once(':').and_then(|(key, id)| {
-            let id = id.parse::<u64>().ok()?;
-            match key {
-                "from" => Some(&mut query.from),
-                "in" => Some(&mut query.channel),
-                "server" => Some(&mut query.server),
-                _ => None,
-            }
-            .map(|slot| *slot = Some(id))
+        let (not, term) = word
+            .strip_prefix('!')
+            .map_or((false, word), |term| (true, term));
+        let term = term.split_once(':').and_then(|(key, value)| {
+            let key = match key.to_lowercase().as_str() {
+                "server" | "guild" => Key::Server,
+                "channel" | "in" => Key::Channel,
+                "user" | "from" => Key::User,
+                "message" => Key::Message,
+                "has" => Key::Has,
+                "before" => Key::Before,
+                "after" => Key::After,
+                "around" | "near" | "during" => Key::Near,
+                _ => return None,
+            };
+            (!value.is_empty()).then(|| Term {
+                key,
+                value: value.to_lowercase(),
+                not,
+            })
         });
-        if filter.is_none() {
-            query.words.push(word.to_lowercase());
+        match term {
+            Some(term) => query.terms.push(term),
+            None => query.words.push(word.to_lowercase()),
         }
     }
     query
 }
 
+#[derive(Default)]
+pub struct Subject {
+    pub id: u64,
+    pub text: String,
+    pub author: Option<u64>,
+    pub author_names: Vec<String>,
+    pub channel: Option<u64>,
+    pub channel_name: Option<String>,
+    pub server: Option<u64>,
+    pub server_name: Option<String>,
+    pub has: Vec<&'static str>,
+}
+
+const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+
 #[must_use]
-pub fn matches(
-    query: &Query,
-    text: &str,
-    author: Option<u64>,
-    channel: Option<u64>,
-    server: Option<u64>,
-) -> bool {
-    let fits =
-        |wanted: Option<u64>, actual: Option<u64>| wanted.is_none_or(|id| actual == Some(id));
-    if !(fits(query.from, author) && fits(query.channel, channel) && fits(query.server, server)) {
+pub const fn written_at(id: u64) -> u64 {
+    (id >> 22) + DISCORD_EPOCH
+}
+
+fn day_or_time(value: &str) -> Option<u64> {
+    let value = value.to_uppercase();
+    if value.contains('T') {
+        return instant(&value).or_else(|| instant(&format!("{value}:00")));
+    }
+    instant(&format!("{value}T00:00:00"))
+}
+
+fn fits(term: &Term, subject: &Subject) -> bool {
+    let named = |id: Option<u64>, names: &[String]| {
+        id.is_some_and(|id| id.to_string() == term.value)
+            || names
+                .iter()
+                .any(|name| name.to_lowercase().contains(&term.value))
+    };
+    let at = written_at(subject.id);
+    let then = || day_or_time(&term.value);
+    match term.key {
+        Key::Server => named(subject.server, subject.server_name.as_slice()),
+        Key::Channel => named(subject.channel, subject.channel_name.as_slice()),
+        Key::User => named(subject.author, &subject.author_names),
+        Key::Message => subject.id.to_string() == term.value,
+        Key::Has => subject.has.contains(&term.value.as_str()),
+        Key::Before => then().is_some_and(|then| at < then),
+        Key::After => then().is_some_and(|then| at > then),
+        Key::Near => then().is_some_and(|then| at.abs_diff(then) < DAY),
+    }
+}
+
+const DAY: u64 = 86_400_000;
+
+#[must_use]
+pub fn matches(query: &Query, subject: &Subject) -> bool {
+    if query
+        .terms
+        .iter()
+        .any(|term| fits(term, subject) == term.not)
+    {
         return false;
     }
-    let text = text.to_lowercase();
+    let text = subject.text.to_lowercase();
     query.words.iter().all(|word| text.contains(word.as_str()))
 }
 
@@ -321,8 +404,8 @@ pub fn ghost_ping(deleted: bool, mentions: &[u64], author: Option<u64>, me: Opti
 pub const PAGE: usize = 50;
 
 #[must_use]
-pub const fn shown(matching: usize, pages: usize) -> usize {
-    let room = pages.saturating_mul(PAGE);
+pub const fn shown(matching: usize, pages: usize, page: usize) -> usize {
+    let room = pages.saturating_mul(page);
     if matching < room { matching } else { room }
 }
 

@@ -8,13 +8,13 @@ use crate::sunbird::plugin::ui::{
     TextStyle, open_dialog, toast,
 };
 
+use crate::rules::written_at;
 use crate::window::{create, hinted, shown_text, stack, when};
 use crate::{Entry, Hook, Names, STATE, learn_names, logged, names_in};
 
 const TITLE: &str = "Message Edit History";
 const NOT_LOGGED: &str = "The first version was not logged";
 const HEIGHT: u32 = 420;
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 
 struct Version {
     at: u64,
@@ -32,10 +32,6 @@ struct Shown {
 
 thread_local! {
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-}
-
-const fn written_at(id: u64) -> u64 {
-    (id >> 22) + DISCORD_EPOCH
 }
 
 fn versions(id: u64, entry: &Entry) -> Vec<Version> {

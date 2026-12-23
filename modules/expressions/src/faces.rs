@@ -5,7 +5,7 @@ const CDN: &str = "https://cdn.discordapp.com";
 const MOST_MESSAGES: usize = 300;
 const MOST_FACES: usize = 2_000;
 const MOST_PEOPLE: usize = 100;
-pub const MOST_REACTIONS: usize = 8;
+pub const MOST_REACTIONS: f64 = 8.0;
 pub const MOST_SHOWN: usize = 5;
 pub const ASKED_FOR: usize = 10;
 
@@ -60,6 +60,25 @@ impl Emoji {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub reactions: f64,
+    pub people: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            reactions: MOST_REACTIONS,
+            people: 0.0,
+        }
+    }
+}
+
+fn fits(count: usize, most: f64) -> bool {
+    u32::try_from(count).is_ok_and(|count| f64::from(count) <= most)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reaction {
     pub emoji: Emoji,
@@ -87,6 +106,10 @@ impl Reaction {
             .collect()
     }
 
+    fn is_within(&self, limits: Limits) -> bool {
+        limits.people < 1.0 || fits(self.count, limits.people)
+    }
+
     fn is_short(&self, faces: &HashMap<u64, String>) -> bool {
         !self.asked && self.faces(faces).len() < self.count.min(MOST_SHOWN)
     }
@@ -98,8 +121,9 @@ struct Message {
 }
 
 impl Message {
-    fn is_shown(&self) -> bool {
-        self.reactions
+    fn is_shown(&self, limits: Limits) -> bool {
+        let different = self
+            .reactions
             .iter()
             .enumerate()
             .filter(|(at, reaction)| {
@@ -107,8 +131,8 @@ impl Message {
                     .iter()
                     .any(|before| before.emoji.is_drawn_as(&reaction.emoji))
             })
-            .count()
-            <= MOST_REACTIONS
+            .count();
+        fits(different, limits.reactions)
     }
 }
 
@@ -125,6 +149,7 @@ pub struct Known {
     order: VecDeque<u64>,
     faces: HashMap<u64, String>,
     on_screen: HashSet<u64>,
+    limits: Limits,
 }
 
 impl Known {
@@ -253,6 +278,10 @@ impl Known {
         reaction.people.len() != before
     }
 
+    pub fn limit(&mut self, limits: Limits) -> bool {
+        std::mem::replace(&mut self.limits, limits) != limits
+    }
+
     pub fn is_drawn(&mut self, id: u64) {
         self.on_screen.insert(id);
     }
@@ -266,19 +295,18 @@ impl Known {
     }
 
     pub fn next(&self) -> Option<Job> {
-        let (id, message, reaction) = self
-            .on_screen
-            .iter()
-            .filter_map(|id| Some((*id, self.messages.get(id)?)))
-            .filter(|(_, message)| message.is_shown())
-            .filter_map(|(id, message)| {
-                let short = message
-                    .reactions
-                    .iter()
-                    .find(|known| known.is_short(&self.faces))?;
-                Some((id, message, short))
-            })
-            .max_by_key(|(id, ..)| *id)?;
+        let (id, message, reaction) =
+            self.on_screen
+                .iter()
+                .filter_map(|id| Some((*id, self.messages.get(id)?)))
+                .filter(|(_, message)| message.is_shown(self.limits))
+                .filter_map(|(id, message)| {
+                    let short = message.reactions.iter().find(|known| {
+                        known.is_within(self.limits) && known.is_short(&self.faces)
+                    })?;
+                    Some((id, message, short))
+                })
+                .max_by_key(|(id, ..)| *id)?;
         Some(Job {
             message: id,
             emoji: reaction.emoji.clone(),
@@ -294,11 +322,12 @@ impl Known {
     pub fn faces(&self, id: u64) -> Vec<(String, Vec<&str>)> {
         self.messages
             .get(&id)
-            .filter(|message| message.is_shown())
+            .filter(|message| message.is_shown(self.limits))
             .map_or_default(|message| {
                 message
                     .reactions
                     .iter()
+                    .filter(|reaction| reaction.is_within(self.limits))
                     .map(|reaction| (reaction.emoji.key(), reaction.faces(&self.faces)))
                     .filter(|(_, faces)| !faces.is_empty())
                     .collect()

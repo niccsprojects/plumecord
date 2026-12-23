@@ -1,18 +1,28 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
-use crate::rules::{APPS, CUSTOM, ENGINES, color_switches, engine_switch};
+use crate::rules::{APPS, CUSTOM, ENGINES, color_switches, engine_id};
+use crate::sunbird::plugin::entities::Message;
+use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{
     Choice, Kind, Select, Spec, SwitchSpec, Value, get as setting,
 };
-use crate::sunbird::plugin::tweaks::take;
-use crate::{Toggle, is_on};
+use crate::sunbird::plugin::tweaks::{Held as Switch, take};
+use crate::sunbird::plugin::types::Icon;
+use crate::sunbird::plugin::ui::{
+    Action, Choice as Row, MessageAction, add_message_action, open_url,
+};
+use crate::{Hook, Toggle, is_on};
 
 const DOMAIN: &str = "domain";
 const FILE: &str = "file";
 const PROGRAMS_SWITCH: &str = "skip-file-warning";
 const ENGINE: &str = "replacementEngine";
 const ENGINE_ADDRESS: &str = "customEngineURL";
+const ENGINE_NAME: &str = "customEngineName";
+const OFF: &str = "off";
 const PATTERNS: &str = "patterns";
+const BOLD: &str = "boldUrls";
+const EVERYWHERE: &str = "highlightEmbeds";
 const TITLES: [&str; APPS.len()] = [
     "Spotify",
     "Steam",
@@ -27,6 +37,19 @@ const NO_LINKS: &str =
 
 thread_local! {
     static PROGRAMS: Cell<bool> = const { Cell::new(false) };
+    static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
+}
+
+struct Menu {
+    _row: Action,
+    _place: Switch,
+    engines: Vec<Engine>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Engine {
+    label: String,
+    id: String,
 }
 
 fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
@@ -79,15 +102,20 @@ pub fn settings() -> Vec<Spec> {
     specs.push(Spec {
         key: ENGINE.to_owned(),
         title: "Search engine".to_owned(),
-        description: Some("What selected text is searched with".to_owned()),
+        description: Some("One for the row itself, or a menu with all of them".to_owned()),
         kind: Kind::Select(Select {
-            options: ENGINES
-                .iter()
-                .map(|engine| choice(engine, engine))
-                .chain([choice(CUSTOM, "My own address")])
+            options: [choice(OFF, "Menu with all"), choice(CUSTOM, "My own")]
+                .into_iter()
+                .chain(ENGINES.iter().map(|engine| choice(engine, engine)))
                 .collect(),
-            default: ENGINES[0].to_owned(),
+            default: OFF.to_owned(),
         }),
+    });
+    specs.push(Spec {
+        key: ENGINE_NAME.to_owned(),
+        title: "Name of my own engine".to_owned(),
+        description: Some("Without one it goes by its website".to_owned()),
+        kind: Kind::Text(String::new()),
     });
     specs.push(Spec {
         key: ENGINE_ADDRESS.to_owned(),
@@ -97,10 +125,22 @@ pub fn settings() -> Vec<Spec> {
     });
     specs.push(Spec {
         key: PATTERNS.to_owned(),
-        title: "Patterns".to_owned(),
-        description: Some("One per line, like *.example.com #eb7396".to_owned()),
+        title: "URL patterns".to_owned(),
+        description: Some("A * stands for anything, the first pattern that fits counts".to_owned()),
         kind: Kind::Multiline(String::new()),
     });
+    specs.push(switch(
+        BOLD,
+        "Bold links",
+        "Links with a color are bold too",
+        false,
+    ));
+    specs.push(switch(
+        EVERYWHERE,
+        "Embeds and named links",
+        "Links in embeds and links behind other text get their color too",
+        false,
+    ));
     specs
 }
 
@@ -112,6 +152,83 @@ fn text(key: &str) -> String {
     match setting(key) {
         Value::Text(text) => text,
         _ => String::new(),
+    }
+}
+
+fn one_engine() -> Option<String> {
+    engine_id(&text(ENGINE), &text(ENGINE_ADDRESS), &text(ENGINE_NAME))
+}
+
+fn engines() -> Vec<Engine> {
+    let known = ENGINES.iter().map(|engine| Engine {
+        label: (*engine).to_owned(),
+        id: engine.to_ascii_lowercase(),
+    });
+    let own = engine_id(CUSTOM, &text(ENGINE_ADDRESS), &text(ENGINE_NAME)).map(|id| {
+        let name = text(ENGINE_NAME).trim().to_owned();
+        let host = id.split('/').nth(2).unwrap_or_default().to_owned();
+        Engine {
+            label: if name.is_empty() { host } else { name },
+            id,
+        }
+    });
+    known.chain(own).collect()
+}
+
+fn menu(engines: Vec<Engine>) -> Result<Menu, String> {
+    let row = |label: &str, icon: Option<&str>| Row {
+        label: label.to_owned(),
+        icon: icon.map(|icon| Icon::Mana(icon.to_owned())),
+        danger: false,
+    };
+    let tag = u32::from(Hook::Search);
+    let place = take(&format!("place-row-{tag}-instead-search-only"))
+        .map_err(|err| err.name().to_owned())?;
+    let action = MessageAction {
+        row: row("Search Text", Some("MagnifyingGlass")),
+        priority: 0,
+        conditional: false,
+        children: engines
+            .iter()
+            .map(|engine| row(&engine.label, None))
+            .collect(),
+    };
+    Ok(Menu {
+        _row: add_message_action(tag, &action).map_err(|err| err.name().to_owned())?,
+        _place: place,
+        engines,
+    })
+}
+
+pub fn sync_menu() {
+    let wanted = (is_on(Toggle::ReplaceGoogleSearch) && one_engine().is_none()).then(engines);
+    let current = MENU.with_borrow(|menu| menu.as_ref().map(|menu| menu.engines.clone()));
+    if wanted == current {
+        return;
+    }
+    drop(MENU.take());
+    let Some(engines) = wanted else {
+        return;
+    };
+    match menu(engines) {
+        Ok(menu) => MENU.set(Some(menu)),
+        Err(err) => write(Level::Warn, &format!("search menu: not there ({err})")),
+    }
+}
+
+pub fn search(child: Option<u32>, message: &Message) {
+    let picked = MENU.with_borrow(|menu| {
+        let at = usize::try_from(child?).ok()?;
+        Some(menu.as_ref()?.engines.get(at)?.id.clone())
+    });
+    let (Some(id), Some(text)) = (picked, message.content()) else {
+        return;
+    };
+    if let Err(err) = open_url(&format!("plumecord:search/{id}\n{text}")) {
+        write(
+            Level::Warn,
+            &format!("search menu: the search did not open ({})", err.name()),
+        );
     }
 }
 
@@ -152,15 +269,24 @@ pub fn wanted() -> Vec<String> {
         }
     }
     if is_on(Toggle::ReplaceGoogleSearch) {
-        let engine = Some(text(ENGINE)).filter(|engine| !engine.is_empty());
-        let engine = engine.as_deref().unwrap_or(ENGINES[0]);
-        wanted.extend(engine_switch(engine, &text(ENGINE_ADDRESS)));
+        wanted.extend(one_engine().map(|id| format!("search-engine-{id}")));
     }
     if is_on(Toggle::ReplyTimestamp) {
         wanted.push("reply-timestamps".to_owned());
     }
     if is_on(Toggle::UrlHighlighter) {
-        wanted.extend(color_switches(&text(PATTERNS)));
+        let colors = color_switches(&text(PATTERNS));
+        if !colors.is_empty() {
+            for (key, switch) in [
+                (BOLD, "link-colors-bold"),
+                (EVERYWHERE, "link-colors-everywhere"),
+            ] {
+                if is_set(key) {
+                    wanted.push(switch.to_owned());
+                }
+            }
+        }
+        wanted.extend(colors);
     }
     wanted
 }

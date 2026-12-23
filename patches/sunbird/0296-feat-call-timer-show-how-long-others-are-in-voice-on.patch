@@ -1,0 +1,648 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:38:55 +0100
+Subject: [PATCH] feat(call-timer): show how long others are in voice on their
+ card
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/call_timer.rs               |  21 ++
+ crates/runtime-desktop/src/lib.rs             |   9 +-
+ crates/runtime-desktop/src/members.rs         |   1 +
+ crates/runtime-desktop/src/voice_card.rs      | 188 ++++++++++++++++++
+ crates/runtime-mobile/src/patches/wasm.rs     |   1 +
+ crates/runtime/src/platform.rs                |   1 +
+ crates/runtime/src/wasm/decorations.rs        |   4 +-
+ crates/sigs/src/locate.rs                     |  14 ++
+ crates/sigs/src/locate/voice_card.rs          | 103 ++++++++++
+ crates/sigs/src/located.rs                    |   4 +
+ plugins/Cargo.lock                            |   2 +-
+ plugins/call-timer/Cargo.toml                 |   2 +-
+ plugins/call-timer/src/lib.rs                 |  42 +++-
+ 13 files changed, 385 insertions(+), 7 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/voice_card.rs
+ create mode 100644 crates/sigs/src/locate/voice_card.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/call_timer.rs b/crates/plugin-harness/tests/plugins/call_timer.rs
+index c7426198..2beeaba0 100644
+--- a/crates/plugin-harness/tests/plugins/call_timer.rs
++++ b/crates/plugin-harness/tests/plugins/call_timer.rs
+@@ -1,3 +1,7 @@
++use phoenix_runtime::{
++   Decoration,
++   voice,
++};
+ use plugin_harness::{
+    Change,
+    scenario,
+@@ -131,3 +135,20 @@ scenario!(minutes_only_when_seconds_are_hidden, |app| {
+ 
+    assert_eq!(app.panel().expect("the timer is drawn").title, "00:00");
+ });
++
++fn on_card(app: &plugin_harness::App, user: u64) -> Vec<String> {
++   app.decorations(Decoration::VoiceCard, user)
++      .iter()
++      .map(|drawn| drawn.text())
++      .collect()
++}
++
++scenario!(others_show_their_time_on_their_card, |app| {
++   voice::update(r#"{"user_id":"77001","channel_id":"500"}"#);
++
++   let drawn = on_card(app, 77_001);
++   assert!(drawn[0].starts_with("In voice for 00:0"), "{drawn:?}");
++   assert!(on_card(app, 77_002).is_empty(), "nobody knows this one");
++   app.setting("showInHoverCard").switch(false);
++   assert!(on_card(app, 77_001).is_empty());
++});
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 2def4ac9..1871afcf 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -183,6 +183,8 @@ mod user_panel;
+ #[cfg(windows)]
+ mod voice_line;
+ #[cfg(windows)]
++mod voice_card;
++#[cfg(windows)]
+ mod message_folds;
+ mod user_settings;
+ mod vencord_import;
+@@ -646,6 +648,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("voice_line", || voice_line::install(&image, &ix));
+    #[cfg(windows)]
++   feature("voice_card", || voice_card::install(&image, &ix));
++   #[cfg(windows)]
+    feature("message_folds", || message_folds::install(&image, &ix));
+    if X86_CODE {
+       views::install(&ix);
+@@ -2023,8 +2027,10 @@ impl Platform for Desktop {
+          Decoration::ReactionPill => reaction_pills::ready(),
+          #[cfg(windows)]
+          Decoration::ProfileSection => profile_card::ready(),
++         #[cfg(windows)]
++         Decoration::VoiceCard => voice_card::ready(),
+          #[cfg(not(windows))]
+-         Decoration::ReactionPill | Decoration::ProfileSection => false,
++         Decoration::ReactionPill | Decoration::ProfileSection | Decoration::VoiceCard => false,
+          #[cfg(windows)]
+          Decoration::MessageToolbar => {
+             hover_actions::ready() && context_menu::removes_rows()
+@@ -2104,6 +2110,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
+       | Decoration::MessageTime => accessories::redecorate(id),
+       Decoration::ServerTooltip => server_tooltip::redecorate(id),
+       Decoration::MemberListHeader => member_header::redecorate(id),
++      Decoration::VoiceCard => accessories::invalidate_discord_windows(),
+       #[cfg(windows)]
+       Decoration::ProfileSection => profile_card::redecorate(id),
+       #[cfg(windows)]
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index c0af34ce..90633011 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -140,6 +140,7 @@ impl Place {
+          | Decoration::ReactionPill
+          | Decoration::MessageEmbed
+          | Decoration::MessageNote
++         | Decoration::VoiceCard
+          | Decoration::MemberListHeader
+          | Decoration::ProfileSection => None,
+       }
+diff --git a/crates/runtime-desktop/src/voice_card.rs b/crates/runtime-desktop/src/voice_card.rs
+new file mode 100644
+index 00000000..84b1032a
+--- /dev/null
++++ b/crates/runtime-desktop/src/voice_card.rs
+@@ -0,0 +1,188 @@
++use std::{
++   cell::Cell,
++   ffi::c_void,
++   sync::{
++      LazyLock,
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         AtomicU64,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::Decoration;
++
++type ChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
++type ModelFn = unsafe extern "C" fn(*mut Model, *const Key, usize) -> *mut Model;
++
++#[derive(Clone, Copy)]
++#[repr(C)]
++struct Key {
++   user: u64,
++   rest: [u64; 2],
++}
++
++#[repr(C)]
++struct Model {
++   activities: [usize; 3],
++   apps:       [usize; 3],
++   key:        Key,
++   streams:    bool,
++   watching:   u8,
++   asked:      u8,
++}
++
++const NO_CARD: usize = usize::MAX;
++const NONE: u8 = u8::MAX;
++const EMPTY: [usize; 3] = [0, 8, 0];
++
++static MODEL: OnceLock<ModelFn> = OnceLock::new();
++static CHILD: OnceLock<ChildFn> = OnceLock::new();
++static TOLD: AtomicBool = AtomicBool::new(false);
++
++thread_local! {
++   static USER: Cell<Option<u64>> = const { Cell::new(None) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::VOICE_CARD.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("voice card: {err}, plugins add nothing to it");
++         return;
++      },
++   };
++   // SAFETY: runs from `prepare` before Discord's threads, and `child` takes
++   // the card and its header and returns the card.
++   let Some(orig) = (unsafe {
++      crate::hook_call::<ChildFn>(image, found.site, child as *const () as usize, "voice card")
++   }) else {
++      return;
++   };
++   let _ = CHILD.set(orig);
++   // SAFETY: as above, with the model's arguments, its return slot first.
++   if let Some(orig) = unsafe {
++      crate::hook::<ModelFn>(
++         image,
++         found.model,
++         model as *const () as usize,
++         "voice card: model hook failed",
++      )
++   } {
++      let _ = MODEL.set(orig);
++      log::info!("voice card: hooked the card @ {:#x}", found.site);
++   }
++}
++
++pub fn ready() -> bool {
++   MODEL.get().is_some() && crate::voice_line::ready()
++}
++
++fn text(user: u64) -> String {
++   if !phoenix_runtime::wasm_decorates(Decoration::VoiceCard) {
++      return String::new();
++   }
++   phoenix_runtime::wasm_try_decorate(Decoration::VoiceCard, user)
++      .unwrap_or_default()
++      .iter()
++      .map(phoenix_runtime::Rendered::text)
++      .filter(|text| !text.is_empty())
++      .collect::<Vec<_>>()
++      .join(" ")
++}
++
++unsafe extern "C" fn model(out: *mut Model, key: *const Key, store: usize) -> *mut Model {
++   // SAFETY: Discord's own arguments.
++   let out = unsafe { MODEL.wait()(out, key, store) };
++   if out.is_null() || key.is_null() {
++      return out;
++   }
++   // SAFETY: `key` is the live one of this call, and `out` the slot the model
++   // was just written to, of which only the first word is set for no card.
++   unsafe {
++      let key = key.read_unaligned();
++      USER.set(Some(key.user));
++      let none = (&raw const (*out).activities)
++         .cast::<usize>()
++         .read_unaligned()
++         == NO_CARD;
++      if none && std::panic::catch_unwind(|| !text(key.user).is_empty()).unwrap_or(false) {
++         out.write_unaligned(Model {
++            activities: EMPTY,
++            apps: EMPTY,
++            key,
++            streams: false,
++            watching: NONE,
++            asked: NONE,
++         });
++      }
++   }
++   out
++}
++
++unsafe extern "C" fn child(card: *mut c_void, header: *mut c_void) -> *mut c_void {
++   let orig = *CHILD.wait();
++   // SAFETY: Discord's own arguments.
++   let card = unsafe { orig(card, header) };
++   if card.is_null() {
++      return card;
++   }
++   std::panic::catch_unwind(|| {
++      let text = text(USER.get()?);
++      if text.is_empty() {
++         return None;
++      }
++      let node = crate::voice_line::node(&text)?;
++      if !TOLD.swap(true, Ordering::Relaxed) {
++         log::info!("voice card: drew a line on a card, told once");
++      }
++      keep_time();
++      // SAFETY: `card` is what Discord's `child` just returned, and `node` a
++      // fresh one it takes.
++      Some(unsafe { orig(card, node) })
++   })
++   .ok()
++   .flatten()
++   .unwrap_or(card)
++}
++
++static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
++static DRAWN: AtomicU64 = AtomicU64::new(0);
++static TICKING: AtomicBool = AtomicBool::new(false);
++const TICK: Duration = Duration::from_millis(750);
++const REDRAW: Duration = Duration::from_millis(250);
++
++fn now() -> u64 {
++   u64::try_from(ORIGIN.elapsed().as_millis()).unwrap_or(u64::MAX)
++}
++
++fn keep_time() {
++   DRAWN.store(now(), Ordering::Release);
++   if TICKING.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   let ticking = std::thread::Builder::new()
++      .name("sunbird-voice-card".to_owned())
++      .spawn(|| {
++         loop {
++            std::thread::sleep(TICK);
++            let asked = now();
++            crate::accessories::invalidate_discord_windows();
++            std::thread::sleep(REDRAW);
++            if DRAWN.load(Ordering::Acquire) < asked {
++               break;
++            }
++         }
++         TICKING.store(false, Ordering::Release);
++      });
++   if ticking.is_err() {
++      TICKING.store(false, Ordering::Release);
++   }
++}
+diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
+index dd90bed3..222026e8 100644
+--- a/crates/runtime-mobile/src/patches/wasm.rs
++++ b/crates/runtime-mobile/src/patches/wasm.rs
+@@ -166,6 +166,7 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
+       | Decoration::MessageTime
+       | Decoration::MessageEmbed
+       | Decoration::MessageNote
++      | Decoration::VoiceCard
+       | Decoration::MessageText => None,
+    }
+ }
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index f3f351bf..e37495b1 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -578,6 +578,7 @@ pub enum Decoration {
+    MessageTime,
+    MessageEmbed,
+    MessageNote,
++   VoiceCard,
+ }
+ 
+ /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index dc1f8e3c..4fe094e5 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -43,7 +43,7 @@ struct Registration {
+ static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+ /// Registrations per [`Decoration`], read on Discord's render paths without
+ /// the lock.
+-static COUNTS: [AtomicUsize; 22] = [const { AtomicUsize::new(0) }; 22];
++static COUNTS: [AtomicUsize; 23] = [const { AtomicUsize::new(0) }; 23];
+ 
+ const fn slot(decoration: Decoration) -> usize {
+    match decoration {
+@@ -69,6 +69,7 @@ const fn slot(decoration: Decoration) -> usize {
+       Decoration::MessageEmbed => 19,
+       Decoration::MessageNote => 20,
+       Decoration::ProfileName => 21,
++      Decoration::VoiceCard => 22,
+    }
+ }
+ 
+@@ -98,6 +99,7 @@ pub fn named(name: &str) -> Option<Decoration> {
+       "message-time" => Decoration::MessageTime,
+       "message-embed" => Decoration::MessageEmbed,
+       "message-note" => Decoration::MessageNote,
++      "voice-card" => Decoration::VoiceCard,
+       _ => return None,
+    })
+ }
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index e7453620..124ca0f9 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -150,6 +150,8 @@ pub mod user_panel;
+ #[cfg(desktop_locators)]
+ pub mod voice_panel;
+ #[cfg(desktop_locators)]
++pub mod voice_card;
++#[cfg(desktop_locators)]
+ pub mod message_folds;
+ pub mod vec_push;
+ #[cfg(desktop_locators)]
+@@ -2042,6 +2044,18 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "voice card",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = voice_card::voice_card(ix)?;
++         hookable(ix, found.model).map(|model| format!("model {model}, header {:#x}", found.site))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "voice panel",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/voice_card.rs b/crates/sigs/src/locate/voice_card.rs
+new file mode 100644
+index 00000000..6a6ad00c
+--- /dev/null
++++ b/crates/sigs/src/locate/voice_card.rs
+@@ -0,0 +1,103 @@
++use std::collections::BTreeSet;
++
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Mnemonic,
++};
++
++use super::voice_panel::calls;
++use crate::{
++   Found,
++   index::{
++      Index,
++      Isa,
++      LITERAL_REACH,
++   },
++   one,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct VoiceCard {
++   pub model: usize,
++   pub site:  usize,
++}
++
++const CARD_ID: &[u8] = b"stream-hover-card";
++const HEADER_TEXT: &[u8] = b"voice-user-header-text";
++const COMPARE_REACH: usize = 0x18;
++
++pub fn voice_card(ix: &Index<'_>) -> Found<VoiceCard> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the voice card is only known on Windows".to_owned());
++   }
++   let draw = ix.literal(b"voice-user-popout-card").one("voice card")?;
++   let header = ix
++      .text(HEADER_TEXT)
++      .into_iter()
++      .flat_map(|hit| {
++         let loads = ix.loads_of(hit.saturating_sub(LITERAL_REACH)..hit + 1);
++         loads.into_iter().filter(move |&(_, target)| target == hit)
++      })
++      .map(|(site, _)| site)
++      .filter(|site| (draw.start..draw.end).contains(site))
++      .max()
++      .ok_or("the voice card has no header text")?;
++   let calls = calls(ix, header)?;
++   let targets = calls.iter().map(|call| call.target).collect::<Vec<_>>();
++   let site = calls[last_of_run(&targets).ok_or("the voice card adds no header")?].at;
++
++   let shared = ix
++      .literal(CARD_ID)
++      .iter()
++      .filter(|func| func.start != draw.start)
++      .map(|func| func.calls().into_iter().collect::<BTreeSet<_>>())
++      .reduce(|both, calls| &both & &calls)
++      .unwrap_or_default();
++   let models = shared
++      .into_iter()
++      .filter(|&callee| {
++         let sites = ix.call_sites(callee);
++         (2..=8).contains(&sites.len()) && sites.iter().all(|&site| told_apart(ix, site))
++      })
++      .collect::<Vec<_>>();
++   Ok(VoiceCard {
++      model: one("voice card model", &models)?,
++      site,
++   })
++}
++
++fn last_of_run(targets: &[usize]) -> Option<usize> {
++   let start = targets
++      .windows(3)
++      .position(|calls| calls.iter().all(|call| *call == calls[0]))?;
++   let run = targets[start..]
++      .iter()
++      .take_while(|target| **target == targets[start])
++      .count();
++   Some(start + run - 1)
++}
++
++fn told_apart(ix: &Index<'_>, site: usize) -> bool {
++   let Some(code) = ix.image.read(site, COMPARE_REACH) else {
++      return false;
++   };
++   Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE)
++      .iter()
++      .any(|insn| {
++         insn.mnemonic() == Mnemonic::Cmp
++            && insn.op_count() == 2
++            && insn.try_immediate(1).is_ok_and(|value| value == u64::MAX)
++      })
++}
++
++#[cfg(test)]
++mod tests {
++   use super::last_of_run;
++
++   #[test]
++   fn the_header_is_the_last_of_the_like_calls() {
++      assert_eq!(last_of_run(&[1, 2, 3, 3, 3, 4]), Some(4));
++      assert_eq!(last_of_run(&[1, 2, 3, 3, 4]), None);
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index a72b16ff..f0c1c740 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -804,6 +804,8 @@ pub static BLOCKED_MESSAGE: Locator<usize> =
+    Locator::new("message_folds::blocked_message", |ix| {
+       locate::message_folds::blocked_message(ix)
+    });
++pub static VOICE_CARD: Locator<locate::voice_card::VoiceCard> =
++   Locator::new("voice_card::voice_card", |ix| locate::voice_card::voice_card(ix));
+ pub static VOICE_PANEL: Locator<locate::voice_panel::VoicePanel> =
+    Locator::new("voice_panel::voice_panel", |ix| {
+       locate::voice_panel::voice_panel(ix)
+@@ -1145,6 +1147,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &VOICE_PANEL,
+    #[cfg(windows)]
++   &VOICE_CARD,
++   #[cfg(windows)]
+    &BLOCKED_MESSAGE,
+    #[cfg(windows)]
+    &VOICE_PLAYER,
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 80b13f68..f322b50e 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -70,7 +70,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "call-timer"
+-version = "0.5.1"
++version = "0.6.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/call-timer/Cargo.toml b/plugins/call-timer/Cargo.toml
+index 4b5a6313..2db0e506 100644
+--- a/plugins/call-timer/Cargo.toml
++++ b/plugins/call-timer/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "call-timer"
+-version           = "0.5.1"
++version           = "0.6.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/call-timer/src/lib.rs b/plugins/call-timer/src/lib.rs
+index 2cf496fb..be22d4ba 100644
+--- a/plugins/call-timer/src/lib.rs
++++ b/plugins/call-timer/src/lib.rs
+@@ -21,9 +21,13 @@ use sunbird::plugin::{
+       take,
+    },
+    ui::{
++      Decorator,
+       Panel,
++      Piece,
++      Rendered,
+       UserPanel,
+       add_user_panel,
++      decorate,
+    },
+ };
+ use sunbird_sdk::Event;
+@@ -47,16 +51,25 @@ struct Options {
+       default = true
+    )]
+    show_seconds: bool,
++   #[setting(
++      key = "showInHoverCard",
++      title = "Time on other people",
++      description = "Point at someone in a voice channel to see how long they have been there",
++      default = true
++   )]
++   hover_card:   bool,
+ }
+ 
+ const CALL: &str = "sunbird:voice";
+ const LINE: &str = "voice-line";
++const CARD: &str = "voice-card";
+ 
+ #[derive(Default)]
+ struct State {
+    hooks:   Vec<Subscription>,
+    panel:   Option<UserPanel>,
+    line:    Option<Held>,
++   card:    Option<Decorator>,
+    channel: Option<u64>,
+    /// When you joined, 0 outside a call. A tick loop stops once it no longer
+    /// matches.
+@@ -91,6 +104,11 @@ fn drawn(state: &State) -> Panel {
+ }
+ 
+ fn adopt(state: &mut State, options: &Options) {
++   if !options.hover_card {
++      state.card = None;
++   } else if state.card.is_none() {
++      state.card = decorate(0, CARD, 0).ok();
++   }
+    state.human = options.format == Format::Human;
+    state.seconds = options.show_seconds;
+ }
+@@ -113,7 +131,11 @@ async fn tick(since: u64) {
+ }
+ 
+ fn call() -> Option<(u64, u64)> {
+-   let call = Value::parse(&storage::get(CALL)?)?;
++   call_at(CALL)
++}
++
++fn call_at(key: &str) -> Option<(u64, u64)> {
++   let call = Value::parse(&storage::get(key)?)?;
+    Some((
+       call.get("channel_id")?.unsigned()?,
+       call.get("since")?.unsigned()?,
+@@ -143,8 +165,8 @@ struct CallTimer;
+    platform: "desktop",
+    settings: Options,
+    grants: [gateway],
+-   description: "Shows how long you have been in a voice call, under the channel in Discord's voice panel",
+-   version: "0.5.1",
++   description: "Shows how long you have been in a voice call, under the channel in Discord's voice panel, and others on their hover card",
++   version: "0.6.0",
+    author: "pieter0101",
+ )]
+ impl Plugin for CallTimer {
+@@ -174,6 +196,20 @@ impl Plugin for CallTimer {
+       }
+    }
+ 
++   fn render(_tag: u32, user: u64) -> Option<Rendered> {
++      let (_, since) = call_at(&format!("{CALL}:{user}"))?;
++      let (human, seconds) = STATE.with_borrow(|state| (state.human, state.seconds));
++      let time = clock::elapsed(now().saturating_sub(since), human, seconds);
++      Some(Rendered {
++         pieces: vec![Piece {
++            text:  format!("In voice for {time}"),
++            color: None,
++            icons: vec![],
++         }],
++         tint:   None,
++      })
++   }
++
+    async fn setting_changed(_key: OptionsKey, options: Options) {
+       let since = STATE.with_borrow_mut(|state| {
+          adopt(state, &options);

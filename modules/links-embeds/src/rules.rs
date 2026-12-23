@@ -1,7 +1,8 @@
 pub const APPS: [&str; 7] = [
     "spotify", "steam", "epic", "tidal", "itunes", "vrcx", "telegram",
 ];
-pub const ENGINES: [&str; 11] = [
+pub const ENGINES: [&str; 12] = [
+    "Google",
     "DuckDuckGo",
     "Brave",
     "Bing",
@@ -11,29 +12,27 @@ pub const ENGINES: [&str; 11] = [
     "Reddit",
     "Wikipedia",
     "Startpage",
-    "Ecosia",
     "Kagi",
+    "Ecosia",
 ];
 pub const CUSTOM: &str = "custom";
 pub const TIP_MAX: usize = 300;
 const MOST_COLORS: usize = 50;
 const PATTERN_MAX: usize = 200;
 const RGB_DIGITS: usize = 6;
+const PLAIN: &str = "eb7396";
 const HIDDEN: &str = "(spoiler)";
 
 #[must_use]
 pub fn color_switches(lines: &str) -> Vec<String> {
     let mut switches = Vec::new();
     for line in lines.lines() {
-        let Some((pattern, color)) = line.trim().rsplit_once(char::is_whitespace) else {
-            continue;
-        };
-        let pattern = pattern.trim();
-        let Some(rgb) = color.strip_prefix('#').filter(|rgb| {
+        let line = line.trim();
+        let (pattern, last) = line.rsplit_once(char::is_whitespace).unwrap_or(("", line));
+        let color = last.strip_prefix('#').filter(|rgb| {
             rgb.len() == RGB_DIGITS && rgb.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) else {
-            continue;
-        };
+        });
+        let (pattern, rgb) = color.map_or((line, PLAIN), |rgb| (pattern.trim(), rgb));
         if pattern.is_empty() || pattern.len() > PATTERN_MAX {
             continue;
         }
@@ -49,16 +48,16 @@ pub fn color_switches(lines: &str) -> Vec<String> {
 }
 
 #[must_use]
-pub fn engine_switch(engine: &str, address: &str) -> Option<String> {
+pub fn engine_id(engine: &str, address: &str, name: &str) -> Option<String> {
     if engine == CUSTOM {
         let address = address.trim();
         return address
             .starts_with("https://")
-            .then(|| format!("search-engine-{address}"));
+            .then(|| format!("{address} {name}").trim().to_owned());
     }
     ENGINES
         .contains(&engine)
-        .then(|| format!("search-engine-{}", engine.to_ascii_lowercase()))
+        .then(|| engine.to_ascii_lowercase())
 }
 
 fn token(text: &str) -> Option<(usize, &str)> {

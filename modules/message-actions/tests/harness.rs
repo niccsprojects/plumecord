@@ -38,13 +38,17 @@ fn opens_profile(app: &App, profile: &Value) {
     let _: Value = app.reads(Read::Profile { user: HER }, profile);
 }
 
+const LINKS: &str = "Copy Status Link";
+const COPY_MENTION: &str = "Copy User Mention";
+const COLORS: &str = "Copy Profile Colors";
+
 fn rows(app: &App) -> Vec<String> {
-    let row = app.menu_row(MenuTarget::User, "Copy");
+    let row = app.menu_row(MenuTarget::User, LINKS);
     row.rows(HER).into_iter().map(|(_, label)| label).collect()
 }
 
 fn press(app: &App, label: &str) {
-    let row = app.menu_row(MenuTarget::User, "Copy");
+    let row = app.menu_row(MenuTarget::User, LINKS);
     let (at, _) = row
         .rows(HER)
         .into_iter()
@@ -55,7 +59,7 @@ fn press(app: &App, label: &str) {
 
 scenario!(starts_with_nothing_held, |app| {
     assert_eq!(app.tweaks(), []);
-    assert!(!app.has_menu_row(MenuTarget::User, "Copy"));
+    assert!(!app.has_menu_row(MenuTarget::User, COPY_MENTION));
 });
 
 scenario!(search_results_get_plumecords_rows, |app| {
@@ -71,7 +75,7 @@ scenario!(missing_search_menu_keeps_the_rest, |app| {
     app.setting("FullSearchContext").switch(true);
     app.setting("CopyUserMention").switch(true);
     assert_eq!(app.tweaks(), []);
-    assert!(app.has_menu_row(MenuTarget::User, "Copy"));
+    assert!(app.has_menu_row(MenuTarget::User, COPY_MENTION));
     assert!(
         app.stored()
             .contains("the menu of search results was not found")
@@ -80,53 +84,45 @@ scenario!(missing_search_menu_keeps_the_rest, |app| {
 
 scenario!(copy_mention_copies_markup, |app| {
     app.setting("CopyUserMention").switch(true);
-    assert_eq!(rows(app), ["Copy mention", "Copy profile link"]);
-
-    press(app, "Copy mention");
-    press(app, "Copy profile link");
-    assert_eq!(app.copied(), ["<@420>", "https://discord.com/users/420"]);
+    app.menu_row(MenuTarget::User, COPY_MENTION).press(HER);
+    assert_eq!(app.copied(), ["<@420>"]);
     assert_eq!(app.requests(), []);
 
     app.setting("CopyUserMention").switch(false);
-    assert!(!app.has_menu_row(MenuTarget::User, "Copy"));
+    assert!(!app.has_menu_row(MenuTarget::User, COPY_MENTION));
 });
 
-scenario!(copy_submenu_lists_only_what_applies, |app| {
-    for toggle in ["CopyUserMention", "CopyStatusUrls", "CopyProfileColors"] {
-        app.setting(toggle).switch(true);
-    }
-    watching(app, "Watch");
+scenario!(profile_colors_are_always_offered, |app| {
+    app.setting("CopyProfileColors").switch(true);
+    let row = app.menu_row(MenuTarget::User, COLORS);
+    row.press(HER);
+    assert_eq!(app.toasts(), ["No profile colors found!"]);
+    assert_eq!(app.copied(), Vec::<String>::new());
+    assert!(
+        !app.menu_row(MenuTarget::User, "Copy Server Profile Colors")
+            .shown_on(HER)
+    );
+
     opens_profile(
         app,
         &json!({ "user_profile": { "theme_colors": [0x12_3456, 0xff] } }),
     );
+    row.press(HER);
     assert_eq!(
-        rows(app),
-        [
-            "Copy mention",
-            "Copy profile link",
-            "Copy link: Watch",
-            "Copy profile colors",
-        ]
+        app.copied(),
+        ["Primary-color #123456, Secondary-Color #0000ff"]
     );
-
-    press(app, "Copy profile colors");
-    assert_eq!(app.copied(), ["#123456, #0000ff"]);
-
-    opens_profile(app, &json!({ "user_profile": { "theme_colors": null } }));
-    app.setting("CopyUserMention").switch(false);
-    assert_eq!(rows(app), ["Copy profile link", "Copy link: Watch"]);
 });
 
-scenario!(copy_submenu_hides_with_nothing_to_copy, |app| {
+scenario!(status_links_show_only_with_buttons, |app| {
     app.setting("CopyStatusUrls").switch(true);
-    app.setting("CopyProfileColors").switch(true);
-    let row = app.menu_row(MenuTarget::User, "Copy");
+    let row = app.menu_row(MenuTarget::User, LINKS);
     assert!(!row.shown_on(HER));
 
     watching(app, "Watch");
     assert!(row.shown_on(HER));
     assert!(!row.shown_on(HER + 1));
+    assert_eq!(rows(app), ["Watch"]);
 
     app.event(
         "PRESENCE_UPDATE",
@@ -142,13 +138,13 @@ scenario!(status_links_are_asked_once, |app| {
     let _ = rows(app);
     assert_eq!(app.requests(), [], "opening the menu asks nothing");
 
-    press(app, "Copy link: Watch");
-    press(app, "Copy link: Watch");
+    press(app, "Watch");
+    press(app, "Watch");
     assert_eq!(app.copied(), [LINK, LINK]);
     assert_eq!(app.requests(), [link_request()]);
 
     watching(app, "Watch the next one");
-    press(app, "Copy link: Watch the next one");
+    press(app, "Watch the next one");
     app.elapse(Duration::from_secs(2));
     assert_eq!(app.requests().len(), 2, "a new activity has a new link");
 });
@@ -157,9 +153,9 @@ scenario!(refused_status_link_is_not_asked_again, |app| {
     app.setting("CopyStatusUrls").switch(true);
     app.reply(link_request(), 404);
     watching(app, "Watch");
-    press(app, "Copy link: Watch");
+    press(app, "Watch");
     app.elapse(Duration::from_secs(5));
-    press(app, "Copy link: Watch");
+    press(app, "Watch");
     assert_eq!(app.requests().len(), 1);
     assert_eq!(app.copied(), Vec::<String>::new());
     assert_eq!(app.toasts().len(), 2);
@@ -173,12 +169,12 @@ scenario!(status_link_that_is_no_web_link_is_not_copied, |app| {
         &json!({ "button_urls": ["javascript:alert(1)"] }),
     );
     watching(app, "Watch");
-    press(app, "Copy link: Watch");
+    press(app, "Watch");
     assert_eq!(app.copied(), Vec::<String>::new());
 });
 
 const CDN: &str = "https://cdn.discordapp.com/";
-const EXPORT: &str = "Export message";
+const EXPORT: &str = "Export Message";
 const DOWNLOAD: &str = "Download all attachments";
 const COPY: &str = "Copy File Contents";
 
@@ -216,6 +212,14 @@ scenario!(message_is_exported_where_picked, |app| {
     assert!(text.ends_with("someone: hello"), "{text}");
     assert!(app.proposed()[0].starts_with("message-9-"));
     assert_eq!(app.toasts().len(), 1);
+    assert_eq!(app.folders(), std::slice::from_ref(&path));
+
+    app.setting("openFileAfterExport").switch(false);
+    let path = picks(app, "message.txt");
+    app.action_labeled(EXPORT)
+        .press(&Message::new(9).saying("hello"));
+    assert!(taken(&path).is_some());
+    assert_eq!(app.folders().len(), 1);
 });
 
 scenario!(download_takes_media_until_every_type_is_on, |app| {
@@ -225,7 +229,11 @@ scenario!(download_takes_media_until_every_type_is_on, |app| {
     let mixed = Message::new(9).file("CON.png").file("tool.exe");
     assert!(row.shown_on(&mixed));
     assert!(!row.shown_on(&Message::new(9)));
-    assert!(!row.shown_on(&Message::new(9).file("tool.exe")));
+    let tool = Message::new(9).file("tool.exe");
+    assert!(row.shown_on(&tool));
+    row.press(&tool);
+    assert!(app.toasts()[0].starts_with("Only images and videos"));
+    assert!(app.proposed().is_empty());
 
     let path = picks(app, "one.png");
     row.press(&mixed);
@@ -241,7 +249,8 @@ scenario!(download_takes_media_until_every_type_is_on, |app| {
     assert_eq!(app.proposed(), ["_CON.png", "attachments-9.zip"]);
 
     app.setting("downloadAllFileTypes").switch(false);
-    assert!(!row.shown_on(&Message::new(9).file("tool.exe")));
+    row.press(&tool);
+    assert_eq!(app.proposed().len(), 2);
 });
 
 scenario!(download_keeps_what_worked, |app| {
@@ -538,9 +547,38 @@ scenario!(message_of_another_channel_waits_for_it_to_load, |app| {
         app.toasts()
             .last()
             .unwrap()
-            .contains("reopen their channels")
+            .contains("as you open their channels")
     );
     assert!(!gone(&opens_channel(app, &[&message]), 50));
+});
+
+fn around(channel: u64, id: u64) -> Api {
+    Api::Other {
+        method: Method::Get,
+        path: format!("/channels/{channel}/messages?around={id}&limit=1"),
+    }
+}
+
+scenario!(message_hidden_before_a_restart_is_loaded_again, |app| {
+    app.setting("HideMessages").switch(true);
+    let chat = app.dm();
+    let open = chat.open().id();
+    let message = Message::new(50).in_channel(open).saying("spoiler");
+    row(app, "Hide message").press(&message);
+    app.restart();
+    let _ = chat.open();
+    let _ = app.took();
+    app.answer(around(open, 50), 200, &json!([json_of(&message)]));
+
+    app.setting("showHidden").press();
+    app.elapse(Duration::from_secs(3));
+
+    let taken = app.took();
+    assert_eq!(taken[0].id(), Some(50));
+    assert_eq!(taken[0].content(), "spoiler");
+    assert_eq!(app.requests().len(), 1, "one request for one message");
+    app.elapse(Duration::from_secs(10));
+    assert_eq!(app.requests().len(), 1);
 });
 
 scenario!(deleted_message_is_not_brought_back, |app| {
@@ -748,6 +786,7 @@ fn replying(id: u64, to: u64) -> Value {
     let mut reply = json_of(&Message::new(id).saying("yes"));
     reply["message_reference"] = json!({ "message_id": to.to_string(), "channel_id": "1" });
     reply["referenced_message"] = json_of(&Message::new(to));
+    reply["type"] = json!(19);
     reply
 }
 
@@ -777,6 +816,19 @@ scenario!(jump_button_hides_without_replies, |app| {
     assert!(jump.shown_on(&Message::new(90)));
     jump.press(&Message::new(90));
     assert_eq!(app.toasts(), ["No reply among the loaded messages"]);
+});
+
+scenario!(only_a_reply_counts_as_one, |app| {
+    app.setting("FindReply").switch(true);
+    let jump = row(app, "Jump to reply");
+    for (id, kind) in [(80, 6), (81, 0), (82, 21)] {
+        let mut notice = replying(id, 50);
+        notice["type"] = json!(kind);
+        app.event("MESSAGE_CREATE", &notice);
+        assert!(!jump.shown_on(&Message::new(50)), "type {kind}");
+    }
+    app.event("MESSAGE_CREATE", &replying(83, 50));
+    assert!(jump.shown_on(&Message::new(50)));
 });
 
 scenario!(find_reply_is_unavailable_without_the_jump, |app| {
@@ -809,7 +861,7 @@ scenario!(unfurl_adds_the_embed_locally, |app| {
         &json!({ "embeds": [preview("https://example.com/a")] }),
     );
     let message = Message::new(50).saying("see https://example.com/a");
-    let show = row(app, "Show embed");
+    let show = row(app, "Show Embed");
     assert!(!show.shown_on(&Message::new(51).saying("no link")));
     assert!(show.shown_on(&message));
     assert_eq!(app.requests(), [], "a menu asks nothing");
@@ -829,11 +881,11 @@ scenario!(unfurl_is_one_request_per_press, |app| {
         &json!({ "embeds": [preview("https://b.example/")] }),
     );
     let message = Message::new(50).saying("https://a.example/ https://b.example/");
-    row(app, "Show embed").press(&message);
+    row(app, "Show Embed").press(&message);
     assert_eq!(app.requests(), [], "no link picked");
 
     app.pick(1);
-    row(app, "Show embed").press(&message);
+    row(app, "Show Embed").press(&message);
     app.elapse(Duration::from_secs(30));
     assert_eq!(app.requests().len(), 1);
     app.gateway(Event::MessageCreate, &message);
@@ -845,14 +897,55 @@ scenario!(unfurl_waits_when_discord_says_so, |app| {
     app.setting("ShowMessageEmbeds").switch(true);
     app.answer(unfurl(), 429, &json!({ "retry_after": 60.0 }));
     let message = Message::new(50).saying("https://a.example/");
-    row(app, "Show embed").press(&message);
-    row(app, "Show embed").press(&message);
+    row(app, "Show Embed").press(&message);
+    row(app, "Show Embed").press(&message);
     assert_eq!(app.requests().len(), 1);
     assert_eq!(app.toasts().len(), 2);
     assert!(app.edited().is_none());
 });
 
-const MENTION: u32 = 26;
+scenario!(show_embed_takes_the_clicked_link, |app| {
+    app.setting("ShowMessageEmbeds").switch(true);
+    app.answer(
+        unfurl(),
+        200,
+        &json!({ "embeds": [preview("https://b.example/")] }),
+    );
+    let on = |url: &str, is_image| {
+        Message::new(50)
+            .saying("https://a.example/ https://b.example/")
+            .clicked(url, is_image)
+    };
+    let show = row(app, "Show Embed");
+    assert_eq!(show.place(), "before-link".parse().ok());
+    assert!(!show.shown_on(&on("https://b.example/a.png", true)));
+
+    show.press(&on("https://b.example/", false));
+    let edited = app.edited().expect("the message gets its preview");
+    assert_eq!(edited.embeds(), [preview("https://b.example/")]);
+});
+
+scenario!(remove_embed_takes_off_the_clicked_links_preview, |app| {
+    app.setting("ShowMessageEmbeds").switch(true);
+    let message = || {
+        Message::new(50)
+            .saying("https://x.com/a https://b.example/")
+            .preview("https://twitter.com/a")
+            .preview("https://b.example/")
+    };
+    let remove = row(app, "Remove Embed");
+    assert!(!remove.shown_on(&message()));
+    assert!(!remove.shown_on(&message().clicked("https://c.example/", false)));
+
+    let on = message().clicked("https://x.com/a", false);
+    assert!(remove.shown_on(&on) && !row(app, "Show Embed").shown_on(&on));
+    remove.press(&on);
+    let edited = app.edited().expect("the message loses its preview");
+    assert_eq!(edited.embeds(), [json!({ "url": "https://b.example/" })]);
+    assert_eq!(app.requests(), []);
+});
+
+const MENTION: u32 = 29;
 
 scenario!(mention_button_types_the_mention, |app| {
     assert!(app.hover_button("Mention").is_none());
@@ -961,8 +1054,7 @@ scenario!(buttons_over_messages_keep_one_order, |app| {
         );
         assert_eq!(
             app.hover_bar(&Message::new(51).file("tool.exe")),
-            ["Hide message", "Hide media", "Mention"],
-            "no image or video to save"
+            ["Hide message", "Hide media", "Mention", DOWNLOAD]
         );
         assert_eq!(
             app.hover_bar(&Message::new(51)),

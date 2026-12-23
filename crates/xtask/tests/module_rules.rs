@@ -13,7 +13,7 @@ mod logger_markup;
 #[path = "../../../modules/message-logger/src/rules.rs"]
 mod logger_rules;
 
-use actions::{Activity, Person, Row};
+use actions::Activity;
 use blocklog::{BlockLog, FLUSH_MS, KEPT, Kind, WHAT_MAX, link_note};
 use faces::{Emoji, Known as Reactors, emoji_in};
 use links::{Access, Linked, ListMode, MessageLink, Overwrite, Picture, Place};
@@ -22,9 +22,9 @@ use local::{
 };
 use logger_markup::{Mention, Names, mentions, plain};
 use logger_rules::{
-    CAPS, Caps, Owner, PAGE, Query, SAVE_EVERY_MS, Size, TEXT_MAX, Tab, attribute, clipped, export,
-    ghost_ping, in_tab, keep, matches, parse_ids, parse_query, read_back, released, save_due,
-    shown, shown_to, toggled,
+    CAPS, Caps, Key, Owner, PAGE, Query, SAVE_EVERY_MS, Size, Subject, TEXT_MAX, Tab, Term,
+    attribute, clipped, export, ghost_ping, in_tab, keep, matches, parse_ids, parse_query,
+    read_back, released, save_due, shown, shown_to, toggled,
 };
 
 use std::fs;
@@ -338,20 +338,38 @@ fn tabs_partition_rows() {
     assert!(!in_tab(Tab::All, false, false, false));
 }
 
+fn subject(text: &str) -> Subject {
+    Subject {
+        id: (AT - 1_420_070_400_000) << 22,
+        text: text.to_owned(),
+        author: Some(12),
+        author_names: vec!["Bob".to_owned(), "bobby".to_owned()],
+        channel: Some(34),
+        channel_name: Some("general".to_owned()),
+        server: Some(56),
+        server_name: Some("Garden".to_owned()),
+        has: vec!["image"],
+    }
+}
+
 #[test]
 fn query_splits_filters_from_words() {
+    let query = parse_query("  See from:12 !in:34 TOMORROW near: odd:5 ");
+    assert_eq!(query.words, ["see", "tomorrow", "near:", "odd:5"]);
     assert_eq!(
-        parse_query("  See from:12 in:34 server:56 TOMORROW from:bob "),
-        Query {
-            words: vec![
-                "see".to_owned(),
-                "tomorrow".to_owned(),
-                "from:bob".to_owned()
-            ],
-            from: Some(12),
-            channel: Some(34),
-            server: Some(56),
-        }
+        query.terms,
+        [
+            Term {
+                key: Key::User,
+                value: "12".to_owned(),
+                not: false,
+            },
+            Term {
+                key: Key::Channel,
+                value: "34".to_owned(),
+                not: true,
+            },
+        ]
     );
     assert_eq!(parse_query(""), Query::default());
 }
@@ -360,17 +378,47 @@ fn query_splits_filters_from_words() {
 fn words_must_all_match() {
     let query = parse_query("see TOMORROW");
 
-    assert!(matches(&query, "See you tomorrow", None, None, None));
-    assert!(!matches(&query, "see you later", None, None, None));
-    assert!(matches(&parse_query(" "), "anything", None, None, None));
+    assert!(matches(&query, &subject("See you tomorrow")));
+    assert!(!matches(&query, &subject("see you later")));
+    assert!(matches(&parse_query(" "), &subject("anything")));
+}
+
+#[test]
+fn filters_match_whole_ids_and_parts_of_names() {
+    let found = |query: &str| matches(&parse_query(query), &subject(""));
+
+    for query in [
+        "user:12",
+        "from:BOB",
+        "channel:34 server:56",
+        "in:gener guild:garden",
+        "has:image",
+        "!has:file !user:1",
+    ] {
+        assert!(found(query), "{query}");
+    }
+    for query in ["user:1", "in:3", "server:6", "!from:bob", "has:file"] {
+        assert!(!found(query), "{query}");
+    }
+}
+
+#[test]
+fn filters_match_when_a_message_was_written() {
+    let found = |query: &str| matches(&parse_query(query), &subject(""));
+
+    assert!(found("after:2027-01-14 before:2027-01-16"));
+    assert!(found("during:2027-01-15"));
+    assert!(found("before:2027-01-15T08:01") && found("after:2027-01-15T07:59"));
+    assert!(!found("before:2027-01-14") && !found("near:2027-01-12"));
+    assert!(!found("after:whenever"));
 }
 
 #[test]
 fn pages_hold_a_page_of_rows_each() {
-    assert_eq!(shown(PAGE * 3, 1), PAGE);
-    assert_eq!(shown(PAGE * 3, 2), PAGE * 2);
-    assert_eq!(shown(PAGE + 1, 2), PAGE + 1);
-    assert_eq!(shown(0, 1), 0);
+    assert_eq!(shown(PAGE * 3, 1, PAGE), PAGE);
+    assert_eq!(shown(PAGE * 3, 2, PAGE), PAGE * 2);
+    assert_eq!(shown(PAGE + 1, 2, PAGE), PAGE + 1);
+    assert_eq!(shown(0, 1, PAGE), 0);
 }
 
 #[test]
@@ -590,10 +638,13 @@ fn activity(session: &str, application: u64, buttons: &[&str]) -> Activity {
 
 #[test]
 fn colors_are_six_digit_hex() {
-    assert_eq!(actions::profile_colors(0, 0xff), "#000000, #0000ff");
+    assert_eq!(
+        actions::profile_colors(0, 0xff),
+        "Primary-color #000000, Secondary-Color #0000ff"
+    );
     assert_eq!(
         actions::profile_colors(0xff12_3456, 0x00ab_cdef),
-        "#123456, #abcdef"
+        "Primary-color #123456, Secondary-Color #abcdef"
     );
 }
 
@@ -629,6 +680,14 @@ fn a_hostile_session_never_reaches_a_path() {
             "{session}"
         );
     }
+}
+
+#[test]
+fn status_rows_hold_their_places() {
+    assert!(actions::labels(&[]).iter().all(String::is_empty));
+    let buttons = actions::status_buttons(7, &[activity("abc", 5, &["a", "b", "c", "d", "e"])]);
+    assert_eq!(actions::labels(&buttons), ["a", "b", "c", "d"]);
+    assert_eq!(actions::labels(&buttons[..1]), ["a", "", "", ""]);
 }
 
 #[test]
@@ -1453,4 +1512,28 @@ fn an_edit_time_reads_as_milliseconds() {
     ] {
         assert_eq!(logger_rules::instant(iso), instant, "{iso}");
     }
+}
+
+#[test]
+fn a_query_knows_what_it_asks_for() {
+    let query = parse_query("hello user:5 !has:link");
+    assert!(query.asks(Key::User));
+    assert!(query.asks(Key::Has));
+    assert!(!query.asks(Key::Channel));
+    assert!(!parse_query("user").asks(Key::User));
+}
+
+#[test]
+fn a_reaction_limit_changes_what_is_looked_up() {
+    let mut known = Reactors::default();
+    known.look(1, 1, vec![reaction("a", 1), reaction("b", 1)]);
+    known.is_drawn(1);
+    let few = faces::Limits {
+        reactions: 1.0,
+        ..faces::Limits::default()
+    };
+    assert!(known.has_work());
+    assert!(known.limit(few));
+    assert!(!known.has_work());
+    assert!(!known.limit(few));
 }

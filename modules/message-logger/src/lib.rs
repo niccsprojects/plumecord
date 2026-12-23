@@ -1,5 +1,7 @@
 mod clearing;
+mod looks;
 mod markup;
+mod menus;
 mod rules;
 mod versions;
 mod window;
@@ -57,6 +59,9 @@ enum Hook {
     Versions,
     Bare,
     Gray,
+    Look,
+    Highlight,
+    Fold,
     Fill,
     Attribute,
     Save,
@@ -64,6 +69,9 @@ enum Hook {
     Ignore,
     Unignore,
     OpenLog,
+    LogMenu,
+    Sort,
+    ClearVisible,
     Window,
     Tabs,
     Search,
@@ -76,12 +84,14 @@ enum Hook {
     BringBack,
     LookAgain,
     CopyText(u32),
-    CopyLink(u32),
+    MoreOf(u32),
     Forget(u32),
+    Jump(u32),
+    Profile(u32),
     Version(u32),
 }
 
-const FIXED: [Hook; 42] = [
+const FIXED: [Hook; 48] = [
     Hook::History,
     Hook::Deleted,
     Hook::Create,
@@ -103,6 +113,9 @@ const FIXED: [Hook; 42] = [
     Hook::Versions,
     Hook::Bare,
     Hook::Gray,
+    Hook::Look,
+    Hook::Highlight,
+    Hook::Fold,
     Hook::Fill,
     Hook::Attribute,
     Hook::Save,
@@ -110,6 +123,9 @@ const FIXED: [Hook; 42] = [
     Hook::Ignore,
     Hook::Unignore,
     Hook::OpenLog,
+    Hook::LogMenu,
+    Hook::Sort,
+    Hook::ClearVisible,
     Hook::Window,
     Hook::Tabs,
     Hook::Search,
@@ -127,7 +143,7 @@ const FIXED: [Hook; 42] = [
 ];
 const VERSION_TAGS: u32 = 1 << 15;
 const ROW_TAGS: u32 = 1 << 16;
-const ROW_BUTTONS: u32 = 3;
+const ROW_BUTTONS: u32 = 5;
 
 impl From<Hook> for u32 {
     fn from(hook: Hook) -> Self {
@@ -138,8 +154,10 @@ impl From<Hook> for u32 {
         };
         match hook {
             Hook::CopyText(index) => row(index, 0),
-            Hook::CopyLink(index) => row(index, 1),
+            Hook::MoreOf(index) => row(index, 1),
             Hook::Forget(index) => row(index, 2),
+            Hook::Jump(index) => row(index, 3),
+            Hook::Profile(index) => row(index, 4),
             Hook::Version(index) => VERSION_TAGS.saturating_add(index).min(ROW_TAGS - 1),
             fixed => (0..)
                 .zip(FIXED)
@@ -157,8 +175,10 @@ impl TryFrom<u32> for Hook {
             let index = row / ROW_BUTTONS;
             return Ok(match row % ROW_BUTTONS {
                 0 => Self::CopyText(index),
-                1 => Self::CopyLink(index),
-                _ => Self::Forget(index),
+                1 => Self::MoreOf(index),
+                2 => Self::Forget(index),
+                3 => Self::Jump(index),
+                _ => Self::Profile(index),
             });
         }
         if let Some(index) = tag.checked_sub(VERSION_TAGS) {
@@ -214,13 +234,21 @@ const EXPORT_LOG: &str = "exportLog";
 const CLEAR_SAVED: &str = "clearSaved";
 const NOTIFY_GHOST_PINGS: &str = "notifyGhostPings";
 const DAYS_DEFAULT: f64 = 30.0;
+const SORT_NEWEST: &str = "sortNewest";
+const SHOW_BUTTON: &str = "showLogsButton";
+const PER_PAGE: &str = "logsPerPage";
+const IGNORE_WEBHOOKS: &str = "ignoreWebhooks";
+const ALWAYS_DMS: &str = "alwaysLogDirectMessages";
+const ALWAYS_CURRENT: &str = "alwaysLogCurrentChannel";
+const ALWAYS_LOG: &str = "whitelistedIds";
+const NEVER_LOG: &str = "blacklistedIds";
 const MUTES_SETTLE_MS: u32 = 2_000;
 const USER_GUILD_SETTINGS_UPDATE: &str = "USER_GUILD_SETTINGS_UPDATE";
 
 const MUTED_SERVERS: &str = "SELECT k FROM user_guild_settings WHERE json_extract(CAST(v AS TEXT), '$.muted') = 1 AND coalesce(json_extract(CAST(v AS TEXT), '$.mute_config.end_time'), '9') > strftime('%Y-%m-%dT%H:%M:%S', 'now')";
 const MUTED_CHANNELS: &str = "SELECT json_extract(o.value, '$.channel_id') FROM user_guild_settings g, json_each(CAST(g.v AS TEXT), '$.channel_overrides') o WHERE json_extract(o.value, '$.muted') = 1 AND coalesce(json_extract(o.value, '$.mute_config.end_time'), '9') > strftime('%Y-%m-%dT%H:%M:%S', 'now')";
 
-const SWITCHES: [(&str, &str, &str, bool); 8] = [
+const SWITCHES: [(&str, &str, &str, bool); 14] = [
     (KEEP_DELETED, "Keep deleted messages", "Shown in red", true),
     (
         KEEP_EDITS,
@@ -263,6 +291,37 @@ const SWITCHES: [(&str, &str, &str, bool); 8] = [
         "Banner for ghost pings",
         "When someone deletes a message that mentioned you",
         false,
+    ),
+    (
+        looks::COLLAPSE,
+        "Collapse deleted messages",
+        "Into one row, as Discord does with blocked ones",
+        false,
+    ),
+    (SORT_NEWEST, "Newest first", "Order of the log window", true),
+    (
+        SHOW_BUTTON,
+        "Log button",
+        "Opens the log from the bar over the chat",
+        true,
+    ),
+    (
+        IGNORE_WEBHOOKS,
+        "Ignore webhooks",
+        "Their deleted and edited messages are not kept",
+        false,
+    ),
+    (
+        ALWAYS_DMS,
+        "Always log DMs",
+        "Muted ones too, when muted channels are ignored",
+        true,
+    ),
+    (
+        ALWAYS_CURRENT,
+        "Always log the open channel",
+        "Even a muted one, when muted channels are ignored",
+        true,
     ),
 ];
 
@@ -343,7 +402,9 @@ fn switch_spec(&(key, title, description, default): &(&str, &str, &str, bool)) -
 }
 
 fn settings_page() -> Vec<Spec> {
-    let mut specs: Vec<Spec> = SWITCHES[..6].iter().map(switch_spec).collect();
+    let mut specs = vec![switch_spec(&SWITCHES[0]), looks::style_spec()];
+    specs.push(switch_spec(&SWITCHES[8]));
+    specs.extend(SWITCHES[1..6].iter().map(switch_spec));
     specs.extend(LISTS.iter().map(|&(key, title, description)| {
         spec(key, title, Some(description), Kind::Text(String::new()))
     }));
@@ -354,7 +415,32 @@ fn settings_page() -> Vec<Spec> {
         Some("0 keeps it until newer history pushes it out"),
         Kind::Number(DAYS_DEFAULT),
     ));
+    specs.extend(SWITCHES[9..11].iter().map(switch_spec));
+    specs.push(spec(
+        PER_PAGE,
+        "Messages per page",
+        Some("How many the log window shows at once"),
+        Kind::Number(50.0),
+    ));
     specs.push(switch_spec(&SWITCHES[7]));
+    specs.extend(SWITCHES[11..].iter().map(switch_spec));
+    specs.extend(
+        [
+            (
+                ALWAYS_LOG,
+                "Always logged",
+                "User, channel or server IDs kept even when bots or muted channels are ignored",
+            ),
+            (
+                NEVER_LOG,
+                "Never logged",
+                "User, channel or server IDs separated by commas or spaces",
+            ),
+        ]
+        .map(|(key, title, description)| {
+            spec(key, title, Some(description), Kind::Text(String::new()))
+        }),
+    );
     specs.push(spec(
         EXPORT_LOG,
         "Copy log as JSON",
@@ -411,12 +497,23 @@ struct Options {
     ignore_users: String,
     ignore_channels: String,
     ignore_guilds: String,
+    ignore_webhooks: bool,
+    always_log: String,
+    never_log: String,
     keep_across_restarts: bool,
     days_to_keep: f64,
 }
 
 impl Options {
     fn load() -> Self {
+        let window = host::wanted(Toggle::MessageLoggerEnhanced);
+        let list = |key| {
+            if window {
+                ignore_list(key)
+            } else {
+                String::new()
+            }
+        };
         Self {
             keep_deleted: switch(KEEP_DELETED),
             keep_edits: switch(KEEP_EDITS),
@@ -427,6 +524,9 @@ impl Options {
             ignore_users: ignore_list(IGNORE_USERS),
             ignore_channels: ignore_list(IGNORE_CHANNELS),
             ignore_guilds: ignore_list(IGNORE_GUILDS),
+            ignore_webhooks: window && switch(IGNORE_WEBHOOKS),
+            always_log: list(ALWAYS_LOG),
+            never_log: list(NEVER_LOG),
             keep_across_restarts: switch(KEEP_ACROSS_RESTARTS),
             days_to_keep: match settings::get(DAYS_TO_KEEP) {
                 Value::Number(days) => days,
@@ -639,6 +739,7 @@ fn redraw_deleted(id: Option<u64>) {
         for mark in &held.marks {
             mark.invalidate(id);
         }
+        looks::redraw(id);
     });
 }
 
@@ -674,11 +775,11 @@ fn add_menu_row(tag: Hook, label: &str, icon: Option<&str>, danger: bool) -> Opt
 fn add_ignore_rows() -> Vec<Action> {
     let mut rows = Vec::new();
     for target in [MenuTarget::User, MenuTarget::Channel, MenuTarget::Guild] {
-        for (tag, label) in [
-            (Hook::Unignore, "Stop ignoring in Message Logger"),
-            (Hook::Ignore, "Ignore in Message Logger"),
+        for (tag, label, icon) in [
+            (Hook::Unignore, "Stop ignoring in Message Logger", "Eye"),
+            (Hook::Ignore, "Ignore in Message Logger", "EyeSlash"),
         ] {
-            match add_menu_action(tag.into(), target, &menu_row(label, None, false)) {
+            match add_menu_action(tag.into(), target, &menu_row(label, Some(icon), false)) {
                 Ok(row) => rows.push(row),
                 Err(UiError::NotOnThisPlatform) => {}
                 Err(err) => write(Level::Warn, &format!("{label} is unavailable ({err:?})")),
@@ -697,6 +798,9 @@ const fn list_key(target: MenuTarget) -> &'static str {
 }
 
 fn ignore_shown(tag: Hook, target: MenuTarget, id: u64) -> bool {
+    if window_on() {
+        return false;
+    }
     let key = list_key(target);
     match tag {
         Hook::Ignore => !excluded_id(&ignore_list(key), Some(id)),
@@ -705,8 +809,7 @@ fn ignore_shown(tag: Hook, target: MenuTarget, id: u64) -> bool {
     }
 }
 
-async fn toggle_ignored(target: MenuTarget, id: u64) {
-    let key = list_key(target);
+async fn toggle_listed(key: &str, id: u64) {
     let list = toggled(&menu_ignored(key), id);
     if let Err(err) = storage::set(&format!("{IGNORED}{key}"), &list.to_json()) {
         write(Level::Warn, &format!("saving the ignore list: {err:?}"));
@@ -820,6 +923,9 @@ fn sync() -> Status {
     if !window_on() {
         window::close();
     }
+    let on = SWITCHBOARD.with_borrow(|switchboard| switchboard.is_on(Toggle::MessageLogger));
+    looks::restyle(on);
+    looks::fold_soon();
     if reconcile() {
         changed();
     }
@@ -843,12 +949,35 @@ fn excluded(
     channel: Option<u64>,
     guild: Option<u64>,
     bot: Option<bool>,
+    kept: bool,
 ) -> bool {
-    (options.ignore_bots && bot == Some(true))
-        || excluded_id(&options.ignore_users, author)
+    let place = [author, channel];
+    let never = |id| excluded_id(&options.never_log, id);
+    let always = |id| excluded_id(&options.always_log, id);
+    if excluded_id(&options.ignore_users, author)
         || excluded_id(&options.ignore_channels, channel)
-        || excluded_id(&options.ignore_guilds, guild)
-        || (options.ignore_muted && muted(channel, guild))
+        || place.into_iter().any(never)
+    {
+        return true;
+    }
+    if place.into_iter().any(always) {
+        return false;
+    }
+    if excluded_id(&options.ignore_guilds, guild) || never(guild) {
+        return true;
+    }
+    !always(guild)
+        && ((options.ignore_bots && bot == Some(true))
+            || (options.ignore_muted
+                && !always_open(channel, guild, kept)
+                && muted(channel, guild)))
+}
+
+fn always_open(channel: Option<u64>, guild: Option<u64>, kept: bool) -> bool {
+    host::wanted(Toggle::MessageLoggerEnhanced)
+        && ((guild.is_none() && switch(ALWAYS_DMS))
+            || (switch(ALWAYS_CURRENT)
+                && (kept || (channel.is_some() && current_place().channel == channel))))
 }
 
 fn muted(channel: Option<u64>, guild: Option<u64>) -> bool {
@@ -888,18 +1017,31 @@ async fn load_muted() {
 fn excluded_entry(options: &Options, entry: &Entry, account: Option<u64>) -> bool {
     !shown_to(entry.owner, account)
         || (options.ignore_self && (account.is_none() || entry.author == account))
-        || excluded(options, entry.author, entry.channel, entry.guild, entry.bot)
+        || excluded(
+            options,
+            entry.author,
+            entry.channel,
+            entry.guild,
+            entry.bot,
+            true,
+        )
 }
 
 fn ignored(options: &Options, message: &Message) -> bool {
     let author = message.author();
     message.flags().contains(MessageFlags::EPHEMERAL)
+        || (options.ignore_webhooks
+            && message
+                .json()
+                .get("webhook_id")
+                .is_some_and(|id| id.kind() != JsonKind::Null))
         || excluded(
             options,
             author.as_ref().and_then(User::id),
             message.channel(),
             message.guild(),
             Some(author.is_some_and(|author| author.bot())),
+            false,
         )
 }
 
@@ -1099,6 +1241,7 @@ fn saved_row(id: u64, entry: &Entry) -> SavedRow {
 }
 
 fn changed() {
+    looks::fold_soon();
     DIRTY.set(true);
     if !ARMED.replace(true) {
         defer(Hook::Save.into(), 0);
@@ -1278,7 +1421,7 @@ fn restored_row(mut row: SavedRow, account: u64, options: &Options) -> Option<En
                 .unwrap_or(false),
         )
     });
-    if excluded(options, row.author, row.channel, row.guild, bot) {
+    if excluded(options, row.author, row.channel, row.guild, bot, true) {
         return None;
     }
     let message = row.message.filter(|_| {
@@ -1544,9 +1687,10 @@ fn mark_deleted(options: &Options, id: u64, channel: Option<u64>, guild: Option<
                     )
                 });
         let skipped = if copy {
-            own(options, author, state.account) || excluded(options, author, channel, guild, bot)
+            own(options, author, state.account)
+                || excluded(options, author, channel, guild, bot, false)
         } else {
-            excluded(options, None, channel, guild, None)
+            excluded(options, None, channel, guild, None, false)
         };
         if skipped {
             return None;
@@ -2182,6 +2326,21 @@ fn unwanted(options: &Options, message: &Message) -> bool {
             && author == STATE.with_borrow(|state| state.account))
 }
 
+fn earlier(old: &Entry, changes: &[Change], at: u64) -> Change {
+    let since = changes
+        .iter()
+        .all(|change| change.removed)
+        .then(|| edited_timestamp(old.message.as_deref()?))
+        .flatten()
+        .and_then(|edited| instant(&edited));
+    Change {
+        text: clipped(&old.content).to_owned(),
+        removed: false,
+        at,
+        since,
+    }
+}
+
 fn on_update(payload: &Payload) {
     let Some(message) = payload.message() else {
         return;
@@ -2214,6 +2373,7 @@ fn on_update(payload: &Payload) {
             entry.channel,
             entry.guild,
             entry.bot,
+            true,
         )
     }) {
         return;
@@ -2226,20 +2386,8 @@ fn on_update(payload: &Payload) {
         .as_ref()
         .map_or_else(Vec::new, |entry| entry.changes.clone());
     let known = changes.len();
-    let since = old
-        .as_ref()
-        .filter(|_| changes.iter().all(|change| change.removed))
-        .and_then(|entry| edited_timestamp(entry.message.as_deref()?))
-        .and_then(|edited| instant(&edited));
-    if let Some(old) = &old
-        && old.content != content
-    {
-        changes.push(Change {
-            text: clipped(&old.content).to_owned(),
-            removed: false,
-            at,
-            since,
-        });
+    if let Some(old) = old.as_ref().filter(|old| old.content != content) {
+        changes.push(earlier(old, &changes, at));
     }
     if !removed.is_empty() && options.keep_attachments {
         let attachments = with_removed(&payload.json(), old.as_ref(), &removed);
@@ -2394,6 +2542,7 @@ async fn messages_page(request: &Request, status: u16, body: &Body) -> Option<Re
     if kept.is_empty() {
         return None;
     }
+    looks::fold();
     let mut merged = page;
     merged.extend(kept);
     merged.sort_by(newest_first);
@@ -2865,7 +3014,7 @@ fn body_lost(snapshot: &str) -> bool {
             .any(shown)
 }
 
-fn render_deleted(entry: &Entry) -> Rendered {
+fn render_deleted(id: u64, entry: &Entry) -> Option<Rendered> {
     let pieces = if entry.message.as_deref().is_some_and(body_lost) {
         vec![Piece {
             text: NOT_KEPT.to_owned(),
@@ -2875,10 +3024,8 @@ fn render_deleted(entry: &Entry) -> Rendered {
     } else {
         Vec::new()
     };
-    Rendered {
-        pieces,
-        tint: Some(RED),
-    }
+    let tint = looks::tint(id);
+    (tint.is_some() || !pieces.is_empty()).then_some(Rendered { pieces, tint })
 }
 
 fn render_deleted_at(at: u64) -> Rendered {
@@ -2920,9 +3067,29 @@ module! {
                 }
                 keep_vouches();
             }
+            if key == looks::DELETE_STYLE {
+                redraw(None);
+                return;
+            }
+            if key == SORT_NEWEST {
+                window::forget_sorting();
+                return;
+            }
+            if key == SHOW_BUTTON {
+                window::show_button();
+                return;
+            }
             if matches!(
                 key.as_str(),
-                IGNORE_SELF | IGNORE_BOTS | IGNORE_USERS | IGNORE_CHANNELS | IGNORE_GUILDS
+                IGNORE_SELF
+                    | IGNORE_BOTS
+                    | IGNORE_USERS
+                    | IGNORE_CHANNELS
+                    | IGNORE_GUILDS
+                    | IGNORE_WEBHOOKS
+                    | ALWAYS_LOG
+                    | NEVER_LOG
+                    | ALWAYS_DMS
             ) {
                 redraw(None);
             }
@@ -2994,7 +3161,8 @@ module! {
                 Hook::History if options.keep_edits && !entry.changes.is_empty() => {
                     Some(render_history(id, &entry))
                 }
-                Hook::Deleted => entry.deleted_at.map(|_| render_deleted(&entry)),
+                Hook::Deleted => entry.deleted_at.and_then(|_| render_deleted(id, &entry)),
+                Hook::Look => entry.deleted_at.and_then(|_| looks::render(id)),
                 Hook::DeletedAt => entry.deleted_at.map(render_deleted_at),
                 Hook::Bare | Hook::Gray => entry.deleted_at.map(|_| Rendered {
                     pieces: Vec::new(),
@@ -3033,6 +3201,7 @@ module! {
                 Hook::Ghost => window::ghost_banner(id).await,
                 Hook::Bind => load_history().await,
                 Hook::DirectChats => clearing::learn_chats().await,
+                Hook::Fold => looks::fold_shown(),
                 _ => {}
             }
         }
@@ -3042,18 +3211,22 @@ module! {
                 return false;
             };
             match tag {
-                Hook::OpenLog => true,
                 Hook::Edits => versions::any(id),
                 _ => clearing::shown(tag, id),
             }
         }
 
-        async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+        async fn message_action(tag: Hook, child: Option<u32>, message: &Message) {
             match tag {
-                Hook::OpenLog => window::open().await,
+                Hook::LogMenu => menus::press_message(child, message).await,
                 Hook::Edits => {
                     if let Some(id) = message.id() {
                         versions::open(id);
+                    }
+                }
+                Hook::Highlight => {
+                    if let Some(id) = message.id() {
+                        looks::toggle_highlight(id);
                     }
                 }
                 _ => {
@@ -3071,11 +3244,17 @@ module! {
             }
         }
 
-        async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
-            if tag == Hook::ClearLogged {
+        fn menu_children(_tag: Hook, target: MenuTarget, id: u64) -> Vec<Choice> {
+            menus::children(target, id)
+        }
+
+        async fn menu_action(tag: Hook, child: Option<u32>, target: MenuTarget, id: u64) {
+            if tag == Hook::LogMenu {
+                menus::press(child, target, id).await;
+            } else if tag == Hook::ClearLogged {
                 clearing::clear(target, id);
             } else if ignore_shown(tag, target, id) {
-                toggle_ignored(target, id).await;
+                toggle_listed(list_key(target), id).await;
             }
         }
     }

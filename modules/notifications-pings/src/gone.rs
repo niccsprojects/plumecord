@@ -11,7 +11,7 @@ use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as set
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::ui::{PictureShape, notify, notify_picture};
-use crate::{FromJson as _, Hook, ToJson as _, group_chats, relationships};
+use crate::{FromJson as _, Hook, ToJson as _, group_chats, lost_roles, relationships};
 
 const SAVED: &str = "relationships:";
 const LEAVING: [&str; 3] = [
@@ -35,9 +35,9 @@ const SERVERS: &str = "SELECT json_extract(CAST(v AS TEXT), '$.id'), NULL, NULL 
     json_extract(CAST(v AS TEXT), '$.properties.icon') FROM guilds";
 const AVATAR: &str = "SELECT json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ?";
 
-const STICKY: &str = "notices";
+pub const STICKY: &str = "notices";
 const OFFLINE: &str = "offlineRemovals";
-const SWITCHES: [(&str, &str, &str, bool); 6] = [
+const SWITCHES: [(&str, &str, &str, bool); 7] = [
     (
         "friends",
         "Friends",
@@ -52,6 +52,12 @@ const SWITCHES: [(&str, &str, &str, bool); 6] = [
     ),
     ("servers", "Servers", "When you are no longer in one", true),
     ("groups", "Groups", "When you are no longer in one", true),
+    (
+        lost_roles::ROLES,
+        "Roles",
+        "When a role is taken from you",
+        true,
+    ),
     (
         OFFLINE,
         "What happened while Discord was closed",
@@ -190,7 +196,7 @@ pub fn settings() -> Vec<Spec> {
         .collect()
 }
 
-fn switch(key: &str) -> bool {
+pub fn switch(key: &str) -> bool {
     matches!(setting(key), Value::Switch(true))
 }
 
@@ -224,6 +230,7 @@ pub fn hooks() -> Result<Hooks, String> {
         (Hook::ServerHere, "GUILD_CREATE"),
         (Hook::GroupGone, "CHANNEL_DELETE"),
         (Hook::GroupHere, "CHANNEL_CREATE"),
+        (Hook::Roles, "GUILD_MEMBER_UPDATE"),
     ] {
         events.push(subscribe(hook.into(), event, all).map_err(refused)?);
     }
@@ -356,7 +363,7 @@ pub fn told(hook: Hook, payload: &Payload) -> bool {
             }
             true
         }
-        Hook::Own => false,
+        Hook::Own | Hook::Roles => false,
     }
 }
 
@@ -578,11 +585,25 @@ async fn tell(lost: &[Lost]) {
         }
         for lost in of {
             let body = sort.body(&lost.entry.name);
-            match picture(lost).await {
-                Some((url, shape)) => {
-                    notify_picture(sort.title(), Some(&body), sticky, &url, shape);
+            let link = match sort {
+                Sort::Friend | Sort::Request => {
+                    format!("#https://discord.com/users/{}", lost.entry.id)
                 }
-                None => notify(sort.title(), Some(&body), sticky),
+                Sort::Server | Sort::Group => String::new(),
+            };
+            match (picture(lost).await, link.is_empty()) {
+                (None, true) => notify(sort.title(), Some(&body), sticky),
+                (picture, _) => {
+                    let (url, shape) =
+                        picture.unwrap_or_else(|| (String::new(), PictureShape::Circle));
+                    notify_picture(
+                        sort.title(),
+                        Some(&body),
+                        sticky,
+                        &format!("{url}{link}"),
+                        shape,
+                    );
+                }
             }
         }
     }

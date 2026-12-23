@@ -1,0 +1,1019 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:47:00 +0100
+Subject: [PATCH] fix(message-logger): discord's own bar, clicks on edited, no
+ emoji on deleted ones
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/context_menu.rs    |  73 ++++++++--
+ crates/runtime-desktop/src/edited_mark.rs     | 132 ++++++++++++++++--
+ crates/runtime-desktop/src/elements/layout.rs |  58 +-------
+ crates/runtime-desktop/src/elements/mod.rs    |  18 +--
+ crates/runtime-desktop/src/hover_actions.rs   |  83 +++++++++--
+ crates/runtime-desktop/src/lib.rs             |   3 +-
+ crates/runtime/src/lib.rs                     |   5 +
+ crates/runtime/src/wasm/decorations.rs        |   9 ++
+ crates/sigs/src/locate.rs                     |  17 +++
+ crates/sigs/src/locate/edited_mark.rs         |  68 +++++++++
+ crates/sigs/src/locate/hover_bar.rs           | 114 ++++++++++++++-
+ crates/sigs/src/located.rs                    |   5 +
+ 12 files changed, 478 insertions(+), 107 deletions(-)
+ create mode 100644 crates/sigs/src/locate/edited_mark.rs
+
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 9958435d..ed3e0e63 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -1127,7 +1127,10 @@ pub fn removes_rows() -> bool {
+          .is_some_and(|syms| syms.id_offset.is_some())
+ }
+ 
+-/// Takes [`COMMANDS`] out of `vec`.
++#[cfg(windows)]
++static BARED: crate::told::Told = crate::told::Told::new();
++
++/// Takes [`COMMANDS`] and the row of quick reactions out of `vec`.
+ ///
+ /// # Safety
+ /// `vec` is a live `Vec<MenuItem>` nothing else borrows.
+@@ -1150,7 +1153,12 @@ unsafe fn remove_commands(syms: &MenuSymbols, vec: *mut RawMenuVec) {
+          size,
+          id_at,
+          syms.separator_tag,
++         [Some(syms.layout.action_tag), syms.submenu.map(|submenu| submenu.tag)],
+       );
++      if BARED.first(0) {
++         let kept = stay.iter().filter(|stays| **stays).count();
++         log::info!("message menu: a deleted message's keeps {kept} of Discord's {len} rows");
++      }
+       (*vec).len = 0;
+       let mut kept = 0;
+       for (at, stays) in stay.into_iter().enumerate() {
+@@ -1169,9 +1177,22 @@ unsafe fn remove_commands(syms: &MenuSymbols, vec: *mut RawMenuVec) {
+ }
+ 
+ /// Which of `items`, `size` bytes each with a row's id at `id_at`, stay
+-/// without [`COMMANDS`]. A separator stays only between two rows that do.
++/// without [`COMMANDS`]. A separator stays only between two rows that do. Above
++/// the first row, whose tag is one of `rows`, Discord draws the reactions to
++/// pick from as an item of another kind, which has no id.
+ #[cfg(windows)]
+-fn staying(items: &[u8], size: usize, id_at: usize, separator: Option<u64>) -> Vec<bool> {
++fn staying(
++   items: &[u8],
++   size: usize,
++   id_at: usize,
++   separator: Option<u64>,
++   rows: [Option<u64>; 2],
++) -> Vec<bool> {
++   let tag = |item: &[u8]| item.first_chunk::<8>().map(|tag| u64::from_le_bytes(*tag));
++   let above = items
++      .chunks_exact(size)
++      .position(|item| rows.contains(&tag(item)))
++      .unwrap_or(0);
+    let is_command = |item: &[u8]| {
+       [id_at, id_at + SUBMENU_ID].into_iter().any(|at| {
+          COMMANDS.iter().any(|id| {
+@@ -1180,11 +1201,7 @@ fn staying(items: &[u8], size: usize, id_at: usize, separator: Option<u64>) -> V
+          })
+       })
+    };
+-   let is_separator = |item: &[u8]| {
+-      item
+-         .first_chunk::<8>()
+-         .is_some_and(|tag| Some(u64::from_le_bytes(*tag)) == separator)
+-   };
++   let is_separator = |item: &[u8]| separator.is_some() && tag(item) == separator;
+    let mut stay = Vec::with_capacity(items.len() / size);
+    let mut waiting = None;
+    let mut rows = false;
+@@ -1194,7 +1211,7 @@ fn staying(items: &[u8], size: usize, id_at: usize, separator: Option<u64>) -> V
+          waiting = rows.then_some(at);
+          continue;
+       }
+-      let stays = !is_command(item);
++      let stays = at >= above && !is_command(item);
+       if stays {
+          rows = true;
+          if let Some(separator) = waiting.take() {
+@@ -1628,6 +1645,24 @@ fn drawn_elsewhere(action: &ActionMeta, target: Target) -> bool {
+    false
+ }
+ 
++#[cfg(windows)]
++const DELETES: &str = "quick-delete";
++
++#[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "not const on Windows"))]
++fn deletes_again(action: &ActionMeta, target: Target) -> bool {
++   #[cfg(windows)]
++   if let (Owner::Wasm { action, .. }, Target::Message { id, .. }) = (action.owner, target) {
++      return OFFERED
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .iter()
++         .any(|(offered, plugin, _)| *offered == action && plugin == DELETES)
++         && crate::accessories::bare_toolbar(id);
++   }
++   let _ = (action, target);
++   false
++}
++
+ #[cfg(windows)]
+ pub struct HoverRow {
+    pub action: u64,
+@@ -1668,8 +1703,13 @@ pub fn hover_rows(message: u64) -> Vec<HoverRow> {
+       },
+    );
+    held.sort_by(|(_, (one, _), _), (_, (other, _), _)| one.cmp(other));
++   let owners = crate::accessories::bare_toolbar(message)
++      .then(|| phoenix_runtime::wasm_decorators(phoenix_runtime::Decoration::MessageToolbar));
+    held
+       .into_iter()
++      .filter(|(_, ((_, plugin, _), _), _)| {
++         owners.as_ref().is_none_or(|owners| owners.contains(plugin))
++      })
+       .filter(|(action, ..)| is_action_visible(action, hovered_message(message)))
+       .map(|(action, (_, icon), right)| {
+          HoverRow {
+@@ -1712,6 +1752,7 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
+             .filter(|action| {
+                !target.is_picture() || action.parent.is_some() || goes_by_link(action)
+             })
++            .filter(|action| !deletes_again(action, target))
+             .cloned()
+             .collect()
+       },
+@@ -2045,6 +2086,8 @@ fn named_row(items: &[u8], size: usize, id_at: usize, id: &[u8]) -> Option<usize
+    })
+ }
+ 
++/// Moves the rows from `from` on to `to`, ahead of those there.
++///
+ /// # Safety
+ ///
+ /// `vec` is a live `Vec<MenuItem>` nothing else reads meanwhile.
+@@ -3210,7 +3253,13 @@ mod tests {
+          item[0] = 4;
+          item
+       };
++      let reactions = || {
++         let mut item = [0xEE_u8; SIZE];
++         item[..8].copy_from_slice(&6_u64.to_le_bytes());
++         item
++      };
+       let items = [
++         reactions(),
+          row("add-reaction", ID_AT + super::SUBMENU_ID),
+          line(),
+          row("edit", ID_AT),
+@@ -3224,8 +3273,10 @@ mod tests {
+          row("copy-id", ID_AT),
+          line(),
+       ];
+-      assert_eq!(super::staying(items.as_flattened(), SIZE, ID_AT, Some(4)), [
+-         false, false, false, false, false, true, false, false, false, true, true, false,
++      let rows = [Some(2), None];
++      let stay = super::staying(items.as_flattened(), SIZE, ID_AT, Some(4), rows);
++      assert_eq!(stay, [
++         false, false, false, false, false, false, true, false, false, false, true, true, false,
+       ]);
+    }
+ 
+diff --git a/crates/runtime-desktop/src/edited_mark.rs b/crates/runtime-desktop/src/edited_mark.rs
+index 2dbbabf0..45a2b471 100644
+--- a/crates/runtime-desktop/src/edited_mark.rs
++++ b/crates/runtime-desktop/src/edited_mark.rs
+@@ -1,14 +1,15 @@
+ //! Clicks on Discord's own "(edited)" mark, for the `edited-action-<tag>`
+ //! tweak, which runs the message action a plugin registered under `tag`.
+ //!
+-//! The element layout hook finds the mark by its `edited-<message>` ID, points
+-//! over it and gives it [`PRESS`].
++//! Discord names the mark `edited-<message>` as it builds it. The mark then
++//! gets a clear box over all of it, which takes the press and points.
+ 
+ use std::{
+    ffi::c_void,
+    sync::{
+       Mutex,
+       MutexGuard,
++      OnceLock,
+       PoisonError,
+       atomic::{
+          AtomicBool,
+@@ -17,6 +18,7 @@ use std::{
+    },
+ };
+ 
++use phoenix_hook::image::Image;
+ use phoenix_runtime::{
+    MenuTarget,
+    WasmAction,
+@@ -25,10 +27,28 @@ use phoenix_runtime::{
+ use crate::{
+    context_menu,
+    double_click,
+-   gpui::RcFnVtbl,
++   favorite_media,
++   gpui::{
++      self,
++      RawAnyElement,
++      RcFnVtbl,
++   },
+    modal,
++   told::Told,
+ };
+ 
++type NameFn = unsafe extern "C" fn(usize, *const RawString) -> usize;
++
++#[repr(C)]
++struct RawString {
++   capacity: usize,
++   text:     *const u8,
++   len:      usize,
++}
++
++const POSITION_ABSOLUTE: u8 = 1;
++const LONGEST: usize = 27;
++
+ struct Offered {
+    id:     u64,
+    plugin: String,
+@@ -36,7 +56,9 @@ struct Offered {
+ }
+ 
+ /// A press on a mark, which carries its message's ID.
+-pub static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++static NAME: OnceLock<NameFn> = OnceLock::new();
++static TOLD: Told = Told::new();
+ static ON: AtomicBool = AtomicBool::new(false);
+ /// The plugin and tag of each held action.
+ static HELD: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+@@ -46,15 +68,85 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let name = match crate::located::EDITED_MARK.get(ix) {
++      Ok(name) => name,
++      Err(err) => {
++         log::warn!("edited mark: {err}, it takes no clicks");
++         return;
++      },
++   };
++   // SAFETY: the locator read both arguments off its callers and its head.
++   if let Some(orig) = unsafe {
++      crate::hook::<NameFn>(
++         image,
++         name,
++         name_detour as *const () as usize,
++         "edited mark: hook failed",
++      )
++   } {
++      let _ = NAME.set(orig);
++      log::info!("edited mark: hooked @ {name:#x}");
++   }
++}
++
+ pub fn ready() -> bool {
+-   crate::elements::running() && modal::listens_mouse_down()
++   NAME.get().is_some() && favorite_media::takes_components() && modal::listens_mouse_down()
+ }
+ 
+-/// Whether marks take clicks, which needs the element layout hook.
+-pub fn clicking() -> bool {
++fn clicking() -> bool {
+    ON.load(Ordering::Acquire)
+ }
+ 
++unsafe extern "C" fn name_detour(node: usize, name: *const RawString) -> usize {
++   // SAFETY: Discord hands over a live `String`, read before it is moved.
++   let message = clicking()
++      .then(|| unsafe { named(name) })
++      .flatten();
++   // SAFETY: Discord's own arguments.
++   let node = unsafe { NAME.wait()(node, name) };
++   let Some(message) = message.filter(|_| node != 0) else {
++      return node;
++   };
++   std::panic::catch_unwind(|| {
++      let draw = Box::new(move || {
++         let drawn = cover(message);
++         if TOLD.first(0) {
++            log::info!("edited mark: takes clicks, drawn {}", drawn.is_some());
++         }
++         drawn
++      });
++      // SAFETY: the node Discord just built, on the UI thread.
++      unsafe { crate::drawn::append(node, &format!("plumecord-edited-{message:x}"), draw) }
++   })
++   .unwrap_or(node)
++}
++
++/// # Safety
++///
++/// `name` is null or a live `String`.
++unsafe fn named(name: *const RawString) -> Option<u64> {
++   // SAFETY: the caller's.
++   let name = unsafe { name.as_ref() }?;
++   if name.text.is_null() || name.len > LONGEST {
++      return None;
++   }
++   // SAFETY: a `String` holds `len` bytes at its pointer.
++   marked(unsafe { std::slice::from_raw_parts(name.text, name.len) })
++}
++
++fn cover(message: u64) -> Option<RawAnyElement> {
++   let mut layer = gpui::raw_div()?;
++   gpui::pointing(&mut layer);
++   gpui::style_div(&mut layer, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, gpui::gpui_px(0.0));
++   });
++   let message = usize::try_from(message).ok()?;
++   modal::listen_mouse_down(&mut layer, std::ptr::without_provenance_mut(message), &PRESS);
++   gpui::div_any(layer)
++}
++
+ pub fn hold(held: Vec<(String, u32)>) {
+    let mut holding = lock(&HELD);
+    if *holding == held {
+@@ -63,8 +155,8 @@ pub fn hold(held: Vec<(String, u32)>) {
+    ON.store(!held.is_empty(), Ordering::Release);
+    *holding = held;
+    drop(holding);
+-   // The layout hook goes in and out at a flush.
+-   crate::mana_theme::request_apply();
++   TOLD.forget();
++   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
+ }
+ 
+ pub fn added(action: &WasmAction) {
+@@ -95,8 +187,7 @@ pub fn draws(action: u64) -> bool {
+          .any(|offered| offered.id == action && held(offered))
+ }
+ 
+-/// The message whose mark has the element ID `id`.
+-pub fn marked(id: &[u8]) -> Option<u64> {
++fn marked(id: &[u8]) -> Option<u64> {
+    std::str::from_utf8(id.strip_prefix(b"edited-")?)
+       .ok()?
+       .parse()
+@@ -125,6 +216,7 @@ unsafe fn press(
+          .filter(|offered| held(offered))
+          .map(|offered| offered.id)
+          .collect::<Vec<_>>();
++      log::info!("edited mark: clicked, {} actions run", actions.len());
+       // The row below must not take the press as a click on the message.
+       // SAFETY: the live `&mut App` GPUI handed this listener.
+       unsafe { modal::stop_propagation(app) };
+@@ -146,6 +238,24 @@ mod tests {
+       }
+    }
+ 
++   #[test]
++   fn only_a_short_name_is_read() {
++      let read = |text: &str| {
++         let name = RawString {
++            capacity: text.len(),
++            text:     text.as_ptr(),
++            len:      text.len(),
++         };
++         // SAFETY: `name` describes `text`.
++         unsafe { named(&raw const name) }
++      };
++      assert_eq!(read("edited-18446744073709551615"), Some(u64::MAX));
++      assert_eq!(read("edited-000000000000000000001"), None);
++      assert_eq!(read("group-7"), None);
++      // SAFETY: null is allowed.
++      assert_eq!(unsafe { named(std::ptr::null()) }, None);
++   }
++
+    #[test]
+    fn a_held_action_runs_from_the_mark() {
+       lock(&OFFERED).push(Offered {
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index 36ff3156..ea96900a 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -295,21 +295,12 @@ unsafe fn enter(call: &Call) -> Leave {
+    let mut leave = Leave::default();
+    let inspecting = inspecting();
+    let styling = sheet(|sheet| sheet.laying).is_some();
+-   #[cfg(windows)]
+-   let marking = crate::edited_mark::clicking();
+-   #[cfg(not(windows))]
+-   let marking = false;
+-   if adding() || !(inspecting || styling || marking) {
++   if adding() || !(inspecting || styling) {
+       return leave;
+    }
+    let [window, _, env, ..] = call.x;
+    // SAFETY: the closure whose first word is the `Div` being laid out.
+    let div = if env == 0 { ptr::null_mut() } else { unsafe { *(env as *const *mut u8) } };
+-   #[cfg(windows)]
+-   if marking {
+-      // SAFETY: Discord's live window and the `Div` it is laying out.
+-      unsafe { mark_edited(window, div) };
+-   }
+    // SAFETY: Discord's live window and the `Div` it is laying out.
+    let lit = inspecting && unsafe { inspect(window, div) };
+    if styling {
+@@ -370,53 +361,6 @@ unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
+    }
+ }
+ 
+-/// Points over Discord's "(edited)" mark and hands its presses to
+-/// [`crate::edited_mark::PRESS`]. The `Div` is built again each frame, so the
+-/// listener is added once per build of it.
+-///
+-/// # Safety
+-/// `window` is the live window laying out `div`, which is null or live.
+-#[cfg(windows)]
+-unsafe fn mark_edited(window: usize, div: *mut u8) {
+-   let Some(found) = FOUND.get().filter(|_| !div.is_null()) else {
+-      return;
+-   };
+-   // SAFETY: as `style` reads them, from the `Div` being laid out.
+-   let (interactivity, has_id) = unsafe {
+-      let interactivity = div.add(found.gpui.div.interactivity).cast::<*mut u8>().read_unaligned();
+-      if interactivity.is_null() {
+-         return;
+-      }
+-      (interactivity, *interactivity.add(found.layout.element_id) != NO_ID)
+-   };
+-   if !has_id {
+-      return;
+-   }
+-   // SAFETY: the caller's live window, whose ID stack ends in the `Div`'s.
+-   let Some(message) = (unsafe { found.stack(window) }).and_then(|stack| {
+-      let last = stack.len().checked_sub(1)?;
+-      crate::edited_mark::marked(stack.name(last)?)
+-   }) else {
+-      return;
+-   };
+-   // SAFETY: the live `Div`'s base style, as `style` reads it.
+-   let boxed = unsafe {
+-      Boxed::open(interactivity.add(found.styles.style).cast::<*mut u8>().read_unaligned(), found)
+-   };
+-   if let Some(boxed) = boxed {
+-      boxed.style.set(boxed.style.at.mouse_cursor, crate::gpui::CURSOR_POINTING_HAND);
+-   }
+-   // SAFETY: the live `Div` owns this interactivity, and `PRESS` only uses the
+-   // id.
+-   unsafe {
+-      crate::modal::listen_mouse_down_at(
+-         interactivity,
+-         std::ptr::without_provenance_mut(usize::try_from(message).unwrap_or(0)),
+-         &crate::edited_mark::PRESS,
+-      )
+-   };
+-}
+-
+ /// Counts the ID path of `div`, if it has an ID, for the debug shell, and
+ /// whether it is the path painted over.
+ ///
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index b5913be1..ce7ca5ff 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -390,7 +390,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
+    let ending = |target| sheet.is_some_and(|sheet| sheet.index.any_ending_in(target));
+    let [glyph, picture, svg, quad] = &paint::HOOKS;
+    [
+-      (&layout::DIV, sheet.is_some_and(lays_out) || inspecting() || marking()),
++      (&layout::DIV, sheet.is_some_and(lays_out) || inspecting()),
+       // The request also reads the rem size, which painted `px` follow.
+       (&layout::NODE, ending(Target::Node) || sheet.is_some_and(paints_px)),
+       (&layout::SVG, ending(Target::Svg)),
+@@ -472,15 +472,6 @@ pub fn grays() -> bool {
+    running() && gray::supported()
+ }
+ 
+-/// Whether the marks of edited messages take clicks, which needs the layout
+-/// hook without any rule.
+-fn marking() -> bool {
+-   #[cfg(windows)]
+-   return running() && crate::edited_mark::clicking();
+-   #[cfg(not(windows))]
+-   false
+-}
+-
+ fn graying() -> bool {
+    #[cfg(windows)]
+    return grays() && gray::wanted();
+@@ -627,9 +618,8 @@ struct Flushed {
+    /// What the last flush put in effect, which `off` may have taken since.
+    showing:    Option<(Arc<Elements>, ThemeMode)>,
+    generation: u64,
+-   /// Whether the hooks went in for the debug shell, for the marks of edited
+-   /// messages and for gray pictures.
+-   recording:  [bool; 3],
++   /// Whether the hooks went in for the debug shell and for gray pictures.
++   recording:  [bool; 2],
+ }
+ 
+ impl Flushed {
+@@ -664,7 +654,7 @@ impl Flushed {
+          (None, None) => true,
+          _ => false,
+       };
+-      let recording = [inspecting(), marking(), graying()];
++      let recording = [inspecting(), graying()];
+       let lit = LIT_CHANGED.swap(false, Ordering::AcqRel);
+       if same {
+          if recording != self.recording {
+diff --git a/crates/runtime-desktop/src/hover_actions.rs b/crates/runtime-desktop/src/hover_actions.rs
+index 5c935f27..3079436f 100644
+--- a/crates/runtime-desktop/src/hover_actions.rs
++++ b/crates/runtime-desktop/src/hover_actions.rs
+@@ -20,7 +20,10 @@ use phoenix_runtime::{
+    MenuTarget,
+    WasmAction,
+ };
+-use phoenix_sigs::locate::hover_bar::HoverBar;
++use phoenix_sigs::locate::hover_bar::{
++   Bare,
++   HoverBar,
++};
+ 
+ use crate::{
+    composer::buttons,
+@@ -48,6 +51,7 @@ const ICON_PX: f32 = 20.0;
+ const RADIUS_PX: f32 = 4.0;
+ const HOVER_ALPHA: f32 = 0.12;
+ const CENTER: u8 = 4;
++const PROPS_WORDS: usize = 32;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Press {
+@@ -92,13 +96,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          return;
+       },
+    };
++   let (bar, frame) = (found.bar, found.frame);
++   if found.bare.is_none() {
++      log::warn!("hover bar: its props can't be read, Discord's buttons stay on every message");
++   }
+    let _ = FOUND.set(found);
+    // SAFETY: the locator checked how many arguments each reads, and both
+    // return the node they built.
+    unsafe {
+       if let Some(orig) = crate::hook::<BarFn>(
+          image,
+-         found.bar,
++         bar,
+          bar_detour as *const () as usize,
+          "hover bar: bar",
+       ) {
+@@ -106,7 +114,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       }
+       if let Some(orig) = crate::hook::<FrameFn>(
+          image,
+-         found.frame,
++         frame,
+          frame_detour as *const () as usize,
+          "hover bar: frame",
+       ) {
+@@ -114,11 +122,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       }
+    }
+    if BAR.get().is_some() && FRAME.get().is_some() {
+-      log::info!(
+-         "hover bar: hooked @ {:#x} and {:#x}",
+-         found.bar,
+-         found.frame
+-      );
++      log::info!("hover bar: hooked @ {bar:#x} and {frame:#x}");
+    }
+ }
+ 
+@@ -142,6 +146,10 @@ pub fn ready() -> bool {
+    missing.is_none()
+ }
+ 
++pub fn bares() -> bool {
++   BAR.get().is_some() && FOUND.get().is_some_and(|found| found.bare.is_some())
++}
++
+ pub fn on() -> bool {
+    ON.load(Ordering::Acquire)
+ }
+@@ -256,14 +264,22 @@ unsafe extern "C" fn bar_detour(props: *const u8, theme: usize, flag: u8) -> usi
+       let message = unsafe { props.add(found.message_at).cast::<u64>().read_unaligned() };
+       BUILDING.set(on().then_some(message));
+       if crate::accessories::bare_toolbar(message) {
+-         let empty = context_menu::hover_rows(message).is_empty();
++         let empty = !on() || context_menu::hover_rows(message).is_empty();
+          if let Some(node) = empty.then(crate::headers::empty_node).flatten() {
+             BUILDING.set(None);
+             return node;
+          }
+-         // SAFETY: the bar hands the frame its own second and third argument,
+-         // takes nothing over from its props and returns the frame's node.
+-         return unsafe { frame_detour(theme, flag) };
++         if let Some(bare) = &found.bare {
++            // SAFETY: the props are live, and as long as the bar reads them.
++            let props = unsafe { without_buttons(props, bare) };
++            if TOLD.first(3) {
++               log::info!("hover bar: placed one without Discord's buttons");
++            }
++            // SAFETY: the bar only reads its props, which outlive the call.
++            let node = unsafe { BAR.wait()(props.as_ptr().cast(), theme, flag) };
++            BUILDING.set(None);
++            return node;
++         }
+       }
+    }
+    let node = unsafe { BAR.wait()(props, theme, flag) };
+@@ -271,6 +287,32 @@ unsafe extern "C" fn bar_detour(props: *const u8, theme: usize, flag: u8) -> usi
+    node
+ }
+ 
++/// # Safety
++///
++/// `props` points to `bare.size` readable bytes.
++unsafe fn without_buttons(props: *const u8, bare: &Bare) -> [u64; PROPS_WORDS] {
++   let mut words = [0_u64; PROPS_WORDS];
++   let copy = words.as_mut_ptr().cast::<u8>();
++   let set = |at: usize, bytes: &[u8]| {
++      if at + bytes.len() <= size_of_val(&words) {
++         // SAFETY: checked to lie in `words`.
++         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), copy.add(at), bytes.len()) };
++      }
++   };
++   // SAFETY: the caller's, and no more than `words` holds.
++   set(0, unsafe {
++      std::slice::from_raw_parts(props, bare.size.min(PROPS_WORDS * 8))
++   });
++   set(bare.other, &[0]);
++   for at in bare.counts {
++      set(at, &[0; 8]);
++   }
++   for &(at, off) in &bare.flags {
++      set(at, &[off]);
++   }
++   words
++}
++
+ unsafe extern "C" fn frame_detour(theme: usize, flag: u8) -> usize {
+    let node = unsafe { FRAME.wait()(theme, flag) };
+    let Some(message) = BUILDING.take().filter(|_| node != 0) else {
+@@ -411,6 +453,23 @@ mod tests {
+       });
+    }
+ 
++   #[test]
++   fn a_bare_bar_keeps_everything_but_the_buttons() {
++      let props = [0x01_u8; 32];
++      let bare = Bare {
++         size:   24,
++         other:  5,
++         counts: [8, 16],
++         flags:  vec![(1, 0), (3, 2)],
++      };
++      // SAFETY: `props` holds more than `size` bytes.
++      let copy = unsafe { without_buttons(props.as_ptr(), &bare) };
++      let bytes = copy.map(u64::to_le_bytes);
++      assert_eq!(bytes[0], [1, 0, 1, 2, 1, 0, 1, 1]);
++      assert_eq!(bytes[1..4], [[0; 8]; 3]);
++      assert_eq!(props, [1; 32], "Discord's own stay as they were");
++   }
++
+    #[test]
+    fn only_holders_get_hover_buttons() {
+       offer(9_001, "message-actions", 3);
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 1871afcf..12f12877 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -617,6 +617,7 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    if X86_CODE {
+       feature("node_tips", || node_tips::install(&ix));
++      feature("edited_mark", || edited_mark::install(&image, &ix));
+    }
+    feature("accessories", || accessories::install(&image, &ix));
+    feature("profile_roles", || roles::install(&ix));
+@@ -2033,7 +2034,7 @@ impl Platform for Desktop {
+          Decoration::ReactionPill | Decoration::ProfileSection | Decoration::VoiceCard => false,
+          #[cfg(windows)]
+          Decoration::MessageToolbar => {
+-            hover_actions::ready() && context_menu::removes_rows()
++            hover_actions::ready() && hover_actions::bares() && context_menu::removes_rows()
+          },
+          #[cfg(windows)]
+          Decoration::MessageMedia => elements::grays(),
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 0ad2985f..536d8c43 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -728,6 +728,11 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
+    wasm::decorations::active(decoration)
+ }
+ 
++#[must_use]
++pub fn wasm_decorators(decoration: Decoration) -> Vec<String> {
++   wasm::decorations::plugins(decoration)
++}
++
+ /// What every wasm decorator at `decoration` draws for `id`, by priority.
+ /// Blocks on each plugin, so call it off Discord's UI threads. `None` when one
+ /// stayed busy, which redecorates `id` once that plugin is free.
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index 4fe094e5..fc78c394 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -166,6 +166,15 @@ impl ui::HostDecorator for Guest {
+    }
+ }
+ 
++#[must_use]
++pub fn plugins(decoration: Decoration) -> Vec<String> {
++   lock(&REGISTRATIONS)
++      .iter()
++      .filter(|registration| registration.decorator.decoration == decoration)
++      .map(|registration| registration.decorator.plugin.clone())
++      .collect()
++}
++
+ #[must_use]
+ pub fn active(decoration: Decoration) -> bool {
+    COUNTS[slot(decoration)].load(Ordering::Acquire) > 0
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 124ca0f9..3ba6b9be 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -40,6 +40,8 @@ pub mod fields;
+ #[cfg(desktop_locators)]
+ pub mod links;
+ #[cfg(desktop_locators)]
++pub mod edited_mark;
++#[cfg(desktop_locators)]
+ pub mod favorite_media;
+ #[cfg(desktop_locators)]
+ pub mod serde_layout;
+@@ -2323,10 +2325,25 @@ pub const LOCATORS: &[Locator] = &[
+          let found = hover_bar::hover_bar(ix)?;
+          hookable(ix, found.bar)?;
+          hookable(ix, found.frame)?;
++         if found.bare.is_none() {
++            return Err("its props can't be read, Discord's buttons stay".to_owned());
++         }
+          Ok(format!("{found:x?}"))
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "edited mark",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let name = edited_mark::edited_mark(ix)?;
++         hookable(ix, name)
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "avatar crop",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/edited_mark.rs b/crates/sigs/src/locate/edited_mark.rs
+new file mode 100644
+index 00000000..d3520ea8
+--- /dev/null
++++ b/crates/sigs/src/locate/edited_mark.rs
+@@ -0,0 +1,68 @@
++use iced_x86::Mnemonic;
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::Index,
++   only,
++};
++
++const NAME: &[u8] = b"\x07edited-\xc0";
++const REACH: usize = 40;
++
++pub fn edited_mark(ix: &Index<'_>) -> Found<usize> {
++   let templates = ix.text(NAME);
++   let mut names = Vec::new();
++   for func in ix.literal(NAME).iter() {
++      let body = insns(ix, func);
++      for (at, insn) in body.iter().enumerate() {
++         let loads = insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && usize::try_from(insn.memory_displacement64())
++               .is_ok_and(|target| templates.contains(&target));
++         if !loads {
++            continue;
++         }
++         names.push(
++            body[at..]
++               .iter()
++               .take(REACH)
++               .filter(|insn| insn.is_call_near())
++               .nth(1)
++               .and_then(|insn| usize::try_from(insn.near_branch64()).ok())
++               .ok_or("the edited mark's name goes nowhere")?,
++         );
++      }
++   }
++   names.sort_unstable();
++   names.dedup();
++   let name = only(names, "edited mark name")?;
++   let words = phoenix_hook::x86::stack_arity(ix.image, name)?;
++   if words != 0 {
++      return Err(format!("{name:#x} reads {words} argument words"));
++   }
++   if !reads_text(ix, name)? {
++      return Err(format!("{name:#x} does not take a text second"));
++   }
++   Ok(name)
++}
++
++fn reads_text(ix: &Index<'_>, func: usize) -> Found<bool> {
++   use iced_x86::Register::{
++      RAX,
++      RDX,
++   };
++
++   let body = insns(ix, &ix.func(func)?);
++   let mut read = [false; 2];
++   for insn in body.iter().take_while(|insn| !insn.is_call_near()) {
++      if insn.mnemonic() == Mnemonic::Mov && matches!(insn.memory_base(), RAX | RDX) {
++         match insn.memory_displacement64() {
++            0x8 => read[0] = true,
++            0x10 => read[1] = true,
++            _ => {},
++         }
++      }
++   }
++   Ok(read == [true; 2])
++}
+diff --git a/crates/sigs/src/locate/hover_bar.rs b/crates/sigs/src/locate/hover_bar.rs
+index 76984f8c..13eb976b 100644
+--- a/crates/sigs/src/locate/hover_bar.rs
++++ b/crates/sigs/src/locate/hover_bar.rs
+@@ -19,11 +19,20 @@ const CHOOSE_WORDS: usize = 5;
+ const ARGS: usize = 12;
+ const FRAME: &[u8] = b"hover-bar-frame";
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct HoverBar {
+    pub bar:        usize,
+    pub frame:      usize,
+    pub message_at: usize,
++   pub bare:       Option<Bare>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Bare {
++   pub size:   usize,
++   pub other:  usize,
++   pub counts: [usize; 2],
++   pub flags:  Vec<(usize, u8)>,
+ }
+ 
+ pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
+@@ -57,9 +66,112 @@ pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
+       bar: bar.start,
+       frame: frame.start,
+       message_at,
++      bare: bare(ix, &insns(ix, &bar), frame.start as u64),
+    })
+ }
+ 
++fn bare(ix: &Index<'_>, body: &[Instruction], frame: u64) -> Option<Bare> {
++   const MOST: usize = 0x100;
++   const BUTTONS: std::ops::RangeInclusive<usize> = 6..=16;
++
++   let props = body
++      .iter()
++      .take_while(|insn| !insn.is_call_near())
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::RCX
++      })?
++      .op0_register();
++   let field = |insn: &Instruction| {
++      let reads = (0..insn.op_count()).any(|op| insn.op_kind(op) == OpKind::Memory);
++      (reads
++         && [props, Register::RCX].contains(&insn.memory_base())
++         && insn.memory_index() == Register::None)
++         .then(|| usize::try_from(insn.memory_displacement64()).ok())
++         .flatten()
++   };
++   let tests = |insn: &&Instruction| {
++      insn.mnemonic() == Mnemonic::Cmp && insn.memory_size().size() == 1 && field(insn).is_some()
++   };
++   let drawn = body
++      .iter()
++      .position(|insn| insn.is_call_near() && insn.near_branch64() == frame)?;
++   let (before, after) = body.split_at(drawn + 1);
++   let other = field(before.iter().find(tests)?)?;
++   let end = after.iter().position(|insn| tests(&insn))?;
++   let buttons = &after[..end];
++   let mut flags = Vec::new();
++   for (at, insn) in buttons.iter().enumerate() {
++      let loads = insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Register
++         && insn.op0_register().size() == 1;
++      let Some(flag) = field(insn).filter(|_| loads) else {
++         continue;
++      };
++      let button = buttons[at..].iter().find(|insn| insn.is_call_near())?;
++      let button = insns(ix, &ix.func(usize::try_from(button.near_branch64()).ok()?).ok()?);
++      let first = button.iter().find(|insn| insn.mnemonic() == Mnemonic::Cmp)?;
++      let direct = insn.op0_register() == Register::R8L;
++      let off = match (first.op0_kind(), first.immediate8()) {
++         (OpKind::Memory, 1) if !direct => 0,
++         (OpKind::Register, none) if direct && first.op0_register() == Register::R8L => none,
++         _ => return None,
++      };
++      flags.push((flag, off));
++   }
++   let counts = <[usize; 2]>::try_from(counts(before, &field)).ok()?;
++   let size = body
++      .iter()
++      .filter(|insn| insn.memory_base() == props)
++      .filter_map(|insn| Some(field(insn)? + insn.memory_size().size()))
++      .chain(flags.iter().map(|&(flag, _)| flag + 1))
++      .chain([other + 1])
++      .max()?
++      .next_multiple_of(8);
++   (BUTTONS.contains(&flags.len()) && size <= MOST).then_some(Bare {
++      size,
++      other,
++      counts,
++      flags,
++   })
++}
++
++fn counts(body: &[Instruction], field: &impl Fn(&Instruction) -> Option<usize>) -> Vec<usize> {
++   let mut held: Vec<(Register, usize)> = Vec::new();
++   let mut counts = Vec::new();
++   for insn in body {
++      if insn.is_call_near() {
++         break;
++      }
++      let to = insn.op0_register();
++      if insn.op0_kind() != OpKind::Register || !to.is_gpr64() {
++         continue;
++      }
++      let from = |held: &[(Register, usize)], reg: Register| {
++         held.iter().find(|(known, _)| *known == reg).map(|(_, at)| *at)
++      };
++      let now = match insn.mnemonic() {
++         Mnemonic::Mov => field(insn),
++         Mnemonic::Imul if insn.op1_kind() == OpKind::Register => from(&held, insn.op1_register()),
++         Mnemonic::Add if insn.op1_kind() == OpKind::Register => {
++            if let (Some(length), Some(first)) = (from(&held, to), from(&held, insn.op1_register()))
++               && length == first + 8
++            {
++               counts.push(length);
++            }
++            None
++         },
++         Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push => continue,
++         _ => None,
++      };
++      held.retain(|(known, _)| *known != to);
++      held.extend(now.map(|at| (to, at)));
++   }
++   counts
++}
++
+ pub fn hover_buttons(ix: &Index<'_>) -> Found<usize> {
+    let mut both = ix
+       .literal(BUILDER)
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index f0c1c740..8da34e73 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -868,6 +868,9 @@ pub static HOVER_BAR: Locator<locate::hover_bar::HoverBar> =
+    Locator::new("hover_bar::hover_bar", |ix| {
+       locate::hover_bar::hover_bar(ix)
+    });
++pub static EDITED_MARK: Locator<usize> = Locator::new("edited_mark::edited_mark", |ix| {
++   locate::edited_mark::edited_mark(ix)
++});
+ pub static AVATAR_CROP: Locator<locate::avatar_crop::AvatarCrop> =
+    Locator::new("avatar_crop::avatar_crop", |ix| {
+       locate::avatar_crop::avatar_crop(ix)
+@@ -925,6 +928,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &HOVER_BAR,
+    #[cfg(windows)]
++   &EDITED_MARK,
++   #[cfg(windows)]
+    &OWNER_ROWS,
+    #[cfg(windows)]
+    &ROLE_MENUS,

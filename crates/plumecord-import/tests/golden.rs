@@ -243,3 +243,47 @@ fn message_box_plugins_carry_their_state_and_lists() {
         })
     );
 }
+
+#[test]
+fn text_replace_carries_both_lists_as_one() {
+    let rules = |json: &str| {
+        let setup = parse(Kind::Vencord, Path::new("themes"), json.as_bytes()).unwrap();
+        let index = repo_index();
+        let plugins = bundled_off(&index);
+        let plan = plan(
+            &setup,
+            &Target {
+                index: &index,
+                plugins: &plugins,
+                specs: None,
+            },
+        );
+        let file: Value =
+            serde_json::from_slice(&choices(b"{}", &plan, &BTreeSet::new(), &index)).unwrap();
+        file["settings"]["text-replace"]["rules"].clone()
+    };
+    let both = rules(
+        r#"{ "plugins": { "TextReplace": { "enabled": true,
+            "stringRules": [
+                { "find": "brb", "replace": "be right back", "onlyIfIncludes": "", "id": "a" },
+                { "find": "", "replace": "", "onlyIfIncludes": "", "id": "b" }
+            ],
+            "regexRules": [
+                { "find": "/colou?r/gi", "replace": "hue", "onlyIfIncludes": "x", "id": "c" }
+            ] } } }"#,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(both.as_str().unwrap()).unwrap(),
+        json!({
+            "stringRules": [{ "find": "brb", "replace": "be right back", "onlyIfIncludes": "" }],
+            "regexRules": [{ "find": "/colou?r/gi", "replace": "hue", "onlyIfIncludes": "x" }],
+        })
+    );
+    let empty = r#"[{ "find": "", "replace": "", "onlyIfIncludes": "", "id": "b" }]"#;
+    assert_eq!(
+        rules(&format!(
+            r#"{{ "plugins": {{ "TextReplace": {{ "enabled": true, "stringRules": {empty}, "regexRules": {empty} }} }} }}"#
+        )),
+        Value::Null
+    );
+}

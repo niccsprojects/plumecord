@@ -1,0 +1,988 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:57:51 +0100
+Subject: [PATCH] feat(call-timer): show the time under the channel name in the
+ voice panel
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/call_timer.rs               |  33 +++-
+ crates/runtime-desktop/src/headers.rs         |  29 ++++
+ crates/runtime-desktop/src/holds.rs           |   8 +
+ crates/runtime-desktop/src/lib.rs             |  15 ++
+ crates/runtime-desktop/src/voice_line.rs      | 110 +++++++++++++
+ crates/runtime-mobile/src/lib.rs              |   1 +
+ crates/runtime/src/gateway.rs                 |   1 +
+ crates/runtime/src/lib.rs                     |   1 +
+ crates/runtime/src/platform.rs                |   2 +
+ crates/runtime/src/voice.rs                   | 146 ++++++++++++++++++
+ crates/runtime/src/wasm/imports.rs            |   3 +
+ crates/sigs/src/locate.rs                     |  13 ++
+ crates/sigs/src/locate/voice_panel.rs         | 138 +++++++++++++++++
+ crates/sigs/src/located.rs                    |   6 +
+ plugins/Cargo.lock                            |   2 +-
+ plugins/call-timer/Cargo.toml                 |   2 +-
+ plugins/call-timer/src/lib.rs                 |  84 ++++++----
+ 17 files changed, 556 insertions(+), 38 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/voice_line.rs
+ create mode 100644 crates/runtime/src/voice.rs
+ create mode 100644 crates/sigs/src/locate/voice_panel.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/call_timer.rs b/crates/plugin-harness/tests/plugins/call_timer.rs
+index 98fe56c9..6cb8b355 100644
+--- a/crates/plugin-harness/tests/plugins/call_timer.rs
++++ b/crates/plugin-harness/tests/plugins/call_timer.rs
+@@ -20,9 +20,9 @@ scenario!(times_a_call_from_when_i_join, |app| {
+    });
+ 
+    let panel = app.panel().expect("the timer is drawn");
+-   assert_eq!(panel.title, "In call");
+    // A slow run can read it a tick late.
+-   assert!(panel.subtitle.starts_with("00:0"), "{}", panel.subtitle);
++   assert!(panel.title.starts_with("00:0"), "{}", panel.title);
++   assert_eq!(panel.subtitle, "", "the line is only the time");
+ });
+ 
+ scenario!(clears_the_timer_when_i_leave, |app| {
+@@ -39,6 +39,29 @@ scenario!(clears_the_timer_when_i_leave, |app| {
+    assert_eq!(app.panel(), None);
+ });
+ 
++scenario!(starts_again_in_another_channel, |app| {
++   app.change(Change::SignedIn);
++   for channel in [500, 501] {
++      app.change(Change::Voice {
++         user:    app.me(),
++         channel: Some(channel),
++      });
++      assert!(app.panel().is_some(), "the timer is drawn in {channel}");
++   }
++});
++
++scenario!(is_a_card_where_the_voice_panel_is_not_found, |app| {
++   app.refuse("voice-line");
++   app.restart();
++   app.change(Change::SignedIn);
++   app.change(Change::Voice {
++      user:    app.me(),
++      channel: Some(500),
++   });
++
++   assert_eq!(app.panel().expect("the timer is drawn").title, "In call");
++});
++
+ scenario!(ignores_someone_else_joining, |app| {
+    let other = app.user();
+ 
+@@ -83,8 +106,8 @@ scenario!(human_format_shows_in_the_panel, |app| {
+    });
+ 
+    let panel = app.panel().expect("the timer is drawn");
+-   assert!(panel.subtitle.ends_with('s'), "{}", panel.subtitle);
+-   assert!(!panel.subtitle.contains(':'), "{}", panel.subtitle);
++   assert!(panel.title.ends_with('s'), "{}", panel.title);
++   assert!(!panel.title.contains(':'), "{}", panel.title);
+ });
+ 
+ scenario!(minutes_only_when_seconds_are_hidden, |app| {
+@@ -95,5 +118,5 @@ scenario!(minutes_only_when_seconds_are_hidden, |app| {
+       channel: Some(500),
+    });
+ 
+-   assert_eq!(app.panel().expect("the timer is drawn").subtitle, "00:00");
++   assert_eq!(app.panel().expect("the timer is drawn").title, "00:00");
+ });
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 1cbfcc90..cac94165 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -949,6 +949,35 @@ fn append_text(
+    }
+ }
+ 
++#[cfg(windows)]
++pub fn makes_text() -> bool {
++   SYMBOLS.get().is_some_and(|symbols| symbols.nodes.text.is_some())
++}
++
++#[cfg(windows)]
++pub fn text_node(
++   text: &str,
++   color: u32,
++   look: impl FnOnce(*mut c_void) -> *mut c_void,
++) -> Option<*mut c_void> {
++   let fns = SYMBOLS.get()?.nodes.text.as_ref()?;
++   let text = SmolStr::counted(text);
++   // SAFETY: as in [`append_text`].
++   unsafe {
++      let mut node = (fns.new)();
++      if !node.is_null() {
++         node = look(node);
++      }
++      if !node.is_null() {
++         node = (fns.color)(node, accessories::argb_to_rgba(color));
++      }
++      if !node.is_null() {
++         node = (fns.push)(node, &raw const text);
++      }
++      (!node.is_null()).then_some(node)
++   }
++}
++
+ /// `child_node` adding the name wrapper, the decorations' icons, or their
+ /// text where they drew none, before and after it. The island hands it what the
+ /// builder's frame slots are addressed from as `frame`.
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 72e79f76..cd84c81f 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -91,6 +91,7 @@ pub enum Hold {
+    SkipPinConfirm,
+    QuickReply,
+    QuickReplyNoPing,
++   VoiceLine,
+    ReplyPing(ReplyPing),
+    ChannelLeft(u32),
+    ButtonScope(ButtonScope),
+@@ -169,6 +170,7 @@ impl Hold {
+          Self::ForwardSource => "forwarded messages",
+          Self::RoundStatusDots => "status dots",
+          Self::SkipPinConfirm => "pinning",
++         Self::VoiceLine => "the voice panel",
+          Self::QuickReply | Self::QuickReplyNoPing => "replying with keys",
+          Self::ReplyPing(_) => "the switch above a reply",
+          Self::ChannelLeft(_) => "the open channel",
+@@ -348,6 +350,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::TextAction(_) => crate::context_menu::finds_rows(),
+       #[cfg(windows)]
+       Hold::QuickReply => crate::quick_reply::ready(),
++      #[cfg(windows)]
++      Hold::VoiceLine => crate::voice_line::ready(),
+       #[cfg(not(windows))]
+       Hold::FullSearchContext
+       | Hold::ShowAllMessageButtons
+@@ -359,6 +363,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       | Hold::RoundStatusDots
+       | Hold::SkipPinConfirm
+       | Hold::QuickReply
++      | Hold::VoiceLine
+       | Hold::QuickReplyNoPing
+       | Hold::ReplyPing(_)
+       | Hold::ChannelLeft(_)
+@@ -496,6 +501,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::RoundStatusDots
+          | Hold::SkipPinConfirm
+          | Hold::QuickReply
++         | Hold::VoiceLine
+          | Hold::QuickReplyNoPing
+          | Hold::ReplyPing(_)
+          | Hold::ChannelLeft(_)
+@@ -680,6 +686,8 @@ fn apply(held: &[Held]) {
+       held.iter().any(|entry| entry.hold == Hold::ShowAllMessageButtons),
+    );
+    #[cfg(windows)]
++   crate::voice_line::enable(held.iter().any(|entry| entry.hold == Hold::VoiceLine));
++   #[cfg(windows)]
+    crate::quick_reply::enable(
+       held.iter().any(|entry| entry.hold == Hold::QuickReply),
+       held.iter().any(|entry| entry.hold == Hold::QuickReplyNoPing),
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 4dc3aa11..367411c3 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -176,6 +176,8 @@ mod up_arrow;
+ mod unread_badge;
+ mod user_link;
+ mod user_panel;
++#[cfg(windows)]
++mod voice_line;
+ mod user_settings;
+ mod vencord_import;
+ #[cfg(windows)]
+@@ -635,6 +637,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+    feature("gif_picker", || gif_picker::install(&image, &ix));
+    feature("user_panel", || user_panel::install(&image, &ix));
++   #[cfg(windows)]
++   feature("voice_line", || voice_line::install(&image, &ix));
+    if X86_CODE {
+       views::install(&ix);
+    }
+@@ -1078,9 +1082,16 @@ impl Platform for Desktop {
+ 
+    fn show_user_panel(&self, id: u64, panel: Option<&PanelSpec>) {
+       let Some(panel) = panel else {
++         #[cfg(windows)]
++         voice_line::set(id, None);
+          user_panel::remove(&[id]);
+          return;
+       };
++      #[cfg(windows)]
++      if voice_line::takes(panel) {
++         voice_line::set(id, Some(&panel.title));
++         return;
++      }
+       user_panel::set(user_panel::Panel {
+          id,
+          image: panel.image.clone(),
+@@ -1109,6 +1120,8 @@ impl Platform for Desktop {
+    }
+ 
+    fn remove_user_panel(&self, id: u64) {
++      #[cfg(windows)]
++      voice_line::set(id, None);
+       user_panel::remove(&[id]);
+    }
+ 
+@@ -1226,6 +1239,7 @@ impl Platform for Desktop {
+          Tweak::RoundStatusDots if cfg!(windows) => Hold::RoundStatusDots,
+          Tweak::SkipPinConfirm if cfg!(windows) => Hold::SkipPinConfirm,
+          Tweak::QuickReply if cfg!(windows) => Hold::QuickReply,
++         Tweak::VoiceLine if cfg!(windows) => Hold::VoiceLine,
+          Tweak::QuickReplyNoPing if cfg!(windows) => Hold::QuickReplyNoPing,
+          Tweak::ReplyPing(rule) if cfg!(windows) => Hold::ReplyPing(rule),
+          Tweak::ChannelLeft(tag) if cfg!(windows) => Hold::ChannelLeft(tag),
+@@ -1315,6 +1329,7 @@ impl Platform for Desktop {
+          | Tweak::RoundStatusDots
+          | Tweak::SkipPinConfirm
+          | Tweak::QuickReply
++         | Tweak::VoiceLine
+          | Tweak::QuickReplyNoPing
+          | Tweak::ReplyPing(_)
+          | Tweak::ChannelLeft(_)
+diff --git a/crates/runtime-desktop/src/voice_line.rs b/crates/runtime-desktop/src/voice_line.rs
+new file mode 100644
+index 00000000..7f8a7b1a
+--- /dev/null
++++ b/crates/runtime-desktop/src/voice_line.rs
+@@ -0,0 +1,110 @@
++use std::{
++   ffi::c_void,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::PanelSpec;
++use phoenix_sigs::locate::voice_panel::VoicePanel;
++
++type ChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
++type TypographyFn = unsafe extern "C" fn(*mut c_void, u16, bool) -> *mut c_void;
++
++static CHILD: OnceLock<ChildFn> = OnceLock::new();
++static FOUND: OnceLock<VoicePanel> = OnceLock::new();
++static ENABLED: AtomicBool = AtomicBool::new(false);
++static LINE: Mutex<Option<(u64, String)>> = Mutex::new(None);
++
++const CONNECTED: u32 = 0xFF73_C48B;
++
++fn line() -> std::sync::MutexGuard<'static, Option<(u64, String)>> {
++   LINE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::VOICE_PANEL.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("voice panel: {err}, no plugin line under the channel");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   // SAFETY: runs from `prepare` before Discord's threads, and `child` takes
++   // the column and its line and returns the column.
++   if let Some(orig) = unsafe {
++      crate::hook_call::<ChildFn>(
++         image,
++         found.site,
++         child as *const () as usize,
++         "voice panel",
++      )
++   } {
++      let _ = CHILD.set(orig);
++      log::info!("voice panel: hooked the channel line @ {:#x}", found.site);
++   }
++}
++
++pub fn ready() -> bool {
++   CHILD.get().is_some() && crate::headers::makes_text()
++}
++
++pub fn enable(on: bool) {
++   ENABLED.store(on, Ordering::Relaxed);
++}
++
++pub fn takes(panel: &PanelSpec) -> bool {
++   ENABLED.load(Ordering::Relaxed)
++      && panel.subtitle.is_empty()
++      && panel.progress.is_none()
++      && panel.buttons.is_empty()
++}
++
++pub fn set(id: u64, text: Option<&str>) {
++   let mut line = line();
++   let ours = line.as_ref().is_some_and(|(held, _)| *held == id);
++   let next = text.map(|text| (id, text.to_owned()));
++   if *line == next || next.is_none() && !ours {
++      return;
++   }
++   *line = next;
++   drop(line);
++   crate::accessories::invalidate_discord_windows();
++}
++
++unsafe extern "C" fn child(column: *mut c_void, channel: *mut c_void) -> *mut c_void {
++   let orig = *CHILD.wait();
++   // SAFETY: Discord's own arguments.
++   let column = unsafe { orig(column, channel) };
++   if column.is_null() {
++      return column;
++   }
++   std::panic::catch_unwind(|| {
++      let text = line().as_ref().map(|(_, text)| text.clone())?;
++      let found = FOUND.get()?;
++      let color = crate::mana_theme::read_token("text-voice-connected")
++         .map_or(CONNECTED, crate::mana_theme::color_to_argb);
++      let node = crate::headers::text_node(&text, color, |node| {
++         // SAFETY: the locator read this call with these arguments off the
++         // channel's own line.
++         unsafe {
++            let typography = std::mem::transmute::<usize, TypographyFn>(found.typography);
++            typography(node, found.style, found.flag)
++         }
++      })?;
++      // SAFETY: `column` is what Discord's `child` just returned, and `node` a
++      // fresh one it takes.
++      Some(unsafe { orig(column, node) })
++   })
++   .ok()
++   .flatten()
++   .unwrap_or(column)
++}
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 727bd2aa..9d127f8b 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -348,6 +348,7 @@ impl Platform for Mobile {
+          | Tweak::RoundStatusDots
+          | Tweak::SkipPinConfirm
+          | Tweak::QuickReply
++         | Tweak::VoiceLine
+          | Tweak::QuickReplyNoPing
+          | Tweak::ReplyPing(_)
+          | Tweak::ChannelLeft(_)
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 92a20bf0..227f8457 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -966,6 +966,7 @@ unsafe fn run_detour(
+       ("READY_SUPPLEMENTAL", Some(json)) => crate::presence::ready_supplemental(json),
+       ("PRESENCE_UPDATE", Some(json)) => crate::presence::presence_update(json),
+       ("READY", Some(json)) => crate::vouches::ready(store.addr(), json),
++      ("VOICE_STATE_UPDATE", Some(json)) => crate::voice::update(json),
+       _ => {},
+    }
+ 
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 745ddb00..eb954c69 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -76,6 +76,7 @@ pub mod save;
+ pub mod store;
+ pub mod traffic;
+ pub mod update;
++pub mod voice;
+ pub mod vouches;
+ pub mod wasm;
+ 
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 8319d112..eacf93f0 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -188,6 +188,7 @@ pub enum Tweak {
+    /// Pinning and unpinning a message skips Discord's confirmation.
+    SkipPinConfirm,
+    QuickReply,
++   VoiceLine,
+    QuickReplyNoPing,
+    ReplyPing(ReplyPing),
+    ChannelLeft(u32),
+@@ -310,6 +311,7 @@ impl FromStr for Tweak {
+          "round-status-dots" => Self::RoundStatusDots,
+          "skip-pin-confirm" => Self::SkipPinConfirm,
+          "quick-reply" => Self::QuickReply,
++         "voice-line" => Self::VoiceLine,
+          "quick-reply-no-ping" => Self::QuickReplyNoPing,
+          "reply-ping-off" => Self::ReplyPing(ReplyPing::Off),
+          "reply-ping-off-for-listed" => Self::ReplyPing(ReplyPing::OffForListed),
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+new file mode 100644
+index 00000000..602467e1
+--- /dev/null
++++ b/crates/runtime/src/voice.rs
+@@ -0,0 +1,146 @@
++use std::{
++   sync::{
++      Mutex,
++      PoisonError,
++   },
++   time::{
++      SystemTime,
++      UNIX_EPOCH,
++   },
++};
++
++use serde_json::Value;
++
++pub const KEY: &str = "sunbird:voice";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Call {
++   channel: u64,
++   since:   u64,
++}
++
++static CALL: Mutex<Option<Call>> = Mutex::new(None);
++
++#[derive(serde::Deserialize)]
++struct State<'a> {
++   user_id:      &'a str,
++   channel_id:   Option<&'a str>,
++   #[serde(default)]
++   connected_at: Value,
++}
++
++pub fn update(json: &str) {
++   let Ok(state) = serde_json::from_str::<State>(json) else {
++      return;
++   };
++   let me = crate::current_user();
++   if me.is_none() || state.user_id.parse().ok() != me {
++      return;
++   }
++   let mut call = CALL.lock().unwrap_or_else(PoisonError::into_inner);
++   *call = next(*call, &state, now());
++}
++
++fn now() -> u64 {
++   SystemTime::now()
++      .duration_since(UNIX_EPOCH)
++      .map_or(0, |since| {
++         u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
++      })
++}
++
++fn next(call: Option<Call>, state: &State<'_>, now: u64) -> Option<Call> {
++   let channel = state.channel_id?.parse().ok()?;
++   if let Some(call) = call.filter(|call| call.channel == channel) {
++      return Some(call);
++   }
++   Some(Call {
++      channel,
++      since: joined(&state.connected_at)
++         .filter(|&at| at <= now)
++         .unwrap_or(now),
++   })
++}
++
++fn joined(at: &Value) -> Option<u64> {
++   const SECONDS_BELOW: f64 = 1.0e11;
++   let at = at
++      .as_f64()
++      .or_else(|| at.as_str()?.parse().ok())
++      .filter(|&at| at > 0.0)?;
++   let ms = if at < SECONDS_BELOW { at * 1000.0 } else { at };
++   #[expect(
++      clippy::cast_possible_truncation,
++      clippy::cast_sign_loss,
++      reason = "a positive time, and the cast saturates"
++   )]
++   Some(ms as u64)
++}
++
++pub fn call() -> Option<String> {
++   CALL
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .map(|call| {
++         format!(
++            r#"{{"channel_id":"{}","since":{}}}"#,
++            call.channel, call.since
++         )
++      })
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const NOW: u64 = 1_800_000_000_000;
++
++   fn after(call: Option<Call>, json: &str) -> Option<Call> {
++      next(
++         call,
++         &serde_json::from_str(json).expect("a voice state"),
++         NOW,
++      )
++   }
++
++   #[test]
++   fn a_call_keeps_its_start_until_the_channel_changes() {
++      let joined = after(
++         None,
++         r#"{"user_id":"1","channel_id":"5","connected_at":1799999990}"#,
++      );
++      assert_eq!(
++         joined,
++         Some(Call {
++            channel: 5,
++            since:   1_799_999_990_000,
++         })
++      );
++      assert_eq!(
++         after(
++            joined,
++            r#"{"user_id":"1","channel_id":"5","self_mute":true}"#
++         ),
++         joined
++      );
++      assert_eq!(
++         after(joined, r#"{"user_id":"1","channel_id":"6"}"#).map(|call| call.since),
++         Some(NOW)
++      );
++      assert_eq!(after(joined, r#"{"user_id":"1","channel_id":null}"#), None);
++   }
++
++   #[test]
++   fn a_start_is_read_in_seconds_milliseconds_or_text() {
++      for (at, ms) in [
++         ("1799999990", Some(1_799_999_990_000)),
++         ("1799999990.5", Some(1_799_999_990_500)),
++         ("1799999990000", Some(1_799_999_990_000)),
++         (r#""1799999990""#, Some(1_799_999_990_000)),
++         ("null", None),
++         ("0", None),
++      ] {
++         assert_eq!(joined(&serde_json::from_str(at).expect("JSON")), ms, "{at}");
++      }
++   }
++}
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 98cea6e7..0b97dfcb 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -424,6 +424,9 @@ const OWN_SETTING: &str = "setting:";
+ 
+ impl storage::Host for Guest {
+    fn get(&mut self, key: String) -> Option<String> {
++      if key == crate::voice::KEY {
++         return crate::voice::call();
++      }
+       self
+          .plugin
+          .with_stored(|values| values.get(&key).map(|value| value.get().to_owned()))
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index e1394650..aeabe51b 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -144,6 +144,8 @@ pub mod stream;
+ pub mod user_link;
+ #[cfg(desktop_locators)]
+ pub mod user_panel;
++#[cfg(desktop_locators)]
++pub mod voice_panel;
+ pub mod vec_push;
+ #[cfg(desktop_locators)]
+ pub mod voice_message;
+@@ -2011,6 +2013,17 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "voice panel",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         voice_panel::voice_panel(ix).map(|found| format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "user panel",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/voice_panel.rs b/crates/sigs/src/locate/voice_panel.rs
+new file mode 100644
+index 00000000..aadb182d
+--- /dev/null
++++ b/crates/sigs/src/locate/voice_panel.rs
+@@ -0,0 +1,138 @@
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   FlowControl,
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use crate::{
++   Found,
++   index::{
++      Index,
++      Isa,
++      LITERAL_REACH,
++   },
++   one,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct VoicePanel {
++   pub site:       usize,
++   pub typography: usize,
++   pub style:      u16,
++   pub flag:       bool,
++}
++
++const REACH: usize = 0x200;
++
++pub fn voice_panel(ix: &Index<'_>) -> Found<VoicePanel> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the voice panel is only known on Windows".to_owned());
++   }
++   let func = ix.literal(b"rtc-status-block").one("voice panel lines")?;
++   let load = |name: &[u8]| {
++      let sites = ix
++         .text(name)
++         .into_iter()
++         .flat_map(|hit| {
++            let loads = ix.loads_of(hit.saturating_sub(LITERAL_REACH)..hit + 1);
++            loads.into_iter().filter(move |&(_, target)| target == hit)
++         })
++         .map(|(site, _)| site)
++         .filter(|site| (func.start..func.end).contains(site))
++         .collect::<Vec<_>>();
++      one(&String::from_utf8_lossy(name), &sites)
++   };
++   let site = second_line(&calls(ix, load(b"rtc-label-wrapper")?)?)
++      .ok_or("the voice panel's column does not take two lines")?;
++   let line = calls(ix, load(b"rtc-channel-line")?)?
++      .into_iter()
++      .find_map(|call| Some((call.target, call.style?, call.flag?)));
++   let (typography, style, flag) = line.ok_or("the voice panel's channel sets no type")?;
++   Ok(VoicePanel {
++      site,
++      typography,
++      style,
++      flag,
++   })
++}
++
++struct Call {
++   at:     usize,
++   target: usize,
++   style:  Option<u16>,
++   flag:   Option<bool>,
++}
++
++fn second_line(calls: &[Call]) -> Option<usize> {
++   calls
++      .windows(3)
++      .find(|calls| calls.iter().all(|call| call.target == calls[0].target))
++      .map(|calls| calls[1].at)
++}
++
++fn calls(ix: &Index<'_>, at: usize) -> Found<Vec<Call>> {
++   let code = ix
++      .image
++      .read(at, REACH)
++      .ok_or("the voice panel's code ends early")?;
++   let mut decoder = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE);
++   let mut found = Vec::new();
++   let (mut style, mut flag) = (None, None);
++   let mut insn = Instruction::default();
++   while decoder.can_decode() {
++      decoder.decode_out(&mut insn);
++      match insn.flow_control() {
++         FlowControl::Next | FlowControl::ConditionalBranch => {},
++         FlowControl::Call if insn.op0_kind() == OpKind::NearBranch64 => {
++            found.push(Call {
++               at:     usize::try_from(insn.ip()).map_err(|err| err.to_string())?,
++               target: usize::try_from(insn.near_branch_target()).map_err(|err| err.to_string())?,
++               style:  style.take(),
++               flag:   flag.take(),
++            });
++            continue;
++         },
++         _ => break,
++      }
++      if insn.mnemonic() == Mnemonic::Mov && insn.op0_kind() == OpKind::Register {
++         match (insn.op0_register(), insn.op1_kind()) {
++            (Register::DX, OpKind::Immediate16) => style = Some(insn.immediate16()),
++            (Register::R8L, OpKind::Immediate8) => flag = Some(insn.immediate8() != 0),
++            _ => {},
++         }
++      }
++   }
++   Ok(found)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      Call,
++      second_line,
++   };
++
++   #[test]
++   fn the_second_line_is_the_middle_of_three_like_calls() {
++      let calls = |targets: &[usize]| {
++         targets
++            .iter()
++            .enumerate()
++            .map(|(at, &target)| {
++               Call {
++                  at,
++                  target,
++                  style: None,
++                  flag: None,
++               }
++            })
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(second_line(&calls(&[1, 2, 2, 3, 3, 3, 3])), Some(4));
++      assert_eq!(second_line(&calls(&[1, 2, 2, 3])), None);
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 246ef9c0..83fb1584 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -791,6 +791,10 @@ pub static USER_PANELS: Locator<locate::user_panel::UserPanel> =
+    Locator::new("user_panel::user_panels", |ix| {
+       locate::user_panel::user_panels(ix)
+    });
++pub static VOICE_PANEL: Locator<locate::voice_panel::VoicePanel> =
++   Locator::new("voice_panel::voice_panel", |ix| {
++      locate::voice_panel::voice_panel(ix)
++   });
+ pub static VOICE_PLAYER: Locator<locate::voice_message::VoicePlayer> =
+    Locator::new("voice_message::voice_player", |ix| {
+       locate::voice_message::voice_player(ix)
+@@ -1112,6 +1116,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &UNLOADED_USERS,
+    &USER_PANELS,
+    #[cfg(windows)]
++   &VOICE_PANEL,
++   #[cfg(windows)]
+    &VOICE_PLAYER,
+    #[cfg(any(x86_desktop, arm64_desktop))]
+    &VOICE_JOIN,
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 9d610b9b..5cd819e0 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -70,7 +70,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "call-timer"
+-version = "0.4.0"
++version = "0.5.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/call-timer/Cargo.toml b/plugins/call-timer/Cargo.toml
+index aa8f0070..87de8b41 100644
+--- a/plugins/call-timer/Cargo.toml
++++ b/plugins/call-timer/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "call-timer"
+-version           = "0.4.0"
++version           = "0.5.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/call-timer/src/lib.rs b/plugins/call-timer/src/lib.rs
+index 99c59221..0a906adc 100644
+--- a/plugins/call-timer/src/lib.rs
++++ b/plugins/call-timer/src/lib.rs
+@@ -11,9 +11,16 @@ use sunbird::plugin::{
+    },
+    host::{
+       current_user,
++      defer,
+       now,
+       sleep,
+    },
++   json::Value,
++   storage,
++   tweaks::{
++      Held,
++      take,
++   },
+    ui::{
+       Panel,
+       UserPanel,
+@@ -43,17 +50,18 @@ struct Options {
+    show_seconds: bool,
+ }
+ 
++const CALL: &str = "sunbird:voice";
++const LINE: &str = "voice-line";
++
+ #[derive(Default)]
+ struct State {
+    hooks:   Vec<Subscription>,
+    panel:   Option<UserPanel>,
++   line:    Option<Held>,
+    me:      Option<u64>,
+-   /// READY's voice session. A voice state for another session is another
+-   /// device's call.
+-   session: Option<String>,
+    channel: Option<u64>,
+-   /// When the current call started, 0 outside one. A tick loop stops once it
+-   /// no longer matches.
++   /// When you joined, 0 outside a call. A tick loop stops once it no longer
++   /// matches.
+    started: u64,
+    human:   bool,
+    seconds: bool,
+@@ -65,16 +73,22 @@ thread_local! {
+ }
+ 
+ fn drawn(state: &State) -> Panel {
++   let time = clock::elapsed(
++      now().saturating_sub(state.started),
++      state.human,
++      state.seconds,
++   );
++   let (title, subtitle) = if state.line.is_some() {
++      (time, String::new())
++   } else {
++      ("In call".to_owned(), time)
++   };
+    Panel {
+-      image:    None,
+-      title:    "In call".to_owned(),
+-      subtitle: clock::elapsed(
+-         now().saturating_sub(state.started),
+-         state.human,
+-         state.seconds,
+-      ),
++      image: None,
++      title,
++      subtitle,
+       progress: None,
+-      buttons:  Vec::new(),
++      buttons: Vec::new(),
+    }
+ }
+ 
+@@ -100,19 +114,21 @@ async fn tick(since: u64) {
+    }
+ }
+ 
+-/// Moves to `channel`, and returns when the call started if a new one did.
+-fn follow(state: &mut State, channel: Option<u64>, session: Option<String>) -> Option<u64> {
+-   // You have one voice state, so a call another device took ends this one.
+-   let channel = if session.is_some() && session != state.session {
+-      None
+-   } else {
+-      channel
+-   };
++fn call() -> Option<(u64, u64)> {
++   let call = Value::parse(&storage::get(CALL)?)?;
++   Some((call.get("channel_id")?.unsigned()?, call.get("since")?.unsigned()?))
++}
++
++fn follow(state: &mut State, channel: Option<u64>) -> Option<u64> {
+    if channel == state.channel {
+       return None;
+    }
+    state.channel = channel;
+-   state.started = if channel.is_some() { now() } else { 0 };
++   state.started = channel.map_or(0, |channel| {
++      call()
++         .filter(|&(seen, _)| seen == channel)
++         .map_or_else(now, |(_, since)| since)
++   });
+    if state.started == 0 {
+       if let Some(panel) = &state.panel {
+          panel.update(None);
+@@ -128,8 +144,8 @@ struct CallTimer;
+    platform: "desktop",
+    settings: Options,
+    grants: [gateway],
+-   description: "Shows how long you have been in a voice call (Desktop, after a restart)",
+-   version: "0.4.0",
++   description: "Shows how long you have been in a voice call, under the channel in Discord's voice panel",
++   version: "0.5.0",
+    author: "pieter0101",
+ )]
+ impl Plugin for CallTimer {
+@@ -139,6 +155,7 @@ impl Plugin for CallTimer {
+          guild:   None,
+          author:  None,
+       };
++      let line = take(LINE).ok();
+       let panel = add_user_panel(None)?;
+       let hooks = vec![
+          subscribe(0, Event::Ready.name(), all)?,
+@@ -148,12 +165,21 @@ impl Plugin for CallTimer {
+       STATE.with_borrow_mut(|state| {
+          state.hooks = hooks;
+          state.panel = Some(panel);
++         state.line = line;
+          state.me = current_user();
+          adopt(state, &Options::load());
+       });
++      defer(0, 0);
+       Ok(())
+    }
+ 
++   async fn deferred(_tag: u32, _id: u64) {
++      let since = STATE.with_borrow_mut(|state| follow(state, Some(call()?.0)));
++      if let Some(since) = since {
++         tick(since).await;
++      }
++   }
++
+    async fn setting_changed(_key: OptionsKey, options: Options) {
+       let since = STATE.with_borrow_mut(|state| {
+          adopt(state, &options);
+@@ -171,22 +197,18 @@ impl Plugin for CallTimer {
+             .get("user")
+             .and_then(|user| user.get("id"))
+             .and_then(|id| id.unsigned());
+-         let session = json.get("session_id").and_then(|id| id.text());
+-         STATE.with_borrow_mut(|state| {
+-            state.me = me.or(state.me);
+-            state.session = session;
+-         });
++         STATE.with_borrow_mut(|state| state.me = me.or(state.me));
+          return;
+       }
+ 
+       let user = json.get("user_id").and_then(|id| id.unsigned());
+       let channel = json.get("channel_id").and_then(|id| id.unsigned());
+-      let session = json.get("session_id").and_then(|id| id.text());
+       let Some(since) = STATE.with_borrow_mut(|state| {
++         state.me = state.me.or_else(current_user);
+          if user.is_none() || user != state.me {
+             return None;
+          }
+-         follow(state, channel, session)
++         follow(state, channel)
+       }) else {
+          return;
+       };

@@ -184,6 +184,8 @@ pub struct Rule {
     pub split: Option<String>,
     #[serde(default)]
     pub lines: bool,
+    #[serde(default)]
+    pub bundle: bool,
 }
 
 const fn yes() -> bool {

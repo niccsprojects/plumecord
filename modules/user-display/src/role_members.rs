@@ -5,7 +5,7 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::ui::{
     Align, Component, Dialog, DialogSize, Image, Mounted, Node, Scroll, Space, Stack, Text,
-    TextStyle, UiError, mount, open_dialog, toast,
+    TextStyle, UiError, mount, open_dialog, open_url, toast,
 };
 
 const AVATAR: u32 = 32;
@@ -28,7 +28,14 @@ const PEOPLE: &str = "SELECT CAST(substr(m.k, 22) AS INTEGER), \
     ORDER BY 2 COLLATE NOCASE";
 
 thread_local! {
-    static OPEN: RefCell<Option<(Mounted, Node)>> = const { RefCell::new(None) };
+    static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
+}
+
+#[expect(dead_code, reason = "the dialog closes when these are dropped")]
+struct Open {
+    dialog: Mounted,
+    root: Node,
+    people: Vec<u64>,
 }
 
 struct Person {
@@ -78,7 +85,7 @@ fn text(value: &str, style: TextStyle) -> Result<Node, UiError> {
     }))
 }
 
-fn line(person: &Person) -> Result<Node, UiError> {
+fn line(index: u32, person: &Person) -> Result<Node, UiError> {
     let id = person.id;
     let url = person.avatar.as_ref().map_or_else(
         || {
@@ -95,7 +102,11 @@ fn line(person: &Person) -> Result<Node, UiError> {
         height: AVATAR,
     }))?;
     let _ = mount("hint:round", &picture);
-    let row = make(&Component::Row(stack(Space::Sm, Align::Center)))?;
+    let row = Node::create(
+        Hook::RolePerson(index).into(),
+        &Component::Row(stack(Space::Sm, Align::Center)),
+    )?;
+    let _ = mount("hint:press", &row);
     row.insert(&picture, None);
     row.insert(&text(&person.name, TextStyle::Body)?, None);
     if let Some(username) = person
@@ -117,8 +128,8 @@ fn draw(title: String, people: &[Person]) -> Result<(), UiError> {
             max_height: Some(LIST_HEIGHT),
             columns: 1,
         }))?;
-        for person in people.iter().take(MOST_SHOWN) {
-            list.insert(&line(person)?, None);
+        for (index, person) in (0..).zip(people.iter().take(MOST_SHOWN)) {
+            list.insert(&line(index, person)?, None);
         }
         root.insert(&list, None);
     }
@@ -133,7 +144,11 @@ fn draw(title: String, people: &[Person]) -> Result<(), UiError> {
         subtitle: Some(known),
         size: DialogSize::Small,
     };
-    OPEN.set(Some((open_dialog(&dialog, &root, None)?, root)));
+    OPEN.set(Some(Open {
+        dialog: open_dialog(&dialog, &root, None)?,
+        root,
+        people: people.iter().map(|person| person.id).collect(),
+    }));
     Ok(())
 }
 
@@ -175,4 +190,18 @@ pub async fn show(role: u64) {
 
 pub fn close() {
     OPEN.take();
+}
+
+pub fn open_person(index: u32) {
+    let person = OPEN.with_borrow(|open| {
+        let index = usize::try_from(index).ok()?;
+        open.as_ref()?.people.get(index).copied()
+    });
+    let Some(person) = person else {
+        return;
+    };
+    close();
+    if open_url(&format!("https://discord.com/users/{person}")).is_err() {
+        toast("Couldn't open the profile");
+    }
 }

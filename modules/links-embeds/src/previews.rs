@@ -34,12 +34,14 @@ const SUPPRESS_EMBEDS: u64 = 1 << 2;
 const IS_SPOILER: u64 = 1 << 3;
 const LIST_MODE: &str = "listMode";
 const ID_LIST: &str = "idList";
+const SMALL: &str = "automodEmbeds";
 const WHITELIST: &str = "whitelist";
 
 const PLACE: &str = "SELECT CAST(c.v AS TEXT), CAST(p.v AS TEXT), \
     json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'), \
     json_extract(CAST(g.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.roles'), \
-    json_extract(CAST(g.v AS TEXT), '$.properties.icon'), CAST(u.v AS TEXT) \
+    json_extract(CAST(g.v AS TEXT), '$.properties.icon'), CAST(u.v AS TEXT), \
+    json_extract(CAST(g.v AS TEXT), '$.properties.name') \
     FROM channels c LEFT JOIN guilds g ON g.k = ?2 LEFT JOIN members m ON m.k = ?2 || ':' || ?3 \
     LEFT JOIN channels p ON p.k = ?2 || ':' || printf('%020d', \
     CAST(json_extract(CAST(c.v AS TEXT), '$.parent_id') AS INTEGER)) \
@@ -105,6 +107,7 @@ struct State {
     shown: VecDeque<Shown>,
     found: VecDeque<Found>,
     waiting: VecDeque<Job>,
+    gone: HashSet<u64>,
 }
 
 thread_local! {
@@ -113,6 +116,7 @@ thread_local! {
     static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
     static ROWS: RefCell<Option<Decorator>> = const { RefCell::new(None) };
     static BUSY: Flag<bool> = const { Flag::new(false) };
+    static LOADING: Flag<Option<MessageLink>> = const { Flag::new(None) };
     static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
 }
 
@@ -128,6 +132,19 @@ pub fn settings() -> Vec<Spec> {
         label: label.to_owned(),
     };
     vec![
+        Spec {
+            key: SMALL.to_owned(),
+            title: "Short preview".to_owned(),
+            description: Some("Author, text and pictures only".to_owned()),
+            kind: Kind::Select(Select {
+                options: vec![
+                    choice("never", "Never"),
+                    choice("prefer", "If it shows everything"),
+                    choice("always", "Always"),
+                ],
+                default: "never".to_owned(),
+            }),
+        },
         Spec {
             key: LIST_MODE.to_owned(),
             title: "ID list".to_owned(),
@@ -188,8 +205,29 @@ pub fn redraw_row(id: Option<u64>) {
     });
 }
 
-fn draws_rows() -> bool {
-    ROWS.with_borrow(Option::is_some)
+fn draws_row(original: &Original) -> bool {
+    let whole = original.linked.files == 0 && original.linked.embeds.is_empty();
+    let small = match setting(SMALL) {
+        Value::Text(small) => small == "always" || small == "prefer" && whole,
+        _ => false,
+    };
+    !small && original.row.is_some() && ROWS.with_borrow(Option::is_some)
+}
+
+pub fn tip_is_loading(id: u64) -> bool {
+    LOADING.get().is_some_and(|link| link.message == id)
+        || STATE.with_borrow(|state| {
+            state
+                .waiting
+                .iter()
+                .any(|job| job.want == Want::Tip && job.link.message == id)
+        })
+}
+
+fn stop_loading() {
+    if let Some(link) = LOADING.take() {
+        replies::redraw(Some(link.message));
+    }
 }
 
 pub fn render_row(id: u64) -> Option<Rendered> {
@@ -335,9 +373,12 @@ impl State {
             .iter()
             .filter_map(|link| self.found(link))
             .filter(|found| !found.place.age_restricted || found.link.channel == shown.channel)
-            .flat_map(|found| match found.original.row {
-                Some(_) if draws_rows() => vec![frame_json(&found.link, &found.place)],
-                _ => embeds_json(&found.link, &found.original.linked, &found.place),
+            .flat_map(|found| {
+                if draws_row(&found.original) {
+                    vec![frame_json(&found.link, &found.place)]
+                } else {
+                    embeds_json(&found.link, &found.original.linked, &found.place)
+                }
             })
             .collect::<Vec<_>>();
         (!ours.is_empty()).then(|| {
@@ -416,6 +457,9 @@ fn key(link: &MessageLink) -> u64 {
 
 pub fn queue(link: MessageLink, want: Want) -> bool {
     if PACER.with_borrow(|pacer| pacer.is_failed(key(&link))) {
+        if want == Want::Reply && STATE.with_borrow(|state| state.gone.contains(&link.message)) {
+            replies::gone(&link);
+        }
         return false;
     }
     STATE.with_borrow_mut(|state| {
@@ -567,10 +611,12 @@ pub async fn load() {
     }
     let mut refused = 0;
     while let Some(job) = STATE.with_borrow_mut(|state| state.waiting.pop_front()) {
+        stop_loading();
         if !job.want.is_on() {
             continue;
         }
         let link = job.link;
+        LOADING.set((job.want == Want::Tip).then_some(link));
         if PACER.with_borrow(|pacer| pacer.is_failed(key(&link))) {
             continue;
         }
@@ -614,7 +660,17 @@ pub async fn load() {
                     STATE.with_borrow_mut(|state| state.waiting.clear());
                     break;
                 }
-                Asked::Found(_) | Asked::Nothing => continue,
+                Asked::Gone if current_user() == user => {
+                    STATE.with_borrow_mut(|state| {
+                        if state.gone.len() >= MOST_FOUND {
+                            state.gone.clear();
+                        }
+                        state.gone.insert(link.message);
+                    });
+                    replies::gone(&link);
+                    continue;
+                }
+                Asked::Found(_) | Asked::Gone | Asked::Nothing => continue,
             }
         }
         STATE.with_borrow(|state| {
@@ -635,11 +691,13 @@ pub async fn load() {
             deliver(id, false);
         }
     }
+    stop_loading();
     BUSY.set(false);
 }
 
 enum Asked {
     Found(Box<Original>),
+    Gone,
     Nothing,
     Wait,
 }
@@ -677,18 +735,19 @@ async fn ask(link: &MessageLink, user: Option<u64>, want: Want) -> Asked {
         let body = Json::parse(&response.body);
         match response.status {
             200 => {
-                let linked = body
-                    .map_or_default(|body| body.items())
+                let near = body.map_or_default(|body| body.items());
+                let linked = near
                     .iter()
-                    .find(|message| unsigned(message, "id") == Some(link.message))
-                    .and_then(original);
-                linked.map_or_else(
-                    || {
-                        pacer.failed(key(link));
-                        Asked::Nothing
-                    },
-                    |original| Asked::Found(Box::new(original)),
-                )
+                    .find(|message| unsigned(message, "id") == Some(link.message));
+                if let Some(original) = linked.and_then(original) {
+                    return Asked::Found(Box::new(original));
+                }
+                pacer.failed(key(link));
+                if linked.is_some() || near.is_empty() {
+                    Asked::Nothing
+                } else {
+                    Asked::Gone
+                }
             }
             429 => {
                 let pause = retry_after_ms(body.and_then(|body| body.get("retry_after")?.number()));
@@ -838,7 +897,11 @@ fn heading(
             Some(Cell::Text(hash)) => image_url("icons", guild, hash),
             _ => None,
         };
-        let title = name.map_or_else(|| "Server".to_owned(), |name| format!("Server - #{name}"));
+        let server = match row.get(7) {
+            Some(Cell::Text(server)) if !server.is_empty() => server,
+            _ => "Server",
+        };
+        let title = name.map_or_else(|| server.to_owned(), |name| format!("{server} - #{name}"));
         return (title, icon);
     }
     let (label, name, icon) = if kind == 3 {
@@ -891,7 +954,7 @@ fn original(message: &Json) -> Option<Original> {
 }
 
 pub fn row(message: &Json) -> Option<String> {
-    if !draws_rows() {
+    if ROWS.with_borrow(Option::is_none) {
         return None;
     }
     let copy = Json::parse(&message.to_text())?;

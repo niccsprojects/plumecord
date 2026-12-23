@@ -11,6 +11,7 @@ use crate::reach::{check_reach, declared};
 use crate::sunbird::{io_err, root, with_patched, with_patched_at};
 
 const HARNESS: &str = "tools/module-harness";
+const BESIDE: [&str; 1] = ["message-latency"];
 
 fn has_unsafe(text: &str) -> bool {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
@@ -326,7 +327,8 @@ pub fn test(names: &[String]) -> Result<(), XtaskError> {
     let target = root.join("target/sunbird");
     let plugins = root.join("target/module-tests/plugins");
     with_patched_at(&root.join("target/sunbird-tree"), |tree| {
-        let prepared = prepare(tree, &target, &plugins, &[&modules, &fixtures])?;
+        let beside = BESIDE.map(|name| tree.join("plugins").join(name));
+        let prepared = prepare(tree, &target, &plugins, &[&modules, &fixtures, &beside])?;
         verify_reach(&index, &crate_names(&modules), &plugins)?;
         run(harness_env(
             Command::new("cargo")

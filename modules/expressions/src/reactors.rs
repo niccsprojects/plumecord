@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use plumecord_sdk::{Pacer, Unavailable, retry_after_ms};
 use sunbird_sdk::Event;
 
-use crate::faces::{Emoji, Job, Known, Reaction, emoji_in};
+use crate::faces::{Emoji, Job, Known, Limits, MOST_REACTIONS, Reaction, emoji_in};
 use crate::sunbird::plugin::discord::{
     Endpoint, Interceptor, Method, Request, Route, get, observe,
 };
@@ -13,11 +13,14 @@ use crate::sunbird::plugin::gateway::{Filter, Subscription, subscribe};
 use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
+use crate::sunbird::plugin::settings::{Kind, Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
 use crate::{Hook, is_watching, redraw};
 
 const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8" fill="currentColor"/></svg>"#;
+const REACTION_LIMIT: &str = "reactionLimit";
+const REACTOR_LIMIT: &str = "reactorLimit";
 const GAP_MS: u64 = 1_000;
 const LOOK_MS: u32 = 400;
 const LONGEST_SLEEP_MS: u64 = 3_600_000;
@@ -96,8 +99,49 @@ pub fn watch() -> Result<Watch, Unavailable> {
     })
 }
 
+pub fn settings() -> Vec<Spec> {
+    [
+        (
+            REACTION_LIMIT,
+            "Most reactions",
+            "Messages with more different reactions show no avatars",
+            MOST_REACTIONS,
+        ),
+        (
+            REACTOR_LIMIT,
+            "Most people",
+            "Reactions with more people show no avatars, 0 for no limit",
+            0.0,
+        ),
+    ]
+    .into_iter()
+    .map(|(key, title, description, default)| Spec {
+        key: key.to_owned(),
+        title: title.to_owned(),
+        description: Some(description.to_owned()),
+        kind: Kind::Number(default),
+    })
+    .collect()
+}
+
+fn limits() -> Limits {
+    let number = |key: &str, default: f64| match setting(key) {
+        Value::Number(number) => number,
+        _ => default,
+    };
+    Limits {
+        reactions: number(REACTION_LIMIT, MOST_REACTIONS),
+        people: number(REACTOR_LIMIT, 0.0),
+    }
+}
+
+pub fn limit() -> bool {
+    KNOWN.with_borrow_mut(|known| known.limit(limits()))
+}
+
 pub fn forget() {
     KNOWN.take();
+    limit();
 }
 
 fn unsigned(json: &Json, key: &str) -> Option<u64> {

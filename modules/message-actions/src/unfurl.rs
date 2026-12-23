@@ -1,14 +1,15 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::hiding::{hides_media, spot};
-use crate::local::{bare_links, label, place_in};
+use crate::local::{bare_links, label, place_in, same_page};
 use crate::sunbird::plugin::discord_write::{Write, WriteMethod, send};
 use crate::sunbird::plugin::entities::Message;
 use crate::sunbird::plugin::json::{Kind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::rewrite::enqueue;
+use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{Action, Choice, choose, toast};
-use crate::{Hook, ToJson, answered, is_refused, items, message_row, say_once, turn};
+use crate::{Hook, ToJson, answered, clicked, is_refused, items, message_row, say_once, turn};
 use sunbird_sdk::Event;
 
 const SUPPRESS_EMBEDS: u64 = 1 << 2;
@@ -16,30 +17,92 @@ const MAX_EMBEDS: usize = 10;
 const NOTHING: &str = "Discord has no preview for that link";
 const FAILED: &str = "Couldn't get the preview from Discord";
 
-pub fn row() -> Result<Action, String> {
-    message_row(Hook::ShowEmbed, "Show embed", "Link")
+#[expect(dead_code, reason = "the rows stay while the toggle holds them")]
+pub struct Rows {
+    actions: [Action; 2],
+    places: [Option<Switch>; 2],
+}
+
+pub fn rows() -> Result<Rows, String> {
+    let place = |hook: Hook| take(&format!("place-row-{}-before-link", u32::from(hook))).ok();
+    Ok(Rows {
+        places: [place(Hook::ShowEmbed), place(Hook::RemoveEmbed)],
+        actions: [
+            message_row(Hook::ShowEmbed, "Show Embed", "Image")?,
+            message_row(Hook::RemoveEmbed, "Remove Embed", "ImageSpoiler")?,
+        ],
+    })
 }
 
 fn url_of(json: &Json) -> Option<String> {
     json.get("url")?.text()
 }
 
-fn missing(message: &Message) -> Vec<String> {
-    let content = message.content().unwrap_or_default();
-    if !content.contains("http") {
-        return Vec::new();
-    }
-    let json = message.json();
-    let shown = ["embeds", "attachments"]
-        .iter()
-        .flat_map(|key| items(&json, key))
-        .filter_map(|item| url_of(&item))
-        .collect::<Vec<_>>();
-    bare_links(&content, &shown)
+fn urls(json: &Json, key: &str) -> Vec<String> {
+    items(json, key).iter().filter_map(url_of).collect()
 }
 
-pub fn row_shown(message: &Message) -> bool {
+fn missing(message: &Message) -> Vec<String> {
+    let json = message.json();
+    let content = message.content().unwrap_or_default();
+    let clicked = clicked(&json);
+    if clicked.is_none() && !content.contains("http") {
+        return Vec::new();
+    }
+    let mut shown = urls(&json, "embeds");
+    shown.extend(urls(&json, "attachments"));
+    match clicked {
+        None => bare_links(&content, &shown),
+        Some((_, true)) => Vec::new(),
+        Some((link, false)) => {
+            let is_bare = !shown.iter().any(|url| same_page(url, &link));
+            is_bare.then_some(link).into_iter().collect()
+        }
+    }
+}
+
+pub fn show_shown(message: &Message) -> bool {
     !message.id().is_some_and(hides_media) && !missing(message).is_empty()
+}
+
+fn removable(message: &Message) -> Option<String> {
+    let json = message.json();
+    let (link, false) = clicked(&json)? else {
+        return None;
+    };
+    let has_preview = urls(&json, "embeds").iter().any(|url| same_page(url, &link));
+    let is_written = place_in(&message.content().unwrap_or_default(), &link).is_some();
+    (has_preview && is_written).then_some(link)
+}
+
+pub fn remove_shown(message: &Message) -> bool {
+    !message.id().is_some_and(hides_media) && removable(message).is_some()
+}
+
+pub fn remove(message: &Message) {
+    let (Some(link), Some(spot)) = (removable(message), spot(message)) else {
+        return;
+    };
+    let left = items(&message.json(), "embeds")
+        .into_iter()
+        .filter(|embed| !url_of(embed).is_some_and(|url| same_page(&url, &link)))
+        .collect::<Vec<_>>();
+    if put(&spot.head(), &left, "") {
+        say_once(Level::Info, "show embed: took a preview off, told once");
+    }
+}
+
+fn put(head: &str, embeds: &[Json], flags: &str) -> bool {
+    let embeds = embeds.iter().map(Json::to_text).collect::<Vec<_>>();
+    let update = format!("{{{head},\"embeds\":[{}]{flags}}}", embeds.join(","));
+    let done = enqueue(Event::MessageUpdate.name(), &update);
+    if let Err(err) = &done {
+        write(
+            Level::Warn,
+            &format!("show embed: Discord did not take the preview ({err:?})"),
+        );
+    }
+    done.is_ok()
 }
 
 async fn pick(links: &[String]) -> Option<&String> {
@@ -54,7 +117,7 @@ async fn pick(links: &[String]) -> Option<&String> {
             danger: false,
         })
         .collect();
-    let picked = choose(Some("Show embed".to_owned()), None, rows).await?;
+    let picked = choose(Some("Show Embed".to_owned()), None, rows).await?;
     links.get(usize::try_from(picked).ok()?)
 }
 
@@ -117,7 +180,6 @@ pub async fn show(message: &Message) {
     embeds.extend(new);
     embeds.truncate(MAX_EMBEDS);
     embeds.sort_by_key(|embed| url_of(embed).and_then(|url| place_in(&content, &url)));
-    let embeds = embeds.iter().map(Json::to_text).collect::<Vec<_>>();
     let flags = json
         .get("flags")
         .and_then(|flags| flags.unsigned())
@@ -125,19 +187,9 @@ pub async fn show(message: &Message) {
         .map_or_else(String::new, |flags| {
             format!(",\"flags\":{}", flags & !SUPPRESS_EMBEDS)
         });
-    let update = format!(
-        "{{{},\"embeds\":[{}]{flags}}}",
-        spot.head(),
-        embeds.join(",")
-    );
-    match enqueue(Event::MessageUpdate.name(), &update) {
-        Ok(()) => say_once(Level::Info, "show embed: added a preview, told once"),
-        Err(err) => {
-            write(
-                Level::Warn,
-                &format!("show embed: Discord did not take the preview ({err:?})"),
-            );
-            toast(FAILED);
-        }
+    if put(&spot.head(), &embeds, &flags) {
+        say_once(Level::Info, "show embed: added a preview, told once");
+    } else {
+        toast(FAILED);
     }
 }

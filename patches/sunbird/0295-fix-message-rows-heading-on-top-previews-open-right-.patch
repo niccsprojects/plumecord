@@ -1,0 +1,541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:30:41 +0100
+Subject: [PATCH] fix(message-rows): heading on top, previews open right away
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/link_look.rs    |  30 +--
+ crates/runtime-desktop/src/message_rows.rs | 210 ++++++++++++++-------
+ crates/sigs/src/locate/message_draw.rs     |  35 +++-
+ 3 files changed, 191 insertions(+), 84 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index 7b4f114b..9e642c66 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -57,6 +57,7 @@ type TooltipFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut completions::Raw) -
+ const PIECE: usize = 0x400;
+ const LONGEST_LINK: usize = 2048;
+ const LONGEST_TIP: usize = 600;
++const LOADING: &str = "Loading...";
+ const MOST_TIPS: usize = 1024;
+ const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+ const FIRST_ID: u64 = 1 << 32;
+@@ -370,9 +371,11 @@ unsafe fn look(action: *const u64, found: &LinkPiece) -> Option<Look> {
+       && let Some(ids) = unsafe { words::<5>(action, found.channel) }
+    {
+       let id = message_in(ids)?;
+-      let text = tip(Decoration::LinkTooltip, id)?;
+-      let message = crate::message_rows::tooltip(id);
+-      return Some(Look::Tooltip(message.unwrap_or_else(|| dated(text, id))));
++      let text = tip(Decoration::LinkTooltip, id).map(|text| dated(text, id));
++      return Some(Look::Tooltip(crate::message_rows::tooltip(
++         text.as_deref().unwrap_or(LOADING),
++         id,
++      )));
+    }
+    None
+ }
+@@ -532,8 +535,10 @@ unsafe extern "C" fn draw_detour(
+             .flatten(),
+          tips
+             .then(|| tip(Decoration::ReplyTooltip, id))
+-            .flatten()
+-            .map(|text| crate::message_rows::tooltip(id).map_or_else(|| Err(dated(text, id)), Ok)),
++            .map(|text| {
++               let text = text.map(|text| dated(text, id));
++               crate::message_rows::tooltip(text.as_deref().unwrap_or(LOADING), id)
++            }),
+       )
+    });
+    let (time, text) = texts.unwrap_or_default();
+@@ -560,16 +565,11 @@ unsafe extern "C" fn draw_detour(
+    if let Some(text) = text {
+       // SAFETY: as above.
+       node = unsafe {
+-         match text {
+-            Ok(message) => crate::message_rows::with_tooltip(node, &message),
+-            Err(text) => {
+-               crate::drawn::append(
+-                  node,
+-                  &format!("plumecord-reply-tooltip-{id}"),
+-                  Box::new(move || overlay(&text)),
+-               )
+-            },
+-         }
++         crate::drawn::append(
++            node,
++            &format!("plumecord-reply-tooltip-{id}"),
++            Box::new(move || overlay(&text)),
++         )
+       };
+       if TOLD.first(REPLY_TIP) {
+          log::info!("replies: a reply got its tooltip, told once");
+diff --git a/crates/runtime-desktop/src/message_rows.rs b/crates/runtime-desktop/src/message_rows.rs
+index 2895ae46..7388401a 100644
+--- a/crates/runtime-desktop/src/message_rows.rs
++++ b/crates/runtime-desktop/src/message_rows.rs
+@@ -1,7 +1,7 @@
+ use std::{
+-   ffi::c_void,
+    cell::RefCell,
+    collections::VecDeque,
++   ffi::c_void,
+    mem::MaybeUninit,
+    panic::catch_unwind,
+    path::{
+@@ -20,7 +20,10 @@ use std::{
+          Ordering,
+       },
+    },
+-   time::Duration,
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
+@@ -43,22 +46,25 @@ use crate::{
+       self,
+       RawAnyElement,
+       RcFnVtbl,
+-      SharedString,
+    },
+    located::Calls as _,
+    told::Told,
+ };
+ 
+ type ParseFn = unsafe extern "C" fn(*mut u64, *const u8, usize) -> *mut u64;
+-type ContextFn =
+-   unsafe extern "C" fn(*mut u64, usize, usize, usize, usize, usize, usize, usize) -> *mut u64;
+-type CloneFn = unsafe extern "C" fn(*mut u64, *const u64) -> *mut u64;
++type ContextFn = unsafe extern "C" fn(*mut u64, *const u64, *const usize) -> *mut u64;
++type ListFn = unsafe extern "C" fn(
++   *mut RawAnyElement,
++   *const u64,
++   usize,
++   usize,
++   *const usize,
++) -> *mut RawAnyElement;
+ type DropFn = unsafe extern "C" fn(*mut u64);
+ type DrawFn = unsafe extern "C" fn(*mut RawAnyElement, usize, *const Row) -> *mut RawAnyElement;
+ type CardFn = unsafe extern "C" fn(u64, *const u8, usize) -> usize;
+ type TooltipFn =
+    unsafe extern "C" fn(*mut RawAnyElement, *const u8, usize, *const usize) -> *mut RawAnyElement;
+-type AddFn = unsafe extern "C" fn(usize, *mut SharedString) -> usize;
+ 
+ const STILL: u8 = 5;
+ const NOT_PARSED: u64 = 2;
+@@ -66,15 +72,18 @@ const MOST_MESSAGES: usize = 48;
+ const MOST_EMBEDS: usize = 256;
+ const FIRST_EMBEDS: usize = 10;
+ const WIDTH: f32 = 432.0;
++const COLUMN: u8 = 1;
++const FRESH: Duration = Duration::from_secs(1);
+ const POSITION_ABSOLUTE: u8 = 1;
+ const TOOLTIP_PADDING: f32 = 8.0;
+ const TOOLTIP_RADIUS: f32 = 8.0;
+-const MARK: &str = "plumecord-message:";
++const ZERO_WIDTH: [char; 2] = ['\u{200B}', '\u{200C}'];
+ 
+ const NO_CONTEXT: u64 = 0;
+ const UNREADABLE: u64 = 1;
+ const DREW: u64 = 2;
+ const BUSY: u64 = 3;
++const HOVERED: u64 = 4;
+ 
+ const TRIAL_FILE: &str = "message-rows";
+ const STEADY: Duration = Duration::from_secs(10);
+@@ -94,12 +103,13 @@ struct Row {
+ type Links = (Arc<str>, Vec<Option<Linked>>);
+ 
+ static FOUND: OnceLock<(MessageDraw, EmbedCard)> = OnceLock::new();
+-static CONTEXT: OnceLock<ContextFn> = OnceLock::new();
++static LIST: OnceLock<ListFn> = OnceLock::new();
+ static CARD: OnceLock<CardFn> = OnceLock::new();
+ static TOOLTIP: OnceLock<(ChatTooltip, TooltipFn)> = OnceLock::new();
+ static LINKED: LazyLock<Mutex<BoundedCache<Links>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(MOST_EMBEDS)));
+ static TOLD: Told = Told::new();
++static STYLE: OnceLock<usize> = OnceLock::new();
+ static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
+ static TRIAL: OnceLock<(PathBuf, Trial)> = OnceLock::new();
+ static ALLOWED: AtomicBool = AtomicBool::new(false);
+@@ -243,6 +253,8 @@ impl Drop for Kept {
+ #[derive(Default)]
+ struct Held {
+    context:  Option<Kept>,
++   of:       (usize, u64),
++   made:     Option<Instant>,
+    messages: VecDeque<(u64, String, Option<Kept>)>,
+ }
+ 
+@@ -256,10 +268,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       .and_then(|draw| Ok((draw, crate::located::EMBED_CARD.get(ix)?)))
+       .and_then(|(draw, card)| {
+          ix.calls::<ParseFn>(draw.parse)?;
+-         ix.calls::<CloneFn>(draw.clone)?;
++         ix.calls::<ContextFn>(draw.context)?;
+          ix.calls::<DropFn>(draw.drop_context)?;
+          ix.calls::<DropFn>(draw.drop_message)?;
+          ix.calls::<DrawFn>(draw.draw)?;
++         let style = crate::located::ATTACHMENT_CARD.get(ix)?.style;
++         if !crate::inside::wraps(&style) {
++            return Err("a node's style is laid out differently".into());
++         }
++         let _ = STYLE.set(style.at);
+          Ok((draw, card))
+       });
+    let (draw, card) = match found {
+@@ -272,15 +289,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // SAFETY: runs before Discord's threads. Each detour takes its function's
+    // arguments, forwards all of them and returns what Discord returned.
+    unsafe {
+-      let Some(context) = crate::hook::<ContextFn>(
++      let Some(list) = crate::hook::<ListFn>(
+          image,
+-         draw.context,
+-         context_detour as *const () as usize,
+-         "message rows: hook of the row context failed",
++         draw.list,
++         list_detour as *const () as usize,
++         "message rows: hook of the chat's list failed",
+       ) else {
+          return;
+       };
+-      let _ = CONTEXT.set(context);
++      let _ = LIST.set(list);
+       let Some(orig) = crate::hook::<CardFn>(
+          image,
+          card.draw,
+@@ -293,11 +310,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    }
+    log::info!("message rows: found {draw:x?} and {card:x?}");
+    let _ = FOUND.set((draw, card));
+-   let tooltip = crate::located::CHAT_TOOLTIP.get(ix).and_then(|found| {
+-      ix.calls::<AddFn>(found.add)?;
+-      Ok(found)
+-   });
+-   match tooltip {
++   match crate::located::CHAT_TOOLTIP.get(ix) {
+       // SAFETY: as above.
+       Ok(found) => unsafe {
+          if let Some(orig) = crate::hook::<TooltipFn>(
+@@ -313,28 +326,42 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    }
+ }
+ 
+-pub fn tooltip(id: u64) -> Option<String> {
+-   (on() && ready() && TOOLTIP.get().is_some())
+-      .then(|| crate::link_look::tip(Decoration::MessageEmbed, id))
+-      .flatten()
+-      .map(|_| format!("{MARK}{id}"))
++pub fn tooltip(text: &str, id: u64) -> String {
++   let bits = (0..u64::BITS).map(|at| ZERO_WIDTH[usize::from(id >> at & 1 == 1)]);
++   text.chars().chain(bits).collect()
+ }
+ 
+-/// # Safety
+-///
+-/// `node` is a node Discord just built and hands on.
+-pub unsafe fn with_tooltip(node: usize, text: &str) -> usize {
+-   let Some((found, _)) = TOOLTIP.get() else {
+-      return node;
+-   };
+-   let mut text = SharedString::from_str(text);
+-   // SAFETY: the locator read the step from where Discord gives a button its
+-   // tooltip. The text moves into the node.
+-   unsafe { std::mem::transmute::<usize, AddFn>(found.add)(node, &raw mut text) }
++fn marked(text: &str) -> Option<u64> {
++   let mut bits = text.chars().rev();
++   (0..u64::BITS).try_fold(0, |id, _| {
++      let bit = bits.next()?;
++      let set = ZERO_WIDTH.iter().position(|&known| known == bit)?;
++      Some(id << 1 | u64::from(set == 1))
++   })
+ }
+ 
+-fn marked(text: &str) -> Option<u64> {
+-   text.strip_prefix(MARK)?.parse().ok()
++fn hovered(id: u64, window: usize, app: usize) -> Option<RawAnyElement> {
++   let row = crate::link_look::tip(Decoration::MessageEmbed, id)
++      .and_then(|json| row(id, &json, window, app));
++   let shown = row.or_else(|| {
++      let text = [Decoration::LinkTooltip, Decoration::ReplyTooltip]
++         .into_iter()
++         .find_map(|place| crate::link_look::tip(place, id))?;
++      let mut held = gpui::raw_div()?;
++      gpui::style_div(&mut held, |s| {
++         s.length(s.at.max_size[0], gpui::zoomed(WIDTH));
++      });
++      for line in text.lines() {
++         let mut part = gpui::raw_div()?;
++         gpui::push_any(&mut part, &mut gpui::str_to_any(line)?);
++         held = gpui::push_div(held, part);
++      }
++      gpui::div_any(held)
++   })?;
++   if TOLD.first(HOVERED) {
++      log::info!("message rows: showed a message in a tooltip, told once");
++   }
++   bubble(shown, app)
+ }
+ 
+ unsafe extern "C" fn tooltip_detour(
+@@ -352,10 +379,7 @@ unsafe extern "C" fn tooltip_detour(
+       let id = marked(&unsafe { gpui::shared_str(tooltip.add(found.text).cast()) }?)?;
+       // SAFETY: a view's context starts with the app.
+       let app = unsafe { context.read() };
+-      crate::link_look::tip(Decoration::MessageEmbed, id)
+-         .and_then(|json| row(id, &json, window, app))
+-         .and_then(|row| bubble(row, app))
+-         .or_else(|| gpui::str_to_any("Message not loaded"))
++      gpui::with_app(ptr::with_exposed_provenance_mut(app), || hovered(id, window, app))
+    });
+    if let Some(element) = message.ok().flatten() {
+       // SAFETY: Discord's own slot for the element.
+@@ -393,20 +417,22 @@ pub fn on() -> bool {
+    phoenix_runtime::wasm_decorates(Decoration::MessageEmbed)
+ }
+ 
+-unsafe extern "C" fn context_detour(
+-   out: *mut u64,
+-   a1: usize,
++unsafe extern "C" fn list_detour(
++   out: *mut RawAnyElement,
++   pane: *const u64,
+    a2: usize,
+-   a3: usize,
+-   a4: usize,
+-   a5: usize,
+-   a6: usize,
+-   a7: usize,
+-) -> *mut u64 {
++   window: usize,
++   cx: *const usize,
++) -> *mut RawAnyElement {
++   let _ = catch_unwind(|| {
++      if !on() {
++         let_go();
++      } else if !pane.is_null() && !cx.is_null() {
++         keep(pane, cx);
++      }
++   });
+    // SAFETY: Discord's own arguments.
+-   let made = unsafe { CONTEXT.wait()(out, a1, a2, a3, a4, a5, a6, a7) };
+-   let _ = catch_unwind(|| if on() { keep(out) } else { let_go() });
+-   made
++   unsafe { LIST.wait()(out, pane, a2, window, cx) }
+ }
+ 
+ fn let_go() {
+@@ -416,24 +442,43 @@ fn let_go() {
+    drop(last);
+ }
+ 
+-fn keep(context: *const u64) {
++fn keep(pane: *const u64, cx: *const usize) {
+    let Some((found, _)) = FOUND.get() else {
+       return;
+    };
+-   // SAFETY: the locator read both functions and the size from the code that
+-   // clones and drops a context. `context` is live until the pane is drawn.
+-   let clone = unsafe {
+-      let copy = std::mem::transmute::<usize, CloneFn>(found.clone);
++   // SAFETY: a live pane opens with its channel, a tag and the id.
++   let (tag, channel) = unsafe { (pane.cast::<u32>().read(), pane.add(1).read()) };
++   if tag != 1 {
++      return;
++   }
++   let of = (pane.addr(), channel);
++   let fresh = HELD.with_borrow(|held| {
++      held.context.is_some()
++         && held.of == of
++         && held.made.is_some_and(|made| made.elapsed() < FRESH)
++   });
++   if fresh {
++      return;
++   }
++   // SAFETY: the locator read the size and both functions. Discord builds the
++   // context from the pane it draws and the pane's own `Context`, both live in
++   // its draw, where it is about to do the same for its rows.
++   let made = unsafe {
++      let build = std::mem::transmute::<usize, ContextFn>(found.context);
+       Kept::new(
+          found.context_size,
+          std::mem::transmute::<usize, DropFn>(found.drop_context),
+          |out| {
+-            copy(out, context);
++            build(out, pane, cx);
+             true
+          },
+       )
+    };
+-   let last = HELD.with_borrow_mut(|held| std::mem::replace(&mut held.context, clone));
++   let last = HELD.with_borrow_mut(|held| {
++      held.of = of;
++      held.made = Some(Instant::now());
++      std::mem::replace(&mut held.context, made)
++   });
+    drop(last);
+ }
+ 
+@@ -452,7 +497,7 @@ unsafe extern "C" fn card_detour(message: u64, embed: *const u8, context: usize)
+    // component the way it takes a voice message's button.
+    unsafe {
+       crate::drawn::append_in(
+-         node,
++         stacked(node),
+          &format!("plumecord-message-{message:x}-{id:x}"),
+          Box::new(move |window, app| {
+             let shown = row(id, &json, window, app).or_else(|| line(&json))?;
+@@ -462,9 +507,31 @@ unsafe extern "C" fn card_detour(message: u64, embed: *const u8, context: usize)
+    }
+ }
+ 
++/// # Safety
++///
++/// `node` is a node Discord just built and hands on.
++unsafe fn stacked(mut node: usize) -> usize {
++   type StyleFn = unsafe extern "C" fn(*mut usize) -> *mut u8;
++   if let (Some(style), Some(at)) = (STYLE.get(), gpui::style_offsets()) {
++      // SAFETY: the locator read the function and what its callers write. It
++      // may put a copy of a shared node into the slot, which is ours.
++      unsafe {
++         let style = std::mem::transmute::<usize, StyleFn>(*style)(&raw mut node);
++         if !style.is_null() {
++            gpui::Style::at(style, at).set(at.flex_direction, COLUMN);
++         }
++      }
++   }
++   node
++}
++
+ fn leading(mut shown: RawAnyElement, id: u64) -> Option<RawAnyElement> {
+    let mut card = gpui::raw_div()?;
+-   gpui::style_div(&mut card, |s| s.length(s.at.size[0], gpui::W_FULL));
++   gpui::style_div(&mut card, |s| {
++      s.length(s.at.size[0], gpui::zoomed(WIDTH));
++      s.length(s.at.max_size[0], gpui::W_FULL);
++      s.float(s.at.flex_shrink, 0.0);
++   });
+    let mut above = gpui::raw_div()?;
+    gpui::style_div(&mut above, |s| {
+       s.set(s.at.position, POSITION_ABSOLUTE);
+@@ -516,6 +583,7 @@ fn line(json: &str) -> Option<RawAnyElement> {
+    let muted = crate::mana_theme::sunbird_palette().text_muted;
+    let mut line = gpui::raw_div()?;
+    gpui::style_div(&mut line, |s| {
++      s.length(s.at.size[0], gpui::W_FULL);
+       s.hsla(s.at.text_color, crate::mana_theme::color_to_hsla(muted, None));
+    });
+    gpui::push_any(&mut line, &mut gpui::str_to_any(&said(json)?)?);
+@@ -627,10 +695,13 @@ fn row(id: u64, json: &str, window: usize, app: usize) -> Option<RawAnyElement>
+       };
+       // SAFETY: the context was just taken from where it is kept.
+       if !unsafe { views_are_free(found, context, app) } {
++         let drawing = held.made.is_some_and(|made| made.elapsed() < 2 * FRESH);
+          if TOLD.first(BUSY) {
+-            log::warn!("message rows: the chat can't be read while it draws, told once");
++            log::info!("message rows: a view is in use while a row draws ({drawing}), told once");
++         }
++         if !drawing {
++            return None;
+          }
+-         return None;
+       }
+       if !started() {
+          return None;
+@@ -750,8 +821,12 @@ mod tests {
+ 
+    #[test]
+    fn only_our_own_tooltips_show_a_message() {
+-      assert_eq!(marked(&format!("{MARK}12")), Some(12));
+-      for text in ["", "12", MARK, "plumecord-message:x", "Remove all embeds"] {
++      for id in [3, 1_445_566_778_899_001_122, u64::MAX] {
++         let text = tooltip("Her: hi", id);
++         assert!(text.starts_with("Her: hi"));
++         assert_eq!(marked(&text), Some(id));
++      }
++      for text in ["", "Pinned Messages", "Her: hi\u{200B}"] {
+          assert_eq!(marked(text), None);
+       }
+    }
+@@ -817,6 +892,7 @@ mod tests {
+          parse:        parse as *const () as usize,
+          message_size: 0x2B0,
+          drop_message: dropped as *const () as usize,
++         list:         0,
+          context:      0,
+          context_size: 0,
+          views:        [0; 2],
+diff --git a/crates/sigs/src/locate/message_draw.rs b/crates/sigs/src/locate/message_draw.rs
+index 4692eb2f..480cfe9a 100644
+--- a/crates/sigs/src/locate/message_draw.rs
++++ b/crates/sigs/src/locate/message_draw.rs
+@@ -21,6 +21,7 @@ pub struct MessageDraw {
+    pub parse:        usize,
+    pub message_size: usize,
+    pub drop_message: usize,
++   pub list:         usize,
+    pub context:      usize,
+    pub context_size: usize,
+    pub views:        [usize; 2],
+@@ -94,16 +95,20 @@ pub fn message_draw(ix: &Index<'_>) -> Found<MessageDraw> {
+       .filter_map(|(at, &callee)| Some((at, boxed(&ix.func(callee).ok()?)?)))
+       .collect::<Vec<_>>();
+    let (at, context_size) = one("boxed row context", &boxed)?;
+-   let context = at
++   let builder = at
+       .checked_sub(2)
+       .and_then(|at| pane.get(at).copied())
+       .ok_or("the row context hook builds none")?;
++   let context = callers(&ix.func(builder)?)
++      .filter(|func| func.size() < 0x200 && callers(func).len() > 1)
++      .one("row context of a pane")?;
+ 
+    Ok(MessageDraw {
+       parse: parse.start,
+       message_size,
+       drop_message: dropped(&checked)?,
+-      context,
++      list: list(ix)?,
++      context: context.start,
+       context_size,
+       views: views(ix, clone)?,
+       clone,
+@@ -118,6 +123,32 @@ fn callers<'ix>(func: &Func<'ix>) -> Funcs<'ix> {
+       .filter(|caller| caller.calls().contains(&func.start))
+ }
+ 
++fn list(ix: &Index<'_>) -> Found<usize> {
++   const HEAD: usize = 40;
++   let body = ix
++      .literal(b"ChatMessageList")
++      .and(&ix.literal(b"chat-rows"))
++      .one("chat list body")?;
++   let list = callers(&body)
++      .filter(|func| func.size() < 0x400)
++      .one("chat list")?;
++   let pane = ix.isa.arg(1).ok_or("no second argument")?;
++   let channel = list.steps().iter().take(HEAD).any(|step| {
++      matches!(
++         step.op,
++         Op::CmpMem {
++            base,
++            offset: 0,
++            size: 4,
++            value: 1,
++         } if base == pane
++      )
++   });
++   channel
++      .then_some(list.start)
++      .ok_or_else(|| "the chat list asks for no channel".into())
++}
++
+ fn views(ix: &Index<'_>, clone: usize) -> Found<[usize; 2]> {
+    const HEAD: usize = 24;
+    const WEAK_ENTITY: isize = 0x20;

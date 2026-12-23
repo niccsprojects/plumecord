@@ -13,6 +13,8 @@ use sunbird_sdk::{Decoration, Event};
 
 const LISTS: &str = "list";
 const MESSAGES: &str = "messages";
+const PROFILES: &str = "badges";
+const PROFILE_NAME: &str = "profile-name";
 const MOST_ASKED: usize = 500;
 const BOTS: &str = "SELECT k FROM users WHERE k IN (SELECT printf('%020d', value) \
     FROM json_each(?)) AND json_extract(CAST(v AS TEXT), '$.bot')";
@@ -74,6 +76,7 @@ fn art(client: Client, message: bool) -> String {
 struct State {
     events: Vec<Subscription>,
     lists: Option<Decorator>,
+    profiles: Option<Decorator>,
     messages: Option<Decorator>,
     people: People,
     sessions: Sessions,
@@ -87,7 +90,10 @@ thread_local! {
 
 impl State {
     fn redraw(&self, user: Option<u64>) {
-        for decorator in [&self.lists, &self.messages].into_iter().flatten() {
+        for decorator in [&self.lists, &self.profiles, &self.messages]
+            .into_iter()
+            .flatten()
+        {
             decorator.invalidate(user);
         }
     }
@@ -194,11 +200,8 @@ fn sessions(list: &[Json]) -> (Vec<String>, Clients) {
 
 pub fn settings() -> Vec<Spec> {
     [
-        (
-            LISTS,
-            "Lists and profiles",
-            "Member list, DM list and profiles",
-        ),
+        (LISTS, "Lists", "Member list and DM list"),
+        (PROFILES, "Profiles", "Next to the name"),
         (MESSAGES, "Messages", "Next to the author's name"),
     ]
     .into_iter()
@@ -250,22 +253,23 @@ pub fn sync() {
             return;
         }
         for (hook, key, place) in [
-            (Hook::Lists, LISTS, Decoration::MemberName),
-            (Hook::Authors, MESSAGES, Decoration::AuthorName),
+            (Hook::Lists, LISTS, Decoration::MemberName.name()),
+            (Hook::Profiles, PROFILES, PROFILE_NAME),
+            (Hook::Authors, MESSAGES, Decoration::AuthorName.name()),
         ] {
-            let held = if hook == Hook::Lists {
-                &mut state.lists
-            } else {
-                &mut state.messages
+            let held = match hook {
+                Hook::Lists => &mut state.lists,
+                Hook::Profiles => &mut state.profiles,
+                _ => &mut state.messages,
             };
             if matches!(setting(key), Value::Switch(false)) {
                 *held = None;
             } else if held.is_none() {
-                *held = decorate(hook.into(), place.name(), 1)
+                *held = decorate(hook.into(), place, 1)
                     .inspect_err(|err| {
                         write(
                             Level::Warn,
-                            &format!("platform icons: none at {}: {err:?}", place.name()),
+                            &format!("platform icons: none at {place}: {err:?}"),
                         );
                     })
                     .ok();
@@ -308,10 +312,10 @@ pub fn event(tag: Hook, payload: &Payload) {
             };
             let session = json.get("session_id").and_then(|text| text.text());
             let (_, clients) = sessions(&items(&json, "sessions"));
-            if state
+            let again = state
                 .sessions
-                .signed_in(user, session.unwrap_or_default(), clients)
-            {
+                .signed_in(user, session.unwrap_or_default(), clients);
+            if again && current_user() == Some(user) {
                 state.people.forget_statuses();
                 state.redraw(None);
             } else {
@@ -349,11 +353,7 @@ pub fn render(tag: Hook, user: u64) -> Option<Rendered> {
     let pieces = clients
         .shown()
         .map(|(client, dot)| Piece {
-            text: if message {
-                name(client).to_owned()
-            } else {
-                String::new()
-            },
+            text: name(client).to_owned(),
             color: Some(dot.argb()),
             icons: vec![Glyph {
                 art: GlyphArt::Svg(art(client, message)),

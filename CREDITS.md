@@ -67,7 +67,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | View raw | view-raw | cmdr-chara |
 | Voice indicator | voice-indicator | Renan Giuliasse, amaanq |
 
-Online counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0, and Game activity button, Silent messages, Silent typing and Send timestamps use Vencord's icons.
+Online counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0, and Game activity button, Silent messages, Silent typing, Send timestamps and Translate use Vencord's icons. Translate's language lists are Vencord's too.
 
 ## Vencord
 

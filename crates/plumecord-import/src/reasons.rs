@@ -8,7 +8,7 @@ const REASONS: &[(&str, &str)] = &[
     ),
     (
         "SpotifyCrack",
-        "Not in Plumecord, it gets around Spotify's paywall",
+        "Not in Plumecord, it gets around Spotify's paywall. Spotify tweaks keeps music playing in voice",
     ),
     (
         "Experiments",

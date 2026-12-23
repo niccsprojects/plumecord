@@ -72,13 +72,17 @@ module! {
     tags: Hook,
     impl Plugin for Module {
         async fn init() -> Result<(), String> {
-            host::define(Vec::new());
+            host::define(reactors::settings());
             host::report(&sync());
+            reactors::limit();
             Ok(())
         }
 
         async fn setting_changed(_key: String, _value: Value) {
             host::report(&sync());
+            if reactors::limit() {
+                redraw(None);
+            }
         }
 
         async fn account_switched(_user: u64) {

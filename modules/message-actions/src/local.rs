@@ -241,6 +241,11 @@ pub fn bare_links(content: &str, shown: &[String]) -> Vec<String> {
 }
 
 #[must_use]
+pub fn same_page(one: &str, other: &str) -> bool {
+    page(one) == page(other)
+}
+
+#[must_use]
 pub fn place_in(content: &str, url: &str) -> Option<usize> {
     let wanted = page(url);
     links(content).iter().position(|link| page(link) == wanted)

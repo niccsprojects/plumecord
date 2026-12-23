@@ -163,7 +163,7 @@ pub fn sync() {
     }
 }
 
-fn redraw(id: Option<u64>) {
+pub fn redraw(id: Option<u64>) {
     DECORATORS.with_borrow(|held| {
         for (_, decorator) in held {
             decorator.invalidate(id);
@@ -296,7 +296,10 @@ pub fn render(id: u64) -> Option<Rendered> {
     if ask {
         defer(Hook::Tip.into(), id);
     }
-    tip.map(|Tip { text, .. }| Rendered {
+    let text = tip
+        .map(|tip| tip.text)
+        .or_else(|| previews::tip_is_loading(id).then(|| "Loading...".to_owned()));
+    text.map(|text| Rendered {
         pieces: vec![Piece {
             text,
             color: None,
@@ -322,6 +325,7 @@ pub async fn find(id: u64) {
         && is_on(Toggle::MessageLinkTooltip)
         && previews::queue(link, Want::Tip)
     {
+        redraw(Some(id));
         previews::load().await;
     }
 }
@@ -374,20 +378,30 @@ pub fn loaded(link: &MessageLink, original: &Original, place: &Place) {
             redraw(Some(link.message));
         }
     }
-    let waiting = STATE.with_borrow_mut(|state| {
+    let waiting = waiting(link);
+    if let Some(quote) = &original.quote {
+        give(waiting, quote);
+    }
+}
+
+pub fn gone(link: &MessageLink) {
+    give(waiting(link), "null");
+}
+
+fn waiting(link: &MessageLink) -> VecDeque<Missing> {
+    STATE.with_borrow_mut(|state| {
         let (found, left) = std::mem::take(&mut state.missing)
             .into_iter()
             .partition::<VecDeque<_>, _>(|missing| missing.link == *link);
         state.missing = left;
         found
-    });
-    let Some(quote) = original
-        .quote
-        .as_ref()
-        .filter(|_| is_on(Toggle::ValidReply))
-    else {
+    })
+}
+
+fn give(waiting: VecDeque<Missing>, quote: &str) {
+    if !is_on(Toggle::ValidReply) {
         return;
-    };
+    }
     for missing in waiting {
         let guild = missing
             .guild

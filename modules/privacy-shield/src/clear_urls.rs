@@ -1,9 +1,12 @@
 use crate::blocklog::{Kind, link_note};
+use crate::sunbird::plugin::discord::{Interceptor, Method, Route};
+use crate::sunbird::plugin::discord_write::intercept_requests;
+use crate::sunbird::plugin::entities::Body;
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription};
 use crate::sunbird::plugin::messages::{SendHook, hook_send};
 use crate::sunbird::plugin::rewrite::{intercept, set_content};
 use crate::{Hook, blocked};
-use sunbird_sdk::Event;
+use sunbird_sdk::{Api, Event};
 
 const EVERYWHERE: &[&str] = &[
     "utm_*",
@@ -368,7 +371,7 @@ fn clean_links(text: &str, notes: &mut Vec<String>) -> String {
     }
 }
 
-pub fn hooks() -> Result<([Subscription; 2], SendHook), String> {
+pub fn hooks() -> Result<([Subscription; 2], SendHook, Interceptor), String> {
     let all = || Filter {
         channel: None,
         guild: None,
@@ -376,7 +379,14 @@ pub fn hooks() -> Result<([Subscription; 2], SendHook), String> {
     };
     let create = intercept(Hook::Links.into(), Event::MessageCreate.name(), all())?;
     let update = intercept(Hook::Links.into(), Event::MessageUpdate.name(), all())?;
-    Ok(([create, update], hook_send(Hook::Links.into())))
+    let edits = intercept_requests(
+        Hook::LinkEdit.into(),
+        &Route {
+            method: Some(Method::Patch),
+            endpoint: Api::Message.into(),
+        },
+    );
+    Ok(([create, update], hook_send(Hook::Links.into()), edits))
 }
 
 fn cleaned(text: &str) -> Option<(String, Vec<String>)> {
@@ -398,6 +408,17 @@ pub fn outgoing(text: &str) -> Option<String> {
     let (cleaned, notes) = cleaned(text)?;
     note_all(Kind::LinkSent, &notes);
     Some(cleaned)
+}
+
+pub fn edited(body: &Body) {
+    for message in body.messages() {
+        if let Some(content) = message.content()
+            && let Some((cleaned, notes)) = cleaned(&content)
+            && message.set_content(&cleaned).is_ok()
+        {
+            note_all(Kind::LinkSent, &notes);
+        }
+    }
 }
 
 pub fn rewrite(payload: &Payload) {

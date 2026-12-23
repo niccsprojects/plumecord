@@ -64,7 +64,10 @@ fn group(app: &App, id: u64, kind: u8) {
 }
 
 fn told(app: &App) -> Vec<String> {
-    app.banners().into_iter().map(|banner| banner.body).collect()
+    app.banners()
+        .into_iter()
+        .map(|banner| banner.body)
+        .collect()
 }
 
 fn started(app: &App) {
@@ -74,7 +77,11 @@ fn started(app: &App) {
     group(app, CREW, 3);
     app.setting(NOTIFIER).switch(true);
     app.elapse(SETTLED);
-    assert_eq!(told(app), Vec::<String>::new(), "the first look only learns");
+    assert_eq!(
+        told(app),
+        Vec::<String>::new(),
+        "the first look only learns"
+    );
 }
 
 scenario!(a_friend_who_removes_you_is_told_once, |app| {
@@ -86,11 +93,39 @@ scenario!(a_friend_who_removes_you_is_told_once, |app| {
     );
     app.elapse(SETTLED);
     assert_eq!(told(app), ["You are no longer friends with anna"]);
+    let link = app.banners().remove(0).link;
+    assert_eq!(link, Some(format!("https://discord.com/users/{ANNA}")));
 
     app.restart();
     app.elapse(SETTLED);
     assert_eq!(told(app).len(), 1, "nothing twice after a restart");
     assert!(app.requests().is_empty(), "nothing is asked of Discord");
+});
+
+scenario!(a_lost_role_is_told_by_its_name, |app| {
+    app.store(
+        "guilds",
+        &key(CLUB),
+        &json!({
+            "properties": { "name": "Club", "icon": null },
+            "roles": [{ "id": "71", "name": "Crew" }, { "id": "72", "name": "Guest" }],
+        }),
+    );
+    app.store(
+        "members",
+        &format!("{}:{}", key(CLUB), key(app.me())),
+        &json!({ "roles": ["71", "72"] }),
+    );
+    app.setting(NOTIFIER).switch(true);
+    app.event(
+        "GUILD_MEMBER_UPDATE",
+        &json!({
+            "guild_id": CLUB.to_string(),
+            "user": { "id": app.me().to_string() },
+            "roles": ["72"],
+        }),
+    );
+    assert_eq!(told(app), ["You lost Crew in Club"]);
 });
 
 scenario!(what_happened_while_away_is_told_after_the_start, |app| {
@@ -140,7 +175,10 @@ scenario!(what_you_do_yourself_stays_quiet, |app| {
     );
     app.answered("DELETE", &format!("/channels/{CREW}?silent=true"), 200);
     group(app, CREW, 1);
-    app.event("CHANNEL_DELETE", &json!({ "id": CREW.to_string(), "type": 3 }));
+    app.event(
+        "CHANNEL_DELETE",
+        &json!({ "id": CREW.to_string(), "type": 3 }),
+    );
     person(app, BEN, "ben", 1);
     app.event(
         "RELATIONSHIP_ADD",

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use phoenix_runtime::{Chosen, Decoration, MenuTarget, MountSlot, Rendered};
+use phoenix_runtime::{Chosen, Decoration, MenuTarget, MountSlot, Rendered, Tweak};
 use plugin_harness::{App, Change, Event, Message, Read, Received, scenario};
 
 const RED: u32 = 0xFFF2_3F43;
@@ -726,13 +726,13 @@ scenario!(enhanced_needs_the_base_toggle, |app| {
 scenario!(header_button_opens_the_window, |app| {
     both_on(app);
     let button = app.button(MountSlot::HeaderActions);
-    assert_eq!(button.label(), "Message log");
+    assert_eq!(button.label(), "Open Logs");
 
     button.press();
 
     assert_eq!(app.page().title(), "Message log");
     assert!(
-        lists(app, "No deleted or edited messages yet."),
+        lists(app, "No deleted messages yet."),
         "{:?}",
         texts(app)
     );
@@ -772,6 +772,8 @@ scenario!(window_lists_deleted_and_edited, |app| {
     );
 
     open_log(app);
+    assert!(!lists(app, "second"), "it opens on the deleted ones");
+    app.page().pick("all");
 
     let shown = texts(app);
     assert!(lists(app, "see you tomorrow"), "{shown:?}");
@@ -790,7 +792,7 @@ scenario!(window_lists_deleted_and_edited, |app| {
             .all(|url| url.starts_with("https://cdn.discordapp.com/")),
         "{avatars:?}"
     );
-    assert_eq!(page.buttons().iter().filter(|label| **label == "Remove").count(), 2);
+    assert_eq!(page.buttons().iter().filter(|label| **label == "Delete Log").count(), 2);
 });
 
 scenario!(search_narrows_the_list, |app| {
@@ -804,7 +806,7 @@ scenario!(search_narrows_the_list, |app| {
         .saying("lunch at noon");
     app.cache(&other);
     delete_logged(app, &other);
-    app.action_labeled("Open Message Log").press(&kept);
+    app.action_labeled("Message Logger").press_row(0, &kept);
     assert!(lists(app, "lunch at noon"), "{:?}", texts(app));
 
     app.page().type_text(0, "TOMORROW");
@@ -831,7 +833,7 @@ scenario!(remove_takes_the_row_out_and_clears_the_red, |app| {
     open_log(app);
     assert!(lists(app, "see you tomorrow"), "{:?}", texts(app));
 
-    press(app, "Remove");
+    press(app, "Delete Log");
 
     assert!(!lists(app, "see you tomorrow"), "{:?}", texts(app));
     assert!(!shows_deleted(app, 900), "{:?}", drawn(app, 900));
@@ -883,7 +885,7 @@ scenario!(the_window_makes_no_requests, |app| {
     app.page().type_text(0, "where");
     app.page().pick("deleted");
 
-    press(app, "Remove");
+    press(app, "Delete Log");
 
     assert!(!lists(app, "where are you"), "{:?}", texts(app));
     assert_eq!(app.requests(), []);
@@ -1518,4 +1520,267 @@ scenario!(the_edited_mark_of_an_unlogged_message_opens_nothing, |app| {
 
     assert!(!app.page_open());
     assert_eq!(app.toasts(), ["No earlier version of this message was logged"]);
+});
+
+const PLAIN: Option<u32> = None;
+
+fn text_tint(app: &App, id: u64) -> Option<u32> {
+    drawn(app, id).iter().find_map(|rendered| rendered.tint)
+}
+
+scenario!(the_look_of_deleted_messages_can_be_picked, |app| {
+    app.setting("MessageLogger").switch(true);
+    delete_logged(app, &Message::new(900).saying("see you tomorrow"));
+    let look = |place| {
+        app.decorations(place, 900)
+            .iter()
+            .find_map(|rendered| rendered.tint)
+    };
+    assert_eq!(text_tint(app, 900), Some(RED));
+
+    app.setting("deleteStyle").pick("overlay");
+    assert_eq!(text_tint(app, 900), PLAIN);
+    assert_eq!(look(Decoration::MessageRow), Some(0x26F0_4747));
+
+    app.setting("deleteStyle").pick("text");
+    assert_eq!(text_tint(app, 900), PLAIN);
+    assert_eq!(look(Decoration::MessageText), Some(RED));
+    assert_eq!(look(Decoration::MessageRow), PLAIN);
+});
+
+scenario!(the_highlight_of_one_message_can_be_turned_off, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900).saying("see you tomorrow");
+    delete_logged(app, &message);
+    delete_logged(app, &Message::new(901).saying("lunch at noon"));
+    let row = app.action_labeled("Toggle Deleted Highlight");
+    assert!(row.shown_on(&message));
+
+    row.press(&message);
+    assert_eq!(text_tint(app, 900), PLAIN);
+    assert_eq!(text_tint(app, 901), Some(RED));
+    row.press(&message);
+    assert_eq!(text_tint(app, 900), Some(RED));
+});
+
+scenario!(deleted_messages_fold_when_asked, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = in_known_channel(app, 900);
+    delete_logged(app, &message);
+    assert!(!app.tweaks().contains(&Tweak::FoldMessage(900)));
+
+    app.setting("collapseDeleted").switch(true);
+    assert!(app.tweaks().contains(&Tweak::FoldMessage(900)));
+    assert_eq!(app.took().len(), 1, "the list only looks again after an update");
+
+    let other = in_known_channel(app, 901);
+    delete_logged(app, &other);
+    assert!(app.tweaks().contains(&Tweak::FoldMessage(901)));
+
+    app.action_labeled(REMOVE_DELETED).press(&message);
+    assert!(!app.tweaks().contains(&Tweak::FoldMessage(900)));
+    app.setting("collapseDeleted").switch(false);
+    assert!(!app.tweaks().contains(&Tweak::FoldMessage(901)));
+});
+
+fn two_logged(app: &App) -> (Message, Message) {
+    both_on(app);
+    let person = in_known_channel(app, 900);
+    delete_logged(app, &person);
+    let server = app.server();
+    let photo = Message::new(901)
+        .in_server(server)
+        .in_channel(server.channel().id())
+        .saying("lunch at noon")
+        .file("map.png");
+    app.cache(&photo);
+    delete_logged(app, &photo);
+    (person, photo)
+}
+
+scenario!(the_filter_takes_the_keys_of_the_original, |app| {
+    let (first, _) = two_logged(app);
+    open_log(app);
+    let channel = first.channel();
+    for (filter, tomorrow, lunch) in [
+        (format!("channel:{channel}"), true, false),
+        (format!("!in:{channel}"), false, true),
+        ("message:901".to_owned(), false, true),
+        ("has:attachment".to_owned(), false, true),
+        ("user:nobody-of-that-name".to_owned(), false, false),
+        ("before:2015-02-01".to_owned(), true, true),
+        ("after:2015-02-01".to_owned(), false, false),
+        ("near:2015-01-01 tomorrow".to_owned(), true, false),
+    ] {
+        app.page().type_text(0, &filter);
+        assert_eq!(lists(app, "see you tomorrow"), tomorrow, "{filter}");
+        assert_eq!(lists(app, "lunch at noon"), lunch, "{filter}");
+    }
+});
+
+scenario!(the_order_can_be_turned_around_and_is_remembered, |app| {
+    two_logged(app);
+    let order = || {
+        texts(app)
+            .into_iter()
+            .filter(|text| text == "see you tomorrow" || text == "lunch at noon")
+            .collect::<Vec<_>>()
+    };
+    open_log(app);
+    let newest = order();
+
+    press(app, "Sort Oldest First");
+    let oldest = order();
+    assert_eq!(oldest, newest.into_iter().rev().collect::<Vec<_>>());
+
+    open_log(app);
+    assert_eq!(order(), oldest);
+});
+
+scenario!(clearing_what_is_visible_leaves_the_rest, |app| {
+    two_logged(app);
+    open_log(app);
+    app.page().type_text(0, "lunch");
+    app.pick(0);
+
+    press(app, "Clear Visible Logs");
+
+    app.page().type_text(0, "");
+    assert!(lists(app, "see you tomorrow"), "{:?}", texts(app));
+    assert!(!lists(app, "lunch at noon"), "{:?}", texts(app));
+    assert!(!shows_deleted(app, 901));
+});
+
+scenario!(a_row_jumps_to_its_message_and_its_author, |app| {
+    both_on(app);
+    let message = in_known_channel(app, 900);
+    delete_logged(app, &message);
+    open_log(app);
+
+    press(app, "Jump To Message");
+    assert!(!app.page_open());
+    open_log(app);
+    press(app, "Open user profile");
+    assert!(!app.page_open());
+
+    let opened = app.opened();
+    assert!(
+        opened[0].ends_with(&format!("/{}/900", message.channel())),
+        "{opened:?}"
+    );
+    assert!(
+        opened[1].starts_with("https://discord.com/users/"),
+        "{opened:?}"
+    );
+    assert_eq!(app.requests(), []);
+});
+
+scenario!(more_on_a_row_copies_ids, |app| {
+    both_on(app);
+    delete_logged(app, &in_known_channel(app, 900));
+    open_log(app);
+    app.pick(2);
+
+    press(app, "More");
+
+    assert_eq!(app.copied(), ["900"]);
+    assert_eq!(app.toasts(), ["Copied Message ID"]);
+});
+
+scenario!(the_menus_open_the_log_of_one_thing, |app| {
+    let (first, _) = two_logged(app);
+    let row = app.menu_row(MenuTarget::Channel, "Message Logger");
+    let labels = |id| {
+        row.rows(id)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(labels(first.channel()), [
+        "Open Logs",
+        "Open Logs For Channel",
+        "Ignore Channel",
+        "Always Log Channel",
+    ]);
+
+    row.press_row(1, first.channel());
+
+    assert_eq!(app.page().inputs(), [format!("channel:{}", first.channel())]);
+    assert!(lists(app, "see you tomorrow"), "{:?}", texts(app));
+    assert!(!lists(app, "lunch at noon"), "{:?}", texts(app));
+
+    row.press_row(2, first.channel());
+    assert_eq!(labels(first.channel())[2], "Stop Ignoring Channel");
+    assert!(!shows_deleted(app, 900));
+    row.press_row(3, first.channel());
+    assert_eq!(labels(first.channel())[2..], [
+        "Ignore Channel",
+        "Stop Always Logging Channel",
+    ]);
+    assert!(shows_deleted(app, 900));
+
+    app.action_labeled("Message Logger").press_row(2, &first);
+    assert_eq!(app.page().inputs(), [format!("channel:{}", first.channel())]);
+});
+
+scenario!(an_always_logged_channel_keeps_its_bots, |app| {
+    both_on(app);
+    let server = app.server();
+    let bot = |id, channel| {
+        Message::new(id)
+            .in_server(server)
+            .in_channel(channel)
+            .from_bot()
+            .saying("beep")
+    };
+    let (listed, other) = (server.channel().id(), server.channel().id());
+    app.setting("whitelistedIds").text(&listed.to_string());
+    for message in [bot(900, listed), bot(901, other)] {
+        app.gateway(Event::MessageCreate, &message);
+        let _ = app.receive(Event::MessageDelete, &message);
+    }
+
+    assert!(shows_deleted(app, 900));
+    assert!(!shows_deleted(app, 901));
+
+    app.setting("blacklistedIds").text(&listed.to_string());
+    assert!(!shows_deleted(app, 900), "never logged wins");
+});
+
+scenario!(the_log_button_can_be_hidden, |app| {
+    both_on(app);
+    assert!(header_button());
+    app.setting("showLogsButton").switch(false);
+    assert!(!header_button());
+    app.setting("showLogsButton").switch(true);
+    assert!(header_button());
+});
+
+scenario!(only_pictures_from_discord_show_in_the_log, |app| {
+    both_on(app);
+    let message = in_known_channel(app, 900);
+    let mut json = serde_json::to_value(&message).expect("a message is JSON");
+    let picture = |name: &str| {
+        serde_json::json!({
+            "id": "1", "filename": name, "content_type": "image/png", "width": 800, "height": 400,
+            "url": format!("https://cdn.discordapp.com/attachments/1/2/{name}"),
+        })
+    };
+    json["attachments"] = serde_json::json!([picture("map.png"), picture("SPOILER_end.png")]);
+    json["embeds"] = serde_json::json!([{ "type": "rich", "title": "A page", "image": {
+        "url": "https://example.com/tracker.png", "width": 10, "height": 10,
+    } }]);
+    app.event("MESSAGE_CREATE", &json);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+
+    open_log(app);
+
+    assert!(lists(app, "A page"), "{:?}", texts(app));
+    let page = app.page();
+    let pictures = page
+        .images()
+        .into_iter()
+        .filter(|url| !url.contains("/avatars/"))
+        .collect::<Vec<_>>();
+    assert_eq!(pictures, ["https://cdn.discordapp.com/attachments/1/2/map.png"]);
 });

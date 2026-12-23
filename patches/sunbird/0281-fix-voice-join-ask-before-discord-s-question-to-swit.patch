@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:55:18 +0100
+Subject: [PATCH] fix(voice-join): ask before discord's question to switch
+ channels
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |  5 ++
+ .../plugins/double_click_voice_channel.rs     | 44 +++++++++++++
+ crates/plugin-harness/tests/plugins/main.rs   |  1 +
+ crates/runtime-desktop/src/voice_join.rs      | 64 +++++++++++++++++++
+ crates/sigs/src/locate/voice_join.rs          | 40 ++++++++++++
+ 5 files changed, 154 insertions(+)
+ create mode 100644 crates/plugin-harness/tests/plugins/double_click_voice_channel.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 2aacd4ae..ab9c58e0 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -1700,6 +1700,11 @@ impl App {
+       }
+    }
+ 
++   #[must_use]
++   pub fn join_voice(&self, channel: u64) -> bool {
++      phoenix_runtime::wasm_voice_join(channel)
++   }
++
+    pub fn press_note(&self, message: u64) {
+       phoenix_runtime::wasm_note_pressed(message);
+       self.settle();
+diff --git a/crates/plugin-harness/tests/plugins/double_click_voice_channel.rs b/crates/plugin-harness/tests/plugins/double_click_voice_channel.rs
+new file mode 100644
+index 00000000..3ced4bf3
+--- /dev/null
++++ b/crates/plugin-harness/tests/plugins/double_click_voice_channel.rs
+@@ -0,0 +1,44 @@
++use std::{
++   thread,
++   time::Duration,
++};
++
++use plugin_harness::{
++   App,
++   scenario,
++};
++
++const HERE: u64 = 500;
++const THERE: u64 = 501;
++
++fn click(app: &App, channel: u64) -> bool {
++   app.join_voice(channel)
++}
++
++scenario!(joins_on_the_second_click, |app| {
++   assert!(!click(app, HERE));
++   assert!(click(app, HERE));
++});
++
++scenario!(switches_to_another_channel_on_the_second_click, |app| {
++   let _first = click(app, HERE);
++   assert!(click(app, HERE));
++
++   assert!(!click(app, THERE), "one click does not switch");
++   assert!(click(app, THERE));
++   assert!(!click(app, HERE), "one click does not switch back");
++});
++
++scenario!(clicks_on_two_channels_are_no_double_click, |app| {
++   assert!(!click(app, HERE));
++   assert!(!click(app, THERE));
++   assert!(!click(app, HERE));
++});
++
++scenario!(a_late_second_click_counts_as_a_first, |app| {
++   app.setting("windowMs").number(1.0);
++
++   assert!(!click(app, HERE));
++   thread::sleep(Duration::from_millis(20));
++   assert!(!click(app, HERE));
++});
+diff --git a/crates/plugin-harness/tests/plugins/main.rs b/crates/plugin-harness/tests/plugins/main.rs
+index bb7ea776..63f95c36 100644
+--- a/crates/plugin-harness/tests/plugins/main.rs
++++ b/crates/plugin-harness/tests/plugins/main.rs
+@@ -17,6 +17,7 @@ mod collapse_channels;
+ mod dearrow;
+ mod desktop_themes;
+ mod disable_call_idle;
++mod double_click_voice_channel;
+ mod emoji_replace;
+ mod emoji_spam;
+ mod fix_embeds;
+diff --git a/crates/runtime-desktop/src/voice_join.rs b/crates/runtime-desktop/src/voice_join.rs
+index 1cea6b8e..746bec06 100644
+--- a/crates/runtime-desktop/src/voice_join.rs
++++ b/crates/runtime-desktop/src/voice_join.rs
+@@ -3,6 +3,10 @@
+ //! Hooks the functions a sidebar voice channel click reaches before Discord
+ //! connects. They return `()` and own nothing, so skipping one cancels the
+ //! join, and they carry the channel id at `arg1` from 2.0 and at `arg4` before.
++//!
++//! In another call the click only opens Discord's question, and its answer
++//! reaches the join. So where the gate ahead of both was found, plugins are
++//! asked there, once per click, and the join runs unasked.
+ 
+ use std::sync::{
+    OnceLock,
+@@ -26,6 +30,7 @@ type JoinFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize);
+ 
+ static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
+ static READY: AtomicBool = AtomicBool::new(false);
++static GATED: AtomicBool = AtomicBool::new(true);
+ static CHANNEL_ARG: AtomicUsize = AtomicUsize::new(1);
+ static ORIG_JOINS: [OnceLock<JoinFn>; MAX_SLOTS] = [const { OnceLock::new() }; MAX_SLOTS];
+ 
+@@ -47,6 +52,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       );
+       return;
+    }
++   if install_gates(image, &found.gates) {
++      READY.store(true, Ordering::Release);
++      return;
++   }
+    CHANNEL_ARG.store(found.channel_arg, Ordering::Relaxed);
+ 
+    let mut hooked = 0;
+@@ -71,6 +80,61 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    log::info!("voice join: hooked {hooked} joins");
+ }
+ 
++const MAX_GATES: usize = 16;
++
++type GateFn = unsafe extern "C" fn(usize, usize, usize, usize) -> bool;
++
++static ORIG_GATES: [OnceLock<GateFn>; MAX_GATES] = [const { OnceLock::new() }; MAX_GATES];
++
++unsafe extern "C" fn gate<const PLACE: usize>(
++   this: usize,
++   channel: usize,
++   show: usize,
++   cx: usize,
++) -> bool {
++   // SAFETY: Discord's own arguments.
++   if unsafe { ORIG_GATES[PLACE].wait()(this, channel, show, cx) } {
++      return true;
++   }
++   if !GATED.load(Ordering::Acquire) {
++      return false;
++   }
++   let allowed = allow(channel as u64);
++   if WASM_ACTIVE.load(Ordering::Acquire) {
++      log::info!("voice join: asked at place {PLACE}, allowed {allowed}");
++   }
++   !allowed
++}
++
++macro_rules! gates {
++   ($($place:literal)+) => {
++      [$(gate::<$place> as *const () as usize),+]
++   };
++}
++
++fn install_gates(image: &Image<'static>, sites: &[usize]) -> bool {
++   let detours: [usize; MAX_GATES] = gates!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
++   if !crate::X86_CODE || sites.is_empty() || sites.len() > MAX_GATES {
++      return false;
++   }
++   for (place, (&site, detour)) in sites.iter().zip(detours).enumerate() {
++      // SAFETY: runs before Discord's threads, and `gate` takes the call's
++      // arguments and answers as its target does.
++      let orig = unsafe { crate::hook_call::<GateFn>(image, site, detour, "voice join gate") };
++      match orig {
++         Some(orig) => {
++            let _ = ORIG_GATES[place].set(orig);
++         },
++         None => {
++            GATED.store(false, Ordering::Release);
++            return false;
++         },
++      }
++   }
++   log::info!("voice join: hooked {} ways to join, ahead of the question to switch", sites.len());
++   true
++}
++
+ pub fn ready() -> bool {
+    READY.load(Ordering::Acquire)
+ }
+diff --git a/crates/sigs/src/locate/voice_join.rs b/crates/sigs/src/locate/voice_join.rs
+index 512cfcfa..d69f3655 100644
+--- a/crates/sigs/src/locate/voice_join.rs
++++ b/crates/sigs/src/locate/voice_join.rs
+@@ -8,6 +8,11 @@
+ //! calls up from its `account_op_async` op, which takes the channel id as
+ //! `arg4`. Either returns `()` and owns nothing, so returning early cancels
+ //! the join.
++//!
++//! While in another call Discord asks before it switches, and only the answer
++//! runs the join. Everything that starts a join first calls one gate, which
++//! says whether the channel is the one already joined and shows it if so, ahead
++//! of that question.
+ 
+ use std::collections::{
+    BTreeSet,
+@@ -39,6 +44,7 @@ const JOIN_VOICE_LABEL: &[u8] = b"join voice";
+ /// Calls between the 2.0 op and the function loading the label: three on
+ /// Windows and Linux, four on macOS arm64.
+ const MAX_RUN_HOPS: usize = 4;
++const GATE_SITES: std::ops::RangeInclusive<usize> = 4..=16;
+ /// Maximum argument count forwarded by `runtime-desktop`'s join detour.
+ const MAX_JOIN_ARGS: usize = 6;
+ 
+@@ -49,6 +55,8 @@ pub struct VoiceJoin {
+    pub joins:       Vec<usize>,
+    /// Argument index of the channel id: 1 from 2.0, 4 before.
+    pub channel_arg: usize,
++   #[serde(default)]
++   pub gates:       Vec<usize>,
+ }
+ 
+ /// Locates the join functions a sidebar voice channel click reaches.
+@@ -64,9 +72,11 @@ pub fn voice_join(ix: &Index<'_>) -> Found<VoiceJoin> {
+ 
+    let joins = run_joins(ix, &labelled)?;
+    if !joins.is_empty() {
++      let gates = gates(ix, &joins, &labelled);
+       return Ok(VoiceJoin {
+          joins,
+          channel_arg: 1,
++         gates,
+       });
+    }
+    let joins = async_joins(ix, &labelled)?;
+@@ -74,6 +84,7 @@ pub fn voice_join(ix: &Index<'_>) -> Found<VoiceJoin> {
+       return Ok(VoiceJoin {
+          joins,
+          channel_arg: 4,
++         gates: Vec::new(),
+       });
+    }
+    Err("no \"join voice\" function reaches a join_voice_channel op".to_owned())
+@@ -109,6 +120,35 @@ fn run_joins(ix: &Index<'_>, labelled: &HashSet<usize>) -> Found<Vec<usize>> {
+    Ok(joins.into_iter().collect())
+ }
+ 
++fn gates(ix: &Index<'_>, joins: &[usize], labelled: &HashSet<usize>) -> Vec<usize> {
++   let &[join] = joins else {
++      return Vec::new();
++   };
++   let Ok(func) = ix.func(join) else {
++      return Vec::new();
++   };
++   let gates = func
++      .callers()
++      .iter()
++      .filter_map(|func| {
++         let calls = func.calls_at();
++         let [(_, gate), (_, last)] = calls[..] else {
++            return None;
++         };
++         (last == join && GATE_SITES.contains(&ix.call_sites(gate).len())).then_some(gate)
++      })
++      .collect::<BTreeSet<_>>();
++   let mut gates = gates.into_iter();
++   let (Some(gate), None) = (gates.next(), gates.next()) else {
++      return Vec::new();
++   };
++   ix.call_sites(gate)
++      .iter()
++      .copied()
++      .filter(|&site| ix.function(site).is_some_and(|func| !labelled.contains(&func.start)))
++      .collect()
++}
++
+ /// Before 2.0, `op -> builder -> join`, where the join's only caller loads
+ /// the label.
+ fn async_joins(ix: &Index<'_>, labelled: &HashSet<usize>) -> Found<Vec<usize>> {

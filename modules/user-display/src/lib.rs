@@ -9,14 +9,16 @@ use std::cell::RefCell;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Status, Switchboard, Unavailable};
 use sunbird::plugin::gateway::Payload;
-use sunbird::plugin::settings::Value;
+use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
 use sunbird::plugin::tweaks::{Held as Switch, take};
 use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{MenuTarget, Rendered};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+const AT_SYMBOL: &str = "showAtSymbol";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
     Presence,
     Listed,
@@ -25,6 +27,7 @@ enum Hook {
     Ready,
     Sessions,
     Lists,
+    Profiles,
     Authors,
     Bots,
     Role,
@@ -34,6 +37,55 @@ enum Hook {
     ViewMembers,
     Page,
     RoleMembers,
+    RolePerson(u32),
+}
+
+impl Hook {
+    const PLAIN: [Self; 17] = [
+        Self::Presence,
+        Self::Listed,
+        Self::Members,
+        Self::Supplemental,
+        Self::Ready,
+        Self::Sessions,
+        Self::Lists,
+        Self::Profiles,
+        Self::Authors,
+        Self::Bots,
+        Self::Role,
+        Self::Server,
+        Self::CopyColor,
+        Self::ViewIcon,
+        Self::ViewMembers,
+        Self::Page,
+        Self::RoleMembers,
+    ];
+    const FIRST_PERSON: u32 = 1 << 16;
+}
+
+impl From<Hook> for u32 {
+    fn from(hook: Hook) -> Self {
+        match hook {
+            Hook::RolePerson(index) => Hook::FIRST_PERSON.saturating_add(index),
+            plain => Hook::PLAIN
+                .into_iter()
+                .zip(0..)
+                .find_map(|(hook, tag)| (hook == plain).then_some(tag))
+                .unwrap_or(Self::MAX),
+        }
+    }
+}
+
+impl TryFrom<u32> for Hook {
+    type Error = u32;
+
+    fn try_from(tag: u32) -> Result<Self, u32> {
+        if let Some(index) = tag.checked_sub(Self::FIRST_PERSON) {
+            return Ok(Self::RolePerson(index));
+        }
+        let at = usize::try_from(tag).map_err(|_| tag)?;
+        Self::PLAIN.get(at).copied().ok_or(tag)
+    }
 }
 
 #[expect(dead_code, reason = "hooks stay while their toggle holds them")]
@@ -44,6 +96,7 @@ enum Held {
 }
 
 thread_local! {
+    static NO_AT: RefCell<Option<Switch>> = const { RefCell::new(None) };
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
 }
 
@@ -78,10 +131,33 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     }
 }
 
+fn at_symbol() -> Spec {
+    Spec {
+        key: AT_SYMBOL.to_owned(),
+        title: "Show the @".to_owned(),
+        description: Some("In front of names with a picture".to_owned()),
+        kind: Kind::Switch(SwitchSpec {
+            default: true,
+            holds: None,
+        }),
+    }
+}
+
+fn sync_at_symbol() {
+    let hidden =
+        is_on(Toggle::MentionAvatars) && matches!(setting(AT_SYMBOL), Value::Switch(false));
+    NO_AT.with_borrow_mut(|held| {
+        if hidden != held.is_some() {
+            *held = hidden.then(|| take("mention-no-at").ok()).flatten();
+        }
+    });
+}
+
 async fn sync() -> Status {
     let had_roles = is_on(Toggle::BetterRoleContext);
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
     platforms::sync();
+    sync_at_symbol();
     if had_roles != is_on(Toggle::BetterRoleContext) {
         role_members::close();
         roles::load().await;
@@ -96,6 +172,7 @@ module! {
     impl Plugin for Module {
         async fn init() -> Result<(), String> {
             let mut settings = platforms::settings();
+            settings.push(at_symbol());
             settings.extend(roles::settings());
             host::define(settings);
             host::report(&sync().await);
@@ -132,6 +209,7 @@ module! {
             match (tag, event) {
                 (Hook::Page, UiEvent::Dismissed) => roles::close(),
                 (Hook::RoleMembers, UiEvent::Dismissed) => role_members::close(),
+                (Hook::RolePerson(index), UiEvent::Press) => role_members::open_person(index),
                 _ => {}
             }
         }

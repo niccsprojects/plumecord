@@ -1,4 +1,5 @@
 mod gone;
+mod lost_roles;
 
 use std::cell::RefCell;
 
@@ -23,6 +24,7 @@ enum Hook {
     GroupGone,
     GroupHere,
     Own,
+    Roles,
 }
 
 #[expect(
@@ -69,6 +71,14 @@ fn watch() {
     }
 }
 
+async fn learn_roles() {
+    if watching() {
+        lost_roles::learn().await;
+    } else {
+        lost_roles::forget();
+    }
+}
+
 struct Module;
 
 module! {
@@ -78,6 +88,7 @@ module! {
             host::define(gone::settings());
             host::report(&sync());
             watch();
+            learn_roles().await;
             Ok(())
         }
 
@@ -89,16 +100,20 @@ module! {
             host::report(&sync());
             if key == Toggle::RelationshipNotifier.id() {
                 watch();
+                learn_roles().await;
             }
         }
 
         async fn account_switched(_user: u64) {
             gone::switched();
             watch();
+            learn_roles().await;
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
-            if gone::told(tag, payload) {
+            if tag == Hook::Roles {
+                lost_roles::changed(payload, gone::switch(gone::STICKY)).await;
+            } else if gone::told(tag, payload) {
                 watch();
             }
         }

@@ -1,7 +1,7 @@
 #[path = "../../../modules/links-embeds/src/rules.rs"]
 mod rules;
 
-use rules::{APPS, CUSTOM, ENGINES, TIP_MAX, color_switches, engine_switch, readable, tip};
+use rules::{APPS, CUSTOM, ENGINES, TIP_MAX, color_switches, engine_id, readable, tip};
 
 #[test]
 fn patterns_are_read_line_by_line() {
@@ -9,7 +9,13 @@ fn patterns_are_read_line_by_line() {
                  *.example.com #eb7396";
     assert_eq!(
         color_switches(lines),
-        ["link-color-eb7396-*.example.com", "link-color-00ff00-a b"]
+        [
+            "link-color-eb7396-*.example.com",
+            "link-color-00ff00-a b",
+            "link-color-eb7396-no color",
+            "link-color-eb7396-x #12345",
+            "link-color-eb7396-y #1234567"
+        ]
     );
     let many = "a* #000000\n"
         .repeat(3)
@@ -29,19 +35,23 @@ fn patterns_are_read_line_by_line() {
 fn engines_are_known_or_https() {
     for engine in ENGINES {
         assert_eq!(
-            engine_switch(engine, "ignored"),
-            Some(format!("search-engine-{}", engine.to_lowercase()))
+            engine_id(engine, "ignored", "ignored"),
+            Some(engine.to_lowercase())
         );
     }
+    let own = " https://example.com/?q= ";
     assert_eq!(
-        engine_switch(CUSTOM, " https://example.com/?q= ").as_deref(),
-        Some("search-engine-https://example.com/?q=")
+        engine_id(CUSTOM, own, "").as_deref(),
+        Some("https://example.com/?q=")
+    );
+    assert_eq!(
+        engine_id(CUSTOM, own, "My search").as_deref(),
+        Some("https://example.com/?q= My search")
     );
     for address in ["", "http://example.com/?q=", "example.com", "file:///c:/"] {
-        assert_eq!(engine_switch(CUSTOM, address), None);
+        assert_eq!(engine_id(CUSTOM, address, "My search"), None);
     }
-    assert_eq!(engine_switch("Google", ""), None);
-    assert_eq!(engine_switch("evil", "https://example.com"), None);
+    assert_eq!(engine_id("evil", "https://example.com", ""), None);
 }
 
 #[test]

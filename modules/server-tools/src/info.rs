@@ -6,7 +6,7 @@ use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::ui::{
     Action, Align, Choice, Component, Dialog, DialogSize, Image, MenuTarget, MessageAction,
     Mounted, Node, Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, add_menu_action,
-    mount, open_dialog, toast,
+    mount, open_dialog, open_url, toast,
 };
 
 const MONTHS: [&str; 12] = [
@@ -18,6 +18,8 @@ const ICON: u32 = 48;
 const AVATAR: u32 = 32;
 const OWNER: u32 = 20;
 const BANNER: (u32, u32) = (594, 334);
+const LARGE_ICON: u32 = 480;
+const LETTERS: usize = 5;
 const DEFAULT_AVATARS: u64 = 6;
 const FRIEND: i64 = 1;
 const BLOCKED: i64 = 2;
@@ -89,9 +91,11 @@ struct Person {
 
 #[derive(Default)]
 struct Server {
+    name: String,
+    description: Option<String>,
     icon: Option<String>,
     banner: Option<String>,
-    owner: Option<String>,
+    owner: Option<(u64, String)>,
     facts: Vec<(&'static str, String)>,
     people: Vec<Person>,
 }
@@ -242,14 +246,40 @@ fn text(value: &str, style: TextStyle) -> Option<Node> {
     }))
 }
 
-fn picture(url: String, (width, height): (u32, u32)) -> Option<Node> {
-    create(&Component::Image(Image { url, width, height }))
+fn hint(node: &Node, name: &str) {
+    let _ = mount(&format!("hint:{name}"), node);
+}
+
+fn pressed(hook: Hook, component: &Component) -> Option<Node> {
+    let node = Node::create(hook.into(), component).ok()?;
+    hint(&node, "press");
+    Some(node)
+}
+
+const fn picture(url: String, (width, height): (u32, u32)) -> Component {
+    Component::Image(Image { url, width, height })
 }
 
 fn round(url: String, size: u32) -> Option<Node> {
-    let picture = picture(url, (size, size))?;
-    let _ = mount("hint:round", &picture);
+    let picture = create(&picture(url, (size, size)))?;
+    hint(&picture, "round");
     Some(picture)
+}
+
+fn letters(name: &str) -> String {
+    name.replace("'s ", " ")
+        .split_whitespace()
+        .flat_map(|word| {
+            let mut inside = false;
+            word.chars().filter(move |&letter| {
+                let part = letter.is_alphanumeric() || letter == '_';
+                let shown = !(part && inside);
+                inside = part;
+                shown
+            })
+        })
+        .take(LETTERS)
+        .collect()
 }
 
 fn put(parent: &Node, child: Option<Node>) {
@@ -265,12 +295,15 @@ fn scroll(max_height: Option<u32>, columns: u8) -> Option<Node> {
     }))
 }
 
-fn fact(title: &str, value: &str, face: Option<&String>) -> Option<Node> {
+fn fact(title: &str, value: &str, owner: Option<&String>) -> Option<Node> {
     let pair = create(&Component::Column(stack(Space::Xs, Align::Start)))?;
     put(&pair, text(title, TextStyle::Label));
     let value = text(value, TextStyle::Body);
-    if let Some(face) = face {
-        let line = create(&Component::Row(stack(Space::Xs, Align::Center)))?;
+    if let Some(face) = owner {
+        let line = pressed(
+            Hook::InfoOwner,
+            &Component::Row(stack(Space::Xs, Align::Center)),
+        )?;
         put(&line, round(face.clone(), OWNER));
         put(&line, value);
         pair.insert(&line, None);
@@ -292,8 +325,11 @@ fn avatar(id: u64, hash: Option<&String>) -> String {
     )
 }
 
-fn person_row(person: &Person) -> Option<Node> {
-    let row = create(&Component::Row(stack(Space::Sm, Align::Center)))?;
+fn person_row(index: usize, person: &Person) -> Option<Node> {
+    let row = pressed(
+        Hook::InfoPerson(u32::try_from(index).ok()?),
+        &Component::Row(stack(Space::Sm, Align::Center)),
+    )?;
     put(
         &row,
         round(avatar(person.id, person.avatar.as_ref()), AVATAR),
@@ -310,7 +346,7 @@ fn person_row(person: &Person) -> Option<Node> {
 }
 
 impl Server {
-    fn those(&self, tab: Tab) -> impl Iterator<Item = &Person> {
+    fn those(&self, tab: Tab) -> impl Iterator<Item = (usize, &Person)> {
         let kind = match tab {
             Tab::Server => None,
             Tab::Friends => Some(FRIEND),
@@ -319,7 +355,27 @@ impl Server {
         };
         self.people
             .iter()
-            .filter(move |person| Some(person.kind) == kind)
+            .enumerate()
+            .filter(move |(_, person)| Some(person.kind) == kind)
+    }
+
+    fn header(&self) -> Option<Node> {
+        let row = create(&Component::Row(stack(Space::Sm, Align::Center)))?;
+        let icon = if let Some(icon) = &self.icon {
+            pressed(Hook::InfoIcon, &picture(icon.clone(), (ICON, ICON)))
+        } else {
+            let tile = text(&letters(&self.name), TextStyle::Body)?;
+            hint(&tile, "letters");
+            Some(tile)
+        };
+        put(&row, icon);
+        let names = create(&Component::Column(stack(Space::Xs, Align::Start)))?;
+        put(&names, text(&self.name, TextStyle::Heading));
+        if let Some(description) = &self.description {
+            put(&names, text(description, TextStyle::Muted));
+        }
+        row.insert(&names, None);
+        Some(row)
     }
 
     fn tabs(&self) -> Option<Node> {
@@ -347,19 +403,20 @@ impl Server {
     fn body(&self, tab: Tab) -> Option<Node> {
         let body = create(&Component::Column(stack(Space::Md, Align::Stretch)))?;
         if tab == Tab::Server {
-            if let Some(icon) = &self.icon {
-                put(&body, picture(icon.clone(), (ICON, ICON)));
-            }
             let page = scroll(Some(LIST_HEIGHT), 1)?;
             let parts = create(&Component::Column(stack(Space::Md, Align::Stretch)))?;
             if let Some(banner) = &self.banner {
                 let middle = create(&Component::Column(stack(Space::None, Align::Center)))?;
-                put(&middle, picture(banner.clone(), BANNER));
+                put(
+                    &middle,
+                    pressed(Hook::InfoBanner, &picture(banner.clone(), BANNER)),
+                );
                 parts.insert(&middle, None);
             }
             let grid = scroll(None, 3)?;
             for (index, (title, value)) in self.facts.iter().enumerate() {
                 let face = self.owner.as_ref().filter(|_| index == 0);
+                let face = face.map(|(_, face)| face);
                 put(&grid, fact(title, value, face));
             }
             parts.insert(&grid, None);
@@ -373,20 +430,36 @@ impl Server {
             return Some(body);
         }
         let list = scroll(Some(LIST_HEIGHT), 1)?;
-        for person in self.those(tab) {
-            put(&list, person_row(person));
+        for (index, person) in self.those(tab) {
+            put(&list, person_row(index, person));
         }
         body.insert(&list, None);
+        Some(body)
+    }
+
+    fn large(&self, icon: bool) -> Option<Node> {
+        let (url, size) = if icon {
+            (self.icon.as_ref()?, (LARGE_ICON, LARGE_ICON))
+        } else {
+            (self.banner.as_ref()?, (0, 0))
+        };
+        let url = url.replace("size=160", "size=1024");
+        let body = create(&Component::Column(stack(Space::Sm, Align::Center)))?;
+        put(&body, pressed(Hook::InfoLarge, &picture(url, size)));
+        put(
+            &body,
+            text("Click the picture to go back", TextStyle::Muted),
+        );
         Some(body)
     }
 }
 
 impl Open {
-    fn draw(&mut self, tab: Tab) {
+    fn draw(&mut self, body: Option<Node>) {
         if let Some(old) = self.body.take() {
             self.root.remove(&old);
         }
-        self.body = self.server.body(tab);
+        self.body = body;
         if let Some(body) = &self.body {
             self.root.insert(body, None);
         }
@@ -399,9 +472,44 @@ pub fn picked(value: &str) {
     };
     OPEN.with_borrow_mut(|open| {
         if let Some(open) = open {
-            open.draw(tab);
+            open.draw(open.server.body(tab));
         }
     });
+}
+
+pub fn enlarge(icon: bool) {
+    OPEN.with_borrow_mut(|open| {
+        if let Some(open) = open
+            && let Some(large) = open.server.large(icon)
+        {
+            open.draw(Some(large));
+        }
+    });
+}
+
+fn open_profile(user: Option<u64>) {
+    let Some(user) = user else {
+        return;
+    };
+    close();
+    if open_url(&format!("https://discord.com/users/{user}")).is_err() {
+        toast("Couldn't open the profile");
+    }
+}
+
+fn of_server<T>(read: impl FnOnce(&Server) -> Option<T>) -> Option<T> {
+    OPEN.with_borrow(|open| read(&open.as_ref()?.server))
+}
+
+pub fn open_owner() {
+    open_profile(of_server(|server| server.owner.as_ref().map(|(id, _)| *id)));
+}
+
+pub fn open_person(index: u32) {
+    open_profile(of_server(|server| {
+        let index = usize::try_from(index).ok()?;
+        server.people.get(index).map(|person| person.id)
+    }));
 }
 
 pub async fn show(guild: u64) {
@@ -425,35 +533,37 @@ pub async fn show(guild: u64) {
         return;
     };
     let server = Server {
+        name: text_of(&row[0]).unwrap_or_else(|| "Server".to_owned()),
+        description: text_of(&row[1]),
         icon: text_of(&row[2])
             .map(|hash| format!("https://cdn.discordapp.com/icons/{guild}/{hash}.webp?size=160")),
         banner: text_of(&row[12]).map(|hash| {
             format!("https://cdn.discordapp.com/banners/{guild}/{hash}.webp?size=1024")
         }),
-        owner: text_of(&row[4])
-            .and_then(|_| text_of(&row[3])?.parse().ok())
-            .map(|owner| avatar(owner, text_of(&row[13]).as_ref())),
+        owner: text_of(&row[3])
+            .and_then(|owner| owner.parse().ok())
+            .map(|owner| (owner, avatar(owner, text_of(&row[13]).as_ref()))),
         facts,
         people: people
             .map_or_default(|found| found.rows.iter().filter_map(|row| person(row)).collect()),
     };
-    let title = text_of(&row[0]).unwrap_or_else(|| "Server Info".to_owned());
-    if draw(title, text_of(&row[1]), server).is_none() {
+    if draw(server).is_none() {
         toast("Couldn't open Server Info");
     }
 }
 
-fn draw(title: String, subtitle: Option<String>, server: Server) -> Option<()> {
+fn draw(server: Server) -> Option<()> {
     let root = Node::create(
         Hook::InfoDialog.into(),
         &Component::Column(stack(Space::Md, Align::Stretch)),
     )
     .ok()?;
+    put(&root, server.header());
     put(&root, server.tabs());
     let dialog = open_dialog(
         &Dialog {
-            title,
-            subtitle,
+            title: "Server Info".to_owned(),
+            subtitle: None,
             size: DialogSize::Large,
         },
         &root,
@@ -466,7 +576,7 @@ fn draw(title: String, subtitle: Option<String>, server: Server) -> Option<()> {
         body: None,
         server,
     };
-    open.draw(Tab::Server);
+    open.draw(open.server.body(Tab::Server));
     OPEN.set(Some(open));
     Some(())
 }

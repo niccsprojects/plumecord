@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use phoenix_runtime::links::Link;
-use phoenix_runtime::{Decoration, Tweak};
+use phoenix_runtime::{Decoration, MenuTarget, Tweak};
 use plugin_harness::{Api, App, Event, Message, Method, Read, scenario};
 use serde_json::{Value, json};
 
@@ -20,7 +20,7 @@ fn server(app: &App, everyone: &str) {
         "guilds",
         &format!("{GUILD:020}"),
         &json!({
-            "properties": { "owner_id": "99", "icon": "abc123" },
+            "properties": { "owner_id": "99", "icon": "abc123", "name": "Home" },
             "roles": [{ "id": GUILD.to_string(), "permissions": everyone }],
         }),
     );
@@ -131,7 +131,7 @@ scenario!(linked_message_becomes_a_preview, |app| {
     assert_eq!(edited.id(), Some(100));
     assert_eq!(edited.content(), "", "the text is never sent again");
     assert_eq!(embed["description"], "**Her**\noriginal 1");
-    assert_eq!(embed["author"]["name"], "Server - #there");
+    assert_eq!(embed["author"]["name"], "Home - #there");
     assert_eq!(
         embed["author"]["icon_url"],
         format!("https://cdn.discordapp.com/icons/{GUILD}/abc123.png?size=64")
@@ -310,7 +310,7 @@ scenario!(discord_draws_the_linked_message_itself, |app| {
     let mut message = original(1);
     message["content"] = json!("read https://example.com/a");
     message["embeds"] = json!([
-        { "type": "rich", "url": url(2), "author": { "name": "Server - #there" } },
+        { "type": "rich", "url": url(2), "author": { "name": "Home - #there" } },
         { "type": "rich", "title": "News" },
     ]);
     app.answer(request(1), 200, &json!([message]));
@@ -324,7 +324,7 @@ scenario!(discord_draws_the_linked_message_itself, |app| {
             "type": "rich",
             "url": url(1),
             "author": {
-                "name": "Server - #there",
+                "name": "Home - #there",
                 "url": url(1),
                 "icon_url": format!("https://cdn.discordapp.com/icons/{GUILD}/abc123.png?size=64"),
                 "proxy_icon_url":
@@ -342,6 +342,33 @@ scenario!(discord_draws_the_linked_message_itself, |app| {
         "no preview in a preview"
     );
     assert_eq!(tooltip(app, Decoration::MessageEmbed, 2), None);
+
+    let short = |choice: &str, message: u64, embeds: &Value| {
+        app.setting("automodEmbeds").pick(choice);
+        let mut linked = original(message);
+        linked["embeds"] = embeds.clone();
+        app.answer(request(message), 200, &json!([linked]));
+        app.gateway(Event::MessageCreate, &holding(100 + message, [message]));
+        second(app);
+        let edited = app.edited().expect("the host takes the preview");
+        edited.embeds()[0].get("description").is_some()
+    };
+    let (none, some) = (json!([]), json!([{ "type": "rich", "title": "News" }]));
+    assert!(!short("never", 3, &none));
+    assert!(short("always", 4, &some));
+    assert!(short("prefer", 5, &none), "text fits the short form");
+    assert!(!short("prefer", 6, &some), "embeds need the whole message");
+});
+
+scenario!(a_tooltip_says_that_it_loads, |app| {
+    server(app, READABLE);
+    app.setting("MessageLinkTooltip").switch(true);
+    app.answer(request(1), 429, &json!({ "retry_after": 2.0 }));
+    app.gateway(Event::MessageCreate, &holding(100, [1]));
+    assert_eq!(
+        tooltip(app, Decoration::LinkTooltip, 1).as_deref(),
+        Some("Loading...")
+    );
 });
 
 scenario!(a_direct_message_names_the_other_person, |app| {
@@ -512,7 +539,7 @@ scenario!(volume_setting_picks_its_switch, |app| {
     app.setting("volume").number(33.0);
     assert_eq!(app.tweaks(), []);
     app.setting("FixSpotifyEmbeds").switch(true);
-    assert_eq!(app.tweaks(), [Tweak::SpotifyEmbedVolume(35)]);
+    assert_eq!(app.tweaks(), [Tweak::SpotifyEmbedVolume(33)]);
 
     app.setting("volume").number(250.0);
     assert_eq!(app.tweaks(), [Tweak::SpotifyEmbedVolume(100)]);
@@ -612,6 +639,22 @@ scenario!(missing_reply_is_fetched_once, |app| {
         assert_eq!(taken[0].answered()["id"], "1");
         assert_eq!(taken[0].answered()["content"], "look at example.com/a");
         assert_eq!(taken[0].answered()["embeds"], json!([]));
+    }
+    assert_eq!(app.requests(), [request(1)]);
+});
+
+scenario!(a_reply_to_a_deleted_message_says_so, |app| {
+    server(app, READABLE);
+    app.setting("ValidReply").switch(true);
+    app.answer(request(1), 200, &json!([original(2)]));
+    for id in [FRESH, FRESH + 1] {
+        app.event("MESSAGE_CREATE", &reply(id, 1, None));
+        second(app);
+        let told = app
+            .took()
+            .into_iter()
+            .filter(|taken| taken.id() == Some(id));
+        assert_eq!(told.count(), 1, "Discord hears that the original is gone");
     }
     assert_eq!(app.requests(), [request(1)]);
 });
@@ -880,33 +923,78 @@ scenario!(
 
 scenario!(the_picked_engine_searches, |app| {
     app.setting("ReplaceGoogleSearch").switch(true);
-    assert_eq!(app.tweaks(), links(&["search-engine-duckduckgo"]));
     app.setting("replacementEngine").pick("Kagi");
     assert_eq!(app.tweaks(), links(&["search-engine-kagi"]));
+    assert!(!app.has_menu_row(MenuTarget::Message, SEARCH));
     app.setting("replacementEngine").pick("custom");
-    assert_eq!(app.tweaks(), [], "Google stays without an address");
+    assert!(
+        app.has_menu_row(MenuTarget::Message, SEARCH),
+        "all of them without an address"
+    );
     app.setting("customEngineURL")
         .text("http://example.com/?q=");
-    assert_eq!(app.tweaks(), []);
+    assert!(app.has_menu_row(MenuTarget::Message, SEARCH));
     app.setting("customEngineURL")
         .text("https://example.com/?q=");
     assert_eq!(
         app.tweaks(),
         links(&["search-engine-https://example.com/?q="])
     );
+    app.setting("customEngineName").text("Mine");
+    assert_eq!(
+        app.tweaks(),
+        links(&["search-engine-https://example.com/?q= Mine"])
+    );
+});
+
+const SEARCH: &str = "Search Text";
+
+scenario!(search_text_offers_every_engine, |app| {
+    assert!(!app.has_menu_row(MenuTarget::Message, SEARCH));
+    app.setting("ReplaceGoogleSearch").switch(true);
+    let place = app.action_labeled(SEARCH).place();
+    assert_eq!(place, "instead-search-only".parse().ok());
+
+    let picked = Message::new(900).saying("what is this");
+    app.action_labeled(SEARCH).press_row(0, &picked);
+    app.setting("customEngineURL")
+        .text("https://example.com/?q=");
+    app.action_labeled(SEARCH).press_row(12, &picked);
+    assert_eq!(
+        app.opened(),
+        [
+            "https://www.google.com/search?q=what%20is%20this",
+            "https://example.com/?q=what%20is%20this",
+        ]
+    );
+
+    app.setting("ReplaceGoogleSearch").switch(false);
+    assert!(!app.has_menu_row(MenuTarget::Message, SEARCH));
 });
 
 scenario!(colors_follow_their_lines, |app| {
     app.setting("UrlHighlighter").switch(true);
     assert_eq!(app.tweaks(), []);
     app.setting("patterns")
-        .text("*.example.com #ff0000\nnonsense\ngithub #00FF00");
+        .text("*.example.com #ff0000\nno-color.example\n #123456\ngithub #00FF00");
+    let colors = [
+        "link-color-eb7396-no-color.example",
+        "link-color-ff0000-*.example.com",
+        "link-color-00ff00-github",
+    ];
+    assert_eq!(app.tweaks(), links(&colors));
+    app.setting("boldUrls").switch(true);
+    app.setting("highlightEmbeds").switch(true);
     assert_eq!(
         app.tweaks(),
-        links(&[
-            "link-color-ff0000-*.example.com",
-            "link-color-00ff00-github"
-        ])
+        links(
+            &[
+                &["link-colors-bold"],
+                &colors[..],
+                &["link-colors-everywhere"]
+            ]
+            .concat()
+        )
     );
     app.setting("patterns").text("");
     assert_eq!(app.tweaks(), []);

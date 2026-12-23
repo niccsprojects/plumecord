@@ -63,10 +63,10 @@ pub fn settings() -> Vec<Spec> {
 pub fn enable() -> Result<Menu, String> {
     let mut places = Vec::new();
     let mut rows = Vec::new();
-    for (hook, label, icon) in [
-        (Hook::CopyColor, "Copy Role Color", "PaintPalette"),
-        (Hook::ViewIcon, "View Role Icon", "Image"),
-        (Hook::ViewMembers, "View Role Members", "Group"),
+    for (hook, label, icon, priority) in [
+        (Hook::CopyColor, "Copy Role Color", "PaintPalette", -1),
+        (Hook::ViewIcon, "View Role Icon", "Image", 0),
+        (Hook::ViewMembers, "View Role Members", "Group", 0),
     ] {
         let tag: u32 = hook.into();
         places.push(
@@ -79,7 +79,7 @@ pub fn enable() -> Result<Menu, String> {
                 icon: Some(Icon::Mana(icon.to_owned())),
                 danger: false,
             },
-            priority: 0,
+            priority,
             conditional: true,
             children: Vec::new(),
         };

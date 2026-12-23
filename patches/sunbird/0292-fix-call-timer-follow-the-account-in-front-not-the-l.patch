@@ -1,0 +1,763 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:14:30 +0100
+Subject: [PATCH] fix(call-timer): follow the account in front, not the last
+ one signed in
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/block_keywords.rs           |  23 ++-
+ .../tests/plugins/call_timer.rs               |  11 ++
+ crates/runtime-desktop/src/voice_line.rs      |  46 +++--
+ crates/runtime/src/gateway.rs                 |   4 +
+ crates/runtime/src/presence.rs                |   1 +
+ crates/runtime/src/voice.rs                   | 187 +++++++++++++++---
+ crates/runtime/src/wasm/imports.rs            |   4 +-
+ plugins/Cargo.lock                            |   4 +-
+ plugins/block-keywords/Cargo.toml             |   2 +-
+ plugins/block-keywords/src/lib.rs             |  42 +---
+ plugins/call-timer/Cargo.toml                 |   2 +-
+ plugins/call-timer/src/lib.rs                 |  58 ++----
+ 12 files changed, 260 insertions(+), 124 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/block_keywords.rs b/crates/plugin-harness/tests/plugins/block_keywords.rs
+index eb319279..0d84e2b0 100644
+--- a/crates/plugin-harness/tests/plugins/block_keywords.rs
++++ b/crates/plugin-harness/tests/plugins/block_keywords.rs
+@@ -1,5 +1,6 @@
+ use phoenix_runtime::folds;
+ use plugin_harness::{
++   Change,
+    Event,
+    Message,
+    scenario,
+@@ -53,9 +54,15 @@ scenario!(an_edit_folds_a_message_and_takes_it_out_again, |app| {
+    app.setting("blockedWords").text("spoiler");
+    let said = |content| Message::new(912).saying(content);
+ 
+-   assert!(app.receive(Event::MessageUpdate, &said("a spoiler")).is_some());
++   assert!(
++      app.receive(Event::MessageUpdate, &said("a spoiler"))
++         .is_some()
++   );
+    assert!(folds::folded(912));
+-   assert!(app.receive(Event::MessageUpdate, &said("fine now")).is_some());
++   assert!(
++      app.receive(Event::MessageUpdate, &said("fine now"))
++         .is_some()
++   );
+    assert!(!folds::folded(912));
+ });
+ 
+@@ -69,3 +76,15 @@ scenario!(hides_completely_when_set_to, |app| {
+    assert!(app.receive(Event::MessageCreate, &blocked).is_none());
+    assert!(!folds::folded(913));
+ });
++
++scenario!(leaves_my_messages_with_another_account_signed_in, |app| {
++   app.setting("blockedWords").text("spoiler");
++   app.change(Change::SignedIn);
++   app.change(Change::SignedInElsewhere { server: 700 });
++
++   let mine = Message::new(914).by(app.me()).saying("a spoiler");
++   let theirs = Message::new(915).saying("a spoiler");
++
++   assert!(app.receive(Event::MessageCreate, &mine).is_some());
++   assert!(app.receive(Event::MessageCreate, &theirs).is_none());
++});
+diff --git a/crates/plugin-harness/tests/plugins/call_timer.rs b/crates/plugin-harness/tests/plugins/call_timer.rs
+index 6cb8b355..c7426198 100644
+--- a/crates/plugin-harness/tests/plugins/call_timer.rs
++++ b/crates/plugin-harness/tests/plugins/call_timer.rs
+@@ -25,6 +25,17 @@ scenario!(times_a_call_from_when_i_join, |app| {
+    assert_eq!(panel.subtitle, "", "the line is only the time");
+ });
+ 
++scenario!(times_my_call_with_another_account_signed_in, |app| {
++   app.change(Change::SignedIn);
++   app.change(Change::SignedInElsewhere { server: 700 });
++   app.change(Change::Voice {
++      user:    app.me(),
++      channel: Some(500),
++   });
++
++   assert!(app.panel().is_some(), "the timer is drawn");
++});
++
+ scenario!(clears_the_timer_when_i_leave, |app| {
+    app.change(Change::SignedIn);
+    app.change(Change::Voice {
+diff --git a/crates/runtime-desktop/src/voice_line.rs b/crates/runtime-desktop/src/voice_line.rs
+index 7f8a7b1a..76574c24 100644
+--- a/crates/runtime-desktop/src/voice_line.rs
++++ b/crates/runtime-desktop/src/voice_line.rs
+@@ -2,6 +2,7 @@ use std::{
+    ffi::c_void,
+    sync::{
+       Mutex,
++      Once,
+       OnceLock,
+       PoisonError,
+       atomic::{
+@@ -15,6 +16,13 @@ use phoenix_hook::image::Image;
+ use phoenix_runtime::PanelSpec;
+ use phoenix_sigs::locate::voice_panel::VoicePanel;
+ 
++macro_rules! told {
++   ($what:literal) => {{
++      static TOLD: Once = Once::new();
++      TOLD.call_once(|| log::info!(concat!("voice panel: ", $what, ", told once")));
++   }};
++}
++
+ type ChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+ type TypographyFn = unsafe extern "C" fn(*mut c_void, u16, bool) -> *mut c_void;
+ 
+@@ -77,9 +85,26 @@ pub fn set(id: u64, text: Option<&str>) {
+    }
+    *line = next;
+    drop(line);
++   if text.is_some() {
++      told!("a line is there to draw");
++   }
+    crate::accessories::invalidate_discord_windows();
+ }
+ 
++pub fn node(text: &str) -> Option<*mut c_void> {
++   let found = FOUND.get()?;
++   let color = crate::mana_theme::read_token("text-voice-connected")
++      .map_or(CONNECTED, crate::mana_theme::color_to_argb);
++   crate::headers::text_node(text, color, |node| {
++      // SAFETY: the locator read this call with these arguments off the
++      // channel's own line.
++      unsafe {
++         let typography = std::mem::transmute::<usize, TypographyFn>(found.typography);
++         typography(node, found.style, found.flag)
++      }
++   })
++}
++
+ unsafe extern "C" fn child(column: *mut c_void, channel: *mut c_void) -> *mut c_void {
+    let orig = *CHILD.wait();
+    // SAFETY: Discord's own arguments.
+@@ -88,18 +113,15 @@ unsafe extern "C" fn child(column: *mut c_void, channel: *mut c_void) -> *mut c_
+       return column;
+    }
+    std::panic::catch_unwind(|| {
+-      let text = line().as_ref().map(|(_, text)| text.clone())?;
+-      let found = FOUND.get()?;
+-      let color = crate::mana_theme::read_token("text-voice-connected")
+-         .map_or(CONNECTED, crate::mana_theme::color_to_argb);
+-      let node = crate::headers::text_node(&text, color, |node| {
+-         // SAFETY: the locator read this call with these arguments off the
+-         // channel's own line.
+-         unsafe {
+-            let typography = std::mem::transmute::<usize, TypographyFn>(found.typography);
+-            typography(node, found.style, found.flag)
+-         }
+-      })?;
++      let Some(text) = line().as_ref().map(|(_, text)| text.clone()) else {
++         told!("Discord drew the panel, no plugin has a line for it");
++         return None;
++      };
++      let Some(node) = node(&text) else {
++         told!("the line could not be built");
++         return None;
++      };
++      told!("drew the line");
+       // SAFETY: `column` is what Discord's `child` just returned, and `node` a
+       // fresh one it takes.
+       Some(unsafe { orig(column, node) })
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 227f8457..0ccb6a9f 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -967,6 +967,10 @@ unsafe fn run_detour(
+       ("PRESENCE_UPDATE", Some(json)) => crate::presence::presence_update(json),
+       ("READY", Some(json)) => crate::vouches::ready(store.addr(), json),
+       ("VOICE_STATE_UPDATE", Some(json)) => crate::voice::update(json),
++      (
++         "VOICE_STATE_UPDATE_BATCH" | "PASSIVE_UPDATE_V2" | "GUILD_CREATE" | "CALL_CREATE",
++         Some(json),
++      ) => crate::voice::carried(json),
+       _ => {},
+    }
+ 
+diff --git a/crates/runtime/src/presence.rs b/crates/runtime/src/presence.rs
+index 5784699a..8a761528 100644
+--- a/crates/runtime/src/presence.rs
++++ b/crates/runtime/src/presence.rs
+@@ -54,6 +54,7 @@ fn friends() -> std::sync::MutexGuard<'static, Option<HashMap<u64, bool>>> {
+ 
+ /// Starts over from the friend presences in `READY_SUPPLEMENTAL`'s `json`.
+ pub fn ready_supplemental(json: &str) {
++   crate::voice::carried(json);
+    let supplemental = match serde_json::from_str::<Supplemental>(json) {
+       Ok(supplemental) => supplemental,
+       Err(err) => {
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+index 602467e1..41ead1e0 100644
+--- a/crates/runtime/src/voice.rs
++++ b/crates/runtime/src/voice.rs
+@@ -1,6 +1,9 @@
+ use std::{
++   collections::HashMap,
+    sync::{
++      LazyLock,
+       Mutex,
++      Once,
+       PoisonError,
+    },
+    time::{
+@@ -15,30 +18,115 @@ pub const KEY: &str = "sunbird:voice";
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Call {
++   guild:   Option<u64>,
+    channel: u64,
+    since:   u64,
+ }
+ 
+-static CALL: Mutex<Option<Call>> = Mutex::new(None);
++static CALLS: LazyLock<Mutex<HashMap<u64, Call>>> = LazyLock::new(Mutex::default);
+ 
+ #[derive(serde::Deserialize)]
+ struct State<'a> {
+-   user_id:      &'a str,
++   user_id:      Option<&'a str>,
++   guild_id:     Option<&'a str>,
+    channel_id:   Option<&'a str>,
+    #[serde(default)]
+    connected_at: Value,
+ }
+ 
++#[derive(serde::Deserialize)]
++struct Carrier<'a> {
++   guild_id:             Option<&'a str>,
++   id:                   Option<&'a str>,
++   #[serde(borrow)]
++   voice_states:         Option<Vec<State<'a>>>,
++   #[serde(borrow)]
++   updated_voice_states: Option<Vec<State<'a>>>,
++   #[serde(borrow)]
++   removed_voice_states: Option<Vec<&'a str>>,
++   #[serde(borrow)]
++   guilds:               Option<Vec<Self>>,
++}
++
++fn calls() -> std::sync::MutexGuard<'static, HashMap<u64, Call>> {
++   CALLS.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
+ pub fn update(json: &str) {
+-   let Ok(state) = serde_json::from_str::<State>(json) else {
+-      return;
++   if let Ok(state) = serde_json::from_str::<State>(json) {
++      follow(&mut calls(), &state, None, Some(now()));
++      tell(&state);
++   }
++}
++
++fn tell(state: &State<'_>) {
++   static SERVER: Once = Once::new();
++   static DIRECT: Once = Once::new();
++   let (told, place) = if state.guild_id.is_some() {
++      (&SERVER, "a server")
++   } else {
++      (&DIRECT, "a direct message")
+    };
+-   let me = crate::current_user();
+-   if me.is_none() || state.user_id.parse().ok() != me {
++   if state.channel_id.is_none() || told.is_completed() {
++      return;
++   }
++   let user = state.user_id.and_then(|id| id.parse().ok());
++   if user.is_some() && user == crate::current_user() {
++      told.call_once(|| log::info!("voice: saw the own state in a call of {place}, told once"));
++   }
++}
++
++pub fn carried(json: &str) {
++   if !json.contains("voice_states") {
+       return;
+    }
+-   let mut call = CALL.lock().unwrap_or_else(PoisonError::into_inner);
+-   *call = next(*call, &state, now());
++   match serde_json::from_str::<Carrier>(json) {
++      Ok(carrier) => carry(&mut calls(), &carrier),
++      Err(err) => {
++         log::debug!(
++            "voice: states of a payload do not parse: {}",
++            err.classify() as u8
++         )
++      },
++   }
++}
++
++fn carry(calls: &mut HashMap<u64, Call>, carrier: &Carrier<'_>) {
++   let guild = id(carrier.guild_id.or(carrier.id));
++   let lists = [&carrier.voice_states, &carrier.updated_voice_states];
++   for state in lists.into_iter().flatten().flatten() {
++      follow(calls, state, guild, None);
++   }
++   for user in carrier.removed_voice_states.iter().flatten() {
++      if let Ok(user) = user.parse::<u64>()
++         && calls.get(&user).is_some_and(|call| call.guild == guild)
++      {
++         calls.remove(&user);
++      }
++   }
++   for guild in carrier.guilds.iter().flatten() {
++      carry(calls, guild);
++   }
++}
++
++fn id(text: Option<&str>) -> Option<u64> {
++   text?.parse().ok()
++}
++
++fn follow(
++   calls: &mut HashMap<u64, Call>,
++   state: &State<'_>,
++   guild: Option<u64>,
++   seen: Option<u64>,
++) {
++   let Some(user) = id(state.user_id) else {
++      return;
++   };
++   let guild = id(state.guild_id).or(guild);
++   match next(calls.get(&user).copied(), state, guild, seen, now()) {
++      Some(call) => calls.insert(user, call),
++      None => calls.remove(&user),
++   };
+ }
+ 
+ fn now() -> u64 {
+@@ -49,16 +137,25 @@ fn now() -> u64 {
+       })
+ }
+ 
+-fn next(call: Option<Call>, state: &State<'_>, now: u64) -> Option<Call> {
+-   let channel = state.channel_id?.parse().ok()?;
++fn next(
++   call: Option<Call>,
++   state: &State<'_>,
++   guild: Option<u64>,
++   seen: Option<u64>,
++   now: u64,
++) -> Option<Call> {
++   let Some(channel) = id(state.channel_id) else {
++      return call.filter(|call| call.guild != guild);
++   };
+    if let Some(call) = call.filter(|call| call.channel == channel) {
+       return Some(call);
+    }
+    Some(Call {
++      guild,
+       channel,
+       since: joined(&state.connected_at)
+          .filter(|&at| at <= now)
+-         .unwrap_or(now),
++         .or(seen)?,
+    })
+ }
+ 
+@@ -77,16 +174,18 @@ fn joined(at: &Value) -> Option<u64> {
+    Some(ms as u64)
+ }
+ 
+-pub fn call() -> Option<String> {
+-   CALL
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .map(|call| {
+-         format!(
+-            r#"{{"channel_id":"{}","since":{}}}"#,
+-            call.channel, call.since
+-         )
+-      })
++pub fn answer(key: &str) -> Option<Option<String>> {
++   let user = match key.strip_prefix(KEY)? {
++      "" => crate::current_user(),
++      user => Some(user.strip_prefix(':')?.parse().ok()?),
++   };
++   let call = user.and_then(|user| calls().get(&user).copied());
++   Some(call.map(|call| {
++      format!(
++         r#"{{"channel_id":"{}","since":{}}}"#,
++         call.channel, call.since
++      )
++   }))
+ }
+ 
+ #[cfg(test)]
+@@ -96,11 +195,8 @@ mod tests {
+    const NOW: u64 = 1_800_000_000_000;
+ 
+    fn after(call: Option<Call>, json: &str) -> Option<Call> {
+-      next(
+-         call,
+-         &serde_json::from_str(json).expect("a voice state"),
+-         NOW,
+-      )
++      let state = serde_json::from_str::<State>(json).expect("a voice state");
++      next(call, &state, id(state.guild_id), Some(NOW), NOW)
+    }
+ 
+    #[test]
+@@ -112,6 +208,7 @@ mod tests {
+       assert_eq!(
+          joined,
+          Some(Call {
++            guild:   None,
+             channel: 5,
+             since:   1_799_999_990_000,
+          })
+@@ -130,6 +227,44 @@ mod tests {
+       assert_eq!(after(joined, r#"{"user_id":"1","channel_id":null}"#), None);
+    }
+ 
++   #[test]
++   fn a_late_word_from_the_old_server_ends_nothing() {
++      let moved = after(None, r#"{"user_id":"1","guild_id":"8","channel_id":"5"}"#);
++      assert_eq!(
++         after(moved, r#"{"user_id":"1","guild_id":"9","channel_id":null}"#),
++         moved
++      );
++      assert_eq!(
++         after(moved, r#"{"user_id":"1","guild_id":"8","channel_id":null}"#),
++         None
++      );
++   }
++
++   #[test]
++   fn states_are_found_wherever_a_payload_carries_them() {
++      let mut calls = HashMap::new();
++      let mut read = |json| {
++         carry(&mut calls, &serde_json::from_str(json).expect("a payload"));
++         let mut users = calls
++            .iter()
++            .map(|(&user, call)| (user, call.channel))
++            .collect::<Vec<_>>();
++         users.sort_unstable();
++         users
++      };
++      let ready = r#"{"guilds":[{"id":"9","voice_states":[
++         {"user_id":"1","channel_id":"5","connected_at":1700000000},
++         {"user_id":"2","channel_id":"5"}]},{"id":"8"}]}"#;
++      assert_eq!(
++         read(ready),
++         [(1, 5)],
++         "nobody knows since when the second is there"
++      );
++      let passive = r#"{"guild_id":"9","removed_voice_states":["1"],"updated_voice_states":[
++         {"user_id":"3","channel_id":"6","connected_at":1700000000}]}"#;
++      assert_eq!(read(passive), [(3, 6)]);
++   }
++
+    #[test]
+    fn a_start_is_read_in_seconds_milliseconds_or_text() {
+       for (at, ms) in [
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 6cbff5ef..b7384b2b 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -424,8 +424,8 @@ const OWN_SETTING: &str = "setting:";
+ 
+ impl storage::Host for Guest {
+    fn get(&mut self, key: String) -> Option<String> {
+-      if key == crate::voice::KEY {
+-         return crate::voice::call();
++      if let Some(call) = crate::voice::answer(&key) {
++         return call;
+       }
+       self
+          .plugin
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index f2cd104e..ccdb1278 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -56,7 +56,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+ 
+ [[package]]
+ name = "block-keywords"
+-version = "1.1.0"
++version = "1.1.1"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -70,7 +70,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "call-timer"
+-version = "0.5.0"
++version = "0.5.1"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/block-keywords/Cargo.toml b/plugins/block-keywords/Cargo.toml
+index a16b19ec..2d40147e 100644
+--- a/plugins/block-keywords/Cargo.toml
++++ b/plugins/block-keywords/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "block-keywords"
+-version           = "1.1.0"
++version           = "1.1.1"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/block-keywords/src/lib.rs b/plugins/block-keywords/src/lib.rs
+index 34d8ee03..a6ed764b 100644
+--- a/plugins/block-keywords/src/lib.rs
++++ b/plugins/block-keywords/src/lib.rs
+@@ -17,7 +17,6 @@ use sunbird::plugin::{
+       Filter,
+       Payload,
+       Subscription,
+-      subscribe,
+    },
+    host::{
+       current_user,
+@@ -159,7 +158,6 @@ struct State {
+    options:                Options,
+    matchers:               Vec<Matcher>,
+    last_invalid_signature: String,
+-   current_user_id:        Option<u64>,
+    own_messages:           VecDeque<u64>,
+    folds:                  Option<Held>,
+    _subscriptions:         Vec<Subscription>,
+@@ -176,7 +174,6 @@ impl State {
+          options,
+          matchers: Vec::new(),
+          last_invalid_signature: String::new(),
+-         current_user_id: current_user(),
+          own_messages: VecDeque::new(),
+          folds: take(FOLDS)
+             .inspect_err(|err| {
+@@ -193,13 +190,6 @@ impl State {
+       state
+    }
+ 
+-   fn resolve_self_id(&mut self) -> Option<u64> {
+-      if self.current_user_id.is_none() {
+-         self.current_user_id = current_user();
+-      }
+-      self.current_user_id
+-   }
+-
+    fn remember_own_message(&mut self, id: u64) {
+       if self.own_messages.contains(&id) {
+          return;
+@@ -274,7 +264,7 @@ impl State {
+ 
+    fn should_block(&mut self, message: &Value) -> bool {
+       // Pass messages through until identity is known so own messages are never hidden.
+-      let Some(self_id) = self.resolve_self_id() else {
++      let Some(self_id) = current_user() else {
+          return false;
+       };
+ 
+@@ -316,14 +306,6 @@ fn log(level: Level, message: &str) {
+    log_write(level, &format!("[Block Keywords] {message}"));
+ }
+ 
+-fn set_current_user_id(user_id: u64) {
+-   STATE.with_borrow_mut(|state| {
+-      if let Some(state) = state.as_mut() {
+-         state.current_user_id = Some(user_id);
+-      }
+-   });
+-}
+-
+ fn escape_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+@@ -505,7 +487,6 @@ async fn full_page(
+ enum Hook {
+    MessageCreate,
+    MessageUpdate,
+-   Ready,
+    MessagesGet,
+ }
+ 
+@@ -516,7 +497,7 @@ struct BlockKeywords;
+    settings: Options,
+    grants: [rewrite, discord_write],
+    description: "Folds messages with words or patterns you choose into Discord's line of blocked messages, or hides them completely",
+-   version: "1.1.0",
++   version: "1.1.1",
+    author: "Toxin.Zero",
+    restart: true,
+ )]
+@@ -529,12 +510,10 @@ impl Plugin for BlockKeywords {
+          author:  None,
+       };
+ 
+-      let mut subscriptions = vec![
++      let subscriptions = vec![
+          intercept(Hook::MessageCreate.into(), Event::MessageCreate.name(), all)?,
+          intercept(Hook::MessageUpdate.into(), Event::MessageUpdate.name(), all)?,
+       ];
+-      // READY is absent from the mobile 356207 registry; treat it as best-effort.
+-      subscriptions.extend(subscribe(Hook::Ready.into(), Event::Ready.name(), all).ok());
+ 
+       let response_interceptor = intercept_responses(Hook::MessagesGet.into(), &Route {
+          method:   Some(Method::Get),
+@@ -577,21 +556,6 @@ impl Plugin for BlockKeywords {
+       rewrite_handler::Verdict::Keep
+    }
+ 
+-   async fn gateway_event(tag: Hook, payload: &Payload) {
+-      if tag != Hook::Ready {
+-         return;
+-      }
+-
+-      let user_id = payload
+-         .json()
+-         .get("user")
+-         .and_then(|user| user.get("id"))
+-         .and_then(|id| id.unsigned());
+-      if let Some(user_id) = user_id {
+-         set_current_user_id(user_id);
+-      }
+-   }
+-
+    async fn discord_rewrite_response(
+       tag: Hook,
+       request: Request,
+diff --git a/plugins/call-timer/Cargo.toml b/plugins/call-timer/Cargo.toml
+index 87de8b41..4b5a6313 100644
+--- a/plugins/call-timer/Cargo.toml
++++ b/plugins/call-timer/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "call-timer"
+-version           = "0.5.0"
++version           = "0.5.1"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/call-timer/src/lib.rs b/plugins/call-timer/src/lib.rs
+index 0a906adc..2cf496fb 100644
+--- a/plugins/call-timer/src/lib.rs
++++ b/plugins/call-timer/src/lib.rs
+@@ -10,7 +10,6 @@ use sunbird::plugin::{
+       subscribe,
+    },
+    host::{
+-      current_user,
+       defer,
+       now,
+       sleep,
+@@ -58,7 +57,6 @@ struct State {
+    hooks:   Vec<Subscription>,
+    panel:   Option<UserPanel>,
+    line:    Option<Held>,
+-   me:      Option<u64>,
+    channel: Option<u64>,
+    /// When you joined, 0 outside a call. A tick loop stops once it no longer
+    /// matches.
+@@ -116,19 +114,20 @@ async fn tick(since: u64) {
+ 
+ fn call() -> Option<(u64, u64)> {
+    let call = Value::parse(&storage::get(CALL)?)?;
+-   Some((call.get("channel_id")?.unsigned()?, call.get("since")?.unsigned()?))
++   Some((
++      call.get("channel_id")?.unsigned()?,
++      call.get("since")?.unsigned()?,
++   ))
+ }
+ 
+-fn follow(state: &mut State, channel: Option<u64>) -> Option<u64> {
++fn follow(state: &mut State) -> Option<u64> {
++   let call = call();
++   let channel = call.map(|(channel, _)| channel);
+    if channel == state.channel {
+       return None;
+    }
+    state.channel = channel;
+-   state.started = channel.map_or(0, |channel| {
+-      call()
+-         .filter(|&(seen, _)| seen == channel)
+-         .map_or_else(now, |(_, since)| since)
+-   });
++   state.started = call.map_or(0, |(_, since)| since);
+    if state.started == 0 {
+       if let Some(panel) = &state.panel {
+          panel.update(None);
+@@ -145,7 +144,7 @@ struct CallTimer;
+    settings: Options,
+    grants: [gateway],
+    description: "Shows how long you have been in a voice call, under the channel in Discord's voice panel",
+-   version: "0.5.0",
++   version: "0.5.1",
+    author: "pieter0101",
+ )]
+ impl Plugin for CallTimer {
+@@ -157,16 +156,12 @@ impl Plugin for CallTimer {
+       };
+       let line = take(LINE).ok();
+       let panel = add_user_panel(None)?;
+-      let hooks = vec![
+-         subscribe(0, Event::Ready.name(), all)?,
+-         subscribe(0, Event::VoiceStateUpdate.name(), all)?,
+-      ];
++      let hooks = vec![subscribe(0, Event::VoiceStateUpdate.name(), all)?];
+ 
+       STATE.with_borrow_mut(|state| {
+          state.hooks = hooks;
+          state.panel = Some(panel);
+          state.line = line;
+-         state.me = current_user();
+          adopt(state, &Options::load());
+       });
+       defer(0, 0);
+@@ -174,8 +169,7 @@ impl Plugin for CallTimer {
+    }
+ 
+    async fn deferred(_tag: u32, _id: u64) {
+-      let since = STATE.with_borrow_mut(|state| follow(state, Some(call()?.0)));
+-      if let Some(since) = since {
++      if let Some(since) = STATE.with_borrow_mut(follow) {
+          tick(since).await;
+       }
+    }
+@@ -190,29 +184,15 @@ impl Plugin for CallTimer {
+       }
+    }
+ 
+-   async fn gateway_event(_tag: u32, payload: &Payload) {
+-      let json = payload.json();
+-      if payload.event() == Event::Ready.name() {
+-         let me = json
+-            .get("user")
+-            .and_then(|user| user.get("id"))
+-            .and_then(|id| id.unsigned());
+-         STATE.with_borrow_mut(|state| state.me = me.or(state.me));
+-         return;
++   async fn account_switched(_user: u64) {
++      if let Some(since) = STATE.with_borrow_mut(follow) {
++         tick(since).await;
+       }
++   }
+ 
+-      let user = json.get("user_id").and_then(|id| id.unsigned());
+-      let channel = json.get("channel_id").and_then(|id| id.unsigned());
+-      let Some(since) = STATE.with_borrow_mut(|state| {
+-         state.me = state.me.or_else(current_user);
+-         if user.is_none() || user != state.me {
+-            return None;
+-         }
+-         follow(state, channel)
+-      }) else {
+-         return;
+-      };
+-
+-      tick(since).await;
++   async fn gateway_event(_tag: u32, _payload: &Payload) {
++      if let Some(since) = STATE.with_borrow_mut(follow) {
++         tick(since).await;
++      }
+    }
+ }

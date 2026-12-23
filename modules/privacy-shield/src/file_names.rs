@@ -1,40 +1,55 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use sunbird_sdk::Api;
 
 use crate::sunbird::plugin::discord::{Interceptor, Method, Route};
 use crate::sunbird::plugin::discord_write::intercept_requests;
-use crate::sunbird::plugin::entities::Body;
+use crate::sunbird::plugin::entities::{Body, Message};
 use crate::sunbird::plugin::host::{local_offset, now};
-use crate::sunbird::plugin::settings::{Choice, Kind, Select, Spec};
+use crate::sunbird::plugin::log::{Level, write};
+use crate::sunbird::plugin::settings::{
+    Choice, Kind, Select, Spec, SwitchSpec, Value, get as setting,
+};
+use crate::sunbird::plugin::tweaks::{Held, take};
+use crate::sunbird::plugin::types::Icon;
+use crate::sunbird::plugin::ui::{Action, Choice as Row, MessageAction, add_message_action};
 use crate::{Hook, blocked, blocklog, number, spec, text};
 
-const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+const ALPHABET: &[u8; 27] = b"0123456789bdfhjkmnpqrstvwxz";
 const MAX_PART_LEN: usize = 64;
 const METHOD: &str = "method";
 const LENGTH: &str = "randomisedLength";
 const CONSISTENT: &str = "consistent";
 const PREFIX: &str = "prefix";
 const DATE_FORMAT: &str = "dateFormat";
-const DEFAULT_LENGTH: f64 = 10.0;
+const BY_DEFAULT: &str = "anonymiseByDefault";
+const MOST_KNOWN: usize = 200;
+const SPOILER: &str = "spoilerMessages";
+const SPOILER_PREFIX: &str = "SPOILER_";
+const DEFAULT_LENGTH: f64 = 7.0;
 const DEFAULT_NAME: &str = "image";
-const DEFAULT_DATE_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
-const METHODS: [(&str, &str); 3] = [
+const DEFAULT_DATE_FORMAT: &str = "YYYY-MM-DD_HH-mm-ss-SSS";
+const METHODS: [(&str, &str); 4] = [
     ("random", "Random characters"),
     ("consistent", "Consistent name"),
     ("timestamp", "Timestamp"),
+    ("date", "Date"),
 ];
 
 thread_local! {
     static SEED: Cell<u64> = const { Cell::new(0) };
     static LAST_TIMESTAMP: Cell<u64> = const { Cell::new(0) };
+    static PICKED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static GIVEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 enum MethodKind {
     Random,
     Consistent,
     Timestamp,
+    Date,
 }
 
 struct Options {
@@ -43,6 +58,7 @@ struct Options {
     consistent: String,
     prefix: String,
     date_format: String,
+    is_spoiler: bool,
 }
 
 impl Options {
@@ -50,6 +66,7 @@ impl Options {
         let method = match text(METHOD, METHODS[0].0).as_str() {
             "consistent" => MethodKind::Consistent,
             "timestamp" => MethodKind::Timestamp,
+            "date" => MethodKind::Date,
             _ => MethodKind::Random,
         };
         Self {
@@ -58,12 +75,22 @@ impl Options {
             consistent: text(CONSISTENT, DEFAULT_NAME),
             prefix: text(PREFIX, ""),
             date_format: text(DATE_FORMAT, DEFAULT_DATE_FORMAT),
+            is_spoiler: matches!(setting(SPOILER), Value::Switch(true)),
         }
     }
 }
 
 pub fn settings() -> Vec<Spec> {
     vec![
+        spec(
+            BY_DEFAULT,
+            "Rename by default",
+            "The button on a waiting file changes it for that file",
+            Kind::Switch(SwitchSpec {
+                default: true,
+                holds: None,
+            }),
+        ),
         spec(
             METHOD,
             "Anonymising method",
@@ -100,10 +127,83 @@ pub fn settings() -> Vec<Spec> {
         spec(
             DATE_FORMAT,
             "Date format",
-            "Like %Y-%m-%d_%H-%M-%S, in your local time",
+            "With YYYY, MM, DD, HH, mm, ss and SSS, in your local time",
             Kind::Text(DEFAULT_DATE_FORMAT.to_owned()),
         ),
+        spec(
+            SPOILER,
+            "Hide every upload as a spoiler",
+            "Others press it to see it",
+            Kind::Switch(SwitchSpec {
+                default: false,
+                holds: None,
+            }),
+        ),
     ]
+}
+
+#[expect(dead_code, reason = "the button stays while the toggle holds it")]
+pub struct Buttons(Vec<(Action, Held)>);
+
+pub fn buttons() -> Buttons {
+    let states = [
+        (Hook::Anonymous, "Using anonymous file name", "ShieldUser"),
+        (Hook::Normal, "Using normal file name", "User"),
+    ];
+    let button = |(hook, label, icon): (Hook, &str, &str)| {
+        let tag = u32::from(hook);
+        let held = take(&format!("upload-action-{tag}")).ok()?;
+        let action = MessageAction {
+            row: Row {
+                label: label.to_owned(),
+                icon: Some(Icon::Mana(icon.to_owned())),
+                danger: false,
+            },
+            priority: 0,
+            conditional: true,
+            children: Vec::new(),
+        };
+        Some((add_message_action(tag, &action).ok()?, held))
+    };
+    let buttons = states.into_iter().filter_map(button).collect::<Vec<_>>();
+    if buttons.is_empty() {
+        write(
+            Level::Info,
+            "file names: no button on waiting files, every one follows the setting",
+        );
+    }
+    Buttons(buttons)
+}
+
+fn is_anonymous(name: &str) -> bool {
+    let by_default = !matches!(setting(BY_DEFAULT), Value::Switch(false));
+    by_default != PICKED.with_borrow(|picked| picked.contains(name))
+}
+
+fn waiting(message: &Message) -> Option<String> {
+    message.attachments().first()?.filename()
+}
+
+pub fn button_shown(hook: Hook, message: &Message) -> bool {
+    waiting(message).is_some_and(|name| is_anonymous(&name) == (hook == Hook::Anonymous))
+}
+
+pub fn turn(message: &Message) {
+    let Some(name) = waiting(message) else {
+        return;
+    };
+    if !PICKED.with_borrow_mut(|picked| picked.remove(&name)) {
+        remember(&PICKED, name);
+    }
+}
+
+fn remember(names: &'static std::thread::LocalKey<RefCell<HashSet<String>>>, name: String) {
+    names.with_borrow_mut(|names| {
+        if names.len() >= MOST_KNOWN {
+            names.clear();
+        }
+        names.insert(name);
+    });
 }
 
 pub fn hooks() -> Vec<Interceptor> {
@@ -167,7 +267,7 @@ fn next_timestamp() -> u64 {
 
 const fn random_length(raw: f64) -> usize {
     if !raw.is_finite() {
-        return 10;
+        return 7;
     }
     #[expect(
         clippy::cast_possible_truncation,
@@ -181,7 +281,7 @@ const fn random_length(raw: f64) -> usize {
 fn random_chars(len: usize, rng: &mut Rng) -> String {
     let mut out = String::with_capacity(len);
     for _ in 0..len {
-        let idx = usize::try_from(rng.next() % 36).unwrap_or(0);
+        let idx = usize::try_from(rng.next() % ALPHABET.len() as u64).unwrap_or(0);
         out.push(ALPHABET[idx] as char);
     }
     out
@@ -211,6 +311,21 @@ fn formatted(pattern: &str, at: u64) -> String {
     let secs = i64::try_from(at / 1000).unwrap_or(0) + offset;
     let (year, month, day) = civil(secs.div_euclid(86_400));
     let time = secs.rem_euclid(86_400);
+    if !pattern.contains('%') {
+        return [
+            ("YYYY", format!("{year:04}")),
+            ("MM", format!("{month:02}")),
+            ("DD", format!("{day:02}")),
+            ("HH", format!("{:02}", time / 3600)),
+            ("mm", format!("{:02}", time % 3600 / 60)),
+            ("SSS", format!("{:03}", at % 1000)),
+            ("ss", format!("{:02}", time % 60)),
+        ]
+        .iter()
+        .fold(pattern.to_owned(), |name, (part, value)| {
+            name.replace(part, value)
+        });
+    }
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut chars = pattern.chars();
     while let Some(ch) = chars.next() {
@@ -258,6 +373,15 @@ fn extension(filename: &str) -> Option<&str> {
 }
 
 fn anonymise(filename: &str, options: &Options, rng: &mut Rng) -> String {
+    let name = renamed(filename, options, rng);
+    if options.is_spoiler {
+        format!("{SPOILER_PREFIX}{name}")
+    } else {
+        name
+    }
+}
+
+fn renamed(filename: &str, options: &Options, rng: &mut Rng) -> String {
     let suffix = extension(filename)
         .filter(|suffix| !filename.starts_with(suffix))
         .unwrap_or("");
@@ -277,27 +401,29 @@ fn anonymise(filename: &str, options: &Options, rng: &mut Rng) -> String {
             };
             format!("{prefix}{base}{suffix}")
         }
-        MethodKind::Timestamp => format!("{prefix}{}{suffix}", dated(&options.date_format)),
+        MethodKind::Timestamp => format!("{prefix}{}{suffix}", next_timestamp()),
+        MethodKind::Date => format!("{prefix}{}{suffix}", dated(&options.date_format)),
     }
 }
 
 pub fn rename_uploads(body: &Body) {
     let options = Options::load();
     let mut rng = Rng::new();
-    let mut renamed = 0;
+    let mut count = 0;
     for attachment in body.uploads() {
         let Some(filename) = attachment.filename() else {
             continue;
         };
-        if filename.is_empty() {
+        if filename.is_empty() || !is_anonymous(&filename) {
             continue;
         }
         let new = anonymise(&filename, &options, &mut rng);
         if new != filename && attachment.set_filename(&new).is_ok() {
-            renamed += 1;
+            remember(&GIVEN, new);
+            count += 1;
         }
     }
-    match renamed {
+    match count {
         0 => {}
         1 => blocked(blocklog::Kind::FileName, "1 upload renamed"),
         count => blocked(
@@ -308,6 +434,7 @@ pub fn rename_uploads(body: &Body) {
 }
 
 pub fn rename_message_attachments(body: &Body) {
+    let mut sent = Vec::new();
     for message in body.messages() {
         for attachment in message.attachments() {
             let Some(uploaded) = attachment.uploaded_filename() else {
@@ -316,15 +443,29 @@ pub fn rename_message_attachments(body: &Body) {
             let Some(filename) = attachment.filename() else {
                 continue;
             };
+            sent.push(filename.clone());
+            if !is_anonymous(&filename) {
+                continue;
+            }
             let Some(name) = uploaded.rsplit('/').next().filter(|name| !name.is_empty()) else {
                 continue;
+            };
+            let name = if GIVEN.with_borrow_mut(|given| given.remove(name)) {
+                name.to_owned()
+            } else {
+                anonymise(&filename, &Options::load(), &mut Rng::new())
             };
             if filename == name && attachment.title().is_none() {
                 continue;
             }
-            if attachment.set_filename(name).is_ok() {
+            if attachment.set_filename(&name).is_ok() {
                 let _ = attachment.clear_title();
             }
         }
     }
+    PICKED.with_borrow_mut(|picked| {
+        for name in &sent {
+            picked.remove(name);
+        }
+    });
 }

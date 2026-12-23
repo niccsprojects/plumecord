@@ -16,6 +16,7 @@ use crate::sunbird::plugin::ui::{Action, Choice, MessageAction, add_message_acti
 use crate::{Hook, Toggle, in_hover_bar, is_on, items, relationships, say_once};
 
 const EVERY_TYPE: &str = "downloadAllFileTypes";
+const SHOW_FOLDER: &str = "openFileAfterExport";
 pub const COPY_FRIENDS: &str = "copyFriendsList";
 const LIMIT_HEADER: &str = "plumecord-limit";
 const NO_MENU: &str = "the message menu was not found in this Discord build";
@@ -39,6 +40,7 @@ struct TextFile {
 
 thread_local! {
     static EVERY: RefCell<Option<Switch>> = const { RefCell::new(None) };
+    static SHOWN: RefCell<Option<Switch>> = const { RefCell::new(None) };
     static LOADING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -52,6 +54,15 @@ pub fn settings() -> Vec<Spec> {
             ),
             kind: Kind::Switch(SwitchSpec {
                 default: false,
+                holds: None,
+            }),
+        },
+        Spec {
+            key: SHOW_FOLDER.to_owned(),
+            title: "Open the folder".to_owned(),
+            description: Some("After an export, with the new file selected".to_owned()),
+            kind: Kind::Switch(SwitchSpec {
+                default: true,
                 holds: None,
             }),
         },
@@ -85,11 +96,11 @@ fn saving(hook: Hook, row: &MessageAction, what: &str) -> Result<(Action, Switch
 }
 
 pub fn export_row() -> Result<(Action, Switch), Unavailable> {
-    saving(Hook::Export, &row("Export message", None), "message")
+    saving(Hook::Export, &row("Export Message", Some("Paper")), "message")
 }
 
 pub fn download_row() -> Result<(Action, Switch, Option<Switch>), Unavailable> {
-    let row = row("Download all attachments", Some("Download"));
+    let row = row("Download all attachments", Some("CloudDownload"));
     let (action, switch) = saving(Hook::Download, &row, "media")?;
     Ok((action, switch, in_hover_bar(Hook::Download)))
 }
@@ -125,6 +136,15 @@ fn in_preview(hook: Hook) -> Option<Switch> {
 }
 
 pub fn sync() {
+    let shown =
+        is_on(Toggle::ExportMessages) && !matches!(setting(SHOW_FOLDER), Value::Switch(false));
+    SHOWN.with_borrow_mut(|held| {
+        if !shown {
+            *held = None;
+        } else if held.is_none() {
+            *held = take(&format!("save-message-shown-{}", u32::from(Hook::Export))).ok();
+        }
+    });
     let every =
         is_on(Toggle::DownloadAllAttachments) && matches!(setting(EVERY_TYPE), Value::Switch(true));
     EVERY.with_borrow_mut(|held| {

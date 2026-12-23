@@ -1,0 +1,792 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:48:31 +0100
+Subject: [PATCH] feat(files): search engines, exports and file names like the
+ originals
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs           |  10 +-
+ crates/plugin-harness/src/recorder.rs      |  14 +++
+ crates/runtime-desktop/src/context_menu.rs |  69 +++++++++--
+ crates/runtime-desktop/src/lib.rs          |   4 +
+ crates/runtime/src/links.rs                |  30 ++++-
+ crates/runtime/src/markup.rs               |   2 +-
+ crates/runtime/src/own_urls.rs             |  22 ++++
+ crates/runtime/src/platform.rs             |  15 ++-
+ crates/runtime/src/save.rs                 | 138 +++++++++++++++++++--
+ crates/runtime/src/wasm/actions.rs         |   4 +-
+ crates/runtime/src/wasm/imports.rs         |   6 +
+ crates/ui-desktop/src/lib.rs               |  22 ++++
+ 12 files changed, 305 insertions(+), 31 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 73a268e4..6df2bfa3 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -3,7 +3,10 @@
+ use std::{
+    collections::BTreeMap,
+    env,
+-   path::Path,
++   path::{
++      Path,
++      PathBuf,
++   },
+    process::Command,
+    task::Waker,
+    thread,
+@@ -2058,6 +2061,11 @@ impl App {
+       RECORDER.opened()
+    }
+ 
++   #[must_use]
++   pub fn folders(&self) -> Vec<PathBuf> {
++      RECORDER.folders()
++   }
++
+    #[must_use]
+    pub fn viewed(&self) -> Vec<(String, Option<[u32; 2]>)> {
+       RECORDER.viewed()
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index f906918b..eb3b9b50 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -137,6 +137,7 @@ struct State {
+    refused:  BTreeSet<String>,
+    save_to:  Option<PathBuf>,
+    proposed: Vec<String>,
++   folders:  Vec<PathBuf>,
+    discord:  Discord,
+    tabs:     Vec<(String, u64)>,
+    fetched:  Vec<Fetched>,
+@@ -275,6 +276,7 @@ impl Recorder {
+             refused:  BTreeSet::new(),
+             save_to:  None,
+             proposed: Vec::new(),
++            folders:  Vec::new(),
+             discord:  Discord::default(),
+             tabs:     Vec::new(),
+             fetched:  Vec::new(),
+@@ -468,6 +470,10 @@ impl Recorder {
+       self.with(|state| state.opened.clone())
+    }
+ 
++   pub fn folders(&self) -> Vec<PathBuf> {
++      self.with(|state| state.folders.clone())
++   }
++
+    pub fn viewed(&self) -> Vec<(String, Option<[u32; 2]>)> {
+       self.with(|state| state.viewed.clone())
+    }
+@@ -1217,6 +1223,14 @@ impl Platform for Recorder {
+       Ok(holding)
+    }
+ 
++   fn show_in_folder(&self, path: &Path) -> Result<(), UiRefusal> {
++      if !self.asked("show_in_folder", format!("show_in_folder {path:?}")) {
++         return Err(UiRefusal::NotOnThisPlatform);
++      }
++      self.with(|state| state.folders.push(path.to_owned()));
++      Ok(())
++   }
++
+    fn save_path(&self, suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
+       if !self.asked("save_path", format!("save_path {suggested:?}")) {
+          return Err(UiRefusal::NotOnThisPlatform);
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index ed3e0e63..91166a13 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -683,7 +683,7 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
+                   (Some(Owner::Wasm { action, child }), Some((id, channel, clicked))) => {
+                      let json = clicked_json(id, channel, clicked);
+                      #[cfg(windows)]
+-                     let json = if channel != 0 && follows_copy_text(action) {
++                     let json = if channel != 0 && is_about_text(action) {
+                         with_selection(json, id)
+                      } else {
+                         json
+@@ -1136,6 +1136,30 @@ static BARED: crate::told::Told = crate::told::Told::new();
+ /// `vec` is a live `Vec<MenuItem>` nothing else borrows.
+ #[cfg(windows)]
+ unsafe fn remove_commands(syms: &MenuSymbols, vec: *mut RawMenuVec) {
++   // SAFETY: the caller's.
++   unsafe {
++      remove_rows(syms, vec, |items, size, id_at| {
++         let stay = staying(items, size, id_at, syms.separator_tag, [
++            Some(syms.layout.action_tag),
++            syms.submenu.map(|submenu| submenu.tag),
++         ]);
++         if BARED.first(0) {
++            let (kept, all) = (stay.iter().filter(|stays| **stays).count(), stay.len());
++            log::info!("message menu: a deleted message's keeps {kept} of Discord's {all} rows");
++         }
++         stay
++      });
++   }
++}
++
++/// # Safety
++/// `vec` is a live `Vec<MenuItem>` nothing else borrows.
++#[cfg(windows)]
++unsafe fn remove_rows(
++   syms: &MenuSymbols,
++   vec: *mut RawMenuVec,
++   staying: impl Fn(&[u8], usize, usize) -> Vec<bool>,
++) {
+    let (Some(id_at), Some(drop)) = (syms.id_offset, DROP_ITEM.get()) else {
+       return;
+    };
+@@ -1148,17 +1172,7 @@ unsafe fn remove_commands(syms: &MenuSymbols, vec: *mut RawMenuVec) {
+       if items.is_null() || len == 0 {
+          return;
+       }
+-      let stay = staying(
+-         std::slice::from_raw_parts(items, len * size),
+-         size,
+-         id_at,
+-         syms.separator_tag,
+-         [Some(syms.layout.action_tag), syms.submenu.map(|submenu| submenu.tag)],
+-      );
+-      if BARED.first(0) {
+-         let kept = stay.iter().filter(|stays| **stays).count();
+-         log::info!("message menu: a deleted message's keeps {kept} of Discord's {len} rows");
+-      }
++      let stay = staying(std::slice::from_raw_parts(items, len * size), size, id_at);
+       (*vec).len = 0;
+       let mut kept = 0;
+       for (at, stays) in stay.into_iter().enumerate() {
+@@ -1818,6 +1832,7 @@ trait Rows {
+    fn item(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem>;
+    /// `action` as a submenu, `None` on a build without one to copy.
+    fn submenu(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem>;
++   fn remove(&self, _vec: *mut RawMenuVec, _id: &[u8]) {}
+ 
+    fn is_separator(&self, item: &[u8]) -> bool {
+       self
+@@ -1879,6 +1894,19 @@ impl Rows for MenuSymbols {
+    fn submenu(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem> {
+       submenu_item(self, &self.submenu?, action, target)
+    }
++
++   #[cfg(windows)]
++   fn remove(&self, vec: *mut RawMenuVec, id: &[u8]) {
++      // SAFETY: the caller's live menu, which nothing else borrows.
++      unsafe {
++         remove_rows(self, vec, |items, size, _| {
++            items
++               .chunks_exact(size)
++               .map(|item| self.id(item) != Some(id))
++               .collect()
++         });
++      }
++   }
+ }
+ 
+ impl Rows for ItemRows {
+@@ -2019,6 +2047,14 @@ fn place_rows(menu: &impl Rows, vec: *mut RawMenuVec, target: Target) -> usize {
+          items[at * menu.size()..].rotate_right(menu.size());
+       }
+    }
++   let replaces = |action: &ActionMeta| {
++      action
++         .place
++         .is_some_and(|place| (place.side, place.by) == (MenuSide::Instead, MenuRow::Search))
++   };
++   if visible.iter().any(replaces) {
++      menu.remove(vec, SEARCH_ROW);
++   }
+    shown
+ }
+ 
+@@ -2038,6 +2074,11 @@ pub fn hold_text_actions(held: Vec<(String, u32)>) {
+    merge();
+ }
+ 
++#[cfg(windows)]
++fn is_about_text(action: u64) -> bool {
++   follows_copy_text(action) || place_of(action).is_some_and(|place| place.by == MenuRow::Search)
++}
++
+ /// Where the rows of [`hold_text_actions`] go.
+ #[cfg(windows)]
+ const fn text_place() -> RowPlace {
+@@ -2186,6 +2227,7 @@ fn position(menu: &impl Rows, items: &[&[u8]], place: RowPlace) -> Option<Spot>
+             .iter()
+             .find_map(|id| items.iter().position(|item| menu.id(item) == Some(*id)))?
+       },
++      MenuRow::Search => items.iter().position(|item| menu.id(item) == Some(SEARCH_ROW))?,
+       MenuRow::Delete => named(menu, items, b"delete", DELETE)?,
+       MenuRow::CopyId => named(menu, items, b"copy-id", COPY_ID)?,
+    };
+@@ -2193,7 +2235,7 @@ fn position(menu: &impl Rows, items: &[&[u8]], place: RowPlace) -> Option<Spot>
+    Some(Spot {
+       at: match place.side {
+          MenuSide::Above => start_of(at),
+-         MenuSide::Before => at,
++         MenuSide::Before | MenuSide::Instead => at,
+          MenuSide::After => at + 1,
+          MenuSide::With if menu.separator().is_some() => end_of(at),
+          MenuSide::With => at + 1,
+@@ -2213,6 +2255,7 @@ fn named(menu: &impl Rows, items: &[&[u8]], id: &[u8], labels: &[Label]) -> Opti
+       .position(|item| menu.label(item).is_some_and(|label| names.contains(&label)))
+ }
+ 
++const SEARCH_ROW: &[u8] = b"search-google";
+ /// The id Discord gives the row copying a link or the address of a picture.
+ const LINK_ROW: &[u8] = b"copy-native-link";
+ 
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index f6483cb1..7c537d2f 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1528,6 +1528,10 @@ impl Platform for Desktop {
+       phoenix_ui_desktop::save_path(suggested).map_err(|_| UiRefusal::Failed)
+    }
+ 
++   fn show_in_folder(&self, path: &Path) -> Result<(), UiRefusal> {
++      phoenix_ui_desktop::show_in_folder(path).map_err(|_| UiRefusal::Failed)
++   }
++
+    fn saves(&self, plugin: &str, tag: u32) -> Option<phoenix_runtime::save::Saving> {
+       holds::saves(plugin, tag)
+    }
+diff --git a/crates/runtime/src/links.rs b/crates/runtime/src/links.rs
+index 4e9149c5..431a06a1 100644
+--- a/crates/runtime/src/links.rs
++++ b/crates/runtime/src/links.rs
+@@ -61,7 +61,8 @@ impl Link {
+    }
+ }
+ 
+-const ENGINES: [(&str, Engine); 11] = [
++const ENGINES: [(&str, Engine); 12] = [
++   engine("google", "Google", "https://www.google.com/search?q="),
+    engine("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q="),
+    engine("brave", "Brave", "https://search.brave.com/search?q="),
+    engine("bing", "Bing", "https://www.bing.com/search?q="),
+@@ -183,10 +184,21 @@ fn split(url: &str) -> Option<(&str, &str)> {
+       .then_some((host, path))
+ }
+ 
+-fn custom_engine(address: &str) -> Option<Engine> {
++pub(crate) fn search_address(asked: &str) -> Option<String> {
++   let (id, text) = asked.split_once('\n')?;
++   let Ok(Link::Search(engine)) = format!("{ENGINE}{id}").parse() else {
++      return None;
++   };
++   Some(engine.search(text))
++}
++
++fn custom_engine(typed: &str) -> Option<Engine> {
++   let (address, name) = typed.split_once(' ').unwrap_or((typed, ""));
+    let (host, _) = split(address)?;
++   let name = name.trim();
++   let host = host.to_ascii_lowercase();
+    Some(Engine {
+-      name:    kept(&host.to_ascii_lowercase())?,
++      name:    kept(if name.is_empty() { &host } else { name })?,
+       address: kept(address)?,
+    })
+ }
+@@ -613,6 +625,14 @@ mod tests {
+          own.search("a b"),
+          "https://Search.example.org/?q=a%20b&l=en"
+       );
++      let named = engine("search-engine-https://example.org/?q= My own");
++      assert_eq!((named.name, named.address), ("My own", "https://example.org/?q="));
++      assert_eq!(
++         search_address("google\na b").as_deref(),
++         Some("https://www.google.com/search?q=a%20b")
++      );
++      assert_eq!(search_address("goggle\na"), None);
++      assert_eq!(search_address("google"), None);
+       for (_, engine) in ENGINES {
+          assert!(split(engine.address).is_some(), "{}", engine.name);
+       }
+@@ -622,13 +642,13 @@ mod tests {
+    fn only_whole_https_addresses_are_engines() {
+       for bad in [
+          "",
+-         "google",
++         "goggle",
+          "http://example.com/?q=",
+          "https://",
+          "https://localhost/?q=",
+          "https://user@example.com/?q=",
+          "https://example.com:8080/?q=",
+-         "https://exa mple.com/?q=",
++         "https://exa mple/?q=",
+          "javascript:alert(1)",
+          "file:///c:/",
+       ] {
+diff --git a/crates/runtime/src/markup.rs b/crates/runtime/src/markup.rs
+index 604eebb7..1e6ac4af 100644
+--- a/crates/runtime/src/markup.rs
++++ b/crates/runtime/src/markup.rs
+@@ -996,7 +996,7 @@ const DAYS: [&str; 7] = [
+ 
+ /// Year, month (1 to 12) and day of `days` since 1970-01-01, after Howard
+ /// Hinnant's `civil_from_days`.
+-const fn civil(days: i64) -> (i64, usize, i64) {
++pub(crate) const fn civil(days: i64) -> (i64, usize, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+diff --git a/crates/runtime/src/own_urls.rs b/crates/runtime/src/own_urls.rs
+index 3aa7b0b3..f5d4860d 100644
+--- a/crates/runtime/src/own_urls.rs
++++ b/crates/runtime/src/own_urls.rs
+@@ -15,6 +15,7 @@ const SCHEME: &str = "plumecord:";
+ const SAVE: &str = "save/";
+ const PICTURE: &str = "picture";
+ const VIEW: &str = "view/";
++const SEARCH: &str = "search/";
+ pub const PICTURES: &str = "sunbird/pictures/";
+ const MAX_BYTES: usize = 10 << 20;
+ const MAX_NAME: usize = 1024;
+@@ -46,6 +47,15 @@ pub(crate) fn answer(url: &str, post: bool, body: Option<Vec<u8>>) -> Option<(u1
+    })
+ }
+ 
++pub(crate) fn searched(url: &str, plugin: &str) -> Option<Option<String>> {
++   let asked = url.strip_prefix(SCHEME)?.strip_prefix(SEARCH)?;
++   Some(
++      (plugin == crate::links::MODULE)
++         .then(|| crate::links::search_address(asked))
++         .flatten(),
++   )
++}
++
+ pub(crate) fn viewed(url: &str) -> Option<(&str, Option<[u32; 2]>)> {
+    let rest = url.strip_prefix(SCHEME)?.strip_prefix(VIEW)?;
+    if rest.starts_with("https://") {
+@@ -120,6 +130,18 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn only_the_links_module_searches() {
++      let url = "plumecord:search/kagi\na b";
++      assert_eq!(
++         searched(url, "links-embeds"),
++         Some(Some("https://kagi.com/search?q=a%20b".to_owned()))
++      );
++      assert_eq!(searched(url, "other"), Some(None));
++      assert_eq!(searched("plumecord:search/x\na", "links-embeds"), Some(None));
++      assert_eq!(searched("https://kagi.com/", "links-embeds"), None);
++   }
++
+    #[test]
+    fn a_viewed_picture_names_a_web_address_and_maybe_its_size() {
+       assert_eq!(
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 7b2125f2..6016d44e 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -244,6 +244,7 @@ pub enum MenuSide {
+    With,
+    /// In a group of its own above that group.
+    Above,
++   Instead,
+ }
+ 
+ /// One of Discord's rows.
+@@ -253,6 +254,7 @@ pub enum MenuRow {
+    Link,
+    /// "Copy Text", or "Copy" where text is selected.
+    Text,
++   Search,
+    /// The one deleting a message.
+    Delete,
+    /// The one copying an id, which only developer mode shows.
+@@ -275,11 +277,13 @@ impl FromStr for RowPlace {
+             "after" => MenuSide::After,
+             "with" => MenuSide::With,
+             "above" => MenuSide::Above,
++            "instead" => MenuSide::Instead,
+             _ => return Err(()),
+          },
+          by: match by {
+             "link" => MenuRow::Link,
+             "copy-text" => MenuRow::Text,
++            "search" => MenuRow::Search,
+             "delete" => MenuRow::Delete,
+             "copy-id" => MenuRow::CopyId,
+             "last" => MenuRow::Last,
+@@ -345,7 +349,8 @@ const SPOTIFY_EMBED_VOLUME: &str = "spotify-embed-volume-";
+ const ATTACHMENT_ACTION: &str = "attachment-action-";
+ const ATTACHMENT_FOLD: &str = "attachment-fold-";
+ const ATTACHMENT_DONE: &str = "attachment-done-";
+-const SAVES: [(&str, Saving); 3] = [
++const SAVES: [(&str, Saving); 4] = [
++   ("save-message-shown-", Saving::MessageShown),
+    ("save-message-", Saving::Message),
+    ("save-media-", Saving::Media),
+    ("save-files-", Saving::Files),
+@@ -1448,6 +1453,10 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   fn show_in_folder(&self, _path: &Path) -> Result<(), UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
+    fn saves(&self, _plugin: &str, _tag: u32) -> Option<Saving> {
+       None
+    }
+@@ -1732,6 +1741,10 @@ mod tests {
+          "place-row-3-before-copy-id".parse(),
+          place(MenuSide::Before, MenuRow::CopyId, false)
+       );
++      assert_eq!(
++         "place-row-3-instead-search-only".parse(),
++         place(MenuSide::Instead, MenuRow::Search, true)
++      );
+       assert_eq!(
+          "place-row-3-above-last".parse(),
+          place(MenuSide::Above, MenuRow::Last, false)
+diff --git a/crates/runtime/src/save.rs b/crates/runtime/src/save.rs
+index d2fbdf98..66b7793b 100644
+--- a/crates/runtime/src/save.rs
++++ b/crates/runtime/src/save.rs
+@@ -42,6 +42,7 @@ const MEDIA: [&str; 17] = [
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Saving {
+    Message,
++   MessageShown,
+    Media,
+    Files,
+ }
+@@ -50,6 +51,7 @@ pub enum Saving {
+ enum Refused {
+    TooLarge,
+    Exists,
++   NoMedia,
+    Disk,
+    Failed,
+ }
+@@ -59,8 +61,13 @@ impl Refused {
+       match (self, saving) {
+          (Self::TooLarge, _) => "These files are too large to save together",
+          (Self::Exists, _) => "A file with that name just appeared there, nothing was saved",
++         (Self::NoMedia, _) => {
++            "Only images and videos are saved. Every file type is a setting of this toggle"
++         },
+          (Self::Disk | Self::Failed, None) => "Could not save the file",
+-         (Self::Disk | Self::Failed, Some(Saving::Message)) => "Could not save the message",
++         (Self::Disk | Self::Failed, Some(Saving::Message | Saving::MessageShown)) => {
++            "Could not save the message"
++         },
+          (Self::Disk | Self::Failed, Some(_)) => "Could not save the attachments",
+       }
+    }
+@@ -103,6 +110,8 @@ trait Desk {
+    fn mark(&self, path: &Path, file: &File) -> Mark {
+       mark(path, file)
+    }
++
++   fn show(&self, _path: &Path) {}
+ }
+ 
+ impl Desk for &dyn Platform {
+@@ -116,6 +125,12 @@ impl Desk for &dyn Platform {
+       }))
+    }
+ 
++   fn show(&self, path: &Path) {
++      if let Err(err) = self.show_in_folder(path) {
++         log::warn!("save: the folder did not open, {err:?}");
++      }
++   }
++
+    fn download(&self, url: &str, limit: u64, out: &mut dyn Write) -> Result<(), FetchError> {
+       Platform::download(*self, url, limit, out)
+    }
+@@ -235,9 +250,9 @@ fn attached(message: &Json, saving: Saving) -> Option<Vec<Attached>> {
+ pub fn fits(saving: Saving, message: &str) -> bool {
+    let message = serde_json::from_str::<Json>(message).unwrap_or(Json::Null);
+    match saving {
+-      Saving::Message => id_of(&message).is_ok(),
++      Saving::Message | Saving::MessageShown => id_of(&message).is_ok(),
+       Saving::Media | Saving::Files => {
+-         attached(&message, saving).is_some_and(|files| !files.is_empty())
++         attached(&message, Saving::Files).is_some_and(|files| !files.is_empty())
+       },
+    }
+ }
+@@ -267,6 +282,46 @@ fn id_of(message: &Json) -> Result<u64, Refused> {
+       .ok_or(Refused::Failed)
+ }
+ 
++fn local(day: &str, time: &str) -> String {
++   const DAY: i64 = 86_400;
++   let number = |text: Option<&str>| text.and_then(|text| text.parse::<i64>().ok());
++   let read = || {
++      let (year, month, date) = (
++         number(day.get(..4))?,
++         number(day.get(5..7))?,
++         number(day.get(8..))?,
++      );
++      let (years, months) = if month > 2 {
++         (year, month - 3)
++      } else {
++         (year - 1, month + 9)
++      };
++      let days = years * 365 + years / 4 - years / 100
++         + years / 400
++         + (153 * months + 2) / 5
++         + date
++         - 719_469;
++      let (hour, minute, second) = (
++         number(time.get(..2))?,
++         number(time.get(3..5))?,
++         number(time.get(6..))?,
++      );
++      Some(days * DAY + hour * 3600 + minute * 60 + second)
++   };
++   let Some(at) = read() else {
++      return format!("{day} {time}");
++   };
++   let at = at + crate::markup::local_offset(at);
++   let (year, month, date) = crate::markup::civil(at.div_euclid(DAY));
++   let of_day = at.rem_euclid(DAY);
++   format!(
++      "{year:04}-{month:02}-{date:02} {:02}:{:02}:{:02}",
++      of_day / 3600,
++      of_day % 3600 / 60,
++      of_day % 60
++   )
++}
++
+ fn sent(message: &Json) -> Option<(&str, &str)> {
+    let sent = message["timestamp"].as_str()?;
+    let shaped = |text: &str, shape: &str| {
+@@ -320,7 +375,9 @@ fn body(message: &Json) -> String {
+ }
+ 
+ fn message_text(message: &Json) -> String {
+-   let at = sent(message).map_or_else(String::new, |(day, time)| format!("[{day} {time} UTC] "));
++   let at = sent(message).map_or_else(String::new, |(day, time)| {
++      format!("[{}] ", local(day, time))
++   });
+    let author = &message["author"];
+    let name = author["username"].as_str().unwrap_or("Unknown");
+    let tag = author["discriminator"]
+@@ -624,11 +681,24 @@ fn put(
+    suggested: &str,
+    of: usize,
+    fill: impl FnOnce(&mut File) -> Result<usize, Refused>,
++) -> Result<Option<Saved>, Refused> {
++   put_in(desk, suggested, of, false, fill)
++}
++
++fn put_in(
++   desk: &impl Desk,
++   suggested: &str,
++   of: usize,
++   shown: bool,
++   fill: impl FnOnce(&mut File) -> Result<usize, Refused>,
+ ) -> Result<Option<Saved>, Refused> {
+    let Some(picked) = desk.pick(suggested)? else {
+       return Ok(None);
+    };
+    let (missing, marked) = place(&picked, desk, fill)?;
++   if shown {
++      desk.show(&picked.path);
++   }
+    let name = picked.path.file_name().unwrap_or_default();
+    Ok(Some(Saved {
+       name: name.to_string_lossy().into_owned(),
+@@ -647,10 +717,11 @@ fn save_bytes(name: &str, bytes: &[u8], desk: &impl Desk) -> Result<Option<Saved
+ 
+ fn save(saving: Saving, message: &Json, desk: &impl Desk) -> Result<Option<Saved>, Refused> {
+    let id = id_of(message)?;
+-   if saving == Saving::Message {
++   if matches!(saving, Saving::Message | Saving::MessageShown) {
+       let day = sent(message).map_or_else(String::new, |(day, _)| format!("-{day}"));
+       let text = message_text(message);
+-      return put(desk, &format!("message-{id}{day}.txt"), 1, |file| {
++      let shown = saving == Saving::MessageShown;
++      return put_in(desk, &format!("message-{id}{day}.txt"), 1, shown, |file| {
+          file.write_all(text.as_bytes())?;
+          Ok(0)
+       });
+@@ -663,6 +734,7 @@ fn save(saving: Saving, message: &Json, desk: &impl Desk) -> Result<Option<Saved
+       return Err(Refused::TooLarge);
+    }
+    match files.as_slice() {
++      [] if saving == Saving::Media => Err(Refused::NoMedia),
+       [] => Err(Refused::Failed),
+       [file] => {
+          put(desk, &file.name, 1, |out| {
+@@ -781,6 +853,7 @@ mod tests {
+       body:      Vec<u8>,
+       suggested: RefCell<Vec<String>>,
+       asked:     RefCell<Vec<String>>,
++      shown:     RefCell<Vec<PathBuf>>,
+    }
+ 
+    impl Desk for Fake {
+@@ -798,6 +871,10 @@ mod tests {
+          self.marks.unwrap_or_else(|| mark(path, file))
+       }
+ 
++      fn show(&self, path: &Path) {
++         self.shown.borrow_mut().push(path.to_owned());
++      }
++
+       fn download(&self, url: &str, _limit: u64, out: &mut dyn Write) -> Result<(), FetchError> {
+          self.asked.borrow_mut().push(url.to_owned());
+          if url.ends_with("gone.png") {
+@@ -823,6 +900,7 @@ mod tests {
+          body: b"bytes".to_vec(),
+          suggested: RefCell::default(),
+          asked: RefCell::default(),
++         shown: RefCell::default(),
+       }
+    }
+ 
+@@ -1409,7 +1487,8 @@ mod tests {
+       assert_eq!(names(Saving::Files, &files).len(), files.len());
+       let mut lying = message(&["c.exe"]);
+       lying["attachments"][0]["content_type"] = json!("image/png");
+-      assert!(!fits(Saving::Media, &lying.to_string()));
++      assert!(attached(&lying, Saving::Media).unwrap().is_empty());
++      assert!(fits(Saving::Media, &lying.to_string()));
+       assert!(fits(Saving::Files, &lying.to_string()));
+       assert!(fits(Saving::Message, &message(&[]).to_string()));
+       assert!(!fits(Saving::Files, &message(&[]).to_string()));
+@@ -1425,12 +1504,13 @@ mod tests {
+ 
+    #[test]
+    fn message_text_matches_equicord_layout() {
++      let at = local("2026-12-22", "14:03:05");
+       let mut one = message(&["a.png"]);
+       one["embeds"] = json!([{ "title": "T", "description": "D", "url": "https://example.com" }]);
+       assert_eq!(
+          message_text(&one),
+          format!(
+-            "[2026-12-22 14:03:05 UTC] someone: hello\nthere\n  Attachments:\n    - a.png \
++            "[{at}] someone: hello\nthere\n  Attachments:\n    - a.png \
+              ({CDN}/0/a.png)\n  Embeds:\n    Title: T\n    Description: D\n    URL: \
+              https://example.com"
+          )
+@@ -1440,10 +1520,50 @@ mod tests {
+       one["message_snapshots"] = json!([{ "message": { "content": "older" } }]);
+       assert_eq!(
+          message_text(&one),
+-         "[2026-12-22 14:03:05 UTC] someone#1234: hello\nthere\n  Forwarded: older"
++         format!("[{at}] someone#1234: hello\nthere\n  Forwarded: older")
+       );
+    }
+ 
++   #[test]
++   fn times_are_the_ones_of_this_pc() {
++      for (day, time, seconds) in [
++         ("2026-12-22", "14:03:05", 1_797_948_185),
++         ("2024-02-29", "23:59:59", 1_709_251_199),
++         ("2026-01-01", "00:00:00", 1_767_225_600),
++      ] {
++         let offset = crate::markup::local_offset(seconds);
++         let minutes = |text: &str| {
++            text[..2].parse::<i64>().unwrap() * 60 + text[3..5].parse::<i64>().unwrap()
++         };
++         let shown = local(day, time);
++         let moved = (minutes(&shown[11..]) - minutes(time)).rem_euclid(24 * 60);
++         assert_eq!(moved, (offset / 60).rem_euclid(24 * 60), "{shown}");
++         if offset == 0 {
++            assert_eq!(shown, format!("{day} {time}"));
++         }
++      }
++      assert_eq!(local("0000-00-xx", "1"), "0000-00-xx 1");
++   }
++
++   #[test]
++   fn a_message_without_media_says_so() {
++      let desk = fake(None);
++      let refused = save(Saving::Media, &message(&["tool.exe"]), &desk);
++      assert_eq!(refused, Err(Refused::NoMedia));
++      assert!(desk.suggested.borrow().is_empty());
++   }
++
++   #[test]
++   fn only_an_export_that_asks_shows_its_folder() {
++      let dir = Dir::new("shown");
++      for (saving, shown) in [(Saving::Message, 0), (Saving::MessageShown, 1)] {
++         let path = dir.0.join(format!("{shown}.txt"));
++         let desk = fake(Some(path.clone()));
++         save(saving, &message(&[]), &desk).unwrap().unwrap();
++         assert_eq!(*desk.shown.borrow(), vec![path; shown]);
++      }
++   }
++
+    #[test]
+    fn the_message_file_is_named_by_id_and_date() {
+       let desk = fake(None);
+diff --git a/crates/runtime/src/wasm/actions.rs b/crates/runtime/src/wasm/actions.rs
+index c25e2d3f..8f2ead33 100644
+--- a/crates/runtime/src/wasm/actions.rs
++++ b/crates/runtime/src/wasm/actions.rs
+@@ -526,7 +526,9 @@ pub fn press(id: u64, child: Option<u32>, message: &str) {
+       return;
+    };
+    if let Some(saving) = saving(&session, tag) {
+-      match kept(&session, message).filter(|_| saving == Saving::Message) {
++      match kept(&session, message).filter(|_| {
++         matches!(saving, Saving::Message | Saving::MessageShown)
++      }) {
+          Some(kept) => crate::save::start(saving, &crate::save::completed(message, &kept)),
+          None => crate::save::start(saving, message),
+       }
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 5f9c2453..dc7eece2 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -3140,6 +3140,12 @@ impl ui::Host for Guest {
+             .open_image(url, size)
+             .map_err(refusal);
+       }
++      if let Some(address) = crate::own_urls::searched(&url, &self.plugin.name) {
++         return crate::platform()
++            .ok_or(ui::UiError::NotOnThisPlatform)?
++            .open_url(&address.ok_or(ui::UiError::Refused)?)
++            .map_err(refusal);
++      }
+       if !self.plugin.permissions.link(&url) {
+          return Err(ui::UiError::Refused);
+       }
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index a4a65de9..87b5047e 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -471,6 +471,28 @@ pub fn open_url(url: &str) -> Result<(), Error> {
+    Os::open(url)
+ }
+ 
++pub fn show_in_folder(path: &std::path::Path) -> Result<(), Error> {
++   #[cfg(windows)]
++   {
++      use std::os::windows::process::CommandExt as _;
++
++      let text = path.display().to_string();
++      if path.is_absolute() && path.is_file() && !text.contains('"') {
++         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
++         return std::process::Command::new(std::path::Path::new(&root).join("explorer.exe"))
++            .raw_arg(format!("/select,\"{text}\""))
++            .spawn()
++            .map(drop)
++            .map_err(|err| Error::Platform {
++               message: format!("explorer did not start: {err}"),
++            });
++      }
++   }
++   Err(Error::Platform {
++      message: format!("no folder to show for {}", path.display()),
++   })
++}
++
+ type InApp = Box<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
+ 
+ static IN_APP: OnceLock<InApp> = OnceLock::new();

@@ -1,31 +1,6 @@
-pub const ROWS: usize = 8;
-const STATUS_ROWS: usize = 4;
-const STATUS_AT: usize = 2;
+pub const ROWS: usize = 4;
 const LABEL_MAX: usize = 32;
 const SESSION_MAX: usize = 64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Row {
-    Mention,
-    ProfileLink,
-    Status(usize),
-    Colors,
-    ServerColors,
-}
-
-impl Row {
-    #[must_use]
-    pub const fn at(index: usize) -> Option<Self> {
-        Some(match index {
-            0 => Self::Mention,
-            1 => Self::ProfileLink,
-            STATUS_AT..6 => Self::Status(index - STATUS_AT),
-            6 => Self::Colors,
-            7 => Self::ServerColors,
-            _ => return None,
-        })
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Activity {
@@ -77,39 +52,17 @@ pub fn status_buttons(user: u64, activities: &[Activity]) -> Vec<StatusButton> {
                     })
                 })
         })
-        .take(STATUS_ROWS)
+        .take(ROWS)
         .collect()
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Person {
-    pub mention: bool,
-    pub buttons: Vec<StatusButton>,
-    pub colors: bool,
-    pub server_colors: bool,
-}
-
-impl Person {
-    #[must_use]
-    pub const fn has_rows(&self) -> bool {
-        self.mention || !self.buttons.is_empty() || self.colors || self.server_colors
-    }
-
-    #[must_use]
-    pub fn labels(&self) -> [String; ROWS] {
-        let shown = |on: bool, label: &str| if on { label } else { "" }.to_owned();
-        std::array::from_fn(|index| match Row::at(index) {
-            Some(Row::Mention) => shown(self.mention, "Copy mention"),
-            Some(Row::ProfileLink) => shown(self.has_rows(), "Copy profile link"),
-            Some(Row::Status(button)) => self
-                .buttons
-                .get(button)
-                .map_or_default(|button| format!("Copy link: {}", button.label)),
-            Some(Row::Colors) => shown(self.colors, "Copy profile colors"),
-            Some(Row::ServerColors) => shown(self.server_colors, "Copy server profile colors"),
-            None => String::new(),
-        })
-    }
+#[must_use]
+pub fn labels(buttons: &[StatusButton]) -> [String; ROWS] {
+    std::array::from_fn(|index| {
+        buttons
+            .get(index)
+            .map_or_default(|button| button.label.clone())
+    })
 }
 
 #[must_use]
@@ -118,14 +71,9 @@ pub fn mention(user: u64) -> String {
 }
 
 #[must_use]
-pub fn profile_link(user: u64) -> String {
-    format!("https://discord.com/users/{user}")
-}
-
-#[must_use]
 pub fn profile_colors(primary: u32, accent: u32) -> String {
     format!(
-        "#{:06x}, #{:06x}",
+        "Primary-color #{:06x}, Secondary-Color #{:06x}",
         primary & 0x00ff_ffff,
         accent & 0x00ff_ffff
     )

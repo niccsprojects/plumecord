@@ -8,6 +8,7 @@ use crate::{Toggle, is_on, opening};
 
 const VOLUME: &str = "volume";
 const VOLUME_DEFAULT: f64 = 10.0;
+const COLOR: &str = "link-color-";
 
 struct Part {
     key: &'static str,
@@ -51,7 +52,7 @@ pub fn settings() -> Vec<Spec> {
     specs.push(Spec {
         key: VOLUME.to_owned(),
         title: "Volume".to_owned(),
-        description: Some("From 0 to 100 percent, in steps of 5".to_owned()),
+        description: Some("In percent, for players you open from now on".to_owned()),
         kind: Kind::Number(VOLUME_DEFAULT),
     });
     specs
@@ -77,6 +78,10 @@ pub fn spotify() -> Result<(), &'static str> {
         .map_err(|_| "the players in embeds were not found in this Discord build, so Spotify's stay as they are")
 }
 
+fn colors<'a>(names: impl IntoIterator<Item = &'a String>) -> impl Iterator<Item = &'a String> {
+    names.into_iter().filter(|name| name.starts_with(COLOR))
+}
+
 pub fn sync() {
     let mut wanted = YOUTUBE
         .iter()
@@ -90,6 +95,10 @@ pub fn sync() {
     }
     wanted.extend(opening::wanted());
     HELD.with_borrow_mut(|held| {
+        let known = held.iter().map(|(name, _)| name);
+        if !colors(known).eq(colors(&wanted)) {
+            held.retain(|(name, _)| !name.starts_with(COLOR));
+        }
         for name in &wanted {
             if held.iter().any(|(known, _)| known == name) {
                 continue;

@@ -205,6 +205,28 @@ scenario!(many_different_reactions_stay_plain, |app| {
     assert!(shown(&app).is_empty());
 });
 
+scenario!(limits_follow_the_settings, |app| {
+    app.setting("WhoReacted").switch(true);
+    app.setting("reactionLimit").number(1.0);
+    let message = Message::new(MESSAGE)
+        .reacted(reaction("a", 2, 0))
+        .reacted(reaction("b", 3, 0));
+    app.cache(&message);
+    for name in ["a", "b"] {
+        app.answer(reactors(MESSAGE, name, 0), 200, &people(3));
+    }
+    stay(&app, &[MESSAGE], Duration::from_secs(4));
+    assert!(app.requests().is_empty());
+
+    app.setting("reactionLimit").number(2.0);
+    app.setting("reactorLimit").number(2.0);
+    stay(&app, &[MESSAGE], Duration::from_secs(4));
+    assert_eq!(app.requests(), [reactors(MESSAGE, "a", 0)]);
+    let on = shown(&app);
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].0, "a");
+});
+
 scenario!(people_come_and_go_live, |app| {
     app.setting("WhoReacted").switch(true);
     app.cache(&Message::new(MESSAGE));

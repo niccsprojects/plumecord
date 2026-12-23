@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::convert::Chosen;
 use crate::locate::Install;
-use crate::plan::{Change, ENHANCED, LOGGER, Pending, Target, carry};
+use crate::plan::{Change, ENHANCED, LOGGER, Pending, Target, carry, keep};
 use crate::read::plain_dir;
 
 pub const STATE_FILE: &str = "import.json";
@@ -402,11 +402,8 @@ pub fn arrived(state: &State, target: &Target<'_>) -> Arrived {
             for (key, value) in &pending[supplier].settings {
                 let rule = rules.and_then(|rules| rules.get(key));
                 if let Ok((to, chosen)) = carry(rule, value, backing, target.specs) {
-                    arrived
-                        .settings
-                        .entry(backing.to_owned())
-                        .or_default()
-                        .insert(to, chosen);
+                    let settings = arrived.settings.entry(backing.to_owned()).or_default();
+                    keep(settings, rule, key, to, chosen);
                 }
             }
         }

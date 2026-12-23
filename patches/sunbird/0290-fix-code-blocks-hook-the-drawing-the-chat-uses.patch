@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:04:05 +0100
+Subject: [PATCH] fix(code-blocks): hook the drawing the chat uses
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/code_blocks.rs | 218 +++++++++++++++++++---
+ crates/sigs/src/locate/code_block.rs      |  67 ++++++-
+ 2 files changed, 251 insertions(+), 34 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/code_blocks.rs b/crates/runtime-desktop/src/code_blocks.rs
+index 89e45a07..742d650b 100644
+--- a/crates/runtime-desktop/src/code_blocks.rs
++++ b/crates/runtime-desktop/src/code_blocks.rs
+@@ -71,6 +71,9 @@ use crate::{
+ };
+ 
+ type BlockFn = unsafe extern "C" fn(*const u8, *const u8) -> usize;
++type RowFn = unsafe extern "C" fn(*const u8, *const u8, usize) -> usize;
++type ViewFn =
++   unsafe extern "C" fn(*const u8, usize, *const u8, usize, usize, usize, usize, usize) -> usize;
+ type BoxFn = unsafe extern "C" fn(*const u8, usize, *const u8) -> usize;
+ type CopyFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize;
+ type NodeFn = unsafe extern "C" fn() -> usize;
+@@ -136,8 +139,16 @@ const ON: u32 = 1 << 31;
+ const DREW: u64 = 0;
+ const NO_BLOCK: u64 = 1;
+ const NOT_BUILT: u64 = 2;
++const SEEN: u64 = 3;
++const NO_LOOK: u64 = 4;
++const NO_STEPS: u64 = 5;
++const OTHER_BOX: u64 = 6;
++const NOT_ITS_TEXT: u64 = 7;
++const NO_BUTTON: u64 = 8;
+ 
+ static FOUND: OnceLock<CodeBlock> = OnceLock::new();
++static ROW_OF: OnceLock<RowFn> = OnceLock::new();
++static VIEW: OnceLock<ViewFn> = OnceLock::new();
+ static BLOCK: OnceLock<BlockFn> = OnceLock::new();
+ static BOX: OnceLock<BoxFn> = OnceLock::new();
+ static COPY: OnceLock<CopyFn> = OnceLock::new();
+@@ -205,14 +216,35 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       ) {
+          let _ = BLOCK.set(orig);
+       }
++      if let Some(orig) = crate::hook::<ViewFn>(
++         image,
++         found.view,
++         view_detour as *const () as usize,
++         missing,
++      ) {
++         let _ = VIEW.set(orig);
++      }
++      if let Some(orig) =
++         crate::hook::<RowFn>(image, found.row, row_detour as *const () as usize, missing)
++      {
++         let _ = ROW_OF.set(orig);
++      }
+    }
+    if hooked() {
+-      log::info!("code blocks: hooked their drawing @ {:#x}", found.block);
++      log::info!(
++         "code blocks: hooked their drawing @ {:#x} in chats and {:#x} elsewhere",
++         found.row,
++         found.block
++      );
+    }
+ }
+ 
+ fn hooked() -> bool {
+-   BLOCK.get().is_some() && BOX.get().is_some() && COPY.get().is_some()
++   ROW_OF.get().is_some()
++      && VIEW.get().is_some()
++      && BLOCK.get().is_some()
++      && BOX.get().is_some()
++      && COPY.get().is_some()
+ }
+ 
+ pub fn ready() -> bool {
+@@ -228,6 +260,17 @@ pub fn set(look: Option<CodeLook>) {
+    });
+    if LOOK.swap(now, Ordering::AcqRel) != now {
+       TOLD.forget();
++      match look {
++         Some(look) => {
++            log::info!(
++               "code blocks: on with theme {}, background {}%, icons {}",
++               look.theme,
++               look.opacity,
++               look.icons
++            )
++         },
++         None => log::info!("code blocks: off"),
++      }
+       invalidate_or_fallback(&[Target::Messages]);
+    }
+ }
+@@ -679,44 +722,133 @@ fn tell(what: u64, words: &str) {
+    }
+ }
+ 
+-unsafe extern "C" fn block_detour(block: *const u8, context: *const u8) -> usize {
++unsafe fn ours(block: *const u8, place: &str) -> usize {
++   if block.is_null() || LOOK.load(Ordering::Acquire) & ON == 0 {
++      return 0;
++   }
+    // SAFETY: Discord lends the block to the hooked step.
+-   let code =
+-      !block.is_null() && LOOK.load(Ordering::Acquire) & ON != 0 && unsafe { block.read() } == CODE;
+-   let outer = BUILDING.replace(if code { block.addr() } else { 0 });
++   if unsafe { block.read() } != CODE {
++      return 0;
++   }
++   if TOLD.first(SEEN) {
++      log::info!("code blocks: Discord draws one {place}, told once");
++   }
++   block.addr()
++}
++
++unsafe extern "C" fn row_detour(block: *const u8, context: *const u8, third: usize) -> usize {
++   // SAFETY: as Discord lends it.
++   let outer = BUILDING.replace(unsafe { ours(block, "in a chat") });
++   // SAFETY: Discord's own arguments.
++   let node = unsafe { ROW_OF.wait()(block, context, third) };
++   BUILDING.set(outer);
++   node
++}
++
++unsafe extern "C" fn view_detour(
++   text: *const u8,
++   len: usize,
++   parts: *const u8,
++   fourth: usize,
++   fifth: usize,
++   sixth: usize,
++   seventh: usize,
++   eighth: usize,
++) -> usize {
++   let block = BUILDING.replace(0);
++   let ours = built(|| {
++      let (code, node, steps) = drawn(block, text.addr())?;
++      let mut all = steps.node(|s| {
++         s.set(s.at.position, POSITION_RELATIVE);
++         s.length(s.at.size[0], W_FULL);
++         s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++      });
++      // SAFETY: a node this module owns, named as Discord names its own.
++      all = unsafe {
++         std::mem::transmute::<usize, RevealFn>(steps.found.group)(all, GROUP.as_ptr(), GROUP.len())
++      };
++      all = steps.child(all, node);
++      let (theme, _) = look()?;
++      Some(steps.child(all, button(code.text, theme, &steps)))
++   });
++   // SAFETY: Discord's own arguments.
++   ours.unwrap_or_else(|| unsafe {
++      VIEW.wait()(text, len, parts, fourth, fifth, sixth, seventh, eighth)
++   })
++}
++
++unsafe extern "C" fn block_detour(block: *const u8, context: *const u8) -> usize {
++   // SAFETY: as Discord lends it.
++   let code = unsafe { ours(block, "outside of a chat") };
++   let outer = BUILDING.replace(code);
+    // SAFETY: Discord's own arguments.
+    let node = unsafe { BLOCK.wait()(block, context) };
+    BUILDING.set(outer);
+-   if code {
++   if code != 0 {
+       BUILT.take();
+    }
+    node
+ }
+ 
+ unsafe extern "C" fn box_detour(text: *const u8, len: usize, theme: *const u8) -> usize {
+-   let block = BUILDING.get();
+-   let built = catch_unwind(AssertUnwindSafe(|| {
+-      let (colors, look) = look().filter(|_| block != 0)?;
+-      let steps = steps()?;
+-      let Some(code) = read(block) else {
+-         tell(NO_BLOCK, "one could not be read and stays as it is");
+-         return None;
+-      };
+-      let node = draw(&code, colors, look, &steps);
++   let ours = built(|| {
++      let (code, node, _) = drawn(BUILDING.get(), text.addr())?;
+       BUILT.set(Some(code.text));
+-      if TOLD.first(DREW) {
+-         log::info!("code blocks: drew one in the theme {}", colors.id);
+-      }
+       Some(node)
+-   }));
+-   match built {
+-      Ok(Some(node)) => node,
+-      Ok(None) => unsafe { BOX.wait()(text, len, theme) },
+-      Err(_) => {
+-         tell(NOT_BUILT, "one could not be built");
+-         unsafe { BOX.wait()(text, len, theme) }
+-      },
++   });
++   // SAFETY: Discord's own arguments.
++   ours.unwrap_or_else(|| unsafe { BOX.wait()(text, len, theme) })
++}
++
++fn built(build: impl FnOnce() -> Option<usize>) -> Option<usize> {
++   catch_unwind(AssertUnwindSafe(build)).unwrap_or_else(|_| {
++      tell(NOT_BUILT, "one could not be built");
++      None
++   })
++}
++
++fn drawn(block: usize, text: usize) -> Option<(Code, usize, Steps)> {
++   if LOOK.load(Ordering::Acquire) & ON == 0 {
++      return None;
++   }
++   if block == 0 {
++      tell(
++         OTHER_BOX,
++         "a box came without a code block and stays as it is",
++      );
++      return None;
++   }
++   let Some((theme, look)) = look() else {
++      tell(NO_LOOK, "the theme is not known, they stay as they are");
++      return None;
++   };
++   let Some(steps) = steps() else {
++      tell(
++         NO_STEPS,
++         "a step to build one is missing, they stay as they are",
++      );
++      return None;
++   };
++   if sent_at(block) != Some(text) {
++      tell(
++         NOT_ITS_TEXT,
++         "a box has another text than its block and stays as it is",
++      );
++      return None;
+    }
++   let Some(code) = read(block) else {
++      tell(NO_BLOCK, "one could not be read and stays as it is");
++      return None;
++   };
++   let node = draw(&code, theme, look, &steps);
++   if TOLD.first(DREW) {
++      log::info!("code blocks: drew one in the theme {}", theme.id);
++   }
++   Some((code, node, steps))
++}
++
++fn sent_at(block: usize) -> Option<usize> {
++   word(&read_memory(block, SENT + 24)?, SENT + 8)
+ }
+ 
+ unsafe extern "C" fn copy_detour(
+@@ -728,12 +860,14 @@ unsafe extern "C" fn copy_detour(
+    sixth: usize,
+ ) -> usize {
+    let ours = BUILT.take().and_then(|code| {
+-      catch_unwind(AssertUnwindSafe(|| {
++      let button = built(|| {
+          let (colors, _) = look()?;
+          Some(button(code, colors, &steps()?))
+-      }))
+-      .ok()
+-      .flatten()
++      });
++      if button.is_none() {
++         tell(NO_BUTTON, "one keeps Discord's copy button");
++      }
++      button
+    });
+    // SAFETY: Discord's own arguments.
+    ours.unwrap_or_else(|| unsafe { COPY.wait()(first, second, third, fourth, fifth, sixth) })
+@@ -813,6 +947,25 @@ mod tests {
+       &code::themes()[0]
+    }
+ 
++   #[test]
++   fn only_code_is_ours_and_only_while_on() {
++      let block = Block::new(None, "text", None);
++      let mut other = Block::new(None, "text", None);
++      other.bytes[0] = 0;
++      let at = |block: &Block| unsafe { ours(block.bytes.as_ptr(), "in a test") };
++      assert_eq!(at(&block), 0);
++      LOOK.store(ON, Ordering::Release);
++      assert_eq!(at(&block), block.bytes.as_ptr().addr());
++      assert_eq!(at(&other), 0);
++      assert_eq!(unsafe { ours(std::ptr::null(), "in a test") }, 0);
++      assert_eq!(
++         sent_at(block.bytes.as_ptr().addr()),
++         Some(block._held[0].as_ptr().addr())
++      );
++      assert!(drawn(0, 0).is_none());
++      LOOK.store(0, Ordering::Release);
++   }
++
+    #[test]
+    fn a_block_reads_as_discord_keeps_it() {
+       let text = "fn a() {}\n";
+@@ -992,9 +1145,12 @@ mod tests {
+    #[test]
+    fn a_box_has_a_heading_and_a_numbered_row_for_each_line() {
+       let found: &'static CodeBlock = Box::leak(Box::new(CodeBlock {
++         row:    0,
++         view:   0,
+          block:  0,
+          code:   0,
+          copy:   0,
++         group:  0,
+          child:  fake_child as *const () as usize,
+          text:   fake_text as *const () as usize,
+          size:   0x168,
+diff --git a/crates/sigs/src/locate/code_block.rs b/crates/sigs/src/locate/code_block.rs
+index ee16a6fe..cd125092 100644
+--- a/crates/sigs/src/locate/code_block.rs
++++ b/crates/sigs/src/locate/code_block.rs
+@@ -10,6 +10,7 @@ use crate::{
+    Found,
+    index::{
+       Func,
++      Funcs,
+       Index,
+    },
+ };
+@@ -19,6 +20,7 @@ const COPY: &[u8] = b"code-copy";
+ const MESSAGE: &[u8] = b"message-content-";
+ const DEPTH: usize = 4;
+ const COPY_WORDS: usize = 6;
++const VIEW_WORDS: usize = 8;
+ const NEAR: usize = 12;
+ 
+ pub const TEXT_CAP: usize = 0x200;
+@@ -39,9 +41,12 @@ pub const PART_NAME: usize = 0x18;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct CodeBlock {
++   pub row:    usize,
++   pub view:   usize,
+    pub block:  usize,
+    pub code:   usize,
+    pub copy:   usize,
++   pub group:  usize,
+    pub child:  usize,
+    pub text:   usize,
+    pub size:   usize,
+@@ -56,6 +61,7 @@ pub struct CodeBlock {
+ 
+ pub fn code_block(ix: &Index<'_>) -> Found<CodeBlock> {
+    let copies = ix.literal(GROUP).and(&ix.literal(COPY));
++   let (row, view) = in_a_chat(ix, &copies)?;
+    let mut found = Vec::new();
+    for copy in copies.iter() {
+       for block in copy.callers().iter() {
+@@ -65,11 +71,53 @@ pub fn code_block(ix: &Index<'_>) -> Found<CodeBlock> {
+       }
+    }
+    match found[..] {
+-      [found] => Ok(found),
++      [found] => Ok(CodeBlock { row, view, ..found }),
+       _ => Err(format!("{} code blocks of a message", found.len())),
+    }
+ }
+ 
++fn in_a_chat(ix: &Index<'_>, copies: &Funcs<'_>) -> Found<(usize, usize)> {
++   let groups = ix.literal(GROUP);
++   let mut found = Vec::new();
++   for copy in copies.iter() {
++      let views = copy.callers();
++      let [view] = views.iter().copied().collect::<Vec<_>>()[..] else {
++         continue;
++      };
++      let rows = view.callers();
++      let [row] = rows.iter().copied().collect::<Vec<_>>()[..] else {
++         continue;
++      };
++      if groups.iter().any(|group| group.start == view.start)
++         && words(ix, view.start, VIEW_WORDS).is_ok()
++         && words(ix, row.start, 0).is_ok()
++         && hands_on(&insns(ix, &row), view.start)
++      {
++         found.push((row.start, view.start));
++      }
++   }
++   crate::only(found, "code block of a chat")
++}
++
++fn hands_on(body: &[Instruction], view: usize) -> bool {
++   const REACH: usize = 24;
++   body.iter().enumerate().any(|(at, insn)| {
++      let given = &body[at.saturating_sub(REACH)..at];
++      let block = given
++         .iter()
++         .find(|insn| displaced(insn, 1) == Some(SENT + 8) && insn.op0_register() == Register::RCX)
++         .map(Instruction::memory_base);
++      let reads = |mnemonic: Mnemonic, from: usize| {
++         given.iter().any(|insn| {
++            insn.mnemonic() == mnemonic
++               && displaced(insn, 1) == Some(from)
++               && Some(insn.memory_base()) == block
++         })
++      };
++      called(insn) == Some(view) && reads(Mnemonic::Mov, SENT + 16) && reads(Mnemonic::Lea, PARTS)
++   })
++}
++
+ fn in_a_message(ix: &Index<'_>, block: &Func<'_>) -> bool {
+    let messages = ix.literal(MESSAGE);
+    let mut above = block.callers();
+@@ -132,13 +180,20 @@ fn decode(ix: &Index<'_>, block: &Func<'_>, copy: &Func<'_>) -> Found<CodeBlock>
+    let body = insns(ix, block);
+    let (at, calls) = grouped(ix, &body)?;
+    let mut after = calls.iter().copied().filter(|&(call, _)| call > at);
+-   let (Some(_group), Some((taken, code)), Some((_, child)), Some((_, button)), Some((_, again))) = (
++   let (
++      Some((_, group)),
++      Some((taken, code)),
++      Some((_, child)),
++      Some((_, button)),
++      Some((_, again)),
++   ) = (
+       after.next(),
+       after.next(),
+       after.next(),
+       after.next(),
+       after.next(),
+-   ) else {
++   )
++   else {
+       return Err(format!("{block:?} ends inside a code block"));
+    };
+    let loads = |from: usize| {
+@@ -163,9 +218,12 @@ fn decode(ix: &Index<'_>, block: &Func<'_>, copy: &Func<'_>) -> Found<CodeBlock>
+       return Err(format!("hiding takes {} steps", styles.len()));
+    };
+    Ok(CodeBlock {
++      row: 0,
++      view: 0,
+       block: block.start,
+       code,
+       copy: copy.start,
++      group,
+       child,
+       hide,
+       reveal,
+@@ -243,9 +301,12 @@ fn text_steps(ix: &Index<'_>, code: usize, child: usize) -> Found<CodeBlock> {
+       words(ix, step, 0)?;
+    }
+    Ok(CodeBlock {
++      row: 0,
++      view: 0,
+       block: 0,
+       code,
+       copy: 0,
++      group: 0,
+       child,
+       text,
+       size,

@@ -463,9 +463,7 @@ pub fn embeds_json(link: &MessageLink, linked: &Linked, place: &Place) -> Vec<St
 #[must_use]
 pub fn volume_step(percent: f64) -> u8 {
     const LOUDEST: u8 = 100;
-    const STEP: u8 = 5;
-    (0..=LOUDEST / STEP)
-        .map(|step| step * STEP)
-        .find(|&step| percent < f64::from(step) + f64::from(STEP) / 2.0)
+    (0..=LOUDEST)
+        .find(|&step| percent < f64::from(step) + 0.5)
         .unwrap_or_else(|| if percent.is_nan() { 10 } else { LOUDEST })
 }

@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use actions::{Activity, Person, ROWS, Row, StatusButton};
+use actions::{Activity, ROWS, StatusButton};
 use plumecord_sdk::{Pacer, Status, Switchboard, Unavailable, retry_after_ms};
 use sunbird::plugin::discord::{
     Interceptor, Method, Request, RequestError, Response, Route, get, observe,
@@ -36,7 +36,10 @@ plumecord_sdk::relationships!(crate::sunbird::plugin);
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
-    Copy,
+    CopyMention,
+    CopyColors,
+    CopyServerColors,
+    CopyLink,
     Presence,
     Friends,
     Replaced,
@@ -67,6 +70,7 @@ enum Hook {
     MediaDelete,
     MediaBulk,
     CopyTooLarge,
+    RemoveEmbed,
 }
 
 #[expect(
@@ -75,26 +79,21 @@ enum Hook {
 )]
 enum Held {
     Switch(Switch),
-    Mention,
-    Status(Vec<Subscription>),
-    Colors(Interceptor),
+    Row(Action),
+    Status(Action, Vec<Subscription>),
+    Colors([Action; 2], Interceptor),
     Save(Action, Switch),
     Download(Action, Switch, Option<Switch>),
     CopyFile(transfer::CopyButton),
     Hiding(hiding::Hooks),
     Replies(replies::Hooks),
-    Embeds(Action),
+    Embeds(unfurl::Rows),
     Button(Action, Option<Switch>),
 }
 
 const GAP_MS: u64 = 1_000;
 const MOST_PEOPLE: usize = 2_000;
 const MOST_LINKS: usize = 32;
-const COPY_TOGGLES: [Toggle; 3] = [
-    Toggle::CopyUserMention,
-    Toggle::CopyStatusUrls,
-    Toggle::CopyProfileColors,
-];
 const NO_MENU: &str = "the menu on a person was not found in this Discord build";
 const GONE: &str = "That link is no longer there";
 const FAILED: &str = "Couldn't get the link from Discord";
@@ -118,7 +117,6 @@ struct People {
 
 thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
-    static COPY_ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
     static PEOPLE: RefCell<People> = RefCell::new(People::default());
     static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
     static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
@@ -155,6 +153,11 @@ fn message_row(hook: Hook, label: &str, icon: &str) -> Result<Action, String> {
     };
     add_message_action(hook.into(), &action)
         .map_err(|_| "the message menu was not found in this Discord build".to_owned())
+}
+
+fn clicked(json: &Json) -> Option<(String, bool)> {
+    let clicked = json.get("plumecord_clicked")?;
+    Some((clicked.get("url")?.text()?, clicked.get("image")?.boolean()?))
 }
 
 fn in_hover_bar(hook: Hook) -> Option<Switch> {
@@ -197,34 +200,25 @@ fn put<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
     map.insert(key, value);
 }
 
-fn copy_row() -> MessageAction {
-    let row = |index| Choice {
-        label: String::new(),
-        icon: matches!(Row::at(index), Some(Row::ProfileLink | Row::Status(_)))
-            .then(|| Icon::Mana("Link".to_owned())),
+fn person_row(
+    hook: Hook,
+    label: &str,
+    icon: &str,
+    conditional: bool,
+    children: usize,
+) -> Result<Action, Unavailable> {
+    let row = |label: &str| Choice {
+        label: label.to_owned(),
+        icon: Some(Icon::Mana(icon.to_owned())),
         danger: false,
     };
-    MessageAction {
-        row: Choice {
-            label: "Copy".to_owned(),
-            icon: Some(Icon::Mana("Copy".to_owned())),
-            danger: false,
-        },
+    let action = MessageAction {
+        row: row(label),
         priority: 0,
-        conditional: true,
-        children: (0..ROWS).map(row).collect(),
-    }
-}
-
-fn add_copy_row() -> Result<(), Unavailable> {
-    COPY_ROW.with_borrow_mut(|held| {
-        if held.is_none() {
-            let row = add_menu_action(Hook::Copy.into(), MenuTarget::User, &copy_row())
-                .map_err(|_| Unavailable::from(NO_MENU))?;
-            *held = Some(row);
-        }
-        Ok(())
-    })
+        conditional,
+        children: vec![row(""); children],
+    };
+    add_menu_action(hook.into(), MenuTarget::User, &action).map_err(|_| Unavailable::from(NO_MENU))
 }
 
 fn presences() -> Result<Vec<Subscription>, Unavailable> {
@@ -266,20 +260,40 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                 "the menu of search results was not found in this Discord build, so it stays short",
             )
         }),
-        Toggle::CopyUserMention => add_copy_row().map(|()| Held::Mention),
+        Toggle::CopyUserMention => {
+            person_row(Hook::CopyMention, "Copy User Mention", "At", false, 0).map(Held::Row)
+        }
         Toggle::CopyStatusUrls => {
-            add_copy_row()?;
-            presences().map(Held::Status)
+            let row = person_row(Hook::CopyLink, "Copy Status Link", "Link", true, ROWS)?;
+            presences().map(|heard| Held::Status(row, heard))
         }
         Toggle::CopyProfileColors => {
-            add_copy_row()?;
-            Ok(Held::Colors(observe(
-                Hook::Profile.into(),
-                &Route {
-                    method: Some(Method::Get),
-                    endpoint: Api::Profile.into(),
-                },
-            )))
+            let rows = [
+                person_row(
+                    Hook::CopyColors,
+                    "Copy Profile Colors",
+                    "ClipboardList",
+                    false,
+                    0,
+                )?,
+                person_row(
+                    Hook::CopyServerColors,
+                    "Copy Server Profile Colors",
+                    "ClipboardList",
+                    true,
+                    0,
+                )?,
+            ];
+            Ok(Held::Colors(
+                rows,
+                observe(
+                    Hook::Profile.into(),
+                    &Route {
+                        method: Some(Method::Get),
+                        endpoint: Api::Profile.into(),
+                    },
+                ),
+            ))
         }
         Toggle::ExportMessages => {
             transfer::export_row().map(|(row, switch)| Held::Save(row, switch))
@@ -293,16 +307,13 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             .map_err(Unavailable),
         Toggle::HideMedia => hiding::media_hooks().map(Held::Hiding).map_err(Unavailable),
         Toggle::FindReply => replies::hooks().map(Held::Replies).map_err(Unavailable),
-        Toggle::ShowMessageEmbeds => unfurl::row().map(Held::Embeds).map_err(Unavailable),
+        Toggle::ShowMessageEmbeds => unfurl::rows().map(Held::Embeds).map_err(Unavailable),
     }
 }
 
 fn sync() -> Status {
     let hid_media = is_on(Toggle::HideMedia);
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
-    if !COPY_TOGGLES.into_iter().any(is_on) {
-        COPY_ROW.take();
-    }
     transfer::sync();
     quick::sync();
     PEOPLE.with_borrow_mut(|people| {
@@ -422,28 +433,33 @@ fn note_profile(user: u64, profile: &Json) {
     });
 }
 
-fn person(user: u64) -> Person {
-    let guild = current_place().guild;
-    PEOPLE.with_borrow(|people| Person {
-        mention: is_on(Toggle::CopyUserMention),
-        buttons: people
+fn status_buttons(user: u64) -> Vec<StatusButton> {
+    PEOPLE.with_borrow(|people| {
+        people
             .activities
             .get(&user)
-            .map_or_default(|activities| actions::status_buttons(user, activities)),
-        colors: people.colors.contains_key(&user),
-        server_colors: guild.is_some_and(|guild| people.server_colors.contains_key(&(guild, user))),
+            .map_or_default(|activities| actions::status_buttons(user, activities))
     })
 }
 
-fn copied(text: &str) {
+fn server_colors(user: u64) -> Option<Colors> {
+    let guild = current_place().guild?;
+    PEOPLE.with_borrow(|people| people.server_colors.get(&(guild, user)).copied())
+}
+
+fn copied(text: &str, said: &str) {
     copy(text);
-    toast("Copied");
+    toast(said);
     say_once(Level::Info, "copy menu: copied a row, told once");
 }
 
 fn copy_colors(colors: Option<Colors>) {
-    if let Some((primary, accent)) = colors {
-        copied(&actions::profile_colors(primary, accent));
+    match colors {
+        Some((primary, accent)) => copied(
+            &actions::profile_colors(primary, accent),
+            "Profile colors copied to clipboard!",
+        ),
+        None => toast("No profile colors found!"),
     }
 }
 
@@ -559,7 +575,7 @@ async fn copy_status_link(user: u64, index: usize) {
         None => ask(user, &button).await,
     };
     match urls.map(|urls| urls.into_iter().nth(button.index)) {
-        Ok(Some(url)) if actions::is_web_link(&url) => copied(&url),
+        Ok(Some(url)) if actions::is_web_link(&url) => copied(&url, "Copied URL"),
         Ok(_) => toast(GONE),
         Err(why) => toast(why),
     }
@@ -590,7 +606,7 @@ module! {
 
         async fn setting_pressed(key: String) {
             match key.as_str() {
-                hiding::SHOW_HIDDEN => hiding::show_messages(),
+                hiding::SHOW_HIDDEN => hiding::show_messages().await,
                 transfer::COPY_FRIENDS => transfer::copy_friends().await,
                 _ => {}
             }
@@ -659,7 +675,8 @@ module! {
                 Hook::HideMedia => hiding::media_row_shown(true, message),
                 Hook::ShowMedia => hiding::media_row_shown(false, message),
                 Hook::JumpToReply => replies::row_shown(message),
-                Hook::ShowEmbed => unfurl::row_shown(message),
+                Hook::ShowEmbed => unfurl::show_shown(message),
+                Hook::RemoveEmbed => unfurl::remove_shown(message),
                 Hook::CopyFile => transfer::has_text_file(message, false),
                 Hook::CopyTooLarge => transfer::has_text_file(message, true),
                 Hook::HideMessage | Hook::HideButton => true,
@@ -675,6 +692,7 @@ module! {
                 Hook::ShowMedia => hiding::show_media(message),
                 Hook::JumpToReply => replies::jump(message),
                 Hook::ShowEmbed => unfurl::show(message).await,
+                Hook::RemoveEmbed => unfurl::remove(message),
                 Hook::CopyFile => transfer::copy_text_file(message).await,
                 Hook::Mention => quick::mention(message),
                 _ => {}
@@ -685,39 +703,41 @@ module! {
             hiding::note(id)
         }
 
-        fn menu_action_visible(_tag: Hook, _target: MenuTarget, user: u64) -> bool {
-            person(user).has_rows()
+        fn menu_action_visible(tag: Hook, _target: MenuTarget, user: u64) -> bool {
+            match tag {
+                Hook::CopyLink => !status_buttons(user).is_empty(),
+                Hook::CopyServerColors => server_colors(user).is_some(),
+                _ => true,
+            }
         }
 
         fn menu_children(_tag: Hook, _target: MenuTarget, user: u64) -> Vec<Choice> {
-            let person = person(user);
-            let rows = copy_row().children;
-            let labels = person.labels();
-            PEOPLE.with_borrow_mut(|people| people.open = Some((user, person.buttons)));
-            rows.into_iter()
-                .zip(labels)
-                .map(|(row, label)| Choice { label, ..row })
+            let buttons = status_buttons(user);
+            let labels = actions::labels(&buttons);
+            PEOPLE.with_borrow_mut(|people| people.open = Some((user, buttons)));
+            labels
+                .into_iter()
+                .map(|label| Choice {
+                    label,
+                    icon: Some(Icon::Mana("Link".to_owned())),
+                    danger: false,
+                })
                 .collect()
         }
 
-        async fn menu_action(_tag: Hook, child: Option<u32>, _target: MenuTarget, user: u64) {
-            let row = child
-                .and_then(|child| usize::try_from(child).ok())
-                .and_then(Row::at);
-            match row {
-                Some(Row::Mention) => copied(&actions::mention(user)),
-                Some(Row::ProfileLink) => copied(&actions::profile_link(user)),
-                Some(Row::Status(index)) => copy_status_link(user, index).await,
-                Some(Row::Colors) => {
+        async fn menu_action(tag: Hook, child: Option<u32>, _target: MenuTarget, user: u64) {
+            match tag {
+                Hook::CopyMention => copied(&actions::mention(user), "Copied"),
+                Hook::CopyColors => {
                     copy_colors(PEOPLE.with_borrow(|people| people.colors.get(&user).copied()));
                 }
-                Some(Row::ServerColors) => {
-                    let guild = current_place().guild;
-                    copy_colors(PEOPLE.with_borrow(|people| {
-                        people.server_colors.get(&(guild?, user)).copied()
-                    }));
+                Hook::CopyServerColors => copy_colors(server_colors(user)),
+                Hook::CopyLink => {
+                    if let Some(index) = child.and_then(|child| usize::try_from(child).ok()) {
+                        copy_status_link(user, index).await;
+                    }
                 }
-                None => {}
+                _ => {}
             }
         }
     }

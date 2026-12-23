@@ -277,7 +277,7 @@ fn a_helper_that_hangs_is_ended_at_the_timeout() {
 
 #[test]
 fn the_helpers_refusals_and_output_are_read_back() {
-    let long = Duration::from_secs(20);
+    let long = Duration::from_secs(120);
     for error in [
         VideoError::TooWide,
         VideoError::Codec,

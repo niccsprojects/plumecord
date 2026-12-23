@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use plumecord_sdk::AccountScope;
 
 use crate::local::{Hidden, MAX_HIDDEN, Spot};
-use crate::sunbird::plugin::discord::{Interceptor, Request};
+use crate::sunbird::plugin::discord::{Interceptor, Request, get as ask};
 use crate::sunbird::plugin::entities::{Body, Message};
 use crate::sunbird::plugin::gateway::{Payload, Subscription};
 use crate::sunbird::plugin::host::{current_user, sleep};
@@ -30,6 +30,9 @@ const DELETED_MS: [u32; 2] = [500, 2_000];
 const SILENT: u64 = 1 << 12;
 const SNAPSHOTS: &str = "message_snapshots";
 const MEDIA: [&str; 3] = ["attachments", "embeds", "sticker_items"];
+const LOOK_MS: u32 = 2_000;
+const PAUSE_MS: u32 = 1_000;
+const BUSY_MS: u32 = 30_000;
 const NO_ACCOUNT: &str = "Couldn't tell which account is signed in";
 const NO_EVENTS: &str = "this Discord build does not hand out messages, so nothing can be hidden";
 
@@ -66,6 +69,8 @@ thread_local! {
     static LISTS: RefCell<AccountScope<Lists>> = const { RefCell::new(AccountScope::new()) };
     static COPIES: RefCell<Vec<Copy>> = const { RefCell::new(Vec::new()) };
     static BUTTON: RefCell<Option<(Action, Switch)>> = const { RefCell::new(None) };
+    static RETURNING: RefCell<Vec<Spot>> = const { RefCell::new(Vec::new()) };
+    static LOOKING: Cell<bool> = const { Cell::new(false) };
     static STARTED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -278,6 +283,7 @@ fn keep_copy(spot: Spot, text: String) {
 
 fn drop_copy(id: u64) {
     COPIES.with_borrow_mut(|copies| copies.retain(|copy| copy.spot.id != id));
+    RETURNING.with_borrow_mut(|spots| spots.retain(|spot| spot.id != id));
 }
 
 pub fn hide_message(message: &Message) {
@@ -317,19 +323,26 @@ fn put_back(copy: &Copy) -> bool {
     flags & SILENT != 0 || update(copy.spot, &format!("\"flags\":{flags}"))
 }
 
-fn put_back_open() -> usize {
+fn put_back_open() -> Vec<u64> {
     let open = current_place().channel;
-    let mut copies = COPIES.take();
+    let mut copies = COPIES.with_borrow_mut(|copies| {
+        copies
+            .extract_if(.., |copy| {
+                Some(copy.spot.channel) == open && !hides_message(copy.spot.id)
+            })
+            .collect::<Vec<_>>()
+    });
     copies.sort_by_key(|copy| copy.spot.id);
     copies
         .iter()
-        .filter(|copy| Some(copy.spot.channel) == open && put_back(copy))
-        .count()
+        .filter(|copy| put_back(copy))
+        .map(|copy| copy.spot.id)
+        .collect()
 }
 
-pub fn show_messages() {
+pub async fn show_messages() {
     let shown = lists(|user, lists| {
-        let shown = lists.messages.show_all().len();
+        let shown = lists.messages.show_all();
         storage::delete(&messages_key(user));
         shown
     });
@@ -337,20 +350,103 @@ pub fn show_messages() {
         toast(NO_ACCOUNT);
         return;
     };
-    if shown == 0 {
+    if shown.is_empty() {
         toast("No hidden messages");
         return;
     }
     let back = put_back_open();
+    let count = shown.len();
+    RETURNING.with_borrow_mut(|spots| {
+        spots.extend(shown.into_iter().filter(|spot| !back.contains(&spot.id)));
+    });
     write(
         Level::Info,
-        &format!("hide: showed {shown} hidden messages, {back} at once"),
+        &format!(
+            "hide: showed {count} hidden messages, {} at once",
+            back.len()
+        ),
     );
-    toast(if back >= shown {
+    toast(if back.len() >= count {
         "Hidden messages show again"
     } else {
-        "Hidden messages show again after you reopen their channels"
+        "Hidden messages show again as you open their channels"
     });
+    return_the_rest().await;
+}
+
+async fn return_the_rest() {
+    if LOOKING.replace(true) {
+        return;
+    }
+    let user = current_user();
+    while is_on(Toggle::HideMessages)
+        && current_user() == user
+        && !RETURNING.with_borrow(Vec::is_empty)
+    {
+        let open = current_place().channel;
+        let next = RETURNING.with_borrow_mut(|spots| {
+            let at = spots.iter().position(|spot| Some(spot.channel) == open)?;
+            Some(spots.remove(at))
+        });
+        let wait = match next {
+            Some(spot) => bring_back(spot).await,
+            None => LOOK_MS,
+        };
+        sleep(wait).await;
+    }
+    LOOKING.set(false);
+}
+
+async fn bring_back(spot: Spot) -> u32 {
+    let copy = COPIES.with_borrow_mut(|copies| {
+        let at = copies.iter().position(|copy| copy.spot.id == spot.id)?;
+        Some(copies.remove(at))
+    });
+    let copy = match copy {
+        Some(copy) => Some(copy),
+        None => match load(spot).await {
+            Ok(text) => text.map(|text| Copy { spot, text }),
+            Err(wait) => {
+                RETURNING.with_borrow_mut(|spots| spots.push(spot));
+                return wait;
+            }
+        },
+    };
+    let back = !hides_message(spot.id)
+        && current_place().channel == Some(spot.channel)
+        && copy.is_some_and(|copy| put_back(&copy));
+    write(
+        Level::Info,
+        if back {
+            "hide: put a message back"
+        } else {
+            "hide: a message could not be put back, it is gone or its channel closed"
+        },
+    );
+    PAUSE_MS
+}
+
+async fn load(spot: Spot) -> Result<Option<String>, u32> {
+    let Ok(answer) = ask(format!(
+        "/channels/{}/messages?around={}&limit=1",
+        spot.channel, spot.id
+    ))
+    .await
+    else {
+        return Ok(None);
+    };
+    if answer.status == 429 {
+        return Err(BUSY_MS);
+    }
+    let message = Json::parse(&answer.body)
+        .filter(|_| answer.status == 200)
+        .map_or_else(Vec::new, |page| page.items())
+        .into_iter()
+        .find(|message| message.get("id").and_then(|id| id.unsigned()) == Some(spot.id));
+    if let (Some(message), Some(guild)) = (&message, spot.guild) {
+        message.set("guild_id", &format!("\"{guild}\""));
+    }
+    Ok(message.map(|message| message.to_text()))
 }
 
 pub fn messages_off() {
@@ -427,6 +523,7 @@ pub async fn messages_page(request: &Request, body: &Body) {
     }
     let mut found = Vec::new();
     for message in body.messages() {
+        RETURNING.with_borrow_mut(|spots| spots.retain(|spot| Some(spot.id) != message.id()));
         let held = message
             .id()
             .and_then(|id| lists(|_, lists| lists.messages.get(id)).flatten());
@@ -707,4 +804,5 @@ pub fn note(id: u64) -> Option<Rendered> {
 
 pub fn forget_copies() {
     COPIES.take();
+    RETURNING.take();
 }

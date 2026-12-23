@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use phoenix_runtime::Tweak;
+use phoenix_runtime::discord::{RequestAction, observe_request};
 use plugin_harness::{App, Event, Message, Routine, scenario};
+use serde_json::{Value, json};
 
 const LINK: &str = "https://example.com/post?utm_source=mail&id=3";
 const CLEAN: &str = "https://example.com/post?id=3";
@@ -21,6 +23,52 @@ scenario!(keeps_analytics_and_metrics_from_discord, |app| {
     assert!(!app.reports(Routine::Analytics));
     assert!(!app.reports(Routine::Metrics));
     assert!(app.reports(Routine::Typing));
+});
+
+fn report(app: &App, events: &Value) -> Option<Value> {
+    let body = json!({ "token": "t", "events": events }).to_string();
+    let action = observe_request(
+        "POST",
+        "https://discord.com/api/v9/science",
+        &[],
+        body.as_bytes(),
+    )
+    .now_or_pass();
+    app.elapse(Duration::ZERO);
+    match action {
+        RequestAction::Pass => serde_json::from_str(&body).ok(),
+        RequestAction::Replace(body) => serde_json::from_slice(&body).ok(),
+        RequestAction::Drop | RequestAction::Respond { .. } => None,
+    }
+}
+
+scenario!(what_badges_count_still_goes_out, |app| {
+    app.setting("NoTrack").switch(true);
+    let game = json!({ "type": "launch_game", "properties": { "game": "a" } });
+    let stream = |context: &str, participant: &str| {
+        json!({
+            "type": "video_stream_started",
+            "properties": { "context": context, "participant_type": participant },
+        })
+    };
+    let click = json!({ "type": "channel_opened", "properties": {} });
+    let sent = report(
+        app,
+        &json!([
+            click,
+            game,
+            stream("stream", "streamer"),
+            stream("stream", "receiver"),
+            stream("default", "streamer"),
+        ]),
+    )
+    .expect("the badge events go out");
+    assert_eq!(sent["events"], json!([game, stream("stream", "streamer")]));
+    assert_eq!(sent["token"], "t");
+    assert_eq!(report(app, &json!([click])), None);
+
+    app.setting("allowBadgeTracking").switch(false);
+    assert_eq!(report(app, &json!([game])), None);
 });
 
 scenario!(lets_through_what_is_switched_off, |app| {
@@ -60,6 +108,14 @@ scenario!(keeps_a_link_with_nothing_to_strip, |app| {
     );
 });
 
+scenario!(strips_trackers_from_an_edit, |app| {
+    assert_eq!(app.edit(LINK), LINK);
+    app.setting("ClearUrls").switch(true);
+
+    assert_eq!(app.edit(LINK), CLEAN);
+    assert_eq!(app.edit("no link"), "no link");
+});
+
 scenario!(strips_trackers_from_a_message_someone_else_sent, |app| {
     app.setting("ClearUrls").switch(true);
     let message = Message::new(900).saying(LINK);
@@ -71,7 +127,7 @@ scenario!(strips_trackers_from_a_message_someone_else_sent, |app| {
     assert_eq!(shown.content(), CLEAN);
 });
 
-scenario!(gives_an_upload_ten_random_characters, |app| {
+scenario!(gives_an_upload_seven_random_characters, |app| {
     app.setting("AnonymiseFileNames").switch(true);
 
     let names = app.upload(&["holiday-in-rome.png"]);
@@ -80,7 +136,7 @@ scenario!(gives_an_upload_ten_random_characters, |app| {
         panic!("one file went up as {names:?}");
     };
     let stem = name.strip_suffix(".png").expect("the extension stays");
-    assert_eq!(stem.len(), 10);
+    assert_eq!(stem.len(), 7);
     assert!(stem.bytes().all(|byte| byte.is_ascii_alphanumeric()));
 });
 
@@ -95,9 +151,76 @@ scenario!(gives_every_upload_the_set_name, |app| {
     );
 });
 
-scenario!(timestamp_names_follow_the_date_format, |app| {
+const ANONYMOUS: &str = "Using anonymous file name";
+const NORMAL: &str = "Using normal file name";
+
+scenario!(the_button_keeps_one_files_own_name, |app| {
+    app.setting("AnonymiseFileNames").switch(true);
+    app.setting("method").pick("consistent");
+    let waiting = |name: &str| Message::new(7).file(name);
+    let (anonymous, normal) = (app.action_labeled(ANONYMOUS), app.action_labeled(NORMAL));
+    let shows = |name: &str| {
+        let file = waiting(name);
+        (anonymous.shown_on(&file), normal.shown_on(&file))
+    };
+    assert_eq!(shows("cv.pdf"), (true, false));
+
+    anonymous.press(&waiting("cv.pdf"));
+    assert_eq!(shows("cv.pdf"), (false, true));
+    assert_eq!(shows("holiday.png"), (true, false));
+    assert_eq!(
+        app.upload(&["cv.pdf", "holiday.png"]),
+        ["cv.pdf", "image.png"]
+    );
+    normal.press(&waiting("cv.pdf"));
+    assert_eq!(shows("cv.pdf"), (true, false));
+
+    app.setting("anonymiseByDefault").switch(false);
+    assert_eq!(shows("cv.pdf"), (false, true));
+    assert_eq!(app.upload(&["cv.pdf"]), ["cv.pdf"]);
+});
+
+scenario!(the_choice_at_sending_counts, |app| {
+    app.setting("AnonymiseFileNames").switch(true);
+    app.setting("method").pick("consistent");
+    let press = |label: &str, name: &str| {
+        app.action_labeled(label).press(&Message::new(7).file(name));
+    };
+    press(ANONYMOUS, "late.png");
+    assert_eq!(app.upload(&["late.png", "kept.png"]), ["late.png", "image.png"]);
+    press(NORMAL, "late.png");
+    press(ANONYMOUS, "kept.png");
+
+    let sent = app.sends_files(&[("late.png", "up/1/late.png"), ("kept.png", "up/2/image.png")]);
+    assert_eq!(sent, ["image.png", "kept.png"]);
+    let again = app.sends_files(&[("kept.png", "up/3/image.png")]);
+    assert_eq!(again, ["image.png"], "the choice ends with the message");
+});
+
+scenario!(names_are_milliseconds_dates_and_spoilers_like_the_originals, |app| {
+    let one = |app: &App| app.upload(&["holiday-in-rome.png"]).remove(0);
     app.setting("AnonymiseFileNames").switch(true);
     app.setting("method").pick("timestamp");
+    let stamp = one(app);
+    let stamp = stamp.strip_suffix(".png").expect("the extension stays");
+    assert!(stamp.len() == 13 && stamp.parse::<u64>().is_ok(), "{stamp}");
+
+    app.setting("method").pick("date");
+    let date = one(app);
+    let shape = date
+        .chars()
+        .map(|ch| if ch.is_ascii_digit() { '0' } else { ch })
+        .collect::<String>();
+    assert_eq!(shape, "0000-00-00_00-00-00-000.png", "{date}");
+
+    app.setting("method").pick("consistent");
+    app.setting("spoilerMessages").switch(true);
+    assert_eq!(one(app), "SPOILER_image.png");
+});
+
+scenario!(date_names_follow_the_date_format, |app| {
+    app.setting("AnonymiseFileNames").switch(true);
+    app.setting("method").pick("date");
     app.setting("dateFormat").text("on_%Y-%m-%d at %H.%M");
 
     let names = app.upload(&["holiday-in-rome.png"]);

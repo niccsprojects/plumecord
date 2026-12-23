@@ -18,6 +18,7 @@ use crate::{
 const CLOCK: &str = "Clock";
 const CLEAR_HISTORY: &str = "Clear History";
 const REMOVE_DELETED: &str = "Remove from View and Log";
+const TOGGLE_HIGHLIGHT: &str = "Toggle Deleted Highlight";
 const CLEAR_LOG: &str = "Clear Message Log";
 const DIRECT_CHANNELS: &str = "SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids[0]'), json_extract(CAST(v AS TEXT), '$.id') FROM channels WHERE k GLOB '00000000000000000000:*' AND json_extract(CAST(v AS TEXT), '$.type') = 1";
 
@@ -41,6 +42,12 @@ pub fn offer() -> Rows {
         actions.extend(add_menu_row(row, label, Some(CLOCK), true));
         hold("hover-action", button, label, &mut actions, &mut held);
     }
+    actions.extend(add_menu_row(
+        Hook::Highlight,
+        TOGGLE_HIGHLIGHT,
+        Some("Eye"),
+        false,
+    ));
     hold(
         "edited-action",
         Hook::Edits,
@@ -80,7 +87,7 @@ fn hold(place: &str, tag: Hook, label: &str, actions: &mut Vec<Action>, held: &m
 
 pub fn shown(tag: Hook, id: u64) -> bool {
     let deleted = match tag {
-        Hook::RemoveDeleted | Hook::BarDeleted => true,
+        Hook::RemoveDeleted | Hook::BarDeleted | Hook::Highlight => true,
         Hook::ClearHistory | Hook::BarHistory => false,
         _ => return false,
     };
@@ -156,9 +163,12 @@ pub fn offered(target: MenuTarget, id: u64) -> bool {
 
 pub fn clear(target: MenuTarget, id: u64) {
     let ids = channel_of(target, id).map_or_else(Vec::new, kept_in);
-    if ids.is_empty() {
-        return;
+    if !ids.is_empty() {
+        forget_all(&ids);
     }
+}
+
+pub fn forget_all(ids: &[u64]) {
     let deleted = ids
         .iter()
         .filter_map(|&id| match drop_entry(id) {

@@ -11,7 +11,7 @@ use exports::sunbird::plugin::messages_handler::Verdict as SendVerdict;
 use exports::sunbird::plugin::rewrite_handler::Verdict;
 use plumecord_sdk::{Status, Switchboard, Unavailable};
 use sunbird::plugin::discord::Request;
-use sunbird::plugin::entities::Body;
+use sunbird::plugin::entities::{Body, Message};
 use sunbird::plugin::gateway::Payload;
 use sunbird::plugin::messages::{SendHook, hook_send};
 use sunbird::plugin::settings::Value;
@@ -33,6 +33,7 @@ enum Hook {
     LinkTip,
     ReplyTip,
     Row,
+    Search,
 }
 
 #[expect(dead_code, reason = "hooks stay while their toggle holds them")]
@@ -66,6 +67,7 @@ fn sync() -> Status {
     previews::sync();
     replies::sync();
     players::sync();
+    opening::sync_menu();
     status
 }
 
@@ -102,6 +104,12 @@ module! {
             match tag {
                 Hook::Row => previews::render_row(id),
                 _ => replies::render(id),
+            }
+        }
+
+        async fn message_action(tag: Hook, child: Option<u32>, message: &Message) {
+            if tag == Hook::Search {
+                opening::search(child, message);
             }
         }
 
