@@ -180,7 +180,7 @@ scenario!(status_link_that_is_no_web_link_is_not_copied, |app| {
 const CDN: &str = "https://cdn.discordapp.com/";
 const EXPORT: &str = "Export message";
 const DOWNLOAD: &str = "Download all attachments";
-const COPY: &str = "Copy contents";
+const COPY: &str = "Copy File Contents";
 
 fn picks(app: &App, name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("{}-{name}", std::process::id()));
@@ -249,8 +249,7 @@ scenario!(download_keeps_what_worked, |app| {
     app.web_bytes(CDN, 200, b"bytes");
     app.web_bytes("https://cdn.discordapp.com/attachments/9/2/", 404, b"");
     let path = picks(app, "some.zip");
-    row(app, DOWNLOAD)
-        .press(&Message::new(9).file("a.png").file("b.png").file("c.png"));
+    row(app, DOWNLOAD).press(&Message::new(9).file("a.png").file("b.png").file("c.png"));
     assert!(taken(&path).is_some_and(|zip| zip.starts_with(b"PK")));
     assert!(app.toasts()[0].ends_with("1 of 3 files is missing"));
 });
@@ -272,8 +271,7 @@ scenario!(failed_download_leaves_nothing, |app| {
     app.setting("DownloadAllAttachments").switch(true);
     app.web_bytes(CDN, 404, b"");
     let path = picks(app, "gone.png");
-    row(app, DOWNLOAD)
-        .press(&Message::new(9).file("a.png"));
+    row(app, DOWNLOAD).press(&Message::new(9).file("a.png"));
     assert_eq!(taken(&path), None);
     assert_eq!(app.toasts(), ["Could not save the attachments"]);
 });
@@ -291,13 +289,13 @@ scenario!(missing_save_dialog_keeps_the_rest, |app| {
         app.setting(toggle).switch(true);
     }
     assert!(app.stored().contains("can't ask where to save"));
-    assert!(app.action_labeled(COPY).is_beside_files());
+    assert!(app.action_labeled(COPY).is_in_files());
 });
 
 fn copies(app: &App, name: &str, body: &[u8]) {
     app.web_bytes(CDN, 200, body);
     app.action_labeled(COPY)
-        .press_beside(&Message::new(9).file(name), 0);
+        .press_in_file(&Message::new(9).file(name), 0);
 }
 
 scenario!(text_file_is_copied, |app| {
@@ -308,14 +306,32 @@ scenario!(text_file_is_copied, |app| {
         .file("big.txt")
         .sized((1 << 20) + 1);
     let button = app.action_labeled(COPY);
-    assert!(button.is_beside_files());
-    assert!(button.shown_beside(&message, 0));
-    assert!(!button.shown_beside(&message, 1));
-    assert!(!button.shown_beside(&message, 2));
+    let sign = app.action_labeled("File too large to copy");
+    assert!(button.is_in_files() && sign.is_in_files());
+    let shown =
+        [0, 1, 2].map(|file| [&button, &sign].map(|action| action.shown_in_file(&message, file)));
+    assert_eq!(shown, [[true, false], [false, false], [false, true]]);
 
     copies(app, "a.txt", b"hello");
     assert_eq!(app.copied(), ["hello"]);
-    assert_eq!(app.toasts(), ["Copied"]);
+    assert_eq!(app.toasts(), ["Copied to clipboard!"]);
+});
+
+scenario!(copied_file_shows_a_check_mark_for_two_seconds, |app| {
+    app.setting("CopyFileContents").switch(true);
+    let marks = |app: &App| {
+        let done = |tweak: &Tweak| matches!(tweak, Tweak::AttachmentDone(..));
+        app.tweaks().iter().filter(|tweak| done(tweak)).count()
+    };
+    copies(app, "a.txt", b"hello");
+    assert_eq!(marks(app), 1);
+    app.elapse(Duration::from_millis(1_900));
+    assert_eq!(marks(app), 1);
+    app.elapse(Duration::from_millis(200));
+    assert_eq!(marks(app), 0);
+
+    copies(app, "a.txt", b"MZ\0");
+    assert_eq!(marks(app), 0);
 });
 
 scenario!(text_copy_stops_at_the_cap, |app| {
@@ -367,8 +383,7 @@ scenario!(only_cdn_urls_are_fetched, |app| {
     app.setting("DownloadAllAttachments").switch(true);
     copies(app, "a.txt", b"hello");
     let path = picks(app, "cdn.png");
-    row(app, DOWNLOAD)
-        .press(&Message::new(9).file("a.png"));
+    row(app, DOWNLOAD).press(&Message::new(9).file("a.png"));
     let _ = taken(&path);
     assert_eq!(app.fetched().len(), 2);
     assert!(app.fetched().iter().all(|one| one.url.starts_with(CDN)));
@@ -656,7 +671,10 @@ fn comes_back_deleted(app: &App, toggles: [(&str, &'static str); 2], hide: &str)
 
     let page = json!([json_of(&at(60)), json_of(&at(40))]);
     let read: Vec<Value> = app.reads(Read::Messages { channel }, &page);
-    let ids = read.iter().map(|message| &message["id"]).collect::<Vec<_>>();
+    let ids = read
+        .iter()
+        .map(|message| &message["id"])
+        .collect::<Vec<_>>();
     assert_eq!(ids, ["60", "50", "40"], "the logger puts it back");
     app.elapse(Duration::from_secs(1));
     app.took()
@@ -685,28 +703,34 @@ scenario!(hidden_media_stays_hidden_when_deleted_logger_last, beside: LOGGER, |a
     assert!(gone(&taken, 50) && taken.iter().all(|message| message.files().is_empty()));
 });
 
-scenario!(what_returns_after_a_delete_or_an_edit_is_hidden_again, |app| {
-    app.setting("HideMessages").switch(true);
-    app.setting("HideMedia").switch(true);
-    let message = Message::new(50);
-    let media = Message::new(60).file("cat.png");
-    row(app, "Hide message").press(&message);
-    row(app, "Hide media").press(&media);
+scenario!(
+    what_returns_after_a_delete_or_an_edit_is_hidden_again,
+    |app| {
+        app.setting("HideMessages").switch(true);
+        app.setting("HideMedia").switch(true);
+        let message = Message::new(50);
+        let media = Message::new(60).file("cat.png");
+        row(app, "Hide message").press(&message);
+        row(app, "Hide media").press(&media);
 
-    app.gateway(Event::MessageUpdate, &Message::new(60));
-    let _ = app.took();
-    app.elapse(Duration::from_millis(600));
-    let taken = app.took();
-    assert!(gone(&taken, 60), "a file removed by an edit can be put back");
-    assert!(taken.iter().all(|message| message.files().is_empty()));
-
-    for (id, deleted) in [(50, &message), (60, &media)] {
-        app.gateway(Event::MessageDelete, deleted);
+        app.gateway(Event::MessageUpdate, &Message::new(60));
         let _ = app.took();
-        app.elapse(Duration::from_secs(1));
-        assert!(gone(&app.took(), id), "a missed delete can be put back");
+        app.elapse(Duration::from_millis(600));
+        let taken = app.took();
+        assert!(
+            gone(&taken, 60),
+            "a file removed by an edit can be put back"
+        );
+        assert!(taken.iter().all(|message| message.files().is_empty()));
+
+        for (id, deleted) in [(50, &message), (60, &media)] {
+            app.gateway(Event::MessageDelete, deleted);
+            let _ = app.took();
+            app.elapse(Duration::from_secs(1));
+            assert!(gone(&app.took(), id), "a missed delete can be put back");
+        }
     }
-});
+);
 
 scenario!(nothing_is_sent_to_discord, |app| {
     app.setting("HideMessages").switch(true);
@@ -927,7 +951,13 @@ scenario!(buttons_over_messages_keep_one_order, |app| {
         app.event("MESSAGE_CREATE", &replying(80, 50));
         assert_eq!(
             app.hover_bar(&message),
-            ["Hide message", "Hide media", "Jump to reply", "Mention", DOWNLOAD]
+            [
+                "Hide message",
+                "Hide media",
+                "Jump to reply",
+                "Mention",
+                DOWNLOAD
+            ]
         );
         assert_eq!(
             app.hover_bar(&Message::new(51).file("tool.exe")),
@@ -978,7 +1008,13 @@ scenario!(each_button_over_a_message_does_its_own_thing, |app| {
     assert!(app.edited().expect("the media goes").files().is_empty());
     assert_eq!(
         app.hover_bar(&message),
-        ["Hide message", "Show media", "Jump to reply", "Mention", DOWNLOAD],
+        [
+            "Hide message",
+            "Show media",
+            "Jump to reply",
+            "Mention",
+            DOWNLOAD
+        ],
         "Show media takes the place of Hide media"
     );
     press("Show media");

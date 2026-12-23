@@ -66,6 +66,7 @@ enum Hook {
     Download,
     MediaDelete,
     MediaBulk,
+    CopyTooLarge,
 }
 
 #[expect(
@@ -79,7 +80,7 @@ enum Held {
     Colors(Interceptor),
     Save(Action, Switch),
     Download(Action, Switch, Option<Switch>),
-    CopyFile(Action, Option<Switch>),
+    CopyFile(transfer::CopyButton),
     Hiding(hiding::Hooks),
     Replies(replies::Hooks),
     Embeds(Action),
@@ -286,9 +287,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::DownloadAllAttachments => {
             transfer::download_row().map(|(row, switch, bar)| Held::Download(row, switch, bar))
         }
-        Toggle::CopyFileContents => {
-            transfer::copy_button().map(|(row, beside)| Held::CopyFile(row, beside))
-        }
+        Toggle::CopyFileContents => transfer::copy_button().map(Held::CopyFile),
         Toggle::HideMessages => hiding::message_hooks()
             .map(Held::Hiding)
             .map_err(Unavailable),
@@ -661,7 +660,8 @@ module! {
                 Hook::ShowMedia => hiding::media_row_shown(false, message),
                 Hook::JumpToReply => replies::row_shown(message),
                 Hook::ShowEmbed => unfurl::row_shown(message),
-                Hook::CopyFile => transfer::has_text_file(message),
+                Hook::CopyFile => transfer::has_text_file(message, false),
+                Hook::CopyTooLarge => transfer::has_text_file(message, true),
                 Hook::HideMessage | Hook::HideButton => true,
                 Hook::Mention => quick::can_mention(message),
                 _ => false,

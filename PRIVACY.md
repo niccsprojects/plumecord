@@ -55,6 +55,7 @@ When you press something
 - Show embed sends the link you press it for to Discord, which then loads the page behind it
 - GIF shuffle sends a favorite GIF. It reads your favorites from Discord only if none are stored on your PC
 - Quick delete, Show or hide embeds and Mark all as read do what they say
+- Game activity button changes the setting from Activity Privacy, and Discord's app saves it to your account
 - Message click actions deletes your message when you click it while holding Backspace, and pins or reacts to a message if you pick that
 - Logging in to ReviewDB asks Discord to confirm your account
 - The `/debug` command posts your recent Plumecord log, your Windows and Discord version and the list of features you use into the open channel
@@ -66,10 +67,10 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Adding a theme by link contacts the site in the link
 - Installing a plugin by link contacts GitHub or the site in the link. Such a plugin can reach other services if you allow it in the dialog
 - Downloading a voice message opens Discord's file server in your browser
-- Pressing the eye beside a zip downloads that file from Discord's file server to list what is inside. Nothing is saved
+- Pressing the arrow on a zip downloads that file from Discord's file server to list what is inside and to show its texts and pictures. A file is saved only if you press Download there and pick a place
 - Opening Server Info loads the server icon and the avatars it lists from Discord's file server. Everything else in it comes from what Discord already keeps on your PC
 - Pictures in mentions makes Discord load the small profile picture or role icon of whoever a message mentions, from Discord's file server. Which picture it is comes from what Discord already keeps on your PC
-- Pressing the copy button beside a text file downloads that file from Discord's file server and copies its text. Nothing is saved
+- Pressing the copy button under a text file downloads that file from Discord's file server and copies its text. Nothing is saved
 - Download all attachments downloads the files of that message from Discord's file server, after you chose where to save them. Export message saves one message as text. Neither writes anything before you picked a place. Windows treats the saved files as downloads, except on drives that can't store that, such as FAT sticks, and then the message after saving says so
 
 ## What stays on your PC

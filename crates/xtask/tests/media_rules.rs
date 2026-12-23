@@ -2,8 +2,9 @@
 mod files;
 
 use files::{
-    Row, ZIP_CAP, ZipError, bytes_text, gif_alt, is_discords, is_gif, is_zip, json_text, rows,
-    summary, title, zip_entries,
+    ENTRIES, Entry, Folder, OPENED_CAP, Opens, ZIP_CAP, ZipError, file_name, folders, gif_alt,
+    is_discords, is_gif, is_zip, json_text, opening, opens, size_text, title, unpacked,
+    zip_entries,
 };
 use proptest::prelude::*;
 
@@ -121,6 +122,38 @@ fn names(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Row {
+    depth: usize,
+    name: String,
+    size: Option<u64>,
+}
+
+fn row(depth: usize, name: &str, size: Option<u64>) -> Row {
+    Row {
+        depth,
+        name: name.to_owned(),
+        size,
+    }
+}
+
+fn walk(folder: &Folder, entries: &[Entry], depth: usize, rows: &mut Vec<Row>) {
+    for (name, inner) in &folder.folders {
+        rows.push(row(depth, &name.1, None));
+        assert!(folder.at(std::slice::from_ref(name)).is_some());
+        walk(inner, entries, depth + 1, rows);
+    }
+    for (name, at) in &folder.files {
+        rows.push(row(depth, &name.1, Some(entries[*at].size)));
+    }
+}
+
+fn rows(entries: &[Entry]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    walk(&folders(entries), entries, 0, &mut rows);
+    rows
+}
+
 fn shown(bytes: &[u8]) -> Vec<Row> {
     rows(&zip_entries(bytes).unwrap().entries)
 }
@@ -151,7 +184,7 @@ fn some_file() -> impl Strategy<Value = File> {
 
 fn read_all(bytes: &[u8]) {
     if let Ok(listing) = zip_entries(bytes) {
-        assert!(listing.entries.len() <= 1_000);
+        assert!(listing.entries.len() <= ENTRIES);
         let rows = rows(&listing.entries);
         assert!(rows.iter().all(|row| row.depth <= 8));
         assert!(rows.iter().all(|row| row.name.chars().count() <= 121));
@@ -159,7 +192,12 @@ fn read_all(bytes: &[u8]) {
             rows.iter()
                 .all(|row| !row.name.is_empty() && !row.name.chars().any(char::is_control))
         );
-        assert_ne!(summary(&listing), "");
+        for entry in &listing.entries {
+            let _ = opens(entry);
+            if let Some(content) = unpacked(bytes, &listing, entry) {
+                assert!(content.len() <= OPENED_CAP);
+            }
+        }
     }
 }
 
@@ -222,7 +260,6 @@ fn entry_count_is_capped() {
     assert_eq!((exact.entries.len(), exact.more), (1_000, false));
     let over = zip_entries(&zip(&files(1_001))).unwrap();
     assert_eq!((over.entries.len(), over.more), (1_000, true));
-    assert_eq!(summary(&over), "Showing the first 1,000 entries");
 }
 
 #[test]
@@ -274,7 +311,6 @@ fn a_comment_or_bytes_before_the_zip_do_not_hide_it() {
     }
     let empty = zip_entries(&end(0, 0, 0, b"")).unwrap();
     assert_eq!(empty.entries, []);
-    assert_eq!(summary(&empty), "This zip is empty");
 }
 
 #[test]
@@ -285,22 +321,17 @@ fn names_with_dot_dot_are_only_text() {
         file("C:/a\u{202e}gpj.exe", 3),
         file("line\nbreak\0.txt", 4),
     ]);
-    let rows = shown(&bytes)
-        .into_iter()
-        .map(|row| (row.depth, row.name))
-        .collect::<Vec<_>>();
-    let row = |depth, name: &str| (depth, name.to_owned());
     assert_eq!(
-        rows,
+        shown(&bytes),
         [
-            row(0, ".."),
-            row(1, ".."),
-            row(2, "etc"),
-            row(3, "passwd"),
-            row(0, "C:"),
-            row(1, "a\u{fffd}gpj.exe"),
-            row(0, r"..\..\x.exe"),
-            row(0, "line\u{fffd}break\u{fffd}.txt"),
+            row(0, "..", None),
+            row(1, "..", None),
+            row(2, "etc", None),
+            row(3, "passwd", Some(2)),
+            row(2, "x.exe", Some(1)),
+            row(0, "C:", None),
+            row(1, "a\u{fffd}gpj.exe", Some(3)),
+            row(0, "line\u{fffd}break\u{fffd}.txt", Some(4)),
         ]
     );
 }
@@ -315,27 +346,58 @@ fn folders_come_first_and_both_by_name() {
         file("src/bin/", 0),
         file("src/Lib.rs", 20),
     ]);
-    let rows = shown(&bytes);
-    let lines = rows
-        .iter()
-        .map(|row| (row.depth, row.name.as_str(), row.size))
-        .collect::<Vec<_>>();
     assert_eq!(
-        lines,
+        shown(&bytes),
         [
-            (0, "docs", None),
-            (0, "src", None),
-            (1, "bin", None),
-            (1, "Lib.rs", Some(20)),
-            (1, "main.rs", Some(10)),
-            (0, "A.txt", Some(5)),
-            (0, "b.txt", Some(2_048)),
+            row(0, "docs", None),
+            row(0, "src", None),
+            row(1, "bin", None),
+            row(1, "Lib.rs", Some(20)),
+            row(1, "main.rs", Some(10)),
+            row(0, "A.txt", Some(5)),
+            row(0, "b.txt", Some(2_048)),
         ]
     );
-    let listing = zip_entries(&bytes).unwrap();
-    assert_eq!(summary(&listing), "4 files, 2 KB unpacked");
-    let one = zip_entries(&zip(&[file("a", 1)])).unwrap();
-    assert_eq!(summary(&one), "1 file, 1 B unpacked");
+}
+
+#[test]
+fn a_size_reads_like_the_originals() {
+    for (bytes, text) in [
+        (0, "(0 B)"),
+        (1_023, "(1023 B)"),
+        (1_024, "(1.00 KB)"),
+        (1_258_291, "(1.20 MB)"),
+        (3 << 30, "(3072.00 MB)"),
+    ] {
+        assert_eq!(size_text(bytes), text);
+    }
+}
+
+#[test]
+fn only_small_texts_and_pictures_open() {
+    let how =
+        |name: &str, size: u64| opens(&zip_entries(&zip(&[file(name, size)])).unwrap().entries[0]);
+    assert_eq!(how("a/notes.TXT", 5), Some(Opens::Text));
+    assert_eq!(how("a/cat.png", 5), Some(Opens::Picture));
+    for (name, size) in [
+        ("run.exe", 5),
+        ("noextension", 5),
+        ("big.txt", OPENED_CAP as u64 + 1),
+    ] {
+        assert_eq!(how(name, size), None, "{name}");
+    }
+    assert_eq!(file_name("a/b/c.txt"), "c.txt");
+}
+
+#[test]
+fn a_long_text_opens_with_its_beginning() {
+    assert_eq!(opening("one\ntwo"), ("one\ntwo", true));
+    let long = "line\n".repeat(5_000);
+    let (start, all) = opening(&long);
+    assert!(!all && long.starts_with(start) && start.len() < long.len());
+    let wide = "\u{e4}".repeat(500_000);
+    let (start, all) = opening(&wide);
+    assert!(!all && wide.starts_with(start) && start.len() < wide.len());
 }
 
 #[test]
@@ -370,7 +432,7 @@ fn file_name_becomes_words() {
 
 #[test]
 fn a_zip_and_a_gif_are_known_by_name_or_type() {
-    assert_eq!(ZIP_CAP, 25 << 20);
+    assert_eq!(ZIP_CAP, 50 << 20);
     assert!(is_zip("a.ZIP", None) && is_zip("a", Some("application/zip")));
     assert!(!is_zip("zip", None) && !is_zip("a.zip.exe", Some("application/octet-stream")));
     assert!(is_gif("a.gif", None) && is_gif("a", Some("image/gif")));

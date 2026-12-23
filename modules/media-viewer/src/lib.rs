@@ -23,14 +23,59 @@ use gifs::Gifs;
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
     Voice,
     Zip,
     ZipDialog,
     ZipPart,
-    ZipMore,
+    ZipCopy,
+    ZipSave,
     Gif,
+    ZipLink(u32),
+}
+
+impl Hook {
+    const PLAIN: [Self; 7] = [
+        Self::Voice,
+        Self::Zip,
+        Self::ZipDialog,
+        Self::ZipPart,
+        Self::ZipCopy,
+        Self::ZipSave,
+        Self::Gif,
+    ];
+    const FIRST_LINK: u32 = 1 << 16;
+    const LINKS: u32 = 1 << 30;
+}
+
+impl From<Hook> for u32 {
+    fn from(hook: Hook) -> Self {
+        match hook {
+            Hook::Voice => 0,
+            Hook::Zip => 1,
+            Hook::ZipDialog => 2,
+            Hook::ZipPart => 3,
+            Hook::ZipCopy => 4,
+            Hook::ZipSave => 5,
+            Hook::Gif => 6,
+            Hook::ZipLink(link) => Hook::FIRST_LINK + link,
+        }
+    }
+}
+
+impl TryFrom<u32> for Hook {
+    type Error = u32;
+
+    fn try_from(tag: u32) -> Result<Self, u32> {
+        if let Some(link) = tag.checked_sub(Self::FIRST_LINK) {
+            return Ok(Self::ZipLink(link));
+        }
+        Self::PLAIN
+            .into_iter()
+            .find(|&hook| u32::from(hook) == tag)
+            .ok_or(tag)
+    }
 }
 
 #[expect(
@@ -40,7 +85,7 @@ enum Hook {
 enum Held {
     Switch(Switch),
     VoiceRow(Action),
-    Zip(Action, Option<Switch>),
+    Zip(Action, Switch),
     Gifs(Gifs),
     Zoom(String, Switch),
 }
@@ -142,18 +187,12 @@ fn settings() -> Vec<Spec> {
 }
 
 fn zip_button() -> Result<Held, Unavailable> {
-    let action = add_message_action(Hook::Zip.into(), &zip::row()).map_err(|_| {
-        Unavailable::from(
-            "neither the file attachments nor the message menu was found in this Discord build",
-        )
-    })?;
-    let beside = take(&format!("attachment-action-{}", u32::from(Hook::Zip)))
-        .inspect_err(|err| {
-            let line = format!("zip preview: no button beside files, {}", err.name());
-            once(Level::Warn, &line);
-        })
-        .ok();
-    Ok(Held::Zip(action, beside))
+    const MISSING: &str = "the file attachments were not found in this Discord build";
+    let action = add_message_action(Hook::Zip.into(), &zip::row())
+        .map_err(|_| Unavailable::from(MISSING))?;
+    take(&format!("attachment-fold-{}", u32::from(Hook::Zip)))
+        .map(|arrow| Held::Zip(action, arrow))
+        .map_err(|_| MISSING.into())
 }
 
 fn voice_row() -> MessageAction {
@@ -302,12 +341,12 @@ module! {
         }
 
         async fn ui_event(tag: Hook, event: Event, _place: Place) {
-            zip::event(tag, &event);
+            zip::event(tag, &event).await;
         }
 
         async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
             if tag == Hook::Zip {
-                zip::preview(message).await;
+                zip::toggle(message).await;
                 return;
             }
             if let Some(url) = recording(message)

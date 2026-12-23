@@ -106,124 +106,281 @@ scenario!(missing_voice_player_falls_back_to_the_menu_row, |app| {
 });
 
 const ZIP: &str = "https://cdn.discordapp.com/attachments/";
-const PREVIEW: &str = "Preview";
+const PREVIEW: &str = "Preview ZIP";
+const STORED: u16 = 0;
+const DEFLATED: u16 = 8;
+const HELLOS: &[u8] = &[203, 72, 205, 201, 201, 87, 200, 64, 39, 1];
 
-fn zip(names: &[&str]) -> Vec<u8> {
-    let mut list = Vec::new();
-    for name in names {
-        list.extend(b"PK\x01\x02\x14\0\x14\0\0\0\0\0\0\0\0\0\0\0\0\0");
-        list.extend([5, 0, 0, 0, 10, 0, 0, 0]);
-        list.extend(u16::try_from(name.len()).unwrap().to_le_bytes());
-        list.extend([0; 16]);
-        list.extend(name.as_bytes());
-    }
-    let size = u32::try_from(list.len()).unwrap();
-    let count = u16::try_from(names.len()).unwrap();
-    list.extend(b"PK\x05\x06\0\0\0\0");
-    list.extend(count.to_le_bytes());
-    list.extend(count.to_le_bytes());
-    list.extend(size.to_le_bytes());
-    list.extend([0; 6]);
-    list
+struct Packed<'a> {
+    name: &'a str,
+    method: u16,
+    bytes: &'a [u8],
+    size: usize,
 }
 
-scenario!(preview_button_sits_beside_zips_only, |app| {
+fn stored<'a>(name: &'a str, bytes: &'a [u8]) -> Packed<'a> {
+    Packed {
+        name,
+        method: STORED,
+        bytes,
+        size: bytes.len(),
+    }
+}
+
+fn pack(files: &[Packed<'_>]) -> Vec<u8> {
+    let word = |value: usize| u32::try_from(value).unwrap().to_le_bytes();
+    let short = |value: usize| u16::try_from(value).unwrap().to_le_bytes();
+    let (mut out, mut list) = (Vec::new(), Vec::new());
+    for file in files {
+        let sizes = [word(file.bytes.len()), word(file.size)].concat();
+        let start = word(out.len());
+        out.extend(b"PK\x03\x04\x14\0\0\0");
+        out.extend(file.method.to_le_bytes());
+        out.extend([0; 8]);
+        out.extend(&sizes);
+        out.extend(short(file.name.len()));
+        out.extend([0; 2]);
+        out.extend(file.name.as_bytes());
+        out.extend(file.bytes);
+
+        list.extend(b"PK\x01\x02\x14\0\x14\0\0\0");
+        list.extend(file.method.to_le_bytes());
+        list.extend([0; 8]);
+        list.extend(&sizes);
+        list.extend(short(file.name.len()));
+        list.extend([0; 12]);
+        list.extend(start);
+        list.extend(file.name.as_bytes());
+    }
+    let start = out.len();
+    out.extend(&list);
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend(short(files.len()));
+    out.extend(short(files.len()));
+    out.extend(word(list.len()));
+    out.extend(word(start));
+    out.extend([0; 2]);
+    out
+}
+
+fn zip(names: &[&str]) -> Vec<u8> {
+    let files = names.iter().map(|name| stored(name, b"0123456789"));
+    pack(&files.collect::<Vec<_>>())
+}
+
+fn press(app: &App) {
+    app.action_labeled(PREVIEW)
+        .press_in_file(&Message::new(9).file("notes.zip"), 0);
+}
+
+fn texts(app: &App) -> Vec<String> {
+    app.page().texts().into_iter().map(str::to_owned).collect()
+}
+
+fn unfolded(app: &App, answer: &[u8]) -> Vec<String> {
+    app.web_bytes(ZIP, 200, answer);
+    if app.unfolded().is_some() {
+        press(app);
+    }
+    press(app);
+    texts(app)
+}
+
+fn follow(app: &App, label: &str) {
+    let page = app.page();
+    let at = page.buttons().iter().position(|button| *button == label);
+    page.press(at.unwrap_or_else(|| panic!("no link {label} in {:?}", page.buttons())));
+}
+
+scenario!(arrow_shows_in_zips_only, |app| {
     app.setting("ZipPreview").switch(true);
-    let button = app.action_labeled(PREVIEW);
-    assert!(button.is_beside_files());
+    let arrow = app.action_labeled(PREVIEW);
+    assert!(arrow.is_in_files());
     assert!(!app.has_menu_row(MenuTarget::Message, PREVIEW));
 
     let mixed = Message::new(7)
         .file("photo.png")
         .file("Pack.ZIP")
-        .sized(25 << 20)
+        .sized(50 << 20)
         .file("huge.zip")
-        .sized((25 << 20) + 1);
-    let shown = [0, 1, 2].map(|file| button.shown_beside(&mixed, file));
+        .sized((50 << 20) + 1);
+    let shown = [0, 1, 2].map(|file| arrow.shown_in_file(&mixed, file));
     assert_eq!(shown, [false, true, false]);
 
     app.setting("ZipPreview").switch(false);
     assert_eq!(app.tweaks(), []);
 });
 
-scenario!(missing_attachment_card_falls_back_to_the_menu, |app| {
-    app.refuse("attachment-action-1");
+scenario!(missing_card_leaves_the_zip_preview_off, |app| {
+    app.refuse("attachment-fold-1");
     app.setting("ZipPreview").switch(true);
     app.setting("VoiceDownload").switch(true);
-
-    let row = app.action_labeled(PREVIEW);
-    assert!(!row.is_beside_files());
-    assert!(app.has_menu_row(MenuTarget::Message, PREVIEW));
-    assert!(row.shown_on(&Message::new(7).file("a.zip")));
-    assert!(!row.shown_on(&Message::new(8).file("a.txt")));
+    assert!(app.stored().contains("the file attachments were not found"));
+    assert!(!app.has_menu_row(MenuTarget::Message, PREVIEW));
     assert_eq!(app.tweaks(), [Tweak::VoiceDownload]);
 });
 
-scenario!(preview_lists_folders_first, |app| {
+scenario!(card_unfolds_and_folds_without_loading_twice, |app| {
     app.setting("ZipPreview").switch(true);
-    let texts = previewed(app, &zip(&["b.txt", "src/main.rs", "../x.exe"]));
-    assert_eq!(
-        texts,
-        [
-            "3 files, 30 B unpacked",
-            "..",
-            "x.exe",
-            "10 B",
-            "src",
-            "main.rs",
-            "10 B",
-            "b.txt",
-            "10 B",
-        ]
-    );
-    assert_eq!(app.page().title(), "notes.zip");
+    let list = unfolded(app, &zip(&["b.txt", "a.exe", "src/main.rs", "../x.txt"]));
+    assert_eq!(list, ["/", "a.exe", "(10 B)", "(10 B)"]);
+    assert_eq!(app.page().buttons(), ["../", "src/", "b.txt"]);
+    let card = app.unfolded();
+    assert!(card.is_some());
+
+    press(app);
+    assert_eq!(app.unfolded(), None);
+    press(app);
+    assert_eq!(app.unfolded(), card);
+    assert_eq!(texts(app), list);
     assert_eq!(app.fetched().len(), 1);
+
+    app.setting("ZipPreview").switch(false);
+    assert_eq!(app.unfolded(), None);
+});
+
+scenario!(folders_are_walked_by_the_path_line, |app| {
+    app.setting("ZipPreview").switch(true);
+    unfolded(app, &zip(&["a/b/c.txt", "a/d.txt"]));
+    follow(app, "a/");
+    assert_eq!(app.page().buttons(), ["/", "b/", "d.txt"]);
+    assert_eq!(texts(app), ["a/", "(10 B)"]);
+    follow(app, "b/");
+    assert_eq!(app.page().buttons(), ["/", "a", "c.txt"]);
+    assert_eq!(texts(app), ["b/", "(10 B)"]);
+    follow(app, "a");
+    assert_eq!(app.page().buttons(), ["/", "b/", "d.txt"]);
+    follow(app, "/");
+    assert_eq!(app.page().buttons(), ["a/"]);
+});
+
+scenario!(text_file_opens_and_is_copied, |app| {
+    app.setting("ZipPreview").switch(true);
+    let files = [
+        Packed {
+            name: "docs/hello.md",
+            method: DEFLATED,
+            bytes: HELLOS,
+            size: 23,
+        },
+        stored("plain.txt", b"one\ntwo"),
+    ];
+    let moved = [b"MZ stub".as_slice(), &pack(&files)].concat();
+    for zip in [pack(&files), moved] {
+        app.restart();
+        unfolded(app, &zip);
+        follow(app, "plain.txt");
+        assert_eq!(app.page().title(), "plain.txt");
+        assert_eq!(texts(app), ["one\ntwo"]);
+        follow(app, "Copy");
+        assert_eq!(app.copied().last().map(String::as_str), Some("one\ntwo"));
+        app.page().dismiss();
+    }
+});
+
+scenario!(deflated_file_opens, |app| {
+    app.setting("ZipPreview").switch(true);
+    let file = |size| {
+        pack(&[Packed {
+            name: "hello.md",
+            method: DEFLATED,
+            bytes: HELLOS,
+            size,
+        }])
+    };
+    unfolded(app, &file(23));
+    follow(app, "hello.md");
+    assert_eq!(texts(app), ["hello hello hello hello"]);
+    app.page().dismiss();
     assert_eq!(app.toasts(), Vec::<String>::new());
+});
+
+scenario!(picture_opens_and_is_saved, |app| {
+    app.setting("ZipPreview").switch(true);
+    let png = b"\x89PNG\r\n\x1a\nrest".as_slice();
+    let files = [stored("a/cat.png", png), stored("a/fake.png", b"<svg/>")];
+    unfolded(app, &pack(&files));
+    follow(app, "a/");
+    follow(app, "fake.png");
+    assert_eq!(app.toasts(), ["This file could not be opened"]);
+
+    follow(app, "cat.png");
+    let page = app.page();
+    assert_eq!(
+        (page.title(), page.buttons()),
+        ("cat.png", vec!["Download"])
+    );
+    let pictures = page.images();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(
+        phoenix_runtime::own_urls::picture(pictures[0]).as_deref(),
+        Some(png)
+    );
+
+    let path = std::env::temp_dir().join(format!("{}-cat.png", std::process::id()));
+    app.save_to(Some(&path));
+    follow(app, "Download");
+    assert_eq!(std::fs::read(&path).expect("the saved picture"), png);
+    let _ = std::fs::remove_file(path);
+    assert_eq!(app.fetched().len(), 1, "only the zip was loaded");
+    app.page().dismiss();
+});
+
+scenario!(file_larger_than_it_says_does_not_open, |app| {
+    app.setting("ZipPreview").switch(true);
+    let bomb = Packed {
+        name: "hello.md",
+        method: DEFLATED,
+        bytes: HELLOS,
+        size: 4,
+    };
+    unfolded(app, &pack(&[bomb]));
+    follow(app, "hello.md");
+    assert_eq!(app.toasts(), ["This file could not be opened"]);
+    assert!(app.running());
 });
 
 scenario!(long_list_is_drawn_in_parts, |app| {
     app.setting("ZipPreview").switch(true);
-    let names = (0..250).map(|at| format!("{at:03}")).collect::<Vec<_>>();
+    let names = (0..250)
+        .map(|at| format!("{at:03}.txt"))
+        .collect::<Vec<_>>();
     let names = names.iter().map(String::as_str).collect::<Vec<_>>();
     let rows = |app: &App| {
         let page = app.page();
-        page.texts().iter().filter(|text| text.len() == 3).count()
+        page.buttons().iter().filter(|text| text.len() == 7).count()
     };
-    previewed(app, &zip(&names));
+    unfolded(app, &zip(&names));
     assert_eq!(rows(app), 100);
-    app.page().press(0);
+    follow(app, "Show 100 more");
     assert_eq!(rows(app), 200);
-    app.page().press(0);
+    follow(app, "Show 100 more");
     assert_eq!(rows(app), 250);
-    assert_eq!(app.page().buttons(), Vec::<&str>::new());
+    assert_eq!(app.page().buttons().len(), 250);
 });
 
 scenario!(bad_zip_is_named, |app| {
     app.setting("ZipPreview").switch(true);
-    assert_eq!(previewed(app, b"not a zip"), ["This is not a zip file"]);
+    assert_eq!(unfolded(app, b"not a zip"), ["This is not a zip file"]);
     let whole = zip(&["a.txt"]);
-    assert_eq!(previewed(app, &whole[30..]), ["This zip is damaged"]);
+    assert_eq!(unfolded(app, &whole[60..]), ["This zip is damaged"]);
     assert!(app.running());
 });
 
 scenario!(zip_download_stops_at_the_cap, |app| {
     app.setting("ZipPreview").switch(true);
-    let past = vec![0; (25 << 20) + 2];
-    assert_eq!(previewed(app, &past), ["This zip is larger than 25 MB"]);
-    assert_eq!(
-        previewed(app, &past[1..]),
-        ["This zip is larger than 25 MB"]
-    );
-    assert_eq!(previewed(app, &past[2..]), ["This is not a zip file"]);
+    let past = vec![0; (50 << 20) + 2];
+    assert_eq!(unfolded(app, &past), ["This zip is larger than 50 MB"]);
+    assert_eq!(unfolded(app, &past[1..]), ["This zip is larger than 50 MB"]);
+    assert_eq!(unfolded(app, &past[2..]), ["This is not a zip file"]);
     assert!(app.running());
 });
 
 scenario!(failed_download_is_named, |app| {
     app.setting("ZipPreview").switch(true);
     app.web_bytes(ZIP, 404, b"");
-    app.action_labeled(PREVIEW)
-        .press_beside(&Message::new(9).file("gone.zip"), 0);
-    assert_eq!(app.page().texts(), ["This zip could not be downloaded"]);
+    press(app);
+    assert_eq!(texts(app), ["This zip could not be downloaded"]);
 });
 
 const TENOR: &str = "https://tenor.com/view/happy-cat-gif-123";

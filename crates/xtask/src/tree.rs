@@ -35,6 +35,12 @@ impl Plan {
     pub const fn is_empty(&self) -> bool {
         self.writes.is_empty() && self.removes.is_empty()
     }
+
+    fn record(&mut self, file: &str, bytes: &[u8]) {
+        if let Some(entry) = self.patches.iter_mut().find(|entry| entry.file == file) {
+            entry.sha = digest(bytes);
+        }
+    }
 }
 
 pub fn check_name(name: &str) -> Result<(), XtaskError> {
@@ -325,7 +331,7 @@ pub fn export(name: &str) -> Result<(), XtaskError> {
     let (dir, state) = load(name)?;
     let (_, patch_dir, pin) = paths()?;
     let _lock = export_lock()?;
-    let plan = pending(name, &dir, &state)?;
+    let mut plan = pending(name, &dir, &state)?;
     if plan.is_empty() {
         println!("tree {name}: nothing to export");
         return Ok(());
@@ -351,8 +357,9 @@ pub fn export(name: &str) -> Result<(), XtaskError> {
         .collect::<Result<Vec<_>, XtaskError>>()?;
     for (file, bytes) in refreshed(&series, &canonical) {
         let path = patch_dir.join(&file);
-        fs::write(&path, bytes).map_err(io_err(path.display().to_string()))?;
+        fs::write(&path, &bytes).map_err(io_err(path.display().to_string()))?;
         println!("refreshed {file}");
+        plan.record(&file, &bytes);
     }
     save(
         &dir,
@@ -578,5 +585,24 @@ mod tests {
             [("0002-feat-b.patch".to_owned(), b"b at line 287".to_vec())]
         );
         assert_eq!(refreshed(&canonical, &canonical), Vec::new());
+    }
+
+    #[test]
+    fn a_refreshed_patch_does_not_count_as_changed_by_another_task() {
+        let base = [entry("0001-feat-a.patch", "a")];
+        let mut plan = plan(
+            &base,
+            &current(&base),
+            &exported(&[("0001-feat-a.patch", "a\r")]),
+        )
+        .unwrap();
+        plan.record("0001-feat-a.patch", b"a refreshed");
+        assert_eq!(plan.patches, [entry("0001-feat-a.patch", "a refreshed")]);
+        super::plan(
+            &plan.patches,
+            &current(&plan.patches),
+            &exported(&[("0001-feat-a.patch", "a changed")]),
+        )
+        .unwrap();
     }
 }

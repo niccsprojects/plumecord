@@ -187,3 +187,51 @@ fn no_rule_erases_saved_data() {
         .collect();
     assert!(erasing.is_empty(), "these erase saved data: {erasing:?}");
 }
+
+#[test]
+fn message_box_plugins_carry_their_state_and_lists() {
+    let settings = |kind, json: &[u8], plugin: &str| {
+        let setup = parse(kind, Path::new("themes"), json).unwrap();
+        let index = repo_index();
+        let plugins = bundled_off(&index);
+        let plan = plan(
+            &setup,
+            &Target {
+                index: &index,
+                plugins: &plugins,
+                specs: None,
+            },
+        );
+        let file: Value =
+            serde_json::from_slice(&choices(b"{}", &plan, &BTreeSet::new(), &index)).unwrap();
+        file["settings"][plugin].clone()
+    };
+    for (kind, stored, kept) in [
+        (Kind::Vencord, "false", "none"),
+        (Kind::Vencord, "true", "channels"),
+        (Kind::Equicord, r#""none""#, "none"),
+        (Kind::Equicord, r#""restarts""#, "restarts"),
+    ] {
+        let json = format!(
+            r#"{{ "plugins": {{ "SilentMessageToggle": {{ "enabled": true, "persistState": {stored} }} }} }}"#
+        );
+        assert_eq!(
+            settings(kind, json.as_bytes(), "silent-message-toggle"),
+            json!({ "persistState": kept }),
+            "{stored}"
+        );
+    }
+    assert_eq!(
+        settings(
+            Kind::Vencord,
+            br#"{ "plugins": { "NoReplyMention": { "enabled": true, "userList": "7,8", "roleList": "90", "shouldPingListed": false, "inverseShiftReply": true } } }"#,
+            "no-reply-mention",
+        ),
+        json!({
+            "userList": "7,8",
+            "roleList": "90",
+            "shouldPingListed": "never",
+            "inverseShiftReply": true,
+        })
+    );
+}

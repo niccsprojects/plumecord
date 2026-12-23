@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
-pub const ZIP_CAP: usize = 25 << 20;
-const ENTRIES: usize = 1_000;
+pub const ZIP_CAP: usize = 50 << 20;
+pub const ENTRIES: usize = 1_000;
+pub const OPENED_CAP: usize = 10 << 20;
+const SHOWN_LINES: usize = 2_000;
+const SHOWN_LETTERS: usize = 200_000;
 const DEEPEST: usize = 8;
 const NAME_CHARS: usize = 120;
 const END: &[u8] = b"PK\x05\x06";
@@ -13,6 +16,9 @@ const LOCATOR64_BYTES: usize = 20;
 const CENTRAL: &[u8] = b"PK\x01\x02";
 const CENTRAL_BYTES: usize = 46;
 const LOCAL: &[u8] = b"PK\x03\x04";
+const LOCAL_BYTES: usize = 30;
+const STORED: u16 = 0;
+const DEFLATED: u16 = 8;
 const ENCRYPTED: u16 = 1 | 1 << 13;
 const WIDE: u32 = u32::MAX;
 
@@ -22,12 +28,15 @@ pub struct Entry {
     pub size: u64,
     pub compressed: u64,
     pub dir: bool,
+    method: u16,
+    header: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listing {
     pub entries: Vec<Entry>,
     pub more: bool,
+    lead: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +96,7 @@ fn wide_end_record(bytes: &[u8], end: usize) -> Option<usize> {
     (slice(bytes, at, END64.len()) == Some(END64)).then_some(at)
 }
 
-fn directory(bytes: &[u8]) -> Result<&[u8], ZipError> {
+fn directory(bytes: &[u8]) -> Result<(&[u8], u64), ZipError> {
     let Some(end) = end_record(bytes) else {
         return Err(if bytes.starts_with(LOCAL) {
             ZipError::Damaged
@@ -95,18 +104,25 @@ fn directory(bytes: &[u8]) -> Result<&[u8], ZipError> {
             ZipError::NotZip
         });
     };
-    let (stop, size) = wide_end_record(bytes, end).map_or_else(
-        || (end, word(bytes, end + 12).map(u64::from)),
-        |wide| (wide, long(bytes, wide + 40)),
+    let (stop, size, stated) = wide_end_record(bytes, end).map_or_else(
+        || {
+            let field = |at| word(bytes, end + at).map(u64::from);
+            (end, field(12), field(16))
+        },
+        |wide| (wide, long(bytes, wide + 40), long(bytes, wide + 48)),
     );
     size.and_then(|size| usize::try_from(size).ok())
-        .and_then(|size| bytes.get(stop.checked_sub(size)?..stop))
+        .and_then(|size| {
+            let start = stop.checked_sub(size)?;
+            let lead = u64::try_from(start).ok()?.checked_sub(stated?)?;
+            Some((bytes.get(start..stop)?, lead))
+        })
         .ok_or(ZipError::Damaged)
 }
 
-fn wide_sizes(mut extra: &[u8], size: u32, compressed: u32) -> Option<(u64, u64)> {
-    if size != WIDE && compressed != WIDE {
-        return Some((size.into(), compressed.into()));
+fn wide_fields(mut extra: &[u8], narrow: [u32; 3]) -> Option<[u64; 3]> {
+    if !narrow.contains(&WIDE) {
+        return Some(narrow.map(u64::from));
     }
     let field = loop {
         let len = usize::from(short(extra, 2)?);
@@ -125,7 +141,8 @@ fn wide_sizes(mut extra: &[u8], size: u32, compressed: u32) -> Option<(u64, u64)
         at += 8;
         Some(value)
     };
-    Some((wide(size)?, wide(compressed)?))
+    let [size, compressed, header] = narrow;
+    Some([wide(size)?, wide(compressed)?, wide(header)?])
 }
 
 fn entry(rest: &[u8]) -> Option<(Entry, u16, &[u8])> {
@@ -138,24 +155,28 @@ fn entry(rest: &[u8]) -> Option<(Entry, u16, &[u8])> {
     let name = slice(rest, CENTRAL_BYTES, name_len)?;
     let extra = slice(rest, CENTRAL_BYTES + name_len, extra_len)?;
     let next = rest.get(CENTRAL_BYTES + name_len + extra_len + comment_len..)?;
-    let (size, compressed) = wide_sizes(extra, word(rest, 24)?, word(rest, 20)?)?;
+    let narrow = [word(rest, 24)?, word(rest, 20)?, word(rest, 42)?];
+    let [size, compressed, header] = wide_fields(extra, narrow)?;
     let entry = Entry {
         name: String::from_utf8_lossy(name).into_owned(),
         size,
         compressed,
         dir: name.ends_with(b"/"),
+        method: short(rest, 10)?,
+        header,
     };
     Some((entry, short(rest, 8)?, next))
 }
 
 pub fn zip_entries(bytes: &[u8]) -> Result<Listing, ZipError> {
-    let mut rest = directory(bytes)?;
+    let (mut rest, lead) = directory(bytes)?;
     let mut entries = Vec::new();
     while !rest.is_empty() {
         if entries.len() == ENTRIES {
             return Ok(Listing {
                 entries,
                 more: true,
+                lead,
             });
         }
         let (found, flags, next) = entry(rest).ok_or(ZipError::Damaged)?;
@@ -168,41 +189,46 @@ pub fn zip_entries(bytes: &[u8]) -> Result<Listing, ZipError> {
     Ok(Listing {
         entries,
         more: false,
+        lead,
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Row {
-    pub depth: usize,
-    pub name: String,
-    pub size: Option<u64>,
+#[must_use]
+pub fn unpacked(zip: &[u8], listing: &Listing, entry: &Entry) -> Option<Vec<u8>> {
+    let size = usize::try_from(entry.size)
+        .ok()
+        .filter(|&size| size <= OPENED_CAP)?;
+    let header = usize::try_from(listing.lead.checked_add(entry.header)?).ok()?;
+    if slice(zip, header, LOCAL.len()) != Some(LOCAL) {
+        return None;
+    }
+    let names = usize::from(short(zip, header + 26)?) + usize::from(short(zip, header + 28)?);
+    let packed = slice(
+        zip,
+        header + LOCAL_BYTES + names,
+        usize::try_from(entry.compressed).ok()?,
+    )?;
+    let bytes = match entry.method {
+        STORED => packed.to_vec(),
+        DEFLATED => miniz_oxide::inflate::decompress_to_vec_with_limit(packed, size).ok()?,
+        _ => return None,
+    };
+    (bytes.len() == size).then_some(bytes)
 }
 
-type Name = (String, String);
+pub type Name = (String, String);
 
 #[derive(Default)]
-struct Folder {
-    folders: BTreeMap<Name, Self>,
-    files: Vec<(Name, u64)>,
+pub struct Folder {
+    pub folders: BTreeMap<Name, Self>,
+    pub files: Vec<(Name, usize)>,
 }
 
 impl Folder {
-    fn list(self, depth: usize, out: &mut Vec<Row>) {
-        for ((_, name), folder) in self.folders {
-            out.push(Row {
-                depth,
-                name,
-                size: None,
-            });
-            folder.list(depth + 1, out);
-        }
-        let mut files = self.files;
-        files.sort_unstable();
-        out.extend(files.into_iter().map(|((_, name), size)| Row {
-            depth,
-            name,
-            size: Some(size),
-        }));
+    #[must_use]
+    pub fn at(&self, path: &[Name]) -> Option<&Self> {
+        path.iter()
+            .try_fold(self, |folder, part| folder.folders.get(part))
     }
 }
 
@@ -230,19 +256,16 @@ fn shown_name(part: &str) -> Name {
 }
 
 #[must_use]
-pub fn rows(entries: &[Entry]) -> Vec<Row> {
+pub fn folders(entries: &[Entry]) -> Folder {
     let mut root = Folder::default();
-    for entry in entries {
-        let path = entry.name.trim_matches('/');
+    for (at, entry) in entries.iter().enumerate() {
+        let path = entry.name.replace('\\', "/");
         let mut parts = path
+            .trim_matches('/')
             .splitn(DEEPEST + 1, '/')
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>();
-        let file = if entry.dir {
-            None
-        } else {
-            Some(parts.pop().unwrap_or("?"))
-        };
+        let file = (!entry.dir).then(|| parts.pop().unwrap_or("?"));
         let folder = parts
             .into_iter()
             .take(DEEPEST)
@@ -250,46 +273,69 @@ pub fn rows(entries: &[Entry]) -> Vec<Row> {
                 folder.folders.entry(shown_name(part)).or_default()
             });
         if let Some(file) = file {
-            folder.files.push((shown_name(file), entry.size));
+            folder.files.push((shown_name(file), at));
         }
     }
-    let mut out = Vec::new();
-    root.list(0, &mut out);
-    out
+    sort(&mut root);
+    root
+}
+
+fn sort(folder: &mut Folder) {
+    folder.files.sort_unstable();
+    folder.folders.values_mut().for_each(sort);
 }
 
 #[must_use]
-pub fn summary(listing: &Listing) -> String {
-    if listing.more {
-        return "Showing the first 1,000 entries".to_owned();
-    }
-    let files = listing.entries.iter().filter(|entry| !entry.dir);
-    let (count, size) = files.fold((0_usize, 0_u64), |(count, size), entry| {
-        (count + 1, size.saturating_add(entry.size))
-    });
-    match count {
-        0 if listing.entries.is_empty() => "This zip is empty".to_owned(),
-        1 => format!("1 file, {} unpacked", bytes_text(size)),
-        _ => format!("{count} files, {} unpacked", bytes_text(size)),
+#[expect(clippy::cast_precision_loss, reason = "two decimals of a file size")]
+pub fn size_text(bytes: u64) -> String {
+    const KB: u64 = 1 << 10;
+    const MB: u64 = 1 << 20;
+    match bytes {
+        0..KB => format!("({bytes} B)"),
+        KB..MB => format!("({:.2} KB)", bytes as f64 / KB as f64),
+        _ => format!("({:.2} MB)", bytes as f64 / MB as f64),
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opens {
+    Text,
+    Picture,
+}
+
 #[must_use]
-pub fn bytes_text(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
-    let mut unit = 0;
-    let mut scale = 1_u128;
-    while u128::from(bytes) >= scale * 1_024 && unit + 1 < UNITS.len() {
-        scale *= 1_024;
-        unit += 1;
+pub fn opens(entry: &Entry) -> Option<Opens> {
+    const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+    const TEXTS: [&str; 28] = [
+        "c", "cpp", "cs", "css", "csv", "go", "h", "html", "java", "js", "json", "jsx", "log",
+        "lua", "md", "php", "py", "rs", "scss", "sh", "svg", "toml", "ts", "tsx", "txt", "xml",
+        "yaml", "yml",
+    ];
+    if entry.size > OPENED_CAP as u64 || !matches!(entry.method, STORED | DEFLATED) {
+        return None;
     }
-    let whole = (u128::from(bytes) * 10 + scale / 2) / scale;
-    let (whole, tenth) = (whole / 10, whole % 10);
-    if tenth == 0 {
-        format!("{whole} {}", UNITS[unit])
+    let (_, extension) = file_name(&entry.name).rsplit_once('.')?;
+    let extension = extension.to_ascii_lowercase();
+    if PICTURES.contains(&extension.as_str()) {
+        Some(Opens::Picture)
     } else {
-        format!("{whole}.{tenth} {}", UNITS[unit])
+        TEXTS.contains(&extension.as_str()).then_some(Opens::Text)
     }
+}
+
+#[must_use]
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+#[must_use]
+pub fn opening(text: &str) -> (&str, bool) {
+    let lines = text
+        .match_indices('\n')
+        .nth(SHOWN_LINES - 1)
+        .map_or(text.len(), |(at, _)| at);
+    let end = text.floor_char_boundary(lines.min(SHOWN_LETTERS));
+    (&text[..end], end == text.len())
 }
 
 fn decoded(text: &str) -> Option<String> {

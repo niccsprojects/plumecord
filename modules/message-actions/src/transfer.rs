@@ -6,6 +6,7 @@ use crate::files::{
     Contact, NOT_TEXT, TEXT_CAP, TOO_LARGE, contact_list, is_discords, is_text, text_of,
 };
 use crate::sunbird::plugin::entities::Message;
+use crate::sunbird::plugin::host::sleep;
 use crate::sunbird::plugin::http::{FetchError, Method, Request, fetch};
 use crate::sunbird::plugin::log::Level;
 use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
@@ -21,6 +22,20 @@ const NO_MENU: &str = "the message menu was not found in this Discord build";
 const NO_DIALOG: &str = "Plumecord can't ask where to save a file on this system";
 const NOT_DOWNLOADED: &str = "This file could not be downloaded";
 const NO_FRIENDS: &str = "Discord has no friends list on this PC right now";
+
+const DONE_MS: u32 = 2_000;
+
+pub struct CopyButton {
+    _copy: Action,
+    _placed: Option<Switch>,
+    _too_large: Option<(Action, Switch)>,
+}
+
+struct TextFile {
+    id: Option<u64>,
+    url: String,
+    too_large: bool,
+}
 
 thread_local! {
     static EVERY: RefCell<Option<Switch>> = const { RefCell::new(None) };
@@ -79,21 +94,34 @@ pub fn download_row() -> Result<(Action, Switch, Option<Switch>), Unavailable> {
     Ok((action, switch, in_hover_bar(Hook::Download)))
 }
 
-pub fn copy_button() -> Result<(Action, Option<Switch>), Unavailable> {
-    let row = row("Copy contents", Some("Copy"));
+pub fn copy_button() -> Result<CopyButton, Unavailable> {
+    let row = self::row("Copy File Contents", Some("Copy"));
     let action = add_message_action(Hook::CopyFile.into(), &row).map_err(|_| {
         Unavailable::from(
             "neither the file attachments nor the message menu was found in this Discord build",
         )
     })?;
-    let beside = take(&format!("attachment-action-{}", u32::from(Hook::CopyFile))).ok();
-    if beside.is_none() {
+    let placed = in_preview(Hook::CopyFile);
+    if placed.is_none() {
         say_once(
             Level::Warn,
-            "copy file: no button beside files, it is in the menu",
+            "copy file: no button in text previews, it is in the menu",
         );
     }
-    Ok((action, beside))
+    let too_large = placed.as_ref().and_then(|_| {
+        let sign = self::row("File too large to copy", Some("Deny"));
+        let sign = add_message_action(Hook::CopyTooLarge.into(), &sign).ok()?;
+        Some((sign, in_preview(Hook::CopyTooLarge)?))
+    });
+    Ok(CopyButton {
+        _copy: action,
+        _placed: placed,
+        _too_large: too_large,
+    })
+}
+
+fn in_preview(hook: Hook) -> Option<Switch> {
+    take(&format!("attachment-action-{}", u32::from(hook))).ok()
 }
 
 pub fn sync() {
@@ -108,7 +136,7 @@ pub fn sync() {
     });
 }
 
-fn text_file(message: &Message) -> Option<String> {
+fn text_file(message: &Message) -> Option<TextFile> {
     let sizes = items(&message.json(), "attachments");
     message
         .attachments()
@@ -120,13 +148,16 @@ fn text_file(message: &Message) -> Option<String> {
                 .get(at)
                 .and_then(|file| file.get("size")?.unsigned())
                 .unwrap_or(0);
-            (size <= TEXT_CAP as u64 && is_text(&file.filename()?, file.content_type().as_deref()))
-                .then_some(url)
+            is_text(&file.filename()?, file.content_type().as_deref()).then(|| TextFile {
+                id: file.id(),
+                url,
+                too_large: size > TEXT_CAP as u64,
+            })
         })
 }
 
-pub fn has_text_file(message: &Message) -> bool {
-    text_file(message).is_some()
+pub fn has_text_file(message: &Message, too_large: bool) -> bool {
+    text_file(message).is_some_and(|file| file.too_large == too_large)
 }
 
 async fn download(url: String) -> Result<String, &'static str> {
@@ -148,7 +179,7 @@ async fn download(url: String) -> Result<String, &'static str> {
 }
 
 pub async fn copy_text_file(message: &Message) {
-    let Some(url) = text_file(message) else {
+    let Some(TextFile { id, url, .. }) = text_file(message) else {
         toast(NOT_TEXT);
         return;
     };
@@ -161,8 +192,18 @@ pub async fn copy_text_file(message: &Message) {
     match text {
         Ok(text) => {
             copy(&text);
-            toast("Copied");
+            toast("Copied to clipboard!");
             say_once(Level::Info, "copy file: copied a file, told once");
+            let done = id.and_then(|id| {
+                take(&format!(
+                    "attachment-done-{}-{id}",
+                    u32::from(Hook::CopyFile)
+                ))
+                .ok()
+            });
+            if done.is_some() {
+                sleep(DONE_MS).await;
+            }
         }
         Err(why) => {
             say_once(Level::Info, "copy file: refused a file, told once");

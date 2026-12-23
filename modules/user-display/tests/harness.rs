@@ -54,6 +54,21 @@ scenario!(clients_show_after_names_in_their_own_colors, |app| {
     assert!(colors(app, Decoration::MemberName, HER).is_empty());
 });
 
+scenario!(icons_in_messages_say_what_they_are, |app| {
+    app.setting("PlatformIndicators").switch(true);
+    person(app, HER, false);
+    status(app, HER, &json!({ "embedded": "online" }));
+    colors(app, Decoration::AuthorName, HER);
+    let named = |place| {
+        app.decorations(place, HER)
+            .iter()
+            .map(|drawn| drawn.text())
+            .collect::<String>()
+    };
+    assert_eq!(named(Decoration::AuthorName), "Embedded (Console or Game)");
+    assert_eq!(named(Decoration::MemberName), "");
+});
+
 scenario!(bots_and_strangers_show_nothing, |app| {
     app.setting("PlatformIndicators").switch(true);
     person(app, BOT, true);

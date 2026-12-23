@@ -115,8 +115,8 @@ module! {
             }
         }
 
-        fn render(_tag: Hook, id: u64) -> Option<Rendered> {
-            platforms::render(id)
+        fn render(tag: Hook, id: u64) -> Option<Rendered> {
+            platforms::render(tag, id)
         }
 
         async fn deferred(_tag: Hook, _id: u64) {

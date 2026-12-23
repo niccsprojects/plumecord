@@ -29,24 +29,45 @@ const EVENTS: [(Hook, &str); 9] = [
     (Hook::Sessions, "SESSIONS_REPLACE"),
 ];
 
-const fn art(client: Client) -> &'static str {
+const fn shape(client: Client) -> &'static str {
     match client {
         Client::Desktop => {
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3 -3 30 30"><path d="M4.5 3h15A2.5 2.5 0 0 1 22 5.5v9a2.5 2.5 0 0 1-2.5 2.5H13v2h3.5v2h-9v-2H11v-2H4.5A2.5 2.5 0 0 1 2 14.5v-9A2.5 2.5 0 0 1 4.5 3zM4 5.5v9a.5.5 0 0 0 .5.5h15a.5.5 0 0 0 .5-.5v-9a.5.5 0 0 0-.5-.5h-15a.5.5 0 0 0-.5.5z"/></svg>"#
+            r#"<path d="M4.5 3h15A2.5 2.5 0 0 1 22 5.5v9a2.5 2.5 0 0 1-2.5 2.5H13v2h3.5v2h-9v-2H11v-2H4.5A2.5 2.5 0 0 1 2 14.5v-9A2.5 2.5 0 0 1 4.5 3zM4 5.5v9a.5.5 0 0 0 .5.5h15a.5.5 0 0 0 .5-.5v-9a.5.5 0 0 0-.5-.5h-15a.5.5 0 0 0-.5.5z"/>"#
         }
         Client::Web => {
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3 -3 30 30"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 1 1 0-20zM12 4a8 8 0 1 0 0 16 8 8 0 1 0 0-16zM12 3a5 9 0 1 1 0 18 5 9 0 1 1 0-18zM12 5a3 7 0 1 0 0 14 3 7 0 1 0 0-14zM3 11h18v2H3z"/></svg>"#
+            r#"<path d="M12 2a10 10 0 1 1 0 20 10 10 0 1 1 0-20zM12 4a8 8 0 1 0 0 16 8 8 0 1 0 0-16zM12 3a5 9 0 1 1 0 18 5 9 0 1 1 0-18zM12 5a3 7 0 1 0 0 14 3 7 0 1 0 0-14zM3 11h18v2H3z"/>"#
         }
         Client::Mobile => {
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-438 -188 1876 1876"><path d="M188 0H812A188 188 0 0 1 1000 188V1312A188 188 0 0 1 812 1500H188A188 188 0 0 1 0 1312V188A188 188 0 0 1 188 0zM156 281V1094H844V281zM312 1250V1344H688V1250z"/></svg>"#
+            r#"<path d="M188 0H812A188 188 0 0 1 1000 188V1312A188 188 0 0 1 812 1500H188A188 188 0 0 1 0 1312V188A188 188 0 0 1 188 0zM156 281V1094H844V281zM312 1250V1344H688V1250z"/>"#
         }
         Client::Embedded => {
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3 -3 30 30"><path d="M7.8 4.5a6.3 6.3 0 0 0-6.1 4.9L.4 16.1a3.2 3.2 0 0 0 5.5 2.9l2.9-3h6.4l2.9 3a3.2 3.2 0 0 0 5.5-2.9l-1.3-6.7a6.3 6.3 0 0 0-6.1-4.9zM6.8 7h2.1v2.3h2.3v2.1H8.9v2.3H6.8v-2.3H4.5V9.3h2.3zM13.4 11.6a1.5 1.5 0 1 1 3 0 1.5 1.5 0 1 1-3 0zM16.8 8.6a1.5 1.5 0 1 1 3 0 1.5 1.5 0 1 1-3 0z"/></svg>"#
+            r#"<path d="M7.8 4.5a6.3 6.3 0 0 0-6.1 4.9L.4 16.1a3.2 3.2 0 0 0 5.5 2.9l2.9-3h6.4l2.9 3a3.2 3.2 0 0 0 5.5-2.9l-1.3-6.7a6.3 6.3 0 0 0-6.1-4.9zM6.8 7h2.1v2.3h2.3v2.1H8.9v2.3H6.8v-2.3H4.5V9.3h2.3zM13.4 11.6a1.5 1.5 0 1 1 3 0 1.5 1.5 0 1 1-3 0zM16.8 8.6a1.5 1.5 0 1 1 3 0 1.5 1.5 0 1 1-3 0z"/>"#
         }
         Client::Vr => {
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3 -3 30 30"><path d="M6 6h12a5 5 0 0 1 5 5v3a5 5 0 0 1-5 5h-1.3a3 3 0 0 1-2.4-1.2l-1.5-2a1 1 0 0 0-1.6 0l-1.5 2A3 3 0 0 1 7.3 19H6a5 5 0 0 1-5-5v-3a5 5 0 0 1 5-5zM5.5 11.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0zM14.5 11.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0z"/></svg>"#
+            r#"<path d="M6 6h12a5 5 0 0 1 5 5v3a5 5 0 0 1-5 5h-1.3a3 3 0 0 1-2.4-1.2l-1.5-2a1 1 0 0 0-1.6 0l-1.5 2A3 3 0 0 1 7.3 19H6a5 5 0 0 1-5-5v-3a5 5 0 0 1 5-5zM5.5 11.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0zM14.5 11.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0z"/>"#
         }
     }
+}
+
+const fn name(client: Client) -> &'static str {
+    match client {
+        Client::Desktop => "Desktop",
+        Client::Web => "Web",
+        Client::Mobile => "Mobile",
+        Client::Embedded => "Embedded (Console or Game)",
+        Client::Vr => "VR",
+    }
+}
+
+fn art(client: Client, message: bool) -> String {
+    let view = match (client, message) {
+        (Client::Mobile, false) => "-250 0 1500 1500",
+        (Client::Mobile, true) => "-470 -220 1940 1940",
+        (_, false) => "0 0 24 24",
+        (_, true) => "-1.2 -1.2 26.4 26.4",
+    };
+    let shape = shape(client);
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view}">{shape}</svg>"#)
 }
 
 #[derive(Default)]
@@ -308,7 +329,8 @@ pub fn event(tag: Hook, payload: &Payload) {
     });
 }
 
-pub fn render(user: u64) -> Option<Rendered> {
+pub fn render(tag: Hook, user: u64) -> Option<Rendered> {
+    let message = tag == Hook::Authors;
     let clients = STATE.with_borrow_mut(|state| {
         if state.me == Some(user) {
             return state.sessions.of(user);
@@ -327,10 +349,14 @@ pub fn render(user: u64) -> Option<Rendered> {
     let pieces = clients
         .shown()
         .map(|(client, dot)| Piece {
-            text: String::new(),
+            text: if message {
+                name(client).to_owned()
+            } else {
+                String::new()
+            },
             color: Some(dot.argb()),
             icons: vec![Glyph {
-                art: GlyphArt::Svg(art(client).to_owned()),
+                art: GlyphArt::Svg(art(client, message)),
                 color: Some(dot.argb()),
                 uri: None,
             }],
