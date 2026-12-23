@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::links::{MessageLink, message_links, quoted, without_outside_links};
-use crate::previews::{self, Original, Place, Want, items, say_once, text, unsigned};
+use crate::links::{MessageLink, Place, message_links, quoted, without_outside_links};
+use crate::previews::{self, Original, Want, items, say_once, text, unsigned};
 use crate::rules::tip;
 use crate::sunbird::plugin::gateway::GatewayError;
 use crate::sunbird::plugin::host::defer;
@@ -347,7 +347,7 @@ pub fn loaded(link: &MessageLink, original: &Original, place: &Place) {
                 let tip = tip(
                     &linked.author,
                     &linked.content,
-                    linked.files,
+                    linked.files + linked.pictures.len(),
                     &original.names,
                 );
                 state.tips.insert(link.message, tip);

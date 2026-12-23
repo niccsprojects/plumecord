@@ -16,7 +16,7 @@ mod logger_rules;
 use actions::{Activity, Person, Row};
 use blocklog::{BlockLog, FLUSH_MS, KEPT, Kind, WHAT_MAX, link_note};
 use faces::{Emoji, Known as Reactors, emoji_in};
-use links::{Access, Linked, ListMode, MessageLink, Overwrite, Picture};
+use links::{Access, Linked, ListMode, MessageLink, Overwrite, Picture, Place};
 use local::{
     Hidden, MAX_HIDDEN, MAX_LINKS, Seen, Spot, bare_links, first_reply, label, mentioned, place_in,
 };
@@ -706,7 +706,6 @@ fn finds_links_on_every_discord_host() {
         "https://discord.com/channels/0/2/3",
         "https://discord.com/channels/1/2/99999999999999999999999",
         "https://discord.com/channels/../2/3",
-        "http://discord.com/channels/1/2/3",
         "https://discord.com.evil.example/channels/1/2/3",
         "https://me@discord.com/channels/1/2/3",
         "https://cdn.discordapp.com/channels/1/2/3",
@@ -726,6 +725,26 @@ fn angle_bracket_links_are_skipped() {
     );
     assert_eq!(
         links::message_links("[here](https://discord.com/channels/1/2/3)"),
+        [link(Some(1), 2, 3)]
+    );
+}
+
+#[test]
+fn links_in_code_are_skipped_but_not_in_spoilers() {
+    for text in [
+        "`https://discord.com/channels/1/2/3`",
+        "```\nhttps://discord.com/channels/1/2/3\n```",
+    ] {
+        assert_eq!(links::message_links(text), [], "{text}");
+    }
+    for text in [
+        "||https://discord.com/channels/1/2/3||",
+        "http://discord.com/channels/1/2/3",
+    ] {
+        assert_eq!(links::message_links(text), [link(Some(1), 2, 3)], "{text}");
+    }
+    assert_eq!(
+        links::message_links("a ` b https://discord.com/channels/1/2/3"),
         [link(Some(1), 2, 3)]
     );
 }
@@ -880,16 +899,27 @@ fn what_is_unknown_is_not_readable() {
     }));
 }
 
+fn embeds(linked: &Linked, title: &str) -> Vec<serde_json::Value> {
+    let place = Place {
+        title: title.to_owned(),
+        ..Place::default()
+    };
+    links::embeds_json(&link(Some(1), 2, 3), linked, &place)
+        .iter()
+        .map(|embed| serde_json::from_str(embed).unwrap())
+        .collect()
+}
+
 #[test]
 fn embed_keeps_discords_description_limit() {
-    let long = embed(
+    let long = embeds(
         &Linked {
             content: "\u{e4}".repeat(5_000),
             ..Linked::default()
         },
-        None,
+        "",
     );
-    let text = long["description"].as_str().unwrap();
+    let text = long[0]["description"].as_str().unwrap();
     assert_eq!(text.chars().count(), links::DESCRIPTION_MAX);
 }
 
@@ -927,16 +957,21 @@ fn previews_never_link_outside_discord() {
     ] {
         assert_eq!(links::without_outside_links(kept), kept);
     }
-    let shown = embed(
+    let shown = embeds(
         &Linked {
             author: "https://evil.example".to_owned(),
             content: "https://evil.example/a".to_owned(),
+            embeds: vec!["https://evil.example/b".to_owned()],
             ..Linked::default()
         },
-        Some("http://evil.example"),
-    )
-    .to_string();
-    assert!(!shown.contains("//evil"), "{shown}");
+        "http://evil.example",
+    );
+    assert!(
+        shown
+            .iter()
+            .all(|embed| !embed.to_string().contains("//evil")),
+        "{shown:?}"
+    );
 }
 
 #[test]
@@ -962,6 +997,56 @@ fn pictures_load_only_through_discord() {
         links::discord_media(None, some("http://cdn.discordapp.com/a")),
         None
     );
+}
+
+#[test]
+fn embed_says_where_who_what_and_when() {
+    let picture = |name: &str| Picture {
+        url: format!("https://cdn.discordapp.com/attachments/2/9/{name}.png?ex=1&is=2"),
+        proxy_url: format!("https://media.discordapp.net/attachments/2/9/{name}.png"),
+        width: Some(400),
+        height: Some(300),
+    };
+    let linked = Linked {
+        author: "A \"quoted\" name".to_owned(),
+        content: "back\\slash\nline\u{2028}</script>".to_owned(),
+        files: 1,
+        pictures: vec![picture("a"), picture("b")],
+        timestamp: Some("2026-12-22T10:00:00.000000+00:00".to_owned()),
+        ..Linked::default()
+    };
+    let shown = embeds(&linked, "Server - #general");
+    assert_eq!(shown.len(), 2, "one more for the second picture");
+    let first = &shown[0];
+    assert_eq!(first["type"], "rich");
+    assert_eq!(first["url"], "https://discord.com/channels/1/2/3");
+    assert_eq!(first["author"]["name"], "Server - #general");
+    assert_eq!(first["author"]["url"], first["url"]);
+    let text = first["description"].as_str().unwrap();
+    assert!(text.starts_with("**A \"quoted\" name**\n"), "{text}");
+    assert!(text.contains(&linked.content), "{text}");
+    assert_eq!(first["image"]["width"], 400);
+    assert_eq!(first["timestamp"], linked.timestamp.as_deref().unwrap());
+    assert!(first.get("color").is_none());
+    for (embed, picture) in shown.iter().zip(&linked.pictures) {
+        assert_eq!(embed["url"], first["url"], "one address joins the pictures");
+        assert_eq!(embed["image"]["url"], picture.url.as_str());
+    }
+
+    let empty = &embeds(&Linked::default(), "Direct Message")[0];
+    assert!(empty["description"].as_str().unwrap().ends_with("No text"));
+    assert!(empty.get("image").is_none());
+    assert!(empty.get("timestamp").is_none());
+
+    let files = |files| {
+        let linked = Linked {
+            files,
+            ..Linked::default()
+        };
+        embeds(&linked, "")[0]["description"].clone()
+    };
+    assert!(files(1).as_str().unwrap().ends_with("\n1 file"));
+    assert!(files(3).as_str().unwrap().ends_with("\n3 files"));
 }
 
 const fn spot(id: u64) -> Spot {

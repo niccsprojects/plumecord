@@ -10,6 +10,7 @@ pub const DISCORD_HOSTS: [&str; 4] = [
 pub const MOST_LINKS: usize = 5;
 pub const DESCRIPTION_MAX: usize = 4_096;
 const NAME_MAX: usize = 256;
+const MOST_PICTURES: usize = 10;
 const SCHEME: &str = "https://";
 const ID_DIGITS: usize = 20;
 
@@ -45,7 +46,10 @@ impl MessageLink {
     }
 
     fn parse(url: &str) -> Option<Self> {
-        let (host, path) = url.strip_prefix(SCHEME)?.split_once('/')?;
+        let address = url
+            .strip_prefix(SCHEME)
+            .or_else(|| url.strip_prefix("http://"))?;
+        let (host, path) = address.split_once('/')?;
         let path = path.split(['?', '#']).next()?.strip_prefix("channels/")?;
         let mut parts = path.split('/');
         let guild = match parts.next()? {
@@ -124,15 +128,19 @@ fn address(text: &str) -> &str {
         .trim_end_matches(['.', ',', '!', '?', ';', ':', ']', '\'', '*', '~', '_'])
 }
 
+fn code(text: &str) -> Vec<Range<usize>> {
+    covered(text)
+        .into_iter()
+        .filter(|span| text[span.start..].starts_with('`'))
+        .collect()
+}
+
 #[must_use]
 pub fn normalize(text: &str) -> Option<String> {
     if !text.contains("/channels/") {
         return None;
     }
-    let code = covered(text)
-        .into_iter()
-        .filter(|span| text[span.start..].starts_with('`'))
-        .collect::<Vec<_>>();
+    let code = code(text);
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
     for (start, _) in text.match_indices(SCHEME) {
@@ -157,10 +165,10 @@ pub fn message_links(text: &str) -> Vec<MessageLink> {
     if !text.contains("/channels/") {
         return found;
     }
-    let covered = covered(text);
-    for (start, _) in text.match_indices(SCHEME) {
+    let code = code(text);
+    for (start, _) in text.match_indices("http") {
         let hidden = text[..start].ends_with(|c: char| c == '<' || c.is_alphanumeric())
-            || covered.iter().any(|span| span.contains(&start));
+            || code.iter().any(|span| span.contains(&start));
         if hidden {
             continue;
         }
@@ -266,11 +274,18 @@ pub struct Picture {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Linked {
     pub author: String,
-    pub avatar: Option<String>,
     pub content: String,
     pub files: usize,
-    pub picture: Option<Picture>,
+    pub pictures: Vec<Picture>,
+    pub embeds: Vec<String>,
     pub timestamp: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    pub title: String,
+    pub icon: Option<String>,
+    pub age_restricted: bool,
 }
 
 fn discord_address(rest: &str) -> bool {
@@ -335,6 +350,18 @@ pub fn discord_media(url: Option<String>, proxy_url: Option<String>) -> Option<(
 }
 
 #[must_use]
+pub fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '*' | '_' | '~' | '`' | '|' | '<' | '[') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[must_use]
 pub fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -361,34 +388,38 @@ fn object(fields: &[(&str, Option<String>)]) -> String {
 }
 
 fn description(linked: &Linked) -> String {
-    let content = without_outside_links(&linked.content);
-    let content = content.trim();
-    if !content.is_empty() {
-        return content.chars().take(DESCRIPTION_MAX).collect();
-    }
-    match linked.files {
-        0 => "No text".to_owned(),
-        1 => "1 file".to_owned(),
-        files => format!("{files} files"),
-    }
-}
-
-#[must_use]
-pub fn embed_json(link: &MessageLink, linked: &Linked, channel: Option<&str>) -> String {
-    let text = |text: &str| Some(quoted(text));
-    let optional = |text: &Option<String>| text.as_deref().map(quoted);
-    let url = link.url();
     let name = without_outside_links(&linked.author)
         .chars()
         .take(NAME_MAX)
         .collect::<String>();
+    let mut parts = vec![format!("**{}**", plain(name.trim()))];
+    parts.extend(
+        std::iter::once(&linked.content)
+            .chain(&linked.embeds)
+            .map(|text| without_outside_links(text).trim().to_owned())
+            .filter(|text| !text.is_empty()),
+    );
+    match linked.files {
+        0 if parts.len() == 1 && linked.pictures.is_empty() => parts.push("No text".to_owned()),
+        0 => {}
+        1 => parts.push("1 file".to_owned()),
+        files => parts.push(format!("{files} files")),
+    }
+    parts.join("\n").chars().take(DESCRIPTION_MAX).collect()
+}
+
+#[must_use]
+pub fn embeds_json(link: &MessageLink, linked: &Linked, place: &Place) -> Vec<String> {
+    let text = |text: &str| Some(quoted(text));
+    let optional = |text: &Option<String>| text.as_deref().map(quoted);
+    let url = link.url();
     let author = object(&[
-        ("name", text(&name)),
+        ("name", text(&without_outside_links(&place.title))),
         ("url", text(&url)),
-        ("icon_url", optional(&linked.avatar)),
-        ("proxy_icon_url", optional(&linked.avatar)),
+        ("icon_url", optional(&place.icon)),
+        ("proxy_icon_url", optional(&place.icon)),
     ]);
-    let image = linked.picture.as_ref().map(|picture| {
+    let mut images = linked.pictures.iter().take(MOST_PICTURES).map(|picture| {
         object(&[
             ("url", text(&picture.url)),
             ("proxy_url", text(&picture.proxy_url)),
@@ -396,19 +427,22 @@ pub fn embed_json(link: &MessageLink, linked: &Linked, channel: Option<&str>) ->
             ("height", picture.height.map(|height| height.to_string())),
         ])
     });
-    let place = channel.map_or_else(
-        || "Direct message".to_owned(),
-        |name| format!("#{}", without_outside_links(name)),
-    );
-    object(&[
+    let first = object(&[
         ("type", text("rich")),
         ("url", text(&url)),
         ("author", Some(author)),
         ("description", text(&description(linked))),
-        ("image", image),
+        ("image", images.next()),
         ("timestamp", optional(&linked.timestamp)),
-        ("footer", Some(object(&[("text", text(&place))]))),
-    ])
+    ]);
+    let more = images.map(|image| {
+        object(&[
+            ("type", text("rich")),
+            ("url", text(&url)),
+            ("image", Some(image)),
+        ])
+    });
+    std::iter::once(first).chain(more).collect()
 }
 
 #[must_use]

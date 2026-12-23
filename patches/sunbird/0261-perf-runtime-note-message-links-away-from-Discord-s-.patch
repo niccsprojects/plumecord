@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:24:19 +0100
+Subject: [PATCH] perf(runtime): note message links away from Discord's thread
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime/src/vouches.rs      | 239 ++++++++++++++++++++++++++++-
+ crates/runtime/src/wasm/imports.rs |  19 +++
+ 2 files changed, 251 insertions(+), 7 deletions(-)
+
+diff --git a/crates/runtime/src/vouches.rs b/crates/runtime/src/vouches.rs
+index 2423ce05..676518ab 100644
+--- a/crates/runtime/src/vouches.rs
++++ b/crates/runtime/src/vouches.rs
+@@ -10,10 +10,22 @@ use std::{
+       PathBuf,
+    },
+    sync::{
++      Arc,
++      LazyLock,
+       Mutex,
+       MutexGuard,
+       PoisonError,
+       TryLockError,
++      atomic::{
++         AtomicBool,
++         AtomicUsize,
++         Ordering,
++      },
++      mpsc::{
++         self,
++         Receiver,
++         Sender,
++      },
+    },
+    thread,
+    time::{
+@@ -47,6 +59,7 @@ use crate::{
+    wasm::{
+       endpoint,
+       imports,
++      session,
+    },
+ };
+ 
+@@ -56,6 +69,7 @@ const KEEP: u64 = 30 * DAY;
+ const DAY: u64 = 86_400_000;
+ const SAVE_AFTER: Duration = Duration::from_secs(30);
+ const EXIT_WAIT: Duration = Duration::from_millis(250);
++const WAITING: usize = 4_096;
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ struct Vouch {
+@@ -87,7 +101,7 @@ impl Vouch {
+ 
+ #[derive(Default)]
+ struct Book {
+-   messages: BTreeMap<u64, Vouch>,
++   messages: BTreeMap<u64, Arc<Vouch>>,
+    by_age:   BTreeSet<(u64, u64)>,
+    bytes:    usize,
+    dirty:    bool,
+@@ -114,7 +128,7 @@ impl Book {
+       self.remove(id);
+       self.bytes += vouch.cost(id);
+       self.by_age.insert((vouch.at, id));
+-      self.messages.insert(id, vouch);
++      self.messages.insert(id, Arc::new(vouch));
+    }
+ 
+    fn remove(&mut self, id: u64) {
+@@ -132,7 +146,7 @@ impl Book {
+             {
+                return;
+             }
+-            let mut vouch = known.clone();
++            let mut vouch = Vouch::clone(known);
+             let grew = found
+                .urls
+                .into_iter()
+@@ -194,6 +208,71 @@ static BOOKS: Mutex<Books> = Mutex::new(Books {
+ });
+ static WRITING: Mutex<()> = Mutex::new(());
+ 
++enum Arrived {
++   SignedIn {
++      store: usize,
++      user:  u64,
++   },
++   Message {
++      store: usize,
++      json:  String,
++   },
++   Page {
++      account: u64,
++      channel: u64,
++      body:    Vec<u8>,
++   },
++}
++
++type Queue = (Sender<Arrived>, Mutex<Receiver<Arrived>>);
++
++static ARRIVED: LazyLock<Queue> = LazyLock::new(|| {
++   let (sender, receiver) = mpsc::channel();
++   (sender, Mutex::new(receiver))
++});
++static WAITS: AtomicUsize = AtomicUsize::new(0);
++static DUE: AtomicBool = AtomicBool::new(false);
++
++fn hand_over(arrived: Arrived) {
++   if WAITS.fetch_add(1, Ordering::AcqRel) >= WAITING
++      && !matches!(arrived, Arrived::SignedIn { .. })
++   {
++      WAITS.fetch_sub(1, Ordering::AcqRel);
++      return;
++   }
++   let _ = ARRIVED.0.send(arrived);
++}
++
++fn note_soon() {
++   let Some(exec) = session::exec() else {
++      catch_up();
++      return;
++   };
++   if !DUE.swap(true, Ordering::AcqRel) {
++      exec.after(Duration::ZERO, Box::new(catch_up));
++   }
++}
++
++fn catch_up() {
++   let arrived = lock(&ARRIVED.1);
++   DUE.store(false, Ordering::Release);
++   while let Ok(next) = arrived.try_recv() {
++      WAITS.fetch_sub(1, Ordering::AcqRel);
++      match next {
++         Arrived::SignedIn { store, user } => {
++            lock(&BOOKS).stores.insert(store, user);
++         },
++         Arrived::Message { store, json } => note_message(store, &json),
++         Arrived::Page {
++            account,
++            channel,
++            body,
++         } => note_page(account, channel, &body),
++      }
++   }
++   drop(arrived);
++}
++
+ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+@@ -260,7 +339,8 @@ pub fn ready(store: usize, json: &str) {
+    else {
+       return;
+    };
+-   lock(&BOOKS).stores.insert(store, user);
++   hand_over(Arrived::SignedIn { store, user });
++   note_soon();
+ }
+ 
+ fn account_of_store(store: usize) -> Option<u64> {
+@@ -272,6 +352,14 @@ pub fn message(store: usize, json: &str) {
+    if !imports::rewrites_any_messages() {
+       return;
+    }
++   hand_over(Arrived::Message {
++      store,
++      json: json.to_owned(),
++   });
++   note_soon();
++}
++
++fn note_message(store: usize, json: &str) {
+    let Ok(value) = serde_json::from_str::<Json>(json) else {
+       return;
+    };
+@@ -289,6 +377,15 @@ pub fn page(account: Option<u64>, path: &str, body: &[u8]) {
+    let (Some(account), Some(channel)) = (account, endpoint::messages_of(path)) else {
+       return;
+    };
++   hand_over(Arrived::Page {
++      account,
++      channel,
++      body: body.to_vec(),
++   });
++   note_soon();
++}
++
++fn note_page(account: u64, channel: u64, body: &[u8]) {
+    let Ok(Json::Array(page)) = serde_json::from_slice::<Json>(body) else {
+       return;
+    };
+@@ -355,7 +452,7 @@ fn arm(books: &mut Books) {
+       .is_ok();
+ }
+ 
+-type Due = Vec<(u64, PathBuf, BTreeMap<u64, Vouch>)>;
++type Due = Vec<(u64, PathBuf, BTreeMap<u64, Arc<Vouch>>)>;
+ 
+ fn due(books: &mut Books) -> Due {
+    books.armed = false;
+@@ -373,9 +470,17 @@ fn due(books: &mut Books) -> Due {
+       .collect()
+ }
+ 
++fn to_json(messages: &BTreeMap<u64, Arc<Vouch>>) -> serde_json::Result<Vec<u8>> {
++   let messages = messages
++      .iter()
++      .map(|(id, vouch)| (id, &**vouch))
++      .collect::<BTreeMap<_, _>>();
++   serde_json::to_vec(&messages)
++}
++
+ fn write(due: Due, exiting: bool) {
+    for (account, path, messages) in due {
+-      let written = serde_json::to_vec(&messages)
++      let written = to_json(&messages)
+          .map_err(std::io::Error::other)
+          .and_then(|bytes| atomic_file::replace(&path, &bytes));
+       if let Err(err) = written {
+@@ -424,6 +529,7 @@ pub fn flush_at_exit() {
+ 
+ pub fn unload() {
+    let _writing = lock(&WRITING);
++   catch_up();
+    let due = {
+       let mut books = lock(&BOOKS);
+       let due = due(&mut books);
+@@ -480,6 +586,7 @@ pub fn keep() {
+ 
+ pub fn forget(account: Option<u64>) {
+    let _writing = lock(&WRITING);
++   catch_up();
+    let mut books = lock(&BOOKS);
+    if let Some(account) = account {
+       books.by_account.remove(&account);
+@@ -553,6 +660,7 @@ impl Placed {
+ }
+ 
+ fn vouched_all(account: u64, holders: &[Held], url: &str) -> bool {
++   catch_up();
+    let now = now();
+    let mut books = lock(&BOOKS);
+    let vouched = book(&mut books, account).vouches_all(holders, url, now);
+@@ -658,6 +766,123 @@ mod tests {
+       }
+    }
+ 
++   static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
++
++   const LINK: &str = "https://example.com/a";
++
++   fn arrived(store: usize, id: u64) -> (Arrived, Json) {
++      let json = serde_json::json!({
++         "id": id.to_string(), "channel_id": "5", "content": format!("look {LINK}"),
++         "author": { "id": "8" },
++      });
++      let message = Arrived::Message {
++         store,
++         json: json.to_string(),
++      };
++      (message, json)
++   }
++
++   #[test]
++   fn a_page_that_loads_right_after_a_message_finds_its_links() {
++      let _one = lock(&ONE_AT_A_TIME);
++      let _watch = imports::watch_every_page();
++      let (message, item) = arrived(71, 700);
++      hand_over(Arrived::SignedIn {
++         store: 71,
++         user:  9_001,
++      });
++      hand_over(message);
++
++      assert!(vouched_in(&item, 5, Some(9_001), LINK));
++      assert!(!vouched_in(
++         &item,
++         5,
++         Some(9_001),
++         "https://example.com/other"
++      ));
++      assert!(!vouched_in(&item, 6, Some(9_001), LINK));
++      assert!(!vouched_in(&item, 5, Some(9_009), LINK));
++      let text = Json::Array(vec![item]).to_string();
++      assert!(Placed::of(&text, 5, Some(9_001)).vouched(LINK));
++   }
++
++   #[test]
++   fn a_message_belongs_to_whoever_was_signed_in_when_it_arrived() {
++      let _one = lock(&ONE_AT_A_TIME);
++      let _watch = imports::watch_every_page();
++      let (first, first_item) = arrived(72, 720);
++      let (second, second_item) = arrived(72, 721);
++      hand_over(Arrived::SignedIn {
++         store: 72,
++         user:  9_002,
++      });
++      hand_over(first);
++      hand_over(Arrived::SignedIn {
++         store: 72,
++         user:  9_003,
++      });
++      hand_over(second);
++
++      assert!(vouched_in(&first_item, 5, Some(9_002), LINK));
++      assert!(!vouched_in(&first_item, 5, Some(9_003), LINK));
++      assert!(vouched_in(&second_item, 5, Some(9_003), LINK));
++   }
++
++   #[test]
++   fn forgetting_covers_what_is_not_noted_yet() {
++      let _one = lock(&ONE_AT_A_TIME);
++      let _watch = imports::watch_every_page();
++      let (message, item) = arrived(73, 730);
++      hand_over(Arrived::SignedIn {
++         store: 73,
++         user:  9_004,
++      });
++      hand_over(message);
++
++      forget(Some(9_004));
++
++      assert!(!vouched_in(&item, 5, Some(9_004), LINK));
++   }
++
++   #[test]
++   fn an_arriving_message_waits_for_nobody() {
++      let _one = lock(&ONE_AT_A_TIME);
++      catch_up();
++      let books = lock(&BOOKS);
++      let queue = lock(&ARRIVED.1);
++      let (done, all) = mpsc::channel();
++      let discord = thread::spawn(move || {
++         for id in 0..WAITING as u64 + 10 {
++            hand_over(arrived(74, id).0);
++         }
++         hand_over(Arrived::SignedIn {
++            store: 74,
++            user:  9_005,
++         });
++         done.send(()).unwrap();
++      });
++      all.recv_timeout(Duration::from_secs(60))
++         .expect("it waited");
++      let waiting = queue.try_iter().collect::<Vec<_>>();
++      WAITS.store(0, Ordering::Release);
++      drop(queue);
++      drop(books);
++      discord.join().unwrap();
++      assert_eq!(waiting.len(), WAITING + 1);
++      assert!(matches!(waiting.last(), Some(Arrived::SignedIn { .. })));
++   }
++
++   #[test]
++   fn a_save_shares_the_records_instead_of_copying_them() {
++      let mut book = Book::default();
++      book.add(7, vouch(5, None, &[LINK]), NOW);
++      let saved = book.messages.clone();
++      assert!(Arc::ptr_eq(&saved[&7], &book.messages[&7]));
++      book.add(7, vouch(5, None, &["https://example.com/b"]), NOW + 1);
++      assert_eq!(saved[&7].urls.len(), 1);
++      assert_eq!(book.messages[&7].urls.len(), 2);
++   }
++
+    #[test]
+    fn the_oldest_record_goes_first_whatever_its_id() {
+       let mut book = Book::default();
+@@ -761,7 +986,7 @@ mod tests {
+          NOW,
+       );
+       book.add(9, vouch(5, None, &["https://example.net/c"]), NOW + 1);
+-      let read = Book::parse(&serde_json::to_vec(&book.messages).unwrap(), NOW + 2);
++      let read = Book::parse(&to_json(&book.messages).unwrap(), NOW + 2);
+       assert_eq!(read.messages, book.messages);
+       assert_eq!(read.bytes, book.bytes);
+       assert_eq!(read.by_age, book.by_age);
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 4b20fbfb..4323c733 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -1265,6 +1265,25 @@ pub(crate) fn rewrites_messages(channel: u64) -> bool {
+       .any(|watch| watch.writes && endpoint::is(&watch.endpoint, &path))
+ }
+ 
++#[cfg(test)]
++pub(crate) fn watch_every_page() -> Interceptor {
++   let id = u64::MAX;
++   let mut watches = lock(&WATCHES);
++   watches.push(Watch {
++      id,
++      session: Weak::new(),
++      tag: 0,
++      writes: true,
++      endpoint: discord::Endpoint::Path(discord::Pattern {
++         prefix: "/channels/".to_owned(),
++         suffix: None,
++      }),
++   });
++   watches_changed(&watches);
++   drop(watches);
++   Interceptor { id, requests: false }
++}
++
+ pub struct Interceptor {
+    id:       u64,
+    requests: bool,

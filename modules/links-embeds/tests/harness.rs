@@ -19,7 +19,7 @@ fn server(app: &App, everyone: &str) {
         "guilds",
         &format!("{GUILD:020}"),
         &json!({
-            "properties": { "owner_id": "99" },
+            "properties": { "owner_id": "99", "icon": "abc123" },
             "roles": [{ "id": GUILD.to_string(), "permissions": everyone }],
         }),
     );
@@ -128,9 +128,13 @@ scenario!(linked_message_becomes_a_preview, |app| {
     let embed = &edited.embeds()[0];
     assert_eq!(edited.id(), Some(100));
     assert_eq!(edited.content(), "", "the text is never sent again");
-    assert_eq!(embed["description"], "original 1");
-    assert_eq!(embed["author"]["name"], "Her");
-    assert_eq!(embed["footer"]["text"], "#there");
+    assert_eq!(embed["description"], "**Her**\noriginal 1");
+    assert_eq!(embed["author"]["name"], "Server - #there");
+    assert_eq!(
+        embed["author"]["icon_url"],
+        format!("https://cdn.discordapp.com/icons/{GUILD}/abc123.png?size=64")
+    );
+    assert!(embed.get("footer").is_none());
     assert_eq!(app.requests(), [request(1)]);
 });
 
@@ -219,7 +223,8 @@ scenario!(cached_link_needs_no_request, |app| {
     let again = app
         .receive(Event::MessageCreate, &holding(101, [1]))
         .unwrap();
-    assert_eq!(again.embeds()[0]["description"], "kept on this computer");
+    let text = again.embeds()[0]["description"].as_str().unwrap();
+    assert!(text.ends_with("\nkept on this computer"), "{text}");
     assert_eq!(app.requests(), []);
 });
 
@@ -237,8 +242,88 @@ scenario!(previews_carry_no_outside_links, |app| {
     app.gateway(Event::MessageCreate, &holding(100, [1]));
     second(app);
     let edited = app.edited().expect("the host takes the preview");
-    assert_eq!(edited.embeds()[0]["description"], "read example.com/a");
+    assert_eq!(
+        edited.embeds()[0]["description"],
+        "**Her**\nread example.com/a"
+    );
     assert!(edited.embeds()[0].get("image").is_none());
+});
+
+scenario!(a_preview_shows_every_picture_and_the_embeds, |app| {
+    server(app, READABLE);
+    app.setting("MessageLinkEmbeds").switch(true);
+    let file = |name: &str, kind: &str| {
+        json!({
+            "id": "1", "filename": name, "content_type": kind, "width": 4, "height": 3,
+            "url": format!("https://cdn.discordapp.com/{name}"),
+            "proxy_url": format!("https://media.discordapp.net/{name}"),
+        })
+    };
+    let mut message = original(1);
+    message["author"]["global_name"] = json!("*Her*");
+    message["attachments"] = json!([
+        file("a.png", "image/png"),
+        file("b.png", "image/png"),
+        file("SPOILER_c.png", "image/png"),
+    ]);
+    message["embeds"] = json!([{
+        "type": "rich",
+        "title": "News",
+        "description": "at https://example.com/a",
+        "image": {
+            "url": "https://example.com/d.png",
+            "proxy_url": "https://images-ext-1.discordapp.net/d.png",
+        },
+    }]);
+    app.answer(request(1), 200, &json!([message]));
+    app.gateway(Event::MessageCreate, &holding(100, [1]));
+    second(app);
+    let edited = app.edited().expect("the host takes the preview");
+    let embeds = edited.embeds();
+    let pictures = embeds
+        .iter()
+        .map(|embed| embed["image"]["proxy_url"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pictures,
+        [
+            "https://media.discordapp.net/a.png",
+            "https://media.discordapp.net/b.png",
+            "https://images-ext-1.discordapp.net/d.png",
+        ]
+    );
+    assert!(embeds.iter().all(|embed| embed["url"] == url(1)));
+    assert_eq!(
+        embeds[0]["description"],
+        "**\\*Her\\***\noriginal 1\n**News**\nat example.com/a\n1 file"
+    );
+});
+
+scenario!(a_direct_message_names_the_other_person, |app| {
+    app.setting("MessageLinkEmbeds").switch(true);
+    app.store(
+        "channels",
+        &key(0, 8_000),
+        &json!({ "id": "8000", "type": 1, "recipient_ids": ["77"] }),
+    );
+    app.store(
+        "users",
+        &format!("{:020}", 77),
+        &json!({ "id": "77", "username": "her", "global_name": "Her", "avatar": "a_1" }),
+    );
+    app.cache(&Message::new(1).in_channel(8_000).saying("hi"));
+    let holder = Message::new(100)
+        .in_channel(HERE)
+        .saying("||http://discord.com/channels/@me/8000/1||");
+    app.gateway(Event::MessageCreate, &holder);
+    second(app);
+    let edited = app.edited().expect("the host takes the preview");
+    let author = &edited.embeds()[0]["author"];
+    assert_eq!(author["name"], "Direct Message - @Her");
+    assert_eq!(
+        author["icon_url"],
+        "https://cdn.discordapp.com/avatars/77/a_1.png?size=64"
+    );
 });
 
 scenario!(self_link_is_skipped, |app| {
@@ -296,7 +381,7 @@ scenario!(history_gets_previews_after_discord_has_it, |app| {
     }
     assert_eq!(
         app.edited().unwrap().embeds()[0]["description"],
-        "original 1"
+        "**Her**\noriginal 1"
     );
 });
 
@@ -312,10 +397,10 @@ scenario!(discords_own_embeds_stay, |app| {
     for _ in 0..5 {
         second(app);
     }
-    assert_eq!(app.edited().unwrap().titles(), ["A video", ""]);
+    assert_eq!(app.edited().unwrap().titles(), ["", "A video"]);
 
     let update = app.receive(Event::MessageUpdate, &message()).unwrap();
-    assert_eq!(update.titles(), ["A video", ""], "never twice");
+    assert_eq!(update.titles(), ["", "A video"], "never twice");
 });
 
 scenario!(blacklisted_places_get_no_preview, |app| {

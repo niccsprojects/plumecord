@@ -6,8 +6,8 @@ use plumecord_sdk::{Pacer, retry_after_ms};
 
 use crate::exports::sunbird::plugin::rewrite_handler::Verdict;
 use crate::links::{
-    self, Access, Linked, ListMode, MessageLink, Overwrite, Picture, allowed, can_read,
-    discord_media, embed_json, message_links,
+    self, Access, Linked, ListMode, MessageLink, Overwrite, Picture, Place, allowed, can_read,
+    discord_media, embeds_json, message_links, plain,
 };
 use crate::sunbird::plugin::discord::{Interceptor, Method, Route, get, observe};
 use crate::sunbird::plugin::entities::Body;
@@ -37,10 +37,13 @@ const WHITELIST: &str = "whitelist";
 
 const PLACE: &str = "SELECT CAST(c.v AS TEXT), CAST(p.v AS TEXT), \
     json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'), \
-    json_extract(CAST(g.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.roles') \
+    json_extract(CAST(g.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.roles'), \
+    json_extract(CAST(g.v AS TEXT), '$.properties.icon'), CAST(u.v AS TEXT) \
     FROM channels c LEFT JOIN guilds g ON g.k = ?2 LEFT JOIN members m ON m.k = ?2 || ':' || ?3 \
     LEFT JOIN channels p ON p.k = ?2 || ':' || printf('%020d', \
     CAST(json_extract(CAST(c.v AS TEXT), '$.parent_id') AS INTEGER)) \
+    LEFT JOIN users u ON u.k = printf('%020d', \
+    CAST(json_extract(CAST(c.v AS TEXT), '$.recipient_ids[0]') AS INTEGER)) \
     WHERE c.k = ?2 || ':' || ?1 LIMIT 1";
 
 struct Hooks {
@@ -86,12 +89,6 @@ struct Found {
     link: MessageLink,
     original: Original,
     place: Place,
-}
-
-#[derive(Clone)]
-pub struct Place {
-    name: Option<String>,
-    pub age_restricted: bool,
 }
 
 struct Job {
@@ -290,16 +287,10 @@ impl State {
             .iter()
             .filter_map(|link| self.found(link))
             .filter(|found| !found.place.age_restricted || found.link.channel == shown.channel)
-            .map(|found| {
-                embed_json(
-                    &found.link,
-                    &found.original.linked,
-                    found.place.name.as_deref(),
-                )
-            })
+            .flat_map(|found| embeds_json(&found.link, &found.original.linked, &found.place))
             .collect::<Vec<_>>();
         (!ours.is_empty()).then(|| {
-            let all = shown.own.iter().chain(&ours).cloned().collect::<Vec<_>>();
+            let all = ours.iter().chain(&shown.own).cloned().collect::<Vec<_>>();
             format!("[{}]", all.join(","))
         })
     }
@@ -702,8 +693,10 @@ async fn place(link: &MessageLink) -> Option<Place> {
     let parent = cell(row, 1);
     let kind = unsigned(&channel, "type")?;
     let flag = |json: &Json| json.get("nsfw").and_then(|flag| flag.boolean()) == Some(true);
+    let (title, icon) = heading(link, kind, &channel, row);
     let place = Place {
-        name: link.guild.and_then(|_| text(&channel, "name")),
+        title,
+        icon,
         age_restricted: flag(&channel) || parent.as_ref().is_some_and(flag),
     };
     if link.guild.is_none() {
@@ -755,35 +748,78 @@ fn picture(media: &Json) -> Option<Picture> {
     })
 }
 
-fn first_picture(message: &Json, files: &[Json]) -> Option<Picture> {
-    let shown = |file: &&Json| {
-        text(file, "content_type").is_some_and(|kind| kind.starts_with("image/"))
-            && unsigned(file, "flags").unwrap_or_default() & IS_SPOILER == 0
-            && text(file, "filename").is_none_or(|name| !name.starts_with("SPOILER_"))
-    };
-    files.iter().find(shown).and_then(picture).or_else(|| {
-        items(message, "embeds")
-            .iter()
-            .filter(|embed| text(embed, "type").as_deref() == Some("image"))
-            .find_map(|embed| picture(&embed.get("thumbnail").or_else(|| embed.get("image"))?))
+fn shown_picture(file: &Json) -> Option<Picture> {
+    let shown = text(file, "content_type").is_some_and(|kind| kind.starts_with("image/"))
+        && unsigned(file, "flags").unwrap_or_default() & IS_SPOILER == 0
+        && text(file, "filename").is_none_or(|name| !name.starts_with("SPOILER_"));
+    shown.then(|| picture(file)).flatten()
+}
+
+fn embed_picture(embed: &Json) -> Option<Picture> {
+    let image = embed.get("image").as_ref().and_then(picture);
+    image.or_else(|| {
+        let kind = text(embed, "type")?;
+        matches!(kind.as_str(), "image" | "gifv")
+            .then(|| picture(&embed.get("thumbnail")?))
+            .flatten()
     })
+}
+
+fn embed_text(embed: &Json) -> Option<String> {
+    let title = text(embed, "title").map(|title| format!("**{}**", plain(&title)));
+    let parts = [title, text(embed, "description")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn heading(
+    link: &MessageLink,
+    kind: u64,
+    channel: &Json,
+    row: &[Cell],
+) -> (String, Option<String>) {
+    let name = text(channel, "name");
+    if let Some(guild) = link.guild {
+        let icon = match row.get(5) {
+            Some(Cell::Text(hash)) => image_url("icons", guild, hash),
+            _ => None,
+        };
+        let title = name.map_or_else(|| "Server".to_owned(), |name| format!("Server - #{name}"));
+        return (title, icon);
+    }
+    let (label, name, icon) = if kind == 3 {
+        let icon = text(channel, "icon");
+        let icon = icon.and_then(|hash| image_url("channel-icons", link.channel, &hash));
+        ("Group DM", name, icon)
+    } else {
+        let person = cell(row, 6);
+        let name = person
+            .as_ref()
+            .and_then(|person| text(person, "global_name").or_else(|| text(person, "username")))
+            .map(|name| format!("@{name}"));
+        ("Direct Message", name, person.as_ref().and_then(avatar))
+    };
+    let title = name.map_or_else(|| label.to_owned(), |name| format!("{label} - {name}"));
+    (title, icon)
+}
+
+fn image_url(folder: &str, id: u64, hash: &str) -> Option<String> {
+    hash.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        .then(|| format!("https://cdn.discordapp.com/{folder}/{id}/{hash}.png?size=64"))
 }
 
 fn avatar(author: &Json) -> Option<String> {
     let id = unsigned(author, "id")?;
-    let hash = text(author, "avatar").filter(|hash| {
-        hash.bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    });
-    Some(hash.map_or_else(
-        || {
-            format!(
-                "https://cdn.discordapp.com/embed/avatars/{}.png",
-                (id >> 22) % 6
-            )
-        },
-        |hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
-    ))
+    let own = text(author, "avatar").and_then(|hash| image_url("avatars", id, &hash));
+    Some(own.unwrap_or_else(|| {
+        format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (id >> 22) % 6
+        )
+    }))
 }
 
 fn original(message: &Json) -> Option<Original> {
@@ -804,12 +840,16 @@ fn original(message: &Json) -> Option<Original> {
 fn linked(message: &Json) -> Option<Linked> {
     let author = message.get("author")?;
     let files = items(message, "attachments");
+    let embeds = items(message, "embeds");
+    let mut pictures = files.iter().filter_map(shown_picture).collect::<Vec<_>>();
+    let left = files.len() - pictures.len();
+    pictures.extend(embeds.iter().filter_map(embed_picture));
     Some(Linked {
         author: text(&author, "global_name").or_else(|| text(&author, "username"))?,
-        avatar: avatar(&author),
         content: text(message, "content").unwrap_or_default(),
-        files: files.len(),
-        picture: first_picture(message, &files),
+        files: left,
+        pictures,
+        embeds: embeds.iter().filter_map(embed_text).collect(),
         timestamp: text(message, "timestamp").filter(|time| {
             let time = time.as_bytes();
             time.len() >= 19 && time[4] == b'-' && time[10] == b'T' && time.is_ascii()
