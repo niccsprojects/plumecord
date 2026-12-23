@@ -154,3 +154,35 @@ scenario!(a_role_gives_its_color_and_icon, |app| {
             .shown_on(RED)
     );
 });
+
+scenario!(a_role_lists_who_has_it, |app| {
+    app.store(
+        "guilds",
+        &format!("{GUILD:020}"),
+        &json!({ "roles": [{ "id": RED.to_string(), "name": "Red", "color": 0, "icon": null }] }),
+    );
+    for (user, name, roles) in [
+        (HER, "Hera", vec![PLAIN.to_string(), RED.to_string()]),
+        (BOT, "Botty", vec![PLAIN.to_string()]),
+    ] {
+        app.store(
+            "users",
+            &format!("{user:020}"),
+            &json!({ "id": user.to_string(), "username": name.to_lowercase(), "global_name": name, "avatar": "abc" }),
+        );
+        app.store(
+            "members",
+            &format!("{GUILD:020}:{user:020}"),
+            &json!({ "user_id": user.to_string(), "nick": null, "roles": roles }),
+        );
+    }
+    app.setting("BetterRoleContext").switch(true);
+    app.menu_row(MenuTarget::User, "View Role Members")
+        .press(RED);
+
+    assert_eq!(app.page().title(), "Red");
+    assert_eq!(app.page().texts(), ["Hera", "hera"]);
+    assert_eq!(app.requests(), []);
+    app.setting("BetterRoleContext").switch(false);
+    assert!(!app.page_open());
+});

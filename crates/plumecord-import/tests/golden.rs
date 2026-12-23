@@ -223,6 +223,14 @@ fn message_box_plugins_carry_their_state_and_lists() {
     }
     assert_eq!(
         settings(
+            Kind::Equicord,
+            br#"{ "plugins": { "SilentTyping": { "enabled": true, "chatIconLeftClickAction": "channel" } } }"#,
+            "silent-typing",
+        ),
+        json!({ "chatIconLeftClickAction": "channel" })
+    );
+    assert_eq!(
+        settings(
             Kind::Vencord,
             br#"{ "plugins": { "NoReplyMention": { "enabled": true, "userList": "7,8", "roleList": "90", "shouldPingListed": false, "inverseShiftReply": true } } }"#,
             "no-reply-mention",

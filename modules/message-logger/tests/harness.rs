@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use phoenix_runtime::{Chosen, Decoration, MountSlot, Rendered};
+use phoenix_runtime::{Chosen, Decoration, MenuTarget, MountSlot, Rendered};
 use plugin_harness::{App, Change, Event, Message, Read, Received, scenario};
 
 const RED: u32 = 0xFFF2_3F43;
@@ -21,7 +21,7 @@ fn shows_deleted(app: &App, id: u64) -> bool {
         .iter()
         .any(|rendered| rendered.tint == Some(RED) && rendered.text().is_empty());
     let marked = app
-        .decorations(Decoration::MessageHeader, id)
+        .decorations(Decoration::MessageTime, id)
         .iter()
         .any(|rendered| rendered.tint.is_none() && rendered.text().starts_with("deleted "));
     tinted && marked
@@ -97,6 +97,10 @@ scenario!(toggle_off_lets_deletes_through, |app| {
     assert_eq!(drawn(app, 900), []);
 });
 
+const CLEAR_HISTORY: &str = "Clear History";
+const REMOVE_DELETED: &str = "Remove from View and Log";
+const CLEAR_LOG: &str = "Clear Message Log";
+
 fn edit_logged(app: &App, id: u64) -> Message {
     let message = Message::new(id).saying("first");
     app.gateway(Event::MessageCreate, &message);
@@ -110,7 +114,10 @@ scenario!(remove_history_row_is_hidden_on_a_plain_message, |app| {
     let message = Message::new(900).saying("nothing happened");
     app.gateway(Event::MessageCreate, &message);
 
-    assert!(!app.action_labeled(REMOVE_HISTORY).shown_on(&message));
+    for label in [CLEAR_HISTORY, REMOVE_DELETED] {
+        assert!(!app.action_labeled(label).shown_on(&message));
+    }
+    assert_eq!(app.hover_bar(&message), Vec::<String>::new());
 });
 
 scenario!(remove_history_lets_only_that_delete_through, |app| {
@@ -121,7 +128,7 @@ scenario!(remove_history_lets_only_that_delete_through, |app| {
         app.gateway(Event::MessageCreate, kept);
         assert!(app.receive(Event::MessageDelete, kept).is_none());
     }
-    let row = app.action_labeled(REMOVE_HISTORY);
+    let row = app.action_labeled(REMOVE_DELETED);
     assert!(row.shown_on(&message));
 
     row.press(&message);
@@ -137,7 +144,7 @@ scenario!(remove_history_drops_only_that_messages_edits, |app| {
     app.setting("MessageLogger").switch(true);
     let message = edit_logged(app, 900);
     let other = edit_logged(app, 901);
-    let row = app.action_labeled(REMOVE_HISTORY);
+    let row = app.action_labeled(CLEAR_HISTORY);
     assert!(row.shown_on(&message));
 
     row.press(&message);
@@ -161,7 +168,7 @@ scenario!(remove_history_is_gone_after_a_restart, |app| {
     app.cache(&other);
     delete_logged(app, &other);
 
-    app.action_labeled(REMOVE_HISTORY).press(&message);
+    app.action_labeled(REMOVE_DELETED).press(&message);
     app.elapse(SAVE_WAIT);
     app.restart();
 
@@ -1168,8 +1175,8 @@ scenario!(drawing_skipped_while_busy_is_asked_for_again, |app| {
     let before = app.redrawn(900);
 
     let busy = app.busy();
-    assert!(!busy.draws(Decoration::MessageHeader, 900));
-    assert!(!busy.draws(Decoration::MessageHeader, 900));
+    assert!(!busy.draws(Decoration::MessageTime, 900));
+    assert!(!busy.draws(Decoration::MessageTime, 900));
     assert_eq!(app.redrawn(900), before);
     drop(busy);
 
@@ -1342,4 +1349,173 @@ scenario!(missed_delete_in_a_hidden_channel_is_never_saved, |app| {
     app.elapse(SAVE_WAIT);
 
     assert!(!app.stored().contains("see you tomorrow"));
+});
+
+scenario!(the_bar_offers_what_fits_the_message, |app| {
+    app.setting("MessageLogger").switch(true);
+    let edited = edit_logged(app, 900);
+    let deleted = Message::new(901).saying("see you tomorrow");
+    delete_logged(app, &deleted);
+
+    assert_eq!(app.hover_bar(&edited), [CLEAR_HISTORY]);
+    assert_eq!(app.hover_bar(&deleted), [REMOVE_DELETED]);
+});
+
+scenario!(clearing_takes_every_version_and_says_so, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = edit_logged(app, 900);
+    app.gateway(Event::MessageUpdate, &Message::new(900).saying("third"));
+    assert_eq!(history(app, 900)[0].lines().count(), 2);
+
+    app.hover_button(CLEAR_HISTORY).unwrap().press(&message);
+
+    assert_eq!(history(app, 900), Vec::<String>::new());
+    assert_eq!(app.toasts(), ["Cleared 2 older versions"]);
+});
+
+scenario!(clearing_takes_the_removed_file_off_the_message, |app| {
+    app.setting("MessageLogger").switch(true);
+    let photos = Message::new(900).saying("photos").file("beach.png");
+    app.gateway(Event::MessageCreate, &photos.file("hotel.png"));
+    let left = Message::new(900).saying("photos").file("beach.png");
+    app.gateway(Event::MessageUpdate, &left);
+    assert_eq!(app.took()[0].files(), ["beach.png", "hotel.png"]);
+
+    app.hover_button(CLEAR_HISTORY).unwrap().press(&left);
+
+    let last = app.took().pop().expect("Discord hears of the files left");
+    assert_eq!(last.files(), ["beach.png"]);
+    assert_eq!(app.toasts(), ["Cleared the removed files"]);
+});
+
+scenario!(removing_a_deleted_message_says_so, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900).saying("see you tomorrow");
+    delete_logged(app, &message);
+
+    app.hover_button(REMOVE_DELETED).unwrap().press(&message);
+
+    assert!(!shows_deleted(app, 900));
+    assert_eq!(app.toasts(), ["Removed the message from view and log"]);
+    assert_eq!(app.requests(), []);
+});
+
+scenario!(only_deleted_messages_lose_discords_commands_and_colors, |app| {
+    app.setting("MessageLogger").switch(true);
+    edit_logged(app, 900);
+    delete_logged(app, &Message::new(901).saying("see you tomorrow"));
+
+    for place in [Decoration::MessageToolbar, Decoration::MessageMedia] {
+        assert_eq!(app.decorations(place, 900).len(), 0);
+        assert_eq!(app.decorations(place, 901).len(), 1);
+    }
+});
+
+scenario!(without_the_new_places_the_menu_and_the_header_do, |app| {
+    for place in ["message-time", "message-toolbar", "message-media"] {
+        app.refuse(place);
+    }
+    for tag in 0..64 {
+        app.refuse(&format!("hover-action-{tag}"));
+        app.refuse(&format!("edited-action-{tag}"));
+    }
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900).saying("see you tomorrow");
+    delete_logged(app, &message);
+
+    let header = app.decorations(Decoration::MessageHeader, 900);
+    assert!(header[0].text().starts_with("deleted "), "{header:?}");
+    assert!(app.hover_button(REMOVE_DELETED).is_none());
+    assert!(app.action_labeled(REMOVE_DELETED).shown_on(&message));
+});
+
+scenario!(clearing_a_channel_leaves_the_others, |app| {
+    app.setting("MessageLogger").switch(true);
+    let first = in_known_channel(app, 900);
+    let second = in_known_channel(app, 901);
+    delete_logged(app, &first);
+    delete_logged(app, &second);
+    let channel = Message::new(902).in_channel(first.channel()).saying("one");
+    app.gateway(Event::MessageCreate, &channel);
+    app.gateway(
+        Event::MessageUpdate,
+        &Message::new(902).in_channel(first.channel()).saying("two"),
+    );
+    let row = app.menu_row(MenuTarget::Channel, CLEAR_LOG);
+    assert!(row.shown_on(first.channel()));
+
+    row.press(first.channel());
+
+    assert_eq!(drawn(app, 900), []);
+    assert_eq!(history(app, 902), Vec::<String>::new());
+    assert!(shows_deleted(app, 901));
+    assert!(!row.shown_on(first.channel()));
+    assert!(row.shown_on(second.channel()));
+    assert_eq!(app.toasts(), ["Cleared 2 logged messages"]);
+});
+
+scenario!(clearing_a_dm_from_the_menu_on_the_person, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (friend, stranger) = (app.user(), app.user());
+    let dm = app.dm_with(friend);
+    let message = Message::new(900)
+        .in_channel(dm.id())
+        .saying("see you tomorrow");
+    delete_logged(app, &message);
+    let row = app.menu_row(MenuTarget::User, CLEAR_LOG);
+    app.elapse(SAVE_WAIT);
+    assert!(row.shown_on(friend.id()));
+    assert!(!row.shown_on(stranger.id()));
+
+    row.press(friend.id());
+
+    assert_eq!(drawn(app, 900), []);
+    assert!(!row.shown_on(friend.id()));
+});
+
+const EDIT_HISTORY: &str = "Edit History";
+
+scenario!(the_edited_mark_opens_a_tab_per_version, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = edit_logged(app, 900);
+
+    app.action_labeled(EDIT_HISTORY).press(&message);
+
+    let page = app.page();
+    assert_eq!(page.title(), "Message Edit History");
+    assert_eq!(page.buttons().len(), 2);
+    assert_eq!(page.texts(), ["second"]);
+
+    page.press(0);
+    assert_eq!(app.page().texts(), ["first"]);
+    app.page().press(1);
+    assert_eq!(app.page().texts(), ["second"]);
+});
+
+scenario!(a_version_from_before_the_log_is_named_as_missing, |app| {
+    app.setting("MessageLogger").switch(true);
+    let first = Message::new(900).saying("second").edited(1);
+    app.gateway(Event::MessageCreate, &first);
+    app.gateway(
+        Event::MessageUpdate,
+        &Message::new(900).saying("third").edited(2),
+    );
+
+    app.action_labeled(EDIT_HISTORY).press(&first);
+
+    let page = app.page();
+    assert_eq!(page.buttons().len(), 3);
+    assert_eq!(page.disabled().len(), 1);
+    assert_eq!(page.texts(), ["The first version was not logged", "third"]);
+});
+
+scenario!(the_edited_mark_of_an_unlogged_message_opens_nothing, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(900).saying("second").edited(1);
+    app.gateway(Event::MessageCreate, &message);
+
+    app.action_labeled(EDIT_HISTORY).press(&message);
+
+    assert!(!app.page_open());
+    assert_eq!(app.toasts(), ["No earlier version of this message was logged"]);
 });

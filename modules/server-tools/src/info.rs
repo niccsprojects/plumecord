@@ -6,16 +6,18 @@ use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::ui::{
     Action, Align, Choice, Component, Dialog, DialogSize, Image, MenuTarget, MessageAction,
     Mounted, Node, Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, add_menu_action,
-    open_dialog, toast,
+    mount, open_dialog, toast,
 };
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const LEVELS: [&str; 5] = ["None", "Low", "Medium", "High", "Highest"];
-const LIST_HEIGHT: u32 = 420;
-const ICON: u32 = 80;
+const LIST_HEIGHT: u32 = 480;
+const ICON: u32 = 48;
 const AVATAR: u32 = 32;
+const OWNER: u32 = 20;
+const BANNER: (u32, u32) = (594, 334);
 const DEFAULT_AVATARS: u64 = 6;
 const FRIEND: i64 = 1;
 const BLOCKED: i64 = 2;
@@ -40,7 +42,9 @@ const SERVER: &str = "SELECT \
     json_extract(g, '$.properties.verification_level'), \
     json_extract(g, '$.properties.premium_subscription_count'), \
     json_extract(g, '$.properties.premium_tier'), \
-    json_extract(g, '$.member_count'), \
+    json_extract(g, '$.properties.banner'), \
+    (SELECT json_extract(CAST(v AS TEXT), '$.avatar') FROM users \
+        WHERE k = substr('00000000000000000000' || json_extract(g, '$.properties.owner_id'), -20)), \
     (SELECT count(*) FROM channels c WHERE c.k GLOB server.k || ':*' \
         AND json_extract(CAST(c.v AS TEXT), '$.type') NOT IN (4, 10, 11, 12)), \
     json_array_length(g, '$.roles') - 1 \
@@ -71,8 +75,8 @@ enum Tab {
 const TABS: [(Tab, &str, &str); 4] = [
     (Tab::Server, "server", "Server Info"),
     (Tab::Friends, "friends", "Friends"),
-    (Tab::Blocked, "blocked", "Blocked"),
-    (Tab::Ignored, "ignored", "Ignored"),
+    (Tab::Blocked, "blocked", "Blocked Users"),
+    (Tab::Ignored, "ignored", "Ignored Users"),
 ];
 
 struct Person {
@@ -86,6 +90,8 @@ struct Person {
 #[derive(Default)]
 struct Server {
     icon: Option<String>,
+    banner: Option<String>,
+    owner: Option<String>,
     facts: Vec<(&'static str, String)>,
     people: Vec<Person>,
 }
@@ -159,7 +165,8 @@ fn facts(row: &[Field]) -> Option<Vec<(&'static str, String)>> {
         level,
         boosts,
         tier,
-        members,
+        _,
+        _,
         channels,
         roles,
     ] = row
@@ -190,7 +197,6 @@ fn facts(row: &[Field]) -> Option<Vec<(&'static str, String)>> {
         ("Preferred Locale", text_of(locale)),
         ("Verification Level", level),
         ("Server Boosts", Some(boosts)),
-        ("Members", count(members)),
         ("Channels", count(channels)),
         ("Roles", count(roles)),
     ];
@@ -236,12 +242,14 @@ fn text(value: &str, style: TextStyle) -> Option<Node> {
     }))
 }
 
-fn picture(url: String, size: u32) -> Option<Node> {
-    create(&Component::Image(Image {
-        url,
-        width: size,
-        height: size,
-    }))
+fn picture(url: String, (width, height): (u32, u32)) -> Option<Node> {
+    create(&Component::Image(Image { url, width, height }))
+}
+
+fn round(url: String, size: u32) -> Option<Node> {
+    let picture = picture(url, (size, size))?;
+    let _ = mount("hint:round", &picture);
+    Some(picture)
 }
 
 fn put(parent: &Node, child: Option<Node>) {
@@ -250,40 +258,46 @@ fn put(parent: &Node, child: Option<Node>) {
     }
 }
 
-fn scroll(columns: u8) -> Option<Node> {
+fn scroll(max_height: Option<u32>, columns: u8) -> Option<Node> {
     create(&Component::Scroll(Scroll {
-        max_height: Some(LIST_HEIGHT),
+        max_height,
         columns,
     }))
 }
 
-fn fact(title: &str, value: &str) -> Option<Node> {
+fn fact(title: &str, value: &str, face: Option<&String>) -> Option<Node> {
     let pair = create(&Component::Column(stack(Space::Xs, Align::Start)))?;
     put(&pair, text(title, TextStyle::Label));
-    put(&pair, text(value, TextStyle::Body));
+    let value = text(value, TextStyle::Body);
+    if let Some(face) = face {
+        let line = create(&Component::Row(stack(Space::Xs, Align::Center)))?;
+        put(&line, round(face.clone(), OWNER));
+        put(&line, value);
+        pair.insert(&line, None);
+    } else {
+        put(&pair, value);
+    }
     Some(pair)
 }
 
-fn avatar(person: &Person) -> String {
-    person.avatar.as_ref().map_or_else(
+fn avatar(id: u64, hash: Option<&String>) -> String {
+    hash.map_or_else(
         || {
             format!(
                 "https://cdn.discordapp.com/embed/avatars/{}.png",
-                (person.id >> 22) % DEFAULT_AVATARS
+                (id >> 22) % DEFAULT_AVATARS
             )
         },
-        |hash| {
-            format!(
-                "https://cdn.discordapp.com/avatars/{}/{hash}.webp?size=64",
-                person.id
-            )
-        },
+        |hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.webp?size=64"),
     )
 }
 
 fn person_row(person: &Person) -> Option<Node> {
     let row = create(&Component::Row(stack(Space::Sm, Align::Center)))?;
-    put(&row, picture(avatar(person), AVATAR));
+    put(
+        &row,
+        round(avatar(person.id, person.avatar.as_ref()), AVATAR),
+    );
     put(&row, text(&person.name, TextStyle::Body));
     if let Some(username) = person
         .username
@@ -334,13 +348,23 @@ impl Server {
         let body = create(&Component::Column(stack(Space::Md, Align::Stretch)))?;
         if tab == Tab::Server {
             if let Some(icon) = &self.icon {
-                put(&body, picture(icon.clone(), ICON));
+                put(&body, picture(icon.clone(), (ICON, ICON)));
             }
-            let grid = scroll(2)?;
-            for (title, value) in &self.facts {
-                put(&grid, fact(title, value));
+            let page = scroll(Some(LIST_HEIGHT), 1)?;
+            let parts = create(&Component::Column(stack(Space::Md, Align::Stretch)))?;
+            if let Some(banner) = &self.banner {
+                let middle = create(&Component::Column(stack(Space::None, Align::Center)))?;
+                put(&middle, picture(banner.clone(), BANNER));
+                parts.insert(&middle, None);
             }
-            body.insert(&grid, None);
+            let grid = scroll(None, 3)?;
+            for (index, (title, value)) in self.facts.iter().enumerate() {
+                let face = self.owner.as_ref().filter(|_| index == 0);
+                put(&grid, fact(title, value, face));
+            }
+            parts.insert(&grid, None);
+            page.insert(&parts, None);
+            body.insert(&page, None);
             return Some(body);
         }
         put(&body, text(LOADED_ONLY, TextStyle::Muted));
@@ -348,7 +372,7 @@ impl Server {
             put(&body, text("Nobody", TextStyle::Body));
             return Some(body);
         }
-        let list = scroll(1)?;
+        let list = scroll(Some(LIST_HEIGHT), 1)?;
         for person in self.those(tab) {
             put(&list, person_row(person));
         }
@@ -403,6 +427,12 @@ pub async fn show(guild: u64) {
     let server = Server {
         icon: text_of(&row[2])
             .map(|hash| format!("https://cdn.discordapp.com/icons/{guild}/{hash}.webp?size=160")),
+        banner: text_of(&row[12]).map(|hash| {
+            format!("https://cdn.discordapp.com/banners/{guild}/{hash}.webp?size=1024")
+        }),
+        owner: text_of(&row[4])
+            .and_then(|_| text_of(&row[3])?.parse().ok())
+            .map(|owner| avatar(owner, text_of(&row[13]).as_ref())),
         facts,
         people: people
             .map_or_default(|found| found.rows.iter().filter_map(|row| person(row)).collect()),

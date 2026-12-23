@@ -1,5 +1,7 @@
+mod clearing;
 mod markup;
 mod rules;
+mod versions;
 mod window;
 
 use std::cell::{Cell as Flag, RefCell};
@@ -10,7 +12,7 @@ use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Account, AccountScope, Status, Switchboard, Unavailable};
 use rules::{
     CAPS, Caps, Owner, Rows, SAVE_EVERY_MS, Size, Tab, attribute, clipped, elements, export,
-    ghost_ping, keep, owed, parse_ids, read_back, released, save_due, shown_to, toggled,
+    ghost_ping, instant, keep, owed, parse_ids, read_back, released, save_due, shown_to, toggled,
 };
 use sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Request, Response, Route};
 use sunbird::plugin::discord_write::intercept_responses;
@@ -23,7 +25,7 @@ use sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
 use sunbird::plugin::settings::{self, Kind, Spec, SwitchSpec, Value};
 use sunbird::plugin::storage;
 use sunbird::plugin::stores::{Cell, sql};
-use sunbird::plugin::types::{Place, Platform};
+use sunbird::plugin::types::{Icon, Place, Platform};
 use sunbird::plugin::ui::{
     Action, Choice, Decorator, MenuTarget, MessageAction, Piece, Rendered, UiError,
     add_menu_action, add_message_action, choose, copy, current_place, decorate, toast,
@@ -45,7 +47,16 @@ enum Hook {
     DeleteConfirm,
     Restore,
     Names,
-    RemoveHistory,
+    ClearHistory,
+    RemoveDeleted,
+    BarHistory,
+    BarDeleted,
+    ClearLogged,
+    DirectChats,
+    Edits,
+    Versions,
+    Bare,
+    Gray,
     Fill,
     Attribute,
     Save,
@@ -67,9 +78,10 @@ enum Hook {
     CopyText(u32),
     CopyLink(u32),
     Forget(u32),
+    Version(u32),
 }
 
-const FIXED: [Hook; 33] = [
+const FIXED: [Hook; 42] = [
     Hook::History,
     Hook::Deleted,
     Hook::Create,
@@ -81,7 +93,16 @@ const FIXED: [Hook; 33] = [
     Hook::DeleteConfirm,
     Hook::Restore,
     Hook::Names,
-    Hook::RemoveHistory,
+    Hook::ClearHistory,
+    Hook::RemoveDeleted,
+    Hook::BarHistory,
+    Hook::BarDeleted,
+    Hook::ClearLogged,
+    Hook::DirectChats,
+    Hook::Edits,
+    Hook::Versions,
+    Hook::Bare,
+    Hook::Gray,
     Hook::Fill,
     Hook::Attribute,
     Hook::Save,
@@ -104,6 +125,7 @@ const FIXED: [Hook; 33] = [
     Hook::BringBack,
     Hook::LookAgain,
 ];
+const VERSION_TAGS: u32 = 1 << 15;
 const ROW_TAGS: u32 = 1 << 16;
 const ROW_BUTTONS: u32 = 3;
 
@@ -118,6 +140,7 @@ impl From<Hook> for u32 {
             Hook::CopyText(index) => row(index, 0),
             Hook::CopyLink(index) => row(index, 1),
             Hook::Forget(index) => row(index, 2),
+            Hook::Version(index) => VERSION_TAGS.saturating_add(index).min(ROW_TAGS - 1),
             fixed => (0..)
                 .zip(FIXED)
                 .find_map(|(tag, known)| (known == fixed).then_some(tag))
@@ -137,6 +160,9 @@ impl TryFrom<u32> for Hook {
                 1 => Self::CopyLink(index),
                 _ => Self::Forget(index),
             });
+        }
+        if let Some(index) = tag.checked_sub(VERSION_TAGS) {
+            return Ok(Self::Version(index));
         }
         usize::try_from(tag)
             .ok()
@@ -169,6 +195,9 @@ const DAY: u64 = 86_400_000;
 const NAMES_LIMIT: usize = 4096;
 const KNOWN_LIMIT: usize = 2048;
 const MARKUP: &str = "message-content-markup";
+const AFTER_TIME: &str = "message-time";
+const TOOLBAR: &str = "message-toolbar";
+const MEDIA: &str = "message-media";
 
 const KEEP_DELETED: &str = "keepDeleted";
 const KEEP_EDITS: &str = "keepEdits";
@@ -192,12 +221,7 @@ const MUTED_SERVERS: &str = "SELECT k FROM user_guild_settings WHERE json_extrac
 const MUTED_CHANNELS: &str = "SELECT json_extract(o.value, '$.channel_id') FROM user_guild_settings g, json_each(CAST(g.v AS TEXT), '$.channel_overrides') o WHERE json_extract(o.value, '$.muted') = 1 AND coalesce(json_extract(o.value, '$.mute_config.end_time'), '9') > strftime('%Y-%m-%dT%H:%M:%S', 'now')";
 
 const SWITCHES: [(&str, &str, &str, bool); 8] = [
-    (
-        KEEP_DELETED,
-        "Keep deleted messages",
-        "Shown in red",
-        true,
-    ),
+    (KEEP_DELETED, "Keep deleted messages", "Shown in red", true),
     (
         KEEP_EDITS,
         "Keep edit history",
@@ -423,6 +447,8 @@ struct Change {
     text: String,
     removed: bool,
     at: u64,
+    #[json(default)]
+    since: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -477,8 +503,9 @@ struct Logger {
     _interceptors: [Interceptor; 2],
     history: Decorator,
     deleted: Decorator,
-    deleted_at: Option<Decorator>,
+    marks: Vec<Decorator>,
     _menu: Vec<Action>,
+    _clearing: clearing::Rows,
 }
 
 enum Held {
@@ -609,8 +636,8 @@ fn redraw_history(id: Option<u64>) {
 fn redraw_deleted(id: Option<u64>) {
     with_held(|held| {
         held.deleted.invalidate(id);
-        if let Some(at) = &held.deleted_at {
-            at.invalidate(id);
+        for mark in &held.marks {
+            mark.invalidate(id);
         }
     });
 }
@@ -620,11 +647,11 @@ fn redraw(id: Option<u64>) {
     redraw_deleted(id);
 }
 
-fn menu_row(label: &str, danger: bool) -> MessageAction {
+fn menu_row(label: &str, icon: Option<&str>, danger: bool) -> MessageAction {
     MessageAction {
         row: Choice {
             label: label.to_owned(),
-            icon: None,
+            icon: icon.map(|name| Icon::Mana(name.to_owned())),
             danger,
         },
         priority: 0,
@@ -633,8 +660,8 @@ fn menu_row(label: &str, danger: bool) -> MessageAction {
     }
 }
 
-fn add_menu_row(tag: Hook, label: &str, danger: bool) -> Option<Action> {
-    add_message_action(tag.into(), &menu_row(label, danger))
+fn add_menu_row(tag: Hook, label: &str, icon: Option<&str>, danger: bool) -> Option<Action> {
+    add_message_action(tag.into(), &menu_row(label, icon, danger))
         .inspect_err(|err| {
             write(
                 Level::Warn,
@@ -651,7 +678,7 @@ fn add_ignore_rows() -> Vec<Action> {
             (Hook::Unignore, "Stop ignoring in Message Logger"),
             (Hook::Ignore, "Ignore in Message Logger"),
         ] {
-            match add_menu_action(tag.into(), target, &menu_row(label, false)) {
+            match add_menu_action(tag.into(), target, &menu_row(label, None, false)) {
                 Ok(row) => rows.push(row),
                 Err(UiError::NotOnThisPlatform) => {}
                 Err(err) => write(Level::Warn, &format!("{label} is unavailable ({err:?})")),
@@ -723,13 +750,9 @@ fn hooks() -> Result<Logger, String> {
             decorate(Hook::Deleted.into(), place, 1)?,
         )
     };
-    let deleted_at = decorate(Hook::DeletedAt.into(), Decoration::MessageHeader.name(), 1).ok();
-    let mut menu = add_ignore_rows();
-    menu.extend(add_menu_row(
-        Hook::RemoveHistory,
-        "Remove Message History",
-        true,
-    ));
+    let marks = marks();
+    let clearing = clearing::offer();
+    let menu = add_ignore_rows();
     let messages_get = intercept_responses(
         Hook::MessagesGet.into(),
         &Route {
@@ -752,9 +775,27 @@ fn hooks() -> Result<Logger, String> {
         _interceptors: [messages_get, delete_confirm],
         history,
         deleted,
-        deleted_at,
+        marks,
         _menu: menu,
+        _clearing: clearing,
     })
+}
+
+fn marks() -> Vec<Decorator> {
+    let mut marks = Vec::new();
+    let after_name = Decoration::MessageHeader.name();
+    marks.extend(
+        decorate(Hook::DeletedAt.into(), AFTER_TIME, 1)
+            .or_else(|_| decorate(Hook::DeletedAt.into(), after_name, 1))
+            .ok(),
+    );
+    for (tag, place) in [(Hook::Bare, TOOLBAR), (Hook::Gray, MEDIA)] {
+        match decorate(tag.into(), place, 1) {
+            Ok(mark) => marks.push(mark),
+            Err(err) => write(Level::Info, &format!("{place} is unavailable ({err:?})")),
+        }
+    }
+    marks
 }
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
@@ -1143,6 +1184,7 @@ async fn write_rows(rows: &mut Rows, order: &[(bool, u64, u64)], account: u64, o
 }
 
 async fn save() {
+    clearing::learn_chats().await;
     reconcile();
     save_held();
     let Some(account) = current_user() else {
@@ -1335,6 +1377,7 @@ async fn load_history() {
     if reconcile() {
         changed();
     }
+    clearing::learn_chats().await;
     if loaded {
         redraw(None);
         window::refresh().await;
@@ -1873,7 +1916,8 @@ enum Forgotten {
     },
 }
 
-fn forget(id: u64) -> Forgotten {
+fn drop_entry(id: u64) -> Forgotten {
+    let mut restored = None;
     let forgotten = STATE.with_borrow_mut(|state| {
         state.gone.remove(&id);
         state.dropped.remove(&id);
@@ -1882,6 +1926,12 @@ fn forget(id: u64) -> Forgotten {
             return Forgotten::Nothing;
         };
         if entry.deleted_at.is_none() {
+            if entry.changes.iter().any(|change| change.removed) {
+                restored = entry
+                    .channel
+                    .zip(entry.message.as_deref().and_then(Json::parse))
+                    .map(|(channel, message)| (channel, entry.guild, message));
+            }
             entry.changes.clear();
             return Forgotten::Live;
         }
@@ -1889,6 +1939,14 @@ fn forget(id: u64) -> Forgotten {
         state.seen.remove(&id);
         Forgotten::Deleted { channel, guild }
     });
+    if let Some((channel, guild, message)) = restored {
+        put_back(id, channel, guild, &with_removed(&message, None, &[]));
+    }
+    forgotten
+}
+
+fn forget(id: u64) -> Forgotten {
+    let forgotten = drop_entry(id);
     if !matches!(forgotten, Forgotten::Nothing) {
         new_save();
     }
@@ -2168,6 +2226,11 @@ fn on_update(payload: &Payload) {
         .as_ref()
         .map_or_else(Vec::new, |entry| entry.changes.clone());
     let known = changes.len();
+    let since = old
+        .as_ref()
+        .filter(|_| changes.iter().all(|change| change.removed))
+        .and_then(|entry| edited_timestamp(entry.message.as_deref()?))
+        .and_then(|edited| instant(&edited));
     if let Some(old) = &old
         && old.content != content
     {
@@ -2175,6 +2238,7 @@ fn on_update(payload: &Payload) {
             text: clipped(&old.content).to_owned(),
             removed: false,
             at,
+            since,
         });
     }
     if !removed.is_empty() && options.keep_attachments {
@@ -2191,6 +2255,7 @@ fn on_update(payload: &Payload) {
             .to_owned(),
             removed: true,
             at,
+            since: None,
         });
     }
     let gained = changes.len() != known;
@@ -2884,7 +2949,10 @@ module! {
         }
 
         async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
-            window::event(tag, event).await;
+            match tag {
+                Hook::Versions | Hook::Version(_) => versions::event(tag, &event),
+                _ => window::event(tag, event).await,
+            }
         }
 
         fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
@@ -2928,6 +2996,10 @@ module! {
                 }
                 Hook::Deleted => entry.deleted_at.map(|_| render_deleted(&entry)),
                 Hook::DeletedAt => entry.deleted_at.map(render_deleted_at),
+                Hook::Bare | Hook::Gray => entry.deleted_at.map(|_| Rendered {
+                    pieces: Vec::new(),
+                    tint: None,
+                }),
                 _ => None,
             }
         }
@@ -2960,6 +3032,7 @@ module! {
                 Hook::Save => save_later().await,
                 Hook::Ghost => window::ghost_banner(id).await,
                 Hook::Bind => load_history().await,
+                Hook::DirectChats => clearing::learn_chats().await,
                 _ => {}
             }
         }
@@ -2970,29 +3043,38 @@ module! {
             };
             match tag {
                 Hook::OpenLog => true,
-                Hook::RemoveHistory => logged(id),
-                _ => false,
+                Hook::Edits => versions::any(id),
+                _ => clearing::shown(tag, id),
             }
         }
 
         async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
             match tag {
-                Hook::RemoveHistory => {
-                    if let Some(id) = message.id().filter(|&id| logged(id)) {
-                        remove(id);
+                Hook::OpenLog => window::open().await,
+                Hook::Edits => {
+                    if let Some(id) = message.id() {
+                        versions::open(id);
                     }
                 }
-                Hook::OpenLog => window::open().await,
-                _ => {}
+                _ => {
+                    if let Some(id) = message.id() {
+                        clearing::press(tag, id);
+                    }
+                }
             }
         }
 
         fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
-            ignore_shown(tag, target, id)
+            match tag {
+                Hook::ClearLogged => clearing::offered(target, id),
+                _ => ignore_shown(tag, target, id),
+            }
         }
 
         async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
-            if ignore_shown(tag, target, id) {
+            if tag == Hook::ClearLogged {
+                clearing::clear(target, id);
+            } else if ignore_shown(tag, target, id) {
                 toggle_ignored(target, id).await;
             }
         }

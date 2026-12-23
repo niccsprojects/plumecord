@@ -67,7 +67,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | View raw | view-raw | cmdr-chara |
 | Voice indicator | voice-indicator | Renan Giuliasse, amaanq |
 
-Online counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0, and Game activity button and Silent messages use Vencord's icons.
+Online counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0, and Game activity button, Silent messages, Silent typing and Send timestamps use Vencord's icons.
 
 ## Vencord
 
@@ -76,7 +76,7 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Feature | Plugin | Authors |
 |---|---|---|
 | Client theme | ClientTheme | Nuckyz |
-| Code colors | ShikiCodeblocks | Vap0r1ze |
+| Editor code blocks | ShikiCodeblocks | Vap0r1ze |
 | Copy file contents | CopyFileContents | Obsidian, Nuckyz |
 | Don't round times | DontRoundMyTimestamps | Lexi |
 | Download voice messages | VoiceDownload | puv |
@@ -110,7 +110,7 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Unlocked avatar zoom | UnlockedAvatarZoom | nakoyasha |
 | Who reacted | WhoReacted | Vendicated, Kanna, newwares, paige, BioTomateDE |
 
-Code colors takes its colors from the VS Code, GitHub, One Dark Pro, One Light, Dracula, Monokai, Nord, Solarized and Catppuccin themes, all MIT.
+Editor code blocks takes the colors of its 60 themes from [tm-themes](https://github.com/shikijs/textmate-grammars-themes), whose notice names the author and licence of each. The language icons are from [Devicon](https://github.com/devicons/devicon), MIT, Copyright (c) 2015 konpa.
 
 ## Equicord
 

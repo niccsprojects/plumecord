@@ -1,0 +1,1608 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:11:35 +0100
+Subject: [PATCH] feat(message-rows): draw a real message inside link previews
+ and tooltips
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/drawn.rs        |  29 +-
+ crates/runtime-desktop/src/lib.rs          |  19 +-
+ crates/runtime-desktop/src/link_look.rs    |  34 +-
+ crates/runtime-desktop/src/members.rs      |   1 +
+ crates/runtime-desktop/src/message_rows.rs | 774 +++++++++++++++++++++
+ crates/runtime-desktop/src/modal.rs        |  20 +-
+ crates/runtime-desktop/src/rows.rs         |   1 +
+ crates/runtime-desktop/src/safe_mode.rs    |   2 +
+ crates/runtime-mobile/src/patches/wasm.rs  |   1 +
+ crates/runtime/src/platform.rs             |   1 +
+ crates/runtime/src/wasm/decorations.rs     |   4 +-
+ crates/sigs/src/locate.rs                  |  41 ++
+ crates/sigs/src/locate/links.rs            | 107 +++
+ crates/sigs/src/locate/message_draw.rs     | 227 ++++++
+ crates/sigs/src/located.rs                 |  14 +
+ 15 files changed, 1253 insertions(+), 22 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/message_rows.rs
+ create mode 100644 crates/sigs/src/locate/message_draw.rs
+
+diff --git a/crates/runtime-desktop/src/drawn.rs b/crates/runtime-desktop/src/drawn.rs
+index 9036f315..e6856bdb 100644
+--- a/crates/runtime-desktop/src/drawn.rs
++++ b/crates/runtime-desktop/src/drawn.rs
+@@ -18,6 +18,7 @@ use crate::{
+ };
+ 
+ pub type Draw = Box<dyn Fn() -> Option<RawAnyElement>>;
++pub type DrawIn = Box<dyn Fn(usize, usize) -> Option<RawAnyElement>>;
+ 
+ static VTABLE: RcFnVtbl = RcFnVtbl {
+    drop_in_place: drop_draw as *const c_void,
+@@ -25,10 +26,14 @@ static VTABLE: RcFnVtbl = RcFnVtbl {
+ };
+ 
+ pub unsafe fn append(node: usize, key: &str, draw: Draw) -> usize {
++   unsafe { append_in(node, key, Box::new(move |_, _| draw())) }
++}
++
++pub unsafe fn append_in(node: usize, key: &str, draw: DrawIn) -> usize {
+    let (Some(parts), Some(alloc)) = (favorite_media::components(), gpui::allocator()) else {
+       return node;
+    };
+-   unsafe { append_with(parts, alloc, node, key, draw) }
++   unsafe { append_in_with(parts, alloc, node, key, draw) }
+ }
+ 
+ pub unsafe fn append_with(
+@@ -37,23 +42,35 @@ pub unsafe fn append_with(
+    node: usize,
+    key: &str,
+    draw: Draw,
++) -> usize {
++   unsafe { append_in_with(parts, alloc, node, key, Box::new(move |_, _| draw())) }
++}
++
++unsafe fn append_in_with(
++   parts: &PosterStar,
++   alloc: gpui::AllocOrOomFn,
++   node: usize,
++   key: &str,
++   draw: DrawIn,
+ ) -> usize {
+    let rc = gpui::rc_box(alloc, Box::new(draw));
+    unsafe { favorite_media::push_component(node, key, rc, &VTABLE, parts, alloc) }
+ }
+ 
+-unsafe extern "C" fn drop_draw(data: *mut *mut Draw) {
++unsafe extern "C" fn drop_draw(data: *mut *mut DrawIn) {
+    drop(unsafe { Box::from_raw(data.read()) });
+ }
+ 
+ unsafe extern "C" fn call_draw(
+    out: *mut RawAnyElement,
+-   data: *const *mut Draw,
+-   _window: usize,
+-   _app: usize,
++   data: *const *mut DrawIn,
++   window: usize,
++   app: usize,
+ ) -> *mut RawAnyElement {
+    let draw = unsafe { &*data.read() };
+-   let element = panic::catch_unwind(AssertUnwindSafe(draw)).ok().flatten();
++   let element = panic::catch_unwind(AssertUnwindSafe(|| draw(window, app)))
++      .ok()
++      .flatten();
+    if let Some(element) = element.or_else(|| gpui::div_any(gpui::raw_div()?)) {
+       unsafe { out.write(element) };
+    }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index ae4b497d..26f652b5 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -110,6 +110,8 @@ mod members;
+ mod message;
+ #[cfg(x86_desktop)]
+ mod message_fade;
++#[cfg(windows)]
++mod message_rows;
+ mod modal;
+ mod node_tips;
+ #[cfg(windows)]
+@@ -695,6 +697,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("link_look", || link_look::install(&image, &ix));
+    #[cfg(windows)]
++   feature("message_rows", || message_rows::install(&image, &ix));
++   #[cfg(windows)]
+    feature("reading", || reading::install(&image, &ix));
+    #[cfg(windows)]
+    feature("reaction_pills", || reaction_pills::install(&image, &ix));
+@@ -770,6 +774,8 @@ pub fn start(home: PathBuf, mut bundled: Vec<Plugin>) -> Result<Started, Error>
+    }
+    bundled.extend(managed::bundled());
+    safe_mode::begin(&home);
++   #[cfg(windows)]
++   message_rows::begin(&home);
+    gpui::themes::load_saved(&home);
+    gpui_font::load_saved(&home);
+    let prepared = PREPARED
+@@ -1932,7 +1938,9 @@ impl Platform for Desktop {
+       }
+       match decoration {
+          Decoration::MemberListHeader => member_header::hooked(),
+-         Decoration::LinkTooltip | Decoration::ReplyTooltip => cfg!(windows),
++         Decoration::LinkTooltip | Decoration::ReplyTooltip | Decoration::MessageEmbed => {
++            cfg!(windows)
++         },
+          Decoration::AuthorText => author_text::hooked(),
+          Decoration::MessageHeaderStart => headers::draws_start(),
+          #[cfg(windows)]
+@@ -2009,11 +2017,16 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
+       Decoration::MemberListHeader => member_header::redecorate(id),
+       Decoration::ProfileSection => {},
+       #[cfg(windows)]
+-      Decoration::LinkTooltip | Decoration::ReplyTooltip => link_look::redecorate(decoration, id),
++      Decoration::LinkTooltip | Decoration::ReplyTooltip | Decoration::MessageEmbed => {
++         link_look::redecorate(decoration, id);
++      },
+       #[cfg(windows)]
+       Decoration::ReactionPill => reaction_pills::redecorate(id),
+       #[cfg(not(windows))]
+-      Decoration::LinkTooltip | Decoration::ReplyTooltip | Decoration::ReactionPill => {},
++      Decoration::LinkTooltip
++      | Decoration::ReplyTooltip
++      | Decoration::ReactionPill
++      | Decoration::MessageEmbed => {},
+       Decoration::MemberName
+       | Decoration::AuthorName
+       | Decoration::AuthorText
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index 1ffc04ac..7b4f114b 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -69,7 +69,11 @@ const REPLY_TIP: u64 = 2;
+ const STAMPED: u64 = 3;
+ const NO_COLOR: u64 = 4;
+ 
+-const PLACES: [Decoration; 2] = [Decoration::LinkTooltip, Decoration::ReplyTooltip];
++const PLACES: [Decoration; 3] = [
++   Decoration::LinkTooltip,
++   Decoration::ReplyTooltip,
++   Decoration::MessageEmbed,
++];
+ 
+ type Tips = BoundedCache<Option<String>>;
+ 
+@@ -81,7 +85,7 @@ static KEEP: OnceLock<StepFn> = OnceLock::new();
+ static STAMPS: AtomicBool = AtomicBool::new(false);
+ static COLORS: RwLock<Vec<(u32, &'static str)>> = RwLock::new(Vec::new());
+ static COLORING: AtomicBool = AtomicBool::new(false);
+-static TIPS: LazyLock<[RwLock<Tips>; 2]> =
++static TIPS: LazyLock<[RwLock<Tips>; 3]> =
+    LazyLock::new(|| std::array::from_fn(|_| RwLock::new(BoundedCache::new(MOST_TIPS))));
+ static WORKER: OnceLock<Mutex<mpsc::Sender<u64>>> = OnceLock::new();
+ static TOLD: Told = Told::new();
+@@ -177,6 +181,7 @@ pub fn decorates(decoration: Decoration) -> bool {
+          PRESS.get().is_some() && crate::discord::host_allocator().0.is_some()
+       },
+       Decoration::ReplyTooltip => draws_replies(),
++      Decoration::MessageEmbed => crate::message_rows::ready(),
+       _ => true,
+    }
+ }
+@@ -229,7 +234,7 @@ pub fn redecorate(place: Decoration, id: Option<u64>) {
+    redraw();
+ }
+ 
+-fn tip(place: Decoration, id: u64) -> Option<String> {
++pub fn tip(place: Decoration, id: u64) -> Option<String> {
+    if !phoenix_runtime::wasm_decorates(place) {
+       return None;
+    }
+@@ -292,7 +297,8 @@ fn answer(asked: &mpsc::Receiver<u64>) {
+                .flat_map(|rendered| &rendered.pieces)
+                .map(|piece| piece.text.as_str())
+                .collect::<String>();
+-            let text = Some(shortened(&text)).filter(|text| !text.is_empty());
++            let text = if place == Decoration::MessageEmbed { text } else { shortened(&text) };
++            let text = Some(text).filter(|text| !text.is_empty());
+             changed |= text.is_some()
+                && tips
+                   .write()
+@@ -365,7 +371,8 @@ unsafe fn look(action: *const u64, found: &LinkPiece) -> Option<Look> {
+    {
+       let id = message_in(ids)?;
+       let text = tip(Decoration::LinkTooltip, id)?;
+-      return Some(Look::Tooltip(dated(text, id)));
++      let message = crate::message_rows::tooltip(id);
++      return Some(Look::Tooltip(message.unwrap_or_else(|| dated(text, id))));
+    }
+    None
+ }
+@@ -526,7 +533,7 @@ unsafe extern "C" fn draw_detour(
+          tips
+             .then(|| tip(Decoration::ReplyTooltip, id))
+             .flatten()
+-            .map(|text| dated(text, id)),
++            .map(|text| crate::message_rows::tooltip(id).map_or_else(|| Err(dated(text, id)), Ok)),
+       )
+    });
+    let (time, text) = texts.unwrap_or_default();
+@@ -553,11 +560,16 @@ unsafe extern "C" fn draw_detour(
+    if let Some(text) = text {
+       // SAFETY: as above.
+       node = unsafe {
+-         crate::drawn::append(
+-            node,
+-            &format!("plumecord-reply-tooltip-{id}"),
+-            Box::new(move || overlay(&text)),
+-         )
++         match text {
++            Ok(message) => crate::message_rows::with_tooltip(node, &message),
++            Err(text) => {
++               crate::drawn::append(
++                  node,
++                  &format!("plumecord-reply-tooltip-{id}"),
++                  Box::new(move || overlay(&text)),
++               )
++            },
++         }
+       };
+       if TOLD.first(REPLY_TIP) {
+          log::info!("replies: a reply got its tooltip, told once");
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index 8c6479c2..c4ea197f 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -129,6 +129,7 @@ impl Place {
+          | Decoration::LinkTooltip
+          | Decoration::ReplyTooltip
+          | Decoration::ReactionPill
++         | Decoration::MessageEmbed
+          | Decoration::MemberListHeader
+          | Decoration::ProfileSection => None,
+       }
+diff --git a/crates/runtime-desktop/src/message_rows.rs b/crates/runtime-desktop/src/message_rows.rs
+new file mode 100644
+index 00000000..923eec57
+--- /dev/null
++++ b/crates/runtime-desktop/src/message_rows.rs
+@@ -0,0 +1,774 @@
++use std::{
++   cell::RefCell,
++   collections::VecDeque,
++   mem::MaybeUninit,
++   panic::catch_unwind,
++   path::{
++      Path,
++      PathBuf,
++   },
++   ptr,
++   sync::{
++      Arc,
++      LazyLock,
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::Duration,
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::{
++   Decoration,
++   update::VERSION,
++};
++use phoenix_sigs::locate::{
++   links::{
++      ChatTooltip,
++      EmbedCard,
++   },
++   message_draw::MessageDraw,
++};
++use serde_json::Value;
++
++use crate::{
++   cache::BoundedCache,
++   gpui::{
++      self,
++      RawAnyElement,
++      SharedString,
++   },
++   located::Calls as _,
++   told::Told,
++};
++
++type ParseFn = unsafe extern "C" fn(*mut u64, *const u8, usize) -> *mut u64;
++type ContextFn =
++   unsafe extern "C" fn(*mut u64, usize, usize, usize, usize, usize, usize, usize) -> *mut u64;
++type CloneFn = unsafe extern "C" fn(*mut u64, *const u64) -> *mut u64;
++type DropFn = unsafe extern "C" fn(*mut u64);
++type DrawFn = unsafe extern "C" fn(*mut RawAnyElement, usize, *const Row) -> *mut RawAnyElement;
++type CardFn = unsafe extern "C" fn(u64, *const u8, usize) -> usize;
++type TooltipFn =
++   unsafe extern "C" fn(*mut RawAnyElement, *const u8, usize, *const usize) -> *mut RawAnyElement;
++type AddFn = unsafe extern "C" fn(usize, *mut SharedString) -> usize;
++
++const STILL: u8 = 5;
++const NOT_PARSED: u64 = 2;
++const MOST_MESSAGES: usize = 48;
++const MOST_EMBEDS: usize = 256;
++const FIRST_EMBEDS: usize = 10;
++const WIDTH: f32 = 432.0;
++const TOOLTIP_PADDING: f32 = 8.0;
++const TOOLTIP_RADIUS: f32 = 8.0;
++const MARK: &str = "plumecord-message:";
++
++const NO_CONTEXT: u64 = 0;
++const UNREADABLE: u64 = 1;
++const DREW: u64 = 2;
++const BUSY: u64 = 3;
++
++const TRIAL_FILE: &str = "message-rows";
++const STEADY: Duration = Duration::from_secs(10);
++const MOST_FAILED: u32 = 2;
++
++#[repr(C)]
++struct Row {
++   context: *const u64,
++   window:  usize,
++   app:     usize,
++   message: *const u64,
++   none:    [usize; 6],
++   place:   u8,
++   flags:   [u8; 7],
++}
++
++type Linked = (Arc<str>, Vec<Option<u64>>);
++
++static FOUND: OnceLock<(MessageDraw, EmbedCard)> = OnceLock::new();
++static CONTEXT: OnceLock<ContextFn> = OnceLock::new();
++static CARD: OnceLock<CardFn> = OnceLock::new();
++static TOOLTIP: OnceLock<(ChatTooltip, TooltipFn)> = OnceLock::new();
++static LINKED: LazyLock<Mutex<BoundedCache<Linked>>> =
++   LazyLock::new(|| Mutex::new(BoundedCache::new(MOST_EMBEDS)));
++static TOLD: Told = Told::new();
++static TRIAL: OnceLock<(PathBuf, Trial)> = OnceLock::new();
++static ALLOWED: AtomicBool = AtomicBool::new(false);
++static NEW: AtomicBool = AtomicBool::new(false);
++static STARTED: OnceLock<bool> = OnceLock::new();
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Trial {
++   failed: u32,
++   new:    bool,
++   build:  String,
++}
++
++impl Trial {
++   fn read(text: &str) -> Option<Self> {
++      let mut lines = text.lines();
++      Some(Self {
++         failed: lines.next()?.parse().ok()?,
++         new:    lines.next()? == "new",
++         build:  lines.next()?.to_owned(),
++      })
++   }
++
++   fn judge(left: Option<&str>, build: &str) -> (Self, bool) {
++      let fresh = Self {
++         failed: 0,
++         new:    false,
++         build:  build.to_owned(),
++      };
++      let last = left
++         .and_then(Self::read)
++         .filter(|last| last.build == build)
++         .unwrap_or(fresh);
++      let failed = last.failed + u32::from(last.new);
++      let allowed = !last.new && failed < MOST_FAILED;
++      (
++         Self {
++            failed,
++            new: false,
++            ..last
++         },
++         allowed,
++      )
++   }
++
++   fn text(&self, new: bool) -> String {
++      let state = if new { "new" } else { "steady" };
++      format!("{}\n{state}\n{}\n", self.failed, self.build)
++   }
++}
++
++pub fn begin(home: &Path) {
++   let path = home.join(TRIAL_FILE);
++   let discord = crate::discord_version::installed().unwrap_or_default();
++   let left = std::fs::read_to_string(&path).ok();
++   let (trial, allowed) = Trial::judge(left.as_deref(), &format!("{VERSION} {discord}"));
++   if !allowed {
++      log::warn!(
++         "message rows: Discord ended while the first ones were drawn ({} times), linked messages \
++          show as text {}",
++         trial.failed,
++         if trial.failed < MOST_FAILED { "for this run" } else { "until an update" }
++      );
++   }
++   if left.is_some() {
++      note(&path, &trial.text(false));
++   }
++   ALLOWED.store(allowed, Ordering::Release);
++   let _ = TRIAL.set((path, trial));
++}
++
++fn note(path: &Path, text: &str) -> bool {
++   std::fs::write(path, text)
++      .inspect_err(|err| log::warn!("message rows: {TRIAL_FILE}: {err}"))
++      .is_ok()
++}
++
++fn started() -> bool {
++   *STARTED.get_or_init(|| {
++      let Some((path, trial)) = TRIAL.get() else {
++         return false;
++      };
++      if !note(path, &trial.text(true)) {
++         return false;
++      }
++      NEW.store(true, Ordering::Release);
++      let watched = std::thread::Builder::new()
++         .name("plumecord-message-rows".to_owned())
++         .spawn(move || {
++            std::thread::sleep(STEADY);
++            if NEW.swap(false, Ordering::AcqRel) {
++               let _ = std::fs::remove_file(path);
++            }
++         });
++      watched.is_ok()
++   })
++}
++
++pub fn ended_well() {
++   if NEW.swap(false, Ordering::AcqRel)
++      && let Some((path, trial)) = TRIAL.get()
++   {
++      let _ = std::fs::write(path, trial.text(false));
++   }
++}
++
++struct Kept {
++   words: Box<[u128]>,
++   drop:  DropFn,
++}
++
++impl Kept {
++   fn new(size: usize, drop: DropFn, fill: impl FnOnce(*mut u64) -> bool) -> Option<Self> {
++      let mut words = vec![0; size.div_ceil(size_of::<u128>())].into_boxed_slice();
++      if fill(words.as_mut_ptr().cast()) {
++         Some(Self { words, drop })
++      } else {
++         None
++      }
++   }
++
++   fn as_ptr(&self) -> *const u64 {
++      self.words.as_ptr().cast()
++   }
++}
++
++impl Drop for Kept {
++   fn drop(&mut self) {
++      // SAFETY: `fill` made the value, on this same thread, and it is dropped
++      // once.
++      unsafe { (self.drop)(self.words.as_mut_ptr().cast()) };
++   }
++}
++
++#[derive(Default)]
++struct Held {
++   context:  Option<Kept>,
++   messages: VecDeque<(u64, String, Option<Kept>)>,
++}
++
++thread_local! {
++   static HELD: RefCell<std::mem::ManuallyDrop<Held>> = RefCell::default();
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = crate::located::MESSAGE_DRAW
++      .get(ix)
++      .and_then(|draw| Ok((draw, crate::located::EMBED_CARD.get(ix)?)))
++      .and_then(|(draw, card)| {
++         ix.calls::<ParseFn>(draw.parse)?;
++         ix.calls::<CloneFn>(draw.clone)?;
++         ix.calls::<DropFn>(draw.drop_context)?;
++         ix.calls::<DropFn>(draw.drop_message)?;
++         ix.calls::<DrawFn>(draw.draw)?;
++         Ok((draw, card))
++      });
++   let (draw, card) = match found {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("message rows: {err}, linked messages show as text");
++         return;
++      },
++   };
++   // SAFETY: runs before Discord's threads. Each detour takes its function's
++   // arguments, forwards all of them and returns what Discord returned.
++   unsafe {
++      let Some(context) = crate::hook::<ContextFn>(
++         image,
++         draw.context,
++         context_detour as *const () as usize,
++         "message rows: hook of the row context failed",
++      ) else {
++         return;
++      };
++      let _ = CONTEXT.set(context);
++      let Some(orig) = crate::hook::<CardFn>(
++         image,
++         card.draw,
++         card_detour as *const () as usize,
++         "message rows: hook of the embeds failed",
++      ) else {
++         return;
++      };
++      let _ = CARD.set(orig);
++   }
++   log::info!("message rows: found {draw:x?} and {card:x?}");
++   let _ = FOUND.set((draw, card));
++   let tooltip = crate::located::CHAT_TOOLTIP.get(ix).and_then(|found| {
++      ix.calls::<AddFn>(found.add)?;
++      Ok(found)
++   });
++   match tooltip {
++      // SAFETY: as above.
++      Ok(found) => unsafe {
++         if let Some(orig) = crate::hook::<TooltipFn>(
++            image,
++            found.render,
++            tooltip_detour as *const () as usize,
++            "message rows: hook of the tooltips failed",
++         ) {
++            let _ = TOOLTIP.set((found, orig));
++         }
++      },
++      Err(err) => log::warn!("message rows: {err}, tooltips show messages as text"),
++   }
++}
++
++pub fn tooltip(id: u64) -> Option<String> {
++   (on() && ready() && TOOLTIP.get().is_some())
++      .then(|| crate::link_look::tip(Decoration::MessageEmbed, id))
++      .flatten()
++      .map(|_| format!("{MARK}{id}"))
++}
++
++/// # Safety
++///
++/// `node` is a node Discord just built and hands on.
++pub unsafe fn with_tooltip(node: usize, text: &str) -> usize {
++   let Some((found, _)) = TOOLTIP.get() else {
++      return node;
++   };
++   let mut text = SharedString::from_str(text);
++   // SAFETY: the locator read the step from where Discord gives a button its
++   // tooltip. The text moves into the node.
++   unsafe { std::mem::transmute::<usize, AddFn>(found.add)(node, &raw mut text) }
++}
++
++fn marked(text: &str) -> Option<u64> {
++   text.strip_prefix(MARK)?.parse().ok()
++}
++
++unsafe extern "C" fn tooltip_detour(
++   out: *mut RawAnyElement,
++   tooltip: *const u8,
++   window: usize,
++   context: *const usize,
++) -> *mut RawAnyElement {
++   let Some((found, orig)) = TOOLTIP.get() else {
++      return out;
++   };
++   let message = catch_unwind(|| {
++      // SAFETY: the tooltip Discord draws, live for the call. The locator read
++      // where it keeps its text.
++      let id = marked(&unsafe { gpui::shared_str(tooltip.add(found.text).cast()) }?)?;
++      // SAFETY: a view's context starts with the app.
++      let app = unsafe { context.read() };
++      crate::link_look::tip(Decoration::MessageEmbed, id)
++         .and_then(|json| row(id, &json, window, app))
++         .and_then(|row| bubble(row, app))
++         .or_else(|| gpui::str_to_any("Message not loaded"))
++   });
++   if let Some(element) = message.ok().flatten() {
++      // SAFETY: Discord's own slot for the element.
++      unsafe { out.write(element) };
++      return out;
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { orig(out, tooltip, window, context) }
++}
++
++fn bubble(mut row: RawAnyElement, app: usize) -> Option<RawAnyElement> {
++   gpui::with_app(ptr::with_exposed_provenance_mut(app), || {
++      let (surface, edge) = crate::modal::hover_bar_colors(&crate::mana_theme::sunbird_palette());
++      let mut bubble = gpui::raw_div()?;
++      gpui::style_div(&mut bubble, |s| {
++         s.solid_background(surface);
++         s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
++         s.hsla(s.at.border_color, edge);
++         s.lengths(&s.at.corner_radii, gpui::zoomed(TOOLTIP_RADIUS));
++         s.pad_xy(TOOLTIP_PADDING, TOOLTIP_PADDING);
++      });
++      gpui::push_any(&mut bubble, &mut row);
++      gpui::div_any(bubble)
++   })
++}
++
++pub fn ready() -> bool {
++   ALLOWED.load(Ordering::Acquire)
++      && crate::modal::reads_entities()
++      && FOUND.get().is_some()
++      && crate::message::ready() && crate::favorite_media::takes_components()
++}
++
++pub fn on() -> bool {
++   phoenix_runtime::wasm_decorates(Decoration::MessageEmbed)
++}
++
++unsafe extern "C" fn context_detour(
++   out: *mut u64,
++   a1: usize,
++   a2: usize,
++   a3: usize,
++   a4: usize,
++   a5: usize,
++   a6: usize,
++   a7: usize,
++) -> *mut u64 {
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { CONTEXT.wait()(out, a1, a2, a3, a4, a5, a6, a7) };
++   let _ = catch_unwind(|| if on() { keep(out) } else { let_go() });
++   made
++}
++
++fn let_go() {
++   let last = HELD.with_borrow_mut(|held| {
++      (held.context.is_some() || !held.messages.is_empty()).then(|| std::mem::take(&mut **held))
++   });
++   drop(last);
++}
++
++fn keep(context: *const u64) {
++   let Some((found, _)) = FOUND.get() else {
++      return;
++   };
++   // SAFETY: the locator read both functions and the size from the code that
++   // clones and drops a context. `context` is live until the pane is drawn.
++   let clone = unsafe {
++      let copy = std::mem::transmute::<usize, CloneFn>(found.clone);
++      Kept::new(
++         found.context_size,
++         std::mem::transmute::<usize, DropFn>(found.drop_context),
++         |out| {
++            copy(out, context);
++            true
++         },
++      )
++   };
++   let last = HELD.with_borrow_mut(|held| std::mem::replace(&mut held.context, clone));
++   drop(last);
++}
++
++unsafe extern "C" fn card_detour(message: u64, embed: *const u8, context: usize) -> usize {
++   // SAFETY: Discord's own arguments.
++   let node = unsafe { CARD.wait()(message, embed, context) };
++   if node == 0 || embed.is_null() || !on() {
++      return node;
++   }
++   // SAFETY: Discord lends the embed to the hooked function.
++   let shown = catch_unwind(|| unsafe { standing_for(message, embed) });
++   let Some((id, json)) = shown.ok().flatten() else {
++      return node;
++   };
++   // SAFETY: a node Discord just built and hands on, which takes one more
++   // component the way it takes a voice message's button.
++   unsafe {
++      crate::drawn::append_in(
++         node,
++         &format!("plumecord-message-{message:x}-{id:x}"),
++         Box::new(move |window, app| row(id, &json, window, app).or_else(|| line(&json))),
++      )
++   }
++}
++
++fn line(json: &str) -> Option<RawAnyElement> {
++   let muted = crate::mana_theme::sunbird_palette().text_muted;
++   let mut line = gpui::raw_div()?;
++   gpui::style_div(&mut line, |s| {
++      s.hsla(s.at.text_color, crate::mana_theme::color_to_hsla(muted, None));
++   });
++   gpui::push_any(&mut line, &mut gpui::str_to_any(&said(json)?)?);
++   gpui::div_any(line)
++}
++
++fn said(json: &str) -> Option<String> {
++   let message = serde_json::from_str::<Value>(json).ok()?;
++   let author = message.get("author")?;
++   let name = ["global_name", "username"]
++      .iter()
++      .find_map(|key| author.get(key)?.as_str())?;
++   let content = message.get("content").and_then(Value::as_str);
++   Some(match content.filter(|content| !content.is_empty()) {
++      Some(content) => format!("{name}: {content}"),
++      None => name.to_owned(),
++   })
++}
++
++unsafe fn standing_for(message: u64, embed: *const u8) -> Option<(u64, String)> {
++   let (_, card) = FOUND.get()?;
++   // SAFETY: the caller's live embed, laid out as the locator read it.
++   let index = unsafe { embed.add(card.index).cast::<usize>().read_unaligned() };
++   if index >= FIRST_EMBEDS {
++      return None;
++   }
++   let json = crate::rows::json(message)?;
++   let id = {
++      let mut linked = LINKED.lock().unwrap_or_else(PoisonError::into_inner);
++      let known = linked
++         .get(message)
++         .filter(|(of, _)| Arc::ptr_eq(of, &json))
++         .map(|(_, ids)| ids.get(index).copied().flatten());
++      known.unwrap_or_else(|| {
++         let ids = stands_for(&json);
++         let id = ids.get(index).copied().flatten();
++         linked.insert(message, (json, ids));
++         id
++      })
++   }?;
++   let json = crate::link_look::tip(Decoration::MessageEmbed, id)?;
++   Some((id, json))
++}
++
++fn stands_for(message: &str) -> Vec<Option<u64>> {
++   let Ok(message) = serde_json::from_str::<Value>(message) else {
++      return Vec::new();
++   };
++   let embeds = message.get("embeds").and_then(Value::as_array);
++   embeds
++      .into_iter()
++      .flatten()
++      .take(FIRST_EMBEDS)
++      .map(|embed| {
++         let empty = ["title", "description", "image", "thumbnail", "video"]
++            .iter()
++            .all(|key| embed.get(key).is_none_or(Value::is_null));
++         empty.then(|| linked(embed.get("url")?.as_str()?)).flatten()
++      })
++      .collect()
++}
++
++fn linked(url: &str) -> Option<u64> {
++   let path = url.strip_prefix("https://discord.com/channels/")?;
++   let mut parts = path.split('/');
++   let (_, _, message) = (parts.next()?, parts.next()?, parts.next()?);
++   parts
++      .next()
++      .is_none()
++      .then(|| message.parse().ok())
++      .flatten()
++}
++
++/// # Safety
++///
++/// `context` is a kept context, `app` the live app.
++unsafe fn views_are_free(found: &MessageDraw, context: *const u64, app: usize) -> bool {
++   const NO_VIEW: u64 = u64::MAX;
++   found.views.iter().all(|&at| {
++      // SAFETY: the locator read where the context holds two `WeakEntity`,
++      // each an id and then its `Weak`.
++      let (id, weak) = unsafe {
++         let view = context.cast::<u8>().add(at);
++         (
++            view.cast::<[u32; 2]>().read_unaligned(),
++            view.add(8).cast::<u64>().read_unaligned(),
++         )
++      };
++      // SAFETY: the caller's app.
++      weak == NO_VIEW
++         || unsafe { crate::modal::can_read(ptr::with_exposed_provenance_mut(app), id) }
++   })
++}
++
++fn row(id: u64, json: &str, window: usize, app: usize) -> Option<RawAnyElement> {
++   let (found, _) = FOUND.get()?;
++   let (context, message) = HELD.with_borrow_mut(|held| {
++      let Some(context) = held.context.as_ref().map(Kept::as_ptr) else {
++         if TOLD.first(NO_CONTEXT) {
++            log::warn!("message rows: no chat was drawn yet, told once");
++         }
++         return None;
++      };
++      // SAFETY: the context was just taken from where it is kept.
++      if !unsafe { views_are_free(found, context, app) } {
++         if TOLD.first(BUSY) {
++            log::warn!("message rows: the chat can't be read while it draws, told once");
++         }
++         return None;
++      }
++      if !started() {
++         return None;
++      }
++      Some((context, parsed(&mut held.messages, found, id, json)?))
++   })?;
++   let args = Row {
++      context,
++      window,
++      app,
++      message,
++      none: [0; 6],
++      place: STILL,
++      flags: [0; 7],
++   };
++   let mut out = MaybeUninit::<RawAnyElement>::uninit();
++   // SAFETY: the locator read the function from the code that draws a pin. It
++   // takes the context and message by reference, both kept past this call, the
++   // window and app Discord lends this component, and options without anything
++   // to drop. The row it writes owns what it draws.
++   let mut drawn = unsafe {
++      let draw = std::mem::transmute::<usize, DrawFn>(found.draw);
++      draw(out.as_mut_ptr(), 0, &raw const args);
++      out.assume_init()
++   };
++   if TOLD.first(DREW) {
++      log::info!("message rows: drew a linked message, told once");
++   }
++   gpui::with_app(ptr::with_exposed_provenance_mut(app), || {
++      let mut frame = gpui::raw_div()?;
++      gpui::style_div(&mut frame, |s| {
++         s.length(s.at.size[0], gpui::zoomed(WIDTH));
++      });
++      gpui::push_any(&mut frame, &mut drawn);
++      gpui::div_any(frame)
++   })
++}
++
++fn parsed(
++   messages: &mut VecDeque<(u64, String, Option<Kept>)>,
++   found: &MessageDraw,
++   id: u64,
++   json: &str,
++) -> Option<*const u64> {
++   let known = messages.iter().position(|(known, ..)| *known == id);
++   if let Some(at) = known
++      && messages[at].1 != json
++   {
++      messages.remove(at);
++   }
++   if !messages.iter().any(|(known, ..)| *known == id) {
++      if messages.len() >= MOST_MESSAGES {
++         messages.pop_front();
++      }
++      // SAFETY: the locator read the function, the size it fills and the drop
++      // from where Discord parses a message. A failed one leaves an error, not
++      // a message.
++      let message = unsafe {
++         let parse = std::mem::transmute::<usize, ParseFn>(found.parse);
++         Kept::new(
++            found.message_size,
++            std::mem::transmute::<usize, DropFn>(found.drop_message),
++            |out| {
++               parse(out, json.as_ptr(), json.len());
++               out.read() != NOT_PARSED
++            },
++         )
++      };
++      if message.is_none() && TOLD.first(UNREADABLE) {
++         log::warn!("message rows: Discord could not read a linked message, told once");
++      }
++      messages.push_back((id, json.to_owned(), message));
++   }
++   messages
++      .iter()
++      .find(|(known, ..)| *known == id)
++      .and_then(|(_, _, message)| message.as_ref().map(Kept::as_ptr))
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      cell::Cell,
++      mem::offset_of,
++   };
++
++   use super::*;
++
++   #[test]
++   fn only_an_embed_with_nothing_but_a_link_stands_for_a_message() {
++      let message = r#"{"embeds":[
++         {"type":"rich","url":"https://discord.com/channels/1/2/3","author":{"name":"a"}},
++         {"type":"rich","url":"https://discord.com/channels/@me/2/4","image":null},
++         {"type":"rich","url":"https://discord.com/channels/1/2/5","description":"text"},
++         {"type":"rich","url":"https://discord.com/channels/1/2"},
++         {"type":"rich","url":"https://discord.com/channels/1/2/3/4"},
++         {"type":"rich","url":"https://example.com/channels/1/2/3"},
++         {"type":"rich"}]}"#;
++      assert_eq!(stands_for(message), [
++         Some(3),
++         Some(4),
++         None,
++         None,
++         None,
++         None,
++         None
++      ]);
++      assert_eq!(stands_for("{}"), []);
++      assert_eq!(stands_for("not json"), []);
++   }
++
++   #[test]
++   fn only_our_own_tooltips_show_a_message() {
++      assert_eq!(marked(&format!("{MARK}12")), Some(12));
++      for text in ["", "12", MARK, "plumecord-message:x", "Remove all embeds"] {
++         assert_eq!(marked(text), None);
++      }
++   }
++
++   #[test]
++   fn a_row_is_laid_out_as_discord_reads_it() {
++      assert_eq!(size_of::<Row>(), 0x58);
++      assert_eq!(offset_of!(Row, message), 0x18);
++      assert_eq!(offset_of!(Row, place), 0x18 + 0x38);
++   }
++
++   #[test]
++   fn a_row_that_is_not_drawn_leaves_a_line() {
++      assert_eq!(
++         said(r#"{"author":{"username":"a","global_name":"A"},"content":"hi"}"#).as_deref(),
++         Some("A: hi")
++      );
++      assert_eq!(
++         said(r#"{"author":{"username":"a","global_name":null},"content":""}"#).as_deref(),
++         Some("a")
++      );
++      assert_eq!(said("{}"), None);
++   }
++
++   #[test]
++   fn a_run_that_ended_with_new_rows_keeps_the_next_one_from_drawing() {
++      let (trial, allowed) = Trial::judge(None, "1 a");
++      assert!(allowed);
++      let crashed = trial.text(true);
++      let (trial, allowed) = Trial::judge(Some(&crashed), "1 a");
++      assert!(!allowed, "the start after shows text");
++      let (trial, allowed) = Trial::judge(Some(&trial.text(false)), "1 a");
++      assert!(allowed, "the one after that tries again");
++      let (trial, allowed) = Trial::judge(Some(&trial.text(true)), "1 a");
++      assert!(!allowed);
++      let twice = trial.text(false);
++      assert!(!Trial::judge(Some(&twice), "1 a").1, "no third try");
++      assert!(Trial::judge(Some(&twice), "1 b").1, "until something changes");
++      for broken in ["", "x", "1", "1\nnew"] {
++         assert!(Trial::judge(Some(broken), "1 a").1);
++      }
++   }
++
++   thread_local! {
++      static PARSED: Cell<usize> = const { Cell::new(0) };
++      static DROPPED: Cell<usize> = const { Cell::new(0) };
++   }
++
++   unsafe extern "C" fn parse(out: *mut u64, json: *const u8, len: usize) -> *mut u64 {
++      PARSED.set(PARSED.get() + 1);
++      let json = unsafe { std::slice::from_raw_parts(json, len) };
++      unsafe { out.write(if json == b"broken" { NOT_PARSED } else { 1 }) };
++      out
++   }
++
++   unsafe extern "C" fn dropped(_: *mut u64) {
++      DROPPED.set(DROPPED.get() + 1);
++   }
++
++   #[test]
++   fn a_message_is_parsed_once_and_dropped_once() {
++      let found = MessageDraw {
++         parse:        parse as *const () as usize,
++         message_size: 0x2B0,
++         drop_message: dropped as *const () as usize,
++         context:      0,
++         context_size: 0,
++         views:        [0; 2],
++         clone:        0,
++         drop_context: 0,
++         draw:         0,
++      };
++      let mut messages = VecDeque::new();
++      let first = parsed(&mut messages, &found, 1, "{}");
++      assert!(first.is_some());
++      assert_eq!(parsed(&mut messages, &found, 1, "{}"), first);
++      assert_eq!((PARSED.get(), DROPPED.get()), (1, 0));
++
++      assert!(parsed(&mut messages, &found, 1, "{\"edited\":1}").is_some());
++      assert_eq!((PARSED.get(), DROPPED.get()), (2, 1));
++
++      for _ in 0..3 {
++         assert!(parsed(&mut messages, &found, 2, "broken").is_none());
++      }
++      assert_eq!((PARSED.get(), DROPPED.get()), (3, 1), "nothing to drop");
++
++      for id in 10..10 + MOST_MESSAGES as u64 {
++         parsed(&mut messages, &found, id, "{}");
++      }
++      assert_eq!(messages.len(), MOST_MESSAGES);
++      assert_eq!(DROPPED.get(), 2);
++      drop(messages);
++      assert_eq!(DROPPED.get(), 2 + MOST_MESSAGES);
++   }
++}
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index d0726935..c80ebf3f 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -2770,6 +2770,24 @@ unsafe fn field_ptr(app: *mut c_void, entity: &RawEntity) -> *mut c_void {
+    }
+ }
+ 
++pub fn reads_entities() -> bool {
++   FIELD_SYM.get().is_some()
++}
++
++/// # Safety
++///
++/// `app` is the live app of a call from Discord's UI thread.
++pub unsafe fn can_read(app: *mut c_void, [id_lo, id_hi]: [u32; 2]) -> bool {
++   let Some(tf) = FIELD_SYM.get().filter(|_| !app.is_null()) else {
++      return false;
++   };
++   // SAFETY: `app` is live. A lookup of an id that is gone finds nothing.
++   unsafe {
++      let entities = app.cast::<u8>().add(tf.layout.app_entities);
++      !(tf.entity_map_get)(entities.cast::<c_void>(), id_lo, id_hi).is_null()
++   }
++}
++
+ /// Whether the field still has a pending value waiting to be displayed.
+ unsafe fn field_has_pending(tf: &TextFieldSymbols, field: *mut c_void) -> bool {
+    if field.is_null() || field as usize == 1 {
+@@ -3549,7 +3567,7 @@ fn submitter(section: &ModalSection) -> Option<OnPress> {
+ }
+ 
+ #[cfg(x86_desktop)]
+-fn hover_bar_colors(pal: &crate::mana_theme::SunbirdPalette) -> ([f32; 4], [f32; 4]) {
++pub fn hover_bar_colors(pal: &crate::mana_theme::SunbirdPalette) -> ([f32; 4], [f32; 4]) {
+    (
+       crate::mana_theme::color_to_hsla(pal.bg_surface, Some(1.0)),
+       crate::mana_theme::color_to_hsla(pal.text, Some(HOVER_BAR_EDGE_ALPHA)),
+diff --git a/crates/runtime-desktop/src/rows.rs b/crates/runtime-desktop/src/rows.rs
+index 3aea5cc1..7d68b8e4 100644
+--- a/crates/runtime-desktop/src/rows.rs
++++ b/crates/runtime-desktop/src/rows.rs
+@@ -27,6 +27,7 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
+ fn needs_message() -> bool {
+    #[cfg(windows)]
+    if phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::ReactionPill)
++      || crate::message_rows::on()
+       || crate::attachment_actions::on()
+       || crate::hover_actions::on()
+       || crate::quick_reply::on()
+diff --git a/crates/runtime-desktop/src/safe_mode.rs b/crates/runtime-desktop/src/safe_mode.rs
+index 586d5afd..45aec686 100644
+--- a/crates/runtime-desktop/src/safe_mode.rs
++++ b/crates/runtime-desktop/src/safe_mode.rs
+@@ -130,6 +130,8 @@ fn write_streak(streak: u32) {
+ /// A process that exits on its own ended well, however early.
+ extern "C" fn clean_exit() {
+    write_streak(0);
++   #[cfg(windows)]
++   crate::message_rows::ended_well();
+ }
+ 
+ extern "C" fn flush_vouches() {
+diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
+index 2dbe769d..9f92dde3 100644
+--- a/crates/runtime-mobile/src/patches/wasm.rs
++++ b/crates/runtime-mobile/src/patches/wasm.rs
+@@ -163,6 +163,7 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
+       | Decoration::MessageToolbar
+       | Decoration::MessageMedia
+       | Decoration::MessageTime
++      | Decoration::MessageEmbed
+       | Decoration::MessageText => None,
+    }
+ }
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 5b85a494..382b3409 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -449,6 +449,7 @@ pub enum Decoration {
+    MessageMedia,
+    /// After a message's timestamp on Desktop, by message id.
+    MessageTime,
++   MessageEmbed,
+ }
+ 
+ /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index 6ddcbf63..66dcb32b 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -40,7 +40,7 @@ struct Registration {
+ static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+ /// Registrations per [`Decoration`], read on Discord's render paths without
+ /// the lock.
+-static COUNTS: [AtomicUsize; 19] = [const { AtomicUsize::new(0) }; 19];
++static COUNTS: [AtomicUsize; 20] = [const { AtomicUsize::new(0) }; 20];
+ 
+ const fn slot(decoration: Decoration) -> usize {
+    match decoration {
+@@ -63,6 +63,7 @@ const fn slot(decoration: Decoration) -> usize {
+       Decoration::MessageToolbar => 16,
+       Decoration::MessageMedia => 17,
+       Decoration::MessageTime => 18,
++      Decoration::MessageEmbed => 19,
+    }
+ }
+ 
+@@ -89,6 +90,7 @@ pub fn named(name: &str) -> Option<Decoration> {
+       "message-toolbar" => Decoration::MessageToolbar,
+       "message-media" => Decoration::MessageMedia,
+       "message-time" => Decoration::MessageTime,
++      "message-embed" => Decoration::MessageEmbed,
+       _ => return None,
+    })
+ }
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 62d694a9..24ca334f 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -91,6 +91,8 @@ pub mod media_viewer;
+ #[cfg(desktop_locators)]
+ pub mod message;
+ #[cfg(desktop_locators)]
++pub mod message_draw;
++#[cfg(desktop_locators)]
+ pub mod media_item;
+ #[cfg(desktop_locators)]
+ pub mod message_fade;
+@@ -1186,6 +1188,45 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "message draw",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = message_draw::message_draw(ix)?;
++         hookable(ix, found.context)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "chat tooltip",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = links::chat_tooltip(ix)?;
++         hookable(ix, found.render)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "embed card",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = links::embed_card(ix)?;
++         hookable(ix, found.draw)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "status dots",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/links.rs b/crates/sigs/src/locate/links.rs
+index 0c398147..97d07d7b 100644
+--- a/crates/sigs/src/locate/links.rs
++++ b/crates/sigs/src/locate/links.rs
+@@ -12,6 +12,7 @@ use crate::{
+       Func,
+       Funcs,
+       Index,
++      Op,
+    },
+ };
+ 
+@@ -314,6 +315,112 @@ pub fn reply_bar(ix: &Index<'_>) -> Found<ReplyBar> {
+    })
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct EmbedCard {
++   pub draw:  usize,
++   pub index: usize,
++}
++
++pub fn embed_card(ix: &Index<'_>) -> Found<EmbedCard> {
++   const HEAD: usize = 40;
++   let draw = ix
++      .literal(b"embed-footer-")
++      .and(&ix.literal(b"embed-gallery-"))
++      .one("embed card")?;
++   words(ix, &draw, 0)?;
++   let index = insns(ix, &draw)
++      .iter()
++      .take(HEAD)
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Add
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == Register::RDX
++      })
++      .and_then(|insn| usize::try_from(insn.memory_displacement64()).ok())
++      .ok_or("the embed card reads no index")?;
++   Ok(EmbedCard {
++      draw: draw.start,
++      index,
++   })
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ChatTooltip {
++   pub add:    usize,
++   pub render: usize,
++   pub text:   usize,
++}
++
++pub fn chat_tooltip(ix: &Index<'_>) -> Found<ChatTooltip> {
++   const SAYS: &[u8] = b"SUPPRESS_ALL_EMBEDS";
++   let button = ix
++      .literal(SAYS)
++      .and(&ix.literal(b"embed-suppress-"))
++      .one("embed suppress button")?;
++   let said = ix.text(SAYS);
++   let steps = button.steps();
++   let named = steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Addr { target, .. } if said.contains(&target)))
++      .ok_or("the embed suppress button says nothing")?;
++   let add = steps[named..]
++      .iter()
++      .filter_map(|step| button.callee(step))
++      .nth(1)
++      .ok_or("the embed suppress button has no tooltip")?;
++   words(ix, &ix.func(add)?, 0)?;
++
++   let render = ix
++      .source("leyline/src/tooltip_view.rs")
++      .filter(|func| {
++         let callers = func
++            .callers()
++            .filter(|caller| caller.calls().contains(&func.start));
++         callers.len() == 1
++            && callers
++               .iter()
++               .all(|caller| caller.size() < 0x200 && caller.callers().is_empty())
++      })
++      .one("tooltip")?;
++   words(ix, &render, 0)?;
++   Ok(ChatTooltip {
++      add,
++      render: render.start,
++      text: tooltip_text(ix, &render)?,
++   })
++}
++
++fn tooltip_text(ix: &Index<'_>, render: &Func<'_>) -> Found<usize> {
++   const HEAP: u64 = 0x19;
++   const HEAD: usize = 24;
++   let steps = render.steps();
++   let tooltip = ix.isa.arg(1).ok_or("no second argument")?;
++   let held = steps
++      .iter()
++      .take(HEAD)
++      .find_map(|step| {
++         match step.op {
++            Op::Move { dst, src } if src == tooltip => Some(dst),
++            _ => None,
++         }
++      })
++      .ok_or("the tooltip's render keeps no tooltip")?;
++   steps
++      .iter()
++      .find_map(|step| {
++         match step.op {
++            Op::CmpMem {
++               base,
++               offset,
++               size: 1,
++               value: HEAP,
++            } if base == held => usize::try_from(offset).ok(),
++            _ => None,
++         }
++      })
++      .ok_or_else(|| "the tooltip reads no text".to_owned())
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct LinkPiece {
+    pub press:   usize,
+diff --git a/crates/sigs/src/locate/message_draw.rs b/crates/sigs/src/locate/message_draw.rs
+new file mode 100644
+index 00000000..4692eb2f
+--- /dev/null
++++ b/crates/sigs/src/locate/message_draw.rs
+@@ -0,0 +1,227 @@
++use crate::{
++   Found,
++   index::{
++      Func,
++      Funcs,
++      Index,
++      Op,
++      Step,
++      Value,
++   },
++   one,
++};
++
++const EXPECTED: &[u8] = b"struct Message with ";
++const ROW: &[u8] = b"preview_row";
++const PANE: &[u8] = b"pane state";
++const MOST: u64 = 0x1000;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct MessageDraw {
++   pub parse:        usize,
++   pub message_size: usize,
++   pub drop_message: usize,
++   pub context:      usize,
++   pub context_size: usize,
++   pub views:        [usize; 2],
++   pub clone:        usize,
++   pub drop_context: usize,
++   pub draw:         usize,
++}
++
++pub fn message_draw(ix: &Index<'_>) -> Found<MessageDraw> {
++   let names = ix
++      .text(EXPECTED)
++      .into_iter()
++      .flat_map(|at| ix.strs_over(at).filter(move |name| name.ptr == at))
++      .collect::<Vec<_>>();
++   let name = one("Message type name", &names)?;
++   let visitor = ix
++      .loaders(name.slot..name.slot + 1)
++      .filter(|func| func.size() > 0x800)
++      .one("Message visitor")?;
++   let opened = callers(&visitor).one("Message deserializer")?;
++   let checked = callers(&opened).one("Message from a slice")?;
++   let nested = callers(&checked).one("nested Message guard")?;
++   let parse = callers(&nested)
++      .filter(|func| func.size() < 0x60)
++      .one("Message parser")?;
++   let message_size = moved(ix, &opened).ok_or("the Message deserializer moves no message")?;
++   if moved(ix, &checked) != Some(message_size) {
++      return Err("Message is moved in two sizes".into());
++   }
++
++   let hook = naming(ix, ROW)
++      .filter(|func| func.size() < 0x200 && func.calls().len() < 8)
++      .one("preview row hook")?;
++   let callees = hook
++      .calls()
++      .into_iter()
++      .filter_map(|callee| ix.func(callee).ok())
++      .collect::<Vec<_>>();
++   let twins = callees
++      .iter()
++      .filter(|func| {
++         callees
++            .iter()
++            .any(|other| other.start != func.start && other.size() == func.size())
++            && callers(func).len() > 1
++      })
++      .collect::<Vec<_>>();
++   let draw = *one("preview row", &twins)?;
++   let framed = callers(&draw)
++      .filter(|func| func.start != hook.start && func.size() < 0x400)
++      .one("framed preview row")?
++      .calls();
++   let at = framed
++      .iter()
++      .position(|&callee| callee == draw.start)
++      .ok_or("the framed preview row draws none")?;
++   let (Some(&clone), Some(&drop_context)) = (
++      at.checked_sub(2).and_then(|at| framed.get(at)),
++      framed.get(at + 1),
++   ) else {
++      return Err("the framed preview row keeps its context".into());
++   };
++
++   let pane = naming(ix, PANE)
++      .filter(|func| func.size() < 0x800)
++      .one("row context hook")?
++      .calls();
++   let boxed = pane
++      .iter()
++      .enumerate()
++      .filter_map(|(at, &callee)| Some((at, boxed(&ix.func(callee).ok()?)?)))
++      .collect::<Vec<_>>();
++   let (at, context_size) = one("boxed row context", &boxed)?;
++   let context = at
++      .checked_sub(2)
++      .and_then(|at| pane.get(at).copied())
++      .ok_or("the row context hook builds none")?;
++
++   Ok(MessageDraw {
++      parse: parse.start,
++      message_size,
++      drop_message: dropped(&checked)?,
++      context,
++      context_size,
++      views: views(ix, clone)?,
++      clone,
++      drop_context,
++      draw: draw.start,
++   })
++}
++
++fn callers<'ix>(func: &Func<'ix>) -> Funcs<'ix> {
++   func
++      .callers()
++      .filter(|caller| caller.calls().contains(&func.start))
++}
++
++fn views(ix: &Index<'_>, clone: usize) -> Found<[usize; 2]> {
++   const HEAD: usize = 24;
++   const WEAK_ENTITY: isize = 0x20;
++   let steps = ix.func(clone)?.steps();
++   let source = ix.isa.arg(1).ok_or("no second argument")?;
++   let held = steps
++      .iter()
++      .take(HEAD)
++      .find_map(|step| {
++         match step.op {
++            Op::Move { dst, src } if src == source => Some(dst),
++            _ => None,
++         }
++      })
++      .ok_or("the row context's clone keeps no context")?;
++   let load = |step: &Step, wanted: u8| {
++      match step.op {
++         Op::Load {
++            base, offset, size, ..
++         } if base == held && size == wanted => Some(offset),
++         _ => None,
++      }
++   };
++   let first = steps
++      .windows(3)
++      .find_map(|steps| {
++         let id = load(&steps[0], 4)?;
++         (load(&steps[1], 4)? == id + 4 && load(&steps[2], 8)? == id + 8).then_some(id)
++      })
++      .ok_or("the row context has no view")?;
++   let second = first + WEAK_ENTITY;
++   if !steps.iter().any(
++      |step| matches!(step.op, Op::Offset { base, offset, .. } if base == held && offset == second),
++   ) {
++      return Err("the row context has one view".into());
++   }
++   match [first, second].map(usize::try_from) {
++      [Ok(first), Ok(second)] => Ok([first, second]),
++      _ => Err("the row context's views lie before it".into()),
++   }
++}
++
++fn naming<'ix>(ix: &'ix Index<'ix>, text: &[u8]) -> Funcs<'ix> {
++   ix.funcs(
++      ix.text(text)
++         .into_iter()
++         .flat_map(|at| ix.loads_of(at..at + 1))
++         .map(|(site, _)| site),
++   )
++}
++
++fn imms(steps: &[Step]) -> Vec<u64> {
++   steps
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::Imm { value, .. } => Some(value),
++            _ => None,
++         }
++      })
++      .collect()
++}
++
++fn moved(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
++   let length = ix.isa.arg(2)?;
++   func
++      .steps()
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::Imm { reg, value } if reg == length && value < MOST => usize::try_from(value).ok(),
++            _ => None,
++         }
++      })
++      .max()
++}
++
++fn boxed(func: &Func<'_>) -> Option<usize> {
++   (func.size() < 0x100).then_some(())?;
++   let sizes = imms(&func.steps());
++   sizes
++      .iter()
++      .find(|&&size| (0x80..MOST).contains(&size) && sizes.contains(&(size + 0x10)))
++      .and_then(|&size| usize::try_from(size).ok())
++}
++
++fn dropped(func: &Func<'_>) -> Found<usize> {
++   let steps = func.steps();
++   let drops = steps
++      .windows(3)
++      .filter_map(|steps| {
++         match [steps[0].op, steps[1].op, steps[2].op] {
++            [
++               Op::Store {
++                  value: Value::Imm(2),
++                  offset: 0,
++                  ..
++               },
++               Op::Offset { .. },
++               Op::Call(callee),
++            ] => Some(callee),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   one("Message drop", &drops)
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 094248cd..b078559c 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -697,6 +697,14 @@ pub static MEDIA_ITEM: Locator<usize> = Locator::new("media_item::media_item", |
+ });
+ pub static MEMBER_ROW: Locator<rows::MemberRow> =
+    Locator::new("rows::member_row", |ix| rows::member_row(ix));
++pub static CHAT_TOOLTIP: Locator<locate::links::ChatTooltip> =
++   Locator::new("links::chat_tooltip", |ix| locate::links::chat_tooltip(ix));
++pub static EMBED_CARD: Locator<locate::links::EmbedCard> =
++   Locator::new("links::embed_card", |ix| locate::links::embed_card(ix));
++pub static MESSAGE_DRAW: Locator<locate::message_draw::MessageDraw> =
++   Locator::new("message_draw::message_draw", |ix| {
++      locate::message_draw::message_draw(ix)
++   });
+ pub static MESSAGE_WRITER: Locator<message::MessageWriter> =
+    Locator::new("message::message_writer", |ix| message::message_writer(ix));
+ pub static MESSAGE_FADE: Locator<locate::message_fade::MessageFade> =
+@@ -895,6 +903,12 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &STATUS_DOTS,
+    #[cfg(windows)]
++   &MESSAGE_DRAW,
++   #[cfg(windows)]
++   &EMBED_CARD,
++   #[cfg(windows)]
++   &CHAT_TOOLTIP,
++   #[cfg(windows)]
+    &HOVER_BUTTONS,
+    #[cfg(windows)]
+    &AVATAR_CROP,

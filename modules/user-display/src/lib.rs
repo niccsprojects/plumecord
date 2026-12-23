@@ -1,6 +1,7 @@
 mod platforms;
 mod presence;
 mod role_art;
+mod role_members;
 mod roles;
 
 use std::cell::RefCell;
@@ -30,7 +31,9 @@ enum Hook {
     Server,
     CopyColor,
     ViewIcon,
+    ViewMembers,
     Page,
+    RoleMembers,
 }
 
 #[expect(dead_code, reason = "hooks stay while their toggle holds them")]
@@ -80,6 +83,7 @@ async fn sync() -> Status {
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
     platforms::sync();
     if had_roles != is_on(Toggle::BetterRoleContext) {
+        role_members::close();
         roles::load().await;
     }
     status
@@ -104,6 +108,7 @@ module! {
 
         async fn account_switched(user: u64) {
             platforms::switched(user);
+            role_members::close();
             roles::load().await;
             host::report(&sync().await);
         }
@@ -124,8 +129,10 @@ module! {
         }
 
         async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
-            if tag == Hook::Page && matches!(event, UiEvent::Dismissed) {
-                roles::close();
+            match (tag, event) {
+                (Hook::Page, UiEvent::Dismissed) => roles::close(),
+                (Hook::RoleMembers, UiEvent::Dismissed) => role_members::close(),
+                _ => {}
             }
         }
 
@@ -134,7 +141,11 @@ module! {
         }
 
         async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-            roles::press(tag, id);
+            if tag == Hook::ViewMembers {
+                role_members::show(id).await;
+            } else {
+                roles::press(tag, id);
+            }
         }
     }
 }

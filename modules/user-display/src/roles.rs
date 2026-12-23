@@ -66,6 +66,7 @@ pub fn enable() -> Result<Menu, String> {
     for (hook, label, icon) in [
         (Hook::CopyColor, "Copy Role Color", "PaintPalette"),
         (Hook::ViewIcon, "View Role Icon", "Image"),
+        (Hook::ViewMembers, "View Role Members", "Group"),
     ] {
         let tag: u32 = hook.into();
         places.push(
@@ -197,6 +198,7 @@ pub fn shows(tag: Hook, role: u64) -> bool {
     match tag {
         Hook::CopyColor => known(role, |role| role.color).is_some(),
         Hook::ViewIcon => known(role, |role| role.icon.clone()).is_some(),
+        Hook::ViewMembers => true,
         _ => false,
     }
 }

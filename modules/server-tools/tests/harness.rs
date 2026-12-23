@@ -23,7 +23,7 @@ fn guild(id: u64, owner: u64, features: &[&str]) -> Value {
             "name": "Birds",
             "description": "All about birds",
             "icon": "abc",
-            "banner": null,
+            "banner": "def",
             "owner_id": owner.to_string(),
             "features": features,
             "preferred_locale": "en-US",
@@ -135,7 +135,6 @@ scenario!(server_info_lists_the_facts, |app| {
         ["Preferred Locale", "en-US"],
         ["Verification Level", "Medium"],
         ["Server Boosts", "7 (Level 2)"],
-        ["Members", "1234"],
         ["Roles", "1"],
     ] {
         assert!(
@@ -143,11 +142,14 @@ scenario!(server_info_lists_the_facts, |app| {
             "{pair:?} in {texts:?}"
         );
     }
+    let cdn = "https://cdn.discordapp.com";
     assert_eq!(
         app.page().images(),
-        [format!(
-            "https://cdn.discordapp.com/icons/{server}/abc.webp?size=160"
-        )]
+        [
+            format!("{cdn}/icons/{server}/abc.webp?size=160"),
+            format!("{cdn}/banners/{server}/def.webp?size=1024"),
+            format!("{cdn}/embed/avatars/{}.png", (STRANGER >> 22) % 6),
+        ]
     );
     assert_eq!(app.requests(), []);
 });

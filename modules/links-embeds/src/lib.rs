@@ -32,6 +32,7 @@ enum Hook {
     Tip,
     LinkTip,
     ReplyTip,
+    Row,
 }
 
 #[expect(dead_code, reason = "hooks stay while their toggle holds them")]
@@ -97,8 +98,11 @@ module! {
             links::normalize(&text).map_or(SendVerdict::Keep, SendVerdict::Replace)
         }
 
-        fn render(_tag: Hook, id: u64) -> Option<Rendered> {
-            replies::render(id)
+        fn render(tag: Hook, id: u64) -> Option<Rendered> {
+            match tag {
+                Hook::Row => previews::render_row(id),
+                _ => replies::render(id),
+            }
         }
 
         fn rewrite(tag: Hook, payload: &Payload) -> Verdict {

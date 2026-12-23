@@ -7,7 +7,7 @@ use plumecord_sdk::{Pacer, retry_after_ms};
 use crate::exports::sunbird::plugin::rewrite_handler::Verdict;
 use crate::links::{
     self, Access, Linked, ListMode, MessageLink, Overwrite, Picture, Place, allowed, can_read,
-    discord_media, embeds_json, message_links, plain,
+    discord_media, embeds_json, frame_json, message_links, plain,
 };
 use crate::sunbird::plugin::discord::{Interceptor, Method, Route, get, observe};
 use crate::sunbird::plugin::entities::Body;
@@ -18,6 +18,7 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
 use crate::sunbird::plugin::settings::{Choice, Kind, Select, Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
+use crate::sunbird::plugin::ui::{Decorator, Piece, Rendered, decorate};
 use crate::{Hook, Toggle, is_on, replies};
 use sunbird_sdk::{Api, Event};
 
@@ -72,6 +73,7 @@ pub struct Original {
     pub linked: Linked,
     pub names: Vec<(u64, String)>,
     pub quote: Option<String>,
+    pub row: Option<String>,
 }
 
 struct Shown {
@@ -109,6 +111,7 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     static WATCH: RefCell<Option<Hooks>> = const { RefCell::new(None) };
     static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
+    static ROWS: RefCell<Option<Decorator>> = const { RefCell::new(None) };
     static BUSY: Flag<bool> = const { Flag::new(false) };
     static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
 }
@@ -161,6 +164,51 @@ pub fn sync() {
     if !Want::Preview.is_on() {
         take_back();
     }
+    if Want::Preview.is_on() || Want::Tip.is_on() {
+        let held = ROWS.with_borrow(Option::is_some);
+        if !held {
+            match decorate(Hook::Row.into(), "message-embed", 0) {
+                Ok(rows) => ROWS.set(Some(rows)),
+                Err(_) => say_once(
+                    Level::Info,
+                    "message links: this Discord build draws no messages elsewhere, they show as text",
+                ),
+            }
+        }
+    } else {
+        ROWS.take();
+    }
+}
+
+pub fn redraw_row(id: Option<u64>) {
+    ROWS.with_borrow(|rows| {
+        if let Some(rows) = rows {
+            rows.invalidate(id);
+        }
+    });
+}
+
+fn draws_rows() -> bool {
+    ROWS.with_borrow(Option::is_some)
+}
+
+pub fn render_row(id: u64) -> Option<Rendered> {
+    let text = STATE.with_borrow(|state| {
+        state
+            .found
+            .iter()
+            .find(|found| found.link.message == id)
+            .and_then(|found| found.original.row.clone())
+    });
+    let text = text.or_else(|| replies::row(id))?;
+    Some(Rendered {
+        pieces: vec![Piece {
+            text,
+            color: None,
+            icons: Vec::new(),
+        }],
+        tint: None,
+    })
 }
 
 fn hooks() -> Result<Hooks, String> {
@@ -287,7 +335,10 @@ impl State {
             .iter()
             .filter_map(|link| self.found(link))
             .filter(|found| !found.place.age_restricted || found.link.channel == shown.channel)
-            .flat_map(|found| embeds_json(&found.link, &found.original.linked, &found.place))
+            .flat_map(|found| match found.original.row {
+                Some(_) if draws_rows() => vec![frame_json(&found.link, &found.place)],
+                _ => embeds_json(&found.link, &found.original.linked, &found.place),
+            })
             .collect::<Vec<_>>();
         (!ours.is_empty()).then(|| {
             let all = ours.iter().chain(&shown.own).cloned().collect::<Vec<_>>();
@@ -571,6 +622,7 @@ pub async fn load() {
                 replies::loaded(&link, &found.original, &found.place);
             }
         });
+        redraw_row(Some(link.message));
         let holders = STATE.with_borrow(|state| {
             state
                 .shown
@@ -834,7 +886,22 @@ fn original(message: &Json) -> Option<Original> {
             .is_on()
             .then(|| replies::quote(message))
             .flatten(),
+        row: row(message),
     })
+}
+
+pub fn row(message: &Json) -> Option<String> {
+    if !draws_rows() {
+        return None;
+    }
+    let copy = Json::parse(&message.to_text())?;
+    let embeds = items(message, "embeds")
+        .iter()
+        .filter(|embed| text(embed, "url").is_none_or(|url| message_links(&url).is_empty()))
+        .map(Json::to_text)
+        .collect::<Vec<_>>();
+    copy.set("embeds", &format!("[{}]", embeds.join(",")));
+    Some(copy.to_text())
 }
 
 fn linked(message: &Json) -> Option<Linked> {

@@ -1426,3 +1426,31 @@ fn old_messages_and_strangers_are_let_go() {
     known.delete(4_700);
     assert!(!known.is_looked_at(4_700));
 }
+
+#[test]
+fn a_frame_carries_the_place_and_the_link_and_no_text() {
+    let place = Place {
+        title: "Server - #general".to_owned(),
+        icon: None,
+        age_restricted: false,
+    };
+    assert_eq!(
+        links::frame_json(&link(Some(1), 2, 3), &place),
+        r#"{"type":"rich","url":"https://discord.com/channels/1/2/3","author":{"name":"Server - #general","url":"https://discord.com/channels/1/2/3"}}"#
+    );
+}
+
+#[test]
+fn an_edit_time_reads_as_milliseconds() {
+    for (iso, instant) in [
+        ("1970-01-01T00:00:00+00:00", Some(0)),
+        ("2024-02-29T23:59:59.123000+00:00", Some(1_709_251_199_000)),
+        ("2026-12-23T12:00:00+00:00", Some(1_798_027_200_000)),
+        ("2026-13-23T12:00:00+00:00", None),
+        ("1969-12-31T23:59:59+00:00", None),
+        ("2026-12-23", None),
+        ("", None),
+    ] {
+        assert_eq!(logger_rules::instant(iso), instant, "{iso}");
+    }
+}

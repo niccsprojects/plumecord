@@ -86,7 +86,7 @@ pub fn entry_points() -> Result<EntryPoints, String> {
             .inspect_err(|err| write(Level::Info, &format!("no header button ({err:?})")))
             .ok()
     });
-    let row = add_menu_row(Hook::OpenLog, "Open Message Log", false);
+    let row = add_menu_row(Hook::OpenLog, "Open Message Log", None, false);
     if button.is_none() && row.is_none() {
         return Err("This Discord build has no place for the Message log button".to_owned());
     }
@@ -96,13 +96,13 @@ pub fn entry_points() -> Result<EntryPoints, String> {
     })
 }
 
-fn create(tag: Hook, component: &Component) -> Option<Node> {
+pub fn create(tag: Hook, component: &Component) -> Option<Node> {
     Node::create(tag.into(), component)
         .inspect_err(|err| write(Level::Warn, &format!("drawing the message log: {err:?}")))
         .ok()
 }
 
-const fn stack(gap: Space, align: Align) -> Stack {
+pub const fn stack(gap: Space, align: Align) -> Stack {
     Stack {
         gap,
         align,
@@ -141,7 +141,7 @@ fn hint(node: Node, names: &[&str]) -> Node {
     node
 }
 
-fn hinted(value: &str, style: TextStyle, color: Option<u32>, name: &str) -> Option<Node> {
+pub fn hinted(value: &str, style: TextStyle, color: Option<u32>, name: &str) -> Option<Node> {
     text(value, style, color).map(|node| hint(node, &[name]))
 }
 
@@ -592,7 +592,7 @@ fn place(entry: &Entry, direct: &str) -> String {
     }
 }
 
-fn when(at: u64) -> String {
+pub fn when(at: u64) -> String {
     let offset = i64::from(local_offset(at).unwrap_or(0));
     let seconds = i64::try_from(at / 1000).unwrap_or(0) + offset;
     let (year, month, day) = markup::civil(seconds.div_euclid(86_400));
@@ -604,7 +604,7 @@ fn when(at: u64) -> String {
     )
 }
 
-fn shown_text(entry: &Entry, text: &str) -> String {
+pub fn shown_text(entry: &Entry, text: &str) -> String {
     NAMES.with_borrow(|names| {
         markup::plain(
             text,

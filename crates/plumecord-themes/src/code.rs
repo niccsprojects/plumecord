@@ -1,247 +1,215 @@
-use std::fmt::Write as _;
+use std::sync::LazyLock;
 
-const ROLES: usize = 11;
-type Palette = [u32; ROLES];
+const THEMES: &str = include_str!("code/themes.tsv");
+const LANGUAGES: &str = include_str!("code/languages.tsv");
+const ICONS: &str = include_str!("code/icons.tsv");
+const LONGEST_NAME: usize = 40;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct CodeTheme {
-    pub id: &'static str,
-    dark: Palette,
-    light: Option<Palette>,
+const CLASSES: [&str; 23] = [
+    "k", "kc", "f", "fb", "t", "co", "n", "s", "rx", "se", "c", "v", "pr", "at", "tg", "tt", "tu",
+    "ns", "o", "p", "eb", "diff+", "diff-",
+];
+const CONTROL: [&str; 38] = [
+    "if", "else", "elif", "elsif", "for", "foreach", "while", "do", "loop", "until", "return",
+    "break", "continue", "goto", "match", "switch", "case", "default", "when", "then", "end", "fi",
+    "done", "esac", "try", "catch", "except", "finally", "throw", "raise", "yield", "await",
+    "import", "export", "from", "with", "pass", "unless",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ink {
+    pub rgb: u32,
+    pub italic: bool,
+    pub bold: bool,
+    pub underline: bool,
 }
 
-const TOKENS: [(&str, usize); 19] = [
-    ("comment", 0),
-    ("keyword", 1),
-    ("string", 2),
-    ("link", 2),
-    ("number", 3),
-    ("title", 4),
-    ("builtin", 4),
-    ("decorator", 4),
-    ("type", 5),
-    ("namespace", 5),
-    ("variable", 6),
-    ("property", 6),
-    ("attribute", 7),
-    ("operator", 8),
-    ("tag", 9),
-    ("section", 9),
-    ("bullet", 9),
-    ("escape", 10),
-    ("regexp", 10),
-];
+#[derive(Debug)]
+pub struct CodeTheme {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub background: u32,
+    pub text: u32,
+    pub accent: u32,
+    pub on_accent: u32,
+    inks: [Ink; CLASSES.len()],
+}
 
-pub const THEMES: [CodeTheme; 8] = [
-    CodeTheme {
-        id: "vscode",
-        dark: [
-            0x006a_9955,
-            0x0056_9cd6,
-            0x00ce_9178,
-            0x00b5_cea8,
-            0x00dc_dcaa,
-            0x004e_c9b0,
-            0x009c_dcfe,
-            0x009c_dcfe,
-            0x00d4_d4d4,
-            0x0056_9cd6,
-            0x00d7_ba7d,
-        ],
-        light: Some([
-            0x0000_8000,
-            0x0000_00ff,
-            0x00a3_1515,
-            0x0009_8658,
-            0x0079_5e26,
-            0x0026_7f99,
-            0x0000_1080,
-            0x00e5_0000,
-            0x0000_0000,
-            0x0080_0000,
-            0x00ee_0000,
-        ]),
-    },
-    CodeTheme {
-        id: "github",
-        dark: [
-            0x0091_98a1,
-            0x00ff_7b72,
-            0x00a5_d6ff,
-            0x0079_c0ff,
-            0x00d2_a8ff,
-            0x00ff_a657,
-            0x00f0_f6fc,
-            0x0079_c0ff,
-            0x00ff_7b72,
-            0x007e_e787,
-            0x0079_c0ff,
-        ],
-        light: Some([
-            0x0059_636e,
-            0x00cf_222e,
-            0x000a_3069,
-            0x0005_50ae,
-            0x0066_39ba,
-            0x0095_3800,
-            0x001f_2328,
-            0x0005_50ae,
-            0x00cf_222e,
-            0x0005_50ae,
-            0x0005_50ae,
-        ]),
-    },
-    CodeTheme {
-        id: "one",
-        dark: [
-            0x007f_848e,
-            0x00c6_78dd,
-            0x0098_c379,
-            0x00d1_9a66,
-            0x0061_afef,
-            0x00e5_c07b,
-            0x00e0_6c75,
-            0x00d1_9a66,
-            0x00ab_b2bf,
-            0x00e0_6c75,
-            0x0056_b6c2,
-        ],
-        light: Some([
-            0x00a0_a1a7,
-            0x00a6_26a4,
-            0x0050_a14f,
-            0x0098_6801,
-            0x0040_78f2,
-            0x00c1_8401,
-            0x00e4_5649,
-            0x0098_6801,
-            0x0038_3a42,
-            0x00e4_5649,
-            0x0001_84bc,
-        ]),
-    },
-    CodeTheme {
-        id: "dracula",
-        dark: [
-            0x0062_72a4,
-            0x00ff_79c6,
-            0x00f1_fa8c,
-            0x00bd_93f9,
-            0x0050_fa7b,
-            0x008b_e9fd,
-            0x00f8_f8f2,
-            0x0050_fa7b,
-            0x00ff_79c6,
-            0x00ff_79c6,
-            0x00ff_79c6,
-        ],
-        light: None,
-    },
-    CodeTheme {
-        id: "monokai",
-        dark: [
-            0x0088_846f,
-            0x00f9_2672,
-            0x00e6_db74,
-            0x00ae_81ff,
-            0x00a6_e22e,
-            0x0066_d9ef,
-            0x00f8_f8f2,
-            0x00a6_e22e,
-            0x00f9_2672,
-            0x00f9_2672,
-            0x00ae_81ff,
-        ],
-        light: None,
-    },
-    CodeTheme {
-        id: "nord",
-        dark: [
-            0x0061_6e88,
-            0x0081_a1c1,
-            0x00a3_be8c,
-            0x00b4_8ead,
-            0x0088_c0d0,
-            0x008f_bcbb,
-            0x00d8_dee9,
-            0x008f_bcbb,
-            0x0081_a1c1,
-            0x0081_a1c1,
-            0x00eb_cb8b,
-        ],
-        light: None,
-    },
-    CodeTheme {
-        id: "solarized",
-        dark: [
-            0x0058_6e75,
-            0x0085_9900,
-            0x002a_a198,
-            0x00d3_3682,
-            0x0026_8bd2,
-            0x00cb_4b16,
-            0x0083_9496,
-            0x0093_a1a1,
-            0x0085_9900,
-            0x0026_8bd2,
-            0x00cb_4b16,
-        ],
-        light: Some([
-            0x0093_a1a1,
-            0x0085_9900,
-            0x002a_a198,
-            0x00d3_3682,
-            0x0026_8bd2,
-            0x00cb_4b16,
-            0x0065_7b83,
-            0x0093_a1a1,
-            0x0085_9900,
-            0x0026_8bd2,
-            0x00cb_4b16,
-        ]),
-    },
-    CodeTheme {
-        id: "catppuccin",
-        dark: [
-            0x0093_99b2,
-            0x00cb_a6f7,
-            0x00a6_e3a1,
-            0x00fa_b387,
-            0x0089_b4fa,
-            0x00f9_e2af,
-            0x00cd_d6f4,
-            0x00f9_e2af,
-            0x0094_e2d5,
-            0x0089_b4fa,
-            0x00f5_c2e7,
-        ],
-        light: Some([
-            0x007c_7f93,
-            0x0088_39ef,
-            0x0040_a02b,
-            0x00fe_640b,
-            0x001e_66f5,
-            0x00df_8e1d,
-            0x004c_4f69,
-            0x00df_8e1d,
-            0x0017_9299,
-            0x001e_66f5,
-            0x00ea_76cb,
-        ]),
-    },
-];
+impl CodeTheme {
+    #[must_use]
+    pub fn ink(&self, class: &str, word: &str) -> Option<Ink> {
+        let class = if class == "k" && CONTROL.contains(&word) {
+            "kc"
+        } else {
+            class
+        };
+        let at = CLASSES.iter().position(|known| *known == class)?;
+        Some(self.inks[at])
+    }
+}
+
+#[derive(Debug)]
+pub struct Icon {
+    pub color: Option<u32>,
+    pub svg: &'static str,
+}
+
+#[derive(Debug)]
+pub struct Language {
+    pub name: &'static str,
+    pub icon: Option<Icon>,
+    aliases: &'static str,
+}
+
+fn hex(cell: &str) -> Option<u32> {
+    u32::from_str_radix(cell.get(..6)?, 16).ok()
+}
+
+fn ink(cell: &str) -> Option<Ink> {
+    let style = cell.get(6..)?.parse().unwrap_or(0_u8);
+    Some(Ink {
+        rgb: hex(cell)?,
+        italic: style & 1 != 0,
+        bold: style & 2 != 0,
+        underline: style & 4 != 0,
+    })
+}
+
+fn theme(line: &'static str) -> Option<CodeTheme> {
+    let mut cells = line.split('\t');
+    let mut next = || cells.next();
+    let (id, name) = (next()?, next()?);
+    let [background, text, accent, on_accent] = [next()?, next()?, next()?, next()?].map(hex);
+    let inks = cells.map(ink).collect::<Option<Vec<_>>>()?;
+    Some(CodeTheme {
+        id,
+        name,
+        background: background?,
+        text: text?,
+        accent: accent?,
+        on_accent: on_accent?,
+        inks: inks.try_into().ok()?,
+    })
+}
 
 #[must_use]
-pub fn sheet(theme: &CodeTheme) -> String {
-    let mut css = String::new();
-    let palettes = [("dark", Some(&theme.dark)), ("light", theme.light.as_ref())];
-    for (mode, palette) in palettes {
-        let Some(palette) = palette else { continue };
-        let _ = write!(css, ".theme-{mode} {{");
-        for (token, role) in TOKENS {
-            let _ = write!(css, "--text-code-{token}:#{:06x};", palette[role]);
-        }
-        css.push('}');
+pub fn themes() -> &'static [CodeTheme] {
+    static READ: LazyLock<Vec<CodeTheme>> =
+        LazyLock::new(|| THEMES.lines().filter_map(theme).collect());
+    &READ
+}
+
+fn icon(name: &str) -> Option<Icon> {
+    ICONS.lines().find_map(|line| {
+        let mut cells = line.splitn(3, '\t');
+        (cells.next()? == name).then_some(())?;
+        Some(Icon {
+            color: hex(cells.next()?),
+            svg: cells.next()?,
+        })
+    })
+}
+
+fn languages() -> &'static [Language] {
+    static READ: LazyLock<Vec<Language>> = LazyLock::new(|| {
+        LANGUAGES
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.split('\t');
+                Some(Language {
+                    name: cells.next()?,
+                    icon: icon(cells.next()?),
+                    aliases: cells.next()?,
+                })
+            })
+            .collect()
+    });
+    &READ
+}
+
+#[must_use]
+pub fn language(name: &str) -> Option<&'static Language> {
+    if name.is_empty() || name.len() > LONGEST_NAME {
+        return None;
     }
-    css
+    let name = name.to_lowercase();
+    let listed = |first: bool| {
+        let name = &name;
+        move |language: &&Language| {
+            let mut aliases = language.aliases.split(' ');
+            if first {
+                aliases.next() == Some(name)
+            } else {
+                aliases.any(|alias| alias == name)
+            }
+        }
+    };
+    let all = languages();
+    all.iter()
+        .find(listed(true))
+        .or_else(|| all.iter().find(listed(false)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_theme_reads_and_has_its_own_id() {
+        assert_eq!(themes().len(), THEMES.lines().count());
+        assert_eq!(themes().len(), 60);
+        let mut ids = themes().iter().map(|theme| theme.id).collect::<Vec<_>>();
+        assert_eq!(ids[0], "dark-plus");
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), themes().len());
+    }
+
+    #[test]
+    fn dark_plus_has_the_colors_of_vs_code() {
+        let theme = &themes()[0];
+        let rgb = |class, word| theme.ink(class, word).map(|ink| ink.rgb);
+        assert_eq!((theme.background, theme.text), (0x1e_1e1e, 0xd4_d4d4));
+        assert_eq!((theme.accent, theme.on_accent), (0x00_7bc8, 0xff_ffff));
+        assert_eq!(rgb("k", "let"), Some(0x56_9cd6));
+        assert_eq!(rgb("k", "return"), Some(0xc5_86c0));
+        assert_eq!(rgb("s", "\"a\""), Some(0xce_9178));
+        assert_eq!(rgb("c", "// a"), Some(0x6a_9955));
+        assert_eq!(rgb("unheard", "a"), None);
+    }
+
+    #[test]
+    fn a_language_is_found_by_name_and_alias() {
+        for (name, shown) in [
+            ("rs", "Rust"),
+            ("Rust", "Rust"),
+            ("c++", "C++"),
+            ("py", "Python"),
+            ("ts", "TypeScript"),
+        ] {
+            let found = language(name).unwrap();
+            assert_eq!(found.name, shown, "{name}");
+            assert!(found.icon.as_ref().unwrap().svg.starts_with("<svg"));
+        }
+        for odd in ["", " ", "no such language", &"a".repeat(400)] {
+            assert!(language(odd).is_none(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn every_icon_and_language_reads() {
+        let named = LANGUAGES
+            .lines()
+            .filter(|line| line.split('\t').nth(1).is_some_and(|icon| !icon.is_empty()))
+            .count();
+        let drawn = languages()
+            .iter()
+            .filter(|language| language.icon.is_some())
+            .count();
+        assert_eq!(languages().len(), LANGUAGES.lines().count());
+        assert_eq!(drawn, named);
+        for line in ICONS.lines() {
+            assert!(!line.contains("<script") && !line.contains("href=\"http"));
+        }
+    }
 }

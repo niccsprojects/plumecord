@@ -9,6 +9,7 @@ const GUILD: u64 = 5_000;
 const HERE: u64 = 6_000;
 const THERE: u64 = 7_000;
 const READABLE: &str = "66560";
+const ROWS: &str = "message-embed";
 
 fn key(guild: u64, id: u64) -> String {
     format!("{guild:020}:{id:020}")
@@ -115,6 +116,7 @@ scenario!(starts_with_nothing_held, |app| {
 
 scenario!(linked_message_becomes_a_preview, |app| {
     server(app, READABLE);
+    app.refuse(ROWS);
     app.setting("MessageLinkEmbeds").switch(true);
     app.answer(request(1), 200, &json!([original(1)]));
 
@@ -212,6 +214,7 @@ scenario!(endless_rate_limits_end_the_queue, |app| {
 
 scenario!(cached_link_needs_no_request, |app| {
     server(app, READABLE);
+    app.refuse(ROWS);
     app.setting("MessageLinkEmbeds").switch(true);
     app.cache(
         &Message::new(1)
@@ -230,6 +233,7 @@ scenario!(cached_link_needs_no_request, |app| {
 
 scenario!(previews_carry_no_outside_links, |app| {
     server(app, READABLE);
+    app.refuse(ROWS);
     app.setting("MessageLinkEmbeds").switch(true);
     let mut message = original(1);
     message["content"] = json!("read https://example.com/a");
@@ -251,6 +255,7 @@ scenario!(previews_carry_no_outside_links, |app| {
 
 scenario!(a_preview_shows_every_picture_and_the_embeds, |app| {
     server(app, READABLE);
+    app.refuse(ROWS);
     app.setting("MessageLinkEmbeds").switch(true);
     let file = |name: &str, kind: &str| {
         json!({
@@ -297,6 +302,46 @@ scenario!(a_preview_shows_every_picture_and_the_embeds, |app| {
         embeds[0]["description"],
         "**\\*Her\\***\noriginal 1\n**News**\nat example.com/a\n1 file"
     );
+});
+
+scenario!(discord_draws_the_linked_message_itself, |app| {
+    server(app, READABLE);
+    app.setting("MessageLinkEmbeds").switch(true);
+    let mut message = original(1);
+    message["content"] = json!("read https://example.com/a");
+    message["embeds"] = json!([
+        { "type": "rich", "url": url(2), "author": { "name": "Server - #there" } },
+        { "type": "rich", "title": "News" },
+    ]);
+    app.answer(request(1), 200, &json!([message]));
+    app.gateway(Event::MessageCreate, &holding(100, [1]));
+    second(app);
+
+    let edited = app.edited().expect("the host takes the preview");
+    assert_eq!(
+        edited.embeds(),
+        [json!({
+            "type": "rich",
+            "url": url(1),
+            "author": {
+                "name": "Server - #there",
+                "url": url(1),
+                "icon_url": format!("https://cdn.discordapp.com/icons/{GUILD}/abc123.png?size=64"),
+                "proxy_icon_url":
+                    format!("https://cdn.discordapp.com/icons/{GUILD}/abc123.png?size=64"),
+            },
+        })]
+    );
+    let row = tooltip(app, Decoration::MessageEmbed, 1).expect("the engine gets the message");
+    let row = serde_json::from_str::<Value>(&row).unwrap();
+    assert_eq!(row["content"], "read https://example.com/a");
+    assert_eq!(row["author"], message["author"]);
+    assert_eq!(
+        row["embeds"],
+        json!([{ "type": "rich", "title": "News" }]),
+        "no preview in a preview"
+    );
+    assert_eq!(tooltip(app, Decoration::MessageEmbed, 2), None);
 });
 
 scenario!(a_direct_message_names_the_other_person, |app| {
@@ -368,6 +413,7 @@ scenario!(hidden_channel_is_never_asked, |app| {
 
 scenario!(history_gets_previews_after_discord_has_it, |app| {
     server(app, READABLE);
+    app.refuse(ROWS);
     app.setting("MessageLinkEmbeds").switch(true);
     app.answer(request(1), 200, &json!([original(1)]));
     let page = [
@@ -644,6 +690,30 @@ scenario!(one_rate_limit_holds_every_request, |app| {
         second(app);
     }
     assert_eq!(app.requests().len(), 3);
+});
+
+scenario!(tooltips_bring_the_message_itself, |app| {
+    server(app, READABLE);
+    app.setting("MessageLinkTooltip").switch(true);
+    app.event("MESSAGE_CREATE", &reply(FRESH, 1, Some(&original(1))));
+    let row = |id| {
+        let row = tooltip(app, Decoration::MessageEmbed, id)?;
+        serde_json::from_str::<Value>(&row).ok()
+    };
+    assert_eq!(
+        row(1).expect("the reply carried it")["content"],
+        "original 1"
+    );
+
+    app.answer(request(2), 200, &json!([original(2)]));
+    app.gateway(Event::MessageCreate, &holding(100, [2]));
+    assert_eq!(row(2), None);
+    tooltip(app, Decoration::LinkTooltip, 2);
+    second(app);
+    assert_eq!(row(2).expect("it was loaded")["content"], "original 2");
+
+    app.setting("MessageLinkTooltip").switch(false);
+    assert_eq!(app.decorations(Decoration::MessageEmbed, 2), []);
 });
 
 scenario!(tooltip_uses_the_cache_first, |app| {

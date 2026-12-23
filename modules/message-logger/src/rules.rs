@@ -22,6 +22,26 @@ pub const fn attribute(front: Option<u64>, channel_known_to_front: Option<bool>)
 }
 
 #[must_use]
+pub fn instant(iso: &str) -> Option<u64> {
+    let (date, time) = iso.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(str::parse::<u64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let mut time = time.get(..8)?.splitn(3, ':').map(str::parse::<u64>);
+    let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day - 1;
+    let seconds = days.checked_sub(719_468)? * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(seconds * 1_000)
+}
+
+#[must_use]
 pub fn parse_ids(list: &str) -> Vec<u64> {
     list.split(|c: char| c == ',' || c.is_ascii_whitespace())
         .filter_map(|value| value.parse().ok())

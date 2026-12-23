@@ -408,17 +408,32 @@ fn description(linked: &Linked) -> String {
     parts.join("\n").chars().take(DESCRIPTION_MAX).collect()
 }
 
+fn heading_json(url: &str, place: &Place) -> String {
+    let icon = place.icon.as_deref().map(quoted);
+    object(&[
+        ("name", Some(quoted(&without_outside_links(&place.title)))),
+        ("url", Some(quoted(url))),
+        ("icon_url", icon.clone()),
+        ("proxy_icon_url", icon),
+    ])
+}
+
+#[must_use]
+pub fn frame_json(link: &MessageLink, place: &Place) -> String {
+    let url = link.url();
+    object(&[
+        ("type", Some(quoted("rich"))),
+        ("url", Some(quoted(&url))),
+        ("author", Some(heading_json(&url, place))),
+    ])
+}
+
 #[must_use]
 pub fn embeds_json(link: &MessageLink, linked: &Linked, place: &Place) -> Vec<String> {
     let text = |text: &str| Some(quoted(text));
     let optional = |text: &Option<String>| text.as_deref().map(quoted);
     let url = link.url();
-    let author = object(&[
-        ("name", text(&without_outside_links(&place.title))),
-        ("url", text(&url)),
-        ("icon_url", optional(&place.icon)),
-        ("proxy_icon_url", optional(&place.icon)),
-    ]);
+    let author = heading_json(&url, place);
     let mut images = linked.pictures.iter().take(MOST_PICTURES).map(|picture| {
         object(&[
             ("url", text(&picture.url)),

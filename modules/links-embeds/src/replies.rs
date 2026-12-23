@@ -72,9 +72,15 @@ struct Missing {
     link: MessageLink,
 }
 
+#[derive(Clone)]
+struct Tip {
+    text: String,
+    row: Option<String>,
+}
+
 struct State {
     known: Kept<Known>,
-    tips: Kept<String>,
+    tips: Kept<Tip>,
     asked: HashSet<u64>,
     missing: VecDeque<Missing>,
 }
@@ -163,6 +169,7 @@ fn redraw(id: Option<u64>) {
             decorator.invalidate(id);
         }
     });
+    previews::redraw_row(id);
 }
 
 pub fn forget() {
@@ -191,14 +198,22 @@ pub fn names(message: &Json) -> Vec<(u64, String)> {
         .collect()
 }
 
-fn tip_of(message: &Json) -> Option<String> {
+fn tip_of(message: &Json) -> Option<Tip> {
     let author = message.get("author")?;
-    Some(tip(
+    let text = tip(
         &text(&author, "global_name").or_else(|| text(&author, "username"))?,
         &text(message, "content").unwrap_or_default(),
         items(message, "attachments").len(),
         &names(message),
-    ))
+    );
+    Some(Tip {
+        text,
+        row: previews::row(message),
+    })
+}
+
+pub fn row(id: u64) -> Option<String> {
+    STATE.with_borrow(|state| state.tips.all.get(&id)?.row.clone())
 }
 
 pub fn note(message: &Json) -> bool {
@@ -281,7 +296,7 @@ pub fn render(id: u64) -> Option<Rendered> {
     if ask {
         defer(Hook::Tip.into(), id);
     }
-    tip.map(|text| Rendered {
+    tip.map(|Tip { text, .. }| Rendered {
         pieces: vec![Piece {
             text,
             color: None,
@@ -350,7 +365,8 @@ pub fn loaded(link: &MessageLink, original: &Original, place: &Place) {
                     linked.files + linked.pictures.len(),
                     &original.names,
                 );
-                state.tips.insert(link.message, tip);
+                let row = original.row.clone();
+                state.tips.insert(link.message, Tip { text: tip, row });
             }
             shown
         });
