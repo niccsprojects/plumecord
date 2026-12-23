@@ -97,6 +97,11 @@ scenario!(strips_a_share_id_only_where_it_tracks, |app| {
         app.send("https://youtu.be/abc?t=42&si=xyz").as_deref(),
         Some("https://youtu.be/abc?t=42")
     );
+    assert_eq!(
+        app.send("https://www.tiktok.com/@sunbird?_r=1&_t=abc&lang=en")
+            .as_deref(),
+        Some("https://www.tiktok.com/@sunbird?lang=en")
+    );
 });
 
 scenario!(keeps_a_link_with_nothing_to_strip, |app| {

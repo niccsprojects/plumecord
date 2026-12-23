@@ -58,7 +58,7 @@ const SITES: &[Site] = &[
     },
     Site {
         domains: TIKTOK,
-        params: &["s", "t"],
+        params: &["_r", "_t", "s", "t"],
     },
     Site {
         domains: &["youtube.com", "youtu.be"],

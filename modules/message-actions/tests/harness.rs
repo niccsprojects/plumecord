@@ -481,7 +481,7 @@ fn gone(taken: &[Received], id: u64) -> bool {
 scenario!(hidden_message_leaves_history_and_live_events, |app| {
     app.setting("HideMessages").switch(true);
     let message = Message::new(50).saying("spoiler");
-    row(app, "Hide message").press(&message);
+    row(app, "Hide").press(&message);
     let taken = app.took();
     assert_eq!(taken.len(), 1);
     assert!(gone(&taken, 50));
@@ -496,12 +496,39 @@ scenario!(hidden_message_leaves_history_and_live_events, |app| {
     assert!(!gone(&taken, 52));
 });
 
-scenario!(hidden_ids_survive_a_restart, |app| {
+scenario!(hidden_messages_come_back_with_a_restart, |app| {
     app.setting("HideMessages").switch(true);
-    row(app, "Hide message").press(&Message::new(50));
+    row(app, "Hide").press(&Message::new(50));
+    assert_eq!(app.toasts(), Vec::<String>::new());
+    assert!(gone(&app.took(), 50));
     app.restart();
-    let taken = opens_channel(app, &[&Message::new(50)]);
-    assert!(gone(&taken, 50));
+    assert!(!gone(&opens_channel(app, &[&Message::new(50)]), 50));
+    app.setting("showHidden").press();
+    assert_eq!(app.toasts(), ["No hidden messages"]);
+});
+
+scenario!(hidden_ids_survive_a_restart_when_asked_to, |app| {
+    app.setting("HideMessages").switch(true);
+    row(app, "Hide").press(&Message::new(50));
+    app.setting("keepHidden").switch(true);
+    row(app, "Hide").press(&Message::new(51));
+    app.restart();
+    let taken = opens_channel(app, &[&Message::new(50), &Message::new(51)]);
+    assert!(gone(&taken, 50) && gone(&taken, 51));
+
+    app.setting("keepHidden").switch(false);
+    app.restart();
+    assert!(!gone(&opens_channel(app, &[&Message::new(50)]), 50));
+});
+
+scenario!(hide_sits_under_copy_text, |app| {
+    app.setting("HideMessages").switch(true);
+    let places = app
+        .tweaks()
+        .into_iter()
+        .filter(|held| matches!(held, Tweak::PlaceRow(..)))
+        .collect::<Vec<_>>();
+    assert_eq!(places, [format!("place-row-{HIDE_ROW}-after-copy-text").parse().unwrap()]);
 });
 
 scenario!(shown_message_comes_back_whole, |app| {
@@ -513,7 +540,7 @@ scenario!(shown_message_comes_back_whole, |app| {
         .file("cat.png")
         .video("https://www.youtube.com/watch?v=x", "A video");
     loads(app, open, &[&message]);
-    row(app, "Hide message").press(&message);
+    row(app, "Hide").press(&message);
     let _ = app.took();
 
     app.setting("showHidden").press();
@@ -536,7 +563,7 @@ scenario!(message_of_another_channel_waits_for_it_to_load, |app| {
     app.setting("HideMessages").switch(true);
     let _ = app.dm().open();
     let message = Message::new(50);
-    row(app, "Hide message").press(&message);
+    row(app, "Hide").press(&message);
     let _ = app.took();
     app.setting("showHidden").press();
     assert!(
@@ -561,10 +588,11 @@ fn around(channel: u64, id: u64) -> Api {
 
 scenario!(message_hidden_before_a_restart_is_loaded_again, |app| {
     app.setting("HideMessages").switch(true);
+    app.setting("keepHidden").switch(true);
     let chat = app.dm();
     let open = chat.open().id();
     let message = Message::new(50).in_channel(open).saying("spoiler");
-    row(app, "Hide message").press(&message);
+    row(app, "Hide").press(&message);
     app.restart();
     let _ = chat.open();
     let _ = app.took();
@@ -584,7 +612,7 @@ scenario!(message_hidden_before_a_restart_is_loaded_again, |app| {
 scenario!(deleted_message_is_not_brought_back, |app| {
     app.setting("HideMessages").switch(true);
     let message = Message::new(50);
-    row(app, "Hide message").press(&message);
+    row(app, "Hide").press(&message);
     app.gateway(Event::MessageDelete, &message);
     let _ = app.took();
     app.setting("showHidden").press();
@@ -595,8 +623,8 @@ scenario!(message_logger_still_sees_a_hidden_message, |app| {
     app.setting("HideMessages").switch(true);
     app.setting("HideMedia").switch(true);
     let message = Message::new(50).saying("kept").file("cat.png");
-    row(app, "Hide media").press(&message);
-    row(app, "Hide message").press(&message);
+    row(app, "Hide Media").press(&message);
+    row(app, "Hide").press(&message);
     let _ = app.took();
     for event in [Event::MessageUpdate, Event::MessageDelete] {
         let seen = app
@@ -622,17 +650,17 @@ scenario!(media_comes_back_when_shown_again, |app| {
         .file("cat.png")
         .video("https://www.youtube.com/watch?v=x", "A video");
     opens_channel(app, &[&message]);
-    assert!(!row(app, "Hide media").shown_on(&Message::new(61).saying("text")));
-    assert!(!row(app, "Hide media").shown_on(&Message::new(61).file("me.png").by(app.me())));
-    assert!(row(app, "Hide media").shown_on(&message));
-    assert!(!row(app, "Show media").shown_on(&message));
+    assert!(!row(app, "Hide Media").shown_on(&Message::new(61).saying("text")));
+    assert!(!row(app, "Hide Media").shown_on(&Message::new(61).file("me.png").by(app.me())));
+    assert!(row(app, "Hide Media").shown_on(&message));
+    assert!(!row(app, "Show Media").shown_on(&message));
 
-    row(app, "Hide media").press(&message);
+    row(app, "Hide Media").press(&message);
     let hidden = app.edited().expect("the media goes");
     assert!(hidden.files().is_empty() && hidden.embeds().is_empty());
-    assert!(!app.decorations(Decoration::MessageContent, 60).is_empty());
-    assert!(!row(app, "Hide media").shown_on(&message));
-    assert!(row(app, "Show media").shown_on(&message));
+    assert!(!app.decorations(Decoration::MessageContentMarkup, 60).is_empty());
+    assert!(!row(app, "Hide Media").shown_on(&message));
+    assert!(row(app, "Show Media").shown_on(&message));
 
     let taken = opens_channel(app, &[&message]);
     assert!(
@@ -643,11 +671,11 @@ scenario!(media_comes_back_when_shown_again, |app| {
     let again = app.edited().expect("an edit does not bring it back");
     assert!(again.files().is_empty() && again.embeds().is_empty());
 
-    row(app, "Show media").press(&message);
+    row(app, "Show Media").press(&message);
     let shown = app.edited().expect("the media is back");
     assert_eq!(shown.files(), ["cat.png"]);
     assert_eq!(shown.embeds(), [json_of(&message)["embeds"][0].clone()]);
-    assert!(app.decorations(Decoration::MessageContent, 60).is_empty());
+    assert!(app.decorations(Decoration::MessageContentMarkup, 60).is_empty());
     assert!(!gone(&opens_channel(app, &[&message]), 60));
 });
 
@@ -658,7 +686,7 @@ scenario!(export_has_the_media_that_is_hidden, |app| {
         .saying("look")
         .file("cat.png")
         .video("https://www.youtube.com/watch?v=x", "A video");
-    row(app, "Hide media").press(&message);
+    row(app, "Hide Media").press(&message);
     assert!(app.edited().expect("the media goes").files().is_empty());
 
     let path = picks(app, "hidden.txt");
@@ -678,7 +706,7 @@ scenario!(export_has_the_media_that_is_hidden, |app| {
 scenario!(turning_hide_media_off_gives_everything_back, |app| {
     app.setting("HideMedia").switch(true);
     let message = Message::new(60).file("cat.png");
-    row(app, "Hide media").press(&message);
+    row(app, "Hide Media").press(&message);
     app.restart();
     let _ = app.took();
     app.setting("HideMedia").switch(false);
@@ -722,22 +750,22 @@ const ACTIONS: &str = "message-actions";
 const LOGS: (&str, &str) = (LOGGER, "MessageLogger");
 
 scenario!(hidden_message_stays_hidden_when_deleted_logger_first, beside: LOGGER, |app| {
-    let taken = comes_back_deleted(app, [LOGS, (ACTIONS, "HideMessages")], "Hide message");
+    let taken = comes_back_deleted(app, [LOGS, (ACTIONS, "HideMessages")], "Hide");
     assert!(gone(&taken, 50));
 });
 
 scenario!(hidden_message_stays_hidden_when_deleted_logger_last, beside: LOGGER, |app| {
-    let taken = comes_back_deleted(app, [(ACTIONS, "HideMessages"), LOGS], "Hide message");
+    let taken = comes_back_deleted(app, [(ACTIONS, "HideMessages"), LOGS], "Hide");
     assert!(gone(&taken, 50));
 });
 
 scenario!(hidden_media_stays_hidden_when_deleted_logger_first, beside: LOGGER, |app| {
-    let taken = comes_back_deleted(app, [LOGS, (ACTIONS, "HideMedia")], "Hide media");
+    let taken = comes_back_deleted(app, [LOGS, (ACTIONS, "HideMedia")], "Hide Media");
     assert!(gone(&taken, 50) && taken.iter().all(|message| message.files().is_empty()));
 });
 
 scenario!(hidden_media_stays_hidden_when_deleted_logger_last, beside: LOGGER, |app| {
-    let taken = comes_back_deleted(app, [(ACTIONS, "HideMedia"), LOGS], "Hide media");
+    let taken = comes_back_deleted(app, [(ACTIONS, "HideMedia"), LOGS], "Hide Media");
     assert!(gone(&taken, 50) && taken.iter().all(|message| message.files().is_empty()));
 });
 
@@ -748,8 +776,8 @@ scenario!(
         app.setting("HideMedia").switch(true);
         let message = Message::new(50);
         let media = Message::new(60).file("cat.png");
-        row(app, "Hide message").press(&message);
-        row(app, "Hide media").press(&media);
+        row(app, "Hide").press(&message);
+        row(app, "Hide Media").press(&media);
 
         app.gateway(Event::MessageUpdate, &Message::new(60));
         let _ = app.took();
@@ -774,9 +802,9 @@ scenario!(nothing_is_sent_to_discord, |app| {
     app.setting("HideMessages").switch(true);
     app.setting("HideMedia").switch(true);
     let message = Message::new(50).file("cat.png");
-    row(app, "Hide media").press(&message);
-    row(app, "Show media").press(&message);
-    row(app, "Hide message").press(&message);
+    row(app, "Hide Media").press(&message);
+    row(app, "Show Media").press(&message);
+    row(app, "Hide").press(&message);
     app.setting("showHidden").press();
     opens_channel(app, &[&message]);
     assert_eq!(app.requests(), []);
@@ -794,7 +822,7 @@ scenario!(jump_button_hides_without_replies, |app| {
     app.setting("FindReply").switch(true);
     assert!(app.tweaks().contains(&Tweak::JumpLinks));
     let question = Message::new(50);
-    let jump = row(app, "Jump to reply");
+    let jump = row(app, "Jump to Reply");
     assert!(!jump.shown_on(&question));
 
     app.event("MESSAGE_CREATE", &replying(80, 50));
@@ -815,12 +843,43 @@ scenario!(jump_button_hides_without_replies, |app| {
     app.setting("hideButtonIfNoReply").switch(false);
     assert!(jump.shown_on(&Message::new(90)));
     jump.press(&Message::new(90));
-    assert_eq!(app.toasts(), ["No reply among the loaded messages"]);
+    assert_eq!(app.toasts().last().unwrap(), "Couldn't find a reply.");
+});
+
+scenario!(several_replies_get_pages, |app| {
+    app.setting("FindReply").switch(true);
+    let pages = || {
+        app.tweaks()
+            .into_iter()
+            .filter(|held| matches!(held, Tweak::ReplyPage(_)))
+            .collect::<Vec<_>>()
+    };
+    let jump = row(app, "Jump to Reply");
+    for (id, to) in [(80, 50), (81, 50), (82, 60)] {
+        app.event("MESSAGE_CREATE", &replying(id, to));
+    }
+
+    jump.press(&Message::new(50));
+    assert_eq!(app.opened(), ["https://discord.com/channels/@me/1/80"]);
+    assert_eq!(
+        app.toasts(),
+        ["Use the bottom panel to navigate between replies."]
+    );
+    assert_eq!(
+        pages(),
+        ["reply-page-0-1-80", "reply-page-0-1-81"].map(|name| name.parse().unwrap())
+    );
+
+    jump.press(&Message::new(60));
+    assert_eq!(pages(), [], "one reply needs no pages");
+    jump.press(&Message::new(50));
+    app.setting("FindReply").switch(false);
+    assert_eq!(pages(), []);
 });
 
 scenario!(only_a_reply_counts_as_one, |app| {
     app.setting("FindReply").switch(true);
-    let jump = row(app, "Jump to reply");
+    let jump = row(app, "Jump to Reply");
     for (id, kind) in [(80, 6), (81, 0), (82, 21)] {
         let mut notice = replying(id, 50);
         notice["type"] = json!(kind);
@@ -946,27 +1005,31 @@ scenario!(remove_embed_takes_off_the_clicked_links_preview, |app| {
 });
 
 const MENTION: u32 = 29;
+const HIDE_ROW: u32 = 12;
 
 scenario!(mention_button_types_the_mention, |app| {
-    assert!(app.hover_button("Mention").is_none());
+    assert!(app.hover_button("Quick Mention").is_none());
     app.setting("QuickMention").switch(true);
-    assert_eq!(app.tweaks(), [Tweak::HoverAction(MENTION)]);
+    assert_eq!(
+        app.tweaks(),
+        [Tweak::HoverAction(MENTION), Tweak::HoverToReply(MENTION)]
+    );
 
-    let button = app.hover_button("Mention").unwrap();
+    let button = app.hover_button("Quick Mention").unwrap();
     let hers = Message::new(900).by(HER);
     assert!(button.shown_on(&hers));
     button.press(&hers);
     assert_eq!(app.inserted(), ["<@420> "]);
 
     app.setting("QuickMention").switch(false);
-    assert!(app.hover_button("Mention").is_none());
+    assert!(app.hover_button("Quick Mention").is_none());
     assert_eq!(app.tweaks(), []);
 });
 
 scenario!(mention_is_not_sent, |app| {
     app.setting("QuickMention").switch(true);
     let hers = Message::new(900).by(HER);
-    app.hover_button("Mention").unwrap().press(&hers);
+    app.hover_button("Quick Mention").unwrap().press(&hers);
     app.elapse(Duration::from_secs(5));
     assert_eq!(app.requests(), []);
     assert_eq!(app.inserted().len(), 1, "one press types one mention");
@@ -975,9 +1038,9 @@ scenario!(mention_is_not_sent, |app| {
 scenario!(missing_hover_bar_keeps_the_menu_rows, |app| {
     app.refuse(&format!("hover-action-{MENTION}"));
     app.setting("QuickMention").switch(true);
-    assert!(app.hover_button("Mention").is_none());
+    assert!(app.hover_button("Quick Mention").is_none());
     let hers = Message::new(900).by(HER);
-    app.action_labeled("Mention").press(&hers);
+    app.action_labeled("Quick Mention").press(&hers);
     assert_eq!(app.inserted(), ["<@420> "]);
 });
 
@@ -1045,20 +1108,20 @@ scenario!(buttons_over_messages_keep_one_order, |app| {
         assert_eq!(
             app.hover_bar(&message),
             [
-                "Hide message",
-                "Hide media",
-                "Jump to reply",
-                "Mention",
+                "Hide",
+                "Hide Media",
+                "Jump to Reply",
+                "Quick Mention",
                 DOWNLOAD
             ]
         );
         assert_eq!(
             app.hover_bar(&Message::new(51).file("tool.exe")),
-            ["Hide message", "Hide media", "Mention", DOWNLOAD]
+            ["Hide", "Hide Media", "Quick Mention", DOWNLOAD]
         );
         assert_eq!(
             app.hover_bar(&Message::new(51)),
-            ["Hide message", "Mention"]
+            ["Hide", "Quick Mention"]
         );
         for toggle in toggles {
             app.setting(toggle).switch(false);
@@ -1083,7 +1146,7 @@ scenario!(each_button_over_a_message_does_its_own_thing, |app| {
     let message = Message::new(50).by(HER).file("cat.png");
     let press = |label: &str| app.hover_button(label).expect(label).press(&message);
 
-    press("Mention");
+    press("Quick Mention");
     assert_eq!(app.inserted(), ["<@420> "]);
     assert!(app.opened().is_empty() && app.edited().is_none());
 
@@ -1093,29 +1156,29 @@ scenario!(each_button_over_a_message_does_its_own_thing, |app| {
     assert_eq!(taken(&path).as_deref(), Some(b"bytes".as_slice()));
     assert!(app.opened().is_empty() && app.edited().is_none());
 
-    press("Jump to reply");
+    press("Jump to Reply");
     assert_eq!(app.opened(), ["https://discord.com/channels/@me/1/80"]);
 
-    press("Hide media");
+    press("Hide Media");
     assert!(app.edited().expect("the media goes").files().is_empty());
     assert_eq!(
         app.hover_bar(&message),
         [
-            "Hide message",
-            "Show media",
-            "Jump to reply",
-            "Mention",
+            "Hide",
+            "Show Media",
+            "Jump to Reply",
+            "Quick Mention",
             DOWNLOAD
         ],
-        "Show media takes the place of Hide media"
+        "Show Media takes the place of Hide Media"
     );
-    press("Show media");
+    press("Show Media");
     assert_eq!(
         app.edited().expect("the media is back").files(),
         ["cat.png"]
     );
 
-    press("Hide message");
+    press("Hide");
     assert!(gone(&app.took(), 50));
     assert_eq!(app.inserted().len(), 1);
     assert_eq!(app.requests(), []);
@@ -1137,11 +1200,11 @@ scenario!(without_the_bar_every_button_is_in_the_menu, |app| {
     assert!(app.hover_bar(&Message::new(50).file("cat.png")).is_empty());
     for label in [
         DOWNLOAD,
-        "Mention",
-        "Jump to reply",
-        "Hide media",
-        "Show media",
-        "Hide message",
+        "Quick Mention",
+        "Jump to Reply",
+        "Hide Media",
+        "Show Media",
+        "Hide",
     ] {
         assert_eq!(app.action_labeled(label).label(), label);
     }

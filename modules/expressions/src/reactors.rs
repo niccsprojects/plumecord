@@ -13,12 +13,13 @@ use crate::sunbird::plugin::gateway::{Filter, Subscription, subscribe};
 use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
 use crate::{Hook, is_watching, redraw};
 
 const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8" fill="currentColor"/></svg>"#;
+const CLICKABLE: &str = "clickableAvatars";
 const REACTION_LIMIT: &str = "reactionLimit";
 const REACTOR_LIMIT: &str = "reactorLimit";
 const GAP_MS: u64 = 1_000;
@@ -100,7 +101,16 @@ pub fn watch() -> Result<Watch, Unavailable> {
 }
 
 pub fn settings() -> Vec<Spec> {
-    [
+    let clickable = Spec {
+        key: CLICKABLE.to_owned(),
+        title: "Avatars open profiles".to_owned(),
+        description: Some("Off, a click on an avatar adds your reaction".to_owned()),
+        kind: Kind::Switch(SwitchSpec {
+            default: true,
+            holds: None,
+        }),
+    };
+    let limits = [
         (
             REACTION_LIMIT,
             "Most reactions",
@@ -120,8 +130,12 @@ pub fn settings() -> Vec<Spec> {
         title: title.to_owned(),
         description: Some(description.to_owned()),
         kind: Kind::Number(default),
-    })
-    .collect()
+    });
+    std::iter::once(clickable).chain(limits).collect()
+}
+
+pub fn is_clickable(key: &str) -> bool {
+    key == CLICKABLE
 }
 
 fn limits() -> Limits {
@@ -419,17 +433,24 @@ async fn ask(job: &Job) -> bool {
 }
 
 pub fn render(id: u64) -> Option<Rendered> {
+    let opens = !matches!(setting(CLICKABLE), Value::Switch(false));
     let (pieces, look) = KNOWN.with_borrow_mut(|known| {
         known.is_drawn(id);
         let pieces = known
             .faces(id)
             .into_iter()
-            .map(|(text, faces)| Piece {
-                text,
+            .map(|(reaction, faces)| Piece {
+                text: if opens {
+                    faces
+                        .iter()
+                        .fold(reaction, |text, (person, _)| format!("{text}\n{person}"))
+                } else {
+                    reaction
+                },
                 color: None,
                 icons: faces
                     .into_iter()
-                    .map(|uri| Glyph {
+                    .map(|(_, uri)| Glyph {
                         art: GlyphArt::Svg(DOT.to_owned()),
                         color: None,
                         uri: Some(uri.to_owned()),

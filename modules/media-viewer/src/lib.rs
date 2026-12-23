@@ -91,8 +91,8 @@ enum Held {
 }
 
 const ZOOM: &str = "zoomMultiplier";
-const ZOOMS: [&str; 6] = ["2", "4", "6", "8", "10", "16"];
-const DEFAULT_ZOOM: &str = "4";
+const ZOOMS: std::ops::RangeInclusive<u8> = 2..=16;
+const DEFAULT_ZOOM: u8 = 4;
 
 struct Extra {
     toggle: Toggle,
@@ -147,8 +147,8 @@ fn once(level: Level, line: &str) {
 
 fn zoom() -> String {
     match setting(ZOOM) {
-        Value::Text(zoom) if ZOOMS.contains(&zoom.as_str()) => zoom,
-        _ => DEFAULT_ZOOM.to_owned(),
+        Value::Text(zoom) if zoom.parse().is_ok_and(|zoom| ZOOMS.contains(&zoom)) => zoom,
+        _ => DEFAULT_ZOOM.to_string(),
     }
 }
 
@@ -159,13 +159,12 @@ fn zoom_setting() -> Spec {
         description: Some("How far the crop step zooms in, Discord stops at 2 times".to_owned()),
         kind: Kind::Select(Select {
             options: ZOOMS
-                .iter()
-                .map(|&zoom| Pick {
-                    value: zoom.to_owned(),
+                .map(|zoom| Pick {
+                    value: zoom.to_string(),
                     label: format!("{zoom} times"),
                 })
                 .collect(),
-            default: DEFAULT_ZOOM.to_owned(),
+            default: DEFAULT_ZOOM.to_string(),
         }),
     }
 }

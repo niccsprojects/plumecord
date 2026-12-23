@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use crate::hiding::{hides_message, spot};
-use crate::local::{Seen, first_reply, mentioned};
+use crate::local::{Seen, Spot, mentioned, replies_to};
 use crate::sunbird::plugin::discord::Interceptor;
 use crate::sunbird::plugin::entities::{Body, Message};
 use crate::sunbird::plugin::gateway::{Payload, Subscription};
@@ -16,6 +16,7 @@ use sunbird_sdk::Event;
 
 const MAX_SEEN: usize = 4_000;
 const REPLY: u64 = 19;
+const MAX_PAGES: usize = 100;
 const INCLUDE_PINGS: &str = "includePings";
 const INCLUDE_AUTHOR: &str = "includeAuthor";
 const HIDE_BUTTON: &str = "hideButtonIfNoReply";
@@ -50,6 +51,7 @@ pub struct Hooks {
 
 thread_local! {
     static SEEN: RefCell<BTreeMap<u64, Seen>> = const { RefCell::new(BTreeMap::new()) };
+    static PAGES: RefCell<Vec<Switch>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn settings() -> Vec<Spec> {
@@ -85,7 +87,7 @@ pub fn hooks() -> Result<Hooks, String> {
         ])
         .ok_or("this Discord build does not hand out messages, so no replies are found")?,
         _history: history(Hook::ReplyPage),
-        _row: message_row(Hook::JumpToReply, "Jump to reply", "ArrowLargeDown")?,
+        _row: message_row(Hook::JumpToReply, "Jump to Reply", "ArrowLargeDown")?,
         _bar: in_hover_bar(Hook::JumpToReply),
     })
 }
@@ -144,13 +146,18 @@ pub fn deleted(payload: &Payload) {
 
 pub fn forget() {
     SEEN.take();
+    PAGES.take();
 }
 
-fn reply_link(message: &Message) -> Option<String> {
-    let target = spot(message)?;
-    let author = message.author()?.id()?;
-    let id = SEEN.with_borrow(|all| {
-        first_reply(
+fn replies(message: &Message) -> Vec<Spot> {
+    let (Some(target), Some(author)) = (
+        spot(message),
+        message.author().and_then(|author| author.id()),
+    ) else {
+        return Vec::new();
+    };
+    SEEN.with_borrow(|all| {
+        replies_to(
             target,
             author,
             all.range(target.id..)
@@ -159,20 +166,56 @@ fn reply_link(message: &Message) -> Option<String> {
             switch(INCLUDE_PINGS),
             switch(INCLUDE_AUTHOR),
         )
-    })?;
-    Some(crate::local::Spot { id, ..target }.link())
+    })
+    .into_iter()
+    .map(|id| Spot { id, ..target })
+    .collect()
+}
+
+fn page_through(replies: &[Spot]) {
+    PAGES.take();
+    if replies.len() < 2 {
+        return;
+    }
+    let pages = replies
+        .iter()
+        .take(MAX_PAGES)
+        .map_while(|reply| {
+            take(&format!(
+                "reply-page-{}-{}-{}",
+                reply.guild.unwrap_or_default(),
+                reply.channel,
+                reply.id
+            ))
+            .inspect_err(|err| {
+                write(
+                    Level::Info,
+                    &format!(
+                        "find reply: no pages above the message box ({})",
+                        err.name()
+                    ),
+                );
+            })
+            .ok()
+        })
+        .collect::<Vec<_>>();
+    if pages.len() > 1 {
+        toast("Use the bottom panel to navigate between replies.");
+        PAGES.set(pages);
+    }
 }
 
 pub fn row_shown(message: &Message) -> bool {
-    !switch(HIDE_BUTTON) || reply_link(message).is_some()
+    !switch(HIDE_BUTTON) || !replies(message).is_empty()
 }
 
 pub fn jump(message: &Message) {
-    let Some(link) = reply_link(message) else {
-        toast("No reply among the loaded messages");
+    let replies = replies(message);
+    let Some(first) = replies.first() else {
+        toast("Couldn't find a reply.");
         return;
     };
-    if let Err(err) = open_url(&link) {
+    if let Err(err) = open_url(&first.link()) {
         write(
             Level::Warn,
             &format!("find reply: Discord did not jump ({})", err.name()),
@@ -181,4 +224,5 @@ pub fn jump(message: &Message) {
         return;
     }
     say_once(Level::Info, "find reply: asked Discord to jump, told once");
+    page_through(&replies);
 }

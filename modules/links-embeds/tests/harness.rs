@@ -867,9 +867,10 @@ scenario!(sent_message_links_lose_ptb, |app| {
 
 scenario!(apps_open_only_with_their_switch, |app| {
     app.setting("OpenInApp").switch(true);
-    assert_eq!(app.tweaks(), [], "every app is off at first");
-    app.setting("spotify").switch(true);
-    app.setting("telegram").switch(true);
+    assert_eq!(app.tweaks().len(), 7, "every app is on at first");
+    for other in ["steam", "epic", "tidal", "itunes", "vrcx"] {
+        app.setting(other).switch(false);
+    }
     assert_eq!(
         app.tweaks(),
         links(&["open-in-app-spotify", "open-in-app-telegram"])

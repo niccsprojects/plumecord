@@ -146,14 +146,15 @@ pub fn mentioned(content: &str) -> Vec<u64> {
 }
 
 #[must_use]
-pub fn first_reply<'a>(
+pub fn replies_to<'a>(
     target: Spot,
     author: u64,
     seen: impl IntoIterator<Item = &'a Seen>,
     pings: bool,
     author_replies: bool,
-) -> Option<u64> {
-    seen.into_iter()
+) -> Vec<u64> {
+    let mut found = seen
+        .into_iter()
         .filter(|other| other.id > target.id && other.channel == target.channel)
         .filter(|other| {
             other.reply_to == Some(target.id)
@@ -161,7 +162,9 @@ pub fn first_reply<'a>(
                 || (author_replies && other.reply_to.is_some() && other.replied == Some(author))
         })
         .map(|other| other.id)
-        .min()
+        .collect::<Vec<_>>();
+    found.sort_unstable();
+    found
 }
 
 fn links(content: &str) -> Vec<&str> {

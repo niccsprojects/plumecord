@@ -5,8 +5,6 @@ use crate::card::Card;
 use crate::exports::sunbird::plugin::ui_handler::Event;
 use crate::sunbird::plugin::host::current_user;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
-use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{
     Action, Align, ButtonStyle, Choice, Component, Dialog, DialogSize, Image, MenuTarget,
@@ -19,27 +17,8 @@ use crate::{
 };
 
 pub const MUTUAL_GROUPS: &str = "Mutual Groups";
-pub const SHOW: &str = "showImplicitRelationships";
-const BY_AFFINITY: &str = "sortByAffinity";
 const PAGE: usize = 50;
 const NO_LISTS: &str = "Discord's lists could not be read right now";
-const IMPLICIT: &str = "SELECT \
-    json_extract(one.value, '$.user_id'), \
-    json_extract(CAST(u.v AS TEXT), '$.username'), \
-    json_extract(CAST(u.v AS TEXT), '$.global_name'), \
-    json_extract(CAST(u.v AS TEXT), '$.avatar'), \
-    dm.chat \
-    FROM meta m, json_each(CAST(m.v AS TEXT), '$.users') one \
-    LEFT JOIN users u ON u.k = printf('%020d', json_extract(one.value, '$.user_id')) \
-    LEFT JOIN relationships r ON r.k = printf('%020d', json_extract(one.value, '$.user_id')) \
-    LEFT JOIN (SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') AS person, \
-        json_extract(CAST(v AS TEXT), '$.id') AS chat FROM channels \
-        WHERE k GLOB '00000000000000000000:*' \
-        AND json_extract(CAST(v AS TEXT), '$.type') = 1) dm \
-        ON dm.person = json_extract(one.value, '$.user_id') \
-    WHERE m.k = 'domain.user_affinities' \
-    AND COALESCE(json_extract(CAST(r.v AS TEXT), '$.type'), 0) = 0 \
-    ORDER BY json_extract(one.value, '$.communication_rank')";
 
 struct Entry {
     picture: String,
@@ -61,26 +40,6 @@ struct Shown {
 
 thread_local! {
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-}
-
-pub fn settings() -> Vec<Spec> {
-    vec![
-        Spec {
-            key: SHOW.to_owned(),
-            title: "Show implicit relationships".to_owned(),
-            description: Some("Opens the list".to_owned()),
-            kind: Kind::Button(None),
-        },
-        Spec {
-            key: BY_AFFINITY.to_owned(),
-            title: "Closest first".to_owned(),
-            description: Some("Off, the list is sorted by name".to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: true,
-                holds: None,
-            }),
-        },
-    ]
 }
 
 pub fn jumps() -> Result<Switch, String> {
@@ -170,67 +129,6 @@ pub async fn show_groups(user: u64) {
         })
         .collect();
     show(title, none, entries);
-}
-
-fn person(row: &[Field]) -> Option<Entry> {
-    let text = |at: usize| match row.get(at) {
-        Some(Field::Text(text)) => Some(text.clone()),
-        _ => None,
-    };
-    let id = text(0)?.parse::<u64>().ok()?;
-    let username = text(1)?;
-    Some(Entry {
-        picture: text(3).map_or_else(
-            || default_picture(id),
-            |avatar| format!("https://cdn.discordapp.com/avatars/{id}/{avatar}.png?size=80"),
-        ),
-        title: text(2).unwrap_or_else(|| username.clone()),
-        detail: username,
-        opens: text(4).map_or_else(
-            || format!("https://discord.com/users/{id}"),
-            |chat| format!("https://discord.com/channels/@me/{chat}"),
-        ),
-    })
-}
-
-pub async fn show_implicit() {
-    let rows = match sql(IMPLICIT.to_owned(), Vec::new()).await {
-        Ok(found) => found.rows,
-        Err(err) => {
-            write(
-                Level::Warn,
-                &format!("implicit relationships: not read ({err})"),
-            );
-            toast(NO_LISTS);
-            return;
-        }
-    };
-    let mut entries = rows
-        .iter()
-        .filter_map(|row| person(row))
-        .collect::<Vec<_>>();
-    let nameless = rows.len() - entries.len();
-    write(
-        Level::Info,
-        &format!(
-            "implicit relationships: {} people, {nameless} without a name",
-            entries.len()
-        ),
-    );
-    if !matches!(setting(BY_AFFINITY), Value::Switch(true)) {
-        entries.sort_by_cached_key(|entry| entry.title.to_lowercase());
-    }
-    let subtitle = if rows.is_empty() {
-        "Discord keeps no such list for this account".to_owned()
-    } else if nameless == 0 {
-        format!("{} people you know but have not added", entries.len())
-    } else {
-        format!(
-            "{} people you know but have not added, and {nameless} whose names Discord has not saved",
-            entries.len()
-        )
-    };
-    show("Implicit relationships".to_owned(), Some(subtitle), entries);
 }
 
 fn show(title: String, subtitle: Option<String>, entries: Vec<Entry>) {

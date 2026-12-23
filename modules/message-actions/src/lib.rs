@@ -88,7 +88,7 @@ enum Held {
     Hiding(hiding::Hooks),
     Replies(replies::Hooks),
     Embeds(unfurl::Rows),
-    Button(Action, Option<Switch>),
+    Button(Action, [Option<Switch>; 2]),
 }
 
 const GAP_MS: u64 = 1_000;
@@ -141,10 +141,14 @@ fn with_hooks(toggle: Toggle, work: impl FnOnce(&hiding::Hooks)) {
 }
 
 fn message_row(hook: Hook, label: &str, icon: &str) -> Result<Action, String> {
+    drawn_row(hook, label, Icon::Mana(icon.to_owned()))
+}
+
+fn drawn_row(hook: Hook, label: &str, icon: Icon) -> Result<Action, String> {
     let action = MessageAction {
         row: Choice {
             label: label.to_owned(),
-            icon: Some(Icon::Mana(icon.to_owned())),
+            icon: Some(icon),
             danger: false,
         },
         priority: 0,
@@ -157,7 +161,10 @@ fn message_row(hook: Hook, label: &str, icon: &str) -> Result<Action, String> {
 
 fn clicked(json: &Json) -> Option<(String, bool)> {
     let clicked = json.get("plumecord_clicked")?;
-    Some((clicked.get("url")?.text()?, clicked.get("image")?.boolean()?))
+    Some((
+        clicked.get("url")?.text()?,
+        clicked.get("image")?.boolean()?,
+    ))
 }
 
 fn in_hover_bar(hook: Hook) -> Option<Switch> {
@@ -253,7 +260,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::BypassPinPrompt => quick::pin_at_once().map(Held::Switch),
         Toggle::QuickReply => quick::reply_keys().map(Held::Switch),
         Toggle::QuickMention => quick::mention_button()
-            .map(|(row, bar)| Held::Button(row, bar))
+            .map(|(row, held)| Held::Button(row, held))
             .map_err(Unavailable),
         Toggle::FullSearchContext => take("full-search-context").map(Held::Switch).map_err(|_| {
             Unavailable::from(
@@ -599,8 +606,10 @@ module! {
 
         async fn setting_changed(key: String, _value: Value) {
             host::report(&sync());
-            if key == hiding::NO_BUTTON {
-                hiding::sync_button();
+            match key.as_str() {
+                hiding::NO_BUTTON => hiding::sync_button(),
+                hiding::KEEP => hiding::keep_changed(),
+                _ => {}
             }
         }
 

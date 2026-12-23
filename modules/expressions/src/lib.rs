@@ -78,9 +78,9 @@ module! {
             Ok(())
         }
 
-        async fn setting_changed(_key: String, _value: Value) {
+        async fn setting_changed(key: String, _value: Value) {
             host::report(&sync());
-            if reactors::limit() {
+            if reactors::limit() || reactors::is_clickable(&key) {
                 redraw(None);
             }
         }

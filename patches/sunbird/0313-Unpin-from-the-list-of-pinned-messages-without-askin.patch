@@ -1,0 +1,658 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:26:45 +0100
+Subject: [PATCH] Unpin from the list of pinned messages without asking
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/context_menu.rs  |  1 +
+ crates/runtime-desktop/src/holds.rs         | 21 +++++-
+ crates/runtime-desktop/src/hover_actions.rs | 28 +++++++
+ crates/runtime-desktop/src/hover_buttons.rs | 47 ++++++++++--
+ crates/runtime-desktop/src/lib.rs           |  4 +
+ crates/runtime-desktop/src/pin_confirm.rs   | 82 ++++++++++++++++++++-
+ crates/runtime-mobile/src/lib.rs            |  1 +
+ crates/runtime/src/platform.rs              |  6 ++
+ crates/sigs/src/locate.rs                   | 19 ++++-
+ crates/sigs/src/locate/hover_bar.rs         | 45 ++++++++++-
+ crates/sigs/src/locate/pins.rs              | 81 ++++++++++++++++++++
+ crates/sigs/src/located.rs                  |  6 +-
+ 12 files changed, 328 insertions(+), 13 deletions(-)
+ create mode 100644 crates/sigs/src/locate/pins.rs
+
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index a3ab4bd0..d8672a04 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -1725,6 +1725,7 @@ pub fn hover_rows(message: u64) -> Vec<HoverRow> {
+       .filter(|(_, ((_, plugin, _), _), _)| {
+          owners.as_ref().is_none_or(|owners| owners.contains(plugin))
+       })
++      .filter(|(_, ((_, plugin, tag), _), _)| crate::hover_actions::fits(plugin, *tag))
+       .filter(|(action, ..)| is_action_visible(action, hovered_message(message)))
+       .map(|(action, (_, icon), right)| {
+          HoverRow {
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index b4f442b1..050af9bc 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -113,6 +113,7 @@ pub enum Hold {
+    AttachmentDone(u32, u64),
+    Save(Saving, u32),
+    HoverAction(u32),
++   HoverToReply(u32),
+    HoverRight(u32, u32),
+    /// The owner's message action of this tag runs from the "(edited)" mark.
+    EditedAction(u32),
+@@ -201,7 +202,9 @@ impl Hold {
+             "file attachments"
+          },
+          Self::Save(..) => "saving files",
+-         Self::HoverAction(_) | Self::HoverRight(..) => "the bar over messages",
++         Self::HoverAction(_) | Self::HoverToReply(_) | Self::HoverRight(..) => {
++            "the bar over messages"
++         },
+          Self::PlaceRow(..) => "the rows of Discord's menus",
+          Self::EditedAction(_) => "the mark of edited messages",
+          Self::RoleAction(_) => "the menus on a role",
+@@ -331,6 +334,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::TripleClick(_) => crate::double_click::ready(),
+       #[cfg(windows)]
+       Hold::HoverAction(_) | Hold::HoverRight(..) => crate::hover_actions::ready(),
++      Hold::HoverToReply(_) => crate::hover_buttons::knows_replies(),
+       #[cfg(windows)]
+       Hold::EditedAction(_) => crate::edited_mark::ready(),
+       #[cfg(windows)]
+@@ -346,6 +350,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       | Hold::UploadAction(_)
+       | Hold::AttachmentDone(..)
+       | Hold::HoverAction(_)
++      | Hold::HoverToReply(_)
+       | Hold::HoverRight(..)
+       | Hold::EditedAction(_)
+       | Hold::RoleAction(_)
+@@ -564,6 +569,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::UploadAction(_)
+          | Hold::AttachmentDone(..)
+          | Hold::HoverAction(_)
++         | Hold::HoverToReply(_)
+          | Hold::HoverRight(..)
+          | Hold::EditedAction(_)
+          | Hold::RoleAction(_)
+@@ -874,6 +880,19 @@ fn apply(held: &[Held]) {
+          .collect(),
+    );
+    #[cfg(windows)]
++   crate::hover_actions::hold_to_reply(
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::HoverToReply(tag) = entry.hold {
++               Some((entry.owner.clone(), tag))
++            } else {
++               None
++            }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
+    crate::hover_actions::hold(
+       held
+          .iter()
+diff --git a/crates/runtime-desktop/src/hover_actions.rs b/crates/runtime-desktop/src/hover_actions.rs
+index 3079436f..93f7c7ec 100644
+--- a/crates/runtime-desktop/src/hover_actions.rs
++++ b/crates/runtime-desktop/src/hover_actions.rs
+@@ -74,6 +74,7 @@ static FRAME: OnceLock<FrameFn> = OnceLock::new();
+ static ON: AtomicBool = AtomicBool::new(false);
+ /// The plugin and tag of each held action.
+ static HELD: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
++static TO_REPLY: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+ static RIGHTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
+ static OFFERED: Mutex<Vec<Offered>> = Mutex::new(Vec::new());
+ static PRESSES: LazyLock<Mutex<HashMap<usize, Press>>> = LazyLock::new(Mutex::default);
+@@ -150,6 +151,22 @@ pub fn bares() -> bool {
+    BAR.get().is_some() && FOUND.get().is_some_and(|found| found.bare.is_some())
+ }
+ 
++pub fn hold_to_reply(held: Vec<(String, u32)>) {
++   let mut holding = lock(&TO_REPLY);
++   if *holding != held {
++      *holding = held;
++      drop(holding);
++      redraw();
++   }
++}
++
++pub fn fits(plugin: &str, tag: u32) -> bool {
++   crate::hover_buttons::replies()
++      || !lock(&TO_REPLY)
++         .iter()
++         .any(|(owner, held)| owner == plugin && *held == tag)
++}
++
+ pub fn on() -> bool {
+    ON.load(Ordering::Acquire)
+ }
+@@ -470,6 +487,17 @@ mod tests {
+       assert_eq!(props, [1; 32], "Discord's own stay as they were");
+    }
+ 
++   #[test]
++   fn an_action_to_reply_waits_for_the_right_to() {
++      hold_to_reply(vec![("message-actions".to_owned(), 29)]);
++      assert!(fits("message-actions", 29), "until Discord says otherwise");
++      crate::hover_buttons::tests::deny();
++      assert!(!fits("message-actions", 29));
++      assert!(fits("message-actions", 12) && fits("media-viewer", 29));
++      hold_to_reply(Vec::new());
++      assert!(fits("message-actions", 29));
++   }
++
+    #[test]
+    fn only_holders_get_hover_buttons() {
+       offer(9_001, "message-actions", 3);
+diff --git a/crates/runtime-desktop/src/hover_buttons.rs b/crates/runtime-desktop/src/hover_buttons.rs
+index 8f2c2908..009177e5 100644
+--- a/crates/runtime-desktop/src/hover_buttons.rs
++++ b/crates/runtime-desktop/src/hover_buttons.rs
+@@ -1,8 +1,11 @@
+-use std::sync::{
+-   OnceLock,
+-   atomic::{
+-      AtomicBool,
+-      Ordering,
++use std::{
++   cell::Cell,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
+    },
+ };
+ 
+@@ -12,15 +15,22 @@ type ChooseFn = unsafe extern "C" fn(*mut u8, *const u8, u8, u8, u8) -> *mut u8;
+ 
+ static CHOOSE: OnceLock<ChooseFn> = OnceLock::new();
+ static ALL: AtomicBool = AtomicBool::new(false);
++static REPLY: OnceLock<Option<usize>> = OnceLock::new();
++
++thread_local! {
++   static REPLIES: Cell<bool> = const { Cell::new(true) };
++}
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+-   let choose = match crate::located::HOVER_BUTTONS.get(ix) {
+-      Ok(choose) => choose,
++   let found = match crate::located::HOVER_BUTTONS.get(ix) {
++      Ok(found) => found,
+       Err(err) => {
+          log::warn!("hover buttons: {err}, Shift still shows the rest");
+          return;
+       },
+    };
++   let choose = found.choose;
++   let _ = REPLY.set(found.reply);
+    // SAFETY: the locator checked the argument count; the detour forwards
+    // every argument.
+    if let Some(orig) = unsafe {
+@@ -40,6 +50,14 @@ pub fn ready() -> bool {
+    CHOOSE.get().is_some()
+ }
+ 
++pub fn knows_replies() -> bool {
++   ready() && REPLY.get().is_some_and(Option::is_some)
++}
++
++pub fn replies() -> bool {
++   REPLIES.get()
++}
++
+ pub fn show_all(on: bool) {
+    if ALL.swap(on, Ordering::AcqRel) != on {
+       crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
+@@ -53,7 +71,22 @@ unsafe extern "C" fn choose_detour(
+    developer: u8,
+    other: u8,
+ ) -> *mut u8 {
++   if let Some(&Some(reply)) = REPLY.get()
++      && !message.is_null()
++   {
++      // SAFETY: the byte of the live rights Discord reads for the same.
++      REPLIES.set(unsafe { message.add(reply).read() } != 0);
++   }
+    let shift = shift | u8::from(ALL.load(Ordering::Acquire));
+    // SAFETY: Discord's own arguments, with Shift as it would be held.
+    unsafe { CHOOSE.wait()(out, message, shift, developer, other) }
+ }
++
++#[cfg(test)]
++pub mod tests {
++   use super::*;
++
++   pub fn deny() {
++      REPLIES.set(false);
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 431fc5c2..b50906b5 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -728,6 +728,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("pin_confirm", || pin_confirm::install(&image, &ix));
+    #[cfg(windows)]
++   feature("pins_list", || pin_confirm::install_list(&image, &ix));
++   #[cfg(windows)]
+    feature("up_arrow", || up_arrow::install(&image, &ix));
+    #[cfg(windows)]
+    feature("message_folds", || folds::install(&image, &ix));
+@@ -1302,6 +1304,7 @@ impl Platform for Desktop {
+          },
+          Tweak::Save(saving, tag) if cfg!(windows) => Hold::Save(saving, tag),
+          Tweak::HoverAction(tag) if cfg!(windows) => Hold::HoverAction(tag),
++         Tweak::HoverToReply(tag) if cfg!(windows) => Hold::HoverToReply(tag),
+          Tweak::HoverRight(tag, other) if cfg!(windows) => Hold::HoverRight(tag, other),
+          Tweak::EditedAction(tag) if cfg!(windows) => Hold::EditedAction(tag),
+          Tweak::RoleAction(tag) if cfg!(windows) => Hold::RoleAction(tag),
+@@ -1362,6 +1365,7 @@ impl Platform for Desktop {
+          | Tweak::AttachmentDone(..)
+          | Tweak::Save(..)
+          | Tweak::HoverAction(_)
++         | Tweak::HoverToReply(_)
+          | Tweak::HoverRight(..)
+          | Tweak::EditedAction(_)
+          | Tweak::RoleAction(_)
+diff --git a/crates/runtime-desktop/src/pin_confirm.rs b/crates/runtime-desktop/src/pin_confirm.rs
+index 9830452a..3f643f82 100644
+--- a/crates/runtime-desktop/src/pin_confirm.rs
++++ b/crates/runtime-desktop/src/pin_confirm.rs
+@@ -1,9 +1,12 @@
+ //! Pinning and unpinning messages without Discord's confirmation, for the
+ //! `skip-pin-confirm` tweak: its own Pin runs as if Shift were held
+-//! ([`phoenix_sigs::locate::chat::pin_command`]).
++//! ([`phoenix_sigs::locate::chat::pin_command`]), and so does the button that
++//! unpins one from the list of pinned messages
++//! ([`phoenix_sigs::locate::pins::unpin`]).
+ 
+ use std::{
+    cell::Cell,
++   ffi::c_void,
+    sync::{
+       OnceLock,
+       atomic::{
+@@ -25,10 +28,18 @@ struct Runner {
+    pin: u8,
+ }
+ 
++type PressFn = unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void, *mut c_void) -> usize;
++type ModifiersFn = unsafe extern "C" fn(*const c_void) -> u32;
++
++const SHIFT: u32 = 1 << 16;
++
+ static RUNNER: OnceLock<Runner> = OnceLock::new();
++static PRESS: OnceLock<PressFn> = OnceLock::new();
++static MODIFIERS: OnceLock<ModifiersFn> = OnceLock::new();
+ static SKIP: AtomicBool = AtomicBool::new(false);
+ thread_local! {
+    static AS_WITH_SHIFT: Cell<bool> = const { Cell::new(false) };
++   static UNPINNING: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -60,6 +71,65 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    }
+ }
+ 
++pub fn install_list(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::UNPIN.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("pin confirm: {err}, the list of pinned messages always asks");
++         return;
++      },
++   };
++   // SAFETY: the locator read both functions' arguments, and the detours
++   // forward every one.
++   unsafe {
++      let Some(modifiers) = crate::hook::<ModifiersFn>(
++         image,
++         found.modifiers,
++         modifiers_detour as *const () as usize,
++         "pin confirm: modifiers hook failed",
++      ) else {
++         return;
++      };
++      let _ = MODIFIERS.set(modifiers);
++      if let Some(press) = crate::hook::<PressFn>(
++         image,
++         found.press,
++         press_detour as *const () as usize,
++         "pin confirm: list hook failed",
++      ) {
++         let _ = PRESS.set(press);
++         log::info!("pin confirm: hooked the list of pinned messages @ {:#x}", found.press);
++      }
++   }
++}
++
++unsafe extern "C" fn press_detour(
++   captured: *const c_void,
++   event: *const c_void,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> usize {
++   let skips = SKIP.load(Ordering::Relaxed);
++   if skips {
++      log::info!("pin confirm: unpins from the list without asking");
++   }
++   let before = UNPINNING.replace(skips);
++   // SAFETY: Discord's own arguments.
++   let answer = unsafe { PRESS.wait()(captured, event, window, app) };
++   UNPINNING.set(before);
++   answer
++}
++
++unsafe extern "C" fn modifiers_detour(event: *const c_void) -> u32 {
++   // SAFETY: Discord's own argument.
++   let held = unsafe { MODIFIERS.wait()(event) };
++   with_shift(held)
++}
++
++fn with_shift(held: u32) -> u32 {
++   if UNPINNING.get() { held | SHIFT } else { held }
++}
++
+ pub fn ready() -> bool {
+    RUNNER.get().is_some()
+ }
+@@ -115,6 +185,16 @@ mod tests {
+       skip(false);
+    }
+ 
++   #[test]
++   fn only_the_unpin_button_presses_shift() {
++      assert_eq!(with_shift(0x0000_0101), 0x0000_0101);
++      UNPINNING.set(true);
++      assert_eq!(with_shift(0x0000_0101), 0x0001_0101);
++      assert_eq!(with_shift(SHIFT), SHIFT);
++      UNPINNING.set(false);
++      assert_eq!(with_shift(0), 0);
++   }
++
+    #[test]
+    fn a_silent_reply_is_silent_once() {
+       assert_eq!(as_with_shift(|| skips(0, 10, 5, 0)), 1);
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 6fca90f5..a5bd6b6b 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -335,6 +335,7 @@ impl Platform for Mobile {
+          | Tweak::AttachmentDone(..)
+          | Tweak::Save(..)
+          | Tweak::HoverAction(_)
++         | Tweak::HoverToReply(_)
+          | Tweak::HoverRight(..)
+          | Tweak::EditedAction(_)
+          | Tweak::RoleAction(_)
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 14e80631..49b25e24 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -210,6 +210,7 @@ pub enum Tweak {
+    AttachmentDone(u32, u64),
+    Save(Saving, u32),
+    HoverAction(u32),
++   HoverToReply(u32),
+    HoverRight(u32, u32),
+    RoleAction(u32),
+    /// The menu row the plugin registers under this tag goes by one of Discord's
+@@ -385,6 +386,7 @@ const SAVES: [(&str, Saving); 4] = [
+    ("save-files-", Saving::Files),
+ ];
+ const HOVER_ACTION: &str = "hover-action-";
++const HOVER_TO_REPLY: &str = "hover-to-reply-";
+ const HOVER_RIGHT: &str = "hover-right-";
+ const EDITED_ACTION: &str = "edited-action-";
+ const ROLE_ACTION: &str = "role-action-";
+@@ -496,6 +498,9 @@ impl FromStr for Tweak {
+             {
+                return tag.parse().map(|tag| Self::Save(saving, tag)).map_err(drop);
+             }
++            if let Some(tag) = name.strip_prefix(HOVER_TO_REPLY) {
++               return tag.parse().map(Self::HoverToReply).map_err(drop);
++            }
+             if let Some(tag) = name.strip_prefix(HOVER_ACTION) {
+                return tag.parse().map(Self::HoverAction).map_err(drop);
+             }
+@@ -1747,6 +1752,7 @@ mod tests {
+       assert_eq!("upload-action-3".parse(), Ok(Tweak::UploadAction(3)));
+       assert_eq!("attachment-done-3-77".parse(), Ok(Tweak::AttachmentDone(3, 77)));
+       assert_eq!("hover-action-3".parse(), Ok(Tweak::HoverAction(3)));
++      assert_eq!("hover-to-reply-3".parse(), Ok(Tweak::HoverToReply(3)));
+       assert_eq!("hover-right-3-4".parse(), Ok(Tweak::HoverRight(3, 4)));
+       assert_eq!("role-action-3".parse(), Ok(Tweak::RoleAction(3)));
+       assert_eq!("backspace-click-1".parse(), Ok(Tweak::BackspaceClick(1)));
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 8e29fbbf..f53fd5ac 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -116,6 +116,8 @@ pub mod pending;
+ #[cfg(desktop_locators)]
+ pub mod profile_body;
+ #[cfg(desktop_locators)]
++pub mod pins;
++#[cfg(desktop_locators)]
+ pub mod profile_roles;
+ #[cfg(desktop_locators)]
+ pub mod profiles;
+@@ -2329,6 +2331,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "pinned message unpin",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = pins::unpin(ix)?;
++         let press = hookable(ix, found.press)?;
++         Ok(format!("press {press}, modifiers {}", hookable(ix, found.modifiers)?))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "message hover buttons",
+       families: DESKTOP,
+@@ -2336,7 +2351,9 @@ pub const LOCATORS: &[Locator] = &[
+          if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+             return Ok("windows only".to_owned());
+          }
+-         hookable(ix, hover_bar::hover_buttons(ix)?)
++         let found = hover_bar::hover_buttons(ix)?;
++         let reply = found.reply.ok_or("whether the account may reply is not found")?;
++         Ok(format!("{}, reply {reply:#x}", hookable(ix, found.choose)?))
+       },
+    },
+    #[cfg(desktop_locators)]
+diff --git a/crates/sigs/src/locate/hover_bar.rs b/crates/sigs/src/locate/hover_bar.rs
+index 13eb976b..d059babc 100644
+--- a/crates/sigs/src/locate/hover_bar.rs
++++ b/crates/sigs/src/locate/hover_bar.rs
+@@ -172,7 +172,43 @@ fn counts(body: &[Instruction], field: &impl Fn(&Instruction) -> Option<usize>)
+    counts
+ }
+ 
+-pub fn hover_buttons(ix: &Index<'_>) -> Found<usize> {
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct HoverButtons {
++   pub choose: usize,
++   pub reply:  Option<usize>,
++}
++
++fn reply_right(body: &[Instruction]) -> Option<usize> {
++   const NEAR: usize = 6;
++   let rights = body
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::RDX
++      })?
++      .op0_register();
++   let found = body
++      .iter()
++      .enumerate()
++      .filter(|(at, insn)| {
++         insn.mnemonic() == Mnemonic::Movzx
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == rights
++            && body[at + 1..].iter().take(NEAR).any(|next| {
++               next.mnemonic() == Mnemonic::Cmovne && next.op0_register() == insn.op0_register()
++            })
++      })
++      .filter_map(|(_, insn)| usize::try_from(insn.memory_displacement64()).ok())
++      .collect::<Vec<_>>();
++   match found[..] {
++      [reply] => Some(reply),
++      _ => None,
++   }
++}
++
++pub fn hover_buttons(ix: &Index<'_>) -> Found<HoverButtons> {
+    let mut both = ix
+       .literal(BUILDER)
+       .iter()
+@@ -181,7 +217,12 @@ pub fn hover_buttons(ix: &Index<'_>) -> Found<usize> {
+    both.dedup();
+    let choose = crate::one("message hover bar buttons", &both)?;
+    match phoenix_hook::x86::stack_arity(ix.image, choose)? {
+-      CHOOSE_WORDS => Ok(choose),
++      CHOOSE_WORDS => {
++         Ok(HoverButtons {
++            choose,
++            reply: reply_right(&insns(ix, &ix.func(choose)?)),
++         })
++      },
+       words => {
+          Err(format!(
+             "{choose:#x} reads {words} argument words, not {CHOOSE_WORDS}"
+diff --git a/crates/sigs/src/locate/pins.rs b/crates/sigs/src/locate/pins.rs
+new file mode 100644
+index 00000000..d2e8d4f8
+--- /dev/null
++++ b/crates/sigs/src/locate/pins.rs
+@@ -0,0 +1,81 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::Index,
++   only,
++};
++
++const BUTTON: &[u8] = b"pin-x";
++const SETTER: usize = 0x200;
++const PRESS: usize = 0x100;
++const NEAR: usize = 12;
++const CALL: usize = 0x28;
++const SHIFT_BITS: u8 = 16;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
++pub struct Unpin {
++   pub press:     usize,
++   pub modifiers: usize,
++}
++
++pub fn unpin(ix: &Index<'_>) -> Found<Unpin> {
++   let row = ix.literal(BUTTON).one("pinned message row")?;
++   let names = ix.text(BUTTON);
++   let body = insns(ix, &row);
++   let named = body
++      .iter()
++      .position(|insn| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && usize::try_from(insn.memory_displacement64())
++               .is_ok_and(|target| names.contains(&target))
++      })
++      .ok_or("the pinned message row does not load its button's name")?;
++   let found = body[named..]
++      .iter()
++      .filter(|insn| insn.is_call_near())
++      .take(NEAR)
++      .filter_map(|insn| ix.func(usize::try_from(insn.near_branch64()).ok()?).ok())
++      .filter(|func| func.size() <= SETTER)
++      .find_map(|setter| {
++         let presses = insns(ix, &setter)
++            .iter()
++            .filter(|insn| insn.mnemonic() == Mnemonic::Lea && insn.is_ip_rel_memory_operand())
++            .filter_map(|insn| press(ix, usize::try_from(insn.memory_displacement64()).ok()?))
++            .collect::<Vec<_>>();
++         (!presses.is_empty()).then(|| only(presses, "unpin press"))
++      })
++      .ok_or("the button of a pinned message takes no press")??;
++   for func in [found.press, found.modifiers] {
++      let words = phoenix_hook::x86::stack_arity(ix.image, func)?;
++      if words != 0 {
++         return Err(format!("{func:#x} reads {words} argument words"));
++      }
++   }
++   Ok(found)
++}
++
++fn press(ix: &Index<'_>, vtable: usize) -> Option<Unpin> {
++   let press = ix.image.read(vtable + CALL, 8)?;
++   let press = usize::try_from(u64::from_le_bytes(press.try_into().ok()?)).ok()?;
++   let func = ix.func(press).ok().filter(|func| func.start == press)?;
++   (func.size() <= PRESS).then_some(())?;
++   let modifiers = asks_for_shift(&insns(ix, &func))?;
++   Some(Unpin { press, modifiers })
++}
++
++fn asks_for_shift(body: &[Instruction]) -> Option<usize> {
++   let at = body.windows(2).position(|pair| {
++      pair[0].is_call_near()
++         && pair[1].mnemonic() == Mnemonic::Shr
++         && pair[1].op1_kind() == OpKind::Immediate8
++         && pair[1].immediate8() == SHIFT_BITS
++   })?;
++   usize::try_from(body[at].near_branch64()).ok()
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 1cf46b5f..da38a3b4 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -865,10 +865,12 @@ pub static AVATAR_DOTS: Locator<locate::names::AvatarDots> =
+    Locator::new("names::avatar_dots", |ix| locate::names::avatar_dots(ix));
+ pub static STATUS_DOTS: Locator<Vec<locate::CodePatch>> =
+    Locator::new("names::status_dots", |ix| locate::names::status_dots(ix));
+-pub static HOVER_BUTTONS: Locator<usize> =
++pub static HOVER_BUTTONS: Locator<locate::hover_bar::HoverButtons> =
+    Locator::new("hover_bar::hover_buttons", |ix| {
+       locate::hover_bar::hover_buttons(ix)
+    });
++pub static UNPIN: Locator<locate::pins::Unpin> =
++   Locator::new("pins::unpin", |ix| locate::pins::unpin(ix));
+ pub static PIN_COMMAND: Locator<PinCommand> =
+    Locator::new("chat::pin_command", |ix| chat::pin_command(ix));
+ pub static HOVER_BAR: Locator<locate::hover_bar::HoverBar> =
+@@ -937,6 +939,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &PIN_COMMAND,
+    #[cfg(windows)]
++   &UNPIN,
++   #[cfg(windows)]
+    &HOVER_BAR,
+    #[cfg(windows)]
+    &EDITED_MARK,

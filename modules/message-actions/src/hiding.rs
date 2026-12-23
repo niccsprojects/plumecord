@@ -12,24 +12,28 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::rewrite::enqueue;
 use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get};
 use crate::sunbird::plugin::storage;
-use crate::sunbird::plugin::tweaks::Held as Switch;
+use crate::sunbird::plugin::tweaks::{Held as Switch, take};
+use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
     Action, Decorator, Piece, Rendered, current_place, decorate, toast,
 };
 use crate::{
-    Hook, ToJson, Toggle, history, host, in_hover_bar, is_on, items, message_row, say_once, watch,
+    Hook, ToJson, Toggle, drawn_row, history, host, in_hover_bar, is_on, items, message_row,
+    say_once, watch,
 };
 use sunbird_sdk::{Decoration, Event};
 
 pub const SHOW_HIDDEN: &str = "showHidden";
 pub const NO_BUTTON: &str = "hidePopoverButton";
+pub const KEEP: &str = "keepHidden";
 const MAX_MEDIA: usize = 500;
 const MAX_COPIES: usize = 200;
 const SETTLE_MS: [u32; 2] = [100, 500];
 const DELETED_MS: [u32; 2] = [500, 2_000];
 const SILENT: u64 = 1 << 12;
 const SNAPSHOTS: &str = "message_snapshots";
-const MEDIA: [&str; 3] = ["attachments", "embeds", "sticker_items"];
+const MEDIA: [&str; 4] = ["attachments", "embeds", "sticker_items", "components"];
+const HIDE_MEDIA_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2.3 3.7l1.4-1.4 18 18-1.4 1.4zM7.8 3H19a2 2 0 0 1 2 2v11.2zM3 7.8L10.4 15.2 9.3 14.1a1 1 0 0 0-1.5.1l-2.6 3.4a.9.9 0 0 0 .7 1.4h8.3l2 2H5a2 2 0 0 1-2-2z"/></svg>"#;
 const LOOK_MS: u32 = 2_000;
 const PAUSE_MS: u32 = 1_000;
 const BUSY_MS: u32 = 30_000;
@@ -40,6 +44,7 @@ pub struct Hooks {
     _events: Vec<Subscription>,
     _history: Interceptor,
     _rows: Vec<Action>,
+    _place: Option<Switch>,
     _bar: Vec<Switch>,
     note: Option<Decorator>,
 }
@@ -97,7 +102,11 @@ fn lists<R>(work: impl FnOnce(u64, &mut Lists) -> R) -> Option<R> {
                             .and_then(|text| Json::parse(&text)?.text())
                             .unwrap_or_default()
                     };
-                    lists.messages = Hidden::load(MAX_HIDDEN, &saved(messages_key(user)));
+                    if keeps() {
+                        lists.messages = Hidden::load(MAX_HIDDEN, &saved(messages_key(user)));
+                    } else {
+                        storage::delete(&messages_key(user));
+                    }
                     lists.media = Hidden::load(MAX_MEDIA, &saved(media_key(user)));
                 }
                 work(user, lists)
@@ -113,6 +122,22 @@ fn save(key: &str, hidden: &Hidden) {
             "hide: the list of hidden messages was not saved",
         );
     }
+}
+
+fn keeps() -> bool {
+    matches!(get(KEEP), Value::Switch(true))
+}
+
+fn save_messages(user: u64, hidden: &Hidden) {
+    if keeps() {
+        save(&messages_key(user), hidden);
+    } else {
+        storage::delete(&messages_key(user));
+    }
+}
+
+pub fn keep_changed() {
+    lists(|user, lists| save_messages(user, &lists.messages));
 }
 
 pub fn hides_message(id: u64) -> bool {
@@ -140,7 +165,16 @@ pub fn settings() -> Vec<Spec> {
         Spec {
             key: NO_BUTTON.to_owned(),
             title: "Hide the hover button".to_owned(),
-            description: Some("Hide message is then only in the message menu".to_owned()),
+            description: Some("Hide is then only in the message menu".to_owned()),
+            kind: Kind::Switch(SwitchSpec {
+                default: false,
+                holds: None,
+            }),
+        },
+        Spec {
+            key: KEEP.to_owned(),
+            title: "Keep messages hidden after a restart".to_owned(),
+            description: Some("Otherwise they show again once Discord restarts".to_owned()),
             kind: Kind::Switch(SwitchSpec {
                 default: false,
                 holds: None,
@@ -161,7 +195,7 @@ fn add_button() {
         return;
     }
     if let Some(switch) = in_hover_bar(Hook::HideButton)
-        && let Ok(button) = message_row(Hook::HideButton, "Hide message", "EyeSlash")
+        && let Ok(button) = message_row(Hook::HideButton, "Hide", "Eye")
     {
         BUTTON.set(Some((button, switch)));
     }
@@ -182,7 +216,12 @@ pub fn message_hooks() -> Result<Hooks, String> {
         ])
         .ok_or(NO_EVENTS)?,
         _history: history(Hook::HiddenPage),
-        _rows: vec![message_row(Hook::HideMessage, "Hide message", "EyeSlash")?],
+        _rows: vec![message_row(Hook::HideMessage, "Hide", "Eye")?],
+        _place: take(&format!(
+            "place-row-{}-after-copy-text",
+            u32::from(Hook::HideMessage)
+        ))
+        .ok(),
         _bar: Vec::new(),
         note: None,
     };
@@ -200,21 +239,30 @@ pub fn media_hooks() -> Result<Hooks, String> {
         .ok_or(NO_EVENTS)?,
         _history: history(Hook::MediaPage),
         _rows: vec![
-            message_row(Hook::HideMedia, "Hide media", "Image")?,
-            message_row(Hook::ShowMedia, "Show media", "Image")?,
+            drawn_row(
+                Hook::HideMedia,
+                "Hide Media",
+                Icon::Svg(HIDE_MEDIA_ICON.to_owned()),
+            )?,
+            message_row(Hook::ShowMedia, "Show Media", "Image")?,
         ],
+        _place: None,
         _bar: [Hook::HideMedia, Hook::ShowMedia]
             .into_iter()
             .filter_map(in_hover_bar)
             .collect(),
-        note: decorate(Hook::MediaNote.into(), Decoration::MessageContent.name(), 0)
-            .inspect_err(|err| {
-                write(
-                    Level::Warn,
-                    &format!("hide media: no note under messages ({})", err.name()),
-                );
-            })
-            .ok(),
+        note: decorate(
+            Hook::MediaNote.into(),
+            Decoration::MessageContentMarkup.name(),
+            0,
+        )
+        .inspect_err(|err| {
+            write(
+                Level::Warn,
+                &format!("hide media: no note under messages ({})", err.name()),
+            );
+        })
+        .ok(),
     };
     if STARTED.get() {
         for (spot, kept) in kept_media() {
@@ -301,10 +349,9 @@ pub fn hide_message(message: &Message) {
     keep_copy(spot, message.json().to_text());
     lists(|user, lists| {
         lists.messages.hide(spot);
-        save(&messages_key(user), &lists.messages);
+        save_messages(user, &lists.messages);
     });
     say_once(Level::Info, "hide: hid a message, told once");
-    toast("Message hidden");
 }
 
 fn put_back(copy: &Copy) -> bool {
@@ -794,7 +841,7 @@ pub async fn media_page(body: &Body) {
 pub fn note(id: u64) -> Option<Rendered> {
     hides_media(id).then(|| Rendered {
         pieces: vec![Piece {
-            text: "Media hidden".to_owned(),
+            text: "*Media Hidden*".to_owned(),
             color: None,
             icons: Vec::new(),
         }],

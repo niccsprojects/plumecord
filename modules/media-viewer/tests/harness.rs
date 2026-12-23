@@ -423,6 +423,8 @@ scenario!(loaded_gifs_get_a_description, |app| {
 scenario!(zoom_setting_picks_its_switch, |app| {
     app.setting("UnlockedAvatarZoom").switch(true);
     assert_eq!(app.tweaks(), [Tweak::AvatarCropZoom(4)]);
+    app.setting("zoomMultiplier").pick("5");
+    assert_eq!(app.tweaks(), [Tweak::AvatarCropZoom(5)]);
     app.setting("zoomMultiplier").pick("16");
     assert_eq!(app.tweaks(), [Tweak::AvatarCropZoom(16)]);
     app.setting("UnlockedAvatarZoom").switch(false);

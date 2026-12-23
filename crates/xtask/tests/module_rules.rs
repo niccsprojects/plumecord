@@ -18,7 +18,7 @@ use blocklog::{BlockLog, FLUSH_MS, KEPT, Kind, WHAT_MAX, link_note};
 use faces::{Emoji, Known as Reactors, emoji_in};
 use links::{Access, Linked, ListMode, MessageLink, Overwrite, Picture, Place};
 use local::{
-    Hidden, MAX_HIDDEN, MAX_LINKS, Seen, Spot, bare_links, first_reply, label, mentioned, place_in,
+    Hidden, MAX_HIDDEN, MAX_LINKS, Seen, Spot, bare_links, label, mentioned, place_in, replies_to,
 };
 use logger_markup::{Mention, Names, mentions, plain};
 use logger_rules::{
@@ -1160,6 +1160,24 @@ const fn reply(id: u64, to: u64, replied: u64) -> Seen {
 }
 
 #[test]
+fn replies_come_oldest_first() {
+    let other_channel = Seen {
+        channel: 8,
+        ..reply(11, 10, 7)
+    };
+    let seen = [
+        reply(30, 10, 7),
+        reply(20, 10, 7),
+        other_channel,
+        reply(5, 10, 7),
+        reply(15, 12, 7),
+    ];
+    assert_eq!(replies_to(spot(10), 7, &seen, false, false), [20, 30]);
+    assert_eq!(replies_to(spot(10), 7, &seen, false, true)[0], 15);
+    assert_eq!(replies_to(spot(30), 7, &seen, true, true), [0; 0]);
+}
+
+#[test]
 fn pings_count_only_when_asked() {
     let ping = Seen {
         id: 11,
@@ -1170,11 +1188,11 @@ fn pings_count_only_when_asked() {
     };
     assert_eq!(ping.mentions, [7, 8]);
     assert_eq!(
-        first_reply(spot(10), 7, [&ping], false, true),
-        None,
+        replies_to(spot(10), 7, [&ping], false, true),
+        [0; 0],
         "a ping is no reply"
     );
-    assert_eq!(first_reply(spot(10), 7, [&ping], true, false), Some(11));
+    assert_eq!(replies_to(spot(10), 7, [&ping], true, false), [11]);
 }
 
 #[test]
@@ -1390,8 +1408,8 @@ fn people_come_and_go_with_their_reaction() {
     assert_eq!(
         known.faces(1)[0].1,
         [
-            "https://cdn.discordapp.com/avatars/7/a_b.webp?size=40",
-            "https://cdn.discordapp.com/embed/avatars/0.png",
+            (7, "https://cdn.discordapp.com/avatars/7/a_b.webp?size=40"),
+            (8, "https://cdn.discordapp.com/embed/avatars/0.png"),
         ]
     );
     assert!(!known.has_work());

@@ -77,7 +77,7 @@ pub fn settings() -> Vec<Spec> {
                 app,
                 title,
                 &format!("Open links to {title} in its app"),
-                false,
+                true,
             )
         })
         .collect::<Vec<_>>();
@@ -258,7 +258,7 @@ pub fn wanted() -> Vec<String> {
     if is_on(Toggle::OpenInApp) {
         wanted.extend(
             APPS.iter()
-                .filter(|app| is_set(app))
+                .filter(|app| !matches!(setting(app), Value::Switch(false)))
                 .map(|app| format!("open-in-app-{app}")),
         );
     }

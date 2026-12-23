@@ -10,6 +10,7 @@ pub const ACT_WINDOW: Duration = Duration::from_secs(20);
 pub const RATE_WINDOW: Duration = Duration::from_mins(5);
 pub const RATE_LIMIT: usize = 2;
 pub const STARTS: &str = "starts.txt";
+pub const OFFERS: &str = "offers.txt";
 const KEEP: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -19,6 +20,7 @@ pub struct Start<'a> {
     pub plumecord_running: bool,
     pub plumecord_starting: bool,
     pub moved_off: bool,
+    pub existing: bool,
     pub age: Duration,
     pub build: &'a Version,
 }
@@ -71,6 +73,9 @@ pub fn decide(
     if last.is_some_and(started_clean) {
         return Response::Ignore;
     }
+    if start.existing && !always {
+        return Response::Ignore;
+    }
     if !always || start.age > ACT_WINDOW {
         return Response::Offer;
     }
@@ -89,8 +94,8 @@ fn line(pid: u32, created: u64) -> String {
     format!("{pid} {created}")
 }
 
-pub fn record_start(home: &Path, pid: u32, created: u64) -> io::Result<()> {
-    let path = home.join(STARTS);
+fn record(home: &Path, file: &str, pid: u32, created: u64) -> io::Result<()> {
+    let path = home.join(file);
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let kept: Vec<&str> = old.lines().collect();
     let mut text = String::new();
@@ -100,7 +105,7 @@ pub fn record_start(home: &Path, pid: u32, created: u64) -> io::Result<()> {
     }
     text.push_str(&line(pid, created));
     text.push('\n');
-    let tmp = home.join(format!("{STARTS}.{}.tmp", std::process::id()));
+    let tmp = home.join(format!("{file}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, &path))
         .inspect_err(|_| {
@@ -108,11 +113,24 @@ pub fn record_start(home: &Path, pid: u32, created: u64) -> io::Result<()> {
         })
 }
 
+fn recorded(home: &Path, file: &str, pid: u32, created: u64) -> bool {
+    let wanted = line(pid, created);
+    std::fs::read_to_string(home.join(file))
+        .is_ok_and(|text| text.lines().any(|line| line == wanted))
+}
+
+pub fn record_start(home: &Path, pid: u32, created: u64) -> io::Result<()> {
+    record(home, STARTS, pid, created)
+}
+
 #[must_use]
 pub fn started_by_launcher(home: &Path, pid: u32, created: u64) -> bool {
-    let wanted = line(pid, created);
-    std::fs::read_to_string(home.join(STARTS))
-        .is_ok_and(|text| text.lines().any(|line| line == wanted))
+    recorded(home, STARTS, pid, created)
+}
+
+#[must_use]
+pub fn first_offer(home: &Path, pid: u32, created: u64) -> bool {
+    !recorded(home, OFFERS, pid, created) && record(home, OFFERS, pid, created).is_ok()
 }
 
 #[cfg(test)]
@@ -132,6 +150,7 @@ mod tests {
             plumecord_running: false,
             plumecord_starting: false,
             moved_off: false,
+            existing: false,
             age: Duration::from_secs(age),
             build,
         }
@@ -257,6 +276,73 @@ mod tests {
                 Response::Offer
             );
         }
+    }
+
+    #[test]
+    fn a_discord_older_than_the_helper_is_offered_and_never_restarted() {
+        let build = build();
+        let late = |age| Start {
+            existing: true,
+            ..vanilla(&build, age)
+        };
+        let answer = |start: &Start<'_>, always, last: Option<&Status>| {
+            decide(start, always, last, &mut Backoff::default(), NOW)
+        };
+        for age in [ACT_WINDOW.as_secs() + 1, 60, 3600] {
+            assert_eq!(answer(&late(age), true, None), Response::Offer);
+            assert_eq!(answer(&late(age), false, None), Response::Ignore);
+        }
+        assert_eq!(answer(&late(5), true, None), Response::Restart);
+        assert_eq!(answer(&late(5), false, None), Response::Ignore);
+
+        for quiet in [
+            Start {
+                moved_off: true,
+                ..late(60)
+            },
+            Start {
+                by_launcher: true,
+                ..late(60)
+            },
+            Start {
+                plumecord_running: true,
+                ..late(60)
+            },
+        ] {
+            assert_eq!(answer(&quiet, true, None), Response::Ignore);
+        }
+        for launch in [
+            LaunchKind::Quarantined,
+            LaunchKind::BootGuard,
+            LaunchKind::Unsupported,
+        ] {
+            let last = status(launch, build.clone());
+            assert_eq!(answer(&late(60), true, Some(&last)), Response::Ignore);
+        }
+        let mut failed = Backoff::default();
+        failed.failed();
+        assert_eq!(
+            decide(&late(60), true, None, &mut failed, NOW),
+            Response::Ignore
+        );
+    }
+
+    #[test]
+    fn each_discord_is_offered_once() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(first_offer(home.path(), 42, 7));
+        assert!(!first_offer(home.path(), 42, 7));
+        assert!(
+            first_offer(home.path(), 42, 8),
+            "the id belongs to a new one"
+        );
+        assert!(first_offer(home.path(), 43, 7));
+        assert!(!first_offer(home.path(), 42, 7), "also after a while");
+        assert!(!started_by_launcher(home.path(), 42, 7));
+        assert!(
+            !first_offer(&home.path().join("gone"), 1, 1),
+            "or not at all"
+        );
     }
 
     #[test]

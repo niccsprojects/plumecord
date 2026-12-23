@@ -666,45 +666,27 @@ scenario!(mutual_groups_say_when_there_are_none, |app| {
     assert!(!app.page_open());
 });
 
-scenario!(implicit_relationships_come_from_discords_own_list, |app| {
-    app.setting("showImplicitRelationships").press();
-    assert_eq!(app.toasts(), ["Turn on ImplicitRelationships first"]);
-
-    app.setting("ImplicitRelationships").switch(true);
-    known(app, HER, "her", Some("Zoe"));
-    known(app, HIM, "him", None);
-    known(app, 5_003, "friend", None);
-    app.store(
-        "relationships",
-        &row_key(5_003),
-        &json!({ "id": "5003", "type": 1 }),
-    );
-    chat(app, 81, 1, None, &[HER], 1);
-    affinities(app, &[HER, 5_003, 5_004, HIM]);
-    app.setting("showImplicitRelationships").press();
-    assert_eq!(app.page().texts(), ["Zoe", "her", "him", "him"]);
-    app.setting("sortByAffinity").switch(false);
-    app.setting("showImplicitRelationships").press();
-    assert_eq!(app.page().texts(), ["him", "him", "Zoe", "her"]);
-    app.page().press_part(1);
-    assert_eq!(app.opened(), ["https://discord.com/channels/@me/81"]);
-    app.setting("showImplicitRelationships").press();
-    app.page().press_part(0);
-    let him = format!("https://discord.com/users/{HIM}");
-    assert_eq!(app.opened().last(), Some(&him));
-    assert!(app.requests().is_empty() && app.fetched().is_empty());
-});
-
 scenario!(long_lists_grow_by_pages, |app| {
-    app.setting("ImplicitRelationships").switch(true);
-    let people = (6_000..6_070).collect::<Vec<u64>>();
-    for &id in &people {
-        known(app, id, &format!("p{id}"), None);
+    app.setting("MutualGroupDMs").switch(true);
+    known(app, HER, "her", None);
+    for id in 100..170 {
+        chat(app, id, 3, Some("Crew"), &[HER], id);
     }
-    affinities(app, &people);
-    app.setting("showImplicitRelationships").press();
+    app.profile_tab(GROUPS).open(app.person(HER));
     assert_eq!(app.page().texts().len(), 100);
     app.page().press(button(app, "Show 50 more"));
     assert_eq!(app.page().texts().len(), 140);
     assert!(app.page().buttons().is_empty());
+});
+
+scenario!(a_toggle_that_left_harms_nothing, |app| {
+    app.setting("ImplicitRelationships").switch(true);
+    app.setting("sortByAffinity").switch(false);
+    app.elapse(Duration::ZERO);
+    assert!(app.running());
+    assert!(!app.page_open());
+    assert_eq!(app.toasts(), Vec::<String>::new());
+
+    app.setting("MutualGroupDMs").switch(true);
+    assert_eq!(app.tabs(), [GROUPS]);
 });

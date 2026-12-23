@@ -55,6 +55,7 @@ When you press something
 
 - Full size stream preview loads the preview, Copy status links asks for the link behind a status button
 - Show Embed sends the link you press it for to Discord, which then loads the page behind it
+- Favorite any media sends the link of a favorite file when you press Send in its list
 - GIF shuffle sends a favorite GIF. It reads your favorites from Discord only if none are stored on your PC
 - Quick delete, Show or hide embeds and Mark all as read do what they say
 - Game activity button changes the setting from Activity Privacy, and Discord's app saves it to your account
@@ -80,7 +81,7 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 
 - Message Logger keeps deleted and edited messages for 30 days by default, in files that are not encrypted. They are other people's words, so think before you share them
 - Relationship notifier keeps the IDs and names of your friends, incoming friend requests, servers and groups, one list per account, in files that are not encrypted. Turning it off deletes the lists. Nobody is told that you compare them
-- Hide messages and Hide media keep the IDs of what you hid, and Hide media a copy of the file links and embeds, so it can show them again. Discord and other people never learn what you hide
+- Hide media keeps the IDs of what you hid and a copy of the file links and embeds, so it can show them again. Hide messages keeps its IDs only with Keep messages hidden after a restart on, otherwise it forgets them when Discord closes. Discord and other people never learn what you hide
 - Translate keys and the ReviewDB token are kept in files that are not encrypted either
 - `launcher.log` and `runtime.log` can contain user IDs and your Windows user name
 

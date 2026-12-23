@@ -239,7 +239,6 @@ enum GroupsPlace {
 enum Held {
     Reviews(Reviews),
     Groups(GroupsPlace, Hold),
-    Implicit(Hold),
 }
 
 thread_local! {
@@ -532,7 +531,7 @@ async fn open(target: u64, place: Spot) {
                         .held(Toggle::ReviewDB)
                         .and_then(|held| match held {
                             Held::Reviews(reviews) => Some(reviews.tab.show(target, &root)),
-                            Held::Groups(..) | Held::Implicit(_) => None,
+                            Held::Groups(..) => None,
                         })
                 })
                 .ok_or_else(|| TURNED_OFF.to_owned())?,
@@ -1522,7 +1521,6 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                 .map_err(Unavailable)?;
             Ok(Held::Groups(place, jumps))
         }
-        Toggle::ImplicitRelationships => people::jumps().map(Held::Implicit).map_err(Unavailable),
     }
 }
 
@@ -1534,8 +1532,6 @@ fn sync() -> Status {
     }
     if !is_on(Toggle::MutualGroupDMs) {
         card::hide(GROUPS_CARD);
-    }
-    if !is_on(Toggle::MutualGroupDMs) && !is_on(Toggle::ImplicitRelationships) {
         people::close();
     }
     status
@@ -1605,9 +1601,7 @@ struct ProfilesFriends;
 module! {
     impl Plugin for ProfilesFriends {
         async fn init() -> Result<(), String> {
-            let mut settings = settings_page();
-            settings.extend(people::settings());
-            host::define(settings);
+            host::define(settings_page());
             host::report(&sync());
             Ok(())
         }
@@ -1622,14 +1616,6 @@ module! {
         }
 
         async fn setting_pressed(key: String) {
-            if key == people::SHOW {
-                if is_on(Toggle::ImplicitRelationships) {
-                    people::show_implicit().await;
-                } else {
-                    toast("Turn on ImplicitRelationships first");
-                }
-                return;
-            }
             if key == LOGOUT {
                 logout();
                 return;

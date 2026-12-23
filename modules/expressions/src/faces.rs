@@ -97,11 +97,10 @@ impl Reaction {
         }
     }
 
-    fn faces<'a>(&self, faces: &'a HashMap<u64, String>) -> Vec<&'a str> {
+    fn faces<'a>(&self, faces: &'a HashMap<u64, String>) -> Vec<(u64, &'a str)> {
         self.people
             .iter()
-            .filter_map(|person| faces.get(person))
-            .map(String::as_str)
+            .filter_map(|person| Some((*person, faces.get(person)?.as_str())))
             .take(MOST_SHOWN)
             .collect()
     }
@@ -319,7 +318,7 @@ impl Known {
         })
     }
 
-    pub fn faces(&self, id: u64) -> Vec<(String, Vec<&str>)> {
+    pub fn faces(&self, id: u64) -> Vec<(String, Vec<(u64, &str)>)> {
         self.messages
             .get(&id)
             .filter(|message| message.is_shown(self.limits))

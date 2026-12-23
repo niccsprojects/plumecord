@@ -49,9 +49,17 @@ pub fn reply_keys() -> Result<Switch, Unavailable> {
     })
 }
 
-pub fn mention_button() -> Result<(Action, Option<Switch>), String> {
-    let button = message_row(Hook::Mention, "Mention", "At")?;
-    Ok((button, in_hover_bar(Hook::Mention)))
+pub fn mention_button() -> Result<(Action, [Option<Switch>; 2]), String> {
+    let button = message_row(Hook::Mention, "Quick Mention", "At")?;
+    let writable = take(&format!("hover-to-reply-{}", u32::from(Hook::Mention)))
+        .inspect_err(|_| {
+            write(
+                Level::Info,
+                "quick mention: also shows where you may not write",
+            );
+        })
+        .ok();
+    Ok((button, [in_hover_bar(Hook::Mention), writable]))
 }
 
 pub fn sync() {

@@ -86,12 +86,16 @@ impl Draft<'_> {
         self.setup.plugins.get(name).is_some_and(|plugin| plugin.on)
     }
 
-    fn planned(&mut self, module: &Module, present: Vec<&str>) {
+    fn planned(&mut self, module: &Module, toggle: &Toggle, present: Vec<&str>) {
         for name in present {
             let plugin = &self.setup.plugins[name];
             if plugin.on {
+                let why = match toggle.shows.trim() {
+                    "" => String::new(),
+                    why => format!(". {why}"),
+                };
                 self.lines[LATER].push(format!(
-                    "{name} ({}), Plumecord asks you once it arrives",
+                    "{name} ({}), Plumecord asks you once it arrives{why}",
                     module.name
                 ));
             }
@@ -263,7 +267,7 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
                 .collect();
             match toggle.status {
                 Status::Planned => {
-                    draft.planned(module, present);
+                    draft.planned(module, toggle, present);
                     continue;
                 }
                 Status::Native => {

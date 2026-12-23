@@ -53,7 +53,10 @@ fn shown_on(app: &App, message: u64) -> Vec<(String, usize)> {
         .flat_map(|drawn| &drawn.pieces)
         .map(|piece| {
             assert!(piece.icons.iter().all(|icon| icon.uri.is_some()));
-            (piece.text.clone(), piece.icons.len())
+            let mut lines = piece.text.lines();
+            let reaction = lines.next().unwrap().to_owned();
+            assert_eq!(lines.count(), piece.icons.len());
+            (reaction, piece.icons.len())
         })
         .collect()
 }
@@ -191,6 +194,24 @@ scenario!(a_refused_reaction_is_not_asked_again, |app| {
     stay(&app, &[MESSAGE], Duration::from_secs(8));
     assert_eq!(app.requests().len(), 1);
     assert!(shown(&app).is_empty());
+});
+
+scenario!(a_face_names_its_person_while_it_opens_profiles, |app| {
+    app.setting("WhoReacted").switch(true);
+    app.cache(&Message::new(MESSAGE).reacted(reaction(THUMB, 2, 0)));
+    app.answer(
+        reactors(MESSAGE, THUMB_PATH, 0),
+        200,
+        &[person(10, Some("face")), person(11, None)],
+    );
+    stay(&app, &[MESSAGE], Duration::from_secs(2));
+    let text = || {
+        let drawn = app.decorations(Decoration::ReactionPill, MESSAGE);
+        drawn[0].pieces[0].text.clone()
+    };
+    assert_eq!(text(), format!("{THUMB}\n10\n11"));
+    app.setting("clickableAvatars").switch(false);
+    assert_eq!(text(), THUMB);
 });
 
 scenario!(many_different_reactions_stay_plain, |app| {
