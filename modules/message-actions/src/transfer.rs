@@ -255,7 +255,9 @@ pub async fn copy_friends() {
     }
     copy(&contact_list(&contacts));
     match listed.count() - contacts.len() {
-        0 => toast("Copied"),
-        unknown => toast(&format!("Copied, {unknown} without a known name left out")),
+        0 => toast("Contacts copied to clipboard"),
+        unknown => toast(&format!(
+            "Contacts copied to clipboard, {unknown} without a known name left out"
+        )),
     }
 }

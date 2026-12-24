@@ -436,8 +436,8 @@ scenario!(friends_list_comes_from_discords_own_cache, |app| {
         [
             "Turn on Export messages first",
             "Discord has no friends list on this PC right now",
-            "Copied",
-            "Copied, 1 without a known name left out",
+            "Contacts copied to clipboard",
+            "Contacts copied to clipboard, 1 without a known name left out",
         ]
     );
     assert_eq!(app.requests(), [], "Discord is never asked");
@@ -549,7 +549,7 @@ scenario!(shown_message_comes_back_whole, |app| {
     assert_eq!(taken[0].content(), "https://example.com/a");
     assert_eq!(taken[0].files(), ["cat.png"]);
     assert_eq!(taken[0].embeds(), [json_of(&message)["embeds"][0].clone()]);
-    assert_eq!(app.toasts().last().unwrap(), "Hidden messages show again");
+    assert_eq!(app.toasts(), Vec::<String>::new());
 
     assert!(
         !gone(&loads(app, open, &[&message]), 50),

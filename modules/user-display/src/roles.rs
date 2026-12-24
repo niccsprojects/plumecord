@@ -11,7 +11,7 @@ use crate::sunbird::plugin::tweaks::{Held, take};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
     Action, Choice, Component, Image, MenuTarget, MessageAction, Mounted, Node, add_menu_action,
-    copy, open_page, toast,
+    copy, open_page,
 };
 use crate::{Hook, Toggle, is_on};
 
@@ -208,7 +208,6 @@ pub fn press(tag: Hook, role: u64) {
         Hook::CopyColor => {
             if let Some(color) = known(role, |role| role.color) {
                 copy(&hex(color));
-                toast("Role color copied");
             }
         }
         Hook::ViewIcon => {

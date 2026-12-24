@@ -207,20 +207,38 @@ pub(crate) fn cargo_binaries(tree: &Path, target: &Path) -> Result<(), XtaskErro
 }
 
 pub fn release_flags(tree: &Path) -> Result<Vec<String>, XtaskError> {
+    let mut flags = vec!["-Ctarget-feature=+crt-static".to_owned()];
+    flags.extend(path_flags(tree)?);
+    Ok(flags)
+}
+
+fn path_flags(tree: &Path) -> Result<Vec<String>, XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let home = std::env::home_dir().unwrap_or_default();
     let cargo_home =
         std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
-    let mut flags = vec!["-Ctarget-feature=+crt-static".to_owned()];
-    for (from, to) in [
+    Ok([
         (home.as_path(), "home"),
         (&cargo_home, "cargo"),
         (&root, "plumecord"),
         (tree, "sunbird"),
-    ] {
-        flags.push(format!("--remap-path-prefix={}={to}", from.display()));
+    ]
+    .map(|(from, to)| format!("--remap-path-prefix={}={to}", from.display()))
+    .into())
+}
+
+pub fn refuse_user_paths(name: &str, bytes: &[u8], home: &Path) -> Result<(), XtaskError> {
+    let home = home.display().to_string();
+    if home.is_empty()
+        || !bytes
+            .windows(home.len())
+            .any(|part| part.eq_ignore_ascii_case(home.as_bytes()))
+    {
+        return Ok(());
     }
-    Ok(flags)
+    Err(XtaskError::Build(format!(
+        "{name} names a folder of the PC it was built on"
+    )))
 }
 
 #[must_use]
@@ -351,10 +369,12 @@ fn build(
     let pack = target
         .join("release")
         .join(format!("plugin-pack{}", std::env::consts::EXE_SUFFIX));
+    let paths = path_flags(tree)?.join(" ");
     for plugins in workspaces.iter().filter(|plugins| !plugins.is_empty()) {
         run(Command::new(&pack)
             .current_dir(tree)
             .env("CARGO_TARGET_DIR", target)
+            .env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", &paths)
             .env_remove("RUSTUP_TOOLCHAIN")
             .args(plugins)
             .arg("--out")
@@ -497,8 +517,12 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
         args.downgrade_from.clone(),
         keys,
     )?;
+    let home = std::env::home_dir().unwrap_or_default();
     for entry in &manifest.files {
         let installed: PathBuf = entry.path.as_str().split('/').collect();
+        let built = files.join(&installed);
+        let bytes = fs::read(&built).map_err(io_err(built.display().to_string()))?;
+        refuse_user_paths(entry.path.as_str(), &bytes, &home)?;
         copy(
             &files.join(installed),
             &release.join(asset_name(&entry.path)),

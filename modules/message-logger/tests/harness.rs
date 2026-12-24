@@ -1363,7 +1363,7 @@ scenario!(the_bar_offers_what_fits_the_message, |app| {
     assert_eq!(app.hover_bar(&deleted), [REMOVE_DELETED]);
 });
 
-scenario!(clearing_takes_every_version_and_says_so, |app| {
+scenario!(clearing_takes_every_version_and_says_nothing, |app| {
     app.setting("MessageLogger").switch(true);
     let message = edit_logged(app, 900);
     app.gateway(Event::MessageUpdate, &Message::new(900).saying("third"));
@@ -1372,7 +1372,7 @@ scenario!(clearing_takes_every_version_and_says_so, |app| {
     app.hover_button(CLEAR_HISTORY).unwrap().press(&message);
 
     assert_eq!(history(app, 900), Vec::<String>::new());
-    assert_eq!(app.toasts(), ["Cleared 2 older versions"]);
+    assert_eq!(app.toasts(), [""; 0]);
 });
 
 scenario!(clearing_takes_the_removed_file_off_the_message, |app| {
@@ -1387,7 +1387,7 @@ scenario!(clearing_takes_the_removed_file_off_the_message, |app| {
 
     let last = app.took().pop().expect("Discord hears of the files left");
     assert_eq!(last.files(), ["beach.png"]);
-    assert_eq!(app.toasts(), ["Cleared the removed files"]);
+    assert_eq!(app.toasts(), [""; 0]);
 });
 
 scenario!(removing_a_deleted_message_says_nothing, |app| {
@@ -1453,7 +1453,7 @@ scenario!(clearing_a_channel_leaves_the_others, |app| {
     assert!(shows_deleted(app, 901));
     assert!(!row.shown_on(first.channel()));
     assert!(row.shown_on(second.channel()));
-    assert_eq!(app.toasts(), ["Cleared 2 logged messages"]);
+    assert_eq!(app.toasts(), [""; 0]);
 });
 
 scenario!(clearing_a_dm_from_the_menu_on_the_person, |app| {

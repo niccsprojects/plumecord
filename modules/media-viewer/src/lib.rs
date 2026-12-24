@@ -117,7 +117,7 @@ const EXTRAS: [Extra; 3] = [
         key: "originalImagesInChat",
         switch: "original-images-in-chat",
         title: "Original images in chat",
-        description: "Images in messages load full size too, uses more data and memory",
+        description: "Images in messages load larger and lossless, uses more data and memory",
         default: false,
     },
     Extra {

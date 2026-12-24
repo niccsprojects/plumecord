@@ -331,10 +331,17 @@ pub fn decide(
 }
 
 #[must_use]
-pub fn notice(reason: Reason, version: &Version) -> String {
+pub fn notice(reason: Reason, version: &Version, supported: &[Version]) -> String {
     match reason {
+        Reason::Unsupported
+            if !supported.is_empty() && supported.iter().all(|build| build > version) =>
+        {
+            format!(
+                "Discord {version} is too old for this Plumecord, so it starts without Plumecord for now. Open Plumecord again once Discord has updated itself."
+            )
+        }
         Reason::Unsupported => format!(
-            "Plumecord is waiting for support for this Discord build ({version}). Discord starts without Plumecord until an update arrives."
+            "Plumecord does not support Discord {version} yet, so Discord starts without Plumecord until there is a newer Plumecord."
         ),
         Reason::Unfinished => format!(
             "Plumecord could not finish checking Discord {version}, so Discord starts without Plumecord this time. Start Discord again and Plumecord checks it once more."

@@ -5,8 +5,8 @@ use std::sync::atomic::AtomicBool;
 
 use plumecord_discovery::hold::{HoldState, Verdict};
 use plumecord_settings_ui::status::{
-    HOLD_NOTICE_TITLE, MOVE_OFF, STATUS_KEY, build_line, hold_line, hold_notice, parse_status,
-    update_line,
+    HOLD_NOTICE_TITLE, MOVE_OFF, STATUS_KEY, build_line, by_setup, hold_line, hold_notice,
+    parse_status, update_line,
 };
 use serde_json::json;
 
@@ -55,7 +55,7 @@ fn update_line_for_each_outcome() {
     );
     assert_eq!(
         update_line(&status("updated", "inject"), "0.2.0"),
-        "Updated to 0.2.0"
+        "Plumecord 0.2.0 was just installed"
     );
     assert_eq!(
         update_line(&status("failed", "inject"), "0.2.0"),
@@ -109,16 +109,44 @@ fn a_missing_update_address_does_not_look_like_a_fault() {
         update_line(&unchecked, "0.2.0"),
         "Plumecord 0.2.0. New versions come as a setup for now"
     );
+    assert!(by_setup(Some(&unchecked)));
+    assert!(!by_setup(Some(&status("unchecked", "inject"))));
+    assert!(!by_setup(None));
+}
+
+#[test]
+fn a_start_without_internet_does_not_look_like_a_fault() {
+    let mut offline = status("failed", "inject");
+    UPDATE_CHECK_FAILED.clone_into(&mut offline.detail);
+    assert_eq!(
+        update_line(&offline, "0.2.0"),
+        "Plumecord 0.2.0, updates were not checked on this start"
+    );
+}
+
+#[test]
+fn a_held_discord_is_no_news_without_an_update_address() {
+    let waiting = held("holding", true, Some("2.0.101700"));
+    let mut by_setup = status("unchecked", "inject");
+    UPDATES_BY_SETUP.clone_into(&mut by_setup.detail);
+    let shown = AtomicBool::new(false);
+    for quiet in [
+        by_setup,
+        status("failed", "inject"),
+        status("off", "inject"),
+        status("updated", "inject"),
+    ] {
+        assert_eq!(hold_notice(&waiting, Some(&quiet), &shown), None);
+        let expired = held("expired", true, Some("2.0.101700"));
+        assert!(hold_notice(&expired, Some(&quiet), &AtomicBool::new(false)).is_some());
+    }
+    assert_eq!(hold_notice(&waiting, None, &shown), None);
 }
 
 #[test]
 fn failed_update_shows_no_raw_error() {
     let mut failed = status("failed", "inject");
-    for cause in [
-        UPDATE_CHECK_FAILED,
-        UPDATE_ROLLED_BACK,
-        UPDATE_NOT_INSTALLED,
-    ] {
+    for cause in [UPDATE_ROLLED_BACK, UPDATE_NOT_INSTALLED] {
         cause.clone_into(&mut failed.detail);
         assert_eq!(
             update_line(&failed, "0.2.0"),
@@ -143,7 +171,7 @@ fn pending_restart_wins_the_update_line() {
     let mut pending = status("updated", "inject");
     assert_eq!(
         update_line(&pending, "0.1.0-alpha.19"),
-        "Updated to 0.1.0-alpha.19"
+        "Plumecord 0.1.0-alpha.19 was just installed"
     );
     pending.restart_pending = true;
     for outcome in [
@@ -234,26 +262,28 @@ fn the_hold_line_says_what_is_held_and_what_waits() {
 #[test]
 fn the_hold_notice_shows_once_per_start() {
     let shown = AtomicBool::new(false);
+    let current = status("current", "inject");
+    let current = Some(&current);
     assert_eq!(
-        hold_notice(&held("holding", true, Some("2.0.101652")), &shown),
+        hold_notice(&held("holding", true, Some("2.0.101652")), current, &shown),
         None
     );
     assert_eq!(
-        hold_notice(&held("holding", false, Some("2.0.101700")), &shown),
+        hold_notice(&held("holding", false, Some("2.0.101700")), current, &shown),
         None
     );
     assert_eq!(
-        hold_notice(&held("holding", true, Some("2.0.101700")), &shown).as_deref(),
+        hold_notice(&held("holding", true, Some("2.0.101700")), current, &shown).as_deref(),
         Some("Plumecord will update Discord once it supports the new version.")
     );
     assert_eq!(
-        hold_notice(&held("holding", true, Some("2.0.101700")), &shown),
+        hold_notice(&held("holding", true, Some("2.0.101700")), current, &shown),
         None
     );
     assert_eq!(
-        hold_notice(&held("expired", true, None), &AtomicBool::new(false)).as_deref(),
+        hold_notice(&held("expired", true, None), None, &AtomicBool::new(false)).as_deref(),
         Some(
-            "Discord 2.0.101652 has expired. Plumecord will update Discord once it supports the new version. Update now to keep using Discord without Plumecord until then."
+            "Discord 2.0.101652 has expired, and Plumecord does not support a newer one yet. Update now to use Discord without Plumecord until it does."
         )
     );
     assert_eq!(HOLD_NOTICE_TITLE, "Discord update waiting");

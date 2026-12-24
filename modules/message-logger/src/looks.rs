@@ -17,7 +17,7 @@ const DEFAULT: &str = "default";
 const TEXT: &str = "text";
 const OVERLAY: &str = "overlay";
 const WASH: u32 = 0x26F0_4747;
-const FOLDS_LIMIT: usize = 500;
+const FOLDS_LIMIT: usize = 50;
 
 thread_local! {
     static LOOK: RefCell<Option<(String, Decorator)>> = const { RefCell::new(None) };

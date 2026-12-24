@@ -1356,19 +1356,10 @@ async fn show_blocks() {
             danger: false,
         })
         .collect::<Vec<_>>();
-    let picked = choose(Some("Tap someone to unblock".to_owned()), None, options).await;
+    let picked = choose(Some("Blocked ReviewDB users".to_owned()), None, options).await;
     let Some(user) = picked.and_then(|index| users.get(usize::try_from(index).ok()?)) else {
         return;
     };
-    if !confirm(
-        &format!("Unblock {}?", user.username),
-        "Their reviews show again.",
-        "Unblock",
-    )
-    .await
-    {
-        return;
-    }
     act(
         account,
         true,

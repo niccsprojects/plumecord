@@ -1,0 +1,1341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:21:53 +0100
+Subject: [PATCH] Keep one failing module or a new layout from taking the rest
+ down
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/author_text.rs     |  14 +-
+ crates/runtime-desktop/src/code_blocks.rs     |   2 +-
+ crates/runtime-desktop/src/context_menu.rs    |  62 ++++++-
+ crates/runtime-desktop/src/double_click.rs    |  72 +++++++-
+ crates/runtime-desktop/src/folds.rs           |  30 ++--
+ crates/runtime-desktop/src/gpui_shortcuts.rs  |  56 +++++--
+ crates/runtime-desktop/src/headers.rs         |  17 +-
+ crates/runtime-desktop/src/hover_actions.rs   |   7 +-
+ crates/runtime-desktop/src/link_look.rs       |   4 +-
+ crates/runtime-desktop/src/media_blur.rs      |  37 +++-
+ crates/runtime-desktop/src/mention_icons.rs   |  11 +-
+ crates/runtime-desktop/src/message_rows.rs    |   7 +-
+ crates/runtime-desktop/src/original_images.rs |  46 +++--
+ crates/runtime-desktop/src/voice_card.rs      |  11 ++
+ crates/runtime/src/gateway.rs                 |  56 +++++--
+ crates/runtime/src/guard.rs                   |  16 ++
+ crates/runtime/src/wasm/mod.rs                |   4 +-
+ crates/runtime/src/wasm/session.rs            |  85 +++++++---
+ crates/sigs/src/locate.rs                     |  63 ++++++-
+ crates/sigs/src/locate/voice_card.rs          | 158 +++++++++++++++++-
+ 20 files changed, 618 insertions(+), 140 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/author_text.rs b/crates/runtime-desktop/src/author_text.rs
+index 63f99c74..ae9cb997 100644
+--- a/crates/runtime-desktop/src/author_text.rs
++++ b/crates/runtime-desktop/src/author_text.rs
+@@ -144,15 +144,15 @@ pub unsafe fn rewrite(raw: RawName, pieces: Option<&[Piece]>) -> RawName {
+    let (name, after) = written(shown, pieces);
+    let taken = match name.as_deref().map(handle) {
+       Some(None) => return raw,
+-      Some(Some(taken)) => {
+-         // SAFETY: the producer gets `taken`, so `raw` has no owner left.
+-         unsafe { give_back(raw, release) };
+-         taken
+-      },
+-      None => raw,
++      Some(taken) => taken,
++      None => None,
+    };
+    AFTER.set(after);
+-   taken
++   taken.map_or(raw, |taken| {
++      // SAFETY: the producer gets `taken`, so `raw` has no owner left.
++      unsafe { give_back(raw, release) };
++      taken
++   })
+ }
+ 
+ pub fn after() -> Vec<RenderedAccessory> {
+diff --git a/crates/runtime-desktop/src/code_blocks.rs b/crates/runtime-desktop/src/code_blocks.rs
+index 7fc2b707..888529ab 100644
+--- a/crates/runtime-desktop/src/code_blocks.rs
++++ b/crates/runtime-desktop/src/code_blocks.rs
+@@ -92,7 +92,7 @@ type StyleFn = unsafe extern "C" fn(*mut usize) -> *mut u8;
+ const GROUP: &str = "codeblock";
+ const MONO_FONT: &str = "gg sans mono";
+ const LONGEST: usize = 20_000;
+-const MOST_LINES: usize = 1_000;
++const MOST_LINES: usize = 200;
+ const MOST_PARTS: usize = 20_000;
+ const LONGEST_LANGUAGE: usize = 64;
+ const LONGEST_NAME: usize = 8;
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 19b2f8a3..98ed93c8 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -1629,6 +1629,8 @@ pub fn menu_message(id: u64) -> Option<String> {
+ /// guest on every frame.
+ const ASKED_FRESH: std::time::Duration = std::time::Duration::from_millis(500);
+ 
++const BUSY_FRESH: std::time::Duration = std::time::Duration::from_millis(100);
++
+ /// Hard cap on cached `(action_id, target_id)` entries.
+ const ASKED_MAX: usize = 256;
+ 
+@@ -1694,6 +1696,26 @@ impl<V> MenuCache<V> {
+    }
+ }
+ 
++impl MenuCache<bool> {
++   fn settle(
++      &mut self,
++      epoch: u64,
++      key: (u64, u64),
++      told: Option<bool>,
++      now: std::time::Instant,
++   ) -> bool {
++      let answer = told.unwrap_or_else(|| self.map.get(&key).is_some_and(|(answer, _)| *answer));
++      let asked = if told.is_some() {
++         now
++      } else {
++         now.checked_sub(ASKED_FRESH.saturating_sub(BUSY_FRESH))
++            .unwrap_or(now)
++      };
++      self.insert_if_current(epoch, key, answer, asked);
++      answer
++   }
++}
++
+ /// What a conditional row last answered for the thing a menu is on.
+ static ASKED: LazyLock<Mutex<MenuCache<bool>>> = LazyLock::new(|| Mutex::new(MenuCache::new()));
+ 
+@@ -1704,23 +1726,22 @@ static ASKED: LazyLock<Mutex<MenuCache<bool>>> = LazyLock::new(|| Mutex::new(Men
+ /// uncached conditional row stays hidden until its predicate approves it.
+ fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> bool {
+    let key = (action, target.key());
+-   let now = std::time::Instant::now();
+    let epoch = {
+       let held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+-      if let Some(&answer) = held.fresh(&key, now) {
++      if let Some(&answer) = held.fresh(&key, std::time::Instant::now()) {
+          return answer;
+       }
+       held.epoch
+    };
+    // The guest call runs without the lock so another menu or worker click does
+    // not wait on it.
+-   let fresh = ask();
+-   let mut held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+-   let Some(answer) = fresh else {
+-      return held.map.get(&key).is_some_and(|(answer, _)| *answer);
+-   };
+-   held.insert_if_current(epoch, key, answer, now);
+-   answer
++   let told = ask();
++   ASKED.lock().unwrap_or_else(PoisonError::into_inner).settle(
++      epoch,
++      key,
++      told,
++      std::time::Instant::now(),
++   )
+ }
+ 
+ /// Whether `action`, a row or a submenu row, shows on `target`'s menu.
+@@ -3353,6 +3374,7 @@ mod tests {
+       Home,
+       ItemIds,
+       MAX_PENDING_CLICKS,
++      MenuCache,
+       MenuTarget,
+       Owner,
+       PendingClick,
+@@ -3679,6 +3701,28 @@ mod tests {
+       assert_eq!(left, [("Copy mention", 2), ("Copy profile colors", 4)]);
+    }
+ 
++   #[test]
++   fn a_busy_plugin_is_not_asked_again_on_every_frame() {
++      const KEY: (u64, u64) = (1, 2);
++      let at = |millis| std::time::Duration::from_millis(millis);
++      let start = std::time::Instant::now() + at(10_000);
++      let mut cache = MenuCache::new();
++      assert!(!cache.settle(0, KEY, None, start), "nothing said it shows");
++      assert_eq!(cache.fresh(&KEY, start + at(50)), Some(&false));
++      assert_eq!(
++         cache.fresh(&KEY, start + at(150)),
++         None,
++         "it is asked again soon"
++      );
++      assert!(cache.settle(0, KEY, Some(true), start));
++      assert!(
++         cache.settle(0, KEY, None, start + at(600)),
++         "its last answer stands"
++      );
++      assert_eq!(cache.fresh(&KEY, start + at(650)), Some(&true));
++      assert_eq!(cache.fresh(&KEY, start + at(750)), None);
++   }
++
+    #[test]
+    fn rebuilding_a_large_menu_keeps_its_parent_and_switching_servers_expires_it() {
+       let mut ids = ItemIds::default();
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index 22c1d21e..0ec6c270 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -76,6 +76,7 @@ struct Pending {
+    /// handler gets.
+    window:  usize,
+    app:     usize,
++   front:   isize,
+ }
+ 
+ /// A menu item to press, with the window and app to press it with.
+@@ -259,7 +260,8 @@ pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
+ /// one just now.
+ ///
+ /// The builder's own arguments are no window, which crashed Discord when the
+-/// handler wrote to one, so the press carries the click's.
++/// handler wrote to one, so the press carries the click's. A click in a window
++/// that closed since presses nothing.
+ pub fn take_press(message: u64) -> Option<Press> {
+    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if pending
+@@ -268,13 +270,39 @@ pub fn take_press(message: u64) -> Option<Press> {
+    {
+       return None;
+    }
+-   pending.take().map(|held| {
+-      Press {
+-         item:   held.item,
+-         window: held.window as *mut c_void,
+-         app:    held.app as *mut c_void,
+-      }
+-   })
++   pending
++      .take()
++      .filter(|held| is_open(held.front))
++      .map(|held| {
++         Press {
++            item:   held.item,
++            window: held.window as *mut c_void,
++            app:    held.app as *mut c_void,
++         }
++      })
++}
++
++#[cfg(windows)]
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn GetForegroundWindow() -> isize;
++   fn IsWindow(window: isize) -> i32;
++}
++
++fn front() -> isize {
++   #[cfg(windows)]
++   // SAFETY: no arguments, and 0 when no window is in front.
++   return unsafe { GetForegroundWindow() };
++   #[cfg(not(windows))]
++   0
++}
++
++fn is_open(window: isize) -> bool {
++   #[cfg(windows)]
++   // SAFETY: takes any number and only looks it up.
++   return window == 0 || unsafe { IsWindow(window) } != 0;
++   #[cfg(not(windows))]
++   true
+ }
+ 
+ /// Notes that a double click pressed `message`'s menu.
+@@ -613,6 +641,7 @@ unsafe fn row_press(
+          at: Instant::now(),
+          window: window as usize,
+          app: app as usize,
++         front: front(),
+       });
+       // SAFETY: the event GPUI hands every listener in turn, on this stack.
+       unsafe { event.add(BUTTON).write(RIGHT) };
+@@ -623,6 +652,12 @@ unsafe fn row_press(
+ mod tests {
+    use super::*;
+ 
++   #[cfg(windows)]
++   #[link(name = "user32")]
++   unsafe extern "system" {
++      fn GetDesktopWindow() -> isize;
++   }
++
+    #[test]
+    fn a_click_is_one_gesture_at_most() {
+       let at = |count, bubbled| click_at(count, bubbled, true, false, false, || true);
+@@ -637,6 +672,27 @@ mod tests {
+       );
+    }
+ 
++   #[cfg(windows)]
++   #[test]
++   fn a_click_in_a_window_that_closed_presses_nothing() {
++      // SAFETY: no arguments. The desktop's window is always there.
++      let open = unsafe { GetDesktopWindow() };
++      let press = |front: isize| {
++         *PENDING.lock().unwrap() = Some(Pending {
++            message: 7,
++            item: "reply".to_owned(),
++            at: Instant::now(),
++            window: 1,
++            app: 1,
++            front,
++         });
++         take_press(7).is_some()
++      };
++      assert!(press(open) && press(0));
++      assert!(!press(0x7FFF_FFF0));
++      assert!(!pending(), "the press is not kept for another window");
++   }
++
+    #[test]
+    fn holding_backspace_counts_the_first_press_alone() {
+       let at = |count, bubbled| click_at(count, bubbled, true, true, true, || true);
+diff --git a/crates/runtime-desktop/src/folds.rs b/crates/runtime-desktop/src/folds.rs
+index 2da4ce31..4aee8ba1 100644
+--- a/crates/runtime-desktop/src/folds.rs
++++ b/crates/runtime-desktop/src/folds.rs
+@@ -279,21 +279,23 @@ unsafe extern "C" fn label(
+ ) -> *mut Label {
+    // SAFETY: forwards Discord's arguments.
+    let ret = unsafe { (LABEL.wait())(out, kind, count, authors, len) };
+-   let ours = DRAWN.get().is_some_and(|first| {
+-      !NATIVE.with_borrow(|native| native.contains(&first))
+-         && FOLDED
+-            .read()
+-            .unwrap_or_else(PoisonError::into_inner)
+-            .as_ref()
+-            .is_some_and(|held| held.contains(&first))
+-   });
+-   if ours {
+-      // SAFETY: the original just made the text, which nothing else holds.
+-      unsafe {
+-         let made = (&raw mut (*out).text).replace(SharedString::from_str(&text(count)));
+-         release(&made);
++   phoenix_runtime::guard!("message folds: label", (), {
++      let ours = DRAWN.get().is_some_and(|first| {
++         !NATIVE.with_borrow(|native| native.contains(&first))
++            && FOLDED
++               .read()
++               .unwrap_or_else(PoisonError::into_inner)
++               .as_ref()
++               .is_some_and(|held| held.contains(&first))
++      });
++      if ours {
++         // SAFETY: the original just made the text, which nothing else holds.
++         unsafe {
++            let made = (&raw mut (*out).text).replace(SharedString::from_str(&text(count)));
++            release(&made);
++         }
+       }
+-   }
++   });
+    ret
+ }
+ 
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index 1b085668..47079d5d 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -164,11 +164,11 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+    let original = *ORIGINAL.wait();
+    let layout = KEY_DOWN.wait();
+    let mut copy = false;
+-   // SAFETY: this dispatcher's live window, event and app.
+    #[cfg(windows)]
+-   unsafe {
+-      crate::backspace::input(window, app, backspace_input(event, layout));
+-   }
++   phoenix_runtime::guard!("shortcuts: backspace", (), {
++      // SAFETY: this dispatcher's live window, event and app.
++      unsafe { crate::backspace::input(window, app, backspace_input(event, layout)) };
++   });
+    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
+    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
+       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
+@@ -203,15 +203,24 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+          && len == 1
+          && !ptr.is_null()
+          && unsafe { ptr.read() } == b'c';
+-      if bare && enter && crate::modal::submit_on_enter(app) {
++      if bare
++         && enter
++         && phoenix_runtime::guard!(
++            "shortcuts: enter",
++            false,
++            crate::modal::submit_on_enter(app)
++         )
++      {
+          // SAFETY: this call takes ownership of the same input the original would drop.
+          unsafe { (DROP_EVENT.wait())(event) };
+          return (false, true);
+       }
+-      // SAFETY: the dispatcher's live window.
+       if enter
+          && (bare || (ctrl && alt == 0 && shift == 0 && !extra_modifier))
+-         && unsafe { crate::ctrl_enter::swaps(window) }
++         // SAFETY: the dispatcher's live window.
++         && phoenix_runtime::guard!("shortcuts: ctrl enter", false, unsafe {
++            crate::ctrl_enter::swaps(window)
++         })
+       {
+          let (at, value) = match (bare, cfg!(target_os = "macos")) {
+             (true, _) => (layout.shift, 1),
+@@ -233,14 +242,16 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+             && !extra_modifier
+             && (up || key == b"down")
+             // SAFETY: this dispatcher's live window and app.
+-            && unsafe { crate::quick_reply::pressed(window, app, up, shift == 1) }
++            && phoenix_runtime::guard!("shortcuts: quick reply", false, unsafe {
++               crate::quick_reply::pressed(window, app, up, shift == 1)
++            })
+          {
+             // SAFETY: this call takes ownership of the same input the original would drop.
+             unsafe { (DROP_EVENT.wait())(event) };
+             return (false, true);
+          }
+          if bare && (enter || key == b"escape") {
+-            crate::quick_reply::let_go();
++            phoenix_runtime::guard!("shortcuts: reply ends", (), crate::quick_reply::let_go());
+          }
+       }
+       if (ctrl || alt == 1) && !extra_modifier && !alt_gr()
+@@ -249,11 +260,19 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+          // SAFETY: the key string owns len live bytes until the event is dropped.
+          let key = unsafe { std::slice::from_raw_parts(ptr, len) };
+          if std::str::from_utf8(key).is_ok_and(|key| {
+-            shortcuts::take(key, Modifiers {
+-               ctrl,
+-               shift: shift == 1,
+-               alt: alt == 1,
+-            }, held != 0)
++            phoenix_runtime::guard!(
++               "shortcuts: keys",
++               false,
++               shortcuts::take(
++                  key,
++                  Modifiers {
++                     ctrl,
++                     shift: shift == 1,
++                     alt: alt == 1,
++                  },
++                  held != 0
++               )
++            )
+          }) {
+             // SAFETY: this call takes ownership of the same input the original would drop.
+             unsafe { (DROP_EVENT.wait())(event) };
+@@ -263,8 +282,13 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+    }
+    // SAFETY: forwards the host's live window, owned event, and app unchanged.
+    let mut result = unsafe { original(window, event, app) };
+-   // SAFETY: this dispatcher's app stays live until it returns.
+-   if copy && !result.1 && unsafe { crate::selectable::copy(app) } {
++   if copy
++      && !result.1
++      // SAFETY: this dispatcher's app stays live until it returns.
++      && phoenix_runtime::guard!("shortcuts: copy", false, unsafe {
++         crate::selectable::copy(app)
++      })
++   {
+       result.1 = true;
+    }
+    let after = mem::take(&mut *AFTER.lock().unwrap_or_else(PoisonError::into_inner));
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 3de1f5b5..ef59a08d 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -422,7 +422,9 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
+       let pieces = std::panic::catch_unwind(author_pieces).ok().flatten();
+       // SAFETY: the locator checked that these two arguments are the owned
+       // name, and the producer is called with what comes back.
+-      unsafe { author_text::rewrite((a1, a2), pieces.as_deref()) }
++      phoenix_runtime::guard!("author text", (a1, a2), unsafe {
++         author_text::rewrite((a1, a2), pieces.as_deref())
++      })
+    } else {
+       (a1, a2)
+    };
+@@ -530,8 +532,17 @@ unsafe extern "C" fn row_detour<const SITE: usize>(
+          if node.is_null() {
+             return node;
+          }
+-         let text = format!(" {}", item.text);
+-         append_text(node, symbols.nodes.child_node, fns, &text, item.color, style)
++         phoenix_runtime::guard!("desktop headers: after the time", node, {
++            let text = format!(" {}", item.text);
++            append_text(
++               node,
++               symbols.nodes.child_node,
++               fns,
++               &text,
++               item.color,
++               style,
++            )
++         })
+       })
+ }
+ 
+diff --git a/crates/runtime-desktop/src/hover_actions.rs b/crates/runtime-desktop/src/hover_actions.rs
+index 93f7c7ec..609eeb99 100644
+--- a/crates/runtime-desktop/src/hover_actions.rs
++++ b/crates/runtime-desktop/src/hover_actions.rs
+@@ -281,7 +281,12 @@ unsafe extern "C" fn bar_detour(props: *const u8, theme: usize, flag: u8) -> usi
+       let message = unsafe { props.add(found.message_at).cast::<u64>().read_unaligned() };
+       BUILDING.set(on().then_some(message));
+       if crate::accessories::bare_toolbar(message) {
+-         let empty = !on() || context_menu::hover_rows(message).is_empty();
++         let empty = !on()
++            || phoenix_runtime::guard!(
++               "hover bar: rows of a deleted message",
++               false,
++               context_menu::hover_rows(message).is_empty()
++            );
+          if let Some(node) = empty.then(crate::headers::empty_node).flatten() {
+             BUILDING.set(None);
+             return node;
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index f7f60b95..b59b6d79 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -527,7 +527,7 @@ unsafe extern "C" fn press_detour(out: *mut u8, piece: *mut u8, press: *const u6
+    };
+    // SAFETY: Discord's own arguments.
+    let made = unsafe { PRESS.wait()(out, piece, press) };
+-   give(out, found, look);
++   phoenix_runtime::guard!("link looks: piece", (), give(out, found, look));
+    made
+ }
+ 
+@@ -536,7 +536,7 @@ unsafe extern "C" fn chat_detour(out: *mut u8, piece: *mut u8, action: *const u6
+    let look = looked(action, found);
+    // SAFETY: Discord's own arguments.
+    let made = unsafe { CHAT.wait()(out, piece, action) };
+-   give(out, found, look);
++   phoenix_runtime::guard!("link looks: piece", (), give(out, found, look));
+    made
+ }
+ 
+diff --git a/crates/runtime-desktop/src/media_blur.rs b/crates/runtime-desktop/src/media_blur.rs
+index 324135ec..4d32c4e8 100644
+--- a/crates/runtime-desktop/src/media_blur.rs
++++ b/crates/runtime-desktop/src/media_blur.rs
+@@ -241,16 +241,13 @@ fn ask(message: u64) {
+ fn answer(asked: &mpsc::Receiver<u64>) {
+    while let Ok(first) = asked.recv() {
+       let messages = batch(first, asked);
+-      let places = loop {
+-         match read(&messages) {
+-            Ok(places) => break places,
+-            Err(err) => {
+-               if TOLD.first(NOT_READ) {
+-                  log::warn!("media blur: {err}, reading the channels again soon");
+-               }
+-               thread::sleep(AGAIN);
+-            },
++      let Some(places) = until_read(|| read(&messages), on) else {
++         let mut seen = seen();
++         for message in messages {
++            seen.remove(message);
+          }
++         drop(seen);
++         continue;
+       };
+       if learn(&mut seen(), &places) && on() {
+          invalidate_or_fallback(&[Target::Messages]);
+@@ -258,6 +255,21 @@ fn answer(asked: &mpsc::Receiver<u64>) {
+    }
+ }
+ 
++fn until_read<T>(read: impl Fn() -> Result<T, StoreError>, on: impl Fn() -> bool) -> Option<T> {
++   loop {
++      match read() {
++         Ok(places) => return Some(places),
++         Err(_) if !on() => return None,
++         Err(err) => {
++            if TOLD.first(NOT_READ) {
++               log::warn!("media blur: {err}, reading the channels again soon");
++            }
++            thread::sleep(AGAIN);
++         },
++      }
++   }
++}
++
+ fn learn(seen: &mut BoundedCache<Known>, places: &[(u64, Place)]) -> bool {
+    let mut changed = false;
+    for &(message, place) in places {
+@@ -553,6 +565,13 @@ mod tests {
+       assert!(look(everywhere, &[]).blurs(Media::Image, at(false, false)));
+    }
+ 
++   #[test]
++   fn reading_ends_once_nothing_is_blurred() {
++      let failed = || Err::<(), _>(StoreError::NotStarted);
++      assert_eq!(until_read(failed, || false), None);
++      assert_eq!(until_read(|| Ok(5), || false), Some(5));
++   }
++
+    #[test]
+    fn a_listed_channel_or_category_stays_clear() {
+       for id in [HERE, HERE + 1] {
+diff --git a/crates/runtime-desktop/src/mention_icons.rs b/crates/runtime-desktop/src/mention_icons.rs
+index f5186850..70d0739e 100644
+--- a/crates/runtime-desktop/src/mention_icons.rs
++++ b/crates/runtime-desktop/src/mention_icons.rs
+@@ -539,7 +539,16 @@ unsafe extern "C" fn draw_detour<const DRAW: usize>(
+             log::warn!("mention avatars: a mention has no size, told once");
+          }
+       // SAFETY: Discord just moved the finished piece to `out`.
+-      } else if unsafe { add(out, found, &address, size, (key & ROLE != 0).then(|| end - start)) } && TOLD.first(DREW) {
++      } else if phoenix_runtime::guard!("mention avatars: picture", false, unsafe {
++         add(
++            out,
++            found,
++            &address,
++            size,
++            (key & ROLE != 0).then(|| end.saturating_sub(start)),
++         )
++      }) && TOLD.first(DREW)
++      {
+          log::info!("mention avatars: put a picture into a mention, told once");
+       }
+    }
+diff --git a/crates/runtime-desktop/src/message_rows.rs b/crates/runtime-desktop/src/message_rows.rs
+index 816d04ec..fe76c832 100644
+--- a/crates/runtime-desktop/src/message_rows.rs
++++ b/crates/runtime-desktop/src/message_rows.rs
+@@ -713,13 +713,10 @@ fn row(id: u64, json: &str, window: usize, app: usize) -> Option<RawAnyElement>
+       };
+       // SAFETY: the context was just taken from where it is kept.
+       if !unsafe { views_are_free(found, context, app) } {
+-         let drawing = held.made.is_some_and(|made| made.elapsed() < 2 * FRESH);
+          if TOLD.first(BUSY) {
+-            log::info!("message rows: a view is in use while a row draws ({drawing}), told once");
+-         }
+-         if !drawing {
+-            return None;
++            log::info!("message rows: a view can't be read, its rows stay text, told once");
+          }
++         return None;
+       }
+       if !started() {
+          return None;
+diff --git a/crates/runtime-desktop/src/original_images.rs b/crates/runtime-desktop/src/original_images.rs
+index 13057d20..5d976d5f 100644
+--- a/crates/runtime-desktop/src/original_images.rs
++++ b/crates/runtime-desktop/src/original_images.rs
+@@ -105,15 +105,20 @@ pub fn enable(viewer: bool, chat: bool) {
+    }
+ }
+ 
+-fn whole_url(url: &str, size: [u32; 2]) -> Option<String> {
++fn whole_url(url: &str, size: [u32; 2], quality: Option<&str>) -> Option<String> {
+    let [width, height] = size.map(f64::from);
+    if width * height <= 0.0 {
+       return None;
+    }
+    let scale = (width * height / MOST_PIXELS).sqrt();
+    let sides = [("width", width), ("height", height)]
++      .into_iter()
++      .filter(|_| scale > 1.0)
+       .map(|(key, side)| format!("{key}={:.0}", (side / scale).max(1.0)));
+-   sized(url, if scale > 1.0 { &sides } else { &[] })
++   sized(
++      url,
++      &sides.chain(quality.map(str::to_owned)).collect::<Vec<_>>(),
++   )
+ }
+ 
+ pub fn original_url(url: &str) -> Option<String> {
+@@ -253,7 +258,7 @@ unsafe fn rewrite(out: *mut u8, place: &str, change: impl Fn(&str) -> Option<Str
+ #[derive(Clone, Copy)]
+ enum Change {
+    Original,
+-   Whole([u32; 2]),
++   Whole([u32; 2], Option<&'static str>),
+ }
+ 
+ macro_rules! detour {
+@@ -280,9 +285,11 @@ macro_rules! detour {
+          let change: fn(usize) -> Option<Change> = $change;
+          if let Some(change) = change(c) {
+             let _ = std::panic::catch_unwind(|| unsafe {
+-               rewrite(out, $place, |url| match change {
+-                  Change::Original => original_url(url),
+-                  Change::Whole(size) => whole_url(url, size),
++               rewrite(out, $place, |url| {
++                  match change {
++                     Change::Original => original_url(url),
++                     Change::Whole(size, quality) => whole_url(url, size, quality),
++                  }
+                });
+             });
+          }
+@@ -295,18 +302,16 @@ detour!(viewer_detour, VIEWER, "viewer", |_| {
+    IN_VIEWER.load(Ordering::Acquire).then_some(Change::Original)
+ });
+ detour!(message_detour, MESSAGE, "chat", |size| {
+-   if IN_CHAT.load(Ordering::Acquire) {
+-      return Some(Change::Original);
+-   }
+-   WHOLE_IN_CHAT
+-      .load(Ordering::Acquire)
+-      .then(|| own_size(size).map(Change::Whole))
++   let quality = IN_CHAT.load(Ordering::Acquire).then_some(LOSSLESS);
++   (quality.is_some() || WHOLE_IN_CHAT.load(Ordering::Acquire))
++      .then(|| own_size(size).map(|size| Change::Whole(size, quality)))
+       .flatten()
+ });
+ 
+ #[cfg(test)]
+ mod tests {
+    use super::{
++      LOSSLESS,
+       asked,
+       original_url,
+       own_size,
+@@ -317,14 +322,23 @@ mod tests {
+    fn chat_images_get_their_own_size_up_to_a_limit() {
+       let url = "https://media.discordapp.net/attachments/1/2/cat.png?ex=1&width=400&height=300&format=webp";
+       let base = "https://media.discordapp.net/attachments/1/2/cat.png?ex=1&format=webp";
+-      assert_eq!(whole_url(url, [2000, 1200]).as_deref(), Some(base));
++      assert_eq!(whole_url(url, [2000, 1200], None).as_deref(), Some(base));
+       assert_eq!(
+-         whole_url(url, [4000, 2400]).unwrap(),
++         whole_url(url, [4000, 2400], None).unwrap(),
+          format!("{base}&width=2000&height=1200")
+       );
+-      assert_eq!(whole_url(url, [0, 1200]), None);
++      assert_eq!(
++         whole_url(url, [4000, 2400], Some(LOSSLESS)).unwrap(),
++         format!("{base}&width=2000&height=1200&{LOSSLESS}")
++      );
++      assert_eq!(
++         whole_url(url, [2000, 1200], Some(LOSSLESS)),
++         original_url(url),
++         "a smaller one is the original"
++      );
++      assert_eq!(whole_url(url, [0, 1200], None), None);
+       let small = "https://media.discordapp.net/attachments/1/2/cat.png?ex=1&width=100&height=90";
+-      assert_eq!(whole_url(small, [4000, 2400]), None);
++      assert_eq!(whole_url(small, [4000, 2400], None), None);
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/voice_card.rs b/crates/runtime-desktop/src/voice_card.rs
+index 84b1032a..2a512d25 100644
+--- a/crates/runtime-desktop/src/voice_card.rs
++++ b/crates/runtime-desktop/src/voice_card.rs
+@@ -18,6 +18,7 @@ use std::{
+ 
+ use phoenix_hook::image::Image;
+ use phoenix_runtime::Decoration;
++use phoenix_sigs::locate::voice_card as layout;
+ 
+ type ChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+ type ModelFn = unsafe extern "C" fn(*mut Model, *const Key, usize) -> *mut Model;
+@@ -39,6 +40,16 @@ struct Model {
+    asked:      u8,
+ }
+ 
++const _: () = {
++   assert!(size_of::<Model>() == layout::MODEL);
++   assert!(std::mem::offset_of!(Model, activities) == layout::VECS[0]);
++   assert!(std::mem::offset_of!(Model, apps) == layout::VECS[1]);
++   assert!(std::mem::offset_of!(Model, key) == layout::KEY);
++   assert!(std::mem::offset_of!(Model, streams) == layout::FLAGS[0]);
++   assert!(std::mem::offset_of!(Model, watching) == layout::FLAGS[1]);
++   assert!(std::mem::offset_of!(Model, asked) == layout::FLAGS[2]);
++};
++
+ const NO_CARD: usize = usize::MAX;
+ const NONE: u8 = u8::MAX;
+ const EMPTY: [usize; 3] = [0, 8, 0];
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index c70ee975..5aebd002 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -913,10 +913,12 @@ unsafe fn run_detour(
+       .expect("slots point here only after GATEWAY is set");
+    // SAFETY: the host passes a live event for the duration of the call.
+    let event = unsafe { &*event };
+-   if let Some(platform) = crate::platform() {
+-      platform.gateway(store);
+-   }
+-   STORES.saw(store.addr());
++   crate::guard!("gateway: the platform's events", (), {
++      if let Some(platform) = crate::platform() {
++         platform.gateway(store);
++      }
++      STORES.saw(store.addr());
++   });
+    // SAFETY: name is a borrowed string that outlives the call.
+    let name = unsafe { text(event.name) };
+    // SAFETY: data is a borrowed string that outlives the call.
+@@ -963,16 +965,38 @@ unsafe fn run_detour(
+    }
+    trace(name, data());
+    match (name, data()) {
+-      ("READY_SUPPLEMENTAL", Some(json)) => crate::presence::ready_supplemental(json),
+-      ("PRESENCE_UPDATE", Some(json)) => crate::presence::presence_update(json),
+-      ("READY", Some(json)) => crate::vouches::ready(store.addr(), json),
+-      ("VOICE_STATE_UPDATE", Some(json)) => crate::voice::update(json),
++      ("READY_SUPPLEMENTAL", Some(json)) => {
++         crate::guard!(
++            "gateway: presences at start",
++            (),
++            crate::presence::ready_supplemental(json)
++         );
++      },
++      ("PRESENCE_UPDATE", Some(json)) => {
++         crate::guard!(
++            "gateway: presences",
++            (),
++            crate::presence::presence_update(json)
++         );
++      },
++      ("READY", Some(json)) => {
++         crate::guard!(
++            "gateway: accounts",
++            (),
++            crate::vouches::ready(store.addr(), json)
++         );
++      },
++      ("VOICE_STATE_UPDATE", Some(json)) => {
++         crate::guard!("gateway: voice", (), crate::voice::update(json));
++      },
+       (
+          "VOICE_STATE_UPDATE_BATCH" | "PASSIVE_UPDATE_V2" | "GUILD_CREATE" | "INITIAL_GUILD"
+          | "CALL_CREATE",
+          Some(json),
+-      ) => crate::voice::carried(json),
+-      ("GUILD_DELETE" | "CALL_DELETE", Some(json)) => crate::voice::gone(json),
++      ) => crate::guard!("gateway: voice of servers", (), crate::voice::carried(json)),
++      ("GUILD_DELETE" | "CALL_DELETE", Some(json)) => {
++         crate::guard!("gateway: voice that ended", (), crate::voice::gone(json));
++      },
+       _ => {},
+    }
+ 
+@@ -990,7 +1014,11 @@ unsafe fn run_detour(
+    }));
+    let original_data = data;
+    if matches!(name, "MESSAGE_CREATE" | "MESSAGE_UPDATE") {
+-      crate::vouches::message(store.addr(), data);
++      crate::guard!(
++         "gateway: links of messages",
++         (),
++         crate::vouches::message(store.addr(), data)
++      );
+    }
+    let (before, parsed) = before_all(state, owners, id, name, data);
+    let (result, data) = match &before {
+@@ -1015,7 +1043,11 @@ unsafe fn run_detour(
+       },
+    };
+    if let (Before::Replace(json), "MESSAGE_CREATE" | "MESSAGE_UPDATE") = (&before, name) {
+-      remember_original(original_data, json);
++      crate::guard!(
++         "gateway: changed messages",
++         (),
++         remember_original(original_data, json)
++      );
+    }
+    after_all(state, owners, id, name, data, result.is(gateway.ok), parsed);
+    HANDLING.set(None);
+diff --git a/crates/runtime/src/guard.rs b/crates/runtime/src/guard.rs
+index b94b617c..de0b7ddd 100644
+--- a/crates/runtime/src/guard.rs
++++ b/crates/runtime/src/guard.rs
+@@ -82,6 +82,14 @@ impl Site {
+    }
+ }
+ 
++pub(crate) fn contained<T>(work: impl FnOnce() -> T) -> Result<T, String> {
++   panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
++      let message = message(payload.as_ref()).to_owned();
++      std::mem::forget(payload);
++      message
++   })
++}
++
+ fn message(payload: &(dyn Any + Send)) -> &str {
+    payload
+       .downcast_ref::<&str>()
+@@ -129,6 +137,14 @@ mod tests {
+       assert_eq!(RUNS.load(Ordering::Acquire), 1);
+    }
+ 
++   #[test]
++   fn contained_work_says_what_it_panicked_with_each_time() {
++      let work = |fail: bool| contained(|| if fail { panic!("boom") } else { 1 });
++      assert_eq!(work(true), Err("boom".to_owned()));
++      assert_eq!(work(false), Ok(1));
++      assert_eq!(work(true), Err("boom".to_owned()));
++   }
++
+    #[test]
+    fn the_macro_keeps_one_site_per_call_site() {
+       let guarded = |fail: bool| crate::guard!("test macro", 0, if fail { panic!("boom") } else { 1 });
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index d2d96d7b..e9bab7a2 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -896,10 +896,10 @@ impl Host {
+       };
+       let mut store = session::store(&self.engine, guest);
+       session::arm(&mut store, INSTANTIATE_BUDGET);
+-      self.clock.enter();
++      let ticking = self.clock.enter();
+       let instance = futures::executor::block_on(pre.instantiate_async(&mut store))
+          .and_then(|instance| Exports::load(&mut store, pre, &instance));
+-      self.clock.leave();
++      drop(ticking);
+       let instance = match instance {
+          Ok(instance) => Arc::new(instance),
+          Err(err) => {
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 8f1c661e..08ac6680 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -62,15 +62,18 @@ use wasmtime::{
+    component::Accessor,
+ };
+ 
+-use crate::wasm::{
+-   Exports,
+-   Guest,
+-   Job,
+-   Plugin,
+-   Shared,
+-   decorations,
+-   host,
+-   lock,
++use crate::{
++   guard::contained,
++   wasm::{
++      Exports,
++      Guest,
++      Job,
++      Plugin,
++      Shared,
++      decorations,
++      host,
++      lock,
++   },
+ };
+ 
+ /// How long a blocking hook waits for the executor to finish a step on its
+@@ -384,13 +387,13 @@ impl Session {
+       let instance = Arc::clone(instance);
+       store.data_mut().blocking = true;
+       arm(store, BLOCKING_BUDGET);
+-      host.clock.enter();
++      let ticking = host.clock.enter();
+       let started = Instant::now();
+       let (outcome, woken) = Caller::block_on(
+          self,
+          store.run_concurrent(async |accessor| call(accessor, &instance).await),
+       );
+-      host.clock.leave();
++      drop(ticking);
+       let took = started.elapsed();
+       if took > BLOCKING_SLOW {
+          log::warn!("[{}] the {what} hook took {took:?}", self.shared.name);
+@@ -512,13 +515,13 @@ impl Session {
+       }
+       arm(store, ASYNC_BUDGET.saturating_sub(store.data().burst));
+       let waker = Waker::from(Arc::new(Wakes(Arc::downgrade(self))));
+-      clock.enter();
++      let ticking = clock.enter();
+       let started = Instant::now();
+       let polled = {
+          let mut driven = pin!(store.run_concurrent(async |_| std::future::pending::<()>().await));
+          driven.as_mut().poll(&mut Context::from_waker(&waker))
+       };
+-      clock.leave();
++      drop(ticking);
+       let guest = store.data_mut();
+       let cpu = thread_cpu().unwrap_or_default().saturating_sub(guest.cpu_at);
+       guest.burst += cpu;
+@@ -860,14 +863,20 @@ impl Clock {
+    }
+ 
+    /// Counts guest code in, waking the ticker when none ran.
+-   pub(crate) fn enter(&self) {
++   pub(crate) fn enter(&self) -> Ticking<'_> {
+       if self.running.fetch_add(1, Ordering::AcqRel) == 0 {
+          self.ticker.unpark();
+       }
++      Ticking(&self.running)
+    }
++}
++
++#[must_use]
++pub(crate) struct Ticking<'a>(&'a AtomicUsize);
+ 
+-   pub(crate) fn leave(&self) {
+-      self.running.fetch_sub(1, Ordering::AcqRel);
++impl Drop for Ticking<'_> {
++   fn drop(&mut self) {
++      self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+ }
+ 
+@@ -947,7 +956,8 @@ impl Exec {
+    }
+ 
+    /// Fires due timers between steps, so a session that keeps waking itself
+-   /// can't hold back sleeps and restarts.
++   /// can't hold back sleeps and restarts. Every plugin runs on this one
++   /// thread, so a panic of one must not end it.
+    fn serve(&self) -> ! {
+       loop {
+          self.busy.store(true, Ordering::Release);
+@@ -965,13 +975,22 @@ impl Exec {
+                Timer::Wake(done) => {
+                   let _ = done.send(());
+                },
+-               Timer::Run(run) => run(),
++               Timer::Run(run) => {
++                  if let Err(message) = contained(run) {
++                     log::error!("a plugin timer panicked: {message}");
++                  }
++               },
+             }
+          }
+          let ready = lock(&self.ready).pop_front();
+          if let Some(session) = ready {
+-            if let Some(host) = host() {
+-               session.step(&host.clock);
++            if let Some(host) = host()
++               && let Err(message) = contained(|| session.step(&host.clock))
++               && let Err(message) = contained(|| {
++                  session.trapped(&wasmtime::format_err!("its step panicked: {message}"));
++               })
++            {
++               log::error!("[{}] can't restart: {message}", session.shared.name);
+             }
+             continue;
+          }
+@@ -1318,6 +1337,32 @@ mod tests {
+       gate.leave();
+    }
+ 
++   #[test]
++   fn a_timer_that_panics_leaves_the_executor_running() {
++      start_exec().unwrap();
++      let exec = exec().unwrap();
++      let (sender, fired) = std::sync::mpsc::channel();
++      exec.after(Duration::ZERO, Box::new(|| panic!("boom")));
++      exec.after(
++         Duration::from_millis(50),
++         Box::new(move || {
++            let _ = sender.send(());
++         }),
++      );
++      assert_eq!(fired.recv_timeout(Duration::from_secs(30)), Ok(()));
++   }
++
++   #[test]
++   fn guest_code_that_panics_stops_the_epoch_clock() {
++      let clock = Clock::start(Engine::default()).unwrap();
++      let outcome = contained(|| {
++         let _ticking = clock.enter();
++         panic!("boom");
++      });
++      assert!(outcome.is_err());
++      assert_eq!(clock.running.load(Ordering::Acquire), 0);
++   }
++
+    #[test]
+    fn deferred_calls_stop_at_their_own_bound() {
+       let mut pending = Pending::default();
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index acaf5a5e..8bc15a34 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -244,7 +244,8 @@ impl CodePatch {
+ }
+ 
+ /// Writes the patched bytes in order when `on`, else the shipped ones in
+-/// reverse, stopping at the first failure.
++/// reverse, stopping at the first failure. Patches that can't all be written
++/// are taken back.
+ ///
+ /// # Safety
+ ///
+@@ -255,16 +256,33 @@ pub unsafe fn apply_all(
+    patches: &[CodePatch],
+    on: bool,
+ ) -> Result<(), phoenix_hook::Error> {
+-   let write = |patch: &CodePatch| {
+-      let bytes = if on { patch.patched } else { patch.shipped };
++   write_all(patches, on, |patch, bytes| {
+       // SAFETY: forwarded from the caller.
+-      unsafe { image.write_code(patch.site, &bytes[..patch.len]) }
+-   };
+-   if on {
+-      patches.iter().try_for_each(write)
+-   } else {
+-      patches.iter().rev().try_for_each(write)
++      unsafe { image.write_code(patch.site, bytes) }
++   })
++}
++
++#[cfg(any(unix, windows))]
++fn write_all<E>(
++   patches: &[CodePatch],
++   on: bool,
++   mut write: impl FnMut(&CodePatch, &[u8]) -> Result<(), E>,
++) -> Result<(), E> {
++   if !on {
++      return patches
++         .iter()
++         .rev()
++         .try_for_each(|patch| write(patch, &patch.shipped[..patch.len]));
+    }
++   for (at, patch) in patches.iter().enumerate() {
++      if let Err(err) = write(patch, &patch.patched[..patch.len]) {
++         for patch in patches[..at].iter().rev() {
++            let _ = write(patch, &patch.shipped[..patch.len]);
++         }
++         return Err(err);
++      }
++   }
++   Ok(())
+ }
+ 
+ /// What the island in front of a hooked call hands its detour after the
+@@ -3829,6 +3847,33 @@ mod tests {
+       arm64,
+    };
+ 
++   #[cfg(any(unix, windows))]
++   #[test]
++   fn patches_that_fail_half_way_are_taken_back() {
++      let patches = [0, 1, 2].map(|site| {
++         super::CodePatch {
++            site,
++            len: 1,
++            shipped: [0x74, 0, 0, 0],
++            patched: [0xEB, 0, 0, 0],
++         }
++      });
++      let code = |on: bool, from: u8, broken: usize| {
++         let mut code = [from; 3];
++         let written = super::write_all(&patches, on, |patch, bytes| {
++            if patch.site == broken {
++               return Err(());
++            }
++            code[patch.site] = bytes[0];
++            Ok(())
++         });
++         (written.is_ok(), code)
++      };
++      assert_eq!(code(true, 0x74, 9), (true, [0xEB; 3]));
++      assert_eq!(code(true, 0x74, 2), (false, [0x74; 3]));
++      assert_eq!(code(false, 0xEB, 9), (true, [0x74; 3]));
++   }
++
+    #[test]
+    fn a_hook_refuses_a_pair_of_arguments_past_the_eighth() {
+       // ldp x8, x9, [sp]; ret
+diff --git a/crates/sigs/src/locate/voice_card.rs b/crates/sigs/src/locate/voice_card.rs
+index 6a6ad00c..e32f27eb 100644
+--- a/crates/sigs/src/locate/voice_card.rs
++++ b/crates/sigs/src/locate/voice_card.rs
+@@ -3,10 +3,16 @@ use std::collections::BTreeSet;
+ use iced_x86::{
+    Decoder,
+    DecoderOptions,
++   Instruction,
+    Mnemonic,
++   OpKind,
++   Register,
+ };
+ 
+-use super::voice_panel::calls;
++use super::{
++   mosaic::insns,
++   voice_panel::calls,
++};
+ use crate::{
+    Found,
+    index::{
+@@ -27,6 +33,14 @@ const CARD_ID: &[u8] = b"stream-hover-card";
+ const HEADER_TEXT: &[u8] = b"voice-user-header-text";
+ const COMPARE_REACH: usize = 0x18;
+ 
++pub const MODEL: usize = 0x50;
++pub const VECS: [usize; 2] = [0, 0x18];
++pub const KEY: usize = 0x30;
++pub const FLAGS: [usize; 3] = [0x48, 0x49, 0x4A];
++const LEN: usize = 0x10;
++const NONE: u8 = u8::MAX;
++const PUT_TOGETHER: usize = 32;
++
+ pub fn voice_card(ix: &Index<'_>) -> Found<VoiceCard> {
+    if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+       return Err("the voice card is only known on Windows".to_owned());
+@@ -61,9 +75,80 @@ pub fn voice_card(ix: &Index<'_>) -> Found<VoiceCard> {
+          (2..=8).contains(&sites.len()) && sites.iter().all(|&site| told_apart(ix, site))
+       })
+       .collect::<Vec<_>>();
+-   Ok(VoiceCard {
+-      model: one("voice card model", &models)?,
+-      site,
++   let model = one("voice card model", &models)?;
++   let makers = ix
++      .func(model)?
++      .calls()
++      .into_iter()
++      .filter_map(|callee| ix.function(callee))
++      .filter(|func| {
++         let body = insns(ix, func);
++         lays_out(&body) && knows_none(&body)
++      })
++      .count();
++   if makers != 1 {
++      return Err(format!(
++         "{makers} functions lay the voice card's model out as known"
++      ));
++   }
++   Ok(VoiceCard { model, site })
++}
++
++fn lays_out(body: &[Instruction]) -> bool {
++   body.iter().enumerate().any(|(copy, insn)| {
++      let before = &body[copy.saturating_sub(PUT_TOGETHER)..copy];
++      insn.mnemonic() == Mnemonic::Movsq
++         && insn.has_rep_prefix()
++         && before.iter().rev().take(4).any(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_register() == Register::ECX
++               && insn
++                  .try_immediate(1)
++                  .is_ok_and(|words| words == MODEL as u64 / 8)
++         })
++         && before
++            .iter()
++            .rfind(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == Register::RSI)
++            .is_some_and(|from| keeps_all(before, from))
++   })
++}
++
++fn keeps_all(steps: &[Instruction], from: &Instruction) -> bool {
++   let written = |offset: usize, size: usize| {
++      let at = from.memory_displacement64().wrapping_add(offset as u64);
++      steps
++         .iter()
++         .rfind(|insn| {
++            insn.op0_kind() == OpKind::Memory
++               && insn.memory_base() == from.memory_base()
++               && insn.memory_index() == Register::None
++               && insn.memory_displacement64() == at
++         })
++         .filter(|insn| insn.op1_kind() == OpKind::Register && insn.op1_register().size() == size)
++         .map(Instruction::op1_register)
++   };
++   let tested = |register: Register| {
++      steps.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Test
++            && insn.op0_register() == register
++            && insn.op1_register() == register
++      })
++   };
++   VECS
++      .iter()
++      .all(|vec| written(*vec, 16).is_some() && written(vec + LEN, 8).is_some_and(tested))
++      && (0..3).all(|id| written(KEY + 8 * id, 8).is_some())
++      && written(FLAGS[0], 1).is_some_and(tested)
++      && FLAGS[1..].iter().all(|flag| written(*flag, 1).is_some())
++}
++
++fn knows_none(body: &[Instruction]) -> bool {
++   body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Register
++         && insn.op0_register().is_gpr8()
++         && insn.op1_kind() == OpKind::Immediate8
++         && insn.immediate8() == NONE
+    })
+ }
+ 
+@@ -93,7 +178,70 @@ fn told_apart(ix: &Index<'_>, site: usize) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use super::last_of_run;
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++   };
++
++   use super::{
++      knows_none,
++      last_of_run,
++      lays_out,
++   };
++
++   const MAKER: [&[u8]; 17] = [
++      &[0x84, 0xC0],
++      &[0x4D, 0x85, 0xC9],
++      &[0x4D, 0x85, 0xC0],
++      &[0x0F, 0x29, 0x45, 0xD0],
++      &[0x4C, 0x89, 0x4D, 0xE0],
++      &[0xF3, 0x0F, 0x7F, 0x45, 0xE8],
++      &[0x4C, 0x89, 0x45, 0xF8],
++      &[0x48, 0x89, 0x55, 0x00],
++      &[0x48, 0x89, 0x55, 0x08],
++      &[0x4C, 0x89, 0x7D, 0x10],
++      &[0x88, 0x45, 0x18],
++      &[0x88, 0x4D, 0x19],
++      &[0x88, 0x5D, 0x1A],
++      &[0x80, 0xF9, 0xFF],
++      &[0x48, 0x8D, 0x75, 0xD0],
++      &[0xB9, 0x0A, 0x00, 0x00, 0x00],
++      &[0xF3, 0x48, 0xA5],
++   ];
++
++   fn fits(code: &[&[u8]]) -> bool {
++      let code = code.concat();
++      let body = Decoder::new(64, &code, DecoderOptions::NONE)
++         .iter()
++         .collect::<Vec<_>>();
++      lays_out(&body) && knows_none(&body)
++   }
++
++   #[test]
++   fn a_model_of_another_layout_is_refused() {
++      assert!(fits(&MAKER));
++      let with = |at: usize, step: &'static [u8]| {
++         let mut code = MAKER;
++         code[at] = step;
++         code
++      };
++      assert!(
++         !fits(&with(15, &[0xB9, 0x0B, 0x00, 0x00, 0x00])),
++         "one word larger"
++      );
++      assert!(
++         !fits(&with(4, &[0x4C, 0x89, 0x4D, 0xD8])),
++         "a length elsewhere"
++      );
++      assert!(
++         !fits(&with(10, &[0x88, 0x45, 0x1B])),
++         "the stream's flag elsewhere"
++      );
++      assert!(!fits(&with(13, &[0x80, 0xF9, 0x02])), "another none");
++      for gone in 0..MAKER.len() {
++         assert!(!fits(&with(gone, &[0x90])), "without step {gone}");
++      }
++   }
+ 
+    #[test]
+    fn the_header_is_the_last_of_the_like_calls() {

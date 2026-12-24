@@ -439,15 +439,25 @@ fn status_round_trips() {
 fn notice_names_the_build() {
     let v = Version::new(2, 0, 101_558);
     assert_eq!(
-        notice(Reason::Unsupported, &v),
-        "Plumecord is waiting for support for this Discord build (2.0.101558). Discord starts without Plumecord until an update arrives."
+        notice(Reason::Unsupported, &v, &[]),
+        "Plumecord does not support Discord 2.0.101558 yet, so Discord starts without Plumecord until there is a newer Plumecord."
+    );
+    let older = [Version::new(2, 0, 101_321)];
+    assert_eq!(
+        notice(Reason::Unsupported, &v, &older),
+        notice(Reason::Unsupported, &v, &[])
+    );
+    let newer = [Version::new(2, 0, 101_989), Version::new(2, 0, 102_170)];
+    assert_eq!(
+        notice(Reason::Unsupported, &v, &newer),
+        "Discord 2.0.101558 is too old for this Plumecord, so it starts without Plumecord for now. Open Plumecord again once Discord has updated itself."
     );
     assert_eq!(
-        notice(Reason::Quarantined, &v),
+        notice(Reason::Quarantined, &v, &[]),
         "Discord 2.0.101558 did not start cleanly with Plumecord twice. Discord starts without Plumecord until either one updates."
     );
-    assert_eq!(notice(Reason::BootGuard, &v), "");
-    assert_eq!(notice(Reason::Asked, &v), "");
+    assert_eq!(notice(Reason::BootGuard, &v, &[]), "");
+    assert_eq!(notice(Reason::Asked, &v, &[]), "");
 }
 
 fn injected(engine: Option<&str>) -> ChannelEntry {

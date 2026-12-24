@@ -185,7 +185,7 @@ fn two_hangs_in_a_row_quarantine_with_a_message() {
     assert_eq!(pc.click(), CLEAN);
     pc.hung_start();
     assert_eq!(pc.click(), QUARANTINED);
-    let text = compat::notice(Reason::Quarantined, &pc.stamp.version);
+    let text = compat::notice(Reason::Quarantined, &pc.stamp.version, &[]);
     assert!(
         text.contains("twice") && text.contains("without Plumecord"),
         "{text}"

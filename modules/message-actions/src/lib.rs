@@ -736,7 +736,7 @@ module! {
 
         async fn menu_action(tag: Hook, child: Option<u32>, _target: MenuTarget, user: u64) {
             match tag {
-                Hook::CopyMention => copied(&actions::mention(user), "Copied"),
+                Hook::CopyMention => copy(&actions::mention(user)),
                 Hook::CopyColors => {
                     copy_colors(PEOPLE.with_borrow(|people| people.colors.get(&user).copied()));
                 }

@@ -255,11 +255,16 @@ pub fn uninstall(
     build_exe: Option<&Path>,
 ) -> io::Result<()> {
     let run = registry.delete(RUN_KEY, RUN_VALUE);
+    let approved = registry.delete(APPROVED_KEY, RUN_VALUE);
     let app_id = registry.delete_key(APP_ID_KEY);
     let links = release_links(registry, launcher, build_exe);
     let startup = restore_discord_startup(registry, home);
     let entry = registry.delete_key(UNINSTALL_KEY);
-    run.and(app_id).and(links).and(startup).and(entry)
+    run.and(approved)
+        .and(app_id)
+        .and(links)
+        .and(startup)
+        .and(entry)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,6 +515,7 @@ mod tests {
         let approved = Value::Binary(vec![3; 12]);
         let fake = Fake::with(&[
             (RUN_KEY, RUN_VALUE, text(&login_command(launcher))),
+            (APPROVED_KEY, RUN_VALUE, Value::Binary(vec![2; 12])),
             (RUN_KEY, "Discord", discord_run.clone()),
             (APPROVED_KEY, "Discord", approved.clone()),
             (APP_ID_KEY, "DisplayName", text("Plumecord")),
@@ -517,6 +523,7 @@ mod tests {
         ]);
         uninstall(&fake, launcher, dir.path(), Some(&build)).unwrap();
         assert_eq!(fake.get(RUN_KEY, RUN_VALUE), None);
+        assert_eq!(fake.get(APPROVED_KEY, RUN_VALUE), None);
         assert_eq!(fake.get(APP_ID_KEY, "DisplayName"), None);
         assert_eq!(
             fake.get(LINK_KEY, ""),

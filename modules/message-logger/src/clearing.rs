@@ -6,13 +6,12 @@ use plumecord_sdk::AccountScope;
 use crate::sunbird::plugin::host::defer;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
-use crate::sunbird::plugin::ui::{Action, MenuTarget, UiError, add_menu_action, toast};
+use crate::sunbird::plugin::ui::{Action, MenuTarget, UiError, add_menu_action};
 
 use crate::rules::shown_to;
 use crate::{
-    Change, Forgotten, HeldRow, Hook, STATE, add_menu_row, cell_text, changed, drop_entry,
-    ensure_account, has_history, host, logged, menu_row, new_save, redraw, remove, rows,
-    take_down_all,
+    Forgotten, HeldRow, Hook, STATE, add_menu_row, cell_text, changed, drop_entry, ensure_account,
+    has_history, host, logged, menu_row, new_save, redraw, remove, rows, take_down_all,
 };
 
 const CLOCK: &str = "Clock";
@@ -104,24 +103,7 @@ pub fn press(tag: Hook, id: u64) {
     if !shown(tag, id) {
         return;
     }
-    let said = STATE.with_borrow(|state| {
-        let entry = state.seen.get(&id)?;
-        entry.deleted_at.is_none().then(|| cleared(&entry.changes))
-    });
     remove(id);
-    if let Some(said) = said {
-        toast(&said);
-    }
-}
-
-fn cleared(changes: &[Change]) -> String {
-    let versions = changes.iter().filter(|change| !change.removed).count();
-    let ending = if versions == 1 { "" } else { "s" };
-    match (versions, versions < changes.len()) {
-        (0, _) => "Cleared the removed files".to_owned(),
-        (_, true) => format!("Cleared {versions} older version{ending} and the removed files"),
-        (_, false) => format!("Cleared {versions} older version{ending}"),
-    }
 }
 
 fn channel_of(target: MenuTarget, id: u64) -> Option<u64> {
@@ -192,8 +174,6 @@ pub fn forget_all(ids: &[u64]) {
     redraw(None);
     new_save();
     changed();
-    let ending = if ids.len() == 1 { "" } else { "s" };
-    toast(&format!("Cleared {} logged message{ending}", ids.len()));
 }
 
 fn unknown_chats() -> HashSet<u64> {

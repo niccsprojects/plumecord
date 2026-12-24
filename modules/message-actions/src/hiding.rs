@@ -413,11 +413,9 @@ pub async fn show_messages() {
             back.len()
         ),
     );
-    toast(if back.len() >= count {
-        "Hidden messages show again"
-    } else {
-        "Hidden messages show again as you open their channels"
-    });
+    if back.len() < count {
+        toast("Hidden messages show again as you open their channels");
+    }
     return_the_rest().await;
 }
 

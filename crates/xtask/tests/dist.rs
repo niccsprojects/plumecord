@@ -6,7 +6,7 @@ use plumecord_update::{Channel, TrustStore};
 use semver::Version;
 use xtask::dist::{
     clean_commit, cross_check, discord_builds, dist, imports, load_modules, plugin_allowlist,
-    refuse_runtime_imports, release_flags, write_legal,
+    refuse_runtime_imports, refuse_user_paths, release_flags, write_legal,
 };
 use xtask::module::{refuse_sends, sends};
 use xtask::sunbird::with_patched;
@@ -383,6 +383,16 @@ fn release_binaries_carry_their_runtime_and_no_user_paths() {
     let home = std::env::home_dir().unwrap();
     assert!(flags.contains(&format!("--remap-path-prefix={}=home", home.display())));
     assert_eq!(flags.last().unwrap(), "--remap-path-prefix=tree=sunbird");
+}
+
+#[test]
+fn a_release_names_no_folder_of_the_pc_it_was_built_on() {
+    let home = Path::new(r"C:\Users\someone");
+    let file = b"\0c:\\users\\Someone\\.cargo\\registry\\src\0";
+    let err = refuse_user_paths("plugins/reading.wasm", file, home).unwrap_err();
+    assert!(err.to_string().contains("plugins/reading.wasm"), "{err}");
+    refuse_user_paths("plumecord.dll", b"cargo\\registry\\src", home).unwrap();
+    refuse_user_paths("plumecord.dll", b"", Path::new("")).unwrap();
 }
 
 #[test]

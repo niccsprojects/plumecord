@@ -21,9 +21,10 @@ pub fn update_line(status: &Status, installed: &str) -> String {
     }
     match status.update {
         UpdateOutcome::Current => format!("Plumecord {installed} is up to date"),
-        UpdateOutcome::Updated => format!("Updated to {installed}"),
+        UpdateOutcome::Updated => format!("Plumecord {installed} was just installed"),
         UpdateOutcome::Failed => match status.detail.as_str() {
-            cause @ (UPDATE_CHECK_FAILED | UPDATE_ROLLED_BACK | UPDATE_NOT_INSTALLED) => {
+            UPDATE_CHECK_FAILED => not_checked(installed),
+            cause @ (UPDATE_ROLLED_BACK | UPDATE_NOT_INSTALLED) => {
                 format!("Update failed. {cause}")
             }
             _ => "Update failed".to_owned(),
@@ -35,10 +36,19 @@ pub fn update_line(status: &Status, installed: &str) -> String {
         UpdateOutcome::Unchecked if status.detail == UPDATES_BY_SETUP => {
             format!("Plumecord {installed}. {UPDATES_BY_SETUP}")
         }
-        UpdateOutcome::Unchecked => {
-            format!("Plumecord {installed}, updates were not checked on this start")
-        }
+        UpdateOutcome::Unchecked => not_checked(installed),
     }
+}
+
+fn not_checked(installed: &str) -> String {
+    format!("Plumecord {installed}, updates were not checked on this start")
+}
+
+#[must_use]
+pub fn by_setup(status: Option<&Status>) -> bool {
+    status.is_some_and(|status| {
+        status.update == UpdateOutcome::Unchecked && status.detail == UPDATES_BY_SETUP
+    })
 }
 
 #[must_use]
@@ -59,13 +69,19 @@ pub const DISMISS: &str = "Dismiss";
 const WILL_UPDATE: &str = "Plumecord will update Discord once it supports the new version.";
 
 #[must_use]
-pub fn hold_notice(state: &HoldState, shown: &AtomicBool) -> Option<String> {
-    if !state.waiting() || shown.swap(true, Ordering::AcqRel) {
+pub fn hold_notice(
+    state: &HoldState,
+    status: Option<&Status>,
+    shown: &AtomicBool,
+) -> Option<String> {
+    let expired = state.verdict == Verdict::Expired;
+    let updates_come = status.is_some_and(|status| status.update == UpdateOutcome::Current);
+    if !state.waiting() || !(expired || updates_come) || shown.swap(true, Ordering::AcqRel) {
         return None;
     }
-    Some(if state.verdict == Verdict::Expired {
+    Some(if expired {
         format!(
-            "Discord {} has expired. {WILL_UPDATE} Update now to keep using Discord without Plumecord until then.",
+            "Discord {} has expired, and Plumecord does not support a newer one yet. Update now to use Discord without Plumecord until it does.",
             state.running
         )
     } else {

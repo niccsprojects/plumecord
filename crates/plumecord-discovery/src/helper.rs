@@ -7,6 +7,7 @@ use semver::Version;
 use crate::compat::{LaunchKind, Status};
 
 pub const ACT_WINDOW: Duration = Duration::from_secs(20);
+pub const SIGN_IN_WINDOW: Duration = Duration::from_mins(1);
 pub const RATE_WINDOW: Duration = Duration::from_mins(5);
 pub const RATE_LIMIT: usize = 2;
 pub const STARTS: &str = "starts.txt";
@@ -21,6 +22,7 @@ pub struct Start<'a> {
     pub plumecord_starting: bool,
     pub moved_off: bool,
     pub existing: bool,
+    pub signing_in: bool,
     pub age: Duration,
     pub build: &'a Version,
 }
@@ -58,7 +60,12 @@ pub fn decide(
     backoff: &mut Backoff,
     now: u64,
 ) -> Response {
-    if start.plumecord_starting && !start.by_launcher && always && start.age <= ACT_WINDOW {
+    let window = if start.signing_in {
+        SIGN_IN_WINDOW
+    } else {
+        ACT_WINDOW
+    };
+    if start.plumecord_starting && !start.by_launcher && always && start.age <= window {
         return Response::Yield;
     }
     if start.by_launcher || start.plumecord_running || start.moved_off || backoff.stopped {
@@ -76,7 +83,7 @@ pub fn decide(
     if start.existing && !always {
         return Response::Ignore;
     }
-    if !always || start.age > ACT_WINDOW {
+    if !always || start.age > window {
         return Response::Offer;
     }
     backoff
@@ -151,6 +158,7 @@ mod tests {
             plumecord_starting: false,
             moved_off: false,
             existing: false,
+            signing_in: false,
             age: Duration::from_secs(age),
             build,
         }
@@ -323,6 +331,36 @@ mod tests {
         failed.failed();
         assert_eq!(
             decide(&late(60), true, None, &mut failed, NOW),
+            Response::Ignore
+        );
+    }
+
+    #[test]
+    fn a_slow_sign_in_still_ends_up_with_plumecord_without_a_question() {
+        let build = build();
+        let answer = |existing, signing_in, age| {
+            let start = Start {
+                existing,
+                signing_in,
+                ..vanilla(&build, age)
+            };
+            decide(&start, true, None, &mut Backoff::default(), NOW)
+        };
+        for existing in [true, false] {
+            assert_eq!(answer(existing, true, 45), Response::Restart);
+            assert_eq!(answer(existing, false, 45), Response::Offer);
+            assert_eq!(
+                answer(existing, true, SIGN_IN_WINDOW.as_secs() + 1),
+                Response::Offer
+            );
+        }
+        let start = Start {
+            existing: true,
+            signing_in: true,
+            ..vanilla(&build, 45)
+        };
+        assert_eq!(
+            decide(&start, false, None, &mut Backoff::default(), NOW),
             Response::Ignore
         );
     }
