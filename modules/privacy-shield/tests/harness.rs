@@ -377,7 +377,7 @@ scenario!(clear_empties_the_page, |app| {
     assert!(
         texts
             .iter()
-            .any(|text| text.ends_with("  Upload name  2 uploads renamed")),
+            .any(|text| text.ends_with("  Renamed upload  2 uploads renamed")),
         "{texts:?}"
     );
 
