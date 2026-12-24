@@ -46,7 +46,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
         Toggle::OpenAccountBadge => take(OPEN_ACCOUNT_BADGE).map(Held::Badge).map_err(|err| {
             Unavailable(format!(
-                "this Discord build keeps counting every account on the taskbar badge ({})",
+                "this Discord version keeps counting every account on the taskbar badge ({})",
                 err.name()
             ))
         }),

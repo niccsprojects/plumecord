@@ -11,7 +11,7 @@ use crate::{DiscordChannel, PhoenixInstall};
 
 pub const STRIKES_TO_QUARANTINE: u32 = 2;
 pub const PROBE_UNFINISHED: &str = "probe did not finish";
-pub const UPDATES_BY_SETUP: &str = "New versions come as a setup for now";
+pub const UPDATES_BY_SETUP: &str = "New versions come as a setup file for now";
 pub const UPDATE_CHECK_FAILED: &str = "The update check did not finish";
 pub const UPDATE_ROLLED_BACK: &str = "The update was rolled back";
 pub const UPDATE_NOT_INSTALLED: &str = "The update could not be installed";

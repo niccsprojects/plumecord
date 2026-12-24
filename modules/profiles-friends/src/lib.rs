@@ -74,6 +74,7 @@ const LOGIN: &str = "login";
 const LOGOUT: &str = "logout";
 const BLOCKS: &str = "blocks";
 
+const UNREACHABLE: &str = "ReviewDB could not be reached";
 const SIGNED_OUT: &str = "Discord has not finished signing in";
 const TURNED_OFF: &str = "Turn on ReviewDB first";
 
@@ -295,12 +296,10 @@ fn forget_view() {
     PRESSES.with_borrow_mut(HashMap::clear);
 }
 
-fn failure(err: FetchError) -> String {
+const fn failure(err: &FetchError) -> &'static str {
     match err {
-        FetchError::BadUrl => "bad-url".to_owned(),
-        FetchError::Timeout => "timeout".to_owned(),
-        FetchError::TooLarge => "too-large".to_owned(),
-        FetchError::Network(reason) => reason,
+        FetchError::TooLarge => "ReviewDB sent too much",
+        FetchError::BadUrl | FetchError::Timeout | FetchError::Network(_) => UNREACHABLE,
     }
 }
 
@@ -321,7 +320,7 @@ async fn call<T: FromJson>(
         body: body.map(String::into_bytes),
     })
     .await
-    .map_err(failure)?;
+    .map_err(|err| failure(&err))?;
     let answered = || format!("ReviewDB answered {}", response.status);
     let value = Json::parse(&String::from_utf8_lossy(&response.body)).ok_or_else(answered)?;
     let success = value.get("success").and_then(|field| field.boolean());
@@ -366,7 +365,7 @@ async fn sign_in(account: u64) -> Result<(), String> {
         body: None,
     })
     .await
-    .map_err(failure)?;
+    .map_err(|err| failure(&err))?;
     let value = Json::parse(&String::from_utf8_lossy(&response.body)).ok_or_else(failed)?;
     let token = value
         .get("token")
@@ -1220,7 +1219,7 @@ fn open_person(id: &str) {
         )
     });
     if !can {
-        toast("Profiles can't be opened from here in this Discord build");
+        toast("Profiles can't be opened from here in this Discord version");
     } else if id.parse::<u64>().is_ok_and(|id| id != 0) {
         let _ = open_url(&format!("https://discord.com/users/{id}"));
     }
@@ -1566,7 +1565,7 @@ fn settings_page() -> Vec<Spec> {
         press_spec(
             BLOCKS,
             "Blocked ReviewDB users",
-            "People you blocked on ReviewDB, to unblock them",
+            "See who you blocked on ReviewDB and unblock them",
         ),
     ]
 }

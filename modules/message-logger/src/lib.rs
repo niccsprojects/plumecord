@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use exports::sunbird::plugin::rewrite_handler::Verdict;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
-use plumecord_sdk::{Account, AccountScope, Status, Switchboard, Unavailable};
+use plumecord_sdk::{Account, AccountScope, Status, Switchboard, ToggleSet as _, Unavailable};
 use rules::{
     CAPS, Caps, Owner, Rows, SAVE_EVERY_MS, Size, Tab, attribute, clipped, elements, export,
     ghost_ping, instant, keep, owed, parse_ids, read_back, released, save_due, shown_to, toggled,
@@ -256,6 +256,7 @@ const USER_GUILD_SETTINGS_UPDATE: &str = "USER_GUILD_SETTINGS_UPDATE";
 
 const MUTED_SERVERS: &str = "SELECT k FROM user_guild_settings WHERE json_extract(CAST(v AS TEXT), '$.muted') = 1 AND coalesce(json_extract(CAST(v AS TEXT), '$.mute_config.end_time'), '9') > strftime('%Y-%m-%dT%H:%M:%S', 'now')";
 const MUTED_CHANNELS: &str = "SELECT json_extract(o.value, '$.channel_id') FROM user_guild_settings g, json_each(CAST(g.v AS TEXT), '$.channel_overrides') o WHERE json_extract(o.value, '$.muted') = 1 AND coalesce(json_extract(o.value, '$.mute_config.end_time'), '9') > strftime('%Y-%m-%dT%H:%M:%S', 'now')";
+const UNDER: &str = "WITH RECURSIVE room(id, parent) AS MATERIALIZED (SELECT json_extract(CAST(v AS TEXT), '$.id'), json_extract(CAST(v AS TEXT), '$.parent_id') FROM channels), under(id) AS (SELECT value FROM json_each(?) UNION SELECT room.id FROM room JOIN under ON room.parent = under.id) SELECT id FROM under";
 
 const SWITCHES: [(&str, &str, &str, bool); 14] = [
     (KEEP_DELETED, "Keep deleted messages", "Shown in red", true),
@@ -268,7 +269,7 @@ const SWITCHES: [(&str, &str, &str, bool); 14] = [
     (
         KEEP_ATTACHMENTS,
         "Keep removed attachments",
-        "Attachments an edit took off the message stay",
+        "Files someone takes off a message stay visible",
         true,
     ),
     (
@@ -286,13 +287,13 @@ const SWITCHES: [(&str, &str, &str, bool); 14] = [
     (
         IGNORE_MUTED,
         "Ignore muted channels",
-        "Channels and servers you muted are not kept",
+        "Servers, categories and channels you muted are not kept, nor their threads",
         false,
     ),
     (
         KEEP_ACROSS_RESTARTS,
         "Keep history across restarts",
-        "Saves them on this PC. Turning it off erases what was saved",
+        "Saved on this PC. Turning this off erases the saved history",
         true,
     ),
     (
@@ -320,16 +321,11 @@ const SWITCHES: [(&str, &str, &str, bool); 14] = [
         "Their deleted and edited messages are not kept",
         false,
     ),
-    (
-        ALWAYS_DMS,
-        "Always log DMs",
-        "Muted ones too, when muted channels are ignored",
-        true,
-    ),
+    (ALWAYS_DMS, "Always log DMs", "Even ones you muted", true),
     (
         ALWAYS_CURRENT,
         "Always log the open channel",
-        "Even a muted one, when muted channels are ignored",
+        "Even if you muted it",
         true,
     ),
 ];
@@ -338,17 +334,17 @@ const LISTS: [(&str, &str, &str); 3] = [
     (
         IGNORE_USERS,
         "Ignored users",
-        "User IDs separated by commas or spaces",
+        "User IDs, separated by commas. Adds to Never logged",
     ),
     (
         IGNORE_CHANNELS,
         "Ignored channels",
-        "Channel IDs separated by commas or spaces",
+        "Channel or category IDs, threads count too. Adds to Never logged",
     ),
     (
         IGNORE_GUILDS,
         "Ignored servers",
-        "Server IDs separated by commas or spaces",
+        "Server IDs, separated by commas. Adds to Never logged",
     ),
 ];
 
@@ -421,7 +417,7 @@ fn settings_page() -> Vec<Spec> {
     specs.push(spec(
         DAYS_TO_KEEP,
         "Days to keep saved history",
-        Some("0 keeps it until newer history pushes it out"),
+        Some("0 keeps it until the space for it is full"),
         Kind::Number(DAYS_DEFAULT),
     ));
     specs.extend(SWITCHES[9..11].iter().map(switch_spec));
@@ -438,12 +434,12 @@ fn settings_page() -> Vec<Spec> {
             (
                 ALWAYS_LOG,
                 "Always logged",
-                "User, channel or server IDs kept even when bots or muted channels are ignored",
+                "IDs kept even with Ignore bots or Ignore muted channels on",
             ),
             (
                 NEVER_LOG,
                 "Never logged",
-                "User, channel or server IDs separated by commas or spaces",
+                "User, channel or server IDs. Adds to the Ignored lists",
             ),
         ]
         .map(|(key, title, description)| {
@@ -471,7 +467,7 @@ fn settings_page() -> Vec<Spec> {
     specs.push(spec(
         CLEAR_SAVED,
         "Clear log",
-        Some("Forgets what was kept for this account on this PC"),
+        Some("Deletes everything kept for this account on this PC"),
         Kind::Button(None),
     ));
     specs
@@ -733,6 +729,7 @@ thread_local! {
     static NAMES: RefCell<Names> = RefCell::new(Names::default());
     static KNOWN: RefCell<AccountScope<HashMap<u64, bool>>> = const { RefCell::new(AccountScope::new()) };
     static MUTED: RefCell<AccountScope<HashSet<u64>>> = const { RefCell::new(AccountScope::new()) };
+    static LEFT_OUT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
     static DIRTY: Flag<bool> = const { Flag::new(false) };
     static ARMED: Flag<bool> = const { Flag::new(false) };
@@ -981,6 +978,7 @@ fn excluded(
     let always = |id| excluded_id(&options.always_log, id);
     if excluded_id(&options.ignore_users, author)
         || excluded_id(&options.ignore_channels, channel)
+        || channel.is_some_and(|id| LEFT_OUT.with_borrow(|ids| ids.contains(&id)))
         || place.into_iter().any(never)
     {
         return true;
@@ -1018,6 +1016,29 @@ fn muted(channel: Option<u64>, guild: Option<u64>) -> bool {
         .unwrap_or(false)
 }
 
+async fn under(ids: &HashSet<u64>) -> HashSet<u64> {
+    if ids.is_empty() {
+        return HashSet::new();
+    }
+    let ids = ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>();
+    rows(UNDER.to_owned(), vec![format!("[{}]", ids.join(","))])
+        .await
+        .iter()
+        .filter_map(|row| cell_text(row.first())?.parse().ok())
+        .collect()
+}
+
+async fn load_ignored() {
+    if !host::wanted(Toggle::MessageLogger) {
+        return;
+    }
+    let listed = Options::load().ignore_channels;
+    let found = under(&parse_ids(&listed).into_iter().collect()).await;
+    if Options::load().ignore_channels == listed && LEFT_OUT.replace(found.clone()) != found {
+        redraw(None);
+    }
+}
+
 async fn load_muted() {
     if !Options::load().ignore_muted || !host::wanted(Toggle::MessageLogger) {
         return;
@@ -1032,6 +1053,7 @@ async fn load_muted() {
                 .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok()),
         );
     }
+    found.extend(under(&found).await);
     if host::account() != front {
         return;
     }
@@ -1227,9 +1249,14 @@ fn mentioned(entry: &Entry, snapshot: Option<&Json>) -> Vec<u64> {
 }
 
 fn is_ghost(entry: &Entry, snapshot: Option<&Json>) -> bool {
+    let everyone = snapshot
+        .and_then(|message| message.get("mention_everyone")?.boolean())
+        .unwrap_or(false);
+    let mut pinged = mentioned(entry, snapshot);
+    pinged.extend(entry.owner.filter(|_| everyone));
     ghost_ping(
         entry.deleted_at.is_some(),
-        &mentioned(entry, snapshot),
+        &pinged,
         entry.author,
         entry.owner,
     )
@@ -1980,7 +2007,7 @@ fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
     if queued {
         STATE.with_borrow_mut(|state| state.held.remove(&id));
     } else {
-        write(Level::Warn, "Could not take down a kept message");
+        write(Level::Warn, "Couldn't take down a kept message");
     }
     queued
 }
@@ -2006,7 +2033,7 @@ fn take_down_all(rows: &[HeldRow]) {
             .join(",");
         let bulk = format!(r#"{{"ids":[{ids}],"channel_id":"{channel}"{guild}}}"#);
         if enqueue(Event::MessageDeleteBulk.name(), &bulk).is_err() {
-            write(Level::Warn, "Could not take down kept messages");
+            write(Level::Warn, "Couldn't take down kept messages");
         }
     }
 }
@@ -2181,10 +2208,9 @@ async fn confirm_clear() {
         },
     ];
     let picked = choose(
-        Some("Clear Message Logs?".to_owned()),
+        Some("Clear the whole message log?".to_owned()),
         Some(
-            "Forgets every deleted message and edit history Message Logger kept for this account, saved ones included"
-                .to_owned(),
+            "Deletes every message and edit kept for this account, saved ones included".to_owned(),
         ),
         options,
     )
@@ -2297,7 +2323,7 @@ fn put_back(id: u64, channel: u64, guild: Option<u64>, attachments: &[Json]) {
     let update =
         format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild},"attachments":{attachments}}}"#);
     if enqueue(Event::MessageUpdate.name(), &update).is_err() {
-        write(Level::Warn, "Could not put removed attachments back");
+        write(Level::Warn, "Couldn't put removed attachments back");
     }
 }
 
@@ -2714,7 +2740,7 @@ async fn bring_back(id: u64) {
 fn show_again(message: &Json) {
     message.set("nonce", "null");
     if enqueue(Event::MessageCreate.name(), &message.to_text()).is_err() {
-        write(Level::Warn, "Could not restore a deleted message");
+        write(Level::Warn, "Couldn't restore a deleted message");
     }
 }
 
@@ -3078,6 +3104,7 @@ module! {
             read_account();
             host::report(&sync());
             load_muted().await;
+            load_ignored().await;
             Ok(())
         }
 
@@ -3117,8 +3144,12 @@ module! {
                 redraw(None);
             }
             save().await;
-            if key == IGNORE_MUTED {
+            let switched = key == Toggle::MessageLogger.id();
+            if switched || key == IGNORE_MUTED {
                 load_muted().await;
+            }
+            if switched || key == IGNORE_CHANNELS {
+                load_ignored().await;
             }
         }
 
@@ -3137,6 +3168,7 @@ module! {
             read_account();
             look_anew();
             load_muted().await;
+            load_ignored().await;
             window::refresh().await;
         }
 
@@ -3162,6 +3194,7 @@ module! {
                     read_account();
                     look_anew();
                     load_muted().await;
+                    load_ignored().await;
                 }
                 Hook::Mutes => {
                     sleep(MUTES_SETTLE_MS).await;

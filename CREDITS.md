@@ -20,7 +20,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | Ctrl+Enter to send | ctrl-enter-send | Sunbird contributors |
 | Custom fonts | font-changer | klfnn |
 | DeArrow | dearrow | amaanq |
-| Disable F1 help | no-f1 | Rum1ka |
+| No F1 help | no-f1 | Rum1ka |
 | Double-click to join | double-click-voice-channel | BitokuSH |
 | Expand roles | always-expand-roles | michei69 |
 | Favorite any media | favorite-anything | TheUnrealZaka, Nouvborne |
@@ -32,7 +32,6 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | GIF names | gif-names | vimjoyer |
 | GIF shuffle | gif-shuffle | amaanq |
 | Hide blocked messages | no-blocked-messages | Nachtasyl |
-| Hide message bar buttons | hide-composer-buttons | mantikafasi |
 | Hide Nitro and Shop | no-ads | Jack |
 | Hide request badges | no-pending-count | 0Allu |
 | Keep deleted and edited messages | message-logger | amaanq |
@@ -45,7 +44,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | New server defaults | new-guild-settings | RedBoardDev |
 | No reply pings | no-reply-mention | amaanq |
 | Notification volume | notification-volume | verstummter |
-| Online counts | server-list-indicators | hadros, after Vencord's ServerListIndicators by Rini |
+| Friend and server counts | server-list-indicators | hadros, after Vencord's ServerListIndicators by Rini |
 | Paste GIFs | gif-paste | Sunbird contributors |
 | Plain profiles | no-profile-themes | amaanq |
 | Quick delete | quick-delete | UX-ZERO, amaanq |
@@ -67,7 +66,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | View raw | view-raw | cmdr-chara |
 | Voice indicator | voice-indicator | Renan Giuliasse, amaanq |
 
-Online counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0, and Game activity button, Silent messages, Silent typing, Send timestamps and Translate use Vencord's icons. Translate's language lists are Vencord's too.
+Friend and server counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0, and Game activity button, Silent messages, Silent typing, Send timestamps and Translate use Vencord's icons. Translate's language lists are Vencord's too.
 
 ## Vencord
 
@@ -76,41 +75,40 @@ Online counts, New login alerts and Timeout duration are ports of plugins under 
 | Feature | Plugin | Authors |
 |---|---|---|
 | Client theme | ClientTheme | Nuckyz |
-| Editor code blocks | ShikiCodeblocks | Vap0r1ze |
+| Better code blocks | ShikiCodeblocks | Vap0r1ze |
 | Copy file contents | CopyFileContents | Obsidian, Nuckyz |
 | Don't round times | DontRoundMyTimestamps | Lexi |
 | Download voice messages | VoiceDownload | puv |
 | Favorite emoji first | FavoriteEmojiFirst | Syncxv, Vendicated |
 | Full quality images | FixImagesQuality | Nuckyz, Vendicated |
-| Full search context | FullSearchContext | Vendicated, Syncxv |
+| Full menu in search results | FullSearchContext | Vendicated, Syncxv |
 | GIF descriptions | BetterGifAltText | Vendicated |
 | Hide media | HideMedia | Vendicated, c0nnorgg |
 | Image file names | ImageFilename | Vendicated |
-| Implicit relationships | ImplicitRelationships | Dolfies |
 | Keep image links | ImageLink | Kyuuhachi, Sqaaakoi |
 | Load missing replies | ValidReply | newwares |
 | Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
 | More in role menus | BetterRoleContext | Vendicated, goodbee, NightmareSan |
 | Mutual groups | MutualGroupDMs | amia |
 | No gap under code blocks | FixCodeblockGap | Grzesiek11 |
-| No mosaic | NoMosaic | AutumnVN |
+| No image grid | NoMosaic | AutumnVN |
 | Owner crown | ForceOwnerCrown | D3SOX, Nickyux |
 | Pictures in mentions | MentionAvatars | Vendicated, SerStars |
 | Platform icons | PlatformIndicators | kemo, sunnie, Nuckyz, Vendicated |
 | Quick mention | QuickMention | kemo |
 | Quick reply | QuickReply | fawn, Vendicated, pylix |
 | Quieter Spotify embeds | FixSpotifyEmbeds | Vendicated |
-| Relationship notifier | RelationshipNotifier | nick |
+| Removal alerts | RelationshipNotifier | nick |
 | Reply timestamps | ReplyTimestamp | Kyuuhachi |
 | Round status dots | ColorSighted | lewisakura |
 | Search engine | ReplaceGoogleSearch | Moxxie, Ethan |
 | Server info | ServerInfo | Vendicated, Nuckyz |
 | Show all message buttons | ShowAllMessageButtons | Nuckyz |
 | Show paused invites | ShowHiddenThings | Dolfies |
-| Unlocked avatar zoom | UnlockedAvatarZoom | nakoyasha |
+| More avatar zoom | UnlockedAvatarZoom | nakoyasha |
 | Who reacted | WhoReacted | Vendicated, Kanna, newwares, paige, BioTomateDE |
 
-Editor code blocks takes the colors of its 60 themes from [tm-themes](https://github.com/shikijs/textmate-grammars-themes), whose notice names the author and licence of each. The language icons are from [Devicon](https://github.com/devicons/devicon), MIT, Copyright (c) 2015 konpa.
+Better code blocks takes the colors of its 60 themes from [tm-themes](https://github.com/shikijs/textmate-grammars-themes), whose notice names the author and licence of each. The language icons are from [Devicon](https://github.com/devicons/devicon), MIT, Copyright (c) 2015 konpa.
 
 ## Equicord
 
@@ -135,8 +133,8 @@ Editor code blocks takes the colors of its 60 themes from [tm-themes](https://gi
 | Open links in apps | OpenInApp | Vendicated, surgedevs |
 | Pin without asking | BypassPinPrompt | thororen |
 | Plain message links | NormalizeMessageLinks | bb010g |
-| Show message embeds | ShowMessageEmbeds | Suffocate |
-| Turn off Discord's RPC server | NoRPC | Cynosphere |
+| Preview any link | ShowMessageEmbeds | Suffocate |
+| Keep apps out of Discord | NoRPC | Cynosphere |
 | Zip preview | ZipPreview | justjxke |
 
 ## BetterDiscord

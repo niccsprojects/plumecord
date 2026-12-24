@@ -71,7 +71,7 @@ fn say_once(level: Level, text: &'static str) {
 }
 
 pub fn watch() -> Result<Watch, Unavailable> {
-    let missing = "reactions were not found in this Discord build, so no avatars show";
+    let missing = "reactions were not found in this Discord version, so no avatars show";
     let decorator =
         decorate(Hook::Faces.into(), "reaction-pill", 0).map_err(|_| Unavailable::from(missing))?;
     let all = Filter {
@@ -104,7 +104,7 @@ pub fn settings() -> Vec<Spec> {
     let clickable = Spec {
         key: CLICKABLE.to_owned(),
         title: "Avatars open profiles".to_owned(),
-        description: Some("Off, a click on an avatar adds your reaction".to_owned()),
+        description: Some("When off, a click on an avatar adds your reaction".to_owned()),
         kind: Kind::Switch(SwitchSpec {
             default: true,
             holds: None,
@@ -113,14 +113,14 @@ pub fn settings() -> Vec<Spec> {
     let limits = [
         (
             REACTION_LIMIT,
-            "Most reactions",
-            "Messages with more different reactions show no avatars",
+            "Reaction limit",
+            "No avatars on messages with more different reactions than this",
             MOST_REACTIONS,
         ),
         (
             REACTOR_LIMIT,
-            "Most people",
-            "Reactions with more people show no avatars, 0 for no limit",
+            "People limit",
+            "No avatars on reactions with more people, 0 for no limit",
             0.0,
         ),
     ]

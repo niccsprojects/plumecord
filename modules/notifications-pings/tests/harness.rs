@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use phoenix_runtime::Tweak;
+use phoenix_runtime::{Chosen, Tweak};
 use plugin_harness::{App, scenario};
 use serde_json::json;
 
@@ -236,6 +236,16 @@ scenario!(a_cleared_cache_is_not_a_loss, |app| {
     app.restart();
     app.elapse(SETTLED);
     assert_eq!(told(app), ["You are no longer friends with ben"]);
+});
+
+scenario!(switching_off_the_last_toggle_forgets_the_lists, |app| {
+    started(app);
+    app.setting("OpenAccountBadge").switch(false);
+    assert!(app.stored().contains("anna"));
+    let module = "notifications-pings";
+    phoenix_runtime::set_setting(module, NOTIFIER, Chosen::Switch(false));
+    phoenix_runtime::set_enabled(module, false);
+    assert!(!app.stored().contains("anna"));
 });
 
 scenario!(switching_it_off_forgets_the_lists, |app| {

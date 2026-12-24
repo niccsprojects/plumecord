@@ -282,7 +282,7 @@ scenario!(failed_download_leaves_nothing, |app| {
     let path = picks(app, "gone.png");
     row(app, DOWNLOAD).press(&Message::new(9).file("a.png"));
     assert_eq!(taken(&path), None);
-    assert_eq!(app.toasts(), ["Could not save the attachments"]);
+    assert_eq!(app.toasts(), ["Couldn't save the attachments"]);
 });
 
 scenario!(missing_save_dialog_keeps_the_rest, |app| {
@@ -436,8 +436,8 @@ scenario!(friends_list_comes_from_discords_own_cache, |app| {
         [
             "Turn on Export messages first",
             "Discord has no friends list on this PC right now",
-            "Contacts copied to clipboard",
-            "Contacts copied to clipboard, 1 without a known name left out",
+            "Friends list copied",
+            "Friends list copied, 1 without a known name left out",
         ]
     );
     assert_eq!(app.requests(), [], "Discord is never asked");
@@ -844,6 +844,24 @@ scenario!(jump_button_hides_without_replies, |app| {
     assert!(jump.shown_on(&Message::new(90)));
     jump.press(&Message::new(90));
     assert_eq!(app.toasts().last().unwrap(), "Couldn't find a reply.");
+});
+
+scenario!(busy_channels_do_not_push_out_the_replies_of_a_quiet_one, |app| {
+    app.setting("FindReply").switch(true);
+    let jump = row(app, "Jump to Reply");
+    let _: Value = app.reads(PAGE, &json!([replying(70, 50)]));
+    app.elapse(Duration::from_millis(1));
+    for page in 0..41 {
+        let messages = (0..100)
+            .map(|at| json_of(&Message::new(1_000 + page * 100 + at).in_channel(2)))
+            .collect::<Vec<_>>();
+        let _: Value = app.reads(Read::Messages { channel: 2 }, &json!(messages));
+        app.elapse(Duration::from_millis(1));
+    }
+    let _: Value = app.reads(PAGE, &json!([replying(71, 51)]));
+    app.elapse(Duration::from_millis(1));
+
+    assert!(jump.shown_on(&Message::new(51)), "the page that just came");
 });
 
 scenario!(several_replies_get_pages, |app| {

@@ -276,6 +276,30 @@ fn check_refuses_an_intercept_only_module_that_sends() {
 }
 
 #[test]
+fn an_intercept_only_toggle_may_download_but_not_send() {
+    let toml = "id = \"shield\"\nname = \"Shield\"\nsummary = \"Shield\"\ntier = \"P0\"\n\
+         version = \"0.1.0\"\nauthors = []\ngrants = [\"discord_write\", \"http\"]\n\
+         [[toggle]]\nid = \"Thing\"\ntitle = \"Thing\"\n\
+         description = \"Shows what a picture is about\"\n\
+         shows = \"Under each picture in chat, for you alone\"\n\
+         risk = [\"reads-data\"]\ndefault = false\nstatus = \"shipped\"\n\
+         grants = [\"discord_write\"]\nintercept-only = true\n";
+    let module = parse(toml).unwrap_or_else(|err| panic!("{err}"));
+    let index = build_index(vec![module]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("shield/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "use sunbird::plugin::http::fetch;\n").unwrap();
+    refuse_sends(&index, dir.path()).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(src.join("lib.rs"), "fn f() { send(write); }\n").unwrap();
+    let err = refuse_sends(&index, dir.path()).unwrap_err();
+    assert!(
+        matches!(&err, XtaskError::ModuleSends { module, .. } if module == "shield"),
+        "{err}"
+    );
+}
+
+#[test]
 fn lists_checked_discord_builds_per_channel() {
     use clap::Parser as _;
     use plumecord_discovery::DiscordChannel;

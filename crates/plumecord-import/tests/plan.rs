@@ -183,7 +183,7 @@ fn vencord_off_turns_it_off() {
     ]));
     assert_eq!(change(&plan, "ReadAll"), Some(false));
     assert_eq!(change(&plan, "ClearUrls"), Some(false));
-    assert_eq!(lines(&plan, "Turned off"), ["Mark all read (Chat)"]);
+    assert_eq!(lines(&plan, "Turned off"), ["Mark all read (ReadAll)"]);
 }
 
 #[test]
@@ -204,7 +204,16 @@ fn merged_names_turn_on_if_any_is_on() {
     assert_eq!(change(&plan, "BetterYouTubeEmbeds"), Some(true));
     assert_eq!(
         lines(&plan, "Turned on"),
-        ["YoutubeAdblock becomes Better YouTube embeds (Chat)"]
+        ["Better YouTube embeds (YoutubeAdblock)"]
+    );
+    let all = run(&setup(&[
+        ("BetterYouTubeEmbeds", true, json!({})),
+        ("FixYoutubeEmbeds", true, json!({})),
+        ("YoutubeAdblock", true, json!({})),
+    ]));
+    assert_eq!(
+        lines(&all, "Turned on"),
+        ["Better YouTube embeds (FixYoutubeEmbeds, YoutubeAdblock)"]
     );
     assert_eq!(plan.settings["chat"]["level"], Chosen::Number(3.0));
     assert_eq!(
@@ -256,10 +265,7 @@ fn account_risk_waits_for_confirmation() {
     assert_eq!(change(&plan, "PaidThemes"), None);
     assert_eq!(plan.confirm.len(), 1);
     assert!(plan.confirm[0].on);
-    assert_eq!(
-        lines(&plan, "Needs your confirmation"),
-        ["Paid themes (Chat)"]
-    );
+    assert_eq!(lines(&plan, "Needs your confirmation"), ["Paid themes"]);
     assert_eq!(lines(&plan, "Turned on"), [""; 0]);
 
     let off = run(&setup(&[("PaidThemes", false, json!({}))]));
@@ -272,10 +278,7 @@ fn asking_toggle_waits_for_confirmation() {
     let plan = run(&setup(&[("NoQuestions", true, json!({}))]));
     assert_eq!(change(&plan, "NoQuestions"), None);
     assert!(plan.confirm[0].on);
-    assert_eq!(
-        lines(&plan, "Needs your confirmation"),
-        ["No questions (Chat)"]
-    );
+    assert_eq!(lines(&plan, "Needs your confirmation"), ["No questions"]);
     assert_eq!(lines(&plan, "Turned on"), [""; 0]);
 }
 
@@ -292,9 +295,11 @@ fn planned_toggle_goes_to_pending_with_settings() {
         json!("google")
     );
     assert!(plan.pending.plugins["Translate"].on);
-    assert_eq!(
-        lines(&plan, "Coming in a later update"),
-        ["Translate (Chat), Plumecord asks you once it arrives"]
+    assert_eq!(lines(&plan, "Coming in a later update"), ["Translate"]);
+    let text = render(&plan.report);
+    assert!(
+        text.contains("Coming in a later update\nPlumecord asks you about each one when it arrives\n\n- Translate\n"),
+        "{text}"
     );
     assert_eq!(lines(&plan, "Not in Plumecord"), [""; 0]);
 }
@@ -305,10 +310,7 @@ fn unknown_plugin_is_listed() {
         ("SomethingNew", true, json!({})),
         ("SomethingOff", false, json!({})),
     ]));
-    assert_eq!(
-        lines(&plan, "Not in Plumecord"),
-        ["SomethingNew: no Plumecord equivalent yet"]
-    );
+    assert_eq!(lines(&plan, "Not in Plumecord"), ["SomethingNew"]);
 }
 
 #[test]
@@ -337,7 +339,7 @@ fn blocked_toggle_is_left_alone() {
         lines(&plan, "Left as they are"),
         [
             "Own copy: Replaced by your own copy, see Plugins",
-            "Gone plugin: not installed",
+            "Gone plugin (Gone): not installed",
         ]
     );
     assert_eq!(lines(&plan, "Settings not carried over"), [""; 0]);
@@ -390,8 +392,8 @@ fn enhanced_alone_turns_on_the_logger() {
     assert_eq!(
         lines(&plan, "Turned on"),
         [
-            "Keep deleted messages (Message Logger)",
-            "Message log window (Message Logger)",
+            "Keep deleted messages (MessageLoggerEnhanced)",
+            "Message log window (MessageLoggerEnhanced)",
         ]
     );
     let off = run(&setup(&[
@@ -411,7 +413,7 @@ fn report_renders_sections_in_order() {
     setup.quick_css = true;
     assert_eq!(
         render(&run(&setup).report),
-        "## Needs your confirmation\n- Paid themes (Chat)\n\n## Turned on\n- Mark all read (Chat)\n\n## Themes\n- Vencord themes aren't supported, pick a Plumecord theme\n- QuickCSS is not imported\n"
+        "## Needs your confirmation\n- Paid themes\n\n## Turned on\n- Mark all read (ReadAll)\n\n## Themes\n- Vencord themes aren't supported, pick a Plumecord theme\n- QuickCSS is not imported\n"
     );
 }
 
@@ -424,7 +426,7 @@ fn native_plugin_is_listed_as_built_in() {
     assert_eq!(
         lines(&on, "Built into Discord"),
         [
-            "Image zoom (Chat): Discord's media viewer zooms images itself. Open an image, then press Zoom In"
+            "Image zoom: Discord's media viewer zooms images itself. Open an image, then press Zoom In"
         ]
     );
     assert_eq!(change(&on, "ImageZoom"), None);
@@ -435,11 +437,11 @@ fn native_plugin_is_listed_as_built_in() {
     assert_eq!(lines(&on, "Not in Plumecord"), [""; 0]);
     assert_eq!(lines(&on, "Settings not carried over"), [""; 0]);
     assert!(render(&on.report).starts_with(
-        "## Turned on\n- Mark all read (Chat)\n\n## Built into Discord\n- Image zoom (Chat): "
+        "## Turned on\n- Mark all read (ReadAll)\n\n## Built into Discord\n- Image zoom: "
     ));
 
     let alias = run(&setup(&[("Zoomify", true, json!({}))]));
-    assert_eq!(lines(&alias, "Built into Discord").len(), 1);
+    assert!(lines(&alias, "Built into Discord")[0].starts_with("Image zoom (Zoomify): "));
 
     let off = run(&setup(&[("ImageZoom", false, json!({ "zoom": 2 }))]));
     assert_eq!(off.report, []);

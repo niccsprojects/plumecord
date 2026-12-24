@@ -146,9 +146,9 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
             Backend::Module if toggle.status == Status::Native => BTreeSet::new(),
             Backend::Module => required_risks(
                 toggle.grants.as_ref().unwrap_or(&module.grants),
-                module.intercept_only,
+                module.intercept_only || toggle.intercept_only,
             ),
-            Backend::SunbirdPlugin { grants, .. } => required_risks(grants, false),
+            Backend::SunbirdPlugin { grants, .. } => required_risks(grants, toggle.intercept_only),
         };
         let missing: BTreeSet<Risk> = required.difference(&toggle.risk).copied().collect();
         if missing.is_empty() {
@@ -358,6 +358,9 @@ fn rule_problem(rule: &Rule) -> Option<&'static str> {
         .is_some_and(|why| why.trim().chars().count() < SKIP_REASON_MIN)
     {
         return Some("skip needs a reason");
+    }
+    if rule.older && (rule.to.is_none() || rule.bundle) {
+        return Some("older needs a setting of its own to fill");
     }
     let converters = usize::from(rule.invert)
         + usize::from(!rule.values.is_empty())

@@ -14,6 +14,19 @@ const ENGINE: &str = "vendor/sunbird";
 const PATCHED: &str = "target/sunbird-tree";
 const ANDROID: &str = "web/plugins/frida-gadget-*";
 pub const REPOSITORY: &str = "https://github.com/niccsprojects/plumecord";
+const PORTED: [&str; 11] = [
+    "dearrow",
+    "member-count",
+    "message-latency",
+    "send-timestamps",
+    "server-list-indicators",
+    "session-notifier",
+    "show-timeout-duration",
+    "silent-message-toggle",
+    "silent-typing",
+    "translate",
+    "voice-indicator",
+];
 
 #[must_use]
 pub fn archive_name(version: &Version) -> String {
@@ -28,8 +41,11 @@ pub fn source_text(
     modules: &BTreeSet<String>,
     plugins: &BTreeSet<String>,
 ) -> String {
-    let list = |names: &BTreeSet<String>| {
-        names.iter().fold(String::new(), |mut out, name| {
+    let (ported, plugins): (Vec<&String>, Vec<&String>) = plugins
+        .iter()
+        .partition(|name| PORTED.contains(&name.as_str()));
+    let list = |names: Vec<&String>| {
+        names.into_iter().fold(String::new(), |mut out, name| {
             let _ = writeln!(out, "  plugins/{name}.wasm");
             out
         })
@@ -38,16 +54,23 @@ pub fn source_text(
         "Plumecord {version}, built from commit {commit}\n\
          Sunbird commit {pin} with the changes in patches/sunbird\n\
          \n\
-         Under the EUPL 1.2, see LICENSE-Sunbird.txt\n\
+         Under the GPL 3.0, see LICENSE.txt, with parts under the EUPL 1.2, see LICENSE-Sunbird.txt\n\
          \n\
-         The Sunbird engine, its plugins and Plumecord's changes to them\n\
+         The Sunbird engine with Plumecord's changes and Plumecord's own crates\n\
          \x20 plumecord.exe\n\
          \x20 plumecord.dll\n\
+         \n\
+         Plugins that also hold code or pictures of GPL plugins, CREDITS.md names them\n\
+         {}\
+         \n\
+         Under the EUPL 1.2, see LICENSE-Sunbird.txt\n\
+         \n\
+         The other plugins of the engine\n\
          {}\
          \n\
          Under the GPL 3.0 or later, see LICENSE.txt\n\
          \n\
-         Plumecord's own plugins, and its crates inside plumecord.exe and plumecord.dll\n\
+         Plumecord's own plugins\n\
          \x20 modules.json\n\
          {}\
          \n\
@@ -57,8 +80,9 @@ pub fn source_text(
          \n\
          The complete source is in {}, next to the setup on\n\
          {REPOSITORY}/releases/tag/v{version}\n",
+        list(ported),
         list(plugins),
-        list(modules),
+        list(modules.iter().collect()),
         archive_name(version),
     )
     .replace('\n', "\r\n")

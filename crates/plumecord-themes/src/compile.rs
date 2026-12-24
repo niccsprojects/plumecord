@@ -208,7 +208,7 @@ impl Shown {
         if !self.left_out.is_empty() {
             let labels: Vec<&str> = self.left_out.iter().map(|(label, _)| *label).collect();
             lines.push(format!(
-                "Not shown on this Discord build: {}",
+                "Not shown on this Discord version: {}",
                 labels.join(", ")
             ));
         }
@@ -237,7 +237,7 @@ pub fn shown(theme: &Theme, caps: &Caps, installed: &dyn Fn(&str) -> Option<Stri
     for slot in SLOTS.iter().filter(|slot| is_set(theme, slot.key)) {
         let reason = match slot.support {
             Support::Yes => {
-                (!caps.tokens).then(|| "Colors are off on this Discord build".to_owned())
+                (!caps.tokens).then(|| "Colors are off on this Discord version".to_owned())
             }
             Support::Needs(cap) => (!caps.has(cap)).then(|| cap.to_string()),
             Support::No(why) => Some(why.to_string()),

@@ -539,6 +539,28 @@ fn intercept_only_reads_discord_write_as_reads_data() {
 }
 
 #[test]
+fn an_intercept_only_toggle_needs_no_sending_label() {
+    let own = toggle(
+        "Thing",
+        "intercept-only = true\nrisk = [\"reads-data\"]\ndefault = false",
+    );
+    let module = parse(&manifest("a", "\"discord_write\"", &own)).unwrap();
+    assert!(module.toggles[0].intercept_only && !module.intercept_only);
+    assert!(matches!(
+        parse(&manifest("a", "\"gateway_send\"", &own)),
+        Err(ManifestError::RiskBelowGrants { .. })
+    ));
+    let beside = format!(
+        "{own}\n{}",
+        toggle("Other", "risk = [\"reads-data\"]\ndefault = false")
+    );
+    assert!(matches!(
+        parse(&manifest("a", "\"discord_write\"", &beside)),
+        Err(ManifestError::RiskBelowGrants { toggle, .. }) if toggle == "Other"
+    ));
+}
+
+#[test]
 fn intercept_only_does_not_soften_sunbird_plugins() {
     let text = format!(
         "intercept-only = true\n{}",
@@ -643,6 +665,26 @@ fn one_converter_per_rule() {
         importing(
             "",
             "[toggle.import.Thing]\nx = { to = \"y\", invert = true, values = {} }"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn an_older_key_fills_a_setting() {
+    for table in [
+        "x = { skip = \"Phoenix does this natively\", older = true }",
+        "x = { to = \"y\", bundle = true, older = true }",
+    ] {
+        assert_eq!(
+            importing("", &format!("[toggle.import.Thing]\n{table}")),
+            rule_error("x", "older needs a setting of its own to fill")
+        );
+    }
+    assert!(
+        importing(
+            "",
+            "[toggle.import.Thing]\nx = { to = \"y\", invert = true, older = true }"
         )
         .is_ok()
     );

@@ -23,7 +23,7 @@ const BLOCKED: i64 = 2;
 const IGNORED: i64 = 0;
 const NO_SERVER: &str = "Discord has nothing about this server on this PC yet";
 const LOADED_ONLY: &str = "Only people Discord has loaded on this PC";
-const NO_MENU: &str = "the menu on a server was not found in this Discord build";
+const NO_MENU: &str = "the menu on a server was not found in this Discord version";
 
 const SERVER: &str = "SELECT \
     json_extract(g, '$.properties.name'), \

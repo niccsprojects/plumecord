@@ -39,7 +39,7 @@ const REASONS: &[(&str, &str)] = &[
     ("Summaries", "Discord removed this feature"),
     (
         "canary",
-        "Not in Plumecord, it changes which Discord build you get",
+        "Not in Plumecord, it changes which Discord version you get",
     ),
 ];
 

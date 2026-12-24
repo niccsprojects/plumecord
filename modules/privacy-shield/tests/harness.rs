@@ -391,9 +391,20 @@ scenario!(clear_empties_the_page, |app| {
         .collect::<Vec<_>>();
     assert!(
         texts.iter().any(|text| text
-            == "Nothing blocked yet. Turn on a toggle and use Discord for a moment."),
+            == "Nothing blocked yet. Use Discord for a moment and look again."),
         "{texts:?}"
     );
     assert!(texts.iter().any(|text| text == "Analytics event  0"), "{texts:?}");
     assert!(texts.iter().all(|text| !text.contains("POST")), "{texts:?}");
+});
+
+scenario!(debug_info_is_copied_and_never_sent, |app| {
+    phoenix_runtime::debug::copy();
+
+    let copied = app.copied();
+    assert_eq!(copied.len(), 1);
+    assert!(copied[0].contains("privacy-shield"), "{copied:?}");
+    assert_eq!(app.toasts(), ["Debug info copied"]);
+    assert!(app.requests().is_empty(), "{:?}", app.requests());
+    assert!(app.fetched().is_empty(), "{:?}", app.fetched());
 });

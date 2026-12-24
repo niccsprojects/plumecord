@@ -44,7 +44,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::WhoReacted => reactors::watch().map(Held::Reactors),
         Toggle::FavoriteEmojiFirst => {
             take("favorite-emoji-first").map(Held::Switch).map_err(|_| {
-                "the emoji list was not found in this Discord build, so it keeps its order".into()
+                "the emoji list was not found in this Discord version, so it keeps its order".into()
             })
         }
     }

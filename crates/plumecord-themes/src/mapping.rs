@@ -11,10 +11,10 @@ pub enum Cap {
 impl fmt::Display for Cap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::ElementRules => "Area and layout rules are off on this Discord build",
-            Self::Fonts => "Font changes are off on this Discord build",
-            Self::Gradients => "Gradients are off on this Discord build",
-            Self::Wallpaper => "Wallpapers are off on this Discord build",
+            Self::ElementRules => "Area and layout rules are off on this Discord version",
+            Self::Fonts => "Font changes are off on this Discord version",
+            Self::Gradients => "Gradients are off on this Discord version",
+            Self::Wallpaper => "Wallpapers are off on this Discord version",
         })
     }
 }
@@ -28,7 +28,7 @@ pub enum Why {
 impl fmt::Display for Why {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NoHook => "This Discord build has no place for this",
+            Self::NoHook => "This Discord version has no place for this",
             Self::Later => "Not in Plumecord yet",
         })
     }

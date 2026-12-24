@@ -28,13 +28,13 @@ pub fn settings() -> Vec<Spec> {
         spec(
             BADGES,
             "Keep badge progress",
-            "Still sends the hours you play and stream, which some badges count",
+            "Still sends the reports on games you play and your streams, which some badges count",
             switch_kind(true),
         ),
         spec(
             METRICS,
-            "Block client metrics",
-            "Performance and error counters, not crash reports",
+            "Block performance reports",
+            "Speed and error counts, not crash reports",
             switch_kind(true),
         ),
     ]

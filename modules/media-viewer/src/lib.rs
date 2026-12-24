@@ -108,8 +108,8 @@ const EXTRAS: [Extra; 3] = [
         toggle: Toggle::NoMosaic,
         key: "inlineVideo",
         switch: "inline-video",
-        title: "Play videos inline",
-        description: "Videos play in the message, not in the media viewer",
+        title: "Play videos in the message",
+        description: "Not in the media viewer",
         default: true,
     },
     Extra {
@@ -117,7 +117,7 @@ const EXTRAS: [Extra; 3] = [
         key: "originalImagesInChat",
         switch: "original-images-in-chat",
         title: "Original images in chat",
-        description: "Images in messages load larger and lossless, uses more data and memory",
+        description: "Sharper, but uses more data and memory",
         default: false,
     },
     Extra {
@@ -156,7 +156,7 @@ fn zoom_setting() -> Spec {
     Spec {
         key: ZOOM.to_owned(),
         title: "Largest zoom".to_owned(),
-        description: Some("How far the crop step zooms in, Discord stops at 2 times".to_owned()),
+        description: Some("Discord stops at 2 times".to_owned()),
         kind: Kind::Select(Select {
             options: ZOOMS
                 .map(|zoom| Pick {
@@ -186,7 +186,7 @@ fn settings() -> Vec<Spec> {
 }
 
 fn zip_button() -> Result<Held, Unavailable> {
-    const MISSING: &str = "the file attachments were not found in this Discord build";
+    const MISSING: &str = "the file attachments were not found in this Discord version";
     let action = add_message_action(Hook::Zip.into(), &zip::row())
         .map_err(|_| Unavailable::from(MISSING))?;
     take(&format!("attachment-fold-{}", u32::from(Hook::Zip)))
@@ -212,7 +212,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::ZipPreview => return zip_button(),
         Toggle::BetterGifAltText => {
             return gifs::hook().map(Held::Gifs).map_err(|_| {
-                "messages could not be read in this Discord build, so GIFs get no description"
+                "messages could not be read in this Discord version, so GIFs get no description"
                     .into()
             });
         }
@@ -221,28 +221,29 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             return take(&format!("avatar-crop-zoom-{zoom}"))
                 .map(|held| Held::Zoom(zoom, held))
                 .map_err(|_| {
-                    "the crop step was not found in this Discord build, so it zooms 2 times".into()
+                    "the crop step was not found in this Discord version, so it zooms 2 times"
+                        .into()
                 });
         }
         Toggle::FixImagesQuality => (
             "original-images",
-            "Discord's image links could not be changed in this Discord build, so images load at Discord's size",
+            "Discord's image links could not be changed in this Discord version, so images load at Discord's size",
         ),
         Toggle::NoMosaic => (
             "no-mosaic",
-            "the image grid of messages was not found in this Discord build, so Discord's grid stays",
+            "the image grid of messages was not found in this Discord version, so Discord's grid stays",
         ),
         Toggle::ImageLink => (
             "keep-image-links",
-            "the rule that hides image links was not found in this Discord build, so they stay hidden",
+            "the rule that hides image links was not found in this Discord version, so they stay hidden",
         ),
         Toggle::ImageFilename => (
             "image-filename",
-            "the images of messages were not found in this Discord build, so they show no name",
+            "the images of messages were not found in this Discord version, so they show no name",
         ),
         Toggle::VoiceDownload => (
             "voice-download",
-            "neither the voice message player nor the message menu was found in this Discord build",
+            "neither the voice message player nor the message menu was found in this Discord version",
         ),
     };
     match take(switch) {

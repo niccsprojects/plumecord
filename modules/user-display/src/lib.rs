@@ -118,15 +118,15 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::BetterRoleContext => roles::enable().map(Held::Roles).map_err(Unavailable),
         Toggle::ForceOwnerCrown => switch(
             "force-owner-crown",
-            "the crown in the member list was not found in this Discord build",
+            "the crown in the member list was not found in this Discord version",
         ),
         Toggle::MentionAvatars => switch(
             "mention-avatars",
-            "the mentions in messages were not found in this Discord build",
+            "the mentions in messages were not found in this Discord version",
         ),
         Toggle::ColorSighted => switch(
             "round-status-dots",
-            "the status dots were not found in this Discord build",
+            "the status dots were not found in this Discord version",
         ),
     }
 }

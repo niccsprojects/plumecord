@@ -38,7 +38,7 @@ const LOOK_MS: u32 = 2_000;
 const PAUSE_MS: u32 = 1_000;
 const BUSY_MS: u32 = 30_000;
 const NO_ACCOUNT: &str = "Couldn't tell which account is signed in";
-const NO_EVENTS: &str = "this Discord build does not hand out messages, so nothing can be hidden";
+const NO_EVENTS: &str = "this Discord version does not hand out messages, so nothing can be hidden";
 
 pub struct Hooks {
     _events: Vec<Subscription>,
@@ -164,8 +164,8 @@ pub fn settings() -> Vec<Spec> {
     vec![
         Spec {
             key: NO_BUTTON.to_owned(),
-            title: "Hide the hover button".to_owned(),
-            description: Some("Hide is then only in the message menu".to_owned()),
+            title: "No button on messages".to_owned(),
+            description: Some("Hide stays in the message menu".to_owned()),
             kind: Kind::Switch(SwitchSpec {
                 default: false,
                 holds: None,

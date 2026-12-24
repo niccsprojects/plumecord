@@ -659,12 +659,12 @@ fn missing_capabilities_are_reported_not_dropped() {
     assert_eq!(report.left_out[4].1, Cap::Gradients.to_string());
     assert_eq!(
         report.left_out[6].1,
-        "This Discord build has no place for this"
+        "This Discord version has no place for this"
     );
     assert_eq!(
         report.lines(),
         [
-            "Not shown on this Discord build: Chat header, Font, Wallpaper, Accent gradient, Background gradient, Floating panels, Server list side"
+            "Not shown on this Discord version: Chat header, Font, Wallpaper, Accent gradient, Background gradient, Floating panels, Server list side"
         ]
     );
     let css = compile(&theme, SHA, &all);
@@ -684,7 +684,7 @@ fn missing_capabilities_are_reported_not_dropped() {
     assert_eq!(
         fine.lines(),
         [
-            "Not shown on this Discord build: Accent gradient, Server list side",
+            "Not shown on this Discord version: Accent gradient, Server list side",
             "Font Figtree is not installed"
         ]
     );

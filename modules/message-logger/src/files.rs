@@ -389,7 +389,11 @@ fn snapshot(message: &Json, answers: bool) -> Option<String> {
     );
     out.put("embeds", "[]");
     out.put("mention_roles", "[]");
-    for key in ["mention_everyone", "tts", "pinned"] {
+    let everyone = ["mention_everyone", "mentionEveryone"]
+        .iter()
+        .any(|key| message.get(key).and_then(|value| value.boolean()) == Some(true));
+    out.put("mention_everyone", if everyone { "true" } else { "false" });
+    for key in ["tts", "pinned"] {
         out.put(key, "false");
     }
     let mut kind = number(message, &["type"])

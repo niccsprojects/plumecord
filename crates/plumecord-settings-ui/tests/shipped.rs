@@ -129,6 +129,7 @@ fn only_toggles_with_an_outside_service_are_tagged() {
             "FixEmbeds",
             "Dearrow",
             "BetterYouTubeEmbeds",
+            "ReplaceGoogleSearch",
             "EmojiReplace",
             "ReverseImageSearch",
             "ReviewDB",
@@ -139,4 +140,13 @@ fn only_toggles_with_an_outside_service_are_tagged() {
     let names = rows.iter().find(|row| row.id == "GifNames").unwrap();
     assert!(names.risks.contains(&Risk::ThirdParty));
     assert!(!names.info().contains("Third-party"));
+    let sends = |module: &str, id: &str| {
+        let rows = page(&snapshot, module, "").unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        row.info().contains("Sends requests")
+    };
+    assert!(!sends("media-viewer", "BetterGifAltText"));
+    assert!(!sends("composer-commands", "SilentTyping"));
+    assert!(sends("notifications-pings", "SessionNotifier"));
+    assert!(sends("expressions", "WhoReacted"));
 }

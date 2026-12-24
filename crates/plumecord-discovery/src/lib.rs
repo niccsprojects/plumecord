@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub mod boot;
@@ -54,18 +55,78 @@ pub fn data_dir(channel_root: &Path) -> PathBuf {
     }
 }
 
+fn data_places(local_app_data: &Path) -> impl Iterator<Item = PathBuf> {
+    CHANNELS.iter().flat_map(|&(_, root, _)| {
+        [
+            local_app_data.join(format!("{root}-PhoenixData")),
+            local_app_data.join(root).join("phoenix"),
+        ]
+    })
+}
+
 #[must_use]
 pub fn data_dirs(local_app_data: &Path) -> Vec<PathBuf> {
-    CHANNELS
-        .iter()
-        .flat_map(|&(_, root, _)| {
-            [
-                local_app_data.join(format!("{root}-PhoenixData")),
-                local_app_data.join(root).join("phoenix"),
-            ]
-        })
+    data_places(local_app_data)
         .filter(|dir| dir.is_dir())
         .collect()
+}
+
+#[must_use]
+pub fn set_aside_dirs(local_app_data: &Path, folder: &str) -> Vec<PathBuf> {
+    data_places(local_app_data)
+        .flat_map(|data| set_aside(&data))
+        .flat_map(|old| [old.join(folder), old.join(format!("{folder}.restored"))])
+        .filter(|dir| is_own_dir(dir))
+        .collect()
+}
+
+fn set_aside(data: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(name)) = (data.parent(), data.file_name().and_then(OsStr::to_str))
+    else {
+        return Vec::new();
+    };
+    std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|found| {
+                found
+                    .strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix(".unmerged"))
+                    .is_some_and(is_count)
+            })
+        })
+        .map(|entry| entry.path())
+        .filter(|dir| is_own_dir(dir))
+        .collect()
+}
+
+fn is_count(rest: &str) -> bool {
+    rest.is_empty()
+        || rest.strip_prefix('-').is_some_and(|count| {
+            !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn is_own_dir(dir: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().ok();
+    std::fs::symlink_metadata(dir).is_ok_and(|found| found.is_dir() && !is_link(&found))
+        && dir.parent().and_then(real).is_some_and(|parent| {
+            real(dir).as_deref().and_then(Path::parent) == Some(parent.as_path())
+        })
+}
+
+#[cfg(windows)]
+fn is_link(found: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    found.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(found: &std::fs::Metadata) -> bool {
+    found.is_symlink()
 }
 
 #[must_use]

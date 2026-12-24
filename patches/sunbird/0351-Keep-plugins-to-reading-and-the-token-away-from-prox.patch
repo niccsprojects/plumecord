@@ -1,0 +1,769 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:06:30 +0100
+Subject: [PATCH] Keep plugins to reading and the token away from proxies
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.toml                                 |   2 +-
+ crates/inject/src/main.rs                  |  39 ++++++
+ crates/inject/src/start.rs                 |  27 ++--
+ crates/runtime-desktop/src/discord.rs      | 136 +++++++++++++++++--
+ crates/runtime-desktop/src/elements/mod.rs |  28 +++-
+ crates/runtime-desktop/src/icons.rs        |  30 ++++-
+ crates/runtime/src/permissions.rs          |  24 +++-
+ crates/runtime/src/store.rs                | 150 ++++++++++++++++++++-
+ crates/runtime/src/store/snapshot.rs       |  22 +--
+ 9 files changed, 420 insertions(+), 38 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index beca277a..c6b6bd70 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -60,7 +60,7 @@ proc-macro2             = "1"
+ quote                   = "1"
+ regress                 = "0.12"
+ rquickjs                = { features = [ "parallel" ], version = "0.15" }
+-rusqlite                = { default-features = false, features = [ "bundled" ], version = "0.43" }
++rusqlite                = { default-features = false, features = [ "bundled", "hooks", "limits" ], version = "0.43" }
+ semver                  = "1"
+ serde                   = { features = [ "derive" ], version = "1" }
+ serde_ignored           = "0.1"
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 58a3e49c..9eaa4443 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -809,6 +809,23 @@ mod windows {
+       Ok(())
+    }
+ 
++   const RAISED: &str = "Start Plumecord without administrator rights, it doesn't need them.";
++
++   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++   enum Refusal {
++      Told,
++      Quiet,
++   }
++
++   fn refusal(raised: bool, args: impl IntoIterator<Item = OsString>) -> Option<Refusal> {
++      if !raised {
++         return None;
++      }
++      let background = [HELPER_ARG, LOGIN_ARG, hold::SUPPORT_CHECK_ARG];
++      let quiet = args.into_iter().any(|arg| background.iter().any(|name| arg == *name));
++      Some(if quiet { Refusal::Quiet } else { Refusal::Told })
++   }
++
+    fn start(late: &mut Option<PathBuf>) -> misstep::Result<()> {
+       let local = env::var_os("LOCALAPPDATA")
+          .filter(|dir| !dir.is_empty())
+@@ -827,6 +844,12 @@ mod windows {
+          println!("{}", missing.join("\n"));
+          std::process::exit(3);
+       }
++      if let Some(refusal) = refusal(crate::start::raised(), env::args_os().skip(1)) {
++         if refusal == Refusal::Told {
++            alert(RAISED);
++         }
++         return Ok(());
++      }
+       if args.next_if(|arg| arg == HELPER_ARG).is_some() {
+          return crate::helper::run(&local, &home, args.any(|arg| arg == LOGIN_ARG));
+       }
+@@ -1966,6 +1989,22 @@ mod windows {
+          std::fs::remove_dir_all(&home).unwrap();
+       }
+ 
++      #[test]
++      fn a_start_as_administrator_goes_no_further() {
++         use super::Refusal;
++
++         let refusal = |raised, args: &[&str]| super::refusal(raised, args.iter().map(Into::into));
++         for args in [&[][..], &["--wait-pid", "7"], &["--uninstall"], &["--discord", "C:/D"]] {
++            assert_eq!(refusal(true, args), Some(Refusal::Told), "{args:?}");
++            assert_eq!(refusal(false, args), None, "{args:?}");
++         }
++         for args in [&["--helper", "--login"][..], &["--login"], &["--support-check"]] {
++            assert_eq!(refusal(true, args), Some(Refusal::Quiet), "{args:?}");
++            assert_eq!(refusal(false, args), None, "{args:?}");
++         }
++         assert_ne!(crate::start::logon(), 0);
++      }
++
+       #[test]
+       fn selects_the_saved_install_then_stable_ptb_canary() {
+          use super::Selection;
+diff --git a/crates/inject/src/start.rs b/crates/inject/src/start.rs
+index 876e4667..047a0ace 100644
+--- a/crates/inject/src/start.rs
++++ b/crates/inject/src/start.rs
+@@ -32,6 +32,8 @@ type Handle = *mut c_void;
+ const SYNCHRONIZE: u32 = 0x0010_0000;
+ const TOKEN_QUERY: u32 = 0x8;
+ const TOKEN_STATISTICS: i32 = 10;
++const TOKEN_ELEVATION_TYPE: i32 = 18;
++const RAISED: u64 = 2;
+ const SM_SHUTTINGDOWN: i32 = 0x2000;
+ const WAIT_TIMEOUT: u32 = 258;
+ const INFINITE: u32 = u32::MAX;
+@@ -70,27 +72,36 @@ unsafe extern "system" {
+    fn GetSystemMetrics(index: i32) -> i32;
+ }
+ 
+-pub fn logon() -> u64 {
++fn ask_token<const N: usize>(class: i32, info: &mut [u64; N]) -> bool {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: `token` receives a handle closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+-      return 0;
++      return false;
+    }
+-   let mut statistics = [0u64; 7];
+    let mut needed = 0;
+-   // SAFETY: `statistics` is as large as the 56 byte struct.
++   // SAFETY: `info` holds the size named.
+    let read = unsafe {
+       GetTokenInformation(
+          token,
+-         TOKEN_STATISTICS,
+-         statistics.as_mut_ptr().cast(),
+-         56,
++         class,
++         info.as_mut_ptr().cast(),
++         u32::try_from(size_of_val(info)).unwrap_or(0),
+          &raw mut needed,
+       )
+    };
+    // SAFETY: opened above, closed once.
+    unsafe { CloseHandle(token) };
+-   if read == 0 { 0 } else { statistics[1] }
++   read != 0
++}
++
++pub fn logon() -> u64 {
++   let mut statistics = [0; 7];
++   if ask_token(TOKEN_STATISTICS, &mut statistics) { statistics[1] } else { 0 }
++}
++
++pub fn raised() -> bool {
++   let mut kind = [0];
++   ask_token(TOKEN_ELEVATION_TYPE, &mut kind) && kind == [RAISED]
+ }
+ 
+ pub fn in_hooks(pid: u32) -> bool {
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index eb75fc7a..611fe2c2 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -245,7 +245,7 @@ const _: () = assert!(
+ 
+ /// `send`'s request, at the offsets its build keeps the fields at.
+ struct HostRequest<'a> {
+-   headers:   &'a RawHeaderMap,
++   headers:   &'a mut RawHeaderMap,
+    body:      &'a mut RawBody,
+    url:       &'a mut RawVec,
+    method:    &'a RawMethod,
+@@ -263,7 +263,7 @@ impl HostRequest<'_> {
+       // SAFETY: forwarded from the caller.
+       unsafe {
+          Self {
+-            headers:   &*req.cast(),
++            headers:   &mut *req.cast(),
+             body:      &mut *req.byte_add(layout.body).cast(),
+             url:       &mut *req.byte_add(layout.url).cast(),
+             method:    &*req.byte_add(layout.method).cast(),
+@@ -694,6 +694,43 @@ unsafe fn header_name(bucket: &RawHeaderBucket) -> Option<String> {
+       .map(str::to_owned)
+ }
+ 
++const CREDENTIALS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
++
++/// # Safety
++///
++/// `map` is a live `http::HeaderMap` nothing else reads meanwhile.
++unsafe fn sign_out(map: &mut RawHeaderMap) -> bool {
++   if map.entries_ptr.is_null() {
++      return map.entries_len == 0;
++   }
++   if map.entries_len > MOST_HEADERS {
++      return false;
++   }
++   // SAFETY: `entries_ptr` holds `entries_len` initialized `RawHeaderBucket`s.
++   let all = unsafe { slice::from_raw_parts_mut(map.entries_ptr.cast_mut(), map.entries_len) };
++   let mut signs = Vec::new();
++   for (at, bucket) in all.iter().enumerate() {
++      // SAFETY: forwarded from the caller.
++      let Some(name) = (unsafe { header_name(bucket) }) else {
++         return false;
++      };
++      if CREDENTIALS.iter().any(|held| name.eq_ignore_ascii_case(held)) {
++         if bucket.tag & 0xFF != 0 {
++            return false;
++         }
++         signs.push(at);
++      }
++   }
++   for at in signs {
++      let old = std::mem::replace(&mut all[at].value, make_owned_bytes(Vec::new()));
++      if !old.vtable.is_null() {
++         // SAFETY: drops the old value's `Bytes` via its own vtable, once.
++         unsafe { ((*old.vtable).drop)(old.data.load(Ordering::Relaxed), old.ptr, old.len) };
++      }
++   }
++   true
++}
++
+ /// The request fields the hooks read.
+ struct Fields<'a> {
+    method:  String,
+@@ -1402,11 +1439,14 @@ fn fail_message(req: &mut HostRequest<'_>) -> bool {
+    api_path(url).is_some_and(|path| writes_message(&method, path)) && redirect_to_missing(req)
+ }
+ 
+-/// Points an API request at `target`, without its body, so no request reaches
+-/// Discord. A URL shorter than `target` moves to a buffer from Discord's
+-/// allocator. False when that fails, and the request is left as it was.
++/// Points an API request at `target`, without its body and signed out, so
++/// neither reaches Discord nor whatever else gets to read the request. A URL
++/// shorter than `target` moves to a buffer from Discord's allocator. False when
++/// that fails, and the request still goes to Discord's address, which the
++/// caller then empties.
+ fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
+-   if req.url.ptr.is_null() {
++   // SAFETY: the headers of the live request `req` borrows.
++   if req.url.ptr.is_null() || !unsafe { sign_out(req.headers) } {
+       return false;
+    }
+    if target.len() > req.url.cap {
+@@ -1437,7 +1477,7 @@ fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
+ }
+ 
+ /// Points an API request at [`missing`]'s local 404. False when the listener
+-/// is down or the URL can't be replaced, and the request is left as it was.
++/// is down or the URL can't be replaced.
+ fn redirect_to_missing(req: &mut HostRequest<'_>) -> bool {
+    missing::url().is_some_and(|failed| redirect_to_url(req, &failed))
+ }
+@@ -1458,9 +1498,8 @@ fn redirect_to_synthetic(req: &mut HostRequest<'_>, status: u16, body: Vec<u8>)
+ /// A loopback listener that answers every request the way Discord's API answers
+ /// an unknown path, or once with a response an `onRequest` hook registered, so
+ /// a request Sunbird answers itself still gets a response from Discord's
+-/// transport without leaving the machine. Requests carry the session's
+-/// `authorization` header, so they are read only to find their end and never
+-/// kept.
++/// transport without leaving the machine. Requests come [signed
++/// out](super::sign_out) and are read only to find their end.
+ mod missing {
+    use std::{
+       collections::HashMap,
+@@ -1983,6 +2022,83 @@ mod tests {
+       assert_eq!(STANDARD_HEADERS[80], "x-xss-protection");
+    }
+ 
++   #[test]
++   fn a_redirected_request_is_signed_out() {
++      let bucket = |name: &'static str, value: &str| {
++         RawHeaderBucket {
++            tag:       0,
++            links:     [0; 2],
++            value:     make_owned_bytes(value.as_bytes().to_vec()),
++            sensitive: 0,
++            name:      STANDARD_HEADERS.iter().position(|known| *known == name).map_or_else(
++               || make_owned_bytes(name.as_bytes().to_vec()),
++               |at| {
++                  RawBytes {
++                     vtable: ptr::null(),
++                     ptr:    ptr::without_provenance(at),
++                     len:    0,
++                     data:   AtomicPtr::new(ptr::null_mut()),
++                  }
++               },
++            ),
++            hash:      0,
++         }
++      };
++      let mut buckets = [
++         bucket("user-agent", "client"),
++         bucket("authorization", "secret-1"),
++         bucket("x-super-properties", "e30="),
++         bucket("cookie", "secret-2"),
++      ];
++      let mut headers = RawHeaderMap {
++         danger:      [0; 3],
++         entries_cap: buckets.len(),
++         entries_ptr: buckets.as_mut_ptr(),
++         entries_len: buckets.len(),
++         extra_cap:   0,
++         extra_ptr:   ptr::null(),
++         extra_len:   0,
++         indices_ptr: ptr::null(),
++         indices_len: 0,
++         mask:        0,
++      };
++      let mut body = RawBody {
++         tag:   0,
++         bytes: make_owned_bytes(Vec::new()),
++         _rest: [0; 2],
++      };
++      let mut address = b"https://discord.com/api/v9/channels/1/messages".to_vec();
++      let mut url = RawVec {
++         cap: address.len(),
++         ptr: address.as_mut_ptr(),
++         len: address.len(),
++      };
++      let method = RawMethod { bytes: [0; 24] };
++      let mut req = HostRequest {
++         headers:   &mut headers,
++         body:      &mut body,
++         url:       &mut url,
++         method:    &method,
++         empty_tag: 0,
++         bytes_tag: 1,
++      };
++      assert!(redirect_to_url(&mut req, "http://127.0.0.1:1/0"));
++      // SAFETY: the URL and headers built above.
++      let (sent, left) = unsafe { (read_str(req.url), read_headers(req.headers)) };
++      assert_eq!(sent, Some("http://127.0.0.1:1/0"));
++      let left = left.iter().map(|(name, value)| (name.as_str(), value.as_str()));
++      assert!(left.eq([
++         ("user-agent", "client"),
++         ("authorization", ""),
++         ("x-super-properties", "e30="),
++         ("cookie", ""),
++      ]));
++      // SAFETY: a value in a list of several, which `sign_out` leaves alone.
++      unsafe { (*headers.entries_ptr.cast_mut().add(1)).tag = 1 };
++      // SAFETY: as above.
++      assert!(!unsafe { sign_out(&mut headers) });
++   }
++
+    #[test]
+    fn owned_bytes_clone_and_drop_roundtrip() {
+       let raw = make_owned_bytes(b"hello sunbird".to_vec());
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index ce7ca5ff..b8a9061e 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -103,7 +103,10 @@ use std::{
+       self,
+       AssertUnwindSafe,
+    },
+-   path::Path,
++   path::{
++      Component,
++      Path,
++   },
+    ptr::NonNull,
+    rc::Rc,
+    sync::{
+@@ -576,13 +579,19 @@ pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>)
+    }
+ }
+ 
++fn stays_inside(url: &str) -> bool {
++   Path::new(url)
++      .components()
++      .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
++}
++
+ /// Reads the font files of `faces`, those inside the themes folder. None is
+ /// taken back: Discord keeps the fonts it looked up, and may look for their
+ /// family again.
+ fn fonts(faces: &[Face], file: &str, home: Option<&Path>) -> Fonts {
+    let themes = home.map(|home| home.join("themes"));
+    let contained = |url: &str| {
+-      let themes = themes.as_deref()?;
++      let themes = themes.as_deref().filter(|_| stays_inside(url))?;
+       let path = fs::canonicalize(themes.join(url)).ok()?;
+       path.starts_with(fs::canonicalize(themes).ok()?).then_some(path)
+    };
+@@ -1037,6 +1046,21 @@ mod tests {
+       clear();
+    }
+ 
++   #[test]
++   fn a_font_is_only_looked_up_below_the_themes_folder() {
++      for url in ["a.ttf", "./a.ttf", "fonts/a.ttf"] {
++         assert!(super::stays_inside(url), "{url}");
++      }
++      for url in ["../a.ttf", "fonts/../../a.ttf", "//host/share/a.ttf", "/a.ttf"] {
++         assert!(!super::stays_inside(url), "{url}");
++      }
++      if cfg!(windows) {
++         for url in [r"\\host\share\a.ttf", r"\\?\UNC\host\share\a.ttf", "C:/a.ttf", "C:a.ttf"] {
++            assert!(!super::stays_inside(url), "{url}");
++         }
++      }
++   }
++
+    fn reset() {
+       *OFF.lock().unwrap_or_else(PoisonError::into_inner) = None;
+       *PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner) = Published {
+diff --git a/crates/runtime-desktop/src/icons.rs b/crates/runtime-desktop/src/icons.rs
+index 0563c673..cddd7706 100644
+--- a/crates/runtime-desktop/src/icons.rs
++++ b/crates/runtime-desktop/src/icons.rs
+@@ -79,7 +79,7 @@ pub fn ready() -> bool {
+ /// Files `svg` under a path named for its contents and returns the path, or
+ /// nothing when icons cannot be drawn or the source is unusable.
+ pub fn register(svg: &str) -> Option<&'static str> {
+-   if !ready() || svg.is_empty() || svg.len() > MAX_SVG || !svg.contains("<svg") {
++   if !ready() || svg.is_empty() || svg.len() > MAX_SVG || !svg.contains("<svg") || loads(svg) {
+       return None;
+    }
+    let Some((rest, mark, marked)) = parts(svg) else {
+@@ -93,6 +93,17 @@ pub fn register(svg: &str) -> Option<&'static str> {
+    Some(rest)
+ }
+ 
++fn loads(svg: &str) -> bool {
++   svg.split('<').skip(1).any(|tag| {
++      let name = tag
++         .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
++         .next()
++         .unwrap_or_default();
++      let name = name.rsplit(':').next().unwrap_or_default().to_ascii_lowercase();
++      name == "image" || name == "feimage" || name.starts_with("!doctype")
++   })
++}
++
+ pub fn mark(path: &str) -> Option<(Mark, &'static str)> {
+    MARKS.read().ok()?.get(path).copied()
+ }
+@@ -252,9 +263,26 @@ fn copy_icon(path: &str) -> Option<Loaded> {
+ mod tests {
+    use super::{
+       Mark,
++      loads,
+       parts,
+    };
+ 
++   #[test]
++   fn an_icon_brings_in_no_picture() {
++      for svg in [
++         r#"<svg><image href="\\host\share\a.png"/></svg>"#,
++         r#"<svg xmlns:s="http://www.w3.org/2000/svg"><s:image href="C:/a.png"/></svg>"#,
++         "<svg><image\nhref='a.png'></image></svg>",
++         r#"<svg><filter><feImage href="a.png"/></filter></svg>"#,
++         r#"<!DOCTYPE svg [<!ENTITY a "<image href='a.png'/>">]><svg>&a;</svg>"#,
++      ] {
++         assert!(loads(svg), "{svg}");
++      }
++      assert!(!loads(
++         r#"<?xml version="1.0"?><svg><!-- image --><g id="image"><path d="A"/></g></svg>"#
++      ));
++   }
++
+    #[test]
+    fn a_marked_element_is_drawn_apart() {
+       let svg = r#"<svg viewBox="0 0 24 24"><path d="A"/><path fill="var(--status-danger)" d="B"/></svg>"#;
+diff --git a/crates/runtime/src/permissions.rs b/crates/runtime/src/permissions.rs
+index 17fb3f3c..d62e0cfe 100644
+--- a/crates/runtime/src/permissions.rs
++++ b/crates/runtime/src/permissions.rs
+@@ -590,7 +590,8 @@ impl Permissions {
+       })
+    }
+    /// Whether the plugin may draw an image from `uri`. Names like
+-   /// `res://ic_mana_id` and inline SVG paths load nothing.
++   /// `res://ic_mana_id` and inline SVG paths load nothing, and files and
++   /// network shares are never allowed.
+    #[must_use]
+    pub fn image(&self, uri: &str) -> bool {
+       // URL parsers drop leading C0 controls and spaces, and tabs and
+@@ -604,7 +605,7 @@ impl Permissions {
+          .iter()
+          .any(|scheme| lower.starts_with(scheme))
+       {
+-         return true;
++         return !is_file(&lower);
+       }
+       let mut links = Links::default();
+       links.plain(&cleaned);
+@@ -671,6 +672,13 @@ impl Permissions {
+    }
+ }
+ 
++fn is_file(uri: &str) -> bool {
++   uri.starts_with("file:")
++      || uri.starts_with('/')
++      || uri.contains('\\')
++      || matches!(uri.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
++}
++
+ #[cfg(test)]
+ mod tests {
+    use super::*;
+@@ -691,6 +699,18 @@ mod tests {
+    fn web_images_need_http_however_the_scheme_is_split() {
+       let none = Permissions::Declared(BTreeSet::new());
+       assert!(none.image("res://ic_mana_id"));
++      assert!(none.image("icons/Id.svg"));
++      for file in [
++         r"\\example.org\share\cover.png",
++         r"/\example.org/share/cover.png",
++         r"C:\cover.png",
++         "C:/cover.png",
++         "/etc/cover.png",
++         "file://example.org/share/cover.png",
++         "F\nile:///C:/cover.png",
++      ] {
++         assert!(!none.image(file), "{file}");
++      }
+       assert!(!none.image("https://example.org/cover.png"));
+       // URL parsers drop tabs and newlines anywhere in a URL.
+       assert!(!none.image("h\nttps://example.org/cover.png"));
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index 7c8de9f9..59f66277 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -27,6 +27,12 @@ use std::{
+ use rusqlite::{
+    Connection,
+    OpenFlags,
++   hooks::{
++      AuthAction,
++      AuthContext,
++      Authorization,
++   },
++   limits::Limit,
+    params_from_iter,
+    types::ValueRef,
+ };
+@@ -46,6 +52,10 @@ use crate::{
+ 
+ /// Keeps a careless `select *` from copying a whole message table into JS.
+ pub const ROW_LIMIT: usize = 10_000;
++#[cfg(feature = "sqlite")]
++const TIME_LIMIT: Duration = Duration::from_secs(5);
++#[cfg(feature = "sqlite")]
++const SIZE_LIMIT: usize = 64 << 20;
+ 
+ /// One column of one row.
+ #[derive(Serialize)]
+@@ -428,15 +438,48 @@ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreE
+ pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(unix)]
+-   return snapshot::query(database, flags, |conn| execute(conn, sql, args));
++   {
++      let until = Instant::now() + TIME_LIMIT;
++      snapshot::query(database, flags, |conn| {
++         confine(conn, until)?;
++         execute(conn, sql, args)
++      })
++   }
+    #[cfg(not(unix))]
+    {
+-      let conn = Connection::open_with_flags(database, flags)?;
++      let mut conn = Connection::open_with_flags(database, flags)?;
+       let _ = conn.busy_timeout(patience(thread::current().name()));
++      confine(&mut conn, Instant::now() + TIME_LIMIT)?;
+       execute(&conn, sql, args)
+    }
+ }
+ 
++#[cfg(feature = "sqlite")]
++fn confine(conn: &mut Connection, until: Instant) -> Result<(), StoreError> {
++   const STEPS: i32 = 1000;
++   conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
++   conn.set_limit(
++      Limit::SQLITE_LIMIT_LENGTH,
++      i32::try_from(SIZE_LIMIT).unwrap_or(i32::MAX),
++   )?;
++   conn.authorizer(Some(reads))?;
++   conn.progress_handler(STEPS, Some(move || Instant::now() >= until))?;
++   Ok(())
++}
++
++#[cfg(feature = "sqlite")]
++const fn reads(asked: AuthContext<'_>) -> Authorization {
++   match asked.action {
++      AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => Authorization::Allow,
++      AuthAction::Function { function_name }
++         if !function_name.eq_ignore_ascii_case("load_extension") =>
++      {
++         Authorization::Allow
++      },
++      _ => Authorization::Deny,
++   }
++}
++
+ #[cfg(all(feature = "sqlite", not(unix)))]
+ fn patience(thread: Option<&str>) -> Duration {
+    match thread {
+@@ -450,17 +493,32 @@ fn patience(thread: Option<&str>) -> Duration {
+ #[cfg(feature = "sqlite")]
+ fn execute(conn: &Connection, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
++   if !stmt.readonly() {
++      return Err(StoreError::Sql {
++         message: "only SELECT and WITH are allowed".to_owned(),
++      });
++   }
+    let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
+    let col_count = columns.len();
+ 
+    let mut cursor = stmt.query(params_from_iter(args.iter().map(String::as_str)))?;
+    let mut rows = Vec::new();
++   let mut size = 0;
+    while rows.len() < ROW_LIMIT
+       && let Some(row) = cursor.next()?
+    {
+       let mut cells = Vec::with_capacity(col_count);
+       for index in 0..col_count {
+-         let cell = match row.get_ref(index)? {
++         let value = row.get_ref(index)?;
++         if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = value {
++            size += bytes.len();
++         }
++         if size > SIZE_LIMIT {
++            return Err(StoreError::Sql {
++               message: format!("the result is over {} MB", SIZE_LIMIT >> 20),
++            });
++         }
++         let cell = match value {
+             ValueRef::Null => Cell::Null,
+             ValueRef::Integer(value) => Cell::Integer(value),
+             ValueRef::Real(value) => Cell::Float(value),
+@@ -534,6 +592,92 @@ mod tests {
+       let _ = fs::remove_file(&file);
+    }
+ 
++   #[cfg(feature = "sqlite")]
++   #[test]
++   fn a_query_only_reads_the_cache() {
++      let dir = std::env::temp_dir().join(format!("phoenix-only-reads-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&dir);
++      fs::create_dir_all(&dir).unwrap();
++      let (db, other) = (dir.join("cache.sqlite"), dir.join("other.sqlite"));
++      Connection::open(&db)
++         .unwrap()
++         .execute_batch(
++            r#"CREATE TABLE guilds (k TEXT PRIMARY KEY, v BLOB);
++               CREATE TABLE channels (k TEXT PRIMARY KEY, v BLOB);
++               CREATE TABLE members (k TEXT PRIMARY KEY, v BLOB);
++               INSERT INTO guilds VALUES
++                  ('7', '{"roles":[{"id":"1"},{"id":"2"}],"properties":{"owner_id":"3"}}');
++               INSERT INTO channels VALUES ('7:5', '{"id":"5","name":"talk"}'),
++                  ('7:6', '{"id":"6","parent_id":"5"}'), ('7:8', '{"id":"8","parent_id":"6"}');
++               INSERT INTO members VALUES ('7:3', '{"roles":["1"]}');"#,
++         )
++         .unwrap();
++      let path = other.to_string_lossy().into_owned();
++      for (sql, args) in [
++         ("VACUUM INTO ?", vec![path.clone()]),
++         ("EXPLAIN VACUUM INTO ?", vec![path.clone()]),
++         ("ATTACH ? AS other", vec![path.clone()]),
++         ("VACUUM", Vec::new()),
++         ("PRAGMA user_version", Vec::new()),
++         ("PRAGMA temp_store_directory = 'x'", Vec::new()),
++         ("SELECT * FROM pragma_table_info('guilds')", Vec::new()),
++         ("SELECT load_extension(?)", vec![path]),
++         ("INSERT INTO guilds VALUES ('8', '')", Vec::new()),
++         ("WITH gone AS (SELECT '7' AS k) DELETE FROM guilds WHERE k IN gone", Vec::new()),
++         ("CREATE TEMP TABLE mine (k)", Vec::new()),
++         ("BEGIN", Vec::new()),
++         ("SAVEPOINT mine", Vec::new()),
++      ] {
++         assert!(sqlite(&db, sql, &args).is_err(), "{sql}");
++         assert!(!other.exists(), "{sql}");
++      }
++      let read = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) \
++                  SELECT json_extract(role.value, '$.id'), printf('%020d', guilds.k), count(*) FROM \
++                  guilds, json_each(CAST(guilds.v AS TEXT), '$.roles') role, n GROUP BY role.key";
++      let rows = sqlite(&db, read, &[]).unwrap().rows;
++      assert_eq!(rows.len(), 2);
++      assert_eq!(rows[1][0].text(), Some("2"));
++      assert_eq!(rows[1][1].text(), Some("00000000000000000007"));
++      let place = "SELECT json_extract(CAST(c.v AS TEXT), '$.name'), json_extract(CAST(c.v AS \
++                   TEXT), '$.permission_overwrites'), json_extract(CAST(g.v AS TEXT), \
++                   '$.properties.owner_id'), json_extract(CAST(g.v AS TEXT), '$.roles'), \
++                   json_extract(CAST(m.v AS TEXT), '$.roles') FROM channels c LEFT JOIN guilds g \
++                   ON g.k = ?2 LEFT JOIN members m ON m.k = ?2 || ':' || ?3 WHERE c.k LIKE ?1 \
++                   LIMIT 1";
++      let rows = sqlite(&db, place, &["%:5".to_owned(), "7".to_owned(), "3".to_owned()])
++         .unwrap()
++         .rows;
++      assert_eq!(rows[0][0].text(), Some("talk"));
++      assert_eq!(rows[0][2].text(), Some("3"));
++      assert_eq!(rows[0][4].text(), Some(r#"["1"]"#));
++      let under = "WITH RECURSIVE room(id, parent) AS MATERIALIZED (SELECT json_extract(CAST(v AS \
++                   TEXT), '$.id'), json_extract(CAST(v AS TEXT), '$.parent_id') FROM channels), \
++                   under(id) AS (SELECT value FROM json_each(?) UNION SELECT room.id FROM room \
++                   JOIN under ON room.parent = under.id) SELECT id FROM under";
++      let rows = sqlite(&db, under, &[r#"["5"]"#.to_owned()]).unwrap().rows;
++      assert_eq!(rows.len(), 3);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(feature = "sqlite")]
++   #[test]
++   fn a_query_ends_at_its_limits() {
++      let file = std::env::temp_dir().join(format!("phoenix-limits-{}", std::process::id()));
++      let _ = fs::remove_file(&file);
++      let mut conn = Connection::open(&file).unwrap();
++      confine(&mut conn, Instant::now() + Duration::from_millis(50)).unwrap();
++      let endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) \
++                     FROM n";
++      assert!(execute(&conn, endless, &[]).is_err());
++      let large = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9) \
++                   SELECT zeroblob(10000000) FROM n";
++      confine(&mut conn, Instant::now() + TIME_LIMIT).unwrap();
++      assert!(execute(&conn, large, &[]).is_err());
++      assert!(execute(&conn, "SELECT zeroblob(1000000000)", &[]).is_err());
++      drop(conn);
++      let _ = fs::remove_file(&file);
++   }
++
+    #[test]
+    fn database_is_only_ever_the_front_account() {
+       let files = std::env::temp_dir().join(format!("phoenix-store-{}", std::process::id()));
+diff --git a/crates/runtime/src/store/snapshot.rs b/crates/runtime/src/store/snapshot.rs
+index 839a07bd..21731785 100644
+--- a/crates/runtime/src/store/snapshot.rs
++++ b/crates/runtime/src/store/snapshot.rs
+@@ -288,7 +288,7 @@ impl View {
+ pub(super) fn query(
+    database: &Path,
+    flags: OpenFlags,
+-   mut run: impl FnMut(&Connection) -> Result<Rows, StoreError>,
++   mut run: impl FnMut(&mut Connection) -> Result<Rows, StoreError>,
+ ) -> Result<Rows, StoreError> {
+    for delay in [0, 1, 2, 4, 8, 16] {
+       if delay != 0 {
+@@ -300,8 +300,8 @@ pub(super) fn query(
+       let Ok(view) = View::get(database, &before) else {
+          continue;
+       };
+-      let conn = open(view, flags)?;
+-      let result = run(&conn);
++      let mut conn = open(view, flags)?;
++      let result = run(&mut conn);
+       if Version::read(database).is_ok_and(|after| after.keeps(&before)) {
+          return result;
+       }
+@@ -550,14 +550,14 @@ mod tests {
+             .unwrap();
+          read("d");
+          writer.execute_batch("UPDATE data SET v='e';").unwrap();
+-         sqlite(db, "BEGIN", &[]).unwrap();
+-         sqlite(db, "PRAGMA reverse_unordered_selects=ON", &[]).unwrap();
+-         let pragma = sqlite(db, "PRAGMA reverse_unordered_selects", &[]).unwrap();
+-         assert!(matches!(
+-            pragma.first("reverse_unordered_selects"),
+-            Some(Cell::Integer(0))
+-         ));
+-         assert!(sqlite(db, "UPDATE data SET v='bad'", &[]).is_err());
++         for refused in [
++            "BEGIN",
++            "PRAGMA reverse_unordered_selects=ON",
++            "PRAGMA reverse_unordered_selects",
++            "UPDATE data SET v='bad'",
++         ] {
++            assert!(sqlite(db, refused, &[]).is_err(), "{refused}");
++         }
+          read("e");
+       });
+    }

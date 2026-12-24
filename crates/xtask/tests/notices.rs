@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xtask::notices::{Package, allowed, chosen, library, render, shipped, texts};
+use xtask::notices::{Package, allowed, chosen, data, library, render, shipped, texts};
 
 fn known() -> BTreeSet<String> {
     let deny = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../patches/sunbird/deny.toml");
@@ -229,4 +229,31 @@ fn equal_texts_are_printed_once() {
     );
     assert_eq!(text.matches("\r\none\r\n").count(), 1);
     assert!(!text.replace("\r\n", "").contains('\n'));
+}
+
+#[test]
+fn every_code_theme_and_icon_set_has_its_notice() {
+    let code = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plumecord-themes/src/code");
+    let notices = data(&fs::read_to_string(code.join("NOTICE")).unwrap()).unwrap();
+    let themes = fs::read_to_string(code.join("themes.tsv")).unwrap();
+    let listed = |title: &str| {
+        notices.iter().any(|(name, ..)| {
+            name.split_once(" (").is_some_and(|(names, _)| {
+                names
+                    .trim_start_matches("Code themes ")
+                    .trim_start_matches("Code theme ")
+                    .split(", ")
+                    .flat_map(|names| names.split(" and "))
+                    .any(|name| name == title)
+            })
+        })
+    };
+    let missing: Vec<&str> = themes
+        .lines()
+        .filter_map(|line| line.split('\t').nth(1))
+        .filter(|title| !listed(title))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+    assert!(notices.iter().any(|(name, ..)| name.contains("Devicon")));
+    assert!(data(&format!("{}\nNo licence\n\ntext\n", "-".repeat(80))).is_err());
 }

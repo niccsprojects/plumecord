@@ -134,6 +134,25 @@ pub fn plan(inputs: &Inputs<'_>) -> Plan {
     }
 }
 
+pub const MOVED_OFF_NOTICE: &str = "You chose to update Discord before Plumecord supports the new version, so Discord opens without Plumecord until you install a newer Plumecord.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Told {
+    Chosen,
+    Build(Version),
+}
+
+#[must_use]
+pub fn remind(told: Option<Told>, build: &Version, opened: bool) -> (Told, bool) {
+    match told {
+        None => (Told::Chosen, false),
+        Some(Told::Build(seen)) if seen == *build => (Told::Build(seen), false),
+        Some(_) if opened => (Told::Build(build.clone()), true),
+        Some(told) => (told, false),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldState {
     pub channel: String,
@@ -143,6 +162,8 @@ pub struct HoldState {
     pub latest: Option<Latest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_off: Option<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<Told>,
 }
 
 impl HoldState {
@@ -180,6 +201,7 @@ impl HoldState {
         state.moved_off = Some(state.running.clone());
         state.verdict = Verdict::MovedOff;
         state.held = false;
+        state.told = None;
         state.save(home)
     }
 }

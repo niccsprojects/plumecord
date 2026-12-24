@@ -65,8 +65,8 @@ scenario!(icons_in_messages_say_what_they_are, |app| {
             .map(|drawn| drawn.text())
             .collect::<String>()
     };
-    assert_eq!(named(Decoration::AuthorName), "Embedded (Console or Game)");
-    assert_eq!(named(Decoration::MemberName), "Embedded (Console or Game)");
+    assert_eq!(named(Decoration::AuthorName), "Console or game");
+    assert_eq!(named(Decoration::MemberName), "Console or game");
 });
 
 scenario!(a_header_holds_everyones_marks, beside: ["message-logger", "message-latency"], |app| {

@@ -25,10 +25,10 @@ impl Kind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Analytics => "Analytics event",
-            Self::Metrics => "Client metrics",
+            Self::Metrics => "Performance report",
             Self::LinkSent => "Tracker in a link you sent",
             Self::LinkReceived => "Tracker in a link you received",
-            Self::FileName => "Upload name",
+            Self::FileName => "Renamed upload",
         }
     }
 

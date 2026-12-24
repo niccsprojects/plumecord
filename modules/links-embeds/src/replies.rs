@@ -130,7 +130,7 @@ pub fn enable_tooltips() -> Result<(), String> {
         .any(|&(hook, _, place)| decorate(hook.into(), place, 0).is_ok())
         .then_some(())
         .ok_or_else(|| {
-            "links and replies were not found in this Discord build, so they get no tooltip"
+            "links and replies were not found in this Discord version, so they get no tooltip"
                 .to_owned()
         })
 }
@@ -146,11 +146,11 @@ pub fn sync() {
                     Ok(decorator) => held.push((hook, decorator)),
                     Err(_) if hook == Hook::LinkTip => say_once(
                         Level::Warn,
-                        "message tooltips: this Discord build shows none on links",
+                        "message tooltips: this Discord version shows none on links",
                     ),
                     Err(_) => say_once(
                         Level::Warn,
-                        "message tooltips: this Discord build shows none on replies",
+                        "message tooltips: this Discord version shows none on replies",
                     ),
                 }
             } else if !wanted {

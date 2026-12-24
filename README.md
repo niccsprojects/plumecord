@@ -27,10 +27,10 @@ Almost every feature starts off. These things are on from the start, and each ha
 
 | What | Where to turn it off |
 |---|---|
-| Discord opens with Plumecord when you sign in to Windows | General, Start Plumecord on login |
+| Discord opens with Plumecord when you sign in to Windows | General, Start when you sign in |
 | A small helper keeps running and restarts Discord with Plumecord if it opens without it | General, Always start Discord with Plumecord |
-| Discord's own updates wait until Plumecord supports the new version | Updates, Hold Discord updates |
-| Plumecord looks for its own signed updates at each start | General, Auto-update Plumecord on launch |
+| Discord's own updates wait until Plumecord supports the new version | Updates, Wait with Discord updates |
+| Plumecord looks for its own signed updates at each start | General, Update Plumecord automatically |
 | Plumecord has an icon in the system tray | General, Tray icon |
 | The taskbar badge counts only the account you have open | Notifications & Pings, Open account badge |
 
@@ -42,7 +42,7 @@ If a Discord version is not supported yet, Discord starts without Plumecord and 
 
 1. Uninstall Plumecord in Windows Settings under Installed apps
 2. Let it close Discord if it asks
-3. Choose No when it asks whether to keep your settings, plugins and themes
+3. Choose No when it asks whether to keep your settings, plugins and themes. Yes also keeps the messages Message Logger saved and your saved logins
 4. Unpin Plumecord from the taskbar if you pinned it
 5. Delete `plumecord-uninstall-*.exe` in `%TEMP%`, a copy of the uninstaller that can't delete itself
 
@@ -64,7 +64,7 @@ Plumecord can read your Vencord, Equicord, Vesktop or Equibop settings and turn 
 
 ## Bugs
 
-Open an [issue](https://github.com/niccsprojects/plumecord/issues). First check that the bug is gone when Discord runs without Plumecord, and don't report it to Discord otherwise. Logs can contain user IDs and your Windows user name, so read them before you post them. Security problems go to [SECURITY.md](SECURITY.md).
+Open an [issue](https://github.com/niccsprojects/plumecord/issues). First check that the bug is gone when Discord runs without Plumecord, and don't report it to Discord otherwise. The `/debug` command copies the recent log and your versions to your clipboard. Logs can contain user IDs, names of files and your Windows user name, so read them before you post them. Security problems go to [SECURITY.md](SECURITY.md).
 
 ## Building
 

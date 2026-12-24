@@ -490,10 +490,7 @@ fn errors_never_quote_content() {
             host: "a.dev".to_owned()
         }
     );
-    assert_eq!(
-        failed.to_string(),
-        "Could not download the theme from a.dev"
-    );
+    assert_eq!(failed.to_string(), "Couldn't download the theme from a.dev");
     for body in [
         format!("plumecord-theme = 1\nname = \"{secret}\n"),
         format!("plumecord-theme = 9\nname = \"{secret}\"\n"),

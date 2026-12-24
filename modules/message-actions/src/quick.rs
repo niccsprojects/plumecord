@@ -25,7 +25,7 @@ pub fn settings() -> Vec<Spec> {
     vec![Spec {
         key: PING.to_owned(),
         title: "Ping when replying".to_owned(),
-        description: Some("For replies you start with the keys".to_owned()),
+        description: Some("For replies you start with Ctrl and the arrow keys".to_owned()),
         kind: Kind::Select(Select {
             options: vec![
                 pick("default", "As Discord does"),
@@ -39,18 +39,18 @@ pub fn settings() -> Vec<Spec> {
 
 pub fn all_buttons() -> Result<Switch, Unavailable> {
     take("show-all-message-buttons").map_err(|_| {
-        Unavailable::from("the buttons over messages were not found in this Discord build")
+        Unavailable::from("the buttons over messages were not found in this Discord version")
     })
 }
 
 pub fn pin_at_once() -> Result<Switch, Unavailable> {
     take("skip-pin-confirm")
-        .map_err(|_| Unavailable::from("pinning was not found in this Discord build, so it asks"))
+        .map_err(|_| Unavailable::from("pinning was not found in this Discord version, so it asks"))
 }
 
 pub fn reply_keys() -> Result<Switch, Unavailable> {
     take("quick-reply").map_err(|_| {
-        Unavailable::from("replying with the keys was not found in this Discord build")
+        Unavailable::from("replying with the keys was not found in this Discord version")
     })
 }
 

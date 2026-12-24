@@ -139,7 +139,7 @@ pub fn settings() -> Vec<Spec> {
             kind: Kind::Select(Select {
                 options: vec![
                     choice("never", "Never"),
-                    choice("prefer", "If it shows everything"),
+                    choice("prefer", "When nothing gets left out"),
                     choice("always", "Always"),
                 ],
                 default: "never".to_owned(),
@@ -147,8 +147,8 @@ pub fn settings() -> Vec<Spec> {
         },
         Spec {
             key: LIST_MODE.to_owned(),
-            title: "ID list".to_owned(),
-            description: Some("What happens to links from the people and places below".to_owned()),
+            title: "Servers, channels and people below".to_owned(),
+            description: Some("What happens to links to their messages".to_owned()),
             kind: Kind::Select(Select {
                 options: vec![
                     choice("blacklist", "Never preview them"),
@@ -188,7 +188,7 @@ pub fn sync() {
                 Ok(rows) => ROWS.set(Some(rows)),
                 Err(_) => say_once(
                     Level::Info,
-                    "message links: this Discord build draws no messages elsewhere, they show as text",
+                    "message links: this Discord version draws no messages elsewhere, they show as text",
                 ),
             }
         }
@@ -264,7 +264,7 @@ fn hooks() -> Result<Hooks, String> {
     .map(|(hook, event)| intercept(hook.into(), event.name(), all))
     .collect::<Result<Vec<_>, _>>()
     .map_err(
-        |_| "this Discord build does not hand out messages, so links and replies stay as they are",
+        |_| "this Discord version does not hand out messages, so links and replies stay as they are",
     )?;
     Ok(Hooks {
         _events: events,

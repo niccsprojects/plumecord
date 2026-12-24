@@ -56,7 +56,7 @@ const fn name(client: Client) -> &'static str {
         Client::Desktop => "Desktop",
         Client::Web => "Web",
         Client::Mobile => "Mobile",
-        Client::Embedded => "Embedded (Console or Game)",
+        Client::Embedded => "Console or game",
         Client::Vr => "VR",
     }
 }
@@ -228,7 +228,7 @@ pub fn enable() -> Result<(), String> {
         match subscribe(hook.into(), event, all) {
             Ok(subscription) => events.push(subscription),
             Err(err) if event == Event::PresenceUpdate.name() => {
-                return Err(format!("this Discord build shares no statuses ({err:?})"));
+                return Err(format!("this Discord version shares no statuses ({err:?})"));
             }
             Err(err) => write(
                 Level::Warn,

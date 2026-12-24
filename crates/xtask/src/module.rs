@@ -103,15 +103,34 @@ pub fn refuse_sends(index: &Index, modules: &Path) -> Result<(), XtaskError> {
                 src.display()
             )));
         }
-        for path in rust_files(&src) {
-            let text = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
-            if let Some(token) = sends(&text).into_iter().next() {
-                return Err(XtaskError::ModuleSends {
-                    module: id.to_owned(),
-                    file: path.display().to_string(),
-                    token,
-                });
-            }
+        refuse_sending(id, &src, |_| true)?;
+    }
+    for module in &index.modules {
+        if module.toggles.iter().any(|toggle| {
+            toggle.intercept_only
+                && toggle.status == Status::Shipped
+                && toggle.backend == Backend::Module
+        }) {
+            let id = module.id.as_str();
+            refuse_sending(id, &modules.join(id).join("src"), |token| token != "http::")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse_sending(
+    id: &str,
+    src: &Path,
+    counts: impl Fn(&str) -> bool,
+) -> Result<(), XtaskError> {
+    for path in rust_files(src) {
+        let text = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
+        if let Some(token) = sends(&text).into_iter().find(|token| counts(token)) {
+            return Err(XtaskError::ModuleSends {
+                module: id.to_owned(),
+                file: path.display().to_string(),
+                token,
+            });
         }
     }
     Ok(())

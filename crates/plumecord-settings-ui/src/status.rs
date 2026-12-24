@@ -31,7 +31,7 @@ pub fn update_line(status: &Status, installed: &str) -> String {
         },
         UpdateOutcome::Off => format!("Plumecord {installed}, updates are off"),
         UpdateOutcome::Unpinned => {
-            format!("Plumecord {installed}, this build does not check for updates")
+            format!("Plumecord {installed}, this version does not check for updates")
         }
         UpdateOutcome::Unchecked if status.detail == UPDATES_BY_SETUP => {
             format!("Plumecord {installed}. {UPDATES_BY_SETUP}")
@@ -41,7 +41,7 @@ pub fn update_line(status: &Status, installed: &str) -> String {
 }
 
 fn not_checked(installed: &str) -> String {
-    format!("Plumecord {installed}, updates were not checked on this start")
+    format!("Plumecord {installed}, updates were not checked this time")
 }
 
 #[must_use]
@@ -97,7 +97,7 @@ pub fn hold_line(state: &HoldState) -> String {
         |newest| format!("Discord {newest} waits until Plumecord supports it"),
     );
     match state.verdict {
-        Verdict::Off => "Not held. Discord updates itself as usual".to_owned(),
+        Verdict::Off => "Discord updates itself as usual".to_owned(),
         Verdict::MovedOff => {
             let target = state
                 .latest
@@ -106,27 +106,27 @@ pub fn hold_line(state: &HoldState) -> String {
                 .filter(|newest| *newest > running)
                 .unwrap_or(running);
             if state.moved_off.as_ref().is_some_and(|left| target <= left) {
-                "Moved off Plumecord until it supports a newer Discord build".to_owned()
+                "Running without Plumecord until it supports a newer Discord".to_owned()
             } else {
-                format!("Moved off Plumecord until it supports Discord {target}")
+                format!("Running without Plumecord until it supports Discord {target}")
             }
         }
         Verdict::Supported => state.newer().map_or_else(
-            || "Plumecord supports Discord's newest build, so Discord updates itself".to_owned(),
+            || "Plumecord supports the newest Discord, so Discord updates itself".to_owned(),
             |newest| format!("Plumecord supports Discord {newest}, so Discord updates itself"),
         ),
         Verdict::Holding | Verdict::Expired if !state.held => {
-            "Not held on this start, because Discord runs without Plumecord".to_owned()
+            "Discord runs without Plumecord and updates itself this time".to_owned()
         }
         Verdict::Expired => format!("Discord {running} has expired. {waits}"),
         Verdict::Holding => state.newer().map_or_else(
             || {
                 format!(
-                    "Discord {running} is the newest build. Newer builds wait until Plumecord supports them"
+                    "Discord {running} is the newest. Newer ones wait until Plumecord supports them"
                 )
             },
             |newest| {
-                format!("Held at Discord {running}. Discord {newest} waits until Plumecord supports it")
+                format!("Staying on Discord {running}. Discord {newest} waits until Plumecord supports it")
             },
         ),
     }

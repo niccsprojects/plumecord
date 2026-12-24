@@ -36,6 +36,8 @@ const SETTINGS: usize = 7;
 const CORE: usize = 8;
 const THEMES: usize = 9;
 
+const LATER_NOTE: &str = "Plumecord asks you about each one when it arrives";
+
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
     pub index: &'a Index,
@@ -61,6 +63,7 @@ pub struct Pending {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
     pub title: &'static str,
+    pub note: Option<&'static str>,
     pub lines: Vec<String>,
 }
 
@@ -72,6 +75,27 @@ pub struct Plan {
     pub settings: BTreeMap<String, BTreeMap<String, Chosen>>,
     pub pending: Pending,
     pub report: Vec<Section>,
+}
+
+fn letters(name: &str) -> String {
+    name.chars()
+        .filter(|letter| letter.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn label(title: &str, originals: &[&str]) -> String {
+    let same = letters(title);
+    let others: Vec<&str> = originals
+        .iter()
+        .copied()
+        .filter(|name| letters(name) != same)
+        .collect();
+    if others.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title} ({})", others.join(", "))
+    }
 }
 
 struct Draft<'a> {
@@ -86,32 +110,37 @@ impl Draft<'_> {
         self.setup.plugins.get(name).is_some_and(|plugin| plugin.on)
     }
 
-    fn planned(&mut self, module: &Module, toggle: &Toggle, present: Vec<&str>) {
+    fn lit<'a>(&self, present: &[&'a str]) -> Vec<&'a str> {
+        present
+            .iter()
+            .copied()
+            .filter(|name| self.on(name))
+            .collect()
+    }
+
+    fn planned(&mut self, toggle: &Toggle, present: Vec<&str>) {
+        let lit = self.lit(&present);
+        if !lit.is_empty() {
+            let place = label(&toggle.title, &lit);
+            self.lines[LATER].push(match toggle.shows.trim().trim_end_matches('.') {
+                "" => place,
+                why => format!("{place}: {why}"),
+            });
+        }
         for name in present {
-            let plugin = &self.setup.plugins[name];
-            if plugin.on {
-                let why = match toggle.shows.trim() {
-                    "" => String::new(),
-                    why => format!(". {why}"),
-                };
-                self.lines[LATER].push(format!(
-                    "{name} ({}), Plumecord asks you once it arrives{why}",
-                    module.name
-                ));
-            }
             self.plan
                 .pending
                 .plugins
-                .insert(name.to_owned(), plugin.clone());
+                .insert(name.to_owned(), self.setup.plugins[name].clone());
         }
     }
 
-    fn native(&mut self, module: &Module, toggle: &Toggle, present: &[&str]) {
-        if present.iter().any(|name| self.on(name)) {
+    fn native(&mut self, toggle: &Toggle, present: &[&str]) {
+        let lit = self.lit(present);
+        if !lit.is_empty() {
             self.lines[NATIVE].push(format!(
-                "{} ({}): {}",
-                toggle.title,
-                module.name,
+                "{}: {}",
+                label(&toggle.title, &lit),
                 toggle.shows.trim().trim_end_matches('.')
             ));
         }
@@ -122,11 +151,15 @@ impl Draft<'_> {
         module: &Module,
         toggle: &Toggle,
         row: &ToggleRow,
-        lit: Option<&str>,
+        present: &[&str],
         lifted: bool,
     ) {
-        let wanted = lit.is_some() || lifted;
-        let place = format!("{} ({})", toggle.title, module.name);
+        let mut lit = self.lit(present);
+        if lit.is_empty() && lifted {
+            lit.push(ENHANCED);
+        }
+        let wanted = !lit.is_empty();
+        let place = label(&toggle.title, if wanted { &lit } else { present });
         let change = Change {
             module: module.id.clone(),
             toggle: toggle.id.clone(),
@@ -139,10 +172,7 @@ impl Draft<'_> {
             return;
         }
         if wanted {
-            self.lines[ON].push(match lit {
-                Some(name) if name != toggle.id.as_str() => format!("{name} becomes {place}"),
-                _ => place,
-            });
+            self.lines[ON].push(place);
         } else if row.enabled {
             self.lines[OFF].push(place);
         }
@@ -184,9 +214,9 @@ impl Draft<'_> {
             if is_internal(name) {
                 internal += 1;
             } else {
-                self.lines[MISSING].push(format!(
-                    "{name}: {}",
-                    reason(name).unwrap_or("no Plumecord equivalent yet")
+                self.lines[MISSING].push(reason(name).map_or_else(
+                    || name.clone(),
+                    |why| format!("{name}: {}", why.trim_start_matches("Not in Plumecord, ")),
                 ));
             }
         }
@@ -267,11 +297,11 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
                 .collect();
             match toggle.status {
                 Status::Planned => {
-                    draft.planned(module, toggle, present);
+                    draft.planned(toggle, present);
                     continue;
                 }
                 Status::Native => {
-                    draft.native(module, toggle, &present);
+                    draft.native(toggle, &present);
                     continue;
                 }
                 Status::Shipped => {}
@@ -289,11 +319,11 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
                 _ => None,
             };
             if let Some(why) = left {
-                draft.lines[LEFT].push(format!("{}: {why}", toggle.title));
+                draft.lines[LEFT].push(format!("{}: {why}", label(&toggle.title, &present)));
                 continue;
             }
+            draft.switch(module, toggle, row, &present, lifted);
             let lit = present.iter().copied().find(|name| draft.on(name));
-            draft.switch(module, toggle, row, lit, lifted);
             if let Some(supplier) = lit.or_else(|| present.first().copied()) {
                 draft.settings(module, toggle, &present, supplier);
             }
@@ -306,8 +336,13 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
     plan.report = TITLES
         .into_iter()
         .zip(draft.lines)
-        .filter(|(_, lines)| !lines.is_empty())
-        .map(|(title, lines)| Section { title, lines })
+        .enumerate()
+        .filter(|(_, (_, lines))| !lines.is_empty())
+        .map(|(at, (title, lines))| Section {
+            title,
+            note: (at == LATER).then_some(LATER_NOTE),
+            lines,
+        })
         .collect();
     plan
 }
@@ -345,7 +380,12 @@ pub fn keep(
         }
         chosen => Some(chosen),
     };
-    if let Some(chosen) = chosen {
+    let Some(chosen) = chosen else {
+        return;
+    };
+    if rule.is_some_and(|rule| rule.older) {
+        settings.entry(to).or_insert(chosen);
+    } else {
         settings.insert(to, chosen);
     }
 }
@@ -380,6 +420,10 @@ pub fn render(report: &[Section]) -> String {
         .iter()
         .map(|section| {
             let mut block = format!("## {}\n", section.title);
+            if let Some(note) = section.note {
+                block.push_str(note);
+                block.push_str("\n\n");
+            }
             for line in &section.lines {
                 block.push_str("- ");
                 block.push_str(line);

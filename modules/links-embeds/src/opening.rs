@@ -33,7 +33,7 @@ const TITLES: [&str; APPS.len()] = [
     "Telegram",
 ];
 const NO_LINKS: &str =
-    "what a pressed link does was not found in this Discord build, so links open as before";
+    "what a pressed link does was not found in this Discord version, so links open as before";
 
 thread_local! {
     static PROGRAMS: Cell<bool> = const { Cell::new(false) };
@@ -72,19 +72,12 @@ pub fn settings() -> Vec<Spec> {
     let mut specs = APPS
         .iter()
         .zip(TITLES)
-        .map(|(app, title)| {
-            switch(
-                app,
-                title,
-                &format!("Open links to {title} in its app"),
-                true,
-            )
-        })
+        .map(|(app, title)| switch(app, title, &format!("Open {title} links in the app"), true))
         .collect::<Vec<_>>();
     specs.push(switch(
         DOMAIN,
         "Websites",
-        "Any website opens at once, links to programs still ask",
+        "Any website opens without asking, programs still ask",
         true,
     ));
     let programs = take(PROGRAMS_SWITCH).is_ok();
@@ -95,38 +88,43 @@ pub fn settings() -> Vec<Spec> {
         if programs {
             "Files that can harm your PC download at once. Needs Websites"
         } else {
-            "Not available on this Discord build, programs always ask"
+            "Not available on this Discord version, programs always ask"
         },
         false,
     ));
     specs.push(Spec {
         key: ENGINE.to_owned(),
         title: "Search engine".to_owned(),
-        description: Some("One for the row itself, or a menu with all of them".to_owned()),
+        description: Some("Used by Search Text in the right-click menu".to_owned()),
         kind: Kind::Select(Select {
-            options: [choice(OFF, "Menu with all"), choice(CUSTOM, "My own")]
-                .into_iter()
-                .chain(ENGINES.iter().map(|engine| choice(engine, engine)))
-                .collect(),
+            options: [
+                choice(OFF, "Choose each time"),
+                choice(CUSTOM, "My own engine"),
+            ]
+            .into_iter()
+            .chain(ENGINES.iter().map(|engine| choice(engine, engine)))
+            .collect(),
             default: OFF.to_owned(),
         }),
     });
     specs.push(Spec {
         key: ENGINE_NAME.to_owned(),
         title: "Name of my own engine".to_owned(),
-        description: Some("Without one it goes by its website".to_owned()),
+        description: Some("When empty, the menu shows its website".to_owned()),
         kind: Kind::Text(String::new()),
     });
     specs.push(Spec {
         key: ENGINE_ADDRESS.to_owned(),
-        title: "My own address".to_owned(),
-        description: Some("Starts with https, the text goes at its end or at %s".to_owned()),
+        title: "Address of my own engine".to_owned(),
+        description: Some("Starts with https://. Your text goes to %s, or to the end".to_owned()),
         kind: Kind::Text(String::new()),
     });
     specs.push(Spec {
         key: PATTERNS.to_owned(),
-        title: "URL patterns".to_owned(),
-        description: Some("A * stands for anything, the first pattern that fits counts".to_owned()),
+        title: "Websites and colors".to_owned(),
+        description: Some(
+            "One per line, like *.example.com #ff5555. The first match counts".to_owned(),
+        ),
         kind: Kind::Multiline(String::new()),
     });
     specs.push(switch(
@@ -238,15 +236,15 @@ pub fn enable(toggle: Toggle) -> Result<(), &'static str> {
         Toggle::AlwaysTrust => ("skip-link-warning", NO_LINKS),
         Toggle::ReplaceGoogleSearch => (
             "search-engine-duckduckgo",
-            "Search with Google was not found in this Discord build, so it stays",
+            "Search with Google was not found in this Discord version, so it stays",
         ),
         Toggle::ReplyTimestamp => (
             "reply-timestamps",
-            "the line above a reply was not found in this Discord build, so it shows no time",
+            "the line above a reply was not found in this Discord version, so it shows no time",
         ),
         Toggle::UrlHighlighter => (
             "link-color-ffffff-example.com",
-            "links in messages were not found in this Discord build, so they keep their color",
+            "links in messages were not found in this Discord version, so they keep their color",
         ),
         _ => return Ok(()),
     };

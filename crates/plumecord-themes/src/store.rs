@@ -160,7 +160,7 @@ pub enum StoreError {
     Malformed,
     #[error("This is a GitHub page. Open the file there, press Raw and use that link")]
     GitHubPage,
-    #[error("Could not download the theme from {host}")]
+    #[error("Couldn't download the theme from {host}")]
     Download { host: String },
     #[error("This is a Vencord theme. Plumecord can't use Vencord themes, pick a Plumecord theme")]
     Vencord,
@@ -174,7 +174,7 @@ pub enum StoreError {
     BuiltIn,
     #[error("This theme is gone from Plumecord's themes folder")]
     Missing,
-    #[error("Could not save the theme")]
+    #[error("Couldn't save the theme")]
     Save,
     #[error("The file is there but can't be opened")]
     Unreadable,

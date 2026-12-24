@@ -94,7 +94,7 @@ enum Held {
 const GAP_MS: u64 = 1_000;
 const MOST_PEOPLE: usize = 2_000;
 const MOST_LINKS: usize = 32;
-const NO_MENU: &str = "the menu on a person was not found in this Discord build";
+const NO_MENU: &str = "the menu on a person was not found in this Discord version";
 const GONE: &str = "That link is no longer there";
 const FAILED: &str = "Couldn't get the link from Discord";
 
@@ -156,7 +156,7 @@ fn drawn_row(hook: Hook, label: &str, icon: Icon) -> Result<Action, String> {
         children: Vec::new(),
     };
     add_message_action(hook.into(), &action)
-        .map_err(|_| "the message menu was not found in this Discord build".to_owned())
+        .map_err(|_| "the message menu was not found in this Discord version".to_owned())
 }
 
 fn clicked(json: &Json) -> Option<(String, bool)> {
@@ -234,8 +234,10 @@ fn presences() -> Result<Vec<Subscription>, Unavailable> {
         guild: None,
         author: None,
     };
-    let presence = subscribe(Hook::Presence.into(), Event::PresenceUpdate.name(), all)
-        .map_err(|_| Unavailable::from("this Discord build does not say what people are doing"))?;
+    let presence =
+        subscribe(Hook::Presence.into(), Event::PresenceUpdate.name(), all).map_err(|_| {
+            Unavailable::from("this Discord version does not say what people are doing")
+        })?;
     let mut held = vec![presence];
     for (hook, event) in [
         (Hook::Friends, Event::ReadySupplemental.name()),
@@ -264,7 +266,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             .map_err(Unavailable),
         Toggle::FullSearchContext => take("full-search-context").map(Held::Switch).map_err(|_| {
             Unavailable::from(
-                "the menu of search results was not found in this Discord build, so it stays short",
+                "the menu of search results was not found in this Discord version, so it stays short",
             )
         }),
         Toggle::CopyUserMention => {

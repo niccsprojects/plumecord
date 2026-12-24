@@ -43,7 +43,7 @@ thread_local! {
 }
 
 pub fn jumps() -> Result<Switch, String> {
-    take("jump-links").map_err(|_| "Plumecord can't open a chat in this Discord build".to_owned())
+    take("jump-links").map_err(|_| "Plumecord can't open a chat in this Discord version".to_owned())
 }
 
 pub fn groups_row(tag: u32) -> Result<Action, String> {
@@ -61,7 +61,7 @@ pub fn groups_row(tag: u32) -> Result<Action, String> {
             children: Vec::new(),
         },
     )
-    .map_err(|_| "the menu of people was not found in this Discord build".to_owned())
+    .map_err(|_| "the menu of people was not found in this Discord version".to_owned())
 }
 
 pub fn groups_shown(user: u64) -> bool {

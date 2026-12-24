@@ -18,8 +18,8 @@ use crate::sunbird::plugin::ui::{
 use sunbird_sdk::Slot;
 
 use crate::clearing::forget_all;
-use crate::times;
 use crate::rules::{CAPS, Key, PAGE, Query, Subject, Tab, in_tab, matches, parse_query, shown};
+use crate::times;
 use crate::{
     Entry, Hook, InGuild, Kept, NAMES, Names, Options, PER_PAGE, SHOW_BUTTON, SORT_NEWEST, STATE,
     Toggle, cell_text, confirm_clear, excluded_entry, files, has_history, host, kept_rows, last_at,
@@ -100,7 +100,7 @@ pub fn entry_points() -> Result<EntryPoints, String> {
     show_button();
     let menus = menus::offer();
     if menus.is_empty() && BUTTON.with_borrow(Option::is_none) {
-        return Err("This Discord build has no place for the Message log button".to_owned());
+        return Err("This Discord version has no place for the Message log button".to_owned());
     }
     Ok(EntryPoints {
         _menus: menus,

@@ -914,7 +914,7 @@ scenario!(
         assert!(described().starts_with("Files that can harm your PC"));
         app.refuse("skip-file-warning");
         app.restart();
-        assert!(described().starts_with("Not available on this Discord build"));
+        assert!(described().starts_with("Not available on this Discord version"));
         app.setting("AlwaysTrust").switch(true);
         app.setting("file").switch(true);
         assert_eq!(app.tweaks(), links(&["skip-link-warning"]));

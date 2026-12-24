@@ -19,7 +19,7 @@ const EVERY_TYPE: &str = "downloadAllFileTypes";
 const SHOW_FOLDER: &str = "openFileAfterExport";
 pub const COPY_FRIENDS: &str = "copyFriendsList";
 const LIMIT_HEADER: &str = "plumecord-limit";
-const NO_MENU: &str = "the message menu was not found in this Discord build";
+const NO_MENU: &str = "the message menu was not found in this Discord version";
 const NO_DIALOG: &str = "Plumecord can't ask where to save a file on this system";
 const NOT_DOWNLOADED: &str = "This file could not be downloaded";
 const NO_FRIENDS: &str = "Discord has no friends list on this PC right now";
@@ -49,9 +49,7 @@ pub fn settings() -> Vec<Spec> {
         Spec {
             key: EVERY_TYPE.to_owned(),
             title: "Every file type".to_owned(),
-            description: Some(
-                "Other files too, only if you trust the people you talk to".to_owned(),
-            ),
+            description: Some("Only turn this on if you trust the people you talk to".to_owned()),
             kind: Kind::Switch(SwitchSpec {
                 default: false,
                 holds: None,
@@ -96,7 +94,11 @@ fn saving(hook: Hook, row: &MessageAction, what: &str) -> Result<(Action, Switch
 }
 
 pub fn export_row() -> Result<(Action, Switch), Unavailable> {
-    saving(Hook::Export, &row("Export Message", Some("Paper")), "message")
+    saving(
+        Hook::Export,
+        &row("Export Message", Some("Paper")),
+        "message",
+    )
 }
 
 pub fn download_row() -> Result<(Action, Switch, Option<Switch>), Unavailable> {
@@ -109,7 +111,7 @@ pub fn copy_button() -> Result<CopyButton, Unavailable> {
     let row = self::row("Copy File Contents", Some("Copy"));
     let action = add_message_action(Hook::CopyFile.into(), &row).map_err(|_| {
         Unavailable::from(
-            "neither the file attachments nor the message menu was found in this Discord build",
+            "neither the file attachments nor the message menu was found in this Discord version",
         )
     })?;
     let placed = in_preview(Hook::CopyFile);
@@ -255,9 +257,9 @@ pub async fn copy_friends() {
     }
     copy(&contact_list(&contacts));
     match listed.count() - contacts.len() {
-        0 => toast("Contacts copied to clipboard"),
+        0 => toast("Friends list copied"),
         unknown => toast(&format!(
-            "Contacts copied to clipboard, {unknown} without a known name left out"
+            "Friends list copied, {unknown} without a known name left out"
         )),
     }
 }

@@ -61,7 +61,7 @@ const SWITCHES: [(&str, &str, &str, bool); 7] = [
     (
         OFFLINE,
         "What happened while Discord was closed",
-        "Compares with the last time, right after Discord starts",
+        "Tells you right after Discord starts",
         true,
     ),
     (
@@ -218,7 +218,7 @@ fn save(account: u64, known: &Known) {
 }
 
 pub fn hooks() -> Result<Hooks, String> {
-    let refused = |_| "this Discord build does not say when somebody removes you".to_owned();
+    let refused = |_| "this Discord version does not say when somebody removes you".to_owned();
     let all = Filter {
         channel: None,
         guild: None,

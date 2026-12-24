@@ -107,17 +107,17 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::ShikiCodeblocks => (
             Some(look),
             format!("code-theme-{}-{}-{}", look.theme, look.opacity, look.icons),
-            "code blocks were not found in this Discord build, so they stay as they are",
+            "code blocks were not found in this Discord version, so they stay as they are",
         ),
         Toggle::DontRoundMyTimestamps => (
             None,
             "whole-relative-times".to_owned(),
-            "relative times were not found in this Discord build, so they stay rounded",
+            "relative times were not found in this Discord version, so they stay rounded",
         ),
         Toggle::FixCodeblockGap => (
             None,
             "no-code-block-gap".to_owned(),
-            "code blocks were not found in this Discord build, so the gap stays",
+            "code blocks were not found in this Discord version, so the gap stays",
         ),
     };
     take(&name)

@@ -67,11 +67,11 @@ fn update_line_for_each_outcome() {
     );
     assert_eq!(
         update_line(&status("unpinned", "inject"), "0.2.0"),
-        "Plumecord 0.2.0, this build does not check for updates"
+        "Plumecord 0.2.0, this version does not check for updates"
     );
     assert_eq!(
         update_line(&status("unchecked", "inject"), "0.2.0"),
-        "Plumecord 0.2.0, updates were not checked on this start"
+        "Plumecord 0.2.0, updates were not checked this time"
     );
     for outcome in [
         "current",
@@ -107,7 +107,7 @@ fn a_missing_update_address_does_not_look_like_a_fault() {
     UPDATES_BY_SETUP.clone_into(&mut unchecked.detail);
     assert_eq!(
         update_line(&unchecked, "0.2.0"),
-        "Plumecord 0.2.0. New versions come as a setup for now"
+        "Plumecord 0.2.0. New versions come as a setup file for now"
     );
     assert!(by_setup(Some(&unchecked)));
     assert!(!by_setup(Some(&status("unchecked", "inject"))));
@@ -120,7 +120,7 @@ fn a_start_without_internet_does_not_look_like_a_fault() {
     UPDATE_CHECK_FAILED.clone_into(&mut offline.detail);
     assert_eq!(
         update_line(&offline, "0.2.0"),
-        "Plumecord 0.2.0, updates were not checked on this start"
+        "Plumecord 0.2.0, updates were not checked this time"
     );
 }
 
@@ -157,7 +157,7 @@ fn failed_update_shows_no_raw_error() {
     for raw in [
         "",
         "network unreachable",
-        "Could not reach the update server.\n\nDetails: dns",
+        "Couldn't reach the update server.\n\nDetails: dns",
         "The update was rolled back: os error 5 at C:\\Users\\someone",
         " The update was rolled back",
     ] {
@@ -208,15 +208,15 @@ fn held(verdict: &str, held: bool, latest: Option<&str>) -> HoldState {
 fn the_hold_line_says_what_is_held_and_what_waits() {
     assert_eq!(
         hold_line(&held("holding", true, Some("2.0.101700"))),
-        "Held at Discord 2.0.101652. Discord 2.0.101700 waits until Plumecord supports it"
+        "Staying on Discord 2.0.101652. Discord 2.0.101700 waits until Plumecord supports it"
     );
     assert_eq!(
         hold_line(&held("holding", true, Some("2.0.101652"))),
-        "Discord 2.0.101652 is the newest build. Newer builds wait until Plumecord supports them"
+        "Discord 2.0.101652 is the newest. Newer ones wait until Plumecord supports them"
     );
     assert_eq!(
         hold_line(&held("holding", true, None)),
-        "Discord 2.0.101652 is the newest build. Newer builds wait until Plumecord supports them"
+        "Discord 2.0.101652 is the newest. Newer ones wait until Plumecord supports them"
     );
     assert_eq!(
         hold_line(&held("supported", false, Some("2.0.101700"))),
@@ -228,18 +228,18 @@ fn the_hold_line_says_what_is_held_and_what_waits() {
     );
     assert_eq!(
         hold_line(&held("holding", false, Some("2.0.101700"))),
-        "Not held on this start, because Discord runs without Plumecord"
+        "Discord runs without Plumecord and updates itself this time"
     );
     let mut moved = held("moved-off", false, Some("2.0.101700"));
     moved.moved_off = Some(moved.running.clone());
     assert_eq!(
         hold_line(&moved),
-        "Moved off Plumecord until it supports Discord 2.0.101700"
+        "Running without Plumecord until it supports Discord 2.0.101700"
     );
     moved.latest = None;
     assert_eq!(
         hold_line(&moved),
-        "Moved off Plumecord until it supports a newer Discord build"
+        "Running without Plumecord until it supports a newer Discord"
     );
     for (verdict, on) in [
         ("off", false),

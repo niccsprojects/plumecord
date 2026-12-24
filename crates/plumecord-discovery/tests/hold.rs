@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plumecord_discovery::hold::{
-    self, HoldState, Inputs, Latest, Plan, Verdict, parse_latest, plan, still_moved_off,
+    self, HoldState, Inputs, Latest, Plan, Told, Verdict, parse_latest, plan, remind,
+    still_moved_off,
 };
 use plumecord_discovery::{DiscordChannel, find_installs, installed_builds};
 use semver::Version;
@@ -197,6 +198,24 @@ fn moving_off_lasts_until_a_release_lists_a_newer_running_build() {
 }
 
 #[test]
+fn a_later_plain_start_says_why_once_for_each_discord_build() {
+    let start = |told, build, opened| remind(told, &v(build), opened);
+    let (told, now) = start(None, 102_170, true);
+    assert_eq!((&told, now), (&Told::Chosen, false), "he just chose it");
+    let (told, now) = start(Some(told), 102_170, false);
+    assert_eq!((&told, now), (&Told::Chosen, false), "nobody opened it");
+    let (told, now) = start(Some(told), 102_170, true);
+    assert!(now);
+    let (told, now) = start(Some(told), 102_170, true);
+    assert!(!now, "he knows");
+    let (told, now) = start(Some(told), 102_300, false);
+    assert!(!now);
+    let (told, now) = start(Some(told), 102_300, true);
+    assert!(now && told == Told::Build(v(102_300)));
+    assert!(!hold::MOVED_OFF_NOTICE.contains([':', '\u{2014}', '\n']));
+}
+
+#[test]
 fn the_notice_waits_on_a_held_newer_or_expired_build() {
     let mut state = HoldState {
         channel: "stable".to_owned(),
@@ -205,6 +224,7 @@ fn the_notice_waits_on_a_held_newer_or_expired_build() {
         held: true,
         latest: Some(latest(101_700)),
         moved_off: None,
+        told: None,
     };
     assert_eq!(state.newer(), Some(&v(101_700)));
     assert!(state.waiting());

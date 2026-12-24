@@ -83,6 +83,7 @@ fn example() -> Toggle {
         grants: None,
         settings: Vec::new(),
         outside_service: true,
+        intercept_only: false,
         import: BTreeMap::new(),
     }
 }
@@ -234,6 +235,7 @@ fn planned(entry: &Value, grants: &BTreeSet<Grant>) -> Option<Toggle> {
         grants: None,
         settings: Vec::new(),
         outside_service: true,
+        intercept_only: false,
         import: BTreeMap::new(),
     })
 }
@@ -270,6 +272,7 @@ fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, X
         grants: None,
         settings: Vec::new(),
         outside_service: true,
+        intercept_only: false,
         import: BTreeMap::new(),
     }))
 }

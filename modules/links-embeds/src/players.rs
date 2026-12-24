@@ -27,8 +27,8 @@ const YOUTUBE: [Part; 2] = [
     Part {
         key: "fixBlockedEmbeds",
         switch: "youtube-unblock",
-        title: "Restore blocked videos",
-        description: "Plays videos their owner blocks in Discord, for example UMG",
+        title: "Play blocked videos",
+        description: "Videos whose owner doesn't allow them in Discord",
     },
 ];
 
@@ -52,7 +52,7 @@ pub fn settings() -> Vec<Spec> {
     specs.push(Spec {
         key: VOLUME.to_owned(),
         title: "Volume".to_owned(),
-        description: Some("In percent, for players you open from now on".to_owned()),
+        description: Some("From 0 to 100 percent, for players you open next".to_owned()),
         kind: Kind::Number(VOLUME_DEFAULT),
     });
     specs
@@ -69,13 +69,13 @@ fn volume_switch() -> String {
 pub fn youtube() -> Result<(), &'static str> {
     take(YOUTUBE[0].switch)
         .map(drop)
-        .map_err(|_| "the players in embeds were not found in this Discord build, so YouTube's stay as they are")
+        .map_err(|_| "the players in embeds were not found in this Discord version, so YouTube's stay as they are")
 }
 
 pub fn spotify() -> Result<(), &'static str> {
     take(&volume_switch())
         .map(drop)
-        .map_err(|_| "the players in embeds were not found in this Discord build, so Spotify's stay as they are")
+        .map_err(|_| "the players in embeds were not found in this Discord version, so Spotify's stay as they are")
 }
 
 fn colors<'a>(names: impl IntoIterator<Item = &'a String>) -> impl Iterator<Item = &'a String> {

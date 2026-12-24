@@ -55,6 +55,19 @@ fn only_reviewdb(app: &App) {
     );
 }
 
+scenario!(a_lost_connection_names_nobody, |app| {
+    app.setting("ReviewDB").switch(true);
+    let person = app.user();
+    app.profile_tab("User Reviews").open(person);
+
+    let shown = app.page().texts().join(" ");
+    assert!(shown.contains("ReviewDB could not be reached"), "{shown}");
+    let logged = phoenix_runtime::console::lines();
+    for said in logged.into_iter().map(|line| line.text).chain([shown]) {
+        assert!(!said.contains("manti.vendicated.dev"), "{said}");
+    }
+});
+
 scenario!(profile_page_lists_reviews, |app| {
     app.setting("ReviewDB").switch(true);
     let person = app.user();

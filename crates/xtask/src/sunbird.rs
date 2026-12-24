@@ -71,7 +71,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, XtaskError> {
 fn git_reading(dir: &Path, args: &[&str], input: &[u8]) -> Result<String, XtaskError> {
     let mut child = Command::new("git")
         .args(IDENTITY)
-        .args(["-c", "core.autocrlf=false"])
+        .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
         .arg("-C")
         .arg(dir)
         .args(args)

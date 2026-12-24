@@ -10,7 +10,9 @@ use semver::Version;
 
 use crate::compat::TABLES;
 use crate::discord::build_sigscan;
-use crate::module::{crate_names, crates, refuse_sends, refuse_unsafe, verify_reach};
+use crate::module::{
+    crate_names, crates, refuse_sending, refuse_sends, refuse_unsafe, verify_reach,
+};
 use crate::new_module::sunbird_plugin_grants;
 use crate::notices::{THIRD_PARTY, third_party};
 use crate::reach::implied;
@@ -127,6 +129,11 @@ pub fn cross_check(index: &Index, plugins_dir: &Path) -> Result<(), XtaskError> 
         }
         if toggle.status == Status::Shipped
             && let Err(why) = credited(toggle.upstream.as_ref(), name, &source)
+        {
+            problems.push(format!("toggle {id}: {why}"));
+        }
+        if toggle.intercept_only
+            && let Err(why) = refuse_sending(name, &plugins_dir.join(name).join("src"), |_| true)
         {
             problems.push(format!("toggle {id}: {why}"));
         }

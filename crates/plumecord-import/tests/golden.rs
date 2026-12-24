@@ -189,6 +189,36 @@ fn no_rule_erases_saved_data() {
 }
 
 #[test]
+fn a_mirror_is_never_carried_nor_named() {
+    let setup = parse(
+        Kind::Equicord,
+        Path::new("themes"),
+        br#"{ "plugins": { "FixEmbeds": { "enabled": true, "twitterDomain": "gone.example" } } }"#,
+    )
+    .unwrap();
+    let index = repo_index();
+    let plan = plan(
+        &setup,
+        &Target {
+            index: &index,
+            plugins: &bundled_off(&index),
+            specs: None,
+        },
+    );
+    let report = render(&plan.report);
+    assert!(
+        report.contains("Plumecord uses its default mirror"),
+        "{report}"
+    );
+    assert!(!report.contains("gone.example"), "{report}");
+    assert!(
+        plan.settings
+            .get("fix-embeds")
+            .is_none_or(|settings| !settings.contains_key("twitterDomain"))
+    );
+}
+
+#[test]
 fn message_box_plugins_carry_their_state_and_lists() {
     let settings = |kind, json: &[u8], plugin: &str| {
         let setup = parse(kind, Path::new("themes"), json).unwrap();
@@ -228,6 +258,23 @@ fn message_box_plugins_carry_their_state_and_lists() {
             "silent-typing",
         ),
         json!({ "chatIconLeftClickAction": "channel" })
+    );
+    assert_eq!(
+        settings(
+            Kind::Equicord,
+            br#"{ "plugins": { "SilentTyping": { "enabled": true, "chatIcon": true, "enabledGlobally": true, "disabledLocations": "7", "showIcon": false, "isEnabled": false, "showTypingIn": "" } } }"#,
+            "silent-typing",
+        ),
+        json!({ "show_button": true, "enabled": true, "disabledLocations": "7" }),
+        "what Equicord wrote counts, not what is left from Vencord"
+    );
+    assert_eq!(
+        settings(
+            Kind::Vencord,
+            br#"{ "plugins": { "SilentTyping": { "enabled": true, "showIcon": false, "isEnabled": false, "showTypingIn": "9" } } }"#,
+            "silent-typing",
+        ),
+        json!({ "show_button": false, "enabled": false, "disabledLocations": "9" })
     );
     assert_eq!(
         settings(

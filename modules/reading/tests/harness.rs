@@ -63,6 +63,6 @@ scenario!(a_missing_place_leaves_the_others_on, |app| {
     assert!(app.running());
     assert!(
         app.stored()
-            .contains("relative times were not found in this Discord build")
+            .contains("relative times were not found in this Discord version")
     );
 });

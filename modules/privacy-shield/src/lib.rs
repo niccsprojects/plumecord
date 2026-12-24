@@ -48,8 +48,8 @@ enum Hook {
 const TOTALS: &str = "blocked:totals";
 const SHOW_BLOCKED: &str = "showBlocked";
 const NO_RPC: &str = "no-rpc-server";
-const NO_RPC_UNAVAILABLE: &str = "Discord's RPC server could not be turned off in this Discord build, so it starts as usual and apps can still reach it";
-const NOTHING_YET: &str = "Nothing blocked yet. Turn on a toggle and use Discord for a moment.";
+const NO_RPC_UNAVAILABLE: &str = "Discord's RPC server could not be turned off in this Discord version, so it starts as usual and apps can still reach it";
+const NOTHING_YET: &str = "Nothing blocked yet. Use Discord for a moment and look again.";
 
 #[expect(
     dead_code,
@@ -252,10 +252,9 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             let (rewrites, send, edits) = clear_urls::hooks().map_err(Unavailable)?;
             Ok(Held::ClearUrls(rewrites, send, edits))
         }
-        Toggle::AnonymiseFileNames => Ok(Held::FileNames(
-            file_names::hooks(),
-            file_names::buttons(),
-        )),
+        Toggle::AnonymiseFileNames => {
+            Ok(Held::FileNames(file_names::hooks(), file_names::buttons()))
+        }
         Toggle::NoRPC => tweaks::take(NO_RPC)
             .map(Held::NoRpc)
             .map_err(|_| NO_RPC_UNAVAILABLE.into()),
@@ -302,7 +301,7 @@ module! {
 
         async fn setting_pressed(key: String) {
             if key == SHOW_BLOCKED && open_blocked().is_none() {
-                toast("Could not open the list of what was blocked");
+                toast("Couldn't open the list of what was blocked");
             }
         }
 

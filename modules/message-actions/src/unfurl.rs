@@ -70,7 +70,9 @@ fn removable(message: &Message) -> Option<String> {
     let (link, false) = clicked(&json)? else {
         return None;
     };
-    let has_preview = urls(&json, "embeds").iter().any(|url| same_page(url, &link));
+    let has_preview = urls(&json, "embeds")
+        .iter()
+        .any(|url| same_page(url, &link));
     let is_written = place_in(&message.content().unwrap_or_default(), &link).is_some();
     (has_preview && is_written).then_some(link)
 }

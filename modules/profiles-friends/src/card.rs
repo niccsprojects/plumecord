@@ -31,7 +31,7 @@ thread_local! {
 pub fn show(tag: u32, title: &str) -> Result<(), String> {
     let section = add_profile_section(tag, title, 0).map_err(|err| {
         format!(
-            "profiles have no room for a card in this Discord build ({})",
+            "profiles have no room for a card in this Discord version ({})",
             err.name()
         )
     })?;

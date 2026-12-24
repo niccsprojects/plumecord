@@ -33,9 +33,9 @@ const DEFAULT_NAME: &str = "image";
 const DEFAULT_DATE_FORMAT: &str = "YYYY-MM-DD_HH-mm-ss-SSS";
 const METHODS: [(&str, &str); 4] = [
     ("random", "Random characters"),
-    ("consistent", "Consistent name"),
-    ("timestamp", "Timestamp"),
-    ("date", "Date"),
+    ("consistent", "Always the same name"),
+    ("timestamp", "Time as a number"),
+    ("date", "Date and time"),
 ];
 
 thread_local! {
@@ -93,8 +93,8 @@ pub fn settings() -> Vec<Spec> {
         ),
         spec(
             METHOD,
-            "Anonymising method",
-            "How the new name is made",
+            "New name",
+            "What files are called after you add them",
             Kind::Select(Select {
                 options: METHODS
                     .iter()
@@ -108,14 +108,14 @@ pub fn settings() -> Vec<Spec> {
         ),
         spec(
             LENGTH,
-            "Random characters length",
-            "For random names, from 1 to 32",
+            "Length of random names",
+            "From 1 to 32 characters",
             Kind::Number(DEFAULT_LENGTH),
         ),
         spec(
             CONSISTENT,
-            "Consistent name",
-            "For the consistent method",
+            "The same name",
+            "Used with Always the same name",
             Kind::Text(DEFAULT_NAME.to_owned()),
         ),
         spec(
@@ -127,7 +127,7 @@ pub fn settings() -> Vec<Spec> {
         spec(
             DATE_FORMAT,
             "Date format",
-            "With YYYY, MM, DD, HH, mm, ss and SSS, in your local time",
+            "Used with Date and time. YYYY, MM, DD, HH, mm, ss and SSS work",
             Kind::Text(DEFAULT_DATE_FORMAT.to_owned()),
         ),
         spec(

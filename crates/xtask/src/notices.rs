@@ -12,6 +12,7 @@ use crate::sunbird::io_err;
 
 pub const THIRD_PARTY: &str = "THIRD-PARTY.txt";
 const DENY: &str = "patches/sunbird/deny.toml";
+const DATA: &str = "crates/plumecord-themes/src/code/NOTICE";
 const WASM: &str = "wasm32-unknown-unknown";
 const BINARY_CRATES: [&str; 2] = ["phoenix-inject", "phoenix-loader"];
 const OWN: [&str; 2] = ["EUPL-1.2", "GPL-3.0-or-later"];
@@ -424,7 +425,7 @@ fn plain(html: &str) -> String {
         .replace("&amp;", "&")
 }
 
-type Component = (String, String, Vec<String>);
+pub type Component = (String, String, Vec<String>);
 
 fn folders(dir: &Path) -> Result<Vec<String>, XtaskError> {
     Ok(fs::read_dir(dir)
@@ -515,6 +516,25 @@ pub fn library(
         }
     }
     Ok(found)
+}
+
+pub fn data(notices: &str) -> Result<Vec<Component>, XtaskError> {
+    let marks = format!("{RULE}\n");
+    notices
+        .replace("\r\n", "\n")
+        .split(&marks)
+        .filter(|block| !block.trim().is_empty())
+        .map(|block| {
+            let (head, text) = block.split_once("\n\n").unwrap_or((block, ""));
+            let text = tidy(text);
+            match head.split_once(" | ") {
+                Some((name, license)) if !text.is_empty() => {
+                    Ok((name.to_owned(), license.to_owned(), vec![text]))
+                }
+                _ => Err(refuse(format!("{DATA} has a part without licence or text"))),
+            }
+        })
+        .collect()
 }
 
 #[must_use]
@@ -610,6 +630,10 @@ pub fn third_party(
         return Err(refuse(problems.join("\n")));
     }
     components.extend(library(&sysroot, &linked(&sysroot)?, &known)?);
+    let notices = root.join(DATA);
+    components.extend(data(
+        &fs::read_to_string(&notices).map_err(io_err(notices.display().to_string()))?,
+    )?);
     println!(
         "{THIRD_PARTY} covers {} crates and the Rust standard library",
         packages.len()

@@ -10,7 +10,7 @@ use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
-use crate::sunbird::plugin::ui::{Action, open_url, toast};
+use crate::sunbird::plugin::ui::{Action, current_place, open_url, toast};
 use crate::{Hook, history, in_hover_bar, items, message_row, say_once, watch};
 use sunbird_sdk::Event;
 
@@ -36,7 +36,7 @@ const SWITCHES: [(&str, &str, &str, bool); 3] = [
     (
         HIDE_BUTTON,
         "Hide the button without replies",
-        "Off, it always shows and tells you when there is no reply",
+        "When off, it tells you if there is no reply",
         true,
     ),
 ];
@@ -79,13 +79,13 @@ fn switch(key: &str) -> bool {
 pub fn hooks() -> Result<Hooks, String> {
     Ok(Hooks {
         _jump: take("jump-links")
-            .map_err(|_| "Plumecord can't jump to a message in this Discord build")?,
+            .map_err(|_| "Plumecord can't jump to a message in this Discord version")?,
         _events: watch(&[
             (Hook::ReplyCreate, Event::MessageCreate.name()),
             (Hook::ReplyDelete, Event::MessageDelete.name()),
             (Hook::ReplyBulk, Event::MessageDeleteBulk.name()),
         ])
-        .ok_or("this Discord build does not hand out messages, so no replies are found")?,
+        .ok_or("this Discord version does not hand out messages, so no replies are found")?,
         _history: history(Hook::ReplyPage),
         _row: message_row(Hook::JumpToReply, "Jump to Reply", "ArrowLargeDown")?,
         _bar: in_hover_bar(Hook::JumpToReply),
@@ -112,10 +112,19 @@ fn note(message: &Message) {
             .and_then(|replied| replied.author()?.id()),
         mentions: mentioned(&message.content().unwrap_or_default()),
     };
+    let open = current_place().channel;
     SEEN.with_borrow_mut(|all| {
         all.insert(id, seen);
         if all.len() > MAX_SEEN {
-            all.pop_first();
+            let other = all
+                .values()
+                .find(|seen| seen.channel != channel && Some(seen.channel) != open)
+                .map(|seen| seen.id);
+            if let Some(other) = other {
+                all.remove(&other);
+            } else {
+                all.pop_first();
+            }
         }
     });
 }

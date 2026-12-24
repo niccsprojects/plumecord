@@ -123,11 +123,20 @@ fn the_source_note_names_the_licence_of_every_part() {
         "abc",
         "def",
         &names("message-logger"),
-        &names("member-count"),
+        &["member-count", "view-raw"].map(str::to_owned).into(),
     );
-    let (engine, own) = text.split_once("Under the GPL 3.0").unwrap();
-    assert!(engine.contains("EUPL 1.2"), "{text}");
-    assert!(engine.contains("plugins/member-count.wasm"), "{text}");
+    let (gpl, rest) = text.split_once("Under the EUPL 1.2").unwrap();
+    let (engine, own) = rest.split_once("Under the GPL 3.0 or later").unwrap();
+    for file in [
+        "plumecord.exe",
+        "plumecord.dll",
+        "plugins/member-count.wasm",
+    ] {
+        assert!(gpl.contains(file), "{text}");
+    }
+    assert!(gpl.contains("GPL 3.0"), "{text}");
+    assert!(engine.contains("plugins/view-raw.wasm"), "{text}");
+    assert!(!engine.contains("member-count"), "{text}");
     assert!(own.contains("plugins/message-logger.wasm"), "{text}");
     assert!(own.contains("Plumecord-0.1.0-source.zip"), "{text}");
     assert!(own.contains("THIRD-PARTY.txt"), "{text}");

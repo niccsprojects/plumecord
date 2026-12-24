@@ -13,7 +13,7 @@ use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, de
 const PAUSED: &str = "INVITES_DISABLED";
 const COLOR: u32 = 0xFF84_858D;
 const PAUSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM8 7h3v10H8zM13 7h3v10h-3z"/></svg>"#;
-const NO_TOOLTIP: &str = "the tooltip in the server list was not found in this Discord build";
+const NO_TOOLTIP: &str = "the tooltip in the server list was not found in this Discord version";
 
 const SERVERS: &str = "SELECT CAST(k AS INTEGER), \
     EXISTS (SELECT 1 FROM json_each(g, '$.properties.features') WHERE value = 'INVITES_DISABLED'), \

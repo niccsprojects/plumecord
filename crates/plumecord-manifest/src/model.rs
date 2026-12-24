@@ -155,6 +155,7 @@ impl Risk {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Toggle {
@@ -180,6 +181,8 @@ pub struct Toggle {
     pub settings: Vec<String>,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub outside_service: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub intercept_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vencord: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -188,6 +191,7 @@ pub struct Toggle {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct Rule {
     #[serde(default)]
     pub to: Option<String>,
@@ -203,6 +207,8 @@ pub struct Rule {
     pub lines: bool,
     #[serde(default)]
     pub bundle: bool,
+    #[serde(default)]
+    pub older: bool,
 }
 
 const fn yes() -> bool {

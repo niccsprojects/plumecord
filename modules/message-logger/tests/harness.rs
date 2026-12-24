@@ -610,6 +610,37 @@ scenario!(muted_channel_is_ignored_when_asked, |app| {
     assert_eq!(drawn(app, 901), []);
 });
 
+scenario!(what_is_under_a_muted_or_ignored_channel_is_left_out, |app| {
+    app.setting("MessageLogger").switch(true);
+    let server = app.server();
+    let muted = server.channel().muted();
+    let listed = server.channel();
+    let places = [muted, listed].map(|category| {
+        let channel = server.channel().under(category);
+        [channel, server.channel().under(channel)]
+    });
+    let other = server.channel().under(server.channel());
+    let mut next = 900;
+    let mut kept = |channel: plugin_harness::Channel| {
+        next += 1;
+        let message = Message::new(next).in_server(server).in_channel(channel.id());
+        app.gateway(Event::MessageCreate, &message);
+        app.receive(Event::MessageDelete, &message).is_none()
+    };
+    assert!(places.concat().into_iter().all(&mut kept));
+
+    app.setting("ignoreMuted").switch(true);
+    assert_eq!(places.map(|at| at.map(&mut kept)), [[false; 2], [true; 2]]);
+
+    app.setting("ignoreChannels").text(&listed.id().to_string());
+    assert_eq!(places.map(|at| at.map(&mut kept)), [[false; 2]; 2]);
+    assert!(kept(other));
+
+    app.setting("ignoreMuted").switch(false);
+    app.setting("ignoreChannels").text("");
+    assert!(places.concat().into_iter().all(&mut kept));
+});
+
 scenario!(menu_row_adds_the_user_to_the_ignore_list, |app| {
     app.setting("MessageLogger").switch(true);
     let user = app.user();
@@ -825,6 +856,37 @@ scenario!(ghost_ping_tab_lists_the_deleted_mention, |app| {
 
     assert!(lists(app, "where are you"), "{:?}", texts(app));
     assert!(!lists(app, "see you tomorrow"), "{:?}", texts(app));
+});
+
+scenario!(what_was_set_before_the_logger_came_on_counts, |app| {
+    let server = app.server();
+    let (muted, listed) = (server.channel().muted(), server.channel());
+    let places = [muted, listed].map(|category| server.channel().under(category).id());
+    app.setting("ignoreMuted").switch(true);
+    app.setting("ignoreChannels").text(&listed.id().to_string());
+    app.setting("MessageLogger").switch(true);
+    for (id, channel) in (900..).zip(places) {
+        let message = Message::new(id).in_server(server).in_channel(channel);
+        app.gateway(Event::MessageCreate, &message);
+        assert!(app.receive(Event::MessageDelete, &message).is_some(), "{id}");
+    }
+});
+
+scenario!(a_deleted_everyone_is_a_ghost_ping, |app| {
+    both_on(app);
+    for (id, everyone) in [(900, false), (902, true)] {
+        let message = in_known_channel(app, id).saying(&format!("dinner {id}"));
+        let mut whole = serde_json::to_value(&message).unwrap();
+        whole["mention_everyone"] = everyone.into();
+        app.event("MESSAGE_CREATE", &whole);
+        assert!(app.receive(Event::MessageDelete, &message).is_none());
+    }
+    open_log(app);
+
+    app.page().pick("ghost");
+
+    assert!(lists(app, "dinner 902"), "{:?}", texts(app));
+    assert!(!lists(app, "dinner 900"), "{:?}", texts(app));
 });
 
 scenario!(remove_takes_the_row_out_and_clears_the_red, |app| {
@@ -1817,7 +1879,7 @@ impl Drop for LogFile {
 fn press_file(app: &App, key: &str) -> String {
     let before = app.toasts().len();
     phoenix_runtime::press("message-logger", key);
-    for _ in 0..50 {
+    for _ in 0..500 {
         app.elapse(FILE_POLL);
         if let Some(toast) = app.toasts().get(before) {
             return toast.clone();

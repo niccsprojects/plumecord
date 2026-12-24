@@ -1,0 +1,581 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:10:00 +0100
+Subject: [PATCH] Log no addresses and ask before a debug report
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/main.rs                     |  49 +++++--
+ .../plugin-harness/tests/plugins/translate.rs |  25 ++++
+ crates/runtime-desktop/src/js/commands.rs     |   3 +-
+ crates/runtime-desktop/src/lib.rs             |   2 +-
+ crates/runtime-mobile/src/js/messages.rs      |   7 +-
+ crates/runtime/src/debug.rs                   | 135 +++---------------
+ crates/runtime/src/fetch.rs                   |  51 ++++++-
+ crates/runtime/src/wasm/mod.rs                |   9 +-
+ crates/runtime/src/wasm/session.rs            |   8 ++
+ crates/ui-desktop/src/lib.rs                  |   9 +-
+ plugins/dearrow/src/lib.rs                    |   5 +-
+ plugins/translate/src/service.rs              |  11 +-
+ 12 files changed, 164 insertions(+), 150 deletions(-)
+
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 9eaa4443..98021edb 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -1885,6 +1885,23 @@ mod windows {
+          .is_some_and(|(a, b)| a == b)
+    }
+ 
++   const KEEP: &str = "Keep your Plumecord settings, plugins and themes?\n\nYes keeps them for a \
++                       later install, also kept messages, saved logins and older copies next to \
++                       Discord's data. No deletes them all. Discord's own data stays either way.";
++
++   fn own_data(local: &Path, home: &Path) -> Vec<PathBuf> {
++      let mut data: Vec<PathBuf> = plumecord_discovery::data_dirs(local)
++         .iter()
++         .map(|dir| dir.join(DATA))
++         .filter(|dir| dir.is_dir())
++         .chain(plumecord_discovery::set_aside_dirs(local, DATA))
++         .filter(|dir| !dir.starts_with(home))
++         .collect();
++      data.sort();
++      data.dedup();
++      data
++   }
++
+    fn uninstall(local: &Path, home: &Path) -> misstep::Result<()> {
+       let launcher = home.join(LAUNCHER);
+       let exe = env::current_exe()?;
+@@ -1920,18 +1937,8 @@ mod windows {
+          }
+          close(open, quit);
+       }
+-      let mut data: Vec<PathBuf> = plumecord_discovery::data_dirs(local)
+-         .iter()
+-         .map(|dir| dir.join(DATA))
+-         .filter(|dir| dir.is_dir() && !dir.starts_with(home))
+-         .collect();
+-      data.sort();
+-      data.dedup();
+-      let keep = !data.is_empty()
+-         && ask(
+-            "Keep your Plumecord settings, plugins and themes?\n\nYes keeps them for a later \
+-             install. No deletes them. Discord's own data stays either way.",
+-         );
++      let data = own_data(local, home);
++      let keep = !data.is_empty() && ask(KEEP);
+       crate::helper::stop();
+       let pin = crate::shortcuts::pinned(home);
+       let _ = crate::shortcuts::remove(&launcher, home);
+@@ -2005,6 +2012,24 @@ mod windows {
+          assert_ne!(crate::start::logon(), 0);
+       }
+ 
++      #[test]
++      fn uninstalling_finds_the_data_discord_set_aside() {
++         let local = std::env::temp_dir().join(format!("plumecord-aside-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&local);
++         let kept = [
++            "Discord-PhoenixData/plumecord",
++            "Discord-PhoenixData.unmerged-2/plumecord.restored",
++            "DiscordCanary-PhoenixData.unmerged/plumecord",
++         ]
++         .map(|dir| local.join(dir));
++         for dir in &kept {
++            std::fs::create_dir_all(dir).unwrap();
++         }
++         std::fs::create_dir_all(local.join("Discord-PhoenixData.unmerged-2/store")).unwrap();
++         assert_eq!(super::own_data(&local, &local.join("Plumecord")), kept);
++         std::fs::remove_dir_all(&local).unwrap();
++      }
++
+       #[test]
+       fn selects_the_saved_install_then_stable_ptb_canary() {
+          use super::Selection;
+diff --git a/crates/plugin-harness/tests/plugins/translate.rs b/crates/plugin-harness/tests/plugins/translate.rs
+index 615ca948..15f9ffef 100644
+--- a/crates/plugin-harness/tests/plugins/translate.rs
++++ b/crates/plugin-harness/tests/plugins/translate.rs
+@@ -6,6 +6,7 @@ use phoenix_runtime::{
+ use plugin_harness::{
+    App,
+    Draft,
++   Event,
+    Host,
+    Message,
+    scenario,
+@@ -89,6 +90,30 @@ scenario!(says_when_google_fails, |app| {
+    assert_eq!(app.toasts(), ["Translation failed: Google answered 500"]);
+ });
+ 
++scenario!(a_lost_connection_repeats_neither_the_text_nor_the_key, |app| {
++   app.setting("kagiToken").text("a-key");
++   app.setting("channels").text("77");
++   app.setting("autoTranslate").switch(true);
++   for service in ["google", "kagi", "deepl"] {
++      app.setting("service").pick(service);
++      app.action().press(&Message::new(900).saying("see you tomorrow"));
++      app.gateway(
++         Event::MessageCreate,
++         &Message::new(901).in_channel(77).saying("see you tomorrow"),
++      );
++      assert_eq!(sent(app, "see you tomorrow"), "see you tomorrow");
++   }
++
++   let toasts = app.toasts();
++   assert!(!toasts.is_empty());
++   let logged = phoenix_runtime::console::lines().into_iter().map(|line| line.text);
++   for said in toasts.into_iter().chain(logged) {
++      for private in ["tomorrow", "a-key", "://"] {
++         assert!(!said.contains(private), "{said}");
++      }
++   }
++});
++
+ scenario!(source_language_is_sent_to_the_service, |app| {
+    app.web(TRANSLATE, 500, &());
+    app.web(
+diff --git a/crates/runtime-desktop/src/js/commands.rs b/crates/runtime-desktop/src/js/commands.rs
+index 6e66b75e..1fed8c65 100644
+--- a/crates/runtime-desktop/src/js/commands.rs
++++ b/crates/runtime-desktop/src/js/commands.rs
+@@ -188,8 +188,7 @@ pub fn run(ctx: &Ctx<'_>, name: &str, input: Input<'_>, channel: &str) -> Outcom
+       )
+    }) else {
+       if name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND) {
+-         let channel = channel.to_owned();
+-         std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
++         std::thread::spawn(phoenix_runtime::debug::copy);
+          return Outcome::Nothing;
+       }
+       return Outcome::Unknown;
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 0133ef78..5687ee5e 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1670,7 +1670,7 @@ impl Platform for Desktop {
+          return Ok(());
+       }
+       phoenix_ui_desktop::open_url(url).map_err(|err| {
+-         log::warn!("open {url}: {err}");
++         log::warn!("open {}: {err}", phoenix_runtime::fetch::host(url));
+          UiRefusal::Failed
+       })
+    }
+diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
+index 8f584890..241b5c21 100644
+--- a/crates/runtime-mobile/src/js/messages.rs
++++ b/crates/runtime-mobile/src/js/messages.rs
+@@ -91,12 +91,7 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
+          .and_then(|rest| rest.split_whitespace().next())
+          .is_some_and(|name| name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND));
+       if invoked.is_none() && builtin {
+-         match context.channel_id.clone() {
+-            Some(channel) => {
+-               std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
+-            },
+-            None => phoenix_runtime::toast("Open a channel to send the debug report to"),
+-         }
++         std::thread::spawn(phoenix_runtime::debug::copy);
+          return Sent::Cancel;
+       }
+       if let Some((name, parsed, plugin, execute)) = invoked {
+diff --git a/crates/runtime/src/debug.rs b/crates/runtime/src/debug.rs
+index dd60650f..acb4c4d3 100644
+--- a/crates/runtime/src/debug.rs
++++ b/crates/runtime/src/debug.rs
+@@ -1,131 +1,42 @@
+-//! `/debug`: posts this install's details and recent log where it runs.
++//! `/debug`: copies this install's details and recent log to the clipboard, for
++//! a bug report.
+ //!
+-//! The log is the console's, which already scrubbed secret settings, and
+-//! session headers never reach it.
++//! Nothing is sent. The log is the console's, which already scrubbed secret
++//! settings, and session headers never reach it.
+ 
+ use std::fmt::Write as _;
+ 
+-use serde::Serialize;
+-
+ pub const COMMAND: &str = "debug";
+-pub const DESCRIPTION: &str = "Send Plumecord's recent log and this device's details here";
+-
+-const FILE: &str = "sunbird-debug.txt";
+-const BOUNDARY: &str = "sunbird-debug-report-boundary";
++pub const DESCRIPTION: &str = "Copy Plumecord's recent log and this device's details";
+ 
+-/// Posts the report to `channel` and toasts how it went. Blocks on the
+-/// network, so it runs off Phoenix's threads.
+-pub fn send(channel: &str) {
+-   match post(channel) {
+-      Ok(()) => crate::toast("Sent the debug report"),
+-      Err(err) => {
+-         log::error!("/debug: {err}");
+-         crate::toast("Could not send the debug report");
+-      },
+-   }
++pub fn copy() {
++   let copied = crate::platform().is_some_and(|platform| platform.copy(&report()).is_ok());
++   crate::toast(if copied {
++      "Debug info copied"
++   } else {
++      "Could not copy the debug info"
++   });
+ }
+ 
+-fn post(channel: &str) -> Result<(), String> {
+-   let platform = crate::platform().ok_or("no platform")?;
+-   let about = platform.about();
+-   let plugins = crate::plugins();
+-   let on = plugins
+-      .iter()
+-      .filter(|plugin| plugin.state.is_on())
+-      .map(|plugin| plugin.name.as_str())
+-      .collect::<Vec<_>>();
+-   let failed = plugins
+-      .iter()
+-      .filter_map(|plugin| plugin.state.error().map(|_| plugin.name.as_str()))
+-      .collect::<Vec<_>>();
+-
+-   let mut summary = format!(
+-      "**Plumecord debug report**\nPlumecord {}",
+-      crate::update::VERSION
+-   );
+-   for (key, value) in &about {
+-      let _ = write!(summary, "\n{key}: {value}");
++fn report() -> String {
++   let mut report = format!("Plumecord {}\n", crate::update::VERSION);
++   for (key, value) in crate::platform().map_or_else(Vec::new, |platform| platform.about()) {
++      let _ = writeln!(report, "{key}: {value}");
+    }
+-   let _ = write!(
+-      summary,
+-      "\nPlugins on ({} of {}): {}\nErrors logged: {}",
+-      on.len(),
+-      plugins.len(),
+-      if on.is_empty() {
+-         "none".to_owned()
+-      } else {
+-         on.join(", ")
+-      },
+-      crate::console::problems()
+-   );
+-   if !failed.is_empty() {
+-      let _ = write!(summary, "\nFailed to load: {}", failed.join(", "));
+-   }
+-
+-   let mut file = format!("Plumecord {}\n", crate::update::VERSION);
+-   for (key, value) in &about {
+-      let _ = writeln!(file, "{key}: {value}");
+-   }
+-   file.push_str("\nPlugins\n");
+-   for plugin in &plugins {
++   let _ = writeln!(report, "Errors logged: {}", crate::console::problems());
++   report.push_str("\nPlugins\n");
++   for plugin in crate::plugins() {
+       let state = match plugin.state.error() {
+          Some(error) => format!("failed: {error}"),
+          None if plugin.state.is_on() => "on".to_owned(),
+          None => "off".to_owned(),
+       };
+       let version = plugin.header.version.as_deref().unwrap_or("?");
+-      let _ = writeln!(file, "{} {version} ({state})", plugin.name);
++      let _ = writeln!(report, "{} {version} ({state})", plugin.name);
+    }
+-   file.push_str("\nLog, oldest first\n");
++   report.push_str("\nLog, oldest first\n");
+    for line in crate::console::lines().iter().rev() {
+-      let _ = writeln!(file, "{} {:<5} {}", line.time, line.level, line.text);
++      let _ = writeln!(report, "{} {:<5} {}", line.time, line.level, line.text);
+    }
+-
+-   let response = platform
+-      .discord(
+-         "POST",
+-         &format!("/channels/{channel}/messages"),
+-         vec![(
+-            "Content-Type".to_owned(),
+-            format!("multipart/form-data; boundary={BOUNDARY}"),
+-         )],
+-         multipart(&summary, &file)?,
+-      )
+-      .map_err(|err| err.to_string())?;
+-   if (200..300).contains(&response.status) {
+-      Ok(())
+-   } else {
+-      Err(format!("Discord answered {}", response.status))
+-   }
+-}
+-
+-#[derive(Serialize)]
+-struct Payload<'a> {
+-   content:     &'a str,
+-   attachments: [Attachment; 1],
+-}
+-
+-#[derive(Serialize)]
+-struct Attachment {
+-   id:       u8,
+-   filename: &'static str,
+-}
+-
+-/// The message as `payload_json` and the log as `files[0]`.
+-fn multipart(summary: &str, file: &str) -> Result<Vec<u8>, String> {
+-   let payload = serde_json::to_string(&Payload {
+-      content:     summary,
+-      attachments: [Attachment {
+-         id:       0,
+-         filename: FILE,
+-      }],
+-   })
+-   .map_err(|err| err.to_string())?;
+-   Ok(format!(
+-      "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: \
+-       application/json\r\n\r\n{payload}\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; \
+-       name=\"files[0]\"; filename=\"{FILE}\"\r\nContent-Type: \
+-       text/plain\r\n\r\n{file}\r\n--{BOUNDARY}--\r\n"
+-   )
+-   .into_bytes())
++   report
+ }
+diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
+index 9967f6e1..264dc4aa 100644
+--- a/crates/runtime/src/fetch.rs
++++ b/crates/runtime/src/fetch.rs
+@@ -8,22 +8,27 @@ pub const TIMEOUT_MS: i32 = 15_000;
+ 
+ #[derive(Debug, flub::Error)]
+ pub enum FetchError {
+-   #[error("{url}: HTTP {status}")]
++   #[error("{}: HTTP {status}", host(.url))]
+    Status { url: String, status: i32 },
+-   #[error("{url}: {message}")]
++   #[error("{}: {message}", host(.url))]
+    Platform { url: String, message: String },
+-   #[error("{url}: larger than allowed")]
++   #[error("{}: larger than allowed", host(.url))]
+    TooLarge { url: String },
+-   #[error("{url}: not an HTTP URL")]
++   #[error("{}: not an HTTP URL", host(.url))]
+    NotHttp { url: String },
+-   #[error("{url}: phoenix has not started")]
++   #[error("{}: phoenix has not started", host(.url))]
+    NotStarted { url: String },
+-   #[error("{url}: redirected to {to}, which the plugin may not reach")]
++   #[error("{}: redirected to {}, which the plugin may not reach", host(.url), host(.to))]
+    Redirected { url: String, to: String },
+    #[error(transparent)]
+    Backend(Box<dyn std::error::Error + Send + Sync>),
+ }
+ 
++#[must_use]
++pub fn host(url: &str) -> String {
++   crate::permissions::url_host(url).unwrap_or_else(|| "an address".to_owned())
++}
++
+ pub struct Request {
+    pub url:              String,
+    pub method:           String,
+@@ -187,6 +192,40 @@ pub(crate) fn resolve(base: &str, location: &str) -> String {
+ mod tests {
+    use super::*;
+ 
++   #[test]
++   fn an_error_names_the_host_and_nothing_else_of_the_address() {
++      let url = "https://user:pass@translate.example/v1?token=abc&text=see%20you%20tomorrow#x";
++      let own = || url.to_owned();
++      let errors = [
++         FetchError::Status {
++            url:    own(),
++            status: 500,
++         },
++         FetchError::Platform {
++            url:     own(),
++            message: "timed out".to_owned(),
++         },
++         FetchError::TooLarge { url: own() },
++         FetchError::NotHttp { url: own() },
++         FetchError::NotStarted { url: own() },
++         FetchError::Redirected {
++            url: own(),
++            to:  "https://other.example/?code=abc".to_owned(),
++         },
++      ];
++      for err in errors {
++         let text = err.to_string();
++         assert!(text.starts_with("translate.example: "), "{text}");
++         for private in ["pass", "abc", "tomorrow", "v1", "?"] {
++            assert!(!text.contains(private), "{text}");
++         }
++      }
++      let odd = FetchError::NotHttp {
++         url: "see you tomorrow".to_owned(),
++      };
++      assert_eq!(odd.to_string(), "an address: not an HTTP URL");
++   }
++
+    #[test]
+    fn a_plugins_limit_is_taken_out_of_its_headers() {
+       let limited = |value: &str| {
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index e9bab7a2..c0271b65 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1069,7 +1069,7 @@ impl Host {
+          return Err(crate::ToggleError::Unapproved);
+       }
+       if !enabled {
+-         plugin.stop(Lifecycle::Off);
++         plugin.wind_down();
+          return Ok(());
+       }
+       let token = token();
+@@ -1337,6 +1337,13 @@ impl Plugin {
+       }
+    }
+ 
++   fn wind_down(&self) {
++      if let Some(session) = self.session() {
++         session.catch_up();
++      }
++      self.stop(Lifecycle::Off);
++   }
++
+    /// Moves to `next`, dropping the running store.
+    fn stop(&self, next: Lifecycle) {
+       let old = std::mem::replace(&mut *lock(&self.state), next);
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 08ac6680..a17d2b18 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -452,6 +452,14 @@ impl Session {
+       decorations::redecorate(owed);
+    }
+ 
++   pub(crate) fn catch_up(self: &Arc<Self>) {
++      if let Some(host) = host()
++         && !lock(&self.jobs).work.is_empty()
++      {
++         let _ = contained(|| self.step(&host.clock));
++      }
++   }
++
+    /// Lets go of the store, dropping it when its guest trapped or `init`
+    /// refused.
+    fn release(self: &Arc<Self>, mut live: Held<'_>, failed: Option<wasmtime::Error>) {
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index 87b5047e..cd2c839b 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -373,7 +373,7 @@ pub fn open_devtools() {
+ 
+ fn open_page(url: &str) {
+    if let Err(err) = open_url(url) {
+-      log::warn!("desktop ui: could not open {url}: {err}");
++      log::warn!("desktop ui: could not open the page: {err}");
+    }
+ }
+ 
+@@ -465,7 +465,7 @@ pub fn open_url(url: &str) -> Result<(), Error> {
+    if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
+    {
+       return Err(Error::Platform {
+-         message: format!("refusing to open non-web URL: {url}"),
++         message: "refusing to open an address that is no web link".to_owned(),
+       });
+    }
+    Os::open(url)
+@@ -570,7 +570,7 @@ pub fn notify_caps() -> NotifyCaps {
+ /// [`notify_caps`]), and the caller falls back to its own page.
+ #[must_use]
+ pub fn ask(ask: &Ask<'_>) -> bool {
+-   log::info!("[ask] {}: {}", ask.title, ask.body);
++   log::info!("[ask] shown");
+    Os::notify_caps().actions && Os::ask(ask)
+ }
+ 
+@@ -590,15 +590,14 @@ pub fn toast(message: &str) {
+ 
+ /// Shows a titled desktop notification.
+ pub fn notify(title: &str, body: Option<&str>) {
++   log::info!("[notify] shown");
+    match body {
+       Some(body) if !body.is_empty() => {
+-         log::info!("[notify] {title}: {body}");
+          if !in_app(title, Some(body)) {
+             Os::notify(title, body);
+          }
+       },
+       _ => {
+-         log::info!("[notify] {title}");
+          if !in_app(title, None) {
+             Os::notify("Plumecord", title);
+          }
+diff --git a/plugins/dearrow/src/lib.rs b/plugins/dearrow/src/lib.rs
+index 614a2f7f..e9cb26f4 100644
+--- a/plugins/dearrow/src/lib.rs
++++ b/plugins/dearrow/src/lib.rs
+@@ -319,7 +319,7 @@ async fn lookup(id: &VideoId) -> Replacement {
+          Replacement { title, thumbnail }
+       },
+       Err(err) => {
+-         write(Level::Warn, &format!("dearrow {}: {err}", id.0));
++         write(Level::Warn, &format!("dearrow: {err}"));
+          Replacement::default()
+       },
+    };
+@@ -334,7 +334,8 @@ async fn http_fetch(id: &VideoId) -> Result<Branding, String> {
+       headers: vec![],
+       body:    None,
+    })
+-   .await?;
++   .await
++   .map_err(|_| "sponsor.ajay.app could not be reached")?;
+    if response.status != 200 {
+       return Ok(Branding {
+          titles:     vec![],
+diff --git a/plugins/translate/src/service.rs b/plugins/translate/src/service.rs
+index 7ef645d4..2ef729e8 100644
+--- a/plugins/translate/src/service.rs
++++ b/plugins/translate/src/service.rs
+@@ -67,6 +67,8 @@ struct DeeplTranslation {
+    text:                     String,
+ }
+ 
++const UNREACHABLE: &str = "the service could not be reached";
++
+ pub struct Translation {
+    pub text:  String,
+    pub from:  String,
+@@ -93,7 +95,8 @@ async fn google(text: &str, source: &str, target: &str) -> Result<Translation, S
+       headers: vec![],
+       body:    None,
+    })
+-   .await?;
++   .await
++   .map_err(|_| UNREACHABLE)?;
+    if response.status != 200 {
+       return Err(format!("Google answered {}", response.status));
+    }
+@@ -136,7 +139,8 @@ async fn kagi(
+       headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+       body:    Some(body.into_bytes()),
+    })
+-   .await?;
++   .await
++   .map_err(|_| UNREACHABLE)?;
+    match response.status {
+       200 => {},
+       429 => {
+@@ -195,7 +199,8 @@ async fn deepl(
+       ],
+       body:    Some(body.into_bytes()),
+    })
+-   .await?;
++   .await
++   .map_err(|_| UNREACHABLE)?;
+    match response.status {
+       200 => {},
+       403 => return Err("DeepL rejected the API key".to_owned()),
