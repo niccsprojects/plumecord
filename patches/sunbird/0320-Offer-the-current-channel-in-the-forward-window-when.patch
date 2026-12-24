@@ -1,0 +1,466 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:52:48 +0100
+Subject: [PATCH] Offer the current channel in the forward window when asked to
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/send_and_forget.rs          |  10 ++
+ crates/runtime-desktop/src/forward.rs         | 105 +++++++++++-------
+ crates/runtime-desktop/src/holds.rs           |   9 +-
+ crates/runtime-desktop/src/js/ui.rs           |   2 +-
+ crates/runtime-desktop/src/lib.rs             |   2 +
+ crates/runtime-mobile/src/lib.rs              |   1 +
+ crates/runtime/src/platform.rs                |   2 +
+ crates/sigs/src/locate.rs                     |  11 ++
+ crates/sigs/src/locate/forward.rs             |  73 ++++++++++++
+ crates/sigs/src/located.rs                    |   4 +
+ plugins/send-and-forget/src/lib.rs            |  15 +++
+ 11 files changed, 187 insertions(+), 47 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/send_and_forget.rs b/crates/plugin-harness/tests/plugins/send_and_forget.rs
+index 1f88d261..a8f58ebd 100644
+--- a/crates/plugin-harness/tests/plugins/send_and_forget.rs
++++ b/crates/plugin-harness/tests/plugins/send_and_forget.rs
+@@ -14,6 +14,16 @@ scenario!(only_staying_follows_the_setting, |app| {
+    assert_eq!(app.tweaks(), [Tweak::ForwardPick, Tweak::ForwardSource, Tweak::StayAfterForward]);
+ });
+ 
++scenario!(the_current_channel_is_listed_only_when_asked, |app| {
++   assert!(!app.tweaks().contains(&Tweak::ForwardHere));
++
++   app.setting("selfForward").switch(true);
++   assert!(app.tweaks().contains(&Tweak::ForwardHere));
++
++   app.setting("selfForward").switch(false);
++   assert!(!app.tweaks().contains(&Tweak::ForwardHere));
++});
++
+ scenario!(nothing_is_resent, |app| {
+    app.gateway(plugin_harness::Event::MessageCreate, &Message::new(1));
+    assert_eq!(app.requests(), []);
+diff --git a/crates/runtime-desktop/src/forward.rs b/crates/runtime-desktop/src/forward.rs
+index b221a132..7d7945c3 100644
+--- a/crates/runtime-desktop/src/forward.rs
++++ b/crates/runtime-desktop/src/forward.rs
+@@ -1,5 +1,6 @@
+ //! Staying in the current channel after forwarding a message to one
+-//! destination, for `phoenix.ui.stayAfterForward`.
++//! destination, for `phoenix.ui.stayAfterForward`, and forwarding to the
++//! channel the message is in, for the `forward-here` tweak.
+ 
+ use std::sync::{
+    Mutex,
+@@ -12,62 +13,80 @@ use phoenix_sigs::locate::{
+    apply_all,
+ };
+ 
+-static PATCH: OnceLock<CodePatch> = OnceLock::new();
+-/// Plugins holding the patch in.
+-static HOLDERS: Mutex<usize> = Mutex::new(0);
++pub struct Patched {
++   patches: OnceLock<Vec<CodePatch>>,
++   holders: Mutex<usize>,
++   name:    &'static str,
++}
++
++pub static STAY: Patched = Patched::new("stay after forward");
++pub static LIST: Patched = Patched::new("forward list with the current channel");
+ 
+ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    match crate::located::STAY_AFTER_FORWARD.get(ix) {
+       Ok(patch) => {
+-         let _ = PATCH.set(patch);
++         let _ = STAY.patches.set(vec![patch]);
+       },
+       Err(err) => log::warn!("stay after forward: {err}, forwards open their channel"),
+    }
++   #[cfg(windows)]
++   match crate::located::FORWARD_LIST.get(ix) {
++      Ok(patches) => {
++         let _ = LIST.patches.set(patches);
++      },
++      Err(err) => log::warn!("forward list: {err}, it leaves out the current channel"),
++   }
+ }
+ 
+-pub fn ready() -> bool {
+-   PATCH.get().is_some()
+-}
++impl Patched {
++   const fn new(name: &'static str) -> Self {
++      Self {
++         patches: OnceLock::new(),
++         holders: Mutex::new(0),
++         name,
++      }
++   }
+ 
+-/// Takes a hold, patching on the first one. False when this build's test was
+-/// not found or not writable.
+-pub fn acquire() -> bool {
+-   let Some(patch) = PATCH.get() else {
+-      return false;
+-   };
+-   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+-   if *holders == 0 {
+-      if !write(patch, true) {
++   pub fn ready(&self) -> bool {
++      self.patches.get().is_some()
++   }
++
++   /// Takes a hold, patching on the first one. False when this build's code
++   /// was not found or not writable.
++   pub fn acquire(&self) -> bool {
++      let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
++      if !self.ready() || (*holders == 0 && !self.write(true)) {
+          return false;
+       }
+-      log::info!("stay after forward: on, forwards keep the current channel");
++      if *holders == 0 {
++         log::info!("{}: on", self.name);
++      }
++      *holders += 1;
++      true
+    }
+-   *holders += 1;
+-   true
+-}
+ 
+-/// Drops a hold [`acquire`] took, restoring Discord's code after the last.
+-pub fn release() {
+-   let Some(patch) = PATCH.get() else {
+-      return;
+-   };
+-   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+-   *holders = holders.saturating_sub(1);
+-   if *holders == 0 {
+-      write(patch, false);
++   /// Drops a hold [`Self::acquire`] took, restoring Discord's code after the
++   /// last.
++   pub fn release(&self) {
++      let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
++      let held = *holders;
++      *holders = held.saturating_sub(1);
++      if held == 1 {
++         self.write(false);
++      }
++      // Held through the write, so an acquire cannot patch in between.
++      drop(holders);
+    }
+-   // Held through the write, so an acquire cannot patch in between.
+-   drop(holders);
+-}
+ 
+-fn write(patch: &CodePatch, on: bool) -> bool {
+-   let Some(state) = phoenix_runtime::state() else {
+-      return false;
+-   };
+-   // SAFETY: the locator patches the switch's first x86 byte or its first
+-   // aligned arm64 instruction, so a thread entering it runs the old or the
+-   // new instruction whole.
+-   unsafe { apply_all(&state.image, std::slice::from_ref(patch), on) }
+-      .inspect_err(|err| log::error!("stay after forward: {err}"))
+-      .is_ok()
++   fn write(&self, on: bool) -> bool {
++      let (Some(state), Some(patches)) = (phoenix_runtime::state(), self.patches.get()) else {
++         return false;
++      };
++      // SAFETY: the locators patch the first x86 byte of an instruction, its
++      // one byte that differs, or the first aligned arm64 instruction, so a
++      // thread runs the old or the new one whole. Each patch works alone.
++      unsafe { apply_all(&state.image, patches, on) }
++         .inspect_err(|err| log::error!("{}: {err}", self.name))
++         .is_ok()
++   }
+ }
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index eb883de6..64b8af14 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -88,6 +88,7 @@ pub enum Hold {
+    MentionAvatars,
+    MentionNoAt,
+    ForwardPick,
++   ForwardHere,
+    ForwardSource,
+    RoundStatusDots,
+    SkipPinConfirm,
+@@ -183,7 +184,7 @@ impl Hold {
+          Self::ShowAllMessageButtons => "the buttons over messages",
+          Self::ForceOwnerCrown => "the owner's crown",
+          Self::MentionAvatars | Self::MentionNoAt => "mentions in messages",
+-         Self::ForwardPick => "the forward dialog",
++         Self::ForwardPick | Self::ForwardHere => "the forward dialog",
+          Self::ForwardSource => "forwarded messages",
+          Self::RoundStatusDots => "status dots",
+          Self::SkipPinConfirm => "pinning",
+@@ -273,7 +274,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+    let taken = match hold {
+       Hold::CollapsedChannels => sidebar::collapse(true),
+       Hold::ExpandRoles => roles::acquire(),
+-      Hold::StayAfterForward => forward::acquire(),
++      Hold::StayAfterForward => forward::STAY.acquire(),
++      Hold::ForwardHere => forward::LIST.acquire(),
+       Hold::OpenUnloadedUsers => user_link::acquire(),
+       #[cfg(all(target_os = "linux", x86_desktop))]
+       Hold::WheelLineHeight => wheel::acquire(),
+@@ -530,7 +532,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          Hold::CollapsedChannels => {
+             sidebar::collapse(false);
+          },
+-         Hold::StayAfterForward => forward::release(),
++         Hold::StayAfterForward => forward::STAY.release(),
++         Hold::ForwardHere => forward::LIST.release(),
+          Hold::OpenUnloadedUsers => user_link::release(),
+          Hold::ExpandRoles => roles::release(),
+          #[cfg(all(target_os = "linux", x86_desktop))]
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 803d42f3..bd73e439 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -2710,7 +2710,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+          })?,
+       )?;
+    }
+-   if forward::ready() {
++   if forward::STAY.ready() {
+       let stay_owner = plugin.to_owned();
+       ui.set(
+          "stayAfterForward",
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 8eb460e9..fa17c98e 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1278,6 +1278,7 @@ impl Platform for Desktop {
+          Tweak::MentionAvatars if cfg!(windows) => Hold::MentionAvatars,
+          Tweak::MentionNoAt if cfg!(windows) => Hold::MentionNoAt,
+          Tweak::ForwardPick if cfg!(windows) => Hold::ForwardPick,
++         Tweak::ForwardHere if cfg!(windows) => Hold::ForwardHere,
+          Tweak::ForwardSource if cfg!(windows) => Hold::ForwardSource,
+          Tweak::RoundStatusDots if cfg!(windows) => Hold::RoundStatusDots,
+          Tweak::SkipPinConfirm if cfg!(windows) => Hold::SkipPinConfirm,
+@@ -1391,6 +1392,7 @@ impl Platform for Desktop {
+          | Tweak::MentionAvatars
+          | Tweak::MentionNoAt
+          | Tweak::ForwardPick
++         | Tweak::ForwardHere
+          | Tweak::ForwardSource
+          | Tweak::RoundStatusDots
+          | Tweak::SkipPinConfirm
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 91c3624a..a14eaae2 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -355,6 +355,7 @@ impl Platform for Mobile {
+          | Tweak::MentionAvatars
+          | Tweak::MentionNoAt
+          | Tweak::ForwardPick
++         | Tweak::ForwardHere
+          | Tweak::ForwardSource
+          | Tweak::RoundStatusDots
+          | Tweak::SkipPinConfirm
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 8e38c569..0ef6210f 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -180,6 +180,7 @@ pub enum Tweak {
+    MentionAvatars,
+    MentionNoAt,
+    ForwardPick,
++   ForwardHere,
+    /// A click on Discord's "(edited)" mark runs the message action the plugin
+    /// registers under this tag, which has no row in the menu.
+    EditedAction(u32),
+@@ -461,6 +462,7 @@ impl FromStr for Tweak {
+          "mention-avatars" => Self::MentionAvatars,
+          "mention-no-at" => Self::MentionNoAt,
+          "forward-pick" => Self::ForwardPick,
++         "forward-here" => Self::ForwardHere,
+          "forward-source" => Self::ForwardSource,
+          "round-status-dots" => Self::RoundStatusDots,
+          "skip-pin-confirm" => Self::SkipPinConfirm,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index f53fd5ac..8cd707a2 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -931,6 +931,17 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| forward::stay_after_forward(ix).map(|patch| format!("{patch:x?}")),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "forward list",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         forward::left_out(ix).map(|patches| format!("{patches:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "forward footer",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/forward.rs b/crates/sigs/src/locate/forward.rs
+index 06624d49..5cce1c47 100644
+--- a/crates/sigs/src/locate/forward.rs
++++ b/crates/sigs/src/locate/forward.rs
+@@ -1,8 +1,16 @@
+ //! The forward dialog's channel switch, which `phoenix.ui.stayAfterForward`
+ //! turns off.
+ 
++use iced_x86::{
++   Code,
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
+ use phoenix_hook::arm64::Insn;
+ 
++use super::mosaic::insns;
+ use crate::{
+    Found,
+    index::{
+@@ -33,6 +41,7 @@ const FOOTER: &[u8] = b"forward-footer-origin";
+ const SUBTITLE: &[u8] = b"MESSAGE_FORWARD_SUBTITLE";
+ const DIALOG: &[u8] = b"chat-forward";
+ const PREVIEW: &[u8] = b"forward-preview-text";
++const LIST: &[u8] = b"forward-list";
+ const TOAST: &[u8] = b"Message forwarded!";
+ const UPDATED: &[u8] = b"window not found";
+ const SHARES: &[u8] = b"discord_desktop_forwarding_view::game_shop_share";
+@@ -138,6 +147,70 @@ pub fn picker(ix: &Index<'_>) -> Found<Picker> {
+    })
+ }
+ 
++pub fn left_out(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
++   let mut lists = ix
++      .literal(LIST)
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<Vec<_>>();
++   lists.sort_unstable();
++   lists.dedup();
++   let mut found = lists
++      .into_iter()
++      .filter_map(|start| ix.func(start).ok())
++      .map(|func| some_channels(&insns(ix, &func)))
++      .filter(|sites| !sites.is_empty())
++      .collect::<Vec<_>>();
++   match (found.pop(), found.is_empty()) {
++      (Some(sites), true) if sites.len() == 2 => {
++         sites
++            .into_iter()
++            .map(|site| CodePatch::at(ix, site, &[0]))
++            .collect()
++      },
++      (last, _) => {
++         Err(format!(
++            "the channel left out of the forward list matched {} functions",
++            found.len() + usize::from(last.is_some())
++         ))
++      },
++   }
++}
++
++fn some_channels(body: &[Instruction]) -> Vec<usize> {
++   const NEAR: usize = 10;
++   body
++      .windows(2)
++      .enumerate()
++      .filter_map(|(at, pair)| {
++         let [id, tag] = pair else {
++            return None;
++         };
++         let reads = id.mnemonic() == Mnemonic::Mov
++            && id.op0_register().is_gpr64()
++            && id.op1_kind() == OpKind::Memory;
++         let some = tag.code() == Code::Mov_r32_imm32 && tag.immediate32() == 1;
++         if !reads || !some {
++            return None;
++         }
++         let near = body.get(at + 2..)?;
++         let stored = |register: Register| {
++            near.iter().take(NEAR).find_map(|insn| {
++               (insn.mnemonic() == Mnemonic::Mov
++                  && insn.op0_kind() == OpKind::Memory
++                  && insn.memory_base() == Register::RSP
++                  && insn.op1_register() == register)
++                  .then(|| insn.memory_displacement64())
++            })
++         };
++         let slot = stored(tag.op0_register().full_register())?;
++         (stored(id.op0_register())? == slot + 8)
++            .then(|| usize::try_from(tag.next_ip()).ok()?.checked_sub(4))
++            .flatten()
++      })
++      .collect()
++}
++
+ pub fn stay_after_forward(ix: &Index<'_>) -> Found<CodePatch> {
+    let update = window_update(ix);
+    if update.is_ok() || !ix.text(SHARES).is_empty() {
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index da38a3b4..ac64f5d1 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -630,6 +630,8 @@ pub static STAY_AFTER_FORWARD: Locator<locate::CodePatch> =
+ pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::picture", |ix| {
+    locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
+ });
++pub static FORWARD_LIST: Locator<Vec<locate::CodePatch>> =
++   Locator::new("forward::left_out", |ix| locate::forward::left_out(ix));
+ pub static FORWARD_FOOTER: Locator<locate::forward::Footer> =
+    Locator::new("forward::footer", |ix| locate::forward::footer(ix));
+ pub static FORWARD_PICKER: Locator<locate::forward::Picker> =
+@@ -1101,6 +1103,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &EMOJI_PATHS,
+    &STAY_AFTER_FORWARD,
+    &MENU_ITEM_DROP,
++   #[cfg(windows)]
++   &FORWARD_LIST,
+    &FORWARD_FOOTER,
+    &FORWARD_PICKER,
+    &GATEWAY_SEND,
+diff --git a/plugins/send-and-forget/src/lib.rs b/plugins/send-and-forget/src/lib.rs
+index c01aaabd..d835e5fd 100644
+--- a/plugins/send-and-forget/src/lib.rs
++++ b/plugins/send-and-forget/src/lib.rs
+@@ -21,13 +21,23 @@ struct Options {
+       default = true
+    )]
+    stay: bool,
++
++   #[setting(
++      key = "selfForward",
++      title = "List the current channel",
++      description = "The forward window also offers the channel the message is in",
++      default = false
++   )]
++   here: bool,
+ }
+ 
+ const SOURCE: &str = "forward-source";
+ const PICK: &str = "forward-pick";
++const HERE: &str = "forward-here";
+ 
+ thread_local! {
+    static STAY: RefCell<Option<Held>> = const { RefCell::new(None) };
++   static LISTED: RefCell<Option<Held>> = const { RefCell::new(None) };
+    static LINE: RefCell<Option<Held>> = const { RefCell::new(None) };
+    static PICKER: RefCell<Option<Held>> = const { RefCell::new(None) };
+ }
+@@ -47,6 +57,11 @@ fn sync(options: &Options) {
+          "the forward dialog is unavailable on this build of Phoenix",
+       ));
+    }
++   if !options.here {
++      LISTED.set(None);
++   } else if LISTED.with_borrow(Option::is_none) {
++      LISTED.set(hold(HERE, "the forward window can't list the current channel on this build"));
++   }
+ }
+ 
+ struct SendAndForget;

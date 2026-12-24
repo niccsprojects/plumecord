@@ -1390,7 +1390,7 @@ scenario!(clearing_takes_the_removed_file_off_the_message, |app| {
     assert_eq!(app.toasts(), ["Cleared the removed files"]);
 });
 
-scenario!(removing_a_deleted_message_says_so, |app| {
+scenario!(removing_a_deleted_message_says_nothing, |app| {
     app.setting("MessageLogger").switch(true);
     let message = Message::new(900).saying("see you tomorrow");
     delete_logged(app, &message);
@@ -1398,7 +1398,7 @@ scenario!(removing_a_deleted_message_says_so, |app| {
     app.hover_button(REMOVE_DELETED).unwrap().press(&message);
 
     assert!(!shows_deleted(app, 900));
-    assert_eq!(app.toasts(), ["Removed the message from view and log"]);
+    assert_eq!(app.toasts(), [""; 0]);
     assert_eq!(app.requests(), []);
 });
 
@@ -1783,4 +1783,198 @@ scenario!(only_pictures_from_discord_show_in_the_log, |app| {
         .filter(|url| !url.contains("/avatars/"))
         .collect::<Vec<_>>();
     assert_eq!(pictures, ["https://cdn.discordapp.com/attachments/1/2/map.png"]);
+});
+
+const FILE_POLL: Duration = Duration::from_millis(200);
+
+struct LogFile(std::path::PathBuf);
+
+impl LogFile {
+    fn new(app: &App, name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("plumecord-{name}-{}.json", std::process::id()));
+        app.save_to(Some(&path));
+        Self(path)
+    }
+
+    fn holds(app: &App, name: &str, text: &str) -> Self {
+        let file = Self::new(app, name);
+        std::fs::write(&file.0, text).unwrap();
+        file
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.0).unwrap()
+    }
+}
+
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn press_file(app: &App, key: &str) -> String {
+    let before = app.toasts().len();
+    phoenix_runtime::press("message-logger", key);
+    for _ in 0..50 {
+        app.elapse(FILE_POLL);
+        if let Some(toast) = app.toasts().get(before) {
+            return toast.clone();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{key} said nothing");
+}
+
+fn recent(back_ms: u64) -> u64 {
+    const EPOCH: u64 = 1_420_070_400_000;
+    (now_ms() - back_ms - EPOCH) << 22
+}
+
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    u64::try_from(now.unwrap().as_millis()).unwrap()
+}
+
+fn iso(ms: u64) -> String {
+    let (days, rest) = (ms / 86_400_000 + 719_468, ms % 86_400_000 / 1_000);
+    let era = days / 146_097;
+    let day = days % 146_097;
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let left = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * left + 2) / 153;
+    let date = left - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}.000Z",
+        rest / 3_600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+fn foreign(id: u64, message: &serde_json::Value) -> serde_json::Value {
+    let mut whole = serde_json::json!({
+        "id": id.to_string(),
+        "channel_id": "71",
+        "type": 0,
+        "timestamp": "2026-12-20T10:00:00.000Z",
+        "author": { "id": "5005", "username": "mira", "globalName": "Mira", "bot": false },
+        "content": "now",
+        "attachments": [],
+        "embeds": [],
+        "mentions": [],
+        "editHistory": [],
+        "deleted": false,
+    });
+    for (key, value) in message.as_object().unwrap() {
+        whole[key] = value.clone();
+    }
+    serde_json::json!({
+        "message_id": id.to_string(),
+        "channel_id": "71",
+        "status": "EDITED",
+        "message": whole,
+    })
+}
+
+scenario!(a_saved_log_comes_back_from_its_file, |app| {
+    app.setting("MessageLogger").switch(true);
+    let id = recent(60_000);
+    delete_logged(app, &in_known_channel(app, id).saying("see you tomorrow"));
+    let file = LogFile::new(app, "roundtrip");
+
+    assert!(press_file(app, "saveLog").starts_with("Saved 1 message to plumecord-roundtrip-"));
+    assert_eq!(app.proposed(), ["message-log.json"]);
+    assert!(file.text().contains("see you tomorrow"));
+    assert_eq!(press_file(app, "readLog"), "Added no messages, 1 already there");
+
+    app.pick(0);
+    app.setting("clearSaved").press();
+    app.elapse(Duration::ZERO);
+    assert!(!export(app).contains("see you tomorrow"));
+
+    assert_eq!(press_file(app, "readLog"), "Added 1 message");
+    assert!(export(app).contains("see you tomorrow"));
+});
+
+scenario!(a_log_of_equicord_is_read_without_its_addresses, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (deleted, edited) = (recent(90_000), recent(60_000));
+    let log = serde_json::json!({ "messages": [
+        foreign(deleted, &serde_json::json!({
+            "content": "gone",
+            "deleted": true,
+            "deletedTimestamp": "2199-01-01T00:00:00.000Z",
+            "embeds": [{ "image": { "url": "https://tracker.example/a.png" } }],
+            "author": { "id": "5005", "username": "mira", "avatar": "../../evil" },
+            "attachments": [
+                { "id": "1", "filename": "cat.png", "size": 3,
+                  "url": "https://cdn.discordapp.com/attachments/1/1/cat.png" },
+                { "id": "2", "filename": "dog.png", "size": 3,
+                  "url": "https://tracker.example/dog.png" },
+            ],
+        })),
+        foreign(edited, &serde_json::json!({
+            "editHistory": [{ "timestamp": iso(now_ms() - 30_000), "content": "before" }],
+        })),
+        foreign(recent(50_000), &serde_json::json!({})),
+        7,
+        null,
+    ] });
+    let _file = LogFile::holds(app, "equicord", &log.to_string());
+
+    assert_eq!(press_file(app, "readLog"), "Added 2 messages, 3 not readable");
+
+    let kept = export(app);
+    for text in ["gone", "before", "attachments/1/1/cat.png", "dog.png", "mira"] {
+        assert!(kept.contains(text), "{text} in {kept}");
+    }
+    for text in ["tracker.example", "evil", "4070908800000"] {
+        assert!(!kept.contains(text), "{text} in {kept}");
+    }
+});
+
+scenario!(a_file_that_is_no_log_changes_nothing, |app| {
+    app.setting("MessageLogger").switch(true);
+    let _file = LogFile::holds(app, "broken", "<html>");
+    assert_eq!(press_file(app, "readLog"), "That file is not a message log");
+
+    let _file = LogFile::holds(app, "empty", r#"{"messages":[]}"#);
+    assert_eq!(press_file(app, "readLog"), "That file holds no logged messages");
+
+    let _file = LogFile::holds(app, "other", r#"{"account":"99","messages":[]}"#);
+    assert_eq!(press_file(app, "readLog"), "That log belongs to another account");
+
+    assert_eq!(press_file(app, "saveLog"), "The log is empty");
+    assert_eq!(app.requests(), []);
+});
+
+scenario!(what_is_already_kept_stays_as_it_is, |app| {
+    app.setting("MessageLogger").switch(true);
+    let id = recent(60_000);
+    delete_logged(app, &in_known_channel(app, id).saying("mine"));
+    let log = serde_json::json!({ "messages": [
+        foreign(id, &serde_json::json!({ "content": "theirs", "deleted": true })),
+    ] });
+    let _file = LogFile::holds(app, "existing", &log.to_string());
+
+    assert_eq!(press_file(app, "readLog"), "Added no messages, 1 already there");
+
+    let kept = export(app);
+    assert!(kept.contains("mine") && !kept.contains("theirs"), "{kept}");
+});
+
+scenario!(a_right_click_on_a_row_offers_what_more_does, |app| {
+    both_on(app);
+    delete_logged(app, &in_known_channel(app, 900));
+    open_log(app);
+    app.pick(2);
+
+    app.page().right_press_part(0);
+
+    assert_eq!(app.copied(), ["900"]);
+    assert_eq!(app.toasts(), ["Copied Message ID"]);
 });

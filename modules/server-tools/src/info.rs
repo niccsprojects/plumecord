@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 
-use crate::Hook;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::ui::{
@@ -8,10 +7,8 @@ use crate::sunbird::plugin::ui::{
     Mounted, Node, Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, add_menu_action,
     mount, open_dialog, open_url, toast,
 };
+use crate::{Hook, times};
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
 const LEVELS: [&str; 5] = ["None", "Low", "Medium", "High", "Highest"];
 const LIST_HEIGHT: u32 = 480;
 const ICON: u32 = 48;
@@ -37,8 +34,8 @@ const SERVER: &str = "SELECT \
         json_extract(CAST(v AS TEXT), '$.username') || ')', \
         json_extract(CAST(v AS TEXT), '$.username')) FROM users \
         WHERE k = substr('00000000000000000000' || json_extract(g, '$.properties.owner_id'), -20)), \
-    strftime('%d %m %Y', ((CAST(k AS INTEGER) >> 22) + 1420070400000) / 1000, 'unixepoch', 'localtime'), \
-    strftime('%d %m %Y', json_extract(g, '$.joined_at_ms') / 1000, 'unixepoch', 'localtime'), \
+    ((CAST(k AS INTEGER) >> 22) + 1420070400000) / 1000, \
+    json_extract(g, '$.joined_at_ms') / 1000, \
     json_extract(g, '$.properties.vanity_url_code'), \
     json_extract(g, '$.properties.preferred_locale'), \
     json_extract(g, '$.properties.verification_level'), \
@@ -147,12 +144,7 @@ const fn number_of(field: &Field) -> Option<i64> {
 }
 
 fn date(field: &Field) -> Option<String> {
-    let text = text_of(field)?;
-    let mut parts = text.split(' ');
-    let day = parts.next()?.trim_start_matches('0');
-    let month = parts.next()?.parse::<usize>().ok()?.checked_sub(1)?;
-    let year = parts.next()?;
-    Some(format!("{day} {} {year}", MONTHS.get(month)?))
+    Some(times::shown(number_of(field)?, times::TimeStyle::Date))
 }
 
 fn facts(row: &[Field]) -> Option<Vec<(&'static str, String)>> {
@@ -304,6 +296,7 @@ fn fact(title: &str, value: &str, owner: Option<&String>) -> Option<Node> {
             Hook::InfoOwner,
             &Component::Row(stack(Space::Xs, Align::Center)),
         )?;
+        hint(&line, "small");
         put(&line, round(face.clone(), OWNER));
         put(&line, value);
         pair.insert(&line, None);
@@ -414,6 +407,7 @@ impl Server {
                 parts.insert(&middle, None);
             }
             let grid = scroll(None, 3)?;
+            hint(&grid, "even");
             for (index, (title, value)) in self.facts.iter().enumerate() {
                 let face = self.owner.as_ref().filter(|_| index == 0);
                 let face = face.map(|(_, face)| face);

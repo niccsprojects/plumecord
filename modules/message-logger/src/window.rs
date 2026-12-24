@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
-use crate::sunbird::plugin::host::{current_user, local_offset, now};
+use crate::sunbird::plugin::host::{current_user, now};
 use crate::sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{Value, get as setting};
@@ -18,10 +18,11 @@ use crate::sunbird::plugin::ui::{
 use sunbird_sdk::Slot;
 
 use crate::clearing::forget_all;
+use crate::times;
 use crate::rules::{CAPS, Key, PAGE, Query, Subject, Tab, in_tab, matches, parse_query, shown};
 use crate::{
     Entry, Hook, InGuild, Kept, NAMES, Names, Options, PER_PAGE, SHOW_BUTTON, SORT_NEWEST, STATE,
-    Toggle, cell_text, confirm_clear, excluded_entry, has_history, host, kept_rows, last_at,
+    Toggle, cell_text, confirm_clear, excluded_entry, files, has_history, host, kept_rows, last_at,
     learn_names, markup, menus, names_in, remove, rows, switch,
 };
 
@@ -456,6 +457,8 @@ pub async fn event(tag: Hook, event: UiEvent) {
             redraw().await;
         }
         (Hook::ClearVisible, UiEvent::Press) => clear_visible().await,
+        (Hook::SaveFile, UiEvent::Press) => files::save_log().await,
+        (Hook::ReadFile, UiEvent::Press) => files::read_log().await,
         (Hook::ClearLog, UiEvent::Press) => {
             confirm_clear().await;
             refresh().await;
@@ -470,8 +473,13 @@ pub async fn event(tag: Hook, event: UiEvent) {
                 go(&format!("https://discord.com/users/{author}"));
             }
         }
-        (Hook::MoreOf(row), UiEvent::Press) => {
-            if let Some(id) = row_id(row) {
+        (Hook::MoreOf(row), press) => {
+            let asked = match press {
+                UiEvent::Press => true,
+                UiEvent::Submit(click) => click == "right",
+                _ => false,
+            };
+            if let Some(id) = row_id(row).filter(|_| asked) {
                 more(id).await;
             }
         }
@@ -846,15 +854,7 @@ fn place(entry: &Entry, direct: &str) -> String {
 }
 
 pub fn when(at: u64) -> String {
-    let offset = i64::from(local_offset(at).unwrap_or(0));
-    let seconds = i64::try_from(at / 1000).unwrap_or(0) + offset;
-    let (year, month, day) = markup::civil(seconds.div_euclid(86_400));
-    let minutes = seconds.rem_euclid(86_400) / 60;
-    format!(
-        "{year}-{month:02}-{day:02} {:02}:{:02}",
-        minutes / 60,
-        minutes % 60
-    )
+    times::shown_ms(at, times::TimeStyle::DateAndClock)
 }
 
 pub fn shown_text(entry: &Entry, text: &str) -> String {
@@ -1064,14 +1064,14 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     let author = author_json(entry);
     let message = hint(
         create(
-            Hook::Window,
+            Hook::MoreOf(index),
             &Component::Row(Stack {
                 gap: Space::Lg,
                 align: Align::Start,
                 wrap: false,
             }),
         )?,
-        &["message"],
+        &["message", "right"],
     );
     if let Some(avatar) = create(
         Hook::Window,
@@ -1251,6 +1251,14 @@ fn draw_body(
         None,
     );
     body.insert(&foot, None);
+    let files = line(Space::Md, true)?;
+    for (label, tag) in [
+        ("Save to File", Hook::SaveFile),
+        ("Add from File", Hook::ReadFile),
+    ] {
+        files.insert(&button(label, tag, ButtonStyle::Secondary, false)?, None);
+    }
+    body.insert(&files, None);
     Some(body)
 }
 

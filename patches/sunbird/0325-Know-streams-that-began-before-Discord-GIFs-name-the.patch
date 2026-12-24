@@ -1,0 +1,641 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:15:28 +0100
+Subject: [PATCH] Know streams that began before Discord, GIFs name their page
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/bigger_stream_preview.rs    |  29 +++++
+ crates/runtime-desktop/src/image_names.rs     | 117 +++++++++++++++--
+ crates/runtime/src/gateway.rs                 |   3 +-
+ crates/runtime/src/voice.rs                   | 104 +++++++++++++--
+ plugins/Cargo.lock                            |   2 +-
+ plugins/bigger-stream-preview/Cargo.toml      |   2 +-
+ plugins/bigger-stream-preview/src/lib.rs      | 120 ++++--------------
+ 7 files changed, 252 insertions(+), 125 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/bigger_stream_preview.rs b/crates/plugin-harness/tests/plugins/bigger_stream_preview.rs
+index c9df3972..5d69d59f 100644
+--- a/crates/plugin-harness/tests/plugins/bigger_stream_preview.rs
++++ b/crates/plugin-harness/tests/plugins/bigger_stream_preview.rs
+@@ -1,3 +1,4 @@
++use phoenix_runtime::voice;
+ use plugin_harness::{
+    Api,
+    App,
+@@ -77,3 +78,31 @@ scenario!(says_when_a_stream_has_no_preview_yet, |app| {
+ 
+    assert_eq!(app.toasts(), ["This stream has no preview yet"]);
+ });
++
++fn login(server: u64, user: u64) -> String {
++   format!(
++      r#"{{"guilds":[{{"id":"{server}","voice_states":[
++         {{"user_id":"{user}","channel_id":"{STAGE}","self_stream":true}}]}}]}}"#
++   )
++}
++
++scenario!(knows_a_stream_older_than_discord, |app| {
++   let user = app.user();
++   voice::carried(&login(SERVER, user.id()));
++   voice::carried(&login(SERVER + 10, user.id() + 1));
++
++   let row = app.user_action();
++   assert!(row.shown_on(user));
++   row.press(user);
++   assert_eq!(app.requests(), [preview(user)]);
++});
++
++scenario!(learns_of_streams_in_a_batch, |app| {
++   let user = app.user();
++   voice::carried(&format!(
++      r#"{{"guild_id":"{SERVER}","voice_states":[
++         {{"user_id":"{}","channel_id":"{STAGE}","self_stream":true}}]}}"#,
++      user.id()
++   ));
++   assert!(app.user_action().shown_on(user));
++});
+diff --git a/crates/runtime-desktop/src/image_names.rs b/crates/runtime-desktop/src/image_names.rs
+index f834b9c2..ac827835 100644
+--- a/crates/runtime-desktop/src/image_names.rs
++++ b/crates/runtime-desktop/src/image_names.rs
+@@ -1,12 +1,16 @@
+-use std::sync::{
+-   OnceLock,
+-   atomic::{
+-      AtomicBool,
+-      Ordering,
++use std::{
++   cell::OnceCell,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
+    },
+ };
+ 
+ use phoenix_hook::image::Image;
++use serde_json::Value;
+ 
+ use crate::{
+    composer::buttons,
+@@ -88,10 +92,35 @@ fn unproxied(url: &str) -> Option<String> {
+    })
+ }
+ 
+-fn label(url: &str, full: bool) -> Option<String> {
+-   let url = url.split(['?', '#']).next()?;
+-   let source = unproxied(url);
+-   let url = source.as_deref().unwrap_or(url);
++fn plain(url: &str) -> String {
++   let url = url.split(['?', '#']).next().unwrap_or_default();
++   unproxied(url).unwrap_or_else(|| url.to_owned())
++}
++
++fn page(message: &str, picture: &str) -> Option<String> {
++   let message = serde_json::from_str::<Value>(message).ok()?;
++   let forwarded = message["message_snapshots"].as_array().into_iter().flatten();
++   std::iter::once(&message)
++      .chain(forwarded.map(|snapshot| &snapshot["message"]))
++      .filter_map(|message| message["embeds"].as_array())
++      .flatten()
++      .find(|embed| {
++         ["thumbnail", "image", "video"].iter().any(|media| {
++            ["url", "proxy_url"].iter().any(|url| {
++               embed[media][url]
++                  .as_str()
++                  .is_some_and(|url| plain(url) == picture)
++            })
++         })
++      })
++      .and_then(|embed| embed["url"].as_str())
++      .filter(|page| page.starts_with("https://") || page.starts_with("http://"))
++      .map(plain)
++}
++
++fn label(url: &str, full: bool, page: impl FnOnce(&str) -> Option<String>) -> Option<String> {
++   let url = plain(url);
++   let url = url.as_str();
+    let (host, path) = split(url)?;
+    let name = path.rsplit('/').next().filter(|name| !name.is_empty())?;
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+@@ -105,7 +134,10 @@ fn label(url: &str, full: bool) -> Option<String> {
+    if !gif && !IMAGES.iter().any(|image| is(image)) {
+       return None;
+    }
+-   Some(if gif || full { url } else { name }.to_owned())
++   if gif && let Some(page) = page(url) {
++      return Some(page);
++   }
++   Some(if full { url } else { name }.to_owned())
+ }
+ 
+ fn overlay(label: &str) -> Option<gpui::RawAnyElement> {
+@@ -147,12 +179,21 @@ unsafe extern "C" fn item_detour(
+    }
+    std::panic::catch_unwind(|| {
+       let url = unsafe { crate::favorite_media::media_url(item) }?;
+-      let label = label(&url, FULL.load(Ordering::Acquire))?;
++      let full = FULL.load(Ordering::Acquire);
++      label(&url, full, |_| None)?;
++      let named = OnceCell::new();
+       Some(unsafe {
+          crate::drawn::append(
+             node,
+             &format!("plumecord-image-name-{index}"),
+-            Box::new(move || overlay(&label)),
++            Box::new(move || {
++               let named = named.get_or_init(|| {
++                  label(&url, full, |picture| {
++                     page(&crate::rows::json(message as u64)?, picture)
++                  })
++               });
++               overlay(named.as_deref()?)
++            }),
+          )
+       })
+    })
+@@ -163,7 +204,14 @@ unsafe extern "C" fn item_detour(
+ 
+ #[cfg(test)]
+ mod tests {
+-   use super::label;
++   use super::{
++      label as label_with,
++      page,
++   };
++
++   fn label(url: &str, full: bool) -> Option<String> {
++      label_with(url, full, |_| None)
++   }
+ 
+    const CAT: &str = "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=6a1b&is=6a19&hm=ab12";
+ 
+@@ -188,6 +236,49 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn a_gif_sites_picture_shows_the_page_of_its_embed() {
++      const PICTURE: &str = "https://static.klipy.com/ii/1f/b2/6l0F.webp";
++      const PAGE: &str = "https://klipy.com/gifs/waving-cat";
++      let proxied = "https://images-ext-1.discordapp.net/external/aB-c/https/static.klipy.com/ii/1f/b2/6l0F.webp?format=webp";
++      let embeds = format!(
++         r#""embeds":[{{"url":"https://example.com/other","thumbnail":{{"url":"https://example.com/a.png"}}}},
++            {{"type":"gifv","url":"{PAGE}","thumbnail":{{"url":"{PICTURE}","proxy_url":"{proxied}"}},
++              "video":{{"url":"https://static.klipy.com/ii/1f/b2/6l0F.mp4"}}}}]"#
++      );
++      let own = format!("{{{embeds}}}");
++      let forward = format!(r#"{{"embeds":[],"message_snapshots":[{{"message":{{{embeds}}}}}]}}"#);
++      for message in [&own, &forward] {
++         for full in [false, true] {
++            let shown = label_with(proxied, full, |picture| page(message, picture));
++            assert_eq!(shown.as_deref(), Some(PAGE));
++         }
++      }
++      assert_eq!(page(&own, "https://static.klipy.com/another.webp"), None);
++      assert_eq!(page("not a message", PICTURE), None);
++      let named = label_with(CAT, false, |_| unreachable!("no GIF site"));
++      assert_eq!(named.as_deref(), Some("cat.png"));
++   }
++
++   #[test]
++   fn a_gif_sites_picture_without_an_embed_shows_its_name() {
++      assert_eq!(
++         label("https://cdn.discordapp.com/attachments/1/2/dance.gif", false).as_deref(),
++         Some("dance.gif")
++      );
++      for url in [
++         "https://media.tenor.com/abc/dance.png",
++         "https://i.imgur.com/abc.png",
++      ] {
++         assert_eq!(label(url, true).as_deref(), Some(url));
++         assert_eq!(label(url, false).as_deref(), url.rsplit('/').next());
++      }
++      assert_eq!(
++         label("https://nottenor.com/abc/dance.png", false).as_deref(),
++         Some("dance.png")
++      );
++   }
++
+    #[test]
+    fn a_linked_image_shows_its_own_link() {
+       assert_eq!(
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 0ccb6a9f..c84d4eec 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -968,7 +968,8 @@ unsafe fn run_detour(
+       ("READY", Some(json)) => crate::vouches::ready(store.addr(), json),
+       ("VOICE_STATE_UPDATE", Some(json)) => crate::voice::update(json),
+       (
+-         "VOICE_STATE_UPDATE_BATCH" | "PASSIVE_UPDATE_V2" | "GUILD_CREATE" | "CALL_CREATE",
++         "VOICE_STATE_UPDATE_BATCH" | "PASSIVE_UPDATE_V2" | "GUILD_CREATE" | "INITIAL_GUILD"
++         | "CALL_CREATE",
+          Some(json),
+       ) => crate::voice::carried(json),
+       _ => {},
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+index 41ead1e0..4fb2aea5 100644
+--- a/crates/runtime/src/voice.rs
++++ b/crates/runtime/src/voice.rs
+@@ -15,12 +15,14 @@ use std::{
+ use serde_json::Value;
+ 
+ pub const KEY: &str = "sunbird:voice";
++pub const STREAM_KEY: &str = "sunbird:stream:";
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Call {
+    guild:   Option<u64>,
+    channel: u64,
+-   since:   u64,
++   since:   Option<u64>,
++   streams: bool,
+ }
+ 
+ static CALLS: LazyLock<Mutex<HashMap<u64, Call>>> = LazyLock::new(Mutex::default);
+@@ -30,6 +32,7 @@ struct State<'a> {
+    user_id:      Option<&'a str>,
+    guild_id:     Option<&'a str>,
+    channel_id:   Option<&'a str>,
++   self_stream:  Option<bool>,
+    #[serde(default)]
+    connected_at: Value,
+ }
+@@ -105,6 +108,12 @@ fn carry(calls: &mut HashMap<u64, Call>, carrier: &Carrier<'_>) {
+       }
+    }
+    for guild in carrier.guilds.iter().flatten() {
++      let server = id(guild.guild_id.or(guild.id));
++      if server.is_some() && guild.voice_states.is_some() {
++         for call in calls.values_mut().filter(|call| call.guild == server) {
++            call.streams = false;
++         }
++      }
+       carry(calls, guild);
+    }
+ }
+@@ -147,15 +156,15 @@ fn next(
+    let Some(channel) = id(state.channel_id) else {
+       return call.filter(|call| call.guild != guild);
+    };
+-   if let Some(call) = call.filter(|call| call.channel == channel) {
+-      return Some(call);
+-   }
++   let known = call.filter(|call| call.channel == channel);
+    Some(Call {
+-      guild,
++      guild: known.map_or(guild, |call| call.guild),
+       channel,
+-      since: joined(&state.connected_at)
+-         .filter(|&at| at <= now)
+-         .or(seen)?,
++      since: known
++         .and_then(|call| call.since)
++         .or_else(|| joined(&state.connected_at).filter(|&at| at <= now))
++         .or(seen),
++      streams: state.self_stream == Some(true),
+    })
+ }
+ 
+@@ -175,19 +184,35 @@ fn joined(at: &Value) -> Option<u64> {
+ }
+ 
+ pub fn answer(key: &str) -> Option<Option<String>> {
++   if let Some(user) = key.strip_prefix(STREAM_KEY) {
++      let call = user.parse().ok().and_then(|user: u64| calls().get(&user).copied());
++      return Some(call.filter(|call| call.streams).map(stream));
++   }
+    let user = match key.strip_prefix(KEY)? {
+       "" => crate::current_user(),
+       user => Some(user.strip_prefix(':')?.parse().ok()?),
+    };
+    let call = user.and_then(|user| calls().get(&user).copied());
+-   Some(call.map(|call| {
+-      format!(
++   Some(call.and_then(|call| {
++      Some(format!(
+          r#"{{"channel_id":"{}","since":{}}}"#,
+-         call.channel, call.since
+-      )
++         call.channel, call.since?
++      ))
+    }))
+ }
+ 
++fn stream(call: Call) -> String {
++   match call.guild {
++      Some(guild) => {
++         format!(
++            r#"{{"guild_id":"{guild}","channel_id":"{}"}}"#,
++            call.channel
++         )
++      },
++      None => format!(r#"{{"channel_id":"{}"}}"#, call.channel),
++   }
++}
++
+ #[cfg(test)]
+ mod tests {
+    use super::*;
+@@ -210,7 +235,8 @@ mod tests {
+          Some(Call {
+             guild:   None,
+             channel: 5,
+-            since:   1_799_999_990_000,
++            since:   Some(1_799_999_990_000),
++            streams: false,
+          })
+       );
+       assert_eq!(
+@@ -221,7 +247,7 @@ mod tests {
+          joined
+       );
+       assert_eq!(
+-         after(joined, r#"{"user_id":"1","channel_id":"6"}"#).map(|call| call.since),
++         after(joined, r#"{"user_id":"1","channel_id":"6"}"#).and_then(|call| call.since),
+          Some(NOW)
+       );
+       assert_eq!(after(joined, r#"{"user_id":"1","channel_id":null}"#), None);
+@@ -247,6 +273,7 @@ mod tests {
+          carry(&mut calls, &serde_json::from_str(json).expect("a payload"));
+          let mut users = calls
+             .iter()
++            .filter(|(_, call)| call.since.is_some())
+             .map(|(&user, call)| (user, call.channel))
+             .collect::<Vec<_>>();
+          users.sort_unstable();
+@@ -265,6 +292,55 @@ mod tests {
+       assert_eq!(read(passive), [(3, 6)]);
+    }
+ 
++   #[test]
++   fn a_stream_is_known_from_any_payload_until_it_ends() {
++      let mut calls = HashMap::new();
++      let mut read = |json: &str| {
++         carry(&mut calls, &serde_json::from_str(json).expect("a payload"));
++         let mut streams = calls
++            .iter()
++            .filter(|(_, call)| call.streams)
++            .map(|(&user, call)| (user, call.guild, call.channel))
++            .collect::<Vec<_>>();
++         streams.sort_unstable();
++         streams
++      };
++      let login = r#"{"guilds":[{"id":"9","voice_states":[
++         {"user_id":"1","channel_id":"5","self_stream":true},
++         {"user_id":"2","channel_id":"5","self_stream":false}]}]}"#;
++      let one = (1, Some(9), 5);
++      assert_eq!(read(login), [one], "one that was there before Discord");
++      let other_account = r#"{"guilds":[{"id":"8","voice_states":[
++         {"user_id":"3","channel_id":"6","self_stream":true}]},{"id":"7"}]}"#;
++      let three = (3, Some(8), 6);
++      assert_eq!(read(other_account), [one, three]);
++      let batch = r#"{"guild_id":"9","voice_states":[
++         {"user_id":"2","channel_id":"5","self_stream":true}]}"#;
++      assert_eq!(read(batch), [one, (2, Some(9), 5), three]);
++      let elsewhere = r#"{"guild_id":"8","removed_voice_states":["1"]}"#;
++      assert_eq!(read(elsewhere), [one, (2, Some(9), 5), three]);
++      let again = r#"{"guilds":[{"id":"9","voice_states":[
++         {"user_id":"1","channel_id":"5"}]}]}"#;
++      assert_eq!(read(again), [three], "both stopped while nothing was heard");
++   }
++
++   #[test]
++   fn a_stream_says_where_it_is() {
++      let call = |guild| {
++         Call {
++            guild,
++            channel: 5,
++            since: None,
++            streams: true,
++         }
++      };
++      assert_eq!(
++         stream(call(Some(9))),
++         r#"{"guild_id":"9","channel_id":"5"}"#
++      );
++      assert_eq!(stream(call(None)), r#"{"channel_id":"5"}"#);
++   }
++
+    #[test]
+    fn a_start_is_read_in_seconds_milliseconds_or_text() {
+       for (at, ms) in [
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 68c1a7af..dd3665e1 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -43,7 +43,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+ 
+ [[package]]
+ name = "bigger-stream-preview"
+-version = "1.1.0"
++version = "1.2.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/bigger-stream-preview/Cargo.toml b/plugins/bigger-stream-preview/Cargo.toml
+index 90e19c09..8f9e1e6c 100644
+--- a/plugins/bigger-stream-preview/Cargo.toml
++++ b/plugins/bigger-stream-preview/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "bigger-stream-preview"
+-version           = "1.1.0"
++version           = "1.2.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/bigger-stream-preview/src/lib.rs b/plugins/bigger-stream-preview/src/lib.rs
+index 967485e4..3169f0a5 100644
+--- a/plugins/bigger-stream-preview/src/lib.rs
++++ b/plugins/bigger-stream-preview/src/lib.rs
+@@ -1,24 +1,18 @@
+-use std::{
+-   cell::RefCell,
+-   collections::HashMap,
+-};
++use std::cell::RefCell;
+ 
+ use sunbird::plugin::{
+    discord::get,
+    gateway::{
+       Filter,
+-      Payload,
+       Subscription,
+       subscribe,
+    },
+-   json::{
+-      Kind,
+-      Value,
+-   },
++   json::Value,
+    log::{
+       Level,
+       write,
+    },
++   storage,
+    types::Icon,
+    ui::{
+       Action,
+@@ -35,10 +29,6 @@ use sunbird_sdk::Event;
+ #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+ enum Hook {
+    Voice,
+-   Supplemental,
+-   Guild,
+-   Passive,
+-   CallCreate,
+    Menu,
+ }
+ 
+@@ -60,63 +50,29 @@ impl Stream {
+ 
+ #[derive(Default)]
+ struct State {
+-   hooks:   Vec<Subscription>,
+-   action:  Option<Action>,
+-   streams: HashMap<u64, Stream>,
++   hooks:  Vec<Subscription>,
++   action: Option<Action>,
+ }
+ 
+ thread_local! {
+    static STATE: RefCell<State> = RefCell::default();
+ }
+ 
+-impl State {
+-   /// Reads voice states wherever a payload carries them: a bare state, a
+-   /// `voice_states` list, a list of either, or a `guilds` list of those.
+-   fn read(&mut self, json: &Value, guild: Option<u64>) {
+-      match json.kind() {
+-         Kind::Array => {
+-            for item in json.items() {
+-               self.read(&item, guild);
+-            }
+-         },
+-         Kind::Object => {
+-            let guild = id(json, "guild_id").or_else(|| id(json, "id")).or(guild);
+-            if let Some(user) = id(json, "user_id") {
+-               self.track(user, json, guild);
+-            }
+-            if let Some(states) = json.get("voice_states") {
+-               self.read(&states, guild);
+-            }
+-            if let Some(guilds) = json.get("guilds") {
+-               self.read(&guilds, None);
+-            }
+-         },
+-         _ => {},
+-      }
+-   }
+-
+-   fn track(&mut self, user: u64, state: &Value, guild: Option<u64>) {
+-      let streaming = state.get("self_stream").and_then(|flag| flag.boolean()) == Some(true);
+-      match id(state, "channel_id") {
+-         Some(channel) if streaming => {
+-            self.streams.insert(user, Stream { guild, channel });
+-         },
+-         _ => {
+-            self.streams.remove(&user);
+-         },
+-      }
+-   }
+-}
+-
+-fn id(json: &Value, key: &str) -> Option<u64> {
+-   json.get(key)?.unsigned()
++fn stream(user: u64) -> Option<Stream> {
++   let json = Value::parse(&storage::get(&format!("sunbird:stream:{user}"))?)?;
++   let id = |key: &str| json.get(key)?.unsigned();
++   Some(Stream {
++      guild:   id("guild_id"),
++      channel: id("channel_id")?,
++   })
+ }
+ 
+ /// Asks Discord for the frame it keeps of a stream, which is what its own
+ /// stream tiles show, and opens it in Discord's image viewer, or in the browser
+ /// where a build has none to open.
+ async fn show(user: u64) {
+-   let Some(stream) = STATE.with_borrow(|state| state.streams.get(&user).copied()) else {
++   let Some(stream) = stream(user) else {
++      toast("This stream has ended");
+       return;
+    };
+    let response = match get(format!("/streams/{}/preview", stream.key(user))).await {
+@@ -153,7 +109,7 @@ struct BiggerStreamPreview;
+    platform: "desktop",
+    grants: [gateway, discord_read],
+    description: "Opens the preview of someone's stream full size from the menu on them (Desktop)",
+-   version: "1.1.0",
++   version: "1.2.0",
+    author: "amaanq",
+    tags: Hook,
+ )]
+@@ -169,15 +125,17 @@ impl Plugin for BiggerStreamPreview {
+          Event::VoiceStateUpdate.name(),
+          all,
+       )?];
+-      for (hook, event) in [
+-         (Hook::Supplemental, Event::ReadySupplemental.name()),
+-         (Hook::Guild, Event::GuildCreate.name()),
+-         (Hook::Passive, Event::PassiveUpdateV2.name()),
+-         (Hook::CallCreate, Event::CallCreate.name()),
++      for event in [
++         Event::ReadySupplemental.name(),
++         Event::GuildCreate.name(),
++         Event::VoiceStateUpdateBatch.name(),
++         Event::PassiveUpdateV2.name(),
++         Event::CallCreate.name(),
++         "INITIAL_GUILD",
+       ] {
+-         match subscribe(hook.into(), event, all) {
++         match subscribe(Hook::Voice.into(), event, all) {
+             Ok(subscription) => hooks.push(subscription),
+-            Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
++            Err(err) => write(Level::Info, &format!("{event} is not tracked: {err:?}")),
+          }
+       }
+       let row = MenuAction {
+@@ -199,36 +157,8 @@ impl Plugin for BiggerStreamPreview {
+       Ok(())
+    }
+ 
+-   async fn gateway_event(tag: Hook, payload: &Payload) {
+-      let json = payload.json();
+-      STATE.with_borrow_mut(|state| {
+-         match tag {
+-            Hook::Supplemental => {
+-               state.streams.clear();
+-               state.read(&json, None);
+-            },
+-            Hook::Passive => {
+-               let Some(guild) = id(&json, "guild_id") else {
+-                  return;
+-               };
+-               if let Some(updated) = json.get("updated_voice_states") {
+-                  state.read(&updated, Some(guild));
+-               }
+-               let removed = json
+-                  .get("removed_voice_states")
+-                  .map(|list| list.items())
+-                  .unwrap_or_default();
+-               for user in removed.iter().filter_map(Value::unsigned) {
+-                  state.streams.remove(&user);
+-               }
+-            },
+-            _ => state.read(&json, None),
+-         }
+-      });
+-   }
+-
+    fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
+-      target == MenuTarget::User && STATE.with_borrow(|state| state.streams.contains_key(&id))
++      target == MenuTarget::User && stream(id).is_some()
+    }
+ 
+    async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {

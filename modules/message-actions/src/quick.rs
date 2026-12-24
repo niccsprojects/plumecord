@@ -11,9 +11,10 @@ use crate::{Hook, Toggle, actions, in_hover_bar, is_on, message_row};
 
 const PING: &str = "shouldMention";
 const NO_PING: &str = "off";
+const ALWAYS: &str = "on";
 
 thread_local! {
-    static SILENT: RefCell<Option<Switch>> = const { RefCell::new(None) };
+    static PINGS: RefCell<Option<(&'static str, Switch)>> = const { RefCell::new(None) };
 }
 
 pub fn settings() -> Vec<Spec> {
@@ -26,7 +27,11 @@ pub fn settings() -> Vec<Spec> {
         title: "Ping when replying".to_owned(),
         description: Some("For replies you start with the keys".to_owned()),
         kind: Kind::Select(Select {
-            options: vec![pick("default", "As Discord does"), pick(NO_PING, "Never")],
+            options: vec![
+                pick("default", "As Discord does"),
+                pick(ALWAYS, "Always"),
+                pick(NO_PING, "Never"),
+            ],
             default: "default".to_owned(),
         }),
     }]
@@ -63,18 +68,27 @@ pub fn mention_button() -> Result<(Action, [Option<Switch>; 2]), String> {
 }
 
 pub fn sync() {
-    let silent = is_on(Toggle::QuickReply)
-        && matches!(setting(PING), Value::Text(picked) if picked == NO_PING);
-    SILENT.with_borrow_mut(|held| {
-        if !silent {
-            *held = None;
-        } else if held.is_none() {
-            *held = take("quick-reply-no-ping")
-                .inspect_err(|_| {
-                    write(Level::Warn, "quick reply: replies ping, as Discord does");
-                })
-                .ok();
+    let wanted = match setting(PING) {
+        Value::Text(picked) if is_on(Toggle::QuickReply) => match picked.as_str() {
+            NO_PING => Some("quick-reply-no-ping"),
+            ALWAYS => Some("quick-reply-ping"),
+            _ => None,
+        },
+        _ => None,
+    };
+    PINGS.with_borrow_mut(|held| {
+        if held.as_ref().map(|(name, _)| *name) == wanted {
+            return;
         }
+        *held = None;
+        *held = wanted.and_then(|name| {
+            take(name)
+                .inspect_err(|_| {
+                    write(Level::Warn, "quick reply: replies ping as Discord does");
+                })
+                .ok()
+                .map(|switch| (name, switch))
+        });
     });
 }
 

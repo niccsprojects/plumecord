@@ -13,7 +13,7 @@ use plumecord_sdk::{Status, Switchboard, Unavailable};
 use sunbird::plugin::discord::{Interceptor, Request};
 use sunbird::plugin::entities::{Body, Message};
 use sunbird::plugin::gateway::{Payload, Subscription};
-use sunbird::plugin::host::{defer, local_offset, now, sleep};
+use sunbird::plugin::host::{defer, now, sleep};
 use sunbird::plugin::messages::SendHook;
 use sunbird::plugin::settings::{self, Kind, Spec, SwitchSpec, Value};
 use sunbird::plugin::storage;
@@ -25,6 +25,8 @@ use sunbird::plugin::ui::{
 };
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
+
+plumecord_sdk::times!(crate::sunbird::plugin);
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -93,14 +95,7 @@ fn blocked(kind: blocklog::Kind, what: &str) {
 }
 
 fn clock(at: u64) -> String {
-    let offset = i64::from(local_offset(at).unwrap_or(0));
-    let seconds = (i64::try_from(at / 1000).unwrap_or(0) + offset).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
+    times::shown_ms(at, times::TimeStyle::ClockWithSeconds)
 }
 
 fn create(tag: Hook, component: &Component) -> Option<Node> {

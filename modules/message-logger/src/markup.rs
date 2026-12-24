@@ -9,6 +9,7 @@ pub trait Names {
     fn user(&self, id: u64) -> Option<&str>;
     fn channel(&self, id: u64) -> Option<&str>;
     fn role(&self, id: u64) -> Option<&str>;
+    fn time(&self, seconds: i64, style: u8) -> String;
 }
 
 pub fn mentions(text: &str) -> Vec<Mention> {
@@ -248,7 +249,7 @@ impl Token<'_> {
                 out.push_str(name);
                 out.push(':');
             }
-            Self::Time(secs, style) => out.push_str(&timestamp(secs, style, now)),
+            Self::Time(secs, style) => out.push_str(&timestamp(secs, style, names, now)),
             Self::Command(name) => {
                 out.push('/');
                 out.push_str(name);
@@ -323,65 +324,16 @@ fn token(text: &str) -> Option<(usize, Token<'_>)> {
     Some((len, token))
 }
 
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-
-const DAYS: [&str; 7] = [
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-];
-
-pub fn civil(days: i64) -> (i64, usize, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (
-        yoe + era * 400 + i64::from(month <= 2),
-        usize::try_from(month).unwrap_or(1),
-        day,
-    )
-}
-
-fn timestamp(secs: i64, style: u8, now: u64) -> String {
+fn timestamp(secs: i64, style: u8, names: &impl Names, now: u64) -> String {
     if style == b'R' {
         return relative(secs, now);
     }
-    let days = secs.div_euclid(86_400);
-    let of_day = secs.rem_euclid(86_400);
-    let (year, month, day) = civil(days);
-    let month_name = MONTHS[month - 1];
-    let weekday = DAYS[usize::try_from(days.rem_euclid(7)).unwrap_or(0)];
-    let (hour, minute, second) = (of_day / 3600, of_day / 60 % 60, of_day % 60);
-    match style {
-        b't' => format!("{hour:02}:{minute:02} UTC"),
-        b'T' => format!("{hour:02}:{minute:02}:{second:02} UTC"),
-        b'd' => format!("{month:02}/{day:02}/{year}"),
-        b'D' => format!("{month_name} {day}, {year}"),
-        b'F' => format!("{weekday}, {month_name} {day}, {year} {hour:02}:{minute:02} UTC"),
-        _ => format!("{month_name} {day}, {year} {hour:02}:{minute:02} UTC"),
-    }
+    let style = if b"tTdDFsS".contains(&style) {
+        style
+    } else {
+        b'f'
+    };
+    names.time(secs, style)
 }
 
 fn relative(secs: i64, now: u64) -> String {

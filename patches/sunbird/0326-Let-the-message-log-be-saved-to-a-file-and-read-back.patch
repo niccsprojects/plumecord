@@ -1,0 +1,484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:24:37 +0100
+Subject: [PATCH] Let the message log be saved to a file and read back
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/recorder.rs |   7 +
+ crates/runtime-desktop/src/lib.rs     |   8 +
+ crates/runtime/src/lib.rs             |   1 +
+ crates/runtime/src/log_files.rs       | 305 ++++++++++++++++++++++++++
+ crates/runtime/src/platform.rs        |   4 +
+ crates/runtime/src/save.rs            |  33 ++-
+ crates/runtime/src/wasm/imports.rs    |   9 +
+ 7 files changed, 366 insertions(+), 1 deletion(-)
+ create mode 100644 crates/runtime/src/log_files.rs
+
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 2ea7cec0..0eeb2f95 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -1256,6 +1256,13 @@ impl Platform for Recorder {
+       }))
+    }
+ 
++   fn open_path(&self) -> Result<Option<PathBuf>, UiRefusal> {
++      if !self.asked("open_path", "open_path".to_owned()) {
++         return Err(UiRefusal::NotOnThisPlatform);
++      }
++      Ok(self.with(|state| state.save_to.clone()))
++   }
++
+    fn saves(&self, _plugin: &str, tag: u32) -> Option<Saving> {
+       self.with(|state| {
+          state.tweaks.iter().rev().find_map(|(_, held)| {
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index fa17c98e..fb2b1486 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1568,6 +1568,14 @@ impl Platform for Desktop {
+       phoenix_ui_desktop::save_path(suggested).map_err(|_| UiRefusal::Failed)
+    }
+ 
++   fn open_path(&self) -> Result<Option<PathBuf>, UiRefusal> {
++      Ok(phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick {
++         title:      "Choose a Message Log (.json)",
++         label:      "Message logs",
++         extensions: &["json"],
++      }))
++   }
++
+    fn show_in_folder(&self, path: &Path) -> Result<(), UiRefusal> {
+       phoenix_ui_desktop::show_in_folder(path).map_err(|_| UiRefusal::Failed)
+    }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 5766bd88..c246aa4a 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -66,6 +66,7 @@ pub mod installer;
+ pub mod js;
+ pub mod links;
+ pub mod local;
++mod log_files;
+ pub mod markup;
+ pub mod native;
+ pub mod own_urls;
+diff --git a/crates/runtime/src/log_files.rs b/crates/runtime/src/log_files.rs
+new file mode 100644
+index 00000000..99c4d7f3
+--- /dev/null
++++ b/crates/runtime/src/log_files.rs
+@@ -0,0 +1,305 @@
++use std::{
++   collections::VecDeque,
++   fmt,
++   fs::File,
++   io::Read as _,
++   path::Path,
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++   },
++};
++
++use serde::{
++   Deserialize,
++   Deserializer,
++   de::{
++      SeqAccess,
++      Visitor,
++   },
++};
++use serde_json::{
++   json,
++   value::RawValue,
++};
++
++const MODULE: &str = "message-logger";
++const KEY: &str = "plumecord:file";
++const SAVE: &str = "/save/";
++const OPEN: &str = "/open";
++
++const LARGEST: u64 = 64 << 20;
++const PIECE: usize = 256 << 10;
++const ENTRY: usize = 128 << 10;
++const ACCOUNT: usize = 24;
++
++const NO_LOG: &str = "That file is not a message log";
++const TOO_LARGE: &str = "That file is larger than 64 MB";
++const NOT_READ: &str = "That file can't be read";
++const NO_DIALOG: &str = "The file window did not open";
++
++enum State {
++   Waiting,
++   Answered(VecDeque<String>),
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++fn state() -> MutexGuard<'static, Option<State>> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn asks(plugin: &str, key: &str) -> bool {
++   plugin == MODULE && key.starts_with(KEY)
++}
++
++pub(crate) fn read(plugin: &str, key: &str) -> Option<Option<String>> {
++   if !asks(plugin, key) {
++      return None;
++   }
++   let mut state = state();
++   let answer = match state.as_mut() {
++      Some(State::Waiting) => return Some(Some("\"waiting\"".to_owned())),
++      Some(State::Answered(answers)) => answers.pop_front(),
++      None => None,
++   };
++   if answer.is_none() || matches!(&*state, Some(State::Answered(left)) if left.is_empty()) {
++      *state = None;
++   }
++   Some(answer)
++}
++
++pub(crate) fn forget(plugin: &str, key: &str) -> bool {
++   let asks = asks(plugin, key);
++   if asks {
++      let mut state = state();
++      if matches!(&*state, Some(State::Answered(_))) {
++         *state = None;
++      }
++   }
++   asks
++}
++
++pub(crate) fn ask(plugin: &str, key: &str, json: &str) -> Option<bool> {
++   if !asks(plugin, key) {
++      return None;
++   }
++   let what = key.strip_prefix(KEY).unwrap_or_default();
++   let name = what.strip_prefix(SAVE).filter(|name| !name.is_empty());
++   if name.is_none() && what != OPEN {
++      return Some(false);
++   }
++   {
++      let mut state = state();
++      if matches!(&*state, Some(State::Waiting)) {
++         return Some(false);
++      }
++      *state = Some(State::Waiting);
++   }
++   let started = match name {
++      Some(name) => {
++         crate::save::start_then(name.to_owned(), json.as_bytes().to_vec(), |saved| {
++            answer([match saved {
++               Ok(Some(name)) => json!({ "saved": name }).to_string(),
++               Ok(None) => "\"cancelled\"".to_owned(),
++               Err(refused) => json!({ "refused": refused }).to_string(),
++            }]);
++         })
++      },
++      None => {
++         std::thread::Builder::new()
++            .name("plumecord-open".to_owned())
++            .spawn(open)
++            .is_ok()
++      },
++   };
++   if !started {
++      answer([json!({ "refused": NO_DIALOG }).to_string()]);
++   }
++   Some(true)
++}
++
++fn answer(answers: impl Into<VecDeque<String>>) {
++   *state() = Some(State::Answered(answers.into()));
++}
++
++fn open() {
++   let picked = crate::platform().map(|platform| platform.open_path());
++   answer(match picked {
++      Some(Ok(Some(path))) => {
++         match log_in(&path) {
++            Ok(answers) => {
++               log::info!("log file: read one in {} pieces", answers.len());
++               answers
++            },
++            Err(refused) => {
++               log::warn!("log file: {refused}");
++               [json!({ "refused": refused }).to_string()].into()
++            },
++         }
++      },
++      Some(Ok(None)) => ["\"cancelled\"".to_owned()].into(),
++      Some(Err(_)) | None => [json!({ "refused": NO_DIALOG }).to_string()].into(),
++   });
++}
++
++fn log_in(path: &Path) -> Result<VecDeque<String>, &'static str> {
++   let file = File::open(path).map_err(|_| NOT_READ)?;
++   let about = file.metadata().map_err(|_| NOT_READ)?;
++   if !about.is_file() {
++      return Err(NOT_READ);
++   }
++   if about.len() > LARGEST {
++      return Err(TOO_LARGE);
++   }
++   let mut text = String::new();
++   let read = file
++      .take(LARGEST + 1)
++      .read_to_string(&mut text)
++      .map_err(|err| {
++         match err.kind() {
++            std::io::ErrorKind::InvalidData => NO_LOG,
++            _ => NOT_READ,
++         }
++      })?;
++   if read as u64 > LARGEST {
++      return Err(TOO_LARGE);
++   }
++   answers(&text).ok_or(NO_LOG)
++}
++
++fn answers(text: &str) -> Option<VecDeque<String>> {
++   #[derive(Deserialize)]
++   struct Log<'text> {
++      #[serde(borrow)]
++      account:  Option<&'text RawValue>,
++      messages: Pieces,
++   }
++
++   let log = serde_json::from_str::<Log<'_>>(text.trim_start_matches('\u{feff}')).ok()?;
++   let account = log
++      .account
++      .map(RawValue::get)
++      .filter(|account| account.len() <= ACCOUNT)
++      .unwrap_or("null");
++   let mut answers = log.messages.0;
++   answers.push_front(format!("{{\"account\":{account}}}"));
++   answers.push_back("\"end\"".to_owned());
++   Some(answers)
++}
++
++struct Pieces(VecDeque<String>);
++
++impl<'de> Deserialize<'de> for Pieces {
++   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++      struct Entries;
++
++      impl<'de> Visitor<'de> for Entries {
++         type Value = Pieces;
++
++         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++            formatter.write_str("a list of messages")
++         }
++
++         fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Pieces, A::Error> {
++            let mut pieces = VecDeque::new();
++            let mut piece = String::from("[");
++            while let Some(entry) = entries.next_element::<&RawValue>()? {
++               let entry = Some(entry.get())
++                  .filter(|entry| entry.len() <= ENTRY)
++                  .unwrap_or("null");
++               if piece.len() > 1 {
++                  if piece.len() + entry.len() > PIECE {
++                     piece.push(']');
++                     pieces.push_back(std::mem::replace(&mut piece, String::from("[")));
++                  } else {
++                     piece.push(',');
++                  }
++               }
++               piece.push_str(entry);
++            }
++            if piece.len() > 1 {
++               piece.push(']');
++               pieces.push_back(piece);
++            }
++            Ok(Pieces(pieces))
++         }
++      }
++
++      deserializer.deserialize_seq(Entries)
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_log_comes_in_pieces_with_its_account() {
++      let entry = format!("{{\"id\":\"1\",\"content\":\"{}\"}}", "a".repeat(100_000));
++      let text = format!(
++         "\u{feff}{{\"version\":1,\"account\":\"42\",\"messages\":[{entry}, {entry},{entry}]}}"
++      );
++      let answers = Vec::from(answers(&text).unwrap());
++      assert_eq!(answers.len(), 4);
++      assert_eq!(answers[0], r#"{"account":"42"}"#);
++      assert_eq!(answers[1], format!("[{entry},{entry}]"));
++      assert_eq!(answers[2], format!("[{entry}]"));
++      assert_eq!(answers[3], "\"end\"");
++   }
++
++   #[test]
++   fn a_log_of_equicord_names_no_account() {
++      let found = answers(r#"{ "messages": [ {"message_id":"1"} ] }"#).unwrap();
++      assert_eq!(found, [r#"{"account":null}"#, r#"[{"message_id":"1"}]"#, "\"end\""]);
++      assert_eq!(answers(r#"{"messages":[]}"#).unwrap(), [r#"{"account":null}"#, "\"end\""]);
++   }
++
++   #[test]
++   fn an_entry_too_long_for_a_message_is_left_out() {
++      let text = format!("{{\"messages\":[\"{}\",1]}}", "a".repeat(ENTRY));
++      assert_eq!(answers(&text).unwrap()[1], "[null,1]");
++   }
++
++   #[test]
++   fn anything_else_is_no_log() {
++      for text in [
++         "",
++         "[]",
++         "{}",
++         "null",
++         r#"{"messages":{}}"#,
++         r#"{"messages":[1}"#,
++         r#"{"messages":[1]} and more"#,
++      ] {
++         assert_eq!(answers(text), None, "{text}");
++      }
++      let account = format!("{{\"account\":[{}1],\"messages\":[]}}", "1,".repeat(20));
++      assert_eq!(answers(&account).unwrap()[0], r#"{"account":null}"#);
++   }
++
++   #[test]
++   fn only_a_file_of_a_bearable_size_is_read() {
++      let dir = std::env::temp_dir().join(format!("plumecord-log-{}", std::process::id()));
++      std::fs::create_dir_all(&dir).unwrap();
++      let path = dir.join("log.json");
++      std::fs::write(&path, br#"{"messages":[1]}"#).unwrap();
++      assert_eq!(log_in(&path).map(|answers| answers.len()), Ok(3));
++      std::fs::write(&path, b"\xff\xfe{").unwrap();
++      assert_eq!(log_in(&path), Err(NO_LOG));
++      File::create(&path).unwrap().set_len(LARGEST + 1).unwrap();
++      assert_eq!(log_in(&path), Err(TOO_LARGE));
++      assert_eq!(log_in(&dir), Err(NOT_READ));
++      std::fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[test]
++   fn only_the_module_has_the_key() {
++      assert_eq!(read("another", "plumecord:file"), None);
++      assert_eq!(ask("another", "plumecord:file/open", "true"), None);
++      assert!(!forget("another", "plumecord:file"));
++      assert_eq!(read(MODULE, "saved:42"), None);
++      assert_eq!(ask(MODULE, "plumecord:file/delete", "true"), Some(false));
++   }
++}
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 0ef6210f..6a05924a 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -1528,6 +1528,10 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   fn open_path(&self) -> Result<Option<PathBuf>, UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
+    fn show_in_folder(&self, _path: &Path) -> Result<(), UiRefusal> {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+diff --git a/crates/runtime/src/save.rs b/crates/runtime/src/save.rs
+index 66b7793b..f725602b 100644
+--- a/crates/runtime/src/save.rs
++++ b/crates/runtime/src/save.rs
+@@ -779,6 +779,8 @@ fn told(saving: Option<Saving>, saved: Result<Option<Saved>, Refused>) -> Option
+    }
+ }
+ 
++const UNFINISHED: &str = "Another save is not finished yet";
++
+ static BUSY: AtomicBool = AtomicBool::new(false);
+ 
+ struct Busy;
+@@ -805,6 +807,35 @@ pub(crate) fn start_bytes(name: String, bytes: Vec<u8>) {
+    run(None, move |platform| save_bytes(&name, &bytes, &platform));
+ }
+ 
++pub(crate) fn start_then(
++   name: String,
++   bytes: Vec<u8>,
++   done: impl FnOnce(Result<Option<String>, &'static str>) + Send + 'static,
++) -> bool {
++   let Some(platform) = crate::platform() else {
++      return false;
++   };
++   if BUSY.swap(true, Ordering::AcqRel) {
++      done(Err(UNFINISHED));
++      return true;
++   }
++   let busy = Busy;
++   std::thread::Builder::new()
++      .name("plumecord-save".to_owned())
++      .spawn(move || {
++         let _busy = busy;
++         let saved = save_bytes(&name, &bytes, &platform);
++         done(match saved {
++            Ok(saved) => Ok(saved.map(|saved| saved.name)),
++            Err(refused) => {
++               log::warn!("save: refused, {refused:?}");
++               Err(refused.text(None))
++            },
++         });
++      })
++      .is_ok()
++}
++
+ fn run(
+    saving: Option<Saving>,
+    save: impl FnOnce(&'static dyn Platform) -> Result<Option<Saved>, Refused> + Send + 'static,
+@@ -813,7 +844,7 @@ fn run(
+       return;
+    };
+    if BUSY.swap(true, Ordering::AcqRel) {
+-      platform.toast("Another save is not finished yet");
++      platform.toast(UNFINISHED);
+       return;
+    }
+    let busy = Busy;
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index cfd6c6dc..1463919c 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -431,6 +431,9 @@ impl storage::Host for Guest {
+       if let Some(time) = crate::clock::answer(&key) {
+          return time;
+       }
++      if let Some(answer) = crate::log_files::read(&self.plugin.name, &key) {
++         return answer;
++      }
+       if key == PASTES_GIFS {
+          return crate::platform()
+             .is_some_and(|platform| platform.pastes_gifs())
+@@ -444,6 +447,9 @@ impl storage::Host for Guest {
+    }
+ 
+    fn set(&mut self, key: String, json: String) -> Result<(), storage::StorageError> {
++      if let Some(asked) = crate::log_files::ask(&self.plugin.name, &key, &json) {
++         return asked.then_some(()).ok_or(storage::StorageError::Disk);
++      }
+       if crate::vouches::reserved(&key) {
+          if crate::vouches::keep_key(&key)
+             && self.plugin.permissions.allows(Permission::DiscordWrite)
+@@ -470,6 +476,9 @@ impl storage::Host for Guest {
+    }
+ 
+    fn delete(&mut self, key: String) {
++      if crate::log_files::forget(&self.plugin.name, &key) {
++         return;
++      }
+       if crate::vouches::reserved(&key) {
+          if let Some(account) = crate::vouches::forget_key(&key)
+             && self.plugin.permissions.allows(Permission::DiscordWrite)

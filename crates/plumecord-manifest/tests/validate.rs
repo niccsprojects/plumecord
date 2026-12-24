@@ -882,3 +882,25 @@ fn toggle_grants_decide_its_risk() {
     .replacen("grants = [", "intercept-only = true\ngrants = [", 1);
     assert!(parse(&intercepting).is_ok());
 }
+
+#[test]
+fn a_setting_belongs_to_a_shipped_toggle() {
+    let named = |id: &str, status: &str, setting: &str| {
+        cosmetic(id).replace("\"shipped\"", &format!("\"{status}\""))
+            + &format!("settings = [\"{setting}\"]\n")
+    };
+    let first = named("First", "shipped", "mine");
+    let second = cosmetic("Second");
+    let later = named("Later", "planned", "early");
+    let unclaimed = |toggles: &str| {
+        parse(&manifest("privacy-shield", "", toggles))
+            .unwrap()
+            .unclaimed(["First", "Later", "mine", "early", "nobodys"])
+    };
+
+    assert_eq!(
+        unclaimed(&format!("{first}{second}{later}")),
+        ["early", "nobodys"]
+    );
+    assert_eq!(unclaimed(&format!("{first}{later}")), [] as [&str; 0]);
+}

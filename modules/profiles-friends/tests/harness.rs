@@ -71,7 +71,7 @@ scenario!(profile_page_lists_reviews, |app| {
     assert_eq!(page.title(), titled(person, " (1 Review)"));
     assert_eq!(
         page.texts(),
-        ["alice", "1 Jan 2026", "Kind and helpful", "1"]
+        ["alice", "Jan 1, 2026", "Kind and helpful", "1"]
     );
     assert_eq!(page.images().len(), 1);
     assert_eq!(

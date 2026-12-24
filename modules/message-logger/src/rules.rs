@@ -248,6 +248,82 @@ pub fn export(account: u64, at: u64, rows_json: &str) -> String {
     format!(r#"{{"version":1,"account":"{account}","exported_at":{at},"messages":{rows_json}}}"#)
 }
 
+pub const AT_MOST: usize = 10;
+const NAME_MAX: usize = 120;
+const ADDRESS_MAX: usize = 2_048;
+const DISCORD_FILES: [&str; 2] = [
+    "https://cdn.discordapp.com/attachments/",
+    "https://media.discordapp.net/attachments/",
+];
+
+#[must_use]
+pub fn sane(id: u64, now: u64) -> bool {
+    (1 << 32..1 << 63).contains(&id) && written_at(id) <= now
+}
+
+#[must_use]
+pub fn plain_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(NAME_MAX)
+        .collect()
+}
+
+#[must_use]
+pub fn discord_file(address: &str) -> bool {
+    address.len() <= ADDRESS_MAX
+        && address.bytes().all(|byte| byte.is_ascii_graphic())
+        && !address.contains("..")
+        && DISCORD_FILES.iter().any(|start| address.starts_with(start))
+}
+
+#[must_use]
+pub fn copied(time: &str) -> Option<String> {
+    let plain = time.len() <= 40
+        && time
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || b"-:.+TZ".contains(&byte));
+    (plain && instant(time).is_some()).then(|| time.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Read {
+    pub added: usize,
+    pub known: usize,
+    pub left_out: usize,
+    pub broken: usize,
+}
+
+#[must_use]
+pub fn told(read: &Read) -> String {
+    let Read {
+        added,
+        known,
+        left_out,
+        broken,
+    } = *read;
+    if added + known + left_out == 0 {
+        return "That file holds no logged messages".to_owned();
+    }
+    let said = match added {
+        0 => "Added no messages".to_owned(),
+        1 => "Added 1 message".to_owned(),
+        _ => format!("Added {added} messages"),
+    };
+    let rest = [
+        (known, "already there"),
+        (left_out, "ignored, too old or too many"),
+        (broken, "not readable"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"));
+    std::iter::once(said)
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     All,

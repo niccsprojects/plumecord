@@ -461,6 +461,10 @@ impl Names for Known {
             _ => None,
         }
     }
+
+    fn time(&self, seconds: i64, style: u8) -> String {
+        format!("{seconds} as {}", char::from(style))
+    }
 }
 
 fn show(text: &str) -> String {
@@ -493,9 +497,9 @@ fn history_tokens_read_as_discord_shows_them() {
     assert_eq!(show("<id:customize>"), "Channels & Roles");
     assert_eq!(show("<https://example.com/a>"), "https://example.com/a");
     assert_eq!(show("a < b > c"), "a < b > c");
-    assert_eq!(show("<t:0:F>"), "Thursday, January 1, 1970 00:00 UTC");
-    assert_eq!(show("<t:1765000000>"), "December 6, 2025 05:46 UTC");
-    assert_eq!(show("<t:1765000000:d>"), "12/06/2025");
+    assert_eq!(show("<t:0:F>"), "0 as F");
+    assert_eq!(show("<t:1765000000>"), "1765000000 as f");
+    assert_eq!(show("<t:1765000000:d>"), "1765000000 as d");
     assert_eq!(show("<t:1764996400:R>"), "1 hour ago");
     assert_eq!(show("<t:1765172800:R>"), "in 2 days");
 }
@@ -1554,4 +1558,79 @@ fn a_reaction_limit_changes_what_is_looked_up() {
     assert!(known.limit(few));
     assert!(!known.has_work());
     assert!(!known.limit(few));
+}
+
+#[test]
+fn only_files_on_discords_own_servers_are_taken_from_a_log() {
+    assert!(logger_rules::discord_file(
+        "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=1&is=2"
+    ));
+    assert!(logger_rules::discord_file(
+        "https://media.discordapp.net/attachments/1/2/cat.png"
+    ));
+    for address in [
+        "",
+        "http://cdn.discordapp.com/attachments/1/2/cat.png",
+        "https://cdn.discordapp.com.evil.example/attachments/1/2/cat.png",
+        "https://cdn.discordapp.com@evil.example/attachments/1/2/cat.png",
+        "https://cdn.discordapp.com/attachments/../emojis/1.png",
+        "https://cdn.discordapp.com/attachments/1/2/a cat.png",
+        "https://cdn.discordapp.com/attachments/1/2/cat.png\n",
+        "https://example.com/?https://cdn.discordapp.com/attachments/1/2/cat.png",
+        "file:///C:/Windows/win.ini",
+    ] {
+        assert!(!logger_rules::discord_file(address), "{address}");
+    }
+    let long = format!(
+        "https://cdn.discordapp.com/attachments/{}",
+        "a".repeat(2_048)
+    );
+    assert!(!logger_rules::discord_file(&long));
+}
+
+#[test]
+fn ids_names_and_times_from_a_log_are_checked() {
+    let id = 1_585_374_743_484_309_629;
+    assert!(logger_rules::sane(id, AT));
+    assert!(!logger_rules::sane(
+        id,
+        logger_rules::written_at(id).saturating_sub(1)
+    ));
+    assert!(!logger_rules::sane(0, AT));
+    assert!(!logger_rules::sane(u64::MAX, u64::MAX));
+
+    assert_eq!(logger_rules::plain_name("a\u{0}b\nc"), "abc");
+    assert_eq!(
+        logger_rules::plain_name(&"ä".repeat(500)).chars().count(),
+        120
+    );
+
+    let time = "2026-12-24T09:30:00.000+00:00";
+    assert_eq!(logger_rules::copied(time).as_deref(), Some(time));
+    for time in ["", "yesterday", "2026-12-24T09:30:00Z<b>", "2026"] {
+        assert_eq!(logger_rules::copied(time), None, "{time}");
+    }
+}
+
+#[test]
+fn reading_a_log_says_what_became_of_it() {
+    let read = logger_rules::Read::default();
+    assert_eq!(
+        logger_rules::told(&read),
+        "That file holds no logged messages"
+    );
+    assert_eq!(
+        logger_rules::told(&logger_rules::Read { added: 1, ..read }),
+        "Added 1 message"
+    );
+    assert_eq!(
+        logger_rules::told(&logger_rules::Read {
+            added: 340,
+            known: 12,
+            left_out: 95,
+            broken: 3,
+        }),
+        "Added 340 messages, 12 already there, 95 ignored, too old or too many, 3 not readable"
+    );
+    assert_eq!(logger_rules::AT_MOST, 10);
 }

@@ -1,0 +1,903 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:10:59 +0100
+Subject: [PATCH] Write times and dates as Discord does
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/send_timestamps.rs          |  17 +-
+ crates/runtime-desktop/src/link_look.rs       |  22 +-
+ crates/runtime-desktop/src/markup.rs          |   5 +-
+ crates/runtime-desktop/src/modal.rs           |   3 +
+ crates/runtime-mobile/src/patches/wasm.rs     |   2 +-
+ crates/runtime/src/alerts.rs                  |   5 +-
+ crates/runtime/src/clock.rs                   | 311 ++++++++++++++++++
+ crates/runtime/src/lib.rs                     |   1 +
+ crates/runtime/src/markup.rs                  | 174 +++++-----
+ crates/runtime/src/wasm/imports.rs            |   3 +
+ plugins/send-timestamps/src/lib.rs            |  13 +-
+ plugins/send-timestamps/src/time.rs           |  43 ---
+ 12 files changed, 440 insertions(+), 159 deletions(-)
+ create mode 100644 crates/runtime/src/clock.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/send_timestamps.rs b/crates/plugin-harness/tests/plugins/send_timestamps.rs
+index b9c761a2..e950a83f 100644
+--- a/crates/plugin-harness/tests/plugins/send_timestamps.rs
++++ b/crates/plugin-harness/tests/plugins/send_timestamps.rs
+@@ -20,7 +20,6 @@ use time::{
+    month_after,
+    month_title,
+    parse_date,
+-   preview,
+    tag,
+    utc,
+    wall,
+@@ -194,14 +193,14 @@ scenario!(every_format_shows_what_it_gives, |app| {
+ 
+    let page = app.page();
+    assert_eq!(page.buttons()[2..=LONG], [
+-      "18:30",
+-      "18:30:00",
+-      "24/12/2026",
+-      "24/12/2026, 18:30",
+-      "24/12/2026, 18:30:00",
+-      "24 December 2026",
+-      "24 December 2026 18:30",
+-      "Thursday, 24 December 2026 18:30",
++      "6:30 PM",
++      "6:30:00 PM",
++      "12/24/2026",
++      "12/24/2026, 6:30 PM",
++      "12/24/2026, 6:30:00 PM",
++      "December 24, 2026",
++      "December 24, 2026 at 6:30 PM",
++      "Thursday, December 24, 2026 at 6:30 PM",
+    ]);
+ });
+ 
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index 645e5c10..f7f60b95 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -655,21 +655,16 @@ pub fn stamp(id: u64, now: i64, clock: &Clock) -> Option<String> {
+    Some(match day(now) - day(sent) {
+       0 => format!("Today at {time}"),
+       1 => format!("Yesterday at {time}"),
+-      _ => clock.format(sent, TimeStyle::ShortDate, now),
++      _ => clock.format(sent, TimeStyle::MediumDateTime, now),
+    })
+ }
+ 
+ fn answered_at(id: u64, now: i64, clock: &Clock) -> Option<String> {
+    let day = stamp(id, now, clock)?;
+-   if let Some(time) = day.strip_prefix("Today at ") {
+-      return Some(time.to_owned());
+-   }
+-   if day.starts_with("Yesterday") {
+-      return Some(day);
+-   }
+-   let sent = i64::try_from(((id >> 22) + DISCORD_EPOCH_MS) / 1000).ok()?;
+-   let time = clock.format(sent, TimeStyle::ShortTime, now);
+-   Some(format!("{day} {time}"))
++   Some(match day.strip_prefix("Today at ") {
++      Some(time) => time.to_owned(),
++      None => day,
++   })
+ }
+ 
+ fn dated(text: String, id: u64) -> String {
+@@ -890,7 +885,10 @@ mod tests {
+       let midnight = sent - sent.rem_euclid(DAY) + DAY;
+       assert_eq!(stamp(id, midnight - 1, &clock).unwrap(), "Today at 14:05");
+       assert_eq!(stamp(id, midnight, &clock).unwrap(), "Yesterday at 14:05");
+-      assert_eq!(stamp(id, midnight + DAY, &clock).unwrap(), "12/22/2025");
++      assert_eq!(
++         stamp(id, midnight + DAY, &clock).unwrap(),
++         "Dec 22, 2025, 14:05"
++      );
+       assert_eq!(
+          stamp(id, midnight - 1, &Clock::utc(true)).unwrap(),
+          "Today at 2:05 PM"
+@@ -898,7 +896,7 @@ mod tests {
+       for (now, text) in [
+          (midnight - 1, "14:05"),
+          (midnight, "Yesterday at 14:05"),
+-         (midnight + DAY, "12/22/2025 14:05"),
++         (midnight + DAY, "Dec 22, 2025, 14:05"),
+       ] {
+          assert_eq!(answered_at(id, now, &clock).as_deref(), Some(text));
+       }
+diff --git a/crates/runtime-desktop/src/markup.rs b/crates/runtime-desktop/src/markup.rs
+index c71470e4..71af006a 100644
+--- a/crates/runtime-desktop/src/markup.rs
++++ b/crates/runtime-desktop/src/markup.rs
+@@ -8,7 +8,6 @@ use std::{
+    sync::{
+       Arc,
+       Mutex,
+-      OnceLock,
+       PoisonError,
+    },
+    time::{
+@@ -71,10 +70,8 @@ fn live_server(id: u64) -> Option<Server> {
+    Some(markup::channel_guild(&database, channel).map_or(Server::Direct, Server::In))
+ }
+ 
+-/// The local clock, its hour cycle read once.
+ pub fn clock() -> Clock {
+-   static HOUR12: OnceLock<bool> = OnceLock::new();
+-   Clock::local(*HOUR12.get_or_init(markup::hour12))
++   Clock::local()
+ }
+ 
+ /// Seconds since the epoch, for relative timestamps.
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index b4f87a63..f05acf7e 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -4204,6 +4204,9 @@ impl Tree<'_> {
+          gpui::style_div(&mut drawn, |s| {
+             s.pad_xy(GLYPH_PAD_PX, GLYPH_PAD_PX);
+             s.lengths(&s.at.corner_radii, gpui_px(HOVER_BAR_RADIUS_PX));
++            if node.hints.has(Hints::SMALL) {
++               s.lengths(&s.at.margin, gpui_px(-GLYPH_PAD_PX));
++            }
+          });
+          #[cfg(x86_desktop)]
+          {
+diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
+index fa8d0fa4..59b682d7 100644
+--- a/crates/runtime-mobile/src/patches/wasm.rs
++++ b/crates/runtime-mobile/src/patches/wasm.rs
+@@ -103,7 +103,7 @@ fn plain_markup(text: &str, id: u64) -> String {
+    let now = std::time::SystemTime::now()
+       .duration_since(std::time::UNIX_EPOCH)
+       .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+-   markup::plain(&parsed, &names, &markup::Clock::local(markup::hour12()), now)
++   markup::plain(&parsed, &names, &markup::Clock::local(), now)
+ }
+ 
+ fn owner(contribution: ContributionId) -> Option<Owned> {
+diff --git a/crates/runtime/src/alerts.rs b/crates/runtime/src/alerts.rs
+index 8e267c42..fa1c2177 100644
+--- a/crates/runtime/src/alerts.rs
++++ b/crates/runtime/src/alerts.rs
+@@ -14,7 +14,8 @@ use crate::{
+    store,
+ };
+ 
+-const SETTINGS: &str = "SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded'";
++pub(crate) const SETTINGS: &str =
++   "SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded'";
+ 
+ #[derive(Deserialize)]
+ #[serde(default)]
+@@ -56,7 +57,7 @@ fn available(settings: &[u8]) -> Option<bool> {
+    Some(status != b"dnd")
+ }
+ 
+-fn last(proto: &[u8], number: u64) -> Option<&[u8]> {
++pub(crate) fn last(proto: &[u8], number: u64) -> Option<&[u8]> {
+    let found = fields(proto)?.into_iter().rev().find_map(|(at, field)| {
+       match field {
+          Field::Bytes(bytes) if at == number => Some(bytes),
+diff --git a/crates/runtime/src/clock.rs b/crates/runtime/src/clock.rs
+new file mode 100644
+index 00000000..9350f181
+--- /dev/null
++++ b/crates/runtime/src/clock.rs
+@@ -0,0 +1,311 @@
++use std::{
++   sync::{
++      Mutex,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++      SystemTime,
++      UNIX_EPOCH,
++   },
++};
++
++use crate::{
++   alerts::last,
++   favorites::{
++      Field,
++      fields,
++   },
++   markup::{
++      Clock,
++      TimeStyle,
++   },
++   store,
++};
++
++pub const KEY: &str = "sunbird:time:";
++
++const FRESH: Duration = Duration::from_secs(5);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Habits {
++   /// 4:20 PM rather than 16:20.
++   pub hour12:      bool,
++   pub month_first: bool,
++}
++
++struct Known {
++   account: Option<u64>,
++   read:    Instant,
++   habits:  Habits,
++}
++
++static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
++static READING: AtomicBool = AtomicBool::new(false);
++
++pub fn habits() -> Habits {
++   let account = crate::account::current_user();
++   let known = KNOWN
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .as_ref()
++      .filter(|known| known.account == account)
++      .map(|known| (known.habits, known.read.elapsed() >= FRESH));
++   match known {
++      Some((habits, old)) => {
++         if old && !READING.swap(true, Ordering::AcqRel) {
++            crate::wasm::session::detach(move || {
++               learn(account, Some(habits));
++               READING.store(false, Ordering::Release);
++            });
++         }
++         habits
++      },
++      None => learn(account, None),
++   }
++}
++
++fn learn(account: Option<u64>, before: Option<Habits>) -> Habits {
++   let habits = settings()
++      .map(|settings| habits_of(&settings, os_language(), hour12))
++      .or(before)
++      .unwrap_or_else(|| habits_of(&[], os_language(), hour12));
++   *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Known {
++      account,
++      read: Instant::now(),
++      habits,
++   });
++   habits
++}
++
++fn settings() -> Option<Vec<u8>> {
++   let database = store::database(&crate::state()?.files_dir()).ok()?;
++   let rows = store::query(&database, crate::alerts::SETTINGS, &[]).ok()?;
++   match rows.rows.into_iter().next()?.into_iter().next()? {
++      store::Cell::Blob(settings) => Some(settings),
++      _ => None,
++   }
++}
++
++fn habits_of(settings: &[u8], os: Option<String>, auto: fn(&str) -> bool) -> Habits {
++   let language = last(settings, 12)
++      .and_then(|localization| last(last(localization, 1)?, 1))
++      .and_then(|language| str::from_utf8(language).ok())
++      .filter(|language| !language.is_empty())
++      .map(str::to_owned)
++      .or(os)
++      .unwrap_or_else(|| "en-US".to_owned());
++   let cycle = last(settings, 13)
++      .and_then(fields)
++      .unwrap_or_default()
++      .into_iter()
++      .rev()
++      .find_map(|(at, field)| {
++         match field {
++            Field::Varint(cycle) if at == 9 => Some(cycle),
++            _ => None,
++         }
++      });
++   Habits {
++      hour12:      match cycle {
++         Some(1) => true,
++         Some(2) => false,
++         _ => auto(&language),
++      },
++      month_first: language.eq_ignore_ascii_case("en-US"),
++   }
++}
++
++fn now() -> i64 {
++   SystemTime::now()
++      .duration_since(UNIX_EPOCH)
++      .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
++}
++
++pub fn answer(key: &str) -> Option<Option<String>> {
++   let (style, at) = key.strip_prefix(KEY)?.split_once(':')?;
++   let shown = || {
++      let style = TimeStyle::written(style)?;
++      let text = Clock::local().format(at.parse().ok()?, style, now());
++      serde_json::to_string(&text).ok()
++   };
++   Some(shown())
++}
++
++#[cfg_attr(not(windows), allow(dead_code))]
++fn same_language(discord: &str, os: &str) -> bool {
++   discord.eq_ignore_ascii_case(os)
++      || !discord.contains('-')
++         && os
++            .split('-')
++            .next()
++            .is_some_and(|os| discord.eq_ignore_ascii_case(os))
++}
++
++#[cfg(windows)] use windows::{
++   hour12,
++   os_language,
++};
++
++#[cfg(windows)]
++mod windows {
++   use super::same_language;
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn GetLocaleInfoEx(name: *const u16, kind: u32, data: *mut u16, len: i32) -> i32;
++      fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
++   }
++
++   const TIME_FORMAT: u32 = 0x1003;
++
++   fn text<const LEN: usize>(read: impl FnOnce(*mut u16, i32) -> i32) -> Option<String> {
++      let mut text = [0u16; LEN];
++      let len = usize::try_from(read(text.as_mut_ptr(), i32::try_from(LEN).ok()?)).ok()?;
++      let text = text.get(..len.checked_sub(1)?)?;
++      Some(String::from_utf16_lossy(text))
++   }
++
++   pub fn os_language() -> Option<String> {
++      // SAFETY: the call writes at most `len` units to `name`.
++      text::<85>(|name, len| unsafe { GetUserDefaultLocaleName(name, len) })
++   }
++
++   fn counts_to_12(language: Option<&str>) -> Option<bool> {
++      let name = language.map(|language| language.encode_utf16().chain([0]).collect::<Vec<_>>());
++      let name = name.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
++      // SAFETY: `name` is null, which means the user's own, or ends in a zero,
++      // and the call writes at most `len` units to `format`.
++      let format =
++         text::<80>(|format, len| unsafe { GetLocaleInfoEx(name, TIME_FORMAT, format, len) })?;
++      format
++         .chars()
++         .find(|unit| matches!(unit, 'h' | 'H'))
++         .map(|unit| unit == 'h')
++   }
++
++   pub fn hour12(language: &str) -> bool {
++      let own = os_language().is_some_and(|os| same_language(language, &os));
++      let its = if own {
++         None
++      } else {
++         counts_to_12(Some(language))
++      };
++      its.or_else(|| counts_to_12(None)).unwrap_or(true)
++   }
++}
++
++#[cfg(not(windows))]
++fn os_language() -> Option<String> {
++   let name = ["LC_ALL", "LC_TIME", "LANG"]
++      .into_iter()
++      .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
++   let tag = name.split(['.', '@']).next()?;
++   (tag != "C" && tag != "POSIX").then(|| tag.replace('_', "-"))
++}
++
++#[cfg_attr(windows, allow(dead_code))]
++fn counts_to_12(language: &str) -> bool {
++   matches!(
++      language,
++      "en"
++         | "en-US"
++         | "en-CA"
++         | "en-AU"
++         | "en-NZ"
++         | "en-IN"
++         | "en-PH"
++         | "es-US"
++         | "es-MX"
++         | "hi"
++         | "hi-IN"
++         | "ar"
++         | "ar-EG"
++         | "ar-SA"
++         | "ko"
++         | "ko-KR"
++         | "zh-TW"
++         | "el"
++         | "bn-BD"
++         | "ur-PK"
++         | "fil-PH"
++   )
++}
++
++#[cfg(not(windows))]
++fn hour12(language: &str) -> bool {
++   counts_to_12(language)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn settings(language: &str, cycle: Option<u8>) -> Vec<u8> {
++      let len = |bytes: &[u8]| u8::try_from(bytes.len()).unwrap();
++      let value = [&[0x0A, len(language.as_bytes())], language.as_bytes()].concat();
++      let localization = [&[0x0A, len(&value)], &value[..]].concat();
++      let mut out = [&[0x62, len(&localization)], &localization[..]].concat();
++      if let Some(cycle) = cycle {
++         out.extend([0x6A, 4, 0x10, 1, 0x48, cycle]);
++      }
++      out
++   }
++
++   fn read(settings: &[u8]) -> (bool, bool) {
++      let habits = habits_of(settings, Some("de-DE".to_owned()), counts_to_12);
++      (habits.hour12, habits.month_first)
++   }
++
++   #[test]
++   fn discords_language_counts_and_not_the_one_of_windows() {
++      assert_eq!(read(&settings("en-US", None)), (true, true));
++      assert_eq!(read(&settings("en-GB", None)), (false, false));
++      assert_eq!(read(&settings("de", None)), (false, false));
++      assert_eq!(read(b""), (false, false));
++      assert_eq!(read(b"\x62\xff"), (false, false));
++   }
++
++   #[test]
++   fn the_time_format_setting_comes_first() {
++      assert_eq!(read(&settings("en-US", Some(2))), (false, true));
++      assert_eq!(read(&settings("en-GB", Some(1))), (true, false));
++      assert_eq!(read(&settings("en-US", Some(0))), (true, true));
++   }
++
++   #[test]
++   fn a_language_is_known_with_and_without_its_country() {
++      assert!(same_language("de", "de-DE"));
++      assert!(same_language("en-US", "en-us"));
++      assert!(!same_language("en-US", "en-GB"));
++      assert!(!same_language("en-GB", "de-DE"));
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn windows_answers_for_a_language_that_is_not_its_own() {
++      let own = os_language().expect("Windows has a language");
++      if !same_language("en-US", &own) {
++         assert!(hour12("en-US"));
++      }
++      if !same_language("en-GB", &own) {
++         assert!(!hour12("en-GB"));
++      }
++   }
++
++   #[test]
++   fn only_times_are_answered() {
++      assert_eq!(answer("sunbird:voice"), None);
++      assert_eq!(answer("sunbird:time:x:0"), Some(None));
++      assert_eq!(answer("sunbird:time:t:soon"), Some(None));
++      let shown = answer("sunbird:time:D:1766500000")
++         .flatten()
++         .expect("a date");
++      assert!(shown.starts_with('"') && shown.contains("December") && shown.contains("2025"));
++   }
++}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index dfb3690b..5766bd88 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -51,6 +51,7 @@ pub mod account;
+ pub mod alerts;
+ pub mod arguments;
+ mod atomic_file;
++pub mod clock;
+ pub mod attachments;
+ pub mod console;
+ pub mod debug;
+diff --git a/crates/runtime/src/markup.rs b/crates/runtime/src/markup.rs
+index 1e6ac4af..71f68cb5 100644
+--- a/crates/runtime/src/markup.rs
++++ b/crates/runtime/src/markup.rs
+@@ -73,6 +73,10 @@ pub enum TimeStyle {
+    ShortDateTime,
+    /// `F`, with the weekday.
+    LongDateTime,
++   NumericDateTime,
++   NumericDateLongTime,
++   MediumDate,
++   MediumDateTime,
+    /// `R`, like 2 hours ago.
+    Relative,
+ }
+@@ -86,10 +90,21 @@ impl TimeStyle {
+          b'D' => Self::LongDate,
+          b'f' => Self::ShortDateTime,
+          b'F' => Self::LongDateTime,
++         b's' => Self::NumericDateTime,
++         b'S' => Self::NumericDateLongTime,
+          b'R' => Self::Relative,
+          _ => return None,
+       })
+    }
++
++   pub fn written(name: &str) -> Option<Self> {
++      match name.as_bytes() {
++         b"m" => Some(Self::MediumDate),
++         b"M" => Some(Self::MediumDateTime),
++         &[letter] => Self::from_letter(letter),
++         _ => None,
++      }
++   }
+ }
+ 
+ /// The markdown a span sits in, as bits.
+@@ -1017,27 +1032,30 @@ pub(crate) const fn civil(days: i64) -> (i64, usize, i64) {
+ #[derive(Clone, Copy, Debug)]
+ pub struct Clock {
+    /// 4:20 PM rather than 16:20.
+-   pub hour12: bool,
++   pub hour12:      bool,
++   pub month_first: bool,
+    /// Seconds east of UTC at a given moment.
+-   pub offset: fn(i64) -> i64,
++   pub offset:      fn(i64) -> i64,
+ }
+ 
+ impl Clock {
+-   /// The local time zone, read through the OS for each date so daylight
+-   /// saving shifts with it.
++   /// As Discord writes times now, in the local time zone, which is read
++   /// through the OS for each date so daylight saving shifts with it.
+    #[must_use]
+-   pub const fn local(hour12: bool) -> Self {
++   pub fn local() -> Self {
++      let habits = crate::clock::habits();
+       Self {
+-         hour12,
+-         offset: local_offset,
++         hour12:      habits.hour12,
++         month_first: habits.month_first,
++         offset:      local_offset,
+       }
+    }
+ 
+-   /// UTC, for tests.
+    #[must_use]
+    pub const fn utc(hour12: bool) -> Self {
+       Self {
+          hour12,
++         month_first: true,
+          offset: |_| 0,
+       }
+    }
+@@ -1057,6 +1075,14 @@ impl Clock {
+       }
+    }
+ 
++   fn date(&self, month: &str, (year, day): (i64, i64), out: &mut String) {
++      let _ = if self.month_first {
++         write!(out, "{month} {day}, {year}")
++      } else {
++         write!(out, "{day} {month} {year}")
++      };
++   }
++
+    /// `secs` in `style`, like Discord's English formats. `now` (seconds since
+    /// the epoch) dates relative timestamps.
+    #[must_use]
+@@ -1076,18 +1102,37 @@ impl Clock {
+       match style {
+          TimeStyle::ShortTime => self.time(hour, minute, None, &mut out),
+          TimeStyle::LongTime => self.time(hour, minute, Some(second), &mut out),
+-         TimeStyle::ShortDate => {
+-            let _ = write!(out, "{month:02}/{day:02}/{year}");
++         TimeStyle::ShortDate | TimeStyle::NumericDateTime | TimeStyle::NumericDateLongTime => {
++            #[expect(clippy::cast_possible_wrap, reason = "1 to 12")]
++            let month = month as i64;
++            let (first, then) = if self.month_first {
++               (month, day)
++            } else {
++               (day, month)
++            };
++            let _ = write!(out, "{first:02}/{then:02}/{year}");
++            if style != TimeStyle::ShortDate {
++               out.push_str(", ");
++               let second = (style == TimeStyle::NumericDateLongTime).then_some(second);
++               self.time(hour, minute, second, &mut out);
++            }
+          },
+-         TimeStyle::LongDate => {
+-            let _ = write!(out, "{month_name} {day}, {year}");
++         TimeStyle::LongDate => self.date(month_name, (year, day), &mut out),
++         TimeStyle::MediumDate => self.date(&month_name[..3], (year, day), &mut out),
++         TimeStyle::MediumDateTime => {
++            self.date(&month_name[..3], (year, day), &mut out);
++            out.push_str(", ");
++            self.time(hour, minute, None, &mut out);
+          },
+          TimeStyle::ShortDateTime => {
+-            let _ = write!(out, "{month_name} {day}, {year} at ");
++            self.date(month_name, (year, day), &mut out);
++            out.push_str(" at ");
+             self.time(hour, minute, None, &mut out);
+          },
+          TimeStyle::LongDateTime => {
+-            let _ = write!(out, "{weekday}, {month_name} {day}, {year} at ");
++            let _ = write!(out, "{weekday}, ");
++            self.date(month_name, (year, day), &mut out);
++            out.push_str(" at ");
+             self.time(hour, minute, None, &mut out);
+          },
+          TimeStyle::Relative => {},
+@@ -1186,37 +1231,6 @@ pub fn utc_offset(at: u64) -> Option<i32> {
+    i32::try_from(delta / 10_000_000).ok()
+ }
+ 
+-#[cfg(windows)]
+-mod windows {
+-   #[link(name = "kernel32")]
+-   unsafe extern "system" {
+-      fn GetLocaleInfoEx(name: *const u16, kind: u32, data: *mut u16, len: i32) -> i32;
+-   }
+-
+-   /// `LOCALE_STIMEFORMAT`, like `h:mm:ss tt`.
+-   const TIME_FORMAT: u32 = 0x1003;
+-
+-   /// Whether the user's time format counts hours to 12 (`h`) or 24 (`H`).
+-   pub fn hour12() -> Option<bool> {
+-      let mut format = [0u16; 80];
+-      // SAFETY: a null name means the user's locale, and the call writes at
+-      // most `len` units into `format`.
+-      let len = unsafe {
+-         GetLocaleInfoEx(
+-            std::ptr::null(),
+-            TIME_FORMAT,
+-            format.as_mut_ptr(),
+-            i32::try_from(format.len()).ok()?,
+-         )
+-      };
+-      let format = String::from_utf16_lossy(&format[..usize::try_from(len).ok()?]);
+-      format
+-         .chars()
+-         .find(|c| matches!(c, 'h' | 'H'))
+-         .map(|c| c == 'h')
+-   }
+-}
+-
+ /// The server a message is in, as far as the caller knows.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Server {
+@@ -1249,41 +1263,6 @@ pub fn names_for(markup: &Markup, id: u64, server: Server) -> Names {
+    Names::read(&database, &mentions, guild)
+ }
+ 
+-/// Whether clocks read 4:20 PM rather than 16:20 here, from the locale's
+-/// time format, and 12-hour where it cannot be read, as Discord's English is.
+-#[must_use]
+-pub fn hour12() -> bool {
+-   #[cfg(windows)]
+-   {
+-      windows::hour12().unwrap_or(true)
+-   }
+-   #[cfg(not(windows))]
+-   {
+-      let locale = ["LC_ALL", "LC_TIME", "LANG"]
+-         .into_iter()
+-         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
+-      locale.is_none_or(|locale| hour12_locale(&locale))
+-   }
+-}
+-
+-/// Whether `locale` (like `en_US.UTF-8`) reads clocks in 12 hours.
+-#[cfg_attr(windows, allow(dead_code))]
+-fn hour12_locale(locale: &str) -> bool {
+-   let tag = locale
+-      .split(['.', '@'])
+-      .next()
+-      .unwrap_or_default()
+-      .replace('-', "_");
+-   if tag == "C" || tag == "POSIX" {
+-      return true;
+-   }
+-   matches!(
+-      tag.as_str(),
+-      "en_US" | "en_CA" | "en_AU" | "en_NZ" | "en_IN" | "en_PH" | "es_US" | "es_MX" | "hi_IN"
+-         | "ar_EG" | "ar_SA" | "ko_KR" | "zh_TW" | "bn_BD" | "ur_PK" | "fil_PH"
+-   ) || tag == "en"
+-}
+-
+ /// `markup` as one run of plain text, the way phones show it.
+ ///
+ /// Mentions show as names, custom emojis as `:name:`, timestamps as dates and
+@@ -1473,8 +1452,8 @@ mod tests {
+       assert_eq!(clock.format(1_765_000_000, TimeStyle::ShortTime, NOW), "05:46");
+       assert_eq!(clock.format(1_765_043_200, TimeStyle::LongTime, NOW), "17:46:40");
+       let east = Clock {
+-         hour12: true,
+          offset: |_| 3600,
++         ..Clock::utc(true)
+       };
+       assert_eq!(east.format(1_765_000_000, TimeStyle::ShortTime, NOW), "6:46 AM");
+       assert_eq!(Clock::utc(true).format(1_765_022_000, TimeStyle::ShortTime, NOW), "11:53 AM");
+@@ -1482,10 +1461,35 @@ mod tests {
+          Clock::utc(true).format(1_765_022_000 + 3600, TimeStyle::ShortTime, NOW),
+          "12:53 PM"
+       );
+-      assert!(hour12_locale("en_US.UTF-8"));
+-      assert!(hour12_locale("C"));
+-      assert!(!hour12_locale("en_GB.UTF-8"));
+-      assert!(!hour12_locale("de_DE@euro"));
++      assert_eq!(show("<t:1765000000:s>"), "12/06/2025, 5:46 AM");
++      assert_eq!(show("<t:1765000000:S>"), "12/06/2025, 5:46:40 AM");
++      let british = Clock {
++         month_first: false,
++         ..clock
++      };
++      for (name, american, theirs) in [
++         ("d", "12/06/2025", "06/12/2025"),
++         ("s", "12/06/2025, 5:46 AM", "06/12/2025, 05:46"),
++         ("m", "Dec 6, 2025", "6 Dec 2025"),
++         ("M", "Dec 6, 2025, 5:46 AM", "6 Dec 2025, 05:46"),
++         ("D", "December 6, 2025", "6 December 2025"),
++         (
++            "f",
++            "December 6, 2025 at 5:46 AM",
++            "6 December 2025 at 05:46",
++         ),
++         (
++            "F",
++            "Saturday, December 6, 2025 at 5:46 AM",
++            "Saturday, 6 December 2025 at 05:46",
++         ),
++      ] {
++         let style = TimeStyle::written(name).unwrap();
++         assert_eq!(Clock::utc(true).format(1_765_000_000, style, NOW), american);
++         assert_eq!(british.format(1_765_000_000, style, NOW), theirs);
++      }
++      assert_eq!(TimeStyle::written("x"), None);
++      assert_eq!(show("<t:1765000000:m>"), "<t:1765000000:m>");
+    }
+ 
+    #[test]
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index dc7eece2..cfd6c6dc 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -428,6 +428,9 @@ impl storage::Host for Guest {
+       if let Some(call) = crate::voice::answer(&key) {
+          return call;
+       }
++      if let Some(time) = crate::clock::answer(&key) {
++         return time;
++      }
+       if key == PASTES_GIFS {
+          return crate::platform()
+             .is_some_and(|platform| platform.pastes_gifs())
+diff --git a/plugins/send-timestamps/src/lib.rs b/plugins/send-timestamps/src/lib.rs
+index 982c99e3..c1aa42e5 100644
+--- a/plugins/send-timestamps/src/lib.rs
++++ b/plugins/send-timestamps/src/lib.rs
+@@ -9,6 +9,7 @@ use sunbird::plugin::{
+       local_offset,
+       now,
+    },
++   json::Value,
+    log::{
+       Level,
+       write,
+@@ -17,6 +18,7 @@ use sunbird::plugin::{
+       SendHook,
+       hook_send,
+    },
++   storage,
+    types::{
+       Icon,
+       Place,
+@@ -56,7 +58,6 @@ use time::{
+    month_after,
+    month_title,
+    parse_date,
+-   preview,
+    tag,
+    utc,
+    weeks,
+@@ -123,6 +124,12 @@ thread_local! {
+    static PICKER: RefCell<Option<Picker>> = const { RefCell::new(None) };
+ }
+ 
++fn shown(seconds: u64, style: char) -> String {
++   storage::get(&format!("sunbird:time:{style}:{seconds}"))
++      .and_then(|json| Value::parse(&json)?.text())
++      .unwrap_or_default()
++}
++
+ fn local_now() -> Option<u64> {
+    let now = now();
+    now.checked_add_signed(i64::from(local_offset(now)?) * 1000)
+@@ -388,10 +395,10 @@ impl Picker {
+    fn refresh(&self) {
+       let picked = self.picked();
+       if let Some((date, minutes)) = picked {
+-         let now = local_now().unwrap_or_default();
++         let at = epoch(date, minutes, local_offset).unwrap_or_default();
+          for (node, style) in self.formats.iter().zip(FORMATS) {
+             let _ = node.update(&button(
+-               &preview(date, minutes, style, now),
++               &shown(at, style),
+                chosen(style == self.style),
+                None,
+                false,
+diff --git a/plugins/send-timestamps/src/time.rs b/plugins/send-timestamps/src/time.rs
+index ef1e27e0..28303282 100644
+--- a/plugins/send-timestamps/src/time.rs
++++ b/plugins/send-timestamps/src/time.rs
+@@ -15,15 +15,6 @@ const MONTHS: [&str; 12] = [
+    "November",
+    "December",
+ ];
+-const WEEKDAYS: [&str; 7] = [
+-   "Thursday",
+-   "Friday",
+-   "Saturday",
+-   "Sunday",
+-   "Monday",
+-   "Tuesday",
+-   "Wednesday",
+-];
+ 
+ pub fn minutes(time: &str) -> Option<u64> {
+    let lower = time.to_ascii_lowercase();
+@@ -144,37 +135,3 @@ pub fn fields(wall: u64) -> Option<(String, String)> {
+       format!("{:02}:{:02}", minutes / 60, minutes % 60),
+    ))
+ }
+-
+-fn relative(wall: u64, from: u64) -> String {
+-   let apart = wall.abs_diff(from) / MINUTE_MS;
+-   let (count, unit) = match apart {
+-      0 => return "now".to_owned(),
+-      1..60 => (apart, "minute"),
+-      60..1440 => (apart / 60, "hour"),
+-      _ => (apart / 1440, "day"),
+-   };
+-   let plural = if count == 1 { "" } else { "s" };
+-   if wall > from {
+-      format!("in {count} {unit}{plural}")
+-   } else {
+-      format!("{count} {unit}{plural} ago")
+-   }
+-}
+-
+-pub fn preview(date: (i32, u32, u32), minutes: u64, style: char, now: u64) -> String {
+-   let (year, month, day) = date;
+-   let name = month_name(month);
+-   let weekday = WEEKDAYS[usize::try_from(days(date).rem_euclid(7)).unwrap_or_default()];
+-   let clock = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+-   match style {
+-      't' => clock,
+-      'T' => format!("{clock}:00"),
+-      'd' => format!("{day:02}/{month:02}/{year}"),
+-      's' => format!("{day:02}/{month:02}/{year}, {clock}"),
+-      'S' => format!("{day:02}/{month:02}/{year}, {clock}:00"),
+-      'D' => format!("{day} {name} {year}"),
+-      'F' => format!("{weekday}, {day} {name} {year} {clock}"),
+-      'R' => wall(date, minutes).map_or_else(String::new, |wall| relative(wall, now)),
+-      _ => format!("{day} {name} {year} {clock}"),
+-   }
+-}

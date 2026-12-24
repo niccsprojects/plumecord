@@ -1077,6 +1077,8 @@ scenario!(quick_reply_pings_unless_told_not_to, |app| {
     assert_eq!(app.tweaks(), [], "the setting alone holds nothing");
     app.setting("QuickReply").switch(true);
     assert_eq!(app.tweaks(), [Tweak::QuickReply, Tweak::QuickReplyNoPing]);
+    app.setting("shouldMention").pick("on");
+    assert_eq!(app.tweaks(), [Tweak::QuickReply, Tweak::QuickReplyPing]);
     app.setting("shouldMention").pick("default");
     assert_eq!(app.tweaks(), [Tweak::QuickReply]);
     app.setting("QuickReply").switch(false);

@@ -80,6 +80,7 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 ## What stays on your PC
 
 - Message Logger keeps deleted and edited messages for 30 days by default, in files that are not encrypted. They are other people's words, so think before you share them
+- A log you save to a file is not encrypted either. A log you add from a file stays on this PC, and only its pictures from Discord's file server load
 - Relationship notifier keeps the IDs and names of your friends, incoming friend requests, servers and groups, one list per account, in files that are not encrypted. Turning it off deletes the lists. Nobody is told that you compare them
 - Hide media keeps the IDs of what you hid and a copy of the file links and embeds, so it can show them again. Hide messages keeps its IDs only with Keep messages hidden after a restart on, otherwise it forgets them when Discord closes. Discord and other people never learn what you hide
 - Translate keys and the ReviewDB token are kept in files that are not encrypted either

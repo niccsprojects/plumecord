@@ -1,4 +1,5 @@
 mod clearing;
+mod files;
 mod looks;
 mod markup;
 mod menus;
@@ -20,7 +21,7 @@ use sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Request, 
 use sunbird::plugin::discord_write::intercept_responses;
 use sunbird::plugin::entities::{Attachment, Body, Message, MessageFlags, User};
 use sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
-use sunbird::plugin::host::{current_user, defer, local_offset, now, running_on, sleep};
+use sunbird::plugin::host::{current_user, defer, now, running_on, sleep};
 use sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
@@ -35,6 +36,8 @@ use sunbird::plugin::ui::{
 use sunbird_sdk::{Api, Decoration, Event};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
+
+plumecord_sdk::times!(crate::sunbird::plugin);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
@@ -89,9 +92,11 @@ enum Hook {
     Jump(u32),
     Profile(u32),
     Version(u32),
+    SaveFile,
+    ReadFile,
 }
 
-const FIXED: [Hook; 48] = [
+const FIXED: [Hook; 50] = [
     Hook::History,
     Hook::Deleted,
     Hook::Create,
@@ -140,6 +145,8 @@ const FIXED: [Hook; 48] = [
     Hook::Bind,
     Hook::BringBack,
     Hook::LookAgain,
+    Hook::SaveFile,
+    Hook::ReadFile,
 ];
 const VERSION_TAGS: u32 = 1 << 15;
 const ROW_TAGS: u32 = 1 << 16;
@@ -232,6 +239,8 @@ const KEEP_ACROSS_RESTARTS: &str = "keepAcrossRestarts";
 const DAYS_TO_KEEP: &str = "daysToKeep";
 const EXPORT_LOG: &str = "exportLog";
 const CLEAR_SAVED: &str = "clearSaved";
+const SAVE_LOG: &str = "saveLog";
+const READ_LOG: &str = "readLog";
 const NOTIFY_GHOST_PINGS: &str = "notifyGhostPings";
 const DAYS_DEFAULT: f64 = 30.0;
 const SORT_NEWEST: &str = "sortNewest";
@@ -448,6 +457,18 @@ fn settings_page() -> Vec<Spec> {
         Kind::Button(None),
     ));
     specs.push(spec(
+        SAVE_LOG,
+        "Save log to a file",
+        Some("Everything kept for this account, where you choose"),
+        Kind::Button(None),
+    ));
+    specs.push(spec(
+        READ_LOG,
+        "Add a log from a file",
+        Some("One saved here or by MessageLoggerEnhanced. What is already kept stays"),
+        Kind::Button(None),
+    ));
+    specs.push(spec(
         CLEAR_SAVED,
         "Clear log",
         Some("Forgets what was kept for this account on this PC"),
@@ -647,6 +668,10 @@ impl markup::Names for InGuild<'_> {
 
     fn role(&self, id: u64) -> Option<&str> {
         self.names.roles.get(&id).map(String::as_str)
+    }
+
+    fn time(&self, seconds: i64, style: u8) -> String {
+        times::shown(seconds, times::TimeStyle::Written(style))
     }
 }
 
@@ -1603,9 +1628,7 @@ fn ensure_account() {
 }
 
 fn clock(at: u64) -> String {
-    let offset = i64::from(local_offset(at).unwrap_or(0));
-    let minutes = (i64::try_from(at / 1000).unwrap_or(0) + offset).rem_euclid(86_400) / 60;
-    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+    times::shown_ms(at, times::TimeStyle::Clock)
 }
 
 fn escape(text: &str) -> String {
@@ -3103,6 +3126,8 @@ module! {
             match key.as_str() {
                 EXPORT_LOG => export_log().await,
                 CLEAR_SAVED => confirm_clear().await,
+                SAVE_LOG => files::save_log().await,
+                READ_LOG => files::read_log().await,
                 _ => {}
             }
         }

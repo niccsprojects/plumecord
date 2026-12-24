@@ -130,7 +130,7 @@ scenario!(server_info_lists_the_facts, |app| {
     let texts = shown(app);
     for pair in [
         ["Server Owner", "Olive (olive)"],
-        ["Joined At", "1 Jan 2026"],
+        ["Joined At", "Jan 1, 2026"],
         ["Vanity Link", "-"],
         ["Preferred Locale", "en-US"],
         ["Verification Level", "Medium"],

@@ -1,0 +1,975 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:46:00 +0100
+Subject: [PATCH] Click actions take more keys, threads and the browser
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/recorder.rs         |  10 ++
+ crates/plugin-harness/tests/plugins/taptap.rs |  78 ++++++++-
+ crates/runtime-desktop/src/double_click.rs    | 114 +++++++++++--
+ crates/runtime-desktop/src/holds.rs           |  40 ++++-
+ crates/runtime-desktop/src/lib.rs             |  12 ++
+ crates/runtime-desktop/src/os.rs              |   6 +-
+ crates/runtime-desktop/src/search_commands.rs |  24 +++
+ crates/runtime-desktop/src/shortcuts.rs       |   1 +
+ crates/runtime-mobile/src/lib.rs              |   4 +
+ crates/runtime/src/platform.rs                |  22 +++
+ crates/runtime/src/wasm/actions.rs            |   6 +-
+ plugins/taptap/src/lib.rs                     | 154 +++++++++++++++---
+ 12 files changed, 427 insertions(+), 44 deletions(-)
+
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 3f2ea702..2ea7cec0 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -1042,6 +1042,15 @@ impl Platform for Recorder {
+       Ok(())
+    }
+ 
++   fn tap_needs_alt(&self, _plugin: &str, tag: u32) -> bool {
++      self.with(|state| {
++         state
++            .tweaks
++            .iter()
++            .any(|(_, held)| *held == Tweak::AltClick(tag))
++      })
++   }
++
+    fn tap_click(&self, _plugin: &str, tag: u32) -> TapClick {
+       self.with(|state| {
+          state
+@@ -1050,6 +1059,7 @@ impl Platform for Recorder {
+             .find_map(|(_, held)| match *held {
+                Tweak::BackspaceClick(held) if held == tag => Some(TapClick::Backspace),
+                Tweak::TripleClick(held) if held == tag => Some(TapClick::Triple),
++               Tweak::SingleClick(held) if held == tag => Some(TapClick::Single),
+                _ => None,
+             })
+             .unwrap_or_default()
+diff --git a/crates/plugin-harness/tests/plugins/taptap.rs b/crates/plugin-harness/tests/plugins/taptap.rs
+index 0bbaeee5..ce041a3f 100644
+--- a/crates/plugin-harness/tests/plugins/taptap.rs
++++ b/crates/plugin-harness/tests/plugins/taptap.rs
+@@ -101,6 +101,12 @@ scenario!(copy_actions_copy_without_requests, |app| {
+    assert_eq!(copied[2], (app.me() + 1).to_string());
+    assert!(copied[3].starts_with("https://discord.com/channels/"));
+    assert!(copied[3].ends_with(&format!("/{}/900", channel.id())) && !copied[3].contains("@me"));
++   assert_eq!(app.toasts(), [
++      "Message content copied!",
++      "Message ID copied!",
++      "User ID copied!",
++      "Link copied!"
++   ]);
+    assert_eq!(app.requests(), []);
+ });
+ 
+@@ -151,7 +157,7 @@ scenario!(the_key_is_needed_when_one_is_picked, |app| {
+    assert_eq!(click(app, &message(), TapClick::Double), None);
+    let shift = TapModifiers {
+       shift: true,
+-      ctrl:  false,
++      ..TapModifiers::default()
+    };
+    assert_eq!(
+       app.click(&message(), TapClick::Double, shift),
+@@ -159,6 +165,76 @@ scenario!(the_key_is_needed_when_one_is_picked, |app| {
+    );
+ });
+ 
++scenario!(alt_is_a_key_like_the_others, |app| {
++   app.setting("doubleClickModifier").pick("ALT");
++   assert!(app.tweaks().contains(&Tweak::AltClick(0)));
++   assert_eq!(click(app, &message(), TapClick::Double), None);
++   let alt = TapModifiers {
++      alt: true,
++      ..TapModifiers::default()
++   };
++   assert_eq!(
++      app.click(&message(), TapClick::Double, alt),
++      Some(Gesture::Reply)
++   );
++});
++
++scenario!(single_clicks_take_another_key_but_never_delete_with_it, |app| {
++   let ctrl = TapModifiers {
++      ctrl: true,
++      ..TapModifiers::default()
++   };
++   app.setting("singleClickOthersAction").pick("COPY_ID");
++   app.setting("singleClickOthersModifier").pick("CTRL");
++   assert_eq!(app.tweaks(), [
++      Tweak::BackspaceClick(1),
++      Tweak::SingleClick(4)
++   ]);
++   assert_eq!(click(app, &message(), TapClick::Single), None);
++   assert_eq!(click(app, &message(), TapClick::Backspace), None);
++   assert_eq!(app.copied(), [""; 0]);
++   assert_eq!(app.click(&message(), TapClick::Single, ctrl), None);
++   assert_eq!(app.copied(), ["900"]);
++   assert_eq!(app.click(&mine(app), TapClick::Single, ctrl), None);
++   assert_eq!(app.copied().len(), 1);
++
++   app.setting("singleClickModifier").pick("CTRL");
++   assert_eq!(app.tweaks(), [Tweak::SingleClick(4)]);
++   for kind in [TapClick::Single, TapClick::Backspace] {
++      assert_eq!(app.click(&mine(app), kind, ctrl), None);
++   }
++   assert_eq!(app.requests(), []);
++});
++
++scenario!(a_double_click_waits_only_for_a_triple_one_with_its_key, |app| {
++   assert!(!app.tweaks().contains(&Tweak::LateDoubleClick));
++   app.setting("deferDoubleClickForTriple").switch(true);
++   assert!(app.tweaks().contains(&Tweak::LateDoubleClick));
++   app.setting("tripleClickModifier").pick("SHIFT");
++   assert!(!app.tweaks().contains(&Tweak::LateDoubleClick));
++   app.setting("doubleClickModifier").pick("SHIFT");
++   assert!(app.tweaks().contains(&Tweak::LateDoubleClick));
++});
++
++scenario!(threads_and_the_browser_open_from_a_click, |app| {
++   app.setting("doubleClickOthersAction").pick("OPEN_THREAD");
++   assert_eq!(
++      click(app, &message(), TapClick::Double),
++      Some(Gesture::Reply)
++   );
++   assert!(app.tweaks().contains(&Tweak::TapThread));
++   assert_eq!(
++      click(app, &mine(app), TapClick::Double),
++      Some(Gesture::Edit)
++   );
++   assert!(!app.tweaks().contains(&Tweak::TapThread), "only for one click");
++
++   app.setting("doubleClickOthersAction").pick("OPEN_TAB");
++   assert_eq!(click(app, &message(), TapClick::Double), None);
++   assert_eq!(app.opened(), ["https://discord.com/channels/@me/500/900"]);
++   assert_eq!(app.requests(), []);
++});
++
+ scenario!(disabled_in_dms_when_asked, |app| {
+    assert_eq!(click(app, &message().by(DISCORD), TapClick::Double), None);
+    assert_eq!(
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index c826b4d7..ab3184a7 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -52,6 +52,11 @@ const PRESS_WINDOW: Duration = Duration::from_secs(2);
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
+ static HELD: Mutex<Vec<(String, u32, TapClick)>> = Mutex::new(Vec::new());
++static ALT: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
++static WAITS: AtomicBool = AtomicBool::new(false);
++static THREADS: AtomicBool = AtomicBool::new(false);
++#[cfg(windows)]
++static CLICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ thread_local! {
+    // A child such as the edit box can keep a press from bubbling to the row.
+    static PRESSED_ROW: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+@@ -113,8 +118,60 @@ pub fn ready() -> bool {
+    modal::listens_mouse_down()
+ }
+ 
+-pub fn hold(held: Vec<(String, u32, TapClick)>) {
++pub fn hold(held: Vec<(String, u32, TapClick)>, alt: Vec<(String, u32)>) {
+    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = held;
++   *ALT.lock().unwrap_or_else(PoisonError::into_inner) = alt;
++}
++
++pub fn needs_alt(plugin: &str, tag: u32) -> bool {
++   ALT
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .any(|(owner, held)| owner == plugin && *held == tag)
++}
++
++pub fn wait_for_third(on: bool) {
++   WAITS.store(on, Ordering::Release);
++}
++
++pub fn start_threads(on: bool) {
++   THREADS.store(on, Ordering::Release);
++}
++
++/// Whether a plugin asks about single clicks.
++fn wants_single() -> bool {
++   HELD
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .any(|(.., click)| *click == TapClick::Single)
++}
++
++#[cfg(windows)]
++fn run_late(message: u64, modifiers: phoenix_runtime::TapModifiers) {
++   #[link(name = "user32")]
++   unsafe extern "system" {
++      fn GetDoubleClickTime() -> u32;
++   }
++   // SAFETY: no preconditions.
++   let wait = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
++   let click = CLICKS.load(Ordering::Acquire);
++   let spawned = std::thread::Builder::new()
++      .name("plumecord-late-click".to_owned())
++      .spawn(move || {
++         std::thread::sleep(wait);
++         if CLICKS.load(Ordering::Acquire) != click {
++            return;
++         }
++         if let Some(item) = wasm_item(message, modifiers, TapClick::Double) {
++            log::info!("double click: no third one came, runs {item}");
++            crate::search_commands::run_when_drawn(message, item);
++         }
++      });
++   if let Err(err) = spawned {
++      log::warn!("double click: nothing waits for a third one ({err})");
++   }
+ }
+ 
+ pub fn click_of(plugin: &str, tag: u32) -> TapClick {
+@@ -140,10 +197,12 @@ fn click_at(
+    bubbled: bool,
+    reached: bool,
+    held: bool,
++   single: bool,
+    pressed: impl FnOnce() -> bool,
+ ) -> Option<TapClick> {
+    match (count, bubbled) {
+-      (1, true) if held && pressed() => Some(TapClick::Backspace),
++      (1, true) if held => pressed().then_some(TapClick::Backspace),
++      (1, true) if single => Some(TapClick::Single),
+       (2, false) if reached && !held => Some(TapClick::Double),
+       (3, false) if reached && !held => Some(TapClick::Triple),
+       _ => None,
+@@ -155,17 +214,24 @@ fn wasm_item(
+    message: u64,
+    modifiers: phoenix_runtime::TapModifiers,
+    click: TapClick,
+-) -> Option<String> {
++) -> Option<&'static str> {
+    if !WASM_ACTIVE.load(Ordering::Acquire) {
+       return None;
+    }
+    let json = crate::rows::json(message)
+       .map_or_else(|| format!("{{\"id\":\"{message}\"}}"), |json| json.to_string());
+    let item = match phoenix_runtime::wasm_click(&json, modifiers, click)? {
++      Gesture::Reply if THREADS.load(Ordering::Acquire) => {
++         #[cfg(windows)]
++         if !crate::search_commands::takes(&json, "thread") {
++            return None;
++         }
++         "thread"
++      },
+       Gesture::Reply => "reply",
+       Gesture::Edit => "edit",
+    };
+-   Some(item.to_owned())
++   Some(item)
+ }
+ 
+ /// Wraps the row `MessageRow::render` returned in `sret` in a div that
+@@ -493,14 +559,26 @@ unsafe fn row_press(
+          false
+       };
+       let held = Os::backspace().contains(&true);
+-      let Some(click) = click_at(count, bubbled, reached, held, pressed) else {
++      #[cfg(windows)]
++      if !bubbled {
++         CLICKS.fetch_add(1, Ordering::AcqRel);
++      }
++      let Some(click) = click_at(count, bubbled, reached, held, wants_single(), pressed) else {
+          return;
+       };
+       let modifiers = Os::tap_modifiers();
++      #[cfg(windows)]
++      if click == TapClick::Double
++         && WAITS.load(Ordering::Acquire)
++         && !ACTIVE.load(Ordering::Acquire)
++      {
++         run_late(message, modifiers);
++         return;
++      }
+       let Some(item) = phoenix_runtime::engine()
+          .filter(|_| click == TapClick::Double)
+          .and_then(|engine| crate::js::ui::double_tap(&engine, message))
+-         .or_else(|| wasm_item(message, modifiers, click))
++         .or_else(|| wasm_item(message, modifiers, click).map(str::to_owned))
+       else {
+          return;
+       };
+@@ -531,13 +609,13 @@ mod tests {
+ 
+    #[test]
+    fn a_click_is_one_gesture_at_most() {
+-      let at = |count, bubbled| click_at(count, bubbled, true, false, || true);
++      let at = |count, bubbled| click_at(count, bubbled, true, false, false, || true);
+       assert_eq!([at(1, false), at(1, true)], [None, None]);
+       assert_eq!([at(2, false), at(2, true)], [Some(TapClick::Double), None]);
+       assert_eq!([at(3, false), at(3, true)], [Some(TapClick::Triple), None]);
+       assert_eq!(at(4, false), None);
+       assert_eq!(
+-         click_at(2, false, false, false, || true),
++         click_at(2, false, false, false, false, || true),
+          None,
+          "the edit box kept the press"
+       );
+@@ -545,25 +623,37 @@ mod tests {
+ 
+    #[test]
+    fn holding_backspace_counts_the_first_press_alone() {
+-      let at = |count, bubbled| click_at(count, bubbled, true, true, || true);
++      let at = |count, bubbled| click_at(count, bubbled, true, true, true, || true);
+       assert_eq!([at(1, false), at(1, true)], [None, Some(TapClick::Backspace)]);
+       for count in 2..5 {
+          assert_eq!([at(count, false), at(count, true)], [None, None]);
+       }
+       assert_eq!(
+-         click_at(1, true, true, true, || false),
++         click_at(1, true, true, true, true, || false),
+          None,
+          "the key was not meant for the click"
+       );
+    }
+ 
++   #[test]
++   fn a_single_click_counts_only_when_asked_about() {
++      let at = |count, bubbled, single| click_at(count, bubbled, true, false, single, || true);
++      assert_eq!(at(1, true, true), Some(TapClick::Single));
++      assert_eq!([at(1, true, false), at(1, false, true)], [None, None]);
++      assert_eq!(at(2, false, true), Some(TapClick::Double));
++   }
++
+    #[test]
+    fn a_tap_asks_about_double_clicks_unless_held() {
+-      hold(vec![("taptap".to_owned(), 1, TapClick::Backspace)]);
++      hold(
++         vec![("taptap".to_owned(), 1, TapClick::Backspace)],
++         vec![("taptap".to_owned(), 2)],
++      );
++      assert!(needs_alt("taptap", 2) && !needs_alt("taptap", 1));
+       assert_eq!(click_of("taptap", 1), TapClick::Backspace);
+       assert_eq!(click_of("taptap", 0), TapClick::Double);
+       assert_eq!(click_of("other", 1), TapClick::Double);
+-      hold(Vec::new());
++      hold(Vec::new(), Vec::new());
+       assert_eq!(click_of("taptap", 1), TapClick::Double);
+    }
+ }
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 050af9bc..0c681bef 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -121,6 +121,10 @@ pub enum Hold {
+    PlaceRow(u32, RowPlace),
+    BackspaceClick(u32),
+    TripleClick(u32),
++   SingleClick(u32),
++   AltClick(u32),
++   LateDoubleClick,
++   TapThread,
+    AvatarCropZoom(u8),
+    EmojiSet(u8),
+    ClientTheme(u32),
+@@ -208,7 +212,12 @@ impl Hold {
+          Self::PlaceRow(..) => "the rows of Discord's menus",
+          Self::EditedAction(_) => "the mark of edited messages",
+          Self::RoleAction(_) => "the menus on a role",
+-         Self::BackspaceClick(_) | Self::TripleClick(_) => "clicks on messages",
++         Self::BackspaceClick(_)
++         | Self::TripleClick(_)
++         | Self::SingleClick(_)
++         | Self::AltClick(_)
++         | Self::LateDoubleClick
++         | Self::TapThread => "clicks on messages",
+          Self::AvatarCropZoom(_) => "avatar cropping",
+          Self::EmojiSet(_) => "emoji sets",
+          Self::ClientTheme(_) => "theme colors",
+@@ -331,7 +340,11 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::BackspaceClick(_) => crate::double_click::ready() && crate::backspace::ready(),
+       #[cfg(windows)]
+-      Hold::TripleClick(_) => crate::double_click::ready(),
++      Hold::TripleClick(_) | Hold::SingleClick(_) | Hold::AltClick(_) => {
++         crate::double_click::ready()
++      },
++      Hold::LateDoubleClick => crate::double_click::ready() && crate::double_click::pane::ready(),
++      Hold::TapThread => crate::double_click::pane::runs("thread"),
+       #[cfg(windows)]
+       Hold::HoverAction(_) | Hold::HoverRight(..) => crate::hover_actions::ready(),
+       Hold::HoverToReply(_) => crate::hover_buttons::knows_replies(),
+@@ -356,6 +369,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       | Hold::RoleAction(_)
+       | Hold::BackspaceClick(_)
+       | Hold::TripleClick(_)
++      | Hold::SingleClick(_)
++      | Hold::AltClick(_)
++      | Hold::LateDoubleClick
++      | Hold::TapThread
+       | Hold::AvatarCropZoom(_) => false,
+       #[cfg(windows)]
+       Hold::Link(link) => crate::link_open::ready(link) || crate::link_look::ready(link),
+@@ -576,6 +593,10 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::PlaceRow(..)
+          | Hold::BackspaceClick(_)
+          | Hold::TripleClick(_)
++         | Hold::SingleClick(_)
++         | Hold::AltClick(_)
++         | Hold::LateDoubleClick
++         | Hold::TapThread
+          | Hold::AvatarCropZoom(_)
+          | Hold::StreamQuality
+          | Hold::SuperReactions
+@@ -835,12 +856,27 @@ fn apply(held: &[Held]) {
+             let (tag, click) = match entry.hold {
+                Hold::BackspaceClick(tag) => (tag, TapClick::Backspace),
+                Hold::TripleClick(tag) => (tag, TapClick::Triple),
++               Hold::SingleClick(tag) => (tag, TapClick::Single),
+                _ => return None,
+             };
+             Some((entry.owner.clone(), tag, click))
+          })
+          .collect(),
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::AltClick(tag) = entry.hold {
++               Some((entry.owner.clone(), tag))
++            } else {
++               None
++            }
++         })
++         .collect(),
++   );
++   crate::double_click::wait_for_third(
++      held.iter().any(|entry| entry.hold == Hold::LateDoubleClick),
+    );
++   crate::double_click::start_threads(held.iter().any(|entry| entry.hold == Hold::TapThread));
+    #[cfg(windows)]
+    crate::owner_crown::force(held.iter().any(|entry| entry.hold == Hold::ForceOwnerCrown));
+    #[cfg(windows)]
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index b50906b5..2596c1b5 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1312,6 +1312,10 @@ impl Platform for Desktop {
+          Tweak::ReplyPage(reply) if cfg!(windows) => Hold::ReplyPage(reply),
+          Tweak::BackspaceClick(tag) if cfg!(windows) => Hold::BackspaceClick(tag),
+          Tweak::TripleClick(tag) if cfg!(windows) => Hold::TripleClick(tag),
++         Tweak::SingleClick(tag) if cfg!(windows) => Hold::SingleClick(tag),
++         Tweak::AltClick(tag) if cfg!(windows) => Hold::AltClick(tag),
++         Tweak::LateDoubleClick if cfg!(windows) => Hold::LateDoubleClick,
++         Tweak::TapThread if cfg!(windows) => Hold::TapThread,
+          #[cfg(windows)]
+          Tweak::AvatarCropZoom(most) if avatar_crop::STEPS.contains(&most) => {
+             Hold::AvatarCropZoom(most)
+@@ -1371,6 +1375,10 @@ impl Platform for Desktop {
+          | Tweak::RoleAction(_)
+          | Tweak::BackspaceClick(_)
+          | Tweak::TripleClick(_)
++         | Tweak::SingleClick(_)
++         | Tweak::AltClick(_)
++         | Tweak::LateDoubleClick
++         | Tweak::TapThread
+          | Tweak::VoiceDownload
+          | Tweak::WholeRelativeTimes
+          | Tweak::NoCodeBlockGap
+@@ -1472,6 +1480,10 @@ impl Platform for Desktop {
+       double_click::click_of(plugin, tag)
+    }
+ 
++   fn tap_needs_alt(&self, plugin: &str, tag: u32) -> bool {
++      double_click::needs_alt(plugin, tag)
++   }
++
+    fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
+       #[cfg(any(x86_desktop, arm64_desktop))]
+       {
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index 020ecca4..d94dffc7 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -162,8 +162,9 @@ mod windows {
+       fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+          // SAFETY: valid virtual keys, queried on the thread processing the
+          // click.
+-         let (ctrl, shift) = unsafe { (GetKeyState(0x11) < 0, GetKeyState(0x10) < 0) };
+-         phoenix_runtime::TapModifiers { ctrl, shift }
++         let [ctrl, shift, alt] =
++            [0x11, 0x10, 0x12].map(|key| unsafe { GetKeyState(key) } < 0);
++         phoenix_runtime::TapModifiers { ctrl, shift, alt }
+       }
+ 
+       fn backspace() -> [bool; 2] {
+@@ -992,6 +993,7 @@ mod macos {
+             // Control-click opens the native context menu on macOS.
+             ctrl:  flags & (1 << 20) != 0,
+             shift: flags & (1 << 17) != 0,
++            alt:   flags & (1 << 19) != 0,
+          }
+       }
+ 
+diff --git a/crates/runtime-desktop/src/search_commands.rs b/crates/runtime-desktop/src/search_commands.rs
+index 5089281a..786113a7 100644
+--- a/crates/runtime-desktop/src/search_commands.rs
++++ b/crates/runtime-desktop/src/search_commands.rs
+@@ -103,6 +103,30 @@ fn look_up(message: u64, channel: u64, json: &str) -> Open {
+    }
+ }
+ 
++pub fn run_when_drawn(message: u64, item: &'static str) {
++   wait_for(message, item, Instant::now());
++   redraw::invalidate_or_fallback(&[redraw::Target::Messages]);
++}
++
++pub fn takes(json: &str, item: &str) -> bool {
++   #[derive(serde::Deserialize)]
++   struct Ids {
++      id:         String,
++      channel_id: String,
++   }
++   let Ok(ids) = serde_json::from_str::<Ids>(json) else {
++      return false;
++   };
++   let (Ok(message), Ok(channel)) = (ids.id.parse(), ids.channel_id.parse()) else {
++      return false;
++   };
++   let open = look_up(message, channel, json);
++   COMMANDS
++      .iter()
++      .zip(open.offered)
++      .any(|((name, ..), offered)| *name == item && offered)
++}
++
+ fn offered(
+    json: &str,
+    channel: u64,
+diff --git a/crates/runtime-desktop/src/shortcuts.rs b/crates/runtime-desktop/src/shortcuts.rs
+index b3441041..aae17053 100644
+--- a/crates/runtime-desktop/src/shortcuts.rs
++++ b/crates/runtime-desktop/src/shortcuts.rs
+@@ -204,6 +204,7 @@ pub mod linux {
+       phoenix_runtime::TapModifiers {
+          ctrl:  state & CONTROL != 0,
+          shift: state & SHIFT != 0,
++         alt:   state & ALT != 0,
+       }
+    }
+ 
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index a5bd6b6b..ebc86ace 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -343,6 +343,10 @@ impl Platform for Mobile {
+          | Tweak::ReplyPage(_)
+          | Tweak::BackspaceClick(_)
+          | Tweak::TripleClick(_)
++         | Tweak::SingleClick(_)
++         | Tweak::AltClick(_)
++         | Tweak::LateDoubleClick
++         | Tweak::TapThread
+          | Tweak::AvatarCropZoom(_)
+          | Tweak::FullSearchContext
+          | Tweak::JumpLinks
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 49b25e24..751196c2 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -218,6 +218,10 @@ pub enum Tweak {
+    PlaceRow(u32, RowPlace),
+    BackspaceClick(u32),
+    TripleClick(u32),
++   SingleClick(u32),
++   AltClick(u32),
++   LateDoubleClick,
++   TapThread,
+    AvatarCropZoom(u8),
+    /// The message hover bar shows this many quick reactions.
+    QuickReactions(u8),
+@@ -393,6 +397,8 @@ const ROLE_ACTION: &str = "role-action-";
+ const PLACE_ROW: &str = "place-row-";
+ const BACKSPACE_CLICK: &str = "backspace-click-";
+ const TRIPLE_CLICK: &str = "triple-click-";
++const SINGLE_CLICK: &str = "single-click-";
++const ALT_CLICK: &str = "alt-click-";
+ const AVATAR_CROP_ZOOM: &str = "avatar-crop-zoom-";
+ const EMOJI_SET: &str = "emoji-set-";
+ const CLIENT_THEME: &str = "client-theme-";
+@@ -417,6 +423,8 @@ impl FromStr for Tweak {
+          "hide-message-request-count" => Self::HideMessageRequestCount,
+          "hide-premium-offers-count" => Self::HidePremiumOffersCount,
+          "keep-dm-calls" => Self::KeepDmCalls,
++         "late-double-click" => Self::LateDoubleClick,
++         "tap-thread" => Self::TapThread,
+          "no-afk-move" => Self::NoAfkMove,
+          "save-avatars" => Self::SaveAvatars,
+          "favorite-media" => Self::FavoriteMedia,
+@@ -528,6 +536,12 @@ impl FromStr for Tweak {
+             if let Some(tag) = name.strip_prefix(BACKSPACE_CLICK) {
+                return tag.parse().map(Self::BackspaceClick).map_err(drop);
+             }
++            if let Some(tag) = name.strip_prefix(SINGLE_CLICK) {
++               return tag.parse().map(Self::SingleClick).map_err(drop);
++            }
++            if let Some(tag) = name.strip_prefix(ALT_CLICK) {
++               return tag.parse().map(Self::AltClick).map_err(drop);
++            }
+             if let Some(tag) = name.strip_prefix(TRIPLE_CLICK) {
+                return tag.parse().map(Self::TripleClick).map_err(drop);
+             }
+@@ -1163,6 +1177,7 @@ pub enum TapClick {
+    Double,
+    Backspace,
+    Triple,
++   Single,
+ }
+ 
+ /// Keyboard state captured before dispatching a desktop double click.
+@@ -1170,6 +1185,7 @@ pub enum TapClick {
+ pub struct TapModifiers {
+    pub ctrl:  bool,
+    pub shift: bool,
++   pub alt:   bool,
+ }
+ 
+ /// What a phone draws in place of gg sans.
+@@ -1474,6 +1490,10 @@ pub trait Platform: Sync {
+       TapClick::Double
+    }
+ 
++   fn tap_needs_alt(&self, _plugin: &str, _tag: u32) -> bool {
++      false
++   }
++
+    /// Turns voice channel join interception on or off. On, each user-initiated
+    /// join reaches [`crate::wasm_voice_join`].
+    fn voice_joins(&self, _on: bool) -> Result<(), UiRefusal> {
+@@ -1757,6 +1777,8 @@ mod tests {
+       assert_eq!("role-action-3".parse(), Ok(Tweak::RoleAction(3)));
+       assert_eq!("backspace-click-1".parse(), Ok(Tweak::BackspaceClick(1)));
+       assert_eq!("triple-click-2".parse(), Ok(Tweak::TripleClick(2)));
++      assert_eq!("single-click-3".parse(), Ok(Tweak::SingleClick(3)));
++      assert_eq!("alt-click-3".parse(), Ok(Tweak::AltClick(3)));
+       assert_eq!("avatar-crop-zoom-16".parse(), Ok(Tweak::AvatarCropZoom(16)));
+       assert_eq!(
+          "code-theme-3-80-2".parse(),
+diff --git a/crates/runtime/src/wasm/actions.rs b/crates/runtime/src/wasm/actions.rs
+index 8f2ead33..2634da3d 100644
+--- a/crates/runtime/src/wasm/actions.rs
++++ b/crates/runtime/src/wasm/actions.rs
+@@ -315,7 +315,11 @@ pub fn tapped(
+ ) -> Option<Gesture> {
+    let platform = crate::platform()?;
+    let mut taps = lock(&TAPS).clone();
+-   taps.retain(|tap| platform.tap_click(&tap.plugin, tap.tag) == click);
++   let alt = modifiers.is_none_or(|held| held.alt);
++   taps.retain(|tap| {
++      platform.tap_click(&tap.plugin, tap.tag) == click
++         && (alt || !platform.tap_needs_alt(&tap.plugin, tap.tag))
++   });
+    if taps.is_empty() {
+       return None;
+    }
+diff --git a/plugins/taptap/src/lib.rs b/plugins/taptap/src/lib.rs
+index b5c08f4c..6db52b2a 100644
+--- a/plugins/taptap/src/lib.rs
++++ b/plugins/taptap/src/lib.rs
+@@ -32,6 +32,7 @@ use sunbird::plugin::{
+       copy,
+       current_place,
+       insert_composer,
++      open_url,
+       toast,
+    },
+ };
+@@ -51,6 +52,8 @@ enum Action {
+    CopyUserId,
+    React,
+    Pin,
++   OpenThread,
++   OpenTab,
+ }
+ 
+ macro_rules! actions {
+@@ -81,6 +84,8 @@ actions! { Mine:
+    CopyUserId = "COPY_USER_ID", "Copy user ID";
+    React = "REACT", "React";
+    Pin = "PIN", "Pin or unpin";
++   OpenThread = "OPEN_THREAD", "Create a thread";
++   OpenTab = "OPEN_TAB", "Open in the browser";
+ }
+ actions! { MineOrDelete:
+    None = "NONE", "Nothing";
+@@ -94,6 +99,8 @@ actions! { MineOrDelete:
+    CopyUserId = "COPY_USER_ID", "Copy user ID";
+    React = "REACT", "React";
+    Pin = "PIN", "Pin or unpin";
++   OpenThread = "OPEN_THREAD", "Create a thread";
++   OpenTab = "OPEN_TAB", "Open in the browser";
+ }
+ actions! { Theirs:
+    None = "NONE", "Nothing";
+@@ -105,9 +112,11 @@ actions! { Theirs:
+    CopyUserId = "COPY_USER_ID", "Copy user ID";
+    React = "REACT", "React";
+    Pin = "PIN", "Pin or unpin";
++   OpenThread = "OPEN_THREAD", "Create a thread";
++   OpenTab = "OPEN_TAB", "Open in the browser";
+ }
+ 
+-#[derive(Clone, Copy, sunbird_sdk::Choice)]
++#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+ enum Modifier {
+    #[choice(value = "NONE", label = "None")]
+    None,
+@@ -115,12 +124,37 @@ enum Modifier {
+    Shift,
+    #[choice(value = "CTRL", label = "Ctrl")]
+    Ctrl,
++   #[choice(value = "ALT", label = "Alt")]
++   Alt,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
++enum ClickKey {
++   #[choice(value = "BACKSPACE", label = "Backspace")]
++   Backspace,
++   #[choice(value = "SHIFT", label = "Shift")]
++   Shift,
++   #[choice(value = "CTRL", label = "Ctrl")]
++   Ctrl,
++   #[choice(value = "ALT", label = "Alt")]
++   Alt,
++}
++
++impl From<ClickKey> for Modifier {
++   fn from(key: ClickKey) -> Self {
++      match key {
++         ClickKey::Backspace => Self::None,
++         ClickKey::Shift => Self::Shift,
++         ClickKey::Ctrl => Self::Ctrl,
++         ClickKey::Alt => Self::Alt,
++      }
++   }
+ }
+ 
+ impl From<Modifier> for Option<TapModifier> {
+    fn from(modifier: Modifier) -> Self {
+       match modifier {
+-         Modifier::None => None,
++         Modifier::None | Modifier::Alt => None,
+          Modifier::Shift => Some(TapModifier::Shift),
+          Modifier::Ctrl => Some(TapModifier::Ctrl),
+       }
+@@ -132,18 +166,32 @@ impl From<Modifier> for Option<TapModifier> {
+ struct Options {
+    #[setting(
+       key = "singleClickAction",
+-      title = "Backspace click on your messages",
+-      description = "Runs when you click one of your messages while holding Backspace",
++      title = "Click on your messages",
++      description = "Runs when you click one of your messages while holding the key below",
+       default = MineOrDelete::Delete
+    )]
+    single_mine:   MineOrDelete,
++   #[setting(
++      key = "singleClickModifier",
++      title = "Key for clicks on your messages",
++      description = "Delete only runs with Backspace, so a key held by accident never deletes",
++      default = ClickKey::Backspace
++   )]
++   mine_key:      ClickKey,
+    #[setting(
+       key = "singleClickOthersAction",
+-      title = "Backspace click on other messages",
+-      description = "Runs when you click someone else's message while holding Backspace",
++      title = "Click on other messages",
++      description = "Runs when you click someone else's message while holding the key below",
+       default = Theirs::None
+    )]
+    single_theirs: Theirs,
++   #[setting(
++      key = "singleClickOthersModifier",
++      title = "Key for clicks on other messages",
++      description = "Hold this key while you click",
++      default = ClickKey::Backspace
++   )]
++   theirs_key:    ClickKey,
+    #[setting(
+       key = "doubleClickAction",
+       title = "Double click on your messages",
+@@ -168,7 +216,7 @@ struct Options {
+    #[setting(
+       key = "deferDoubleClickForTriple",
+       title = "Triple clicks",
+-      description = "A triple click starts as a double click, so both actions run",
++      description = "With the same key for both, a double click then waits a moment for the third",
+       default = false
+    )]
+    triple:        bool,
+@@ -221,12 +269,14 @@ enum Click {
+    Double,
+    Backspace,
+    Triple,
++   Mine,
++   Theirs,
+ }
+ 
+ #[expect(dead_code, reason = "each stays while its click is asked about")]
+ struct Tap {
+-   mounted: Mounted,
+-   switch:  Option<Switch>,
++   mounted:  Mounted,
++   switches: Vec<Switch>,
+ }
+ 
+ struct Job {
+@@ -243,33 +293,62 @@ thread_local! {
+    static TAPS: RefCell<Vec<Tap>> = const { RefCell::new(Vec::new()) };
+    static JOBS: RefCell<Vec<Job>> = const { RefCell::new(Vec::new()) };
+    static BUSY: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++   static LATE: RefCell<Option<Switch>> = const { RefCell::new(None) };
++   static THREAD: RefCell<Option<Switch>> = const { RefCell::new(None) };
+ }
+ 
+-fn ask_about(click: Click, key: Option<TapModifier>) -> Result<Tap, String> {
+-   let switch = match click {
++fn ask_about(click: Click, key: Modifier) -> Result<Tap, String> {
++   let kind = match click {
+       Click::Double => None,
+       Click::Backspace => Some("backspace-click"),
+       Click::Triple => Some("triple-click"),
++      Click::Mine | Click::Theirs => Some("single-click"),
+    };
++   let alt = (key == Modifier::Alt).then_some("alt-click");
+    let tag = u32::from(click);
+-   let switch = switch
++   let switches = kind
++      .into_iter()
++      .chain(alt)
+       .map(|name| take(&format!("{name}-{tag}")))
+-      .transpose()
++      .collect::<Result<Vec<_>, _>>()
+       .map_err(|err| err.name().to_owned())?;
+-   let mounted = add_double_tap_with_modifier(tag, key).map_err(|err| err.name().to_owned())?;
+-   Ok(Tap { mounted, switch })
++   let mounted =
++      add_double_tap_with_modifier(tag, key.into()).map_err(|err| err.name().to_owned())?;
++   Ok(Tap { mounted, switches })
+ }
+ 
+ fn sync(options: &Options) {
+    TAPS.take();
+    let runs = |action: Action| action != Action::None;
+    let double = runs(options.double_mine.into()) || runs(options.double_theirs.into());
+-   let single = runs(options.single_mine.into()) || runs(options.single_theirs.into());
++   let singles = [
++      (Click::Mine, options.mine_key, options.single_mine.into()),
++      (
++         Click::Theirs,
++         options.theirs_key,
++         options.single_theirs.into(),
++      ),
++   ];
++   let backspace = singles
++      .iter()
++      .any(|&(_, key, action)| key == ClickKey::Backspace && runs(action));
++   let other = |(click, key, action): (Click, ClickKey, Action)| {
++      let wanted = key != ClickKey::Backspace && runs(action) && action != Action::Delete;
++      (wanted, click, key.into())
++   };
+    let triple = options.triple && runs(options.triple_any.into());
++   LATE.set(
++      (double && triple && options.double_key == options.triple_key)
++         .then(|| take("late-double-click").ok())
++         .flatten(),
++   );
++   let [mine, theirs] = singles.map(other);
+    let taps = [
+-      (double, Click::Double, options.double_key.into()),
+-      (single, Click::Backspace, None),
+-      (triple, Click::Triple, options.triple_key.into()),
++      (double, Click::Double, options.double_key),
++      (backspace, Click::Backspace, Modifier::None),
++      mine,
++      theirs,
++      (triple, Click::Triple, options.triple_key),
+    ]
+    .into_iter()
+    .filter(|(wanted, ..)| *wanted)
+@@ -284,8 +363,15 @@ fn sync(options: &Options) {
+ 
+ fn chosen(options: &Options, click: Click, mine: bool) -> Action {
+    match (click, mine) {
+-      (Click::Backspace, true) => options.single_mine.into(),
+-      (Click::Backspace, false) => options.single_theirs.into(),
++      (Click::Backspace, true) if options.mine_key == ClickKey::Backspace => {
++         options.single_mine.into()
++      },
++      (Click::Backspace, false) if options.theirs_key == ClickKey::Backspace => {
++         options.single_theirs.into()
++      },
++      (Click::Mine, true) => options.single_mine.into(),
++      (Click::Theirs, false) => options.single_theirs.into(),
++      (Click::Backspace | Click::Mine | Click::Theirs, _) => Action::None,
+       (Click::Double, true) => options.double_mine.into(),
+       (Click::Double, false) => options.double_theirs.into(),
+       (Click::Triple, _) => options.triple_any.into(),
+@@ -368,11 +454,11 @@ fn queue(message: u64, work: Work) {
+    }
+ }
+ 
+-fn copied(text: Option<String>) {
++fn copied(text: Option<String>, told: &str) {
+    match text.filter(|text| !text.is_empty()) {
+       Some(text) => {
+          copy(&text);
+-         toast("Copied");
++         toast(told);
+       },
+       None => toast("Nothing to copy"),
+    }
+@@ -391,17 +477,32 @@ fn run(action: Action, message: &Message, mine: bool, options: &Options) -> Opti
+          queue(id, Work::Quote(quoted(&text)));
+          return options.quote_replies.then_some(Gesture::Reply);
+       },
+-      Action::CopyContent => copied(message.content()),
+-      Action::CopyLink => copied(Some(link(guild, channel, id))),
+-      Action::CopyId => copied(Some(id.to_string())),
++      Action::CopyContent => copied(message.content(), "Message content copied!"),
++      Action::CopyLink => copied(Some(link(guild, channel, id)), "Link copied!"),
++      Action::CopyId => copied(Some(id.to_string()), "Message ID copied!"),
+       Action::CopyUserId => {
+          copied(
+             message
+                .author()
+                .and_then(|author| author.id())
+                .map(|id| id.to_string()),
++            "User ID copied!",
+          );
+       },
++      Action::OpenThread => {
++         THREAD.set(Some(
++            take("tap-thread")
++               .inspect_err(|_| toast("Couldn't start a thread in this Discord build"))
++               .ok()?,
++         ));
++         return Some(Gesture::Reply);
++      },
++      Action::OpenTab => {
++         if let Err(err) = open_url(&link(guild, channel, id)) {
++            toast("Couldn't open the browser");
++            write(Level::Warn, &format!("open in the browser: {}", err.name()));
++         }
++      },
+       Action::Delete => {
+          if mine {
+             let path = format!("/channels/{channel}/messages/{id}");
+@@ -465,6 +566,7 @@ impl Plugin for Taptap {
+    }
+ 
+    fn double_tapped(click: Click, message: &Message) -> Option<Gesture> {
++      THREAD.take();
+       let options = Options::load();
+       let author = message.author().and_then(|author| author.id());
+       let mine = author.is_some() && author == current_user();

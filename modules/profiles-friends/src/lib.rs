@@ -27,6 +27,7 @@ use sunbird::plugin::ui::{
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
+plumecord_sdk::times!(crate::sunbird::plugin);
 plumecord_sdk::relationships!(crate::sunbird::plugin);
 plumecord_sdk::group_chats!(crate::sunbird::plugin);
 
@@ -53,9 +54,6 @@ const USER_NAME: &str = "SELECT json_extract(CAST(v AS TEXT), '$.username') FROM
 const SERVER_NAME: &str =
     "SELECT json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds WHERE k = ?";
 const DEFAULT_AVATARS: u64 = 6;
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
 const WARNING_FLAG: u32 = 2;
 const SYSTEM_REVIEW: u32 = 3;
 const TAB: u32 = 1;
@@ -663,21 +661,7 @@ fn date(timestamp: u64) -> String {
     } else {
         timestamp * 1000
     };
-    let z = ms / 86_400_000 + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    let name = usize::try_from(month - 1)
-        .ok()
-        .and_then(|index| MONTHS.get(index))
-        .copied()
-        .unwrap_or_default();
-    format!("{day} {name} {year}")
+    times::shown_ms(ms, times::TimeStyle::Date)
 }
 
 fn discord_picture(url: &str) -> bool {

@@ -104,12 +104,14 @@ pub fn press(tag: Hook, id: u64) {
     if !shown(tag, id) {
         return;
     }
-    let said = STATE.with_borrow(|state| match state.seen.get(&id) {
-        Some(entry) if entry.deleted_at.is_none() => cleared(&entry.changes),
-        _ => "Removed the message from view and log".to_owned(),
+    let said = STATE.with_borrow(|state| {
+        let entry = state.seen.get(&id)?;
+        entry.deleted_at.is_none().then(|| cleared(&entry.changes))
     });
     remove(id);
-    toast(&said);
+    if let Some(said) = said {
+        toast(&said);
+    }
 }
 
 fn cleared(changes: &[Change]) -> String {

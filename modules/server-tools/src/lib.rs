@@ -12,6 +12,8 @@ use sunbird::plugin::ui::{Action, MenuTarget, Rendered};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
+plumecord_sdk::times!(crate::sunbird::plugin);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
     ServerInfo,

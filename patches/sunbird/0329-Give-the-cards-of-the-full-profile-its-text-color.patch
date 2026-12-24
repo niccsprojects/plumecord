@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:50:04 +0100
+Subject: [PATCH] Give the cards of the full profile its text color
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/mana_theme.rs   |  9 ++++
+ crates/runtime-desktop/src/profile_card.rs | 56 ++++++++++++++++------
+ crates/sigs/src/locate/profile_body.rs     | 45 +++++++++++++++++
+ 3 files changed, 96 insertions(+), 14 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 92249f0e..2a3ed361 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -1464,6 +1464,15 @@ pub fn read_token(name: &str) -> Option<Color> {
+    Some(Color::from_rgba_u32(unsafe { ptr.read() }))
+ }
+ 
++pub fn token_offset(name: &str) -> Option<usize> {
++   let hooks = HOOKS.get()?;
++   let mut table = AlignedBuf::filled(hooks.colors_size, 0);
++   let base = table.as_mut_ptr().addr();
++   lookup_token_mut(hooks.get_mut, &mut table, name)?
++      .addr()
++      .checked_sub(base)
++}
++
+ /// Snapshot of live theme status and key resolved tokens for `/themes/tokens`.
+ #[must_use]
+ pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
+diff --git a/crates/runtime-desktop/src/profile_card.rs b/crates/runtime-desktop/src/profile_card.rs
+index 7d7566e4..eaf87649 100644
+--- a/crates/runtime-desktop/src/profile_card.rs
++++ b/crates/runtime-desktop/src/profile_card.rs
+@@ -27,6 +27,7 @@ use phoenix_sigs::locate::profile_body::{
+    FullProfile,
+    ProfileBody,
+ };
++use phoenix_themes::Color;
+ 
+ use crate::{
+    cache::{
+@@ -63,6 +64,7 @@ type BuildFn = unsafe extern "C" fn(
+ 
+ type FullFn = unsafe extern "C" fn(*const u8, usize, usize, usize) -> usize;
+ type PushFn = unsafe extern "C" fn(usize, usize);
++type SectionFn = unsafe extern "C" fn(usize, usize, *const u8);
+ 
+ const PLACE: Decoration = Decoration::ProfileSection;
+ const MOST_PROFILES: usize = 128;
+@@ -94,7 +96,7 @@ const NO_NODE: u64 = 3;
+ static FOUND: OnceLock<ProfileBody> = OnceLock::new();
+ static BUILD: OnceLock<BuildFn> = OnceLock::new();
+ static FULL: OnceLock<(FullFn, usize)> = OnceLock::new();
+-static PUSH: OnceLock<PushFn> = OnceLock::new();
++static PUSH: OnceLock<(PushFn, usize)> = OnceLock::new();
+ static SECTIONS: Mutex<Vec<WasmDecorator>> = Mutex::new(Vec::new());
+ static TABS: Mutex<Vec<WasmTab>> = Mutex::new(Vec::new());
+ static CARDS: LazyLock<Mutex<BoundedCache<Known>>> =
+@@ -167,10 +169,12 @@ fn install_full(image: &Image<'static>, found: &FullProfile) {
+       log::warn!("profile cards: {err}, none in the full profile");
+       return;
+    }
++   let theme = found.theme.island(phoenix_hook::x86::Abi::of(image).arg(2));
+    // SAFETY: runs before Discord's threads. The locator checked that the call
+-   // hands over a list and a section, and the detour forwards both.
++   // hands over a list and a section, and the detour forwards both. The island
++   // only sets the third argument register, which that call leaves alone.
+    let push =
+-      match unsafe { image.hook_call(found.push, &[], section_detour as *const () as usize) } {
++      match unsafe { image.hook_call(found.push, &theme, section_detour as SectionFn as usize) } {
+          Ok(push) => push,
+          Err(err) => {
+             log::warn!("profile cards: {err}, none in the full profile");
+@@ -178,7 +182,8 @@ fn install_full(image: &Image<'static>, found: &FullProfile) {
+          },
+       };
+    // SAFETY: the call's own target, of the type the locator read.
+-   let _ = PUSH.set(unsafe { std::mem::transmute::<usize, PushFn>(push) });
++   let push = unsafe { std::mem::transmute::<usize, PushFn>(push) };
++   let _ = PUSH.set((push, found.heading));
+    // SAFETY: runs before Discord's threads. The detour forwards every argument
+    // and returns what Discord returned.
+    let hooked = unsafe {
+@@ -367,7 +372,7 @@ unsafe extern "C" fn build_detour(
+       // SAFETY: a context opens with its app, live for this call.
+       let app = unsafe { cx.read() };
+       let below = gpui::with_app(app, || {
+-         let drawn = cards.iter().filter_map(|card| draw(card, user));
++         let drawn = cards.iter().filter_map(|card| draw(card, user, None));
+          drawn.collect::<Vec<_>>()
+       });
+       let what = if below.is_empty() { NO_ELEMENT } else { DREW };
+@@ -412,15 +417,24 @@ unsafe extern "C" fn full_detour(
+    unsafe { orig(profile, cx, third, fourth) }
+ }
+ 
+-unsafe extern "C" fn section_detour(sections: usize, section: usize) {
+-   let push = *PUSH.wait();
++unsafe extern "C" fn section_detour(sections: usize, section: usize, theme: *const u8) {
++   let &(push, heading) = PUSH.wait();
+    // SAFETY: Discord's own arguments.
+    unsafe { push(sections, section) };
+    let user = IN_FULL.get();
+-   if user < MIN_SNOWFLAKE || !phoenix_runtime::wasm_decorates(PLACE) {
++   if user < MIN_SNOWFLAKE || theme.is_null() || !phoenix_runtime::wasm_decorates(PLACE) {
+       return;
+    }
+-   let Some(Some(node)) = catch_unwind(|| own_section(user)).ok() else {
++   let drawn = catch_unwind(|| {
++      let ink = match text_offset(heading) {
++         // SAFETY: the theme Discord builds the column with, whose color table
++         // holds this color.
++         Some(at) => Color::from_rgba_u32(unsafe { theme.add(at).cast::<u32>().read_unaligned() }),
++         None => mana_theme::sunbird_palette().text,
++      };
++      own_section(user, ink)
++   });
++   let Ok(Some(node)) = drawn else {
+       return;
+    };
+    // SAFETY: the list Discord just added to on this thread, which takes the
+@@ -428,7 +442,18 @@ unsafe extern "C" fn section_detour(sections: usize, section: usize) {
+    unsafe { push(sections, node) };
+ }
+ 
+-fn own_section(user: u64) -> Option<usize> {
++fn text_offset(heading: usize) -> Option<usize> {
++   static AT: OnceLock<usize> = OnceLock::new();
++   if let Some(&at) = AT.get() {
++      return Some(at);
++   }
++   let at = mana_theme::token_offset("text-subtle")
++      .filter(|&at| at == heading)
++      .and_then(|_| mana_theme::token_offset("text-default"))?;
++   Some(*AT.get_or_init(|| at))
++}
++
++fn own_section(user: u64, ink: Color) -> Option<usize> {
+    if cards(user).is_some_and(|cards| cards.is_empty()) {
+       return None;
+    }
+@@ -456,7 +481,7 @@ fn own_section(user: u64) -> Option<usize> {
+       let column = gpui::with_app(app, || {
+          cards
+             .iter()
+-            .filter_map(|card| draw(card, user))
++            .filter_map(|card| draw(card, user, Some(ink)))
+             .fold(column, gpui::push_div)
+       });
+       if TOLD.first(DREW_IN_FULL) {
+@@ -489,9 +514,9 @@ unsafe fn under(out: *mut RawAnyElement, below: Vec<RawDiv>) {
+    }
+ }
+ 
+-fn draw(card: &Card, user: u64) -> Option<RawDiv> {
+-   let ink = mana_theme::sunbird_palette().text;
+-   let shade = |alpha| mana_theme::color_to_hsla(ink, Some(alpha));
++fn draw(card: &Card, user: u64, ink: Option<Color>) -> Option<RawDiv> {
++   let over = ink.unwrap_or_else(|| mana_theme::sunbird_palette().text);
++   let shade = |alpha| mana_theme::color_to_hsla(over, Some(alpha));
+    let mut row = gpui::h_row(0.0, true)?;
+    gpui::style_div(&mut row, |s| {
+       s.length(s.at.size[0], gpui::W_FULL);
+@@ -500,6 +525,9 @@ fn draw(card: &Card, user: u64) -> Option<RawDiv> {
+       s.lengths(&[s.at.padding[0], s.at.padding[2]], zoomed(PAD_PX[1]));
+       s.lengths(&s.at.corner_radii, zoomed(RADIUS_PX));
+       s.solid_background(shade(CARD_ALPHA));
++      if let Some(ink) = ink {
++         s.hsla(s.at.text_color, mana_theme::color_to_hsla(ink, None));
++      }
+       if card.off {
+          s.float(s.at.opacity, FAINT);
+       }
+diff --git a/crates/sigs/src/locate/profile_body.rs b/crates/sigs/src/locate/profile_body.rs
+index 61a8375f..7f26a71a 100644
+--- a/crates/sigs/src/locate/profile_body.rs
++++ b/crates/sigs/src/locate/profile_body.rs
+@@ -1,3 +1,5 @@
++use iced_x86::Register;
++
+ use crate::{
+    Found,
+    index::{
+@@ -9,6 +11,8 @@ use crate::{
+       Value,
+    },
+    locate::{
++      Frame,
++      gpui,
+       profiles::ProfileName,
+       rows,
+    },
+@@ -29,11 +33,15 @@ pub struct ProfileBody {
+ const BEFORE_NAME: usize = 24;
+ const BIOGRAPHY: &[u8] = b"\x12profile-bio-Modal-\xC0\0";
+ 
++const THEME_COLORS: isize = 0x100;
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct FullProfile {
+    pub build:       usize,
+    pub user_offset: usize,
+    pub push:        usize,
++   pub theme:       Frame,
++   pub heading:     usize,
+ }
+ 
+ pub fn full_profile(ix: &Index<'_>) -> Found<FullProfile> {
+@@ -45,6 +53,7 @@ pub fn full_profile(ix: &Index<'_>) -> Found<FullProfile> {
+       .map(|func| func.start)
+    };
+    let friends = section(b"fp-friends-since-heading")?;
++   let member = section(b"fp-member-since-heading")?;
+    let links = section(b"fp-bot-links-heading")?;
+    let columns = ix
+       .funcs(ix.call_sites(friends))
+@@ -70,6 +79,19 @@ pub fn full_profile(ix: &Index<'_>) -> Found<FullProfile> {
+    if !rows::hookable(ix, push) {
+       return Err("the call that takes a section is not one to hook".into());
+    }
++   let pushed = column
++      .iter()
++      .position(|step| step.at == push.at)
++      .ok_or("the call that takes a section is not in its column")?;
++   let kept = ix
++      .isa
++      .arg(2)
++      .and_then(|theme| gpui::argument_kept(ix, &column, pushed, theme))
++      .ok_or("the full profile's column keeps no theme")?;
++   let theme = Register::values()
++      .find(|register| register.is_gpr64() && register.number() == usize::from(kept))
++      .map(Frame::Reg)
++      .ok_or("the full profile's theme is in no register")?;
+    let names = ix.text(BIOGRAPHY);
+    let name = one("biography name", &names)?;
+    let loaders = ix.loaders(name..name + 1).into_iter().collect::<Vec<_>>();
+@@ -78,9 +100,32 @@ pub fn full_profile(ix: &Index<'_>) -> Found<FullProfile> {
+       build:       build.start,
+       user_offset: named_user(ix, &build.flat_steps(), name)?,
+       push:        push.at,
++      theme,
++      heading: heading_color(ix, friends, member)?,
+    })
+ }
+ 
++fn heading_color(ix: &Index<'_>, friends: usize, member: usize) -> Found<usize> {
++   let others = ix.func(member)?.calls();
++   let shared = ix
++      .func(friends)?
++      .calls()
++      .into_iter()
++      .filter(|callee| others.contains(callee))
++      .filter_map(|callee| ix.function(callee))
++      .flat_map(|func| func.flat_steps())
++      .filter_map(|step| {
++         match step.op {
++            Op::Load {
++               offset, size: 4, ..
++            } if offset >= THEME_COLORS => usize::try_from(offset).ok(),
++            _ => None,
++         }
++      })
++      .collect();
++   only(shared, "heading colors of the full profile")
++}
++
+ fn named_user(ix: &Index<'_>, steps: &[Step], name: usize) -> Found<usize> {
+    let profile = ix.isa.arg(0).ok_or("no first argument")?;
+    let (frame, _) = rows::x86_frame(matches!(ix.isa, Isa::X86_64 { win64: true }));
