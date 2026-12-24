@@ -3,7 +3,6 @@ pub const EPHEMERAL: &str = "ephemeral";
 pub const LONGEST_NAME: usize = 32;
 pub const MOST_ARGUMENTS: usize = 24;
 const LISTED: usize = 72;
-const NO_TAGS: &str = "There are no tags yet, use `/tags create` to make one";
 const DISCORDS_OWN: [&str; 17] = [
     "ban",
     "gif",
@@ -204,9 +203,9 @@ pub fn join(tags: &mut Vec<SavedTag>, brought: Vec<SavedTag>) -> usize {
 }
 
 #[must_use]
-pub fn listed(tags: &[SavedTag]) -> String {
+pub fn listed(tags: &[SavedTag], code: &str) -> String {
     if tags.is_empty() {
-        return NO_TAGS.to_owned();
+        return format!("There are no tags yet, use {code}/tags create{code} to make one");
     }
     tags.iter()
         .map(|tag| {
@@ -217,7 +216,7 @@ pub fn listed(tags: &[SavedTag]) -> String {
                 ""
             };
             let start = start.replace("\\n", " ").replace('\n', " ");
-            format!("`{}`: {start}{more}", tag.name)
+            format!("{code}{}{code}: {start}{more}", tag.name)
         })
         .collect::<Vec<_>>()
         .join("\n")

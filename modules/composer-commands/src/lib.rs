@@ -11,7 +11,8 @@ use sunbird::plugin::commands::{
     Branch, Command, CommandOption, CommandShape, Invocation, OptionKind, OptionValue, Outcome,
     Subcommand, declare_command,
 };
-use sunbird::plugin::host::now;
+use sunbird::plugin::gateway::GatewayError;
+use sunbird::plugin::host::{current_user, defer, now, sleep};
 use sunbird::plugin::http::require_grant;
 use sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use sunbird::plugin::log::{Level, write};
@@ -30,6 +31,8 @@ const BROUGHT: &str = "customCommandsBrought";
 const NAME_OPTION: &str = "tag-name";
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const ONLY_YOU: u32 = 1 << 6;
+const TRIES: u32 = 8;
+const TRY_AGAIN_MS: u32 = 250;
 const UNREADABLE: &str = "Your saved tags could not be read, so nothing was changed";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,12 +45,13 @@ enum Hook {
     Cancel,
     Save,
     Create,
+    Tell,
     Run(u32),
     Edit(u32),
     Delete(u32),
 }
 
-const FIXED: [Hook; 8] = [
+const FIXED: [Hook; 9] = [
     Hook::Manage,
     Hook::Window,
     Hook::Name,
@@ -56,6 +60,7 @@ const FIXED: [Hook; 8] = [
     Hook::Cancel,
     Hook::Save,
     Hook::Create,
+    Hook::Tell,
 ];
 const MANY: u32 = 16;
 const KINDS: u32 = 3;
@@ -74,6 +79,7 @@ impl From<Hook> for u32 {
             Hook::Cancel => 5,
             Hook::Save => 6,
             Hook::Create => 7,
+            Hook::Tell => 8,
         }
     }
 }
@@ -108,6 +114,7 @@ struct State {
     tags: Vec<SavedTag>,
     unreadable: bool,
     running: Vec<Running>,
+    waiting: Vec<Waiting>,
 }
 
 thread_local! {
@@ -423,30 +430,110 @@ fn date(days: u64) -> (u64, u64, u64) {
     (year + era * 400 + u64::from(month <= 2), month, day)
 }
 
-fn tell(place: Place, text: String) -> Outcome {
-    let here = current_place();
-    let shown = place.channel.or(here.channel).is_some_and(|channel| {
-        let guild = place
-            .guild
-            .or_else(|| here.guild.filter(|_| here.channel == Some(channel)));
-        let id = now().saturating_sub(DISCORD_EPOCH) << 22
-            | u64::from(NEXT.replace(NEXT.get() + 1) % 4096);
-        let answer = Answer { id, channel, guild };
-        answers::note(answer)
-            && enqueue(Event::MessageCreate.name(), &only_you(answer, &text))
-                .inspect_err(|err| {
-                    write(
-                        Level::Warn,
-                        &format!("custom commands: an answer is not in the chat ({err:?})"),
-                    );
-                })
-                .is_ok()
-    });
-    if shown {
-        Outcome::None
-    } else {
-        Outcome::Reply(text)
+struct Said {
+    chat: String,
+    toast: String,
+}
+
+impl Said {
+    fn marked(mark: &str, say: impl Fn(&str) -> String) -> Self {
+        Self {
+            chat: say(mark),
+            toast: say(""),
+        }
     }
+}
+
+impl From<String> for Said {
+    fn from(text: String) -> Self {
+        Self {
+            chat: text.clone(),
+            toast: text,
+        }
+    }
+}
+
+struct Waiting {
+    answer: Answer,
+    said: Said,
+    account: u64,
+}
+
+fn show(answer: Answer, said: &Said) -> Result<(), GatewayError> {
+    enqueue(Event::MessageCreate.name(), &only_you(answer, &said.chat))
+}
+
+fn not_shown(why: &str) {
+    write(
+        Level::Warn,
+        &format!("custom commands: an answer is not in the chat ({why})"),
+    );
+}
+
+fn tell(place: Place, said: impl Into<Said>) -> Outcome {
+    let said = said.into();
+    let here = current_place();
+    let Some(channel) = place.channel.or(here.channel) else {
+        return Outcome::Reply(said.toast);
+    };
+    let guild = place
+        .guild
+        .or_else(|| here.guild.filter(|_| here.channel == Some(channel)));
+    let id =
+        now().saturating_sub(DISCORD_EPOCH) << 22 | u64::from(NEXT.replace(NEXT.get() + 1) % 4096);
+    let answer = Answer { id, channel, guild };
+    if !answers::note(answer) {
+        return Outcome::Reply(said.toast);
+    }
+    match (show(answer, &said), current_user()) {
+        (Ok(()), _) => Outcome::None,
+        (Err(GatewayError::Refused), Some(account)) => {
+            let waiting = Waiting {
+                answer,
+                said,
+                account,
+            };
+            STATE.with_borrow_mut(|state| state.waiting.push(waiting));
+            defer(Hook::Tell.into(), id);
+            Outcome::None
+        }
+        (Err(err), _) => {
+            not_shown(&format!("{err:?}"));
+            Outcome::Reply(said.toast)
+        }
+    }
+}
+
+async fn tell_again(id: u64) {
+    let waiting = STATE.with_borrow_mut(|state| {
+        let at = state
+            .waiting
+            .iter()
+            .position(|waiting| waiting.answer.id == id)?;
+        Some(state.waiting.swap_remove(at))
+    });
+    let Some(Waiting {
+        answer,
+        said,
+        account,
+    }) = waiting
+    else {
+        return;
+    };
+    for _ in 0..TRIES {
+        sleep(TRY_AGAIN_MS).await;
+        if !is_on() {
+            return;
+        }
+        if current_user() != Some(account) {
+            break;
+        }
+        if show(answer, &said).is_ok() {
+            return;
+        }
+    }
+    not_shown("the open account is not known, or another one came to the front");
+    toast(&said.toast);
 }
 
 fn given(invocation: &Invocation, option: &str) -> Option<String> {
@@ -465,17 +552,25 @@ fn managed(invocation: &Invocation, place: Place) -> Outcome {
             window::open(None);
             Outcome::None
         }
-        Some("list") => tell(place, tags(tags::listed)),
+        Some("list") => tell(
+            place,
+            Said::marked("`", |mark| tags(|tags| tags::listed(tags, mark))),
+        ),
         Some("delete") => {
             let name = tags::clean(&given(invocation, NAME_OPTION).unwrap_or_default());
             if !tags(|tags| tags.iter().any(|tag| tag.name == name)) {
                 return tell(
                     place,
-                    format!("A tag with the name **{name}** does not exist"),
+                    Said::marked("**", |mark| {
+                        format!("A tag with the name {mark}{name}{mark} does not exist")
+                    }),
                 );
             }
             match delete_tag(&name) {
-                Ok(()) => tell(place, format!("Deleted the tag **{name}**")),
+                Ok(()) => tell(
+                    place,
+                    Said::marked("**", |mark| format!("Deleted the tag {mark}{name}{mark}")),
+                ),
                 Err(why) => tell(place, why),
             }
         }
@@ -557,6 +652,12 @@ module! {
                     }
                 }
                 _ => window::event(tag, event),
+            }
+        }
+
+        async fn deferred(tag: Hook, id: u64) {
+            if tag == Hook::Tell {
+                tell_again(id).await;
             }
         }
     }

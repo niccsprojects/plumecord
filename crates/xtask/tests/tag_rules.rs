@@ -125,9 +125,9 @@ fn brought_tags_never_replace_your_own() {
 
 #[test]
 fn the_list_shows_the_start_of_each_text() {
-    assert!(listed(&[]).contains("/tags create"));
+    assert!(listed(&[], "`").contains("/tags create"));
     let long = "ä".repeat(80);
-    let list = listed(&[tag("a", "one\\ntwo\nthree"), tag("b", &long)]);
+    let list = listed(&[tag("a", "one\\ntwo\nthree"), tag("b", &long)], "`");
     let lines = list.lines().collect::<Vec<_>>();
     assert_eq!(lines[0], "`a`: one two three");
     assert_eq!(lines[1], format!("`b`: {}...", "ä".repeat(72)));

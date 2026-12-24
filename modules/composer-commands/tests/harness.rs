@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use phoenix_runtime::CommandOutcome;
 use plugin_harness::{App, scenario};
 use serde_json::json;
@@ -130,7 +132,71 @@ scenario!(the_guide_opens_and_closes, |app| {
 scenario!(an_answer_without_a_chat_is_a_toast, |app| {
     on(app);
     assert!(shown(app, "tags", "list").is_empty());
-    assert_eq!(app.toasts().len(), 1);
+    assert_eq!(
+        app.toasts(),
+        ["There are no tags yet, use /tags create to make one"]
+    );
+    create(app, "a", "one");
+    let _ = shown(app, "tags", "list");
+    let _ = shown(app, "tags", "delete c");
+    let _ = shown(app, "tags", "delete a");
+    assert_eq!(
+        app.toasts()[1..],
+        [
+            "a: one",
+            "A tag with the name c does not exist",
+            "Deleted the tag a"
+        ]
+    );
+});
+
+scenario!(of_four_accounts_only_the_open_one_gets_the_answer, |app| {
+    let _ = app.dm().open();
+    on(app);
+    for account in [2, 0, 3, 1] {
+        app.events_of(account);
+        let _ = app.took();
+    }
+    let _ = app.command("tags", "list");
+    for account in [1, 2, 3] {
+        app.events_of(account);
+        assert!(app.took().is_empty(), "account {account} is not open");
+    }
+    app.events_of(0);
+    assert_eq!(app.took().len(), 1);
+    assert!(app.toasts().is_empty());
+});
+
+scenario!(an_answer_waits_for_the_open_account, |app| {
+    let _ = app.dm().open();
+    on(app);
+    app.events_of(1);
+    let _ = app.took();
+    let _ = app.command("tags", "list");
+    app.elapse(Duration::from_secs(1));
+    assert!(app.took().is_empty(), "it went to an account that is not open");
+    app.events_of(0);
+    let _ = app.took();
+    app.elapse(Duration::from_secs(1));
+    assert_eq!(app.took().len(), 1);
+    app.elapse(Duration::from_secs(10));
+    assert!(app.toasts().is_empty());
+});
+
+scenario!(an_answer_is_a_toast_when_the_open_account_stays_unknown, |app| {
+    let _ = app.dm().open();
+    on(app);
+    app.events_of(1);
+    let _ = app.took();
+    let _ = app.command("tags", "list");
+    assert!(app.toasts().is_empty());
+    app.elapse(Duration::from_secs(10));
+    assert_eq!(
+        app.toasts(),
+        ["There are no tags yet, use /tags create to make one"]
+    );
+    app.events_of(0);
+    assert!(app.took().is_empty());
 });
 
 scenario!(the_list_answers_in_the_chat, |app| {
