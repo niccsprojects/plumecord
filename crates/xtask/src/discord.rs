@@ -18,8 +18,10 @@ use sha2::{Digest, Sha256};
 
 use crate::compat;
 use crate::dist::{self, discord_builds};
+use crate::locators::compare::{self, CompareArgs};
 use crate::release::verify_signed;
 use crate::sunbird::{io_err, root, with_patched_at};
+use crate::watch::{self, WatchArgs};
 use crate::{DistArgs, XtaskError, parse_discord_build};
 
 pub const CHANNEL_URL: &str = "https://github.com/niccsprojects/plumecord/releases/latest/download";
@@ -28,8 +30,6 @@ pub const CHANNELS: [DiscordChannel; 3] = [
     DiscordChannel::Ptb,
     DiscordChannel::Canary,
 ];
-const USER_AGENT: &str =
-    "Plumecord-DiscordPipeline/1 (+https://github.com/niccsprojects/plumecord)";
 const MANIFEST_CAP: u64 = 64 << 10;
 const RELEASE_CAP: u64 = 1 << 20;
 const ASSET_TIME: Duration = Duration::from_mins(10);
@@ -70,6 +70,14 @@ pub enum DiscordCmd {
         #[arg(long, help = "Also write the report as markdown here")]
         report: Option<PathBuf>,
     },
+    #[command(
+        about = "Compare every function the locators find in two Discord builds, and say which hooks no longer fit"
+    )]
+    Compare(CompareArgs),
+    #[command(
+        about = "Ask Discord for its newest build once, compare it with the last one that fits, exit 0 if it fits and 2 if there is work"
+    )]
+    Watch(WatchArgs),
     #[command(
         about = "Scan Discord's new builds and build a release when every critical locator passes"
     )]
@@ -219,8 +227,8 @@ pub fn parse_latest(channel: DiscordChannel, json: &[u8]) -> Result<Latest, Stri
 fn curl(cap: u64, time: Duration, follow: bool) -> Command {
     let mut command = Command::new("curl");
     command
-        .args(["--silent", "--show-error", "--fail", "--proto", "=https"])
-        .args(["--tlsv1.2", "--user-agent", USER_AGENT, "--max-time"])
+        .args(["--disable", "--silent", "--show-error", "--fail"])
+        .args(["--proto", "=https", "--tlsv1.2", "--max-time"])
         .arg(time.as_secs().to_string())
         .arg("--max-filesize")
         .arg(cap.to_string());
@@ -1240,6 +1248,8 @@ pub fn run(command: &DiscordCmd) -> Result<(), XtaskError> {
             }
             Ok(())
         }
+        DiscordCmd::Compare(args) => compare::run(args),
+        DiscordCmd::Watch(args) => watch::run(args),
         DiscordCmd::Stage(args) => stage(args),
         DiscordCmd::Publish(args) => publish(args),
     }
@@ -1265,4 +1275,34 @@ pub fn run_builds(command: &DiscordBuildsCmd) -> Result<(), XtaskError> {
         None => println!("Discord {} {version} is already listed", channel.name()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_says_nothing_about_who_asks() {
+        for follow in [false, true] {
+            let command = curl(MANIFEST_CAP, SHORT, follow);
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().to_lowercase())
+                .collect::<Vec<_>>();
+            assert_eq!(args[0], "--disable");
+            for sent in [
+                "--user-agent",
+                "--header",
+                "--referer",
+                "--cookie",
+                "--user",
+            ] {
+                assert!(!args.iter().any(|arg| arg == sent), "{args:?}");
+            }
+            assert!(
+                !args.iter().any(|arg| arg.contains("plumecord")),
+                "{args:?}"
+            );
+        }
+    }
 }

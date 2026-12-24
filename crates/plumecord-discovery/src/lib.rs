@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 
 pub mod boot;
 pub mod compat;
+pub mod handover;
 pub mod helper;
 pub mod hold;
+pub mod old_app;
 pub mod startup;
 
 use semver::Version;

@@ -167,6 +167,7 @@ scenario!(marks_beside_names_are_held_only_while_on, |app| {
         ("ForceOwnerCrown", Tweak::ForceOwnerCrown),
         ("ColorSighted", Tweak::RoundStatusDots),
         ("MentionAvatars", Tweak::MentionAvatars),
+        ("MoreUserTags", Tweak::UserTags),
     ] {
         app.setting(toggle).switch(true);
         assert_eq!(app.tweaks(), [tweak]);
@@ -249,4 +250,323 @@ scenario!(a_role_lists_who_has_it, |app| {
         .press(RED);
     app.setting("BetterRoleContext").switch(false);
     assert!(!app.page_open());
+});
+
+const CHANNEL: u64 = 2_000_000_000_301;
+const OTHER_CHANNEL: u64 = 2_000_000_000_302;
+const THREAD: u64 = 2_000_000_000_303;
+const BOSS: u64 = 2_000_000_000_010;
+const MANAGE_MESSAGES: u64 = 1 << 13;
+
+fn role(id: u64, permissions: u64) -> Value {
+    json!({ "id": id.to_string(), "permissions": permissions.to_string() })
+}
+
+fn channel(app: &App, id: u64, kind: u8, parent: Option<u64>, overwrites: &Value) {
+    app.store(
+        "channels",
+        &format!("{GUILD:020}:{id:020}"),
+        &json!({
+            "id": id.to_string(),
+            "type": kind,
+            "parent_id": parent.map(|id| id.to_string()),
+            "permission_overwrites": overwrites,
+        }),
+    );
+}
+
+fn member(app: &App, user: u64, roles: &[u64]) {
+    app.store(
+        "members",
+        &format!("{GUILD:020}:{user:020}"),
+        &json!({
+            "user_id": user.to_string(),
+            "roles": roles.iter().map(u64::to_string).collect::<Vec<_>>(),
+        }),
+    );
+}
+
+fn tagged(app: &App, permissions: u64) {
+    app.store(
+        "guilds",
+        &format!("{GUILD:020}"),
+        &json!({
+            "properties": { "owner_id": BOSS.to_string() },
+            "roles": [role(GUILD, 0), role(RED, permissions)],
+        }),
+    );
+    for id in [CHANNEL, OTHER_CHANNEL] {
+        channel(app, id, 0, None, &json!([]));
+    }
+    person(app, HER, false);
+    member(app, HER, &[RED]);
+    app.setting("MoreUserTags").switch(true);
+}
+
+fn write(app: &App, id: u64, by: u64, channel: u64) {
+    app.gateway(
+        Event::MessageCreate,
+        &Message::new(id).by(by).in_channel(channel).saying("hi"),
+    );
+}
+
+fn tag(app: &App, place: Decoration, id: u64) -> String {
+    app.decorations(place, id)
+        .iter()
+        .flat_map(|drawn| &drawn.pieces)
+        .filter(|piece| {
+            piece
+                .icons
+                .iter()
+                .any(|icon| icon.uri.as_deref() == Some("sunbird:tag"))
+        })
+        .map(|piece| piece.text.as_str())
+        .collect()
+}
+
+scenario!(the_first_permission_that_fits_names_the_tag, |app| {
+    tagged(app, 0);
+    write(app, 1_001, HER, CHANNEL);
+    write(app, 1_002, BOSS, CHANNEL);
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_002), "OWNER");
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "");
+    for (permissions, text) in [
+        (1 << 40, "CHAT MOD"),
+        (1 << 40 | 1 << 22, "VC MOD"),
+        (1 << 22 | MANAGE_MESSAGES, "MOD"),
+        (MANAGE_MESSAGES | 1 << 5, "STAFF"),
+        (1 << 3, "ADMIN"),
+        (0, ""),
+    ] {
+        app.event(
+            "GUILD_ROLE_UPDATE",
+            &json!({ "guild_id": GUILD.to_string(), "role": role(RED, permissions) }),
+        );
+        assert_eq!(tag(app, Decoration::MessageHeader, 1_001), text);
+    }
+});
+
+scenario!(the_rules_of_a_channel_count, |app| {
+    tagged(app, MANAGE_MESSAGES);
+    let quiet = json!([{
+        "id": RED.to_string(), "type": 0, "allow": "0", "deny": MANAGE_MESSAGES.to_string(),
+    }]);
+    channel(app, OTHER_CHANNEL, 0, None, &quiet);
+    channel(app, THREAD, 11, Some(OTHER_CHANNEL), &Value::Null);
+    for (id, channel, text) in [
+        (1_001, CHANNEL, "MOD"),
+        (1_002, OTHER_CHANNEL, ""),
+        (1_003, THREAD, ""),
+    ] {
+        write(app, id, HER, channel);
+        assert_eq!(tag(app, Decoration::MessageHeader, id), text);
+    }
+    let before = [1_001, 1_002, 1_003].map(|id| app.redrawn(id));
+    app.event(
+        "CHANNEL_UPDATE",
+        &json!({
+            "id": OTHER_CHANNEL.to_string(),
+            "guild_id": GUILD.to_string(),
+            "permission_overwrites": [],
+        }),
+    );
+    let after = [1_001, 1_002, 1_003].map(|id| app.redrawn(id));
+    assert_eq!(after, [before[0], before[1] + 1, before[2] + 1]);
+    for id in [1_002, 1_003] {
+        assert_eq!(tag(app, Decoration::MessageHeader, id), "MOD");
+    }
+});
+
+scenario!(a_new_role_or_owner_changes_the_tag, |app| {
+    tagged(app, MANAGE_MESSAGES);
+    write(app, 1_001, HER, CHANNEL);
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "MOD");
+    let roles = |roles: &[u64]| {
+        json!({
+            "guild_id": GUILD.to_string(),
+            "user": { "id": HER.to_string(), "username": "her" },
+            "roles": roles.iter().map(u64::to_string).collect::<Vec<_>>(),
+        })
+    };
+    app.event("GUILD_MEMBER_UPDATE", &roles(&[]));
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "");
+    app.event("GUILD_MEMBER_UPDATE", &roles(&[RED]));
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "MOD");
+    app.event(
+        "GUILD_UPDATE",
+        &json!({ "id": GUILD.to_string(), "owner_id": HER.to_string() }),
+    );
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "OWNER");
+});
+
+scenario!(an_owner_without_the_owner_tag_gets_no_other, |app| {
+    tagged(app, 0);
+    write(app, 1_001, BOSS, CHANNEL);
+    app.setting("ownerInChat").switch(false);
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "");
+    app.setting("ownerInChat").switch(true);
+    app.setting("ownerText").text("Boss");
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "BOSS");
+    app.setting("ownerText").text(" ");
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "OWNER");
+});
+
+scenario!(a_hidden_tag_makes_room_for_the_next, |app| {
+    tagged(app, MANAGE_MESSAGES | 1 << 22);
+    write(app, 1_001, HER, CHANNEL);
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "MOD");
+    app.setting("modInChat").switch(false);
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "VC MOD");
+    app.setting("MoreUserTags").switch(false);
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "");
+});
+
+scenario!(webhooks_and_bots_have_their_own_rules, |app| {
+    tagged(app, MANAGE_MESSAGES);
+    member(app, BOT, &[RED]);
+    person(app, BOT, true);
+    let message = |id: u64, extra: Value| {
+        let mut json = json!({
+            "id": id.to_string(),
+            "channel_id": CHANNEL.to_string(),
+            "guild_id": GUILD.to_string(),
+            "type": 0,
+            "content": "news",
+            "timestamp": "2026-12-22T10:00:00.000000+00:00",
+            "webhook_id": "77",
+            "author": { "id": "77", "username": "News", "discriminator": "0000", "bot": true },
+        });
+        json.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        app.event("MESSAGE_CREATE", &json);
+    };
+    message(1_001, json!({}));
+    message(
+        1_002,
+        json!({ "message_reference": { "channel_id": "5", "message_id": "6" } }),
+    );
+    message(
+        1_003,
+        json!({ "author": {
+            "id": BOT.to_string(), "username": "Botty", "discriminator": "1234", "bot": true,
+        } }),
+    );
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "WEBHOOK");
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_002), "");
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_003), "MOD");
+
+    app.setting("showWebhookTagFully").switch(true);
+    app.setting("dontShowForBots").switch(true);
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "WEBHOOK");
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_002), "WEBHOOK");
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_003), "");
+});
+
+scenario!(bot_stands_for_app_only_while_asked_for, |app| {
+    app.setting("noAppsAllowed").switch(true);
+    assert_eq!(app.tweaks(), []);
+    app.setting("MoreUserTags").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::BotTag, Tweak::UserTags]);
+    app.setting("noAppsAllowed").switch(false);
+    app.setting("dontShowBotTag").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::NoAppTag, Tweak::UserTags]);
+    app.setting("dontShowBotTag").switch(false);
+    assert_eq!(app.tweaks(), [Tweak::UserTags]);
+});
+
+scenario!(a_place_without_a_message_box_shows_no_tags_of_the_last_server, |app| {
+    let (first, second) = (app.server(), app.server());
+    let (chat, forum) = (first.channel().open(), second.channel());
+    for (server, channel, owner, kind) in [
+        (first.id(), chat.id(), HER, 0),
+        (second.id(), forum.id(), BOSS, 15),
+    ] {
+        app.store(
+            "guilds",
+            &format!("{server:020}"),
+            &json!({
+                "properties": { "owner_id": owner.to_string() },
+                "roles": [
+                    { "id": server.to_string(), "permissions": "0" },
+                    role(RED, MANAGE_MESSAGES),
+                ],
+            }),
+        );
+        app.store(
+            "channels",
+            &format!("{server:020}:{channel:020}"),
+            &json!({ "id": channel.to_string(), "type": kind, "permission_overwrites": [] }),
+        );
+        app.store(
+            "members",
+            &format!("{server:020}:{HER:020}"),
+            &json!({ "user_id": HER.to_string(), "roles": [RED.to_string()] }),
+        );
+    }
+    app.setting("MoreUserTags").switch(true);
+    let places = [Decoration::MemberName, Decoration::ProfileName];
+    for place in places {
+        assert_eq!(tag(app, place, HER), "OWNER");
+    }
+    let _ = forum.open_without_box();
+    for place in places {
+        assert_eq!(tag(app, place, HER), "MOD");
+        assert_eq!(tag(app, place, BOSS), "OWNER");
+    }
+    app.open_no_channel();
+    for place in places {
+        assert_eq!(tag(app, place, HER), "");
+        assert_eq!(tag(app, place, BOSS), "");
+    }
+    write(app, 1_001, HER, chat.id());
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "OWNER");
+});
+
+scenario!(lists_and_profiles_follow_the_open_channel, |app| {
+    let server = app.server();
+    let (here, there) = (server.channel().open(), server.channel());
+    app.store(
+        "guilds",
+        &format!("{:020}", server.id()),
+        &json!({
+            "properties": { "owner_id": BOSS.to_string() },
+            "roles": [
+                { "id": server.id().to_string(), "permissions": "0" },
+                role(RED, MANAGE_MESSAGES),
+            ],
+        }),
+    );
+    let place = |channel: u64, overwrites: Value| {
+        app.store(
+            "channels",
+            &format!("{:020}:{channel:020}", server.id()),
+            &json!({
+                "id": channel.to_string(), "type": 0, "permission_overwrites": overwrites,
+            }),
+        );
+    };
+    place(here.id(), json!([]));
+    place(
+        there.id(),
+        json!([{
+            "id": HER.to_string(), "type": 1, "allow": "0", "deny": MANAGE_MESSAGES.to_string(),
+        }]),
+    );
+    app.store(
+        "members",
+        &format!("{:020}:{HER:020}", server.id()),
+        &json!({ "user_id": HER.to_string(), "roles": [RED.to_string()] }),
+    );
+    app.setting("MoreUserTags").switch(true);
+    for place in [Decoration::MemberName, Decoration::ProfileName] {
+        assert_eq!(tag(app, place, HER), "MOD");
+        assert_eq!(tag(app, place, BOSS), "OWNER");
+    }
+    let there = there.open();
+    assert_eq!(tag(app, Decoration::MemberName, HER), "");
+    app.setting("ownerInLists").switch(false);
+    assert_eq!(tag(app, Decoration::MemberName, BOSS), "");
+    write(app, 1_001, BOSS, there.id());
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "OWNER");
 });

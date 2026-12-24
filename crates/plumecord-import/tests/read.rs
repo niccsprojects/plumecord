@@ -232,6 +232,82 @@ fn core_settings_are_listed_by_name() {
 }
 
 #[test]
+fn tag_names_are_no_secrets_but_their_texts_are_still_read() {
+    let tags = |text: &str| {
+        let bytes = json!({ "plugins": {
+            "MoreUserTags": {
+                "enabled": true,
+                "showWebhookTagFully": true,
+                "webhookUrl": "x",
+                "tagSettings": { "WEBHOOK": { "text": text, "showInChat": true } }
+            },
+            "Other": { "tagSettings": { "WEBHOOK": { "text": text } } }
+        } })
+        .to_string();
+        parse(Kind::Equicord, &themes(), bytes.as_bytes()).unwrap()
+    };
+    let setup = tags("Hook");
+    let kept = &setup.plugins["MoreUserTags"].settings;
+    assert_eq!(kept["showWebhookTagFully"], json!(true));
+    assert_eq!(kept["tagSettings"]["WEBHOOK"]["text"], json!("Hook"));
+    assert_eq!(
+        setup.withheld,
+        [
+            withheld(Some("MoreUserTags"), "webhookUrl"),
+            withheld(Some("Other"), "tagSettings"),
+        ]
+    );
+    let secret = "aB3".repeat(22);
+    for text in [
+        TOKEN,
+        "https://discord.com/api/webhooks/123456789012345678/abcDEF-ghi_jkl",
+        "https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F123456789012345678%2Fabc",
+        &secret,
+    ] {
+        let setup = tags(text);
+        assert!(
+            setup
+                .withheld
+                .contains(&withheld(Some("MoreUserTags"), "tagSettings")),
+            "{text}"
+        );
+        assert!(!debug(&setup).contains(text), "{text}");
+    }
+}
+
+#[test]
+fn only_the_known_places_may_be_named_after_a_webhook() {
+    for (key, value) in [
+        ("showWebhookTagFully", json!("abc")),
+        ("showWebhookTagFully", json!(["abc"])),
+        ("tagSettings", json!({ "WEBHOOK": "abc" })),
+        ("tagSettings", json!({ "WEBHOOK": { "webhookUrl": "abc" } })),
+        ("tagSettings", json!({ "WEBHOOK": { "token": "abc" } })),
+        (
+            "tagSettings",
+            json!({ "OWNER": { "WEBHOOK": { "text": "abc" } } }),
+        ),
+        ("tagSettings", json!({ "token": "abc" })),
+    ] {
+        let bytes = json!({ "plugins": { "MoreUserTags": { key: value } } }).to_string();
+        let setup = parse(Kind::Equicord, &themes(), bytes.as_bytes()).unwrap();
+        assert_eq!(
+            setup.withheld,
+            [withheld(Some("MoreUserTags"), key)],
+            "{bytes}"
+        );
+        assert!(!debug(&setup).contains("abc"), "{bytes}");
+    }
+}
+
+#[test]
+fn the_phoenix_block_is_not_called_missing() {
+    let bytes = json!({"plugins": {}, "blockPhoenix": true, "frameless": true}).to_string();
+    let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
+    assert_eq!(setup.other_core, ["frameless"]);
+}
+
+#[test]
 fn bom_is_accepted() {
     let mut bytes = b"\xEF\xBB\xBF".to_vec();
     bytes.extend_from_slice(FIXTURE);

@@ -77,6 +77,8 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 | Client theme | ClientTheme | Nuckyz |
 | Better code blocks | ShikiCodeblocks | Vap0r1ze |
 | Copy file contents | CopyFileContents | Obsidian, Nuckyz |
+| Copy user URLs | CopyUserURLs | castdrian |
+| Custom commands | CustomCommands | Vendicated, Luna |
 | Don't round times | DontRoundMyTimestamps | Lexi |
 | Download voice messages | VoiceDownload | puv |
 | Favorite emoji first | FavoriteEmojiFirst | Syncxv, Vendicated |
@@ -85,13 +87,16 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 | GIF descriptions | BetterGifAltText | Vendicated |
 | Hide media | HideMedia | Vendicated, c0nnorgg |
 | Image file names | ImageFilename | Vendicated |
+| Keep current channel | KeepCurrentChannel | Nuckyz |
 | Keep image links | ImageLink | Kyuuhachi, Sqaaakoi |
+| Linked accounts on profiles | ShowConnections | TheKodeToad |
 | Load missing replies | ValidReply | newwares |
 | Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
 | More in role menus | BetterRoleContext | Vendicated, goodbee, NightmareSan |
 | Mutual groups | MutualGroupDMs | amia |
 | No gap under code blocks | FixCodeblockGap | Grzesiek11 |
 | No image grid | NoMosaic | AutumnVN |
+| No onboarding delay | NoOnboardingDelay | nekohaxx |
 | Owner crown | ForceOwnerCrown | D3SOX, Nickyux |
 | Pictures in mentions | MentionAvatars | Vendicated, SerStars |
 | Platform icons | PlatformIndicators | kemo, sunnie, Nuckyz, Vendicated |
@@ -102,10 +107,13 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 | Reply timestamps | ReplyTimestamp | Kyuuhachi |
 | Round status dots | ColorSighted | lewisakura |
 | Search engine | ReplaceGoogleSearch | Moxxie, Ethan |
+| Secret ringtone | SecretRingToneEnabler | AndrewDLO, FieryFlames, RamziAH |
 | Server info | ServerInfo | Vendicated, Nuckyz |
 | Show all message buttons | ShowAllMessageButtons | Nuckyz |
+| Show likely spammers | iLoveSpam | botato, Nyako |
 | Show paused invites | ShowHiddenThings | Dolfies |
 | More avatar zoom | UnlockedAvatarZoom | nakoyasha |
+| Upload with one click | BetterUploadButton | fawn, Vendicated |
 | Who reacted | WhoReacted | Vendicated, Kanna, newwares, paige, BioTomateDE |
 
 Better code blocks takes the colors of its 60 themes from [tm-themes](https://github.com/shikijs/textmate-grammars-themes), whose notice names the author and licence of each. The language icons are from [Devicon](https://github.com/devicons/devicon), MIT, Copyright (c) 2015 konpa.
@@ -130,6 +138,7 @@ Better code blocks takes the colors of its 60 themes from [tm-themes](https://gi
 | Message click actions | MessageClickActions | Vendicated, keircn, ZcraftElite, omaw |
 | Message log window and ghost pings | MessageLoggerEnhanced | Syncxv, Key |
 | Message tooltips | MessageLinkTooltip | Kyuuhachi |
+| More tags on names | MoreUserTags | Cyn, TheSun, RyanCaoDev, LordElias, AutumnVN, Hen, meowabyte |
 | Open links in apps | OpenInApp | Vendicated, surgedevs |
 | Pin without asking | BypassPinPrompt | thororen |
 | Plain message links | NormalizeMessageLinks | bb010g |

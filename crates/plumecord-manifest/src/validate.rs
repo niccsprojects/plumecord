@@ -47,6 +47,19 @@ pub fn is_secret_key(key: &str) -> bool {
     SECRET_KEY_PARTS.iter().any(|part| folded.contains(part))
 }
 
+pub const PLAIN_KEYS: &[(&str, &str)] = &[
+    ("MoreUserTags", "showWebhookTagFully"),
+    ("MoreUserTags", "tagSettings.WEBHOOK"),
+    ("MoreUserTags", "tagSettings.WEBHOOK.text"),
+    ("MoreUserTags", "tagSettings.WEBHOOK.showInChat"),
+    ("MoreUserTags", "tagSettings.WEBHOOK.showInNotChat"),
+];
+
+#[must_use]
+pub fn is_plain_key(plugin: &str, key: &str) -> bool {
+    PLAIN_KEYS.contains(&(plugin, key))
+}
+
 #[cfg(feature = "toml")]
 pub fn parse(toml: &str) -> Result<Module, ManifestError> {
     let module: Module =
@@ -366,7 +379,8 @@ fn rule_problem(rule: &Rule) -> Option<&'static str> {
         + usize::from(!rule.values.is_empty())
         + usize::from(rule.split.is_some())
         + usize::from(rule.lines)
-        + usize::from(rule.bundle);
+        + usize::from(rule.bundle)
+        + usize::from(rule.json);
     (converters > 1 || converters == 1 && rule.to.is_none()).then_some("one converter per rule")
 }
 
@@ -385,7 +399,7 @@ fn check_import(toggle: &Toggle) -> Result<(), ManifestError> {
             ));
         }
         for (key, rule) in rules {
-            if is_secret_key(key) {
+            if is_secret_key(key) && !is_plain_key(plugin, key) {
                 return Err(ManifestError::SecretImport {
                     toggle: toggle.id.0.clone(),
                     key: key.clone(),

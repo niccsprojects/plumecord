@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use plumecord_manifest::{
     Backend, EXCLUDED, Grant, ManifestError, Risk, Rule, Source, Status, Tier, Upstream,
-    is_secret_key, parse, required_risks,
+    is_plain_key, is_secret_key, parse, required_risks,
 };
 
 fn manifest(id: &str, grants: &str, toggles: &str) -> String {
@@ -725,6 +725,11 @@ fn secret_keys_cannot_be_imported() {
             })
         );
     }
+    assert!(is_plain_key("MoreUserTags", "tagSettings.WEBHOOK.text"));
+    for key in ["webhookUrl", "tagSettings.WEBHOOK.url", "tagSettings.token"] {
+        assert!(!is_plain_key("MoreUserTags", key), "{key}");
+    }
+    assert!(!is_plain_key("Thing", "tagSettings.WEBHOOK.text"));
     assert!(is_secret_key("API-Key"));
     assert!(is_secret_key("session_id"));
     assert!(is_secret_key("kagiSession"));

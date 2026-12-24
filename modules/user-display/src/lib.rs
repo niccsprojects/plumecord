@@ -3,6 +3,8 @@ mod presence;
 mod role_art;
 mod role_members;
 mod roles;
+mod tag_rules;
+mod tags;
 
 use std::cell::RefCell;
 
@@ -18,7 +20,7 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 const AT_SYMBOL: &str = "showAtSymbol";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hook {
     Presence,
     Listed,
@@ -37,11 +39,20 @@ enum Hook {
     ViewMembers,
     Page,
     RoleMembers,
+    TagMessages,
+    TagLists,
+    TagProfiles,
+    TagAsk,
+    TagNote,
+    TagPerson,
+    TagRole,
+    TagServer,
+    TagRoom,
     RolePerson(u32),
 }
 
 impl Hook {
-    const PLAIN: [Self; 17] = [
+    const PLAIN: [Self; 26] = [
         Self::Presence,
         Self::Listed,
         Self::Members,
@@ -59,6 +70,15 @@ impl Hook {
         Self::ViewMembers,
         Self::Page,
         Self::RoleMembers,
+        Self::TagMessages,
+        Self::TagLists,
+        Self::TagProfiles,
+        Self::TagAsk,
+        Self::TagNote,
+        Self::TagPerson,
+        Self::TagRole,
+        Self::TagServer,
+        Self::TagRoom,
     ];
     const FIRST_PERSON: u32 = 1 << 16;
 }
@@ -115,6 +135,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::PlatformIndicators => platforms::enable()
             .map(|()| Held::Platforms)
             .map_err(Unavailable),
+        Toggle::MoreUserTags => tags::enable().map(Held::Switch).map_err(Unavailable),
         Toggle::BetterRoleContext => roles::enable().map(Held::Roles).map_err(Unavailable),
         Toggle::ForceOwnerCrown => switch(
             "force-owner-crown",
@@ -157,6 +178,7 @@ async fn sync() -> Status {
     let had_roles = is_on(Toggle::BetterRoleContext);
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
     platforms::sync();
+    tags::sync();
     sync_at_symbol();
     if had_roles != is_on(Toggle::BetterRoleContext) {
         role_members::close();
@@ -173,6 +195,7 @@ module! {
         async fn init() -> Result<(), String> {
             let mut settings = platforms::settings();
             settings.push(at_symbol());
+            settings.extend(tags::settings());
             settings.extend(roles::settings());
             host::define(settings);
             host::report(&sync().await);
@@ -185,6 +208,7 @@ module! {
 
         async fn account_switched(user: u64) {
             platforms::switched(user);
+            tags::switched();
             role_members::close();
             roles::load().await;
             host::report(&sync().await);
@@ -193,16 +217,28 @@ module! {
         async fn gateway_event(tag: Hook, payload: &Payload) {
             match tag {
                 Hook::Role | Hook::Server => roles::event(tag, payload),
+                Hook::TagNote
+                | Hook::TagPerson
+                | Hook::TagRole
+                | Hook::TagServer
+                | Hook::TagRoom => tags::event(tag, payload),
                 _ => platforms::event(tag, payload),
             }
         }
 
         fn render(tag: Hook, id: u64) -> Option<Rendered> {
-            platforms::render(tag, id)
+            match tag {
+                Hook::TagMessages | Hook::TagLists | Hook::TagProfiles => tags::render(tag, id),
+                _ => platforms::render(tag, id),
+            }
         }
 
-        async fn deferred(_tag: Hook, _id: u64) {
-            platforms::ask().await;
+        async fn deferred(tag: Hook, _id: u64) {
+            if tag == Hook::TagAsk {
+                tags::ask().await;
+            } else {
+                platforms::ask().await;
+            }
         }
 
         async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {

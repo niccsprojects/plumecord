@@ -4,7 +4,11 @@ const ELECTRON: &str = "Only works in the old Electron app";
 const REASONS: &[(&str, &str)] = &[
     (
         "FakeNitro",
-        "Not in Plumecord, it fakes paid Nitro features",
+        "Not in Plumecord, it gets around paid Nitro features, so it won't come. Emojis and stickers from other servers need Nitro here",
+    ),
+    (
+        "ChannelTabs",
+        "Not in Plumecord, it seems Discord is working on tabs of its own, when they come and for whom we can't say",
     ),
     (
         "SpotifyCrack",

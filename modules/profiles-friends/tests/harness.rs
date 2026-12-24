@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use phoenix_runtime::{Decoration, Hints, MenuTarget};
-use plugin_harness::{Api, App, Change, User, scenario};
+use plugin_harness::{Api, App, Change, Read, User, scenario};
 use serde_json::{Value, json};
 
 const API: &str = "https://manti.vendicated.dev/api/reviewdb";
@@ -702,4 +702,123 @@ scenario!(a_toggle_that_left_harms_nothing, |app| {
 
     app.setting("MutualGroupDMs").switch(true);
     assert_eq!(app.tabs(), [GROUPS]);
+});
+
+fn opens(app: &App, user: u64, accounts: &Value) {
+    let _: Value = app.reads(
+        Read::Profile { user },
+        &json!({
+            "user": { "id": user.to_string(), "username": "her" },
+            "user_profile": { "theme_colors": [0x0011_2233, 5] },
+            "connected_accounts": accounts,
+        }),
+    );
+}
+
+fn linked(platform: &str, id: &str, name: &str) -> Value {
+    json!({ "type": platform, "id": id, "name": name, "verified": false })
+}
+
+fn icons(app: &App, user: u64) -> Vec<(String, Vec<String>)> {
+    app.decorations(Decoration::ProfileSection, user)
+        .iter()
+        .flat_map(|drawn| &drawn.pieces)
+        .map(|piece| {
+            let uris = piece.icons.iter().filter_map(|icon| icon.uri.clone());
+            (piece.text.clone(), uris.collect())
+        })
+        .collect()
+}
+
+scenario!(linked_accounts_show_without_a_request, |app| {
+    opens(app, HER, &json!([linked("steam", "1", "early")]));
+    app.setting("ShowConnections").switch(true);
+    assert!(icons(app, HER).is_empty());
+
+    let mut steam = linked("steam", "765", "Her");
+    steam["verified"] = json!(true);
+    opens(app, HER, &json!([steam, linked("riotgames", "9", "Her#EU")]));
+    let seen = |uris: &[&str]| uris.iter().map(|uri| (*uri).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        icons(app, HER),
+        [
+            (
+                "Her".to_owned(),
+                seen(&[
+                    "sunbird:account/32/6/popout/steam",
+                    "sunbird:verified",
+                    "sunbird:opens"
+                ])
+            ),
+            (
+                "Her#EU".to_owned(),
+                seen(&["sunbird:account/32/6/popout/riotgames"])
+            ),
+        ]
+    );
+    let drawn = app.decorations(Decoration::ProfileSection, HER);
+    assert_eq!(drawn[0].pieces[0].icons[0].color, Some(0xFF11_2233));
+
+    app.setting("iconSize").number(500.0);
+    app.setting("iconSpacing").pick("roomy");
+    app.setting("showOnModal").switch(true);
+    assert_eq!(
+        icons(app, HER)[1].1,
+        ["sunbird:account/128/8/full/riotgames"]
+    );
+
+    opens(app, HER, &json!([]));
+    assert!(icons(app, HER).is_empty());
+    assert!(app.requests().is_empty() && app.fetched().is_empty());
+    app.setting("ShowConnections").switch(false);
+    assert!(app.decorations(Decoration::ProfileSection, HER).is_empty());
+});
+
+scenario!(an_account_opens_its_page_or_is_copied, |app| {
+    app.setting("ShowConnections").switch(true);
+    let cases = [
+        ("steam", Some("https://steamcommunity.com/profiles/i%2Fd")),
+        ("spotify", Some("https://open.spotify.com/user/i%2Fd")),
+        ("youtube", Some("https://www.youtube.com/channel/i%2Fd")),
+        ("roblox", Some("https://roblox.com/users/i%2Fd/profile")),
+        ("github", Some("https://github.com/h%20%C3%AB")),
+        ("twitter", Some("https://x.com/h%20%C3%AB")),
+        ("tiktok", Some("https://www.tiktok.com/@h%20%C3%AB")),
+        ("xbox", Some("https://www.xbox.com/en-US/play/user/h%20%C3%AB")),
+        ("playstation", None),
+        ("mastodon", None),
+        ("something-new", None),
+    ];
+    let accounts = cases
+        .iter()
+        .map(|(platform, _)| linked(platform, "i/d", "h ë"))
+        .chain([
+            linked("domain", "example.org", "example.org"),
+            linked("bluesky", "did:plc:abc", "her.example"),
+        ])
+        .collect::<Vec<_>>();
+    opens(app, HER, &json!(accounts));
+    for at in 0..accounts.len() {
+        app.press_decoration(Decoration::ProfileSection, HER, at);
+    }
+    let pages = cases
+        .iter()
+        .filter_map(|&(_, page)| page)
+        .chain(["https://example.org/", "https://bsky.app/profile/did:plc:abc"])
+        .collect::<Vec<_>>();
+    assert_eq!(app.opened(), pages);
+    assert_eq!(app.copied(), ["h ë"; 3]);
+    assert_eq!(app.toasts(), ["Copied to clipboard"; 3]);
+    app.press_decoration(Decoration::ProfileSection, HER, 99);
+    assert_eq!(app.opened().len(), pages.len());
+});
+
+scenario!(linked_accounts_stand_before_the_reviews, |app| {
+    app.setting("ReviewDB").switch(true);
+    app.setting("ShowConnections").switch(true);
+    answer(app, HER, &[review(1, 5, "bob", "Hi")]);
+    opens(app, HER, &json!([linked("twitch", "1", "her")]));
+    icons(app, HER);
+    let first = icons(app, HER).remove(0);
+    assert_eq!(first.0, "her");
 });

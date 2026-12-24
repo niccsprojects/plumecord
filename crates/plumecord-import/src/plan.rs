@@ -185,12 +185,12 @@ impl Draft<'_> {
             Backend::SunbirdPlugin { name, .. } => name.as_str(),
         };
         let rules = toggle.import.get(supplier);
-        for (key, value) in &self.setup.plugins[supplier].settings {
-            let rule = rules.and_then(|rules| rules.get(key));
+        for (key, value) in spread(&self.setup.plugins[supplier].settings, rules) {
+            let rule = rules.and_then(|rules| rules.get(&key));
             match carry(rule, value, backing, self.specs) {
                 Ok((to, chosen)) => {
                     let settings = self.plan.settings.entry(backing.to_owned()).or_default();
-                    keep(settings, rule, key, to, chosen);
+                    keep(settings, rule, &key, to, chosen);
                 }
                 Err(skip) => self.lines[SETTINGS].push(format!("{supplier} {key}: {skip}")),
             }
@@ -345,6 +345,35 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
         })
         .collect();
     plan
+}
+
+#[must_use]
+pub fn spread<'a>(
+    settings: &'a BTreeMap<String, Value>,
+    rules: Option<&BTreeMap<String, Rule>>,
+) -> Vec<(String, &'a Value)> {
+    let mut found = Vec::new();
+    let mut left: Vec<(String, &Value)> = settings
+        .iter()
+        .rev()
+        .map(|(key, value)| (key.clone(), value))
+        .collect();
+    while let Some((key, value)) = left.pop() {
+        let inside = format!("{key}.");
+        let split = rules.is_some_and(|rules| rules.keys().any(|rule| rule.starts_with(&inside)));
+        match value {
+            Value::Object(parts) if split => {
+                left.extend(
+                    parts
+                        .iter()
+                        .rev()
+                        .map(|(part, value)| (format!("{inside}{part}"), value)),
+                );
+            }
+            _ => found.push((key, value)),
+        }
+    }
+    found
 }
 
 pub fn carry(

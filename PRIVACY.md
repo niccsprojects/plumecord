@@ -25,6 +25,7 @@ Discord keeps sending what it always sends. Its client checks for mods, and its 
 | Emoji set | mwittrien.github.io | The name of each emoji the first time it is drawn |
 | Search engine | The search engine you pick, or the address you enter | The text you search for, opened in your browser, when you press the row |
 | Reverse image search | Google Lens, Yandex, SauceNAO, IQDB, Bing, TinEye or ImgOps, all of them with All | The image's link, opened in your browser |
+| Linked accounts on profiles | The site of the account, like steamcommunity.com | The address of its page, opened in your browser when you press the icon |
 | Fix social embeds | Mirror sites such as fixupx.com, kkinstagram.com and tnktok.com | Nothing from Plumecord. The links you send point to the mirror, so Discord and everyone who opens them contacts it |
 | Better YouTube embeds, Quieter Spotify embeds | None besides YouTube and Spotify | A script by Plumecord runs inside their player |
 
@@ -88,6 +89,8 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Deleted messages it still shows are also in Discord's own cache. Turning Message Logger off takes them out, so do that before you uninstall
 - A log you save to a file is not encrypted either. A log you add from a file stays on this PC, and only its pictures from Discord's file server load
 - Removal alerts keeps the IDs, names and picture names of your friends, incoming friend requests, servers and groups, one list per account, in files that are not encrypted. Turning it off deletes the lists. Nobody is told that you compare them
+- Custom commands keeps your tags in a file that is not encrypted, also when you turn it off, until you delete them. A tag leaves your PC only as the message you send with it. Discord saves the answers only you see, so Custom commands notes their IDs and takes them out at the next start, or when you turn it off
+- Keep current channel has Discord note the place you have open in its own settings on this PC, one per account. In the Shop it also notes what you searched for. After you turn it off, the note is cleared the next time you open something in that account
 - Hide media keeps the IDs of what you hid and a copy of the file links and embeds, so it can show them again. The copies stay until you do, also when you turn Hide media off or the message is deleted. Hide messages keeps its IDs only with Keep messages hidden after a restart on, otherwise it forgets them when Discord closes. Nobody is told what you hide, but showing hidden messages again can load them from Discord one by one
 - Translate keys and the ReviewDB token are kept in files that are not encrypted either, also when you turn the feature off. Logging out of ReviewDB deletes its token, emptying the field deletes a key
 - Favorite files, GIF names, text rules, the places for Silent typing, the devices New login alerts knows and the number of things Block Discord analytics stopped are kept there too, until you remove them or uninstall

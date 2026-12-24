@@ -4,7 +4,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::Path;
 
-use plumecord_manifest::is_secret_key;
+use plumecord_manifest::{is_plain_key, is_secret_key};
 use plumecord_themes::emoji::{set_in_css, set_in_link};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,7 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
         }
     }
 
+    top.remove("blockPhoenix");
     let auto_update = top.remove("autoUpdate").and_then(|value| value.as_bool());
     let quick_css = top.remove("useQuickCss").and_then(|value| value.as_bool()) == Some(true);
     let mut themes_on = 0;
@@ -218,16 +219,30 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
     })
 }
 
+const PLAIN_TEXT_MAX: usize = 40;
+
 #[must_use]
 pub fn looks_secret(value: &Value) -> bool {
+    secret_value("", "", value, false)
+}
+
+fn secret_value(plugin: &str, path: &str, value: &Value, plain: bool) -> bool {
     match value {
-        Value::String(text) => secret_text(text),
-        Value::Array(items) => items.iter().any(looks_secret),
-        Value::Object(map) => map
+        Value::String(text) => secret_text(text) || plain && text.chars().count() > PLAIN_TEXT_MAX,
+        Value::Array(items) => items
             .iter()
-            .any(|(key, value)| secret_key(key) || secret_text(key) || looks_secret(value)),
+            .any(|item| secret_value(plugin, path, item, plain)),
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            secret_text(key) || secret_entry(plugin, &format!("{path}.{key}"), key, value, plain)
+        }),
         _ => false,
     }
+}
+
+fn secret_entry(plugin: &str, path: &str, key: &str, value: &Value, plain: bool) -> bool {
+    let named = secret_key(key);
+    let known = is_plain_key(plugin, path) && matches!(value, Value::Bool(_) | Value::Object(_));
+    named && !known || secret_value(plugin, path, value, plain || named)
 }
 
 fn plugin(name: &str, entry: Value, withheld: &mut Vec<Withheld>) -> Plugin {
@@ -244,7 +259,7 @@ fn plugin(name: &str, entry: Value, withheld: &mut Vec<Withheld>) -> Plugin {
                 plugin: Some(name.to_owned()),
                 key: HIDDEN.to_owned(),
             });
-        } else if secret_key(&key) || looks_secret(&value) {
+        } else if secret_entry(name, &key, &key, &value, false) {
             withheld.push(Withheld {
                 plugin: Some(name.to_owned()),
                 key,

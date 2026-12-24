@@ -1,0 +1,563 @@
+mod answers;
+mod tags;
+mod window;
+
+use std::cell::{Cell, RefCell};
+
+use answers::Answer;
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+use plumecord_sdk::{Status, Switchboard, Unavailable};
+use sunbird::plugin::commands::{
+    Branch, Command, CommandOption, CommandShape, Invocation, OptionKind, OptionValue, Outcome,
+    Subcommand, declare_command,
+};
+use sunbird::plugin::host::now;
+use sunbird::plugin::http::require_grant;
+use sunbird::plugin::json::{Kind as JsonKind, Value as Json};
+use sunbird::plugin::log::{Level, write};
+use sunbird::plugin::rewrite::enqueue;
+use sunbird::plugin::settings::{Kind, Spec, Value, get as setting};
+use sunbird::plugin::storage;
+use sunbird::plugin::types::Place;
+use sunbird::plugin::ui::{current_place, toast};
+use sunbird_sdk::Event;
+use tags::{EPHEMERAL, MANAGE, SavedTag};
+
+include!(concat!(env!("OUT_DIR"), "/module.rs"));
+
+const SAVED: &str = "customCommands";
+const BROUGHT: &str = "customCommandsBrought";
+const NAME_OPTION: &str = "tag-name";
+const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+const ONLY_YOU: u32 = 1 << 6;
+const UNREADABLE: &str = "Your saved tags could not be read, so nothing was changed";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hook {
+    Manage,
+    Window,
+    Name,
+    Response,
+    Guide,
+    Cancel,
+    Save,
+    Create,
+    Run(u32),
+    Edit(u32),
+    Delete(u32),
+}
+
+const FIXED: [Hook; 8] = [
+    Hook::Manage,
+    Hook::Window,
+    Hook::Name,
+    Hook::Response,
+    Hook::Guide,
+    Hook::Cancel,
+    Hook::Save,
+    Hook::Create,
+];
+const MANY: u32 = 16;
+const KINDS: u32 = 3;
+
+impl From<Hook> for u32 {
+    fn from(hook: Hook) -> Self {
+        match hook {
+            Hook::Run(at) => MANY + at * KINDS,
+            Hook::Edit(at) => MANY + at * KINDS + 1,
+            Hook::Delete(at) => MANY + at * KINDS + 2,
+            Hook::Manage => 0,
+            Hook::Window => 1,
+            Hook::Name => 2,
+            Hook::Response => 3,
+            Hook::Guide => 4,
+            Hook::Cancel => 5,
+            Hook::Save => 6,
+            Hook::Create => 7,
+        }
+    }
+}
+
+impl TryFrom<u32> for Hook {
+    type Error = u32;
+
+    fn try_from(tag: u32) -> Result<Self, u32> {
+        if let Some(many) = tag.checked_sub(MANY) {
+            let at = many / KINDS;
+            return Ok(match many % KINDS {
+                0 => Self::Run(at),
+                1 => Self::Edit(at),
+                _ => Self::Delete(at),
+            });
+        }
+        usize::try_from(tag)
+            .ok()
+            .and_then(|at| FIXED.get(at).copied())
+            .ok_or(tag)
+    }
+}
+
+struct Running {
+    id: u32,
+    name: String,
+    _command: Command,
+}
+
+#[derive(Default)]
+struct State {
+    tags: Vec<SavedTag>,
+    unreadable: bool,
+    running: Vec<Running>,
+}
+
+thread_local! {
+    static SWITCHBOARD: RefCell<Switchboard<Toggle, Command>> = RefCell::new(Switchboard::new());
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static NEXT: Cell<u32> = const { Cell::new(0) };
+}
+
+fn tags<R>(read: impl FnOnce(&[SavedTag]) -> R) -> R {
+    STATE.with_borrow(|state| read(&state.tags))
+}
+
+fn text_of(json: &Json, key: &str) -> Option<String> {
+    json.get(key)?.text()
+}
+
+fn tag_of(json: &Json) -> Option<SavedTag> {
+    Some(SavedTag {
+        name: text_of(json, "name")?,
+        message: text_of(json, "message")?,
+    })
+}
+
+fn saved_tags(saved: &str) -> Option<Vec<SavedTag>> {
+    let list = Json::parse(saved).filter(|list| list.kind() == JsonKind::Array)?;
+    list.items().iter().map(tag_of).collect()
+}
+
+fn save() -> Result<(), String> {
+    let list = tags(|tags| {
+        tags.iter()
+            .map(|tag| {
+                format!(
+                    "{{\"name\":{},\"message\":{}}}",
+                    tag.name.to_json(),
+                    tag.message.to_json()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    storage::set(SAVED, &format!("[{list}]")).map_err(|_| "Your tags could not be saved".to_owned())
+}
+
+fn load() {
+    let saved = storage::get(SAVED);
+    let read = saved.as_deref().map(saved_tags);
+    STATE.with_borrow_mut(|state| {
+        state.unreadable = matches!(read, Some(None));
+        state.tags = read.flatten().unwrap_or_default();
+    });
+    if STATE.with_borrow(|state| state.unreadable) {
+        write(
+            Level::Warn,
+            "custom commands: the saved tags are unreadable",
+        );
+    }
+}
+
+fn change(work: impl FnOnce(&mut Vec<SavedTag>)) -> Result<(), String> {
+    let before = STATE.with_borrow_mut(|state| {
+        if state.unreadable {
+            return Err(UNREADABLE.to_owned());
+        }
+        let before = state.tags.clone();
+        work(&mut state.tags);
+        Ok(before)
+    })?;
+    save().inspect_err(|_| STATE.with_borrow_mut(|state| state.tags = before))
+}
+
+fn options(message: &str) -> Vec<CommandOption> {
+    let mut arguments = tags::arguments(message);
+    arguments.sort_by_key(|argument| argument.default.is_some());
+    arguments
+        .into_iter()
+        .map(|argument| CommandOption {
+            description: argument.name.clone(),
+            required: argument.default.is_none(),
+            name: argument.name,
+            kind: OptionKind::Text,
+            ..Default::default()
+        })
+        .chain([CommandOption {
+            name: EPHEMERAL.to_owned(),
+            description: "Whether the response should only be visible to you".to_owned(),
+            kind: OptionKind::Boolean,
+            ..Default::default()
+        }])
+        .collect()
+}
+
+fn start(tag: &SavedTag) -> Result<Running, String> {
+    let id = NEXT.replace(NEXT.get() + 1);
+    declare_command(
+        Hook::Run(id).into(),
+        &tag.name,
+        &tag.name,
+        None,
+        &CommandShape::Options(options(&tag.message)),
+    )
+    .map(|command| Running {
+        id,
+        name: tag.name.clone(),
+        _command: command,
+    })
+    .map_err(|err| format!("{err:?}"))
+}
+
+fn stop_tag(name: &str) {
+    let gone = STATE.with_borrow_mut(|state| {
+        state
+            .running
+            .extract_if(.., |running| running.name == name)
+            .collect::<Vec<_>>()
+    });
+    drop(gone);
+}
+
+fn start_tag(tag: &SavedTag) -> Result<(), String> {
+    stop_tag(&tag.name);
+    let running = start(tag).inspect_err(|err| {
+        write(
+            Level::Warn,
+            &format!("custom commands: a tag is not registered ({err})"),
+        );
+    });
+    let running = running.map_err(|_| format!("/{} is taken, pick another name", tag.name))?;
+    STATE.with_borrow_mut(|state| state.running.push(running));
+    Ok(())
+}
+
+pub(crate) fn save_tag(editing: Option<&str>, tag: SavedTag) -> Result<(), String> {
+    let name = tag.name.clone();
+    let before = tags(|tags| tags.iter().find(|held| held.name == name).cloned());
+    let done = start_tag(&tag).and_then(|()| change(|tags| tags::put(tags, editing, tag)));
+    if let Err(why) = done {
+        stop_tag(&name);
+        if let Some(before) = before {
+            let _ = start_tag(&before);
+        }
+        return Err(why);
+    }
+    if let Some(old) = editing.filter(|old| *old != name) {
+        stop_tag(old);
+    }
+    window::refresh_list();
+    Ok(())
+}
+
+fn delete_tag(name: &str) -> Result<(), String> {
+    change(|tags| tags.retain(|tag| tag.name != name))?;
+    stop_tag(name);
+    window::refresh_list();
+    Ok(())
+}
+
+fn bring() {
+    let Value::Text(brought) = setting(window::LIST) else {
+        return;
+    };
+    let known = brought.to_json();
+    if brought.is_empty() || storage::get(BROUGHT).as_deref() == Some(&known) {
+        return;
+    }
+    let found = Json::parse(&brought)
+        .filter(|list| list.kind() == JsonKind::Object)
+        .map(|list| {
+            list.entries()
+                .iter()
+                .map(|(name, tag)| {
+                    tag_of(tag).unwrap_or_else(|| SavedTag {
+                        name: name.clone(),
+                        message: String::new(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+    let Some(found) = found else {
+        toast("The tags from Vencord could not be read");
+        return;
+    };
+    let mut left = 0;
+    if let Err(why) = change(|tags| left = tags::join(tags, found)) {
+        toast(&why);
+        return;
+    }
+    let _ = storage::set(BROUGHT, &known);
+    match left {
+        0 => {}
+        1 => toast("1 tag from Vencord was left out, its name or text can't be a command"),
+        left => toast(&format!(
+            "{left} tags from Vencord were left out, their names or texts can't be commands"
+        )),
+    }
+}
+
+fn manage() -> CommandShape {
+    let leaf = |name: &str, description: &str, options| {
+        Branch::Subcommand(Subcommand {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            options,
+        })
+    };
+    CommandShape::Subcommands(vec![
+        leaf("create", "Create a new tag", Vec::new()),
+        leaf("list", "List all your tags", Vec::new()),
+        leaf(
+            "delete",
+            "Remove a tag by name",
+            vec![CommandOption {
+                name: NAME_OPTION.to_owned(),
+                description: "The name of the tag".to_owned(),
+                kind: OptionKind::Text,
+                required: true,
+                ..Default::default()
+            }],
+        ),
+    ])
+}
+
+fn enable(toggle: Toggle) -> Result<Command, Unavailable> {
+    match toggle {
+        Toggle::CustomCommands => declare_command(
+            Hook::Manage.into(),
+            MANAGE,
+            "Manage all custom commands",
+            None,
+            &manage(),
+        )
+        .map_err(|err| {
+            write(
+                Level::Warn,
+                &format!("custom commands: /{MANAGE} is not registered ({err:?})"),
+            );
+            "Its slash commands can't be added in this Discord version".into()
+        }),
+    }
+}
+
+fn is_on() -> bool {
+    SWITCHBOARD.with_borrow(|switchboard| switchboard.is_on(Toggle::CustomCommands))
+}
+
+fn sync() -> Status {
+    let was_on = is_on();
+    let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
+    if is_on() {
+        if !was_on {
+            answers::clear_old();
+            load();
+        }
+        bring();
+        for tag in tags(<[SavedTag]>::to_vec) {
+            let runs = STATE
+                .with_borrow(|state| state.running.iter().any(|running| running.name == tag.name));
+            if !runs {
+                let _ = start_tag(&tag);
+            }
+        }
+        if was_on {
+            window::refresh_list();
+        } else if let Err(err) = window::show_list() {
+            write(
+                Level::Warn,
+                &format!("custom commands: the list is not in the settings ({err:?})"),
+            );
+        }
+    } else if was_on {
+        window::close();
+        answers::clear_all();
+        let running = STATE.with_borrow_mut(|state| std::mem::take(&mut state.running));
+        drop(running);
+    }
+    status
+}
+
+fn only_you(answer: Answer, text: &str) -> String {
+    let Answer { id, channel, guild } = answer;
+    let at = (id >> 22) + DISCORD_EPOCH;
+    let seconds = at / 1000;
+    let (year, month, day) = date(seconds / 86_400);
+    let clock = seconds % 86_400;
+    let guild = guild.map_or_default(|guild| format!("\"guild_id\":\"{guild}\","));
+    format!(
+        "{{\"id\":\"{id}\",\"type\":0,\"channel_id\":\"{channel}\",{guild}\"flags\":{ONLY_YOU},\
+        \"author\":{{\"id\":\"1\",\"username\":\"Plumecord\",\"discriminator\":\"0000\",\"avatar\":null,\"bot\":true}},\
+        \"content\":{},\"timestamp\":\"{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}000+00:00\",\
+        \"edited_timestamp\":null,\"tts\":false,\"mention_everyone\":false,\"mentions\":[],\"mention_roles\":[],\
+        \"attachments\":[],\"embeds\":[],\"components\":[],\"pinned\":false}}",
+        text.to_json(),
+        clock / 3600,
+        clock / 60 % 60,
+        clock % 60,
+        at % 1000,
+    )
+}
+
+fn date(days: u64) -> (u64, u64, u64) {
+    let days = days + 719_468;
+    let era = days / 146_097;
+    let of_era = days % 146_097;
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    (year + era * 400 + u64::from(month <= 2), month, day)
+}
+
+fn tell(place: Place, text: String) -> Outcome {
+    let here = current_place();
+    let shown = place.channel.or(here.channel).is_some_and(|channel| {
+        let guild = place
+            .guild
+            .or_else(|| here.guild.filter(|_| here.channel == Some(channel)));
+        let id = now().saturating_sub(DISCORD_EPOCH) << 22
+            | u64::from(NEXT.replace(NEXT.get() + 1) % 4096);
+        let answer = Answer { id, channel, guild };
+        answers::note(answer)
+            && enqueue(Event::MessageCreate.name(), &only_you(answer, &text))
+                .inspect_err(|err| {
+                    write(
+                        Level::Warn,
+                        &format!("custom commands: an answer is not in the chat ({err:?})"),
+                    );
+                })
+                .is_ok()
+    });
+    if shown {
+        Outcome::None
+    } else {
+        Outcome::Reply(text)
+    }
+}
+
+fn given(invocation: &Invocation, option: &str) -> Option<String> {
+    invocation
+        .arguments
+        .iter()
+        .find_map(|argument| match &argument.value {
+            OptionValue::Text(text) if argument.name == option => Some(text.clone()),
+            _ => None,
+        })
+}
+
+fn managed(invocation: &Invocation, place: Place) -> Outcome {
+    match invocation.path.first().map(String::as_str) {
+        Some("create") => {
+            window::open(None);
+            Outcome::None
+        }
+        Some("list") => tell(place, tags(tags::listed)),
+        Some("delete") => {
+            let name = tags::clean(&given(invocation, NAME_OPTION).unwrap_or_default());
+            if !tags(|tags| tags.iter().any(|tag| tag.name == name)) {
+                return tell(
+                    place,
+                    format!("A tag with the name **{name}** does not exist"),
+                );
+            }
+            match delete_tag(&name) {
+                Ok(()) => tell(place, format!("Deleted the tag **{name}**")),
+                Err(why) => tell(place, why),
+            }
+        }
+        _ => Outcome::None,
+    }
+}
+
+fn answer(id: u32, invocation: &Invocation, place: Place) -> Outcome {
+    let message = STATE.with_borrow(|state| {
+        let running = state.running.iter().find(|running| running.id == id)?;
+        let tag = state.tags.iter().find(|tag| tag.name == running.name)?;
+        Some(tag.message.clone())
+    });
+    let Some(message) = message else {
+        return Outcome::None;
+    };
+    let mut values = Vec::new();
+    let mut hidden = false;
+    for argument in &invocation.arguments {
+        match &argument.value {
+            OptionValue::Text(text) => values.push((argument.name.clone(), text.clone())),
+            OptionValue::Boolean(on) if argument.name == EPHEMERAL => hidden = *on,
+            _ => {}
+        }
+    }
+    let text = tags::fill(&message, &values);
+    if hidden {
+        tell(place, text)
+    } else {
+        Outcome::Send(text)
+    }
+}
+
+fn pressed(index: u32) -> Option<String> {
+    let index = usize::try_from(index).ok()?;
+    tags(|tags| tags.get(index).map(|tag| tag.name.clone()))
+}
+
+struct Module;
+
+module! {
+    tags: Hook,
+    impl Plugin for Module {
+        async fn init() -> Result<(), String> {
+            require_grant();
+            host::define(vec![Spec {
+                key: window::LIST.to_owned(),
+                title: "Registered Tags".to_owned(),
+                description: None,
+                kind: Kind::Multiline(String::new()),
+            }]);
+            host::report(&sync());
+            Ok(())
+        }
+
+        async fn setting_changed(_key: String, _value: Value) {
+            host::report(&sync());
+        }
+
+        async fn invoked(tag: Hook, invocation: Invocation, place: Place) -> Outcome {
+            match tag {
+                Hook::Manage => managed(&invocation, place),
+                Hook::Run(id) => answer(id, &invocation, place),
+                _ => Outcome::None,
+            }
+        }
+
+        async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+            match (tag, &event) {
+                (Hook::Create, UiEvent::Press) => window::open(None),
+                (Hook::Edit(index), UiEvent::Press) => {
+                    if let Some(name) = pressed(index) {
+                        window::open(Some(&name));
+                    }
+                }
+                (Hook::Delete(index), UiEvent::Press) => {
+                    if let Some(Err(why)) = pressed(index).map(|name| delete_tag(&name)) {
+                        toast(&why);
+                    }
+                }
+                _ => window::event(tag, event),
+            }
+        }
+    }
+}

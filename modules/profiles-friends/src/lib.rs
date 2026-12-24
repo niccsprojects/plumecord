@@ -1,4 +1,5 @@
 mod card;
+mod connections;
 mod people;
 
 use std::cell::{Cell, RefCell};
@@ -7,7 +8,9 @@ use std::future::Future;
 
 use exports::sunbird::plugin::ui_handler::Event;
 use plumecord_sdk::{Account, Relationship, Relationships, Status, Switchboard, Unavailable};
+use sunbird::plugin::discord::Request as Asked;
 use sunbird::plugin::discord_write::authorize;
+use sunbird::plugin::entities::Body;
 use sunbird::plugin::gateway::{Payload, Subscription};
 use sunbird::plugin::host::current_user;
 use sunbird::plugin::http::{FetchError, Method, Request, fetch};
@@ -64,6 +67,8 @@ const GROUPS_ROW: u32 = 5;
 const REVIEWS_CARD: u32 = 6;
 const GROUPS_CARD: u32 = 7;
 const GROUPS_TAB: u32 = 8;
+const CONNECTIONS_ROW: u32 = 9;
+const PROFILES: u32 = 10;
 const USER_REVIEWS: &str = "User Reviews";
 const FIRST_TAG: u32 = 0x1000;
 
@@ -238,6 +243,7 @@ enum GroupsPlace {
 enum Held {
     Reviews(Reviews),
     Groups(GroupsPlace, Hold),
+    Connections,
 }
 
 thread_local! {
@@ -528,7 +534,7 @@ async fn open(target: u64, place: Spot) {
                         .held(Toggle::ReviewDB)
                         .and_then(|held| match held {
                             Held::Reviews(reviews) => Some(reviews.tab.show(target, &root)),
-                            Held::Groups(..) => None,
+                            Held::Groups(..) | Held::Connections => None,
                         })
                 })
                 .ok_or_else(|| TURNED_OFF.to_owned())?,
@@ -1495,6 +1501,9 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                 .map_err(Unavailable)?;
             Ok(Held::Groups(place, jumps))
         }
+        Toggle::ShowConnections => connections::enable(CONNECTIONS_ROW, PROFILES)
+            .map(|()| Held::Connections)
+            .map_err(Unavailable),
     }
 }
 
@@ -1507,6 +1516,9 @@ fn sync() -> Status {
     if !is_on(Toggle::MutualGroupDMs) {
         card::hide(GROUPS_CARD);
         people::close();
+    }
+    if !is_on(Toggle::ShowConnections) {
+        connections::disable();
     }
     status
 }
@@ -1575,7 +1587,9 @@ struct ProfilesFriends;
 module! {
     impl Plugin for ProfilesFriends {
         async fn init() -> Result<(), String> {
-            host::define(settings_page());
+            let mut settings = settings_page();
+            settings.extend(connections::settings());
+            host::define(settings);
             host::report(&sync());
             Ok(())
         }
@@ -1585,6 +1599,7 @@ module! {
             match key.as_str() {
                 HIDE_TIMESTAMPS => draw(),
                 SHOW_WARNING | HIDE_BLOCKED if on() => reload().await,
+                key if connections::is_setting(key) => connections::redraw(),
                 _ => {}
             }
         }
@@ -1609,6 +1624,7 @@ module! {
             forget_view();
             people::close();
             card::forget();
+            connections::forget();
             host::report(&sync());
         }
 
@@ -1624,7 +1640,21 @@ module! {
             }
         }
 
+        async fn discord_response(_tag: u32, _asked: Asked, status: u16, body: &Body) {
+            if status == 200
+                && let Some(profile) = body.json()
+            {
+                connections::learn(&profile);
+            }
+        }
+
         async fn ui_event(tag: u32, event: Event, _place: Place) {
+            if tag == CONNECTIONS_ROW {
+                if let Event::Input(pressed) = event {
+                    connections::press(&pressed);
+                }
+                return;
+            }
             if people::event(tag, &event) {
                 return;
             }
@@ -1650,6 +1680,9 @@ module! {
         }
 
         fn render(tag: u32, id: u64) -> Option<Rendered> {
+            if tag == CONNECTIONS_ROW {
+                return connections::render(id);
+            }
             if tag == GROUPS_CARD && !people::groups_shown(id) {
                 return None;
             }

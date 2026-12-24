@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::convert::Chosen;
 use crate::locate::Install;
-use crate::plan::{Change, ENHANCED, LOGGER, Pending, Target, carry, keep};
+use crate::plan::{Change, ENHANCED, LOGGER, Pending, Target, carry, keep, spread};
 use crate::read::plain_dir;
 
 pub const STATE_FILE: &str = "import.json";
@@ -399,11 +399,11 @@ pub fn arrived(state: &State, target: &Target<'_>) -> Arrived {
                 Backend::SunbirdPlugin { name, .. } => name.as_str(),
             };
             let rules = toggle.import.get(supplier);
-            for (key, value) in &pending[supplier].settings {
-                let rule = rules.and_then(|rules| rules.get(key));
+            for (key, value) in spread(&pending[supplier].settings, rules) {
+                let rule = rules.and_then(|rules| rules.get(&key));
                 if let Ok((to, chosen)) = carry(rule, value, backing, target.specs) {
                     let settings = arrived.settings.entry(backing.to_owned()).or_default();
-                    keep(settings, rule, key, to, chosen);
+                    keep(settings, rule, &key, to, chosen);
                 }
             }
         }

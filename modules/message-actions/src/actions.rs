@@ -71,6 +71,11 @@ pub fn mention(user: u64) -> String {
 }
 
 #[must_use]
+pub fn profile_url(user: u64) -> String {
+    format!("<https://discord.com/users/{user}>")
+}
+
+#[must_use]
 pub fn profile_colors(primary: u32, accent: u32) -> String {
     format!(
         "Primary-color #{:06x}, Secondary-Color #{:06x}",

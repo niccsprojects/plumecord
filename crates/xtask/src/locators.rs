@@ -1,4 +1,6 @@
 mod binary;
+mod body;
+pub mod compare;
 mod rank;
 
 use std::collections::{BTreeMap, HashMap};
@@ -18,6 +20,8 @@ use crate::sunbird::{io_err, root, with_patched_at};
 
 pub use binary::Binary;
 use rank::{Anchors, Ranked, Signals};
+
+const SUGGESTIONS: usize = 3;
 
 #[derive(Debug, Subcommand)]
 pub enum LocatorsCmd {
@@ -409,7 +413,9 @@ impl<'a> Run<'a> {
             .collect::<Vec<_>>();
         targets.sort_unstable();
         targets.dedup();
-        let ranked = binary::parallel(&targets, |&func| rank::rank(old, new, anchors, func));
+        let ranked = binary::parallel(&targets, |&func| {
+            rank::rank(old, new, anchors, func, SUGGESTIONS)
+        });
         Self {
             old,
             new,
@@ -735,7 +741,7 @@ mod tests {
         code
     }
 
-    fn pe(code: &[(u32, Vec<u8>)], unwound: usize, text: (u32, &[u8])) -> Vec<u8> {
+    pub(super) fn pe(code: &[(u32, Vec<u8>)], unwound: usize, text: (u32, &[u8])) -> Vec<u8> {
         let mut image = vec![0u8; 0xa00];
         put(&mut image, 0, b"MZ");
         put(&mut image, 0x3c, &0x80u32.to_le_bytes());
@@ -835,7 +841,7 @@ mod tests {
         assert_eq!(old.calls.get(target), [1]);
         assert_eq!(features.arity, 0);
         let anchors = Anchors::new(&old, &new, &[]);
-        let ranked = rank::rank(&old, &new, &anchors, target);
+        let ranked = rank::rank(&old, &new, &anchors, target, 3);
         assert_eq!(new.funcs[ranked[0].func as usize].start, BASE + 0x1010);
         assert_eq!(
             new.site_in(&old, BASE + 0x100d, target, ranked[0].func),

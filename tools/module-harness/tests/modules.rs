@@ -1,5 +1,13 @@
+#[path = "../../../modules/command-palette/tests/harness.rs"]
+mod command_palette;
+#[path = "../../../modules/composer-commands/tests/harness.rs"]
+mod composer_commands;
+#[path = "../../../modules/declutter/tests/harness.rs"]
+mod declutter;
 #[path = "../../../modules/expressions/tests/harness.rs"]
 mod expressions;
+#[path = "../../../modules/filters-blocking/tests/harness.rs"]
+mod filters_blocking;
 #[path = "../../../modules/links-embeds/tests/harness.rs"]
 mod links_embeds;
 #[path = "../../../modules/media-viewer/tests/harness.rs"]
@@ -18,6 +26,10 @@ mod profiles_friends;
 mod reading;
 #[path = "../../../modules/server-tools/tests/harness.rs"]
 mod server_tools;
+#[path = "../../../modules/sound-studio/tests/harness.rs"]
+mod sound_studio;
+#[path = "../../../modules/uploads/tests/harness.rs"]
+mod uploads;
 #[path = "../../../modules/user-display/tests/harness.rs"]
 mod user_display;
 
@@ -64,7 +76,11 @@ mod settings_belong_to_a_toggle {
     }
 
     check! {
+        command_palette: "command-palette",
+        composer_commands: "composer-commands",
+        declutter: "declutter",
         expressions: "expressions",
+        filters_blocking: "filters-blocking",
         links_embeds: "links-embeds",
         media_viewer: "media-viewer",
         message_actions: "message-actions",
@@ -74,6 +90,8 @@ mod settings_belong_to_a_toggle {
         profiles_friends: "profiles-friends",
         reading: "reading",
         server_tools: "server-tools",
+        sound_studio: "sound-studio",
+        uploads: "uploads",
         user_display: "user-display",
     }
 }

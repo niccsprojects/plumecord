@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:04:14 +0100
+Subject: [PATCH] Follow an account switch once, in the window it happened in
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/clients.rs    |   9 +-
+ crates/runtime-desktop/src/kept_place.rs | 145 +++++++++++++++++------
+ crates/runtime-desktop/src/mana_theme.rs |   2 +-
+ crates/runtime-desktop/src/modal.rs      |   2 +
+ 4 files changed, 117 insertions(+), 41 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/clients.rs b/crates/runtime-desktop/src/clients.rs
+index c8674e9c..78ed38de 100644
+--- a/crates/runtime-desktop/src/clients.rs
++++ b/crates/runtime-desktop/src/clients.rs
+@@ -10,7 +10,6 @@ use std::{
+       OnceLock,
+       PoisonError,
+       atomic::{
+-         AtomicU64,
+          AtomicUsize,
+          Ordering,
+       },
+@@ -57,7 +56,6 @@ static ORIG_CLIENT_POLL: OnceLock<ClientPollFn> = OnceLock::new();
+ static KEPT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+ static WORKSPACE_CLIENT: OnceLock<(FindFn, usize)> = OnceLock::new();
+ static SHOWN: AtomicUsize = AtomicUsize::new(0);
+-static MAIN: AtomicU64 = AtomicU64::new(0);
+ static OBSERVED: Mutex<Option<Observed>> = Mutex::new(None);
+ static RESOLVED: Mutex<Option<(Resolved, Option<Instant>)>> = Mutex::new(None);
+ static UNRESOLVED: Mutex<Option<String>> = Mutex::new(None);
+@@ -117,7 +115,6 @@ pub unsafe fn observe_workspace(cx: *const c_void) {
+       return;
+    };
+    let handle = unsafe { cx.cast::<Handle>().read() };
+-   MAIN.store(handle.entity(), Ordering::Relaxed);
+    let workspace = unsafe { find(handle.index, handle.generation, handle.app) }.addr();
+    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let observed = observed(workspace, offset, &kept);
+@@ -156,11 +153,9 @@ pub unsafe fn observe_workspace(cx: *const c_void) {
+ /// # Safety
+ ///
+ /// `cx` points at Discord's `Context` of a workspace.
+-pub unsafe fn in_another_window(cx: *const c_void) -> bool {
++pub unsafe fn workspace_of(cx: *const c_void) -> u64 {
+    // SAFETY: forwarded from the caller.
+-   let handle = unsafe { cx.cast::<Handle>().read() };
+-   let main = MAIN.load(Ordering::Relaxed);
+-   main != 0 && main != handle.entity()
++   unsafe { cx.cast::<Handle>().read() }.entity()
+ }
+ 
+ /// # Safety
+diff --git a/crates/runtime-desktop/src/kept_place.rs b/crates/runtime-desktop/src/kept_place.rs
+index a864ad82..2dbf5445 100644
+--- a/crates/runtime-desktop/src/kept_place.rs
++++ b/crates/runtime-desktop/src/kept_place.rs
+@@ -1,5 +1,8 @@
+ use std::{
+-   collections::BTreeSet,
++   collections::{
++      BTreeMap,
++      BTreeSet,
++   },
+    ffi::c_void,
+    fs,
+    path::{
+@@ -106,9 +109,15 @@ impl Place {
+    }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Open {
++   client: usize,
++   place:  Place,
++}
++
+ struct Kept {
+-   place:  Option<Place>,
+-   client: Option<usize>,
++   open:   BTreeMap<u64, Open>,
++   drawn:  BTreeMap<usize, u64>,
+    filled: BTreeSet<usize>,
+ }
+ 
+@@ -122,28 +131,34 @@ enum Step {
+ impl Kept {
+    const fn new() -> Self {
+       Self {
+-         place:  None,
+-         client: None,
++         open:   BTreeMap::new(),
++         drawn:  BTreeMap::new(),
+          filled: BTreeSet::new(),
+       }
+    }
+ 
+-   fn at(&mut self, place: Place, client: usize) -> (Step, Option<u64>) {
+-      let switched = self.client.replace(client).is_some_and(|old| old != client);
+-      let before = self.place.replace(place);
+-      let moved = switched || before != Some(place) || place == Place::Page;
+-      if moved {
+-         self.filled.insert(client);
++   fn at(&mut self, workspace: u64, now: Open) -> Step {
++      if self.open.insert(workspace, now) == Some(now) && now.place != Place::Page {
++         return Step::Nothing;
+       }
+-      let follow = before
+-         .and_then(Place::channel)
+-         .filter(|&channel| switched && place.channel() != Some(channel));
+-      (if moved { Step::Keep } else { Step::Nothing }, follow)
++      self.filled.insert(now.client);
++      Step::Keep
++   }
++
++   fn replaced(&mut self, window: usize, workspace: u64) -> Option<Open> {
++      let before = self.drawn.insert(window, workspace)?;
++      if before == workspace { None } else { self.open.remove(&before) }
++   }
++
++   fn follow(&self, before: Open, workspace: u64, client: usize) -> Option<u64> {
++      let here = self.open.get(&workspace).and_then(|open| open.place.channel());
++      before
++         .place
++         .channel()
++         .filter(|&channel| before.client != client && here != Some(channel))
+    }
+ 
+    fn off(&mut self, client: usize) -> Step {
+-      self.place = None;
+-      self.client = None;
+       if self.filled.remove(&client) { Step::Clear } else { Step::Nothing }
+    }
+ }
+@@ -224,6 +239,11 @@ pub fn want(on: bool) {
+    if WANTED.swap(on, Ordering::AcqRel) == on {
+       return;
+    }
++   {
++      let mut kept = kept();
++      kept.open.clear();
++      kept.drawn.clear();
++   }
+    let Some(home) = HOME.get() else {
+       return;
+    };
+@@ -248,10 +268,6 @@ unsafe extern "C" fn sync_detour(workspace: Workspace, cx: Context) {
+    if crate::safe_mode::reason().is_some() {
+       return;
+    }
+-   // SAFETY: the context is live for the whole call.
+-   if unsafe { crate::clients::in_another_window(cx.cast_const().cast()) } {
+-      return;
+-   }
+    let wanted = WANTED.load(Ordering::Acquire);
+    if !wanted && kept().filled.is_empty() {
+       return;
+@@ -269,14 +285,37 @@ unsafe extern "C" fn sync_detour(workspace: Workspace, cx: Context) {
+    }
+    // SAFETY: as Discord's keeper asks for it, on the same thread.
+    let place = unsafe { open_place(discord, workspace, cx) };
+-   let (step, follow) = kept().at(place, client);
++   // SAFETY: the context is live for the whole call.
++   let id = unsafe { crate::clients::workspace_of(cx.cast_const().cast()) };
++   let step = kept().at(id, Open { client, place });
+    if step == Step::Keep {
+       // SAFETY: Discord's Restart button calls it with the same two.
+       unsafe { (discord.keep)(workspace, cx) };
+-      log::info!("kept place: Discord keeps the open place");
++      if place != Place::Page {
++         log::info!("kept place: Discord keeps the open place");
++      }
+    }
++}
++
++/// # Safety
++///
++/// `cx` points at Discord's `Context` of the workspace that is being drawn.
++pub unsafe fn drawn(window: *const c_void, cx: *const c_void) {
++   if DISCORD.get().is_none() || !WANTED.load(Ordering::Acquire) {
++      return;
++   }
++   // SAFETY: forwarded from the caller.
++   let workspace = unsafe { crate::clients::workspace_of(cx) };
++   let Some(before) = kept().replaced(window.addr(), workspace) else {
++      return;
++   };
++   // SAFETY: forwarded from the caller.
++   let Some(client) = (unsafe { crate::clients::client_of(cx) }) else {
++      return;
++   };
++   let follow = kept().follow(before, workspace, client);
+    if let Some(channel) = follow {
+-      show(channel, client);
++      show(channel, client, workspace);
+    }
+ }
+ 
+@@ -319,7 +358,7 @@ unsafe fn clear(discord: &Discord, cx: Context) {
+    }
+ }
+ 
+-fn show(channel: u64, client: usize) {
++fn show(channel: u64, client: usize, workspace: u64) {
+    let spawned = std::thread::Builder::new()
+       .name("sunbird-follow".to_owned())
+       .spawn(move || {
+@@ -334,7 +373,8 @@ fn show(channel: u64, client: usize) {
+             log::info!("kept place: the other account doesn't know the open channel");
+             return;
+          };
+-         let still = kept().client == Some(client) && WANTED.load(Ordering::Acquire);
++         let still = WANTED.load(Ordering::Acquire)
++            && kept().drawn.values().any(|&shown| shown == workspace);
+          if still {
+             crate::jump_links::go(&link(holder, channel));
+          }
+@@ -358,26 +398,65 @@ mod tests {
+    const HERE: Place = Place::Channel(1, 10);
+    const THERE: Place = Place::Channel(2, 20);
+ 
++   const fn open(client: usize, place: Place) -> Open {
++      Open { client, place }
++   }
++
+    #[test]
+    fn a_place_is_kept_once() {
+       let mut kept = Kept::new();
+-      assert_eq!(kept.at(HERE, 1), (Step::Keep, None));
+-      assert_eq!(kept.at(HERE, 1), (Step::Nothing, None));
+-      assert_eq!(kept.at(Place::Friends, 1), (Step::Keep, None));
+-      assert_eq!(kept.at(HERE, 1), (Step::Keep, None));
++      assert_eq!(kept.at(1, open(1, HERE)), Step::Keep);
++      assert_eq!(kept.at(1, open(1, HERE)), Step::Nothing);
++      assert_eq!(kept.at(1, open(1, Place::Friends)), Step::Keep);
++      assert_eq!(kept.at(1, open(1, HERE)), Step::Keep);
++      assert_eq!(kept.at(1, open(1, Place::Page)), Step::Keep);
++      assert_eq!(kept.at(1, open(1, Place::Page)), Step::Keep);
++   }
++
++   #[test]
++   fn a_switch_goes_to_the_channel_the_window_had_open() {
++      let mut kept = Kept::new();
++      kept.at(1, open(1, HERE));
++      assert_eq!(kept.replaced(7, 1), None);
++      kept.at(2, open(2, THERE));
++      let before = kept.replaced(7, 2).unwrap();
++      assert_eq!(before, open(1, HERE));
++      assert_eq!(kept.follow(before, 2, 2), Some(10));
++      kept.at(2, open(2, Place::Friends));
++      assert_eq!(kept.replaced(7, 2), None);
++
++      let before = open(2, HERE);
++      assert_eq!(kept.follow(before, 2, 2), None);
++      kept.at(3, open(1, HERE));
++      assert_eq!(kept.follow(before, 3, 1), None);
++      assert_eq!(kept.follow(open(2, Place::Friends), 3, 1), None);
++   }
++
++   #[test]
++   fn two_accounts_in_two_windows_stay_where_they_are() {
++      let mut kept = Kept::new();
++      kept.at(1, open(1, HERE));
++      kept.at(2, open(2, THERE));
++      for _ in 0..2 {
++         assert_eq!(kept.replaced(7, 1), None);
++         assert_eq!(kept.replaced(8, 2), None);
++         assert_eq!(kept.at(1, open(1, HERE)), Step::Nothing);
++         assert_eq!(kept.at(2, open(2, THERE)), Step::Nothing);
++      }
++      assert_eq!(kept.at(2, open(2, HERE)), Step::Keep);
++      assert_eq!(kept.filled, BTreeSet::from([1, 2]));
+    }
+ 
+    #[test]
+    fn off_clears_what_was_kept_once_in_each_account() {
+       let mut kept = Kept::new();
+       assert_eq!(kept.off(1), Step::Nothing);
+-      kept.at(HERE, 1);
+-      kept.at(THERE, 2);
++      kept.at(1, open(1, HERE));
++      kept.at(2, open(2, THERE));
+       assert_eq!(kept.off(2), Step::Clear);
+       assert_eq!(kept.off(2), Step::Nothing);
+       assert_eq!(kept.off(1), Step::Clear);
+       assert!(kept.filled.is_empty());
+-      assert_eq!(kept.at(HERE, 1), (Step::Keep, None));
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 1828eec2..b85a907e 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -650,7 +650,7 @@ fn publish_watch(gen_id: u64, next: Option<WatchedTheme>) {
+    if gen_id < slot.generation {
+       return;
+    }
+-   let should_spawn = next.is_some();
++   let should_spawn = next.is_some() && !cfg!(test);
+    slot.generation = gen_id;
+    slot.watched = next;
+    cvar.notify_one();
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 42ecc5c1..bc39302c 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -3161,6 +3161,8 @@ unsafe extern "C" fn overlay_render_detour(
+          crate::redraw::observe_app(app);
+          crate::read_state::observe_workspace(cx);
+          crate::clients::observe_workspace(cx);
++         #[cfg(windows)]
++         crate::kept_place::drawn(window, cx);
+       }
+       app
+    };

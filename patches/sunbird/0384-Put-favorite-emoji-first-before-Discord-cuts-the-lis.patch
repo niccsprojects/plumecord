@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:04:15 +0100
+Subject: [PATCH] Put favorite emoji first before Discord cuts the list
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/completions.rs |  4 +-
+ crates/runtime-desktop/src/emoji_order.rs | 83 ++++++++++++++++++++++-
+ crates/runtime-desktop/src/lib.rs         |  2 +
+ crates/sigs/src/fixed.rs                  |  1 +
+ crates/sigs/src/locate.rs                 | 12 ++++
+ crates/sigs/src/locate/autocomplete.rs    | 78 +++++++++++++++++++++
+ crates/sigs/src/located.rs                |  5 ++
+ 7 files changed, 180 insertions(+), 5 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/completions.rs b/crates/runtime-desktop/src/completions.rs
+index b3b79c95..d1f5d037 100644
+--- a/crates/runtime-desktop/src/completions.rs
++++ b/crates/runtime-desktop/src/completions.rs
+@@ -31,7 +31,7 @@ use crate::discord::{
+ 
+ /// Some arguments are narrow integers with unspecified high bits. Forward their
+ /// object representation in the platform's integer registers and stack slots.
+-type Word = std::mem::MaybeUninit<usize>;
++pub type Word = std::mem::MaybeUninit<usize>;
+ type BuildFn = unsafe extern "C" fn(
+    *mut u8,
+    Word,
+@@ -264,7 +264,7 @@ unsafe fn append(found: &Autocomplete, state: *mut u8) {
+    let Some(query) = (unsafe { query_at(state.add(found.query)) }) else {
+       return;
+    };
+-   if crate::emoji_order::on() {
++   if crate::emoji_order::on() && !crate::emoji_order::ranks() {
+       // SAFETY: the items are a `Vec` inside the state.
+       unsafe { crate::emoji_order::sort(found, state.add(found.items)) };
+    }
+diff --git a/crates/runtime-desktop/src/emoji_order.rs b/crates/runtime-desktop/src/emoji_order.rs
+index a0f13324..ee7b6eff 100644
+--- a/crates/runtime-desktop/src/emoji_order.rs
++++ b/crates/runtime-desktop/src/emoji_order.rs
+@@ -7,6 +7,7 @@ use std::{
+    ptr,
+    sync::{
+       Mutex,
++      OnceLock,
+       PoisonError,
+       atomic::{
+          AtomicBool,
+@@ -19,13 +20,21 @@ use std::{
+    },
+ };
+ 
++use phoenix_hook::image::Image;
+ use phoenix_sigs::locate::autocomplete::Autocomplete;
+ 
+ use crate::{
+-   completions::Raw,
++   completions::{
++      Raw,
++      Word,
++   },
+    told::Told,
+ };
+ 
++type RankFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, usize, Word, Word) -> *mut u8;
++
++const ALL: usize = 1000;
++const LEAST_ID: u64 = 1 << 50;
+ const FRESH: Duration = Duration::from_secs(2);
+ const LONGEST: usize = 1024;
+ const EMOJI_PATH: &str = "/emojis/";
+@@ -39,11 +48,75 @@ struct Favorites {
+    ids:     HashSet<u64>,
+ }
+ 
++static RANK: OnceLock<RankFn> = OnceLock::new();
++static ITEM: OnceLock<Autocomplete> = OnceLock::new();
+ static ON: AtomicBool = AtomicBool::new(false);
+ static FAVORITES: Mutex<Option<Favorites>> = Mutex::new(None);
+ static ASKED: Mutex<BTreeMap<u64, Option<Vec<String>>>> = Mutex::new(BTreeMap::new());
+ static TOLD: Told = Told::new();
+ 
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = crate::located::EMOJI_RANK
++      .get(ix)
++      .and_then(|site| Ok((site, crate::located::AUTOCOMPLETE.get(ix)?)));
++   let (site, item) = match found {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("favorite emoji: {err}, only the matches Discord shows are sorted");
++         return;
++      },
++   };
++   let _ = ITEM.set(item);
++   // SAFETY: runs before Discord's threads, and the locator checked that the
++   // callee takes these eight words, the first its return slot.
++   if let Some(original) = unsafe {
++      crate::hook_call::<RankFn>(
++         image,
++         site,
++         rank as *const () as usize,
++         "favorite emoji: hook failed",
++      )
++   } {
++      let _ = RANK.set(original);
++      log::info!("favorite emoji: hooked the ranking @ {site:#x}");
++   }
++}
++
++pub fn ranks() -> bool {
++   RANK.get().is_some()
++}
++
++unsafe extern "C" fn rank(
++   out: *mut u8,
++   a1: Word,
++   a2: Word,
++   a3: Word,
++   a4: Word,
++   limit: usize,
++   a6: Word,
++   a7: Word,
++) -> *mut u8 {
++   let original = *RANK.wait();
++   let on = on();
++   let limit = if on && any() {
++      limit.max(ALL)
++   } else {
++      limit
++   };
++   // SAFETY: Discord's own arguments. A higher limit only has it keep more of
++   // what it ranked, and its caller cuts whatever comes back.
++   let ret = unsafe { original(out, a1, a2, a3, a4, limit, a6, a7) };
++   if on
++      && !out.is_null()
++      && let Some(item) = ITEM.get()
++   {
++      // SAFETY: the call just built its `Vec` in `out`, which its caller owns on
++      // this thread.
++      let _ = std::panic::catch_unwind(|| unsafe { sort(item, out) });
++   }
++   ret
++}
++
+ pub fn set(on: bool) {
+    if ON.swap(on, Ordering::AcqRel) != on {
+       TOLD.forget();
+@@ -55,6 +128,10 @@ pub fn on() -> bool {
+    ON.load(Ordering::Acquire)
+ }
+ 
++fn any() -> bool {
++   lock().as_ref().is_some_and(|held| !held.keys.is_empty())
++}
++
+ fn lock() -> std::sync::MutexGuard<'static, Option<Favorites>> {
+    FAVORITES.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+@@ -170,14 +247,14 @@ unsafe fn is_favorite(found: &Autocomplete, item: *const u8, favorites: &Favorit
+    }
+    !favorites.ids.is_empty()
+       && (0..found.item_size / size_of::<u64>()).any(|word| {
+-         // SAFETY: inside the item. An ID is past any length or address.
++         // SAFETY: inside the item.
+          let word = unsafe {
+             item
+                .add(word * size_of::<u64>())
+                .cast::<u64>()
+                .read_unaligned()
+          };
+-         favorites.ids.contains(&word)
++         word >= LEAST_ID && favorites.ids.contains(&word)
+       })
+ }
+ 
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index c6a5fefd..834d21f4 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -644,6 +644,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("search_menu", || search_menu::install(&image, &ix));
+    feature("gif_menu", || gif_menu::install(&image, &ix));
+    feature("completions", || completions::install(&image, &ix));
++   #[cfg(windows)]
++   feature("emoji_order", || emoji_order::install(&image, &ix));
+    feature("double_click", || double_click::pane::install(&ix));
+    feature("clients", || clients::install(&image, &ix));
+    feature("user_settings", || user_settings::install(&ix));
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index 06d9438f..d350f036 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -209,6 +209,7 @@ mod tests {
+       ("elements/memo.rs", &["SLOTS"]),
+       ("elements/path.rs", &["DEEPEST"]),
+       ("emoji.rs", &["ARGS"]),
++      ("emoji_order.rs", &["ALL"]),
+       ("folder_icon.rs", &["FIELDS", "MASK_SIZES"]),
+       ("gpui/themes/editor.rs", &["TOKENS_SHOWN"]),
+       ("gpui/themes/preview.rs", &["NAME_FITS"]),
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 973e4b1d..eed63c28 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2824,6 +2824,18 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "emoji ranking",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("Windows only".to_owned());
++         }
++         let site = autocomplete::emoji_rank(ix, &autocomplete::autocomplete(ix)?)?;
++         Ok(format!("call {site:#x}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "avatar viewer",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/autocomplete.rs b/crates/sigs/src/locate/autocomplete.rs
+index ce0bdbb7..861d309f 100644
+--- a/crates/sigs/src/locate/autocomplete.rs
++++ b/crates/sigs/src/locate/autocomplete.rs
+@@ -193,6 +193,84 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
+    })
+ }
+ 
++pub fn emoji_rank(ix: &Index<'_>, found: &Autocomplete) -> Found<usize> {
++   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++      return Err("the emoji ranking is only located on Windows".to_owned());
++   }
++   let callees = ix
++      .source("client/src/ops/autocomplete.rs")
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<BTreeSet<_>>();
++   only(
++      callees
++         .into_iter()
++         .filter_map(|at| rank_call(ix, &ix.func(at).ok()?, found.item_size))
++         .collect(),
++      "emoji ranking call",
++   )
++}
++
++fn rank_call(ix: &Index<'_>, func: &Func<'_>, item_size: usize) -> Option<usize> {
++   const LIMIT_SLOT: u64 = 0x28;
++   const WORDS: usize = 8;
++   let steps = func.steps();
++   let code = steps
++      .iter()
++      .map(|step| {
++         let code = ix.image.read(step.at, usize::from(step.len))?;
++         Some(Decoder::new(64, code, DecoderOptions::NONE).decode())
++      })
++      .collect::<Option<Vec<_>>>()?;
++   let holding = |limit: u64| {
++      code
++         .iter()
++         .filter(|ins| {
++            ins.mnemonic() == Mnemonic::Mov
++               && ins.op0_kind() == OpKind::Register
++               && ins.try_immediate(1).is_ok_and(|value| value == limit)
++         })
++         .map(|ins| ins.op0_register().full_register())
++         .collect::<Vec<_>>()
++   };
++   let (few, many) = (holding(10), holding(50));
++   let limit = code.iter().find_map(|ins| {
++      let (into, from) = (
++         ins.op0_register().full_register(),
++         ins.op1_register().full_register(),
++      );
++      (matches!(ins.mnemonic(), Mnemonic::Cmove | Mnemonic::Cmovne)
++         && (few.contains(&into) && many.contains(&from)
++            || many.contains(&into) && few.contains(&from)))
++      .then_some(into)
++   })?;
++   let passed = code.iter().position(|ins| {
++      ins.mnemonic() == Mnemonic::Mov
++         && ins.op0_kind() == OpKind::Memory
++         && ins.memory_base() == Register::RSP
++         && ins.memory_index() == Register::None
++         && ins.memory_displacement64() == LIMIT_SLOT
++         && ins.op1_kind() == OpKind::Register
++         && ins.op1_register() == limit
++   })?;
++   let call = passed
++      + steps[passed..]
++         .iter()
++         .position(|step| matches!(step.op, Op::Call(_)))?;
++   let Op::Call(target) = steps[call].op else {
++      return None;
++   };
++   let cuts = code[call..].iter().any(|ins| {
++      ins.mnemonic() == Mnemonic::Imul
++         && ins.op_count() == 3
++         && usize::try_from(ins.immediate(2)).is_ok_and(|size| size == item_size)
++   });
++   (cuts
++      && crate::locate::stack_arity(ix, &ix.func(target).ok()?) == Some(WORDS)
++      && super::rows::hookable(ix, &steps[call]))
++   .then_some(steps[call].at)
++}
++
+ fn builder<'a>(ix: &'a Index<'a>) -> Found<Func<'a>> {
+    let candidates = ix
+       .source("autocomplete_query.rs")
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 489ed023..ceab3f63 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -485,6 +485,9 @@ pub static GIF_ITEM: Locator<GifItem> =
+ pub static AUTOCOMPLETE: Locator<Autocomplete> = Locator::new("autocomplete::autocomplete", |ix| {
+    autocomplete::autocomplete(ix)
+ });
++pub static EMOJI_RANK: Locator<usize> = Locator::new("autocomplete::emoji_rank", |ix| {
++   autocomplete::emoji_rank(ix, &AUTOCOMPLETE.get(ix)?)
++});
+ pub static PENDING_COUNTS: Locator<PendingCounts> =
+    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
+ pub static UNREAD_BADGE: Locator<locate::CodePatch> = Locator::new("badge::unread_badge", |ix| {
+@@ -1115,6 +1118,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &GIF_ITEM,
+    #[cfg(x86_desktop)]
+    &AUTOCOMPLETE,
++   #[cfg(windows)]
++   &EMOJI_RANK,
+    &PENDING_COUNTS,
+    &UNREAD_BADGE,
+    &ACCOUNT_BADGES,

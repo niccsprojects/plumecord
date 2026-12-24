@@ -37,6 +37,7 @@ plumecord_sdk::relationships!(crate::sunbird::plugin);
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
     CopyMention,
+    CopyUrl,
     CopyColors,
     CopyServerColors,
     CopyLink,
@@ -271,6 +272,9 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         }),
         Toggle::CopyUserMention => {
             person_row(Hook::CopyMention, "Copy User Mention", "At", false, 0).map(Held::Row)
+        }
+        Toggle::CopyUserURLs => {
+            person_row(Hook::CopyUrl, "Copy User URL", "Link", false, 0).map(Held::Row)
         }
         Toggle::CopyStatusUrls => {
             let row = person_row(Hook::CopyLink, "Copy Status Link", "Link", true, ROWS)?;
@@ -739,6 +743,7 @@ module! {
         async fn menu_action(tag: Hook, child: Option<u32>, _target: MenuTarget, user: u64) {
             match tag {
                 Hook::CopyMention => copy(&actions::mention(user)),
+                Hook::CopyUrl => copy(&actions::profile_url(user)),
                 Hook::CopyColors => {
                     copy_colors(PEOPLE.with_borrow(|people| people.colors.get(&user).copied()));
                 }

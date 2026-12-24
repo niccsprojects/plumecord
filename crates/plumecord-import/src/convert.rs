@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const SHOWN_CHARS: usize = 40;
+const WHOLE_MAX: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingKind {
@@ -78,10 +79,23 @@ pub fn convert(rule: &Rule, value: &Value, kind: Option<&SettingKind>) -> Result
         })
     } else if rule.bundle {
         Value::String(find_rules(value.as_array().ok_or_else(no_match)?).to_string())
+    } else if rule.json {
+        Value::String(kept_whole(value).ok_or_else(no_match)?)
     } else {
         value.clone()
     };
     same(&converted, kind).ok_or_else(no_match)
+}
+
+fn kept_whole(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(entries) if entries.is_empty() => Some(String::new()),
+        Value::Array(items) if items.is_empty() => Some(String::new()),
+        Value::Object(_) | Value::Array(_) => {
+            Some(value.to_string()).filter(|text| text.len() <= WHOLE_MAX)
+        }
+        _ => None,
+    }
 }
 
 fn find_rules(rules: &[Value]) -> Value {

@@ -162,6 +162,33 @@ fn lines_put_each_comma_entry_on_its_own_line() {
 }
 
 #[test]
+fn json_hands_a_whole_list_over_as_text() {
+    let rule = Rule {
+        json: true,
+        ..to("tagsList")
+    };
+    let kind = Some(&SettingKind::Text);
+    let tags = json!({ "greet": { "name": "greet", "message": "Hi {{user}}" } });
+    assert_eq!(
+        convert(&rule, &tags, kind),
+        Ok(Chosen::Text(tags.to_string()))
+    );
+    assert_eq!(
+        convert(&rule, &json!({}), kind),
+        Ok(Chosen::Text(String::new()))
+    );
+    assert_eq!(
+        convert(&rule, &json!("greet"), kind),
+        Err(Skip::NoMatch("\"greet\"".to_owned()))
+    );
+    let huge = json!(["x".repeat(2 * 1024 * 1024)]);
+    assert_eq!(
+        convert(&rule, &huge, kind),
+        Err(Skip::NoMatch("this value".to_owned()))
+    );
+}
+
+#[test]
 fn wrong_shape_is_reported_not_guessed() {
     assert_eq!(
         convert(&to("on"), &json!("true"), Some(&SettingKind::Switch)),

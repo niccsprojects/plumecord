@@ -186,7 +186,7 @@ fn idf(total: f64, posting: Option<&Posting>) -> f64 {
     (total / (1.0 + f64::from(count))).ln_1p()
 }
 
-fn jaccard(left: &[u64], right: &[u64]) -> Option<f64> {
+pub(super) fn jaccard(left: &[u64], right: &[u64]) -> Option<f64> {
     if left.is_empty() && right.is_empty() {
         return None;
     }
@@ -275,7 +275,7 @@ impl Target<'_> {
         graph
     }
 
-    fn rank(&self) -> Vec<Ranked> {
+    fn rank(&self, most: usize) -> Vec<Ranked> {
         let mut pool = HashSet::new();
         self.token_pool(&mut pool);
         let (outgoing, incoming) = self.neighbours();
@@ -362,7 +362,7 @@ impl Target<'_> {
                 .total_cmp(&left.score)
                 .then(left.func.cmp(&right.func))
         });
-        ranked.truncate(3);
+        ranked.truncate(most);
         ranked
     }
 
@@ -453,7 +453,7 @@ impl Target<'_> {
     }
 }
 
-pub fn rank(old: &Binary, new: &Binary, anchors: &Anchors, func: u32) -> Vec<Ranked> {
+pub fn rank(old: &Binary, new: &Binary, anchors: &Anchors, func: u32, most: usize) -> Vec<Ranked> {
     let total = f64::from(u32::try_from(new.funcs.len()).unwrap_or(u32::MAX));
     Target {
         old,
@@ -463,7 +463,7 @@ pub fn rank(old: &Binary, new: &Binary, anchors: &Anchors, func: u32) -> Vec<Ran
         features: old.features(func),
         total,
     }
-    .rank()
+    .rank(most)
 }
 
 #[must_use]

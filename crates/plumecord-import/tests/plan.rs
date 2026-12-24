@@ -42,7 +42,10 @@ fn index() -> Index {
                         "import": { "ClearURLs": {
                             "keep": { "to": "keep" },
                             "mode": { "to": "mode", "values": { "0": "strict" } },
-                            "extra": { "skip": "Phoenix has no such list" }
+                            "extra": { "skip": "Phoenix has no such list" },
+                            "sites.WEB.on": { "to": "webOn" },
+                            "sites.WEB.name": { "to": "webName" },
+                            "sites.APP.on": { "skip": "Phoenix cleans links in every app" }
                         } }
                     })),
                     shipped("ReadAll", "Mark all read", &json!({})),
@@ -256,6 +259,33 @@ fn settings_follow_the_rules() {
     assert!(
         lines(&live, "Settings not carried over")
             .contains(&"ClearURLs keep: Plumecord has no such setting")
+    );
+}
+
+#[test]
+fn settings_inside_a_setting_follow_their_own_rules() {
+    let sites = json!({
+        "WEB": { "on": false, "name": "Web", "color": 3 },
+        "APP": { "on": true },
+        "TV": { "on": true }
+    });
+    let plan = run(&setup(&[(
+        "ClearURLs",
+        true,
+        json!({ "sites": sites, "other": { "on": true } }),
+    )]));
+    let kept = &plan.settings["clear-urls"];
+    assert_eq!(kept["webOn"], Chosen::Switch(false));
+    assert_eq!(kept["webName"], Chosen::Text("Web".to_owned()));
+    assert_eq!(kept.len(), 2);
+    assert_eq!(
+        lines(&plan, "Settings not carried over"),
+        [
+            "ClearURLs other: Plumecord has no such setting",
+            "ClearURLs sites.APP.on: Phoenix cleans links in every app",
+            "ClearURLs sites.TV: Plumecord has no such setting",
+            "ClearURLs sites.WEB.color: Plumecord has no such setting",
+        ]
     );
 }
 

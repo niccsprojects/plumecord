@@ -118,6 +118,16 @@ pub fn turn_off_discord_startup(
     )
 }
 
+#[must_use]
+pub fn turned_off_by_us(approved: Option<Value>, home: &Path, name: &str) -> bool {
+    let Some(Value::Binary(state)) = approved else {
+        return false;
+    };
+    startup_record(home)
+        .get(name)
+        .is_some_and(|off| off.wrote == state)
+}
+
 pub fn restore_discord_startup(registry: &impl Registry, home: &Path) -> io::Result<()> {
     for (name, off) in startup_record(home) {
         if registry.get(APPROVED_KEY, &name) != Some(Value::Binary(off.wrote)) {

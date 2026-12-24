@@ -23,6 +23,7 @@ pub mod sunbird;
 pub mod tokens;
 pub mod tree;
 pub mod upstream;
+pub mod watch;
 
 use std::path::PathBuf;
 
@@ -483,8 +484,20 @@ pub enum XtaskError {
     Tokens(String),
     #[error("{0}")]
     Discord(String),
+    #[error("{0}")]
+    WorkToDo(String),
     #[error("manifest encoding: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl XtaskError {
+    #[must_use]
+    pub const fn code(&self) -> u8 {
+        match self {
+            Self::WorkToDo(_) => 2,
+            _ => 1,
+        }
+    }
 }
 
 pub fn run(command: &Command) -> Result<(), XtaskError> {

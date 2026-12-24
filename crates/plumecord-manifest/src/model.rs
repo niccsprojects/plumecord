@@ -209,6 +209,8 @@ pub struct Rule {
     pub bundle: bool,
     #[serde(default)]
     pub older: bool,
+    #[serde(default)]
+    pub json: bool,
 }
 
 const fn yes() -> bool {

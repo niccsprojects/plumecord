@@ -14,6 +14,8 @@ const EXECUTABLE: u32 = 0x2000_0000;
 const CHAINED: u8 = 4;
 const POSTING_CAP: usize = 256;
 const TEXT_CAP: usize = 64;
+const LEADING: usize = 12;
+const THREADS: usize = 8;
 const ARITY_STEPS: usize = 64;
 const PATTERN_STEPS: usize = 48;
 const ARG_SLOTS: [[Register; 2]; 4] = [
@@ -135,7 +137,7 @@ pub fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) ->
     let next = AtomicUsize::new(0);
     let threads = thread::available_parallelism()
         .map_or(4, usize::from)
-        .min(16)
+        .min(THREADS)
         .min(items.len().max(1));
     let mut done = thread::scope(|scope| {
         let handles = (0..threads)
@@ -196,7 +198,7 @@ fn small_len(instruction: &Instruction) -> Option<usize> {
         .filter(|len| (3..=TEXT_CAP).contains(len))
 }
 
-const fn immediate_kind(kind: OpKind) -> bool {
+pub(super) const fn immediate_kind(kind: OpKind) -> bool {
     matches!(
         kind,
         OpKind::Immediate16
@@ -209,7 +211,7 @@ const fn immediate_kind(kind: OpKind) -> bool {
     )
 }
 
-fn slot_of(register: Register) -> Option<usize> {
+pub(super) fn slot_of(register: Register) -> Option<usize> {
     let full = register.full_register();
     ARG_SLOTS.iter().position(|slot| slot.contains(&full))
 }
@@ -509,6 +511,60 @@ impl Binary {
             let (start, end, _) = self.parts[part as usize];
             (start, end)
         })
+    }
+
+    #[must_use]
+    pub fn ranges_at(&self, at: u64) -> Vec<(u64, u64)> {
+        if let Some(func) = self.func_at(at) {
+            let start = self.funcs[func as usize].start;
+            let mut ranges = self.part_ranges(func).collect::<Vec<_>>();
+            ranges.sort_unstable_by_key(|range| (range.0 != start, range.0));
+            return ranges;
+        }
+        let end = self.leaf_end(at);
+        if self.is_code(at) && end > at {
+            vec![(at, end)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[must_use]
+    pub fn grams(&self, func: u32) -> Vec<u64> {
+        let mut instruction = Instruction::default();
+        let mut grams = Vec::new();
+        for (start, end) in self.part_ranges(func) {
+            let Some(code) = self.read(start, usize::try_from(end - start).unwrap_or(0)) else {
+                continue;
+            };
+            let mut decoder = Decoder::with_ip(64, code, start, DecoderOptions::NONE);
+            let mut window = 0;
+            while decoder.can_decode() {
+                decoder.decode_out(&mut instruction);
+                if instruction.is_invalid() {
+                    break;
+                }
+                window = window << 16 & 0xffff_ffff_ffff | instruction.mnemonic() as u64;
+                if window >> 32 != 0 {
+                    grams.push(window);
+                }
+            }
+        }
+        grams.sort_unstable();
+        grams.dedup();
+        grams
+    }
+
+    #[must_use]
+    pub fn holds(&self, value: u64) -> bool {
+        (self.base..self.end).contains(&value)
+    }
+
+    #[must_use]
+    pub fn text_near(&self, at: u64) -> Option<String> {
+        let mut text = self.data(at).then(|| self.text(at, None))??;
+        text.truncate(LEADING);
+        Some(text)
     }
 
     #[must_use]

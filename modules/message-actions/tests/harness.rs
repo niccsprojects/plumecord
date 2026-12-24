@@ -92,6 +92,13 @@ scenario!(copy_mention_copies_markup, |app| {
     assert!(!app.has_menu_row(MenuTarget::User, COPY_MENTION));
 });
 
+scenario!(copy_user_url_copies_the_profile_link, |app| {
+    app.setting("CopyUserURLs").switch(true);
+    app.menu_row(MenuTarget::User, "Copy User URL").press(HER);
+    assert_eq!(app.copied(), ["<https://discord.com/users/420>"]);
+    assert_eq!(app.requests(), []);
+});
+
 scenario!(profile_colors_are_always_offered, |app| {
     app.setting("CopyProfileColors").switch(true);
     let row = app.menu_row(MenuTarget::User, COLORS);
@@ -1022,8 +1029,8 @@ scenario!(remove_embed_takes_off_the_clicked_links_preview, |app| {
     assert_eq!(app.requests(), []);
 });
 
-const MENTION: u32 = 29;
-const HIDE_ROW: u32 = 12;
+const MENTION: u32 = 30;
+const HIDE_ROW: u32 = 13;
 
 scenario!(mention_button_types_the_mention, |app| {
     assert!(app.hover_button("Quick Mention").is_none());

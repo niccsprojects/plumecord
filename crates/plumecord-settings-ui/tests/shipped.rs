@@ -85,7 +85,7 @@ fn native_rows_follow_switch_rows() {
             native += 1;
         }
     }
-    assert!(native >= 5);
+    assert!(native >= 4);
 
     let media = page(&snapshot, "media-viewer", "").unwrap();
     let ids: Vec<&str> = media

@@ -1,0 +1,597 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:04:14 +0100
+Subject: [PATCH] Show messages of likely spammers like any other
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/holds.rs     |   9 ++
+ crates/runtime-desktop/src/lib.rs       |   6 +
+ crates/runtime-desktop/src/spam.rs      | 177 +++++++++++++++++++++++
+ crates/runtime-mobile/src/lib.rs        |   1 +
+ crates/runtime/src/platform.rs          |   2 +
+ crates/sigs/src/locate.rs               |  16 +++
+ crates/sigs/src/locate/message_folds.rs |   8 +-
+ crates/sigs/src/locate/spam.rs          | 181 ++++++++++++++++++++++++
+ crates/sigs/src/located.rs              |   4 +
+ 9 files changed, 402 insertions(+), 2 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/spam.rs
+ create mode 100644 crates/sigs/src/locate/spam.rs
+
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index ab5f8cea..c7e72997 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -96,6 +96,7 @@ pub enum Hold {
+    RoundStatusDots,
+    NoOnboardingDelay,
+    KeepChannel,
++   ShowSpam,
+    SkipPinConfirm,
+    QuickReply,
+    QuickReplyNoPing,
+@@ -197,6 +198,7 @@ impl Hold {
+          Self::RoundStatusDots => "status dots",
+          Self::NoOnboardingDelay => "server welcome screens",
+          Self::KeepChannel => "the place Discord starts in",
++         Self::ShowSpam => "messages of likely spammers",
+          Self::SkipPinConfirm => "pinning",
+          Self::VoiceLine => "the voice panel",
+          Self::FoldMessages => "the line of blocked messages",
+@@ -422,6 +424,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::KeepChannel => crate::kept_place::ready(),
+       #[cfg(windows)]
++      Hold::ShowSpam => crate::spam::acquire(),
++      #[cfg(windows)]
+       Hold::SkipPinConfirm | Hold::QuickReplyNoPing | Hold::QuickReplyPing => {
+          crate::pin_confirm::ready()
+       },
+@@ -456,6 +460,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       | Hold::ForwardSource
+       | Hold::RoundStatusDots
+       | Hold::KeepChannel
++      | Hold::ShowSpam
+       | Hold::SkipPinConfirm
+       | Hold::QuickReply
+       | Hold::BlurMedia(_)
+@@ -583,6 +588,10 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          Hold::NoOnboardingDelay => crate::onboarding_wait::release(),
+          #[cfg(not(windows))]
+          Hold::NoOnboardingDelay => {},
++         #[cfg(windows)]
++         Hold::ShowSpam => crate::spam::release(),
++         #[cfg(not(windows))]
++         Hold::ShowSpam => {},
+          Hold::QuickReactions(_) => reactions_gone = true,
+          Hold::AvatarViewer
+          | Hold::FavoriteMedia
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 27ca1e96..03d2a693 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -190,6 +190,8 @@ mod settings;
+ mod shortcuts;
+ mod sidebar;
+ mod sound_volume;
++#[cfg(windows)]
++mod spam;
+ mod spotify;
+ mod sticker;
+ mod stream;
+@@ -759,6 +761,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("message_folds", || folds::install(&image, &ix));
+    #[cfg(windows)]
++   feature("spam", || spam::install(&image, &ix));
++   #[cfg(windows)]
+    feature("avatar_crop", || avatar_crop::install(&image, &ix));
+    #[cfg(windows)]
+    feature("link_open", || link_open::install(&image, &ix));
+@@ -1332,6 +1336,7 @@ impl Platform for Desktop {
+          Tweak::RoundStatusDots if cfg!(windows) => Hold::RoundStatusDots,
+          Tweak::NoOnboardingDelay if cfg!(windows) => Hold::NoOnboardingDelay,
+          Tweak::KeepChannel if cfg!(windows) => Hold::KeepChannel,
++         Tweak::ShowSpam if cfg!(windows) => Hold::ShowSpam,
+          Tweak::SkipPinConfirm if cfg!(windows) => Hold::SkipPinConfirm,
+          Tweak::QuickReply if cfg!(windows) => Hold::QuickReply,
+          Tweak::VoiceLine if cfg!(windows) => Hold::VoiceLine,
+@@ -1455,6 +1460,7 @@ impl Platform for Desktop {
+          | Tweak::RoundStatusDots
+          | Tweak::NoOnboardingDelay
+          | Tweak::KeepChannel
++         | Tweak::ShowSpam
+          | Tweak::SkipPinConfirm
+          | Tweak::QuickReply
+          | Tweak::BlurMedia(_)
+diff --git a/crates/runtime-desktop/src/spam.rs b/crates/runtime-desktop/src/spam.rs
+new file mode 100644
+index 00000000..c08c9c50
+--- /dev/null
++++ b/crates/runtime-desktop/src/spam.rs
+@@ -0,0 +1,177 @@
++//! After Vencord's iLoveSpam by botato and Nyako.
++use std::sync::{
++   Mutex,
++   OnceLock,
++   PoisonError,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::{
++   CodePatch,
++   apply_all,
++};
++
++const ALLOWED: usize = 1 << 63;
++
++#[repr(C)]
++struct Refusal {
++   capacity: usize,
++   name:     *mut u8,
++}
++
++type MarkedFn = unsafe extern "C" fn(usize, usize) -> bool;
++type JumpFn = unsafe extern "C" fn(*mut Refusal, usize, usize) -> *mut Refusal;
++
++static MARKED: OnceLock<MarkedFn> = OnceLock::new();
++static JUMP: OnceLock<JumpFn> = OnceLock::new();
++static NOTIFY: OnceLock<CodePatch> = OnceLock::new();
++static SHOWN: AtomicBool = AtomicBool::new(false);
++static HOLDERS: Mutex<usize> = Mutex::new(0);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::SPAM.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("likely spammers: {err}, their messages stay folded");
++         return;
++      },
++   };
++   // SAFETY: runs from `prepare` before Discord's threads. The locator found
++   // both functions by what they do with these arguments, and each detour
++   // waits for its original before forwarding.
++   let (marked, jump) = unsafe {
++      (
++         crate::hook::<MarkedFn>(
++            image,
++            found.marked,
++            marked as *const () as usize,
++            "likely spammers",
++         ),
++         crate::hook::<JumpFn>(
++            image,
++            found.jump,
++            jump as *const () as usize,
++            "jumps to likely spammers",
++         ),
++      )
++   };
++   if let Some(marked) = marked {
++      let _ = MARKED.set(marked);
++   }
++   if let Some(jump) = jump {
++      let _ = JUMP.set(jump);
++   }
++   let _ = NOTIFY.set(found.notify);
++   log::info!("likely spammers: hooked @ {:#x}", found.marked);
++}
++
++pub fn acquire() -> bool {
++   if MARKED.get().is_none() || JUMP.get().is_none() || crate::discord::host_allocator().1.is_none()
++   {
++      return false;
++   }
++   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
++   if *holders == 0 && !show(true) {
++      return false;
++   }
++   *holders += 1;
++   true
++}
++
++pub fn release() {
++   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
++   *holders = holders.saturating_sub(1);
++   if *holders == 0 {
++      show(false);
++   }
++   // Held through the write, so an acquire cannot patch in between.
++   drop(holders);
++}
++
++fn show(on: bool) -> bool {
++   let (Some(patch), Some(state)) = (NOTIFY.get(), phoenix_runtime::state()) else {
++      return false;
++   };
++   // SAFETY: the locator patches one two-byte branch inside one word, so a
++   // thread there sees the old or the new one whole.
++   let written = unsafe { apply_all(&state.image, std::slice::from_ref(patch), on) }
++      .inspect_err(|err| log::error!("likely spammers: {err}"))
++      .is_ok();
++   if written || !on {
++      SHOWN.store(on, Ordering::Release);
++      crate::accessories::redraw();
++   }
++   written
++}
++
++unsafe extern "C" fn marked(store: usize, message: usize) -> bool {
++   // SAFETY: Discord's own arguments.
++   let marked = unsafe { MARKED.wait()(store, message) };
++   marked && !SHOWN.load(Ordering::Acquire)
++}
++
++unsafe extern "C" fn jump(out: *mut Refusal, store: usize, message: usize) -> *mut Refusal {
++   // SAFETY: Discord's own arguments.
++   let ret = unsafe { JUMP.wait()(out, store, message) };
++   if SHOWN.load(Ordering::Acquire)
++      && let (_, Some(dealloc)) = crate::discord::host_allocator()
++   {
++      // SAFETY: the original filled Discord's slot, which nothing else holds.
++      unsafe { allow(out, |name, size| dealloc(name, size, 1)) };
++   }
++   ret
++}
++
++/// # Safety
++/// `refusal` is a filled refusal that nothing else reads.
++unsafe fn allow(refusal: *mut Refusal, free: impl FnOnce(*mut u8, usize)) {
++   // SAFETY: the caller's. Only the first word is set in every refusal.
++   unsafe {
++      let capacity = (&raw const (*refusal).capacity).read();
++      if capacity >= ALLOWED {
++         return;
++      }
++      let name = (&raw const (*refusal).name).read();
++      (&raw mut (*refusal).capacity).write(ALLOWED);
++      if capacity != 0 {
++         free(name, capacity);
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn allowed(capacity: usize) -> (usize, Option<(usize, usize)>) {
++      let mut refusal = Refusal {
++         capacity,
++         name: std::ptr::without_provenance_mut(0x10),
++      };
++      let mut freed = None;
++      // SAFETY: the slot is this test's own.
++      unsafe {
++         allow(&raw mut refusal, |name, size| {
++            freed = Some((name.addr(), size));
++         });
++      };
++      (refusal.capacity, freed)
++   }
++
++   #[test]
++   fn a_likely_spammers_refusal_is_taken_back_and_its_name_freed() {
++      assert_eq!(allowed(8), (ALLOWED, Some((0x10, 8))));
++      assert_eq!(allowed(0), (ALLOWED, None));
++   }
++
++   #[test]
++   fn blocked_and_ignored_people_stay_refused() {
++      for refused in [ALLOWED, ALLOWED | 1, ALLOWED | 2] {
++         assert_eq!(allowed(refused), (refused, None));
++      }
++   }
++}
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 21702f0a..97e042d8 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -365,6 +365,7 @@ impl Platform for Mobile {
+          | Tweak::RoundStatusDots
+          | Tweak::NoOnboardingDelay
+          | Tweak::KeepChannel
++         | Tweak::ShowSpam
+          | Tweak::SkipPinConfirm
+          | Tweak::QuickReply
+          | Tweak::BlurMedia(_)
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 03981c48..9a7409be 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -191,6 +191,7 @@ pub enum Tweak {
+    RoundStatusDots,
+    NoOnboardingDelay,
+    KeepChannel,
++   ShowSpam,
+    /// Pinning and unpinning a message skips Discord's confirmation.
+    SkipPinConfirm,
+    QuickReply,
+@@ -479,6 +480,7 @@ impl FromStr for Tweak {
+          "round-status-dots" => Self::RoundStatusDots,
+          "no-onboarding-delay" => Self::NoOnboardingDelay,
+          "keep-channel" => Self::KeepChannel,
++         "show-spam" => Self::ShowSpam,
+          "skip-pin-confirm" => Self::SkipPinConfirm,
+          "quick-reply" => Self::QuickReply,
+          "voice-line" => Self::VoiceLine,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index ff9434da..f5ec511b 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -153,6 +153,8 @@ pub mod server_tooltip;
+ pub mod settings;
+ #[cfg(desktop_locators)]
+ pub mod sounds;
++#[cfg(desktop_locators)]
++pub mod spam;
+ pub mod spotify;
+ #[cfg(desktop_locators)]
+ pub mod sticker;
+@@ -2177,6 +2179,20 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "likely spammers",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = spam::spam(ix)?;
++         hookable(ix, found.marked)?;
++         hookable(ix, found.jump)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "voice card",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/message_folds.rs b/crates/sigs/src/locate/message_folds.rs
+index a3aea7fc..59c0c879 100644
+--- a/crates/sigs/src/locate/message_folds.rs
++++ b/crates/sigs/src/locate/message_folds.rs
+@@ -15,6 +15,10 @@ const SUSPENDED: &[u8] = b"\xF6\x82";
+ const KIND_MOST: usize = 0x80;
+ 
+ pub fn blocked_message(ix: &Index<'_>) -> Found<usize> {
++   folded_kind(ix).map(|(_, blocked)| blocked)
++}
++
++pub(super) fn folded_kind(ix: &Index<'_>) -> Found<(usize, usize)> {
+    if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+       return Err("the folded messages are only known on Windows".to_owned());
+    }
+@@ -31,7 +35,7 @@ pub fn blocked_message(ix: &Index<'_>) -> Found<usize> {
+    )
+ }
+ 
+-fn kind(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
++fn kind(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
+    let code = ix.image.read(func.start, func.end - func.start)?;
+    if code.len() > KIND_MOST {
+       return None;
+@@ -41,7 +45,7 @@ fn kind(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+       .any(|bytes| bytes.starts_with(SUSPENDED) && bytes.ends_with(&[2]))
+       .then_some(())?;
+    match func.calls_at()[..] {
+-      [(_, blocked), (_, ignored)] if blocked != ignored => Some(blocked),
++      [(_, blocked), (_, ignored)] if blocked != ignored => Some((func.start, blocked)),
+       _ => None,
+    }
+ }
+diff --git a/crates/sigs/src/locate/spam.rs b/crates/sigs/src/locate/spam.rs
+new file mode 100644
+index 00000000..281750a1
+--- /dev/null
++++ b/crates/sigs/src/locate/spam.rs
+@@ -0,0 +1,181 @@
++use iced_x86::{
++   Code,
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   CodePatch,
++   message_folds,
++   mosaic::insns,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++   only,
++};
++
++const BIT: u64 = 20;
++const MARK: u64 = 1 << BIT;
++const AUTO_MODERATION: u64 = 0x18;
++const KIND: u64 = 3;
++const REASON: u64 = 3;
++const REFUSALS: [u64; 3] = [1 << 63, (1 << 63) | 1, (1 << 63) | 2];
++const KIND_MOST: usize = 0x100;
++const PLACE_MOST: usize = 0x800;
++
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct Spam {
++   pub marked: usize,
++   pub jump:   usize,
++   pub notify: CodePatch,
++}
++
++pub fn spam(ix: &Index<'_>) -> Found<Spam> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("likely spammers are only known on Windows".to_owned());
++   }
++   let marked = marked(ix)?;
++   let calls = marked.calls();
++   let &[lookup] = &calls[..] else {
++      return Err(format!(
++         "{marked:?} calls {} functions, not one",
++         calls.len()
++      ));
++   };
++   let mut jumps = Vec::new();
++   let mut branches = Vec::new();
++   for place in ix.func(lookup)?.callers().iter() {
++      if place.size() > PLACE_MOST {
++         continue;
++      }
++      let body = insns(ix, place);
++      let Some(test) = body.iter().position(tests_mark) else {
++         continue;
++      };
++      if REFUSALS
++         .iter()
++         .all(|&word| body.iter().any(|insn| loads(insn, word)))
++      {
++         jumps.push(place.start);
++      } else {
++         branches.push(
++            keeps_back(&body, test)
++               .ok_or_else(|| format!("{place:?} tests the mark for something unknown"))?,
++         );
++      }
++   }
++   let site = only(branches, "kept back notification")?;
++   if site % 8 == 7 {
++      return Err(format!("the branch at {site:#x} is not in one word"));
++   }
++   Ok(Spam {
++      marked: marked.start,
++      jump:   only(jumps, "refused jump")?,
++      notify: CodePatch::at(ix, site, &[0x90, 0x90])?,
++   })
++}
++
++fn marked<'ix>(ix: &'ix Index<'_>) -> Found<Func<'ix>> {
++   let folded = ix.func(message_folds::folded_kind(ix)?.0)?;
++   let found = folded
++      .callers()
++      .iter()
++      .filter(|caller| caller.size() <= KIND_MOST)
++      .filter_map(|caller| {
++         let body = insns(ix, caller);
++         let at = body.windows(3).position(|run| {
++            run[0].is_call_near()
++               && run[1].code() == Code::Dec_rm8
++               && run[1].op0_register() == Register::AL
++               && run[2].mnemonic() == Mnemonic::Or
++               && run[2].op0_register() == Register::AL
++               && run[2].op1_kind() == OpKind::Immediate8
++               && run[2].immediate(1) == KIND
++         })?;
++         usize::try_from(body[at].near_branch64()).ok()
++      })
++      .collect();
++   let func = ix.func(only(found, "likely spammer check")?)?;
++   let body = insns(ix, &func);
++   let shifts = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Shr
++         && insn.op1_kind() == OpKind::Immediate8
++         && insn.immediate(1) == BIT
++   });
++   let asks_type = body.iter().any(|insn| {
++      insn.code() == Code::Cmp_rm8_imm8
++         && insn.op0_kind() == OpKind::Memory
++         && insn.immediate(1) == AUTO_MODERATION
++   });
++   if !shifts || !asks_type {
++      return Err(format!(
++         "{func:?} does not test the mark of a likely spammer"
++      ));
++   }
++   Ok(func)
++}
++
++fn tests_mark(insn: &Instruction) -> bool {
++   insn.mnemonic() == Mnemonic::And
++      && insn.op0_kind() == OpKind::Register
++      && insn.op0_register().is_gpr32()
++      && insn.op1_kind() == OpKind::Immediate32
++      && insn.immediate(1) == MARK
++}
++
++fn loads(insn: &Instruction, word: u64) -> bool {
++   insn.code() == Code::Mov_r64_imm64 && insn.immediate(1) == word
++}
++
++fn keeps_back(body: &[Instruction], test: usize) -> Option<usize> {
++   let reason = body.get(test.checked_sub(1)?)?;
++   let branch = body.get(test + 1)?;
++   (reason.code() == Code::Mov_r8_imm8
++      && reason.op0_register() == Register::AL
++      && reason.immediate(1) == REASON
++      && branch.code() == Code::Jne_rel8_64)
++      .then(|| usize::try_from(branch.ip()).ok())
++      .flatten()
++}
++
++#[cfg(test)]
++mod tests {
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++   };
++
++   use super::*;
++
++   fn decode(code: &[u8]) -> Vec<Instruction> {
++      Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE)
++         .into_iter()
++         .collect()
++   }
++
++   #[test]
++   fn the_branch_after_the_mark_keeps_a_notification_back() {
++      let code = [0xB0, 3, 0x81, 0xE1, 0, 0, 0x10, 0, 0x75, 0x40];
++      let body = decode(&code);
++      assert_eq!(body.iter().position(tests_mark), Some(1));
++      assert_eq!(keeps_back(&body, 1), Some(0x1008));
++   }
++
++   #[test]
++   fn another_reason_or_branch_is_not_it() {
++      for code in [
++         &[0xB0, 4, 0x81, 0xE1, 0, 0, 0x10, 0, 0x75, 0x40][..],
++         &[0xB0, 3, 0x81, 0xE1, 0, 0, 0x10, 0, 0x74, 0x40],
++      ] {
++         assert_eq!(keeps_back(&decode(code), 1), None);
++      }
++      assert!(!tests_mark(&decode(&[0x81, 0xE1, 0, 0, 0x20, 0])[0]));
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 7e132434..f95b6f39 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -829,6 +829,8 @@ pub static BLOCKED_MESSAGE: Locator<usize> =
+    Locator::new("message_folds::blocked_message", |ix| {
+       locate::message_folds::blocked_message(ix)
+    });
++pub static SPAM: Locator<locate::spam::Spam> =
++   Locator::new("spam::spam", |ix| locate::spam::spam(ix));
+ pub static VOICE_CARD: Locator<locate::voice_card::VoiceCard> =
+    Locator::new("voice_card::voice_card", |ix| locate::voice_card::voice_card(ix));
+ pub static VOICE_PANEL: Locator<locate::voice_panel::VoicePanel> =
+@@ -1226,6 +1228,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &BLOCKED_MESSAGE,
+    #[cfg(windows)]
++   &SPAM,
++   #[cfg(windows)]
+    &VOICE_PLAYER,
+    #[cfg(any(x86_desktop, arm64_desktop))]
+    &VOICE_JOIN,
