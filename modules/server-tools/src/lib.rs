@@ -144,7 +144,7 @@ module! {
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
-            if tag == Hook::PausedUpdate && let Some(guild) = paused::updated(payload) {
+            if tag == Hook::PausedUpdate && let Some(guild) = paused::updated(payload).await {
                 redraw(Some(guild));
             }
         }

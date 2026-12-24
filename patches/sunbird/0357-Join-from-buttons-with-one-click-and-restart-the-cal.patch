@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:55:40 +0100
+Subject: [PATCH] Join from buttons with one click and restart the call timer
+ on a rejoin
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/call_timer.rs               | 18 ++++
+ crates/runtime-desktop/src/call_idle.rs       | 17 +++-
+ crates/runtime-desktop/src/holds.rs           |  3 +-
+ crates/runtime-desktop/src/voice_join.rs      | 87 ++++++++++++++++++-
+ crates/sigs/src/locate/voice_join.rs          | 74 ++++++++++++++++
+ plugins/call-timer/src/lib.rs                 |  6 +-
+ 6 files changed, 195 insertions(+), 10 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/call_timer.rs b/crates/plugin-harness/tests/plugins/call_timer.rs
+index 1492abda..07661d05 100644
+--- a/crates/plugin-harness/tests/plugins/call_timer.rs
++++ b/crates/plugin-harness/tests/plugins/call_timer.rs
+@@ -65,6 +65,24 @@ scenario!(starts_again_in_another_channel, |app| {
+    }
+ });
+ 
++scenario!(starts_again_when_i_rejoin_before_it_heard_me_leave, |app| {
++   let join = Change::Voice {
++      user:    app.me(),
++      channel: Some(500),
++   };
++   app.change(Change::SignedIn);
++   app.change(join);
++   std::thread::sleep(std::time::Duration::from_secs(4));
++   voice::update(&format!(
++      r#"{{"user_id":"{}","channel_id":null}}"#,
++      app.me()
++   ));
++   app.change(join);
++
++   let title = app.panel().expect("the timer is drawn").title;
++   assert!(title.as_str() < "00:04", "{title}");
++});
++
+ scenario!(is_a_card_where_the_voice_panel_is_not_found, |app| {
+    app.refuse("voice-line");
+    app.restart();
+diff --git a/crates/runtime-desktop/src/call_idle.rs b/crates/runtime-desktop/src/call_idle.rs
+index 82e9faed..2b08f11b 100644
+--- a/crates/runtime-desktop/src/call_idle.rs
++++ b/crates/runtime-desktop/src/call_idle.rs
+@@ -68,6 +68,14 @@ pub fn install_guild_afk(image: &Image<'static>, ix: &crate::located::LazyIndex<
+    }
+ }
+ 
++pub fn ready(timer: Timer) -> bool {
++   let polls: &[&AtomicUsize] = match timer {
++      Timer::DmCall => &[&DM_POLL],
++      Timer::GuildAfk => &[&AFK_MOVE_POLL, &AFK_DISCONNECT_POLL],
++   };
++   polls.iter().all(|poll| poll.load(Ordering::Acquire) != 0)
++}
++
+ /// Turns off each timer in `off` and turns the others back on.
+ pub fn turn_off(off: impl IntoIterator<Item = Timer>) {
+    let (mut dm, mut afk) = (false, false);
+@@ -77,8 +85,13 @@ pub fn turn_off(off: impl IntoIterator<Item = Timer>) {
+          Timer::GuildAfk => afk = true,
+       }
+    }
+-   DM_OFF.store(dm, Ordering::Release);
+-   AFK_OFF.store(afk, Ordering::Release);
++   let before = (
++      DM_OFF.swap(dm, Ordering::AcqRel),
++      AFK_OFF.swap(afk, Ordering::AcqRel),
++   );
++   if before != (dm, afk) {
++      log::info!("call idle: hanging up alone in a DM call off: {dm}, server AFK off: {afk}");
++   }
+ }
+ 
+ /// # Safety
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 4cfe6740..72fad0d1 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -482,7 +482,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::HiddenCalls => call_buttons::ready(),
+       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
+       Hold::HiddenCount(Count::PremiumOffers) => counts::offers_found(),
+-      Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 | Hold::Save(..) => true,
++      Hold::CallIdleOff(timer) => call_idle::ready(timer),
++      Hold::HiddenCount(_) | Hold::NoF1 | Hold::Save(..) => true,
+    };
+    note(owner, hold, taken);
+    if !taken {
+diff --git a/crates/runtime-desktop/src/voice_join.rs b/crates/runtime-desktop/src/voice_join.rs
+index 746bec06..f4403ee9 100644
+--- a/crates/runtime-desktop/src/voice_join.rs
++++ b/crates/runtime-desktop/src/voice_join.rs
+@@ -6,7 +6,9 @@
+ //!
+ //! In another call the click only opens Discord's question, and its answer
+ //! reaches the join. So where the gate ahead of both was found, plugins are
+-//! asked there, once per click, and the join runs unasked.
++//! asked there, once per click, and the join runs unasked. Buttons and menus
++//! reach the gate too. Windows can say whether a channel's row or an accepted
++//! invite is behind the call, and only those are asked about.
+ 
+ use std::sync::{
+    OnceLock,
+@@ -52,6 +54,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       );
+       return;
+    }
++   if found.picks.is_empty() {
++      log::warn!("voice join: the channel list's rows are not found, buttons are asked about too");
++   }
++   let _ = PICKS.set(found.picks);
+    if install_gates(image, &found.gates) {
+       READY.store(true, Ordering::Release);
+       return;
+@@ -80,6 +86,47 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    log::info!("voice join: hooked {hooked} joins");
+ }
+ 
++static PICKS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
++
++fn picked() -> bool {
++   match PICKS.get() {
++      Some(picks) if cfg!(windows) && !picks.is_empty() => among(&callers(), picks),
++      _ => true,
++   }
++}
++
++fn among(callers: &[usize], picks: &[(usize, usize)]) -> bool {
++   callers
++      .iter()
++      .any(|at| picks.iter().any(|&(start, end)| (start..end).contains(at)))
++}
++
++#[cfg(windows)]
++fn callers() -> Vec<usize> {
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn RtlCaptureStackBackTrace(
++         skip: u32,
++         count: u32,
++         frames: *mut usize,
++         hash: *mut u32,
++      ) -> u16;
++   }
++   const DEEPEST: u32 = 48;
++   let mut frames = vec![0; DEEPEST as usize];
++   // SAFETY: `frames` has room for `DEEPEST` addresses, and the hash is
++   // optional.
++   let read =
++      unsafe { RtlCaptureStackBackTrace(0, DEEPEST, frames.as_mut_ptr(), std::ptr::null_mut()) };
++   frames.truncate(usize::from(read));
++   frames
++}
++
++#[cfg(not(windows))]
++const fn callers() -> Vec<usize> {
++   Vec::new()
++}
++
+ const MAX_GATES: usize = 16;
+ 
+ type GateFn = unsafe extern "C" fn(usize, usize, usize, usize) -> bool;
+@@ -99,10 +146,15 @@ unsafe extern "C" fn gate<const PLACE: usize>(
+    if !GATED.load(Ordering::Acquire) {
+       return false;
+    }
+-   let allowed = allow(channel as u64);
+-   if WASM_ACTIVE.load(Ordering::Acquire) {
+-      log::info!("voice join: asked at place {PLACE}, allowed {allowed}");
++   if !WASM_ACTIVE.load(Ordering::Acquire) {
++      return false;
++   }
++   if !std::panic::catch_unwind(picked).unwrap_or(true) {
++      log::info!("voice join: place {PLACE} is no row of the channel list, not asked");
++      return false;
+    }
++   let allowed = allow(channel as u64);
++   log::info!("voice join: asked at place {PLACE}, allowed {allowed}");
+    !allowed
+ }
+ 
+@@ -179,3 +231,30 @@ detours! {
+    join_2 => 2,
+    join_3 => 3,
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[inline(never)]
++   fn row(ask: fn() -> Vec<usize>) -> Vec<usize> {
++      std::hint::black_box(ask())
++   }
++
++   #[test]
++   fn a_pick_is_known_by_the_code_behind_it() {
++      let row = (0x1000, 0x1040);
++      assert!(among(&[0x9000, 0x1010, 0x8000], &[row]));
++      assert!(!among(&[0x9000, 0x1040, 0x8000], &[row]), "past its end");
++      assert!(!among(&[], &[row]));
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn the_stack_names_who_called() {
++      let start = row as *const () as usize;
++      let called = [(start, start + 0x100)];
++      assert!(among(&row(callers), &called));
++      assert!(!among(&callers(), &called));
++   }
++}
+diff --git a/crates/sigs/src/locate/voice_join.rs b/crates/sigs/src/locate/voice_join.rs
+index d69f3655..67c1174e 100644
+--- a/crates/sigs/src/locate/voice_join.rs
++++ b/crates/sigs/src/locate/voice_join.rs
+@@ -13,6 +13,10 @@
+ //! runs the join. Everything that starts a join first calls one gate, which
+ //! says whether the channel is the one already joined and shows it if so, ahead
+ //! of that question.
++//!
++//! The gate says nothing about where the click was. Menus, event cards, link
++//! cards and searches reach it too, and one click has to do there. A row of the
++//! channel list goes through the navigation's opener by a way in of its own.
+ 
+ use std::collections::{
+    BTreeSet,
+@@ -23,6 +27,7 @@ use crate::{
+    Found,
+    index::{
+       Func,
++      Funcs,
+       Index,
+    },
+    locate::stack_arity,
+@@ -45,6 +50,12 @@ const JOIN_VOICE_LABEL: &[u8] = b"join voice";
+ /// Windows and Linux, four on macOS arm64.
+ const MAX_RUN_HOPS: usize = 4;
+ const GATE_SITES: std::ops::RangeInclusive<usize> = 4..=16;
++const NAVIGATION: &str = "discord-desktop-workspace/src/nav/nav_core.rs";
++const INVITES: &str = "discord-desktop-workspace/src/nav/invite_landing.rs";
++const NEW_LIST: &str = "discord-desktop-channel-list/src/mana_list.rs";
++const WAY_IN_SIZE: usize = 0x60;
++const OTHER_PLACES: usize = 16;
++const CLOSURE_VTABLE: usize = 0x30;
+ /// Maximum argument count forwarded by `runtime-desktop`'s join detour.
+ const MAX_JOIN_ARGS: usize = 6;
+ 
+@@ -57,6 +68,8 @@ pub struct VoiceJoin {
+    pub channel_arg: usize,
+    #[serde(default)]
+    pub gates:       Vec<usize>,
++   #[serde(default)]
++   pub picks:       Vec<(usize, usize)>,
+ }
+ 
+ /// Locates the join functions a sidebar voice channel click reaches.
+@@ -77,6 +90,7 @@ pub fn voice_join(ix: &Index<'_>) -> Found<VoiceJoin> {
+          joins,
+          channel_arg: 1,
+          gates,
++         picks: picks(ix),
+       });
+    }
+    let joins = async_joins(ix, &labelled)?;
+@@ -85,6 +99,7 @@ pub fn voice_join(ix: &Index<'_>) -> Found<VoiceJoin> {
+          joins,
+          channel_arg: 4,
+          gates: Vec::new(),
++         picks: Vec::new(),
+       });
+    }
+    Err("no \"join voice\" function reaches a join_voice_channel op".to_owned())
+@@ -149,6 +164,65 @@ fn gates(ix: &Index<'_>, joins: &[usize], labelled: &HashSet<usize>) -> Vec<usiz
+       .collect()
+ }
+ 
++fn picks(ix: &Index<'_>) -> Vec<(usize, usize)> {
++   let ways = ix
++      .source(NAVIGATION)
++      .iter()
++      .filter_map(|opener| ways_in(ix, opener))
++      .collect::<Vec<_>>();
++   let [(row, elsewhere)] = ways[..] else {
++      return Vec::new();
++   };
++   let new_list = ix.source(NEW_LIST);
++   let new_rows = elsewhere
++      .callers()
++      .iter()
++      .copied()
++      .filter(|way| way.size() <= WAY_IN_SIZE && clicked_in(ix, way, &new_list))
++      .collect::<Vec<_>>();
++   ix.source(INVITES)
++      .iter()
++      .copied()
++      .chain(new_rows)
++      .chain([row])
++      .map(|func| (func.start, func.end))
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .collect()
++}
++
++fn ways_in<'ix>(ix: &'ix Index<'ix>, opener: &Func<'ix>) -> Option<(Func<'ix>, Func<'ix>)> {
++   let callers = opener.callers().iter().copied().collect::<Vec<_>>();
++   let mut ways = match callers[..] {
++      [first, second] => [first, second].map(|way| (ix.call_sites(way.start).len(), way)),
++      _ => return None,
++   };
++   ways.sort_by_key(|&(places, _)| places);
++   let [(rows, row), (others, elsewhere)] = ways;
++   (rows == 1
++      && others >= OTHER_PLACES
++      && row.size() <= WAY_IN_SIZE
++      && elsewhere.size() <= WAY_IN_SIZE)
++      .then_some((row, elsewhere))
++}
++
++fn clicked_in(ix: &Index<'_>, way: &Func<'_>, list: &Funcs<'_>) -> bool {
++   let callers = way.callers().iter().map(|func| func.start).collect::<Vec<_>>();
++   let [click] = callers[..] else {
++      return false;
++   };
++   ix.pointers_to(click)
++      .into_iter()
++      .flat_map(|slot| ix.loads_of(slot.saturating_sub(CLOSURE_VTABLE)..slot + 1))
++      .filter_map(|(site, _)| ix.function(site))
++      .any(|maker| {
++         maker
++            .callers()
++            .iter()
++            .any(|caller| list.iter().any(|func| func.start == caller.start))
++      })
++}
++
+ /// Before 2.0, `op -> builder -> join`, where the join's only caller loads
+ /// the label.
+ fn async_joins(ix: &Index<'_>, labelled: &HashSet<usize>) -> Found<Vec<usize>> {
+diff --git a/plugins/call-timer/src/lib.rs b/plugins/call-timer/src/lib.rs
+index ee3fda0d..0fc6f14d 100644
+--- a/plugins/call-timer/src/lib.rs
++++ b/plugins/call-timer/src/lib.rs
+@@ -144,12 +144,12 @@ fn call_at(key: &str) -> Option<(u64, u64)> {
+ 
+ fn follow(state: &mut State) -> Option<u64> {
+    let call = call();
+-   let channel = call.map(|(channel, _)| channel);
+-   if channel == state.channel {
++   let (channel, started) = call.map_or((None, 0), |(channel, since)| (Some(channel), since));
++   if (channel, started) == (state.channel, state.started) {
+       return None;
+    }
+    state.channel = channel;
+-   state.started = call.map_or(0, |(_, since)| since);
++   state.started = started;
+    if state.started == 0 {
+       if let Some(panel) = &state.panel {
+          panel.update(None);

@@ -1189,6 +1189,62 @@ scenario!(delete_outlasts_every_retry_and_fills_on_the_next_sign_in, |app| {
     assert!(export(app).contains("see you tomorrow"));
 });
 
+scenario!(what_happened_before_the_window_showed_reaches_the_log, |app| {
+    app.setting("MessageLogger").switch(true);
+    let server = app.server();
+    let channel = server.channel().id();
+    let at = |id| Message::new(id).in_server(server).in_channel(channel);
+    for id in [900, 901, 902, 904] {
+        app.cache(&at(id));
+    }
+    let mine = |text| at(904).by(app.me()).saying(text);
+    app.start_before_the_window(|| {
+        delete_logged(app, &at(900).saying("see you tomorrow"));
+        app.gateway(Event::MessageCreate, &at(901).saying("before the edit"));
+        app.gateway(Event::MessageUpdate, &at(901).saying("after the edit"));
+        delete_logged(app, &at(902).by(app.me()).saying("my own"));
+        app.gateway(Event::MessageCreate, &mine("my first words"));
+        app.gateway(Event::MessageUpdate, &mine("my last words"));
+        delete_logged(
+            app,
+            &Message::new(903).in_channel(77).saying("of another account"),
+        );
+        app.elapse(GAVE_UP);
+        let _ = app.took();
+    });
+    app.elapse(LOOKED_AGAIN);
+
+    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
+    assert_eq!(ids(&app.took()), [Some(902)], "my own message is let go");
+    app.setting("ignoreSelf").switch(false);
+    let log = export(app);
+    for text in ["see you tomorrow", "before the edit"] {
+        assert!(log.contains(text), "{text} in {log}");
+    }
+    for text in ["my own", "my first words", "of another account"] {
+        assert!(!log.contains(text), "{text} in {log}");
+    }
+    app.elapse(SAVE_WAIT);
+    assert!(app.stored().contains("see you tomorrow"));
+    assert!(!app.stored().contains("of another account"));
+});
+
+scenario!(muted_channels_count_once_the_window_shows, |app| {
+    app.setting("MessageLogger").switch(true);
+    app.setting("ignoreMuted").switch(true);
+    let server = app.server();
+    let message = Message::new(900)
+        .in_server(server)
+        .in_channel(server.channel().muted().id())
+        .saying("quiet");
+    app.cache(&message);
+    app.start_before_the_window(|| delete_logged(app, &message));
+    app.elapse(LOOKED_AGAIN);
+
+    assert_eq!(drawn(app, 900), []);
+    assert!(!export(app).contains("quiet"));
+});
+
 scenario!(my_own_message_is_let_go_once_the_cache_reads_again, |app| {
     app.setting("MessageLogger").switch(true);
     let message = Message::new(900)

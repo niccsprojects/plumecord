@@ -128,6 +128,39 @@ scenario!(a_lost_role_is_told_by_its_name, |app| {
     assert_eq!(told(app), ["You lost Crew in Club"]);
 });
 
+scenario!(a_window_that_opens_late_loses_nothing, |app| {
+    started(app);
+    app.store(
+        "guilds",
+        &key(CLUB),
+        &json!({
+            "properties": { "name": "Club", "icon": null },
+            "roles": [{ "id": "71", "name": "Crew" }],
+        }),
+    );
+    app.store(
+        "members",
+        &format!("{}:{}", key(CLUB), key(app.me())),
+        &json!({ "roles": ["71"] }),
+    );
+    person(app, ANNA, "anna", 0);
+    app.start_before_the_window(|| {
+        app.elapse(SETTLED);
+        assert_eq!(told(app), Vec::<String>::new(), "no account yet");
+    });
+    app.elapse(SETTLED);
+    assert_eq!(told(app), ["You are no longer friends with anna"]);
+    app.event(
+        "GUILD_MEMBER_UPDATE",
+        &json!({
+            "guild_id": CLUB.to_string(),
+            "user": { "id": app.me().to_string() },
+            "roles": [],
+        }),
+    );
+    assert_eq!(told(app)[1..], ["You lost Crew in Club"]);
+});
+
 scenario!(what_happened_while_away_is_told_after_the_start, |app| {
     started(app);
     app.stop();
@@ -143,6 +176,11 @@ scenario!(what_happened_while_away_is_told_after_the_start, |app| {
             "The friend request from ben is gone",
             "You are no longer in anna",
         ]
+    );
+    let links = app.banners().into_iter().map(|banner| banner.link);
+    assert!(
+        links.into_iter().all(|link| link.is_some()),
+        "Windows hears only of banners with a link, an empty one for none to open"
     );
 });
 

@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:39:10 +0100
+Subject: [PATCH] Keep other slow reads off the window's thread
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/accessories.rs  |  9 ++--
+ crates/runtime-desktop/src/builtins.rs     |  2 +-
+ crates/runtime-desktop/src/gpui/modules.rs | 15 +-----
+ crates/runtime-desktop/src/lib.rs          |  5 +-
+ crates/runtime-desktop/src/markup.rs       | 21 ++++++++-
+ crates/runtime-desktop/src/sticker.rs      |  5 +-
+ crates/runtime/src/account.rs              |  3 +-
+ crates/runtime/src/clock.rs                |  5 +-
+ crates/runtime/src/js/mod.rs               | 55 ++++++++++++++++++----
+ crates/runtime/src/js/settings.rs          |  9 ++--
+ crates/runtime/src/lib.rs                  | 36 ++++++++++----
+ crates/runtime/src/markup.rs               | 15 ++++--
+ crates/runtime/src/wasm/mod.rs             |  4 ++
+ 13 files changed, 130 insertions(+), 54 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index e3cce5a1..a9805aac 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -725,21 +725,22 @@ static SLOW: AtomicBool = AtomicBool::new(false);
+ 
+ /// Runs `render` on the calling render thread when the plugin engine is free,
+ /// so the first frame shows what it draws without a forced redraw. `None`
+-/// leaves it to a worker: when another thread holds the engine, or for good
+-/// once one render takes over [`INLINE_BUDGET`] (until the plugins change).
++/// leaves it to a worker: when another thread holds the engine, when it needs
++/// names from Phoenix's cache, or for good once one render takes over
++/// [`INLINE_BUDGET`] (until the plugins change).
+ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Option<T> {
+    if slow.load(Ordering::Relaxed) {
+       return None;
+    }
+    let engine = phoenix_runtime::try_engine()?;
+    let started = Instant::now();
+-   let out = render(&engine);
++   let out = crate::markup::inline(|| render(&engine));
+    drop(engine);
+    let took = started.elapsed();
+    if took > INLINE_BUDGET && !slow.swap(true, Ordering::Relaxed) {
+       log::warn!("desktop decorations: a render took {took:?}, rendering off the UI thread");
+    }
+-   Some(out)
++   out
+ }
+ 
+ /// What one inline render may cost Discord's frame before renders move to
+diff --git a/crates/runtime-desktop/src/builtins.rs b/crates/runtime-desktop/src/builtins.rs
+index 00cfc470..1807b782 100644
+--- a/crates/runtime-desktop/src/builtins.rs
++++ b/crates/runtime-desktop/src/builtins.rs
+@@ -111,7 +111,7 @@ const SECTION_APP: usize = 1;
+ /// Built-in ids are `-{kind}`, which this never parses as.
+ const ID: &str = "-sunbird-";
+ /// How long Discord's UI thread waits for a plugin; a slower one sends late.
+-const RUN_WAIT: Duration = Duration::from_millis(250);
++const RUN_WAIT: Duration = Duration::from_millis(30);
+ /// Executor tags: send the `String` after it, a picker already open (which
+ /// leaves the draft alone), and an error.
+ const SEND: usize = 0;
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+index 593d71fc..2c31408c 100644
+--- a/crates/runtime-desktop/src/gpui/modules.rs
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -144,10 +144,8 @@ fn complete(view: &mut PluginView, info: &PluginInfo, module: bool) {
+    view
+       .settings
+       .retain(|setting| !is_toggle(&info.name, setting));
+-   view.unavailable = phoenix_runtime::state()
+-      .and_then(|state| std::fs::read(state.storage_path(&info.name)).ok())
+-      .map(|bytes| stored_status(&bytes))
+-      .unwrap_or_default();
++   view.unavailable = phoenix_runtime::wasm_stored(&info.name, STATUS_KEY)
++      .map_or_default(|status| parse_status(&status));
+ }
+ 
+ pub(super) fn module(id: &str) -> Option<&'static Module> {
+@@ -183,14 +181,6 @@ fn is_toggle(plugin: &str, key: &str) -> bool {
+    })
+ }
+ 
+-fn stored_status(storage: &[u8]) -> BTreeMap<String, String> {
+-   serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(storage)
+-      .ok()
+-      .and_then(|values| values.get(STATUS_KEY).map(ToString::to_string))
+-      .map(|status| parse_status(&status))
+-      .unwrap_or_default()
+-}
+-
+ fn grants(permission: Permission) -> &'static [Grant] {
+    match permission {
+       Permission::Gateway => &[Grant::Gateway],
+@@ -638,7 +628,6 @@ mod tests {
+       note,
+       snapshot_plugins,
+       split,
+-      stored_status,
+       title_in,
+       unavailable_notice,
+    };
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 424fc0bd..5d555bb6 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -285,6 +285,7 @@ use phoenix_runtime::{
+       Request,
+       Response,
+    },
++   off_thread,
+    permissions::{
+       Permission,
+       Permissions,
+@@ -1480,7 +1481,9 @@ impl Platform for Desktop {
+          let raw = store::meta(&database, "selected").ok()??;
+          Some(serde_json::from_str::<Selected>(&raw).ok()?.channel_id)
+       };
+-      let channel = drawn.map(|channel| channel.to_string()).or_else(selected);
++      let channel = drawn
++         .map(|channel| channel.to_string())
++         .or_else(|| off_thread::read(selected).flatten());
+       here_guild::here(channel, here_guild::guild)
+    }
+ 
+diff --git a/crates/runtime-desktop/src/markup.rs b/crates/runtime-desktop/src/markup.rs
+index fde1e61b..3dcf3cb7 100644
+--- a/crates/runtime-desktop/src/markup.rs
++++ b/crates/runtime-desktop/src/markup.rs
+@@ -4,6 +4,7 @@
+ //! [`crate::gpui::wrap_with_accessories`] draws it on every frame.
+ 
+ use std::{
++   cell::Cell,
+    collections::HashSet,
+    hash::{
+       BuildHasher,
+@@ -55,6 +56,16 @@ impl Prepared {
+    }
+ }
+ 
++thread_local! {
++   static INLINE: Cell<Option<bool>> = const { Cell::new(None) };
++}
++
++pub fn inline<T>(render: impl FnOnce() -> T) -> Option<T> {
++   INLINE.set(Some(false));
++   let drawn = render();
++   (INLINE.take() == Some(false)).then_some(drawn)
++}
++
+ /// `text` parsed as markup under message `message_id`, with the names its
+ /// mentions show in the message's server. `None` for empty text.
+ pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
+@@ -62,7 +73,15 @@ pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
+       return None;
+    }
+    let markup = markup::parse(text);
+-   let names = markup::names_for(&markup, message_id, live_guild(message_id));
++   let names = if markup::names_somebody(&markup) {
++      if INLINE.get().is_some() {
++         INLINE.set(Some(true));
++         return None;
++      }
++      markup::names_for(&markup, message_id, live_guild(message_id))
++   } else {
++      Names::default()
++   };
+    Some(Arc::new(Prepared {
+       markup,
+       names,
+diff --git a/crates/runtime-desktop/src/sticker.rs b/crates/runtime-desktop/src/sticker.rs
+index 849f058f..d4fc3636 100644
+--- a/crates/runtime-desktop/src/sticker.rs
++++ b/crates/runtime-desktop/src/sticker.rs
+@@ -140,8 +140,9 @@ extern "C" fn send(
+             return false;
+          };
+          phoenix_runtime::wasm_sticker_pick(id, Some(channel))
+-            || phoenix_runtime::engine()
+-               .is_some_and(|engine| crate::js::ui::pick_sticker(&engine, id, channel))
++            || JS.load(Ordering::Acquire)
++               && phoenix_runtime::engine()
++                  .is_some_and(|engine| crate::js::ui::pick_sticker(&engine, id, channel))
+       })
+       .unwrap_or(false);
+    if taken {
+diff --git a/crates/runtime/src/account.rs b/crates/runtime/src/account.rs
+index 4a59e457..83e988c5 100644
+--- a/crates/runtime/src/account.rs
++++ b/crates/runtime/src/account.rs
+@@ -173,7 +173,8 @@ pub fn current_user() -> Option<u64> {
+       });
+       return Some(user);
+    }
+-   let stored = crate::store::current_user(&crate::state()?.files_dir());
++   let files = crate::state()?.files_dir();
++   let stored = crate::off_thread::read(move || crate::store::current_user(&files)).flatten();
+    if stored.is_none() {
+       miss();
+    }
+diff --git a/crates/runtime/src/clock.rs b/crates/runtime/src/clock.rs
+index 9350f181..923ad42f 100644
+--- a/crates/runtime/src/clock.rs
++++ b/crates/runtime/src/clock.rs
+@@ -66,7 +66,10 @@ pub fn habits() -> Habits {
+          }
+          habits
+       },
+-      None => learn(account, None),
++      None => {
++         crate::off_thread::read(move || learn(account, None))
++            .unwrap_or_else(|| habits_of(&[], os_language(), hour12))
++      },
+    }
+ }
+ 
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 80ef4ff3..8157e3db 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -29,6 +29,8 @@ use std::{
+    io::ErrorKind,
+    sync::{
+       Arc,
++      Mutex,
++      PoisonError,
+       atomic::{
+          AtomicBool,
+          AtomicU64,
+@@ -177,6 +179,33 @@ const PLATFORM: &str = if cfg!(target_os = "android") {
+    "linux"
+ };
+ 
++static TURN: AtomicU64 = AtomicU64::new(0);
++static SAVED: Mutex<u64> = Mutex::new(0);
++
++#[must_use]
++pub struct ToSave {
++   turn: u64,
++   json: Vec<u8>,
++}
++
++impl ToSave {
++   pub fn save(self) {
++      let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
++      if self.turn < *saved || crate::choices_frozen() {
++         return;
++      }
++      *saved = self.turn;
++      let path = state().choices_path();
++      if let Err(err) = crate::atomic_file::write_if_changed(&path, &self.json) {
++         log::error!("{}: {err}", path.display());
++      }
++   }
++}
++
++pub fn wait_for_save() {
++   drop(SAVED.lock().unwrap_or_else(PoisonError::into_inner));
++}
++
+ pub struct Engine {
+    events:  &'static GatewayRegistry,
+    warm:    Option<Warm>,
+@@ -739,7 +768,6 @@ impl Engine {
+       } else {
+          self.unload(name);
+       }
+-      self.save_choices();
+       Ok(())
+    }
+ 
+@@ -845,10 +873,17 @@ impl Engine {
+    }
+ 
+    pub fn save_choices(&self) {
++      if let Some(choices) = self.choices() {
++         choices.save();
++      }
++   }
++
++   #[must_use]
++   pub fn choices(&self) -> Option<ToSave> {
+       // Safe mode's plugins are off only for this start; saving now would
+       // make that permanent.
+       if crate::safe_mode() || crate::choices_frozen() {
+-         return;
++         return None;
+       }
+       let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
+       for (name, loaded) in &self.plugins {
+@@ -892,13 +927,15 @@ impl Engine {
+       } else {
+          encode(&self.chosen)
+       };
+-      let path = state().choices_path();
+-      let write = || -> std::io::Result<()> {
+-         crate::atomic_file::write_if_changed(&path, &json?)
+-      };
+-      if let Err(err) = write() {
+-         log::error!("{}: {err}", path.display());
+-      }
++      json
++         .inspect_err(|err| log::error!("plugin choices: {err}"))
++         .ok()
++         .map(|json| {
++            ToSave {
++               turn: TURN.fetch_add(1, Ordering::AcqRel) + 1,
++               json,
++            }
++         })
+    }
+ 
+    /// The result as JSON when it has a JSON form, else as `String(result)`.
+diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
+index a6814844..7d6f8f5d 100644
+--- a/crates/runtime/src/js/settings.rs
++++ b/crates/runtime/src/js/settings.rs
+@@ -41,8 +41,8 @@ impl<'js> IntoJs<'js> for Control {
+ }
+ 
+ impl Engine {
+-   pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) {
+-      let saved = self.with(|ctx| {
++   pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) -> bool {
++      self.with(|ctx| {
+          let notice = ctx.userdata::<Registry<'_>>().is_some_and(|registry| {
+             registry
+                .defined
+@@ -82,10 +82,7 @@ impl Engine {
+             log::error!("[{plugin}] {key} onChange: {err}");
+          }
+          true
+-      });
+-      if saved {
+-         self.save_choices();
+-      }
++      })
+    }
+ 
+    pub fn press(&self, plugin: &str, key: &str) {
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index dfaad5f6..22e22589 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -248,12 +248,17 @@ pub fn safe_mode() -> bool {
+ static CHOICES_FROZEN: AtomicBool = AtomicBool::new(false);
+ 
+ pub fn save_now() {
+-   save_choices();
++   let choices = plugin_table().and_then(|engine| engine.choices());
++   if let Some(choices) = choices {
++      choices.save();
++   }
+ }
+ 
+ pub fn freeze_choices() {
+-   let _saving = plugin_table();
++   let saving = plugin_table();
+    CHOICES_FROZEN.store(true, Ordering::Release);
++   drop(saving);
++   js::wait_for_save();
+ }
+ 
+ pub fn thaw_choices() {
+@@ -924,9 +929,7 @@ pub fn set_remote_shell_flag(enabled: bool) {
+ pub fn set_remote_shell_enabled(enabled: bool) {
+    remote::set_saved(enabled);
+    remote::set_enabled(enabled);
+-   if let Some(engine) = plugin_table() {
+-      engine.save_choices();
+-   }
++   save_choices();
+ }
+ 
+ /// Runs `code` in the plugin runtime's global scope, logs it, and returns its
+@@ -970,12 +973,12 @@ pub enum ToggleError {
+ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
+    if let Some(host) = wasm_owner(name) {
+       host.set_enabled(name, enabled)?;
+-      save_choices();
+    } else {
+       plugin_table()
+          .ok_or(ToggleError::Missing)?
+          .set_enabled(name, enabled)?;
+    }
++   save_choices();
+    needs_restart(name);
+    plugins_changed();
+    Ok(())
+@@ -997,8 +1000,9 @@ pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
+       save_choices();
+       return;
+    }
+-   if let Some(engine) = engine() {
+-      engine.set_setting(plugin, key, value);
++   let changed = engine().is_some_and(|engine| engine.set_setting(plugin, key, value));
++   if changed {
++      save_choices();
+    }
+ }
+ 
+@@ -1072,6 +1076,11 @@ pub fn offer_pending_restart() {
+    });
+ }
+ 
++#[must_use]
++pub fn wasm_stored(plugin: &str, key: &str) -> Option<String> {
++   wasm::host()?.stored(plugin, key)
++}
++
+ /// Runs a button setting's `onPress`.
+ pub fn press(plugin: &str, key: &str) {
+    if let Some(host) = wasm_owner(plugin) {
+@@ -1084,8 +1093,15 @@ pub fn press(plugin: &str, key: &str) {
+ }
+ 
+ fn save_choices() {
+-   if let Some(engine) = plugin_table() {
+-      engine.save_choices();
++   static WAITS: AtomicBool = AtomicBool::new(false);
++
++   if !off_thread::on_ui() {
++      save_now();
++   } else if !WAITS.swap(true, Ordering::AcqRel) {
++      off_thread::later(|| {
++         WAITS.store(false, Ordering::Release);
++         save_now();
++      });
+    }
+ }
+ 
+diff --git a/crates/runtime/src/markup.rs b/crates/runtime/src/markup.rs
+index 71f68cb5..ed1717fc 100644
+--- a/crates/runtime/src/markup.rs
++++ b/crates/runtime/src/markup.rs
+@@ -1241,16 +1241,21 @@ pub enum Server {
+    In(u64),
+ }
+ 
+-/// The names `markup` shows under message `id` in `server`.
+ #[must_use]
+-pub fn names_for(markup: &Markup, id: u64, server: Server) -> Names {
+-   let mentions = markup.mentions();
+-   if !mentions
++pub fn names_somebody(markup: &Markup) -> bool {
++   markup
++      .mentions()
+       .iter()
+       .any(|mention| matches!(mention, Mention::User(_) | Mention::Channel(_) | Mention::Role(_)))
+-   {
++}
++
++/// The names `markup` shows under message `id` in `server`.
++#[must_use]
++pub fn names_for(markup: &Markup, id: u64, server: Server) -> Names {
++   if !names_somebody(markup) {
+       return Names::default();
+    }
++   let mentions = markup.mentions();
+    let Some(database) = crate::state().and_then(|state| store::database(&state.files_dir()).ok())
+    else {
+       return Names::default();
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index c0271b65..1255106b 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1284,6 +1284,10 @@ impl Host {
+       }));
+    }
+ 
++   pub(crate) fn stored(&self, name: &str, key: &str) -> Option<String> {
++      self.plugin(name)?.shared.stored(key)
++   }
++
+    #[must_use]
+    pub fn requested(&self, name: &str) -> bool {
+       self.plugin(name).is_some_and(|plugin| plugin.requested())

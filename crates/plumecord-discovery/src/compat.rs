@@ -318,7 +318,7 @@ pub fn decide(
         } else if judged.failed || judged.foreign {
             return Launch::Clean {
                 reason: Reason::BootGuard,
-                notify: false,
+                notify: true,
             };
         } else {
             entry.last_injected = true;
@@ -349,7 +349,10 @@ pub fn notice(reason: Reason, version: &Version, supported: &[Version]) -> Strin
         Reason::Quarantined => format!(
             "Discord {version} did not start cleanly with Plumecord twice. Discord starts without Plumecord until either one updates."
         ),
-        Reason::BootGuard | Reason::Asked => String::new(),
+        Reason::BootGuard => format!(
+            "Discord {version} did not finish its last start, so it runs without Plumecord this time. To use Plumecord again, close Discord and open Plumecord."
+        ),
+        Reason::Asked => String::new(),
     }
 }
 

@@ -11,6 +11,7 @@ const IGNORED: u64 = 5_000_000_000_000_003;
 const STRANGER: u64 = 5_000_000_000_000_004;
 const FAR_FRIEND: u64 = 5_000_000_000_000_005;
 const NOON: u64 = 1_767_268_800_000;
+const PAUSED: &str = "Invites paused for this server";
 
 fn key(id: u64) -> String {
     format!("{id:020}")
@@ -210,7 +211,7 @@ scenario!(paused_invites_show_to_members, |app| {
     app.store("guilds", &key(open), &guild(open, STRANGER, &["COMMUNITY"]));
     app.setting("ShowHiddenThings").switch(true);
 
-    assert_eq!(tooltip(app, server), ["Invites paused"]);
+    assert_eq!(tooltip(app, server), [PAUSED]);
     assert!(tooltip(app, open).is_empty());
     assert_eq!(app.requests(), []);
 
@@ -224,7 +225,7 @@ scenario!(paused_invites_show_to_members, |app| {
     );
     app.elapse(Duration::from_millis(1));
     assert!(tooltip(app, server).is_empty());
-    assert_eq!(tooltip(app, open), ["Invites paused"]);
+    assert_eq!(tooltip(app, open), [PAUSED]);
 
     app.setting("ShowHiddenThings").switch(false);
     assert!(tooltip(app, open).is_empty());
@@ -241,8 +242,40 @@ scenario!(a_pause_with_an_end_counts_until_then, |app| {
         app.store("guilds", &key(server), &row);
     }
     app.setting("ShowHiddenThings").switch(true);
-    assert_eq!(tooltip(app, now), ["Invites paused"]);
+    assert_eq!(tooltip(app, now), [PAUSED]);
     assert!(tooltip(app, over).is_empty());
+});
+
+scenario!(a_pause_set_while_discord_runs_shows, |app| {
+    let server = app.server().id();
+    app.store("guilds", &key(server), &guild(server, STRANGER, &[]));
+    app.setting("ShowHiddenThings").switch(true);
+    for (until, shown) in [
+        (json!("2999-01-01T00:00:00+00:00"), vec![PAUSED]),
+        (json!(null), Vec::new()),
+    ] {
+        app.event(
+            "GUILD_UPDATE",
+            &json!({
+                "id": server.to_string(), "features": [],
+                "incidents_data": { "invites_disabled_until": until },
+            }),
+        );
+        app.elapse(Duration::from_millis(1));
+        assert_eq!(tooltip(app, server), shown);
+    }
+});
+
+scenario!(paused_invites_wait_for_the_account, |app| {
+    let server = app.server().id();
+    app.store(
+        "guilds",
+        &key(server),
+        &guild(server, STRANGER, &["INVITES_DISABLED"]),
+    );
+    app.setting("ShowHiddenThings").switch(true);
+    app.start_before_the_window(|| assert!(tooltip(app, server).is_empty()));
+    assert_eq!(tooltip(app, server), [PAUSED]);
 });
 
 scenario!(tabs_list_people_in_the_server, |app| {
@@ -295,7 +328,7 @@ scenario!(moderators_keep_discords_own_tooltip, |app| {
         &json!({ "user_id": ACCOUNT.to_string(), "nick": null, "roles": ["77"] }),
     );
     app.setting("ShowHiddenThings").switch(true);
-    assert_eq!(tooltip(app, member), ["Invites paused"]);
+    assert_eq!(tooltip(app, member), [PAUSED]);
     assert!(tooltip(app, mine).is_empty());
     assert!(tooltip(app, managed).is_empty());
 });

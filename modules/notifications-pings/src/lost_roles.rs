@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
+use crate::gone::NOWHERE;
 use crate::sunbird::plugin::gateway::Payload;
 use crate::sunbird::plugin::host::current_user;
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::settings::{Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
-use crate::sunbird::plugin::ui::{PictureShape, notify, notify_picture};
+use crate::sunbird::plugin::ui::{PictureShape, notify_picture};
 
 pub const ROLES: &str = "roles";
 const TITLE: &str = "You lost a role";
@@ -101,14 +102,14 @@ pub async fn changed(payload: &Payload, sticky: bool) {
         || format!("You lost a role in {place}"),
         |names| format!("You lost {names} in {place}"),
     );
-    match text(row.get(1)) {
-        Some(icon) => notify_picture(
-            TITLE,
-            Some(&body),
-            sticky,
-            &format!("https://cdn.discordapp.com/icons/{server}/{icon}.png?size=80"),
-            PictureShape::Square,
-        ),
-        None => notify(TITLE, Some(&body), sticky),
-    }
+    let icon = text(row.get(1)).map_or_default(|icon| {
+        format!("https://cdn.discordapp.com/icons/{server}/{icon}.png?size=80")
+    });
+    notify_picture(
+        TITLE,
+        Some(&body),
+        sticky,
+        &format!("{icon}{NOWHERE}"),
+        PictureShape::Square,
+    );
 }

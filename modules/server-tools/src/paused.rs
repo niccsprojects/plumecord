@@ -12,6 +12,7 @@ use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, de
 
 const PAUSED: &str = "INVITES_DISABLED";
 const COLOR: u32 = 0xFF84_858D;
+const ENDS: &str = "SELECT CAST(strftime('%s', ?1) AS INTEGER)";
 const PAUSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM8 7h3v10H8zM13 7h3v10h-3z"/></svg>"#;
 const NO_TOOLTIP: &str = "the tooltip in the server list was not found in this Discord version";
 
@@ -26,7 +27,7 @@ const SERVERS: &str = "SELECT CAST(k AS INTEGER), \
             OR json_extract(role.value, '$.id') IN (SELECT mine.value FROM members m, \
                 json_each(CAST(m.v AS TEXT), '$.roles') mine WHERE m.k = server.k || ':' || ?1)))";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Pause {
     always: bool,
     until: u64,
@@ -107,13 +108,9 @@ pub async fn load() -> bool {
         let [Field::Integer(id), Field::Integer(always), until] = row.as_slice() else {
             return None;
         };
-        let until = match until {
-            Field::Integer(seconds) => u64::try_from(*seconds).unwrap_or_default() * 1000,
-            _ => 0,
-        };
         let pause = Pause {
             always: *always != 0,
-            until,
+            until: end(until),
         };
         Some((u64::try_from(*id).ok()?, pause))
     });
@@ -121,7 +118,22 @@ pub async fn load() -> bool {
     true
 }
 
-pub fn updated(payload: &Payload) -> Option<u64> {
+fn end(field: &Field) -> u64 {
+    match field {
+        Field::Integer(seconds) => u64::try_from(*seconds).unwrap_or_default() * 1000,
+        _ => 0,
+    }
+}
+
+async fn read_end(stamp: String) -> u64 {
+    sql(ENDS.to_owned(), vec![stamp])
+        .await
+        .ok()
+        .and_then(|found| found.rows.first()?.first().map(end))
+        .unwrap_or_default()
+}
+
+pub async fn updated(payload: &Payload) -> Option<u64> {
     let json = payload.json();
     let guild = json.get("id")?.text()?.parse().ok()?;
     let always = json
@@ -129,12 +141,17 @@ pub fn updated(payload: &Payload) -> Option<u64> {
         .items()
         .iter()
         .any(|feature| feature.text().as_deref() == Some(PAUSED));
+    let stamp = json
+        .get("incidents_data")
+        .and_then(|data| data.get("invites_disabled_until")?.text());
+    let until = match stamp {
+        Some(stamp) => read_end(stamp).await,
+        None => 0,
+    };
     SERVERS_HERE.with_borrow_mut(|servers| {
         let pause = servers.get_mut(&guild)?;
-        (pause.always != always).then(|| {
-            pause.always = always;
-            guild
-        })
+        let new = Pause { always, until };
+        (std::mem::replace(pause, new) != new).then_some(guild)
     })
 }
 
@@ -156,7 +173,7 @@ pub fn render(guild: u64) -> Option<Rendered> {
                 }],
             },
             Piece {
-                text: "Invites paused".to_owned(),
+                text: "Invites paused for this server".to_owned(),
                 color: Some(COLOR),
                 icons: Vec::new(),
             },

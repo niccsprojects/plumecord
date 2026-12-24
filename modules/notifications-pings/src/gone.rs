@@ -10,7 +10,7 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
-use crate::sunbird::plugin::ui::{PictureShape, notify, notify_picture};
+use crate::sunbird::plugin::ui::{PictureShape, notify_picture};
 use crate::{FromJson as _, Hook, ToJson as _, group_chats, lost_roles, relationships};
 
 const SAVED: &str = "relationships:";
@@ -33,6 +33,7 @@ const SERVERS: &str = "SELECT json_extract(CAST(v AS TEXT), '$.id'), NULL, NULL 
     FROM meta WHERE k = 'me' UNION ALL SELECT k, \
     json_extract(CAST(v AS TEXT), '$.properties.name'), \
     json_extract(CAST(v AS TEXT), '$.properties.icon') FROM guilds";
+pub const NOWHERE: &str = "#";
 const AVATAR: &str = "SELECT json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ?";
 
 pub const STICKY: &str = "notices";
@@ -265,7 +266,9 @@ pub fn forget_all() {
 }
 
 pub fn switched() {
-    DOUBTS.take();
+    if ACCOUNT.get().is_some() && ACCOUNT.get() != current_user() {
+        DOUBTS.take();
+    }
 }
 
 fn removed_id(path: &str) -> Option<u64> {
@@ -580,7 +583,13 @@ async fn tell(lost: &[Lost]) {
                 .collect::<Vec<_>>()
                 .join(", ");
             let body = sort.body(&format!("{names} and {} more", of.len() - NAMED));
-            notify(sort.title(), Some(&body), sticky);
+            notify_picture(
+                sort.title(),
+                Some(&body),
+                sticky,
+                NOWHERE,
+                PictureShape::Circle,
+            );
             continue;
         }
         for lost in of {
@@ -589,22 +598,18 @@ async fn tell(lost: &[Lost]) {
                 Sort::Friend | Sort::Request => {
                     format!("#https://discord.com/users/{}", lost.entry.id)
                 }
-                Sort::Server | Sort::Group => String::new(),
+                Sort::Server | Sort::Group => NOWHERE.to_owned(),
             };
-            match (picture(lost).await, link.is_empty()) {
-                (None, true) => notify(sort.title(), Some(&body), sticky),
-                (picture, _) => {
-                    let (url, shape) =
-                        picture.unwrap_or_else(|| (String::new(), PictureShape::Circle));
-                    notify_picture(
-                        sort.title(),
-                        Some(&body),
-                        sticky,
-                        &format!("{url}{link}"),
-                        shape,
-                    );
-                }
-            }
+            let (url, shape) = picture(lost)
+                .await
+                .unwrap_or_else(|| (String::new(), PictureShape::Circle));
+            notify_picture(
+                sort.title(),
+                Some(&body),
+                sticky,
+                &format!("{url}{link}"),
+                shape,
+            );
         }
     }
 }

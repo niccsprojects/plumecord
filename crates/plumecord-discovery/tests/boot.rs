@@ -12,7 +12,7 @@ use semver::Version;
 
 const CLEAN: Launch = Launch::Clean {
     reason: Reason::BootGuard,
-    notify: false,
+    notify: true,
 };
 const QUARANTINED: Launch = Launch::Clean {
     reason: Reason::Quarantined,

@@ -191,12 +191,12 @@ fn unknown_chats() -> HashSet<u64> {
 }
 
 pub async fn learn_chats() {
+    let front = host::account();
     let unknown = unknown_chats();
-    if unknown.is_empty() {
+    if unknown.is_empty() || front == plumecord_sdk::Account::Unknown {
         return;
     }
     LOOKED_FOR.with_borrow_mut(|looked_for| looked_for.extend(unknown));
-    let front = host::account();
     let found = rows(DIRECT_CHANNELS.to_owned(), Vec::new())
         .await
         .iter()

@@ -124,7 +124,7 @@ fn crash_after_an_intended_restart_still_strikes() {
     };
     assert_eq!(run(0, false), Launch::Inject);
     assert_eq!(run(1, true), Launch::Inject);
-    assert_eq!(run(1, false), clean(Reason::BootGuard, false));
+    assert_eq!(run(1, false), clean(Reason::BootGuard, true));
     assert_eq!(run(0, false), Launch::Inject);
     assert_eq!(run(1, true), Launch::Inject);
     assert_eq!(run(1, false), clean(Reason::Quarantined, true));
@@ -182,10 +182,10 @@ fn healthy_injected_session_clears_strikes() {
         )
     };
     assert_eq!(run(0), Launch::Inject);
-    assert_eq!(run(1), clean(Reason::BootGuard, false));
+    assert_eq!(run(1), clean(Reason::BootGuard, true));
     assert_eq!(run(0), Launch::Inject);
     assert_eq!(run(0), Launch::Inject);
-    assert_eq!(run(1), clean(Reason::BootGuard, false));
+    assert_eq!(run(1), clean(Reason::BootGuard, true));
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn declined_restart_does_not_arm_a_strike() {
             supported,
         )
     };
-    assert_eq!(run(1, false), clean(Reason::BootGuard, false));
+    assert_eq!(run(1, false), clean(Reason::BootGuard, true));
     assert_eq!(run(0, true), Launch::Inject);
     assert!(!cache.entry(Stable).unwrap().last_injected);
     let mut run = |attempts, alive| {
@@ -244,8 +244,8 @@ fn declined_restart_does_not_arm_a_strike() {
             supported,
         )
     };
-    assert_eq!(run(1, false), clean(Reason::BootGuard, false));
-    assert_eq!(run(1, false), clean(Reason::BootGuard, false));
+    assert_eq!(run(1, false), clean(Reason::BootGuard, true));
+    assert_eq!(run(1, false), clean(Reason::BootGuard, true));
     assert_eq!(cache.entry(Stable).unwrap().strikes, 0);
 }
 
@@ -256,7 +256,7 @@ fn accepted_restart_arms_the_next_strike() {
     assert_eq!(cache, CompatCache::default());
     assert_eq!(
         decide(Stable, &stamp(), &mut cache, 1, false, false, supported),
-        clean(Reason::BootGuard, false)
+        clean(Reason::BootGuard, true)
     );
     assert_eq!(
         decide(Stable, &stamp(), &mut cache, 0, false, true, supported),
@@ -265,7 +265,7 @@ fn accepted_restart_arms_the_next_strike() {
     cache.mark_injected(Stable);
     assert_eq!(
         decide(Stable, &stamp(), &mut cache, 1, false, false, supported),
-        clean(Reason::BootGuard, false)
+        clean(Reason::BootGuard, true)
     );
     assert_eq!(cache.entry(Stable).unwrap().strikes, 1);
 }
@@ -456,7 +456,10 @@ fn notice_names_the_build() {
         notice(Reason::Quarantined, &v, &[]),
         "Discord 2.0.101558 did not start cleanly with Plumecord twice. Discord starts without Plumecord until either one updates."
     );
-    assert_eq!(notice(Reason::BootGuard, &v, &[]), "");
+    assert_eq!(
+        notice(Reason::BootGuard, &v, &[]),
+        "Discord 2.0.101558 did not finish its last start, so it runs without Plumecord this time. To use Plumecord again, close Discord and open Plumecord."
+    );
     assert_eq!(notice(Reason::Asked, &v, &[]), "");
 }
 

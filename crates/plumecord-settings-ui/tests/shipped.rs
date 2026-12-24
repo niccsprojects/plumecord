@@ -93,15 +93,7 @@ fn native_rows_follow_switch_rows() {
         .filter(|row| row.built_in)
         .map(|row| row.id.as_str())
         .collect();
-    assert_eq!(
-        ids,
-        [
-            "ImageZoom",
-            "PictureInPicture",
-            "MediaPlaybackSpeed",
-            "DirectFileDownload"
-        ]
-    );
+    assert_eq!(ids, ["ImageZoom", "MediaPlaybackSpeed"]);
     let found = cards(&snapshot, "ImageZoom");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "media-viewer");

@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:55:45 +0100
+Subject: [PATCH] Turn the ring of calls down with the other sounds
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/sound_volume.rs |  85 +++++++++++++--
+ crates/sigs/src/locate.rs                  |  11 ++
+ crates/sigs/src/locate/sounds.rs           | 115 +++++++++++++++++++++
+ crates/sigs/src/located.rs                 |   3 +
+ 4 files changed, 208 insertions(+), 6 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/sound_volume.rs b/crates/runtime-desktop/src/sound_volume.rs
+index 3e00ce81..d1fd4514 100644
+--- a/crates/runtime-desktop/src/sound_volume.rs
++++ b/crates/runtime-desktop/src/sound_volume.rs
+@@ -1,14 +1,18 @@
+ //! The in-app sound volume the `sound-volume-<n>` tweak sets. The sound
+ //! player's entry goes through a shim that multiplies the volume argument by
+ //! the lowest volume any plugin holds, then jumps to the player with every
+-//! other register as Discord passed it. Voice, video and the media engine's
++//! other register as Discord passed it. A call's ring is sent past the player,
++//! so its command is turned down on the way. Voice, video and the media engine's
+ //! sounds keep their level.
+ 
+-use std::sync::atomic::{
+-   AtomicBool,
+-   AtomicU32,
+-   AtomicUsize,
+-   Ordering,
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicBool,
++      AtomicU32,
++      AtomicUsize,
++      Ordering,
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
+@@ -36,6 +40,55 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       },
+       Err(err) => log::warn!("sound volume: {err}, sounds keep their volume"),
+    }
++   install_ring(image, ix);
++}
++
++type SendFn = unsafe extern "C" fn(*mut u8);
++
++static SEND: OnceLock<SendFn> = OnceLock::new();
++static RING_VOLUME: AtomicUsize = AtomicUsize::new(0);
++
++fn install_ring(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let ring = match crate::located::SOUND_RING.get(ix) {
++      Ok(ring) => ring,
++      Err(err) => {
++         log::warn!("sound volume: {err}, calls ring at their own volume");
++         return;
++      },
++   };
++   RING_VOLUME.store(ring.volume, Ordering::Release);
++   // SAFETY: runs before Discord's threads, and `send_ring` takes the command as
++   // the call's target does.
++   let sent = unsafe {
++      crate::hook_call::<SendFn>(
++         image,
++         ring.site,
++         send_ring as *const () as usize,
++         "sounds: ring",
++      )
++   };
++   if let Some(send) = sent {
++      let _ = SEND.set(send);
++      log::info!("sound volume: hooked the ring @ {:#x}", ring.site);
++   }
++}
++
++unsafe extern "C" fn send_ring(command: *mut u8) {
++   // SAFETY: the locator read the volume's place off the caller, which has just
++   // written it there and passes a command of its own.
++   unsafe {
++      turn_down(command.add(RING_VOLUME.load(Ordering::Acquire)).cast());
++      SEND.wait()(command);
++   }
++}
++
++/// # Safety
++///
++/// `volume` can be read and written.
++unsafe fn turn_down(volume: *mut f32) {
++   let factor = f32::from_bits(FACTOR.load(Ordering::Acquire));
++   // SAFETY: forwarded from the caller.
++   unsafe { volume.write_unaligned(volume.read_unaligned() * factor) }
+ }
+ 
+ pub fn ready() -> bool {
+@@ -103,3 +156,23 @@ extern "C" fn shim() {
+       play = sym PLAY,
+    );
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_ring_follows_the_lowest_volume_held() {
++      let ring = |held: &[u8]| {
++         set(held.iter().copied());
++         let mut volume = 0.5_f32;
++         // SAFETY: a live `f32`.
++         unsafe { turn_down(&raw mut volume) };
++         set([]);
++         volume
++      };
++      assert_eq!(ring(&[]).to_bits(), 0.5_f32.to_bits(), "exactly Discord's own");
++      assert!((ring(&[80, 50]) - 0.25).abs() < 1e-6);
++      assert_eq!(ring(&[0]).to_bits(), 0.0_f32.to_bits());
++   }
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 907be513..3df4e42e 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2204,6 +2204,17 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "ring volume",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         sounds::ring(ix).map(|ring| format!("{ring:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "call idle",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/sounds.rs b/crates/sigs/src/locate/sounds.rs
+index 28e888b9..7a5d9091 100644
+--- a/crates/sigs/src/locate/sounds.rs
++++ b/crates/sigs/src/locate/sounds.rs
+@@ -7,6 +7,9 @@
+ //! sound it plays. The function that logs `notification sound: playing` calls
+ //! it through a thunk that passes the volume on untouched, and one other
+ //! function, the delayed play, calls it directly.
++//!
++//! A call's ring loops and is a command of its own. The function that starts it
++//! puts the volume into that command too and hands it to the same sender.
+ 
+ use crate::{
+    Found,
+@@ -22,6 +25,36 @@ use crate::{
+    },
+ };
+ 
++#[cfg(desktop_locators)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Ring {
++   pub site:   usize,
++   pub volume: usize,
++}
++
++#[cfg(desktop_locators)]
++pub fn ring(ix: &Index<'_>) -> Found<Ring> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the ring is only known on Windows".to_owned());
++   }
++   let player = ix.func(play(ix)?)?.calls();
++   let start = ix
++      .literal(b"call_ringing_beat")
++      .and(&ix.literal(b"winter_call_ringing"))
++      .filter(|func| func.calls().iter().any(|callee| player.contains(callee)))
++      .one("ring start")?;
++   let sends = start
++      .calls_at()
++      .into_iter()
++      .filter(|(_, callee)| player.contains(callee))
++      .map(|(site, _)| site)
++      .collect::<Vec<_>>();
++   let site = crate::one("ring command", &sends)?;
++   let volume = x86::sent_volume(ix, &start, site)
++      .ok_or_else(|| format!("{start:?} puts no volume into the ring's command"))?;
++   Ok(Ring { site, volume })
++}
++
+ /// The play function, which takes the sound's volume as an `f32` argument.
+ pub fn play(ix: &Index<'_>) -> Found<usize> {
+    let notify = ix
+@@ -165,6 +198,8 @@ fn volume(ix: &Index<'_>, func: &Func<'_>) -> Volume {
+ }
+ 
+ mod x86 {
++   #[cfg(desktop_locators)]
++   use iced_x86::Instruction;
+    use iced_x86::{
+       Decoder,
+       DecoderOptions,
+@@ -183,6 +218,86 @@ mod x86 {
+       Index,
+    };
+ 
++   #[cfg(desktop_locators)]
++   pub(super) fn sent_volume(ix: &Index<'_>, func: &Func<'_>, site: usize) -> Option<usize> {
++      let body = crate::locate::mosaic::insns(ix, func);
++      let at = body.iter().position(|insn| insn.ip() == site as u64)?;
++      stored_volume(&body[..at], |at| {
++         let bytes = ix.image.read(usize::try_from(at).ok()?, size_of::<f32>())?;
++         bytes.try_into().ok().map(f32::from_le_bytes)
++      })
++   }
++
++   #[cfg(desktop_locators)]
++   fn stored_volume(steps: &[Instruction], constant: impl Fn(u64) -> Option<f32>) -> Option<usize> {
++      const REACH: usize = 12;
++      let stores = steps
++         .iter()
++         .enumerate()
++         .skip(steps.len().saturating_sub(REACH))
++         .filter(|(_, insn)| {
++            insn.mnemonic() == Mnemonic::Movss
++               && insn.op0_kind() == OpKind::Memory
++               && insn.op1_kind() == OpKind::Register
++         })
++         .collect::<Vec<_>>();
++      let [(at, store)] = stores[..] else {
++         return None;
++      };
++      let sets = |insn: &&Instruction, register: Register| {
++         insn.op0_kind() == OpKind::Register && insn.op0_register() == register
++      };
++      let command = store.memory_base() == Register::RCX && store.memory_index() == Register::None;
++      let limited = steps[..at].iter().any(|insn| {
++         sets(&insn, store.op1_register())
++            && insn.mnemonic() == Mnemonic::Minss
++            && insn.is_ip_rel_memory_operand()
++            && constant(insn.ip_rel_memory_address()) == Some(1.0)
++      });
++      let kept = !steps[at..].iter().any(|insn| sets(&insn, Register::RCX));
++      (command && limited && kept)
++         .then(|| usize::try_from(store.memory_displacement64()).ok())
++         .flatten()
++   }
++
++   #[cfg(all(test, desktop_locators))]
++   mod tests {
++      use super::*;
++
++      const RING: [&[u8]; 6] = [
++         &[0xF3, 0x0F, 0x5D, 0x35, 0x00, 0x01, 0x00, 0x00],
++         &[0x48, 0x8D, 0x4D, 0xA8],
++         &[0x48, 0x89, 0x59, 0x08],
++         &[0x4C, 0x89, 0x71, 0x10],
++         &[0xF3, 0x0F, 0x11, 0x71, 0x18],
++         &[0x48, 0x89, 0x01],
++      ];
++
++      fn read(code: &[&[u8]], limit: f32) -> Option<usize> {
++         let code = code.concat();
++         let steps = Decoder::new(64, &code, DecoderOptions::NONE)
++            .iter()
++            .collect::<Vec<_>>();
++         stored_volume(&steps, |_| Some(limit))
++      }
++
++      #[test]
++      fn the_rings_volume_is_the_limited_float_in_the_command() {
++         assert_eq!(read(&RING, 1.0), Some(0x18));
++         assert_eq!(read(&RING, 100.0), None, "another limit");
++         assert_eq!(read(&RING[1..], 1.0), None, "no limit at all");
++         let mut apart = RING.to_vec();
++         apart.splice(1..1, [&[0x90][..]; 60]);
++         assert_eq!(read(&apart, 1.0), Some(0x18), "the limit further up");
++         let mut elsewhere = RING;
++         elsewhere[4] = &[0xF3, 0x0F, 0x11, 0x72, 0x18];
++         assert_eq!(read(&elsewhere, 1.0), None, "not into the command");
++         let mut moved = RING.to_vec();
++         moved.push(&[0x48, 0x89, 0xC1]);
++         assert_eq!(read(&moved, 1.0), None, "another command is sent");
++      }
++   }
++
+    pub(super) fn volume(ix: &Index<'_>, func: &Func<'_>) -> Volume {
+       let Some(code) = ix.image.read(func.start, func.size()) else {
+          return Volume::Clobbered;
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index f7e8d9df..79b91066 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -777,6 +777,8 @@ pub static SETTINGS_TITLE: Locator<locate::settings::SettingsTitle> =
+       locate::settings::settings_title(ix, SETTINGS_SECTION.get(ix)?.page_offset)
+    });
+ pub static SOUND_PLAY: Locator<usize> = Locator::new("sounds::play", |ix| locate::sounds::play(ix));
++pub static SOUND_RING: Locator<locate::sounds::Ring> =
++   Locator::new("sounds::ring", |ix| locate::sounds::ring(ix));
+ pub static SPOTIFY_AUTO_PAUSE: Locator<locate::CodePatch> =
+    Locator::new("spotify::auto_pause", |ix| locate::spotify::auto_pause(ix));
+ pub static SPOTIFY_IDLE: Locator<locate::CodePatch> =
+@@ -1180,6 +1182,7 @@ static ALL: &[&dyn Prefetch] = &[
+    &SETTINGS_GROUP,
+    &SETTINGS_TITLE,
+    &SOUND_PLAY,
++   &SOUND_RING,
+    &SPOTIFY_AUTO_PAUSE,
+    &SPOTIFY_IDLE,
+    &STICKER_GATES,

@@ -685,6 +685,14 @@ struct State {
 }
 
 impl State {
+    fn sign_in(&mut self, account: u64) {
+        if self.account.replace(account).is_none() && Options::load().ignore_self {
+            self.seen.retain(|_, entry| {
+                entry.author != Some(account) || entry.owner.is_some() || entry.deleted_at.is_some()
+            });
+        }
+    }
+
     fn skip(&mut self, id: u64) {
         if self.skipped.len() >= LIMIT {
             self.skipped.clear();
@@ -1094,7 +1102,11 @@ fn ignored(options: &Options, message: &Message) -> bool {
 
 const fn own(options: &Options, author: Option<u64>, account: Option<u64>) -> bool {
     options.ignore_self
-        && !matches!((author, account), (Some(author), Some(account)) if author != account)
+        && match (author, account) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(author), Some(account)) => author == account,
+        }
 }
 
 async fn channel_key(channel: u64) -> Option<Option<String>> {
@@ -1540,7 +1552,9 @@ fn merge(existing: &mut Entry, saved: Entry) {
 
 fn bind(id: Option<u64>) {
     let start = STATE.with_borrow_mut(|state| {
-        state.account = id.or(state.account);
+        if let Some(id) = id {
+            state.sign_in(id);
+        }
         !state.loading && owed(state.loaded, state.account).is_some()
     });
     if start {
@@ -1549,7 +1563,7 @@ fn bind(id: Option<u64>) {
 }
 
 async fn bound(account: u64) {
-    STATE.with_borrow_mut(|state| state.account = Some(account));
+    STATE.with_borrow_mut(|state| state.sign_in(account));
     load_history().await;
     while STATE.with_borrow(|state| state.loading) {
         sleep(LOAD_WAIT_MS).await;
@@ -1745,6 +1759,7 @@ fn mark_deleted(options: &Options, id: u64, channel: Option<u64>, guild: Option<
         if skipped {
             return None;
         }
+        let copy = copy && state.account.is_some();
         let entry = state.slot(id);
         entry.channel = channel;
         entry.guild = guild;
@@ -2439,8 +2454,11 @@ fn on_update(payload: &Payload) {
         changes.push(earlier(old, &changes, at));
     }
     if !removed.is_empty() && options.keep_attachments {
-        let attachments = with_removed(&payload.json(), old.as_ref(), &removed);
-        put_back(id, channel, message.guild(), &attachments);
+        let maybe_mine = options.ignore_self && STATE.with_borrow(|state| state.account.is_none());
+        if !maybe_mine {
+            let attachments = with_removed(&payload.json(), old.as_ref(), &removed);
+            put_back(id, channel, message.guild(), &attachments);
+        }
         changes.push(Change {
             text: clipped(
                 &removed
@@ -3169,6 +3187,7 @@ module! {
             look_anew();
             load_muted().await;
             load_ignored().await;
+            redraw(None);
             window::refresh().await;
         }
 

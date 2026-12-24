@@ -57,12 +57,13 @@ When you press something
 - Show Embed sends the link you press it for to Discord, which then loads the page behind it
 - Favorite any media gives images and videos Discord's own star, so those are saved to your account. Files stay on this PC, and Send in their list sends the link
 - GIF shuffle sends a favorite GIF. It reads your favorites from Discord only if none are stored on your PC
+- Favorite emoji first reads your favorite emoji from Discord once, and only if none are stored on your PC
 - Quick delete, Show or hide embeds and Mark all as read do what they say
 - Game activity button changes the setting from Activity Privacy, and Discord's app saves it to your account
 - Message click actions deletes your message when you click it while holding Backspace, and pins or reacts to a message if you pick that
 - Logging in to ReviewDB asks Discord to confirm your account
 
-Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know, your favorite emoji and the member and online numbers of your servers come from what Discord already keeps on your PC or gets by itself. No request goes out for them.
+Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know and the member and online numbers of your servers come from what Discord already keeps on your PC or gets by itself. No request goes out for them.
 
 ## Only when you do it
 
