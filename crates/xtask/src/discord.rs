@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -8,18 +9,21 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use plumecord_discovery::DiscordChannel;
+use plumecord_update::pinned::{CI, REVOKED};
 use plumecord_update::{
-    Channel, DISCORD_BUILDS, DiscordBuilds, Sha256Hex, TrustStore, asset_name, verify_file,
-    verify_manifest,
+    Channel, DISCORD_BUILDS, DiscordBuilds, FileEntry, Sha256Hex, TrustStore, asset_name,
+    fetch_files, published_name, verify_file, verify_manifest,
 };
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
 
-use crate::compat;
+use crate::compat::{self, MANIFEST, SIGNATURE};
 use crate::dist::{self, discord_builds};
 use crate::locators::compare::{self, CompareArgs};
 use crate::locators::{self, parse_rows};
 use crate::publish::{INSTALL, bundle, page, repo_name, run_gh, upload};
+use crate::runner::only_carries_pins;
+use crate::step;
 use crate::sunbird::{git, io_err, root};
 use crate::watch::{self, WatchArgs};
 use crate::{DistArgs, XtaskError, parse_discord_build};
@@ -451,7 +455,7 @@ pub fn read_release(
     manifest: &[u8],
     minisig: &str,
     trust: &TrustStore,
-    fetch: impl FnOnce(&str) -> Result<Vec<u8>, XtaskError>,
+    fetch: impl FnOnce(&FileEntry, &[FileEntry]) -> Result<Vec<u8>, XtaskError>,
 ) -> Result<Current, XtaskError> {
     let verified = verify_manifest(manifest, minisig, trust)
         .map_err(|err| fail(format!("the published manifest: {err}")))?;
@@ -462,7 +466,7 @@ pub fn read_release(
         .find(|entry| entry.path.as_str() == DISCORD_BUILDS)
     {
         Some(entry) => {
-            let bytes = fetch(&asset_name(&entry.path))?;
+            let bytes = fetch(entry, &manifest.files)?;
             verify_file(entry, &bytes)
                 .map_err(|err| fail(format!("the published {DISCORD_BUILDS}: {err}")))?;
             serde_json::from_slice(&bytes)?
@@ -477,25 +481,45 @@ pub fn read_release(
     })
 }
 
+pub fn published_file(name: &str, cap: u64) -> Result<Vec<u8>, XtaskError> {
+    get_within(&format!("{CHANNEL_URL}/{name}"), cap, ASSET_TIME, true)
+}
+
+fn published_files(
+    url: &str,
+    changed: &[FileEntry],
+    listed: &[FileEntry],
+) -> Result<BTreeMap<String, Vec<u8>>, XtaskError> {
+    fetch_files(changed, listed, &mut |name, cap| {
+        get_within(&format!("{url}/{name}"), cap, ASSET_TIME, true).map_err(io::Error::other)
+    })
+    .map_err(io_err("the published files"))
+}
+
+fn published_manifest(url: &str) -> Result<(Vec<u8>, Vec<u8>), XtaskError> {
+    let signed = |manifest: &str, signature: &str| {
+        Ok((
+            get(&format!("{url}/{manifest}"), RELEASE_CAP, true)?,
+            get(&format!("{url}/{signature}"), RELEASE_CAP, true)?,
+        ))
+    };
+    signed(published_name(MANIFEST), published_name(SIGNATURE))
+        .or_else(|_: XtaskError| signed(MANIFEST, SIGNATURE))
+}
+
 pub fn download_release(url: &str, dir: &Path) -> Result<(), XtaskError> {
     let url = url.trim_end_matches('/');
     fs::create_dir_all(dir).map_err(io_err(dir.display().to_string()))?;
-    let manifest = get(&format!("{url}/manifest.json"), RELEASE_CAP, true)?;
-    let minisig = get(&format!("{url}/manifest.json.minisig"), RELEASE_CAP, true)?;
+    let (manifest, minisig) = published_manifest(url)?;
     let text = String::from_utf8(minisig.clone())
         .map_err(|_| fail("the published signature is not text"))?;
     let verified = verify_manifest(&manifest, &text, &TrustStore::pinned())
         .map_err(|err| fail(format!("the published manifest: {err}")))?;
-    for entry in &verified.manifest().files {
-        let name = asset_name(&entry.path);
-        let bytes = get_within(&format!("{url}/{name}"), entry.size, ASSET_TIME, true)?;
-        let path = dir.join(&name);
-        fs::write(&path, bytes).map_err(io_err(path.display().to_string()))?;
-    }
-    for (name, bytes) in [
-        ("manifest.json", &manifest),
-        ("manifest.json.minisig", &minisig),
-    ] {
+    let listed = &verified.manifest().files;
+    let mut files = published_files(url, listed, listed)?;
+    files.insert(MANIFEST.to_owned(), manifest);
+    files.insert(SIGNATURE.to_owned(), minisig);
+    for (name, bytes) in files {
         let path = dir.join(name);
         fs::write(&path, bytes).map_err(io_err(path.display().to_string()))?;
     }
@@ -504,17 +528,23 @@ pub fn download_release(url: &str, dir: &Path) -> Result<(), XtaskError> {
 
 pub fn current_release(url: &str) -> Result<Current, XtaskError> {
     let url = url.trim_end_matches('/');
-    let manifest = get(&format!("{url}/manifest.json"), RELEASE_CAP, true).map_err(|err| {
+    let (manifest, minisig) = published_manifest(url).map_err(|err| {
         fail(format!(
             "{err}\nthe pipeline extends a published release, publish the first one by hand"
         ))
     })?;
-    let minisig = get(&format!("{url}/manifest.json.minisig"), RELEASE_CAP, true)?;
     let minisig =
         String::from_utf8(minisig).map_err(|_| fail("the published signature is not text"))?;
-    read_release(&manifest, &minisig, &TrustStore::pinned(), |asset| {
-        get(&format!("{url}/{asset}"), RELEASE_CAP, true)
-    })
+    read_release(
+        &manifest,
+        &minisig,
+        &TrustStore::pinned(),
+        |entry, listed| {
+            published_files(url, std::slice::from_ref(entry), listed)?
+                .remove(&asset_name(&entry.path))
+                .ok_or_else(|| fail(format!("the release holds no {}", entry.path)))
+        },
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1048,8 +1078,14 @@ fn release(out: &Path, plan: &Plan, dry_run: bool) -> Result<(), XtaskError> {
     }
     let root = root();
     let script = fs::read(root.join(INSTALL)).map_err(io_err(INSTALL))?;
+    step::settle(
+        &dist,
+        step::CiKeys::pinned(),
+        &TrustStore::pinned(),
+        &mut published_file,
+    )?;
     let bundle = bundle(&dist, &script, &TrustStore::pinned())?;
-    if !bundle.manifest.keys.add.is_empty() || !bundle.manifest.keys.revoke.is_empty() {
+    if !only_carries_pins(&bundle.manifest.keys, CI, REVOKED) {
         return Err(fail(
             "the staged manifest changes keys, the pipeline never publishes key changes",
         ));
@@ -1065,7 +1101,7 @@ fn release(out: &Path, plan: &Plan, dry_run: bool) -> Result<(), XtaskError> {
         serde_json::from_slice(&fs::read(&listed).map_err(io_err(listed.display().to_string()))?)?;
     let commit = git(&root, &["rev-parse", "HEAD"])?;
     let news = ["Works with the newest Discord version".to_owned()];
-    fs::write(&bundle.page, page(&bundle, &builds, None, &news))
+    fs::write(&bundle.page, page(&bundle, &builds, "", &news))
         .map_err(io_err(bundle.page.display().to_string()))?;
     upload(&bundle, Some(&commit), repo_name(), &mut run_gh)
 }

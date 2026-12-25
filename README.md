@@ -6,18 +6,20 @@
 
 More than 100 extras for Discord's new Windows app, from a message logger to themes. Inspired by Vencord and Equicord.
 
+<a href="https://github.com/niccsprojects/plumecord/releases/latest/download/Plumecord-Setup.exe"><img src=".github/images/download.svg" alt="Download for Windows" height="56"></a>
+
+Only for Discord's new app, Phoenix. **[Do I have it?](#download)**
+
 [![Latest release](https://img.shields.io/github/v/release/niccsprojects/plumecord?include_prereleases&label=Latest%20release)](https://github.com/niccsprojects/plumecord/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/niccsprojects/plumecord/Plumecord-Setup.exe?displayAssetName=false&label=Downloads&color=2ea043)](https://github.com/niccsprojects/plumecord/releases)
 
-**[Download](#download) · [Features](#features) · [FAQ](#faq) · [Bugs](#bugs)**
+**[Install](#install) · [Features](#features) · [Coming from Vencord](#coming-from-vencord) · [FAQ](#faq) · [Remove it](#remove) · [Bugs](#bugs)**
 
 <img src=".github/images/settings.png" alt="Discord with Plumecord's settings open, most features turned on" width="800">
 
 </div>
 
 ## Download
-
-<a href="https://github.com/niccsprojects/plumecord/releases/latest/download/Plumecord-Setup.exe"><img src=".github/images/download.svg" alt="Download for Windows" height="56"></a>
 
 > [!IMPORTANT]
 > Plumecord only works with Discord's new app, which Discord calls **Phoenix**. To check, open User Settings in Discord on this PC, search for `Phoenix` and open the result.
@@ -29,9 +31,15 @@ More than 100 extras for Discord's new Windows app, from a message logger to the
 
 Discord decides who gets it. For now that's people with full Nitro (not Basic or Classic) and a few others, and everybody gets it later. [Discord's page](https://support.discord.com/hc/en-us/articles/45653406599575-How-to-Try-Discord-Phoenix-with-Nitro-Early-Access) gives no date, and Plumecord can't get it for you.
 
-1. Open `Plumecord-Setup.exe`
-2. If a blue Windows window says it protected your PC, click **More info** and then **Run anyway** ([why?](#windows-warning))
+<a name="install"></a>
+<a href="https://github.com/niccsprojects/plumecord/releases/latest/download/Plumecord-Setup.exe"><img src=".github/images/download.svg" alt="Download for Windows" height="56"></a>
+
+1. Click the button. If your browser holds the file back, open its list of downloads and choose to keep the file. In Edge that's the three dots, **Keep**, **Show more** and **Keep anyway**
+2. Open `Plumecord-Setup.exe`. If a blue Windows window says it protected your PC, click **More info**, the small link in the text, and then **Run anyway** ([why, with a picture](#windows-warning))
 3. Read the note in the setup and click **Install**. Discord opens with Plumecord, the first start can take a minute
+4. In the welcome window click **Open Plumecord Settings** or **Pick features**, open a group and turn on what you like. If you used Vencord or Equicord on this PC, you can bring your setup over instead
+
+The green **Code** button at the top of this page only gives you the source code.
 
 Updates install by themselves. Right now Plumecord runs on 64-bit Windows 10 and 11. Support for everything Sunbird runs on is planned, so Linux, macOS, Android, iOS and Windows on Arm too.
 
@@ -65,6 +73,8 @@ Plumecord is an unofficial beta and has nothing to do with Discord. Things break
 Most features started as plugins for [Vencord](https://github.com/Vendicated/Vencord) and [Equicord](https://github.com/Equicord/Equicord), and everything runs on [Sunbird](https://github.com/sunbird-tools/sunbird). See [Credits](#credits).
 
 Plumecord keeps the messages others delete or edit, puts your own themes and wallpapers into Discord (also videos and Wallpaper Engine items), hides that you're typing and translates messages. X, Instagram and TikTok links you send get working previews again. You find everything in Discord's settings under Plumecord Settings, and almost all of it is off until you turn it on.
+
+In Discord the features sit in other groups than in the lists here. Type a feature's name into the search on the Features page, and it shows the group the feature is in. Names of Vencord plugins work too.
 
 <p align="center"><img src=".github/images/features.png" alt="The page of one feature group, each feature with its own switch" width="800"></p>
 
@@ -303,7 +313,36 @@ Windows does this for every program it hasn't seen often. A certificate with the
 
 To be sure you have the real file, only download it from here. You can also compare its SHA-256 with the one on the [release page](https://github.com/niccsprojects/plumecord/releases/latest) by running `Get-FileHash .\Plumecord-Setup.exe` in PowerShell in your Downloads folder.
 
-If Edge holds the download back, click the three dots next to it and then **Keep**. If there is no **Run anyway**, Smart App Control or the owner of the PC blocks unknown programs. Please don't turn that off just for Plumecord.
+If there is no **Run anyway**, Smart App Control or the owner of the PC blocks unknown programs. Please don't turn that off just for Plumecord.
+
+</details>
+
+<details>
+<summary><b>My antivirus blocks it</b></summary>
+
+<br>
+
+Plumecord loads its code into Discord, and some antivirus programs don't like that, whatever the code does. Compare the SHA-256 of the setup with the one on the [release page](https://github.com/niccsprojects/plumecord/releases/latest). If it's the same, you have the real file and can allow it. If you're not sure, leave it.
+
+</details>
+
+<details>
+<summary><b>Can I get banned, and can Discord see it?</b></summary>
+
+<br>
+
+It can cost you your account, like any other mod. If you can't risk that, don't use Plumecord.
+
+Discord can see it. Its app checks for mods and knows the engine under Plumecord by name, so expect Discord to see it, also in its crash reports. Plumecord doesn't hide itself, doesn't touch those reports and doesn't get anyone past Discord's check for the new app.
+
+</details>
+
+<details>
+<summary><b>Does it get my password or my login?</b></summary>
+
+<br>
+
+Plumecord never asks for your password. It runs inside Discord, so features that load something from Discord use the login that's open there, and they send it only to Discord. The code is public, and a way for a plugin or theme to get at your login counts as a [security problem](SECURITY.md).
 
 </details>
 
@@ -331,6 +370,7 @@ Plumecord goes into `%LOCALAPPDATA%\Plumecord`, with shortcuts in the Start menu
 
 </details>
 
+<a name="remove"></a>
 <details>
 <summary><b>How do I remove it?</b></summary>
 
@@ -354,15 +394,6 @@ If Plumecord isn't in the list, press <kbd>Win</kbd>+<kbd>R</kbd> and enter `%LO
 Plumecord has no analytics and no server of its own. By default it asks GitHub for its updates and Discord's update server for the current Discord version. Some features use other services once you turn them on, and [PRIVACY.md](PRIVACY.md) lists all of them.
 
 It runs inside Discord and can reach everything Discord can, your account too. That's why you should only get it from here. It never sends messages, reacts, joins calls or accepts anything on its own.
-
-</details>
-
-<details>
-<summary><b>Can Discord see it?</b></summary>
-
-<br>
-
-Yes. Discord's app checks for mods and knows the engine under Plumecord by name, so expect Discord to see it, also in its crash reports. Plumecord doesn't hide itself, doesn't touch those reports and doesn't get anyone past Discord's check for the new app.
 
 </details>
 

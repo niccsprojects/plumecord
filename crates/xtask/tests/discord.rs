@@ -280,8 +280,8 @@ fn reads_the_published_release_and_its_signed_list() {
         &release.manifest,
         &release.minisig,
         &release.trust,
-        |asset| {
-            assert_eq!(asset, DISCORD_BUILDS);
+        |asset, _| {
+            assert_eq!(asset.path.as_str(), DISCORD_BUILDS);
             Ok(release.builds.clone())
         },
     )
@@ -290,21 +290,24 @@ fn reads_the_published_release_and_its_signed_list() {
 
     let mut more = builds();
     more.stable.push(version("2.0.101989"));
-    let tampered = read_release(&release.manifest, &release.minisig, &release.trust, |_| {
-        Ok(more.to_json())
-    });
+    let tampered = read_release(
+        &release.manifest,
+        &release.minisig,
+        &release.trust,
+        |_, _| Ok(more.to_json()),
+    );
     assert!(matches!(tampered, Err(XtaskError::Discord(_))));
 
     let stranger = published(None).trust;
     assert!(
-        read_release(&release.manifest, &release.minisig, &stranger, |_| Ok(
+        read_release(&release.manifest, &release.minisig, &stranger, |_, _| Ok(
             Vec::new()
         ))
         .is_err()
     );
 
     let bare = published(None);
-    let current = read_release(&bare.manifest, &bare.minisig, &bare.trust, |_| {
+    let current = read_release(&bare.manifest, &bare.minisig, &bare.trust, |_, _| {
         panic!("a release without the list fetches no list")
     })
     .unwrap();
@@ -448,7 +451,7 @@ fn every_workflow_job_waits_for_the_owner_switch() {
             "${{ env.WORK }}/plan.json",
             "${{ env.WORK }}/report.md",
             "${{ env.WORK }}/dist/release/",
-            "${{ env.WORK }}/dist/Plumecord-*-source.zip",
+            "${{ env.WORK }}/dist/source-*.zip",
         ]
     );
     let secrets: Vec<&str> = workflow

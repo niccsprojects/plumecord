@@ -407,13 +407,11 @@ pub fn carry(
     specs: Option<&Specs>,
 ) -> Result<(String, Chosen), Skip> {
     let rule = rule.ok_or(Skip::NoSetting)?;
-    let kind = match (&rule.to, specs) {
-        (Some(to), Some(specs)) => Some(
-            specs
-                .get(backing)
-                .and_then(|keys| keys.get(to))
-                .ok_or(Skip::NoSetting)?,
-        ),
+    let declared = specs
+        .and_then(|specs| specs.get(backing))
+        .filter(|kinds| !kinds.is_empty());
+    let kind = match (&rule.to, declared) {
+        (Some(to), Some(kinds)) => Some(kinds.get(to).ok_or(Skip::NoSetting)?),
         _ => None,
     };
     let chosen = convert(rule, value, kind)?;

@@ -1,0 +1,210 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, like 0.1.0-beta.57
+        type: string
+        required: true
+      serial:
+        description: Serial, higher than the last one
+        type: string
+        required: true
+      notes:
+        description: What is new, one line for each point
+        type: string
+        required: true
+      channels:
+        description: Discord channels whose newest build has to work
+        type: string
+        default: stable
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 150
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    env:
+      LLVM: 23.1.7
+      LLVM_SHA256: 3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0
+      BINARYEN: version_134.a
+      BINARYEN_SHA256: ef0abc38c2ff255e767709ee8796597bfb728f3eb5715eed9041b6398ac7ed16
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: Put clang-cl and wasm-opt on PATH
+        run: |
+          function Get-Tool($url, $hash, $what) {
+            $archive = "$env:RUNNER_TEMP\$(Split-Path $url -Leaf)"
+            Invoke-WebRequest $url -OutFile $archive
+            if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw "$url has another checksum" }
+            & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $env:RUNNER_TEMP $what
+            if ($LASTEXITCODE) { throw "$archive does not open" }
+            Remove-Item $archive
+          }
+          $llvm = "clang+llvm-$env:LLVM-x86_64-pc-windows-msvc"
+          Get-Tool "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM/$llvm.tar.xz" $env:LLVM_SHA256 "$llvm/bin/clang*.exe", "$llvm/lib/clang"
+          Get-Tool "https://github.com/WebAssembly/binaryen/releases/download/$env:BINARYEN/binaryen-$env:BINARYEN-x86_64-windows.tar.gz" $env:BINARYEN_SHA256 "binaryen-$env:BINARYEN/bin"
+          foreach ($dir in "$llvm\bin", "binaryen-$env:BINARYEN\bin") {
+            "$env:RUNNER_TEMP\$dir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+      - run: rustup toolchain install
+      - name: Say what builds this release
+        run: |
+          clang-cl --version
+          wasm-opt --version
+          Get-PSDrive C | Format-Table Used, Free
+      - name: Build the release for the newest Discord
+        env:
+          VERSION: ${{ inputs.version }}
+          SERIAL: ${{ inputs.serial }}
+          CHANNELS: ${{ inputs.channels }}
+        run: cargo xtask runner build --version "$env:VERSION" --serial "$env:SERIAL" --channel "$env:CHANNELS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built
+          path: |
+            dist/release/
+            dist/source-*.zip
+            dist/commit.txt
+            dist/install.ps1
+            dist/xtask.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  attest:
+    needs: build
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: built
+          path: built
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            built/release/*
+            built/source-*.zip
+            built/install.ps1
+            built/xtask.exe
+
+  sign:
+    needs: [build, attest]
+    timeout-minutes: 15
+    runs-on: windows-2025
+    environment: release
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    outputs:
+      signature: ${{ steps.sign.outputs.signature }}
+      step: ${{ steps.sign.outputs.step }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Get the files and check that this run built them
+        run: |
+          gh run download $env:GITHUB_RUN_ID -n built -D built
+          if ($LASTEXITCODE) { throw 'the files did not arrive' }
+          foreach ($file in 'built\xtask.exe', 'built\release\manifest.json') {
+            gh attestation verify $file --repo $env:GH_REPO --signer-workflow "$env:GH_REPO/.github/workflows/release.yml" --source-ref refs/heads/main --source-digest $env:GITHUB_SHA --deny-self-hosted-runners
+            if ($LASTEXITCODE) { throw "$file is not from this commit" }
+          }
+      - name: Sign the manifest
+        id: sign
+        env:
+          GH_TOKEN: ''
+          GIVEN: ${{ vars.MANIFEST_SIGNATURE }}
+          STEP: ${{ vars.STEP_SIGNATURE }}
+          CI_KEY: ${{ secrets.PLUMECORD_CI_KEY }}
+          CI_KEY_PASSWORD: ${{ secrets.PLUMECORD_CI_KEY_PASSWORD }}
+        run: |
+          $manifest = 'built\release\manifest.json'
+          $files = "$env:RUNNER_TEMP\signing"
+          $null = New-Item -ItemType Directory -Path $files
+          try {
+            if ($env:GIVEN) {
+              [IO.File]::WriteAllText("$files\given", $env:GIVEN)
+              built\xtask.exe runner sign --manifest $manifest --given "$files\given"
+            } else {
+              if (-not $env:CI_KEY -or -not $env:CI_KEY_PASSWORD) { throw 'the environment release holds no CI key' }
+              [IO.File]::WriteAllText("$files\key", $env:CI_KEY.Trim() + "`n")
+              [IO.File]::WriteAllText("$files\password", $env:CI_KEY_PASSWORD)
+              built\xtask.exe runner sign --manifest $manifest --key "$files\key" --password-file "$files\password"
+            }
+            if ($LASTEXITCODE) { throw 'nothing was signed' }
+          } finally {
+            Remove-Item -LiteralPath $files -Recurse -Force
+          }
+          $signature = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$manifest.minisig"))
+          "signature=$signature" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $step = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$env:STEP"))
+          "step=$step" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  publish:
+    needs: sign
+    timeout-minutes: 45
+    runs-on: windows-2025
+    permissions:
+      actions: read
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Get the files and pack the setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+          SIGNATURE: ${{ needs.sign.outputs.signature }}
+          STEP: ${{ needs.sign.outputs.step }}
+        run: |
+          gh run download $env:GITHUB_RUN_ID -n built -D built
+          if ($LASTEXITCODE) { throw 'the files did not arrive' }
+          foreach ($file in Get-Item built\xtask.exe, built\install.ps1, built\source-*.zip, built\release\manifest.json) {
+            gh attestation verify $file --repo $env:GH_REPO --signer-workflow "$env:GH_REPO/.github/workflows/release.yml" --source-ref refs/heads/main --source-digest $env:GITHUB_SHA --deny-self-hosted-runners
+            if ($LASTEXITCODE) { throw "$file is not from this commit" }
+          }
+          [IO.File]::WriteAllBytes("$PWD\built\release\manifest.json.minisig", [Convert]::FromBase64String($env:SIGNATURE))
+          [IO.File]::WriteAllText("$PWD\notes", $env:NOTES)
+          $step = @()
+          if ($env:STEP) {
+            [IO.File]::WriteAllBytes("$PWD\step-signature", [Convert]::FromBase64String($env:STEP))
+            $step = '--step-signature', 'step-signature'
+          }
+          built\xtask.exe runner pack --dist built --notes notes --commit $env:GITHUB_SHA --run $env:GITHUB_RUN_ID @step
+          if ($LASTEXITCODE) { throw 'the setup could not be packed' }
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            built/Plumecord-Setup.exe
+            built/SHA256SUMS.txt
+            built/update-*.pack
+            built/update.json.minisig
+      - name: Try the update and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          built\xtask.exe runner publish --dist built --notes notes --commit $env:GITHUB_SHA --run $env:GITHUB_RUN_ID
+          if ($LASTEXITCODE) { throw 'nothing was published' }

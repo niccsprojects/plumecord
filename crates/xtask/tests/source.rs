@@ -89,7 +89,7 @@ fn the_source_archive_holds_the_patched_engine_and_nothing_private() {
     commit(&tree, &[("patched.rs", "changed\n")]);
     let version = Version::new(0, 1, 0);
     let zip = write_archive(&root, &tree, &head, &version, dir.path()).unwrap();
-    assert_eq!(zip.file_name().unwrap(), "Plumecord-0.1.0-source.zip");
+    assert_eq!(zip.file_name().unwrap(), "source-0.1.0.zip");
     let files: BTreeSet<String> = listed(&zip)
         .into_iter()
         .filter(|name| !name.ends_with('/'))
@@ -154,7 +154,7 @@ fn the_source_note_names_the_licence_of_every_part() {
     assert!(engine.contains("plugins/quick-delete.wasm"), "{text}");
     assert!(!engine.contains("member-count"), "{text}");
     assert!(own.contains("plugins/message-logger.wasm"), "{text}");
-    assert!(own.contains("Plumecord-0.1.0-source.zip"), "{text}");
+    assert!(own.contains("source-0.1.0.zip"), "{text}");
     assert!(own.contains("THIRD-PARTY.txt"), "{text}");
     assert!(
         own.contains("https://github.com/niccsprojects/plumecord/releases/tag/v0.1.0"),

@@ -6,6 +6,7 @@
     $keys = @(
         'RWSlMOtKo1MPX1w4ApCv6x0M79yMPFM/i+z0xmrqU4wvlVNX2d9qUpZ8'
         'RWSzarVD0KfhqWJwAPo2/gpEIwo/pvSPLK1u8VHYguDA22yalB1fZdJP'
+        'RWTcGIMkFwzlyZJKsv+2RUvj3l0pybfFTZLVBjnj+4TypZMYZ5C7Bbjv'
     )
     if ($env:PLUMECORD_RELEASES) { $releases = $env:PLUMECORD_RELEASES.TrimEnd('/') }
     $checkOnly = $env:PLUMECORD_CHECK_ONLY -eq '1'
@@ -201,8 +202,8 @@
         Write-Host 'Plumecord' -ForegroundColor Cyan
         Write-Host 'This downloads the setup from GitHub, checks it and opens it.'
         Write-Host ''
-        $manifestFile = Get-Asset 'latest/download' 'manifest.json' $folder
-        $signatureFile = Get-Asset 'latest/download' 'manifest.json.minisig' $folder
+        $manifestFile = Get-Asset 'latest/download' 'update.json' $folder
+        $signatureFile = Get-Asset 'latest/download' 'update.json.minisig' $folder
         if (-not (Test-Signed $manifestFile $signatureFile)) {
             Stop-Install "The signature of this release is not right, so nothing was opened.`nTry again in a few minutes. If it stays like this, tell us at https://github.com/niccsprojects/plumecord/issues"
         }

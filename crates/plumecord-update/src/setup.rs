@@ -57,15 +57,48 @@ fn take(from: &[u8]) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(len)
 }
 
-fn stored<'a>(exe: &[u8], from: &'a [u8]) -> Option<(Vec<u8>, &'a [u8])> {
-    let (&kind, rest) = from.split_first()?;
+enum Stored<'a> {
+    SameAsExe,
+    Deflated { len: u64, bytes: &'a [u8] },
+}
+
+impl Stored<'_> {
+    fn unpacked(&self, exe: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::SameAsExe => Some(exe.to_vec()),
+            Self::Deflated { len, bytes } => inflate(bytes, *len),
+        }
+    }
+
+    const fn len(&self, exe: &[u8]) -> u64 {
+        match self {
+            Self::SameAsExe => exe.len() as u64,
+            Self::Deflated { len, .. } => *len,
+        }
+    }
+}
+
+fn opened(file: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (body, trailer) = file.split_at_checked(file.len().checked_sub(TRAILER)?)?;
+    let (start, magic) = trailer.split_at(8);
+    if magic != MAGIC {
+        return None;
+    }
+    let start = usize::try_from(u64::from_le_bytes(start.try_into().ok()?)).ok()?;
+    body.split_at_checked(start)
+}
+
+fn next(from: &[u8]) -> Option<(&str, Stored<'_>, &[u8])> {
+    let (name, rest) = take(from)?;
+    let name = std::str::from_utf8(name).ok()?;
+    let (&kind, rest) = rest.split_first()?;
     match kind {
-        SAME_AS_EXE => Some((exe.to_vec(), rest)),
+        SAME_AS_EXE => Some((name, Stored::SameAsExe, rest)),
         DEFLATED => {
             let (len, rest) = rest.split_at_checked(8)?;
-            let (bytes, rest) = take(rest)?;
             let len = u64::from_le_bytes(len.try_into().ok()?);
-            Some((inflate(bytes, len)?, rest))
+            let (bytes, rest) = take(rest)?;
+            Some((name, Stored::Deflated { len, bytes }, rest))
         }
         _ => None,
     }
@@ -73,19 +106,31 @@ fn stored<'a>(exe: &[u8], from: &'a [u8]) -> Option<(Vec<u8>, &'a [u8])> {
 
 #[must_use]
 pub fn unpack(file: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
-    let (body, trailer) = file.split_at_checked(file.len().checked_sub(TRAILER)?)?;
-    let (start, magic) = trailer.split_at(8);
-    if magic != MAGIC {
-        return None;
-    }
-    let start = usize::try_from(u64::from_le_bytes(start.try_into().ok()?)).ok()?;
-    let (exe, mut rest) = body.split_at_checked(start)?;
+    let (exe, mut rest) = opened(file)?;
     let mut assets = BTreeMap::new();
     while !rest.is_empty() {
-        let (name, tail) = take(rest)?;
-        let (bytes, tail) = stored(exe, tail)?;
-        assets.insert(String::from_utf8(name.to_vec()).ok()?, bytes);
+        let (name, stored, tail) = next(rest)?;
+        assets.insert(name.to_owned(), stored.unpacked(exe)?);
         rest = tail;
     }
     Some(assets)
+}
+
+pub(crate) fn find(
+    file: &[u8],
+    wanted: &mut dyn FnMut(&str) -> Option<u64>,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let Some((exe, mut rest)) = opened(file) else {
+        return found;
+    };
+    while let Some((name, stored, tail)) = next(rest) {
+        if wanted(name) == Some(stored.len(exe))
+            && let Some(bytes) = stored.unpacked(exe)
+        {
+            found.insert(name.to_owned(), bytes);
+        }
+        rest = tail;
+    }
+    found
 }

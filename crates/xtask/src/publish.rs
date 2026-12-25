@@ -9,17 +9,20 @@ use std::time::Duration;
 
 use clap::Args;
 use plumecord_update::{
-    Channel, Decision, DiscordBuilds, InstallState, Manifest, Sha256Hex, TrustStore, UpdateError,
-    apply_key_changes, asset_name, decide, setup, stage, verify_file, verify_manifest,
+    APP_PACK, Channel, Decision, DiscordBuilds, InstallState, Manifest, PACKS, Sha256Hex,
+    TrustStore, UpdateError, apply_key_changes, asset_name, decide, fetch_files, pack_files,
+    pack_of, published_name, setup, stage, verify_file, verify_manifest,
 };
-use semver::Version;
+use semver::{BuildMetadata, Version};
 
 use crate::compat::{LAUNCHER, read_published};
-use crate::discord::run_bounded;
+use crate::discord::{published_file, run_bounded};
 use crate::dist::{clean_commit, dist, reset};
 use crate::gate::{gate, passed_for};
 use crate::release::{SETUP_NAME, build_setup, review, sign_command, verify_signed};
+use crate::runner::first_keys;
 use crate::source::{REPOSITORY, archive_name};
+use crate::step;
 use crate::sunbird::{io_err, root};
 use crate::{DistArgs, GateArgs, SignArgs, XtaskError};
 
@@ -111,12 +114,41 @@ pub struct Bundle {
     pub files: Vec<PathBuf>,
     pub setup_hash: String,
     pub page: PathBuf,
+    pub launcher: PathBuf,
+    pub step: Option<Manifest>,
 }
 
 impl Bundle {
     #[must_use]
     pub fn file(&self, name: &str) -> Option<&PathBuf> {
         self.files.iter().find(|path| name_of(path) == name)
+    }
+}
+
+fn packs(release: &Path, manifest: &Manifest) -> Result<BTreeMap<String, Vec<u8>>, XtaskError> {
+    let mut packs = BTreeMap::new();
+    let mut whole = BTreeMap::new();
+    for pack in PACKS {
+        let mut files = BTreeMap::new();
+        for entry in &manifest.files {
+            if pack_of(&entry.path) == pack {
+                let name = asset_name(&entry.path);
+                files.insert(name.clone(), read(&release.join(name))?);
+            }
+        }
+        packs.insert(pack.to_owned(), pack_files(&files));
+        whole.extend(files);
+    }
+    let again = fetch_files(&manifest.files, &manifest.files, &mut |name, _| {
+        packs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    });
+    if again.is_ok_and(|again| again == whole) {
+        Ok(packs)
+    } else {
+        Err(fail("the packs do not open again"))
     }
 }
 
@@ -149,13 +181,34 @@ pub fn bundle(dist: &Path, script: &[u8], trust: &TrustStore) -> Result<Bundle, 
     let sums_path = dist.join(SUMS);
     write(&sums_path, sums)?;
     files.push(sums_path);
-    files.extend(
-        manifest
-            .files
-            .iter()
-            .map(|entry| release.join(asset_name(&entry.path))),
-    );
-    files.extend([manifest_path, release.join(SIGNATURE)]);
+    let old = dist.join(step::STEP);
+    let step = if old.is_dir() {
+        files.extend(step::FILES.map(|name| old.join(name)));
+        Some(step::open(&old, trust)?)
+    } else {
+        None
+    };
+    if step
+        .as_ref()
+        .is_some_and(|step| step.serial >= manifest.serial || step.version > manifest.version)
+    {
+        return Err(fail(format!(
+            "{} serial {} has to be higher than the step for older versions, serial {}",
+            manifest.version,
+            manifest.serial,
+            step::SERIAL
+        )));
+    }
+    for (name, bytes) in packs(&release, &manifest)? {
+        let path = dist.join(name);
+        write(&path, bytes)?;
+        files.push(path);
+    }
+    for name in [MANIFEST, SIGNATURE] {
+        let path = dist.join(published_name(name));
+        write(&path, read(&release.join(name))?)?;
+        files.push(path);
+    }
     let mut names: Vec<String> = files.iter().map(|path| name_of(path)).collect();
     names.sort();
     names.dedup();
@@ -168,6 +221,8 @@ pub fn bundle(dist: &Path, script: &[u8], trust: &TrustStore) -> Result<Bundle, 
         files,
         setup_hash,
         page: dist.join(PAGE),
+        launcher: release.join(LAUNCHER),
+        step,
     })
 }
 
@@ -175,7 +230,7 @@ fn escaped(tag: &str) -> String {
     tag.replace('+', "%2B")
 }
 
-fn works_with(builds: &DiscordBuilds) -> String {
+pub(crate) fn works_with(builds: &DiscordBuilds) -> String {
     let channels = [
         ("Stable", &builds.stable),
         ("PTB", &builds.ptb),
@@ -197,12 +252,7 @@ fn works_with(builds: &DiscordBuilds) -> String {
 }
 
 #[must_use]
-pub fn page(
-    bundle: &Bundle,
-    builds: &DiscordBuilds,
-    commit: Option<&str>,
-    news: &[String],
-) -> String {
+pub fn page(bundle: &Bundle, builds: &DiscordBuilds, built: &str, news: &[String]) -> String {
     let link = format!(
         "{REPOSITORY}/releases/download/{}/{SETUP_NAME}",
         escaped(&bundle.tag)
@@ -211,9 +261,16 @@ pub fn page(
     let source = if bundle.file(&archive).is_some() {
         format!("`{archive}` is the source code.")
     } else {
-        "`SOURCE.txt` says where the source code is.".to_owned()
+        let mut version = bundle.manifest.version.clone();
+        version.build = BuildMetadata::EMPTY;
+        format!("The source code is with [{version}]({REPOSITORY}/releases/tag/v{version}).")
     };
-    let built = commit.map_or_else(String::new, |commit| format!("Built from commit {commit}."));
+    let step = bundle.step.as_ref().map_or_else(String::new, |step| {
+        format!(
+            "`{LAUNCHER}` and `{MANIFEST}` are only there so that {} can update. ",
+            step.version
+        )
+    });
     let news = news.iter().fold(String::new(), |mut out, line| {
         let _ = writeln!(out, "- {line}");
         out
@@ -221,7 +278,7 @@ pub fn page(
     format!(
         "### [Download for Windows]({link})\n\
          \n\
-         Already using Plumecord? It updates itself, so there's nothing to do.\n\
+         That's the only file you need. Already using Plumecord? It updates itself, so there's nothing to do.\n\
          \n\
          > [!IMPORTANT]\n\
          > Needs Discord's new app, Phoenix. To check, search for `Phoenix` in Discord's User Settings. If nothing shows up, [Discord hasn't opened it for your account yet]({PHOENIX}).\n\
@@ -232,7 +289,7 @@ pub fn page(
          \n\
          ## Install\n\
          \n\
-         1. Download the setup with the link above\n\
+         1. Click the link above. If your browser holds the file back, open its list of downloads and choose to keep the file. In Edge that's the three dots, **Keep**, **Show more** and **Keep anyway**\n\
          2. Open it. If a blue Windows window says it protected your PC, click **More info**, then **Run anyway**. Windows shows it because the setup has no paid certificate\n\
          3. Read the note in the setup and click **Install**\n\
          \n\
@@ -255,7 +312,7 @@ pub fn page(
          <details>\n\
          <summary>What are the other files?</summary>\n\
          \n\
-         You only need `{SETUP_NAME}`. Plumecord loads the others itself when it updates. {source}\n\
+         {step}{source} Plumecord loads the rest itself when it updates.\n\
          \n\
          {}{built}\n\
          \n\
@@ -395,7 +452,12 @@ fn load(home: &Path, trust: &TrustStore) -> Result<InstallState, XtaskError> {
     }
 }
 
-fn install(release: &Path, home: &Path, trust: &TrustStore) -> Result<Version, XtaskError> {
+pub fn install(
+    release: &Path,
+    home: &Path,
+    trust: &TrustStore,
+    first: &TrustStore,
+) -> Result<Version, XtaskError> {
     let published = read_published(release, trust)?;
     for entry in &published.manifest.files {
         let to = at(home, entry.path.as_str());
@@ -404,32 +466,61 @@ fn install(release: &Path, home: &Path, trust: &TrustStore) -> Result<Version, X
         }
         write(&to, read(&release.join(asset_name(&entry.path)))?)?;
     }
-    let mut state = first_state(trust);
-    let signature = String::from_utf8_lossy(&read(&release.join(SIGNATURE))?).into_owned();
-    verify_manifest(&read(&release.join(MANIFEST))?, &signature, trust)
-        .and_then(|verified| apply_key_changes(&verified, &mut state))
-        .map_err(|err| fail(err.to_string()))?;
+    let keys = &published.manifest.keys;
+    let mut state = first_state(first);
+    state.trust = TrustStore::from_public_keys(
+        first
+            .keys()
+            .iter()
+            .filter(|key| !keys.revoke.contains(key.id()))
+            .map(|key| key.public_key().to_owned())
+            .chain(keys.add.iter().cloned()),
+    )
+    .map_err(|err| fail(err.to_string()))?;
     after(&published.manifest, &mut state);
     write(&home.join(STATE), serde_json::to_vec_pretty(&state)?)?;
     Ok(published.manifest.version)
 }
 
-pub fn follow(url: &str, home: &Path, trust: &TrustStore) -> Result<(), XtaskError> {
+pub fn follow(
+    url: &str,
+    home: &Path,
+    trust: &TrustStore,
+    from_packs: bool,
+) -> Result<(), XtaskError> {
     let refused = |err: UpdateError| fail(format!("the update is refused: {err}"));
     let get = |name: &str| fetch(&format!("{url}/latest/download/{name}"));
     let state = load(home, trust)?;
-    let manifest = get(MANIFEST).map_err(io_err(MANIFEST))?;
-    let signature = get(SIGNATURE).map_err(io_err(SIGNATURE))?;
+    let signed = |name| {
+        let name = if from_packs {
+            published_name(name)
+        } else {
+            name
+        };
+        get(name).map_err(io_err(name))
+    };
+    let (manifest, signature) = (signed(MANIFEST)?, signed(SIGNATURE)?);
     let signature = String::from_utf8_lossy(&signature);
     let verified = verify_manifest(&manifest, &signature, &state.trust).map_err(refused)?;
     let changed = match decide(&verified, &state).map_err(refused)? {
         Decision::UpToDate => Vec::new(),
         Decision::Update { changed, .. } => changed,
     };
+    let mut packed = if from_packs {
+        fetch_files(&changed, &verified.manifest().files, &mut |name, _| {
+            get(name)
+        })
+        .map_err(io_err("the packs"))?
+    } else {
+        BTreeMap::new()
+    };
     let staging = home.join("staging");
     let staged = stage(
         &changed,
-        &mut |entry| get(&asset_name(&entry.path)),
+        &mut |entry| {
+            let name = asset_name(&entry.path);
+            packed.remove(&name).map_or_else(|| get(&name), Ok)
+        },
         &staging,
     )
     .map_err(|err| fail(format!("the update stops: {err}")))?;
@@ -448,13 +539,16 @@ pub fn follow(url: &str, home: &Path, trust: &TrustStore) -> Result<(), XtaskErr
     Ok(())
 }
 
+fn names(launcher: &Path, text: &str) -> bool {
+    fs::read(launcher).is_ok_and(|bytes| {
+        bytes
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    })
+}
+
 fn knows_take_update(launcher: &Path) -> bool {
-    cfg!(windows)
-        && fs::read(launcher).is_ok_and(|bytes| {
-            bytes
-                .windows(TAKE_UPDATE.len())
-                .any(|part| part == TAKE_UPDATE.as_bytes())
-        })
+    cfg!(windows) && names(launcher, TAKE_UPDATE)
 }
 
 fn ask(launcher: &Path, url: &str, home: &Path) -> Result<String, XtaskError> {
@@ -500,7 +594,7 @@ fn take(
     trust: &TrustStore,
 ) -> Result<&'static str, XtaskError> {
     if !knows_take_update(launcher) {
-        follow(url, home, trust)?;
+        follow(url, home, trust, names(launcher, APP_PACK))?;
         whole(home, manifest, trust)?;
         return Ok("with the update code of this checkout, its launcher has no --take-update yet");
     }
@@ -522,26 +616,34 @@ pub fn try_updates(
     scratch: &Path,
     url: &str,
     trust: &TrustStore,
+    first: &TrustStore,
 ) -> Result<(), XtaskError> {
-    let launcher = bundle
-        .file(LAUNCHER)
-        .ok_or_else(|| fail(format!("the release has no {LAUNCHER}")))?;
     reset(scratch)?;
     let fresh = scratch.join("fresh");
     fs::create_dir_all(&fresh).map_err(io_err(fresh.display().to_string()))?;
-    let how = take(launcher, url, &fresh, &bundle.manifest, trust)?;
+    let how = take(&bundle.launcher, url, &fresh, &bundle.manifest, trust)?;
     println!("ok    a fresh install takes {}, {how}", bundle.tag);
     for (index, release) in previous.iter().enumerate() {
         let home = scratch.join(format!("previous-{index}"));
         fs::create_dir_all(&home).map_err(io_err(home.display().to_string()))?;
-        let version = install(release, &home, trust)?;
-        let how = take(&release.join(LAUNCHER), url, &home, &bundle.manifest, trust)?;
+        let version = install(release, &home, trust, first)?;
+        let mut launcher = release.join(LAUNCHER);
+        if let Some(step) = &bundle.step
+            && !names(&launcher, APP_PACK)
+        {
+            take(&launcher, url, &home, step, trust)?;
+            launcher = scratch.join(format!("step-{index}.exe"));
+            fs::copy(home.join(LAUNCHER), &launcher)
+                .map_err(io_err(launcher.display().to_string()))?;
+            println!("ok    {version} takes the launcher of the step and keeps its other files");
+        }
+        let how = take(&launcher, url, &home, &bundle.manifest, trust)?;
         println!("ok    {version} updates to {}, {how}", bundle.tag);
     }
     Ok(())
 }
 
-fn try_script(url: &str) -> Result<(), XtaskError> {
+pub fn try_script(url: &str) -> Result<(), XtaskError> {
     if !cfg!(windows) {
         println!("skip  {INSTALL} only runs on Windows");
         return Ok(());
@@ -835,14 +937,32 @@ pub fn release(args: &ReleaseArgs) -> Result<(), XtaskError> {
             archive_name(&manifest.version)
         )));
     }
+    if !args.first {
+        step::settle(&dist, step::CiKeys::pinned(), &trust, &mut published_file)?;
+    }
     let bundle = bundle(&dist, &script_of(&root, &commit)?, &trust)?;
     let builds: DiscordBuilds = serde_json::from_slice(&read(
         &dist.join("release").join(plumecord_update::DISCORD_BUILDS),
     )?)?;
-    write(&bundle.page, page(&bundle, &builds, Some(&commit), &news))?;
+    write(
+        &bundle.page,
+        page(
+            &bundle,
+            &builds,
+            &format!("Built from commit {commit}."),
+            &news,
+        ),
+    )?;
     let url = serve(&bundle)?;
     let scratch = dist.join("check");
-    try_updates(&bundle, &args.previous, &scratch, &url, &trust)?;
+    try_updates(
+        &bundle,
+        &args.previous,
+        &scratch,
+        &url,
+        &trust,
+        &first_keys(),
+    )?;
     try_script(&url)?;
     let _ = fs::remove_dir_all(&scratch);
     println!(

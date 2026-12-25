@@ -454,3 +454,44 @@ fn a_setting_never_written_keeps_what_the_old_mod_did() {
         "what was written stays, and what is off gets nothing"
     );
 }
+
+#[test]
+fn features_that_never_ran_take_their_settings_along() {
+    let index = repo_index();
+    let plugins = bundled_off(&index);
+    let never_ran: plumecord_import::Specs = plugins
+        .iter()
+        .map(|plugin| (plugin.name.clone(), std::collections::BTreeMap::new()))
+        .collect();
+    let every = parse(
+        Kind::Vencord,
+        Path::new("themes"),
+        br#"{ "plugins": {
+            "NewGuildSettings": { "enabled": true, "mobilePush": true },
+            "BlurNSFW": { "enabled": true, "blurAmount": 25 },
+            "MessageLogger": { "enabled": true, "ignoreBots": true, "deleteStyle": "overlay" }
+        } }"#,
+    )
+    .unwrap();
+    let plan = plan(
+        &every,
+        &Target {
+            index: &index,
+            plugins: &plugins,
+            specs: Some(&never_ran),
+        },
+    );
+    assert!(
+        plan.report
+            .iter()
+            .all(|section| section.title != "Settings not carried over"),
+        "{:?}",
+        plan.report
+    );
+    let file: Value =
+        serde_json::from_slice(&choices(b"{}", &plan, &BTreeSet::new(), &index)).unwrap();
+    assert_eq!(file["settings"]["new-guild-settings"]["mobilePush"], true);
+    assert_eq!(file["settings"]["blur-nsfw"]["blurAmount"], 25.0);
+    assert_eq!(file["settings"]["message-logger"]["ignoreBots"], true);
+    assert_eq!(file["settings"]["message-logger"]["deleteStyle"], "overlay");
+}

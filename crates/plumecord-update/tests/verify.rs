@@ -3,6 +3,7 @@ mod common;
 use std::sync::LazyLock;
 
 use common::{Signer, bytes, key_number, manifest, patch, patch_signature_number, signed, store};
+use plumecord_update::pinned::{CI, UNSET};
 use plumecord_update::{FileEntry, TrustStore, UpdateError, verify_file, verify_manifest};
 use proptest::prelude::*;
 use serde_json::json;
@@ -188,8 +189,9 @@ fn empty_store_trusts_nothing() {
 }
 
 #[test]
-fn pinned_store_holds_two_distinct_keys() {
-    assert_eq!(TrustStore::pinned().keys().len(), 2);
+fn pinned_store_holds_every_pinned_key_once() {
+    let keys = 2 + usize::from(CI != UNSET);
+    assert_eq!(TrustStore::pinned().keys().len(), keys);
 }
 
 #[test]

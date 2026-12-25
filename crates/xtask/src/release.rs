@@ -4,6 +4,7 @@ use std::io::{Cursor, Write};
 use std::path::{Component, Path, PathBuf};
 
 use minisign::{KeyAlgorithm, KeyPair, SecretKey};
+use plumecord_update::pinned::UNSET;
 use plumecord_update::{
     Channel, FileEntry, KeyChanges, KeyId, Manifest, SafePath, Sha256Hex, TrustStore, TrustedKey,
     asset_name, verify_manifest,
@@ -38,6 +39,20 @@ pub fn key_changes(add: &[PathBuf], revoke: &[PathBuf]) -> Result<KeyChanges, Xt
             .map(|p| trusted_from_file(p).map(|k| k.id().clone()))
             .collect::<Result<_, _>>()?,
     })
+}
+
+#[must_use]
+pub fn carry_keys(mut keys: KeyChanges, ci: &str, revoked: &[&str]) -> KeyChanges {
+    for id in revoked.iter().map(|key| KeyId::of(key)) {
+        if !keys.revoke.contains(&id) {
+            keys.revoke.push(id);
+        }
+    }
+    if ci != UNSET && !keys.add.iter().any(|key| key == ci) && !keys.revoke.contains(&KeyId::of(ci))
+    {
+        keys.add.push(ci.to_owned());
+    }
+    keys
 }
 
 fn is_manifest_artifact(name: &str) -> bool {
@@ -250,7 +265,7 @@ pub fn keygen_command(args: &KeygenArgs) -> Result<(), XtaskError> {
         println!("pub const CI: &str = \"{ci}\";");
         println!("\nKey id {}", KeyId::of(&ci));
         println!(
-            "Store ci.key as the secret PLUMECORD_CI_KEY and its password as PLUMECORD_CI_KEY_PASSWORD, then release once with the primary and --add-key {}",
+            "Store ci.key and its password as the secrets PLUMECORD_CI_KEY and PLUMECORD_CI_KEY_PASSWORD of the GitHub environment release, put the key from {} into CI in pinned.rs, and sign the first release that names it with the primary",
             args.out.join("ci.pub").display()
         );
         return Ok(());
@@ -337,17 +352,21 @@ pub fn summary(manifest: &Manifest) -> String {
     lines.join("\n")
 }
 
-pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
-    let reviewed = review(&args.manifest)?;
-    println!("{}", summary(&reviewed));
-    let password = match &args.password_file {
+pub(crate) fn secret(key: &Path, password_file: Option<&Path>) -> Result<SecretKey, XtaskError> {
+    let password = match password_file {
         Some(path) => fs::read_to_string(path)
             .map_err(io_err("reading password file"))?
             .trim_end_matches(['\r', '\n'])
             .to_owned(),
         None => rpassword::prompt_password("Key password: ").map_err(io_err("reading password"))?,
     };
-    let secret = SecretKey::from_file(&args.key, Some(password))?;
+    Ok(SecretKey::from_file(key, Some(password))?)
+}
+
+pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
+    let reviewed = review(&args.manifest)?;
+    println!("{}", summary(&reviewed));
+    let secret = secret(&args.key, args.password_file.as_deref())?;
     let sig = sign_manifest(&args.manifest, &secret)?;
     if review(&args.manifest)? != reviewed {
         let _ = fs::remove_file(&sig);

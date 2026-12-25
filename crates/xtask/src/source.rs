@@ -44,7 +44,7 @@ pub const PORTED: [&str; 25] = [
 
 #[must_use]
 pub fn archive_name(version: &Version) -> String {
-    format!("Plumecord-{version}-source.zip")
+    format!("source-{version}.zip")
 }
 
 #[must_use]

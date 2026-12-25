@@ -5,6 +5,7 @@ use std::process::Command;
 
 use plumecord_discovery::{DiscordChannel, PhoenixInstall, find_installs, installed_builds};
 use plumecord_manifest::{Backend, Index, Module, Source, Status, Upstream, build_index, parse};
+use plumecord_update::pinned::{CI, REVOKED};
 use plumecord_update::{DISCORD_BUILDS, DiscordBuilds, TrustStore, asset_name};
 use semver::Version;
 
@@ -17,7 +18,7 @@ use crate::module::{
 use crate::new_module::sunbird_plugin_grants;
 use crate::notices::{THIRD_PARTY, third_party};
 use crate::reach::implied;
-use crate::release::{build_manifest, key_changes, write_manifest};
+use crate::release::{build_manifest, carry_keys, key_changes, write_manifest};
 use crate::source::{SOURCE, source_text, write_archive};
 use crate::sunbird::{git, io_err, read_pin, root, themes_crate_is_known, with_patched_at};
 use crate::{DistArgs, XtaskError};
@@ -479,7 +480,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     if trust.keys().is_empty() {
         return Err(XtaskError::Unpinned);
     }
-    let keys = key_changes(&args.add_key, &args.revoke_key)?;
+    let keys = carry_keys(key_changes(&args.add_key, &args.revoke_key)?, CI, REVOKED);
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let commit = clean_commit(&root)?;
     println!("Building {} from commit {commit}", args.version);
