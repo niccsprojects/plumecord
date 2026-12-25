@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:26:40 +0100
+Subject: [PATCH 119/119] Find Discord where its installer put it
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/helper.rs |   4 +-
+ crates/inject/src/main.rs   | 129 +++++++++++++++++++++++++++++++++---
+ crates/inject/src/start.rs  |  64 ++++++++++++++++++
+ 3 files changed, 185 insertions(+), 12 deletions(-)
+
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index dee1e6f96..9f5ac3df5 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -67,6 +67,7 @@ use crate::{
+       conf_is,
+       conf_off,
+       conf_path,
++      discord_base,
+       has_module,
+       log,
+       message,
+@@ -348,7 +349,8 @@ pub fn asks_first(home: &Path, exe: &Path) -> bool {
+ 
+ impl Helper<'_> {
+    fn install(&self) -> Option<PhoenixInstall> {
+-      pick(self.local, self.home, saved_root(self.home).as_deref())
++      let local = discord_base(self.local, self.home, None);
++      pick(&local, self.home, saved_root(self.home).as_deref())
+    }
+ 
+    fn others(&self, image: &Path, pid: u32) -> (bool, bool) {
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index d33ef1ef9..1ba3b686a 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -227,6 +227,7 @@ mod windows {
+          size: *mut u32,
+       ) -> i32;
+       fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
++      fn ProcessIdToSessionId(process_id: u32, session: *mut u32) -> i32;
+    }
+ 
+    #[link(name = "user32")]
+@@ -370,6 +371,89 @@ mod windows {
+    /// Every running process of `exe`, opened to end it: Discord's main
+    /// process and its helpers. In a channel install that includes an older
+    /// build still running, which a second start would hand off to.
++   fn open_installs() -> Vec<PhoenixInstall> {
++      const LOOK: u32 = 0x1000;
++      let session = |pid: u32| {
++         let mut session = 0;
++         // SAFETY: a live slot.
++         (unsafe { ProcessIdToSessionId(pid, &raw mut session) } != 0).then_some(session)
++      };
++      let own = session(std::process::id());
++      // SAFETY: a process snapshot of the whole system.
++      let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
++      if snapshot as isize == -1 {
++         return Vec::new();
++      }
++      let mut entry = [0u64; 71];
++      entry[0] = 568;
++      let mut found: Vec<PhoenixInstall> = Vec::new();
++      // SAFETY: `entry` is a 568-byte `PROCESSENTRY32W` with its size set.
++      let mut more = unsafe { Process32FirstW(snapshot, entry.as_mut_ptr().cast()) } != 0;
++      while more {
++         let bytes: &[u8] = as_bytes(&entry);
++         let pid = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
++         let name = entry_text(bytes, 44).to_string_lossy().to_ascii_lowercase();
++         if name.starts_with("discord") && session(pid) == own {
++            // SAFETY: opens by pid, checked for null below.
++            let process = unsafe { OpenProcess(LOOK, 0, pid) };
++            if !process.is_null() {
++               let mut path = [0u16; 1024];
++               let mut len = 1024;
++               // SAFETY: `path` holds `len` units, and the handle is closed once.
++               let named = unsafe {
++                  let named =
++                     QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len);
++                  CloseHandle(process);
++                  named
++               } != 0;
++               let path = PathBuf::from(OsString::from_wide(&path[..len as usize]));
++               let install = plumecord_discovery::install_of(&path)
++                  .filter(|install| named && !found.contains(install) && trusted(&install.exe));
++               found.extend(install);
++            }
++         }
++         // SAFETY: as above.
++         more = unsafe { Process32NextW(snapshot, entry.as_mut_ptr().cast()) } != 0;
++      }
++      // SAFETY: the snapshot is closed once.
++      unsafe { CloseHandle(snapshot) };
++      found
++   }
++
++   fn program_data() -> Option<PathBuf> {
++      env::var_os("ProgramData").filter(|dir| !dir.is_empty()).map(PathBuf::from)
++   }
++
++   fn trusted(exe: &Path) -> bool {
++      let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
++      let shared = program_data().is_some_and(|dir| lower(exe).starts_with(lower(&dir)));
++      !shared || crate::start::owned(exe)
++   }
++
++   fn places(local: &Path) -> Vec<PathBuf> {
++      let shared = program_data()
++         .zip(env::var_os("USERNAME").filter(|user| !user.is_empty()))
++         .map(|(dir, user)| dir.join(user));
++      let mut places = vec![local.to_path_buf()];
++      for place in shared.into_iter().chain(plumecord_discovery::noted_places(&Hkcu)) {
++         let sound = plumecord_discovery::find_installs(&place)
++            .iter()
++            .all(|install| trusted(&install.exe));
++         if sound && !places.contains(&place) {
++            places.push(place);
++         }
++      }
++      places
++   }
++
++   pub fn discord_base(local: &Path, home: &Path, asked: Option<&Path>) -> PathBuf {
++      let chosen = asked
++         .map(Path::to_path_buf)
++         .or_else(|| env::var_os(DISCORD_VAR).filter(|dir| !dir.is_empty()).map(PathBuf::from))
++         .or_else(|| saved_root(home));
++      plumecord_discovery::base(&places(local), chosen.as_deref(), &open_installs())
++   }
++
+    pub fn running(exe: &Path) -> Vec<(Handle, u32)> {
+       let name = exe.file_name().unwrap_or_default();
+       let want = exe.as_os_str().to_string_lossy().to_lowercase();
+@@ -858,7 +942,16 @@ mod windows {
+          || old_app::any_blocker(local),
+          |used| old_app::blocker(&used.root),
+       );
+-      let text = old_app::needs_phoenix(local, blocker, args.is_none());
++      let mut places = places(home.parent().unwrap_or(local));
++      if !places.iter().any(|place| place == local) {
++         places.push(local.to_path_buf());
++      }
++      let found = old_app::found(&places);
++      log(home, &found);
++      let text = format!(
++         "{}\n\n{found}",
++         old_app::needs_phoenix(local, blocker, args.is_none())
++      );
+       match setup_window::note(
+          old_app::NEEDS_PHOENIX_TITLE,
+          &text,
+@@ -911,7 +1004,12 @@ mod windows {
+          .map(Path::to_owned)
+          .or(var)
+          .or_else(|| saved_root(home));
+-      let Some(install) = pick(local, home, chosen.as_deref()) else {
++      let open = || {
++         let asks = !quiet && used(local, home, chosen.as_deref()).is_none();
++         let open = if asks { open_installs() } else { Vec::new() };
++         open.into_iter().min_by_key(|install| install.channel)
++      };
++      let Some(install) = pick(local, home, chosen.as_deref()).or_else(open) else {
+          let args = (!installing).then_some(args);
+          without_phoenix(local, home, chosen.as_deref(), args, login, quiet);
+       };
+@@ -966,8 +1064,10 @@ mod windows {
+       started
+    }
+ 
+-   const RAISED: &str = "Start Plumecord without administrator rights, it doesn't need them.\n\nIf you \
+-                         came here from PowerShell, open a normal one and run the line again.";
++   const RAISED: &str = "Plumecord was started as administrator. It doesn't need that, so nothing \
++                         was changed.\n\nOpen it again with a normal double-click. If you came here \
++                         from PowerShell, close it, open a new one from the Start menu without \
++                         \"Run as administrator\" and run the line again.";
+ 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Refusal {
+@@ -1021,7 +1121,7 @@ mod windows {
+          return crate::helper::run(&local, &home, args.any(|arg| arg == LOGIN_ARG));
+       }
+       if args.next_if(|arg| arg == UPDATE_CHECK_ARG).is_some() {
+-         update_check(&local, &home);
++         update_check(&discord_base(&local, &home, None), &home);
+          return Ok(());
+       }
+       if args.next_if(|arg| arg == SHORTCUTS_ARG).is_some() {
+@@ -1033,6 +1133,7 @@ mod windows {
+       let login = args.next_if(|arg| arg == LOGIN_ARG).is_some();
+       let check = args.next_if(|arg| arg == hold::SUPPORT_CHECK_ARG).is_some();
+       let asked_app = discord_arg(&mut args)?;
++      let local = discord_base(&local, &home, asked_app.as_deref());
+       let asked = no_inject(&mut args);
+       if args.peek().is_some_and(|arg| arg == UNINSTALL_ARG) {
+          return uninstall(&local, &home);
+@@ -1124,7 +1225,8 @@ mod windows {
+          let Some(mut prepared) = prepared else {
+             return Ok(());
+          };
+-         let builds = plumecord_discovery::installed_builds(&phoenix);
++         let mut builds = plumecord_discovery::installed_builds(&phoenix);
++         builds.retain(|build| trusted(&build.exe));
+          let (mut plan, latest, mut moved_off) =
+             plan_hold(&home, &conf, &phoenix, &builds, unix_now(), || {
+                feed?
+@@ -2276,11 +2378,16 @@ mod windows {
+                        stays either way.";
+ 
+    fn own_data(local: &Path, home: &Path) -> Vec<PathBuf> {
+-      let mut data: Vec<PathBuf> = plumecord_discovery::data_dirs(local)
+-         .iter()
+-         .map(|dir| dir.join(DATA))
+-         .filter(|dir| dir.is_dir())
+-         .chain(plumecord_discovery::set_aside_dirs(local, DATA))
++      let mut data: Vec<PathBuf> = [Some(local), home.parent()]
++         .into_iter()
++         .flatten()
++         .flat_map(|place| {
++            plumecord_discovery::data_dirs(place)
++               .into_iter()
++               .map(|dir| dir.join(DATA))
++               .filter(|dir| dir.is_dir())
++               .chain(plumecord_discovery::set_aside_dirs(place, DATA))
++         })
+          .filter(|dir| !dir.starts_with(home))
+          .collect();
+       data.sort();
+diff --git a/crates/inject/src/start.rs b/crates/inject/src/start.rs
+index b96c9393f..17de54161 100644
+--- a/crates/inject/src/start.rs
++++ b/crates/inject/src/start.rs
+@@ -3,6 +3,7 @@ use std::{
+       OsStr,
+       c_void,
+    },
++   os::windows::ffi::OsStrExt as _,
+    path::Path,
+    time::{
+       Duration,
+@@ -53,10 +54,23 @@ unsafe extern "system" {
+    fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+    fn GetCurrentProcess() -> Handle;
+    fn CloseHandle(handle: Handle) -> i32;
++   fn LocalFree(memory: *mut c_void) -> *mut c_void;
+ }
+ 
+ #[link(name = "advapi32")]
+ unsafe extern "system" {
++   fn GetNamedSecurityInfoW(
++      name: *const u16,
++      kind: i32,
++      what: u32,
++      owner: *mut *mut c_void,
++      group: *mut *mut c_void,
++      dacl: *mut *mut c_void,
++      sacl: *mut *mut c_void,
++      descriptor: *mut *mut c_void,
++   ) -> u32;
++   fn EqualSid(a: *const c_void, b: *const c_void) -> i32;
++   fn IsWellKnownSid(sid: *const c_void, kind: i32) -> i32;
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(
+       token: Handle,
+@@ -104,6 +118,46 @@ pub fn raised() -> bool {
+    ask_token(TOKEN_ELEVATION_TYPE, &mut kind) && kind == [RAISED]
+ }
+ 
++pub fn owned(path: &Path) -> bool {
++   const FILE: i32 = 1;
++   const OWNER: u32 = 1;
++   const TOKEN_USER: i32 = 1;
++   const SYSTEM: i32 = 22;
++   const ADMINISTRATORS: i32 = 26;
++
++   let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
++   let (mut owner, mut descriptor) = (std::ptr::null_mut(), std::ptr::null_mut());
++   // SAFETY: the name is NUL-terminated, and the slots outlive the call.
++   let failed = unsafe {
++      GetNamedSecurityInfoW(
++         name.as_ptr(),
++         FILE,
++         OWNER,
++         &raw mut owner,
++         std::ptr::null_mut(),
++         std::ptr::null_mut(),
++         std::ptr::null_mut(),
++         &raw mut descriptor,
++      )
++   };
++   if failed != 0 {
++      return false;
++   }
++   let mut user = [0_u64; 16];
++   let known = ask_token(TOKEN_USER, &mut user);
++   let user = std::ptr::with_exposed_provenance::<c_void>(usize::try_from(user[0]).unwrap_or(0));
++   // SAFETY: `owner` points into `descriptor`, freed after the last use, and
++   // `user` at the id Windows put behind it in the same buffer.
++   unsafe {
++      let ours = !owner.is_null()
++         && (known && EqualSid(owner, user) != 0
++            || IsWellKnownSid(owner, SYSTEM) != 0
++            || IsWellKnownSid(owner, ADMINISTRATORS) != 0);
++      LocalFree(descriptor);
++      ours
++   }
++}
++
+ pub fn in_hooks(pid: u32) -> bool {
+    let name = signal::name(pid);
+    // SAFETY: the name is NUL-terminated.
+@@ -302,6 +356,16 @@ mod tests {
+       }
+    }
+ 
++   #[test]
++   fn a_file_of_somebody_else_is_told_apart() {
++      let own = std::env::temp_dir().join(format!("plumecord-owned-{}", std::process::id()));
++      std::fs::write(&own, "").unwrap();
++      assert!(owned(&own));
++      std::fs::remove_file(&own).unwrap();
++      assert!(!owned(Path::new(r"C:\Windows\System32\notepad.exe")), "TrustedInstaller's");
++      assert!(!owned(&own), "gone");
++   }
++
+    #[test]
+    fn a_start_through_its_hooks_settles() {
+       let fake = Fake::new("start-steady", WAITS, 0);

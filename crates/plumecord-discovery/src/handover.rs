@@ -47,6 +47,10 @@ pub fn used(local_app_data: &Path, chosen: Option<&Path>, cache: &CompatCache) -
         .or_else(|| here().find(|home| cache.entry(home.channel).is_some()))
 }
 
+pub(crate) fn any_old_app(place: &Path) -> bool {
+    homes(place).any(|home| home.on_old_app())
+}
+
 impl Home {
     #[must_use]
     pub fn exe(&self) -> PathBuf {

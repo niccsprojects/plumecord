@@ -59,6 +59,9 @@ pub const NEEDS_PHOENIX_TITLE: &str = "You need the new Discord app first";
 #[must_use]
 pub fn needs_phoenix(local_app_data: &Path, blocker: Option<Blocker>, in_setup: bool) -> String {
     let old = has_discord(local_app_data);
+    if let Some(text) = still_loading(local_app_data) {
+        return text;
+    }
     let found = if old {
         "This PC still uses the old one."
     } else {
@@ -85,7 +88,52 @@ pub fn needs_phoenix(local_app_data: &Path, blocker: Option<Blocker>, in_setup: 
     )
 }
 
-fn has_discord(local_app_data: &Path) -> bool {
+pub(crate) fn still_loading(place: &Path) -> Option<String> {
+    let waits = crate::CHANNELS
+        .iter()
+        .any(|(_, root, _)| crate::is_phoenix_distribution(&place.join(root)));
+    (waits && crate::find_installs(place).is_empty()).then(|| {
+        "Discord is set to its new app, Phoenix, but hasn't finished loading it.\n\nQuit Discord from its icon in the system tray and open it again. When the new app is there, try again here.".to_owned()
+    })
+}
+
+#[must_use]
+pub fn found(places: &[PathBuf]) -> String {
+    let mut seen = Vec::new();
+    for (at, place) in places.iter().enumerate() {
+        for (_, folder, _) in crate::CHANNELS {
+            let root = place.join(folder);
+            if !root.is_dir() {
+                continue;
+            }
+            let settings = std::fs::read_to_string(root.join("launcher_settings.toml"));
+            let chosen = settings.map_or("no choice", |text| {
+                match crate::string_value(&text, "distribution") {
+                    Some("phoenix") => "set to phoenix",
+                    Some("app") => "set to app",
+                    _ => "unknown choice",
+                }
+            });
+            let builds = std::fs::read_dir(&root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.starts_with("app-") || name.starts_with("phoenix-"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let place = if at == 0 { "in AppData" } else { "elsewhere" };
+            seen.push(format!("{folder} {place}, {builds}, {chosen}"));
+        }
+    }
+    if seen.is_empty() {
+        "Found no Discord folder".to_owned()
+    } else {
+        format!("Found {}", seen.join("; "))
+    }
+}
+
+pub(crate) fn has_discord(local_app_data: &Path) -> bool {
     crate::CHANNELS
         .iter()
         .any(|(_, root, _)| local_app_data.join(root).join("Update.exe").is_file())

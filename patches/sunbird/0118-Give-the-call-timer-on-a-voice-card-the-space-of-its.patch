@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:26:39 +0100
+Subject: [PATCH 118/119] Give the call timer on a voice card the space of its
+ neighbors
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui.rs       |  7 +++++
+ crates/runtime-desktop/src/inside.rs     | 14 ++++++++++
+ crates/runtime-desktop/src/voice_card.rs | 34 ++++++++++++++++++------
+ 3 files changed, 47 insertions(+), 8 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 020b725c0..7da16be98 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1146,6 +1146,13 @@ impl Style {
+       })
+    }
+ 
++   pub fn fixed(&self, field: usize) -> Option<u64> {
++      self.read::<u64>(field).filter(|raw| {
++         let px = f32::from_bits((raw >> 32) as u32);
++         raw & 0xFFFF_FFFF == 0 && px.is_normal() && px > 0.0
++      })
++   }
++
+    /// A field's bytes as [`Style::read`] took them from another `Div`, for
+    /// fields that own nothing.
+    pub fn raw<const N: usize>(&self, field: usize, bytes: [u8; N]) {
+diff --git a/crates/runtime-desktop/src/inside.rs b/crates/runtime-desktop/src/inside.rs
+index dddc25f7d..c5eb99ef9 100644
+--- a/crates/runtime-desktop/src/inside.rs
++++ b/crates/runtime-desktop/src/inside.rs
+@@ -109,6 +109,20 @@ pub fn icon_row(row: *mut c_void, left: f32) -> *mut c_void {
+    styled(row, |style| moved(style, left))
+ }
+ 
++pub fn left_edge(node: *mut c_void) -> (*mut c_void, Option<u64>) {
++   let mut left = None;
++   let node = styled(node, |style| left = style.fixed(style.at.padding[LEFT]));
++   (node, left)
++}
++
++pub fn keep_off(holder: *mut c_void, edges: [u64; 4]) -> *mut c_void {
++   styled(holder, |style| {
++      for (at, edge) in style.at.padding.into_iter().zip(edges) {
++         style.length(at, edge);
++      }
++   })
++}
++
+ fn sized(style: &gpui::Style, size: [f32; 2]) {
+    line_up(style);
+    for (at, px) in style.at.size.into_iter().zip(size) {
+diff --git a/crates/runtime-desktop/src/voice_card.rs b/crates/runtime-desktop/src/voice_card.rs
+index c52a2cf06..320bafa28 100644
+--- a/crates/runtime-desktop/src/voice_card.rs
++++ b/crates/runtime-desktop/src/voice_card.rs
+@@ -54,6 +54,7 @@ const _: () = {
+ };
+ 
+ const NO_CARD: usize = usize::MAX;
++const EDGE_PX: f32 = 16.0;
+ const NONE: u8 = u8::MAX;
+ const EMPTY: [usize; 3] = [0, 8, 0];
+ 
+@@ -62,7 +63,7 @@ static CHILD: OnceLock<ChildFn> = OnceLock::new();
+ static TOLD: AtomicBool = AtomicBool::new(false);
+ 
+ thread_local! {
+-   static USER: Cell<Option<u64>> = const { Cell::new(None) };
++   static USER: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
+    static LAST: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) };
+ }
+ 
+@@ -134,7 +135,7 @@ unsafe extern "C" fn model(out: *mut Model, key: *const Key, store: usize) -> *m
+    // was just written to, of which only the first word is set for no card.
+    unsafe {
+       let key = key.read_unaligned();
+-      USER.set(Some(key.user));
++      USER.set(Some((key.user, false)));
+       let none = (&raw const (*out).activities)
+          .cast::<usize>()
+          .read_unaligned()
+@@ -148,6 +149,7 @@ unsafe extern "C" fn model(out: *mut Model, key: *const Key, store: usize) -> *m
+             watching: NONE,
+             asked: NONE,
+          });
++         USER.set(Some((key.user, true)));
+       }
+    }
+    out
+@@ -155,17 +157,22 @@ unsafe extern "C" fn model(out: *mut Model, key: *const Key, store: usize) -> *m
+ 
+ unsafe extern "C" fn child(card: *mut c_void, header: *mut c_void) -> *mut c_void {
+    let orig = *CHILD.wait();
+-   // SAFETY: Discord's own arguments.
++   let line = std::panic::catch_unwind(|| {
++      let (user, alone) = USER.get()?;
++      Some((text(user), alone)).filter(|(text, _)| !text.is_empty())
++   });
++   let Some((text, alone)) = line.ok().flatten() else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { orig(card, header) };
++   };
++   let (header, edge) = crate::inside::left_edge(header);
++   // SAFETY: Discord's own arguments, the header by the handle to use now.
+    let card = unsafe { orig(card, header) };
+    if card.is_null() {
+       return card;
+    }
+    std::panic::catch_unwind(|| {
+-      let text = text(USER.get()?);
+-      if text.is_empty() {
+-         return None;
+-      }
+-      let node = crate::voice_line::node(&text)?;
++      let node = spaced(crate::voice_line::node(&text)?, edge, alone);
+       if !TOLD.swap(true, Ordering::Relaxed) {
+          log::info!("voice card: drew a line on a card, told once");
+       }
+@@ -179,6 +186,17 @@ unsafe extern "C" fn child(card: *mut c_void, header: *mut c_void) -> *mut c_voi
+    .unwrap_or(card)
+ }
+ 
++fn spaced(node: *mut c_void, edge: Option<u64>, alone: bool) -> *mut c_void {
++   let edge = edge.unwrap_or_else(|| crate::headers::scaled(EDGE_PX));
++   let below = if alone { edge } else { crate::gpui::gpui_px(0.0) };
++   // SAFETY: a fresh node only this holds.
++   let holder = unsafe { crate::headers::stacked(node.expose_provenance()) };
++   crate::inside::keep_off(
++      std::ptr::with_exposed_provenance_mut(holder),
++      [edge, edge, below, edge],
++   )
++}
++
+ static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+ static DRAWN: AtomicU64 = AtomicU64::new(0);
+ static TICKING: AtomicBool = AtomicBool::new(false);

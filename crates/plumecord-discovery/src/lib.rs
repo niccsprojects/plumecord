@@ -140,6 +140,91 @@ pub fn find_installs(local_app_data: &Path) -> Vec<PhoenixInstall> {
         .collect()
 }
 
+#[must_use]
+pub fn install_of(exe: &Path) -> Option<PhoenixInstall> {
+    let name = exe.file_name()?;
+    let &(channel, ..) = CHANNELS
+        .iter()
+        .find(|(_, _, exe_name)| name.eq_ignore_ascii_case(exe_name))?;
+    let dir = exe.parent()?;
+    Some(PhoenixInstall {
+        channel,
+        version: build_version(dir)?,
+        dir: dir.to_path_buf(),
+        exe: exe.to_path_buf(),
+    })
+}
+
+fn place_of(root: &Path, places: &[PathBuf]) -> Option<PathBuf> {
+    let real = |path: &Path| path.canonicalize().ok();
+    let name = root.file_name()?;
+    places
+        .iter()
+        .find(|place| real(&place.join(name)).is_some_and(|known| Some(known) == real(root)))
+        .cloned()
+        .or_else(|| root.parent().map(Path::to_path_buf))
+}
+
+#[must_use]
+pub fn noted_places(registry: &impl startup::Registry) -> Vec<PathBuf> {
+    CHANNELS
+        .iter()
+        .filter_map(|(_, root, _)| {
+            let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{root}");
+            let Some(startup::Value::Text(at)) = registry.get(&key, "InstallLocation") else {
+                return None;
+            };
+            let at = PathBuf::from(at);
+            let named = at.is_absolute() && at.file_name()?.eq_ignore_ascii_case(root);
+            named.then(|| at.parent().map(Path::to_path_buf))?
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn base(places: &[PathBuf], chosen: Option<&Path>, running: &[PhoenixInstall]) -> PathBuf {
+    let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    let named = |dir: &Path| {
+        let place = dir.ancestors().skip(1).take(2).find(|place| {
+            find_installs(place).iter().any(|found| {
+                same(&found.dir, dir) || found.dir.parent().is_some_and(|r| same(r, dir))
+            })
+        });
+        place.map(Path::to_path_buf)
+    };
+    if let Some(place) = chosen.and_then(named) {
+        return place;
+    }
+    let first = |a: &PhoenixInstall, b: &PhoenixInstall| {
+        a.channel
+            .cmp(&b.channel)
+            .then_with(|| b.version.cmp(&a.version))
+    };
+    if let Some(place) = running
+        .iter()
+        .min_by(|a, b| first(a, b))
+        .and_then(|found| place_of(found.dir.parent()?, places))
+    {
+        return place;
+    }
+    let newest = places
+        .iter()
+        .filter_map(|place| Some((place, find_installs(place).into_iter().next()?)))
+        .min_by(|(_, a), (_, b)| first(a, b))
+        .map(|(place, _)| place);
+    newest
+        .or_else(|| {
+            places
+                .iter()
+                .find(|place| old_app::still_loading(place).is_some())
+        })
+        .or_else(|| places.iter().find(|place| handover::any_old_app(place)))
+        .or_else(|| places.iter().find(|place| old_app::has_discord(place)))
+        .or_else(|| places.first())
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn find_channel(
     local_app_data: &Path,
     channel: DiscordChannel,
@@ -227,9 +312,19 @@ fn string_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
     })
 }
 
-fn is_phoenix_distribution(root: &Path) -> bool {
-    std::fs::read_to_string(root.join("launcher_settings.toml"))
-        .is_ok_and(|text| string_value(&text, "distribution") == Some("phoenix"))
+pub(crate) fn is_phoenix_distribution(root: &Path) -> bool {
+    let text = std::fs::read_to_string(root.join("launcher_settings.toml")).unwrap_or_default();
+    string_value(&text, "distribution")
+        .map_or_else(|| started_phoenix(root), |chosen| chosen == "phoenix")
+}
+
+fn started_phoenix(root: &Path) -> bool {
+    std::fs::read(root.join("updater_launcher.log")).is_ok_and(|log| {
+        String::from_utf8_lossy(&log)
+            .lines()
+            .rfind(|line| line.starts_with("selected "))
+            .is_some_and(|line| line.contains("\\phoenix-"))
+    })
 }
 
 fn pointer_version(root: &Path) -> Option<Version> {
