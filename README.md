@@ -7,7 +7,7 @@
 More than 100 extras for Discord's new Windows app, from a message logger to themes. Inspired by Vencord and Equicord.
 
 [![Latest release](https://img.shields.io/github/v/release/niccsprojects/plumecord?include_prereleases&label=Latest%20release)](https://github.com/niccsprojects/plumecord/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/niccsprojects/plumecord/total?label=Downloads&color=2ea043)](https://github.com/niccsprojects/plumecord/releases)
+[![Downloads](https://img.shields.io/github/downloads/niccsprojects/plumecord/Plumecord-Setup.exe?displayAssetName=false&label=Downloads&color=2ea043)](https://github.com/niccsprojects/plumecord/releases)
 
 **[Download](#download) · [Features](#features) · [FAQ](#faq) · [Bugs](#bugs)**
 
