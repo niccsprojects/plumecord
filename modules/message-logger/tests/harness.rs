@@ -882,6 +882,28 @@ scenario!(what_was_set_before_the_logger_came_on_counts, |app| {
     }
 });
 
+scenario!(a_ghost_ping_from_a_muted_channel_is_kept, |app| {
+    both_on(app);
+    let server = app.server();
+    let channel = server.channel().muted().id();
+    app.setting("ignoreMuted").switch(true);
+    let mut next = 900;
+    let mut kept = |mentions: serde_json::Value| {
+        next += 1;
+        let message = Message::new(next).in_server(server).in_channel(channel);
+        let mut whole = serde_json::to_value(&message).unwrap();
+        whole["mentions"] = mentions;
+        app.event("MESSAGE_CREATE", &whole);
+        app.receive(Event::MessageDelete, &message).is_none()
+    };
+    let me = serde_json::json!([{ "id": app.me().to_string(), "username": "me" }]);
+    assert!(kept(me.clone()));
+    assert!(!kept(serde_json::json!([])));
+
+    app.setting("MessageLoggerEnhanced").switch(false);
+    assert!(!kept(me));
+});
+
 scenario!(a_deleted_everyone_is_a_ghost_ping, |app| {
     both_on(app);
     for (id, everyone) in [(900, false), (902, true)] {
@@ -1409,6 +1431,31 @@ scenario!(an_old_full_log_loads_and_shrinks_without_losing_a_person, |app| {
     assert!(saved.contains("the question") && !saved.contains("heavy card"));
 });
 
+scenario!(what_is_too_old_leaves_the_file_by_itself, |app| {
+    app.setting("MessageLogger").switch(true);
+    let message = in_known_channel(app, 900);
+    app.gateway(Event::MessageCreate, &message);
+    app.gateway(
+        Event::MessageUpdate,
+        &Message::new(900)
+            .in_channel(message.channel())
+            .saying("changed since"),
+    );
+    app.elapse(SAVE_WAIT);
+    let mut stored: serde_json::Value = serde_json::from_str(&app.stored()).unwrap();
+    let logs = stored.as_object_mut().unwrap().iter_mut();
+    for (_, rows) in logs.filter(|(key, _)| key.starts_with("history:")) {
+        rows[0]["changes"][0]["at"] = 1.into();
+    }
+    let old = stored.to_string();
+    assert!(old.contains("see you tomorrow"));
+
+    app.restart_storing(&old);
+    app.elapse(SAVE_WAIT);
+
+    assert!(!app.stored().contains("see you tomorrow"));
+});
+
 scenario!(a_save_in_slices_keeps_every_row_once, |app| {
     many_deleted(app, 250);
     app.elapse(SAVE_WAIT);
@@ -1603,6 +1650,118 @@ scenario!(clearing_a_dm_from_the_menu_on_the_person, |app| {
     assert!(!row.shown_on(friend.id()));
 });
 
+fn known_places(app: &App) -> (plugin_harness::Server, u64) {
+    let server = app.server();
+    let (id, room) = (server.id(), server.channel().id());
+    app.store(
+        "guilds",
+        &format!("{id:020}"),
+        &serde_json::json!({
+            "properties": { "name": "Birds", "icon": null, "banner": null },
+            "roles": [
+                { "id": id.to_string(), "name": "@everyone", "permissions": "1024" },
+                { "id": "77", "name": "Mods", "permissions": "0" },
+            ],
+            "member_count": 3,
+            "joined_at_ms": 0,
+        }),
+    );
+    app.store(
+        "members",
+        &format!("{id:020}:{:020}", app.me()),
+        &serde_json::json!({ "roles": [] }),
+    );
+    app.store(
+        "channels",
+        &format!("{id:020}:{room:020}"),
+        &serde_json::json!({ "id": room.to_string(), "guild_id": id.to_string(), "name": "plans" }),
+    );
+    (server, room)
+}
+
+scenario!(a_channel_the_account_cannot_see_stays_unnamed, |app| {
+    const HIDDEN: u64 = 602;
+    const THREAD: u64 = 603;
+    const LOST: u64 = 604;
+    both_on(app);
+    let (server, room) = known_places(app);
+    let id = server.id();
+    let hide = |channel: u64, more: &serde_json::Value| {
+        let mut row = serde_json::json!({ "id": channel.to_string(), "name": "secret" });
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        app.store("channels", &format!("{id:020}:{channel:020}"), &row);
+    };
+    hide(
+        HIDDEN,
+        &serde_json::json!({
+            "type": 0,
+            "permission_overwrites":
+                [{ "id": id.to_string(), "type": 0, "allow": "0", "deny": "1024" }],
+        }),
+    );
+    hide(
+        THREAD,
+        &serde_json::json!({ "type": 11, "parent_id": HIDDEN.to_string() }),
+    );
+    hide(LOST, &serde_json::json!({ "type": 11, "parent_id": "605" }));
+    let message = Message::new(900).in_server(server).in_channel(room).saying(&format!(
+        "<#{room}> not <#{HIDDEN}>, <#{THREAD}> or <#{LOST}>"
+    ));
+    app.cache(&message);
+    delete_logged(app, &message);
+
+    open_log(app);
+
+    let shown = texts(app);
+    assert!(lists(app, "#plans not #unknown, #unknown or #unknown"), "{shown:?}");
+    assert!(!lists(app, "secret"), "{shown:?}");
+});
+
+scenario!(the_log_names_channels_and_roles_from_the_cache, |app| {
+    both_on(app);
+    let (server, room) = known_places(app);
+    let message = Message::new(900)
+        .in_server(server)
+        .in_channel(room)
+        .saying(&format!("<#{room}> and <#5> for <@&77>, not <@&78>"));
+    app.cache(&message);
+    delete_logged(app, &message);
+
+    open_log(app);
+
+    let shown = texts(app);
+    assert!(lists(app, "#plans and #unknown for @Mods, not @deleted-role"), "{shown:?}");
+    assert!(lists(app, "#plans in Birds"), "{shown:?}");
+    app.page().type_text(0, "server:birds");
+    assert!(lists(app, "@Mods"), "{:?}", texts(app));
+    app.page().type_text(0, "server:fish");
+    assert!(!lists(app, "@Mods"), "{:?}", texts(app));
+    assert_eq!(app.requests(), []);
+});
+
+scenario!(a_role_of_a_server_that_is_gone_is_unknown_and_not_deleted, |app| {
+    const GONE: u64 = 600;
+    const ROOM: u64 = 601;
+    both_on(app);
+    app.store(
+        "channels",
+        &format!("{GONE:020}:{ROOM:020}"),
+        &serde_json::json!({ "id": ROOM.to_string(), "guild_id": GONE.to_string() }),
+    );
+    let message = Message::new(900).in_channel(ROOM).saying("for <@&77>");
+    app.cache(&message);
+    let mut json = serde_json::to_value(&message).expect("a message is JSON");
+    json["guild_id"] = serde_json::json!(GONE.to_string());
+    app.event("MESSAGE_CREATE", &json);
+    assert!(app.receive(Event::MessageDelete, &message).is_none());
+
+    open_log(app);
+
+    assert!(lists(app, "for @unknown-role"), "{:?}", texts(app));
+});
+
 const EDIT_HISTORY: &str = "Edit History";
 
 scenario!(the_edited_mark_opens_a_tab_per_version, |app| {
@@ -1619,6 +1778,21 @@ scenario!(the_edited_mark_opens_a_tab_per_version, |app| {
     assert_eq!(app.page().texts(), ["first"]);
     app.page().press(1);
     assert_eq!(app.page().texts(), ["second"]);
+});
+
+scenario!(earlier_versions_name_channels_too, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (server, room) = known_places(app);
+    let message = || Message::new(900).in_server(server).in_channel(room);
+    let first = message().saying(&format!("see <#{room}>"));
+    app.gateway(Event::MessageCreate, &first);
+    app.gateway(Event::MessageUpdate, &message().saying("see below"));
+
+    app.action_labeled(EDIT_HISTORY).press(&first);
+    app.page().press(0);
+
+    assert_eq!(app.page().texts(), ["see #plans"]);
+    assert_eq!(app.requests(), []);
 });
 
 scenario!(a_version_from_before_the_log_is_named_as_missing, |app| {
@@ -1647,6 +1821,105 @@ scenario!(the_edited_mark_of_an_unlogged_message_opens_nothing, |app| {
 
     assert!(!app.page_open());
     assert_eq!(app.toasts(), ["No earlier version of this message was logged"]);
+});
+
+fn edited(app: &App, id: u64, old: &str, new: &str) -> Message {
+    app.setting("MessageLogger").switch(true);
+    let message = Message::new(id).saying(old);
+    app.gateway(Event::MessageCreate, &message);
+    app.gateway(Event::MessageUpdate, &Message::new(id).saying(new));
+    message
+}
+
+scenario!(an_edit_shows_what_changed_when_asked_for, |app| {
+    let message = edited(app, 900, "see you at nine", "see you at ten");
+    let shown = || history(app, 900).join("\n");
+    let whole = "see you at nine (edited ";
+    assert!(shown().starts_with(whole), "{}", shown());
+
+    app.setting("showEditDiffs").switch(true);
+    let marked = "see you at ~~nine~~ __ten__ (edited ";
+    assert!(shown().starts_with(marked), "{}", shown());
+
+    app.setting("separatedDiffs").switch(true);
+    assert!(
+        shown().starts_with("see you at ~~nine~~ (edited "),
+        "{}",
+        shown()
+    );
+    assert!(shown().ends_with("\nsee you at __ten__"), "{}", shown());
+
+    let (off, on) = ("Disable Diff View", "Enable Diff View");
+    assert!(!app.action_labeled(on).shown_on(&message));
+    app.action_labeled(off).press(&message);
+    assert!(shown().starts_with(whole), "{}", shown());
+    assert!(!app.action_labeled(off).shown_on(&message));
+    app.action_labeled(on).press(&message);
+    assert!(shown().ends_with("\nsee you at __ten__"), "{}", shown());
+});
+
+scenario!(every_edit_is_compared_with_the_next, |app| {
+    edited(app, 900, "one cat", "two cats");
+    app.gateway(
+        Event::MessageUpdate,
+        &Message::new(900).saying("**two** cats"),
+    );
+    app.setting("showEditDiffs").switch(true);
+
+    let shown = history(app, 900).join("\n");
+    let lines = shown.lines().collect::<Vec<_>>();
+    assert!(
+        lines[0].starts_with("~~one cat~~ __two cats__ (edited "),
+        "{shown}"
+    );
+    assert!(
+        lines[1].starts_with("two cats (edited "),
+        "formatting is left alone: {shown}"
+    );
+});
+
+scenario!(the_edit_history_colors_what_changed, |app| {
+    app.setting("showEditDiffs").switch(true);
+    let message = edited(app, 900, "first", "second");
+
+    app.action_labeled(EDIT_HISTORY).press(&message);
+
+    assert_eq!(app.page().texts(), ["second"]);
+    app.page().press(0);
+    assert_eq!(app.page().texts(), ["first", " ", "second"]);
+    app.page().press(1);
+    assert_eq!(app.page().texts(), ["second"]);
+});
+
+scenario!(without_inline_edits_the_mark_still_opens_them, |app| {
+    app.setting("inlineEdits").switch(false);
+    let message = edited(app, 900, "first", "second");
+    assert!(history(app, 900).is_empty());
+
+    app.action_labeled(EDIT_HISTORY).press(&message);
+    assert_eq!(app.page().buttons().len(), 2);
+
+    app.setting("inlineEdits").switch(true);
+    assert!(!history(app, 900).is_empty());
+});
+
+scenario!(your_own_edits_can_be_left_out, |app| {
+    app.setting("ignoreSelf").switch(false);
+    app.setting("ignoreSelfEdits").switch(true);
+    app.setting("MessageLogger").switch(true);
+    let mine = |text| Message::new(900).by(app.me()).saying(text);
+    let hers = |text| Message::new(901).by(77).saying(text);
+    for message in [mine("first"), hers("first")] {
+        app.gateway(Event::MessageCreate, &message);
+    }
+    for message in [mine("second"), hers("second")] {
+        app.gateway(Event::MessageUpdate, &message);
+    }
+    assert!(history(app, 900).is_empty());
+    assert!(!history(app, 901).is_empty());
+
+    assert!(app.receive(Event::MessageDelete, &mine("second")).is_none());
+    assert!(shows_deleted(app, 900), "what you delete is still kept");
 });
 
 const PLAIN: Option<u32> = None;
@@ -2164,6 +2437,7 @@ scenario!(a_cleared_log_stays_gone_while_its_files_are_in_use, |app| {
             .filter_map(|dir| std::fs::read_dir(home.join(dir)).ok())
             .flatten()
             .map(|entry| entry.expect("a file").path())
+            .filter(|path| path.is_file())
             .collect::<Vec<_>>()
     };
     let held = files()

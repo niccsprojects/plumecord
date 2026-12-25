@@ -14,6 +14,7 @@ use crate::{Hook, Toggle, fields, is_on};
 const DOMAIN: &str = "domain";
 const FILE: &str = "file";
 const PROGRAMS_SWITCH: &str = "skip-file-warning";
+const POINTED_REPLIES: &str = "load-pointed-replies";
 const ENGINE: &str = "replacementEngine";
 const ENGINE_ADDRESS: &str = "customEngineURL";
 const ENGINE_NAME: &str = "customEngineName";
@@ -102,7 +103,7 @@ pub fn settings() -> Vec<Spec> {
         key: PATTERNS.to_owned(),
         title: "Websites and colors".to_owned(),
         description: Some(
-            "One per line, like *.example.com #ff5555. The first match counts".to_owned(),
+            "* stands for any text. The first one that fits a link counts".to_owned(),
         ),
         kind: Kind::Multiline(String::new()),
     });
@@ -219,6 +220,10 @@ pub fn enable(toggle: Toggle) -> Result<(), &'static str> {
             "reply-timestamps",
             "the line above a reply was not found in this Discord version, so it shows no time",
         ),
+        Toggle::ValidReply => (
+            POINTED_REPLIES,
+            "this Discord version doesn't say when you point at a reply, so missing ones stay missing",
+        ),
         Toggle::UrlHighlighter => (
             "link-color-ffffff-example.com",
             "links in messages were not found in this Discord version, so they keep their color",
@@ -245,6 +250,9 @@ pub fn wanted() -> Vec<String> {
     }
     if is_on(Toggle::ReplaceGoogleSearch) {
         wanted.extend(one_engine().map(|id| format!("search-engine-{id}")));
+    }
+    if is_on(Toggle::ValidReply) {
+        wanted.push(POINTED_REPLIES.to_owned());
     }
     if is_on(Toggle::ReplyTimestamp) {
         wanted.push("reply-timestamps".to_owned());

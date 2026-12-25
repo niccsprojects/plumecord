@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nrmu <me@nrmu.eu>
+Date: Sun, 20 Dec 2026 19:07:13 +0300
+Subject: [PATCH] feat(menus): place rows by discord's own ids and open its
+ picture viewer
+
+Copyright 2026 nrmu. Licensed under EUPL-1.2. Ported from Sunbird commits af610f6c and 943d4c12.
+---
+ crates/runtime-desktop/src/context_menu.rs | 167 ++++++++++++++++++++-
+ crates/runtime-desktop/src/holds.rs        |  12 ++
+ crates/runtime-desktop/src/lib.rs          |   4 +
+ crates/runtime/src/platform.rs             |  64 ++++++++
+ crates/sigs/src/locate/media_viewer.rs     | 137 +++++++++++++++++
+ crates/sigs/src/located.rs                 |   5 +
+ 6 files changed, 388 insertions(+), 1 deletion(-)
+
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 879cb2a3..1afeb078 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -41,6 +41,7 @@ use phoenix_runtime::{
+    IconSpec,
+    MenuSide,
+    MenuTarget,
++   RowPlace,
+    WasmAction,
+    WasmTab,
+ };
+@@ -371,6 +372,10 @@ pub fn active(kind: MenuTarget) -> usize {
+ static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+ static JS_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
+ static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
++/// The plugin and tag of each wasm action.
++static TAGS: Mutex<Vec<(u64, String, u32)>> = Mutex::new(Vec::new());
++/// Where the action a plugin registered under a tag goes, the newest last.
++static PLACES: Mutex<Vec<(String, u32, RowPlace)>> = Mutex::new(Vec::new());
+ 
+ /// Maps an opaque click token stored inside `RcInner::action_id` to the
+ /// `(action_id, message_id, channel_id)` to invoke when the user clicks it.
+@@ -493,6 +498,10 @@ pub fn wasm_added(action: &WasmAction) {
+          .zip(0..)
+          .map(|(child, index)| meta(child, Some(parent), Some(index))),
+    );
++   TAGS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .push((action.id, action.plugin.clone(), action.tag));
+    if let Ok(mut guard) = WASM_ACTIONS.write() {
+       guard.extend(rows);
+    }
+@@ -555,6 +564,10 @@ fn author_of(json: &str) -> Option<u64> {
+ }
+ 
+ pub fn wasm_removed(action: u64) {
++   TAGS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .retain(|(id, ..)| *id != action);
+    if let Ok(mut guard) = WASM_ACTIONS.write() {
+       guard.retain(|meta| !matches!(meta.owner, Owner::Wasm { action: id, .. } if id == action));
+    }
+@@ -569,6 +582,15 @@ fn merge() {
+       .flatten()
+       .collect::<Vec<_>>();
+    items.sort_by_key(|item| (item.priority, item.id));
++   for item in &mut items {
++      if let Owner::Wasm { action, child: None } = item.owner {
++         item.place = place_of(action);
++         #[cfg(windows)]
++         if item.place.is_none() && follows_copy_text(action) {
++            item.place = Some(text_place());
++         }
++      }
++   }
+    let mut counts = [0_usize; KINDS];
+    for item in &items {
+       counts[slot(item.kind)] += 1;
+@@ -1907,6 +1929,10 @@ fn add_rows(menu: &impl Rows, vec: *mut RawMenuVec, target: Target) {
+          };
+          items[at * menu.size()..].rotate_right(menu.size());
+       }
++      let text = crate::settings::translated(self.key, self.hash, self.english)
++         .unwrap_or_else(|| self.english.to_owned());
++      texts.insert(self.hash, (text.clone(), std::time::Instant::now()));
++      text
+    }
+ }
+ 
+@@ -2154,7 +2180,7 @@ unsafe extern "C" fn item_submenu_detour(
+          });
+          let push = rows.pusher();
+          for child in &children {
+-            let mut row = menu_item(rows, child);
++            let mut row = menu_item(&rows.menu, child);
+             // SAFETY: `push` moves one item, which fits `row`, into the
+             // `Vec` written above.
+             unsafe { push.push(out.cast(), row.as_mut_ptr()) };
+@@ -2258,6 +2284,7 @@ fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Optio
+    Some(finish_item(syms, item, at.props, action))
+ }
+ 
++      place: None,
+ /// The layout plugin submenus copy, with [`SUBMENU_VTBL`] set up for it.
+ fn submenu(ix: &crate::located::LazyIndex<'_>) -> Option<SubmenuLayout> {
+    let layout = crate::located::SUBMENU
+@@ -2791,7 +2818,145 @@ mod tests {
+       assert!(table.order.len() <= MAX_PENDING_CLICKS);
+    }
+ 
++   /// A menu of eight byte items: a separator is all zeros, and any other
++   /// item holds its id.
++   struct Plain;
++
++   impl Rows for Plain {
++      fn size(&self) -> usize {
++         8
++      }
++
++      fn pusher(&self) -> VecPusher {
++         unreachable!("nothing is pushed")
++      }
++
++      fn separator(&self) -> Option<u64> {
++         Some(0)
++      }
++
++      fn label_at(&self, _item: &[u8]) -> Option<usize> {
++         None
++      }
++
++      fn id<'a>(&self, item: &'a [u8]) -> Option<&'a [u8]> {
++         match item[0] {
++            b'L' => Some(b"copy-native-link"),
++            b'T' => Some(b"copy-text"),
++            b'C' => Some(b"copy"),
++            _ => None,
++         }
++      }
++
++      fn item(&self, _action: &ActionMeta, _target: Target) -> Option<RawMenuItem> {
++         None
++      }
++
++      fn submenu(&self, _action: &ActionMeta, _target: Target) -> Option<RawMenuItem> {
++         None
++      }
++   }
++
++   fn spot(items: &str, place: &str) -> Option<(usize, bool)> {
++      let items = items
++         .bytes()
++         .map(|byte| if byte == b'-' { [0; 8] } else { [byte; 8] })
++         .collect::<Vec<_>>();
++      let items = items.iter().map(<[u8; 8]>::as_slice).collect::<Vec<_>>();
++      position(&Plain, &items, place.parse().unwrap()).map(|spot| (spot.at, spot.group))
++   }
++
++   #[test]
++   fn a_row_goes_by_the_row_it_names() {
++      assert_eq!(spot("ab-Lc-d", "before-link"), Some((3, false)));
++      assert_eq!(spot("ab-Lc-d", "after-link"), Some((4, false)));
++      assert_eq!(spot("ab-Lc-d", "with-link"), Some((5, false)));
++      assert_eq!(spot("ab-Lc", "with-link"), Some((5, false)));
++      assert_eq!(spot("ab-Lc-d", "above-link"), Some((3, true)));
++      assert_eq!(spot("ab-Lc-de", "above-last"), Some((6, true)));
++      assert_eq!(spot("ab", "above-last"), Some((0, true)));
++      assert_eq!(spot("", "above-last"), None);
++      assert_eq!(spot("ab-c", "with-link-only"), None);
++      assert_eq!(spot("aC-bT-c", "after-copy-text"), Some((5, false)));
++      assert_eq!(spot("aC-b", "after-copy-text"), Some((2, false)));
++   }
++
++   fn asked(priority: i32, place: Option<&str>, target: Target) -> Home {
++      let action = ActionMeta {
++         id: 1,
++         label: "row".to_owned(),
++         icon: None,
++         danger: false,
++         priority,
++         has_visible: false,
++         parent: None,
++         place: place.map(|place| place.parse().unwrap()),
++         owner: Owner::Js,
++         kind: target.kind(),
++      };
++      let items = [*b"aaaaaaaa", [0; 8], *b"TTTTTTTT", *b"bbbbbbbb"];
++      let items = items.iter().map(<[u8; 8]>::as_slice).collect::<Vec<_>>();
++      home(&Plain, &items, &action, target)
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn a_role_row_with_a_negative_priority_goes_to_the_top() {
++      let top = Home::At(Spot { at: 0, group: true });
++      assert_eq!(asked(-1, None, Target::Role(7)), top);
++      assert_eq!(asked(0, None, Target::Role(7)), Home::End);
++      assert_eq!(asked(-1, None, Target::User(7)), Home::End);
++      let placed = vec![(Spot { at: 0, group: true }, vec!["role"])];
++      assert_eq!(gather(placed, || Some("-")), [(0, vec!["role", "-"])]);
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn a_text_action_goes_after_copy_text() {
++      let place = super::text_place();
++      let held = super::follows_copy_text;
++      super::OFFERED
++         .lock()
++         .unwrap()
++         .push((9_900, "placed-text".to_owned(), 4));
++      assert!(!held(9_900));
++      super::hold_text_actions(vec![("placed-text".to_owned(), 4)]);
++      assert!(held(9_900) && !held(9_901));
++      super::hold_text_actions(Vec::new());
++      let items = [*b"aaaaaaaa", *b"TTTTTTTT", *b"bbbbbbbb"];
++      let items = items.iter().map(<[u8; 8]>::as_slice).collect::<Vec<_>>();
++      let spot = position(&Plain, &items, place);
++      assert_eq!(spot, Some(Spot { at: 2, group: false }));
++   }
++
++   #[test]
++   fn a_row_without_a_place_goes_last() {
++      let target = Target::User(7);
++      assert_eq!(asked(0, None, target), Home::End);
++      assert_eq!(asked(0, Some("before-link"), target), Home::End);
++      assert_eq!(asked(0, Some("before-link-only"), target), Home::Nowhere);
++      let after = Home::At(Spot { at: 3, group: false });
++      assert_eq!(asked(0, Some("after-copy-text"), target), after);
++   }
++
++   #[test]
++   fn rows_above_one_group_share_a_group() {
++      let at = |at, group| Spot { at, group };
++      let placed = vec![
++         (at(3, false), vec!["raw"]),
++         (at(3, true), vec!["icon"]),
++         (at(1, false), vec!["search"]),
++         (at(3, true), vec!["banner"]),
++      ];
++      assert_eq!(gather(placed, || Some("-")), [
++         (1, vec!["search"]),
++         (3, vec!["icon", "banner", "-"]),
++         (3, vec!["raw"]),
++      ]);
++   }
++
+    #[test]
++            place:       None,
+    fn rebuilding_a_large_menu_keeps_its_parent_and_switching_servers_expires_it() {
+       let mut ids = ItemIds::default();
+       let target = Target::Guild(42);
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index f4b4d739..c0460600 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -357,6 +357,18 @@ fn apply(held: &[Held]) {
+    idle_timeout::set(held.iter().filter_map(|entry| {
+       if let Hold::IdleTimeout(minutes) = entry.hold { Some(minutes) } else { None }
+    }));
++   crate::context_menu::hold_places(
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::PlaceRow(tag, place) = entry.hold {
++               Some((entry.owner.clone(), tag, place))
++            } else {
++               None
++            }
++         })
++         .collect(),
++   );
+    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
+    crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
+    crate::rail_row::enable(held.iter().rev().find_map(|entry| {
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 46f1527e..0c1cd825 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1875,6 +1875,10 @@ impl Platform for Desktop {
+       avatar_viewer::open(url)
+    }
+ 
++   fn open_image(&self, url: &str) -> Result<(), UiRefusal> {
++      avatar_viewer::open(url)
++   }
++
+    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+       ctx.store_userdata(js::Desktop::default())
+          .map_err(|err| rquickjs::Exception::throw_internal(ctx, &err.to_string()))?;
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 96adee68..1a203e46 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -309,6 +309,70 @@ pub enum RoleColorPlace {
+    PollVoters,
+ }
+ 
++/// Where a plugin's row goes in one of Discord's menus.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RowPlace {
++   pub side: MenuSide,
++   pub by:   MenuRow,
++   /// Whether the row stays away from a menu without [`Self::by`], rather than
++   /// going to its end.
++   pub only: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum MenuSide {
++   Before,
++   After,
++   /// Last in the group the other row is in.
++   With,
++   /// In a group of its own above that group.
++   Above,
++}
++
++/// One of Discord's rows.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum MenuRow {
++   /// The one copying the link or the picture's address the menu opened on.
++   Link,
++   /// "Copy Text", or "Copy" where text is selected.
++   Text,
++   /// The one deleting a message.
++   Delete,
++   /// The one copying an id, which only developer mode shows.
++   CopyId,
++   /// Whichever comes last.
++   Last,
++}
++
++impl FromStr for RowPlace {
++   type Err = ();
++
++   fn from_str(place: &str) -> Result<Self, ()> {
++      let (place, only) = place
++         .strip_suffix("-only")
++         .map_or((place, false), |place| (place, true));
++      let (side, by) = place.split_once('-').ok_or(())?;
++      Ok(Self {
++         side: match side {
++            "before" => MenuSide::Before,
++            "after" => MenuSide::After,
++            "with" => MenuSide::With,
++            "above" => MenuSide::Above,
++            _ => return Err(()),
++         },
++         by: match by {
++            "link" => MenuRow::Link,
++            "copy-text" => MenuRow::Text,
++            "delete" => MenuRow::Delete,
++            "copy-id" => MenuRow::CopyId,
++            "last" => MenuRow::Last,
++            _ => return Err(()),
++         },
++         only,
++      })
++   }
++}
++
+ /// The name of [`Tweak::QuickReactions`] before its count, like
+ /// `quick-reactions-5`.
+ const QUICK_REACTIONS: &str = "quick-reactions-";
+diff --git a/crates/sigs/src/locate/media_viewer.rs b/crates/sigs/src/locate/media_viewer.rs
+index 4ac5ed07..9c18cb81 100644
+--- a/crates/sigs/src/locate/media_viewer.rs
++++ b/crates/sigs/src/locate/media_viewer.rs
+@@ -285,6 +285,143 @@ pub fn set_zoom(ix: &Index<'_>) -> Found<usize> {
+ 
+ const RSI: Reg = 6;
+ 
++/// The viewer's own view, which only the functions opening it name.
++const VIEW: &[u8] = b"discord_desktop_media_viewer::view::Viewer";
++
++/// What opens the viewer, and the avatar source it takes.
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct Opener {
++   /// `fn(source: &mut ViewerSource, layers: &mut Vec<_>, &mut Window, &mut
++   /// App) -> bool`, taking both by value through their address.
++   pub open:   usize,
++   /// `ViewerSource::Avatar`'s tag, in the source's first word.
++   pub avatar: u64,
++   /// Its `user_id`.
++   pub user:   usize,
++   /// The tag of its `guild_id: Option<u64>`.
++   pub guild:  usize,
++}
++
++/// The `avatar_viewer` op's one caller turns a source into a `ViewerStart`,
++/// and the function showing that names the view. The opener hands it no
++/// message to scroll from, a zero third argument.
++pub fn opener(ix: &Index<'_>, viewer: &AvatarViewer) -> Found<Opener> {
++   let op = ix.func(viewer.build)?.callers().one("avatar_viewer op")?;
++   let views = ix.funcs(
++      ix.text(VIEW)
++         .into_iter()
++         .flat_map(|hit| ix.loads_of(hit..hit + 1))
++         .map(|(site, _)| site),
++   );
++   let resolve = op
++      .callers()
++      .filter(|func| func.callers().and(&views).iter().next().is_some())
++      .one("viewer source resolver")?;
++   let show = resolve
++      .callers()
++      .and(&views)
++      .one("function showing the viewer")?;
++   let flag = ix.isa.arg(2).ok_or("no argument registers")?;
++   let open = show
++      .callers()
++      .filter(|func| {
++         const THUNK: usize = 16;
++         let steps = func.steps();
++         let mut passes = false;
++         if steps.len() <= THUNK {
++            flow::walk(ix.isa, &steps, |_, step, regs| {
++               passes |= matches!(step.op, Op::Call(to) | Op::Jump(to) if to == show.start)
++                  && regs[usize::from(flag)] == Val::Imm(0);
++            });
++         }
++         passes
++      })
++      .one("viewer opener")?;
++   let (avatar, user, guild) = avatar_source(ix, &resolve, op.start)?;
++   Ok(Opener {
++      open: open.start,
++      avatar,
++      user,
++      guild,
++   })
++}
++
++/// The avatar source's tag and its user and guild fields, from the case of
++/// `resolve`'s jump table that calls `op` with them.
++fn avatar_source(ix: &Index<'_>, resolve: &Func<'_>, op: usize) -> Found<(u64, usize, usize)> {
++   const CASES: usize = 16;
++   let steps = resolve.steps();
++   let call = steps
++      .iter()
++      .position(|step| step.op == Op::Call(op))
++      .ok_or("the resolver does not call the op directly")?;
++   let (jump, table) = steps
++      .iter()
++      .enumerate()
++      .find_map(|(at, step)| {
++         let Op::Addr { reg, target } = step.op else {
++            return None;
++         };
++         steps[at + 1..]
++            .iter()
++            .take(3)
++            .any(|step| {
++               matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
++            })
++            .then_some((at, target))
++      })
++      .ok_or("the resolver has no jump table")?;
++   // A niche enum: each tag is its case with the top bit set.
++   let flips = |step: &Step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Btc));
++   let source = steps[..jump]
++      .iter()
++      .rev()
++      .find_map(|step| {
++         match step.op {
++            Op::Load {
++               base, offset: 0, ..
++            } => Some(base),
++            _ => None,
++         }
++      })
++      .filter(|_| steps[..jump].iter().any(flips))
++      .ok_or("the source's tag is not read as a niche")?;
++   let (case, start) = (0..CASES)
++      .map_while(|case| {
++         let offset = ix.image.read(table + 4 * case, 4)?.try_into().ok()?;
++         let target =
++            table.checked_add_signed(isize::try_from(i32::from_le_bytes(offset)).ok()?)?;
++         (resolve.start..resolve.end)
++            .contains(&target)
++            .then_some((case, target))
++      })
++      .filter(|&(_, target)| target <= steps[call].at)
++      .max_by_key(|&(_, target)| target)
++      .ok_or("no case of the resolver reaches the op")?;
++   let mut held = [None; 32];
++   let mut source = Some(source);
++   for step in steps[..call].iter().filter(|step| step.at >= start) {
++      let loaded = match step.op {
++         Op::Load {
++            base, offset, size, ..
++         } if Some(base) == source && size == 8 => usize::try_from(offset).ok(),
++         Op::Move { src, .. } => held[usize::from(src)],
++         _ => None,
++      };
++      for (reg, slot) in held.iter_mut().enumerate() {
++         if step.writes & 1 << reg != 0 {
++            *slot = loaded;
++         }
++      }
++      source = source.filter(|reg| step.writes & 1 << reg == 0);
++   }
++   let field = |index| ix.isa.arg(index).and_then(|reg| held[usize::from(reg)]);
++   let (Some(user), Some(guild)) = (field(2), field(3)) else {
++      return Err("the avatar source's fields do not reach the op".to_owned());
++   };
++   Ok(((1 << 63) | case as u64, user, guild))
++}
++
+ /// `ViewerStart::hide_media_options` and `ViewerItem::can_copy_image` from the
+ /// builder's stores. The start's flags are one 2-byte store of `0x100`, the
+ /// option flag its second byte. The item is built on the stack and copied to
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 467eb592..2a945c9d 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -112,6 +112,7 @@ use crate::{
+       media_viewer::{
+          self,
+          AvatarViewer,
++         Opener,
+       },
+       menu::{
+          self,
+@@ -450,6 +451,9 @@ pub static AVATAR_VIEWER: Locator<AvatarViewer> =
+    Locator::new("media_viewer::avatar_viewer", |ix| {
+       media_viewer::avatar_viewer(ix)
+    });
++pub static VIEWER_OPENER: Locator<Opener> = Locator::new("media_viewer::opener", |ix| {
++   media_viewer::opener(ix, &AVATAR_VIEWER.get(ix)?)
++});
+ pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
+    Locator::new("favorite_media::favorite_media", |ix| {
+       favorite_media::favorite_media(ix)
+@@ -1024,6 +1028,7 @@ static ALL: &[&dyn Prefetch] = &[
+    &PANE_COMMANDS,
+    &SCENE_DRAW,
+    &AVATAR_VIEWER,
++   &VIEWER_OPENER,
+    #[cfg(x86_desktop)]
+    &GIF_MENU,
+    #[cfg(x86_desktop)]

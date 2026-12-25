@@ -43,6 +43,20 @@ pub const MARKERS: &[&str] = &[
     "download_released",
     "patch_page_visibility",
     "settings_visibility",
+    "premium_spotify",
+    "SPOTIFY_PREMIUM",
+    "SpotifyAnswer",
+    "spotify-free-listen-along",
+    "gpui/actions",
+    "unredact",
+    "plugin_list",
+    "stage_for_loader",
+    "discord_pins",
+    "discord_prompt",
+    "install_loader",
+    "install_update",
+    "WH_KEYBOARD_LL",
+    "global_keys",
 ];
 
 const CRATES: [&str; 9] = [

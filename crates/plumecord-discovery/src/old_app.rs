@@ -64,10 +64,10 @@ pub fn needs_phoenix(local_app_data: &Path, blocker: Option<Blocker>, in_setup: 
     } else {
         "Plumecord found no Discord on this PC."
     };
-    let (nothing, again) = if in_setup {
-        (" Nothing was installed.", "open this setup again")
+    let nothing = if in_setup {
+        " Nothing was installed."
     } else {
-        ("", "open Plumecord again")
+        ""
     };
     let first = blocker.map_or_else(String::new, |blocker| {
         let name = blocker.name();
@@ -81,7 +81,7 @@ pub fn needs_phoenix(local_app_data: &Path, blocker: Option<Blocker>, in_setup: 
         "Install Discord and sign in. There"
     };
     format!(
-        "Plumecord only works with Discord's new app, Phoenix. {found}{nothing}\n\n{first}{place}, open User Settings, type Phoenix in the search and choose Switch to Phoenix. Then {again}.\n\nIf there is no such switch, Discord hasn't opened Phoenix for your account yet. For now it's for people with full Nitro and a few others, and everybody gets it later. Until then there is nothing to do but wait."
+        "Plumecord only works with Discord's new app, Phoenix. {found}{nothing}\n\n{first}{place}, open User Settings, type Phoenix in the search and choose Switch to Phoenix. Then try again here.\n\nIf there is no such switch, Discord hasn't opened Phoenix for your account yet. For now it's for people with full Nitro and a few others, and everybody gets it later. Until then there is nothing to do but wait."
     )
 }
 

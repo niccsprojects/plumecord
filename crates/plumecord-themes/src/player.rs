@@ -182,9 +182,12 @@ pub fn target(source: (u32, u32), shown: (u32, u32)) -> (u32, u32) {
 }
 
 pub const RELEASE_AFTER: Duration = Duration::from_secs(30);
+pub const REST_AFTER: Duration = Duration::from_secs(300);
 pub const START_WITHIN: Duration = Duration::from_secs(8);
 pub const STEADY_AFTER: Duration = Duration::from_secs(60);
 pub const RESTARTS: u32 = 3;
+pub const AGAIN_AFTER: Duration = Duration::from_secs(300);
+const LONGEST_WAIT: u32 = 12;
 pub const CLEAR_FOR: Duration = Duration::from_secs(3);
 const RESTART_AFTER: Duration = Duration::from_secs(2);
 const BUSY_FOR: Duration = Duration::from_secs(10);
@@ -192,6 +195,8 @@ const BUSY_SHARE: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pause {
+    Away,
+    Remote,
     Minimized,
     Hidden,
     Covered,
@@ -201,9 +206,21 @@ pub enum Pause {
     Settings,
 }
 
+impl Pause {
+    #[must_use]
+    pub const fn unseen(self) -> bool {
+        matches!(
+            self,
+            Self::Away | Self::Minimized | Self::Hidden | Self::Covered
+        )
+    }
+}
+
 impl fmt::Display for Pause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Away => "the screen is off or locked",
+            Self::Remote => "Discord is used over remote desktop",
             Self::Minimized => "Discord is minimized",
             Self::Hidden => "Discord is not visible",
             Self::Covered => "other windows cover Discord",
@@ -285,6 +302,7 @@ pub enum Step {
     Start,
     Tell(Command),
     Stop,
+    Rest,
     GiveUp(VideoError),
 }
 
@@ -295,7 +313,7 @@ enum Phase {
     Starting(Instant),
     Playing(Instant),
     Paused(Instant),
-    Released,
+    Released(Instant),
     Waiting(Instant),
     Over,
 }
@@ -304,6 +322,7 @@ enum Phase {
 pub struct Show {
     phase: Phase,
     failures: u32,
+    proven: bool,
     measured: Option<(Instant, Duration)>,
 }
 
@@ -312,7 +331,7 @@ impl Show {
     pub const fn shown(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Playing(_) | Phase::Paused(_) | Phase::Released
+            Phase::Playing(_) | Phase::Paused(_) | Phase::Released(_)
         )
     }
 
@@ -339,13 +358,19 @@ impl Show {
                     Step::Tell(Command::Pause)
                 })
             }
-            Phase::Paused(_) | Phase::Released if pause.is_none() => {
+            Phase::Paused(_) | Phase::Released(_) if pause.is_none() => {
                 self.phase = Phase::Playing(now);
                 Some(Step::Tell(Command::Play))
             }
             Phase::Paused(since) if now.duration_since(since) >= RELEASE_AFTER => {
-                self.phase = Phase::Released;
+                self.phase = Phase::Released(now);
                 Some(Step::Tell(Command::Release))
+            }
+            Phase::Released(since)
+                if now.duration_since(since) >= REST_AFTER && pause.is_some_and(Pause::unseen) =>
+            {
+                self.phase = Phase::Idle;
+                Some(Step::Rest)
             }
             _ => None,
         }
@@ -362,22 +387,32 @@ impl Show {
             return None;
         }
         self.phase = Phase::Playing(now);
+        self.proven = true;
         Some(Step::Tell(Command::Play))
     }
 
     pub fn failed(&mut self, now: Instant, error: VideoError) -> Step {
-        let hopeless = matches!(
-            error,
+        let hopeless = match error {
             VideoError::Type
-                | VideoError::TooLarge
-                | VideoError::TooWide
-                | VideoError::Codec
-                | VideoError::Missing
-        );
-        self.failures += 1;
+            | VideoError::TooLarge
+            | VideoError::TooWide
+            | VideoError::NoMedia
+            | VideoError::Heavy => true,
+            VideoError::Codec | VideoError::Hevc | VideoError::Av1 => !self.proven,
+            VideoError::Missing
+            | VideoError::InCloud
+            | VideoError::Timeout
+            | VideoError::Failed => false,
+        };
+        self.failures = self.failures.saturating_add(1);
         self.measured = None;
-        if hopeless || self.failures > RESTARTS {
+        if hopeless {
             self.phase = Phase::Over;
+            return Step::GiveUp(error);
+        }
+        let given_up = self.failures.saturating_sub(RESTARTS);
+        if given_up > 0 || matches!(error, VideoError::Missing | VideoError::InCloud) {
+            self.phase = Phase::Waiting(now + AGAIN_AFTER * given_up.clamp(1, LONGEST_WAIT));
             return Step::GiveUp(error);
         }
         self.phase = Phase::Waiting(now + RESTART_AFTER * (1 << (self.failures - 1)));
@@ -400,7 +435,7 @@ impl Show {
         let share = busy.saturating_sub(before).as_secs_f64() / passed.as_secs_f64();
         (share > BUSY_SHARE).then(|| {
             self.phase = Phase::Over;
-            Step::GiveUp(VideoError::Codec)
+            Step::GiveUp(VideoError::Heavy)
         })
     }
 }

@@ -115,6 +115,15 @@ fn spot(author: &Json, id: u64, channel: u64, server: Option<u64>) -> Spot {
     }
 }
 
+fn is_silenced(author: u64) -> bool {
+    RULES.with_borrow(|rules| {
+        rules
+            .silenced
+            .as_ref()
+            .is_some_and(|silenced| silenced.contains(&author))
+    })
+}
+
 pub fn loaded(message: &Json, id: u64, channel: u64, server: Option<u64>, until: u64) {
     let Some(author) = message.get("author") else {
         return;
@@ -127,7 +136,8 @@ pub fn loaded(message: &Json, id: u64, channel: u64, server: Option<u64>, until:
         return;
     };
     let mentioned = mentioned(message);
-    if !mentioned.iter().any(|user| is(user, id))
+    if !is_silenced(from)
+        && !mentioned.iter().any(|user| is(user, id))
         && let Some(me) = keywords::me(id)
     {
         let users = mentioned.iter().map(Json::to_text);
@@ -189,7 +199,7 @@ pub fn rewrite(payload: &Payload) {
     let verdict = RULES.with_borrow(|rules| decide(rules, &seen));
     let me = answered.or_else(|| word.as_ref().and_then(|_| keywords::me(id)));
     if let Some(word) = word {
-        let told = me.is_some() || seen.mentions_me;
+        let told = verdict.silenced || me.is_some() || seen.mentions_me;
         keywords::found(id, &message, &spot, &word, told);
     }
     let title = (created && on(Toggle::NotificationTitle))

@@ -3,11 +3,12 @@ use std::cell::RefCell;
 use plumecord_sdk::avatar;
 
 use crate::Hook;
+use crate::parts::{self, mark};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::ui::{
-    Align, Component, Dialog, DialogSize, Image, Mounted, Node, Scroll, Space, Stack, Text,
-    TextStyle, UiError, mount, open_dialog, open_url, toast,
+    Align, Component, Dialog, DialogSize, Image, Mounted, Node, Scroll, Space, TextStyle, UiError,
+    open_dialog, open_url, toast,
 };
 
 const AVATAR: u32 = 32;
@@ -71,20 +72,8 @@ fn make(component: &Component) -> Result<Node, UiError> {
     Node::create(Hook::RoleMembers.into(), component)
 }
 
-const fn stack(gap: Space, align: Align) -> Stack {
-    Stack {
-        gap,
-        align,
-        wrap: false,
-    }
-}
-
 fn text(value: &str, style: TextStyle) -> Result<Node, UiError> {
-    make(&Component::Text(Text {
-        value: value.to_owned(),
-        style,
-        color: None,
-    }))
+    make(&parts::text(value, style, None))
 }
 
 fn line(index: u32, person: &Person) -> Result<Node, UiError> {
@@ -93,12 +82,12 @@ fn line(index: u32, person: &Person) -> Result<Node, UiError> {
         width: AVATAR,
         height: AVATAR,
     }))?;
-    let _ = mount("hint:round", &picture);
+    mark(&picture, "round");
     let row = Node::create(
         Hook::RolePerson(index).into(),
-        &Component::Row(stack(Space::Sm, Align::Center)),
+        &parts::row(Space::Sm, false),
     )?;
-    let _ = mount("hint:press", &row);
+    mark(&row, "press");
     row.insert(&picture, None);
     row.insert(&text(&person.name, TextStyle::Body)?, None);
     if let Some(username) = person
@@ -112,7 +101,7 @@ fn line(index: u32, person: &Person) -> Result<Node, UiError> {
 }
 
 fn draw(title: String, people: &[Person]) -> Result<(), UiError> {
-    let root = make(&Component::Column(stack(Space::Md, Align::Stretch)))?;
+    let root = make(&parts::column(Space::Md, Align::Stretch))?;
     if people.is_empty() {
         root.insert(&text("Nobody", TextStyle::Body)?, None);
     } else {

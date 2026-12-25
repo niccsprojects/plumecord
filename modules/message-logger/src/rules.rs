@@ -1,3 +1,5 @@
+pub use plumecord_sdk::written_at;
+
 #[must_use]
 pub fn instant(iso: &str) -> Option<u64> {
     let (date, time) = iso.split_once('T')?;
@@ -5,7 +7,7 @@ pub fn instant(iso: &str) -> Option<u64> {
     let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
     let mut time = time.get(..8)?.splitn(3, ':').map(str::parse::<u64>);
     let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
-    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let (year, month) = if month > 2 {
@@ -397,13 +399,6 @@ pub struct Subject {
     pub has: Vec<&'static str>,
 }
 
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
-
-#[must_use]
-pub const fn written_at(id: u64) -> u64 {
-    (id >> 22) + DISCORD_EPOCH
-}
-
 fn day_or_time(value: &str) -> Option<u64> {
     let value = value.to_uppercase();
     if value.contains('T') {
@@ -468,7 +463,18 @@ mod tests {
 
     use super::{Caps, Rows, Size, elements, keep, owed};
 
-    const LIB: &str = include_str!("lib.rs");
+    const LIB: &str = concat!(
+        include_str!("lib.rs"),
+        include_str!("options.rs"),
+        include_str!("entries.rs"),
+        include_str!("filters.rs"),
+        include_str!("cache.rs"),
+        include_str!("saving.rs"),
+        include_str!("keeping.rs"),
+        include_str!("events.rs"),
+        include_str!("drawing.rs"),
+        include_str!("ignoring.rs"),
+    );
     const BLOCKING: [&str; 4] = ["rewrite", "render", "action_visible", "menu_action_visible"];
     const WHOLE_LOG: [&str; 7] = [
         "load_saved",

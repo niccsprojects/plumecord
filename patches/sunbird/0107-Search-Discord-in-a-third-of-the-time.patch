@@ -1,0 +1,1691 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Search Discord in a third of the time
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/hook/src/image.rs                 | 258 +++++++++++++++++++++--
+ crates/sigs/src/index/mod.rs             | 208 +++++++++++++++++-
+ crates/sigs/src/index/op.rs              | 189 ++++++++++++++++-
+ crates/sigs/src/locate.rs                |   2 +-
+ crates/sigs/src/locate/channel_menus.rs  |  11 +-
+ crates/sigs/src/locate/char_count.rs     |  12 +-
+ crates/sigs/src/locate/chat.rs           |  33 ++-
+ crates/sigs/src/locate/code_block.rs     |   4 +
+ crates/sigs/src/locate/elements.rs       |  21 +-
+ crates/sigs/src/locate/favorite_media.rs |  50 +++--
+ crates/sigs/src/locate/fields.rs         |  28 ++-
+ crates/sigs/src/locate/frames.rs         |   9 +-
+ crates/sigs/src/locate/gateway.rs        |  11 +-
+ crates/sigs/src/locate/gpui.rs           |   6 +-
+ crates/sigs/src/locate/http.rs           |  70 ++++--
+ crates/sigs/src/locate/mana_theme.rs     |   4 +-
+ crates/sigs/src/locate/menu.rs           |  53 ++++-
+ crates/sigs/src/locate/modal.rs          |   4 +
+ crates/sigs/src/locate/role_colors.rs    |   2 +-
+ crates/sigs/src/locate/scroll.rs         |  40 ++--
+ crates/sigs/src/locate/svg.rs            |  54 ++---
+ crates/sigscan/src/main.rs               |  19 +-
+ 22 files changed, 964 insertions(+), 124 deletions(-)
+
+diff --git a/crates/hook/src/image.rs b/crates/hook/src/image.rs
+index 52f38811..13ee0bd6 100644
+--- a/crates/hook/src/image.rs
++++ b/crates/hook/src/image.rs
+@@ -245,7 +245,131 @@ static SEARCH_THREADS: LazyLock<usize> =
+ /// [`Image::find_data`]'s results by needle. Locators share anchor strings,
+ /// so a cold start would otherwise scan the whole image for one several times.
+ #[derive(Default)]
+-pub struct DataHits(std::sync::Mutex<HashMap<Box<[u8]>, Vec<usize>>>);
++pub struct DataHits(
++   std::sync::Mutex<HashMap<Box<[u8]>, Vec<usize>>>,
++   std::sync::OnceLock<Sieve>,
++);
++
++struct Sieve(Vec<Vec<Grams>>);
++
++type Grams = [u64; 1 << (Sieve::BITS - 6)];
++
++impl Sieve {
++   const BLOCK: usize = 1 << 16;
++   const AHEAD: usize = 512;
++   const BITS: u32 = 15;
++   const AFTER: usize = 8;
++
++   fn bits(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
++      bytes.windows(4).map(|gram| {
++         let gram = u32::from_le_bytes([gram[0], gram[1], gram[2], gram[3]]);
++         (gram.wrapping_mul(0x9E37_79B1) >> (u32::BITS - Self::BITS)) as usize
++      })
++   }
++
++   fn of(segments: &[&Segment<'_>]) -> Self {
++      let read = |bytes: &[u8], start: usize| -> Grams {
++         let mut grams = [0; 1 << (Self::BITS - 6)];
++         let end = (start + Self::BLOCK + Self::AHEAD + 3).min(bytes.len());
++         for bit in Self::bits(&bytes[start..end]) {
++            grams[bit / 64] |= 1 << (bit % 64);
++         }
++         grams
++      };
++      Self(
++         segments
++            .iter()
++            .map(|segment| {
++               if segment.writable {
++                  return Vec::new();
++               }
++               let bytes: &[u8] = &segment.bytes;
++               let starts = (0..bytes.len()).step_by(Self::BLOCK).collect::<Vec<_>>();
++               let share = starts.len().div_ceil(*SEARCH_THREADS).max(1);
++               std::thread::scope(|scope| {
++                  let parts = starts
++                     .chunks(share)
++                     .map(|starts| {
++                        scope.spawn(move || {
++                           starts
++                              .iter()
++                              .map(|&start| read(bytes, start))
++                              .collect::<Vec<_>>()
++                        })
++                     })
++                     .collect::<Vec<_>>();
++                  parts
++                     .into_iter()
++                     .flat_map(|part| {
++                        part
++                           .join()
++                           .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++                     })
++                     .collect()
++               })
++            })
++            .collect(),
++      )
++   }
++
++   fn find(&self, segments: &[&Segment<'_>], needle: &[u8]) -> Vec<usize> {
++      let finder = memmem::Finder::new(needle);
++      let wanted = Self::bits(needle).take(Self::AHEAD).collect::<Vec<_>>();
++      let mut out = Vec::new();
++      for (segment, blocks) in segments.iter().zip(&self.0) {
++         let bytes: &[u8] = &segment.bytes;
++         if blocks.is_empty() {
++            out.extend(finder.find_iter(bytes).map(|at| segment.addr + at));
++            continue;
++         }
++         let mut next = 0;
++         for (at, grams) in blocks.iter().enumerate() {
++            if !wanted
++               .iter()
++               .all(|bit| grams[bit / 64] & 1 << (bit % 64) != 0)
++            {
++               continue;
++            }
++            let from = next.max(at * Self::BLOCK);
++            let to = ((at + 1) * Self::BLOCK + needle.len() - 1).min(bytes.len());
++            for hit in bytes
++               .get(from..to)
++               .into_iter()
++               .flat_map(|hay| finder.find_iter(hay))
++            {
++               out.push(segment.addr + from + hit);
++               next = from + hit + needle.len();
++            }
++         }
++      }
++      out
++   }
++}
++
++#[derive(Default)]
++pub struct Pointers {
++   span: std::ops::Range<usize>,
++   runs: Vec<Vec<u64>>,
++}
++
++impl Pointers {
++   #[must_use]
++   pub fn to(&self, image: &Image<'_>, target: usize) -> Vec<usize> {
++      if !self.span.contains(&target) {
++         return image.pointers_to(target);
++      }
++      let offset = (target - self.span.start) as u64;
++      self
++         .runs
++         .iter()
++         .flat_map(|run| {
++            let first = run.partition_point(|&at| at >> 32 < offset);
++            run[first..].iter().take_while(move |&&at| at >> 32 == offset)
++         })
++         .map(|&at| self.span.start + (at & 0xFFFF_FFFF) as usize)
++         .collect()
++   }
++}
+ 
+ /// Where an image's `LC_FUNCTION_STARTS` data sits.
+ ///
+@@ -1157,6 +1281,17 @@ impl Image<'static> {
+    }
+ }
+ 
++#[cfg(windows)]
++static OTHERS_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++#[cfg(windows)]
++pub fn others_run() {
++   OTHERS_RUN.store(true, Ordering::Release);
++}
++
++#[cfg(not(windows))]
++pub const fn others_run() {}
++
+ #[cfg(windows)]
+ /// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
+ /// values the slots held. Read-only pages are made writable for the write and
+@@ -1167,6 +1302,19 @@ impl Image<'static> {
+ /// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
+ /// either value.
+ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
++   // SAFETY: forwarded from the caller.
++   unsafe { swap_stopped(writes, false) }
++}
++
++/// # Safety
++///
++/// As [`swap_words`], where with `stop` code only has to accept all the old or
++/// all the new values.
++#[cfg(windows)]
++unsafe fn swap_stopped(
++   writes: &[(usize, usize)],
++   stop: bool,
++) -> Result<Vec<usize>, crate::Error> {
+    let mut info = win32::SystemInfo {
+       arch_or_oem: 0,
+       page_size:   4096,
+@@ -1214,13 +1362,19 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
+       restore.push((page, old));
+    }
+ 
+-   let previous = writes
+-      .iter()
+-      // SAFETY: the caller guarantees aligned, mapped slots, now writable.
+-      .map(|&(slot, value)| {
+-         unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.swap(value, Ordering::AcqRel)
+-      })
+-      .collect();
++   let mut previous = Vec::with_capacity(writes.len());
++   let mut swap = || {
++      for &(slot, value) in writes {
++         // SAFETY: the caller guarantees aligned, mapped slots, now writable.
++         let slot = unsafe { AtomicUsize::from_ptr(slot as *mut usize) };
++         previous.push(slot.swap(value, Ordering::AcqRel));
++      }
++   };
++   if stop {
++      crate::shadowhook::stopped(swap);
++   } else {
++      swap();
++   }
+ 
+    // A page left writable after a failed restore stays that way: the swap
+    // has landed, and reporting an error would hide it from the caller.
+@@ -1258,7 +1412,11 @@ impl Image<'static> {
+          writes.push((word, usize::from_le_bytes(current)));
+       }
+       // SAFETY: aligned words in this module, under the caller's guarantee.
++      #[cfg(not(windows))]
+       unsafe { self.swap_words(&writes) }?;
++      // SAFETY: as above.
++      #[cfg(windows)]
++      unsafe { swap_stopped(&writes, OTHERS_RUN.load(Ordering::Acquire)) }?;
+       // SAFETY: the range was just written and stays mapped.
+       #[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
+       unsafe {
+@@ -1750,12 +1908,27 @@ impl Image<'_> {
+             .lock()
+             .unwrap_or_else(PoisonError::into_inner)
+       };
+-      if let Some(hits) = lock().get(needle) {
++      let known = lock();
++      if let Some(hits) = known.get(needle) {
+          return hits.clone();
+       }
+-      let hits = self.find_in(needle, |segment| {
+-         self.format == Format::Elf || !segment.executable
+-      });
++      let searches = known.len();
++      drop(known);
++      let keep = |segment: &Segment<'_>| self.format == Format::Elf || !segment.executable;
++      let hits = if needle.len() < 4 || searches < Sieve::AFTER {
++         self.find_in(needle, keep)
++      } else {
++         let segments = self
++            .segments
++            .iter()
++            .filter(|segment| keep(segment))
++            .collect::<Vec<_>>();
++         self
++            .data_hits
++            .1
++            .get_or_init(|| Sieve::of(&segments))
++            .find(&segments, needle)
++      };
+       lock().insert(needle.into(), hits.clone());
+       hits
+    }
+@@ -2432,6 +2605,67 @@ mod tests {
+       }
+    }
+ 
++   #[test]
++   fn a_sieve_finds_what_a_whole_search_finds() {
++      const LEN: usize = Sieve::BLOCK * 3 + 1234;
++      let mut state = 0x9E37_79B9_u32;
++      let mut text = |letters: u32| {
++         (0..LEN)
++            .map(|_| {
++               state ^= state << 13;
++               state ^= state >> 17;
++               state ^= state << 5;
++               b'a' + u8::try_from(state % letters).unwrap()
++            })
++            .collect::<Vec<u8>>()
++      };
++      let segments = [
++         (0x10_0000, 2, false),
++         (0x20_0000, 26, false),
++         (0x30_0000, 26, true),
++      ]
++      .map(|(addr, letters, writable)| {
++         Segment {
++            addr,
++            bytes: Cow::Owned(text(letters)),
++            executable: false,
++            writable,
++         }
++      });
++      let segments = segments.iter().collect::<Vec<_>>();
++      let sieve = Sieve::of(&segments);
++      let mut needles = vec![
++         b"aaaa".to_vec(),
++         b"abab".to_vec(),
++         b"ababab".to_vec(),
++         b"none of it".to_vec(),
++      ];
++      for segment in &segments {
++         for block in 1..4 {
++            for (before, len) in [(0, 4), (3, 4), (1, 9), (8, 9), (40, 700), (690, 700)] {
++               let at = block * Sieve::BLOCK - before;
++               needles.push(segment.bytes[at..at + len].to_vec());
++            }
++         }
++         needles.push(segment.bytes[LEN - 6..].to_vec());
++         needles.push(segment.bytes[..6].to_vec());
++      }
++      for needle in needles {
++         let whole = segments
++            .iter()
++            .flat_map(|segment| {
++               memmem::find_iter(&segment.bytes, &needle).map(|at| segment.addr + at)
++            })
++            .collect::<Vec<_>>();
++         assert_eq!(
++            sieve.find(&segments, &needle),
++            whole,
++            "{} bytes",
++            needle.len()
++         );
++      }
++   }
++
+    #[test]
+    fn find_in_pieces_matches_serial_across_every_boundary() {
+       // Two-letter text makes self-overlapping needles match across pieces.
+diff --git a/crates/sigs/src/index/mod.rs b/crates/sigs/src/index/mod.rs
+index b90f4fec..f830624c 100644
+--- a/crates/sigs/src/index/mod.rs
++++ b/crates/sigs/src/index/mod.rs
+@@ -16,10 +16,21 @@ pub mod op;
+ pub(crate) mod thumb;
+ 
+ use std::{
++   any::Any,
+    borrow::Cow,
++   collections::HashMap,
+    marker::PhantomData,
+    ops::Range,
+-   sync::OnceLock,
++   sync::{
++      Arc,
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
+ };
+ 
+ use phoenix_hook::{
+@@ -112,6 +123,14 @@ impl Shared<'_> {
+    }
+ }
+ 
++type Once = Arc<OnceLock<Box<dyn Any + Send + Sync>>>;
++
++static COMPARED: AtomicBool = AtomicBool::new(false);
++
++pub fn compare_scans() {
++   COMPARED.store(true, Ordering::Relaxed);
++}
++
+ pub struct Index<'img> {
+    pub image: &'img Image<'img>,
+    pub isa:   Isa,
+@@ -121,6 +140,7 @@ pub struct Index<'img> {
+    strs:      OnceLock<Cow<'static, [StrSlot]>>,
+    registry:  OnceLock<Found<GatewayRegistry>>,
+    pointers:  OnceLock<Pointers>,
++   once:      Mutex<HashMap<&'static str, Once>>,
+ }
+ 
+ impl<'img> Index<'img> {
+@@ -296,6 +316,7 @@ impl<'img> Index<'img> {
+          strs: OnceLock::new(),
+          registry: OnceLock::new(),
+          pointers: OnceLock::new(),
++         once: Mutex::default(),
+       };
+       index.add_leaves();
+       index
+@@ -676,6 +697,7 @@ impl<'img> Index<'img> {
+          strs: OnceLock::new(),
+          registry: OnceLock::new(),
+          pointers: OnceLock::new(),
++         once: Mutex::default(),
+       };
+       drop(index.tables.set(Tables {
+          calls: Refs(Cow::Borrowed(calls)),
+@@ -785,6 +807,83 @@ impl<'img> Index<'img> {
+       self.funcs(starts)
+    }
+ 
++   #[must_use]
++   pub fn heads_if(
++      &self,
++      steps: usize,
++      most: usize,
++      code: impl Fn(&[u8]) -> bool + Sync,
++      ops: impl Fn(&[Step]) -> bool + Sync,
++      keep: Option<&(dyn Fn(&[Step]) -> bool + Sync)>,
++   ) -> Funcs<'_> {
++      let x86 = !matches!(self.isa, Isa::Aarch64 | Isa::Thumb2);
++      let bytes = steps * if x86 { 15 } else { 4 };
++      let starts = across(&self.functions, |part| {
++         let mut head = Vec::new();
++         let mut passes = |start: usize, end: usize| {
++            let end = end.min(start + bytes);
++            if x86 && !self.image.read(start, end - start).is_some_and(&code) {
++               return false;
++            }
++            let mut asks = |registers: bool, ask: &dyn Fn(&[Step]) -> bool| {
++               op::decode_into(
++                  self.image, self.isa, start, end, steps, registers, &mut head,
++               );
++               ask(&head)
++            };
++            asks(false, &ops) && keep.is_none_or(|keep| asks(true, keep))
++         };
++         part
++            .iter()
++            .filter(|&&(start, end)| end - start <= most && passes(start, end))
++            .map(|&(start, _)| start)
++            .collect::<Vec<_>>()
++      })
++      .into_iter()
++      .flatten()
++      .collect::<Vec<usize>>();
++      let found = self.funcs(starts);
++      if COMPARED.load(Ordering::Relaxed) {
++         let all = self
++            .heads(steps, |head| {
++               keep.map_or_else(|| ops(head), |keep| keep(head))
++            })
++            .filter(|func| func.size() <= most);
++         let starts = |funcs: &Funcs<'_>| funcs.iter().map(|func| func.start).collect::<Vec<_>>();
++         assert_eq!(
++            starts(&found),
++            starts(&all),
++            "a scan in stages missed a function"
++         );
++      }
++      found
++   }
++
++   #[must_use]
++   pub fn op_heads(&self, steps: usize, keep: impl Fn(&[Step]) -> bool + Sync) -> Funcs<'_> {
++      self.heads_if(steps, usize::MAX, |_| true, keep, None)
++   }
++
++   pub fn once<T: Clone + Send + Sync + 'static>(
++      &self,
++      name: &'static str,
++      find: impl FnOnce() -> T,
++   ) -> T {
++      let slot = Arc::clone(
++         self
++            .once
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .entry(name)
++            .or_default(),
++      );
++      slot
++         .get_or_init(|| Box::new(find()))
++         .downcast_ref::<T>()
++         .unwrap_or_else(|| panic!("{name} is kept as another type"))
++         .clone()
++   }
++
+    /// Where the string or constant `needle` sits, per [`Image::find_data`].
+    #[must_use]
+    pub fn text(&self, needle: &[u8]) -> Vec<usize> {
+@@ -919,7 +1018,10 @@ impl<'img> Index<'img> {
+    #[must_use]
+    pub fn source(&self, suffix: &str) -> Funcs<'_> {
+       let sites = self
+-         .locations()
++         .once("locations", || {
++            Arc::new(self.locations().collect::<Vec<_>>())
++         })
++         .iter()
+          .filter(|location| location.ends_with(self, suffix))
+          .flat_map(|location| {
+             self
+@@ -1068,6 +1170,21 @@ impl<'ix> Func<'ix> {
+       op::decode_head(self.ix.image, self.ix.isa, self.start, self.end, count)
+    }
+ 
++   #[must_use]
++   pub(crate) fn ops(&self) -> Vec<Step> {
++      let mut steps = Vec::new();
++      op::decode_into(
++         self.ix.image,
++         self.ix.isa,
++         self.start,
++         self.end,
++         usize::MAX,
++         false,
++         &mut steps,
++      );
++      steps
++   }
++
+    /// The functions this one calls, in instruction order, tail jumps
+    /// included. On arm64 the outliner turns repeated sequences into a few
+    /// frameless instructions ending in `b T` or `ret`: a call to one counts as
+@@ -1085,7 +1202,7 @@ impl<'ix> Func<'ix> {
+    #[must_use]
+    pub fn calls_at(&self) -> Vec<(usize, usize)> {
+       self
+-         .steps()
++         .ops()
+          .iter()
+          .filter_map(|step| self.callee(step).map(|target| (step.at, target)))
+          .collect()
+@@ -1167,7 +1284,7 @@ impl<'ix> Func<'ix> {
+    #[must_use]
+    pub fn loads(&self) -> Vec<usize> {
+       self
+-         .steps()
++         .ops()
+          .iter()
+          .filter_map(|step| {
+             match step.op {
+@@ -1357,6 +1474,29 @@ pub(crate) mod test_image {
+       }
+    }
+ 
++   pub const ROOM: usize = 0x80;
++
++   pub fn call(at: usize, to: usize) -> [u8; 5] {
++      let rel = (BASE + ROOM * to).cast_signed() - (at + 5).cast_signed();
++      let [a, b, c, d] = i32::try_from(rel).unwrap().to_le_bytes();
++      [0xE8, a, b, c, d]
++   }
++
++   pub fn x86_64<T>(functions: &[&[u8]], read: impl Fn(&Index<'_>) -> T) -> T {
++      let mut code = vec![0xCC; ROOM * functions.len()];
++      let mut starts = vec![1];
++      for (room, function) in code.chunks_exact_mut(ROOM).zip(functions) {
++         room[..function.len()].copy_from_slice(function);
++         starts.extend([0x80, 0x01]);
++      }
++      starts.truncate(2 * functions.len() - 1);
++      let (at, len) = (BASE + code.len(), starts.len());
++      code.extend(starts);
++      let mut image = image(Format::Elf, code);
++      image.function_starts = Some(FunctionStarts::new(at, len, BASE - 1));
++      read(&Index::new(&image, Isa::X86_64 { win64: true }))
++   }
++
+    /// Synthetic Mach-O function boundaries, encoded as byte deltas from BASE - 1.
+    pub fn macho(mut code: Vec<u8>, starts: &[u8]) -> Image<'static> {
+       let end = BASE + code.len();
+@@ -1417,3 +1557,63 @@ mod share_tests {
+       assert_eq!(copy.base, index.base);
+    }
+ }
++
++#[cfg(all(test, desktop_locators))]
++mod stage_tests {
++   use std::cell::Cell;
++
++   use super::{
++      test_image::{
++         BASE,
++         ROOM,
++         x86_64,
++      },
++      *,
++   };
++
++   #[test]
++   fn stages_find_what_one_scan_finds() {
++      let functions: [&[u8]; 4] = [
++         &[0xC6, 0x41, 0x10, 0x01, 0xC3],
++         &[0xC6, 0x41, 0x18, 0x01, 0xC3],
++         &[0x31, 0xC9, 0xC6, 0x41, 0x10, 0x01],
++         &[0xC3],
++      ];
++      let stores = |head: &[Step]| {
++         head.iter().any(|step| {
++            matches!(step.op, Op::Store {
++               offset: 16,
++               size: 1,
++               ..
++            })
++         })
++      };
++      let through_argument =
++         |head: &[Step]| stores(head) && head.iter().all(|step| step.writes & 1 << 1 == 0);
++      let starts = |funcs: Funcs<'_>| funcs.iter().map(|func| func.start).collect::<Vec<_>>();
++      let (one, stages, small) = x86_64(&functions, |ix| {
++         let code = |code: &[u8]| op::may_store_byte(code, 16);
++         (
++            starts(ix.heads(8, through_argument)),
++            starts(ix.heads_if(8, usize::MAX, code, stores, Some(&through_argument))),
++            starts(ix.heads_if(8, ROOM - 1, code, stores, None)),
++         )
++      });
++      assert_eq!(one, [BASE]);
++      assert_eq!(stages, one);
++      assert!(small.len() <= 2);
++   }
++
++   #[test]
++   fn a_part_is_looked_for_once() {
++      let asked = Cell::new(0);
++      let find = || {
++         asked.set(asked.get() + 1);
++         Err::<usize, _>("nothing".to_owned())
++      };
++      x86_64(&[&[0xC3]], |ix| {
++         assert_eq!(ix.once("part", find), ix.once("part", find));
++      });
++      assert_eq!(asked.get(), 1);
++   }
++}
+diff --git a/crates/sigs/src/index/op.rs b/crates/sigs/src/index/op.rs
+index 1210c8a8..62eb3ad1 100644
+--- a/crates/sigs/src/index/op.rs
++++ b/crates/sigs/src/index/op.rs
+@@ -485,6 +485,86 @@ pub enum Native {
+    Thumb(u32),
+ }
+ 
++#[cfg(desktop_locators)]
++fn opens_frame(code: &[u8]) -> bool {
++   code.starts_with(&[0x55, 0x48, 0x89, 0xE5]) || code.starts_with(&[0x55, 0x48, 0x8B, 0xEC])
++}
++
++#[cfg(desktop_locators)]
++fn may_address(code: &[u8], base: Option<Reg>, offset: i32) -> bool {
++   let Some((&modrm, rest)) = code.split_first() else {
++      return false;
++   };
++   let (reg, rest) = if modrm & 7 == 4 {
++      let Some((&sib, rest)) = rest.split_first() else {
++         return false;
++      };
++      (sib & 7, rest)
++   } else {
++      (modrm & 7, rest)
++   };
++   base.is_none_or(|base| reg == base & 7)
++      && match modrm >> 6 {
++         0 => offset == 0,
++         1 => {
++            rest
++               .first()
++               .is_some_and(|&by| i32::from(by.cast_signed()) == offset)
++         },
++         2 => {
++            rest
++               .first_chunk()
++               .is_some_and(|&by| i32::from_le_bytes(by) == offset)
++         },
++         _ => false,
++      }
++}
++
++#[cfg(desktop_locators)]
++pub(crate) fn may_store_byte(code: &[u8], offset: i32) -> bool {
++   opens_frame(code)
++      || (1..code.len())
++         .any(|at| matches!(code[at - 1], 0x88 | 0xC6) && may_address(&code[at..], None, offset))
++}
++
++#[cfg(desktop_locators)]
++pub(crate) fn may_load_word(code: &[u8], base: Reg, offset: i32) -> bool {
++   opens_frame(code)
++      || (1..code.len())
++         .any(|at| code[at - 1] == 0x8B && may_address(&code[at..], Some(base), offset))
++}
++
++#[cfg(desktop_locators)]
++pub(crate) fn may_hold(code: &[u8], value: isize) -> bool {
++   let Some(low) = u16::try_from(value)
++      .ok()
++      .filter(|low| (0x100..0x8000).contains(low))
++   else {
++      return true;
++   };
++   opens_frame(code) || code.windows(2).any(|pair| pair == low.to_le_bytes())
++}
++
++#[cfg(desktop_locators)]
++pub(crate) fn may_move_from(code: &[u8], src: Reg) -> bool {
++   let is = |field: u8| field & 7 == src & 7 || src < 4 && field & 7 == src + 4;
++   code.windows(2).any(|pair| {
++      let modrm = pair[1];
++      modrm >> 6 == 3
++         && match pair[0] {
++            0x88 | 0x89 => is(modrm >> 3),
++            0x8A | 0x8B | 0x63 | 0xB6 | 0xB7 | 0xBE | 0xBF => is(modrm),
++            _ => false,
++         }
++   })
++}
++
++pub(crate) fn may_load_address(code: &[u8]) -> bool {
++   code
++      .windows(2)
++      .any(|pair| pair[0] == 0x8D && pair[1] & 0xC7 == 0x05)
++}
++
+ /// Decodes `[start, end)` of `image`, which holds `isa` code.
+ pub fn decode(image: &Image<'_>, isa: Isa, start: usize, end: usize) -> Vec<Step> {
+    decode_head(image, isa, start, end, usize::MAX)
+@@ -940,7 +1020,7 @@ fn x86(
+ 
+    let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+-   let mut info = InstructionInfoFactory::new();
++   let mut info = registers.then(InstructionInfoFactory::new);
+    // x86 instructions average about four bytes.
+    steps.reserve(limit.min(code.len() / 4 + 1));
+    // The immediate the previous instruction pushed: `push 1; pop rsi` is how
+@@ -961,7 +1041,9 @@ fn x86(
+       }
+       let at = usize::try_from(instruction.ip()).unwrap_or(0);
+       let op = x86_op(image, &instruction, pushed);
+-      let writes = if registers { x86_writes(&mut info, &instruction) } else { 0 };
++      let writes = info
++         .as_mut()
++         .map_or(0, |info| x86_writes(info, &instruction));
+       let moves_sp = instruction.op_count() == 2
+          && instruction.op0_register() == Register::RSP
+          && !matches!(instruction.op1_kind(), OpKind::Register | OpKind::Memory);
+@@ -1514,3 +1596,106 @@ fn arm64_other(word: u32) -> (Op, Option<(Reg, isize)>) {
+ /// How far after an `adrp` its `add` or `ldr` is looked for, as in
+ /// [`arm64::code_refs`].
+ pub const PAIR_REACH: usize = 12;
++
++#[cfg(all(test, desktop_locators))]
++mod byte_tests {
++   use super::*;
++   use crate::index::test_image::image;
++
++   #[test]
++   #[allow(
++      clippy::cast_possible_truncation,
++      clippy::cast_possible_wrap,
++      reason = "the values are the small ones below"
++   )]
++   fn no_op_a_filter_is_for_passes_it_unseen() {
++      const PREFIXES: [&[u8]; 9] = [
++         &[],
++         &[0x41],
++         &[0x44],
++         &[0x48],
++         &[0x4C],
++         &[0x66],
++         &[0x67],
++         &[0x0F],
++         &[0x48, 0x0F],
++      ];
++      const SIBS: [u8; 5] = [0x00, 0x22, 0x24, 0x25, 0xE5];
++      let image = image(Format::Pe, Vec::new());
++      let mut steps = Vec::new();
++      let mut seen = [0; 5];
++      let mut check = |code: &[u8], value: i32| {
++         steps.clear();
++         x86(&image, code, 0x1000, 1, false, &mut steps);
++         let Some(step) = steps.first() else {
++            return;
++         };
++         let value = value as isize;
++         let mut saw = |kind: usize, passes: bool| {
++            seen[kind] += 1;
++            assert!(passes, "{:?} in {code:x?}", step.op);
++         };
++         match step.op {
++            Op::Store {
++               offset, size: 1, ..
++            } if offset == value => {
++               saw(0, may_store_byte(code, offset as i32));
++            },
++            Op::Addr { .. } => saw(1, may_load_address(code)),
++            Op::Load {
++               base,
++               offset,
++               size: 8,
++               ..
++            } => {
++               saw(2, may_load_word(code, base, offset as i32));
++            },
++            Op::Move { src, .. } => saw(3, may_move_from(code, src)),
++            _ => {},
++         }
++         let held = match step.op {
++            Op::Offset { offset, .. } | Op::Load { offset, .. } => Some(offset),
++            Op::Imm { value, .. } => Some(value as isize),
++            _ => None,
++         };
++         if let Some(held) = held {
++            saw(4, may_hold(code, held));
++         }
++      };
++      for prefix in PREFIXES {
++         for opcode in 0..=u8::MAX {
++            for value in [0_i32, 16, 0x1C0, 0x1_2340] {
++               check(
++                  &[prefix, &[opcode][..], &value.to_le_bytes(), &[0; 8]].concat(),
++                  value,
++               );
++               for modrm in 0..=u8::MAX {
++                  let sibs = if modrm & 7 == 4 {
++                     &SIBS[..]
++                  } else {
++                     &SIBS[..1]
++                  };
++                  for &sib in sibs {
++                     let mut code = [prefix, &[opcode, modrm][..]].concat();
++                     if modrm & 7 == 4 && modrm >> 6 != 3 {
++                        code.push(sib);
++                     }
++                     code.extend(value.to_le_bytes());
++                     code.extend(value.to_le_bytes());
++                     code.extend([0; 4]);
++                     check(&code, value);
++                  }
++               }
++            }
++         }
++      }
++      assert!(seen.iter().all(|&count| count > 50), "{seen:?}");
++   }
++
++   #[test]
++   fn a_frame_can_move_a_store_to_any_offset() {
++      let code = [0x55, 0x48, 0x89, 0xE5, 0xC6, 0x45, 0x20, 0x00];
++      assert!(may_store_byte(&code, 16));
++      assert!(!may_store_byte(&code[4..], 16));
++   }
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index dfc013b2..03278455 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -4593,7 +4593,7 @@ pub fn emoji_check(ix: &Index<'_>) -> Found<EmojiCheck> {
+    // Rejecting on the first instruction past the frame keeps the scan of every
+    // function to three decodes each.
+    let checks = ix
+-      .heads(FRAME + 1, |head| {
++      .op_heads(FRAME + 1, |head| {
+          head.get(x86_frame(ix, head)).is_some_and(opens)
+       })
+       .filter(|func| {
+diff --git a/crates/sigs/src/locate/channel_menus.rs b/crates/sigs/src/locate/channel_menus.rs
+index 77307cae..2ed5f3be 100644
+--- a/crates/sigs/src/locate/channel_menus.rs
++++ b/crates/sigs/src/locate/channel_menus.rs
+@@ -18,6 +18,7 @@ use crate::{
+          self,
+          Val,
+       },
++      op,
+    },
+    one,
+ };
+@@ -109,6 +110,7 @@ fn returns_items(ix: &Index<'_>, what: &str, build: usize, item_size: usize) ->
+ }
+ 
+ const HEAD: usize = 48;
++const BOOLS: isize = 0xB0;
+ 
+ pub fn person_place(ix: &Index<'_>, build: usize) -> Found<PersonPlace> {
+    const GUILD: usize = 2;
+@@ -151,7 +153,13 @@ pub fn person_place(ix: &Index<'_>, build: usize) -> Found<PersonPlace> {
+    let context = stack_arg(ix, slot)
+       .ok_or_else(|| format!("no argument of the person menu is at {slot:#x}"))?;
+    let mut channels = ix
+-      .heads(HEAD, |head| channel_twice(ix, head).is_some())
++      .heads_if(
++         HEAD,
++         usize::MAX,
++         |code| i32::try_from(BOOLS).is_ok_and(|bools| op::may_store_byte(code, bools)),
++         |head| channel_twice(ix, head).is_some(),
++         None,
++      )
+       .iter()
+       .filter_map(|func| channel_twice(ix, &func.head(HEAD)))
+       .collect::<Vec<_>>();
+@@ -168,7 +176,6 @@ pub fn person_place(ix: &Index<'_>, build: usize) -> Found<PersonPlace> {
+ }
+ 
+ fn channel_twice(ix: &Index<'_>, head: &[Step]) -> Option<usize> {
+-   const BOOLS: isize = 0xB0;
+    let stored = |base: Reg, offset: isize, size: u8| {
+       head.iter().find_map(|step| {
+          match step.op {
+diff --git a/crates/sigs/src/locate/char_count.rs b/crates/sigs/src/locate/char_count.rs
+index 7ebc2a99..2427f9dd 100644
+--- a/crates/sigs/src/locate/char_count.rs
++++ b/crates/sigs/src/locate/char_count.rs
+@@ -66,7 +66,13 @@ pub fn char_count(ix: &Index<'_>) -> Found<CharCount> {
+    let limit = ix.isa.arg(3).ok_or("no fourth argument register")?;
+    // From 2.0.101652 a few siblings compare the length with 2001 too; only the
+    // state compares the limit, the fourth argument kept in a register.
+-   let states = ix.heads(STATE_REACH, |steps| {
++   let compares_free = |code: &[u8]| {
++      let free = FREE.map(u64::to_le_bytes);
++      code
++         .windows(2)
++         .any(|pair| free.iter().any(|free| pair == &free[..2]))
++   };
++   let states = ix.heads_if(STATE_REACH, usize::MAX, compares_free, |steps| {
+       let kept: Vec<_> = steps
+          .iter()
+          .filter_map(|step| {
+@@ -79,7 +85,9 @@ pub fn char_count(ix: &Index<'_>) -> Found<CharCount> {
+       steps.iter().any(|step| {
+          matches!(step.op, Op::Cmp { reg, value } if FREE.contains(&value) && kept.contains(&reg))
+       })
+-   });
++      },
++      None,
++   );
+    let found: Vec<(usize, (usize, Layout))> = states
+       .iter()
+       .filter_map(|state| Some((state.start, always_for(ix, state)?)))
+diff --git a/crates/sigs/src/locate/chat.rs b/crates/sigs/src/locate/chat.rs
+index f4ee59c4..b9af728e 100644
+--- a/crates/sigs/src/locate/chat.rs
++++ b/crates/sigs/src/locate/chat.rs
+@@ -178,13 +178,42 @@ pub fn own_editable(ix: &Index<'_>, id: usize) -> Found<OwnEditable> {
+       ix.isa.arg(0).ok_or("no argument registers")?,
+       ix.isa.arg(1).ok_or("no argument registers")?,
+    );
+-   let entries = ix.heads(ENTRY_HEAD, |steps| compares_entry(ix, steps));
++   let entry = ix.isa.arg(1);
++   let entries = ix.heads_if(
++      ENTRY_HEAD,
++      usize::MAX,
++      |code| {
++         code[..code.len().min(15)]
++            .windows(2)
++            .any(|pair| pair[0] == 0x80 && pair[1] & 0x38 == 0x38)
++      },
++      |steps| {
++         matches!(steps.first(), Some(Step {
++            op: Op::CmpMem { base, size: 1, value: 0, .. }, ..
++         }) if Some(*base) == entry)
++      },
++      Some(&|steps| compares_entry(ix, steps)),
++   );
+    if entries.len() != 0 {
+       return entries
+          .one("the Up arrow's check of an entry")
+          .map(|func| OwnEditable::Entry(func.start));
+    }
+-   ix.heads(HEAD, |steps| compares_author(ix, steps, message, user))
++   ix.heads_if(
++      HEAD,
++      usize::MAX,
++      |code| {
++         code
++            .windows(2)
++            .any(|pair| pair[0] & 0xF8 == 0x48 && pair[1] == 0x39)
++      },
++      |steps| {
++         steps
++            .iter()
++            .any(|step| matches!(step.op, Op::Load { base, size: 8, .. } if base == message))
++      },
++      Some(&|steps| compares_author(ix, steps, message, user)),
++   )
+       .filter(|func| {
+          func.callers().iter().any(|caller| {
+             let steps = caller.steps();
+diff --git a/crates/sigs/src/locate/code_block.rs b/crates/sigs/src/locate/code_block.rs
+index cb3b0ba7..21054acd 100644
+--- a/crates/sigs/src/locate/code_block.rs
++++ b/crates/sigs/src/locate/code_block.rs
+@@ -63,6 +63,10 @@ pub struct CodeBlock {
+ }
+ 
+ pub fn code_block(ix: &Index<'_>) -> Found<CodeBlock> {
++   ix.once("code block", || find_code_block(ix))
++}
++
++fn find_code_block(ix: &Index<'_>) -> Found<CodeBlock> {
+    let copies = ix.literal(GROUP).and(&ix.literal(COPY));
+    let (row, view) = in_a_chat(ix, &copies)?;
+    let mut found = Vec::new();
+diff --git a/crates/sigs/src/locate/elements.rs b/crates/sigs/src/locate/elements.rs
+index a47a4bec..1ca4a9fd 100644
+--- a/crates/sigs/src/locate/elements.rs
++++ b/crates/sigs/src/locate/elements.rs
+@@ -16,6 +16,7 @@ use crate::{
+          self,
+          Val,
+       },
++      op,
+    },
+    layout,
+    locate::{
+@@ -118,7 +119,17 @@ const REQUEST_LAYOUT: &[u8] = b"must call request_layout only once";
+ pub fn element_layout(ix: &Index<'_>) -> Found<ElementLayout> {
+    let names = names(ix)?;
+    let candidates = ix
+-      .heads(CHILDREN_HEAD, |head| takes_children(ix, head))
++      .heads_if(
++         CHILDREN_HEAD,
++         usize::MAX,
++         |code| {
++            ix.isa
++               .arg(1)
++               .is_some_and(|iter| [0, 16].iter().all(|&at| op::may_load_word(code, iter, at)))
++         },
++         |head| takes_children(ix, head),
++         Some(&|head| takes_children(ix, head)),
++      )
+       .filter(|func| steps_by_children(ix, func));
+    one_decoded("children layout", candidates.iter(), |children| {
+       let mut chain = vec![*children];
+@@ -828,7 +839,13 @@ fn node_style(ix: &Index<'_>) -> Found<NodeStyle> {
+       named.get(name).copied().ok_or_else(|| format!("StyleRefinement Debug has no {name}"))
+    };
+    let display = field("display")?;
+-   let refines = ix.heads(HEAD, |head| tests_field(ix, head, display));
++   let refines = ix.heads_if(
++      HEAD,
++      usize::MAX,
++      |code| isize::try_from(display).is_ok_and(|display| op::may_hold(code, display)),
++      |head| tests_field(ix, head, display),
++      Some(&|head| tests_field(ix, head, display)),
++   );
+    one_decoded("Style::refine", refines.iter(), |refine| {
+       let copied = refine_copies(ix, refine.steps());
+       let to = |name: &str, size: u8| {
+diff --git a/crates/sigs/src/locate/favorite_media.rs b/crates/sigs/src/locate/favorite_media.rs
+index dbc2a28a..5bcd5d9e 100644
+--- a/crates/sigs/src/locate/favorite_media.rs
++++ b/crates/sigs/src/locate/favorite_media.rs
+@@ -738,19 +738,25 @@ fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
+       .collect::<Vec<_>>();
+    if selectors.is_empty() {
+       selectors = ix
+-         .heads(HEAD, |head| {
+-            head.iter().any(|step| {
+-               matches!(
+-                  step.op,
+-                  Op::Cmp {
+-                     value: 0..=0xFF,
+-                     ..
+-                  } | Op::CmpMem { size: 1, .. }
+-               )
+-            })
+-         })
++         .heads_if(
++            HEAD,
++            ACCESSORY_MOST,
++            |_| true,
++            |head| {
++               head.iter().any(|step| {
++                  matches!(
++                     step.op,
++                     Op::Cmp {
++                        value: 0..=0xFF,
++                        ..
++                     } | Op::CmpMem { size: 1, .. }
++                  )
++               })
++            },
++            None,
++         )
+          .iter()
+-         .filter(|func| func.size() <= 256)
++         .filter(|func| skips_together(func))
+          .filter_map(|&func| shaped(func))
+          .collect();
+    }
+@@ -875,6 +881,24 @@ fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<u8>
+    (reads_play && tests_animation).then_some(args)
+ }
+ 
++const ACCESSORY_MOST: usize = 256;
++
++fn skips_together(func: &Func<'_>) -> bool {
++   let steps = func.ops();
++   let to = |mnemonic| {
++      steps
++         .iter()
++         .filter(move |step| matches!(step.native, Native::X86(is) if is == mnemonic))
++         .filter_map(|step| {
++            match step.op {
++               Op::Branch(target) => Some(target),
++               _ => None,
++            }
++         })
++   };
++   to(Mnemonic::Jne).any(|target| to(Mnemonic::Je).any(|other| other == target))
++}
++
+ /// The selector `(out, window, metadata, id, format, allowed, selected,
+ /// context)` draws nothing unless `format` is the GIF one it compares with,
+ /// returns an empty accessory for null metadata, and otherwise hands its
+@@ -885,7 +909,7 @@ fn accessory_format(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<u8> {
+    const FORMAT: usize = 4;
+    const SELECTED: usize = 6;
+    const CONTEXT: usize = 7;
+-   if func.size() > 256 {
++   if func.size() > ACCESSORY_MOST {
+       return None;
+    }
+    let body = Body::new(ix, abi, func)?;
+diff --git a/crates/sigs/src/locate/fields.rs b/crates/sigs/src/locate/fields.rs
+index 4a5d5395..be6e3d67 100644
+--- a/crates/sigs/src/locate/fields.rs
++++ b/crates/sigs/src/locate/fields.rs
+@@ -29,6 +29,7 @@ use crate::{
+          imm_of,
+          walk,
+       },
++      op,
+    },
+    layout,
+    locate::{
+@@ -48,7 +49,7 @@ use crate::{
+ 
+ const RICH_TEXT_STATE: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
+ 
+-#[derive(Debug, serde::Serialize, serde::Deserialize)]
++#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct TextFields {
+    pub cx_new_single:       usize,
+    pub cx_new_multiline:    usize,
+@@ -154,6 +155,10 @@ struct SetValue {
+ /// member most others call, and `set_value` the one calling
+ /// `SharedString::from` and then `text_get`.
+ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
++   ix.once("text fields", || find_text_fields(ix))
++}
++
++fn find_text_fields(ix: &Index<'_>) -> Found<TextFields> {
+    let (ctor_single, ctor_multi, inner, slots) = field_state_new(ix)?;
+    let single = cx_new(ix, ctor_single, inner, "cx.new(FieldState::new)")?;
+    let multi = cx_new(ix, ctor_multi, inner, "cx.new(FieldState::new_multiline)")?;
+@@ -348,7 +353,26 @@ fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, [usize; 3])> {
+    };
+ 
+    let mut by_inner = HashMap::<usize, ([Option<usize>; 2], Option<usize>)>::new();
+-   for func in ix.heads(THUNK, |head| thunk(head).is_some()) {
++   let forwards = |head: &[Step]| {
++      let has = |want: &dyn Fn(Op) -> bool| head.iter().any(|step| want(step.op));
++      let moves = |from: Reg, held: bool| {
++         held || has(&|op| matches!(op, Op::Move { src, .. } if src == from))
++      };
++      has(&|op| matches!(op, Op::Imm { value: 0 | 1, .. }))
++         && moves(from_a, layouts.iter().any(|&(_, a, _)| a == Some(from_a)))
++         && moves(from_b, layouts.iter().any(|&(.., b)| b == Some(from_b)))
++   };
++   let thunks = ix.heads_if(
++      THUNK,
++      usize::MAX,
++      |code| {
++         (layouts.iter().any(|&(_, a, _)| a == Some(from_a)) || op::may_move_from(code, from_a))
++            && (layouts.iter().any(|&(.., b)| b == Some(from_b)) || op::may_move_from(code, from_b))
++      },
++      forwards,
++      Some(&|head| thunk(head).is_some()),
++   );
++   for func in thunks {
+       if let Some((multiline, inner, value)) = thunk(&func.head(THUNK)) {
+          let (pair, built) = by_inner.entry(inner).or_default();
+          pair[usize::from(multiline)].get_or_insert(func.start);
+diff --git a/crates/sigs/src/locate/frames.rs b/crates/sigs/src/locate/frames.rs
+index 94b8312b..5a3f112d 100644
+--- a/crates/sigs/src/locate/frames.rs
++++ b/crates/sigs/src/locate/frames.rs
+@@ -18,6 +18,7 @@ use crate::{
+       Step,
+       Value,
+       flow,
++      op,
+    },
+    locate::mana_theme::scene_draw,
+    one,
+@@ -236,7 +237,13 @@ fn presents(ix: &Index<'_>, slots: &[isize], conv: CallConv) -> Vec<(usize, usiz
+          })
+    };
+    let mut found = ix
+-      .heads(HEAD, shaped)
++      .heads_if(
++         HEAD,
++         usize::MAX,
++         |code| i32::try_from(RC_VALUE).is_ok_and(|value| op::may_store_byte(code, value)),
++         shaped,
++         None,
++      )
+       .iter()
+       .filter_map(|func| {
+          let needs_present = cleared_cell(&func.steps(), slots, conv, |step| slot_call(ix, step))?;
+diff --git a/crates/sigs/src/locate/gateway.rs b/crates/sigs/src/locate/gateway.rs
+index 0da8afee..0b37ece3 100644
+--- a/crates/sigs/src/locate/gateway.rs
++++ b/crates/sigs/src/locate/gateway.rs
+@@ -16,6 +16,7 @@ use crate::{
+          self,
+          Val,
+       },
++      op,
+    },
+    locate::{
+       entry_hookable,
+@@ -137,9 +138,13 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
+       }
+    };
+    let found = ix
+-      .heads(REGISTER_HEAD, |head| {
+-         head.iter().any(|step| touches(step).is_some())
+-      })
++      .heads_if(
++         REGISTER_HEAD,
++         usize::MAX,
++         |code| locks.iter().any(|&lock| op::may_hold(code, lock)),
++         |head| head.iter().any(|step| touches(step).is_some()),
++         None,
++      )
+       .into_iter()
+       .filter_map(|func| {
+          let steps = func.steps();
+diff --git a/crates/sigs/src/locate/gpui.rs b/crates/sigs/src/locate/gpui.rs
+index 1fd81131..257fefcd 100644
+--- a/crates/sigs/src/locate/gpui.rs
++++ b/crates/sigs/src/locate/gpui.rs
+@@ -1481,8 +1481,10 @@ fn scheduled_notify(ix: &Index<'_>, calls: Vec<usize>) -> Found<(usize, usize, u
+ }
+ 
+ pub(super) fn current_view(ix: &Index<'_>) -> Found<usize> {
+-   let frame = ix.func(super::modal::animation_frame(ix)?)?;
+-   current_view_in(ix, &frame.calls()).map(|(func, ..)| func)
++   ix.once("current view", || {
++      let frame = ix.func(super::modal::animation_frame(ix)?)?;
++      current_view_in(ix, &frame.calls()).map(|(func, ..)| func)
++   })
+ }
+ 
+ fn current_view_in(ix: &Index<'_>, calls: &[usize]) -> Found<(usize, usize, usize)> {
+diff --git a/crates/sigs/src/locate/http.rs b/crates/sigs/src/locate/http.rs
+index 17202d84..be6f0ffa 100644
+--- a/crates/sigs/src/locate/http.rs
++++ b/crates/sigs/src/locate/http.rs
+@@ -1647,29 +1647,41 @@ pub fn response_drop(ix: &Index<'_>) -> Found<usize> {
+    if bodies.is_empty() {
+       return Err(format!("nothing panics in {RESPONSE_SOURCE}"));
+    }
+-   let mut found = Vec::<(usize, Vec<usize>)>::new();
+-   for body in bodies {
+-      let glues = ix
+-         .funcs(ix.call_sites(body))
+-         .iter()
+-         .filter(|glue| glue.size() <= 0x100)
+-         .map(|glue| (glue.start, glue.end))
+-         .collect::<Vec<_>>();
+-      let drops = |&(start, _): &(usize, usize)| {
+-         let mut calls = drops_response(ix, &ix.func(start).ok()?, arg)?;
+-         calls.sort_unstable();
+-         let mut targets = calls.iter().map(|&(_, target)| target).collect::<Vec<_>>();
+-         targets.sort_unstable();
+-         targets.dedup();
+-         // Each owning field is of its own type.
+-         let whole = calls.first().map(|&(offset, _)| offset) == Some(STREAMED_HEADERS)
+-            && calls.contains(&(STREAMED_BODY, body))
+-            && targets.len() == calls.len();
+-         whole.then(|| (start, calls.iter().map(|&(offset, _)| offset).collect()))
+-      };
+-      let dropped = across(&glues, |part| part.iter().filter_map(drops).collect::<Vec<_>>());
+-      found.extend(dropped.into_iter().flatten());
+-   }
++   let glues = ix
++      .funcs(
++         bodies
++            .iter()
++            .flat_map(|&body| ix.call_sites(body))
++            .collect::<Vec<_>>(),
++      )
++      .iter()
++      .filter(|glue| glue.size() <= 0x100)
++      .map(|glue| (glue.start, glue.end))
++      .collect::<Vec<_>>();
++   let drops = |&(start, end): &(usize, usize)| -> Option<(usize, Vec<usize>)> {
++      let glue = ix.func(start).ok()?;
++      let mut calls = drops_response(ix, &glue, arg)?;
++      calls.sort_unstable();
++      let mut targets = calls.iter().map(|&(_, target)| target).collect::<Vec<_>>();
++      targets.sort_unstable();
++      targets.dedup();
++      let &(_, body) = calls.iter().find(|&&(offset, _)| offset == STREAMED_BODY)?;
++      // Each owning field is of its own type.
++      let whole = calls.first().map(|&(offset, _)| offset) == Some(STREAMED_HEADERS)
++         && bodies.binary_search(&body).is_ok()
++         && ix
++            .call_sites(body)
++            .iter()
++            .any(|site| (start..end).contains(site))
++         && targets.len() == calls.len();
++      whole.then(|| (start, calls.iter().map(|&(offset, _)| offset).collect()))
++   };
++   let mut found = across(&glues, |part| {
++      part.iter().filter_map(drops).collect::<Vec<_>>()
++   })
++   .into_iter()
++   .flatten()
++   .collect::<Vec<_>>();
+    found.sort_unstable();
+    found.dedup();
+    let Some((first, fields)) = found.first() else {
+@@ -1717,6 +1729,18 @@ fn reload_spills(ix: &Index<'_>, mut steps: Vec<Step>, regs: &[Regs]) -> Vec<Ste
+ /// response, at least three of them, among them its headers and body. Calls handed anything else
+ /// are unwinding pads resuming the panic.
+ fn drops_response(ix: &Index<'_>, glue: &Func<'_>, arg: Reg) -> Option<Vec<(usize, usize)>> {
++   let calls = |steps: &[Step]| {
++      steps
++         .iter()
++         .filter(|step| {
++            matches!(step.op, Op::Call(target) | Op::Jump(target)
++               if !(glue.start..glue.end).contains(&target))
++         })
++         .count()
++   };
++   if ix.isa != Isa::Aarch64 && calls(&glue.ops()) < 3 {
++      return None;
++   }
+    let steps = seeded_steps(ix, glue.flat_steps(), &[(arg, 0)]);
+    let regs = regs_of(ix, &steps);
+    // Unoptimized Windows glue keeps its argument in its frame across calls.
+diff --git a/crates/sigs/src/locate/mana_theme.rs b/crates/sigs/src/locate/mana_theme.rs
+index 7505616d..d60739dd 100644
+--- a/crates/sigs/src/locate/mana_theme.rs
++++ b/crates/sigs/src/locate/mana_theme.rs
+@@ -1396,11 +1396,11 @@ pub struct SceneDraw {
+ /// Locates the GPUI renderer's `draw(&mut self, scene: &Scene)` and
+ /// `Scene::quads` across Windows, Linux, and macOS.
+ pub fn scene_draw(ix: &Index<'_>) -> Found<SceneDraw> {
+-   match ix.isa {
++   ix.once("scene draw", || match ix.isa {
+       Isa::Aarch64 | Isa::X86_64 { .. } if ix.image.format == Format::MachO => scene_draw_metal(ix),
+       Isa::X86_64 { .. } | Isa::Aarch64 => scene_draw_formatted(ix),
+       Isa::Thumb2 => Err("scene draw locator requires x86-64 or arm64".to_owned()),
+-   }
++   })
+ }
+ 
+ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
+diff --git a/crates/sigs/src/locate/menu.rs b/crates/sigs/src/locate/menu.rs
+index 08a7314d..e0e65658 100644
+--- a/crates/sigs/src/locate/menu.rs
++++ b/crates/sigs/src/locate/menu.rs
+@@ -17,6 +17,7 @@ use crate::{
+       Step,
+       Value,
+       flow,
++      op,
+    },
+ };
+ #[cfg(desktop_locators)] use crate::locate::vec_push::VecPush;
+@@ -90,7 +91,13 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
+    let sp = ix.isa.sp();
+    let len = ix.isa.arg(2).ok_or("ISA has no arg2 register")?;
+    let shapes = ix
+-      .heads(HEAD, |head| shape(head, sp, |_| Some(0)).is_some())
++      .heads_if(
++         HEAD,
++         usize::MAX,
++         op::may_load_address,
++         |head| may_shape(head, sp),
++         Some(&|head| shape(head, sp, |_| Some(0)).is_some()),
++      )
+       .iter()
+       .filter_map(|func| {
+          shape(&func.head(HEAD), sp, |target| {
+@@ -244,6 +251,50 @@ fn trace(head: &[Step]) -> (Vec<Stored>, Vec<Field>) {
+    (stores, fields)
+ }
+ 
++fn may_shape(head: &[Step], sp: Reg) -> bool {
++   let mut stored = Vec::<(Reg, isize)>::new();
++   for step in head {
++      match step.op {
++         Op::Store {
++            base,
++            offset,
++            size: 8,
++            ..
++         } => stored.push((base, offset)),
++         Op::StorePair {
++            base,
++            offset,
++            size: 8,
++            ..
++         } => {
++            stored.extend([(base, offset), (base, offset + 8)]);
++         },
++         _ => {},
++      }
++   }
++   head.iter().any(|step| matches!(step.op, Op::Addr { .. }))
++      && head.iter().any(|step| {
++         let Op::Offset {
++            base,
++            offset: props,
++            ..
++         } = step.op
++         else {
++            return false;
++         };
++         base != sp
++            && stored.contains(&(base, 0))
++            && stored.iter().any(|&(on, builder)| {
++               on == base
++                  && builder > 0
++                  && stored.contains(&(base, builder + 8))
++                  && stored
++                     .iter()
++                     .any(|&(on, kind)| on == base && kind > builder + 8 && kind < props)
++            })
++      })
++}
++
+ /// The layout and the builder's vtable. `copied` reads the length an
+ /// outlined copy stub at its address loads.
+ fn shape(
+diff --git a/crates/sigs/src/locate/modal.rs b/crates/sigs/src/locate/modal.rs
+index e05a3555..4a8805bd 100644
+--- a/crates/sigs/src/locate/modal.rs
++++ b/crates/sigs/src/locate/modal.rs
+@@ -1017,6 +1017,10 @@ fn boxed_listener(
+ /// `on_next_frame_notify` (which boxes a 12-byte closure) reached from the
+ /// `modal-layer-scrim` calls.
+ pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
++   ix.once("animation frame", || find_animation_frame(ix))
++}
++
++fn find_animation_frame(ix: &Index<'_>) -> Found<usize> {
+    const ROOT_STEPS: usize = 56;
+    const DEPTH: usize = 4;
+    const VISITS: usize = 96;
+diff --git a/crates/sigs/src/locate/role_colors.rs b/crates/sigs/src/locate/role_colors.rs
+index 782da21f..8fc182d4 100644
+--- a/crates/sigs/src/locate/role_colors.rs
++++ b/crates/sigs/src/locate/role_colors.rs
+@@ -467,7 +467,7 @@ pub fn composer_mention(ix: &Index<'_>) -> Found<ComposerMention> {
+             .filter(|func| func.size() <= STYLE_SIZE)
+          {
+             if style.calls().contains(hovered)
+-               && style.steps().iter().any(|step| {
++               && style.ops().iter().any(|step| {
+                   step.op
+                      == Op::CmpMem {
+                         base:   color,
+diff --git a/crates/sigs/src/locate/scroll.rs b/crates/sigs/src/locate/scroll.rs
+index 3cfa4f0a..8ddff4cb 100644
+--- a/crates/sigs/src/locate/scroll.rs
++++ b/crates/sigs/src/locate/scroll.rs
+@@ -27,6 +27,7 @@ use crate::{
+          self,
+          Val,
+       },
++      op,
+    },
+    locate::{
+       modal::ListenerPush,
+@@ -394,12 +395,18 @@ fn handle_new(ix: &Index<'_>, offset: usize) -> Found<usize> {
+    let offset = isize::try_from(offset).map_err(|err| err.to_string())?;
+    let align = arg(ix, 1)?;
+    let found = ix
+-      .heads(HEAD, |head| {
+-         head
+-            .iter()
+-            .any(|step| matches!(step.op, Op::Imm { reg, value: 8 } if reg == align))
+-      })
+-      .filter(|func| func.size() <= SHORT * 4 && allocations(ix, func) >= 3)
++      .heads_if(
++         HEAD,
++         SHORT * 4,
++         |_| true,
++         |head| {
++            head
++               .iter()
++               .any(|step| matches!(step.op, Op::Imm { reg, value: 8 } if reg == align))
++         },
++         None,
++      )
++      .filter(|func| allocations(ix, func) >= 3)
+       .filter(|func| {
+          let steps = func.steps();
+          // macOS x86-64 101557 has a lookalike filling its handles from statics.
+@@ -457,6 +464,7 @@ fn head_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
+    // `add`, `lea`, `push 1; pop` and the jump on ELF builds, after macOS's
+    // `push rbp; mov rbp, rsp`.
+    const HEAD: usize = 8;
++   const OPENING: usize = 4;
+    const CALL_SLOT: usize = 5;
+    let (vec, vtable) = (arg(ix, 0)?, arg(ix, 2)?);
+    let width = ix.image.pointer_width;
+@@ -465,7 +473,7 @@ fn head_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
+          if reg == vec && base == vec && LISTENERS.contains(&offset))
+    };
+    Ok(ix
+-      .heads(HEAD, |head| {
++      .op_heads(OPENING, |head| {
+          head[x86_frame(ix, head)..].iter().take(2).any(opens)
+       })
+       .into_iter()
+@@ -586,12 +594,18 @@ fn inline_pushes(ix: &Index<'_>) -> Vec<Pushed> {
+    };
+    let width = ix.image.pointer_width;
+    let grows = ix
+-      .heads(6, |head| {
+-         head.iter().any(|step| {
+-            matches!(step.op, Op::Load { reg, base, offset: 0, size: 8 }
+-               if reg == cap && base == raw)
+-         })
+-      })
++      .heads_if(
++         6,
++         usize::MAX,
++         |code| op::may_load_word(code, raw, 0),
++         |head| {
++            head.iter().any(|step| {
++               matches!(step.op, Op::Load { reg, base, offset: 0, size: 8 }
++                  if reg == cap && base == raw)
++            })
++         },
++         None,
++      )
+       .iter()
+       .map(|func| func.start)
+       .filter(|&grow| VecPush::decode(ix, grow) == Ok(VecPush::Inline { grow, size: 0x10 }))
+diff --git a/crates/sigs/src/locate/svg.rs b/crates/sigs/src/locate/svg.rs
+index c11138e6..1f6b3b7e 100644
+--- a/crates/sigs/src/locate/svg.rs
++++ b/crates/sigs/src/locate/svg.rs
+@@ -61,7 +61,12 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
+    let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
+       return Err("no argument registers".to_owned());
+    };
+-   let mut draws = draws(ix)?;
++   let mut draws = ix
++      .text(BUNDLED_SVG)
++      .into_iter()
++      .flat_map(|anchor| ix.loads_of(anchor..anchor + 1))
++      .filter_map(|(site, _)| Some((ix.function(site)?, site)))
++      .collect::<Vec<_>>();
+    draws.dedup_by_key(|(func, _)| func.start);
+    if draws.len() > 1
+       && let Some(ptr) = isa.slot_arg(1)
+@@ -158,36 +163,12 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
+    })
+ }
+ 
+-/// The functions loading `BUNDLED_SVG` as `Svg::path`'s path, which comes
+-/// after the return slot and the `Svg`, with where they load it. From
+-/// 2.0.101989 the Listen Along button loads the same icon for a builder of its
+-/// own.
+-fn draws<'ix>(ix: &'ix Index<'ix>) -> Found<Vec<(Func<'ix>, usize)>> {
+-   let isa = ix.isa;
+-   let path = isa
+-      .arg(if isa.arg(0) == Some(isa.sret()) { 2 } else { 1 })
+-      .ok_or("no path argument register")?;
+-   Ok(ix
+-      .text(BUNDLED_SVG)
+-      .into_iter()
+-      .flat_map(|anchor| ix.loads_of(anchor..anchor + 1))
+-      .filter_map(|(site, _)| Some((ix.function(site)?, site)))
+-      .filter(|(func, site)| {
+-         func
+-            .flat_steps()
+-            .iter()
+-            .any(|step| step.at == *site && matches!(step.op, Op::Addr { reg, .. } if reg == path))
+-      })
+-      .collect())
+-}
+-
+ /// Discord's asset loader, `(sret, path ptr, path len) -> Option<Vec<u8>>`.
+ ///
+ /// It ends at the bundle holding `BUNDLED_SVG`. The bundle sorts records
+ /// `{path ptr, path len, index}`; its descriptor points at their start, and the
+ /// loader loads the descriptor. ELF images also hold the descriptor's address
+-/// as relocation addends, which no code loads. Paths are any printable ASCII,
+-/// since 2.0.101989 has `conjure:home` ones.
++/// as relocation addends, which no code loads.
+ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
+    let image = ix.image;
+    let record = |slot: usize| {
+@@ -197,7 +178,10 @@ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
+       let path = image
+          .read(ptr, len)
+          .filter(|_| (3..=200).contains(&len) && index < 100_000)?;
+-      path.iter().all(u8::is_ascii_graphic).then_some(())
++      path
++         .iter()
++         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:".contains(byte))
++         .then_some(())
+    };
+    let mut slots = ix
+       .text(BUNDLED_SVG)
+@@ -257,11 +241,17 @@ pub fn svg_layout(ix: &Index<'_>, svg: &SvgBuilders) -> Found<SvgLayout> {
+    let this = ix.isa.arg(0).ok_or("no first argument register")?;
+    let size = isize::try_from(svg.size).map_err(|err| err.to_string())?;
+    let requests = ix
+-      .heads(HEAD, |head| {
+-         head.iter().any(|step| {
+-            matches!(step.op, Op::Store { base, offset, size: 1, .. } if base == this && offset == size)
+-         })
+-      })
++      .heads_if(
++         HEAD,
++         usize::MAX,
++         |code| i32::try_from(size).is_ok_and(|size| op::may_store_byte(code, size)),
++         |head| {
++            head.iter().any(|step| {
++               matches!(step.op, Op::Store { base, offset, size: 1, .. } if base == this && offset == size)
++            })
++         },
++         None,
++      )
+       .filter(|func| {
+          let steps = func.steps();
+          let held = holders(ix.isa, &steps, this);
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index fb6eed3c..436de134 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -126,9 +126,13 @@ enum Command {
+    /// run all locators or repeat --only for exact names, exiting 1 on a miss
+    Check {
+       /// also write events to `<out>.events` after a full check
+-      out:  Option<PathBuf>,
++      out:     Option<PathBuf>,
+       #[pound(long)]
+-      only: Vec<String>,
++      only:    Vec<String>,
++      /// also run every search in stages the long way, and fail where the two
++      /// find different functions
++      #[pound(long)]
++      compare: bool,
+    },
+    /// run what a start reads as it does, with the tables in a directory if
+    /// given, and print how long each search took
+@@ -251,7 +255,9 @@ fn main() -> misstep::Result<()> {
+ }
+ 
+ fn scan(cli: Cli) -> misstep::Result<()> {
+-   if let Some(Command::Check { out: Some(_), only }) = &cli.command
++   if let Some(Command::Check {
++      out: Some(_), only, ..
++   }) = &cli.command
+       && !only.is_empty()
+    {
+       return Err(misstep::Report::msg("a focused check cannot write events"));
+@@ -286,7 +292,12 @@ fn scan(cli: Cli) -> misstep::Result<()> {
+          Ok(())
+       },
+       Command::Events => events(image, &mut io::stdout().lock()),
+-      Command::Check { out, only } => check_build(&parsed, out.as_deref(), &only),
++      Command::Check { out, only, compare } => {
++         if compare {
++            phoenix_sigs::index::compare_scans();
++         }
++         check_build(&parsed, out.as_deref(), &only)
++      },
+       Command::Ops { addr, count } => {
+          ops(image, &index(), addr.resolve(base), count);
+          Ok(())

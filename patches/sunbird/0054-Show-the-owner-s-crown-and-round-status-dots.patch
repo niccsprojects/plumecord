@@ -1,0 +1,1617 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Show the owner's crown and round status dots
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/context_menu.rs |  10 +
+ crates/runtime-desktop/src/lib.rs          |   4 +
+ crates/runtime-desktop/src/owner_crown.rs  | 251 +++++++++
+ crates/runtime-desktop/src/role_menu.rs    | 149 +++++
+ crates/runtime-desktop/src/search_menu.rs  |   1 +
+ crates/runtime-desktop/src/status_dots.rs  | 366 +++++++++++++
+ crates/sigs/src/locate.rs                  |  69 +++
+ crates/sigs/src/locate/names.rs            | 599 +++++++++++++++++++++
+ crates/sigs/src/located.rs                 |  19 +
+ crates/sigs/src/supported.rs               |   1 -
+ 10 files changed, 1468 insertions(+), 1 deletion(-)
+ create mode 100644 crates/runtime-desktop/src/owner_crown.rs
+ create mode 100644 crates/runtime-desktop/src/role_menu.rs
+ create mode 100644 crates/runtime-desktop/src/status_dots.rs
+ create mode 100644 crates/sigs/src/locate/names.rs
+
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index a978db20..7f042f45 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -1771,6 +1771,14 @@ fn is_action_visible(action: &ActionMeta, target: Target) -> bool {
+    }
+ }
+ 
++fn drawn_elsewhere(action: &ActionMeta, target: Target) -> bool {
++         || crate::hover_actions::drawn(action).is_some()
++         || crate::role_menu::draws(action) != matches!(target, Target::Role(_));
++   #[cfg(windows)]
++   if matches!(target, Target::Role(_)) {
++      return true;
++   }
++   let _ = (action, target);
+ /// The actions registered for `target`'s menu, and the top-level ones it
+ /// shows.
+ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
+@@ -1781,6 +1789,8 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
+          guard
+             .iter()
+             .filter(|action| action.kind == kind)
++            .filter(|action| action.kind == kind)
++            .filter(|action| !drawn_elsewhere(action, target) || cut.contains(&action.id))
+             .cloned()
+             .collect()
+       },
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 4cb4af75..614c4827 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -2289,11 +2289,15 @@ impl Platform for Desktop {
+          return Err(UiRefusal::NotOnThisPlatform);
+       }
+       context_menu::wasm_added(action);
++      #[cfg(windows)]
++      role_menu::added(action);
+       Ok(())
+    }
+ 
+    fn action_removed(&self, action: &WasmAction) {
+       context_menu::wasm_removed(action.id);
++      #[cfg(windows)]
++      role_menu::removed(action.id);
+    }
+ 
+    fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
+diff --git a/crates/runtime-desktop/src/owner_crown.rs b/crates/runtime-desktop/src/owner_crown.rs
+new file mode 100644
+index 00000000..7ac80da7
+--- /dev/null
++++ b/crates/runtime-desktop/src/owner_crown.rs
+@@ -0,0 +1,251 @@
++use std::{
++   collections::HashMap,
++   sync::{
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::names::OwnerRow;
++
++use crate::{
++   members::MIN_SNOWFLAKE,
++   redraw::{
++      self,
++      Target,
++   },
++};
++
++type DrawFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize) -> *mut u8;
++
++const ROWS: usize = 4;
++const FRESH: Duration = Duration::from_mins(5);
++const OWNER: &str = "SELECT json_extract(CAST(v AS TEXT), '$.properties.owner_id') AS owner FROM \
++                     guilds WHERE k = ?";
++
++static FOUND: OnceLock<OwnerRow> = OnceLock::new();
++static DRAWS: [OnceLock<DrawFn>; ROWS] = [const { OnceLock::new() }; ROWS];
++static ON: AtomicBool = AtomicBool::new(false);
++static OWNERS: LazyLock<Mutex<Owners>> = LazyLock::new(Mutex::default);
++
++#[derive(Default)]
++struct Owners {
++   known: HashMap<u64, Known>,
++}
++
++#[derive(Default)]
++struct Known {
++   owner: Option<u64>,
++   asked: Option<Instant>,
++}
++
++impl Owners {
++   fn of(&mut self, guild: u64, now: Instant) -> (Option<u64>, bool) {
++      let known = self.known.entry(guild).or_default();
++      let stale = known
++         .asked
++         .is_none_or(|asked| now.duration_since(asked) >= FRESH);
++      if stale {
++         known.asked = Some(now);
++      }
++      (known.owner, stale)
++   }
++
++   fn learn(&mut self, guild: u64, owner: Option<u64>) -> bool {
++      let Some(known) = self.known.get_mut(&guild) else {
++         return false;
++      };
++      if owner.is_none() || known.owner == owner {
++         return false;
++      }
++      known.owner = owner;
++      true
++   }
++}
++
++fn owners() -> MutexGuard<'static, Owners> {
++   OWNERS.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let rows = match crate::located::OWNER_ROWS.get(ix) {
++      Ok(rows) => rows,
++      Err(err) => {
++         log::warn!("owner crown: {err}, Discord alone decides about it");
++         return;
++      },
++   };
++   let detours: [usize; ROWS] = [
++      draw_detour::<0> as *const () as usize,
++      draw_detour::<1> as *const () as usize,
++      draw_detour::<2> as *const () as usize,
++      draw_detour::<3> as *const () as usize,
++   ];
++   let Some(&first) = rows.first().filter(|_| rows.len() <= ROWS) else {
++      log::warn!("owner crown: {} member rows, skipping", rows.len());
++      return;
++   };
++   let _ = FOUND.set(first);
++   for ((row, detour), orig) in rows.iter().zip(detours).zip(&DRAWS) {
++      // SAFETY: the locator checked the argument count; the detour forwards
++      // every argument and returns what the renderer returned.
++      if let Some(draw) = unsafe {
++         crate::hook::<DrawFn>(image, row.draw, detour, "owner crown: hook failed")
++      } {
++         let _ = orig.set(draw);
++         log::info!("owner crown: hooked the member row @ {:#x}", row.draw);
++      }
++   }
++}
++
++pub fn ready() -> bool {
++   DRAWS.iter().any(|draw| draw.get().is_some())
++}
++
++pub fn force(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      owners().known.clear();
++      redraw::invalidate_or_fallback(&[Target::Members]);
++   }
++}
++
++fn is_owner(guild: u64, user: u64) -> bool {
++   let (owner, read) = owners().of(guild, Instant::now());
++   if read {
++      let _ = std::thread::Builder::new()
++         .name("sunbird-owner".to_owned())
++         .spawn(move || {
++            let owner = read_owner(guild);
++            let changed = owners().learn(guild, owner);
++            if changed && ON.load(Ordering::Acquire) {
++               log::info!("owner crown: read a server's owner");
++               redraw::invalidate_or_fallback(&[Target::Members]);
++            }
++         });
++   }
++   owner == Some(user)
++}
++
++fn read_owner(guild: u64) -> Option<u64> {
++   let files = phoenix_runtime::state()?.files_dir();
++   let database = phoenix_runtime::store::database_once_named(&files).ok()?;
++   phoenix_runtime::store::query(&database, OWNER, &[format!("{guild:020}")])
++      .inspect_err(|err| log::warn!("owner crown: {err}"))
++      .ok()?
++      .first("owner")?
++      .text()?
++      .parse()
++      .ok()
++}
++
++/// # Safety
++///
++/// `data` is the live row's, laid out as `found` says.
++unsafe fn unset_flag(
++   found: &OwnerRow,
++   data: *mut u8,
++   owns: impl FnOnce(u64, u64) -> bool,
++) -> Option<*mut u8> {
++   // SAFETY: forwarded from the caller.
++   let word = |at: usize| unsafe { data.add(at).cast::<u64>().read_unaligned() };
++   // SAFETY: forwarded from the caller.
++   let flag = unsafe { data.add(found.owner) };
++   let (guild, user) = (word(found.guild + 8), word(found.user));
++   // SAFETY: forwarded from the caller.
++   (word(found.guild) == 1
++      && unsafe { flag.read() } == 0
++      && guild >= MIN_SNOWFLAKE
++      && user >= MIN_SNOWFLAKE
++      && owns(guild, user))
++   .then_some(flag)
++}
++
++unsafe extern "C" fn draw_detour<const ROW: usize>(
++   out: *mut u8,
++   data: *mut u8,
++   a2: usize,
++   a3: usize,
++   a4: usize,
++) -> *mut u8 {
++   let draw = DRAWS[ROW].wait();
++   let flag = if ON.load(Ordering::Acquire)
++      && !data.is_null()
++      && let Some(found) = FOUND.get()
++   {
++      // SAFETY: the row's own data, which its caller holds past this call and
++      // drops itself.
++      std::panic::catch_unwind(|| unsafe { unset_flag(found, data, is_owner) })
++         .ok()
++         .flatten()
++   } else {
++      None
++   };
++   if let Some(flag) = flag {
++      // SAFETY: a `bool` of the row's data, read only on this thread.
++      unsafe { flag.write(1) };
++   }
++   // SAFETY: Discord's own arguments.
++   let drawn = unsafe { draw(out, data, a2, a3, a4) };
++   if let Some(flag) = flag {
++      // SAFETY: as above, the caller still holds the data.
++      unsafe { flag.write(0) };
++   }
++   drawn
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const ROW: OwnerRow = OwnerRow {
++      draw:  0,
++      guild: 0,
++      user:  16,
++      owner: 24,
++   };
++   const GUILD: u64 = MIN_SNOWFLAKE + 1;
++   const USER: u64 = MIN_SNOWFLAKE + 2;
++
++   fn flagged(tag: u64, guild: u64, user: u64, flag: u64, owner: u64) -> bool {
++      let mut data = [tag, guild, user, flag];
++      let found = unsafe {
++         unset_flag(&ROW, data.as_mut_ptr().cast(), |of, user| {
++            of == GUILD && user == owner
++         })
++      };
++      found.is_some()
++   }
++
++   #[test]
++   fn only_the_owners_unset_row_in_a_server_is_flagged() {
++      assert!(flagged(1, GUILD, USER, 0, USER));
++      assert!(!flagged(1, GUILD, USER, 0, USER + 1));
++      assert!(!flagged(1, GUILD, USER, 1, USER));
++      assert!(!flagged(0, GUILD, USER, 0, USER));
++   }
++
++   #[test]
++   fn an_owner_is_read_once_until_it_is_stale() {
++      let mut owners = Owners::default();
++      let now = Instant::now();
++      assert_eq!(owners.of(GUILD, now), (None, true));
++      assert_eq!(owners.of(GUILD, now), (None, false));
++      assert!(owners.learn(GUILD, Some(USER)));
++      assert!(!owners.learn(GUILD, Some(USER)));
++      assert!(!owners.learn(GUILD, None));
++      assert_eq!(owners.of(GUILD, now), (Some(USER), false));
++      assert_eq!(owners.of(GUILD, now + FRESH), (Some(USER), true));
++   }
++}
+diff --git a/crates/runtime-desktop/src/role_menu.rs b/crates/runtime-desktop/src/role_menu.rs
+new file mode 100644
+index 00000000..01e9ef33
+--- /dev/null
++++ b/crates/runtime-desktop/src/role_menu.rs
+@@ -0,0 +1,149 @@
++use std::sync::{
++   Mutex,
++   OnceLock,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::{
++   MenuTarget,
++   WasmAction,
++};
++use phoenix_sigs::locate::names::ROLE_MENUS;
++
++use crate::{
++   completions::Raw,
++   context_menu::{
++      self,
++      RawMenuVec,
++      Target,
++   },
++   health::lock,
++   members::MIN_SNOWFLAKE,
++};
++
++type ShowFn = unsafe extern "C" fn(
++   usize,
++   *const Raw,
++   f64,
++   f64,
++   *mut RawMenuVec,
++   usize,
++   usize,
++   usize,
++) -> usize;
++
++const LONGEST: usize = 64;
++
++static SHOWS: [OnceLock<ShowFn>; 2] = [const { OnceLock::new() }; 2];
++static ON: AtomicBool = AtomicBool::new(false);
++/// The plugin and tag of each held action.
++static HELD: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
++static OFFERED: Mutex<Vec<(u64, String, u32)>> = Mutex::new(Vec::new());
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let calls = match crate::located::ROLE_MENUS.get(ix) {
++      Ok(calls) => calls,
++      Err(err) => {
++         log::warn!("role menus: {err}, plugins add no rows there");
++         return;
++      },
++   };
++   let detours = [
++      show_detour::<0> as *const () as usize,
++      show_detour::<1> as *const () as usize,
++   ];
++   for ((call, detour), show) in calls.into_iter().zip(detours).zip(&SHOWS) {
++      // SAFETY: runs before Discord's threads reach the call. The locator
++      // checked that the target reads at most the words the detour forwards.
++      if let Some(orig) = unsafe {
++         crate::hook_call::<ShowFn>(image, call, detour, "role menus: hook failed")
++      } {
++         let _ = show.set(orig);
++         log::info!("role menus: hooked @ {call:#x}");
++      }
++   }
++}
++
++pub fn ready() -> bool {
++   context_menu::supports(MenuTarget::Message) && SHOWS.iter().any(|show| show.get().is_some())
++}
++
++pub fn hold(held: Vec<(String, u32)>) {
++   ON.store(!held.is_empty(), Ordering::Release);
++   *lock(&HELD) = held;
++}
++
++pub fn added(action: &WasmAction) {
++   if action.target == MenuTarget::User {
++      lock(&OFFERED).push((action.id, action.plugin.clone(), action.tag));
++   }
++}
++
++pub fn removed(action: u64) {
++   lock(&OFFERED).retain(|(id, ..)| *id != action);
++}
++
++pub fn draws(action: u64) -> bool {
++   if !ON.load(Ordering::Acquire) {
++      return false;
++   }
++   let held = lock(&HELD);
++   lock(&OFFERED).iter().any(|(id, plugin, tag)| {
++      *id == action && held.iter().any(|(of, held)| of == plugin && held == tag)
++   })
++}
++
++fn role_of(id: &[u8]) -> Option<u64> {
++   let id = std::str::from_utf8(id).ok()?;
++   ROLE_MENUS
++      .iter()
++      .find_map(|before| id.strip_prefix(before))?
++      .parse()
++      .ok()
++      .filter(|&role| role >= MIN_SNOWFLAKE)
++}
++
++unsafe extern "C" fn show_detour<const MENU: usize>(
++   context: usize,
++   id: *const Raw,
++   x: f64,
++   y: f64,
++   items: *mut RawMenuVec,
++   s1: usize,
++   s2: usize,
++   s3: usize,
++) -> usize {
++   if ON.load(Ordering::Acquire) && !id.is_null() && !items.is_null() {
++      let _ = std::panic::catch_unwind(|| {
++         // SAFETY: the call's own `&String`, live until it returns.
++         let id = unsafe { id.read().bytes(LONGEST) };
++         if let Some(role) = id.and_then(role_of) {
++            let added = context_menu::add_rows(items, Target::Role(role));
++            log::debug!("role menus: added {added} rows");
++         }
++      });
++   }
++   // SAFETY: Discord's own arguments. The words past the target's are the
++   // caller's stack, passed on untouched.
++   unsafe { SHOWS[MENU].wait()(context, id, x, y, items, s1, s2, s3) }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_menu_names_its_role() {
++      let role = MIN_SNOWFLAKE + 7;
++      for before in ROLE_MENUS {
++         assert_eq!(role_of(format!("{before}{role}").as_bytes()), Some(role));
++         assert_eq!(role_of(format!("{before}7").as_bytes()), None);
++         assert_eq!(role_of(before.as_bytes()), None);
++      }
++      assert_eq!(role_of(format!("user-menu-{role}").as_bytes()), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/search_menu.rs b/crates/runtime-desktop/src/search_menu.rs
+index a3bd9cc0..6957f025 100644
+--- a/crates/runtime-desktop/src/search_menu.rs
++++ b/crates/runtime-desktop/src/search_menu.rs
+@@ -1,2 +1,3 @@
+       crate::located::SEARCH_MENU
+          .get(ix)
++      match target.map(|target| context_menu::add_rows(out, target)) {
+diff --git a/crates/runtime-desktop/src/status_dots.rs b/crates/runtime-desktop/src/status_dots.rs
+new file mode 100644
+index 00000000..9315fcf4
+--- /dev/null
++++ b/crates/runtime-desktop/src/status_dots.rs
+@@ -0,0 +1,366 @@
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::{
++   CodePatch,
++   apply_all,
++   names::{
++      AvatarDots,
++      ElementAvatar,
++      NodeAvatar,
++      STATUSES,
++   },
++};
++
++type BuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> *mut u8;
++type LeafFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
++type RenderFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
++
++const PATHS: &[u8] = b"mana/status-";
++pub const ROUND: &str = "mana/status-online.svg";
++const ONLINE: u8 = 0;
++
++static PATCHES: OnceLock<Vec<CodePatch>> = OnceLock::new();
++static AVATARS: OnceLock<Avatars> = OnceLock::new();
++static BUILD: OnceLock<BuildFn> = OnceLock::new();
++static LEAF: OnceLock<LeafFn> = OnceLock::new();
++static RENDER: OnceLock<RenderFn> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++
++struct Avatars {
++   nodes:   NodeAvatar,
++   element: ElementAvatar,
++   colors:  [u32; STATUSES],
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::STATUS_DOTS.get(ix) {
++      Ok(patches) => {
++         let _ = PATCHES.set(patches);
++      },
++      Err(err) => log::warn!("status dots: {err}, they keep their shapes"),
++   }
++   let AvatarDots { nodes, element } = match crate::located::AVATAR_DOTS.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("status dots: {err}, avatars keep their shapes");
++         return;
++      },
++   };
++   let Some(colors) = image
++      .read(element.colors, 4 * STATUSES)
++      .map(|bytes| std::array::from_fn(|at| word(&bytes[4 * at..])))
++   else {
++      log::warn!("status dots: the colors are unmapped, avatars keep their shapes");
++      return;
++   };
++   let _ = AVATARS.set(Avatars {
++      nodes,
++      element,
++      colors,
++   });
++   // SAFETY: runs before Discord's threads do. The locator checked that each
++   // reads its arguments from registers, and the detours forward all four.
++   unsafe {
++      if let Some(orig) = crate::hook::<BuildFn>(
++         image,
++         nodes.build,
++         build_detour as *const () as usize,
++         "status dots: avatar hook failed",
++      ) {
++         let _ = BUILD.set(orig);
++      }
++      if let Some(orig) = crate::hook::<LeafFn>(
++         image,
++         nodes.leaf,
++         leaf_detour as *const () as usize,
++         "status dots: avatar leaf hook failed",
++      ) {
++         let _ = LEAF.set(orig);
++      }
++      if let Some(orig) = crate::hook::<RenderFn>(
++         image,
++         element.render,
++         render_detour as *const () as usize,
++         "status dots: avatar element hook failed",
++      ) {
++         let _ = RENDER.set(orig);
++      }
++   }
++   if avatars_ready() {
++      log::info!(
++         "status dots: hooked avatars @ {:#x}, {:#x} and {:#x}",
++         nodes.build,
++         nodes.leaf,
++         element.render
++      );
++   }
++}
++
++fn word(bytes: &[u8]) -> u32 {
++   bytes
++      .first_chunk()
++      .map_or(0, |bytes| u32::from_le_bytes(*bytes))
++}
++
++fn avatars_ready() -> bool {
++   BUILD.get().is_some() && LEAF.get().is_some() && RENDER.get().is_some()
++}
++
++pub fn ready() -> bool {
++   avatars_ready() && PATCHES.get().is_some() && crate::icons::loader_hooked()
++}
++
++pub fn round(on: bool) {
++   let (Some(patches), Some(state)) = (PATCHES.get(), phoenix_runtime::state()) else {
++      return;
++   };
++   if ON.load(Ordering::Acquire) == on {
++      return;
++   }
++   // SAFETY: each patch is one letter of a path in Discord's read-only data.
++   // Both spellings are ASCII and the loader answers both.
++   if let Err(err) = unsafe { apply_all(&state.image, patches, on) } {
++      log::error!("status dots: {err}");
++      return;
++   }
++   ON.store(on, Ordering::Release);
++   log::info!(
++      "status dots: {}",
++      if on { "round" } else { "Discord's own" }
++   );
++   crate::accessories::invalidate_discord_windows();
++}
++
++pub fn renamed(path: &[u8]) -> bool {
++   path
++      .strip_prefix(PATHS)
++      .and_then(<[u8]>::first)
++      .is_some_and(u8::is_ascii_uppercase)
++}
++
++fn avatars() -> Option<&'static Avatars> {
++   ON.load(Ordering::Acquire).then(|| AVATARS.get()).flatten()
++}
++
++fn shaped(status: u8) -> bool {
++   status != ONLINE && usize::from(status) < STATUSES
++}
++
++/// # Safety
++///
++/// `avatar` and `colors` are live and laid out as `at` says.
++unsafe fn put_online(at: &NodeAvatar, avatar: *mut u8, colors: *const u8) -> Option<[u8; 3]> {
++   // SAFETY: forwarded from the caller, each a byte of its own.
++   unsafe {
++      let status = avatar.add(at.status);
++      if colors.add(at.colored).read() == 0 || !shaped(status.read()) {
++         return None;
++      }
++      Some([
++         status.replace(ONLINE),
++         avatar.add(at.phone).replace(0),
++         avatar.add(at.headset).replace(0),
++      ])
++   }
++}
++
++/// # Safety
++///
++/// As [`put_online`], also after `draw`.
++unsafe fn drawn_online<T>(
++   at: &NodeAvatar,
++   avatar: *mut u8,
++   colors: *const u8,
++   draw: impl FnOnce() -> T,
++) -> T {
++   // SAFETY: forwarded from the caller.
++   let kept = unsafe { put_online(at, avatar, colors) };
++   let drawn = draw();
++   if let Some([status, phone, headset]) = kept {
++      // SAFETY: as above.
++      unsafe {
++         avatar.add(at.status).write(status);
++         avatar.add(at.phone).write(phone);
++         avatar.add(at.headset).write(headset);
++      }
++   }
++   drawn
++}
++
++/// # Safety
++///
++/// `avatar` is live, laid out as `at` says and the callee's to change.
++unsafe fn put_element_online(at: &ElementAvatar, colors: &[u32; STATUSES], avatar: *mut u8) {
++   // SAFETY: forwarded from the caller. The color is an `Option<u32>`, its tag
++   // first, and both flags are `bool`s.
++   unsafe {
++      let status = avatar.add(at.status);
++      let was = status.read();
++      if !shaped(was) {
++         return;
++      }
++      let color = avatar.add(at.color).cast::<[u32; 2]>();
++      if color.read_unaligned()[0] == 0 {
++         color.write_unaligned([1, colors[usize::from(was)]]);
++      }
++      status.write(ONLINE);
++      avatar.add(at.flags).cast::<[u8; 2]>().write([0, 0]);
++   }
++}
++
++unsafe extern "C" fn build_detour(
++   avatar: *mut u8,
++   colors: *const u8,
++   a2: usize,
++   a3: usize,
++) -> *mut u8 {
++   let build = BUILD.wait();
++   // SAFETY: Discord's own arguments.
++   let draw = || unsafe { build(avatar, colors, a2, a3) };
++   match avatars() {
++      Some(found) if !avatar.is_null() && !colors.is_null() => {
++         // SAFETY: the locator read the layout from this very function, and
++         // the caller holds the avatar past the call.
++         unsafe { drawn_online(&found.nodes, avatar, colors, draw) }
++      },
++      _ => draw(),
++   }
++}
++
++unsafe extern "C" fn leaf_detour(made_of: *mut u8, a1: usize, a2: usize, a3: usize) -> *mut u8 {
++   if let Some(found) = avatars()
++      && !made_of.is_null()
++   {
++      // SAFETY: the colors and the avatar behind them are handed over to this
++      // call, and the locator checked that both fit the leaf.
++      unsafe { put_online(&found.nodes, made_of.add(found.nodes.avatar), made_of) };
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { LEAF.wait()(made_of, a1, a2, a3) }
++}
++
++unsafe extern "C" fn render_detour(
++   out: *mut u8,
++   avatar: *mut u8,
++   window: usize,
++   app: usize,
++) -> *mut u8 {
++   if let Some(found) = avatars()
++      && !avatar.is_null()
++   {
++      // SAFETY: the avatar is handed over to this call, which clears the same
++      // fields itself for avatars too large for a dot.
++      unsafe { put_element_online(&found.element, &found.colors, avatar) };
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { RENDER.wait()(out, avatar, window, app) }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const NODES: NodeAvatar = NodeAvatar {
++      build:   0,
++      leaf:    0,
++      avatar:  8,
++      status:  1,
++      phone:   7,
++      headset: 8,
++      colored: 0,
++   };
++   const ELEMENT: ElementAvatar = ElementAvatar {
++      render: 0,
++      status: 10,
++      flags:  8,
++      color:  0,
++      colors: 0,
++   };
++   const COLORS: [u32; STATUSES] = [10, 11, 12, 13, 14];
++   const NONE: u8 = 0xFF;
++
++   fn shape(avatar: &[u8; 16]) -> (u8, u8, u8) {
++      (avatar[1], avatar[7], avatar[8])
++   }
++
++   fn avatar(status: u8, phone: u8) -> [u8; 16] {
++      let mut avatar = [9; 16];
++      (avatar[1], avatar[7], avatar[8]) = (status, phone, 0);
++      avatar
++   }
++
++   fn drawn(avatar: &mut [u8; 16], colored: u8) -> (u8, u8, u8) {
++      let data = avatar.as_mut_ptr();
++      unsafe {
++         drawn_online(&NODES, data, [colored; 8].as_ptr(), || {
++            shape(&data.cast::<[u8; 16]>().read())
++         })
++      }
++   }
++
++   #[test]
++   fn a_shaped_status_draws_the_dot_of_someone_online() {
++      for status in 1..=4 {
++         let mut held = avatar(status, 1);
++         let before = held;
++         assert_eq!(drawn(&mut held, 1), (ONLINE, 0, 0));
++         assert_eq!(held, before, "the avatar stays as it was");
++      }
++   }
++
++   #[test]
++   fn other_avatars_are_drawn_as_they_are() {
++      for (status, colored) in [(ONLINE, 1), (NONE, 1), (5, 1), (1, 0)] {
++         assert_eq!(drawn(&mut avatar(status, 1), colored), (status, 1, 0));
++      }
++   }
++
++   #[test]
++   fn a_leaf_is_made_of_someone_online() {
++      let mut leaf = [1; 24];
++      leaf[8..].copy_from_slice(&avatar(2, 0));
++      let data = leaf.as_mut_ptr();
++      unsafe { put_online(&NODES, data.add(NODES.avatar), data) };
++      assert_eq!(leaf[9], ONLINE);
++      assert_eq!(leaf[..8], [1; 8], "the colors stay");
++   }
++
++   #[test]
++   fn an_element_keeps_the_color_of_its_status() {
++      let render = |tag: u32, own: u32, status: u8| {
++         let mut avatar = [tag, own, 0x0101, 0];
++         let data = avatar.as_mut_ptr().cast::<u8>();
++         unsafe {
++            data.add(ELEMENT.status).write(status);
++            put_element_online(&ELEMENT, &COLORS, data);
++            (
++               avatar[0],
++               avatar[1],
++               data.add(ELEMENT.status).read(),
++               avatar[2] & 0xFFFF,
++            )
++         }
++      };
++      for (status, color) in (0..).zip(COLORS).skip(1) {
++         assert_eq!(render(0, 0, status), (1, color, ONLINE, 0));
++         assert_eq!(render(1, 77, status), (1, 77, ONLINE, 0));
++      }
++      assert_eq!(render(0, 0, ONLINE), (0, 0, ONLINE, 0x0101));
++      assert_eq!(render(0, 0, NONE), (0, 0, NONE, 0x0101));
++   }
++
++   #[test]
++   fn only_a_capitalized_status_is_renamed() {
++      assert!(renamed(b"mana/status-Idle.svg"));
++      assert!(!renamed(b"mana/status-idle.svg"));
++      assert!(!renamed(b"mana/status-"));
++      assert!(!renamed(b"icons/Crown.svg"));
++   }
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index ef2d5cb2..07650f05 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -53,6 +53,8 @@ pub mod emoji_sets;
+ #[cfg(desktop_locators)]
+ pub mod mentions;
+ #[cfg(desktop_locators)]
++pub mod names;
++#[cfg(desktop_locators)]
+ pub mod paint;
+ #[cfg(desktop_locators)]
+ pub mod folder_toggle;
+@@ -1289,6 +1291,23 @@ pub const LOCATORS: &[Locator] = &[
+          ))
+       },
+    },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "owner crown",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let rows = names::owner_rows(ix, &rows::member_row(ix)?)?;
++         for row in &rows {
++            hookable(ix, row.draw)?;
++         }
++         Ok(format!("{rows:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
+       name:     "mention pictures",
+       families: DESKTOP,
+       run:      |ix| {
+@@ -1304,6 +1323,56 @@ pub const LOCATORS: &[Locator] = &[
+    },
+    #[cfg(desktop_locators)]
+    Locator {
++      name:     "role menus",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let menu = menu::message_context_menu(ix)?;
++         names::role_menus(ix, menu.layout.size).map(|calls| format!("{calls:#x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "avatar dots",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = names::avatar_dots(ix)?;
++         for func in [found.nodes.build, found.nodes.leaf, found.element.render] {
++            hookable(ix, func)?;
++         }
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "status dots",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         names::status_dots(ix).map(|patches| format!("{patches:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "search result rows",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: false }) {
++            Ok("x86-64 Linux and macOS only".to_owned())
++         } else {
++            let menu = menu::message_context_menu(ix)?;
++            menu::search_result_menu(ix, menu.layout.size, menu.message_channel_offset)
++               .map(|found| format!("{found:x?}"))
++         }
++      },
++   },
+    Locator {
+       name:     "menu submenu",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/names.rs b/crates/sigs/src/locate/names.rs
+new file mode 100644
+index 00000000..129077a2
+--- /dev/null
++++ b/crates/sigs/src/locate/names.rs
+@@ -0,0 +1,599 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   CodePatch,
++   mosaic::{
++      insns,
++      words,
++   },
++   rows::{
++      MemberName,
++      MemberRow,
++   },
++};
++use crate::{
++   Found,
++   index::{
++      Index,
++      Op,
++   },
++};
++
++const CROWN: [&[u8]; 2] = [b"GROUP_OWNER", b"GUILD_OWNER"];
++const HEAD: usize = 140;
++const NEAR: usize = 60;
++const ROW_WORDS: usize = 5;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct OwnerRow {
++   pub draw:  usize,
++   pub guild: usize,
++   pub user:  usize,
++   pub owner: usize,
++}
++
++pub fn owner_rows(ix: &Index<'_>, members: &MemberRow) -> Found<Vec<OwnerRow>> {
++   let MemberName::Builder { sites, .. } = &members.name else {
++      return Err("this build's member rows build no name nodes".to_owned());
++   };
++   let tooltip = ix
++      .literal(CROWN[0])
++      .and(&ix.literal(CROWN[1]))
++      .filter(|func| func.size() < 0x200)
++      .one("owner crown tooltip")?;
++   let mut rows = Vec::new();
++   for row in tooltip.callers().iter() {
++      let Some(&name) = sites
++         .iter()
++         .find(|site| (row.start..row.start + row.size()).contains(site))
++      else {
++         continue;
++      };
++      let body = insns(ix, row);
++      let at = |wanted: usize| {
++         body
++            .iter()
++            .position(|insn| insn.ip() == wanted as u64)
++            .ok_or_else(|| format!("{wanted:#x} is not decoded in its row"))
++      };
++      let crown = body
++         .iter()
++         .position(|insn| insn.is_call_near() && insn.near_branch64() == tooltip.start as u64)
++         .ok_or("a member row jumps to its crown")?;
++      let field = |slot: Option<u64>, what: &str| {
++         slot
++            .and_then(|slot| field(&body, slot))
++            .ok_or_else(|| format!("{row:?} does not show its {what}"))
++      };
++      let found = OwnerRow {
++         draw:  row.start,
++         guild: field(argument(&body, crown, Register::RDX), "server")?,
++         user:  field(argument(&body, at(name)?, Register::RCX), "user")?,
++         owner: field(checked(&body, crown), "owner flag")?,
++      };
++      words(ix, found.draw, ROW_WORDS)?;
++      rows.push(found);
++   }
++   let Some(first) = rows.first() else {
++      return Err("no member row draws a crown".to_owned());
++   };
++   if rows
++      .iter()
++      .any(|row| (row.guild, row.user, row.owner) != (first.guild, first.user, first.owner))
++   {
++      return Err("the member rows keep their data in different places".to_owned());
++   }
++   Ok(rows)
++}
++
++fn argument(body: &[Instruction], call: usize, register: Register) -> Option<u64> {
++   let set = body[call.saturating_sub(NEAR)..call]
++      .iter()
++      .rev()
++      .take_while(|insn| !insn.is_call_near())
++      .find(|insn| {
++         insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == register
++      })?;
++   (set.mnemonic() == Mnemonic::Mov && in_frame(set, 1)).then(|| set.memory_displacement64())
++}
++
++fn checked(body: &[Instruction], call: usize) -> Option<u64> {
++   body[call.saturating_sub(NEAR)..call]
++      .windows(2)
++      .rev()
++      .find(|pair| {
++         pair[0].mnemonic() == Mnemonic::Cmp
++            && in_frame(&pair[0], 0)
++            && pair[0].op1_kind() == OpKind::Immediate8
++            && pair[0].immediate8() == 0
++            && pair[1].mnemonic() == Mnemonic::Je
++      })
++      .map(|pair| pair[0].memory_displacement64())
++}
++
++fn in_frame(insn: &Instruction, operand: u32) -> bool {
++   insn.op_kind(operand) == OpKind::Memory
++      && insn.memory_base() == Register::RBP
++      && insn.memory_index() == Register::None
++}
++
++fn field(body: &[Instruction], slot: u64) -> Option<usize> {
++   let head = &body[..body.len().min(HEAD)];
++   let store = head.iter().position(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && in_frame(insn, 0)
++         && insn.memory_displacement64() == slot
++         && insn.op1_kind() == OpKind::Register
++   })?;
++   let carried = head[store].op1_register().full_register();
++   let load = head[..store].iter().rposition(|insn| {
++      insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == carried
++   })?;
++   let insn = &head[load];
++   let mut data = vec![Register::RDX];
++   for insn in &head[..load] {
++      if insn.op0_kind() != OpKind::Register {
++         continue;
++      }
++      let written = insn.op0_register().full_register();
++      let copies = insn.mnemonic() == Mnemonic::Mov
++         && insn.op1_kind() == OpKind::Register
++         && data.contains(&insn.op1_register());
++      if copies {
++         data.push(written);
++      } else if !matches!(insn.mnemonic(), Mnemonic::Push | Mnemonic::Cmp | Mnemonic::Test) {
++         data.retain(|&held| held != written);
++      }
++   }
++   (insn.mnemonic() == Mnemonic::Mov
++      && insn.op1_kind() == OpKind::Memory
++      && insn.memory_index() == Register::None
++      && data.contains(&insn.memory_base()))
++   .then(|| usize::try_from(insn.memory_displacement64()).ok())?
++}
++
++pub const ROLE_MENUS: [&str; 2] = ["pb-role-menu-", "role-mention-context-"];
++const SHOW_WORDS: usize = 8;
++const FIRST_STACK: u64 = 0x20;
++
++pub fn role_menus(ix: &Index<'_>, item_size: usize) -> Found<[usize; 2]> {
++   let find = |id: &str| {
++      let open = ix.literal(id.as_bytes()).one("role menu")?;
++      let boxes = |func: usize| {
++         ix.func(func).is_ok_and(|func| {
++            func
++               .steps()
++               .iter()
++               .any(|step| matches!(step.op, Op::Imm { value, .. } if value == item_size as u64))
++         })
++      };
++      if !boxes(open.start) && !open.calls().into_iter().any(boxes) {
++         return Err(format!("{open:?} shows other items than the message menu"));
++      }
++      let ids = ix.text(id.as_bytes());
++      let body = insns(ix, &open);
++      let named = body
++         .iter()
++         .position(|insn| {
++            insn.mnemonic() == Mnemonic::Lea
++               && insn.is_ip_rel_memory_operand()
++               && ids
++                  .iter()
++                  .any(|&at| (at as u64).wrapping_sub(insn.ip_rel_memory_address()) <= 1)
++         })
++         .ok_or("a role menu does not load its id")?;
++      let shows = body
++         .iter()
++         .enumerate()
++         .skip(named)
++         .filter(|(at, insn)| insn.is_call_near() && hands_items(&body[named..*at]))
++         .map(|(_, insn)| insn)
++         .collect::<Vec<_>>();
++      let [show] = shows[..] else {
++         return Err(format!("{open:?} opens {} menus, not 1", shows.len()));
++      };
++      let target = usize::try_from(show.near_branch64()).map_err(|err| err.to_string())?;
++      let words = phoenix_hook::x86::stack_arity(ix.image, target)?;
++      if !(6..=SHOW_WORDS).contains(&words) {
++         return Err(format!("{target:#x} opens a menu from {words} argument words"));
++      }
++      usize::try_from(show.ip()).map_err(|err| err.to_string())
++   };
++   Ok([find(ROLE_MENUS[0])?, find(ROLE_MENUS[1])?])
++}
++
++fn hands_items(before: &[Instruction]) -> bool {
++   let set = || before.iter().rev().take_while(|insn| !insn.is_call_near());
++   let word = |at: u64| {
++      set().any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.memory_base() == Register::RSP
++            && insn.memory_displacement64() == at
++            && insn.op1_register().is_gpr64()
++      })
++   };
++   word(FIRST_STACK) && word(FIRST_STACK + 8)
++}
++
++const STATUS: &str = "mana/status-";
++const SHAPED: [&str; 4] = ["idle", "dnd", "offline", "streaming"];
++
++pub fn status_dots(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
++   let image = ix.image;
++   let bundled = |slot: usize| {
++      [slot, slot + 24].into_iter().all(|slot| {
++         let read = |at| image.read_usize(slot + at);
++         let (Some(path), Some(len), Some(index)) = (read(0), read(8), read(16)) else {
++            return false;
++         };
++         index < 100_000
++            && len < 200
++            && image.read(path, len).is_some_and(|path| path.starts_with(b"mana/"))
++      })
++   };
++   let mut patches = Vec::new();
++   for shape in SHAPED {
++      let path = format!("{STATUS}{shape}.svg");
++      let drawn = ix
++         .text(path.as_bytes())
++         .into_iter()
++         .filter(|&at| !image.pointers_to(at).into_iter().any(bundled))
++         .collect::<Vec<_>>();
++      if drawn.is_empty() {
++         return Err(format!("nothing draws {path}"));
++      }
++      for at in drawn {
++         let capital = shape.as_bytes()[0].to_ascii_uppercase();
++         patches.push(CodePatch::at(ix, at + STATUS.len(), &[capital])?);
++      }
++   }
++   Ok(patches)
++}
++
++const GLYPH: &[u8] = b"mh-av-glyph";
++const MEMO: &[u8] = b"status-memo";
++const NO_STATUS: u8 = 0xFF;
++const DEVICES: usize = 7;
++pub const STATUSES: usize = 5;
++const VTABLE_SIZE: usize = 8;
++const VTABLE_BUILD: usize = 0x18;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct AvatarDots {
++   pub nodes:   NodeAvatar,
++   pub element: ElementAvatar,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct NodeAvatar {
++   pub build:   usize,
++   pub leaf:    usize,
++   pub avatar:  usize,
++   pub status:  usize,
++   pub phone:   usize,
++   pub headset: usize,
++   pub colored: usize,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ElementAvatar {
++   pub render: usize,
++   pub status: usize,
++   pub flags:  usize,
++   pub color:  usize,
++   pub colors: usize,
++}
++
++pub fn avatar_dots(ix: &Index<'_>) -> Found<AvatarDots> {
++   Ok(AvatarDots {
++      nodes:   node_avatar(ix)?,
++      element: element_avatar(ix)?,
++   })
++}
++
++fn node_avatar(ix: &Index<'_>) -> Found<NodeAvatar> {
++   let build = ix.literal(GLYPH).one("node avatar")?;
++   let body = insns(ix, &build);
++   let kept = |argument: Register| {
++      body
++         .iter()
++         .take(NEAR)
++         .find(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Register
++               && insn.op1_kind() == OpKind::Register
++               && insn.op1_register() == argument
++         })
++         .map(Instruction::op0_register)
++         .ok_or_else(|| format!("{build:?} does not keep {argument:?}"))
++   };
++   let (avatar, colors) = (kept(Register::RCX)?, kept(Register::RDX)?);
++   let (headset, phone, held) = crate::only(
++      body
++         .windows(DEVICES)
++         .filter(|insns| {
++            checks_byte(&insns[0], avatar)
++               && loads_byte(&insns[1], avatar)
++               && insns[2].mnemonic() == Mnemonic::Mov
++               && insns[2].op1_kind() == OpKind::Immediate32
++               && insns[2].immediate32() == 2
++         })
++         .filter_map(|insns| {
++            let online = insns[3..].iter().find(|insn| {
++               insn.mnemonic() == Mnemonic::Test
++                  && insn.op0_register().is_gpr8()
++                  && insn.op0_register() == insn.op1_register()
++            })?;
++            Some((
++               insns[0].memory_displacement64(),
++               insns[1].memory_displacement64(),
++               online.op0_register().full_register(),
++            ))
++         })
++         .collect(),
++      "node avatar devices",
++   )?;
++   let status = crate::only(
++      body
++         .windows(2)
++         .filter(|pair| {
++            loads_byte(&pair[0], avatar)
++               && compares(&pair[1], NO_STATUS)
++               && pair
++                  .iter()
++                  .all(|insn| insn.op0_register().full_register() == held)
++         })
++         .map(|pair| pair[0].memory_displacement64())
++         .collect(),
++      "node avatar status",
++   )?;
++   let colored = crate::only(
++      body
++         .windows(3)
++         .filter(|insns| {
++            checks_byte(&insns[0], colors)
++               && insns[1].mnemonic() == Mnemonic::Je
++               && insns[2].mnemonic() == Mnemonic::Mov
++               && insns[2].op0_register().is_gpr32()
++               && insns[2].op1_kind() == OpKind::Memory
++               && insns[2].memory_base() == colors
++               && insns[2].memory_displacement64() == insns[0].memory_displacement64() + 4
++         })
++         .map(|insns| insns[0].memory_displacement64())
++         .collect(),
++      "node avatar dot color",
++   )?;
++   let at = |offset: u64| usize::try_from(offset).map_err(|err| err.to_string());
++   let mut found = NodeAvatar {
++      build:   build.start,
++      leaf:    0,
++      avatar:  0,
++      status:  at(status)?,
++      phone:   at(phone)?,
++      headset: at(headset)?,
++      colored: at(colored)?,
++   };
++   (found.leaf, found.avatar) = avatar_leaf(ix, &found)?;
++   for func in [found.build, found.leaf] {
++      words(ix, func, 0)?;
++   }
++   Ok(found)
++}
++
++fn jumps<'ix>(ix: &'ix Index<'_>) -> impl Iterator<Item = (usize, usize)> + 'ix {
++   const JMP: u8 = 0xE9;
++   const LEN: usize = 5;
++   ix.image
++      .segments
++      .iter()
++      .filter(|segment| segment.executable)
++      .flat_map(|segment| {
++         let bytes = &segment.bytes[..];
++         bytes
++            .iter()
++            .enumerate()
++            .filter(|(_, byte)| **byte == JMP)
++            .filter_map(move |(at, _)| {
++               let by = i32::from_le_bytes(bytes.get(at + 1..at + LEN)?.try_into().ok()?);
++               let site = segment.addr + at;
++               Some((site, (site + LEN).checked_add_signed(isize::try_from(by).ok()?)?))
++            })
++      })
++}
++
++fn avatar_leaf(ix: &Index<'_>, avatar: &NodeAvatar) -> Found<(usize, usize)> {
++   const STEP: usize = 0x10;
++   let pointed = |start: usize| !ix.pointers_to(start).is_empty();
++   let callers = ix.func(avatar.build)?.callers();
++   let mut drawn = callers
++      .iter()
++      .filter(|func| pointed(func.start))
++      .map(|func| (*func, func.start))
++      .collect::<Vec<_>>();
++   if drawn.is_empty() {
++      for (site, target) in jumps(ix) {
++         if let Some(func) = callers.iter().find(|func| func.start == target)
++            && let Some(step) = (site.saturating_sub(STEP)..=site).rfind(|&at| pointed(at))
++         {
++            drawn.push((*func, step));
++         }
++      }
++   }
++   let (draw, entry) = crate::one("avatar leaf", &drawn)?;
++   let held = crate::only(
++      insns(ix, &draw)
++         .iter()
++         .filter(|insn| {
++            insn.mnemonic() == Mnemonic::Add
++               && insn.op0_register() == Register::RCX
++               && matches!(insn.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
++         })
++         .map(|insn| insn.immediate(1))
++         .collect(),
++      "avatar in its leaf",
++   )?;
++   let held = usize::try_from(held).map_err(|err| err.to_string())?;
++   let slot = crate::one("avatar leaf vtable", &ix.pointers_to(entry))?;
++   let vtable = slot - VTABLE_BUILD;
++   let size = ix
++      .image
++      .read_usize(vtable + VTABLE_SIZE)
++      .ok_or("the avatar leaf has no size")?;
++   let last = avatar.status.max(avatar.phone).max(avatar.headset);
++   if avatar.colored + 8 > held || held + last >= size || size > 0x400 {
++      return Err(format!("the avatar does not fit its leaf of {size:#x} bytes"));
++   }
++   let makers = ix.loaders(vtable..vtable + 1);
++   let leaf = makers
++      .iter()
++      .filter(|maker| {
++         makers
++            .iter()
++            .all(|other| other.start == maker.start || other.calls().contains(&maker.start))
++      })
++      .map(|maker| maker.start)
++      .collect::<Vec<_>>();
++   if makers.iter().count() < 2 {
++      return Err("nothing hands an avatar to its leaf".to_owned());
++   }
++   Ok((crate::one("avatar leaf maker", &leaf)?, held))
++}
++
++fn element_avatar(ix: &Index<'_>) -> Found<ElementAvatar> {
++   let render = ix.literal(MEMO).one("element avatar")?;
++   words(ix, render.start, 0)?;
++   let body = insns(ix, &render);
++   let clears = |size: OpKind, value: u64| {
++      body
++         .iter()
++         .take(NEAR)
++         .filter(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Memory
++               && insn.memory_base() == Register::RDX
++               && insn.op1_kind() == size
++               && insn.immediate(1) == value
++         })
++         .map(Instruction::memory_displacement64)
++         .collect::<Vec<_>>()
++   };
++   let status = crate::only(
++      clears(OpKind::Immediate8, u64::from(NO_STATUS)),
++      "element avatar status",
++   )?;
++   let flags = crate::only(clears(OpKind::Immediate16, 0), "element avatar devices")?;
++   let kept = body
++      .iter()
++      .take(NEAR)
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && in_frame(insn, 0)
++            && insn.op1_register() == Register::RDX
++      })
++      .map(Instruction::memory_displacement64)
++      .ok_or("the element avatar is not kept")?;
++   let is_avatar = |base: Register, before: usize| {
++      body[..before]
++         .iter()
++         .rev()
++         .find(|insn| insn.op0_kind() == OpKind::Register && insn.op0_register() == base)
++         .is_some_and(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && in_frame(insn, 1)
++               && insn.memory_displacement64() == kept
++         })
++   };
++   let mut looks = Vec::new();
++   for (at, insn) in body.iter().enumerate() {
++      let indexed = insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_register() == Register::EDX
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_index() != Register::None
++         && insn.memory_index_scale() == 4
++         && insn.memory_displacement64() == 0;
++      if !indexed {
++         continue;
++      }
++      let start = at.saturating_sub(NEAR);
++      let before = &body[start..at];
++      let Some(table) = before
++         .iter()
++         .rev()
++         .find(|other| other.op0_register() == insn.memory_base())
++         .filter(|other| {
++            other.mnemonic() == Mnemonic::Lea && other.is_ip_rel_memory_operand()
++         })
++         .and_then(|other| usize::try_from(other.ip_rel_memory_address()).ok())
++         .filter(|&table| opaque(ix, table))
++      else {
++         continue;
++      };
++      let own = before.windows(2).enumerate().rev().find(|(near, pair)| {
++         pair.iter().all(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_register().is_gpr32()
++               && insn.op1_kind() == OpKind::Memory
++               && insn.memory_index() == Register::None
++         }) && pair[0].memory_base() == pair[1].memory_base()
++            && is_avatar(pair[0].memory_base(), start + near)
++            && pair[0].memory_displacement64() + 4 == pair[1].memory_displacement64()
++            && before.iter().any(|insn| {
++               insn.mnemonic() == Mnemonic::Test
++                  && insn.op0_register() == pair[0].op0_register()
++                  && insn.op1_register() == pair[0].op0_register()
++            })
++      });
++      if let Some((_, own)) = own {
++         looks.push((table, own[0].memory_displacement64()));
++      }
++   }
++   let (colors, color) = crate::only(looks, "element avatar dot color")?;
++   let at = |offset: u64| usize::try_from(offset).map_err(|err| err.to_string());
++   Ok(ElementAvatar {
++      render: render.start,
++      status: at(status)?,
++      flags: at(flags)?,
++      color: at(color)?,
++      colors,
++   })
++}
++
++fn opaque(ix: &Index<'_>, table: usize) -> bool {
++   ix.image.read(table, 4 * STATUSES).is_some_and(|bytes| {
++      let mut colors = bytes.as_chunks::<4>().0.to_vec();
++      colors.sort_unstable();
++      colors.dedup();
++      colors.len() == STATUSES && colors.iter().all(|color| color[0] == u8::MAX)
++   })
++}
++
++fn loads_byte(insn: &Instruction, base: Register) -> bool {
++   insn.mnemonic() == Mnemonic::Movzx
++      && insn.op1_kind() == OpKind::Memory
++      && insn.memory_size() == iced_x86::MemorySize::UInt8
++      && insn.memory_base() == base
++      && insn.memory_index() == Register::None
++}
++
++fn checks_byte(insn: &Instruction, base: Register) -> bool {
++   insn.mnemonic() == Mnemonic::Cmp
++      && insn.op0_kind() == OpKind::Memory
++      && insn.memory_size() == iced_x86::MemorySize::UInt8
++      && insn.memory_base() == base
++      && insn.memory_index() == Register::None
++      && insn.op1_kind() == OpKind::Immediate8
++      && insn.immediate8() == 0
++}
++
++fn compares(insn: &Instruction, value: u8) -> bool {
++   insn.mnemonic() == Mnemonic::Cmp
++      && insn.op0_kind() == OpKind::Register
++      && insn.op1_kind() == OpKind::Immediate8
++      && insn.immediate8() == value
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 7d80a5bf..45532cd9 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -954,10 +954,21 @@ pub static ATTACHMENT_CARD: Locator<locate::attachment_card::AttachmentCard> =
+    Locator::new("attachment_card::attachment_card", |ix| {
+       locate::attachment_card::attachment_card(ix)
+    });
++pub static OWNER_ROWS: Locator<Vec<locate::names::OwnerRow>> =
++   Locator::new("names::owner_rows", |ix| {
++      locate::names::owner_rows(ix, &MEMBER_ROW.get(ix)?)
++   });
+ pub static MENTION_ICONS: Locator<locate::mentions::MentionIcons> =
+    Locator::new("mentions::mention_icons", |ix| {
+       locate::mentions::mention_icons(ix)
+    });
++pub static ROLE_MENUS: Locator<[usize; 2]> = Locator::new("names::role_menus", |ix| {
++   locate::names::role_menus(ix, MESSAGE_CONTEXT_MENU.get(ix)?.layout.size)
++});
++pub static AVATAR_DOTS: Locator<locate::names::AvatarDots> =
++   Locator::new("names::avatar_dots", |ix| locate::names::avatar_dots(ix));
++pub static STATUS_DOTS: Locator<Vec<locate::CodePatch>> =
++   Locator::new("names::status_dots", |ix| locate::names::status_dots(ix));
+ pub static PIN_COMMAND: Locator<PinCommand> =
+    Locator::new("chat::pin_command", |ix| chat::pin_command(ix));
+ pub static AVATAR_CROP: Locator<locate::avatar_crop::AvatarCrop> =
+@@ -997,8 +1008,16 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &PIN_COMMAND,
+    #[cfg(windows)]
++   &OWNER_ROWS,
++   #[cfg(windows)]
++   &ROLE_MENUS,
++   #[cfg(windows)]
+    &MENTION_ICONS,
+    #[cfg(windows)]
++   &AVATAR_DOTS,
++   #[cfg(windows)]
++   &STATUS_DOTS,
++   #[cfg(windows)]
+    &AVATAR_CROP,
+    #[cfg(windows)]
+    &MESSAGE_CLOCK,
+diff --git a/crates/sigs/src/supported.rs b/crates/sigs/src/supported.rs
+index c79adade..a7fad40d 100644
+--- a/crates/sigs/src/supported.rs
++++ b/crates/sigs/src/supported.rs
+@@ -142,7 +142,6 @@ mod tests {
+       ]);
+    }
+ 
+-      for name in ["owner crown", "mention pictures", "role menus", "status dots"] {
+    #[cfg(feature = "file")]
+    #[test]
+    fn check_file_reports_an_unreadable_file() {

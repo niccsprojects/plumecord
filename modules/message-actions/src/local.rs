@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use plumecord_sdk::Kept;
 
 pub const MAX_HIDDEN: usize = 5_000;
 pub const MAX_LINKS: usize = 10;
@@ -30,60 +30,40 @@ impl Spot {
 }
 
 #[derive(Debug)]
-pub struct Hidden {
-    most: usize,
-    order: VecDeque<u64>,
-    spots: HashMap<u64, Spot>,
-}
+pub struct Hidden(Kept<Spot>);
 
 impl Hidden {
     #[must_use]
     pub fn new(most: usize) -> Self {
-        Self {
-            most,
-            order: VecDeque::new(),
-            spots: HashMap::new(),
-        }
+        Self(Kept::new(most))
     }
 
     pub fn hide(&mut self, spot: Spot) -> Option<Spot> {
-        if self.spots.insert(spot.id, spot).is_some() {
-            return None;
-        }
-        self.order.push_back(spot.id);
-        if self.order.len() <= self.most {
-            return None;
-        }
-        self.order
-            .pop_front()
-            .and_then(|oldest| self.spots.remove(&oldest))
+        self.0.insert(spot.id, spot)
     }
 
     pub fn show(&mut self, id: u64) -> Option<Spot> {
-        let spot = self.spots.remove(&id)?;
-        self.order.retain(|&held| held != id);
-        Some(spot)
+        self.0.remove(id)
     }
 
     pub fn show_all(&mut self) -> Vec<Spot> {
         let all = self.spots().collect();
-        self.order.clear();
-        self.spots.clear();
+        self.0.clear();
         all
     }
 
     #[must_use]
     pub fn contains(&self, id: u64) -> bool {
-        self.spots.contains_key(&id)
+        self.0.all.contains_key(&id)
     }
 
     #[must_use]
     pub fn get(&self, id: u64) -> Option<Spot> {
-        self.spots.get(&id).copied()
+        self.0.all.get(&id).copied()
     }
 
     pub fn spots(&self) -> impl Iterator<Item = Spot> {
-        self.order.iter().filter_map(|id| self.get(*id))
+        self.0.oldest_first().copied()
     }
 
     #[must_use]
@@ -177,9 +157,12 @@ fn links(content: &str) -> Vec<&str> {
             rest = &link[end.max(4)..];
             let mut link =
                 link[..end].trim_end_matches(['.', ',', ':', ';', '!', '?', '\'', '*', '_']);
-            while link.ends_with(')') && link.matches(')').count() > link.matches('(').count() {
-                link = &link[..link.len() - 1];
-            }
+            let extra = link
+                .matches(')')
+                .count()
+                .saturating_sub(link.matches('(').count());
+            let closing = link.len() - link.trim_end_matches(')').len();
+            link = &link[..link.len() - extra.min(closing)];
             if link
                 .strip_prefix("https://")
                 .or_else(|| link.strip_prefix("http://"))

@@ -85,6 +85,23 @@ pub fn required_risks(grants: &BTreeSet<Grant>, intercept_only: bool) -> BTreeSe
 }
 
 pub fn validate(module: &Module) -> Result<(), ManifestError> {
+    let toggles = || module.toggles.iter();
+    check_ids(module)?;
+    check_excluded(module)?;
+    if let Some(toggle) = toggles().find(|toggle| !explains_itself(toggle)) {
+        return Err(ManifestError::MissingShows(toggle.id.0.clone()));
+    }
+    check_text(module)?;
+    toggles().try_for_each(check_risk)?;
+    toggles().try_for_each(check_confirm)?;
+    toggles().try_for_each(|toggle| check_import(module, toggle))?;
+    toggles().try_for_each(check_native)?;
+    toggles().try_for_each(|toggle| check_grants(module, toggle))?;
+    check_native_grant(module)?;
+    toggles().try_for_each(|toggle| check_risk_of_grants(module, toggle))
+}
+
+fn check_ids(module: &Module) -> Result<(), ManifestError> {
     if !is_module_id(module.id.as_str()) {
         return Err(ManifestError::BadId(module.id.0.clone()));
     }
@@ -111,6 +128,10 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     {
         return Err(ManifestError::DuplicateToggle(toggle.id.0.clone()));
     }
+    Ok(())
+}
+
+fn check_excluded(module: &Module) -> Result<(), ManifestError> {
     let names = module.toggles.iter().flat_map(|toggle| {
         [
             Some(toggle.id.as_str()),
@@ -130,25 +151,10 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     {
         return Err(ManifestError::Excluded(name.to_owned()));
     }
-    if let Some(toggle) = module
-        .toggles
-        .iter()
-        .find(|toggle| !explains_itself(toggle))
-    {
-        return Err(ManifestError::MissingShows(toggle.id.0.clone()));
-    }
-    check_text(module)?;
-    module.toggles.iter().try_for_each(check_risk)?;
-    module.toggles.iter().try_for_each(check_confirm)?;
-    module
-        .toggles
-        .iter()
-        .try_for_each(|toggle| check_import(module, toggle))?;
-    module.toggles.iter().try_for_each(check_native)?;
-    module
-        .toggles
-        .iter()
-        .try_for_each(|toggle| check_grants(module, toggle))?;
+    Ok(())
+}
+
+fn check_native_grant(module: &Module) -> Result<(), ManifestError> {
     if module.grants.contains(&Grant::Native) {
         return Err(ManifestError::NativeGrant(module.id.0.clone()));
     }
@@ -157,25 +163,27 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     }) {
         return Err(ManifestError::NativeGrant(toggle.id.0.clone()));
     }
-    module.toggles.iter().try_for_each(|toggle| {
-        let required = match &toggle.backend {
-            Backend::Module if toggle.status == Status::Native => BTreeSet::new(),
-            Backend::Module => required_risks(
-                toggle.grants.as_ref().unwrap_or(&module.grants),
-                module.intercept_only || toggle.intercept_only,
-            ),
-            Backend::SunbirdPlugin { grants, .. } => required_risks(grants, toggle.intercept_only),
-        };
-        let missing: BTreeSet<Risk> = required.difference(&toggle.risk).copied().collect();
-        if missing.is_empty() {
-            Ok(())
-        } else {
-            Err(ManifestError::RiskBelowGrants {
-                toggle: toggle.id.0.clone(),
-                missing,
-            })
-        }
-    })
+    Ok(())
+}
+
+fn check_risk_of_grants(module: &Module, toggle: &Toggle) -> Result<(), ManifestError> {
+    let required = match &toggle.backend {
+        Backend::Module if toggle.status == Status::Native => BTreeSet::new(),
+        Backend::Module => required_risks(
+            toggle.grants.as_ref().unwrap_or(&module.grants),
+            module.intercept_only || toggle.intercept_only,
+        ),
+        Backend::SunbirdPlugin { grants, .. } => required_risks(grants, toggle.intercept_only),
+    };
+    let missing: BTreeSet<Risk> = required.difference(&toggle.risk).copied().collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(ManifestError::RiskBelowGrants {
+            toggle: toggle.id.0.clone(),
+            missing,
+        })
+    }
 }
 
 fn is_module_id(id: &str) -> bool {
@@ -377,6 +385,12 @@ fn rule_problem(rule: &Rule) -> Option<&'static str> {
         .is_some_and(|why| why.trim().chars().count() < SKIP_REASON_MIN)
     {
         return Some("skip needs a reason");
+    }
+    if !rule.same.is_empty() && rule.skip.is_none() && rule.to.is_none() {
+        return Some("same belongs to a skip or a setting");
+    }
+    if !rule.off.is_empty() && rule.skip.is_none() {
+        return Some("off belongs to a skip, for the values it leaves");
     }
     if rule.older && (rule.to.is_none() || rule.bundle) {
         return Some("older needs a setting of its own to fill");

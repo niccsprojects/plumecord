@@ -1,0 +1,2316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Show where a forward is from and pick its files
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/discord.rs        |   4 +
+ crates/runtime-desktop/src/forward.rs        | 119 +--
+ crates/runtime-desktop/src/forward_pick.rs   | 754 +++++++++++++++++++
+ crates/runtime-desktop/src/forward_source.rs | 661 ++++++++++++++++
+ crates/runtime-desktop/src/headers.rs        |  31 +
+ crates/runtime-desktop/src/holds.rs          |   3 +-
+ crates/runtime-desktop/src/js/ui.rs          |   2 +-
+ crates/runtime-desktop/src/jump_links.rs     |   6 +-
+ crates/runtime-desktop/src/link_look.rs      |   2 +-
+ crates/runtime-desktop/src/mention_icons.rs  |   4 +-
+ crates/sigs/src/locate/forward.rs            | 356 ++++++++-
+ crates/sigs/src/located.rs                   |  10 +
+ plugins/Cargo.lock                           |   2 +-
+ plugins/send-and-forget/Cargo.toml           |   2 +-
+ plugins/send-and-forget/src/lib.rs           |  80 +-
+ 15 files changed, 1958 insertions(+), 78 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/forward_pick.rs
+
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index f900f95c..74b54f42 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -1716,6 +1716,10 @@ fn observe(
+       },
+       RequestAction::Replace(body) => Some(body),
+    };
++   #[cfg(windows)]
++   let sent = channel
++      .and_then(|_| crate::forward_pick::chosen(sent.as_deref().unwrap_or(body)))
++      .or(sent);
+    (
+       observe_request(method, url, headers, sent.as_deref().unwrap_or(body)),
+       sent,
+diff --git a/crates/runtime-desktop/src/forward.rs b/crates/runtime-desktop/src/forward.rs
+index 822594a8..a423dc3c 100644
+--- a/crates/runtime-desktop/src/forward.rs
++++ b/crates/runtime-desktop/src/forward.rs
+@@ -1,6 +1,3 @@
+-//! Staying in the current channel after forwarding a message to one
+-//! destination, for `phoenix.ui.stayAfterForward`.
+-
+ use std::sync::{
+    Mutex,
+    OnceLock,
+@@ -12,59 +9,93 @@ use phoenix_sigs::locate::{
+    apply_all,
+ };
+ 
+-static PATCH: OnceLock<CodePatch> = OnceLock::new();
+-/// Plugins holding the patch in.
+-static HOLDERS: Mutex<usize> = Mutex::new(0);
++pub struct Patched {
++   patches: OnceLock<Vec<CodePatch>>,
++   holders: Mutex<usize>,
++   name:    &'static str,
++}
++
++pub static STAY: Patched = Patched::new("stay after forward");
++pub static LIST: Patched = Patched::new("forward list with the current channel");
++
++#[cfg(windows)]
++pub static ONBOARDING: Patched = Patched::new("onboarding without its wait");
++
++#[cfg(windows)]
++pub fn install_onboarding(ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::ONBOARDING_WAITS.get(ix) {
++      Ok(waits) => {
++         let _ = ONBOARDING.patches.set(waits.into());
++      },
++      Err(err) => log::warn!("onboarding wait: {err}, the cover stays 3 seconds"),
++   }
++}
+ 
+ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    match crate::located::STAY_AFTER_FORWARD.get(ix) {
+       Ok(patch) => {
+-         let _ = PATCH.set(patch);
++         let _ = STAY.patches.set(vec![patch]);
+       },
+       Err(err) => log::warn!("stay after forward: {err}, forwards open their channel"),
+    }
++   #[cfg(windows)]
++   match crate::located::FORWARD_LIST.get(ix) {
++      Ok(patches) => {
++         let _ = LIST.patches.set(patches);
++      },
++      Err(err) => log::warn!("forward list: {err}, it leaves out the current channel"),
++   }
+ }
+ 
+-pub fn ready() -> bool {
+-   PATCH.get().is_some()
+-}
++impl Patched {
++   const fn new(name: &'static str) -> Self {
++      Self {
++         patches: OnceLock::new(),
++         holders: Mutex::new(0),
++         name,
++      }
++   }
+ 
+-/// Takes a hold, patching on the first one. False when this build's test was
+-/// not found or not writable.
+-pub fn acquire() -> bool {
+-   let Some(patch) = PATCH.get() else {
+-      return false;
+-   };
+-   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+-   if *holders == 0 && !write(patch, true) {
+-      return false;
++   pub fn ready(&self) -> bool {
++      self.patches.get().is_some()
+    }
+-   *holders += 1;
+-   true
+-}
+ 
+-/// Drops a hold [`acquire`] took, restoring Discord's code after the last.
+-pub fn release() {
+-   let Some(patch) = PATCH.get() else {
+-      return;
+-   };
+-   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+-   *holders = holders.saturating_sub(1);
+-   if *holders == 0 {
+-      write(patch, false);
++   /// Takes a hold, patching on the first one. False when this build's code
++   /// was not found or not writable.
++   pub fn acquire(&self) -> bool {
++      let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
++      if !self.ready() || (*holders == 0 && !self.write(true)) {
++         return false;
++      }
++      if *holders == 0 {
++         log::info!("{}: on", self.name);
++      }
++      *holders += 1;
++      true
++   }
++
++   /// Drops a hold [`Self::acquire`] took, restoring Discord's code after the
++   /// last.
++   pub fn release(&self) {
++      let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
++      let held = *holders;
++      *holders = held.saturating_sub(1);
++      if held == 1 {
++         self.write(false);
++      }
++      // Held through the write, so an acquire cannot patch in between.
++      drop(holders);
+    }
+-   // Held through the write, so an acquire cannot patch in between.
+-   drop(holders);
+-}
+ 
+-fn write(patch: &CodePatch, on: bool) -> bool {
+-   let Some(state) = phoenix_runtime::state() else {
+-      return false;
+-   };
+-   // SAFETY: the locator patches the switch's first x86 byte or its first
+-   // aligned arm64 instruction, so a thread entering it runs the old or the
+-   // new instruction whole.
+-   unsafe { apply_all(&state.image, std::slice::from_ref(patch), on) }
+-      .inspect_err(|err| log::error!("stay after forward: {err}"))
+-      .is_ok()
++   fn write(&self, on: bool) -> bool {
++      let (Some(state), Some(patches)) = (phoenix_runtime::state(), self.patches.get()) else {
++         return false;
++      };
++      // SAFETY: the locators patch the first x86 byte of an instruction, its
++      // one byte that differs, or the first aligned arm64 instruction, so a
++      // thread runs the old or the new one whole. Each patch works alone.
++      unsafe { apply_all(&state.image, patches, on) }
++         .inspect_err(|err| log::error!("{}: {err}", self.name))
++         .is_ok()
++   }
+ }
+diff --git a/crates/runtime-desktop/src/forward_pick.rs b/crates/runtime-desktop/src/forward_pick.rs
+new file mode 100644
+index 00000000..4c7f179b
+--- /dev/null
++++ b/crates/runtime-desktop/src/forward_pick.rs
+@@ -0,0 +1,754 @@
++//! After Equicord's `BetterForwards` by thororen, sadan, nin0dev,
++//! `VillainsRule` and Davri.
++
++use std::{
++   borrow::Cow,
++   collections::BTreeSet,
++   ffi::c_void,
++   sync::{
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::{
++   image::Image,
++   x86::read_memory,
++};
++use phoenix_sigs::locate::forward::Picker;
++use serde_json::{
++   Value as Json,
++   json,
++};
++
++use crate::{
++   composer::buttons,
++   double_click,
++   drawn,
++   favorite_media,
++   forward_source::{
++      id,
++      token,
++      word,
++   },
++   gpui::{
++      self,
++      RawAnyElement,
++      RawDiv,
++      RcFnVtbl,
++   },
++   headers,
++   mana_theme::{
++      color_to_hsla,
++      sunbird_palette,
++   },
++   message,
++   modal,
++};
++
++type OpenFn = unsafe extern "C" fn(
++   usize,
++   usize,
++   *const u8,
++   usize,
++   *const u64,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++) -> usize;
++type PreviewFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
++
++const NAME: &str = "plumecord-forward-pick";
++const WHOLE: u64 = u64::MAX - 1;
++const FORWARD: u64 = 1;
++const HINT: &str = "With this off, the message text is not forwarded";
++const TEXT_PX: f32 = 14.0;
++const LINE_PX: f32 = 18.0;
++const ICON_PX: f32 = 16.0;
++const PARTS_PX: f32 = 180.0;
++const TITLE_MOST: usize = 60;
++const NAME_MOST: usize = 50;
++const SWITCH: usize = usize::MAX;
++
++static FOUND: OnceLock<Picker> = OnceLock::new();
++static OPEN: OnceLock<OpenFn> = OnceLock::new();
++static PREVIEW: OnceLock<PreviewFn> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static DIALOG: Mutex<Option<Dialog>> = Mutex::new(None);
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++static EVERYTHING: RcFnVtbl = RcFnVtbl::for_u64(everything as *const c_void);
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Part {
++   File(u64),
++   Embed(u64),
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Chip {
++   part:  Part,
++   label: String,
++   icon:  &'static str,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Group {
++   title: Option<String>,
++   chips: Vec<Chip>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Dialog {
++   message: u64,
++   groups:  Vec<Group>,
++   picked:  Option<BTreeSet<usize>>,
++}
++
++impl Dialog {
++   fn of(message: u64, json: &str) -> Option<Self> {
++      let json = serde_json::from_str::<Json>(json).ok()?;
++      let content = json
++         .get("message_snapshots")
++         .and_then(|all| all.get(0)?.get("message"))
++         .unwrap_or(&json);
++      let list = |name: &str| content.get(name).and_then(Json::as_array).into_iter().flatten();
++      let files = list("attachments").filter_map(file).collect::<Vec<_>>();
++      let mut groups = Vec::new();
++      if !files.is_empty() {
++         groups.push(Group {
++            title: None,
++            chips: files,
++         });
++      }
++      groups.extend(embeds(&list("embeds").collect::<Vec<_>>()));
++      (!groups.is_empty()).then_some(Self {
++         message,
++         groups,
++         picked: None,
++      })
++   }
++
++   fn chips(&self) -> impl Iterator<Item = &Chip> {
++      self.groups.iter().flat_map(|group| &group.chips)
++   }
++
++   fn everything(&mut self, on: bool) {
++      self.picked = (!on).then(|| (0..self.chips().count()).collect());
++   }
++
++   fn press(&mut self, chip: usize) {
++      if chip >= self.chips().count() {
++         return;
++      }
++      if let Some(picked) = &mut self.picked
++         && !picked.insert(chip)
++         && picked.len() > 1
++      {
++         picked.remove(&chip);
++      }
++   }
++
++   fn chosen(&self, body: &[u8]) -> Option<Vec<u8>> {
++      let picked = self.picked.as_ref()?;
++      let mut body = serde_json::from_slice::<Json>(body).ok()?;
++      let from = body.get_mut("message_reference")?.as_object_mut()?;
++      if from.get("type").and_then(Json::as_u64) != Some(FORWARD)
++         || id(from.get("message_id")) != Some(self.message)
++      {
++         return None;
++      }
++      let (mut files, mut embeds) = (Vec::new(), Vec::new());
++      for (_, chip) in self
++         .chips()
++         .enumerate()
++         .filter(|(at, _)| picked.contains(at))
++      {
++         match chip.part {
++            Part::File(id) => files.push(id.to_string()),
++            Part::Embed(at) => embeds.push(at),
++         }
++      }
++      from.insert(
++         "forward_only".to_owned(),
++         json!({ "attachment_ids": files, "embed_indices": embeds }),
++      );
++      serde_json::to_vec(&body).ok()
++   }
++}
++
++fn file(file: &Json) -> Option<Chip> {
++   let text = |name: &str| file.get(name).and_then(Json::as_str).filter(|text| !text.is_empty());
++   let icon = match text("content_type").and_then(|kind| kind.split('/').next()) {
++      Some("image") => "icons/Image.svg",
++      Some("video") => "icons/Video.svg",
++      Some("audio") => "icons/Music.svg",
++      Some("text") => "icons/A.svg",
++      _ => "icons/ImageFile.svg",
++   };
++   Some(Chip {
++      part: Part::File(id(file.get("id"))?),
++      label: text("title").or_else(|| text("filename"))?.to_owned(),
++      icon,
++   })
++}
++
++fn embeds(all: &[&Json]) -> Vec<Group> {
++   let address = |embed: &Json| {
++      embed
++         .get("url")
++         .and_then(Json::as_str)
++         .filter(|url| !url.is_empty())
++         .map(str::to_owned)
++   };
++   let title = |embed: &Json| {
++      ["title", "description"].into_iter().find_map(|name| {
++         let text = embed.get(name)?.as_str()?.trim();
++         (!text.is_empty()).then(|| text.to_owned())
++      })
++   };
++   let same = |a: &&Json, b: &&Json| address(a).is_some_and(|url| address(b) == Some(url));
++   let mut at = 0;
++   all.chunk_by(same)
++      .enumerate()
++      .map(|(number, together)| {
++         let chips = together
++            .iter()
++            .enumerate()
++            .map(|(nth, embed)| {
++               let chip = Chip {
++                  part:  Part::Embed(at),
++                  label: embed_label(embed, nth, together.len()),
++                  icon:  if nth == 0 { "icons/Embed.svg" } else { "icons/Image.svg" },
++               };
++               at += 1;
++               chip
++            })
++            .collect();
++         Group {
++            title: together
++               .first()
++               .and_then(|embed| title(embed))
++               .or_else(|| Some(format!("Embed {}", number + 1))),
++            chips,
++         }
++      })
++      .collect()
++}
++
++fn embed_label(embed: &Json, nth: usize, of: usize) -> String {
++   let lead = if nth == 0 { "Embed" } else { "" };
++   let picture = ["image", "thumbnail"]
++      .into_iter()
++      .filter_map(|name| embed.get(name))
++      .find(|_| embed.get("video").is_none());
++   let and = if nth == 0 { " + " } else { "" };
++   match picture {
++      Some(picture) => {
++         let number = if of > 1 { format!(" {}", nth + 1) } else { String::new() };
++         let pixels = |name: &str| picture.get(name).and_then(Json::as_u64);
++         let size = match (pixels("width"), pixels("height")) {
++            (Some(width), Some(height)) => format!(" ({width} x {height})"),
++            _ => String::new(),
++         };
++         format!("{lead}{and}Image{number}{size}")
++      },
++      None if embed.get("video").is_some() => format!("{lead}{and}Video"),
++      None => "Embed".to_owned(),
++   }
++}
++
++fn dialog() -> MutexGuard<'static, Option<Dialog>> {
++   DIALOG.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::FORWARD_PICKER.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("forward pick: {err}, forwards take everything along");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   // SAFETY: the locator found both functions and what `open` reads, and the
++   // detours forward every argument and return what Discord returned.
++   unsafe {
++      if let Some(original) = crate::hook::<OpenFn>(
++         image,
++         found.open,
++         open as *const () as usize,
++         "forward pick: opening",
++      ) {
++         let _ = OPEN.set(original);
++      }
++      if let Some(original) = crate::hook::<PreviewFn>(
++         image,
++         found.preview,
++         preview as *const () as usize,
++         "forward pick: preview",
++      ) {
++         let _ = PREVIEW.set(original);
++      }
++   }
++   if OPEN.get().is_some() && PREVIEW.get().is_some() {
++      log::info!("forward pick: hooked {found:x?}");
++   }
++}
++
++pub fn ready() -> bool {
++   OPEN.get().is_some()
++      && PREVIEW.get().is_some()
++      && message::ready()
++      && favorite_media::takes_components()
++      && favorite_media::components().is_some()
++      && gpui::svg_ready()
++      && gpui::hosted::has_checkbox()
++      && headers::makes_nodes()
++      && modal::listens_mouse_down()
++}
++
++pub fn show(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      *dialog() = None;
++   }
++}
++
++pub fn chosen(body: &[u8]) -> Option<Vec<u8>> {
++   if !ON.load(Ordering::Acquire) {
++      return None;
++   }
++   dialog().as_ref()?.chosen(body)
++}
++
++fn opened(subject: *const u8, only: *const u64) -> Option<Dialog> {
++   const MESSAGE: u8 = 0;
++   let found = FOUND.get()?;
++   let subject = subject.addr();
++   if read_memory(subject, 1)?.first() != Some(&MESSAGE) || word(only.addr())? as u64 != WHOLE {
++      return None;
++   }
++   let at = word(subject.checked_add(found.message)?)?.checked_add(found.value)?;
++   let id = word(at.checked_add(message::id_at()?)?)? as u64;
++   // SAFETY: the locator checked that a dialog of this kind holds its message
++   // there, and the caller keeps it alive for the call.
++   let json = unsafe { message::json(std::ptr::with_exposed_provenance(at), id) }?;
++   Dialog::of(id, &json)
++}
++
++unsafe extern "C" fn open(
++   window: usize,
++   core: usize,
++   subject: *const u8,
++   a3: usize,
++   only: *const u64,
++   a5: usize,
++   a6: usize,
++   a7: usize,
++   a8: usize,
++   a9: usize,
++   a10: usize,
++) -> usize {
++   phoenix_runtime::guard!(
++      "forward_pick::open",
++      (),
++      if ON.load(Ordering::Acquire) {
++         *dialog() = opened(subject, only);
++      }
++   );
++   OPEN.get().map_or(0, |original| {
++      // SAFETY: the original, with its own arguments.
++      unsafe { original(window, core, subject, a3, only, a5, a6, a7, a8, a9, a10) }
++   })
++}
++
++unsafe extern "C" fn preview(shown: usize, a1: usize, a2: usize, theme: usize) -> usize {
++   let Some(original) = PREVIEW.get() else {
++      return 0;
++   };
++   // SAFETY: the original, with its own arguments.
++   let node = unsafe { original(shown, a1, a2, theme) };
++   let picks = phoenix_runtime::guard!(
++      "forward_pick::preview",
++      false,
++      ON.load(Ordering::Acquire) && dialog().is_some()
++   );
++   if node == 0 || !picks {
++      return node;
++   }
++   // SAFETY: the node Discord just built and returns to its caller, which adds
++   // it to the dialog. It is a row, so the picker goes below it.
++   unsafe {
++      drawn::append(
++         headers::stacked(node),
++         NAME,
++         Box::new(|| {
++            let dialog = dialog().clone()?;
++            draw(&dialog)
++         }),
++      )
++   }
++}
++
++fn draw(dialog: &Dialog) -> Option<RawAnyElement> {
++   const SCROLL: u8 = 3;
++   const WRAP: u8 = 1;
++   let colors = Colors::now();
++   let everything = dialog.picked.is_none();
++   let mut groups = gpui::v_stack(0.0)?;
++   if !modal::set_div_id(&mut groups, "plumecord-forward-parts") {
++      return None;
++   }
++   gpui::style_div(&mut groups, |s| {
++      s.lengths(&s.at.gap, gpui::zoomed(12.0));
++      s.length(s.at.size[0], gpui::W_FULL);
++      s.length(s.at.max_size[1], gpui::zoomed(PARTS_PX));
++      s.set(s.at.overflow_y, SCROLL);
++   });
++   let mut number = 0;
++   for group in &dialog.groups {
++      let mut column = gpui::v_stack(0.0)?;
++      gpui::style_div(&mut column, |s| {
++         s.lengths(&s.at.gap, gpui::zoomed(4.0));
++         s.float(s.at.flex_shrink, 0.0);
++      });
++      if let Some(title) = &group.title {
++         let title = line(&short(title, TITLE_MOST), Some(colors.title))?;
++         column = gpui::push_div(column, faded(title, everything));
++      }
++      let mut row = gpui::h_row(0.0, false)?;
++      gpui::style_div(&mut row, |s| {
++         s.set(s.at.flex_wrap, WRAP);
++         s.lengths(&s.at.gap, gpui::zoomed(8.0));
++      });
++      for chip in &group.chips {
++         let on = dialog
++            .picked
++            .as_ref()
++            .is_none_or(|picked| picked.contains(&number));
++         let chip = tag(number, chip, on, !everything, &colors)?;
++         row = gpui::push_div(row, faded(chip, everything));
++         number += 1;
++      }
++      groups = gpui::push_div(groups, gpui::push_div(column, row));
++   }
++   let mut place = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut place, |s| {
++      s.lengths(&s.at.gap, gpui::zoomed(16.0));
++      s.length(s.at.margin[0], gpui::zoomed(12.0));
++   });
++   let place = gpui::push_div(place, groups);
++   gpui::div_any(gpui::push_div(place, switch(everything, &colors)?))
++}
++
++fn switch(everything: bool, colors: &Colors) -> Option<RawDiv> {
++   let mut row = gpui::h_row(0.0, false)?;
++   let mut checkbox = gpui::hosted::checkbox(
++      "plumecord-forward-everything",
++      "",
++      everything,
++      &raw const EVERYTHING,
++      0,
++   )?;
++   if !gpui::push_any(&mut row, &mut checkbox) {
++      return None;
++   }
++   let mut label = line("Forward everything", Some(colors.label))?;
++   gpui::pointing(&mut label);
++   modal::listen_mouse_down(
++      &mut label,
++      std::ptr::without_provenance_mut(SWITCH),
++      &PRESS,
++   );
++   row = gpui::push_div(row, label);
++   let mut hint = gpui::raw_div()?;
++   let mut icon =
++      gpui::svg_any("icons/CircleInformation.svg", gpui::zoomed(20.0), colors.muted)?;
++   if !gpui::push_any(&mut hint, &mut icon) {
++      return None;
++   }
++   if let Some(mut hint) = buttons::labeled(hint, "plumecord-forward-hint", HINT, |_| {}) {
++      let mut beside = gpui::raw_div()?;
++      gpui::style_div(&mut beside, |s| {
++         s.length(s.at.margin[3], gpui::zoomed(16.0));
++      });
++      if gpui::push_any(&mut beside, &mut hint) {
++         row = gpui::push_div(row, beside);
++      }
++   }
++   Some(row)
++}
++
++struct Colors {
++   muted:   [f32; 4],
++   title:   [f32; 4],
++   label:   [f32; 4],
++   tag:     [[f32; 4]; 3],
++   over:    [[f32; 4]; 3],
++   on:      [[f32; 4]; 3],
++   on_over: [[f32; 4]; 3],
++}
++
++impl Colors {
++   fn now() -> Self {
++      let palette = sunbird_palette();
++      let [muted, plain, border] =
++         [palette.text_muted, palette.text, palette.border].map(|color| color_to_hsla(color, None));
++      let text = token("control-secondary-text-default", plain);
++      let text_over = token("control-secondary-text-hover", plain);
++      let edge_on = token("togglebutton-border-selected", border);
++      let gray = |alpha| [0.0, 0.0, 0.5, alpha];
++      Self {
++         muted,
++         title: token("text-subtle", muted),
++         label: token("text-default", plain),
++         tag: [
++            text,
++            token("control-secondary-background-default", gray(0.08)),
++            token("control-secondary-border-default", border),
++         ],
++         over: [
++            text_over,
++            token("control-secondary-background-hover", gray(0.16)),
++            token("control-secondary-border-hover", border),
++         ],
++         on: [
++            text,
++            token("togglebutton-background-selected", gray(0.24)),
++            edge_on,
++         ],
++         on_over: [
++            text_over,
++            token("togglebutton-background-selected-hover", gray(0.32)),
++            edge_on,
++         ],
++      }
++   }
++}
++
++fn faded(mut div: RawDiv, fade: bool) -> RawDiv {
++   if fade {
++      gpui::style_div(&mut div, |s| s.float(s.at.opacity, 0.5));
++   }
++   div
++}
++
++fn short(text: &str, most: usize) -> Cow<'_, str> {
++   if text.chars().count() <= most {
++      return Cow::Borrowed(text);
++   }
++   let kept = text.chars().take(most - 1).collect::<String>();
++   Cow::Owned(format!("{}…", kept.trim_end()))
++}
++
++fn line(text: &str, color: Option<[f32; 4]>) -> Option<RawDiv> {
++   const CLIPPED: u8 = 2;
++   const ONE_LINE: u8 = 1;
++   let mut div = gpui::h_row(0.0, false)?;
++   gpui::style_div(&mut div, |s| {
++      s.length(s.at.font_size, gpui::zoomed(TEXT_PX));
++      s.length(s.at.line_height, gpui::zoomed(LINE_PX));
++      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++      s.set(s.at.white_space, ONE_LINE);
++      s.set(s.at.overflow_x, CLIPPED);
++      s.set(s.at.overflow_y, CLIPPED);
++      if let Some(color) = color {
++         s.hsla(s.at.text_color, color);
++      }
++   });
++   let mut text = gpui::str_to_any(text)?;
++   gpui::push_any(&mut div, &mut text).then_some(div)
++}
++
++fn tag(
++   number: usize,
++   chip: &Chip,
++   on: bool,
++   pressable: bool,
++   colors: &Colors,
++) -> Option<RawDiv> {
++   let ([text, background, border], over) = if on {
++      (colors.on, colors.on_over)
++   } else {
++      (colors.tag, colors.over)
++   };
++   let mut div = gpui::h_row(0.0, false)?;
++   if pressable {
++      gpui::hover_style(&mut div, &format!("{NAME}-{number}"), |s| {
++         s.hsla(s.at.text_color, over[0]);
++         s.solid_background(over[1]);
++         s.hsla(s.at.border_color, over[2]);
++      });
++      gpui::pointing(&mut div);
++      modal::listen_mouse_down(
++         &mut div,
++         std::ptr::without_provenance_mut(number + 1),
++         &PRESS,
++      );
++   }
++   gpui::style_div(&mut div, |s| {
++      s.lengths(&s.at.gap, gpui::zoomed(4.0));
++      for side in [0, 2] {
++         s.length(s.at.padding[side], gpui::zoomed(4.0));
++         s.length(s.at.padding[side + 1], gpui::zoomed(8.0));
++      }
++      s.length(s.at.min_size[1], gpui::zoomed(30.0));
++      s.length(s.at.max_size[0], gpui::W_FULL);
++      s.lengths(&s.at.corner_radii, gpui::zoomed(4.0));
++      s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
++      s.hsla(s.at.border_color, border);
++      s.hsla(s.at.text_color, text);
++      s.solid_background(background);
++   });
++   let mut icon = gpui::svg_any(chip.icon, gpui::zoomed(ICON_PX), text)?;
++   if !gpui::push_any(&mut div, &mut icon) {
++      return None;
++   }
++   Some(gpui::push_div(
++      div,
++      line(&short(&chip.label, NAME_MOST), None)?,
++   ))
++}
++
++/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
++unsafe fn press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   _app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      // SAFETY: GPUI hands a listener the live press.
++      if phase != modal::PHASE_BUBBLE
++         || !unsafe { double_click::is_left(event) }
++         || !modal::hovered(hitbox, window)
++      {
++         return;
++      }
++      if let Some(dialog) = &mut *dialog() {
++         if data.addr() == SWITCH {
++            dialog.everything(dialog.picked.is_some());
++         } else {
++            dialog.press(data.addr().wrapping_sub(1));
++         }
++      }
++      crate::accessories::invalidate_discord_windows();
++   });
++}
++
++unsafe fn everything(_data: *const u64, on: u8, _window: *mut c_void, _app: *mut c_void) {
++   let _ = std::panic::catch_unwind(|| {
++      if let Some(dialog) = &mut *dialog() {
++         dialog.everything(on != 0);
++      }
++      crate::accessories::invalidate_discord_windows();
++   });
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const MESSAGE: &str = r#"{"id":"9","attachments":[
++      {"id":"1","filename":"a.png","content_type":"image/png"},
++      {"id":"2","filename":"b.bin","title":"Notes"}],
++      "embeds":[
++      {"url":"https://x.example/1","title":" Post ","image":{"width":4,"height":3}},
++      {"url":"https://x.example/1","image":{"width":8,"height":6}},
++      {"url":"https://y.example","video":{"url":"v"},"thumbnail":{"width":1,"height":1}},
++      {"description":"Plain"}]}"#;
++
++   fn body(kind: u64, message: u64) -> Vec<u8> {
++      format!(
++         r#"{{"nonce":"5","message_reference":{{"type":{kind},"channel_id":"3",
++            "message_id":"{message}"}}}}"#
++      )
++      .into_bytes()
++   }
++
++   fn only(dialog: &Dialog) -> Json {
++      let body = dialog.chosen(&body(1, 9)).unwrap();
++      let body = serde_json::from_slice::<Json>(&body).unwrap();
++      assert_eq!(body["nonce"], "5", "the rest of the body stays");
++      body["message_reference"]["forward_only"].clone()
++   }
++
++   #[test]
++   fn files_and_embeds_are_named_and_counted_as_discord_does() {
++      let dialog = Dialog::of(9, MESSAGE).unwrap();
++      let shown = dialog
++         .groups
++         .iter()
++         .map(|group| {
++            let chips = group.chips.iter().map(|chip| chip.label.as_str()).collect::<Vec<_>>();
++            (group.title.as_deref(), chips)
++         })
++         .collect::<Vec<_>>();
++      assert_eq!(shown, [
++         (None, vec!["a.png", "Notes"]),
++         (Some("Post"), vec!["Embed + Image 1 (4 x 3)", "Image 2 (8 x 6)"]),
++         (Some("Embed 2"), vec!["Embed + Video"]),
++         (Some("Plain"), vec!["Embed"]),
++      ]);
++      let parts = dialog.chips().map(|chip| chip.part.clone()).collect::<Vec<_>>();
++      assert_eq!(parts[0], Part::File(1));
++      assert_eq!(parts[2..], [0, 1, 2, 3].map(Part::Embed));
++   }
++
++   #[test]
++   fn only_a_choice_changes_the_request() {
++      let mut dialog = Dialog::of(9, MESSAGE).unwrap();
++      assert_eq!(dialog.chosen(&body(1, 9)), None, "everything goes along");
++
++      dialog.press(0);
++      assert_eq!(dialog.picked, None, "nothing to press while everything goes along");
++
++      dialog.everything(false);
++      assert_eq!(only(&dialog), json!({
++         "attachment_ids": ["1", "2"],
++         "embed_indices": [0, 1, 2, 3],
++      }));
++      for chip in [0, 3, 4, 5, 99] {
++         dialog.press(chip);
++      }
++      assert_eq!(only(&dialog), json!({ "attachment_ids": ["2"], "embed_indices": [0] }));
++
++      assert_eq!(dialog.chosen(&body(0, 9)), None, "a reply");
++      assert_eq!(dialog.chosen(&body(1, 8)), None, "another message");
++      assert_eq!(dialog.chosen(br#"{"content":"hi"}"#), None);
++
++      dialog.press(1);
++      dialog.press(2);
++      assert_eq!(
++         only(&dialog),
++         json!({ "attachment_ids": [], "embed_indices": [0] }),
++         "the last one stays"
++      );
++      dialog.everything(true);
++      assert_eq!(dialog.chosen(&body(1, 9)), None);
++   }
++
++   #[test]
++   fn long_names_end_in_a_mark_and_keep_whole_letters() {
++      assert_eq!(short("a.png", 5), "a.png");
++      assert_eq!(short("größer.png", 6), "größe…");
++      assert_eq!(short("one two", 5), "one…");
++   }
++
++   #[test]
++   fn a_forward_is_picked_from_by_what_it_holds() {
++      let json = format!(r#"{{"id":"7","attachments":[],"message_snapshots":[{{"message":{MESSAGE}}}]}}"#);
++      assert_eq!(Dialog::of(7, &json).unwrap().chips().count(), 6);
++      assert_eq!(Dialog::of(7, r#"{"id":"7","content":"hi","attachments":[]}"#), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/forward_source.rs b/crates/runtime-desktop/src/forward_source.rs
+index ed505468..a3e55a81 100644
+--- a/crates/runtime-desktop/src/forward_source.rs
++++ b/crates/runtime-desktop/src/forward_source.rs
+@@ -1,2 +1,663 @@
++//! After Equicord's `BetterForwards` by thororen, sadan, nin0dev,
++//! `VillainsRule` and Davri.
++
++use std::{
++   ffi::c_void,
++   path::Path,
++   sync::{
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++      mpsc,
++   },
++};
++
++use phoenix_hook::{
++   image::Image,
++   x86::read_memory,
++};
++use phoenix_runtime::{
++   store::{
++      self,
++      Cell,
++      StoreError,
++   },
++   wasm::entities::snowflake,
++};
++use phoenix_sigs::locate::forward::Footer;
++use serde_json::Value as Json;
++
++use crate::{
++   asker::Asker,
++   cache::{
++      BoundedCache,
++      batch,
++   },
++   double_click,
++   gpui::{
++      self,
++      RawAnyElement,
++      RawDiv,
++      RcFnVtbl,
++   },
++   jump_links,
++   mana_theme::{
++      color_to_hsla,
++      read_token,
++      sunbird_palette,
++   },
++   mention_icons::{
++      avatar,
++      is_hash,
++      number,
++   },
++   message,
++   modal,
++   redraw::{
++      self,
++      Target,
++   },
++};
++
++type RenderFn = unsafe extern "C" fn(
++   *mut RawAnyElement,
++   usize,
++   *const u8,
++   usize,
++   usize,
++   usize,
++) -> *mut RawAnyElement;
++
++const FORWARD: u64 = 1;
++const MOST: usize = 512;
++
++const TEXT_PX: f32 = 14.0;
++const LINE_PX: f32 = 18.0;
++const ICON_PX: f32 = 16.0;
++const ARROW_PX: f32 = 12.0;
++const ACRONYM_PX: f32 = 9.6;
++const PIXELS: u16 = 40;
++
++const DM: u64 = 1;
++const GROUP: u64 = 3;
++
++const SERVER: &str = "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
++                      json_extract(CAST(v AS TEXT), '$.properties.icon') FROM guilds WHERE k = ? \
++                      LIMIT 1";
++const CHANNEL: &str = "SELECT json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS \
++                       TEXT), '$.name'), json_extract(CAST(v AS TEXT), '$.icon'), \
++                       json_extract(CAST(v AS TEXT), '$.recipient_ids') FROM channels WHERE k = ? \
++                       LIMIT 1";
++const PEOPLE: &str = "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
++                      json_extract(CAST(v AS TEXT), '$.username'), json_extract(CAST(v AS TEXT), \
++                      '$.avatar'), json_extract(CAST(v AS TEXT), '$.discriminator'), k FROM users \
++                      WHERE k IN (SELECT printf('%020d', value) FROM json_each(?))";
++
++static FOUND: OnceLock<Footer> = OnceLock::new();
++static ORIGINAL: OnceLock<RenderFn> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static LINES: LazyLock<Mutex<BoundedCache<Line>>> =
++   LazyLock::new(|| Mutex::new(BoundedCache::new(MOST)));
++static WORKER: Asker = Asker::new("sunbird-forward-source", answer);
++
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Source {
++   server:  Option<u64>,
++   channel: u64,
++   message: u64,
++   shown:   Option<u64>,
++}
++
++impl Source {
++   fn of(json: &str) -> Option<Self> {
++      let message = serde_json::from_str::<Json>(json).ok()?;
++      let from = message.get("message_reference")?;
++      if from.get("type").and_then(Json::as_u64) != Some(FORWARD) {
++         return None;
++      }
++      Some(Self {
++         server:  id(from.get("guild_id")),
++         channel: id(from.get("channel_id"))?,
++         message: id(from.get("message_id"))?,
++         shown:   id(message.get("channel_id")),
++      })
++   }
++
++   fn link(&self) -> String {
++      jump_links::link(self.server, self.channel, self.message)
++   }
++}
++
++pub fn id(value: Option<&Json>) -> Option<u64> {
++   value.and_then(snowflake).filter(|&id| id != 0)
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Mark {
++   Icon(&'static str),
++   Picture { address: String, round: bool },
++   Letters(String),
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Named {
++   name: String,
++   mark: Mark,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++struct Place {
++   server:  Option<Named>,
++   channel: Option<Named>,
++}
++
++struct Line {
++   at:     usize,
++   source: Option<Source>,
++   place:  Option<Place>,
++}
++
++fn lines() -> MutexGuard<'static, BoundedCache<Line>> {
++   LINES.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::FORWARD_FOOTER.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("forward source: {err}, forwards keep Discord's line");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   // SAFETY: the locator found the line's builder, and the detour forwards every
++   // argument it was handed and returns the return slot, as Discord does.
++   if let Some(original) = unsafe {
++      crate::hook::<RenderFn>(
++         image,
++         found.render,
++         render as *const () as usize,
++         "forward source: hook failed",
++      )
++   } {
++      let _ = ORIGINAL.set(original);
++      log::info!("forward source: hooked {found:x?}");
++   }
++}
++
++pub fn ready() -> bool {
++   ORIGINAL.get().is_some()
++      && message::ready()
++      && gpui::svg_ready()
++      && gpui::supports_push_any()
++      && modal::listens_mouse_down()
++}
++
++pub fn show(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      lines().clear();
++      redraw::invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++unsafe extern "C" fn render(
++   out: *mut RawAnyElement,
++   theme: usize,
++   row: *const u8,
++   hoverable: usize,
++   core: usize,
++   open: usize,
++) -> *mut RawAnyElement {
++   let ours = phoenix_runtime::guard!(
++      "forward_source::render",
++      None,
++      if ON.load(Ordering::Acquire) { line(row) } else { None }
++   );
++   if let Some(line) = ours {
++      // SAFETY: Discord's empty return slot for one element.
++      unsafe { out.write(line) };
++      return out;
++   }
++   ORIGINAL.get().map_or(out, |original| {
++      // SAFETY: the original, with its own arguments.
++      unsafe { original(out, theme, row, hoverable, core, open) }
++   })
++}
++
++pub fn word(at: usize) -> Option<usize> {
++   let bytes = read_memory(at, size_of::<usize>())?;
++   Some(usize::from_ne_bytes(bytes.as_slice().try_into().ok()?))
++}
++
++fn line(row: *const u8) -> Option<RawAnyElement> {
++   let found = FOUND.get()?;
++   let shared = word(row.addr().checked_add(found.message)?)?;
++   let at = shared.checked_add(found.value)?;
++   let id = word(at.checked_add(message::id_at()?)?)? as u64;
++   let mut lines = lines();
++   if lines.get(id).is_none_or(|line| line.at != at) {
++      // SAFETY: the row keeps its message alive while it is drawn, and the read
++      // checks that the message has this id.
++      let json = unsafe { message::json(std::ptr::with_exposed_provenance(at), id) };
++      let source = json.as_deref().and_then(Source::of);
++      let place = lines
++         .get(id)
++         .filter(|line| line.source == source)
++         .and_then(|line| line.place.clone());
++      let missing = source.is_some() && place.is_none();
++      lines.insert(id, Line { at, source, place });
++      if missing {
++         WORKER.ask(id);
++      }
++   }
++   let line = lines.get(id)?;
++   let (source, place) = (line.source?, line.place.clone()?);
++   drop(lines);
++   gpui::with_app(redraw::app(), || draw(id, &source, &place))
++}
++
++fn answer(asked: &mpsc::Receiver<u64>) {
++   while let Ok(first) = asked.recv() {
++      let ids = batch(first, asked);
++      let database = phoenix_runtime::state()
++         .ok_or(StoreError::NotStarted)
++         .and_then(|state| store::database_once_named(&state.files_dir()));
++      let database = match database {
++         Ok(database) => database,
++         Err(err) => {
++            log::warn!("forward source: {err}");
++            ask_later(&ids);
++            continue;
++         },
++      };
++      let mut changed = false;
++      let mut failed = Vec::new();
++      for id in ids {
++         let Some(source) = lines().get(id).and_then(|line| line.source) else {
++            continue;
++         };
++         let place = match read(&database, &source) {
++            Ok(place) => place,
++            Err(err) => {
++               log::warn!("forward source: {err}");
++               failed.push(id);
++               continue;
++            },
++         };
++         changed |= learn(&mut lines(), id, source, place);
++      }
++      if changed && ON.load(Ordering::Acquire) {
++         redraw::invalidate_or_fallback(&[Target::Messages]);
++      }
++      if !failed.is_empty() {
++         ask_later(&failed);
++      }
++   }
++}
++
++fn ask_later(ids: &[u64]) {
++   std::thread::sleep(crate::media_blur::AGAIN);
++   let mut lines = lines();
++   ids.iter().for_each(|&id| lines.remove(id));
++}
++
++fn learn(lines: &mut BoundedCache<Line>, id: u64, source: Source, place: Place) -> bool {
++   let Some(line) = lines.get(id).filter(|line| line.source == Some(source)) else {
++      return false;
++   };
++   let at = line.at;
++   lines.insert(id, Line {
++      at,
++      source: Some(source),
++      place: Some(place),
++   });
++   true
++}
++
++fn read(database: &Path, source: &Source) -> Result<Place, StoreError> {
++   let first = |sql: &str, key: String| {
++      store::query(database, sql, &[key]).map(|found| found.rows.into_iter().next())
++   };
++   let here = source
++      .shown
++      .and_then(|channel| store::channel_guild_in(database, channel));
++   let server = match source.server.filter(|&server| Some(server) != here) {
++      Some(id) => first(SERVER, format!("{id:020}"))?.and_then(|row| server(id, &row)),
++      None => None,
++   };
++   let key = format!("{:020}:{:020}", source.server.unwrap_or(0), source.channel);
++   let channel = match first(CHANNEL, key)? {
++      Some(row) => {
++         let people = match row.get(3).and_then(Cell::text) {
++            Some(ids) => store::query(database, PEOPLE, &[ids.to_owned()])?.rows,
++            None => Vec::new(),
++         };
++         channel(source.channel, &row, &people)
++      },
++      None => None,
++   };
++   Ok(Place { server, channel })
++}
++
++fn text(row: &[Cell], at: usize) -> Option<String> {
++   row.get(at)?
++      .text()
++      .filter(|text| !text.is_empty())
++      .map(str::to_owned)
++}
++
++fn server(id: u64, row: &[Cell]) -> Option<Named> {
++   let name = text(row, 0)?;
++   let picture = text(row, 1).filter(|hash| is_hash(hash)).map(|hash| {
++      Mark::Picture {
++         address: format!(
++            "https://cdn.discordapp.com/icons/{id}/{hash}.webp?size={PIXELS}&quality=lossless"
++         ),
++         round:   false,
++      }
++   });
++   let mark = picture.unwrap_or_else(|| Mark::Letters(acronym(&name)));
++   Some(Named { name, mark })
++}
++
++fn channel(id: u64, row: &[Cell], people: &[Vec<Cell>]) -> Option<Named> {
++   let person = |row: &Vec<Cell>| text(row, 0).or_else(|| text(row, 1));
++   let number = |row: &[Cell], at: usize| row.get(at).and_then(number);
++   match number(row, 0)? {
++      DM => {
++         let other = people.first()?;
++         let address = avatar(number(other, 4)?, text(other, 2).as_deref(), number(other, 3));
++         Some(Named {
++            name: person(other)?,
++            mark: address.map_or(Mark::Icon("icons/At.svg"), |address| {
++               Mark::Picture {
++                  address,
++                  round: true,
++               }
++            }),
++         })
++      },
++      GROUP => {
++         let names = || {
++            let names = people.iter().filter_map(person).collect::<Vec<_>>();
++            (!names.is_empty()).then(|| names.join(", "))
++         };
++         let picture = text(row, 2).filter(|hash| is_hash(hash)).map(|hash| {
++            Mark::Picture {
++               address: format!(
++                  "https://cdn.discordapp.com/channel-icons/{id}/{hash}.webp?size={PIXELS}"
++               ),
++               round:   true,
++            }
++         });
++         Some(Named {
++            name: text(row, 1).or_else(names)?,
++            mark: picture.unwrap_or(Mark::Icon("icons/Group.svg")),
++         })
++      },
++      kind => {
++         Some(Named {
++            name: text(row, 1)?,
++            mark: Mark::Icon(icon(kind)),
++         })
++      },
++   }
++}
++
++const fn icon(kind: u64) -> &'static str {
++   match kind {
++      2 => "icons/VoiceNormal.svg",
++      5 => "icons/Announcements.svg",
++      10..=12 => "icons/Thread.svg",
++      13 => "icons/Stage.svg",
++      15 => "icons/Forum.svg",
++      16 => "icons/Image.svg",
++      _ => "icons/Text.svg",
++   }
++}
++
++fn acronym(name: &str) -> String {
++   let name = name.replace("'s ", " ");
++   let mut within = false;
++   name
++      .chars()
++      .filter(|letter| {
++         let word = letter.is_ascii_alphanumeric() || *letter == '_';
++         let starts = !(word && within);
++         within = word;
++         starts && !letter.is_whitespace()
++      })
++      .collect()
++}
++
++pub fn token(name: &str, fallback: [f32; 4]) -> [f32; 4] {
++   read_token(name).map_or(fallback, |color| color_to_hsla(color, None))
++}
++
++fn draw(id: u64, source: &Source, place: &Place) -> Option<RawAnyElement> {
++   const WRAP: u8 = 1;
++   let muted = color_to_hsla(sunbird_palette().text_muted, None);
++   let mut row = gpui::h_row(0.0, false)?;
++   gpui::style_div(&mut row, |s| {
++      s.set(s.at.flex_wrap, WRAP);
++      s.length(s.at.margin[0], gpui::zoomed(3.0));
++      s.length(s.at.margin[3], gpui::zoomed(-2.0));
++   });
++   if let Some(server) = &place.server {
++      row = gpui::push_div(row, part(id, "server", server, muted, true)?);
++   }
++   let unknown = Named {
++      name: if source.server.is_some() { "unknown" } else { "Unknown User" }.to_owned(),
++      mark: Mark::Icon(if source.server.is_some() { icon(0) } else { "icons/At.svg" }),
++   };
++   let known = place.channel.is_some();
++   let channel = place.channel.as_ref().unwrap_or(&unknown);
++   row = gpui::push_div(row, part(id, "channel", channel, muted, known)?);
+    let sent = crate::link_look::said(phoenix_runtime::moment::Place::Cozy, source.message);
+    if let Some(sent) = sent {
++      let mut date = label(&sent)?;
++      look(&mut date, muted);
++      row = gpui::push_div(row, date);
++   }
++   gpui::div_any(row)
++}
++
++fn look(div: &mut RawDiv, color: [f32; 4]) {
++   gpui::style_div(div, |s| {
++      s.length(s.at.font_size, gpui::zoomed(TEXT_PX));
++      s.length(s.at.line_height, gpui::zoomed(LINE_PX));
++      s.hsla(s.at.text_color, color);
++      s.length(s.at.padding[0], gpui::zoomed(1.0));
++      s.length(s.at.padding[2], gpui::zoomed(1.0));
++      s.length(s.at.padding[3], gpui::zoomed(2.0));
++      s.lengths(&s.at.corner_radii, gpui::zoomed(4.0));
++   });
++}
++
++fn label(text: &str) -> Option<RawDiv> {
++   let mut div = gpui::h_row(0.0, false)?;
++   let mut text = gpui::str_to_any(text)?;
++   gpui::push_any(&mut div, &mut text).then_some(div)
++}
++
++fn part(id: u64, what: &str, named: &Named, muted: [f32; 4], goes: bool) -> Option<RawDiv> {
++   let mut div = gpui::h_row(0.0, false)?;
++   if goes {
++      let element = format!("plumecord-forward-{what}-{id}");
++      gpui::hover_style(&mut div, &element, |s| {
++         s.solid_background(token("interactive-background-hover", [0.0, 0.0, 0.5, 0.12]));
++         s.hsla(s.at.text_color, token("interactive-text-hover", muted));
++      });
++      gpui::pointing(&mut div);
++      modal::listen_mouse_down(
++         &mut div,
++         std::ptr::without_provenance_mut(usize::try_from(id).ok()?),
++         &PRESS,
++      );
++   }
++   look(&mut div, muted);
++   gpui::style_div(&mut div, |s| s.lengths(&s.at.gap, gpui::zoomed(2.0)));
++   let mut mark = mark(&named.mark, muted)?;
++   if !gpui::push_any(&mut div, &mut mark) {
++      return None;
++   }
++   let mut name = label(&named.name)?;
++   if !goes {
++      gpui::style_div(&mut name, |s| {
++         const ITALIC: u8 = 1;
++         if let Some(field) = s.at.font_style {
++            s.set(field, ITALIC);
++         }
++      });
++   }
++   div = gpui::push_div(div, name);
++   if goes {
++      let mut arrow =
++         gpui::svg_any("icons/ChevronSmallRight.svg", gpui::zoomed(ARROW_PX), muted)?;
++      if !gpui::push_any(&mut div, &mut arrow) {
++         return None;
++      }
++   }
++   Some(div)
++}
++
++fn mark(mark: &Mark, muted: [f32; 4]) -> Option<RawAnyElement> {
++   let size = gpui::zoomed(ICON_PX);
++   match mark {
++      Mark::Icon(path) => gpui::svg_any(path, size, muted),
++      Mark::Picture { address, round } => {
++         let radius = if *round { ICON_PX / 2.0 } else { 4.0 };
++         gpui::image_styled(address, |s| {
++            s.lengths(&s.at.size, size);
++            s.length(s.at.margin[1], gpui::zoomed(2.0));
++            s.lengths(&s.at.corner_radii, gpui::zoomed(radius));
++            s.float(s.at.flex_shrink, 0.0);
++         })
++         .or_else(|| gpui::svg_any(icon(0), size, muted))
++      },
++      Mark::Letters(letters) => {
++         const CENTER: u8 = 4;
++         const CLIPPED: u8 = 2;
++         let mut div = label(letters)?;
++         gpui::style_div(&mut div, |s| {
++            s.lengths(&s.at.size, size);
++            s.length(s.at.margin[1], gpui::zoomed(2.0));
++            s.float(s.at.flex_shrink, 0.0);
++            s.set(s.at.justify_content, CENTER);
++            s.set(s.at.overflow_x, CLIPPED);
++            s.lengths(&s.at.corner_radii, gpui::zoomed(4.0));
++            s.length(s.at.font_size, gpui::zoomed(ACRONYM_PX));
++            s.length(s.at.line_height, size);
++            s.solid_background(token("background-base-lower", [0.0, 0.0, 0.2, 1.0]));
++            s.hsla(s.at.text_color, color_to_hsla(sunbird_palette().text, None));
++         });
++         gpui::div_any(div)
++      },
++   }
++}
++
++/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
++unsafe fn press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   _app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      // SAFETY: GPUI hands a listener the live press.
++      if phase != modal::PHASE_BUBBLE
++         || !unsafe { double_click::is_left(event) }
++         || !modal::hovered(hitbox, window)
++      {
++         return;
++      }
++      let source = lines()
++         .get(data.addr() as u64)
++         .and_then(|line| line.source);
++      if let Some(source) = source {
++         jump_links::go(&source.link());
++      }
++   });
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn cells(cells: &[&str]) -> Vec<Cell> {
++      cells
++         .iter()
++         .map(|cell| {
++            if cell.is_empty() {
++               Cell::Null
++            } else {
++               Cell::Text((*cell).to_owned())
++            }
++         })
++         .collect()
++   }
++
++   #[test]
++   fn only_a_forward_has_a_source() {
++      let json = |kind: u64, server: &str| {
++         format!(
++            r#"{{"id":"9","channel_id":"5","message_reference":{{"type":{kind},"channel_id":"2",
++               "message_id":"3"{server}}}}}"#
++         )
++      };
++      let source = Source::of(&json(1, r#","guild_id":"1""#)).unwrap();
++      assert_eq!(source, Source {
++         server:  Some(1),
++         channel: 2,
++         message: 3,
++         shown:   Some(5),
++      });
++      assert_eq!(source.link(), "https://discord.com/channels/1/2/3");
++      let direct = Source::of(&json(1, "")).unwrap();
++      assert_eq!(direct.link(), "https://discord.com/channels/@me/2/3");
++      assert_eq!(Source::of(&json(0, "")), None, "a reply");
++      assert_eq!(Source::of(r#"{"id":"9","channel_id":"5"}"#), None);
++   }
++
++   #[test]
++   fn a_server_shows_its_picture_or_its_letters() {
++      let shown = server(7, &cells(&["Rust", "a_12"])).unwrap();
++      assert_eq!(shown.name, "Rust");
++      assert_eq!(shown.mark, Mark::Picture {
++         address: "https://cdn.discordapp.com/icons/7/a_12.webp?size=40&quality=lossless"
++            .to_owned(),
++         round:   false,
++      });
++      let odd = server(7, &cells(&["Bob's big_red server #2", "../x"])).unwrap();
++      assert_eq!(odd.mark, Mark::Letters("Bbs#2".to_owned()));
++      assert_eq!(server(7, &cells(&["", "a_12"])), None);
++   }
++
++   #[test]
++   fn a_channel_is_named_by_its_kind() {
++      let voice = channel(4, &cells(&["2", "Lounge", "", ""]), &[]).unwrap();
++      assert_eq!((voice.name.as_str(), voice.mark), ("Lounge", Mark::Icon("icons/VoiceNormal.svg")));
++
++      let people = [
++         cells(&["Ada", "ada", "", "0", "00000000000000000001"]),
++         cells(&["", "bob", "", "0", "00000000000000000002"]),
++      ];
++      let direct = channel(4, &cells(&["1", "", "", "[1]"]), &people[..1]).unwrap();
++      assert_eq!(direct.name, "Ada");
++      assert!(matches!(direct.mark, Mark::Picture { round: true, .. }));
++
++      let group = channel(4, &cells(&["3", "", "", "[1,2]"]), &people).unwrap();
++      assert_eq!((group.name.as_str(), group.mark), ("Ada, bob", Mark::Icon("icons/Group.svg")));
++      assert_eq!(channel(4, &cells(&["1", "", "", "[]"]), &[]), None, "nobody known");
++   }
++}
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 9fb08a9b..afd515a2 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -768,6 +768,37 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+    ))
+ }
+ 
++#[cfg(windows)]
++pub fn makes_nodes() -> bool {
++   SYMBOLS
++      .get()
++      .is_some_and(|symbols| symbols.nodes.text.is_some())
++}
++
++#[cfg(windows)]
++pub fn empty_node() -> Option<usize> {
++   let new = SYMBOLS.get()?.nodes.text.as_ref()?.new;
++   // SAFETY: makes a node, as Discord's own renders do on this thread.
++   Some(unsafe { new() } as usize).filter(|&node| node != 0)
++}
++
++/// # Safety
++/// `node` is a live node of Discord's that the caller owns, and nothing else
++/// adds to it.
++#[cfg(windows)]
++pub unsafe fn stacked(node: usize) -> usize {
++   let (Some(symbols), Some(parent)) = (SYMBOLS.get(), empty_node()) else {
++      return node;
++   };
++   // SAFETY: `child_node` takes over both handles and returns the parent's.
++   unsafe {
++      (symbols.nodes.child_node)(
++         std::ptr::with_exposed_provenance_mut(parent),
++         std::ptr::with_exposed_provenance_mut(node),
++      ) as usize
++   }
++}
++
+ /// Discord's node text builders and the name's typography, as far as they
+ /// are found.
+ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index a23e9b7f..0c5d9bd6 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -659,7 +659,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          Hold::CollapsedChannels => {
+             sidebar::collapse(false);
+          },
+-         Hold::StayAfterForward => forward::release(),
++         Hold::StayAfterForward => forward::STAY.release(),
++         Hold::ForwardHere => forward::LIST.release(),
+          Hold::OpenUnloadedUsers => user_link::release(),
+          Hold::ExpandRoles => roles::release(),
+          #[cfg(all(target_os = "linux", x86_desktop))]
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 5fb37bf3..e5eb76f9 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -3897,7 +3897,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+          })?,
+       )?;
+    }
+-   if forward::ready() {
++   if forward::STAY.ready() {
+       let stay_owner = plugin.to_owned();
+       ui.set(
+          "stayAfterForward",
+diff --git a/crates/runtime-desktop/src/jump_links.rs b/crates/runtime-desktop/src/jump_links.rs
+index 1ed7f053..e144bf10 100644
+--- a/crates/runtime-desktop/src/jump_links.rs
++++ b/crates/runtime-desktop/src/jump_links.rs
+@@ -79,10 +79,9 @@ fn in_app(url: &str) -> Option<String> {
+ }
+ 
+ pub fn open(url: &str) -> bool {
+-   if !ON.load(Ordering::Acquire) {
+-      return false;
+-   }
+    (profile(url).is_some() || ON.load(Ordering::Acquire)) && go(url)
++}
++
+ pub fn leads(url: &str) -> bool {
+    in_app(url).is_some()
+ }
+@@ -141,6 +140,7 @@ fn in_front() -> bool {
+    process == std::process::id()
+ }
+ 
++pub fn go(url: &str) -> bool {
+    let Some(link) = in_app(url) else {
+       return false;
+    };
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index 9ab7ac53..208251fe 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -662,7 +662,7 @@ fn today(id: u64, now: i64, clock: &Clock) -> Option<bool> {
+    Some(day(sent(id)?) == day(now))
+ }
+ 
+-fn stamp(id: u64, now: i64, clock: &Clock) -> Option<String> {
++pub fn stamp(id: u64, now: i64, clock: &Clock) -> Option<String> {
+    let sent = sent(id)?;
+    let day = |at: i64| at.saturating_add((clock.offset)(at)).div_euclid(DAY);
+    let time = clock.format(sent, TimeStyle::ShortTime, now);
+diff --git a/crates/runtime-desktop/src/mention_icons.rs b/crates/runtime-desktop/src/mention_icons.rs
+index 14edbbe3..efe77236 100644
+--- a/crates/runtime-desktop/src/mention_icons.rs
++++ b/crates/runtime-desktop/src/mention_icons.rs
+@@ -394,14 +394,14 @@ pub fn number(cell: &Cell) -> Option<u64> {
+    }
+ }
+ 
+-fn is_hash(hash: &str) -> bool {
++pub fn is_hash(hash: &str) -> bool {
+    (1..=LONGEST_HASH).contains(&hash.len())
+       && hash
+          .bytes()
+          .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+ }
+ 
+-fn avatar(id: u64, hash: Option<&str>, number: Option<u64>) -> Option<String> {
++pub fn avatar(id: u64, hash: Option<&str>, number: Option<u64>) -> Option<String> {
+    if let Some(hash) = hash {
+       return is_hash(hash)
+          .then(|| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.webp?size={PIXELS}"));
+diff --git a/crates/sigs/src/locate/forward.rs b/crates/sigs/src/locate/forward.rs
+index a2d3e8f7..e3fcbb93 100644
+--- a/crates/sigs/src/locate/forward.rs
++++ b/crates/sigs/src/locate/forward.rs
+@@ -1,8 +1,16 @@
+ //! The forward dialog's channel switch, which `phoenix.ui.stayAfterForward`
+ //! turns off.
+ 
++use iced_x86::{
++   Code,
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
+ use phoenix_hook::arm64::Insn;
+ 
++use super::mosaic::insns;
+ use crate::{
+    Found,
+    index::{
+@@ -29,7 +37,14 @@ use crate::{
+    },
+ };
+ 
++const FOOTER: &[u8] = b"forward-footer-origin";
++const SUBTITLE: &[u8] = b"MESSAGE_FORWARD_SUBTITLE";
++const DIALOG: &[u8] = b"chat-forward";
++const PREVIEW: &[u8] = b"forward-preview-text";
++const LIST: &[u8] = b"forward-list";
+ const TOAST: &[u8] = b"Message forwarded!";
++const UPDATED: &[u8] = b"window not found";
++const SHARES: &[u8] = b"discord_desktop_forwarding_view::game_shop_share";
+ /// The longest arm64 outlined stub between the dialog and the switch, which
+ /// moves three arguments and branches.
+ const STUB: usize = 6;
+@@ -39,8 +54,229 @@ const MOST: usize = 0x80;
+ /// dialog offset.
+ const INLINED: usize = 32;
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Footer {
++   pub render:  usize,
++   pub message: usize,
++   pub value:   usize,
++}
++
++pub fn footer(ix: &Index<'_>) -> Found<Footer> {
++   const HEAD: usize = 48;
++   let func = ix.literal(FOOTER).one("forward footer")?;
++   let row = ix.isa.arg(2).ok_or("no third argument register")?;
++   let steps = seeded_steps(ix, func.head(HEAD), &[(row, 0)]);
++   let regs = regs_of(ix, &steps);
++   steps
++      .windows(2)
++      .enumerate()
++      .find_map(|(at, pair)| {
++         let (
++            Op::Load {
++               reg,
++               base,
++               offset,
++               size: 8,
++            },
++            Op::Offset {
++               reg: moved,
++               base: from,
++               offset: value,
++            },
++         ) = (pair[0].op, pair[1].op)
++         else {
++            return None;
++         };
++         let field = arg_offset(regs[at][usize::from(base)])? + offset;
++         (moved == reg && from == reg).then_some(Footer {
++            render:  func.start,
++            message: usize::try_from(field).ok()?,
++            value:   usize::try_from(value).ok()?,
++         })
++      })
++      .ok_or_else(|| "the forward footer reads no message".into())
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Picker {
++   pub open:    usize,
++   pub message: usize,
++   pub value:   usize,
++   pub preview: usize,
++}
++
++pub fn picker(ix: &Index<'_>) -> Found<Picker> {
++   let open = ix
++      .literal(SUBTITLE)
++      .and(&ix.literal(DIALOG))
++      .one("forward dialog")?;
++   let subject = ix.isa.arg(2).ok_or("no third argument register")?;
++   let held = open
++      .callers()
++      .iter()
++      .filter_map(|caller| {
++         let steps = caller.steps();
++         let message = steps.iter().any(|step| {
++            matches!(step.op, Op::Store { value: Value::Imm(0), base, offset: 0, size: 1 } if base == subject)
++         });
++         steps.iter().find_map(|step| {
++            match step.op {
++               Op::Store {
++                  value: Value::Reg(_),
++                  base,
++                  offset,
++                  size: 8,
++               } if message && base == subject && offset > 0 => usize::try_from(offset).ok(),
++               _ => None,
++            }
++         })
++      })
++      .collect::<Vec<_>>();
++   let message = crate::one("message in a forward dialog", &held)?;
++   let preview = ix
++      .literal(PREVIEW)
++      .callers()
++      .one("forward preview text")?
++      .callers()
++      .one("forward preview")?;
++   Ok(Picker {
++      open: open.start,
++      message,
++      value: footer(ix)?.value,
++      preview: preview.start,
++   })
++}
++
++pub fn left_out(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
++   let mut lists = ix
++      .literal(LIST)
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<Vec<_>>();
++   lists.sort_unstable();
++   lists.dedup();
++   let mut found = lists
++      .into_iter()
++      .filter_map(|start| ix.func(start).ok())
++      .map(|func| some_channels(&insns(ix, &func)))
++      .filter(|sites| !sites.is_empty())
++      .collect::<Vec<_>>();
++   match (found.pop(), found.is_empty()) {
++      (Some(sites), true) if sites.len() == 2 => {
++         sites
++            .into_iter()
++            .map(|site| CodePatch::at(ix, site, &[0]))
++            .collect()
++      },
++      (last, _) => {
++         Err(format!(
++            "the channel left out of the forward list matched {} functions",
++            found.len() + usize::from(last.is_some())
++         ))
++      },
++   }
++}
++
++fn some_channels(body: &[Instruction]) -> Vec<usize> {
++   const NEAR: usize = 10;
++   body
++      .windows(2)
++      .enumerate()
++      .filter_map(|(at, pair)| {
++         let [id, tag] = pair else {
++            return None;
++         };
++         let reads = id.mnemonic() == Mnemonic::Mov
++            && id.op0_register().is_gpr64()
++            && id.op1_kind() == OpKind::Memory;
++         let some = tag.code() == Code::Mov_r32_imm32 && tag.immediate32() == 1;
++         if !reads || !some {
++            return None;
++         }
++         let near = body.get(at + 2..)?;
++         let stored = |register: Register| {
++            near.iter().take(NEAR).find_map(|insn| {
++               (insn.mnemonic() == Mnemonic::Mov
++                  && insn.op0_kind() == OpKind::Memory
++                  && insn.memory_base() == Register::RSP
++                  && insn.op1_register() == register)
++                  .then(|| insn.memory_displacement64())
++            })
++         };
++         let slot = stored(tag.op0_register().full_register())?;
++         (stored(id.op0_register())? == slot + 8)
++            .then(|| usize::try_from(tag.next_ip()).ok()?.checked_sub(4))
++            .flatten()
++      })
++      .collect()
++}
++
++pub fn stay_after_forward(ix: &Index<'_>) -> Found<CodePatch> {
++   let update = window_update(ix);
++   if update.is_ok() || !ix.text(SHARES).is_empty() {
++      return update;
++   }
++   dialog_switch(ix)
++}
++
++fn window_update(ix: &Index<'_>) -> Found<CodePatch> {
++   const CALLS: [usize; 2] = [0x18, 0x20];
++   let mut updates = ix
++      .literal(UPDATED)
++      .iter()
++      .flat_map(Func::loads)
++      .flat_map(|vtable| CALLS.map(|slot| vtable.saturating_add(slot)))
++      .filter_map(|slot| ix.image.read_usize(slot))
++      .collect::<Vec<_>>();
++   updates.sort_unstable();
++   updates.dedup();
++   let switches = updates
++      .into_iter()
++      .filter_map(|start| ix.func(start).ok())
++      .filter_map(|func| opens_some(&func.steps()))
++      .collect::<Vec<_>>();
++   let [(test, branch, past)] = switches[..] else {
++      return Err(format!(
++         "message forward channel switch matched {} times",
++         switches.len()
++      ));
++   };
++   skip_patch(ix, branch.at, past, branch.native, test)
++}
++
++fn opens_some(steps: &[Step]) -> Option<(Step, Step, usize)> {
++   if !steps
++      .iter()
++      .any(|step| matches!(step.op, Op::Cmp { value: 2, .. }))
++   {
++      return None;
++   }
++   steps.windows(2).enumerate().find_map(|(at, pair)| {
++      let (
++         Op::CmpMem {
++            base: tag,
++            offset: 0,
++            size: 1,
++            value: 0,
++         },
++         Op::Branch(past),
++      ) = (pair[0].op, pair[1].op)
++      else {
++         return None;
++      };
++      let end = steps.iter().position(|step| step.at == past)?;
++      let sent = steps.get(at + 2..end)?;
++      let reads = sent
++         .iter()
++         .any(|step| matches!(step.op, Op::Load { base, offset: 8, size: 8, .. } if base == tag));
++      let opens = sent.iter().any(|step| matches!(step.op, Op::Call(_)));
++      (reads && opens).then_some((pair[0], pair[1], past))
++   })
++}
++
+ /// The function the forward dialog calls after sending to open the one
+-/// destination's channel, patched to return at its entry.
++/// destination's channel, patched to return at its entry, in builds up to the
++/// split of the dialogs.
+ ///
+ /// It reads the dialog's destinations as a `Vec`, and when there is exactly
+ /// one and it is a channel, passes its id to the workspace at a field of the
+@@ -50,7 +286,7 @@ const INLINED: usize = 32;
+ /// The dialog is the function loading the "Message forwarded!" toast, or on
+ /// macOS calling the outlined helper that loads it. It calls the switch three
+ /// times, through an outlined stub on macOS.
+-pub fn stay_after_forward(ix: &Index<'_>) -> Found<CodePatch> {
++fn dialog_switch(ix: &Index<'_>) -> Found<CodePatch> {
+    let dialog = ix.isa.arg(0).ok_or("no first argument register")?;
+    let loaders = ix.literal(TOAST);
+    let mut dialogs = loaders.iter().copied().collect::<Vec<_>>();
+@@ -181,8 +417,8 @@ fn inlined_switch(ix: &Index<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<Co
+    skip_patch(ix, site, target, native, test)
+ }
+ 
+-/// The patch making the branch at `site` on an inlined `len == 1` `test`
+-/// always skip the switch.
++/// The patch making the branch at `site` on a switch's `test` always skip the
++/// switch.
+ fn skip_patch(
+    ix: &Index<'_>,
+    site: usize,
+@@ -202,11 +438,11 @@ fn skip_patch(
+          },
+       };
+    }
+-   // `jne rel8` becomes `jmp rel8`, `jne rel32` a `nop` and `jmp rel32`,
+-   // whose two bytes must share an aligned word.
++   // `je` or `jne rel8` becomes `jmp rel8`, their `rel32` a `nop` and
++   // `jmp rel32`, whose two bytes must share an aligned word.
+    match ix.image.read(site, 2) {
+-      Some([0x75, _]) => CodePatch::at(ix, site, &[0xEB]),
+-      Some([0x0F, 0x85]) if site % 8 != 7 => CodePatch::at(ix, site, &[0x90, 0xE9]),
++      Some([0x74 | 0x75, _]) => CodePatch::at(ix, site, &[0xEB]),
++      Some([0x0F, 0x84 | 0x85]) if site % 8 != 7 => CodePatch::at(ix, site, &[0x90, 0xE9]),
+       // Linux 2.0.101056 puts the opcode across a word, so its `cmp [len], 1`
+       // compares with -128 instead, which no length equals.
+       Some([0x0F, 0x85])
+@@ -223,7 +459,7 @@ fn skip_patch(
+       },
+       _ => {
+          Err(format!(
+-            "the inlined forward switch branch at {site:#x} is no patchable jne"
++            "the inlined forward switch branch at {site:#x} is no patchable je or jne"
+          ))
+       },
+    }
+@@ -382,3 +618,105 @@ fn opens_channel(ix: &Index<'_>, start: usize, dialog: Reg) -> bool {
+    });
+    reads_ptr && offsets_dialog
+ }
++
++#[cfg(all(test, desktop_locators))]
++mod tests {
++   use phoenix_hook::image::{
++      Format,
++      FunctionStarts,
++   };
++
++   use super::{
++      SHARES,
++      TOAST,
++      UPDATED,
++      stay_after_forward,
++   };
++   use crate::{
++      Found,
++      index::{
++         Index,
++         Isa,
++         test_image::{
++            BASE,
++            image,
++         },
++      },
++   };
++
++   const ROOM: usize = 0x40;
++   const SHARE: usize = BASE;
++   const UPDATE: usize = BASE + ROOM;
++   const CALLBACK: usize = BASE + 2 * ROOM;
++   const OPEN: usize = BASE + 3 * ROOM;
++   const TOAST_AT: usize = BASE + 4 * ROOM;
++   const UPDATED_AT: usize = TOAST_AT + ROOM;
++   const SHARES_AT: usize = UPDATED_AT + ROOM;
++   const VTABLE: usize = SHARES_AT + ROOM;
++   const STARTS: usize = VTABLE + ROOM;
++
++   fn patched(update: bool, split: bool) -> Found<(usize, u8, u8)> {
++      let mut bytes = vec![0xCC; STARTS - BASE];
++      let mut put = |at: usize, code: &[u8]| {
++         bytes[at - BASE..at - BASE + code.len()].copy_from_slice(code);
++      };
++      let rel = |next: usize, target: usize| {
++         i32::try_from(target.cast_signed() - next.cast_signed())
++            .unwrap()
++            .to_le_bytes()
++      };
++      let lea = |at: usize, target: usize| {
++         let [a, b, c, d] = rel(at + 7, target);
++         [0x48, 0x8D, 0x15, a, b, c, d]
++      };
++      put(SHARE, &lea(SHARE, TOAST_AT));
++      put(SHARE + 7, &[
++         0x48, 0x83, 0xB9, 0xA8, 0x02, 0, 0, 1,
++         0x75, 0x0E,
++         0x48, 0x8B, 0x81, 0xA0, 0x02, 0, 0,
++         0x48, 0x8D, 0x91, 0x00, 0x01, 0, 0,
++         0xC3,
++      ]);
++      put(UPDATE, &lea(UPDATE, VTABLE));
++      put(UPDATE + 7, &lea(UPDATE + 7, UPDATED_AT));
++      put(UPDATE + 14, &[0xC3]);
++      put(CALLBACK, &[
++         0x49, 0x83, 0xFC, 0x02,
++         0x41, 0x80, 0x3F, 0x00,
++         0x74, 0x09,
++         0x49, 0x8B, 0x47, 0x08,
++      ]);
++      let [a, b, c, d] = rel(CALLBACK + 19, OPEN);
++      put(CALLBACK + 14, &[0xE8, a, b, c, d, 0xC3]);
++      put(OPEN, &[0xC3]);
++      put(TOAST_AT, TOAST);
++      put(UPDATED_AT, UPDATED);
++      if split {
++         put(SHARES_AT, SHARES);
++      }
++      let callback = if update { CALLBACK } else { OPEN };
++      for (at, word) in [0, 16, 8, callback, callback].into_iter().enumerate() {
++         put(VTABLE + 8 * at, &(word as u64).to_le_bytes());
++      }
++      bytes.extend_from_slice(&[1, 0x40, 0x40, 0x40]);
++      let mut image = image(Format::Elf, bytes);
++      image.function_starts = Some(FunctionStarts::new(STARTS, 4, BASE - 1));
++      let ix = Index::new(&image, Isa::X86_64 { win64: true });
++      stay_after_forward(&ix).map(|patch| (patch.site, patch.shipped[0], patch.patched[0]))
++   }
++
++   #[test]
++   fn the_message_dialog_is_patched_and_not_its_lookalike() {
++      assert_eq!(patched(true, true), Ok((CALLBACK + 8, 0x74, 0xEB)));
++   }
++
++   #[test]
++   fn a_split_build_without_a_known_update_is_refused() {
++      assert!(patched(false, true).is_err());
++   }
++
++   #[test]
++   fn a_build_with_one_dialog_is_patched_in_the_dialog() {
++      assert_eq!(patched(false, false), Ok((SHARE + 15, 0x75, 0xEB)));
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 3f8d2e32..193c81d1 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -641,6 +641,12 @@ pub static STAY_AFTER_FORWARD: Locator<locate::CodePatch> =
+ pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::picture", |ix| {
+    locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
+ });
++pub static FORWARD_LIST: Locator<Vec<locate::CodePatch>> =
++   Locator::new("forward::left_out", |ix| locate::forward::left_out(ix));
++pub static FORWARD_FOOTER: Locator<locate::forward::Footer> =
++   Locator::new("forward::footer", |ix| locate::forward::footer(ix));
++pub static FORWARD_PICKER: Locator<locate::forward::Picker> =
++   Locator::new("forward::picker", |ix| locate::forward::picker(ix));
+ pub static GATEWAY_SEND: Locator<locate::gateway::GatewaySend> =
+    Locator::new("gateway::send", |ix| locate::gateway::send(ix));
+ pub static GATEWAY_RECV: Locator<locate::gateway::GatewayRecv> =
+@@ -1312,6 +1318,10 @@ static ALL: &[&dyn Prefetch] = &[
+    &EMOJI_PATHS,
+    &STAY_AFTER_FORWARD,
+    &MENU_ITEM_DROP,
++   #[cfg(windows)]
++   &FORWARD_LIST,
++   &FORWARD_FOOTER,
++   &FORWARD_PICKER,
+    &GATEWAY_SEND,
+    &GATEWAY_RECV,
+    #[cfg(any(x86_desktop, arm64_desktop))]
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 0bfd8564..1dc2143e 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -628,7 +628,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+ 
+ [[package]]
+ name = "send-and-forget"
+-version = "0.2.0"
++version = "0.4.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/send-and-forget/Cargo.toml b/plugins/send-and-forget/Cargo.toml
+index 88ae00ba..7f10b188 100644
+--- a/plugins/send-and-forget/Cargo.toml
++++ b/plugins/send-and-forget/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "send-and-forget"
+-version           = "0.2.0"
++version           = "0.4.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/send-and-forget/src/lib.rs b/plugins/send-and-forget/src/lib.rs
+index 87aa29fd..9e507541 100644
+--- a/plugins/send-and-forget/src/lib.rs
++++ b/plugins/send-and-forget/src/lib.rs
+@@ -12,33 +12,83 @@ use sunbird::plugin::{
+ };
+ use sunbird_sdk::Tweak;
+ 
++#[derive(sunbird_sdk::Settings)]
++struct Options {
++   #[setting(
++      key = "dontFollowForwards",
++      title = "Stay here after forwarding",
++      description = "Discord opens the other chat if you forward to just one",
++      default = true
++   )]
++   stay: bool,
++
++   #[setting(
++      key = "selfForward",
++      title = "List the current channel",
++      description = "The forward window also offers the channel the message is in",
++      default = false
++   )]
++   here: bool,
++}
++
++const SOURCE: &str = "forward-source";
++const PICK: &str = "forward-pick";
++const HERE: &str = "forward-here";
++
+ thread_local! {
+-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
++   static STAY: RefCell<Option<Held>> = const { RefCell::new(None) };
++   static LISTED: RefCell<Option<Held>> = const { RefCell::new(None) };
++   static LINE: RefCell<Option<Held>> = const { RefCell::new(None) };
++   static PICKER: RefCell<Option<Held>> = const { RefCell::new(None) };
++}
++
++fn hold(name: &str, missing: &str) -> Option<Held> {
++   take(name)
++      .map_err(|err| write(Level::Warn, &format!("{missing}: {}", err.name())))
++      .ok()
++}
++
++fn sync(options: &Options) {
++   if !options.stay {
++      STAY.set(None);
++   } else if STAY.with_borrow(Option::is_none) {
++      STAY.set(hold(
++         Tweak::StayAfterForward.name(),
++         "the forward dialog is unavailable on this Discord version",
++      ));
++   }
++   if !options.here {
++      LISTED.set(None);
++   } else if LISTED.with_borrow(Option::is_none) {
++      LISTED.set(hold(HERE, "the forward window can't list the current channel on this build"));
++   }
+ }
+ 
+ struct SendAndForget;
+ 
+ #[sunbird_sdk::plugin(
++   settings: Options,
+    platform: "desktop",
+    grants: [],
+-   description: "Stays in the current channel after forwarding a message to one channel or DM (Desktop)",
+-   version: "0.2.0",
++   description: "Shows where a forwarded message is from, picks which files and embeds go along and stays in the current channel after forwarding (Desktop)",
++   version: "0.4.0",
+    author: "amaanq",
+ )]
+ impl Plugin for SendAndForget {
+    async fn init() -> Result<(), String> {
+-      match take(Tweak::StayAfterForward.name()) {
+-         Ok(held) => HELD.set(Some(held)),
+-         Err(err) => {
+-            write(
+-               Level::Warn,
+-               &format!(
+-                  "the forward dialog is unavailable on this build of Phoenix: {}",
+-                  err.name()
+-               ),
+-            )
+-         },
+-      }
++      LINE.set(hold(
++         SOURCE,
++         "the line under forwards is unavailable on this Discord version",
++      ));
++      PICKER.set(hold(
++         PICK,
++         "choosing what to forward is unavailable on this Discord version",
++      ));
++      sync(&Options::load());
+       Ok(())
+    }
++
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      sync(&options);
++   }
+ }

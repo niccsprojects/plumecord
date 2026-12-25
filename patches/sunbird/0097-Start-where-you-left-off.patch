@@ -1,0 +1,1070 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Start where you left off
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/clients.rs    |  38 ++
+ crates/runtime-desktop/src/holds.rs      |  11 +-
+ crates/runtime-desktop/src/kept_place.rs | 479 +++++++++++++++++++++++
+ crates/runtime-desktop/src/modal.rs      |   2 +
+ crates/sigs/src/locate.rs                |  15 +
+ crates/sigs/src/locate/kept_place.rs     | 413 +++++++++++++++++++
+ crates/sigs/src/located.rs               |   6 +
+ 7 files changed, 963 insertions(+), 1 deletion(-)
+ create mode 100644 crates/runtime-desktop/src/kept_place.rs
+ create mode 100644 crates/sigs/src/locate/kept_place.rs
+
+diff --git a/crates/runtime-desktop/src/clients.rs b/crates/runtime-desktop/src/clients.rs
+index d4eb76d4..a7d544f7 100644
+--- a/crates/runtime-desktop/src/clients.rs
++++ b/crates/runtime-desktop/src/clients.rs
+@@ -47,6 +47,12 @@ struct Handle {
+    generation: u32,
+ }
+ 
++impl Handle {
++   fn entity(&self) -> u64 {
++      u64::from(self.generation) << 32 | u64::from(self.index)
++   }
++}
++
+ static ORIG_CLIENT_POLL: OnceLock<ClientPollFn> = OnceLock::new();
+ /// Every client seen, each holding one strong count.
+ static KEPT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+@@ -149,6 +155,38 @@ pub unsafe fn observe_workspace(cx: *const c_void) {
+    }
+ }
+ 
++/// # Safety
++///
++/// `cx` points at Discord's `Context` of a workspace.
++pub unsafe fn workspace_of(cx: *const c_void) -> u64 {
++   // SAFETY: forwarded from the caller.
++   unsafe { cx.cast::<Handle>().read() }.entity()
++}
++
++/// # Safety
++///
++/// `cx` points at Discord's `Context` of a workspace.
++pub unsafe fn client_of(cx: *const c_void) -> Option<usize> {
++   let &(find, offset) = WORKSPACE_CLIENT.get()?;
++   // SAFETY: forwarded from the caller.
++   let handle = unsafe { cx.cast::<Handle>().read() };
++   // SAFETY: Discord looks its session up with the same three.
++   let workspace = unsafe { find(handle.index, handle.generation, handle.app) }.addr();
++   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   match observed(workspace, offset, &kept) {
++      Observed::Shown { client, .. } => Some(kept[client]),
++      _ => None,
++   }
++}
++
++pub fn tracked() -> bool {
++   kept() && WORKSPACE_CLIENT.get().is_some()
++}
++
++pub fn account_in(client: usize, files: &Path) -> Option<u64> {
++   account_of(client, phoenix_runtime::store::accounts(files))
++}
++
+ fn observed(workspace: usize, offset: usize, kept: &[usize]) -> Observed {
+    let word = Some(workspace)
+       .filter(|&workspace| workspace != 0)
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 0428b93a..770d95a8 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -811,7 +811,16 @@ fn quick_reactions(held: &[Held]) -> Option<u8> {
+ }
+ 
+ pub fn settle() {
+-   remember_rpc(&HELD.lock().unwrap_or_else(PoisonError::into_inner));
++   let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
++   remember_rpc(&held);
++   #[cfg(windows)]
++   crate::kept_place::settle(keeps_channel(&held));
++   drop(held);
++}
++
++#[cfg(windows)]
++fn keeps_channel(held: &[Held]) -> bool {
++   held.iter().any(|entry| entry.hold == Hold::KeepChannel)
+ }
+ 
+ fn remember_rpc(held: &[Held]) {
+diff --git a/crates/runtime-desktop/src/kept_place.rs b/crates/runtime-desktop/src/kept_place.rs
+new file mode 100644
+index 00000000..9cc264e5
+--- /dev/null
++++ b/crates/runtime-desktop/src/kept_place.rs
+@@ -0,0 +1,479 @@
++use std::{
++   collections::{
++      BTreeMap,
++      BTreeSet,
++   },
++   ffi::c_void,
++   fs,
++   path::{
++      Path,
++      PathBuf,
++   },
++   ptr::null,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::store::{
++   self,
++   ChannelHolder,
++};
++use phoenix_sigs::locate::kept_place::{
++   ANSWER,
++   CHANNEL,
++   CHANNEL_CHAT,
++   DM,
++   FIRST_ID,
++   FRIENDS,
++   KeptPlace,
++   OWNED,
++   PLACE,
++   SECOND_ID,
++   SERVER,
++   SERVER_ALONE,
++};
++
++type Workspace = *mut c_void;
++type Context = *mut *const c_void;
++type SyncFn = unsafe extern "C" fn(Workspace, Context);
++type OpenFn = unsafe extern "C" fn(*mut RawPlace, Workspace, *const c_void) -> *mut RawPlace;
++type DropFn = unsafe extern "C" fn(*mut u8);
++type SessionFn = unsafe extern "C" fn(Context) -> *const c_void;
++type ClientFn = unsafe extern "C" fn(*const c_void) -> *const c_void;
++type SetFn = unsafe extern "C" fn(
++   *mut Answer,
++   *const Setting,
++   *const c_void,
++   *const u8,
++   usize,
++) -> *mut Answer;
++
++#[repr(C, align(16))]
++struct RawPlace([u64; PLACE / 8]);
++
++#[repr(C, align(16))]
++struct Answer([u64; ANSWER / 8]);
++
++#[derive(Clone, Copy)]
++#[repr(C)]
++struct Setting([usize; 3]);
++
++const FLAG: &str = "keep-channel";
++const FINE: u32 = u32::MAX;
++
++struct Discord {
++   sync:    SyncFn,
++   keep:    SyncFn,
++   open:    OpenFn,
++   drop:    DropFn,
++   session: SessionFn,
++   client:  ClientFn,
++   set:     SetFn,
++   setting: Setting,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Place {
++   Friends,
++   Dm(u64),
++   Server(u64),
++   Channel(u64, u64),
++   Page,
++}
++
++impl Place {
++   fn read(raw: &[u64]) -> Self {
++      let word = |at: usize| raw[at / 8];
++      match word(0) {
++         FRIENDS => Self::Friends,
++         DM => Self::Dm(word(FIRST_ID)),
++         SERVER => Self::Server(word(SERVER_ALONE)),
++         CHANNEL | CHANNEL_CHAT => Self::Channel(word(FIRST_ID), word(SECOND_ID)),
++         _ => Self::Page,
++      }
++   }
++
++   const fn channel(self) -> Option<u64> {
++      match self {
++         Self::Dm(channel) | Self::Channel(_, channel) => Some(channel),
++         Self::Friends | Self::Server(_) | Self::Page => None,
++      }
++   }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Open {
++   client: usize,
++   place:  Place,
++}
++
++struct Kept {
++   open:   BTreeMap<u64, Open>,
++   drawn:  BTreeMap<usize, u64>,
++   filled: BTreeSet<usize>,
++}
++
++impl Kept {
++   const fn new() -> Self {
++      Self {
++         open:   BTreeMap::new(),
++         drawn:  BTreeMap::new(),
++         filled: BTreeSet::new(),
++      }
++   }
++
++   fn at(&mut self, workspace: u64, now: Open) -> bool {
++      if self.open.insert(workspace, now) == Some(now) && now.place != Place::Page {
++         return false;
++      }
++      self.filled.insert(now.client);
++      true
++   }
++
++   fn replaced(&mut self, window: usize, workspace: u64) -> Option<Open> {
++      let before = self.drawn.insert(window, workspace)?;
++      if before == workspace { None } else { self.open.remove(&before) }
++   }
++
++   fn follow(&self, before: Open, workspace: u64, client: usize) -> Option<u64> {
++      let here = self.open.get(&workspace).and_then(|open| open.place.channel());
++      before
++         .place
++         .channel()
++         .filter(|&channel| before.client != client && here != Some(channel))
++   }
++
++   fn off(&mut self, client: usize) -> bool {
++      self.filled.remove(&client)
++   }
++}
++
++static DISCORD: OnceLock<Discord> = OnceLock::new();
++static HOME: OnceLock<PathBuf> = OnceLock::new();
++static WANTED: AtomicBool = AtomicBool::new(false);
++static SETTLED: AtomicBool = AtomicBool::new(false);
++static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home: &Path) {
++   let found = match crate::located::KEPT_PLACE.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("kept place: {err}, Discord starts where it always does");
++         return;
++      },
++   };
++   let _ = HOME.set(home.to_path_buf());
++   let Some(setting) = image
++      .read(found.setting, size_of::<Setting>())
++      .map(|bytes| std::array::from_fn(|at| word(&bytes[8 * at..])))
++   else {
++      log::warn!("kept place: the setting is unmapped");
++      return;
++   };
++   // SAFETY: runs before Discord's threads do. The locator read how Discord
++   // calls each function, and the detour forwards both arguments.
++   unsafe {
++      let Some(sync) = crate::hook::<SyncFn>(
++         image,
++         found.sync,
++         sync_detour as *const () as usize,
++         "kept place: hook failed",
++      ) else {
++         return;
++      };
++      let _ = DISCORD.set(discord(&found, sync, Setting(setting)));
++   }
++   WANTED.store(home.join(FLAG).exists(), Ordering::Release);
++   log::info!("kept place: hooked the open place @ {:#x}", found.sync);
++}
++
++/// # Safety
++///
++/// `found` names functions of this image with the types they are given.
++unsafe fn discord(found: &KeptPlace, sync: SyncFn, setting: Setting) -> Discord {
++   use std::mem::transmute;
++   // SAFETY: forwarded from the caller.
++   unsafe {
++      Discord {
++         sync,
++         keep: transmute::<usize, SyncFn>(found.keep),
++         open: transmute::<usize, OpenFn>(found.open),
++         drop: transmute::<usize, DropFn>(found.drop),
++         session: transmute::<usize, SessionFn>(found.session),
++         client: transmute::<usize, ClientFn>(found.client),
++         set: transmute::<usize, SetFn>(found.set),
++         setting,
++      }
++   }
++}
++
++fn word(bytes: &[u8]) -> usize {
++   bytes
++      .first_chunk()
++      .map_or(0, |bytes| usize::from_le_bytes(*bytes))
++}
++
++pub fn ready() -> bool {
++   DISCORD.get().is_some() && crate::clients::tracked()
++}
++
++pub fn want(on: bool) {
++   if !on && !SETTLED.load(Ordering::Acquire) {
++      return;
++   }
++   if WANTED.swap(on, Ordering::AcqRel) == on {
++      return;
++   }
++   {
++      let mut kept = kept();
++      kept.open.clear();
++      kept.drawn.clear();
++   }
++   let Some(home) = HOME.get() else {
++      return;
++   };
++   let flag = home.join(FLAG);
++   let written = if on { fs::write(&flag, "") } else { fs::remove_file(&flag) };
++   if let Err(err) = written {
++      log::warn!("kept place: {}: {err}", flag.display());
++   }
++}
++
++pub fn settle(on: bool) {
++   SETTLED.store(true, Ordering::Release);
++   want(on);
++}
++
++unsafe extern "C" fn sync_detour(workspace: Workspace, cx: Context) {
++   let Some(discord) = DISCORD.get() else {
++      return;
++   };
++   // SAFETY: Discord's own arguments.
++   unsafe { (discord.sync)(workspace, cx) };
++   if crate::safe_mode::reason().is_some() {
++      return;
++   }
++   let wanted = WANTED.load(Ordering::Acquire);
++   if !wanted && kept().filled.is_empty() {
++      return;
++   }
++   // SAFETY: the context is live for the whole call.
++   let Some(client) = (unsafe { crate::clients::client_of(cx.cast_const().cast()) }) else {
++      return;
++   };
++   if !wanted {
++      if kept().off(client) {
++         // SAFETY: as Discord's reader of the setting calls it.
++         unsafe { clear(discord, cx) };
++      }
++      return;
++   }
++   // SAFETY: as Discord's keeper asks for it, on the same thread.
++   let place = unsafe { open_place(discord, workspace, cx) };
++   // SAFETY: the context is live for the whole call.
++   let id = unsafe { crate::clients::workspace_of(cx.cast_const().cast()) };
++   let keeps = kept().at(id, Open { client, place });
++   if keeps {
++      // SAFETY: Discord's Restart button calls it with the same two.
++      unsafe { (discord.keep)(workspace, cx) };
++   }
++}
++
++/// # Safety
++///
++/// `cx` points at Discord's `Context` of the workspace that is being drawn.
++pub unsafe fn drawn(window: *const c_void, cx: *const c_void) {
++   if DISCORD.get().is_none() || !WANTED.load(Ordering::Acquire) {
++      return;
++   }
++   // SAFETY: forwarded from the caller.
++   let workspace = unsafe { crate::clients::workspace_of(cx) };
++   let Some(before) = kept().replaced(window.addr(), workspace) else {
++      return;
++   };
++   // SAFETY: forwarded from the caller.
++   let Some(client) = (unsafe { crate::clients::client_of(cx) }) else {
++      return;
++   };
++   let follow = kept().follow(before, workspace, client);
++   if let Some(channel) = follow {
++      show(channel, client, workspace);
++   }
++}
++
++fn kept() -> std::sync::MutexGuard<'static, Kept> {
++   KEPT.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// # Safety
++///
++/// `workspace` and `cx` are what Discord passed to its own function.
++unsafe fn open_place(discord: &Discord, workspace: Workspace, cx: Context) -> Place {
++   let mut raw = RawPlace([0; PLACE / 8]);
++   // SAFETY: the place is as large as Discord's, and what a page owns is
++   // dropped once, as the keeper does.
++   unsafe {
++      (discord.open)(&raw mut raw, workspace, *cx);
++      let place = Place::read(&raw.0);
++      if raw.0[0] & u64::from(u32::MAX) < FRIENDS {
++         (discord.drop)((&raw mut raw).cast::<u8>().offset(OWNED));
++      }
++      place
++   }
++}
++
++/// # Safety
++///
++/// `cx` is what Discord passed to its own function.
++unsafe fn clear(discord: &Discord, cx: Context) {
++   let mut answer = Answer([0; ANSWER / 8]);
++   // SAFETY: the answer is as large as Discord's, and the setting is a copy of
++   // its own. An answer that names an error owns it and is left behind.
++   unsafe {
++      let client = (discord.client)((discord.session)(cx));
++      (discord.set)(&raw mut answer, &raw const discord.setting, client, null(), 0);
++   }
++   if answer.0[0] & u64::from(u32::MAX) == u64::from(FINE) {
++      log::info!("kept place: cleared");
++   } else {
++      log::warn!("kept place: Discord did not clear it");
++   }
++}
++
++fn show(channel: u64, client: usize, workspace: u64) {
++   let spawned = std::thread::Builder::new()
++      .name("sunbird-follow".to_owned())
++      .spawn(move || {
++         let Some(files) = phoenix_runtime::state().map(phoenix_runtime::State::files_dir) else {
++            return;
++         };
++         let holder = crate::clients::account_in(client, &files).and_then(|user| {
++            let cache = files.join("store").join(user.to_string()).join("cache.sqlite");
++            store::channel_holder_in(&cache, channel)
++         });
++         let Some(holder) = holder else {
++            log::info!("kept place: the other account doesn't know the open channel");
++            return;
++         };
++         let still = WANTED.load(Ordering::Acquire)
++            && kept().drawn.values().any(|&shown| shown == workspace);
++         if still {
++            crate::jump_links::go(&link(holder, channel));
++         }
++      });
++   if let Err(err) = spawned {
++      log::warn!("kept place: no thread to follow on: {err}");
++   }
++}
++
++fn link(holder: ChannelHolder, channel: u64) -> String {
++   match holder {
++      ChannelHolder::Guild(guild) => format!("https://discord.com/channels/{guild}/{channel}"),
++      ChannelHolder::Dm => format!("https://discord.com/channels/@me/{channel}"),
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const HERE: Place = Place::Channel(1, 10);
++   const THERE: Place = Place::Channel(2, 20);
++
++   const fn open(client: usize, place: Place) -> Open {
++      Open { client, place }
++   }
++
++   #[test]
++   fn a_place_is_kept_once() {
++      let mut kept = Kept::new();
++      assert!(kept.at(1, open(1, HERE)));
++      assert!(!kept.at(1, open(1, HERE)));
++      assert!(kept.at(1, open(1, Place::Friends)));
++      assert!(kept.at(1, open(1, HERE)));
++      assert!(kept.at(1, open(1, Place::Page)));
++      assert!(kept.at(1, open(1, Place::Page)));
++   }
++
++   #[test]
++   fn a_switch_goes_to_the_channel_the_window_had_open() {
++      let mut kept = Kept::new();
++      kept.at(1, open(1, HERE));
++      assert_eq!(kept.replaced(7, 1), None);
++      kept.at(2, open(2, THERE));
++      let before = kept.replaced(7, 2).unwrap();
++      assert_eq!(before, open(1, HERE));
++      assert_eq!(kept.follow(before, 2, 2), Some(10));
++      kept.at(2, open(2, Place::Friends));
++      assert_eq!(kept.replaced(7, 2), None);
++
++      let before = open(2, HERE);
++      assert_eq!(kept.follow(before, 2, 2), None);
++      kept.at(3, open(1, HERE));
++      assert_eq!(kept.follow(before, 3, 1), None);
++      assert_eq!(kept.follow(open(2, Place::Friends), 3, 1), None);
++   }
++
++   #[test]
++   fn two_accounts_in_two_windows_stay_where_they_are() {
++      let mut kept = Kept::new();
++      kept.at(1, open(1, HERE));
++      kept.at(2, open(2, THERE));
++      for _ in 0..2 {
++         assert_eq!(kept.replaced(7, 1), None);
++         assert_eq!(kept.replaced(8, 2), None);
++         assert!(!kept.at(1, open(1, HERE)));
++         assert!(!kept.at(2, open(2, THERE)));
++      }
++      assert!(kept.at(2, open(2, HERE)));
++      assert_eq!(kept.filled, BTreeSet::from([1, 2]));
++   }
++
++   #[test]
++   fn off_clears_what_was_kept_once_in_each_account() {
++      let mut kept = Kept::new();
++      assert!(!kept.off(1));
++      kept.at(1, open(1, HERE));
++      kept.at(2, open(2, THERE));
++      assert!(kept.off(2));
++      assert!(!kept.off(2));
++      assert!(kept.off(1));
++      assert!(kept.filled.is_empty());
++   }
++
++   #[test]
++   fn places_are_read_as_discord_writes_them() {
++      let read = |kind: u64| {
++         let mut raw = [0; PLACE / 8];
++         raw[..5].copy_from_slice(&[kind, 7, 0, 1, 10]);
++         Place::read(&raw)
++      };
++      assert_eq!(read(2), Place::Friends);
++      assert_eq!(read(3), Place::Dm(1));
++      assert_eq!(read(4), Place::Server(7));
++      assert_eq!(read(5), HERE);
++      assert_eq!(read(6), HERE);
++      assert_eq!(read(0), Place::Page);
++      assert_eq!(read(1), Place::Page);
++   }
++
++   #[test]
++   fn links_name_the_server_or_the_dms() {
++      assert_eq!(
++         link(ChannelHolder::Guild(1), 10),
++         "https://discord.com/channels/1/10"
++      );
++      assert_eq!(
++         link(ChannelHolder::Dm, 10),
++         "https://discord.com/channels/@me/10"
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 12c8aa6c..d32ab79e 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -4178,6 +4178,8 @@ unsafe extern "C" fn overlay_render_detour(
+          crate::redraw::observe_app(app);
+          crate::read_state::observe_workspace(cx);
+          crate::clients::observe_workspace(cx);
++         #[cfg(windows)]
++         crate::kept_place::drawn(window, cx);
+       }
+       app
+    };
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index d83659b8..4b9de1ce 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -115,6 +115,8 @@ pub mod embed_player;
+ #[cfg(desktop_locators)]
+ pub mod image_link;
+ #[cfg(desktop_locators)]
++pub mod kept_place;
++#[cfg(desktop_locators)]
+ pub mod macos;
+ #[cfg(desktop_locators)]
+ pub mod media_url;
+@@ -3095,6 +3097,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "kept place",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = kept_place::kept_place(ix)?;
++         hookable(ix, found.sync)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "home offers",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/kept_place.rs b/crates/sigs/src/locate/kept_place.rs
+new file mode 100644
+index 00000000..833790b1
+--- /dev/null
++++ b/crates/sigs/src/locate/kept_place.rs
+@@ -0,0 +1,413 @@
++use std::collections::BTreeSet;
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Reg,
++      Step,
++      Value,
++      flow::Val,
++   },
++   locate::{
++      abi::{
++         Abi,
++         Arg::Ptr,
++      },
++      regs_of,
++   },
++   only,
++};
++
++const KEEP: &[u8] = b"restart: the open place wasn't kept";
++const READ: &[u8] = b"restart: the kept place wasn't cleared";
++const ROUTE_MODEL: &[u8] = b"discord_desktop_workspace::models::RouteModel";
++const PLACE_MODEL: &[u8] = b"discord_desktop_shared::open_place::PlaceModel";
++const SETTING: &[u8] = b"desktop.restart_route";
++const PER_ACCOUNT: [u8; 8] = [1, 1, 0, 0, 0, 0, 0, 0];
++
++pub const PLACE: usize = 0x118;
++pub const OWNED: isize = 0xF8;
++pub const ANSWER: usize = 0x80;
++pub const FRIENDS: u64 = 2;
++pub const DM: u64 = 3;
++pub const SERVER: u64 = 4;
++pub const CHANNEL: u64 = 5;
++pub const CHANNEL_CHAT: u64 = 6;
++pub const SERVER_ALONE: usize = 0x08;
++pub const FIRST_ID: usize = 0x18;
++pub const SECOND_ID: usize = 0x20;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct KeptPlace {
++   pub sync:    usize,
++   pub keep:    usize,
++   pub open:    usize,
++   pub drop:    usize,
++   pub session: usize,
++   pub client:  usize,
++   pub set:     usize,
++   pub setting: usize,
++}
++
++pub fn kept_place(ix: &Index<'_>) -> Found<KeptPlace> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the kept place is found on Windows only".into());
++   }
++   let sync = ix
++      .literal(PLACE_MODEL)
++      .and(&ix.literal(ROUTE_MODEL))
++      .filter(|func| raises_flag(ix, func))
++      .one("open place sync")?;
++   sync.callers().one("open place sync caller")?;
++   let keep = ix.literal(KEEP).one("open place keeper")?;
++   let read = ix.literal(READ).one("kept place reader")?;
++   for (name, func) in [("open place sync", sync.start), ("open place keeper", keep.start)] {
++      Abi::plain(&[Ptr, Ptr]).check(ix, name, func)?;
++   }
++   let (open, drop) = place_calls(ix, &keep.steps())?;
++   let open_steps = ix.func(open)?.steps();
++   fits(ix, &open_steps)?;
++   layout(ix, &open_steps)?;
++   let [session, client, set] = setter(ix, &keep.steps(), &read.steps())?;
++   answers(ix, &keep.steps(), set)?;
++   if !calls(&sync.steps()).iter().any(|&(_, target)| target == session) {
++      return Err(format!("the open place sync {sync:?} asks for no session"));
++   }
++   Ok(KeptPlace {
++      sync: sync.start,
++      keep: keep.start,
++      open,
++      drop,
++      session,
++      client,
++      set,
++      setting: setting(ix, &keep, &read)?,
++   })
++}
++
++fn raises_flag(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   const HEAD: usize = 16;
++   const FAR: isize = 0x800;
++   ix.isa.arg(0).is_some_and(|workspace| {
++      func.head(HEAD).iter().any(|step| {
++         matches!(
++            step.op,
++            Op::Store {
++               value: Value::Imm(0),
++               base,
++               offset: FAR..,
++               size: 1,
++            } if base == workspace
++         )
++      })
++   })
++}
++
++fn calls(steps: &[Step]) -> Vec<(usize, usize)> {
++   steps
++      .iter()
++      .enumerate()
++      .filter_map(|(at, step)| {
++         if let Op::Call(target) = step.op { Some((at, target)) } else { None }
++      })
++      .collect()
++}
++
++fn place_calls(ix: &Index<'_>, keep: &[Step]) -> Found<(usize, usize)> {
++   let regs = regs_of(ix, keep);
++   let holds = |at: usize, arg: usize| {
++      ix.isa
++         .arg(arg)
++         .map_or(Val::Unknown, |reg| regs[at][usize::from(reg)])
++   };
++   let calls = calls(keep);
++   let &[(first, open), (second, _), (third, drop), ..] = &calls[..] else {
++      return Err("the open place keeper makes fewer than 3 calls".into());
++   };
++   let Val::Stack(place) = holds(first, 0) else {
++      return Err("the open place keeper asks for the place into no local".into());
++   };
++   let copied = holds(second, 1) == Val::Stack(place);
++   let dropped = holds(third, 0) == Val::Stack(place + OWNED);
++   let guarded = keep[second..third].windows(2).any(|pair| {
++      matches!(pair[0].op, Op::CmpMem { size: 4, value: 1, .. })
++         && matches!(pair[1].op, Op::Branch(_))
++   });
++   if copied && dropped && guarded {
++      Ok((open, drop))
++   } else {
++      Err(format!("the open place keeper does not drop what {open:#x} gave it"))
++   }
++}
++
++fn fits(ix: &Index<'_>, open: &[Step]) -> Found<()> {
++   let (Some(from), Some(len)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
++      return Err("no third argument register".into());
++   };
++   let regs = regs_of(ix, open);
++   let sizes = calls(open)
++      .into_iter()
++      .filter(|&(at, _)| matches!(regs[at][usize::from(from)], Val::Stack(_)))
++      .filter_map(|(at, _)| {
++         if let Val::Imm(size) = regs[at][usize::from(len)] { Some(size) } else { None }
++      })
++      .collect::<BTreeSet<_>>();
++   let beyond = open.iter().any(|step| {
++      matches!(step.op, Op::Store { base, offset, .. }
++         if base != ix.isa.sp() && offset >= PLACE.cast_signed())
++   });
++   if sizes == BTreeSet::from([PLACE as u64]) && !beyond {
++      Ok(())
++   } else {
++      Err(format!("the open place takes {sizes:x?} bytes, not {PLACE:#x}"))
++   }
++}
++
++fn answers(ix: &Index<'_>, keep: &[Step], set: usize) -> Found<()> {
++   const NEAR: usize = 8;
++   let words = ix.isa.arg(0).ok_or("no first argument register")?;
++   let taken = calls(keep)
++      .into_iter()
++      .filter(|&(_, target)| target == set)
++      .all(|(at, _)| {
++         keep[at..].iter().take(NEAR).any(|step| {
++            step.op
++               == Op::Imm {
++                  reg:   words,
++                  value: (ANSWER / 8) as u64,
++               }
++         })
++      });
++   if taken {
++      Ok(())
++   } else {
++      Err(format!("the answer of the setter {set:#x} is not {ANSWER:#x} bytes"))
++   }
++}
++
++fn layout(ix: &Index<'_>, open: &[Step]) -> Found<()> {
++   const NEAR: usize = 4;
++   let kinds = open
++      .iter()
++      .enumerate()
++      .filter_map(|(at, step)| {
++         if let Op::Store {
++            value: Value::Imm(kind),
++            base,
++            offset: 0,
++            size: 8,
++         } = step.op
++            && base != ix.isa.sp()
++         {
++            Some((at, kind, base))
++         } else {
++            None
++         }
++      })
++      .collect::<Vec<_>>();
++   let found = kinds.iter().map(|&(_, kind, _)| kind).collect::<BTreeSet<_>>();
++   if found != BTreeSet::from([FRIENDS, DM, SERVER, CHANNEL, CHANNEL_CHAT]) {
++      return Err(format!("the open place is of the kinds {found:?}"));
++   }
++   let id = |steps: &[Step], base: Reg, field: usize| {
++      steps.iter().any(|step| {
++         matches!(
++            step.op,
++            Op::Store { value: Value::Reg(_), base: into, offset, size: 8 }
++               if into == base && offset == field.cast_signed()
++         )
++      })
++   };
++   for &(at, kind, base) in &kinds {
++      let before = &open[at.saturating_sub(NEAR)..at];
++      let written = match kind {
++         DM => id(before, base, FIRST_ID),
++         SERVER => id(before, base, SERVER_ALONE),
++         CHANNEL | CHANNEL_CHAT => {
++            open[..at].windows(2).any(|pair| {
++               id(&pair[..1], base, FIRST_ID) && id(&pair[1..], base, SECOND_ID)
++            })
++         },
++         _ => true,
++      };
++      if !written {
++         return Err(format!("an open place of kind {kind} has its ids elsewhere"));
++      }
++   }
++   Ok(())
++}
++
++fn setter(ix: &Index<'_>, keep: &[Step], read: &[Step]) -> Found<[usize; 3]> {
++   let text = ix.isa.arg(3).ok_or("no fourth argument register")?;
++   let regs = regs_of(ix, read);
++   let cleared = calls(read)
++      .into_iter()
++      .filter(|&(at, _)| regs[at][usize::from(text)] == Val::Imm(0))
++      .map(|(_, target)| target)
++      .collect::<Vec<_>>();
++   let kept = calls(keep)
++      .into_iter()
++      .map(|(_, target)| target)
++      .collect::<Vec<_>>();
++   let rows = kept
++      .windows(3)
++      .filter(|row| cleared.iter().filter(|&&set| set == row[2]).count() == 2)
++      .collect::<Vec<_>>();
++   match rows[..] {
++      [first, second] if first == second => Ok([first[0], first[1], first[2]]),
++      _ => Err(format!("the open place keeper sets {} settings, not 2 alike", rows.len())),
++   }
++}
++
++fn setting(ix: &Index<'_>, keep: &Func<'_>, read: &Func<'_>) -> Found<usize> {
++   let loads = |func: &Func<'_>, slot: usize| {
++      func.steps().iter().any(|step| {
++         matches!(
++            step.op,
++            Op::Addr { target, .. } | Op::Global { target, .. } | Op::VecGlobal { target, .. }
++               if target == slot
++         )
++      })
++   };
++   let slots = ix
++      .text(SETTING)
++      .into_iter()
++      .flat_map(|hit| {
++         ix.strs_over(hit)
++            .filter(move |slot| slot.ptr == hit && slot.len == SETTING.len())
++      })
++      .map(|slot| slot.slot)
++      .filter(|&slot| loads(keep, slot) && loads(read, slot))
++      .collect::<Vec<_>>();
++   let slot = only(slots, "kept place setting")?;
++   if ix.image.read(slot + 0x10, PER_ACCOUNT.len()) != Some(&PER_ACCOUNT) {
++      return Err(format!("the kept place at {slot:#x} is no setting of the account"));
++   }
++   Ok(slot)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      OWNED,
++      answers,
++      fits,
++      layout,
++      place_calls,
++      setter,
++   };
++   use crate::index::test_image::{
++      BASE,
++      ROOM,
++      call,
++      x86_64,
++   };
++
++   fn places(field: u8) -> Vec<u8> {
++      let kind = |kind: u8| [0x48, 0xC7, 0x06, kind, 0, 0, 0];
++      [
++         &[0x4C, 0x89, 0x7E, 0x18, 0x4C, 0x89, 0x76, 0x20][..],
++         &kind(6),
++         &kind(5),
++         &[0x4C, 0x89, 0x76, field],
++         &kind(3),
++         &[0x4C, 0x89, 0x7E, 0x08],
++         &kind(4),
++         &kind(2),
++         &[0xC3],
++      ]
++      .concat()
++   }
++
++   fn places_as_known(code: &[u8]) -> bool {
++      x86_64(&[code], |ix| layout(ix, &ix.func(BASE).unwrap().steps()).is_ok())
++   }
++
++   #[test]
++   fn a_place_that_moved_its_ids_is_refused() {
++      assert!(places_as_known(&places(0x18)));
++      assert!(!places_as_known(&places(0x10)));
++      let without_friends = places(0x18);
++      let friends = without_friends.len() - 8;
++      assert!(!places_as_known(&[&without_friends[..friends], &[0xC3]].concat()));
++   }
++
++   #[test]
++   fn a_place_or_an_answer_of_another_size_is_refused() {
++      let copies = |size: u32| {
++         let mut code = vec![0x48, 0x8D, 0x54, 0x24, 0x38, 0x41, 0xB8];
++         code.extend(size.to_le_bytes());
++         code.extend(call(BASE + code.len(), 1));
++         code.push(0xC3);
++         x86_64(&[&code, &[0xC3]], |ix| fits(ix, &ix.func(BASE).unwrap().steps()).is_ok())
++      };
++      assert!(copies(0x118));
++      assert!(!copies(0x120));
++      assert!(!copies(0x110));
++
++      let takes = |words: u8| {
++         let mut code = call(BASE, 1).to_vec();
++         code.extend([0xB9, words, 0, 0, 0, 0xC3]);
++         x86_64(&[&code, &[0xC3]], |ix| {
++            answers(ix, &ix.func(BASE).unwrap().steps(), BASE + ROOM).is_ok()
++         })
++      };
++      assert!(takes(0x10));
++      assert!(!takes(0x12));
++   }
++
++   fn keeper(owned: u32) -> Vec<u8> {
++      let mut code = vec![0x48, 0x8D, 0x4C, 0x24, 0x20];
++      code.extend(call(BASE + code.len(), 1));
++      code.extend([0x48, 0x8D, 0x54, 0x24, 0x20]);
++      code.extend(call(BASE + code.len(), 2));
++      code.extend([0x83, 0x7C, 0x24, 0x20, 0x01, 0x77, 0x0D]);
++      code.extend([0x48, 0x8D, 0x8C, 0x24]);
++      code.extend((0x20 + owned).to_le_bytes());
++      code.extend(call(BASE + code.len(), 3));
++      code.push(0xC3);
++      code
++   }
++
++   #[test]
++   fn the_keeper_names_the_place_and_its_drop() {
++      let found = |owned| {
++         let code = keeper(owned);
++         x86_64(&[&code, &[0xC3], &[0xC3], &[0xC3]], |ix| {
++            place_calls(ix, &ix.func(BASE).unwrap().steps())
++         })
++      };
++      let owned = u32::try_from(OWNED).unwrap();
++      assert_eq!(found(owned), Ok((BASE + ROOM, BASE + 3 * ROOM)));
++      assert!(found(owned + 8).is_err());
++   }
++
++   #[test]
++   fn the_setter_is_what_the_reader_clears_both_with() {
++      let found = |clears: usize| {
++         let mut keep = Vec::new();
++         for to in [2, 3, 4, 5, 2, 3, 4, 5] {
++            keep.extend(call(BASE + keep.len(), to));
++         }
++         keep.push(0xC3);
++         let mut read = Vec::new();
++         for _ in 0..clears {
++            read.extend([0x45, 0x31, 0xC9]);
++            read.extend(call(BASE + ROOM + read.len(), 4));
++            read.extend(call(BASE + ROOM + read.len(), 5));
++         }
++         read.push(0xC3);
++         let ret: &[u8] = &[0xC3];
++         x86_64(&[&keep, &read, ret, ret, ret, ret], |ix| {
++            let steps = |at: usize| ix.func(BASE + at * ROOM).unwrap().steps();
++            setter(ix, &steps(0), &steps(1))
++         })
++      };
++      assert_eq!(found(2), Ok([2, 3, 4].map(|at| BASE + at * ROOM)));
++      assert!(found(1).is_err());
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 9f121a8c..6e20e6ea 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1085,6 +1085,10 @@ pub static ROLE_MENUS: Locator<[usize; 2]> = Locator::new("names::role_menus", |
+ });
+ pub static AVATAR_DOTS: Locator<locate::names::AvatarDots> =
+    Locator::new("names::avatar_dots", |ix| locate::names::avatar_dots(ix));
++pub static KEPT_PLACE: Locator<locate::kept_place::KeptPlace> =
++   Locator::new("kept_place::kept_place", |ix| {
++      locate::kept_place::kept_place(ix)
++   });
+ pub static ONBOARDING_WAITS: Locator<[locate::CodePatch; 2]> =
+    Locator::new("onboarding::waits", |ix| locate::onboarding::waits(ix));
+ pub static STATUS_DOTS: Locator<Vec<locate::CodePatch>> =
+@@ -1194,6 +1198,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &ONBOARDING_WAITS,
+    #[cfg(windows)]
++   &KEPT_PLACE,
++   #[cfg(windows)]
+    &MESSAGE_DRAW,
+    #[cfg(windows)]
+    &EMBED_CARD,

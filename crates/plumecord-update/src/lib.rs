@@ -11,7 +11,9 @@ pub mod setup;
 mod stage;
 mod trust;
 
-pub use decide::{Decision, InstallState, apply_key_changes, decide, verify_file};
+pub use decide::{
+    Decision, InstallState, apply_key_changes, decide, trust_own_release, verify_file,
+};
 pub use discord::{DISCORD_BUILDS, DiscordBuilds};
 pub use error::UpdateError;
 pub use journal::{Recovery, recover};

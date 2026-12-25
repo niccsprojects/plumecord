@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ImmortalWhisper <147957682+ImmortalWhisper@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:03:28 +0100
+Subject: [PATCH] fix(pending): hook the real removal of your own deleted
+ messages
+
+Copyright 2026 ImmortalWhisper, Amaan Qureshi, nrmu and Plumecord contributors. Licensed under EUPL-1.2. Ported from Sunbird commits 79e73eb8 and 33c10d92, with 9e9b8c45 by Amaan Qureshi and f9c3bbae by nrmu.
+---
+ crates/sigs/src/locate/pending.rs | 268 ++++++++++++++++++++++++++++--
+ crates/sigs/src/located.rs        |   2 +-
+ 2 files changed, 252 insertions(+), 18 deletions(-)
+
+diff --git a/crates/sigs/src/locate/pending.rs b/crates/sigs/src/locate/pending.rs
+index 0ec6b5b6..38273548 100644
+--- a/crates/sigs/src/locate/pending.rs
++++ b/crates/sigs/src/locate/pending.rs
+@@ -11,8 +11,8 @@ use crate::{
+    index::{
+       Func,
+       Index,
++      Op,
+    },
+-   locate::kept,
+ };
+ 
+ const KEY: &[u8] = b"libdiscord.pending_message_actions";
+@@ -25,8 +25,8 @@ const MESSAGES: &str = "client/src/ops/messages.rs";
+ /// The startup replay of actions a previous run left pending.
+ const REFUSED: &[u8] = b"a pending message edit or delete was refused";
+ 
+-/// The two functions a delete of your own message runs.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++/// The functions a delete of your own message runs.
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct PendingDelete {
+    /// `fn(store, channel: u64, message: u64, action: *mut Action) -> (tag,
+    /// id)`, Rust's pair return in the first two return registers. It owns
+@@ -203,28 +203,72 @@ fn record_action<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+       .iter()
+       .map(|func| func.start)
+       .collect::<Vec<_>>();
+-   let record = both
++   both
+       .filter(|func| {
+          let callers = func.flat_callers();
+          !func.calls().iter().any(|callee| starts.contains(callee))
+             && callers.iter().any(|caller| routed.contains(&caller.start))
+             && !callers.iter().any(|caller| starts.contains(&caller.start))
+       })
+-      .one("pending action record")?;
++      .one("pending action record")
++}
+ 
+-   let replay = ix.literal(REFUSED).one("pending action replay")?;
+-   let replayed = replay.calls();
+-   let mut steps = record
+-      .flat_callers()
+-      .iter()
+-      .flat_map(Func::calls)
+-      .collect::<Vec<_>>();
+-   steps.sort_unstable();
+-   steps.dedup();
+-   let messages = ix
+-      .source(MESSAGES)
++/// Windows 2.0.101989 inlines the removal in startup replay. The normal
++/// confirmation still calls the messages operation taking store and two IDs.
++/// It starts with the same three calls as the replay's delete arm. The edit
++/// arm takes a fourth argument and must not be mistaken for the removal.
++#[cfg(desktop_locators)]
++fn inlined_replay(
++   ix: &Index<'_>,
++   record: &Func<'_>,
++   replayed: &[usize],
++   messages: &[usize],
++   steps: &[usize],
++) -> Found<usize> {
++   use crate::locate::{
++      abi::{
++         Abi,
++         Arg::{
++            Ptr,
++            Scalar,
++         },
++      },
++      stack_arity,
++   };
++
++   if stack_arity(ix, record).is_some() {
++      return Err("unrecognized pending action layout".to_owned());
++   }
++   Abi::plain(&[Ptr, Scalar, Scalar, Ptr]).check(ix, "pending record", record.start)?;
++   let candidates = steps
+       .iter()
+-      .map(|func| func.start)
++      .copied()
++      .filter(|at| *at != record.start && messages.contains(at) && !replayed.contains(at))
++      .filter_map(|at| ix.func(at).ok())
++      .filter(|func| {
++         let calls = func.calls();
++         if !same_removal(&calls, replayed) || stack_arity(ix, func).is_some() {
++            return false;
++         }
++         let callers = func.callers();
++         let direct = record.flat_callers();
++         let wrappers = callers
++            .iter()
++            .filter(|f| steps.contains(&f.start) && messages.contains(&f.start))
++            .count();
++         wrappers == 2
++            && callers.iter().all(|f| {
++               messages.contains(&f.start)
++                  && (steps.contains(&f.start) || direct.iter().any(|p| p.start == f.start))
++            })
++            && callers
++               .iter()
++               .filter(|f| direct.iter().any(|p| p.start == f.start))
++               .count()
++               >= 2
++            && delete_ids(ix, func, calls[1])
++      })
++      .map(|f| f.start)
+       .collect::<Vec<_>>();
+    let remove = crate::one("inlined pending removal", &candidates)?;
+    Abi::plain(&[Ptr, Scalar, Scalar]).check(ix, "pending removal", remove)?;
+@@ -565,3 +609,193 @@ fn names(ix: &Index<'_>, func: &Func<'_>, needle: &[u8]) -> bool {
+       .iter()
+       .any(|named| named.start == func.start)
+ }
++
++#[cfg(all(test, desktop_locators))]
++mod tests {
++   use std::borrow::Cow;
++
++   use phoenix_hook::image::{
++      DataHits,
++      Format,
++      FunctionStarts,
++      Image,
++      Segment,
++   };
++
++   use super::{
++      replay_ids,
++      returns_nothing,
++      same_removal,
++   };
++   use crate::index::{
++      Index,
++      Isa,
++   };
++
++   /// Discord 2.0.102170's removal of a deleted message, `fn(store, channel,
++   /// message)`.
++   #[rustfmt::skip]
++   const REMOVE: &[u8] = &[
++      0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xC7, 0x48,
++      0x89, 0xD3, 0x48, 0x89, 0xCE, 0x48, 0x89, 0x54, 0x24, 0x30, 0x4C, 0x89, 0x44, 0x24,
++      0x38, 0xC6, 0x44, 0x24, 0x40, 0x01, 0x48, 0x89, 0x54, 0x24, 0x48, 0xC6, 0x44, 0x24,
++      0x58, 0x0B, 0x48, 0x8D, 0x05, 0x4D, 0x45, 0x71, 0x0B, 0x48, 0x89, 0x44, 0x24, 0x28,
++      0x48, 0x8D, 0x44, 0x24, 0x38, 0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x8D, 0x54, 0x24,
++      0x40, 0x4C, 0x8D, 0x4C, 0x24, 0x30, 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xE8, 0xD9,
++      0x98, 0x97, 0xFF, 0x48, 0x89, 0xF1, 0x48, 0x89, 0xDA, 0x49, 0x89, 0xF8, 0xE8, 0x6B,
++      0xCE, 0xDF, 0xFF, 0xC6, 0x44, 0x24, 0x40, 0x09, 0x48, 0x89, 0x5C, 0x24, 0x48, 0x48,
++      0x8D, 0x54, 0x24, 0x40, 0x48, 0x89, 0xF1, 0x45, 0x31, 0xC0, 0xE8, 0x41, 0xD2, 0xE4,
++      0xFF, 0x48, 0xB8, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x48, 0x89, 0x44,
++      0x24, 0x40, 0x48, 0x8D, 0x54, 0x24, 0x40, 0x48, 0x89, 0xF1, 0xE8, 0xB5, 0xF4, 0xE1,
++      0xFF, 0x90, 0x48, 0x81, 0xC4, 0xF0, 0x00, 0x00, 0x00, 0x5B, 0x5F, 0x5E, 0xC3,
++   ];
++
++   /// The start of 2.0.102170's `fn(out, store, action) -> out`, which takes a
++   /// settled action off the list and was once hooked as the removal.
++   #[rustfmt::skip]
++   const TAKE: &[u8] = &[
++      0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81,
++      0xEC, 0x98, 0x06, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48,
++      0xC7, 0x85, 0x10, 0x06, 0x00, 0x00, 0xFE, 0xFF, 0xFF, 0xFF, 0x4D, 0x89, 0xC7, 0x48,
++      0x89, 0xD7, 0x49, 0x89, 0xCD, 0x48, 0x8D, 0x8D, 0xE0, 0x05, 0x00, 0x00, 0xE8, 0x05,
++      0xE8, 0xFF, 0xFF, 0x48, 0x8B, 0xB5, 0xE8, 0x05, 0x00, 0x00, 0x48, 0x8B, 0x85, 0xF0,
++      0x05, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x2B, 0x4C, 0x69, 0xF0, 0x20, 0x03, 0x00,
++      0x00, 0x31, 0xDB, 0x45, 0x31, 0xE4, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x4E, 0x39,
++      0xBC, 0x26, 0x00, 0x03, 0x00, 0x00, 0x74, 0x79, 0x48, 0xFF, 0xC3, 0x49, 0x81, 0xC4,
++      0x20, 0x03, 0x00, 0x00, 0x4D, 0x39, 0xE6, 0x75, 0xE7, 0x48, 0x89, 0xB5, 0x00, 0x06,
++      0x00, 0x00, 0x49, 0xC7, 0x45, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
++   ];
++
++   #[test]
++   fn a_function_that_fills_a_result_is_no_removal() {
++      let checked = |code: &[u8]| {
++         let base = 0x1000;
++         let mut bytes = code.to_vec();
++         bytes.push(1);
++         let image = Image {
++            path:            "test".to_owned(),
++            format:          Format::Pe,
++            build_id:        None,
++            segments:        vec![Segment {
++               addr:       base,
++               bytes:      Cow::Owned(bytes),
++               executable: true,
++               writable:   false,
++            }],
++            eh_frame_hdr:    None,
++            arm_exidx:       None,
++            pdata:           None,
++            guard_dispatch:  None,
++            pointer_width:   8,
++            function_starts: Some(FunctionStarts::new(base + code.len(), 1, base - 1)),
++            data_hits:       DataHits::default(),
++         };
++         returns_nothing(&Index::new(&image, Isa::X86_64 { win64: true }), base)
++      };
++      assert_eq!(checked(REMOVE), Ok(()));
++      // `mov qword ptr [r13], -1`, no action taken yet.
++      assert!(checked(TAKE).is_err_and(|err| err.ends_with("written at 0x1080")));
++   }
++
++   #[test]
++   fn replay_only_pairs_the_same_store_and_ids() {
++      use crate::index::{
++         Op::{
++            Addr,
++            Imm,
++            Move,
++            Offset,
++            Store,
++         },
++         Value::{
++            Imm as Literal,
++            Reg,
++         },
++      };
++
++      let store = |value, base, offset, size| {
++         Store {
++            value,
++            base,
++            offset,
++            size,
++         }
++      };
++      let save = |reg, offset| store(Reg(reg), 5, offset, 8);
++      let mut setup = [
++         save(3, 128),
++         Move { dst: 14, src: 8 },
++         save(8, 160),
++         store(Literal(1), 5, 64, 1),
++         save(3, 72),
++         store(Literal(11), 5, 88, 1),
++         Addr {
++            reg:    0,
++            target: 200,
++         },
++         store(Reg(0), 4, 40, 8),
++         Offset {
++            reg:    0,
++            base:   5,
++            offset: 160,
++         },
++         store(Reg(0), 4, 32, 8),
++         Offset {
++            reg:    2,
++            base:   5,
++            offset: 64,
++         },
++         Offset {
++            reg:    9,
++            base:   5,
++            offset: 128,
++         },
++         Imm { reg: 8, value: 1 },
++         Move { dst: 1, src: 7 },
++      ];
++      let args = [Move { dst: 1, src: 7 }, Move { dst: 2, src: 3 }, Move {
++         dst: 8,
++         src: 14,
++      }];
++      assert!(replay_ids(&setup, &args));
++      for slot in [64, 72, 88, 124, 132] {
++         let mut overlap = setup;
++         overlap[2] = save(8, slot);
++         overlap[8] = Offset {
++            reg:    0,
++            base:   5,
++            offset: slot,
++         };
++         assert!(!replay_ids(&overlap, &args));
++      }
++      for (offset, valid) in [(127, true), (128, false), (167, false), (168, true)] {
++         let flag = store(Literal(1), 5, offset, 1);
++         let mut flagged = setup.to_vec();
++         flagged.insert(6, flag);
++         let between = [flag, args[0], args[1], args[2]];
++         assert_eq!(replay_ids(&flagged, &between), valid);
++      }
++      let mut changed = args;
++      changed[0] = Move { dst: 1, src: 6 };
++      assert!(!replay_ids(&setup, &changed));
++      setup[2] = save(8, 152);
++      assert!(!replay_ids(&setup, &args));
++      setup[2] = save(14, 160);
++      setup[1] = setup[0];
++      assert!(replay_ids(&setup[1..], &args));
++      setup[12] = Imm { reg: 8, value: 2 };
++      assert!(!replay_ids(&setup, &args));
++   }
++
++   #[test]
++   fn pending_replays_agree_on_the_removal_sequence() {
++      let calls = [1, 2, 3, 4];
++      assert!(same_removal(&calls, &[7, 1, 2, 3, 4]));
++      assert!(same_removal(&calls, &[1, 2, 3, 9, 1, 2, 3, 4]));
++      assert!(!same_removal(&calls, &[1, 2, 9, 1, 2, 3, 4]));
++      assert!(!same_removal(&calls, &[1, 3, 2]));
++      assert!(!same_removal(&calls, &[1, 2, 3, 1, 2, 3]));
++      assert!(!same_removal(&[1, 2, 3], &[1, 2, 3]));
++      assert!(!same_removal(&[1, 1, 3, 4], &[1, 1, 3]));
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 077862eb..254b4407 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -852,7 +852,7 @@ pub static DM_KEYBIND_RETURN: Locator<usize> = Locator::new("dm_list::keybind_re
+ });
+ pub static PENDING_DELETE: Locator<locate::pending::PendingDelete> =
+    Locator::new("pending::pending_delete", |ix| {
+-      locate::pending::pending_delete(ix)
++      locate::pending::pending_delete(ix, locate::Family::Desktop)
+    });
+ pub static QUICK_REACTION_TAKE: Locator<usize> =
+    Locator::new("reactions::quick_reaction_take", |ix| {

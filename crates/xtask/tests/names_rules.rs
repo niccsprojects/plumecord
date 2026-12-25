@@ -50,14 +50,18 @@ fn only_a_change_on_someone_drawn_redraws() {
     let mut people = People::default();
     let desktop = on(&[("desktop", "online")]);
     assert!(!people.set(1, desktop), "nobody drew them yet");
-    people.look(1);
+    people.look(1, false);
     assert!(!people.set(1, desktop), "nothing changed");
     assert!(people.set(1, on(&[("mobile", "online")])));
     assert!(people.set(1, Clients::default()));
     assert!(!people.set(1, Clients::default()));
     people.set(1, desktop);
     people.forget_statuses();
-    assert_eq!(people.look(1), Look::Nothing, "a reconnect starts over");
+    assert_eq!(
+        people.look(1, false),
+        Look::Nothing,
+        "a reconnect starts over"
+    );
 }
 
 #[test]
@@ -66,16 +70,17 @@ fn bots_get_no_icons_and_are_asked_about_once() {
     let web = on(&[("web", "online")]);
     people.set(1, web);
     people.set(2, web);
-    assert_eq!(people.look(1), Look::Ask);
-    assert_eq!(people.look(1), Look::Ask);
-    assert_eq!(people.look(2), Look::Ask);
+    assert_eq!(people.look(1, false), Look::Ask);
+    assert_eq!(people.look(1, false), Look::Ask);
+    assert_eq!(people.look(2, false), Look::Ask);
     assert_eq!(people.unsure(10), [1, 2]);
     assert_eq!(people.unsure(10), []);
     people.learn(1, true);
     people.learn(2, false);
-    assert_eq!(people.look(1), Look::Nothing);
-    assert_eq!(people.look(2), Look::Clients(web));
-    assert_eq!(people.look(3), Look::Nothing);
+    assert_eq!(people.look(1, false), Look::Nothing);
+    assert_eq!(people.look(2, false), Look::Clients(web));
+    assert_eq!(people.look(3, false), Look::Nothing);
+    assert_eq!(people.look(1, true), Look::Clients(web), "asked for");
 }
 
 #[test]

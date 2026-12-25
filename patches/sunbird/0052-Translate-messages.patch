@@ -1,0 +1,3283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Translate messages
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |  14 +
+ .../plugin-harness/tests/plugins/translate.rs | 410 ++++----
+ crates/runtime-desktop/src/accessories.rs     |  21 +
+ crates/runtime-desktop/src/composer.rs        |  59 +-
+ crates/runtime-desktop/src/context_menu.rs    |  92 +-
+ crates/runtime-desktop/src/double_click.rs    |   8 +
+ crates/runtime-desktop/src/gpui.rs            |   5 +
+ crates/runtime-desktop/src/gpui/markup.rs     |  87 +-
+ crates/runtime-desktop/src/gpui/note.rs       | 128 +++
+ crates/runtime-desktop/src/icons.rs           |  27 +-
+ crates/runtime-desktop/src/lib.rs             |   1 +
+ crates/runtime-desktop/src/link_open.rs       |  23 +
+ crates/runtime/src/discord.rs                 |  82 +-
+ crates/runtime/src/lib.rs                     |  22 +-
+ crates/runtime/src/platform.rs                |   4 +
+ crates/runtime/src/wasm/imports.rs            |  32 +-
+ plugins/Cargo.lock                            |   2 +-
+ plugins/translate/Cargo.toml                  |   3 +-
+ plugins/translate/src/languages.rs            |  82 ++
+ plugins/translate/src/lib.rs                  | 943 +++++++++---------
+ plugins/translate/src/service.rs              | 244 +++++
+ plugins/translate/src/window.rs               | 188 ++++
+ 22 files changed, 1659 insertions(+), 818 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/gpui/note.rs
+ create mode 100644 plugins/translate/src/languages.rs
+ create mode 100644 plugins/translate/src/window.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index fce14599..e4a31f33 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -48,6 +48,7 @@ use phoenix_runtime::{
+    },
+    wasm::{
+       commands,
++      imports::OtherClick,
+       session::Occupied,
+    },
+ };
+@@ -1962,6 +1963,11 @@ impl App {
+       action.outgoing(body)
+    }
+ 
++   pub fn press_note(&self, message: u64) {
++      phoenix_runtime::wasm_note_pressed(message);
++      self.settle();
++   }
++
+    /// Has Discord answer the client's own `read` with `answer`, and returns
+    /// the answer the client then gets, as the plugin left it.
+    ///
+@@ -3487,6 +3493,14 @@ impl Button<'_> {
+       phoenix_runtime::wasm_button_pressed(self.id);
+       self.app.session.wait().expect("the plugin settles");
+    }
++
++   pub fn click(&self, click: OtherClick) {
++      phoenix_runtime::wasm::imports::clicked(self.id, click, None);
++      if click == OtherClick::Shift {
++         phoenix_runtime::wasm_button_pressed(self.id);
++      }
++      self.app.settle();
++   }
+ }
+ 
+ /// A row a plugin added to the message menu.
+diff --git a/crates/plugin-harness/tests/plugins/translate.rs b/crates/plugin-harness/tests/plugins/translate.rs
+index 9c5189ba..e9379c05 100644
+--- a/crates/plugin-harness/tests/plugins/translate.rs
++++ b/crates/plugin-harness/tests/plugins/translate.rs
+@@ -1,17 +1,23 @@
+-use phoenix_runtime::Decoration;
++use phoenix_runtime::{
++   Decoration,
++   MountSlot,
++   wasm::imports::OtherClick,
++};
+ use plugin_harness::{
+    App,
+-   Channel,
++   Draft,
+    Event,
+    Host,
+    Message,
+-   Server,
+    scenario,
+ };
+ use serde::Serialize;
+ 
++#[path = "../../../../plugins/translate/src/languages.rs"]
++mod languages;
++
+ const TRANSLATE: &str = "https://translate-pa.googleapis.com/v1/translate";
+-const LANGUAGES: &str = "https://translate-pa.googleapis.com/v1/supportedLanguages";
++const DEEPL: &str = "https://api-free.deepl.com/v2/translate";
+ const KAGI: &str = "https://translate.kagi.com/api/translate";
+ 
+ /// Google's answer to a translation.
+@@ -23,15 +29,14 @@ struct Translated {
+ }
+ 
+ #[derive(Serialize)]
+-#[serde(rename_all = "camelCase")]
+-struct Languages {
+-   source_languages: [Language; 2],
++struct Deepl {
++   translations: [DeeplTranslation; 1],
+ }
+ 
+ #[derive(Serialize)]
+-struct Language {
+-   language: &'static str,
+-   name:     &'static str,
++struct DeeplTranslation {
++   detected_source_language: &'static str,
++   text:                     &'static str,
+ }
+ 
+ fn google(app: &App, translation: &'static str, source_language: &'static str) {
+@@ -39,18 +44,6 @@ fn google(app: &App, translation: &'static str, source_language: &'static str) {
+       translation,
+       source_language,
+    });
+-   app.web(LANGUAGES, 200, &Languages {
+-      source_languages: [
+-         Language {
+-            language: "es",
+-            name:     "Spanish",
+-         },
+-         Language {
+-            language: "en",
+-            name:     "English",
+-         },
+-      ],
+-   });
+ }
+ 
+ /// Kagi's answer to a translation.
+@@ -79,205 +72,213 @@ fn kagi(app: &App, status: u16) {
+ }
+ 
+ fn under(app: &App, message: u64) -> Vec<String> {
+-   app.decorations(Decoration::MessageContent, message)
++   app.decorations(Decoration::MessageNote, message)
+       .iter()
+       .map(|drawn| drawn.text())
+       .collect()
+ }
+ 
++fn sent(app: &App, text: &str) -> String {
++   app.post(Draft::new(text))
++      .expect("the message is sent")
++      .content()
++      .to_owned()
++}
++
++const fn on_a_phone(app: &App) -> bool {
++   matches!(app.host(), Host::Android | Host::Ios)
++}
++
+ scenario!(shows_only_on_a_message_with_text, |app| {
+    let row = app.action();
+    assert!(row.shown_on(&Message::new(900).saying("hola")));
+    assert!(!row.shown_on(&Message::new(901)));
+ });
+ 
+-scenario!(draws_the_translation_under_the_message, |app| {
++scenario!(draws_the_translation_until_it_is_dismissed, |app| {
+    google(app, "hello", "es");
+ 
+    app.action().press(&Message::new(900).saying("hola"));
++   app.action().press(&Message::new(901).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
++   assert_eq!(under(app, 900), ["hello(translated from Spanish - Dismiss)"]);
++   app.press_note(900);
++   assert!(under(app, 900).is_empty());
++   assert_eq!(under(app, 901).len(), 1);
+ });
+ 
+-scenario!(translates_from_the_toolbar_while_the_setting_is_on, |app| {
+-   google(app, "hello", "es");
+-   assert!(app.message_buttons().is_empty());
+-
+-   app.setting("hoverButton").switch(true);
+-
+-   if matches!(app.host(), Host::Android | Host::Ios) {
+-      assert!(app.message_buttons().is_empty());
+-      app.action().press(&Message::new(900).saying("hola"));
+-   } else {
+-      let buttons = app.message_buttons();
+-      let [button] = &buttons[..] else {
+-         panic!("{} toolbar buttons", buttons.len());
+-      };
+-      assert!(!button.shown_on(&Message::new(901)));
+-      let message = Message::new(900).saying("hola");
+-      assert!(button.shown_on(&message));
+-      button.press(&message);
++scenario!(says_when_google_fails, |app| {
++   app.web(TRANSLATE, 500, &());
++
++   app.action().press(&Message::new(900).saying("hola"));
++
++   assert!(under(app, 900).is_empty());
++   assert_eq!(app.toasts(), ["Translation failed: Google answered 500"]);
++});
++
++scenario!(a_lost_connection_repeats_neither_the_text_nor_the_key, |app| {
++   app.setting("kagiToken").text("a-key");
++   app.setting("channels").text("77");
++   app.setting("autoTranslate").switch(true);
++   for service in ["google", "kagi", "deepl"] {
++      app.setting("service").pick(service);
++      app.action().press(&Message::new(900).saying("see you tomorrow"));
++      app.gateway(
++         Event::MessageCreate,
++         &Message::new(901).in_channel(77).saying("see you tomorrow"),
++      );
++      assert_eq!(sent(app, "see you tomorrow"), "see you tomorrow");
+    }
+-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+ 
+-   app.setting("hoverButton").switch(false);
+-   assert!(app.message_buttons().is_empty());
++   let toasts = app.toasts();
++   assert!(!toasts.is_empty());
++   let logged = phoenix_runtime::console::lines().into_iter().map(|line| line.text);
++   for said in toasts.into_iter().chain(logged) {
++      for private in ["tomorrow", "a-key", "://"] {
++         assert!(!said.contains(private), "{said}");
++      }
++   }
+ });
+ 
+-scenario!(says_when_the_message_is_in_the_target_language, |app| {
+-   google(app, "hello", "en");
++scenario!(source_language_is_sent_to_the_service, |app| {
++   app.web(
++      &format!("{TRANSLATE}?query.sourceLanguage=es&"),
++      200,
++      &Translated {
++         translation:     "hello",
++         source_language: "es",
++      },
++   );
++   app.setting("receivedInput").text("es");
+ 
+-   app.action().press(&Message::new(900).saying("hello"));
++   app.action().press(&Message::new(900).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), ["Already in English"]);
++   assert_eq!(under(app, 900).len(), 1);
+ });
+ 
+-scenario!(says_when_google_fails, |app| {
+-   app.web(TRANSLATE, 500, &());
++scenario!(deepl_without_a_key_uses_google_and_says_so, |app| {
++   google(app, "hello", "es");
++   app.setting("service").pick("deepl");
+ 
+    app.action().press(&Message::new(900).saying("hola"));
++   app.action().press(&Message::new(901).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), ["Translation failed: Google answered 500"]);
++   assert_eq!(under(app, 900).len(), 1);
++   assert_eq!(app.toasts(), [
++      "The DeepL API key is not set. Using Google Translate"
++   ]);
+ });
+ 
+-scenario!(says_already_in_a_regional_variant_of_the_target, |app| {
+-   google(app, "¡hola!", "es-419");
+-   app.setting("target").text("es");
++scenario!(deepl_translates_with_its_key, |app| {
++   app.web(DEEPL, 200, &Deepl {
++      translations: [DeeplTranslation {
++         detected_source_language: "ES",
++         text:                     "hello",
++      }],
++   });
++   app.setting("service").pick("deepl");
++   app.setting("deeplApiKey").text("key");
+ 
+    app.action().press(&Message::new(900).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), ["Already in Spanish"]);
++   assert_eq!(under(app, 900), ["hello(translated from Spanish - Dismiss)"]);
+ });
+ 
+-/// Whether the client has menus on servers and channels; phones list them in
+-/// the settings instead.
+-fn has_menus(app: &App) -> bool {
+-   !matches!(app.host(), Host::Android | Host::Ios)
+-}
++scenario!(own_messages_go_out_as_written_by_default, |app| {
++   google(app, "hello", "es");
++
++   assert_eq!(sent(app, "hola"), "hola");
++   assert!(app.fetched().is_empty());
++});
++
++scenario!(auto_translate_sends_the_translation, |app| {
++   google(app, "hello", "es");
++   app.setting("autoTranslate").switch(true);
++
++   assert_eq!(sent(app, "hola"), "hello");
++   assert_eq!(app.toasts(), [""; 0]);
++   app.setting("showAutoTranslateTooltip").switch(true);
++   assert_eq!(sent(app, "hola"), "hello");
++   assert_eq!(app.toasts(), ["Your message was translated"]);
++   app.setting("autoTranslate").switch(false);
++   assert_eq!(sent(app, "hola"), "hola");
++});
++
++scenario!(a_failed_translation_still_sends_the_message, |app| {
++   app.web(TRANSLATE, 500, &());
++   app.setting("autoTranslate").switch(true);
+ 
+-/// Presses `label` in the menu on `channel`, or on a phone edits the
+-/// Channels setting the way that row does.
+-fn on_channel(app: &App, label: &str, channel: Channel) {
+-   if !has_menus(app) {
+-      let list = if label == STOP { String::new() } else { channel.id().to_string() };
+-      app.setting("channels").text(&list);
++   assert_eq!(sent(app, "hola"), "hola");
++   assert_eq!(app.toasts(), ["Translation failed: Google answered 500"]);
++});
++
++scenario!(the_button_opens_the_window_and_other_clicks_switch, |app| {
++   if on_a_phone(app) {
+       return;
+    }
+-   let rows = app.channel_actions();
+-   let row = rows
+-      .iter()
+-      .find(|row| row.label() == label)
+-      .unwrap_or_else(|| panic!("no channel menu row {label}"));
+-   assert!(row.shown_on(channel), "{label} shows on the channel");
+-   row.press(channel);
+-}
++   google(app, "hallo", "es");
++   let button = || app.button(MountSlot::ComposerActions);
++   let on = || button().svg().is_some_and(|svg| svg.contains("status-positive"));
++   assert_eq!(button().label(), "Translate languages");
++
++   button().press();
++   assert_eq!(app.page().title(), "Translate");
++   app.page().dismiss();
++
++   assert!(!on());
++   app.pick(1);
++   button().click(OtherClick::Right);
++   assert!(on());
++   assert!(!app.page_open());
++   button().click(OtherClick::Shift);
++   assert!(!on());
++   assert!(!app.page_open());
++});
+ 
+-/// Presses `label` in the menu on `server`, or on a phone edits the Servers
+-/// setting the way that row does.
+-fn on_server(app: &App, label: &str, server: Server) {
+-   if !has_menus(app) {
+-      let list = if label == STOP { String::new() } else { server.id().to_string() };
+-      app.setting("servers").text(&list);
+-      return;
++#[test]
++fn every_language_of_a_service_is_found_again() {
++   for list in [languages::GOOGLE, languages::DEEPL, languages::KAGI] {
++      for &entry in list {
++         assert_eq!(languages::find(list, entry.0), Some(entry));
++      }
+    }
+-   let rows = app.server_actions();
+-   let row = rows
+-      .iter()
+-      .find(|row| row.label() == label)
+-      .unwrap_or_else(|| panic!("no server menu row {label}"));
+-   assert!(row.shown_on(server), "{label} shows on the server");
+-   row.press(server);
+ }
+ 
+-const TRANSLATE_NEW: &str = "Translate new messages";
+-const STOP: &str = "Stop translating new messages";
+-
+-scenario!(translates_new_messages_in_channels_picked_from_their_menu, |app| {
+-   google(app, "hello", "es");
+-   let server = app.server();
+-   let picked = server.channel();
+-   let other = server.channel();
+-   on_channel(app, TRANSLATE_NEW, picked);
++scenario!(names_the_regional_variant_it_translated_from, |app| {
++   google(app, "¡hola!", "es-419");
++   app.setting("target").text("es");
+ 
+-   app.gateway(
+-      Event::MessageCreate,
+-      &Message::new(900)
+-         .in_server(server)
+-         .in_channel(picked.id())
+-         .saying("hola"),
+-   );
+-   app.gateway(
+-      Event::MessageCreate,
+-      &Message::new(901)
+-         .in_server(server)
+-         .in_channel(other.id())
+-         .saying("hola"),
+-   );
++   app.action().press(&Message::new(900).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+-   assert_eq!(under(app, 901), Vec::<String>::new());
++   assert_eq!(under(app, 900), [
++      "¡hola!(translated from Spanish (Latin American) - Dismiss)"
++   ]);
+ });
+ 
+-scenario!(translates_new_messages_in_servers_picked_from_their_menu, |app| {
++scenario!(translates_new_messages_in_listed_channels, |app| {
+    google(app, "hello", "es");
+-   let picked = app.server();
+-   let other = app.server();
+-   on_server(app, TRANSLATE_NEW, picked);
++   app.setting("channels").text("5, 6");
+ 
+    app.gateway(
+       Event::MessageCreate,
+-      &Message::new(902)
+-         .in_server(picked)
+-         .in_channel(picked.channel().id())
+-         .saying("hola"),
++      &Message::new(900).in_channel(6).saying("hola"),
+    );
+    app.gateway(
+       Event::MessageCreate,
+-      &Message::new(905)
+-         .in_server(other)
+-         .in_channel(other.channel().id())
+-         .saying("hola"),
++      &Message::new(901).in_channel(7).saying("hola"),
+    );
+ 
+-   assert_eq!(under(app, 902), ["hello (Spanish)"]);
+-   assert_eq!(under(app, 905), Vec::<String>::new());
+-});
+-
+-scenario!(stops_translating_a_server_taken_off_from_its_menu, |app| {
+-   google(app, "hello", "es");
+-   let server = app.server();
+-   on_server(app, TRANSLATE_NEW, server);
+-   assert!(
+-      app.server_actions()
+-         .iter()
+-         .all(|row| row.label() != TRANSLATE_NEW || !row.shown_on(server)),
+-      "a picked server offers only to stop"
+-   );
+-
+-   on_server(app, STOP, server);
+-   app.gateway(
+-      Event::MessageCreate,
+-      &Message::new(906)
+-         .in_server(server)
+-         .in_channel(server.channel().id())
+-         .saying("hola"),
+-   );
+-
+-   assert_eq!(under(app, 906), Vec::<String>::new());
++   assert_eq!(under(app, 900), ["hello(translated from Spanish - Dismiss)"]);
++   assert_eq!(under(app, 901), Vec::<String>::new());
+ });
+ 
+-scenario!(stays_quiet_when_a_picked_channel_fails, |app| {
++scenario!(stays_quiet_when_a_listed_channel_fails, |app| {
+    app.web(TRANSLATE, 500, &());
+-   let server = app.server();
+-   let channel = server.channel();
+-   on_channel(app, TRANSLATE_NEW, channel);
++   app.setting("channels").text("6");
+ 
+    app.gateway(
+       Event::MessageCreate,
+-      &Message::new(900)
+-         .in_server(server)
+-         .in_channel(channel.id())
+-         .saying("hola"),
++      &Message::new(900).in_channel(6).saying("hola"),
+    );
+ 
+    assert_eq!(under(app, 900), Vec::<String>::new());
+@@ -288,7 +289,9 @@ scenario!(translates_through_kagi_with_a_token, |app| {
+ 
+    app.action().press(&Message::new(900).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), ["hi there (Español)"]);
++   assert_eq!(under(app, 900), [
++      "hi there(translated from Español - Dismiss)"
++   ]);
+ });
+ 
+ scenario!(says_when_kagi_rejects_the_token, |app| {
+@@ -296,7 +299,8 @@ scenario!(says_when_kagi_rejects_the_token, |app| {
+ 
+    app.action().press(&Message::new(900).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), [
++   assert!(under(app, 900).is_empty());
++   assert_eq!(app.toasts(), [
+       "Translation failed: Kagi rejected the session token"
+    ]);
+ });
+@@ -307,7 +311,7 @@ scenario!(uses_google_once_kagi_runs_out_of_quota, |app| {
+ 
+    app.action().press(&Message::new(900).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
++   assert_eq!(under(app, 900), ["hello(translated from Spanish - Dismiss)"]);
+ });
+ 
+ scenario!(uses_google_for_kagi_without_a_token, |app| {
+@@ -316,72 +320,24 @@ scenario!(uses_google_for_kagi_without_a_token, |app| {
+ 
+    app.action().press(&Message::new(900).saying("hola"));
+ 
+-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+-});
+-
+-scenario!(leaves_new_messages_when_kagi_has_no_token, |app| {
+-   app.setting("service").pick("kagi");
+-   let server = app.server();
+-   on_server(app, TRANSLATE_NEW, server);
+-   google(app, "hello", "es");
+-
+-   app.gateway(
+-      Event::MessageCreate,
+-      &Message::new(903)
+-         .in_server(server)
+-         .in_channel(server.channel().id())
+-         .saying("hola"),
+-   );
+-
+-   assert_eq!(under(app, 903), Vec::<String>::new());
++   assert_eq!(under(app, 900), ["hello(translated from Spanish - Dismiss)"]);
+ });
+ 
+-scenario!(leaves_new_messages_once_kagi_runs_out_of_quota, |app| {
+-   kagi(app, 429);
++scenario!(a_button_over_messages_is_there_once, |app| {
+    google(app, "hello", "es");
+-   let server = app.server();
+-   let channel = server.channel();
+-   on_channel(app, TRANSLATE_NEW, channel);
+-
+-   app.gateway(
+-      Event::MessageCreate,
+-      &Message::new(904)
+-         .in_server(server)
+-         .in_channel(channel.id())
+-         .saying("hola"),
+-   );
+-
+-   assert_eq!(under(app, 904), Vec::<String>::new());
+-});
+-
+-// The menus and the Channels setting edit one list: a channel picked from its
+-// menu stops when the setting is cleared, and a typed one shows Stop.
+-scenario!(menus_and_the_setting_edit_the_same_list, |app| {
+-   google(app, "hello", "es");
+-   let server = app.server();
+-   let menu = server.channel();
+-   let typed = server.channel();
+-   on_channel(app, TRANSLATE_NEW, menu);
+-   app.setting("channels").text(&typed.id().to_string());
+-   if has_menus(app) {
+-      assert!(
+-         app.channel_actions()
+-            .iter()
+-            .any(|row| row.label() == STOP && row.shown_on(typed)),
+-         "a typed channel offers to stop"
+-      );
+-   }
+-
+-   for (id, channel) in [(907, menu), (908, typed)] {
+-      app.gateway(
+-         Event::MessageCreate,
+-         &Message::new(id)
+-            .in_server(server)
+-            .in_channel(channel.id())
+-            .saying("hola"),
+-      );
++   let labels = |app: &App| {
++      app.message_buttons()
++         .iter()
++         .map(|button| button.label().to_owned())
++         .collect::<Vec<_>>()
++   };
++   match app.host() {
++      Host::Windows | Host::Android | Host::Ios => assert_eq!(labels(app), [""; 0]),
++      _ => {
++         assert_eq!(labels(app), ["Translate"]);
++         let message = Message::new(900).saying("hola");
++         app.message_buttons()[0].press(&message);
++         assert_eq!(under(app, 900).len(), 1);
++      },
+    }
+-
+-   assert_eq!(under(app, 907), Vec::<String>::new(), "the setting replaced the list");
+-   assert_eq!(under(app, 908), ["hello (Spanish)"]);
+ });
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index eebdb480..aace511f 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -236,6 +236,12 @@ impl RenderedAccessory {
+                ..Self::default()
+             }
+          },
++         Decoration::MessageNote => {
++            Self {
++               note: note_of(rendered, message_id),
++               ..Self::from_wasm(rendered, Side::Start)
++            }
++         },
+          _ => {
+             Self {
+                header: match decoration {
+@@ -273,6 +279,21 @@ impl RenderedAccessory {
+    }
+ }
+ 
++fn note_of(rendered: &Rendered, message_id: u64) -> Option<gpui::note::Note> {
++   let (first, tail) = rendered.pieces.split_first()?;
++   Some(gpui::note::Note {
++      icon: first
++         .icons
++         .first()
++         .and_then(|glyph| crate::icons::register(glyph.frames.first()?)),
++      body: crate::markup::prepare(&first.text, message_id)?,
++      tail: tail
++         .iter()
++         .map(|piece| (piece.text.clone(), marked(piece, Glyph::PRESS)))
++         .collect(),
++   })
++}
++
+ /// `glyph`'s frames registered for drawing, or `None` when none is drawable.
+ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
+    /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index 42a5e41f..cce978d2 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -268,7 +268,10 @@ pub mod buttons {
+    };
+    use phoenix_runtime::wasm::{
+       OWNED,
+-      imports,
++      imports::{
++         self,
++         OtherClick,
++      },
+    };
+ 
+    /// A plugin button as the render draws it: its icon, else its label, in
+@@ -1157,12 +1160,16 @@ pub mod buttons {
+       const POSITION_ABSOLUTE: u8 = 1;
+       let size = gpui_rems(ICON_REMS);
+       let mut icon = svg_any(path, size, color)?;
+-      let Some(mark) = crate::icons::mark(path) else {
++      let Some((mark, part)) = crate::icons::mark(path) else {
+          return Some(icon);
+       };
+-      let danger = crate::mana_theme::read_token("status-danger")
+-         .unwrap_or_else(|| crate::mana_theme::sunbird_palette().danger);
+-      let mut mark = svg_any(mark, size, crate::mana_theme::color_to_hsla(danger, None))?;
++      let palette = crate::mana_theme::sunbird_palette();
++      let (token, fallback) = match mark {
++         crate::icons::Mark::Danger => ("status-danger", palette.danger),
++         crate::icons::Mark::Positive => ("status-positive", palette.positive),
++      };
++      let color = crate::mana_theme::read_token(token).unwrap_or(fallback);
++      let mut mark = svg_any(part, size, crate::mana_theme::color_to_hsla(color, None))?;
+       let mut over = raw_div()?;
+       style_div(&mut over, |s| {
+          s.set(s.at.position, POSITION_ABSOLUTE);
+@@ -1221,7 +1228,7 @@ pub mod buttons {
+    /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+    unsafe fn place_press(
+       data: *const u8,
+-      _event: *mut u8,
++      event: *mut u8,
+       phase: u8,
+       hitbox: *const c_void,
+       window: *const c_void,
+@@ -1232,7 +1239,10 @@ pub mod buttons {
+             && modal::hovered(hitbox, window)
+             && let Some((id, channel)) = placed(data as u64)
+          {
+-            let _ = worker().send((id, Some(channel)));
++            // SAFETY: GPUI passes the live `MouseDownEvent`.
++            for press in unsafe { clicks_of(event) } {
++               let _ = worker().send((id, Some(channel), press));
++            }
+          }
+       });
+    }
+@@ -1259,7 +1269,7 @@ pub mod buttons {
+             if crate::gif_picker::holds(id) {
+                crate::gpui_shortcuts::press_after_input(&[b"g"]);
+             }
+-            let _ = worker().send((id, None));
++            let _ = worker().send((id, chat, None));
+          }
+       });
+    }
+@@ -1390,10 +1400,30 @@ pub mod buttons {
+       // SAFETY: GPUI passes a pointer to the `u64` payload of the `Rc` that
+       // `build_raw_button` allocated.
+       let id = unsafe { *id };
+-      let _ = worker().send((id, None));
++      let _ = worker().send((id, None, None));
++   }
++
++   /// # Safety
++   ///
++   /// `event` is the live `MouseDownEvent` GPUI handed a listener.
++   #[cfg(windows)]
++   unsafe fn clicks_of(event: *const u8) -> Vec<Option<OtherClick>> {
++      use crate::os::DesktopOs as _;
++      // SAFETY: the caller's guarantee.
++      match unsafe { crate::double_click::button_of(event) } {
++         crate::double_click::RIGHT => vec![Some(OtherClick::Right)],
++         crate::double_click::MIDDLE => vec![Some(OtherClick::Middle)],
++         _ if crate::os::Os::tap_modifiers().shift => vec![Some(OtherClick::Shift), None],
++         _ => vec![None],
++      }
++   }
++
++   #[cfg(not(windows))]
++   unsafe fn clicks_of(_event: *const u8) -> [Option<OtherClick>; 1] {
++      [None]
+    }
+ 
+-   type Pressed = (u64, Option<u64>);
++   type Pressed = (u64, Option<u64>, Option<OtherClick>);
+ 
+    fn worker() -> &'static mpsc::Sender<Pressed> {
+       static WORKER: OnceLock<mpsc::Sender<Pressed>> = OnceLock::new();
+@@ -1402,8 +1432,13 @@ pub mod buttons {
+          let _ = std::thread::Builder::new()
+             .name("sunbird-composer".to_owned())
+             .spawn(move || {
+-               while let Ok((id, channel)) = rx.recv() {
+-                  if id & OWNED != 0 {
++               while let Ok((id, channel, click)) = rx.recv() {
++                  crate::gif_picker::note_press(id, channel);
++                  if let Some(click) = click {
++                     if id & OWNED != 0 {
++                        imports::clicked(id, click, channel);
++                     }
++                  } else if id & OWNED != 0 {
+                      imports::pressed(id, channel);
+                   } else if let Some(engine) = phoenix_runtime::engine() {
+                      js::ui::press_composer_button(&engine, id);
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 83b99761..a978db20 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -637,11 +637,14 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
+                };
+                match (owner, message) {
+                   (Some(Owner::Wasm { action, child }), Some((id, channel))) => {
+-                     phoenix_runtime::wasm_action_press(
+-                        action,
+-                        child,
+-                        &message_json(id, channel),
+-                     );
++                     let json = message_json(id, channel);
++                     #[cfg(windows)]
++                     let json = if channel != 0 && follows_copy_text(action) {
++                        with_selection(json, id)
++                     } else {
++                        json
++                     };
++                     phoenix_runtime::wasm_action_press(action, child, &json);
+                   },
+                   (Some(Owner::Wasm { action, child }), None) => {
+                      phoenix_runtime::wasm_menu_press(
+@@ -765,6 +768,33 @@ pub fn press(token: u64) {
+    }
+ }
+ 
++#[cfg(windows)]
++static SELECTED: Mutex<Option<(u64, String)>> = Mutex::new(None);
++
++#[cfg(windows)]
++fn with_selection(json: String, id: u64) -> String {
++   let selected = SELECTED
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .as_ref()
++      .filter(|(held, _)| *held == id)
++      .map(|(_, text)| text.clone());
++   match selected {
++      Some(text) => with_content(&json, text),
++      None => json,
++   }
++}
++
++fn with_content(json: &str, text: String) -> String {
++   match serde_json::from_str::<serde_json::Value>(json) {
++      Ok(serde_json::Value::Object(mut message)) => {
++         message.insert("content".to_owned(), text.into());
++         serde_json::Value::Object(message).to_string()
++      },
++      _ => json.to_owned(),
++   }
++}
++
+ /// A plugin's button in the toolbar over a message.
+ #[cfg(x86_desktop)]
+ pub struct ToolbarButton {
+@@ -789,6 +819,7 @@ pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
+    let target = Target::Message {
+       id:      message,
+       channel: crate::rows::channel(message).unwrap_or_default(),
++      clicked: 0,
+    };
+    actions
+       .iter()
+@@ -1100,7 +1131,14 @@ unsafe extern "C" fn build_context_menu_detour(
+       return sret;
+    };
+    // SAFETY: forwards all arguments verbatim to the original menu builder.
++   #[cfg(windows)]
++   crate::link_open::menu_begins();
+    let out = unsafe { orig_build(sret, input, a2, a3, s0, s1, s2, s3) };
++   #[cfg(windows)]
++   {
++      *SELECTED.lock().unwrap_or_else(PoisonError::into_inner) =
++         crate::link_open::menu_selection().map(|text| (message_id, text));
++   }
+ 
+    if !sret.is_null()
+       && let Some(press) = double_click::take_press(message_id)
+@@ -2387,18 +2425,7 @@ fn add_composer_rows(syms: &MenuSymbols, rc: *mut usize) {
+    if counts != [1, 1] || unsafe { (*vec).ptr.is_null() || before > (*vec).cap } {
+       return;
+    }
+-   let size = syms.layout.size;
+-   let after = syms
+-      .id_offset
+-      .and_then(|id_at| {
+-         let items = unsafe { std::slice::from_raw_parts((*vec).ptr.cast::<u8>(), before * size) };
+-         items.chunks_exact(size).position(|item| {
+-            item.get(id_at).map(|&len| usize::from(len)) == Some(COMPOSER_AFTER.len())
+-               && item.get(id_at + 1..id_at + 1 + COMPOSER_AFTER.len())
+-                  == Some(COMPOSER_AFTER.as_bytes())
+-         })
+-      })
+-      .map_or(before, |at| at + 1);
++   let after = row_at(syms, vec, COMPOSER_AFTER.as_bytes()).map_or(before, |at| at + 1);
+    let rows = COMPOSER_ROWS
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+@@ -2408,16 +2435,7 @@ fn add_composer_rows(syms: &MenuSymbols, rc: *mut usize) {
+          unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
+       }
+    }
+-   unsafe {
+-      let len = (*vec).len;
+-      if after < before && len > before {
+-         std::slice::from_raw_parts_mut(
+-            (*vec).ptr.cast::<u8>().add(after * size),
+-            (len - after) * size,
+-         )
+-         .rotate_right((len - before) * size);
+-      }
+-   }
++   unsafe { rows_to(syms.layout.size, vec, before, after) };
+ }
+ 
+ unsafe extern "C" fn composer_row_callback(
+@@ -3103,6 +3121,26 @@ mod tests {
+       ]);
+    }
+ 
++   #[test]
++   fn a_row_is_found_by_its_whole_id() {
++      let mut items = [0_u8; 48];
++      items[4..14].copy_from_slice(b"\x09copy-link");
++      items[20..30].copy_from_slice(b"\x09copy-text");
++      items[36..41].copy_from_slice(b"\x04copy");
++      assert_eq!(named_row(&items, 16, 4, b"copy-text"), Some(1));
++      assert_eq!(named_row(&items, 16, 4, b"copy"), Some(2));
++      assert_eq!(named_row(&items, 16, 4, b"cop"), None);
++   }
++
++   #[test]
++   fn selected_text_takes_the_place_of_the_content() {
++      let json = with_content(r#"{"id":"1","content":"all of it"}"#, "all".to_owned());
++      let message = serde_json::from_str::<serde_json::Value>(&json).expect("it stays JSON");
++      assert_eq!(message["content"], "all");
++      assert_eq!(message["id"], "1");
++      assert_eq!(with_content("gone", "all".to_owned()), "gone");
++   }
++
+    #[test]
+             place:       None,
+    fn rebuilding_a_large_menu_keeps_its_parent_and_switching_servers_expires_it() {
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index 179a56e6..3961fe6d 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -684,6 +684,14 @@ pub mod pane {
+    }
+ }
+ 
++/// # Safety
++/// `event` is the live `MouseDownEvent` GPUI handed a listener.
++#[cfg(windows)]
++pub const unsafe fn button_of(event: *const u8) -> u8 {
++   // SAFETY: the caller's guarantee.
++   unsafe { event.add(BUTTON).read() }
++}
++
+ /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`. The
+ /// capture phase reaches this wrapper before the row's own bubble listener,
+ /// which opens the menu on a right press.
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index c8afa6d7..0b2cf66d 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -47,6 +47,7 @@ mod chrome;
+ mod general;
+ pub mod hosted;
+ mod markup;
++pub mod note;
+ pub mod modules;
+ mod page;
+ pub mod plugin_page;
+@@ -2425,6 +2426,10 @@ pub fn wrap_with_accessories(
+          owner,
+       } in lines
+       {
++         if let Some(note) = note {
++            acc_box = b.push_div(acc_box, note::draw(&b, note, message));
++            continue;
++         }
+          if let Some(markup) = markup {
+             let drawn = markup::draw(&b, markup, message, color.map(argb_to_hsla));
+             acc_box = b.push_decoration(acc_box, drawn, *owner);
+diff --git a/crates/runtime-desktop/src/gpui/markup.rs b/crates/runtime-desktop/src/gpui/markup.rs
+index ffaebfbc..199f7545 100644
+--- a/crates/runtime-desktop/src/gpui/markup.rs
++++ b/crates/runtime-desktop/src/gpui/markup.rs
+@@ -43,15 +43,15 @@ use crate::markup::{
+ const MONO_FONT: &str = "gg sans mono";
+ const FLEX_WRAP: u8 = 1;
+ const ALIGN_CENTER: u8 = 4;
+-const WHITE_SPACE_NOWRAP: u8 = 1;
++pub(super) const WHITE_SPACE_NOWRAP: u8 = 1;
+ /// `FontStyle::Italic`.
+-const ITALIC: u8 = 1;
++pub(super) const ITALIC: u8 = 1;
+ const BOLD: f32 = 700.0;
+ const MEDIUM: f32 = 500.0;
+ 
+ /// Discord's message text, in pixels.
+-const TEXT_PX: f32 = 16.0;
+-const LINE_PX: f32 = 22.0;
++pub(super) const TEXT_PX: f32 = 16.0;
++pub(super) const LINE_PX: f32 = 22.0;
+ /// Emojis in a line of text, and alone in a message.
+ const EMOJI_PX: f32 = 22.0;
+ const JUMBO_PX: f32 = 48.0;
+@@ -130,6 +130,8 @@ struct Painter<'a> {
+    palette: Palette,
+    message: u64,
+    base:    [f32; 4],
++   scale:   f32,
++   marks:   Marks,
+ }
+ 
+ /// `prepared` as a column of lines, its text in `base` (or Discord's muted
+@@ -141,44 +143,64 @@ pub(super) fn draw(
+    base: Option<[f32; 4]>,
+ ) -> RawDiv {
+    let palette = crate::markup::palette();
+-   let painter = Painter {
++   Painter {
+       b,
+       palette,
+       message,
+       base: base.unwrap_or(palette.muted),
+-   };
+-   let mut column = b.v_stack(2.0);
+-   let mut quote: Option<RawDiv> = None;
+-   let jumbo = prepared.markup.jumbo;
+-   for (at, block) in prepared.markup.blocks.iter().enumerate() {
+-      let (drawn, quoted) = match block {
+-         Block::Line(line) => (painter.line(prepared, line, at, jumbo), line.quote),
+-         Block::Code { text, quote } => (painter.code_block(text), *quote),
+-      };
+-      let Some(drawn) = drawn else {
+-         continue;
+-      };
+-      if quoted {
+-         let bar = quote.take().unwrap_or_else(|| painter.quote_bar());
+-         quote = Some(b.push_div(bar, drawn));
+-         continue;
+-      }
+-      if let Some(bar) = quote.take() {
+-         column = b.push_div(column, bar);
+-      }
+-      column = b.push_div(column, drawn);
++      scale: UNDER,
++      marks: Marks::NONE,
+    }
+-   if let Some(bar) = quote {
+-      column = b.push_div(column, bar);
++   .column(prepared)
++}
++
++pub(super) fn draw_note(b: &Builder, prepared: &Prepared, message: u64) -> RawDiv {
++   let palette = crate::markup::palette();
++   Painter {
++      b,
++      palette,
++      message,
++      base: palette.muted,
++      scale: 1.0,
++      marks: Marks::ITALIC,
+    }
+-   column
++   .column(prepared)
+ }
+ 
+ impl Painter<'_> {
++   fn column(&self, prepared: &Prepared) -> RawDiv {
++      let b = self.b;
++      let mut column = b.v_stack(2.0);
++      let mut quote: Option<RawDiv> = None;
++      let jumbo = prepared.markup.jumbo;
++      for (at, block) in prepared.markup.blocks.iter().enumerate() {
++         let (drawn, quoted) = match block {
++            Block::Line(line) => (self.line(prepared, line, at, jumbo), line.quote),
++            Block::Code { text, quote } => (self.code_block(text), *quote),
++         };
++         let Some(drawn) = drawn else {
++            continue;
++         };
++         if quoted {
++            let bar = quote.take().unwrap_or_else(|| self.quote_bar());
++            quote = Some(b.push_div(bar, drawn));
++            continue;
++         }
++         if let Some(bar) = quote.take() {
++            column = b.push_div(column, bar);
++         }
++         column = b.push_div(column, drawn);
++      }
++      if let Some(bar) = quote {
++         column = b.push_div(column, bar);
++      }
++      column
++   }
++
+    /// `px` of message-sized markup encoded at the size it is drawn under a
+    /// message.
+    fn size(&self, px: f32) -> u64 {
+-      (self.b.size)(px * UNDER)
++      (self.b.size)(px * self.scale)
+    }
+ 
+    fn quote_bar(&self) -> RawDiv {
+@@ -218,7 +240,10 @@ impl Painter<'_> {
+ 
+    fn line(&self, prepared: &Prepared, line: &Line, at: usize, jumbo: bool) -> Option<RawDiv> {
+       let b = self.b;
+-      let mut look = Look::base(self.base);
++      let mut look = Look {
++         marks: self.marks,
++         ..Look::base(self.base)
++      };
+       match line.kind {
+          LineKind::Heading(level) => {
+             look.px = match level {
+diff --git a/crates/runtime-desktop/src/gpui/note.rs b/crates/runtime-desktop/src/gpui/note.rs
+new file mode 100644
+index 00000000..5f91f2d9
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/note.rs
+@@ -0,0 +1,128 @@
++use std::{
++   ptr,
++   sync::Arc,
++};
++
++use super::{
++   Builder,
++   CURSOR_POINTING_HAND,
++   RawDiv,
++   RcFnVtbl,
++   markup::{
++      self,
++      ITALIC,
++      LINE_PX,
++      TEXT_PX,
++      WHITE_SPACE_NOWRAP,
++   },
++};
++use crate::markup::Prepared;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Note {
++   pub icon: Option<&'static str>,
++   pub body: Arc<Prepared>,
++   pub tail: Vec<(String, bool)>,
++}
++
++const ICON_PX: f32 = 16.0;
++const FLEX: u8 = 1;
++const FLEX_START: u8 = 2;
++
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const std::ffi::c_void);
++
++pub(super) fn draw(b: &Builder, note: &Note, message: u64) -> RawDiv {
++   let palette = crate::markup::palette();
++   let mut first = b.raw_div();
++   b.style_div(&mut first, |s| {
++      s.set(s.at.display, FLEX);
++      s.set(s.at.align_items, FLEX_START);
++      s.lengths(&s.at.gap, (b.size)(4.0));
++   });
++   if let Some(mut icon) = note
++      .icon
++      .and_then(|path| super::svg_any(path, (b.size)(ICON_PX), palette.muted))
++   {
++      let mut holder = b.raw_div();
++      b.style_div(&mut holder, |s| {
++         s.float(s.at.flex_shrink, 0.0);
++         s.length(s.at.padding[0], (b.size)((LINE_PX - ICON_PX) / 2.0));
++      });
++      if b.push_any(&mut holder, &mut icon) {
++         first = b.push_div(first, holder);
++      }
++   }
++   let body = super::modules::shrink(b, markup::draw_note(b, &note.body, message));
++   first = b.push_div(first, body);
++
++   let mut tail = b.raw_div();
++   b.style_div(&mut tail, |s| {
++      s.set(s.at.display, FLEX);
++      s.length(s.at.font_size, (b.size)(TEXT_PX));
++      s.length(s.at.line_height, (b.size)(LINE_PX));
++      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
++      s.hsla(s.at.text_color, palette.muted);
++      if let Some(field) = s.at.font_style {
++         s.set(field, ITALIC);
++      }
++   });
++   for (at, (text, pressable)) in note.tail.iter().enumerate() {
++      let Some(mut text) = super::str_to_any(text) else {
++         continue;
++      };
++      let mut piece = b.raw_div();
++      b.push_any(&mut piece, &mut text);
++      if *pressable {
++         b.style_div(&mut piece, |s| {
++            s.hsla(s.at.text_color, palette.link);
++            s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
++         });
++         #[cfg(windows)]
++         super::hover_style(
++            &mut piece,
++            &format!("plumecord-note-{message:x}-{at}"),
++            |s| {
++               if let Some(line) = s.at.underline {
++                  s.text_line(line, 1.0);
++               }
++            },
++         );
++         #[cfg(not(windows))]
++         let _ = at;
++         let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(message).unwrap_or(1));
++         crate::modal::listen_mouse_down(&mut piece, data, &PRESS);
++      }
++      tail = b.push_div(tail, piece);
++   }
++
++   let mut note = b.v_stack(0.0);
++   b.style_div(&mut note, |s| s.length(s.at.padding[0], (b.size)(8.0)));
++   note = b.push_div(note, first);
++   b.push_div(note, tail)
++}
++
++/// Rust ABI like the `Fn::call` slot it fills, see `gpui::element_press`.
++unsafe fn press(
++   data: *const u8,
++   event: *mut u8,
++   phase: u8,
++   hitbox: *const std::ffi::c_void,
++   window: *const std::ffi::c_void,
++   _app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase != crate::modal::PHASE_BUBBLE
++         || !crate::modal::hovered(hitbox, window)
++         || !unsafe { crate::double_click::is_left(event) }
++      {
++         return;
++      }
++      let message = data.addr() as u64;
++      let pressed = std::thread::Builder::new()
++         .name("sunbird-note".to_owned())
++         .spawn(move || phoenix_runtime::wasm_note_pressed(message));
++      if let Err(err) = pressed {
++         log::warn!("note: {err}");
++      }
++   });
++}
+diff --git a/crates/runtime-desktop/src/icons.rs b/crates/runtime-desktop/src/icons.rs
+index 5d151acf..ed21c49c 100644
+--- a/crates/runtime-desktop/src/icons.rs
++++ b/crates/runtime-desktop/src/icons.rs
+@@ -70,7 +70,7 @@ static ORIG_LOAD: OnceLock<AssetLoadFn> = OnceLock::new();
+ /// SVG source by asset path.
+ type Icons = HashMap<&'static str, Box<[u8]>>;
+ 
+-static MARKS: LazyLock<RwLock<HashMap<&'static str, &'static str>>> =
++static MARKS: LazyLock<RwLock<HashMap<&'static str, (Mark, &'static str)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+ 
+ static ICONS: LazyLock<RwLock<Icons>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+@@ -90,14 +90,14 @@ pub fn register(svg: &str) -> Option<&'static str> {
+    if !ready() || svg.is_empty() || svg.len() > MAX_SVG || !svg.contains("<svg") || loads(svg) {
+       return None;
+    }
+-   let Some((rest, marked)) = parts(svg) else {
++   let Some((rest, mark, marked)) = parts(svg) else {
+       return file(svg);
+    };
+    let (rest, marked) = (file(&rest)?, file(&marked)?);
+    MARKS
+       .write()
+       .unwrap_or_else(PoisonError::into_inner)
+-      .insert(rest, marked);
++      .insert(rest, (mark, marked));
+    Some(rest)
+ }
+ 
+@@ -112,21 +112,24 @@ pub fn loads(svg: &str) -> bool {
+    })
+ }
+ 
+-pub fn mark(path: &str) -> Option<&'static str> {
++pub fn mark(path: &str) -> Option<(Mark, &'static str)> {
+    MARKS.read().ok()?.get(path).copied()
+ }
+ 
+-fn parts(svg: &str) -> Option<(String, String)> {
+-   let color = svg.find(DANGER)?;
++fn parts(svg: &str) -> Option<(String, Mark, String)> {
++   let (mark, fill, color) = [(Mark::Danger, DANGER), (Mark::Positive, POSITIVE)]
++      .into_iter()
++      .find_map(|(mark, fill)| Some((mark, fill, svg.find(fill)?)))?;
+    let from = svg[..color].rfind('<')?;
+    let to = color + svg[color..].find("/>")? + "/>".len();
+    let open = svg.find("<svg")?;
+    let head = &svg[open..=open + svg[open..].find('>')?];
+    Some((
+       format!("{}{}", &svg[..from], &svg[to..]),
++      mark,
+       format!(
+          "{head}{}</svg>",
+-         svg[from..to].replace(DANGER, r##"fill="#000""##)
++         svg[from..to].replace(fill, r##"fill="#000""##)
+       ),
+    ))
+ }
+@@ -418,8 +421,11 @@ fn copy_icon(path: &str) -> Option<Loaded> {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use super::parts;
++   use super::{
++      Mark,
+       loads,
++      parts,
++   };
+ 
+    #[test]
+    fn an_icon_brings_in_no_picture() {
+@@ -440,10 +446,11 @@ mod tests {
+    #[test]
+    fn a_marked_element_is_drawn_apart() {
+       let svg = r#"<svg viewBox="0 0 24 24"><path d="A"/><path fill="var(--status-danger)" d="B"/></svg>"#;
+-      let (rest, mark) = parts(svg).expect("one element is marked");
++      let (rest, mark, part) = parts(svg).expect("one element is marked");
++      assert_eq!(mark, Mark::Danger);
+       assert_eq!(rest, r#"<svg viewBox="0 0 24 24"><path d="A"/></svg>"#);
+       assert_eq!(
+-         mark,
++         part,
+          r##"<svg viewBox="0 0 24 24"><path fill="#000" d="B"/></svg>"##
+       );
+       assert!(parts(&rest).is_none());
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 40693c19..4cb4af75 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -2467,6 +2467,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
+       | Decoration::MessageMark
+       | Decoration::TimeoutTooltip
+       | Decoration::MessageContentMarkup
++      | Decoration::MessageNote
+       | Decoration::MessageText
+       | Decoration::MessageRow
+       | Decoration::MessageToolbar
+diff --git a/crates/runtime-desktop/src/link_open.rs b/crates/runtime-desktop/src/link_open.rs
+index c3616e4f..cdb0009d 100644
+--- a/crates/runtime-desktop/src/link_open.rs
++++ b/crates/runtime-desktop/src/link_open.rs
+@@ -1,3 +1,26 @@
++const LONGEST_SELECTION: usize = 16_000;
++   static IN_MENU: Cell<bool> = const { Cell::new(false) };
++   static SELECTED: Cell<Option<String>> = const { Cell::new(None) };
++pub fn menu_begins() {
++   IN_MENU.set(true);
++   SELECTED.take();
++}
++
++pub fn menu_selection() -> Option<String> {
++   IN_MENU.set(false);
++   SELECTED.take()
++}
++
++   // SAFETY: the caller's live `&str`.
++   unsafe { lent(text, len, LONGEST) }
++}
++
++unsafe fn lent<'text>(text: *const u8, len: usize, longest: usize) -> Option<&'text str> {
++   if text.is_null() || len == 0 || len > longest {
++   if IN_MENU.get() {
++      // SAFETY: Discord lends the selected text to this call.
++      SELECTED.set(unsafe { lent(text, len, LONGEST_SELECTION) }.map(str::to_owned));
++   }
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+ 
+       let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index 87545383..d6f9156a 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -304,6 +304,7 @@ impl Observed {
+                &later.path,
+                &later.body,
+             )
++            .unwrap_or_else(Waiting::as_it_is)
+          },
+       }
+    }
+@@ -526,13 +527,80 @@ impl Later {
+          }
+          slot.action.take()?
+       };
+-      Some(crate::after_js_hooks(
+-         js,
+-         &self.wasm,
+-         &self.method,
+-         &self.path,
+-         &self.body,
+-      ))
++      match crate::after_js_hooks(js, &self.wasm, &self.method, &self.path, &self.body) {
++         Ok(action) => Some(action),
++         Err(waiting) => {
++            match ask_again(waiting, &self.method, &self.path) {
++               Observed::Now(action) => Some(action),
++               Observed::Later(later) => self.next.get_or_init(|| Box::new(later)).poll(waker),
++            }
++         },
++      }
++   }
++}
++
++pub const ASK_AGAIN: &str = "sunbird:ask-again";
++const ASK_EVERY: Duration = Duration::from_millis(40);
++const ASK_FOR: Duration = Duration::from_secs(15);
++
++pub struct Waiting {
++   pub hooks:   Vec<u64>,
++   pub body:    Vec<u8>,
++   pub changed: bool,
++}
++
++impl Waiting {
++   fn as_it_is(self) -> RequestAction {
++      if self.changed { RequestAction::Replace(self.body) } else { RequestAction::Pass }
++   }
++}
++
++fn ask_again(mut waiting: Waiting, method: &str, path: &str) -> Observed {
++   let verdict = Arc::new(Verdict::default());
++   let later = Later {
++      verdict: Arc::clone(&verdict),
++      wasm:    Vec::new(),
++      method:  method.to_owned(),
++      path:    path.to_owned(),
++      body:    Vec::new(),
++      next:    OnceLock::new(),
++   };
++   let (method, path) = (method.to_owned(), path.to_owned());
++   let asking = thread::Builder::new()
++      .name("sunbird-ask-again".to_owned())
++      .spawn(move || {
++         let mut since = Instant::now();
++         while verdict.waiting() {
++            thread::sleep(ASK_EVERY);
++            let Waiting { hooks, body, .. } = &waiting;
++            match crate::after_js_hooks(RequestAction::Pass, hooks, &method, &path, body) {
++               Ok(RequestAction::Pass) => {
++                  verdict.settle(waiting.as_it_is());
++                  break;
++               },
++               Ok(action) => verdict.settle(action),
++               Err(next) if next.hooks.len() < waiting.hooks.len() => {
++                  since = Instant::now();
++                  waiting = Waiting {
++                     changed: next.changed || waiting.changed,
++                     ..next
++                  };
++               },
++               Err(_) if since.elapsed() >= ASK_FOR => {
++                  log::warn!("discord: a plugin took too long over a request, it goes out without");
++                  since = Instant::now();
++                  waiting.hooks.remove(0);
++               },
++               Err(_) => {},
++            }
++         }
++      });
++   match asking {
++      Ok(_) => Observed::Later(later),
++      Err(err) => {
++         log::warn!("discord: no thread to wait on a plugin: {err}");
++         Observed::Now(RequestAction::Pass)
++      },
+    }
+ }
+ 
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index edbd7a47..c473f373 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -625,17 +625,23 @@ fn after_js_hooks(
+    method: &str,
+    path: &str,
+    body: &[u8],
+-) -> discord::RequestAction {
++) -> Result<discord::RequestAction, discord::Waiting> {
+    if !wasm.is_empty() {
+-      return match js {
++      return Ok(match js {
+          answered @ (discord::RequestAction::Drop | discord::RequestAction::Respond { .. }) => {
+             answered
+          },
+-         discord::RequestAction::Pass => wasm::imports::intercept_request(wasm, method, path, body),
++         discord::RequestAction::Pass => wasm::imports::intercept_request(wasm, method, path, body)?,
+          discord::RequestAction::Replace(body) => {
+             match wasm::imports::intercept_request(wasm, method, path, &body) {
+-               discord::RequestAction::Pass => discord::RequestAction::Replace(body),
+-               other => other,
++               Ok(discord::RequestAction::Pass) => discord::RequestAction::Replace(body),
++               Ok(other) => other,
++               Err(waiting) => {
++                  return Err(discord::Waiting {
++                     changed: true,
++                     ..waiting
++                  });
++               },
+             }
+          },
+          // The wasm hooks matched the path Phoenix asked for, and see the one
+@@ -655,7 +661,7 @@ fn after_js_hooks(
+          },
+       });
+    }
+-   js
++   Ok(js)
+ }
+ 
+ /// Runs matching `phoenix.discord.onResponse` hooks (sync or async) on an
+@@ -906,6 +912,10 @@ pub fn wasm_button_pressed(id: u64) {
+    wasm::imports::pressed(id, None);
+ }
+ 
++pub fn wasm_note_pressed(message: u64) {
++   wasm::decorations::note_pressed(message);
++}
++
+ #[must_use]
+ pub fn wasm_button_of(id: u64) -> Option<(String, u32)> {
+    wasm::imports::button_of_id(id)
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index d5c362a8..a454431f 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -780,6 +780,10 @@ pub struct Glyph {
+    pub uri:      Option<String>,
+ }
+ 
++impl Glyph {
++   pub const PRESS: &'static str = "sunbird:press";
++}
++
+ /// One run of what a wasm decorator drew. Colors are 32-bit ARGB.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Piece {
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 633a7785..a3b41912 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -72,6 +72,7 @@ use crate::{
+    discord::{
+       Authorization,
+       RequestAction,
++      Waiting,
+    },
+    gateway::{
+       Applied,
+@@ -459,7 +460,10 @@ impl Guest {
+    }
+ }
+ 
++const OWN_SETTING: &str = "setting:";
++const SETTLED: &str = "sunbird:settled";
+ const PASTES_GIFS: &str = "sunbird:gif-paste";
++
+ impl storage::Host for Guest {
+    fn get(&mut self, key: String) -> Option<String> {
+       if let Some(call) = crate::voice::answer(&key) {
+@@ -508,6 +512,13 @@ impl storage::Host for Guest {
+       if lock(&self.plugin.stored).last_read == LastRead::Failed {
+          return Err(storage::StorageError::Disk);
+       }
++      if let Some(setting) = key.strip_prefix(OWN_SETTING) {
++         let value = serde_json::from_str::<Chosen>(&json)
++            .map_err(|_| storage::StorageError::BadJson)?;
++         let (plugin, setting) = (self.plugin.name.clone(), setting.to_owned());
++         crate::wasm::session::detach(move || crate::set_setting(&plugin, &setting, value));
++         return Ok(());
++      }
+       let value = RawValue::from_string(json).map_err(|_| storage::StorageError::BadJson)?;
+       self.with_stored(|values| values.insert(key, value))?;
+       self.plugin.with_stored(|values| values.insert(key, value.into()))?;
+@@ -2397,11 +2408,12 @@ fn ask_hooks(
+       .filter(|watch| {
+          matched.contains(&watch.id) && watch.writes && endpoint::is(&watch.endpoint, path)
+       })
+-      .map(|watch| (watch.session.clone(), watch.tag))
++      .map(|watch| (watch.id, watch.session.clone(), watch.tag))
+       .collect::<Vec<_>>();
++   let ids = watches.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+    let mut current = body.to_vec();
+    let mut changed = false;
+-   for (session, tag) in watches {
++   for (at, (_, session, tag)) in watches.into_iter().enumerate() {
+       let Some(session) = session.upgrade() else {
+          continue;
+       };
+@@ -4455,6 +4467,22 @@ pub fn press_slot(plugin: &str, slot: MountSlot) -> bool {
+    id.inspect(|&id| pressed(id, None)).is_some()
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum OtherClick {
++   Right,
++   Middle,
++   Shift,
++}
++
++pub fn clicked(id: u64, click: OtherClick, channel: Option<u64>) {
++   let name = match click {
++      OtherClick::Right => "right",
++      OtherClick::Middle => "middle",
++      OtherClick::Shift => "shift",
++   };
++   send_mounted(id, None, UiEvent::Submit(name.to_owned()), channel);
++}
++
+ /// A press on the dropdown row of button `id` sending `toggled` to `tag`.
+ pub fn menu_toggled(id: u64, tag: u32, on: bool) {
+    send_mounted(id, Some(tag), UiEvent::Toggled(on), None);
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 55a72e17..3cfb63de 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -804,7 +804,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "translate"
+-version = "0.4.0"
++version = "0.5.0"
+ dependencies = [
+  "plumecord-vencord",
+  "sunbird-sdk",
+diff --git a/plugins/translate/Cargo.toml b/plugins/translate/Cargo.toml
+index bbd19ea2..ebe53fb8 100644
+--- a/plugins/translate/Cargo.toml
++++ b/plugins/translate/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "translate"
+-version           = "0.4.0"
++version           = "0.5.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+@@ -8,4 +8,5 @@ publish.workspace = true
+ crate-type = [ "cdylib" ]
+ 
+ [dependencies]
++plumecord-vencord = { workspace = true }
+ sunbird-sdk = { workspace = true }
+diff --git a/plugins/translate/src/languages.rs b/plugins/translate/src/languages.rs
+new file mode 100644
+index 00000000..e1588783
+--- /dev/null
++++ b/plugins/translate/src/languages.rs
+@@ -0,0 +1,82 @@
++pub use plumecord_vencord::languages::{
++   DEEPL,
++   GOOGLE,
++   KAGI,
++   Languages,
++};
++
++pub fn google(code: &str) -> String {
++   let code = code.trim().to_ascii_lowercase().replace('_', "-");
++   match code.as_str() {
++      "" | "auto" => "auto",
++      "nb" => "no",
++      "zh-cn" | "zh-hans" => "zh-CN",
++      "zh-tw" | "zh-hant" => "zh-TW",
++      "he" => "iw",
++      "jv" => "jw",
++      "kmr" => "ku",
++      other if other.starts_with("en-") => "en",
++      other if other.starts_with("pt-") => "pt",
++      other => other,
++   }
++   .to_owned()
++}
++
++pub fn deepl(code: &str) -> String {
++   let code = code.trim().to_ascii_lowercase().replace('_', "-");
++   match code.as_str() {
++      "en" => "en-us",
++      "pt" => "pt-pt",
++      "no" => "nb",
++      "zh-cn" => "zh-hans",
++      "zh-tw" => "zh-hant",
++      "iw" => "he",
++      "jw" => "jv",
++      "ku" => "kmr",
++      other => other,
++   }
++   .to_ascii_uppercase()
++}
++
++pub fn find(list: &Languages, code: &str) -> Option<(&'static str, &'static str)> {
++   list
++      .iter()
++      .find(|(own, _)| own.eq_ignore_ascii_case(code.trim()))
++      .or_else(|| {
++         let code = google(code);
++         list.iter().find(|(own, _)| google(own) == code)
++      })
++      .copied()
++}
++
++pub fn name(code: &str) -> String {
++   if code.eq_ignore_ascii_case("zh") {
++      return "Chinese".to_owned();
++   }
++   [GOOGLE, DEEPL, KAGI]
++      .iter()
++      .find_map(|list| find(list, code))
++      .map_or_else(|| code.to_owned(), |(_, name)| name.to_owned())
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_language_picked_for_one_service_works_with_another() {
++      assert_eq!(google("en-us"), "en");
++      assert_eq!(google("zh_cn"), "zh-CN");
++      assert_eq!(google(""), "auto");
++      assert_eq!(deepl("en"), "EN-US");
++      assert_eq!(deepl("zh-TW"), "ZH-HANT");
++      assert_eq!(find(DEEPL, "en"), Some(("en-us", "English (American)")));
++      assert_eq!(find(KAGI, "zh-CN"), Some(("zh_cn", "Chinese (Simplified)")));
++      assert_eq!(find(GOOGLE, "auto"), None);
++      assert_eq!(deepl("iw"), "HE");
++      assert!(find(DEEPL, "iw").is_some() && find(GOOGLE, "HE").is_some());
++      assert_eq!(name("ZH"), "Chinese");
++      assert_eq!(name("ES"), "Spanish");
++      assert_eq!(name("xx"), "xx");
++   }
++}
+diff --git a/plugins/translate/src/lib.rs b/plugins/translate/src/lib.rs
+index dd379155..cff52194 100644
+--- a/plugins/translate/src/lib.rs
++++ b/plugins/translate/src/lib.rs
+@@ -3,48 +3,78 @@ use std::{
+       Cell,
+       RefCell,
+    },
+-   collections::HashMap,
++   collections::HashSet,
+ };
+ 
++use exports::sunbird::plugin::{
++   discord_write_handler::RequestVerdict,
++   ui_handler,
++};
++use service::translate;
+ use sunbird::plugin::{
++   discord::{
++      Interceptor,
++      Method,
++      Request,
++      Route,
++   },
++   discord_write::intercept_requests,
++   entities::{
++      Body,
++      Message,
++   },
+    gateway::{
+       Filter,
+       Payload,
+       Subscription,
+       subscribe,
+    },
+-   http::{
+-      Method as HttpMethod,
+-      Request as HttpRequest,
+-      fetch,
+-   },
++   host::defer,
+    log::{
+       Level,
+       write,
+    },
+-   settings,
+-   types::Icon,
++   storage,
++   tweaks::{
++      Held,
++      take,
++   },
++   types::{
++      Icon,
++      Place,
++   },
+    ui::{
+       Action,
++      Button,
++      ButtonStyle,
+       Choice as UiChoice,
++      Component,
+       Decorator,
+-      MenuAction,
+-      MenuTarget,
++      Glyph,
++      GlyphArt,
+       MessageAction,
++      Mounted,
++      Node,
+       Piece,
+       Rendered,
+-      UiError,
+-      add_menu_action,
+       add_message_action,
+       add_message_button,
++      choose,
+       decorate,
++      mount,
+       toast,
+    },
+ };
+ use sunbird_sdk::{
+-   Decoration,
++   Api,
+    Event,
++   Slot,
+ };
++use window::Window;
++
++mod languages;
++mod service;
++mod window;
+ 
+ #[derive(Clone, Copy, sunbird_sdk::Choice)]
+ enum Service {
+@@ -57,42 +87,72 @@ enum Service {
+       label = "Kagi, best quality (about 10x the usage)"
+    )]
+    KagiBest,
++   #[choice(value = "deepl", label = "DeepL Free, needs an API key")]
++   Deepl,
++   #[choice(value = "deepl-pro", label = "DeepL Pro, needs an API key")]
++   DeeplPro,
+ }
+ 
+ #[derive(sunbird_sdk::Settings)]
+ struct Options {
++   #[setting(key = "service", title = "Service", description = "Your text goes to the one you pick", default = Service::Google)]
++   service:        Service,
+    #[setting(
+-      key = "channels",
+-      title = "Channels",
+-      description = "Channel IDs whose new messages are translated, separated by commas. On \
+-                     desktop, Translate new messages in a channel's menu adds it here",
+-      default = ""
++      key = "receivedInput",
++      title = "Translate messages from",
++      description = "A language code like es, or auto to detect it",
++      default = "auto"
+    )]
+-   channels:     String,
++   received_input: String,
+    #[setting(
+-      key = "servers",
+-      title = "Servers",
+-      description = "Server IDs whose new messages are translated in every channel, separated by \
+-                     commas. On desktop, Translate new messages in a server's menu adds it here. \
+-                     A few are translated at a time, and the rest of a busy server's are skipped",
+-      default = ""
++      key = "target",
++      title = "Translate messages to",
++      description = "A language code like en or de",
++      default = "en"
+    )]
+-   servers:      String,
++   target:         String,
+    #[setting(
+-      key = "target",
+-      title = "Target language",
++      key = "sentInput",
++      title = "Translate your messages from",
++      description = "A language code like es, or auto to detect it",
++      default = "auto"
++   )]
++   sent_input:     String,
++   #[setting(
++      key = "sentOutput",
++      title = "Translate your messages to",
+       description = "A language code like en or de",
+       default = "en"
+    )]
+-   target:       String,
++   sent_output:    String,
+    #[setting(
+-      key = "service",
+-      title = "Service",
+-      description = "New messages go only to this service. Translate in the message menu uses \
+-                     Google when Kagi has no token or runs out of quota",
+-      default = Service::Google
++      key = "autoTranslate",
++      title = "Auto translate",
++      description = "Translates yours before you send. Shift+click the message box button to turn it on or off",
++      default = false
+    )]
+-   service:      Service,
++   auto_translate: bool,
++   #[setting(
++      key = "showAutoTranslateTooltip",
++      title = "Say when a message is translated",
++      description = "Shows a short note when Auto translate changes your message",
++      default = false
++   )]
++   show_tooltip:   bool,
++   #[setting(
++      key = "showChatBarButton",
++      title = "Message box button",
++      description = "Opens a window to pick the languages",
++      default = true
++   )]
++   button:         bool,
++   #[setting(
++      key = "channels",
++      title = "Channels to translate",
++      description = "Every message there is translated. Channel IDs, separated by commas",
++      default = ""
++   )]
++   channels:       String,
+    #[setting(
+       key = "kagiToken",
+       title = "Kagi session token",
+@@ -100,401 +160,271 @@ struct Options {
+       default = "",
+       secret
+    )]
+-   kagi_token:   String,
++   kagi_token:     String,
+    #[setting(
+-      key = "hoverButton",
+-      title = "Hover button",
+-      description = "Also show Translate in the toolbar over a hovered message (Desktop)",
+-      default = false
++      key = "deeplApiKey",
++      title = "DeepL API key",
++      description = "From deepl.com/your-account",
++      default = "",
++      secret
+    )]
+-   hover_button: bool,
++   deepl_api_key:  String,
+ }
+ 
+-const GOOGLE_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
+ const MAX_NOTES: usize = 512;
+-/// New messages from listed servers outside the listed channels translated at
+-/// once. The rest are skipped, so a busy server never holds the callbacks
+-/// listed channels need.
+-const MAX_UNLISTED: usize = 4;
+-
+-#[derive(sunbird_sdk::FromJson)]
+-struct SupportedLanguages {
+-   #[json(rename = "sourceLanguages", default)]
+-   source_languages: Vec<SourceLanguage>,
+-}
+-
+-#[derive(sunbird_sdk::FromJson)]
+-struct SourceLanguage {
+-   language: String,
+-   name:     String,
+-}
+-
+-#[derive(sunbird_sdk::FromJson)]
+-struct GoogleResponse {
+-   translation:     String,
+-   #[json(rename = "sourceLanguage")]
+-   source_language: String,
+-}
+-
+-#[derive(sunbird_sdk::FromJson)]
+-struct KagiResponse {
+-   translation:       String,
+-   #[json(rename = "detected_language")]
+-   detected_language: Option<KagiLanguage>,
+-}
+-
+-#[derive(sunbird_sdk::FromJson)]
+-struct KagiLanguage {
+-   iso:   String,
+-   label: String,
++const MENU: u32 = 0;
++const BAR: u32 = 1;
++const BUTTON: u32 = 2;
++const NOTES_AT: &str = "message-note";
++const PRESS: &str = "sunbird:press";
++const ASK_AGAIN: &str = "sunbird:ask-again";
++const KNOWS: &str = "dismissedAutoTranslateAlert";
++const SHAPE: &str = "M1.5 7L13 7L13 5L1.5 5zM6.2 2.5L6.2 6.5L8.2 6.5L8.2 2.5zM10.1 5.4L2.2 \
++                     14.7L3.8 15.9L11.7 6.6zM2.8 6.7L10.8 16L12.4 14.6L4.4 5.3zM13.1 22L17.9 \
++                     10L16.1 9.2L11.3 21.2zM22.7 21.2L17.9 9.2L16.1 10L20.9 22zM14.2 19L19.8 \
++                     19L19.8 17L14.2 17z";
++
++fn glyph(on: bool) -> String {
++   let fill = if on {
++      r#" fill="var(--status-positive)""#
++   } else {
++      ""
++   };
++   format!(
++      r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path{fill} d="{SHAPE}"/></svg>"#
++   )
+ }
+ 
+-#[derive(sunbird_sdk::ToJson)]
+-struct KagiBody {
+-   text:            String,
+-   #[json(rename = "source_lang")]
+-   source_lang:     String,
+-   #[json(rename = "target_lang")]
+-   target_lang:     String,
+-   #[json(rename = "skip_definition")]
+-   skip_definition: bool,
+-   model:           String,
++struct Note {
++   id:   u64,
++   text: String,
++   from: String,
+ }
+ 
+-struct Translation {
+-   text:  String,
+-   from:  String,
+-   label: String,
++struct Outgoing {
++   id:      u64,
++   channel: Option<u64>,
++   nonce:   Option<String>,
++   text:    String,
++   done:    Option<Option<String>>,
+ }
+ 
+ thread_local! {
+-   static NOTES: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+-   static LANGUAGE_NAMES: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
++   static NOTES: RefCell<Vec<Note>> = const { RefCell::new(Vec::new()) };
++   static OUTGOING: RefCell<Vec<Outgoing>> = const { RefCell::new(Vec::new()) };
++   static NEXT: Cell<u64> = const { Cell::new(0) };
++   static TOLD: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+    static HOOKS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
+-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+-   static BUTTON: RefCell<Option<Action>> = const { RefCell::new(None) };
+-   static UNLISTED: Cell<usize> = const { Cell::new(0) };
+-   static MENUS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
++   static SENT: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
++   static ACTIONS: RefCell<Vec<(Action, Option<Held>)>> = const { RefCell::new(Vec::new()) };
++   static ENTRY: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
++   static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
++   static SHIFTED: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+-/// The settings listing the servers and channels whose new messages are
+-/// translated. Their menus edit the same lists.
+-const SERVERS: &str = "servers";
+-const CHANNELS: &str = "channels";
+-
+-/// The menu rows that add or take off the server or channel they are on.
+-const ADD_SERVER: u32 = 10;
+-const DROP_SERVER: u32 = 11;
+-const ADD_CHANNEL: u32 = 12;
+-const DROP_CHANNEL: u32 = 13;
+-
+-/// The IDs listed in setting `key`.
+-fn chosen(key: &str) -> Vec<u64> {
+-   let options = Options::load();
+-   ids(if key == SERVERS {
+-      &options.servers
+-   } else {
+-      &options.channels
+-   })
++fn once(text: &'static str) {
++   if TOLD.with_borrow_mut(|told| told.insert(text)) {
++      toast(text);
++   }
+ }
+ 
+-fn ids(list: &str) -> Vec<u64> {
+-   list
+-      .split(',')
+-      .filter_map(|part| part.trim().parse::<u64>().ok())
+-      .collect()
++fn redraw(id: u64) {
++   DECORATOR.with_borrow(|slot| {
++      if let Some(decorator) = slot {
++         decorator.invalidate(Some(id));
++      }
++   });
+ }
+ 
+-fn keep_chosen(key: &str, ids: &[u64]) {
+-   let list = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+-   settings::set(key, &settings::Value::Text(list));
++fn dismiss(id: u64) {
++   NOTES.with_borrow_mut(|notes| notes.retain(|note| note.id != id));
++   redraw(id);
+ }
+ 
+-/// Adds `id` to setting `key`'s list, or takes it off.
+-fn pick(key: &str, id: u64, on: bool) {
+-   let mut list = chosen(key);
+-   list.retain(|known| *known != id);
+-   if on {
+-      list.push(id);
+-   }
+-   keep_chosen(key, &list);
++fn show_under(note: Note) {
++   let id = note.id;
++   NOTES.with_borrow_mut(|notes| {
++      notes.retain(|note| note.id != id);
++      notes.push(note);
++      if notes.len() > MAX_NOTES {
++         notes.remove(0);
++      }
++   });
++   redraw(id);
+ }
+ 
+-fn menu_row(tag: u32, target: MenuTarget, label: &str) -> Option<Action> {
+-   let action = MenuAction {
+-      row:         UiChoice {
+-         label:  label.to_owned(),
+-         icon:   None,
+-         danger: false,
+-      },
+-      priority:    0,
+-      conditional: true,
+-      children:    vec![],
+-   };
+-   match add_menu_action(tag, target, &action) {
+-      Ok(row) => Some(row),
+-      // Phones have no server or channel menu.
+-      Err(UiError::NotOnThisPlatform) => None,
+-      Err(err) => {
+-         write(Level::Warn, &format!("no {label} row: {}", err.name()));
+-         None
+-      },
++fn or<'text>(code: &'text str, default: &'text str) -> &'text str {
++   if code.trim().is_empty() {
++      default
++   } else {
++      code.trim()
+    }
+ }
+ 
+-/// A translation of a new message from a listed server outside the listed
+-/// channels, counted while it runs.
+-struct Unlisted;
+-
+-impl Unlisted {
+-   fn start() -> Option<Self> {
+-      UNLISTED.with(|running| {
+-         (running.get() < MAX_UNLISTED).then(|| {
+-            running.set(running.get() + 1);
+-            Self
+-         })
++fn text_of(message: &Message) -> Option<String> {
++   let filled = |text: &String| !text.trim().is_empty();
++   message
++      .content()
++      .filter(filled)
++      .or_else(|| message.snapshots().first()?.content().filter(filled))
++      .or_else(|| {
++         message
++            .json()
++            .get("embeds")?
++            .items()
++            .iter()
++            .find(|embed| {
++               embed
++                  .get("type")
++                  .and_then(|kind| kind.text())
++                  .is_some_and(|kind| kind == "auto_moderation_message")
++            })?
++            .get("description")?
++            .text()
++            .filter(filled)
+       })
+-   }
+ }
+ 
+-impl Drop for Unlisted {
+-   fn drop(&mut self) {
+-      UNLISTED.with(|running| running.set(running.get().saturating_sub(1)));
++async fn translate_message(id: u64, content: &str, quiet: bool) {
++   let options = Options::load();
++   let target = or(&options.target, "en");
++   let source = or(&options.received_input, "auto");
++   match translate(content.trim(), source, target, &options).await {
++      Ok(translation) => {
++         let same = languages::google(&translation.from) == languages::google(target)
++            || translation.text.trim() == content.trim();
++         if !(quiet && same) {
++            show_under(Note {
++               id,
++               text: translation.text,
++               from: translation.label,
++            });
++         }
++      },
++      Err(err) if quiet => write(Level::Warn, &format!("translating {id}: {err}")),
++      Err(err) => toast(&format!("Translation failed: {err}")),
+    }
+ }
+ 
+-fn base_language(code: &str) -> String {
+-   code.split('-').next().unwrap_or(code).to_ascii_lowercase()
++fn button(auto: bool) -> Component {
++   Component::Button(Button {
++      label:    "Translate languages".to_owned(),
++      icon:     Some(Icon::Svg(glyph(auto))),
++      style:    ButtonStyle::Icon,
++      active:   false,
++      disabled: false,
++   })
+ }
+ 
+-async fn language_names() -> HashMap<String, String> {
+-   if let Some(map) = LANGUAGE_NAMES.with_borrow(|map| map.clone()) {
+-      return map;
++fn mount_entry(options: &Options) {
++   ENTRY.take();
++   if !options.button {
++      return;
++   }
++   let made = Node::create(BUTTON, &button(options.auto_translate))
++      .and_then(|node| mount(Slot::ComposerActions.name(), &node).map(|mounted| (node, mounted)));
++   match made {
++      Ok(entry) => ENTRY.set(Some(entry)),
++      Err(err) => write(Level::Info, &format!("no message box button: {}", err.name())),
+    }
+-   let response = fetch(HttpRequest {
+-      method:  HttpMethod::Get,
+-      url:     format!("https://translate-pa.googleapis.com/v1/supportedLanguages?client=gtx&display_language=en&key={GOOGLE_KEY}"),
+-      headers: vec![],
+-      body:    None,
+-   })
+-   .await;
+-   let Ok(response) = response else {
+-      return HashMap::new();
+-   };
+-   let body = String::from_utf8_lossy(&response.body);
+-   let Some(parsed) = SupportedLanguages::parse(&body) else {
+-      return HashMap::new();
+-   };
+-   let map = parsed
+-      .source_languages
+-      .into_iter()
+-      .map(|entry| (entry.language, entry.name))
+-      .collect::<HashMap<_, _>>();
+-   LANGUAGE_NAMES.with_borrow_mut(|slot| *slot = Some(map.clone()));
+-   map
+ }
+ 
+-async fn language_name(code: &str) -> String {
+-   let map = language_names().await;
+-   map.get(code).cloned().unwrap_or_else(|| code.to_owned())
++fn hook_sent(on: bool) {
++   SENT.set(on.then(|| {
++      intercept_requests(0, &Route {
++         method:   Some(Method::Post),
++         endpoint: Api::Messages.into(),
++      })
++   }));
++   if !on {
++      OUTGOING.take();
++   }
+ }
+ 
+-async fn google(text: &str, target: &str) -> Result<Translation, String> {
+-   let query = [
+-      ("params.client", "gtx"),
+-      ("dataTypes", "TRANSLATION"),
+-      ("key", GOOGLE_KEY),
+-      ("query.sourceLanguage", "auto"),
+-      ("query.targetLanguage", target),
+-      ("query.text", text),
+-   ]
+-   .iter()
+-   .map(|(name, value)| format!("{name}={}", url_encode(value)))
+-   .collect::<Vec<_>>()
+-   .join("&");
+-   let response = fetch(HttpRequest {
+-      method:  HttpMethod::Get,
+-      url:     format!("https://translate-pa.googleapis.com/v1/translate?{query}"),
+-      headers: vec![],
+-      body:    None,
+-   })
+-   .await?;
+-   if response.status != 200 {
+-      return Err(format!("Google answered {}", response.status));
++fn change(key: &str, json: &str) {
++   if storage::set(&format!("setting:{key}"), json).is_err() {
++      write(Level::Warn, &format!("{key} could not be saved"));
+    }
+-   let body = String::from_utf8_lossy(&response.body);
+-   let Some(parsed) = GoogleResponse::parse(&body) else {
+-      return Err("Google answered something that is not JSON".to_owned());
+-   };
+-   let label = language_name(&parsed.source_language).await;
+-   Ok(Translation {
+-      text: parsed.translation,
+-      from: parsed.source_language,
+-      label,
+-   })
+ }
+ 
+-/// Translates through Kagi. With `fallback`, a spent quota goes to Google.
+-async fn kagi(
+-   token: &str,
+-   best: bool,
+-   text: &str,
+-   target: &str,
+-   fallback: bool,
+-) -> Result<Translation, String> {
+-   let body = KagiBody {
+-      text:            text.to_owned(),
+-      source_lang:     "auto".to_owned(),
+-      target_lang:     target.to_owned(),
+-      skip_definition: true,
+-      model:           if best {
+-         "best".to_owned()
+-      } else {
+-         "standard".to_owned()
+-      },
++async fn toggle_auto() {
++   let on = !Options::load().auto_translate;
++   change("autoTranslate", if on { "true" } else { "false" });
++   if !on || storage::get(KNOWS).is_some() {
++      return;
+    }
+-   .to_json();
+-   let response = fetch(HttpRequest {
+-      method:  HttpMethod::Post,
+-      url:     format!(
+-         "https://translate.kagi.com/api/translate?token={}",
+-         url_encode(token)
++   let row = |label: &str| {
++      UiChoice {
++         label:  label.to_owned(),
++         icon:   None,
++         danger: false,
++      }
++   };
++   let picked = choose(
++      Some("Auto translate is on".to_owned()),
++      Some(
++         "Your messages are now translated before they are \
++          sent."
++            .to_owned(),
+       ),
+-      headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+-      body:    Some(body.into_bytes()),
+-   })
+-   .await?;
+-   match response.status {
+-      200 => {},
+-      429 if fallback => {
+-         write(Level::Warn, "Kagi quota exceeded, using Google");
+-         return google(text, target).await;
+-      },
+-      429 => return Err("Kagi quota exceeded".to_owned()),
+-      401 | 403 => return Err("Kagi rejected the session token".to_owned()),
+-      status => {
+-         let text = String::from_utf8_lossy(&response.body).into_owned();
+-         return Err(format!("Kagi answered {status}: {text}"));
++      vec![row("Got it"), row("Don't show again"), row("Turn it off")],
++   )
++   .await;
++   match picked {
++      Some(1) => {
++         let _ = storage::set(KNOWS, "true");
+       },
++      Some(2) => change("autoTranslate", "false"),
++      _ => {},
+    }
+-   let body = String::from_utf8_lossy(&response.body);
+-   let Some(parsed) = KagiResponse::parse(&body) else {
+-      return Err("Kagi answered something that is not JSON".to_owned());
+-   };
+-   let detected = parsed.detected_language;
+-   Ok(Translation {
+-      text:  parsed.translation,
+-      from:  detected
+-         .as_ref()
+-         .map(|lang| lang.iso.clone())
+-         .unwrap_or_default(),
+-      label: detected.map(|lang| lang.label).unwrap_or_default(),
+-   })
+ }
+ 
+-/// Translates through `service`. With `fallback`, Kagi without a token or
+-/// quota goes to Google instead.
+-async fn translate(
+-   text: &str,
+-   target: &str,
+-   service: Service,
+-   token: &str,
+-   fallback: bool,
+-) -> Result<Translation, String> {
+-   let best = match service {
+-      Service::Google => return google(text, target).await,
+-      Service::Kagi => false,
+-      Service::KagiBest => true,
+-   };
+-   if !token.trim().is_empty() {
+-      return kagi(token.trim(), best, text, target, fallback).await;
+-   }
+-   if !fallback {
+-      return Err("Kagi is selected without a session token".to_owned());
++fn open_window() {
++   if WINDOW.with_borrow(Option::is_some) {
++      return;
+    }
+-   write(
+-      Level::Warn,
+-      "Kagi is selected without a session token, using Google",
+-   );
+-   google(text, target).await
+-}
+-
+-fn url_encode(value: &str) -> String {
+-   let mut out = String::with_capacity(value.len());
+-   for byte in value.as_bytes() {
+-      match *byte {
+-         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+-            out.push(*byte as char)
+-         },
+-         _ => out.push_str(&format!("%{byte:02X}")),
+-      }
++   match Window::open(&Options::load()) {
++      Ok(window) => WINDOW.set(Some(window)),
++      Err(err) => write(Level::Warn, &format!("opening the window: {}", err.name())),
+    }
+-   out
+ }
+ 
+-fn show_under(id: u64, text: String) {
+-   NOTES.with_borrow_mut(|notes| {
+-      notes.retain(|(key, _)| *key != id);
+-      notes.push((id, text));
+-      if notes.len() > MAX_NOTES {
+-         notes.remove(0);
+-      }
+-   });
+-   DECORATOR.with_borrow(|slot| {
+-      if let Some(decorator) = slot.as_ref() {
+-         decorator.invalidate(Some(id));
+-      }
+-   });
+-}
+-
+-/// Translates message `id` and draws the result under it. An `automatic`
+-/// translation of a new message stays with the selected service and only logs
+-/// what went wrong.
+-async fn translate_message(id: u64, content: &str, automatic: bool) {
+-   if content.trim().is_empty() {
+-      return;
+-   }
+-   let options = Options::load();
+-   let target = options.target.trim();
+-   let target = if target.is_empty() { "en" } else { target };
+-   let translation = match translate(
+-      content.trim(),
+-      target,
+-      options.service,
+-      &options.kagi_token,
+-      !automatic,
+-   )
+-   .await
+-   {
+-      Ok(translation) => translation,
+-      Err(err) => {
+-         if !automatic {
+-            show_under(id, format!("Translation failed: {err}"));
+-         } else {
+-            write(Level::Warn, &format!("translating {id}: {err}"));
+-         }
+-         return;
+-      },
++fn sent(message: &Message) -> Option<()> {
++   let Some(text) = message.content().filter(|text| !text.trim().is_empty()) else {
++      return Some(());
+    };
+-   if base_language(&translation.from) == base_language(target)
+-      || translation.text.trim() == content.trim()
+-   {
+-      if !automatic {
+-         let name = language_name(&base_language(target)).await;
+-         show_under(id, format!("Already in {name}"));
++   let (channel, nonce) = (message.channel(), message.nonce());
++   OUTGOING.with_borrow_mut(|outgoing| {
++      let held = outgoing
++         .iter()
++         .position(|held| held.channel == channel && held.nonce == nonce && held.text == text);
++      let Some(at) = held else {
++         let id = NEXT.get();
++         NEXT.set(id + 1);
++         outgoing.push(Outgoing {
++            id,
++            channel,
++            nonce,
++            text,
++            done: None,
++         });
++         defer(0, id);
++         return None;
++      };
++      outgoing[at].done.as_ref()?;
++      if let Some(Some(translated)) = outgoing.remove(at).done {
++         let _ = message.set_content(&translated);
+       }
+-      return;
+-   }
+-   show_under(id, format!("{} ({})", translation.text, translation.label));
++      Some(())
++   })
+ }
+ 
+-/// The Translate row, also the hover button with its tooltip and icon.
+-fn translate_action() -> MessageAction {
++fn row(icon: Icon) -> MessageAction {
+    MessageAction {
+       row:         UiChoice {
+          label:  "Translate".to_owned(),
+-         icon:   Some(Icon::Mana("Language".to_owned())),
++         icon:   Some(icon),
+          danger: false,
+       },
+       priority:    0,
+@@ -503,164 +433,189 @@ fn translate_action() -> MessageAction {
+    }
+ }
+ 
+-/// Adds or removes the hover button. Phones have none, so a refusal only logs.
+-fn show_button(on: bool) {
+-   if !on {
+-      BUTTON.set(None);
+-      return;
+-   }
+-   if BUTTON.with_borrow(Option::is_some) {
+-      return;
+-   }
+-   match add_message_button(0, &translate_action()) {
+-      Ok(button) => BUTTON.set(Some(button)),
+-      Err(err) => write(Level::Warn, &format!("no hover button: {err:?}")),
+-   }
++fn action(tag: u32, tweak: &str, icon: Icon) -> Result<(Action, Option<Held>), String> {
++   let held = take(&format!("{tweak}-{tag}")).ok();
++   let action = add_message_action(tag, &row(icon))?;
++   Ok((action, held))
+ }
+ 
+ struct Translate;
+ 
+ #[sunbird_sdk::plugin(
+    settings: Options,
+-   grants: [gateway, http],
+-   description: "Translates messages from the message menu, or every message in selected servers and channels, using Kagi or Google",
+-   version: "0.4.0",
++   grants: [discord_write, gateway, http],
++   description: "Translates messages from the bar over them or their menu, your own before they are sent, and every message in selected channels, using Google, Kagi or DeepL",
++   version: "0.5.2",
+    author: "amaanq",
+-   // The first loader with ui.add_message_button, newer than settings.set, which
+-   // the menus write through.
+-   min_sunbird: "2026.12.20.1653",
+ )]
+ impl Plugin for Translate {
+    async fn init() -> Result<(), String> {
+-      let subscription = subscribe(0, Event::MessageCreate.name(), Filter {
++      let options = Options::load();
++      HOOKS.set(Some(subscribe(0, Event::MessageCreate.name(), Filter {
+          channel: None,
+          guild:   None,
+          author:  None,
+-      })?;
+-      let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
+-      let action = add_message_action(0, &translate_action())?;
+-      DECORATOR.set(Some(decorator));
+-      HOOKS.set(Some(subscription));
+-      ACTION.set(Some(action));
+-      MENUS.set(
+-         [
+-            (ADD_SERVER, MenuTarget::Guild, "Translate new messages"),
+-            (
+-               DROP_SERVER,
+-               MenuTarget::Guild,
+-               "Stop translating new messages",
+-            ),
+-            (ADD_CHANNEL, MenuTarget::Channel, "Translate new messages"),
+-            (
+-               DROP_CHANNEL,
+-               MenuTarget::Channel,
+-               "Stop translating new messages",
+-            ),
+-         ]
+-         .into_iter()
+-         .filter_map(|(tag, target, label)| menu_row(tag, target, label))
+-         .collect(),
+-      );
+-      show_button(Options::load().hover_button);
++      })?));
++      DECORATOR.set(Some(decorate(0, NOTES_AT, 0)?));
++      let menu = Icon::Mana("Language".to_owned());
++      let mut actions = vec![action(MENU, "text-action", menu.clone())?];
++      let bar = action(BAR, "hover-action", Icon::Svg(glyph(false)))?;
++      if bar.1.is_some() {
++         actions.push(bar);
++      } else if let Ok(button) = add_message_button(BAR, &row(menu)) {
++         actions.push((button, None));
++      }
++      ACTIONS.set(actions);
++      mount_entry(&options);
++      hook_sent(options.auto_translate);
+       Ok(())
+    }
+ 
+-   async fn setting_changed(_key: OptionsKey, options: Options) {
+-      show_button(options.hover_button);
++   async fn gateway_event(_tag: u32, payload: &Payload) {
++      let Some(message) = payload.message() else {
++         return;
++      };
++      let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
++         return;
++      };
++      let enabled = Options::load()
++         .channels
++         .split(',')
++         .filter_map(|part| part.trim().parse::<u64>().ok())
++         .any(|id| id == channel);
++      if enabled && let Some(content) = text_of(&message) {
++         translate_message(id, &content, true).await;
++      }
+    }
+ 
+-   fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
+-      match tag {
+-         ADD_SERVER => !chosen(SERVERS).contains(&id),
+-         DROP_SERVER => chosen(SERVERS).contains(&id),
+-         ADD_CHANNEL => !chosen(CHANNELS).contains(&id),
+-         DROP_CHANNEL => chosen(CHANNELS).contains(&id),
+-         _ => false,
++   fn discord_request(_tag: u32, _request: Request, body: &Body) -> RequestVerdict {
++      match body.messages().first().map_or(Some(()), sent) {
++         Some(()) => RequestVerdict::Keep,
++         None => RequestVerdict::Replace(ASK_AGAIN.to_owned()),
+       }
+    }
+ 
+-   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+-      let (key, on, done) = match tag {
+-         ADD_SERVER => (SERVERS, true, "New messages in this server are translated"),
+-         DROP_SERVER => (SERVERS, false, "Stopped translating this server"),
+-         ADD_CHANNEL => {
+-            (
+-               CHANNELS,
+-               true,
+-               "New messages in this channel are translated",
+-            )
++   async fn deferred(_tag: u32, id: u64) {
++      let text = OUTGOING.with_borrow(|outgoing| {
++         let held = outgoing.iter().find(|held| held.id == id)?;
++         Some(held.text.clone())
++      });
++      let Some(text) = text else {
++         return;
++      };
++      let options = Options::load();
++      let translated = translate(
++         &text,
++         or(&options.sent_input, "auto"),
++         or(&options.sent_output, "en"),
++         &options,
++      )
++      .await;
++      let done = match translated {
++         Ok(translation) => {
++            if options.show_tooltip {
++               toast("Your message was translated");
++            }
++            Some(translation.text).filter(|text| !text.trim().is_empty())
++         },
++         Err(err) => {
++            toast(&format!("Translation failed: {err}"));
++            None
+          },
+-         DROP_CHANNEL => (CHANNELS, false, "Stopped translating this channel"),
+-         _ => return,
+       };
+-      pick(key, id, on);
+-      toast(done);
++      OUTGOING.with_borrow_mut(|outgoing| {
++         if let Some(held) = outgoing.iter_mut().find(|held| held.id == id) {
++            held.done = Some(done);
++         }
++      });
+    }
+ 
+-   async fn gateway_event(_tag: u32, payload: &Payload) {
+-      let Some(message) = payload.message() else {
+-         return;
+-      };
+-      let Some(id) = message.id() else {
+-         return;
+-      };
+-      let Some(channel) = message.channel() else {
+-         return;
+-      };
+-      let listed = chosen(CHANNELS).contains(&channel);
+-      if !listed
+-         && !message
+-            .guild()
+-            .is_some_and(|guild| chosen(SERVERS).contains(&guild))
+-      {
+-         return;
++   async fn setting_changed(key: OptionsKey, options: Options) {
++      match key {
++         OptionsKey::AutoTranslate => {
++            hook_sent(options.auto_translate);
++            ENTRY.with_borrow(|entry| {
++               if let Some((node, _)) = entry {
++                  let _ = node.update(&button(options.auto_translate));
++               }
++            });
++         },
++         OptionsKey::Button => mount_entry(&options),
++         _ => {},
++      }
++      WINDOW.with_borrow(|window| {
++         if let Some(window) = window {
++            window.refresh(key, &options);
++         }
++      });
++   }
++
++   async fn ui_event(tag: u32, event: ui_handler::Event, _place: Place) {
++      match (tag, event) {
++         (0, ui_handler::Event::Submit(message)) => {
++            if let Ok(id) = message.parse() {
++               dismiss(id);
++            }
++         },
++         (BUTTON, ui_handler::Event::Submit(click)) => {
++            SHIFTED.set(click == "shift");
++            if click != "middle" {
++               toggle_auto().await;
++            }
++         },
++         (BUTTON, ui_handler::Event::Press) => {
++            if !SHIFTED.take() {
++               open_window();
++            }
++         },
++         (window::DIALOG, ui_handler::Event::Dismissed) => WINDOW.set(None),
++         (window::AUTO, ui_handler::Event::Toggled(on)) => {
++            change("autoTranslate", if on { "true" } else { "false" });
++         },
++         (tag, ui_handler::Event::Input(code)) => {
++            if let Some(key) = window::key_of(tag) {
++               change(key, &format!("\"{code}\""));
++            }
++         },
++         _ => {},
+       }
+-      let running = if listed {
+-         None
+-      } else {
+-         let Some(running) = Unlisted::start() else {
+-            write(
+-               Level::Warn,
+-               &format!("skipped {id}: {MAX_UNLISTED} server messages are already translating"),
+-            );
+-            return;
+-         };
+-         Some(running)
+-      };
+-      let content = message.content().unwrap_or_default();
+-      translate_message(id, &content, true).await;
+-      drop(running);
+    }
+ 
+-   fn action_visible(_tag: u32, message: &sunbird::plugin::entities::Message) -> bool {
+-      message
+-         .content()
+-         .is_some_and(|content| !content.trim().is_empty())
++   fn action_visible(_tag: u32, message: &Message) -> bool {
++      text_of(message).is_some()
+    }
+ 
+-   async fn message_action(
+-      _tag: u32,
+-      _child: Option<u32>,
+-      message: &sunbird::plugin::entities::Message,
+-   ) {
+-      let Some(id) = message.id() else {
+-         return;
+-      };
+-      let content = message.content().unwrap_or_default();
+-      translate_message(id, &content, false).await;
++   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
++      if let (Some(id), Some(content)) = (message.id(), text_of(message)) {
++         translate_message(id, &content, false).await;
++      }
+    }
+ 
+    fn render(_tag: u32, id: u64) -> Option<Rendered> {
++      let piece = |text: &str, icons| {
++         Piece {
++            text: text.to_owned(),
++            color: None,
++            icons,
++         }
++      };
++      let glyph = |svg, uri| {
++         vec![Glyph {
++            art: GlyphArt::Svg(svg),
++            color: None,
++            uri,
++         }]
++      };
+       NOTES.with_borrow(|notes| {
+-         notes.iter().find(|(key, _)| *key == id).map(|(_, text)| {
+-            Rendered {
+-               pieces: vec![Piece {
+-                  text:  text.clone(),
+-                  color: None,
+-                  icons: vec![],
+-               }],
+-               tint:   None,
+-            }
++         let note = notes.iter().find(|note| note.id == id)?;
++         Some(Rendered {
++            pieces: vec![
++               piece(&note.text, glyph(crate::glyph(false), None)),
++               piece(&format!("(translated from {} - ", note.from), vec![]),
++               piece("Dismiss", glyph(String::new(), Some(PRESS.to_owned()))),
++               piece(")", vec![]),
++            ],
++            tint:   None,
+          })
+       })
+    }
+diff --git a/plugins/translate/src/service.rs b/plugins/translate/src/service.rs
+index a6697447..f93e41c8 100644
+--- a/plugins/translate/src/service.rs
++++ b/plugins/translate/src/service.rs
+@@ -1,8 +1,252 @@
++use crate::{
++   FromJson as _,
++   Options,
++   Service,
++   ToJson as _,
++   languages,
++   once,
++   sunbird::plugin::http::{
++      Method as HttpMethod,
++      Request as HttpRequest,
++      fetch,
++   },
++};
++
++const GOOGLE_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
++
++#[derive(sunbird_sdk::FromJson)]
++struct GoogleResponse {
++   translation:     String,
++   #[json(rename = "sourceLanguage")]
++   source_language: String,
++}
++
++#[derive(sunbird_sdk::FromJson)]
++struct KagiResponse {
++   translation:       String,
++   detected_language: Option<KagiLanguage>,
++}
++
++#[derive(sunbird_sdk::FromJson)]
++struct KagiLanguage {
++   iso:   String,
++   label: String,
++}
++
++#[derive(sunbird_sdk::ToJson)]
++struct KagiBody {
++   text:            String,
++   source_lang:     String,
++   target_lang:     String,
++   skip_definition: bool,
++   model:           String,
++}
++
++#[derive(sunbird_sdk::ToJson)]
++struct DeeplBody {
++   text:        Vec<String>,
++   target_lang: String,
++   #[json(skip_if_none)]
++   source_lang: Option<String>,
++}
++
++#[derive(sunbird_sdk::FromJson)]
++struct DeeplResponse {
++   translations: Vec<DeeplTranslation>,
++}
++
++#[derive(sunbird_sdk::FromJson)]
++struct DeeplTranslation {
++   detected_source_language: String,
++   text:                     String,
++}
++
+ const UNREACHABLE: &str = "the service could not be reached";
+ 
++pub struct Translation {
++   pub text:  String,
++   pub from:  String,
++   pub label: String,
++}
++
++async fn google(text: &str, source: &str, target: &str) -> Result<Translation, String> {
++   let (source, target) = (languages::google(source), languages::google(target));
++   let query = [
++      ("query.sourceLanguage", source.as_str()),
++      ("params.client", "gtx"),
++      ("dataTypes", "TRANSLATION"),
++      ("key", GOOGLE_KEY),
++      ("query.targetLanguage", &target),
++      ("query.text", text),
++   ]
++   .iter()
++   .map(|(name, value)| format!("{name}={}", url_encode(value)))
++   .collect::<Vec<_>>()
++   .join("&");
++   let response = fetch(HttpRequest {
++      method:  HttpMethod::Get,
++      url:     format!("https://translate-pa.googleapis.com/v1/translate?{query}"),
++      headers: vec![],
++      body:    None,
++   })
+    .await
+    .map_err(|_| UNREACHABLE)?;
++   if response.status != 200 {
++      return Err(format!("Google answered {}", response.status));
++   }
++   let body = String::from_utf8_lossy(&response.body);
++   let Some(parsed) = GoogleResponse::parse(&body) else {
++      return Err("Google answered something that is not JSON".to_owned());
++   };
++   Ok(Translation {
++      text:  parsed.translation,
++      label: languages::name(&parsed.source_language),
++      from:  parsed.source_language,
++   })
++}
++
++async fn kagi(
++   token: &str,
++   best: bool,
++   text: &str,
++   source: &str,
++   target: &str,
++) -> Result<Translation, String> {
++   let body = KagiBody {
++      text:            text.to_owned(),
++      source_lang:     source.to_owned(),
++      target_lang:     target.to_owned(),
++      skip_definition: true,
++      model:           if best {
++         "best".to_owned()
++      } else {
++         "standard".to_owned()
++      },
++   }
++   .to_json();
++   let response = fetch(HttpRequest {
++      method:  HttpMethod::Post,
++      url:     format!(
++         "https://translate.kagi.com/api/translate?token={}",
++         url_encode(token)
++      ),
++      headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
++      body:    Some(body.into_bytes()),
++   })
+    .await
+    .map_err(|_| UNREACHABLE)?;
++   match response.status {
++      200 => {},
++      429 => {
++         once("Kagi's quota is used up. Using Google Translate");
++         return google(text, source, target).await;
++      },
++      401 | 403 => return Err("Kagi rejected the session token".to_owned()),
++      status => return Err(format!("Kagi answered {status}")),
++   }
++   let body = String::from_utf8_lossy(&response.body);
++   let Some(parsed) = KagiResponse::parse(&body) else {
++      return Err("Kagi answered something that is not JSON".to_owned());
++   };
++   let detected = parsed.detected_language;
++   Ok(Translation {
++      text:  parsed.translation,
++      from:  detected
++         .as_ref()
++         .map(|lang| lang.iso.clone())
++         .unwrap_or_default(),
++      label: detected.map(|lang| lang.label).unwrap_or_default(),
++   })
++}
++
++async fn deepl(
++   key: &str,
++   pro: bool,
++   text: &str,
++   source: &str,
++   target: &str,
++) -> Result<Translation, String> {
++   if key.is_empty() {
++      once("The DeepL API key is not set. Using Google Translate");
++      return google(text, source, target).await;
++   }
++   let body = DeeplBody {
++      text:        vec![text.to_owned()],
++      target_lang: languages::deepl(target),
++      source_lang: (languages::google(source) != "auto").then(|| {
++         let source = languages::deepl(source);
++         source.split('-').next().unwrap_or(&source).to_owned()
++      }),
++   }
++   .to_json();
++   let host = if pro {
++      "api.deepl.com"
++   } else {
++      "api-free.deepl.com"
++   };
++   let response = fetch(HttpRequest {
++      method:  HttpMethod::Post,
++      url:     format!("https://{host}/v2/translate"),
++      headers: vec![
++         ("Authorization".to_owned(), format!("DeepL-Auth-Key {key}")),
++         ("Content-Type".to_owned(), "application/json".to_owned()),
++      ],
++      body:    Some(body.into_bytes()),
++   })
+    .await
+    .map_err(|_| UNREACHABLE)?;
++   match response.status {
++      200 => {},
++      403 => return Err("DeepL rejected the API key".to_owned()),
++      456 => {
++         once("DeepL's quota is used up. Using Google Translate");
++         return google(text, source, target).await;
++      },
++      status => return Err(format!("DeepL answered {status}")),
++   }
++   let body = String::from_utf8_lossy(&response.body);
++   let Some(translation) =
++      DeeplResponse::parse(&body).and_then(|parsed| parsed.translations.into_iter().next())
++   else {
++      return Err("DeepL answered something that is not JSON".to_owned());
++   };
++   Ok(Translation {
++      label: languages::name(&translation.detected_source_language),
++      from:  translation.detected_source_language,
++      text:  translation.text,
++   })
++}
++
++pub async fn translate(
++   text: &str,
++   source: &str,
++   target: &str,
++   options: &Options,
++) -> Result<Translation, String> {
++   let token = options.kagi_token.trim();
++   let key = options.deepl_api_key.trim();
++   match options.service {
++      Service::Google => google(text, source, target).await,
++      Service::Kagi | Service::KagiBest if token.is_empty() => {
++         once("The Kagi session token is not set. Using Google Translate");
++         google(text, source, target).await
++      },
++      Service::Kagi => kagi(token, false, text, source, target).await,
++      Service::KagiBest => kagi(token, true, text, source, target).await,
++      Service::Deepl => deepl(key, false, text, source, target).await,
++      Service::DeeplPro => deepl(key, true, text, source, target).await,
++   }
++}
++
++fn url_encode(value: &str) -> String {
++   let mut out = String::with_capacity(value.len());
++   for byte in value.as_bytes() {
++      match *byte {
++         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
++            out.push(*byte as char)
++         },
++         _ => out.push_str(&format!("%{byte:02X}")),
++      }
++   }
++   out
++}
+diff --git a/plugins/translate/src/window.rs b/plugins/translate/src/window.rs
+new file mode 100644
+index 00000000..3e06093b
+--- /dev/null
++++ b/plugins/translate/src/window.rs
+@@ -0,0 +1,188 @@
++use crate::{
++   Options,
++   OptionsKey,
++   Service,
++   languages::{
++      self,
++      Languages,
++   },
++   sunbird::plugin::ui::{
++      Align,
++      Component,
++      Dialog,
++      DialogSize,
++      Mounted,
++      Node,
++      Select,
++      SelectEntry,
++      Space,
++      Stack,
++      Text,
++      TextStyle,
++      Toggle,
++      UiError,
++      open_dialog,
++   },
++};
++
++pub const DIALOG: u32 = 10;
++pub const AUTO: u32 = 11;
++const LANGUAGE: u32 = 12;
++
++struct Pick {
++   key:     &'static str,
++   title:   &'static str,
++   detects: bool,
++   value:   fn(&Options) -> &str,
++}
++
++const PICKS: [Pick; 4] = [
++   Pick {
++      key:     "receivedInput",
++      title:   "Language incoming messages are translated from",
++      detects: true,
++      value:   |options| &options.received_input,
++   },
++   Pick {
++      key:     "target",
++      title:   "Language incoming messages are translated to",
++      detects: false,
++      value:   |options| &options.target,
++   },
++   Pick {
++      key:     "sentInput",
++      title:   "Language your messages are translated from",
++      detects: true,
++      value:   |options| &options.sent_input,
++   },
++   Pick {
++      key:     "sentOutput",
++      title:   "Language your messages are translated to",
++      detects: false,
++      value:   |options| &options.sent_output,
++   },
++];
++
++const AUTO_DETECT: &str = "auto";
++
++pub fn key_of(tag: u32) -> Option<&'static str> {
++   let at = usize::try_from(tag.checked_sub(LANGUAGE)?).ok()?;
++   PICKS.get(at).map(|pick| pick.key)
++}
++
++pub struct Window {
++   selects: Vec<Node>,
++   auto:    Node,
++   _dialog: Mounted,
++}
++
++fn list(service: Service) -> &'static Languages {
++   match service {
++      Service::Google => languages::GOOGLE,
++      Service::Kagi | Service::KagiBest => languages::KAGI,
++      Service::Deepl | Service::DeeplPro => languages::DEEPL,
++   }
++}
++
++fn select(pick: &Pick, options: &Options) -> Select {
++   let list = list(options.service);
++   let chosen = (pick.value)(options);
++   let entry = |(value, label): (&str, &str)| {
++      SelectEntry {
++         value: value.to_owned(),
++         label: label.to_owned(),
++      }
++   };
++   let chosen = languages::find(list, chosen).map(|(code, _)| code.to_owned());
++   Select {
++      entries:  pick
++         .detects
++         .then_some((AUTO_DETECT, "Detect language"))
++         .into_iter()
++         .chain(list.iter().copied())
++         .map(entry)
++         .collect(),
++      selected: chosen.or_else(|| pick.detects.then(|| AUTO_DETECT.to_owned())),
++   }
++}
++
++fn toggle(on: bool) -> Component {
++   Component::Toggle(Toggle {
++      label: "Auto translate".to_owned(),
++      on,
++   })
++}
++
++fn text(value: &str, style: TextStyle) -> Result<Node, UiError> {
++   Node::create(
++      DIALOG,
++      &Component::Text(Text {
++         value: value.to_owned(),
++         style,
++         color: None,
++      }),
++   )
++}
++
++fn column(gap: Space) -> Result<Node, UiError> {
++   Node::create(
++      DIALOG,
++      &Component::Column(Stack {
++         gap,
++         align: Align::Stretch,
++         wrap: false,
++      }),
++   )
++}
++
++impl Window {
++   pub fn open(options: &Options) -> Result<Self, UiError> {
++      let root = column(Space::Md)?;
++      let selects = (LANGUAGE..)
++         .zip(&PICKS)
++         .map(|(tag, pick)| {
++            let block = column(Space::Sm)?;
++            block.insert(&text(pick.title, TextStyle::Label)?, None);
++            let node = Node::create_select(tag, &select(pick, options))?;
++            block.insert(&node, None);
++            root.insert(&block, None);
++            Ok(node)
++         })
++         .collect::<Result<Vec<_>, UiError>>()?;
++      root.insert(&Node::create(DIALOG, &Component::Divider)?, None);
++      let auto = Node::create(AUTO, &toggle(options.auto_translate))?;
++      root.insert(&auto, None);
++      root.insert(
++         &text(
++            "Translates your messages before you send them. You can also Shift+click or \
++             right-click the message box button to switch it",
++            TextStyle::Muted,
++         )?,
++         None,
++      );
++      let dialog = open_dialog(
++         &Dialog {
++            title:    "Translate".to_owned(),
++            subtitle: None,
++            size:     DialogSize::Small,
++         },
++         &root,
++         None,
++      )?;
++      Ok(Self {
++         selects,
++         auto,
++         _dialog: dialog,
++      })
++   }
++
++   pub fn refresh(&self, key: OptionsKey, options: &Options) {
++      if matches!(key, OptionsKey::AutoTranslate) {
++         let _ = self.auto.update(&toggle(options.auto_translate));
++      } else {
++         for (node, pick) in self.selects.iter().zip(&PICKS) {
++            let _ = node.update_select(&select(pick, options));
++         }
++      }
++   }
++}

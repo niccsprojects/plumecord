@@ -7,8 +7,10 @@ use crate::local::{Seen, Spot, mentioned, replies_to};
 use crate::sunbird::plugin::discord::Interceptor;
 use crate::sunbird::plugin::entities::{Body, Message};
 use crate::sunbird::plugin::gateway::{Payload, Subscription};
+use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::Spec;
+use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{Action, current_place, open_url, toast};
 use crate::{Hook, fields, history, in_hover_bar, message_row, watch};
@@ -17,6 +19,8 @@ use sunbird_sdk::Event;
 const MAX_SEEN: usize = 4_000;
 const REPLY: u64 = 19;
 const MAX_PAGES: usize = 100;
+const CACHED: &str = "SELECT CAST(v AS TEXT) FROM messages WHERE k > ? AND k < ? \
+    ORDER BY k DESC LIMIT 100";
 const INCLUDE_PINGS: &str = "includePings";
 const INCLUDE_AUTHOR: &str = "includeAuthor";
 const HIDE_BUTTON: &str = "hideButtonIfNoReply";
@@ -77,26 +81,35 @@ pub fn hooks() -> Result<Hooks, String> {
     })
 }
 
-fn note(message: &Message) {
-    let (Some(id), Some(channel), Some(author)) = (
-        message.id(),
-        message.channel(),
-        message.author().and_then(|author| author.id()),
-    ) else {
+fn seen_of(message: &Json) -> Option<Seen> {
+    let author_of = |message: &Json| message.get("author")?.get("id")?.unsigned();
+    let is_reply = message.get("type").and_then(|kind| kind.unsigned()) == Some(REPLY);
+    Some(Seen {
+        id: message.get("id")?.unsigned()?,
+        channel: message.get("channel_id")?.unsigned()?,
+        author: author_of(message)?,
+        reply_to: message
+            .get("message_reference")
+            .filter(|_| is_reply)
+            .and_then(|reference| reference.get("message_id")?.unsigned()),
+        replied: message
+            .get("referenced_message")
+            .filter(|_| is_reply)
+            .and_then(|replied| author_of(&replied)),
+        mentions: mentioned(
+            &message
+                .get("content")
+                .and_then(|content| content.text())
+                .unwrap_or_default(),
+        ),
+    })
+}
+
+fn note(message: &Json) {
+    let Some(seen) = seen_of(message) else {
         return;
     };
-    let is_reply = message.json().get("type").and_then(|kind| kind.unsigned()) == Some(REPLY);
-    let seen = Seen {
-        id,
-        channel,
-        author,
-        reply_to: message.reply_to().filter(|_| is_reply),
-        replied: message
-            .referenced()
-            .filter(|_| is_reply)
-            .and_then(|replied| replied.author()?.id()),
-        mentions: mentioned(&message.content().unwrap_or_default()),
-    };
+    let (id, channel) = (seen.id, seen.channel);
     let open = current_place().channel;
     SEEN.with_borrow_mut(|all| {
         all.insert(id, seen);
@@ -116,12 +129,36 @@ fn note(message: &Message) {
 
 pub fn created(payload: &Payload) {
     if let Some(message) = payload.message() {
-        note(&message);
+        note(&message.json());
     }
 }
 
 pub fn page(body: &Body) {
-    body.messages().iter().for_each(note);
+    for message in body.messages() {
+        note(&message.json());
+    }
+}
+
+pub async fn catch_up() {
+    let Some(channel) = current_place().channel else {
+        return;
+    };
+    let range = [':', ';'].map(|end| format!("{channel:020}{end}")).to_vec();
+    match sql(CACHED.to_owned(), range).await {
+        Ok(found) => {
+            for row in &found.rows {
+                if let Some(Cell::Text(text)) = row.first()
+                    && let Some(message) = Json::parse(text)
+                {
+                    note(&message);
+                }
+            }
+        }
+        Err(err) => write(
+            Level::Info,
+            &format!("find reply: the open channel is not read ({err:?})"),
+        ),
+    }
 }
 
 pub fn deleted(payload: &Payload) {

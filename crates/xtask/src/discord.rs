@@ -43,6 +43,7 @@ const SHORT: Duration = Duration::from_secs(30);
 const PACKAGE_TIME: Duration = Duration::from_mins(20);
 const SCAN_TIME: Duration = Duration::from_mins(20);
 pub(crate) const CHECK_TIME: Duration = Duration::from_mins(5);
+pub(crate) const NEWS: &str = "Works with the newest Discord version";
 const PLAN: &str = "plan.json";
 const REPORT: &str = "report.md";
 const BODY_CAP: usize = 60_000;
@@ -729,6 +730,16 @@ pub fn section(
 }
 
 impl Checked {
+    const fn new(latest: Latest, verdict: Verdict) -> Self {
+        Self {
+            latest,
+            verdict,
+            scan: None,
+            raw: String::new(),
+            refused: None,
+        }
+    }
+
     #[must_use]
     pub fn heading(&self) -> String {
         format!(
@@ -905,52 +916,43 @@ fn launcher_misses(launcher: &Path, exe: &Path) -> Result<Vec<String>, XtaskErro
     compat::launcher_check(launcher, exe, &exe.with_extension("launcher.txt"))
 }
 
+type Fetched = (Vec<Checked>, Vec<(Latest, PathBuf)>);
+
+fn fetch_new(args: &StageArgs, work: &Path, current: &Current) -> Result<Fetched, XtaskError> {
+    let mut channels = args.channel.clone();
+    channels.sort_by_key(|channel| channel.name());
+    channels.dedup();
+    let mut supported = Vec::new();
+    let mut fresh = Vec::new();
+    for channel in channels {
+        let latest = latest(channel)?;
+        let build = format!("Discord {} {}", channel.name(), latest.version);
+        if listed(&current.builds, channel, &latest.version) {
+            println!("{build} is already supported");
+            supported.push(Checked::new(latest, Verdict::Skip));
+        } else {
+            println!("{build} is new, fetching it");
+            let exe = fetch(&latest, &work.join(channel.name()))?;
+            fresh.push((latest, exe));
+        }
+    }
+    Ok((supported, fresh))
+}
+
 fn check_and_build(
     args: &StageArgs,
     out: &Path,
     work: &Path,
     current: &Current,
 ) -> Result<(Vec<Checked>, Next), XtaskError> {
-    let mut checked = Vec::new();
-    let mut fresh = Vec::new();
-    let mut channels = args.channel.clone();
-    channels.sort_by_key(|channel| channel.name());
-    channels.dedup();
-    for channel in channels {
-        let latest = latest(channel)?;
-        if listed(&current.builds, channel, &latest.version) {
-            println!(
-                "Discord {} {} is already supported",
-                channel.name(),
-                latest.version
-            );
-            checked.push(Checked {
-                latest,
-                verdict: Verdict::Skip,
-                scan: None,
-                raw: String::new(),
-                refused: None,
-            });
-            continue;
-        }
-        println!(
-            "Discord {} {} is new, fetching it",
-            channel.name(),
-            latest.version
-        );
-        let exe = fetch(&latest, &work.join(channel.name()))?;
-        fresh.push((latest, exe));
-    }
+    let (mut checked, fresh) = fetch_new(args, work, current)?;
     if fresh.is_empty() {
         return Ok((checked, next_release(current, &[])?));
     }
     if let Some(next) = try_compat(args, out, work, &fresh)? {
         checked.extend(fresh.into_iter().map(|(latest, _)| Checked {
-            latest,
-            verdict: Verdict::Publish,
             scan: Some(passed_unchanged()),
-            raw: String::new(),
-            refused: None,
+            ..Checked::new(latest, Verdict::Publish)
         }));
         return Ok((checked, next));
     }
@@ -958,12 +960,11 @@ fn check_and_build(
     let mut exes = Vec::new();
     for (latest, exe) in fresh {
         let (scan, raw) = sigscan.scan(&exe)?;
+        let verdict = verdict(&scan);
         checked.push(Checked {
-            verdict: verdict(&scan),
-            latest,
             scan: Some(scan),
             raw,
-            refused: None,
+            ..Checked::new(latest, verdict)
         });
         exes.push(exe);
     }
@@ -992,24 +993,32 @@ fn check_and_build(
         &TrustStore::pinned(),
     )?;
     let launcher = dist_out.join("files").join(compat::LAUNCHER);
-    for (checked, exe) in checked
+    let scanned = checked
         .iter_mut()
         .filter(|checked| checked.scan.is_some())
-        .zip(&exes)
-    {
-        if checked.verdict != Verdict::Publish {
-            continue;
-        }
-        let misses = launcher_misses(&launcher, exe)?;
-        if !misses.is_empty() {
-            checked.verdict = Verdict::Block;
-            checked.refused = Some(format!(
-                "the built launcher refused it: {}",
-                misses.join(", ")
-            ));
+        .zip(&exes);
+    for (checked, exe) in scanned {
+        if checked.verdict == Verdict::Publish {
+            block_when_refused(checked, &launcher, exe)?;
         }
     }
     Ok((checked, next))
+}
+
+fn block_when_refused(
+    checked: &mut Checked,
+    launcher: &Path,
+    exe: &Path,
+) -> Result<(), XtaskError> {
+    let misses = launcher_misses(launcher, exe)?;
+    if !misses.is_empty() {
+        checked.verdict = Verdict::Block;
+        checked.refused = Some(format!(
+            "the built launcher refused it: {}",
+            misses.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn gh<I, S>(args: I) -> Result<std::process::Output, XtaskError>
@@ -1100,8 +1109,8 @@ fn release(out: &Path, plan: &Plan, dry_run: bool) -> Result<(), XtaskError> {
     let builds: DiscordBuilds =
         serde_json::from_slice(&fs::read(&listed).map_err(io_err(listed.display().to_string()))?)?;
     let commit = git(&root, &["rev-parse", "HEAD"])?;
-    let news = ["Works with the newest Discord version".to_owned()];
-    fs::write(&bundle.page, page(&bundle, &builds, "", &news))
+    let news = [NEWS.to_owned()];
+    fs::write(&bundle.page, page(&bundle, &builds, &commit, None, &news))
         .map_err(io_err(bundle.page.display().to_string()))?;
     upload(&bundle, Some(&commit), repo_name(), &mut run_gh)
 }

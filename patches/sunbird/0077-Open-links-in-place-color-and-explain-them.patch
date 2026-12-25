@@ -1,0 +1,5492 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Open links in place, color and explain them
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |   28 +
+ .../tests/plugins/typing_indicator.rs         |   13 +
+ crates/runtime-desktop/src/completions.rs     |   20 +-
+ crates/runtime-desktop/src/gpui.rs            |    8 +
+ crates/runtime-desktop/src/gpui/modules.rs    |   64 +-
+ .../runtime-desktop/src/gpui/plugin_page.rs   |    2 +-
+ crates/runtime-desktop/src/gpui/themes.rs     |    1 +
+ .../src/gpui/themes/editor_page.rs            |    4 +-
+ .../src/gpui/themes/setting.rs                | 1130 +++++++++++++++++
+ crates/runtime-desktop/src/gpui/themes/tab.rs |   70 +-
+ .../runtime-desktop/src/gpui/themes/work.rs   |   18 +
+ crates/runtime-desktop/src/jump_links.rs      |  122 +-
+ crates/runtime-desktop/src/lib.rs             |   10 +
+ crates/runtime-desktop/src/link_look.rs       |  953 ++++++++++++++
+ crates/runtime-desktop/src/link_open.rs       |  569 +++++++++
+ crates/runtime-desktop/src/mana_theme.rs      |    1 -
+ crates/runtime-desktop/src/modal.rs           |   20 +
+ crates/runtime-desktop/src/vencord_import.rs  |   11 +-
+ crates/runtime/src/lib.rs                     |    1 +
+ crates/runtime/src/links.rs                   |  730 +++++++++++
+ crates/runtime/src/platform.rs                |    6 +
+ crates/runtime/src/wasm/regex.rs              |   54 +-
+ crates/sigs/src/locate.rs                     |   67 +
+ crates/sigs/src/locate/links.rs               |  783 ++++++++++++
+ crates/sigs/src/located.rs                    |   20 +
+ plugins/font-changer/src/lib.rs               |    1 +
+ 26 files changed, 4627 insertions(+), 79 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/gpui/themes/setting.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 26dfd0b0..0959279b 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -2108,6 +2108,26 @@ impl App {
+       self.observed(&url, body)
+    }
+ 
++   #[must_use]
++   pub fn edit(&self, text: &str) -> String {
++      #[derive(Serialize, Deserialize)]
++      struct Edit {
++         content: String,
++      }
++
++      let edit = Edit {
++         content: text.to_owned(),
++      };
++      let body = serde_json::to_vec(&edit).expect("an edit is JSON");
++      let url = "https://discord.com/api/v9/channels/1/messages/2";
++      let sent = self
++         .observed_as("PATCH", url, body)
++         .expect("the edit is sent");
++      serde_json::from_slice::<Edit>(&sent)
++         .expect("the plugin leaves a text")
++         .content
++   }
++
+    fn observed(&self, url: &str, body: Vec<u8>) -> Option<Vec<u8>> {
+       self.observed_as("POST", url, body)
+    }
+@@ -2194,6 +2214,14 @@ impl App {
+       serde_json::from_slice(&got).expect("the plugin leaves an answer of the same shape")
+    }
+ 
++   pub fn answered(&self, method: &str, path: &str, status: u16) {
++      let url = format!("https://discord.com/api/v9{path}");
++      if let Some(watched) = discord::watch_response(method, &url, &[]) {
++         let _ = discord::run_response_hooks(watched, i32::from(status), Vec::new());
++      }
++      self.settle();
++   }
++
+    /// The banners the plugin showed, oldest first.
+    #[must_use]
+    pub fn banners(&self) -> Vec<Banner> {
+diff --git a/crates/plugin-harness/tests/plugins/typing_indicator.rs b/crates/plugin-harness/tests/plugins/typing_indicator.rs
+index 16de3a42..4b07ebb2 100644
+--- a/crates/plugin-harness/tests/plugins/typing_indicator.rs
++++ b/crates/plugin-harness/tests/plugins/typing_indicator.rs
+@@ -77,6 +77,19 @@ scenario!(blocked_users_are_left_out_by_default, |app| {
+    assert_eq!(dots(app, 501), 1);
+ });
+ 
++scenario!(who_is_blocked_is_known_once_the_window_names_the_account, |app| {
++   let user = app.user().id();
++   app.store(
++      "relationships",
++      &format!("{user:020}"),
++      &serde_json::json!({ "id": user.to_string(), "type": 2 }),
++   );
++   app.start_before_the_window(|| {});
++
++   app.change(Change::Typing { user, channel: 500 });
++   assert_eq!(dots(app, 500), 0);
++});
++
+ scenario!(ignored_users_are_left_out_by_default, |app| {
+    let user = app.user().id();
+    app.change(Change::Ignored { user });
+diff --git a/crates/runtime-desktop/src/completions.rs b/crates/runtime-desktop/src/completions.rs
+index 1f1f72b1..edaeccc1 100644
+--- a/crates/runtime-desktop/src/completions.rs
++++ b/crates/runtime-desktop/src/completions.rs
+@@ -70,12 +70,24 @@ struct Row {
+ /// A `String` or `Vec` as its three words: capacity, pointer, length.
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+-struct Raw {
++pub struct Raw {
+    cap: usize,
+    ptr: *mut u8,
+    len: usize,
+ }
+ 
++impl Raw {
++   pub const NONE: Self = Self {
++      cap: usize::MAX,
++      ptr: std::ptr::null_mut(),
++      len: 0,
++   };
++
++   pub const fn is_none(&self) -> bool {
++      self.cap == usize::MAX
++   }
++}
++
+ struct Registration {
+    id:     u64,
+    plugin: String,
+@@ -373,7 +385,7 @@ unsafe fn grow(
+ }
+ 
+ /// `text` copied to Discord's heap.
+-fn host_string(text: &str, alloc: HostAllocFn) -> Option<Raw> {
++pub fn host_string(text: &str, alloc: HostAllocFn) -> Option<Raw> {
+    if text.is_empty() {
+       return Some(Raw {
+          cap: 0,
+@@ -397,8 +409,8 @@ fn host_string(text: &str, alloc: HostAllocFn) -> Option<Raw> {
+ 
+ /// # Safety
+ ///
+-/// `raw` came from [`host_string`] and nothing else holds it.
+-unsafe fn free_string(raw: Raw, dealloc: HostDeallocFn) {
++/// `raw` is a string on Discord's heap and nothing else holds it.
++pub unsafe fn free_string(raw: Raw, dealloc: HostDeallocFn) {
+    if raw.cap > 0 {
+       // SAFETY: allocated by Discord's allocator with this size and align.
+       unsafe { dealloc(raw.ptr, raw.cap, 1) };
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index e63d4f74..11e47a65 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2042,6 +2042,13 @@ pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
+    Builder::new(sym).push_any(parent, child)
+ }
+ 
++pub fn pieces_any(pieces: &[Piece]) -> Option<RawAnyElement> {
++   let b = Builder::new(SYMBOLS.get()?);
++   let mut row = inline_row(&b, pieces, SMALL_PIECE_PX);
++   b.style_div(&mut row, |s| s.float(s.at.flex_shrink, 0.0));
++   div_any(row)
++}
++
+ pub fn str_to_any(text: &str) -> Option<RawAnyElement> {
+    let str_into_any = SYMBOLS.get()?.str_into_any?;
+    let mut ss = SharedString::from_str(text);
+@@ -3051,6 +3058,7 @@ fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
+ /// The text size of pieces after a member's or DM recipient's name, in px at
+ /// 100% zoom.
+ pub const NAME_PIECE_PX: f32 = 13.0;
++const SMALL_PIECE_PX: f32 = 12.0;
+ 
+ /// The box an icon gets in a row of `font_px` text, in px at 100% zoom.
+ pub const fn icon_px(font_px: f32) -> f32 {
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+index 5224d001..4d2e5de5 100644
+--- a/crates/runtime-desktop/src/gpui/modules.rs
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -28,7 +28,6 @@ use plumecord_manifest::{
+ };
+ use plumecord_settings_ui::{
+    model::{
+-      ACCOUNT_RISK_WARNING,
+       Call,
+       ModuleCard,
+       PluginView,
+@@ -118,7 +117,7 @@ pub fn loaded() -> Arc<Loaded> {
+       .zip(snapshot_plugins(&infos))
+       .filter(|(info, _)| info.state.supported() || index().toggle_for_plugin(&info.name).is_none())
+       .map(|(info, mut view)| {
+-         complete(&mut view, info);
++         complete(&mut view, info, module(&info.name).is_some());
+          view
+       })
+       .collect();
+@@ -131,15 +130,15 @@ pub fn loaded() -> Arc<Loaded> {
+    loaded
+ }
+ 
+-fn complete(view: &mut PluginView, info: &PluginInfo) {
+-   let missing = crate::holds::missing(&info.name);
+-   if view.on && view.error.is_none() && !missing.is_empty() {
+-      view.error = Some(format!(
+-         "This Discord build has no hook for {}",
+-         missing.join(", ")
+-      ));
+-   }
+-   if module(&info.name).is_none() {
++fn complete(view: &mut PluginView, info: &PluginInfo, module: bool) {
++   if !module {
++      let missing = crate::holds::missing(&info.name);
++      if view.on && view.error.is_none() && !missing.is_empty() {
++         view.error = Some(format!(
++            "Plumecord can't find {} in this Discord version",
++            missing.join(", ")
++         ));
++      }
+       return;
+    }
+    view
+@@ -294,14 +293,14 @@ pub fn set_toggle(module: &str, toggle: &str, on: bool) {
+    if !matches!(row.state, ToggleState::Off | ToggleState::On) {
+       return;
+    }
+-   if !row.confirm_on {
++   let Some(warning) = row.confirm else {
+       apply(&loaded, &row.target, true);
+       return;
+-   }
++   };
+    crate::settings::refresh();
+    let (module, toggle) = (module.to_owned(), toggle.to_owned());
+    std::thread::spawn(move || {
+-      if confirm_account_risk(&row.title) {
++      if ask(&row.title, &warning) {
+          off_thread::later(move || confirm_toggle(&module, &toggle));
+       }
+    });
+@@ -359,12 +358,12 @@ pub(super) fn switch(module: String, toggle: String, on: bool) {
+    });
+ }
+ 
+-pub fn account_risk_dialog(title: &str) -> (String, ModalSection, Vec<ChoiceOption>) {
++pub fn confirm_dialog(title: &str, warning: &str) -> (String, ModalSection, Vec<ChoiceOption>) {
+    (
+       format!("Turn on {title}?"),
+       ModalSection::Notice {
+          title:  String::new(),
+-         text:   ACCOUNT_RISK_WARNING.to_owned(),
++         text:   warning.to_owned(),
+          danger: true,
+       },
+       vec![
+@@ -380,15 +379,18 @@ pub fn account_risk_dialog(title: &str) -> (String, ModalSection, Vec<ChoiceOpti
+    )
+ }
+ 
+-pub fn confirm_account_risk(title: &str) -> bool {
+-   let (title, body, options) = account_risk_dialog(title);
++fn ask(title: &str, warning: &str) -> bool {
++   let (title, body, options) = confirm_dialog(title, warning);
+    crate::modal::ask(title, Some(body), options, Duration::from_secs(600)) == 0
+ }
+ 
++pub fn agreed(module: &str, toggle: &str) -> bool {
++   row(&loaded(), module, toggle)
++      .is_some_and(|row| row.confirm.is_none_or(|warning| ask(&row.title, &warning)))
++}
++
+ pub fn turn_on_asking(module: &str, toggle: &str) {
+-   let agreed = row(&loaded(), module, toggle)
+-      .is_some_and(|row| !row.confirm_on || confirm_account_risk(&row.title));
+-   if agreed {
++   if agreed(module, toggle) {
+       confirm_toggle(module, toggle);
+    }
+ }
+@@ -663,6 +665,7 @@ mod tests {
+    use super::{
+       Turn,
+       W_FULL,
++      complete,
+       gpui_px,
+       note,
+       snapshot_plugins,
+@@ -757,6 +760,23 @@ mod tests {
+       assert!(!views[4].grants.contains(&Grant::Native));
+    }
+ 
++   #[test]
++   fn a_missing_hook_marks_a_plugin_but_not_a_whole_module() {
++      let hold = crate::holds::Hold::Link(phoenix_runtime::links::Link::SkipDownloadWarning);
++      assert!(crate::holds::take("lacks-a-hook", hold).is_none());
++      let on = info("lacks-a-hook", PluginState::On);
++      let error = |module: bool| {
++         let mut view = snapshot_plugins(std::slice::from_ref(&on)).remove(0);
++         complete(&mut view, &on, module);
++         view.error
++      };
++      assert_eq!(error(true), None);
++      assert_eq!(
++         error(false).as_deref(),
++         Some("Plumecord can't find sites that Discord blocks in this Discord version")
++      );
++   }
++
+    #[test]
+    fn built_in_row_has_no_switch() {
+       let row = |id: &str, built_in: bool| {
+@@ -772,7 +792,7 @@ mod tests {
+                ToggleState::On
+             },
+             credit: None,
+-            confirm_on: false,
++            confirm: None,
+             third_party: false,
+             settings: BTreeSet::new(),
+             enabled: !built_in,
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index 35246d3b..46bed337 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -613,7 +613,7 @@ fn shown(rows: &[(&str, bool)]) -> String {
+    }
+ }
+ 
+-fn notice(b: &Builder, title: &str, text: &str, danger: bool) -> RawDiv {
++pub(super) fn notice(b: &Builder, title: &str, text: &str, danger: bool) -> RawDiv {
+    let tint = if danger { b.theme.danger } else { b.theme.text };
+    let mut card = b.card(4.0, 12.0, 8.0, if danger { 0.42 } else { 0.24 });
+    b.style_div(&mut card, |s| {
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index 8927b3b9..5aaa7c65 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -19,6 +19,7 @@ use plumecord_themes::link;
+ mod editor;
+ mod editor_page;
+ mod preview;
++pub(super) mod setting;
+ mod tab;
+ mod work;
+ 
+diff --git a/crates/runtime-desktop/src/gpui/themes/editor_page.rs b/crates/runtime-desktop/src/gpui/themes/editor_page.rs
+index 69056ce2..8c5750a1 100644
+--- a/crates/runtime-desktop/src/gpui/themes/editor_page.rs
++++ b/crates/runtime-desktop/src/gpui/themes/editor_page.rs
+@@ -135,9 +135,9 @@ const GRADIENT_HELP: &str = "A soft blend of two colors behind the whole window"
+ const SEARCH: &str = "Search all 752 colors";
+ const NARROW: &str = "Type more of a name to narrow it";
+ const WRAP: u8 = 1;
+-const OPEN_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
++pub(super) const OPEN_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                         d=\"M3.2 7.8 L1.7 9.3 L12 19.6 L22.3 9.3 L20.8 7.8 L12 16.6Z\"/></svg>";
+-const CLOSED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
++pub(super) const CLOSED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                           d=\"M7.8 3.2 L9.3 1.7 L19.6 12 L9.3 22.3 L7.8 20.8 L16.6 12Z\"/></svg>";
+ 
+ struct Page<'a> {
+diff --git a/crates/runtime-desktop/src/gpui/themes/setting.rs b/crates/runtime-desktop/src/gpui/themes/setting.rs
+new file mode 100644
+index 00000000..d3fdc193
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/themes/setting.rs
+@@ -0,0 +1,1130 @@
++use std::{
++   collections::BTreeSet,
++   ffi::c_void,
++   io::Read as _,
++   path::Path,
++   sync::{
++      Arc,
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicU64,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_runtime::{
++   Chosen,
++   Control,
++   Setting,
++   wasm::regex::Pattern,
++};
++use phoenix_themes::Color;
++use serde_json::{
++   Map,
++   Value,
++   json,
++};
++
++use super::{
++   editor_page::{
++      CLOSED_SVG,
++      OPEN_SVG,
++   },
++   preview::styled,
++   tab::{
++      CHECK_SVG,
++      Picker,
++      Slider,
++      dot,
++      glyph,
++      hex6,
++      ink,
++      picker,
++      push_line,
++      role,
++      slider,
++      theme,
++      wrapping,
++   },
++   work::{
++      Act,
++      Press,
++      from_hsl,
++      hsl_of,
++   },
++};
++use crate::{
++   gpui::{
++      Action,
++      BtnSize,
++      BtnVariant,
++      Builder,
++      ROW_TEXT_PX,
++      ROW_TITLE_PX,
++      RawDiv,
++      fill_row,
++      plugin_page::notice,
++   },
++   mana_theme::{
++      self,
++      color_to_hsla,
++   },
++   modal::{
++      self,
++      OnPress,
++   },
++};
++
++const HEX: &str = "plumecord-setting-hex";
++const TINT: Color = Color::rgb(0x31, 0x33, 0x38);
++const LINK: Color = Color::rgb(0xEB, 0x73, 0x96);
++const PRESETS: [u32; 20] = [
++   0x1E_1514, 0x17_2019, 0x13_171B, 0x1C_1C28, 0x40_2D2D, 0x3A_483D, 0x34_4242, 0x31_3D4B,
++   0x2D_2F47, 0x32_2B42, 0x3C_2E42, 0x42_2938, 0xB6_908F, 0xBF_A088, 0xD3_C77D, 0x86_AC86,
++   0x88_AAB3, 0x86_93B5, 0x8A_89BA, 0xAD_94BB,
++];
++const MOST_LINKS: usize = 50;
++const LONGEST_TRY: usize = 2000;
++const LARGEST_FILE: u64 = 1 << 20;
++const TRASH_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
++                         d=\"M9 2.5 H15 V4.5 H20.5 V6.5 H3.5 V4.5 H9Z M5.5 8.5 H18.5 L17.6 21.5 \
++                         H6.4Z\"/></svg>";
++const UP_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
++                      d=\"M12 4 L19.5 11.5 L18 13 L13 8 V20 H11 V8 L6 13 L4.5 11.5Z\"/></svg>";
++const DOWN_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
++                        d=\"M12 20 L4.5 12.5 L6 11 L11 16 V4 H13 V16 L18 11 L19.5 12.5Z\"/></svg>";
++const LISTS: [List; 2] = [
++   List {
++      key:   "stringRules",
++      title: "Simple Replacements",
++      text:  "Find some text and replace it, like brb with be right back",
++      find:  "The text to replace",
++   },
++   List {
++      key:   "regexRules",
++      title: "Regex Replacements",
++      text:  "Patterns for advanced users. Skip these if you don't know them",
++      find:  "The regex pattern, like /colou?r/gi",
++   },
++];
++const OTHERS: &str = "This rule is for other people's messages, which Plumecord leaves alone";
++const UNREADABLE: &str = "That file couldn't be read";
++const TOO_LARGE: &str = "That file is larger than 1 MB";
++const NOT_RULES: &str = "That file holds no Text Replace rules";
++
++static SHOWN: Mutex<Shown> = Mutex::new(Shown::new());
++static CHANGING: Mutex<()> = Mutex::new(());
++static TRIES: AtomicU64 = AtomicU64::new(0);
++
++struct List {
++   key:   &'static str,
++   title: &'static str,
++   text:  &'static str,
++   find:  &'static str,
++}
++
++struct Shown {
++   picking: Option<Option<usize>>,
++   hsl:     Option<[f32; 3]>,
++   hex:     Option<u32>,
++   open:    BTreeSet<(usize, usize)>,
++   search:  [String; 2],
++   sample:  String,
++   result:  String,
++}
++
++impl Shown {
++   const fn new() -> Self {
++      Self {
++         picking: None,
++         hsl:     None,
++         hex:     None,
++         open:    BTreeSet::new(),
++         search:  [String::new(), String::new()],
++         sample:  String::new(),
++         result:  String::new(),
++      }
++   }
++}
++
++fn shown() -> MutexGuard<'static, Shown> {
++   SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub(in crate::gpui) fn opened() {
++   *shown() = Shown::new();
++}
++
++#[derive(Clone)]
++struct Spot {
++   plugin: String,
++   key:    String,
++}
++
++impl Spot {
++   fn text(&self) -> Option<String> {
++      phoenix_runtime::plugins()
++         .into_iter()
++         .find(|info| info.name == self.plugin)?
++         .settings
++         .into_iter()
++         .find(|setting| setting.key == self.key)
++         .and_then(|setting| {
++            match setting.control {
++               Control::Text(text) => Some(text),
++               _ => None,
++            }
++         })
++   }
++
++   fn change(&self, change: impl FnOnce(&str) -> Option<String>) {
++      {
++         let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
++         let Some(text) = self.text() else {
++            return;
++         };
++         if let Some(next) = change(&text).filter(|next| *next != text) {
++            phoenix_runtime::set_setting(&self.plugin, &self.key, Chosen::Text(next));
++         }
++      }
++      crate::settings::refresh();
++   }
++
++   fn paint(&self, row: Option<usize>, color: Color) {
++      self.change(|text| {
++         let Some(row) = row else {
++            return Some(plain(color));
++         };
++         let mut links = links(text);
++         links.get_mut(row)?.1 = color;
++         Some(link_lines(&links))
++      });
++   }
++
++   fn rules(&self, change: impl FnOnce(&mut Rules)) {
++      self.change(|text| {
++         let mut rules = Rules::read(text)?;
++         change(&mut rules);
++         Some(rules.written())
++      });
++      self.retry();
++   }
++
++   fn id(&self, part: &str) -> String {
++      format!("sunbird-set-{}-{}-{part}", self.plugin, self.key)
++   }
++
++   fn retry(&self) {
++      let turn = TRIES.fetch_add(1, Ordering::AcqRel) + 1;
++      let sample = shown().sample.clone();
++      if sample.is_empty() {
++         shown().result.clear();
++         crate::settings::redraw();
++         return;
++      }
++      let spot = self.clone();
++      let tried = move || {
++         let result = spot
++            .text()
++            .and_then(|text| Rules::read(&text))
++            .map(|rules| rules.tried(&sample))
++            .unwrap_or_default();
++         if TRIES.load(Ordering::Acquire) == turn {
++            shown().result = result;
++            crate::settings::redraw();
++         }
++      };
++      if let Err(err) = std::thread::Builder::new()
++         .name("plumecord-rule-tester".to_owned())
++         .spawn(tried)
++      {
++         log::warn!("settings: no thread to try rules on: {err}");
++      }
++   }
++}
++
++fn plain(color: Color) -> String {
++   color.with_alpha(255).to_hex().split_off(1)
++}
++
++fn links(text: &str) -> Vec<(String, Color)> {
++   text
++      .lines()
++      .map(str::trim)
++      .filter(|line| !line.is_empty())
++      .map(|line| {
++         let (pattern, last) = line.rsplit_once(char::is_whitespace).unwrap_or(("", line));
++         match Some(last)
++            .filter(|last| last.starts_with('#'))
++            .and_then(hex6)
++         {
++            Some(color) => (pattern.trim_end().to_owned(), color),
++            None => (line.to_owned(), LINK),
++         }
++      })
++      .collect()
++}
++
++fn link_lines(links: &[(String, Color)]) -> String {
++   links
++      .iter()
++      .map(|(pattern, color)| format!("{} #{}", pattern.trim(), plain(*color)))
++      .collect::<Vec<_>>()
++      .join("\n")
++}
++
++type Rule = Map<String, Value>;
++
++#[derive(Debug, Default, PartialEq)]
++struct Rules([Vec<Rule>; 2]);
++
++impl Rules {
++   fn read(text: &str) -> Option<Self> {
++      if text.trim_start().starts_with('{') {
++         return Self::from_json(&serde_json::from_str(text).ok()?);
++      }
++      let mut rules = Self::default();
++      for (find, replace) in text.lines().filter_map(|line| line.rsplit_once("=>")) {
++         let find = find.trim();
++         let mut rule = empty();
++         rule.insert("find".to_owned(), find.into());
++         rule.insert("replace".to_owned(), replace.into());
++         rules.0[usize::from(slashed(find).is_some())].push(rule);
++      }
++      Some(rules)
++   }
++
++   fn from_json(json: &Value) -> Option<Self> {
++      let json = json.as_object()?;
++      Some(Self(LISTS.map(|list| {
++         json
++            .get(list.key)
++            .and_then(Value::as_array)
++            .into_iter()
++            .flatten()
++            .filter_map(Value::as_object)
++            .cloned()
++            .collect()
++      })))
++   }
++
++   fn written(&self) -> String {
++      let [simple, regex] = &self.0;
++      json!({ "stringRules": simple, "regexRules": regex }).to_string()
++   }
++
++   fn add(&mut self, more: Self) -> usize {
++      let mut added = 0;
++      for (list, more) in self.0.iter_mut().zip(more.0) {
++         list.retain(|rule| !field(rule, "find").is_empty());
++         let before = list.len();
++         list.extend(
++            more
++               .into_iter()
++               .filter(|rule| !field(rule, "find").is_empty()),
++         );
++         added += list.len() - before;
++      }
++      added
++   }
++
++   fn tried(&self, sample: &str) -> String {
++      let mut text = sample.to_owned();
++      for (at, list) in self.0.iter().enumerate() {
++         for rule in list {
++            let (only, unless) = (
++               field(rule, "onlyIfIncludes"),
++               field(rule, "onlyIfNotIncludes"),
++            );
++            if field(rule, "find").is_empty()
++               || others(rule)
++               || !text.contains(only)
++               || (!unless.is_empty() && text.contains(unless))
++            {
++               continue;
++            }
++            let Ok(pattern) = pattern(rule, at == 1) else {
++               continue;
++            };
++            let replace = field(rule, "replace").replace("\\n", "\n");
++            if at == 1 {
++               text = pattern.replace(&text, &replace).unwrap_or(text);
++            } else if let Some(out) = pattern.replace(&format!(" {text} "), &replace) {
++               let out = out.strip_prefix(char::is_whitespace).unwrap_or(&out);
++               text = out
++                  .strip_suffix(char::is_whitespace)
++                  .unwrap_or(out)
++                  .to_owned();
++            }
++         }
++      }
++      text
++   }
++}
++
++const FIELDS: [&str; 5] = [
++   "name",
++   "find",
++   "replace",
++   "onlyIfIncludes",
++   "onlyIfNotIncludes",
++];
++
++fn empty() -> Rule {
++   FIELDS
++      .into_iter()
++      .map(|name| (name, ""))
++      .chain([("scope", "myMessages")])
++      .map(|(name, value)| (name.to_owned(), value.into()))
++      .collect()
++}
++
++fn field<'a>(rule: &'a Rule, name: &str) -> &'a str {
++   rule.get(name).and_then(Value::as_str).unwrap_or_default()
++}
++
++fn others(rule: &Rule) -> bool {
++   field(rule, "scope") == "othersMessages"
++}
++
++fn slashed(find: &str) -> Option<(&str, &str)> {
++   find
++      .strip_prefix('/')?
++      .rsplit_once('/')
++      .filter(|(source, flags)| {
++         !source.is_empty() && flags.chars().all(|flag| flag.is_ascii_lowercase())
++      })
++}
++
++fn pattern(rule: &Rule, regex: bool) -> Result<Pattern, String> {
++   let find = field(rule, "find");
++   if regex {
++      let (source, flags) = slashed(find).unwrap_or((find, "g"));
++      return Pattern::new(source, flags);
++   }
++   let mut source = String::with_capacity(find.len());
++   for letter in find.chars() {
++      if "\\^$.*+?()[]{}|".contains(letter) {
++         source.push('\\');
++      }
++      source.push(letter);
++   }
++   Pattern::new(&source, "g")
++}
++
++fn name(rule: &Rule, at: usize) -> String {
++   match (field(rule, "name"), field(rule, "find")) {
++      ("", "") => format!("Empty Rule {}", at + 1),
++      ("", find) => format!("Rule {} - {find}", at + 1),
++      (name, _) => name.to_owned(),
++   }
++}
++
++fn found(rule: &Rule, search: &str) -> bool {
++   let search = search.trim().to_lowercase();
++   search.is_empty()
++      || FIELDS
++         .iter()
++         .any(|name| field(rule, name).to_lowercase().contains(&search))
++}
++
++fn contrast(color: Color, light: bool) -> Option<bool> {
++   let bright = color.relative_luminance();
++   let hard = if light {
++      !(0.26..=0.65).contains(&bright)
++   } else {
++      bright > 0.12
++   };
++   hard.then(|| !(0.12..0.26).contains(&bright) && !(light && bright > 0.65))
++}
++
++struct Page<'a> {
++   b:      &'a Builder,
++   spot:   Spot,
++   title:  &'a str,
++   text:   &'a str,
++   window: *mut c_void,
++   app:    *mut c_void,
++}
++
++pub(in crate::gpui) fn block(
++   b: &Builder,
++   plugin: &str,
++   setting: &Setting,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> Option<RawDiv> {
++   let page = Page {
++      b,
++      spot: Spot {
++         plugin: plugin.to_owned(),
++         key:    setting.key.clone(),
++      },
++      title: &setting.title,
++      text: setting.description.as_deref().unwrap_or_default(),
++      window,
++      app,
++   };
++   let value = match &setting.control {
++      Control::Text(value) => value,
++      Control::Number(number)
++         if matches!(plugin, "links-embeds" | "notification-volume") && setting.key == "volume" =>
++      {
++         return Some(page.percent(*number));
++      },
++      _ => return None,
++   };
++   match (plugin, setting.key.as_str()) {
++      ("client-theme", "color") => Some(page.tint(hex6(value).unwrap_or(TINT))),
++      ("links-embeds", "patterns") => Some(page.links(&links(value))),
++      ("text-replace", "rules") => Some(page.rules(&Rules::read(value)?)),
++      _ => None,
++   }
++}
++
++impl Page<'_> {
++   fn percent(&self, now: f64) -> RawDiv {
++      const STOPS: usize = 101;
++      let b = self.b;
++      let at = (0..STOPS)
++         .find(|stop| now < f64::from(*stop as u32) + 0.5)
++         .unwrap_or(STOPS - 1);
++      let track = slider(
++         b,
++         &Slider {
++            count: STOPS,
++            at,
++            marks: &[(0, "0%"), (STOPS - 1, "100%")],
++            tint: None,
++         },
++         |stop| {
++            let spot = self.spot.clone();
++            Act::Do(Press(Arc::new(move || {
++               let percent = f64::from(stop as u32);
++               phoenix_runtime::set_setting(&spot.plugin, &spot.key, Chosen::Number(percent));
++               crate::settings::refresh();
++            })))
++         },
++      );
++      let title = format!("{} {at}%", self.title);
++      b.push_div(
++         b.push_div(b.v_stack(10.0), self.heading(&title, self.text)),
++         track,
++      )
++   }
++
++   fn heading(&self, title: &str, text: &str) -> RawDiv {
++      self
++         .b
++         .setting_text(title, Some(text))
++         .unwrap_or_else(|| self.b.text_block(title, text))
++   }
++
++   fn button(&self, id: &str, label: &str, variant: BtnVariant, press: OnPress) -> RawDiv {
++      self.b.push_button(
++         self.b.h_row(0.0, false),
++         &self.spot.id(id),
++         label,
++         variant,
++         BtnSize::Small,
++         Action::Press(press),
++      )
++   }
++
++   fn icon(&self, row: RawDiv, svg: &str, letter: &str, press: OnPress) -> RawDiv {
++      match self.b.icon_button(svg, letter, Action::Press(press)) {
++         Some(icon) => self.b.push_div(row, icon),
++         None => row,
++      }
++   }
++
++   fn field(
++      &self,
++      id: &str,
++      value: &str,
++      placeholder: &'static str,
++      typed: impl Fn(String) + Send + Sync + 'static,
++   ) -> RawDiv {
++      let mut holder = styled(self.b, self.b.raw_div(), fill_row);
++      if let Some(mut field) = modal::setting_line(
++         self.window,
++         self.app,
++         &self.spot.id(id),
++         value,
++         placeholder,
++         Arc::new(typed),
++      ) {
++         self.b.push_any(&mut holder, &mut field);
++      }
++      holder
++   }
++
++   fn swatch(&self, row: Option<usize>, color: Color) -> RawDiv {
++      let press: OnPress = Arc::new(move || {
++         let mut shown = shown();
++         shown.picking = if shown.picking == Some(row) {
++            None
++         } else {
++            Some(row)
++         };
++         shown.hsl = None;
++         shown.hex = None;
++      });
++      dot(
++         self.b,
++         Some(color_to_hsla(color, None)),
++         None,
++         Act::Do(Press(press)),
++         36.0,
++      )
++   }
++
++   fn picker(&self, row: Option<usize>, color: Color) -> Option<RawDiv> {
++      let (hsl, hex) = {
++         let shown = shown();
++         if shown.picking != Some(row) {
++            return None;
++         }
++         (shown.hsl, shown.hex)
++      };
++      let typed = |color: Color| {
++         {
++            let mut shown = shown();
++            shown.hex = Some(color.with_alpha(255).to_rgba_u32());
++            shown.hsl = None;
++         }
++         let spot = self.spot.clone();
++         modal::page_work(move || spot.paint(row, color));
++      };
++      let spot = Arc::new(self.spot.clone());
++      Some(picker(
++         self.b,
++         &Picker {
++            field: HEX,
++            color,
++            hsl: hsl
++               .filter(|hsl| from_hsl(*hsl) == color)
++               .unwrap_or_else(|| hsl_of(color)),
++            hex,
++            shown: |packed| shown().hex = Some(packed),
++            typed: &typed,
++            act: &|hsl| {
++               let spot = Arc::clone(&spot);
++               Act::Do(Press(Arc::new(move || {
++                  shown().hsl = Some(hsl);
++                  spot.paint(row, from_hsl(hsl));
++               })))
++            },
++         },
++         self.window,
++         self.app,
++      ))
++   }
++
++   fn tint(&self, color: Color) -> RawDiv {
++      let b = self.b;
++      let head = b.push_div(b.h_row(16.0, true), self.heading(self.title, self.text));
++      let head = b.push_div(head, self.swatch(None, color));
++      let mut presets = wrapping(b, 7.0);
++      for preset in PRESETS.map(role) {
++         let mark = (preset == color)
++            .then(|| glyph(b, CHECK_SVG, "\u{2713}", ink(preset), 16.0))
++            .flatten();
++         let spot = self.spot.clone();
++         let act = Act::Do(Press(Arc::new(move || {
++            shown().hsl = None;
++            spot.paint(None, preset);
++         })));
++         let preset = Some(color_to_hsla(preset, None));
++         presets = b.push_div(presets, dot(b, preset, mark, act, 24.0));
++      }
++      let mut body = b.push_div(b.push_div(b.v_stack(14.0), head), presets);
++      if let Some(picker) = self.picker(None, color) {
++         body = b.push_div(body, picker);
++      }
++      let light = mana_theme::dark() == Some(false);
++      if let Some(fixable) = contrast(color, light) {
++         let text = match (fixable, light) {
++            (false, _) => "This color won't contrast well with text",
++            (true, true) => {
++               "This color won't contrast well with text. It fits Discord's dark mode better"
++            },
++            (true, false) => {
++               "This color won't contrast well with text. It fits Discord's light mode better"
++            },
++         };
++         body = b.push_div(body, notice(b, "Your theme won't look good", text, true));
++      }
++      if color == TINT {
++         return body;
++      }
++      let spot = self.spot.clone();
++      let reset = self.button(
++         "reset",
++         "Reset Theme Color",
++         BtnVariant::Secondary,
++         Arc::new(move || spot.paint(None, TINT)),
++      );
++      b.push_div(body, reset)
++   }
++
++   fn links(&self, rows: &[(String, Color)]) -> RawDiv {
++      let b = self.b;
++      let mut body = b.push_div(b.v_stack(10.0), self.heading(self.title, self.text));
++      for (at, (pattern, color)) in rows.iter().enumerate() {
++         let spot = self.spot.clone();
++         let field = self.field(&at.to_string(), pattern, "*.example.com", move |typed| {
++            spot.change(|text| {
++               let mut rows = links(text);
++               rows.get_mut(at)?.0 = typed;
++               Some(link_lines(&rows))
++            });
++         });
++         let mut row = b.push_div(b.h_row(8.0, false), field);
++         row = b.push_div(row, self.swatch(Some(at), *color));
++         let spot = self.spot.clone();
++         let remove: OnPress = Arc::new(move || {
++            shown().picking = None;
++            modal::refill_page_fields("");
++            spot.change(|text| {
++               let mut rows = links(text);
++               if at < rows.len() {
++                  rows.remove(at);
++               }
++               Some(link_lines(&rows))
++            });
++         });
++         row = self.icon(row, TRASH_SVG, "\u{2715}", remove);
++         body = b.push_div(body, row);
++         if let Some(picker) = self.picker(Some(at), *color) {
++            body = b.push_div(body, picker);
++         }
++      }
++      if rows.len() >= MOST_LINKS {
++         return body;
++      }
++      let spot = self.spot.clone();
++      let add = self.button(
++         "add",
++         "Add New",
++         BtnVariant::Secondary,
++         Arc::new(move || {
++            modal::refill_page_fields("");
++            spot.change(|text| {
++               let mut rows = links(text);
++               rows.push((String::new(), LINK));
++               Some(link_lines(&rows))
++            });
++         }),
++      );
++      b.push_div(body, add)
++   }
++
++   fn rules(&self, rules: &Rules) -> RawDiv {
++      let b = self.b;
++      let mut body = b.push_div(b.v_stack(28.0), self.tester());
++      for (at, list) in LISTS.iter().enumerate() {
++         body = b.push_div(body, self.list(at, list, &rules.0[at]));
++      }
++      let spot = self.spot.clone();
++      let import = self.button(
++         "import",
++         "Import JSON",
++         BtnVariant::Secondary,
++         Arc::new(move || {
++            let spot = spot.clone();
++            std::thread::spawn(move || import(&spot));
++         }),
++      );
++      let text = "Adds the rules of a file you exported from Vencord or Equicord to yours";
++      let head = b.push_div(b.h_row(16.0, true), self.heading("Import rules", text));
++      b.push_div(body, b.push_div(head, import))
++   }
++
++   fn tester(&self) -> RawDiv {
++      let b = self.b;
++      let (sample, result) = {
++         let shown = shown();
++         (shown.sample.clone(), shown.result.clone())
++      };
++      let head = self.heading("Rule Tester", "Nothing you type here is sent or saved");
++      let spot = self.spot.clone();
++      let field = self.field(
++         "sample",
++         &sample,
++         "Type a message to test rules on",
++         move |typed| {
++            shown().sample = typed.chars().take(LONGEST_TRY).collect();
++            spot.retry();
++         },
++      );
++      let body = b.push_div(b.push_div(b.v_stack(10.0), head), field);
++      let mut line = b.raw_div();
++      b.input_surface(&mut line);
++      let (text, color) = if result.is_empty() {
++         ("Message with rules applied", b.theme.muted)
++      } else {
++         (result.as_str(), b.theme.text)
++      };
++      b.push_div(body, push_line(b, line, text, color, ROW_TITLE_PX))
++   }
++
++   fn list(&self, at: usize, list: &List, rules: &[Rule]) -> RawDiv {
++      let b = self.b;
++      let (search, open) = {
++         let shown = shown();
++         (shown.search[at].clone(), shown.open.clone())
++      };
++      let mut body = b.push_div(b.v_stack(10.0), self.heading(list.title, list.text));
++      if rules.len() > 1 || !search.is_empty() {
++         let field = self.field(
++            &format!("search-{at}"),
++            &search,
++            "Search for a rule...",
++            move |typed| {
++               shown().search[at] = typed;
++               crate::settings::redraw();
++            },
++         );
++         body = b.push_div(body, field);
++      }
++      let moves = search.trim().is_empty().then_some(rules.len());
++      let mut any = false;
++      for (row, rule) in rules.iter().enumerate() {
++         if found(rule, &search) {
++            any = true;
++            let card = self.card((at, row), rule, open.contains(&(at, row)), moves);
++            body = b.push_div(body, card);
++         }
++      }
++      if !any && !search.is_empty() {
++         body = push_line(
++            b,
++            body,
++            "No rules match your search",
++            b.theme.muted,
++            ROW_TEXT_PX,
++         );
++      }
++      if rules
++         .last()
++         .is_some_and(|rule| field(rule, "find").is_empty())
++      {
++         return body;
++      }
++      let (spot, last) = (self.spot.clone(), rules.len());
++      let add = self.button(
++         &format!("add-{at}"),
++         "Add Rule",
++         BtnVariant::Secondary,
++         Arc::new(move || {
++            {
++               let mut shown = shown();
++               shown.search[at].clear();
++               shown.open.insert((at, last));
++            }
++            modal::refill_page_fields("");
++            spot.rules(|rules| rules.0[at].push(empty()));
++         }),
++      );
++      b.push_div(body, add)
++   }
++
++   fn card(
++      &self,
++      (at, row): (usize, usize),
++      rule: &Rule,
++      open: bool,
++      moves: Option<usize>,
++   ) -> RawDiv {
++      let b = self.b;
++      let svg = if open { OPEN_SVG } else { CLOSED_SVG };
++      let mut title = styled(b, b.h_row(8.0, false), fill_row);
++      if let Some(chevron) = glyph(b, svg, "\u{203a}", b.theme.muted, 14.0) {
++         title = b.push_div(title, chevron);
++      }
++      title = push_line(b, title, &name(rule, row), b.theme.strong, ROW_TITLE_PX);
++      let toggle: OnPress = Arc::new(move || {
++         let mut shown = shown();
++         if !shown.open.remove(&(at, row)) {
++            shown.open.insert((at, row));
++         }
++      });
++      let title = b.clickable(title, theme(Act::Do(Press(toggle))));
++      let mut head = b.push_div(b.h_row(4.0, true), title);
++      if let Some(count) = moves {
++         for (svg, letter, to) in [
++            (UP_SVG, "\u{2191}", row.checked_sub(1)),
++            (DOWN_SVG, "\u{2193}", Some(row + 1).filter(|to| *to < count)),
++         ] {
++            if let Some(to) = to {
++               let spot = self.spot.clone();
++               head = self.icon(
++                  head,
++                  svg,
++                  letter,
++                  Arc::new(move || swap(&spot, at, row, to)),
++               );
++            }
++         }
++      }
++      let mut card = b.push_div(b.card(12.0, 12.0, 8.0, 0.24), head);
++      if others(rule) {
++         card = push_line(b, card, OTHERS, b.theme.muted, ROW_TEXT_PX);
++      }
++      if at == 1
++         && !field(rule, "find").is_empty()
++         && let Err(error) = pattern(rule, true)
++      {
++         let text = format!("This pattern does not work, {error}");
++         card = push_line(b, card, &text, b.theme.danger, ROW_TEXT_PX);
++      }
++      if !open {
++         return card;
++      }
++      for (label, name, placeholder) in [
++         (
++            "Name",
++            "name",
++            "An optional name to help you identify this rule",
++         ),
++         ("Find", "find", LISTS[at].find),
++         (
++            "Replace",
++            "replace",
++            "The text to replace the found text with",
++         ),
++         (
++            "Only if includes",
++            "onlyIfIncludes",
++            "Optional, only if the message includes this text",
++         ),
++         (
++            "Only if not includes",
++            "onlyIfNotIncludes",
++            "Optional, only if the message does not include this text",
++         ),
++      ] {
++         let spot = self.spot.clone();
++         let input = self.field(
++            &format!("{at}-{row}-{name}"),
++            field(rule, name),
++            placeholder,
++            move |typed| {
++               spot.rules(|rules| {
++                  if let Some(rule) = rules.0[at].get_mut(row) {
++                     rule.insert(name.to_owned(), typed.into());
++                  }
++               });
++            },
++         );
++         let line = push_line(b, b.v_stack(6.0), label, b.theme.text, ROW_TEXT_PX);
++         card = b.push_div(card, b.push_div(line, input));
++      }
++      let spot = self.spot.clone();
++      let delete = self.button(
++         &format!("{at}-{row}-delete"),
++         "Delete Rule",
++         BtnVariant::Critical,
++         Arc::new(move || {
++            {
++               let mut shown = shown();
++               shown.open = without(&shown.open, (at, row));
++            }
++            modal::refill_page_fields("");
++            spot.rules(|rules| {
++               if row < rules.0[at].len() {
++                  rules.0[at].remove(row);
++               }
++            });
++         }),
++      );
++      b.push_div(card, delete)
++   }
++}
++
++fn without(open: &BTreeSet<(usize, usize)>, gone: (usize, usize)) -> BTreeSet<(usize, usize)> {
++   open
++      .iter()
++      .filter(|card| **card != gone)
++      .map(|&(list, row)| (list, row - usize::from(list == gone.0 && row > gone.1)))
++      .collect()
++}
++
++fn swap(spot: &Spot, list: usize, from: usize, to: usize) {
++   {
++      let mut shown = shown();
++      let (one, other) = ((list, from), (list, to));
++      if shown.open.contains(&one) != shown.open.contains(&other) {
++         for card in [one, other] {
++            if !shown.open.remove(&card) {
++               shown.open.insert(card);
++            }
++         }
++      }
++   }
++   modal::refill_page_fields("");
++   spot.rules(|rules| {
++      if from.max(to) < rules.0[list].len() {
++         rules.0[list].swap(from, to);
++      }
++   });
++}
++
++fn import(spot: &Spot) {
++   let pick = phoenix_ui_desktop::Pick {
++      title:      "Import Text Replace Rules (.json)",
++      label:      "JSON",
++      extensions: &["json"],
++   };
++   let Some(path) = phoenix_ui_desktop::pick_path(&pick) else {
++      return;
++   };
++   let more = match rules_in(&path) {
++      Ok(more) => more,
++      Err(why) => {
++         log::warn!("text replace: rules were not imported, {why}");
++         phoenix_ui_desktop::toast(why);
++         return;
++      },
++   };
++   let mut added = 0;
++   shown().open.clear();
++   modal::refill_page_fields("");
++   spot.rules(|rules| added = rules.add(more));
++   phoenix_ui_desktop::toast(&match added {
++      0 => NOT_RULES.to_owned(),
++      1 => "Added 1 rule".to_owned(),
++      _ => format!("Added {added} rules"),
++   });
++}
++
++fn rules_in(path: &Path) -> Result<Rules, &'static str> {
++   let mut bytes = Vec::new();
++   std::fs::File::open(path)
++      .and_then(|file| file.take(LARGEST_FILE + 1).read_to_end(&mut bytes))
++      .map_err(|_| UNREADABLE)?;
++   if bytes.len() as u64 > LARGEST_FILE {
++      return Err(TOO_LARGE);
++   }
++   serde_json::from_slice(&bytes)
++      .ok()
++      .and_then(|json| Rules::from_json(&json))
++      .ok_or(NOT_RULES)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      BTreeSet,
++      Color,
++      LINK,
++      Rules,
++      contrast,
++      empty,
++      field,
++      found,
++      link_lines,
++      links,
++      name,
++      pattern,
++      plain,
++      without,
++   };
++
++   #[test]
++   fn link_rows_come_back_as_they_were_written() {
++      let rows =
++         links("*.example.com #EB7396\n\n  github.com   #00ff00\nno-color.example\n #123456");
++      assert_eq!(rows, [
++         ("*.example.com".to_owned(), LINK),
++         ("github.com".to_owned(), Color::rgb(0, 0xFF, 0)),
++         ("no-color.example".to_owned(), LINK),
++         (String::new(), Color::rgb(0x12, 0x34, 0x56)),
++      ]);
++      assert_eq!(links(&link_lines(&rows)), rows);
++      assert_eq!(links("example.com/#anchor")[0].0, "example.com/#anchor");
++      assert_eq!(plain(LINK), "eb7396");
++   }
++
++   #[test]
++   fn rules_are_read_from_lines_and_from_json() {
++      let rules = Rules::read("brb=>be right back\n/colou?r/gi=>hue\nnothing").expect("rules");
++      assert_eq!((rules.0[0].len(), rules.0[1].len()), (1, 1));
++      assert_eq!(rules.tried("brb, Color"), "be right back, hue");
++      assert_eq!(Rules::read(&rules.written()).as_ref(), Some(&rules));
++      assert_eq!(Rules::read("{ not json"), None);
++      assert_eq!(Rules::read(""), Some(Rules::default()));
++   }
++
++   #[test]
++   fn a_rule_keeps_the_parts_the_page_does_not_show() {
++      let text = r#"{"stringRules":[{"find":"a","replace":"b","onlyIn":"1, 2","id":"x"}]}"#;
++      let rules = Rules::read(text).expect("rules");
++      let again = Rules::read(&rules.written()).expect("rules");
++      assert_eq!(field(&again.0[0][0], "onlyIn"), "1, 2");
++      assert_eq!(field(&again.0[0][0], "id"), "x");
++   }
++
++   #[test]
++   fn the_tester_follows_the_conditions() {
++      let rules = Rules::read(
++         r#"{"stringRules":[
++            {"find":"lol","replace":"laughing","onlyIfIncludes":"haha"},
++            {"find":"brb","replace":"back\\nsoon","onlyIfNotIncludes":"jk"},
++            {"find":"cat","replace":"dog","scope":"othersMessages"},
++            {"find":"","replace":"never"}
++         ],"regexRules":[{"find":"(","replace":"x"},{"find":"e+","replace":"[$&]"}]}"#,
++      )
++      .expect("rules");
++      assert_eq!(rules.tried("lol"), "lol");
++      assert_eq!(rules.tried("haha lol"), "haha laughing");
++      assert_eq!(rules.tried("brb jk"), "brb jk");
++      assert_eq!(rules.tried("brb"), "back\nsoon");
++      assert_eq!(rules.tried("cat feet"), "cat f[ee]t");
++      assert!(pattern(&rules.0[1][0], true).is_err());
++   }
++
++   #[test]
++   fn imported_rules_join_the_ones_there() {
++      let mut rules = Rules::read("a=>b").expect("rules");
++      rules.0[0].push(empty());
++      let more = Rules::read(r#"{"stringRules":[{"find":"c"},{"find":""}],"regexRules":[]}"#);
++      assert_eq!(rules.add(more.expect("rules")), 1);
++      assert_eq!(rules.0[0].len(), 2);
++   }
++
++   #[test]
++   fn cards_are_named_and_found_like_the_original() {
++      let mut rule = empty();
++      assert_eq!(name(&rule, 1), "Empty Rule 2");
++      rule.insert("find".to_owned(), "brb".into());
++      assert_eq!(name(&rule, 0), "Rule 1 - brb");
++      assert!(found(&rule, " BRB ") && found(&rule, "") && !found(&rule, "lol"));
++      rule.insert("name".to_owned(), "Short".into());
++      assert_eq!(name(&rule, 0), "Short");
++   }
++
++   #[test]
++   fn deleting_a_card_keeps_the_others_open() {
++      let open = BTreeSet::from([(0, 1), (0, 2), (0, 4), (1, 4)]);
++      assert_eq!(
++         without(&open, (0, 2)),
++         BTreeSet::from([(0, 1), (0, 3), (1, 4)])
++      );
++   }
++
++   #[test]
++   fn hard_to_read_colors_are_named() {
++      let grey = |part: u8| Color::rgb(part, part, part);
++      assert_eq!(contrast(grey(0x33), false), None);
++      assert_eq!(contrast(grey(0x70), false), Some(false));
++      assert_eq!(contrast(grey(0xC0), false), Some(true));
++      assert_eq!(contrast(grey(0xC0), true), None);
++      assert_eq!(contrast(grey(0x33), true), Some(true));
++      assert_eq!(contrast(grey(0xF0), true), Some(false));
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui/themes/tab.rs b/crates/runtime-desktop/src/gpui/themes/tab.rs
+index 2bf195a6..75926575 100644
+--- a/crates/runtime-desktop/src/gpui/themes/tab.rs
++++ b/crates/runtime-desktop/src/gpui/themes/tab.rs
+@@ -311,10 +311,10 @@ pub(super) fn share(at: usize, count: usize) -> f32 {
+ }
+ 
+ #[expect(clippy::cast_precision_loss, reason = "a stop among a few dozen")]
+-fn hue_act(at: usize, [_, s, l]: [f32; 3]) -> Act {
++fn hue_at(at: usize, [_, s, l]: [f32; 3]) -> [f32; 3] {
+    let vivid = if s < 0.05 { 0.6 } else { s };
+    let lit = if (0.05..=0.95).contains(&l) { l } else { 0.5 };
+-   Act::Hsl([at as f32 / HUES as f32, vivid, lit])
++   [at as f32 / HUES as f32, vivid, lit]
+ }
+ 
+ #[expect(
+@@ -358,7 +358,7 @@ fn rows(b: &Builder, title: &str, rows: impl IntoIterator<Item = RawDiv>) -> Raw
+    b.push_div(section, b.plain_rows(rows))
+ }
+ 
+-fn wrapping(b: &Builder, gap: f32) -> RawDiv {
++pub(super) fn wrapping(b: &Builder, gap: f32) -> RawDiv {
+    styled(b, b.h_row(gap, false), |s| s.set(s.at.flex_wrap, WRAP))
+ }
+ 
+@@ -705,8 +705,14 @@ fn add_box(b: &Builder, ui: &Ui, window: *mut c_void, app: *mut c_void) -> RawDi
+    block
+ }
+ 
+-fn dot(b: &Builder, color: Option<Hsla>, mark: Option<RawDiv>, act: Act) -> RawDiv {
+-   let side = b.px(SWATCH);
++pub(super) fn dot(
++   b: &Builder,
++   color: Option<Hsla>,
++   mark: Option<RawDiv>,
++   act: Act,
++   side: f32,
++) -> RawDiv {
++   let side = b.px(side);
+    let round = b.px(6.0);
+    let mut fill = styled(b, b.h_row(0.0, false), |s| {
+       s.lengths(&s.at.size, side);
+@@ -747,6 +753,7 @@ fn accent_part(
+          Some(entry.paint.accent),
+          own.is_none().then(|| check(theirs)).flatten(),
+          Act::Accent(None),
++         SWATCH,
+       ),
+    );
+    let mark = custom.map_or_else(
+@@ -754,7 +761,7 @@ fn accent_part(
+       check,
+    );
+    let filled = custom.map(|color| color_to_hsla(color, None));
+-   swatches = b.push_div(swatches, dot(b, filled, mark, Act::Custom));
++   swatches = b.push_div(swatches, dot(b, filled, mark, Act::Custom, SWATCH));
+    for color in ROLE.iter().map(|packed| role(*packed)) {
+       let mark = (own == Some(color)).then(|| check(color)).flatten();
+       swatches = b.push_div(
+@@ -764,13 +771,24 @@ fn accent_part(
+             Some(color_to_hsla(color, None)),
+             mark,
+             Act::Accent(Some(color)),
++            SWATCH,
+          ),
+       );
+    }
+    let mut part = b.push_div(b.v_stack(10.0), swatches);
+    part = push_line(b, part, ACCENT_NOTE, b.theme.muted, ROW_TEXT_PX);
+    if ui.picker {
+-      part = b.push_div(part, picker(b, ui, own.unwrap_or(theirs), window, app));
++      let color = own.unwrap_or(theirs);
++      let open = Picker {
++         field: HEX_FIELD,
++         color,
++         hsl: ui.hsl.unwrap_or_else(|| hsl_of(color)),
++         hex: ui.hex,
++         shown: hex_shown,
++         typed: &typed,
++         act: &Act::Hsl,
++      };
++      part = b.push_div(part, picker(b, &open, window, app));
+    }
+    if let Some(area) = ui.hint {
+       let hint = format!("Hard to read on {area}");
+@@ -779,21 +797,39 @@ fn accent_part(
+    part
+ }
+ 
+-fn picker(b: &Builder, ui: &Ui, color: Color, window: *mut c_void, app: *mut c_void) -> RawDiv {
++pub(super) struct Picker<'a> {
++   pub field: &'static str,
++   pub color: Color,
++   pub hsl:   [f32; 3],
++   pub hex:   Option<u32>,
++   pub shown: fn(u32),
++   pub typed: &'a dyn Fn(Color),
++   pub act:   &'a dyn Fn([f32; 3]) -> Act,
++}
++
++pub(super) fn picker(
++   b: &Builder,
++   picker: &Picker<'_>,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> RawDiv {
++   let &Picker {
++      color, hsl, act, ..
++   } = picker;
+    let packed = color.with_alpha(255).to_rgba_u32();
+-   let stale = ui.hex != Some(packed);
++   let stale = picker.hex != Some(packed);
+    let hex = stale.then(|| color.with_alpha(255).to_hex());
+    let field = modal::tab_field(
+       app,
+       window,
+-      HEX_FIELD,
++      picker.field,
+       None,
+       HEX_PLACEHOLDER,
+       hex.as_deref(),
+       true,
+    );
+    if stale {
+-      hex_shown(packed);
++      (picker.shown)(packed);
+    }
+    let mut head = b.h_row(12.0, false);
+    head = b.push_div(head, swatch(b, 40.0, 40.0, color_to_hsla(color, None), 6.0));
+@@ -808,7 +844,7 @@ fn picker(b: &Builder, ui: &Ui, color: Color, window: *mut c_void, app: *mut c_v
+       if let Some(typed_color) = field.text.as_deref().and_then(hex6)
+          && typed_color != color
+       {
+-         typed(typed_color);
++         (picker.typed)(typed_color);
+       }
+    }
+    let mut lines = vec![control_row(
+@@ -831,7 +867,6 @@ pub(super) fn hsl_sliders(
+    hsl: [f32; 3],
+    act: impl Fn([f32; 3]) -> Act,
+ ) -> [(&'static str, Option<String>, RawDiv); 3] {
+-   let hsl = ui.hsl.unwrap_or_else(|| hsl_of(color));
+    let hues = |at: usize| {
+       #[expect(clippy::cast_precision_loss, reason = "one of 24 hues")]
+       let hue = at as f32 / HUES as f32;
+@@ -856,8 +891,6 @@ pub(super) fn hsl_sliders(
+             marks: &[],
+             tint:  None,
+          },
+-         |at| hue_act(at, hsl),
+-               Act::Hsl(next)
+          |at| {
+             let mut next = hsl;
+             next[channel] = share(at, SHARES);
+@@ -1785,7 +1818,6 @@ mod tests {
+       super::{
+          preview::paint,
+          work::{
+-            Act,
+             Entry,
+             Lists,
+             Ui,
+@@ -1803,7 +1835,7 @@ mod tests {
+       engine_actions,
+       engine_note,
+       hex6,
+-      hue_act,
++      hue_at,
+       hue_stop,
+       measured,
+       old_note,
+@@ -2018,8 +2050,8 @@ mod tests {
+       assert_eq!(stop(f32::NAN, SHARES), 0);
+       assert_eq!(hue_stop(0.99), 0);
+       assert_eq!(hue_stop(0.5), HUES / 2);
+-      assert_eq!(hue_act(6, [0.0, 0.0, 1.0]), Act::Hsl([0.25, 0.6, 0.5]));
+-      assert_eq!(hue_act(12, [0.1, 0.4, 0.3]), Act::Hsl([0.5, 0.4, 0.3]));
++      assert_eq!(hue_at(6, [0.0, 0.0, 1.0]), [0.25, 0.6, 0.5]);
++      assert_eq!(hue_at(12, [0.1, 0.4, 0.3]), [0.5, 0.4, 0.3]);
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/gpui/themes/work.rs b/crates/runtime-desktop/src/gpui/themes/work.rs
+index 3eb4968f..9d084710 100644
+--- a/crates/runtime-desktop/src/gpui/themes/work.rs
++++ b/crates/runtime-desktop/src/gpui/themes/work.rs
+@@ -95,6 +95,7 @@ use crate::{
+    modal::{
+       ChoiceOption,
+       ModalSection,
++      OnPress,
+    },
+    notices::{
+       self,
+@@ -166,6 +167,7 @@ pub(in crate::gpui) enum Act {
+    OpenThemes,
+    Edit(Edit),
+    Peek,
++   Do(Press),
+    Slide {
+       acts: Arc<[Self]>,
+       at:   usize,
+@@ -173,6 +175,21 @@ pub(in crate::gpui) enum Act {
+    },
+ }
+ 
++#[derive(Clone)]
++pub(in crate::gpui) struct Press(pub OnPress);
++
++impl std::fmt::Debug for Press {
++   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++      f.write_str("Press")
++   }
++}
++
++impl PartialEq for Press {
++   fn eq(&self, other: &Self) -> bool {
++      Arc::ptr_eq(&self.0, &other.0)
++   }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(in crate::gpui) enum Take {
+    Picture,
+@@ -1506,6 +1523,7 @@ pub(in crate::gpui) fn act(pressed: Act, app: *mut c_void) {
+       },
+       Act::Edit(edit) => editor::act(edit),
+       Act::Peek => crate::modal::set_peek(!crate::modal::peeking()),
++      Act::Do(Press(press)) => press(),
+       Act::Adjust(step) => adjust(step),
+       Act::Slide { acts, at, cell } => {
+          let Some(first) = acts.get(at).cloned() else {
+diff --git a/crates/runtime-desktop/src/jump_links.rs b/crates/runtime-desktop/src/jump_links.rs
+index d8dd96b9..1ed7f053 100644
+--- a/crates/runtime-desktop/src/jump_links.rs
++++ b/crates/runtime-desktop/src/jump_links.rs
+@@ -1,15 +1,34 @@
++use std::{
++   os::windows::process::CommandExt as _,
++   process::Command,
+    sync::{
+       Once,
+       atomic::{
+          AtomicBool,
+          Ordering,
+       },
++   },
++};
++
+ #[link(name = "user32")]
+ unsafe extern "system" {
+    fn GetForegroundWindow() -> isize;
+    fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
+ }
+ 
++const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++
++static ON: AtomicBool = AtomicBool::new(false);
++
++pub fn enable(on: bool) {
++   ON.store(on, Ordering::Release);
++}
++
++pub fn link(server: Option<u64>, channel: u64, message: u64) -> String {
++   let server = server.map_or_else(|| "@me".to_owned(), |server| server.to_string());
++   format!("https://discord.com/channels/{server}/{channel}/{message}")
++}
++
+ fn path(url: &str) -> Option<&str> {
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    matches!(
+@@ -34,6 +53,7 @@ fn profile(url: &str) -> Option<String> {
+ 
+ const DEVICES: &str = "settings/sessions";
+ 
++fn in_app(url: &str) -> Option<String> {
+    if let Some(profile) = profile(url) {
+       return Some(profile);
+    }
+@@ -42,11 +62,33 @@ const DEVICES: &str = "settings/sessions";
+       return Some(format!("discord://-/{DEVICES}"));
+    }
+    let path = path.strip_prefix("channels/")?;
++   let mut parts = path.split('/');
++   let server = parts.next()?;
++   if server != "@me" {
++      id(server)?;
++   }
++   let channel = id(parts.next()?)?;
++   let message = match parts.next() {
++      Some(part) => format!("/{}", id(part)?),
++      None => String::new(),
++   };
++   parts
++      .next()
++      .is_none()
++      .then(|| format!("discord://-/channels/{server}/{channel}{message}"))
++}
++
++pub fn open(url: &str) -> bool {
++   if !ON.load(Ordering::Acquire) {
++      return false;
++   }
+    (profile(url).is_some() || ON.load(Ordering::Acquire)) && go(url)
+ pub fn leads(url: &str) -> bool {
+    in_app(url).is_some()
+ }
+ 
++pub const NOWHERE: &str = "";
++
+ pub fn notify_behind(title: &str, body: &str, link: &str) {
+    static HANDLER: Once = Once::new();
+    if in_front() {
+@@ -65,11 +107,18 @@ pub fn notify_behind(title: &str, body: &str, link: &str) {
+             log::info!("jump links: no Windows notification, the account wants none now");
+             return;
+          }
++         let open = [("open", "Open")];
++         let (tag, buttons) = if link == NOWHERE {
++            let text = crate::favorite_media::key(body.as_bytes());
++            (format!("banner-{text:x}"), &open[..0])
++         } else {
++            (link, &open[..])
++         };
+          let ask = phoenix_ui_desktop::Ask {
+-            tag:     &link,
+-            title:   &title,
+-            body:    &body,
+-            buttons: &[("open", "Open")],
++            tag: &tag,
++            title: &title,
++            body: &body,
++            buttons,
+          };
+          if !phoenix_ui_desktop::ask(&ask) {
+             log::warn!("jump links: Windows showed no notification");
+@@ -92,6 +141,44 @@ fn in_front() -> bool {
+    process == std::process::id()
+ }
+ 
++   let Some(link) = in_app(url) else {
++      return false;
++   };
++   std::thread::Builder::new()
++      .name("sunbird-jump".to_owned())
++      .spawn(move || {
++         let started = std::env::current_exe().and_then(|exe| {
++            Command::new(exe)
++               .args(["--url", "--", &link])
++               .creation_flags(CREATE_NO_WINDOW)
++               .spawn()
++         });
++         match started {
++            Ok(_) => log::info!("jump links: handed Discord a link"),
++            Err(err) => log::warn!("jump links: {err}"),
++         }
++      })
++      .is_ok()
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn only_message_and_channel_links_jump() {
++      assert_eq!(
++         in_app("https://discord.com/channels/1/2/3").as_deref(),
++         Some("discord://-/channels/1/2/3")
++      );
++      assert_eq!(
++         in_app("https://canary.discord.com/channels/@me/2/3").as_deref(),
++         Some("discord://-/channels/@me/2/3")
++      );
++      assert_eq!(
++         in_app("https://discord.com/channels/@me/2").as_deref(),
++         Some("discord://-/channels/@me/2")
++      );
+       assert_eq!(
+          in_app("https://discord.com/users/2").as_deref(),
+          Some("discord://-/users/2")
+@@ -104,6 +191,7 @@ fn in_front() -> bool {
+          in_app("https://discord.com/settings/sessions").as_deref(),
+          Some("discord://-/settings/sessions")
+       );
++      for url in [
+          "https://discord.com/settings/account",
+          "https://discord.com/settings/sessions/x",
+          "https://discord.com/users/@me",
+@@ -113,3 +201,29 @@ fn in_front() -> bool {
+          "discord://-/channels/1/2",
+          "https://discord.com.example/users/2",
+          "http://discord.com/users/1",
++         "https://discord.com/channels/@me",
++         "https://discord.com/channels/1/2/",
++         "https://discord.com/channels/1/2 --logout",
++         "https://discord.com/channels/1/2/3/4",
++         "https://discord.com/channels/1/2/3?x",
++         "https://discord.com/channels/1/2/+3",
++         "https://discord.com/channels/1/2/3 --logout",
++         "https://discord.com.example/channels/1/2/3",
++         "https://a@discord.com/channels/1/2/3",
++         "http://discord.com/channels/1/2/3",
++      ] {
++         assert_eq!(in_app(url), None, "{url}");
++      }
++   }
++
++   #[test]
++   fn nowhere_opens_nothing() {
++      assert!(!leads(NOWHERE));
++      assert!(!go(NOWHERE));
++   }
++
++   #[test]
++   fn nothing_jumps_unasked() {
++      assert!(!open("https://discord.com/channels/1/2/3"));
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 7ce4a403..6d7fc597 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -154,9 +154,15 @@ mod image_names;
+ mod inside;
+ mod idle_timeout;
+ mod js;
++#[cfg(windows)]
++mod jump_links;
+ #[cfg(target_os = "macos")]
+ mod krisp;
+ #[cfg(windows)]
++mod link_look;
++#[cfg(windows)]
++mod link_open;
++#[cfg(windows)]
+ mod link_save;
+ mod located;
+ mod looks;
+@@ -2152,6 +2158,10 @@ impl Platform for Desktop {
+       picture: Option<phoenix_runtime::BannerPicture<'_>>,
+       link: Option<&str>,
+    ) {
++      #[cfg(windows)]
++      if link == Some(jump_links::NOWHERE) {
++         jump_links::notify_behind(title, body.unwrap_or_default(), jump_links::NOWHERE);
++      }
+       #[cfg(windows)]
+       let actions = link
+          .filter(|link| jump_links::leads(link))
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index 20af98ee..971acf2c 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -1,9 +1,646 @@
++use std::{
++   cell::Cell,
++   panic::catch_unwind,
++   sync::{
++      LazyLock,
++      OnceLock,
++      PoisonError,
++      RwLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++      mpsc,
++   },
++};
++
++use phoenix_hook::{
++   image::Image,
++   x86::read_memory,
++};
++use phoenix_runtime::{
++   Decoration,
++   links::{
++      self,
++      Link,
++   },
++   markup::{
++      Clock,
++      TimeStyle,
++   },
+    moment::Place,
++};
++use phoenix_sigs::locate::links::{
++   LinkPiece,
++   ReplyBar,
++};
++
++use crate::{
++   asker::Asker,
++   cache::{
++      BoundedCache,
++      batch,
++   },
++   completions,
++   composer::buttons,
++   gpui::{
++      self,
++      Piece,
++      Scratch,
++   },
++   told::Told,
++};
++
++type DrawFn =
++   unsafe extern "C" fn(usize, *const u8, usize, usize, usize, usize, usize, usize, usize) -> usize;
++type StepFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u64) -> *mut u8;
++type NodeFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
++type TooltipFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut completions::Raw) -> *mut u8;
++
++const PIECE: usize = 0x400;
++const LONGEST_LINK: usize = 2048;
++const LONGEST_TIP: usize = 600;
++const MOST_TIPS: usize = 1024;
++const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
++const FIRST_ID: u64 = 1 << 32;
++const DAY: i64 = 86_400;
++const POSITION_ABSOLUTE: u8 = 1;
++
++const COLORED: u64 = 0;
++const LINK_TIP: u64 = 1;
++const REPLY_TIP: u64 = 2;
++const STAMPED: u64 = 3;
++const NO_COLOR: u64 = 4;
++const WAITS: u64 = 5;
++
++const PLACES: [Decoration; 2] = [Decoration::LinkTooltip, Decoration::ReplyTooltip];
++
++type Tips = BoundedCache<Option<String>>;
++
++static BAR: OnceLock<ReplyBar> = OnceLock::new();
++static DRAW: OnceLock<DrawFn> = OnceLock::new();
++static NAME: OnceLock<NodeFn> = OnceLock::new();
++static CHILD: OnceLock<NodeFn> = OnceLock::new();
++static FOUND: OnceLock<LinkPiece> = OnceLock::new();
++static PRESS: OnceLock<StepFn> = OnceLock::new();
++static CHAT: OnceLock<StepFn> = OnceLock::new();
++static KEEP: OnceLock<StepFn> = OnceLock::new();
++static STAMPS: AtomicBool = AtomicBool::new(false);
++static POINTED: AtomicBool = AtomicBool::new(false);
++static COLORS: RwLock<Vec<(u32, &'static str)>> = RwLock::new(Vec::new());
++static COLORING: AtomicBool = AtomicBool::new(false);
++static BOLD: AtomicBool = AtomicBool::new(false);
++static EVERYWHERE: AtomicBool = AtomicBool::new(false);
++static TIPS: LazyLock<[RwLock<Tips>; 2]> =
++   LazyLock::new(|| std::array::from_fn(|_| RwLock::new(BoundedCache::new(MOST_TIPS))));
++static WORKER: Asker = Asker::new("plumecord-message-tips", answer);
++static TOLD: Told = Told::new();
++
++thread_local! {
++   static NEXT: Cell<Option<Look>> = const { Cell::new(None) };
++   static LINE: Cell<Option<Line>> = const { Cell::new(None) };
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Line {
++   node:     usize,
++   original: u64,
++   named:    bool,
++   stamped:  bool,
++}
++
++fn unloaded(left: Option<Line>) -> bool {
++   left.is_some_and(|line| !line.named)
++}
++
++#[derive(Clone, Debug, PartialEq)]
++enum Look {
++   Color([f32; 4], String),
++   Tooltip(String),
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::REPLY_BAR.get(ix) {
++      Ok(found) => {
++         let _ = BAR.set(found);
++         // SAFETY: the locator checked the nine words it takes. It answers
++         // with the node it was given, like every step that builds one.
++         if let Some(orig) = unsafe {
++            crate::hook::<DrawFn>(
++               image,
++               found.draw,
++               draw_detour as *const () as usize,
++               "replies: hook failed",
++            )
++         } {
++            let _ = DRAW.set(orig);
++            log::info!("replies: hooked the line above a reply @ {:#x}", found.draw);
++            install_steps(image, found);
++         }
++      },
++      Err(err) => log::warn!("replies: {err}, the line above a reply stays Discord's"),
++   }
++   let found = match crate::located::LINK_PIECE.get(ix) {
++      Ok(found) if found.size <= PIECE => found,
++      Ok(found) => {
++         log::warn!(
++            "link looks: a piece of text is {:#x} bytes, too many",
++            found.size
++         );
++         return;
++      },
++      Err(err) => {
++         log::warn!("link looks: {err}, links look as Discord draws them");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   // SAFETY: both take a return slot and two pointers, checked by the locator.
++   unsafe {
++      if let Some(keep) = found.keep {
++         let Some(orig) = crate::hook::<StepFn>(
++            image,
++            keep,
++            keep_detour as *const () as usize,
++            "link looks: hook of the list failed",
++         ) else {
++            return;
++         };
++         let _ = KEEP.set(orig);
++      }
++      if let Some(orig) = crate::hook::<StepFn>(
++         image,
++         found.press,
++         press_detour as *const () as usize,
++         "link looks: hook failed",
++      ) {
++         let _ = PRESS.set(orig);
++         log::info!("link looks: hooked the links in embeds @ {:#x}", found.press);
++      }
++      let Some(chat) = found.chat else {
++         log::warn!("link looks: the links in chats were not found, they stay Discord's");
++         return;
++      };
++      if let Some(orig) = crate::hook::<StepFn>(
++         image,
++         chat,
++         chat_detour as *const () as usize,
++         "link looks: hook of the chat failed",
++      ) {
++         let _ = CHAT.set(orig);
++         log::info!("link looks: hooked the links in chats @ {chat:#x}");
++      }
++   }
++}
++
++fn install_steps(image: &Image<'static>, found: ReplyBar) {
++   let Some(steps) = found.steps else {
++      log::warn!("replies: the name in the line was not found, so the time goes at its end");
++      return;
++   };
++   for (step, detour, orig) in [
++      (steps.name, name_detour as NodeFn, &NAME),
++      (steps.child, child_detour, &CHILD),
++   ] {
++      // SAFETY: both take at most two words and answer with a node, checked by
++      // the locator.
++      let hooked = unsafe {
++         crate::hook::<NodeFn>(
++            image,
++            step,
++            detour as *const () as usize,
++            "replies: hook of a step failed",
++         )
++      };
++      let Some(hooked) = hooked else {
++         return;
++      };
++      let _ = orig.set(hooked);
++   }
++   log::info!("replies: hooked the name in the line @ {:#x}", steps.name);
++}
++
++unsafe extern "C" fn name_detour(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
++   // SAFETY: Discord's own arguments.
++   let node = unsafe { NAME.wait()(a0, a1, a2, a3) };
++   LINE.set(LINE.get().map(|line| Line { named: true, ..line }));
++   node
++}
++
++unsafe extern "C" fn child_detour(node: usize, child: usize, a2: usize, a3: usize) -> usize {
++   // SAFETY: Discord's own arguments.
++   let node = unsafe { CHILD.wait()(node, child, a2, a3) };
++   match LINE.get() {
++      Some(line) if line.named && line.node == node => {
++         LINE.set(None);
++         if !line.stamped {
++            return node;
++         }
++         // SAFETY: the name just went into the line's node.
++         unsafe { timed(node, line.original) }
++      },
++      _ => node,
++   }
++}
++
++unsafe fn timed(node: usize, id: u64) -> usize {
++   const GAP: f32 = 8.0;
+    let time = catch_unwind(|| {
+       let (now, clock) = (crate::markup::now(), crate::markup::clock());
+       let place = if today(id, now, &clock)? { Place::Compact } else { Place::Cozy };
+       crate::message_clock::text(place, sent(id)?, now).or_else(|| answered_at(id, now, &clock))
+    });
++   let Some(text) = time.ok().flatten() else {
++      return node;
++   };
++   let pieces = [Piece {
++      text,
++      color: None,
++      icons: Vec::new(),
++      owner: None,
++   }];
++   let draw = move || {
++      let mut row = gpui::raw_div()?;
++      gpui::style_div(&mut row, |s| {
++         s.float(s.at.flex_shrink, 0.0);
++         s.length(s.at.margin[1], gpui::gpui_px(GAP));
++      });
++      gpui::push_any(&mut row, &mut gpui::pieces_any(&pieces)?);
++      gpui::div_any(row)
++   };
++   // SAFETY: a live node, which takes one more component the way it takes a
++   // voice message's button.
++   let node = unsafe {
++      crate::drawn::append(
++         node,
++         &format!("plumecord-reply-time-{id}"),
++         Box::new(draw),
++      )
++   };
++   if TOLD.first(STAMPED) {
++      log::info!("replies: showed when an answered message was sent, told once");
++   }
++   node
++}
++
++pub fn ready(link: Link) -> bool {
++   match link {
++      Link::ReplyTimestamps => draws_replies(),
++      Link::PointedReplies => {
++         draws_replies() && CHILD.get().is_some() && crate::message_rows::sees_pointing()
++      },
++      Link::Color { .. } | Link::BoldColors | Link::ColorsEverywhere => CHAT.get().is_some(),
++      _ => false,
++   }
++}
++
++fn draws_replies() -> bool {
++   DRAW.get().is_some() && crate::favorite_media::takes_components() && buttons::tooltips_ready()
++}
++
++pub fn decorates(decoration: Decoration) -> bool {
++   match decoration {
++      Decoration::LinkTooltip => {
++         CHAT.get().is_some() && crate::discord::host_allocator().0.is_some()
++      },
++      Decoration::ReplyTooltip => draws_replies(),
++      _ => true,
++   }
++}
++
++pub fn hold(held: &[Link]) {
++   let stamps = held.contains(&Link::ReplyTimestamps);
++   let colors = held
++      .iter()
++      .filter_map(|link| {
++         if let Link::Color { rgb, pattern } = link {
++            Some((*rgb, *pattern))
++         } else {
++            None
++         }
++      })
++      .collect::<Vec<_>>();
++   let changed = {
++      let mut now = COLORS.write().unwrap_or_else(PoisonError::into_inner);
++      let changed = *now != colors;
++      COLORING.store(!colors.is_empty(), Ordering::Release);
++      *now = colors;
++      changed
++   };
++   let looks = [
++      (&STAMPS, stamps),
++      (&POINTED, held.contains(&Link::PointedReplies)),
++      (&BOLD, held.contains(&Link::BoldColors)),
++      (&EVERYWHERE, held.contains(&Link::ColorsEverywhere)),
++   ]
++   .into_iter()
++   .fold(changed, |changed, (now, on)| {
++      (now.swap(on, Ordering::AcqRel) != on) | changed
++   });
++   if looks {
++      TOLD.forget();
++      redraw();
++   }
++}
++
++fn redraw() {
++   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++}
++
++fn slot(place: Decoration) -> Option<usize> {
++   PLACES.iter().position(|known| *known == place)
++}
++
++pub fn redecorate(place: Decoration, id: Option<u64>) {
++   let Some(slot) = slot(place) else {
++      return;
++   };
++   {
++      let mut tips = TIPS[slot].write().unwrap_or_else(PoisonError::into_inner);
++      match id {
++         Some(id) if !tips.contains_key(id) => return,
++         Some(id) => tips.remove(id),
++         None => tips.clear(),
++      }
++   }
++   redraw();
++}
++
++fn tip(place: Decoration, id: u64) -> Option<String> {
++   if !phoenix_runtime::wasm_decorates(place) {
++      return None;
++   }
++   let slot = slot(place)?;
++   if let Some(known) = TIPS[slot]
++      .read()
++      .unwrap_or_else(PoisonError::into_inner)
++      .get(id)
++   {
++      return known.clone();
++   }
++   let new = {
++      let mut tips = TIPS[slot].write().unwrap_or_else(PoisonError::into_inner);
++      let new = !tips.contains_key(id);
++      if new {
++         tips.insert(id, None);
++      }
++      new
++   };
++   if new {
++      WORKER.ask(id);
++   }
++   None
++}
++
++fn answer(asked: &mpsc::Receiver<u64>) {
++   while let Ok(first) = asked.recv() {
++      let mut changed = false;
++      for id in batch(first, asked) {
++         for (place, tips) in PLACES.into_iter().zip(TIPS.iter()) {
++            let Some(revision) = tips
++               .read()
++               .unwrap_or_else(PoisonError::into_inner)
++               .revision(id)
++            else {
++               continue;
++            };
++            let Some(drawn) = phoenix_runtime::wasm_decorate(place, id) else {
++               continue;
++            };
++            let text = drawn
++               .iter()
++               .flat_map(|rendered| &rendered.pieces)
++               .map(|piece| piece.text.as_str())
++               .collect::<String>();
++            let text = Some(shortened(&text)).filter(|text| !text.is_empty());
++            changed |= text.is_some()
++               && tips
++                  .write()
++                  .unwrap_or_else(PoisonError::into_inner)
++                  .replace_at(id, revision, text)
++                  .is_some();
++         }
++      }
++      if changed {
++         redraw();
++      }
++   }
++}
++
++fn shortened(text: &str) -> String {
++   let text = text.trim();
++   if text.chars().count() <= LONGEST_TIP {
++      return text.to_owned();
++   }
++   let mut short = text.chars().take(LONGEST_TIP - 1).collect::<String>();
++   short.push('…');
++   short
++}
++
++const fn is_id(id: u64) -> bool {
++   id >= FIRST_ID && id < 1 << 63
++}
++
++unsafe fn words<const N: usize>(action: *const u64, wanted: u64) -> Option<[u64; N]> {
++   // SAFETY: the caller's live action, at least as long as a link's.
++   unsafe {
++      (action.read_unaligned() == wanted).then(|| action.add(1).cast::<[u64; N]>().read_unaligned())
++   }
++}
++
++fn message_in([server, server_id, message, message_id, channel]: [u64; 5]) -> Option<u64> {
++   let known = server <= 1 && message <= 1 && is_id(channel);
++   [(server, server_id), (message, message_id)]
++      .into_iter()
++      .filter(|&(given, id)| known && given == 1 && is_id(id) && id > channel)
++      .map(|(_, id)| id)
++      .max()
++}
++
++fn color_for(url: &str) -> Option<[f32; 4]> {
++   COLORS
++      .read()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .find(|(_, pattern)| links::matches(pattern, url))
++      .map(|&(rgb, _)| gpui::argb_to_hsla(0xFF00_0000 | rgb))
++}
++
++unsafe fn look(action: *const u64, found: &LinkPiece) -> Option<Look> {
++   if action.is_null() {
++      return None;
++   }
++   if COLORING.load(Ordering::Acquire)
++      && let Some([_, text, len]) = unsafe { words::<3>(action, found.link) }
++   {
++      let (text, len) = (usize::try_from(text).ok()?, usize::try_from(len).ok()?);
++      if len == 0 || len > LONGEST_LINK {
++         return None;
++      }
++      let url = String::from_utf8(read_memory(text, len)?).ok()?;
++      return color_for(&url).map(|color| Look::Color(color, url));
++   }
++   if phoenix_runtime::wasm_decorates(Decoration::LinkTooltip)
++      && let Some(ids) = unsafe { words::<5>(action, found.channel) }
++   {
++      let id = message_in(ids)?;
++      let text = tip(Decoration::LinkTooltip, id)?;
++      return Some(Look::Tooltip(dated(text, id)));
++   }
++   None
++}
++
++fn looked(action: *const u64, found: &LinkPiece) -> Option<Look> {
++   let wanted =
++      COLORING.load(Ordering::Acquire) || phoenix_runtime::wasm_decorates(Decoration::LinkTooltip);
++   if !wanted {
++      return None;
++   }
++   // SAFETY: Discord lends the action to the hooked step.
++   catch_unwind(|| unsafe { look(action, found) })
++      .ok()
++      .flatten()
++}
++
++unsafe extern "C" fn keep_detour(out: *mut u8, list: *mut u8, action: *const u64) -> *mut u8 {
++   NEXT.set(FOUND.get().and_then(|found| looked(action, found)));
++   // SAFETY: Discord's own arguments.
++   unsafe { KEEP.wait()(out, list, action) }
++}
++
++unsafe extern "C" fn press_detour(out: *mut u8, piece: *mut u8, press: *const u64) -> *mut u8 {
++   let found = FOUND.wait();
++   let look = match found.row {
++      // SAFETY: Discord lends the message with the action to this step.
++      Some(row) if !press.is_null() && unsafe { press.read_unaligned() } == row => {
++         looked(press.wrapping_add(1), found)
++      },
++      Some(_) => None,
++      None => NEXT.take(),
++   };
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { PRESS.wait()(out, piece, press) };
++   phoenix_runtime::guard!("link looks: piece", (), give(out, found, look));
++   made
++}
++
++unsafe extern "C" fn chat_detour(out: *mut u8, piece: *mut u8, action: *const u64) -> *mut u8 {
++   let found = FOUND.wait();
++   let look = looked(action, found);
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { CHAT.wait()(out, piece, action) };
++   phoenix_runtime::guard!("link looks: piece", (), give(out, found, look));
++   made
++}
++
++fn give(out: *mut u8, found: &LinkPiece, look: Option<Look>) {
++   match look {
++      Some(Look::Color(color, url)) => {
++         // SAFETY: Discord just moved the finished piece to `out`.
++         let shown = unsafe { text_of(out, found) };
++         let named = shown.is_some_and(|text| !links::shows_address(&text, &url));
++         if named && !EVERYWHERE.load(Ordering::Acquire) {
++            return;
++         }
++         // SAFETY: as above.
++         let colored = unsafe { recolor(out, found, color) };
++         if colored && BOLD.load(Ordering::Acquire) {
++            // SAFETY: as above.
++            unsafe { embolden(out, found) };
++         }
++         let told = if colored { COLORED } else { NO_COLOR };
++         if TOLD.first(told) {
++            if colored {
++               log::info!("link looks: colored a link, told once");
++            } else {
++               log::warn!("link looks: a link has no color to change, told once");
++            }
++         }
++      },
++      Some(Look::Tooltip(text)) => {
++         // SAFETY: as above.
++         if unsafe { add_tooltip(out, found, &text) } && TOLD.first(LINK_TIP) {
++            log::info!("link looks: a message link got its tooltip, told once");
++         }
++      },
++      None => {},
++   }
++}
++
++unsafe fn text_of(piece: *const u8, found: &LinkPiece) -> Option<String> {
++   // SAFETY: the caller's piece of `found.size` bytes, which hold the mark and
++   // the text; a text on Discord's heap is read as foreign memory.
++   unsafe {
++      if piece.add(found.text - 8).read() != 0 {
++         return None;
++      }
++      let (text, len) = gpui::SharedString::text_at(piece.add(found.text))?;
++      if len > LONGEST_LINK {
++         return None;
++      }
++      String::from_utf8(read_memory(text.addr(), len)?).ok()
++   }
++}
++
++#[expect(clippy::cast_ptr_alignment, reason = "unaligned reads and writes")]
++unsafe fn embolden(piece: *mut u8, found: &LinkPiece) {
++   const WEIGHTS: std::ops::RangeInclusive<f32> = 1.0..=1000.0;
++   const BOLD_WEIGHT: f32 = 700.0;
++   // SAFETY: the caller's piece of `found.size` bytes, which start with the
++   // weight's tag, checked by the locator.
++   unsafe {
++      let tag = piece.cast::<u32>();
++      let weight = tag.add(1).cast::<f32>();
++      let known = match tag.read_unaligned() {
++         0 => true,
++         1 => WEIGHTS.contains(&weight.read_unaligned()),
++         _ => false,
++      };
++      if known && found.color == 8 {
++         tag.write_unaligned(1);
++         weight.write_unaligned(BOLD_WEIGHT);
++      }
++   }
++}
++
++#[expect(
++   clippy::cast_ptr_alignment,
++   reason = "the color uses unaligned reads and writes"
++)]
++unsafe fn recolor(piece: *mut u8, found: &LinkPiece, color: [f32; 4]) -> bool {
++   // SAFETY: the caller's piece of `found.size` bytes, which hold the color.
++   unsafe {
++      let tag = piece.add(found.color).cast::<u32>();
++      let hsla = tag.add(1).cast::<[f32; 4]>();
++      let discords = hsla.read_unaligned();
++      let has = tag.read_unaligned() == 1
++         && discords.iter().all(|part| (0.0..=1.0).contains(part))
++         && discords[3] > 0.0;
++      if has {
++         hsla.write_unaligned(color);
++      }
++      has
++   }
++}
++
++unsafe fn add_tooltip(piece: *mut u8, found: &LinkPiece, text: &str) -> bool {
++   let (Some(alloc), _) = crate::discord::host_allocator() else {
++      return false;
++   };
++   let Some(mut text) = completions::host_string(text, alloc) else {
++      return false;
++   };
++   let mut moved = Scratch::<PIECE>::zeroed();
++   // SAFETY: the locator read the step and the size of a piece from Discord's
++   // code. The piece moves to `moved`, and the step moves it back.
++   unsafe {
++      let tooltip = std::mem::transmute::<usize, TooltipFn>(found.tooltip);
++      std::ptr::copy_nonoverlapping(piece, moved.as_mut_ptr(), found.size);
++      tooltip(piece, moved.as_mut_ptr(), &raw mut text);
++   }
++   true
++}
++
+ fn sent(id: u64) -> Option<i64> {
+    i64::try_from(((id >> 22) + DISCORD_EPOCH_MS) / 1000).ok()
+ }
+@@ -13,22 +650,338 @@ fn today(id: u64, now: i64, clock: &Clock) -> Option<bool> {
+    Some(day(sent(id)?) == day(now))
+ }
+ 
++fn stamp(id: u64, now: i64, clock: &Clock) -> Option<String> {
+    let sent = sent(id)?;
++   let day = |at: i64| at.saturating_add((clock.offset)(at)).div_euclid(DAY);
++   let time = clock.format(sent, TimeStyle::ShortTime, now);
++   Some(match day(now) - day(sent) {
++      0 => format!("Today at {time}"),
++      1 => format!("Yesterday at {time}"),
+       _ => clock.format(sent, TimeStyle::MediumDateTime, now),
++   })
++}
++
+ pub fn said(place: Place, id: u64) -> Option<String> {
+    let now = crate::markup::now();
+    crate::message_clock::text(place, sent(id)?, now)
+       .or_else(|| stamp(id, now, &crate::markup::clock()))
+ }
+ 
++fn answered_at(id: u64, now: i64, clock: &Clock) -> Option<String> {
++   let day = stamp(id, now, clock)?;
+    Some(match day.strip_prefix("Today at ") {
+       Some(time) => time.to_owned(),
+       None => day,
+    })
++}
++
++fn dated(text: String, id: u64) -> String {
+    match said(Place::Tooltip, id) {
+       Some(time) if text.is_empty() => time,
++      Some(time) => format!("{text}\n{time}"),
++      None => text,
++   }
++}
++
++fn hint(tip: Option<String>, id: u64) -> String {
++   tip.map(|text| dated(text, id))
++      .filter(|text| !text.is_empty())
++      .unwrap_or_else(|| LOADING.to_owned())
++}
++
++fn overlay(text: &str) -> Option<gpui::RawAnyElement> {
++   buttons::labeled(gpui::raw_div()?, "plumecord-reply-tooltip", text, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, gpui::gpui_px(0.0));
++   })
++}
++
++unsafe fn answered(reply: *const u8, bar: &ReplyBar) -> Option<u64> {
++   if reply.is_null() {
++      return None;
++   }
++   // SAFETY: the reply Discord lends to the hooked step.
++   let [given, id] = unsafe { reply.add(bar.original).cast::<[u64; 2]>().read_unaligned() };
++   (given == 1 && is_id(id)).then_some(id)
++}
++
++unsafe extern "C" fn draw_detour(
++   node: usize,
++   reply: *const u8,
++   a2: usize,
++   a3: usize,
++   a4: usize,
++   a5: usize,
++   a6: usize,
++   a7: usize,
++   a8: usize,
++) -> usize {
++   let stamps = STAMPS.load(Ordering::Acquire);
++   let tips = phoenix_runtime::wasm_decorates(Decoration::ReplyTooltip);
++   let pointed = POINTED.load(Ordering::Acquire);
++   let id = (stamps || tips || pointed)
++      .then(|| BAR.get().and_then(|bar| unsafe { answered(reply, bar) }))
++      .flatten();
++   let id = id.filter(|_| draws_replies());
++   let line = id.filter(|_| stamps || pointed).map(|original| {
++      Line {
++         node,
++         original,
++         named: false,
++         stamped: stamps,
++      }
++   });
++   let above = LINE.replace(line);
++   let mut node = unsafe { DRAW.wait()(node, reply, a2, a3, a4, a5, a6, a7, a8) };
++   let left = LINE.replace(above);
++   let Some(id) = id else {
++      return node;
++   };
++            .flatten()
++            .map(|text| dated(text, id)),
++   if left.is_some_and(|line| line.stamped && (line.named || CHILD.get().is_none())) {
++      // SAFETY: the node Discord just built and hands on.
++      node = unsafe { timed(node, id) };
++   }
++   let text = catch_unwind(|| {
++      tips.then(|| {
++         let text = hint(answered_tip(Decoration::ReplyTooltip, id), id);
++         crate::message_rows::tooltip(&text, id)
++      })
++   })
++   .unwrap_or_default();
++   if let Some(text) = text {
++      // SAFETY: the node Discord just built, which takes one more component.
++      node = unsafe {
++         crate::drawn::append(
++            node,
++            &format!("plumecord-reply-tooltip-{id}"),
++            Box::new(move || overlay(&text)),
++         )
++      };
++      if TOLD.first(REPLY_TIP) {
++         log::info!("replies: a reply got its tooltip, told once");
++      }
++   }
++   if pointed && !tips && unloaded(left) {
++      let draw = move || {
++         let sent = said(Place::Tooltip, id).unwrap_or_default();
++         overlay(&crate::message_rows::tooltip(&sent, id))
++      };
++      // SAFETY: the node Discord just built, which takes one more component.
++      node = unsafe {
++         crate::drawn::append(
++            node,
++            &format!("plumecord-reply-waits-{id}"),
++            Box::new(draw),
++         )
++      };
++      if TOLD.first(WAITS) {
++         log::info!("replies: one without its original can be pointed at, told once");
++      }
++   }
++   node
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const PIECES: LinkPiece = LinkPiece {
++      press:   0,
++      keep:    None,
++      row:     Some(0xAB),
++      chat:    None,
++      tooltip: 0,
++      size:    0xA8,
++      color:   8,
++      text:    0x48,
++      link:    1 << 63 | 0x35,
++      channel: 1 << 63 | 0x24,
++   };
++   const CHANNEL: u64 = 1_420_000_000_000_000_000;
++
++   #[test]
++   fn a_message_nobody_can_read_does_not_load_for_good() {
++      assert_eq!(hint(None, CHANNEL), LOADING);
++      let nothing = hint(Some(String::new()), CHANNEL);
++      let time = said(Place::Tooltip, CHANNEL);
++      assert_eq!(nothing, time.unwrap_or_else(|| LOADING.to_owned()));
++   }
++
++   #[test]
++   fn a_link_takes_the_first_color_that_fits() {
++      hold(
++         &[
++            "link-color-ff0000-*.example.com",
++            "link-color-00ff00-example",
++         ]
++         .map(|name| name.parse().unwrap()),
++      );
++      let url = "https://www.example.com/a".to_owned();
++      let link = |url: &String| {
++         [
++            PIECES.link,
++            url.capacity() as u64,
++            url.as_ptr().addr() as u64,
++            url.len() as u64,
++            0,
++            0,
++         ]
++      };
++      let at = |action: &[u64; 6]| looked(action.as_ptr(), &PIECES);
++      assert_eq!(
++         at(&link(&url)),
++         Some(Look::Color(gpui::argb_to_hsla(0xFFFF_0000), url.clone()))
++      );
++      let other = "https://example.org".to_owned();
++      assert_eq!(
++         at(&link(&other)),
++         Some(Look::Color(gpui::argb_to_hsla(0xFF00_FF00), other.clone()))
++      );
++      assert_eq!(at(&link(&"https://discord.com".to_owned())), None);
++      let mut wrong = link(&url);
++      wrong[0] = PIECES.channel;
++      assert_eq!(at(&wrong), None);
++      hold(&[]);
++      assert_eq!(at(&link(&url)), None);
++   }
++
++   #[test]
++   fn only_a_piece_with_a_color_is_recolored() {
++      let red = [0.0, 1.0, 0.5, 1.0];
++      let piece = |tag: u32, hsla: [f32; 4]| {
++         let mut piece = [0_u32; 0xA8 / 4];
++         piece[2] = tag;
++         for (slot, part) in piece[3..7].iter_mut().zip(hsla) {
++            *slot = part.to_bits();
++         }
++         piece[7] = 0x1234_5678;
++         piece
++      };
++      let mut link = piece(1, [0.6, 0.9, 0.7, 1.0]);
++      assert!(unsafe { recolor(link.as_mut_ptr().cast(), &PIECES, red) });
++      assert_eq!(link, piece(1, red));
++      for mut other in [
++         piece(0, [0.6, 0.9, 0.7, 1.0]),
++         piece(2, [0.6, 0.9, 0.7, 1.0]),
++         piece(1, [240.0, 0.9, 0.7, 1.0]),
++         piece(1, [f32::NAN, 0.9, 0.7, 1.0]),
++      ] {
++         let before = other;
++         assert!(!unsafe { recolor(other.as_mut_ptr().cast(), &PIECES, red) });
++         assert_eq!(other, before);
++      }
++   }
++
++   #[test]
++   fn a_piece_turns_bold_only_over_a_weight() {
++      let piece = |tag: u32, weight: f32| {
++         let mut piece = [7_u32; 0xA8 / 4];
++         piece[0] = tag;
++         piece[1] = weight.to_bits();
++         piece
++      };
++      for mut plain in [piece(0, f32::NAN), piece(1, 400.0)] {
++         unsafe { embolden(plain.as_mut_ptr().cast(), &PIECES) };
++         assert_eq!(plain, piece(1, 700.0));
++      }
++      for mut other in [piece(2, 400.0), piece(1, 0.0), piece(1, f32::NAN)] {
++         let before = other;
++         unsafe { embolden(other.as_mut_ptr().cast(), &PIECES) };
++         assert_eq!(other, before);
++      }
++   }
++
++   #[test]
++   fn a_piece_says_its_text() {
++      let mut piece = [0_u64; 0xA8 / 8];
++      let read = |piece: &[u64; 0xA8 / 8]| unsafe { text_of(piece.as_ptr().cast(), &PIECES) };
++      let text = "https://example.com/some/long/address";
++      piece[9] = 0x18;
++      piece[10] = text.as_ptr().addr() as u64;
++      piece[11] = text.len() as u64;
++      assert_eq!(read(&piece).as_deref(), Some(text));
++      piece[9] = u64::from_le_bytes(*b"\x03abc\0\0\0\0");
++      assert_eq!(read(&piece).as_deref(), Some("abc"));
++      piece[8] = 1;
++      assert_eq!(read(&piece), None);
++   }
++
++   #[test]
++   fn a_message_link_names_its_message() {
++      let (server, message) = (CHANNEL - 5, CHANNEL + 5);
++      assert_eq!(message_in([1, server, 1, message, CHANNEL]), Some(message));
++      assert_eq!(message_in([1, message, 1, server, CHANNEL]), Some(message));
++      assert_eq!(message_in([0, 7, 1, message, CHANNEL]), Some(message));
++      assert_eq!(message_in([0, 0, 0, 0, CHANNEL]), None);
++      assert_eq!(message_in([1, server, 0, message, CHANNEL]), None);
++      assert_eq!(message_in([9, server, 1, message, CHANNEL]), None);
++      assert_eq!(message_in([1, server, 1, message, 3]), None);
++   }
++
++   #[test]
++   fn stamps_read_today_yesterday_and_dates() {
++      let clock = Clock::utc(false);
++      let sent = 1_766_412_300_i64;
++      let id = (u64::try_from(sent).unwrap() * 1000 - DISCORD_EPOCH_MS) << 22;
++      let midnight = sent - sent.rem_euclid(DAY) + DAY;
++      assert_eq!(stamp(id, midnight - 1, &clock).unwrap(), "Today at 14:05");
++      assert_eq!(stamp(id, midnight, &clock).unwrap(), "Yesterday at 14:05");
+       assert_eq!(
+          stamp(id, midnight + DAY, &clock).unwrap(),
+          "Dec 22, 2025, 14:05"
+       );
++      assert_eq!(
++         stamp(id, midnight - 1, &Clock::utc(true)).unwrap(),
++         "Today at 2:05 PM"
++      );
++      for (now, text) in [
++         (midnight - 1, "14:05"),
++         (midnight, "Yesterday at 14:05"),
+          (midnight + DAY, "Dec 22, 2025, 14:05"),
++      ] {
++         assert_eq!(answered_at(id, now, &clock).as_deref(), Some(text));
++      }
++   }
++
++   #[test]
++   fn the_answered_message_is_read_from_the_reply() {
++      let bar = ReplyBar {
++         draw:     0,
++         original: 0x10,
++         steps:    None,
++      };
++      let reply = |given: u64, id: u64| {
++         let words = [0, 0, given, id];
++         unsafe { answered(words.as_ptr().cast(), &bar) }
++      };
++      assert_eq!(reply(1, CHANNEL), Some(CHANNEL));
++      assert_eq!(reply(0, CHANNEL), None);
++      assert_eq!(reply(1, 5), None);
++      assert_eq!(unsafe { answered(std::ptr::null(), &bar) }, None);
++   }
++
++   #[test]
++   fn only_a_line_without_a_name_waits_for_its_message() {
++      let line = |named| {
++         Some(Line {
++            node: 1,
++            original: CHANNEL,
++            named,
++            stamped: false,
++         })
++      };
++      assert!(unloaded(line(false)));
++      assert!(!unloaded(line(true)));
++      assert!(!unloaded(None), "the name hangs in the line already");
++   }
++
++   #[test]
++   fn long_tooltips_end_early() {
++      assert_eq!(shortened(" a "), "a");
++      let long = shortened(&"ü".repeat(5_000));
++      assert_eq!(long.chars().count(), LONGEST_TIP);
++      assert!(long.ends_with('…'));
++   }
++}
+diff --git a/crates/runtime-desktop/src/link_open.rs b/crates/runtime-desktop/src/link_open.rs
+index 22221ffe..83ed2390 100644
+--- a/crates/runtime-desktop/src/link_open.rs
++++ b/crates/runtime-desktop/src/link_open.rs
+@@ -1,9 +1,160 @@
++use std::{
++   cell::Cell,
++   panic::catch_unwind,
++   sync::{
++      OnceLock,
++      PoisonError,
++      RwLock,
++      atomic::{
++         AtomicUsize,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::links::{
++   self,
++   App,
++   Engine,
++   Link,
++};
++use phoenix_sigs::locate::links::LinkOpen;
++
++use crate::{
++   completions::{
++      self,
++      Raw,
++   },
++   discord::HostDeallocFn,
++   gpui::SharedString,
++   told::Told,
++};
++
++type DecideFn = unsafe extern "C" fn(*mut u64, usize, *const u8, usize, u8) -> *mut u64;
++type AddressFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
++type BlockedFn = unsafe extern "C" fn(*mut Raw, usize, *const u8, usize) -> *mut Raw;
+ type FileFn = unsafe extern "C" fn(*mut u64, *mut Raw) -> *mut u64;
++type RowFn = unsafe extern "C" fn(*mut u8, *const SharedString, u8, u8) -> *mut u8;
++
++const LONGEST: usize = 2048;
+ const LONGEST_SELECTION: usize = 16_000;
++const TO_APP: u64 = 0;
++const NO_QUESTION: u64 = 1;
++const PROGRAM: u64 = 2;
++const SEARCHED: u64 = 3;
+ const OPENED: &str = "Opened link in native app";
++
++static LINK_OPEN: OnceLock<LinkOpen> = OnceLock::new();
++static DECIDE: OnceLock<DecideFn> = OnceLock::new();
++static BLOCKED: OnceLock<BlockedFn> = OnceLock::new();
+ static FILE: OnceLock<FileFn> = OnceLock::new();
++static ADDRESS: OnceLock<AddressFn> = OnceLock::new();
++static ROW: OnceLock<RowFn> = OnceLock::new();
++static HELD: RwLock<Held> = RwLock::new(Held::NONE);
++static TOLD: Told = Told::new();
++
++thread_local! {
++   static NEXT_ROW: Cell<Option<Engine>> = const { Cell::new(None) };
+    static IN_MENU: Cell<bool> = const { Cell::new(false) };
+    static SELECTED: Cell<Option<String>> = const { Cell::new(None) };
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Held {
++   apps:          Vec<App>,
++   skip:          bool,
++   skip_programs: bool,
++   engine:        Option<Engine>,
++}
++
++impl Held {
++   const NONE: Self = Self {
++      apps:          Vec::new(),
++      skip:          false,
++      skip_programs: false,
++      engine:        None,
++   };
++}
++
++struct Programs {
++   found:   LinkOpen,
++   blocked: BlockedFn,
++   dealloc: HostDeallocFn,
++}
++
++impl Programs {
++   fn located() -> Option<Self> {
++      Some(Self {
++         found:   *LINK_OPEN.get()?,
++         blocked: *BLOCKED.get()?,
++         dealloc: crate::discord::host_allocator().1?,
++      })
++   }
++
++   /// # Safety
++   ///
++   /// `answer` is null or what the link decision wrote for `store`.
++   unsafe fn open(&self, answer: *mut u64, store: usize) -> bool {
++      // SAFETY: the caller's answer, which starts with its tag.
++      let program = !answer.is_null() && unsafe { answer.read_unaligned() } == self.found.download;
++      // SAFETY: an answer with this tag holds the link.
++      if !program || unsafe { self.blocks(answer, store) } {
++         return false;
++      }
++      // SAFETY: as above.
++      unsafe { answer.write_unaligned(self.found.open) };
++      true
++   }
++
++   /// # Safety
++   ///
++   /// `answer` holds a `String` after its tag, written for `store`.
++   unsafe fn blocks(&self, answer: *const u64, store: usize) -> bool {
++      // SAFETY: the caller's string, its capacity, pointer and length.
++      let (url, len) = unsafe {
++         (
++            answer.add(2).cast::<*const u8>().read_unaligned(),
++            answer.add(3).cast::<usize>().read_unaligned(),
++         )
++      };
++      if url.is_null() || len == 0 {
++         return true;
++      }
++      let mut site = Raw::NONE;
++      // SAFETY: the call Discord makes for a link that is no program, with the
++      // string its answer holds. It writes an optional string that is ours.
++      unsafe {
++         (self.blocked)(&raw mut site, store, url, len);
++         if site.is_none() {
++            return false;
++         }
++         completions::free_string(site, self.dealloc);
++      }
++      true
++   }
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::LINK_OPEN.get(ix) {
++      Ok(found) => {
++         let _ = LINK_OPEN.set(found);
++         // SAFETY: the locator checked that it takes five words, the return
++         // slot first, and answers with that slot.
++         if let Some(orig) = unsafe {
++            crate::hook::<DecideFn>(
++               image,
++               found.decide,
++               decide_detour as *const () as usize,
++               "links: hook failed",
++            )
++         } {
++            let _ = DECIDE.set(orig);
++            log::info!(
++               "links: hooked what a pressed link does @ {:#x}",
++               found.decide
++            );
++         }
+          match crate::located::ATTACHMENT_CHECK.get(ix) {
+             Ok(site) => {
+                // SAFETY: the locator checked that this call takes these two
+@@ -22,8 +173,124 @@ static FILE: OnceLock<FileFn> = OnceLock::new();
+             },
+             Err(err) => log::warn!("links: {err}, links to files in text always ask"),
+          }
++         match crate::located::BLOCKED_SITE.get(ix) {
++            Ok(site) => {
++               // SAFETY: the locator checked that Discord calls it with these
++               // four words and reads an optional string from the first.
++               let _ = BLOCKED.set(unsafe { std::mem::transmute::<usize, BlockedFn>(site.check) });
++               log::info!(
++                  "links: found the check for blocked sites @ {:#x}",
++                  site.check
++               );
++            },
++            Err(err) => log::warn!("links: {err}, links to programs always ask"),
++         }
++      },
++      Err(err) => log::warn!("links: {err}, links open as Discord opens them"),
++   }
++   let found = crate::located::SEARCH_ADDRESS.get(ix).and_then(|search| {
++      crate::located::MESSAGE_CONTEXT_MENU
++         .get(ix)
++         .map(|menu| (search.address, menu.props_new))
++   });
++   let (address, row) = match found {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("search engine: {err}, Discord searches with Google");
++         return;
++      },
++   };
++   // SAFETY: an optional string written to the first argument, and the
++   // properties of a menu row made from its label, both checked by locators.
++   unsafe {
++      if let Some(orig) = crate::hook::<RowFn>(
++         image,
++         row,
++         row_detour as *const () as usize,
++         "search engine: hook of the row failed",
++      ) {
++         let _ = ROW.set(orig);
++      }
++      if let Some(orig) = crate::hook::<AddressFn>(
++         image,
++         address,
++         address_detour as *const () as usize,
++         "search engine: hook failed",
++      ) {
++         let _ = ADDRESS.set(orig);
++      }
++   }
++   if ADDRESS.get().is_some() && ROW.get().is_some() {
++      log::info!("search engine: hooked the search address @ {address:#x}");
++   }
++}
++
++pub fn ready(link: Link) -> bool {
++   match link {
++      Link::OpenIn(_) | Link::SkipWarning => DECIDE.get().is_some(),
++      Link::SkipDownloadWarning => DECIDE.get().is_some() && Programs::located().is_some(),
++      Link::Search(_) => {
++         ADDRESS.get().is_some()
++            && ROW.get().is_some()
++            && crate::discord::host_allocator().0.is_some()
++            && crate::discord::host_allocator().1.is_some()
++      },
+       Link::SaveFiles => crate::link_save::ready(),
++      Link::ReplyTimestamps
++      | Link::PointedReplies
++      | Link::Color { .. }
++      | Link::BoldColors
++      | Link::ColorsEverywhere => false,
++   }
++}
++
++pub fn hold(links: &[Link]) {
+    crate::link_save::set(links.contains(&Link::SaveFiles));
++   let next = Held {
++      apps:          links
++         .iter()
++         .filter_map(|link| {
++            if let Link::OpenIn(app) = link {
++               Some(*app)
++            } else {
++               None
++            }
++         })
++         .collect(),
++      skip:          links.contains(&Link::SkipWarning),
++      skip_programs: links.contains(&Link::SkipDownloadWarning),
++      engine:        links.iter().rev().find_map(|link| {
++         if let Link::Search(engine) = link {
++            Some(*engine)
++         } else {
++            None
++         }
++      }),
++   };
++   let mut held = HELD.write().unwrap_or_else(PoisonError::into_inner);
++   if *held != next {
++      *held = next;
++      drop(held);
++      TOLD.forget();
++   }
++}
++
++fn held() -> Held {
++   HELD.read().unwrap_or_else(PoisonError::into_inner).clone()
++}
++
++fn asked(held: &Held, url: &str) -> (Option<String>, bool) {
++   if let Some(link) = held.apps.iter().find_map(|app| app.open(url)) {
++      return (Some(link), false);
++   }
++   let website = ["https://", "http://"].iter().any(|scheme| {
++      url.get(..scheme.len())
++         .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
++   });
++   let skip = held.skip && website && (held.skip_programs || !links::names_a_program(url));
++   (None, skip)
++}
++
+ pub fn menu_begins() {
+    IN_MENU.set(true);
+    SELECTED.take();
+@@ -70,12 +337,45 @@ unsafe extern "C" fn file_detour(out: *mut u64, url: *mut Raw) -> *mut u64 {
+    made
+ }
+ 
++unsafe fn borrowed<'text>(text: *const u8, len: usize) -> Option<&'text str> {
+    // SAFETY: the caller's live `&str`.
+    unsafe { lent(text, len, LONGEST) }
+ }
+ 
+ unsafe fn lent<'text>(text: *const u8, len: usize, longest: usize) -> Option<&'text str> {
+    if text.is_null() || len == 0 || len > longest {
++      return None;
++   }
++   // SAFETY: the caller's live `&str`.
++   std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, len) }).ok()
++}
++
++unsafe extern "C" fn decide_detour(
++   out: *mut u64,
++   store: usize,
++   url: *const u8,
++   len: usize,
++   skip: u8,
++) -> *mut u64 {
++   let decide = *DECIDE.wait();
++   let held = held();
++   let (link, no_question) = catch_unwind(|| {
++      // SAFETY: Discord lends the link to this call.
++      unsafe { borrowed(url, len) }.map_or((None, false), |url| asked(&held, url))
++   })
++   .unwrap_or_default();
++   let (url, len) = link
++      .as_ref()
++      .map_or((url, len), |link| (link.as_ptr(), link.len()));
++   if link.is_some() && TOLD.first(TO_APP) {
++      log::info!("links: handed a link to its app, told once");
++   }
++   if no_question && TOLD.first(NO_QUESTION) {
++      log::info!("links: opened a website without the question, told once");
++   }
++   // SAFETY: Discord's own arguments, or a string that outlives the call,
++   // whose text Discord copies.
++   let made = unsafe { decide(out, store, url, len, skip | u8::from(no_question)) };
+    if link.is_some()
+       && !made.is_null()
+       && let Some(found) = LINK_OPEN.get()
+@@ -84,13 +384,160 @@ unsafe fn lent<'text>(text: *const u8, len: usize, longest: usize) -> Option<&'t
+    {
+       let _ = catch_unwind(|| crate::builtins::toast_later(OPENED.to_owned()));
+    }
++   if held.skip
++      && held.skip_programs
++      && let Some(programs) = Programs::located()
++      // SAFETY: Discord just wrote its answer for `store` to `out`.
++      && unsafe { programs.open(out, store) }
++      && TOLD.first(PROGRAM)
++   {
++      log::info!("links: downloaded a program without the question, told once");
++   }
++   made
++}
++
++unsafe extern "C" fn address_detour(out: *mut u8, text: *const u8, len: usize) -> *mut u8 {
++   let address = *ADDRESS.wait();
++   NEXT_ROW.set(None);
+    if IN_MENU.get() {
+       // SAFETY: Discord lends the selected text to this call.
+       SELECTED.set(unsafe { lent(text, len, LONGEST_SELECTION) }.map(str::to_owned));
+    }
++   let engine = HELD.read().unwrap_or_else(PoisonError::into_inner).engine;
++   let made = engine.and_then(|engine| {
++      // SAFETY: Discord lends the selected text to this call.
++      let text = unsafe { borrowed(text, len) }?;
++      let (Some(alloc), _) = crate::discord::host_allocator() else {
++         return None;
++      };
++      let address = catch_unwind(|| engine.search(text)).ok()?;
++      completions::host_string(&address, alloc).map(|made| (engine, made))
++   });
++   let Some((engine, made)) = made else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { address(out, text, len) };
++   };
++   // SAFETY: `out` is an uninitialized `Option<String>`, filled with a string
++   // from Discord's allocator, which Discord frees.
++   unsafe { out.cast::<completions::Raw>().write_unaligned(made) };
++   NEXT_ROW.set(Some(engine));
++   if TOLD.first(SEARCHED) {
++      log::info!("search engine: put another one in a menu, told once");
++   }
++   out
++}
++
++unsafe extern "C" fn row_detour(
++   out: *mut u8,
++   label: *const SharedString,
++   a2: u8,
++   a3: u8,
++) -> *mut u8 {
++   let row = *ROW.wait();
++   let other = NEXT_ROW
++      .take()
++      .filter(|_| !label.is_null())
++      .and_then(|engine| {
++         // SAFETY: the label Discord moves into the row.
++         let (text, len) = unsafe { SharedString::text_at(label.cast()) }?;
++         engine.label(unsafe { borrowed(text, len) }?)
++      });
++   let Some(other) = other else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { row(out, label, a2, a3) };
++   };
++   let other = SharedString::from_str(&other);
++   // SAFETY: the row takes our label in place of Discord's, which nothing else
++   // will drop, so it is dropped here.
++   unsafe {
++      let made = row(out, &raw const other, a2, a3);
++      let (_, dealloc) = crate::discord::host_allocator();
++      if let Some(dealloc) = dealloc {
++         drop_shared(label, dealloc);
++      }
++      made
++   }
++}
++
++#[expect(
++   clippy::cast_ptr_alignment,
++   reason = "an `Arc<str>` starts with its two word counts"
++)]
++unsafe fn drop_shared(at: *const SharedString, dealloc: crate::discord::HostDeallocFn) {
++   const COUNTS: usize = 2 * size_of::<usize>();
++   // SAFETY: the caller's string, which it gives up.
++   unsafe {
++      if (*at).tag != SharedString::ARC || (*at).ptr.is_null() {
++         return;
++      }
++      let counts = (*at).ptr.cast_mut().cast::<AtomicUsize>();
++      if (*counts).fetch_sub(1, Ordering::Release) != 1 {
++         return;
++      }
++      std::sync::atomic::fence(Ordering::Acquire);
++      if (*counts.add(1)).fetch_sub(1, Ordering::Release) == 1 {
++         std::sync::atomic::fence(Ordering::Acquire);
++         dealloc(
++            counts.cast(),
++            (COUNTS + (*at).len).next_multiple_of(align_of::<usize>()),
++            align_of::<usize>(),
++         );
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const TAGS: LinkOpen = LinkOpen {
++      decide:   0,
++      open:     0x4C,
++      download: 0x4F,
++   };
++
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+ 
++   fn with(names: &[&str]) -> Held {
+       let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++      hold(
++         &names
++            .iter()
++            .map(|name| name.parse().unwrap())
++            .collect::<Vec<_>>(),
++      );
++      let now = held();
++      hold(&[]);
++      now
++   }
++
++   #[test]
++   fn warnings_skip_only_with_their_switch() {
++      let page = "https://example.com/page";
++      let program = "https://example.com/setup.exe";
++      let skips = |names: &[&str], url| asked(&with(names), url).1;
++      assert!(!skips(&[], page));
++      assert!(skips(&["skip-link-warning"], page));
++      assert!(skips(&["skip-link-warning"], "HTTP://example.com"));
++      assert!(!skips(&["skip-link-warning"], program));
++      assert!(!skips(&["skip-file-warning"], page));
++      assert!(!skips(&["skip-file-warning"], program));
++      assert!(skips(&["skip-link-warning", "skip-file-warning"], program));
++      for other in [
++         "steam://run/1",
++         "ms-settings:",
++         "file:///c:/a.html",
++         "",
++         "hé",
++      ] {
++         assert!(
++            !skips(&["skip-link-warning", "skip-file-warning"], other),
++            "{other}"
++         );
++      }
++   }
++
++   #[test]
+    fn a_file_in_text_skips_its_question_only_with_both_switches() {
+       let file = "https://cdn.discordapp.com/attachments/1/22/a.zip";
+       let asks = |names: &[&str], tag: u64, url: &str| {
+@@ -107,3 +554,125 @@ unsafe fn lent<'text>(text: *const u8, len: usize, longest: usize) -> Option<&'t
+    }
+ 
+    #[test]
++   fn a_link_goes_to_its_app_and_is_still_asked_about() {
++      let url = "https://open.spotify.com/track/abc";
++      let held = with(&["open-in-app-spotify", "skip-link-warning"]);
++      assert_eq!(
++         asked(&held, url),
++         (Some("spotify://track/abc".to_owned()), false)
++      );
++      assert_eq!(asked(&with(&["open-in-app-steam"]), url), (None, false));
++   }
++
++   thread_local! {
++      static ASKED: Cell<usize> = const { Cell::new(0) };
++      static FREED: Cell<usize> = const { Cell::new(0) };
++   }
++
++   unsafe extern "C" fn stand_in_check(
++      out: *mut Raw,
++      store: usize,
++      url: *const u8,
++      len: usize,
++   ) -> *mut Raw {
++      assert_eq!(store, 7);
++      ASKED.set(ASKED.get() + 1);
++      let url = unsafe { borrowed(url, len) }.unwrap();
++      let site = "blocked.example";
++      let answer = if url.contains(site) {
++         completions::host_string(site, give).unwrap()
++      } else {
++         Raw::NONE
++      };
++      unsafe { out.write(answer) };
++      out
++   }
++
++   unsafe extern "C" fn give(size: usize, align: usize) -> *mut u8 {
++      unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(size, align).unwrap()) }
++   }
++
++   unsafe extern "C" fn give_back(at: *mut u8, size: usize, align: usize) {
++      unsafe {
++         std::alloc::dealloc(
++            at,
++            std::alloc::Layout::from_size_align(size, align).unwrap(),
++         );
++      };
++      FREED.set(FREED.get() + 1);
++   }
++
++   const PROGRAMS: Programs = Programs {
++      found:   TAGS,
++      blocked: stand_in_check,
++      dealloc: give_back,
++   };
++
++   fn answer(tag: u64, url: &'static str) -> [u64; 4] {
++      let len = url.len() as u64;
++      [tag, len, url.as_ptr() as u64, len]
++   }
++
++   #[test]
++   fn only_the_question_about_a_program_becomes_opening() {
++      for (tag, wanted) in [(0x4F, 0x4C), (0x4C, 0x4C), (0x4D, 0x4D), (0x50, 0x50)] {
++         let before = answer(tag, "https://example.com/setup.exe");
++         let mut after = before;
++         assert_eq!(unsafe { PROGRAMS.open(after.as_mut_ptr(), 7) }, tag == 0x4F);
++         assert_eq!(after[0], wanted);
++         assert_eq!(after[1..], before[1..], "the link stays as it is");
++      }
++      assert_eq!(ASKED.get(), 1, "only a program is looked up");
++      assert_eq!(FREED.get(), 0);
++      assert!(!unsafe { PROGRAMS.open(std::ptr::null_mut(), 7) });
++   }
++
++   #[test]
++   fn a_program_on_a_blocked_site_keeps_its_question() {
++      let before = answer(0x4F, "https://blocked.example/setup.exe");
++      let mut after = before;
++      assert!(!unsafe { PROGRAMS.open(after.as_mut_ptr(), 7) });
++      assert_eq!(after, before);
++      assert_eq!(
++         (ASKED.get(), FREED.get()),
++         (1, 1),
++         "the named site is freed"
++      );
++      let mut empty = [0x4F, 0, 0, 0];
++      assert!(!unsafe { PROGRAMS.open(empty.as_mut_ptr(), 7) });
++      assert_eq!((empty[0], ASKED.get()), (0x4F, 1));
++   }
++
++   #[test]
++   #[expect(
++      clippy::cast_ptr_alignment,
++      reason = "the label is allocated aligned to a word"
++   )]
++   fn a_replaced_label_is_dropped_once() {
++      use stand_in::leyline;
++      let _ = leyline::audit();
++      let arc = |strong: usize| {
++         let text = b"a label longer than it fits inline";
++         let size = (16 + text.len()).next_multiple_of(8);
++         let at =
++            unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(size, 8).unwrap()) };
++         unsafe {
++            at.cast::<[usize; 2]>().write([strong, 1]);
++            std::ptr::copy_nonoverlapping(text.as_ptr(), at.add(16), text.len());
++         }
++         let mut shared = SharedString::from_static("");
++         shared.tag = SharedString::ARC;
++         shared.ptr = at;
++         shared.len = text.len();
++         shared
++      };
++      let shared = arc(2);
++      unsafe { drop_shared(&raw const shared, give_back) };
++      assert_eq!(FREED.get(), 0);
++      unsafe { drop_shared(&raw const shared, give_back) };
++      assert_eq!(FREED.get(), 1);
++      let fixed = SharedString::from_static("Search with Google");
++      unsafe { drop_shared(&raw const fixed, give_back) };
++      assert_eq!(FREED.get(), 1);
++   }
++}
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 5ddbbef3..5c0355e7 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -1421,7 +1421,6 @@ pub(crate) fn request_apply() {
+    crate::backdrop::check_soon();
+ }
+ 
+-#[cfg(windows)]
+ pub fn dark() -> Option<bool> {
+    STATE
+       .try_lock()
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 345486aa..a62182f7 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -7364,6 +7364,26 @@ pub fn setting_field(
+    unsafe { page_field(window, app, &field) }
+ }
+ 
++pub fn setting_line(
++   window: *mut c_void,
++   app: *mut c_void,
++   id: &str,
++   initial: &str,
++   placeholder: &'static str,
++   on_change: Arc<dyn Fn(String) + Send + Sync>,
++) -> Option<RawAnyElement> {
++   let field = PageFieldSpec {
++      id,
++      initial,
++      placeholder,
++      multiline: false,
++      on_change: &on_change,
++   };
++   // SAFETY: called while the settings page renders on the GPUI main thread,
++   // with that frame's live `window` and `app`.
++   unsafe { page_field(window, app, &field) }
++}
++
+ /// Section `id`'s text box: made and filled with `initial` the first time,
+ /// filled again after [`refill_page_fields`], and its text handed to
+ /// `on_change` whenever it differs from the last frame's.
+diff --git a/crates/runtime-desktop/src/vencord_import.rs b/crates/runtime-desktop/src/vencord_import.rs
+index d042d56d..570e2ecc 100644
+--- a/crates/runtime-desktop/src/vencord_import.rs
++++ b/crates/runtime-desktop/src/vencord_import.rs
+@@ -588,7 +588,7 @@ fn apply(plan: &Plan) -> Result<(), &'static str> {
+    let confirmed: BTreeSet<ToggleId> = plan
+       .confirm
+       .iter()
+-      .filter(|change| modules::confirm_account_risk(&change.title))
++      .filter(|change| modules::agreed(change.module.as_str(), change.toggle.as_str()))
+       .map(|change| change.toggle.clone())
+       .collect();
+    let state = phoenix_runtime::state().ok_or(STOPPED)?;
+@@ -725,7 +725,6 @@ mod tests {
+       State,
+    };
+    use plumecord_manifest::Index;
+-   use plumecord_settings_ui::model::ACCOUNT_RISK_WARNING;
+ 
+    use super::{
+       Next,
+@@ -740,7 +739,7 @@ mod tests {
+       specs,
+    };
+    use crate::{
+-      gpui::modules::account_risk_dialog,
++      gpui::modules::confirm_dialog,
+       modal::ModalSection,
+    };
+ 
+@@ -800,13 +799,13 @@ mod tests {
+    }
+ 
+    #[test]
+-   fn account_risk_dialog_is_the_manual_one() {
+-      let (title, body, options) = account_risk_dialog("Stay in calls");
++   fn confirm_dialog_shows_the_toggles_warning() {
++      let (title, body, options) = confirm_dialog("Stay in calls", "This is a warning");
+       assert_eq!(title, "Turn on Stay in calls?");
+       assert!(matches!(
+          body,
+          ModalSection::Notice { title, text, danger: true }
+-            if title.is_empty() && text == ACCOUNT_RISK_WARNING
++            if title.is_empty() && text == "This is a warning"
+       ));
+       let options: Vec<_> = options
+          .iter()
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 6a824e38..d684c89e 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -67,6 +67,7 @@ pub mod highlight;
+ pub mod initial_plugins;
+ pub mod installer;
+ pub mod js;
++pub mod links;
+ pub mod local;
+ pub mod markup;
+ pub mod moment;
+diff --git a/crates/runtime/src/links.rs b/crates/runtime/src/links.rs
+index 50b7281e..f3b13466 100644
+--- a/crates/runtime/src/links.rs
++++ b/crates/runtime/src/links.rs
+@@ -1,8 +1,193 @@
++use std::{
++   collections::HashSet,
++   str::FromStr,
++   sync::{
++      LazyLock,
++      Mutex,
++      PoisonError,
++   },
++};
++
++const LONGEST: usize = 2048;
++const LONGEST_NAME: usize = 512;
++const MOST_NAMES: usize = 1024;
++const OPEN_IN: &str = "open-in-app-";
++const ENGINE: &str = "search-engine-";
++const COLOR: &str = "link-color-";
++const RGB_DIGITS: usize = 6;
++const TEXT: &str = "%s";
++
++pub const MODULE: &str = "links-embeds";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum App {
++   Spotify,
++   Steam,
++   Epic,
++   Tidal,
++   Itunes,
++   Vrcx,
++   Telegram,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Engine {
++   pub name:    &'static str,
++   pub address: &'static str,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Link {
++   OpenIn(App),
++   SkipWarning,
++   SkipDownloadWarning,
+    SaveFiles,
++   Search(Engine),
++   ReplyTimestamps,
++   PointedReplies,
++   Color {
++      rgb:     u32,
++      pattern: &'static str,
++   },
++   BoldColors,
++   ColorsEverywhere,
++}
++
++impl Link {
++   #[must_use]
++   pub const fn is_reserved(self) -> bool {
++      matches!(
++         self,
++         Self::SkipWarning | Self::SkipDownloadWarning | Self::Search(_)
++      )
++   }
++}
++
+ const ENGINES: [(&str, Engine); 12] = [
+    engine("google", "Google", "https://www.google.com/search?q="),
++   engine("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q="),
++   engine("brave", "Brave", "https://search.brave.com/search?q="),
++   engine("bing", "Bing", "https://www.bing.com/search?q="),
++   engine("yahoo", "Yahoo", "https://search.yahoo.com/search?p="),
++   engine("yandex", "Yandex", "https://yandex.com/search/?text="),
++   engine("github", "GitHub", "https://github.com/search?q="),
++   engine("reddit", "Reddit", "https://www.reddit.com/search?q="),
++   engine(
++      "wikipedia",
++      "Wikipedia",
++      "https://wikipedia.org/w/index.php?search=",
++   ),
++   engine(
++      "startpage",
++      "Startpage",
++      "https://www.startpage.com/sp/search?query=",
++   ),
++   engine("ecosia", "Ecosia", "https://www.ecosia.org/search?q="),
++   engine("kagi", "Kagi", "https://kagi.com/search?q="),
++];
++
++const fn engine(
++   id: &'static str,
++   name: &'static str,
++   address: &'static str,
++) -> (&'static str, Engine) {
++   (id, Engine { name, address })
++}
++
++impl FromStr for Link {
++   type Err = ();
++
++   fn from_str(name: &str) -> Result<Self, ()> {
++      match name {
++         "skip-link-warning" => return Ok(Self::SkipWarning),
++         "skip-file-warning" => return Ok(Self::SkipDownloadWarning),
+          "save-linked-files" => return Ok(Self::SaveFiles),
++         "reply-timestamps" => return Ok(Self::ReplyTimestamps),
++         "load-pointed-replies" => return Ok(Self::PointedReplies),
++         "link-colors-bold" => return Ok(Self::BoldColors),
++         "link-colors-everywhere" => return Ok(Self::ColorsEverywhere),
++         _ => {},
++      }
++      if let Some(app) = name.strip_prefix(OPEN_IN) {
++         return Ok(Self::OpenIn(match app {
++            "spotify" => App::Spotify,
++            "steam" => App::Steam,
++            "epic" => App::Epic,
++            "tidal" => App::Tidal,
++            "itunes" => App::Itunes,
++            "vrcx" => App::Vrcx,
++            "telegram" => App::Telegram,
++            _ => return Err(()),
++         }));
++      }
++      if let Some(id) = name.strip_prefix(ENGINE) {
++         return ENGINES
++            .iter()
++            .find(|(known, _)| *known == id)
++            .map(|(_, engine)| *engine)
++            .or_else(|| custom_engine(id))
++            .map(Self::Search)
++            .ok_or(());
++      }
++      let (rgb, pattern) = name
++         .strip_prefix(COLOR)
++         .and_then(|rest| rest.split_once('-'))
++         .ok_or(())?;
++      if rgb.len() != RGB_DIGITS || !rgb.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++         return Err(());
++      }
++      Ok(Self::Color {
++         rgb:     u32::from_str_radix(rgb, 16).map_err(drop)?,
++         pattern: kept(pattern).ok_or(())?,
++      })
++   }
++}
++
++#[must_use]
++pub fn shows_address(text: &str, url: &str) -> bool {
++   let site = |address: &str| {
++      let (scheme, rest) = address.trim().split_once("://")?;
++      let site = rest.split(['/', '?', '#']).next()?;
++      (scheme.to_lowercase().starts_with("http") && !site.is_empty()).then(|| site.to_lowercase())
++   };
++   text == url || site(text).is_some_and(|shown| site(url) == Some(shown))
++}
++
++fn kept(text: &str) -> Option<&'static str> {
++   static KEPT: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
++   if text.is_empty() || text.len() > LONGEST_NAME {
++      return None;
++   }
++   let mut all = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
++   if let Some(&known) = all.get(text) {
++      return Some(known);
++   }
++   if all.len() >= MOST_NAMES {
++      return None;
++   }
++   let text: &'static str = Box::leak(text.to_owned().into_boxed_str());
++   all.insert(text);
++   drop(all);
++   Some(text)
++}
++
+ pub(crate) fn split(url: &str) -> Option<(&str, &str)> {
++   let plain = url
++      .bytes()
++      .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'<' | b'>' | b'\\' | b'`'));
++   if url.len() > LONGEST || !plain {
++      return None;
++   }
++   let rest = url.strip_prefix("https://")?;
++   let at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
++   let (host, path) = rest.split_at(at);
++   let known = host
++      .bytes()
++      .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
++   (known && host.contains('.') && !host.starts_with('.') && !host.ends_with('.'))
++      .then_some((host, path))
++}
++
+ pub(crate) fn search_address(asked: &str) -> Option<String> {
+    let (id, text) = asked.split_once('\n')?;
+    let Ok(Link::Search(engine)) = format!("{ENGINE}{id}").parse() else {
+@@ -13,10 +198,477 @@ pub(crate) fn search_address(asked: &str) -> Option<String> {
+ 
+ fn custom_engine(typed: &str) -> Option<Engine> {
+    let (address, name) = typed.split_once(' ').unwrap_or((typed, ""));
++   let (host, _) = split(address)?;
+    let name = name.trim();
+    let host = host.to_ascii_lowercase();
++   Some(Engine {
+       name:    kept(if name.is_empty() { &host } else { name })?,
++      address: kept(address)?,
++   })
++}
++
++impl Engine {
++   #[must_use]
++   pub fn search(&self, text: &str) -> String {
++      let text = escaped(text.trim());
++      if self.address.contains(TEXT) {
++         self.address.replacen(TEXT, &text, 1)
++      } else {
++         format!("{}{text}", self.address)
++      }
++   }
++
++   #[must_use]
++   pub fn label(&self, discords: &str) -> Option<String> {
++      discords
++         .contains("Google")
++         .then(|| discords.replacen("Google", self.name, 1))
++   }
++}
++
++fn escaped(text: &str) -> String {
++   use std::fmt::Write as _;
++   let mut out = String::with_capacity(text.len());
++   for byte in text.bytes() {
++      if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
++         out.push(byte.into());
++      } else {
++         let _ = write!(out, "%{byte:02X}");
++      }
++   }
++   out
++}
++
++fn is_id(text: &str) -> bool {
++   !text.is_empty()
++      && text
++         .bytes()
++         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
++      && !text.bytes().all(|byte| byte == b'.')
++}
++
++fn steam_item(rest: &str) -> Option<&str> {
++   let (_, query) = rest.split_once('?')?;
++   query
++      .split(['&', '#'])
++      .find_map(|part| part.strip_prefix("id="))
++      .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
++}
++
++fn asks(rest: &str) -> bool {
++   rest.split_once('?').is_some_and(|(_, query)| {
++      query
++         .split('#')
++         .next()
++         .unwrap_or_default()
++         .split('&')
++         .map(|part| part.split('=').next().unwrap_or_default())
++         .any(|key| !(key.is_empty() || key.starts_with("utm_") || ["l", "lang", "snr"].contains(&key)))
++   })
++}
++
++impl App {
++   #[must_use]
++   pub fn open(self, url: &str) -> Option<String> {
++      let (host, rest) = split(url)?;
++      let path = rest.split(['?', '#']).next()?.trim_matches('/');
++      let parts = path.split('/').collect::<Vec<_>>();
++      let two = |parts: &[&str], kinds: &[&str]| {
++         match parts {
++            [kind, id, ..] if kinds.contains(kind) && is_id(id) => {
++               Some(((*kind).to_owned(), (*id).to_owned()))
++            },
++            _ => None,
++         }
++      };
++      match self {
++         Self::Spotify if host == "open.spotify.com" => {
++            let parts = match parts.as_slice() {
++               [language, rest @ ..] if language.starts_with("intl-") => rest,
++               all => all,
++            };
++            let (kind, id) = (parts.len() == 2).then(|| {
++               two(parts, &[
++                  "track",
++                  "album",
++                  "artist",
++                  "playlist",
++                  "user",
++                  "episode",
++                  "prerelease",
++               ])
++            })??;
++            Some(format!("spotify://{kind}/{id}"))
++         },
++         Self::Steam
++            if [
++               "steamcommunity.com",
++               "store.steampowered.com",
++               "help.steampowered.com",
++            ]
++            .contains(&host) =>
++         {
++            let item = steam_item(rest);
++            let lost = match parts.last() {
++               Some(&("search" | "browse")) => true,
++               _ if item.is_some() || parts.first() == Some(&"app") => false,
++               Some(&"filedetails") => true,
++               _ => asks(rest),
++            };
++            let kept = !path.is_empty()
++               && !lost
++               && !parts
++                  .iter()
++                  .any(|part| part.eq_ignore_ascii_case("linkfilter"))
++               && parts.iter().all(|part| part.is_empty() || is_id(part));
++            let item = item.map_or_else(String::new, |id| format!("/?id={id}"));
++            kept.then(|| format!("steam://openurl/https://{host}/{path}{item}"))
++         },
++         Self::Epic if host == "store.epicgames.com" => {
++            (parts.iter().all(|part| is_id(part)) && !asks(rest))
++               .then(|| format!("com.epicgames.launcher://store/{path}"))
++         },
++         Self::Tidal if ["tidal.com", "listen.tidal.com"].contains(&host) => {
++            let parts = match parts.as_slice() {
++               ["browse", rest @ ..] => rest,
++               all => all,
++            };
++            let (kind, id) = two(parts, &[
++               "track", "album", "artist", "playlist", "user", "video", "mix",
++            ])?;
++            Some(format!("tidal://{kind}/{id}"))
++         },
++         Self::Itunes if ["music.apple.com", "geo.music.apple.com"].contains(&host) => {
++            let parts = match parts.as_slice() {
++               [country, rest @ ..] if country.len() == 2 => rest,
++               all => all,
++            };
++            let (kind, name) = two(parts, &["album", "artist", "playlist", "song", "curator"])?;
++            match parts.get(2..) {
++               Some([]) => Some(format!("itunes://music.apple.com/us/{kind}/{name}")),
++               Some([id]) if is_id(id) => {
++                  Some(format!("itunes://music.apple.com/us/{kind}/{name}/{id}"))
++               },
++               _ => None,
++            }
++         },
++         Self::Vrcx if host == "vrchat.com" => {
++            let ["home", rest @ ..] = parts.as_slice() else {
++               return None;
++            };
++            let (kind, id) =
++               (rest.len() == 2).then(|| two(rest, &["user", "avatar", "world", "group"]))??;
++            Some(format!("vrcx://{kind}/{id}"))
++         },
++         Self::Telegram if host == "t.me" => {
++            let name = rest.strip_prefix('/')?;
++            let plain = !name.is_empty()
++               && name
++                  .bytes()
++                  .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
++            plain.then(|| format!("tg://resolve?domain={name}"))
++         },
++         _ => None,
++      }
++   }
++}
++
++const PROGRAMS: [&str; 52] = [
++   "7z",
++   "ade",
++   "adp",
++   "apk",
++   "app",
++   "appimage",
++   "application",
++   "appx",
++   "bat",
++   "cab",
++   "chm",
++   "cmd",
++   "com",
++   "cpl",
++   "deb",
++   "dll",
++   "dmg",
++   "exe",
++   "gadget",
++   "gz",
++   "hta",
++   "img",
++   "inf",
++   "iso",
++   "jar",
++   "js",
++   "jse",
++   "lnk",
++   "msc",
++   "msi",
++   "msix",
++   "msp",
++   "pif",
++   "pkg",
++   "ps1",
++   "psm1",
++   "rar",
++   "reg",
++   "rpm",
++   "run",
++   "scr",
++   "sh",
++   "sys",
++   "tar",
++   "vb",
++   "vbe",
++   "vbs",
++   "vhd",
++   "wsf",
++   "wsh",
++   "xz",
++   "zip",
++];
++
++#[must_use]
++pub fn names_a_program(url: &str) -> bool {
++   let Some((_, rest)) = url.split_once("://") else {
++      return true;
++   };
++   let Some(at) = rest.find(['/', '?', '#']) else {
++      return false;
++   };
++   let rest = unescaped(&rest[at..]);
++   rest
++      .split(['/', '\\', '?', '#', '&', '=', ';'])
++      .filter_map(|part| part.trim_end_matches(['.', ' ']).rsplit_once('.'))
++      .any(|(_, extension)| {
++         PROGRAMS
++            .iter()
++            .any(|program| program.eq_ignore_ascii_case(extension))
++      })
++}
++
+ pub(crate) fn unescaped(text: &str) -> String {
++   let bytes = text.as_bytes();
++   let digit = |at: usize| char::from(*bytes.get(at)?).to_digit(16);
++   let mut out = Vec::with_capacity(bytes.len());
++   let mut at = 0;
++   while at < bytes.len() {
++      match (bytes[at], digit(at + 1), digit(at + 2)) {
++         (b'%', Some(high), Some(low)) => {
++            out.push(u8::try_from(high * 16 + low).unwrap_or(b'%'));
++            at += 3;
++         },
++         (byte, ..) => {
++            out.push(byte);
++            at += 1;
++         },
++      }
++   }
++   String::from_utf8_lossy(&out).into_owned()
++}
++
++#[must_use]
++pub fn matches(pattern: &str, url: &str) -> bool {
++   let pattern = pattern.trim().as_bytes();
++   let url = url.as_bytes();
++   if pattern.is_empty() || url.len() > LONGEST {
++      return false;
++   }
++   let (mut at, mut from) = (0, 0);
++   let mut star = (0, 0);
++   while from < url.len() {
++      if at == pattern.len() {
++         return true;
++      }
++      if pattern[at] == b'*' {
++         at += 1;
++         star = (at, from);
++      } else if pattern[at] == b'?' || pattern[at].eq_ignore_ascii_case(&url[from]) {
++         at += 1;
++         from += 1;
++      } else {
++         star.1 += 1;
++         (at, from) = star;
++      }
++   }
++   pattern[at..].iter().all(|&byte| byte == b'*')
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const ALL: [App; 7] = [
++      App::Spotify,
++      App::Steam,
++      App::Epic,
++      App::Tidal,
++      App::Itunes,
++      App::Vrcx,
++      App::Telegram,
++   ];
++
++   #[test]
++   fn spotify_track_opens_the_app() {
++      for (app, url, wanted) in [
++         (
++            App::Spotify,
++            "https://open.spotify.com/intl-de/track/4uLU6hMCjMI75M1A2tKUQC?si=abc",
++            "spotify://track/4uLU6hMCjMI75M1A2tKUQC",
++         ),
++         (
++            App::Steam,
++            "https://store.steampowered.com/app/620/Portal_2/?utm_source=x",
++            "steam://openurl/https://store.steampowered.com/app/620/Portal_2",
++         ),
++         (
++            App::Steam,
++            "https://steamcommunity.com/sharedfiles/filedetails/?l=german&id=123#comments",
++            "steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=123",
++         ),
++         (
++            App::Epic,
++            "https://store.epicgames.com/en-US/p/fortnite",
++            "com.epicgames.launcher://store/en-US/p/fortnite",
++         ),
++         (
++            App::Tidal,
++            "https://tidal.com/browse/track/1234?u",
++            "tidal://track/1234",
++         ),
++         (
++            App::Itunes,
++            "https://music.apple.com/de/album/some-name/123?i=4",
++            "itunes://music.apple.com/us/album/some-name/123",
++         ),
++         (
++            App::Vrcx,
++            "https://vrchat.com/home/world/wrld_4432ea9b-729c",
++            "vrcx://world/wrld_4432ea9b-729c",
++         ),
++         (
++            App::Telegram,
++            "https://t.me/durov",
++            "tg://resolve?domain=durov",
++         ),
++      ] {
++         assert_eq!(app.open(url).as_deref(), Some(wanted));
++         for other in ALL.into_iter().filter(|other| *other != app) {
++            assert_eq!(other.open(url), None, "{other:?} takes {url}");
++         }
++      }
++   }
++
++   #[test]
++   fn unknown_links_open_as_before() {
++      for url in [
++         "http://open.spotify.com/track/1",
++         "https://open.spotify.com.evil.example/track/1",
++         "https://evil.example/open.spotify.com/track/1",
++         "https://user@open.spotify.com/track/1",
++         "https://open.spotify.com:444/track/1",
++         "https://open.spotify.com\\@evil.example/track/1",
++         "https://open.spotify.com/track/1%22%20--evil",
++         "https://open.spotify.com/track/1 --evil",
++         "https://open.spotify.com/track/../x",
++         "https://open.spotify.com/search/abc",
++         "https://steamcommunity.com/linkfilter/?url=https://evil.example",
++         "https://store.steampowered.com/",
++         "https://store.steampowered.com/search/?term=portal",
++         "https://steamcommunity.com/market/search?q=case",
++         "https://steamcommunity.com/workshop/browse/?appid=730",
++         "https://steamcommunity.com/sharedfiles/filedetails/?id=1%22",
++         "https://steamcommunity.com/sharedfiles/filedetails",
++         "https://steamcommunity.com/tradeoffer/new/?partner=123&token=abc",
++         "https://store.steampowered.com/account/registerkey?key=ABC",
++         "https://store.epicgames.com/purchase?offers=1-namespace-offer",
++         "https://store.epicgames.com/en-US/browse?q=portal",
++         "https://store.epicgames.com/",
++         "https://store.epicgames.com/a/../../b",
++         "https://vrchat.com/home/login/x",
++         "https://t.me/a?start=b",
++         "https://t.me/joinchat/abc",
++         "https://music.apple.com/de/album/a/1/2/3",
++         "https://example.com/",
++         "steam://run/1",
++         "",
++      ] {
++         for app in ALL {
++            assert_eq!(app.open(url), None, "{app:?} takes {url}");
++         }
++      }
++   }
++
++   #[test]
++   fn a_link_to_a_program_is_told_apart() {
++      for url in [
++         "https://example.com/setup.exe",
++         "https://example.com/SETUP.EXE?x=1",
++         "https://example.com/a%2Eexe",
++         "https://example.com/get?file=tool.msi&v=2",
++         "https://example.com/a.exe/",
++         "https://example.com/a.zip#part",
++         "https://example.com/a.exe.",
++         "not a link",
++      ] {
++         assert!(names_a_program(url), "{url}");
++      }
++      for url in [
++         "https://example.com",
++         "https://example.com/",
++         "https://example.sh/page",
++         "https://example.com/page.html",
++         "https://example.com/exe",
++      ] {
++         assert!(!names_a_program(url), "{url}");
++      }
++   }
++
++   #[test]
++   fn glob_matches_like_equicord() {
++      let url = "https://sub.Example.com/watch?v=1";
++      for pattern in [
++         "*.example.com",
++         "example",
++         "sub.*watch",
++         "watch?v",
++         "h?tps",
++         "*",
++      ] {
++         assert!(matches(pattern, url), "{pattern}");
++      }
++      for pattern in ["", "  ", "*.example.org", "sub?example.net", "watch.v=2"] {
++         assert!(!matches(pattern, url), "{pattern}");
++      }
++      assert!(!matches("example.com", "https://examplexcom/"));
++      assert!(matches("a*b*c*d*e*z", &format!("{}z", "abcde".repeat(300))));
++      assert!(!matches(&"a*".repeat(200), &"b".repeat(LONGEST)));
++   }
++
++   #[test]
++   fn engines_put_the_text_into_their_address() {
++      let engine = |name: &str| {
++         match name.parse() {
++            Ok(Link::Search(engine)) => engine,
++            other => panic!("{name} is {other:?}"),
++         }
++      };
++      let kagi = engine("search-engine-kagi");
++      assert_eq!(
++         kagi.search(" a&b=c ü# "),
++         "https://kagi.com/search?q=a%26b%3Dc%20%C3%BC%23"
++      );
++      assert_eq!(
++         kagi.label("Mit Google suchen").as_deref(),
++         Some("Mit Kagi suchen")
++      );
++      assert_eq!(kagi.label("Copy"), None);
++      let own = engine("search-engine-https://Search.example.org/?q=%s&l=en");
++      assert_eq!(own.name, "search.example.org");
++      assert_eq!(
++         own.search("a b"),
++         "https://Search.example.org/?q=a%20b&l=en"
++      );
+       let named = engine("search-engine-https://example.org/?q= My own");
+       assert_eq!((named.name, named.address), ("My own", "https://example.org/?q="));
+       assert_eq!(
+@@ -25,6 +677,84 @@ pub(crate) fn unescaped(text: &str) -> String {
+       );
+       assert_eq!(search_address("goggle\na"), None);
+       assert_eq!(search_address("google"), None);
++      for (_, engine) in ENGINES {
++         assert!(split(engine.address).is_some(), "{}", engine.name);
++      }
++   }
++
++   #[test]
++   fn only_whole_https_addresses_are_engines() {
++      for bad in [
++         "",
+          "goggle",
++         "http://example.com/?q=",
++         "https://",
++         "https://localhost/?q=",
++         "https://user@example.com/?q=",
++         "https://example.com:8080/?q=",
+          "https://exa mple/?q=",
++         "javascript:alert(1)",
++         "file:///c:/",
++      ] {
++         assert_eq!(format!("{ENGINE}{bad}").parse::<Link>(), Err(()), "{bad}");
++      }
++   }
++
++   #[test]
++   fn colors_and_apps_are_read_from_their_names() {
++      assert_eq!(
++         "link-color-eb7396-*.a-b.example".parse(),
++         Ok(Link::Color {
++            rgb:     0x00EB_7396,
++            pattern: "*.a-b.example",
++         })
++      );
++      assert_eq!("open-in-app-steam".parse(), Ok(Link::OpenIn(App::Steam)));
++      assert_eq!("link-colors-bold".parse(), Ok(Link::BoldColors));
++      assert_eq!("link-colors-everywhere".parse(), Ok(Link::ColorsEverywhere));
++      for bad in [
++         "link-color-eb7396-",
++         "link-color-eb739-x",
++         "link-color-+b7396-x",
++         "open-in-app-",
++         "open-in-app-discord",
++         "skip",
++      ] {
++         assert_eq!(bad.parse::<Link>(), Err(()), "{bad}");
++      }
++   }
++
++   #[test]
++   fn a_named_link_does_not_show_its_address() {
++      let url = "https://example.com/a%20b?c=1#d";
++      for same in [url, "https://example.com/a b?c=1#d", "HTTPS://Example.com/"] {
++         assert!(shows_address(same, url), "{same}");
++      }
++      for named in [
++         "example.com",
++         "click here",
++         "https://example.org/a",
++         "https://",
++         "",
++      ] {
++         assert!(!shows_address(named, url), "{named}");
++      }
++      assert!(shows_address("steam://run/1", "steam://run/1"));
++   }
++
++   #[test]
++   fn a_question_for_safety_is_kept_from_other_plugins() {
++      for (name, reserved) in [
++         ("skip-link-warning", true),
++         ("skip-file-warning", true),
++         ("search-engine-bing", true),
++         ("open-in-app-tidal", false),
++         ("reply-timestamps", false),
++         ("load-pointed-replies", false),
+          ("save-linked-files", false),
++         ("link-color-ffffff-x", false),
++      ] {
++         assert_eq!(name.parse::<Link>().map(Link::is_reserved), Ok(reserved));
++      }
++   }
++}
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 851a6a5b..167a793e 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -780,6 +780,12 @@ impl FromStr for Tweak {
+                   .map(Self::ClientTheme)
+                   .ok_or(());
+             }
++            if let Ok(link) = name.parse() {
++               return Ok(Self::Link(link));
++            }
++            if let Some(minutes) = name.strip_prefix(IDLE_TIMEOUT) {
++               return minutes.parse().map(Self::IdleTimeout).map_err(drop);
++            }
+             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
+             return count.parse().map(Self::QuickReactions).map_err(drop);
+          },
+diff --git a/crates/runtime/src/wasm/regex.rs b/crates/runtime/src/wasm/regex.rs
+index 21a85d49..e58b05a7 100644
+--- a/crates/runtime/src/wasm/regex.rs
++++ b/crates/runtime/src/wasm/regex.rs
+@@ -32,13 +32,35 @@ pub struct Pattern {
+    global: bool,
+ }
+ 
++impl Pattern {
++   pub fn new(source: &str, flags: &str) -> Result<Self, String> {
++      let mut wanted = Flags::default();
++      let mut global = false;
++      for letter in flags.chars() {
++         *match letter {
++            'g' => &mut global,
++            'i' => &mut wanted.icase,
++            'm' => &mut wanted.multiline,
++            's' => &mut wanted.dot_all,
++            'u' => &mut wanted.unicode,
++            _ => return Err(format!("unsupported flag '{letter}'")),
++         } = true;
++      }
++      let regex = Regex::with_flags(source, wanted).map_err(|err| err.text)?;
+       Ok(Self {
+          regex: Engine::Script(regex),
+          global,
+       })
++   }
++
++   #[must_use]
++   pub fn replace(&self, text: &str, replacement: &str) -> Option<String> {
++      let mut out = String::with_capacity(text.len());
++      let mut copied = 0;
+       let mut put = |whole: Range<usize>, groups: &[Option<Range<usize>>], names: &Names<'_>| {
+          out.push_str(&text[copied..whole.start]);
+          copied = whole.end;
++         let room = REPLACED_MAX.saturating_sub(out.len());
+          out.push_str(&substitute(text, &whole, groups, names, replacement, room)?);
+          Some(())
+       };
+@@ -63,6 +85,15 @@ pub struct Pattern {
+                put(hit.whole.clone(), &hit.groups, &names)?;
+             }
+          },
++      }
++      if out.len() + text.len() - copied > REPLACED_MAX {
++         return None;
++      }
++      out.push_str(&text[copied..]);
++      Some(out)
++   }
++}
++
+ impl Host for Guest {}
+ 
+ impl Guest {
+@@ -99,26 +130,10 @@ impl HostPattern for Guest {
+       let Ok(pattern) = self.table.get(&pattern) else {
+          return text;
+       };
+-      let mut out = String::with_capacity(text.len());
+-      let mut copied = 0;
+-      for found in pattern
+-         .regex
+-         .find_iter(&text)
+-         .take(if pattern.global { usize::MAX } else { 1 })
+-      {
+-         out.push_str(&text[copied..found.start()]);
+-         copied = found.end();
+-         let room = REPLACED_MAX.saturating_sub(out.len());
+-         let Some(piece) = substitute(&text, &found, &replacement, room) else {
+-            return self.too_long(text);
+-         };
+-         out.push_str(&piece);
++      match pattern.replace(&text, &replacement) {
++         Some(out) => out,
++         None => self.too_long(text),
+       }
+-      if out.len() + text.len() - copied > REPLACED_MAX {
+-         return self.too_long(text);
+-      }
+-      out.push_str(&text[copied..]);
+-      out
+    }
+ 
+    fn find(&mut self, pattern: Resource<Pattern>, text: String) -> Vec<Found> {
+@@ -141,7 +156,6 @@ impl HostPattern for Guest {
+                .collect(),
+          }
+       };
+-               groups: found.captures.iter().cloned().map(|group| group.map(span)).collect(),
+       let most = if pattern.global { usize::MAX } else { 1 };
+       match &pattern.regex {
+          Engine::Script(regex) => {
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 1b860b3e..cbae73ba 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -49,6 +49,8 @@ pub mod dm_list;
+ #[cfg(desktop_locators)]
+ pub mod fields;
+ #[cfg(desktop_locators)]
++pub mod links;
++#[cfg(desktop_locators)]
+ pub mod favorite_media;
+ #[cfg(desktop_locators)]
+ pub mod serde_layout;
+@@ -2670,6 +2672,30 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "link decision",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = links::link_open(ix)?;
++         hookable(ix, found.decide)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "blocked site check",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         links::blocked_site(ix).map(|found| format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "link opener",
+       families: DESKTOP,
+@@ -2692,6 +2718,47 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "search address",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = links::search_address(ix)?;
++         hookable(ix, found.address)?;
++         hookable(ix, menu::message_context_menu(ix)?.props_new)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "reply bar",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = links::reply_bar(ix)?;
++         hookable(ix, found.draw)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "pressable text",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = links::link_piece(ix)?;
++         hookable(ix, found.press)?;
++         found.keep.map(|keep| hookable(ix, keep)).transpose()?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "message clock",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/links.rs b/crates/sigs/src/locate/links.rs
+index ea248f1c..cf98830a 100644
+--- a/crates/sigs/src/locate/links.rs
++++ b/crates/sigs/src/locate/links.rs
+@@ -1,7 +1,227 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   callee,
++   insns,
++   stack_argument,
++   words,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Funcs,
++      Index,
++   },
++};
++
++const RIOT: &[u8] = b"https://account.riotgames.com/#connected-accounts";
++const CLICK: &[u8] = b"getOnClick";
++const DOWNLOADS: &str = "suspicious_download.rs";
++const BLOCKED: &str = "blocked_domains.rs";
++const DECIDE_WORDS: usize = 5;
+ const REFUSED: &[u8] = b"refused to hand a link to the OS handler";
+ const LAUNCHED: &[u8] = b"a link's opener thread didn't start";
+ const OPEN_WORDS: usize = 5;
+ const FILE_WARNING: &[u8] = b"an attachment link's download warning lost its window";
++const GOOGLE: &[u8] = b"https://www.google.com/search?q=";
++const GOOGLE_ROW: &[u8] = b"SEARCH_WITH_GOOGLE";
++const REPLY: &[u8] = b"reply-trailing";
++const REPLY_AVATAR: &[u8] = b"reply-avatar";
++const REPLY_JUMP: &[u8] = b"JUMP_TO_REPLY";
++const REPLY_NAME: &[u8] = b"reply-styled-name";
++const REPLY_WORDS: usize = 9;
++const TEXT: &str = r"chat-timeline-view/src\text.rs";
++const TEXT_ROW: &[u8] = b"system-line-box";
++const LINK_KEY: &str = "chat-link:";
++const SPOILER_KEY: &str = "spoiler-";
++const NICHE: u64 = 1 << 63;
++const PRESSABLE: usize = 12;
++const PIECE_MOST: u64 = 0x400;
++const STYLE: u64 = 0x18;
++const COLOR: u64 = 8;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct LinkOpen {
++   pub decide:   usize,
++   pub open:     u64,
++   pub download: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct BlockedSite {
++   pub check: usize,
++}
++
++struct Decision {
++   open:        LinkOpen,
++   body:        Vec<Instruction>,
++   download_at: usize,
++   blocked_at:  usize,
++}
++
++pub fn link_open(ix: &Index<'_>) -> Found<LinkOpen> {
++   decision(ix).map(|found| found.open)
++}
++
++pub fn blocked_site(ix: &Index<'_>) -> Found<BlockedSite> {
++   let found = decision(ix)?;
++   let between = &found.body[found.download_at + 1..found.blocked_at];
++   let calls = between
++      .iter()
++      .enumerate()
++      .filter_map(|(at, insn)| Some((at, callee(insn)?)))
++      .collect::<Vec<_>>();
++   let &[(at, check), _] = calls.as_slice() else {
++      return Err(format!(
++         "{} calls between a program and a blocked site",
++         calls.len()
++      ));
++   };
++   let func = ix.func(check)?;
++   words(ix, func.start, 0)?;
++   let list = ix.source(BLOCKED);
++   if !func
++      .calls()
++      .iter()
++      .any(|callee| list.iter().any(|known| known.start == *callee))
++   {
++      return Err(format!("{func:?} does not read the blocked sites"));
++   }
++   let given = |reg: Register, from: Mnemonic| {
++      between[..at]
++         .iter()
++         .rev()
++         .find(|insn| insn.op0_register() == reg)
++         .filter(|insn| insn.mnemonic() == from)
++   };
++   let framed = |reg: Register, from: Mnemonic| {
++      given(reg, from)
++         .filter(|insn| insn.op1_kind() == OpKind::Memory && insn.memory_base() == Register::RBP)
++         .map(Instruction::memory_displacement64)
++   };
++   let out = framed(Register::RCX, Mnemonic::Lea).ok_or("the blocked check has no answer")?;
++   let url = framed(Register::R8, Mnemonic::Mov).ok_or("the blocked check gets no link")?;
++   let len = framed(Register::R9, Mnemonic::Mov).ok_or("the blocked check gets no length")?;
++   if given(Register::RDX, Mnemonic::Mov).is_none_or(|insn| insn.op1_kind() != OpKind::Register) {
++      return Err("the blocked check gets no store".to_owned());
++   }
++   let none = between[at..].iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.memory_base() == Register::RBP
++         && insn.memory_displacement64() == out
++         && insn.immediate(1) == u64::MAX
++   });
++   if !none {
++      return Err("the blocked check answers with no optional string".to_owned());
++   }
++   let answer = &found.body[found.blocked_at..];
++   let kept = answer.iter().take(8).collect::<Vec<_>>();
++   let held = len == url.wrapping_add(8)
++      && kept.windows(2).any(|pair| {
++         pair[0].mnemonic() == Mnemonic::Movups
++            && pair[0].memory_base() == Register::RBP
++            && pair[0].memory_displacement64() == url.wrapping_sub(8)
++            && pair[1].op0_kind() == OpKind::Memory
++            && pair[1].op1_register() == pair[0].op0_register()
++            && pair[1].memory_displacement64() == 8
++      })
++      && kept.windows(2).any(|pair| {
++         pair[0].mnemonic() == Mnemonic::Mov
++            && pair[0].memory_base() == Register::RBP
++            && pair[0].memory_displacement64() == len
++            && pair[1].op0_kind() == OpKind::Memory
++            && pair[1].op1_register() == pair[0].op0_register()
++            && pair[1].memory_displacement64() == 24
++      });
++   if !held {
++      return Err("the answer does not hold the link that was checked".to_owned());
++   }
++   Ok(BlockedSite { check })
++}
++
++fn decision(ix: &Index<'_>) -> Found<Decision> {
++   let inner = ix
++      .literal(RIOT)
++      .and(&ix.literal(CLICK))
++      .one("link decision")?;
++   let decide = inner.callers().one("link decision wrapper")?;
++   words(ix, decide.start, DECIDE_WORDS)?;
++   let body = insns(ix, &inner);
++   let after = |from: usize, reg: Register| {
++      body[from..].iter().enumerate().find_map(|(at, insn)| {
++         (insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == reg
++            && insn.op1_kind() == OpKind::Immediate32)
++            .then(|| (from + at, u64::from(insn.immediate32())))
++      })
++   };
++   let tag = body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.op1_kind() == OpKind::Register
++            && insn.memory_displacement64() == 0
++            && insn.memory_index() == Register::None
++            && insn.memory_base() != Register::RBP
++            && insn.op1_register().is_gpr64()
++      })
++      .map(Instruction::op1_register)
++      .map(Register::full_register32)
++      .find(|&reg| after(0, reg).is_some())
++      .ok_or("the link decision stores no tag")?;
++   let literal = ix
++      .text(CLICK)
++      .into_iter()
++      .find_map(|text| {
++         body.iter().position(|insn| {
++            insn.is_ip_rel_memory_operand() && insn.ip_rel_memory_address() == text as u64
++         })
++      })
++      .ok_or("the link decision reads no switch")?;
++   let checks = ix.source(DOWNLOADS);
++   let check = body
++      .iter()
++      .position(|insn| {
++         callee(insn).is_some_and(|callee| checks.iter().any(|check| check.start == callee))
++      })
++      .ok_or("the link decision checks no downloads")?;
++   let (_, open) = after(literal, tag).ok_or("no tag for a link that opens")?;
++   let (download_at, download) = after(check, tag).ok_or("no tag for a download")?;
++   let (blocked_at, blocked) = after(download_at + 1, tag).ok_or("no tag for a blocked site")?;
++   if open == download || open == blocked || download == blocked {
++      return Err(format!(
++         "the link decision mixes its tags {open:#x}, {download:#x}"
++      ));
++   }
++   let skip = stack_argument(&body, DECIDE_WORDS - 1).ok_or("the link decision has no frame")?;
++   let read = body.iter().position(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.memory_base() == Register::RBP
++         && insn.memory_displacement64() == skip
++         && insn.immediate(1) == 0
++   });
++   if read.is_none_or(|read| read < blocked_at) {
++      return Err("the link decision skips more than one question".to_owned());
++   }
++   Ok(Decision {
++      open: LinkOpen {
++         decide: decide.start,
++         open,
++         download,
++      },
++      body,
++      download_at,
++      blocked_at,
++   })
++}
++
+ pub fn link_opener(ix: &Index<'_>) -> Found<usize> {
+    let check = ix.literal(REFUSED).one("check of a link that leaves")?;
+    let open = ix
+@@ -60,3 +280,566 @@ pub fn attachment_check(ix: &Index<'_>) -> Found<usize> {
+    usize::try_from(body[*at].ip()).map_err(|err| err.to_string())
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct SearchAddress {
++   pub address: usize,
++}
++
++pub fn search_address(ix: &Index<'_>) -> Found<SearchAddress> {
++   let address = ix
++      .funcs(
++         ix.text(GOOGLE)
++            .into_iter()
++            .flat_map(|at| ix.loads_of(at - 1..at + 1))
++            .map(|(site, _)| site),
++      )
++      .filter(|func| func.size() <= 0x100)
++      .one("search address")?;
++   words(ix, address.start, 0)?;
++   let rows = ix.literal(GOOGLE_ROW);
++   let users = address.callers();
++   if users.is_empty()
++      || users.len() != rows.len()
++      || !users
++         .iter()
++         .all(|user| rows.iter().any(|row| row.start == user.start))
++   {
++      return Err(format!(
++         "{} functions ask for the search address and {} draw its row",
++         users.len(),
++         rows.len()
++      ));
++   }
++   let none = insns(ix, &address).iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Immediate32to64
++         && insn.immediate(1) == u64::MAX
++   });
++   if !none {
++      return Err("the search address is no optional string".to_owned());
++   }
++   Ok(SearchAddress {
++      address: address.start,
++   })
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ReplyBar {
++   pub draw:     usize,
++   pub original: usize,
++   pub steps:    Option<ReplySteps>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ReplySteps {
++   pub name:  usize,
++   pub child: usize,
++}
++
++pub fn reply_bar(ix: &Index<'_>) -> Found<ReplyBar> {
++   let draw = ix
++      .literal(REPLY)
++      .and(&ix.literal(REPLY_AVATAR))
++      .one("reply bar")?;
++   words(ix, draw.start, REPLY_WORDS)?;
++   let row = draw
++      .callers()
++      .and(&ix.literal(REPLY_JUMP))
++      .one("reply bar row")?;
++   let body = insns(ix, &row);
++   let reply = body
++      .iter()
++      .position(|insn| callee(insn) == Some(draw.start))
++      .and_then(|call| {
++         body[..call].iter().rev().take(16).find(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_register() == Register::RDX
++               && insn.op1_kind() == OpKind::Register
++         })
++      })
++      .map(Instruction::op1_register)
++      .ok_or("the reply bar's row passes no reply")?;
++   let given = body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Cmp
++            && insn.memory_base() == reply
++            && insn.memory_index() == Register::None
++            && insn.immediate(1) == 1
++      })
++      .map(Instruction::memory_displacement64)
++      .collect::<Vec<_>>();
++   let ids = body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register().is_gpr64()
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == reply
++      })
++      .filter_map(|insn| insn.memory_displacement64().checked_sub(8))
++      .filter(|at| given.contains(at))
++      .collect::<Vec<_>>();
++   Ok(ReplyBar {
++      draw:     draw.start,
++      original: usize::try_from(crate::only(ids, "answered message id")?)
++         .map_err(|err| err.to_string())?,
++      steps:    reply_steps(ix, &draw).ok(),
++   })
++}
++
++fn reply_steps(ix: &Index<'_>, draw: &Func<'_>) -> Found<ReplySteps> {
++   const CHILDREN: usize = 8;
++   const REACH: usize = 30;
++   let child = super::code_block::code_block(ix)?.child;
++   let body = insns(ix, draw);
++   let calls = |target: usize| {
++      body
++         .iter()
++         .filter(|insn| callee(insn) == Some(target))
++         .count()
++   };
++   if calls(child) < CHILDREN {
++      return Err("the reply bar hangs its parts in differently".to_owned());
++   }
++   let said = ix.text(REPLY_NAME);
++   let named = body
++      .iter()
++      .position(|insn| {
++         insn.is_ip_rel_memory_operand()
++            && usize::try_from(insn.ip_rel_memory_address()).is_ok_and(|at| said.contains(&at))
++      })
++      .ok_or("the reply bar names no author")?;
++   let (at, name) = body
++      .iter()
++      .enumerate()
++      .skip(named)
++      .filter_map(|(at, insn)| Some((at, callee(insn)?)))
++      .find(|&(_, callee)| {
++         calls(callee) == 2
++            && ix.func(callee).is_ok_and(|func| {
++               func
++                  .callers()
++                  .iter()
++                  .all(|caller| caller.start == draw.start)
++            })
++      })
++      .ok_or("the reply bar draws no name")?;
++   words(ix, ix.func(name)?.start, 0)?;
++   let hung = body[at..]
++      .iter()
++      .filter_map(callee)
++      .take(REACH)
++      .filter(|callee| *callee == child)
++      .count();
++   if hung < 2 {
++      return Err("the reply bar hangs its name in differently".to_owned());
++   }
++   Ok(ReplySteps { name, child })
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct LinkPiece {
++   pub press:   usize,
++   pub keep:    Option<usize>,
++   pub row:     Option<u64>,
++   pub chat:    Option<usize>,
++   pub tooltip: usize,
++   pub size:    usize,
++   pub color:   usize,
++   pub text:    usize,
++   pub link:    u64,
++   pub channel: u64,
++}
++
++pub fn link_piece(ix: &Index<'_>) -> Found<LinkPiece> {
++   let (text, press, size) = message_text(ix)?;
++   let body = insns(ix, &text);
++   let kept = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| callee(insn) == Some(press))
++      .map(|(at, _)| {
++         body[..at]
++            .iter()
++            .rev()
++            .find(|insn| insn.mnemonic() == Mnemonic::Call)
++            .and_then(callee)
++      })
++      .collect::<Vec<_>>();
++   let keep = kept
++      .iter()
++      .copied()
++      .flatten()
++      .max_by_key(|callee| kept.iter().filter(|other| **other == Some(*callee)).count());
++   if keep.is_some() && kept.iter().filter(|other| **other == keep).count() < PRESSABLE {
++      return Err("pressable pieces get their action in different ways".to_owned());
++   }
++   let row = match keep {
++      Some(keep) => {
++         keeps(ix, &ix.func(keep)?)?;
++         None
++      },
++      None => Some(row_tag(ix)?),
++   };
++   let tooltip = ix
++      .funcs(text.calls())
++      .filter(|func| sets_tooltip(&insns(ix, func), size))
++      .one("piece tooltip")?
++      .start;
++   let words = colored(ix, &text, size)?;
++   let link = link_tag(ix)?;
++   Ok(LinkPiece {
++      press,
++      keep,
++      row,
++      chat: chat_press(ix, size, link).ok(),
++      tooltip,
++      size,
++      color: usize::try_from(COLOR).map_err(|err| err.to_string())?,
++      text: words,
++      link,
++      channel: channel_tag(&body)?,
++   })
++}
++
++fn message_text<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, usize)> {
++   let rows = ix.literal(TEXT_ROW);
++   let in_rows = |func: &Func<'_>| rows.iter().any(|row| row.start == func.start);
++   let texts = ix.source(TEXT).filter(|func| presser(ix, func).is_some());
++   let above = |steps: usize| {
++      ix.funcs(texts.iter().map(|text| text.start))
++         .filter(|text| {
++            let mut callers = text.callers();
++            for _ in 0..steps {
++               callers = callers.callers();
++            }
++            callers.iter().any(in_rows)
++         })
++   };
++   let direct = above(0);
++   let text = if direct.is_empty() { above(1) } else { direct }.one("message text")?;
++   let (press, size) = presser(ix, &text).ok_or("no step makes a piece pressable")?;
++   Ok((text, press, size))
++}
++
++fn chat_press(ix: &Index<'_>, size: usize, link: u64) -> Found<usize> {
++   const REACH: usize = 10;
++   let row = super::code_block::code_block(ix)?.row;
++   let text = ix
++      .funcs(ix.func(row)?.calls())
++      .filter(|func| presser(ix, func).is_some_and(|(_, found)| found == size))
++      .one("text of a chat")?;
++   let (press, _) = presser(ix, &text).ok_or("no step makes a piece pressable")?;
++   words(ix, ix.func(press)?.start, 0)?;
++   let body = insns(ix, &text);
++   let alone = body.iter().enumerate().any(|(at, insn)| {
++      let near = &body[at..body.len().min(at + REACH)];
++      let stored = near.iter().find(|store| {
++         store.mnemonic() == Mnemonic::Mov
++            && store.op0_kind() == OpKind::Memory
++            && store.op1_register() == insn.op0_register()
++      });
++      insn.op1_kind() == OpKind::Immediate64
++         && insn.immediate64() == link
++         && stored.is_some_and(|stored| {
++            near.iter().any(|given| {
++               given.mnemonic() == Mnemonic::Lea
++                  && given.op0_register() == Register::R8
++                  && given.memory_base() == stored.memory_base()
++                  && given.memory_displacement64() == stored.memory_displacement64()
++            })
++         })
++         && near.iter().any(|insn| callee(insn) == Some(press))
++   });
++   if alone {
++      Ok(press)
++   } else {
++      Err("a chat's links hand their action on another way".to_owned())
++   }
++}
++
++fn presser(ix: &Index<'_>, text: &Func<'_>) -> Option<(usize, usize)> {
++   let mut calls = insns(ix, text)
++      .iter()
++      .filter_map(callee)
++      .collect::<Vec<_>>();
++   calls.sort_unstable();
++   let pressers = calls
++      .chunk_by(|one, other| one == other)
++      .filter(|calls| calls.len() >= PRESSABLE)
++      .filter_map(|calls| Some((calls[0], moved(ix, &ix.func(calls[0]).ok()?)?)))
++      .collect::<Vec<_>>();
++   let &[found] = pressers.as_slice() else {
++      return None;
++   };
++   Some(found)
++}
++
++fn moved(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
++   let body = insns(ix, func);
++   let sizes = body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == Register::R8D
++            && insn.op1_kind() == OpKind::Immediate32
++      })
++      .map(|insn| u64::from(insn.immediate32()))
++      .collect::<Vec<_>>();
++   let (&size, &last) = (sizes.first()?, sizes.last()?);
++   let calls = func.calls();
++   let allocates = calls.iter().any(|target| {
++      calls.iter().filter(|other| *other == target).count() >= 2
++         && body
++            .windows(3)
++            .filter(|insns| {
++               callee(&insns[2]) == Some(*target)
++                  && insns[0].op0_register() == Register::ECX
++                  && insns[1].op0_register() == Register::EDX
++                  && insns[1].op1_kind() == OpKind::Immediate32
++                  && insns[1].immediate32() == 8
++            })
++            .count()
++            == 2
++   });
++   (sizes.len() >= 2 && size == last && size < PIECE_MOST && allocates)
++      .then(|| usize::try_from(size).ok())?
++}
++
++fn keeps(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
++   let body = insns(ix, func);
++   let copies = body.iter().any(iced_x86::Instruction::has_rep_prefix);
++   let index = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op1_kind() == OpKind::Immediate64
++         && insn.immediate64() & NICHE != 0
++   });
++   let list = body.iter().any(|insn| insn.mnemonic() == Mnemonic::Imul);
++   if copies && index && list && func.size() <= 0x100 {
++      Ok(())
++   } else {
++      Err(format!("{func:?} does not keep an action in a list"))
++   }
++}
++
++fn row_tag(ix: &Index<'_>) -> Found<u64> {
++   let bar = ix
++      .literal(REPLY)
++      .and(&ix.literal(REPLY_AVATAR))
++      .one("reply bar")?;
++   let tags = insns(ix, &bar)
++      .windows(2)
++      .filter(|pair| {
++         pair[0].has_rep_prefix()
++            && pair[1].mnemonic() == Mnemonic::Mov
++            && pair[1].op0_kind() == OpKind::Memory
++            && pair[1].memory_base() == Register::RDX
++            && pair[1].memory_displacement64() == 8_u64.wrapping_neg()
++            && pair[1].op1_kind() == OpKind::Immediate32to64
++      })
++      .map(|pair| pair[1].immediate(1))
++      .collect::<Vec<_>>();
++   crate::only(tags, "row message with an action")
++}
++
++fn sets_tooltip(body: &[Instruction], size: usize) -> bool {
++   let reads = |at: u64| {
++      body.iter().take(16).any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == Register::R8
++            && insn.memory_displacement64() == at
++      })
++   };
++   let shown = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Immediate16
++         && insn.immediate16() == 1
++   });
++   let copies = body.iter().any(|insn| {
++      insn.op0_register() == Register::R8D
++         && insn.op1_kind() == OpKind::Immediate32
++         && insn.immediate32() as usize == size
++   });
++   reads(8) && reads(16) && shown && copies
++}
++
++fn colored(ix: &Index<'_>, text: &Func<'_>, size: usize) -> Found<usize> {
++   let from = STYLE + COLOR;
++   let built = |func: &Func<'_>| {
++      let body = insns(ix, func);
++      body.windows(2).any(|pair| {
++         pair[0].mnemonic() == Mnemonic::Movups
++            && pair[0].op1_kind() == OpKind::Memory
++            && pair[0].memory_displacement64() == from
++            && pair[1].mnemonic() == Mnemonic::Movups
++            && pair[1].op0_kind() == OpKind::Memory
++            && pair[1].memory_displacement64() == COLOR
++      }) && body.windows(2).any(|pair| {
++         pair[0].op0_register() == Register::ECX
++            && pair[0].op1_kind() == OpKind::Memory
++            && pair[0].memory_displacement64() == from + 16
++            && pair[1].op0_kind() == OpKind::Memory
++            && pair[1].op1_register() == Register::ECX
++            && pair[1].memory_displacement64() == COLOR + 16
++      }) && body.iter().any(|insn| {
++         insn.op0_kind() == OpKind::Memory && insn.memory_displacement64() == size as u64 - 8
++      })
++   };
++   let builders: Funcs<'_> = ix.funcs(
++      ix.funcs(text.calls())
++         .filter(|func| func.size() <= 0x100)
++         .iter()
++         .flat_map(Func::calls),
++   );
++   let body = insns(ix, &builders.filter(built).one("colored piece")?);
++   if !moves(&body, STYLE, 0) || !moves(&body, STYLE + 4, 4) {
++      return Err("a piece takes no weight from its style".to_owned());
++   }
++   kept_text(&body, size).ok_or_else(|| "a piece does not say where its text is".to_owned())
++}
++
++fn moves(body: &[Instruction], from: u64, to: u64) -> bool {
++   body.iter().enumerate().any(|(at, load)| {
++      load.op0_kind() == OpKind::Register
++         && load.op1_kind() == OpKind::Memory
++         && load.memory_base() == Register::RDX
++         && load.memory_displacement64() == from
++         && matches!(load.mnemonic(), Mnemonic::Mov | Mnemonic::Movss)
++         && body[at..]
++            .iter()
++            .find(|insn| {
++               insn.op0_kind() == OpKind::Memory
++                  && insn.memory_base() != Register::RBP
++                  && insn.op1_register() == load.op0_register()
++            })
++            .is_some_and(|store| store.memory_displacement64() == to)
++   })
++}
++
++fn kept_text(body: &[Instruction], size: usize) -> Option<usize> {
++   let first = |insn: &Instruction| {
++      insn.mnemonic() == Mnemonic::Movups
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RDX
++         && insn.memory_displacement64() == 0
++   };
++   let block = |insn: &Instruction| matches!(insn.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps);
++   let at = body.iter().position(first)?;
++   let store = body.get(at + 1).filter(|insn| {
++      block(insn)
++         && insn.op1_register() == body[at].op0_register()
++         && insn.memory_base() == Register::RBP
++   })?;
++   let text = store.memory_displacement64();
++   let tag = text.wrapping_sub(8);
++   let marked = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Immediate8
++         && insn.immediate8() == 0
++         && insn.memory_base() == Register::RBP
++         && insn.memory_displacement64() == tag
++   });
++   let load = body[at + 2..].iter().position(|insn| {
++      block(insn)
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RBP
++         && insn.memory_displacement64() == tag
++   })? + at
++      + 2;
++   let kept = body[load + 1..].iter().find(|insn| {
++      block(insn)
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_register() == body[load].op0_register()
++   })?;
++   let text = usize::try_from(kept.memory_displacement64()).ok()? + 8;
++   (marked && kept.memory_base() != Register::RBP && text + 24 <= size).then_some(text)
++}
++
++fn named<'ix>(ix: &'ix Index<'ix>, name: &str) -> Funcs<'ix> {
++   ix.funcs(
++      ix.text(name.as_bytes())
++         .into_iter()
++         .flat_map(|at| ix.strs_over(at).collect::<Vec<_>>())
++         .filter(|&slot| ix.str_of(slot) == name)
++         .flat_map(|slot| ix.loads_of(slot.slot..slot.slot + 1))
++         .map(|(site, _)| site),
++   )
++}
++
++fn link_tag(ix: &Index<'_>) -> Found<u64> {
++   let spelled = named(ix, LINK_KEY)
++      .and(&named(ix, SPOILER_KEY))
++      .one("spelled out action")?;
++   let body = insns(ix, &spelled);
++   let at = body
++      .windows(2)
++      .position(|pair| {
++         pair[0].mnemonic() == Mnemonic::Cmp
++            && pair[0].op0_register() == Register::RAX
++            && pair[1].mnemonic() == Mnemonic::Jne
++      })
++      .ok_or("no action is compared with a link")?;
++   let string = body[at..].iter().take(8).any(|insn| {
++      insn.mnemonic() == Mnemonic::Movups
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RDX
++         && insn.memory_displacement64() == 8
++   });
++   if !string {
++      return Err("a link's address has moved in its action".to_owned());
++   }
++   Ok(NICHE | body[at].immediate(1))
++}
++
++fn channel_tag(body: &[Instruction]) -> Found<u64> {
++   const REACH: usize = 6;
++   let stored = |insn: &Instruction| {
++      (insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RBP
++         && insn.op1_register().is_gpr64())
++      .then(|| (insn.memory_displacement64(), insn.op1_register()))
++   };
++   let mut tags = Vec::new();
++   for (at, insn) in body.iter().enumerate() {
++      if insn.op1_kind() != OpKind::Immediate64 || insn.immediate64() & NICHE == 0 {
++         continue;
++      }
++      let near = &body[at.saturating_sub(REACH)..body.len().min(at + REACH + 2)];
++      let Some((action, _)) = body[at..]
++         .iter()
++         .take(3)
++         .filter_map(stored)
++         .find(|(_, from)| *from == insn.op0_register())
++      else {
++         continue;
++      };
++      let field = |offset: u64| {
++         near
++            .iter()
++            .filter_map(stored)
++            .find(|(to, _)| *to == action.wrapping_add(offset))
++            .map(|(_, from)| from)
++      };
++      let zeroed = |reg: Register| {
++         near.iter().any(|insn| {
++            insn.mnemonic() == Mnemonic::Xor
++               && insn.op0_register() == reg.full_register32()
++               && insn.op1_register() == reg.full_register32()
++         })
++      };
++      if let (Some(server), Some(message), Some(channel)) = (field(8), field(24), field(40))
++         && server == message
++         && server != channel
++         && zeroed(server)
++      {
++         tags.push(insn.immediate64());
++      }
++   }
++   crate::only(tags, "channel mention")
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 9f70e661..5f44d61d 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1024,11 +1024,21 @@ pub static AVATAR_CROP: Locator<locate::avatar_crop::AvatarCrop> =
+    Locator::new("avatar_crop::avatar_crop", |ix| {
+       locate::avatar_crop::avatar_crop(ix)
+    });
++pub static LINK_OPEN: Locator<locate::links::LinkOpen> =
++   Locator::new("links::link_open", |ix| locate::links::link_open(ix));
++pub static BLOCKED_SITE: Locator<locate::links::BlockedSite> =
++   Locator::new("links::blocked_site", |ix| locate::links::blocked_site(ix));
+ pub static LINK_OPENER: Locator<usize> =
+    Locator::new("links::link_opener", |ix| locate::links::link_opener(ix));
+ pub static ATTACHMENT_CHECK: Locator<usize> = Locator::new("links::attachment_check", |ix| {
+    locate::links::attachment_check(ix)
+ });
++pub static SEARCH_ADDRESS: Locator<locate::links::SearchAddress> =
++   Locator::new("links::search_address", |ix| locate::links::search_address(ix));
++pub static REPLY_BAR: Locator<locate::links::ReplyBar> =
++   Locator::new("links::reply_bar", |ix| locate::links::reply_bar(ix));
++pub static LINK_PIECE: Locator<locate::links::LinkPiece> =
++   Locator::new("links::link_piece", |ix| locate::links::link_piece(ix));
+ pub static MESSAGE_CLOCK: Locator<locate::message_clock::MessageClock> =
+    Locator::new("message_clock::message_clock", |ix| {
+       locate::message_clock::message_clock(ix)
+@@ -1086,10 +1096,20 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &AVATAR_CROP,
+    #[cfg(windows)]
++   &LINK_OPEN,
++   #[cfg(windows)]
++   &BLOCKED_SITE,
++   #[cfg(windows)]
+    &LINK_OPENER,
+    #[cfg(windows)]
+    &ATTACHMENT_CHECK,
+    #[cfg(windows)]
++   &SEARCH_ADDRESS,
++   #[cfg(windows)]
++   &REPLY_BAR,
++   #[cfg(windows)]
++   &LINK_PIECE,
++   #[cfg(windows)]
+    &TYPING_LINE,
+    &MESSAGE_CLOCK,
+    #[cfg(windows)]
+diff --git a/plugins/font-changer/src/lib.rs b/plugins/font-changer/src/lib.rs
+index 4fe0f16d..26b4e871 100644
+--- a/plugins/font-changer/src/lib.rs
++++ b/plugins/font-changer/src/lib.rs
+@@ -232,6 +232,7 @@ impl Plugin for FontChanger {
+          "main" | "mono" => {
+             storage::delete(&key);
+             show_fonts();
++            settings::request_restart();
+          },
+          _ => {},
+       }

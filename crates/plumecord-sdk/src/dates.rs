@@ -1,3 +1,10 @@
+pub const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+
+#[must_use]
+pub const fn written_at(id: u64) -> u64 {
+    (id >> 22) + DISCORD_EPOCH
+}
+
 #[must_use]
 pub const fn civil(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;

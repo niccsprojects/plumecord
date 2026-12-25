@@ -1,0 +1,1210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Stop slow patterns people typed
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                    |  27 +
+ Cargo.toml                                    |   1 +
+ .../tests/plugins/block_keywords.rs           |  25 +
+ .../tests/plugins/text_replace.rs             |  23 +
+ crates/runtime/Cargo.toml                     |   1 +
+ crates/runtime/src/wasm/mod.rs                |   3 +
+ crates/runtime/src/wasm/regex.rs              | 155 +++-
+ crates/runtime/src/wasm/typed.rs              | 755 ++++++++++++++++++
+ plugins/block-keywords/src/lib.rs             |   3 +-
+ plugins/text-replace/src/lib.rs               |   2 +
+ 10 files changed, 967 insertions(+), 28 deletions(-)
+ create mode 100644 crates/runtime/src/wasm/typed.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 726b12bc..93b8fb44 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -122,6 +122,21 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "bit-set"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
++dependencies = [
++ "bit-vec",
++]
++
++[[package]]
++name = "bit-vec"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
++
+ [[package]]
+ name = "bitflags"
+ version = "2.13.2"
+@@ -588,6 +603,17 @@ version = "0.1.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+ 
++[[package]]
++name = "fancy-regex"
++version = "0.22.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
++dependencies = [
++ "bit-set",
++ "regex-automata",
++ "regex-syntax",
++]
++
+ [[package]]
+ name = "fdeflate"
+ version = "0.3.7"
+@@ -1183,6 +1209,7 @@ name = "phoenix-runtime"
+ version = "0.8.7"
+ dependencies = [
+  "base64",
++ "fancy-regex",
+  "flub",
+  "futures",
+  "getrandom",
+diff --git a/Cargo.toml b/Cargo.toml
+index 97a29ed7..f0626b34 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -58,6 +58,7 @@ plumecord-vencord       = { path = "../../crates/plumecord-vencord" }
+ proc-macro2             = "1"
+ quote                   = "1"
+ regress                 = "0.12"
++fancy-regex             = "0.22"
+ rquickjs                = { features = [ "parallel" ], version = "0.15" }
+ rusqlite                = { default-features = false, features = [ "bundled", "hooks", "limits" ], version = "0.43" }
+ semver                  = "1"
+diff --git a/crates/plugin-harness/tests/plugins/block_keywords.rs b/crates/plugin-harness/tests/plugins/block_keywords.rs
+index a2cecd00..35cca006 100644
+--- a/crates/plugin-harness/tests/plugins/block_keywords.rs
++++ b/crates/plugin-harness/tests/plugins/block_keywords.rs
+@@ -120,3 +120,28 @@ scenario!(warns_once_about_a_broken_regex, |app| {
+ 
+    assert_eq!(app.toasts(), ["1 blocked regex pattern(s) invalid"]);
+ });
++
++scenario!(a_pattern_that_takes_too_long_blocks_nothing, |app| {
++   app.setting("useRegex").switch(true);
++   app.setting("blockedWords").text("(a+)+\\1b\nspoiler");
++   let message = |id, text: &str| Message::new(id).saying(text);
++   let long = "a".repeat(1_500);
++
++   assert!(
++      app.receive(Event::MessageCreate, &message(1, &format!("{long}!")))
++         .is_some()
++   );
++   assert!(
++      app.receive(
++         Event::MessageCreate,
++         &message(2, &format!("{long}! spoiler"))
++      )
++      .is_none()
++   );
++   assert!(
++      phoenix_runtime::plugins()
++         .into_iter()
++         .flat_map(|plugin| plugin.settings)
++         .any(|setting| setting.key == "slowPatterns")
++   );
++});
+diff --git a/crates/plugin-harness/tests/plugins/text_replace.rs b/crates/plugin-harness/tests/plugins/text_replace.rs
+index 202ac2ad..0a05b20b 100644
+--- a/crates/plugin-harness/tests/plugins/text_replace.rs
++++ b/crates/plugin-harness/tests/plugins/text_replace.rs
+@@ -44,3 +44,26 @@ scenario!(counts_rules_that_do_not_compile, |app| {
+    assert_eq!(app.toasts(), ["1 rule(s) have an invalid regex"]);
+    assert_eq!(app.send("brb").as_deref(), Some("be right back"));
+ });
++
++scenario!(a_rule_that_takes_too_long_is_skipped_and_told, |app| {
++   app.setting("rules")
++      .text("/(a+)+\\1b/g=>x\nbrb=>be right back");
++   let slow = || {
++      phoenix_runtime::plugins()
++         .into_iter()
++         .flat_map(|plugin| plugin.settings)
++         .find(|setting| setting.key == "slowPatterns")
++         .and_then(|setting| setting.description)
++   };
++   let long = "a".repeat(1_500);
++
++   assert_eq!(app.send("aab brb").as_deref(), Some("x be right back"));
++   assert_eq!(slow(), None);
++   assert_eq!(
++      app.send(&format!("{long}! brb")),
++      Some(format!("{long}! be right back"))
++   );
++   assert_eq!(slow().as_deref(), Some(r"(a+)+\1b"));
++   app.setting("rules").text("brb=>be right back");
++   assert_eq!(slow(), None);
++});
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index 3a1bc465..e74b9f50 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -15,6 +15,7 @@ phoenix-hook = { workspace = true }
+ phoenix-sigs = { workspace = true }
+ plumecord-settings-ui = { workspace = true }
+ regress      = { workspace = true }
++fancy-regex  = { workspace = true }
+ rquickjs     = { workspace = true }
+ rusqlite     = { features = [ "hooks", "limits" ], workspace = true }
+ serde        = { workspace = true }
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index e15599b5..72d5080b 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -30,6 +30,7 @@ pub mod picks;
+ pub mod regex;
+ pub mod session;
+ pub mod tabs;
++pub mod typed;
+ 
+ use std::{
+    borrow::Cow,
+@@ -966,6 +967,8 @@ impl Host {
+             chosen:      Mutex::new(chosen),
+             database:    Mutex::default(),
+             stored:      imports::stored(&storage),
++            slow:        Arc::default(),
++            withheld:    Mutex::default(),
+             storage,
+             io:          Mutex::default(),
+          }),
+diff --git a/crates/runtime/src/wasm/regex.rs b/crates/runtime/src/wasm/regex.rs
+index 4d2a2e91..21a85d49 100644
+--- a/crates/runtime/src/wasm/regex.rs
++++ b/crates/runtime/src/wasm/regex.rs
+@@ -1,8 +1,7 @@
+-//! The `regex` interface: JavaScript regular expressions through regress.
++use std::ops::Range;
+ 
+ use regress::{
+    Flags,
+-   Match,
+    Regex,
+ };
+ use wasmtime::component::Resource;
+@@ -16,17 +15,54 @@ use crate::wasm::{
+       PatternFlags,
+       Span,
+    },
++   typed::Typed,
+ };
+ 
+ /// The longest result a replacement may build, since `$'` and `` $` `` can
+ /// grow it quadratically in host code no epoch deadline stops.
+ const REPLACED_MAX: usize = 16 << 20;
+ 
++enum Engine {
++   Script(Regex),
++   Typed(Typed),
++}
++
+ pub struct Pattern {
+-   regex:  Regex,
++   regex:  Engine,
+    global: bool,
+ }
+ 
++      Ok(Self {
++         regex: Engine::Script(regex),
++         global,
++      })
++      let mut put = |whole: Range<usize>, groups: &[Option<Range<usize>>], names: &Names<'_>| {
++         out.push_str(&text[copied..whole.start]);
++         copied = whole.end;
++         out.push_str(&substitute(text, &whole, groups, names, replacement, room)?);
++         Some(())
++      };
++      let most = if self.global { usize::MAX } else { 1 };
++      match &self.regex {
++         Engine::Script(regex) => {
++            for found in regex.find_iter(text).take(most) {
++               let by_name = |name: &str| found.named_group(name);
++               let names = found
++                  .named_groups()
++                  .next()
++                  .is_some()
++                  .then_some(&by_name as &dyn Fn(&str) -> _);
++               put(found.range(), &found.captures, &names)?;
++            }
++         },
++         Engine::Typed(typed) => {
++            for hit in typed.find(text, most).unwrap_or_default() {
++               let by_name =
++                  |name: &str| hit.groups.get(typed.named(name)?.checked_sub(1)?)?.clone();
++               let names = typed.has_names().then_some(&by_name as &dyn Fn(&str) -> _);
++               put(hit.whole.clone(), &hit.groups, &names)?;
++            }
++         },
+ impl Host for Guest {}
+ 
+ impl Guest {
+@@ -41,14 +77,17 @@ impl Guest {
+ 
+ impl HostPattern for Guest {
+    fn parse(&mut self, source: String, flags: PatternFlags) -> Result<Resource<Pattern>, String> {
+-      let regex = Regex::with_flags(&source, Flags {
++      let wanted = Flags {
+          icase: flags.contains(PatternFlags::IGNORE_CASE),
+          multiline: flags.contains(PatternFlags::MULTILINE),
+          dot_all: flags.contains(PatternFlags::DOT_ALL),
+          unicode: flags.contains(PatternFlags::UNICODE),
+          ..Flags::default()
+-      })
+-      .map_err(|err| err.text)?;
++      };
++      let regex = match Typed::parse(&source, wanted, &self.plugin.slow) {
++         Some(typed) => Engine::Typed(typed?),
++         None => Engine::Script(Regex::with_flags(&source, wanted).map_err(|err| err.text)?),
++      };
+       let global = flags.contains(PatternFlags::GLOBAL);
+       self
+          .table
+@@ -86,23 +125,41 @@ impl HostPattern for Guest {
+       let Ok(pattern) = self.table.get(&pattern) else {
+          return Vec::new();
+       };
+-      let span = |range: std::ops::Range<usize>| {
++      let span = |range: Range<usize>| {
+          Span {
+             start: u32::try_from(range.start).unwrap_or(u32::MAX),
+             end:   u32::try_from(range.end).unwrap_or(u32::MAX),
+          }
+       };
+-      pattern
+-         .regex
+-         .find_iter(&text)
+-         .take(if pattern.global { usize::MAX } else { 1 })
+-         .map(|found| {
+-            Found {
+-               whole:  span(found.range()),
++      let found = |whole: Range<usize>, groups: &[Option<Range<usize>>]| {
++         Found {
++            whole:  span(whole),
++            groups: groups
++               .iter()
++               .cloned()
++               .map(|group| group.map(span))
++               .collect(),
++         }
++      };
+                groups: found.captures.iter().cloned().map(|group| group.map(span)).collect(),
+-            }
+-         })
+-         .collect()
++      let most = if pattern.global { usize::MAX } else { 1 };
++      match &pattern.regex {
++         Engine::Script(regex) => {
++            regex
++               .find_iter(&text)
++               .take(most)
++               .map(|one| found(one.range(), &one.captures))
++               .collect()
++         },
++         Engine::Typed(typed) => {
++            typed
++               .find(&text, most)
++               .unwrap_or_default()
++               .iter()
++               .map(|hit| found(hit.whole.clone(), &hit.groups))
++               .collect()
++         },
++      }
+    }
+ 
+    fn drop(&mut self, pattern: Resource<Pattern>) -> wasmtime::Result<()> {
+@@ -111,11 +168,20 @@ impl HostPattern for Guest {
+    }
+ }
+ 
+-/// `replacement` with its `$` forms filled from `found`, per ECMA-262
+-/// `GetSubstitution`, or `None` once it passes `max` bytes.
+-fn substitute(text: &str, found: &Match, replacement: &str, max: usize) -> Option<String> {
+-   let groups = found.captures.len();
+-   let group = |index: usize| found.group(index).map_or("", |range| &text[range]);
++type Names<'a> = Option<&'a dyn Fn(&str) -> Option<Range<usize>>>;
++
++/// `replacement` with its `$` forms filled from the match at `whole`, per
++/// ECMA-262 `GetSubstitution`, or `None` once it passes `max` bytes.
++fn substitute(
++   text: &str,
++   whole: &Range<usize>,
++   captures: &[Option<Range<usize>>],
++   names: &Names<'_>,
++   replacement: &str,
++   max: usize,
++) -> Option<String> {
++   let groups = captures.len();
++   let group = |index: usize| captures[index - 1].clone().map_or("", |range| &text[range]);
+    let mut out = String::with_capacity(replacement.len());
+    let mut rest = replacement;
+    while let Some(at) = rest.find('$') {
+@@ -130,12 +196,12 @@ fn substitute(text: &str, found: &Match, replacement: &str, max: usize) -> Optio
+       };
+       let filled = match tail.as_bytes().first() {
+          Some(b'$') => Some(("$", 1)),
+-         Some(b'&') => Some((group(0), 1)),
+-         Some(b'`') => Some((&text[..found.start()], 1)),
+-         Some(b'\'') => Some((&text[found.end()..], 1)),
+-         Some(b'<') if found.named_groups().next().is_some() => {
++         Some(b'&') => Some((&text[whole.clone()], 1)),
++         Some(b'`') => Some((&text[..whole.start], 1)),
++         Some(b'\'') => Some((&text[whole.end..], 1)),
++         Some(b'<') if let Some(named) = names => {
+             tail.find('>').map(|close| {
+-               let range = found.named_group(&tail[1..close]);
++               let range = named(&tail[1..close]);
+                (range.map_or("", |range| &text[range]), close + 1)
+             })
+          },
+@@ -164,3 +230,38 @@ fn substitute(text: &str, found: &Match, replacement: &str, max: usize) -> Optio
+    out.push_str(rest);
+    (out.len() <= max).then_some(out)
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::wasm::typed::Slow;
++
++   #[test]
++   fn a_typed_rule_replaces_as_a_script_does() {
++      let slow = Slow::default();
++      for (source, letters, text, replacement) in [
++         ("colou?r", "gi", "Color colour", "hue"),
++         (r"(\w+)@(\w+)", "g", "a@b c@d", "$2 at $1 $& $$ $3"),
++         (r"(?<name>\w+)!", "g", "hey! you!", "<$<name>>$<none>"),
++         ("a*", "g", "baac", "x"),
++         ("b", "", "abba", "[$`|$']"),
++         (r"(a)|(b)", "g", "ab", "($1$2)"),
++      ] {
++         let script = Pattern::new(source, letters).unwrap();
++         let wanted = Flags::from(letters);
++         let typed = Pattern {
++            regex:  Engine::Typed(
++               Typed::parse(&format!("(?#limited){source}"), wanted, &slow)
++                  .unwrap()
++                  .unwrap(),
++            ),
++            global: letters.contains('g'),
++         };
++         assert_eq!(
++            typed.replace(text, replacement),
++            script.replace(text, replacement),
++            "/{source}/{letters}"
++         );
++      }
++   }
++}
+diff --git a/crates/runtime/src/wasm/typed.rs b/crates/runtime/src/wasm/typed.rs
+new file mode 100644
+index 00000000..f8edfec2
+--- /dev/null
++++ b/crates/runtime/src/wasm/typed.rs
+@@ -0,0 +1,755 @@
++use std::{
++   collections::BTreeSet,
++   fmt::Write as _,
++   iter::Peekable,
++   ops::Range,
++   str::Chars,
++   sync::{
++      Arc,
++      Mutex,
++      PoisonError,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use fancy_regex::{
++   RegexBuilder,
++   RegexInput,
++};
++use regress::{
++   Flags,
++   Regex,
++};
++
++use crate::{
++   Control,
++   Setting,
++};
++
++const TYPED: &str = "(?#limited)";
++const WHOLE: &str = "(?#words)";
++const TYPED_MAX: usize = 4 << 10;
++const SEARCHED_MAX: usize = 16 << 10;
++const STEPS_MAX: usize = 5_000;
++const TIME_MAX: Duration = Duration::from_millis(40);
++const SHORT_MAX: usize = 256;
++const COMPILED_MAX: usize = 1 << 20;
++const PROGRAM_MAX: usize = 20_000;
++
++const SLOW_KEY: &str = "slowPatterns";
++
++const WORD: &str = "[0-9A-Za-z_]";
++const SPACES: &str =
++   r"\x09-\x0D\x20\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
++const LETTER: &str = r"[\p{L}\p{N}_]";
++
++pub type Slow = Arc<Mutex<BTreeSet<String>>>;
++
++#[derive(Debug, PartialEq, Eq)]
++pub struct Hit {
++   pub whole:  Range<usize>,
++   pub groups: Vec<Option<Range<usize>>>,
++}
++
++struct Limited {
++   regex: fancy_regex::Regex,
++   steps: bool,
++}
++
++pub struct Typed {
++   regex:  Limited,
++   source: String,
++   slow:   Slow,
++}
++
++impl Drop for Typed {
++   fn drop(&mut self) {
++      self
++         .slow
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .remove(&self.source);
++   }
++}
++
++impl Typed {
++   pub fn parse(source: &str, flags: Flags, slow: &Slow) -> Option<Result<Self, String>> {
++      let source = source.strip_prefix(TYPED)?;
++      let (source, whole) = source
++         .strip_prefix(WHOLE)
++         .map_or((source, false), |source| (source, true));
++      Some(compile(source, flags, whole).map(|regex| {
++         Self {
++            regex,
++            source: source.to_owned(),
++            slow: Arc::clone(slow),
++         }
++      }))
++   }
++
++   pub fn find(&self, text: &str, most: usize) -> Option<Vec<Hit>> {
++      let found = find(&self.regex, text, most);
++      if found.is_none()
++         && self
++            .slow
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .insert(self.source.clone())
++      {
++         crate::refresh_settings();
++      }
++      found
++   }
++
++   #[must_use]
++   pub fn named(&self, name: &str) -> Option<usize> {
++      self
++         .regex
++         .regex
++         .capture_names()
++         .position(|known| known == Some(name))
++   }
++
++   #[must_use]
++   pub fn has_names(&self) -> bool {
++      self.regex.regex.capture_names().flatten().next().is_some()
++   }
++}
++
++pub fn notice(slow: &Slow) -> Option<Setting> {
++   const NAMED: usize = 3;
++   const SHOWN: usize = 60;
++   let slow = slow.lock().unwrap_or_else(PoisonError::into_inner);
++   if slow.is_empty() {
++      return None;
++   }
++   let mut named = slow
++      .iter()
++      .take(NAMED)
++      .map(|source| {
++         let shown = source.chars().take(SHOWN).collect::<String>();
++         if shown.len() < source.len() {
++            format!("{shown}\u{2026}")
++         } else {
++            shown
++         }
++      })
++      .collect::<Vec<_>>()
++      .join("  ");
++   if slow.len() > NAMED {
++      let _ = write!(named, "  and {} more", slow.len() - NAMED);
++   }
++   drop(slow);
++   Some(Setting {
++      key:         SLOW_KEY.to_owned(),
++      title:       "Too slow for some messages, so left out there".to_owned(),
++      description: Some(named),
++      control:     Control::Notice { danger: false },
++      multiline:   false,
++   })
++}
++
++fn compile(source: &str, flags: Flags, whole: bool) -> Result<Limited, String> {
++   if source.len() > TYPED_MAX {
++      return Err("it is too long".to_owned());
++   }
++   Regex::with_flags(source, flags).map_err(|err| err.text)?;
++   let written = Writer::new(source, flags).write()?;
++   let written = if whole {
++      format!("(?<!{LETTER})(?:{written})(?!{LETTER})")
++   } else {
++      written
++   };
++   let steps = ["(?=", "(?!", "(?<=", "(?<!", "(?("]
++      .iter()
++      .any(|look| written.contains(look));
++   RegexBuilder::new(&written)
++      .case_insensitive(flags.icase)
++      .backtrack_limit(STEPS_MAX)
++      .delegate_size_limit(COMPILED_MAX)
++      .delegate_dfa_size_limit(COMPILED_MAX)
++      .delegate_dfa_skip_cache_capacity_check(false)
++      .max_prog_size(PROGRAM_MAX)
++      .build()
++      .map(|regex| Limited { regex, steps })
++      .map_err(|err| err.to_string())
++}
++
++fn first<'t>(
++   Limited { regex, steps }: &Limited,
++   text: &'t str,
++   from: usize,
++   started: Option<Instant>,
++) -> Result<Option<fancy_regex::Captures<'t, str>>, ()> {
++   let input = || RegexInput::new(text).anchored(*steps);
++   if !steps {
++      return regex.captures_input(input().from_pos(from)).map_err(drop);
++   }
++   let starts = text[from..].char_indices().map(|(at, _)| from + at);
++   for start in starts.chain([text.len()]) {
++      let found = regex
++         .captures_input(input().from_pos(start))
++         .map_err(drop)?;
++      if found.is_some() {
++         return Ok(found);
++      }
++      if is_late(started) {
++         return Err(());
++      }
++   }
++   Ok(None)
++}
++
++fn is_late(started: Option<Instant>) -> bool {
++   started.is_some_and(|started| started.elapsed() > TIME_MAX)
++}
++
++fn find(regex: &Limited, text: &str, most: usize) -> Option<Vec<Hit>> {
++   let text = &text[..text.floor_char_boundary(SEARCHED_MAX)];
++   let started = (text.len() > SHORT_MAX).then(Instant::now);
++   let range = |found: fancy_regex::Match<'_>| found.start()..found.end();
++   let mut hits = Vec::new();
++   let mut from = 0;
++   while hits.len() < most {
++      let Some(found) = first(regex, text, from, started).ok()? else {
++         break;
++      };
++      if is_late(started) {
++         return None;
++      }
++      let whole = range(found.get(0)?);
++      let next = if whole.is_empty() {
++         text[whole.end..]
++            .chars()
++            .next()
++            .map(|letter| whole.end + letter.len_utf8())
++      } else {
++         Some(whole.end)
++      };
++      hits.push(Hit {
++         whole,
++         groups: (1..found.len())
++            .map(|at| found.get(at).map(range))
++            .collect(),
++      });
++      let Some(next) = next else {
++         break;
++      };
++      from = next;
++   }
++   Some(hits)
++}
++
++enum Member {
++   Letter(char),
++   Set,
++   End,
++}
++
++struct Writer<'a> {
++   rest:   Peekable<Chars<'a>>,
++   out:    String,
++   flags:  Flags,
++   groups: u32,
++   names:  bool,
++}
++
++impl<'a> Writer<'a> {
++   fn new(source: &'a str, flags: Flags) -> Self {
++      let (groups, names) = groups(source);
++      Self {
++         rest: source.chars().peekable(),
++         out: String::with_capacity(source.len() * 2),
++         flags,
++         groups,
++         names,
++      }
++   }
++
++   fn write(mut self) -> Result<String, String> {
++      while let Some(letter) = self.rest.next() {
++         match letter {
++            '\\' => self.escape()?,
++            '[' => self.class()?,
++            '.' if self.flags.dot_all => self.out.push_str("(?s:.)"),
++            '.' => self.out.push_str(r"[^\n\r\x{2028}\x{2029}]"),
++            '^' if self.flags.multiline => {
++               self.out.push_str(r"(?:\A|(?<=[\n\r\x{2028}\x{2029}]))");
++            },
++            '^' => self.out.push_str(r"\A"),
++            '$' if self.flags.multiline => {
++               self.out.push_str(r"(?:\z|(?=[\n\r\x{2028}\x{2029}]))");
++            },
++            '$' => self.out.push_str(r"\z"),
++            '{' => self.braces(),
++            '(' => self.group(),
++            ')' | '|' | '*' | '+' | '?' => self.out.push(letter),
++            other => literal(&mut self.out, other),
++         }
++      }
++      Ok(self.out)
++   }
++
++   fn group(&mut self) {
++      self.out.push('(');
++      if self.rest.peek() != Some(&'?') {
++         return;
++      }
++      for letter in self.rest.by_ref() {
++         self.out.push(letter);
++         if matches!(letter, ':' | '=' | '!' | '>') {
++            break;
++         }
++      }
++   }
++
++   fn braces(&mut self) {
++      let mut ahead = self.rest.clone();
++      let count = ahead
++         .by_ref()
++         .take_while(|&letter| letter != '}')
++         .collect::<String>();
++      let closed = self.rest.clone().nth(count.chars().count()) == Some('}');
++      let (least, most) = count.split_once(',').unwrap_or((&count, ""));
++      let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
++      if closed && !least.is_empty() && digits(least) && digits(most) {
++         let _ = write!(self.out, "{{{count}}}");
++         self.rest = ahead;
++      } else {
++         literal(&mut self.out, '{');
++      }
++   }
++
++   fn escape(&mut self) -> Result<(), String> {
++      let letter = self.rest.next().ok_or("it ends in a backslash")?;
++      match letter {
++         'b' => {
++            let _ = write!(self.out, "(?:(?<={WORD})(?!{WORD})|(?<!{WORD})(?={WORD}))");
++         },
++         'B' => {
++            let _ = write!(self.out, "(?:(?<={WORD})(?={WORD})|(?<!{WORD})(?!{WORD}))");
++         },
++         '1'..='9' => {
++            let mut digits = letter.to_string();
++            while let Some(digit) = self.rest.next_if(char::is_ascii_digit) {
++               digits.push(digit);
++            }
++            let group = digits.parse::<u32>().unwrap_or(u32::MAX);
++            if group > self.groups {
++               return Err(format!("there is no group {digits}"));
++            }
++            let _ = write!(self.out, r"(?({group})(?:\{group}))");
++         },
++         'k' if self.names => {
++            let name = self
++               .rest
++               .by_ref()
++               .skip(1)
++               .take_while(|&letter| letter != '>')
++               .collect::<String>();
++            let _ = write!(self.out, r"(?(<{name}>)\k<{name}>)");
++         },
++         'p' | 'P' if self.flags.unicode => self.property(letter),
++         _ => {
++            if let Some((not, set)) = set(letter) {
++               let _ = write!(self.out, "[{}{set}]", if not { "^" } else { "" });
++            } else {
++               let letter = self.letter(letter)?;
++               literal(&mut self.out, letter);
++            }
++         },
++      }
++      Ok(())
++   }
++
++   fn property(&mut self, letter: char) {
++      self.out.push('\\');
++      self.out.push(letter);
++      for next in self.rest.by_ref() {
++         self.out.push(next);
++         if next == '}' {
++            break;
++         }
++      }
++   }
++
++   fn letter(&mut self, letter: char) -> Result<char, String> {
++      Ok(match letter {
++         't' => '\t',
++         'n' => '\n',
++         'r' => '\r',
++         'v' => '\x0B',
++         'f' => '\x0C',
++         '0' if !self.rest.peek().is_some_and(char::is_ascii_digit) => '\0',
++         '0' => return Err("it has an octal escape".to_owned()),
++         'c' => {
++            let Some(control) = self.rest.next_if(char::is_ascii_alphabetic) else {
++               return Err("it has an unfinished \\c".to_owned());
++            };
++            char::from(control as u8 % 32)
++         },
++         'x' => self.hex(2).unwrap_or('x'),
++         'u' if self.flags.unicode && self.rest.peek() == Some(&'{') => {
++            let digits = self
++               .rest
++               .by_ref()
++               .skip(1)
++               .take_while(|&letter| letter != '}')
++               .collect::<String>();
++            u32::from_str_radix(&digits, 16)
++               .ok()
++               .and_then(char::from_u32)
++               .ok_or("it names a letter that does not exist")?
++         },
++         'u' => self.wide()?,
++         other => other,
++      })
++   }
++
++   fn digits(&mut self, count: usize) -> Option<u32> {
++      let digits = self.rest.clone().take(count).collect::<String>();
++      if digits.len() != count || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++         return None;
++      }
++      self.rest.nth(count - 1);
++      u32::from_str_radix(&digits, 16).ok()
++   }
++
++   fn hex(&mut self, count: usize) -> Option<char> {
++      self.digits(count).and_then(char::from_u32)
++   }
++
++   fn wide(&mut self) -> Result<char, String> {
++      let Some(first) = self.digits(4) else {
++         return Ok('u');
++      };
++      if let Some(letter) = char::from_u32(first) {
++         return Ok(letter);
++      }
++      let second = (self.rest.next() == Some('\\') && self.rest.next() == Some('u'))
++         .then(|| self.digits(4))
++         .flatten()
++         .filter(|second| (0xDC00..0xE000).contains(second) && first < 0xDC00);
++      second
++         .and_then(|second| char::from_u32(0x1_0000 + ((first - 0xD800) << 10) + second - 0xDC00))
++         .ok_or_else(|| "it has half a letter".to_owned())
++   }
++
++   fn class(&mut self) -> Result<(), String> {
++      let negated = self.rest.next_if_eq(&'^').is_some();
++      if self.rest.next_if_eq(&']').is_some() {
++         self.out.push_str(if negated { "(?s:.)" } else { "(?!)" });
++         return Ok(());
++      }
++      self.out.push_str(if negated { "[^" } else { "[" });
++      loop {
++         let first = match self.member()? {
++            Member::End => break,
++            Member::Set => continue,
++            Member::Letter(first) => first,
++         };
++         literal(&mut self.out, first);
++         if self.rest.peek() != Some(&'-') || self.rest.clone().nth(1) == Some(']') {
++            continue;
++         }
++         self.rest.next();
++         let before = self.out.len();
++         if let Member::Letter(last) = self.member()? {
++            self.out.push('-');
++            literal(&mut self.out, last);
++         } else {
++            let set = self.out.split_off(before);
++            literal(&mut self.out, '-');
++            self.out.push_str(&set);
++         }
++      }
++      self.out.push(']');
++      Ok(())
++   }
++
++   fn member(&mut self) -> Result<Member, String> {
++      let letter = self.rest.next().ok_or("a [ is never closed")?;
++      if letter == ']' {
++         return Ok(Member::End);
++      }
++      if letter != '\\' {
++         return Ok(Member::Letter(letter));
++      }
++      let escaped = self.rest.next().ok_or("it ends in a backslash")?;
++      Ok(match escaped {
++         'b' => Member::Letter('\x08'),
++         'p' | 'P' if self.flags.unicode => {
++            self.property(escaped);
++            Member::Set
++         },
++         '1'..='9' => return Err("it has an octal escape".to_owned()),
++         _ => {
++            if let Some((not, set)) = set(escaped) {
++               let _ = write!(self.out, "[{}{set}]", if not { "^" } else { "" });
++               Member::Set
++            } else {
++               Member::Letter(self.letter(escaped)?)
++            }
++         },
++      })
++   }
++}
++
++fn groups(source: &str) -> (u32, bool) {
++   let (mut count, mut any_named, mut class) = (0, false, false);
++   let mut rest = source.chars();
++   while let Some(letter) = rest.next() {
++      match letter {
++         '\\' => {
++            rest.next();
++         },
++         '[' => class = true,
++         ']' => class = false,
++         '(' if !class => {
++            let inside = rest.as_str();
++            let named =
++               inside.starts_with("?<") && !inside.starts_with("?<=") && !inside.starts_with("?<!");
++            any_named |= named;
++            if named || !inside.starts_with('?') {
++               count += 1;
++            }
++         },
++         _ => {},
++      }
++   }
++   (count, any_named)
++}
++
++const fn set(letter: char) -> Option<(bool, &'static str)> {
++   let letters = match letter {
++      'd' | 'D' => "0-9",
++      'w' | 'W' => "0-9A-Za-z_",
++      's' | 'S' => SPACES,
++      _ => return None,
++   };
++   Some((letter.is_ascii_uppercase(), letters))
++}
++
++fn literal(out: &mut String, letter: char) {
++   if letter.is_alphanumeric() {
++      out.push(letter);
++   } else {
++      let _ = write!(out, "\\x{{{:X}}}", u32::from(letter));
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn flags(letters: &str) -> Flags {
++      Flags::from(letters)
++   }
++
++   fn limited(source: &str, letters: &str, text: &str) -> Option<Vec<Hit>> {
++      let regex =
++         compile(source, flags(letters), false).unwrap_or_else(|err| panic!("{source}: {err}"));
++      find(&regex, text, usize::MAX)
++   }
++
++   fn script(source: &str, letters: &str, text: &str) -> Vec<Hit> {
++      Regex::with_flags(source, flags(letters))
++         .unwrap_or_else(|err| panic!("{source}: {err}"))
++         .find_iter(text)
++         .map(|found| {
++            Hit {
++               whole:  found.range(),
++               groups: found.captures,
++            }
++         })
++         .collect()
++   }
++
++   #[test]
++   fn a_typed_pattern_means_what_it_means_in_a_script() {
++      let text = "Color colour b\u{fc}ro B\u{dc}RO 12-3 a.b [x] {y} \u{a0}\u{2028}end\nnext $5 \
++                  a\\b caf\u{e9} aa1 \u{1f600}!";
++      for source in [
++         "colou?r",
++         r"\bb\w+",
++         r"\w+\b",
++         r"\Bo",
++         r"[^\s]+",
++         r"[\d\-]+",
++         r"[a-c\d]+",
++         r"[\w-]+",
++         r"[a-\d]",
++         r"[^]",
++         "[]",
++         r"[[\]]",
++         r"[&&x]+",
++         "^.+$",
++         r"\$\d",
++         r"\S+\s",
++         r"[\S\s]{3}",
++         r"{y}",
++         r"a{1,2}",
++         r"a{2}\d",
++         r"a{,2}",
++         r"\x61\u0062?",
++         r"\ud83d\ude00",
++         r"\/|\-|\_|\]",
++         r"(a)|(b)",
++         r"(\w)\1",
++         r"(?:(a)|b)\1",
++         r"(?<first>\w)\k<first>",
++         r"(?<=\$)\d",
++         r"(?<!a)b",
++         r"b(?!\w)",
++         r"(?=(\w+))\1",
++         "b\u{fc}ro",
++         "o*",
++         "(?:)",
++         r"\t|\n|\0|\cJ",
++      ] {
++         for letters in ["", "i", "m", "s", "im"] {
++            assert_eq!(
++               limited(source, letters, text).as_deref(),
++               Some(&*script(source, letters, text)),
++               "/{source}/{letters}"
++            );
++         }
++      }
++      for source in [r"\p{L}+", r"\P{L}", r"[\p{Lu}\d]", r"\u{fc}", r"\u{1f600}"] {
++         assert_eq!(
++            limited(source, "u", text).as_deref(),
++            Some(&*script(source, "u", text)),
++            "/{source}/u"
++         );
++      }
++   }
++
++   #[test]
++   fn random_patterns_mean_the_same_too() {
++      const PIECES: [&str; 40] = [
++         "a", "b", "c", "a", "b", ".", "-", "1", " ", "(", "(", "(?:", "(?=", "(?!", "(?<=",
++         "(?<!", ")", ")", ")", "|", "*", "+", "?", "*?", "+?", "{2}", "{1,2}", "{0,1}?", "[ab]",
++         "[^a]", "[a-c1]", r"\w", r"\W", r"\d", r"\s", r"\b", r"\B", "^", "$", r"\1",
++      ];
++      const LETTERS: [char; 8] = ['a', 'b', 'c', 'A', '1', ' ', '-', '\n'];
++      let mut seed = 0x2026_1224_u64;
++      let mut next = |below: usize| {
++         seed ^= seed << 13;
++         seed ^= seed >> 7;
++         seed ^= seed << 17;
++         usize::try_from(seed % below as u64).unwrap()
++      };
++      let filled = |hits: Vec<Hit>| {
++         hits
++            .into_iter()
++            .map(|mut hit| {
++               for group in &mut hit.groups {
++                  group.take_if(|range| range.start == range.end);
++               }
++               hit
++            })
++            .collect::<Vec<_>>()
++      };
++      let (mut same, mut gave_up) = (0, 0);
++      while same < 5_000 {
++         let source = (0..=next(11))
++            .map(|_| PIECES[next(PIECES.len())])
++            .collect::<String>();
++         let letters = ["", "i", "m", "s"][next(4)];
++         if Regex::with_flags(&source, flags(letters)).is_err() {
++            continue;
++         }
++         let text = (0..next(9))
++            .map(|_| LETTERS[next(LETTERS.len())])
++            .collect::<String>();
++         let regex = match compile(&source, flags(letters), false) {
++            Ok(regex) => regex,
++            Err(err) => {
++               assert!(
++                  err.starts_with("there is no group") || err.contains("Target of repeat"),
++                  "/{source}/: {err}"
++               );
++               continue;
++            },
++         };
++         let Some(found) = find(&regex, &text, usize::MAX) else {
++            gave_up += 1;
++            assert!(gave_up < 5, "/{source}/ gave up on {text:?}");
++            continue;
++         };
++         assert_eq!(
++            filled(found),
++            filled(script(&source, letters, &text)),
++            "/{source}/{letters} on {text:?}"
++         );
++         same += 1;
++      }
++   }
++
++   #[test]
++   fn what_a_script_refuses_stays_refused() {
++      for source in ["(", "c++", "a**", "[b-a]", "(?>a)", "(?<n>a)(?<n>b)", "*"] {
++         assert!(compile(source, flags(""), false).is_err(), "{source}");
++      }
++      assert!(compile("a{100000000}", flags(""), false).is_err());
++      assert!(compile(&"a".repeat(TYPED_MAX + 1), flags(""), false).is_err());
++   }
++
++   #[test]
++   fn a_bad_pattern_ends_and_is_told_until_it_goes() {
++      let text = format!("{}!", "a".repeat(4_000));
++      let short = &text[text.len() - SHORT_MAX..];
++      for source in [
++         "(a+)+b",
++         "^(a|a)*$",
++         "^(a|aa)+$",
++         r"(a*)*\1b",
++         r"^(a+)+\1$",
++         "(?=(a+)+b)c",
++         r"(.*)(.*)(.*)(.*)\4x",
++      ] {
++         let regex = compile(source, flags(""), false).expect("it compiles");
++         let started = Instant::now();
++         let found = find(&regex, &text, usize::MAX);
++         let took = started.elapsed();
++         println!("/{source}/ took {took:?}, gave up: {}", found.is_none());
++         assert!(took < Duration::from_secs(2), "/{source}/ took {took:?}");
++         let started = Instant::now();
++         let _ = find(&regex, short, usize::MAX);
++         let took = started.elapsed();
++         println!("/{source}/ took {took:?} on a short text");
++         assert!(took < Duration::from_secs(2), "/{source}/ took {took:?}");
++      }
++
++      let slow = Slow::default();
++      let told = || slow.lock().unwrap().iter().cloned().collect::<Vec<_>>();
++      let source = format!(r"{TYPED}(a*)*\1b");
++      let typed = Typed::parse(&source, flags(""), &slow).unwrap().unwrap();
++      assert!(typed.find("aab", 1).is_some());
++      assert_eq!(told(), Vec::<String>::new());
++      assert!(typed.find(&text, 1).is_none());
++      assert!(typed.find(&text, 1).is_none());
++      assert_eq!(told(), [r"(a*)*\1b"]);
++      let row = notice(&slow).expect("the settings say so");
++      assert_eq!(row.description.as_deref(), Some(r"(a*)*\1b"));
++      drop(typed);
++      assert_eq!(told(), Vec::<String>::new());
++      assert!(notice(&slow).is_none());
++      assert!(Typed::parse("a", flags(""), &slow).is_none());
++   }
++
++   #[test]
++   fn whole_words_know_every_letter() {
++      let slow = Slow::default();
++      let source = format!("{TYPED}{WHOLE}b\u{fc}ro|b\u{fc}ros");
++      let typed = Typed::parse(&source, flags("i"), &slow).unwrap().unwrap();
++      let found = |text| typed.find(text, 1).unwrap().pop().map(|hit| hit.whole);
++      assert_eq!(found("das B\u{dc}RO."), Some(4..9));
++      assert_eq!(found("B\u{fc}ros"), Some(0..6));
++      assert_eq!(found("B\u{fc}ro\u{df}"), None);
++      assert_eq!(found("mein_b\u{fc}ro"), None);
++   }
++}
+diff --git a/plugins/block-keywords/src/lib.rs b/plugins/block-keywords/src/lib.rs
+index 4c3573de..c60b3220 100644
+--- a/plugins/block-keywords/src/lib.rs
++++ b/plugins/block-keywords/src/lib.rs
+@@ -46,6 +46,7 @@ use sunbird_sdk::{
+    Event,
+ };
+ 
++const TYPED: &str = "(?#limited)";
+ const OWN_MESSAGES_MAX: usize = 512;
+ const TOP_UP_PAGES: usize = 3;
+ const TOP_UP_BUDGET_MS: u64 = 2500;
+@@ -106,7 +107,7 @@ impl Matcher {
+          case_flags | PatternFlags::UNICODE
+       };
+       let source = if use_regex {
+-         entry.to_owned()
++         format!("{TYPED}{entry}")
+       } else {
+          let escaped = escape_literal(entry);
+          format!(r"(?<![\p{{L}}\p{{N}}_]){escaped}(?![\p{{L}}\p{{N}}_])")
+diff --git a/plugins/text-replace/src/lib.rs b/plugins/text-replace/src/lib.rs
+index 71688866..c7296655 100644
+--- a/plugins/text-replace/src/lib.rs
++++ b/plugins/text-replace/src/lib.rs
+@@ -27,6 +27,7 @@ struct Options {
+       multiline
+    )]
+    rules: String,
++const TYPED: &str = "(?#limited)";
+ }
+ 
+ /// One `find=>replace` line. A literal find becomes an escaped global regex, so
+@@ -50,6 +51,7 @@ impl FromStr for Rule {
+          }) {
+          Some((source, letters)) => Pattern::parse(source, flags(letters)?)?,
+          None => Pattern::parse(&escape(find), PatternFlags::GLOBAL)?,
++         Pattern::parse(&format!("{TYPED}{source}"), flags(letters)?)?
+       };
+       Ok(Self {
+          pattern,

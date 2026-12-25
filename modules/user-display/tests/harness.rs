@@ -121,6 +121,21 @@ scenario!(bots_show_nothing, |app| {
     assert!(colors(app, Decoration::MemberName, BOT).is_empty());
 });
 
+scenario!(bots_show_once_they_are_asked_for, |app| {
+    app.setting("PlatformIndicators").switch(true);
+    person(app, BOT, true);
+    status(app, BOT, &json!({ "web": "online" }));
+    assert!(colors(app, Decoration::MemberName, BOT).is_empty());
+
+    app.setting("showBots").switch(true);
+    for place in [Decoration::MemberName, Decoration::AuthorName] {
+        assert_eq!(colors(app, place, BOT), [GREEN]);
+    }
+
+    app.setting("showBots").switch(false);
+    assert!(colors(app, Decoration::MemberName, BOT).is_empty());
+});
+
 scenario!(the_member_list_brings_statuses, |app| {
     app.setting("PlatformIndicators").switch(true);
     app.event(
@@ -167,6 +182,17 @@ scenario!(marks_beside_names_are_held_only_while_on, |app| {
         app.setting(toggle).switch(false);
         assert_eq!(app.tweaks(), []);
     }
+});
+
+scenario!(phones_on_avatars_follow_their_setting, |app| {
+    app.setting("PlatformIndicators").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::PhoneStatusDots], "on at first");
+    app.setting("colorMobileIndicator").switch(false);
+    assert_eq!(app.tweaks(), []);
+    app.setting("colorMobileIndicator").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::PhoneStatusDots]);
+    app.setting("PlatformIndicators").switch(false);
+    assert_eq!(app.tweaks(), [], "gone with the icons");
 });
 
 scenario!(the_at_goes_only_while_mentions_have_pictures, |app| {

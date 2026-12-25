@@ -34,7 +34,7 @@ fn jobs(text: &str) -> Vec<(&str, Vec<&str>)> {
 #[test]
 fn workflows_start_by_hand_or_for_a_pull_request_behind_a_switch() {
     const HAND: &str = "    if: github.event_name == 'workflow_dispatch'";
-    const LIGHT: [&str; 4] = ["lint:", "test:", "sunbird:", "modules:"];
+    const LIGHT: [&str; 3] = ["lint:", "test:", "modules:"];
     for (name, text) in workflows() {
         let (_, rest) = text.split_once("\non:\n").expect(&name);
         let events: Vec<&str> = rest
@@ -49,8 +49,14 @@ fn workflows_start_by_hand_or_for_a_pull_request_behind_a_switch() {
         assert_eq!(events, ["  workflow_dispatch:", "  pull_request:"]);
         assert!(!text.contains("secrets."));
         let switch = format!("{HAND} || vars.CI_PULL_REQUESTS == 'on'");
+        let last = format!(
+            "    if: always() && ({})",
+            switch.trim_start_matches("    if: ")
+        );
         for (job, body) in jobs(&text) {
-            let guard = if LIGHT.contains(&job) {
+            let guard = if job == "result:" {
+                last.as_str()
+            } else if LIGHT.contains(&job) {
                 switch.as_str()
             } else {
                 HAND
@@ -168,4 +174,25 @@ fn a_release_is_built_without_rights_and_signed_without_foreign_code() {
             .1
             .contains(&"    if: github.ref == 'refs/heads/main'")
     );
+}
+
+#[test]
+fn windows_checks_out_with_the_line_ends_of_the_repository() {
+    for (name, text) in workflows() {
+        for (job, body) in jobs(&text) {
+            let checkout = body
+                .iter()
+                .position(|line| line.contains("uses: actions/checkout@"));
+            let windows = body
+                .iter()
+                .any(|line| line.contains("runs-on: windows") || line.contains("matrix.os"));
+            if let Some(at) = checkout.filter(|_| windows) {
+                assert_eq!(
+                    body[at - 1],
+                    "      - run: git config --global core.autocrlf false",
+                    "{name}: {job}"
+                );
+            }
+        }
+    }
 }

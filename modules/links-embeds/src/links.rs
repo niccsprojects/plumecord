@@ -1,6 +1,7 @@
 use std::ops::Range;
 
-use plumecord_sdk::{message_link, quoted};
+pub use plumecord_sdk::Overwrite;
+use plumecord_sdk::{channel_permissions, message_link, quoted};
 
 pub const DISCORD_HOSTS: [&str; 4] = [
     "discord.com",
@@ -15,7 +16,6 @@ const MOST_PICTURES: usize = 10;
 const SCHEME: &str = "https://";
 const ID_DIGITS: usize = 20;
 
-const ADMINISTRATOR: u64 = 1 << 3;
 const VIEW_CHANNEL: u64 = 1 << 10;
 const READ_MESSAGE_HISTORY: u64 = 1 << 16;
 const CONNECT: u64 = 1 << 20;
@@ -210,14 +210,6 @@ pub fn allowed(link: &MessageLink, author: u64, mode: ListMode, ids: &[u64]) -> 
     listed == (mode == ListMode::Whitelist)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Overwrite {
-    pub id: u64,
-    pub member: bool,
-    pub allow: u64,
-    pub deny: u64,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Access {
     pub me: u64,
@@ -245,24 +237,7 @@ pub fn can_read(access: &Access) -> bool {
         .iter()
         .filter_map(|&id| role(id))
         .fold(everyone, |all, (_, permissions)| all | permissions);
-    if base & ADMINISTRATOR != 0 {
-        return true;
-    }
-    let apply = |permissions: u64, applies: &dyn Fn(&Overwrite) -> bool| {
-        let (allow, deny) = access
-            .overwrites
-            .iter()
-            .filter(|overwrite| applies(overwrite))
-            .fold((0, 0), |(allow, deny), overwrite| {
-                (allow | overwrite.allow, deny | overwrite.deny)
-            });
-        permissions & !deny | allow
-    };
-    let permissions = apply(base, &|found| !found.member && found.id == access.guild);
-    let permissions = apply(permissions, &|found| {
-        !found.member && found.id != access.guild && mine.contains(&found.id)
-    });
-    let permissions = apply(permissions, &|found| found.member && found.id == access.me);
+    let permissions = channel_permissions(base, access.guild, access.me, mine, &access.overwrites);
     let needed = VIEW_CHANNEL | READ_MESSAGE_HISTORY | if access.voice { CONNECT } else { 0 };
     permissions & needed == needed
 }

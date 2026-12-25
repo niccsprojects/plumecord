@@ -33,6 +33,8 @@ pub const INSTALL: &str = "install.ps1";
 const PAGE: &str = "release-page.md";
 const STATE: &str = "state.json";
 const TAKE_UPDATE: &str = "--take-update";
+const BUTTON: &str =
+    "https://raw.githubusercontent.com/niccsprojects/plumecord/main/.github/images/download.svg";
 const PHOENIX: &str = "https://support.discord.com/hc/en-us/articles/45653406599575-How-to-Try-Discord-Phoenix-with-Nitro-Early-Access";
 const TOOLS: [&str; 2] = ["clang-cl", "wasm-opt"];
 const CHECK_TIME: Duration = Duration::from_mins(5);
@@ -252,7 +254,13 @@ pub(crate) fn works_with(builds: &DiscordBuilds) -> String {
 }
 
 #[must_use]
-pub fn page(bundle: &Bundle, builds: &DiscordBuilds, built: &str, news: &[String]) -> String {
+pub fn page(
+    bundle: &Bundle,
+    builds: &DiscordBuilds,
+    commit: &str,
+    run: Option<u64>,
+    news: &[String],
+) -> String {
     let link = format!(
         "{REPOSITORY}/releases/download/{}/{SETUP_NAME}",
         escaped(&bundle.tag)
@@ -275,8 +283,18 @@ pub fn page(bundle: &Bundle, builds: &DiscordBuilds, built: &str, news: &[String
         let _ = writeln!(out, "- {line}");
         out
     });
+    let (built, proof) = run.map_or_else(
+        || (format!("Built from commit {commit}."), String::new()),
+        |run| {
+            let repo = repo_name();
+            (
+                format!("GitHub built these files from commit {commit} in [this run]({REPOSITORY}/actions/runs/{run})."),
+                format!("\nGitHub built this file from the public code. With the [GitHub CLI](https://cli.github.com) you can check that\n\n```\ngh attestation verify {SETUP_NAME} -R {repo}\n```\n"),
+            )
+        },
+    );
     format!(
-        "### [Download for Windows]({link})\n\
+        "<a href=\"{link}\"><img src=\"{BUTTON}\" alt=\"Download for Windows\" height=\"56\"></a>\n\
          \n\
          That's the only file you need. Already using Plumecord? It updates itself, so there's nothing to do.\n\
          \n\
@@ -289,7 +307,7 @@ pub fn page(bundle: &Bundle, builds: &DiscordBuilds, built: &str, news: &[String
          \n\
          ## Install\n\
          \n\
-         1. Click the link above. If your browser holds the file back, open its list of downloads and choose to keep the file. In Edge that's the three dots, **Keep**, **Show more** and **Keep anyway**\n\
+         1. Click the button above. If your browser holds the file back, open its list of downloads and choose to keep the file. In Edge that's the three dots, **Keep**, **Show more** and **Keep anyway**\n\
          2. Open it. If a blue Windows window says it protected your PC, click **More info**, then **Run anyway**. Windows shows it because the setup has no paid certificate\n\
          3. Read the note in the setup and click **Install**\n\
          \n\
@@ -306,6 +324,7 @@ pub fn page(bundle: &Bundle, builds: &DiscordBuilds, built: &str, news: &[String
          ```\n\
          \n\
          Open PowerShell in your Downloads folder and compare it with `(Get-FileHash .\\{SETUP_NAME}).Hash`\n\
+         {proof}\
          \n\
          </details>\n\
          \n\
@@ -944,15 +963,7 @@ pub fn release(args: &ReleaseArgs) -> Result<(), XtaskError> {
     let builds: DiscordBuilds = serde_json::from_slice(&read(
         &dist.join("release").join(plumecord_update::DISCORD_BUILDS),
     )?)?;
-    write(
-        &bundle.page,
-        page(
-            &bundle,
-            &builds,
-            &format!("Built from commit {commit}."),
-            &news,
-        ),
-    )?;
+    write(&bundle.page, page(&bundle, &builds, &commit, None, &news))?;
     let url = serve(&bundle)?;
     let scratch = dist.join("check");
     try_updates(

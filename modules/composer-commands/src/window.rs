@@ -5,10 +5,10 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
     Align, Button, ButtonStyle, Component, Dialog, DialogSize, Input, InputStyle, Mounted, Node,
-    Space, Stack, Text, TextStyle, UiError, mount, open_dialog, toast,
+    Space, TextStyle, UiError, mount, open_dialog, toast,
 };
 use crate::tags::{SavedTag, arguments, clean, notice};
-use crate::{Hook, save_tag, tags};
+use crate::{Hook, parts, save_tag, tags};
 
 pub const LIST: &str = "tagsList";
 const EXAMPLE: &str = "Hello {{user}}! I am feeling {{mood = great}}.";
@@ -19,7 +19,6 @@ const GUIDE: [&str; 5] = [
     "Example usage: /greet user:@Clyde",
     "Example output: Hello @Clyde! I am feeling great.",
 ];
-const RED: u32 = 0x00F2_3F43;
 const PENCIL: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M16.5 3 21 7.5 8.5 20H4v-4.5zM6 16.3V18h1.7L18.2 7.5 16.5 5.8z"/></svg>"#;
 const TRASH: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5A1.5 1.5 0 0 1 16 4v1h4.5v2h-17V5H8V4a1.5 1.5 0 0 1 1.5-1.5zM10 5h4v-.5h-4z"/><path d="M5 8.5h14l-1 11.7a2 2 0 0 1-2 1.8H8a2 2 0 0 1-2-1.8zM9 11l.5 8h1.6l-.5-8zM13.4 11l-.5 8h1.6l.5-8z"/></svg>"#;
 
@@ -50,52 +49,24 @@ fn make(component: &Component) -> Result<Node, UiError> {
 }
 
 fn column(gap: Space) -> Result<Node, UiError> {
-    make(&Component::Column(Stack {
-        gap,
-        align: Align::Stretch,
-        wrap: false,
-    }))
+    make(&parts::column(gap, Align::Stretch))
 }
 
 fn row() -> Result<Node, UiError> {
-    make(&Component::Row(Stack {
-        gap: Space::Sm,
-        align: Align::Center,
-        wrap: false,
-    }))
+    make(&parts::row(Space::Sm, false))
 }
 
 fn text(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, UiError> {
-    make(&Component::Text(Text {
-        value: value.to_owned(),
-        style,
-        color,
-    }))
+    make(&parts::text(value, style, color))
 }
 
-fn labeled(label: &str, style: ButtonStyle, disabled: bool) -> Component {
-    Component::Button(Button {
-        label: label.to_owned(),
-        icon: None,
-        style,
-        active: false,
-        disabled,
-    })
+fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
+    Node::create(tag.into(), &parts::button(label, style))
 }
 
 fn icon(tag: Hook, label: &str, svg: &str, style: ButtonStyle) -> Result<Node, UiError> {
-    let node = Node::create(
-        tag.into(),
-        &Component::Button(Button {
-            label: label.to_owned(),
-            icon: Some(Icon::Svg(svg.to_owned())),
-            style,
-            active: false,
-            disabled: false,
-        }),
-    )?;
-    let _ = mount("hint:icon", &node);
-    Ok(node)
+    let glyph = parts::glyph(label, Icon::Svg(svg.to_owned()), style);
+    Node::create(tag.into(), &glyph).map(|node| parts::hint(node, &["icon"]))
 }
 
 fn field(tag: Hook, initial: &str, placeholder: &str, multiline: bool) -> Result<Node, UiError> {
@@ -142,20 +113,14 @@ impl Window {
         let guide = column(Space::Sm)?;
         let toggle = row()?;
         toggle.insert(
-            &Node::create(
-                Hook::Guide.into(),
-                &labeled("View Arguments guide", ButtonStyle::Secondary, false),
-            )?,
+            &button(Hook::Guide, "View Arguments guide", ButtonStyle::Secondary)?,
             None,
         );
         guide.insert(&toggle, None);
         root.insert(&guide, None);
         let footer = row()?;
         footer.insert(
-            &Node::create(
-                Hook::Cancel.into(),
-                &labeled("Cancel", ButtonStyle::Secondary, false),
-            )?,
+            &button(Hook::Cancel, "Cancel", ButtonStyle::Secondary)?,
             None,
         );
         let save = Node::create(Hook::Save.into(), &save_button(tag.is_some(), true))?;
@@ -237,8 +202,8 @@ impl Window {
             )?);
         }
         if let Some(notice) = self.notice() {
-            self.shown
-                .push(text(&notice.text, TextStyle::Body, Some(RED))?);
+            let said = text(&notice.text, TextStyle::Body, None)?;
+            self.shown.push(parts::hint(said, &["danger"]));
         }
         for node in &self.shown {
             self.under.insert(node, None);
@@ -265,7 +230,10 @@ impl Window {
 
 fn save_button(editing: bool, disabled: bool) -> Component {
     let label = if editing { "Save" } else { "Create" };
-    labeled(label, ButtonStyle::Primary, disabled)
+    Component::Button(Button {
+        disabled,
+        ..parts::plain(label, None, ButtonStyle::Primary)
+    })
 }
 
 fn told<T>(done: Result<T, UiError>) -> Option<T> {
@@ -313,10 +281,7 @@ fn draw_rows(list: &mut List) -> Result<(), UiError> {
     }
     let line = row()?;
     line.insert(
-        &Node::create(
-            Hook::Create.into(),
-            &labeled("Create Tag", ButtonStyle::Primary, false),
-        )?,
+        &button(Hook::Create, "Create Tag", ButtonStyle::Primary)?,
         None,
     );
     list.root.insert(&line, None);

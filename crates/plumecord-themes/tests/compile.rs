@@ -8,7 +8,7 @@ use plumecord_themes::compile::{
     COMPILER, Caps, GRADIENT_HOST, Painted, background_gradient, compile, header, painted, shown,
 };
 use plumecord_themes::derive::{
-    Tones, darker, hard_over_picture, low_contrast, resolve, starting_tint,
+    Tones, darker, hard_over_picture, low_contrast, over_picture as lifted, resolve, starting_tint,
 };
 use plumecord_themes::mapping::{SLOTS, Support, slot};
 use plumecord_themes::slots::{COLORS, CORNERS, HIDEABLE};
@@ -883,6 +883,41 @@ fn the_contrast_hint_sees_the_picture() {
         &over_picture("amoled", "dim = 0.75\n"),
         WHITE
     ));
+}
+
+#[test]
+fn small_text_is_lifted_just_enough_over_a_picture() {
+    let grey = |level: u8| Color::rgb(level, level, level);
+    for slug in ["amoled", "carbon", "nightfall"] {
+        for bright in [Color::WHITE, grey(0xaa), grey(0x40)] {
+            let tones = Tones {
+                dark: grey(0x10),
+                bright,
+            };
+            let mut theme = over_picture(slug, "");
+            assert_eq!(lifted(&theme), theme, "nothing without its tones");
+            let surfaces = starting_tint(&theme, tones);
+            let wallpaper = theme.wallpaper.as_mut().unwrap();
+            wallpaper.surfaces = surfaces;
+            wallpaper.tones = Some(tones);
+            let again = parse(plumecord_themes::theme::write(&theme).as_bytes()).unwrap();
+            assert_eq!(again.wallpaper.unwrap().tones, Some(tones));
+            let table = resolve(&lifted(&theme));
+            let at = |name: &str| {
+                Color::from_rgba_u32(table[tokens::TOKENS.binary_search(&name).unwrap()])
+            };
+            let panel = at("chat-background-default").with_alpha(255);
+            for tone in [tones.dark, tones.bright] {
+                let back = tone.mix(panel, surfaces);
+                for name in ["text-muted", "text-link", "channels-default"] {
+                    let ratio = at(name).contrast_ratio(back);
+                    assert!(ratio >= 4.5, "{slug} {bright:?}: {name} is {ratio:.2}");
+                }
+            }
+            let text = at("text-default").contrast_ratio(panel);
+            assert!(at("text-muted").contrast_ratio(panel) < text, "{slug}");
+        }
+    }
 }
 
 #[test]

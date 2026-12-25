@@ -1,0 +1,1146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Pick another set of emoji
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/emoji_replace.rs            |  39 +
+ crates/runtime-desktop/src/emoji_sets.rs      | 697 ++++++++++++++++++
+ crates/runtime-desktop/src/gpui.rs            |   2 +-
+ crates/runtime-desktop/src/gpui/themes.rs     |   6 +
+ crates/runtime-desktop/src/holds.rs           |   1 +
+ crates/runtime-desktop/src/icons.rs           |  15 +-
+ crates/runtime-desktop/src/lib.rs             |   2 +
+ crates/sigs/src/locate.rs                     |  23 +
+ crates/sigs/src/locate/emoji_sets.rs          |  96 +++
+ crates/sigs/src/supported.rs                  |   9 +
+ plugins/emoji-replace/Cargo.toml              |  11 +
+ plugins/emoji-replace/src/lib.rs              |  99 +++
+ 12 files changed, 998 insertions(+), 2 deletions(-)
+ create mode 100644 crates/plugin-harness/tests/plugins/emoji_replace.rs
+ create mode 100644 plugins/emoji-replace/Cargo.toml
+
+diff --git a/crates/plugin-harness/tests/plugins/emoji_replace.rs b/crates/plugin-harness/tests/plugins/emoji_replace.rs
+new file mode 100644
+index 00000000..f578fdf2
+--- /dev/null
++++ b/crates/plugin-harness/tests/plugins/emoji_replace.rs
+@@ -0,0 +1,39 @@
++use phoenix_runtime::{
++   Control,
++   Tweak,
++};
++use plugin_harness::scenario;
++
++fn sets() -> (Vec<(String, String)>, String) {
++   let setting = phoenix_runtime::plugins()
++      .into_iter()
++      .find(|plugin| plugin.name == "emoji-replace")
++      .expect("emoji-replace is listed")
++      .settings
++      .into_iter()
++      .find(|setting| setting.key == "set")
++      .expect("the set");
++   let Control::Select { options, chosen } = setting.control else {
++      panic!("the set is a select");
++   };
++   let options = options
++      .into_iter()
++      .map(|option| (option.value, option.label))
++      .collect();
++   (options, chosen)
++}
++
++scenario!(default_set_is_apple, |app| {
++   let (options, chosen) = sets();
++   assert_eq!(chosen, "Apple");
++   assert_eq!(options[7], ("Microsoft-3D".to_owned(), "Microsoft 3D".to_owned()));
++   assert_eq!(options[10], ("Samsung-Old".to_owned(), "Samsung (old)".to_owned()));
++   assert_eq!(app.tweaks(), [Tweak::EmojiSet(0)]);
++
++   app.setting("set").pick("WhatsApp");
++   assert_eq!(app.tweaks(), [Tweak::EmojiSet(12)]);
++   assert_eq!(sets().1, "WhatsApp");
++
++   app.restart();
++   assert_eq!(app.tweaks(), [Tweak::EmojiSet(12)]);
++});
+diff --git a/crates/runtime-desktop/src/emoji_sets.rs b/crates/runtime-desktop/src/emoji_sets.rs
+index f16a30ee..4faf0f2f 100644
+--- a/crates/runtime-desktop/src/emoji_sets.rs
++++ b/crates/runtime-desktop/src/emoji_sets.rs
+@@ -1,3 +1,700 @@
++use std::{
++   collections::HashSet,
++   fs,
++   io::Read,
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::{
++      Arc,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         AtomicU64,
++         Ordering,
++      },
++      mpsc::{
++         self,
++         Receiver,
++         Sender,
++      },
++   },
++   thread,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::{
++   CodePatch,
++   apply_all,
++};
++use plumecord_themes::emoji::{
++   self,
++   CATEGORIES,
++   MAX_CACHE,
++   MAX_IMAGE,
++};
++
++use crate::{
++   icons::Loaded,
++   redraw::{
++      self,
++      Target,
++   },
++};
++
++type LoadFn = unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded;
++
++const DIR: &str = "emoji-sets";
++const WORKERS: usize = 4;
++const WAIT: Duration = Duration::from_secs(20);
++const MAX_STEM: usize = 96;
++const MAX_PATH: usize = 128;
++const ASSETS: &str = "emoji/";
++const SVG: &str = ".svg";
++const TAG: char = '~';
++
++static ORIG_LOAD: OnceLock<LoadFn> = OnceLock::new();
++static ORIG_PATH: OnceLock<LoadFn> = OnceLock::new();
++static SHEETS: OnceLock<CodePatch> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static SETS: Sets = Sets(Mutex::new(None));
++static TURNS: AtomicU64 = AtomicU64::new(0);
++static DISK: Mutex<()> = Mutex::new(());
++
++struct Active {
++   set:   &'static str,
++   turn:  u64,
++   dir:   PathBuf,
++   asked: HashSet<&'static str>,
++   drawn: HashSet<&'static str>,
++   kept:  u64,
++   swept: bool,
++   queue: Sender<&'static str>,
++}
++
++enum Switched {
++   Same,
++   Off,
++   On(Receiver<&'static str>, u64),
++}
++
++struct Sets(Mutex<Option<Active>>);
++
++fn file(dir: &Path, name: &str) -> Option<PathBuf> {
++   Some(dir.join(emoji::category(name)?).join(format!("{name}.png")))
++}
++
++fn read(path: &Path) -> Option<Vec<u8>> {
++   let mut png = Vec::new();
++   fs::File::open(path)
++      .ok()?
++      .take(MAX_IMAGE as u64 + 1)
++      .read_to_end(&mut png)
++      .ok()?;
++   (png.len() <= MAX_IMAGE && emoji::is_png(&png)).then_some(png)
++}
++
++fn write(path: &Path, png: &[u8]) -> std::io::Result<()> {
++   let part = path.with_extension("part");
++   if let Some(parent) = path.parent() {
++      fs::create_dir_all(parent)?;
++   }
++   fs::write(&part, png)
++      .and_then(|()| fs::rename(&part, path))
++      .inspect_err(|_| {
++         let _ = fs::remove_file(&part);
++      })
++}
++
++impl Sets {
++   fn lock(&self) -> MutexGuard<'_, Option<Active>> {
++      self.0.lock().unwrap_or_else(PoisonError::into_inner)
++   }
++
++   fn live(&self, turn: u64) -> bool {
++      self.lock().as_ref().is_some_and(|active| active.turn == turn)
++   }
++
++   fn next(&self, asked: &Mutex<Receiver<&'static str>>, turn: u64) -> Option<&'static str> {
++      let name = asked
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .recv()
++         .ok()?;
++      self.live(turn).then_some(name)
++   }
++
++   fn switch(&self, home: &Path, set: Option<&'static str>) -> Switched {
++      let mut active = self.lock();
++      if active.as_ref().map(|active| active.set) == set {
++         return Switched::Same;
++      }
++      *active = None;
++      let Some(set) = set else {
++         return Switched::Off;
++      };
++      let (queue, asked) = mpsc::channel();
++      let turn = TURNS.fetch_add(1, Ordering::Relaxed) + 1;
++      *active = Some(Active {
++         set,
++         turn,
++         dir: home.join(DIR).join(set),
++         asked: HashSet::new(),
++         drawn: HashSet::new(),
++         kept: 0,
++         swept: false,
++         queue,
++      });
++      Switched::On(asked, turn)
++   }
++
++   fn path(&self, path: &str) -> Option<String> {
++      let stem = path.strip_prefix(ASSETS)?.strip_suffix(SVG)?;
++      let name = emoji::name(stem)?;
++      let mut active = self.lock();
++      let active = active.as_mut().filter(|active| active.swept)?;
++      if !active.drawn.contains(name) {
++         if active.asked.contains(name) {
++            return None;
++         }
++         if file(&active.dir, name)?.is_file() {
++            active.drawn.insert(name);
++         } else {
++            active.asked.insert(name);
++            let _ = active.queue.send(name);
++            return None;
++         }
++      }
++      Some(format!("{ASSETS}{stem}{TAG}{}{SVG}", active.set))
++   }
++
++   fn image(&self, stem: &str, own_paths: bool) -> Option<String> {
++      let (stem, tagged) = match stem.split_once(TAG) {
++         Some((stem, set)) => (stem, Some(set)),
++         None => (stem, None),
++      };
++      let name = emoji::name(stem)?;
++      if own_paths && tagged.is_none() {
++         return None;
++      }
++      let (turn, path) = {
++         let active = self.lock();
++         let active = active.as_ref().filter(|active| active.swept)?;
++         if tagged.is_some_and(|set| set != active.set) || active.asked.contains(name) {
++            return None;
++         }
++         (active.turn, file(&active.dir, name)?)
++      };
++      if let Some(png) = read(&path) {
++         if let Some(active) = self.lock().as_mut().filter(|active| active.turn == turn) {
++            active.drawn.insert(name);
++         }
++         return Some(emoji::svg(&png));
++      }
++      if tagged.is_some() {
++         let _ = fs::remove_file(&path);
++      }
++      if let Some(active) = self.lock().as_mut().filter(|active| active.turn == turn) {
++         active.drawn.remove(name);
++         if active.asked.insert(name) && tagged.is_none() {
++            let _ = active.queue.send(name);
++         }
++      }
++      None
++   }
++
++   fn keep(&self, turn: u64, name: &'static str, fetched: Result<Vec<u8>, String>) -> bool {
++      let Ok(png) = fetched else {
++         return false;
++      };
++      if png.len() > MAX_IMAGE || !emoji::is_png(&png) {
++         return false;
++      }
++      let size = png.len() as u64;
++      let _disk = DISK.lock().unwrap_or_else(PoisonError::into_inner);
++      let path = {
++         let mut active = self.lock();
++         let Some(active) = active
++            .as_mut()
++            .filter(|active| active.turn == turn && active.swept)
++         else {
++            return false;
++         };
++         if active.kept.saturating_add(size) > MAX_CACHE {
++            return false;
++         }
++         let Some(path) = file(&active.dir, name) else {
++            return false;
++         };
++         active.kept += size;
++         path
++      };
++      let written = write(&path, &png).is_ok();
++      if let Some(active) = self.lock().as_mut().filter(|active| active.turn == turn) {
++         if written {
++            active.asked.remove(name);
++            active.drawn.insert(name);
++         } else {
++            active.kept = active.kept.saturating_sub(size);
++         }
++      }
++      written
++   }
++
++   fn sweep(&self, home: &Path, set: &str, turn: u64) -> bool {
++      let _disk = DISK.lock().unwrap_or_else(PoisonError::into_inner);
++      if !self.live(turn) {
++         return false;
++      }
++      let root = home.join(DIR);
++      if fs::symlink_metadata(&root).is_ok_and(|meta| !meta.is_dir()) {
++         log::warn!("emoji sets: {DIR} is not a plain folder, Discord draws its own emoji");
++         return false;
++      }
++      for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
++         if entry.file_name() == set && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
++            continue;
++         }
++         let path = entry.path();
++         let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
++      }
++      let bytes = CATEGORIES
++         .iter()
++         .filter_map(|category| fs::read_dir(root.join(set).join(category)).ok())
++         .flat_map(|files| files.flatten())
++         .filter_map(|file| file.metadata().ok())
++         .map(|meta| meta.len())
++         .sum::<u64>();
++      self
++         .lock()
++         .as_mut()
++         .filter(|active| active.turn == turn)
++         .is_some_and(|active| {
++            active.kept = active.kept.saturating_add(bytes);
++            active.swept = true;
++            true
++         })
++   }
++}
++
++pub fn ready() -> bool {
++   ORIG_LOAD.get().is_some()
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let load = match crate::located::EMOJI_LOADER.get(ix) {
++      Ok(load) => load,
++      Err(err) => {
++         log::warn!("emoji sets: {err}, Discord draws its own emoji");
++         return;
++      },
++   };
+    match crate::located::EMOJI_SHEETS.get(ix) {
++      Ok(patch) => {
++         let _ = SHEETS.set(patch);
++      },
++      Err(err) => log::warn!("emoji sets: {err}, the emoji picker keeps Discord's emoji"),
++   }
++   if let Some(orig) = unsafe {
++      crate::hook_sret::<LoadFn>(
++         image,
++         load,
++         load_detour as *const () as usize,
++         "emoji sets: emoji loader hook failed",
++      )
++   } {
++      let _ = ORIG_LOAD.set(orig);
++      log::info!("emoji sets: hooked the emoji loader @ {load:#x}");
++   } else {
++      return;
++   }
+    let remap = match crate::located::EMOJI_PATHS.get(ix) {
++      Ok(remap) => remap,
++      Err(err) => {
++         log::warn!("emoji sets: {err}, an emoji already drawn changes after a restart");
++         return;
++      },
++   };
++   if let Some(orig) = unsafe {
++      crate::hook_sret::<LoadFn>(
++         image,
++         remap,
++         path_detour as *const () as usize,
++         "emoji sets: asset path hook failed",
++      )
++   } {
++      let _ = ORIG_PATH.set(orig);
++      log::info!("emoji sets: hooked the asset paths @ {remap:#x}");
++   }
++}
++
++pub fn set(set: Option<u8>) {
++   let Some(state) = phoenix_runtime::state() else {
++      return;
++   };
++   let set = set
++      .and_then(|set| emoji::SETS.get(usize::from(set)).copied())
++      .filter(|_| ready());
++   let work = match SETS.switch(&state.home, set) {
++      Switched::Same => return,
++      Switched::Off => None,
++      Switched::On(asked, turn) => Some((asked, turn)),
++   };
++   let on = work.is_some();
++   ON.store(on, Ordering::Release);
++   if let Some(patch) = SHEETS.get()
++      && let Err(err) = unsafe { apply_all(&state.image, std::slice::from_ref(patch), on) }
++   {
++      log::error!("emoji sets: {err}");
++   }
++   log::info!("emoji sets: {}", set.unwrap_or("off"));
++   redraw::invalidate_or_fallback(&[Target::Messages]);
++   let (Some((asked, turn)), Some(set)) = (work, set) else {
++      return;
++   };
++   let asked = Arc::new(Mutex::new(asked));
++   let home = state.home.clone();
++   thread::spawn(move || {
++      if !SETS.sweep(&home, set, turn) {
++         return;
++      }
++      redraw::invalidate_or_fallback(&[Target::Messages]);
++      for _ in 1..WORKERS {
++         let asked = Arc::clone(&asked);
++         thread::spawn(move || serve(&asked, set, turn));
++      }
++      serve(&asked, set, turn);
++   });
++}
++
++fn serve(asked: &Mutex<Receiver<&'static str>>, set: &'static str, turn: u64) {
++   while let Some(name) = SETS.next(asked, turn) {
++      let Some(url) = emoji::image_url(set, name) else {
++         continue;
++      };
++      let fetched = crate::gpui::themes::fetch_image(&url, MAX_IMAGE, Instant::now() + WAIT);
++      if SETS.keep(turn, name, fetched) {
++         redraw::invalidate_or_fallback(&[Target::Messages]);
++      }
++   }
++}
++
++fn untagged(stem: &[u8]) -> usize {
++   stem
++      .iter()
++      .position(|&byte| byte == TAG as u8)
++      .unwrap_or(stem.len())
++}
++
++unsafe extern "C" fn load_detour(sret: *mut Loaded, stem: *const u8, len: usize) -> *mut Loaded {
++   let mut plain = len;
++   if !sret.is_null() && !stem.is_null() && (1..=MAX_STEM).contains(&len) {
++      let bytes = unsafe { std::slice::from_raw_parts(stem, len) };
++      plain = untagged(bytes);
++      if ON.load(Ordering::Acquire)
++         && let Ok(stem) = std::str::from_utf8(bytes)
++         && let Some(svg) = SETS.image(stem, ORIG_PATH.get().is_some())
++         && let Some(owned) = Loaded::copy(svg.as_bytes())
++      {
++         unsafe { sret.write(owned) };
++         return sret;
++      }
++   }
++   let Some(orig) = ORIG_LOAD.get().copied() else {
++      return sret;
++   };
++   unsafe { orig(sret, stem, plain) }
++}
++
++unsafe extern "C" fn path_detour(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
++   if ON.load(Ordering::Acquire) && !sret.is_null() && !path.is_null() && len <= MAX_PATH {
++      let bytes = unsafe { std::slice::from_raw_parts(path, len) };
++      if let Ok(path) = std::str::from_utf8(bytes)
++         && let Some(tagged) = SETS.path(path)
++         && let Some(owned) = Loaded::copy(tagged.as_bytes())
++      {
++         unsafe { sret.write(owned) };
++         return sret;
++      }
++   }
++   let Some(orig) = ORIG_PATH.get().copied() else {
++      return sret;
++   };
++   unsafe { orig(sret, path, len) }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      path::{
++         Path,
++         PathBuf,
++      },
++      sync::{
++         Mutex,
++         mpsc::Receiver,
++      },
++   };
++
++   use plumecord_themes::emoji::{
++      self,
++      MAX_CACHE,
++      MAX_IMAGE,
++   };
++
++   use super::{
++      DIR,
++      Sets,
++      Switched,
++      untagged,
++   };
++
++   const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\xa0\0\0\0\xa0image";
++
++   fn home(name: &str) -> PathBuf {
++      let home =
++         std::env::temp_dir().join(format!("plumecord-emoji-{name}-{}", std::process::id()));
++      let _ = std::fs::remove_dir_all(&home);
++      std::fs::create_dir_all(&home).unwrap();
++      home
++   }
++
++   fn picked(sets: &Sets, home: &Path, set: &'static str) -> (Receiver<&'static str>, u64) {
++      match sets.switch(home, Some(set)) {
++         Switched::On(asked, turn) => (asked, turn),
++         _ => panic!("{set} starts"),
++      }
++   }
++
++   fn on(sets: &Sets, home: &Path, set: &'static str) -> (Receiver<&'static str>, u64) {
++      let (asked, turn) = picked(sets, home, set);
++      assert!(sets.sweep(home, set, turn));
++      (asked, turn)
++   }
++
++   #[test]
++   fn missing_emoji_falls_back_and_is_not_asked_again() {
++      let home = home("missing");
++      let sets = Sets(Mutex::new(None));
++      let (asked, apple) = on(&sets, &home, "Apple");
++
++      assert_eq!(sets.image("1f600", false), None);
++      assert_eq!(asked.try_recv(), Ok("grinning"));
++      assert_eq!(sets.image("1f600", false), None);
++      assert!(asked.try_recv().is_err());
++
++      assert!(!sets.keep(apple, "grinning", Err("HTTP 404".to_owned())));
++      assert!(!sets.keep(apple, "grinning", Ok(b"<!doctype html>".to_vec())));
++      let mut huge = PNG.to_vec();
++      huge.resize(MAX_IMAGE + 1, 0);
++      assert!(!sets.keep(apple, "grinning", Ok(huge)));
++      let mut wide = PNG.to_vec();
++      wide[18] = 0x20;
++      assert!(!sets.keep(apple, "grinning", Ok(wide.clone())));
++      assert_eq!(sets.image("1f600", false), None);
++      assert!(asked.try_recv().is_err());
++      assert!(!home.join(DIR).join("Apple").exists());
++
++      assert_eq!(sets.image("1f436", false), None);
++      assert_eq!(asked.try_recv(), Ok("dog"));
++      assert!(sets.keep(apple, "dog", Ok(PNG.to_vec())));
++      assert_eq!(sets.image("1f436", false), Some(emoji::svg(PNG)));
++      let dog = home.join(DIR).join("Apple").join("nature").join("dog.png");
++      assert!(dog.is_file());
++      std::fs::write(&dog, wide).unwrap();
++      assert_eq!(sets.image("1f436", false), None, "a huge image is not drawn");
++      assert_eq!(asked.try_recv(), Ok("dog"));
++
++      assert_eq!(sets.image("1faea", false), None);
++      assert_eq!(sets.image("../../x", false), None);
++      assert!(asked.try_recv().is_err());
++      std::fs::remove_dir_all(home).unwrap();
++   }
++
++   #[test]
++   fn a_set_image_lives_only_under_the_sets_own_path() {
++      let home = home("paths");
++      let sets = Sets(Mutex::new(None));
++      assert_eq!(sets.path("emoji/1f436.svg"), None);
++      let people = home.join(DIR).join("Apple").join("people");
++      std::fs::create_dir_all(&people).unwrap();
++      std::fs::write(people.join("grinning.png"), PNG).unwrap();
++
++      let (asked, apple) = picked(&sets, &home, "Apple");
++      assert_eq!(sets.path("emoji/1f600.svg"), None);
++      assert_eq!(sets.image("1f600~Apple", true), None);
++      assert!(asked.try_recv().is_err(), "nothing is asked before the sweep");
++      assert!(sets.sweep(&home, "Apple", apple));
++
++      assert_eq!(
++         sets.path("emoji/1f600.svg").as_deref(),
++         Some("emoji/1f600~Apple.svg"),
++         "an image kept by an earlier run has the set's path at once"
++      );
++      assert_eq!(sets.image("1f600", true), None, "Discord's path keeps Discord's emoji");
++      assert_eq!(sets.image("1f600~Apple", true), Some(emoji::svg(PNG)));
++      assert!(asked.try_recv().is_err());
++
++      assert_eq!(sets.path("emoji/1f436.svg"), None);
++      assert_eq!(asked.try_recv(), Ok("dog"));
++      assert_eq!(sets.path("emoji/1f436.svg"), None);
++      assert_eq!(sets.image("1f436", true), None);
++      assert!(asked.try_recv().is_err(), "asked once");
++      assert!(sets.keep(apple, "dog", Ok(PNG.to_vec())));
++      assert_eq!(
++         sets.path("emoji/1f436.svg").as_deref(),
++         Some("emoji/1f436~Apple.svg")
++      );
++      assert_eq!(sets.image("1f436", true), None);
++      assert_eq!(sets.image("1f436~Apple", true), Some(emoji::svg(PNG)));
++      assert_eq!(sets.image("1f436~Google", true), None);
++
++      for other in [
++         "emoji/1f436.png",
++         "emoji/1f436~Apple.svg",
++         "emoji/../1f436.svg",
++         "icons/1f436.svg",
++         "1f436.svg",
++         "emoji/.svg",
++         "",
++      ] {
++         assert_eq!(sets.path(other), None, "{other}");
++      }
++      assert_eq!(untagged(b"1f436~Apple"), 5);
++      assert_eq!(untagged(b"1f436"), 5);
++      assert_eq!(untagged(b"~"), 0);
++
++      std::fs::remove_file(people.join("grinning.png")).unwrap();
++      assert_eq!(sets.image("1f600~Apple", true), None);
++      assert_eq!(sets.path("emoji/1f600.svg"), None);
++      assert!(asked.try_recv().is_err());
++
++      let (asked, google) = on(&sets, &home, "Google");
++      assert!(!home.join(DIR).join("Apple").exists());
++      assert_eq!(sets.image("1f436~Apple", true), None);
++      assert_eq!(sets.path("emoji/1f436.svg"), None);
++      assert_eq!(asked.try_recv(), Ok("dog"), "the new set asks for its own image");
++      assert!(sets.keep(google, "dog", Ok(PNG.to_vec())));
++      assert_eq!(
++         sets.path("emoji/1f436.svg").as_deref(),
++         Some("emoji/1f436~Google.svg")
++      );
++
++      assert!(matches!(sets.switch(&home, None), Switched::Off));
++      assert_eq!(sets.path("emoji/1f436.svg"), None);
++      assert_eq!(sets.image("1f436~Google", true), None);
++      assert!(home.join(DIR).join("Google").join("nature").join("dog.png").is_file());
++      std::fs::remove_dir_all(home).unwrap();
++   }
++
++   #[test]
++   fn off_fetches_nothing() {
++      let home = home("off");
++      let sets = Sets(Mutex::new(None));
++      assert_eq!(sets.image("1f600", false), None);
++      assert!(!sets.keep(0, "grinning", Ok(PNG.to_vec())));
++
++      let (asked, apple) = on(&sets, &home, "Apple");
++      assert!(sets.keep(apple, "grinning", Ok(PNG.to_vec())));
++      assert_eq!(sets.path("emoji/1f436.svg"), None);
++      assert_eq!(sets.path("emoji/1f431.svg"), None);
++      let asked = Mutex::new(asked);
++      assert_eq!(sets.next(&asked, apple), Some("dog"));
++
++      assert!(matches!(sets.switch(&home, None), Switched::Off));
++      assert!(matches!(sets.switch(&home, None), Switched::Same));
++      assert_eq!(sets.next(&asked, apple), None, "a queued emoji is dropped");
++      assert_eq!(sets.image("1f600", false), None);
++      assert_eq!(sets.image("1f600~Apple", true), None);
++      assert!(!sets.keep(apple, "dog", Ok(PNG.to_vec())));
++      assert!(!sets.sweep(&home, "Apple", apple));
++      assert!(!home.join(DIR).join("Apple").join("nature").exists());
++      std::fs::remove_dir_all(home).unwrap();
++   }
++
++   #[test]
++   fn changing_the_set_drops_the_old_cache_and_its_queue() {
++      let home = home("change");
++      let sets = Sets(Mutex::new(None));
++      let (queued, apple) = on(&sets, &home, "Apple");
++      assert!(sets.keep(apple, "grinning", Ok(PNG.to_vec())));
++      assert!(matches!(sets.switch(&home, Some("Apple")), Switched::Same));
++      assert_eq!(sets.path("emoji/1f436.svg"), None);
++      std::fs::write(home.join(DIR).join("stray"), b"x").unwrap();
++
++      let (_asked, google) = picked(&sets, &home, "Google");
++      assert_eq!(sets.next(&Mutex::new(queued), apple), None);
++      assert!(!sets.keep(google, "grinning", Ok(PNG.to_vec())), "not before the sweep");
++      assert!(sets.sweep(&home, "Google", google));
++      assert!(!home.join(DIR).join("Apple").exists());
++      assert!(!home.join(DIR).join("stray").exists());
++      assert_eq!(sets.image("1f600", false), None);
++      assert!(!sets.keep(apple, "grinning", Ok(PNG.to_vec())));
++      assert!(!home.join(DIR).join("Apple").exists());
++      assert!(sets.keep(google, "grinning", Ok(PNG.to_vec())));
++      assert!(!sets.sweep(&home, "Apple", apple), "an old sweep removes nothing");
++      assert!(sets.image("1f600", false).is_some());
++
++      let (_asked, again) = on(&sets, &home, "Apple");
++      assert!(!sets.keep(apple, "dog", Ok(PNG.to_vec())), "an earlier pick of the set");
++      assert!(sets.keep(again, "dog", Ok(PNG.to_vec())));
++      std::fs::remove_dir_all(home).unwrap();
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn a_linked_cache_folder_is_left_alone() {
++      let home = home("linked");
++      let outside = home.join("outside");
++      std::fs::create_dir_all(outside.join("Google")).unwrap();
++      std::fs::write(outside.join("Google").join("mine.txt"), b"x").unwrap();
++      let made = std::process::Command::new("cmd")
++         .args(["/C", "mklink", "/J"])
++         .arg(home.join(DIR))
++         .arg(&outside)
++         .output()
++         .unwrap();
++      assert!(made.status.success());
++
++      let sets = Sets(Mutex::new(None));
++      let (asked, apple) = picked(&sets, &home, "Apple");
++      assert!(!sets.sweep(&home, "Apple", apple));
++      assert!(outside.join("Google").join("mine.txt").is_file());
++      assert_eq!(sets.path("emoji/1f436.svg"), None);
++      assert!(asked.try_recv().is_err());
++      assert!(!sets.keep(apple, "dog", Ok(PNG.to_vec())));
++      assert!(!outside.join("Apple").exists());
++      std::fs::remove_dir(home.join(DIR)).unwrap();
++      std::fs::remove_dir_all(home).unwrap();
++   }
++
++   #[test]
++   fn cache_stops_at_its_cap() {
++      let home = home("cap");
++      let sets = Sets(Mutex::new(None));
++      let earlier = home.join(DIR).join("Apple").join("people");
++      std::fs::create_dir_all(&earlier).unwrap();
++      std::fs::write(earlier.join("grinning.png"), PNG).unwrap();
++      let (asked, apple) = on(&sets, &home, "Apple");
++      let kept = |sets: &Sets| sets.lock().as_ref().unwrap().kept;
++      assert_eq!(kept(&sets), PNG.len() as u64);
++      assert!(sets.image("1f600", false).is_some());
++      assert!(asked.try_recv().is_err());
++
++      sets.lock().as_mut().unwrap().kept = MAX_CACHE - PNG.len() as u64 + 1;
++      assert!(!sets.keep(apple, "dog", Ok(PNG.to_vec())));
++      assert!(!home.join(DIR).join("Apple").join("nature").exists());
++      sets.lock().as_mut().unwrap().kept = MAX_CACHE - PNG.len() as u64;
++      assert!(sets.keep(apple, "dog", Ok(PNG.to_vec())));
++      assert_eq!(kept(&sets), MAX_CACHE);
++      std::fs::remove_dir_all(home).unwrap();
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 9822656d..ad5af7b1 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -52,7 +52,7 @@ mod page;
+ pub mod plugin_page;
+ mod plugins;
+ pub mod setting_nodes;
+-mod themes;
++pub(crate) mod themes;
+ 
+ use crate::sret_wrap;
+ 
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index 7763a192..8927b3b9 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -58,6 +58,12 @@ fn link_policy(url: &str) -> bool {
+    link::allowed(url).is_ok()
+ }
+ 
++pub(crate) fn fetch_image(url: &str, limit: usize, deadline: Instant) -> Result<Vec<u8>, String> {
++   fetch_by(url, |request| {
++      crate::fetch::send_anonymous(request, limit.min(MAX_FILE), deadline)
++   })
++}
++
+ fn fetch_by(
+    url: &str,
+    send: impl Fn(&Request) -> Result<Response, FetchError>,
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 9c32f5bf..a99d88fb 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -222,6 +222,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::PlainFolders => folder_icons::plain_ready(),
+       Hold::Folders(_) => crate::folder_toggle::ready(),
+       Hold::QuickReactions(_) => reactions::ready(),
++      Hold::EmojiSet(_) => crate::emoji_sets::ready(),
+       Hold::ClientTheme(_) => crate::mana_theme::is_supported(),
+       Hold::SoundVolume(_) => sound_volume::ready(),
+       Hold::Sound(..) => crate::custom_sounds::ready(),
+diff --git a/crates/runtime-desktop/src/icons.rs b/crates/runtime-desktop/src/icons.rs
+index a00e6bbc..5d151acf 100644
+--- a/crates/runtime-desktop/src/icons.rs
++++ b/crates/runtime-desktop/src/icons.rs
+@@ -27,12 +27,25 @@ use crate::{
+ /// What the loader returns: `Vec<u8>` as `{cap, ptr, len}`, or `NOT_FOUND` in
+ /// the first word.
+ #[repr(C)]
+-struct Loaded {
++pub(crate) struct Loaded {
+    cap: usize,
+    ptr: *mut u8,
+    len: usize,
+ }
+ 
++impl Loaded {
++   pub(crate) fn copy(bytes: &[u8]) -> Option<Self> {
++      let ptr = gpui::host_alloc(bytes.len().max(1), 1)?;
++      // SAFETY: `ptr` holds `bytes.len()` fresh bytes.
++      unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
++      Some(Self {
++         cap: bytes.len(),
++         ptr,
++         len: bytes.len(),
++      })
++   }
++}
++
+ type AssetLoadFn = unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded;
+ 
+ /// `Svg::path`'s signature: `(sret, svg, path ptr, path len) -> Svg`.
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index ef51b4b6..5443cc41 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -76,6 +76,7 @@ mod embed_scripts;
+ #[cfg_attr(windows, expect(dead_code, reason = "earlier versions of a message are off there"))]
+ mod edits;
+ mod emoji;
++mod emoji_sets;
+ #[cfg(x86_desktop)]
+ mod favorite_media;
+ #[cfg(x86_desktop)]
+@@ -783,6 +784,7 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("toolbar", || toolbar::install(&image, &ix));
+    feature("badges", || badges::install(&image, &ix));
+    feature("emoji", || emoji::install(&image, &ix));
++   feature("emoji_sets", || emoji_sets::install(&image, &ix));
+    feature("sticker", || sticker::install(&image, &ix));
+    #[cfg(any(x86_desktop, arm64_desktop))]
+    feature("gif_paste", || gif_paste::install(&image, &ix));
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index d528735e..53a502b0 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2293,6 +2293,29 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "emoji loader",
++      families: DESKTOP,
++      run:      |ix| emoji_sets::loader(ix).map(|func| format!("{func:#x}")),
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "emoji sheets",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
++            return Ok("x86-64 only".to_owned());
++         }
++         emoji_sets::sheets(ix).map(|patch| format!("{patch:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "emoji paths",
++      families: DESKTOP,
++      run:      |ix| emoji_sets::paths(ix).map(|func| format!("{func:#x}")),
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "unread badge",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/emoji_sets.rs b/crates/sigs/src/locate/emoji_sets.rs
+index 6180476b..4cb2e218 100644
+--- a/crates/sigs/src/locate/emoji_sets.rs
++++ b/crates/sigs/src/locate/emoji_sets.rs
+@@ -1,2 +1,98 @@
++use crate::{
++   Found,
++   index::{
++      Index,
++      Isa,
++      Op,
++   },
++   locate::{
++      CodePatch,
++      abi::{
++         Abi,
++         Arg::{
++            Ptr,
++            Scalar,
++         },
++      },
++   },
++   one,
++   only,
++};
++
++const NAMES: &[u8] = b"1f0041f0cf1f170";
++const SHEET: &[u8] = b"spritesheet-emoji-";
++const ASSETS: &[u8] = b"emoji/";
++const REMAP_CALLERS: std::ops::RangeInclusive<usize> = 3..=1000;
++const JNE_SHORT: u8 = 0x75;
++const JMP_SHORT: u8 = 0xEB;
++
++pub fn loader(ix: &Index<'_>) -> Found<usize> {
++   let reader = ix.literal(NAMES).one("emoji name table reader")?;
++   let search = reader.callers().one("emoji name search")?;
++   let loader = search.callers().one("emoji loader")?;
++   let direct = loader.callers().len();
++   if direct != 0 {
++      return Err(format!("the emoji loader has {direct} direct callers, not 0"));
++   }
+    one("emoji loader pointer", &ix.pointers_to(loader.start))?;
++   Abi::sret(&[Ptr, Scalar]).check(ix, "emoji loader", loader.start)?;
++   Ok(loader.start)
++}
++
++pub fn paths(ix: &Index<'_>) -> Found<usize> {
++   let mut builders = Vec::new();
++   for reader in ix.literal(ASSETS) {
++      for wrapper in reader.calls() {
++         let Some(hooks) = ix.func(wrapper).ok().and_then(|func| func.calls().first().copied())
++         else {
++            continue;
++         };
++         let users = ix.funcs(ix.call_sites(hooks));
++         if users.len() != 2 || !users.iter().any(|user| user.start == wrapper) {
++            continue;
++         }
++         builders.extend(
++            users
++               .iter()
++               .map(|user| user.start)
++               .filter(|&user| user != wrapper),
++         );
++      }
++   }
++   let builder = ix.func(only(builders, "emoji path builder")?)?;
++   let remaps = builder
++      .calls()
++      .into_iter()
+       .skip(1)
++      .filter(|&callee| REMAP_CALLERS.contains(&ix.funcs(ix.call_sites(callee)).len()))
++      .collect::<Vec<_>>();
++   let remap = only(remaps, "asset path remap")?;
++   Abi::sret(&[Ptr, Scalar]).check(ix, "asset path remap", remap)?;
++   Ok(remap)
++}
++
++pub fn sheets(ix: &Index<'_>) -> Found<CodePatch> {
++   if !matches!(ix.isa, Isa::X86_64 { .. }) {
++      return Err("the emoji sheet lookup is found on x86-64 only".into());
++   }
++   let lookup = ix.literal(SHEET).one("emoji sheet lookup")?;
++   let steps = lookup.steps();
++   let mut calls = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| matches!(step.op, Op::Call(_)))
++      .map(|(at, _)| at);
++   let (Some(format), Some(compare)) = (calls.next(), calls.next()) else {
++      return Err("the emoji sheet lookup makes fewer than 2 calls".into());
++   };
++   let skips = steps[format + 1..compare]
++      .iter()
++      .filter(|step| matches!(step.op, Op::Branch(_)))
++      .map(|step| (step.at, step.len))
++      .collect::<Vec<_>>();
++   let (site, len) = one("emoji sheet name length check", &skips)?;
++   if len != 2 || ix.image.read(site, 1) != Some(&[JNE_SHORT]) {
++      return Err(format!("the emoji sheet name length check at {site:#x} is no short jne"));
++   }
++   CodePatch::at(ix, site, &[JMP_SHORT])
++}
+diff --git a/crates/sigs/src/supported.rs b/crates/sigs/src/supported.rs
+index 317ef060..8698dcae 100644
+--- a/crates/sigs/src/supported.rs
++++ b/crates/sigs/src/supported.rs
+@@ -142,6 +142,15 @@ mod tests {
+       ]);
+    }
+ 
++   #[test]
++   fn emoji_sets_are_not_critical() {
++      for name in ["emoji loader", "emoji sheets", "emoji paths"] {
++         assert!(!CRITICAL.contains(&name));
++         #[cfg(desktop_locators)]
++         assert!(locate::LOCATORS.iter().any(|locator| locator.name == name));
++      }
++   }
++
+    fn pin_confirm_is_not_critical() {
+       assert!(!CRITICAL.contains(&"pin command"));
+       #[cfg(desktop_locators)]
+diff --git a/plugins/emoji-replace/Cargo.toml b/plugins/emoji-replace/Cargo.toml
+new file mode 100644
+index 00000000..79222baf
+--- /dev/null
++++ b/plugins/emoji-replace/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name              = "emoji-replace"
++version           = "0.1.0"
++edition.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = [ "cdylib" ]
++
++[dependencies]
++sunbird-sdk = { workspace = true }
+diff --git a/plugins/emoji-replace/src/lib.rs b/plugins/emoji-replace/src/lib.rs
+index ac9c04c4..957cb44c 100644
+--- a/plugins/emoji-replace/src/lib.rs
++++ b/plugins/emoji-replace/src/lib.rs
+@@ -1,2 +1,101 @@
++use std::cell::RefCell;
++
++use sunbird::plugin::{
++   log::{
++      Level,
++      write,
++   },
++   settings::{
++      Choice,
++      Kind,
++      Select,
++      Spec,
++      Value,
++      define,
++      get,
++   },
++   tweaks::{
++      Held,
++      take,
++   },
++};
++
++const SETS: [(&str, &str); 13] = [
++   ("Apple", "Apple"),
++   ("BlobMoji", "BlobMoji"),
++   ("Facebook", "Facebook"),
++   ("Google", "Google"),
++   ("Huawei", "Huawei"),
++   ("JoyPixels", "JoyPixels"),
++   ("Microsoft", "Microsoft"),
++   ("Microsoft-3D", "Microsoft 3D"),
++   ("OpenMoji", "OpenMoji"),
++   ("Samsung", "Samsung"),
++   ("Samsung-Old", "Samsung (old)"),
++   ("Toss", "Toss"),
++   ("WhatsApp", "WhatsApp"),
++];
++
++thread_local! {
++   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
++}
++
++fn apply(set: &str) {
++   let index = SETS
++      .iter()
++      .position(|&(value, _)| value == set)
++      .unwrap_or(0);
++   match take(&format!("emoji-set-{index}")) {
++      Ok(held) => HELD.set(Some(held)),
++      Err(err) => {
++         HELD.set(None);
++         write(
++            Level::Warn,
++            &format!("Discord draws its own emoji here: {}", err.name()),
++         );
++      },
++   }
++}
++
++struct EmojiReplace;
++
++#[sunbird_sdk::plugin(
++   platform: "desktop",
++   grants: [],
++   description: "Draws standard emoji in another style, like Apple's or Google's",
++   version: "0.1.0",
++   author: "Plumecord",
++)]
++impl Plugin for EmojiReplace {
++   async fn init() -> Result<(), String> {
++      define(&[Spec {
++         key:         "set".to_owned(),
+          title:       "Style".to_owned(),
+          description: None,
++         kind:        Kind::Select(Select {
++            options: SETS
++               .iter()
++               .map(|&(value, label)| {
++                  Choice {
++                     value: value.to_owned(),
++                     label: label.to_owned(),
++                  }
++               })
++               .collect(),
++            default: SETS[0].0.to_owned(),
++         }),
++      }]);
++      if let Value::Text(set) = get("set") {
++         apply(&set);
++      }
++      Ok(())
++   }
++
++   async fn setting_changed(key: String, value: Value) {
++      if key == "set"
++         && let Value::Text(set) = value
++      {
++         apply(&set);
++      }
++   }
++}

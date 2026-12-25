@@ -65,6 +65,7 @@ impl Emoji {
 pub struct Limits {
     pub reactions: f64,
     pub people: f64,
+    pub only_where_i_write: bool,
 }
 
 impl Default for Limits {
@@ -72,6 +73,7 @@ impl Default for Limits {
         Self {
             reactions: MOST_REACTIONS,
             people: 0.0,
+            only_where_i_write: false,
         }
     }
 }
@@ -98,9 +100,14 @@ impl Reaction {
         }
     }
 
-    fn faces<'a>(&self, faces: &'a HashMap<u64, String>) -> Vec<(u64, &'a str)> {
+    fn faces<'a>(
+        &self,
+        faces: &'a HashMap<u64, String>,
+        left_out: &HashSet<u64>,
+    ) -> Vec<(u64, &'a str)> {
         self.people
             .iter()
+            .filter(|person| !left_out.contains(*person))
             .filter_map(|person| Some((*person, faces.get(person)?.as_str())))
             .take(MOST_SHOWN)
             .collect()
@@ -110,8 +117,8 @@ impl Reaction {
         limits.people < 1.0 || fits(self.count, limits.people)
     }
 
-    fn is_short(&self, faces: &HashMap<u64, String>) -> bool {
-        !self.asked && self.faces(faces).len() < self.count.min(MOST_SHOWN)
+    fn is_short(&self, faces: &HashMap<u64, String>, left_out: &HashSet<u64>) -> bool {
+        !self.asked && self.faces(faces, left_out).len() < self.count.min(MOST_SHOWN)
     }
 }
 
@@ -150,6 +157,8 @@ pub struct Known {
     faces: HashMap<u64, String>,
     on_screen: HashSet<u64>,
     limits: Limits,
+    rooms: HashMap<u64, Option<bool>>,
+    left_out: HashSet<u64>,
 }
 
 impl Known {
@@ -283,7 +292,32 @@ impl Known {
         std::mem::replace(&mut self.limits, limits) != limits
     }
 
-    pub fn is_drawn(&mut self, id: u64) {
+    pub fn leave_out(&mut self, people: HashSet<u64>) -> bool {
+        let changed = self.left_out != people;
+        self.left_out = people;
+        changed
+    }
+
+    pub fn unsure_room(&self, id: u64) -> Option<u64> {
+        let channel = self.messages.get(&id)?.channel;
+        (self.limits.only_where_i_write && !self.rooms.contains_key(&channel)).then_some(channel)
+    }
+
+    pub fn ask_room(&mut self, channel: u64) {
+        self.rooms.insert(channel, None);
+    }
+
+    pub fn learn_room(&mut self, channel: u64, read_only: bool) {
+        self.rooms.insert(channel, Some(read_only));
+    }
+
+    fn shows(&self, message: &Message) -> bool {
+        message.is_shown(self.limits)
+            && (!self.limits.only_where_i_write
+                || self.rooms.get(&message.channel) == Some(&Some(false)))
+    }
+
+    pub fn mark_drawn(&mut self, id: u64) {
         self.on_screen.insert(id);
     }
 
@@ -296,18 +330,18 @@ impl Known {
     }
 
     pub fn next(&self) -> Option<Job> {
-        let (id, message, reaction) =
-            self.on_screen
-                .iter()
-                .filter_map(|id| Some((*id, self.messages.get(id)?)))
-                .filter(|(_, message)| message.is_shown(self.limits))
-                .filter_map(|(id, message)| {
-                    let short = message.reactions.iter().find(|known| {
-                        known.is_within(self.limits) && known.is_short(&self.faces)
-                    })?;
-                    Some((id, message, short))
-                })
-                .max_by_key(|(id, ..)| *id)?;
+        let (id, message, reaction) = self
+            .on_screen
+            .iter()
+            .filter_map(|id| Some((*id, self.messages.get(id)?)))
+            .filter(|(_, message)| self.shows(message))
+            .filter_map(|(id, message)| {
+                let short = message.reactions.iter().find(|known| {
+                    known.is_within(self.limits) && known.is_short(&self.faces, &self.left_out)
+                })?;
+                Some((id, message, short))
+            })
+            .max_by_key(|(id, ..)| *id)?;
         Some(Job {
             message: id,
             emoji: reaction.emoji.clone(),
@@ -323,13 +357,16 @@ impl Known {
     pub fn faces(&self, id: u64) -> Vec<(String, Vec<(u64, &str)>)> {
         self.messages
             .get(&id)
-            .filter(|message| message.is_shown(self.limits))
+            .filter(|message| self.shows(message))
             .map_or_default(|message| {
                 message
                     .reactions
                     .iter()
                     .filter(|reaction| reaction.is_within(self.limits))
-                    .map(|reaction| (reaction.emoji.key(), reaction.faces(&self.faces)))
+                    .map(|reaction| {
+                        let faces = reaction.faces(&self.faces, &self.left_out);
+                        (reaction.emoji.key(), faces)
+                    })
                     .filter(|(_, faces)| !faces.is_empty())
                     .collect()
             })

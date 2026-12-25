@@ -640,6 +640,22 @@ fn skip_needs_a_reason() {
 }
 
 #[test]
+fn values_that_turn_a_setting_off_need_a_reason_for_the_rest() {
+    let off = "off = { \"1\" = \"titles\" }";
+    let rule = |rest: &str| {
+        importing(
+            "",
+            &format!("[toggle.import.Thing]\nx = {{ {rest}, {off} }}"),
+        )
+    };
+    assert_eq!(
+        rule("to = \"y\""),
+        rule_error("x", "off belongs to a skip, for the values it leaves")
+    );
+    assert!(rule("skip = \"Phoenix always replaces both\"").is_ok());
+}
+
+#[test]
 fn one_converter_per_rule() {
     let tables = [
         "x = { to = \"y\", invert = true, split = \",\" }",

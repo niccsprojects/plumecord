@@ -6,6 +6,7 @@ pub enum Hook {
     GroupGone,
     GroupHere,
     Own,
+    OwnRoles,
     Roles,
     Devices,
     DeviceDialog,
@@ -50,13 +51,14 @@ pub enum Part {
     Not(u32),
 }
 
-const FIXED: [Hook; 29] = [
+const FIXED: [Hook; 30] = [
     Hook::Person,
     Hook::ServerGone,
     Hook::ServerHere,
     Hook::GroupGone,
     Hook::GroupHere,
     Hook::Own,
+    Hook::OwnRoles,
     Hook::Roles,
     Hook::Devices,
     Hook::DeviceDialog,

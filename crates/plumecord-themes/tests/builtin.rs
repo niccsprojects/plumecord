@@ -6,7 +6,7 @@ use plumecord_themes::theme::{FORMAT, Theme, parse};
 use plumecord_themes::{Color, ThemeMode, tokens};
 
 const SHA: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
-const TEXT: [&str; 10] = [
+const TEXT: [&str; 11] = [
     "text-default",
     "text-strong",
     "text-muted",
@@ -17,6 +17,7 @@ const TEXT: [&str; 10] = [
     "interactive-text-default",
     "input-text-default",
     "input-placeholder-text-default",
+    "channel-text-area-placeholder",
 ];
 const SURFACES: [&str; 9] = [
     "chat-background-default",
@@ -133,6 +134,46 @@ fn built_ins_have_no_low_contrast_pairs() {
             let ratio = front.contrast_ratio(chat);
             assert!(ratio >= AA, "{slug}: {feedback} text is {ratio:.2}");
         }
+    }
+}
+
+#[test]
+fn text_stays_readable_on_every_row_and_message() {
+    for (slug, theme) in themes() {
+        let table = resolve(&theme);
+        let on = |name: &str, under: Color| flat(at(&table, name), under);
+        let chat = at(&table, "chat-background-default").with_alpha(255);
+        let list = on("background-base-lower", chat);
+        let menu = on("background-surface-higher", chat);
+        let rows = [
+            on("message-background-hover", chat),
+            on("message-mentioned-background-default", chat),
+            on("message-mentioned-background-hover", chat),
+            on("embed-background", chat),
+        ];
+        let check = |front: &str, back: Color| {
+            let ratio = on(front, back).contrast_ratio(back);
+            assert!(ratio >= AA, "{slug}: {front} is {ratio:.2}");
+        };
+        for back in rows {
+            for front in ["text-default", "text-muted", "text-link"] {
+                check(front, back);
+            }
+            check("mention-foreground", on("mention-background", back));
+            check(
+                "reaction-text-default",
+                on("reaction-background-default", back),
+            );
+        }
+        for back in [chat, list, on("background-surface-high", chat)] {
+            check("text-brand", back);
+        }
+        for under in [list, menu] {
+            for front in ["channels-default", "text-muted", "text-default"] {
+                check(front, on("interactive-background-hover", under));
+            }
+        }
+        check("text-strong", on("interactive-background-selected", list));
     }
 }
 

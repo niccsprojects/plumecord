@@ -17,6 +17,7 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::fields!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::relationships!(crate::sunbird::plugin);
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -30,6 +31,7 @@ enum Hook {
     ClearEmoji,
     Delete,
     Ready,
+    Person,
 }
 
 enum Held {
@@ -86,6 +88,7 @@ module! {
             host::define(reactors::settings());
             host::report(&sync());
             reactors::limit();
+            reactors::know_people().await;
             Ok(())
         }
 
@@ -94,12 +97,14 @@ module! {
             if reactors::limit() || key == reactors::CLICKABLE {
                 redraw(None);
             }
+            reactors::know_people().await;
         }
 
         async fn account_switched(_user: u64) {
             reactors::forget();
             redraw(None);
             host::report(&sync());
+            reactors::know_people().await;
         }
 
         fn render(_tag: Hook, id: u64) -> Option<Rendered> {
@@ -107,7 +112,11 @@ module! {
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
-            reactors::event(tag, &payload.json()).await;
+            if tag == Hook::Person {
+                reactors::person(payload).await;
+            } else {
+                reactors::event(tag, &payload.json()).await;
+            }
         }
 
         async fn discord_response(_tag: Hook, request: Request, status: u16, body: &Body) {

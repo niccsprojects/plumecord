@@ -17,7 +17,7 @@ Every service sees your IP address when it is contacted, and requests by Plumeco
 
 | Service | Why | What it gets | Turn it off |
 |---|---|---|---|
-| github.com | Looks for a signed Plumecord update at each start, then ten minutes after you sign in to Windows and every four hours | A plain download request | General, Update Plumecord automatically |
+| github.com | Looks for a signed Plumecord update at each start, then ten minutes after you sign in to Windows and every four hours | A plain download request | Updates, Update Plumecord automatically |
 | updates.discord.com | Asks for the current Discord version, at most once an hour | Your Discord channel (Stable, PTB or Canary), `win` and `x64` | Updates, Wait with Discord updates |
 
 Discord keeps sending what it always sends. Its client checks for mods, and its sign-in data and crash reports have fields for the result. Crash reports go to Discord's account at sentry.io. Plumecord does not block or change any of this. Block Discord analytics only stops analytics events and performance reports. The few events badges count, about games you play and your streams, still go out until you turn off Keep badge progress.
@@ -33,13 +33,13 @@ Each of these is contacted only after you turn the feature on.
 | Translate with DeepL | api.deepl.com or api-free.deepl.com | The same text and your DeepL key. Without a key or when DeepL's quota is used up, the text goes to Google |
 | DeArrow | sponsor.ajay.app and dearrow-thumb.ajay.app | The ID of each YouTube video in a message Discord loads or gets, also in channels you don't have open, or only of those you pick if you turn DeArrow by default off |
 | ReviewDB | manti.vendicated.dev | See below |
-| Badges from other mods | badges.equicord.org | A request for the full badge list when Discord starts, if the last one is older than six hours, never for a single person |
+| Badges from other mods | badges.equicord.org | A request for the full badge list when Discord starts or you open a profile, if the last one is older than six hours, never for a single person |
 | Badge pictures | equicord.org, badges.vencord.dev, gb.obamabot.me, nekocord.dev, codeberg.org, paicord.llsc12.me | A request for the picture when you open a profile with such a badge |
 | Emoji set | mwittrien.github.io | The name of each emoji the first time it is drawn |
 | Search engine | The search engine you pick, or the address you enter | The text you search for, opened in your browser, when you press the row |
 | Reverse image search | Google Lens, Yandex, SauceNAO, IQDB, Bing, TinEye or ImgOps, all of them with All | The image's link, opened in your browser |
 | Linked accounts on profiles | The site of the account, like steamcommunity.com | The address of its page, opened in your browser when you press the icon |
-| Fix social embeds | Mirror sites such as fixupx.com, kkinstagram.com and tnktok.com | Nothing from Plumecord. The links you send point to the mirror, so Discord and everyone who opens them contacts it |
+| Fix social embeds | The mirror you pick, at first fixupx.com, toinstagram.com and tnktok.com | Nothing from Plumecord. Discord asks the mirror for the preview. Everyone who opens the link goes through it, so it sees the post, their IP address and their browser, and then sends them on to the original. The mirrors in the list were checked on 25 December 2026, and none of them loaded trackers on the way through. A site you type in yourself can do what it wants |
 | Better YouTube embeds, Quieter Spotify embeds | None besides YouTube and Spotify | A script by Plumecord runs inside their player |
 
 ### ReviewDB
@@ -59,7 +59,7 @@ Some features send Discord requests with your account that its own app would not
 
 - New login alerts reads your list of signed-in devices when Discord starts and then every 20 minutes. You can set it to anything from 5 to 60 minutes. Discord's app reads it only when you open that list
 - Fix unknown mentions loads the profile of someone mentioned in a new or loaded message when Discord does not know them, for at most three people per message. It asks at most once a second and waits when Discord tells it to
-- Message link embeds loads messages that a new or loaded message links to. Message tooltips loads the message a link or reply on screen is about, Load missing replies the original of a reply. All three together ask at most once a second, once per message, and only in channels you can read
+- Message link embeds loads messages that a new or loaded message links to. Message tooltips loads the message a link or reply is about once you point at it, and so does Load missing replies with the original of a reply. All three together ask at most once a second, once per message, and only in channels you can read
 - Who reacted loads who gave a reaction that is on your screen, up to ten people for each. It asks once per reaction and again only when that reaction changes, at most once a second, and waits when Discord tells it to. The small avatars come from Discord's file server. Messages with more than 8 different reactions are left out
 - Show hidden messages loads each message you hid again from Discord, once, when its channel is open and Plumecord has no copy of it. That is at most one a second
 - Hide blocked messages and Block keywords load up to 300 more old messages when a channel you open or scroll through had some to hide
@@ -93,7 +93,7 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Pressing the arrow on a zip downloads that file from Discord's file server to list what is inside and to show its texts and pictures. A file is saved only if you press Download there and pick a place
 - Opening Server Info loads the server's icon and banner and the avatars it lists from Discord's file server. Everything else in it comes from what Discord already keeps on your PC
 - The log window of Message Logger loads the profile pictures and up to four pictures of each message it lists from Discord's file server, while it is open
-- Full quality images loads larger copies of the pictures in chat from Discord's file server, or the originals if you turn that on
+- Full quality images loads larger copies of the pictures in chat from Discord's file server, or uncompressed ones if you turn that on
 - Typing in channel list, Message link embeds, View icons, Removal alerts and ReviewDB also show profile pictures and icons from Discord's file server
 - Pictures in mentions makes Discord load the small profile picture or role icon of whoever a message mentions, from Discord's file server. Which picture it is comes from what Discord already keeps on your PC
 - Typing tweaks makes Discord load the small profile picture of people who are typing where you are, and the list of Keyword notify those of the people in it while it is open, both from Discord's file server
@@ -113,8 +113,9 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Keyword notify keeps your keywords and the last 50 messages that had one, more or fewer if you change that, one list per account, in files that are not encrypted. Turning it off does not delete them. Clear all in the list deletes the messages, and you delete keywords one by one. The IDs of up to 500 matches you removed stay, so they do not come back when Discord loads the message again. It asks Discord for no messages
 - Silence users and Reply ping control keep the IDs of the people you pick, also when you turn them off. Nobody is told that you silence them
 - Hide media keeps the IDs of what you hid and a copy of the file links and embeds, so it can show them again. The copies stay until you do, also when you turn Hide media off or the message is deleted. Hide messages keeps the IDs of messages, and of the DMs and people you hid, only with Keep messages and DMs hidden after a restart on, otherwise it forgets them when Discord closes. Nobody is told what you hide, but showing hidden messages again can load them from Discord one by one
-- Translate keys and the ReviewDB token are kept in files that are not encrypted either, also when you turn the feature off. Logging out of ReviewDB deletes its token, emptying the field deletes a key
-- Before an import, Plumecord saves a copy of your settings in `import-backups`, with your Translate keys if you set any. It keeps the last three copies. To remove the keys for good, delete these copies too
+- Translate keys and the ReviewDB token are kept in files that are not encrypted either, also when you turn the feature off. Logging out of ReviewDB deletes its token. Emptying the field deletes a key here, older copies of your settings can still hold it, see the next point
+- Before an import, loading a settings file, Go Back and Turn everything off, Plumecord copies your settings so you can go back. It keeps the last three copies, not encrypted, with your Translate keys and the IDs in your lists. All but the ones from an import also hold your keywords and your own commands. What you delete later stays in those copies until newer ones replace them
+- Save to a file writes your features, settings, keywords, own commands and themes to the place you pick, not encrypted. Entries that look like a login or key and lists of people and chats stay out. Words you typed, like those for Block keywords, are in it, so read it before you share it
 - Better sessions keeps the names you give your devices and a number for each device you have seen, one list per account, also when you turn it off. The number is made from the ID Discord has for the device. It reads what Settings, Devices shows and asks Discord for nothing
 - Favorite files, GIF names, text rules, the words for Block keywords and the places for Silent typing are kept there too, until you remove them or uninstall
 - New login alerts keeps the IDs Discord has for your signed-in devices, one list per account, also when you turn it off. Block Discord analytics, Clean links and Anonymous file names share a count of what they changed, without links or names, until you press Clear in Show what was blocked
@@ -126,7 +127,7 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 
 ### Where it is
 
-All of it is in `%LOCALAPPDATA%\Plumecord` and in the `plumecord` folder inside Discord's data folder. When Discord moves its data aside, an older copy of our folder stays in there, next to the new data in a folder with `.unmerged` in its name. Uninstalling deletes all of them if you choose No when asked about keeping your settings. Yes keeps them, also the messages and logins in them.
+All of it is in `%LOCALAPPDATA%\Plumecord` and in the `plumecord` folder inside Discord's data folder. When Discord moves its data aside, an older copy of our folder stays in there, next to the new data in a folder with `.unmerged` in its name. Uninstalling always deletes `%LOCALAPPDATA%\Plumecord`. For the folders in Discord's data it asks. Keep My Settings leaves them there, also the messages and logins in them, and Delete Everything deletes them all.
 
 ## Debug shell
 

@@ -1,0 +1,893 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Put buttons on files before they are sent
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs             |  28 +-
+ crates/runtime-desktop/src/context_menu.rs   |   1 +
+ crates/runtime-desktop/src/lib.rs            |   2 +
+ crates/runtime-desktop/src/upload_actions.rs | 457 +++++++++++++++++++
+ crates/sigs/src/locate.rs                    |  15 +
+ crates/sigs/src/locate/upload_tile.rs        | 265 +++++++++++
+ crates/sigs/src/located.rs                   |   6 +
+ crates/sigs/src/supported.rs                 |   1 -
+ 8 files changed, 773 insertions(+), 2 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/upload_actions.rs
+ create mode 100644 crates/sigs/src/locate/upload_tile.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 0825efd9..c14defb0 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -2242,7 +2242,33 @@ impl App {
+          .collect()
+    }
+ 
+-   /// Waits for the plugin to finish, pickers it shows on the way included.
++   #[must_use]
++   pub fn sends_files(&self, files: &[(&str, &str)]) -> Vec<String> {
++      let files = files
++         .iter()
++         .zip(0..)
++         .map(|((name, stored), id)| {
++            serde_json::json!({
++               "id": id.to_string(),
++               "filename": name,
++               "uploaded_filename": stored,
++            })
++         })
++         .collect::<Vec<_>>();
++      let body = serde_json::json!({ "content": "", "attachments": files });
++      let body = self
++         .outgoing("messages", body.to_string().into_bytes())
++         .expect("the message is sent");
++      let body = serde_json::from_slice::<serde_json::Value>(&body).expect("the message is JSON");
++      body["attachments"]
++         .as_array()
++         .into_iter()
++         .flatten()
++         .map(|file| file["filename"].as_str().unwrap_or_default().to_owned())
++         .collect()
++   }
++
++   /// Waits for the plugin to finish.
+    fn settle(&self) {
+       self.session.wait().expect("the plugin settles");
+       let mut waited = Duration::ZERO;
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index c0c4befb..3b533951 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -1820,6 +1820,7 @@ fn drawn_elsewhere(action: &ActionMeta, target: Target) -> bool {
+       return crate::attachment_actions::draws(action);
+          || crate::hover_actions::drawn(action).is_some()
+          || crate::hover_actions::right_only(action)
++         || crate::upload_actions::draws(action)
+          || crate::role_menu::draws(action) != matches!(target, Target::Role(_));
+    }
+    #[cfg(windows)]
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index fb3438a3..aef0649a 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -2365,6 +2365,7 @@ impl Platform for Desktop {
+       #[cfg(windows)]
+       attachment_actions::added(action);
+       #[cfg(windows)]
++      upload_actions::added(action);
+       #[cfg(windows)]
+       role_menu::added(action);
+       Ok(())
+@@ -2375,6 +2376,7 @@ impl Platform for Desktop {
+       #[cfg(windows)]
+       attachment_actions::removed(action.id);
+       #[cfg(windows)]
++      upload_actions::removed(action.id);
+       #[cfg(windows)]
+       role_menu::removed(action.id);
+    }
+diff --git a/crates/runtime-desktop/src/upload_actions.rs b/crates/runtime-desktop/src/upload_actions.rs
+new file mode 100644
+index 00000000..89958723
+--- /dev/null
++++ b/crates/runtime-desktop/src/upload_actions.rs
+@@ -0,0 +1,457 @@
++use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
++   collections::HashMap,
++   ffi::c_void,
++   sync::{
++      LazyLock,
++      Mutex,
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::{
++   image::Image,
++   x86::read_memory,
++};
++use phoenix_runtime::{
++   IconSpec,
++   MenuTarget,
++   WasmAction,
++};
++use phoenix_sigs::locate::upload_tile::{
++   LARGEST_BAR,
++   RECORD,
++   UploadTile,
++};
++
++use crate::{
++   context_menu,
++   favorite_media,
++   gpui::{
++      self,
++      RcFnVtbl,
++      SharedString,
++   },
++   health::lock,
++   told::Told,
++};
++
++type TileFn = unsafe extern "C" fn(
++   usize,
++   *const u8,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++) -> usize;
++type BarFn =
++   unsafe extern "C" fn(usize, u64, usize, usize, usize, usize, usize, usize) -> usize;
++type PushFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut Record) -> *mut u8;
++type WidthFn = unsafe extern "C" fn(usize, usize, f32) -> usize;
++
++const NAME: &str = "plumecord-upload";
++const NAMED_INTEGER: u8 = 5;
++const LONGEST_NAME: usize = 1024;
++const MAX_KNOWN: usize = 256;
++const FRESH: Duration = Duration::from_millis(400);
++const LATER: [Duration; 3] = [
++   Duration::from_millis(40),
++   Duration::from_millis(160),
++   Duration::from_millis(500),
++];
++const LARGE: [f32; 2] = [32.0, 104.0];
++const SMALL: [f32; 2] = [26.0, 78.0];
++
++#[repr(C)]
++struct Record {
++   tag:     u8,
++   _pad:    [u8; 7],
++   id:      u64,
++   name:    SharedString,
++   label:   SharedString,
++   handler: [usize; 2],
++   icon:    u32,
++   state:   u32,
++}
++
++const _: () = assert!(size_of::<Record>() == RECORD);
++
++struct Offered {
++   id:     u64,
++   plugin: String,
++   tag:    u32,
++   label:  String,
++   icon:   String,
++}
++
++#[derive(Clone)]
++struct Waiting {
++   id:   u64,
++   name: String,
++}
++
++static FOUND: OnceLock<UploadTile> = OnceLock::new();
++static TILE: OnceLock<TileFn> = OnceLock::new();
++static BAR: OnceLock<BarFn> = OnceLock::new();
++static PUSH: OnceLock<PushFn> = OnceLock::new();
++static WIDTH: OnceLock<WidthFn> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++/// The plugin and tag of each held action.
++static HELD: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
++static OFFERED: Mutex<Vec<Offered>> = Mutex::new(Vec::new());
++static ANSWERS: LazyLock<Mutex<HashMap<u64, (bool, Instant)>>> = LazyLock::new(Mutex::default);
++static PRESSES: LazyLock<Mutex<HashMap<u64, (u64, String)>>> = LazyLock::new(Mutex::default);
++static TOLD: Told = Told::new();
++static PRESS: RcFnVtbl = RcFnVtbl::for_u64(press as *const c_void);
++
++thread_local! {
++   static DRAWN: RefCell<Option<Waiting>> = const { RefCell::new(None) };
++   static IS_SMALL: Cell<bool> = const { Cell::new(false) };
++   static ADDED: Cell<u8> = const { Cell::new(0) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::UPLOAD_TILE.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("upload buttons: {err}, waiting files get no buttons");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   unsafe {
++      let Some(width) = crate::hook_call::<WidthFn>(
++         image,
++         found.width,
++         width_detour as *const () as usize,
++         "upload buttons: width",
++      ) else {
++         return;
++      };
++      let _ = WIDTH.set(width);
++      let Some(tile) = crate::hook::<TileFn>(
++         image,
++         found.tile,
++         tile_detour as *const () as usize,
++         "upload buttons: tile",
++      ) else {
++         return;
++      };
++      let _ = TILE.set(tile);
++      let Some(bar) = crate::hook::<BarFn>(
++         image,
++         found.bar,
++         bar_detour as *const () as usize,
++         "upload buttons: bar",
++      ) else {
++         return;
++      };
++      let _ = BAR.set(bar);
++      if let Some(push) = crate::hook_call::<PushFn>(
++         image,
++         found.push,
++         push_detour as *const () as usize,
++         "upload buttons: button",
++      ) {
++         let _ = PUSH.set(push);
++         log::info!(
++            "upload buttons: hooked the tile @ {:#x} and its bar @ {:#x}",
++            found.tile,
++            found.bar
++         );
++      }
++   }
++}
++
++pub fn ready() -> bool {
++   PUSH.get().is_some()
++}
++
++pub fn hold(held: Vec<(String, u32)>) {
++   let mut holding = lock(&HELD);
++   if *holding == held {
++      return;
++   }
++   ON.store(!held.is_empty(), Ordering::Release);
++   *holding = held;
++   drop(holding);
++   TOLD.forget();
++   redraw();
++}
++
++fn redraw() {
++   lock(&ANSWERS).clear();
++   crate::modal::force_redraw();
++}
++
++pub fn added(action: &WasmAction) {
++   let (MenuTarget::Message, Some(IconSpec::Mana(icon))) = (action.target, &action.row.icon)
++   else {
++      return;
++   };
++   lock(&OFFERED).push(Offered {
++      id:     action.id,
++      plugin: action.plugin.clone(),
++      tag:    action.tag,
++      label:  action.row.label.clone(),
++      icon:   icon.clone(),
++   });
++}
++
++pub fn removed(action: u64) {
++   lock(&OFFERED).retain(|offered| offered.id != action);
++}
++
++fn is_held(held: &[(String, u32)], offered: &Offered) -> bool {
++   held
++      .iter()
++      .any(|(plugin, tag)| *plugin == offered.plugin && *tag == offered.tag)
++}
++
++pub fn draws(action: u64) -> bool {
++   ON.load(Ordering::Acquire) && {
++      let held = lock(&HELD);
++      lock(&OFFERED)
++         .iter()
++         .any(|offered| offered.id == action && is_held(&held, offered))
++   }
++}
++
++fn message(file: &Waiting) -> String {
++   serde_json::json!({
++      "id": file.id.to_string(),
++      "content": "",
++      "embeds": [],
++      "attachments": [{ "id": file.id.to_string(), "filename": file.name }],
++   })
++   .to_string()
++}
++
++fn shown(file: &Waiting, ask: impl Fn(u64, &str) -> Option<bool>) -> Vec<(u64, String, u32)> {
++   let offered = {
++      let held = lock(&HELD);
++      lock(&OFFERED)
++         .iter()
++         .filter(|offered| is_held(&held, offered))
++         .map(|offered| (offered.id, offered.label.clone(), offered.icon.clone()))
++         .collect::<Vec<_>>()
++   };
++   let message = message(file);
++   offered
++      .into_iter()
++      .filter(|(action, ..)| {
++         let key = favorite_media::key(format!("{action}{message}").as_bytes());
++         let known = lock(&ANSWERS).get(&key).copied();
++         if let Some((answer, _)) = known.filter(|(_, at)| at.elapsed() < FRESH) {
++            return answer;
++         }
++         let Some(answer) = ask(*action, &message) else {
++            return known.is_some_and(|(answer, _)| answer);
++         };
++         let mut answers = lock(&ANSWERS);
++         if answers.len() >= MAX_KNOWN {
++            answers.clear();
++         }
++         answers.insert(key, (answer, Instant::now()));
++         answer
++      })
++      .filter_map(|(action, label, icon)| {
++         Some((action, label, context_menu::find_icon(&icon)?.into()))
++      })
++      .collect()
++}
++
++unsafe extern "C" fn tile_detour(
++   out: usize,
++   upload: *const u8,
++   a2: usize,
++   a3: usize,
++   s0: usize,
++   s1: usize,
++   s2: usize,
++   s3: usize,
++) -> usize {
++   if ON.load(Ordering::Acquire) {
++      DRAWN.set(FOUND.get().and_then(|found| waiting(upload, found)));
++   }
++   // SAFETY: forwards Discord's own arguments.
++   let drawn = unsafe { TILE.wait()(out, upload, a2, a3, s0, s1, s2, s3) };
++   DRAWN.set(None);
++   drawn
++}
++
++fn waiting(upload: *const u8, found: &UploadTile) -> Option<Waiting> {
++   let word = |at: usize| crate::forward_source::word(upload.addr() + at);
++   let (at, len) = (word(found.name)?, word(found.name + 8)?);
++   if at == 0 || !(1..=LONGEST_NAME).contains(&len) {
++      return None;
++   }
++   Some(Waiting {
++      id:   word(found.id)? as u64,
++      name: String::from_utf8(read_memory(at, len)?).ok()?,
++   })
++}
++
++unsafe extern "C" fn bar_detour(
++   out: usize,
++   id: u64,
++   is_spoiler: usize,
++   is_small: usize,
++   s0: usize,
++   s1: usize,
++   s2: usize,
++   s3: usize,
++) -> usize {
++   IS_SMALL.set(is_small.to_le_bytes()[0] != 0);
++   ADDED.set(0);
++   // SAFETY: forwards Discord's own arguments.
++   unsafe { BAR.wait()(out, id, is_spoiler, is_small, s0, s1, s2, s3) }
++}
++
++unsafe extern "C" fn push_detour(out: *mut u8, bar: *mut u8, record: *mut Record) -> *mut u8 {
++   let push = *PUSH.wait();
++   let ours = DRAWN.with_borrow(|file| {
++      let file = file.as_ref()?;
++      std::panic::catch_unwind(|| records(file)).ok()
++   });
++   let mut buffers = [Room([0; LARGEST_BAR]), Room([0; LARGEST_BAR])];
++   let mut current = bar;
++   for (mut one, at) in ours.into_iter().flatten().zip((0..2).cycle()) {
++      let next = buffers[at].0.as_mut_ptr();
++      // SAFETY: the locator checked that a bar fits a buffer and a record is
++      // `Record`. `push` moves both, and Discord drops the record's strings and
++      // handler with the bar.
++      unsafe { push(next, current, &raw mut one) };
++      current = next;
++      ADDED.set(ADDED.get() + 1);
++   }
++   // SAFETY: Discord's own arguments, with the bar as the last push left it.
++   unsafe { push(out, current, record) }
++}
++
++#[repr(C, align(16))]
++struct Room([u8; LARGEST_BAR]);
++
++fn records(file: &Waiting) -> Vec<Record> {
++   let ask = |action, message: &str| phoenix_runtime::wasm_action_asked(action, message);
++   shown(file, ask)
++      .into_iter()
++      .filter_map(|(action, label, icon)| {
++         let message = message(file);
++         let token = favorite_media::key(format!("{action}{message}").as_bytes());
++         let mut presses = lock(&PRESSES);
++         if presses.len() >= MAX_KNOWN && !presses.contains_key(&token) {
++            presses.clear();
++         }
++         presses.insert(token, (action, message));
++         drop(presses);
++         let handler = gpui::alloc_rc_u64(token)?;
++         if TOLD.first(0) {
++            log::info!("upload buttons: drew a button");
++         }
++         Some(Record {
++            tag: NAMED_INTEGER,
++            _pad: [0; 7],
++            id: file.id,
++            name: SharedString::from_static(NAME),
++            label: SharedString::from_str(&label),
++            handler: [handler.addr(), (&raw const PRESS).addr()],
++            icon,
++            state: 0,
++         })
++      })
++      .collect()
++}
++
++unsafe extern "C" fn width_detour(out: usize, div: usize, pixels: f32) -> usize {
++   let [button, whole] = if IS_SMALL.get() { SMALL } else { LARGE };
++   let more = pixels / whole * button * f32::from(ADDED.replace(0));
++   // SAFETY: Discord's own arguments, the width aside.
++   unsafe { WIDTH.wait()(out, div, pixels + more) }
++}
++
++unsafe extern "C" fn press(
++   data: *const u64,
++   _event: *const c_void,
++   _window: *mut c_void,
++   _app: *mut c_void,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if data.is_null() {
++         return;
++      }
++      // SAFETY: `data` is the token `alloc_rc_u64` stored.
++      let token = unsafe { data.read_unaligned() };
++      let Some((action, message)) = lock(&PRESSES).get(&token).cloned() else {
++         return;
++      };
++      let pressed = std::thread::Builder::new()
++         .name("sunbird-upload".to_owned())
++         .spawn(move || {
++            phoenix_runtime::wasm_action_press(action, None, &message);
++            for later in LATER {
++               std::thread::sleep(later);
++               redraw();
++            }
++         });
++      if let Err(err) = pressed {
++         log::warn!("upload buttons: {err}");
++      }
++   });
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_button_shows_for_the_file_its_plugin_picks() {
++      let offer = |id, tag| Offered {
++         id,
++         plugin: "privacy".to_owned(),
++         tag,
++         label: format!("action {id}"),
++         icon: "User".to_owned(),
++      };
++      lock(&OFFERED).extend([offer(8_001, 1), offer(8_002, 2)]);
++      assert!(!draws(8_001));
++      ON.store(true, Ordering::Release);
++      *lock(&HELD) = vec![("privacy".to_owned(), 1)];
++      assert!(draws(8_001) && !draws(8_002));
++
++      let file = Waiting {
++         id:   42,
++         name: "a\"b.png".to_owned(),
++      };
++      let json = serde_json::from_str::<serde_json::Value>(&message(&file)).unwrap();
++      assert_eq!(json["attachments"][0]["filename"], "a\"b.png");
++      assert_eq!(json["attachments"][0]["id"], "42");
++
++      let asked = Cell::new(0);
++      let ask = |_, _: &str| {
++         asked.set(asked.get() + 1);
++         Some(false)
++      };
++      assert!(shown(&file, ask).is_empty());
++      assert!(shown(&file, ask).is_empty());
++      assert_eq!(asked.get(), 1, "one file is not asked about every frame");
++
++      ON.store(false, Ordering::Release);
++      lock(&HELD).clear();
++      removed(8_001);
++      removed(8_002);
++   }
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index a9caf95b..25ded88a 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -10,6 +10,7 @@ pub mod appearance;
+ #[cfg(desktop_locators)]
+ pub mod attachment_card;
+ pub mod clicked;
++pub mod upload_tile;
+ #[cfg(desktop_locators)]
+ pub mod autocomplete;
+ #[cfg(desktop_locators)]
+@@ -2600,6 +2601,20 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "waiting file",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = upload_tile::upload_tile(ix)?;
++         hookable(ix, found.tile)?;
++         hookable(ix, found.bar)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "clicked link",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/upload_tile.rs b/crates/sigs/src/locate/upload_tile.rs
+new file mode 100644
+index 00000000..4cfc35bb
+--- /dev/null
++++ b/crates/sigs/src/locate/upload_tile.rs
+@@ -0,0 +1,265 @@
++use crate::{
++   Found,
++   index::{
++      Func,
++      Funcs,
++      Index,
++      Native,
++      Op,
++      Reg,
++      Step,
++      Value,
++      flow::{
++         self,
++         Val,
++      },
++   },
++};
++
++const TILE: &[u8] = b"tile-media";
++const SPOILER: &[u8] = b"tile-spoiler";
++const BUTTONS: usize = 3;
++const WORDS: usize = 8;
++const DEEP: usize = 3;
++pub const RECORD: usize = 0x58;
++pub const HANDLER: isize = 0x40;
++pub const ICON: isize = 0x50;
++pub const LARGEST_BAR: usize = 0x600;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct UploadTile {
++   pub tile:  usize,
++   pub bar:   usize,
++   pub push:  usize,
++   pub width: usize,
++   pub id:    usize,
++   pub name:  usize,
++}
++
++pub fn upload_tile(ix: &Index<'_>) -> Found<UploadTile> {
++   let tiles = super::mosaic::naming(ix, TILE);
++   let mut found = ix
++      .literal(SPOILER)
++      .into_iter()
++      .filter_map(|bar| {
++         let (tile, drawn) = drawn_by(bar, &tiles)?;
++         Some((tile, bar, drawn))
++      })
++      .collect::<Vec<_>>();
++   found.dedup_by_key(|(tile, ..)| tile.start);
++   let (tile, bar, drawn) = crate::one("the buttons over a waiting file", &found)?;
++   for func in [&tile, &bar] {
++      if crate::locate::stack_arity(ix, func) != Some(WORDS) {
++         return Err(format!("{func:?} does not take {WORDS} arguments"));
++      }
++   }
++   let (push, width) = pushes(ix, &bar)?;
++   let (id, name) = fields(ix, &tile, drawn)?;
++   Ok(UploadTile {
++      tile: tile.start,
++      bar: bar.start,
++      push,
++      width,
++      id,
++      name,
++   })
++}
++
++fn drawn_by<'ix>(bar: Func<'ix>, tiles: &Funcs<'ix>) -> Option<(Func<'ix>, usize)> {
++   let mut func = bar;
++   for _ in 0..DEEP {
++      let caller = func.callers().one("caller").ok()?;
++      if tiles.iter().any(|tile| tile.start == caller.start) {
++         return Some((caller, func.start));
++      }
++      func = caller;
++   }
++   None
++}
++
++fn pushes(ix: &Index<'_>, bar: &Func<'_>) -> Found<(usize, usize)> {
++   let steps = bar.steps();
++   let calls = bar.calls_at();
++   let count = |callee: usize| calls.iter().filter(|(_, other)| *other == callee).count();
++   let push = calls
++      .windows(2)
++      .find(|pair| {
++         let (handler, push) = (pair[0].1, pair[1].1);
++         handler != push
++            && count(handler) == BUTTONS
++            && count(push) == BUTTONS
++            && calls
++               .windows(2)
++               .filter(|other| (other[0].1, other[1].1) == (handler, push))
++               .count()
++               == BUTTONS
++      })
++      .map(|pair| pair[1])
++      .ok_or("the bar does not push three buttons")?;
++   let bytes = moved_whole(ix, push.1)?;
++   let stores = |offset: isize, size: &[u8]| {
++      steps.iter().any(|step| {
++         matches!(step.op, Op::Store { offset: at, size: wide, .. }
++            if at == offset && size.contains(&wide))
++      })
++   };
++   if !stores(HANDLER, &[8]) || !stores(ICON, &[2, 4]) {
++      return Err("a button's record is laid out another way".to_owned());
++   }
++   let last = calls
++      .iter()
++      .rposition(|(_, callee)| *callee == push.1)
++      .unwrap_or_default();
++   let size = ix.isa.arg(2).ok_or("no argument registers")?;
++   let mut copied = None;
++   flow::walk(ix.isa, &steps, |_, step, regs| {
++      if copied.is_none()
++         && step.at > calls[last].0
++         && flow::calls(step)
++         && regs[usize::from(size)] == Val::Imm(bytes)
++      {
++         copied = Some(step.at);
++      }
++   });
++   let copied = copied.ok_or("the bar is not put into its frame")?;
++   let width = calls
++      .iter()
++      .rev()
++      .find(|(site, _)| *site < copied)
++      .ok_or("nothing sets the bar's width")?;
++   if !takes_pixels(ix, &ix.func(width.1)?) {
++      return Err(format!("{:#x} takes no width", width.1));
++   }
++   Ok((push.0, width.0))
++}
++
++fn moved_whole(ix: &Index<'_>, push: usize) -> Found<u64> {
++   let steps = ix.func(push)?.steps();
++   let size = ix.isa.arg(2).ok_or("no argument registers")?;
++   let mut moved = None;
++   flow::walk(ix.isa, &steps, |_, step, regs| {
++      if flow::calls(step)
++         && let Val::Imm(bytes) = regs[usize::from(size)]
++      {
++         moved = Some(bytes);
++      }
++   });
++   let words = u64::try_from(RECORD / 8).unwrap_or_default();
++   let writes_record = steps
++      .iter()
++      .any(|step| matches!(step.op, Op::Imm { value, .. } if value == words))
++      && steps.iter().any(|step| {
++         matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsq))
++      });
++   moved
++      .filter(|&bytes| writes_record && usize::try_from(bytes).is_ok_and(|b| b <= LARGEST_BAR))
++      .ok_or_else(|| format!("{push:#x} does not push a record of {RECORD:#x} bytes"))
++}
++
++fn takes_pixels(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   func
++      .steps()
++      .iter()
++      .filter_map(|step| super::rows::decode(ix, step))
++      .any(|insn| insn.op_count() == 2 && insn.op1_register() == iced_x86::Register::XMM2)
++}
++
++fn fields(ix: &Index<'_>, tile: &Func<'_>, drawn: usize) -> Found<(usize, usize)> {
++   let steps = tile.steps();
++   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
++      return Err("no argument registers".to_owned());
++   };
++   let upload = steps
++      .iter()
++      .find_map(|step| match step.op {
++         Op::Move { dst, src } if src == second => Some(dst),
++         _ => None,
++      })
++      .ok_or("the tile does not keep its upload")?;
++   let name = name(&steps, upload, first, second).ok_or("the tile reads no file name")?;
++   let mut held = [None::<isize>; 32];
++   let mut slots = Vec::<(isize, isize)>::new();
++   let mut asked = None;
++   let mut id = None;
++   flow::walk(ix.isa, &steps, |_, step, regs| {
++      if matches!(step.op, Op::Call(to) if to == drawn) && id.is_none() {
++         id = asked.and_then(|slot| slots.iter().find(|(at, _)| *at == slot)).map(|(_, id)| *id);
++      }
++      let on_stack = |base: Reg, offset: isize| match regs[usize::from(base)] {
++         Val::Stack(at) => Some(at + offset),
++         _ => None,
++      };
++      if let Op::Store {
++         value: Value::Reg(value),
++         base,
++         offset,
++         size: 8,
++      } = step.op
++         && let (Some(field), Some(slot)) = (held[usize::from(value)], on_stack(base, offset))
++      {
++         slots.push((slot, field));
++      }
++      let (mut loaded, mut slot) = (None, None);
++      if let Op::Load {
++         base,
++         offset,
++         size: 8,
++         ..
++      } = step.op
++      {
++         if base == upload {
++            loaded = Some(offset);
++         }
++         slot = on_stack(base, offset);
++      }
++      for (reg, field) in held.iter_mut().enumerate() {
++         if step.writes & (1 << reg) != 0 {
++            *field = loaded;
++         }
++      }
++      if step.writes & (1 << second) != 0 {
++         asked = slot;
++      }
++   });
++   let id = id.ok_or("the bar's id is no field of the upload")?;
++   let whole = |offset: isize| usize::try_from(offset).map_err(|err| err.to_string());
++   Ok((whole(id)?, whole(name)?))
++}
++
++fn name(steps: &[Step], upload: Reg, first: Reg, second: Reg) -> Option<isize> {
++   let (mut one, mut two) = (None, None);
++   for step in steps {
++      if let Op::Load {
++         reg,
++         base,
++         offset,
++         size: 8,
++      } = step.op
++         && base == upload
++         && [first, second].contains(&reg)
++      {
++         if reg == first {
++            one = Some(offset);
++         } else {
++            two = Some(offset);
++         }
++         continue;
++      }
++      if flow::calls(step) {
++         if let (Some(one), Some(two)) = (one, two)
++            && two == one + 8
++         {
++            return Some(one);
++         }
++         (one, two) = (None, None);
++      } else {
++         if step.writes & (1 << first) != 0 {
++            one = None;
++         }
++         if step.writes & (1 << second) != 0 {
++            two = None;
++         }
++      }
++   }
++   None
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index dafa0437..a2202d17 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -976,6 +976,10 @@ pub static EMBED_PLAYER: Locator<locate::embed_player::EmbedPlayer> =
+ pub static SEARCH_MENU: Locator<usize> = Locator::new("menu::search_menu", |ix| {
+    menu::search_menu(ix, &MESSAGE_CONTEXT_MENU.get(ix)?)
+ });
++pub static UPLOAD_TILE: Locator<locate::upload_tile::UploadTile> =
++   Locator::new("upload_tile::upload_tile", |ix| {
++      locate::upload_tile::upload_tile(ix)
++   });
+ pub static CLICKED_LINK: Locator<usize> = Locator::new("clicked::clicked_link", |ix| {
+    locate::clicked::clicked_link(ix, MESSAGE_CONTEXT_MENU.get(ix)?.build_fn)
+ });
+@@ -1049,6 +1053,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &CLICKED_LINK,
+    #[cfg(windows)]
++   &UPLOAD_TILE,
++   #[cfg(windows)]
+    &VIEWER_MENU,
+    #[cfg(windows)]
+    &PIN_COMMAND,
+diff --git a/crates/sigs/src/supported.rs b/crates/sigs/src/supported.rs
+index 81b2ae71..a7fad40d 100644
+--- a/crates/sigs/src/supported.rs
++++ b/crates/sigs/src/supported.rs
+@@ -142,7 +142,6 @@ mod tests {
+       ]);
+    }
+ 
+-      for name in ["clicked link", "media viewer menu", "viewer opener"] {
+    #[cfg(feature = "file")]
+    #[test]
+    fn check_file_reports_an_unreadable_file() {

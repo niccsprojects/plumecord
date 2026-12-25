@@ -192,12 +192,12 @@ fn rules_that_meet() {
             SILENT,
         ),
         (
-            "a keyword still notifies",
+            "silence before a keyword",
             both,
             keyword,
             Verdict {
                 silenced: true,
-                ..ADD
+                ..NOTHING
             },
         ),
         (
@@ -220,15 +220,15 @@ fn rules_that_meet() {
             },
         ),
         (
-            "a keyword counts as a mention",
+            "a silenced keyword is no mention",
             all,
             Message {
                 keyword: true,
                 ..later
             },
             Verdict {
-                silenced: true,
-                ..NOTHING
+                quiet: true,
+                ..SILENT
             },
         ),
     ]);

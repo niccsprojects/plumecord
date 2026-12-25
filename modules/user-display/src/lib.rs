@@ -21,6 +21,7 @@ use sunbird::plugin::ui::{MenuTarget, Rendered};
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::parts!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
 plumecord_sdk::rows!(crate::sunbird::plugin);
 

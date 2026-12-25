@@ -80,6 +80,13 @@ pub fn pictured(text: &str, names: &impl Names, now: u64) -> String {
     plain(&own, &Pictured(names), now)
 }
 
+pub fn pictured_part(text: &str, names: &impl Names, now: u64) -> String {
+    let own = text.replace([PICTURE, PICTURE_END], "");
+    let mut out = String::with_capacity(own.len());
+    inline(&own, &Pictured(names), now, DEEPEST, &mut out);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Piece<'a> {
     Text(&'a str),
@@ -162,12 +169,17 @@ fn prose(text: &str, names: &impl Names, now: u64, out: &mut String) {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    inline(&lines, names, now, out);
+    inline(&lines, names, now, DEEPEST, out);
 }
 
+const DEEPEST: u8 = 16;
 const MARKS: [&str; 6] = ["**", "__", "~~", "||", "*", "_"];
 
-fn inline(text: &str, names: &impl Names, now: u64, out: &mut String) {
+fn inline(text: &str, names: &impl Names, now: u64, deeper: u8, out: &mut String) {
+    let Some(deeper) = deeper.checked_sub(1) else {
+        out.push_str(text);
+        return;
+    };
     let mut unclosed = [usize::MAX; MARKS.len()];
     let mut at = 0;
     'scan: while let Some(c) = text[at..].chars().next() {
@@ -201,7 +213,7 @@ fn inline(text: &str, names: &impl Names, now: u64, out: &mut String) {
             }
             '[' => {
                 if let Some((label, len)) = masked_link(rest) {
-                    inline(label, names, now, out);
+                    inline(label, names, now, deeper, out);
                     at += len;
                     continue;
                 }
@@ -218,6 +230,7 @@ fn inline(text: &str, names: &impl Names, now: u64, out: &mut String) {
                         &text[at + mark.len()..at + mark.len() + len],
                         names,
                         now,
+                        deeper,
                         out,
                     );
                     at += len + 2 * mark.len();
@@ -229,6 +242,30 @@ fn inline(text: &str, names: &impl Names, now: u64, out: &mut String) {
         out.push(c);
         at += c.len_utf8();
     }
+}
+
+const STYLES: [&str; 7] = ["`", "\\", "**", "__", "~~", "||", "]("];
+const LINE_STARTS: [&str; 8] = ["# ", "## ", "### ", "-# ", "- ", "* ", "> ", ">>> "];
+
+pub fn styled(text: &str) -> bool {
+    STYLES.iter().any(|style| text.contains(style))
+        || text.lines().any(|line| {
+            let line = line.trim_start();
+            let number = line.trim_start_matches(|c: char| c.is_ascii_digit());
+            LINE_STARTS.iter().any(|start| line.starts_with(start))
+                || number.len() < line.len() && number.starts_with(". ")
+        })
+        || ["*", "_"].into_iter().any(|mark| {
+            text.match_indices(mark)
+                .find(|&(at, _)| opens(text, at, mark))
+                .is_some_and(|(at, _)| closing(text, at, mark).is_some())
+        })
+}
+
+pub fn token_len(text: &str) -> Option<usize> {
+    text.starts_with('<')
+        .then(|| token(text))?
+        .map(|(len, _)| len)
 }
 
 const fn word(b: u8) -> bool {

@@ -311,6 +311,44 @@ scenario!(tabs_list_people_in_the_server, |app| {
     assert_eq!(app.requests(), []);
 });
 
+scenario!(people_are_sorted_as_set, |app| {
+    app.setting("ServerInfo").switch(true);
+    let server = app.server().id();
+    app.store("guilds", &key(server), &guild(server, STRANGER, &[]));
+    let friend = |id: u64| json!({ "id": id.to_string(), "type": 1 });
+    for (id, username, name) in [
+        (FRIEND, "mia", "zoe"),
+        (FAR_FRIEND, "bea", "Yuri"),
+        (STRANGER, "ZED", "Anna"),
+    ] {
+        person(app, server, id, name, &friend(id));
+        app.store(
+            "users",
+            &key(id),
+            &json!({
+                "id": id.to_string(), "username": username, "global_name": name,
+                "discriminator": "0", "avatar": null, "bot": false, "system": false,
+            }),
+        );
+    }
+    let order = || {
+        app.menu_row(MenuTarget::Guild, "Server Info").press(server);
+        app.page().pick("friends");
+        let texts = shown(app);
+        let names = texts
+            .into_iter()
+            .filter(|text| ["zoe", "Yuri", "Anna"].contains(&text.as_str()));
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(order(), ["Anna", "Yuri", "zoe"]);
+    app.setting("sorting").pick("username");
+    assert_eq!(order(), ["Yuri", "zoe", "Anna"]);
+    app.setting("sorting").pick("none");
+    let mut unsorted = order();
+    unsorted.sort();
+    assert_eq!(unsorted, ["Anna", "Yuri", "zoe"]);
+});
+
 scenario!(moderators_keep_discords_own_tooltip, |app| {
     let (mine, managed) = (app.server().id(), app.server().id());
     app.store(

@@ -5,10 +5,11 @@ use plumecord_themes::Color;
 use plumecord_themes::compile::{COMPILER, header};
 use plumecord_themes::link::{Refused, allowed};
 use plumecord_themes::store::{
-    ACTIVE, Added, DIR, Dirs, Id, LOOK, MAX_IMAGE, MIGRATED, Migrated, OLD, OldTheme, SHARED,
-    STATE, StoreError, WALLPAPERS, add_bytes, add_file, add_link, bake, broken, compile_active,
-    current, delete, delete_old, duplicate, export, export_file, forget_image, image_path,
-    keep_image, list, look, migrate, old, save, select, set_advanced, set_look, stale, state,
+    ACTIVE, Added, Brought, Carried, DIR, Dirs, Id, LOOK, MAX_IMAGE, MIGRATED, Migrated, OLD,
+    OldTheme, SHARED, STATE, StoreError, WALLPAPERS, add_bytes, add_file, add_link, bake, bring,
+    broken, carried, compile_active, current, delete, delete_old, duplicate, export, export_file,
+    forget_image, image_path, keep_image, list, look, migrate, missing, old, save, select,
+    set_advanced, set_look, stale, state, untouched,
 };
 use plumecord_themes::theme::{
     FORMAT, FormatError, MAX_FILE, MAX_TEXT, Theme, Wallpaper, parse, write_shared,
@@ -627,21 +628,22 @@ fn deleting_the_selected_theme_selects_nothing() {
 }
 
 #[test]
-fn damaged_state_is_kept() {
+fn a_damaged_state_is_put_aside_and_themes_can_be_picked_again() {
     let s = setup();
     fs::create_dir_all(store(&s.dirs)).unwrap();
     let path = store(&s.dirs).join(STATE);
     fs::write(&path, "{\"theme\": \"mine/kept\", \"adv").unwrap();
     assert_eq!(state(&s.dirs), plumecord_themes::store::State::default());
-    assert_eq!(set_advanced(true, &s.dirs), Err(StoreError::Save));
+    select(Some(&Id::BuiltIn("amoled")), &s.dirs, &none).unwrap();
+    assert_eq!(state(&s.dirs).theme, Some(Id::BuiltIn("amoled")));
     assert_eq!(
-        select(Some(&Id::BuiltIn("amoled")), &s.dirs, &none),
-        Err(StoreError::Save)
-    );
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
+        fs::read_to_string(path.with_file_name("state-broken.json")).unwrap(),
         "{\"theme\": \"mine/kept\", \"adv"
     );
+    fs::write(&path, vec![0; 70_000]).unwrap();
+    set_advanced(true, &s.dirs).unwrap();
+    assert!(state(&s.dirs).advanced);
+    assert!(path.with_file_name("state-broken-2.json").exists());
 }
 
 #[test]
@@ -1057,4 +1059,68 @@ fn a_draft_too_large_to_save_keeps_its_picture() {
     });
     assert_eq!(save(&theme, None, &s.dirs), Err(StoreError::TooLarge));
     assert!(image_path(&sha, &s.dirs).is_some());
+}
+
+#[test]
+fn own_themes_move_without_their_pictures() {
+    let old = setup();
+    let slug = add_bytes(&with_wallpaper("Beach"), &old.dirs).unwrap().slug;
+    let id = Id::Mine(slug);
+    select(Some(&id), &old.dirs, &none).unwrap();
+    let taken = carried(&old.dirs);
+    assert_eq!(taken.own.len(), 1);
+    assert_eq!(taken.chosen.as_ref(), taken.own.first());
+    assert!(!taken.own[0].contains("[wallpaper"), "{}", taken.own[0]);
+
+    let new = setup();
+    assert!(untouched(&new.dirs));
+    assert_eq!(missing(&taken, &new.dirs), ["Beach"]);
+    let brought = bring(&taken, true, &new.dirs, &none);
+    assert_eq!(brought.added, 1, "the chosen one is not added twice");
+    assert_eq!(state(&new.dirs).theme, brought.chosen);
+    assert!(brought.chosen.is_some());
+    assert_eq!(current(&new.dirs).unwrap().name, "Beach");
+    assert_eq!(missing(&taken, &new.dirs), Vec::<String>::new());
+    assert_eq!(bring(&taken, true, &new.dirs, &none), Brought::default());
+}
+
+#[test]
+fn a_changed_theme_moves_as_a_theme_of_its_own() {
+    let old = setup();
+    select(Some(&first()), &old.dirs, &none).unwrap();
+    assert!(carried(&old.dirs).chosen.unwrap().starts_with("builtin/"));
+    set_look(&accent(RED), &old.dirs, &none).unwrap();
+    let taken = carried(&old.dirs);
+    assert_eq!(taken.own, [""; 0]);
+    let new = setup();
+    let brought = bring(&taken, true, &new.dirs, &none);
+    assert_eq!(brought.added, 1);
+    let theme = current(&new.dirs).unwrap();
+    assert!(theme.name.ends_with(" (mine)"), "{}", theme.name);
+    assert_eq!(theme.colors["palette.accent"], RED);
+}
+
+fn first() -> Id {
+    list(&setup().dirs).unwrap().swap_remove(0).id
+}
+
+#[test]
+fn a_theme_that_is_in_use_stays() {
+    let old = setup();
+    select(Some(&first()), &old.dirs, &none).unwrap();
+    let taken = carried(&old.dirs);
+    let new = setup();
+    set_look(&accent(RED), &new.dirs, &none).unwrap();
+    assert_eq!(bring(&taken, true, &new.dirs, &none).chosen, None);
+    assert_eq!(look(&new.dirs).unwrap().colors, accent(RED).colors);
+    let untouched = setup();
+    assert_eq!(bring(&taken, false, &untouched.dirs, &none).chosen, None);
+    let broken = Carried {
+        own: vec!["not a theme".to_owned()],
+        chosen: Some("mine/../../else".to_owned()),
+    };
+    assert_eq!(
+        bring(&broken, true, &untouched.dirs, &none),
+        Brought::default()
+    );
 }

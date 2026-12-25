@@ -8,13 +8,12 @@ use crate::sunbird::plugin::host::sleep;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Align, ButtonStyle, Checkbox, Choice, Component, Input, InputStyle, Mounted, Node, Scroll,
-    Select, SelectEntry, Space, TextStyle, Toggle, choose, current_place, open_page, toast,
+    Align, ButtonStyle, Checkbox, Choice, Component, Mounted, Node, Scroll, Select, SelectEntry,
+    Space, TextStyle, Toggle, choose, current_place, open_page, toast,
 };
-use crate::{Hook, Part};
+use crate::{Hook, Part, parts};
 
 const HEIGHT: u32 = 480;
-const RED: u32 = 0x00F2_3F43;
 const ONLY_WINS: &str = "only";
 const NOT_WINS: &str = "not";
 const MOST_SERVERS: usize = 200;
@@ -156,12 +155,7 @@ fn places(
     adding.insert(
         &create(
             tag(index, typed),
-            &Component::Input(Input {
-                initial: String::new(),
-                placeholder: "ID of a server, channel or person, then Enter".to_owned(),
-                style: InputStyle::Plain,
-                multiline: false,
-            }),
+            &parts::field("", "ID of a server, channel or person, then Enter"),
         )?,
         None,
     );
@@ -179,12 +173,7 @@ fn draw(index: u32, keyword: &Keyword) -> Option<(Node, Node)> {
     head.insert(
         &create(
             tag(index, Part::Text),
-            &Component::Input(Input {
-                initial: keyword.text.clone(),
-                placeholder: "Word or regex".to_owned(),
-                style: InputStyle::Plain,
-                multiline: false,
-            }),
+            &parts::field(&keyword.text, "Word or regex"),
         )?,
         None,
     );
@@ -196,7 +185,12 @@ fn draw(index: u32, keyword: &Keyword) -> Option<(Node, Node)> {
     )?;
     head.insert(&hint(remove, &["icon", "danger"]), None);
     card.insert(&head, None);
-    let problem = text(&problem(keyword), TextStyle::Label, Some(RED), &["text-sm"])?;
+    let problem = text(
+        &problem(keyword),
+        TextStyle::Label,
+        None,
+        &["text-sm", "danger"],
+    )?;
     card.insert(&problem, None);
     let switches = row(Space::Lg, true)?;
     for (label, on, part) in [
@@ -232,38 +226,36 @@ fn draw(index: u32, keyword: &Keyword) -> Option<(Node, Node)> {
         None,
     );
     if !keyword.only.is_empty() && !keyword.not.is_empty() {
-        card.insert(
-            &text(
-                "When a message fits both lists",
-                TextStyle::Label,
-                None,
-                &[],
-            )?,
-            None,
-        );
-        let select = Select {
-            entries: [(NOT_WINS, "Leave it out"), (ONLY_WINS, "Ping me")]
-                .map(|(value, label)| SelectEntry {
-                    value: value.to_owned(),
-                    label: label.to_owned(),
-                })
-                .to_vec(),
-            selected: Some(
-                if keyword.only_wins {
-                    ONLY_WINS
-                } else {
-                    NOT_WINS
-                }
-                .to_owned(),
-            ),
-        };
-        card.insert(
-            &Node::create_select(tag(index, Part::Both).into(), &select).ok()?,
-            None,
-        );
+        draw_both(&card, index, keyword.only_wins)?;
     }
     card.insert(&create(Hook::Window, &Component::Divider)?, None);
     Some((card, problem))
+}
+
+fn draw_both(card: &Node, index: u32, only_wins: bool) -> Option<()> {
+    card.insert(
+        &text(
+            "When a message fits both lists",
+            TextStyle::Label,
+            None,
+            &[],
+        )?,
+        None,
+    );
+    let select = Select {
+        entries: [(NOT_WINS, "Leave it out"), (ONLY_WINS, "Ping me")]
+            .map(|(value, label)| SelectEntry {
+                value: value.to_owned(),
+                label: label.to_owned(),
+            })
+            .to_vec(),
+        selected: Some(if only_wins { ONLY_WINS } else { NOT_WINS }.to_owned()),
+    };
+    card.insert(
+        &Node::create_select(tag(index, Part::Both).into(), &select).ok()?,
+        None,
+    );
+    Some(())
 }
 
 async fn learn_names() {
@@ -382,11 +374,7 @@ fn explain(index: u32) {
         }) else {
             return;
         };
-        let _ = node.update(&Component::Text(crate::sunbird::plugin::ui::Text {
-            value: problem(keyword),
-            style: TextStyle::Label,
-            color: Some(RED),
-        }));
+        let _ = node.update(&parts::text(&problem(keyword), TextStyle::Label, None));
     });
 }
 
@@ -436,25 +424,42 @@ async fn add(index: u32, part: Part, id: u64) {
     redraw().await;
 }
 
+async fn add_keyword() {
+    let full = EDITOR.with_borrow_mut(|editor| {
+        editor.as_mut().is_some_and(|editor| {
+            let full = editor.keywords.len() >= MOST_KEYWORDS;
+            if !full {
+                editor.keywords.push(Keyword::default());
+            }
+            full
+        })
+    });
+    if full {
+        toast("That is as many keywords as fit");
+    } else {
+        redraw().await;
+    }
+}
+
+async fn delete_keyword(index: u32) {
+    let left = EDITOR.with_borrow_mut(|editor| {
+        let editor = editor.as_mut()?;
+        let index = usize::try_from(index).ok()?;
+        (index < editor.keywords.len()).then(|| editor.keywords.remove(index))?;
+        Some(editor.keywords.clone())
+    });
+    if let Some(left) = left {
+        save(&left);
+        redraw().await;
+    }
+}
+
 pub async fn event(tag: Hook, event: UiEvent) {
     let Hook::Keyword(index, part) = tag else {
         if matches!(event, UiEvent::Dismissed) {
             close();
         } else if tag == Hook::AddKeyword && matches!(event, UiEvent::Press) {
-            let full = EDITOR.with_borrow_mut(|editor| {
-                editor.as_mut().is_some_and(|editor| {
-                    let full = editor.keywords.len() >= MOST_KEYWORDS;
-                    if !full {
-                        editor.keywords.push(Keyword::default());
-                    }
-                    full
-                })
-            });
-            if full {
-                toast("That is as many keywords as fit");
-            } else {
-                redraw().await;
-            }
+            add_keyword().await;
         }
         return;
     };
@@ -476,18 +481,7 @@ pub async fn event(tag: Hook, event: UiEvent) {
         (Part::Both, UiEvent::Input(value)) => {
             change(index, |keyword| keyword.only_wins = value == ONLY_WINS);
         }
-        (Part::Delete, UiEvent::Press) => {
-            let left = EDITOR.with_borrow_mut(|editor| {
-                let editor = editor.as_mut()?;
-                let index = usize::try_from(index).ok()?;
-                (index < editor.keywords.len()).then(|| editor.keywords.remove(index))?;
-                Some(editor.keywords.clone())
-            });
-            if let Some(left) = left {
-                save(&left);
-                redraw().await;
-            }
-        }
+        (Part::Delete, UiEvent::Press) => delete_keyword(index).await,
         (Part::OnlyTyped | Part::NotTyped, UiEvent::Submit(typed)) => {
             if let Ok(id) = typed.trim().parse() {
                 add(index, part, id).await;

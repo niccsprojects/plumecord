@@ -30,4 +30,12 @@ Only the latest release gets fixes.
 
 Every release has a list of its files with their SHA-256, signed with an ed25519 key in minisign format. The launcher carries the public keys. It refuses files that don't match, older releases and unknown keys, and the setup goes through the same check. The secret keys are not in this repository.
 
-This protects updates, not your first download. For that one, compare the setup's SHA-256 with the one on the release page.
+GitHub builds every release since 0.1.0-beta.56 from the public code, in a run everybody can read. The maintainer tries the files and approves them before they go out. With the [GitHub CLI](https://cli.github.com) you can check that a setup comes from there.
+
+```
+gh attestation verify Plumecord-Setup.exe -R niccsprojects/plumecord
+```
+
+This shows where a file comes from, not that the code is free of mistakes.
+
+The signature protects updates, not your first download. For that one, use the line above or compare the setup's SHA-256 with the one on the release page.

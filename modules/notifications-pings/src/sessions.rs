@@ -5,12 +5,11 @@ use crate::sunbird::plugin::host::current_user;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::ui::{
-    Align, Button, ButtonStyle, Component, Decorator, Dialog, DialogSize, Glyph, GlyphArt, Input,
-    InputStyle, Mounted, Node, Piece, Rendered, Space, Stack, Text, TextStyle, UiError, decorate,
-    mount, open_dialog,
+    Align, ButtonStyle, Component, Decorator, Dialog, DialogSize, Glyph, GlyphArt, Mounted, Node,
+    Piece, Rendered, Space, TextStyle, UiError, decorate, open_dialog,
 };
 use crate::times::{self, TimeStyle};
-use crate::{FromJson as _, Hook, ToJson as _};
+use crate::{FromJson as _, Hook, ToJson as _, parts};
 
 const SAVED: &str = "sessions:";
 const SHOWN: &str = "sunbird:device:";
@@ -286,7 +285,7 @@ fn save() -> bool {
 fn rename(id: u64) -> Option<()> {
     let default = shown(id)?.default_name();
     let name = with_list(|list| list.known(id).map(|known| known.name.clone()))?;
-    match window(id, name.unwrap_or_default(), default) {
+    match window(id, name.unwrap_or_default(), &default) {
         Ok(open) => OPEN.set(Some(open)),
         Err(err) => write(
             Level::Warn,
@@ -296,61 +295,25 @@ fn rename(id: u64) -> Option<()> {
     Some(())
 }
 
-fn window(device: u64, name: String, default: String) -> Result<Open, UiError> {
-    let stack = |space, align| Stack {
-        gap: space,
-        align,
-        wrap: false,
-    };
-    let button = |tag: Hook, label: &str, style| {
-        Node::create(
-            tag.into(),
-            &Component::Button(Button {
-                label: label.to_owned(),
-                icon: None,
-                style,
-                active: false,
-                disabled: false,
-            }),
-        )
-    };
-    let root = Node::create(
-        Hook::DeviceDialog.into(),
-        &Component::Column(stack(Space::Sm, Align::Stretch)),
-    )?;
-    let heading = Text {
-        value: "New device name".to_owned(),
-        style: TextStyle::Label,
-        color: None,
-    };
-    root.insert(
-        &Node::create(Hook::DeviceDialog.into(), &Component::Text(heading))?,
-        None,
-    );
-    let input = Node::create(
-        Hook::DeviceName.into(),
-        &Component::Input(Input {
-            initial: name.clone(),
-            placeholder: default,
-            style: InputStyle::Plain,
-            multiline: false,
-        }),
-    )?;
-    let _ = mount("hint:submit", &input);
+fn window(device: u64, name: String, default: &str) -> Result<Open, UiError> {
+    let make = |tag: Hook, component| Node::create(tag.into(), &component);
+    let button = |tag, label, style| make(tag, parts::button(label, style));
+    let root = make(Hook::DeviceDialog, parts::column(Space::Sm, Align::Stretch))?;
+    let heading = parts::text("New device name", TextStyle::Label, None);
+    root.insert(&make(Hook::DeviceDialog, heading)?, None);
+    let input = make(Hook::DeviceName, parts::field(&name, default))?;
+    parts::mark(&input, "submit");
     root.insert(&input, None);
-    let line = Node::create(
-        Hook::DeviceDialog.into(),
-        &Component::Row(stack(Space::Sm, Align::Start)),
+    let line = make(
+        Hook::DeviceDialog,
+        Component::Row(parts::stack(Space::Sm, Align::Start)),
     )?;
     line.insert(
         &button(Hook::DeviceReset, "Reset Name", ButtonStyle::Ghost)?,
         None,
     );
     root.insert(&line, None);
-    let footer = Node::create(
-        Hook::DeviceDialog.into(),
-        &Component::Row(stack(Space::Sm, Align::Center)),
-    )?;
+    let footer = make(Hook::DeviceDialog, parts::row(Space::Sm, false))?;
     for (tag, label, style) in [
         (Hook::DeviceCancel, "Cancel", ButtonStyle::Secondary),
         (Hook::DeviceSave, "Save", ButtonStyle::Primary),

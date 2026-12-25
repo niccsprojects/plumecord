@@ -20,6 +20,7 @@ use plumecord_sdk::{Pacer, Status, Switchboard, Unavailable, retry_after_ms};
 use sunbird::plugin::discord::{
     Interceptor, Method, Request, RequestError, Response, Route, get, observe,
 };
+use sunbird::plugin::discord_write::intercept_responses;
 use sunbird::plugin::entities::{Body, Message};
 use sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
 use sunbird::plugin::host::{now, sleep};
@@ -94,7 +95,7 @@ enum Held {
     Switch(Switch),
     Row(Action),
     Status(Action, Vec<Subscription>),
-    Colors([Action; 2], Interceptor),
+    Colors([Action; 2], Vec<Switch>, Interceptor),
     Save(Action, Switch),
     Download(Action, Switch, Option<Switch>),
     CopyFile(transfer::CopyButton),
@@ -275,9 +276,14 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                     0,
                 )?,
             ];
+            let on_profiles = [Hook::CopyColors, Hook::CopyServerColors]
+                .into_iter()
+                .filter_map(|hook| take(&format!("profile-action-{}", u32::from(hook))).ok())
+                .collect();
             Ok(Held::Colors(
                 rows,
-                observe(
+                on_profiles,
+                intercept_responses(
                     Hook::Profile.into(),
                     &Route {
                         method: Some(Method::Get),
@@ -586,7 +592,11 @@ module! {
         }
 
         async fn setting_changed(key: String, _value: Value) {
+            let found_replies = is_on(Toggle::FindReply);
             host::report(&sync());
+            if !found_replies && is_on(Toggle::FindReply) {
+                replies::catch_up().await;
+            }
             dms::sync();
             match key.as_str() {
                 hiding::NO_BUTTON => hiding::sync_button(),
@@ -609,6 +619,9 @@ module! {
             replies::forget();
             host::report(&sync());
             dms::sync();
+            if is_on(Toggle::FindReply) {
+                replies::catch_up().await;
+            }
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
@@ -651,16 +664,25 @@ module! {
                 return;
             }
             match tag {
-                Hook::HiddenPage => return hiding::messages_page(&request, body).await,
-                Hook::MediaPage => return hiding::media_page(body).await,
-                Hook::ReplyPage => return replies::page(body),
+                Hook::HiddenPage => hiding::messages_page(&request, body).await,
+                Hook::MediaPage => hiding::media_page(body).await,
+                Hook::ReplyPage => replies::page(body),
                 _ => {}
             }
-            if let Some(user) = request.user
-                && let Some(profile) = body.json()
+        }
+
+        async fn discord_rewrite_response(
+            _tag: Hook,
+            request: Request,
+            status: u16,
+            body: &Body,
+        ) -> Option<Response> {
+            if status == 200
+                && let Some(user) = request.user
             {
-                note_profile(user, &profile);
+                note_profile(user, &body.json()?);
             }
+            None
         }
 
         fn action_visible(tag: Hook, message: &Message) -> bool {

@@ -4,6 +4,10 @@ mod actions;
 #[path = "../../../modules/privacy-shield/src/blocklog.rs"]
 mod blocklog;
 #[path = "../../../modules/expressions/src/faces.rs"]
+#[expect(
+    dead_code,
+    reason = "the module's scenarios block people and read channels"
+)]
 mod faces;
 #[path = "../../../modules/links-embeds/src/links.rs"]
 mod links;
@@ -11,6 +15,7 @@ mod links;
 #[expect(dead_code, reason = "the module's scenarios compare the pages")]
 mod local;
 #[path = "../../../modules/message-logger/src/markup.rs"]
+#[expect(dead_code, reason = "the edit diffs use the rest, see diff_rules.rs")]
 mod logger_markup;
 #[path = "../../../modules/message-logger/src/rules.rs"]
 mod logger_rules;
@@ -30,6 +35,7 @@ use logger_rules::{
 };
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use plumecord_manifest::{build_index, parse};
 use xtask::module::import_targets;
@@ -516,6 +522,9 @@ fn history_mentions_show_names() {
             Mention::Role(3),
         ]
     );
+    let saved =
+        r#"{"content":"","embeds":[{"description":"<#2>"}],"components":[{"content":"<@&3>"}]}"#;
+    assert_eq!(mentions(saved), [Mention::Channel(2), Mention::Role(3)]);
 }
 
 #[test]
@@ -1281,6 +1290,26 @@ fn only_links_without_a_preview_are_offered() {
 }
 
 #[test]
+fn a_link_with_thousands_of_brackets_is_read_in_one_go() {
+    let link = format!("https://e.example/(a){}", ")".repeat(200_000));
+    let started = Instant::now();
+    assert_eq!(bare_links(&link, &[]), ["https://e.example/(a)"]);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn marks_inside_marks_end_at_some_depth() {
+    for mark in ["|", "_", "*", "~", "[**", "**__~~||"] {
+        let text = mark.repeat(4_000 / mark.len());
+        let read = std::thread::Builder::new()
+            .stack_size(128 << 10)
+            .spawn(move || plain(&text, &Known, 0).len());
+        assert!(read.unwrap().join().is_ok(), "{mark}");
+    }
+    assert_eq!(plain("**a __b ~~c ||d *e*||~~__**", &Known, 0), "a b c d e");
+}
+
+#[test]
 fn odd_text_never_panics_the_embed_search() {
     for text in [
         "http",
@@ -1407,7 +1436,7 @@ fn an_emoji_has_one_address_and_one_name_in_its_pill() {
             };
             let mut known = Reactors::default();
             known.look(2, 1, vec![faces::Reaction::new(emoji.clone(), 1)]);
-            known.is_drawn(2);
+            known.mark_drawn(2);
             let job = known.next().unwrap();
             assert_eq!(
                 job.path,
@@ -1435,7 +1464,7 @@ fn people_come_and_go_with_their_reaction() {
     };
     assert!(!known.joined(1, &joy, 7), "nobody looked at the message");
     known.look(1, 9, Vec::new());
-    known.is_drawn(1);
+    known.mark_drawn(1);
     known.meet(7, Some("a_b"));
     known.meet(8, None);
     assert!(known.joined(1, &joy, 7));
@@ -1478,14 +1507,14 @@ fn a_reaction_is_loaded_only_while_drawn_and_only_once() {
     known.look(3, 9, vec![reaction("joy", 0)]);
     assert!(!known.has_work());
     for id in 1..=3 {
-        known.is_drawn(id);
+        known.mark_drawn(id);
     }
     assert_eq!(known.next().unwrap().message, 2);
     assert!(!known.answered(2, &joy, &[]));
     assert_eq!(known.next().unwrap().message, 1);
     known.look_away();
     assert!(!known.has_work());
-    known.is_drawn(1);
+    known.mark_drawn(1);
     for person in 10..20 {
         known.meet(person, None);
     }
@@ -1514,12 +1543,12 @@ fn a_message_with_many_different_reactions_shows_nobody() {
         1,
     ));
     known.look(1, 9, reactions.clone());
-    known.is_drawn(1);
+    known.mark_drawn(1);
     assert!(known.has_work(), "a super reaction is no other emoji");
     reactions.push(reaction("i", 1));
     known.look(2, 9, reactions);
     known.look_away();
-    known.is_drawn(2);
+    known.mark_drawn(2);
     assert!(!known.has_work());
 }
 
@@ -1562,6 +1591,8 @@ fn an_edit_time_reads_as_milliseconds() {
         ("2024-02-29T23:59:59.123000+00:00", Some(1_709_251_199_000)),
         ("2026-12-23T12:00:00+00:00", Some(1_798_027_200_000)),
         ("2026-13-23T12:00:00+00:00", None),
+        ("18446744073709551615-01-01T00:00:00+00:00", None),
+        ("50539024859478223-01-01T00:00:00+00:00", None),
         ("1969-12-31T23:59:59+00:00", None),
         ("2026-12-23", None),
         ("", None),
@@ -1583,7 +1614,7 @@ fn a_query_knows_what_it_asks_for() {
 fn a_reaction_limit_changes_what_is_looked_up() {
     let mut known = Reactors::default();
     known.look(1, 1, vec![reaction("a", 1), reaction("b", 1)]);
-    known.is_drawn(1);
+    known.mark_drawn(1);
     let few = faces::Limits {
         reactions: 1.0,
         ..faces::Limits::default()

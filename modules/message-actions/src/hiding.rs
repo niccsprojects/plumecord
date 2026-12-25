@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 
-use plumecord_sdk::AccountScope;
+use plumecord_sdk::{AccountScope, in_front};
 
 use crate::host::say_once;
 use crate::json::items;
@@ -20,8 +20,7 @@ use crate::sunbird::plugin::ui::{
     Action, Decorator, Piece, Rendered, current_place, decorate, toast,
 };
 use crate::{
-    Hook, ToJson, Toggle, dms, drawn_row, fields, history, host, in_hover_bar, is_on, message_row,
-    watch,
+    Hook, ToJson, Toggle, dms, drawn_row, fields, history, in_hover_bar, is_on, message_row, watch,
 };
 use sunbird_sdk::{Decoration, Event};
 
@@ -96,25 +95,23 @@ fn kept_key(user: u64, id: u64) -> String {
 
 fn lists<R>(work: impl FnOnce(u64, &mut Lists) -> R) -> Option<R> {
     LISTS.with_borrow_mut(|scope| {
-        scope
-            .with_front(host::account(), |user, lists| {
-                if !lists.read {
-                    lists.read = true;
-                    let saved = |key: String| {
-                        storage::get(&key)
-                            .and_then(|text| Json::parse(&text)?.text())
-                            .unwrap_or_default()
-                    };
-                    if keeps() {
-                        lists.messages = Hidden::load(MAX_HIDDEN, &saved(messages_key(user)));
-                    } else {
-                        storage::delete(&messages_key(user));
-                    }
-                    lists.media = Hidden::load(MAX_MEDIA, &saved(media_key(user)));
+        scope.with_front(current_user(), |user, lists| {
+            if !lists.read {
+                lists.read = true;
+                let saved = |key: String| {
+                    storage::get(&key)
+                        .and_then(|text| Json::parse(&text)?.text())
+                        .unwrap_or_default()
+                };
+                if keeps() {
+                    lists.messages = Hidden::load(MAX_HIDDEN, &saved(messages_key(user)));
+                } else {
+                    storage::delete(&messages_key(user));
                 }
-                work(user, lists)
-            })
-            .ok()
+                lists.media = Hidden::load(MAX_MEDIA, &saved(media_key(user)));
+            }
+            work(user, lists)
+        })
     })
 }
 
@@ -282,7 +279,7 @@ pub fn started() {
 
 fn update(spot: Spot, fields: &str) -> bool {
     let update = format!("{{{},{fields}}}", spot.head());
-    enqueue(Event::MessageUpdate.name(), &update)
+    enqueue(&in_front(Event::MessageUpdate.name()), &update)
         .inspect_err(|err| {
             write(
                 Level::Warn,
@@ -295,7 +292,10 @@ fn update(spot: Spot, fields: &str) -> bool {
 fn take_off(spots: &[Spot]) -> bool {
     let sent = match spots {
         [] => return true,
-        [spot] => enqueue(Event::MessageDelete.name(), &format!("{{{}}}", spot.head())),
+        [spot] => enqueue(
+            &in_front(Event::MessageDelete.name()),
+            &format!("{{{}}}", spot.head()),
+        ),
         [first, ..] => {
             let ids = spots
                 .iter()
@@ -306,7 +306,7 @@ fn take_off(spots: &[Spot]) -> bool {
                 .guild
                 .map_or_else(String::new, |guild| format!(",\"guild_id\":\"{guild}\""));
             enqueue(
-                Event::MessageDeleteBulk.name(),
+                &in_front(Event::MessageDeleteBulk.name()),
                 &format!(
                     "{{\"ids\":{ids},\"channel_id\":\"{}\"{guild}}}",
                     first.channel
@@ -342,7 +342,7 @@ pub fn hide_message(message: &Message) {
     let Some(spot) = spot(message) else {
         return;
     };
-    if host::account() == plumecord_sdk::Account::Unknown {
+    if current_user().is_none() {
         toast(NO_ACCOUNT);
         return;
     }

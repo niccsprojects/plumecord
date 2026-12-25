@@ -1,0 +1,2400 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Show pictures in full size, with their names and links
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/avatar_crop.rs     |   1 +
+ crates/runtime-desktop/src/builtins.rs        |   2 +-
+ crates/runtime-desktop/src/composer.rs        |  24 +-
+ crates/runtime-desktop/src/drawn.rs           | 158 +++++++
+ crates/runtime-desktop/src/favorite_media.rs  |  38 +-
+ crates/runtime-desktop/src/gpui.rs            |  23 +-
+ crates/runtime-desktop/src/image_links.rs     |  84 ++++
+ crates/runtime-desktop/src/image_names.rs     | 311 +++++++++++++
+ crates/runtime-desktop/src/lib.rs             |   4 +
+ crates/runtime-desktop/src/link_open.rs       |   9 +
+ crates/runtime-desktop/src/mosaic.rs          | 287 ++++++++++++
+ crates/runtime-desktop/src/original_images.rs | 416 ++++++++++++++++++
+ crates/runtime-desktop/src/voice_download.rs  |  13 +
+ crates/sigs/src/locate.rs                     |  60 +++
+ crates/sigs/src/locate/image_link.rs          |  52 +++
+ crates/sigs/src/locate/media_item.rs          |  25 ++
+ crates/sigs/src/locate/media_url.rs           |  51 +++
+ crates/sigs/src/locate/mosaic.rs              | 246 +++++++++++
+ crates/stand-in/Cargo.toml                    |   2 +-
+ crates/stand-in/src/leyline.rs                | 296 +++++++++++++
+ crates/stand-in/src/lib.rs                    |   2 +
+ 21 files changed, 2092 insertions(+), 12 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/drawn.rs
+ create mode 100644 crates/sigs/src/locate/image_link.rs
+ create mode 100644 crates/sigs/src/locate/media_item.rs
+ create mode 100644 crates/sigs/src/locate/media_url.rs
+ create mode 100644 crates/sigs/src/locate/mosaic.rs
+ create mode 100644 crates/stand-in/src/leyline.rs
+
+diff --git a/crates/runtime-desktop/src/avatar_crop.rs b/crates/runtime-desktop/src/avatar_crop.rs
+index fd4ef636..6daa8231 100644
+--- a/crates/runtime-desktop/src/avatar_crop.rs
++++ b/crates/runtime-desktop/src/avatar_crop.rs
+@@ -1 +1,2 @@
++pub const STEPS: std::ops::RangeInclusive<u8> = 2..=16;
+    let found = match crate::located::AVATAR_CROP.get(ix) {
+diff --git a/crates/runtime-desktop/src/builtins.rs b/crates/runtime-desktop/src/builtins.rs
+index 924fd20d..25fe7cd8 100644
+--- a/crates/runtime-desktop/src/builtins.rs
++++ b/crates/runtime-desktop/src/builtins.rs
+@@ -1815,7 +1815,7 @@ fn sent(name: &str, outcome: Outcome) -> Option<String> {
+ 
+ /// Shows `message` from a thread of its own: a toast may fall back to a
+ /// desktop notification, which isn't for Discord's UI thread to wait on.
+-fn toast_later(message: String) {
++pub fn toast_later(message: String) {
+    let shown = std::thread::Builder::new()
+       .name("sunbird-toast".to_owned())
+       .spawn(move || phoenix_runtime::toast(&message));
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index 65b5d716..cb08646e 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -1081,7 +1081,19 @@ pub mod buttons {
+       label: &str,
+       found: &clickable::Clickable,
+    ) -> RawAnyElement {
+-      clickable(cell, id, 0, &button.label, found, |_| {})
++      clickable(cell, gpui::intern_str(id), 0, label, found, |_| {})
++   }
++
++   pub fn tooltips_ready() -> bool {
++      CLICKABLE.get().is_some()
++   }
++
++   pub fn labeled(
++      cell: RawDiv,
++      id: &'static str,
++      label: &str,
++      style: impl FnOnce(&gpui::Style),
++   ) -> Option<RawAnyElement> {
+       Some(clickable(cell, id, 0, label, CLICKABLE.get()?, style))
+    }
+ 
+@@ -1117,7 +1129,16 @@ pub mod buttons {
+          IdArg::NamedInteger => id,
+       };
+       Some(clickable(cell, id, key, label, found, |_| {}))
++   }
++
++   fn clickable(
++      cell: RawDiv,
++      id: &'static str,
+       key: u64,
++      label: &str,
++      found: &clickable::Clickable,
++      style: impl FnOnce(&gpui::Style),
++   ) -> RawAnyElement {
+       type NewFn =
+          unsafe extern "C" fn(*mut u8, *const u8, usize, *mut gpui::SharedString) -> *mut u8;
+       #[repr(C)]
+@@ -1162,6 +1183,7 @@ pub mod buttons {
+          let mut div = RawDiv::zeroed();
+          ptr::copy_nonoverlapping(at, div.as_mut_ptr(), found.inner_size);
+          push_any(&mut div, &mut inner);
++         style_div(&mut div, style);
+          ptr::copy_nonoverlapping(div.as_mut_ptr(), at, found.inner_size);
+          built.put(found.tooltip, TOOLTIP_ABOVE);
+          into_any(out.as_mut_ptr(), built.as_mut_ptr());
+diff --git a/crates/runtime-desktop/src/drawn.rs b/crates/runtime-desktop/src/drawn.rs
+new file mode 100644
+index 00000000..650698bd
+--- /dev/null
++++ b/crates/runtime-desktop/src/drawn.rs
+@@ -0,0 +1,158 @@
++use std::{
++   ffi::c_void,
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++};
++
++use phoenix_sigs::locate::favorite_media::{
++   POSTER_ELEMENT_CAP,
++   PosterStar,
++};
++
++use crate::{
++   favorite_media,
++   gpui::{
++      self,
++      RawAnyElement,
++      RcFnVtbl,
++   },
++};
++
++pub type Draw = Box<dyn Fn() -> Option<RawAnyElement>>;
++
++static VTABLE: RcFnVtbl = RcFnVtbl {
++   drop_in_place: drop_draw as *const c_void,
++   ..RcFnVtbl::for_u64(call_draw as *const c_void)
++};
++
++pub unsafe fn append(node: usize, key: &str, draw: Draw) -> usize {
++   let (Some(parts), Some(alloc)) = (favorite_media::components(), gpui::allocator()) else {
++      return node;
++   };
++   unsafe { append_with(parts, alloc, node, key, draw) }
++}
++
++unsafe fn append_with(
++   parts: &PosterStar,
++   alloc: gpui::AllocOrOomFn,
++   node: usize,
++   key: &str,
++   draw: Draw,
++) -> usize {
++   let rc = gpui::rc_box(alloc, Box::new(draw));
++   unsafe { favorite_media::push_component(node, key, rc, &VTABLE, parts, alloc) }
++}
++
++pub unsafe fn component(
++   parts: &PosterStar,
++   alloc: gpui::AllocOrOomFn,
++   key: &str,
++   draw: DrawIn,
++) -> gpui::Scratch<{ POSTER_ELEMENT_CAP }> {
++   let rc = gpui::rc_box(alloc, Box::new(draw));
++   unsafe { favorite_media::component(key, rc, &VTABLE, parts, alloc) }
++}
++
++unsafe extern "C" fn drop_draw(data: *mut *mut Draw) {
++   drop(unsafe { Box::from_raw(data.read()) });
++}
++
++unsafe extern "C" fn call_draw(
++   out: *mut RawAnyElement,
++   data: *const *mut Draw,
++   _window: usize,
++   _app: usize,
++) -> *mut RawAnyElement {
++   let draw = unsafe { &*data.read() };
++   let element = panic::catch_unwind(AssertUnwindSafe(draw)).ok().flatten();
++   if let Some(element) = element.or_else(|| gpui::div_any(gpui::raw_div()?)) {
++      unsafe { out.write(element) };
++   }
++   out
++}
++
++#[cfg(test)]
++mod tests {
++   use std::rc::Rc;
++
++   use phoenix_sigs::locate::favorite_media::{
++      PosterComponent,
++      PosterContext,
++      RcDrop,
++   };
++   use stand_in::leyline;
++
++   use super::*;
++
++   fn parts() -> PosterStar {
++      PosterStar {
++         cover:        0,
++         node_new:     leyline::node_new as *const () as usize,
++         component:    PosterComponent::Id {
++            key:       leyline::shared_string as *const () as usize,
++            component: leyline::component as *const () as usize,
++            boxed:     Some(leyline::BOXED_NODE),
++         },
++         push:         leyline::component_push as *const () as usize,
++         element_size: leyline::COMPONENT_BYTES,
++         context:      PosterContext::Shared {
++            data:   0,
++            method: 0,
++            drop:   RcDrop::Full(0),
++         },
++      }
++   }
++
++   fn draw_and_drop(parts: &PosterStar, key: &str) -> (usize, Vec<String>) {
++      let held = Rc::new(());
++      let drawn = Rc::clone(&held);
++      unsafe {
++         let node = leyline::node_new();
++         assert_eq!(
++            append_with(
++               parts,
++               leyline::alloc_or_oom,
++               node,
++               key,
++               Box::new(move || {
++                  let _ = &drawn;
++                  None
++               }),
++            ),
++            node
++         );
++         let [component] = leyline::children(node)[..] else {
++            panic!("the node has one component");
++         };
++         let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
++         leyline::component_call(component, out.as_mut_ptr().cast());
++         leyline::node_drop(node);
++      }
++      (Rc::strong_count(&held), leyline::audit())
++   }
++
++   #[test]
++   fn a_component_is_dropped_the_way_discord_drops_it() {
++      for key in ["short", "plumecord-voice-download-1445566778899001122"] {
++         assert_eq!(draw_and_drop(&parts(), key), (1, Vec::new()));
++      }
++   }
++
++   #[test]
++   fn the_stand_in_catches_a_node_passed_as_its_fallback() {
++      let mut parts = parts();
++      let PosterComponent::Id { boxed, .. } = &mut parts.component else {
++         unreachable!()
++      };
++      *boxed = None;
++      let (_, faults) = draw_and_drop(&parts, "short");
++      assert!(
++         faults
++            .iter()
++            .any(|fault| fault.contains("content of tag 1 at 0xa8")),
++         "{faults:?}"
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index 6e948779..1996fdba 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -61,7 +61,7 @@ type AccessoryFn =
+    unsafe extern "C" fn(*mut u8, usize, *const u8, usize, u8, u8, u8, usize) -> *mut u8;
+ type AnimatedFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u8) -> bool;
+ type ExtensionFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> bool;
+-type RenderFn = unsafe extern "C" fn(
++pub type RenderFn = unsafe extern "C" fn(
+    usize,
+    usize,
+    *const u8,
+@@ -1075,6 +1075,31 @@ unsafe fn add_poster_star(node: usize, media: Media, found: &FavoriteMedia) -> O
+    let key = format!("sunbird-star-{:x}", key(&star.favorite.src));
+    // Discord frees the `Rc`, and drops the Star through `STAR_VTABLE`.
+    let rc = gpui::alloc_rc_u64(Box::into_raw(star) as u64)?;
++   Some(unsafe { push_component(node, &key, rc, &STAR_VTABLE, poster, gpui::allocator()?) })
++}
++
++pub fn takes_components() -> bool {
++   COVER.get().is_some() && gpui::located() && gpui::supports_push_any()
++}
++
++pub fn components() -> Option<&'static PosterStar> {
++   FOUND.get()?.poster.as_ref()
++}
++
++pub unsafe fn media_url(item: *const u8) -> Option<String> {
++   let found = FOUND.get().filter(|_| !item.is_null())?;
++   let url = unsafe { http_string(item.add(found.url)) }?;
++   std::str::from_utf8(url).ok().map(str::to_owned)
++}
++
++pub unsafe fn push_component(
++   node: usize,
++   key: &str,
++   rc: *mut gpui::RcInner,
++   vtable: &'static RcFnVtbl,
++   poster: &PosterStar,
++   alloc: gpui::AllocOrOomFn,
++) -> usize {
+    let mut element = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+    // SAFETY: the locator checked the constructors. The component takes the
+    // Rc and fallback, and the push moves the component into the cover.
+@@ -1104,6 +1129,17 @@ unsafe fn add_poster_star(node: usize, media: Media, found: &FavoriteMedia) -> O
+    }
+ }
+ 
++fn boxed_node(
++   alloc: gpui::AllocOrOomFn,
++   tag: u64,
++   node: usize,
++) -> Scratch<POSTER_ELEMENT_CAP> {
++   let mut boxed = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
++   boxed.put(0, tag);
++   boxed.put(size_of::<u64>(), gpui::alloc_box_usize(alloc, node));
++   boxed
++}
++
+ unsafe extern "C" fn drop_star(data: *mut *mut Star) {
+    // SAFETY: Discord drops the value once, the Box `add_poster_star` leaked.
+    drop(unsafe { Box::from_raw(data.read()) });
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 6efd988f..bda3b1d2 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2277,10 +2277,14 @@ pub fn argb_to_hsla(argb: u32) -> [f32; 4] {
+ 
+ /// Stores a closure's boxed capture in a host Rc. The supplied vtable must drop the Box.
+ pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
+-   let rc = alloc_rc_u64(0)?;
++   Some(rc_box(allocator()?, capture))
++}
++
++pub fn rc_box<T>(alloc: AllocOrOomFn, capture: Box<T>) -> *mut RcInner {
++   let rc = rc_in(alloc, 0);
+    // SAFETY: the newly allocated Rc has one pointer-sized, aligned data word.
+    unsafe { (&raw mut (*rc).action_id).cast::<*mut T>().write(Box::into_raw(capture)) };
+-   Some(rc)
++   rc
+ }
+ 
+ /// Allocates an `RcInner { strong: 1, weak: 1, action_id: value }` on
+@@ -2292,14 +2296,13 @@ pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
+ /// Boxes `value` on Discord's own heap, for a `Box<usize>` Discord frees.
+ #[cfg(x86_desktop)]
+ #[expect(clippy::cast_ptr_alignment, reason = "allocated with usize's alignment")]
+-pub fn alloc_box_usize(value: usize) -> Option<*mut usize> {
+-   let sym = SYMBOLS.get()?;
++pub fn alloc_box_usize(alloc: AllocOrOomFn, value: usize) -> *mut usize {
+    // SAFETY: Discord's `alloc_or_oom(align, size)`, which aborts rather than
+    // return null.
+    unsafe {
+-      let ptr = (sym.alloc_or_oom)(align_of::<usize>(), size_of::<usize>()).cast::<usize>();
++      let ptr = alloc(align_of::<usize>(), size_of::<usize>()).cast::<usize>();
+       ptr.write(value);
+-      Some(ptr)
++      ptr
+    }
+ }
+ 
+@@ -2307,11 +2310,11 @@ pub fn alloc_box_usize(value: usize) -> Option<*mut usize> {
+    clippy::cast_ptr_alignment,
+    reason = "allocated with `RcInner`'s alignment"
+ )]
+-fn rc_u64(sym: &GpuiSymbols, value: u64) -> *mut RcInner {
++fn rc_in(alloc: AllocOrOomFn, value: u64) -> *mut RcInner {
+    // SAFETY: Discord's `alloc_or_oom(align, size)`, which aborts rather than
+    // return null, for a 24-byte `RcInner` laid out like `RcBox<u64>`.
+    unsafe {
+-      let ptr = (sym.alloc_or_oom)(align_of::<RcInner>(), size_of::<RcInner>()).cast::<RcInner>();
++      let ptr = alloc(align_of::<RcInner>(), size_of::<RcInner>()).cast::<RcInner>();
+       ptr.write(RcInner {
+          strong:    1,
+          weak:      1,
+@@ -2321,6 +2324,10 @@ fn rc_u64(sym: &GpuiSymbols, value: u64) -> *mut RcInner {
+    }
+ }
+ 
++fn rc_u64(sym: &GpuiSymbols, value: u64) -> *mut RcInner {
++   rc_in(sym.alloc_or_oom, value)
++}
++
+ /// Whether `div_push_any` resolved, which every native modal needs to take
+ /// Discord's own `Modal` element as a child.
+ #[must_use]
+diff --git a/crates/runtime-desktop/src/image_links.rs b/crates/runtime-desktop/src/image_links.rs
+index 32fe45d7..2d191b0d 100644
+--- a/crates/runtime-desktop/src/image_links.rs
++++ b/crates/runtime-desktop/src/image_links.rs
+@@ -1 +1,85 @@
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++
++use crate::told::Told;
++
++type HidesFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> bool;
++
++static HIDES: OnceLock<HidesFn> = OnceLock::new();
++static KEEP: AtomicBool = AtomicBool::new(false);
++static TOLD: Told = Told::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let rule = match crate::located::IMAGE_LINK.get(ix) {
++      Ok(rule) => rule,
++      Err(err) => {
++         log::warn!("image links: {err}, Discord hides the link of a lone image");
++         return;
++      },
++   };
++   if let Some(orig) = unsafe {
++      crate::hook::<HidesFn>(
++         image,
++         rule,
++         hides_detour as *const () as usize,
++         "image links: hook failed",
++      )
++   } {
++      let _ = HIDES.set(orig);
++      log::info!("image links: hooked the lone image rule @ {rule:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   HIDES.get().is_some()
++}
++
++pub fn enable(keep: bool) {
++   if KEEP.swap(keep, Ordering::AcqRel) != keep {
++      TOLD.forget();
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++   }
++}
++
++unsafe extern "C" fn hides_detour(
++   nodes: usize,
++   node_count: usize,
++   embeds: usize,
++   embed_count: usize,
++   links: usize,
++   link_count: usize,
++) -> bool {
++   let hides = unsafe { HIDES.wait()(nodes, node_count, embeds, embed_count, links, link_count) };
++   let kept = hides && KEEP.load(Ordering::Acquire);
++   if kept && TOLD.first(0) {
++      log::info!("image links: kept a link Discord hides, told once");
++   }
++   hides && !kept
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   unsafe extern "C" fn hides(_: usize, _: usize, _: usize, _: usize, _: usize, _: usize) -> bool {
++      true
++   }
++
++   #[test]
++   fn the_link_stays_only_while_held() {
++      let _ = HIDES.set(hides);
++      let hidden = || unsafe { hides_detour(0, 1, 0, 1, 0, 0) };
++      assert!(hidden());
++      KEEP.store(true, Ordering::Release);
++      assert!(!hidden());
++      KEEP.store(false, Ordering::Release);
++      assert!(hidden());
++   }
++}
+diff --git a/crates/runtime-desktop/src/image_names.rs b/crates/runtime-desktop/src/image_names.rs
+index 138df3ac..fc1c644c 100644
+--- a/crates/runtime-desktop/src/image_names.rs
++++ b/crates/runtime-desktop/src/image_names.rs
+@@ -1 +1,312 @@
++use std::{
++   cell::OnceCell,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use serde_json::Value;
++
++use crate::{
++   composer::buttons,
++   favorite_media::RenderFn,
++   gpui,
++};
++
++const IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "avif"];
++const GIF_HOSTS: [&str; 4] = ["tenor.com", "giphy.com", "imgur.com", "klipy.com"];
++const PROXY: &str = "images-ext-";
++const PROXY_PATH: &str = "/external/";
++const POSITION_ABSOLUTE: u8 = 1;
++
++static ITEM: OnceLock<RenderFn> = OnceLock::new();
++static NAMES: AtomicBool = AtomicBool::new(false);
++static FULL: AtomicBool = AtomicBool::new(false);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let item = match crate::located::MEDIA_ITEM.get(ix) {
++      Ok(item) => item,
++      Err(err) => {
++         log::warn!("image names: {err}, images show no name");
++         return;
++      },
++   };
++   if let Some(orig) = unsafe {
++      crate::hook::<RenderFn>(
++         image,
++         item,
++         item_detour as *const () as usize,
++         "image names: hook failed",
++      )
++   } {
++      let _ = ITEM.set(orig);
++      log::info!("image names: hooked the media item @ {item:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   ITEM.get().is_some() && crate::favorite_media::takes_components() && buttons::tooltips_ready()
++}
++
++pub fn on() -> bool {
++   NAMES.load(Ordering::Acquire)
++}
++
++pub fn enable(names: bool, full: bool) {
++   let names_changed = NAMES.swap(names, Ordering::AcqRel) != names;
++   let full_changed = FULL.swap(full, Ordering::AcqRel) != full;
++   if names_changed || (names && full_changed) {
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++   }
++}
++
++fn split(url: &str) -> Option<(&str, &str)> {
++   let rest = url
++      .strip_prefix("https://")
++      .or_else(|| url.strip_prefix("http://"))?;
++   let at = rest.find('/')?;
++   Some(rest.split_at(at))
++}
++
++fn unproxied(url: &str) -> Option<String> {
++   let (host, path) = split(url)?;
++   if !(host.starts_with(PROXY) && host.ends_with(".discordapp.net")) {
++      return None;
++   }
++   let (_, source) = path.strip_prefix(PROXY_PATH)?.split_once('/')?;
++   ["https/", "http/"].into_iter().find_map(|scheme| {
++      let at = source.find(scheme)?;
++      let query = at == 0 || source[..at].starts_with('%');
++      query.then(|| {
++         format!(
++            "{}://{}",
++            scheme.trim_end_matches('/'),
++            &source[at + scheme.len()..]
++         )
++      })
++   })
++}
++
++fn plain(url: &str) -> String {
++   let url = url.split(['?', '#']).next().unwrap_or_default();
++   unproxied(url).unwrap_or_else(|| url.to_owned())
++}
++
++fn page(message: &str, picture: &str) -> Option<String> {
++   let message = serde_json::from_str::<Value>(message).ok()?;
++   let forwarded = message["message_snapshots"].as_array().into_iter().flatten();
++   std::iter::once(&message)
++      .chain(forwarded.map(|snapshot| &snapshot["message"]))
++      .filter_map(|message| message["embeds"].as_array())
++      .flatten()
++      .find(|embed| {
++         ["thumbnail", "image", "video"].iter().any(|media| {
++            ["url", "proxy_url"].iter().any(|url| {
++               embed[media][url]
++                  .as_str()
++                  .is_some_and(|url| plain(url) == picture)
++            })
++         })
++      })
++      .and_then(|embed| embed["url"].as_str())
++      .filter(|page| page.starts_with("https://") || page.starts_with("http://"))
++      .map(plain)
++}
++
++fn label(url: &str, full: bool, page: impl FnOnce(&str) -> Option<String>) -> Option<String> {
++   let url = plain(url);
++   let url = url.as_str();
++   let (host, path) = split(url)?;
++   let name = path.rsplit('/').next().filter(|name| !name.is_empty())?;
++   let extension = name.rsplit_once('.').map(|(_, extension)| extension);
++   let is =
++      |wanted: &str| extension.is_some_and(|extension| extension.eq_ignore_ascii_case(wanted));
++   let gif = GIF_HOSTS.iter().any(|gifs| {
++      host
++         .strip_suffix(gifs)
++         .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
++   });
++   if !gif && !IMAGES.iter().any(|image| is(image)) {
++      return None;
++   }
++   if gif && let Some(page) = page(url) {
++      return Some(page);
++   }
++   Some(if full { url } else { name }.to_owned())
++}
++
++fn overlay(label: &str) -> Option<gpui::RawAnyElement> {
++   buttons::labeled(gpui::raw_div()?, "plumecord-image-name", label, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, gpui::gpui_px(0.0));
++   })
++}
++
++unsafe extern "C" fn item_detour(
++   message: usize,
++   index: usize,
++   item: *const u8,
++   width: f32,
++   height: f32,
++   radius: f32,
++   a7: usize,
++   a8: u8,
++   a9: u8,
++   a10: u8,
++   a11: u8,
++   a12: u8,
++   a13: u8,
++   a14: usize,
++   a15: usize,
++   a16: u8,
++   a17: usize,
++   a18: usize,
++) -> usize {
++   let node = unsafe {
++      ITEM.wait()(
++         message, index, item, width, height, radius, a7, a8, a9, a10, a11, a12, a13, a14, a15,
++         a16, a17, a18,
++      )
++   };
++   if !NAMES.load(Ordering::Acquire) {
++      return node;
++   }
++   std::panic::catch_unwind(|| {
++      let url = unsafe { crate::favorite_media::media_url(item) }?;
++      let full = FULL.load(Ordering::Acquire);
++      label(&url, full, |_| None)?;
++      let named = OnceCell::new();
++      Some(unsafe {
++         crate::drawn::append(
++            node,
++            &format!("plumecord-image-name-{index}"),
++            Box::new(move || {
++               let named = named.get_or_init(|| {
++                  label(&url, full, |picture| {
++                     page(&crate::rows::json(message as u64)?, picture)
++                  })
++               });
++               overlay(named.as_deref()?)
++            }),
++         )
++      })
++   })
++   .ok()
++   .flatten()
++   .unwrap_or(node)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      label as label_with,
++      page,
++   };
++
++   fn label(url: &str, full: bool) -> Option<String> {
++      label_with(url, full, |_| None)
++   }
++
++   const CAT: &str = "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=6a1b&is=6a19&hm=ab12";
++
++   #[test]
++   fn an_image_shows_its_file_name() {
++      assert_eq!(label(CAT, false).as_deref(), Some("cat.png"));
++      assert_eq!(
++         label(
++            "https://media.discordapp.net/attachments/1/2/Photo.JPG",
++            false
++         )
++         .as_deref(),
++         Some("Photo.JPG")
++      );
++   }
++
++   #[test]
++   fn query_is_dropped_from_full_url() {
++      assert_eq!(
++         label(CAT, true).as_deref(),
++         Some("https://cdn.discordapp.com/attachments/1/2/cat.png")
++      );
++   }
++
++   #[test]
++   fn a_gif_sites_picture_shows_the_page_of_its_embed() {
++      const PICTURE: &str = "https://static.klipy.com/ii/1f/b2/6l0F.webp";
++      const PAGE: &str = "https://klipy.com/gifs/waving-cat";
++      let proxied = "https://images-ext-1.discordapp.net/external/aB-c/https/static.klipy.com/ii/1f/b2/6l0F.webp?format=webp";
++      let embeds = format!(
++         r#""embeds":[{{"url":"https://example.com/other","thumbnail":{{"url":"https://example.com/a.png"}}}},
++            {{"type":"gifv","url":"{PAGE}","thumbnail":{{"url":"{PICTURE}","proxy_url":"{proxied}"}},
++              "video":{{"url":"https://static.klipy.com/ii/1f/b2/6l0F.mp4"}}}}]"#
++      );
++      let own = format!("{{{embeds}}}");
++      let forward = format!(r#"{{"embeds":[],"message_snapshots":[{{"message":{{{embeds}}}}}]}}"#);
++      for message in [&own, &forward] {
++         for full in [false, true] {
++            let shown = label_with(proxied, full, |picture| page(message, picture));
++            assert_eq!(shown.as_deref(), Some(PAGE));
++         }
++      }
++      assert_eq!(page(&own, "https://static.klipy.com/another.webp"), None);
++      assert_eq!(page("not a message", PICTURE), None);
++      let named = label_with(CAT, false, |_| unreachable!("no GIF site"));
++      assert_eq!(named.as_deref(), Some("cat.png"));
++   }
++
++   #[test]
++   fn a_gif_sites_picture_without_an_embed_shows_its_name() {
++      assert_eq!(
++         label("https://cdn.discordapp.com/attachments/1/2/dance.gif", false).as_deref(),
++         Some("dance.gif")
++      );
++      for url in [
++         "https://media.tenor.com/abc/dance.png",
++         "https://i.imgur.com/abc.png",
++      ] {
++         assert_eq!(label(url, true).as_deref(), Some(url));
++         assert_eq!(label(url, false).as_deref(), url.rsplit('/').next());
++      }
++      assert_eq!(
++         label("https://nottenor.com/abc/dance.png", false).as_deref(),
++         Some("dance.png")
++      );
++   }
++
++   #[test]
++   fn a_linked_image_shows_its_own_link() {
++      assert_eq!(
++         label(
++            "https://images-ext-1.discordapp.net/external/aB-c_1/https/example.com/a/cat.webp",
++            true
++         )
++         .as_deref(),
++         Some("https://example.com/a/cat.webp")
++      );
++      assert_eq!(
++         label(
++            "https://images-ext-2.discordapp.net/external/aB/%3Fw%3D1/https/example.com/cat.webp",
++            false
++         )
++         .as_deref(),
++         Some("cat.webp")
++      );
++   }
++
++   #[test]
++   fn other_media_has_no_name() {
++      for url in [
++         "https://cdn.discordapp.com/attachments/1/2/clip.mp4",
++         "https://cdn.discordapp.com/attachments/1/2/",
++         "picked://1/cat.png",
++         "",
++      ] {
++         assert_eq!(label(url, true), None);
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 8c02ff81..78123126 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -175,9 +175,13 @@ mod message_rows;
+ #[cfg(x86_desktop)] mod message_toolbar;
+ mod modal;
+ mod node_tips;
++#[cfg(windows)]
++mod mosaic;
+ mod notices;
+ mod observers;
+ mod onboarding;
++#[cfg(windows)]
++mod original_images;
+ mod os;
+ mod pending_delete;
+ #[cfg(windows)]
+diff --git a/crates/runtime-desktop/src/link_open.rs b/crates/runtime-desktop/src/link_open.rs
+index cdb0009d..2c854886 100644
+--- a/crates/runtime-desktop/src/link_open.rs
++++ b/crates/runtime-desktop/src/link_open.rs
+@@ -1,4 +1,5 @@
+ const LONGEST_SELECTION: usize = 16_000;
++const OPENED: &str = "Opened link in native app";
+    static IN_MENU: Cell<bool> = const { Cell::new(false) };
+    static SELECTED: Cell<Option<String>> = const { Cell::new(None) };
+ pub fn menu_begins() {
+@@ -17,6 +18,14 @@ pub fn menu_selection() -> Option<String> {
+ 
+ unsafe fn lent<'text>(text: *const u8, len: usize, longest: usize) -> Option<&'text str> {
+    if text.is_null() || len == 0 || len > longest {
++   if link.is_some()
++      && !made.is_null()
++      && let Some(found) = LINK_OPEN.get()
++      // SAFETY: Discord's answer, which starts with its tag.
++      && unsafe { made.read_unaligned() } == found.open
++   {
++      let _ = catch_unwind(|| crate::builtins::toast_later(OPENED.to_owned()));
++   }
+    if IN_MENU.get() {
+       // SAFETY: Discord lends the selected text to this call.
+       SELECTED.set(unsafe { lent(text, len, LONGEST_SELECTION) }.map(str::to_owned));
+diff --git a/crates/runtime-desktop/src/mosaic.rs b/crates/runtime-desktop/src/mosaic.rs
+index d091ef7e..56ce2d7e 100644
+--- a/crates/runtime-desktop/src/mosaic.rs
++++ b/crates/runtime-desktop/src/mosaic.rs
+@@ -1,2 +1,289 @@
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
+ use phoenix_sigs::locate::mosaic::Mosaic;
++
++use crate::discord::HostAllocFn;
++
++type LayoutFn = unsafe extern "C" fn(*mut List, *const u8, *const u8, usize) -> *mut List;
++type SizeFn = unsafe fn(*const u8, *const u8) -> (f32, f32);
++type TileFn = unsafe extern "C" fn(
++   usize,
++   usize,
++   usize,
++   f32,
++   f32,
++   f32,
++   u8,
++   usize,
++   *const Corners,
++   usize,
++) -> usize;
++
++const GAP: f32 = 4.0;
++const KEEP_ASPECT: u8 = 0;
++const ALIGN: usize = align_of::<usize>();
++const MOST: usize = 64;
++
++static FOUND: OnceLock<Mosaic> = OnceLock::new();
++static LAYOUT: OnceLock<LayoutFn> = OnceLock::new();
++static TILE: OnceLock<TileFn> = OnceLock::new();
++static ONE_PER_ROW: AtomicBool = AtomicBool::new(false);
++static INLINE_VIDEO: AtomicBool = AtomicBool::new(false);
++static ROUNDED: Corners = Corners {
++   own: 0,
++   px:  [0.0; 4],
++};
++
++#[repr(C)]
++struct Corners {
++   own: u32,
++   px:  [f32; 4],
++}
++
++#[derive(Clone, Copy)]
++#[repr(C)]
++struct List {
++   cap: usize,
++   ptr: *mut u8,
++   len: usize,
++}
++
++#[repr(C)]
++struct Row {
++   cells:  List,
++   height: f32,
++   fit:    u8,
++}
++
++#[repr(C)]
++struct Cell {
++   media: List,
++   width: f32,
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let found = match crate::located::MOSAIC.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("mosaic: {err}, messages keep Discord's media grid");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   if let Some(orig) = unsafe {
++      crate::hook_sret::<LayoutFn>(
++         image,
++         found.layout,
++         layout_detour as *const () as usize,
++         "mosaic: layout hook failed",
++      )
++   } {
++      let _ = LAYOUT.set(orig);
++      log::info!("mosaic: hooked the media layout @ {:#x}", found.layout);
++   }
++   if let Some(orig) = unsafe {
++      crate::hook::<TileFn>(
++         image,
++         found.tile,
++         tile_detour as *const () as usize,
++         "mosaic: tile hook failed",
++      )
++   } {
++      let _ = TILE.set(orig);
++      log::info!("mosaic: hooked the media tile @ {:#x}", found.tile);
++   }
++}
++
++pub fn layout_ready() -> bool {
++   LAYOUT.get().is_some()
++}
++
++pub fn tile_ready() -> bool {
++   TILE.get().is_some()
++}
++
++pub fn enable(one_per_row: bool, inline_video: bool) {
++   let layout = ONE_PER_ROW.swap(one_per_row, Ordering::AcqRel) != one_per_row;
++   let tile = INLINE_VIDEO.swap(inline_video, Ordering::AcqRel) != inline_video;
++   if layout || tile {
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++   }
++}
++
++unsafe fn list<T>(alloc: HostAllocFn, items: impl ExactSizeIterator<Item = T>) -> Option<List> {
++   let len = items.len();
++   if len == 0 {
++      return Some(List {
++         cap: 0,
++         ptr: std::ptr::without_provenance_mut(ALIGN),
++         len: 0,
++      });
++   }
++   let ptr = unsafe { alloc(len * size_of::<T>(), ALIGN) };
++   if ptr.is_null() {
++      return None;
++   }
++   for (at, item) in items.enumerate() {
++      unsafe { ptr.cast::<T>().add(at).write(item) };
++   }
++   Some(List { cap: len, ptr, len })
++}
++
++fn filler(row: f32, media: f32) -> Option<f32> {
++   let rest = row - GAP - media;
++   (rest > 0.0).then_some(rest)
++}
++
++fn fitted((media, height): (f32, f32), row: f32, tallest: f32) -> (f32, f32) {
++   let scale = (row / media).min(tallest / height).min(1.0);
++   (media * scale, height * scale)
++}
++
++unsafe fn rows(alloc: HostAllocFn, width: f32, sizes: &[(f32, f32)]) -> Option<List> {
++   let usable = |px: f32| px.is_finite() && px >= 1.0;
++   if !usable(width) || !sizes.iter().all(|&(w, h)| usable(w) && usable(h)) {
++      return None;
++   }
++   let mut rows = Vec::with_capacity(sizes.len());
++   for (at, &(media, height)) in sizes.iter().enumerate() {
++      let mut cells = vec![Cell {
++         media: unsafe { list(alloc, [at].into_iter()) }?,
++         width: media,
++      }];
++      if let Some(rest) = filler(width, media) {
++         cells.push(Cell {
++            media: unsafe { list(alloc, std::iter::empty::<usize>()) }?,
++            width: rest,
++         });
++      }
++      rows.push(Row {
++         cells: unsafe { list(alloc, cells.into_iter()) }?,
++         height,
++         fit: KEEP_ASPECT,
++      });
++   }
++   unsafe { list(alloc, rows.into_iter()) }
++}
++
++unsafe fn one_per_row(args: *const u8, media: *const u8, count: usize) -> Option<List> {
++   if !(2..=MOST).contains(&count) {
++      return None;
++   }
++   let found = FOUND.get()?;
++   let alloc = crate::discord::host_allocator().0?;
++   let size = unsafe { std::mem::transmute::<usize, SizeFn>(found.size) };
++   let width = f32::from_ne_bytes(unsafe { args.add(found.width).cast::<[u8; 4]>().read() });
++   let sizes = (0..count)
++      .map(|at| unsafe { size(args, media.add(at * found.attachment)) })
++      .map(|size| fitted(size, width, found.tallest))
++      .collect::<Vec<_>>();
++   unsafe { rows(alloc, width, &sizes) }
++}
++
++unsafe extern "C" fn layout_detour(
++   out: *mut List,
++   args: *const u8,
++   media: *const u8,
++   count: usize,
++) -> *mut List {
++   if ONE_PER_ROW.load(Ordering::Acquire)
++      && let Ok(Some(rows)) =
++         std::panic::catch_unwind(|| unsafe { one_per_row(args, media, count) })
++   {
++      unsafe { out.write(rows) };
++      return out;
++   }
++   unsafe { LAYOUT.wait()(out, args, media, count) }
++}
++
++unsafe extern "C" fn tile_detour(
++   message: usize,
++   at: usize,
++   media: usize,
++   width: f32,
++   height: f32,
++   radius: f32,
++   lone: u8,
++   args: usize,
++   corners: *const Corners,
++   cx: usize,
++) -> usize {
++   let (radius, corners) = match FOUND.get() {
++      Some(found) if lone == 0 && ONE_PER_ROW.load(Ordering::Acquire) => {
++         (found.radius, &raw const ROUNDED)
++      },
++      _ => (radius, corners),
++   };
++   let lone = lone | u8::from(INLINE_VIDEO.load(Ordering::Acquire));
++   unsafe {
++      TILE.wait()(
++         message, at, media, width, height, radius, lone, args, corners, cx,
++      )
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use stand_in::leyline;
++
++   use super::*;
++
++   unsafe extern "C" fn no_memory(_: usize, _: usize) -> *mut u8 {
++      std::ptr::null_mut()
++   }
++
++   fn drawn(list: List) -> Vec<leyline::DrawnRow> {
++      let rows = unsafe { leyline::rows_draw(list.ptr, list.len) };
++      unsafe { leyline::rows_drop(list.cap, list.ptr, list.len) };
++      assert_eq!(leyline::audit(), Vec::<String>::new());
++      rows
++   }
++
++   #[test]
++   fn every_attachment_gets_its_own_row_at_its_own_size() {
++      let rows = unsafe { rows(leyline::alloc, 550.0, &[(200.0, 350.0), (550.0, 300.0)]) };
++      assert_eq!(drawn(rows.unwrap()), [
++         (350.0, KEEP_ASPECT, vec![(vec![0], 200.0), (vec![], 346.0)]),
++         (300.0, KEEP_ASPECT, vec![(vec![1], 550.0)]),
++      ]);
++   }
++
++   #[test]
++   fn discord_frees_every_row_it_is_given() {
++      for count in 2..=MOST {
++         let sizes = vec![(157.5, 350.0); count];
++         let rows = unsafe { rows(leyline::alloc, 550.0, &sizes) }.unwrap();
++         assert_eq!(drawn(rows).len(), count);
++      }
++   }
++
++   #[test]
++   fn a_raw_photo_size_is_fitted_like_a_lone_image() {
++      assert_eq!(fitted((1080.0, 2400.0), 550.0, 350.0), (157.5, 350.0));
++      assert_eq!(fitted((1920.0, 1080.0), 550.0, 350.0), (550.0, 309.375));
++      assert_eq!(fitted((157.5, 350.0), 550.0, 350.0), (157.5, 350.0));
++      assert_eq!(fitted((80.0, 40.0), 550.0, 350.0), (80.0, 40.0));
++   }
++
++   #[test]
++   fn an_unknown_size_keeps_discords_grid() {
++      for size in [(0.0, 300.0), (200.0, f32::NAN), (f32::INFINITY, 1.0)] {
++         let size = fitted(size, 550.0, 350.0);
++         assert!(unsafe { rows(leyline::alloc, 550.0, &[(200.0, 200.0), size]) }.is_none());
++      }
++      assert!(unsafe { rows(leyline::alloc, 0.0, &[(200.0, 200.0)]) }.is_none());
++      assert_eq!(leyline::audit(), Vec::<String>::new());
++   }
++
++   #[test]
++   fn no_memory_keeps_discords_grid() {
++      assert!(unsafe { rows(no_memory, 550.0, &[(200.0, 200.0)]) }.is_none());
++   }
++}
+diff --git a/crates/runtime-desktop/src/original_images.rs b/crates/runtime-desktop/src/original_images.rs
+index a057b784..f905b9b5 100644
+--- a/crates/runtime-desktop/src/original_images.rs
++++ b/crates/runtime-desktop/src/original_images.rs
+@@ -1 +1,417 @@
++use std::{
++   hash::{
++      DefaultHasher,
++      Hash as _,
++      Hasher as _,
++   },
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++
++use crate::{
++   completions::Raw,
++   told::Told,
++};
++
++type BuildFn = unsafe extern "C" fn(
++   *mut u8,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++) -> *mut u8;
++
++const PROXY: &str = "https://media.discordapp.net/";
++const PATHS: [&str; 2] = ["attachments/", "ephemeral-attachments/"];
++const SIZE_KEYS: [&str; 2] = ["width", "height"];
++const LOSSLESS: &str = "quality=lossless";
++const PREVIEW: u32 = 160;
++const MOST_PIXELS: f64 = 2000.0 * 1200.0;
++const TOLD_KEYS: [&str; 5] = ["width", "height", "format", "quality", "animated"];
++const MAX_URL: usize = 8192;
++
++static VIEWER: OnceLock<BuildFn> = OnceLock::new();
++static MESSAGE: OnceLock<BuildFn> = OnceLock::new();
++static IN_VIEWER: AtomicBool = AtomicBool::new(false);
++static IN_CHAT: AtomicBool = AtomicBool::new(false);
++static WHOLE_IN_CHAT: AtomicBool = AtomicBool::new(false);
++static TOLD: Told = Told::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let found = match crate::located::MEDIA_URL.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("original images: {err}, images load at Discord's size");
++         return;
++      },
++   };
++   for (target, detour, slot, what) in [
++      (
++         found.viewer,
++         viewer_detour as *const () as usize,
++         &VIEWER,
++         "media viewer",
++      ),
++      (
++         found.message,
++         message_detour as *const () as usize,
++         &MESSAGE,
++         "messages",
++      ),
++   ] {
++      if let Some(orig) = unsafe {
++         crate::hook_sret::<BuildFn>(
++            image,
++            target,
++            detour,
++            "original images: URL builder hook failed",
++         )
++      } {
++         let _ = slot.set(orig);
++         log::info!("original images: hooked the {what} URL builder @ {target:#x}");
++      }
++   }
++}
++
++pub fn viewer_ready() -> bool {
++   VIEWER.get().is_some()
++}
++
++pub fn chat_ready() -> bool {
++   MESSAGE.get().is_some()
++}
++
++pub fn enable(viewer: bool, chat: bool) {
++   let was = (
++      IN_VIEWER.swap(viewer, Ordering::AcqRel),
++      IN_CHAT.swap(chat, Ordering::AcqRel),
++   );
++   WHOLE_IN_CHAT.store(viewer && !chat, Ordering::Release);
++   if was != (viewer, chat) {
++      TOLD.forget();
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++   }
++}
++
++fn whole_url(url: &str, size: [u32; 2], quality: Option<&str>) -> Option<String> {
++   let [width, height] = size.map(f64::from);
++   if width * height <= 0.0 {
++      return None;
++   }
++   let scale = (width * height / MOST_PIXELS).sqrt();
++   let sides = [("width", width), ("height", height)]
++      .into_iter()
++      .filter(|_| scale > 1.0)
++      .map(|(key, side)| format!("{key}={:.0}", (side / scale).max(1.0)));
++   sized(
++      url,
++      &sides.chain(quality.map(str::to_owned)).collect::<Vec<_>>(),
++   )
++}
++
++pub fn original_url(url: &str) -> Option<String> {
++   sized(url, &[LOSSLESS.to_owned()])
++}
++
++fn sized(url: &str, asked: &[String]) -> Option<String> {
++   let rest = url.strip_prefix(PROXY)?;
++   if !PATHS.iter().any(|path| rest.starts_with(path)) {
++      return None;
++   }
++   let (base, query) = url.split_once('?')?;
++   let (query, fragment) = query
++      .split_once('#')
++      .map_or((query, None), |(query, fragment)| (query, Some(fragment)));
++   let pairs = query
++      .split('&')
++      .filter(|pair| !pair.is_empty())
++      .collect::<Vec<_>>();
++   if preview(&pairs) {
++      return None;
++   }
++   let mut kept = pairs
++      .iter()
++      .filter(|pair| !SIZE_KEYS.contains(&key(pair)))
++      .copied()
++      .collect::<Vec<_>>();
++   let animated = pairs.contains(&"animated=true");
++   let has_quality = pairs.iter().any(|pair| key(pair) == "quality");
++   kept.extend(
++      asked
++         .iter()
++         .map(String::as_str)
++         .filter(|&part| part != LOSSLESS || (!animated && !has_quality)),
++   );
++   if kept == pairs {
++      return None;
++   }
++   let mut out = base.to_owned();
++   if !kept.is_empty() {
++      out.push('?');
++      out.push_str(&kept.join("&"));
++   }
++   if let Some(fragment) = fragment {
++      out.push('#');
++      out.push_str(fragment);
++   }
++   Some(out)
++}
++
++fn preview(pairs: &[&str]) -> bool {
++   SIZE_KEYS.iter().all(|size| {
++      pairs
++         .iter()
++         .filter_map(|pair| pair.split_once('='))
++         .find(|(key, _)| key == size)
++         .and_then(|(_, side)| side.parse::<u32>().ok())
++         .is_some_and(|side| side <= PREVIEW)
++   })
++}
++
++fn key(pair: &str) -> &str {
++   pair.split_once('=').map_or(pair, |(key, _)| key)
++}
++
++fn asked(url: &str) -> String {
++   let query = url.split_once('?').map_or("", |(_, query)| query);
++   let query = query.split('#').next().unwrap_or_default();
++   let told = query
++      .split('&')
++      .filter(|pair| TOLD_KEYS.contains(&key(pair)))
++      .collect::<Vec<_>>();
++   if told.is_empty() {
++      "the stored file".to_owned()
++   } else {
++      told.join(" ")
++   }
++}
++
++fn tell(place: &str, url: &str, original: Option<&str>) {
++   let mut hasher = DefaultHasher::new();
++   (place, url).hash(&mut hasher);
++   if !TOLD.first(hasher.finish()) {
++      return;
++   }
++   let before = asked(url);
++   match original {
++      Some(original) => {
++         log::info!(
++            "original images: {place}, Discord asked for {before}, now {}",
++            asked(original)
++         );
++      },
++      None => log::info!("original images: {place}, Discord asked for {before}, left as it is"),
++   }
++}
++
++fn own_size(size: usize) -> Option<[u32; 2]> {
++   let bytes = phoenix_hook::x86::read_memory(size, 12)?;
++   let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
++   (word(0)? == 1).then_some([word(4)?, word(8)?])
++}
++
++unsafe fn rewrite(out: *mut u8, place: &str, change: impl Fn(&str) -> Option<String>) {
++   if out.is_null() {
++      return;
++   }
++   let Some(bytes) = (unsafe { out.cast::<Raw>().read_unaligned().bytes(MAX_URL) }) else {
++      return;
++   };
++   let Ok(built) = std::str::from_utf8(bytes) else {
++      return;
++   };
++   let original = change(built);
++   tell(place, built, original.as_deref());
++   let Some(url) = original else {
++      return;
++   };
++   if !unsafe { crate::builtins::replace_string(out, &url) } {
++      log::warn!("original images: Discord's allocator is not found, the URL stays");
++   }
++}
++
++#[derive(Clone, Copy)]
++enum Change {
++   Original,
++   Whole([u32; 2], Option<&'static str>),
++}
++
++macro_rules! detour {
++   ($name:ident, $orig:ident, $place:literal, $change:expr) => {
++      #[allow(clippy::too_many_arguments)]
++      unsafe extern "C" fn $name(
++         out: *mut u8,
++         a: usize,
++         b: usize,
++         c: usize,
++         d: usize,
++         e: usize,
++         f: usize,
++         g: usize,
++         h: usize,
++         i: usize,
++         j: usize,
++         k: usize,
++      ) -> *mut u8 {
++         let Some(orig) = $orig.get().copied() else {
++            return out;
++         };
++         let built = unsafe { orig(out, a, b, c, d, e, f, g, h, i, j, k) };
++         let change: fn(usize) -> Option<Change> = $change;
++         if let Some(change) = change(c) {
++            let _ = std::panic::catch_unwind(|| unsafe {
++               rewrite(out, $place, |url| {
++                  match change {
++                     Change::Original => original_url(url),
++                     Change::Whole(size, quality) => whole_url(url, size, quality),
++                  }
++               });
++            });
++         }
++         built
++      }
++   };
++}
++
++detour!(viewer_detour, VIEWER, "viewer", |_| {
++   IN_VIEWER.load(Ordering::Acquire).then_some(Change::Original)
++});
++detour!(message_detour, MESSAGE, "chat", |size| {
++   let quality = IN_CHAT.load(Ordering::Acquire).then_some(LOSSLESS);
++   (quality.is_some() || WHOLE_IN_CHAT.load(Ordering::Acquire))
++      .then(|| own_size(size).map(|size| Change::Whole(size, quality)))
++      .flatten()
++});
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      LOSSLESS,
++      asked,
++      original_url,
++      own_size,
++      whole_url,
++   };
++
++   #[test]
++   fn chat_images_get_their_own_size_up_to_a_limit() {
++      let url = "https://media.discordapp.net/attachments/1/2/cat.png?ex=1&width=400&height=300&format=webp";
++      let base = "https://media.discordapp.net/attachments/1/2/cat.png?ex=1&format=webp";
++      assert_eq!(whole_url(url, [2000, 1200], None).as_deref(), Some(base));
++      assert_eq!(
++         whole_url(url, [4000, 2400], None).unwrap(),
++         format!("{base}&width=2000&height=1200")
++      );
++      assert_eq!(
++         whole_url(url, [4000, 2400], Some(LOSSLESS)).unwrap(),
++         format!("{base}&width=2000&height=1200&{LOSSLESS}")
++      );
++      assert_eq!(
++         whole_url(url, [2000, 1200], Some(LOSSLESS)),
++         original_url(url),
++         "a smaller one is the original"
++      );
++      assert_eq!(whole_url(url, [0, 1200], None), None);
++      let small = "https://media.discordapp.net/attachments/1/2/cat.png?ex=1&width=100&height=90";
++      assert_eq!(whole_url(small, [4000, 2400], None), None);
++   }
++
++   #[test]
++   fn an_own_size_is_read_only_where_there_is_one() {
++      let read = |words: [u32; 3]| own_size(words.as_ptr().addr());
++      assert_eq!(read([1, 640, 480]), Some([640, 480]));
++      assert_eq!(read([0, 640, 480]), None);
++      assert_eq!(own_size(8), None);
++   }
++
++   #[test]
++   fn the_log_names_the_size_and_never_the_file() {
++      let url = "https://media.discordapp.net/attachments/1/2/cat.png?ex=6a1b&is=6a19&hm=ab12&width=400&height=300&format=webp";
++      assert_eq!(asked(url), "width=400 height=300 format=webp");
++      assert_eq!(
++         asked(&original_url(url).unwrap()),
++         "format=webp quality=lossless"
++      );
++      assert_eq!(
++         asked("https://cdn.discordapp.com/attachments/1/2/cat.png?ex=6a1b&hm=ab12"),
++         "the stored file"
++      );
++   }
++
++   #[test]
++   fn original_url_drops_size_and_keeps_signature() {
++      assert_eq!(
++         original_url(
++            "https://media.discordapp.net/attachments/1/2/cat.png?ex=6a1b&is=6a19&hm=ab12&width=400&height=300&format=webp"
++         )
++         .as_deref(),
++         Some(
++            "https://media.discordapp.net/attachments/1/2/cat.png?ex=6a1b&is=6a19&hm=ab12&format=webp&quality=lossless"
++         )
++      );
++   }
++
++   #[test]
++   fn small_previews_stay_small() {
++      let url = |width: u32, height: u32| {
++         format!("https://media.discordapp.net/attachments/1/2/cat.png?ex=1&format=webp&quality=lossless&width={width}&height={height}")
++      };
++      assert_eq!(original_url(&url(128, 84)), None);
++      assert_eq!(original_url(&url(160, 160)), None);
++      assert_eq!(
++         original_url(&url(2048, 100)).as_deref(),
++         Some("https://media.discordapp.net/attachments/1/2/cat.png?ex=1&format=webp&quality=lossless")
++      );
++   }
++
++   #[test]
++   fn cdn_url_is_left_alone() {
++      assert_eq!(
++         original_url("https://cdn.discordapp.com/attachments/1/2/cat.png?ex=6a1b&is=6a19&hm=ab12"),
++         None
++      );
++   }
++
++   #[test]
++   fn other_proxied_media_is_left_alone() {
++      assert_eq!(
++         original_url("https://media.discordapp.net/stickers/1.webp?size=160&width=80&height=80"),
++         None
++      );
++   }
++
++   #[test]
++   fn animated_images_keep_their_quality() {
++      assert_eq!(
++         original_url(
++            "https://media.discordapp.net/attachments/1/2/a.gif?ex=1&is=2&hm=3&format=webp&animated=true&width=200&height=100"
++         )
++         .as_deref(),
++         Some("https://media.discordapp.net/attachments/1/2/a.gif?ex=1&is=2&hm=3&format=webp&animated=true")
++      );
++   }
++
++   #[test]
++   fn url_already_at_full_quality_is_unchanged() {
++      assert_eq!(
++         original_url(
++            "https://media.discordapp.net/attachments/1/2/a.png?ex=1&is=2&hm=3&quality=lossless"
++         ),
++         None
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/voice_download.rs b/crates/runtime-desktop/src/voice_download.rs
+index b1187ef0..7afa9444 100644
+--- a/crates/runtime-desktop/src/voice_download.rs
++++ b/crates/runtime-desktop/src/voice_download.rs
+@@ -1,2 +1,15 @@
+ use phoenix_sigs::locate::voice_message::VoiceMessage;
++const ALIGN: usize = align_of::<usize>();
+    let found = match crate::located::VOICE_MESSAGE.get(ix) {
++         field.cast::<usize>().read_unaligned(),
++   if text == 0 || !text.is_multiple_of(ALIGN) || !(1..=MAX_URL).contains(&len) {
++   let bytes = phoenix_hook::x86::read_memory(text + ARC_TEXT, len)?;
++   String::from_utf8(bytes)
++      .ok()
++      .filter(|text| text.len() == len)
++      for not_a_text in [[8_usize, 40], [text.as_ptr().addr() | 1, 8], [
++         16,
++         usize::MAX,
++      ]] {
++         assert_eq!(unsafe { shared_text((&raw const not_a_text).cast()) }, None);
++      }
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index e8a32663..2ba76550 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -92,19 +92,27 @@ pub mod http;
+ #[cfg(desktop_locators)]
+ pub mod image;
+ #[cfg(desktop_locators)]
++pub mod image_link;
++#[cfg(desktop_locators)]
+ pub mod macos;
+ #[cfg(desktop_locators)]
++pub mod media_url;
++#[cfg(desktop_locators)]
+ pub mod media_viewer;
+ #[cfg(desktop_locators)]
+ pub mod message;
+ #[cfg(desktop_locators)]
+ pub mod message_clock;
+ #[cfg(desktop_locators)]
++pub mod media_item;
++#[cfg(desktop_locators)]
+ pub mod message_fade;
+ #[cfg(desktop_locators)]
+ pub mod message_toolbar;
+ #[cfg(desktop_locators)]
+ pub mod modal;
++#[cfg(desktop_locators)]
++pub mod mosaic;
+ pub mod menu;
+ #[cfg(desktop_locators)]
+ pub mod onboarding;
+@@ -2505,6 +2513,58 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "media urls",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = media_url::media_url(ix)?;
++         Ok(format!(
++            "message {}, viewer {}",
++            hookable(ix, found.message)?,
++            hookable(ix, found.viewer)?
++         ))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "message mosaic",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = mosaic::mosaic(ix)?;
++         hookable(ix, found.layout)?;
++         hookable(ix, found.tile)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "image link rule",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         hookable(ix, image_link::image_link(ix)?)
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "message media item",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         hookable(ix, media_item::media_item(ix)?)
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "clicked link",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/image_link.rs b/crates/sigs/src/locate/image_link.rs
+new file mode 100644
+index 00000000..d3c9fcca
+--- /dev/null
++++ b/crates/sigs/src/locate/image_link.rs
+@@ -0,0 +1,52 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const NAMED: &[u8] = b"[Original Message Deleted]";
++const GIFV: u32 = u32::from_le_bytes(*b"gifv");
++const IMAGE: u32 = u32::from_le_bytes(*b"imag");
++const MOST: usize = 0x200;
++
++pub fn image_link(ix: &Index<'_>) -> Found<usize> {
++   let named = ix.literal(NAMED);
++   ix.funcs(named.iter().flat_map(Func::calls))
++      .filter(|func| func.size() <= MOST && hides_lone_embed_link(&insns(ix, func)))
++      .one("image link rule")
++      .map(|func| func.start)
++}
++
++fn hides_lone_embed_link(body: &[Instruction]) -> bool {
++   let compares = |value: u32| {
++      body.iter().any(|insn| {
++         (0..insn.op_count()).any(|at| {
++            matches!(
++               insn.op_kind(at),
++               OpKind::Immediate32 | OpKind::Immediate32to64
++            ) && insn.immediate32() == value
++         })
++      })
++   };
++   let one_embed = body.iter().take(4).any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_register() == Register::R9
++         && insn.immediate(1) == 1
++   });
++   let kind = body.iter().take(8).any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == Register::R8
++   });
++   one_embed && kind && compares(GIFV) && compares(IMAGE)
++}
+diff --git a/crates/sigs/src/locate/media_item.rs b/crates/sigs/src/locate/media_item.rs
+new file mode 100644
+index 00000000..be38d1e1
+--- /dev/null
++++ b/crates/sigs/src/locate/media_item.rs
+@@ -0,0 +1,25 @@
++use super::mosaic::ITEM;
++use crate::{
++   Found,
++   index::Index,
++};
++
++const HOVER: &[u8] = b"mosaic-item-hover";
++const WORDS: usize = 18;
++
++pub fn media_item(ix: &Index<'_>) -> Found<usize> {
++   let tiles = ix.literal(ITEM);
++   let item = ix
++      .literal(HOVER)
++      .filter(|func| {
++         func
++            .callers()
++            .iter()
++            .any(|caller| tiles.iter().any(|tile| tile.start == caller.start))
++      })
++      .one("message media item")?;
++   match phoenix_hook::x86::stack_arity(ix.image, item.start)? {
++      WORDS => Ok(item.start),
++      words => Err(format!("{item:?} takes {words} arguments, not {WORDS}")),
++   }
++}
+diff --git a/crates/sigs/src/locate/media_url.rs b/crates/sigs/src/locate/media_url.rs
+new file mode 100644
+index 00000000..6f4f5f74
+--- /dev/null
++++ b/crates/sigs/src/locate/media_url.rs
+@@ -0,0 +1,51 @@
++use crate::{
++   Found,
++   index::{
++      Funcs,
++      Index,
++   },
++};
++
++const CDN: &str = "cdn.discordapp.com";
++const CDN_ALT: &str = "cdn.discord.com";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct MediaUrl {
++   pub message: usize,
++   pub viewer:  usize,
++}
++
++pub fn media_url(ix: &Index<'_>) -> Found<MediaUrl> {
++   let message = cdn_table_loaders(ix)?
++      .and(&ix.literal(b"quality=lossless"))
++      .one("message media URL builder")?;
++   let viewer = cdn_table_loaders(ix)?
++      .and(&ix.literal(b"data:image"))
++      .and(&ix.literal(b"avif"))
++      .one("viewer media URL builder")?;
++   if message.start == viewer.start {
++      return Err("one function builds both media URLs".to_owned());
++   }
++   Ok(MediaUrl {
++      message: message.start,
++      viewer:  viewer.start,
++   })
++}
++
++fn cdn_table_loaders<'ix>(ix: &'ix Index<'ix>) -> Found<Funcs<'ix>> {
++   let width = ix.image.pointer_width;
++   let alt = ix
++      .strs()
++      .iter()
++      .filter(|slot| ix.str_of(**slot) == CDN_ALT)
++      .map(|slot| slot.slot)
++      .collect::<Vec<_>>();
++   let tables = ix
++      .strs()
++      .iter()
++      .filter(|slot| ix.str_of(**slot) == CDN && alt.contains(&(slot.slot + 2 * width)))
++      .map(|slot| slot.slot)
++      .collect::<Vec<_>>();
++   let table = crate::only(tables, "CDN host table")?;
++   Ok(ix.loaders(table..table + 1))
++}
+diff --git a/crates/sigs/src/locate/mosaic.rs b/crates/sigs/src/locate/mosaic.rs
+new file mode 100644
+index 00000000..df608992
+--- /dev/null
++++ b/crates/sigs/src/locate/mosaic.rs
+@@ -0,0 +1,246 @@
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Funcs,
++      Index,
++   },
++};
++
++pub(super) const GRID: &[u8] = b"MessageMediaMosaic.module__visualMediaItemContainer__";
++pub(super) const ITEM: &[u8] = b"MessageMediaMosaicItem.module__mosaicItem__";
++const HEIGHT: u64 = 0x18;
++const KIND: u64 = 0x1C;
++const ROW: u64 = 0x20;
++const LONE: usize = 6;
++
++#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
++pub struct Mosaic {
++   pub layout:     usize,
++   pub size:       usize,
++   pub tile:       usize,
++   pub width:      usize,
++   pub attachment: usize,
++   pub radius:     f32,
++   pub tallest:    f32,
++}
++
++pub fn mosaic(ix: &Index<'_>) -> Found<Mosaic> {
++   let grid = ix.literal(GRID).one("message media grid")?;
++   let callees = || ix.funcs(grid.calls());
++   let tile = callees().and(&ix.literal(ITEM)).one("message media tile")?;
++   if !takes_lone_flag(ix, &tile) {
++      return Err(format!(
++         "{tile:?} does not take the lone flag as argument 7"
++      ));
++   }
++   let layout = callees()
++      .filter(|func| fits_first_row(ix, func))
++      .one("message media layout")?;
++   let body = insns(ix, &layout);
++   let attachment = crate::only(
++      body
++         .iter()
++         .filter(|insn| {
++            insn.mnemonic() == Mnemonic::Imul
++               && insn.op_count() == 3
++               && insn.op1_register() == Register::R9
++         })
++         .map(|insn| insn.immediate(2))
++         .collect(),
++      "attachment size",
++   )?;
++   let width = crate::only(
++      body
++         .iter()
++         .filter(|insn| insn.mnemonic() == Mnemonic::Movss && insn.op0_register() == Register::XMM3)
++         .map(Instruction::memory_displacement64)
++         .collect(),
++      "media width field",
++   )?;
++   let estimate = layout
++      .callers()
++      .filter(|func| func.start != grid.start)
++      .one("message media height")?;
++   if ![HEIGHT, ROW].iter().all(|&step| {
++      insns(ix, &estimate).iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Add
++            && insn.op0_kind() == OpKind::Register
++            && insn.op0_register() != Register::RSP
++            && insn.op1_kind() == OpKind::Immediate8to64
++            && insn.immediate(1) == step
++      })
++   }) {
++      return Err(format!("{estimate:?} does not sum 0x20-byte rows"));
++   }
++   let shared = estimate.calls();
++   let size = callees()
++      .filter(|func| {
++         func.start != layout.start
++            && shared.contains(&func.start)
++            && insns(ix, func).iter().any(|insn| {
++               insn.mnemonic() == Mnemonic::Movss && insn.memory_displacement64() == width
++            })
++      })
++      .one("lone media size")?;
++   let tallest = crate::only(
++      insns(ix, &size)
++         .iter()
++         .filter(|insn| {
++            insn.mnemonic() == Mnemonic::Movss
++               && insn.op0_register() == Register::XMM3
++               && insn.is_ip_rel_memory_operand()
++         })
++         .filter_map(|insn| usize::try_from(insn.ip_rel_memory_address()).ok())
++         .collect(),
++      "lone media height limit",
++   )?;
++   let tallest = ix
++      .image
++      .read(tallest, size_of::<f32>())
++      .and_then(|bytes| bytes.try_into().ok())
++      .map(f32::from_le_bytes)
++      .filter(|px| (100.0..2000.0).contains(px))
++      .ok_or("lone media height limit is no pixel count")?;
++   let radius = crate::only(
++      insns(ix, &grid)
++         .iter()
++         .filter(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.memory_base() == Register::RSP
++               && insn.memory_displacement64() == 0x28
++               && insn.op1_kind() == OpKind::Immediate32
++         })
++         .map(Instruction::immediate32)
++         .collect(),
++      "lone media corner radius",
++   )?;
++   Ok(Mosaic {
++      layout: layout.start,
++      size: size.start,
++      tile: tile.start,
++      width: usize::try_from(width).map_err(|err| err.to_string())?,
++      attachment: usize::try_from(attachment).map_err(|err| err.to_string())?,
++      radius: f32::from_bits(radius),
++      tallest,
++   })
++}
++
++pub(super) fn insns(ix: &Index<'_>, func: &Func<'_>) -> Vec<Instruction> {
++   ix.image
++      .read(func.start, func.size())
++      .map_or_else(Vec::new, |code| {
++         Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE)
++            .into_iter()
++            .collect()
++      })
++}
++
++pub(super) fn callee(insn: &Instruction) -> Option<usize> {
++   (insn.mnemonic() == Mnemonic::Call && insn.op0_kind() == OpKind::NearBranch64)
++      .then(|| usize::try_from(insn.near_branch_target()).ok())
++      .flatten()
++}
++
++pub(super) fn moves(insn: &Instruction, to: Register, from: Register) -> bool {
++   insn.mnemonic() == Mnemonic::Mov
++      && insn.op0_kind() == OpKind::Register
++      && insn.op1_kind() == OpKind::Register
++      && insn.op0_register() == to
++      && insn.op1_register() == from
++}
++
++pub(super) fn words(ix: &Index<'_>, func: usize, wanted: usize) -> Found<()> {
++   match phoenix_hook::x86::stack_arity(ix.image, func)? {
++      found if found == wanted => Ok(()),
++      found => {
++         Err(format!(
++            "{func:#x} reads {found} argument words, not {wanted}"
++         ))
++      },
++   }
++}
++
++pub(super) fn stack_argument(body: &[Instruction], index: usize) -> Option<u64> {
++   let pushes = body
++      .iter()
++      .take_while(|insn| insn.mnemonic() == Mnemonic::Push)
++      .count();
++   let sub = body.get(pushes)?;
++   let lea = body.get(pushes + 1)?;
++   (sub.mnemonic() == Mnemonic::Sub
++      && sub.op0_register() == Register::RSP
++      && lea.mnemonic() == Mnemonic::Lea
++      && lea.op0_register() == Register::RBP
++      && lea.memory_base() == Register::RSP)
++      .then(|| {
++         let frame = 8 * pushes as u64 + sub.immediate(1);
++         (frame + 8 * (index as u64 + 1)).checked_sub(lea.memory_displacement64())
++      })?
++}
++
++pub(super) fn naming<'ix>(ix: &'ix Index<'ix>, text: &[u8]) -> Funcs<'ix> {
++   ix.funcs(
++      ix.text(text)
++         .into_iter()
++         .flat_map(|at| ix.loads_of(at..at + 1))
++         .map(|(site, _)| site),
++   )
++}
++
++fn fits_first_row(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   insns(ix, func).iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Immediate8
++         && insn.memory_displacement64() == KIND
++         && insn.immediate8() == 3
++   })
++}
++
++fn takes_lone_flag(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   let body = insns(ix, func);
++   let Some(first) = first_argument(&body) else {
++      return false;
++   };
++   let reads = |argument: usize, mnemonic: Mnemonic, float: bool| {
++      body.iter().any(|insn| {
++         insn.mnemonic() == mnemonic
++            && insn.op0_kind() == OpKind::Register
++            && (insn.op0_register().is_xmm() || insn.op0_register().is_gpr8())
++            && insn.op0_register().is_xmm() == float
++            && insn.memory_base() == Register::RBP
++            && insn.memory_displacement64().cast_signed()
++               == first + 8 * argument.cast_signed() as i64
++      })
++   };
++   reads(LONE - 2, Mnemonic::Movss, true)
++      && reads(LONE - 1, Mnemonic::Movss, true)
++      && reads(LONE, Mnemonic::Mov, false)
++}
++
++fn first_argument(body: &[Instruction]) -> Option<i64> {
++   let frame = body
++      .iter()
++      .position(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == Register::RBP)?;
++   let moved = body[..frame].iter().try_fold(8, |moved, insn| {
++      match insn.mnemonic() {
++         Mnemonic::Push => Some(moved + 8),
++         Mnemonic::Sub if insn.op0_register() == Register::RSP => {
++            Some(moved + insn.immediate(1).cast_signed())
++         },
++         Mnemonic::Movaps | Mnemonic::Movdqa | Mnemonic::Mov => Some(moved),
++         _ => None,
++      }
++   })?;
++   Some(moved - body[frame].memory_displacement64().cast_signed())
++}
+diff --git a/crates/stand-in/Cargo.toml b/crates/stand-in/Cargo.toml
+index 0aaa8b3c..3d3e7e7c 100644
+--- a/crates/stand-in/Cargo.toml
++++ b/crates/stand-in/Cargo.toml
+@@ -6,7 +6,7 @@ license.workspace = true
+ version.workspace = true
+ 
+ [lib]
+-crate-type = [ "cdylib" ]
++crate-type = [ "cdylib", "rlib" ]
+ name       = "stand_in"
+ 
+ [dependencies]
+diff --git a/crates/stand-in/src/leyline.rs b/crates/stand-in/src/leyline.rs
+new file mode 100644
+index 00000000..211a57c9
+--- /dev/null
++++ b/crates/stand-in/src/leyline.rs
+@@ -0,0 +1,296 @@
++#![expect(
++   clippy::missing_safety_doc,
++   reason = "each stands in for a Discord function and takes its arguments"
++)]
++
++use std::{
++   alloc::Layout,
++   cell::RefCell,
++   collections::HashMap,
++   ffi::c_void,
++};
++
++pub const NODE_BYTES: usize = 0x110;
++pub const COMPONENT_BYTES: usize = 0x168;
++pub const BOXED_NODE: u64 = 5;
++
++const CONTENT: usize = 0x28;
++const CONTENT_BYTES: usize = 0x100;
++const COMPONENT_KEY: usize = 0x128;
++const WRAPPER_BYTES: usize = 0x20;
++const ROW_BYTES: usize = 0x20;
++const PLAIN_TAGS: u64 = 5;
++const INLINE_MOST: usize = 23;
++const SHARED: u8 = 0x19;
++const ABSENT: u8 = 0xFF;
++const UNWRITTEN: u8 = 0xAA;
++const TEXTS_IN_CONTENT: [usize; 5] = [0x28, 0x40, 0x78, 0x90, 0xA8];
++
++#[derive(Default)]
++struct Heap {
++   live:     HashMap<usize, (usize, usize)>,
++   faults:   Vec<String>,
++   children: HashMap<usize, Vec<usize>>,
++}
++
++thread_local! {
++   static HEAP: RefCell<Heap> = RefCell::default();
++}
++
++fn fault(what: String) {
++   HEAP.with_borrow_mut(|heap| heap.faults.push(what));
++}
++
++const unsafe fn word(at: usize) -> u64 {
++   unsafe { (at as *const u64).read_unaligned() }
++}
++
++const unsafe fn put(at: usize, value: u64) {
++   unsafe { (at as *mut u64).write_unaligned(value) };
++}
++
++fn address(value: u64) -> usize {
++   usize::try_from(value).unwrap_or(usize::MAX)
++}
++
++#[must_use]
++pub unsafe extern "C" fn alloc(size: usize, align: usize) -> *mut u8 {
++   let layout = Layout::from_size_align(size.max(1), align).unwrap();
++   let at = unsafe { std::alloc::alloc(layout) };
++   unsafe { at.write_bytes(UNWRITTEN, size) };
++   HEAP.with_borrow_mut(|heap| heap.live.insert(at.addr(), (size, align)));
++   at
++}
++
++#[must_use]
++pub unsafe extern "C" fn alloc_or_oom(align: usize, size: usize) -> *mut u8 {
++   unsafe { alloc(size, align) }
++}
++
++pub unsafe extern "C" fn dealloc(at: *mut u8, size: usize, align: usize) {
++   match HEAP.with_borrow_mut(|heap| heap.live.remove(&at.addr())) {
++      Some(had) if had == (size, align) => unsafe {
++         std::alloc::dealloc(at, Layout::from_size_align(size.max(1), align).unwrap());
++      },
++      Some(had) => fault(format!("freed {:?} as {:?}", had, (size, align))),
++      None => fault(format!("freed {size} bytes that are not live")),
++   }
++}
++
++#[must_use]
++pub fn audit() -> Vec<String> {
++   HEAP.with_borrow_mut(|heap| {
++      let mut faults = std::mem::take(&mut heap.faults);
++      let mut live = heap.live.drain().map(|(_, had)| had).collect::<Vec<_>>();
++      live.sort_unstable();
++      faults.extend(live.iter().map(|had| format!("leaked {had:?}")));
++      heap.children.clear();
++      faults
++   })
++}
++
++#[must_use]
++pub unsafe extern "C" fn node_new() -> usize {
++   const NEVER_WRITTEN: [std::ops::Range<usize>; 2] = [0xA8..0xB0, 0xF0..0xF8];
++   let node = unsafe { alloc(NODE_BYTES, 8) }.addr();
++   for at in (0..NODE_BYTES).step_by(8) {
++      if !NEVER_WRITTEN.iter().any(|range| range.contains(&at)) {
++         unsafe { put(node + at, 0) };
++      }
++   }
++   unsafe {
++      put(node, 1);
++      put(node + 8, 1);
++   }
++   node
++}
++
++pub unsafe fn node_drop(node: usize) {
++   let children = HEAP.with_borrow_mut(|heap| heap.children.remove(&node));
++   for component in children.into_iter().flatten() {
++      unsafe {
++         component_drop(component);
++         dealloc(component as *mut u8, COMPONENT_BYTES, 8);
++      }
++   }
++   unsafe { dealloc(node as *mut u8, NODE_BYTES, 8) };
++}
++
++#[must_use]
++pub unsafe fn children(node: usize) -> Vec<usize> {
++   HEAP.with_borrow(|heap| heap.children.get(&node).cloned().unwrap_or_default())
++}
++
++pub unsafe extern "C" fn shared_string(out: *mut u8, text: *const u8, len: usize) -> *mut u8 {
++   unsafe {
++      if len <= INLINE_MOST {
++         out.write(u8::try_from(len).unwrap());
++         out.add(1).copy_from_nonoverlapping(text, len);
++      } else {
++         let inner = alloc((len + 16).next_multiple_of(8), 8);
++         put(inner.addr(), 1);
++         put(inner.addr() + 8, 1);
++         inner.add(16).copy_from_nonoverlapping(text, len);
++         out.write(SHARED);
++         put(out.addr() + 8, inner.addr() as u64);
++         put(out.addr() + 16, len as u64);
++      }
++   }
++   out
++}
++
++unsafe fn shared_string_drop(at: usize, what: &str) {
++   let tag = unsafe { (at as *const u8).read() };
++   if tag < SHARED || tag == ABSENT {
++      return;
++   }
++   let (inner, len) = unsafe { (address(word(at + 8)), address(word(at + 16))) };
++   if !HEAP.with_borrow(|heap| heap.live.contains_key(&inner)) {
++      fault(format!(
++         "{what} drops a string at {inner:#x} that is no string"
++      ));
++      return;
++   }
++   let left = unsafe { word(inner) } - 1;
++   unsafe { put(inner, left) };
++   if left == 0 {
++      unsafe { dealloc(inner as *mut u8, (len + 16).next_multiple_of(8), 8) };
++   }
++}
++
++pub unsafe extern "C" fn component(
++   out: *mut u8,
++   key: *const u8,
++   rc: *mut c_void,
++   vtable: *const c_void,
++   fallback: usize,
++) -> *mut u8 {
++   let at = out.addr();
++   unsafe {
++      let wrapper = alloc(WRAPPER_BYTES, 8).addr();
++      put(wrapper, 1);
++      put(wrapper + 8, 1);
++      put(wrapper + 0x10, rc.addr() as u64);
++      put(wrapper + 0x18, vtable.addr() as u64);
++      key.copy_to_nonoverlapping(out.add(COMPONENT_KEY), 24);
++      let tag = word(fallback);
++      if tag == BOXED_NODE {
++         let boxed = address(word(fallback + 8));
++         put(at + CONTENT, tag);
++         put(at + CONTENT + 8, word(boxed));
++         dealloc(boxed as *mut u8, 8, 8);
++      } else {
++         (fallback as *const u8).copy_to_nonoverlapping(out.add(CONTENT), CONTENT_BYTES);
++      }
++      put(at, 0);
++      put(at + 8, wrapper as u64);
++      out.add(0x140).write(ABSENT);
++      put(at + 0x158, 8);
++      put(at + 0x160, 0);
++   }
++   out
++}
++
++pub unsafe extern "C" fn component_push(node: usize, component: *mut u8) -> usize {
++   let kept = unsafe { alloc(COMPONENT_BYTES, 8) };
++   unsafe { component.copy_to_nonoverlapping(kept, COMPONENT_BYTES) };
++   HEAP.with_borrow_mut(|heap| heap.children.entry(node).or_default().push(kept.addr()));
++   node
++}
++
++unsafe fn closure(component: usize) -> (usize, usize, [u64; 7]) {
++   let wrapper = address(unsafe { word(component + 8) });
++   let (rc, vtable) = unsafe { (address(word(wrapper + 0x10)), address(word(wrapper + 0x18))) };
++   (
++      wrapper,
++      rc,
++      std::array::from_fn(|at| unsafe { word(vtable + 8 * at) }),
++   )
++}
++
++pub unsafe fn component_call(component: usize, out: *mut c_void) {
++   type Call = unsafe extern "C" fn(*mut c_void, *const c_void, usize, usize) -> *mut c_void;
++   let (_, rc, vtable) = unsafe { closure(component) };
++   let call = unsafe { std::mem::transmute::<usize, Call>(address(vtable[5])) };
++   unsafe { call(out, (rc + 0x10) as *const c_void, 0, 0) };
++}
++
++unsafe fn component_drop(component: usize) {
++   type Drop = unsafe extern "C" fn(*mut c_void);
++   unsafe {
++      let (wrapper, rc, vtable) = closure(component);
++      let [drop, size, align, ..] = vtable;
++      if drop != 0 {
++         std::mem::transmute::<usize, Drop>(address(drop))((rc + 0x10) as *mut c_void);
++      }
++      let align = address(align).max(8);
++      dealloc(
++         rc as *mut u8,
++         (address(size) + 0x10).next_multiple_of(align),
++         align,
++      );
++      dealloc(wrapper as *mut u8, WRAPPER_BYTES, 8);
++      content_drop(component + CONTENT);
++      shared_string_drop(component + COMPONENT_KEY, "component key");
++   }
++}
++
++unsafe fn content_drop(content: usize) {
++   match unsafe { word(content) } {
++      BOXED_NODE => unsafe { node_drop(address(word(content + 8))) },
++      tag if tag < PLAIN_TAGS => {
++         for at in TEXTS_IN_CONTENT {
++            unsafe {
++               shared_string_drop(content + at, &format!("content of tag {tag} at {at:#x}"));
++            }
++         }
++      },
++      tag => fault(format!("content has the tag {tag}")),
++   }
++}
++
++pub type DrawnRow = (f32, u8, Vec<(Vec<usize>, f32)>);
++
++#[must_use]
++pub unsafe fn rows_draw(ptr: *const u8, len: usize) -> Vec<DrawnRow> {
++   let list = |at: usize| unsafe { (address(word(at + 8)), address(word(at + 16))) };
++   let px = |at: usize| unsafe { ((at + 0x18) as *const f32).read() };
++   (0..len)
++      .map(|row| {
++         let row = ptr.addr() + row * ROW_BYTES;
++         let (cells, count) = list(row);
++         let cells = (0..count)
++            .map(|cell| {
++               let cell = cells + cell * ROW_BYTES;
++               let (media, count) = list(cell);
++               let media = (0..count)
++                  .map(|at| address(unsafe { word(media + 8 * at) }))
++                  .collect();
++               (media, px(cell))
++            })
++            .collect();
++         (
++            px(row),
++            unsafe { ((row + 0x1C) as *const u8).read() },
++            cells,
++         )
++      })
++      .collect()
++}
++
++pub unsafe fn rows_drop(cap: usize, ptr: *mut u8, len: usize) {
++   let free = |cap: usize, at: usize, size: usize| {
++      if cap != 0 {
++         unsafe { dealloc(at as *mut u8, cap * size, 8) };
++      }
++   };
++   for row in (0..len).map(|row| ptr.addr() + row * ROW_BYTES) {
++      let [cap, cells, count] = std::array::from_fn(|at| address(unsafe { word(row + 8 * at) }));
++      for cell in (0..count).map(|cell| cells + cell * ROW_BYTES) {
++         let [cap, media, _] = std::array::from_fn(|at| address(unsafe { word(cell + 8 * at) }));
++         free(cap, media, 8);
++      }
++      free(cap, cells, ROW_BYTES);
++   }
++   free(cap, ptr.addr(), ROW_BYTES);
++}
+diff --git a/crates/stand-in/src/lib.rs b/crates/stand-in/src/lib.rs
+index ba4c0731..99fc64e7 100644
+--- a/crates/stand-in/src/lib.rs
++++ b/crates/stand-in/src/lib.rs
+@@ -8,6 +8,8 @@
+ //! signature. `stand_in_gateway_receive` plays the websocket, taking one
+ //! gateway frame `{"t": EVENT, "d": {...}}` and dispatching it.
+ 
++#[cfg(target_pointer_width = "64")] pub mod leyline;
++
+ use std::{
+    collections::VecDeque,
+    ffi::c_void,

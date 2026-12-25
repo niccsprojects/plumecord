@@ -1,0 +1,1462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Open and close the settings at once, with pages in the gear's
+ menu
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/holds.rs         |   4 +
+ crates/runtime-desktop/src/layer_fade.rs    | 137 +++++
+ crates/runtime-desktop/src/lib.rs           |   8 +
+ crates/runtime-desktop/src/settings.rs      |  18 +
+ crates/runtime-desktop/src/settings_menu.rs | 537 ++++++++++++++++++++
+ crates/sigs/src/fixed.rs                    |   9 +
+ crates/sigs/src/locate.rs                   |  34 ++
+ crates/sigs/src/locate/device_row.rs        |   1 +
+ crates/sigs/src/locate/layer_fade.rs        | 238 +++++++++
+ crates/sigs/src/locate/settings_menu.rs     | 315 ++++++++++++
+ crates/sigs/src/located.rs                  |  23 +
+ 11 files changed, 1324 insertions(+)
+ create mode 100644 crates/runtime-desktop/src/layer_fade.rs
+ create mode 100644 crates/runtime-desktop/src/settings_menu.rs
+ create mode 100644 crates/sigs/src/locate/device_row.rs
+ create mode 100644 crates/sigs/src/locate/layer_fade.rs
+ create mode 100644 crates/sigs/src/locate/settings_menu.rs
+
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index c0460600..e27684c4 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -385,6 +385,10 @@ fn apply(held: &[Held]) {
+    crate::delete_confirm::skip(held.iter().any(|entry| entry.hold == Hold::NoDeleteConfirm));
+    #[cfg(x86_desktop)]
+    crate::message_fade::enable(held.iter().any(|entry| entry.hold == Hold::NoMessageFade));
++   #[cfg(windows)]
++   crate::layer_fade::enable(on(Hold::NoLayerFade));
++   #[cfg(windows)]
++   crate::settings_menu::organize(on(Hold::OrganizeSettingsMenu));
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
+    #[cfg(any(x86_desktop, arm64_desktop))]
+diff --git a/crates/runtime-desktop/src/layer_fade.rs b/crates/runtime-desktop/src/layer_fade.rs
+new file mode 100644
+index 00000000..63044701
+--- /dev/null
++++ b/crates/runtime-desktop/src/layer_fade.rs
+@@ -0,0 +1,137 @@
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::layer_fade::{
++   MOVING,
++   OPEN,
++   VALUE,
++};
++
++type ToggledFn =
++   unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> u64;
++type MovedFn =
++   unsafe extern "C" fn(usize, usize, f32, f32, usize, usize, usize, usize, usize) -> usize;
++
++const TOGGLES: usize = 3;
++
++static TOGGLED: [OnceLock<ToggledFn>; TOGGLES] = [const { OnceLock::new() }; TOGGLES];
++static MOVED: OnceLock<MovedFn> = OnceLock::new();
++static READY: AtomicBool = AtomicBool::new(false);
++static ON: AtomicBool = AtomicBool::new(false);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::LAYER_FADE.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("layer fade: {err}, the settings keep fading");
++         return;
++      },
++   };
++   let detours: [ToggledFn; TOGGLES] = [toggled::<0>, toggled::<1>, toggled::<2>];
++   if found.toggled.len() != TOGGLES {
++      return;
++   }
++   for ((&site, detour), orig) in found.toggled.iter().zip(detours).zip(&TOGGLED) {
++      // SAFETY: runs before Discord's threads, and the locator read the nine
++      // arguments and the answer off what this calls.
++      let Some(called) = (unsafe {
++         crate::hook_call::<ToggledFn>(image, site, detour as usize, "layer fade")
++      }) else {
++         return;
++      };
++      let _ = orig.set(called);
++   }
++   for &site in &found.moved {
++      // SAFETY: as above. The locator saw that all four call the same.
++      let Some(called) = (unsafe {
++         crate::hook_call::<MovedFn>(image, site, moved as MovedFn as usize, "layer fade")
++      }) else {
++         return;
++      };
++      let _ = MOVED.set(called);
++   }
++   READY.store(true, Ordering::Release);
++   log::info!("layer fade: hooked {} calls", found.toggled.len() + found.moved.len());
++}
++
++pub fn ready() -> bool {
++   READY.load(Ordering::Acquire)
++}
++
++pub fn enable(on: bool) {
++   ON.store(on, Ordering::Release);
++}
++
++fn settled(answer: u64) -> u64 {
++   const FLAGS: u64 = !(u32::MAX as u64 | MOVING);
++   let end = if answer & OPEN == 0 {
++      0
++   } else {
++      MOVING | u64::from(1.0_f32.to_bits())
++   };
++   answer & FLAGS | end
++}
++
++unsafe extern "C" fn toggled<const SITE: usize>(
++   id: usize,
++   open: usize,
++   there: usize,
++   opens: usize,
++   closes: usize,
++   reduced: usize,
++   window: usize,
++   app: usize,
++   at: usize,
++) -> u64 {
++   let orig = *TOGGLED[SITE].wait();
++   // SAFETY: Discord's own arguments.
++   let answer = unsafe { orig(id, open, there, opens, closes, reduced, window, app, at) };
++   if ON.load(Ordering::Acquire) { settled(answer) } else { answer }
++}
++
++unsafe extern "C" fn moved(
++   out: usize,
++   id: usize,
++   from: f32,
++   to: f32,
++   how: usize,
++   reduced: usize,
++   window: usize,
++   app: usize,
++   at: usize,
++) -> usize {
++   let orig = *MOVED.wait();
++   // SAFETY: Discord's own arguments. It wrote its answer to `out`, whose value
++   // the locator saw read from there.
++   unsafe {
++      let answer = orig(out, id, from, to, how, reduced, window, app, at);
++      if ON.load(Ordering::Acquire) && out != 0 {
++         std::ptr::with_exposed_provenance_mut::<f32>(out + VALUE).write_unaligned(to);
++      }
++      answer
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const REDUCED: u64 = 1 << 48;
++   const FULL: u64 = 0x3F80_0000;
++
++   #[test]
++   fn an_animation_is_over_at_once() {
++      let halfway = u64::from(0.5_f32.to_bits());
++      assert_eq!(settled(OPEN | MOVING | halfway), OPEN | MOVING | FULL);
++      assert_eq!(settled(MOVING | halfway), 0, "a closing layer is gone");
++      assert_eq!(settled(0), 0);
++      assert_eq!(settled(REDUCED | OPEN | MOVING), REDUCED | OPEN | MOVING | FULL);
++      assert_eq!(OPEN | MOVING | FULL, 0x101_3F80_0000, "Discord's own word for at once");
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 659ba65e..9729c75f 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -239,6 +239,10 @@ mod toolbar;
+ mod unread_badge;
+ mod user_link;
+ mod user_panel;
++mod layer_fade;
++#[cfg(windows)]
++mod settings_menu;
++#[cfg(windows)]
+ mod user_settings;
+ mod vencord_import;
+ #[cfg(windows)]
+@@ -752,6 +756,10 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+    feature("gif_picker", || gif_picker::install(&image, &ix));
+    feature("user_panel", || user_panel::install(&image, &ix));
++   feature("layer_fade", || layer_fade::install(&image, &ix));
++   #[cfg(windows)]
++   feature("settings_menu", || settings_menu::install(&image, &ix));
++   #[cfg(windows)]
+    if X86_CODE {
+       views::install(&ix);
+    }
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index bde10f2e..e282af6b 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -1120,6 +1120,24 @@ unsafe extern "C" fn entry_clicked(
+    open();
+ }
+ 
++#[cfg(windows)]
++pub fn section_title() -> &'static str {
++   SECTION_TEXT.to_str().unwrap_or_default()
++}
++
++#[cfg(windows)]
++pub fn opens_pages() -> Option<[u16; 5]> {
++   let reached = crate::gpui_shortcuts::ready() && hooked() && SETTER.get().is_some();
++   let group = ROWS.get()?.group.as_ref()?;
++   reached.then_some(group.icons)
++}
++
++#[cfg(windows)]
++pub fn open_page_from_outside(tab: Tab) {
++   gpui::select_tab(tab);
++   open_from_outside();
++}
++
+ /// Shows Sunbird and has the sidebar's redraw select the Privacy page under it.
+ fn open() {
+    PENDING.store(true, Ordering::Release);
+diff --git a/crates/runtime-desktop/src/settings_menu.rs b/crates/runtime-desktop/src/settings_menu.rs
+new file mode 100644
+index 00000000..1fca530f
+--- /dev/null
++++ b/crates/runtime-desktop/src/settings_menu.rs
+@@ -0,0 +1,537 @@
++use std::{
++   ffi::c_void,
++   ops::Range,
++   ptr,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::settings_menu::{
++   ROWS,
++   SettingsMenu,
++   TITLE_TEXT,
++};
++
++use crate::{
++   discord::RawVec,
++   gpui::{
++      self,
++      RcFnVtbl,
++      Scratch,
++      Tab,
++      VecPusher,
++   },
++};
++
++type FinishFn =
++   unsafe extern "C" fn(*mut RawVec, *mut c_void, *mut c_void, *const c_void) -> *mut RawVec;
++type InsertFn = unsafe extern "C" fn(*mut c_void, *mut Text, *mut c_void, *const RcFnVtbl) -> usize;
++type NewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const Text) -> *mut u8;
++type TextFn = unsafe extern "C" fn(*mut Text, *const u8, usize) -> *mut Text;
++type EmptyFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
++type AddFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void, *const RcFnVtbl, *mut u8);
++
++type Text = [u64; 3];
++type Item = Scratch<{ phoenix_sigs::layout::SCRATCH_CAP }>;
++
++const EXPERIENCE: &[u8] = b"settings-Appearance";
++
++struct Menu {
++   found:  SettingsMenu,
++   insert: InsertFn,
++   new:    NewFn,
++   text:   TextFn,
++   push:   VecPusher,
++   /// The first word of a separator.
++   line:   u64,
++   id:     usize,
++}
++
++struct Submenus {
++   empty: EmptyFn,
++   add:   AddFn,
++}
++
++static MENU: OnceLock<Menu> = OnceLock::new();
++static SUBMENUS: OnceLock<Submenus> = OnceLock::new();
++static ORGANIZED: AtomicBool = AtomicBool::new(false);
++static FINISH: OnceLock<FinishFn> = OnceLock::new();
++static MISSED: AtomicBool = AtomicBool::new(false);
++
++static CLICK: RcFnVtbl = RcFnVtbl {
++   drop_in_place: ptr::null(),
++   size:          size_of::<u64>(),
++   align:         align_of::<u64>(),
++   call_once:     clicked as *const c_void,
++   call_mut:      clicked as *const c_void,
++   call:          clicked as *const c_void,
++   extra:         ptr::null(),
++};
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   if let Err(err) = hook(image, ix) {
++      log::warn!("settings menu: {err}, Plumecord's pages stay out of it");
++      return;
++   }
++   match submenus(image, ix) {
++      Ok(found) => {
++         let _ = SUBMENUS.set(found);
++      },
++      Err(err) => log::warn!("settings menu: {err}, its groups stay open"),
++   }
++}
++
++pub fn organizes() -> bool {
++   MENU.get().is_some() && SUBMENUS.get().is_some()
++}
++
++pub fn organize(on: bool) {
++   ORGANIZED.store(on, Ordering::Release);
++}
++
++fn submenus(
++   image: &Image<'static>,
++   ix: &crate::located::LazyIndex<'_>,
++) -> Result<Submenus, String> {
++   let found = crate::located::SETTINGS_SUBMENUS.get(ix)?;
++   crate::arity::takes(image, found.empty, 1)?;
++   crate::arity::takes(image, found.add, 5)?;
++   // SAFETY: the locator found both as functions of these shapes.
++   Ok(unsafe {
++      Submenus {
++         empty: std::mem::transmute::<usize, EmptyFn>(found.empty),
++         add:   std::mem::transmute::<usize, AddFn>(found.add),
++      }
++   })
++}
++
++fn hook(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> Result<(), String> {
++   let found = crate::located::SETTINGS_MENU.get(ix)?;
++   let items = found.items;
++   if items.size > size_of::<Item>() {
++      return Err(format!("its rows are {:#x} bytes", items.size));
++   }
++   let line = items.style.separator.ok_or("it has no separator")?;
++   for (callee, words) in [(found.insert, 4), (items.new, 4), (items.text, 3)] {
++      crate::arity::takes(image, callee, words)?;
++   }
++   // SAFETY: the locator found all three as functions of these shapes, and the
++   // push of this `Vec`.
++   let (insert, new, text, push) = unsafe {
++      (
++         std::mem::transmute::<usize, InsertFn>(found.insert),
++         std::mem::transmute::<usize, NewFn>(items.new),
++         std::mem::transmute::<usize, TextFn>(items.text),
++         VecPusher::new(items.push),
++      )
++   };
++   let id = id_offset(new, text, items.size).ok_or("its rows have no id")?;
++   // SAFETY: runs before Discord's threads, and the locator read the arguments
++   // off the call and what it calls.
++   let finish = unsafe {
++      crate::hook_call::<FinishFn>(image, found.finish, finished as FinishFn as usize, "settings menu")
++   }
++   .ok_or("it isn't hooked")?;
++   let _ = FINISH.set(finish);
++   let _ = MENU.set(Menu {
++      found,
++      insert,
++      new,
++      text,
++      push,
++      line,
++      id,
++   });
++   log::info!("settings menu: hooked @ {:#x}", found.finish);
++   Ok(())
++}
++
++fn id_offset(new: NewFn, text: TextFn, size: usize) -> Option<usize> {
++   let mut label: Text = [0; 3];
++   let mut item = Item::zeroed();
++   // SAFETY: both texts stay inline, so the row owns nothing to free, and
++   // `size` was checked against `Item`.
++   unsafe {
++      text(&raw mut label, "".as_ptr(), 0);
++      new(item.as_mut_ptr(), EXPERIENCE.as_ptr(), EXPERIENCE.len(), &raw const label);
++   }
++   item.bytes()[..size]
++      .windows(EXPERIENCE.len() + 1)
++      .position(|window| inline(window) == Some(EXPERIENCE))
++}
++
++fn inline(bytes: &[u8]) -> Option<&[u8]> {
++   let (&len, text) = bytes.split_first()?;
++   (len < 0x18).then(|| text.get(..usize::from(len)))?
++}
++
++unsafe extern "C" fn finished(
++   out: *mut RawVec,
++   rows: *mut c_void,
++   app: *mut c_void,
++   about: *const c_void,
++) -> *mut RawVec {
++   phoenix_runtime::guard_around!(
++      "settings_menu::finished",
++      FINISH.get().map_or(out, |finish| unsafe { finish(out, rows, app, about) }),
++      |kept| {
++         let finish = *FINISH.wait();
++         // SAFETY: Discord's own arguments. Its rows are in `out` afterwards.
++         let answer = kept.keep(unsafe { finish(out, rows, app, about) });
++         if let Some(menu) = MENU.get()
++            && !out.is_null()
++         {
++            // SAFETY: `out` holds the finished rows, and only this thread has
++            // them.
++            unsafe {
++               add_pages(menu, out);
++               if ORGANIZED.load(Ordering::Acquire)
++                  && let Some(submenus) = SUBMENUS.get()
++               {
++                  close_groups(menu, submenus, out);
++               }
++            }
++         }
++         answer
++      }
++   )
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Row<'a> {
++   Separator,
++   Title,
++   Item(Option<&'a [u8]>),
++}
++
++fn place(rows: &[Row<'_>]) -> Option<Result<usize, &'static str>> {
++   rows.contains(&Row::Title).then(|| {
++      let after = rows
++         .iter()
++         .position(|row| *row == Row::Item(Some(EXPERIENCE)))
++         .ok_or("Discord lists no Appearance page")?;
++      Ok(rows[after..]
++         .iter()
++         .position(|row| *row == Row::Separator)
++         .map_or(rows.len(), |next| after + next))
++   })
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Part {
++   Kept(usize),
++   Group { title: usize, rows: Range<usize> },
++}
++
++fn parts(rows: &[Row<'_>]) -> Vec<Part> {
++   let mut parts = Vec::new();
++   let mut at = 0;
++   while at < rows.len() {
++      let titled = |title: usize| {
++         let first = title + 1;
++         let len = rows[first..]
++            .iter()
++            .take_while(|row| matches!(row, Row::Item(_)))
++            .count();
++         (rows[title] == Row::Title && len > 0).then_some(first..first + len)
++      };
++      if let Some(rows) = titled(at) {
++         at = rows.end;
++         parts.push(Part::Group {
++            title: rows.start - 1,
++            rows,
++         });
++         continue;
++      }
++      let between = rows[at] == Row::Separator
++         && matches!(parts.last(), Some(Part::Group { .. }))
++         && at + 1 < rows.len()
++         && titled(at + 1).is_some();
++      if !between {
++         parts.push(Part::Kept(at));
++      }
++      at += 1;
++   }
++   parts
++}
++
++/// # Safety
++///
++/// As for [`add_pages`].
++unsafe fn close_groups(menu: &Menu, submenus: &Submenus, out: *mut RawVec) {
++   let size = menu.found.items.size;
++   // SAFETY: the caller's.
++   let mut old = unsafe { std::slice::from_raw_parts((*out).ptr, (*out).len * size) }.to_vec();
++   let kinds = old.chunks_exact(size).map(|item| menu.row(item)).collect::<Vec<_>>();
++   let parts = parts(&kinds);
++   if !parts.iter().any(|part| matches!(part, Part::Group { .. })) {
++      return;
++   }
++   // SAFETY: `old` owns the rows from here on, and each is moved out of it
++   // once: into the menu, into the rows a group opens, or, of a title, its
++   // text into the row that opens them. A separator left out owns nothing.
++   unsafe { (*out).len = 0 };
++   for (nth, part) in parts.into_iter().enumerate() {
++      match part {
++         Part::Kept(at) => {
++            // SAFETY: as above.
++            unsafe { menu.push.push(out.cast(), old[at * size..].as_mut_ptr()) };
++         },
++         Part::Group { title, rows } => {
++            let id = format!("plumecord-group-{nth}");
++            let mut opened = Scratch::<ROWS>::zeroed();
++            let mut row = Item::zeroed();
++            // SAFETY: as above. `empty` fills `opened`, whose `Vec` comes
++            // first, `new` the row, which `hook` checked fits, and `add` takes
++            // both. No click of its own is what Discord gives such rows too.
++            unsafe {
++               (submenus.empty)(opened.as_mut_ptr());
++               for at in rows {
++                  menu.push.push(
++                     opened.as_mut_ptr().cast(),
++                     old[at * size..].as_mut_ptr(),
++                  );
++               }
++               let mut text: Text = [0; 3];
++               ptr::copy_nonoverlapping(
++                  old[title * size + TITLE_TEXT..].as_ptr(),
++                  (&raw mut text).cast::<u8>(),
++                  size_of::<Text>(),
++               );
++               (menu.new)(row.as_mut_ptr(), id.as_ptr(), id.len(), &raw const text);
++               (submenus.add)(
++                  out.cast(),
++                  row.as_mut_ptr(),
++                  ptr::null_mut(),
++                  ptr::null(),
++                  opened.as_mut_ptr(),
++               );
++            }
++         },
++      }
++   }
++}
++
++impl Menu {
++   fn row<'a>(&self, item: &'a [u8]) -> Row<'a> {
++      let kind = item
++         .first_chunk::<8>()
++         .map_or(0, |word| u64::from_ne_bytes(*word));
++      if kind == self.line {
++         Row::Separator
++      } else if kind == self.found.title {
++         Row::Title
++      } else {
++         Row::Item(item.get(self.id..).and_then(inline))
++      }
++   }
++
++   fn text(&self, text: &str) -> Text {
++      let mut out: Text = [0; 3];
++      // SAFETY: `text` copies the bytes into `out`.
++      unsafe { (self.text)(&raw mut out, text.as_ptr(), text.len()) };
++      out
++   }
++
++   fn titled(&self, text: &str) -> Item {
++      let mut item = Item::zeroed();
++      item.put(0, self.found.title);
++      item.put(TITLE_TEXT, self.text(text));
++      item
++   }
++
++   fn page(&self, tab: Tab, icon: u16) -> Item {
++      let label = self.text(tab.title());
++      let mut item = Item::zeroed();
++      // SAFETY: `new` fills the row, which `hook` checked fits, and takes the
++      // label.
++      unsafe {
++         (self.new)(item.as_mut_ptr(), tab.id().as_ptr(), tab.id().len(), &raw const label);
++      }
++      if let Some(at) = self.found.items.style.icon {
++         item.put(at, icon);
++      }
++      item
++   }
++}
++
++/// # Safety
++///
++/// `out` is what [`SettingsMenu::finish`] filled, not handed on yet.
++unsafe fn add_pages(menu: &Menu, out: *mut RawVec) {
++   let size = menu.found.items.size;
++   // SAFETY: the caller's.
++   let (rows, len) = unsafe {
++      let RawVec { ptr, len, .. } = &*out;
++      (std::slice::from_raw_parts(*ptr, *len * size), *len)
++   };
++   let kinds = rows.chunks_exact(size).map(|item| menu.row(item)).collect::<Vec<_>>();
++   let at = match place(&kinds) {
++      None => return,
++      Some(Ok(at)) => at,
++      Some(Err(err)) => return missed(err),
++   };
++   let Some(icons) = crate::settings::opens_pages() else {
++      return missed("a click could not open its page");
++   };
++   let clicks = Tab::ALL.map(|tab| gpui::alloc_rc_u64(tab as u64));
++   if clicks.contains(&None) {
++      return missed("a click has no memory");
++   }
++
++   let mut line = Item::zeroed();
++   line.put(0, menu.line);
++   let mut group = vec![line, menu.titled(crate::settings::section_title())];
++   group.extend(Tab::ALL.into_iter().zip(icons).map(|(tab, icon)| menu.page(tab, icon)));
++   let added = group.len();
++   for (tab, click) in Tab::ALL.into_iter().zip(clicks) {
++      let mut id = menu.text(tab.id());
++      // SAFETY: the map of clicks in the finished rows, which takes the id and
++      // the `Rc`. Discord has no row with this id, so none comes back.
++      unsafe {
++         (menu.insert)(
++            out.byte_add(menu.found.clicks).cast(),
++            &raw mut id,
++            click.unwrap_or(ptr::null_mut()).cast(),
++            &raw const CLICK,
++         );
++      }
++   }
++   // SAFETY: each push moves one row into the `Vec`, which then holds `added`
++   // more, and turning them moves whole rows within it.
++   unsafe {
++      for item in &mut group {
++         menu.push.push(out.cast(), item.as_mut_ptr());
++      }
++      let RawVec { ptr, len: now, .. } = &*out;
++      debug_assert_eq!(*now, len + added);
++      std::slice::from_raw_parts_mut(*ptr, *now * size)[at * size..].rotate_right(added * size);
++   }
++}
++
++fn missed(why: &str) {
++   if !MISSED.swap(true, Ordering::AcqRel) {
++      log::warn!("settings menu: {why}, Plumecord's pages stay out of it");
++   }
++}
++
++fn page(value: u64) -> Option<Tab> {
++   Tab::ALL.into_iter().find(|tab| *tab as u64 == value)
++}
++
++unsafe extern "C" fn clicked(value: *const u64, _app: *mut c_void) {
++   phoenix_runtime::guard!("settings_menu::clicked", (), {
++      // SAFETY: the value `alloc_rc_u64` put in the `Rc` this is called for.
++      if let Some(tab) = (!value.is_null())
++         .then(|| page(unsafe { value.read() }))
++         .flatten()
++      {
++         crate::settings::open_page_from_outside(tab);
++      }
++   });
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const APPEARANCE: Row<'_> = Row::Item(Some(EXPERIENCE));
++   const OTHER: Row<'_> = Row::Item(Some(b"settings-Voice"));
++   const LONG: Row<'_> = Row::Item(None);
++
++   #[test]
++   fn the_group_follows_experience_as_in_the_settings() {
++      use Row::{
++         Separator,
++         Title,
++      };
++      let menu = [
++         OTHER, Separator, Title, OTHER, Separator, Title, OTHER, APPEARANCE, OTHER, Separator, Title,
++         LONG, Separator, OTHER,
++      ];
++      assert_eq!(place(&menu), Some(Ok(9)));
++      assert_eq!(place(&menu[..9]), Some(Ok(9)), "the last group");
++   }
++
++   #[test]
++   fn a_menu_without_its_groups_is_left_alone() {
++      assert_eq!(place(&[]), None);
++      assert_eq!(place(&[APPEARANCE]), None, "the page whose submenu opens");
++      assert!(matches!(place(&[Row::Separator, Row::Title, OTHER]), Some(Err(_))));
++   }
++
++   #[test]
++   fn each_titled_group_is_behind_one_row() {
++      use Row::{
++         Separator,
++         Title,
++      };
++      let menu = [
++         Separator, OTHER, Separator, Title, OTHER, LONG, Separator, Title, OTHER, Separator, OTHER,
++      ];
++      assert_eq!(parts(&menu), [
++         Part::Kept(0),
++         Part::Kept(1),
++         Part::Kept(2),
++         Part::Group { title: 3, rows: 4..6 },
++         Part::Group { title: 7, rows: 8..9 },
++         Part::Kept(9),
++         Part::Kept(10),
++      ]);
++   }
++
++   #[test]
++   fn no_row_is_lost_or_there_twice() {
++      use Row::{
++         Separator,
++         Title,
++      };
++      let kinds = [Separator, Title, OTHER];
++      for seed in 0..3_usize.pow(8) {
++         let menu = (0..8)
++            .map(|at| kinds[seed / 3_usize.pow(at) % 3])
++            .collect::<Vec<_>>();
++         let mut seen = parts(&menu)
++            .into_iter()
++            .flat_map(|part| match part {
++               Part::Kept(at) => vec![at],
++               Part::Group { title, rows } => std::iter::once(title).chain(rows).collect(),
++            })
++            .collect::<Vec<_>>();
++         assert!(seen.is_sorted(), "{menu:?} keeps its order");
++         let left_out = (0..8)
++            .filter(|at| menu[*at] == Separator && !seen.contains(at))
++            .collect::<Vec<_>>();
++         seen.extend(left_out);
++         seen.sort_unstable();
++         assert_eq!(seen, (0..8).collect::<Vec<_>>(), "{menu:?}");
++      }
++   }
++
++   #[test]
++   fn every_row_opens_its_own_page() {
++      for tab in Tab::ALL {
++         assert_eq!(page(tab as u64), Some(tab));
++      }
++      assert_eq!(page(Tab::ALL.len() as u64), None);
++      let ids = Tab::ALL.map(Tab::id);
++      for (at, id) in ids.iter().enumerate() {
++         assert!(id.len() < 0x18, "{id} stays inline");
++         assert!(!id.contains('/'), "{id} would be cut at a slash");
++         assert!(!ids[..at].contains(id), "{id} is there twice");
++      }
++   }
++
++   #[test]
++   fn an_id_is_read_only_where_it_is_inline() {
++      assert_eq!(inline(b"\x02abc"), Some(&b"ab"[..]));
++      assert_eq!(inline(b"\x18abc"), None, "a pointer");
++      assert_eq!(inline(b"\x05abc"), None, "cut off");
++   }
++}
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index 365a7f54..28fba940 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -1 +1,10 @@
++   &all(
++      "layer fade",
++      "sigs/src/locate/layer_fade.rs",
++      [("VALUE", 0x20)],
++   ),
++   &all("settings menu", "sigs/src/locate/settings_menu.rs", [
++      ("ROWS", 0xD8),
++      ("TITLE_TEXT", 0x08),
++   ]),
+       ("clients.rs", &["PROBE_SIGHTINGS", "STORE_DATA"]),
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 3a304cd7..92604c71 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -135,6 +135,10 @@ pub mod typed_count;
+ pub mod user_link;
+ #[cfg(desktop_locators)]
+ pub mod user_panel;
++pub mod layer_fade;
++#[cfg(desktop_locators)]
++pub mod settings_menu;
++#[cfg(desktop_locators)]
+ pub mod vec_push;
+ #[cfg(desktop_locators)]
+ pub mod video;
+@@ -1808,6 +1812,36 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| settings::settings_layer(ix).map(|func| format!("{func:#x}")),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "layer fade",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let host = settings::settings_layer(ix)?;
++         layer_fade::layer_fade(ix, host).map(|found| format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "settings menu",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let item = menu::message_context_menu(ix)?.layout.size;
++         let items = menu::target_menus(ix, item)?
++            .guild?
++            .items
++            .ok_or("the server menu has rows of another kind")?;
++         let menu = settings_menu::settings_menu(ix, items)?;
++         let submenus = settings_menu::settings_submenus(ix, &menu)?;
++         Ok(format!("{menu:x?} {submenus:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "composer row",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/device_row.rs b/crates/sigs/src/locate/device_row.rs
+new file mode 100644
+index 00000000..7a12000e
+--- /dev/null
++++ b/crates/sigs/src/locate/device_row.rs
+@@ -0,0 +1 @@
++pub(super) fn calls(body: &[Instruction]) -> Vec<(u64, usize)> {
+diff --git a/crates/sigs/src/locate/layer_fade.rs b/crates/sigs/src/locate/layer_fade.rs
+new file mode 100644
+index 00000000..e53980ae
+--- /dev/null
++++ b/crates/sigs/src/locate/layer_fade.rs
+@@ -0,0 +1,238 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++   only,
++};
++
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct LayerFade {
++   pub toggled: Vec<usize>,
++   pub moved:   Vec<usize>,
++}
++
++pub const MOVING: u64 = 1 << 32;
++pub const OPEN: u64 = 1 << 40;
++pub const VALUE: usize = 0x20;
++const ARGS: usize = 9;
++
++const SCRIM: &[u8] = b"modal-layer-scrim";
++const CARD: &[u8] = b"modal-layer-card";
++const APPEAR: &[u8] = b"layer-appear";
++const PAGE: &[u8] = b"standard-sidebar-view-fade";
++const UNDER: &[u8] = b"layer-under";
++const BASE: &[u8] = b"base-layer-under";
++
++pub fn layer_fade(ix: &Index<'_>, host: usize) -> Found<LayerFade> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the layers' fades are only known on Windows".to_owned());
++   }
++   let host = ix.func(host)?;
++   if !ix.literal(SCRIM).iter().any(|func| func.start == host.start) {
++      return Err(format!("{host:?} draws no scrim"));
++   }
++   let part = |name: &[u8], what: &str| {
++      ix.funcs(host.calls())
++         .and(&ix.literal(name))
++         .one(what)
++   };
++   let mut toggled = Vec::new();
++   let mut animated = Vec::new();
++   for (func, name) in [
++      (ix.func(host.start)?, SCRIM),
++      (part(CARD, "layer card")?, CARD),
++      (part(APPEAR, "layer appearing")?, APPEAR),
++   ] {
++      let (site, helper) = call_with(ix, &func, name)?;
++      toggled.push(site);
++      animated.push(packs(ix, helper)?);
++   }
++   let animated = only(animated, "layer animation")?;
++   if let Some(args) = super::stack_arity(ix, &ix.func(animated)?)
++      && args != ARGS
++   {
++      return Err(format!("{animated:#x} takes {args} arguments"));
++   }
++
++   let mut moved = Vec::new();
++   let base = ix.literal(BASE);
++   if base.iter().count() != 2 {
++      return Err(format!("{} places fade under a layer", base.iter().count()));
++   }
++   for (func, name) in [(&host, PAGE), (&host, UNDER)]
++      .into_iter()
++      .chain(base.iter().map(|func| (func, BASE)))
++   {
++      let (site, callee) = call_with(ix, func, name)?;
++      if callee != animated || !reads_value(&insns(ix, func), site) {
++         return Err(format!("the call at {site:#x} fades in another way"));
++      }
++      moved.push(site);
++   }
++   Ok(LayerFade { toggled, moved })
++}
++
++fn call_with(ix: &Index<'_>, func: &Func<'_>, name: &[u8]) -> Found<(usize, usize)> {
++   let texts = ix.text(name);
++   let body = insns(ix, func);
++   let loads = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && usize::try_from(insn.ip_rel_memory_address()).is_ok_and(|at| texts.contains(&at))
++      })
++      .map(|(at, _)| at)
++      .collect::<Vec<_>>();
++   let load = only(loads, "layer animation's name")?;
++   body[load..]
++      .iter()
++      .find(|insn| insn.mnemonic() == Mnemonic::Call)
++      .filter(|insn| insn.op0_kind() == OpKind::NearBranch64)
++      .and_then(|insn| {
++         Some((
++            usize::try_from(insn.ip()).ok()?,
++            usize::try_from(insn.near_branch_target()).ok()?,
++         ))
++      })
++      .ok_or_else(|| format!("{func:?} calls nothing with an animation's name"))
++}
++
++fn packs(ix: &Index<'_>, helper: usize) -> Found<usize> {
++   let func = ix.func(helper)?;
++   let args = super::stack_arity(ix, &func);
++   let body = insns(ix, &func);
++   let calls = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Call && insn.op0_kind() == OpKind::NearBranch64
++      })
++      .collect::<Vec<_>>();
++   let &[_, (at, animated)] = &calls[..] else {
++      return Err(format!("{helper:#x} makes {} calls", calls.len()));
++   };
++   if args != Some(ARGS) || !packed(&body[at..]) || !reads_value(&body, address(animated)) {
++      return Err(format!("{helper:#x} answers in another way"));
++   }
++   usize::try_from(animated.near_branch_target()).map_err(|err| err.to_string())
++}
++
++fn address(insn: &Instruction) -> usize {
++   usize::try_from(insn.ip()).unwrap_or_default()
++}
++
++fn packed(body: &[Instruction]) -> bool {
++   let shifts = body
++      .iter()
++      .filter(|insn| insn.mnemonic() == Mnemonic::Shl)
++      .map(|insn| insn.try_immediate(1).unwrap_or_default())
++      .collect::<Vec<_>>();
++   shifts == [32, 40, 48]
++      && body
++         .iter()
++         .any(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.try_immediate(1).is_ok_and(|bits| bits == MOVING)
++         })
++}
++
++fn reads_value(body: &[Instruction], site: usize) -> bool {
++   let Some(at) = body.iter().position(|insn| address(insn) == site) else {
++      return false;
++   };
++   let before = &body[at.saturating_sub(24)..at];
++   let Some(out) = before.iter().rfind(|insn| {
++      matches!(insn.mnemonic(), Mnemonic::Lea | Mnemonic::Mov)
++         && insn.op0_kind() == OpKind::Register
++         && insn.op0_register() == Register::RCX
++   }) else {
++      return false;
++   };
++   let slots = if out.mnemonic() == Mnemonic::Lea {
++      vec![(out.memory_base(), out.memory_displacement64())]
++   } else {
++      let register = out.op1_register();
++      let mut slots = vec![(register, 0)];
++      slots.extend(
++         before
++            .iter()
++            .rfind(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == register)
++            .map(|insn| (insn.memory_base(), insn.memory_displacement64())),
++      );
++      slots
++   };
++   body[at + 1..].iter().take(12).any(|insn| {
++      insn.op1_kind() == OpKind::Memory
++         && insn.memory_size().size() == size_of::<f32>()
++         && slots.iter().any(|&(base, offset)| {
++            insn.memory_base() == base
++               && insn.memory_displacement64() == offset.wrapping_add(VALUE as u64)
++         })
++   })
++}
++
++#[cfg(test)]
++mod tests {
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++   };
++
++   use super::*;
++
++   const SHIFTS: [&[u8]; 4] = [
++      &[0x48, 0xC1, 0xE0, 0x20],
++      &[0x48, 0xC1, 0xE2, 0x28],
++      &[0x49, 0xB8, 0, 0, 0, 0, 1, 0, 0, 0],
++      &[0x48, 0xC1, 0xE0, 0x30],
++   ];
++
++   fn body(code: &[&[u8]]) -> Vec<Instruction> {
++      Decoder::with_ip(64, &code.concat(), 0x1000, DecoderOptions::NONE)
++         .iter()
++         .collect()
++   }
++
++   #[test]
++   fn an_answer_packed_in_another_way_is_refused() {
++      assert!(packed(&body(&SHIFTS)));
++      for gone in 0..SHIFTS.len() {
++         let mut code = SHIFTS;
++         code[gone] = &[0x90];
++         assert!(!packed(&body(&code)), "without step {gone}");
++      }
++      let mut code = SHIFTS;
++      code[1] = &[0x48, 0xC1, 0xE2, 0x29];
++      assert!(!packed(&body(&code)), "one bit on");
++   }
++
++   #[test]
++   fn the_value_is_read_from_the_slot_handed_over() {
++      const CALL: &[u8] = &[0xE8, 0, 0, 0, 0];
++      let slot: &[u8] = &[0x48, 0x8D, 0x4D, 0xC8];
++      let right = body(&[slot, CALL, &[0x8B, 0x4D, 0xE8]]);
++      assert!(reads_value(&right, 0x1004));
++      let wrong = body(&[slot, CALL, &[0x8B, 0x4D, 0xEC]]);
++      assert!(!reads_value(&wrong, 0x1004), "another field");
++      let kept = body(&[
++         &[0x48, 0x8D, 0x75, 0xC8],
++         &[0x48, 0x89, 0xF1],
++         CALL,
++         &[0xF3, 0x0F, 0x5F, 0x7E, 0x20],
++      ]);
++      assert!(reads_value(&kept, 0x1007));
++   }
++}
+diff --git a/crates/sigs/src/locate/settings_menu.rs b/crates/sigs/src/locate/settings_menu.rs
+new file mode 100644
+index 00000000..b842551f
+--- /dev/null
++++ b/crates/sigs/src/locate/settings_menu.rs
+@@ -0,0 +1,315 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   device_row::calls,
++   menu::ItemMenu,
++   mosaic::insns,
++   vec_push::VecPush,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++   only,
++};
++
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct SettingsMenu {
++   pub finish: usize,
++   pub insert: usize,
++   pub clicks: usize,
++   pub title:  u64,
++   pub items:  ItemMenu,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct SettingsSubmenus {
++   pub empty: usize,
++   pub add:   usize,
++}
++
++pub const ROWS: usize = 0xD8;
++pub const TITLE_TEXT: usize = 8;
++
++const MENU: &[u8] = b"UserSettingsMenu";
++const LOG_OUT: &[u8] = b"settings-logout";
++const SHORTCUT: &[u8] = b"USER_SETTINGSmod+,";
++
++pub fn settings_menu(ix: &Index<'_>, items: ItemMenu) -> Found<SettingsMenu> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the settings menu is only known on Windows".to_owned());
++   }
++   let VecPush::Inline { grow, .. } = items.push else {
++      return Err("the settings menu adds its rows in another way".to_owned());
++   };
++   if ix.text(SHORTCUT).is_empty() {
++      return Err("no shortcut opens the settings".to_owned());
++   }
++   let menu = builder(ix)?;
++   let body = insns(ix, &menu);
++   let finish = finish_site(ix, &body)?;
++   if !ix
++      .funcs(menu.calls())
++      .and(&ix.literal(LOG_OUT))
++      .iter()
++      .any(|func| func.calls().contains(&items.new))
++   {
++      return Err(format!("{menu:?} makes its rows in another way"));
++   }
++
++   let adders = ix.funcs(menu.calls()).filter(|func| func.calls().contains(&grow));
++   let mut titles = Vec::new();
++   let mut separators = 0_usize;
++   let mut clicks = Vec::new();
++   for func in adders.iter() {
++      let body = insns(ix, func);
++      match tag(&body) {
++         Some((tag, _)) if Some(tag) == items.style.separator => separators += 1,
++         Some((tag, at)) if moves_text(&body, at) => titles.push(tag),
++         Some((tag, _)) => return Err(format!("{func:?} adds a row of kind {tag}")),
++         None => {
++            if super::stack_arity(ix, func).is_none() {
++               clicks.push(kept_click(ix, &body)?);
++            }
++         },
++      }
++   }
++   if separators != 1 {
++      return Err(format!("{separators} ways to add a separator"));
++   }
++   let title = only(titles, "settings menu title")?;
++   let (clicks, insert) = only(clicks, "settings menu click")?;
++   Ok(SettingsMenu { finish, insert, clicks, title, items })
++}
++
++pub fn settings_submenus(ix: &Index<'_>, menu: &SettingsMenu) -> Found<SettingsSubmenus> {
++   const ADD_ARGS: usize = 5;
++   let VecPush::Inline { grow, .. } = menu.items.push else {
++      return Err("the settings menu adds its rows in another way".to_owned());
++   };
++   let flag = menu.items.style.submenu.ok_or("rows of this kind open nothing")?.flag;
++   let calls = builder(ix)?.calls();
++   let add = ix
++      .funcs(calls.iter().copied())
++      .filter(|func| {
++         let body = insns(ix, func);
++         func.calls().contains(&grow)
++            && super::stack_arity(ix, func) == Some(ADD_ARGS)
++            && member_calls(&body).contains(&(menu.clicks, menu.insert))
++            && body.iter().any(|insn| {
++               insn.mnemonic() == Mnemonic::Mov
++                  && insn.op0_kind() == OpKind::Memory
++                  && insn.memory_displacement64() == flag as u64
++                  && insn.op1_kind() == OpKind::Immediate8
++                  && insn.immediate8() == 1
++            })
++      })
++      .one("settings menu submenu")?;
++   let empty = ix
++      .funcs(calls)
++      .filter(|func| filled(&insns(ix, func)) == Some(ROWS))
++      .one("empty settings menu")?;
++   Ok(SettingsSubmenus {
++      empty: empty.start,
++      add:   add.start,
++   })
++}
++
++fn filled(body: &[Instruction]) -> Option<usize> {
++   let out = body
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::RCX
++      })?
++      .op0_register();
++   let mut parts = body
++      .iter()
++      .filter(|insn| insn.op0_kind() == OpKind::Memory && insn.memory_base() == out)
++      .map(|insn| {
++         usize::try_from(insn.memory_displacement64()).map(|at| (at, insn.memory_size().size()))
++      })
++      .collect::<Result<Vec<_>, _>>()
++      .ok()?;
++   parts.sort_unstable();
++   parts
++      .into_iter()
++      .try_fold(0, |end, (at, size)| (at == end).then_some(end + size))
++}
++
++fn builder<'ix>(ix: &'ix Index<'_>) -> Found<Func<'ix>> {
++   let sites = ix.text(MENU).into_iter().flat_map(|at| ix.loads_of(at..at + 1));
++   ix.funcs(sites.map(|(site, _)| site)).one("settings menu")
++}
++
++fn finish_site(ix: &Index<'_>, body: &[Instruction]) -> Found<usize> {
++   let texts = ix.text(MENU);
++   let named = only(
++      body
++         .iter()
++         .enumerate()
++         .filter(|(_, insn)| {
++            insn.is_ip_rel_memory_operand()
++               && usize::try_from(insn.ip_rel_memory_address())
++                  .is_ok_and(|at| texts.contains(&at))
++         })
++         .map(|(at, _)| at)
++         .collect(),
++      "settings menu name",
++   )?;
++   let &(site, finish) = calls(&body[named..])
++      .first()
++      .ok_or("nothing is called with the settings menu's name")?;
++   let copies = |body: &[Instruction]| {
++      body.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == Register::R8D
++            && insn.try_immediate(1).is_ok_and(|size| size == ROWS as u64)
++      })
++   };
++   if !copies(&body[named.saturating_sub(12)..named]) || !copies(&insns(ix, &ix.func(finish)?)) {
++      return Err(format!("the settings menu's rows are not {ROWS:#x} bytes"));
++   }
++   usize::try_from(site).map_err(|err| err.to_string())
++}
++
++fn tag(body: &[Instruction]) -> Option<(u64, i64)> {
++   body.iter().find_map(|insn| {
++      let kind = (insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RBP
++         && insn.op1_kind() == OpKind::Immediate32to64)
++         .then(|| insn.immediate(1))?;
++      (kind < 0x100).then(|| (kind, insn.memory_displacement64().cast_signed()))
++   })
++}
++
++fn moves_text(body: &[Instruction], row: i64) -> bool {
++   [(0, Mnemonic::Movups), (0x10, Mnemonic::Mov)]
++      .into_iter()
++      .all(|(part, how)| {
++         let read = body.iter().position(|insn| {
++            insn.mnemonic() == how
++               && insn.op1_kind() == OpKind::Memory
++               && insn.memory_base() == Register::RDX
++               && insn.memory_displacement64() == part
++         });
++         read.and_then(|read| {
++            let held = body[read].op0_register();
++            body[read + 1..]
++               .iter()
++               .find(|insn| insn.op1_register() == held && insn.op0_kind() == OpKind::Memory)
++         })
++         .is_some_and(|write| {
++            write.memory_base() == Register::RBP
++               && write.memory_displacement64().cast_signed()
++                  == row + (TITLE_TEXT as u64 + part).cast_signed()
++         })
++      })
++}
++
++fn kept_click(ix: &Index<'_>, body: &[Instruction]) -> Found<(usize, usize)> {
++   let (map, insert) = only(member_calls(body), "settings menu's map of clicks")?;
++   let vtable = body
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.op0_register() == Register::R9
++            && insn.is_ip_rel_memory_operand()
++      })
++      .and_then(|insn| usize::try_from(insn.ip_rel_memory_address()).ok())
++      .ok_or("a settings menu row's click has no vtable")?;
++   let word = |slot: usize| ix.image.read_usize(vtable + slot * size_of::<usize>());
++   let call = word(5).ok_or("a settings menu row's click is unmapped")?;
++   if word(2) != Some(8) || word(4) != Some(call) {
++      return Err(format!("{vtable:#x} is no click of the settings menu"));
++   }
++   if super::stack_arity(ix, &ix.func(call)?).is_some() {
++      return Err(format!("the click {call:#x} takes more than the app"));
++   }
++   Ok((map, insert))
++}
++
++fn member_calls(body: &[Instruction]) -> Vec<(usize, usize)> {
++   calls(body)
++      .into_iter()
++      .filter_map(|(site, callee)| {
++         let at = body.iter().position(|insn| insn.ip() == site)?;
++         let first = body[..at].iter().rfind(|insn| {
++            insn.op0_kind() == OpKind::Register && insn.op0_register() == Register::RCX
++               || insn.mnemonic() == Mnemonic::Call
++         })?;
++         let inside = first.mnemonic() == Mnemonic::Lea
++            && !first.is_ip_rel_memory_operand()
++            && !matches!(first.memory_base(), Register::RBP | Register::RSP)
++            && first.memory_index() == Register::None;
++         inside.then(|| Some((usize::try_from(first.memory_displacement64()).ok()?, callee)))?
++      })
++      .collect()
++}
++
++#[cfg(test)]
++mod tests {
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++   };
++
++   use super::*;
++
++   fn body(code: &[&[u8]]) -> Vec<Instruction> {
++      Decoder::with_ip(64, &code.concat(), 0x1000, DecoderOptions::NONE)
++         .iter()
++         .collect()
++   }
++
++   const fn kind(kind: u8) -> [u8; 8] {
++      [0x48, 0xC7, 0x45, 0xA8, kind, 0, 0, 0]
++   }
++
++   #[test]
++   fn a_title_is_the_adder_that_moves_a_text() {
++      let mark: &[u8] = &[0x48, 0xC7, 0x85, 0x58, 0x04, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF];
++      let text: &[u8] = &[
++         0x48, 0x8B, 0x42, 0x10, 0x48, 0x89, 0x45, 0xC0, 0x0F, 0x10, 0x02, 0x0F, 0x11, 0x45, 0xB0,
++      ];
++      let title = body(&[mark, text, &kind(5)]);
++      assert_eq!(tag(&title), Some((5, -0x58)));
++      assert!(moves_text(&title, -0x58));
++      assert!(!moves_text(&title, -0x60), "another place in the row");
++      let separator = body(&[mark, &kind(4)]);
++      assert_eq!(tag(&separator), Some((4, -0x58)));
++      assert!(!moves_text(&separator, -0x58));
++      assert_eq!(tag(&body(&[mark])), None);
++   }
++
++   #[test]
++   fn a_struct_with_a_gap_is_not_filled() {
++      let out: &[u8] = &[0x48, 0x89, 0xCE];
++      let first: &[u8] = &[0x0F, 0x11, 0x06];
++      let last: &[u8] = &[0x48, 0x89, 0x46, 0x10];
++      assert_eq!(filled(&body(&[out, last, first])), Some(0x18));
++      assert_eq!(filled(&body(&[out, last])), None);
++      assert_eq!(filled(&body(&[first, last])), None, "nothing of the caller's");
++   }
++
++   #[test]
++   fn only_an_address_inside_the_rows_is_a_map() {
++      let map: &[u8] = &[0x48, 0x8D, 0x4E, 0x18, 0xE8, 0, 0, 0, 0];
++      assert_eq!(member_calls(&body(&[map])), [(0x18, 0x1009)]);
++      let local: &[u8] = &[0x48, 0x8D, 0x4D, 0xA0, 0xE8, 0, 0, 0, 0];
++      assert_eq!(member_calls(&body(&[local])), []);
++      let twice = body(&[map, &[0xE8, 0, 0, 0, 0]]);
++      assert_eq!(member_calls(&twice).len(), 1);
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 254b4407..9461d7d6 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -696,6 +696,23 @@ pub static FORCE_UPDATE: Locator<gpui::ForceUpdate> =
+ pub static SETTINGS_LAYER: Locator<usize> = Locator::new("settings::settings_layer", |ix| {
+    locate::settings::settings_layer(ix)
+ });
++pub static LAYER_FADE: Locator<locate::layer_fade::LayerFade> =
++   Locator::new("layer_fade::layer_fade", |ix| {
++      locate::layer_fade::layer_fade(ix, SETTINGS_LAYER.get(ix)?)
++   });
++pub static SETTINGS_MENU: Locator<locate::settings_menu::SettingsMenu> =
++   Locator::new("settings_menu::settings_menu", |ix| {
++      let items = TARGET_MENUS
++         .get(ix)?
++         .guild?
++         .items
++         .ok_or("the server menu has rows of another kind")?;
++      locate::settings_menu::settings_menu(ix, items)
++   });
++pub static SETTINGS_SUBMENUS: Locator<locate::settings_menu::SettingsSubmenus> =
++   Locator::new("settings_menu::settings_submenus", |ix| {
++      locate::settings_menu::settings_submenus(ix, &SETTINGS_MENU.get(ix)?)
++   });
+ pub static MOSAIC: Locator<locate::mosaic::Mosaic> =
+    Locator::new("mosaic::mosaic", |ix| locate::mosaic::mosaic(ix));
+ pub static DISPATCH_OBSERVERS: Locator<locate::gateway::DispatchObservers> =
+@@ -1207,6 +1224,12 @@ static ALL: &[&dyn Prefetch] = &[
+    &UNLOADED_USERS,
+    &USER_PANELS,
+    #[cfg(windows)]
++   &LAYER_FADE,
++   #[cfg(windows)]
++   &SETTINGS_MENU,
++   #[cfg(windows)]
++   &SETTINGS_SUBMENUS,
++   #[cfg(windows)]
+    &VOICE_MESSAGE,
+    #[cfg(any(x86_desktop, arm64_desktop))]
+    &VOICE_JOIN,

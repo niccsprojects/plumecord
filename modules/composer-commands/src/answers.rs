@@ -4,7 +4,8 @@ use crate::sunbird::plugin::rewrite::enqueue;
 use crate::sunbird::plugin::storage;
 use sunbird_sdk::Event;
 
-use crate::{DISCORD_EPOCH, ToJson};
+use crate::ToJson;
+use plumecord_sdk::written_at;
 
 const ANSWERS: &str = "customCommandsAnswers";
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -32,7 +33,7 @@ impl Answer {
     }
 
     fn recent(self) -> bool {
-        (self.id >> 22) + DISCORD_EPOCH + DAY > now()
+        written_at(self.id) + DAY > now()
     }
 }
 

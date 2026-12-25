@@ -34,11 +34,16 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-fn every_plugin() -> Setup {
+const EVERY_PLUGIN: [(Kind, &str); 2] = [
+    (Kind::Vencord, "every-plugin"),
+    (Kind::Equicord, "every-equicord-plugin"),
+];
+
+fn every_plugin(kind: Kind, name: &str) -> Setup {
     parse(
-        Kind::Vencord,
+        kind,
         &fixtures().join("themes"),
-        &fs::read(fixtures().join("every-plugin.json")).unwrap(),
+        &fs::read(fixtures().join(name).with_extension("json")).unwrap(),
     )
     .unwrap()
 }
@@ -46,10 +51,10 @@ fn every_plugin() -> Setup {
 #[test]
 fn every_setting_has_a_rule() {
     let index = repo_index();
-    let setup = every_plugin();
-    let missing: Vec<String> = setup
-        .plugins
+    let setups = EVERY_PLUGIN.map(|(kind, name)| every_plugin(kind, name));
+    let missing: Vec<String> = setups
         .iter()
+        .flat_map(|setup| &setup.plugins)
         .filter_map(|(name, plugin)| {
             let (_, toggle) = index.toggle_for_vencord(name)?;
             (toggle.status == Status::Shipped).then(|| {
@@ -76,30 +81,32 @@ fn every_setting_has_a_rule() {
 #[test]
 fn every_plugin_report_matches() {
     let fixtures = fixtures();
-    let setup = every_plugin();
     let index = repo_index();
     let plugins = bundled_off(&index);
-    let report = render(
-        &plan(
-            &setup,
-            &Target {
-                index: &index,
-                plugins: &plugins,
-                specs: None,
-            },
-        )
-        .report,
-    );
-    let golden = fixtures.join("every-plugin.report");
-    if std::env::var_os("PLUMECORD_BLESS").is_some() {
-        fs::write(&golden, &report).unwrap();
-        return;
+    for (kind, name) in EVERY_PLUGIN {
+        let setup = every_plugin(kind, name);
+        let report = render(
+            &plan(
+                &setup,
+                &Target {
+                    index: &index,
+                    plugins: &plugins,
+                    specs: None,
+                },
+            )
+            .report,
+        );
+        let golden = fixtures.join(name).with_extension("report");
+        if std::env::var_os("PLUMECORD_BLESS").is_some() {
+            fs::write(&golden, &report).unwrap();
+            continue;
+        }
+        let expected = fs::read_to_string(&golden).unwrap().replace("\r\n", "\n");
+        assert_eq!(
+            report, expected,
+            "the report changed, rerun with PLUMECORD_BLESS=1 and read the diff"
+        );
     }
-    let expected = fs::read_to_string(&golden).unwrap().replace("\r\n", "\n");
-    assert_eq!(
-        report, expected,
-        "the report changed, rerun with PLUMECORD_BLESS=1 and read the diff"
-    );
 }
 
 #[test]
@@ -299,6 +306,54 @@ fn message_box_plugins_carry_their_state_and_lists() {
 }
 
 #[test]
+fn the_log_window_only_adds_to_what_the_logger_ignores() {
+    let kept = |logger: Value, enhanced: Value| {
+        let entries = json!({ "MessageLogger": logger, "MessageLoggerEnhanced": enhanced });
+        let setup = parse(
+            Kind::Equicord,
+            Path::new("themes"),
+            json!({ "plugins": entries }).to_string().as_bytes(),
+        )
+        .unwrap();
+        let index = repo_index();
+        let plan = plan(
+            &setup,
+            &Target {
+                index: &index,
+                plugins: &bundled_off(&index),
+                specs: None,
+            },
+        );
+        let report = render(&plan.report);
+        assert!(!report.contains("Ignore"), "{report}");
+        let file: Value =
+            serde_json::from_slice(&choices(b"{}", &plan, &BTreeSet::new(), &index)).unwrap();
+        let kept = &file["settings"]["message-logger"];
+        ["ignoreBots", "ignoreSelf", "ignoreMuted"].map(|key| kept[key].clone())
+    };
+    let logger = json!({ "enabled": true, "ignoreBots": true, "ignoreSelf": false });
+    let enhanced = |on, ignore| {
+        json!({
+            "enabled": on, "ignoreBots": ignore, "ignoreSelf": ignore,
+            "ignoreMutedChannels": ignore,
+        })
+    };
+    assert_eq!(
+        kept(logger.clone(), enhanced(true, true)),
+        [json!(true), json!(true), json!(true)]
+    );
+    assert_eq!(
+        kept(logger.clone(), enhanced(true, false)),
+        [json!(true), json!(false), json!(false)]
+    );
+    assert_eq!(
+        kept(logger, enhanced(false, true)),
+        [json!(true), json!(false), Value::Null],
+        "what is off changes nothing for the logger"
+    );
+}
+
+#[test]
 fn text_replace_carries_both_lists_as_one() {
     let rules = |json: &str| {
         let setup = parse(Kind::Vencord, Path::new("themes"), json.as_bytes()).unwrap();
@@ -355,7 +410,7 @@ fn a_number_as_client_theme_color_is_reported_and_not_written() {
     let odd = parse(
         Kind::Vencord,
         Path::new("themes"),
-        br#"{ "plugins": { "ClientTheme": { "enabled": false, "color": 3224376, "resetColor": true } } }"#,
+        br#"{ "plugins": { "ClientTheme": { "enabled": true, "color": 3224376, "resetColor": true } } }"#,
     )
     .unwrap();
     let plan = plumecord_import::plan(
@@ -375,8 +430,8 @@ fn a_number_as_client_theme_color_is_reported_and_not_written() {
     assert_eq!(
         skipped.lines,
         [
-            "ClientTheme color: 3224376 has no match in Plumecord",
-            "ClientTheme resetColor: Plumecord has no such setting"
+            "ClientTheme, Color: 3224376 has no match in Plumecord",
+            "ClientTheme: Plumecord has no setting for Reset Color"
         ]
     );
 }
@@ -436,7 +491,7 @@ fn a_setting_never_written_keeps_what_the_old_mod_did() {
             json!({
                 "send-and-forget": { "dontFollowForwards": false },
                 "read-all": { "look": "icon" },
-                "show-me-your-name": { "mode": "nick-user" },
+                "show-me-your-name": { "friendNicknames": "always", "mode": "nick-user" },
                 "silent-message-toggle": { "persistState": "none" },
                 "silent-typing": { "chatIconLeftClickAction": "channel" },
             })

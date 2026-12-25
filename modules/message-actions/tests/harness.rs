@@ -121,6 +121,25 @@ scenario!(profile_colors_are_always_offered, |app| {
     );
 });
 
+scenario!(profile_colors_are_behind_the_three_dots_too, |app| {
+    app.setting("CopyProfileColors").switch(true);
+    let [Tweak::ProfileAction(person), Tweak::ProfileAction(server)] = app.tweaks()[..] else {
+        panic!("held {:?}", app.tweaks());
+    };
+    assert_ne!(person, server);
+    app.setting("CopyProfileColors").switch(false);
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(profile_colors_stay_where_profiles_take_no_rows, |app| {
+    for tag in 0..64 {
+        app.refuse(&format!("profile-action-{tag}"));
+    }
+    app.setting("CopyProfileColors").switch(true);
+    assert_eq!(app.tweaks(), []);
+    assert!(app.has_menu_row(MenuTarget::User, COLORS));
+});
+
 scenario!(status_links_show_only_with_buttons, |app| {
     app.setting("CopyStatusUrls").switch(true);
     let row = app.menu_row(MenuTarget::User, LINKS);
@@ -486,6 +505,21 @@ scenario!(hidden_message_leaves_history_and_live_events, |app| {
     assert!(!gone(&taken, 52));
 });
 
+scenario!(what_one_account_hides_stays_for_another, |app| {
+    app.setting("HideMessages").switch(true);
+    app.setting("HideMedia").switch(true);
+    app.events_of(0);
+    let _ = app.took();
+    row(app, "Hide").press(&Message::new(50));
+    row(app, "Hide Media").press(&Message::new(60).file("cat.png"));
+
+    app.events_of(1);
+    assert!(app.took().is_empty(), "the other account hid nothing");
+    app.events_of(0);
+    let taken = app.took();
+    assert!(gone(&taken, 50) && gone(&taken, 60));
+});
+
 scenario!(hidden_messages_come_back_with_a_restart, |app| {
     app.setting("HideMessages").switch(true);
     row(app, "Hide").press(&Message::new(50));
@@ -834,6 +868,25 @@ scenario!(jump_button_hides_without_replies, |app| {
     assert!(jump.shown_on(&Message::new(90)));
     jump.press(&Message::new(90));
     assert_eq!(app.toasts().last().unwrap(), "Couldn't find a reply.");
+});
+
+scenario!(replies_on_screen_are_found_right_after_turning_it_on, |app| {
+    let channel = app.server().channel().open().id();
+    let reply = |id: u64, channel: u64| {
+        let mut reply = replying(id, 50);
+        reply["channel_id"] = json!(channel.to_string());
+        app.store("messages", &format!("{channel:020}:{id:020}"), &reply);
+    };
+    reply(80, channel);
+    reply(81, channel + 1);
+
+    app.setting("FindReply").switch(true);
+
+    let question = Message::new(50).in_channel(channel);
+    let jump = row(app, "Jump to Reply");
+    assert!(jump.shown_on(&question));
+    assert!(!jump.shown_on(&Message::new(50).in_channel(channel + 1)));
+    assert_eq!(app.requests(), []);
 });
 
 scenario!(busy_channels_do_not_push_out_the_replies_of_a_quiet_one, |app| {

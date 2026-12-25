@@ -11,9 +11,10 @@ use crate::dist::TARGET;
 use crate::sunbird::{DENY, io_err};
 
 pub const THIRD_PARTY: &str = "THIRD-PARTY.txt";
-const DATA: [&str; 2] = [
+pub const DATA: [&str; 3] = [
     "crates/plumecord-themes/src/code/NOTICE",
     "crates/plumecord-vencord/NOTICE",
+    "modules/privacy-shield/src/clearurls/NOTICE",
 ];
 const WASM: &str = "wasm32-unknown-unknown";
 const BINARY_CRATES: [&str; 2] = ["phoenix-inject", "phoenix-loader"];

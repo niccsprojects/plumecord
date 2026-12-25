@@ -1,0 +1,1477 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Count the characters of a message
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/composer.rs    |  31 +-
+ crates/runtime-desktop/src/holds.rs       |   6 +
+ crates/runtime-desktop/src/typed_count.rs | 598 ++++++++++++++++++
+ crates/sigs/src/locate.rs                 |  11 +
+ crates/sigs/src/locate/typed_count.rs     | 726 ++++++++++++++++++++++
+ crates/sigs/src/located.rs                |   6 +
+ 6 files changed, 1377 insertions(+), 1 deletion(-)
+ create mode 100644 crates/runtime-desktop/src/typed_count.rs
+ create mode 100644 crates/sigs/src/locate/typed_count.rs
+
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index 7e6f95b7..65b5d716 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -929,12 +929,18 @@ pub mod buttons {
+          .iter()
+          .filter(|button| super::scope::shows(button.id, channel))
+          .peekable();
+-      shown.peek()?;
++      let count = crate::typed_count::beside();
++      if shown.peek().is_none() && count.is_none() {
++         return None;
++      }
+       let mut ours = h_row(0.0, false)?;
+       style_div(&mut ours, |s| {
+          s.lengths(&s.at.gap, gpui_rems(ACCOUNT_GAP_REMS));
+          s.set(s.at.align_items, ALIGN_CENTER);
+       });
++      if let Some(count) = count.and_then(|(text, color)| count_text(&text, color)) {
++         ours = push_div(ours, count);
++      }
+       for button in shown {
+          if let Some(cell) = button_cell(button, ACCOUNT_PAD_REMS, Some(channel)) {
+             ours = push_cell(ours, cell, button, "sunbird-composer");
+@@ -944,6 +950,29 @@ pub mod buttons {
+       Some(ours)
+    }
+ 
++   #[cfg(windows)]
++   fn count_text(text: &str, color: Option<u32>) -> Option<RawDiv> {
++      const NOWRAP: u8 = 1;
++      const MEDIUM: f32 = 500.0;
++      let color = color.map_or_else(
++         || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().text_muted, None),
++         gpui::argb_to_hsla,
++      );
++      let mut div = raw_div()?;
++      style_div(&mut div, |s| {
++         s.length(s.at.font_size, gpui_rems(0.75));
++         s.length(s.at.line_height, gpui_rems(1.0));
++         if let Some(weight) = s.at.font_weight {
++            s.float(weight, MEDIUM);
++         }
++         s.hsla(s.at.text_color, color);
++         s.set(s.at.white_space, NOWRAP);
++         s.float(s.at.flex_shrink, 0.0);
++      });
++      let mut text = str_to_any(text)?;
++      push_any(&mut div, &mut text).then_some(div)
++   }
++
+    /// Builds the row of account buttons, with right padding when nested inside
+    /// `account-input-pair` on pre-2.0.101321 builds.
+    fn build_account_row(pad_right: bool) -> Option<RawDiv> {
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 8a2320c0..0a692129 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -233,6 +233,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::MessageTimes(_) => crate::message_clock::ready(),
+       #[cfg(windows)]
++      Hold::CharacterCount(_) => crate::typed_count::ready(),
++      #[cfg(windows)]
+       Hold::SoundVolume(_) => sound_volume::ready(),
+       Hold::Sound(..) => crate::custom_sounds::ready(),
+       Hold::IdleTimeout(_) => idle_timeout::ready(),
+@@ -410,6 +412,10 @@ fn apply(held: &[Held]) {
+       if let Hold::MessageTimes(formats) = entry.hold { Some(formats) } else { None }
+    }));
+    #[cfg(windows)]
++   crate::typed_count::set(held.iter().rev().find_map(|entry| {
++      if let Hold::CharacterCount(colors) = entry.hold { Some(colors) } else { None }
++   }));
++   #[cfg(windows)]
+    crate::context_menu::hold_places(
+       held
+          .iter()
+diff --git a/crates/runtime-desktop/src/typed_count.rs b/crates/runtime-desktop/src/typed_count.rs
+new file mode 100644
+index 00000000..94267453
+--- /dev/null
++++ b/crates/runtime-desktop/src/typed_count.rs
+@@ -0,0 +1,598 @@
++use std::{
++   cell::Cell,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::typed_count::{
++   EditorText,
++   Kind,
++   Room,
++   TypedCount,
++};
++
++use crate::told::Told;
++
++type CountFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> *mut u8;
++type LengthFn = unsafe extern "C" fn(*const u8, usize) -> usize;
++type WriteFn = unsafe extern "C" fn(*mut u8, *const i64) -> *mut u8;
++type ColorFn = unsafe extern "C" fn(usize, u32) -> usize;
++type StyleFn = unsafe extern "C" fn(usize, u16) -> usize;
++type LeastFn = unsafe extern "C" fn(*mut u8, *mut u8, u32, f32) -> *mut u8;
++type EdgeFn = unsafe extern "C" fn(usize, f32) -> usize;
++type ReadFn = unsafe fn(usize, u32, u32) -> Editor;
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct Editor {
++   state:  *const u8,
++   vtable: usize,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Shown {
++   left:     i64,
++   limit:    usize,
++   used:     usize,
++   selected: usize,
++}
++
++const PLAIN: u32 = 0xB5BA_C1FF;
++const YELLOW: u32 = 0xE1A4_2AFF;
++const ORANGE: u32 = 0xFA97_46FF;
++const RED: u32 = 0xF85B_5FFF;
++
++const NUMBER: u64 = 1;
++const NONE: usize = 2;
++const NO_REASON: u8 = u8::MAX;
++const COUNT_WORDS: usize = 16;
++
++const LOWER: f32 = 0.2;
++
++thread_local! {
++   static EDITOR: Cell<*const u8> = const { Cell::new(std::ptr::null()) };
++   static SHOWN: Cell<Option<Shown>> = const { Cell::new(None) };
++   static COLOR: Cell<Option<u32>> = const { Cell::new(None) };
++   static BESIDE: Cell<Option<Shown>> = const { Cell::new(None) };
++   static UNDER: Cell<bool> = const { Cell::new(false) };
++   static SMALL: Cell<bool> = const { Cell::new(false) };
++}
++
++const PLACES: usize = 4;
++
++static COUNTS: [OnceLock<CountFn>; PLACES] = [const { OnceLock::new() }; PLACES];
++static WRITES: [OnceLock<WriteFn>; PLACES] = [const { OnceLock::new() }; PLACES];
++static PAINTS: [OnceLock<ColorFn>; PLACES] = [const { OnceLock::new() }; PLACES];
++static STYLES: [OnceLock<(StyleFn, u16)>; PLACES] = [const { OnceLock::new() }; PLACES];
++static KINDS: [OnceLock<Kind>; PLACES] = [const { OnceLock::new() }; PLACES];
++static ROOM: OnceLock<Room> = OnceLock::new();
++static LEAST: OnceLock<LeastFn> = OnceLock::new();
++static BOTTOM: OnceLock<EdgeFn> = OnceLock::new();
++static READ: OnceLock<ReadFn> = OnceLock::new();
++static DISCORD: OnceLock<Discord> = OnceLock::new();
++static FITS: AtomicBool = AtomicBool::new(false);
++static READY: AtomicBool = AtomicBool::new(false);
++static ON: AtomicBool = AtomicBool::new(false);
++static COLORS: AtomicBool = AtomicBool::new(false);
++static TOLD: Told = Told::new();
++
++struct Discord {
++   always: CountFn,
++   length: LengthFn,
++   left:   usize,
++   limit:  usize,
++   used:   usize,
++   text:   EditorText,
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::TYPED_COUNT.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("character count: {err}, it stays as it is");
++         return;
++      },
++   };
++   // SAFETY: the locator checked what both take and give back.
++   let (always, length) = unsafe {
++      (
++         std::mem::transmute::<usize, CountFn>(found.always),
++         std::mem::transmute::<usize, LengthFn>(found.length),
++      )
++   };
++   let _ = DISCORD.set(Discord {
++      always,
++      length,
++      left: found.left,
++      limit: found.limit,
++      used: found.used,
++      text: found.text,
++   });
++   if answer(image, &found) {
++      match &found.room {
++         Ok(room) => {
++            let _ = ROOM.set(*room);
++            let fits = shrink(image, &found) && keep_low(image, *room);
++            FITS.store(fits, Ordering::Release);
++         },
++         Err(err) => log::warn!("character count: {err}, it only shows near the limit"),
++      }
++      READY.store(true, Ordering::Release);
++      log::info!(
++         "character count: hooked {} message boxes, the first @ {:#x}",
++         found.boxes.len(),
++         found.boxes[0].count
++      );
++   }
++}
++
++fn answer(image: &Image<'static>, found: &TypedCount) -> bool {
++   const WHAT: &str = "character count";
++   if found.boxes.len() > PLACES || found.drawn.len() > PLACES {
++      log::warn!("{WHAT}: more places than expected, it stays as it is");
++      return false;
++   }
++   let counts: [CountFn; PLACES] = [count::<0>, count::<1>, count::<2>, count::<3>];
++   let writes: [WriteFn; PLACES] = [write::<0>, write::<1>, write::<2>, write::<3>];
++   let paints: [ColorFn; PLACES] = [paint::<0>, paint::<1>, paint::<2>, paint::<3>];
++   let drawn = found.drawn.iter().enumerate().all(|(at, place)| {
++      // SAFETY: runs before Discord's threads, and the locator read what both
++      // calls take from the code.
++      let hooked = unsafe {
++         (
++            crate::hook_call::<WriteFn>(image, place.value, writes[at] as *const () as usize, WHAT),
++            crate::hook_call::<ColorFn>(image, place.color, paints[at] as *const () as usize, WHAT),
++         )
++      };
++      let value = hooked.0.is_some_and(|value| WRITES[at].set(value).is_ok());
++      let color = hooked.1.is_some_and(|color| PAINTS[at].set(color).is_ok());
++      value && color
++   });
++   drawn
++      && found.boxes.iter().enumerate().all(|(at, place)| {
++         if let Some(kind) = place.kind {
++            let _ = KINDS[at].set(kind);
++         }
++         // SAFETY: as above.
++         let hooked = unsafe {
++            crate::hook_call::<CountFn>(image, place.count, counts[at] as *const () as usize, WHAT)
++         };
++         if let Some(read_at) = place.read {
++            // SAFETY: as above. Without this one the count leaves out how much
++            // is selected.
++            let hooked = unsafe {
++               crate::hook_call::<ReadFn>(image, read_at, read as *const () as usize, WHAT)
++            };
++            if let Some(original) = hooked {
++               let _ = READ.set(original);
++            }
++         }
++         hooked.is_some_and(|original| COUNTS[at].set(original).is_ok())
++      })
++}
++
++fn shrink(image: &Image<'static>, found: &TypedCount) -> bool {
++   const WHAT: &str = "character count: size";
++   let styles: [StyleFn; PLACES] = [style::<0>, style::<1>, style::<2>, style::<3>];
++   found.drawn.iter().enumerate().all(|(at, place)| {
++      place.small.is_some_and(|small| {
++         // SAFETY: runs before Discord's threads, and the locator read what the
++         // call takes from the code.
++         unsafe {
++            crate::hook_call::<StyleFn>(image, small.call, styles[at] as *const () as usize, WHAT)
++         }
++         .is_some_and(|original| STYLES[at].set((original, small.style)).is_ok())
++      })
++   })
++}
++
++fn keep_low(image: &Image<'static>, room: Room) -> bool {
++   const WHAT: &str = "character count: room";
++   // SAFETY: runs before Discord's threads, and the locator read what each call
++   // takes from the code.
++   unsafe {
++      let least =
++         crate::hook_call::<LeastFn>(image, room.edited, least as *const () as usize, WHAT)
++            .is_some_and(|original| LEAST.set(original).is_ok());
++      let bottom =
++         crate::hook_call::<EdgeFn>(image, room.bottom, bottom as *const () as usize, WHAT)
++            .is_some_and(|original| BOTTOM.set(original).is_ok());
++      least && bottom
++   }
++}
++
++pub fn ready() -> bool {
++   READY.load(Ordering::Acquire) && crate::discord::host_allocator().1.is_some()
++}
++
++pub fn set(colors: Option<bool>) {
++   let on = ON.swap(colors.is_some(), Ordering::AcqRel) != colors.is_some();
++   let colored = COLORS.swap(colors == Some(true), Ordering::AcqRel) != (colors == Some(true));
++   if on || colored {
++      TOLD.forget();
++      crate::accessories::invalidate_discord_windows();
++   }
++}
++
++impl Shown {
++   fn text(self) -> String {
++      let Self {
++         limit,
++         used,
++         selected,
++         ..
++      } = self;
++      if selected == 0 {
++         format!("{used}/{limit}")
++      } else {
++         format!("{selected}/{used}/{limit}")
++      }
++   }
++
++   const fn color(self, effects: bool) -> Option<u32> {
++      if !effects {
++         return Some(PLAIN);
++      }
++      let used = self.used.saturating_mul(100);
++      if used < self.limit.saturating_mul(50) {
++         None
++      } else if used < self.limit.saturating_mul(75) {
++         Some(YELLOW)
++      } else if used < self.limit.saturating_mul(90) {
++         Some(ORANGE)
++      } else {
++         Some(RED)
++      }
++   }
++}
++
++unsafe fn read(all: usize, index: u32, version: u32) -> Editor {
++   // SAFETY: Discord's own arguments.
++   let editor = unsafe { READ.wait()(all, index, version) };
++   if ON.load(Ordering::Acquire) {
++      EDITOR.set(editor.state);
++   }
++   editor
++}
++
++/// # Safety
++///
++/// `state` is null or a live editor laid out as `discord` says.
++unsafe fn selected(discord: &Discord, state: *const u8, len: usize) -> usize {
++   if state.is_null() {
++      return 0;
++   }
++   // SAFETY: from the caller.
++   let word = |at: usize| unsafe { state.add(at).cast::<usize>().read_unaligned() };
++   let EditorText {
++      text,
++      len: held,
++      start,
++      end,
++   } = discord.text;
++   let (text, start, end) = (word(text), word(start), word(end));
++   if word(held) != len || text == 0 || start >= end || end > len {
++      return 0;
++   }
++   // SAFETY: the editor's text, and the measure counts bytes one by one.
++   unsafe { (discord.length)((text as *const u8).add(start), end - start) }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Place {
++   Beside,
++   Under,
++   Other,
++   Discords,
++}
++
++const fn place(kind: Option<Kind>, row: bool, fits: bool) -> Place {
++   match kind {
++      Some(Kind::Chat) if row => Place::Beside,
++      Some(Kind::Edit) if fits => Place::Under,
++      Some(Kind::Other) => Place::Other,
++      _ => Place::Discords,
++   }
++}
++
++/// # Safety
++///
++/// `count` holds a count that is not [`NONE`], laid out as `discord` says.
++unsafe fn shown(discord: &Discord, count: *const u8, selected: usize) -> Shown {
++   // SAFETY: from the caller.
++   let word = |at: usize| unsafe { count.add(at).cast::<usize>().read_unaligned() };
++   Shown {
++      left: word(discord.left).cast_signed() as i64,
++      limit: word(discord.limit),
++      used: word(discord.used),
++      selected,
++   }
++}
++
++/// # Safety
++///
++/// As for [`shown`], and the count has no reason, so it owns nothing.
++unsafe fn take(discord: &Discord, count: *mut u8, selected: usize) -> Shown {
++   // SAFETY: from the caller. The tag is the first word.
++   unsafe {
++      let shown = shown(discord, count, selected);
++      count.cast::<usize>().write_unaligned(NONE);
++      shown
++   }
++}
++
++unsafe extern "C" fn count<const AT: usize>(
++   out: *mut u8,
++   text: *const u8,
++   len: usize,
++   limit: usize,
++) -> *mut u8 {
++   let editor = EDITOR.replace(std::ptr::null());
++   SHOWN.set(None);
++   BESIDE.set(None);
++   UNDER.set(false);
++   let discords = |out: *mut u8| {
++      // SAFETY: Discord's own arguments.
++      unsafe { COUNTS[AT].wait()(out, text, len, limit) }
++   };
++   let discord = DISCORD
++      .get()
++      .filter(|_| len > 0 && !out.is_null() && ON.load(Ordering::Acquire));
++   let Some(discord) = discord else {
++      return discords(out);
++   };
++   let place = place(
++      KINDS[AT].get().copied(),
++      crate::composer::first::hooked(),
++      FITS.load(Ordering::Acquire),
++   );
++   // SAFETY: the editor was handed out in this very draw.
++   let selected = unsafe { selected(discord, editor, len) };
++   // SAFETY: the same arguments, and the count goes to the same slot, which
++   // holds one afterwards.
++   unsafe {
++      match place {
++         Place::Under | Place::Other => {
++            let answer = (discord.always)(out, text, len, limit);
++            UNDER.set(place == Place::Under);
++            SHOWN.set(Some(shown(discord, out, selected)));
++            answer
++         },
++         Place::Beside | Place::Discords => {
++            let answer = discords(out);
++            if out.cast::<usize>().read_unaligned() == NONE {
++               if place == Place::Beside {
++                  let mut own = [0_usize; COUNT_WORDS];
++                  let own = own.as_mut_ptr().cast::<u8>();
++                  (discord.always)(own, text, len, limit);
++                  BESIDE.set(Some(shown(discord, own, selected)));
++               }
++            } else {
++               let reason = ROOM.get().map(|room| room.reason);
++               match reason.filter(|_| place == Place::Beside) {
++                  Some(reason) if out.add(reason).read() == NO_REASON => {
++                     BESIDE.set(Some(take(discord, out, selected)));
++                  },
++                  _ => SHOWN.set(Some(shown(discord, out, selected))),
++               }
++            }
++            answer
++         },
++      }
++   }
++}
++
++pub fn beside() -> Option<(String, Option<u32>)> {
++   let shown = BESIDE.take()?;
++   if TOLD.first(NUMBER) {
++      log::info!("character count: showed one");
++   }
++   let color = shown.color(COLORS.load(Ordering::Acquire));
++   Some((shown.text(), color.map(|rgba| rgba.rotate_right(8))))
++}
++
++unsafe extern "C" fn write<const AT: usize>(out: *mut u8, left: *const i64) -> *mut u8 {
++   // SAFETY: Discord's own arguments.
++   let answer = unsafe { WRITES[AT].wait()(out, left) };
++   COLOR.set(None);
++   SMALL.set(false);
++   if let Some(shown) = SHOWN.take()
++      && !out.is_null()
++      // SAFETY: the number Discord just wrote out.
++      && unsafe { left.read_unaligned() } == shown.left
++      // SAFETY: `out` is the `String` Discord just wrote.
++      && unsafe { crate::builtins::replace_string(out, &shown.text()) }
++   {
++      COLOR.set(shown.color(COLORS.load(Ordering::Acquire)));
++      SMALL.set(UNDER.get());
++      if TOLD.first(NUMBER) {
++         log::info!("character count: showed one");
++      }
++   }
++   answer
++}
++
++unsafe extern "C" fn paint<const AT: usize>(element: usize, color: u32) -> usize {
++   let color = COLOR.take().unwrap_or(color);
++   // SAFETY: Discord's own arguments, but for the color, which is any number.
++   unsafe { PAINTS[AT].wait()(element, color) }
++}
++
++unsafe extern "C" fn style<const AT: usize>(element: usize, style: u16) -> usize {
++   let &(original, small) = STYLES[AT].wait();
++   // SAFETY: Discord's own arguments, but for the style, which is one more of
++   // its table.
++   unsafe { original(element, if SMALL.take() { small } else { style }) }
++}
++
++const fn grows(room: &Room, px: f32) -> bool {
++   px.to_bits() != room.taller.to_bits()
++}
++
++fn room() -> Option<&'static Room> {
++   ROOM
++      .get()
++      .filter(|_| ON.load(Ordering::Acquire) && FITS.load(Ordering::Acquire))
++}
++
++unsafe extern "C" fn least(out: *mut u8, element: *mut u8, set: u32, px: f32) -> *mut u8 {
++   let set = if room().is_some_and(|room| !grows(room, px)) {
++      0
++   } else {
++      set
++   };
++   // SAFETY: Discord's own arguments. Without the third one the element moves
++   // to `out` as it is.
++   unsafe { LEAST.wait()(out, element, set, px) }
++}
++
++unsafe extern "C" fn bottom(element: usize, px: f32) -> usize {
++   let lower = room().is_some() && UNDER.get() && SHOWN.get().is_some();
++   // SAFETY: Discord's own arguments, but for the length, which is any number.
++   unsafe { BOTTOM.wait()(element, if lower { px * LOWER } else { px }) }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const LIMIT: usize = 2000;
++
++   fn shown(used: usize, selected: usize) -> Shown {
++      Shown {
++         left: 0,
++         limit: LIMIT,
++         used,
++         selected,
++      }
++   }
++
++   #[test]
++   fn the_count_says_what_is_there_and_selected() {
++      assert_eq!(shown(12, 0).text(), "12/2000");
++      assert_eq!(shown(12, 3).text(), "3/12/2000");
++      assert_eq!(shown(2100, 0).text(), "2100/2000");
++   }
++
++   #[test]
++   fn the_color_follows_how_full_it_is() {
++      for (used, color) in [
++         (1, None),
++         (999, None),
++         (1000, Some(YELLOW)),
++         (1499, Some(YELLOW)),
++         (1500, Some(ORANGE)),
++         (1799, Some(ORANGE)),
++         (1800, Some(RED)),
++         (2100, Some(RED)),
++      ] {
++         assert_eq!(shown(used, 0).color(true), color, "{used}");
++         assert_eq!(shown(used, 0).color(false), Some(PLAIN));
++      }
++      let nitro = Shown {
++         limit: 4000,
++         ..shown(1800, 0)
++      };
++      assert_eq!(nitro.color(true), None);
++   }
++
++   #[test]
++   fn a_count_goes_where_it_touches_nothing() {
++      for (kind, row, fits, wanted) in [
++         (Some(Kind::Chat), true, true, Place::Beside),
++         (Some(Kind::Chat), false, true, Place::Discords),
++         (Some(Kind::Edit), true, true, Place::Under),
++         (Some(Kind::Edit), true, false, Place::Discords),
++         (Some(Kind::Other), false, false, Place::Other),
++         (None, true, true, Place::Discords),
++      ] {
++         assert_eq!(place(kind, row, fits), wanted, "{kind:?} {row} {fits}");
++      }
++   }
++
++   #[test]
++   fn the_row_gets_the_count_once_with_its_color() {
++      BESIDE.set(Some(shown(1900, 5)));
++      COLORS.store(true, Ordering::Release);
++      assert_eq!(beside(), Some(("5/1900/2000".to_owned(), Some(0xFFF8_5B5F))));
++      assert_eq!(beside(), None);
++   }
++
++   #[test]
++   fn an_edited_message_keeps_its_height() {
++      let room = Room {
++         reason: 0x28,
++         edited: 0,
++         taller: 90.0,
++         bottom: 0,
++      };
++      assert!(!grows(&room, 90.0));
++      assert!(grows(&room, 114.0), "a reason needs its room");
++   }
++
++   unsafe extern "C" fn always(
++      out: *mut u8,
++      _text: *const u8,
++      _len: usize,
++      _limit: usize,
++   ) -> *mut u8 {
++      out
++   }
++
++   unsafe extern "C" fn length(text: *const u8, len: usize) -> usize {
++      let text = unsafe { std::slice::from_raw_parts(text, len) };
++      str::from_utf8(text).unwrap().encode_utf16().count()
++   }
++
++   const DISCORDS: Discord = Discord {
++      always,
++      length,
++      left: 8,
++      limit: 0x30,
++      used: 0x38,
++      text: EditorText {
++         text:  0,
++         len:   8,
++         start: 0x10,
++         end:   0x18,
++      },
++   };
++
++   #[test]
++   fn a_count_taken_out_leaves_only_the_tag_for_none() {
++      let mut count = [1_usize, 300, 11, 12, 13, 14, 2000, 1700, 15];
++      let before = count;
++      let taken = unsafe { take(&DISCORDS, count.as_mut_ptr().cast(), 4) };
++      assert_eq!(taken, Shown {
++         left:     300,
++         limit:    2000,
++         used:     1700,
++         selected: 4,
++      });
++      assert_eq!(count[0], NONE);
++      assert_eq!(count[1..], before[1..]);
++   }
++
++   #[test]
++   fn only_a_real_selection_counts() {
++      let discord = DISCORDS;
++      let text = "a😀bc";
++      let count = |len: usize, start: usize, end: usize, given: usize| {
++         let editor = [text.as_ptr() as usize, len, start, end];
++         unsafe { selected(&discord, editor.as_ptr().cast(), given) }
++      };
++      let len = text.len();
++      assert_eq!(count(len, 0, len, len), 5);
++      assert_eq!(count(len, 1, 5, len), 2);
++      assert_eq!(count(len, 2, 2, len), 0);
++      assert_eq!(count(len, 0, len + 1, len), 0);
++      assert_eq!(count(len, 0, len, len - 1), 0);
++      assert_eq!(unsafe { selected(&discord, std::ptr::null(), len) }, 0);
++   }
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 00474c76..8a8b50a8 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2528,6 +2528,17 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "typed count",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         Ok(format!("{:x?}", typed_count::typed_count(ix)?))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "emoji loader",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/typed_count.rs b/crates/sigs/src/locate/typed_count.rs
+new file mode 100644
+index 00000000..2c935369
+--- /dev/null
++++ b/crates/sigs/src/locate/typed_count.rs
+@@ -0,0 +1,726 @@
++use std::collections::BTreeSet;
++
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Op,
++      Step,
++      Value,
++   },
++};
++
++const COUNT: &[u8] = b"length-count";
++const HOLDER: &[u8] = b"char-count";
++const DEPTH: usize = 5;
++const STATE_MOST: usize = 0x120;
++const NONE: u64 = 2;
++const SOME: u64 = 1;
++const WORDS: usize = 9;
++const READ_REACH: usize = 60;
++const COLOR_REACH: usize = 24;
++const PAIR: usize = 20;
++const NEAR: usize = 14;
++const PIXELS: std::ops::Range<f32> = 1.0..400.0;
++const STYLE: usize = 0x28;
++const NAME: usize = 40;
++const STYLES: u16 = 64;
++const SMALL: f32 = 10.0;
++const LINE: f32 = 12.0;
++const THEME_COLORS: u64 = 0x100;
++
++#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
++pub struct TypedCount {
++   pub always: usize,
++   pub length: usize,
++   pub left:   usize,
++   pub limit:  usize,
++   pub used:   usize,
++   pub boxes:  Vec<TextBox>,
++   pub drawn:  Vec<DrawnCount>,
++   pub text:   EditorText,
++   pub room:   Result<Room, String>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
++pub struct Room {
++   pub reason: usize,
++   pub edited: usize,
++   pub taller: f32,
++   pub bottom: usize,
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub enum Kind {
++   Chat,
++   Edit,
++   Other,
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub struct TextBox {
++   pub count: usize,
++   pub read:  Option<usize>,
++   pub kind:  Option<Kind>,
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub struct DrawnCount {
++   pub value: usize,
++   pub color: usize,
++   pub small: Option<Small>,
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub struct Small {
++   pub call:  usize,
++   pub style: u16,
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub struct EditorText {
++   pub text:  usize,
++   pub len:   usize,
++   pub start: usize,
++   pub end:   usize,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Layout {
++   left:   usize,
++   limit:  usize,
++   used:   usize,
++   always: bool,
++}
++
++pub fn typed_count(ix: &Index<'_>) -> Found<TypedCount> {
++   let above = ix
++      .literal(COUNT)
++      .iter()
++      .filter_map(|func| Some((drawn(ix, func)?, above_of(func))))
++      .collect::<Vec<_>>();
++   let (length, states) = states(ix, above.iter().flat_map(|(_, above)| above))?;
++   let layout = states[0].1;
++   if states.iter().any(|(_, other)| {
++      (other.left, other.limit, other.used) != (layout.left, layout.limit, layout.used)
++   }) {
++      return Err("the counts of message boxes are laid out differently".to_owned());
++   }
++   let always = crate::only(
++      states
++         .iter()
++         .filter(|(_, layout)| layout.always)
++         .map(|(start, _)| *start)
++         .collect(),
++      "count for any text",
++   )?;
++   let text = editor_text(ix)?;
++   let corner = corner(ix);
++   let mut boxes = Vec::new();
++   let mut used = Vec::new();
++   for (state, _) in states.iter().filter(|(state, _)| *state != always) {
++      for func in ix.funcs(ix.call_sites(*state)).iter() {
++         let under = above
++            .iter()
++            .filter(|(_, above)| above.contains(&func.start))
++            .map(|(drawn, _)| *drawn)
++            .collect::<Vec<_>>();
++         if under.is_empty() {
++            continue;
++         }
++         used.extend(under);
++         let body = insns(ix, func);
++         for (at, insn) in body.iter().enumerate() {
++            if called(insn) == Some(*state) {
++               boxes.push(TextBox {
++                  count: usize::try_from(insn.ip()).map_err(|err| err.to_string())?,
++                  read:  editor_read(&body[..at], &text),
++                  kind:  corner.as_ref().ok().map(|corner| corner.kind(func.start)),
++               });
++            }
++         }
++      }
++   }
++   let reads = boxes
++      .iter()
++      .filter_map(|place| called_at(ix, place.read?))
++      .collect::<BTreeSet<_>>();
++   if reads.len() > 1 {
++      return Err("message boxes get their editors from different functions".to_owned());
++   }
++   used.sort_unstable();
++   used.dedup();
++   boxes.sort_unstable();
++   if boxes.is_empty() {
++      return Err("no message box draws a count".to_owned());
++   }
++   Ok(TypedCount {
++      always,
++      length,
++      left: layout.left,
++      limit: layout.limit,
++      used: layout.used,
++      boxes,
++      drawn: used,
++      text,
++      room: corner.map(|corner| corner.room),
++   })
++}
++
++fn called_at(ix: &Index<'_>, site: usize) -> Option<usize> {
++   insns(ix, &ix.function(site)?)
++      .iter()
++      .find(|insn| usize::try_from(insn.ip()) == Ok(site))
++      .and_then(called)
++}
++
++fn states<'ix>(
++   ix: &Index<'_>,
++   boxes: impl Iterator<Item = &'ix usize>,
++) -> Found<(usize, Vec<(usize, Layout)>)> {
++   let boxes: BTreeSet<_> = boxes.collect();
++   let mut called = BTreeSet::new();
++   for start in boxes {
++      called.extend(ix.func(*start)?.calls());
++   }
++   let found = called
++      .into_iter()
++      .filter_map(|start| ix.func(start).ok())
++      .filter(|func| func.size() <= STATE_MOST)
++      .filter_map(|func| {
++         Some((
++            *func.calls().first()?,
++            func.start,
++            layout(ix, &func.steps())?,
++         ))
++      })
++      .collect::<Vec<_>>();
++   let length = crate::only(
++      found
++         .iter()
++         .map(|(length, ..)| *length)
++         .collect::<BTreeSet<_>>()
++         .into_iter()
++         .collect(),
++      "measure of a message's text",
++   )?;
++   Ok((
++      length,
++      found
++         .into_iter()
++         .map(|(_, start, layout)| (start, layout))
++         .collect(),
++   ))
++}
++
++fn layout(ix: &Index<'_>, steps: &[Step]) -> Option<Layout> {
++   let call = steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Call(_)))?;
++   let kept = |arg: usize| {
++      let arg = ix.isa.arg(arg)?;
++      steps[..call].iter().find_map(|step| {
++         match step.op {
++            Op::Move { dst, src } if src == arg => Some(dst),
++            _ => None,
++         }
++      })
++   };
++   let (out, limit_reg) = (kept(0)?, kept(3)?);
++   let ret = ix.isa.ret();
++   let used_reg = steps[call + 1..].iter().take(4).find_map(|step| {
++      match step.op {
++         Op::Move { dst, src } if src == ret => Some(dst),
++         _ => None,
++      }
++   });
++   let mut tags = Vec::new();
++   let (mut left, mut limit, mut used) = (Vec::new(), Vec::new(), Vec::new());
++   for step in &steps[call + 1..] {
++      let Op::Store {
++         value,
++         base,
++         offset,
++         size: 8,
++      } = step.op
++      else {
++         continue;
++      };
++      if base != out {
++         continue;
++      }
++      let offset = usize::try_from(offset).ok()?;
++      match value {
++         Value::Imm(tag) if offset == 0 => tags.push(tag),
++         Value::Reg(_) if offset == 0 => tags.push(SOME),
++         Value::Reg(reg) if reg == limit_reg => limit.push(offset),
++         Value::Reg(reg) if Some(reg) == used_reg || used_reg.is_none() && reg == ret => {
++            used.push(offset);
++         },
++         Value::Reg(_) => left.push(offset),
++         Value::Imm(_) => return None,
++      }
++   }
++   let always = match tags.as_slice() {
++      [SOME] => true,
++      [_, _] if tags.contains(&NONE) && tags.contains(&SOME) => false,
++      _ => return None,
++   };
++   match (&left[..], &limit[..], &used[..]) {
++      (&[left], &[limit], &[used]) if [left, limit, used].iter().all(|at| *at < WORDS * 8) => {
++         Some(Layout {
++            left,
++            limit,
++            used,
++            always,
++         })
++      },
++      _ => None,
++   }
++}
++
++fn above_of(func: &Func<'_>) -> Vec<usize> {
++   let mut all = Vec::new();
++   let mut level = func.callers();
++   for _ in 0..DEPTH {
++      all.extend(level.iter().map(|func| func.start));
++      level = level.callers();
++   }
++   all
++}
++
++fn drawn(ix: &Index<'_>, func: &Func<'_>) -> Option<DrawnCount> {
++   let body = insns(ix, func);
++   let kept = body
++      .iter()
++      .take(COLOR_REACH * 2)
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op0_register().is_gpr64()
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_displacement64() == 8
++            && insn.memory_index() == Register::None
++            && insn.memory_base() != Register::RBP
++      })?
++      .op0_register();
++   let slot = body.iter().position(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Register
++         && insn.op1_register() == kept
++         && insn.memory_base() == Register::RDX
++         && insn.memory_displacement64() == 0
++   })?;
++   let value = body[slot..]
++      .iter()
++      .take(COLOR_REACH)
++      .find(|insn| called(insn).is_some())?;
++   let adds = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Add
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Immediate32to64
++            && insn.immediate(1) >= THEME_COLORS
++      })
++      .map(|(at, insn)| (at, insn.op0_register(), insn.immediate(1)))
++      .collect::<Vec<_>>();
++   let pairs = adds
++      .windows(2)
++      .filter(|pair| {
++         pair[0].1 == pair[1].1 && pair[1].0 - pair[0].0 <= PAIR && pair[0].2 + 4 == pair[1].2
++      })
++      .filter_map(|pair| {
++         let after = &body[pair[1].0 + 1..];
++         let load = after.first()?;
++         let loads = load.mnemonic() == Mnemonic::Mov
++            && load.op0_kind() == OpKind::Register
++            && load.op0_register() == Register::EDX
++            && load.op1_kind() == OpKind::Memory
++            && load.memory_base() == pair[0].1
++            && load.memory_displacement64() == 0;
++         loads
++            .then(|| after.iter().take(6).find(|insn| called(insn).is_some()))
++            .flatten()
++      })
++      .collect::<Vec<&Instruction>>();
++   let &[color] = pairs.as_slice() else {
++      return None;
++   };
++   let after = body.iter().position(|insn| insn.ip() > value.ip())?;
++   Some(DrawnCount {
++      value: usize::try_from(value.ip()).ok()?,
++      color: usize::try_from(color.ip()).ok()?,
++      small: small(ix, &body[after..]),
++   })
++}
++
++fn small(ix: &Index<'_>, body: &[Instruction]) -> Option<Small> {
++   let (style, call) = body.windows(2).find_map(|pair| {
++      let sets = pair[0].mnemonic() == Mnemonic::Mov
++         && pair[0].op0_kind() == OpKind::Register
++         && pair[0].op0_register() == Register::DX
++         && pair[0].op1_kind() == OpKind::Immediate16;
++      (sets && called(&pair[1]).is_some()).then(|| (pair[0].immediate16(), &pair[1]))
++   })?;
++   let styles = insns(ix, &ix.function(called(call)?)?)
++      .iter()
++      .filter_map(|insn| ix.function(called(insn)?))
++      .flat_map(|func| insns(ix, &func))
++      .filter(|insn| insn.mnemonic() == Mnemonic::Lea && insn.is_ip_rel_memory_operand())
++      .filter_map(|insn| {
++         let table = usize::try_from(insn.ip_rel_memory_address()).ok()?;
++         let named = text_style(ix, table, style)?;
++         let weight = named.name.split_once('/')?.1;
++         let wanted = format!("footnote/{weight}");
++         (0..STYLES).find(|&at| {
++            text_style(ix, table, at)
++               .is_some_and(|small| small.name == wanted && small.px == SMALL && small.line == LINE)
++         })
++      })
++      .collect::<BTreeSet<_>>();
++   let mut styles = styles.into_iter();
++   let (Some(style), None) = (styles.next(), styles.next()) else {
++      return None;
++   };
++   Some(Small {
++      call: usize::try_from(call.ip()).ok()?,
++      style,
++   })
++}
++
++struct TextStyle {
++   name: String,
++   px:   f32,
++   line: f32,
++}
++
++fn text_style(ix: &Index<'_>, table: usize, at: u16) -> Option<TextStyle> {
++   let entry = ix.image.read(table + usize::from(at) * STYLE, STYLE)?;
++   let word = |at: usize| entry[at..at + 8].try_into().map(usize::from_le_bytes).ok();
++   let length = |at: usize| entry[at..at + 4].try_into().map(f32::from_le_bytes).ok();
++   let len = word(8).filter(|len| (1..=NAME).contains(len))?;
++   let name = str::from_utf8(ix.image.read(word(0)?, len)?).ok()?;
++   Some(TextStyle {
++      name: name.to_owned(),
++      px:   length(16)?,
++      line: length(20)?,
++   })
++}
++
++fn editor_read(body: &[Instruction], text: &EditorText) -> Option<usize> {
++   let from = body.len().saturating_sub(READ_REACH);
++   let near = &body[from..];
++   let reads = |at: usize| {
++      near.iter().enumerate().rfind(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_index() == Register::None
++            && insn.memory_displacement64() == at as u64
++      })
++   };
++   let (first, start) = reads(text.text)?;
++   let (_, len) = reads(text.len)?;
++   let editor = start.memory_base();
++   if len.memory_base() != editor {
++      return None;
++   }
++   let kept = near[..first].iter().rposition(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Register
++         && insn.op0_register() == editor
++         && insn.op1_kind() == OpKind::Register
++         && insn.op1_register() == Register::RAX
++   })?;
++   let read = near[..kept]
++      .iter()
++      .rev()
++      .take(3)
++      .find(|insn| called(insn).is_some())?;
++   usize::try_from(read.ip()).ok()
++}
++
++fn editor_text(ix: &Index<'_>) -> Found<EditorText> {
++   let found = ix
++      .source(r"rich_text\state.rs")
++      .iter()
++      .filter_map(|func| clamped(&insns(ix, func)))
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .collect();
++   crate::only(found, "text and selection of an editor")
++}
++
++fn clamped(body: &[Instruction]) -> Option<EditorText> {
++   body.windows(8).find_map(|run| {
++      let load = |insn: &Instruction| {
++         (insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op0_register().is_gpr64()
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_index() == Register::None)
++            .then(|| {
++               (
++                  insn.op0_register(),
++                  insn.memory_base(),
++                  insn.memory_displacement64(),
++               )
++            })
++      };
++      let compares = |insn: &Instruction, one: Register, two: Register| {
++         insn.mnemonic() == Mnemonic::Cmp
++            && insn.op0_register() == one
++            && insn.op1_register() == two
++      };
++      let (len, state, len_at) = load(&run[0])?;
++      let (start, same, start_at) = load(&run[1])?;
++      let (end, again, end_at) = load(&run[4])?;
++      let held = same == state
++         && again == state
++         && end_at == start_at + 8
++         && compares(&run[2], start, len)
++         && run[3].mnemonic() == Mnemonic::Cmovae
++         && run[3].op0_register() == start
++         && run[3].op1_register() == len
++         && compares(&run[5], end, len)
++         && run[6].mnemonic() == Mnemonic::Cmovb
++         && run[6].op0_register() == len
++         && run[6].op1_register() == end
++         && run[7].mnemonic() == Mnemonic::Mov
++         && run[7].op0_kind() == OpKind::Memory
++         && run[7].memory_base() == state
++         && run[7].memory_displacement64() == start_at
++         && run[7].op1_register() == start;
++      let len_at = usize::try_from(len_at).ok()?;
++      held.then_some(EditorText {
++         text:  len_at.checked_sub(8)?,
++         len:   len_at,
++         start: usize::try_from(start_at).ok()?,
++         end:   usize::try_from(end_at).ok()?,
++      })
++   })
++}
++
++struct Corner {
++   room: Room,
++   chat: usize,
++   edit: usize,
++}
++
++impl Corner {
++   const fn kind(&self, func: usize) -> Kind {
++      if func == self.chat {
++         Kind::Chat
++      } else if func == self.edit {
++         Kind::Edit
++      } else {
++         Kind::Other
++      }
++   }
++}
++
++fn corner(ix: &Index<'_>) -> Found<Corner> {
++   let (holder, bottom) = crate::only(
++      ix.literal(HOLDER)
++         .iter()
++         .flat_map(|func| {
++            func
++               .calls()
++               .into_iter()
++               .filter_map(|start| bottom(ix, &insns(ix, &ix.function(start)?)))
++               .map(|site| (func.start, site))
++               .collect::<Vec<_>>()
++         })
++         .collect(),
++      "element around a count",
++   )?;
++   let boxes = ix.func(holder)?.callers().callers();
++   let mut chats = Vec::new();
++   let mut edits = Vec::new();
++   for func in boxes.iter() {
++      let body = insns(ix, func);
++      for insn in &body {
++         let Some(target) = called(insn).and_then(|start| ix.function(start)) else {
++            continue;
++         };
++         let site = usize::try_from(insn.ip()).map_err(|err| err.to_string())?;
++         let inner = insns(ix, &target);
++         if let Some((reason, [reasoned, counted])) = reserved(ix, &inner)
++            && reasoned > counted
++            && reason < WORDS * 8
++         {
++            chats.push((reason, func.start));
++         } else if sets_least(&inner)
++            && let Some([reasoned, taller]) = least(ix, &body)
++            && reasoned > taller
++         {
++            edits.push((site, taller, func.start));
++         }
++      }
++   }
++   let (reason, chat) = crate::only(chats, "room for the count of the chat")?;
++   let (edited, taller, edit) = crate::only(edits, "room for the count of an edited message")?;
++   Ok(Corner {
++      room: Room {
++         reason,
++         edited,
++         taller: f32::from_bits(taller),
++         bottom,
++      },
++      chat,
++      edit,
++   })
++}
++
++fn pixels(ix: &Index<'_>, at: usize) -> Option<u32> {
++   let bytes = ix.image.read(at, size_of::<f32>())?.try_into().ok()?;
++   Some(f32::from_le_bytes(bytes))
++      .filter(|px| PIXELS.contains(px))
++      .map(f32::to_bits)
++}
++
++fn picked(ix: &Index<'_>, body: &[Instruction]) -> Option<[u32; 2]> {
++   let [table, load] = body else {
++      return None;
++   };
++   let picks = table.mnemonic() == Mnemonic::Lea
++      && table.is_ip_rel_memory_operand()
++      && load.mnemonic() == Mnemonic::Movss
++      && load.op0_kind() == OpKind::Register
++      && load.op1_kind() == OpKind::Memory
++      && load.memory_base() == table.op0_register()
++      && load.memory_index() != Register::None
++      && load.memory_index_scale() == 4
++      && load.memory_displacement64() == 0;
++   if !picks {
++      return None;
++   }
++   let table = usize::try_from(table.ip_rel_memory_address()).ok()?;
++   Some([pixels(ix, table)?, pixels(ix, table + 4)?])
++}
++
++fn reserved(ix: &Index<'_>, body: &[Instruction]) -> Option<(usize, [u32; 2])> {
++   let [clear, test, pick, table, load, back, ..] = body else {
++      return None;
++   };
++   let reads = clear.mnemonic() == Mnemonic::Xor
++      && clear.op0_register() == Register::EAX
++      && test.mnemonic() == Mnemonic::Cmp
++      && test.op0_kind() == OpKind::Memory
++      && test.memory_base() == Register::RCX
++      && test.memory_index() == Register::None
++      && test.op1_kind() == OpKind::Immediate8
++      && test.immediate8() == u8::MAX
++      && pick.mnemonic() == Mnemonic::Sete
++      && pick.op0_register() == Register::AL
++      && load.op0_register() == Register::XMM0
++      && back.mnemonic() == Mnemonic::Ret;
++   let reason = usize::try_from(test.memory_displacement64()).ok()?;
++   reads
++      .then(|| picked(ix, &[*table, *load]))
++      .flatten()
++      .map(|heights| (reason, heights))
++}
++
++fn sets_least(body: &[Instruction]) -> bool {
++   let head = &body[..body.len().min(NEAR)];
++   let asks = head.iter().position(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Register
++         && insn.op0_register() == Register::R8D
++         && matches!(
++            insn.op1_kind(),
++            OpKind::Immediate8to32 | OpKind::Immediate32
++         )
++         && insn.immediate(1) == 1
++   });
++   asks.is_some_and(|at| {
++      head[at + 1..].iter().take(3).any(|insn| {
++         insn.mnemonic() == Mnemonic::Movaps
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::XMM3
++      })
++   })
++}
++
++fn least(ix: &Index<'_>, body: &[Instruction]) -> Option<[u32; 2]> {
++   crate::only(
++      body
++         .windows(2)
++         .filter_map(|pair| picked(ix, pair))
++         .collect(),
++      "heights of the box of an edited message",
++   )
++   .ok()
++}
++
++fn bottom(ix: &Index<'_>, body: &[Instruction]) -> Option<usize> {
++   let asks = body.iter().take(NEAR).any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RDX
++         && insn.op1_kind() == OpKind::Immediate8
++         && insn.immediate8() == 1
++   });
++   let edges = body
++      .iter()
++      .filter_map(|insn| {
++         let edge = edge(&insns(ix, &ix.function(called(insn)?)?))?;
++         Some((edge, usize::try_from(insn.ip()).ok()?))
++      })
++      .collect::<Vec<_>>();
++   match edges.as_slice() {
++      &[(one, site), (two, _)] if asks && one == two + 8 => Some(site),
++      _ => None,
++   }
++}
++
++fn edge(body: &[Instruction]) -> Option<u64> {
++   let takes = body.iter().take(NEAR).any(|insn| {
++      insn.op0_kind() == OpKind::Register
++         && insn.op1_kind() == OpKind::Register
++         && insn.op1_register() == Register::XMM1
++   });
++   let stores = body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.memory_base() == Register::RAX
++            && insn.memory_displacement64() >= THEME_COLORS
++      })
++      .collect::<Vec<_>>();
++   match stores.as_slice() {
++      [store] if takes => Some(store.memory_displacement64()),
++      _ => None,
++   }
++}
++
++fn called(insn: &Instruction) -> Option<usize> {
++   (insn.mnemonic() == Mnemonic::Call && insn.op0_kind() == OpKind::NearBranch64)
++      .then(|| usize::try_from(insn.near_branch64()).ok())
++      .flatten()
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 93036f95..5cb56054 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1009,6 +1009,10 @@ pub static MESSAGE_CLOCK: Locator<locate::message_clock::MessageClock> =
+    Locator::new("message_clock::message_clock", |ix| {
+       locate::message_clock::message_clock(ix)
+    });
++pub static TYPED_COUNT: Locator<locate::typed_count::TypedCount> =
++   Locator::new("typed_count::typed_count", |ix| {
++      locate::typed_count::typed_count(ix)
++   });
+ 
+ static ALL: &[&dyn Prefetch] = &[
+    &PLUGIN_REQUESTS,
+@@ -1053,6 +1057,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &TYPING_LINE,
+    &MESSAGE_CLOCK,
+    #[cfg(windows)]
++   &TYPED_COUNT,
++   #[cfg(windows)]
+    &SEARCH_MENU,
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    &RICH_TEXT_FOCUS,

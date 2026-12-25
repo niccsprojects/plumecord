@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use plumecord_sdk::is_discords;
 
-use crate::Hook;
 use crate::exports::sunbird::plugin::ui_handler::Event;
 use crate::files::{
     ENTRIES, Folder, Listing, Name, Opens, ZIP_CAP, ZipError, file_name, folders, is_zip, opening,
@@ -16,9 +15,10 @@ use crate::sunbird::plugin::http::{FetchError, Method, Request, fetch};
 use crate::sunbird::plugin::log::Level;
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Align, Button, ButtonStyle, Component, Dialog, DialogSize, Image, Mounted, Node, Scroll, Space,
-    Stack, Text, TextStyle, copy, mount, open_dialog, toast,
+    Align, ButtonStyle, Component, Dialog, DialogSize, Image, Mounted, Node, Scroll, Space,
+    TextStyle, copy, mount, open_dialog, toast,
 };
+use crate::{Hook, parts};
 
 const LIMIT_HEADER: &str = "plumecord-limit";
 const TEXT_HEIGHT: u32 = 480;
@@ -290,7 +290,7 @@ async fn open(zip: &Zip, at: usize) -> Option<()> {
     } else {
         None
     };
-    let root = create(Hook::ZipDialog, &stacked(Space::Sm))?;
+    let root = create(Hook::ZipDialog, &parts::column(Space::Sm, Align::Stretch))?;
     match picture {
         Some(url) => {
             let image = Component::Image(Image {
@@ -302,7 +302,7 @@ async fn open(zip: &Zip, at: usize) -> Option<()> {
         }
         None => insert_text(&root, &String::from_utf8_lossy(&bytes))?,
     }
-    let footer = create(Hook::ZipPart, &stacked(Space::Sm))?;
+    let footer = create(Hook::ZipPart, &parts::column(Space::Sm, Align::Stretch))?;
     if how == Opens::Text {
         footer.insert(
             &button(Hook::ZipCopy, "Copy", ButtonStyle::Secondary)?,
@@ -354,16 +354,7 @@ fn insert_text(root: &Node, text: &str) -> Option<()> {
 }
 
 fn button(tag: Hook, label: &str, style: ButtonStyle) -> Option<Node> {
-    create(
-        tag,
-        &Component::Button(Button {
-            label: label.to_owned(),
-            icon: None,
-            style,
-            active: false,
-            disabled: false,
-        }),
-    )
+    create(tag, &parts::button(label, style))
 }
 
 impl Panel {
@@ -448,45 +439,16 @@ fn create(tag: Hook, component: &Component) -> Option<Node> {
     Node::create(tag.into(), component).ok()
 }
 
-const fn stacked(gap: Space) -> Component {
-    Component::Column(Stack {
-        gap,
-        align: Align::Stretch,
-        wrap: false,
-    })
-}
-
 fn column() -> Option<Node> {
-    create(
-        Hook::ZipPart,
-        &Component::Column(Stack {
-            gap: Space::None,
-            align: Align::Start,
-            wrap: false,
-        }),
-    )
+    create(Hook::ZipPart, &parts::column(Space::None, Align::Start))
 }
 
 fn flat() -> Option<Node> {
-    create(
-        Hook::ZipPart,
-        &Component::Row(Stack {
-            gap: Space::Xs,
-            align: Align::Center,
-            wrap: true,
-        }),
-    )
+    create(Hook::ZipPart, &parts::row(Space::Xs, true))
 }
 
 fn text(value: &str, style: TextStyle) -> Option<Node> {
-    create(
-        Hook::ZipPart,
-        &Component::Text(Text {
-            value: value.to_owned(),
-            style,
-            color: None,
-        }),
-    )
+    create(Hook::ZipPart, &parts::text(value, style, None))
 }
 
 fn link(id: u64, label: &str, to: Link) -> Option<Node> {

@@ -1,5 +1,6 @@
 mod links;
 mod opening;
+mod people;
 mod players;
 mod previews;
 mod replies;
@@ -22,6 +23,7 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::fields!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::relationships!(crate::sunbird::plugin);
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -33,10 +35,12 @@ enum Hook {
     Again,
     Send,
     Tip,
+    Point,
     LinkTip,
     ReplyTip,
     Row,
     Search,
+    People,
 }
 
 #[expect(dead_code, reason = "hooks stay while their toggle holds them")]
@@ -44,6 +48,12 @@ enum Held {
     Switches,
     Sending(SendHook),
 }
+
+const CATCHING_UP: [Toggle; 3] = [
+    Toggle::MessageLinkEmbeds,
+    Toggle::MessageLinkTooltip,
+    Toggle::ValidReply,
+];
 
 thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
@@ -56,7 +66,10 @@ fn is_on(toggle: Toggle) -> bool {
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     let ready = match toggle {
         Toggle::NormalizeMessageLinks => return Ok(Held::Sending(hook_send(Hook::Send.into()))),
-        Toggle::MessageLinkEmbeds | Toggle::ValidReply => previews::watch(),
+        Toggle::MessageLinkEmbeds => previews::watch(),
+        Toggle::ValidReply => opening::enable(toggle)
+            .map_err(str::to_owned)
+            .and_then(|()| previews::watch()),
         Toggle::MessageLinkTooltip => replies::enable_tooltips(),
         Toggle::BetterYouTubeEmbeds => players::youtube().map_err(str::to_owned),
         Toggle::FixSpotifyEmbeds => players::spotify().map_err(str::to_owned),
@@ -86,17 +99,35 @@ module! {
             settings.extend(opening::settings());
             host::define(settings);
             host::report(&sync());
+            people::sync().await;
             Ok(())
         }
 
-        async fn setting_changed(_key: String, _value: Value) {
+        async fn setting_changed(key: String, _value: Value) {
+            let before = CATCHING_UP.map(is_on);
             host::report(&sync());
+            people::sync().await;
+            let turned_on = CATCHING_UP
+                .into_iter()
+                .zip(before)
+                .any(|(toggle, was_on)| !was_on && is_on(toggle));
+            if turned_on {
+                previews::catch_up().await;
+            } else if previews::is_setting(&key) {
+                previews::refresh().await;
+            }
         }
 
         async fn account_switched(_user: u64) {
             previews::forget();
             replies::forget();
             host::report(&sync());
+            people::sync().await;
+            previews::catch_up().await;
+        }
+
+        async fn gateway_event(_tag: Hook, payload: &Payload) {
+            people::changed(payload).await;
         }
 
         fn send(_tag: Hook, text: String, _place: Place) -> SendVerdict {
@@ -128,7 +159,8 @@ module! {
             match tag {
                 Hook::Load => previews::load().await,
                 Hook::Again => previews::again(id).await,
-                Hook::Tip => replies::find(id).await,
+                Hook::Tip => replies::find(id, previews::Ask::Nobody).await,
+                Hook::Point => replies::find(id, previews::Ask::Discord).await,
                 _ => {}
             }
         }

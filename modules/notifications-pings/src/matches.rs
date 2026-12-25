@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use plumecord_sdk::default_avatar;
+use plumecord_sdk::{default_avatar, written_at};
 use sunbird_sdk::Slot;
 
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
@@ -12,15 +12,14 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Align, Badge, ButtonStyle, Choice, Component, Image, Mounted, Node, Scroll, Space, Stack,
-    TextStyle, choose, mount, open_page, open_url, toast,
+    Align, Badge, ButtonStyle, Choice, Component, Image, Mounted, Node, Scroll, Space, TextStyle,
+    choose, mount, open_page, open_url, toast,
 };
-use crate::{Hook, Toggle, fields, host, times};
+use crate::{Hook, Toggle, fields, host, parts, times};
 
 const TITLE: &str = "Keyword matches";
 const HEIGHT: u32 = 480;
 const AVATAR: u32 = 40;
-const EPOCH: u64 = 1_420_070_400_000;
 const JUMP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 10.7h12.6l-4.4-4.4L13 4.5l7.5 7.5-7.5 7.5-1.8-1.8 4.4-4.4H3z"/></svg>"#;
 const PLACES: &str = "SELECT substr(c.k, 22), json_extract(CAST(c.v AS TEXT), '$.name'), \
     json_extract(CAST(g.v AS TEXT), '$.properties.name') \
@@ -169,11 +168,7 @@ fn draw_match(index: u32, found: &Match, places: &HashMap<u64, String>) -> Optio
     let line = hint(
         create(
             Hook::Window,
-            &Component::Row(Stack {
-                gap: Space::Lg,
-                align: Align::Start,
-                wrap: false,
-            }),
+            &Component::Row(parts::stack(Space::Lg, Align::Start)),
         )?,
         &["message"],
     );
@@ -201,10 +196,7 @@ fn draw_match(index: u32, found: &Match, places: &HashMap<u64, String>) -> Optio
         }
         .to_owned()
     });
-    let at = times::shown_ms(
-        (found.id >> 22).saturating_add(EPOCH),
-        times::TimeStyle::DateAndClock,
-    );
+    let at = times::shown_ms(written_at(found.id), times::TimeStyle::DateAndClock);
     head.insert(
         &text(
             &format!("{place} \u{b7} {at}"),

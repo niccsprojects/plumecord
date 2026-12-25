@@ -39,6 +39,7 @@ const MAX_PATH: usize = 32 << 10;
 const EXT: &str = ".theme.toml";
 const TOML: &str = ".toml";
 const BROKEN_LOOK: (&str, &str) = ("look-broken", TOML);
+const BROKEN_STATE: (&str, &str) = ("state-broken", ".json");
 const ODD_NAME: &str = "Its file name may only have small letters, numbers and single dashes";
 const OLD_EXT: &str = ".theme.css";
 const OURS: &str = "plumecord-";
@@ -162,7 +163,7 @@ pub enum StoreError {
     GitHubPage,
     #[error("Couldn't download the theme from {host}")]
     Download { host: String },
-    #[error("This is a Vencord theme. Plumecord can't use Vencord themes, pick a Plumecord theme")]
+    #[error("Vencord and BetterDiscord themes don't work here. Pick or make a Plumecord theme")]
     Vencord,
     #[error("The wallpaper is not a PNG, JPEG, GIF or WebP image")]
     ImageType,
@@ -197,7 +198,10 @@ type Installed<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 #[must_use]
 pub fn state(dirs: &Dirs) -> State {
-    let raw = raw_state(dirs).unwrap_or_default();
+    let raw: Map<String, Value> = read_plain(&dirs.store().join(STATE), MAX_STATE)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
     State {
         theme: raw.get("theme").and_then(Value::as_str).and_then(Id::parse),
         advanced: raw.get("advanced").and_then(Value::as_bool) == Some(true),
@@ -436,6 +440,117 @@ pub fn add_bytes(bytes: &[u8], dirs: &Dirs) -> Result<Added, StoreError> {
         slug,
         name: theme.name,
     })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Carried {
+    pub own: Vec<String>,
+    pub chosen: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Brought {
+    pub added: usize,
+    pub chosen: Option<Id>,
+}
+
+fn without_picture(theme: &Theme) -> Option<String> {
+    let theme = Theme {
+        wallpaper: None,
+        ..theme.clone()
+    };
+    Some(write_shared(&theme, None)).filter(|text| fits(text.as_bytes()))
+}
+
+fn plain(look: &Theme) -> bool {
+    let look = Theme {
+        name: String::new(),
+        author: None,
+        description: None,
+        wallpaper: None,
+        ..look.clone()
+    };
+    look == Theme::default()
+}
+
+fn own(dirs: &Dirs) -> Vec<(Id, String)> {
+    list(dirs)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|listed| matches!(listed.id, Id::Mine(_)))
+        .filter_map(|listed| Some((listed.id, without_picture(&listed.theme)?)))
+        .collect()
+}
+
+#[must_use]
+pub fn carried(dirs: &Dirs) -> Carried {
+    let chosen = state(dirs).theme.and_then(|id| {
+        let look = look(dirs).unwrap_or_default();
+        if plain(&look) {
+            return match id {
+                Id::BuiltIn(_) => Some(id.to_string()),
+                Id::Mine(_) => without_picture(&load(&id, dirs).ok()?),
+            };
+        }
+        let mut merged = current(dirs)?;
+        if matches!(id, Id::BuiltIn(_)) || !merged.name.ends_with(MINE) {
+            merged.name = format!("{}{MINE}", capped(&merged.name, MAX_NAME - MINE.len()));
+        }
+        without_picture(&merged)
+    });
+    Carried {
+        own: own(dirs).into_iter().map(|(_, text)| text).collect(),
+        chosen,
+    }
+}
+
+#[must_use]
+pub fn untouched(dirs: &Dirs) -> bool {
+    state(dirs).theme.is_none() && unchanged(dirs)
+}
+
+#[must_use]
+pub fn unchanged(dirs: &Dirs) -> bool {
+    is_gone(&dirs.store().join(LOOK))
+}
+
+#[must_use]
+pub fn missing(carried: &Carried, dirs: &Dirs) -> Vec<String> {
+    let held = own(dirs);
+    carried
+        .own
+        .iter()
+        .take(MAX_LISTED)
+        .filter(|text| !held.iter().any(|(_, have)| have == *text))
+        .filter_map(|text| Some(shown(&parse(text.as_bytes()).ok()?.name)))
+        .collect()
+}
+
+pub fn bring(carried: &Carried, choose: bool, dirs: &Dirs, installed: Installed) -> Brought {
+    let mut held = own(dirs);
+    let mut added = 0;
+    let mut place = |text: &str| {
+        if let Some((id, _)) = held.iter().find(|(_, have)| have == text) {
+            return Some(id.clone());
+        }
+        let id = Id::Mine(add_bytes(text.as_bytes(), dirs).ok()?.slug);
+        held.push((id.clone(), text.to_owned()));
+        added += 1;
+        Some(id)
+    };
+    for text in carried.own.iter().take(MAX_LISTED) {
+        place(text);
+    }
+    let chosen = carried
+        .chosen
+        .as_deref()
+        .filter(|_| choose && untouched(dirs))
+        .and_then(|chosen| match Id::parse(chosen) {
+            Some(id @ Id::BuiltIn(_)) => Some(id),
+            _ => place(chosen),
+        })
+        .filter(|id| select(Some(id), dirs, installed).is_ok());
+    Brought { added, chosen }
 }
 
 pub fn add_file(path: &Path, dirs: &Dirs) -> Result<Added, StoreError> {
@@ -705,7 +820,7 @@ pub fn migrate(dirs: &Dirs, active: Option<&str>) -> Migrated {
     }
 }
 
-pub(crate) fn open_plain(path: &Path) -> io::Result<File> {
+pub fn open_plain(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -728,24 +843,45 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const UNSAFE_ATTRIBUTES: u32 = 0x0400 | 0x1000 | 0x0004_0000 | 0x0040_0000;
 
 #[cfg(windows)]
-pub(crate) fn plain_dir(meta: &Metadata) -> bool {
+const IN_CLOUD: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000;
+
+#[cfg(windows)]
+#[must_use]
+pub fn in_cloud(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.file_attributes() & IN_CLOUD != 0)
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub const fn in_cloud(_: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+#[must_use]
+pub fn plain_dir(meta: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.is_dir() && meta.file_attributes() & UNSAFE_ATTRIBUTES == 0
 }
 
 #[cfg(not(windows))]
-pub(crate) fn plain_dir(meta: &Metadata) -> bool {
+#[must_use]
+pub fn plain_dir(meta: &Metadata) -> bool {
     meta.is_dir()
 }
 
 #[cfg(windows)]
-pub(crate) fn plain_file(meta: &Metadata) -> bool {
+#[must_use]
+pub fn plain_file(meta: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_type().is_file() && meta.file_attributes() & UNSAFE_ATTRIBUTES == 0
 }
 
 #[cfg(not(windows))]
-pub(crate) fn plain_file(meta: &Metadata) -> bool {
+#[must_use]
+pub fn plain_file(meta: &Metadata) -> bool {
     meta.file_type().is_file()
 }
 
@@ -826,11 +962,21 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 fn raw_state(dirs: &Dirs) -> Result<Map<String, Value>, StoreError> {
-    match read_plain(&dirs.store().join(STATE), MAX_STATE) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Save),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Map::new()),
-        Err(_) => Err(StoreError::Save),
+    let store = dirs.store();
+    let path = store.join(STATE);
+    match read_plain(&path, MAX_STATE) {
+        Ok(bytes) => {
+            if let Ok(raw) = serde_json::from_slice(&bytes) {
+                return Ok(raw);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => {}
+        Err(_) => return Err(StoreError::Save),
     }
+    let (stem, ext) = BROKEN_STATE;
+    fs::rename(path, free_file(&store, stem, ext)?).map_err(|_| StoreError::Save)?;
+    Ok(Map::new())
 }
 
 fn save_state(raw: &Map<String, Value>, dirs: &Dirs) -> Result<(), StoreError> {

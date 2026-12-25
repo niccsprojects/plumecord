@@ -1,0 +1,5235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Restart through Plumecord, install from a setup and undo all
+ of it
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                   |   1 +
+ crates/inject/build.rs                       |  35 +
+ crates/inject/src/appid.rs                   |  67 ++
+ crates/inject/src/discord.rs                 |  17 +
+ crates/inject/src/helper.rs                  | 573 +++++++++++-
+ crates/inject/src/hkcu.rs                    | 133 +++
+ crates/inject/src/main.rs                    | 786 +++++++++++++---
+ crates/inject/src/setup_window.rs            | 905 +++++++++++++++++++
+ crates/inject/src/shortcuts.rs               | 163 +++-
+ crates/inject/src/update.rs                  | 158 +++-
+ crates/loader/build.rs                       |   1 +
+ crates/loader/winres.rs                      | 113 ++-
+ crates/runtime-desktop/src/config.rs         |   7 +-
+ crates/runtime-desktop/src/gpui.rs           |   6 +
+ crates/runtime-desktop/src/gpui/general.rs   | 189 +++-
+ crates/runtime-desktop/src/lib.rs            |  78 +-
+ crates/runtime-desktop/src/link_open.rs      |   3 +
+ crates/runtime-desktop/src/onboarding.rs     |   1 +
+ crates/runtime-desktop/src/restart.rs        |  15 +-
+ crates/runtime-desktop/src/vencord_import.rs |  21 +
+ crates/sigs/src/locate.rs                    |  10 +-
+ crates/ui-desktop/Cargo.toml                 |   5 +-
+ crates/ui-desktop/src/lib.rs                 |   6 +
+ crates/ui-desktop/src/minimize.rs            | 648 +++++++++++++
+ crates/ui-desktop/src/windows.rs             | 182 +++-
+ 25 files changed, 3836 insertions(+), 287 deletions(-)
+ create mode 100644 crates/inject/src/appid.rs
+ create mode 100644 crates/inject/src/hkcu.rs
+ create mode 100644 crates/inject/src/setup_window.rs
+ create mode 100644 crates/runtime-desktop/src/link_open.rs
+ create mode 100644 crates/runtime-desktop/src/vencord_import.rs
+ create mode 100644 crates/ui-desktop/src/minimize.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 95b211c9..75bd521e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1247,6 +1247,7 @@ version = "0.8.7"
+ dependencies = [
+  "flub",
+  "log",
++ "plumecord-discovery",
+ ]
+ 
+ [[package]]
+diff --git a/crates/inject/build.rs b/crates/inject/build.rs
+index 812abb7e..8e7c8012 100644
+--- a/crates/inject/build.rs
++++ b/crates/inject/build.rs
+@@ -1,3 +1,4 @@
++#[path = "../loader/mark.rs"] mod mark;
+ #[path = "../loader/winres.rs"] mod winres;
+ 
+ /// Runs without elevation, and tells Windows it knows Windows 10, so no
+@@ -25,11 +26,45 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
+ </assembly>
+ "#;
+ 
++const SIDES: [u16; 7] = [16, 20, 24, 32, 48, 64, 256];
++
++fn image(side: u16) -> Vec<u8> {
++   let width = usize::from(side);
++   let mask = width.div_ceil(32) * 4 * width;
++   let length = u32::try_from(width * width * 4 + mask).expect("a small icon");
++   let mut out: Vec<u8> = [
++      40,
++      u32::from(side),
++      u32::from(side) * 2,
++      32 << 16 | 1,
++      0,
++      length,
++      0,
++      0,
++      0,
++      0,
++   ]
++   .iter()
++   .flat_map(|word: &u32| word.to_le_bytes())
++   .collect();
++   for row in mark::pixels(side).rchunks(width) {
++      out.extend(row.iter().flat_map(|pixel| pixel.to_le_bytes()));
++   }
++   out.resize(out.len() + mask, 0);
++   out
++}
++
+ fn main() {
++   if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
++      println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
++   }
++   println!("cargo:rerun-if-changed=../loader/mark.rs");
++   let icons: Vec<(u16, Vec<u8>)> = SIDES.iter().map(|&side| (side, image(side))).collect();
+    winres::embed(
+       winres::Kind::App,
+       "plumecord.exe",
+       "Plumecord launcher for Discord Phoenix",
+       Some(MANIFEST),
++      &icons,
+    );
+ }
+diff --git a/crates/inject/src/appid.rs b/crates/inject/src/appid.rs
+new file mode 100644
+index 00000000..9d41a4fe
+--- /dev/null
++++ b/crates/inject/src/appid.rs
+@@ -0,0 +1,67 @@
++use std::ffi::c_void;
++
++#[repr(C)]
++pub struct Guid(u32, u16, u16, [u8; 8]);
++
++impl Guid {
++   #[expect(
++      clippy::cast_possible_truncation,
++      reason = "splits the u128 into its fields"
++   )]
++   pub const fn new(value: u128) -> Self {
++      Self(
++         (value >> 96) as u32,
++         (value >> 80) as u16,
++         (value >> 64) as u16,
++         (value as u64).to_be_bytes(),
++      )
++   }
++}
++
++pub const PROPERTY_STORE: Guid = Guid::new(0x886D_8EEB_8CF2_4446_8D02_CDBA_1DBD_CF99);
++const APP_USER_MODEL: u128 = 0x9F4C_2855_9F79_4B39_A8D0_E1D4_2DE1_D5F3;
++const ID: u32 = 5;
++const VT_LPWSTR: u16 = 31;
++
++#[repr(C)]
++struct PropertyKey {
++   format: Guid,
++   id:     u32,
++}
++
++#[repr(C)]
++struct PropVariant {
++   kind:     u16,
++   reserved: [u16; 3],
++   text:     *const u16,
++   rest:     usize,
++}
++
++#[repr(C)]
++struct PropertyStore {
++   _query:    usize,
++   _add_ref:  usize,
++   release:   unsafe extern "system" fn(*mut c_void) -> u32,
++   _read:     [usize; 3],
++   set_value: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> i32,
++   commit:    unsafe extern "system" fn(*mut c_void) -> i32,
++}
++
++pub unsafe fn write(store: *mut c_void, app_id: &str) -> bool {
++   let table = unsafe { &**store.cast::<*const PropertyStore>() };
++   let text: Vec<u16> = app_id.encode_utf16().chain([0]).collect();
++   let key = PropertyKey {
++      format: Guid::new(APP_USER_MODEL),
++      id:     ID,
++   };
++   let value = PropVariant {
++      kind:     VT_LPWSTR,
++      reserved: [0; 3],
++      text:     text.as_ptr(),
++      rest:     0,
++   };
++   let ok = unsafe { (table.set_value)(store, &raw const key, &raw const value) } >= 0
++      && unsafe { (table.commit)(store) } >= 0;
++   unsafe { (table.release)(store) };
++   ok
++}
+diff --git a/crates/inject/src/discord.rs b/crates/inject/src/discord.rs
+index 3141b535..2feccee0 100644
+--- a/crates/inject/src/discord.rs
++++ b/crates/inject/src/discord.rs
+@@ -40,4 +40,21 @@ mod tests {
+       assert_eq!(saved_path(&lone), lone);
+       fs::remove_dir_all(local).unwrap();
+    }
++
++   #[test]
++   fn follows_the_data_folder_discord_moved() {
++      let local = std::env::temp_dir().join(format!("sunbird-moved-{}", std::process::id()));
++      let stable = local.join("Discord");
++      let build = stable.join("phoenix-2.0.101652");
++      let old = stable.join("phoenix");
++      let new = local.join("Discord-PhoenixData");
++      fs::create_dir_all(&build).unwrap();
++      fs::write(stable.join("Update.exe"), "").unwrap();
++      assert_eq!(data_dir(&local, &build), old);
++      fs::create_dir_all(old.join("plumecord")).unwrap();
++      assert_eq!(data_dir(&local, &build), old);
++      fs::create_dir_all(new.join("plumecord")).unwrap();
++      assert_eq!(data_dir(&local, &build), new);
++      fs::remove_dir_all(local).unwrap();
++   }
+ }
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index edff246e..dee1e6f9 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -1,38 +1,329 @@
++use std::{
++   collections::{
++      HashMap,
++      HashSet,
++   },
++   ffi::{
++      OsStr,
++      c_void,
++   },
++   fs,
++   os::windows::io::AsRawHandle as _,
++   path::{
++      Path,
++      PathBuf,
++   },
++   process::{
++      Child,
++      Command,
++   },
++   ptr,
++   sync::atomic::{
++      AtomicU32,
++      Ordering,
++   },
+    time::{
+       Duration,
++      Instant,
+       SystemTime,
+    },
++};
++
++use plumecord_discovery::{
+    PhoenixInstall,
+    compat::{
+       self,
+       Status,
+    },
+    boot::STILL_STARTING,
++   helper::{
++      self,
++      Backoff,
++      Response,
++      Start,
++   },
+    hold::{
+       self,
+       HoldState,
+    },
++   startup::{
++      ALWAYS_KEY,
++      HELPER_ARG,
++      LOGIN_ARG,
++   },
++};
++
++use crate::{
++   shortcuts::same,
++   update::{
++      LAUNCHER,
++      LOADER,
++   },
++   windows::{
+       NOTICE,
+       UPDATE_CHECK_ARG,
++      ask,
++      close,
++      conf_is,
++      conf_off,
++      conf_path,
++      has_module,
++      log,
+       message,
++      pick,
++      running,
++      saved_root,
+       supported_builds,
++      wide,
++   },
++};
++
++type Handle = *mut c_void;
++
++const MUTEX: &str = r"Local\PlumecordHelper";
++const STOP: &str = r"Local\PlumecordHelperStop";
++const EVENT_OBJECT_CREATE: u32 = 0x8000;
++const WINEVENT_SKIPOWNPROCESS: u32 = 0x2;
++const OBJID_WINDOW: i32 = 0;
++const CHILDID_SELF: i32 = 0;
+ const WM_TIMER: u32 = 0x0113;
++const WM_APP: u32 = 0x8000;
++const WM_STOP: u32 = WM_APP + 1;
++const WM_SEEN: u32 = WM_APP + 2;
++const WM_LAUNCHER_DONE: u32 = WM_APP + 3;
++const WM_ANSWER: u32 = WM_APP + 4;
++const WT_EXECUTEONLYONCE: u32 = 0x8;
++const INFINITE: u32 = u32::MAX;
++const SYNCHRONIZE: u32 = 0x0010_0000;
++const EVENT_MODIFY_STATE: u32 = 0x2;
++const QUERY_LIMITED: u32 = 0x1000;
++const ALREADY_EXISTS: i32 = 183;
++const WAIT_ABANDONED: u32 = 0x80;
++const WINDOW_CLASS: &str = "Zed::Window";
+ const FIRST_UPDATE_CHECK: Duration = Duration::from_mins(10);
+ const UPDATE_CHECK_EVERY: Duration = Duration::from_hours(4);
++
++static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
++
++type WinEventProc = unsafe extern "system" fn(Handle, u32, Handle, i32, i32, u32, u32);
++type WaitProc = unsafe extern "system" fn(*mut c_void, u8);
++
++#[repr(C)]
++struct Msg {
++   window:  Handle,
++   message: u32,
++   wparam:  usize,
++   lparam:  isize,
++   time:    u32,
++   point:   [i32; 2],
++   private: u32,
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn SetWinEventHook(
++      min: u32,
++      max: u32,
++      module: Handle,
++      callback: WinEventProc,
++      process: u32,
++      thread: u32,
++      flags: u32,
++   ) -> Handle;
++   fn UnhookWinEvent(hook: Handle) -> i32;
++   fn GetClassNameW(window: Handle, name: *mut u16, len: i32) -> i32;
++   fn GetWindowThreadProcessId(window: Handle, process: *mut u32) -> u32;
++   fn EnumWindows(callback: unsafe extern "system" fn(Handle, isize) -> i32, data: isize) -> i32;
++   fn GetMessageW(msg: *mut Msg, window: Handle, min: u32, max: u32) -> i32;
++   fn TranslateMessage(msg: *const Msg) -> i32;
++   fn DispatchMessageW(msg: *const Msg) -> isize;
++   fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn CreateMutexW(attributes: *const c_void, owned: i32, name: *const u16) -> Handle;
++   fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> Handle;
++   fn ReleaseMutex(mutex: Handle) -> i32;
++   fn CreateEventW(
++      attributes: *const c_void,
++      manual: i32,
++      initial: i32,
++      name: *const u16,
++   ) -> Handle;
++   fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
++   fn SetEvent(event: Handle) -> i32;
++   fn GetLastError() -> i32;
++   fn GetCurrentThreadId() -> u32;
++   fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Handle;
++   fn CloseHandle(handle: Handle) -> i32;
++   fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
++   fn QueryFullProcessImageNameW(
++      process: Handle,
++      flags: u32,
++      name: *mut u16,
++      size: *mut u32,
++   ) -> i32;
++   fn GetProcessTimes(
++      process: Handle,
++      created: *mut u64,
++      exited: *mut u64,
++      kernel: *mut u64,
++      user: *mut u64,
++   ) -> i32;
++   fn GetSystemTimeAsFileTime(now: *mut u64);
++   fn TerminateProcess(process: Handle, code: u32) -> i32;
++   fn RegisterWaitForSingleObject(
++      wait: *mut Handle,
++      object: Handle,
++      callback: WaitProc,
++      context: *mut c_void,
++      milliseconds: u32,
++      flags: u32,
++   ) -> i32;
++   fn UnregisterWait(wait: Handle) -> i32;
+    fn SetTimer(window: Handle, id: usize, milliseconds: u32, timer: *const c_void) -> usize;
+    fn KillTimer(window: Handle, id: usize) -> i32;
++}
++
++pub fn created_at(process: Handle) -> u64 {
++   let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
++   let read = unsafe {
++      GetProcessTimes(
++         process,
++         &raw mut created,
++         &raw mut exited,
++         &raw mut kernel,
++         &raw mut user,
++      )
++   };
++   if read == 0 { 0 } else { created }
++}
++
++fn now() -> u64 {
++   let mut now = 0;
++   unsafe { GetSystemTimeAsFileTime(&raw mut now) };
++   now
++}
++
+ pub fn age(created: u64) -> Duration {
+    Duration::from_nanos(now().saturating_sub(created).saturating_mul(100))
+ }
+ 
++fn post(message: u32, wparam: usize, lparam: isize) {
++   unsafe { PostThreadMessageW(MAIN_THREAD.load(Ordering::Acquire), message, wparam, lparam) };
++}
++
++fn is_discord_window(window: Handle) -> bool {
++   let mut name = [0u16; 32];
++   let len = unsafe { GetClassNameW(window, name.as_mut_ptr(), 32) };
++   usize::try_from(len).is_ok_and(|len| name[..len].iter().copied().eq(WINDOW_CLASS.encode_utf16()))
++}
++
++fn seen(window: Handle, existing: bool) {
++   if !is_discord_window(window) {
++      return;
++   }
++   let mut pid = 0;
++   unsafe { GetWindowThreadProcessId(window, &raw mut pid) };
++   if pid != 0 {
++      post(WM_SEEN, pid as usize, isize::from(existing));
++   }
++}
++
++unsafe extern "system" fn created(
++   _hook: Handle,
++   _event: u32,
++   window: Handle,
++   object: i32,
++   child: i32,
++   _thread: u32,
++   _time: u32,
++) {
++   if object == OBJID_WINDOW && child == CHILDID_SELF {
++      seen(window, false);
++   }
++}
++
++unsafe extern "system" fn existing(window: Handle, _data: isize) -> i32 {
++   seen(window, true);
++   1
++}
++
++unsafe extern "system" fn signaled(context: *mut c_void, _timed_out: u8) {
++   post(u32::try_from(context.addr()).unwrap_or(WM_STOP), 0, 0);
++}
++
++fn wait_for(object: Handle, message: u32) -> Option<Handle> {
++   let mut wait = ptr::null_mut();
++   let context = ptr::without_provenance_mut(message as usize);
++   let registered = unsafe {
++      RegisterWaitForSingleObject(
++         &raw mut wait,
++         object,
++         signaled,
++         context,
++         INFINITE,
++         WT_EXECUTEONLYONCE,
++      )
++   };
++   (registered != 0).then_some(wait)
++}
++
++struct Process(Handle);
++
++impl Process {
++   fn open(pid: u32) -> Option<Self> {
++      let handle = unsafe { OpenProcess(QUERY_LIMITED | SYNCHRONIZE, 0, pid) };
++      (!handle.is_null()).then_some(Self(handle))
++   }
++
++   fn image(&self) -> Option<PathBuf> {
++      let mut path = [0u16; 1024];
++      let mut len = u32::try_from(path.len()).ok()?;
++      let named = unsafe { QueryFullProcessImageNameW(self.0, 0, path.as_mut_ptr(), &raw mut len) };
++      (named != 0).then(|| PathBuf::from(String::from_utf16_lossy(&path[..len as usize])))
++   }
++
++   fn alive(&self) -> bool {
++      unsafe { WaitForSingleObject(self.0, 0) != 0 }
++   }
++}
++
++impl Drop for Process {
++   fn drop(&mut self) {
++      unsafe { CloseHandle(self.0) };
++   }
++}
++
++struct Vanilla {
++   image:   PathBuf,
++   created: u64,
++}
++
+ fn timer(id: usize, every: Duration) -> usize {
+    let every = u32::try_from(every.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: no window and no callback, so it only posts `WM_TIMER` to this thread.
+    unsafe { SetTimer(ptr::null_mut(), id, every, ptr::null()) }
+ }
+ 
++struct Helper<'a> {
++   local:    &'a Path,
++   home:     &'a Path,
++   seen:     HashSet<(u32, u64)>,
++   offered:  HashMap<u32, Vanilla>,
++   backoff:  Backoff,
++   launcher: Option<(Child, Handle)>,
+    timer:    usize,
+    updates:  usize,
++   sign_in:  Option<Instant>,
++}
++
++fn build_of(image: &Path) -> Option<semver::Version> {
++   let folder = image.parent()?.file_name()?.to_str()?;
++   semver::Version::parse(folder.strip_prefix("phoenix-")?).ok()
++}
++
+ fn end_plain(image: &Path) {
+    let open = running(image);
+    for &(process, other) in &open {
+@@ -43,15 +334,48 @@ fn end_plain(image: &Path) {
+    close(open, true);
+ }
+ 
++pub fn asks_first(home: &Path, exe: &Path) -> bool {
++   let open = running(exe);
++   let first = open
++      .iter()
++      .filter(|&&(_, pid)| !has_module(pid, OsStr::new(LOADER)))
++      .fold(true, |first, &(process, pid)| {
++         helper::first_offer(home, pid, created_at(process)) && first
++      });
++   close(open, false);
++   first
++}
++
++impl Helper<'_> {
+    fn install(&self) -> Option<PhoenixInstall> {
+-         Selection::Start(install) => Some(install),
++      pick(self.local, self.home, saved_root(self.home).as_deref())
++   }
++
+    fn others(&self, image: &Path, pid: u32) -> (bool, bool) {
++      let open = running(image);
+       let others: Vec<_> = open.iter().copied().filter(|&(_, other)| other != pid).collect();
+       let found = others
++         .iter()
+          .any(|&(_, other)| has_module(other, OsStr::new(LOADER)));
+       let starting =
+          crate::start::unfinished(self.home, &others).is_some_and(|start| !start.hung);
++      close(open, false);
+       (found, starting)
++   }
++
++   fn consider(&mut self, pid: u32, existing: bool) {
++      let Some(process) = Process::open(pid) else {
++         return;
++      };
++      let (Some(image), created) = (process.image(), created_at(process.0)) else {
++         return;
++      };
++      if created == 0 || !self.seen.insert((pid, created)) {
++         return;
++      }
++      let Some(build) = build_of(&image) else {
++         return;
++      };
+       let Some(install) = self.install().filter(|install| {
+          install
+             .dir
+@@ -59,18 +383,59 @@ fn end_plain(image: &Path) {
+             .zip(image.parent().and_then(Path::parent))
+             .is_some_and(|(root, parent)| same(root, parent))
+       }) else {
++         return;
+       };
+       let supported = supported_builds(self.home, install.channel);
+       let moved_off = hold::moved_off(self.home, install.channel, &build, &supported);
+       let (plumecord_running, plumecord_starting) = self.others(&image, pid);
++      let start = Start {
++         by_launcher:       helper::started_by_launcher(self.home, pid, created)
++            || has_module(pid, OsStr::new(LOADER)),
+          plumecord_running,
+          plumecord_starting,
+          moved_off,
+          listed: supported.contains(&build),
++         existing,
++         signing_in:        self
++            .sign_in
++            .is_some_and(|began| began.elapsed() <= helper::SIGN_IN_WINDOW),
+          age:               age(created),
++         build:             &build,
++      };
++      let conf = image.parent().map_or_else(String::new, |app| {
++         fs::read_to_string(conf_path(self.local, app)).unwrap_or_default()
++      });
++      let last = fs::read(self.home.join(crate::windows::STATUS))
++         .ok()
++         .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok());
++      let seconds = now() / 10_000_000;
++      let response = helper::decide(
++         &start,
++         !conf_off(&conf, ALWAYS_KEY),
++         last.as_ref(),
++         &mut self.backoff,
++         seconds,
++      );
+       if moved_off {
+          self.watch_support(!start.by_launcher);
+       }
++      match response {
++         Response::Ignore => {
++            if self.backoff.stopped() && !start.by_launcher && !start.plumecord_running {
++               log(
++                  self.home,
++                  &format!("helper: Discord {build} started without Plumecord, left alone"),
++               );
++            }
++         },
++         Response::Restart => {
++            log(
++               self.home,
++               &format!("helper: Discord {build} started without Plumecord, restarting it"),
++            );
++            let hidden = start.signing_in && conf_is(&conf, "start_minimized", "true");
++            self.restart(&image, pid, hidden);
++         },
+          Response::Yield => {
+             log(
+                self.home,
+@@ -82,6 +447,18 @@ fn end_plain(image: &Path) {
+             end_plain(&image);
+             std::thread::spawn(|| message(STILL_STARTING, NOTICE));
+          },
++         Response::Offer => {
++            if helper::first_offer(self.home, pid, created) {
++               log(
++                  self.home,
++                  &format!("helper: Discord {build} runs without Plumecord, offering a restart"),
++               );
++               self.offer(pid, Vanilla { image, created });
++            }
++         },
++      }
++   }
++
+    fn watch_support(&mut self, now: bool) {
+       if self.timer == 0 {
+          self.timer = timer(0, hold::CHECK_EVERY);
+@@ -122,6 +499,33 @@ fn end_plain(image: &Path) {
+       }
+    }
+ 
++   fn offer(&mut self, pid: u32, vanilla: Vanilla) {
++      self.offered.insert(pid, vanilla);
++      std::thread::spawn(move || {
++         let yes = ask(
++            "Discord started without Plumecord.\n\nRestart it with Plumecord? A call you are in \
++             will end.",
++         );
++         post(WM_ANSWER, pid as usize, isize::from(yes));
++      });
++   }
++
++   fn answered(&mut self, pid: u32, yes: bool) {
++      let Some(vanilla) = self.offered.remove(&pid) else {
++         return;
++      };
++      let still = Process::open(pid)
++         .is_some_and(|process| process.alive() && created_at(process.0) == vanilla.created);
++      if yes && still {
++         log(
++            self.home,
++            "helper: restarting Discord with Plumecord as asked",
++         );
++         self.restart(&vanilla.image, pid, false);
++      }
++   }
++
++   fn restart(&mut self, image: &Path, pid: u32, hidden: bool) {
+       end_plain(image);
+       if let Err(err) = compat::note_restart(self.home, image, SystemTime::now()) {
+          log(
+@@ -129,11 +533,178 @@ fn end_plain(image: &Path) {
+             &format!("helper: could not tell the launcher about the restart: {err}"),
+          );
+       }
++      let mut launcher = Command::new(self.home.join(LAUNCHER));
++      launcher.arg("--wait-pid").arg(pid.to_string());
++      if hidden {
++         launcher.args(["--", "--start-minimized"]);
++      }
++      let spawned = launcher.current_dir(self.home).spawn();
++      match spawned {
++         Ok(child) => {
++            let handle = child.as_raw_handle();
++            if let Some(wait) = wait_for(handle, WM_LAUNCHER_DONE)
++               && let Some((earlier, wait)) = self.launcher.replace((child, wait))
++            {
++               unsafe { UnregisterWait(wait) };
++               drop(earlier);
++            }
++         },
++         Err(err) => {
++            log(
++               self.home,
++               &format!("helper: could not start the launcher: {err}"),
++            );
++            self.backoff.failed();
++         },
++      }
++   }
++
++   fn launcher_done(&mut self) {
++      let Some((mut child, wait)) = self.launcher.take() else {
++         return;
++      };
+       let ended = child.try_wait();
+       if matches!(ended, Ok(None)) {
+          self.launcher = Some((child, wait));
+          return;
+       }
++      unsafe { UnregisterWait(wait) };
++      if !matches!(ended, Ok(Some(status)) if status.success()) {
++         log(
++            self.home,
++            "helper: the launcher it started failed, so Discord starts are left alone until the \
++             next sign-in",
++         );
++         self.backoff.failed();
++      }
++   }
++}
++
++pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
++   let name = wide(MUTEX);
++   let mutex = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
++   if mutex.is_null() {
++      misstep::bail!(
++         "Plumecord's helper could not start: {}",
++         std::io::Error::last_os_error()
++      );
++   }
++   if unsafe { GetLastError() } == ALREADY_EXISTS {
++      unsafe { CloseHandle(mutex) };
++      return Ok(());
++   }
++   MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
++   let stop_name = wide(STOP);
++   let stop = unsafe { CreateEventW(ptr::null(), 0, 0, stop_name.as_ptr()) };
++   let stop_wait = (!stop.is_null()).then(|| wait_for(stop, WM_STOP)).flatten();
++   let hook = unsafe {
++      SetWinEventHook(
++         EVENT_OBJECT_CREATE,
++         EVENT_OBJECT_CREATE,
++         ptr::null_mut(),
++         created,
++         0,
++         0,
++         WINEVENT_SKIPOWNPROCESS,
++      )
++   };
++   if hook.is_null() {
++      log(home, "helper: could not watch for new windows");
++   } else {
++      unsafe { EnumWindows(existing, 0) };
++   }
++   let mut helper = Helper {
++      local,
++      home,
++      seen: HashSet::new(),
++      offered: HashMap::new(),
++      backoff: Backoff::default(),
++      launcher: None,
+       timer: 0,
+       updates: timer(0, FIRST_UPDATE_CHECK),
++      sign_in: login.then(Instant::now),
++   };
++   let mut msg = Msg {
++      window:  ptr::null_mut(),
++      message: 0,
++      wparam:  0,
++      lparam:  0,
++      time:    0,
++      point:   [0; 2],
++      private: 0,
++   };
++   while !hook.is_null() && unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } > 0 {
++      match (msg.window.is_null(), msg.message) {
++         (true, WM_STOP) => break,
++         (true, WM_SEEN) => {
++            helper.consider(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
++         },
++         (true, WM_LAUNCHER_DONE) => helper.launcher_done(),
+          (true, WM_TIMER) => helper.timer_fired(msg.wparam),
++         (true, WM_ANSWER) => {
++            helper.answered(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
++         },
++         _ => unsafe {
++            TranslateMessage(&raw const msg);
++            DispatchMessageW(&raw const msg);
++         },
++      }
++   }
++   unsafe {
++      if !hook.is_null() {
++         UnhookWinEvent(hook);
++      }
++      if let Some(wait) = stop_wait {
++         UnregisterWait(wait);
++      }
++      if !stop.is_null() {
++         CloseHandle(stop);
++      }
++      ReleaseMutex(mutex);
++      CloseHandle(mutex);
++   }
++   Ok(())
++}
++
++pub fn stop() {
++   let name = wide(MUTEX);
++   let mutex = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
++   if mutex.is_null() {
++      return;
++   }
++   let stop_name = wide(STOP);
++   let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, stop_name.as_ptr()) };
++   if !event.is_null() {
++      unsafe {
++         SetEvent(event);
++         CloseHandle(event);
++      }
++   }
++   let waited = unsafe { WaitForSingleObject(mutex, 5000) };
++   unsafe {
++      if waited == 0 || waited == WAIT_ABANDONED {
++         ReleaseMutex(mutex);
++      }
++      CloseHandle(mutex);
++   }
++}
++
++pub fn ensure(home: &Path, restart: bool, login: bool) {
++   let name = wide(MUTEX);
++   let mutex = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
++   if !mutex.is_null() {
++      unsafe { CloseHandle(mutex) };
++      if !restart {
++         return;
++      }
++      stop();
++   }
++   if let Err(err) = Command::new(home.join(LAUNCHER))
++      .arg(HELPER_ARG)
++      .args(login.then_some(LOGIN_ARG))
++      .current_dir(home)
++      .spawn()
++   {
++      log(home, &format!("helper: could not start: {err}"));
++   }
++}
+diff --git a/crates/inject/src/hkcu.rs b/crates/inject/src/hkcu.rs
+new file mode 100644
+index 00000000..23feeab7
+--- /dev/null
++++ b/crates/inject/src/hkcu.rs
+@@ -0,0 +1,133 @@
++use std::{
++   ffi::c_void,
++   io,
++};
++
++use plumecord_discovery::startup::{
++   Registry,
++   Value,
++};
++
++const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
++const RRF_RT_REG_SZ: u32 = 0x2;
++const RRF_RT_REG_BINARY: u32 = 0x8;
++const RRF_RT_REG_DWORD: u32 = 0x10;
++const REG_SZ: u32 = 1;
++const REG_BINARY: u32 = 3;
++const REG_DWORD: u32 = 4;
++const NOT_FOUND: i32 = 2;
++
++#[link(name = "advapi32")]
++unsafe extern "system" {
++   fn RegGetValueW(
++      key: isize,
++      sub_key: *const u16,
++      value: *const u16,
++      flags: u32,
++      kind: *mut u32,
++      data: *mut c_void,
++      len: *mut u32,
++   ) -> i32;
++   fn RegSetKeyValueW(
++      key: isize,
++      sub_key: *const u16,
++      value: *const u16,
++      kind: u32,
++      data: *const c_void,
++      len: u32,
++   ) -> i32;
++   fn RegDeleteKeyValueW(key: isize, sub_key: *const u16, value: *const u16) -> i32;
++   fn RegDeleteKeyW(key: isize, sub_key: *const u16) -> i32;
++}
++
++pub struct Hkcu;
++
++fn wide(text: &str) -> Vec<u16> {
++   text.encode_utf16().chain([0]).collect()
++}
++
++fn done(code: i32) -> io::Result<()> {
++   if code == 0 || code == NOT_FOUND {
++      Ok(())
++   } else {
++      Err(io::Error::from_raw_os_error(code))
++   }
++}
++
++impl Registry for Hkcu {
++   fn get(&self, key: &str, name: &str) -> Option<Value> {
++      let (key, name) = (wide(key), wide(name));
++      let mut kind = 0;
++      let mut data = vec![0u8; 8192];
++      let mut len = u32::try_from(data.len()).ok()?;
++      let read = unsafe {
++         RegGetValueW(
++            HKEY_CURRENT_USER,
++            key.as_ptr(),
++            name.as_ptr(),
++            RRF_RT_REG_SZ | RRF_RT_REG_BINARY | RRF_RT_REG_DWORD,
++            &raw mut kind,
++            data.as_mut_ptr().cast(),
++            &raw mut len,
++         )
++      };
++      if read != 0 {
++         return None;
++      }
++      data.truncate(len as usize);
++      if kind == REG_BINARY {
++         return Some(Value::Binary(data));
++      }
++      if kind == REG_DWORD {
++         return Some(Value::Dword(u32::from_le_bytes(
++            data.get(..4)?.try_into().ok()?,
++         )));
++      }
++      let units: Vec<u16> = data
++         .as_chunks::<2>()
++         .0
++         .iter()
++         .map(|pair| u16::from_le_bytes(*pair))
++         .collect();
++      let units = units.strip_suffix(&[0]).unwrap_or(&units);
++      Some(Value::Text(String::from_utf16_lossy(units)))
++   }
++
++   fn set(&self, key: &str, name: &str, value: &Value) -> io::Result<()> {
++      let (key, name) = (wide(key), wide(name));
++      let (kind, data) = match value {
++         Value::Text(text) => {
++            (
++               REG_SZ,
++               wide(text)
++                  .iter()
++                  .flat_map(|unit| unit.to_le_bytes())
++                  .collect(),
++            )
++         },
++         Value::Binary(bytes) => (REG_BINARY, bytes.clone()),
++         Value::Dword(number) => (REG_DWORD, number.to_le_bytes().to_vec()),
++      };
++      let len = u32::try_from(data.len()).map_err(io::Error::other)?;
++      done(unsafe {
++         RegSetKeyValueW(
++            HKEY_CURRENT_USER,
++            key.as_ptr(),
++            name.as_ptr(),
++            kind,
++            data.as_ptr().cast(),
++            len,
++         )
++      })
++   }
++
++   fn delete(&self, key: &str, name: &str) -> io::Result<()> {
++      let (key, name) = (wide(key), wide(name));
++      done(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) })
++   }
++
++   fn delete_key(&self, key: &str) -> io::Result<()> {
++      let key = wide(key);
++      done(unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) })
++   }
++}
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index a0e927bb..f6efda02 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -24,9 +24,13 @@
+ 
+ #![cfg_attr(windows, windows_subsystem = "windows")]
+ 
++#[cfg(windows)] mod appid;
+ #[cfg(windows)] mod channel;
+ #[cfg(windows)] mod discord;
++#[cfg(windows)] mod helper;
++#[cfg(windows)] mod hkcu;
+ #[cfg(windows)] mod http;
++#[cfg(windows)] mod setup_window;
+ #[cfg(windows)] mod shortcuts;
+ #[cfg(windows)] mod signal;
+ #[cfg(all(windows, test))] mod stand_in;
+@@ -50,6 +54,7 @@ fn main() {
+ #[cfg(windows)]
+ mod windows {
+    use std::{
++      cell::RefCell,
+       env,
+       ffi::{
+          OsStr,
+@@ -66,7 +71,10 @@ mod windows {
+          Path,
+          PathBuf,
+       },
+-      process::Command,
++      process::{
++         Child,
++         Command,
++      },
+       ptr,
+       time::{
+          Duration,
+@@ -86,12 +94,15 @@ mod windows {
+          LIMITS,
+          LastStart,
+          STILL_STARTING,
++         Stage,
+       },
+       hold::{
+          self,
+          HoldState,
+          Verdict,
+       },
++      handover,
++      old_app,
+       compat::{
+          self,
+          Boot,
+@@ -104,6 +115,14 @@ mod windows {
+          Status,
+          UpdateOutcome,
+       },
++      startup::{
++         self,
++         FIRST_START_VAR,
++         HELPER_ARG,
++         LOGIN_ARG,
++         SHORTCUTS_ARG,
++         UNINSTALL_ARG,
++      },
+    };
+    use plumecord_update::{
+       Recovery,
+@@ -111,17 +130,25 @@ mod windows {
+       recover,
+    };
+ 
+-   use crate::update::{
+-      DATA,
+-      DISCORD_FILE,
+-      Failure,
+-      LAUNCHER,
+-      LOADER,
+-      LOCK,
+-      LOG,
+-      Outcome,
+-      STATE,
+-      URL_VAR,
++   use crate::{
++      hkcu::Hkcu,
++      setup_window::{
++         self,
++         Answer,
++      },
++      shortcuts::Renamed,
++      update::{
++         DATA,
++         DISCORD_FILE,
++         Failure,
++         LAUNCHER,
++         LOADER,
++         LOCK,
++         LOG,
++         Outcome,
++         STATE,
++         URL_VAR,
++      },
+    };
+ 
+    type Handle = *mut c_void;
+@@ -187,28 +214,6 @@ mod windows {
+       fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    }
+ 
+-   #[link(name = "advapi32")]
+-   unsafe extern "system" {
+-      fn RegDeleteKeyValueW(key: isize, sub_key: *const u16, value: *const u16) -> i32;
+-      fn RegGetValueW(
+-         key: isize,
+-         sub_key: *const u16,
+-         value: *const u16,
+-         flags: u32,
+-         kind: *mut u32,
+-         data: *mut c_void,
+-         len: *mut u32,
+-      ) -> i32;
+-      fn RegSetKeyValueW(
+-         key: isize,
+-         sub_key: *const u16,
+-         value: *const u16,
+-         kind: u32,
+-         data: *const c_void,
+-         len: u32,
+-      ) -> i32;
+-   }
+-
+    #[link(name = "user32")]
+    unsafe extern "system" {
+       fn MessageBoxW(window: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
+@@ -402,7 +407,7 @@ mod windows {
+    }
+ 
+    /// Whether process `pid` has a module named `dll` loaded.
+-   fn has_module(pid: u32, dll: &OsStr) -> bool {
++   pub fn has_module(pid: u32, dll: &OsStr) -> bool {
+       // SAFETY: a module snapshot of one process.
+       let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_MODULES, pid) };
+       if snapshot as isize == -1 {
+@@ -429,7 +434,7 @@ mod windows {
+       unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
+    }
+ 
+-   fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
++   pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+       text.as_ref().encode_wide().chain([0]).collect()
+    }
+ 
+@@ -533,13 +538,17 @@ mod windows {
+       Clean { notify: Option<String> },
+    }
+ 
+-   fn plan(launch: Launch, version: &semver::Version) -> Step {
++   fn plan(
++      launch: Launch,
++      version: &semver::Version,
++      supported: &[semver::Version],
++   ) -> Step {
+       match launch {
+          Launch::Inject => Step::Inject,
+          Launch::Clean { reason, notify } => {
+             Step::Clean {
+                notify: notify
+-                  .then(|| compat::notice(reason, version))
++                  .then(|| compat::notice(reason, version, supported))
+                   .filter(|text| !text.is_empty()),
+             }
+          },
+@@ -555,7 +564,7 @@ mod windows {
+    }
+ 
+    const COMPAT: &str = "compat.json";
+-   const STATUS: &str = "status.json";
++   pub const STATUS: &str = "status.json";
+ 
+    fn engine(home: &Path) -> String {
+       crate::update::load_state(&home.join(STATE))
+@@ -655,7 +664,7 @@ mod windows {
+       save_compat(home, &cache);
+    }
+ 
+-   fn close(open: Vec<(Handle, u32)>, wait: bool) {
++   pub fn close(open: Vec<(Handle, u32)>, wait: bool) {
+       for (process, _) in open {
+          if wait {
+             // SAFETY: opened with SYNCHRONIZE by `running`.
+@@ -711,20 +720,17 @@ mod windows {
+       }
+    }
+ 
+-   fn launch_clean(exe: &Path, app: &Path, args: &[OsString]) -> misstep::Result<()> {
+-      Command::new(exe)
+-         .args(args)
+-         .current_dir(app)
+-         .env_remove("SUNBIRD_RESTART_EXE")
+-         .env_remove("SUNBIRD_RESTART_ARGS")
+-         .spawn()?;
+-      Ok(())
+    fn launch_clean(
+       exe: &Path,
+       app: &Path,
+       args: &[OsString],
+       home: &Path,
+    ) -> misstep::Result<Started> {
++      unsafe {
++         env::remove_var("SUNBIRD_RESTART_EXE");
++         env::remove_var("SUNBIRD_RESTART_ARGS");
++      }
++      launch(exe, app, None, args, home)
+    }
+ 
+    /// Whether `args` hand the launcher a DLL: a dev run, which installs
+@@ -742,7 +748,6 @@ mod windows {
+          .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+    }
+ 
+-                                Phoenix in Settings, then start Plumecord again.";
+    pub fn saved_root(home: &Path) -> Option<PathBuf> {
+       let saved = fs::read_to_string(home.join(DISCORD_FILE)).ok()?;
+       Some(PathBuf::from(saved.trim())).filter(|dir| !dir.as_os_str().is_empty())
+@@ -764,12 +769,121 @@ mod windows {
+       installs.into_iter().nth(named.unwrap_or(0))
+    }
+ 
++   fn used(local: &Path, home: &Path, chosen: Option<&Path>) -> Option<handover::Home> {
++      handover::used(local, chosen, &CompatCache::load(&home.join(COMPAT)))
++   }
++
++   pub fn pick(local: &Path, home: &Path, chosen: Option<&Path>) -> Option<PhoenixInstall> {
++      select(local, chosen).filter(|install| {
++         install.channel == DiscordChannel::Stable
++            || chosen.is_some_and(|dir| names(install, dir))
++            || used(local, home, chosen).is_none_or(|used| used.channel != DiscordChannel::Stable)
++      })
++   }
++
++   fn for_old_app(
++      used: &handover::Home,
++      home: &Path,
++      registry: &impl startup::Registry,
++      args: &[OsString],
++      login: bool,
++   ) -> Option<Vec<OsString>> {
++      if !used.on_old_app() {
++         return None;
++      }
++      if !login {
++         return used.link_args(args);
++      }
++      let conf = plumecord_discovery::data_dir(&used.root)
++         .join(DATA)
++         .join("launcher.conf");
++      let conf = fs::read_to_string(conf).unwrap_or_default();
++      if conf_off(&conf, "auto_start") {
++         return None;
++      }
++      used.sign_in_args(registry, home)
++   }
++
++   fn hand_over(used: &handover::Home, home: &Path, args: &[OsString]) -> bool {
++      // SAFETY: the launcher is single-threaded.
++      unsafe { env::remove_var(DISCORD_VAR) };
++      hold_env(false);
++      match launch_clean(&used.exe(), &used.root, args, home) {
++         Ok(_) => true,
++         Err(err) => {
++            log(home, &format!("could not start Discord's own launcher: {}", describe(&err)));
++            false
++         },
++      }
++   }
++
++   fn without_phoenix(
++      local: &Path,
++      home: &Path,
++      chosen: Option<&Path>,
++      args: Option<&[OsString]>,
++      login: bool,
++      quiet: bool,
++   ) -> ! {
++      let used = used(local, home, chosen);
++      let handed = used.as_ref().zip(args).is_some_and(|(used, args)| {
++         for_old_app(used, home, &Hkcu, args, login)
++            .is_some_and(|args| hand_over(used, home, &args))
++      });
++      let old = used.as_ref().filter(|used| used.on_old_app());
++      log(home, &no_phoenix_line(old.map(|used| used.channel), login, handed));
++      if handed || quiet {
++         std::process::exit(0);
++      }
++      let blocker = used.map_or_else(
++         || old_app::any_blocker(local),
++         |used| old_app::blocker(&used.root),
++      );
++      let text = old_app::needs_phoenix(local, blocker, args.is_none());
++      match setup_window::note(
++         old_app::NEEDS_PHOENIX_TITLE,
++         &text,
++         "Who Gets Phoenix?",
++         DISCORDS_PAGE,
++      ) {
++         Ok(true) => {
++            let again = env::current_exe().and_then(|exe| {
++               Command::new(exe).args(env::args_os().skip(1)).spawn()
++            });
++            if let Err(err) = again {
++               log(home, &format!("could not start again: {err}"));
++            }
++         },
++         Ok(false) => {},
++         Err(code) => {
++            log(home, &format!("the window could not be shown ({code:#x}), using a message box"));
++            message(&format!("{}\n\n{text}", old_app::NEEDS_PHOENIX_TITLE), NOTICE);
++         },
++      }
++      std::process::exit(2);
++   }
++
++   fn no_phoenix_line(old: Option<DiscordChannel>, login: bool, handed: bool) -> String {
++      let when = if login { "started at sign-in" } else { "started" };
++      let Some(channel) = old else {
++         return format!("{when}, but found no Discord that is set to Phoenix");
++      };
++      let next = match (handed, login) {
++         (true, true) => "started that one",
++         (true, false) => "gave it the link",
++         (false, _) => "left it alone",
++      };
++      format!("{when}, but Discord {} is set to its old app, {next}", channel.name())
++   }
++
+    fn discord_install(
+       local: &Path,
+       home: &Path,
+       asked: Option<&Path>,
+       installing: bool,
++      args: &[OsString],
+       login: bool,
++      quiet: bool,
+    ) -> misstep::Result<PhoenixInstall> {
+       let var = env::var_os(DISCORD_VAR)
+          .filter(|dir| !dir.is_empty())
+@@ -778,13 +892,9 @@ mod windows {
+          .map(Path::to_owned)
+          .or(var)
+          .or_else(|| saved_root(home));
+-      let Selection::Start(install) = select(local, chosen.as_deref()) else {
+-         if login {
+-            log(home, "started at sign-in, but Discord Phoenix is not installed");
+-            std::process::exit(0);
+-         }
+-         alert(NEEDS_PHOENIX);
+-         std::process::exit(2);
++      let Some(install) = pick(local, home, chosen.as_deref()) else {
++         let args = (!installing).then_some(args);
++         without_phoenix(local, home, chosen.as_deref(), args, login, quiet);
+       };
+       if let Some(dir) = asked {
+          if !names(&install, dir) {
+@@ -817,7 +927,7 @@ mod windows {
+ 
+    /// `launcher.conf` in Sunbird's home beside `app`'s data, which its
+    /// settings write (`crates/runtime-desktop/src/config.rs`).
+-   fn conf_path(local: &Path, app: &Path) -> PathBuf {
++   pub fn conf_path(local: &Path, app: &Path) -> PathBuf {
+       crate::discord::data_dir(local, app)
+          .join(DATA)
+          .join("launcher.conf")
+@@ -831,6 +941,11 @@ mod windows {
+          .context("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
+       let home = local.join("Plumecord");
+       let relaunched = take_env();
++      let agreed = env::var_os(RESTART_AGREED).is_some();
++      // SAFETY: the launcher is single-threaded. Discord must not inherit it.
++      unsafe { env::remove_var(RESTART_AGREED) };
++      let first = env::var_os(FIRST_START_VAR).is_some();
++      first_env(false);
+       let mut args = env::args_os().skip(1).peekable();
+       if args.next_if(|arg| arg == "--check").is_some() {
+          let exe = args.next().context("--check needs the path of a Discord.exe")?;
+@@ -846,29 +961,52 @@ mod windows {
+          let folder = PathBuf::from(args.next().context("--take-update needs a folder")?);
+          std::process::exit(take_update(&folder, &home));
+       }
++      if args.next_if(|arg| arg == HELPER_ARG).is_some() {
++         return crate::helper::run(&local, &home, args.any(|arg| arg == LOGIN_ARG));
++      }
+       if args.next_if(|arg| arg == UPDATE_CHECK_ARG).is_some() {
+          update_check(&local, &home);
+          return Ok(());
+       }
++      if args.next_if(|arg| arg == SHORTCUTS_ARG).is_some() {
++         rename_shortcuts(&home, &args.next().unwrap_or_default());
++      }
+       if let Some(pid) = wait_pid(&mut args)? {
+          wait_for_exit(pid, Duration::from_secs(15));
+       }
++      let login = args.next_if(|arg| arg == LOGIN_ARG).is_some();
+       let check = args.next_if(|arg| arg == hold::SUPPORT_CHECK_ARG).is_some();
+       let asked_app = discord_arg(&mut args)?;
+       let asked = no_inject(&mut args);
+-      if args.peek().is_some_and(|arg| arg == "--uninstall") {
+-         uninstall(&local, &home);
+-         return Ok(());
++      if args.peek().is_some_and(|arg| arg == UNINSTALL_ARG) {
++         return uninstall(&local, &home);
+       }
+       let args: Vec<OsString> = args.collect();
+       let installed = home.join(LAUNCHER);
+       let installing = !dev_run(&args) && !same_file(&env::current_exe()?, &installed);
++      let mut phoenix = discord_install(
++         &local,
++         &home,
++         asked_app.as_deref(),
++         installing,
++         &args,
++         login,
++         login || check,
++      )?;
+       let mut args = args.into_iter().peekable();
+-      let mut phoenix = discord_install(&local, &home, asked_app.as_deref(), installing, login)?;
+       if installing {
+-         install(&home, &installed, &phoenix.exe)?;
+-         return relaunch(&installed, None);
++         if first_install(&home) {
++            return first_setup(&home, &installed, &phoenix);
++         }
++         let mark = install(&home, &installed)?;
++         return relaunch(&installed, mark);
+       }
++      let conf = fs::read_to_string(conf_path(&local, &phoenix.dir)).unwrap_or_default();
++      if login && conf_off(&conf, "auto_start") {
++         crate::helper::ensure(&home, false, true);
++         return Ok(());
++      }
++      let updated = matches!(relaunched, Some((UpdateOutcome::Updated, _)));
+       let restarted = |phoenix: &PhoenixInstall| {
+          let intended = compat::take_restart(&home, &phoenix.version, SystemTime::now());
+          if intended {
+@@ -878,7 +1016,7 @@ mod windows {
+       };
+       let explicit = args.next_if(|arg| is_dll(arg));
+       if explicit.is_none() && !past_an_unfinished_start(&home, &phoenix.exe, login || check) {
+-         crate::helper::ensure(&home, updated);
++         crate::helper::ensure(&home, updated, login);
+          return Ok(());
+       }
+       let mut back = false;
+@@ -895,10 +1033,13 @@ mod windows {
+          let Turn::Ours(turn) = take_turn(&home)? else {
+             return Ok(());
+          };
++         if !login && !check {
++            crate::helper::asks_first(&home, &phoenix.exe);
++         }
++         entry_points(&home, &installed, updated, login);
+          let Some((update, detail)) = prepare(&local, &home, &phoenix.dir, relaunched)? else {
+             return Ok(());
+          };
+-         let conf = fs::read_to_string(conf_path(&local, &phoenix.dir)).unwrap_or_default();
+          let builds = plumecord_discovery::installed_builds(&phoenix);
+          let (mut plan, latest, mut moved_off) =
+             plan_hold(&home, &conf, &phoenix, &builds, unix_now(), |url| {
+@@ -960,7 +1101,7 @@ mod windows {
+          });
+          let decided = asked
+             .or(moved)
+-            .unwrap_or_else(|| decide_launch(&home, &phoenix, intended));
++            .unwrap_or_else(|| decide_launch(&home, &phoenix, intended || updated));
+          let state = HoldState {
+             channel:   phoenix.channel.name().to_owned(),
+             running:   phoenix.version.clone(),
+@@ -974,6 +1115,9 @@ mod windows {
+             log(&home, &format!("could not save {}: {err}", hold::STATE));
+          }
+          log(&home, &hold_note(&state));
++         if handover::foreign_version_dll(&phoenix.dir) {
++            log(&home, handover::FOREIGN_DLL);
++         }
+          drop(turn);
+          (
+             installed,
+@@ -996,20 +1140,26 @@ mod windows {
+       };
+       let (app, exe) = (&phoenix.dir, &phoenix.exe);
+       args.next_if(|arg| arg == "--");
+-      let args: Vec<OsString> = args.collect();
+-      if let Step::Clean { notify } = plan(decided, &phoenix.version) {
+-         launch_clean(exe, app, &args).context(
++      let mut args: Vec<OsString> = args.collect();
++      if login && conf_is(&conf, "start_minimized", "true") {
++         args.push("--start-minimized".into());
++      }
++      let supported = supported_builds(&home, phoenix.channel);
++      if let Step::Clean { notify } = plan(decided, &phoenix.version, &supported) {
++         launch_clean(exe, app, &args, &home).context(
+             "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and \
+              open it again.",
+          )?;
+          record(kind(decided), false);
+          if let Some(text) = notify {
+-            message(&text, NOTICE);
++            message(&text, BESIDE);
++            message(hold::MOVED_OFF_NOTICE, BESIDE);
+          }
+          return Ok(());
+       }
+       let dll = dll.canonicalize().context(
+-         "Plumecord couldn't find its plumecord.dll. Open Plumecord again to download it.",
++         "Plumecord couldn't find its plumecord.dll. Run the Plumecord setup again, it puts missing \
++          files back.",
+       )?;
+ 
+       // A second Discord hands off to the running one and exits, so Sunbird
+@@ -1064,6 +1214,7 @@ mod windows {
+                }
+                Command::new(exe).args(&args).current_dir(app).spawn()?;
+             } else if login || check {
++               return Ok(());
+             }
+             record(
+                if with_sunbird {
+@@ -1082,7 +1233,6 @@ mod windows {
+       }
+       record(LaunchKind::Inject, false);
+       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()));
+-      launch(exe, app, &dll, &args).context(
+       first_env(first && !login);
+       let started = launch(exe, app, Some(&dll), &args, &home);
+       first_env(false);
+@@ -1155,8 +1305,9 @@ mod windows {
+    fn launch(
+       exe: &Path,
+       app: &Path,
+-      dll: &Path,
++      dll: Option<&Path>,
+       args: &[OsString],
++      home: &Path,
+    ) -> misstep::Result<Started> {
+       let mut command = Vec::new();
+       append_quoted(&mut command, exe.as_os_str());
+@@ -1192,7 +1343,10 @@ mod windows {
+          ) != 0
+       })?;
+ 
+-      let queued = queue_load(&info, &wide(dll));
++      let created = crate::helper::created_at(info.process);
++      if let Err(err) = plumecord_discovery::helper::record_start(home, info.process_id, created) {
++         log(home, &format!("could not note the start of Discord: {err}"));
++      }
+       let started = Started {
+          process: info.process,
+          hooked: if dll.is_some() {
+@@ -1203,6 +1357,7 @@ mod windows {
+          pid: info.process_id,
+          created,
+       };
++      let queued = dll.map_or(Ok(()), |dll| queue_load(&info, &wide(dll)));
+       if queued.is_err() {
+          // SAFETY: `info.process` is the suspended child created above.
+          unsafe { TerminateProcess(info.process, 1) };
+@@ -1213,11 +1368,7 @@ mod windows {
+       // SAFETY: the handle came from CreateProcessW and is closed once.
+       unsafe { CloseHandle(info.thread) };
+       queued?;
+-      println!(
+-         "started Discord (pid {}) with {}",
+-         info.process_id,
+-         dll.display()
+-      );
++      println!("started Discord (pid {})", info.process_id);
+       Ok(started)
+    }
+ 
+@@ -1440,12 +1591,38 @@ mod windows {
+          command.env(RELAUNCHED, mark);
+       }
+       command
++   }
++
++   fn first_command(launcher: &Path, mark: Option<&str>, after: Option<u32>) -> Command {
++      let mut command = launcher_command(launcher, mark, after);
++      command.env(FIRST_START_VAR, "1");
++      command
++   }
++
++   fn first_env(first: bool) {
++      // SAFETY: the launcher is single-threaded. Discord inherits the mark
++      // with the rest of the environment and takes it out.
++      unsafe {
++         if first {
++            env::set_var(FIRST_START_VAR, "1");
++         } else {
++            env::remove_var(FIRST_START_VAR);
++         }
++      }
++   }
++
++   fn spawn(command: &mut Command, launcher: &Path) -> misstep::Result<Child> {
++      Ok(command
+          .spawn()
+-         .with_context(|| format!("Plumecord couldn't start {}.", launcher.display()))?;
+-      Ok(())
++         .with_context(|| format!("Plumecord couldn't start {}.", launcher.display()))?)
+    }
+ 
+-   fn log(home: &Path, line: &str) {
++   fn relaunch(launcher: &Path, mark: Option<&str>) -> misstep::Result<()> {
++      let mut command = launcher_command(launcher, mark, Some(std::process::id()));
++      spawn(&mut command, launcher).map(drop)
++   }
++
++   pub fn log(home: &Path, line: &str) {
+       use io::Write as _;
+ 
+       const LIMIT: u64 = 256 << 10;
+@@ -1465,8 +1642,7 @@ mod windows {
+       log(home, &format!("the install needs repair: {err}"));
+       misstep::Report::msg(err.to_string()).context(format!(
+          "An update of Plumecord in {} was interrupted and could not be undone, so Discord \
+-          wasn't started.\n\nThe install needs repair: run plumecord.exe --uninstall, then \
+-          install Plumecord again.",
++          wasn't started.\n\nUninstall Plumecord in Windows Settings, then run its setup again.",
+          home.display()
+       ))
+    }
+@@ -1583,6 +1759,7 @@ mod windows {
+          ));
+       }
+       Ok(Some((update, detail)))
++         crate::helper::ensure(home, true, false);
+    fn update_check(local: &Path, home: &Path) {
+       let Some(install) = pick(local, home, saved_root(home).as_deref()) else {
+          return;
+@@ -1632,11 +1809,15 @@ mod windows {
+       !conf_off(conf, "auto_update")
+    }
+ 
+-   fn conf_off(conf: &str, wanted: &str) -> bool {
++   pub fn conf_off(conf: &str, wanted: &str) -> bool {
++      conf_is(conf, wanted, "false")
++   }
++
++   pub fn conf_is(conf: &str, wanted: &str, set: &str) -> bool {
+       conf.lines().any(|line| {
+          line
+             .split_once('=')
+-            .is_some_and(|(key, value)| key.trim() == wanted && value.trim() == "false")
++            .is_some_and(|(key, value)| key.trim() == wanted && value.trim() == set)
+       })
+    }
+ 
+@@ -1829,40 +2010,20 @@ mod windows {
+          return Ok(());
+       }
+       let build = pick(local, home, saved_root(home).as_deref()).map(|install| install.exe);
+-      match released(command.trim_end_matches('\0'), &home.join(LAUNCHER), phoenix.as_deref()) {
+-         Links::Keep => {},
+-         Links::Remove => unsafe {
+-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), ptr::null());
+-         },
+-         Links::Point(command) => {
+-            let command = wide(command);
+-            let len = u32::try_from(size_of_val(command.as_slice())).unwrap_or(u32::MAX);
+-            unsafe {
+-               RegSetKeyValueW(
+-                  HKEY_CURRENT_USER,
+-                  key.as_ptr(),
+-                  ptr::null(),
+-                  SZ,
+-                  command.as_ptr().cast(),
+-                  len,
+-               );
+-            }
+-         },
+-      }
+-   }
+-
+-   fn uninstall(local: &Path, home: &Path) {
+-      let _ = crate::shortcuts::remove();
+-      // SAFETY: both strings are NUL-terminated and outlive the call. A
+-      // value that isn't there is not an error worth reporting.
+-      unsafe {
+-         RegDeleteKeyValueW(
+-            HKEY_CURRENT_USER,
+-            wide(r"Software\Microsoft\Windows\CurrentVersion\Run").as_ptr(),
+-            wide("Plumecord").as_ptr(),
+-         );
+-      }
+-      release_links(local, home);
++      let links_to = build.clone().or_else(|| {
++         used(local, home, saved_root(home).as_deref()).map(|used| used.exe())
++      });
++      let injected = |open: &[(Handle, u32)]| {
++         open
++            .iter()
++            .any(|&(_, pid)| has_module(pid, OsStr::new(LOADER)))
++      };
++      let open = build.as_deref().is_some_and(|exe| {
++         let open = running(exe);
++         let injected = injected(&open);
++         close(open, false);
++         injected
++      });
+       let data = own_data(local, home);
+       let (text, buttons) = uninstall_page(open, !data.is_empty());
+       let (quit, keep) = match setup_window::choose(UNINSTALL, &text, buttons, "Cancel") {
+@@ -1889,20 +2050,82 @@ mod windows {
+             close(open, false);
+          }
+       }
+-      match fs::remove_dir_all(home) {
+-         Err(err) if err.kind() != io::ErrorKind::NotFound => {
+-            alert(&format!(
+-               "The shortcuts are removed, but {} could not be deleted ({err}). Quit Discord and \
+-                delete it.",
+-               home.display()
+-            ));
+-         },
+-         _ => inform("Sunbird is uninstalled. Discord itself was not changed."),
++      crate::helper::stop();
++      let pin = crate::shortcuts::pinned(home);
++      let _ = crate::shortcuts::remove(&launcher, home);
++      let _ = startup::uninstall(&Hkcu, &launcher, home, links_to.as_deref());
++      let mut left = Vec::new();
++      for dir in data
++         .into_iter()
++         .filter(|_| !keep)
++         .chain([home.to_path_buf()])
++      {
++         match fs::remove_dir_all(&dir) {
++            Err(err) if err.kind() != io::ErrorKind::NotFound => {
++               left.push(format!("{} ({err})", dir.display()));
++            },
++            _ => {},
++         }
+       }
++      if left.is_empty() {
++         const DONE: &str = "Plumecord is uninstalled";
++         let text = uninstalled_text(keep, pin.is_some());
++         if setup_window::choose(DONE, &text, &[], "Close").is_err() {
++            message(&format!("{DONE}\n\n{text}"), NOTICE);
++         }
++      } else {
++         let unpin = if pin.is_some() { UNPIN } else { "" };
++         alert(&format!(
++            "Plumecord is uninstalled, but some of its files are still in use. Quit Discord and \
++             delete these folders.\n\n{}{unpin}",
++            left.join("\n")
++         ));
++      }
++      Ok(())
+    }
+ 
+    #[cfg(test)]
+    mod tests {
++      #[test]
++      fn the_uninstall_marks_the_way_that_keeps_the_settings() {
++         let (text, buttons) = super::uninstall_page(true, true);
++         assert_eq!(
++            buttons,
++            ["Keep My Settings", "Delete Everything"],
++            "the first one is marked"
++         );
++         assert!(text.contains("saved messages") && text.contains("A call you are in will end."));
++         let (text, buttons) = super::uninstall_page(false, false);
++         assert_eq!(
++            (text.as_str(), buttons),
++            (super::DISCORD_STAYS, &["Uninstall"][..])
++         );
++      }
++
++      #[test]
++      fn the_last_page_says_how_to_go_on() {
++         let text = super::uninstalled_text(false, false);
++         assert_eq!(text, "You can open Discord as always.");
++         let text = super::uninstalled_text(true, true);
++         assert!(
++            text.contains("kept for a later install") && text.ends_with("unpin Plumecord there.")
++         );
++      }
++
++      #[test]
++      fn only_the_first_install_asks() {
++         let home =
++            std::env::temp_dir().join(format!("plumecord-asks-first-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&home);
++         assert!(super::first_install(&home));
++         std::fs::create_dir_all(&home).unwrap();
++         std::fs::write(home.join("discord.txt"), "").unwrap();
++         assert!(super::first_install(&home));
++         std::fs::write(home.join(super::LAUNCHER), "MZ").unwrap();
++         assert!(!super::first_install(&home));
++         std::fs::remove_dir_all(&home).unwrap();
++      }
++
+       #[test]
+          for args in [&["--helper", "--login"][..], &["--login"], &["--support-check"], &["--update-check"]] {
+       fn uninstalling_finds_the_data_discord_set_aside() {
+@@ -1923,16 +2146,182 @@ mod windows {
+       }
+ 
+       #[test]
+-      fn no_phoenix_shows_message() {
++      fn the_first_question_names_a_mod_that_keeps_the_old_discord() {
++         let local = std::env::temp_dir().join(format!("plumecord-old-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&local);
++         let root = local.join("Discord");
++         let build = root.join("phoenix-2.0.102170");
++         let phoenix = super::PhoenixInstall {
++            channel: super::DiscordChannel::Stable,
++            version: semver::Version::new(2, 0, 102_170),
++            exe:     build.join("Discord.exe"),
++            dir:     build,
++         };
++         assert_eq!(super::first_install_text(&phoenix), super::FIRST_INSTALL);
++         let resources = root.join("app-1.0.9275").join("resources");
++         let dist = local.join("Vencord").join("dist");
++         std::fs::create_dir_all(&resources).unwrap();
++         std::fs::create_dir_all(&dist).unwrap();
++         std::fs::write(resources.join("_app.asar"), "").unwrap();
++         let loader = format!("require({:?})", dist.join("patcher.js"));
++         std::fs::write(resources.join("app.asar"), loader).unwrap();
++         std::fs::write(dist.join("renderer.js"), "blockPhoenix").unwrap();
++         let text = super::first_install_text(&phoenix);
++         assert!(text.starts_with(super::FIRST_INSTALL));
++         assert!(text.ends_with(&super::old_app::Blocker::Vencord.note()));
++         std::fs::remove_dir_all(&local).unwrap();
++      }
++
++      fn channel_at(local: &std::path::Path, folder: &str, distribution: &str) -> std::path::PathBuf {
++         let root = local.join(folder);
++         let exe = format!("{folder}.exe");
++         for dir in ["phoenix-2.0.102170", "app-1.0.9275"] {
++            std::fs::create_dir_all(root.join(dir)).unwrap();
++            std::fs::write(root.join(dir).join(&exe), "MZ").unwrap();
++         }
++         std::fs::write(root.join(&exe), "discord-launcher-capability-version=2;").unwrap();
++         std::fs::write(
++            root.join("launcher_settings.toml"),
++            format!("distribution = \"{distribution}\"\n"),
++         )
++         .unwrap();
++         root
++      }
++
++      fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
++         let local = std::env::temp_dir().join(format!("plumecord-{name}-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&local);
++         let home = local.join("Plumecord");
++         std::fs::create_dir_all(&home).unwrap();
++         (local, home)
++      }
++
++      fn seen(home: &std::path::Path, channels: &[super::DiscordChannel]) {
++         let stamp = super::BuildStamp {
++            version:         semver::Version::new(2, 0, 102_170),
++            exe_len:         1,
++            exe_modified_ns: 1,
++            engine:          "test".to_owned(),
++         };
++         channels
++            .iter()
++            .fold(super::CompatCache::default(), |cache, &channel| {
++               cache.provisional(channel, &stamp).unwrap()
++            })
++            .save(&home.join(super::COMPAT))
++            .unwrap();
++      }
++
++      #[test]
++      fn stable_on_the_old_app_never_becomes_canary() {
++         use super::{
++            DiscordChannel::{
++               Canary,
++               Stable,
++            },
++         };
++
++         let (local, home) = scratch("pick");
++         let stable = channel_at(&local, "Discord", "app");
++         let canary = channel_at(&local, "DiscordCanary", "phoenix");
++         let picked = |chosen: Option<&std::path::Path>| {
++            super::pick(&local, &home, chosen).map(|install| install.channel)
++         };
++         assert_eq!(picked(None), Some(Canary));
++         seen(&home, &[Canary]);
++         assert_eq!(picked(None), Some(Canary));
++         assert_eq!(picked(Some(&stable)), None);
++         seen(&home, &[Stable, Canary]);
++         assert_eq!(picked(None), None);
++         assert_eq!(picked(Some(&canary)), Some(Canary));
++         channel_at(&local, "Discord", "phoenix");
++         assert_eq!(picked(None), Some(Stable));
++         channel_at(&local, "Discord", "app");
++         std::fs::remove_file(stable.join("Discord.exe")).unwrap();
++         assert_eq!(picked(None), Some(Canary));
++         std::fs::remove_dir_all(&local).unwrap();
++      }
++
++      #[derive(Default)]
++      struct Fake(
++         std::cell::RefCell<
++            std::collections::BTreeMap<(String, String), plumecord_discovery::startup::Value>,
++         >,
++      );
++
++      impl plumecord_discovery::startup::Registry for Fake {
++         fn get(&self, key: &str, name: &str) -> Option<plumecord_discovery::startup::Value> {
++            self.0.borrow().get(&(key.to_owned(), name.to_owned())).cloned()
++         }
++
++         fn set(
++            &self,
++            key: &str,
++            name: &str,
++            value: &plumecord_discovery::startup::Value,
++         ) -> std::io::Result<()> {
++            self.0.borrow_mut().insert((key.to_owned(), name.to_owned()), value.clone());
++            Ok(())
++         }
++
++         fn delete(&self, _key: &str, _name: &str) -> std::io::Result<()> {
++            Ok(())
++         }
++
++         fn delete_key(&self, _key: &str) -> std::io::Result<()> {
++            Ok(())
++         }
++      }
++
++      #[test]
++      fn the_old_app_gets_links_and_the_start_our_button_took() {
++         use plumecord_discovery::startup::{
++            RUN_KEY,
++            Registry as _,
++            Value,
++            turn_off_discord_startup,
++         };
++
++         let (local, home) = scratch("hand");
++         let root = channel_at(&local, "Discord", "app");
++         let used = super::used(&local, &home, Some(&root)).unwrap();
++         let registry = Fake::default();
++         let link = ["--", "--url", "--", "discord://-/channels/1/2?a=1&b=%20"]
++            .map(std::ffi::OsString::from);
++         let given = |args: &[std::ffi::OsString], login| {
++            super::for_old_app(&used, &home, &registry, args, login)
++         };
++         assert_eq!(given(&link, false).unwrap(), link[1..]);
++         assert_eq!(given(&[], false), None);
++         assert_eq!(given(&[], true), None);
++         registry
++            .set(RUN_KEY, "Discord", &Value::Text("\"C:\\D\\Discord.exe\"".to_owned()))
++            .unwrap();
++         let now = std::time::Duration::from_secs(9);
++         turn_off_discord_startup(&registry, "Discord", now, Some(&home)).unwrap();
++         assert_eq!(given(&[], true).unwrap(), [
++            "--processStart",
++            "Discord.exe",
++            "--process-start-args",
++            "--start-inactive",
++         ]);
++         let conf = root.join("phoenix").join(super::DATA);
++         std::fs::create_dir_all(&conf).unwrap();
++         std::fs::write(conf.join("launcher.conf"), "auto_start=false\n").unwrap();
++         assert_eq!(given(&[], true), None);
++         let settings = root.join("launcher_settings.toml");
++         assert_eq!(given(&link, false).unwrap(), link[1..]);
++         std::fs::write(&settings, "odd").unwrap();
++         assert_eq!(given(&link, false), None);
++         std::fs::remove_dir_all(&local).unwrap();
++      }
++
++      #[test]
++      fn a_pc_without_phoenix_selects_nothing() {
+          let local = std::env::temp_dir().join(format!("sunbird-select-{}", std::process::id()));
+          let _ = std::fs::remove_dir_all(&local);
+          std::fs::create_dir_all(&local).unwrap();
+          assert_eq!(super::select(&local, None), None);
+-         assert_eq!(
+-            super::NEEDS_PHOENIX,
+-            "Plumecord needs Discord Phoenix. Install Discord and switch to Phoenix in Settings, \
+-             then start Plumecord again."
+-         );
+          std::fs::remove_dir_all(&local).unwrap();
+       }
+ 
+@@ -2212,6 +2601,63 @@ mod windows {
+       }
+ 
+          for delay in [Duration::from_secs(20), LIMIT * 2 / 3, LIMIT / 4] {
++      fn setup_assets(serial: u64, version: &str) -> super::Assets {
++         let manifest = serde_json::json!({
++            "schema": 1,
++            "channel": "alpha",
++            "serial": serial,
++            "version": version,
++            "files": [],
++         });
++         super::Assets::from([
++            ("manifest.json".to_owned(), serde_json::to_vec(&manifest).unwrap()),
++            ("manifest.json.minisig".to_owned(), b"not a signature".to_vec()),
++         ])
++      }
++
++      #[test]
++      fn a_setup_that_installs_nothing_says_so() {
++         use std::time::Duration;
++
++         use super::Setup;
++
++         let home = std::env::temp_dir().join(format!("plumecord-kept-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&home);
++         std::fs::create_dir_all(&home).unwrap();
++         let setup = |serial, version: &str| {
++            super::install_bundled(&home, &setup_assets(serial, version), Duration::ZERO)
++         };
++         assert!(setup(9, "0.1.0-beta.14").is_err());
++         std::fs::write(home.join(super::LAUNCHER), "MZ").unwrap();
++         std::fs::write(home.join(super::LOADER), "MZ").unwrap();
++         let mut state = crate::update::load_state(&home.join(super::STATE)).unwrap();
++         state.serial = 8;
++         state.version = "0.1.0-beta.13".parse().unwrap();
++         std::fs::write(home.join(super::STATE), serde_json::to_vec(&state).unwrap()).unwrap();
++
++         let Ok(Setup::Kept(text)) = setup(9, "0.1.0-beta.14") else {
++            panic!("an unsigned setup said nothing");
++         };
++         assert!(text.starts_with("This setup could not install its Plumecord"), "{text}");
++         let turn = super::take_turn(&home).unwrap();
++         let Ok(Setup::Kept(text)) = setup(9, "0.1.0-beta.14") else {
++            panic!("a setup that never got its turn said nothing");
++         };
++         assert!(text.contains("another Plumecord is still updating"), "{text}");
++         drop(turn);
++         state.serial = 10;
++         std::fs::write(home.join(super::STATE), serde_json::to_vec(&state).unwrap()).unwrap();
++         assert_eq!(
++            setup(9, "0.1.0-beta.12").unwrap(),
++            Setup::Newer(
++               "Plumecord 0.1.0-beta.13 is installed and newer than this setup (0.1.0-beta.12), \
++                so nothing was changed."
++                  .to_owned()
++            )
++         );
++         std::fs::remove_dir_all(home).unwrap();
++      }
++
+       #[test]
+       fn a_second_start_waits_for_a_discord_still_in_the_hooks() {
+          use crate::stand_in::{
+@@ -2473,5 +2919,75 @@ mod windows {
+          ));
+          std::fs::remove_dir_all(&home).unwrap();
+       }
++
++      #[test]
++      fn an_unreachable_channel_starts_the_installed_release_and_logs_one_line() {
++         use std::io::{
++            Read as _,
++            Write as _,
++         };
++
++         use plumecord_discovery::compat::{
++            UPDATE_CHECK_FAILED,
++            UPDATES_BY_SETUP,
++            UpdateOutcome,
++         };
++
++         let local = std::env::temp_dir().join(format!("plumecord-offline-{}", std::process::id()));
++         let home = local.join("Plumecord");
++         let _ = std::fs::remove_dir_all(&local);
++         std::fs::create_dir_all(&home).unwrap();
++         std::fs::write(home.join(super::LOADER), "MZ installed loader").unwrap();
++         let private = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++         let served = private.local_addr().unwrap().port();
++         let answering = std::thread::spawn(move || {
++            for stream in private.incoming().take(1) {
++               let mut stream = stream.unwrap();
++               let _ = stream.read(&mut [0; 4096]);
++               stream
++                  .write_all(
++                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                  )
++                  .unwrap();
++            }
++         });
++         let offline = std::net::TcpListener::bind("127.0.0.1:0")
++            .unwrap()
++            .local_addr()
++            .unwrap()
++            .port();
++         let failed = "update check failed, keeping the current install";
++         for (port, outcome, detail, why) in [
++            (
++               served,
++               UpdateOutcome::Unchecked,
++               UPDATES_BY_SETUP,
++               "no release is published at the update address",
++            ),
++            (offline, UpdateOutcome::Failed, UPDATE_CHECK_FAILED, failed),
++         ] {
++            let _ = std::fs::remove_file(home.join(super::LOG));
++            unsafe { std::env::set_var(super::URL_VAR, format!("http://127.0.0.1:{port}")) };
++            let started = super::prepare(&local, &home, &local.join("app"), None).unwrap();
++            assert_eq!(
++               started,
++               Some((outcome, detail.to_owned()))
++            );
++            let log = std::fs::read_to_string(home.join(super::LOG)).unwrap();
++            let entries = log.lines().filter(|line| {
++               line
++                  .split_once(' ')
++                  .is_some_and(|(at, _)| at.parse::<u64>().is_ok())
++            });
++            assert_eq!(entries.count(), 1, "{log}");
++            assert!(log.contains(why), "{log}");
++         }
++         answering.join().unwrap();
++         assert_eq!(
++            std::fs::read(home.join(super::LOADER)).unwrap(),
++            b"MZ installed loader"
++         );
++         std::fs::remove_dir_all(local).unwrap();
++      }
+    }
+ }
+diff --git a/crates/inject/src/setup_window.rs b/crates/inject/src/setup_window.rs
+new file mode 100644
+index 00000000..b25b128e
+--- /dev/null
++++ b/crates/inject/src/setup_window.rs
+@@ -0,0 +1,905 @@
++use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
++   ffi::{
++      OsStr,
++      c_void,
++   },
++   ptr,
++   thread::JoinHandle,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use crate::windows::wide;
++
++type Handle = *mut c_void;
++type Callback = unsafe extern "system" fn(Handle, u32, usize, isize, isize) -> i32;
++type TaskDialogIndirect = unsafe extern "system" fn(*const Config, *mut i32, *mut i32, *mut i32) -> i32;
++
++const ALLOW_CANCEL: u32 = 0x8;
++const EXPANDER_BELOW: u32 = 0x40;
++const OWN_ICON: u32 = 0x2;
++const MARQUEE: u32 = 0x400;
++const TIMER: u32 = 0x800;
++const SIZE_TO_CONTENT: u32 = 0x0100_0000;
++
++const LEAVE: i32 = 2;
++const INSTALL: i32 = 100;
++const READ: i32 = 101;
++const AGAIN: i32 = 102;
++const CHOICE: i32 = 110;
++
++const NAVIGATE_PAGE: u32 = 0x465;
++const CLICK_BUTTON: u32 = 0x466;
++const SET_MARQUEE: u32 = 0x46B;
++const ENABLE_BUTTON: u32 = 0x46F;
++
++const CREATED: u32 = 0;
++const NAVIGATED: u32 = 1;
++const CLICKED: u32 = 2;
++const TICK: u32 = 4;
++
++const GO_ON: i32 = 0;
++const STAY: i32 = 1;
++
++const SET_ICON: u32 = 0x80;
++const IMAGE_ICON: u32 = 1;
++const SHARED: u32 = 0x8000;
++const LAUNCHER_ICON: *const u16 = ptr::without_provenance(1);
++const SMALL_ICON: i32 = 49;
++const BIG_ICON: i32 = 11;
++const SYSTEM32: u32 = 0x800;
++const ANY_PROCESS: u32 = u32::MAX;
++const READABLE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 6000 });
++
++#[repr(C, packed)]
++struct Config {
++   size:           u32,
++   parent:         Handle,
++   instance:       Handle,
++   flags:          u32,
++   common_buttons: u32,
++   window_title:   *const u16,
++   icon:           *const u16,
++   title:          *const u16,
++   text:           *const u16,
++   button_count:   u32,
++   buttons:        *const Button,
++   default_button: i32,
++   radio_count:    u32,
++   radios:         *const Button,
++   default_radio:  i32,
++   verification:   *const u16,
++   more:           *const u16,
++   more_open:      *const u16,
++   more_closed:    *const u16,
++   footer_icon:    *const u16,
++   footer:         *const u16,
++   callback:       Option<Callback>,
++   data:           isize,
++   width:          u32,
++}
++
++#[repr(C, packed)]
++struct Button {
++   id:   i32,
++   text: *const u16,
++}
++
++const _: () = assert!(size_of::<Config>() == 160 && size_of::<Button>() == 12);
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
++   fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
++   fn GetModuleHandleW(name: *const u16) -> Handle;
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn LoadImageW(
++      module: Handle,
++      name: *const u16,
++      kind: u32,
++      width: i32,
++      height: i32,
++      flags: u32,
++   ) -> Handle;
++   fn GetSystemMetrics(index: i32) -> i32;
++   fn SendMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
++   fn AllowSetForegroundWindow(process: u32) -> i32;
++   fn SetForegroundWindow(window: Handle) -> i32;
++   fn SetWindowPos(
++      window: Handle,
++      after: isize,
++      x: i32,
++      y: i32,
++      width: i32,
++      height: i32,
++      flags: u32,
++   ) -> i32;
++}
++
++#[link(name = "shell32")]
++unsafe extern "system" {
++   fn ShellExecuteW(
++      window: Handle,
++      verb: *const u16,
++      file: *const u16,
++      parameters: *const u16,
++      folder: *const u16,
++      show: i32,
++   ) -> Handle;
++}
++
++fn task_dialog() -> Option<TaskDialogIndirect> {
++   #[cfg(test)]
++   if !tests::HIDDEN.get() {
++      return None;
++   }
++   // SAFETY: both names are NUL-terminated, and System32 is the only place
++   // the library is taken from.
++   unsafe {
++      let library = LoadLibraryExW(wide("comctl32.dll").as_ptr(), ptr::null_mut(), SYSTEM32);
++      if library.is_null() {
++         return None;
++      }
++      let found = GetProcAddress(library, c"TaskDialogIndirect".as_ptr().cast());
++      (!found.is_null()).then(|| std::mem::transmute::<*mut c_void, TaskDialogIndirect>(found))
++   }
++}
++
++fn icon(metric: i32) -> Handle {
++   // SAFETY: a resource of this program by its number, shared, so never freed.
++   unsafe {
++      let side = GetSystemMetrics(metric);
++      LoadImageW(
++         GetModuleHandleW(ptr::null()),
++         LAUNCHER_ICON,
++         IMAGE_ICON,
++         side,
++         side,
++         SHARED,
++      )
++   }
++}
++
++fn set_icons(window: Handle) {
++   for (which, metric) in [(0, SMALL_ICON), (1, BIG_ICON)] {
++      let icon = icon(metric);
++      if !icon.is_null() {
++         // SAFETY: a live dialog and an icon that is never freed.
++         unsafe { SendMessageW(window, SET_ICON, which, icon.expose_provenance().cast_signed()) };
++      }
++   }
++}
++
++struct Page {
++   window:  Vec<u16>,
++   title:   Vec<u16>,
++   text:    Vec<u16>,
++   more:    Option<[Vec<u16>; 2]>,
++   _labels: Vec<Vec<u16>>,
++   buttons: Vec<Button>,
++   flags:   u32,
++   icon:    Handle,
++}
++
++impl Page {
++   fn new(title: &str, text: &str, buttons: &[(i32, &str)], flags: u32) -> Self {
++      let icon = icon(BIG_ICON);
++      let own = if icon.is_null() { 0 } else { OWN_ICON };
++      let labels = buttons.iter().map(|(_, label)| wide(label)).collect::<Vec<_>>();
++      Self {
++         window: wide("Plumecord"),
++         title: wide(title),
++         text: wide(text),
++         more: None,
++         buttons: buttons
++            .iter()
++            .zip(&labels)
++            .map(|(&(id, _), label)| {
++               Button {
++                  id,
++                  text: label.as_ptr(),
++               }
++            })
++            .collect(),
++         _labels: labels,
++         flags: flags | own | SIZE_TO_CONTENT,
++         icon,
++      }
++   }
++
++   fn config(&self, callback: Callback, data: isize) -> Config {
++      let more = |at: usize| self.more.as_ref().map_or(ptr::null(), |more| more[at].as_ptr());
++      Config {
++         size: size_of::<Config>() as u32,
++         parent: ptr::null_mut(),
++         instance: ptr::null_mut(),
++         flags: self.flags,
++         common_buttons: 0,
++         window_title: self.window.as_ptr(),
++         icon: self.icon.cast_const().cast(),
++         title: self.title.as_ptr(),
++         text: self.text.as_ptr(),
++         button_count: self.buttons.len() as u32,
++         buttons: self.buttons.as_ptr(),
++         default_button: self.buttons.first().map_or(LEAVE, |button| button.id),
++         radio_count: 0,
++         radios: ptr::null(),
++         default_radio: 0,
++         verification: ptr::null(),
++         more: more(1),
++         more_open: more(0),
++         more_closed: more(0),
++         footer_icon: ptr::null(),
++         footer: ptr::null(),
++         callback: Some(callback),
++         data,
++         width: 0,
++      }
++   }
++}
++
++const NO_DIALOG: i32 = 0x8000_4001_u32.cast_signed();
++
++fn show(page: &Page, callback: Callback, data: isize, created: &Cell<bool>) -> Result<(), i32> {
++   let dialog = task_dialog().ok_or(NO_DIALOG)?;
++   #[cfg_attr(not(test), expect(unused_mut))]
++   let mut config = page.config(callback, data);
++   #[cfg(test)]
++   if tests::BROKEN.get() {
++      config.size = 0;
++   }
++   // SAFETY: `page` owns every text and button of `config`, `data` points at
++   // what the callback expects, and both outlive the call.
++   let code = unsafe {
++      dialog(
++         &raw const config,
++         ptr::null_mut(),
++         ptr::null_mut(),
++         ptr::null_mut(),
++      )
++   };
++   if code >= 0 || created.get() { Ok(()) } else { Err(code) }
++}
++
++type Work<T> = Box<dyn FnOnce() -> misstep::Result<T> + Send>;
++
++pub enum Answer<T> {
++   Unshown(i32),
++   Cancelled,
++   Went(misstep::Result<T>),
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum At {
++   Question,
++   Work,
++   Done(Instant),
++   Failed,
++}
++
++struct Setup<T> {
++   at:      Cell<At>,
++   created: Cell<bool>,
++   work:    Cell<Option<Work<T>>>,
++   worker:  Cell<Option<JoinHandle<misstep::Result<T>>>>,
++   result:  RefCell<Option<misstep::Result<T>>>,
++   settled: Box<dyn Fn(&T) -> bool>,
++   working: Page,
++   done:    Page,
++}
++
++impl<T: Send + 'static> Setup<T> {
++   fn go(&self, window: Handle, page: &Page) {
++      let config = page.config(answered::<T>, ptr::from_ref(self).expose_provenance().cast_signed());
++      // SAFETY: a live dialog, and a config whose texts `self` owns.
++      unsafe {
++         SendMessageW(
++            window,
++            NAVIGATE_PAGE,
++            0,
++            (&raw const config).expose_provenance().cast_signed(),
++         )
++      };
++   }
++
++   fn clicked(&self, window: Handle, button: i32) -> i32 {
++      match self.at.get() {
++         At::Question if button == INSTALL => {
++            let Some(work) = self.work.take() else {
++               return STAY;
++            };
++            self.at.set(At::Work);
++            self.go(window, &self.working);
++            match std::thread::Builder::new().spawn(work) {
++               Ok(worker) => self.worker.set(Some(worker)),
++               Err(err) => *self.result.borrow_mut() = Some(Err(err.into())),
++            }
++            STAY
++         },
++         At::Work => STAY,
++         At::Question | At::Done(_) | At::Failed => GO_ON,
++      }
++   }
++
++   fn tick(&self, window: Handle) {
++      match self.at.get() {
++         At::Work => {
++            if let Some(worker) = self.worker.take() {
++               if !worker.is_finished() {
++                  self.worker.set(Some(worker));
++                  return;
++               }
++               *self.result.borrow_mut() = Some(finish(worker));
++            }
++            let went = matches!(*self.result.borrow(), Some(Ok(_)));
++            if went {
++               self.at.set(At::Done(Instant::now()));
++               self.go(window, &self.done);
++            } else {
++               self.at.set(At::Failed);
++               close(window);
++            }
++         },
++         At::Done(since) if since.elapsed() >= READABLE => {
++            let settled = matches!(&*self.result.borrow(), Some(Ok(made)) if (self.settled)(made));
++            if settled {
++               close(window);
++            }
++         },
++         At::Question | At::Done(_) | At::Failed => {},
++      }
++   }
++
++   fn navigated(&self, window: Handle) {
++      set_icons(window);
++      if self.at.get() == At::Work {
++         // SAFETY: a live dialog, on the page with the bar and one button.
++         unsafe {
++            SendMessageW(window, ENABLE_BUTTON, LEAVE as usize, 0);
++            SendMessageW(window, SET_MARQUEE, 1, 0);
++         }
++      }
++   }
++}
++
++fn close(window: Handle) {
++   // SAFETY: a live dialog with a Close button.
++   unsafe {
++      SendMessageW(window, ENABLE_BUTTON, LEAVE as usize, 1);
++      SendMessageW(window, CLICK_BUTTON, LEAVE as usize, 0);
++   }
++}
++
++fn finish<T>(worker: JoinHandle<misstep::Result<T>>) -> misstep::Result<T> {
++   worker
++      .join()
++      .unwrap_or_else(|_| Err(misstep::Report::msg("the setup stopped in the middle")))
++}
++
++unsafe extern "system" fn answered<T: Send + 'static>(
++   window: Handle,
++   message: u32,
++   wparam: usize,
++   _lparam: isize,
++   data: isize,
++) -> i32 {
++   // SAFETY: `data` is the `Setup<T>` that [`run`] keeps until the dialog is
++   // gone, and the dialog calls back on its thread only.
++   let setup = unsafe { &*ptr::with_exposed_provenance::<Setup<T>>(data.cast_unsigned()) };
++   match message {
++      CREATED => {
++         setup.created.set(true);
++         set_icons(window);
++      },
++      NAVIGATED => setup.navigated(window),
++      CLICKED => return setup.clicked(window, wparam as i32),
++      TICK => setup.tick(window),
++      _ => {},
++   }
++   GO_ON
++}
++
++pub const TITLE: &str = "Install Plumecord?";
++const MORE: &str = "What changes on this PC";
++const CHANGES: &str = "Plumecord goes into your AppData folder, with shortcuts in the Start menu and \
++                       on the desktop. Discord's program files are not changed.\n\nThese are on \
++                       from the start. Each has a switch in Plumecord Settings.\n\n\u{2022} Discord \
++                       opens with Plumecord when you sign in to Windows\n\u{2022} A small helper \
++                       restarts Discord with Plumecord if it opens without it\n\u{2022} Discord's \
++                       own updates wait until Plumecord supports them\n\u{2022} Plumecord gets its \
++                       updates from github.com\n\u{2022} Plumecord has an icon in the system \
++                       tray\n\u{2022} The taskbar badge counts only the account you have open\n\nTo \
++                       remove Plumecord, use Installed apps in Windows Settings.";
++
++pub fn run<T: Send + 'static>(
++   text: &str,
++   work: impl FnOnce() -> misstep::Result<T> + Send + 'static,
++   settled: impl Fn(&T) -> bool + 'static,
++) -> Answer<T> {
++   let mut question = Page::new(
++      TITLE,
++      text,
++      &[(INSTALL, "Install"), (LEAVE, "Cancel")],
++      TIMER | EXPANDER_BELOW | ALLOW_CANCEL,
++   );
++   question.more = Some([wide(MORE), wide(CHANGES)]);
++   let setup = Setup {
++      at:      Cell::new(At::Question),
++      created: Cell::new(false),
++      work:    Cell::new(Some(Box::new(work) as Work<T>)),
++      worker:  Cell::new(None),
++      result:  RefCell::new(None),
++      settled: Box::new(settled),
++      working: Page::new(
++         "Installing Plumecord",
++         "This takes a few seconds.",
++         &[(LEAVE, "Close")],
++         TIMER | MARQUEE,
++      ),
++      done:    Page::new(
++         "Plumecord is installed",
++         "Discord is opening. The first start can take a minute.\n\nFrom now on, open Discord with \
++          the Plumecord icon on your desktop. To change things, open User Settings in Discord and \
++          look for Plumecord Settings.",
++         &[(LEAVE, "Close")],
++         TIMER | ALLOW_CANCEL,
++      ),
++   };
++   let data = ptr::from_ref(&setup).expose_provenance().cast_signed();
++   let shown = show(&question, answered::<T>, data, &setup.created);
++   if let Some(worker) = setup.worker.take() {
++      return Answer::Went(finish(worker));
++   }
++   match (setup.result.take(), shown) {
++      (Some(result), _) => Answer::Went(result),
++      (None, Ok(())) => Answer::Cancelled,
++      (None, Err(code)) => Answer::Unshown(code),
++   }
++}
++
++pub fn let_discord_forward() {
++   // SAFETY: a call without pointers.
++   unsafe { AllowSetForegroundWindow(ANY_PROCESS) };
++}
++
++struct Note<'a> {
++   created: Cell<bool>,
++   pressed: Cell<i32>,
++   link:    Option<&'a str>,
++}
++
++unsafe extern "system" fn noted(
++   window: Handle,
++   message: u32,
++   wparam: usize,
++   _lparam: isize,
++   data: isize,
++) -> i32 {
++   // SAFETY: `data` is the `Note` that [`note`] keeps until the dialog is gone.
++   let note = unsafe { &*ptr::with_exposed_provenance::<Note<'_>>(data.cast_unsigned()) };
++   match message {
++      CREATED => {
++         note.created.set(true);
++         set_icons(window);
++         if note.link.is_none() {
++            to_front(window);
++         }
++      },
++      CLICKED => {
++         if wparam as i32 == READ && let Some(link) = note.link {
++            open(link);
++            return STAY;
++         }
++         note.pressed.set(wparam as i32);
++      },
++      _ => {},
++   }
++   GO_ON
++}
++
++fn to_front(window: Handle) {
++   const TOPMOST: isize = -1;
++   const IN_PLACE: u32 = 0x3;
++   // SAFETY: a live dialog of this thread.
++   unsafe {
++      SetWindowPos(window, TOPMOST, 0, 0, 0, 0, IN_PLACE);
++      SetForegroundWindow(window);
++   }
++}
++
++fn open(link: &str) {
++   const SHOW_NORMAL: i32 = 1;
++   // SAFETY: both texts are NUL-terminated and outlive the call.
++   unsafe {
++      ShellExecuteW(
++         ptr::null_mut(),
++         wide(OsStr::new("open")).as_ptr(),
++         wide(link).as_ptr(),
++         ptr::null(),
++         ptr::null(),
++         SHOW_NORMAL,
++      )
++   };
++}
++
++pub fn note(title: &str, text: &str, label: &str, link: &str) -> Result<bool, i32> {
++   let buttons = [(AGAIN, "Try Again"), (READ, label), (LEAVE, "Close")];
++   answer(title, text, &buttons, Some(link)).map(|pressed| pressed == AGAIN)
++}
++
++pub fn choose(title: &str, text: &str, labels: &[&str], leave: &str) -> Result<Option<usize>, i32> {
++   let buttons = (CHOICE..)
++      .zip(labels.iter().copied())
++      .chain([(LEAVE, leave)])
++      .collect::<Vec<_>>();
++   answer(title, text, &buttons, None).map(|pressed| {
++      buttons
++         .iter()
++         .position(|&(id, _)| id == pressed)
++         .filter(|&at| at < labels.len())
++   })
++}
++
++fn answer(
++   title: &str,
++   text: &str,
++   buttons: &[(i32, &str)],
++   link: Option<&str>,
++) -> Result<i32, i32> {
++   let page = Page::new(title, text, buttons, ALLOW_CANCEL);
++   let note = Note {
++      created: Cell::new(false),
++      pressed: Cell::new(LEAVE),
++      link,
++   };
++   let data = ptr::from_ref(&note).expose_provenance().cast_signed();
++   show(&page, noted, data, &note.created).map(|()| note.pressed.get())
++}
++
++#[cfg(test)]
++mod tests {
++   use std::sync::{
++      Arc,
++      Mutex,
++      PoisonError,
++      atomic::{
++         AtomicU32,
++         Ordering,
++      },
++      mpsc,
++   };
++
++   use super::*;
++
++   thread_local! {
++      pub static HIDDEN: Cell<bool> = const { Cell::new(false) };
++      pub static BROKEN: Cell<bool> = const { Cell::new(false) };
++   }
++
++   static ONE: Mutex<()> = Mutex::new(());
++
++   const GENERIC_ALL: u32 = 0x1000_0000;
++   const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <dependency>
++    <dependentAssembly>
++      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
++    </dependentAssembly>
++  </dependency>
++</assembly>
++"#;
++
++   #[repr(C)]
++   struct Context {
++      size:         u32,
++      flags:        u32,
++      source:       *const u16,
++      architecture: u16,
++      language:     u16,
++      folder:       *const u16,
++      resource:     *const u16,
++      application:  *const u16,
++      module:       Handle,
++   }
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn CreateActCtxW(context: *const Context) -> Handle;
++      fn ActivateActCtx(context: Handle, cookie: *mut usize) -> i32;
++   }
++
++   #[link(name = "user32")]
++   unsafe extern "system" {
++      fn CreateDesktopW(
++         name: *const u16,
++         device: *const u16,
++         mode: *const c_void,
++         flags: u32,
++         access: u32,
++         security: *const c_void,
++      ) -> Handle;
++      fn SetThreadDesktop(desktop: Handle) -> i32;
++      fn CloseDesktop(desktop: Handle) -> i32;
++      fn EnumDesktopWindows(
++         desktop: Handle,
++         each: unsafe extern "system" fn(Handle, isize) -> i32,
++         data: isize,
++      ) -> i32;
++      fn GetClassNameW(window: Handle, name: *mut u16, len: i32) -> i32;
++      fn IsWindowVisible(window: Handle) -> i32;
++   }
++
++   unsafe extern "system" fn pick(window: Handle, data: isize) -> i32 {
++      let mut name = [0u16; 16];
++      // SAFETY: `name` holds the length named, and `data` is the caller's slot.
++      unsafe {
++         let len = GetClassNameW(window, name.as_mut_ptr(), 16);
++         if name[..usize::try_from(len).unwrap_or(0)] == wide("#32770")[..6]
++            && IsWindowVisible(window) != 0
++         {
++            *ptr::with_exposed_provenance_mut::<Handle>(data.cast_unsigned()) = window;
++            return 0;
++         }
++      }
++      1
++   }
++
++   struct Desk<'a> {
++      at:    usize,
++      ended: &'a dyn Fn() -> bool,
++   }
++
++   impl Desk<'_> {
++      fn handle(&self) -> Handle {
++         ptr::with_exposed_provenance_mut(self.at)
++      }
++
++      fn window(&self) -> Option<Handle> {
++         let mut found: Handle = ptr::null_mut();
++         let slot = (&raw mut found).expose_provenance().cast_signed();
++         // SAFETY: the slot outlives the call.
++         unsafe { EnumDesktopWindows(self.handle(), pick, slot) };
++         (!found.is_null()).then_some(found)
++      }
++
++      fn opened(&self) -> Handle {
++         let began = Instant::now();
++         loop {
++            if let Some(window) = self.window() {
++               return window;
++            }
++            assert!(!(self.ended)(), "the dialog ended without a window");
++            assert!(began.elapsed() < Duration::from_secs(60), "no window");
++            std::thread::sleep(Duration::from_millis(20));
++         }
++      }
++
++      fn click(&self, button: i32) {
++         // SAFETY: a dialog of this process.
++         unsafe { SendMessageW(self.opened(), CLICK_BUTTON, button as usize, 0) };
++      }
++   }
++
++   fn hidden<T: Send + 'static>(
++      name: &str,
++      dialog: impl FnOnce() -> T + Send + 'static,
++      user: impl FnOnce(&Desk<'_>),
++   ) -> T {
++      let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
++      let unique = format!("plumecord-{name}-{}", std::process::id());
++      // SAFETY: a NUL-terminated name.
++      let desktop = unsafe {
++         CreateDesktopW(
++            wide(&unique).as_ptr(),
++            ptr::null(),
++            ptr::null(),
++            0,
++            GENERIC_ALL,
++            ptr::null(),
++         )
++      };
++      assert!(!desktop.is_null());
++      let at = desktop.expose_provenance();
++      let manifest = std::env::temp_dir().join(format!("{unique}.manifest"));
++      std::fs::write(&manifest, MANIFEST).unwrap();
++      let source = wide(&manifest);
++      let thread = std::thread::spawn(move || {
++         let context = Context {
++            size:         size_of::<Context>() as u32,
++            flags:        0,
++            source:       source.as_ptr(),
++            architecture: 0,
++            language:     0,
++            folder:       ptr::null(),
++            resource:     ptr::null(),
++            application:  ptr::null(),
++            module:       ptr::null_mut(),
++         };
++         let mut cookie = 0;
++         // SAFETY: a fresh thread without windows, and a context whose path
++         // outlives the call.
++         unsafe {
++            assert_ne!(SetThreadDesktop(ptr::with_exposed_provenance_mut(at)), 0);
++            let context = CreateActCtxW(&raw const context);
++            assert_ne!(ActivateActCtx(context, &raw mut cookie), 0);
++         }
++         HIDDEN.set(true);
++         dialog()
++      });
++      user(&Desk {
++         at,
++         ended: &|| thread.is_finished(),
++      });
++      let answer = thread.join().unwrap();
++      let _ = std::fs::remove_file(manifest);
++      // SAFETY: created above, and its only thread is gone.
++      unsafe { CloseDesktop(desktop) };
++      answer
++   }
++
++   #[test]
++   fn install_shows_the_work_and_then_that_it_is_done() {
++      let (go, wait) = mpsc::channel::<()>();
++      let runs = Arc::new(AtomicU32::new(0));
++      let (counted, asked) = (Arc::clone(&runs), Arc::new(AtomicU32::new(0)));
++      let polls = Arc::clone(&asked);
++      let answer = hidden(
++         "done",
++         move || {
++            run(
++               "A question",
++               move || {
++                  counted.fetch_add(1, Ordering::SeqCst);
++                  wait.recv().unwrap();
++                  Ok(7)
++               },
++               move |made| *made == 7 && polls.fetch_add(1, Ordering::SeqCst) == 2,
++            )
++         },
++         |desk| {
++            desk.click(INSTALL);
++            for button in [LEAVE, INSTALL] {
++               desk.click(button);
++            }
++            std::thread::sleep(Duration::from_millis(500));
++            assert!(desk.window().is_some(), "it went away in the middle of the work");
++            assert_eq!(asked.load(Ordering::SeqCst), 0);
++            go.send(()).unwrap();
++         },
++      );
++      assert!(matches!(answer, Answer::Went(Ok(7))));
++      assert_eq!(runs.load(Ordering::SeqCst), 1);
++      assert_eq!(asked.load(Ordering::SeqCst), 3, "it closes once Discord is through");
++   }
++
++   #[test]
++   fn escape_and_the_x_cancel() {
++      const SYSTEM_COMMAND: u32 = 0x112;
++      const CLOSES: usize = 0xF060;
++      let answer = hidden(
++         "x",
++         || run("A question", || -> misstep::Result<()> { panic!("it installed") }, |()| true),
++         // SAFETY: a dialog of this process.
++         |desk| unsafe {
++            SendMessageW(desk.opened(), SYSTEM_COMMAND, CLOSES, 0);
++         },
++      );
++      assert!(matches!(answer, Answer::Cancelled));
++   }
++
++   #[test]
++   fn cancel_installs_nothing() {
++      let answer = hidden(
++         "cancel",
++         || run("A question", || -> misstep::Result<()> { panic!("it installed") }, |()| true),
++         |desk| desk.click(LEAVE),
++      );
++      assert!(matches!(answer, Answer::Cancelled));
++   }
++
++   #[test]
++   fn a_failed_install_closes_the_window_and_says_why() {
++      let answer = hidden(
++         "failed",
++         || {
++            run(
++               "A question",
++               || -> misstep::Result<()> { Err(misstep::Report::msg("the disk is full")) },
++               |()| false,
++            )
++         },
++         |desk| desk.click(INSTALL),
++      );
++      let Answer::Went(Err(err)) = answer else {
++         panic!("the failure is lost");
++      };
++      assert!(err.to_string().contains("the disk is full"), "{err}");
++   }
++
++   #[test]
++   fn an_install_that_panics_is_a_failure() {
++      let answer = hidden(
++         "panics",
++         || run("A question", || -> misstep::Result<()> { panic!("in a test") }, |()| false),
++         |desk| desk.click(INSTALL),
++      );
++      assert!(matches!(answer, Answer::Went(Err(_))));
++   }
++
++   #[test]
++   fn a_note_says_whether_to_try_again() {
++      for (name, button, again) in [("note", LEAVE, false), ("note-again", AGAIN, true)] {
++         let shown = hidden(name, || note("A title", "A text", "Read", ""), |desk| {
++            desk.opened();
++            desk.click(button);
++         });
++         assert_eq!(shown, Ok(again), "{name}");
++      }
++   }
++
++   #[test]
++   fn a_choice_names_the_button_and_leaving_picks_none() {
++      let pressed = [
++         ("first", CHOICE, Some(0)),
++         ("second", CHOICE + 1, Some(1)),
++         ("left", LEAVE, None),
++      ];
++      for (name, button, picked) in pressed {
++         let answer = hidden(
++            name,
++            || choose("A title", "A text", &["Keep", "Delete"], "Cancel"),
++            |desk| {
++               desk.click(button);
++            },
++         );
++         assert_eq!(answer, Ok(picked), "{name}");
++      }
++      let told = hidden(
++         "told",
++         || choose("A title", "A text", &[], "Close"),
++         |desk| {
++            desk.click(LEAVE);
++         },
++      );
++      assert_eq!(told, Ok(None));
++   }
++
++   #[test]
++   fn a_dialog_windows_refuses_is_reported_at_once() {
++      let (answer, noted, took) = hidden(
++         "refused",
++         || {
++            BROKEN.set(true);
++            let began = Instant::now();
++            let answer =
++               run("A question", || -> misstep::Result<()> { panic!("it installed") }, |()| true);
++            (answer, note("A title", "A text", "Read", ""), began.elapsed())
++         },
++         |_| {},
++      );
++      const INVALID: i32 = 0x8007_0057_u32.cast_signed();
++      assert!(matches!(answer, Answer::Unshown(INVALID)));
++      assert_eq!(noted, Err(INVALID));
++      assert!(took < Duration::from_secs(5), "{took:?}");
++   }
++
++   #[test]
++   fn without_the_dialog_nothing_is_asked_or_done() {
++      let answer = run("A question", || -> misstep::Result<()> { panic!("it installed") }, |()| true);
++      assert!(matches!(answer, Answer::Unshown(NO_DIALOG)), "a window opened on the user's screen");
++      assert_eq!(note("A title", "A text", "Read", ""), Err(NO_DIALOG));
++      assert_eq!(
++         choose("A title", "A text", &["Keep"], "Cancel"),
++         Err(NO_DIALOG)
++      );
++   }
++}
+diff --git a/crates/inject/src/shortcuts.rs b/crates/inject/src/shortcuts.rs
+index 2c9baa48..3205f29e 100644
+--- a/crates/inject/src/shortcuts.rs
++++ b/crates/inject/src/shortcuts.rs
+@@ -20,23 +20,18 @@ use std::{
+    slice,
+ };
+ 
+-#[repr(C)]
+-struct Guid(u32, u16, u16, [u8; 8]);
+-
+-impl Guid {
+-   #[expect(
+-      clippy::cast_possible_truncation,
+-      reason = "splits the u128 into its fields"
+-   )]
+-   const fn new(value: u128) -> Self {
+-      Self(
+-         (value >> 96) as u32,
+-         (value >> 80) as u16,
+-         (value >> 64) as u16,
+-         (value as u64).to_be_bytes(),
+-      )
+-   }
+-}
++use plumecord_discovery::startup::{
++   APP_ID,
++   DEFAULT_SHORTCUT,
++   SHORTCUT_FILE,
++   link_file,
++   saved_shortcut_name,
++};
++
++use crate::appid::{
++   self,
++   Guid,
++};
+ 
+ const FOLDER_PROGRAMS: Guid = Guid::new(0xA77F_5D77_2E2B_44C3_A6A2_ABA6_0105_4A51);
+ const FOLDER_DESKTOP: Guid = Guid::new(0xB4BF_CC3A_DB2C_424C_B029_7FE9_9A87_C641);
+@@ -198,23 +193,66 @@ fn create(shortcut: &Path, launcher: &Path) -> misstep::Result<()> {
+          "SetIconLocation",
+       )?;
+    }
++   let mut store = ptr::null_mut();
++   check(
++      unsafe { (shell.query_interface)(link.0, &appid::PROPERTY_STORE, &raw mut store) },
++      "QueryInterface",
++   )?;
++   if !unsafe { appid::write(store, APP_ID) } {
++      misstep::bail!("setting the shortcut's app id failed");
++   }
+    let shortcut = wide(shortcut);
+-   // SAFETY: a live `IPersistFile` and a NUL-terminated path.
+    check(
+       unsafe { (file.vtable::<PersistFile>().save)(file.0, shortcut.as_ptr(), 1) },
+       "Save",
+    )
+ }
+ 
+-fn own_links() -> misstep::Result<[PathBuf; 2]> {
++fn read(shortcut: &Path) -> Option<(PathBuf, PathBuf, i32)> {
++   let (link, file) = new_link().ok()?;
++   let path = wide(shortcut);
++   if unsafe { (file.vtable::<PersistFile>().load)(file.0, path.as_ptr(), 0) } < 0 {
++      return None;
++   }
++   let text = |buf: &[u16]| {
++      let end = buf.iter().position(|&unit| unit == 0)?;
++      Some(PathBuf::from(OsString::from_wide(&buf[..end])))
++   };
++   let shell = link.vtable::<ShellLink>();
++   let (mut target, mut icon, mut index) = ([0u16; 1024], [0u16; 1024], 0);
++   let len = i32::try_from(target.len()).ok()?;
++   unsafe {
++      if (shell.get_path)(link.0, target.as_mut_ptr(), len, ptr::null_mut(), 0) != 0 {
++         return None;
++      }
++      if (shell.get_icon)(link.0, icon.as_mut_ptr(), len, &raw mut index) < 0 {
++         return None;
++      }
++   }
++   Some((text(&target)?, text(&icon).unwrap_or_default(), index))
++}
++
++pub fn same(a: &Path, b: &Path) -> bool {
++   a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
++}
++
++fn ours(shortcut: &Path, launcher: &Path) -> bool {
++   read(shortcut).is_some_and(|(target, ..)| same(&target, launcher))
++}
++
++fn folders() -> misstep::Result<[PathBuf; 2]> {
+    Ok([
+-      known_folder(&FOLDER_PROGRAMS)?.join("Plumecord.lnk"),
+-      known_folder(&FOLDER_DESKTOP)?.join("Plumecord.lnk"),
++      known_folder(&FOLDER_PROGRAMS)?,
++      known_folder(&FOLDER_DESKTOP)?,
+    ])
+ }
+ 
+-pub fn sync(client: &Path, launcher: &Path) -> misstep::Result<()> {
+-   let links = own_links()?;
++pub enum Renamed {
++   Done,
++   Taken,
++}
++
++pub fn sync(launcher: &Path, home: &Path, add_missing: bool) -> misstep::Result<()> {
+    init_com()?;
+    let name = link_file(&saved_shortcut_name(home));
+    for folder in folders()? {
+@@ -233,13 +271,63 @@ pub fn sync(client: &Path, launcher: &Path) -> misstep::Result<()> {
+    Ok(())
+ }
+ 
+-pub fn remove() -> misstep::Result<()> {
+-   for lnk in own_links()? {
+-      let _ = fs::remove_file(lnk);
++pub fn rename(launcher: &Path, home: &Path, name: &str) -> misstep::Result<Renamed> {
++   init_com()?;
++   let old = link_file(&saved_shortcut_name(home));
++   let new = link_file(name);
++   let folders = folders()?;
++   if !old.eq_ignore_ascii_case(&new) {
++      for folder in &folders {
++         let lnk = folder.join(&new);
++         if lnk.exists() && !ours(&lnk, launcher) {
++            return Ok(Renamed::Taken);
++         }
++      }
++   }
++   for folder in &folders {
++      let (from, to) = (folder.join(&old), folder.join(&new));
++      if from.exists() && ours(&from, launcher) {
++         create(&to, launcher)?;
++         retire(&from, &to)?;
++      }
++   }
++   fs::write(home.join(SHORTCUT_FILE), name)?;
++   Ok(Renamed::Done)
++}
++
++fn retire(from: &Path, to: &Path) -> std::io::Result<()> {
++   let lower = |path: &Path| path.to_string_lossy().to_lowercase();
++   if lower(from) == lower(to) {
++      fs::rename(from, to)
++   } else {
++      fs::remove_file(from)
++   }
++}
++
++pub fn remove(launcher: &Path, home: &Path) -> misstep::Result<()> {
++   init_com()?;
++   let names = [
++      link_file(&saved_shortcut_name(home)),
++      link_file(DEFAULT_SHORTCUT),
++   ];
++   for folder in folders()? {
++      for name in &names {
++         let lnk = folder.join(name);
++         if lnk.exists() && ours(&lnk, launcher) {
++            let _ = fs::remove_file(lnk);
++         }
++      }
+    }
+    Ok(())
+ }
+ 
++pub fn pinned(home: &Path) -> Option<PathBuf> {
++   let pin = PathBuf::from(std::env::var_os("APPDATA")?)
++      .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
++      .join(link_file(&saved_shortcut_name(home)));
++   pin.is_file().then_some(pin)
++}
++
+ fn init_com() -> misstep::Result<()> {
+    // SAFETY: the launcher's only thread, which never initializes COM another
+    // way. It stays initialized until the process exits, and a second call
+@@ -249,3 +337,26 @@ fn init_com() -> misstep::Result<()> {
+       "CoInitializeEx",
+    )
+ }
++
++#[cfg(test)]
++mod tests {
++   #[test]
++   fn a_name_that_only_changes_its_case_keeps_the_shortcut() {
++      let dir = std::env::temp_dir().join(format!("plumecord-shortcut-{}", std::process::id()));
++      let _ = std::fs::remove_dir_all(&dir);
++      std::fs::create_dir_all(&dir).unwrap();
++      let names = || {
++         std::fs::read_dir(&dir)
++            .unwrap()
++            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
++            .collect::<Vec<_>>()
++      };
++      std::fs::write(dir.join("Übersicht.lnk"), "").unwrap();
++      super::retire(&dir.join("Übersicht.lnk"), &dir.join("übersicht.lnk")).unwrap();
++      assert_eq!(names(), ["übersicht.lnk"]);
++      std::fs::write(dir.join("Other.lnk"), "").unwrap();
++      super::retire(&dir.join("übersicht.lnk"), &dir.join("Other.lnk")).unwrap();
++      assert_eq!(names(), ["Other.lnk"]);
++      std::fs::remove_dir_all(dir).unwrap();
++   }
++}
+diff --git a/crates/inject/src/update.rs b/crates/inject/src/update.rs
+index 94b8314d..b393edf5 100644
+--- a/crates/inject/src/update.rs
++++ b/crates/inject/src/update.rs
+@@ -26,6 +26,7 @@ use plumecord_update::{
+    asset_name,
+    decide,
+    stage,
++   verify_file,
+    verify_manifest,
+ };
+ 
+@@ -117,29 +118,37 @@ fn installed_at(home: &Path, path: &SafePath) -> PathBuf {
+       .fold(home.to_path_buf(), |full, segment| full.join(segment))
+ }
+ 
++fn first_state() -> InstallState {
++   InstallState {
++      serial:  0,
++      version: semver::Version::new(0, 0, 0),
++      channel: CHANNEL,
++      trust:   TrustStore::pinned(),
++      files:   BTreeMap::new(),
++   }
++}
++
+ pub fn load_state(path: &Path) -> misstep::Result<InstallState> {
+    match fs::read(path) {
+       Ok(bytes) => {
+          Ok(serde_json::from_slice(&bytes)
+             .with_context(|| format!("{} is damaged", path.display()))?)
+       },
+-      Err(err) if err.kind() == io::ErrorKind::NotFound => {
+-         Ok(InstallState {
+-            serial:  0,
+-            version: semver::Version::new(0, 0, 0),
+-            channel: CHANNEL,
+-            trust:   TrustStore::pinned(),
+-            files:   BTreeMap::new(),
+-         })
+-      },
++      Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(first_state()),
+       Err(err) => Err(err).with_context(|| format!("reading {}", path.display()))?,
+    }
+ }
+ 
+ type Fetch<'a> = &'a mut dyn FnMut(&str, usize, Duration) -> io::Result<Vec<u8>>;
+ 
++fn intact(home: &Path, entry: &FileEntry) -> bool {
++   fs::read(installed_at(home, &entry.path)).is_ok_and(|bytes| verify_file(entry, &bytes).is_ok())
++}
++
+ fn admitted(
++   home: &Path,
+    state: &InstallState,
++   repair: bool,
+    fetch: Fetch<'_>,
+ ) -> misstep::Result<Option<(Vec<FileEntry>, InstallState)>> {
+    let manifest = fetch(MANIFEST, MANIFEST_CAP, CHECK_TIMEOUT).context("fetching the manifest")?;
+@@ -147,17 +156,31 @@ fn admitted(
+       .context("fetching the manifest signature")?;
+    let minisig = String::from_utf8(minisig).context("the manifest signature is not text")?;
+    let verified = verify_manifest(&manifest, &minisig, &state.trust)?;
+-   let changed = match decide(&verified, state) {
+-      Ok(Decision::UpToDate) => Vec::new(),
+-      Ok(Decision::Update { changed, .. }) => changed,
+-      Err(UpdateError::ReplayedSerial { seen, got }) if seen == got => return Ok(None),
++   let (mut changed, same) = match decide(&verified, state) {
++      Ok(Decision::UpToDate) => (Vec::new(), false),
++      Ok(Decision::Update { changed, .. }) => (changed, false),
++      Err(UpdateError::ReplayedSerial { seen, got }) if seen == got => (Vec::new(), true),
+       Err(err) => return Err(err.into()),
+    };
++   if repair {
++      changed = verified
++         .manifest()
++         .files
++         .iter()
++         .filter(|entry| !intact(home, entry))
++         .cloned()
++         .collect();
++   }
++   if same && changed.is_empty() {
++      return Ok(None);
++   }
+    if let Some(entry) = changed.iter().find(|entry| launcher_owned(&entry.path)) {
+       misstep::bail!("the manifest lists {}, which belongs to the launcher", entry.path);
+    }
+    let mut next = state.clone();
+-   apply_key_changes(&verified, &mut next)?;
++   if !same {
++      apply_key_changes(&verified, &mut next)?;
++   }
+    let manifest = verified.manifest();
+    next.serial = manifest.serial;
+    next.version = manifest.version.clone();
+@@ -170,10 +193,20 @@ fn admitted(
+ }
+ 
+ pub fn update(home: &Path, state: &InstallState, fetch: Fetch<'_>) -> Result<Outcome, Failure> {
++   apply(home, state, false, fetch)
++}
++
++fn apply(
++   home: &Path,
++   state: &InstallState,
++   repair: bool,
++   fetch: Fetch<'_>,
++) -> Result<Outcome, Failure> {
+    if state.trust.keys().is_empty() {
+       return Ok(Outcome::Unpinned);
+    }
+-   let Some((changed, next)) = admitted(state, &mut *fetch).map_err(Failure::Check)? else {
++   let Some((changed, next)) = admitted(home, state, repair, &mut *fetch).map_err(Failure::Check)?
++   else {
+       return Ok(Outcome::Current);
+    };
+    let staging = home.join(STAGING);
+@@ -187,7 +220,15 @@ pub fn update(home: &Path, state: &InstallState, fetch: Fetch<'_>) -> Result<Out
+       &staging,
+    );
+    let committed = match staged {
+-      Ok(staged) => staged.commit(home, &home.join(STATE), &next).map_err(Failure::Commit),
++      Ok(staged) => {
++         let state = home.join(STATE);
++         if repair {
++            staged.repair(home, &state, &next)
++         } else {
++            staged.commit(home, &state, &next)
++         }
++         .map_err(Failure::Commit)
++      },
+       Err(err) => Err(Failure::Check(err.into())),
+    };
+    let _ = fs::remove_dir_all(&staging);
+@@ -212,6 +253,20 @@ pub fn update(home: &Path, state: &InstallState, fetch: Fetch<'_>) -> Result<Out
+    })
+ }
+ 
++pub fn install_bundled(
++   home: &Path,
++   assets: &BTreeMap<String, Vec<u8>>,
++) -> Result<Outcome, Failure> {
++   let state = load_state(&home.join(STATE)).unwrap_or_else(|_| first_state());
++   apply(home, &state, true, &mut |name, cap, _| {
++      assets
++         .get(name)
++         .filter(|bytes| bytes.len() <= cap)
++         .cloned()
++         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("the setup has no {name}")))
++   })
++}
++
+ #[cfg(test)]
+ mod tests {
+    use std::collections::BTreeMap;
+@@ -438,4 +493,75 @@ mod tests {
+       assert!(!launcher_owned(&path("plugins/state.json")));
+       assert!(!launcher_owned(&path("plumecord.dll")));
+    }
++
++   #[test]
++   fn a_setup_installs_its_signed_release_into_an_empty_home() {
++      let home = std::env::temp_dir().join(format!("plumecord-setup-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&home);
++      fs::create_dir_all(&home).unwrap();
++      let fresh = InstallState {
++         serial: 0,
++         version: semver::Version::new(0, 0, 0),
++         ..state()
++      };
++      fs::write(home.join(STATE), serde_json::to_vec(&fresh).unwrap()).unwrap();
++      let mut assets = BTreeMap::from([
++         ("manifest.json".to_owned(), FIRST.as_bytes().to_vec()),
++         (
++            "manifest.json.minisig".to_owned(),
++            FIRST_SIGNED.as_bytes().to_vec(),
++         ),
++         ("plumecord.dll".to_owned(), b"MZ forged".to_vec()),
++         ("plugins_2Fhello.js".to_owned(), PLUGIN.to_vec()),
++      ]);
++      assert!(matches!(
++         install_bundled(&home, &assets),
++         Err(Failure::Check(_))
++      ));
++      assert!(!home.join("plumecord.dll").exists());
++      assets.insert("plumecord.dll".to_owned(), LOADER.to_vec());
++      assert!(matches!(
++         install_bundled(&home, &assets),
++         Ok(Outcome::Updated { launcher: false })
++      ));
++      assert_eq!(fs::read(home.join("plumecord.dll")).unwrap(), LOADER);
++      assert_eq!(
++         fs::read(home.join("plugins").join("hello.js")).unwrap(),
++         PLUGIN
++      );
++      let installed = load_state(&home.join(STATE)).unwrap();
++      assert_eq!(
++         (installed.serial, installed.version.to_string()),
++         (1, "0.1.0-alpha.1".to_owned())
++      );
++      assert!(matches!(
++         install_bundled(&home, &assets),
++         Ok(Outcome::Current)
++      ));
++      let before = snapshot(&home);
++      let plugin = home.join("plugins").join("hello.js");
++      let breaks: [&dyn Fn(); 3] = [
++         &|| fs::remove_file(home.join("plumecord.dll")).unwrap(),
++         &|| fs::write(home.join("plumecord.dll"), b"MZ cut").unwrap(),
++         &|| {
++            fs::remove_file(home.join("plumecord.dll")).unwrap();
++            fs::write(&plugin, b"other").unwrap();
++         },
++      ];
++      for broken in breaks {
++         broken();
++         let mut wrong = assets.clone();
++         wrong.insert("plumecord.dll".to_owned(), b"MZ forged".to_vec());
++         assert!(matches!(
++            install_bundled(&home, &wrong),
++            Err(Failure::Check(_))
++         ));
++         assert!(matches!(
++            install_bundled(&home, &assets),
++            Ok(Outcome::Updated { launcher: false })
++         ));
++         assert_eq!(snapshot(&home), before);
++      }
++      fs::remove_dir_all(home).unwrap();
++   }
+ }
+diff --git a/crates/loader/build.rs b/crates/loader/build.rs
+index 004d9645..9988f6d4 100644
+--- a/crates/loader/build.rs
++++ b/crates/loader/build.rs
+@@ -6,5 +6,6 @@ fn main() {
+       "plumecord.dll",
+       "Plumecord runtime for Discord Phoenix",
+       None,
++      &[],
+    );
+ }
+diff --git a/crates/loader/winres.rs b/crates/loader/winres.rs
+index 795676f9..b95ea382 100644
+--- a/crates/loader/winres.rs
++++ b/crates/loader/winres.rs
+@@ -24,7 +24,13 @@ const RT_MANIFEST: u16 = 24;
+ /// Does nothing off Windows. MSVC links the `.res` file, and GNU `ld`, which
+ /// takes resources only as a COFF object, gets one written here, so no build
+ /// depends on `windres` being installed.
+-pub fn embed(kind: Kind, file_name: &str, description: &str, manifest: Option<&str>) {
++pub fn embed(
++   kind: Kind,
++   file_name: &str,
++   description: &str,
++   manifest: Option<&str>,
++   icons: &[(u16, Vec<u8>)],
++) {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../loader/winres.rs");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+@@ -45,23 +51,30 @@ pub fn embed(kind: Kind, file_name: &str, description: &str, manifest: Option<&s
+       ("ProductVersion", &version),
+    ]);
+ 
+-   // Sorted by type, as a resource directory must be.
+    let mut resources = Vec::new();
+-   if matches!(kind, Kind::App) {
+-      const ICON: &str = "../ui-desktop/src/tools.sunbird.Sunbird.png";
+-      println!("cargo:rerun-if-changed={ICON}");
+-      let png = fs::read(ICON).expect("reading Sunbird's desktop icon");
+-      // GRPICONDIR with one 32-bit RGBA PNG, resource ID 1. The PNG's
+-      // IHDR stores its width and height as big-endian u32s (256 maps to 0).
+-      let mut group = vec![0, 0, 1, 0, 1, 0, png[19], png[23], 0, 0, 1, 0, 32, 0];
+-      group.extend(u32::try_from(png.len()).expect("a small icon").to_le_bytes());
++   let mut group = [0u16, 1, u16::try_from(icons.len()).expect("a few icons")]
++      .iter()
++      .flat_map(|word| word.to_le_bytes())
++      .collect::<Vec<u8>>();
++   for (id, (side, image)) in (1u16..).zip(icons) {
++      let side = u8::try_from(*side).unwrap_or(0);
++      group.extend([side, side, 0, 0]);
+       group.extend(1u16.to_le_bytes());
+-      resources.push((RT_ICON, png));
+-      resources.push((RT_GROUP_ICON, group));
++      group.extend(32u16.to_le_bytes());
++      group.extend(
++         u32::try_from(image.len())
++            .expect("an icon under 4 GiB")
++            .to_le_bytes(),
++      );
++      group.extend(id.to_le_bytes());
++      resources.push((RT_ICON, id, image.clone()));
++   }
++   if !icons.is_empty() {
++      resources.push((RT_GROUP_ICON, 1, group));
+    }
+-   resources.push((RT_VERSION, info));
++   resources.push((RT_VERSION, 1, info));
+    if let Some(manifest) = manifest {
+-      resources.push((RT_MANIFEST, manifest.as_bytes().to_vec()));
++      resources.push((RT_MANIFEST, 1, manifest.as_bytes().to_vec()));
+    }
+ 
+    let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+@@ -83,23 +96,23 @@ pub fn embed(kind: Kind, file_name: &str, description: &str, manifest: Option<&s
+ }
+ 
+ /// A `.res` file holding `resources`.
+-fn res(resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
++fn res(resources: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+    // The empty entry every `.res` file starts with.
+    let mut res: Vec<u8> = [0u32, 32, 0xFFFF, 0xFFFF]
+       .iter()
+       .flat_map(|word| word.to_le_bytes())
+       .collect();
+    res.resize(32, 0);
+-   for (kind, data) in resources {
+-      resource(&mut res, *kind, data);
++   for (kind, id, data) in resources {
++      resource(&mut res, *kind, *id, data);
+    }
+    res
+ }
+ 
+-/// A COFF object with one `.rsrc` section holding `resources`, each with ID 1
+-/// and language en-US, as `windres -O coff` writes it. `resources` are
+-/// sorted by type.
+-fn coff(arch: &str, resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
++/// A COFF object with one `.rsrc` section holding `resources`, each in
++/// language en-US, as `windres -O coff` writes it. `resources` are sorted by
++/// type and ID.
++fn coff(arch: &str, resources: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+    const HEADER: usize = 20;
+    const SECTION: usize = 40;
+    const DIRECTORY: usize = 16;
+@@ -117,31 +130,36 @@ fn coff(arch: &str, resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    };
+ 
+    let count = resources.len();
++   let mut kinds: Vec<u16> = resources.iter().map(|(kind, ..)| *kind).collect();
++   kinds.dedup();
+    let directory = |entries: usize| DIRECTORY + entries * ENTRY;
+-   // The type directory, then a name and a language directory per type,
+-   // then the data entries, then the data.
+-   let names_at = directory(count);
+-   let languages_at = names_at + count * directory(1);
++   let of_kind = |kind: u16| resources.iter().filter(move |(each, ..)| *each == kind);
++   let mut names_at = Vec::new();
++   let mut at = directory(kinds.len());
++   for &kind in &kinds {
++      names_at.push(at);
++      at += directory(of_kind(kind).count());
++   }
++   let languages_at = at;
+    let entries_at = languages_at + count * directory(1);
+    let mut data_at = entries_at + count * DATA_ENTRY;
+    let mut section = Vec::new();
+-   let header = |section: &mut Vec<u8>, entries: u16| {
+-      section.extend([0u8; 12]);
+-      section.extend(0u16.to_le_bytes());
+-      section.extend(entries.to_le_bytes());
+-   };
+    let u32_at = |at: usize| u32::try_from(at).expect("a resource section under 4 GiB");
+-   let entries = u16::try_from(count).expect("a few resources");
+ 
+-   header(&mut section, entries);
+-   for (index, (kind, _)) in resources.iter().enumerate() {
++   header(&mut section, kinds.len());
++   for (kind, at) in kinds.iter().zip(&names_at) {
+       section.extend(u32::from(*kind).to_le_bytes());
+-      section.extend((u32_at(names_at + index * directory(1)) | SUBDIRECTORY).to_le_bytes());
++      section.extend((u32_at(*at) | SUBDIRECTORY).to_le_bytes());
+    }
+-   for index in 0..count {
+-      header(&mut section, 1);
+-      section.extend(1u32.to_le_bytes());
+-      section.extend((u32_at(languages_at + index * directory(1)) | SUBDIRECTORY).to_le_bytes());
++   for &kind in &kinds {
++      header(&mut section, of_kind(kind).count());
++      for (index, (each, id, _)) in resources.iter().enumerate() {
++         if *each == kind {
++            section.extend(u32::from(*id).to_le_bytes());
++            section
++               .extend((u32_at(languages_at + index * directory(1)) | SUBDIRECTORY).to_le_bytes());
++         }
++      }
+    }
+    for index in 0..count {
+       header(&mut section, 1);
+@@ -151,14 +169,14 @@ fn coff(arch: &str, resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    // Each entry's address is an RVA the linker fills in through a relocation
+    // against the section, from the offset written here.
+    let mut relocations = Vec::new();
+-   for (_, data) in resources {
++   for (.., data) in resources {
+       relocations.push(u32_at(section.len()));
+       section.extend(u32_at(data_at).to_le_bytes());
+       section.extend(u32_at(data.len()).to_le_bytes());
+       section.extend([0u8; 8]);
+       data_at = (data_at + data.len()).next_multiple_of(8);
+    }
+-   for (_, data) in resources {
++   for (.., data) in resources {
+       section.extend_from_slice(data);
+       section.resize(section.len().next_multiple_of(8), 0);
+    }
+@@ -207,18 +225,27 @@ fn coff(arch: &str, resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    out
+ }
+ 
++fn header(section: &mut Vec<u8>, entries: usize) {
++   section.extend([0u8; 12]);
++   section.extend(0u16.to_le_bytes());
++   section.extend(
++      u16::try_from(entries)
++         .expect("a few resources")
++         .to_le_bytes(),
++   );
++}
++
+ fn pad(bytes: &mut Vec<u8>) {
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+ }
+ 
+-/// A `.res` entry with ID 1 and language en-US.
+-fn resource(res: &mut Vec<u8>, kind: u16, data: &[u8]) {
++fn resource(res: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+    let size = u32::try_from(data.len()).expect("a resource under 4 GiB");
+    let header = [
+       size,
+       32,
+       0xFFFF | u32::from(kind) << 16,
+-      0xFFFF | 1 << 16,
++      0xFFFF | u32::from(id) << 16,
+       0,
+       0x0409_0030,
+       0,
+diff --git a/crates/runtime-desktop/src/config.rs b/crates/runtime-desktop/src/config.rs
+index d03c8e35..24090551 100644
+--- a/crates/runtime-desktop/src/config.rs
++++ b/crates/runtime-desktop/src/config.rs
+@@ -18,11 +18,11 @@ use phoenix_ui_desktop::Autostart;
+ #[expect(clippy::struct_excessive_bools, reason = "the config's keys are flags")]
+ pub struct LauncherConfig {
+    /// The first-launch modal was answered or dismissed.
+-   pub onboarded:            bool,
++   pub onboarded:             bool,
+    /// The OS starts Sunbird's launcher at login.
+-   pub auto_start:           bool,
++   pub auto_start:            bool,
+    /// Windows opens Discord in the tray at login.
+-   pub start_minimized:      bool,
++   pub start_minimized:       bool,
+    pub auto_update:           bool,
+    pub hold_discord_updates:  bool,
+    pub always_with_plumecord: bool,
+@@ -186,6 +186,7 @@ mod tests {
+             .render()
+             .contains(&format!("{}=true\n", plumecord_discovery::hold::CONF_KEY))
+       );
++      assert!(defaults.render().ends_with("always_with_plumecord=true\n"));
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 19a3ddfc..1a14be38 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -684,6 +684,8 @@ enum Action {
+    OpenThemesFolder,
+    OpenPluginsFolder,
+    OpenLogsFolder,
++   TurnOffDiscordStartup,
++   RenameShortcut,
+    /// A native `Select`'s options, picked by index.
+    Choose(Vec<Self>),
+ }
+@@ -833,6 +835,10 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
+          Action::RestartSunbird => crate::restart_through_launcher(),
+          Action::UpdateDiscord => crate::update_discord(),
++         Action::TurnOffDiscordStartup => {
++            std::thread::spawn(general::turn_off_discord_startup);
++         },
++         Action::RenameShortcut => general::rename_shortcut(),
+          // Restarting exits the process, so it runs off Discord's UI thread.
+          Action::RestartWithoutPlugins => {
+             std::thread::spawn(crate::safe_mode::restart_without_plugins);
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 94b5e104..0ab31a13 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -2,6 +2,7 @@ use std::time::Duration;
+ 
+ use phoenix_runtime::update;
+    MOVE_OFF,
++   by_setup,
+    hold_line,
+ 
+ use super::{
+@@ -241,6 +242,192 @@ fn startup_card(b: &Builder) -> RawDiv {
+    start_card
+ }
+ 
++#[cfg(windows)]
++fn windows_startup_rows(
++   b: &Builder,
++   config: crate::config::LauncherConfig,
++   rows: &mut Vec<RawDiv>,
++) {
++   rows.push(b.switch_setting(
++      "plumecord-always-with-plumecord",
++      "Always start Discord with Plumecord",
++      "When Discord opens another way, like its own shortcut, taskbar pin, a link or a \
++       notification, Plumecord restarts it right away so plugins and the update hold apply. \
++       Turned off, Plumecord asks once instead.",
++      config.always_with_plumecord,
++      Action::SetStartupSetting(|config, on| config.always_with_plumecord = on),
++   ));
++   let shown = startup_state();
++   if shown.discord_on {
++      rows.push(b.action_setting(
++         "plumecord-discord-startup",
++         "Discord's own startup",
++         "Discord also opens itself when you sign in, without Plumecord. Turn it off so only \
++          Plumecord starts it.",
++         "Turn Off",
++         Action::TurnOffDiscordStartup,
++      ));
++   }
++   if let Some(name) = shown.shortcut {
++      rows.push(b.action_setting(
++         "plumecord-shortcut-name",
++         "Shortcut name",
++         &format!("{name}, in the Start menu and on the desktop."),
++         "Rename",
++         Action::RenameShortcut,
++      ));
++   }
++}
++
++#[cfg(windows)]
++#[derive(Clone)]
++struct StartupState {
++   discord_on: bool,
++   shortcut:   Option<String>,
++}
++
++#[cfg(windows)]
++static STARTUP_STATE: std::sync::Mutex<Option<(std::time::Instant, StartupState)>> =
++   std::sync::Mutex::new(None);
++
++#[cfg(windows)]
++fn startup_state() -> StartupState {
++   let mut cached = STARTUP_STATE
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner);
++   if let Some((read, state)) = cached.as_ref()
++      && read.elapsed() < Duration::from_secs(2)
++   {
++      return state.clone();
++   }
++   let state = StartupState {
++      discord_on: matches!(
++         phoenix_ui_desktop::discord_startup(),
++         plumecord_discovery::startup::DiscordStartup::On(_)
++      ),
++      shortcut:   crate::managed::install_dir()
++         .map(plumecord_discovery::startup::saved_shortcut_name),
++   };
++   *cached = Some((std::time::Instant::now(), state.clone()));
++   state
++}
++
++#[cfg(windows)]
++fn forget_startup_state() {
++   *STARTUP_STATE
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
++   crate::settings::refresh();
++}
++
++pub(super) fn turn_off_discord_startup() {
++   #[cfg(windows)]
++   {
++      crate::turn_off_discord_startup();
++      forget_startup_state();
++   }
++}
++
++#[cfg(windows)]
++static RENAMING: std::sync::Mutex<(u64, String)> = std::sync::Mutex::new((0, String::new()));
++
++pub(super) fn rename_shortcut() {
++   #[cfg(windows)]
++   {
++      use std::sync::Arc;
++
++      use crate::modal::{
++         ModalButton,
++         ModalSection,
++         PageModalSpec,
++      };
++
++      let Some(home) = crate::managed::install_dir() else {
++         return;
++      };
++      let current = plumecord_discovery::startup::saved_shortcut_name(home);
++      let renaming = || {
++         RENAMING
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++      };
++      renaming().1.clone_from(&current);
++      let button = |label: &str, primary: bool, on_press: fn()| {
++         ModalButton {
++            label: label.to_owned(),
++            icon: None,
++            size: None,
++            danger: false,
++            primary,
++            on_press: Arc::new(on_press),
++         }
++      };
++      let id = crate::modal::open_page(PageModalSpec {
++         title:    "Shortcut name".to_owned(),
++         frames:   Vec::new(),
++         sections: vec![
++            ModalSection::Field {
++               id:          "plumecord-shortcut-name-field".to_owned(),
++               label:       "Name".to_owned(),
++               description: Some(
++                  "For the Start menu, the desktop and the taskbar. Up to 60 \
++                   characters, without \\ / : * ? \" < > |."
++                     .to_owned(),
++               ),
++               initial:     current,
++               multiline:   false,
++               keep_text:   false,
++               on_change:   Arc::new(move |text| renaming().1 = text),
++            },
++            ModalSection::Footer(vec![
++               button("Cancel", false, || {
++                  crate::modal::close_page(
++                     RENAMING
++                        .lock()
++                        .unwrap_or_else(std::sync::PoisonError::into_inner)
++                        .0,
++                  );
++               }),
++               button("Save", true, save_shortcut_name),
++            ]),
++         ],
++      });
++      renaming().0 = id;
++   }
++}
++
++#[cfg(windows)]
++fn save_shortcut_name() {
++   let (page, typed) = RENAMING
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner)
++      .clone();
++   let name = match plumecord_discovery::startup::shortcut_name(&typed) {
++      Ok(name) => name,
++      Err(err) => {
++         phoenix_ui_desktop::toast(&err.to_string());
++         return;
++      },
++   };
++   crate::modal::close_page(page);
++   let Some(launcher) = crate::managed::install_dir().map(|home| home.join("plumecord.exe")) else {
++      return;
++   };
++   let done = std::process::Command::new(launcher)
++      .arg(plumecord_discovery::startup::SHORTCUTS_ARG)
++      .arg(&name)
++      .status();
++   let message = match done.map(|status| status.code()) {
++      Ok(Some(0)) => format!("Plumecord's shortcuts are now named {name}."),
++      Ok(Some(4)) => {
++         format!("A shortcut named {name} already exists and isn't Plumecord's. Pick another name.")
++      },
++      _ => "Couldn't rename Plumecord's shortcuts.".to_owned(),
++   };
++   phoenix_ui_desktop::toast(&message);
++   forget_startup_state();
++}
++
+ pub(super) fn updater_card(b: &Builder) -> RawDiv {
+    let updates = crate::managed::updates();
+    let status = updates.status.as_ref();
+@@ -264,7 +451,7 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
+       b.push_div(card, b.divider()),
+       b.text_block("Engine", "Built on Sunbird (EUPL-1.2)."),
+    )
+-   let mut actions = vec![updates_row(b)];
++   let mut actions = vec![updates_row(b, by_setup(status))];
+    actions.extend(updates.hold.as_ref().map(|hold| discord_updates_row(b, hold)));
+    #[cfg(windows)]
+    actions.push(b.switch_setting(
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 59ed8223..e660d1ac 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1946,11 +1946,16 @@ impl Platform for Desktop {
+       } else {
+          holds::settle();
+          let ready_body = "Open User Settings, then Plumecord Settings";
+-         if phoenix_runtime::first_time("ready-notice", ready_body) {
++         if phoenix_runtime::first_time("ready-notice", ready_body) && config::load().onboarded {
+             phoenix_ui_desktop::notify("Plumecord ready", Some(ready_body));
+          }
+       }
++      #[cfg(windows)]
++      std::thread::spawn(|| {
++         std::thread::sleep(Duration::from_secs(8));
+          hold_notice();
++         discord_startup_notice();
++      });
+       match phoenix_ui_desktop::claim_links() {
+          Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
+          Err(err) => log::info!("discord links stay with Discord: {err}"),
+@@ -2115,7 +2120,6 @@ impl Platform for Desktop {
+             failed.join(", ")
+          )
+       };
+-      vec![
+       let mut about =
+          managed::release_lines(managed::running(), managed::release().as_deref());
+       about.extend([
+@@ -2125,7 +2129,16 @@ impl Platform for Desktop {
+             discord_version::installed().unwrap_or_else(|| "unknown".to_owned()),
+          ),
+          ("Patches", patches),
+-      ]
++      ]);
++      if std::env::current_exe()
++         .ok()
++         .as_deref()
++         .and_then(std::path::Path::parent)
++         .is_some_and(plumecord_discovery::handover::foreign_version_dll)
++      {
++         about.push(("Note", plumecord_discovery::handover::FOREIGN_DLL.to_owned()));
++      }
++      about
+    }
+ 
+    fn choose(
+@@ -2667,6 +2680,58 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
+    remote::ok_json(&DialogAnswer { index })
+ }
+ 
++#[cfg(windows)]
++fn turn_off_discord_startup() {
++   match phoenix_ui_desktop::turn_off_discord_startup(managed::install_dir()) {
++      Ok(()) => phoenix_ui_desktop::toast("Discord no longer opens on its own when you sign in."),
++      Err(err) => {
++         phoenix_ui_desktop::toast(&format!("Couldn't turn off Discord's own startup: {err}"));
++      },
++   }
++}
++
++#[cfg(windows)]
++fn discord_startup_notice() {
++   let plumecord_discovery::startup::DiscordStartup::On(command) =
++      phoenix_ui_desktop::discord_startup()
++   else {
++      return;
++   };
++   let config = config::load();
++   if !config.onboarded || !phoenix_runtime::first_time("discord-startup-notice", &command) {
++      return;
++   }
++   let body = match (config.auto_start, config.always_with_plumecord) {
++      (true, true) => {
++         "Discord's own Open on startup is on, so Discord may open twice when you sign in. \
++          Plumecord already opens it then."
++      },
++      (false, true) => {
++         "Discord's own Open on startup is on, so Discord opens when you sign in and then restarts \
++          with Plumecord."
++      },
++      (true, false) => {
++         "Discord's own Open on startup is on, so Discord may open without Plumecord when you sign \
++          in. Plumecord already opens it then."
++      },
++      (false, false) => {
++         "Discord's own Open on startup is on, so Discord opens without Plumecord when you sign in."
++      },
++   };
++   let _ = notices::show_when_ready(
++      notices::Notice {
++         duration: None,
++         actions: vec![notices::NoticeAction::new(
++            "Turn Off",
++            true,
++            turn_off_discord_startup,
++         )],
++         ..notices::Notice::plain("Plumecord", "Discord also starts on its own", Some(body))
++      },
++      Duration::from_secs(30),
++   );
++}
++
+ fn restart_through_launcher() {
+    std::thread::spawn(|| {
+ fn update_discord() {
+@@ -2690,10 +2755,13 @@ fn hold_notice() {
+    };
+ 
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+-   let Some(hold) = managed::updates().hold else {
++   let updates = managed::updates();
++   let Some(hold) = updates.hold else {
+       return;
+    };
+-   let Some(body) = plumecord_settings_ui::status::hold_notice(&hold, &SHOWN) else {
++   let Some(body) =
++      plumecord_settings_ui::status::hold_notice(&hold, updates.status.as_ref(), &SHOWN)
++   else {
+       return;
+    };
+    let expired = hold.verdict == plumecord_discovery::hold::Verdict::Expired;
+diff --git a/crates/runtime-desktop/src/link_open.rs b/crates/runtime-desktop/src/link_open.rs
+new file mode 100644
+index 00000000..c3616e4f
+--- /dev/null
++++ b/crates/runtime-desktop/src/link_open.rs
+@@ -0,0 +1,3 @@
++   static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++      let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
+index f9a42caa..4b9fc937 100644
+--- a/crates/runtime-desktop/src/onboarding.rs
++++ b/crates/runtime-desktop/src/onboarding.rs
+@@ -91,6 +91,7 @@ fn spec() -> PageModalSpec {
+    PageModalSpec {
+       title:    "Welcome to Plumecord".to_owned(),
+       sections: vec![
++         #[cfg(not(windows))]
+          ModalSection::Text {
+             title: None,
+             text:  "Plumecord is running inside Discord. Choose how it starts; you can change \
+diff --git a/crates/runtime-desktop/src/restart.rs b/crates/runtime-desktop/src/restart.rs
+index ee40e0ed..13613988 100644
+--- a/crates/runtime-desktop/src/restart.rs
++++ b/crates/runtime-desktop/src/restart.rs
+@@ -28,12 +28,17 @@ use phoenix_sigs::locate::{
+ /// GPUI's restart script, relaunching through the launcher that started this
+ /// Discord so Sunbird loads again. Without one it restarts Discord as GPUI
+ /// would.
+-const RESTART_SCRIPT: &str = r#"$oldPid = $env:ZED_RESTART_PID
+-$exePath = $env:ZED_RESTART_EXECUTABLE
+-$arguments = $env:ZED_RESTART_ARGUMENTS
+-foreach ($name in 'PID','EXECUTABLE','ARGUMENTS') {
+-    Remove-Item "Env:ZED_RESTART_$name" -ErrorAction SilentlyContinue
++const RESTART_SCRIPT: &str = r#"$r = @{}
++foreach ($prefix in 'ZED','GPUI') {
++    foreach ($name in 'PID','EXECUTABLE','ARGUMENTS') {
++        $value = [Environment]::GetEnvironmentVariable("${prefix}_RESTART_$name")
++        if ($value) { $r[$name] = $value }
++        Remove-Item "Env:${prefix}_RESTART_$name" -ErrorAction SilentlyContinue
++    }
+ }
++$oldPid = $r.PID
++$exePath = $r.EXECUTABLE
++$arguments = $r.ARGUMENTS
+ $launcher = $env:SUNBIRD_RESTART_EXE
+ if ($launcher -and (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+     $exePath = $launcher
+diff --git a/crates/runtime-desktop/src/vencord_import.rs b/crates/runtime-desktop/src/vencord_import.rs
+new file mode 100644
+index 00000000..e84c2b27
+--- /dev/null
++++ b/crates/runtime-desktop/src/vencord_import.rs
+@@ -0,0 +1,21 @@
++use plumecord_discovery::old_app::{
++   Blocker,
++   blocker,
++};
++   let id = modal::open_page_closing(page(&plan, old_app_note().as_deref(), import), None);
++fn old_app_note() -> Option<String> {
++   let exe = std::env::current_exe().ok()?;
++   blocker(exe.parent()?.parent()?).map(Blocker::note)
++}
++
++fn page(plan: &Arc<Plan>, note: Option<&str>, work: fn(&Plan)) -> PageModalSpec {
++   let mut text = format!(
++      "Plumecord turns on what is on in {kind} and turns off what is off there. Your current \
++       settings are saved first, and you can restore them under General."
++   if let Some(note) = note {
++      text.push_str("\n\n");
++      text.push_str(note);
++   }
++      let spec = page(&plan, None, waits_for_an_answer);
++      let spec = page(&plan, Some("About the old app"), waits_for_an_answer);
++      let spec = page(&Arc::new(plan), None, waits_for_an_answer);
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 0c2fc4e3..efe2d79f 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2878,10 +2878,12 @@ pub const WINDOWS_RESTART_SCRIPT: &str = r#"
+ /// Where [`WINDOWS_RESTART_SCRIPT`] sits, read from the image alone.
+ #[cfg(desktop_locators)]
+ pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
+-   crate::one(
+-      "Windows restart script",
+-      &image.find_data(WINDOWS_RESTART_SCRIPT.as_bytes()),
+-   )
++   let renamed = WINDOWS_RESTART_SCRIPT.replace("ZED_", "GPUI_");
++   let found = [WINDOWS_RESTART_SCRIPT, &renamed]
++      .into_iter()
++      .flat_map(|script| image.find_data(script.as_bytes()))
++      .collect::<Vec<_>>();
++   crate::one("Windows restart script", &found)
+ }
+ 
+ /// `mov w0, #0; ret`, an arm64 `bool` function answering false.
+diff --git a/crates/ui-desktop/Cargo.toml b/crates/ui-desktop/Cargo.toml
+index 70374cc2..83c07dab 100644
+--- a/crates/ui-desktop/Cargo.toml
++++ b/crates/ui-desktop/Cargo.toml
+@@ -6,8 +6,9 @@ license.workspace = true
+ version.workspace = true
+ 
+ [dependencies]
+-flub = { workspace = true }
+-log  = { workspace = true }
++flub                = { workspace = true }
++log                 = { workspace = true }
++plumecord-discovery = { workspace = true }
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index 7f36852b..bd446d50 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -9,6 +9,9 @@
+ 
+ #[cfg(target_os = "linux")] mod linux;
+ #[cfg(target_os = "macos")] mod macos;
++#[cfg(windows)] mod first_window;
++#[cfg(windows)] mod minimize;
++#[cfg(windows)] pub use first_window::after_first_install;
+ #[cfg(windows)] mod webview;
+ #[cfg(windows)] pub use webview::alt_gr_down;
+ #[cfg(windows)] mod windows;
+@@ -30,6 +33,9 @@ use std::{
+ #[cfg(target_os = "macos")] pub use macos::input;
+ #[cfg(target_os = "macos")] pub use macos::redraw_windows;
+ #[cfg(windows)] use windows::Host as Os;
++#[cfg(windows)] pub use windows::discord_startup;
++#[cfg(windows)] pub use windows::steam_path;
++#[cfg(windows)] pub use windows::turn_off_discord_startup;
+ 
+ /// Self-contained HTML/JS/CSS companion dashboard for Desktop settings,
+ /// plugin management, and JS console.
+diff --git a/crates/ui-desktop/src/minimize.rs b/crates/ui-desktop/src/minimize.rs
+new file mode 100644
+index 00000000..f04ef6f1
+--- /dev/null
++++ b/crates/ui-desktop/src/minimize.rs
+@@ -0,0 +1,648 @@
++use std::{
++   cell::RefCell,
++   ffi::c_void,
++   ptr,
++};
++
++const WM_SIZE: u32 = 0x0005;
++const WM_ACTIVATE: u32 = 0x0006;
++const WM_ENABLE: u32 = 0x000A;
++const WM_QUERYOPEN: u32 = 0x0013;
++const WM_SHOWWINDOW: u32 = 0x0018;
++const WM_ACTIVATEAPP: u32 = 0x001C;
++const WM_WINDOWPOSCHANGING: u32 = 0x0046;
++const WM_WINDOWPOSCHANGED: u32 = 0x0047;
++const WM_NCDESTROY: u32 = 0x0082;
++const WM_NCACTIVATE: u32 = 0x0086;
++const WM_SYSCOMMAND: u32 = 0x0112;
++const WM_TIMER: u32 = 0x0113;
++const SC_MINIMIZE: usize = 0xF020;
++const SC_RESTORE: usize = 0xF120;
++const SIZE_RESTORED: usize = 0;
++const SIZE_MINIMIZED: usize = 1;
++const SIZE_MAXIMIZED: usize = 2;
++const GWLP_WNDPROC: i32 = -4;
++const GW_OWNER: u32 = 4;
++const REMEMBERED: usize = 64;
++const LISTED: usize = 12;
++const TRACED: usize = 40;
++const SETTLE: usize = 0x504C_4D43;
++const SETTLES: [u32; 3] = [400, 1_500, 5_000];
++
++type Handle = *mut c_void;
++
++#[repr(C)]
++#[derive(Default)]
++struct Rect {
++   left:   i32,
++   top:    i32,
++   right:  i32,
++   bottom: i32,
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn GetClassNameW(window: Handle, name: *mut u16, len: i32) -> i32;
++   fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
++   fn CallWindowProcW(
++      proc: isize,
++      window: Handle,
++      message: u32,
++      wparam: usize,
++      lparam: isize,
++   ) -> isize;
++   fn DefWindowProcW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
++   fn EnumWindows(each: unsafe extern "system" fn(Handle, isize) -> i32, data: isize) -> i32;
++   fn GetWindowThreadProcessId(window: Handle, pid: *mut u32) -> u32;
++   fn GetWindow(window: Handle, relation: u32) -> Handle;
++   fn IsWindowEnabled(window: Handle) -> i32;
++   fn IsWindowVisible(window: Handle) -> i32;
++   fn IsIconic(window: Handle) -> i32;
++   fn IsZoomed(window: Handle) -> i32;
++   fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
++   fn SetTimer(window: Handle, id: usize, millis: u32, proc: *const c_void) -> usize;
++   fn KillTimer(window: Handle, id: usize) -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn GetCurrentProcessId() -> u32;
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Step {
++   Pass,
++   Minimized,
++   Restored { repeats: u32, resend: bool },
++   Repeat { first: bool },
++}
++
++#[derive(Default)]
++struct Sizes {
++   minimized: bool,
++   repeats:   u32,
++   shown:     Option<isize>,
++}
++
++impl Sizes {
++   const fn attached(minimized: bool) -> Self {
++      Self {
++         minimized,
++         repeats: 0,
++         shown: None,
++      }
++   }
++
++   const fn size(&mut self, wparam: usize, lparam: isize) -> Step {
++      match (wparam == SIZE_MINIMIZED, self.minimized) {
++         (true, true) => {
++            self.repeats = self.repeats.saturating_add(1);
++            Step::Repeat {
++               first: self.repeats == 1,
++            }
++         },
++         (true, false) => {
++            self.minimized = true;
++            Step::Minimized
++         },
++         (false, true) => {
++            let repeats = self.repeats;
++            let resend = !matches!(self.shown, Some(shown) if shown == lparam);
++            self.minimized = false;
++            self.repeats = 0;
++            self.shown = Some(lparam);
++            Step::Restored { repeats, resend }
++         },
++         (false, false) => {
++            self.shown = Some(lparam);
++            Step::Pass
++         },
++      }
++   }
++}
++
++type Params = [isize; 5];
++
++#[derive(Default)]
++struct Trace {
++   lines: usize,
++   seen:  Vec<(u32, Option<Params>)>,
++}
++
++impl Trace {
++   fn note(&mut self, message: u32, params: Option<Params>) -> Option<bool> {
++      if self.lines >= TRACED {
++         return None;
++      }
++      match self.seen.iter_mut().find(|(id, _)| *id == message) {
++         Some((_, last)) if *last == params => return None,
++         Some((_, last)) => *last = params,
++         None => self.seen.push((message, params)),
++      }
++      self.lines += 1;
++      Some(self.lines == TRACED)
++   }
++}
++
++#[repr(C)]
++struct WindowPos {
++   window: Handle,
++   after:  Handle,
++   x:      i32,
++   y:      i32,
++   cx:     i32,
++   cy:     i32,
++   flags:  u32,
++}
++
++const fn params(message: u32, wparam: usize, lparam: isize) -> Option<Params> {
++   match message {
++      WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED if lparam != 0 => {
++         let pos = unsafe { &*(lparam as *const WindowPos) };
++         Some([
++            pos.flags.cast_signed() as isize,
++            pos.x as isize,
++            pos.y as isize,
++            pos.cx as isize,
++            pos.cy as isize,
++         ])
++      },
++      WM_SYSCOMMAND | WM_ACTIVATE | WM_NCACTIVATE | WM_ACTIVATEAPP | WM_SHOWWINDOW
++      | WM_QUERYOPEN | WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
++         Some([wparam.cast_signed(), lparam, 0, 0, 0])
++      },
++      _ => None,
++   }
++}
++
++const fn message_name(message: u32) -> Option<&'static str> {
++   Some(match message {
++      WM_ACTIVATE => "WM_ACTIVATE",
++      WM_ENABLE => "WM_ENABLE",
++      WM_QUERYOPEN => "WM_QUERYOPEN",
++      WM_SHOWWINDOW => "WM_SHOWWINDOW",
++      WM_ACTIVATEAPP => "WM_ACTIVATEAPP",
++      WM_WINDOWPOSCHANGING => "WM_WINDOWPOSCHANGING",
++      WM_WINDOWPOSCHANGED => "WM_WINDOWPOSCHANGED",
++      WM_NCACTIVATE => "WM_NCACTIVATE",
++      WM_SYSCOMMAND => "WM_SYSCOMMAND",
++      _ => return None,
++   })
++}
++
++fn trace_line(message: u32, params: Option<Params>, result: isize, last: bool) -> String {
++   let name = message_name(message).map_or_else(|| format!("0x{message:04X}"), str::to_owned);
++   let detail = match (message, params) {
++      (WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED, Some([flags, x, y, cx, cy])) => {
++         format!(" flags 0x{flags:X} at {x},{y} size {cx}x{cy}")
++      },
++      (WM_ACTIVATE, Some([wparam, lparam, ..])) if lparam != 0 => {
++         format!(
++            " wParam 0x{wparam:X} lParam 0x{lparam:X} {}",
++            class_name(lparam as Handle)
++         )
++      },
++      (_, Some([wparam, lparam, ..])) => format!(" wParam 0x{wparam:X} lParam 0x{lparam:X}"),
++      (_, None) => String::new(),
++   };
++   let returned = if matches!(message, WM_QUERYOPEN | WM_NCACTIVATE | WM_ACTIVATE) {
++      format!(", returned {result}")
++   } else {
++      String::new()
++   };
++   let last = if last {
++      " (last line for this minimize)"
++   } else {
++      ""
++   };
++   format!("window: while minimized {name}{detail}{returned}{last}")
++}
++
++struct Seen {
++   window:  Handle,
++   proc:    Option<isize>,
++   sizes:   Sizes,
++   trace:   Trace,
++   settled: usize,
++   waits:   bool,
++}
++
++thread_local! {
++   static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
++}
++
++pub fn guard(window: Handle) {
++   if window.is_null() {
++      return;
++   }
++   let known = SEEN
++      .try_with(|seen| {
++         seen.try_borrow().map_or(true, |seen| {
++            seen.iter().any(|known| ptr::eq(known.window, window))
++         })
++      })
++      .unwrap_or(true);
++   if known {
++      return;
++   }
++   let ours = (size_guard as *const () as usize).cast_signed();
++   let proc = is_gpui(window)
++      .then(|| unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, ours) })
++      .filter(|&old| old != 0);
++   let _ = SEEN.try_with(|seen| {
++      let Ok(mut seen) = seen.try_borrow_mut() else {
++         return;
++      };
++      if seen.len() >= REMEMBERED {
++         seen.retain(|known| known.proc.is_some());
++      }
++      seen.push(Seen {
++         window,
++         proc,
++         sizes: Sizes::attached(unsafe { IsIconic(window) } != 0),
++         trace: Trace::default(),
++         settled: 0,
++         waits: false,
++      });
++   });
++   if proc.is_some() {
++      unsafe { SetTimer(window, SETTLE, SETTLES[0], ptr::null()) };
++   }
++}
++
++const fn settle_size(shown: bool, client: &Rect) -> Option<isize> {
++   if !shown || client.right <= 0 || client.bottom <= 0 {
++      return None;
++   }
++   Some((client.right as isize & 0xFFFF) | ((client.bottom as isize & 0xFFFF) << 16))
++}
++
++const fn shows(message: u32) -> bool {
++   matches!(
++      message,
++      WM_SIZE | WM_ACTIVATE | WM_SHOWWINDOW | WM_WINDOWPOSCHANGED
++   )
++}
++
++fn settle(window: Handle) {
++   unsafe { KillTimer(window, SETTLE) };
++   let shown = unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 };
++   let mut client = Rect::default();
++   unsafe { GetClientRect(window, &raw mut client) };
++   let size = settle_size(shown, &client);
++   let found = SEEN
++      .try_with(|seen| {
++         let mut seen = seen.try_borrow_mut().ok()?;
++         let known = seen
++            .iter_mut()
++            .find(|known| ptr::eq(known.window, window))?;
++         let proc = known.proc?;
++         if let Some(size) = size {
++            known.settled += 1;
++            known.sizes.shown = Some(size);
++         } else {
++            known.waits = true;
++            return None;
++         }
++         Some((proc, known.settled))
++      })
++      .ok()
++      .flatten();
++   let Some((proc, settled)) = found else {
++      return;
++   };
++   if let Some(size) = size {
++      let kind = if unsafe { IsZoomed(window) } != 0 {
++         SIZE_MAXIMIZED
++      } else {
++         SIZE_RESTORED
++      };
++      unsafe { CallWindowProcW(proc, window, WM_SIZE, kind, size) };
++      if settled == 1 {
++         log::info!(
++            "window: size sent again after the start, {}x{}",
++            client.right,
++            client.bottom
++         );
++      }
++   }
++   if let Some(&millis) = SETTLES.get(settled) {
++      unsafe { SetTimer(window, SETTLE, millis, ptr::null()) };
++   }
++}
++
++pub fn is_gpui(window: Handle) -> bool {
++   class_name(window) == "Zed::Window"
++}
++
++fn class_name(window: Handle) -> String {
++   let mut class = [0u16; 64];
++   let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), 64) };
++   usize::try_from(len).map_or_else(
++      |_| String::new(),
++      |len| String::from_utf16_lossy(&class[..len.min(64)]),
++   )
++}
++
++const fn command(wparam: usize) -> usize {
++   wparam & 0xFFF0
++}
++
++struct Search {
++   main:  Handle,
++   pid:   u32,
++   found: Vec<String>,
++}
++
++unsafe extern "system" fn each_window(window: Handle, data: isize) -> i32 {
++   let search = unsafe { &mut *(data as *mut Search) };
++   let mut pid = 0;
++   unsafe { GetWindowThreadProcessId(window, &raw mut pid) };
++   if pid != search.pid || ptr::eq(window, search.main) || unsafe { IsWindowEnabled(window) } == 0 {
++      return 1;
++   }
++   let owned = ptr::eq(unsafe { GetWindow(window, GW_OWNER) }, search.main);
++   let visible = unsafe { IsWindowVisible(window) } != 0;
++   if owned || visible {
++      let tags = match (owned, visible) {
++         (true, true) => " owned",
++         (true, false) => " owned hidden",
++         _ => "",
++      };
++      search.found.push(format!("{}{tags}", class_name(window)));
++   }
++   i32::from(search.found.len() < LISTED)
++}
++
++fn enabled_windows(main: Handle) -> String {
++   let mut search = Search {
++      main,
++      pid: unsafe { GetCurrentProcessId() },
++      found: Vec::new(),
++   };
++   unsafe { EnumWindows(each_window, (&raw mut search) as isize) };
++   if search.found.is_empty() {
++      "none".to_owned()
++   } else {
++      search.found.join(", ")
++   }
++}
++
++fn state(window: Handle) -> &'static str {
++   if unsafe { IsIconic(window) } == 0 {
++      "shown"
++   } else {
++      "minimized"
++   }
++}
++
++fn note_before(window: Handle, message: u32, wparam: usize) {
++   match message {
++      WM_ENABLE if wparam == 0 => {
++         log::warn!(
++            "window: disabled while {}, enabled windows: {}",
++            state(window),
++            enabled_windows(window)
++         );
++      },
++      WM_ENABLE => log::info!("window: enabled while {}", state(window)),
++      WM_SYSCOMMAND => {
++         match command(wparam) {
++            SC_MINIMIZE => log::info!("window: minimize asked"),
++            SC_RESTORE if unsafe { IsWindowEnabled(window) } == 0 => {
++               log::warn!(
++                  "window: restore asked while disabled, enabled windows: {}",
++                  enabled_windows(window)
++               );
++            },
++            SC_RESTORE => log::info!("window: restore asked"),
++            _ => {},
++         }
++      },
++      _ => {},
++   }
++}
++
++fn note_after(window: Handle, message: u32, wparam: usize, result: isize) {
++   match message {
++      WM_QUERYOPEN if result == 0 => {
++         log::warn!("window: GPUI refused to leave the minimized state");
++      },
++      WM_SYSCOMMAND if command(wparam) == SC_RESTORE && unsafe { IsIconic(window) } != 0 => {
++         log::warn!("window: still minimized after a restore request");
++      },
++      _ => {},
++   }
++}
++
++unsafe extern "system" fn size_guard(
++   window: Handle,
++   message: u32,
++   wparam: usize,
++   lparam: isize,
++) -> isize {
++   if message == WM_TIMER && wparam == SETTLE {
++      settle(window);
++      return 0;
++   }
++   let found = SEEN
++      .try_with(|seen| {
++         let mut seen = seen.try_borrow_mut().ok()?;
++         let at = seen
++            .iter()
++            .position(|known| ptr::eq(known.window, window))?;
++         let known = &mut seen[at];
++         let proc = known.proc?;
++         let step = if message == WM_SIZE {
++            known.sizes.size(wparam, lparam)
++         } else {
++            Step::Pass
++         };
++         if step == Step::Minimized {
++            known.trace = Trace::default();
++         }
++         let traced = if message != WM_SIZE && known.sizes.minimized {
++            let params = params(message, wparam, lparam);
++            known.trace.note(message, params).map(|last| (params, last))
++         } else {
++            None
++         };
++         if message == WM_NCDESTROY {
++            seen.swap_remove(at);
++         }
++         Some((proc, step, traced))
++      })
++      .ok()
++      .flatten();
++   let Some((proc, step, traced)) = found else {
++      return unsafe { DefWindowProcW(window, message, wparam, lparam) };
++   };
++   let resend = match step {
++      Step::Repeat { first } => {
++         if first {
++            log::warn!(
++               "window: Windows sent another minimize while minimized, kept from GPUI so the \
++                window still draws on restore"
++            );
++         }
++         return 0;
++      },
++      Step::Minimized => {
++         log::info!("window: minimized");
++         false
++      },
++      Step::Restored { repeats, resend } => {
++         log::info!("window: restored ({repeats} repeated minimizes held back)");
++         resend
++      },
++      Step::Pass => false,
++   };
++   note_before(window, message, wparam);
++   let result = unsafe { CallWindowProcW(proc, window, message, wparam, lparam) };
++   if resend {
++      unsafe { CallWindowProcW(proc, window, message, wparam, lparam) };
++      log::info!(
++         "window: resized after restore to {}x{}",
++         lparam & 0xFFFF,
++         (lparam >> 16) & 0xFFFF
++      );
++   }
++   if let Some((params, last)) = traced {
++      log::info!("{}", trace_line(message, params, result, last));
++   }
++   note_after(window, message, wparam, result);
++   result
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const SMALL: isize = 0x0510 | (0x02D8 << 16);
++   const FULL: isize = 0x0A00 | (0x0570 << 16);
++
++   #[test]
++   fn a_second_minimize_never_reaches_gpui_until_a_restore() {
++      let mut sizes = Sizes::default();
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Repeat { first: true });
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Repeat { first: false });
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Restored {
++         repeats: 2,
++         resend:  false,
++      });
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Restored {
++         repeats: 0,
++         resend:  false,
++      });
++   }
++
++   #[test]
++   fn a_restore_at_a_new_size_resends_it_once() {
++      let mut sizes = Sizes::default();
++      assert_eq!(sizes.size(SIZE_RESTORED, SMALL), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Restored {
++         repeats: 0,
++         resend:  true,
++      });
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Pass);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Minimized);
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Restored {
++         repeats: 0,
++         resend:  false,
++      });
++   }
++
++   #[test]
++   fn a_window_minimized_before_the_guard_keeps_repeats_from_gpui() {
++      let mut sizes = Sizes::attached(true);
++      assert_eq!(sizes.size(SIZE_MINIMIZED, 0), Step::Repeat { first: true });
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Restored {
++         repeats: 1,
++         resend:  true,
++      });
++      assert_eq!(sizes.size(SIZE_MAXIMIZED, FULL), Step::Pass);
++   }
++
++   #[test]
++   fn each_message_is_traced_once_unless_its_params_change() {
++      let mut trace = Trace::default();
++      let restore = params(WM_SYSCOMMAND, SC_RESTORE, 0);
++      assert_eq!(trace.note(0x0113, params(0x0113, 1, 0)), Some(false));
++      assert_eq!(trace.note(0x0113, params(0x0113, 2, 0)), None);
++      assert_eq!(trace.note(WM_SYSCOMMAND, restore), Some(false));
++      assert_eq!(trace.note(WM_SYSCOMMAND, restore), None);
++      assert_eq!(
++         trace.note(WM_SYSCOMMAND, params(WM_SYSCOMMAND, SC_MINIMIZE, 0)),
++         Some(false)
++      );
++      assert_eq!(trace.note(WM_SYSCOMMAND, restore), Some(false));
++   }
++
++   #[test]
++   fn a_minimized_period_traces_at_most_forty_lines() {
++      let mut trace = Trace::default();
++      for id in 0..39 {
++         assert_eq!(trace.note(0x0400 + id, None), Some(false));
++      }
++      assert_eq!(
++         trace.note(WM_QUERYOPEN, params(WM_QUERYOPEN, 0, 0)),
++         Some(true)
++      );
++      assert_eq!(trace.note(WM_NCACTIVATE, params(WM_NCACTIVATE, 1, 0)), None);
++   }
++
++   #[test]
++   fn window_positions_are_traced_by_their_contents() {
++      let pos = WindowPos {
++         window: ptr::null_mut(),
++         after:  ptr::null_mut(),
++         x:      -32000,
++         y:      -32000,
++         cx:     160,
++         cy:     28,
++         flags:  0x8000,
++      };
++      let moved = WindowPos {
++         flags: 0x0001,
++         ..pos
++      };
++      let first = params(WM_WINDOWPOSCHANGING, 0, ptr::from_ref(&pos) as isize);
++      assert_eq!(first, Some([0x8000, -32000, -32000, 160, 28]));
++      assert_ne!(
++         params(WM_WINDOWPOSCHANGING, 0, ptr::from_ref(&moved) as isize),
++         first
++      );
++      assert_eq!(
++         trace_line(WM_WINDOWPOSCHANGED, first, 0, true),
++         "window: while minimized WM_WINDOWPOSCHANGED flags 0x8000 at -32000,-32000 size 160x28 \
++          (last line for this minimize)"
++      );
++      assert_eq!(
++         trace_line(WM_QUERYOPEN, params(WM_QUERYOPEN, 0, 0), 1, false),
++         "window: while minimized WM_QUERYOPEN wParam 0x0 lParam 0x0, returned 1"
++      );
++   }
++
++   #[test]
++   fn a_started_window_gets_its_real_size_only_while_it_shows() {
++      let full = Rect {
++         right: 2560,
++         bottom: 1440,
++         ..Rect::default()
++      };
++      assert_eq!(settle_size(true, &full), Some(2560 | (1440 << 16)));
++      assert_eq!(settle_size(false, &full), None);
++      assert_eq!(settle_size(true, &Rect::default()), None);
++   }
++
++   #[test]
++   fn system_commands_ignore_the_low_bits_windows_sets() {
++      assert_eq!(command(SC_RESTORE | 0x2), SC_RESTORE);
++      assert_eq!(command(SC_MINIMIZE | 0x1), SC_MINIMIZE);
++   }
++}
+diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
+index 8e2ac06f..7d7b72e1 100644
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -15,6 +15,16 @@ use std::{
+       },
+    },
+    thread,
++   time::{
++      SystemTime,
++      UNIX_EPOCH,
++   },
++};
++
++use plumecord_discovery::startup::{
++   self,
++   DiscordStartup,
++   LOGIN_ARG,
+ };
+ 
+ use crate::{
+@@ -39,7 +49,6 @@ const WM_TRAY: u32 = WM_USER + 1;
+ /// Asks the tray thread to add or remove the icon to match the wanted state.
+ const WM_TRAY_SYNC: u32 = WM_USER + 2;
+ const WM_LBUTTONUP: usize = 0x0202;
+-const WM_LBUTTONDBLCLK: usize = 0x0203;
+ const WM_RBUTTONUP: usize = 0x0205;
+ const NIN_BALLOONUSERCLICK: usize = 0x0405;
+ 
+@@ -63,6 +72,33 @@ const ID_RELOAD_ALL: usize = 1002;
+ const ID_COPY_URL: usize = 1004;
+ const ID_OPEN_PLUGINS: usize = 1005;
+ const ID_SAFE_RESTART: usize = 1007;
++const ID_OPEN_DISCORD: usize = 1008;
++
++const MENU: [Option<(usize, &str)>; 3] = [
++   Some((ID_OPEN_DISCORD, "Open Discord")),
++   None,
++   Some((ID_SAFE_RESTART, "Restart Without Features")),
++];
++const DEVELOPER_MENU: [Option<(usize, &str)>; 6] = [
++   None,
++   Some((ID_OPEN_DEVTOOLS, "Open DevTools\tCtrl+Shift+X")),
++   Some((ID_COPY_URL, "Copy DevTools URL")),
++   None,
++   Some((ID_RELOAD_ALL, "Reload All Plugins")),
++   Some((ID_OPEN_PLUGINS, "Open Plugins Folder")),
++];
++
++fn menu(developer: bool) -> Vec<Option<(usize, &'static str)>> {
++   let more: &[_] = if developer { &DEVELOPER_MENU } else { &[] };
++   MENU.iter().chain(more).copied().collect()
++}
++
++fn open_discord() {
++   if let Err(err) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
++   {
++      log::warn!("tray: could not open Discord: {err}");
++   }
++}
+ 
+ const IDI_APPLICATION: usize = 32512;
+ const TRAY_UID: u32 = 0x5342_5244; // "SBRD"
+@@ -193,6 +229,7 @@ unsafe extern "system" {
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
+    fn CreateIconIndirect(info: *mut IconInfo) -> *mut c_void;
++   fn GetSystemMetrics(index: i32) -> i32;
+    fn CopyIcon(icon: *mut c_void) -> *mut c_void;
+    fn DestroyIcon(icon: *mut c_void) -> i32;
+    fn CreatePopupMenu() -> *mut c_void;
+@@ -210,7 +247,6 @@ unsafe extern "system" {
+    fn DestroyMenu(menu: *mut c_void) -> i32;
+    fn GetCursorPos(pt: *mut Point) -> i32;
+    fn GetAsyncKeyState(key: i32) -> i16;
+-   fn GetSystemMetrics(index: i32) -> i32;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn PostQuitMessage(code: i32);
+    fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+@@ -272,6 +308,36 @@ unsafe extern "system" {
+    fn CoUninitialize();
+ }
+ 
++#[path = "../../inject/src/hkcu.rs"] mod hkcu;
++#[path = "../../loader/mark.rs"] mod mark;
++
++fn discord_run_name() -> Option<String> {
++   startup::discord_run_name(&std::env::current_exe().ok()?)
++}
++
++#[must_use]
++pub fn discord_startup() -> DiscordStartup {
++   discord_run_name().map_or(DiscordStartup::Absent, |name| {
++      startup::discord_startup(&hkcu::Hkcu, &name)
++   })
++}
++
++pub fn turn_off_discord_startup(home: Option<&std::path::Path>) -> Result<(), Error> {
++   let name = discord_run_name().ok_or_else(|| {
++      Error::Platform {
++         message: "this Discord's name is unknown".to_owned(),
++      }
++   })?;
++   let now = SystemTime::now()
++      .duration_since(UNIX_EPOCH)
++      .unwrap_or_default();
++   startup::turn_off_discord_startup(&hkcu::Hkcu, &name, now, home).map_err(|err| {
++      Error::Platform {
++         message: format!("StartupApproved: {err}"),
++      }
++   })
++}
++
+ #[repr(C)]
+ struct OpenFileNameW {
+    l_struct_size:       u32,
+@@ -346,17 +412,19 @@ unsafe fn fallback_icon() -> *mut c_void {
+    unsafe { CopyIcon(LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16)) }
+ }
+ 
+-/// Builds a crisp 32×32 ARGB Sunbird amber emblem icon for the system tray.
+-unsafe fn create_sunbird_icon() -> *mut c_void {
+-   const SIZE: i32 = 32;
++unsafe fn create_mark_icon() -> *mut c_void {
++   const SM_CXSMICON: i32 = 49;
++   // SAFETY: GetSystemMetrics has no preconditions.
++   let side = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
++   let pixels = mark::pixels(u16::try_from(side).unwrap_or(16));
+    #[expect(
+       clippy::cast_possible_truncation,
+       reason = "BITMAPINFOHEADER is 40 bytes"
+    )]
+    let bmi = BitmapInfoHeader {
+       bi_size:          size_of::<BitmapInfoHeader>() as u32,
+-      bi_width:         SIZE,
+-      bi_height:        -SIZE, // top-down DIB
++      bi_width:         side,
++      bi_height:        -side, // top-down DIB
+       bi_planes:        1,
+       bi_bit_count:     32,
+       bi_compression:   BI_RGB,
+@@ -367,8 +435,9 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
+       bi_clr_important: 0,
+    };
+    let mut bits: *mut c_void = ptr::null_mut();
+-   // SAFETY: Win32 GDI DIB creation and icon assembly; temporary bitmaps are
+-   // deleted.
++   // SAFETY: Win32 GDI DIB creation and icon assembly; `bits` holds
++   // `side * side` words, as many as `pixels`, the mask's rows of 16-bit words
++   // are at most 8 bytes for 64 pixels, and temporary bitmaps are deleted.
+    unsafe {
+       let color = CreateDIBSection(
+          ptr::null_mut(),
+@@ -503,14 +572,14 @@ fn run_tray_loop() {
+             "tray: CreateWindowExW failed: {}",
+             std::io::Error::last_os_error()
+          );
+-         *tray() = Tray::Gone;
++         give_up();
+          return;
+       }
+ 
+-      let icon = create_sunbird_icon();
++      let icon = create_mark_icon();
+       if icon.is_null() {
+          log::warn!("tray: could not create or copy a system icon");
+-         *tray() = Tray::Gone;
++         give_up();
+          DestroyWindow(hwnd);
+          return;
+       }
+@@ -552,6 +621,15 @@ fn run_tray_loop() {
+    }
+ }
+ 
++fn give_up() {
++   let before = std::mem::replace(&mut *tray(), Tray::Gone);
++   if let Tray::Idle(pending) | Tray::Starting(pending) = before {
++      for (title, body) in pending {
++         toast::notify(&title, &body);
++      }
++   }
++}
++
+ /// Adds or removes the icon to match [`crate::tray_icon_shown`]. Runs on the
+ /// tray thread, the only one that changes `shown`, so the lock is free while
+ /// the shell is called.
+@@ -628,6 +706,7 @@ fn balloon(title: &str, body: &str) {
+ 
+ fn run_menu_action(cmd: usize) {
+    let action = match cmd {
++      ID_OPEN_DISCORD => return open_discord(),
+       ID_OPEN_DEVTOOLS => TrayAction::OpenDevtools,
+       ID_RELOAD_ALL => TrayAction::ReloadAll,
+       ID_COPY_URL => TrayAction::CopyUrl,
+@@ -647,7 +726,10 @@ unsafe extern "system" fn tray_wnd_proc(
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+       // A restarted Explorer has lost the icon, so it is added again if
+-      // wanted.
++      // wanted. One that says so after a change of scaling still has it.
++      let mut del = empty_nid(hwnd);
++      // SAFETY: names this window's own icon; `del` is a live local.
++      unsafe { Shell_NotifyIconW(NIM_DELETE, &raw mut del) };
+       if let Tray::Ready { shown, .. } = &mut *tray() {
+          *shown = false;
+       }
+@@ -667,7 +749,7 @@ unsafe extern "system" fn tray_wnd_proc(
+          )]
+          let event = (lparam as usize) & 0xFFFF;
+          match event {
+-            WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => crate::open_devtools(),
++            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => open_discord(),
+             WM_RBUTTONUP => {
+                // SAFETY: Win32 popup menu owned and destroyed in this scope.
+                unsafe {
+@@ -1014,41 +1096,34 @@ fn launcher() -> Option<PathBuf> {
+    })
+ }
+ 
+-fn set_autostart(mode: Autostart) -> Result<(), Error> {
+-   let command = match mode {
+-      Autostart::Disabled => None,
+-      Autostart::Normal => Some(run_command(&installed_launcher()?, "")),
+-      Autostart::Minimized => Some(run_command(&installed_launcher()?, " -- --start-minimized")),
+-   };
+-   write_units(RUN_KEY, RUN_VALUE, command.as_deref())
++fn set_autostart() -> Result<(), Error> {
++   let command = run_command(&installed_launcher()?, &format!(" {LOGIN_ARG}"));
++   write_units(RUN_KEY, RUN_VALUE, Some(&command))
+ }
+ 
+-/// Keeps `discord://` links on the launcher. Discord registers its own exe
+-/// on every start, later than Sunbird starts, so a link clicked while Discord
+-/// is closed would open it without Sunbird. Registrations naming another exe,
+-/// like the Electron client's, stay untouched.
++/// Keeps `discord://` links on the launcher. Discord registers its root
++/// launcher or its own exe on every start, later than Sunbird starts, so a
++/// link clicked while Discord is closed would open it without Sunbird.
++/// Registrations naming another exe, like the Electron client's, stay
++/// untouched.
+ fn claim_links() -> Result<(), Error> {
+-   let command = format!("\"{}\" -- --url -- \"%1\"", installed_launcher()?.display());
+-   let phoenix = phoenix_exe()?;
++   let command = startup::claimed_command(&installed_launcher()?);
++   let build = std::env::current_exe().map_err(|err| {
++      Error::Platform {
++         message: format!("current exe: {err}"),
++      }
++   })?;
+    let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
+    spawn_watch("discord links", watched, move || {
+-      let reclaim = read_value(LINK_KEY, "")
+-         .is_none_or(|current| current != command && current.to_lowercase().contains(&phoenix));
+-      if reclaim { write_value(LINK_KEY, "", Some(&command)) } else { Ok(()) }
++      let current = read_value(LINK_KEY, "");
++      if startup::claims(current.as_deref(), &command, &build) {
++         write_value(LINK_KEY, "", Some(&command))
++      } else {
++         Ok(())
++      }
+    })
+ }
+ 
+-/// This Discord's exe path, lowercased for matching registry commands.
+-fn phoenix_exe() -> Result<String, Error> {
+-   std::env::current_exe()
+-      .map(|exe| exe.display().to_string().to_lowercase())
+-      .map_err(|err| {
+-         Error::Platform {
+-            message: format!("current exe: {err}"),
+-         }
+-      })
+-}
+-
+ /// Runs `check` now and again after every change under `watched`, on a thread
+ /// of its own, until it fails.
+ fn spawn_watch(
+@@ -1120,6 +1195,13 @@ fn read_value(sub_key: &str, name: &str) -> Option<String> {
+    Some(utf16_text(&buf[..len as usize / 2]))
+ }
+ 
++#[must_use]
++pub fn steam_path() -> Option<PathBuf> {
++   read_value(r"Software\Valve\Steam", "SteamPath")
++      .filter(|path| !path.is_empty())
++      .map(PathBuf::from)
++}
++
+ fn utf16_text(units: &[u16]) -> String {
+    String::from_utf16_lossy(units.strip_suffix(&[0]).unwrap_or(units))
+ }
+@@ -1233,7 +1315,7 @@ impl DesktopHost for Host {
+    }
+ 
+    fn pointer_in_window() -> Option<(f32, f32)> {
+-      crate::webview::pointer()
++      crate::webview::pointer_in_window()
+    }
+ 
+    fn window_size() -> Option<(f32, f32)> {
+@@ -1252,8 +1334,8 @@ impl DesktopHost for Host {
+       launcher()
+    }
+ 
+-   fn set_autostart(mode: Autostart) -> Result<(), Error> {
+-      set_autostart(mode)
++   fn set_autostart(_mode: Autostart) -> Result<(), Error> {
++      set_autostart()
+    }
+ 
+    fn claim_links() -> Result<(), Error> {
+@@ -1699,6 +1781,14 @@ mod toast {
+       Some(data)
+    }
+ 
++   pub fn short(tag: &str) -> &str {
++      if tag.encode_utf16().count() <= 64 {
++         return tag;
++      }
++      let from = tag.char_indices().rev().nth(31).map_or(0, |(at, _)| at);
++      &tag[from..]
++   }
++
+    /// Shows `xml` as `tag`'s toast, replacing the one before it.
+    fn show(tag: &str, xml: &str, data: Option<&Com>, progress: bool) -> Option<()> {
+       let notifier = notifier()?;
+@@ -1717,7 +1807,7 @@ mod toast {
+       }
+       let toast = Com::from(toast)?;
+       let tagged = toast.query(&IID_TOAST2)?;
+-      tagged.put(6, tag)?;
++      tagged.put(6, short(tag))?;
+       tagged.put(8, GROUP)?;
+       if let Some(data) = data {
+          let bound = toast.query(&IID_TOAST4)?;
+@@ -1835,7 +1925,7 @@ mod toast {
+             return show(&tag, &xml, Some(&data), true);
+          }
+          let notifier = notifier()?.query(&IID_NOTIFIER2)?;
+-         let (tag, group) = (Text::new(&tag)?, Text::new(GROUP)?);
++         let (tag, group) = (Text::new(short(&tag))?, Text::new(GROUP)?);
+          let mut result = 0i32;
+          // SAFETY: slot 6 of `IToastNotifier2` is
+          // `UpdateWithTagAndGroup(INotificationData*, HSTRING, HSTRING,

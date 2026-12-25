@@ -1,0 +1,759 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Hide direct messages and head their list
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/dm_heading.rs | 211 ++++++++++++++++++++
+ crates/runtime-desktop/src/dm_order.rs   | 233 +++++++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs        |  17 ++
+ crates/runtime/src/platform.rs           |   3 +
+ crates/runtime/src/wasm/imports.rs       |   1 +
+ crates/sigs/src/locate.rs                |  22 +++
+ crates/sigs/src/locate/dm_order.rs       | 136 +++++++++++++
+ crates/sigs/src/located.rs               |   8 +
+ 8 files changed, 631 insertions(+)
+ create mode 100644 crates/runtime-desktop/src/dm_heading.rs
+ create mode 100644 crates/runtime-desktop/src/dm_order.rs
+ create mode 100644 crates/sigs/src/locate/dm_order.rs
+
+diff --git a/crates/runtime-desktop/src/dm_heading.rs b/crates/runtime-desktop/src/dm_heading.rs
+new file mode 100644
+index 00000000..c73e5d3c
+--- /dev/null
++++ b/crates/runtime-desktop/src/dm_heading.rs
+@@ -0,0 +1,211 @@
++use std::{
++   ffi::c_void,
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   ptr,
++   sync::{
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++   },
++};
++
++use phoenix_hook::image::Image;
++
++use crate::{
++   double_click,
++   gpui::{
++      self,
++      RawAnyElement,
++      RcFnVtbl,
++   },
++   inside::{
++      self,
++      Look,
++   },
++   modal,
++   redraw,
++   told::Told,
++};
++
++type PlusFn = unsafe extern "C" fn(
++   *mut RawAnyElement,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++) -> *mut RawAnyElement;
++
++const NAME: &str = "plumecord-dm-heading";
++const SIZE_PX: f32 = 14.0;
++const REST: f32 = 0.8;
++const OFF: f32 = 0.4;
++const GAP_REM: f32 = 0.2;
++const ALIGN_CENTER: u8 = 4;
++
++static PLUS: OnceLock<PlusFn> = OnceLock::new();
++static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++static TOLD: Told = Told::new();
++const DREW: u64 = 0;
++const FAILED: u64 = 1;
++
++#[derive(Clone, PartialEq, Eq)]
++pub struct Button {
++   pub id:    u64,
++   pub label: String,
++   pub icon:  Option<&'static str>,
++   pub off:   bool,
++}
++
++fn buttons() -> MutexGuard<'static, Vec<Button>> {
++   BUTTONS.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let site = match crate::located::DM_PLUS.get(ix) {
++      Ok(site) => site,
++      Err(err) => {
++         log::warn!("dm heading: {err}, no plugin buttons there");
++         return;
++      },
++   };
++   // SAFETY: runs from `prepare` before Discord's threads, and the locator
++   // checked the arguments of the one call and that it fills an `AnyElement`.
++   if let Some(orig) =
++      unsafe { crate::hook_call::<PlusFn>(image, site, plus as *const () as usize, "dm heading") }
++   {
++      let _ = PLUS.set(orig);
++      log::info!("dm heading: hooked its + @ {site:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   PLUS.get().is_some() && gpui::supports_push_any() && inside::missing().is_none()
++}
++
++fn redraw() {
++   redraw::invalidate_or_fallback(&[redraw::Target::Dms]);
++   crate::accessories::invalidate_discord_windows();
++}
++
++pub fn set(button: Button) {
++   let mut buttons = buttons();
++   if buttons.contains(&button) {
++      return;
++   }
++   match buttons.iter_mut().find(|known| known.id == button.id) {
++      Some(known) => *known = button,
++      None => buttons.push(button),
++   }
++   drop(buttons);
++   redraw();
++}
++
++pub fn remove(id: u64) {
++   let mut buttons = buttons();
++   let before = buttons.len();
++   buttons.retain(|button| button.id != id);
++   let gone = buttons.len() != before;
++   drop(buttons);
++   if gone {
++      redraw();
++   }
++}
++
++unsafe extern "C" fn plus(
++   out: *mut RawAnyElement,
++   icon: usize,
++   id: usize,
++   menu: usize,
++   vtable: usize,
++   window: usize,
++   cx: usize,
++) -> *mut RawAnyElement {
++   // SAFETY: Discord's own arguments.
++   let out = unsafe { PLUS.wait()(out, icon, id, menu, vtable, window, cx) };
++   if !out.is_null() {
++      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
++         let buttons = buttons().clone();
++         if buttons.is_empty() {
++            return;
++         }
++         let done = decorate(out, &buttons).is_some();
++         if TOLD.first(if done { DREW } else { FAILED }) {
++            if done {
++               log::info!("dm heading: drew {} beside the +", buttons.len());
++            } else {
++               log::warn!("dm heading: the buttons could not be built");
++            }
++         }
++      }));
++   }
++   out
++}
++
++fn decorate(out: *mut RawAnyElement, buttons: &[Button]) -> Option<()> {
++   let mut row = gpui::flex(gpui::raw_div()?)?;
++   gpui::style_div(&mut row, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.float(s.at.flex_shrink, 0.0);
++      s.length(s.at.gap[0], gpui::gpui_rems(GAP_REM));
++   });
++   for button in buttons {
++      let look = Look {
++         size: SIZE_PX,
++         lead: 0.0,
++         rest: if button.off { OFF } else { REST },
++      };
++      let wanted = inside::Button {
++         label: button.label.clone(),
++         icon:  button.icon?,
++         token: usize::try_from(button.id).ok()?,
++      };
++      let mut drawn = inside::row(&format!("{NAME}-{}", button.id), &[wanted], look, &PRESS)?;
++      if !gpui::push_any(&mut row, &mut drawn) {
++         return None;
++      }
++   }
++   // SAFETY: takes the element Discord just wrote out of its slot, which holds
++   // an element again before this returns.
++   let mut plus = unsafe { ptr::read(out) };
++   if !gpui::push_any(&mut row, &mut plus) {
++      // SAFETY: puts the untouched element back.
++      unsafe { ptr::write(out, plus) };
++      return None;
++   }
++   gpui::write_any(row, out);
++   Some(())
++}
++
++unsafe fn press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = panic::catch_unwind(|| {
++      // SAFETY: GPUI hands a listener the live press.
++      if phase != modal::PHASE_BUBBLE
++         || !modal::hovered(hitbox, window)
++         || !unsafe { double_click::is_left(event) }
++      {
++         return;
++      }
++      // SAFETY: the live `&mut App` GPUI handed this listener.
++      unsafe { modal::stop_propagation(app) };
++      let Ok(id) = u64::try_from(data.addr()) else {
++         return;
++      };
++      if buttons().iter().any(|button| button.id == id) {
++         modal::page_work(move || phoenix_runtime::wasm_button_pressed(id));
++      }
++   });
++}
+diff --git a/crates/runtime-desktop/src/dm_order.rs b/crates/runtime-desktop/src/dm_order.rs
+new file mode 100644
+index 00000000..adc16892
+--- /dev/null
++++ b/crates/runtime-desktop/src/dm_order.rs
+@@ -0,0 +1,233 @@
++//! After Equicord's `HideMessages` by yash.
++use std::{
++   collections::HashSet,
++   sync::{
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++
++use crate::{
++   redraw,
++   told::Told,
++};
++
++type OrderFn = unsafe extern "Rust" fn(usize, usize) -> (usize, usize);
++
++const MOST: usize = 20_000;
++const OLDEST: u64 = 1 << 32;
++const KEPT: usize = 16;
++const KEPT_FOR: Duration = Duration::from_secs(60);
++
++static ORDER: OnceLock<OrderFn> = OnceLock::new();
++static STATE: Mutex<State> = Mutex::new(State::new());
++static TOLD: Told = Told::new();
++const LEFT_OUT: u64 = 0;
++const ODD: u64 = 1;
++
++struct Copy {
++   theirs: Vec<u64>,
++   ours:   Box<[u64]>,
++}
++
++struct State {
++   hidden: Option<HashSet<u64>>,
++   copy:   Option<Copy>,
++   old:    Vec<(Instant, Copy)>,
++}
++
++fn state() -> MutexGuard<'static, State> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++impl State {
++   const fn new() -> Self {
++      Self {
++         hidden: None,
++         copy:   None,
++         old:    Vec::new(),
++      }
++   }
++
++   fn hide(&mut self, hidden: HashSet<u64>) -> bool {
++      let hidden = Some(hidden).filter(|hidden| !hidden.is_empty());
++      let changed = self.hidden != hidden;
++      if changed {
++         self.hidden = hidden;
++         self.retire();
++      }
++      changed
++   }
++
++   fn retire(&mut self) {
++      if let Some(copy) = self.copy.take() {
++         self.old.push((Instant::now(), copy));
++      }
++      while self.old.len() > KEPT && self.old[0].0.elapsed() > KEPT_FOR {
++         self.old.remove(0);
++      }
++   }
++
++   fn answer(&mut self, theirs: &[u64]) -> Option<&[u64]> {
++      let hidden = self.hidden.as_ref()?;
++      if self.copy.as_ref().is_none_or(|copy| copy.theirs != theirs) {
++         let known = |id: &u64| (OLDEST..1 << 63).contains(id);
++         if !theirs.iter().all(known) {
++            if TOLD.first(ODD) {
++               log::warn!("dm list: holds something that is no channel, it stays as it is");
++            }
++            return None;
++         }
++         if !theirs.iter().any(|id| hidden.contains(id)) {
++            return None;
++         }
++         let ours = theirs
++            .iter()
++            .copied()
++            .filter(|id| !hidden.contains(id))
++            .collect::<Box<[_]>>();
++         if TOLD.first(LEFT_OUT) {
++            let gone = theirs.len() - ours.len();
++            log::info!("dm list: leaves out {gone} hidden of {}", theirs.len());
++         }
++         self.retire();
++         self.copy = Some(Copy {
++            theirs: theirs.to_vec(),
++            ours,
++         });
++      }
++      self.copy.as_ref().map(|copy| &*copy.ours)
++   }
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let order = match crate::located::DM_ORDER.get(ix) {
++      Ok(order) => order,
++      Err(err) => {
++         log::warn!("dm list: {err}, no DM can be hidden");
++         return;
++      },
++   };
++   // SAFETY: the locator checked that its arguments fit in registers and that
++   // its answer is a pointer and a count.
++   if let Some(orig) = unsafe {
++      crate::hook::<OrderFn>(
++         image,
++         order,
++         order_detour as *const () as usize,
++         "dm list: hook failed",
++      )
++   } {
++      let _ = ORDER.set(orig);
++      log::info!("dm list: hooked its order @ {order:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   ORDER.get().is_some()
++}
++
++pub fn hold(hidden: HashSet<u64>) {
++   if state().hide(hidden) {
++      TOLD.forget();
++      redraw::invalidate_or_fallback(&[redraw::Target::Dms]);
++      crate::accessories::invalidate_discord_windows();
++   }
++}
++
++unsafe extern "Rust" fn order_detour(workspace: usize, app: usize) -> (usize, usize) {
++   // SAFETY: Discord's own arguments.
++   let theirs @ (ids, count) = unsafe { ORDER.wait()(workspace, app) };
++   if ids == 0 || !ids.is_multiple_of(align_of::<u64>()) || !(1..=MOST).contains(&count) {
++      return theirs;
++   }
++   std::panic::catch_unwind(|| {
++      let mut state = state();
++      state.hidden.as_ref()?;
++      // SAFETY: the list Discord lends its caller, checked for null, alignment
++      // and size. It changes on this thread alone, after the caller is done.
++      let list = unsafe {
++         std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u64>(ids), count)
++      };
++      state
++         .answer(list)
++         .map(|ours| (ours.as_ptr().expose_provenance(), ours.len()))
++   })
++   .ok()
++   .flatten()
++   .unwrap_or(theirs)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const FIRST: u64 = 1_000_000_000_000_000_000;
++
++   fn ids(count: u64) -> Vec<u64> {
++      (FIRST..FIRST + count).collect()
++   }
++
++   fn hiding(hidden: &[u64]) -> State {
++      let mut state = State::new();
++      state.hide(hidden.iter().copied().collect());
++      state
++   }
++
++   #[test]
++   fn only_hidden_dms_are_left_out() {
++      let list = ids(4);
++      let mut state = hiding(&[FIRST + 1, 7]);
++      assert_eq!(
++         state.answer(&list),
++         Some(&[FIRST, FIRST + 2, FIRST + 3][..])
++      );
++      assert_eq!(state.answer(&list[2..]), None, "none of these is hidden");
++      assert_eq!(hiding(&list).answer(&list), Some(&[][..]));
++      assert_eq!(hiding(&[]).answer(&list), None);
++   }
++
++   #[test]
++   fn a_list_with_anything_else_in_it_stays() {
++      let list = [FIRST, 3, FIRST + 1];
++      assert_eq!(hiding(&[FIRST]).answer(&list), None);
++      assert_eq!(hiding(&[FIRST]).answer(&[FIRST, u64::MAX]), None);
++   }
++
++   #[test]
++   fn a_new_copy_is_made_only_on_a_change() {
++      let list = ids(5);
++      let mut state = hiding(&[FIRST]);
++      let first = state.answer(&list).unwrap().as_ptr();
++      assert_eq!(state.answer(&list).unwrap().as_ptr(), first);
++      assert!(!state.hide(HashSet::from([FIRST])), "nothing changed");
++      assert_eq!(state.answer(&list).unwrap().as_ptr(), first);
++      assert!(state.old.is_empty());
++      assert_ne!(state.answer(&ids(6)).unwrap().as_ptr(), first);
++      assert_eq!(state.old.len(), 1);
++   }
++
++   #[test]
++   fn a_copy_handed_out_outlives_every_change_of_its_draw() {
++      let mut state = hiding(&[FIRST]);
++      let list = ids(3);
++      let held = state.answer(&list).unwrap().as_ptr();
++      for round in 0..200 {
++         state.hide(HashSet::from([FIRST, FIRST + 1 + round % 2]));
++         let _ = state.answer(&list);
++      }
++      let kept = state
++         .old
++         .iter()
++         .find(|(_, copy)| copy.ours.as_ptr() == held);
++      assert_eq!(&*kept.unwrap().1.ours, [FIRST + 1, FIRST + 2]);
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 7cac7a2e..2aa9e935 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1222,6 +1222,10 @@ impl Platform for Desktop {
+          MountSlot::ServerList => server_list::ready(),
+          MountSlot::GifPicker => gif_picker::buttons_ready(),
+          MountSlot::ComposerMenu => context_menu::composer_menu_hooked(),
++         #[cfg(windows)]
++         MountSlot::DmHeading => dm_heading::ready(),
++         #[cfg(not(windows))]
++         MountSlot::DmHeading => false,
+       };
+       if !drawn {
+          return Err(UiRefusal::NotFoundInThisBuild);
+@@ -1315,6 +1319,15 @@ impl Platform for Desktop {
+             };
+             context_menu::set_composer_row(id, label, icon);
+          },
++         #[cfg(windows)]
++         Some(MountSlot::DmHeading) => dm_heading::set(dm_heading::Button {
++            id,
++            label,
++            icon: button.icon.as_ref().and_then(icons::path),
++            off: button.disabled,
++         }),
++         #[cfg(not(windows))]
++         Some(MountSlot::DmHeading) => {},
+          None => {},
+       }
+    }
+@@ -1330,6 +1343,10 @@ impl Platform for Desktop {
+          Some(MountSlot::ServerList) => server_list::remove(&[id]),
+          Some(MountSlot::GifPicker) => gif_picker::remove(id),
+          Some(MountSlot::ComposerMenu) => context_menu::remove_composer_row(id),
++         #[cfg(windows)]
++         Some(MountSlot::DmHeading) => dm_heading::remove(id),
++         #[cfg(not(windows))]
++         Some(MountSlot::DmHeading) => {},
+          None => folder_icons::remove(id),
+       }
+    }
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index f389f42e..e2b2d651 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -90,6 +90,7 @@ pub enum MountSlot {
+    /// Beside the search bar in the GIF picker.
+    GifPicker,
+    ComposerMenu,
++   DmHeading,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -367,6 +368,7 @@ pub enum MenuRow {
+    Delete,
+    /// The one copying an id, which only developer mode shows.
+    CopyId,
++   CloseDm,
+    /// Whichever comes last.
+    Last,
+    MarkRead,
+@@ -423,6 +425,7 @@ impl FromStr for RowPlace {
+             "search" => MenuRow::Search,
+             "delete" => MenuRow::Delete,
+             "copy-id" => MenuRow::CopyId,
++            "close-dm" => MenuRow::CloseDm,
+             "last" => MenuRow::Last,
+             _ => return Err(()),
+          },
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 0e4ce780..77f878c6 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -3613,6 +3613,7 @@ fn slot_named(name: &str) -> Option<MountSlot> {
+       "server-list" => MountSlot::ServerList,
+       "gif-picker" => MountSlot::GifPicker,
+       "composer-menu" => MountSlot::ComposerMenu,
++      "dm-heading" => MountSlot::DmHeading,
+       _ => return None,
+    })
+ }
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 3236f808..c7c6529f 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1446,6 +1446,28 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "dm list order",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         hookable(ix, dm_order::dm_order(ix)?)
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "dm heading plus",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         dm_order::dm_plus(ix).map(|site| format!("{site:#x}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "right click menu",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/dm_order.rs b/crates/sigs/src/locate/dm_order.rs
+new file mode 100644
+index 00000000..57055575
+--- /dev/null
++++ b/crates/sigs/src/locate/dm_order.rs
+@@ -0,0 +1,136 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++   layout,
++};
++
++const EMPTY: &[u8] = b"dm-empty";
++const TOP: &[u8] = b"dm-top-item";
++const LONGEST: usize = 0x140;
++
++pub fn dm_order(ix: &Index<'_>) -> Found<usize> {
++   let from_row = ix.literal(TOP).one("dm list row")?.calls();
++   let mut found = Vec::new();
++   for list in ix.literal(EMPTY).iter() {
++      let body = insns(ix, list);
++      let walked = body
++         .iter()
++         .enumerate()
++         .filter(|(at, insn)| {
++            insn.mnemonic() == Mnemonic::Call
++               && insn.op0_kind() == OpKind::NearBranch64
++               && walks_ids(&body[at + 1..])
++         })
++         .filter_map(|(_, insn)| usize::try_from(insn.near_branch64()).ok())
++         .filter(|callee| from_row.contains(callee))
++         .filter(|&callee| ix.func(callee).is_ok_and(|func| answers_nothing(ix, &func)));
++      found.extend(walked);
++   }
++   found.sort_unstable();
++   found.dedup();
++   let order = crate::one("order of the dm list", &found)?;
++   match phoenix_hook::x86::stack_arity(ix.image, order)? {
++      0 => Ok(order),
++      words => Err(format!("{order:#x} takes {words} arguments, not up to 4")),
++   }
++}
++
++const MORE: &[u8] = b"dm-header-more-tree";
++const PLUS_WORDS: usize = 7;
++
++pub fn dm_plus(ix: &Index<'_>) -> Found<usize> {
++   const CALLS: usize = 2;
++   const HALF: u64 = layout::ANY_ELEMENT as u64 / 2;
++   let heading = ix.literal(MORE).one("dm heading")?;
++   let body = insns(ix, &heading);
++   let texts = ix.text(MORE);
++   let loads = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && texts
++               .iter()
++               .any(|&text| insn.ip_rel_memory_address() == text as u64)
++      })
++      .map(|(at, _)| at)
++      .collect::<Vec<_>>();
++   let load = crate::one("the id of the dm heading's +", &loads)?;
++   let (at, call) = body[load..]
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| insn.mnemonic() == Mnemonic::Call)
++      .nth(CALLS - 1)
++      .map(|(at, insn)| (load + at, insn))
++      .ok_or("the dm heading calls nothing for its +")?;
++   if call.op0_kind() != OpKind::NearBranch64 {
++      return Err("the dm heading's + is built through a pointer".to_owned());
++   }
++   let site = usize::try_from(call.ip()).map_err(|err| err.to_string())?;
++   let plus = usize::try_from(call.near_branch64()).map_err(|err| err.to_string())?;
++   if ix.call_sites(plus).len() != 1 {
++      return Err(format!("{plus:#x} builds more than the dm heading's +"));
++   }
++   match phoenix_hook::x86::stack_arity(ix.image, plus)? {
++      PLUS_WORDS => {},
++      words => return Err(format!("{plus:#x} takes {words} words, not {PLUS_WORDS}")),
++   }
++   let out = body[load..at]
++      .iter()
++      .rfind(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == Register::RCX)
++      .map(|insn| (insn.memory_base(), insn.memory_displacement64()))
++      .ok_or("the dm heading's + goes nowhere")?;
++   let moved = |from: u64| {
++      body[at + 1..].iter().any(|insn| {
++         matches!(
++            insn.mnemonic(),
++            Mnemonic::Movups | Mnemonic::Movdqu | Mnemonic::Movaps
++         ) && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == out.0
++            && insn.memory_displacement64() == from
++      })
++   };
++   if moved(out.1) && moved(out.1.wrapping_add(HALF)) {
++      Ok(site)
++   } else {
++      Err(format!("what {plus:#x} fills is no element"))
++   }
++}
++
++fn walks_ids(after: &[Instruction]) -> bool {
++   const NEAR: usize = 3;
++   after.iter().take(NEAR).any(|insn| {
++      insn.mnemonic() == Mnemonic::Lea
++         && insn.memory_base() == Register::RAX
++         && insn.memory_index() == Register::RDX
++         && insn.memory_index_scale() == 8
++         && insn.memory_displacement64() == 0
++   })
++}
++
++fn answers_nothing(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   const ALIGN: u32 = 8;
++   let body = insns(ix, func);
++   func.size() <= LONGEST
++      && body.windows(2).any(|pair| {
++         pair[0].mnemonic() == Mnemonic::Xor
++            && pair[0].op0_register() == Register::EDX
++            && pair[0].op1_register() == Register::EDX
++            && pair[1].mnemonic() == Mnemonic::Mov
++            && pair[1].op0_register() == Register::EAX
++            && pair[1].op1_kind() == OpKind::Immediate32
++            && pair[1].immediate32() == ALIGN
++      })
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 8c29a2fb..b871844f 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1044,6 +1044,10 @@ pub static EMBED_PLAYER: Locator<locate::embed_player::EmbedPlayer> =
+    Locator::new("embed_player::embed_player", |ix| {
+       locate::embed_player::embed_player(ix)
+    });
++pub static DM_ORDER: Locator<usize> =
++   Locator::new("dm_order::dm_order", |ix| locate::dm_order::dm_order(ix));
++pub static DM_PLUS: Locator<usize> =
++   Locator::new("dm_order::dm_plus", |ix| locate::dm_order::dm_plus(ix));
+ pub static ROW_PICTURE: Locator<menu::RowPicture> = Locator::new("menu::row_picture", |ix| {
+    menu::row_picture(ix, &MESSAGE_CONTEXT_MENU.get(ix)?, SEARCH_MENU.get(ix)?)
+ });
+@@ -1247,6 +1251,10 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &RIGHT_CLICK_MENU,
+    #[cfg(windows)]
++   &DM_ORDER,
++   #[cfg(windows)]
++   &DM_PLUS,
++   #[cfg(windows)]
+    &ROW_PICTURE,
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    &RICH_TEXT_FOCUS,

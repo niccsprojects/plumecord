@@ -1,8 +1,9 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use plumecord_manifest::{Index, Risk, Status, build_index, parse};
-use plumecord_settings_ui::model::{Snapshot, ToggleState, calls, cards, page};
+use plumecord_settings_ui::model::{Filter, Snapshot, ToggleState, calls, cards, found, page};
 
 fn repo_index() -> Index {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
@@ -98,6 +99,74 @@ fn everyday_words_find_shipped_features() {
             .any(|row| row.id == wanted);
         assert!(found, "{query}");
     }
+}
+
+#[test]
+fn words_people_type_bring_the_right_feature_first() {
+    let index = repo_index();
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &[],
+    };
+    let none = BTreeSet::new();
+    for (query, wanted) in [
+        ("deleted messages", "MessageLogger"),
+        ("anti delete", "MessageLogger"),
+        ("unsend", "MessageLogger"),
+        ("wallpaper", "DesktopThemes"),
+        ("wallpaper engine", "DesktopThemes"),
+        ("background", "DesktopThemes"),
+        ("dark mode", "DesktopThemes"),
+        ("css", "DesktopThemes"),
+        ("hide typing", "SilentTyping"),
+        ("twitter", "FixEmbeds"),
+        ("24 hour", "CustomTimestamps"),
+        ("unfriend", "RelationshipNotifier"),
+        ("afk", "DisableCallIdle"),
+        ("hide channel list", "CollapseChannels"),
+        ("security", "SessionNotifier"),
+        ("language", "Translate"),
+        ("theme", "DesktopThemes"),
+        ("mute server", "NewGuildSettings"),
+        ("ping", "NoReplyMention"),
+    ] {
+        let rows = found(&snapshot, query, Filter::All, &none, &none);
+        assert_eq!(
+            rows.first().map(|found| found.row.id.as_str()),
+            Some(wanted),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn a_vencord_name_brings_its_feature_first() {
+    let index = repo_index();
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &[],
+    };
+    let none = BTreeSet::new();
+    let missed: Vec<String> = index
+        .modules
+        .iter()
+        .flat_map(|module| &module.toggles)
+        .filter(|toggle| toggle.status == Status::Shipped)
+        .flat_map(|toggle| {
+            toggle
+                .vencord_names()
+                .into_iter()
+                .map(move |name| (name, toggle.id.as_str()))
+        })
+        .filter(|(name, id)| {
+            !found(&snapshot, name, Filter::All, &none, &none)
+                .iter()
+                .take(3)
+                .any(|found| found.row.id == *id)
+        })
+        .map(|(name, id)| format!("{name} should find {id}"))
+        .collect();
+    assert_eq!(missed, Vec::<String>::new());
 }
 
 #[test]

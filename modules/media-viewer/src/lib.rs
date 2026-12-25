@@ -21,6 +21,7 @@ use gifs::Gifs;
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::parts!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
 plumecord_sdk::rows!(crate::sunbird::plugin);
 
@@ -79,7 +80,7 @@ const EXTRAS: [Extra; 3] = [
         toggle: Toggle::FixImagesQuality,
         key: "originalImagesInChat",
         switch: "original-images-in-chat",
-        title: "Original images in chat",
+        title: "Uncompressed images in chat",
         description: "Sharper, but uses more data and memory",
         default: false,
     },

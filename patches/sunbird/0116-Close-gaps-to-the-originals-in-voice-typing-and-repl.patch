@@ -1,0 +1,1102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Close gaps to the originals in voice, typing and replies
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/game_activity_toggle.rs     |  26 ++-
+ .../tests/plugins/silent_typing.rs            |  42 +++++
+ .../tests/plugins/voice_indicator.rs          |  65 ++++++-
+ crates/runtime-desktop/src/link_look.rs       |  59 ++++--
+ crates/runtime/src/voice.rs                   |  28 +++
+ plugins/game-activity-toggle/src/lib.rs       |  83 +++++++--
+ plugins/silent-typing/src/lib.rs              | 171 ++++++++++++++----
+ plugins/voice-indicator/src/lib.rs            | 131 ++++++++++++--
+ 8 files changed, 524 insertions(+), 81 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/game_activity_toggle.rs b/crates/plugin-harness/tests/plugins/game_activity_toggle.rs
+index d43a5d1a..26d85b9a 100644
+--- a/crates/plugin-harness/tests/plugins/game_activity_toggle.rs
++++ b/crates/plugin-harness/tests/plugins/game_activity_toggle.rs
+@@ -19,20 +19,42 @@ scenario!(shows_whether_game_activity_is_shared, |app| {
+    );
+ });
+ 
++scenario!(a_press_never_changes_another_accounts_setting, |app| {
++   app.accounts(app.me() + 1, true);
++   app.button(MountSlot::AccountActions).press();
++   assert!(app.shows_game_activity());
++});
++
+ scenario!(toggles_game_activity_through_discord_settings, |app| {
+    app.button(MountSlot::AccountActions).press();
+    assert!(!app.shows_game_activity());
+    assert_eq!(
+       app.button(MountSlot::AccountActions).label(),
+-      "Show game activity"
++      "Turn on game activity"
+    );
+ 
+    app.button(MountSlot::AccountActions).press();
+    assert!(app.shows_game_activity());
+    assert_eq!(
+       app.button(MountSlot::AccountActions).label(),
+-      "Hide game activity"
++      "Turn off game activity"
+    );
+    assert!(app.requests().is_empty());
+    assert!(app.toasts().is_empty());
+ });
++
++scenario!(the_old_icon_has_only_its_line_in_red, |app| {
++   let red_line = || {
++      app.button(MountSlot::AccountActions)
++         .svg()
++         .is_some_and(|svg| svg.contains("var(--status-danger)"))
++   };
++   app.button(MountSlot::AccountActions).press();
++   assert!(!red_line());
++
++   app.setting("oldIcon").switch(true);
++   assert!(red_line());
++
++   app.button(MountSlot::AccountActions).press();
++   assert!(!red_line(), "no line while games show");
++});
+diff --git a/crates/plugin-harness/tests/plugins/silent_typing.rs b/crates/plugin-harness/tests/plugins/silent_typing.rs
+index 011eef37..0636dc82 100644
+--- a/crates/plugin-harness/tests/plugins/silent_typing.rs
++++ b/crates/plugin-harness/tests/plugins/silent_typing.rs
+@@ -299,3 +299,45 @@ scenario!(a_click_for_the_server_wins_over_an_older_one_for_the_channel, |app| {
+ 
+    assert!(!app.reports(Routine::Typing));
+ });
++
++scenario!(the_row_in_the_menu_turns_it_off_and_on, |app| {
++   if matches!(app.host(), Host::Android | Host::Ios) {
++      return;
++   }
++   let row = || app.button(MountSlot::ComposerMenu);
++   assert_eq!(row().label(), "Turn off silent typing");
++
++   row().press();
++   assert!(app.reports(Routine::Typing));
++   assert_eq!(row().label(), "Turn on silent typing");
++
++   app.setting("show_button").switch(false);
++   row().press();
++   assert!(!app.reports(Routine::Typing));
++});
++
++scenario!(other_clicks_do_what_was_picked_for_them, |app| {
++   if matches!(app.host(), Host::Android | Host::Ios) {
++      return;
++   }
++   app.setting("chatIconMiddleClickAction").pick("channel");
++   app.setting("chatIconRightClickAction").pick("none");
++   let (here, other) = (app.dm(), app.dm());
++   let _ = here.open();
++   let button = || app.button(MountSlot::ComposerActions);
++   assert_eq!(button().label(), "Typing hidden");
++
++   button().click(OtherClick::Right);
++   assert!(!app.reports(Routine::Typing));
++
++   button().click(OtherClick::Middle);
++   assert!(app.reports(Routine::Typing));
++   let _ = other.open();
++   assert!(!app.reports(Routine::Typing), "only the channel clicked in");
++
++   button().press();
++   assert!(
++      app.reports(Routine::Typing),
++      "a left click still counts everywhere"
++   );
++});
+diff --git a/crates/plugin-harness/tests/plugins/voice_indicator.rs b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+index 597c296a..45d4746f 100644
+--- a/crates/plugin-harness/tests/plugins/voice_indicator.rs
++++ b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+@@ -287,7 +287,7 @@ scenario!(a_role_can_open_a_hidden_channel, |app| {
+    join(app, user);
+ 
+    let drawn = app.decorations(Decoration::MemberName, user);
+-   assert_eq!(drawn[0].text(), "In Voice Chat\nLounge");
++   assert!(drawn[0].text().starts_with("In Voice Chat\nLounge\n"));
+    assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
+ });
+ 
+@@ -337,3 +337,66 @@ scenario!(a_failed_read_gives_nobody_away, |app| {
+    assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
+    app.break_cache(false);
+ });
++
++fn name(app: &App, user: u64, name: &str) {
++   app.store(
++      "users",
++      &format!("{user:020}"),
++      &json!({ "id": user.to_string(), "username": name }),
++   );
++}
++
++fn leave(app: &App, user: u64) {
++   app.event(
++      "VOICE_STATE_UPDATE",
++      &json!({ "user_id": user.to_string(), "guild_id": "5000", "channel_id": null }),
++   );
++}
++
++scenario!(the_tooltip_names_who_is_in_the_channel, |app| {
++   if in_a_message(app) == SPEAKER {
++      return;
++   }
++   let (ana, ben) = (app.user().id(), app.user().id());
++   room(app, SEE_AND_JOIN, &json!([]));
++   name(app, ana, "Ana");
++   name(app, ben, "Ben");
++   app.store(
++      "members",
++      &format!("{:020}:{ben:020}", 5000),
++      &json!({ "user_id": ben.to_string(), "nick": "Benny", "roles": [] }),
++   );
++   let tooltip = |user| app.decorations(Decoration::MemberName, user)[0].text();
++
++   join(app, ana);
++   assert_eq!(tooltip(ana), "In Voice Chat\nLounge\nAna");
++
++   join(app, ben);
++   assert_eq!(tooltip(ana), "In Voice Chat\nLounge\nAna\nBenny");
++   assert_eq!(tooltip(ben), "In Voice Chat\nLounge\nAna\nBenny");
++
++   leave(app, ben);
++   assert_eq!(tooltip(ana), "In Voice Chat\nLounge\nAna");
++});
++
++scenario!(a_full_channel_names_some_and_counts_the_rest, |app| {
++   if in_a_message(app) == SPEAKER {
++      return;
++   }
++   room(app, SEE_AND_JOIN, &json!([]));
++   let people = (0..16).map(|_| app.user().id()).collect::<Vec<_>>();
++   for (at, &user) in people.iter().enumerate() {
++      name(app, user, &format!("Person {at}"));
++   }
++   for &user in &people {
++      join(app, user);
++   }
++
++   let drawn = app.decorations(Decoration::MemberName, people[0]);
++   let text = drawn[0].text();
++   let lines = text.lines().collect::<Vec<_>>();
++
++   assert_eq!(lines.len(), 2 + 13 + 1, "{lines:?}");
++   assert_eq!(lines[2], "Person 0");
++   assert_eq!(lines[15], "and 3 more");
++});
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index 7007d880..57c33488 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -24,7 +24,10 @@ use phoenix_runtime::{
+       self,
+       Link,
+    },
+-   markup::Clock,
++   markup::{
++      Clock,
++      TimeStyle,
++   },
+    moment::Place,
+ };
+ use phoenix_sigs::locate::links::{
+@@ -249,8 +252,11 @@ unsafe fn timed(node: usize, id: u64) -> usize {
+    const GAP: f32 = 8.0;
+    let time = catch_unwind(|| {
+       let (now, clock) = (crate::markup::now(), crate::markup::clock());
+-      let place = if today(id, now, &clock)? { Place::Compact } else { Place::Cozy };
+-      crate::message_clock::text(place, sent(id)?, now).or_else(|| answered_at(id, now, &clock))
++      let reply = crate::accessories::current_rendering_message_id();
++      let short = same_day(id, replied(reply, now), &clock)?;
++      let place = if short { Place::Compact } else { Place::Cozy };
++      crate::message_clock::text(place, sent(id)?, now)
++         .or_else(|| answered_at(id, short, now, &clock))
+    });
+    let Some(text) = time.ok().flatten() else {
+       return node;
+@@ -654,9 +660,16 @@ fn sent(id: u64) -> Option<i64> {
+    i64::try_from(((id >> 22) + DISCORD_EPOCH_MS) / 1000).ok()
+ }
+ 
+-fn today(id: u64, now: i64, clock: &Clock) -> Option<bool> {
++fn same_day(id: u64, at: i64, clock: &Clock) -> Option<bool> {
+    let day = |at: i64| at.saturating_add((clock.offset)(at)).div_euclid(DAY);
+-   Some(day(sent(id)?) == day(now))
++   Some(day(sent(id)?) == day(at))
++}
++
++fn replied(reply: u64, now: i64) -> i64 {
++   Some(reply)
++      .filter(|&id| is_id(id))
++      .and_then(sent)
++      .unwrap_or(now)
+ }
+ 
+ pub fn stamp(id: u64, now: i64, clock: &Clock) -> Option<String> {
+@@ -669,12 +682,11 @@ pub fn said(place: Place, id: u64) -> Option<String> {
+       .or_else(|| stamp(id, now, &crate::markup::clock()))
+ }
+ 
+-fn answered_at(id: u64, now: i64, clock: &Clock) -> Option<String> {
+-   let day = stamp(id, now, clock)?;
+-   Some(match day.strip_prefix("Today at ") {
+-      Some(time) => time.to_owned(),
+-      None => day,
+-   })
++fn answered_at(id: u64, short: bool, now: i64, clock: &Clock) -> Option<String> {
++   if short {
++      return Some(clock.format(sent(id)?, TimeStyle::ShortTime, now));
++   }
++   stamp(id, now, clock)
+ }
+ 
+ fn dated(text: String, id: u64) -> String {
+@@ -942,13 +954,24 @@ mod tests {
+          stamp(id, midnight - 1, &Clock::utc(true)).unwrap(),
+          "Today at 2:05 PM"
+       );
+-      for (now, text) in [
+-         (midnight - 1, "14:05"),
+-         (midnight, "Yesterday at 14:05"),
+-         (midnight + DAY, "Dec 22, 2025, 14:05"),
+-      ] {
+-         assert_eq!(answered_at(id, now, &clock).as_deref(), Some(text));
+-      }
++   }
++
++   #[test]
++   fn a_reply_of_the_same_day_leaves_the_date_out() {
++      let clock = Clock::utc(false);
++      let sent = 1_766_412_300_i64;
++      let at = |sent: i64| (u64::try_from(sent).unwrap() * 1000 - DISCORD_EPOCH_MS) << 22;
++      let midnight = sent - sent.rem_euclid(DAY) + DAY;
++      let now = midnight + 9 * DAY;
++      let shown = |reply: u64, now: i64| {
++         let short = same_day(at(sent), replied(reply, now), &clock).unwrap();
++         answered_at(at(sent), short, now, &clock).unwrap()
++      };
++      assert_eq!(shown(at(midnight - 1), now), "14:05");
++      assert_eq!(shown(at(midnight), now), "Dec 22, 2025, 14:05");
++      assert_eq!(shown(at(midnight), midnight + 1), "Yesterday at 14:05");
++      assert_eq!(shown(0, midnight - 1), "14:05", "a row nobody knows");
++      assert_eq!(shown(0, midnight), "Yesterday at 14:05");
+    }
+ 
+    #[test]
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+index e847d72c..d9e11849 100644
+--- a/crates/runtime/src/voice.rs
++++ b/crates/runtime/src/voice.rs
+@@ -20,6 +20,7 @@ use serde_json::Value;
+ pub const KEY: &str = "sunbird:voice";
+ pub const STREAM_KEY: &str = "sunbird:stream:";
+ pub const STATE_KEY: &str = "sunbird:voice-state:";
++pub const ROOM_KEY: &str = "sunbird:voice-room:";
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Call {
+@@ -243,6 +244,10 @@ fn joined(at: &Value) -> Option<u64> {
+ }
+ 
+ pub fn answer(key: &str) -> Option<Option<String>> {
++   if let Some(channel) = key.strip_prefix(ROOM_KEY) {
++      let channel = channel.parse().ok();
++      return Some(channel.and_then(|channel| room(&calls(), channel)));
++   }
+    if let Some(user) = key.strip_prefix(STATE_KEY) {
+       let call = user.parse().ok().and_then(|user: u64| calls().get(&user).copied());
+       return Some(call.map(state));
+@@ -264,6 +269,17 @@ pub fn answer(key: &str) -> Option<Option<String>> {
+    }))
+ }
+ 
++fn room(calls: &HashMap<u64, Call>, channel: u64) -> Option<String> {
++   let mut people = calls
++      .iter()
++      .filter(|(_, call)| call.channel == channel)
++      .map(|(&user, _)| user)
++      .collect::<Vec<_>>();
++   people.sort_unstable();
++   let people = people.iter().map(u64::to_string).collect::<Vec<_>>();
++   (!people.is_empty()).then(|| format!(r#"["{}"]"#, people.join(r#"",""#)))
++}
++
+ fn state(call: Call) -> String {
+    let guild = call
+       .guild
+@@ -422,6 +438,18 @@ mod tests {
+       assert_eq!(read(&mut calls, true, back), [2, 3]);
+    }
+ 
++   #[test]
++   fn a_room_names_who_is_in_it() {
++      let mut calls = HashMap::new();
++      let batch = r#"{"guild_id":"9","voice_states":[
++         {"user_id":"12","channel_id":"5"},{"user_id":"3","channel_id":"5"},
++         {"user_id":"4","channel_id":"6"}]}"#;
++      carry(&mut calls, &serde_json::from_str(batch).expect("a payload"));
++      assert_eq!(room(&calls, 5).as_deref(), Some(r#"["3","12"]"#));
++      assert_eq!(room(&calls, 6).as_deref(), Some(r#"["4"]"#));
++      assert_eq!(room(&calls, 7), None);
++   }
++
+    #[test]
+    fn a_stream_says_where_it_is() {
+       let call = |guild| {
+diff --git a/plugins/game-activity-toggle/src/lib.rs b/plugins/game-activity-toggle/src/lib.rs
+index 0eea303f..725d9277 100644
+--- a/plugins/game-activity-toggle/src/lib.rs
++++ b/plugins/game-activity-toggle/src/lib.rs
+@@ -5,14 +5,21 @@ use std::cell::{
+ 
+ use exports::sunbird::plugin::ui_handler;
+ use sunbird::plugin::{
+-   discord_write::set_game_activity,
++   discord_write::{
++      Write,
++      WriteMethod,
++      send,
++   },
+    gateway::{
+       Filter,
+       Payload,
+       Subscription,
+       subscribe,
+    },
+-   host::sleep,
++   host::{
++      current_user,
++      sleep,
++   },
+    stores::{
+       Cell,
+       sql,
+@@ -40,6 +47,8 @@ use sunbird_sdk::{
+ 
+ const GAMEPAD: &str = r#"<path fill-rule="evenodd" d="M7.8 4.5a6.3 6.3 0 0 0-6.1 4.9L.4 16.1a3.2 3.2 0 0 0 5.5 2.9l2.9-3h6.4l2.9 3a3.2 3.2 0 0 0 5.5-2.9l-1.3-6.7a6.3 6.3 0 0 0-6.1-4.9zM6.8 7h2.1v2.3h2.3v2.1H8.9v2.3H6.8v-2.3H4.5V9.3h2.3zM13.4 11.6a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0zM16.8 8.6a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0z"/>"#;
+ const GAP: &str = r##"<mask id="gap"><path fill="#fff" d="M0 0h24v24H0z"/><path stroke="#000" stroke-width="5" d="M0 24 24 0"/></mask>"##;
++const RED_SLASH: &str =
++   r#"<path fill="var(--status-danger)" d="M3.7 21.7 2.3 20.3 20.3 2.3 21.7 3.7z"/>"#;
+ const SLASH: &str = r#"<path d="M3.7 21.7 2.3 20.3 20.3 2.3 21.7 3.7z"/>"#;
+ 
+ /// Discord writes its cache every 2.5 s or so (3.8 s at the 90th
+@@ -47,6 +56,17 @@ const SLASH: &str = r#"<path d="M3.7 21.7 2.3 20.3 20.3 2.3 21.7 3.7z"/>"#;
+ /// hold the old value.
+ const CACHE_LAG_MS: u32 = 5000;
+ 
++#[derive(sunbird_sdk::Settings)]
++struct Options {
++   #[setting(
++      key = "oldIcon",
++      title = "Old icon",
++      description = "The gamepad stays gray, only the line through it is red",
++      default = false
++   )]
++   old_icon: bool,
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+ enum Hook {
+    Press,
+@@ -56,6 +76,7 @@ enum Hook {
+ thread_local! {
+    /// Whether others see what the account plays, as last read or written.
+    static SHOWN: Flag<bool> = const { Flag::new(true) };
++   static OWNER: Flag<Option<u64>> = const { Flag::new(None) };
+    /// True while a setting change is in flight.
+    static IN_FLIGHT: Flag<bool> = const { Flag::new(false) };
+    /// Monotonic counter bumped on each write, paired with `SETTLING` so
+@@ -66,7 +87,7 @@ thread_local! {
+    static STATE: RefCell<Option<(Node, Mounted, Vec<Subscription>)>> = const { RefCell::new(None) };
+ }
+ 
+-fn button(shown: bool) -> Component {
++fn button(shown: bool, old: bool) -> Component {
+    let (label, style, shape) = if shown {
+       (
+          "Turn off game activity",
+@@ -74,10 +95,15 @@ fn button(shown: bool) -> Component {
+          GAMEPAD.to_owned(),
+       )
+    } else {
++      let (style, slash) = if old {
++         (ButtonStyle::Icon, RED_SLASH)
++      } else {
++         (ButtonStyle::Danger, SLASH)
++      };
+       (
+          "Turn on game activity",
+-         ButtonStyle::Danger,
+-         format!(r#"{GAP}<g mask="url(#gap)">{GAMEPAD}</g>{SLASH}"#),
++         style,
++         format!(r#"{GAP}<g mask="url(#gap)">{GAMEPAD}</g>{slash}"#),
+       )
+    };
+    Component::Button(Button {
+@@ -96,6 +122,7 @@ async fn refresh() {
+    if IN_FLIGHT.get() || SETTLING.get() {
+       return;
+    }
++   let account = current_user();
+    let Ok(rows) = sql(USER_SETTINGS.to_owned(), Vec::new()).await else {
+       return;
+    };
+@@ -103,9 +130,10 @@ async fn refresh() {
+       return;
+    };
+    // A press may have written while the cache was read.
+-   if IN_FLIGHT.get() || SETTLING.get() {
++   if IN_FLIGHT.get() || SETTLING.get() || current_user() != account {
+       return;
+    }
++   OWNER.set(account);
+    draw(
+       UserSettings::new(proto)
+          .shows_current_game()
+@@ -113,11 +141,26 @@ async fn refresh() {
+    );
+ }
+ 
++async fn set_game_activity(shown: bool) -> Result<(), String> {
++   let sent = send(Write {
++      method: WriteMethod::Patch,
++      path:   "/users/@me/settings".to_owned(),
++      body:   Some(format!(r#"{{"show_current_game":{shown}}}"#)),
++   })
++   .await
++   .map_err(|err| err.to_string())?;
++   if sent.status == 204 {
++      Ok(())
++   } else {
++      Err(sent.body)
++   }
++}
++
+ fn draw(shown: bool) {
+    SHOWN.set(shown);
+    STATE.with_borrow(|state| {
+       if let Some((node, ..)) = state {
+-         let _ = node.update(&button(shown));
++         let _ = node.update(&button(shown, Options::load().old_icon));
+       }
+    });
+ }
+@@ -127,23 +170,23 @@ struct GameActivityToggle;
+ #[sunbird_sdk::plugin(
+    grants: [discord_write, gateway],
+    description: "Adds a game activity button next to Mute button (Desktop)",
+-   version: "1.2.1",
++   version: "1.3.0",
+    author: "yeongaori",
+    platform: "desktop",
+-   // The first loader with the set-game-activity WIT function.
+-   min_sunbird: "2026.12.14.1516",
+    tags: Hook,
++   settings: Options,
+ )]
+ impl Plugin for GameActivityToggle {
+    async fn init() -> Result<(), String> {
+-      let node = Node::create(Hook::Press.into(), &button(true))?;
++      let node = Node::create(Hook::Press.into(), &button(true, false))?;
+       let mounted = mount(Slot::AccountActions.name(), &node)?;
+       let all = Filter {
+          channel: None,
+          guild:   None,
+          author:  None,
+       };
+-      // Builds without USER_SETTINGS_PROTO_UPDATE only catch outside changes at READY.
++      // Builds without USER_SETTINGS_PROTO_UPDATE only catch outside changes at
++      // READY.
+       let hooks = [Event::Ready, Event::UserSettingsProtoUpdate]
+          .into_iter()
+          .filter_map(|event| subscribe(Hook::Refresh.into(), event.name(), all).ok())
+@@ -157,13 +200,25 @@ impl Plugin for GameActivityToggle {
+       refresh().await;
+    }
+ 
++   async fn setting_changed(_key: OptionsKey, _options: Options) {
++      draw(SHOWN.get());
++   }
++
+    async fn account_switched(_user: u64) {
+       SETTLING.set(false);
+       refresh().await;
+    }
+ 
+    async fn ui_event(_tag: Hook, event: ui_handler::Event, _place: Place) {
+-      if !matches!(event, ui_handler::Event::Press) || IN_FLIGHT.replace(true) {
++      if !matches!(event, ui_handler::Event::Press) {
++         return;
++      }
++      if OWNER.get().is_some_and(|owner| current_user() != Some(owner)) {
++         SETTLING.set(false);
++         refresh().await;
++         return;
++      }
++      if IN_FLIGHT.replace(true) {
+          return;
+       }
+       let prev = SHOWN.get();
+@@ -178,7 +233,7 @@ impl Plugin for GameActivityToggle {
+          },
+          Err(err) => {
+             draw(prev);
+-            toast(&format!("Could not change game activity ({err})"));
++            toast(&format!("Couldn't change game activity ({err})"));
+             None
+          },
+       };
+diff --git a/plugins/silent-typing/src/lib.rs b/plugins/silent-typing/src/lib.rs
+index ec0aeb50..30fceb5a 100644
+--- a/plugins/silent-typing/src/lib.rs
++++ b/plugins/silent-typing/src/lib.rs
+@@ -90,13 +90,34 @@ struct Options {
+       default = true
+    )]
+    show_button:        bool,
++   #[setting(
++      key = "contextMenu",
++      title = "Row in the + menu",
++      description = "In the menu of the + beside the message box",
++      default = true
++   )]
++   show_row:           bool,
+    #[setting(
+       key = "chatIconLeftClickAction",
+       title = "What the button changes",
+-      description = "On Windows a right click always counts everywhere",
++      description = "What a left click does",
+       default = Click::Everywhere
+    )]
+    click:              Click,
++   #[setting(
++      key = "chatIconMiddleClickAction",
++      title = "Middle click on the button",
++      description = "Windows only",
++      default = OtherClick::Nothing
++   )]
++   middle_click:       OtherClick,
++   #[setting(
++      key = "chatIconRightClickAction",
++      title = "Right click on the button",
++      description = "Windows only",
++      default = OtherClick::Everywhere
++   )]
++   right_click:        OtherClick,
+    #[setting(
+       key = "defaultHidden",
+       title = "Hide typing everywhere",
+@@ -159,6 +180,17 @@ fn listed(list: &str, place: &Place) -> bool {
+ }
+ 
+ impl Options {
++   fn clicks_by_place(&self) -> bool {
++      [
++         Some(self.click),
++         self.middle_click.into(),
++         self.right_click.into(),
++      ]
++      .into_iter()
++      .flatten()
++      .any(|click| click != Click::Everywhere)
++   }
++
+    fn hides(&self, place: &Place) -> bool {
+       if self.default_hidden {
+          !listed(&self.disabled_locations, place)
+@@ -224,12 +256,35 @@ enum Click {
+    Server,
+ }
+ 
+-fn look(hidden: bool, click: Click) -> Component {
+-   let label = match (click, hidden) {
+-      (Click::Everywhere, true) => "Turn off silent typing",
+-      (Click::Everywhere, false) => "Turn on silent typing",
+-      (Click::Channel | Click::Server, true) => "Typing hidden",
+-      (Click::Channel | Click::Server, false) => "Typing visible",
++#[derive(Clone, Copy, sunbird_sdk::Choice)]
++enum OtherClick {
++   #[choice(value = "none", label = "Nothing")]
++   Nothing,
++   #[choice(value = "global", label = "Everywhere")]
++   Everywhere,
++   #[choice(value = "channel", label = "Only in this channel")]
++   Channel,
++   #[choice(value = "guild", label = "In this whole server")]
++   Server,
++}
++
++impl From<OtherClick> for Option<Click> {
++   fn from(click: OtherClick) -> Self {
++      match click {
++         OtherClick::Nothing => None,
++         OtherClick::Everywhere => Some(Click::Everywhere),
++         OtherClick::Channel => Some(Click::Channel),
++         OtherClick::Server => Some(Click::Server),
++      }
++   }
++}
++
++fn look(hidden: bool, by_place: bool) -> Component {
++   let label = match (by_place, hidden) {
++      (false, true) => "Turn off silent typing",
++      (false, false) => "Turn on silent typing",
++      (true, true) => "Typing hidden",
++      (true, false) => "Typing visible",
+    };
+    Component::Button(Button {
+       label:    label.to_owned(),
+@@ -248,6 +303,8 @@ struct Shown {
+ 
+ const HIDDEN: u32 = 0;
+ const VISIBLE: u32 = 1;
++const ROW: u32 = 2;
++const MENU: &str = "composer-menu";
+ 
+ const TYPES: u32 = 0;
+ const SEND: u32 = 1;
+@@ -283,12 +340,12 @@ fn looks(on: bool, options: &Options, clicked: &Clicked) -> Vec<(u32, Vec<String
+       .collect()
+ }
+ 
+-fn show(tag: u32, places: &[String], click: Click) -> Result<Shown, String> {
++fn show(tag: u32, places: &[String], by_place: bool) -> Result<Shown, String> {
+    let places = places
+       .iter()
+       .map(|name| take(name))
+       .collect::<Result<Vec<_>, _>>()?;
+-   let node = Node::create(tag, &look(tag == HIDDEN, click))?;
++   let node = Node::create(tag, &look(tag == HIDDEN, by_place))?;
+    let mounted = mount(Slot::ComposerActions.name(), &node)?;
+    Ok(Shown {
+       _node:    node,
+@@ -297,7 +354,48 @@ fn show(tag: u32, places: &[String], click: Click) -> Result<Shown, String> {
+    })
+ }
+ 
++fn row(on: bool) -> Component {
++   let label = if on {
++      "Turn off silent typing"
++   } else {
++      "Turn on silent typing"
++   };
++   Component::Button(Button {
++      label:    label.to_owned(),
++      icon:     None,
++      style:    ButtonStyle::Ghost,
++      active:   false,
++      disabled: false,
++   })
++}
++
++fn redraw_row(options: &Options) {
++   if !options.show_row {
++      MENU_ROW.take();
++      return;
++   }
++   let row = row(ON.get());
++   let drawn = MENU_ROW.with_borrow(|held| {
++      held
++         .as_ref()
++         .is_some_and(|(node, _)| node.update(&row).is_ok())
++   });
++   if drawn {
++      return;
++   }
++   match Node::create(ROW, &row).and_then(|node| Ok((mount(MENU, &node)?, node))) {
++      Ok((mounted, node)) => MENU_ROW.set(Some((node, mounted))),
++      Err(err) => {
++         write(
++            Level::Info,
++            &format!("no row in the + menu: {}", err.name()),
++         )
++      },
++   }
++}
++
+ fn redraw(options: &Options) {
++   redraw_row(options);
+    BUTTONS.take();
+    if !options.show_button
+       || !matches!(
+@@ -307,10 +405,10 @@ fn redraw(options: &Options) {
+    {
+       return;
+    }
+-   let on = ON.get();
++   let (on, by_place) = (ON.get(), options.clicks_by_place());
+    let shown = looks(on, options, &clicked(options))
+       .iter()
+-      .map(|(tag, places)| show(*tag, places, options.click))
++      .map(|(tag, places)| show(*tag, places, by_place))
+       .collect::<Result<Vec<_>, _>>()
+       .or_else(|err| {
+          write(
+@@ -322,7 +420,7 @@ fn redraw(options: &Options) {
+          } else {
+             VISIBLE
+          };
+-         show(tag, &[], options.click).map(|button| vec![button])
++         show(tag, &[], by_place).map(|button| vec![button])
+       });
+    match shown {
+       Ok(shown) => BUTTONS.set(shown),
+@@ -333,6 +431,7 @@ fn redraw(options: &Options) {
+ thread_local! {
+    static ON: Cell<bool> = const { Cell::new(true) };
+    static BUTTONS: RefCell<Vec<Shown>> = const { RefCell::new(Vec::new()) };
++   static MENU_ROW: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
+    static TYPING: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
+    static SENT: RefCell<BTreeMap<u64, u64>> = const { RefCell::new(BTreeMap::new()) };
+    static SENDS: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
+@@ -350,7 +449,7 @@ fn set(on: bool) {
+ type Clicked = BTreeMap<u64, bool>;
+ 
+ fn clicked(options: &Options) -> Clicked {
+-   if options.click == Click::Everywhere {
++   if !options.clicks_by_place() {
+       return Clicked::new();
+    }
+    storage::get(CHANNELS)
+@@ -364,8 +463,8 @@ fn clicked(options: &Options) -> Clicked {
+       .collect()
+ }
+ 
+-fn click_place(place: &Place, hidden: bool, options: &Options) {
+-   let server = place.guild.filter(|_| options.click == Click::Server);
++fn click_place(place: &Place, click: Click, hidden: bool, options: &Options) {
++   let server = place.guild.filter(|_| click == Click::Server);
+    let target = Place {
+       channel: place.channel.filter(|_| server.is_none()),
+       guild:   place.guild,
+@@ -433,13 +532,9 @@ fn mount_command() {
+       kind:        ParameterKind::Boolean,
+       required:    false,
+    };
+-   match declare(
+-      0,
+-      "silenttype",
+-      "Hide or show that you're typing",
+-      None,
+-      &[value],
+-   ) {
++   match declare(0, "silenttype", "Hide or show that you're typing", None, &[
++      value,
++   ]) {
+       Ok(command) => COMMAND.set(Some(command)),
+       Err(_) => write(Level::Warn, "no /silenttype command"),
+    }
+@@ -451,7 +546,7 @@ struct SilentTyping;
+    settings: Options,
+    grants: [discord_write, rewrite],
+    description: "Prevents Discord from sending typing indicators",
+-   version: "1.7.0",
++   version: "1.8.0",
+    author: "mantikafasi, TANK-49",
+ )]
+ impl Plugin for SilentTyping {
+@@ -515,7 +610,9 @@ impl Plugin for SilentTyping {
+       } else {
+          "Silent typing is off"
+       };
+-      let kept = clicked(&Options::load()).values().any(|&hidden| hidden != on);
++      let kept = clicked(&Options::load())
++         .values()
++         .any(|&hidden| hidden != on);
+       Outcome::Reply(if kept {
+          format!("{state}, except in chats you changed with the button")
+       } else {
+@@ -523,18 +620,22 @@ impl Plugin for SilentTyping {
+       })
+    }
+ 
+-   async fn ui_event(_tag: u32, event: ui_handler::Event, place: Place) {
+-      let right = match event {
+-         ui_handler::Event::Press => false,
+-         ui_handler::Event::Submit(click) if click == "right" => true,
+-         _ => return,
+-      };
++   async fn ui_event(tag: u32, event: ui_handler::Event, place: Place) {
+       let options = Options::load();
+-      if right || options.click == Click::Everywhere || place.channel.is_none() {
+-         set(!ON.get());
+-      } else {
+-         let hidden = hides(&place, &clicked(&options), &options);
+-         click_place(&place, !hidden, &options);
++      let click = match event {
++         ui_handler::Event::Press if tag == ROW => Some(Click::Everywhere),
++         ui_handler::Event::Press => Some(options.click),
++         ui_handler::Event::Submit(click) if click == "middle" => options.middle_click.into(),
++         ui_handler::Event::Submit(click) if click == "right" => options.right_click.into(),
++         _ => None,
++      };
++      match click {
++         None => {},
++         Some(click) if click != Click::Everywhere && place.channel.is_some() => {
++            let hidden = hides(&place, &clicked(&options), &options);
++            click_place(&place, click, !hidden, &options);
++         },
++         Some(_) => set(!ON.get()),
+       }
+    }
+ }
+diff --git a/plugins/voice-indicator/src/lib.rs b/plugins/voice-indicator/src/lib.rs
+index 59bb60ef..5739254b 100644
+--- a/plugins/voice-indicator/src/lib.rs
++++ b/plugins/voice-indicator/src/lib.rs
+@@ -106,6 +106,11 @@ const PLACE: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.name'), json_extr
+                      json_extract(CAST(m.v AS TEXT), '$.roles') FROM channels c LEFT JOIN guilds \
+                      g ON g.k = ?2 LEFT JOIN members m ON m.k = ?2 || ':' || ?3 WHERE c.k LIKE ?1 \
+                      LIMIT 1";
++const NAMES: &str = "SELECT u.k, coalesce(nullif(json_extract(CAST(m.v AS TEXT), '$.nick'), ''), \
++                     json_extract(CAST(u.v AS TEXT), '$.global_name'), json_extract(CAST(u.v AS \
++                     TEXT), '$.username')) FROM users u LEFT JOIN members m ON m.k = ?2 || ':' || \
++                     u.k WHERE u.k IN (SELECT printf('%020d', value) FROM json_each(?1))";
++const MOST_NAMES: usize = 13;
+ const ADMINISTRATOR: u64 = 1 << 3;
+ const VIEW_CHANNEL: u64 = 1 << 10;
+ const CONNECT: u64 = 1 << 20;
+@@ -145,6 +150,7 @@ struct Place {
+    seen:    bool,
+    joined:  bool,
+    read_at: u64,
++   people:  HashMap<u64, String>,
+ }
+ 
+ /// Phones draw no SVG, so they show these.
+@@ -172,6 +178,7 @@ struct State {
+    profile: Option<Decorator>,
+    action:  Option<Action>,
+    places:  HashMap<u64, Place>,
++   drawn:   HashMap<u64, Vec<u64>>,
+    desktop: bool,
+ }
+ 
+@@ -193,6 +200,26 @@ impl State {
+       }
+    }
+ 
++   fn refresh_rooms(&mut self, users: &[u64]) {
++      let now_in = users
++         .iter()
++         .filter_map(|&user| Some(call(user)?.channel))
++         .collect::<HashSet<_>>();
++      let mut changed = Vec::new();
++      self.drawn.retain(|&channel, people| {
++         let touched =
++            now_in.contains(&channel) || people.iter().any(|person| users.contains(person));
++         let same = !touched || room(channel) == *people;
++         if !same {
++            changed.append(people);
++         }
++         same
++      });
++      for user in changed {
++         self.invalidate(Some(user));
++      }
++   }
++
+    fn show(&mut self, place: Hook, enabled: bool) {
+       let (slot, decoration) = match place {
+          Hook::MemberList => (&mut self.members, Decoration::MemberName.name()),
+@@ -227,6 +254,51 @@ fn call(user: u64) -> Option<Call> {
+    })
+ }
+ 
++fn room(channel: u64) -> Vec<u64> {
++   storage::get(&format!("sunbird:voice-room:{channel}"))
++      .and_then(|people| Value::parse(&people))
++      .map(|people| people.items().iter().filter_map(Value::unsigned).collect())
++      .unwrap_or_default()
++}
++
++fn who(people: &[u64], names: &HashMap<u64, String>) -> Option<String> {
++   let mut lines = people
++      .iter()
++      .filter_map(|person| names.get(person))
++      .filter(|name| !name.is_empty())
++      .take(MOST_NAMES)
++      .cloned()
++      .collect::<Vec<_>>();
++   if lines.is_empty() {
++      return None;
++   }
++   let more = people.len() - lines.len();
++   if more > 0 {
++      lines.push(format!("and {more} more"));
++   }
++   Some(lines.join("\n"))
++}
++
++async fn names(people: &[u64], guild: Option<u64>) -> HashMap<u64, String> {
++   let server = guild
++      .map(|guild| format!("{guild:020}"))
++      .unwrap_or_default();
++   let rows = sql(NAMES.to_owned(), vec![format!("{people:?}"), server])
++      .await
++      .inspect_err(|err| write(Level::Warn, &format!("reading who is in voice: {err}")));
++   rows
++      .map(|rows| rows.rows)
++      .unwrap_or_default()
++      .iter()
++      .filter_map(|row| {
++         let [Cell::Text(id), Cell::Text(name)] = row.as_slice() else {
++            return None;
++         };
++         Some((id.parse().ok()?, name.clone()))
++      })
++      .collect()
++}
++
+ fn people(json: &Value) -> Vec<u64> {
+    let list = |key: &str| json.get(key).map(|list| list.items()).unwrap_or_default();
+    let mut users = id(json, "user_id").into_iter().collect::<Vec<_>>();
+@@ -279,6 +351,7 @@ async fn place(channel: u64, guild: Option<u64>) -> Option<Place> {
+       seen:    true,
+       joined:  true,
+       read_at: now(),
++      people:  HashMap::new(),
+    };
+    let Some(me) = current_user() else {
+       return Some(place);
+@@ -344,6 +417,7 @@ fn unread(known: Option<&Place>, now: u64) -> Place {
+          seen:    false,
+          joined:  false,
+          read_at: 0,
++         people:  HashMap::new(),
+       })
+    }
+ }
+@@ -353,7 +427,7 @@ struct VoiceIndicator;
+ #[sunbird_sdk::plugin(
+    grants: [gateway],
+    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
+-   version: "0.5.0",
++   version: "0.6.0",
+    author: "Renan Giuliasse, amaanq",
+    tags: Hook,
+    settings: Options,
+@@ -424,12 +498,13 @@ impl Plugin for VoiceIndicator {
+ 
+    async fn gateway_event(tag: Hook, payload: &Payload) {
+       let users = (tag == Hook::Voice).then(|| people(&payload.json()));
+-      STATE.with_borrow(|state| {
++      STATE.with_borrow_mut(|state| {
+          match users {
+             Some(users) => {
+-               for user in users {
++               for &user in &users {
+                   state.invalidate(Some(user));
+                }
++               state.refresh_rooms(&users);
+             },
+             None => state.invalidate(None),
+          }
+@@ -444,10 +519,18 @@ impl Plugin for VoiceIndicator {
+             .desktop
+             .then(|| state.places.get(&call.channel).cloned())
+       });
++      let people = if place.is_some() {
++         room(call.channel)
++      } else {
++         Vec::new()
++      };
+       if let Some(place) = &place
+-         && place
+-            .as_ref()
+-            .is_none_or(|place| now().saturating_sub(place.read_at) > FRESH_MS)
++         && place.as_ref().is_none_or(|place| {
++            now().saturating_sub(place.read_at) > FRESH_MS
++               || people
++                  .iter()
++                  .any(|person| !place.people.contains_key(person))
++         })
+       {
+          defer(tag.into(), id);
+       }
+@@ -466,8 +549,16 @@ impl Plugin for VoiceIndicator {
+          (Look::Speaker, "\u{1F50A}")
+       };
+       let (text, uri) = match place {
+-         Some(Place { name, .. }) if name.is_empty() => ("In Voice Chat".to_owned(), link(call)),
+-         Some(Place { name, .. }) => (format!("In Voice Chat\n{name}"), link(call)),
++         Some(place) => {
++            let text = ["In Voice Chat".to_owned(), place.name]
++               .into_iter()
++               .filter(|line| !line.is_empty())
++               .chain(who(&people, &place.people))
++               .collect::<Vec<_>>()
++               .join("\n");
++            STATE.with_borrow_mut(|state| state.drawn.insert(call.channel, people));
++            (text, link(call))
++         },
+          None => (mark.to_owned(), PNGS[look as usize].clone()),
+       };
+       Some(Rendered {
+@@ -488,11 +579,18 @@ impl Plugin for VoiceIndicator {
+       let Some(call) = call(user) else {
+          return;
+       };
++      let people = room(call.channel);
+       let known = STATE.with_borrow_mut(|state| {
+          state.places.get_mut(&call.channel).is_some_and(|place| {
+-            let fresh = now().saturating_sub(place.read_at) <= FRESH_MS;
++            let fresh = now().saturating_sub(place.read_at) <= FRESH_MS
++               && people
++                  .iter()
++                  .all(|person| place.people.contains_key(person));
+             if !fresh {
+                place.read_at = now();
++               for &person in &people {
++                  place.people.entry(person).or_default();
++               }
+             }
+             fresh
+          })
+@@ -501,16 +599,26 @@ impl Plugin for VoiceIndicator {
+          return;
+       }
+       let account = current_user();
+-      let place = place(call.channel, call.guild).await;
++      let mut place = place(call.channel, call.guild).await;
++      if let Some(place) = place.as_mut().filter(|place| place.seen) {
++         place.people = names(&people, call.guild).await;
++      }
+       if current_user() != account {
+          return;
+       }
+       STATE.with_borrow_mut(|state| {
+-         let place = place.unwrap_or_else(|| unread(state.places.get(&call.channel), now()));
++         let mut place = place.unwrap_or_else(|| unread(state.places.get(&call.channel), now()));
++         for &person in &people {
++            place.people.entry(person).or_default();
++         }
+          let shown = |place: &Place| (place.name.clone(), place.seen, place.joined);
+          let before = state.places.insert(call.channel, place.clone());
+          if before.as_ref().map(shown) != Some(shown(&place)) {
+             state.invalidate(None);
++         } else if before.is_some_and(|before| before.people != place.people) {
++            for &person in &people {
++               state.invalidate(Some(person));
++            }
+          }
+       });
+    }
+@@ -518,6 +626,7 @@ impl Plugin for VoiceIndicator {
+    async fn account_switched(_user: u64) {
+       STATE.with_borrow_mut(|state| {
+          state.places.clear();
++         state.drawn.clear();
+          state.invalidate(None);
+       });
+    }

@@ -5,10 +5,11 @@ use plumecord_settings_ui::model::{PluginView, Snapshot, ToggleRow, ToggleState,
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::convert::{Chosen, Skip, Specs, bundled, convert};
+use crate::convert::{Chosen, Skip, Specs, bundled, convert, loses_nothing, plain};
 use crate::locate::Kind;
 use crate::read::{Plugin, Setup};
-use crate::reasons::{elsewhere, is_internal, reason};
+use crate::reasons::{TRANSLATE_KEY, elsewhere, is_internal, reason};
+use crate::store::and_list;
 
 pub const LOGGER: &str = "MessageLogger";
 pub const ENHANCED: &str = "MessageLoggerEnhanced";
@@ -18,7 +19,7 @@ const TITLES: [&str; 10] = [
     "Turned on",
     "Built into Discord",
     "Turned off",
-    "Coming in a later update",
+    "Not here yet",
     "Not in Plumecord",
     "Left as they are",
     "Settings not carried over",
@@ -36,7 +37,8 @@ const SETTINGS: usize = 7;
 const CORE: usize = 8;
 const THEMES: usize = 9;
 
-const LATER_NOTE: &str = "Plumecord asks you about each one when it arrives";
+const OWN_PARTS: &str = "needs for itself";
+const LATER_NOTE: &str = "If one of them comes, Plumecord asks you";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
@@ -75,6 +77,18 @@ pub struct Plan {
     pub settings: BTreeMap<String, BTreeMap<String, Chosen>>,
     pub pending: Pending,
     pub report: Vec<Section>,
+}
+
+impl Plan {
+    #[must_use]
+    pub fn leaves_some(&self) -> bool {
+        let left = [LATER, MISSING, LEFT, SETTINGS, THEMES].map(|at| TITLES[at]);
+        self.report
+            .iter()
+            .filter(|section| left.contains(&section.title))
+            .flat_map(|section| &section.lines)
+            .any(|line| !line.ends_with(OWN_PARTS))
+    }
 }
 
 fn label(title: &str, originals: &[&str]) -> String {
@@ -199,19 +213,24 @@ impl Draft<'_> {
         present: &[&str],
         supplier: &str,
     ) {
-        if let Some(note) = elsewhere(supplier).filter(|_| self.on(supplier)) {
+        let on = self.on(supplier);
+        if let Some(note) = elsewhere(supplier).filter(|_| on) {
             self.lines[SETTINGS].push(note.to_owned());
         }
+        let mut unknown = Vec::new();
         let rules = toggle.import.get(supplier);
         for (key, value) in spread(&self.setup.plugins[supplier].settings, rules) {
             let rule = rules.and_then(|rules| rules.get(&key));
             let Some(receiver) = module.receiver(toggle, rule) else {
                 continue;
             };
+            if !on && rule.is_some_and(|rule| rule.toggle.is_some()) {
+                continue;
+            }
             if rule.is_some_and(Rule::switches) {
                 let row = rows.iter().find(|row| row.id == receiver.id.as_str());
                 if let Some(row) = row
-                    && self.on(supplier)
+                    && on
                     && value.as_bool() == Some(true)
                 {
                     self.offer(module, receiver, row, &[supplier], false);
@@ -219,18 +238,33 @@ impl Draft<'_> {
                 continue;
             }
             let backing = receiver.backing(module);
+            if let Some(to) = rule.and_then(|rule| rule.off.get(&plain(value))) {
+                let settings = self.plan.settings.entry(backing.to_owned()).or_default();
+                settings.insert(to.clone(), Chosen::Switch(false));
+                continue;
+            }
             match carry(rule, value, backing, self.specs) {
                 Ok((to, chosen)) => {
                     let settings = self.plan.settings.entry(backing.to_owned()).or_default();
                     keep(settings, rule, &key, to, chosen);
                 }
-                Err(skip) => self.lines[SETTINGS].push(format!("{supplier} {key}: {skip}")),
+                Err(_) if !on || loses_nothing(rule, value) => {}
+                Err(Skip::NoSetting) => unknown.push(words(&key)),
+                Err(skip) => {
+                    self.lines[SETTINGS].push(format!("{supplier}, {}: {skip}", words(&key)));
+                }
             }
         }
+        if !unknown.is_empty() {
+            self.lines[SETTINGS].push(format!(
+                "{supplier}: Plumecord has no setting for {}",
+                and_list(&unknown)
+            ));
+        }
         for other in present.iter().filter(|name| **name != supplier) {
-            for key in self.setup.plugins[*other].settings.keys() {
+            if self.on(other) && !self.setup.plugins[*other].settings.is_empty() {
                 self.lines[SETTINGS].push(format!(
-                    "{other} {key}: merged into {}, {supplier}'s settings were used",
+                    "{other}: merged into {}, {supplier}'s settings were used",
                     toggle.title
                 ));
             }
@@ -252,33 +286,40 @@ impl Draft<'_> {
             }
         }
         if internal > 0 {
-            let blocks = if internal == 1 { "block" } else { "blocks" };
+            let parts = if internal == 1 { "part" } else { "parts" };
             self.lines[MISSING].push(format!(
-                "{internal} Vencord building {blocks}, Plumecord has its own"
+                "{internal} {parts} {} {OWN_PARTS}",
+                self.setup.kind.name()
             ));
         }
         for withheld in &self.setup.withheld {
-            let key = withheld.plugin.as_ref().map_or_else(
+            let owner = withheld.plugin.as_ref();
+            if owner.is_some_and(|name| self.setup.plugins.get(name).is_some_and(|it| !it.on)) {
+                continue;
+            }
+            let key = owner.map_or_else(
                 || withheld.key.clone(),
-                |plugin| format!("{plugin} {}", withheld.key),
+                |plugin| format!("{plugin}, {}", words(&withheld.key)),
             );
-            self.lines[SETTINGS].push(format!("{key}: {}", Skip::Secret));
+            let why = if owner.is_some_and(|name| name == "Translate") {
+                TRANSLATE_KEY.to_owned()
+            } else {
+                Skip::Secret.to_string()
+            };
+            self.lines[SETTINGS].push(format!("{key}: {why}"));
         }
     }
 
     fn core(&mut self) {
         let setup = self.setup;
-        if setup.auto_update.is_some() {
+        if setup.auto_update == Some(false) {
             self.lines[CORE].push(
-                "Automatic updates are not imported, Plumecord keeps its own update setting"
+                "Automatic updates stay as they are in Plumecord, you can turn them off under Updates"
                     .to_owned(),
             );
         }
         if !setup.other_core.is_empty() {
-            self.lines[CORE].push(format!(
-                "No Plumecord equivalent: {}",
-                setup.other_core.join(", ")
-            ));
+            self.lines[CORE].push(format!("Not taken over: {}", setup.other_core.join(", ")));
         }
         if setup.themes > 0 {
             self.lines[THEMES]
@@ -288,6 +329,33 @@ impl Draft<'_> {
             self.lines[THEMES].push("QuickCSS is not imported".to_owned());
         }
     }
+}
+
+fn words(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let mut shown = String::new();
+    for (at, &c) in chars.iter().enumerate() {
+        if c == '.' {
+            shown.push_str(", ");
+            continue;
+        }
+        let before = at.checked_sub(1).map(|at| chars[at]);
+        let next = chars.get(at + 1);
+        if c.is_ascii_uppercase()
+            && before.is_some_and(|before| {
+                before.is_ascii_lowercase()
+                    || before.is_ascii_uppercase() && next.is_some_and(char::is_ascii_lowercase)
+            })
+        {
+            shown.push(' ');
+        }
+        if before.is_none_or(|before| before == '.') {
+            shown.push(c.to_ascii_uppercase());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 #[must_use]

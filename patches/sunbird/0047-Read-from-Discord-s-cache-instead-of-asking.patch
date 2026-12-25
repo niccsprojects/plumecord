@@ -1,0 +1,2135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Read from Discord's cache instead of asking
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |  21 +-
+ crates/plugin-harness/src/cache.rs            |   7 +-
+ crates/plugin-harness/src/discord.rs          | 194 +++++++---
+ crates/plugin-harness/src/recorder.rs         |   1 -
+ .../tests/plugins/gif_shuffle.rs              |  24 ++
+ .../tests/plugins/member_count.rs             |   6 +-
+ .../tests/plugins/no_blocked_messages.rs      | 254 +++++++++++++
+ .../tests/plugins/session_notifier.rs         |   3 +-
+ crates/runtime/src/favorites.rs               |  35 +-
+ plugins/Cargo.lock                            |  72 ++--
+ plugins/Cargo.toml                            |   5 +-
+ plugins/member-count/Cargo.toml               |   1 -
+ plugins/member-count/src/lib.rs               | 142 ++++----
+ plugins/no-blocked-messages/Cargo.toml        |   1 +
+ plugins/no-blocked-messages/src/lib.rs        | 344 ++++--------------
+ plugins/session-notifier/Cargo.toml           |   2 +-
+ plugins/session-notifier/src/lib.rs           |   6 +-
+ plugins/valid-user/Cargo.toml                 |   3 +-
+ plugins/valid-user/src/lib.rs                 |  79 ++--
+ 19 files changed, 721 insertions(+), 479 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 72d586e6..4a199c92 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -120,8 +120,6 @@ pub enum Api {
+    },
+    /// The runtime's own read of the account's favorite GIFs.
+    FavoriteGifs,
+-   /// A read of the account's servers with their member counts.
+-   ServerCounts,
+    /// A message's flags edited to hide its embeds, or to show them again.
+    SuppressEmbeds {
+       channel:    u64,
+@@ -588,18 +586,23 @@ struct ListOp {
+ 
+ #[derive(Serialize)]
+ struct MemberListUpdate {
+-   guild_id: String,
+-   id:       &'static str,
+-   groups:   [ListGroup; 2],
+-   ops:      [ListOp; 1],
++   guild_id:     String,
++   id:           &'static str,
++   groups:       [ListGroup; 2],
++   ops:          [ListOp; 1],
++   member_count: u64,
++   online_count: u64,
+ }
+ 
+ impl MemberListUpdate {
+    fn new(server: u64, list: &'static str, online: u64, synced: bool) -> Self {
++      let (member_count, online_count) = RECORDER.discord(|discord| discord.counts(server));
+       Self {
++         member_count,
++         online_count,
+          guild_id: server.to_string(),
+-         id:       list,
+-         groups:   [
++         id: list,
++         groups: [
+             ListGroup {
+                id:    "online",
+                count: online,
+@@ -609,7 +612,7 @@ impl MemberListUpdate {
+                count: 1000,
+             },
+          ],
+-         ops:      [ListOp {
++         ops: [ListOp {
+             op: if synced { "SYNC" } else { "UPDATE" },
+          }],
+       }
+diff --git a/crates/plugin-harness/src/cache.rs b/crates/plugin-harness/src/cache.rs
+index 0af5d4c4..440d44f7 100644
+--- a/crates/plugin-harness/src/cache.rs
++++ b/crates/plugin-harness/src/cache.rs
+@@ -213,14 +213,17 @@ pub struct GuildSettings {
+ /// `GET /users/@me/relationships` do not.
+ #[derive(Serialize, Deserialize)]
+ pub struct Relationship {
+-   pub id:   String,
++   pub id:           String,
+    #[serde(rename = "type")]
+-   pub kind: u8,
++   pub kind:         u8,
++   #[serde(skip_serializing_if = "Option::is_none")]
++   pub user_ignored: Option<bool>,
+ }
+ 
+ /// The `user_settings_proto` row holding the account's
+ /// `PreloadedUserSettings` protobuf.
+ pub const PRELOADED: &str = "settings.preloaded";
++pub const FRECENCY: &str = "settings.frecency";
+ 
+ #[derive(Serialize, Deserialize)]
+ pub struct User {
+diff --git a/crates/plugin-harness/src/discord.rs b/crates/plugin-harness/src/discord.rs
+index c7d12467..3a125099 100644
+--- a/crates/plugin-harness/src/discord.rs
++++ b/crates/plugin-harness/src/discord.rs
+@@ -36,8 +36,12 @@ struct Channel {
+    kind:       u8,
+    recipients: Vec<u64>,
+    /// The newest message's id.
+-   last:       Option<u64>,
+-   cached:     Cached,
++   last:     Option<u64>,
++   opted_in: bool,
++   listed:   Option<u64>,
++   cached:   Cached,
++   icon:     Option<String>,
++   parent:   Option<u64>,
+ }
+ 
+ /// How the cache keeps a channel next to what Discord knows of it.
+@@ -112,20 +116,15 @@ pub struct Discord {
+    /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
+    pub(crate) cached: BTreeMap<String, Vec<u8>>,
+    last_said: u64,
++   /// The users the account blocks.
++   blocked:   Vec<u64>,
++   stored:    Vec<(String, String, Vec<u8>)>,
+    go_live:   GoLive,
+ 
+    /// Server folders in the account's settings, in sidebar order.
+    pub folders: Vec<u64>,
+ }
+ 
+-/// A server as `GET /users/@me/guilds?with_counts=true` lists one.
+-#[derive(Serialize)]
+-struct Counted {
+-   id:                         String,
+-   approximate_member_count:   u64,
+-   approximate_presence_count: u64,
+-}
+-
+ /// The one switch in the account's settings the harness keeps.
+ pub const SHOW_CURRENT_GAME: &str = "status.show_current_game";
+ pub const DISABLE_STREAM_PREVIEWS: &str = "voice_and_video.disable_stream_previews";
+@@ -244,6 +243,14 @@ impl Discord {
+       self.online.push(user);
+    }
+ 
++   pub fn counts(&self, server: u64) -> (u64, u64) {
++      self
++         .servers
++         .iter()
++         .find(|(id, _)| *id == server)
++         .map_or((0, 0), |(_, server)| server.counts)
++   }
++
+    pub fn block(&mut self, user: u64) {
+       self.blocked.push(user);
+    }
+@@ -304,22 +311,6 @@ impl Discord {
+       }
+    }
+ 
+-   /// What `GET /users/@me/guilds?with_counts=true` answers.
+-   pub fn counted_reply(&self) -> Vec<u8> {
+-      let servers = self
+-         .servers
+-         .iter()
+-         .map(|(id, server)| {
+-            Counted {
+-               id:                         id.to_string(),
+-               approximate_member_count:   server.counts.0,
+-               approximate_presence_count: server.counts.1,
+-            }
+-         })
+-         .collect::<Vec<Counted>>();
+-      serde_json::to_vec(&servers).unwrap_or_default()
+-   }
+-
+    pub fn favorite(&mut self, url: &str) {
+       self.favorites.push(url.to_owned());
+    }
+@@ -360,14 +351,7 @@ impl Discord {
+       serde_json::to_vec(&sessions).unwrap_or_default()
+    }
+ 
+-   /// What `GET /users/@me/settings-proto/2` answers: the account's
+-   /// `FrecencyUserSettings` in base64, with its favorite GIFs.
+-   pub fn favorites_reply(&self) -> Vec<u8> {
+-      #[derive(Serialize)]
+-      struct Settings {
+-         settings: String,
+-      }
+-
++   fn frecency(&self) -> Vec<u8> {
+       let gifs = self
+          .favorites
+          .iter()
+@@ -377,8 +361,17 @@ impl Discord {
+             field(1, &[field(1, url.as_bytes()), field(2, &gif)].concat())
+          })
+          .collect::<Vec<u8>>();
++      field(2, &gifs)
++   }
++
++   pub fn favorites_reply(&self) -> Vec<u8> {
++      #[derive(Serialize)]
++      struct Settings {
++         settings: String,
++      }
++
+       let settings = Settings {
+-         settings: STANDARD.encode(field(2, &gifs)),
++         settings: STANDARD.encode(self.frecency()),
+       };
+       serde_json::to_vec(&settings).unwrap_or_default()
+    }
+@@ -445,6 +438,13 @@ impl Discord {
+          bot:          false,
+          premium_type: 2,
+       })?];
++      let last = |list: &[(u64, String)], user: u64| {
++         list
++            .iter()
++            .rev()
++            .find(|(known, _)| *known == user)
++            .map(|(_, text)| text.clone())
++      };
+       for (key, json) in &self.cached {
+          rows.push(Row(Table::Messages, key.clone(), json.clone()));
+       }
+@@ -470,7 +470,8 @@ impl Discord {
+                id:          id.to_string(),
+                permissions: "1024".to_owned(),
+             }],
+-            member_count: u32::try_from(server.members.len()).unwrap_or(u32::MAX),
++            member_count: u32::try_from(server.counts.0.max(server.members.len() as u64))
++               .unwrap_or(u32::MAX),
+             joined_at_ms: 0,
+          })?);
+          for (user, member) in &server.members {
+@@ -498,7 +499,7 @@ impl Discord {
+          let listed = if channel.cached == Cached::Stale {
+             channel.last.map(|last| last - 1)
+          } else {
+-            channel.last
++            channel.listed.or(channel.last)
+          };
+          rows.push(Row::new(Table::Channels, key, &cache::Channel {
+             id:              id.to_string(),
+@@ -512,6 +513,7 @@ impl Discord {
+             flags:           0,
+             position:        0,
+             last_message_id: listed.map(|last| last.to_string()),
++            parent_id:       channel.parent.map(|parent| parent.to_string()),
+             recipient_ids:   channel.recipients.iter().map(u64::to_string).collect(),
+          })?);
+          if let Some(last) = channel.last.filter(|_| channel.cached != Cached::Unopened) {
+@@ -565,16 +567,26 @@ impl Discord {
+             )?);
+          }
+       }
+-      for friend in &self.online {
++      let friends = self.online.iter().map(|friend| (friend, 1));
++      let blocked = self.blocked.iter().map(|user| (user, 2));
++      for (user, kind) in friends.chain(blocked) {
+          rows.push(Row::new(
+             Table::Relationships,
+-            cache::key(*friend),
++            cache::key(*user),
+             &cache::Relationship {
+-               id:   friend.to_string(),
+-               kind: 1,
++               id: user.to_string(),
++               kind,
++               user_ignored: None,
+             },
+          )?);
+       }
++      if !self.favorites.is_empty() {
++         rows.push(Row(
++            Table::Settings,
++            cache::FRECENCY.to_owned(),
++            self.frecency(),
++         ));
++      }
+       if !self.folders.is_empty() {
+          #[derive(Serialize)]
+          struct Folder {
+@@ -693,12 +705,38 @@ impl Discord {
+       }
+    }
+ 
++   pub fn put_under(&mut self, id: u64, parent: u64) {
++      if let Some(channel) = self.channel_mut(id) {
++         channel.parent = Some(parent);
++      }
++   }
++
+    pub fn mute_channel(&mut self, id: u64) {
+       if let Some(channel) = self.channel_mut(id) {
+          channel.muted = true;
+       }
+    }
+ 
++   pub fn opt_in_server(&mut self, id: u64) {
++      if let Some(server) = self.server(id) {
++         server.opt_in = true;
++      }
++   }
++
++   pub fn opt_into(&mut self, id: u64) {
++      if let Some(channel) = self.channel_mut(id) {
++         channel.opted_in = true;
++      }
++   }
++
++   pub fn post_after_hydration(&mut self, id: u64) {
++      let listed = self.last_said.max(FIRST_SAID - 1);
++      self.post(id, 0);
++      if let Some(channel) = self.channel_mut(id) {
++         channel.listed.get_or_insert(listed);
++      }
++   }
++
+    pub fn unopen_channel(&mut self, id: u64) {
+       if let Some(channel) = self.channel_mut(id) {
+          channel.cached = Cached::Unopened;
+@@ -781,3 +819,77 @@ impl Discord {
+ /// Message ids count up from here, clear of [`FIRST`]'s: the snowflake of 2026's first
+ /// millisecond, since the arm64 clients draw decorations only on ids past 32 bits.
+ const FIRST_SAID: u64 = 347_155_200_000 << 22;
++
++const OPT_IN_CHANNELS_ON: u64 = 1 << 14;
++const OPT_IN_ENABLED: u64 = 1 << 12;
++
++/// A user as the gateway and the API send one.
++#[derive(Serialize)]
++struct Person<'discord> {
++   id:            String,
++   username:      String,
++   discriminator: &'static str,
++   global_name:   Option<&'discord str>,
++   avatar:        Option<&'static str>,
++   bot:           bool,
++   flags:         u32,
++   public_flags:  u32,
++   premium_type:  u32,
++}
++
++/// The account's block of a user, as the API lists it and the gateway
++/// announces it.
++#[derive(Serialize)]
++struct Blocking<'discord> {
++   id:           String,
++   r#type:       u8,
++   nickname:     Option<&'static str>,
++   user:         Person<'discord>,
++   user_ignored: bool,
++}
++
++impl Discord {
++   fn blocking(&self, user: u64) -> Blocking<'_> {
++      Blocking {
++         id: user.to_string(),
++         r#type: 2,
++         nickname: None,
++         user: self.person(user),
++         user_ignored: false,
++      }
++   }
++
++   /// What `GET /users/@me/relationships` answers.
++   #[must_use]
++   pub fn relationships_reply(&self) -> Vec<u8> {
++      let blocked = self
++         .blocked
++         .iter()
++         .map(|user| self.blocking(*user))
++         .collect::<Vec<Blocking<'_>>>();
++      serde_json::to_vec(&blocked).unwrap_or_default()
++   }
++
++   pub fn guild_of(&self, channel: u64) -> Option<String> {
++      self
++         .servers
++         .iter()
++         .find(|(_, server)| server.channels.contains(&channel))
++         .map(|(id, _)| id.to_string())
++   }
++
++   fn person(&self, user: u64) -> Person<'_> {
++      let shown = self.shown_as.iter().rev().find(|(known, _)| *known == user);
++      Person {
++         id:            user.to_string(),
++         username:      username(user),
++         discriminator: "0",
++         global_name:   shown.map(|(_, name)| name.as_str()),
++         avatar:        None,
++         bot:           false,
++         flags:         0,
++         public_flags:  0,
++         premium_type:  0,
++      }
++   }
++}
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 554dae83..292c44f8 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -769,7 +769,6 @@ impl Platform for Recorder {
+       // What the fake Discord answers itself.
+       let read = match request {
+          Api::FavoriteGifs => Some(self.with(|state| state.discord.favorites_reply())),
+-         Api::ServerCounts => Some(self.with(|state| state.discord.counted_reply())),
+          Api::Sessions => Some(self.with(|state| state.discord.sessions_reply())),
+          Api::Relationships => Some(self.with(|state| state.discord.relationships_reply())),
+          _ => None,
+diff --git a/crates/plugin-harness/tests/plugins/gif_shuffle.rs b/crates/plugin-harness/tests/plugins/gif_shuffle.rs
+index 625c6834..1f2816dd 100644
+--- a/crates/plugin-harness/tests/plugins/gif_shuffle.rs
++++ b/crates/plugin-harness/tests/plugins/gif_shuffle.rs
+@@ -21,6 +21,30 @@ scenario!(sends_the_only_favorite, |app| {
+    assert_eq!(app.toasts(), [""; 0]);
+ });
+ 
++scenario!(cached_favorites_need_no_request, |app| {
++   app.favorite_gif(GIF);
++   app.reply(Api::FavoriteGifs, 500);
++   let channel = app.dm().open();
++   let send = Api::SendMessage {
++      channel: channel.id(),
++      content: GIF.to_owned(),
++   };
++   app.reply(send.clone(), 200);
++
++   app.button(MountSlot::GifPicker).press();
++
++   assert_eq!(app.requests(), [send]);
++});
++
++scenario!(asks_discord_when_the_cache_has_none, |app| {
++   app.reply(Api::FavoriteGifs, 500);
++   let _channel = app.dm().open();
++
++   app.button(MountSlot::GifPicker).press();
++
++   assert_eq!(app.requests(), [Api::FavoriteGifs]);
++});
++
+ scenario!(says_when_there_are_no_favorites, |app| {
+    let _channel = app.dm().open();
+ 
+diff --git a/crates/plugin-harness/tests/plugins/member_count.rs b/crates/plugin-harness/tests/plugins/member_count.rs
+index 9c10afd4..0837c44b 100644
+--- a/crates/plugin-harness/tests/plugins/member_count.rs
++++ b/crates/plugin-harness/tests/plugins/member_count.rs
+@@ -1,3 +1,5 @@
++use std::time::Duration;
++
+ use phoenix_runtime::Decoration;
+ use plugin_harness::{
+    App,
+@@ -15,15 +17,16 @@ fn tooltip(app: &App, server: u64) -> Vec<String> {
+ scenario!(draws_who_is_online_and_how_many_members, |app| {
+    let server = app.server().population(12_345, 678);
+    let empty = app.server();
++   app.member_list(server.id(), "everyone", 678, false);
+ 
+    assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
+-   assert_eq!(tooltip(app, empty.id()), ["0  0"]);
+    assert_eq!(tooltip(app, empty.id()), ["?  0"]);
+ });
+ 
+ scenario!(groups_digits_the_way_the_language_does, |app| {
+    app.language("de");
+    let server = app.server().population(12_345, 678);
++   app.member_list(server.id(), "everyone", 678, false);
+ 
+    assert_eq!(tooltip(app, server.id()), ["678  12.345"]);
+ });
+@@ -129,7 +132,6 @@ scenario!(another_servers_list_leaves_the_open_channel_alone, |app| {
+    let _ = server.channel().open();
+    app.member_list(other.id(), "everyone", 4, true);
+ 
+-   assert_eq!(header(app, server.id()), ["678 12,345"]);
+    assert_eq!(header(app, server.id()), ["? 12,345"]);
+    assert_eq!(header(app, other.id()), ["5 50"]);
+ });
+diff --git a/crates/plugin-harness/tests/plugins/no_blocked_messages.rs b/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
+index 79f3a9bb..8a222524 100644
+--- a/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
++++ b/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
+@@ -1,9 +1,45 @@
+ use plugin_harness::{
++   Api,
++   App,
+    Change,
+    Event,
+    Message,
+    scenario,
+ };
++use serde_json::json;
++
++fn hides(app: &App, user: u64) -> bool {
++   app.receive(Event::MessageCreate, &Message::new(900).by(user))
++      .is_none()
++}
++
++scenario!(
++   knows_blocked_and_ignored_people_from_discords_cache,
++   |app| {
++      app.reply(Api::Relationships, 500);
++      let (blocked, ignored, friend) = (app.user().id(), app.user().id(), app.user().id());
++      for (user, row) in [
++         (blocked, json!({ "id": blocked.to_string(), "type": 2 })),
++         (
++            ignored,
++            json!({ "id": ignored.to_string(), "type": 0, "user_ignored": true }),
++         ),
++         (friend, json!({ "id": friend.to_string(), "type": 1 })),
++      ] {
++         app.store("relationships", &format!("{user:020}"), &row);
++      }
++      app.restart();
++
++      assert!(hides(app, blocked) && hides(app, ignored) && !hides(app, friend));
++      app.change(Change::Forgiven { user: blocked });
++      app.change(Change::Blocked { user: friend });
++      assert!(!hides(app, blocked) && hides(app, friend));
++      app.setting("applyToIgnored").switch(false);
++      assert!(!hides(app, ignored));
++      assert_eq!(app.requests(), [], "Discord is never asked");
++   }
++);
++
+ scenario!(learns_who_is_blocked_once_the_window_names_the_account, |app| {
+    let blocked = app.user().id();
+    app.store(
+@@ -17,6 +53,67 @@ scenario!(learns_who_is_blocked_once_the_window_names_the_account, |app| {
+    assert!(hides(app, blocked));
+ });
+ 
++scenario!(a_new_session_brings_changes_from_other_devices, |app| {
++   let (before, after) = (app.user().id(), app.user().id());
++   app.change(Change::Blocked { user: before });
++   assert!(hides(app, before) && !hides(app, after));
++
++   let ready = |me: u64| {
++      json!({
++         "user": { "id": me.to_string() },
++         "relationships": [{ "id": after.to_string(), "user_id": after.to_string(), "type": 2 }],
++      })
++   };
++   app.event("READY", &ready(app.me() + 1));
++   assert!(
++      hides(app, before) && !hides(app, after),
++      "another account's session"
++   );
++   app.event("READY", &ready(app.me()));
++   assert!(!hides(app, before) && hides(app, after));
++   app.event(
++      "READY",
++      &json!({ "user": { "id": app.me().to_string() }, "relationships": [] }),
++   );
++   assert!(hides(app, after), "an empty list says nothing");
++});
++
++scenario!(another_account_has_its_own_blocked_people, |app| {
++   let (here, there) = (app.user().id(), app.user().id());
++   app.change(Change::Blocked { user: here });
++   app.behind(|| {
++      assert!(!hides(app, here), "the other account blocked nobody");
++      app.change(Change::Blocked { user: there });
++      app.change(Change::Forgiven { user: here });
++   });
++   assert!(hides(app, here), "still blocked on the account in front");
++   assert!(!hides(app, there), "blocked on the other account only");
++});
++
++scenario!(right_after_a_switch_the_last_accounts_list_hides_nobody, |app| {
++   let user = app.user().id();
++   app.change(Change::Blocked { user });
++   assert!(hides(app, user));
++   app.accounts(app.me() + 1, true);
++   assert!(!hides(app, user), "the new account blocked nobody");
++});
++
++scenario!(another_account_keeps_cached_messages_of_a_blocked_user, |app| {
++   let user = app.user().id();
++   app.store(
++      "messages",
++      &format!("{:020}:{:020}", 1, 930),
++      &Message::new(930).by(user),
++   );
++   app.events_of(0);
++   app.change(Change::Blocked { user });
++
++   app.events_of(1);
++   assert!(app.edited().is_none(), "the other account blocked nobody");
++   app.events_of(0);
++   let dropped = app.edited().expect("the account in front drops it");
++   assert_eq!(dropped.id(), Some(930));
++});
+ 
+ scenario!(keeps_a_blocked_user_out_until_unblocked, |app| {
+    let user = app.user().id();
+@@ -40,6 +137,163 @@ scenario!(keeps_an_ignored_user_out_unless_switched_off, |app| {
+    assert!(app.receive(Event::MessageCreate, &message).is_some());
+ });
+ 
++scenario!(an_update_that_does_not_say_ignored_keeps_them_out, |app| {
++   let user = app.user().id();
++   app.change(Change::Ignored { user });
++
++   app.event(
++      "RELATIONSHIP_UPDATE",
++      &json!({ "id": user.to_string(), "type": 0, "nickname": "her" }),
++   );
++
++   let message = Message::new(900).by(user);
++   assert!(app.receive(Event::MessageCreate, &message).is_none());
++});
++
++scenario!(automod_messages_of_a_blocked_user_stay_in_the_cache, |app| {
++   let user = app.user().id();
++   let mut notice = serde_json::to_value(Message::new(930).by(user)).unwrap();
++   notice["type"] = 24.into();
++   app.store("messages", &format!("{:020}:{:020}", 1, 930), &notice);
++
++   app.change(Change::Blocked { user });
++   assert!(app.edited().is_none());
++
++   app.setting("allowAutoModMessages").switch(false);
++   assert!(app.edited().is_some());
++});
++
++
++scenario!(a_busy_plugin_still_keeps_them_out, |app| {
++   let (blocked, other) = (app.user().id(), app.user().id());
++   app.change(Change::Blocked { user: blocked });
++   let passes = |user: u64| {
++      let busy = app.busy();
++      busy.lets_through("MESSAGE_CREATE", &Message::new(900).by(user))
++   };
++   assert!(!passes(blocked) && passes(other));
++
++});
++
++scenario!(the_engine_hides_by_the_plugins_rule, |app| {
++   let by = |user: u64, kind: u64, bot: bool| {
++      json!({
++         "id": "950", "channel_id": "1", "type": kind, "content": "a word",
++         "author": { "id": user.to_string(), "username": "somebody", "bot": bot },
++      })
++   };
++   let with = |mut message: serde_json::Value, key: &str, value: serde_json::Value| {
++      message[key] = value;
++      message
++   };
++   let user = |id: u64| json!({ "user": { "id": id.to_string(), "username": "somebody" } });
++   let (blocked, ignored, spared, other) = (
++      app.user().id(),
++      app.user().id(),
++      app.user().id(),
++      app.user().id(),
++   );
++   for user in [blocked, spared] {
++      app.change(Change::Blocked { user });
++   }
++   app.change(Change::Ignored { user: ignored });
++   app.setting("overrideUsers").text(&spared.to_string());
++
++   for (replies, keep_automod, ignores) in [
++      (false, true, true),
++      (true, true, true),
++      (false, false, true),
++      (false, true, false),
++   ] {
++      app.setting("hideBlockedUserReplies").switch(replies);
++      app.setting("allowAutoModMessages").switch(keep_automod);
++      app.setting("applyToIgnored").switch(ignores);
++      for (case, message, hidden) in [
++         ("by a stranger", by(other, 0, false), false),
++         ("by somebody blocked", by(blocked, 0, false), true),
++         ("by somebody ignored", by(ignored, 0, false), ignores),
++         ("by an exception", by(spared, 0, false), false),
++         ("by a blocked bot", by(blocked, 0, true), true),
++         (
++            "AutoMod about somebody",
++            by(blocked, 24, false),
++            !keep_automod,
++         ),
++         ("AutoMod about a stranger", by(other, 24, false), false),
++         (
++            "a reply to somebody blocked",
++            with(
++               by(other, 19, false),
++               "referenced_message",
++               by(blocked, 0, false),
++            ),
++            replies,
++         ),
++         (
++            "a bot's reply to somebody blocked",
++            with(
++               by(other, 19, true),
++               "referenced_message",
++               by(blocked, 0, false),
++            ),
++            true,
++         ),
++         (
++            "a bot's reply to an exception",
++            with(
++               by(other, 19, true),
++               "referenced_message",
++               by(spared, 0, false),
++            ),
++            false,
++         ),
++         (
++            "a reply to a deleted message",
++            with(by(other, 19, true), "referenced_message", json!(null)),
++            false,
++         ),
++         (
++            "a command by somebody blocked",
++            with(by(other, 20, true), "interaction_metadata", user(blocked)),
++            true,
++         ),
++         (
++            "a command in the older form",
++            with(by(other, 20, true), "interaction", user(blocked)),
++            true,
++         ),
++         (
++            "a stranger's command",
++            with(by(other, 20, true), "interaction_metadata", user(other)),
++            false,
++         ),
++      ] {
++         let settings =
++            format!("{case}, replies {replies}, AutoMod {keep_automod}, ignored {ignores}");
++         let plugin = !app.lets_through("MESSAGE_CREATE", &message);
++         let busy = app.busy();
++         let engine = !busy.lets_through("MESSAGE_CREATE", &message);
++         drop(busy);
++         assert_eq!(
++            (plugin, engine),
++            (hidden, hidden),
++            "plugin and engine, {settings}"
++         );
++      }
++   }
++});
++
++scenario!(exceptions_are_left_to_discord, |app| {
++   let (one, other) = (app.user().id(), app.user().id());
++   app.change(Change::Blocked { user: one });
++   app.change(Change::Blocked { user: other });
++   app.setting("overrideUsers").text(&format!("1, {one}"));
++   assert!(!hides(app, one) && hides(app, other));
++
++   app.setting("defaultHideUsers").switch(false);
++   assert!(hides(app, one) && !hides(app, other));
++});
++
+ scenario!(hides_an_edit_from_a_blocked_user, |app| {
+    let user = app.user().id();
+    app.change(Change::Blocked { user });
+diff --git a/crates/plugin-harness/tests/plugins/session_notifier.rs b/crates/plugin-harness/tests/plugins/session_notifier.rs
+index e91c65ea..1f929bca 100644
+--- a/crates/plugin-harness/tests/plugins/session_notifier.rs
++++ b/crates/plugin-harness/tests/plugins/session_notifier.rs
+@@ -1,3 +1,5 @@
++use std::time::Duration;
++
+ use plugin_harness::{
+    App,
+    Device,
+@@ -11,7 +13,6 @@ const BERLIN: Device = Device {
+ };
+ 
+ /// The devices the plugin has announced, checking once more first. It
+-/// checks as it starts, then every 20 minutes.
+ fn announced(app: &App) -> Vec<String> {
+    app.restart();
+    app.banners()
+diff --git a/crates/runtime/src/favorites.rs b/crates/runtime/src/favorites.rs
+index 30137cb9..9e39e18f 100644
+--- a/crates/runtime/src/favorites.rs
++++ b/crates/runtime/src/favorites.rs
+@@ -1,10 +1,10 @@
+-//! The signed-in account's favorite GIFs, read from Discord's settings API.
+-
+ use base64::{
+    Engine,
+    engine::general_purpose::STANDARD,
+ };
+ 
++use crate::store;
++
+ /// A GIF in the signed-in account's favorites.
+ #[derive(Debug)]
+ pub struct FavoriteGif {
+@@ -35,8 +35,33 @@ struct Settings {
+ }
+ 
+ /// The signed-in account's favorite GIFs, in the order its picker shows them.
+-/// Discord's API answers with what a star in the picker saved a moment ago.
++/// One starred a moment ago may not be in Discord's cache yet.
+ pub fn favorite_gifs() -> Result<Vec<FavoriteGif>, FavoritesError> {
++   let mut gifs = match cached() {
++      Some(gifs) => gifs,
++      None => fetched()?,
++   };
++   gifs.sort_by_key(|gif| gif.order);
++   Ok(gifs)
++}
++
++fn cached() -> Option<Vec<FavoriteGif>> {
++   decode_favorite_gifs(frecency).filter(|gifs| !gifs.is_empty())
++   settings_proto(&crate::state()?.files_dir(), "settings.frecency")
++}
++
++pub(crate) const PRELOADED: &str = "settings.preloaded";
++
++pub(crate) fn settings_proto(files: &Path, key: &str) -> Option<Vec<u8>> {
++   const SETTINGS: &str = "SELECT v FROM user_settings_proto WHERE k = ?";
++   let rows = store::query(&store::database(files).ok()?, SETTINGS, &[key.to_owned()]).ok()?;
++   match rows.rows.into_iter().next()?.into_iter().next()? {
++      store::Cell::Blob(settings) => Some(settings),
++      _ => None,
++   }
++}
++
++fn fetched() -> Result<Vec<FavoriteGif>, FavoritesError> {
+    let platform = crate::platform().ok_or(FavoritesError::NoSession)?;
+    let response = platform
+       .discord("GET", "/users/@me/settings-proto/2", Vec::new(), Vec::new())
+@@ -55,9 +80,7 @@ pub fn favorite_gifs() -> Result<Vec<FavoriteGif>, FavoritesError> {
+    let frecency = STANDARD
+       .decode(settings.settings)
+       .map_err(|_| FavoritesError::Unreadable)?;
+-   let mut gifs = decode_favorite_gifs(&frecency).ok_or(FavoritesError::Unreadable)?;
+-   gifs.sort_by_key(|gif| gif.order);
+-   Ok(gifs)
++   decode_favorite_gifs(&frecency).ok_or(FavoritesError::Unreadable)
+ }
+ 
+ /// One field of a protobuf message, by its wire type.
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 1ac83ef1..df1ad208 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -17,7 +17,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "always-super"
+-version = "1.0.1"
++version = "1.0.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -63,7 +63,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+ 
+ [[package]]
+ name = "block-keywords"
+-version = "1.0.5"
++version = "1.1.1"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -161,7 +161,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "dearrow"
+-version = "0.3.1"
++version = "0.4.1"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -194,6 +194,13 @@ dependencies = [
+  "sunbird-sdk",
+ ]
+ 
++[[package]]
++name = "emoji-replace"
++version = "0.1.0"
++dependencies = [
++ "sunbird-sdk",
++]
++
+ [[package]]
+ name = "emoji-spam"
+ version = "1.0.0"
+@@ -214,13 +221,6 @@ dependencies = [
+  "sunbird-sdk",
+ ]
+ 
+-[[package]]
+-name = "fake-profile-themes"
+-version = "1.0.0"
+-dependencies = [
+- "sunbird-sdk",
+-]
+-
+ [[package]]
+ name = "favorite-anything"
+ version = "0.4.2"
+@@ -231,7 +231,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "fix-embeds"
+-version = "1.4.3"
++version = "1.3.1"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -392,7 +392,6 @@ dependencies = [
+ 
+ [[package]]
+ name = "member-count"
+-version = "1.3.0"
+ version = "1.6.0"
+ dependencies = [
+  "sunbird-sdk",
+@@ -471,6 +470,7 @@ dependencies = [
+ name = "no-blocked-messages"
+ version = "1.4.1"
+ dependencies = [
++ "plumecord-sdk",
+  "sunbird-sdk",
+ ]
+ 
+@@ -530,6 +530,14 @@ dependencies = [
+  "sunbird-sdk",
+ ]
+ 
++[[package]]
++name = "plumecord-sdk"
++version = "0.1.0"
++
++[[package]]
++name = "plumecord-vencord"
++version = "0.1.0"
++
+ [[package]]
+ name = "prettyplease"
+ version = "0.3.0"
+@@ -565,7 +573,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "quick-delete"
+-version = "2.0.0"
++version = "1.0.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -636,9 +644,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde"
+-version = "1.0.230"
++version = "1.0.229"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
++checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+ dependencies = [
+  "serde_core",
+  "serde_derive",
+@@ -646,18 +654,18 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_core"
+-version = "1.0.230"
++version = "1.0.229"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
++checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+ dependencies = [
+  "serde_derive",
+ ]
+ 
+ [[package]]
+ name = "serde_derive"
+-version = "1.0.230"
++version = "1.0.229"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
++checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+@@ -666,9 +674,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.157"
++version = "1.0.154"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
++checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+ dependencies = [
+  "itoa",
+  "memchr",
+@@ -686,14 +694,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "session-notifier"
+-version = "1.0.0"
+-dependencies = [
+- "sunbird-sdk",
+-]
+-
+-[[package]]
+-name = "shortcut-screenshare"
+-version = "1.0.0"
++version = "1.1.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -714,14 +715,14 @@ dependencies = [
+ 
+ [[package]]
+ name = "silent-message-toggle"
+-version = "1.1.1"
++version = "1.3.1"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+ 
+ [[package]]
+ name = "silent-typing"
+-version = "1.3.1"
++version = "1.7.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -735,7 +736,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "spotify-tweaks"
+-version = "0.3.0"
++version = "0.2.1"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -797,7 +798,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "text-replace"
+-version = "0.3.1"
++version = "0.4.1"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -806,6 +807,7 @@ dependencies = [
+ name = "translate"
+ version = "0.4.0"
+ dependencies = [
++ "plumecord-vencord",
+  "sunbird-sdk",
+ ]
+ 
+@@ -813,6 +815,7 @@ dependencies = [
+ name = "typing-indicator"
+ version = "1.0.0"
+ dependencies = [
++ "plumecord-sdk",
+  "sunbird-sdk",
+ ]
+ 
+@@ -838,8 +841,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "valid-user"
+-version = "1.1.1"
++version = "1.2.0"
+ dependencies = [
++ "plumecord-sdk",
+  "sunbird-sdk",
+ ]
+ 
+diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
+index fc804607..d2feb61d 100644
+--- a/plugins/Cargo.toml
++++ b/plugins/Cargo.toml
+@@ -23,10 +23,10 @@ members  = [
+   "desktop-themes",
+   "disable-call-idle",
+   "double-click-voice-channel",
++  "emoji-replace",
+   "edit-users",
+   "emoji-spam",
+   "example",
+-  "fake-profile-themes",
+   "favorite-anything",
+   "fix-embeds",
+   "font-changer",
+@@ -70,7 +70,6 @@ members  = [
+   "send-timestamps",
+   "server-list-indicators",
+   "session-notifier",
+-  "shortcut-screenshare",
+   "show-me-your-name",
+   "show-timeout-duration",
+   "silent-message-toggle",
+@@ -97,6 +96,8 @@ edition = "2024"
+ publish = false
+ 
+ [workspace.dependencies]
++plumecord-sdk = { path = "../../../crates/plumecord-sdk" }
++plumecord-vencord = { path = "../../../crates/plumecord-vencord" }
+ sunbird-sdk = { path = "../crates/sdk" }
+ 
+ [profile.release]
+diff --git a/plugins/member-count/Cargo.toml b/plugins/member-count/Cargo.toml
+index 915ac971..4a9f320a 100644
+--- a/plugins/member-count/Cargo.toml
++++ b/plugins/member-count/Cargo.toml
+@@ -1,6 +1,5 @@
+ [package]
+ name              = "member-count"
+-version           = "1.3.0"
+ version           = "1.6.0"
+ edition.workspace = true
+ publish.workspace = true
+diff --git a/plugins/member-count/src/lib.rs b/plugins/member-count/src/lib.rs
+index a60a06c2..7ba4e8c0 100644
+--- a/plugins/member-count/src/lib.rs
++++ b/plugins/member-count/src/lib.rs
+@@ -7,7 +7,6 @@ use std::{
+ };
+ 
+ use sunbird::plugin::{
+-   discord::get,
+    gateway::{
+       Filter,
+       Payload,
+@@ -23,7 +22,6 @@ use sunbird::plugin::{
+       Kind as JsonKind,
+       Value as Json,
+    },
+-   json::Value,
+    log::{
+       Level,
+       write,
+@@ -119,10 +117,8 @@ const SEPARATORS: [(&str, char); 23] = [
+    ("vi", '.'),
+ ];
+ 
+-/// How long the counts are kept before a tooltip asks for them again.
+ const FRESH_MS: u64 = 5 * 60_000;
+-/// The most servers `/users/@me/guilds` returns at once.
+-const PAGE: usize = 200;
++const MEMBERS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.member_count') FROM guilds";
+ 
+ #[derive(sunbird_sdk::FromJson)]
+ struct Group {
+@@ -138,10 +134,12 @@ struct Op {
+ 
+ #[derive(sunbird_sdk::FromJson)]
+ struct ListUpdate {
+-   id:     String,
+-   groups: Vec<Group>,
++   id:           String,
++   groups:       Vec<Group>,
+    #[json(default)]
+-   ops:    Vec<Op>,
++   ops:          Vec<Op>,
++   member_count: Option<u64>,
++   online_count: Option<u64>,
+ }
+ 
+ #[derive(Default)]
+@@ -181,10 +179,8 @@ struct Counts {
+ 
+ struct State {
+    counts:     HashMap<u64, Counts>,
+-   /// When `counts` came, 0 before they have.
+-   fetched_at: u64,
+-   /// Whether a fetch is running, so tooltips opening meanwhile start none.
+-   fetching:   bool,
++   read_at:    u64,
++   reading:    bool,
+    separator:  Option<char>,
+    tooltip:    Option<Decorator>,
+    header:     Option<Decorator>,
+@@ -199,8 +195,8 @@ struct State {
+ thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State {
+       counts:     HashMap::new(),
+-      fetched_at: 0,
+-      fetching:   false,
++      read_at:    0,
++      reading:    false,
+       separator:  None,
+       tooltip:    None,
+       header:     None,
+@@ -213,8 +209,10 @@ thread_local! {
+    });
+ }
+ 
+-fn number_of(record: &Value, key: &str) -> Option<u64> {
+-   record.get(key).and_then(|value| value.unsigned())
++impl State {
++   fn reads(&self) -> bool {
++      self.read_at == 0 || now().saturating_sub(self.read_at) > FRESH_MS
++   }
+ }
+ 
+ fn grouped(n: u64, separator: char) -> String {
+@@ -348,8 +346,7 @@ fn place() -> Result<(), String> {
+       }
+    }
+    listen_to_calls();
+-   let lists =
+-      on(MEMBER_LIST) && on(CHANNEL_ONLINE) && STATE.with_borrow(|state| state.header.is_some());
++   let lists = STATE.with_borrow(|state| state.header.is_some() || state.tooltip.is_some());
+    if !lists {
+       STATE.with_borrow_mut(|state| {
+          state.lists_hook = None;
+@@ -651,11 +648,21 @@ async fn take_list(payload: &Payload) {
+    let Some(list) = ListUpdate::from_json(payload.json()) else {
+       return;
+    };
++   let counted = STATE.with_borrow_mut(|state| {
++      let counts = state.counts.entry(guild).or_default();
++      let before = (counts.members, counts.online);
++      counts.members = list.member_count.or(counts.members);
++      counts.online = list.online_count.or(counts.online);
++      before != (counts.members, counts.online)
++   });
+    if list
+       .groups
+       .first()
+       .is_none_or(|group| group.id == "unknown")
+    {
++      if counted {
++         redraw(guild);
++      }
+       return;
+    }
+    let online = list
+@@ -675,15 +682,36 @@ async fn take_list(payload: &Payload) {
+       changed |=
+          STATE.with_borrow_mut(|state| state.channels.insert(channel, open.clone()) != Some(open));
+    }
+-   if changed {
+-      STATE.with_borrow(|state| {
+-         if let Some(header) = &state.header {
+-            header.invalidate(Some(guild));
+-         }
+-      });
++   if changed || counted {
++      redraw(guild);
+    }
+ }
+ 
++fn redraw(guild: u64) {
++   STATE.with_borrow(|state| {
++      for decorator in state.tooltip.iter().chain(&state.header) {
++         decorator.invalidate(Some(guild));
++      }
++   });
++}
++
++async fn read() -> Result<(), String> {
++   if STATE.with_borrow(|state| state.separator.is_none()) {
++      localize().await;
++   }
++   let found = sql(MEMBERS.to_owned(), Vec::new()).await?;
++   STATE.with_borrow_mut(|state| {
++      for row in &found.rows {
++         if let [Cell::Text(guild), Cell::Integer(members)] = row.as_slice()
++            && let Ok(guild) = guild.parse::<u64>()
++         {
++            state.counts.entry(guild).or_default().members = u64::try_from(*members).ok();
++         }
++      }
++   });
++   Ok(())
++}
++
+ /// The account's language, for the thousands separator.
+ async fn localize() {
+    let settings = sql(USER_SETTINGS.to_owned(), Vec::new()).await.ok();
+@@ -705,59 +733,27 @@ async fn localize() {
+    STATE.with_borrow_mut(|state| state.separator = Some(separator));
+ }
+ 
+-/// Every server's counts from `/users/@me/guilds`, one request per
+-/// [`PAGE`] servers, so the first tooltip draws both counts together and the
+-/// rest draw at once.
+-async fn fetch() -> Result<(), String> {
+-   if STATE.with_borrow(|state| state.separator.is_none()) {
+-      localize().await;
+-   }
+-   let mut counts = HashMap::new();
+-   let mut after = String::new();
+-   loop {
+-      let res = get(format!("/users/@me/guilds?with_counts=true&limit={PAGE}{after}"))
+-         .await
+-         .map_err(|err| err.name().to_owned())?;
+-      if res.status != 200 {
+-         return Err(format!("HTTP {}", res.status));
+-      }
+-      let page = Value::parse(&res.body).ok_or("guild list is not JSON")?.items();
+-      let mut last = None;
+-      for guild in &page {
+-         let Some(id) = guild.get("id").and_then(|id| id.text()) else {
+-            continue;
+-         };
+-         let Ok(id) = id.parse::<u64>() else {
+-            continue;
+-         };
+-         counts.insert(id, Counts {
+-            members: number_of(guild, "approximate_member_count"),
+-            online:  number_of(guild, "approximate_presence_count"),
+-         });
+-         last = Some(id);
+-      }
+-      match last {
+-         Some(last) if page.len() == PAGE => after = format!("&after={last}"),
+-         _ => break,
+-      }
++fn finished(done: Result<(), String>) {
++   if let Err(err) = done {
++      write(Level::Warn, &format!("member-count: {err}"));
+    }
+    STATE.with_borrow_mut(|state| {
+-      state.counts = counts;
+-      state.fetched_at = now();
++      state.read_at = now();
++      state.reading = false;
++   });
++   STATE.with_borrow(|state| {
+       for decorator in state.tooltip.iter().chain(&state.header) {
+          decorator.invalidate(None);
+       }
+    });
+-   Ok(())
+ }
+ 
+ struct MemberCount;
+ 
+ #[sunbird_sdk::plugin(
+    platform: "desktop",
+-   grants: [discord_read, gateway],
++   grants: [gateway],
+    description: "Shows how many members a server has, and how many are online, above the member list and in its tooltip in the server list",
+-   version: "1.3.0",
+    version: "1.6.0",
+    author: "acasamit",
+    tags: Hook,
+@@ -804,13 +800,13 @@ impl Plugin for MemberCount {
+    }
+ 
+    fn render(tag: Hook, id: u64) -> Option<Rendered> {
+-      let stale = STATE.with_borrow_mut(|state| {
+-         let stale = !state.fetching && now().saturating_sub(state.fetched_at) > FRESH_MS;
+-         state.fetching |= stale;
+-         stale
++      let due = STATE.with_borrow_mut(|state| {
++         let due = !state.reading && state.reads();
++         state.reading |= due;
++         due
+       });
+-      if stale {
+-         defer(Hook::Tooltip.into(), id);
++      if due {
++         defer(tag.into(), id);
+       }
+       let header = matches!(tag, Hook::Header);
+       let unsure = header
+@@ -829,15 +825,11 @@ impl Plugin for MemberCount {
+       row(id, online, !header)
+    }
+ 
+-   async fn deferred(_tag: Hook, _id: u64) {
+-      if let Err(err) = fetch().await {
+-         write(Level::Warn, &format!("member-count: {err}"));
+-      }
+-      STATE.with_borrow_mut(|state| state.fetching = false);
+    async fn deferred(tag: Hook, id: u64) {
+       if matches!(tag, Hook::Access) {
+          look_up(id).await;
+          return;
+       }
++      finished(read().await);
+    }
+ }
+diff --git a/plugins/no-blocked-messages/Cargo.toml b/plugins/no-blocked-messages/Cargo.toml
+index ba7f00db..5e5169ce 100644
+--- a/plugins/no-blocked-messages/Cargo.toml
++++ b/plugins/no-blocked-messages/Cargo.toml
+@@ -8,4 +8,5 @@ publish.workspace = true
+ crate-type = [ "cdylib" ]
+ 
+ [dependencies]
++plumecord-sdk = { workspace = true }
+ sunbird-sdk = { workspace = true }
+diff --git a/plugins/no-blocked-messages/src/lib.rs b/plugins/no-blocked-messages/src/lib.rs
+index 8bf3337f..0a3cd2a2 100644
+--- a/plugins/no-blocked-messages/src/lib.rs
++++ b/plugins/no-blocked-messages/src/lib.rs
+@@ -1,6 +1,11 @@
+ use std::cell::RefCell;
+ 
+ use exports::sunbird::plugin::rewrite_handler;
++use plumecord_sdk::{
++   Relationship,
++   Relationships,
++   in_front,
++};
+ use sunbird::plugin::{
+    discord::{
+       Interceptor,
+@@ -14,9 +19,11 @@ use sunbird::plugin::{
+       Filter,
+       Payload,
+       Subscription,
+-      subscribe,
+    },
+-   host::now,
++   host::{
++      current_user,
++      now,
++   },
+    json::Value,
+    log::{
+       Level,
+@@ -37,6 +44,8 @@ use sunbird_sdk::{
+    Event,
+ };
+ 
++plumecord_sdk::relationships!(crate::sunbird::plugin);
++
+ #[derive(sunbird_sdk::Settings)]
+ struct Options {
+    #[setting(
+@@ -94,39 +103,26 @@ impl Options {
+ enum Hook {
+    MessageCreate,
+    MessageUpdate,
+-   RelationshipAdd,
+-   RelationshipUpdate,
+-   RelationshipRemove,
+-   RelationshipsGet,
++   Relationships,
+    MessagesGet,
+ }
+ 
+-const REL_BLOCKED: u64 = 2;
+-const CACHE_KEY: &str = "relationships";
++const OLD_COPY: &str = "relationships";
+ const AUTOMOD: u64 = 24;
+ const TOP_UP_PAGES: usize = 3;
+ const TOP_UP_BUDGET_MS: u64 = 2500;
+-const RETRY_MS: u64 = 5_000;
+-const RETRY_MAX_MS: u64 = 300_000;
+ 
+ thread_local! {
+-   static STATE: RefCell<State> = RefCell::new(State::new());
++   static KNOWN: RefCell<Relationships> = const { RefCell::new(Relationships::new()) };
+    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+ }
+ 
+-#[derive(sunbird_sdk::ToJson)]
+-struct Cache {
+-   blocked: Vec<String>,
+-   ignored: Vec<String>,
+-#[derive(Clone, Copy)]
+-struct Retry {
+-   at:    u64,
+-   delay: u64,
+ fn should_hide(message: &Value) -> bool {
+    let options = Options::load();
+    if options.keep_automod && message.get("type").and_then(|kind| kind.unsigned()) == Some(AUTOMOD)
+    {
++      return false;
+    }
+    let bot = message
+       .get("author")
+@@ -146,113 +142,39 @@ fn should_hide(message: &Value) -> bool {
+          "author",
+       ),
+    ];
++   KNOWN.with_borrow(|known| {
+       known.knows(current_user())
+          && people
+             .into_iter()
+             .flatten()
+             .any(|user| known.get(user).is_some_and(|one| options.hides(one)))
++   })
+ }
+ 
+-struct State {
+-   blocked: Vec<String>,
+-   ignored: Vec<String>,
+-   retry:   Option<Retry>,
++/// Every user whose messages are hidden now.
++fn hidden() -> Vec<u64> {
+    let options = Options::load();
++   KNOWN.with_borrow(|known| {
++      known
++         .iter()
+          .filter(|one| options.hides(one))
++         .map(|one| one.user)
++         .collect()
++   })
+ }
+ 
+-impl State {
+-   fn new() -> State {
+-      State {
+-         blocked: Vec::new(),
+-         ignored: Vec::new(),
+-         retry:   None,
+-      }
+-   }
+-
+-   fn should_hide(&self, user_id: Option<&str>) -> bool {
+-      let Some(user_id) = user_id else {
+-         return false;
+-      };
+-      self.blocked.iter().any(|id| id == user_id)
+-         || (Options::load().apply_to_ignored && self.ignored.iter().any(|id| id == user_id))
+-   }
+-
+-   /// Every user whose messages are hidden now.
+-   fn hidden(&self) -> Vec<String> {
+-      let mut ids = self.blocked.clone();
+-      if Options::load().apply_to_ignored {
+-         ids.extend(self.ignored.iter().cloned());
+-      }
+-      ids
+-   }
+-
+-   fn apply_relationship(&mut self, rel: &Value) {
+-      let Some(id) = relationship_id(rel) else {
+-         return;
+-      };
+-      let blocked = rel.get("type").and_then(|v| v.unsigned()) == Some(REL_BLOCKED);
+-      self.blocked.retain(|existing| existing != &id);
+-      if blocked {
+-         self.blocked.push(id.clone());
+-      }
+-      let ignored = rel
+-         .get("user_ignored")
+-         .and_then(|v| v.boolean())
+-         .unwrap_or(false);
+-      self.ignored.retain(|existing| existing != &id);
+-      if ignored {
+-         self.ignored.push(id);
+-      }
+-   }
+-
+-   fn remove_relationship(&mut self, rel: &Value) {
+-      let Some(id) = relationship_id(rel) else {
+-         return;
+-      };
+-      self.blocked.retain(|existing| existing != &id);
+-      self.ignored.retain(|existing| existing != &id);
+-   }
+-
+-   fn replace_from_list(&mut self, list: &[Value]) {
+-      self.retry = None;
+-      self.blocked.clear();
+-      self.ignored.clear();
+-      for rel in list {
+-         self.apply_relationship(rel);
+-      }
+-      let _ = storage::set(
+-         CACHE_KEY,
+-         &Cache {
+-            blocked: self.blocked.clone(),
+-            ignored: self.ignored.clone(),
+-         }
+-         .to_json(),
+-      );
++async fn learn() -> Result<(), String> {
++   if KNOWN.with_borrow(|known| known.knows(current_user())) {
++      return Ok(());
+    }
++   relationships::load(&KNOWN).await
++}
+ 
+-   fn read_cache(&mut self) {
+-      let Some(cached) = storage::get(CACHE_KEY) else {
+-         return;
+-      };
+-      let Some(cached) = Value::parse(&cached) else {
+-         return;
+-      };
+-      if let Some(blocked) = cached.get("blocked") {
+-         for id in blocked.items() {
+-            if let Some(id) = id.text() {
+-               self.blocked.push(id);
+-            }
+-         }
+-      }
+-      if let Some(ignored) = cached.get("ignored") {
+-         for id in ignored.items() {
+-            if let Some(id) = id.text() {
+-               self.ignored.push(id);
+-            }
+-         }
+-      }
++async fn learn_and_purge() {
++   if let Err(err) = learn().await {
++      write(Level::Warn, &format!("reading relationships: {err}"));
+    }
++   purge(hidden()).await;
+ }
+ 
+ fn snowflake_str(value: &Value) -> Option<String> {
+@@ -262,23 +184,12 @@ fn snowflake_str(value: &Value) -> Option<String> {
+    value.unsigned().map(|id| id.to_string())
+ }
+ 
+-fn relationship_id(rel: &Value) -> Option<String> {
+-   snowflake_str(&rel.get("id")?).or_else(|| {
+-      rel.get("user")
+-         .and_then(|user| user.get("id"))
+-         .and_then(|id| snowflake_str(&id))
+-   })
+-}
+-
+ fn text_id(text: &str) -> Option<String> {
+    Value::parse(text).and_then(|v| v.get("id").and_then(|id| snowflake_str(&id)))
+ }
+ 
+ fn raw_visible(raw: &[String]) -> Vec<String> {
+    raw.iter()
+-      .filter(|text| {
+-         !STATE.with(|state| state.borrow().should_hide(text_author_id(text).as_deref()))
+-      })
+       .filter(|text| !Value::parse(text).is_some_and(|message| should_hide(&message)))
+       .cloned()
+       .collect()
+@@ -287,9 +198,6 @@ fn raw_visible(raw: &[String]) -> Vec<String> {
+ fn visible(list: &[Value]) -> Vec<String> {
+    list
+       .iter()
+-      .filter(|message| {
+-         !STATE.with(|state| state.borrow().should_hide(author_id(message).as_deref()))
+-      })
+       .filter(|message| !should_hide(message))
+       .map(|message| message.to_text())
+       .collect()
+@@ -314,97 +222,25 @@ fn query_value(query: &[(String, String)], key: &str) -> Option<String> {
+       .map(|(_, value)| value.clone())
+ }
+ 
+-/// Relationships as Phoenix stores them. Ignoring someone who is not a friend
+-/// leaves a type 0 entry that READY carries but `/users/@me/relationships`
+-/// leaves out, so the API alone never sees most ignored users.
+-async fn stored_relationships() -> Vec<Value> {
+-   let rows = match sql(
+-      "SELECT CAST(v AS TEXT) FROM relationships".to_owned(),
+-      Vec::new(),
+-   )
+-   .await
+-   {
+-      Ok(rows) => rows,
+-      Err(err) => {
+-         write(
+-            Level::Warn,
+-            &format!("reading Phoenix's relationships: {err}"),
+-         );
+-         return Vec::new();
+-      },
+-   };
+-   rows
+-      .rows
+-      .into_iter()
+-      .filter_map(|row| {
+-         match row.into_iter().next()? {
+-            Cell::Text(text) => Value::parse(&text),
+-            Cell::Blob(bytes) => Value::parse(&String::from_utf8(bytes).ok()?),
+-            _ => None,
+-         }
+-      })
+-      .collect()
+-}
+-
+-/// Replaces the state with `fetched` plus the stored relationships it lacks.
+-async fn replace_relationships(fetched: Vec<Value>) {
+-   let mut list = fetched;
+-   for rel in stored_relationships().await {
+-      let id = relationship_id(&rel);
+-      if id.is_some() && !list.iter().any(|known| relationship_id(known) == id) {
+-         list.push(rel);
+-      }
+-   }
+-   STATE.with_borrow_mut(|state| state.replace_from_list(&list));
+-}
+-
+-async fn load_relationships() -> Result<(), String> {
+-   let fetched = async {
+-      let response = sunbird::plugin::discord::get("/users/@me/relationships".to_owned()).await?;
+-      if !(200..300).contains(&response.status) {
+-         return Err(format!("relationships HTTP {}", response.status));
+-      }
+-      let Some(data) = Value::parse(&response.body) else {
+-         return Err("relationships JSON".to_owned());
+-      };
+-      if data.kind() != sunbird::plugin::json::Kind::Array {
+-         return Err("relationships is not a JSON array".to_owned());
+-      }
+-      Ok(data.items())
+-   }
+-   .await;
+-   match fetched {
+-      Ok(list) => {
+-         replace_relationships(list).await;
+-         Ok(())
+-      },
+-      Err(err) => {
+-         // Phoenix's store still knows them before the session is up.
+-         let stored = stored_relationships().await;
+-         if !stored.is_empty() {
+-            STATE.with_borrow_mut(|state| {
+-               let retry = state.retry;
+-               state.replace_from_list(&stored);
+-               state.retry = retry;
+-            });
+-         }
+-         Err(err)
+-      },
+-   }
+-}
+-
+ /// Drops what Phoenix already holds from `users`, which the hooks never saw:
+ /// messages cached or drawn before the user was blocked or ignored, or before
+ /// the plugin started. Phoenix keeps each message under `<channel>:<message>`.
+-async fn purge(users: Vec<String>) {
++async fn purge(users: Vec<u64>) {
+    if users.is_empty() {
+       return;
+    }
+    let marks = vec!["?"; users.len()].join(",");
++   let spared = if Options::load().keep_automod {
++      format!(" AND json_extract(CAST(v AS TEXT), '$.type') IS NOT {AUTOMOD}")
++   } else {
++      String::new()
++   };
+    let query = format!(
+       "SELECT k FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) IN \
+-       ({marks})"
++       ({marks}){spared}"
+    );
++   let users = users.iter().map(u64::to_string).collect();
++   let account = current_user();
+    let rows = match sql(query, users).await {
+       Ok(rows) => rows,
+       Err(err) => {
+@@ -412,6 +248,9 @@ async fn purge(users: Vec<String>) {
+          return;
+       },
+    };
++   if current_user() != account {
++      return;
++   }
+    let mut dropped = 0;
+    for row in rows.rows {
+       let key = match row.into_iter().next() {
+@@ -426,7 +265,7 @@ async fn purge(users: Vec<String>) {
+          continue;
+       };
+       let delete = format!(r#"{{"id":"{message}","channel_id":"{channel}"}}"#);
+-      match enqueue(Event::MessageDelete.name(), &delete) {
++      match enqueue(&in_front(Event::MessageDelete.name()), &delete) {
+          Ok(()) => dropped += 1,
+          Err(err) => {
+             write(Level::Warn, &format!("dropping a cached message: {err:?}"));
+@@ -499,7 +338,6 @@ struct NoBlockedMessages;
+ #[sunbird_sdk::plugin(
+       grants: [rewrite, discord_write],
+    description: "Hides messages from blocked (and optionally ignored) users completely",
+-   version: "1.2.0",
+    version: "1.4.1",
+    author: "Nachtasyl",
+    restart: true,
+@@ -508,7 +346,7 @@ struct NoBlockedMessages;
+ )]
+ impl Plugin for NoBlockedMessages {
+    async fn init() -> Result<(), String> {
+-      STATE.with_borrow_mut(|state| state.read_cache());
++      storage::delete(OLD_COPY);
+       let all = Filter {
+          channel: None,
+          guild:   None,
+@@ -517,63 +355,41 @@ impl Plugin for NoBlockedMessages {
+       let mut hooks = Vec::new();
+       hooks.push(intercept(
+          Hook::MessageCreate.into(),
+-         Event::MessageCreate.name(),
++         &in_front(Event::MessageCreate.name()),
+          all,
+       )?);
+       hooks.push(intercept(
+          Hook::MessageUpdate.into(),
+-         Event::MessageUpdate.name(),
++         &in_front(Event::MessageUpdate.name()),
+          all,
+       )?);
+-      for (tag, name) in [
+-         (Hook::RelationshipAdd, Event::RelationshipAdd.name()),
+-         (Hook::RelationshipUpdate, Event::RelationshipUpdate.name()),
+-         (Hook::RelationshipRemove, Event::RelationshipRemove.name()),
+-      ] {
+-         hooks.push(subscribe(tag.into(), name, all)?);
+-      }
++      hooks.extend(relationships::follow(Hook::Relationships.into())?);
+       HOOKS.set(hooks);
+-      let interceptors = vec![
+-         intercept_responses(Hook::RelationshipsGet.into(), &Route {
+-            method:   Some(Method::Get),
+-            endpoint: Api::Relationships.into(),
+-         }),
+-         intercept_responses(Hook::MessagesGet.into(), &Route {
+-            method:   Some(Method::Get),
+-            endpoint: Api::Messages.into(),
+-         }),
+-      ];
++      let interceptors = vec![intercept_responses(Hook::MessagesGet.into(), &Route {
++         method:   Some(Method::Get),
++         endpoint: Api::Messages.into(),
++      })];
+       INTERCEPTORS.set(interceptors);
+-      if let Err(err) = load_relationships().await {
+-         write(Level::Warn, &format!("loading relationships: {err}"));
+-         STATE.with_borrow_mut(|state| {
+-            state.retry = Some(Retry {
+-               at:    0,
+-               delay: RETRY_MS,
+-            });
+-         });
+-      }
+-      purge(STATE.with(|state| state.borrow().hidden())).await;
++      learn_and_purge().await;
+       Ok(())
+    }
+ 
+    async fn setting_changed(_key: OptionsKey, _options: Options) {
+-      purge(STATE.with(|state| state.borrow().hidden())).await;
++      purge(hidden()).await;
++   }
++
++   async fn account_switched(_user: u64) {
++      learn_and_purge().await;
+    }
+ 
+    async fn gateway_event(tag: Hook, payload: &Payload) {
+-      let json = payload.json();
+-      let was = STATE.with(|state| state.borrow().hidden());
+-      match tag {
+-         Hook::RelationshipAdd | Hook::RelationshipUpdate => {
+-            STATE.with_borrow_mut(|state| state.apply_relationship(&json));
+-         },
+-         Hook::RelationshipRemove => {
+-            STATE.with_borrow_mut(|state| state.remove_relationship(&json));
+-         },
+-         _ => return,
++      if tag != Hook::Relationships {
++         return;
+       }
+-      let mut now = STATE.with(|state| state.borrow().hidden());
++      let was = hidden();
++      relationships::take(&KNOWN, payload);
++      let mut now = hidden();
++      let taken = now.clone();
+       now.retain(|id| !was.contains(id));
+       purge(now).await;
+       if let Err(err) = relationships::settle(&KNOWN).await {
+@@ -585,7 +401,6 @@ impl Plugin for NoBlockedMessages {
+       let json = payload.json();
+       match tag {
+          Hook::MessageCreate | Hook::MessageUpdate => {
+-            if STATE.with(|state| state.borrow().should_hide(author_id(&json).as_deref())) {
+             if should_hide(&json) {
+                rewrite_handler::Verdict::Drop
+             } else {
+@@ -602,33 +417,10 @@ impl Plugin for NoBlockedMessages {
+       status: u16,
+       body: &sunbird::plugin::entities::Body,
+    ) -> Option<Response> {
+-      if tag == Hook::RelationshipsGet {
+-         if !(200..300).contains(&status) {
+-            return None;
+-         }
+-         let text = body.text()?;
+-         let data = Value::parse(&text)?;
+-         if data.kind() == sunbird::plugin::json::Kind::Array {
+-            replace_relationships(data.items()).await;
+-         }
+-         return None;
+-      }
+       if tag != Hook::MessagesGet {
+          return None;
+       }
+-      let due = STATE.with_borrow_mut(|state| {
+-         let retry = state.retry.filter(|retry| now() >= retry.at)?;
+-         state.retry = Some(Retry {
+-            at:    now() + retry.delay,
+-            delay: (retry.delay * 2).min(RETRY_MAX_MS),
+-         });
+-         Some(())
+-      });
+-      if due.is_some()
+-         && let Err(err) = load_relationships().await
+-      {
+-         write(Level::Warn, &format!("loading relationships: {err}"));
+-      }
++      let _ = learn().await;
+       if !(200..300).contains(&status) {
+          return None;
+       }
+diff --git a/plugins/session-notifier/Cargo.toml b/plugins/session-notifier/Cargo.toml
+index 24ea21ac..09b98e25 100644
+--- a/plugins/session-notifier/Cargo.toml
++++ b/plugins/session-notifier/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "session-notifier"
+-version           = "1.0.0"
++version           = "1.1.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/session-notifier/src/lib.rs b/plugins/session-notifier/src/lib.rs
+index 3c6ff23b..ba69cde9 100644
+--- a/plugins/session-notifier/src/lib.rs
++++ b/plugins/session-notifier/src/lib.rs
+@@ -23,7 +23,7 @@ const SEEN: &str = "seen:";
+ const NOT_READY_RETRY_MS: u32 = 15_000;
+ const MIN_INTERVAL_MIN: f64 = 5.0;
+ const MAX_INTERVAL_MIN: f64 = 60.0;
+-const DEFAULT_INTERVAL_MIN: f64 = 20.0;
++const DEFAULT_INTERVAL_MIN: f64 = 60.0;
+ /// Host `sleep` caps one call at one hour; chunking normal waits at one minute
+ /// also lets interval setting edits take effect promptly.
+ const SLEEP_SLICE_MS: u64 = 60_000;
+@@ -36,7 +36,7 @@ struct Options {
+       key = "interval",
+       title = "Check every (minutes)",
+       description = "From 5 to 60",
+-      default = 20.0
++      default = 60.0
+    )]
+    interval: f64,
+ }
+@@ -237,7 +237,7 @@ struct SessionNotifier;
+    grants: [discord_read],
+    settings: Options,
+    description: "Notifies you when your account signs in on a new device",
+-   version: "1.0.0",
++   version: "1.1.0",
+    author: "andruhan123YT, based on Vencord's BetterSessions by amia",
+ )]
+ impl Plugin for SessionNotifier {
+diff --git a/plugins/valid-user/Cargo.toml b/plugins/valid-user/Cargo.toml
+index 51d113fe..b42472c9 100644
+--- a/plugins/valid-user/Cargo.toml
++++ b/plugins/valid-user/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "valid-user"
+-version           = "1.1.1"
++version           = "1.2.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+@@ -8,4 +8,5 @@ publish.workspace = true
+ crate-type = [ "cdylib" ]
+ 
+ [dependencies]
++plumecord-sdk = { workspace = true }
+ sunbird-sdk = { workspace = true }
+diff --git a/plugins/valid-user/src/lib.rs b/plugins/valid-user/src/lib.rs
+index 6d4c5d84..d31eb90d 100644
+--- a/plugins/valid-user/src/lib.rs
++++ b/plugins/valid-user/src/lib.rs
+@@ -10,6 +10,10 @@ use std::{
+    },
+ };
+ 
++use plumecord_sdk::{
++   Pacer,
++   retry_after_ms,
++};
+ use sunbird::plugin::{
+    discord::{
+       Interceptor,
+@@ -30,6 +34,7 @@ use sunbird::plugin::{
+    host::{
+       current_user,
+       defer,
++      now,
+       sleep,
+    },
+    json::Value,
+@@ -61,6 +66,7 @@ const PENDING_MAX: usize = 500;
+ // A message with more unknown users than this, like a bot's leaderboard, gets
+ // what the cache has and never a request of the plugin's own.
+ const ASK_MAX: usize = 3;
++const GAP_MS: u64 = 1_000;
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+ enum Hook {
+@@ -114,7 +120,6 @@ impl Account {
+    }
+ }
+ 
+-#[derive(Default)]
+ struct State {
+    users:    HashMap<u64, User>,
+    misses:   HashSet<u64>,
+@@ -124,10 +129,20 @@ struct State {
+    batch:    Vec<u64>,
+    fetch:    VecDeque<u64>,
+    fetching: bool,
++   pacer:    Pacer,
+ }
+ 
+ thread_local! {
+-   static STATE: RefCell<State> = RefCell::new(State::default());
++   static STATE: RefCell<State> = RefCell::new(State {
++      users:    HashMap::new(),
++      misses:   HashSet::new(),
++      waiting:  HashMap::new(),
++      pending:  HashMap::new(),
++      batch:    Vec::new(),
++      fetch:    VecDeque::new(),
++      fetching: false,
++      pacer:    Pacer::new(GAP_MS),
++   });
+    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+@@ -398,40 +413,56 @@ async fn cached(ids: &[u64]) -> Vec<String> {
+    }
+ }
+ 
+-/// One profile at a time, since Discord rate limits them hard. `/users/{id}`
+-/// answers user accounts with 403, and the profile works for them.
++async fn wait_until(at: u64) {
++   while let Ok(left @ 1..) = u32::try_from(at.saturating_sub(now())) {
++      sleep(left).await;
++   }
++}
++
++/// One profile at a time and at most one a second, since Discord rate limits
++/// them hard. `/users/{id}` answers user accounts with 403, and the profile
++/// works for them.
+ async fn fetch() {
+    loop {
++      let Some(start) = STATE.with_borrow_mut(|state| {
++         state.fetching = !state.fetch.is_empty();
++         state.fetching.then(|| state.pacer.next(now())).flatten()
++      }) else {
++         return;
++      };
++      wait_until(start).await;
+       let Some(id) = STATE.with_borrow_mut(|state| {
++         while state
++            .fetch
++            .pop_front_if(|id| !state.pending.contains_key(id))
++            .is_some()
++         {}
+          let id = state.fetch.pop_front();
+-         state.fetching = id.is_some();
++         if id.is_none() {
++            state.pacer.done(now());
++         }
+          id
+       }) else {
+-         return;
++         continue;
+       };
+       let path = format!("/users/{id}/profile?with_mutual_guilds=false&with_mutual_friends=false");
+       let (status, body) = match get(path).await {
+          Ok(response) => (response.status, Value::parse(&response.body)),
+          Err(_) => (0, None),
+       };
+-      if status == 429 {
+-         let after = body
+-            .and_then(|body| body.get("retry_after"))
+-            .and_then(|after| after.number())
+-            .unwrap_or(1.0);
+-         STATE.with_borrow_mut(|state| state.fetch.push_front(id));
+-         #[expect(
+-            clippy::cast_possible_truncation,
+-            clippy::cast_sign_loss,
+-            reason = "clamped to Discord's retry window"
+-         )]
+-         sleep((after.clamp(0.5, 60.0) * 1000.0) as u32).await;
+-         continue;
+-      }
+-      let user = body
+-         .filter(|_| status == 200)
+-         .and_then(|body| body.get("user"));
+       STATE.with_borrow_mut(|state| {
++         let at = now();
++         state.pacer.done(at);
++         if status == 429 {
++            let pause = retry_after_ms(body.and_then(|body| body.get("retry_after")?.number()));
++            state.pacer.pause_until(at.saturating_add(pause));
++            state.fetch.push_front(id);
++            write(Level::Warn, &format!("Discord asked to wait {pause} ms"));
++            return;
++         }
++         let user = body
++            .filter(|_| status == 200)
++            .and_then(|body| body.get("user"));
+          let account = Account::default();
+          if state.learn(user, &account).is_some() {
+             return;
+@@ -450,7 +481,7 @@ struct ValidUser;
+ #[sunbird_sdk::plugin(
+    grants: [rewrite, discord_write],
+    description: "Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user",
+-   version: "1.1.1",
++   version: "1.2.0",
+    author: "yuax",
+    tags: Hook,
+ )]

@@ -1,0 +1,433 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Choose titles of videos per message
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../plugin-harness/tests/plugins/dearrow.rs   |  75 ++++++-
+ plugins/dearrow/src/lib.rs                    | 210 +++++++++++++++---
+ 2 files changed, 249 insertions(+), 36 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/dearrow.rs b/crates/plugin-harness/tests/plugins/dearrow.rs
+index bc09be92..04740f79 100644
+--- a/crates/plugin-harness/tests/plugins/dearrow.rs
++++ b/crates/plugin-harness/tests/plugins/dearrow.rs
+@@ -8,6 +8,8 @@ use serde::Serialize;
+ 
+ const BRANDING: &str = "https://sponsor.ajay.app/api/branding";
+ const VIDEO: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
++const ORIGINAL: &str = "YOU WON'T BELIEVE THIS";
++const CROWD: &str = "A Song From 1987";
+ 
+ /// DeArrow's answer for a video, as far as the plugin reads it.
+ #[derive(Serialize)]
+@@ -57,23 +59,76 @@ fn titles(app: &App) -> Vec<String> {
+    titles_after(app, Event::MessageCreate, &message)
+ }
+ 
+-scenario!(retitles_a_video_with_the_crowds_title, |app| {
+-   crowd_says(app, "A Song From 1987", 12);
+-
+-   assert_eq!(titles(app), ["A Song From 1987"]);
+-});
+-
+ scenario!(keeps_the_title_when_the_crowd_voted_it_down, |app| {
+-   crowd_says(app, "A Song From 1987", -3);
++   crowd_says(app, CROWD, -3);
+ 
+-   assert_eq!(titles(app), ["YOU WON'T BELIEVE THIS"]);
++   assert_eq!(titles(app), [ORIGINAL]);
+ });
+ 
+ scenario!(keeps_the_title_when_switched_off, |app| {
+-   crowd_says(app, "A Song From 1987", 12);
++   crowd_says(app, CROWD, 12);
+    app.setting("titles").switch(false);
+ 
+-   assert_eq!(titles(app), ["YOU WON'T BELIEVE THIS"]);
++   assert_eq!(titles(app), [ORIGINAL]);
++});
++
++scenario!(original_title_shows_per_embed, |app| {
++   crowd_says(app, CROWD, 12);
++   assert_eq!(arrive(app, 900), [CROWD]);
++   assert_eq!(arrive(app, 901), [CROWD]);
++
++   app.action_labeled("Show original title").press(&video(900));
++
++   let shown = app.edited().expect("the original title comes back");
++   assert_eq!(shown.titles(), [ORIGINAL]);
++   assert!(
++      app.action_labeled("Show DeArrow title")
++         .shown_on(&video(900))
++   );
++   assert!(
++      !app
++         .action_labeled("Show original title")
++         .shown_on(&video(900))
++   );
++   assert!(
++      app.action_labeled("Show original title")
++         .shown_on(&video(901))
++   );
++   assert!(
++      !app
++         .action_labeled("Show DeArrow title")
++         .shown_on(&video(901))
++   );
++});
++
++scenario!(replacement_can_be_off_by_default, |app| {
++   app.setting("dearrowByDefault").switch(false);
++
++   assert_eq!(titles(app), [ORIGINAL]);
++
++   crowd_says(app, CROWD, 12);
++   app.action_labeled("Show DeArrow title").press(&video(900));
++
++   let shown = app.edited().expect("DeArrow's title shows");
++   assert_eq!(shown.titles(), [CROWD]);
++});
++
++scenario!(menu_rows_can_be_hidden, |app| {
++   crowd_says(app, CROWD, 12);
++   assert_eq!(titles(app), [CROWD]);
++
++   app.setting("hideButton").switch(true);
++
++   assert!(
++      !app
++         .action_labeled("Show original title")
++         .shown_on(&video(900))
++   );
++   assert!(
++      !app
++         .action_labeled("Show DeArrow title")
++         .shown_on(&video(900))
++   );
+ });
+ 
+ scenario!(trusts_a_locked_title_the_crowd_voted_down, |app| {
+diff --git a/plugins/dearrow/src/lib.rs b/plugins/dearrow/src/lib.rs
+index abc99cac..819bd93b 100644
+--- a/plugins/dearrow/src/lib.rs
++++ b/plugins/dearrow/src/lib.rs
+@@ -1,6 +1,10 @@
+ use std::{
+    cell::RefCell,
+-   collections::HashMap,
++   collections::{
++      HashMap,
++      VecDeque,
++   },
++   hash::Hash,
+ };
+ 
+ use sunbird::plugin::{
+@@ -30,6 +34,12 @@ use sunbird::plugin::{
+       write,
+    },
+    rewrite::enqueue_update,
++   ui::{
++      Action,
++      Choice,
++      MessageAction,
++      add_message_action,
++   },
+ };
+ use sunbird_sdk::{
+    Api,
+@@ -44,14 +54,36 @@ struct Options {
+       description = "Use crowdsourced titles from DeArrow",
+       default = true
+    )]
+-   titles:     bool,
++   titles:             bool,
+    #[setting(
+       key = "thumbnails",
+       title = "Replace thumbnails",
+       description = "Use crowdsourced thumbnails from DeArrow",
+       default = true
+    )]
+-   thumbnails: bool,
++   thumbnails:         bool,
++   #[setting(
++      key = "dearrowByDefault",
++      title = "DeArrow by default",
++      description = "Swap titles and thumbnails as messages arrive. Off asks DeArrow only when \
++                     you pick Show DeArrow title in a message's menu",
++      default = true
++   )]
++   dearrow_by_default: bool,
++   #[setting(
++      key = "hideButton",
++      title = "Hide the menu rows",
++      description = "Leaves Show original title and Show DeArrow title out of the message menu",
++      default = false
++   )]
++   hide_button:        bool,
++}
++
++#[derive(Clone, Copy, sunbird_sdk::Tag)]
++enum Hook {
++   Arrived,
++   Original,
++   Dearrowed,
+ }
+ 
+ #[derive(sunbird_sdk::FromJson)]
+@@ -160,16 +192,20 @@ fn strip_gt(text: &str) -> String {
+    out
+ }
+ 
+-struct Cache(HashMap<VideoId, Replacement>);
++struct Cache<K, V>(HashMap<K, V>, VecDeque<K>);
+ 
+-impl Cache {
+-   fn get(&self, id: &VideoId) -> Option<Replacement> {
++impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
++   fn get(&self, id: &K) -> Option<V> {
+       self.0.get(id).cloned()
+    }
+ 
+-   fn insert(&mut self, id: VideoId, replacement: Replacement) {
+-      if self.0.len() >= 512
+-         && let Some(oldest) = self.0.keys().next().cloned()
++   fn insert(&mut self, id: K, replacement: V) {
++      if self.0.insert(id.clone(), replacement).is_some() {
++         return;
++      }
++      self.1.push_back(id);
++      if self.1.len() > 512
++         && let Some(oldest) = self.1.pop_front()
+       {
+          self.0.remove(&oldest);
+       }
+@@ -178,8 +214,25 @@ impl Cache {
+ }
+ 
+ thread_local! {
+-   static CACHE: RefCell<Cache> = RefCell::new(Cache(HashMap::new()));
++   static CACHE: RefCell<Cache<VideoId, Replacement>> = RefCell::new(Cache(HashMap::new()));
++   static ORIGINALS: RefCell<Cache<VideoId, Original>> = RefCell::new(Cache(HashMap::new()));
++   static CHOSEN: RefCell<Cache<u64, bool>> = RefCell::new(Cache(HashMap::new()));
+    static HOOKS: RefCell<Option<(Subscription, Subscription, Interceptor)>> = const { RefCell::new(None) };
++   static ROWS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
++}
++
++fn dearrowed(message: Option<u64>) -> bool {
++   message
++      .and_then(|id| CHOSEN.with_borrow(|chosen| chosen.get(&id)))
++      .unwrap_or_else(|| Options::load().dearrow_by_default)
++}
++
++fn videos(embeds: &[Embed]) -> Vec<VideoId> {
++   embeds
++      .iter()
++      .filter_map(Embed::url)
++      .filter_map(|url| VideoId::from_url(&url))
++      .collect()
+ }
+ 
+ type Interceptor = sunbird::plugin::discord::Interceptor;
+@@ -223,7 +276,10 @@ async fn http_fetch(id: &VideoId) -> Result<Branding, String> {
+    Branding::parse(&text).ok_or_else(|| "unparseable branding".to_owned())
+ }
+ 
+-async fn apply(embeds: &[Embed]) -> bool {
++async fn apply(message: Option<u64>, embeds: &[Embed]) -> bool {
++   if !dearrowed(message) {
++      return false;
++   }
+    let mut changed = false;
+    for embed in embeds {
+       let Some(url) = embed.url() else {
+@@ -236,30 +292,71 @@ async fn apply(embeds: &[Embed]) -> bool {
+       let options = Options::load();
+       let titles_on = options.titles;
+       let thumbnails_on = options.thumbnails;
++      let mut original = Replacement::default();
++      let mut swapped = false;
+       if let Some(title) = replacement.title.as_deref()
+          && titles_on
+          && embed.title().as_deref() != Some(title)
+       {
++         original.title = embed.title();
+          let _ = embed.set_title(title);
+-         changed = true;
++         swapped = true;
+       }
++      let shown = embed.thumbnail().and_then(|media| media.url());
+       if let Some(thumbnail) = replacement.thumbnail.as_deref()
+          && thumbnails_on
+-         && embed.thumbnail().and_then(|media| media.url()).as_deref() != Some(thumbnail)
++         && shown.as_deref() != Some(thumbnail)
+       {
++         original.thumbnail = shown;
+          let _ = embed.set_thumbnail(thumbnail);
++         swapped = true;
++      }
++      if swapped {
++         ORIGINALS.with_borrow_mut(|originals| {
++            if let Some(kept) = originals.get(&id) {
++               original.title = original.title.or(kept.title);
++               original.thumbnail = original.thumbnail.or(kept.thumbnail);
++            }
++            originals.insert(id, original);
++         });
+          changed = true;
+       }
+    }
+    changed
+ }
+ 
++fn restore(message: &Message) {
++   let Ok(copy) = message.detach() else {
++      return;
++   };
++   let mut changed = false;
++   for embed in copy.embeds() {
++      let Some(original) = embed
++         .url()
++         .and_then(|url| VideoId::from_url(&url))
++         .and_then(|id| ORIGINALS.with_borrow(|originals| originals.get(&id)))
++      else {
++         continue;
++      };
++      if let Some(title) = original.title.as_deref() {
++         let _ = embed.set_title(title);
++      }
++      if let Some(thumbnail) = original.thumbnail.as_deref() {
++         let _ = embed.set_thumbnail(thumbnail);
++      }
++      changed = true;
++   }
++   if changed {
++      let _ = enqueue_update(&copy);
++   }
++}
++
+ async fn rebrand(message: &Message) {
+    let Ok(copy) = message.detach() else {
+       return;
+    };
+    let embeds = copy.embeds();
+-   if !apply(&embeds).await {
++   if !apply(message.id(), &embeds).await {
+       return;
+    }
+    let _ = enqueue_update(&copy);
+@@ -277,17 +374,83 @@ impl Plugin for Dearrow {
+             author:  None,
+          }
+       };
+-      let create = sunbird::plugin::gateway::subscribe(0, Event::MessageCreate.name(), all())?;
+-      let update = sunbird::plugin::gateway::subscribe(0, Event::MessageUpdate.name(), all())?;
+-      let interceptor = intercept_responses(0, &Route {
++      let row = |tag: Hook, label: &str| {
++         add_message_action(tag.into(), &MessageAction {
++            row:         Choice {
++               label:  label.to_owned(),
++               icon:   None,
++               danger: false,
++            },
++            priority:    0,
++            conditional: true,
++            children:    vec![],
++         })
++      };
++      let rows = vec![
++         row(Hook::Original, "Show original title")?,
++         row(Hook::Dearrowed, "Show DeArrow title")?,
++      ];
++      let create = sunbird::plugin::gateway::subscribe(
++         Hook::Arrived.into(),
++         Event::MessageCreate.name(),
++         all(),
++      )?;
++      let update = sunbird::plugin::gateway::subscribe(
++         Hook::Arrived.into(),
++         Event::MessageUpdate.name(),
++         all(),
++      )?;
++      let interceptor = intercept_responses(Hook::Arrived.into(), &Route {
+          method:   Some(Method::Get),
+          endpoint: Api::Messages.into(),
+       });
+       HOOKS.set(Some((create, update, interceptor)));
++      ROWS.set(rows);
+       Ok(())
+    }
+ 
+-   async fn gateway_event(_tag: u32, payload: &Payload) {
++   fn action_visible(tag: Hook, message: &Message) -> bool {
++      if Options::load().hide_button {
++         return false;
++      }
++      let videos = videos(&message.embeds());
++      match tag {
++         Hook::Original => {
++            dearrowed(message.id())
++               && videos
++                  .iter()
++                  .any(|id| ORIGINALS.with_borrow(|originals| originals.get(id).is_some()))
++         },
++         Hook::Dearrowed => {
++            !dearrowed(message.id())
++               && videos.iter().any(|id| {
++                  CACHE
++                     .with_borrow(|cache| cache.get(id))
++                     .is_none_or(|found| found.title.is_some() || found.thumbnail.is_some())
++               })
++         },
++         Hook::Arrived => false,
++      }
++   }
++
++   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
++      let Some(id) = message.id() else {
++         return;
++      };
++      match tag {
++         Hook::Original => {
++            CHOSEN.with_borrow_mut(|chosen| chosen.insert(id, false));
++            restore(message);
++         },
++         Hook::Dearrowed => {
++            CHOSEN.with_borrow_mut(|chosen| chosen.insert(id, true));
++            rebrand(message).await;
++         },
++         Hook::Arrived => {},
++      }
++   }
++
++   async fn gateway_event(_tag: Hook, payload: &Payload) {
+       let Some(message) = payload.message() else {
+          return;
+       };
+@@ -295,7 +458,7 @@ impl Plugin for Dearrow {
+    }
+ 
+    async fn discord_rewrite_response(
+-      _tag: u32,
++      _tag: Hook,
+       _request: DiscordRequest,
+       status: u16,
+       body: &Body,
+@@ -307,13 +470,8 @@ impl Plugin for Dearrow {
+       if !(text.contains("youtu.be") || text.contains("youtube")) {
+          return None;
+       }
+-      let embeds = body
+-         .messages()
+-         .into_iter()
+-         .flat_map(|message| message.embeds())
+-         .collect::<Vec<_>>();
+-      if !apply(&embeds).await {
+-         return None;
++      for message in body.messages() {
++         apply(message.id(), &message.embeds()).await;
+       }
+       None
+    }

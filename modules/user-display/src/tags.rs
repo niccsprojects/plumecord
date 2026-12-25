@@ -1,6 +1,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use plumecord_sdk::Overwrite;
+use sunbird_sdk::Decoration;
+
 use crate::fields::{self, switch};
 use crate::host::hold;
 use crate::json::{flag, items, unsigned};
@@ -15,9 +18,8 @@ use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{
     Decorator, Glyph, GlyphArt, Piece, Rendered, current_place, decorate,
 };
-use crate::tag_rules::{Overwrite, Server, Tag, earned};
+use crate::tag_rules::{Server, Tag, earned};
 use crate::{Hook, ToJson as _, Toggle, follow, is_on};
-use sunbird_sdk::Decoration;
 
 const NO_BOTS: &str = "dontShowForBots";
 const NO_APP: &str = "dontShowBotTag";
@@ -370,18 +372,22 @@ impl State {
         let Some(id) = unsigned(json, "id") else {
             return;
         };
-        if matches!(self.rooms.get(&id), Some(None)) {
+        let mut changed = matches!(self.rooms.get(&id), Some(None));
+        if changed {
             self.rooms.remove(&id);
         }
         if let Some(rules) = json.get("permission_overwrites") {
             let overwrites = overwrites(&rules);
             for room in self.rooms.values_mut().flatten() {
-                if room.ruled == id {
+                if room.ruled == id && room.overwrites != overwrites {
                     room.overwrites.clone_from(&overwrites);
+                    changed = true;
                 }
             }
         }
-        self.refresh(|_, _| true);
+        if changed {
+            self.refresh(|_, _| true);
+        }
     }
 
     fn message(&mut self, json: &Json) {

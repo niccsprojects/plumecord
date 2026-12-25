@@ -167,6 +167,7 @@ pub const SLOTS: &[Slot] = &[
             "channels-default",
             "chat-text-muted",
             "input-placeholder-text-default",
+            "channel-text-area-placeholder",
         ],
     ),
     yes(

@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::Read;
+use std::fs::{self, File, Metadata};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use plumecord_manifest::{is_plain_key, is_secret_key};
 use plumecord_themes::emoji::{set_in_css, set_in_link};
+use plumecord_themes::store::{open_plain, plain_dir, plain_file};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -17,6 +18,18 @@ const MAX_THEME: u64 = 1 << 20;
 
 const HIDDEN: &str = "(hidden)";
 const EMOJI_SET: &str = "EmojiReplace";
+const CORE: [(&str, &str); 10] = [
+    ("disableMinSize", "no minimum window size"),
+    ("frameless", "no window frame"),
+    ("mainWindowFrameless", "no window frame"),
+    ("nativeTitleBar", "Windows title bar"),
+    ("noRoundCorners", "no round corners"),
+    ("transparent", "transparent window"),
+    ("uiElements", "hidden chat and message buttons"),
+    ("winCtrlQ", "Ctrl+Q to close Discord"),
+    ("windowsMaterial", "window material"),
+    ("winNativeTitleBar", "Windows title bar"),
+];
 const LINK_MODES: [&str; 2] = ["@light ", "@dark "];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -38,7 +51,7 @@ pub struct Setup {
     pub kind: Kind,
     pub plugins: BTreeMap<String, Plugin>,
     pub auto_update: Option<bool>,
-    pub other_core: Vec<String>,
+    pub other_core: Vec<&'static str>,
     pub themes: usize,
     pub quick_css: bool,
     pub withheld: Vec<Withheld>,
@@ -79,52 +92,23 @@ pub fn read(install: &Install) -> Result<Setup, ReadError> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(ReadError::TooLarge);
     }
-    parse(install.kind, &install.themes, &bytes)
+    let mut setup = parse(install.kind, &install.themes, &bytes)?;
+    setup.quick_css &= fs::metadata(install.settings.with_file_name("quickCss.css"))
+        .is_ok_and(|css| css.len() > 0);
+    Ok(setup)
 }
 
 fn open(path: &Path, before: &Metadata) -> Result<File, ReadError> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path).map_err(|_| ReadError::Missing)?;
+    let file = open_plain(path).map_err(|err| match err.kind() {
+        ErrorKind::InvalidData => ReadError::NotAFile,
+        _ => ReadError::Missing,
+    })?;
     let opened = file.metadata().map_err(|_| ReadError::Missing)?;
-    if plain_file(&opened) && same_file(before, &opened) {
+    if same_file(before, &opened) {
         Ok(file)
     } else {
         Err(ReadError::NotAFile)
     }
-}
-
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-#[cfg(windows)]
-const UNSAFE_ATTRIBUTES: u32 = 0x0400 | 0x1000 | 0x0004_0000 | 0x0040_0000;
-
-#[cfg(windows)]
-pub fn plain_file(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    meta.file_type().is_file() && meta.file_attributes() & UNSAFE_ATTRIBUTES == 0
-}
-
-#[cfg(not(windows))]
-pub fn plain_file(meta: &Metadata) -> bool {
-    meta.file_type().is_file()
-}
-
-#[cfg(windows)]
-pub fn plain_dir(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    meta.is_dir() && meta.file_attributes() & UNSAFE_ATTRIBUTES == 0
-}
-
-#[cfg(not(windows))]
-pub fn plain_dir(meta: &Metadata) -> bool {
-    meta.is_dir()
 }
 
 #[cfg(unix)]
@@ -192,7 +176,8 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
             }
         }
     }
-    if let Some(links) = top.remove("themeLinks") {
+    let every_link = top.remove("themeLinks");
+    if let Some(links) = top.remove("enabledThemeLinks").or(every_link) {
         for link in strings(&links) {
             if let Some(set) = set_in_link(link) {
                 plugins.insert(EMOJI_SET.to_owned(), emoji_plugin(set));
@@ -205,14 +190,17 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
     }
 
     let mut other_core = Vec::new();
-    for (name, _) in top {
+    for (name, value) in top {
         if secret_text(&name) {
             withhold_core(&mut withheld, HIDDEN);
-        } else {
-            other_core.push(name);
+        } else if let Some((_, label)) = CORE.iter().find(|(key, _)| *key == name)
+            && chosen_core(&value)
+        {
+            other_core.push(*label);
         }
     }
-    other_core.sort();
+    other_core.sort_unstable();
+    other_core.dedup();
 
     Ok(Setup {
         kind,
@@ -223,13 +211,6 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
         quick_css,
         withheld,
     })
-}
-
-const PLAIN_TEXT_MAX: usize = 40;
-
-#[must_use]
-pub fn looks_secret(value: &Value) -> bool {
-    secret_value("", "", value, false)
 }
 
 fn unset(kind: Kind) -> Vec<(&'static str, &'static str, Value)> {
@@ -244,6 +225,11 @@ fn unset(kind: Kind) -> Vec<(&'static str, &'static str, Value)> {
             ("ReadAllNotificationsButton", "compact", json!(false)),
             (
                 "ShowMeYourName",
+                "friendNameOnlyInDirectMessages",
+                json!(false),
+            ),
+            (
+                "ShowMeYourName",
                 "includedNames",
                 json!("{custom, friend, nick} [{display}] (@{user})"),
             ),
@@ -251,6 +237,26 @@ fn unset(kind: Kind) -> Vec<(&'static str, &'static str, Value)> {
         ],
     });
     unset
+}
+
+fn chosen_core(value: &Value) -> bool {
+    match value {
+        Value::Bool(on) => *on,
+        Value::String(text) => !text.is_empty() && text != "none",
+        Value::Object(bars) => bars
+            .values()
+            .filter_map(Value::as_object)
+            .flat_map(Map::values)
+            .any(|button| button.get("enabled") == Some(&Value::Bool(false))),
+        _ => false,
+    }
+}
+
+const PLAIN_TEXT_MAX: usize = 40;
+
+#[must_use]
+pub fn looks_secret(value: &Value) -> bool {
+    secret_value("", "", value, false)
 }
 
 fn secret_value(plugin: &str, path: &str, value: &Value, plain: bool) -> bool {
@@ -279,6 +285,10 @@ fn plugin(name: &str, entry: Value, withheld: &mut Vec<Withheld>) -> Plugin {
     let mut on = false;
     let mut settings = BTreeMap::new();
     for (key, value) in fields {
+        let unset = value.is_null() || value == "" && secret_key(&key);
+        if key == "isFavorite" || unset {
+            continue;
+        }
         if key == "enabled" {
             on = value.as_bool() == Some(true);
         } else if secret_text(&key) {
@@ -363,6 +373,18 @@ fn emoji_plugin(set: &str) -> Plugin {
     }
 }
 
+pub fn keyed_link(link: &str) -> bool {
+    let Some((_, rest)) = link.split_once("://") else {
+        return false;
+    };
+    let (path, extra) = rest.split_once(['?', '#']).unwrap_or((rest, ""));
+    path.split('/').next().unwrap_or_default().contains('@')
+        || extra.split(['&', ';', '?', '#']).any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(key, value)| secret_key(key) && value.len() >= SHORTEST_KEY)
+        })
+}
+
 fn safe_link(link: &str) -> bool {
     let link = LINK_MODES
         .iter()
@@ -385,6 +407,8 @@ fn safe_link(link: &str) -> bool {
             secret_key(key) || secret_text(key) || secret_text(value)
         })
 }
+
+const SHORTEST_KEY: usize = 8;
 
 const KEY_NAMES: &[&str] = &[
     "key",
@@ -416,7 +440,7 @@ const PREFIXES: &[&str] = &[
     "glpat-",
 ];
 
-fn secret_key(key: &str) -> bool {
+pub fn secret_key(key: &str) -> bool {
     let folded: String = key
         .chars()
         .filter(|c| !matches!(c, '_' | '-'))

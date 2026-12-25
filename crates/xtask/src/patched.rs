@@ -17,6 +17,7 @@ pub const PACKAGES: [&str; 7] = [
     "phoenix-ui-desktop",
 ];
 const HARNESS: &str = "tools/module-harness/Cargo.toml";
+const FAST_DEPS: [&str; 2] = ["--config", "profile.dev.package.\"*\".opt-level=2"];
 pub const LOCK_ARGS: [&str; 5] = [
     "metadata",
     "--locked",
@@ -41,15 +42,20 @@ pub fn test_args() -> Vec<&'static str> {
     args
 }
 
-pub fn test() -> Result<(), XtaskError> {
+pub fn test(binaries: bool) -> Result<(), XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let target = root.join("target/sunbird");
     with_patched_at(&root.join("target/sunbird-tree"), |tree| {
-        test_in(&root, tree, &target)
+        test_in(&root, tree, &target, binaries)
     })
 }
 
-pub(crate) fn test_in(root: &Path, tree: &Path, target: &Path) -> Result<(), XtaskError> {
+pub(crate) fn test_in(
+    root: &Path,
+    tree: &Path,
+    target: &Path,
+    binaries: bool,
+) -> Result<(), XtaskError> {
     deny_in(root, tree)?;
     run(Command::new("cargo")
         .current_dir(root)
@@ -64,7 +70,10 @@ pub(crate) fn test_in(root: &Path, tree: &Path, target: &Path) -> Result<(), Xta
         .current_dir(tree)
         .env("CARGO_TARGET_DIR", target)
         .args(CHECK_ARGS))?;
-    cargo_binaries(tree, target)
+    if binaries {
+        cargo_binaries(tree, target)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn deny_in(root: &Path, tree: &Path) -> Result<(), XtaskError> {
@@ -114,8 +123,9 @@ pub fn plugins_test(names: &[String]) -> Result<(), XtaskError> {
             &prepared.stand_in,
             &plugins,
         )
+        .arg("test")
+        .args(FAST_DEPS)
         .args([
-            "test",
             "--locked",
             "-p",
             "plugin-harness",

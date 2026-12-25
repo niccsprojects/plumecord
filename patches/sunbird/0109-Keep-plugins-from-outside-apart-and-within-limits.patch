@@ -1,0 +1,1632 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Keep plugins from outside apart and within limits
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/loader/src/lib.rs                |   4 +-
+ crates/runtime-desktop/src/lib.rs       |   5 +
+ crates/runtime-desktop/src/modal.rs     |  32 ++-
+ crates/runtime-desktop/src/safe_mode.rs |  16 +-
+ crates/runtime/src/atomic_file.rs       |  70 ++++++
+ crates/runtime/src/discord.rs           |  88 +++++++
+ crates/runtime/src/gateway.rs           | 172 +++++++++++++
+ crates/runtime/src/js/http.rs           |  70 ++----
+ crates/runtime/src/js/mod.rs            |   8 +-
+ crates/runtime/src/js/storage.rs        |   8 +-
+ crates/runtime/src/lib.rs               | 311 +++++++++++++++++++++++-
+ crates/runtime/src/native.rs            |  70 +++++-
+ crates/runtime/src/wasm/appearance.rs   |   5 +
+ crates/runtime/src/wasm/database.rs     |  39 ++-
+ crates/runtime/src/wasm/imports.rs      |  49 +++-
+ crates/runtime/src/wasm/mod.rs          |  58 ++++-
+ crates/runtime/src/wasm/session.rs      |   1 +
+ 17 files changed, 919 insertions(+), 87 deletions(-)
+
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index 1dc39a13..bb649dd4 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -149,7 +149,9 @@ fn desktop() {
+       log::error!("phoenix stays out of this Discord build");
+       return;
+    }
+-   phoenix_runtime::native::load_early(&home());
++   if !phoenix_runtime_desktop::starts_safe(&home()) {
++      phoenix_runtime::native::load_early(&home());
++   }
+    let hooked = started.elapsed();
+    log::info!("hooked Discord in {hooked:?}");
+    let _ = std::thread::Builder::new()
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index b960cce0..f523137e 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1017,6 +1017,11 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    Ok(locators)
+ }
+ 
++#[must_use]
++pub fn starts_safe(home: &Path) -> bool {
++   safe_mode::is_next(home)
++}
++
+ /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
+ pub fn start(home: PathBuf, mut bundled: Vec<Plugin>) -> Result<Started, Error> {
+    match GATE.get() {
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index d32ab79e..642519a5 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -2994,7 +2994,10 @@ fn permission_rows(title: &str, grants: &BTreeSet<String>) -> Option<ModalSectio
+ }
+ 
+ pub fn consent(pending: &phoenix_runtime::Pending) -> bool {
+-   use phoenix_runtime::consent::Ask;
++   use phoenix_runtime::consent::{
++      self,
++      Ask,
++   };
+ 
+    let origin = &pending.origin;
+    let host = phoenix_runtime::permissions::sole_host(origin);
+@@ -3041,9 +3044,34 @@ pub fn consent(pending: &phoenix_runtime::Pending) -> bool {
+    ) {
+       sections.push(ModalSection::Text {
+          title: None,
+-         text:  "Needs no special access".to_owned(),
++         text:  consent::NO_GRANTS.to_owned(),
+       });
+    }
++   let warned = match &pending.ask {
++      Ask::Install { grants } | Ask::ReplaceBundled { grants } => consent::warning(grants),
++      Ask::Update { added, kept } => consent::warning(&(added | kept)),
++      Ask::Unchanged => None,
++   };
++   let moved = pending.before.as_ref().map(|before| {
++      format!(
++         "You got {} from {before} last time. This one comes from somewhere else and can read \
++          what the old one saved",
++         pending.name
++      )
++   });
++   sections.extend(
++      warned
++         .map(str::to_owned)
++         .into_iter()
++         .chain(moved)
++         .map(|text| {
++            ModalSection::Notice {
++               title: String::new(),
++               text,
++               danger: true,
++            }
++         }),
++   );
+    let options = vec![
+       ChoiceOption {
+          label:  verb.to_owned(),
+diff --git a/crates/runtime-desktop/src/safe_mode.rs b/crates/runtime-desktop/src/safe_mode.rs
+index b5761283..67ccf88a 100644
+--- a/crates/runtime-desktop/src/safe_mode.rs
++++ b/crates/runtime-desktop/src/safe_mode.rs
+@@ -51,10 +51,7 @@ static REASON: OnceLock<Reason> = OnceLock::new();
+ pub fn begin(home: &Path) {
+    let _ = HOME.set(home.to_path_buf());
+    let asked = std::fs::remove_file(home.join(ASKED_FILE)).is_ok();
+-   let streak = std::fs::read_to_string(home.join(STREAK_FILE))
+-      .ok()
+-      .and_then(|text| text.trim().parse::<u32>().ok())
+-      .unwrap_or(0);
++   let streak = read_streak(home);
+    let reason = if asked {
+       Some(Reason::Asked)
+    } else if streak >= LIMIT {
+@@ -77,6 +74,17 @@ pub fn begin(home: &Path) {
+       .spawn(move || watch(streak));
+ }
+ 
++fn read_streak(home: &Path) -> u32 {
++   std::fs::read_to_string(home.join(STREAK_FILE))
++      .ok()
++      .and_then(|text| text.trim().parse::<u32>().ok())
++      .unwrap_or(0)
++}
++
++pub fn is_next(home: &Path) -> bool {
++   home.join(ASKED_FILE).exists() || read_streak(home) >= LIMIT
++}
++
+ /// Why plugins are off this start, if they are.
+ pub fn reason() -> Option<Reason> {
+    REASON.get().copied()
+diff --git a/crates/runtime/src/atomic_file.rs b/crates/runtime/src/atomic_file.rs
+index aa8c4891..57a4ff46 100644
+--- a/crates/runtime/src/atomic_file.rs
++++ b/crates/runtime/src/atomic_file.rs
+@@ -60,6 +60,17 @@ pub fn is_settled(path: &Path) -> bool {
+ }
+ 
+ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
++   let mut left = SHORT_TRIES;
++   loop {
++      match read_once(path) {
++         Err(err) if left > 0 && is_busy(&err) => left -= 1,
++         done => return done,
++      }
++      thread::sleep(FIRST_TRY);
++   }
++}
++
++fn read_once(path: &Path) -> io::Result<Vec<u8>> {
+    let mut files = settling();
+    match fs::read(waiting(path)) {
+       Err(err) if err.kind() == ErrorKind::NotFound => fs::read(path),
+@@ -103,6 +114,21 @@ pub fn save_at_exit(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(&waiting(path), bytes)
+ }
+ 
++pub fn relocate(from: &Path, to: &Path) -> io::Result<()> {
++   match fs::rename(waiting(from), waiting(to)) {
++      Err(err) if err.kind() == ErrorKind::NotFound => {},
++      done => done?,
++   }
++   match fs::rename(from, to) {
++      Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
++      Err(err) if is_busy(&err) => {
++         replace(to, &fs::read(from)?)?;
++         remove(from)
++      },
++      done => done,
++   }
++}
++
+ pub fn remove(path: &Path) -> io::Result<()> {
+    if is_settled(path) {
+       match fs::remove_file(path) {
+@@ -327,6 +353,50 @@ pub(crate) mod tests {
+       fs::remove_dir_all(dir).unwrap();
+    }
+ 
++   #[test]
++   fn what_waits_moves_along() {
++      let path = file("moved");
++      let to = path.with_file_name("b.json");
++      fs::write(&path, "old").unwrap();
++      fs::write(waiting(&path), "new").unwrap();
++      relocate(&path, &to).unwrap();
++      assert!(!path.exists() && is_settled(&path));
++      assert_eq!(read(&to).unwrap(), b"new");
++      relocate(&path, &to).unwrap();
++      remove(&to).unwrap();
++      assert!(is_settled(&to));
++      fs::remove_dir_all(path.parent().unwrap()).unwrap();
++   }
++
++   #[test]
++   fn a_busy_file_moves_as_a_copy() {
++      let path = file("moved-busy");
++      let to = path.with_file_name("b.json");
++      fs::write(&path, "kept").unwrap();
++      let held = hold(&path, SHARE_READ);
++      relocate(&path, &to).unwrap();
++      assert_eq!(read(&to).unwrap(), b"kept");
++      assert_eq!(read(&path).unwrap(), b"{}");
++      drop(held);
++      wait_until(|| is_settled(&path));
++      assert_eq!(fs::read(&path).unwrap(), b"{}");
++      fs::remove_dir_all(path.parent().unwrap()).unwrap();
++   }
++
++   #[test]
++   fn a_file_nobody_may_read_for_a_moment_is_read_after_it() {
++      let path = file("shut");
++      fs::write(&path, "kept").unwrap();
++      let held = hold(&path, 0);
++      let free = thread::spawn(move || {
++         thread::sleep(FIRST_TRY);
++         drop(held);
++      });
++      assert_eq!(read(&path).unwrap(), b"kept");
++      free.join().unwrap();
++      fs::remove_dir_all(path.parent().unwrap()).unwrap();
++   }
++
+    #[test]
+    fn what_waited_over_a_restart_still_counts() {
+       let path = file("restart");
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index d6f9156a..d73c36ff 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -197,6 +197,31 @@ pub fn private(path: &str) -> bool {
+    .any(|prefix| path.starts_with(prefix))
+ }
+ 
++#[must_use]
++pub fn guarded(method: &str, path: &str) -> bool {
++   let path = path.split(['?', '#']).next().unwrap_or_default();
++   let parts = path
++      .split(['/', '\\'])
++      .map(|part| crate::remote::percent_decode(part).to_ascii_lowercase())
++      .filter(|part| !part.is_empty())
++      .collect::<Vec<_>>();
++   if parts
++      .iter()
++      .any(|part| part == "." || part == ".." || part.contains(['/', '\\', '%']))
++   {
++      return true;
++   }
++   let reads = method.eq_ignore_ascii_case("GET");
++   match parts.iter().map(String::as_str).collect::<Vec<_>>()[..] {
++      ["auth", "sessions"] | ["oauth2", ..] => !reads,
++      ["auth" | "mfa" | "phone-verifications", ..] => true,
++      ["users", "@me", page, ..] => {
++         matches!(page, "remote-auth" | "mfa" | "email" | "phone" | "delete" | "disable")
++      },
++      _ => false,
++   }
++}
++
+ /// Whether `body` is an account edit carrying the password, or the reply
+ /// with the token a password change returns. Avatar and banner edits share
+ /// the path, and hooks still see those.
+@@ -1443,6 +1468,69 @@ mod tests {
+       assert!(matches!(action, RequestAction::Replace(body) if body == b"as it was"));
+    }
+ 
++   #[test]
++   fn a_plugin_never_logs_in_or_hands_out_a_login() {
++      for (method, path) in [
++         ("POST", "/auth/login"),
++         ("GET", "/auth/tickets"),
++         ("POST", "/auth/sessions/logout"),
++         ("POST", "/auth/sessions"),
++         ("POST", "/users/@me/remote-auth"),
++         ("POST", "/users/@me/remote-auth/finish"),
++         ("POST", "/oauth2/authorize?client_id=1"),
++         ("POST", "/mfa/finish"),
++         ("PUT", "/users/@me/email"),
++         ("POST", "/users/@me/delete"),
++         ("POST", "/Users/%40me/Remote%2Dauth"),
++         ("POST", "//users//@me/remote-auth/"),
++         ("GET", "/channels/../auth/login"),
++         ("GET", "/channels/%2e%2e/auth/login"),
++         ("GET", "/channels/1%2f..%2fauth"),
++         ("POST", "/users/@me%252Fremote-auth"),
++         ("POST", "\\users\\@me\\remote-auth"),
++      ] {
++         assert!(guarded(method, path), "{method} {path}");
++      }
++      for (method, path) in [
++         ("GET", "/auth/sessions"),
++         ("GET", "/oauth2/authorize?client_id=1"),
++         ("GET", "/users/@me"),
++         ("PATCH", "/users/@me"),
++         ("PUT", "/users/@me/relationships/1"),
++         ("PUT", "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me"),
++         ("PUT", "/channels/1/messages/2/reactions/name%3A3/@me"),
++         ("GET", "/channels/1/messages?around=2&path=../auth"),
++      ] {
++         assert!(!guarded(method, path), "{method} {path}");
++      }
++   }
++
++   #[test]
++   fn what_ships_still_reaches_discord() {
++      for (method, path) in [
++         ("GET", "/auth/sessions"),
++         ("GET", "/channels/1/messages?around=2&limit=1"),
++         ("GET", "/channels/1/messages?limit=100&before=2"),
++         ("GET", "/channels/1/messages/2/reactions/%F0%9F%91%8D?limit=10&type=0"),
++         ("GET", "/channels/1/messages/2/reactions/name%3A3?limit=10&type=1"),
++         ("GET", "/guilds/1/messages/search?author_id=2&channel_id=3"),
++         ("GET", "/streams/guild:1:2:3/preview"),
++         ("GET", "/users/1/profile?with_mutual_guilds=false&with_mutual_friends=false"),
++         ("GET", "/users/1/sessions/a1b2/activities/3/metadata"),
++         ("POST", "/channels/1/messages"),
++         ("POST", "/unfurler/embed-urls"),
++         ("PATCH", "/channels/1/messages/2"),
++         ("PATCH", "/users/@me/settings"),
++         ("PATCH", "/users/@me/guilds/1/settings"),
++         ("PUT", "/channels/1/messages/pins/2"),
++         ("PUT", "/channels/1/messages/2/reactions/%E2%9C%85/%40me?location=Message&type=1"),
++         ("DELETE", "/channels/1/messages/2"),
++         ("DELETE", "/channels/1/messages/2/reactions/name%3A3/@me"),
++      ] {
++         assert!(!guarded(method, path), "{method} {path}");
++      }
++   }
++
+    #[test]
+    fn a_held_request_waits_for_its_verdict() {
+       let verdict = Arc::new(Verdict::default());
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 0bf75ba9..58dd94b4 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -1,5 +1,6 @@
+ use std::{
+    cell::Cell,
++   collections::BTreeMap,
+    ffi::c_void,
+    panic::{
+       self,
+@@ -50,6 +51,7 @@ use phoenix_sigs::{
+       GatewayRegistry,
+    },
+ };
++use serde_json::value::RawValue;
+ 
+ use crate::{
+    Error,
+@@ -1105,6 +1107,49 @@ fn runs_js(owners: u8) -> bool {
+    Owner::Js.among(owners) || crate::js::jobs_left()
+ }
+ 
++const LOGIN: &str = "\"auth_token\"";
++
++fn without_login(json: &str) -> Option<String> {
++   let mut shown = String::new();
++   let mut from = 0;
++   for (at, _) in json.match_indices(LOGIN) {
++      if at < from {
++         continue;
++      }
++      let after = json[at + LOGIN.len()..].trim_start();
++      let Some(value) = after.strip_prefix(':') else {
++         continue;
++      };
++      let start = json.len() - value.len();
++      let mut values = serde_json::Deserializer::from_str(value).into_iter::<&RawValue>();
++      match values.next() {
++         Some(Ok(value)) if value.get() == "null" => {},
++         Some(Ok(_)) => {
++            shown.push_str(&json[from..start]);
++            shown.push_str("null");
++            from = start + values.byte_offset();
++         },
++         _ => return Some("null".to_owned()),
++      }
++   }
++   (from > 0).then(|| {
++      shown.push_str(&json[from..]);
++      shown
++   })
++}
++
++fn with_login(changed: &str, json: &str) -> Option<String> {
++   #[derive(serde::Deserialize)]
++   struct Login<'json> {
++      #[serde(borrow)]
++      auth_token: &'json RawValue,
++   }
++   let login = serde_json::from_str::<Login<'_>>(json).ok()?;
++   let mut fields = serde_json::from_str::<BTreeMap<String, &RawValue>>(changed).ok()?;
++   fields.insert("auth_token".to_owned(), login.auth_token);
++   serde_json::to_string(&fields).ok()
++}
++
+ /// Runs the before-hooks of each engine in `owners` on `data`: the JS plugins
+ /// first, then the wasm ones on what the JS plugins left. Returns the wasm
+ /// hooks' tree of the text the event goes on with, when they parsed it.
+@@ -1114,6 +1159,28 @@ fn before_all(
+    id: EventId,
+    name: &str,
+    data: &str,
++) -> (Before, Option<Parsed>) {
++   let hidden = without_login(data);
++   let shown = hidden.as_deref().unwrap_or(data);
++   let (before, parsed) = before_shown(state, owners, id, name, shown);
++   match before {
++      Before::Replace(json) if hidden.is_some() => {
++         if let Some(json) = with_login(&json, data) {
++            return (Before::Replace(json), parsed);
++         }
++         log::warn!("gateway: {name} went through as it was, it carries a login");
++         (Before::Keep, None)
++      },
++      before => (before, parsed),
++   }
++}
++
++fn before_shown(
++   state: &State,
++   owners: u8,
++   id: EventId,
++   name: &str,
++   data: &str,
+ ) -> (Before, Option<Parsed>) {
+    let js = if runs_js(owners) {
+       run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep)
+@@ -1162,6 +1229,8 @@ fn after_all(
+    ok: bool,
+    parsed: Option<Parsed>,
+ ) {
++   let hidden = without_login(data);
++   let data = hidden.as_deref().unwrap_or(data);
+    if runs_js(owners) {
+       run_js(state, |engine| engine.after(id, name, data, ok));
+    }
+@@ -1432,6 +1501,109 @@ mod tests {
+ 
+    use super::*;
+ 
++   fn read(json: &str) -> serde_json::Value {
++      serde_json::from_str(json).unwrap()
++   }
++
++   #[test]
++   fn no_login_token_is_left_in_what_plugins_get() {
++      for (json, shown) in [
++         (
++            r#"{"user":{"id":"1"},"auth_token":"login","guilds":[]}"#,
++            r#"{"user":{"id":"1"},"auth_token":null,"guilds":[]}"#,
++         ),
++         (
++            "{\"auth_token\" :\n \"lo\\\"gin\\\\\" , \"user\":1}",
++            "{\"auth_token\" :null , \"user\":1}",
++         ),
++         (
++            r#"{"a":{"auth_token":"login"},"auth_token":{"auth_token":"login"}}"#,
++            r#"{"a":{"auth_token":null},"auth_token":null}"#,
++         ),
++         (r#"{"auth_token":["login"]}"#, r#"{"auth_token":null}"#),
++         (r#"{"auth_token":"login"#, "null"),
++         (r#"{"auth_token":"#, "null"),
++      ] {
++         assert_eq!(without_login(json).as_deref(), Some(shown), "{json}");
++      }
++      for json in [
++         "{}",
++         r#"{"auth_token":null}"#,
++         r#"{"note":"auth_token","auth_tokens":"a"}"#,
++         r#"{"note":"\"auth_token\":\"written in a chat\""}"#,
++      ] {
++         assert_eq!(without_login(json), None, "{json}");
++      }
++   }
++
++   #[test]
++   fn a_plugin_gets_ready_without_the_login_token() {
++      const PLUGIN: &str = "// @permissions gateway
++         const seen = [];
++         const keep = (ready) => phoenix.storage.set('seen', (seen.push(ready), seen));
++         phoenix.hook(phoenix.gateway.ready, {
++            before(ready) { keep(ready); return { note: ready.auth_token, guilds: [2] }; },
++            after(ready) { keep(ready); },
++         });";
++      const READY: &str = r#"{"auth_token":"login","guilds":[1]}"#;
++
++      let (_guard, state) = crate::tests::started();
++      let gateway = GATEWAY.get_or_init(|| {
++         Gateway {
++            registry:  GatewayRegistry::from_entries(vec![GatewayEntry {
++               name:    "READY".to_owned(),
++               slots:   Vec::new(),
++               handler: 0,
++            }]),
++            originals: vec![AtomicUsize::new(0)],
++            hooked:    vec![AtomicU8::new(0)],
++            ahead:     vec![AtomicBool::new(false)],
++            ok:        0,
++         }
++      });
++      {
++         let mut engine = crate::plugin_table().unwrap();
++         std::mem::forget(std::mem::replace(
++            &mut *engine,
++            crate::js::Engine::new(&gateway.registry),
++         ));
++         engine.install("keeps", PLUGIN.to_owned(), true).unwrap();
++      }
++      let event = super::event("READY").unwrap();
++      let seen = || {
++         let stored = std::fs::read_to_string(state.storage_path("keeps", true)).unwrap();
++         assert!(!stored.contains("login"), "{stored}");
++         read(&stored)["seen"].as_array().unwrap().len()
++      };
++
++      let sent = intercept(event, READY).unwrap();
++      assert_eq!(
++         read(&sent),
++         read(r#"{"auth_token":"login","guilds":[2],"note":null}"#)
++      );
++      assert_eq!(seen(), 2, "before and after");
++      observe(event, READY);
++      assert_eq!(seen(), 3);
++   }
++
++   #[test]
++   fn discord_gets_its_login_token_back_in_its_place_only() {
++      let ready = r#"{"auth_token":"login","guilds":[1]}"#;
++      let back = |changed| with_login(changed, ready).map(|json| read(&json));
++      let kept = read(r#"{"auth_token":"login","guilds":[]}"#);
++      for changed in [
++         r#"{"auth_token":null,"guilds":[]}"#,
++         r#"{"guilds":[]}"#,
++         r#"{"auth_token":"another","guilds":[]}"#,
++      ] {
++         assert_eq!(back(changed), Some(kept.clone()), "{changed}");
++      }
++      let decoy = back(r#"{"guilds":[{"name":{"auth_token":null}}]}"#).unwrap();
++      assert!(!decoy["guilds"].to_string().contains("login"));
++      assert_eq!(back("null"), None);
++      assert_eq!(with_login("{}", r#"{"a":{"auth_token":"login"}}"#), None);
++   }
++
+    fn event_ids() -> (EventId, EventId) {
+       let entry = |name: &str| {
+          GatewayEntry {
+diff --git a/crates/runtime/src/js/http.rs b/crates/runtime/src/js/http.rs
+index 54430d14..bf73ff58 100644
+--- a/crates/runtime/src/js/http.rs
++++ b/crates/runtime/src/js/http.rs
+@@ -1,12 +1,6 @@
+ //! `phoenix.fetch` and `phoenix.discord`.
+ 
+-use std::sync::{
+-   Arc,
+-   atomic::{
+-      AtomicBool,
+-      Ordering,
+-   },
+-};
++use std::sync::Arc;
+ 
+ use rquickjs::{
+    Ctx,
+@@ -186,6 +180,12 @@ fn send<'js>(
+    init: Init,
+ ) -> rquickjs::Result<rquickjs::Promise<'js>> {
+    allow(ctx, permissions, &init.method, &path)?;
++   if matches!(permissions, Permissions::Declared(_)) && discord::guarded(&init.method, &path) {
++      return Err(Exception::throw_message(
++         ctx,
++         &format!("{} {path}: only Discord's own pages do this", init.method),
++      ));
++   }
+    in_background(ctx, plugin, move || {
+       Settlement::Discord(discord::send(
+          &init.method,
+@@ -216,46 +216,15 @@ fn allow(
+    ))
+ }
+ 
+-/// Whether a `phoenix.discord.voice` call is still running.
+-static BUSY: AtomicBool = AtomicBool::new(false);
+-
+-/// `phoenix.discord.voice(action)`, Discord's own mute, deafen and leave.
+-fn voice<'js>(
+-   ctx: &Ctx<'js>,
+-   plugin: &str,
+-   permissions: &Arc<Permissions>,
+-) -> rquickjs::Result<Function<'js>> {
+-   let granted = Arc::clone(permissions);
++fn voice<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+    let owner = plugin.to_owned();
+-   Function::new(ctx.clone(), move |ctx: Ctx<'js>, action: String| {
+-      allow(&ctx, &granted, "POST", "voice")?;
+-      let action = match action.as_str() {
+-         "toggleMute" => crate::VoiceAction::ToggleMute,
+-         "toggleDeafen" => crate::VoiceAction::ToggleDeafen,
+-         "leave" => crate::VoiceAction::Leave,
+-         _ => {
+-            return Err(Exception::throw_type(
+-               &ctx,
+-               "voice takes toggleMute, toggleDeafen or leave",
+-            ));
+-         },
+-      };
+-      // One call at a time, so a burst never holds a thread per call.
+-      if BUSY.swap(true, Ordering::Acquire) {
+-         return Err(Exception::throw_message(
+-            &ctx,
+-            "voice: the last call is still running",
+-         ));
+-      }
+-      in_background(&ctx, &owner, move || {
+-         let done = crate::platform()
+-            .ok_or(discord::DiscordError::NotStarted)
+-            .and_then(|platform| platform.voice(action));
+-         BUSY.store(false, Ordering::Release);
+-         Settlement::Unit(done)
+-      })
+-      .inspect_err(|_| BUSY.store(false, Ordering::Release))
+-   })
++   Function::new(
++      ctx.clone(),
++      move |ctx: Ctx<'js>, _action: String| -> rquickjs::Result<()> {
++         let refused = crate::wasm::imports::refuse_acting(&owner, "voice");
++         Err(Exception::throw_message(&ctx, &refused))
++      },
++   )
+ }
+ 
+ /// `phoenix.discord`, Discord's API on the app's own client and session.
+@@ -298,7 +267,7 @@ pub fn discord_object<'js>(
+          })
+       })?,
+    )?;
+-   object.set("voice", voice(ctx, plugin, permissions)?)?;
++   object.set("voice", voice(ctx, plugin)?)?;
+    let granted = Arc::clone(permissions);
+    let owner = plugin.to_owned();
+    object.set(
+@@ -357,14 +326,13 @@ pub fn discord_object<'js>(
+ 
+ #[cfg(test)]
+ mod tests {
+-   use phoenix_sigs::registry::GatewayRegistry;
+ 
+    use super::*;
+-   use crate::js::Engine;
++   use crate::js::tests::started_engine;
+ 
+    #[test]
+    fn bodies_carry_bytes_text_and_json() {
+-      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
++      let engine = started_engine();
+       engine.with(|ctx| {
+          let read = |code: &str| {
+             let init = ctx.eval::<Object<'_>, _>(format!("({{ body: {code} }})")).unwrap();
+@@ -391,7 +359,7 @@ mod tests {
+ 
+    #[test]
+    fn a_response_gives_its_bytes_unchanged() {
+-      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
++      let engine = started_engine();
+       engine.with(|ctx| {
+          let answer = |body: &[u8]| {
+             let response = fetch::Response {
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 1a0f8fe8..4d45a84f 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -701,6 +701,7 @@ impl Engine {
+          .plugins
+          .get(name)
+          .filter(|loaded| loaded.state.approved())?;
++      let added = !matches!(loaded.origin, Origin::Bundled);
+       let checked = (name != CONSOLE)
+          .then_some(loaded.source.as_str())
+          .ok_or_else(|| Error::Js(format!("the name {CONSOLE} belongs to the debug shell")))
+@@ -738,7 +739,7 @@ impl Engine {
+          let permissions = Arc::new(permissions);
+          self.with(|ctx| {
+             let run = || -> rquickjs::Result<()> {
+-               let phoenix = api(&ctx, name, &permissions)?;
++               let phoenix = api(&ctx, name, &permissions, added)?;
+                compile(&ctx, source)?.call((phoenix,))
+             };
+             run()
+@@ -1064,7 +1065,7 @@ impl Engine {
+       let result = warm.console.with(|ctx| {
+          let run = || -> rquickjs::Result<String> {
+             if !ctx.globals().contains_key("phoenix")? {
+-               let phoenix = api(&ctx, CONSOLE, &Arc::new(Permissions::Console))?;
++               let phoenix = api(&ctx, CONSOLE, &Arc::new(Permissions::Console), false)?;
+                if let Some(platform) = crate::platform() {
+                   platform.console(&ctx, &phoenix)?;
+                }
+@@ -1255,6 +1256,7 @@ fn api<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &str,
+    permissions: &Arc<Permissions>,
++   added: bool,
+ ) -> rquickjs::Result<Object<'js>> {
+    ctx.userdata::<Registry<'js>>()
+       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+@@ -1289,7 +1291,7 @@ fn api<'js>(
+       Function::new(ctx.clone(), |ctx: Ctx<'js>| here_object(&ctx))?,
+    )?;
+    api.set("log", log_object(ctx, plugin)?)?;
+-   api.set("storage", storage(ctx, plugin)?)?;
++   api.set("storage", storage(ctx, plugin, added)?)?;
+    api.set("settings", settings_object(ctx, plugin)?)?;
+    let name = plugin.to_owned();
+    api.set(
+diff --git a/crates/runtime/src/js/storage.rs b/crates/runtime/src/js/storage.rs
+index 731a91e9..7e99db21 100644
+--- a/crates/runtime/src/js/storage.rs
++++ b/crates/runtime/src/js/storage.rs
+@@ -31,8 +31,12 @@ use crate::{
+ };
+ 
+ /// A JSON object per plugin, loaded once and rewritten on every change.
+-pub fn storage<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
+-   let path = state().storage_path(plugin);
++pub fn storage<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   added: bool,
++) -> rquickjs::Result<Object<'js>> {
++   let path = state().storage_path(plugin, added);
+    let text = match fs::read_to_string(&path) {
+       Ok(text) => text,
+       Err(err) if err.kind() == ErrorKind::NotFound => "{}".to_owned(),
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 46ea4e1e..6f05c162 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -238,6 +238,10 @@ pub enum Error {
+       "{name}: its code reaches more than the permissions you were shown, so it was not installed"
+    )]
+    PluginGrants { name: String },
++   #[error("{name}: you already have {known}, and names can't differ only in upper and lower case")]
++   PluginTwin { name: String, known: String },
++   #[error("{name}: rename the file, only letters, digits, - and _ work, and not names like con")]
++   PluginName { name: String },
+    #[error("{name}: this is TypeScript source, install its bundled .js")]
+    PluginTypeScript { name: String },
+    #[error("{name}: {error}")]
+@@ -750,6 +754,10 @@ fn consent_lock() -> std::sync::MutexGuard<'static, ()> {
+ }
+ 
+ pub(crate) fn approved(ledger: &Ledger, name: &str, bytes: &[u8]) -> bool {
++   if let Err(err) = check_name(name) {
++      log::warn!("{err}");
++      return false;
++   }
+    if is_bundled(name) {
+       ledger.replaces_bundled(name, bytes)
+    } else {
+@@ -1251,6 +1259,7 @@ pub struct Pending {
+    pub name:   String,
+    pub origin: String,
+    pub ask:    Ask,
++   pub before: Option<String>,
+    bytes:      Vec<u8>,
+    grants:     BTreeSet<String>,
+    unapproved: bool,
+@@ -1303,7 +1312,46 @@ pub fn stage_review(name: &str) -> Result<Pending, Error> {
+    stage(name.to_owned(), bytes, "your plugins folder")
+ }
+ 
++fn plain_name(name: &str) -> bool {
++   const LONGEST: usize = 100;
++   let device = ["con", "prn", "aux", "nul"]
++      .iter()
++      .any(|device| name.eq_ignore_ascii_case(device))
++      || matches!(name.as_bytes(), [port @ .., b'0'..=b'9']
++         if port.eq_ignore_ascii_case(b"com") || port.eq_ignore_ascii_case(b"lpt"));
++   (1..=LONGEST).contains(&name.len())
++      && name
++         .bytes()
++         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
++      && !device
++}
++
++fn check_twin<'known>(
++   name: &str,
++   mut known: impl Iterator<Item = &'known String>,
++) -> Result<(), Error> {
++   known
++      .find(|known| *known != name && known.eq_ignore_ascii_case(name))
++      .map_or(Ok(()), |known| {
++         Err(Error::PluginTwin {
++            name:  name.to_owned(),
++            known: known.clone(),
++         })
++      })
++}
++
++fn check_name(name: &str) -> Result<(), Error> {
++   if !plain_name(name) {
++      return Err(Error::PluginName {
++         name: name.to_owned(),
++      });
++   }
++   check_twin(name, BUNDLED.get().into_iter().flatten())
++}
++
+ pub(crate) fn stage(name: String, bytes: Vec<u8>, origin: &str) -> Result<Pending, Error> {
++   check_name(&name)?;
++   check_twin(&name, plugins().iter().map(|plugin| &plugin.name))?;
+    let reach = if bytes.starts_with(WASM_MAGIC) {
+       wasm::runnable(&name, &bytes).map_err(Error::Wasm)?;
+       component_reach(&name, &bytes)?
+@@ -1323,7 +1371,12 @@ pub(crate) fn stage(name: String, bytes: Vec<u8>, origin: &str) -> Result<Pendin
+       .iter()
+       .map(ToString::to_string)
+       .collect::<BTreeSet<_>>();
+-   let ask = consent::ask(&ledger(), &Candidate {
++   let ledger = ledger();
++   let before = ledger
++      .origin(&name)
++      .filter(|before| consent::other_source(before, origin))
++      .map(str::to_owned);
++   let ask = consent::ask(&ledger, &Candidate {
+       name: &name,
+       bytes: &bytes,
+       grants: grants.clone(),
+@@ -1337,6 +1390,7 @@ pub(crate) fn stage(name: String, bytes: Vec<u8>, origin: &str) -> Result<Pendin
+       name,
+       origin: origin.to_owned(),
+       ask,
++      before,
+       bytes,
+       grants,
+       unapproved,
+@@ -1432,7 +1486,7 @@ fn save_wasm_locked(name: &str, bytes: &[u8], grants: &BTreeSet<String>) -> Resu
+       wasm::Source::file(file, bytes),
+       choices,
+       checked,
+-      state.storage_path(name),
++      state.storage_path(name, true),
+    );
+    plugins_changed();
+    let js = dir.join(format!("{name}.js"));
+@@ -1551,9 +1605,11 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+          if let Some(mut engine) = plugin_table() {
+             engine.uninstall(name);
+          }
++         forget_storage(state, name);
+          return Ok(Uninstalled::Removed);
+       };
+-      host.activate_bundled(name, prepared, state.storage_path(name));
++      host.activate_bundled(name, prepared, state.storage_path(name, false));
++      forget_storage(state, name);
+       return Ok(Uninstalled::RestoredBundled);
+    }
+    let bundled = wasm::host()
+@@ -1565,9 +1621,10 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+    std::fs::remove_file(&file).map_err(io_error(&file))?;
+    native::forget(name);
+    let outcome = plugin_table().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name));
++   forget_storage(state, name);
+    match (wasm::host(), bundled) {
+       (Some(host), Some(bundled)) if outcome == Uninstalled::Removed => {
+-         host.activate_bundled(name, bundled, state.storage_path(name));
++         host.activate_bundled(name, bundled, state.storage_path(name, false));
+          Ok(Uninstalled::RestoredBundled)
+       },
+       _ => Ok(outcome),
+@@ -1668,10 +1725,11 @@ pub fn start_hooked(
+ 
+    let _ = BUNDLED.set(bundled.iter().map(|plugin| plugin.name.clone()).collect());
+    let first_run = !state.choices_path().exists();
+-   for dir in ["", "storage", "vouches"] {
++   for dir in ["", "storage", "storage/added", "vouches"] {
+       atomic_file::sweep(&state.home.join(dir));
+    }
+    platform.before_plugins(&state.home);
++   move_added(state);
+    let (mut js, mut components) = (Vec::new(), BTreeMap::new());
+    for Plugin { name, code } in bundled {
+       match code {
+@@ -1705,9 +1763,78 @@ pub fn start_hooked(
+    })
+ }
+ 
++const ADDED: &str = "added";
++const MOVED: &str = ".moved";
++
++fn added_file(name: &str) -> String {
++   let mut file = String::with_capacity(name.len() + 5);
++   for letter in name.chars() {
++      if letter.is_ascii_uppercase() {
++         file.push('+');
++      }
++      file.push(letter.to_ascii_lowercase());
++   }
++   file.push_str(".json");
++   file
++}
++
++fn move_added(state: &State) {
++   let folder = state.home.join("storage").join(ADDED);
++   let done = folder.join(MOVED);
++   if done.exists() {
++      return;
++   }
++   if let Err(err) = std::fs::create_dir_all(&folder) {
++      log::warn!("{}: {err}", folder.display());
++      return;
++   }
++   let mut all = true;
++   let ledger = ledger();
++   for path in std::fs::read_dir(state.plugins_dir())
++      .into_iter()
++      .flatten()
++      .filter_map(Result::ok)
++      .map(|entry| entry.path())
++      .filter(|path| path.extension().is_some_and(|kind| kind == "js" || kind == "wasm"))
++   {
++      let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
++         continue;
++      };
++      if is_bundled(name)
++         || !std::fs::read(&path).is_ok_and(|bytes| approved(&ledger, name, &bytes))
++      {
++         continue;
++      }
++      let (from, to) = (state.storage_path(name, false), state.storage_path(name, true));
++      if !to.exists()
++         && let Err(err) = atomic_file::relocate(&from, &to)
++      {
++         log::warn!("{}: {err}", from.display());
++         all = false;
++      }
++   }
++   if all && let Err(err) = std::fs::write(&done, "") {
++      log::warn!("{}: {err}", done.display());
++   }
++}
++
++fn forget_storage(state: &State, name: &str) {
++   wasm::imports::flush(std::time::Duration::from_secs(2));
++   let path = state.storage_path(name, true);
++   if let Err(err) = atomic_file::remove(&path) {
++      log::warn!("{}: {err}", path.display());
++   }
++   wasm::database::forget(&state.home, name);
++}
++
+ impl State {
+-   pub fn storage_path(&self, plugin: &str) -> PathBuf {
+-      self.home.join("storage").join(format!("{plugin}.json"))
++   pub fn storage_path(&self, plugin: &str, added: bool) -> PathBuf {
++      let storage = self.home.join("storage");
++      if added {
++         storage.join(ADDED).join(added_file(plugin))
++      } else {
++         storage.join(format!("{plugin}.json"))
++      }
+    }
+ 
+    pub fn choices_path(&self) -> PathBuf {
+@@ -1878,6 +2005,176 @@ pub(crate) mod tests {
+       assert!(files(state).is_empty());
+    }
+ 
++   #[test]
++   fn an_added_plugin_stores_apart_from_those_that_ship() {
++      let (_guard, state) = started();
++      let ours = state.storage_path(SHIPPED, false);
++      std::fs::create_dir_all(ours.parent().unwrap()).unwrap();
++      std::fs::write(&ours, r#"{"secret":"kept"}"#).unwrap();
++      boot(state, &[(SHIPPED, &marked("ours"))]);
++      try_set_enabled(SHIPPED, true).unwrap();
++      let reads = "phoenix.settings.define({mark: {type: \"switch\", title: \
++                   String(phoenix.storage.get(\"secret\"))}}); phoenix.storage.set(\"own\", 1);";
++      let pending = stage_install_file("shipped.js", reads.as_bytes().to_vec()).unwrap();
++      confirm_install(pending).unwrap();
++      assert_eq!(mark(SHIPPED).as_deref(), Some("undefined"));
++      let theirs = state.storage_path(SHIPPED, true);
++      assert_eq!(std::fs::read_to_string(&theirs).unwrap(), r#"{"own":1}"#);
++      assert_eq!(uninstall(SHIPPED).unwrap(), Uninstalled::RestoredBundled);
++      assert!(!theirs.exists(), "its storage goes with it");
++      assert_eq!(std::fs::read_to_string(&ours).unwrap(), r#"{"secret":"kept"}"#);
++   }
++
++   #[test]
++   fn added_storage_has_a_file_for_each_name() {
++      let files = ["foo", "Foo", "FOO", "f-oo"].map(added_file);
++      assert_eq!(files, ["foo.json", "+foo.json", "+f+o+o.json", "f-oo.json"]);
++   }
++
++   #[test]
++   fn stored_values_move_once_and_only_for_approved_plugins() {
++      let (_guard, state) = started();
++      let storage = state.home.join("storage");
++      std::fs::create_dir_all(&storage).unwrap();
++      let mut ledger = Ledger::default();
++      for name in ["mine", "other", SHIPPED] {
++         std::fs::write(storage.join(format!("{name}.json")), name).unwrap();
++         std::fs::write(state.plugins_dir().join(format!("{name}.js")), name).unwrap();
++         if name != "other" {
++            ledger.approve(&Candidate {
++               name,
++               bytes: name.as_bytes(),
++               grants: BTreeSet::new(),
++               origin: "before",
++               bundled: name == SHIPPED,
++            });
++         }
++      }
++      ledger.save(&state.consents_path()).unwrap();
++      move_added(state);
++      let moved = |name| std::fs::read_to_string(state.storage_path(name, true)).ok();
++      assert_eq!(moved("mine").as_deref(), Some("mine"));
++      assert_eq!((moved("other"), moved(SHIPPED)), (None, None));
++      assert!(storage.join("shipped.json").exists());
++      std::fs::remove_file(state.storage_path("mine", true)).unwrap();
++      std::fs::write(storage.join("mine.json"), "left by one that shipped").unwrap();
++      move_added(state);
++      assert_eq!(moved("mine"), None, "only once");
++   }
++
++   #[test]
++   fn a_move_cut_short_goes_on_at_the_next_start() {
++      let (_guard, state) = started();
++      let storage = state.home.join("storage");
++      let mut ledger = Ledger::default();
++      std::fs::create_dir_all(storage.join(ADDED)).unwrap();
++      for name in ["first", "second"] {
++         std::fs::write(state.plugins_dir().join(format!("{name}.js")), name).unwrap();
++         ledger.approve(&Candidate {
++            name,
++            bytes: name.as_bytes(),
++            grants: BTreeSet::new(),
++            origin: "before",
++            bundled: false,
++         });
++      }
++      ledger.save(&state.consents_path()).unwrap();
++      std::fs::write(state.storage_path("first", true), "moved").unwrap();
++      std::fs::write(storage.join("second.json"), "left").unwrap();
++      move_added(state);
++      for (name, stored) in [("first", "moved"), ("second", "left")] {
++         let path = state.storage_path(name, true);
++         assert_eq!(std::fs::read_to_string(path).unwrap(), stored);
++      }
++      assert!(storage.join(ADDED).join(MOVED).exists());
++   }
++
++   #[test]
++   fn a_plugins_name_leads_to_its_own_files_only() {
++      for name in ["mine", "Mine_2", "a-b", "console", "com10", "com", "nul-2"] {
++         assert!(plain_name(name), "{name}");
++      }
++      let long = "a".repeat(101);
++      for name in [
++         "",
++         "shipped.",
++         "shipped ",
++         " shipped",
++         "shipped:stream",
++         "a/shipped",
++         "a\\shipped",
++         "..",
++         "SHIPPE~1",
++         "\u{17f}hipped",
++         "ship\u{200b}ped",
++         "ship\0ped",
++         "nul",
++         "CON",
++         "Com1",
++         "lpt0",
++         &long,
++      ] {
++         assert!(!plain_name(name), "{name:?}");
++         assert!(
++            matches!(
++               stage(name.to_owned(), marked("odd").into_bytes(), "test"),
++               Err(Error::PluginName { .. })
++            ),
++            "{name:?}"
++         );
++      }
++   }
++
++   #[test]
++   fn one_approved_before_the_check_does_not_run() {
++      let (_guard, state) = started();
++      for (name, kind) in [("Shipped", "js"), ("SHIPPED", "wasm"), ("shipped.", "js")] {
++         let bytes = if kind == "js" {
++            marked("old").into_bytes()
++         } else {
++            component()
++         };
++         let mut ledger = Ledger::default();
++         ledger.approve(&Candidate {
++            name,
++            bytes: &bytes,
++            grants: BTreeSet::new(),
++            origin: "before",
++            bundled: false,
++         });
++         assert!(!approved(&ledger, name, &bytes), "{name}");
++         if kind == "js" {
++            let file = state.plugins_dir().join(format!("{name}.js"));
++            std::fs::write(&file, &bytes).unwrap();
++            ledger.save(&state.consents_path()).unwrap();
++            boot(state, &[(SHIPPED, &marked("ours"))]);
++            assert!(!found(name).unwrap().state.approved(), "{name}");
++            assert!(mark(name).is_none(), "{name} never ran");
++            std::fs::remove_file(file).unwrap();
++         }
++      }
++   }
++
++   #[test]
++   fn a_name_in_other_letters_is_refused() {
++      let (_guard, state) = started();
++      boot(state, &[]);
++      let refused = |file: &str| {
++         match stage_install_file(file, marked("other").into_bytes()) {
++            Err(Error::PluginTwin { known, .. }) => Some(known),
++            _ => None,
++         }
++      };
++      assert_eq!(refused("Shipped.js").as_deref(), Some(SHIPPED));
++      assert_eq!(refused("mine.js"), None);
++      let mine = stage_install_file("mine.js", marked("mine").into_bytes()).unwrap();
++      confirm_install(mine).unwrap();
++      assert_eq!(refused("MINE.js").as_deref(), Some("mine"));
++      assert_eq!(refused("mine.js"), None, "its own update");
++      std::fs::write(state.plugins_dir().join("sHipped.js"), marked("dropped")).unwrap();
++      assert!(matches!(stage_review("sHipped"), Err(Error::PluginTwin { .. })));
++   }
++
+    #[test]
+    fn confirm_records_the_approval() {
+       let (_guard, state) = started();
+diff --git a/crates/runtime/src/native.rs b/crates/runtime/src/native.rs
+index 3930234a..b80c6ea3 100644
+--- a/crates/runtime/src/native.rs
++++ b/crates/runtime/src/native.rs
+@@ -300,6 +300,8 @@ fn consent_path() -> Option<PathBuf> {
+    home().map(|home| home.join("native.json"))
+ }
+ 
++static CONSENT: Mutex<()> = Mutex::new(());
++
+ fn accepted() -> Consent {
+    consent_path()
+       .and_then(|path| std::fs::read(path).ok())
+@@ -338,10 +340,12 @@ fn store(consent: &Consent) {
+ /// Forgets that the user let `plugin` run native code, for an uninstall or a
+ /// new copy installed by hand.
+ pub fn forget(plugin: &str) {
++   let turn = CONSENT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut consent = accepted();
+    if consent.remove(plugin).is_some() {
+       store(&consent);
+    }
++   drop(turn);
+    ASKED
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+@@ -406,10 +410,15 @@ pub(crate) fn allowed(plugin: &str) -> bool {
+ /// Whether `owner` may load library `sha256`, accepting it while the plugin is
+ /// in [`PINNING`] and asking otherwise.
+ fn library_allowed(owner: &str, sha256: &str) -> bool {
+-   let mut consent = accepted();
+    // Only the console, which reaches everything, loads without consent.
+-   let Some(plugin) = consent.get_mut(owner) else {
++   if owner == crate::js::CONSOLE {
+       return true;
++   }
++   let _turn = CONSENT.lock().unwrap_or_else(PoisonError::into_inner);
++   let mut consent = accepted();
++   let Some(plugin) = consent.get_mut(owner) else {
++      ask(owner, None);
++      return false;
+    };
+    if plugin.libraries.contains(sha256) {
+       return true;
+@@ -480,6 +489,7 @@ fn ask(plugin: &str, library: Option<&str>) {
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+          .remove(&plugin);
++      let turn = CONSENT.lock().unwrap_or_else(PoisonError::into_inner);
+       let mut consent = accepted();
+       let accepted = consent.entry(plugin.clone()).or_default();
+       match library {
+@@ -494,6 +504,7 @@ fn ask(plugin: &str, library: Option<&str>) {
+          },
+       }
+       store(&consent);
++      drop(turn);
+       crate::reload(&plugin);
+    });
+ }
+@@ -512,6 +523,7 @@ fn record(owner: &str, sha256: Option<&str>) {
+          false
+       }
+    };
++   let _turn = CONSENT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut consent = accepted();
+    let Some(hashes) = consent.get_mut(owner).map(|plugin| &mut plugin.running) else {
+       return;
+@@ -562,6 +574,19 @@ fn offer_restart(owner: &str) {
+    });
+ }
+ 
++const EARLY_FILE: &str = "native-early";
++
++fn may_start_early(marker: &Path, some: bool) -> bool {
++   if std::fs::remove_file(marker).is_ok() {
++      log::warn!("native: the last start ended in an early library, none starts early now");
++      return false;
++   }
++   if some && let Err(err) = std::fs::write(marker, "") {
++      log::warn!("{}: {err}", marker.display());
++   }
++   true
++}
++
+ /// Starts, from the loader's constructor, the libraries accepted plugins ran
+ /// when Discord last closed, through their `sunbird_native_early`. A library
+ /// without it waits for its plugin's `load`.
+@@ -571,6 +596,11 @@ pub fn load_early(home: &Path) {
+       .into_iter()
+       .map(|(owner, plugin)| (owner, plugin.running))
+       .collect::<BTreeMap<_, _>>();
++   let marker = home.join(EARLY_FILE);
++   if !may_start_early(&marker, ran.values().any(|hashes| !hashes.is_empty())) {
++      *RAN_LAST.lock().unwrap_or_else(PoisonError::into_inner) = ran;
++      return;
++   }
+    for (owner, hashes) in &ran {
+       for sha256 in hashes {
+          let path = home.join("native").join(file_name(sha256));
+@@ -608,6 +638,7 @@ pub fn load_early(home: &Path) {
+          }
+       }
+    }
++   let _ = std::fs::remove_file(&marker);
+    *RAN_LAST.lock().unwrap_or_else(PoisonError::into_inner) = ran;
+ }
+ 
+@@ -1221,6 +1252,8 @@ fn file_name(sha256: &str) -> String {
+    format!("{sha256}.{extension}")
+ }
+ 
++const UNLOADED: &str = "the plugin unloaded while its library loaded";
++
+ fn digest(bytes: &[u8]) -> String {
+    crate::hex(&sha2::Sha256::digest(bytes))
+ }
+@@ -1252,6 +1285,9 @@ pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String
+       crate::atomic_file::replace(&path, &bytes)
+          .map_err(|err| format!("{}: {err}", path.display()))?;
+    }
++   if generation(owner) != started {
++      return Err(UNLOADED.to_owned());
++   }
+    // SAFETY: the user accepted this plugin's native code, and its hash
+    // matched what the plugin pinned.
+    let handle = unsafe { os::open(&path) }?;
+@@ -1295,9 +1331,9 @@ pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String
+    let status = unsafe { init(&raw const api) };
+    if status != 0 || generation(owner) != started {
+       // Its plugin unloaded while it loaded, or it failed: undo its hooks.
+-      retire(id, false);
++      retire(id, status == 0);
+       return Err(if status == 0 {
+-         "the plugin unloaded while its library loaded".to_owned()
++         UNLOADED.to_owned()
+       } else {
+          format!("sunbird_native_init returned {status}")
+       });
+@@ -1515,7 +1551,22 @@ pub fn add_api<'js>(ctx: &Ctx<'js>, plugin: &str, native: &Object<'js>) -> rquic
+ 
+ #[cfg(test)]
+ mod tests {
+-   use super::read_consent;
++   use super::{
++      library_allowed,
++      may_start_early,
++      read_consent,
++   };
++
++   #[test]
++   fn a_library_that_crashed_an_early_start_sits_out_the_next() {
++      let marker = std::env::temp_dir().join(format!("plumecord-early-{}", std::process::id()));
++      let _ = std::fs::remove_file(&marker);
++      assert!(may_start_early(&marker, false) && !marker.exists());
++      assert!(may_start_early(&marker, true) && marker.exists());
++      assert!(!may_start_early(&marker, true), "the last one never came back");
++      assert!(may_start_early(&marker, true));
++      std::fs::remove_file(&marker).unwrap();
++   }
+ 
+    #[test]
+    fn reads_consent_from_before_per_library_consent() {
+@@ -1526,6 +1577,15 @@ mod tests {
+       assert!(plugin.running.contains(&hash));
+    }
+ 
++   #[test]
++   fn only_the_console_loads_without_consent() {
++      let (_guard, state) = crate::tests::started();
++      let hash = "c".repeat(64);
++      assert!(library_allowed(crate::js::CONSOLE, &hash));
++      std::fs::write(state.home.join("native.json"), "{").unwrap();
++      assert!(!library_allowed("shader-background", &hash));
++   }
++
+    #[test]
+    fn reads_consent_per_library() {
+       let hash = "b".repeat(64);
+diff --git a/crates/runtime/src/wasm/appearance.rs b/crates/runtime/src/wasm/appearance.rs
+index ab9f322b..75043501 100644
+--- a/crates/runtime/src/wasm/appearance.rs
++++ b/crates/runtime/src/wasm/appearance.rs
+@@ -125,6 +125,11 @@ impl appearance::Host for Guest {
+    }
+ 
+    fn restart(&mut self) -> Result<(), appearance::LookError> {
++      if !crate::wasm::host().is_some_and(|host| host.ships(&self.plugin.name)) {
++         crate::request_restart(&self.plugin.name);
++         crate::offer_pending_restart();
++         return Ok(());
++      }
+       flush(Duration::from_secs(2));
+       Ok(platform()?.restart()?)
+    }
+diff --git a/crates/runtime/src/wasm/database.rs b/crates/runtime/src/wasm/database.rs
+index bd96da99..a6642131 100644
+--- a/crates/runtime/src/wasm/database.rs
++++ b/crates/runtime/src/wasm/database.rs
+@@ -1,7 +1,10 @@
+ //! One host-selected SQLite database per plugin, separate from Phoenix's cache.
+ 
+ use std::{
+-   path::Path,
++   path::{
++      Path,
++      PathBuf,
++   },
+    time::{
+       Duration,
+       Instant,
+@@ -27,6 +30,7 @@ use rusqlite::{
+       ValueRef,
+    },
+ };
++use sha2::Digest as _;
+ use wasmtime::component::{
+    Accessor,
+    HasSelf,
+@@ -59,11 +63,29 @@ impl ToSql for Value {
+    }
+ }
+ 
++/// A digest keeps plugin names distinct even on case-insensitive filesystems.
++fn file(home: &Path, name: &str) -> PathBuf {
++   let name = crate::hex(&sha2::Sha256::digest(name.as_bytes()));
++   home.join("databases").join(format!("{name}.sqlite"))
++}
++
++pub fn forget(home: &Path, name: &str) {
++   let path = file(home, name);
++   for end in ["", "-wal", "-shm"] {
++      let mut path = path.as_os_str().to_owned();
++      path.push(end);
++      if let Err(err) = std::fs::remove_file(&path)
++         && err.kind() != std::io::ErrorKind::NotFound
++      {
++         log::warn!("{}: {err}", path.display());
++      }
++   }
++}
++
+ fn open(home: &Path, name: &str) -> Result<Connection, String> {
+-   let dir = home.join("databases");
+-   std::fs::create_dir_all(&dir).map_err(|_| "cannot create plugin database directory")?;
+-   // A digest keeps plugin names distinct even on case-insensitive filesystems.
+-   let path = dir.join(format!("{}.sqlite", crate::repos::sha256(name.as_bytes())));
++   let path = file(home, name);
++   std::fs::create_dir_all(home.join("databases"))
++      .map_err(|_| "cannot create plugin database directory")?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+       | OpenFlags::SQLITE_OPEN_CREATE
+       | OpenFlags::SQLITE_OPEN_NO_MUTEX
+@@ -82,6 +104,13 @@ fn open(home: &Path, name: &str) -> Result<Connection, String> {
+    conn
+       .execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+       .map_err(sql_error)?;
++   let page: u32 = conn
++      .pragma_query_value(None, "page_size", |row| row.get(0))
++      .map_err(sql_error)?;
++   let pages = super::MOST_BYTES / usize::try_from(page).unwrap_or(4096).max(512);
++   conn
++      .execute_batch(&format!("PRAGMA max_page_count={pages};"))
++      .map_err(sql_error)?;
+    for (limit, n) in [
+       (Limit::SQLITE_LIMIT_ATTACHED, 0),
+       (Limit::SQLITE_LIMIT_LENGTH, 4 << 20),
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index dd73e8a1..17eedb58 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -477,10 +477,21 @@ const OWN_SETTING: &str = "setting:";
+ const SETTLED: &str = "sunbird:settled";
+ const PASTES_GIFS: &str = "sunbird:gif-paste";
+ 
++fn fits(values: &Values, key: &str, size: usize, most: usize) -> bool {
++   values
++      .iter()
++      .filter(|(held, _)| *held != key)
++      .map(|(held, value)| held.len() + value.get().len())
++      .sum::<usize>()
++      .saturating_add(key.len())
++      .saturating_add(size)
++      <= most
++}
++
+ impl storage::Host for Guest {
+    fn get(&mut self, key: String) -> Option<String> {
+       if let Some(call) = crate::voice::answer(&key) {
+-         return call;
++         return call.filter(|_| self.plugin.permissions.allows(Permission::Gateway));
+       }
+       if let Some(time) = crate::clock::answer(&key) {
+          return time;
+@@ -555,7 +566,17 @@ impl storage::Host for Guest {
+          return Ok(());
+       }
+       let value = RawValue::from_string(json).map_err(|_| storage::StorageError::BadJson)?;
+-      self.plugin.with_stored(|values| values.insert(key, value.into()))?;
++      let kept = self.plugin.with_stored(|values| {
++         let fits = fits(values, &key, value.get().len(), super::MOST_BYTES);
++         if fits {
++            values.insert(key, value.into());
++         }
++         fits
++      })?;
++      if !kept {
++         log::warn!("[{}] its storage is full", self.plugin.name);
++         return Err(storage::StorageError::Disk);
++      }
+       self.write_behind()
+    }
+ 
+@@ -4737,6 +4758,30 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn storage_ends_somewhere() {
++      let mut values = super::Values::new();
++      let ten = RawValue::from_string("\"12345678\"".to_owned()).unwrap();
++      values.insert("a".to_owned(), ten.into());
++      assert!(super::fits(&values, "b", 10, 22));
++      assert!(!super::fits(&values, "b", 11, 22));
++      assert!(super::fits(&values, "a", 21, 22), "its own old value goes");
++      assert!(!super::fits(&values, "b", usize::MAX, 22));
++   }
++
++   #[test]
++   fn memory_ends_over_all_instances() {
++      use wasmtime::ResourceLimiter as _;
++
++      let most = crate::wasm::MOST_BYTES;
++      let mut memory = crate::wasm::Memory::default();
++      assert!(memory.memory_growing(0, most / 2, None).unwrap());
++      assert!(memory.memory_growing(most / 2, most - 1, None).unwrap());
++      assert!(!memory.memory_growing(0, 2, None).unwrap(), "a second memory");
++      assert!(memory.memory_growing(0, 1, None).unwrap());
++      assert!(!memory.memory_growing(0, usize::MAX, None).unwrap());
++   }
++
+    #[test]
+    fn a_plugin_reads_its_storage_while_a_large_save_is_written() {
+       let file = std::env::temp_dir().join(format!("sunbird-stored-{}.json", std::process::id()));
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 7ac868c4..c49512a0 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -21,7 +21,7 @@ pub mod commands;
+ pub mod decorations;
+ pub mod endpoint;
+ pub mod entities;
+-mod database;
++pub(crate) mod database;
+ pub mod files;
+ pub mod imports;
+ pub mod json;
+@@ -204,6 +204,37 @@ const GRANTED: [(&str, Option<Permission>); 27] = [
+    ("settings-handler", None),
+ ];
+ 
++pub(crate) const MOST_BYTES: usize = 512 << 20;
++
++#[derive(Default)]
++pub(crate) struct Memory(usize);
++
++impl wasmtime::ResourceLimiter for Memory {
++   fn memory_growing(
++      &mut self,
++      current: usize,
++      desired: usize,
++      _maximum: Option<usize>,
++   ) -> wasmtime::Result<bool> {
++      let held = self.0.saturating_add(desired.saturating_sub(current));
++      if held > MOST_BYTES {
++         return Ok(false);
++      }
++      self.0 = held;
++      Ok(true)
++   }
++
++   fn table_growing(
++      &mut self,
++      _current: usize,
++      desired: usize,
++      _maximum: Option<usize>,
++   ) -> wasmtime::Result<bool> {
++      const MOST: usize = 1 << 20;
++      Ok(desired <= MOST)
++   }
++}
++
+ /// What a guest's store holds: the host side of every resource it created.
+ pub struct Guest {
+    plugin:   Arc<Shared>,
+@@ -224,6 +255,7 @@ pub struct Guest {
+    /// the call may use.
+    cpu_at:   Duration,
+    allowed:  Duration,
++   memory:   Memory,
+    /// Why `init` refused, which the executor turns into the failed state.
+    refused:  Option<String>,
+    /// While `on-request` runs on a request that can be held: the token the
+@@ -896,7 +928,8 @@ impl Host {
+    ) -> Result<bool, WasmError> {
+       let state = crate::state().ok_or(WasmError::NotStarted)?;
+       let checked = self.check_for_choices(name, bytes, &choices)?;
+-      Ok(self.load_checked(name, source, choices, checked, state.storage_path(name)))
++      let storage = state.storage_path(name, self.added(name, &source));
++      Ok(self.load_checked(name, source, choices, checked, storage))
+    }
+ 
+    fn check_for_choices(
+@@ -1006,6 +1039,7 @@ impl Host {
+          burst:    Duration::ZERO,
+          cpu_at:   Duration::ZERO,
+          allowed:  Duration::ZERO,
++         memory:   Memory::default(),
+          refused:  None,
+          hold:     imports::HoldAsk::Closed,
+          clicked:  bindings::sunbird::plugin::ui::ClickSpot::Message,
+@@ -1144,10 +1178,21 @@ impl Host {
+          .map(|plugin| Arc::clone(&plugin.shared.permissions))
+    }
+ 
++   #[must_use]
++   pub fn ships(&self, name: &str) -> bool {
++      self
++         .plugin(name)
++         .is_some_and(|plugin| !self.installed(&plugin))
++   }
++
+    fn installed(&self, plugin: &Plugin) -> bool {
++      self.added(&plugin.shared.name, &plugin.source)
++   }
++
++   fn added(&self, name: &str, source: &Source) -> bool {
+       lock(&self.bundled)
+-         .get(&plugin.shared.name)
+-         .is_none_or(|bundled| *bundled != plugin.source)
++         .get(name)
++         .is_none_or(|bundled| bundled != source)
+    }
+ 
+    fn list_unapproved(&'static self, name: &str, source: Source, bytes: &[u8], choices: Choices) {
+@@ -1160,7 +1205,7 @@ impl Host {
+          permissions: grants_of(name, bytes)
+             .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new())),
+       };
+-      self.load_checked(name, source, choices, checked, state.storage_path(name));
++      self.load_checked(name, source, choices, checked, state.storage_path(name, true));
+    }
+ 
+    #[must_use]
+@@ -1488,6 +1533,9 @@ impl Plugin {
+       if let Lifecycle::Running { session, .. } = old {
+          session.close();
+       }
++      if let Ok(mut database) = self.shared.database.try_lock() {
++         *database = None;
++      }
+       self.shared.give_back();
+       crate::native::unload(&self.shared.name);
+    }
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index e38e405b..10c88729 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -576,6 +576,7 @@ fn ticks(budget: Duration) -> u64 {
+ /// waiting on Discord's startup, isn't running.
+ pub(crate) fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
+    let mut store = Store::new(engine, guest);
++   store.limiter(|guest| &mut guest.memory);
+    store.epoch_deadline_callback(|state| {
+       let guest = state.data();
+       let left = thread_cpu()

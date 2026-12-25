@@ -1,0 +1,1647 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Start and update faster
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/hook/src/awake.rs             |  67 +++-
+ crates/hook/src/lib.rs               |   2 +-
+ crates/inject/src/main.rs            | 451 +++++++++++++++++++++++----
+ crates/inject/src/update.rs          | 160 +++++++++-
+ crates/runtime-desktop/src/arity.rs  |   8 +-
+ crates/runtime-desktop/src/health.rs |  31 ++
+ crates/runtime-desktop/src/lib.rs    |   2 +
+ crates/runtime/src/vouches.rs        |  25 +-
+ crates/runtime/src/wasm/mod.rs       |  59 ++--
+ crates/sigs/src/located.rs           | 130 +++++++-
+ 10 files changed, 821 insertions(+), 114 deletions(-)
+
+diff --git a/crates/hook/src/awake.rs b/crates/hook/src/awake.rs
+index a590ea05..e61b792d 100644
+--- a/crates/hook/src/awake.rs
++++ b/crates/hook/src/awake.rs
+@@ -1,4 +1,10 @@
+-use std::ffi::c_void;
++use std::{
++   ffi::c_void,
++   sync::atomic::{
++      AtomicUsize,
++      Ordering,
++   },
++};
+ 
+ type Handle = *mut c_void;
+ 
+@@ -38,11 +44,31 @@ impl Drop for Thread {
+    }
+ }
+ 
+-pub struct Awake(Vec<(Thread, i32)>);
++static HELD: AtomicUsize = AtomicUsize::new(0);
++
++pub struct Held(#[expect(dead_code, reason = "lowers the threads again")] Awake);
++
++#[must_use]
++pub fn hold() -> Held {
++   let awake = Awake::raise();
++   HELD.fetch_add(1, Ordering::AcqRel);
++   Held(awake)
++}
++
++impl Drop for Held {
++   fn drop(&mut self) {
++      HELD.fetch_sub(1, Ordering::AcqRel);
++   }
++}
++
++pub(crate) struct Awake(Vec<(Thread, i32)>);
+ 
+ impl Awake {
+-   pub fn raise() -> Self {
++   pub(crate) fn raise() -> Self {
+       let mut raised = Vec::new();
++      if HELD.load(Ordering::Acquire) > 0 {
++         return Self(raised);
++      }
+       let mut last: Option<Thread> = None;
+       loop {
+          let mut next = std::ptr::null_mut();
+@@ -106,6 +132,8 @@ mod tests {
+       },
+    };
+ 
++   static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
+    use super::{
+       Awake,
+       GetCurrentProcess,
+@@ -126,6 +154,9 @@ mod tests {
+ 
+    #[test]
+    fn threads_are_raised_and_get_their_priority_back() {
++      let _serial = SERIAL
++         .lock()
++         .unwrap_or_else(std::sync::PoisonError::into_inner);
+       let (stop, wait) = mpsc::channel::<()>();
+       let thread = std::thread::spawn(move || wait.recv());
+       let handle = thread.as_raw_handle().cast();
+@@ -147,6 +178,33 @@ mod tests {
+       assert!(thread.join().is_ok());
+    }
+ 
++   #[test]
++   fn hooks_leave_threads_alone_while_they_are_held() {
++      let _serial = SERIAL
++         .lock()
++         .unwrap_or_else(std::sync::PoisonError::into_inner);
++      let (stop, wait) = mpsc::channel::<()>();
++      let thread = std::thread::spawn(move || wait.recv());
++      let handle = thread.as_raw_handle().cast();
++      // SAFETY: the join handle keeps the thread handle open.
++      let priority = || unsafe { GetThreadPriority(handle) };
++      // SAFETY: as above.
++      unsafe { SetThreadPriority(handle, IDLE) };
++
++      let held = super::hold();
++      assert_eq!(priority(), HIGHEST);
++      let hook = Awake::raise();
++      assert!(hook.0.is_empty());
++      drop(hook);
++      assert_eq!(priority(), HIGHEST, "one hook less does not lower them");
++      drop(held);
++      assert_eq!(priority(), IDLE);
++      assert!(!Awake::raise().0.is_empty());
++
++      drop(stop);
++      assert!(thread.join().is_ok());
++   }
++
+    #[inline(never)]
+    extern "C" fn target(value: u64) -> u64 {
+       black_box(value).wrapping_mul(3).wrapping_add(black_box(7))
+@@ -159,6 +217,9 @@ mod tests {
+    #[test]
+    #[ignore = "keeps every core busy for a few seconds"]
+    fn a_busy_pc_does_not_hold_up_a_hook() {
++      let _serial = SERIAL
++         .lock()
++         .unwrap_or_else(std::sync::PoisonError::into_inner);
+       let end = Instant::now() + Duration::from_secs(8);
+       let cores = std::thread::available_parallelism().map_or(8, usize::from);
+       // SAFETY: the pseudo handle is always valid.
+diff --git a/crates/hook/src/lib.rs b/crates/hook/src/lib.rs
+index a8f646ea..c58d80da 100644
+--- a/crates/hook/src/lib.rs
++++ b/crates/hook/src/lib.rs
+@@ -16,7 +16,7 @@ use std::{
+ #[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
+ pub mod arm64;
+ #[cfg(windows)]
+-mod awake;
++pub mod awake;
+ pub mod image;
+ pub mod pattern;
+ pub mod sorted;
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index ce85debe..d33ef1ef 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -152,12 +152,14 @@ mod windows {
+          CHECK_TIMEOUT,
+          DATA,
+          DISCORD_FILE,
++         DOWNLOAD_LOCK,
+          Failure,
+          LAUNCHER,
+          LOADER,
+          LOCK,
+          LOG,
+          Outcome,
++         SLOW_LINE,
+          START_TIMEOUT,
+          STATE,
+          URL_VAR,
+@@ -952,11 +954,16 @@ mod windows {
+ 
+    pub fn run() -> misstep::Result<()> {
+       let mut late = None;
+-      start(&mut late)?;
++      let started = start(&mut late);
+       if let Some(home) = late {
+-         finish_check(&home, &channel()?);
++         if started.is_err() {
++            let launcher = home.join(LAUNCHER);
++            let _ = spawn(Command::new(&launcher).arg(UPDATE_CHECK_ARG), &launcher);
++         } else {
++            finish_check(&home, &channel()?);
++         }
+       }
+-      Ok(())
++      started
+    }
+ 
+    const RAISED: &str = "Start Plumecord without administrator rights, it doesn't need them.\n\nIf you \
+@@ -1087,21 +1094,42 @@ mod windows {
+             crate::helper::asks_first(&home, &phoenix.exe);
+          }
+          entry_points(&home, &installed, updated, login);
+-         let deadline = Instant::now() + START_TIMEOUT;
+-         let limit = if check { CHECK_TIMEOUT } else { START_TIMEOUT };
+-         let prepared = prepare(&local, &home, &phoenix.dir, relaunched, limit, channel())?;
++         let slow = home.join(SLOW_LINE).is_file();
++         let limit = if check && !slow { CHECK_TIMEOUT } else { START_TIMEOUT };
++         let feed = feed_due(&home, &conf, phoenix.channel, unix_now()).then(|| {
++            let url = hold::feed_url(phoenix.channel);
++            let limit = if check {
++               FEED_TIMEOUT
++            } else {
++               FEED_TIMEOUT.min(START_TIMEOUT)
++            };
++            std::thread::spawn(move || {
++               crate::http::bytes(&url, limit, FEED_CAP).map_err(|err| err.to_string())
++            })
++         });
++         let last = if check {
++            None
++         } else {
++            checked_lately(&home, &phoenix.version, unix_now())
++         };
++         let prepared = prepare(
++            &local,
++            &home,
++            &phoenix.dir,
++            relaunched,
++            last,
++            limit,
++            channel(),
++         )?;
+          let Some(mut prepared) = prepared else {
+             return Ok(());
+          };
+          let builds = plumecord_discovery::installed_builds(&phoenix);
+          let (mut plan, latest, mut moved_off) =
+-            plan_hold(&home, &conf, &phoenix, &builds, unix_now(), |url| {
+-               let left = if check {
+-                  FEED_TIMEOUT
+-               } else {
+-                  FEED_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+-               };
+-               crate::http::bytes(url, left, FEED_CAP)
++            plan_hold(&home, &conf, &phoenix, &builds, unix_now(), || {
++               feed?
++                  .join()
++                  .ok()?
+                   .inspect_err(|err| {
+                      log(&home, &format!("discord updates: no answer from Discord's feed: {err}"));
+                   })
+@@ -1160,14 +1188,15 @@ mod windows {
+          let decided = asked
+             .or(moved)
+             .unwrap_or_else(|| decide_launch(&home, &phoenix, intended || updated));
+-         if prepared.late && update_first(decided) {
++         if prepared.late && update_first(decided) && !slow {
+             log(&home, "this Discord is not supported, waiting longer for an update");
+             let checked = check_for_update(&home, &channel()?, CHECK_TIMEOUT);
+             if matches!(checked, Ok(Outcome::Updated { .. })) {
+                log(&home, "updated, starting again with it");
+                return relaunch(&installed, Some(UPDATED));
+             }
+-            prepared = settle(&home, checked)?;
++            let late = matches!(checked, Err(Failure::Check(_)));
++            prepared = Prepared { late, ..settle(&home, checked)? };
+          }
+          if prepared.late {
+             *late = Some(home.clone());
+@@ -1202,13 +1231,13 @@ mod windows {
+             installed,
+             home.join(LOADER),
+             decided,
+-            Some((prepared.update, prepared.detail)),
++            Some((prepared.update, prepared.detail, prepared.checked_at)),
+          )
+       };
+       let record = |launch: LaunchKind, restart_pending: bool| {
+-         if let Some((update, detail)) = &checked {
++         if let Some((update, detail, checked_at)) = &checked {
+             write_status(&home, &Status {
+-               checked_at: unix_now(),
++               checked_at: *checked_at,
+                update: *update,
+                detail: detail.clone(),
+                discord: phoenix.version.clone(),
+@@ -1637,10 +1666,14 @@ mod windows {
+    }
+ 
+    fn take_turn(home: &Path) -> misstep::Result<Turn> {
++      take(home, LOCK)
++   }
++
++   fn take(home: &Path, lock: &str) -> misstep::Result<Turn> {
+       use std::os::windows::fs::OpenOptionsExt as _;
+ 
+       const SHARING_VIOLATION: i32 = 32;
+-      let path = home.join(LOCK);
++      let path = home.join(lock);
+       match fs::OpenOptions::new()
+          .write(true)
+          .create(true)
+@@ -1732,8 +1765,12 @@ mod windows {
+       crate::update::channel_url(given.as_deref())
+    }
+ 
++   fn asset_url(channel: &str, name: &str) -> String {
++      format!("{channel}/{}", plumecord_update::published_name(name))
++   }
++
+    fn fetch(channel: &str, name: &str, cap: usize, limit: Duration) -> io::Result<Vec<u8>> {
+-      crate::http::bytes(&format!("{channel}/{name}"), limit, cap)
++      crate::http::bytes(&asset_url(channel, name), limit, cap)
+          .map_err(|err| io::Error::other(describe(&err)))
+    }
+ 
+@@ -1753,14 +1790,42 @@ mod windows {
+          };
+          fetch(channel, name, cap, left).inspect_err(|err| nothing_there |= no_release(name, err))
+       });
++      if ran_out(&outcome, began.elapsed()) {
++         let _ = fs::write(home.join(SLOW_LINE), "");
++      }
+       if nothing_there { Ok(Outcome::NoChannel) } else { outcome }
+    }
+ 
++   fn ran_out(checked: &Result<Outcome, Failure>, took: Duration) -> bool {
++      matches!(checked, Err(Failure::Check(_))) && took >= CHECK_TIMEOUT
++   }
++
++   const TURN_WAIT: Duration = Duration::from_mins(5);
++
+    struct Prepared {
+-      update: UpdateOutcome,
+-      note:   String,
+-      detail: String,
+-      late:   bool,
++      update:     UpdateOutcome,
++      note:       String,
++      detail:     String,
++      checked_at: u64,
++      late:       bool,
++   }
++
++   const CHECK_LASTS: Duration = Duration::from_hours(1);
++
++   fn checked_lately(home: &Path, discord: &semver::Version, now: u64) -> Option<u64> {
++      let status: Status = serde_json::from_slice(&fs::read(home.join(STATUS)).ok()?).ok()?;
++      let newer_out = HoldState::load(home)
++         .and_then(|saved| saved.latest)
++         .is_some_and(|latest| latest.version > *discord);
++      let recent = now
++         .checked_sub(status.checked_at)
++         .is_some_and(|age| age < CHECK_LASTS.as_secs());
++      (recent
++         && status.update == UpdateOutcome::Current
++         && status.launch == LaunchKind::Inject
++         && status.discord == *discord
++         && !newer_out)
++         .then_some(status.checked_at)
+    }
+ 
+    const fn update_first(launch: Launch) -> bool {
+@@ -1775,6 +1840,7 @@ mod windows {
+       home: &Path,
+       app: &Path,
+       relaunched: Option<(UpdateOutcome, &'static str)>,
++      last: Option<u64>,
+       limit: Duration,
+       channel: misstep::Result<String>,
+    ) -> misstep::Result<Option<Prepared>> {
+@@ -1793,10 +1859,12 @@ mod windows {
+             update,
+             note: note.to_owned(),
+             detail: detail.to_owned(),
++            checked_at: unix_now(),
+             late: false,
+          }
+       };
+       let installed = dll.is_file();
++      let complete = installed && recovered == Recovery::Clean && state.is_file();
+       let prepared = if let Some((update, detail)) = relaunched {
+          unchecked(
+             update,
+@@ -1811,6 +1879,19 @@ mod windows {
+             "this build has no release channel",
+             "",
+          )
++      } else if complete
++         && channel.is_ok()
++         && let Some(checked_at) = last
++      {
++         Prepared {
++            checked_at,
++            late: true,
++            ..unchecked(
++               UpdateOutcome::Current,
++               "up to date less than an hour ago, starting Discord and checking again after it",
++               "",
++            )
++         }
+       } else {
+          let limit = if installed { limit } else { CHECK_TIMEOUT };
+          let began = Instant::now();
+@@ -1833,7 +1914,8 @@ mod windows {
+                   update: UpdateOutcome::Unchecked,
+                   note,
+                   detail: compat::UPDATE_CHECK_FAILED.to_owned(),
+-                  late:   true,
++                  checked_at: unix_now(),
++                  late: true,
+                }
+             },
+             checked => settle(home, checked)?,
+@@ -1900,15 +1982,20 @@ mod windows {
+          update,
+          note,
+          detail: detail.to_owned(),
++         checked_at: unix_now(),
+          late: false,
+       })
+    }
+ 
+    fn finish_check(home: &Path, channel: &str) {
++      let Ok(Turn::Ours(_download)) = take(home, DOWNLOAD_LOCK) else {
++         log(home, "another Plumecord is still downloading the update");
++         return;
++      };
+       let checked = match fetched(home, channel) {
+          Ok(Err(settled)) => Ok(settled),
+          Ok(Ok(assets)) => {
+-            let turn = take_turn(home);
++            let turn = wait_for_turn(home, TURN_WAIT);
+             let Ok(Turn::Ours(_turn)) = turn else {
+                log(home, "another Plumecord is starting Discord, it checks for updates itself");
+                return;
+@@ -1934,12 +2021,15 @@ mod windows {
+          Ok(prepared) => prepared,
+          Err(err) => return log(home, &describe(&err)),
+       };
++      if prepared.update != UpdateOutcome::Failed {
++         let _ = fs::remove_file(home.join(SLOW_LINE));
++      }
+       let status = fs::read(home.join(STATUS))
+          .ok()
+          .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok());
+       if let Some(status) = status {
+          save_status(home, &Status {
+-            checked_at: unix_now(),
++            checked_at: prepared.checked_at,
+             update: prepared.update,
+             detail: prepared.detail,
+             restart_pending: status.restart_pending
+@@ -2045,25 +2135,31 @@ mod windows {
+       }
+    }
+ 
++   fn feed_due(home: &Path, conf: &str, channel: DiscordChannel, now: u64) -> bool {
++      !conf_off(conf, hold::CONF_KEY)
++         && HoldState::load_for(home, channel)
++            .and_then(|saved| saved.latest)
++            .is_none_or(|latest| {
++               now.abs_diff(latest.checked_at) >= hold::CHECK_EVERY.as_secs()
++            })
++   }
++
+    fn plan_hold(
+       home: &Path,
+       conf: &str,
+       phoenix: &PhoenixInstall,
+       builds: &[PhoenixInstall],
+       now: u64,
+-      fetch: impl FnOnce(&str) -> Option<Vec<u8>>,
++      fetch: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> (hold::Plan, Option<hold::Latest>, Option<semver::Version>) {
+       let enabled = !conf_off(conf, hold::CONF_KEY);
+       let saved = HoldState::load_for(home, phoenix.channel);
+       let cached = saved.as_ref().and_then(|saved| saved.latest.clone());
+       let moved_off = saved.and_then(|saved| saved.moved_off);
+-      let fresh = cached
+-         .as_ref()
+-         .is_some_and(|latest| now.abs_diff(latest.checked_at) < hold::CHECK_EVERY.as_secs());
+-      let latest = if !enabled || fresh {
++      let latest = if !feed_due(home, conf, phoenix.channel, now) {
+          cached
+       } else {
+-         fetch(&hold::feed_url(phoenix.channel))
++         fetch()
+             .and_then(|feed| hold::parse_latest(&feed, now))
+             .or(cached)
+       };
+@@ -2250,6 +2346,12 @@ mod windows {
+          }
+       }
+       crate::helper::stop();
++      let downloading = running(&launcher);
++      for &(process, _) in &downloading {
++         // SAFETY: opened with TERMINATE by `running`.
++         unsafe { TerminateProcess(process, 0) };
++      }
++      close(downloading, true);
+       let pin = crate::shortcuts::pinned(home);
+       let _ = crate::shortcuts::remove(&launcher, home);
+       let _ = startup::uninstall(&Hkcu, &launcher, home, links_to.as_deref());
+@@ -2749,25 +2851,45 @@ mod windows {
+          let builds = plumecord_discovery::installed_builds(&phoenix);
+          let feed = br#"{"full":{"host_version":[2,0,101700]},"required_update":true}"#;
+          let (plan, latest, moved_off) =
+-            super::plan_hold(&home, "", &phoenix, &builds, NOW, |url| {
+-               assert!(url.starts_with("https://updates.discord.com/"));
+-               Some(feed.to_vec())
+-            });
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, || Some(feed.to_vec()));
+          assert_eq!(plan.verdict, Verdict::Holding);
+          assert_eq!(plan.start, semver::Version::new(2, 0, 101_652));
+          assert_eq!(latest.unwrap().version, semver::Version::new(2, 0, 101_700));
+          assert_eq!(moved_off, None);
+ 
+-         let (silent, ..) = super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| None);
++         let (silent, ..) = super::plan_hold(&home, "", &phoenix, &builds, NOW, || None);
+          assert_eq!(silent.verdict, Verdict::Holding);
+ 
+          let off = "hold_discord_updates=false\n";
+-         let (plan, ..) = super::plan_hold(&home, off, &phoenix, &builds, NOW, |_| {
++         let (plan, ..) = super::plan_hold(&home, off, &phoenix, &builds, NOW, || {
+             panic!("the feed is not asked while the hold is off")
+          });
+          assert_eq!(plan.verdict, Verdict::Off);
+          assert_eq!(plan.start, phoenix.version);
+ 
++         let due = |conf: &str, now| super::feed_due(&home, conf, phoenix.channel, now);
++         assert!(due("", NOW) && !due(off, NOW));
++         assert!(hold::feed_url(phoenix.channel).starts_with("https://updates.discord.com/"));
++         let mut asked = HoldState {
++            channel:   "stable".to_owned(),
++            running:   semver::Version::new(2, 0, 101_652),
++            verdict:   Verdict::Holding,
++            held:      true,
++            latest:    hold::parse_latest(feed, NOW),
++            moved_off: None,
++            told:      None,
++            listed:    true,
++         };
++         asked.save(&home).unwrap();
++         let hour = hold::CHECK_EVERY.as_secs();
++         assert!(!due("", NOW) && !due("", NOW + hour - 1) && due("", NOW + hour));
++         let _ = super::plan_hold(&home, "", &phoenix, &builds, NOW, || {
++            panic!("a fresh answer is not asked for again")
++         });
++         asked.latest = None;
++         asked.save(&home).unwrap();
++         assert!(due("", NOW));
++
+          HoldState {
+             channel:   "stable".to_owned(),
+             running:   semver::Version::new(2, 0, 101_652),
+@@ -2781,12 +2903,12 @@ mod windows {
+          .save(&home)
+          .unwrap();
+          let (plan, ..) =
+-            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, || Some(feed.to_vec()));
+          assert_eq!(plan.verdict, Verdict::Holding);
+ 
+          HoldState::move_off(&home).unwrap();
+          let (plan, _, moved_off) =
+-            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, || Some(feed.to_vec()));
+          assert_eq!(plan.verdict, Verdict::MovedOff);
+          assert_eq!(plan.start, phoenix.version);
+          assert_eq!(moved_off, Some(semver::Version::new(2, 0, 101_652)));
+@@ -2794,12 +2916,12 @@ mod windows {
+          let listed: &[u8] = b"{\"stable\":[\"2.0.101700\"]}";
+          std::fs::write(home.join(DISCORD_BUILDS), listed).unwrap();
+          let (tampered, ..) =
+-            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, || Some(feed.to_vec()));
+          assert_eq!(tampered.verdict, Verdict::MovedOff);
+          state.files.insert(DISCORD_BUILDS.parse().unwrap(), Sha256Hex::of(listed));
+          std::fs::write(home.join(super::STATE), serde_json::to_vec(&state).unwrap()).unwrap();
+          let (plan, _, moved_off) =
+-            super::plan_hold(&home, "", &phoenix, &builds, NOW, |_| Some(feed.to_vec()));
++            super::plan_hold(&home, "", &phoenix, &builds, NOW, || Some(feed.to_vec()));
+          assert_eq!(plan.start, phoenix.version);
+          assert_eq!(plan.verdict, Verdict::Holding);
+          assert!(moved_off.is_some());
+@@ -2830,8 +2952,8 @@ mod windows {
+ 
+          use crate::update::tests::{
+             MANIFEST,
+-            PLUGIN,
+             SIGNED,
++            packs,
+          };
+ 
+          let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+@@ -2844,17 +2966,17 @@ mod windows {
+                   while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+                   std::thread::sleep(delay);
+                   let body = match asked.split(' ').nth(1).unwrap() {
+-                     "/manifest.json" => MANIFEST.as_bytes(),
+-                     "/manifest.json.minisig" => SIGNED.as_bytes(),
+-                     "/plumecord.dll" => loader,
+-                     "/plugins_2Fhello.js" => PLUGIN,
+-                     other => panic!("asked for {other}"),
++                     "/update.json" => MANIFEST.as_bytes().to_vec(),
++                     "/update.json.minisig" => SIGNED.as_bytes().to_vec(),
++                     "/manifest.json" => panic!("asked for the step of older launchers"),
++                     name => packs(loader).remove(&name[1..]).unwrap_or_default(),
+                   };
++                  let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+                   let head = format!(
+-                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                      body.len()
+                   );
+-                  let _ = (&stream).write_all(&[head.as_bytes(), body].concat());
++                  let _ = (&stream).write_all(&[head.as_bytes(), &body].concat());
+                });
+             }
+          });
+@@ -2878,7 +3000,7 @@ mod windows {
+          limit: Duration,
+       ) -> (super::Prepared, Duration) {
+          let began = Instant::now();
+-         let prepared = super::prepare(home, home, home, None, limit, Ok(url.to_owned()));
++         let prepared = super::prepare(home, home, home, None, None, limit, Ok(url.to_owned()));
+          (prepared.unwrap().unwrap(), began.elapsed())
+       }
+ 
+@@ -2895,6 +3017,28 @@ mod windows {
+          std::fs::remove_dir_all(home).unwrap();
+       }
+ 
++      #[test]
++      fn a_start_clears_what_an_ended_update_left() {
++         let home = installed_home("check-leftovers");
++         let old = home.join(".plumecord-old");
++         let journal = home.join(".plumecord-pending");
++         let note = r#"{"serial":1,"replaced":["plumecord.exe"],"added":[]}"#;
++         for note in [None, Some(note)] {
++            std::fs::create_dir_all(home.join(".plumecord-trash")).unwrap();
++            std::fs::create_dir_all(&old).unwrap();
++            std::fs::write(old.join("plumecord.exe"), "MZ older launcher").unwrap();
++            std::fs::write(home.join(".plumecord-trash/0"), "MZ older launcher").unwrap();
++            if let Some(note) = note {
++               std::fs::write(&journal, note).unwrap();
++            }
++            prepared(&home, "http://127.0.0.1:9", super::CHECK_TIMEOUT);
++            assert!(!old.exists() && !journal.exists() && !home.join(".plumecord-trash").exists());
++            assert_eq!(std::fs::read(home.join(super::LAUNCHER)).unwrap(), b"MZ old launcher");
++            assert_eq!(std::fs::read(home.join(super::LOADER)).unwrap(), OLD);
++         }
++         std::fs::remove_dir_all(home).unwrap();
++      }
++
+       #[test]
+       fn a_slow_server_holds_the_start_up_no_longer_than_the_limit() {
+          use crate::update::tests::LOADER;
+@@ -2937,13 +3081,25 @@ mod windows {
+          super::finish_check(&home, &release(Duration::ZERO, b"MZ bad loader"));
+          assert_eq!((loader().as_slice(), read().update), (OLD, UpdateOutcome::Failed));
+ 
+-         let turn = super::take_turn(&home).unwrap();
++         let slow = home.join(super::SLOW_LINE);
++         std::fs::write(&slow, "").unwrap();
++         let download = super::take(&home, super::DOWNLOAD_LOCK).unwrap();
+          super::finish_check(&home, &release(Duration::ZERO, LOADER));
+-         assert_eq!(loader(), OLD, "another launcher has its turn");
+-         drop(turn);
++         assert_eq!(loader(), OLD, "another launcher downloads already");
++         assert!(slow.is_file());
++         drop(download);
+ 
++         let turn = super::take_turn(&home).unwrap();
++         let start = std::thread::spawn(move || {
++            std::thread::sleep(LIMIT * 3);
++            drop(turn);
++         });
++         let began = Instant::now();
+          super::finish_check(&home, &release(Duration::ZERO, LOADER));
+-         assert_eq!(loader(), LOADER);
++         assert!(began.elapsed() >= LIMIT * 2, "the start had its turn");
++         start.join().unwrap();
++         assert_eq!(loader(), LOADER, "the download outlives the turn of a start");
++         assert!(!slow.exists());
+          let after = read();
+          assert_eq!((after.update, after.restart_pending), (UpdateOutcome::Updated, true));
+          assert_eq!((after.discord, after.launch), (status.discord, status.launch));
+@@ -2972,6 +3128,182 @@ mod windows {
+          std::fs::remove_dir_all(home).unwrap();
+       }
+ 
++      const HOUR: u64 = 60 * 60;
++
++      fn started(discord: &semver::Version, checked_at: u64) -> super::Status {
++         super::Status {
++            checked_at,
++            update: super::UpdateOutcome::Current,
++            detail: String::new(),
++            discord: discord.clone(),
++            launch: super::LaunchKind::Inject,
++            restart_pending: false,
++         }
++      }
++
++      #[test]
++      fn a_start_relies_on_the_last_check_for_an_hour() {
++         use super::{
++            LaunchKind,
++            Status,
++            UpdateOutcome,
++         };
++
++         const NOW: u64 = 1_800_000_000;
++         let home = installed_home("lately");
++         let discord = semver::Version::new(2, 0, 101_989);
++         let lately = || super::checked_lately(&home, &discord, NOW);
++         let after = |status: Status| {
++            super::save_status(&home, &status);
++            lately()
++         };
++         assert_eq!(lately(), None, "no check yet");
++         std::fs::write(home.join(super::STATUS), "{").unwrap();
++         assert_eq!(lately(), None, "a damaged status");
++
++         let at = |checked_at| after(started(&discord, checked_at));
++         assert_eq!(at(NOW), Some(NOW));
++         assert_eq!(at(NOW - HOUR + 1), Some(NOW - HOUR + 1));
++         assert_eq!(at(NOW - HOUR), None);
++         assert_eq!(at(0), None);
++         assert_eq!(at(NOW + 1), None, "the clock was set back");
++
++         let last = started(&discord, NOW - 60);
++         for update in [
++            UpdateOutcome::Failed,
++            UpdateOutcome::Unchecked,
++            UpdateOutcome::Updated,
++            UpdateOutcome::Off,
++            UpdateOutcome::Unpinned,
++         ] {
++            let mut other = last.clone();
++            other.update = update;
++            assert_eq!(after(other), None, "{update:?}");
++         }
++         for launch in [
++            LaunchKind::Unsupported,
++            LaunchKind::BootGuard,
++            LaunchKind::Quarantined,
++            LaunchKind::Asked,
++         ] {
++            let mut other = last.clone();
++            other.launch = launch;
++            assert_eq!(after(other), None, "{launch:?}");
++         }
++         let other = semver::Version::new(2, 0, 102_170);
++         assert_eq!(after(started(&other, NOW - 60)), None, "another Discord");
++
++         assert!(after(last).is_some());
++         let newest = |version: &semver::Version| {
++            let state = super::HoldState {
++               channel:   "stable".to_owned(),
++               running:   discord.clone(),
++               verdict:   super::Verdict::Holding,
++               held:      true,
++               latest:    Some(super::hold::Latest {
++                  version:    version.clone(),
++                  checked_at: NOW,
++               }),
++               moved_off: None,
++               told:      None,
++               listed:    true,
++            };
++            state.save(&home).unwrap();
++            lately()
++         };
++         assert!(newest(&discord).is_some());
++         assert_eq!(newest(&other), None, "Discord has a newer build out");
++         std::fs::remove_dir_all(home).unwrap();
++      }
++
++      #[test]
++      fn a_start_soon_after_a_check_makes_its_own_afterwards() {
++         use super::UpdateOutcome;
++         use crate::update::tests::LOADER;
++
++         let home = installed_home("at-once");
++         let discord = semver::Version::new(2, 0, 101_989);
++         let last = super::unix_now() - 60;
++         super::save_status(&home, &started(&discord, last));
++         let start = |url: &str| {
++            let last = super::checked_lately(&home, &discord, super::unix_now());
++            assert!(last.is_some());
++            super::prepare(&home, &home, &home, None, last, LIMIT, Ok(url.to_owned()))
++               .unwrap()
++               .unwrap()
++         };
++         let read = || {
++            let bytes = std::fs::read(home.join(super::STATUS)).unwrap();
++            serde_json::from_slice::<super::Status>(&bytes).unwrap()
++         };
++         let loader = || std::fs::read(home.join(super::LOADER)).unwrap();
++
++         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++         server.set_nonblocking(true).unwrap();
++         let prepared = start(&format!("http://{}", server.local_addr().unwrap()));
++         assert!(server.accept().is_err(), "the start asked for updates");
++         assert!(prepared.late, "nobody checks after the start");
++         assert_eq!(prepared.update, UpdateOutcome::Current);
++         assert_eq!(prepared.checked_at, last);
++         assert_eq!(loader(), OLD);
++
++         assert!(super::LIMITS.steady <= Duration::from_mins(1));
++         super::finish_check(&home, &release(Duration::ZERO, LOADER));
++         assert_eq!(loader(), LOADER);
++         let after = read();
++         assert_eq!(after.update, UpdateOutcome::Updated);
++         assert!(after.checked_at > last);
++         std::fs::remove_dir_all(home).unwrap();
++      }
++
++      #[test]
++      fn an_install_that_is_not_complete_checks_before_the_start() {
++         use super::UpdateOutcome;
++         use crate::update::tests::LOADER;
++
++         let home = installed_home("not-complete");
++         let url = release(Duration::ZERO, LOADER);
++         let start = || {
++            let last = Some(super::unix_now());
++            let url = Ok(url.clone());
++            super::prepare(&home, &home, &home, None, last, super::CHECK_TIMEOUT, url)
++               .unwrap()
++               .unwrap()
++         };
++         let loader = home.join(super::LOADER);
++
++         std::fs::remove_file(&loader).unwrap();
++         let prepared = start();
++         assert!(!prepared.late && prepared.update == UpdateOutcome::Updated);
++         assert_eq!(std::fs::read(&loader).unwrap(), LOADER);
++         assert!(start().late);
++
++         let state = home.join(super::STATE);
++         let serial = crate::update::load_state(&state).unwrap().serial;
++         let settled = format!(r#"{{"serial":{serial},"replaced":[],"added":[]}}"#);
++         std::fs::write(home.join(".plumecord-pending"), settled).unwrap();
++         assert!(!start().late, "an interrupted update was just settled");
++         assert!(start().late);
++
++         std::fs::remove_file(&state).unwrap();
++         assert!(!start().late, "nothing says what is installed");
++         std::fs::remove_dir_all(home).unwrap();
++      }
++
++      #[test]
++      fn a_start_gives_up_on_downloads_only_after_one_ran_out_of_time() {
++         use super::{
++            CHECK_TIMEOUT,
++            Failure,
++            Outcome,
++         };
++
++         let failed = || Err(Failure::Check(misstep::Report::msg("too slow")));
++         assert!(super::ran_out(&failed(), Duration::from_mins(2)));
++         assert!(!super::ran_out(&failed(), CHECK_TIMEOUT / 2), "no network");
++         assert!(!super::ran_out(&Ok(Outcome::Current), Duration::from_mins(2)));
++      }
++
+       #[test]
+       fn only_an_unsupported_discord_waits_longer_for_an_update() {
+          use super::{
+@@ -3358,9 +3690,10 @@ mod windows {
+             let _ = std::fs::remove_file(home.join(super::LOG));
+             let url = Ok(format!("http://127.0.0.1:{port}"));
+             let app = local.join("app");
+-            let started = super::prepare(&local, &home, &app, None, super::CHECK_TIMEOUT, url)
+-               .unwrap()
+-               .unwrap();
++            let started =
++               super::prepare(&local, &home, &app, None, None, super::CHECK_TIMEOUT, url)
++                  .unwrap()
++                  .unwrap();
+             assert_eq!((started.update, started.detail.as_str()), (outcome, detail));
+             assert!(!started.late);
+             let log = std::fs::read_to_string(home.join(super::LOG)).unwrap();
+diff --git a/crates/inject/src/update.rs b/crates/inject/src/update.rs
+index 1cb7edcd..28e616be 100644
+--- a/crates/inject/src/update.rs
++++ b/crates/inject/src/update.rs
+@@ -28,7 +28,9 @@ use plumecord_update::{
+    apply_key_changes,
+    asset_name,
+    decide,
++   fetch_files,
+    stage,
++   trust_own_release,
+    verify_file,
+    verify_manifest,
+ };
+@@ -40,6 +42,8 @@ pub const LOADER: &str = "plumecord.dll";
+ pub const STATE: &str = "state.json";
+ pub const LOG: &str = "launcher.log";
+ pub const LOCK: &str = "launcher.lock";
++pub const DOWNLOAD_LOCK: &str = "download.lock";
++pub const SLOW_LINE: &str = "slow-line";
+ pub const DISCORD_FILE: &str = "discord.txt";
+ pub const DATA: &str = "plumecord";
+ const STAGING: &str = "staging";
+@@ -52,6 +56,7 @@ const FILE_CAP: usize = 256 << 20;
+ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+ pub const START_TIMEOUT: Duration = Duration::from_secs(2);
+ const FILE_TIMEOUT: Duration = Duration::from_mins(2);
++const BACKGROUND_FILE_TIMEOUT: Duration = Duration::from_mins(30);
+ 
+ #[derive(Debug)]
+ pub enum Outcome {
+@@ -108,6 +113,8 @@ fn launcher_owned(path: &SafePath) -> bool {
+       DISCORD_FILE,
+       LOG,
+       LOCK,
++      DOWNLOAD_LOCK,
++      SLOW_LINE,
+       DATA,
+       plumecord_discovery::hold::STATE,
+    ]
+@@ -149,13 +156,19 @@ fn intact(home: &Path, entry: &FileEntry) -> bool {
+    fs::read(installed_at(home, &entry.path)).is_ok_and(|bytes| verify_file(entry, &bytes).is_ok())
+ }
+ 
++struct Admitted {
++   changed: Vec<FileEntry>,
++   listed:  Vec<FileEntry>,
++   next:    InstallState,
++}
++
+ fn admitted(
+    home: &Path,
+    state: &InstallState,
+    repair: bool,
+    limit: Duration,
+    fetch: Fetch<'_>,
+-) -> misstep::Result<Option<(Vec<FileEntry>, InstallState)>> {
++) -> misstep::Result<Option<Admitted>> {
+    let began = Instant::now();
+    let manifest = fetch(MANIFEST, MANIFEST_CAP, limit).context("fetching the manifest")?;
+    let minisig = fetch(MINISIG, MINISIG_CAP, limit.saturating_sub(began.elapsed()))
+@@ -195,7 +208,7 @@ fn admitted(
+       .iter()
+       .map(|entry| (entry.path.clone(), entry.sha256.clone()))
+       .collect();
+-   Ok(Some((changed, next)))
++   Ok(Some(Admitted { changed, listed: manifest.files.clone(), next }))
+ }
+ 
+ pub fn update(
+@@ -207,9 +220,15 @@ pub fn update(
+    apply(home, state, false, limit, fetch)
+ }
+ 
+-fn fetch_file(entry: &FileEntry, fetch: Fetch<'_>) -> io::Result<Vec<u8>> {
+-   let cap = usize::try_from(entry.size).map_or(FILE_CAP, |size| size.min(FILE_CAP));
+-   fetch(&asset_name(&entry.path), cap, FILE_TIMEOUT)
++fn fetch_all(
++   admitted: &Admitted,
++   limit: Duration,
++   fetch: Fetch<'_>,
++) -> io::Result<BTreeMap<String, Vec<u8>>> {
++   fetch_files(&admitted.changed, &admitted.listed, &mut |name, size| {
++      let cap = usize::try_from(size).map_or(FILE_CAP, |size| size.min(FILE_CAP));
++      fetch(name, cap, limit)
++   })
+ }
+ 
+ pub fn download(
+@@ -226,12 +245,10 @@ pub fn download(
+       assets.insert(name.to_owned(), bytes.clone());
+       Ok(bytes)
+    };
+-   let Some((changed, _)) = admitted(home, state, false, CHECK_TIMEOUT, &mut keep)? else {
++   let Some(admitted) = admitted(home, state, false, CHECK_TIMEOUT, &mut keep)? else {
+       return Ok(None);
+    };
+-   for entry in &changed {
+-      fetch_file(entry, &mut keep).with_context(|| format!("fetching {}", entry.path))?;
+-   }
++   fetch_all(&admitted, BACKGROUND_FILE_TIMEOUT, &mut keep).context("fetching the update")?;
+    Ok(Some(assets))
+ }
+ 
+@@ -257,15 +274,18 @@ fn apply(
+    if state.trust.keys().is_empty() {
+       return Ok(Outcome::Unpinned);
+    }
+-   let Some((changed, next)) = admitted(home, state, repair, limit, &mut *fetch).map_err(Failure::Check)?
++   let Some(admitted) = admitted(home, state, repair, limit, &mut *fetch).map_err(Failure::Check)?
+    else {
+       return Ok(Outcome::Current);
+    };
++   let mut files = fetch_all(&admitted, FILE_TIMEOUT, fetch)
++      .map_err(|err| Failure::Check(misstep::Report::new(err).context("fetching the update")))?;
++   let Admitted { changed, next, .. } = admitted;
+    let staging = home.join(STAGING);
+    let _ = fs::remove_dir_all(&staging);
+    let staged = stage(
+       &changed,
+-      &mut |entry| fetch_file(entry, &mut *fetch),
++      &mut |entry| files.remove(&asset_name(&entry.path)).ok_or_else(|| io::ErrorKind::NotFound.into()),
+       &staging,
+    );
+    let committed = match staged {
+@@ -306,7 +326,11 @@ pub fn install_bundled(
+    home: &Path,
+    assets: &BTreeMap<String, Vec<u8>>,
+ ) -> Result<Outcome, Failure> {
+-   let state = load_state(&home.join(STATE)).unwrap_or_else(|_| first_state());
++   let mut state = load_state(&home.join(STATE)).unwrap_or_else(|_| first_state());
++   if let (Some(manifest), Some(minisig)) = (assets.get(MANIFEST), assets.get(MINISIG)) {
++      let minisig = String::from_utf8_lossy(minisig);
++      trust_own_release(&mut state, manifest, &minisig, &TrustStore::pinned());
++   }
+    apply(home, &state, true, CHECK_TIMEOUT, &mut from_assets(assets))
+ }
+ 
+@@ -373,6 +397,34 @@ pub(crate) mod tests {
+       }
+    }
+ 
++   pub fn packs(loader: &[u8]) -> BTreeMap<String, Vec<u8>> {
++      let pack = |name: &str, bytes: &[u8]| {
++         plumecord_update::pack_files(&BTreeMap::from([(name.to_owned(), bytes.to_vec())]))
++      };
++      BTreeMap::from([
++         (plumecord_update::APP_PACK.to_owned(), pack("plumecord.dll", loader)),
++         (plumecord_update::FEATURES_PACK.to_owned(), pack("plugins_2Fhello.js", PLUGIN)),
++      ])
++   }
++
++   fn packed<'a>(
++      packs: &'a BTreeMap<String, Vec<u8>>,
++      asked: &'a mut Vec<String>,
++   ) -> impl FnMut(&str, usize, Duration) -> io::Result<Vec<u8>> + 'a {
++      move |name, cap, _| {
++         asked.push(name.to_owned());
++         let body = match name {
++            "manifest.json" => MANIFEST.as_bytes(),
++            "manifest.json.minisig" => SIGNED.as_bytes(),
++            name => packs.get(name).ok_or(io::ErrorKind::NotFound)?,
++         };
++         if body.len() > cap {
++            return Err(io::Error::other("larger than the cap"));
++         }
++         Ok(body.to_vec())
++      }
++   }
++
+    fn files(dir: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+       for entry in fs::read_dir(dir).unwrap() {
+          let path = entry.unwrap().path();
+@@ -484,6 +536,88 @@ pub(crate) mod tests {
+       fs::remove_dir_all(home).unwrap();
+    }
+ 
++   #[test]
++   fn an_update_comes_in_two_packs_also_through_the_background() {
++      let home = home("packed");
++      let (packs, mut asked) = (packs(LOADER), Vec::new());
++      let assets = download(&home, &state(), &mut packed(&packs, &mut asked)).unwrap().unwrap();
++      assert_eq!(asked, ["manifest.json", "manifest.json.minisig", "update-app.pack", "update-features.pack"]);
++      assert_eq!(fs::read(home.join("plumecord.dll")).unwrap(), b"MZ old loader");
++      let outcome = update(&home, &state(), CHECK_TIMEOUT, &mut from_assets(&assets));
++      assert!(matches!(outcome, Ok(Outcome::Updated { launcher: false })));
++      assert_eq!(fs::read(home.join("plumecord.dll")).unwrap(), LOADER);
++      assert_eq!(fs::read(home.join("plugins/hello.js")).unwrap(), PLUGIN);
++      fs::remove_dir_all(home).unwrap();
++   }
++
++   #[test]
++   fn a_pack_that_is_not_right_changes_nothing() {
++      let home = home("bad-pack");
++      let good = packs(LOADER);
++      let app = &good["update-app.pack"];
++      let foreign = plumecord_update::pack_files(&BTreeMap::from([
++         ("plumecord.dll".to_owned(), b"MZ forged!!!!".to_vec()),
++         ("..\\..\\evil.exe".to_owned(), b"MZ evil".to_vec()),
++         ("state.json".to_owned(), b"{}".to_vec()),
++      ]));
++      for bad in [&app[..app.len() - 1], &app[..app.len() / 2], &foreign, &vec![0; 3 << 20], b""] {
++         let mut packs = good.clone();
++         packs.insert("update-app.pack".to_owned(), bad.to_vec());
++         refused(&home, &state(), packed(&packs, &mut Vec::new()));
++      }
++      fs::remove_dir_all(home).unwrap();
++   }
++
++   #[test]
++   fn a_step_that_only_brought_the_launcher_is_whole_until_the_rest_comes() {
++      let home = home("step");
++      fs::write(home.join("plumecord.exe"), LAUNCHER).unwrap();
++      let mut stepped = InstallState { serial: 4, ..state() };
++      stepped.files.insert("plumecord.dll".parse().unwrap(), Sha256Hex::of(b"MZ old loader"));
++      stepped.files.insert("plumecord.exe".parse().unwrap(), Sha256Hex::of(LAUNCHER));
++      fs::write(home.join(STATE), serde_json::to_vec_pretty(&stepped).unwrap()).unwrap();
++      refused(&home, &stepped, |_, _, _| Err(io::ErrorKind::NotConnected.into()));
++      let packs = packs(LOADER);
++      for left in 0..4 {
++         let mut asked = Vec::new();
++         let mut release = packed(&packs, &mut asked);
++         let mut left = left;
++         refused(&home, &stepped, |name, cap, limit| {
++            if left == 0 {
++               return Err(io::ErrorKind::ConnectionReset.into());
++            }
++            left -= 1;
++            release(name, cap, limit)
++         });
++      }
++      let saved = load_state(&home.join(STATE)).unwrap();
++      assert_eq!((saved.serial, saved.trust), (4, stepped.trust.clone()));
++      let outcome = update(&home, &stepped, CHECK_TIMEOUT, &mut packed(&packs, &mut Vec::new()));
++      assert!(matches!(outcome, Ok(Outcome::Updated { .. })));
++      assert_eq!(fs::read(home.join("plumecord.dll")).unwrap(), LOADER);
++      fs::remove_dir_all(home).unwrap();
++   }
++
++   #[test]
++   fn only_a_download_in_the_background_gets_the_long_limit() {
++      let home = home("limits");
++      let mut release = served(MANIFEST, Some(SIGNED), LOADER);
++      let mut limits = Vec::new();
++      let mut fetch = |name: &str, cap: usize, limit: Duration| {
++         if ![super::MANIFEST, MINISIG].contains(&name) {
++            limits.push(limit);
++         }
++         release(name, cap, limit)
++      };
++      download(&home, &state(), &mut fetch).unwrap().unwrap();
++      update(&home, &state(), START_TIMEOUT, &mut fetch).unwrap();
++      let (background, start) = limits.split_at(limits.len() / 2);
++      assert!(!start.is_empty() && background.len() == start.len());
++      assert!(background.iter().all(|limit| *limit == Duration::from_mins(30)));
++      assert!(start.iter().all(|limit| *limit == Duration::from_mins(2)));
++      fs::remove_dir_all(home).unwrap();
++   }
++
+    #[test]
+    fn reports_a_replaced_launcher() {
+       let home = home("launcher");
+@@ -529,7 +663,7 @@ pub(crate) mod tests {
+    #[test]
+    fn names_release_assets_and_owned_paths() {
+       let path = |text: &str| text.parse::<SafePath>().unwrap();
+-      for owned in ["state.json", "State.json.tmp", "staging/plumecord.dll", "discord.txt", "LAUNCHER.LOG", "launcher.lock", "plumecord/plugins/a.js"] {
++      for owned in ["state.json", "State.json.tmp", "staging/plumecord.dll", "discord.txt", "LAUNCHER.LOG", "launcher.lock", "download.lock", "slow-line", "plumecord/plugins/a.js"] {
+          assert!(launcher_owned(&path(owned)), "{owned}");
+       }
+       assert!(!launcher_owned(&path("plugins/state.json")));
+diff --git a/crates/runtime-desktop/src/arity.rs b/crates/runtime-desktop/src/arity.rs
+index 3561aec6..4a762ffc 100644
+--- a/crates/runtime-desktop/src/arity.rs
++++ b/crates/runtime-desktop/src/arity.rs
+@@ -62,8 +62,8 @@ pub fn fits<F: Arity>(image: &Image<'_>, target: usize) -> Result<(), String> {
+    if !crate::X86_CODE {
+       return Ok(());
+    }
+-   match phoenix_hook::x86::stack_arity(image, target) {
+-      Ok(read) if read > words => {
++   match phoenix_sigs::located::stack_arity(image, target) {
++      Some(read) if read > words => {
+          Err(format!(
+             "{target:#x} reads {read} argument words but the detour forwards {words}, not hooked"
+          ))
+@@ -77,8 +77,8 @@ pub fn takes(image: &Image<'_>, callee: usize, words: usize) -> Result<(), Strin
+       return Ok(());
+    }
+    let registers = phoenix_hook::x86::Abi::of(image).arg_regs().len();
+-   match phoenix_hook::x86::stack_arity(image, callee) {
+-      Ok(read) if mismatched(read, words, registers) => {
++   match phoenix_sigs::located::stack_arity(image, callee) {
++      Some(read) if mismatched(read, words, registers) => {
+          Err(format!(
+             "{callee:#x} reads {read} argument words but is called with {words}, not called"
+          ))
+diff --git a/crates/runtime-desktop/src/health.rs b/crates/runtime-desktop/src/health.rs
+index f3c0d340..c947c866 100644
+--- a/crates/runtime-desktop/src/health.rs
++++ b/crates/runtime-desktop/src/health.rs
+@@ -77,6 +77,21 @@ impl PatchHealth {
+    }
+ }
+ 
++static TOOK: Mutex<Vec<(&'static str, Duration)>> = Mutex::new(Vec::new());
++
++fn slowest(took: &[(&'static str, Duration)], most: usize) -> String {
++   let ms = |took: Duration| took.as_secs_f64() * 1000.0;
++   let all: Duration = took.iter().map(|&(_, took)| took).sum();
++   let mut sorted = took.to_vec();
++   sorted.sort_by_key(|&(_, took)| std::cmp::Reverse(took));
++   let named = sorted
++      .iter()
++      .take(most)
++      .map(|&(name, took)| format!("{name} {:.1}", ms(took)))
++      .collect::<Vec<_>>();
++   format!("{:.1} ms, most of it {}", ms(all), named.join(", "))
++}
++
+ static HEALTH: Mutex<PatchHealth> = Mutex::new(PatchHealth {
+    patches: Vec::new(),
+ });
+@@ -189,7 +204,9 @@ pub fn feature(name: &'static str, install: impl FnOnce()) {
+    *lock(&INSTALLING) = name;
+    let before = phoenix_runtime::console::problems();
+    REFUSED.take();
++   let started = Instant::now();
+    install();
++   lock(&TOOK).push((name, started.elapsed()));
+    let logged = phoenix_runtime::console::problems().wrapping_sub(before);
+    record(name, Kind::Feature, outcome(&REFUSED.take(), logged));
+ }
+@@ -213,6 +230,10 @@ pub fn snapshot() -> PatchHealth {
+ /// Logs one line naming what failed, once [`crate::prepare`] is done.
+ pub fn log_summary() {
+    let health = snapshot();
++   log::info!(
++      "startup: installing features took {}",
++      slowest(&lock(&TOOK), 6)
++   );
+    let names = |patches: Vec<Patch>| {
+       patches
+          .iter()
+@@ -262,6 +283,16 @@ mod tests {
+       assert!(super::outcome(&[], 2).is_err());
+    }
+ 
++   #[test]
++   fn names_the_slowest_features_first() {
++      let ms = std::time::Duration::from_millis;
++      let took = [("badges", ms(3)), ("gif_picker", ms(20)), ("emoji", ms(5))];
++      assert_eq!(
++         super::slowest(&took, 2),
++         "28.0 ms, most of it gif_picker 20.0, emoji 5.0"
++      );
++   }
++
+    #[test]
+    fn sorts_failures_by_kind() {
+       let mut health = PatchHealth::default();
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 1fa65f18..50fd75e1 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -720,6 +720,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+       return Err(Error::UnsupportedBuild(missed));
+    }
+    let _ = GATE.set(Ok(()));
++   #[cfg(windows)]
++   let _awake = phoenix_hook::awake::hold();
+    // Linux's webviews have no frame to order under.
+    #[cfg(target_os = "macos")]
+    if !X86_CODE {
+diff --git a/crates/runtime/src/vouches.rs b/crates/runtime/src/vouches.rs
+index 36842cbc..9261bfb5 100644
+--- a/crates/runtime/src/vouches.rs
++++ b/crates/runtime/src/vouches.rs
+@@ -66,6 +66,8 @@ const BYTES: usize = 4 * 1024 * 1024;
+ const KEEP: u64 = 30 * DAY;
+ const DAY: u64 = 86_400_000;
+ const SAVE_AFTER: Duration = Duration::from_secs(30);
++const SMALL: usize = 64 * 1024;
++const LONGEST: usize = 10;
+ const EXIT_WAIT: Duration = Duration::from_millis(250);
+ const WAITING: usize = 4_096;
+ 
+@@ -443,14 +445,23 @@ fn record<'a>(
+    drop(books);
+ }
+ 
++fn save_after(bytes: usize) -> Duration {
++   let waits = (bytes / SMALL).clamp(1, LONGEST);
++   SAVE_AFTER * u32::try_from(waits).unwrap_or(1)
++}
++
+ fn arm(books: &mut Books) {
+-   if books.armed || !books.keep || !books.by_account.values().any(|book| book.dirty) {
++   if books.armed || !books.keep {
+       return;
+    }
++   let changed = books.by_account.values().filter(|book| book.dirty);
++   let Some(largest) = changed.map(|book| book.bytes).max() else {
++      return;
++   };
+    books.armed = thread::Builder::new()
+       .name("sunbird-vouches".to_owned())
+-      .spawn(|| {
+-         thread::sleep(SAVE_AFTER);
++      .spawn(move || {
++         thread::sleep(save_after(largest));
+          save();
+       })
+       .is_ok();
+@@ -815,6 +826,14 @@ mod tests {
+       (message, json)
+    }
+ 
++   #[test]
++   fn a_large_book_waits_longer_for_its_save() {
++      assert_eq!(save_after(0), SAVE_AFTER);
++      assert_eq!(save_after(2 * SMALL - 1), SAVE_AFTER);
++      assert_eq!(save_after(4 * SMALL), SAVE_AFTER * 4);
++      assert_eq!(save_after(BYTES), Duration::from_mins(5));
++   }
++
+    #[test]
+    fn a_page_that_loads_right_after_a_message_finds_its_links() {
+       let _one = lock(&ONE_AT_A_TIME);
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 620361b2..a1eaac77 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -455,6 +455,13 @@ impl Source {
+       }
+    }
+ 
++   fn sha256(&self) -> [u8; 32] {
++      match self {
++         Self::File { sha256, .. } => *sha256,
++         Self::Bytes(bytes) => sha2::Sha256::digest(bytes).into(),
++      }
++   }
++
+    fn read(&self) -> std::io::Result<Cow<'_, [u8]>> {
+       match self {
+          Self::File { path, sha256 } => {
+@@ -713,13 +720,13 @@ impl Host {
+       let mut plugins = found
+          .iter()
+          .filter_map(|(name, entry)| {
+-            let (_, bytes) = entry.as_ref().ok()?;
++            let (source, bytes) = entry.as_ref().ok()?;
+             let manifest = vet(name, bytes).ok()?;
+             (manifest.platform.supported() && manifest.starts(saved.toggled(name)))
+-               .then_some((name, bytes))
++               .then_some((name, source, bytes))
+          })
+          .collect::<Vec<_>>();
+-      plugins.sort_by_key(|(_, bytes)| std::cmp::Reverse(bytes.len()));
++      plugins.sort_by_key(|(.., bytes)| std::cmp::Reverse(bytes.len()));
+       let threads = thread::available_parallelism()
+          .map_or(1, std::num::NonZero::get)
+          .min(COMPILERS)
+@@ -737,13 +744,12 @@ impl Host {
+       }
+       let next = AtomicUsize::new(0);
+       let unwritable = AtomicBool::new(false);
+-      // The threads hash the plugins too, which is all a warm start does here.
+       let work = || {
+-         while let Some((name, bytes)) = plugins.get(next.fetch_add(1, Ordering::Relaxed)) {
++         while let Some((name, source, bytes)) = plugins.get(next.fetch_add(1, Ordering::Relaxed)) {
+             if unwritable.load(Ordering::Relaxed) {
+                continue;
+             }
+-            let cached = self.cache_path(bytes);
++            let cached = self.cache_path(&source.sha256());
+             if !cached.exists() {
+                // The load loop compiles a plugin that fails or panics here
+                // again, and reports it there after the plugins before it
+@@ -788,17 +794,22 @@ impl Host {
+       }
+    }
+ 
+-   /// Compiles `bytes`, or loads the cached code for them.
+-   fn compile(&self, name: &str, bytes: &[u8]) -> Result<Component, WasmError> {
+-      let cached = self.cache_path(bytes);
++   /// Compiles `bytes`, whose hash is `sha256`, or loads the cached code for
++   /// them.
++   fn compile(
++      &self,
++      name: &str,
++      bytes: &[u8],
++      sha256: &[u8; 32],
++   ) -> Result<Component, WasmError> {
++      let cached = self.cache_path(sha256);
+       self
+          .cached(name, &cached)
+          .map_or_else(|| self.build(name, bytes, &cached), Ok)
+    }
+ 
+-   /// Where the code compiled from `bytes` is cached.
+-   fn cache_path(&self, bytes: &[u8]) -> PathBuf {
+-      self.cache.join(format!("{}.cwasm", crate::hex(&sha2::Sha256::digest(bytes))))
++   fn cache_path(&self, sha256: &[u8; 32]) -> PathBuf {
++      self.cache.join(format!("{}.cwasm", crate::hex(sha256)))
+    }
+ 
+    /// The code cached at `cached`. One that exists and won't load is logged,
+@@ -863,10 +874,16 @@ impl Host {
+    /// or why this host can't run it.
+    pub(super) fn check(&self, name: &str, bytes: &[u8]) -> Result<Checked, WasmError> {
+       let manifest = vet(name, bytes)?;
+-      self.checked(name, bytes, manifest)
++      self.checked(name, bytes, &sha2::Sha256::digest(bytes).into(), manifest)
+    }
+ 
+-   fn checked(&self, name: &str, bytes: &[u8], manifest: Manifest) -> Result<Checked, WasmError> {
++   fn checked(
++      &self,
++      name: &str,
++      bytes: &[u8],
++      sha256: &[u8; 32],
++      manifest: Manifest,
++   ) -> Result<Checked, WasmError> {
+       if !manifest.platform.supported() {
+          // Keep foreign components visible without compiling them or resolving their imports.
+          if !wasmparser::Parser::is_component(bytes) {
+@@ -887,7 +904,7 @@ impl Host {
+             permissions: grants_of(name, bytes)?,
+          });
+       }
+-      let (pre, grants) = self.link(name, bytes)?;
++      let (pre, grants) = self.link(name, bytes, sha256)?;
+       Ok(Checked {
+          manifest,
+          code: Code::Linked(pre),
+@@ -901,8 +918,9 @@ impl Host {
+       &self,
+       name: &str,
+       bytes: &[u8],
++      sha256: &[u8; 32],
+    ) -> Result<(InstancePre<Guest>, BTreeSet<Permission>), WasmError> {
+-      let component = self.compile(name, bytes)?;
++      let component = self.compile(name, bytes, sha256)?;
+       let grants = self.grants(name, &component)?;
+       let pre = self.linker.instantiate_pre(&component).map_err(|err| {
+          WasmError::Outdated {
+@@ -929,7 +947,7 @@ impl Host {
+       choices: Choices,
+    ) -> Result<bool, WasmError> {
+       let state = crate::state().ok_or(WasmError::NotStarted)?;
+-      let checked = self.check_for_choices(name, bytes, &choices)?;
++      let checked = self.check_for_choices(name, bytes, &source.sha256(), &choices)?;
+       let storage = state.storage_path(name, self.added(name, &source));
+       Ok(self.load_checked(name, source, choices, checked, storage))
+    }
+@@ -938,6 +956,7 @@ impl Host {
+       &self,
+       name: &str,
+       bytes: &[u8],
++      sha256: &[u8; 32],
+       choices: &Choices,
+    ) -> Result<Checked, WasmError> {
+       let manifest = vet(name, bytes)?;
+@@ -948,7 +967,7 @@ impl Host {
+             permissions: grants_of(name, bytes)?,
+          })
+       } else {
+-         self.checked(name, bytes, manifest.clone()).or_else(|err| {
++         self.checked(name, bytes, sha256, manifest.clone()).or_else(|err| {
+             log::error!("{err}");
+             Ok(Checked {
+                manifest,
+@@ -1143,7 +1162,7 @@ impl Host {
+             }
+          })?
+          .into_owned();
+-      let checked = self.check_for_choices(name, &bytes, &choices)?;
++      let checked = self.check_for_choices(name, &bytes, &source.sha256(), &choices)?;
+       Ok(Some(PreparedBundled {
+          source,
+          choices,
+@@ -1330,7 +1349,7 @@ impl Host {
+          found
+             .values()
+             .flatten()
+-            .map(|(_, bytes)| self.cache_path(bytes))
++            .map(|(source, _)| self.cache_path(&source.sha256()))
+             .chain(copies)
+             .collect(),
+       );
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 251781ad..7b25a30f 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1783,6 +1783,37 @@ pub fn get<T: Serialize + DeserializeOwned>(
+    found
+ }
+ 
++const WORDS: &str = "stack_arity";
++
++#[must_use]
++pub fn stack_arity(image: &Image<'_>, func: usize) -> Option<usize> {
++   let at = cache()
++      .as_ref()
++      .and_then(|cache| u64::try_from(func).ok()?.checked_sub(cache.saved.base))
++      .map(|at| at.to_string());
++   let known = at.as_ref().and_then(|at| {
++      let cache = cache();
++      let words = cache.as_ref()?.saved.results.get(WORDS)?.get(at)?;
++      serde_json::from_value::<Option<usize>>(words.clone()).ok()
++   });
++   if let Some(words) = known {
++      return words;
++   }
++   let words = phoenix_hook::x86::stack_arity(image, func).ok();
++   if let (Some(at), Some(cache)) = (at, cache().as_mut()) {
++      let counted = cache
++         .saved
++         .results
++         .entry(WORDS)
++         .or_insert_with(|| Value::Object(Map::new()));
++      if let Value::Object(counted) = counted {
++         counted.insert(at, words.into());
++         cache.changed = true;
++      }
++   }
++   words
++}
++
+ fn keep(name: &'static str, outer: Duration, took: Duration, value: Option<Value>) {
+    let own = took.saturating_sub(ELSEWHERE.replace(outer + took));
+    if let Some(cache) = cache().as_mut()
+@@ -1818,18 +1849,16 @@ pub fn save() -> (usize, usize) {
+ }
+ 
+ fn key(image: &Image<'_>) -> String {
+-   let file = fs::metadata(&image.path).ok();
+-   let size = file.as_ref().map_or(0, fs::Metadata::len);
+-   let modified = file
+-      .and_then(|file| file.modified().ok())
++   let file = fs::File::open(&image.path).ok();
++   let about = file.as_ref().and_then(|file| file.metadata().ok());
++   let size = about.as_ref().map_or(0, fs::Metadata::len);
++   let modified = about
++      .and_then(|about| about.modified().ok())
+       .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+       .map_or(0, |time| time.as_nanos());
+    let build = image.build_id.as_ref().map_or_else(
+       || {
+-         image
+-            .pdata
+-            .and_then(|pdata| image.read(pdata.addr, pdata.len))
+-            .map_or(0, fnv)
++         file.and_then(headers).map_or(0, |headers| fnv(&headers))
+       },
+       |id| fnv(id.as_bytes()),
+    );
+@@ -1846,12 +1875,17 @@ fn feed(hash: u64, bytes: &[u8]) -> u64 {
+    })
+ }
+ 
+-fn build(image: &Image<'_>) -> Option<String> {
++fn headers(file: fs::File) -> Option<Vec<u8>> {
+    const HEADERS: u64 = 4096;
+-   let file = fs::File::open(&image.path).ok()?;
+-   let size = file.metadata().ok()?.len();
+    let mut headers = Vec::new();
+    file.take(HEADERS).read_to_end(&mut headers).ok()?;
++   Some(headers)
++}
++
++fn build(image: &Image<'_>) -> Option<String> {
++   let file = fs::File::open(&image.path).ok()?;
++   let size = file.metadata().ok()?.len();
++   let headers = headers(file)?;
+    let pdata = image.pdata?;
+    let code = feed(fnv(&headers), image.read(pdata.addr, pdata.len)?);
+    Some(format!("{size:x}-{code:016x}"))
+@@ -2017,6 +2051,8 @@ mod tests {
+ 
+    use super::*;
+ 
++   static SERIAL: Mutex<()> = Mutex::new(());
++
+    const FOUND_AT: usize = 0x7FF6_0000_0000;
+    const LOADED_AT: usize = 0x7FF7_1234_0000;
+ 
+@@ -2128,6 +2164,77 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn saved_results_belong_to_one_discord_file() {
++      let fake = Fake::new("file-key");
++      let path = fake.dir.join("Discord.exe");
++      let time = fs::metadata(&path).unwrap().modified().unwrap();
++      let write = |bytes: &[u8], time| {
++         fs::write(&path, bytes).unwrap();
++         let file = fs::File::options().write(true).open(&path).unwrap();
++         file.set_modified(time).unwrap();
++         key(&fake.image(FOUND_AT))
++      };
++      let mut bytes = vec![7; 8192];
++      let first = write(&bytes, time);
++      assert_eq!(key(&fake.image(LOADED_AT)), first, "loaded elsewhere");
++      assert_ne!(write(&bytes, time + Duration::from_secs(1)), first);
++      bytes[200] = 8;
++      assert_ne!(
++         write(&bytes, time),
++         first,
++         "another checksum in the headers"
++      );
++      assert_ne!(write(&[7; 8193], time), first);
++      assert_eq!(write(&[7; 8192], time), first);
++   }
++
++   #[test]
++   fn arguments_are_counted_once_per_discord_file() {
++      let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
++      let fake = Fake::new("arity");
++      let reads_fifth = [0x48, 0x8B, 0x44, 0x24, 0x28, 0xC3];
++      let image = |base, code: &[u8]| {
++         let mut image = fake.image(base);
++         image.pdata = None;
++         let mut bytes = image.segments[0].bytes.to_vec();
++         bytes[..code.len()].copy_from_slice(code);
++         image.segments[0].bytes = bytes.into();
++         image
++      };
++      let first = image(FOUND_AT, &reads_fifth);
++      load(&first, &fake.dir, None);
++      let counted = phoenix_hook::x86::stack_arity(&first, FOUND_AT + 0x1000).ok();
++      assert!(counted.is_some());
++      assert_eq!(stack_arity(&first, FOUND_AT + 0x1000), counted);
++      assert_eq!(
++         stack_arity(&first, FOUND_AT + 0x2000),
++         None,
++         "no code there"
++      );
++      save();
++
++      let other = image(LOADED_AT, &[0xC3]);
++      assert_ne!(
++         phoenix_hook::x86::stack_arity(&other, LOADED_AT + 0x1000).ok(),
++         counted
++      );
++      load(&other, &fake.dir, None);
++      assert_eq!(
++         stack_arity(&other, LOADED_AT + 0x1000),
++         counted,
++         "not decoded again"
++      );
++      assert_eq!(stack_arity(&other, LOADED_AT + 0x2000), None);
++      assert!(!cache().as_ref().unwrap().changed);
++      save();
++      assert_ne!(
++         stack_arity(&other, LOADED_AT + 0x1000),
++         counted,
++         "nothing is kept after the start"
++      );
++   }
++
+    #[test]
+    fn a_shifted_address_leaves_only_its_result_out() {
+       let fake = Fake::new("table-shifted");
+@@ -2210,6 +2317,7 @@ mod tests {
+ 
+    #[test]
+    fn a_first_start_takes_the_table_and_a_later_one_its_own_results() {
++      let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+       let fake = Fake::new("table-start");
+       let image = fake.image(LOADED_AT);
+       let (home, shipped) = (fake.dir.join("home"), fake.dir.join(TABLES));

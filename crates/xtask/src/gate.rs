@@ -523,7 +523,7 @@ fn execute(root: &Path, base: &str, kind: &Kind) -> Result<(), XtaskError> {
         Kind::ModuleCheck => module::check(),
         Kind::SunbirdCheck => sunbird::check(),
         Kind::SunbirdAudit => audit::run(),
-        Kind::SunbirdTest => patched::test(),
+        Kind::SunbirdTest => patched::test(true),
         Kind::SunbirdCrates {
             deny,
             test,

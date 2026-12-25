@@ -1,4 +1,4 @@
-param([switch]$Rebuild, [string]$Steps)
+param([switch]$Rebuild, [string]$Steps, [string]$Suffix)
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
 $toolchain = (Select-String -Path "$repo\rust-toolchain.toml" -Pattern 'channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $image = "plumecord-linux-check:$toolchain"
@@ -18,8 +18,8 @@ docker run --rm `
     --cpus=$cpus `
     --cpu-shares=256 `
     -v "${repo}:/work" `
-    -v plumecord-linux-target:/work/target `
-    -v plumecord-linux-modules-target:/work/modules/target `
+    -v "plumecord-linux-target${Suffix}:/work/target" `
+    -v "plumecord-linux-modules-target${Suffix}:/work/modules/target" `
     -v plumecord-linux-cargo:/usr/local/cargo/registry `
     -e CARGO_TERM_COLOR=never `
     $image bash -c "set -euo pipefail; $Steps"

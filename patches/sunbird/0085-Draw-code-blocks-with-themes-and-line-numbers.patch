@@ -1,0 +1,1872 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Draw code blocks with themes and line numbers
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/code_blocks.rs | 1359 +++++++++++++++++++++
+ crates/runtime-desktop/src/holds.rs       |    6 +
+ crates/runtime-desktop/src/mana_theme.rs  |   13 +
+ crates/runtime/src/lib.rs                 |    1 +
+ crates/runtime/src/platform.rs            |    1 +
+ crates/sigs/src/locate.rs                 |    2 +
+ crates/sigs/src/locate/code_block.rs      |  308 +++++
+ crates/sigs/src/located.rs                |    4 +
+ 8 files changed, 1694 insertions(+)
+ create mode 100644 crates/runtime-desktop/src/code_blocks.rs
+ create mode 100644 crates/sigs/src/locate/code_block.rs
+
+diff --git a/crates/runtime-desktop/src/code_blocks.rs b/crates/runtime-desktop/src/code_blocks.rs
+new file mode 100644
+index 00000000..9d6bd672
+--- /dev/null
++++ b/crates/runtime-desktop/src/code_blocks.rs
+@@ -0,0 +1,1359 @@
++use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
++   collections::VecDeque,
++   ffi::c_void,
++   ops::Range,
++   panic::{
++      AssertUnwindSafe,
++      catch_unwind,
++   },
++   rc::Rc,
++   sync::{
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicU32,
++         Ordering,
++      },
++   },
++   time::Duration,
++};
++
++use phoenix_hook::{
++   image::Image,
++   x86::read_memory,
++};
++use phoenix_runtime::CodeLook;
++use phoenix_sigs::locate::code_block::{
++   CODE,
++   COLOR,
++   CodeBlock,
++   LANGUAGE,
++   PART,
++   PART_KIND,
++   PART_NAME,
++   PARTS,
++   PIECE,
++   SENT,
++   STYLE,
++   STYLE_SETS,
++   TEXT_CAP,
++};
++use plumecord_themes::code::{
++   self,
++   CodeTheme,
++};
++
++use crate::{
++   cache::BoundedCache,
++   completions,
++   double_click,
++   drawn,
++   favorite_media,
++   gpui::{
++      self,
++      RcFnVtbl,
++      Scratch,
++      SharedString,
++      Style,
++      W_FULL,
++      zoomed,
++   },
++   modal,
++   redraw::{
++      Target,
++      invalidate_or_fallback,
++   },
++   told::Told,
++};
++
++type BlockFn = unsafe extern "C" fn(*const u8, *const u8) -> usize;
++type RowFn = unsafe extern "C" fn(*const u8, *const u8, usize) -> usize;
++type ViewFn =
++   unsafe extern "C" fn(*const u8, usize, *const u8, usize, usize, usize, usize, usize) -> usize;
++type BoxFn = unsafe extern "C" fn(*const u8, usize, *const u8) -> usize;
++type CopyFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize;
++type NodeFn = unsafe extern "C" fn() -> usize;
++type ChildFn = unsafe extern "C" fn(usize, usize) -> usize;
++type TextFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
++type StepFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
++type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
++type HideFn = unsafe extern "C" fn(usize) -> usize;
++type RevealFn = unsafe extern "C" fn(usize, *const u8, usize) -> usize;
++type StyleFn = unsafe extern "C" fn(*mut usize) -> *mut u8;
++
++const GROUP: &str = "codeblock";
++const MONO_FONT: &str = "gg sans mono";
++const LONGEST: usize = 20_000;
++const MOST_LINES: usize = 200;
++const MOST_PARTS: usize = 20_000;
++const LONGEST_LANGUAGE: usize = 64;
++const LONGEST_NAME: usize = 8;
++const MOST_COPIED: usize = 256;
++const COPIED_FOR: Duration = Duration::from_secs(1);
++const MOST_READY: usize = 32;
++const MOST_HELD: usize = 4 << 20;
++
++const TEXT_PX: f32 = 14.0;
++const LINE_PX: f32 = 18.0;
++const ROW_PX: f32 = 19.0;
++const PAD_PX: f32 = 7.0;
++const RADIUS_PX: f32 = 4.0;
++const DIGIT_PX: f32 = 8.4;
++const NUMBER_LEFT_PX: f32 = 5.0;
++const NUMBER_RIGHT_PX: f32 = 9.0;
++const CODE_LEFT_PX: f32 = 8.0;
++const HEADER_PAD_PX: f32 = 5.0;
++const HEADER_BELOW_PX: f32 = 6.0;
++const ICON_GAP_PX: f32 = 8.0;
++const BOLD: f32 = 700.0;
++const FLEX: u8 = 1;
++const ROW: u8 = 0;
++const COLUMN: u8 = 1;
++const POSITION_RELATIVE: u8 = 0;
++const POSITION_ABSOLUTE: u8 = 1;
++const ALIGN_CENTER: u8 = 4;
++const FLEX_START: u8 = 2;
++const TOP: usize = 0;
++const RIGHT: usize = 1;
++const BOTTOM: usize = 2;
++const LEFT: usize = 3;
++
++const NAMED: u8 = 0;
++const ESCAPED: u8 = 1;
++const ESCAPED_COLOR: usize = 0x15;
++const ANSI: [u32; 8] = [
++   0x004F_545C,
++   0x00DC_322F,
++   0x0085_9900,
++   0x00B5_8900,
++   0x0026_8BD2,
++   0x00D3_3682,
++   0x002A_A198,
++   0x00FF_FFFF,
++];
++
++const ON: u32 = 1 << 31;
++
++const DREW: u64 = 0;
++const NO_BLOCK: u64 = 1;
++const NOT_BUILT: u64 = 2;
++const SEEN: u64 = 3;
++const NO_LOOK: u64 = 4;
++const NO_STEPS: u64 = 5;
++const OTHER_BOX: u64 = 6;
++const NOT_ITS_TEXT: u64 = 7;
++const NO_BUTTON: u64 = 8;
++
++static FOUND: OnceLock<CodeBlock> = OnceLock::new();
++static ROW_OF: OnceLock<RowFn> = OnceLock::new();
++static VIEW: OnceLock<ViewFn> = OnceLock::new();
++static BLOCK: OnceLock<BlockFn> = OnceLock::new();
++static BOX: OnceLock<BoxFn> = OnceLock::new();
++static COPY: OnceLock<CopyFn> = OnceLock::new();
++static LOOK: AtomicU32 = AtomicU32::new(0);
++static COPIES: LazyLock<Mutex<Copies>> = LazyLock::new(Mutex::default);
++static TOLD: Told = Told::new();
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++
++thread_local! {
++   static BUILDING: Cell<usize> = const { Cell::new(0) };
++   static BUILT: RefCell<Option<String>> = const { RefCell::new(None) };
++   static READY: RefCell<Kept> = const { RefCell::new(Kept(VecDeque::new())) };
++}
++
++type Lines = Vec<Vec<(String, u32)>>;
++
++#[derive(Debug, PartialEq)]
++struct Of {
++   language: Option<String>,
++   sent:     String,
++   text:     Option<String>,
++   parts:    usize,
++}
++
++struct Ready {
++   of:    Of,
++   theme: &'static str,
++   code:  Code,
++   lines: Lines,
++}
++
++impl Ready {
++   fn new(of: Of, code: Code, theme: &CodeTheme) -> Self {
++      Self {
++         lines: lines(&code, theme),
++         theme: theme.id,
++         of,
++         code,
++      }
++   }
++
++   fn held(&self) -> usize {
++      let pieces = self.lines.iter().map(Vec::len).sum::<usize>();
++      let texts = self.of.sent.len() + 3 * self.code.text.len();
++      texts
++         + self.code.parts.len() * size_of::<(Range<usize>, Part)>()
++         + pieces * (size_of::<(String, u32)>() + 16)
++         + self.lines.len() * size_of::<Vec<(String, u32)>>()
++   }
++}
++
++struct Kept(VecDeque<(usize, Rc<Ready>)>);
++
++impl Kept {
++   fn get(&mut self, of: &Of, theme: &str) -> Option<Rc<Ready>> {
++      let at = self
++         .0
++         .iter()
++         .position(|(_, ready)| ready.theme == theme && ready.of == *of)?;
++      let found = self.0.remove(at)?;
++      let ready = Rc::clone(&found.1);
++      self.0.push_back(found);
++      Some(ready)
++   }
++
++   fn keep(&mut self, ready: &Rc<Ready>) {
++      let held = ready.held();
++      if held > MOST_HELD {
++         return;
++      }
++      self.0.push_back((held, Rc::clone(ready)));
++      while self.0.len() > MOST_READY
++         || self.0.iter().map(|(held, _)| held).sum::<usize>() > MOST_HELD
++      {
++         self.0.pop_front();
++      }
++   }
++}
++
++struct Copies {
++   known:  BoundedCache<String>,
++   copied: Option<usize>,
++}
++
++impl Default for Copies {
++   fn default() -> Self {
++      Self {
++         known:  BoundedCache::new(MOST_COPIED),
++         copied: None,
++      }
++   }
++}
++
++#[derive(Debug, PartialEq)]
++struct Code {
++   language: Option<String>,
++   text:     String,
++   parts:    Vec<(Range<usize>, Part)>,
++   read:     bool,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++enum Part {
++   Class(String),
++   Color(u32),
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::CODE_BLOCK.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("code blocks: {err}, they stay as Discord draws them");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   // SAFETY: the locator read how many words each takes, and that each answers
++   // with the node it built.
++   unsafe {
++      let missing = "code blocks: hook failed";
++      if let Some(orig) =
++         crate::hook::<BoxFn>(image, found.code, box_detour as *const () as usize, missing)
++      {
++         let _ = BOX.set(orig);
++      }
++      if let Some(orig) = crate::hook::<CopyFn>(
++         image,
++         found.copy,
++         copy_detour as *const () as usize,
++         missing,
++      ) {
++         let _ = COPY.set(orig);
++      }
++      if let Some(orig) = crate::hook::<BlockFn>(
++         image,
++         found.block,
++         block_detour as *const () as usize,
++         missing,
++      ) {
++         let _ = BLOCK.set(orig);
++      }
++      if let Some(orig) = crate::hook::<ViewFn>(
++         image,
++         found.view,
++         view_detour as *const () as usize,
++         missing,
++      ) {
++         let _ = VIEW.set(orig);
++      }
++      if let Some(orig) =
++         crate::hook::<RowFn>(image, found.row, row_detour as *const () as usize, missing)
++      {
++         let _ = ROW_OF.set(orig);
++      }
++   }
++   if hooked() {
++      log::info!(
++         "code blocks: hooked their drawing @ {:#x} in chats and {:#x} elsewhere",
++         found.row,
++         found.block
++      );
++   }
++}
++
++fn hooked() -> bool {
++   ROW_OF.get().is_some()
++      && VIEW.get().is_some()
++      && BLOCK.get().is_some()
++      && BOX.get().is_some()
++      && COPY.get().is_some()
++}
++
++pub fn ready() -> bool {
++   hooked()
++      && favorite_media::takes_components()
++      && gpui::style_offsets().is_some()
++      && crate::discord::host_allocator().0.is_some()
++}
++
++pub fn set(look: Option<CodeLook>) {
++   let now = look.map_or(0, |look| {
++      ON | u32::from_be_bytes([0, look.theme, look.opacity, look.icons])
++   });
++   if LOOK.swap(now, Ordering::AcqRel) != now {
++      TOLD.forget();
++      match look {
++         Some(look) => {
++            log::info!(
++               "code blocks: on with theme {}, background {}%, icons {}",
++               look.theme,
++               look.opacity,
++               look.icons
++            )
++         },
++         None => log::info!("code blocks: off"),
++      }
++      invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++fn look() -> Option<(&'static CodeTheme, CodeLook)> {
++   let now = LOOK.load(Ordering::Acquire);
++   let [_, theme, opacity, icons] = now.to_be_bytes();
++   (now & ON != 0).then_some(())?;
++   Some((code::themes().get(usize::from(theme))?, CodeLook {
++      theme,
++      opacity,
++      icons,
++   }))
++}
++
++fn copies() -> MutexGuard<'static, Copies> {
++   COPIES.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn word(bytes: &[u8], at: usize) -> Option<usize> {
++   let word = bytes.get(at..at + size_of::<usize>())?;
++   Some(usize::from_ne_bytes(word.try_into().ok()?))
++}
++
++fn string(bytes: &[u8], at: usize, most: usize) -> Option<String> {
++   let [cap, ptr, len] = [0, 8, 16].map(|next| word(bytes, at + next));
++   let (cap, ptr, len) = (cap?, ptr?, len?);
++   if cap == usize::MAX || len > cap || len > most {
++      return None;
++   }
++   if len == 0 {
++      return Some(String::new());
++   }
++   String::from_utf8(read_memory(ptr, len)?).ok()
++}
++
++fn part(bytes: &[u8], text: &str) -> Option<(Range<usize>, Part)> {
++   let range = word(bytes, 0)?..word(bytes, 8)?;
++   text.get(range.clone())?;
++   let part = match bytes[PART_KIND] {
++      NAMED => {
++         let len = word(bytes, PART_NAME + 8)?;
++         let name = (1..=LONGEST_NAME)
++            .contains(&len)
++            .then(|| read_memory(word(bytes, PART_NAME)?, len))??;
++         Part::Class(String::from_utf8(name).ok()?)
++      },
++      ESCAPED => Part::Color(escaped(*bytes[ESCAPED_COLOR..].first_chunk()?)?),
++      _ => return None,
++   };
++   Some((range, part))
++}
++
++fn escaped([kind, first, second, third]: [u8; 4]) -> Option<u32> {
++   let indexed = usize::from(first);
++   match (kind, first) {
++      (0, 0..=15) => Some(ANSI[indexed % 8]),
++      (0, 16..=231) => {
++         let level = |step: usize| if step == 0 { 0 } else { 55 + 40 * step };
++         let cube = indexed - 16;
++         let [red, green, blue] = [cube / 36, cube / 6 % 6, cube % 6].map(level);
++         u32::try_from(red << 16 | green << 8 | blue).ok()
++      },
++      (0, _) => u32::try_from((8 + 10 * (indexed - 232)) * 0x0001_0101).ok(),
++      (1, _) => Some(u32::from_be_bytes([0, first, second, third])),
++      _ => None,
++   }
++}
++
++fn prepared(block: usize, theme: &CodeTheme) -> Option<Rc<Ready>> {
++   let (bytes, of) = of(block)?;
++   if let Some(ready) = READY.with_borrow_mut(|kept| kept.get(&of, theme.id)) {
++      return Some(ready);
++   }
++   let code = read(&bytes, &of)?;
++   let ready = Rc::new(Ready::new(of, code, theme));
++   READY.with_borrow_mut(|kept| kept.keep(&ready));
++   Some(ready)
++}
++
++fn of(block: usize) -> Option<(Vec<u8>, Of)> {
++   let bytes = read_memory(block, SENT + 24)?;
++   (bytes[0] == CODE).then_some(())?;
++   let language =
++      string(&bytes, LANGUAGE, LONGEST_LANGUAGE).filter(|language| !language.trim().is_empty());
++   let sent = string(&bytes, SENT, LONGEST)?;
++   let text = string(&bytes, PARTS, LONGEST);
++   let parts = word(&bytes, PARTS + 40).filter(|_| text.is_some()).unwrap_or(0);
++   Some((bytes, Of {
++      language,
++      sent,
++      text,
++      parts,
++   }))
++}
++
++fn read(bytes: &[u8], of: &Of) -> Option<Code> {
++   let read = of.text.is_some();
++   let mut parts = Vec::new();
++   let mut text = of.sent.clone();
++   if let Some(highlighted) = of.text.clone() {
++      let [cap, ptr, len] = [24, 32, 40].map(|next| word(bytes, PARTS + next));
++      let (cap, ptr, len) = (cap?, ptr?, len?);
++      if len > 0 && len <= cap && len <= MOST_PARTS {
++         let held = read_memory(ptr, len * PART)?;
++         parts = held
++            .as_chunks::<PART>()
++            .0
++            .iter()
++            .filter_map(|held| part(held, &highlighted))
++            .collect();
++         parts.sort_by_key(|(range, _)| range.start);
++      }
++      text = highlighted;
++   }
++   if text.ends_with('\n') {
++      text.pop();
++   }
++   (text.lines().count() <= MOST_LINES).then_some(Code {
++      language: of.language.clone(),
++      text,
++      parts,
++      read,
++   })
++}
++
++fn lines(code: &Code, theme: &CodeTheme) -> Lines {
++   let mut colors = vec![theme.text; code.text.len()];
++   for (range, part) in &code.parts {
++      let end = range.end.min(code.text.len());
++      let Some(word) = code.text.get(range.start..end) else {
++         continue;
++      };
++      let color = match part {
++         Part::Class(class) => theme.ink(class, word).map(|ink| ink.rgb),
++         Part::Color(color) => Some(*color),
++      };
++      if let Some(color) = color {
++         colors[range.start..end].fill(color);
++      }
++   }
++   let mut at = 0;
++   code
++      .text
++      .split('\n')
++      .map(|line| {
++         let mut pieces: Vec<(String, u32)> = Vec::new();
++         for (offset, letter) in line.char_indices() {
++            let color = colors[at + offset];
++            match pieces.last_mut() {
++               Some((text, last)) if *last == color => text.push(letter),
++               _ => pieces.push((letter.to_string(), color)),
++            }
++         }
++         at += line.len() + 1;
++         if pieces.is_empty() {
++            pieces.push((" ".to_owned(), theme.text));
++         }
++         pieces
++      })
++      .collect()
++}
++
++fn heading(code: &Code) -> Option<String> {
++   let given = code.language.as_deref()?;
++   let name = match code::language(given) {
++      Some(language) => language.name,
++      None if code.read => given,
++      None => return None,
++   };
++   let words = name.split(' ').map(|word| {
++      let mut letters = word.chars();
++      letters.next().map_or_else(String::new, |first| {
++         first.to_uppercase().chain(letters).collect::<String>()
++      })
++   });
++   Some(words.collect::<Vec<_>>().join(" "))
++}
++
++fn color(rgb: u32) -> [f32; 4] {
++   gpui::argb_to_hsla(0xFF00_0000 | rgb)
++}
++
++struct Steps {
++   found: &'static CodeBlock,
++   node:  NodeFn,
++   style: StyleFn,
++   alloc: crate::discord::HostAllocFn,
++}
++
++fn steps() -> Option<Steps> {
++   let parts = favorite_media::components()?;
++   let found = FOUND.get()?;
++   Some(Steps {
++      found,
++      // SAFETY: the locator of components checked that it makes a node.
++      node: unsafe { std::mem::transmute::<usize, NodeFn>(parts.node_new) },
++      // SAFETY: the locator found it as the step that hides a node takes it.
++      style: unsafe { std::mem::transmute::<usize, StyleFn>(found.style) },
++      alloc: crate::discord::host_allocator().0?,
++   })
++}
++
++impl Steps {
++   fn node(&self, look: impl FnOnce(&Style)) -> usize {
++      // SAFETY: Discord's own step for an empty node.
++      let node = unsafe { (self.node)() };
++      self.styled(node, look)
++   }
++
++   fn styled(&self, node: usize, look: impl FnOnce(&Style)) -> usize {
++      let mut node = node;
++      // SAFETY: a node this module owns, whose style lives as long as it does.
++      let style = unsafe { (self.style)(&raw mut node) };
++      if let Some(at) = gpui::style_offsets()
++         && !style.is_null()
++      {
++         look(&unsafe { Style::at(style, at) });
++      }
++      node
++   }
++
++   fn child(&self, node: usize, child: usize) -> usize {
++      // SAFETY: both are nodes this module owns, and the step takes them over.
++      unsafe { std::mem::transmute::<usize, ChildFn>(self.found.child)(node, child) }
++   }
++
++   fn text(&self, node: usize, pieces: &[(String, u32)]) -> usize {
++      let found = self.found;
++      let mut text = Scratch::<TEXT_CAP>::zeroed();
++      // SAFETY: the locator read each step, how large a text and a piece are
++      // and what a style starts from. Each step moves what it is given.
++      unsafe {
++         std::mem::transmute::<usize, TextFn>(found.text)(text.as_mut_ptr());
++         let make = std::mem::transmute::<usize, StepFn>(found.piece);
++         let add = std::mem::transmute::<usize, StepFn>(found.add);
++         for (words, rgb) in pieces {
++            let Some(mut words) = completions::host_string(words, self.alloc) else {
++               continue;
++            };
++            let mut style = style(*rgb);
++            let mut piece = Scratch::<PIECE>::zeroed();
++            make(
++               piece.as_mut_ptr(),
++               (&raw mut words).cast(),
++               style.as_mut_ptr(),
++            );
++            let mut longer = Scratch::<TEXT_CAP>::zeroed();
++            add(longer.as_mut_ptr(), text.as_mut_ptr(), piece.as_mut_ptr());
++            text = longer;
++         }
++         std::mem::transmute::<usize, PushFn>(found.push)(node, text.as_mut_ptr())
++      }
++   }
++}
++
++fn style(rgb: u32) -> Scratch<{ STYLE.next_multiple_of(16) }> {
++   let mut style = Scratch::zeroed();
++   for (at, value, width) in STYLE_SETS {
++      if width == 1 {
++         style.put(at, value.to_le_bytes()[0]);
++      } else {
++         style.put(at, value);
++      }
++   }
++   style.put(COLOR, 1_u32);
++   style.put(COLOR + 4, color(rgb));
++   style
++}
++
++fn draw(ready: &Ready, theme: &'static CodeTheme, look: CodeLook, steps: &Steps) -> usize {
++   let Ready { code, lines, .. } = ready;
++   let mut all = steps.node(|s| {
++      s.set(s.at.display, FLEX);
++      s.set(s.at.flex_direction, COLUMN);
++      s.set(s.at.position, POSITION_RELATIVE);
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++      s.lengths(&s.at.padding, zoomed(PAD_PX));
++      s.lengths(&s.at.corner_radii, zoomed(RADIUS_PX));
++      let [hue, saturation, light, _] = color(theme.background);
++      s.solid_background([hue, saturation, light, f32::from(look.opacity) / 100.0]);
++      s.shared_string(s.at.font_family, SharedString::from_static(MONO_FONT));
++      s.length(s.at.font_size, zoomed(TEXT_PX));
++      s.length(s.at.line_height, zoomed(LINE_PX));
++      s.hsla(s.at.text_color, color(theme.text));
++   });
++   if let Some(heading) = heading(code) {
++      let mut head = steps.node(|s| {
++         s.set(s.at.display, FLEX);
++         s.set(s.at.flex_direction, ROW);
++         s.set(s.at.align_items, ALIGN_CENTER);
++         s.lengths(
++            &[s.at.padding[LEFT], s.at.padding[RIGHT]],
++            zoomed(HEADER_PAD_PX),
++         );
++         s.length(s.at.margin[BOTTOM], zoomed(HEADER_BELOW_PX));
++         if let Some(weight) = s.at.font_weight {
++            s.float(weight, BOLD);
++         }
++      });
++      head = with_icon(head, code, theme, look);
++      head = steps.text(head, &[(heading, theme.text)]);
++      all = steps.child(all, head);
++   }
++   let digits = lines.len().to_string().len();
++   let wide = f32::from(u8::try_from(digits).unwrap_or(u8::MAX)) * DIGIT_PX
++      + NUMBER_LEFT_PX
++      + NUMBER_RIGHT_PX;
++   for (at, pieces) in lines.iter().enumerate() {
++      let number = steps.node(|s| {
++         s.length(s.at.size[0], zoomed(wide));
++         s.float(s.at.flex_shrink, 0.0);
++         s.length(s.at.padding[LEFT], zoomed(NUMBER_LEFT_PX));
++      });
++      let number = steps.text(number, &[((at + 1).to_string(), theme.text)]);
++      let line = steps.node(|s| {
++         s.length(s.at.size[0], W_FULL);
++         s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++         s.float(s.at.flex_shrink, 1.0);
++         s.length(s.at.padding[LEFT], zoomed(CODE_LEFT_PX));
++      });
++      let line = steps.text(line, pieces);
++      let mut row = steps.node(|s| {
++         s.set(s.at.display, FLEX);
++         s.set(s.at.flex_direction, ROW);
++         s.set(s.at.align_items, FLEX_START);
++         s.length(s.at.size[0], W_FULL);
++         s.length(s.at.min_size[1], zoomed(ROW_PX));
++      });
++      row = steps.child(row, number);
++      row = steps.child(row, line);
++      all = steps.child(all, row);
++   }
++   all
++}
++
++fn with_icon(head: usize, code: &Code, theme: &'static CodeTheme, look: CodeLook) -> usize {
++   let icon = code
++      .language
++      .as_deref()
++      .and_then(code::language)
++      .and_then(|language| language.icon.as_ref())
++      .filter(|_| look.icons != CodeLook::NO_ICONS);
++   let Some((icon, path)) = icon.and_then(|icon| Some((icon, crate::icons::register(icon.svg)?)))
++   else {
++      return head;
++   };
++   let rgb = icon
++      .color
++      .filter(|_| look.icons == CodeLook::COLORED_ICONS)
++      .unwrap_or(theme.text);
++   let draw = Box::new(move || {
++      let mut icon = gpui::svg_any(path, zoomed(TEXT_PX), color(rgb))?;
++      let mut place = gpui::raw_div()?;
++      gpui::style_div(&mut place, |s| {
++         s.length(s.at.margin[RIGHT], zoomed(ICON_GAP_PX));
++         s.float(s.at.flex_shrink, 0.0);
++      });
++      gpui::push_any(&mut place, &mut icon);
++      gpui::div_any(place)
++   });
++   // SAFETY: a node this module owns.
++   unsafe { drawn::append(head, "plumecord-code-icon", draw) }
++}
++
++fn button(code: &str, theme: &'static CodeTheme, steps: &Steps) -> usize {
++   let token = remember(code);
++   let place = steps.node(|s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&[s.at.inset[RIGHT], s.at.inset[BOTTOM]], gpui::gpui_px(0.0));
++   });
++   // SAFETY: a node this module owns, through the steps Discord's own button
++   // takes. The group is the one around the box.
++   let place = unsafe {
++      let place = std::mem::transmute::<usize, HideFn>(steps.found.hide)(place);
++      std::mem::transmute::<usize, RevealFn>(steps.found.reveal)(place, GROUP.as_ptr(), GROUP.len())
++   };
++   let draw = Box::new(move || label(token, theme));
++   // SAFETY: as above.
++   unsafe { drawn::append(place, "plumecord-code-copy", draw) }
++}
++
++fn label(token: usize, theme: &CodeTheme) -> Option<gpui::RawAnyElement> {
++   let copied = copies().copied == Some(token);
++   let mut button = gpui::raw_div()?;
++   gpui::style_div(&mut button, |s| {
++      s.solid_background(color(theme.accent));
++      s.hsla(s.at.text_color, color(theme.on_accent));
++      s.length(s.at.font_size, zoomed(TEXT_PX));
++      s.length(s.at.line_height, zoomed(LINE_PX));
++      s.lengths(
++         &[s.at.padding[LEFT], s.at.padding[RIGHT]],
++         zoomed(2.0 * RADIUS_PX),
++      );
++      s.lengths(
++         &[s.at.padding[TOP], s.at.padding[BOTTOM]],
++         zoomed(RADIUS_PX),
++      );
++      let [first, _, last, _] = s.at.corner_radii;
++      s.lengths(&[first, last], zoomed(RADIUS_PX));
++   });
++   if !copied {
++      gpui::pointing(&mut button);
++   }
++   gpui::push_any(
++      &mut button,
++      &mut gpui::str_to_any(if copied { "Copied!" } else { "Copy" })?,
++   );
++   modal::listen_mouse_down(&mut button, std::ptr::without_provenance_mut(token), &PRESS);
++   gpui::div_any(button)
++}
++
++fn remember(code: &str) -> usize {
++   let token = usize::try_from(favorite_media::key(code.as_bytes())).unwrap_or(usize::MAX) | 1;
++   let mut copies = copies();
++   if !copies.known.contains_key(token as u64) {
++      copies.known.insert(token as u64, code.to_owned());
++   }
++   drop(copies);
++   token
++}
++
++unsafe extern "C" fn press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = catch_unwind(|| {
++      // SAFETY: GPUI hands a listener the live press.
++      if phase != modal::PHASE_BUBBLE
++         || !modal::hovered(hitbox, window)
++         || !unsafe { double_click::is_left(event) }
++      {
++         return;
++      }
++      unsafe { modal::stop_propagation(app) };
++      let token = data.addr();
++      let code = {
++         let copies = copies();
++         if copies.copied == Some(token) {
++            return;
++         }
++         let Some(code) = copies.known.get(token as u64).cloned() else {
++            return;
++         };
++         code
++      };
++      if let Err(err) = phoenix_ui_desktop::copy(&code) {
++         log::warn!("code blocks: {err}");
++         return;
++      }
++      copies().copied = Some(token);
++      invalidate_or_fallback(&[Target::Messages]);
++      let spawned = std::thread::Builder::new()
++         .name("plumecord-copied".to_owned())
++         .spawn(move || {
++            std::thread::sleep(COPIED_FOR);
++            copies().copied.take_if(|copied| *copied == token);
++            invalidate_or_fallback(&[Target::Messages]);
++         });
++      if spawned.is_err() {
++         copies().copied = None;
++      }
++   });
++}
++
++fn tell(what: u64, words: &str) {
++   if TOLD.first(what) {
++      log::warn!("code blocks: {words}, told once");
++   }
++}
++
++unsafe fn ours(block: *const u8, place: &str) -> usize {
++   if block.is_null() || LOOK.load(Ordering::Acquire) & ON == 0 {
++      return 0;
++   }
++   // SAFETY: Discord lends the block to the hooked step.
++   if unsafe { block.read() } != CODE {
++      return 0;
++   }
++   if TOLD.first(SEEN) {
++      log::info!("code blocks: Discord draws one {place}, told once");
++   }
++   block.addr()
++}
++
++unsafe extern "C" fn row_detour(block: *const u8, context: *const u8, third: usize) -> usize {
++   // SAFETY: as Discord lends it.
++   let outer = BUILDING.replace(unsafe { ours(block, "in a chat") });
++   // SAFETY: Discord's own arguments.
++   let node = unsafe { ROW_OF.wait()(block, context, third) };
++   BUILDING.set(outer);
++   node
++}
++
++unsafe extern "C" fn view_detour(
++   text: *const u8,
++   len: usize,
++   parts: *const u8,
++   fourth: usize,
++   fifth: usize,
++   sixth: usize,
++   seventh: usize,
++   eighth: usize,
++) -> usize {
++   let block = BUILDING.replace(0);
++   let ours = built(|| {
++      let (code, node, steps) = drawn(block, text.addr())?;
++      let mut all = steps.node(|s| {
++         s.set(s.at.position, POSITION_RELATIVE);
++         s.length(s.at.size[0], W_FULL);
++         s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++      });
++      // SAFETY: a node this module owns, named as Discord names its own.
++      all = unsafe {
++         std::mem::transmute::<usize, RevealFn>(steps.found.group)(all, GROUP.as_ptr(), GROUP.len())
++      };
++      all = steps.child(all, node);
++      let (theme, _) = look()?;
++      Some(steps.child(all, button(&code.code.text, theme, &steps)))
++   });
++   // SAFETY: Discord's own arguments.
++   ours.unwrap_or_else(|| unsafe {
++      VIEW.wait()(text, len, parts, fourth, fifth, sixth, seventh, eighth)
++   })
++}
++
++unsafe extern "C" fn block_detour(block: *const u8, context: *const u8) -> usize {
++   // SAFETY: as Discord lends it.
++   let code = unsafe { ours(block, "outside of a chat") };
++   let outer = BUILDING.replace(code);
++   // SAFETY: Discord's own arguments.
++   let node = unsafe { BLOCK.wait()(block, context) };
++   BUILDING.set(outer);
++   if code != 0 {
++      BUILT.take();
++   }
++   node
++}
++
++unsafe extern "C" fn box_detour(text: *const u8, len: usize, theme: *const u8) -> usize {
++   let ours = built(|| {
++      let (code, node, _) = drawn(BUILDING.get(), text.addr())?;
++      BUILT.set(Some(code.code.text.clone()));
++      Some(node)
++   });
++   // SAFETY: Discord's own arguments.
++   ours.unwrap_or_else(|| unsafe { BOX.wait()(text, len, theme) })
++}
++
++fn built(build: impl FnOnce() -> Option<usize>) -> Option<usize> {
++   catch_unwind(AssertUnwindSafe(build)).unwrap_or_else(|_| {
++      tell(NOT_BUILT, "one could not be built");
++      None
++   })
++}
++
++fn drawn(block: usize, text: usize) -> Option<(Rc<Ready>, usize, Steps)> {
++   if LOOK.load(Ordering::Acquire) & ON == 0 {
++      return None;
++   }
++   if block == 0 {
++      tell(
++         OTHER_BOX,
++         "a box came without a code block and stays as it is",
++      );
++      return None;
++   }
++   let Some((theme, look)) = look() else {
++      tell(NO_LOOK, "the theme is not known, they stay as they are");
++      return None;
++   };
++   let Some(steps) = steps() else {
++      tell(
++         NO_STEPS,
++         "a step to build one is missing, they stay as they are",
++      );
++      return None;
++   };
++   if sent_at(block) != Some(text) {
++      tell(
++         NOT_ITS_TEXT,
++         "a box has another text than its block and stays as it is",
++      );
++      return None;
++   }
++   let Some(code) = prepared(block, theme) else {
++      tell(NO_BLOCK, "one could not be read and stays as it is");
++      return None;
++   };
++   let node = draw(&code, theme, look, &steps);
++   if TOLD.first(DREW) {
++      log::info!("code blocks: drew one in the theme {}", theme.id);
++   }
++   Some((code, node, steps))
++}
++
++fn sent_at(block: usize) -> Option<usize> {
++   word(&read_memory(block, SENT + 24)?, SENT + 8)
++}
++
++unsafe extern "C" fn copy_detour(
++   first: usize,
++   second: usize,
++   third: usize,
++   fourth: usize,
++   fifth: usize,
++   sixth: usize,
++) -> usize {
++   let ours = BUILT.take().and_then(|code| {
++      let button = built(|| {
++         let (colors, _) = look()?;
++         Some(button(&code, colors, &steps()?))
++      });
++      if button.is_none() {
++         tell(NO_BUTTON, "one keeps Discord's copy button");
++      }
++      button
++   });
++   // SAFETY: Discord's own arguments.
++   ours.unwrap_or_else(|| unsafe { COPY.wait()(first, second, third, fourth, fifth, sixth) })
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   struct Block {
++      bytes: Vec<u8>,
++      _held: Vec<Vec<u8>>,
++   }
++
++   impl Block {
++      fn new(
++         language: Option<&str>,
++         sent: &str,
++         parts: Option<(&str, &[(usize, usize, &str)])>,
++      ) -> Self {
++         let mut block = Self {
++            bytes: vec![0; 0x118],
++            _held: Vec::new(),
++         };
++         block.bytes[0] = CODE;
++         match language {
++            Some(language) => block.string(LANGUAGE, language),
++            None => block.words(LANGUAGE, &[usize::MAX, 0, 0]),
++         }
++         block.string(SENT, sent);
++         let Some((text, parts)) = parts else {
++            block.words(PARTS, &[usize::MAX, 0, 0]);
++            return block;
++         };
++         block.string(PARTS, text);
++         let mut held = Vec::new();
++         for (start, end, name) in parts {
++            let mut part = Self {
++               bytes: vec![0; PART],
++               _held: Vec::new(),
++            };
++            part.words(0, &[*start, *end]);
++            let name = name.as_bytes().to_vec();
++            part.words(PART_NAME, &[name.as_ptr().expose_provenance(), name.len()]);
++            held.extend(part.bytes);
++            block._held.push(name);
++         }
++         let at = held.as_ptr().expose_provenance();
++         block.words(PARTS + 24, &[parts.len(), at, parts.len()]);
++         block._held.push(held);
++         block
++      }
++
++      fn words(&mut self, at: usize, words: &[usize]) {
++         for (next, word) in words.iter().enumerate() {
++            let at = at + 8 * next;
++            self.bytes[at..at + 8].copy_from_slice(&word.to_ne_bytes());
++         }
++      }
++
++      fn string(&mut self, at: usize, text: &str) {
++         let held = text.as_bytes().to_vec();
++         self.words(at, &[
++            held.len(),
++            held.as_ptr().expose_provenance(),
++            held.len(),
++         ]);
++         self._held.push(held);
++      }
++
++      fn read(&self) -> Option<Code> {
++         let (bytes, of) = of(self.bytes.as_ptr().expose_provenance())?;
++         read(&bytes, &of)
++      }
++   }
++
++   fn dark() -> &'static CodeTheme {
++      &code::themes()[0]
++   }
++
++   #[test]
++   fn only_code_is_ours_and_only_while_on() {
++      let block = Block::new(None, "text", None);
++      let mut other = Block::new(None, "text", None);
++      other.bytes[0] = 0;
++      let at = |block: &Block| unsafe { ours(block.bytes.as_ptr(), "in a test") };
++      assert_eq!(at(&block), 0);
++      LOOK.store(ON, Ordering::Release);
++      assert_eq!(at(&block), block.bytes.as_ptr().addr());
++      assert_eq!(at(&other), 0);
++      assert_eq!(unsafe { ours(std::ptr::null(), "in a test") }, 0);
++      assert_eq!(
++         sent_at(block.bytes.as_ptr().addr()),
++         Some(block._held[0].as_ptr().addr())
++      );
++      assert!(drawn(0, 0).is_none());
++      LOOK.store(0, Ordering::Release);
++   }
++
++   #[test]
++   fn a_block_reads_as_discord_keeps_it() {
++      let text = "fn a() {}\n";
++      let block = Block::new(Some("rs"), text, Some((text, &[(0, 2, "k"), (3, 4, "f")])));
++      let code = block.read().unwrap();
++      assert_eq!(code.language.as_deref(), Some("rs"));
++      assert_eq!(code.text, "fn a() {}");
++      assert_eq!(code.parts, [
++         (0..2, Part::Class("k".to_owned())),
++         (3..4, Part::Class("f".to_owned())),
++      ]);
++      assert_eq!(heading(&code).as_deref(), Some("Rust"));
++   }
++
++   #[test]
++   fn a_block_without_a_language_has_no_heading() {
++      let code = Block::new(None, "a\n\nb", None).read().unwrap();
++      assert_eq!(heading(&code), None);
++      let rows = lines(&code, dark());
++      let text = |at: usize| rows[at][0].0.as_str();
++      assert_eq!([text(0), text(1), text(2)], ["a", " ", "b"]);
++      let unknown = Block::new(Some("nonsense"), "a", None).read().unwrap();
++      assert_eq!(heading(&unknown), None);
++      let read = Block::new(Some("nonsense"), "a", Some(("a", &[])))
++         .read()
++         .unwrap();
++      assert_eq!(heading(&read).as_deref(), Some("Nonsense"));
++   }
++
++   #[test]
++   fn each_line_keeps_the_colors_of_its_parts() {
++      let text = "let a = \"x\ny\"; // é";
++      let string = text.find('"').unwrap()..text.rfind('"').unwrap() + 1;
++      let comment = text.find('/').unwrap();
++      let code = Block::new(
++         Some("js"),
++         text,
++         Some((text, &[
++            (0, 3, "k"),
++            (string.start, string.end, "s"),
++            (comment, text.len(), "c"),
++         ])),
++      )
++      .read()
++      .unwrap();
++      let of = |class| dark().ink(class, "").unwrap().rgb;
++      let plain = dark().text;
++      let owned = |pieces: &[(&str, u32)]| {
++         pieces
++            .iter()
++            .map(|&(text, color)| (text.to_owned(), color))
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(lines(&code, dark()), [
++         owned(&[("let", of("k")), (" a = ", plain), ("\"x", of("s"))]),
++         owned(&[("y\"", of("s")), ("; ", plain), ("// é", of("c"))]),
++      ]);
++   }
++
++   #[test]
++   fn what_makes_no_sense_is_left_out() {
++      let text = "a é";
++      let odd = [
++         (0, 99, "k"),
++         (2, 3, "k"),
++         (2, 1, "k"),
++         (0, 1, "far too long a name"),
++      ];
++      let code = Block::new(None, text, Some((text, &odd))).read().unwrap();
++      assert_eq!(code.parts, []);
++      let mut other = Block::new(None, text, None);
++      other.bytes[0] = 0;
++      assert_eq!(other.read(), None);
++      let mut long = Block::new(None, text, None);
++      long.words(SENT, &[LONGEST + 1, 8, LONGEST + 1]);
++      assert_eq!(long.read(), None);
++      let many = "\n".repeat(MOST_LINES + 2);
++      assert_eq!(Block::new(None, &many, None).read(), None);
++      assert!(of(8).is_none());
++   }
++
++   #[test]
++   fn escape_sequences_have_their_colors() {
++      assert_eq!(escaped([0, 1, 0, 0]), Some(ANSI[1]));
++      assert_eq!(escaped([0, 9, 0, 0]), Some(ANSI[1]));
++      assert_eq!(escaped([0, 196, 0, 0]), Some(0x00FF_0000));
++      assert_eq!(escaped([0, 255, 0, 0]), Some(0x00EE_EEEE));
++      assert_eq!(escaped([1, 1, 2, 3]), Some(0x0001_0203));
++      assert_eq!(escaped([2, 0, 0, 0]), None);
++   }
++
++   #[test]
++   fn a_style_starts_as_discords_with_a_color() {
++      let style = style(0x00FF_FFFF);
++      let bytes = style.bytes();
++      assert_eq!(bytes[COLOR..COLOR + 4], 1_u32.to_le_bytes());
++      assert_eq!(bytes[COLOR + 12..COLOR + 16], 1.0_f32.to_le_bytes());
++      assert_eq!(bytes[COLOR + 16..COLOR + 20], 1.0_f32.to_le_bytes());
++      assert_eq!((bytes[0x62], bytes[0x67], bytes[0x68]), (2, 1, 0));
++      assert_eq!(bytes[..4], [0; 4]);
++      assert_eq!(bytes[0x1C..0x20], [0; 4]);
++   }
++
++   thread_local! {
++      static TREE: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
++   }
++
++   unsafe extern "C" fn fake_node() -> usize {
++      TREE.with_borrow_mut(|tree| {
++         tree.push(Vec::new());
++         tree.len()
++      })
++   }
++
++   fn grow(node: usize, child: String) -> usize {
++      TREE.with_borrow_mut(|tree| tree[node - 1].push(child));
++      node
++   }
++
++   unsafe extern "C" fn fake_child(node: usize, child: usize) -> usize {
++      grow(
++         node,
++         format!("[{}]", TREE.with_borrow(|tree| tree[child - 1].join(" "))),
++      )
++   }
++
++   const fn boxed(at: *mut u8) -> *mut *mut String {
++      at.cast()
++   }
++
++   unsafe extern "C" fn fake_text(out: *mut u8) -> *mut u8 {
++      unsafe { boxed(out).write_unaligned(Box::into_raw(Box::default())) };
++      out
++   }
++
++   unsafe extern "C" fn fake_piece(out: *mut u8, words: *mut u8, style: *mut u8) -> *mut u8 {
++      unsafe {
++         let [cap, ptr, len] = words.cast::<[usize; 3]>().read_unaligned();
++         let at = std::ptr::with_exposed_provenance_mut::<u8>(ptr);
++         let text = std::str::from_utf8(std::slice::from_raw_parts(at, len)).unwrap();
++         let light = style.add(COLOR + 12).cast::<f32>().read_unaligned();
++         let piece = format!("{light:.2}:{text}");
++         stand_in::leyline::dealloc(at, cap, 1);
++         boxed(out).write_unaligned(Box::into_raw(Box::new(piece)));
++      }
++      out
++   }
++
++   unsafe extern "C" fn fake_add(out: *mut u8, text: *mut u8, piece: *mut u8) -> *mut u8 {
++      unsafe {
++         let mut whole = Box::from_raw(boxed(text).read_unaligned());
++         let piece = Box::from_raw(boxed(piece).read_unaligned());
++         if !whole.is_empty() {
++            whole.push('|');
++         }
++         whole.push_str(&piece);
++         out.add(0x100).write(text.add(0x100).read());
++         boxed(out).write_unaligned(Box::into_raw(whole));
++      }
++      out
++   }
++
++   unsafe extern "C" fn fake_push(node: usize, text: *mut u8) -> usize {
++      let (whole, flag) = unsafe {
++         (
++            Box::from_raw(boxed(text).read_unaligned()),
++            text.add(0x100).read(),
++         )
++      };
++      grow(node, format!("{flag}:{whole}"))
++   }
++
++   unsafe extern "C" fn fake_style(_node: *mut usize) -> *mut u8 {
++      std::ptr::null_mut()
++   }
++
++   fn of_text(text: &str) -> Of {
++      Of {
++         language: None,
++         sent:     text.to_owned(),
++         text:     None,
++         parts:    0,
++      }
++   }
++
++   #[test]
++   fn a_block_is_read_once_until_something_in_it_changes() {
++      let text = "let a;";
++      let parts: &[(usize, usize, &str)] = &[(0, 3, "k")];
++      let at = |block: &Block| block.bytes.as_ptr().expose_provenance();
++      let block = Block::new(Some("ts"), text, Some((text, parts)));
++      let first = prepared(at(&block), dark()).unwrap();
++      assert!(Rc::ptr_eq(&first, &prepared(at(&block), dark()).unwrap()));
++      let again = Block::new(Some("ts"), text, Some((text, parts)));
++      assert!(Rc::ptr_eq(&first, &prepared(at(&again), dark()).unwrap()));
++      for other in [
++         Block::new(Some("js"), text, Some((text, parts))),
++         Block::new(Some("ts"), "let b;", Some(("let b;", parts))),
++         Block::new(Some("ts"), text, Some((text, &[]))),
++         Block::new(Some("ts"), text, None),
++      ] {
++         assert!(!Rc::ptr_eq(&first, &prepared(at(&other), dark()).unwrap()));
++      }
++      let theme = &code::themes()[1];
++      assert!(!Rc::ptr_eq(&first, &prepared(at(&block), theme).unwrap()));
++   }
++
++   #[test]
++   fn only_so_much_is_kept_and_the_oldest_goes_first() {
++      let ready = |text: &str| {
++         let of = of_text(text);
++         let code = read(&[0; SENT + 24], &of).unwrap();
++         Rc::new(Ready::new(of, code, dark()))
++      };
++      let mut kept = Kept(VecDeque::new());
++      for at in 0..MOST_READY {
++         kept.keep(&ready(&at.to_string()));
++      }
++      assert!(kept.get(&of_text("0"), dark().id).is_some());
++      kept.keep(&ready("new"));
++      assert_eq!(kept.0.len(), MOST_READY);
++      assert!(kept.get(&of_text("0"), dark().id).is_some(), "drawn lately");
++      assert!(kept.get(&of_text("1"), dark().id).is_none());
++
++   }
++
++   #[test]
++   fn a_box_has_a_heading_and_a_numbered_row_for_each_line() {
++      let found: &'static CodeBlock = Box::leak(Box::new(CodeBlock {
++         row:    0,
++         view:   0,
++         block:  0,
++         code:   0,
++         copy:   0,
++         group:  0,
++         child:  fake_child as *const () as usize,
++         text:   fake_text as *const () as usize,
++         size:   0x168,
++         flag:   0x100,
++         piece:  fake_piece as *const () as usize,
++         add:    fake_add as *const () as usize,
++         push:   fake_push as *const () as usize,
++         hide:   0,
++         reveal: 0,
++         style:  0,
++      }));
++      let steps = Steps {
++         found,
++         node: fake_node,
++         style: fake_style,
++         alloc: stand_in::leyline::alloc,
++      };
++      let look = CodeLook {
++         theme:   0,
++         opacity: 100,
++         icons:   1,
++      };
++      let text = "let a;\nb";
++      let block = Block::new(Some("ts"), text, Some((text, &[(0, 3, "k")])));
++      let code = prepared(block.bytes.as_ptr().expose_provenance(), dark()).unwrap();
++      let all = draw(&code, dark(), look, &steps);
++      let light = |rgb| format!("{:.2}", color(rgb)[2]);
++      let (plain, key) = (
++         light(dark().text),
++         light(dark().ink("k", "let").unwrap().rgb),
++      );
++      let shown = TREE.with_borrow(|tree| tree[all - 1].clone());
++      assert_eq!(shown, [
++         format!("[0:{plain}:TypeScript]"),
++         format!("[[0:{plain}:1] [0:{key}:let|{plain}: a;]]"),
++         format!("[[0:{plain}:2] [0:{plain}:b]]"),
++      ]);
++      assert_eq!(stand_in::leyline::audit(), Vec::<String>::new());
++   }
++
++   #[test]
++   fn the_same_code_is_remembered_once() {
++      let token = remember("one");
++      assert_eq!(remember("one"), token);
++      assert_ne!(remember("two"), token);
++      assert_eq!(copies().known.get(token as u64).map(String::as_str), Some("one"));
++      let last = (0..MOST_COPIED).map(|at| remember(&format!("block {at}"))).last().unwrap();
++      remember("one more");
++      assert!(copies().known.contains_key(last as u64));
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index acab89a5..3fbce51a 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -559,6 +559,9 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::QuickReactions(_) => reactions::ready(),
+       Hold::EmojiSet(_) => crate::emoji_sets::ready(),
+       Hold::ClientTheme(_) => crate::mana_theme::is_supported(),
++      Hold::ClientTheme(_) => crate::mana_theme::is_supported(),
++      #[cfg(windows)]
++      Hold::CodeTheme(_) => crate::code_blocks::ready(),
+       Hold::TypingNames
+       | Hold::TypingAvatars
+       | Hold::TypingRoleColors
+@@ -831,6 +834,9 @@ fn apply(held: &[Held]) {
+    crate::mana_theme::set_tint(held.iter().rev().find_map(|entry| {
+       if let Hold::ClientTheme(rgb) = entry.hold { Some(rgb) } else { None }
+    }));
++   #[cfg(windows)]
++   crate::code_blocks::set(held.iter().rev().find_map(|entry| {
++      if let Hold::CodeTheme(look) = entry.hold { Some(look) } else { None }
+    crate::typing_line::set([
+       on(Hold::TypingNames),
+       on(Hold::TypingAvatars),
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 5c0355e7..ee4279bc 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -109,6 +109,7 @@ static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+ /// gradient, so [`SUNBIRD_THEMED`] turns it off.
+ static GRADIENT_TINT: AtomicU64 = AtomicU64::new(0);
+ /// Lock-free mirror of `ThemeState::patched_installed` for render passes.
++/// Lock-free mirror of `ThemeState::patched_installed` for render passes.
+ static SUNBIRD_THEMED: AtomicBool = AtomicBool::new(false);
+ /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
+ /// from the resolved active mode's palette.
+@@ -1512,17 +1513,22 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+             *word ^= 0x0000_0001_0000_0001;
+          }
+          let theme = make_patched_theme(hooks, &mut state, &base_raw, &nudged);
++         let theme = make_patched_theme(hooks, &mut state, &base_raw, &nudged);
+          state.flushed_radius_bits = radius_bits;
+          state.repaint = false;
+          state.patched_installed = true;
+          SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
++         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+          drop(state);
+          PENDING_APPLY.store(true, Ordering::Release);
+          return install_theme(hooks, app, theme);
+       }
+       let patched = if hits > 0 {
+          make_patched_theme(hooks, &mut state, &base_raw, &colors)
++         make_patched_theme(hooks, &mut state, &base_raw, &colors)
+       } else {
++         let orig_grad = base.orig_gradient_tag;
++         let orig_static = base.orig_static_colors_ptr;
+          let orig_grad = base.orig_gradient_tag;
+          let orig_static = base.orig_static_colors_ptr;
+          make_restored_theme(hooks, &mut state, &base_raw, &colors, orig_grad, orig_static)
+@@ -1533,6 +1539,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+       state.active_mode = mode;
+       state.patched_installed = hits > 0;
+       SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
++      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+       drop(state);
+       patched
+    };
+@@ -1654,6 +1661,7 @@ fn patch_window_theme(hooks: &Hooks, theme: *mut u8) {
+    }
+    let mut snapshot = snapshot_base_raw(hooks, incoming);
+    let patched = make_patched_theme(hooks, &mut state, &snapshot, &table);
++   let patched = make_patched_theme(hooks, &mut state, &snapshot, &table);
+    drop(state);
+    // SAFETY: `snapshot` owns the `ThemeRef` and `pre_filter` counts
+    // `snapshot_base_raw` added, and `theme` is Discord's owned theme, whose
+@@ -1711,6 +1719,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+          GRADIENT_TINT.store(0, Ordering::Relaxed);
+          state.patched_installed = false;
+          SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
++         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+          store_palette_cache(SunbirdPalette::default());
+          sync_radius_scale(None);
+          state.base.take()
+@@ -1791,6 +1800,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+       state.repaint |= crate::elements::flush(mode) && running;
+       let patched = if hits > 0 {
+          Some(make_patched_theme(hooks, &mut state, &base_raw, &colors))
++         Some(make_patched_theme(hooks, &mut state, &base_raw, &colors))
+       } else if own_ptr {
+          Some(make_restored_theme(
+             hooks,
+@@ -2017,6 +2027,7 @@ fn build_active_colors(
+    let mut table = base.clone();
+    let tint = tint.map(|tint| tint.for_mode(base_mode));
+    let Some(spec) = spec else {
++      let hits = write_tokens(hooks, &mut table, layered(tint, None));
+       let hits = write_tokens(hooks, &mut table, layered(tint, None));
+       return (table, base_mode, hits, None);
+    };
+@@ -2035,6 +2046,7 @@ fn build_active_colors(
+       resolved = &opaque;
+    }
+    let hits = write_tokens(hooks, &mut table, layered(tint, Some(resolved)));
++   let hits = write_tokens(hooks, &mut table, layered(tint, Some(resolved)));
+    (table, resolved.mode, hits, resolved.radius_scale)
+ }
+ 
+@@ -2495,6 +2507,7 @@ pub(crate) mod tests {
+       use phoenix_themes::Color;
+ 
+       let colors = |tint, theme| {
++         layered(tint, theme)
+          layered(tint, theme)
+             .map(|(name, color)| (name.as_str(), *color))
+             .collect::<BTreeMap<&str, Color>>()
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 482c48b9..9c02e9ee 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -100,6 +100,7 @@ pub use platform::{
+    ButtonSpec,
+    ButtonStyle,
+    ChoiceSpec,
++   CodeLook,
+    CommandOutcome,
+    CommandRefusal,
+    Completion,
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index ac902afa..f7eeab21 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -771,6 +771,7 @@ impl FromStr for Tweak {
+             if let Some(set) = name.strip_prefix(EMOJI_SET) {
+                return set.parse().map(Self::EmojiSet).map_err(drop);
+             }
++               return theme.parse().map(Self::CodeTheme);
+             if let Some(formats) = name.strip_prefix(MESSAGE_TIMES) {
+                return crate::moment::Formats::read(formats)
+                   .map(crate::moment::keep)
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 7c58b974..26348e1c 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -85,6 +85,8 @@ pub mod forward;
+ #[cfg(desktop_locators)]
+ pub mod frames;
+ #[cfg(desktop_locators)]
++pub mod code_block;
++#[cfg(desktop_locators)]
+ pub mod media_blur;
+ #[cfg(desktop_locators)]
+ pub mod gateway;
+diff --git a/crates/sigs/src/locate/code_block.rs b/crates/sigs/src/locate/code_block.rs
+new file mode 100644
+index 00000000..cb3b0ba7
+--- /dev/null
++++ b/crates/sigs/src/locate/code_block.rs
+@@ -0,0 +1,308 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   callee,
++   insns,
++   words,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Funcs,
++      Index,
++   },
++};
++
++const GROUP: &[u8] = b"codeblock";
++const COPY: &[u8] = b"code-copy";
++const MESSAGE: &[u8] = b"message-content-";
++const DEPTH: usize = 4;
++const COPY_WORDS: usize = 6;
++const VIEW_WORDS: usize = 8;
++const NEAR: usize = 12;
++
++pub const TEXT_CAP: usize = 0x200;
++pub const PIECE: usize = 0xA8;
++pub const STYLE: usize = 0x6C;
++pub const COLOR: usize = 8;
++pub const STYLE_SETS: [(usize, u32, usize); 3] =
++   [(0x62, 2, 1), (0x64, 0x0100_0000, 4), (0x68, 0, 1)];
++
++pub const CODE: u8 = 4;
++pub const LANGUAGE: usize = 0x08;
++pub const PARTS: usize = 0x20;
++pub const SENT: usize = 0x50;
++pub const PART: usize = 0x28;
++pub const PART_KIND: usize = 0x10;
++pub const PART_NAME: usize = 0x18;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct CodeBlock {
++   pub row:    usize,
++   pub view:   usize,
++   pub block:  usize,
++   pub code:   usize,
++   pub copy:   usize,
++   pub group:  usize,
++   pub child:  usize,
++   pub text:   usize,
++   pub size:   usize,
++   pub flag:   usize,
++   pub piece:  usize,
++   pub add:    usize,
++   pub push:   usize,
++   pub hide:   usize,
++   pub reveal: usize,
++   pub style:  usize,
++}
++
++pub fn code_block(ix: &Index<'_>) -> Found<CodeBlock> {
++   let copies = ix.literal(GROUP).and(&ix.literal(COPY));
++   let (row, view) = in_a_chat(ix, &copies)?;
++   let mut found = Vec::new();
++   for copy in copies.iter() {
++      for block in copy.callers().iter() {
++         if in_a_message(ix, block) {
++            found.push(decode(ix, block, copy)?);
++         }
++      }
++   }
++   match found[..] {
++      [found] => Ok(CodeBlock { row, view, ..found }),
++      _ => Err(format!("{} code blocks of a message", found.len())),
++   }
++}
++
++fn in_a_chat(ix: &Index<'_>, copies: &Funcs<'_>) -> Found<(usize, usize)> {
++   let groups = ix.literal(GROUP);
++   let mut found = Vec::new();
++   for copy in copies.iter() {
++      let views = copy.callers();
++      let [view] = views.iter().copied().collect::<Vec<_>>()[..] else {
++         continue;
++      };
++      let rows = view.callers();
++      let [row] = rows.iter().copied().collect::<Vec<_>>()[..] else {
++         continue;
++      };
++      if groups.iter().any(|group| group.start == view.start)
++         && words(ix, view.start, VIEW_WORDS).is_ok()
++         && words(ix, row.start, 0).is_ok()
++         && hands_on(&insns(ix, &row), view.start)
++      {
++         found.push((row.start, view.start));
++      }
++   }
++   crate::only(found, "code block of a chat")
++}
++
++fn hands_on(body: &[Instruction], view: usize) -> bool {
++   const REACH: usize = 24;
++   body.iter().enumerate().any(|(at, insn)| {
++      let given = &body[at.saturating_sub(REACH)..at];
++      let block = given
++         .iter()
++         .find(|insn| displaced(insn, 1) == Some(SENT + 8) && insn.op0_register() == Register::RCX)
++         .map(Instruction::memory_base);
++      let reads = |mnemonic: Mnemonic, from: usize| {
++         given.iter().any(|insn| {
++            insn.mnemonic() == mnemonic
++               && displaced(insn, 1) == Some(from)
++               && Some(insn.memory_base()) == block
++         })
++      };
++      callee(insn) == Some(view) && reads(Mnemonic::Mov, SENT + 16) && reads(Mnemonic::Lea, PARTS)
++   })
++}
++
++fn in_a_message(ix: &Index<'_>, block: &Func<'_>) -> bool {
++   let messages = ix.literal(MESSAGE);
++   let mut above = block.callers();
++   for _ in 0..DEPTH {
++      if above
++         .iter()
++         .any(|func| messages.iter().any(|message| message.start == func.start))
++      {
++         return true;
++      }
++      above = above.callers();
++   }
++   false
++}
++
++fn grouped(ix: &Index<'_>, body: &[Instruction]) -> Found<(usize, Vec<(usize, usize)>)> {
++   let names = ix.text(GROUP);
++   let at = body
++      .iter()
++      .position(|insn| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && names
++               .iter()
++               .any(|&name| name as u64 == insn.ip_rel_memory_address())
++      })
++      .ok_or("a part of a code block names no group")?;
++   let calls = body
++      .iter()
++      .enumerate()
++      .filter_map(|(at, insn)| Some((at, callee(insn)?)))
++      .collect();
++   Ok((at, calls))
++}
++
++fn displaced(insn: &Instruction, operand: u32) -> Option<usize> {
++   (insn.op_kind(operand) == OpKind::Memory && !insn.is_ip_rel_memory_operand())
++      .then(|| usize::try_from(insn.memory_displacement64()).ok())?
++}
++
++fn decode(ix: &Index<'_>, block: &Func<'_>, copy: &Func<'_>) -> Found<CodeBlock> {
++   words(ix, block.start, 0)?;
++   words(ix, copy.start, COPY_WORDS)?;
++   let body = insns(ix, block);
++   let (at, calls) = grouped(ix, &body)?;
++   let mut after = calls.iter().copied().filter(|&(call, _)| call > at);
++   let (
++      Some((_, group)),
++      Some((taken, code)),
++      Some((_, child)),
++      Some((_, button)),
++      Some((_, again)),
++   ) = (
++      after.next(),
++      after.next(),
++      after.next(),
++      after.next(),
++      after.next(),
++   )
++   else {
++      return Err(format!("{block:?} ends inside a code block"));
++   };
++   let loads = |from: usize| {
++      body[at..taken]
++         .iter()
++         .any(|insn| insn.mnemonic() == Mnemonic::Mov && displaced(insn, 1) == Some(from))
++   };
++   if button != copy.start || again != child || !loads(SENT + 8) || !loads(SENT + 16) {
++      return Err(format!("{block:?} builds a code block another way"));
++   }
++   words(ix, code, 0)?;
++   let steps = text_steps(ix, code, child)?;
++   let body = insns(ix, copy);
++   let (at, calls) = grouped(ix, &body)?;
++   let hide = calls.iter().rev().find(|&&(call, _)| call < at);
++   let reveal = calls.iter().find(|&&(call, _)| call > at);
++   let (Some(&(_, hide)), Some(&(_, reveal))) = (hide, reveal) else {
++      return Err(format!("{copy:?} never hides"));
++   };
++   let styles = ix.func(hide)?.calls();
++   let [style] = styles[..] else {
++      return Err(format!("hiding takes {} steps", styles.len()));
++   };
++   Ok(CodeBlock {
++      row: 0,
++      view: 0,
++      block: block.start,
++      code,
++      copy: copy.start,
++      group,
++      child,
++      hide,
++      reveal,
++      style,
++      ..steps
++   })
++}
++
++fn text_steps(ix: &Index<'_>, code: usize, child: usize) -> Found<CodeBlock> {
++   let func = ix.func(code)?;
++   let body = insns(ix, &func);
++   let other = || format!("{func:?} fills its box another way");
++   let calls = body
++      .iter()
++      .enumerate()
++      .filter_map(|(at, insn)| Some((at, callee(insn)?)))
++      .collect::<Vec<_>>();
++   let last = calls
++      .iter()
++      .position(|&(_, to)| to == child)
++      .filter(|&last| last >= 3)
++      .ok_or_else(other)?;
++   let [(made, piece), (added, add), (_, push)] = calls[last - 3..last] else {
++      return Err(other());
++   };
++   let (flagged, flag) = body
++      .iter()
++      .enumerate()
++      .find_map(|(at, insn)| {
++         let flag = displaced(insn, 0)?;
++         let sets = insn.mnemonic() == Mnemonic::Mov
++            && insn.memory_size().size() == 1
++            && (0x100..TEXT_CAP).contains(&flag)
++            && !matches!(insn.memory_base(), Register::RBP | Register::RSP);
++         sets.then_some((at, flag))
++      })
++      .ok_or_else(other)?;
++   let (_, text) = *calls
++      .iter()
++      .rev()
++      .find(|&&(call, _)| call < flagged)
++      .ok_or_else(other)?;
++   let size = body[flagged..]
++      .iter()
++      .take(NEAR)
++      .find(|insn| {
++         insn.op0_register() == Register::R8D
++            && insn.op_count() == 2
++            && insn.op1_kind() == OpKind::Immediate32
++      })
++      .map(|insn| insn.immediate32() as usize)
++      .filter(|size| (flag..=TEXT_CAP).contains(size))
++      .ok_or_else(other)?;
++   let styled = STYLE_SETS.iter().all(|&(at, value, width)| {
++      body[..made].iter().any(|insn| {
++         displaced(insn, 0) == Some(at)
++            && insn.memory_size().size() == width
++            && match insn.op1_kind() {
++               OpKind::Immediate8 => u32::from(insn.immediate8()) == value,
++               OpKind::Immediate32 => insn.immediate32() == value,
++               _ => false,
++            }
++      })
++   });
++   let adds = ix.func(add)?;
++   let moves = insns(ix, &adds)
++      .iter()
++      .filter(|insn| insn.op_count() == 2 && insn.op1_kind() == OpKind::Immediate32)
++      .map(|insn| insn.immediate32() as usize)
++      .collect::<Vec<_>>();
++   if !styled || !moves.contains(&size) || !moves.contains(&PIECE) || made >= added {
++      return Err(other());
++   }
++   for step in [piece, add, push] {
++      words(ix, step, 0)?;
++   }
++   Ok(CodeBlock {
++      row: 0,
++      view: 0,
++      block: 0,
++      code,
++      copy: 0,
++      group: 0,
++      child,
++      text,
++      size,
++      flag,
++      piece,
++      add,
++      push,
++      hide: 0,
++      reveal: 0,
++      style: 0,
++   })
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 52618470..c590cce4 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1089,6 +1089,8 @@ pub static TYPED_COUNT: Locator<locate::typed_count::TypedCount> =
+    });
+ pub static MEDIA_BLUR: Locator<locate::media_blur::MediaBlur> =
+    Locator::new("media_blur::media_blur", |ix| locate::media_blur::media_blur(ix));
++pub static CODE_BLOCK: Locator<locate::code_block::CodeBlock> =
++   Locator::new("code_block::code_block", |ix| locate::code_block::code_block(ix));
+ 
+ static ALL: &[&dyn Prefetch] = &[
+    &PLUGIN_REQUESTS,
+@@ -1169,6 +1171,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &TYPED_COUNT,
+    #[cfg(windows)]
++   &CODE_BLOCK,
++   #[cfg(windows)]
+    &MEDIA_BLUR,
+    #[cfg(windows)]
+    &SEARCH_MENU,

@@ -67,6 +67,7 @@ impl Verdict {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'a> {
+    pub channel: DiscordChannel,
     pub enabled: bool,
     pub expired: bool,
     pub next: &'a Version,
@@ -93,8 +94,14 @@ fn backstop<'a>(next: &'a Version, installed: &'a [Version], supported: &[Versio
         .unwrap_or(next)
 }
 
-fn still_moved_off(left: &Version, running: &Version, supported: &[Version]) -> bool {
-    running <= left || !supported.contains(running)
+fn still_moved_off(
+    channel: DiscordChannel,
+    left: &Version,
+    running: &Version,
+    supported: &[Version],
+) -> bool {
+    let unlisted = channel != DiscordChannel::Stable && supported.is_empty();
+    running <= left || !(unlisted || supported.contains(running))
 }
 
 #[must_use]
@@ -106,7 +113,7 @@ pub fn moved_off(
 ) -> bool {
     HoldState::load_for(home, channel)
         .and_then(|saved| saved.moved_off)
-        .is_some_and(|left| still_moved_off(&left, running, supported))
+        .is_some_and(|left| still_moved_off(channel, &left, running, supported))
 }
 
 #[must_use]
@@ -115,14 +122,14 @@ pub fn plan(inputs: &Inputs<'_>) -> Plan {
     let newer = inputs.latest.filter(|latest| latest.version > *held);
     let verdict = if inputs
         .moved_off
-        .is_some_and(|left| still_moved_off(left, inputs.next, inputs.supported))
+        .is_some_and(|left| still_moved_off(inputs.channel, left, inputs.next, inputs.supported))
     {
         Verdict::MovedOff
     } else if !inputs.enabled {
         Verdict::Off
     } else if newer.is_some_and(|latest| inputs.supported.contains(&latest.version)) {
         Verdict::Supported
-    } else if inputs.expired {
+    } else if inputs.expired && (newer.is_some() || inputs.latest.is_none()) {
         Verdict::Expired
     } else {
         Verdict::Holding
@@ -163,6 +170,12 @@ pub struct HoldState {
     pub moved_off: Option<Version>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told: Option<Told>,
+    #[serde(default = "listed")]
+    pub listed: bool,
+}
+
+const fn listed() -> bool {
+    true
 }
 
 impl HoldState {

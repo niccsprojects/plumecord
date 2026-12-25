@@ -1,0 +1,1606 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Send timestamps from the message box
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |  44 ++-
+ crates/plugin-harness/src/recorder.rs         |  47 +++-
+ .../tests/plugins/send_timestamps.rs          | 188 ++++++++++++-
+ crates/runtime-desktop/src/context_menu.rs    | 156 ++++++++++-
+ crates/runtime-desktop/src/lib.rs             |  13 +
+ crates/runtime-desktop/src/located.rs         |   1 +
+ crates/runtime-desktop/src/modal.rs           |  17 +-
+ crates/runtime/src/platform.rs                |   3 +
+ crates/runtime/src/wasm/imports.rs            |  26 +-
+ crates/sigs/src/locate/menu.rs                | 119 +++++++-
+ plugins/Cargo.lock                            |   1 -
+ plugins/send-timestamps/Cargo.toml            |   1 -
+ plugins/send-timestamps/src/lib.rs            | 258 +++++++++++++++---
+ plugins/send-timestamps/src/time.rs           | 145 ++++++++++
+ 14 files changed, 955 insertions(+), 64 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 4a199c92..fce14599 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -1,6 +1,7 @@
+ //! A started plugin as its tests drive it.
+ 
+ use std::{
++   collections::BTreeMap,
+    env,
+    process::Command,
+    thread,
+@@ -2236,6 +2237,7 @@ impl App {
+          app: self,
+          id,
+          spec,
++         fields: RECORDER.fields(),
+       }
+    }
+ 
+@@ -3118,9 +3120,10 @@ impl Channel {
+ 
+ /// A page a plugin opened, as it was drawn when [`App::page`] read it.
+ pub struct Page<'app> {
+-   app:  &'app App,
+-   id:   u64,
+-   spec: PageSpec,
++   app:    &'app App,
++   id:     u64,
++   spec:   PageSpec,
++   fields: BTreeMap<u32, String>,
+ }
+ 
+ impl Page<'_> {
+@@ -3201,6 +3204,40 @@ impl Page<'_> {
+          .collect()
+    }
+ 
++   #[must_use]
++   pub fn inputs(&self) -> Vec<&str> {
++      self
++         .nodes()
++         .into_iter()
++         .filter_map(|node| {
++            match &node.kind {
++               PageKind::Input { text, .. } => {
++                  Some(self.fields.get(&node.key).unwrap_or(text).as_str())
++               },
++               _ => None,
++            }
++         })
++         .collect()
++   }
++
++   #[must_use]
++   pub fn disabled(&self) -> Vec<&str> {
++      self
++         .nodes()
++         .into_iter()
++         .filter_map(|node| {
++            match &node.kind {
++               PageKind::Button {
++                  label,
++                  disabled: true,
++                  ..
++               } => Some(label.as_str()),
++               _ => None,
++            }
++         })
++         .collect()
++   }
++
+    /// Types `text` into its text box `input`, counted from 0 from the top.
+    ///
+    /// # Panics
+@@ -3225,6 +3262,7 @@ impl Page<'_> {
+ 
+    pub fn submit(&self, input: usize, text: &str) {
+       let keys = self.input_keys();
++      RECORDER.type_into(keys[input], text);
+       phoenix_runtime::wasm_page_event(self.id, PageEvent::Submitted(keys[input], text.to_owned()));
+       self.app.settle();
+    }
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 292c44f8..94445b5a 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -3,6 +3,7 @@
+ 
+ use std::{
+    collections::{
++      BTreeMap,
+       BTreeSet,
+       VecDeque,
+    },
+@@ -44,6 +45,8 @@ use phoenix_runtime::{
+    MenuTarget,
+    MountSlot,
+    PageControl,
++   PageKind,
++   PageNode,
+    PageSpec,
+    PanelSpec,
+    Picker,
+@@ -158,6 +161,7 @@ struct State {
+    /// The page the plugins last opened, as last drawn.
+    page:     Option<(u64, PageSpec)>,
+    in_settings: Vec<(String, u64, PageSpec)>,
++   fields:   BTreeMap<u32, String>,
+    /// The options the user takes in the pickers still to come.
+    picks:    VecDeque<u32>,
+    /// Mounted buttons by slot, as last drawn.
+@@ -181,6 +185,15 @@ struct State {
+    behind:   bool,
+ }
+ 
++fn fill(fields: &mut BTreeMap<u32, String>, node: &PageNode) {
++   if let PageKind::Input { text, .. } = &node.kind {
++      fields.entry(node.key).or_insert_with(|| text.clone());
++   }
++   for child in &node.children {
++      fill(fields, child);
++   }
++}
++
+ impl State {
+    const fn next(&mut self) -> u64 {
+       self.holds += 1;
+@@ -337,6 +350,7 @@ impl Recorder {
+             lens:     None,
+             page:     None,
+             in_settings: Vec::new(),
++            fields:   BTreeMap::new(),
+             picks:    VecDeque::new(),
+             buttons:  Vec::new(),
+             icons:    Vec::new(),
+@@ -462,6 +476,14 @@ impl Recorder {
+       })
+    }
+ 
++   pub fn fields(&self) -> BTreeMap<u32, String> {
++      self.with(|state| state.fields.clone())
++   }
++
++   pub fn type_into(&self, key: u32, text: &str) {
++      self.with(|state| state.fields.insert(key, text.to_owned()));
++   }
++
+    pub fn panel(&self) -> Option<PanelSpec> {
+       self.with(|state| state.panel.clone())
+    }
+@@ -1056,11 +1078,28 @@ impl Platform for Recorder {
+ 
+    fn update_page(&self, id: u64, page: &PageSpec) {
+       record(format!("update_page {id:?} {page:?}"));
+-      self.with(|state| state.page = Some((id, page.clone())));
++      self.with(|state| {
+          if let Some((.., drawn)) = state.in_settings.iter_mut().find(|(_, held, _)| *held == id) {
+             *drawn = page.clone();
+             return;
+          }
++         fill(&mut state.fields, &page.root);
++         if state.page.as_ref().is_none_or(|(open, _)| *open == id) {
++            state.page = Some((id, page.clone()));
++         }
++      });
++   }
++
++   fn refill_input(&self, page: u64, key: u32) {
++      record(format!("refill_input {page:?} {key:?}"));
++      self.with(|state| {
++         if let Some((id, spec)) = &state.page
++            && *id == page
++         {
++            state.fields.remove(&key);
++            fill(&mut state.fields, &spec.root);
++         }
++      });
+    }
+ 
+    fn close_page(&self, id: u64) {
+@@ -1225,7 +1264,11 @@ impl Platform for Recorder {
+    fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+       record(format!("open_page {id:?} {page:?}"));
+       self.keep(format!("page {id}"));
+-      self.with(|state| state.page = Some((id, page.clone())));
++      self.with(|state| {
++         state.fields.clear();
++         fill(&mut state.fields, &page.root);
++         state.page = Some((id, page.clone()));
++      });
+       Ok(())
+    }
+ 
+diff --git a/crates/plugin-harness/tests/plugins/send_timestamps.rs b/crates/plugin-harness/tests/plugins/send_timestamps.rs
+index 6aa6b886..f52fcdc5 100644
+--- a/crates/plugin-harness/tests/plugins/send_timestamps.rs
++++ b/crates/plugin-harness/tests/plugins/send_timestamps.rs
+@@ -3,9 +3,33 @@ use std::time::{
+    UNIX_EPOCH,
+ };
+ 
+-use plugin_harness::scenario;
++use phoenix_runtime::MountSlot;
++use plugin_harness::{
++   App,
++   scenario,
++};
++
++#[path = "../../../../plugins/send-timestamps/src/time.rs"]
++#[expect(dead_code, reason = "the plugin writes and names the times")]
++mod time;
++
++use time::{
++   DAY_MS,
++   epoch,
++   fields,
++   minutes,
+    month_after,
++   parse_date,
++   preview,
++   wall,
+    weeks,
++};
++
++const DAY: u64 = 86_400;
++const SPRING: u64 = 1_774_746_000_000;
++const AUTUMN: u64 = 1_792_890_000_000;
++const DATE: usize = 0;
++const TIME: usize = 1;
+ const HOUR_MS: u64 = 3_600_000;
+ const OPEN_CALENDAR: usize = 0;
+ const COPY: usize = 10;
+@@ -13,6 +37,61 @@ const INSERT: usize = 11;
+ const LONG: usize = 9;
+ const NEXT: usize = 3;
+ const FIRST_DAY: usize = 11;
++const EVENING: u64 = 1_798_137_000;
++const HINT: &str = "Enter a date like 2026-12-24 and a time like 18:30";
++
++fn berlin(at: u64) -> Option<i32> {
++   Some(if (SPRING..AUTUMN).contains(&at) {
++      7200
++   } else {
++      3600
++   })
++}
++
++#[test]
++fn parse_date_takes_real_days_only() {
++   assert_eq!(parse_date("2026-12-24"), Some((2026, 12, 24)));
++   assert_eq!(parse_date("2028-02-29"), Some((2028, 2, 29)));
++   for bad in [
++      "2026-02-29",
++      "2026-13-01",
++      "2026-00-10",
++      "2026-12-00",
++      "1969-12-31",
++      "26-12-24",
++      "2026-12-24-1",
++      "2026/12/24",
++      "",
++   ] {
++      assert_eq!(parse_date(bad), None, "{bad}");
++   }
++}
++
++#[test]
++fn epoch_counts_a_daylight_saving_change() {
++   assert_eq!(epoch((2026, 3, 28), 720, berlin), Some(1_774_695_600));
++   assert_eq!(epoch((2026, 3, 29), 30, berlin), Some(1_774_740_600));
++   assert_eq!(epoch((2026, 3, 29), 210, berlin), Some(1_774_747_800));
++   assert_eq!(epoch((2026, 3, 29), 720, berlin), Some(1_774_778_400));
++   assert_eq!(epoch((2026, 12, 24), 1110, berlin), Some(1_798_133_400));
++   assert_eq!(epoch((2026, 12, 24), 1110, |_| None), None);
++}
++
++#[test]
++fn wall_clock_fields_roll_over() {
++   let late = wall((2026, 12, 31), 23 * 60 + 30).expect("a wall clock time");
++   assert_eq!(
++      fields(late + HOUR_MS),
++      Some(("2027-01-01".to_owned(), "00:30".to_owned()))
++   );
++   assert_eq!(
++      fields(late + DAY_MS),
++      Some(("2027-01-01".to_owned(), "23:30".to_owned()))
++   );
++   assert_eq!(minutes("11:30pm"), Some(23 * 60 + 30));
++}
++
++#[test]
+ fn the_times_of_the_original_all_count() {
+    for (text, at) in [
+       ("12:00", 720),
+@@ -39,10 +118,44 @@ fn a_month_shows_whole_weeks_from_monday() {
+ }
+ 
+ #[test]
++fn preview_reads_like_the_format() {
++   let date = (2026, 12, 24);
++   let at = wall(date, 1110).expect("a wall clock time");
++   for (style, shown) in [
++      ('t', "18:30"),
++      ('T', "18:30:00"),
++      ('d', "24/12/2026"),
+       ('s', "24/12/2026, 18:30"),
+       ('S', "24/12/2026, 18:30:00"),
++      ('D', "24 December 2026"),
++      ('f', "24 December 2026 18:30"),
++      ('F', "Thursday, 24 December 2026 18:30"),
++   ] {
++      assert_eq!(preview(date, 1110, style, at), shown);
++   }
++   assert_eq!(preview(date, 1110, 'R', at), "now");
++   assert_eq!(preview(date, 1110, 'R', at - 2 * HOUR_MS), "in 2 hours");
++   assert_eq!(preview(date, 1110, 'R', at + 3 * DAY_MS), "3 days ago");
++   assert_eq!(preview(date, 1110, 'R', at - 60_000), "in 1 minute");
++}
++
++fn open(app: &App) {
+    app.button(MountSlot::ComposerActions).press();
++}
++
++fn stamped(text: &str, style: char) -> u64 {
++   text
++      .strip_prefix("<t:")
+       .and_then(|rest| rest.trim_end().strip_suffix(&format!(":{style}>")))
++      .and_then(|seconds| seconds.parse().ok())
++      .unwrap_or_else(|| panic!("no timestamp in {text:?}"))
++}
++
++fn inserted(app: &App, style: char) -> u64 {
++   let texts = app.inserted();
++   assert_eq!(texts.len(), 1, "{texts:?}");
++   stamped(&texts[0], style)
++}
+ 
+ scenario!(stamps_the_next_time_of_day, |app| {
+    let sent = app.send("meet at `13:37`").expect("the message is sent");
+@@ -57,7 +170,7 @@ scenario!(stamps_the_next_time_of_day, |app| {
+       .expect("the clock is past 1970")
+       .as_secs();
+    assert!(
+-      (now..=now + 86_400).contains(&at),
++      (now..=now + DAY).contains(&at),
+       "{at} is not within a day of {now}"
+    );
+ });
+@@ -68,15 +181,35 @@ scenario!(leaves_other_code_alone, |app| {
+       Some("run `cargo build`")
+    );
+ });
++
++scenario!(a_lone_backtick_before_a_time_changes_nothing, |app| {
++   let sent = app.send("a ` b `13:37` `c`").expect("the message is sent");
++   assert!(sent.starts_with("a ` b <t:"), "{sent}");
++   assert!(sent.ends_with(":t> `c`"), "{sent}");
++   assert_eq!(app.send("``` `x").as_deref(), Some("``` `x"));
++});
++
+ scenario!(the_calendar_button_opens_the_picker, |app| {
++   assert_eq!(
+       app.button(MountSlot::ComposerActions).label(),
+       "Insert Timestamp"
++   );
++   assert!(!app.page_open());
++
++   open(app);
++
++   let page = app.page();
+    assert_eq!(page.title(), "Timestamp Picker");
+    let buttons = page.buttons();
+    assert_eq!(buttons.len(), 12, "{buttons:?}");
+    assert_eq!(buttons[OPEN_CALENDAR], "Pick a day");
+    assert_eq!(buttons[COPY..], ["Copy", "Insert"]);
+    assert_eq!(page.texts()[..4], ["Date", "Time", "Format", "Raw Markdown"]);
++   assert_eq!(page.inputs().len(), 2);
++   assert!(page.disabled().is_empty());
++   assert!(app.inserted().is_empty());
++});
++
+ scenario!(every_format_shows_what_it_gives, |app| {
+    open(app);
+    app.page().type_text(DATE, "2026-12-24");
+@@ -95,17 +228,36 @@ scenario!(every_format_shows_what_it_gives, |app| {
+    ]);
+ });
+ 
++scenario!(picked_time_is_inserted_as_a_timestamp, |app| {
++   open(app);
++   app.page().type_text(DATE, "2026-12-24");
++   app.page().type_text(TIME, "18:30");
+    app.page().press(LONG);
++
++   app.page().press(INSERT);
++
++   let at = inserted(app, 'F');
++   assert!(
++      at.abs_diff(EVENING) <= 14 * 3600 && at % 900 == 0,
++      "{at} is not 18:30 on 2026-12-24 in any time zone"
++   );
+    assert!(app.inserted()[0].ends_with("> "), "a space follows it");
++   assert!(!app.page_open());
++});
++
+ scenario!(the_markdown_can_be_copied, |app| {
++   open(app);
+    app.page().type_text(DATE, "2026-12-24");
++
+    app.page().press(COPY);
++
+    let copied = app.copied();
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    assert!(app.page().texts().contains(&copied[0].as_str()));
+    assert!(app.page_open());
+    assert!(app.inserted().is_empty());
+ });
++
+ scenario!(a_day_is_picked_from_the_calendar, |app| {
+    open(app);
+    app.page().type_text(DATE, "2026-12-24");
+@@ -119,8 +271,40 @@ scenario!(a_day_is_picked_from_the_calendar, |app| {
+    assert_eq!(app.page().inputs()[DATE], "2027-01-01");
+    app.page().press(OPEN_CALENDAR);
+    assert_eq!(app.page().buttons().len(), 12);
++});
++
++scenario!(invalid_date_cannot_be_inserted, |app| {
++   open(app);
++
++   app.page().type_text(DATE, "2026-02-30");
++
++   let page = app.page();
+    assert_eq!(page.disabled(), ["Copy", "Insert"]);
++   assert!(page.texts().contains(&HINT), "{:?}", page.texts());
++   page.press(INSERT);
++   assert!(app.inserted().is_empty());
++   assert!(app.page_open());
++
++   app.page().type_text(DATE, "2026-02-28");
++   assert!(app.page().disabled().is_empty());
++   assert!(!app.page().texts().contains(&HINT));
++});
++
+ scenario!(without_the_message_box_row_it_sits_in_the_menu, |app| {
+    app.refuse("composer-actions");
++   app.restart();
++
++   assert!(app.running());
++   assert_eq!(
+       app.button(MountSlot::ComposerMenu).label(),
+       "Insert Timestamp"
++   );
++});
++
++scenario!(backtick_conversion_can_be_turned_off, |app| {
++   app.setting("replaceMessageContents").switch(false);
++   assert_eq!(app.send("at `13:37`").as_deref(), Some("at `13:37`"));
++
++   app.setting("replaceMessageContents").switch(true);
++   assert!(app.send("at `13:37`").is_some_and(|sent| sent != "at `13:37`"));
++});
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index f461fe98..83b99761 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -2271,8 +2271,21 @@ fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Optio
+       action: action.id,
+       target,
+    });
+-   let rc_ptr = gpui::alloc_rc_u64(token)
+-      .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
++   // The status dropdown's own rows carry 1 here, and it calls no handler
++   // under 0, which context menus use.
++   let tag = u64::from(matches!(target, Target::Status(_)));
++   click_item(syms, action, token, &MENU_ACTION_VTBL, tag)
++}
++
++fn click_item(
++   syms: &MenuSymbols,
++   action: &ActionMeta,
++   value: u64,
++   handler: &'static RcFnVtbl,
++   click_tag: u64,
++) -> Option<RawMenuItem> {
++   let rc_ptr = gpui::alloc_rc_u64(value)
++      .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(value)))?;
+    let at = &syms.layout;
+    let mut item = RawMenuItem::zeroed();
+    item.put(0, at.action_tag);
+@@ -2280,11 +2293,148 @@ fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Optio
+    // under 0, which context menus use.
+    item.put(at.on_click_tag, u64::from(matches!(target, Target::Status(_))));
+    item.put(at.on_click, rc_ptr);
+-   item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
++   item.put(at.on_click + 8, ptr::from_ref(handler));
+    Some(finish_item(syms, item, at.props, action))
+ }
+ 
++pub fn composer_menu_hooked() -> bool {
++   SHOW_ORIG.get().is_some()
++}
++
++pub fn set_composer_row(id: u64, label: String, icon: Option<String>) {
++   let row = ActionMeta {
++      id,
++      label,
++      icon,
++      danger: false,
++      priority: 0,
++      has_visible: false,
++      parent: None,
+       place: None,
++      owner: Owner::Js,
++      kind: MenuTarget::Message,
++   };
++   let mut rows = COMPOSER_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
++   match rows.iter_mut().find(|held| held.id == id) {
++      Some(held) => *held = row,
++      None => rows.push(row),
++   }
++   COMPOSER_COUNT.store(rows.len(), Ordering::Release);
++}
++
++pub fn remove_composer_row(id: u64) {
++   let mut rows = COMPOSER_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
++   rows.retain(|held| held.id != id);
++   COMPOSER_COUNT.store(rows.len(), Ordering::Release);
++}
++
++fn install_composer_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let menu = match crate::located::COMPOSER_MENU.get(ix) {
++      Ok(menu) => menu,
++      Err(err) => {
++         log::warn!("composer menu: {err}, no rows in the composer menu");
++         return;
++      },
++   };
++   if let Some(show) = unsafe {
++      crate::hook::<ShowMenuFn>(
++         image,
++         menu.show,
++         show_menu_detour as *const () as usize,
++         "composer menu: hook failed",
++      )
++   } {
++      let _ = SHOW_ORIG.set(show);
++      log::info!("composer menu: hooked @ {:#x}", menu.show);
++   }
++}
++
++unsafe extern "C" fn show_menu_detour(
++   sret: *mut c_void,
++   context: usize,
++   id: *const u8,
++   len: usize,
++   rows: *const *mut usize,
++   s1: u64,
++   s2: u64,
++   s3: u64,
++) -> *mut c_void {
++   let show = *SHOW_ORIG.wait();
++   if len == COMPOSER_MENU.len()
++      && COMPOSER_COUNT.load(Ordering::Acquire) > 0
++      && !id.is_null()
++      && !rows.is_null()
++      && unsafe { std::slice::from_raw_parts(id, len) } == COMPOSER_MENU
++      && let Some(syms) = MENU_SYMS.get()
++   {
++      let rc = unsafe { rows.read() };
++      let _ = std::panic::catch_unwind(|| add_composer_rows(syms, rc));
++   }
++   unsafe { show(sret, context, id, len, rows, s1, s2, s3) }
++}
++
++fn add_composer_rows(syms: &MenuSymbols, rc: *mut usize) {
++   if rc.is_null() {
++      return;
++   }
++   let (counts, vec) = unsafe {
++      (
++         rc.cast::<[usize; RC_COUNTS]>().read(),
++         rc.add(RC_COUNTS).cast::<RawMenuVec>(),
++      )
++   };
++   let before = unsafe { (*vec).len };
++   if counts != [1, 1] || unsafe { (*vec).ptr.is_null() || before > (*vec).cap } {
++      return;
++   }
++   let size = syms.layout.size;
++   let after = syms
++      .id_offset
++      .and_then(|id_at| {
++         let items = unsafe { std::slice::from_raw_parts((*vec).ptr.cast::<u8>(), before * size) };
++         items.chunks_exact(size).position(|item| {
++            item.get(id_at).map(|&len| usize::from(len)) == Some(COMPOSER_AFTER.len())
++               && item.get(id_at + 1..id_at + 1 + COMPOSER_AFTER.len())
++                  == Some(COMPOSER_AFTER.as_bytes())
++         })
++      })
++      .map_or(before, |at| at + 1);
++   let rows = COMPOSER_ROWS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .clone();
++   for row in &rows {
++      if let Some(mut item) = click_item(syms, row, row.id, &COMPOSER_ROW_VTBL, 0) {
++         unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
++      }
++   }
++   unsafe {
++      let len = (*vec).len;
++      if after < before && len > before {
++         std::slice::from_raw_parts_mut(
++            (*vec).ptr.cast::<u8>().add(after * size),
++            (len - after) * size,
++         )
++         .rotate_right((len - before) * size);
++      }
++   }
++}
++
++unsafe extern "C" fn composer_row_callback(
++   data: *const u64,
++   _event: *const c_void,
++   _window: *mut c_void,
++   _app: *mut c_void,
++) {
++   if data.is_null() {
++      return;
++   }
++   let id = unsafe { ptr::read_unaligned(data) };
++   let _ = std::thread::Builder::new()
++      .name("sunbird-composer-menu".to_owned())
++      .spawn(move || phoenix_runtime::wasm_button_pressed(id));
++}
++
+ /// The layout plugin submenus copy, with [`SUBMENU_VTBL`] set up for it.
+ fn submenu(ix: &crate::located::LazyIndex<'_>) -> Option<SubmenuLayout> {
+    let layout = crate::located::SUBMENU
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 39da4db4..4ca52afa 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1163,6 +1163,7 @@ impl Platform for Desktop {
+          MountSlot::HeaderActions => toolbar::ready(),
+          MountSlot::ServerList => server_list::ready(),
+          MountSlot::GifPicker => gif_picker::buttons_ready(),
++         MountSlot::ComposerMenu => context_menu::composer_menu_hooked(),
+       };
+       if !drawn {
+          return Err(UiRefusal::NotFoundInThisBuild);
+@@ -1244,6 +1245,13 @@ impl Platform for Desktop {
+             },
+             button.menu.clone(),
+          ),
++         Some(MountSlot::ComposerMenu) => {
++            let icon = match &button.icon {
++               Some(IconSpec::Mana(name)) => Some(name.clone()),
++               Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
++            };
++            context_menu::set_composer_row(id, label, icon);
++         },
+          None => {},
+       }
+    }
+@@ -1258,6 +1266,7 @@ impl Platform for Desktop {
+          Some(MountSlot::HeaderActions) => toolbar::remove(id),
+          Some(MountSlot::ServerList) => server_list::remove(&[id]),
+          Some(MountSlot::GifPicker) => gif_picker::remove(id),
++         Some(MountSlot::ComposerMenu) => context_menu::remove_composer_row(id),
+          None => folder_icons::remove(id),
+       }
+    }
+@@ -1441,6 +1450,10 @@ impl Platform for Desktop {
+       modal::retire_sliders(modal::page_outside_modal(id), page.header.as_ref());
+    }
+ 
++   fn refill_input(&self, page: u64, key: u32) {
++      modal::refill_tree_field(page, key);
++   }
++
+    fn close_page(&self, id: u64) {
+       if gpui::setting_nodes::close(id) {
+          return;
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index e9709163..6e190ddc 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -88,6 +88,7 @@ use phoenix_sigs::{
+       },
+       menu::{
+          self,
++         ComposerMenu,
+          MarkRead,
+          MessageMenu,
+          SearchResultMenu,
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 010abae1..77f47179 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1684,6 +1684,21 @@ pub fn refill_page_fields(prefix: &str) {
+    }
+ }
+ 
++fn tree_id(page: u64, key: u32) -> String {
++   format!("sunbird-tree-{page}-{key}")
++}
++
++pub fn refill_tree_field(page: u64, key: u32) {
++   if let Some(field) = PAGE_FIELDS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .get_mut(&tree_id(page, key))
++   {
++      field.refill = true;
++   }
++   refresh_overlays();
++}
++
+ /// Ensures page field `id` has an entity, returning it.
+ fn ensure_page_field(
+    app: *mut c_void,
+@@ -5738,7 +5753,7 @@ fn over_dialog(alpha: f32) -> [f32; 4] {
+ 
+ impl Tree<'_> {
+    fn id(&self, node: &PageNode) -> String {
+-      format!("sunbird-tree-{}-{}", self.page, node.key)
++      tree_id(self.page, node.key)
+    }
+ 
+    fn children(&self, mut div: RawDiv, node: &PageNode) -> RawDiv {
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index e5c4ad9c..a00c361f 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -87,6 +87,7 @@ pub enum MountSlot {
+    ServerList,
+    /// Beside the search bar in the GIF picker.
+    GifPicker,
++   ComposerMenu,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -1918,6 +1919,8 @@ pub trait Platform: Sync {
+    /// Redraws open page `id` from `page`.
+    fn update_page(&self, _id: u64, _page: &PageSpec) {}
+ 
++   fn refill_input(&self, _page: u64, _key: u32) {}
++
+    fn close_page(&self, _id: u64) {}
+ 
+    fn here(&self) -> Here {
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index b86a090b..633a7785 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -3529,6 +3529,18 @@ fn check_range(range: &ui::Range) -> Result<(), ui::UiError> {
+    Ok(())
+ }
+ 
++fn slot_named(name: &str) -> Option<MountSlot> {
++   Some(match name {
++      "composer-actions" => MountSlot::ComposerActions,
++      "account-actions" => MountSlot::AccountActions,
++      "header-actions" => MountSlot::HeaderActions,
++      "server-list" => MountSlot::ServerList,
++      "gif-picker" => MountSlot::GifPicker,
++      "composer-menu" => MountSlot::ComposerMenu,
++      _ => return None,
++   })
++}
++
+ fn button_of(node: &NodeData) -> Option<ButtonSpec> {
+    let Some(ui::Component::Button(button)) = node.component() else {
+       return None;
+@@ -3670,6 +3682,7 @@ impl ui::HostNode for Guest {
+       };
+       lock(&tree).typed = Some(text);
+       pages::redraw(&tree);
++      pages::refill(&tree);
+    }
+ 
+    fn create_select(
+@@ -3958,15 +3971,9 @@ impl ui::Host for Guest {
+       slot: String,
+       root: Resource<Node>,
+    ) -> Result<Resource<Mounted>, ui::UiError> {
+-      let slot = match slot.as_str() {
+-         "composer-actions" => MountSlot::ComposerActions,
+-         "account-actions" => MountSlot::AccountActions,
+-         "header-actions" => MountSlot::HeaderActions,
+-         "server-list" => MountSlot::ServerList,
+-         "gif-picker" => MountSlot::GifPicker,
+-         "settings-page" => return Err(ui::UiError::NotOnThisPlatform),
+-         _ => return Err(ui::UiError::NotFoundInThisBuild),
+-      };
++      if slot == "settings-page" {
++         return Err(ui::UiError::NotOnThisPlatform);
++      }
+       if slot.starts_with("hint:") {
+          let hint = Hints::named(&slot).ok_or(ui::UiError::NotFoundInThisBuild)?;
+          let tree = self.tree(&root)?;
+@@ -3982,6 +3989,7 @@ impl ui::Host for Guest {
+       if let Some(key) = slot.strip_prefix("setting-") {
+          return self.show_page(String::new(), &root, pages::How::Setting(key));
+       }
++      let slot = slot_named(&slot).ok_or(ui::UiError::NotFoundInThisBuild)?;
+       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+       let tree = self.tree(&root)?;
+       let mut node = lock(&tree);
+diff --git a/crates/sigs/src/locate/menu.rs b/crates/sigs/src/locate/menu.rs
+index 24c89646..02db112a 100644
+--- a/crates/sigs/src/locate/menu.rs
++++ b/crates/sigs/src/locate/menu.rs
+@@ -1707,8 +1707,13 @@ fn item_push(ix: &Index<'_>, callee: usize) -> Option<VecPush> {
+ /// gives its own row.
+ #[cfg(desktop_locators)]
+ fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
+-   let (Some(ptr), Some(len)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
+-      return Err("ISA has no argument registers".to_owned());
++   only(named_calls(ix, steps, id, 0), "the server menu item constructor")
++}
++
++#[cfg(desktop_locators)]
++fn named_calls(ix: &Index<'_>, steps: &[Step], id: &[u8], at: usize) -> Vec<usize> {
++   let (Some(ptr), Some(len)) = (ix.isa.slot_arg(at), ix.isa.slot_arg(at + 1)) else {
++      return Vec::new();
+    };
+    let mut addr = None;
+    let mut size = None;
+@@ -1737,7 +1742,115 @@ fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
+    }
+    found.sort_unstable();
+    found.dedup();
+-   only(found, "the server menu item constructor")
++   found
++}
++
++#[cfg(desktop_locators)]
++const COMPOSER_MENU: &[u8] = b"channel-attach";
++#[cfg(desktop_locators)]
++const RC_VEC: u64 = 0x28;
++#[cfg(desktop_locators)]
++const ROWS_ARG: usize = 4;
++
++#[cfg(desktop_locators)]
++#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
++pub struct ComposerMenu {
++   pub build: usize,
++   pub show:  usize,
++}
++
++#[cfg(desktop_locators)]
++pub fn composer_menu_isa(ix: &Index<'_>) -> bool {
++   ix.isa == crate::index::Isa::X86_64 { win64: true }
++}
++
++#[cfg(desktop_locators)]
++pub fn composer_menu(ix: &Index<'_>, item_size: usize) -> Found<ComposerMenu> {
++   if !composer_menu_isa(ix) {
++      return Err("the composer menu is located on Windows x86-64 only".to_owned());
++   }
++   let build = builder_of(ix, "composer", &[
++      b"upload-file",
++      b"create-poll",
++      COMPOSER_MENU,
++   ])?;
++   let steps = ix.func(build)?.flat_steps();
++   let show = only(
++      named_calls(ix, &steps, COMPOSER_MENU, 1),
++      "the composer menu's popover",
++   )?;
++   let shown = steps
++      .iter()
++      .position(|step| step.op == Op::Call(show))
++      .ok_or("the composer menu never opens its popover")?;
++   let boxed = steps[..shown]
++      .iter()
++      .rev()
++      .find_map(|step| {
++         match step.op {
++            Op::Call(target) => Some(target),
++            _ => None,
++         }
++      })
++      .ok_or("the composer menu boxes no rows")?;
++   let shared = ix.func(boxed)?.flat_steps().iter().any(|step| {
++      matches!(step.op, Op::Imm { value: RC_VEC, .. })
++   });
++   if !shared {
++      return Err(format!(
++         "{boxed:#x} does not put the composer menu's rows in an Rc<Vec>"
++      ));
++   }
++   let func = ix.func(show)?;
++   crate::locate::hookable(ix, show)?;
++   if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
++      return Err("the composer menu's popover takes more than eight arguments".to_owned());
++   }
++   let flat = func.flat_steps();
++   let mut rc = None;
++   let (mut ptr, mut len) = (false, false);
++   flow::walk(ix.isa, &flat[..flat.len().min(MENU_HEAD)], |_, step, regs| {
++      if let Op::Load {
++         reg,
++         base,
++         offset,
++         size: 8,
++      } = step.op
++      {
++         if offset == 0
++            && matches!(
++               regs[usize::from(base)],
++               Val::Spilled { slot, bias: 0 }
++                  if crate::locate::stack_arg(ix, slot) == Some(ROWS_ARG)
++            )
++         {
++            rc = Some(reg);
++            return;
++         }
++         if rc == Some(base) {
++            ptr |= offset == 0x18;
++            len |= offset == 0x20;
++         }
++      }
++      if rc.is_some_and(|reg| step.writes & (1 << reg) != 0) {
++         rc = None;
++      }
++   });
++   if !(ptr && len) {
++      return Err(format!(
++         "{show:#x} does not read its rows from an Rc<Vec> in its fifth argument"
++      ));
++   }
++   let strides = flat.iter().any(|step| {
++      matches!(
++         step.op,
++         Op::Offset { offset, .. } if usize::try_from(offset).is_ok_and(|at| at == item_size)
++      )
++   });
++   if !strides {
++      return Err(format!("{show:#x} does not walk the message menu's items"));
++   }
++   Ok(ComposerMenu { build, show })
+ }
+ 
+ /// The first argument spilled to the stack is the ID. Folder menus can
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index df1ad208..5600c900 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -636,7 +636,6 @@ dependencies = [
+ 
+ [[package]]
+ name = "send-timestamps"
+-version = "1.0.0"
+ version = "1.2.0"
+ dependencies = [
+  "sunbird-sdk",
+diff --git a/plugins/send-timestamps/Cargo.toml b/plugins/send-timestamps/Cargo.toml
+index e018a306..1095fd53 100644
+--- a/plugins/send-timestamps/Cargo.toml
++++ b/plugins/send-timestamps/Cargo.toml
+@@ -1,6 +1,5 @@
+ [package]
+ name              = "send-timestamps"
+-version           = "1.0.0"
+ version           = "1.2.0"
+ edition.workspace = true
+ publish.workspace = true
+diff --git a/plugins/send-timestamps/src/lib.rs b/plugins/send-timestamps/src/lib.rs
+index 13f7a1f7..47b3038b 100644
+--- a/plugins/send-timestamps/src/lib.rs
++++ b/plugins/send-timestamps/src/lib.rs
+@@ -1,39 +1,100 @@
+ use std::cell::RefCell;
+ 
+-use exports::sunbird::plugin::messages_handler::Verdict;
++use exports::sunbird::plugin::{
++   messages_handler::Verdict,
++   ui_handler,
++};
+ use sunbird::plugin::{
+    host::{
+       local_offset,
+       now,
+    },
++   log::{
++      Level,
++      write,
++   },
+    messages::{
+       SendHook,
+       hook_send,
+    },
+-   types::Place,
++   types::{
++      Icon,
++      Place,
++   },
++   ui::{
++      Align,
++      Button,
++      ButtonStyle,
++      Component,
++      Dialog,
++      DialogSize,
++      Input,
++      InputStyle,
++      Mounted,
++      Node,
+       Scroll,
++      Space,
++      Stack,
++      Text,
++      TextStyle,
++      UiError,
+       copy,
++      insert_composer,
++      mount,
++      open_dialog,
+       toast,
++   },
++};
++use sunbird_sdk::Slot;
++use time::{
++   DAY_MS,
+    WEEK,
+    date_text,
++   epoch,
++   fields,
++   minutes,
+    month_after,
+    month_title,
++   parse_date,
++   preview,
++   tag,
++   utc,
+    weeks,
+ };
+ 
+-const DAY_MS: u64 = 86_400_000;
++mod time;
++
+ type Date = (i32, u32, u32);
+ 
+ const TITLE: &str = "Insert Timestamp";
++const HINT: &str = "Enter a date like 2026-12-24 and a time like 18:30";
++const MENU: &str = "composer-menu";
++const DEFAULT_STYLE: char = 'f';
+ const FORMATS: [char; 9] = ['R', 't', 'T', 'd', 's', 'S', 'D', 'f', 'F'];
+ const CALENDAR: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M19 3h-1V1h-2v2H8V1H6v2H5c-1.11 0-1.99.9-1.99 2L3 19a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H5V8h14v11zM7 10h5v5H7v-5z"/></svg>"#;
++const ROW: u32 = 1;
++const DIALOG: u32 = 2;
++const DATE: u32 = 3;
++const TIME: u32 = 4;
+ const OPEN_CALENDAR: u32 = 5;
+ const EARLIER: u32 = 6;
+ const LATER: u32 = 7;
+ const COPY: u32 = 9;
++const INSERT: u32 = 10;
+ const FORMAT: u32 = 100;
+ const DAY: u32 = 200;
++
++#[derive(sunbird_sdk::Settings)]
++struct Options {
++   #[setting(
++      key = "replaceMessageContents",
++      title = "Replace times in backticks",
+       description = "`13:37` or `1:37pm` turns into a timestamp when you send",
++      default = true
++   )]
++   replace: bool,
++}
++
+ struct Calendar {
+    root:  Node,
+    title: Node,
+@@ -41,6 +102,7 @@ struct Calendar {
+    month: (i32, u32),
+ }
+ 
++struct Picker {
+    _dialog:  Mounted,
+    root:     Node,
+    under:    Node,
+@@ -53,46 +115,32 @@ struct Calendar {
+    day:      String,
+    clock:    String,
+    style:    char,
++}
+ 
+ thread_local! {
+    static SEND: RefCell<Option<SendHook>> = const { RefCell::new(None) };
++   static ENTRY: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
++   static PICKER: RefCell<Option<Picker>> = const { RefCell::new(None) };
+ }
+ 
+-/// Minutes past local midnight for `13:37`, `1:37pm` or `1:37 PM`.
+-fn minutes(time: &str) -> Option<u64> {
+-   let lower = time.to_ascii_lowercase();
+-   let (clock, meridiem) = match lower.strip_suffix("am").or_else(|| lower.strip_suffix("pm")) {
+-      Some(clock) => (clock.trim_end(), Some(lower.ends_with("pm"))),
+-      None => (lower.as_str(), None),
+-   };
+-   let (hour, minute) = clock.split_once(':')?;
+-   let all_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+-   if !(1..=2).contains(&hour.len()) || minute.len() != 2 || !all_digits(hour) || !all_digits(minute)
+-   {
+-      return None;
+-   }
+-   let (hour, minute) = (hour.parse::<u64>().ok()?, minute.parse::<u64>().ok()?);
+-   let hour = match meridiem {
+-      Some(pm) if (1..=12).contains(&hour) => hour % 12 + if pm { 12 } else { 0 },
+-      None if hour < 24 => hour,
+-      _ => return None,
+-   };
+-   (minute < 60).then_some(hour * 60 + minute)
++fn local_now() -> Option<u64> {
++   let now = now();
++   now.checked_add_signed(i64::from(local_offset(now)?) * 1000)
+ }
+ 
+ /// Milliseconds since the epoch of the next local `minutes` past midnight,
+ /// today or tomorrow, read through the offset at that time so a daylight
+ /// saving change in between is counted.
+ fn next(minutes: u64) -> Option<u64> {
+-   let utc = |local: u64| {
+-      let guess = local.checked_add_signed(-i64::from(local_offset(local)?) * 1000)?;
+-      local.checked_add_signed(-i64::from(local_offset(guess)?) * 1000)
+-   };
+    let now = now();
+    let local_now = now.checked_add_signed(i64::from(local_offset(now)?) * 1000)?;
+    let today = local_now - local_now % DAY_MS + minutes * 60_000;
+-   let at = utc(today)?;
+-   if at > now { Some(at) } else { utc(today + DAY_MS) }
++   let at = utc(today, local_offset)?;
++   if at > now {
++      Some(at)
++   } else {
++      utc(today + DAY_MS, local_offset)
++   }
+ }
+ 
+ /// `text` with every `` `13:37` `` span as a Discord timestamp.
+@@ -105,21 +153,48 @@ fn stamp(text: &str) -> Option<String> {
+       let Some(close) = after.find('`') else {
+          break;
+       };
+-      out.push_str(&rest[..open]);
+-      match minutes(&after[..close]).and_then(next) {
+-         Some(at) => {
+-            out.push_str(&format!("<t:{}:t>", at / 1000));
+-            changed = true;
+-         },
+-         None => out.push_str(&rest[open..=open + 1 + close]),
++      if let Some(at) = minutes(&after[..close]).and_then(next) {
++         out.push_str(&rest[..open]);
++         out.push_str(&tag(at / 1000, 't'));
++         rest = &after[close + 1..];
++         changed = true;
++      } else {
++         out.push_str(&rest[..=open + close]);
++         rest = &after[close..];
+       }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+ }
+ 
++fn hook(on: bool) {
++   SEND.with_borrow_mut(|send| {
++      if on && send.is_none() {
++         *send = Some(hook_send(0));
++      } else if !on {
++         *send = None;
++      }
++   });
++}
++
+ fn button(label: &str, style: ButtonStyle, icon: Option<Icon>, disabled: bool) -> Component {
++   Component::Button(Button {
++      label: label.to_owned(),
+       icon,
++      style,
++      active: false,
++      disabled,
++   })
++}
++
++fn line(value: &str, style: TextStyle) -> Component {
++   Component::Text(Text {
++      value: value.to_owned(),
++      style,
++      color: None,
++   })
++}
++
+ fn chosen(on: bool) -> ButtonStyle {
+    if on {
+       ButtonStyle::Primary
+@@ -145,6 +220,7 @@ const fn stack(align: Align) -> Stack {
+    }
+ }
+ 
++fn mount_entry() {
+    let calendar = || Some(Icon::Svg(CALENDAR.to_owned()));
+    let made = Node::create(ROW, &button(TITLE, ButtonStyle::Icon, calendar(), false)).and_then(|node| {
+       let mounted = mount(Slot::ComposerActions.name(), &node).or_else(|_| {
+@@ -152,6 +228,14 @@ const fn stack(align: Align) -> Stack {
+          node.update(&button(TITLE, ButtonStyle::Icon, Some(clock), false))?;
+          mount(MENU, &node)
+       })?;
++      Ok((node, mounted))
++   });
++   match made {
++      Ok(entry) => ENTRY.set(Some(entry)),
++      Err(err) => write(Level::Info, &format!("no timestamp picker: {}", err.name())),
++   }
++}
++
+ impl Calendar {
+    fn new((year, month, _): Date) -> Result<Self, UiError> {
+       let root = Node::create(DIALOG, &Component::Column(stack(Align::Stretch)))?;
+@@ -209,11 +293,22 @@ impl Calendar {
+    }
+ }
+ 
++impl Picker {
++   fn open() -> Result<Self, UiError> {
++      let (day, clock) = local_now().and_then(fields).unwrap_or_default();
+       let root = Node::create(DIALOG, &Component::Column(stack(Align::Stretch)))?;
+       let text = |value: &str, style| Node::create(DIALOG, &line(value, style));
+       let field = |tag: u32, initial: &str, placeholder: &str| {
+          Node::create(
++            tag,
++            &Component::Input(Input {
++               initial:     initial.to_owned(),
++               placeholder: placeholder.to_owned(),
++               style:       InputStyle::Plain,
++               multiline:   false,
++            }),
+          )
++      };
+       let when = grid(2)?;
+       let head = Node::create(DIALOG, &Component::Row(stack(Align::Center)))?;
+       let toggle = Node::create(
+@@ -253,19 +348,45 @@ impl Calendar {
+       let copy = Node::create(COPY, &button("Copy", ButtonStyle::Secondary, None, false))?;
+       footer.insert(&copy, None);
+       let insert = Node::create(INSERT, &button("Insert", ButtonStyle::Primary, None, false))?;
++      footer.insert(&insert, None);
++      let dialog = open_dialog(
++         &Dialog {
+             title:    "Timestamp Picker".to_owned(),
++            subtitle: None,
++            size:     DialogSize::Small,
++         },
++         &root,
++         Some(&footer),
++      )?;
++      let picker = Self {
++         _dialog: dialog,
+          root,
+          under,
++         date,
+          raw,
+          formats,
+          copy,
++         insert,
+          calendar: None,
++         day,
++         clock,
++         style: DEFAULT_STYLE,
++      };
++      picker.refresh();
++      Ok(picker)
++   }
++
+    fn picked(&self) -> Option<(Date, u64)> {
++      Some((parse_date(self.day.trim())?, minutes(self.clock.trim())?))
++   }
++
+    fn markdown(&self) -> Option<String> {
+       let (date, minutes) = self.picked()?;
+       Some(tag(epoch(date, minutes, local_offset)?, self.style))
+    }
+ 
++   fn refresh(&self) {
++      let picked = self.picked();
+       if let Some((date, minutes)) = picked {
+          let now = local_now().unwrap_or_default();
+          for (node, style) in self.formats.iter().zip(FORMATS) {
+@@ -291,6 +412,8 @@ impl Calendar {
+       if let Some(calendar) = &self.calendar {
+          calendar.refresh(picked.map(|(date, _)| date));
+       }
++   }
++
+    fn toggle_calendar(&mut self) {
+       if let Some(calendar) = self.calendar.take() {
+          self.root.remove(&calendar.root);
+@@ -298,6 +421,8 @@ impl Calendar {
+       }
+       let today = || parse_date(&local_now().and_then(fields)?.0);
+       let Some(date) = parse_date(self.day.trim()).or_else(today) else {
++         return;
++      };
+       match Calendar::new(date) {
+          Ok(calendar) => {
+             self.root.insert(&calendar.root, Some(&self.under));
+@@ -305,6 +430,8 @@ impl Calendar {
+          },
+          Err(err) => write(Level::Warn, &format!("opening the calendar: {}", err.name())),
+       }
++   }
++
+    fn turn(&mut self, by: i32) {
+       if let Some(calendar) = &mut self.calendar {
+          let month = month_after(calendar.month, by);
+@@ -323,28 +450,69 @@ impl Calendar {
+          self.day = date_text(date);
+          self.date.set_input(&self.day);
+       }
++   }
++
++   fn insert(&self) -> bool {
+       let Some(markdown) = self.markdown() else {
++         return false;
++      };
+       if let Err(err) = insert_composer(&format!("{markdown} ")) {
++         write(Level::Warn, &format!("inserting a timestamp: {}", err.name()));
++         toast("Couldn't reach the message box. Copy the timestamp instead");
++         return false;
++      }
++      true
++   }
++}
++
++fn open_picker() {
++   if PICKER.with_borrow(Option::is_some) {
++      return;
++   }
++   match Picker::open() {
++      Ok(picker) => PICKER.set(Some(picker)),
++      Err(err) => write(Level::Warn, &format!("opening the picker: {}", err.name())),
++   }
++}
++
+ struct SendTimestamps;
+ 
+ #[sunbird_sdk::plugin(
++   settings: Options,
+    grants: [messages],
+-   description: "Turns a time in backticks, like `13:37` or `1:37pm`, into a Discord timestamp when you send it",
+-   version: "1.0.0",
+    description: "Adds a calendar button to the message box that inserts a Discord timestamp, and turns a time in backticks, like `13:37` or `1:37pm`, into one when you send it",
+    version: "1.2.0",
+    author: "amaanq",
+ )]
+ impl Plugin for SendTimestamps {
+    async fn init() -> Result<(), String> {
+-      SEND.set(Some(hook_send(0)));
++      hook(Options::load().replace);
++      mount_entry();
+       Ok(())
+    }
+ 
+    fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+       stamp(&text).map_or(Verdict::Keep, Verdict::Replace)
+    }
++
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      hook(options.replace);
++   }
++
++   async fn ui_event(tag: u32, event: ui_handler::Event, _place: Place) {
++      if tag == ROW {
++         if matches!(event, ui_handler::Event::Press) {
++            open_picker();
++         }
++         return;
++      }
++      let close = PICKER.with_borrow_mut(|held| {
++         let Some(picker) = held else {
++            return false;
++         };
++         match (tag, event) {
+             (DIALOG, ui_handler::Event::Dismissed) => return true,
++            (INSERT, ui_handler::Event::Press) => return picker.insert(),
+             (COPY, ui_handler::Event::Press) => {
+                if let Some(markdown) = picker.markdown() {
+                   copy(&markdown);
+@@ -352,6 +520,8 @@ impl Plugin for SendTimestamps {
+                }
+                return false;
+             },
++            (DATE, ui_handler::Event::Input(text)) => picker.day = text,
++            (TIME, ui_handler::Event::Input(text)) => picker.clock = text,
+             (OPEN_CALENDAR, ui_handler::Event::Press) => picker.toggle_calendar(),
+             (EARLIER, ui_handler::Event::Press) => picker.turn(-1),
+             (LATER, ui_handler::Event::Press) => picker.turn(1),
+@@ -360,4 +530,14 @@ impl Plugin for SendTimestamps {
+                if let Some(&style) = FORMATS.get((tag - FORMAT) as usize) {
+                   picker.style = style;
+                }
++            },
++            _ => return false,
++         }
++         picker.refresh();
++         false
++      });
++      if close {
++         PICKER.set(None);
++      }
++   }
+ }
+diff --git a/plugins/send-timestamps/src/time.rs b/plugins/send-timestamps/src/time.rs
+index c6451d4f..ef1e27e0 100644
+--- a/plugins/send-timestamps/src/time.rs
++++ b/plugins/send-timestamps/src/time.rs
+@@ -1,5 +1,77 @@
++pub const DAY_MS: u64 = 86_400_000;
++const MINUTE_MS: u64 = 60_000;
++
++const MONTHS: [&str; 12] = [
++   "January",
++   "February",
++   "March",
++   "April",
++   "May",
++   "June",
++   "July",
++   "August",
++   "September",
++   "October",
++   "November",
++   "December",
++];
++const WEEKDAYS: [&str; 7] = [
++   "Thursday",
++   "Friday",
++   "Saturday",
++   "Sunday",
++   "Monday",
++   "Tuesday",
++   "Wednesday",
++];
++
++pub fn minutes(time: &str) -> Option<u64> {
++   let lower = time.to_ascii_lowercase();
++   let (clock, meridiem) = match lower.strip_suffix("am").or_else(|| lower.strip_suffix("pm")) {
++      Some(clock) => (clock.trim_end(), Some(lower.ends_with("pm"))),
++      None => (lower.as_str(), None),
++   };
++   let (hour, minute) = clock.split_once(':')?;
++   let all_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
++   if !(1..=2).contains(&hour.len()) || minute.len() != 2 || !all_digits(hour) || !all_digits(minute)
++   {
++      return None;
++   }
++   let (hour, minute) = (hour.parse::<u64>().ok()?, minute.parse::<u64>().ok()?);
++   let hour = match meridiem {
+       Some(pm) if hour <= 12 => hour % 12 + if pm { 12 } else { 0 },
++      None if hour < 24 => hour,
+       None if hour == 24 && minute == 0 => 0,
++      _ => return None,
++   };
++   (minute < 60).then_some(hour * 60 + minute)
++}
++
++fn days((year, month, day): (i32, u32, u32)) -> i64 {
++   let year = i64::from(year) - i64::from(month <= 2);
++   let era = year.div_euclid(400);
++   let of_era = year.rem_euclid(400);
++   let of_year = (153 * ((i64::from(month) + 9) % 12) + 2) / 5 + i64::from(day) - 1;
++   era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
++}
++
++fn civil(days: i64) -> Option<(i32, u32, u32)> {
++   let shifted = days + 719_468;
++   let era = shifted.div_euclid(146_097);
++   let of_era = shifted.rem_euclid(146_097);
++   let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
++   let of_year = of_era - (365 * year + year / 4 - year / 100);
++   let march = (5 * of_year + 2) / 153;
++   let day = of_year - (153 * march + 2) / 5 + 1;
++   let month = if march < 10 { march + 3 } else { march - 9 };
++   let year = year + era * 400 + i64::from(month <= 2);
++   Some((
++      i32::try_from(year).ok()?,
++      u32::try_from(month).ok()?,
++      u32::try_from(day).ok()?,
++   ))
++}
++
+ pub const WEEK: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+ 
+ pub fn weeks(year: i32, month: u32) -> Vec<(i32, u32, u32)> {
+@@ -28,8 +100,81 @@ pub fn date_text((year, month, day): (i32, u32, u32)) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+ }
+ 
++pub fn parse_date(text: &str) -> Option<(i32, u32, u32)> {
++   let mut parts = text.split('-');
++   let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
++   let digits =
++      |part: &str, len: usize| part.len() == len && part.bytes().all(|byte| byte.is_ascii_digit());
++   if parts.next().is_some() || !digits(year, 4) || !digits(month, 2) || !digits(day, 2) {
++      return None;
++   }
++   let date = (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
++   (date.0 >= 1970 && civil(days(date)) == Some(date)).then_some(date)
++}
++
++pub fn utc(local: u64, offset: impl Fn(u64) -> Option<i32>) -> Option<u64> {
++   let guess = local.checked_add_signed(-i64::from(offset(local)?) * 1000)?;
++   local.checked_add_signed(-i64::from(offset(guess)?) * 1000)
++}
++
++pub fn wall(date: (i32, u32, u32), minutes: u64) -> Option<u64> {
++   u64::try_from(days(date))
++      .ok()?
++      .checked_mul(DAY_MS)?
++      .checked_add(minutes * MINUTE_MS)
++}
++
++pub fn epoch(
++   date: (i32, u32, u32),
++   minutes: u64,
++   offset: impl Fn(u64) -> Option<i32>,
++) -> Option<u64> {
++   Some(utc(wall(date, minutes)?, offset)? / 1000)
++}
++
++pub fn tag(seconds: u64, style: char) -> String {
++   format!("<t:{seconds}:{style}>")
++}
++
++pub fn fields(wall: u64) -> Option<(String, String)> {
+    let date = civil(i64::try_from(wall / DAY_MS).ok()?)?;
++   let minutes = wall % DAY_MS / MINUTE_MS;
++   Some((
+       date_text(date),
++      format!("{:02}:{:02}", minutes / 60, minutes % 60),
++   ))
++}
++
++fn relative(wall: u64, from: u64) -> String {
++   let apart = wall.abs_diff(from) / MINUTE_MS;
++   let (count, unit) = match apart {
++      0 => return "now".to_owned(),
++      1..60 => (apart, "minute"),
++      60..1440 => (apart / 60, "hour"),
++      _ => (apart / 1440, "day"),
++   };
++   let plural = if count == 1 { "" } else { "s" };
++   if wall > from {
++      format!("in {count} {unit}{plural}")
++   } else {
++      format!("{count} {unit}{plural} ago")
++   }
++}
++
++pub fn preview(date: (i32, u32, u32), minutes: u64, style: char, now: u64) -> String {
++   let (year, month, day) = date;
+    let name = month_name(month);
++   let weekday = WEEKDAYS[usize::try_from(days(date).rem_euclid(7)).unwrap_or_default()];
++   let clock = format!("{:02}:{:02}", minutes / 60, minutes % 60);
++   match style {
++      't' => clock,
++      'T' => format!("{clock}:00"),
++      'd' => format!("{day:02}/{month:02}/{year}"),
+       's' => format!("{day:02}/{month:02}/{year}, {clock}"),
+       'S' => format!("{day:02}/{month:02}/{year}, {clock}:00"),
++      'D' => format!("{day} {name} {year}"),
++      'F' => format!("{weekday}, {day} {name} {year} {clock}"),
++      'R' => wall(date, minutes).map_or_else(String::new, |wall| relative(wall, now)),
++      _ => format!("{day} {name} {year} {clock}"),
++   }
++}

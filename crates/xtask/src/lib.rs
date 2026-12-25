@@ -272,6 +272,12 @@ pub enum SunbirdCmd {
             help = "Test this tree's checkout as it is, in its own target directory"
         )]
         tree: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "tree",
+            help = "Leave out the release binaries, which dist builds the same way"
+        )]
+        no_binaries: bool,
     },
     #[command(
         about = "Run the shipped Sunbird plugins' own scenarios on the harness (Linux or macOS)"
@@ -508,8 +514,13 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Sunbird(SunbirdCmd::Export { tree: Some(name) }) => tree::export(name),
         Command::Sunbird(SunbirdCmd::Drop { tree, force }) => tree::remove(tree, *force),
         Command::Sunbird(SunbirdCmd::Audit) => audit::run(),
-        Command::Sunbird(SunbirdCmd::Test { tree: None }) => patched::test(),
-        Command::Sunbird(SunbirdCmd::Test { tree: Some(name) }) => tree::test(name),
+        Command::Sunbird(SunbirdCmd::Test {
+            tree: None,
+            no_binaries,
+        }) => patched::test(!no_binaries),
+        Command::Sunbird(SunbirdCmd::Test {
+            tree: Some(name), ..
+        }) => tree::test(name),
         Command::Sunbird(SunbirdCmd::PluginsTest { names }) => patched::plugins_test(names),
         Command::Sunbird(SunbirdCmd::Upstream { picks, reviewed }) => {
             upstream::run(picks, reviewed.as_deref())

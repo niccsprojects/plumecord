@@ -155,11 +155,10 @@ fn a_missing_new_app_says_who_gets_it_and_what_to_do_next() {
     fs::write(pc.root().join("Update.exe"), "").unwrap();
     let setup = needs_phoenix(&local, None, true);
     assert!(setup.contains("still uses the old one. Nothing was installed."));
-    assert!(setup.contains("Then open this setup again."), "{setup}");
     let later = needs_phoenix(&local, None, false);
     assert!(!later.contains("Nothing was installed"), "{later}");
-    assert!(later.contains("Then open Plumecord again."), "{later}");
     for text in [none, setup, later] {
+        assert!(text.contains("Then try again here."), "{text}");
         assert!(text.contains("people with full Nitro and a few others"));
         assert!(!text.contains([':', '\u{2014}']), "{text}");
     }

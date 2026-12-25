@@ -18,6 +18,15 @@ pub const PAIRS: &[(&str, &str, f32)] = &[
     ("text.on-accent", "palette.accent", 4.5),
 ];
 
+const READABLE: f32 = 4.5;
+const STEPS: u8 = 32;
+const BRAND_ON: [&str; 3] = [
+    "chat-background-default",
+    "background-base-lower",
+    "background-surface-high",
+];
+const LISTS: [&str; 2] = ["sidebar.channel", "member-list.header"];
+
 const PROBES: [(&str, &str); 8] = [
     ("text.normal", "text-default"),
     ("text.muted", "text-muted"),
@@ -138,10 +147,76 @@ pub fn resolve(theme: &Theme) -> [u32; TOKENS.len()] {
             set(&mut table, slot.tokens, *color);
         }
     }
+    if palette("accent").is_some() {
+        let backs = BRAND_ON.map(|name| token(&table, name).with_alpha(255));
+        let text = token(&table, "text-default");
+        let brand = readable(token(&table, "text-brand"), text, &backs);
+        set(&mut table, &["text-brand"], brand);
+    }
     for (name, color) in &theme.tokens {
         set(&mut table, &[name], *color);
     }
     table
+}
+
+fn readable(front: Color, goal: Color, backs: &[Color]) -> Color {
+    let worst = |color: Color| {
+        backs
+            .iter()
+            .map(|back| flat(color, *back).contrast_ratio(*back))
+            .fold(f32::MAX, f32::min)
+    };
+    (0..=STEPS)
+        .map(|step| front.mix(goal, f32::from(step) / f32::from(STEPS)))
+        .find(|color| worst(*color) >= READABLE)
+        .unwrap_or(goal)
+}
+
+#[must_use]
+pub fn over_picture(theme: &Theme) -> Theme {
+    let mut out = theme.clone();
+    let Some((wallpaper, tones)) = theme
+        .wallpaper
+        .as_ref()
+        .filter(|wallpaper| wallpaper.image.is_some())
+        .and_then(|wallpaper| Some((wallpaper, wallpaper.tones?)))
+    else {
+        return out;
+    };
+    let table = resolve(theme);
+    let panel = token(&table, "chat-background-default").with_alpha(255);
+    let backs = [tones.dark, tones.bright].map(|tone| {
+        tone.mix(BLACK, wallpaper.dim)
+            .mix(panel, wallpaper.surfaces)
+    });
+    let text = token(&table, "text-default");
+    let lists = LISTS
+        .iter()
+        .copied()
+        .filter(|_| wallpaper.area == Area::Window);
+    for key in ["text.muted", "text.link"].into_iter().chain(lists) {
+        for name in tokens_of(key) {
+            if !theme.tokens.contains_key(*name) {
+                let color = readable(token(&table, name), text, &backs);
+                out.tokens.insert((*name).to_owned(), color);
+            }
+        }
+        if let Some(color) = out.colors.get_mut(key) {
+            *color = readable(*color, text, &backs);
+        }
+    }
+    let pill = token(&table, "mention-background");
+    let name = "mention-foreground";
+    if !theme.tokens.contains_key(name) {
+        let strong = token(&table, "text-strong");
+        let color = readable(
+            token(&table, name),
+            strong,
+            &backs.map(|back| flat(pill, back)),
+        );
+        out.tokens.insert(name.to_owned(), color);
+    }
+    out
 }
 
 fn on(accent: Color) -> Color {

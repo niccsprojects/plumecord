@@ -48,7 +48,7 @@ fn cloud_section_is_never_read() {
     let setup = setup();
     let text = debug(&setup);
     assert!(!text.contains("cloud"), "{text}");
-    assert!(!setup.other_core.iter().any(|name| name == "cloud"));
+    assert_eq!(setup.other_core, [""; 0]);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn token_shaped_keys_are_hidden() {
     let text = debug(&setup);
     assert!(!text.contains("SYNTHETIC"), "{text}");
     assert_eq!(setup.plugins.len(), 1);
-    assert_eq!(setup.other_core, Vec::<String>::new());
+    assert_eq!(setup.other_core, [""; 0]);
     assert!(setup.withheld.contains(&withheld(Some("A"), "(hidden)")));
 }
 
@@ -222,15 +222,30 @@ fn theme_names_cannot_leave_the_themes_folder() {
 }
 
 #[test]
-fn core_settings_are_listed_by_name() {
+fn core_settings_somebody_chose_are_named() {
     let setup = setup();
     assert_eq!(setup.auto_update, Some(true));
     assert!(setup.quick_css);
+    assert_eq!(setup.other_core, [""; 0]);
+    assert!(!debug(&setup).contains("bottom-right"));
+    let bytes = json!({
+        "plugins": {},
+        "eagerPatches": true,
+        "nativeTitleBar": true,
+        "winNativeTitleBar": true,
+        "windowsMaterial": "mica",
+        "transparent": false,
+        "uiElements": { "chatBarButtons": { "Translate": { "enabled": false } } }
+    });
+    let setup = parse(Kind::Vencord, &themes(), bytes.to_string().as_bytes()).unwrap();
     assert_eq!(
         setup.other_core,
-        ["autoUpdateNotification", "frameless", "notifications"]
+        [
+            "Windows title bar",
+            "hidden chat and message buttons",
+            "window material"
+        ]
     );
-    assert!(!debug(&setup).contains("bottom-right"));
 }
 
 #[test]
@@ -306,7 +321,48 @@ fn only_the_known_places_may_be_named_after_a_webhook() {
 fn the_phoenix_block_is_not_called_missing() {
     let bytes = json!({"plugins": {}, "blockPhoenix": true, "frameless": true}).to_string();
     let setup = parse(Kind::Vencord, &themes(), bytes.as_bytes()).unwrap();
-    assert_eq!(setup.other_core, ["frameless"]);
+    assert_eq!(setup.other_core, ["no window frame"]);
+}
+
+#[test]
+fn what_nobody_set_is_left_out() {
+    let bytes = json!({ "plugins": { "Translate": {
+        "enabled": true, "isFavorite": true, "deeplApiKey": "", "kagiSession": null, "service": "deepl"
+    } } });
+    let setup = parse(Kind::Vencord, &themes(), bytes.to_string().as_bytes()).unwrap();
+    assert_eq!(setup.withheld, []);
+    let settings = &setup.plugins["Translate"].settings;
+    assert_eq!(settings.keys().collect::<Vec<_>>(), ["service"]);
+}
+
+#[test]
+fn only_theme_links_that_are_on_count() {
+    let link = "https://a.example/a.css";
+    let bytes = |on: &[&str]| {
+        json!({ "plugins": {}, "themeLinks": [link], "enabledThemeLinks": on }).to_string()
+    };
+    for (on, themes_on) in [(&[][..], 0), (&[link][..], 1)] {
+        let setup = parse(Kind::Equicord, &themes(), bytes(on).as_bytes()).unwrap();
+        assert_eq!(setup.themes, themes_on);
+    }
+}
+
+#[test]
+fn an_empty_quick_css_is_not_named() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("settings");
+    fs::create_dir(&folder).unwrap();
+    let install = Install {
+        kind: Kind::Vencord,
+        settings: folder.join("settings.json"),
+        themes: root.path().join("themes"),
+    };
+    fs::write(&install.settings, r#"{"plugins":{},"useQuickCss":true}"#).unwrap();
+    assert!(!read(&install).unwrap().quick_css);
+    fs::write(folder.join("quickCss.css"), "").unwrap();
+    assert!(!read(&install).unwrap().quick_css);
+    fs::write(folder.join("quickCss.css"), "a{}").unwrap();
+    assert!(read(&install).unwrap().quick_css);
 }
 
 #[test]
@@ -466,7 +522,7 @@ fn reading_leaves_the_vencord_folder_untouched() {
     let root = tempfile::tempdir().unwrap();
     let install = install_in(root.path(), FIXTURE);
     fs::write(install.themes.join("good.theme.css"), b"body{}").unwrap();
-    fs::write(root.path().join("Vencord").join("quickCss.css"), b"a{}").unwrap();
+    fs::write(install.settings.with_file_name("quickCss.css"), b"a{}").unwrap();
     let mut before = Vec::new();
     listing(root.path(), &mut before);
 

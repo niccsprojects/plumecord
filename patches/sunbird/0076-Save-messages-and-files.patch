@@ -1,0 +1,4632 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Save messages and files
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                  |    1 +
+ crates/plugin-harness/src/app.rs            |   21 +
+ crates/plugin-harness/src/recorder.rs       |  310 +++-
+ crates/runtime-desktop/src/context_menu.rs  |   16 +-
+ crates/runtime-desktop/src/fetch.rs         |   77 +
+ crates/runtime-desktop/src/fetch/winhttp.rs |   54 +-
+ crates/runtime-desktop/src/holds.rs         |  712 +++++++-
+ crates/runtime-desktop/src/lib.rs           |   19 +
+ crates/runtime-desktop/src/link_open.rs     |   74 +
+ crates/runtime-desktop/src/link_save.rs     |  167 ++
+ crates/runtime/Cargo.toml                   |    1 +
+ crates/runtime/src/attachments.rs           |   59 +
+ crates/runtime/src/links.rs                 |   30 +
+ crates/runtime/src/own_urls.rs              |   21 +
+ crates/runtime/src/platform.rs              |   26 +
+ crates/runtime/src/save.rs                  | 1675 ++++++++++++++++++-
+ crates/runtime/src/wasm/actions.rs          |   75 +-
+ crates/runtime/src/wasm/imports.rs          |   32 +-
+ crates/sigs/src/locate.rs                   |   22 +
+ crates/sigs/src/locate/links.rs             |   62 +
+ crates/sigs/src/located.rs                  |    9 +
+ crates/ui-desktop/src/lib.rs                |   27 +
+ crates/ui-desktop/src/linux.rs              |    4 +-
+ crates/ui-desktop/src/windows.rs            |   80 +-
+ 24 files changed, 3410 insertions(+), 164 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/link_save.rs
+ create mode 100644 crates/runtime/src/links.rs
+ create mode 100644 crates/sigs/src/locate/links.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index d0ffbcc2..08496c4f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1242,6 +1242,7 @@ name = "phoenix-runtime"
+ version = "0.8.7"
+ dependencies = [
+  "base64",
++ "crc32fast",
+  "fancy-regex",
+  "flub",
+  "futures",
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index c14defb0..26dfd0b0 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -3,6 +3,10 @@
+ use std::{
+    collections::BTreeMap,
+    env,
++   path::{
++      Path,
++      PathBuf,
++   },
+    process::Command,
+    thread,
+    time::{
+@@ -2273,6 +2277,9 @@ impl App {
+       self.session.wait().expect("the plugin settles");
+       let mut waited = Duration::ZERO;
+       while phoenix_runtime::save::busy() && waited < SAVING {
++         thread::sleep(POLL);
++         waited += POLL;
++      }
+       self.session.wait().expect("the plugin settles");
+       self.tell_voice();
+    }
+@@ -2338,6 +2345,15 @@ impl App {
+       RECORDER.web(url, status, body.to_vec(), None);
+    }
+ 
++   pub fn save_to(&self, path: Option<&Path>) {
++      RECORDER.save_to(path.map(Path::to_owned));
++   }
++
++   #[must_use]
++   pub fn proposed(&self) -> Vec<String> {
++      RECORDER.proposed()
++   }
++
+    /// Runs the plugin's slash command `name` with `typed` after it, and
+    /// returns what it leaves to do. A reply is toasted.
+    ///
+@@ -2617,6 +2633,11 @@ impl App {
+       RECORDER.opened()
+    }
+ 
++   #[must_use]
++   pub fn folders(&self) -> Vec<PathBuf> {
++      RECORDER.folders()
++   }
++
+    #[must_use]
+    pub fn viewed(&self) -> Vec<(String, Option<[u32; 2]>)> {
+       RECORDER.viewed()
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index a1403278..3c08fe78 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -13,6 +13,7 @@ use std::{
+       Display,
+       Formatter,
+    },
++   io::Write,
+    path::{
+       Path,
+       PathBuf,
+@@ -24,7 +25,6 @@ use std::{
+       MutexGuard,
+       PoisonError,
+    },
+-   time::Duration,
+ };
+ 
+ use phoenix_runtime::{
+@@ -51,10 +51,10 @@ use phoenix_runtime::{
+    PanelSpec,
+    Picker,
+    Platform,
++   RowPlace,
+    Share,
+    ShareSources,
+    ShortcutSpec,
+-   ShortcutWait,
+    SoundSource,
+    ThemeInfo,
+    Tweak,
+@@ -83,6 +83,7 @@ use phoenix_runtime::{
+    },
+    gateway::FrontStore,
+    permissions::Permissions,
++   save::Saving,
+    store::{
+       Rows,
+       StoreError,
+@@ -95,7 +96,11 @@ use rquickjs::{
+ 
+ use crate::{
+    RawRequest,
+-   app::Api,
++   app::{
++      Api,
++      Banner,
++      Fetched,
++   },
+    discord::Discord,
+ };
+ 
+@@ -117,6 +122,8 @@ struct State {
+    host:     Host,
+    /// Menu rows by the menu they sit in, with their labels.
+    actions:  Vec<(MenuTarget, String, u64)>,
++   hovering: Vec<WasmAction>,
++   tags:     BTreeMap<u64, u32>,
+    /// Buttons on message media, with their labels.
+    media:    Vec<(String, u64)>,
+    /// The status each scripted Discord request gets, and the body when the
+@@ -126,6 +133,7 @@ struct State {
+    toasts:   Vec<String>,
+    /// The links the plugins opened in the browser.
+    opened:   Vec<String>,
++   viewed:   Vec<(String, Option<[u32; 2]>)>,
+    /// The channels the plugins opened the voice message recorder in.
+    voice:    Vec<u64>,
+    copied:   Vec<String>,
+@@ -133,8 +141,7 @@ struct State {
+    composed: Vec<String>,
+    /// What the user typed into the open channel's message box and has not sent.
+    draft:    String,
+-   /// The banners the plugins showed, as title and body.
+-   banners:  Vec<(String, String)>,
++   banners:  Vec<Banner>,
+    /// The themes and fonts the plugins have on.
+    looks:    Vec<(u64, Look)>,
+    sounds:   Vec<(u64, String, SoundSource)>,
+@@ -149,8 +156,8 @@ struct State {
+    front:    u64,
+    switch:   Option<u64>,
+    parallel: bool,
+-   /// The URLs the plugins asked of them, oldest first.
+-   fetched:  Vec<String>,
++   /// What the plugins asked of them, oldest first.
++   fetched:  Vec<Fetched>,
+    /// Every request the plugins made, there and to Discord, oldest first.
+    raw:      Vec<RawRequest>,
+    /// The panel drawn above the account's own, when one is.
+@@ -167,16 +174,14 @@ struct State {
+    picks:    VecDeque<u32>,
+    /// Mounted buttons by slot, as last drawn.
+    buttons:  Vec<(MountSlot, ButtonSpec, u64)>,
++   refused:  BTreeSet<String>,
++   save_to:  Option<PathBuf>,
++   proposed: Vec<String>,
++   folders:  Vec<PathBuf>,
+    /// Mounted pictures by handle, server folder and URL.
+    icons:    Vec<(u64, u64, String)>,
+    /// The keys the user holds down.
+    held:     HeldKeys,
+-   /// The global shortcuts the plugins hold, oldest first.
+-   global:   Vec<(u64, ShortcutSpec)>,
+-   /// The keys the user presses at the recordings still to come.
+-   pressing: VecDeque<ShortcutSpec>,
+-   /// The plugin's own settings page is on screen, which a recording needs.
+-   settings: bool,
+    discord:  Discord,
+    tabs:     Vec<(String, u64)>,
+    approves: bool,
+@@ -227,7 +232,7 @@ struct ScriptedReply {
+ }
+ 
+ /// The client the plugins believe they run in.
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Host {
+    Android,
+    Ios,
+@@ -265,12 +270,6 @@ impl Host {
+          .ok_or(DiscordError::NotOnThisPlatform)
+    }
+ 
+-   fn windows_ui(self) -> Result<(), UiRefusal> {
+-      matches!(self, Self::Windows)
+-         .then_some(())
+-         .ok_or(UiRefusal::NotOnThisPlatform)
+-   }
+-
+    fn desktop_look(self) -> Result<(), LookError> {
+       self
+          .desktop()
+@@ -340,11 +339,14 @@ impl Recorder {
+             kept:     BTreeSet::new(),
+             host:     Host::Linux,
+             actions:  Vec::new(),
++            hovering: Vec::new(),
++            tags:     BTreeMap::new(),
+             media:    Vec::new(),
+             replies:  Vec::new(),
+             requests: Vec::new(),
+             toasts:   Vec::new(),
+             opened:   Vec::new(),
++            viewed:   Vec::new(),
+             voice:    Vec::new(),
+             copied:   Vec::new(),
+             composed: Vec::new(),
+@@ -371,11 +373,12 @@ impl Recorder {
+             fields:   BTreeMap::new(),
+             picks:    VecDeque::new(),
+             buttons:  Vec::new(),
++            refused:  BTreeSet::new(),
++            save_to:  None,
++            proposed: Vec::new(),
++            folders:  Vec::new(),
+             icons:    Vec::new(),
+             held:     HeldKeys::default(),
+-            global:   Vec::new(),
+-            pressing: VecDeque::new(),
+-            settings: false,
+             discord:  Discord::default(),
+             tabs:     Vec::new(),
+             approves: false,
+@@ -434,6 +437,87 @@ impl Recorder {
+       })
+    }
+ 
++   pub fn kept_action(&self, menu: MenuTarget, label: &str) -> Option<u64> {
++      self.with(|state| {
++         state
++            .actions
++            .iter()
++            .rev()
++            .find(|(known, named, id)| {
++               *known == menu
++                  && named == label
++                  && state.kept.contains(&format!("action {id}"))
++                  && !state.in_files(*id)
++                  && !state.hovers(*id)
++            })
++            .map(|(.., id)| *id)
++      })
++   }
++
++   pub fn hover_bar(&self) -> Vec<(u64, String, bool)> {
++      self.with(|state| {
++         let mut held = state
++            .hovering
++            .iter()
++            .filter(|action| {
++               state.kept.contains(&format!("action {}", action.id)) && state.hovers(action.id)
++            })
++            .collect::<Vec<_>>();
++         held.sort_by_key(|action| action.place());
++         held
++            .into_iter()
++            .map(|action| (action.id, action.row.label.clone(), action.conditional))
++            .collect()
++      })
++   }
++
++   pub fn hover_button(&self, label: &str) -> Option<u64> {
++      self.with(|state| {
++         state
++            .actions
++            .iter()
++            .rev()
++            .find(|(menu, named, id)| {
++               *menu == MenuTarget::Message
++                  && named == label
++                  && state.kept.contains(&format!("action {id}"))
++                  && state.hovers(*id)
++            })
++            .map(|(.., id)| *id)
++      })
++   }
++
++   pub fn in_files(&self, id: u64) -> bool {
++      self.with(|state| state.in_files(id))
++   }
++
++   pub fn hovers(&self, id: u64) -> bool {
++      self.with(|state| state.hovers(id))
++   }
++
++   pub fn tab(&self, title: &str) -> Option<u64> {
++      self.with(|state| {
++         state
++            .tabs
++            .iter()
++            .rev()
++            .find(|(named, _)| named == title)
++            .map(|(_, id)| *id)
++      })
++   }
++
++   pub fn tabs(&self) -> Vec<String> {
++      self.with(|state| state.tabs.iter().map(|(title, _)| title.clone()).collect())
++   }
++
++   pub fn fetched(&self) -> Vec<Fetched> {
++      self.with(|state| state.fetched.clone())
++   }
++
++   pub fn approve(&self) {
++      self.with(|state| state.approves = true);
++   }
++
+    /// The id and label of every row the plugins added to `menu`, oldest first.
+    pub fn actions(&self, menu: MenuTarget) -> Vec<(u64, String)> {
+       self.with(|state| {
+@@ -546,10 +630,6 @@ impl Recorder {
+       });
+    }
+ 
+-   pub fn fetched(&self) -> Vec<String> {
+-      self.with(|state| state.fetched.clone())
+-   }
+-
+    pub fn raw_requests(&self) -> Vec<RawRequest> {
+       self.with(|state| state.raw.clone())
+    }
+@@ -599,6 +679,10 @@ impl Recorder {
+       self.with(|state| state.opened.clone())
+    }
+ 
++   pub fn folders(&self) -> Vec<PathBuf> {
++      self.with(|state| state.folders.clone())
++   }
++
+    pub fn viewed(&self) -> Vec<(String, Option<[u32; 2]>)> {
+       self.with(|state| state.viewed.clone())
+    }
+@@ -639,6 +723,14 @@ impl Recorder {
+       self.with(|state| state.copied.clone())
+    }
+ 
++   pub fn save_to(&self, path: Option<PathBuf>) {
++      self.with(|state| state.save_to = path);
++   }
++
++   pub fn proposed(&self) -> Vec<String> {
++      self.with(|state| state.proposed.clone())
++   }
++
+    pub fn composed(&self) -> Vec<String> {
+       self.with(|state| state.composed.clone())
+    }
+@@ -647,11 +739,6 @@ impl Recorder {
+       self.with(|state| text.clone_into(&mut state.draft));
+    }
+ 
+-   /// Whether a picker or a recording has an answer waiting.
+-   pub fn picks_waiting(&self) -> bool {
+-      self.with(|state| !state.picks.is_empty() || !state.pressing.is_empty())
+-   }
+-
+    pub fn pick(&self, option: u32) {
+       self.with(|state| state.picks.push_back(option));
+    }
+@@ -660,21 +747,6 @@ impl Recorder {
+       self.with(|state| state.held = held);
+    }
+ 
+-   /// Shows or leaves the plugin's own settings page.
+-   pub fn show_settings(&self, shown: bool) {
+-      self.with(|state| state.settings = shown);
+-   }
+-
+-   /// Has the user press `keys` at the next shortcut recording.
+-   pub fn press_next(&self, keys: ShortcutSpec) {
+-      self.with(|state| state.pressing.push_back(keys));
+-   }
+-
+-   /// The global shortcuts the plugins hold, oldest first.
+-   pub fn global_shortcuts(&self) -> Vec<(u64, ShortcutSpec)> {
+-      self.with(|state| state.global.clone())
+-   }
+-
+    pub fn toasts(&self) -> Vec<String> {
+       self.with(|state| state.toasts.clone())
+    }
+@@ -750,7 +822,12 @@ impl Platform for Recorder {
+    fn send(&self, request: &Request) -> Result<Response, FetchError> {
+       record(format!("http {} {}", request.method, request.url));
+       self.with(|state| {
+-         state.fetched.push(request.url.clone());
++         state.fetched.push(Fetched {
++            method: request.method.clone(),
++            url:    request.url.clone(),
++            body:   String::from_utf8_lossy(request.body.as_deref().unwrap_or_default())
++               .into_owned(),
++         });
+          state.raw.push(RawRequest {
+             method:  request.method.clone(),
+             url:     request.url.clone(),
+@@ -783,6 +860,15 @@ impl Platform for Recorder {
+                   message: "the scenario has no answer".to_owned(),
+                }
+             })
++            .and_then(|reply| {
++               if reply.body.len() > request.limit {
++                  Err(FetchError::TooLarge {
++                     url: request.url.clone(),
++                  })
++               } else {
++                  Ok(reply)
++               }
++            })
+       })
+    }
+ 
+@@ -795,6 +881,9 @@ impl Platform for Recorder {
+ 
+    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+       record(format!("query {sql}"));
++      if self.with(|state| state.broken || state.nobody) {
++         return Err(StoreError::Ambiguous);
++      }
+       let after = if sql.contains("FROM messages") {
+          self
+             .with(|state| state.query.take())
+@@ -853,6 +942,7 @@ impl Platform for Recorder {
+       });
+       // What the fake Discord answers itself.
+       let read = match request {
++         _ if scripted.as_ref().is_some_and(|(_, body)| body.is_some()) => None,
+          Api::FavoriteGifs => Some(self.with(|state| state.discord.favorites_reply())),
+          Api::Sessions => Some(self.with(|state| state.discord.sessions_reply())),
+          Api::Relationships => Some(self.with(|state| state.discord.relationships_reply())),
+@@ -967,6 +1057,9 @@ impl Platform for Recorder {
+    }
+ 
+    fn front_account(&self) -> FrontAccount {
++      if self.with(|state| state.nobody) {
++         return FrontAccount::Untracked;
++      }
+       self.with(|state| FrontAccount::User(state.front))
+    }
+ 
+@@ -1065,7 +1158,9 @@ impl Platform for Recorder {
+       );
+ 
+       self.asked(line, |host| {
+-         if host.desktop() {
++         if host == Host::Windows && action.target == MenuTarget::MessageToolbar {
++            Err(UiRefusal::NotOnThisPlatform)
++         } else if host.desktop() {
+             Ok(())
+          } else {
+             action.target.on_mobile()
+@@ -1256,6 +1351,7 @@ impl Platform for Recorder {
+          match (decoration, state.host) {
+             (Decoration::TimeoutTooltip, Host::Linux | Host::Windows) => Ok(()),
+             (Decoration::TimeoutTooltip, _) => Err(UiRefusal::NotOnThisPlatform),
++            (_, Host::Windows) if !decoration.on_windows() => Err(UiRefusal::NotFoundInThisBuild),
+             _ => Ok(()),
+          }
+       })
+@@ -1289,7 +1385,9 @@ impl Platform for Recorder {
+             Ok(())
+          },
+       )?;
+-
++      if self.refuses(|name| serde_json::from_value(name.into()).ok() == Some(slot)) {
++         return Err(UiRefusal::NotFoundInThisBuild);
++      }
+       self.keep(format!("button {id}"));
+       self.with(|state| state.buttons.push((slot, button.clone(), id)));
+       Ok(())
+@@ -1314,38 +1412,6 @@ impl Platform for Recorder {
+       Ok(())
+    }
+ 
+-   fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+-      self.asked(
+-         format!("add_global_shortcut {id:?} {shortcut:?}"),
+-         Host::windows_ui,
+-      )?;
+-      self.keep(format!("global shortcut {id}"));
+-      self.with(|state| state.global.push((id, shortcut)));
+-      Ok(())
+-   }
+-
+-   fn remove_global_shortcut(&self, id: u64) {
+-      record(format!("remove_global_shortcut {id:?}"));
+-      self.free(&format!("global shortcut {id}"));
+-      self.with(|state| state.global.retain(|(held, _)| *held != id));
+-   }
+-
+-   fn record_shortcut(&self, owner: &str, _timeout: Duration) -> Result<ShortcutWait, UiRefusal> {
+-      self.asked(format!("record_shortcut {owner:?}"), Host::windows_ui)?;
+-      // Desktop records only while the plugin's own settings page is open.
+-      if !self.with(|state| std::mem::take(&mut state.settings)) {
+-         return Err(UiRefusal::Failed);
+-      }
+-      // With nothing pressed the recording runs out, as it does after its
+-      // timeout, and Escape alone cancels it as Windows does.
+-      let pressed = self
+-         .with(|state| state.pressing.pop_front())
+-         .filter(|pressed| {
+-            &*pressed.key != "escape" || pressed.ctrl || pressed.shift || pressed.alt
+-         });
+-      Ok(Box::new(move || pressed))
+-   }
+-
+    fn user_panels(&self) -> Result<(), UiRefusal> {
+       self.asked("user_panels".to_owned(), Host::desktop_ui)
+    }
+@@ -1468,11 +1534,6 @@ impl Platform for Recorder {
+       self.asked("show_folder".to_owned(), Host::desktop_ui)
+    }
+ 
+-   fn save_path(&self, suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
+-      self.asked(format!("save_path {suggested}"), Host::desktop_ui)?;
+-      Ok(None)
+-   }
+-
+    fn font_families(&self) -> Result<Vec<String>, LookError> {
+       self.asked("font_families".to_owned(), Host::desktop_look)?;
+       Ok(FONTS.map(str::to_owned).into())
+@@ -1549,6 +1610,29 @@ impl Platform for Recorder {
+ 
+    fn show_tab(&self, tab: &WasmTab, user: u64, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+       record(format!("show_tab {tab:?} {user:?} {id:?} {page:?}"));
++      self.keep(format!("page {id}"));
++      self.with(|state| {
++         state.fields.clear();
++         fill(&mut state.fields, &page.root);
++         state.page = Some((id, page.clone()));
++      });
++      Ok(())
++   }
++
++   fn show_on_attachment(
++      &self,
++      attachment: u64,
++      id: u64,
++      page: &PageSpec,
++   ) -> Result<(), UiRefusal> {
++      self.asked(format!("show_on_attachment {attachment:?} {id:?} {page:?}"), Host::desktop_ui)?;
++      self.keep(format!("page {id}"));
++      self.with(|state| {
++         state.fields.clear();
++         fill(&mut state.fields, &page.root);
++         state.page = Some((id, page.clone()));
++         state.unfolded = Some((id, attachment));
++      });
+       Ok(())
+    }
+ 
+@@ -1618,7 +1702,9 @@ impl Platform for Recorder {
+          self.keep(format!("{holding:?}"));
+          return Ok(holding);
+       }
+-
++      if self.refuses(|name| name.parse() == Ok(tweak)) {
++         return Err(UiRefusal::NotFoundInThisBuild);
++      }
+       let held = self.with(|state| {
+          let held = state.next();
+          state.tweaks.push((held, tweak));
+@@ -1629,6 +1715,54 @@ impl Platform for Recorder {
+       Ok(holding)
+    }
+ 
++   fn show_in_folder(&self, path: &Path) -> Result<(), UiRefusal> {
++      self.asked(format!("show_in_folder {path:?}"), Host::desktop_ui)?;
++      self.with(|state| state.folders.push(path.to_owned()));
++      Ok(())
++   }
++
++   fn save_path(&self, suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
++      self.asked(format!("save_path {suggested:?}"), Host::desktop_ui)?;
++      Ok(self.with(|state| {
++         state.proposed.push(suggested.to_owned());
++         state.save_to.clone()
++      }))
++   }
++
++   fn saves(&self, _plugin: &str, tag: u32) -> Option<Saving> {
++      self.with(|state| {
++         state.tweaks.iter().rev().find_map(|(_, held)| {
++            match held {
++               Tweak::Save(saving, of) if *of == tag => Some(*saving),
++               _ => None,
++            }
++         })
++      })
++   }
++
++   fn download(&self, url: &str, limit: u64, out: &mut dyn Write) -> Result<(), FetchError> {
++      let response = self.send(&Request {
++         url:              url.to_owned(),
++         method:           "GET".to_owned(),
++         headers:          Vec::new(),
++         body:             None,
++         follow_redirects: false,
++         limit:            usize::try_from(limit).unwrap_or(usize::MAX),
++      })?;
++      if response.status != 200 {
++         return Err(FetchError::Status {
++            url:    url.to_owned(),
++            status: response.status,
++         });
++      }
++      out.write_all(&response.body).map_err(|err| {
++         FetchError::Platform {
++            url:     url.to_owned(),
++            message: err.to_string(),
++         }
++      })
++   }
++
+    fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
+       record(format!("hide {plugin:?} {id:?}"));
+       let held = self.with(|state| {
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 3b533951..1c55ae44 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -654,7 +654,7 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
+                   (Some(Owner::Wasm { action, child }), Some((id, channel, clicked))) => {
+                      let json = clicked_json(id, channel, clicked);
+                      #[cfg(windows)]
+-                     let json = if channel != 0 && follows_copy_text(action) {
++                     let json = if channel != 0 && is_about_text(action) {
+                         with_selection(json, id)
+                      } else {
+                         json
+@@ -1923,6 +1923,7 @@ trait Rows {
+    fn item(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem>;
+    /// `action` as a submenu, `None` on a build without one to copy.
+    fn submenu(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem>;
++   fn remove(&self, _vec: *mut RawMenuVec, _id: &[u8]) {}
+ 
+    fn is_separator(&self, item: &[u8]) -> bool {
+       self
+@@ -2012,6 +2013,19 @@ impl Rows for MenuSymbols {
+    fn submenu(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem> {
+       submenu_item(self, &self.submenu?, action, target)
+    }
++
++   #[cfg(windows)]
++   fn remove(&self, vec: *mut RawMenuVec, id: &[u8]) {
++      // SAFETY: the caller's live menu, which nothing else borrows.
++      unsafe {
++         remove_rows(self, vec, |items, size, _| {
++            items
++               .chunks_exact(size)
++               .map(|item| self.id(item) != Some(id))
++               .collect()
++         });
++      }
++   }
+ }
+ 
+ impl Rows for ItemRows {
+diff --git a/crates/runtime-desktop/src/fetch.rs b/crates/runtime-desktop/src/fetch.rs
+index 684a8fc4..db626aed 100644
+--- a/crates/runtime-desktop/src/fetch.rs
++++ b/crates/runtime-desktop/src/fetch.rs
+@@ -56,6 +56,52 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+    send_capped(request, request.limit, None)
+ }
+ 
++#[cfg(windows)]
++pub fn download(
++   url: &str,
++   limit: u64,
++   out: &mut dyn std::io::Write,
++) -> Result<(), FetchError> {
++   let request = Request {
++      url:              url.to_owned(),
++      method:           "GET".to_owned(),
++      headers:          Vec::new(),
++      body:             None,
++      follow_redirects: false,
++      limit:            usize::try_from(limit).unwrap_or(usize::MAX),
++   };
++   let (status, headers, len) = winhttp::send_into(&request, request.limit, None, out)?;
++   if status != 200 {
++      return Err(FetchError::Status {
++         url: request.url,
++         status,
++      });
++   }
++   let promised = headers
++      .iter()
++      .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
++      .and_then(|(_, len)| len.parse::<u64>().ok());
++   if promised.is_some_and(|promised| promised != len as u64) {
++      return Err(FetchError::Platform {
++         url:     request.url,
++         message: "ended early".to_owned(),
++      });
++   }
++   Ok(())
++}
++
++#[cfg(unix)]
++pub fn download(
++   url: &str,
++   _limit: u64,
++   _out: &mut dyn std::io::Write,
++) -> Result<(), FetchError> {
++   Err(FetchError::Platform {
++      url:     url.to_owned(),
++      message: "downloads are not on this platform".to_owned(),
++   })
++}
++
+ pub fn send_anonymous(
+    request: &Request,
+    limit: usize,
+@@ -266,6 +312,37 @@ mod tests {
+       assert!(server.join().unwrap() < 32 << 20);
+    }
+ 
++   #[cfg(windows)]
++   #[test]
++   fn a_download_is_written_as_it_arrives() {
++      const LEN: usize = 200 << 10;
++      let (url, server) = serve(OK, LEN, None);
++      let mut out = Vec::new();
++      super::download(&url, LEN as u64, &mut out).unwrap();
++      assert_eq!((out.len(), server.join().unwrap()), (LEN, LEN));
++
++      let (url, server) = serve(OK, 64 << 20, None);
++      let mut out = Vec::new();
++      let over = super::download(&url, LEN as u64, &mut out);
++      assert!(matches!(over, Err(FetchError::TooLarge { .. })));
++      assert!(out.len() <= LEN && server.join().unwrap() < 32 << 20);
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn a_download_follows_no_redirect_and_no_error() {
++      for start in [
++         "HTTP/1.1 302 Found\r\nLocation: https://example.com/b\r\n",
++         "HTTP/1.1 404 Not Found\r\n",
++         "HTTP/1.1 206 Partial Content\r\n",
++      ] {
++         let (url, server) = serve(start, 10, None);
++         let refused = super::download(&url, 1 << 20, &mut Vec::new());
++         assert!(matches!(refused, Err(FetchError::Status { .. })), "{start}");
++         server.join().unwrap();
++      }
++   }
++
+    #[test]
+    fn a_redirect_body_is_not_read() {
+       let (url, server) = serve(
+diff --git a/crates/runtime-desktop/src/fetch/winhttp.rs b/crates/runtime-desktop/src/fetch/winhttp.rs
+index c8d27641..000d5b13 100644
+--- a/crates/runtime-desktop/src/fetch/winhttp.rs
++++ b/crates/runtime-desktop/src/fetch/winhttp.rs
+@@ -3,7 +3,10 @@
+ 
+ use std::{
+    ffi::c_void,
+-   io,
++   io::{
++      self,
++      Write,
++   },
+    ptr,
+ };
+ 
+@@ -193,15 +196,32 @@ fn last_error() -> String {
+       )
+ }
+ 
++pub fn send(
++   request: &Request,
++   limit: usize,
++   quiet: Option<&super::Quiet>,
++) -> Result<Response, FetchError> {
++   let mut body = Vec::new();
++   let (status, headers, _) = send_into(request, limit, quiet, &mut body)?;
++   Ok(Response {
++      status,
++      headers,
++      body,
++   })
++}
++
++type Headers = Vec<(String, String)>;
++
+ #[expect(
+    clippy::too_many_lines,
+    reason = "one WinHTTP request, opened to closed"
+ )]
+-pub fn send(
++pub fn send_into(
+    request: &Request,
+    limit: usize,
+    quiet: Option<&super::Quiet>,
+-) -> Result<Response, FetchError> {
++   out: &mut dyn Write,
++) -> Result<(i32, Headers, usize), FetchError> {
+    let url = request.url.as_str();
+    let late = || quiet.is_some_and(|quiet| quiet.left_ms() == 0);
+    let wide_url = wide(url);
+@@ -437,7 +457,8 @@ pub fn send(
+       .collect();
+    let status = i32::try_from(status).unwrap_or(0);
+ 
+-   let mut body = Vec::new();
++   let mut chunk = vec![0_u8; 64 << 10];
++   let mut total = 0_usize;
+    let moved = quiet.is_some()
+       && !request.follow_redirects
+       && super::redirects(status)
+@@ -459,20 +480,18 @@ pub fn send(
+       if available == 0 {
+          break;
+       }
+-      let chunk_len = (available as usize).min(64 << 10);
+-      let start = body.len();
+-      if start.saturating_add(chunk_len) > limit {
++      let chunk_len = (available as usize).min(chunk.len());
++      if total.saturating_add(chunk_len) > limit {
+          return Err(FetchError::TooLarge {
+             url: url.to_owned(),
+          });
+       }
+-      body.resize(start + chunk_len, 0);
+       let mut read = 0u32;
+-      // SAFETY: `body[start..]` has `chunk_len` writable bytes.
++      // SAFETY: `chunk` has at least `chunk_len` writable bytes.
+       if unsafe {
+          WinHttpReadData(
+             req.0,
+-            body[start..].as_mut_ptr().cast(),
++            chunk.as_mut_ptr().cast(),
+             u32::try_from(chunk_len).unwrap_or(64 << 10),
+             &raw mut read,
+          )
+@@ -480,15 +499,18 @@ pub fn send(
+       {
+          return Err(os_err(url, "WinHttpReadData"));
+       }
+-      body.truncate(start + read as usize);
+       if read == 0 {
+          break;
+       }
++      let part = &chunk[..(read as usize).min(chunk_len)];
++      out.write_all(part).map_err(|err| {
++         FetchError::Platform {
++            url:     url.to_owned(),
++            message: err.to_string(),
++         }
++      })?;
++      total += part.len();
+    }
+ 
+-   Ok(Response {
+-      status,
+-      headers,
+-      body,
+-   })
++   Ok((status, headers, total))
+ }
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 0a692129..acab89a5 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -11,9 +11,16 @@ use std::sync::{
+ };
+ 
+ use phoenix_runtime::{
++   ButtonScope,
+    FolderAct,
++   MenuTarget,
++   ReplyPing,
+    RoleColorPlace,
+    RowLook,
++   RowPlace,
++   TapClick,
++   links::Link,
++   save::Saving,
+ };
+ 
+ #[cfg(all(target_os = "linux", x86_desktop))] use crate::wheel;
+@@ -25,6 +32,7 @@ use crate::{
+       Timer,
+    },
+    composer,
++   demand,
+    custom_sounds::Clip,
+    counts::{
+       self,
+@@ -71,14 +79,102 @@ pub enum Hold {
+    HiddenRow(composer::Row),
+    NoF1,
+    Spotify(Tweak),
+-   SpotifyPremium,
+    WheelLineHeight,
+    Autoscroll,
+    NativeTitlebar,
+    NoMessageFade,
+    RoleColors(RoleColorPlace),
++   NoLayerFade,
++   OrganizeSettingsMenu,
+    CtrlEnterSend,
+    GifPaste,
++   StickerPaste,
++   NoRpcServer,
++   OpenAccountBadge,
++   MessageSound,
++   MessageTitle,
++   OriginalImages,
++   OriginalImagesInChat,
++   NoMosaic,
++   InlineVideo,
++   KeepImageLinks,
++   ImageFilename,
++   ImageFullUrl,
++   VoiceDownload,
++   FullSearchContext,
++   JumpLinks,
++   ShowAllMessageButtons,
++   ForceOwnerCrown,
++   UserTags,
++   BotTag,
++   NoAppTag,
++   MentionAvatars,
++   MentionNoAt,
++   ForwardPick,
++   ForwardHere,
++   ForwardSource,
++   RoundStatusDots,
++   NoOnboardingDelay,
++   KeepChannel,
++   ShowSpam,
++   SecretRingtone,
++   SecretRingtoneSnow,
++   UploadOnClick,
++   SkipPinConfirm,
++   QuickReply,
++   QuickReplyNoPing,
++   QuickReplyPing,
++   VoiceLine,
++   FoldMessages,
++   ReplyPing(ReplyPing),
++   BlurMedia(phoenix_runtime::BlurMedia),
++   BlurMediaNot(u64),
++   FoldMessage(u64),
++   ReplyPage(phoenix_runtime::ReplyPage),
++   HiddenDm(u64),
++   ChannelLeft(u32),
++   ButtonScope(ButtonScope),
++   TextAction(u32),
++   YoutubeBlockAds,
++   YoutubeUnblock,
++   SpotifyEmbedVolume(u8),
++   AttachmentAction(u32),
++   AttachmentFold(u32),
++   AttachmentCard(u32),
++   UploadAction(u32),
++   AttachmentDone(u32, u64),
++   Save(Saving, u32),
++   HoverAction(u32),
++   HoverToReply(u32),
++   HoverRight(u32, u32),
++   EditedAction(u32),
++   RoleAction(u32),
++   ChannelAction(u32),
++   PlaceRow(u32, RowPlace),
++   BackspaceClick(u32),
++   TripleClick(u32),
++   SingleClick(u32),
++   AltClick(u32),
++   LateDoubleClick,
++   TapThread,
++   TapSilent,
++   TapOwnShift,
++   AvatarCropZoom(u8),
++   EmojiSet(u8),
++   ClientTheme(u32),
++   CodeTheme(phoenix_runtime::CodeLook),
++   WholeRelativeTimes,
++   MessageTimes(u32),
++   CharacterCount(bool),
++   NoCodeBlockGap,
++   FavoriteEmojiFirst,
++   GifFavoritesFirst,
++   TypingNames,
++   TypingAvatars,
++   TypingRoleColors,
++   TypingOthers,
++   TypingMyself,
++   Link(Link),
+    PlainFolders,
+    Folders(FolderAct),
+ }
+@@ -115,7 +211,6 @@ impl Hold {
+          Self::HiddenRow(_) => "DM list rows",
+          Self::NoF1 => "F1 key",
+          Self::Spotify(_) => "Spotify",
+-         Self::SpotifyPremium => "Spotify profile",
+          Self::WheelLineHeight => "scroll wheel",
+          Self::Autoscroll => "middle-click scrolling",
+          Self::NativeTitlebar => "titlebar",
+@@ -125,8 +220,97 @@ impl Hold {
+          Self::RoleColors(RoleColorPlace::VoiceUsers) => "voice user role colors",
+          Self::RoleColors(RoleColorPlace::Reactors) => "reactor role colors",
+          Self::RoleColors(RoleColorPlace::PollVoters) => "poll voter role colors",
++         Self::NoLayerFade => "settings fade",
++         Self::OrganizeSettingsMenu => "settings menu",
+          Self::CtrlEnterSend => "message box keys",
+          Self::GifPaste => "GIF picker",
++         Self::StickerPaste => "picked stickers",
++         Self::NoRpcServer => "local RPC server",
++         Self::OpenAccountBadge => "taskbar badge",
++         Self::MessageSound => "the sound of a message",
++         Self::MessageTitle => "the title of a notification",
++         Self::OriginalImages => "media viewer images",
++         Self::OriginalImagesInChat => "message images",
++         Self::NoMosaic => "media grids",
++         Self::InlineVideo => "videos in messages",
++         Self::KeepImageLinks => "image links in messages",
++         Self::ImageFilename => "names on images",
++         Self::ImageFullUrl => "links on images",
++         Self::VoiceDownload => "voice messages",
++         Self::FullSearchContext => "the menu of search results",
++         Self::JumpLinks => "links to messages",
++         Self::ShowAllMessageButtons => "the buttons over messages",
++         Self::ForceOwnerCrown => "the owner's crown",
++         Self::UserTags | Self::BotTag | Self::NoAppTag => "the tags beside names",
++         Self::MentionAvatars | Self::MentionNoAt => "mentions in messages",
++         Self::ForwardPick | Self::ForwardHere => "the forward dialog",
++         Self::ForwardSource => "forwarded messages",
++         Self::RoundStatusDots => "status dots",
++         Self::NoOnboardingDelay => "server welcome screens",
++         Self::KeepChannel => "the place Discord starts in",
++         Self::ShowSpam => "messages of likely spammers",
++         Self::SecretRingtone | Self::SecretRingtoneSnow => "the ringtone",
++         Self::UploadOnClick => "the plus beside the message box",
++         Self::SkipPinConfirm => "pinning",
++         Self::VoiceLine => "the voice panel",
++         Self::FoldMessages => "the line of blocked messages",
++         Self::QuickReply | Self::QuickReplyNoPing | Self::QuickReplyPing => "replying with keys",
++         Self::ReplyPing(_) => "the switch above a reply",
++         Self::BlurMedia(_) | Self::BlurMediaNot(_) => "pictures in messages",
++         Self::FoldMessage(_) => "folded messages",
++         Self::ReplyPage(_) => "the pages of replies above the message box",
++         Self::HiddenDm(_) => "the order of the DM list",
++         Self::ChannelLeft(_) => "the open channel",
++         Self::ButtonScope(_) => "the buttons in the message box",
++         Self::TextAction(_) => "the menu of a message",
++         Self::YoutubeBlockAds | Self::YoutubeUnblock => "YouTube players",
++         Self::SpotifyEmbedVolume(_) => "Spotify players",
++         Self::UploadAction(_) => "files waiting in the message box",
++         Self::AttachmentAction(_)
++         | Self::AttachmentFold(_)
++         | Self::AttachmentCard(_)
++         | Self::AttachmentDone(..) => {
++            "file attachments"
++         },
++         Self::Save(..) => "saving files",
++         Self::HoverAction(_) | Self::HoverToReply(_) | Self::HoverRight(..) => {
++            "the bar over messages"
++         },
++         Self::PlaceRow(..) => "the rows of Discord's menus",
++         Self::EditedAction(_) => "the mark of edited messages",
++         Self::RoleAction(_) => "the menus on a role",
++         Self::ChannelAction(_) => "the menus on a DM or thread",
++         Self::BackspaceClick(_)
++         | Self::TripleClick(_)
++         | Self::SingleClick(_)
++         | Self::AltClick(_)
++         | Self::LateDoubleClick
++         | Self::TapThread
++         | Self::TapSilent
++         | Self::TapOwnShift => "clicks on messages",
++         Self::AvatarCropZoom(_) => "avatar cropping",
++         Self::EmojiSet(_) => "emoji sets",
++         Self::ClientTheme(_) => "theme colors",
++         Self::CodeTheme(_) => "code blocks",
++         Self::WholeRelativeTimes => "relative times",
++         Self::MessageTimes(_) => "message times",
++         Self::CharacterCount(_) => "the character count",
++         Self::NoCodeBlockGap => "code blocks",
++         Self::FavoriteEmojiFirst => "the emoji autocomplete",
++         Self::TypingNames
++         | Self::TypingAvatars
++         | Self::TypingRoleColors
++         | Self::TypingOthers
++         | Self::TypingMyself => "the line that says who is typing",
++         Self::GifFavoritesFirst => "the GIF picker's first page",
++         Self::Link(Link::ReplyTimestamps | Link::PointedReplies) => "the line above a reply",
++         Self::Link(Link::Search(_)) => "the search engine",
++         Self::Link(Link::Color { .. } | Link::BoldColors | Link::ColorsEverywhere) => {
++            "links in messages"
++         },
++         Self::Link(Link::SkipDownloadWarning) => "sites that Discord blocks",
++         Self::Link(Link::SaveFiles) => "where Discord opens a link",
++         Self::Link(_) => "what a pressed link opens",
+          Self::PlainFolders => "server folders",
+          Self::Folders(_) => "server folder toggles",
+       }
+@@ -139,7 +323,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
+ /// per plugin and label, so it stays as small as the plugin list.
+ static MISSING: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+ 
+-/// What plugin `owner` tried to hold on this Discord build and could not, or
++/// What plugin `owner` tried to hold on this Discord version and could not, or
+ /// holds and lost since.
+ pub fn missing(owner: &str) -> Vec<&'static str> {
+    let mut missing = MISSING
+@@ -181,14 +365,35 @@ fn note(owner: &str, hold: &Hold, taken: bool) {
+    }
+ }
+ 
++fn ask_for(hold: &Hold) {
++   match hold {
++      #[cfg(any(x86_desktop, target_os = "macos"))]
++      Hold::Autoscroll => demand::AUTOSCROLL.ask(),
++      Hold::FolderColumn => demand::FOLDER_COLUMN.ask(),
++      Hold::HorizontalServers(_) => {
++         demand::FOLDER_COLUMN.ask();
++         demand::SERVER_ROW.ask();
++      },
++      Hold::Folders(_) => demand::FOLDER_TOGGLE.ask(),
++      #[cfg(windows)]
++      Hold::IdleTimeout(_) => demand::IDLE_TIMEOUT.ask(),
++      Hold::PlainFolders => demand::FOLDER_ICONS.ask(),
++      #[cfg(x86_desktop)]
++      Hold::RoleColors(_) => demand::ROLE_COLORS.ask(),
++      _ => {},
++   }
++}
++
+ /// Takes `hold` for plugin `owner`, or `None` where this build lacks it.
+ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
++   ask_for(&hold);
+    let taken = match hold {
+       Hold::CollapsedChannels => sidebar::collapse(true),
+       Hold::FolderColumn => crate::folder_column::ready(),
+       Hold::HorizontalServers(_) => crate::rail_row::ready(),
+       Hold::ExpandRoles => roles::acquire(),
+-      Hold::StayAfterForward => forward::acquire(),
++      Hold::StayAfterForward => forward::STAY.acquire(),
++      Hold::ForwardHere => forward::LIST.acquire(),
+       Hold::NoDeleteConfirm => crate::delete_confirm::ready(),
+       Hold::OpenUnloadedUsers => user_link::acquire(),
+       #[cfg(all(target_os = "linux", x86_desktop))]
+@@ -211,6 +416,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::RoleColors(place) => crate::role_colors::ready(place),
+       #[cfg(not(x86_desktop))]
+       Hold::RoleColors(_) => false,
++      #[cfg(windows)]
++      Hold::NoLayerFade => crate::layer_fade::ready(),
++      #[cfg(windows)]
++      Hold::OrganizeSettingsMenu => crate::settings_menu::organizes(),
+       #[cfg(any(x86_desktop, target_os = "macos"))]
+       Hold::CtrlEnterSend => crate::ctrl_enter::ready(),
+       #[cfg(not(any(x86_desktop, target_os = "macos")))]
+@@ -219,6 +428,132 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::GifPaste => crate::gif_paste::ready(),
+       #[cfg(not(any(x86_desktop, arm64_desktop)))]
+       Hold::GifPaste => false,
++      #[cfg(windows)]
++      Hold::StickerPaste => crate::sticker_paste::ready(),
++      #[cfg(windows)]
++      Hold::NoRpcServer => crate::rpc::ready() && crate::rpc::remember(true),
++      Hold::OpenAccountBadge => crate::account_badge::ready(),
++      #[cfg(windows)]
++      Hold::MessageSound => crate::message_alerts::sound_ready(),
++      #[cfg(windows)]
++      Hold::MessageTitle => crate::message_alerts::title_ready(),
++      #[cfg(windows)]
++      Hold::OriginalImages => crate::original_images::viewer_ready(),
++      #[cfg(windows)]
++      Hold::OriginalImagesInChat => crate::original_images::chat_ready(),
++      #[cfg(windows)]
++      Hold::NoMosaic => crate::mosaic::layout_ready(),
++      #[cfg(windows)]
++      Hold::InlineVideo => crate::mosaic::tile_ready(),
++      #[cfg(windows)]
++      Hold::KeepImageLinks => crate::image_links::ready(),
++      #[cfg(windows)]
++      Hold::ImageFilename | Hold::ImageFullUrl => crate::image_names::ready(),
++      #[cfg(windows)]
++      Hold::VoiceDownload => crate::voice_download::ready(),
++      #[cfg(windows)]
++      Hold::AttachmentAction(_) | Hold::AttachmentDone(..) => {
++         crate::attachment_actions::ready(crate::attachment_actions::Place::Row)
++      },
++      #[cfg(windows)]
++      Hold::UploadAction(_) => crate::upload_actions::ready(),
++      #[cfg(windows)]
++      Hold::AttachmentFold(_) => {
++         crate::attachment_actions::ready(crate::attachment_actions::Place::Fold)
++      },
++      #[cfg(windows)]
++      Hold::AttachmentCard(_) => {
++         crate::attachment_actions::ready(crate::attachment_actions::Place::Card)
++      },
++      #[cfg(windows)]
++      Hold::BackspaceClick(_) => crate::modal::listens_mouse_down() && crate::backspace::ready(),
++      #[cfg(windows)]
++      Hold::TripleClick(_) | Hold::SingleClick(_) | Hold::AltClick(_) => {
++         crate::modal::listens_mouse_down()
++      },
++      #[cfg(windows)]
++      Hold::LateDoubleClick => {
++         crate::modal::listens_mouse_down() && crate::double_click::pane::ready()
++      },
++      #[cfg(windows)]
++      Hold::TapThread => crate::double_click::pane::runs("thread"),
++      #[cfg(windows)]
++      Hold::TapSilent | Hold::TapOwnShift => {
++         crate::pin_confirm::ready() && crate::double_click::pane::ready()
++      },
++      #[cfg(windows)]
++      Hold::HoverAction(_) | Hold::HoverRight(..) => crate::hover_actions::ready(),
++      #[cfg(windows)]
++      Hold::HoverToReply(_) => crate::hover_buttons::knows_replies(),
++      #[cfg(windows)]
++      Hold::EditedAction(_) => crate::edited_mark::ready(),
++      #[cfg(windows)]
++      Hold::RoleAction(_) => crate::role_menu::ready(),
++      #[cfg(windows)]
++      Hold::ChannelAction(_) => crate::talk_menus::ready(),
++      Hold::PlaceRow(..) => crate::context_menu::supports(MenuTarget::Message),
++      #[cfg(windows)]
++      Hold::AvatarCropZoom(_) => crate::avatar_crop::ready(),
++      #[cfg(windows)]
++      Hold::Link(link) => crate::link_open::ready(link) || crate::link_look::ready(link),
++      #[cfg(windows)]
++      Hold::FullSearchContext => crate::search_menu::ready(),
++      #[cfg(windows)]
++      Hold::ShowAllMessageButtons => crate::hover_buttons::ready(),
++      #[cfg(windows)]
++      Hold::ForceOwnerCrown => crate::owner_crown::ready(),
++      #[cfg(windows)]
++      Hold::UserTags => crate::tags::ready(),
++      #[cfg(windows)]
++      Hold::BotTag => crate::tags::renames(),
++      #[cfg(windows)]
++      Hold::NoAppTag => crate::tags::hides(),
++      #[cfg(windows)]
++      Hold::MentionAvatars | Hold::MentionNoAt => crate::mention_icons::ready(),
++      #[cfg(windows)]
++      Hold::ForwardPick => crate::forward_pick::ready(),
++      #[cfg(windows)]
++      Hold::ForwardSource => crate::forward_source::ready(),
++      #[cfg(windows)]
++      Hold::RoundStatusDots => crate::status_dots::ready(),
++      #[cfg(windows)]
++      Hold::KeepChannel => crate::kept_place::ready(),
++      #[cfg(windows)]
++      Hold::ShowSpam => crate::spam::acquire(),
++      #[cfg(windows)]
++      Hold::SecretRingtone | Hold::SecretRingtoneSnow => crate::ringtone::ready(),
++      #[cfg(windows)]
++      Hold::UploadOnClick => crate::attach_button::ready(),
++      #[cfg(windows)]
++      Hold::SkipPinConfirm
++      | Hold::QuickReplyNoPing
++      | Hold::QuickReplyPing
++      | Hold::ReplyPing(_) => crate::pin_confirm::ready(),
++      #[cfg(windows)]
++      Hold::BlurMedia(_) | Hold::BlurMediaNot(_) => crate::media_blur::ready(),
++      #[cfg(windows)]
++      Hold::FoldMessage(_) => crate::folds::ready(),
++      #[cfg(windows)]
++      Hold::ReplyPage(_) => crate::reply_pages::ready(),
++      #[cfg(windows)]
++      Hold::HiddenDm(_) => crate::dm_order::ready(),
++      #[cfg(windows)]
++      Hold::ChannelLeft(_) => composer::input::located(),
++      #[cfg(windows)]
++      Hold::ButtonScope(_) => composer::first::hooked(),
++      #[cfg(windows)]
++      Hold::TextAction(_) => crate::context_menu::finds_rows(),
++      #[cfg(windows)]
++      Hold::QuickReply => crate::quick_reply::ready(),
++      #[cfg(windows)]
++      Hold::VoiceLine => crate::voice_line::ready(),
++      #[cfg(windows)]
++      Hold::FoldMessages => crate::message_folds::ready(),
++      Hold::JumpLinks => cfg!(windows),
++      #[cfg(windows)]
++      Hold::YoutubeBlockAds | Hold::YoutubeUnblock | Hold::SpotifyEmbedVolume(_) => {
++         crate::embed_scripts::ready()
++      },
+       Hold::PlainFolders => folder_icons::plain_ready(),
+       Hold::Folders(_) => crate::folder_toggle::ready(),
+       Hold::QuickReactions(_) => reactions::ready(),
+@@ -240,7 +575,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::IdleTimeout(_) => idle_timeout::ready(),
+       Hold::HiddenGift => composer::hide_gift(true),
+       Hold::Spotify(tweak) => spotify::acquire(tweak),
+-      Hold::SpotifyPremium => crate::discord::rewrites_responses(),
++      #[cfg(windows)]
++      Hold::NoOnboardingDelay => forward::ONBOARDING.acquire(),
+       Hold::AvatarViewer => avatar_viewer::ready(),
+       #[cfg(x86_desktop)]
+       Hold::FavoriteMedia => crate::favorite_media::ready(),
+@@ -251,7 +587,6 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::HiddenCalls => call_buttons::ready(),
+       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
+       Hold::HiddenCount(Count::PremiumOffers) => counts::offers_found(),
+-      Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
+       Hold::CallIdleOff(timer) => call_idle::ready(timer),
+       Hold::HiddenCount(_) | Hold::NoF1 | Hold::Save(..) => true,
+       #[cfg(not(windows))]
+@@ -267,6 +602,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+    if let Hold::QuickReactions(count) = hold
+       && !reactions::set(Some(count))
+    {
++      drop(holds);
++      note(owner, &hold, false);
+       return None;
+    }
+    holds.push(Held {
+@@ -279,6 +616,21 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+    Some(id)
+ }
+ 
++pub fn saves(owner: &str, tag: u32) -> Option<Saving> {
++   saved_by(&HELD.lock().unwrap_or_else(PoisonError::into_inner), owner, tag)
++}
++
++fn saved_by(held: &[Held], owner: &str, tag: u32) -> Option<Saving> {
++   held
++      .iter()
++      .rev()
++      .filter(|held| held.owner == owner)
++      .find_map(|held| match held.hold {
++         Hold::Save(saving, of) if of == tag => Some(saving),
++         _ => None,
++      })
++}
++
+ /// Drops the hold [`take`] returned `id` for.
+ pub fn release(id: u64) {
+    drop_where(|held| held.id == id);
+@@ -323,18 +675,103 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::NoMessageFade
+          | Hold::RoleColors(_)
+          | Hold::NoDeleteConfirm
++         | Hold::NoLayerFade
++         | Hold::OrganizeSettingsMenu
+          | Hold::NativeTitlebar
+          | Hold::CtrlEnterSend
+          | Hold::GifPaste
++         | Hold::StickerPaste
++         | Hold::NoRpcServer
++         | Hold::OpenAccountBadge
++         | Hold::MessageSound
++         | Hold::MessageTitle
++         | Hold::OriginalImages
++         | Hold::OriginalImagesInChat
++         | Hold::NoMosaic
++         | Hold::InlineVideo
++         | Hold::KeepImageLinks
++         | Hold::ImageFilename
++         | Hold::ImageFullUrl
++         | Hold::VoiceDownload
++         | Hold::Save(..)
++         | Hold::FullSearchContext
++         | Hold::JumpLinks
++         | Hold::ShowAllMessageButtons
++         | Hold::ForceOwnerCrown
++         | Hold::UserTags
++         | Hold::BotTag
++         | Hold::NoAppTag
++         | Hold::MentionAvatars
++         | Hold::MentionNoAt
++         | Hold::ForwardPick
++         | Hold::ForwardSource
++         | Hold::RoundStatusDots
++         | Hold::KeepChannel
++         | Hold::SecretRingtone
++         | Hold::SecretRingtoneSnow
++         | Hold::UploadOnClick
++         | Hold::SkipPinConfirm
++         | Hold::QuickReply
++         | Hold::BlurMedia(_)
++         | Hold::BlurMediaNot(_)
++         | Hold::VoiceLine
++         | Hold::FoldMessages
++         | Hold::QuickReplyNoPing
++         | Hold::QuickReplyPing
++         | Hold::ReplyPing(_)
++         | Hold::FoldMessage(_)
++         | Hold::ReplyPage(_)
++         | Hold::HiddenDm(_)
++         | Hold::ChannelLeft(_)
++         | Hold::ButtonScope(_)
++         | Hold::TextAction(_)
++         | Hold::YoutubeBlockAds
++         | Hold::YoutubeUnblock
++         | Hold::SpotifyEmbedVolume(_)
++         | Hold::AttachmentAction(_)
++         | Hold::AttachmentFold(_)
++         | Hold::AttachmentCard(_)
++         | Hold::UploadAction(_)
++         | Hold::AttachmentDone(..)
++         | Hold::HoverAction(_)
++         | Hold::HoverToReply(_)
++         | Hold::HoverRight(..)
++         | Hold::EditedAction(_)
++         | Hold::RoleAction(_)
++         | Hold::ChannelAction(_)
++         | Hold::PlaceRow(..)
++         | Hold::BackspaceClick(_)
++         | Hold::TripleClick(_)
++         | Hold::SingleClick(_)
++         | Hold::AltClick(_)
++         | Hold::LateDoubleClick
++         | Hold::TapThread
++         | Hold::TapSilent
++         | Hold::TapOwnShift
++         | Hold::AvatarCropZoom(_)
+          | Hold::PlainFolders
+          | Hold::Folders(_)
+          | Hold::StreamQuality
+-         | Hold::SpotifyPremium
+          | Hold::SuperReactions
+          | Hold::HiddenCalls
+          | Hold::HiddenRow(_)
+          | Hold::NoF1
+          | Hold::SoundVolume(_)
++         | Hold::EmojiSet(_)
++         | Hold::ClientTheme(_)
++         | Hold::CodeTheme(_)
++         | Hold::WholeRelativeTimes
++         | Hold::MessageTimes(_)
++         | Hold::CharacterCount(_)
++         | Hold::NoCodeBlockGap
++         | Hold::FavoriteEmojiFirst
++         | Hold::TypingNames
++         | Hold::TypingAvatars
++         | Hold::TypingRoleColors
++         | Hold::TypingOthers
++         | Hold::TypingMyself
++         | Hold::GifFavoritesFirst
++         | Hold::Link(_)
+          | Hold::Sound(..)
+          | Hold::IdleTimeout(_)
+          | Hold::HiddenCount(_)
+@@ -388,14 +825,8 @@ fn apply(held: &[Held]) {
+    sound_volume::set(held.iter().filter_map(|entry| {
+       if let Hold::SoundVolume(percent) = entry.hold { Some(percent) } else { None }
+    }));
+-   crate::custom_sounds::set(held.iter().filter_map(|entry| {
+-      match entry.hold {
+-         Hold::Sound(index, ref clip) => Some((index, clip)),
+-         _ => None,
+-      }
+-   }));
+-   idle_timeout::set(held.iter().filter_map(|entry| {
+-      if let Hold::IdleTimeout(minutes) = entry.hold { Some(minutes) } else { None }
++   crate::emoji_sets::set(held.iter().rev().find_map(|entry| {
++      if let Hold::EmojiSet(set) = entry.hold { Some(set) } else { None }
+    }));
+    crate::mana_theme::set_tint(held.iter().rev().find_map(|entry| {
+       if let Hold::ClientTheme(rgb) = entry.hold { Some(rgb) } else { None }
+@@ -428,6 +859,15 @@ fn apply(held: &[Held]) {
+          })
+          .collect(),
+    );
++   crate::custom_sounds::set(held.iter().filter_map(|entry| {
++      match entry.hold {
++         Hold::Sound(index, ref clip) => Some((index, clip)),
++         _ => None,
++      }
++   }));
++   idle_timeout::set(held.iter().filter_map(|entry| {
++      if let Hold::IdleTimeout(minutes) = entry.hold { Some(minutes) } else { None }
++   }));
+    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
+    crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
+    crate::rail_row::enable(held.iter().rev().find_map(|entry| {
+@@ -452,6 +892,228 @@ fn apply(held: &[Held]) {
+    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
+    #[cfg(any(x86_desktop, arm64_desktop))]
+    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
++   #[cfg(windows)]
++   crate::original_images::enable(on(Hold::OriginalImages), on(Hold::OriginalImagesInChat));
++   #[cfg(windows)]
++   crate::mosaic::enable(on(Hold::NoMosaic), on(Hold::InlineVideo));
++   #[cfg(windows)]
++   crate::image_links::enable(on(Hold::KeepImageLinks));
++   #[cfg(windows)]
++   crate::image_names::enable(on(Hold::ImageFilename), on(Hold::ImageFullUrl));
++   #[cfg(windows)]
++   crate::voice_download::enable(on(Hold::VoiceDownload));
++   #[cfg(windows)]
++   crate::search_menu::enable(on(Hold::FullSearchContext));
++   #[cfg(windows)]
++   crate::jump_links::enable(on(Hold::JumpLinks));
++   #[cfg(windows)]
++   crate::embed_scripts::enable(crate::embed_scripts::Held {
++      block_ads:      on(Hold::YoutubeBlockAds),
++      unblock:        on(Hold::YoutubeUnblock),
++      spotify_volume: held.iter().rev().find_map(|entry| {
++         if let Hold::SpotifyEmbedVolume(percent) = entry.hold { Some(percent) } else { None }
++      }),
++   });
++   #[cfg(windows)]
++   crate::attachment_actions::hold(
++      held
++         .iter()
++         .filter_map(|entry| {
++            let (tag, place) = match entry.hold {
++               Hold::AttachmentAction(tag) => (tag, crate::attachment_actions::Place::Row),
++               Hold::AttachmentFold(tag) => (tag, crate::attachment_actions::Place::Fold),
++               Hold::AttachmentCard(tag) => (tag, crate::attachment_actions::Place::Card),
++               _ => return None,
++            };
++            Some(crate::attachment_actions::Held {
++               plugin: entry.owner.clone(),
++               tag,
++               place,
++            })
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
++   crate::attachment_actions::hold_done(
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::AttachmentDone(tag, attachment) = entry.hold {
++               Some((entry.owner.clone(), tag, attachment))
++            } else {
++               None
++            }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
++   {
++      let links = held
++         .iter()
++         .filter_map(|entry| if let Hold::Link(link) = entry.hold { Some(link) } else { None })
++         .collect::<Vec<_>>();
++      crate::link_open::hold(&links);
++      crate::link_look::hold(&links);
++   }
++   #[cfg(windows)]
++   crate::media_blur::set(
++      held.iter().rev().find_map(|entry| {
++         if let Hold::BlurMedia(media) = entry.hold { Some(media) } else { None }
++      }),
++      held
++         .iter()
++         .filter_map(|entry| if let Hold::BlurMediaNot(id) = entry.hold { Some(id) } else { None })
++         .collect(),
++   );
++   #[cfg(windows)]
++   crate::hover_buttons::show_all(on(Hold::ShowAllMessageButtons));
++   #[cfg(windows)]
++   crate::message_folds::enable(on(Hold::FoldMessages));
++   #[cfg(windows)]
++   crate::voice_line::enable(on(Hold::VoiceLine));
++   #[cfg(windows)]
++   crate::quick_reply::enable(
++      on(Hold::QuickReply),
++      on(Hold::QuickReplyNoPing),
++      on(Hold::QuickReplyPing),
++   );
++   #[cfg(windows)]
++   crate::reply_ping::hold(held.iter().filter_map(|entry| {
++      if let Hold::ReplyPing(rule) = entry.hold { Some(rule) } else { None }
++   }));
++   #[cfg(windows)]
++   crate::context_menu::hold_text_actions(tagged(held, |hold| {
++      if let Hold::TextAction(tag) = hold { Some(tag) } else { None }
++   }));
++   #[cfg(windows)]
++   crate::dm_order::hold(
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::HiddenDm(channel) = entry.hold { Some(channel) } else { None }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
++   crate::reply_pages::hold(
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::ReplyPage(reply) = entry.hold { Some(reply) } else { None }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
++   crate::folds::hold(
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::FoldMessage(id) = entry.hold { Some(id) } else { None }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
++   composer::scope::hold(held.iter().filter_map(|entry| {
++      if let Hold::ButtonScope(scope) = entry.hold {
++         Some((entry.owner.as_str(), scope))
++      } else {
++         None
++      }
++   }));
++   #[cfg(windows)]
++   composer::channel_left::hold(held.iter().filter_map(|entry| {
++      if let Hold::ChannelLeft(tag) = entry.hold {
++         Some((entry.owner.as_str(), tag))
++      } else {
++         None
++      }
++   }));
++   #[cfg(windows)]
++   crate::route::follow_names(on(Hold::UserTags));
++   #[cfg(windows)]
++   crate::pin_confirm::skip(on(Hold::SkipPinConfirm));
++   crate::double_click::hold(
++      held
++         .iter()
++         .filter_map(|entry| {
++            let (tag, click) = match entry.hold {
++               Hold::BackspaceClick(tag) => (tag, TapClick::Backspace),
++               Hold::TripleClick(tag) => (tag, TapClick::Triple),
++               Hold::SingleClick(tag) => (tag, TapClick::Single),
++               _ => return None,
++            };
++            Some((entry.owner.clone(), tag, click))
++         })
++         .collect(),
++      tagged(held, |hold| {
++         if let Hold::AltClick(tag) = hold { Some(tag) } else { None }
++      }),
++   );
++   crate::double_click::wait_for_third(on(Hold::LateDoubleClick));
++   crate::double_click::start_threads(on(Hold::TapThread));
++   crate::double_click::reply_with(on(Hold::TapSilent), on(Hold::TapOwnShift));
++   #[cfg(windows)]
++   crate::owner_crown::force(on(Hold::ForceOwnerCrown));
++   #[cfg(windows)]
++   crate::tags::say_bot(on(Hold::BotTag));
++   #[cfg(windows)]
++   crate::tags::hide_app(on(Hold::NoAppTag));
++   #[cfg(windows)]
++   crate::mention_icons::show(on(Hold::MentionAvatars));
++   #[cfg(windows)]
++   crate::mention_icons::hide_at(on(Hold::MentionNoAt));
++   #[cfg(windows)]
++   crate::forward_pick::show(on(Hold::ForwardPick));
++   #[cfg(windows)]
++   crate::forward_source::show(on(Hold::ForwardSource));
++   #[cfg(windows)]
++   crate::attach_button::set(on(Hold::UploadOnClick));
++   #[cfg(windows)]
++   crate::ringtone::set(on(Hold::SecretRingtone), on(Hold::SecretRingtoneSnow));
++   #[cfg(windows)]
++   crate::status_dots::round(on(Hold::RoundStatusDots));
++   #[cfg(windows)]
++   crate::kept_place::want(keeps_channel(held));
++   #[cfg(windows)]
++   crate::talk_menus::hold(tagged(held, |hold| {
++      if let Hold::ChannelAction(tag) = hold { Some(tag) } else { None }
++   }));
++   #[cfg(windows)]
++   crate::role_menu::hold(tagged(held, |hold| {
++      if let Hold::RoleAction(tag) = hold { Some(tag) } else { None }
++   }));
++   #[cfg(windows)]
++   crate::upload_actions::hold(tagged(held, |hold| {
++      if let Hold::UploadAction(tag) = hold { Some(tag) } else { None }
++   }));
++   #[cfg(windows)]
++   crate::hover_actions::hold_to_reply(tagged(held, |hold| {
++      if let Hold::HoverToReply(tag) = hold { Some(tag) } else { None }
++   }));
++   #[cfg(windows)]
++   crate::hover_actions::hold(
++      tagged(held, |hold| {
++         if let Hold::HoverAction(tag) = hold { Some(tag) } else { None }
++      }),
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::HoverRight(tag, other) = entry.hold {
++               Some((entry.owner.clone(), tag, other))
++            } else {
++               None
++            }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
++   crate::edited_mark::hold(tagged(held, |hold| {
++      if let Hold::EditedAction(tag) = hold { Some(tag) } else { None }
++   }));
++   #[cfg(windows)]
++   crate::avatar_crop::set(held.iter().rev().find_map(|entry| {
++      if let Hold::AvatarCropZoom(largest) = entry.hold { Some(largest) } else { None }
++   }));
+    crate::folder_toggle::set(held.iter().filter_map(|entry| {
+       if let Hold::Folders(act) = entry.hold { Some(act) } else { None }
+    }));
+@@ -461,9 +1123,6 @@ fn apply(held: &[Held]) {
+    }));
+    folder_icons::show_plain(held.iter().any(|entry| entry.hold == Hold::PlainFolders));
+    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
+-   phoenix_runtime::discord::premium_spotify(
+-      held.iter().any(|entry| entry.hold == Hold::SpotifyPremium),
+-   );
+    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
+    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
+    composer::hide_rows(held.iter().filter_map(|entry| {
+@@ -476,6 +1135,23 @@ fn apply(held: &[Held]) {
+ mod tests {
+    use super::*;
+ 
++   #[test]
++   fn a_save_belongs_to_the_plugin_and_action_that_took_it() {
++      let mut held = [Saving::Media, Saving::Files]
++         .map(|saving| Held {
++            id:    0,
++            owner: "one".to_owned(),
++            hold:  Hold::Save(saving, 7),
++         })
++         .into_iter()
++         .collect::<Vec<_>>();
++      assert_eq!(saved_by(&held, "one", 7), Some(Saving::Files));
++      held.pop();
++      assert_eq!(saved_by(&held, "one", 7), Some(Saving::Media));
++      assert_eq!(saved_by(&held, "one", 8), None);
++      assert_eq!(saved_by(&held, "other", 7), None);
++   }
++
+    #[test]
+    fn the_badge_hold_narrows_the_taskbar_badge() {
+       let held = Held {
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index bf05ce7d6..7ce4a403 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -156,6 +156,8 @@ mod idle_timeout;
+ mod js;
+ #[cfg(target_os = "macos")]
+ mod krisp;
++#[cfg(windows)]
++mod link_save;
+ mod located;
+ mod looks;
+ pub mod mana_theme;
+@@ -1911,6 +1913,23 @@ impl Platform for Desktop {
+       phoenix_ui_desktop::save_path(suggested).map_err(|_| UiRefusal::Failed)
+    }
+ 
++   fn show_in_folder(&self, path: &Path) -> Result<(), UiRefusal> {
++      phoenix_ui_desktop::show_in_folder(path).map_err(|_| UiRefusal::Failed)
++   }
++
++   fn saves(&self, plugin: &str, tag: u32) -> Option<phoenix_runtime::save::Saving> {
++      holds::saves(plugin, tag)
++   }
++
++   fn download(
++      &self,
++      url: &str,
++      limit: u64,
++      out: &mut dyn std::io::Write,
++   ) -> Result<(), FetchError> {
++      fetch::download(url, limit, out)
++   }
++
+    fn font_families(&self) -> Result<Vec<String>, LookError> {
+       if !gpui_font::is_supported() {
+          return Err(LookError::NotOnThisPlatform);
+diff --git a/crates/runtime-desktop/src/link_open.rs b/crates/runtime-desktop/src/link_open.rs
+index 2c854886..22221ffe 100644
+--- a/crates/runtime-desktop/src/link_open.rs
++++ b/crates/runtime-desktop/src/link_open.rs
+@@ -1,7 +1,29 @@
++type FileFn = unsafe extern "C" fn(*mut u64, *mut Raw) -> *mut u64;
+ const LONGEST_SELECTION: usize = 16_000;
+ const OPENED: &str = "Opened link in native app";
++static FILE: OnceLock<FileFn> = OnceLock::new();
+    static IN_MENU: Cell<bool> = const { Cell::new(false) };
+    static SELECTED: Cell<Option<String>> = const { Cell::new(None) };
++         match crate::located::ATTACHMENT_CHECK.get(ix) {
++            Ok(site) => {
++               // SAFETY: the locator checked that this call takes these two
++               // words and answers through the first.
++               if let Some(orig) = unsafe {
++                  crate::hook_call::<FileFn>(
++                     image,
++                     site,
++                     file_detour as *const () as usize,
++                     "links: hook of the check of files failed",
++                  )
++               } {
++                  let _ = FILE.set(orig);
++                  log::info!("links: hooked the check of files linked in text @ {site:#x}");
++               }
++            },
++            Err(err) => log::warn!("links: {err}, links to files in text always ask"),
++         }
++      Link::SaveFiles => crate::link_save::ready(),
++   crate::link_save::set(links.contains(&Link::SaveFiles));
+ pub fn menu_begins() {
+    IN_MENU.set(true);
+    SELECTED.take();
+@@ -12,6 +34,42 @@ pub fn menu_selection() -> Option<String> {
+    SELECTED.take()
+ }
+ 
++/// # Safety
++///
++/// `answer` is null or what the check of a linked file wrote, whether it asks
++/// and the link.
++unsafe fn asks_needlessly(held: &Held, answer: *const u64) -> bool {
++   if !held.skip || !held.skip_programs || answer.is_null() {
++      return false;
++   }
++   // SAFETY: the caller's answer, a word and a `String` after it.
++   unsafe {
++      answer.read_unaligned() == 1
++         && borrowed(
++            answer.add(2).cast::<*const u8>().read_unaligned(),
++            answer.add(3).cast::<usize>().read_unaligned(),
++         )
++         .is_some_and(|url| phoenix_runtime::attachments::linked_name(url).is_some())
++   }
++}
++
++unsafe extern "C" fn file_detour(out: *mut u64, url: *mut Raw) -> *mut u64 {
++   let check = *FILE.wait();
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { check(out, url) };
++   // SAFETY: Discord just wrote its answer. Both answers hold the link alike,
++   // so only the word before it changes.
++   let _ = catch_unwind(|| unsafe {
++      if asks_needlessly(&held(), made) {
++         made.write_unaligned(0);
++         if TOLD.first(PROGRAM) {
++            log::info!("links: downloaded a program without the question, told once");
++         }
++      }
++   });
++   made
++}
++
+    // SAFETY: the caller's live `&str`.
+    unsafe { lent(text, len, LONGEST) }
+ }
+@@ -33,3 +91,19 @@ unsafe fn lent<'text>(text: *const u8, len: usize, longest: usize) -> Option<&'t
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+ 
+       let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++   fn a_file_in_text_skips_its_question_only_with_both_switches() {
++      let file = "https://cdn.discordapp.com/attachments/1/22/a.zip";
++      let asks = |names: &[&str], tag: u64, url: &str| {
++         let answer = [tag, url.len() as u64, url.as_ptr() as u64, url.len() as u64];
++         !unsafe { asks_needlessly(&with(names), answer.as_ptr()) }
++      };
++      let both = ["skip-link-warning", "skip-file-warning"];
++      assert!(!asks(&both, 1, file));
++      assert!(asks(&both, 0, file), "nothing was asked");
++      assert!(asks(&both, 1, "https://example.com/attachments/1/22/a.zip"));
++      assert!(asks(&both[..1], 1, file));
++      assert!(asks(&both[1..], 1, file));
++      assert!(!unsafe { asks_needlessly(&with(&both), std::ptr::null()) });
++   }
++
++   #[test]
+diff --git a/crates/runtime-desktop/src/link_save.rs b/crates/runtime-desktop/src/link_save.rs
+new file mode 100644
+index 00000000..7a09c9bb
+--- /dev/null
++++ b/crates/runtime-desktop/src/link_save.rs
+@@ -0,0 +1,167 @@
++use std::{
++   panic::catch_unwind,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::save;
++
++use crate::{
++   completions::Word,
++   told::Told,
++};
++
++type OpenFn = unsafe extern "C" fn(usize, *const u8, usize, Word, Word);
++
++const LONGEST: usize = 2048;
++const SAVED: u64 = 0;
++const FAILED: u64 = 1;
++
++static OPEN: OnceLock<OpenFn> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static TOLD: Told = Told::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let open = match crate::located::LINK_OPENER.get(ix) {
++      Ok(open) => open,
++      Err(err) => {
++         log::warn!("file links: {err}, files open in the browser");
++         return;
++      },
++   };
++   // SAFETY: the locator checked that it takes these five words.
++   if let Some(orig) = unsafe {
++      crate::hook::<OpenFn>(
++         image,
++         open,
++         open_detour as *const () as usize,
++         "file links: hook failed",
++      )
++   } {
++      let _ = OPEN.set(orig);
++      log::info!("file links: hooked where a link leaves Discord @ {open:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   OPEN.get().is_some()
++}
++
++pub fn set(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      TOLD.forget();
++   }
++}
++
++fn browser(url: &str) {
++   if TOLD.first(FAILED) {
++      log::info!("file links: a file goes to the browser after all, told once");
++   }
++   if let Err(err) = phoenix_ui_desktop::open_url(url) {
++      log::warn!("file links: {err}");
++   }
++}
++
++/// # Safety
++///
++/// `url` is null or `len` bytes that live through the call.
++unsafe fn taken(url: *const u8, len: usize, save: impl FnOnce(&str) -> bool) -> bool {
++   if url.is_null() || len == 0 || len > LONGEST {
++      return false;
++   }
++   // SAFETY: the caller's text.
++   std::str::from_utf8(unsafe { std::slice::from_raw_parts(url, len) }).is_ok_and(save)
++}
++
++unsafe extern "C" fn open_detour(app: usize, url: *const u8, len: usize, at: Word, nanos: Word) {
++   let open = *OPEN.wait();
++   let saved = ON.load(Ordering::Acquire)
++      // SAFETY: Discord lends the link to this call.
++      && catch_unwind(|| unsafe { taken(url, len, |url| save::start_link(url, browser)) })
++         .unwrap_or(false);
++   if saved {
++      if TOLD.first(SAVED) {
++         log::info!("file links: asked where to save a pressed file, told once");
++      }
++      return;
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { open(app, url, len, at, nanos) };
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      cell::RefCell,
++      mem::MaybeUninit,
++   };
++
++   use super::*;
++
++   const FILE: &str = "https://cdn.discordapp.com/attachments/1/22/a.zip";
++
++   thread_local! {
++      static OPENED: RefCell<Vec<(usize, String, usize, usize)>> = const { RefCell::new(Vec::new()) };
++   }
++
++   unsafe extern "C" fn stand_in(app: usize, url: *const u8, len: usize, at: Word, nanos: Word) {
++      // SAFETY: the test's own text and words.
++      let (url, at, nanos) = unsafe {
++         (
++            std::str::from_utf8(std::slice::from_raw_parts(url, len)).unwrap(),
++            at.assume_init(),
++            nanos.assume_init(),
++         )
++      };
++      OPENED.with_borrow_mut(|opened| opened.push((app, url.to_owned(), at, nanos)));
++   }
++
++   #[test]
++   fn a_link_that_is_not_saved_opens_unchanged() {
++      let _ = OPEN.set(stand_in);
++      for on in [false, true] {
++         set(on);
++         for url in [FILE, "https://example.com/a.zip"] {
++            unsafe {
++               open_detour(
++                  7,
++                  url.as_ptr(),
++                  url.len(),
++                  MaybeUninit::new(8),
++                  MaybeUninit::new(9),
++               );
++            }
++            let opened = OPENED.with_borrow_mut(std::mem::take);
++            assert_eq!(opened, [(7, url.to_owned(), 8, 9)], "no platform, {on}");
++         }
++      }
++      set(false);
++   }
++
++   #[test]
++   fn only_whole_text_reaches_the_saver() {
++      let asked = |url: &[u8]| {
++         let mut asked = None;
++         let taken = unsafe {
++            taken(url.as_ptr(), url.len(), |url| {
++               asked = Some(url.to_owned());
++               true
++            })
++         };
++         assert_eq!(taken, asked.is_some());
++         asked
++      };
++      assert_eq!(asked(FILE.as_bytes()).as_deref(), Some(FILE));
++      assert_eq!(asked(b""), None);
++      assert_eq!(asked(b"https://\xff"), None);
++      assert_eq!(asked(&[b'a'; LONGEST + 1]), None);
++      assert!(!unsafe { taken(std::ptr::null(), 5, |_| true) });
++      assert!(!unsafe { taken(FILE.as_ptr(), FILE.len(), |_| false) });
++   }
++}
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index e74b9f50..1ebacae5 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -7,6 +7,7 @@ version.workspace = true
+ 
+ [dependencies]
+ base64       = { workspace = true }
++crc32fast    = { workspace = true }
+ flub         = { workspace = true }
+ futures      = { workspace = true }
+ getrandom    = "0.4"
+diff --git a/crates/runtime/src/attachments.rs b/crates/runtime/src/attachments.rs
+index 295502f9..d97c4497 100644
+--- a/crates/runtime/src/attachments.rs
++++ b/crates/runtime/src/attachments.rs
+@@ -3,6 +3,11 @@ use serde_json::{
+    json,
+ };
+ 
++pub const HOSTS: [&str; 2] = [
++   "https://cdn.discordapp.com/",
++   "https://media.discordapp.net/",
++];
++
+ #[must_use]
+ pub fn named(url: &str) -> Option<(u64, &str)> {
+    let path = url.split(['?', '#']).next()?;
+@@ -15,6 +20,20 @@ pub fn named(url: &str) -> Option<(u64, &str)> {
+    Some((id.parse().ok()?, name))
+ }
+ 
++#[must_use]
++pub fn linked_name(url: &str) -> Option<String> {
++   const SERVERS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
++   let (host, path) = crate::links::split(url)?;
++   let path = path.split(['?', '#']).next()?;
++   let ["", "attachments", channel, id, name] = path.split('/').collect::<Vec<_>>()[..] else {
++      return None;
++   };
++   let known = SERVERS.iter().any(|known| host.eq_ignore_ascii_case(known))
++      && [channel, id].iter().all(|id| id.parse::<u64>().is_ok())
++      && !name.is_empty();
++   known.then(|| crate::links::unescaped(name))
++}
++
+ fn is(attachment: &Json, id: u64) -> bool {
+    match &attachment["id"] {
+       Json::String(text) => text.parse() == Ok(id),
+@@ -73,6 +92,46 @@ mod tests {
+       }
+    }
+ 
++   #[test]
++   fn only_an_address_of_an_attachment_has_a_name() {
++      for (url, name) in [
++         (URL, "a b.zip"),
++         (
++            "https://CDN.discordapp.com/attachments/1/22/a+b.7z#x",
++            "a+b.7z",
++         ),
++         (
++            "https://media.discordapp.net/attachments/1/22/%C3%BC.txt",
++            "ü.txt",
++         ),
++         (
++            "https://cdn.discordapp.com/attachments/1/22/..%5C..%2Fa.exe",
++            "..\\../a.exe",
++         ),
++      ] {
++         assert_eq!(linked_name(url).as_deref(), Some(name), "{url}");
++      }
++      for other in [
++         "http://cdn.discordapp.com/attachments/1/22/a.zip",
++         "https://cdn.discordapp.com.example.com/attachments/1/22/a.zip",
++         "https://cdn.discordapp.com@example.com/attachments/1/22/a.zip",
++         "https://example.com@cdn.discordapp.com/attachments/1/22/a.zip",
++         "https://cdn.discordapp.com:444/attachments/1/22/a.zip",
++         "https://example.com/https://cdn.discordapp.com/attachments/1/22/a.zip",
++         "https://example.com/?u=cdn.discordapp.com/attachments/1/22/a.zip",
++         "https://cdn.discordapp.com\\@example.com/attachments/1/22/a.zip",
++         "https://cdn.discordapp.com/ephemeral-attachments/1/22/a.zip",
++         "https://cdn.discordapp.com/icons/attachments/1/22/a.zip",
++         "https://cdn.discordapp.com/attachments/../icons/22/a.png",
++         "https://cdn.discordapp.com/attachments/1/22/a/b.zip",
++         "https://cdn.discordapp.com/attachments/1/22/",
++         "https://cdn.discordapp.com/?/attachments/1/22/a.zip",
++         "",
++      ] {
++         assert_eq!(linked_name(other), None, "{other}");
++      }
++   }
++
+    #[test]
+    fn a_message_keeps_only_the_asked_attachment() {
+       let message = json!({
+diff --git a/crates/runtime/src/links.rs b/crates/runtime/src/links.rs
+new file mode 100644
+index 00000000..50b7281e
+--- /dev/null
++++ b/crates/runtime/src/links.rs
+@@ -0,0 +1,30 @@
++   SaveFiles,
++const ENGINES: [(&str, Engine); 12] = [
++   engine("google", "Google", "https://www.google.com/search?q="),
++         "save-linked-files" => return Ok(Self::SaveFiles),
++pub(crate) fn split(url: &str) -> Option<(&str, &str)> {
++pub(crate) fn search_address(asked: &str) -> Option<String> {
++   let (id, text) = asked.split_once('\n')?;
++   let Ok(Link::Search(engine)) = format!("{ENGINE}{id}").parse() else {
++      return None;
++   };
++   Some(engine.search(text))
++}
++
++fn custom_engine(typed: &str) -> Option<Engine> {
++   let (address, name) = typed.split_once(' ').unwrap_or((typed, ""));
++   let name = name.trim();
++   let host = host.to_ascii_lowercase();
++      name:    kept(if name.is_empty() { &host } else { name })?,
++pub(crate) fn unescaped(text: &str) -> String {
++      let named = engine("search-engine-https://example.org/?q= My own");
++      assert_eq!((named.name, named.address), ("My own", "https://example.org/?q="));
++      assert_eq!(
++         search_address("google\na b").as_deref(),
++         Some("https://www.google.com/search?q=a%20b")
++      );
++      assert_eq!(search_address("goggle\na"), None);
++      assert_eq!(search_address("google"), None);
++         "goggle",
++         "https://exa mple/?q=",
++         ("save-linked-files", false),
+diff --git a/crates/runtime/src/own_urls.rs b/crates/runtime/src/own_urls.rs
+index 3aa7b0b3..0787fa1c 100644
+--- a/crates/runtime/src/own_urls.rs
++++ b/crates/runtime/src/own_urls.rs
+@@ -15,6 +15,7 @@ const SCHEME: &str = "plumecord:";
+ const SAVE: &str = "save/";
+ const PICTURE: &str = "picture";
+ const VIEW: &str = "view/";
++const SEARCH: &str = "search/";
+ pub const PICTURES: &str = "sunbird/pictures/";
+ const MAX_BYTES: usize = 10 << 20;
+ const MAX_NAME: usize = 1024;
+@@ -46,6 +47,15 @@ pub(crate) fn answer(url: &str, post: bool, body: Option<Vec<u8>>) -> Option<(u1
+    })
+ }
+ 
++pub(crate) fn searched(url: &str, plugin: &str) -> Option<Option<String>> {
++   let asked = url.strip_prefix(SCHEME)?.strip_prefix(SEARCH)?;
++   Some(
++      (plugin == crate::links::MODULE)
++         .then(|| crate::links::search_address(asked))
++         .flatten(),
++   )
++}
++
+ pub(crate) fn viewed(url: &str) -> Option<(&str, Option<[u32; 2]>)> {
+    let rest = url.strip_prefix(SCHEME)?.strip_prefix(VIEW)?;
+    if rest.starts_with("https://") {
+@@ -120,6 +130,17 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn only_the_links_module_searches() {
++      let url = "plumecord:search/kagi\na b";
++      assert_eq!(
++         searched(url, "links-embeds"),
++         Some(Some("https://kagi.com/search?q=a%20b".to_owned()))
++      );
++      assert_eq!(searched(url, "other"), Some(None));
++      assert_eq!(searched("plumecord:search/x\na", "links-embeds"), Some(None));
++   }
++
+    #[test]
+    fn a_viewed_picture_names_a_web_address_and_maybe_its_size() {
+       assert_eq!(
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 3cd37a62..851a6a5b 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -5,6 +5,7 @@
+ 
+ use std::{
+    ffi::c_void,
++   io::Write,
+    path::{
+       Path,
+       PathBuf,
+@@ -37,6 +38,7 @@ use crate::{
+    gateway::FrontStore,
+    permissions::Permissions,
+    remote,
++   save::Saving,
+    store::{
+       Rows,
+       StoreError,
+@@ -328,6 +330,7 @@ pub enum MenuSide {
+    With,
+    /// In a group of its own above that group.
+    Above,
++   Instead,
+ }
+ 
+ /// One of Discord's rows.
+@@ -337,6 +340,7 @@ pub enum MenuRow {
+    Link,
+    /// "Copy Text", or "Copy" where text is selected.
+    Text,
++   Search,
+    /// The one deleting a message.
+    Delete,
+    /// The one copying an id, which only developer mode shows.
+@@ -388,11 +392,13 @@ impl FromStr for RowPlace {
+             "after" => MenuSide::After,
+             "with" => MenuSide::With,
+             "above" => MenuSide::Above,
++            "instead" => MenuSide::Instead,
+             _ => return Err(()),
+          },
+          by: match by {
+             "link" => MenuRow::Link,
+             "copy-text" => MenuRow::Text,
++            "search" => MenuRow::Search,
+             "delete" => MenuRow::Delete,
+             "copy-id" => MenuRow::CopyId,
+             "last" => MenuRow::Last,
+@@ -2207,6 +2213,26 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   fn show_in_folder(&self, _path: &Path) -> Result<(), UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
++   fn saves(&self, _plugin: &str, _tag: u32) -> Option<Saving> {
++      None
++   }
++
++   fn download(&self, url: &str, _limit: u64, _out: &mut dyn Write) -> Result<(), FetchError> {
++      Err(FetchError::Platform {
++         url:     url.to_owned(),
++         message: "downloads are not on this platform".to_owned(),
++      })
++   }
++
++   /// Show an existing export directory in the file manager. Blocks.
++   fn show_folder(&self, _dir: &Path) -> Result<(), UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
+    fn font_families(&self) -> Result<Vec<String>, LookError> {
+       Err(LookError::NotOnThisPlatform)
+    }
+diff --git a/crates/runtime/src/save.rs b/crates/runtime/src/save.rs
+index 1f1b9714..814af54b 100644
+--- a/crates/runtime/src/save.rs
++++ b/crates/runtime/src/save.rs
+@@ -1,11 +1,714 @@
++use std::{
++   collections::HashSet,
++   fmt::Write as _,
++   fs::{
++      self,
++      File,
++   },
++   io::{
++      self,
++      Seek,
++      SeekFrom,
++      Write,
++   },
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::SystemTime,
++};
++
++use serde_json::Value as Json;
++
++use crate::{
++   attachments,
++   fetch::FetchError,
++   platform::Platform,
++};
++
++const MAX_NAME: usize = 120;
++const MAX_EXTENSION: usize = 16;
++const MAX_FILE: u64 = 500 << 20;
++const MAX_SAVE: u64 = 1 << 30;
++const MEDIA: [&str; 17] = [
++   "apng", "avi", "avif", "bmp", "gif", "heic", "heif", "jpeg", "jpg", "jxl", "m4v", "mkv", "mov",
++   "mp4", "png", "webm", "webp",
++];
++
++const VIEWED: [&str; 11] = [
++   "apng", "avif", "gif", "heic", "jpeg", "jpg", "mov", "mp4", "png", "webm", "webp",
++];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Saving {
++   Message,
++   MessageShown,
++   Media,
++   Files,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Refused {
++   TooLarge,
++   Exists,
++   NoMedia,
++   Disk,
++   Failed,
++}
++
++impl Refused {
+    const fn text(self, saving: Option<Saving>) -> &'static str {
++      match (self, saving) {
++         (Self::TooLarge, _) => "These files are too large to save together",
++         (Self::Exists, _) => "A file with that name just appeared there, nothing was saved",
++         (Self::NoMedia, _) => {
++            "Only images and videos are saved. Turn on Every file type for the rest"
++         },
+          (Self::Disk | Self::Failed, None) => "Couldn't save the file",
+-         (Self::Disk | Self::Failed, Some(Saving::Message)) => "Could not save the message",
++         (Self::Disk | Self::Failed, Some(Saving::Message | Saving::MessageShown)) => {
++            "Couldn't save the message"
++         },
+          (Self::Disk | Self::Failed, Some(_)) => "Couldn't save the attachments",
++      }
++   }
++}
++
++impl From<io::Error> for Refused {
++   fn from(err: io::Error) -> Self {
++      match err.kind() {
++         io::ErrorKind::AlreadyExists => Self::Exists,
++         _ => Self::Disk,
++      }
++   }
++}
++
++#[derive(Clone)]
++struct Picked {
++   path:    PathBuf,
++   replace: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Mark {
++   Kept,
++   NoRoom,
++   Failed,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++struct Saved {
++   name:    String,
++   missing: usize,
++   of:      usize,
++   left:    usize,
++   marked:  bool,
++}
++
++trait Desk {
++   fn pick(&self, suggested: &str) -> Result<Option<Picked>, Refused>;
++   fn download(&self, url: &str, limit: u64, out: &mut dyn Write) -> Result<(), FetchError>;
++
++   fn mark(&self, path: &Path, file: &File) -> Mark {
++      mark(path, file)
++   }
++
++   fn show(&self, _path: &Path) {}
++}
++
++impl Desk for &dyn Platform {
++   fn pick(&self, suggested: &str) -> Result<Option<Picked>, Refused> {
++      let path = self.save_path(suggested).map_err(|_| Refused::Failed)?;
++      Ok(path.map(|path| {
++         Picked {
++            replace: path.exists(),
++            path,
++         }
++      }))
++   }
++
++   fn show(&self, path: &Path) {
++      if let Err(err) = self.show_in_folder(path) {
++         log::warn!("save: the folder did not open, {err:?}");
++      }
++   }
++
++   fn download(&self, url: &str, limit: u64, out: &mut dyn Write) -> Result<(), FetchError> {
++      Platform::download(*self, url, limit, out)
++   }
++}
++
++struct Attached {
++   name: String,
++   url:  String,
++   size: u64,
++}
++
++const fn hidden(letter: char) -> bool {
++   matches!(
++      letter,
++      '\u{ad}'
++         | '\u{61c}'
++         | '\u{200b}'..='\u{200f}'
++         | '\u{2028}'..='\u{202e}'
++         | '\u{2060}'..='\u{206f}'
++         | '\u{feff}'
++   )
++}
++
++fn split(name: &str) -> (&str, &str) {
++   name
++      .rfind('.')
++      .filter(|&at| at > 0 && (2..=MAX_EXTENSION).contains(&name[at..].chars().count()))
++      .map_or((name, ""), |at| name.split_at(at))
++}
++
++fn is_device(name: &str) -> bool {
++   let stem = name.split('.').next().unwrap_or_default();
++   let stem = stem.trim_end().to_uppercase();
++   matches!(
++      stem.as_str(),
++      "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
++   ) || ["COM", "LPT"].iter().any(|port| {
++      stem.strip_prefix(port).is_some_and(|number| {
++         let mut letters = number.chars();
++         letters.next().is_some_and(|n| "0123456789¹²³".contains(n)) && letters.next().is_none()
++      })
++   })
++}
++
++fn clean_name(name: &str) -> String {
++   let name = name
++      .split_whitespace()
++      .collect::<Vec<_>>()
++      .join(" ")
++      .replace(
++         |letter: char| letter.is_control() || hidden(letter) || r#"\/:*?"<>|%"#.contains(letter),
++         "_",
++      );
++   let name = name.trim_end_matches(['.', ' ']);
++   let device = if is_device(name) { "_" } else { "" };
++   let (stem, extension) = split(name);
++   let room = MAX_NAME - device.len() - extension.chars().count();
++   let stem = stem.chars().take(room).collect::<String>();
++   let name = format!("{device}{stem}{extension}");
++   let name = name.trim_end_matches(['.', ' ']);
++   if name.is_empty() {
++      "file".to_owned()
++   } else {
++      name.to_owned()
++   }
++}
++
++fn numbered(name: &str, used: &mut HashSet<String>) -> String {
++   let mut next = name.to_owned();
++   let mut count = 1_u32;
++   while !used.insert(next.to_lowercase()) {
++      count += 1;
++      let (stem, extension) = split(name);
++      next = format!("{stem} ({count}){extension}");
++   }
++   next
++}
++
++fn is_one_of(extensions: &[&str], name: &str) -> bool {
++   let extension = split(name).1.trim_start_matches('.');
++   extensions
++      .iter()
++      .any(|known| extension.eq_ignore_ascii_case(known))
++}
++
++fn is_media(name: &str) -> bool {
++   is_one_of(&MEDIA, name)
++}
++
++fn download_name(url: &str) -> Option<String> {
++   let name = clean_name(&attachments::linked_name(url)?);
++   (!is_one_of(&VIEWED, &name)).then_some(name)
++}
++
++fn list<'json>(json: &'json Json, key: &str) -> impl Iterator<Item = &'json Json> {
++   json[key].as_array().into_iter().flatten()
++}
++
++fn forwarded(message: &Json) -> impl Iterator<Item = &Json> {
++   list(message, "message_snapshots").map(|snapshot| &snapshot["message"])
++}
++
++fn attached(message: &Json, saving: Saving) -> Option<Vec<Attached>> {
++   std::iter::once(message)
++      .chain(forwarded(message))
++      .flat_map(|message| list(message, "attachments"))
++      .map(|file| {
++         let url = file["url"].as_str()?;
++         let at_discord = attachments::HOSTS.iter().any(|host| url.starts_with(host));
++         if !at_discord || attachments::named(url).is_none() {
++            return None;
++         }
++         Some(Attached {
++            name: clean_name(file["filename"].as_str()?),
++            url:  url.to_owned(),
++            size: file["size"].as_u64().unwrap_or(0),
++         })
++      })
++      .filter(|file| {
++         saving != Saving::Media || file.as_ref().is_none_or(|file| is_media(&file.name))
++      })
++      .collect()
++}
++
++#[must_use]
++pub fn fits(saving: Saving, message: &str) -> bool {
++   let message = serde_json::from_str::<Json>(message).unwrap_or(Json::Null);
++   match saving {
++      Saving::Message | Saving::MessageShown => id_of(&message).is_ok(),
++      Saving::Media | Saving::Files => {
++         attached(&message, Saving::Files).is_some_and(|files| !files.is_empty())
++      },
++   }
++}
++
++#[must_use]
++pub fn completed(message: &str, kept: &str) -> String {
++   const PARTS: [&str; 3] = ["attachments", "embeds", "sticker_items"];
++   const FORWARDS: &str = "message_snapshots";
++   let parsed = |text| serde_json::from_str::<Json>(text).unwrap_or(Json::Null);
++   let (mut whole, mut kept) = (parsed(message), parsed(kept));
++   for key in PARTS.into_iter().chain([FORWARDS]) {
++      let there = whole[key].as_array().is_some_and(|part| !part.is_empty());
++      if (!there || key == FORWARDS)
++         && kept[key].is_array()
++         && let Some(whole) = whole.as_object_mut()
++      {
++         whole.insert(key.to_owned(), kept[key].take());
++      }
++   }
++   whole.to_string()
++}
++
++fn id_of(message: &Json) -> Result<u64, Refused> {
++   message["id"]
++      .as_str()
++      .and_then(|id| id.parse().ok())
++      .ok_or(Refused::Failed)
++}
++
++fn local(day: &str, time: &str) -> String {
++   const DAY: i64 = 86_400;
++   let number = |text: Option<&str>| text.and_then(|text| text.parse::<i64>().ok());
++   let read = || {
++      let (year, month, date) = (
++         number(day.get(..4))?,
++         number(day.get(5..7))?,
++         number(day.get(8..))?,
++      );
++      let (years, months) = if month > 2 {
++         (year, month - 3)
++      } else {
++         (year - 1, month + 9)
++      };
++      let days = years * 365 + years / 4 - years / 100
++         + years / 400
++         + (153 * months + 2) / 5
++         + date
++         - 719_469;
++      let (hour, minute, second) = (
++         number(time.get(..2))?,
++         number(time.get(3..5))?,
++         number(time.get(6..))?,
++      );
++      Some(days * DAY + hour * 3600 + minute * 60 + second)
++   };
++   let Some(at) = read() else {
++      return format!("{day} {time}");
++   };
++   let at = at + crate::markup::local_offset(at);
++   let (year, month, date) = crate::markup::civil(at.div_euclid(DAY));
++   let of_day = at.rem_euclid(DAY);
++   format!(
++      "{year:04}-{month:02}-{date:02} {:02}:{:02}:{:02}",
++      of_day / 3600,
++      of_day % 3600 / 60,
++      of_day % 60
++   )
++}
++
++fn sent(message: &Json) -> Option<(&str, &str)> {
++   let sent = message["timestamp"].as_str()?;
++   let shaped = |text: &str, shape: &str| {
++      text.bytes().zip(shape.bytes()).all(|(byte, like)| {
++         if like == b'0' {
++            byte.is_ascii_digit()
++         } else {
++            byte == like
++         }
++      })
++   };
++   let (day, time) = (sent.get(..10)?, sent.get(11..19)?);
++   let utc = sent.ends_with("+00:00") || sent.ends_with('Z');
++   (utc && shaped(day, "0000-00-00") && shaped(time, "00:00:00")).then_some((day, time))
++}
++
++fn body(message: &Json) -> String {
++   let text = |json: &Json, key: &str| json[key].as_str().unwrap_or_default().to_owned();
++   let mut out = text(message, "content");
++   for (at, file) in list(message, "attachments").enumerate() {
++      if at == 0 {
++         out.push_str("\n  Attachments:");
++      }
++      let _ = write!(
++         out,
++         "\n    - {} ({})",
++         text(file, "filename"),
++         text(file, "url")
++      );
++   }
++   for (at, embed) in list(message, "embeds").enumerate() {
++      if at == 0 {
++         out.push_str("\n  Embeds:");
++      }
++      for (label, key) in [
++         ("Title", "title"),
++         ("Description", "description"),
++         ("URL", "url"),
++      ] {
++         let value = text(embed, key);
++         if !value.is_empty() {
++            let _ = write!(out, "\n    {label}: {value}");
++         }
++      }
++   }
++   for message in forwarded(message) {
++      out.push_str("\n  Forwarded: ");
++      out.push_str(&body(message));
++   }
++   out
++}
++
++fn message_text(message: &Json) -> String {
++   let at = sent(message).map_or_else(String::new, |(day, time)| {
++      format!("[{}] ", local(day, time))
++   });
++   let author = &message["author"];
++   let name = author["username"].as_str().unwrap_or("Unknown");
++   let tag = author["discriminator"]
++      .as_str()
++      .filter(|tag| *tag != "0")
++      .map_or_else(String::new, |tag| format!("#{tag}"));
++   format!("{at}{name}{tag}: {}", body(message))
++}
++
++struct Capped<W> {
++   out:  W,
++   sum:  crc32fast::Hasher,
++   len:  u64,
++   cap:  u64,
++   over: bool,
++   disk: bool,
++}
++
++impl<W: Write> Write for Capped<W> {
++   fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++      if bytes.len() as u64 > self.cap - self.len {
++         self.over = true;
++         return Err(io::Error::other("larger than allowed"));
++      }
++      let wrote = self.out.write(bytes).inspect_err(|_| self.disk = true)?;
++      self.sum.update(&bytes[..wrote]);
++      self.len += wrote as u64;
++      Ok(wrote)
++   }
++
++   fn flush(&mut self) -> io::Result<()> {
++      self.out.flush()
++   }
++}
++
++fn fetched(
++   desk: &impl Desk,
++   url: &str,
++   left: &mut u64,
++   out: impl Write,
++) -> Result<(u32, u64), Refused> {
++   let mut out = Capped {
++      out,
++      sum: crc32fast::Hasher::new(),
++      len: 0,
++      cap: MAX_FILE.min(*left),
++      over: false,
++      disk: false,
++   };
++   let done = desk.download(url, out.cap, &mut out);
++   if out.disk {
++      return Err(Refused::Disk);
++   }
++   if out.over || matches!(done, Err(FetchError::TooLarge { .. })) {
++      return Err(Refused::TooLarge);
++   }
++   done.map_err(|err| {
++      match err {
++         FetchError::Status { status, .. } => {
++            log::warn!("save: Discord's file server answered {status}");
++         },
++         _ => log::warn!("save: a file could not be downloaded"),
++      }
++      Refused::Failed
++   })?;
++   *left -= out.len;
++   Ok((out.sum.finalize(), out.len))
++}
++
++fn described(name: &str, (sum, len): (u32, u32)) -> Vec<u8> {
++   const STORED_SINCE_2_0: [u8; 2] = [20, 0];
++   const NAMES_ARE_UTF_8: [u8; 2] = [0, 8];
++   const STORED: [u8; 2] = [0, 0];
++   const MIDNIGHT: [u8; 2] = [0, 0];
++   const FIRST_OF_1980: [u8; 2] = [0x21, 0];
++   let name_len = u16::try_from(name.len()).unwrap_or(0);
++   let mut out = [
++      STORED_SINCE_2_0,
++      NAMES_ARE_UTF_8,
++      STORED,
++      MIDNIGHT,
++      FIRST_OF_1980,
++   ]
++   .concat();
++   for word in [sum, len, len] {
++      out.extend(word.to_le_bytes());
++   }
++   out.extend(name_len.to_le_bytes());
++   out.extend([0; 2]);
++   out
++}
++
++fn zip(files: &[Attached], desk: &impl Desk, out: &mut File) -> Result<usize, Refused> {
++   let word = |at: u64| u32::try_from(at).map_err(|_| Refused::TooLarge);
++   let mut left = MAX_SAVE;
++   let mut used = HashSet::new();
++   let mut directory = Vec::new();
++   let mut count = 0_u16;
++   let mut why = Refused::Failed;
++   for file in files {
++      let name = numbered(&file.name, &mut used);
++      let start = out.stream_position()?;
++      let header = |of| {
++         [
++            b"PK\x03\x04".as_slice(),
++            &described(&name, of),
++            name.as_bytes(),
++         ]
++         .concat()
++      };
++      out.write_all(&header((0, 0)))?;
++      let (sum, len) = match fetched(desk, &file.url, &mut left, &mut *out) {
++         Ok(of) => of,
++         Err(Refused::Disk) => return Err(Refused::Disk),
++         Err(refused) => {
++            why = refused;
++            out.set_len(start)?;
++            out.seek(SeekFrom::Start(start))?;
++            continue;
++         },
++      };
++      let of = (sum, word(len)?);
++      out.seek(SeekFrom::Start(start))?;
++      out.write_all(&header(of))?;
++      out.seek(SeekFrom::End(0))?;
++      directory.extend([b"PK\x01\x02".as_slice(), &[20, 0], &described(&name, of)].concat());
++      directory.extend([0; 10]);
++      directory.extend(word(start)?.to_le_bytes());
++      directory.extend(name.as_bytes());
++      count = count.checked_add(1).ok_or(Refused::TooLarge)?;
++   }
++   if count == 0 {
++      return Err(why);
++   }
++   let start = word(out.stream_position()?)?;
++   out.write_all(&directory)?;
++   let mut end = b"PK\x05\x06\0\0\0\0".to_vec();
++   end.extend(count.to_le_bytes());
++   end.extend(count.to_le_bytes());
++   end.extend(word(directory.len() as u64)?.to_le_bytes());
++   end.extend(start.to_le_bytes());
++   end.extend([0; 2]);
++   out.write_all(&end)?;
++   Ok(files.len() - usize::from(count))
++}
++
++#[cfg_attr(not(windows), allow(dead_code, reason = "only Windows marks files"))]
++fn no_room(err: &io::Error, streams: Option<bool>) -> bool {
++   const ERROR_INVALID_NAME: i32 = 123;
++   streams.map_or_else(
++      || err.raw_os_error() == Some(ERROR_INVALID_NAME),
++      |streams| !streams,
++   )
++}
++
++#[cfg(windows)]
++fn keeps_streams(file: &File) -> Option<bool> {
++   use std::{
++      ffi::c_void,
++      os::windows::io::AsRawHandle as _,
++      ptr,
++   };
++
++   const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn GetVolumeInformationByHandleW(
++         file: *mut c_void,
++         name: *mut u16,
++         name_len: u32,
++         serial: *mut u32,
++         longest_name: *mut u32,
++         flags: *mut u32,
++         system: *mut u16,
++         system_len: u32,
++      ) -> i32;
++   }
++
++   let mut flags = 0;
++   // SAFETY: `file` is open for the whole call, `flags` is the only output
++   // asked for, and the others may be null.
++   let known = unsafe {
++      GetVolumeInformationByHandleW(
++         file.as_raw_handle(),
++         ptr::null_mut(),
++         0,
++         ptr::null_mut(),
++         ptr::null_mut(),
++         &raw mut flags,
++         ptr::null_mut(),
++         0,
++      )
++   };
++   (known != 0).then_some(flags & FILE_NAMED_STREAMS != 0)
++}
++
++#[cfg(windows)]
++fn mark(path: &Path, file: &File) -> Mark {
++   let mut stream = path.as_os_str().to_owned();
++   stream.push(":Zone.Identifier");
++   match fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
++      Ok(()) => Mark::Kept,
++      Err(err) if no_room(&err, keeps_streams(file)) => Mark::NoRoom,
++      Err(_) => Mark::Failed,
++   }
++}
++
++#[cfg(not(windows))]
++const fn mark(_path: &Path, _file: &File) -> Mark {
++   Mark::Kept
++}
++
++#[cfg(windows)]
++fn move_new(from: &Path, to: &Path) -> io::Result<()> {
++   use std::os::windows::ffi::OsStrExt as _;
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
++   }
++
++   let folder = to.parent().and_then(|folder| fs::canonicalize(folder).ok());
++   let wide = |path: &Path| {
++      folder
++         .as_deref()
++         .zip(path.file_name())
++         .map_or_else(|| path.to_owned(), |(folder, name)| folder.join(name))
++         .as_os_str()
++         .encode_wide()
++         .chain([0])
++         .collect::<Vec<_>>()
++   };
++   let (from, to) = (wide(from), wide(to));
++   // SAFETY: both names end in a NUL and live through the call. Without flags
++   // it fails where a file already is.
++   if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
++      return Err(io::Error::last_os_error());
++   }
++   Ok(())
++}
++
++#[cfg(not(windows))]
++fn move_new(from: &Path, to: &Path) -> io::Result<()> {
++   fs::hard_link(from, to)?;
++   fs::remove_file(from)
++}
++
++fn place<T>(
++   picked: &Picked,
++   desk: &impl Desk,
++   write: impl FnOnce(&mut File) -> Result<T, Refused>,
++) -> Result<(T, bool), Refused> {
++   static TOLD: AtomicBool = AtomicBool::new(false);
++
++   let path = picked.path.as_path();
++   let plain = path
++      .file_name()
++      .is_some_and(|name| !name.to_string_lossy().contains(':'));
++   if !path.is_absolute() || !plain {
++      return Err(Refused::Failed);
++   }
++   if !picked.replace && path.exists() {
++      return Err(Refused::Exists);
++   }
++   let now = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
++   let part = path.with_file_name(format!("plumecord-{}.part", now.as_nanos()));
++   let mut file = File::options().write(true).create_new(true).open(&part)?;
++   let marked = match desk.mark(&part, &file) {
++      Mark::Kept => Ok(true),
++      Mark::NoRoom => {
++         if !TOLD.swap(true, Ordering::Relaxed) {
++            log::info!("save: this drive keeps no download mark, saved without it, told once");
++         }
++         Ok(false)
++      },
++      Mark::Failed => Err(Refused::Disk),
++   };
++   let done = marked.and_then(|marked| {
++      let done = write(&mut file)?;
++      file.sync_all()?;
++      Ok((done, marked))
++   });
++   drop(file);
++   let done = done.and_then(|done| {
++      if picked.replace {
++         fs::rename(&part, path)?;
++      } else {
++         move_new(&part, path)?;
++      }
++      Ok(done)
++   });
++   if done.is_err() && fs::remove_file(&part).is_err() {
++      log::warn!("save: an unfinished file could not be removed");
++   }
++   done
++}
++
++fn put(
++   desk: &impl Desk,
++   suggested: &str,
++   of: usize,
++   shown: bool,
++   fill: impl FnOnce(&mut File) -> Result<usize, Refused>,
++) -> Result<Option<Saved>, Refused> {
+    let Some(picked) = desk.pick(suggested)? else {
+       return Ok(None);
+    };
+    let (missing, marked) = place(&picked, desk, fill)?;
++   if shown {
++      desk.show(&picked.path);
++   }
+    let name = picked.path.file_name().unwrap_or_default();
+    Ok(Some(Saved {
+       name: name.to_string_lossy().into_owned(),
+@@ -23,10 +726,106 @@ fn save_bytes(name: &str, bytes: &[u8], desk: &impl Desk) -> Result<Option<Saved
+    })
+ }
+ 
+-      return put(desk, &format!("message-{id}{day}.txt"), 1, |file| {
+-         put(desk, &file.name, 1, |out| {
++fn save_file(name: &str, url: &str, desk: &impl Desk) -> Result<Option<Saved>, Refused> {
++   put(desk, name, 1, false, |out| {
++      fetched(desk, url, &mut MAX_SAVE.clone(), out)?;
++      Ok(0)
++   })
++}
++
++fn save(saving: Saving, message: &Json, desk: &impl Desk) -> Result<Option<Saved>, Refused> {
++   let id = id_of(message)?;
++   if matches!(saving, Saving::Message | Saving::MessageShown) {
++      let day = sent(message).map_or_else(String::new, |(day, _)| format!("-{day}"));
++      let text = message_text(message);
++      let shown = saving == Saving::MessageShown;
++      return put(desk, &format!("message-{id}{day}.txt"), 1, shown, |file| {
++         file.write_all(text.as_bytes())?;
++         Ok(0)
++      });
++   }
++   let files = attached(message, saving).ok_or(Refused::Failed)?;
++   let all = attached(message, Saving::Files).map_or(0, |all| all.len());
++   let total = files
++      .iter()
++      .fold(0_u64, |total, file| total.saturating_add(file.size));
++   if total > MAX_SAVE || files.iter().any(|file| file.size > MAX_FILE) {
++      return Err(Refused::TooLarge);
++   }
++   let saved = match files.as_slice() {
++      [] if saving == Saving::Media => Err(Refused::NoMedia),
++      [] => Err(Refused::Failed),
++      [file] => save_file(&file.name, &file.url, desk),
++      files => {
+          put(desk, &format!("attachments-{id}.zip"), files.len(), false, |out| {
++            zip(files, desk, out)
++         })
++      },
++   }?;
++   Ok(saved.map(|saved| {
++      Saved {
++         left: all - files.len(),
++         ..saved
++      }
++   }))
++}
++
+ fn told(saving: Option<Saving>, saved: Result<Option<Saved>, Refused>) -> Option<String> {
++   match saved {
++      Ok(saved) => {
++         let Saved {
++            name,
++            missing,
++            of,
++            left,
++            marked,
++         } = saved?;
++         log::info!("save: wrote a file, {missing} of {of} missing");
++         let missing = match missing {
++            0 => String::new(),
++            1 => format!(", 1 of {of} files is missing"),
++            _ => format!(", {missing} of {of} files are missing"),
++         };
++         let left = match left {
++            0 => String::new(),
++            1 => ", 1 other file left out".to_owned(),
++            _ => format!(", {left} other files left out"),
++         };
++         let unmarked = if marked {
++            ""
++         } else {
++            ". This drive can't mark it as a download, so Windows won't warn before it opens"
++         };
++         Some(format!("Saved {name}{missing}{left}{unmarked}"))
++      },
++      Err(refused) => {
++         log::warn!("save: refused, {refused:?}");
++         Some(refused.text(saving).to_owned())
++      },
++   }
++}
++
++static BUSY: AtomicBool = AtomicBool::new(false);
++static PRESSED: Mutex<Option<String>> = Mutex::new(None);
++
++fn pressed() -> MutexGuard<'static, Option<String>> {
++   PRESSED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++struct Busy;
++
++impl Drop for Busy {
++   fn drop(&mut self) {
++      BUSY.store(false, Ordering::Release);
++   }
++}
++
++#[must_use]
++pub fn busy() -> bool {
++   BUSY.load(Ordering::Acquire)
++}
++
++pub(crate) fn start(saving: Saving, message: &str) {
+    let message = serde_json::from_str::<Json>(message).unwrap_or(Json::Null);
+    run(Some(saving), move |platform| {
+       save(saving, &message, &platform)
+@@ -37,15 +836,884 @@ pub(crate) fn start_bytes(name: String, bytes: Vec<u8>) {
+    run(None, move |platform| save_bytes(&name, &bytes, &platform));
+ }
+ 
++pub fn start_link(url: &str, failed: impl FnOnce(&str) + Send + 'static) -> bool {
++   let (Some(platform), Some(name)) = (crate::platform(), download_name(url)) else {
++      return false;
++   };
++   if BUSY.swap(true, Ordering::AcqRel) {
++      return pressed().as_deref() == Some(url);
++   }
++   let busy = Busy;
++   let url = url.to_owned();
++   *pressed() = Some(url.clone());
++   std::thread::Builder::new()
++      .name("plumecord-save".to_owned())
++      .spawn(move || {
++         let _busy = busy;
++         let saved = save_file(&name, &url, &platform);
++         *pressed() = None;
++         match saved {
++            Err(refused) => {
++               log::warn!("save: a pressed file was not saved, {refused:?}");
++               failed(&url);
++            },
++            saved => {
++               if let Some(toast) = told(None, saved) {
++                  platform.toast(&toast);
++               }
++            },
++         }
++      })
++      .is_ok()
++}
++
+ fn run(
+    saving: Option<Saving>,
+    save: impl FnOnce(&'static dyn Platform) -> Result<Option<Saved>, Refused> + Send + 'static,
+ ) {
++   let Some(platform) = crate::platform() else {
++      return;
++   };
++   if BUSY.swap(true, Ordering::AcqRel) {
++      platform.toast("Another save is not finished yet");
++      return;
++   }
++   let busy = Busy;
++   let spawned = std::thread::Builder::new()
++      .name("plumecord-save".to_owned())
++      .spawn(move || {
++         let _busy = busy;
+          if let Some(toast) = told(saving, save(platform)) {
++            platform.toast(&toast);
++         }
++      });
++   if spawned.is_err() {
++      platform.toast(Refused::Failed.text(saving));
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      cell::RefCell,
++      sync::{
++         Mutex,
++         PoisonError,
++      },
++   };
++
++   use serde_json::json;
++
++   use super::*;
++
++   const CDN: &str = "https://cdn.discordapp.com/attachments/1";
++
++   struct Fake {
++      picked:    Option<PathBuf>,
++      replace:   bool,
++      marks:     Option<Mark>,
++      body:      Vec<u8>,
++      suggested: RefCell<Vec<String>>,
++      asked:     RefCell<Vec<String>>,
++      shown:     RefCell<Vec<PathBuf>>,
++   }
++
++   impl Desk for Fake {
++      fn pick(&self, suggested: &str) -> Result<Option<Picked>, Refused> {
++         self.suggested.borrow_mut().push(suggested.to_owned());
++         Ok(self.picked.clone().map(|path| {
++            Picked {
++               path,
++               replace: self.replace,
++            }
++         }))
++      }
++
++      fn mark(&self, path: &Path, file: &File) -> Mark {
++         self.marks.unwrap_or_else(|| mark(path, file))
++      }
++
++      fn show(&self, path: &Path) {
++         self.shown.borrow_mut().push(path.to_owned());
++      }
++
++      fn download(&self, url: &str, _limit: u64, out: &mut dyn Write) -> Result<(), FetchError> {
++         self.asked.borrow_mut().push(url.to_owned());
++         if url.ends_with("gone.png") {
++            return Err(FetchError::Status {
++               url:    url.to_owned(),
++               status: 404,
++            });
++         }
++         out.write_all(&self.body).map_err(|err| {
++            FetchError::Platform {
++               url:     url.to_owned(),
++               message: err.to_string(),
++            }
++         })
++      }
++   }
++
++   fn fake(picked: Option<PathBuf>) -> Fake {
++      Fake {
++         picked,
++         replace: false,
++         marks: None,
++         body: b"bytes".to_vec(),
++         suggested: RefCell::default(),
++         asked: RefCell::default(),
++         shown: RefCell::default(),
++      }
++   }
++
++   fn whole(name: &str, of: usize) -> Saved {
++      Saved {
++         name: name.to_owned(),
++         missing: 0,
++         of,
++         left: 0,
++         marked: true,
++      }
++   }
++
++   #[cfg(windows)]
++   fn marked(path: &Path) -> bool {
++      let mut stream = path.as_os_str().to_owned();
++      stream.push(":Zone.Identifier");
++      fs::read_to_string(stream).is_ok_and(|mark| mark == "[ZoneTransfer]\r\nZoneId=3\r\n")
++   }
++
++   fn keep_logs() -> impl Fn() -> String {
++      static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
++
++      struct Keep;
++      impl log::Log for Keep {
++         fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
++            true
++         }
++
++         fn log(&self, record: &log::Record<'_>) {
++            let line = record.args().to_string();
++            LOGGED
++               .lock()
++               .unwrap_or_else(PoisonError::into_inner)
++               .push(line);
++         }
++
++         fn flush(&self) {}
++      }
++
++      let _ = log::set_logger(&Keep);
++      log::set_max_level(log::LevelFilter::Trace);
++      || {
++         LOGGED
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .join("\n")
++      }
++   }
++
++   struct Dir(PathBuf);
++
++   impl Dir {
++      fn new(test: &str) -> Self {
++         let dir = std::env::temp_dir().join(format!("plumecord-{test}-{}", std::process::id()));
++         let _ = fs::remove_dir_all(&dir);
++         fs::create_dir(&dir).unwrap();
++         Self(dir)
++      }
++
++      fn names(&self) -> Vec<String> {
++         let mut names = fs::read_dir(&self.0)
++            .unwrap()
++            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
++            .collect::<Vec<_>>();
++         names.sort();
++         names
++      }
++   }
++
++   impl Drop for Dir {
++      fn drop(&mut self) {
++         let _ = fs::remove_dir_all(&self.0);
++      }
++   }
++
++   fn message(names: &[&str]) -> Json {
++      let files = names
++         .iter()
++         .enumerate()
++         .map(|(id, name)| {
++            json!({ "id": id.to_string(), "filename": name, "size": 5, "url": format!("{CDN}/{id}/{name}") })
++         })
++         .collect::<Vec<_>>();
++      json!({
++         "id": "42",
++         "content": "hello\nthere",
++         "timestamp": "2026-12-22T14:03:05.123000+00:00",
++         "author": { "username": "someone", "discriminator": "0" },
++         "attachments": files,
++      })
++   }
++
++   fn unzipped(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
++      let short =
++         |at: usize| usize::from(u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
++      let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
++      let long = |at: usize| usize::try_from(word(at)).unwrap();
++      let end = bytes.len() - 22;
++      assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
++      let mut at = long(end + 16);
++      assert_eq!(at + long(end + 12), end);
++      let mut files = Vec::new();
++      for _ in 0..short(end + 10) {
++         assert_eq!(&bytes[at..at + 4], b"PK\x01\x02");
++         let (len, name_len, local) = (long(at + 24), short(at + 28), long(at + 42));
++         let name = String::from_utf8(bytes[at + 46..at + 46 + name_len].to_vec()).unwrap();
++         assert_eq!(&bytes[local..local + 4], b"PK\x03\x04");
++         assert_eq!(bytes[local + 6..local + 26], bytes[at + 8..at + 28]);
++         assert_eq!(&bytes[local + 30..local + 30 + name_len], name.as_bytes());
++         let from = local + 30 + name_len;
++         let body = bytes[from..from + len].to_vec();
++         assert_eq!(crc32fast::hash(&body), word(at + 16));
++         files.push((name, body));
++         at += 46 + name_len;
++      }
++      assert_eq!(at, end);
++      files
++   }
++
++   #[test]
++   fn a_pressed_file_is_saved_and_a_picture_is_not() {
++      for (name, saved) in [
++         ("a%20b.zip", Some("a b.zip")),
++         ("setup.exe", Some("setup.exe")),
++         ("notes", Some("notes")),
++         ("clip.mkv", Some("clip.mkv")),
++         ("..%5C..%2Fx.exe", Some(".._.._x.exe")),
++         ("%2525APPDATA%2525.txt", Some("_25APPDATA_25.txt")),
++         ("CON.txt", Some("_CON.txt")),
++         ("photo.PNG", None),
++         ("clip.mp4", None),
++      ] {
++         let url = format!("{CDN}/2/{name}?ex=1&hm=2");
++         assert_eq!(download_name(&url).as_deref(), saved, "{name}");
++      }
++      assert_eq!(
++         download_name("https://example.com/attachments/1/2/a.zip"),
++         None
++      );
++   }
++
++   #[test]
++   fn a_pressed_file_is_fetched_only_after_a_place_was_picked() {
++      let url = format!("{CDN}/2/a.zip?ex=1");
++      let cancelled = fake(None);
++      assert_eq!(save_file("a.zip", &url, &cancelled), Ok(None));
++      assert_eq!(*cancelled.suggested.borrow(), ["a.zip"]);
++      assert!(cancelled.asked.borrow().is_empty());
++
++      let dir = Dir::new("pressed-file");
++      let picked = fake(Some(dir.0.join("mine.zip")));
++      assert_eq!(
++         save_file("a.zip", &url, &picked),
++         Ok(Some(whole("mine.zip", 1)))
++      );
++      assert_eq!(*picked.asked.borrow(), [url]);
++      assert_eq!(fs::read(dir.0.join("mine.zip")).unwrap(), b"bytes");
++
++      let gone = fake(Some(dir.0.join("gone.zip")));
++      assert_eq!(
++         save_file("gone.png", &format!("{CDN}/2/gone.png"), &gone),
++         Err(Refused::Failed)
++      );
++      assert_eq!(dir.names(), ["mine.zip"], "nothing unfinished stays");
++   }
++
++   #[test]
++   fn hostile_names_are_sanitised() {
++      for (name, clean) in [
++         ("image.png", "image.png"),
++         ("東京 ü.png", "東京 ü.png"),
++         ("CON.png", "_CON.png"),
++         ("con", "_con"),
++         ("nul .txt", "_nul .txt"),
++         ("LPT1.tar.gz", "_LPT1.tar.gz"),
++         ("com¹.log", "_com¹.log"),
++         ("COM12.webm", "COM12.webm"),
++         ("a:b.jpg", "a_b.jpg"),
++         ("a.txt:Zone.Identifier", "a.txt_Zone.Identifier"),
++         ("..\\x.exe", ".._x.exe"),
++         ("../../x.exe", ".._.._x.exe"),
++         ("C:\\Windows\\x.dll", "C__Windows_x.dll"),
++         ("%APPDATA%x.exe", "_APPDATA_x.exe"),
++         ("x. ", "x"),
++         ("x...", "x"),
++         ("a\0b\u{7}c.png", "a_b_c.png"),
++         ("photo\u{202e}gnp.exe", "photo_gnp.exe"),
++         ("a\u{200b}b\u{2066}.png", "a_b_.png"),
++         (
++            "cute.png                                .exe",
++            "cute.png .exe",
++         ),
++         ("line\r\nbreak.png", "line break.png"),
++         ("..", "file"),
++         ("", "file"),
++         (" ", "file"),
++      ] {
++         assert_eq!(clean_name(name), clean, "{name:?}");
++      }
++      let long = clean_name(&format!("{}.png", "x".repeat(300)));
++      assert_eq!(
++         (long.chars().count(), long.ends_with("x.png")),
++         (MAX_NAME, true)
++      );
++      assert_eq!(clean_name(&"é".repeat(300)).chars().count(), MAX_NAME);
++      assert_eq!(
++         clean_name(&format!("a.{}", "b".repeat(300)))
++            .chars()
++            .count(),
++         MAX_NAME
++      );
++   }
++
++   #[test]
++   fn duplicate_names_are_numbered() {
++      let mut used = HashSet::new();
++      let names = [
++         "image.png",
++         "IMAGE.png",
++         "image.png",
++         "image (2).png",
++         "none",
++         "none",
++      ]
++      .map(|name| numbered(&clean_name(name), &mut used));
++      assert_eq!(names, [
++         "image.png",
++         "IMAGE (2).png",
++         "image (3).png",
++         "image (2) (2).png",
++         "none",
++         "none (2)"
++      ]);
++   }
++
++   #[test]
++   fn nothing_is_written_without_a_picked_path() {
++      for saving in [Saving::Message, Saving::Media, Saving::Files] {
++         let desk = fake(None);
++         assert_eq!(save(saving, &message(&["a.png", "b.png"]), &desk), Ok(None));
++         assert_eq!(desk.suggested.borrow().len(), 1);
++         assert!(
++            desk.asked.borrow().is_empty(),
++            "a cancelled dialog downloads nothing"
++         );
++      }
++      for odd in ["relative.txt", "a.txt:stream"] {
++         let dir = Dir::new("odd");
++         let path = if odd.contains(':') {
++            dir.0.join(odd)
++         } else {
++            odd.into()
++         };
++         let desk = fake(Some(path));
++         assert_eq!(
++            save(Saving::Message, &message(&[]), &desk),
++            Err(Refused::Failed)
++         );
++         assert!(dir.names().is_empty() && !Path::new(odd).exists());
++      }
++   }
++
++   #[test]
++   fn one_file_is_saved_as_itself() {
++      let dir = Dir::new("one");
++      let path = dir.0.join("mine.png");
++      let desk = fake(Some(path.clone()));
++      let saved = save(Saving::Media, &message(&["CON.png", "notes.txt"]), &desk);
++      let left = Saved {
++         left: 1,
++         ..whole("mine.png", 1)
++      };
++      assert_eq!(saved, Ok(Some(left)));
++      assert_eq!(*desk.suggested.borrow(), ["_CON.png"]);
++      assert_eq!(*desk.asked.borrow(), [format!("{CDN}/0/CON.png")]);
++      assert_eq!(fs::read(path).unwrap(), b"bytes");
++      assert_eq!(dir.names(), ["mine.png"]);
++   }
++
++   #[test]
++   fn several_files_are_one_zip() {
++      let dir = Dir::new("zip");
++      let path = dir.0.join("all.zip");
++      let desk = fake(Some(path.clone()));
++      let names = ["image.png", "image.png", "..\\ü.exe"];
++      save(Saving::Files, &message(&names), &desk).unwrap();
++      assert_eq!(*desk.suggested.borrow(), ["attachments-42.zip"]);
++      let bytes = b"bytes".to_vec();
++      assert_eq!(unzipped(&fs::read(path).unwrap()), [
++         ("image.png".to_owned(), bytes.clone()),
++         ("image (2).png".to_owned(), bytes.clone()),
++         (".._ü.exe".to_owned(), bytes),
++      ]);
++      assert_eq!(dir.names(), ["all.zip"]);
++   }
++
++   #[test]
++   fn files_that_fail_are_left_out_and_counted() {
++      let dir = Dir::new("partial");
++      let path = dir.0.join("all.zip");
++      let desk = fake(Some(path.clone()));
++      let names = ["a.png", "gone.png", "b.png", "gone.png"];
++      let saved = save(Saving::Media, &message(&names), &desk).unwrap();
++      let bytes = b"bytes".to_vec();
++      assert_eq!(unzipped(&fs::read(path).unwrap()), [
++         ("a.png".to_owned(), bytes.clone()),
++         ("b.png".to_owned(), bytes),
++      ]);
+       let toast = told(Some(Saving::Media), Ok(saved)).unwrap();
++      assert_eq!(toast, "Saved all.zip, 2 of 4 files are missing");
++      let one = save(Saving::Media, &message(&names[..3]), &Fake {
++         replace: true,
++         ..desk
++      });
+       let toast = told(Some(Saving::Media), one).unwrap();
++      assert_eq!(toast, "Saved all.zip, 1 of 3 files is missing");
++   }
++
++   #[test]
++   fn files_that_are_no_media_are_named_as_left_out() {
++      let dir = Dir::new("left");
++      let path = dir.0.join("a.png");
++      let toast = |saving, names: &[&str]| {
++         let desk = Fake {
++            replace: true,
++            ..fake(Some(path.clone()))
++         };
++         told(Some(saving), save(saving, &message(names), &desk)).unwrap()
++      };
++      assert_eq!(
++         toast(Saving::Media, &["a.png", "b.pdf"]),
++         "Saved a.png, 1 other file left out"
++      );
++      assert_eq!(
++         toast(Saving::Media, &["a.png", "gone.png", "b.pdf", "c.txt"]),
++         "Saved a.png, 1 of 2 files is missing, 2 other files left out"
++      );
++      assert_eq!(toast(Saving::Files, &["a.png", "b.pdf"]), "Saved a.png");
++   }
++
++   #[test]
++   fn nothing_stays_when_every_download_fails() {
++      let dir = Dir::new("failed");
++      let desk = fake(Some(dir.0.join("all.zip")));
++      for names in [&["gone.png"][..], &["gone.png", "gone.png"]] {
++         let failed = save(Saving::Media, &message(names), &desk);
++         assert_eq!(failed, Err(Refused::Failed));
++         assert_eq!(dir.names(), Vec::<String>::new());
++      }
++   }
++
++   #[test]
++   fn a_disk_that_fails_stops_the_save() {
++      struct Full;
++      impl Write for Full {
++         fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
++            Err(io::Error::other("full"))
++         }
++
++         fn flush(&mut self) -> io::Result<()> {
++            Ok(())
++         }
++      }
++
++      let refused = fetched(&fake(None), CDN, &mut 99, Full);
++      assert_eq!(refused.err(), Some(Refused::Disk));
++   }
++
++   #[test]
++   fn a_file_the_user_agreed_to_replace_is_swapped_at_the_end() {
++      let dir = Dir::new("swap");
++      let path = dir.0.join("mine.png");
++      fs::write(&path, "older").unwrap();
++      let desk = Fake {
++         replace: true,
++         ..fake(Some(path.clone()))
++      };
++      let failed = save(Saving::Media, &message(&["gone.png"]), &desk);
++      assert_eq!(failed, Err(Refused::Failed));
++      assert_eq!(fs::read(&path).unwrap(), b"older");
++      assert_eq!(dir.names(), ["mine.png"]);
++
++      let picked = Picked {
++         path:    path.clone(),
++         replace: true,
++      };
++      place(&picked, &desk, |file| {
++         file.write_all(b"half")?;
++         assert_eq!(fs::read(&path)?, b"older");
++         assert_eq!(dir.names().len(), 2);
++         Ok(())
++      })
++      .unwrap();
++      assert_eq!(fs::read(&path).unwrap(), b"half");
++
++      save(Saving::Media, &message(&["a.png"]), &desk).unwrap();
++      assert_eq!(fs::read(&path).unwrap(), b"bytes");
++      assert_eq!(dir.names(), ["mine.png"]);
++      #[cfg(windows)]
++      assert!(marked(&path));
++   }
++
++   #[test]
++   fn an_unfinished_file_never_has_the_picked_name() {
++      let dir = Dir::new("part");
++      let picked = Picked {
++         path:    dir.0.join("new.png"),
++         replace: false,
++      };
++      let desk = fake(None);
++      place(&picked, &desk, |file| {
++         file.write_all(b"half")?;
++         let names = dir.names();
++         assert!(names.len() == 1 && names[0].ends_with(".part"), "{names:?}");
++         Ok(())
++      })
++      .unwrap();
++      assert_eq!(dir.names(), ["new.png"]);
++      #[cfg(windows)]
++      assert!(marked(&picked.path));
++
++      let picked = Picked {
++         path:    dir.0.join("late.png"),
++         replace: false,
++      };
++      let late = place(&picked, &desk, |file| {
++         file.write_all(b"ours")?;
++         fs::write(&picked.path, "theirs")?;
++         Ok(())
++      });
++      assert_eq!(late.err(), Some(Refused::Exists));
++      assert_eq!(fs::read(&picked.path).unwrap(), b"theirs");
++      assert_eq!(dir.names(), ["late.png", "new.png"]);
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn long_paths_are_moved_too() {
++      let dir = Dir::new("long");
++      let folder = dir.0.join("f".repeat(120)).join("g".repeat(120));
++      fs::create_dir_all(&folder).unwrap();
++      let picked = Picked {
++         path:    folder.join("東京.png"),
++         replace: false,
++      };
++      assert!(picked.path.as_os_str().len() > 260);
++      place(&picked, &fake(None), |file| Ok(file.write_all(b"whole")?)).unwrap();
++      assert_eq!(fs::read(&picked.path).unwrap(), b"whole");
++   }
++
++   #[test]
++   fn hidden_parts_are_put_back_for_the_export() {
++      let whole = message(&["a.png"]);
++      let mut bare = whole.clone();
++      bare["attachments"] = json!([]);
++      bare["embeds"] = json!([{ "title": "still there" }]);
++      let kept = json!({
++         "attachments": whole["attachments"],
++         "embeds": [{ "title": "older" }],
++         "content": "never taken from there",
++      });
++      let text = |json: &str| message_text(&serde_json::from_str(json).unwrap());
++      let full = text(&completed(&bare.to_string(), &kept.to_string()));
++      assert!(full.contains("- a.png (") && full.contains("Title: still there"));
++      assert!(!full.contains("older") && !full.contains("never"));
++
++      let forward = |files: Json| json!([{ "message": { "content": "f", "attachments": files } }]);
++      bare["message_snapshots"] = forward(json!([]));
++      let kept = json!({ "message_snapshots": forward(whole["attachments"].clone()) });
++      let full = text(&completed(&bare.to_string(), &kept.to_string()));
++      assert_eq!(full.matches("- a.png (").count(), 1);
++      for broken in ["", "null", "[]", "{\"attachments\":5}"] {
++         assert_eq!(
++            text(&completed(&whole.to_string(), broken)),
++            message_text(&whole)
++         );
++      }
++   }
++
++   #[test]
++   fn a_drive_without_room_for_the_mark_saves_without_it() {
++      let logged = keep_logs();
++      let dir = Dir::new("fat");
++      let path = dir.0.join("a.png");
++      let desk = Fake {
++         marks: Some(Mark::NoRoom),
++         ..fake(Some(path.clone()))
++      };
++      let saved = save(Saving::Media, &message(&["a.png"]), &desk);
++      assert_eq!(
+          told(Some(Saving::Media), saved).unwrap(),
++         "Saved a.png. This drive can't mark it as a download, so Windows won't warn before it \
++          opens"
++      );
++      assert_eq!(fs::read(&path).unwrap(), b"bytes");
++      #[cfg(windows)]
++      assert!(!marked(&path));
++      let again = Fake {
++         picked: Some(dir.0.join("again.png")),
++         ..desk
++      };
++      save(Saving::Media, &message(&["a.png"]), &again).unwrap();
++      assert_eq!(logged().matches("keeps no download mark").count(), 1);
++
++      let desk = Fake {
++         marks: Some(Mark::Failed),
++         ..fake(Some(dir.0.join("b.png")))
++      };
++      let refused = save(Saving::Media, &message(&["b.png"]), &desk);
++      assert_eq!(refused, Err(Refused::Disk));
++      assert!(desk.asked.borrow().is_empty());
++      assert_eq!(dir.names(), ["a.png", "again.png"]);
++   }
++
++   #[test]
++   fn only_a_drive_without_streams_has_no_room_for_the_mark() {
++      let (name, denied) = (
++         io::Error::from_raw_os_error(123),
++         io::Error::from_raw_os_error(5),
++      );
++      for err in [&name, &denied] {
++         assert!(no_room(err, Some(false)));
++         assert!(!no_room(err, Some(true)));
++      }
++      assert!(no_room(&name, None) && !no_room(&denied, None));
++      #[cfg(windows)]
++      {
++         let dir = Dir::new("streams");
++         let file = File::create(dir.0.join("a")).unwrap();
++         assert_eq!(keeps_streams(&file), Some(true), "the test runs on NTFS");
++      }
++   }
++
++   #[test]
++   fn no_byte_link_or_name_reaches_a_log_or_error_toast() {
++      let logged = keep_logs();
++      let dir = Dir::new("quiet");
++      let mut desk = fake(Some(dir.0.join("mine.zip")));
++      desk.body = b"secretbytes".to_vec();
++      let toasts = [["gone.png", "gone.png"], ["secretname.png", "gone.png"]].map(|names| {
++         let saved = save(Saving::Files, &message(&names), &desk);
+          told(Some(Saving::Files), saved).unwrap()
++      });
++      assert_eq!(toasts, [
++         "Couldn't save the attachments",
++         "Saved mine.zip, 1 of 2 files is missing"
++      ]);
++      let logged = logged();
++      assert!(logged.contains("save: wrote a file") && logged.contains("answered 404"));
++      assert!(
++         !logged.contains("secret") && !logged.contains(CDN),
++         "{logged}"
++      );
++   }
++
++   #[test]
++   fn a_file_the_dialog_did_not_ask_about_is_kept() {
++      let dir = Dir::new("kept");
++      let path = dir.0.join("mine.txt");
++      fs::write(&path, "older").unwrap();
++      let desk = fake(Some(path.clone()));
++      assert_eq!(
++         save(Saving::Message, &message(&[]), &desk),
++         Err(Refused::Exists)
++      );
++      assert_eq!(
++         save(Saving::Media, &message(&["a.png"]), &desk),
++         Err(Refused::Exists)
++      );
++      assert!(desk.asked.borrow().is_empty());
++      assert_eq!(fs::read(path).unwrap(), b"older");
++   }
++
++   #[test]
++   fn the_mark_comes_before_the_first_byte() {
++      let dir = Dir::new("early");
++      let picked = Picked {
++         path:    dir.0.join("a.png"),
++         replace: false,
++      };
++      place(&picked, &fake(None), |file| {
++         assert_eq!(file.metadata()?.len(), 0);
++         #[cfg(windows)]
++         assert!(marked(&dir.0.join(&dir.names()[0])));
++         Ok(())
++      })
++      .unwrap();
++   }
++
++   #[test]
++   fn non_cdn_attachment_is_refused() {
++      let mut one = message(&["a.png", "b.png"]);
++      assert!(fits(Saving::Media, &one.to_string()));
++      for url in [
++         "https://example.com/attachments/1/2/a.png",
++         "http://cdn.discordapp.com/attachments/1/2/a.png",
++         "https://cdn.discordapp.com.example.com/attachments/1/2/a.png",
++         "https://cdn.discordapp.com@example.com/attachments/1/2/a.png",
++         "https://cdn.discordapp.com/icons/1/a.png",
++         "file:///C:/attachments/1/2/a.png",
++         "",
++      ] {
++         one["attachments"][1]["url"] = json!(url);
++         let desk = fake(Some(std::env::temp_dir().join("plumecord-never.zip")));
++         assert_eq!(
++            save(Saving::Media, &one, &desk),
++            Err(Refused::Failed),
++            "{url}"
++         );
++         assert!(desk.suggested.borrow().is_empty() && desk.asked.borrow().is_empty());
++         assert!(!fits(Saving::Media, &one.to_string()));
++      }
++   }
++
++   #[test]
++   fn oversized_attachment_stops_the_save() {
++      let mut large = message(&["a.png", "b.png", "c.png"]);
++      large["attachments"][1]["size"] = json!(MAX_FILE + 1);
++      let desk = fake(Some(std::env::temp_dir().join("plumecord-never.zip")));
++      assert_eq!(save(Saving::Media, &large, &desk), Err(Refused::TooLarge));
++      for at in 0..3 {
++         large["attachments"][at]["size"] = json!(MAX_FILE);
++      }
++      assert_eq!(save(Saving::Media, &large, &desk), Err(Refused::TooLarge));
++      large["attachments"][0]["size"] = json!(u64::MAX);
++      assert_eq!(save(Saving::Media, &large, &desk), Err(Refused::TooLarge));
++      assert!(desk.suggested.borrow().is_empty() && desk.asked.borrow().is_empty());
++   }
++
++   #[test]
++   fn a_download_past_its_cap_is_cut_off() {
++      let desk = fake(None);
++      let mut left = 5;
++      let mut out = Vec::new();
++      let sum = fetched(&desk, CDN, &mut left, &mut out).unwrap();
++      assert_eq!((left, sum.1, out.as_slice()), (0, 5, b"bytes".as_slice()));
++
++      let (mut left, mut out) = (4, Vec::new());
++      assert_eq!(
++         fetched(&desk, CDN, &mut left, &mut out).err(),
++         Some(Refused::TooLarge)
++      );
++      assert!(out.len() <= 4);
++   }
++
++   #[test]
++   fn only_media_without_the_file_type_switch() {
++      let names = |saving, files: &[&str]| {
++         attached(&message(files), saving)
++            .unwrap()
++            .into_iter()
++            .map(|file| file.name)
++            .collect::<Vec<_>>()
++      };
++      let files = ["a.PNG", "b.mp4", "c.exe", "d.svg", "e.png.exe", "png"];
++      assert_eq!(names(Saving::Media, &files), ["a.PNG", "b.mp4"]);
++      assert_eq!(names(Saving::Files, &files).len(), files.len());
++      let mut lying = message(&["c.exe"]);
++      lying["attachments"][0]["content_type"] = json!("image/png");
++      assert!(attached(&lying, Saving::Media).unwrap().is_empty());
++      assert!(fits(Saving::Media, &lying.to_string()));
++      assert!(fits(Saving::Files, &lying.to_string()));
++      assert!(fits(Saving::Message, &message(&[]).to_string()));
++      assert!(!fits(Saving::Files, &message(&[]).to_string()));
++      assert!(!fits(Saving::Message, "not json"));
++   }
++
++   #[test]
++   fn forwarded_files_are_saved_too() {
++      let mut forward = message(&[]);
++      forward["message_snapshots"] = json!([{ "message": message(&["a.png"]) }]);
++      assert_eq!(attached(&forward, Saving::Media).unwrap().len(), 1);
++   }
++
++   #[test]
++   fn message_text_matches_equicord_layout() {
++      let at = local("2026-12-22", "14:03:05");
++      let mut one = message(&["a.png"]);
++      one["embeds"] = json!([{ "title": "T", "description": "D", "url": "https://example.com" }]);
++      assert_eq!(
++         message_text(&one),
++         format!(
++            "[{at}] someone: hello\nthere\n  Attachments:\n    - a.png \
++             ({CDN}/0/a.png)\n  Embeds:\n    Title: T\n    Description: D\n    URL: \
++             https://example.com"
++         )
++      );
++      one = message(&[]);
++      one["author"]["discriminator"] = json!("1234");
++      one["message_snapshots"] = json!([{ "message": { "content": "older" } }]);
++      assert_eq!(
++         message_text(&one),
++         format!("[{at}] someone#1234: hello\nthere\n  Forwarded: older")
++      );
++   }
++
++   #[test]
++   fn times_are_the_ones_of_this_pc() {
++      for (day, time, seconds) in [
++         ("2026-12-22", "14:03:05", 1_797_948_185),
++         ("2024-02-29", "23:59:59", 1_709_251_199),
++         ("2026-01-01", "00:00:00", 1_767_225_600),
++      ] {
++         let offset = crate::markup::local_offset(seconds);
++         let minutes = |text: &str| {
++            text[..2].parse::<i64>().unwrap() * 60 + text[3..5].parse::<i64>().unwrap()
++         };
++         let shown = local(day, time);
++         let moved = (minutes(&shown[11..]) - minutes(time)).rem_euclid(24 * 60);
++         assert_eq!(moved, (offset / 60).rem_euclid(24 * 60), "{shown}");
++         if offset == 0 {
++            assert_eq!(shown, format!("{day} {time}"));
++         }
++      }
++      assert_eq!(local("0000-00-xx", "1"), "0000-00-xx 1");
++   }
++
++   #[test]
++   fn a_message_without_media_says_so() {
++      let desk = fake(None);
++      let refused = save(Saving::Media, &message(&["tool.exe"]), &desk);
++      assert_eq!(refused, Err(Refused::NoMedia));
++      assert!(desk.suggested.borrow().is_empty());
++   }
++
++   #[test]
++   fn only_an_export_that_asks_shows_its_folder() {
++      let dir = Dir::new("shown");
++      for (saving, shown) in [(Saving::Message, 0), (Saving::MessageShown, 1)] {
++         let path = dir.0.join(format!("{shown}.txt"));
++         let desk = fake(Some(path.clone()));
++         save(saving, &message(&[]), &desk).unwrap().unwrap();
++         assert_eq!(*desk.shown.borrow(), vec![path; shown]);
++      }
++   }
++
++   #[test]
++   fn the_message_file_is_named_by_id_and_date() {
++      let desk = fake(None);
++      let mut one = message(&[]);
++      save(Saving::Message, &one, &desk).unwrap();
++      one["timestamp"] = json!("../../../../x");
++      save(Saving::Message, &one, &desk).unwrap();
++      one["id"] = json!("../x");
++      assert_eq!(save(Saving::Message, &one, &desk), Err(Refused::Failed));
++      assert_eq!(*desk.suggested.borrow(), [
++         "message-42-2026-12-22.txt",
++         "message-42.txt"
++      ]);
++   }
+ 
+    #[test]
+    fn bytes_are_saved_under_a_cleaned_name() {
+@@ -63,3 +1731,4 @@ fn run(
+       let refused = told(None, Err(Refused::Failed));
+       assert_eq!(refused.as_deref(), Some("Couldn't save the file"));
+    }
++}
+diff --git a/crates/runtime/src/wasm/actions.rs b/crates/runtime/src/wasm/actions.rs
+index 31f5edc4..8b6e06ff 100644
+--- a/crates/runtime/src/wasm/actions.rs
++++ b/crates/runtime/src/wasm/actions.rs
+@@ -35,6 +35,7 @@ use crate::{
+    TapModifiers,
+    WasmAction,
+    WasmGifAction,
++   save::Saving,
+    WasmMediaAction,
+    wasm::{
+       Guest,
+@@ -52,13 +53,14 @@ use crate::{
+       imports::{
+          icon_uri,
+          next_id,
++         refuse_outside_keys,
+          owner,
+          refusal,
+       },
+       lock,
+       session::{
++         ASKED,
+          Session,
+-         off_thread,
+       },
+    },
+ };
+@@ -306,24 +308,7 @@ impl<T: Send> global_shortcuts::HostWithStore<T> for HasSelf<Guest> {
+    async fn record_shortcut(
+       accessor: &Accessor<T, Self>,
+    ) -> Result<Option<ui::Shortcut>, ui::UiError> {
+-      const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+-      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+-      let plugin = owner(accessor);
+-      // Armed before the first await, while the executor holds the plugin's
+-      // store, so `Session::close` (which takes the store first) either comes
+-      // after and cancels it, or came before and left no store to run this.
+-      let wait = platform
+-         .record_shortcut(&plugin.name, WAIT)
+-         .map_err(refusal)?;
+-      let recorded = off_thread(&plugin, wait).await.ok_or(ui::UiError::Failed)?;
+-      Ok(recorded.map(|shortcut| {
+-         ui::Shortcut {
+-            key:   shortcut.key.to_string(),
+-            ctrl:  shortcut.ctrl,
+-            shift: shortcut.shift,
+-            alt:   shortcut.alt,
+-         }
+-      }))
++      Err(refuse_outside_keys(&owner(accessor).name))
+    }
+ }
+ 
+@@ -347,7 +332,8 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
+       let platform = crate::platform()?;
+       let (tx, rx) = oneshot::channel();
+       // The platform waits on the user, so it waits on its own thread.
+-      std::thread::Builder::new()
++      ASKED.fetch_add(1, Ordering::AcqRel);
++      let spawned = std::thread::Builder::new()
+          .name("sunbird-wasm-choose".to_owned())
+          .spawn(move || {
+             let picked = platform
+@@ -356,8 +342,12 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
+                .ok()
+                .flatten();
+             let _ = tx.send(picked);
+-         })
+-         .ok()?;
++            ASKED.fetch_sub(1, Ordering::AcqRel);
++         });
++      if spawned.is_err() {
++         ASKED.fetch_sub(1, Ordering::AcqRel);
++         return None;
++      }
+       rx.await.ok().flatten()
+    }
+ }
+@@ -375,6 +365,23 @@ fn registered_in(registry: &Mutex<Vec<Registration>>, id: u64) -> Option<(Arc<Se
+       .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
+ }
+ 
++fn saving(session: &Session, tag: u32) -> Option<Saving> {
++   crate::platform()?.saves(&session.plugin.upgrade()?.shared.name, tag)
++}
++
++fn kept(session: &Session, message: &str) -> Option<String> {
++   let id = serde_json::from_str::<Json>(message).ok()?["id"]
++      .as_str()?
++      .parse::<u64>()
++      .ok()?;
++   let account = crate::account::current_user()?;
++   session
++      .plugin
++      .upgrade()?
++      .shared
++      .stored(&format!("keptMedia:{account}:{id}"))
++}
++
+ #[derive(Clone)]
+ struct Tap {
+    id:       u64,
+@@ -583,7 +590,7 @@ pub fn edited_clicked(message: u64) {
+       let Some(session) = session.upgrade() else {
+          continue;
+       };
+-      session.run(Box::new(move |accessor, instance| {
++      session.run("edited mark click", Box::new(move |accessor, instance| {
+          Box::pin(async move {
+             let Some(handler) = instance.edited.as_ref() else {
+                return Ok(());
+@@ -680,7 +687,7 @@ pub fn lens_changed(id: u64, zoom: f64, size: f64) {
+    let Some(session) = session.upgrade() else {
+       return;
+    };
+-   session.run(Box::new(move |accessor, instance| {
++   session.run("lens change", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+          let Some(handler) = instance.lens.as_ref() else {
+             return Ok(());
+@@ -700,9 +707,12 @@ fn lease_of(message: &str) -> Lease {
+ #[must_use]
+ pub fn asked(id: u64, message: &str) -> Option<bool> {
+    let (session, tag) = registered(id)?;
++   if let Some(saving) = saving(&session, tag) {
++      return Some(crate::save::fits(saving, message));
++   }
+    let lease = lease_of(message);
+    let root = lease.root();
+-   let shown = session.blocking("message action visibility", async |accessor, exports| {
++   let shown = session.blocking("message menu", async |accessor, exports| {
+       let Some(handler) = exports.ui.as_ref() else {
+          return Ok(false);
+       };
+@@ -740,7 +750,7 @@ const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
+ pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
+    let (session, tag) = registered(id)?;
+    let target = to_wit(target)?;
+-   session.blocking("menu action visibility", async |accessor, exports| {
++   session.blocking("menu", async |accessor, exports| {
+       let Some(handler) = exports.menu.as_ref() else {
+          return Ok(false);
+       };
+@@ -754,7 +764,7 @@ pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
+ pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceSpec>> {
+    let (session, tag) = registered(id)?;
+    let target = to_wit(target)?;
+-   let rows = session.blocking("menu children", async |accessor, exports| {
++   let rows = session.blocking("submenu", async |accessor, exports| {
+       let Some(handler) = exports.menu.as_ref() else {
+          return Ok(Vec::new());
+       };
+@@ -805,6 +815,15 @@ pub fn media_press(id: u64, message: &str) {
+ }
+ 
+ fn run_message_action(session: &Arc<Session>, tag: u32, child: Option<u32>, message: &str) {
++   if let Some(saving) = saving(session, tag) {
++      match kept(session, message).filter(|_| {
++         matches!(saving, Saving::Message | Saving::MessageShown)
++      }) {
++         Some(kept) => crate::save::start(saving, &crate::save::completed(message, &kept)),
++         None => crate::save::start(saving, message),
++      }
++      return;
++   }
+    let lease = lease_of(message);
+    session.run("message press", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+@@ -951,7 +970,7 @@ pub fn dm_section(expected_owner: Option<u64>, event: DmSectionEvent) {
+       return;
+    };
+    let event = dm_section_event_to_wit(event);
+-   session.run(Box::new(move |accessor, instance| {
++   session.run("DM section", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+          match instance.dm_list.as_ref() {
+             Some(handler) => handler.call_on_dm_section(accessor, event).await,
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 61b8b5af..397f5353 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -405,14 +405,14 @@ impl Drop for Writer {
+    }
+ }
+ 
+-impl Guest {
++impl Shared {
+    /// Runs `use_values` on the parsed file. A file that can't be read or
+    /// parsed is an error, so a write never replaces it.
+    fn with_stored<R>(
+       &self,
+       use_values: impl FnOnce(&mut Values) -> R,
+    ) -> Result<R, storage::StorageError> {
+-      let mut stored = lock(&self.plugin.stored);
++      let mut stored = lock(&self.stored);
+       let values = match stored.values.take() {
+          Some(values) => values,
+          None => self.read_stored()?,
+@@ -421,22 +421,35 @@ impl Guest {
+    }
+ 
+    fn read_stored(&self) -> Result<Values, storage::StorageError> {
+-      let bytes = match std::fs::read(&self.plugin.storage) {
++      let bytes = match crate::atomic_file::read(&self.storage) {
+          Ok(bytes) => bytes,
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+          Err(err) => {
+-            log::error!("[{}] storage: {err}", self.plugin.name);
++            log::error!("[{}] storage: {err}", self.name);
+             return Err(storage::StorageError::Disk);
+          },
+       };
+       let values = serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(&bytes);
+       let values = values.map_err(|err| {
+-         log::error!("[{}] storage is not JSON: {err}", self.plugin.name);
++         log::error!(
++            "[{}] storage is not JSON, {:?} error in line {}",
++            self.name,
++            err.classify(),
++            err.line()
++         );
+          storage::StorageError::BadJson
+       })?;
+       Ok(values.into_iter().map(|(key, value)| (key, value.into())).collect())
+    }
+ 
++   pub(crate) fn stored(&self, key: &str) -> Option<String> {
++      self
++         .with_stored(|values| values.get(key).map(|json| json.get().to_owned()))
++         .ok()?
++   }
++}
++
++impl Guest {
+    /// Marks the file changed for the writer, so the store never waits on
+    /// serializing or the disk. Reports a write that failed since the last
+    /// change.
+@@ -520,7 +533,6 @@ impl storage::Host for Guest {
+          return Ok(());
+       }
+       let value = RawValue::from_string(json).map_err(|_| storage::StorageError::BadJson)?;
+-      self.with_stored(|values| values.insert(key, value))?;
+       self.plugin.with_stored(|values| values.insert(key, value.into()))?;
+       self.write_behind()
+    }
+@@ -544,7 +556,7 @@ impl storage::Host for Guest {
+          );
+          return;
+       }
+-      if self.with_stored(|values| values.remove(&key).is_some()) == Ok(true)
++      if self.plugin.with_stored(|values| values.remove(&key).is_some()) == Ok(true)
+          && let Err(err) = self.write_behind()
+       {
+          log::error!("[{}] storage: {err:?}", self.plugin.name);
+@@ -4456,6 +4468,12 @@ impl ui::Host for Guest {
+             self.open_url(url.to_owned())
+          });
+       }
++      if let Some(address) = crate::own_urls::searched(&url, &self.plugin.name) {
++         return crate::platform()
++            .ok_or(ui::UiError::NotOnThisPlatform)?
++            .open_url(&address.ok_or(ui::UiError::Refused)?)
++            .map_err(refusal);
++      }
+       if !self.plugin.permissions.link(&url) {
+          return Err(ui::UiError::Refused);
+       }
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index c1c24449..1b860b3e 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2670,6 +2670,28 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "link opener",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         hookable(ix, links::link_opener(ix)?)
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "linked file check",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         links::attachment_check(ix).map(|site| format!("call {site:#x}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "message clock",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/links.rs b/crates/sigs/src/locate/links.rs
+new file mode 100644
+index 00000000..ea248f1c
+--- /dev/null
++++ b/crates/sigs/src/locate/links.rs
+@@ -0,0 +1,62 @@
++const REFUSED: &[u8] = b"refused to hand a link to the OS handler";
++const LAUNCHED: &[u8] = b"a link's opener thread didn't start";
++const OPEN_WORDS: usize = 5;
++const FILE_WARNING: &[u8] = b"an attachment link's download warning lost its window";
++pub fn link_opener(ix: &Index<'_>) -> Found<usize> {
++   let check = ix.literal(REFUSED).one("check of a link that leaves")?;
++   let open = ix
++      .literal(LAUNCHED)
++      .one("launch of a link")?
++      .callers()
++      .filter(|func| func.calls().first() == Some(&check.start) && func.callers().len() > 1)
++      .one("link opener")?;
++   words(ix, open.start, OPEN_WORDS)?;
++   Ok(open.start)
++}
++
++pub fn attachment_check(ix: &Index<'_>) -> Found<usize> {
++   const LINK: [u64; 2] = [0x8, 0x18];
++   let opens = ix.literal(FILE_WARNING).one("opening of a linked file")?;
++   let checks = ix.source(DOWNLOADS);
++   let body = insns(ix, &opens);
++   let calls = body
++      .iter()
++      .enumerate()
++      .filter_map(|(at, insn)| Some((at, ix.func(callee(insn)?).ok()?)))
++      .filter(|(_, func)| {
++         func
++            .calls()
++            .iter()
++            .any(|callee| checks.iter().any(|check| check.start == *callee))
++      })
++      .collect::<Vec<_>>();
++   let [(at, check)] = calls.as_slice() else {
++      return Err(format!("{} checks of a linked file, not 1", calls.len()));
++   };
++   words(ix, check.start, 0)?;
++   let stores = insns(ix, check)
++      .into_iter()
++      .filter(|insn| {
++         matches!(insn.mnemonic(), Mnemonic::Mov | Mnemonic::Movups)
++            && insn.op0_kind() == OpKind::Memory
++            && insn.memory_index() == Register::None
++            && !matches!(insn.memory_base(), Register::RBP | Register::RSP)
++      })
++      .map(|insn| (insn.memory_base(), insn.memory_displacement64()))
++      .collect::<Vec<_>>();
++   let whole = stores
++      .iter()
++      .filter(|(_, offset)| *offset == 0)
++      .any(|(out, _)| LINK.iter().all(|&offset| stores.contains(&(*out, offset))));
++   let read = body[at + 1..].iter().take(4).any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_size().size() == 1
++         && insn.immediate(1) == 0
++   });
++   if !whole || !read || body[*at].len() != 5 {
++      return Err("the check of a linked file answers in another way".to_owned());
++   }
++   usize::try_from(body[*at].ip()).map_err(|err| err.to_string())
++}
++
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 1511daab..9f70e661 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1024,6 +1024,11 @@ pub static AVATAR_CROP: Locator<locate::avatar_crop::AvatarCrop> =
+    Locator::new("avatar_crop::avatar_crop", |ix| {
+       locate::avatar_crop::avatar_crop(ix)
+    });
++pub static LINK_OPENER: Locator<usize> =
++   Locator::new("links::link_opener", |ix| locate::links::link_opener(ix));
++pub static ATTACHMENT_CHECK: Locator<usize> = Locator::new("links::attachment_check", |ix| {
++   locate::links::attachment_check(ix)
++});
+ pub static MESSAGE_CLOCK: Locator<locate::message_clock::MessageClock> =
+    Locator::new("message_clock::message_clock", |ix| {
+       locate::message_clock::message_clock(ix)
+@@ -1081,6 +1086,10 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &AVATAR_CROP,
+    #[cfg(windows)]
++   &LINK_OPENER,
++   #[cfg(windows)]
++   &ATTACHMENT_CHECK,
++   #[cfg(windows)]
+    &TYPING_LINE,
+    &MESSAGE_CLOCK,
+    #[cfg(windows)]
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index a2d08a31..4573031f 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -543,6 +543,33 @@ pub fn open_url(url: &str) -> Result<(), Error> {
+    Os::open(url)
+ }
+ 
++#[cfg(windows)]
++pub fn open_installed_apps() -> Result<(), Error> {
++   Os::open("ms-settings:appsfeatures")
++}
++
++pub fn show_in_folder(path: &std::path::Path) -> Result<(), Error> {
++   #[cfg(windows)]
++   {
++      use std::os::windows::process::CommandExt as _;
++
++      let text = path.display().to_string();
++      if path.is_absolute() && path.is_file() && !text.contains('"') {
++         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
++         return std::process::Command::new(std::path::Path::new(&root).join("explorer.exe"))
++            .raw_arg(format!("/select,\"{text}\""))
++            .spawn()
++            .map(drop)
++            .map_err(|err| Error::Platform {
++               message: format!("explorer did not start: {err}"),
++            });
++      }
++   }
++   Err(Error::Platform {
++      message: format!("no folder to show for {}", path.display()),
++   })
++}
++
+ type InApp = Box<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
+ 
+ static IN_APP: OnceLock<InApp> = OnceLock::new();
+diff --git a/crates/ui-desktop/src/linux.rs b/crates/ui-desktop/src/linux.rs
+index e50b776b..f8193e7c 100644
+--- a/crates/ui-desktop/src/linux.rs
++++ b/crates/ui-desktop/src/linux.rs
+@@ -437,7 +437,9 @@ impl DesktopHost for Host {
+       let mut kdialog = Command::new("kdialog");
+       kdialog.args(["--title", pick.title]);
+       if let Some(name) = save {
+-         zenity.arg("--save").arg(format!("--filename={name}"));
++         zenity
++            .args(["--save", "--confirm-overwrite"])
++            .arg(format!("--filename={name}"));
+          kdialog.arg("--getsavefilename").arg(format!("./{name}"));
+       } else {
+          kdialog.args(["--getopenfilename", "."]);
+diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
+index 5a3dd2c1..d78ce0dc 100644
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -374,6 +374,8 @@ unsafe extern "system" {
+ 
+ const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+ const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
++const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
++const OFN_NODEREFERENCELINKS: u32 = 0x0010_0000;
+ const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+ const OFN_EXPLORER: u32 = 0x0008_0000;
+ 
+@@ -910,6 +912,17 @@ fn shell_execute(target: &str) -> Result<(), Error> {
+    Ok(())
+ }
+ 
++const fn dialog_flags(saving: bool) -> u32 {
++   OFN_PATHMUSTEXIST
++      | OFN_NOCHANGEDIR
++      | OFN_EXPLORER
++      | if saving {
++         OFN_OVERWRITEPROMPT | OFN_NODEREFERENCELINKS
++      } else {
++         OFN_FILEMUSTEXIST
++      }
++}
++
+ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+    use std::os::windows::ffi::OsStringExt as _;
+ 
+@@ -944,7 +957,7 @@ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error>
+       n_max_file_title:    0,
+       lpstr_initial_dir:   ptr::null(),
+       lpstr_title:         title.as_ptr(),
+-      flags:               OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
++      flags:               dialog_flags(save.is_some()),
+       n_file_offset:       0,
+       n_file_extension:    0,
+       lpstr_def_ext:       def_ext.as_ptr(),
+@@ -961,7 +974,6 @@ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error>
+       if save.is_some() {
+          GetSaveFileNameW(&raw mut ofn)
+       } else {
+-         ofn.flags |= OFN_FILEMUSTEXIST;
+          GetOpenFileNameW(&raw mut ofn)
+       }
+    };
+@@ -1932,3 +1944,67 @@ mod toast {
+       })
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn the_tray_offers_developer_tools_only_with_the_debug_shell() {
++      let ids = |developer| {
++         menu(developer)
++            .into_iter()
++            .flatten()
++            .map(|(id, _)| id)
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(ids(false), [ID_OPEN_DISCORD, ID_SAFE_RESTART]);
++      assert_eq!(ids(true), [
++         ID_OPEN_DISCORD,
++         ID_SAFE_RESTART,
++         ID_OPEN_DEVTOOLS,
++         ID_COPY_URL,
++         ID_RELOAD_ALL,
++         ID_OPEN_PLUGINS
++      ]);
++   }
++
++   #[test]
++   fn a_long_link_still_makes_a_tag_of_its_own() {
++      let link = |message: u64| {
++         format!("https://discord.com/channels/1000000000000000001/1000000000000000002/{message}")
++      };
++      let (one, two) = (link(1_000_000_000_000_000_003), link(1_000_000_000_000_000_004));
++      assert!(one.len() > 64 && toast::short(&one).len() <= 64);
++      assert_ne!(toast::short(&one), toast::short(&two));
++      assert_eq!(toast::short("notice"), "notice");
++   }
++
++   #[test]
++   fn the_save_dialog_asks_before_a_file_is_replaced() {
++      assert_eq!(OFN_OVERWRITEPROMPT, 2);
++      assert_ne!(dialog_flags(true) & OFN_OVERWRITEPROMPT, 0);
++      assert_eq!(dialog_flags(true) & OFN_FILEMUSTEXIST, 0);
++      assert_eq!(dialog_flags(false) & OFN_OVERWRITEPROMPT, 0);
++      assert_ne!(dialog_flags(false) & OFN_FILEMUSTEXIST, 0);
++   }
++
++   #[test]
++   fn saving_over_a_shortcut_means_the_shortcut() {
++      assert_eq!(OFN_NODEREFERENCELINKS, 0x0010_0000);
++      assert_ne!(dialog_flags(true) & OFN_NODEREFERENCELINKS, 0);
++      assert_eq!(dialog_flags(false) & OFN_NODEREFERENCELINKS, 0);
++   }
++
++   #[test]
++   fn the_mark_fills_every_size_of_icon() {
++      for side in [16u16, 20, 24, 32, 40, 48, 64, 256] {
++         let pixels = mark::pixels(side);
++         let side = usize::from(side);
++         assert_eq!(pixels.len(), side * side);
++         assert_eq!(pixels[0], 0, "clear in the corner at {side}");
++         assert_eq!(pixels[side * 2 - 1], 0xFFF5_9E0B, "amber tip at {side}");
++         assert_eq!(pixels[side * side - 1], 0, "clear beside the quill at {side}");
++      }
++   }
++}

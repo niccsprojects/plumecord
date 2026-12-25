@@ -1,0 +1,1575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Name the devices that are logged in
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs           |   8 +
+ crates/runtime-desktop/src/context_menu.rs |   5 +
+ crates/runtime-desktop/src/device_row.rs   | 810 +++++++++++++++++++++
+ crates/runtime-desktop/src/headers.rs      |   5 +
+ crates/runtime-desktop/src/icons.rs        |   2 +-
+ crates/runtime-desktop/src/lib.rs          |   4 +
+ crates/runtime/src/devices.rs              |  56 ++
+ crates/runtime/src/lib.rs                  |   1 +
+ crates/sigs/src/fixed.rs                   |   7 +
+ crates/sigs/src/locate.rs                  |  14 +
+ crates/sigs/src/locate/device_row.rs       | 487 +++++++++++++
+ crates/sigs/src/locate/mosaic.rs           |   2 +-
+ crates/sigs/src/located.rs                 |   4 +
+ 13 files changed, 1403 insertions(+), 2 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/device_row.rs
+ create mode 100644 crates/runtime/src/devices.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 391ec374..6fc07751 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -3222,6 +3222,14 @@ impl App {
+       serde_json::from_str(&message?).ok()
+    }
+ 
++   pub fn show_device(&self, id: u64, os: &str, platform: &str, used: u64) {
++      phoenix_runtime::devices::show(id, phoenix_runtime::devices::Device {
++         os:       os.to_owned(),
++         platform: platform.to_owned(),
++         used:     Some(used),
++      });
++   }
++
+    /// What the plugin draws at `spot` for the thing with `id`, by priority,
+    /// once it has finished what drawing it started.
+    ///
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index f857d91c..2a259423 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -1005,6 +1005,11 @@ pub fn mana_name(icon: &str) -> Option<&'static str> {
+    ICON_NAMES.get()?.get(usize::from(id)).map(String::as_str)
+ }
+ 
++#[cfg(windows)]
++pub fn icon_name(id: u16) -> Option<&'static str> {
++   ICON_NAMES.get()?.get(usize::from(id)).map(String::as_str)
++}
++
+ pub fn own_icon(name: &str) -> Option<&'static str> {
+    ICON_NAMES
+       .get()?
+diff --git a/crates/runtime-desktop/src/device_row.rs b/crates/runtime-desktop/src/device_row.rs
+new file mode 100644
+index 00000000..b9c8499a
+--- /dev/null
++++ b/crates/runtime-desktop/src/device_row.rs
+@@ -0,0 +1,810 @@
++use std::{
++   cell::RefCell,
++   collections::HashMap,
++   ffi::c_void,
++   panic::{
++      AssertUnwindSafe,
++      catch_unwind,
++   },
++   rc::Rc,
++   sync::{
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::Duration,
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::{
++   Decoration,
++   Piece,
++   Rendered,
++   devices::{
++      self,
++      Device,
++   },
++};
++use phoenix_sigs::locate::device_row::{
++   self as layout,
++   DeviceRow,
++};
++use phoenix_themes::Color;
++
++use crate::{
++   accessories,
++   composer::buttons,
++   double_click,
++   drawn,
++   favorite_media,
++   gpui::{
++      self,
++      RawAnyElement,
++      RawDiv,
++      RcFnVtbl,
++      zoomed,
++   },
++   headers::SmolStr,
++   icons,
++   mana_theme,
++   modal,
++   told::Told,
++};
++
++type RowFn = unsafe extern "C" fn(usize, *const Session, usize, usize) -> usize;
++type TileFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
++type TextFn = unsafe extern "C" fn(usize, *const SmolStr) -> usize;
++type ChildFn = unsafe extern "C" fn(usize, usize) -> usize;
++type NewFn = unsafe extern "C" fn() -> usize;
++type LayFn = unsafe extern "C" fn(usize) -> usize;
++
++#[derive(Clone, Copy)]
++#[repr(C)]
++struct Text {
++   cap: usize,
++   ptr: *const u8,
++   len: usize,
++}
++
++impl Text {
++   const NONE: Self = Self {
++      cap: usize::MAX,
++      ptr: std::ptr::null(),
++      len: 0,
++   };
++
++   const fn lent(text: &str) -> Self {
++      Self {
++         cap: text.len(),
++         ptr: text.as_ptr(),
++         len: text.len(),
++      }
++   }
++
++   /// # Safety
++   ///
++   /// A live `String` of Discord's, or none.
++   unsafe fn read(&self) -> Option<&str> {
++      if self.cap == usize::MAX || self.ptr.is_null() || self.len > LONGEST {
++         return None;
++      }
++      // SAFETY: the caller's.
++      std::str::from_utf8(unsafe { std::slice::from_raw_parts(self.ptr, self.len) }).ok()
++   }
++}
++
++#[derive(Clone, Copy)]
++#[repr(C)]
++struct Session {
++   timed:  u8,
++   time:   u64,
++   id:     Text,
++   system: Text,
++   app:    Text,
++   place:  Text,
++   _kind:  u8,
++}
++
++const _: () = {
++   assert!(size_of::<Session>() == layout::SESSION);
++   assert!(std::mem::offset_of!(Session, timed) == layout::TIMED);
++   assert!(std::mem::offset_of!(Session, id) == layout::ID);
++   assert!(std::mem::offset_of!(Session, system) == layout::SYSTEM);
++   assert!(std::mem::offset_of!(Session, app) == layout::APP);
++   assert!(std::mem::offset_of!(Session, place) == layout::PLACE);
++};
++
++const SPOT: Decoration = Decoration::DeviceRow;
++const LONGEST: usize = 512;
++const MOMENTS: std::ops::Range<u64> = 1_400_000_000_000..2_500_000_000_000;
++const LONGEST_NAME: usize = 100;
++const TILE_PX: f32 = 48.0;
++const DOT_PX: f32 = 20.0;
++const APP_PX: f32 = 14.0;
++const POSITION_ABSOLUTE: u8 = 1;
++const ALIGN_CENTER: u8 = 4;
++const JUSTIFY_CENTER: u8 = 4;
++const CURSOR_ARROW: u8 = 0;
++const TOP: usize = 0;
++const LEFT: usize = 3;
++const TEXT_PX: [f32; 2] = [12.0, 16.0];
++const RADIUS_PX: f32 = 8.0;
++const GAP_PX: f32 = 8.0;
++const BADGE_PAD_PX: [f32; 2] = [1.0, 4.0];
++const BUTTON_PAD_PX: [f32; 2] = [3.0, 7.0];
++const BUTTON_PX: [f32; 2] = [60.0, 24.0];
++const CUT: &str = "M0 0H48V48H0ZM52 38A14 14 0 1 0 24 38A14 14 0 1 0 52 38Z";
++const LOOK: Duration = Duration::from_secs(2);
++const PRESSED: usize = 0;
++const CLOSED: usize = 1;
++
++struct Lay {
++   new:    NewFn,
++   flex:   LayFn,
++   center: LayFn,
++}
++
++static DRAW: OnceLock<RowFn> = OnceLock::new();
++static TILE: OnceLock<TileFn> = OnceLock::new();
++static DETAIL: OnceLock<TextFn> = OnceLock::new();
++static CHILD: OnceLock<ChildFn> = OnceLock::new();
++static LAY: OnceLock<Lay> = OnceLock::new();
++static LOOKS: LazyLock<Mutex<HashMap<u64, Option<Look>>>> = LazyLock::new(Mutex::default);
++static PRESSES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++static WATCHING: AtomicBool = AtomicBool::new(false);
++static RETRYING: AtomicBool = AtomicBool::new(false);
++static TOLD: Told = Told::new();
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++
++thread_local! {
++   static ROW: RefCell<Option<Rc<Row>>> = const { RefCell::new(None) };
++}
++
++struct Row {
++   id:    u64,
++   look:  Look,
++   place: Option<String>,
++   split: bool,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++struct Look {
++   tile:   Option<Tile>,
++   name:   Option<String>,
++   time:   Option<String>,
++   badge:  Option<String>,
++   button: Option<String>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Tile {
++   color: Option<u32>,
++   app:   &'static str,
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++   mutex.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::DEVICE_ROW.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("device rows: {err}, plugins change nothing there");
++         return;
++      },
++   };
++   if favorite_media::components().is_none()
++      || !icons::ready()
++      || !buttons::tooltips_ready()
++      || !gpui::supports_push_any()
++   {
++      log::warn!("device rows: nothing to draw in them with, plugins change nothing there");
++      return;
++   }
++   if hook(image, &found).is_some() {
++      log::info!("device rows: hooked the row @ {:#x}", found.row);
++   }
++}
++
++fn hook(image: &Image<'static>, found: &DeviceRow) -> Option<()> {
++   // SAFETY: runs from `prepare` before Discord's threads. The locator read
++   // each call and function with these arguments off the row.
++   unsafe {
++      let site = tile as *const () as usize;
++      let _ = TILE.set(crate::hook_call(image, found.tile, site, "device icon")?);
++      let site = detail as *const () as usize;
++      let _ = DETAIL.set(crate::hook_call(image, found.detail, site, "device time")?);
++      let site = title as *const () as usize;
++      let _ = CHILD.set(crate::hook_call(image, found.title, site, "device name")?);
++      let entry = row as *const () as usize;
++      let _ = DRAW.set(crate::hook(image, found.row, entry, "device rows: hook failed")?);
++      LAY.set(Lay {
++         new:    std::mem::transmute::<usize, NewFn>(found.new),
++         flex:   std::mem::transmute::<usize, LayFn>(found.flex),
++         center: std::mem::transmute::<usize, LayFn>(found.center),
++      })
++      .ok()
++   }
++}
++
++pub fn ready() -> bool {
++   LAY.get().is_some()
++}
++
++pub fn redecorate() {
++   lock(&LOOKS).clear();
++   accessories::invalidate_discord_windows();
++}
++
++fn look(id: u64, device: impl FnOnce() -> Device) -> Option<Look> {
++   if let Some(known) = lock(&LOOKS).get(&id) {
++      return known.clone();
++   }
++   devices::show(id, device());
++   let Some(drawn) = phoenix_runtime::wasm_try_decorate(SPOT, id) else {
++      try_again();
++      return None;
++   };
++   let look = read(&drawn, icons::register);
++   lock(&LOOKS).insert(id, look.clone());
++   look
++}
++
++fn try_again() {
++   const SOON: Duration = Duration::from_millis(100);
++   if RETRYING.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   let waiting = std::thread::Builder::new()
++      .name("plumecord-device-rows".to_owned())
++      .spawn(|| {
++         std::thread::sleep(SOON);
++         RETRYING.store(false, Ordering::Release);
++         accessories::invalidate_discord_windows();
++      });
++   if waiting.is_err() {
++      RETRYING.store(false, Ordering::Release);
++   }
++}
++
++fn read(drawn: &[Rendered], file: impl Fn(&str) -> Option<&'static str>) -> Option<Look> {
++   let mut look = Look::default();
++   for piece in drawn.iter().flat_map(|rendered| &rendered.pieces) {
++      let (part, text) = piece.text.split_once(' ').unwrap_or((&piece.text, ""));
++      let text = || {
++         let text = text.chars().take(LONGEST_NAME).collect::<String>();
++         (!text.trim().is_empty()).then_some(text)
++      };
++      match part {
++         "icon" => look.tile = look.tile.or_else(|| tile_of(piece, &file)),
++         "name" => look.name = look.name.or_else(text),
++         "time" => look.time = look.time.or_else(text),
++         "badge" => look.badge = look.badge.or_else(text),
++         "button" => look.button = look.button.or_else(text),
++         _ => {},
++      }
++   }
++   (look != Look::default()).then_some(look)
++}
++
++fn tile_of(piece: &Piece, file: impl Fn(&str) -> Option<&'static str>) -> Option<Tile> {
++   Some(Tile {
++      color: piece.color,
++      app:   file(piece.icons.first()?.frames.first()?)?,
++   })
++}
++
++fn drawing() -> Option<(&'static Lay, Rc<Row>)> {
++   let row = ROW.with_borrow(Clone::clone)?;
++   Some((LAY.get()?, row))
++}
++
++unsafe extern "C" fn row(
++   view: usize,
++   session: *const Session,
++   current: usize,
++   cx: usize,
++) -> usize {
++   struct Outer(Option<Rc<Row>>);
++   impl Drop for Outer {
++      fn drop(&mut self) {
++         ROW.set(self.0.take());
++      }
++   }
++   let orig = *DRAW.wait();
++   let made = catch_unwind(|| {
++      if session.is_null() || !ready() || !phoenix_runtime::wasm_decorates(SPOT) {
++         return None;
++      }
++      // SAFETY: the session Discord lends to this call.
++      unsafe { changed(&*session, current & 0xFF != 0) }
++   })
++   .ok()
++   .flatten();
++   let Some((row, copy)) = made else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { orig(view, session, current, cx) };
++   };
++   if TOLD.first(0) {
++      log::info!("device rows: drew the first one, told once");
++   }
++   let _outer = Outer(ROW.replace(Some(Rc::clone(&row))));
++   // SAFETY: Discord's own arguments, but for a session of the same layout. The
++   // row reads it and copies its texts, which `row` and Discord's session keep
++   // until the call is over.
++   unsafe { orig(view, &raw const copy, current, cx) }
++}
++
++/// # Safety
++///
++/// `session` is a live one of Discord's.
++unsafe fn changed(session: &Session, current: bool) -> Option<(Rc<Row>, Session)> {
++   // SAFETY: the caller's.
++   let (id, place) = unsafe { (session.id.read()?, session.place.read()) };
++   let id = decorated_by(id);
++   let look = look(id, || {
++      // SAFETY: the caller's.
++      let (os, platform) = unsafe { (session.system.read(), session.app.read()) };
++      Device {
++         os:       os.unwrap_or_default().to_owned(),
++         platform: platform.unwrap_or_default().to_owned(),
++         used:     (session.timed != 0 && MOMENTS.contains(&session.time)).then_some(session.time),
++      }
++   })?;
++   let split = look.time.is_some() && !current && session.timed != 0;
++   let row = Rc::new(Row {
++      id,
++      place: place.filter(|_| split).map(str::to_owned),
++      split,
++      look,
++   });
++   let mut copy = *session;
++   if let Some(name) = &row.look.name {
++      copy.system = Text::lent(name);
++      copy.app = Text::NONE;
++   }
++   if row.place.is_some() {
++      copy.place = Text::NONE;
++   }
++   Some((row, copy))
++}
++
++fn decorated_by(id: &str) -> u64 {
++   icons::fnv1a(id.as_bytes())
++}
++
++unsafe extern "C" fn tile(icon: usize, color: usize, square: usize) -> usize {
++   let orig = *TILE.wait();
++   let layers = catch_unwind(|| {
++      let (_, row) = drawing()?;
++      let tile = row.look.tile?;
++      Some((row.id, tile, cut_icon(icon & 0xFFFF)?))
++   })
++   .ok()
++   .flatten();
++   let Some((id, tile, icon_path)) = layers else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { orig(icon, color, square) };
++   };
++   // SAFETY: Discord's square with both of its colors clear, which stays as
++   // large as it is and takes one more component.
++   unsafe {
++      let node = orig(icon, 0, 0);
++      drawn::append_in(
++         node,
++         &format!("plumecord-device-icon-{id:x}"),
++         Box::new(move |_, app| with_app(app, || gpui::div_any(draw_tile(tile, icon_path)?))),
++      )
++   }
++}
++
++fn with_app<T>(app: usize, build: impl FnOnce() -> T) -> T {
++   gpui::with_app(std::ptr::with_exposed_provenance_mut(app), build)
++}
++
++fn cut_icon(icon: usize) -> Option<&'static str> {
++   static CUT_ICONS: LazyLock<Mutex<HashMap<usize, Option<&'static str>>>> =
++      LazyLock::new(Mutex::default);
++   *lock(&CUT_ICONS).entry(icon).or_insert_with(|| {
++      let name = crate::context_menu::icon_name(u16::try_from(icon).ok()?)?;
++      icons::register(&cut(&icons::source(&format!("icons/{name}.svg"))?)?)
++   })
++}
++
++fn cut(source: &str) -> Option<String> {
++   let open = source.find("<svg")?;
++   let end = open + source[open..].find('>')?;
++   let head = &source[open..end];
++   let inner = &source[end + 1..source.rfind("</svg>")?];
++   let attribute = |name: &str| {
++      let from = head.find(&format!(" {name}=\""))? + name.len() + 3;
++      Some(&head[from..from + head[from..].find('"')?])
++   };
++   let view = attribute("viewBox")?;
++   let fill = attribute("fill").map_or_else(String::new, |fill| format!(" fill=\"{fill}\""));
++   Some(format!(
++      "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
++       width=\"48\" height=\"48\" viewBox=\"0 0 48 48\"><clipPath id=\"plumecord-cut\"><path \
++       clip-rule=\"evenodd\" d=\"{CUT}\"/></clipPath><g clip-path=\"url(#plumecord-cut)\"><svg \
++       x=\"12\" y=\"12\" width=\"24\" height=\"24\" viewBox=\"{view}\"{fill}>{inner}</svg></g></svg>"
++   ))
++}
++
++fn cut_square() -> Option<&'static str> {
++   static SQUARE: OnceLock<Option<&'static str>> = OnceLock::new();
++   *SQUARE.get_or_init(|| {
++      icons::register(&format!(
++         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"48\" viewBox=\"0 0 48 \
++          48\"><clipPath id=\"plumecord-cut\"><path clip-rule=\"evenodd\" \
++          d=\"{CUT}\"/></clipPath><rect width=\"48\" height=\"48\" rx=\"8\" \
++          clip-path=\"url(#plumecord-cut)\"/></svg>"
++      ))
++   })
++}
++
++fn token(name: &str, fallback: Color) -> [f32; 4] {
++   mana_theme::color_to_hsla(mana_theme::read_token(name).unwrap_or(fallback), None)
++}
++
++fn layer(path: &'static str, at: f32, side: f32, color: [f32; 4]) -> Option<RawDiv> {
++   let mut layer = gpui::raw_div()?;
++   gpui::style_div(&mut layer, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&[s.at.inset[TOP], s.at.inset[LEFT]], zoomed(at));
++      s.lengths(&s.at.size, zoomed(side));
++   });
++   gpui::push_any(&mut layer, &mut gpui::svg_any(path, zoomed(side), color)?).then_some(layer)
++}
++
++fn draw_tile(tile: Tile, icon: &'static str) -> Option<RawDiv> {
++   let palette = mana_theme::sunbird_palette();
++   let mut square = gpui::raw_div()?;
++   gpui::style_div(&mut square, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&[s.at.inset[TOP], s.at.inset[LEFT]], zoomed(0.0));
++      s.lengths(&s.at.size, zoomed(TILE_PX));
++   });
++   if let Some(color) = tile.color {
++      let color = gpui::argb_to_hsla(0xFF00_0000 | color);
++      square = gpui::push_div(square, layer(cut_square()?, 0.0, TILE_PX, color)?);
++   }
++   square = gpui::push_div(square, layer(icon, 0.0, TILE_PX, token("text-default", palette.text))?);
++   let mut dot = gpui::raw_div()?;
++   gpui::style_div(&mut dot, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&[s.at.inset[TOP], s.at.inset[LEFT]], zoomed(TILE_PX - DOT_PX));
++      s.lengths(&s.at.size, zoomed(DOT_PX));
++      s.lengths(&s.at.corner_radii, zoomed(DOT_PX / 2.0));
++      s.solid_background(token("interactive-icon-default", palette.icon));
++   });
++   let app = layer(
++      tile.app,
++      (DOT_PX - APP_PX) / 2.0,
++      APP_PX,
++      token("background-base-lower", palette.bg_surface),
++   )?;
++   Some(gpui::push_div(square, gpui::push_div(dot, app)))
++}
++
++unsafe extern "C" fn detail(node: usize, text: *const SmolStr) -> usize {
++   let orig = *DETAIL.wait();
++   let split = catch_unwind(|| drawing().filter(|(_, row)| row.split)).ok().flatten();
++   let Some((lay, row)) = split.filter(|_| node != 0 && !text.is_null()) else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { orig(node, text) };
++   };
++   // SAFETY: `node` is one count of an `Rc` this owns, which the locator saw
++   // Discord copy when it is shared, so a second count makes two nodes of the
++   // same look. Each is handed on once, as is `text`, and an empty one owns
++   // nothing.
++   unsafe {
++      if (*text).is_empty() {
++         let place = row.place.as_deref().map(SmolStr::counted);
++         return orig(node, place.as_ref().map_or(text, |place| &raw const *place));
++      }
++      let place = row.place.as_ref().map(|place| {
++         let count = std::ptr::with_exposed_provenance_mut::<usize>(node);
++         count.write(count.read() + 1);
++         let place = SmolStr::counted(&format!("{place}\u{a0}\u{b7}\u{a0}"));
++         orig(node, &raw const place)
++      });
++      let child = *CHILD.wait();
++      let time = child((lay.new)(), orig(node, text));
++      let tip = Rc::clone(&row);
++      let time = drawn::append_in(
++         time,
++         &format!("plumecord-device-time-{:x}", row.id),
++         Box::new(move |_, app| with_app(app, || draw_tip(&tip))),
++      );
++      let line = (lay.flex)((lay.new)());
++      let line = place.map_or(line, |place| child(line, place));
++      child(line, time)
++   }
++}
++
++fn draw_tip(row: &Row) -> Option<RawAnyElement> {
++   let mut cell = gpui::raw_div()?;
++   gpui::style_div(&mut cell, |s| s.lengths(&s.at.size, gpui::W_FULL));
++   let id = gpui::intern_str(&format!("plumecord-device-time-{:x}", row.id));
++   buttons::labeled(cell, id, row.look.time.as_deref()?, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, zoomed(0.0));
++      s.set(s.at.mouse_cursor, CURSOR_ARROW);
++   })
++}
++
++unsafe extern "C" fn title(column: usize, line: usize) -> usize {
++   let orig = *CHILD.wait();
++   let after = catch_unwind(|| {
++      drawing().filter(|(_, row)| row.look.badge.is_some() || row.look.button.is_some())
++   })
++   .ok()
++   .flatten();
++   // SAFETY: Discord's own arguments. The line takes one more component as it
++   // takes its texts.
++   unsafe {
++      let Some((lay, row)) = after.filter(|_| line != 0) else {
++         return orig(column, line);
++      };
++      let key = format!("plumecord-device-name-{:x}", row.id);
++      let line = drawn::append_in(
++         (lay.center)(line),
++         &key,
++         Box::new(move |_, app| with_app(app, || gpui::div_any(draw_after(&row)?))),
++      );
++      orig(column, line)
++   }
++}
++
++fn words(text: &str, pad: [f32; 2], colors: [[f32; 4]; 3]) -> Option<RawDiv> {
++   let [ink, fill, edge] = colors;
++   let mut words = gpui::flex(gpui::raw_div()?)?;
++   gpui::style_div(&mut words, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++      s.float(s.at.flex_shrink, 0.0);
++      s.length(s.at.font_size, zoomed(TEXT_PX[0]));
++      s.length(s.at.line_height, zoomed(TEXT_PX[1]));
++      s.lengths(&[s.at.padding[0], s.at.padding[2]], zoomed(pad[0]));
++      s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(pad[1]));
++      s.lengths(&s.at.corner_radii, zoomed(RADIUS_PX));
++      s.lengths(&s.at.border_widths, gpui::gpui_px(1.0));
++      s.hsla(s.at.border_color, edge);
++      s.hsla(s.at.text_color, ink);
++      s.solid_background(fill);
++   });
++   gpui::push_any(&mut words, &mut gpui::str_to_any(text)?).then_some(words)
++}
++
++fn draw_after(row: &Row) -> Option<RawDiv> {
++   let palette = mana_theme::sunbird_palette();
++   let mut after = gpui::h_row(0.0, false)?;
++   gpui::style_div(&mut after, |s| {
++      s.lengths(&s.at.gap, zoomed(GAP_PX));
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   if let Some(badge) = &row.look.badge {
++      let badge = words(badge, BADGE_PAD_PX, [
++         token("control-critical-primary-text-default", palette.strong),
++         token("control-critical-primary-background-default", palette.danger),
++         token("control-critical-primary-border-default", palette.danger),
++      ])?;
++      after = gpui::push_div(after, badge);
++      watch();
++   }
++   if let Some(label) = &row.look.button {
++      let mut button = words(label, BUTTON_PAD_PX, [
++         token("control-secondary-text-default", palette.text),
++         token("control-secondary-background-default", palette.field),
++         token("control-secondary-border-default", palette.border),
++      ])?;
++      gpui::style_div(&mut button, |s| {
++         s.lengths(&s.at.min_size[..1], zoomed(BUTTON_PX[0]));
++         s.lengths(&s.at.min_size[1..], zoomed(BUTTON_PX[1]));
++      });
++      gpui::pointing(&mut button);
++      let lit = token("control-secondary-background-hover", palette.border);
++      gpui::hover_background(&mut button, &format!("plumecord-device-button-{:x}", row.id), lit);
++      modal::listen_mouse_down(
++         &mut button,
++         std::ptr::without_provenance_mut(remember(row.id)),
++         &PRESS,
++      );
++      after = gpui::push_div(after, button);
++   }
++   Some(after)
++}
++
++fn remember(id: u64) -> usize {
++   let mut presses = lock(&PRESSES);
++   if let Some(at) = presses.iter().position(|&held| held == id) {
++      return at + 1;
++   }
++   presses.push(id);
++   presses.len()
++}
++
++unsafe extern "C" fn press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = catch_unwind(AssertUnwindSafe(|| {
++      // SAFETY: GPUI hands a listener the live press.
++      if phase != modal::PHASE_BUBBLE
++         || !modal::hovered(hitbox, window)
++         || !unsafe { double_click::is_left(event) }
++      {
++         return;
++      }
++      // SAFETY: the live `&mut App` GPUI handed this listener.
++      unsafe { modal::stop_propagation(app) };
++      let pressed = data.addr().checked_sub(1).and_then(|at| lock(&PRESSES).get(at).copied());
++      if let Some(id) = pressed {
++         phoenix_runtime::wasm_decoration_press(SPOT, id, PRESSED);
++      }
++   }));
++}
++
++fn watch() {
++   if WATCHING.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   let watching = std::thread::Builder::new()
++      .name("plumecord-device-badges".to_owned())
++      .spawn(|| {
++         loop {
++            std::thread::sleep(LOOK);
++            if !modal::peeking() && !modal::settings_cover() {
++               break;
++            }
++         }
++         WATCHING.store(false, Ordering::Release);
++         phoenix_runtime::wasm_decoration_press(SPOT, 0, CLOSED);
++      });
++   if let Err(err) = watching {
++      WATCHING.store(false, Ordering::Release);
++      log::warn!("device rows: no thread to see the settings close on: {err}");
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use phoenix_runtime::Glyph;
++
++   use super::*;
++
++   fn piece(text: &str, color: Option<u32>, icon: bool) -> Piece {
++      Piece {
++         text: text.to_owned(),
++         color,
++         icons: icon
++            .then(|| {
++               Glyph {
++                  frames:   vec!["<svg/>".to_owned()],
++                  frame_ms: 0,
++                  color:    None,
++                  uri:      None,
++               }
++            })
++            .into_iter()
++            .collect(),
++      }
++   }
++
++   fn said(pieces: Vec<Piece>) -> Option<Look> {
++      let drawn = [Rendered {
++         pieces,
++         tint: None,
++         priority: 0,
++         decorator: 0,
++      }];
++      read(&drawn, |_| Some("app"))
++   }
++
++   #[test]
++   fn each_piece_is_for_the_part_it_names() {
++      let look = said(vec![
++         piece("icon", Some(0x55_A6EF), true),
++         piece("name Living room*", None, false),
++         piece("time 12/24/2026, 3:36:12 PM", None, false),
++         piece("badge NEW", None, false),
++         piece("button Rename", None, false),
++         piece("later thing", None, false),
++      ]);
++      assert_eq!(
++         look,
++         Some(Look {
++            tile:   Some(Tile {
++               color: Some(0x55_A6EF),
++               app:   "app",
++            }),
++            name:   Some("Living room*".to_owned()),
++            time:   Some("12/24/2026, 3:36:12 PM".to_owned()),
++            badge:  Some("NEW".to_owned()),
++            button: Some("Rename".to_owned()),
++         })
++      );
++      let plain = said(vec![piece("icon", None, true)]).and_then(|look| look.tile);
++      assert_eq!(plain.map(|tile| tile.color), Some(None));
++      assert_eq!(said(vec![piece("name  ", None, false), piece("icon", Some(1), false)]), None);
++      assert_eq!(said(Vec::new()), None);
++   }
++
++   const USED: u64 = 1_798_122_972_000;
++
++   fn session(id: &'static str) -> Session {
++      Session {
++         timed:  1,
++         time:   USED,
++         id:     Text::lent(id),
++         system: Text::lent("Windows"),
++         app:    Text::lent("Discord Client"),
++         place:  Text::lent("Testville"),
++         _kind:  0,
++      }
++   }
++
++   #[test]
++   fn a_row_is_drawn_from_a_copy() {
++      let id = decorated_by("row-from-a-copy");
++      let known = Look {
++         name: Some("Desk*".to_owned()),
++         time: Some("then".to_owned()),
++         ..Look::default()
++      };
++      lock(&LOOKS).insert(id, Some(known.clone()));
++      let own = session("row-from-a-copy");
++      // SAFETY: every text is live.
++      unsafe {
++         let (row, copy) = changed(&own, false).expect("it has a name");
++         assert_eq!(copy.system.read(), Some("Desk*"));
++         assert_eq!((copy.app.read(), copy.place.read()), (None, None));
++         assert_eq!(copy.id.read(), Some("row-from-a-copy"));
++         assert_eq!((row.id, row.place.as_deref()), (id, Some("Testville")));
++         assert_eq!(own.system.read(), Some("Windows"));
++
++         let (row, copy) = changed(&own, true).expect("it has a name");
++         assert!(!row.split, "this device shows no time");
++         assert_eq!(copy.place.read(), Some("Testville"));
++
++         lock(&LOOKS).insert(id, Some(Look { name: None, ..known }));
++         let nowhere = Session { place: Text::NONE, ..own };
++         let (row, copy) = changed(&nowhere, false).expect("it has a time");
++         assert!(row.split && row.place.is_none());
++         assert_eq!(copy.app.read(), Some("Discord Client"));
++         let unnamed = Session { id: Text::NONE, ..own };
++         assert!(changed(&unnamed, false).is_none());
++      }
++      lock(&LOOKS).remove(&id);
++   }
++
++   #[test]
++   fn an_icon_loses_its_corner_and_keeps_its_box() {
++      let source = r#"<?xml version="1.0"?><svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path fill="currentColor" d="M1 1"/></svg>"#;
++      let cut = cut(source).expect("it has a view box");
++      assert!(cut.contains(r#"x="12" y="12" width="24" height="24" viewBox="0 0 24 24" fill="none""#));
++      assert!(cut.contains(r#"<path fill="currentColor" d="M1 1"/></svg></g></svg>"#));
++      assert!(!cut.contains("<?xml"));
++      assert!(super::cut("<svg><path/></svg>").is_none());
++   }
++
++   #[test]
++   fn a_press_finds_its_device_again() {
++      let (first, second) = (remember(7), remember(8));
++      assert_ne!(first, second);
++      assert_eq!(first, remember(7));
++      assert_eq!(lock(&PRESSES).get(second - 1), Some(&8));
++   }
++}
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index afd515a2..2a367e66 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -283,6 +283,11 @@ impl SmolStr {
+       raw[1..=text.len()].copy_from_slice(text.as_bytes());
+       Self(raw)
+    }
++
++   #[cfg(windows)]
++   pub const fn is_empty(&self) -> bool {
++      self.0[0] == 0
++   }
+ }
+ 
+ /// Longer header text, leaked so Discord can borrow it as `&'static str`.
+diff --git a/crates/runtime-desktop/src/icons.rs b/crates/runtime-desktop/src/icons.rs
+index 8b569c1c..4a885aa9 100644
+--- a/crates/runtime-desktop/src/icons.rs
++++ b/crates/runtime-desktop/src/icons.rs
+@@ -247,7 +247,7 @@ pub fn path(icon: &IconSpec) -> Option<&'static str> {
+    }
+ }
+ 
+-fn fnv1a(bytes: &[u8]) -> u64 {
++pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
+       (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 2aa9e935..57382864 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -279,6 +279,8 @@ mod voice_line;
+ #[cfg(windows)]
+ mod voice_card;
+ #[cfg(windows)]
++mod device_row;
++#[cfg(windows)]
+ mod layer_fade;
+ #[cfg(windows)]
+ mod settings_menu;
+@@ -824,6 +826,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("voice_card", || voice_card::install(&image, &ix));
+    #[cfg(windows)]
++   feature("device_row", || device_row::install(&image, &ix));
++   #[cfg(windows)]
+    feature("layer_fade", || layer_fade::install(&image, &ix));
+    #[cfg(windows)]
+    feature("settings_menu", || settings_menu::install(&image, &ix));
+diff --git a/crates/runtime/src/devices.rs b/crates/runtime/src/devices.rs
+new file mode 100644
+index 00000000..02339182
+--- /dev/null
++++ b/crates/runtime/src/devices.rs
+@@ -0,0 +1,56 @@
++use std::{
++   collections::HashMap,
++   sync::{
++      LazyLock,
++      Mutex,
++      PoisonError,
++   },
++};
++
++use serde::Serialize;
++
++pub const KEY: &str = "sunbird:device:";
++const MOST: usize = 512;
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
++pub struct Device {
++   pub os:       String,
++   pub platform: String,
++   pub used:     Option<u64>,
++}
++
++static SHOWN: LazyLock<Mutex<HashMap<u64, Device>>> = LazyLock::new(Mutex::default);
++
++pub fn show(id: u64, device: Device) {
++   let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
++   if shown.len() >= MOST {
++      shown.clear();
++   }
++   shown.insert(id, device);
++}
++
++pub(crate) fn answer(id: &str) -> Option<String> {
++   let id = id.parse().ok()?;
++   let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
++   serde_json::to_string(shown.get(&id)?).ok()
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn only_a_shown_device_is_answered() {
++      show(77, Device {
++         os:       "Linux".to_owned(),
++         platform: "Firefox".to_owned(),
++         used:     None,
++      });
++      assert_eq!(
++         answer("77").as_deref(),
++         Some(r#"{"os":"Linux","platform":"Firefox","used":null}"#)
++      );
++      assert_eq!(answer("78"), None);
++      assert_eq!(answer("x"), None);
++   }
++}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index d6588b2d..16b9c244 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -58,6 +58,7 @@ pub mod capabilities;
+ pub mod codecs;
+ pub mod console;
+ pub mod debug;
++pub mod devices;
+ pub mod discord;
+ pub mod favorites;
+ pub mod fetch;
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index 91891afd..ced0a823 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -1,3 +1,10 @@
++   &all("device row", "sigs/src/locate/device_row.rs", [
++      ("SESSION", 0x78),
++      ("ID", 0x10),
++      ("SYSTEM", 0x28),
++      ("APP", 0x40),
++      ("PLACE", 0x58),
++   ]),
+    &all(
+       "layer fade",
+       "sigs/src/locate/layer_fade.rs",
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index c7c6529f..ffe32b45 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -202,6 +202,8 @@ pub mod voice_panel;
+ #[cfg(desktop_locators)]
+ pub mod voice_card;
+ #[cfg(desktop_locators)]
++pub mod device_row;
++#[cfg(desktop_locators)]
+ pub mod layer_fade;
+ #[cfg(desktop_locators)]
+ pub mod settings_menu;
+@@ -2612,6 +2614,18 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "device row",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = device_row::device_row(ix)?;
++         hookable(ix, found.row).map(|row| format!("row {row}, {found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "voice panel",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/device_row.rs b/crates/sigs/src/locate/device_row.rs
+index 7a12000e..747268f8 100644
+--- a/crates/sigs/src/locate/device_row.rs
++++ b/crates/sigs/src/locate/device_row.rs
+@@ -1 +1,488 @@
++use std::collections::BTreeSet;
++
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   first_argument,
++   insns,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      flow,
++   },
++   only,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct DeviceRow {
++   pub row:    usize,
++   pub tile:   usize,
++   pub detail: usize,
++   pub title:  usize,
++   pub new:    usize,
++   pub flex:   usize,
++   pub center: usize,
++}
++
++pub const SESSION: usize = 0x78;
++pub const TIMED: usize = 0;
++pub const ID: usize = 0x10;
++pub const SYSTEM: usize = 0x28;
++pub const APP: usize = 0x40;
++pub const PLACE: usize = 0x58;
++const TIME: usize = 8;
++const KIND: usize = 0x70;
++const CHILDREN: usize = 7;
++const ICON_CHILD: usize = 3;
++const TITLE_CHILD: usize = 4;
++const DETAIL_CHILD: usize = 5;
++const DETAIL_ARG: i64 = 4;
++const SETUP: usize = 10;
++const SQUARE_PX: f32 = 48.0;
++const CENTER: u8 = 4;
++const ALIGN: u64 = 2;
++
++pub fn device_row(ix: &Index<'_>) -> Found<DeviceRow> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the device row is only known on Windows".to_owned());
++   }
++   let row = ix
++      .literal(b"device-row")
++      .and(&ix.literal(b"device-current"))
++      .and(&ix.literal(b"device-logout"))
++      .one("device row")?;
++   let body = insns(ix, &row);
++   reads_session(ix, &row, &body)?;
++   if !row
++      .callers()
++      .iter()
++      .any(|caller| insns(ix, caller).iter().any(|insn| steps_by(insn, SESSION)))
++   {
++      return Err(format!("no list of {SESSION:#x} byte sessions calls {row:?}"));
++   }
++
++   let layout = ix
++      .funcs(row.calls())
++      .and(&ix.literal(b"text"))
++      .filter(|func| children(&insns(ix, func)).is_some())
++      .one("device row layout")?;
++   let lines = insns(ix, &layout);
++   let (child, sites) = children(&lines).ok_or("the device row adds no children")?;
++   let title = title_site(&lines, &sites)?;
++   let calls = calls(&lines);
++   let before = |site: usize| calls.iter().rposition(|call| call.0 < lines[site].ip());
++   let texts = sites[..3]
++      .iter()
++      .map(|&site| before(site).map(|at| calls[at].1))
++      .collect::<BTreeSet<_>>();
++   let text = only(texts.into_iter().flatten().collect(), "device row text")?;
++   for (name, func) in [("child", child), ("text", text)] {
++      if !ix.func(func)?.calls().iter().any(|&callee| copies_shared(ix, callee)) {
++         return Err(format!("{name} {func:#x} does not copy a shared node"));
++      }
++   }
++   let [(_, new), (_, flex), ..] = calls[..] else {
++      return Err("the device row's layout makes no node".to_owned());
++   };
++   if !ix.func(row.start)?.calls().contains(&new) {
++      return Err(format!("the row makes no node with {new:#x}"));
++   }
++
++   let (icon, square) = tile_site(ix, &body)?;
++   let laid = ix.func(square)?.calls();
++   let center = laid
++      .iter()
++      .position(|&callee| callee == flex)
++      .and_then(|at| laid.get(at + 1).copied())
++      .ok_or("the icon's square lays nothing out")?;
++   match (sets_byte(ix, flex), sets_byte(ix, center)) {
++      (Some((display, 1)), Some((align, CENTER))) if display + ALIGN == align => {},
++      other => return Err(format!("{flex:#x} and {center:#x} set {other:x?}")),
++   }
++
++   let detail = only(
++      self::calls(&body)
++         .iter()
++         .filter(|call| call.1 == text)
++         .filter_map(|call| usize::try_from(call.0).ok())
++         .collect(),
++      "device row detail",
++   )?;
++   Ok(DeviceRow {
++      row: row.start,
++      tile: icon,
++      detail,
++      title,
++      new,
++      flex,
++      center,
++   })
++}
++
+ pub(super) fn calls(body: &[Instruction]) -> Vec<(u64, usize)> {
++   body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Call && insn.op0_kind() == OpKind::NearBranch64
++      })
++      .filter_map(|insn| Some((insn.ip(), usize::try_from(insn.near_branch_target()).ok()?)))
++      .collect()
++}
++
++fn children(body: &[Instruction]) -> Option<(usize, Vec<usize>)> {
++   let targets = calls(body).into_iter().map(|call| call.1).collect::<BTreeSet<_>>();
++   let mut found = targets.into_iter().filter_map(|target| {
++      let sites = body
++         .iter()
++         .enumerate()
++         .filter(|(_, insn)| {
++            insn.mnemonic() == Mnemonic::Call
++               && insn.op0_kind() == OpKind::NearBranch64
++               && usize::try_from(insn.near_branch_target()) == Ok(target)
++         })
++         .map(|(at, _)| at)
++         .collect::<Vec<_>>();
++      (sites.len() == CHILDREN).then_some((target, sites))
++   });
++   found.next().filter(|_| found.next().is_none())
++}
++
++fn moves(insn: &Instruction, to: Register) -> bool {
++   insn.mnemonic() == Mnemonic::Mov
++      && insn.op0_kind() == OpKind::Register
++      && insn.op0_register() == to
++}
++
++fn title_site(body: &[Instruction], sites: &[usize]) -> Found<usize> {
++   let opening = body
++      .iter()
++      .position(|insn| insn.mnemonic() == Mnemonic::Call)
++      .map_or(body, |call| &body[..call]);
++   let icon = opening
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::RDX
++      })
++      .map(Instruction::op0_register)
++      .ok_or("the device row's layout keeps no icon")?;
++   let slot = first_argument(body).ok_or("the device row's layout has no frame")? + 8 * DETAIL_ARG;
++   let detail = opening
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.memory_base() == Register::RBP
++            && insn.memory_displacement64().cast_signed() == slot
++      })
++      .map(Instruction::op0_register)
++      .ok_or("the device row's layout reads no fifth argument")?;
++   let given = |child: usize| {
++      let site = sites[child];
++      body[site.saturating_sub(SETUP)..site]
++         .iter()
++         .rfind(|insn| moves(insn, Register::RDX))
++         .filter(|insn| insn.op1_kind() == OpKind::Register)
++         .map(Instruction::op1_register)
++   };
++   let title = given(TITLE_CHILD);
++   if given(ICON_CHILD) != Some(icon)
++      || given(DETAIL_CHILD) != Some(detail)
++      || title.is_none_or(|title| title == icon || title == detail)
++   {
++      return Err("the device row's layout adds its parts in another order".to_owned());
++   }
++   usize::try_from(body[sites[TITLE_CHILD]].ip()).map_err(|err| err.to_string())
++}
++
++fn tile_site(ix: &Index<'_>, body: &[Instruction]) -> Found<(usize, usize)> {
++   let picked = only(
++      body
++         .windows(2)
++         .filter(|pair| {
++            pair[1].mnemonic() == Mnemonic::Shr
++               && pair[1].op1_kind() == OpKind::Register
++               && pair[1].op1_register() == Register::CL
++               && moves(&pair[0], pair[1].op0_register())
++               && pair[0].op1_kind() == OpKind::Immediate64
++         })
++         .map(|pair| pair[1].op0_register().full_register())
++         .collect(),
++      "device icon",
++   )?;
++   let (site, square) = only(
++      calls(body)
++         .into_iter()
++         .filter(|call| {
++            let at = body.partition_point(|insn| insn.ip() < call.0);
++            body[at.saturating_sub(SETUP)..at]
++               .iter()
++               .rfind(|insn| moves(insn, Register::ECX))
++               .is_some_and(|insn| {
++                  insn.op1_kind() == OpKind::Register
++                     && insn.op1_register().full_register() == picked
++               })
++         })
++         .collect(),
++      "device icon's square",
++   )?;
++   if !takes_colors(ix, &insns(ix, &ix.func(square)?)) {
++      return Err(format!("{square:#x} draws no icon on a square of a color"));
++   }
++   Ok((usize::try_from(site).map_err(|err| err.to_string())?, square))
++}
++
++fn takes_colors(ix: &Index<'_>, body: &[Instruction]) -> bool {
++   let kept = |argument: Register| {
++      body
++         .iter()
++         .take_while(|insn| insn.mnemonic() != Mnemonic::Call)
++         .find(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Register
++               && insn.op1_kind() == OpKind::Register
++               && insn.op1_register() == argument
++         })
++         .map(Instruction::op0_register)
++   };
++   let (Some(icon), Some(color), Some(square)) =
++      (kept(Register::CX), kept(Register::EDX), kept(Register::R8D))
++   else {
++      return false;
++   };
++   let stored = |register: Register, offset: u64| {
++      body.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == register
++            && insn.memory_displacement64() == offset
++      })
++   };
++   let sized = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mulss
++         && insn.is_ip_rel_memory_operand()
++         && usize::try_from(insn.ip_rel_memory_address())
++            .ok()
++            .and_then(|at| ix.image.read(at, size_of::<f32>()))
++            .and_then(|bytes| bytes.try_into().ok())
++            .is_some_and(|bytes| f32::from_le_bytes(bytes).to_bits() == SQUARE_PX.to_bits())
++   });
++   sized
++      && stored(color, 8)
++      && stored(icon, 0x18)
++      && body.windows(2).any(|pair| {
++         moves(&pair[0], Register::EDX)
++            && pair[0].op1_kind() == OpKind::Register
++            && pair[0].op1_register() == square
++            && pair[1].mnemonic() == Mnemonic::Call
++      })
++}
++
++fn sets_byte(ix: &Index<'_>, func: usize) -> Option<(u64, u8)> {
++   let body = insns(ix, &ix.func(func).ok()?);
++   let call = body.iter().position(|insn| insn.mnemonic() == Mnemonic::Call)?;
++   let mut stores = body[call..].iter().filter(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RAX
++   });
++   let store = stores.next().filter(|_| stores.next().is_none())?;
++   (store.op1_kind() == OpKind::Immediate8)
++      .then(|| (store.memory_displacement64(), store.immediate8()))
++}
++
++fn copies_shared(ix: &Index<'_>, func: usize) -> bool {
++   let mut body = match ix.func(func) {
++      Ok(func) => insns(ix, &func),
++      Err(_) => return false,
++   };
++   if let [jump, ..] = body[..]
++      && jump.mnemonic() == Mnemonic::Jmp
++      && jump.op0_kind() == OpKind::NearBranch64
++   {
++      let Some(target) = usize::try_from(jump.near_branch_target())
++         .ok()
++         .and_then(|target| ix.func(target).ok())
++      else {
++         return false;
++      };
++      body = insns(ix, &target);
++   }
++   let Some(node) = body
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.memory_base() == Register::RCX
++            && insn.memory_displacement64() == 0
++      })
++      .map(Instruction::op0_register)
++   else {
++      return false;
++   };
++   let counts = |mnemonic: Mnemonic, offset: u64| {
++      body.iter().any(|insn| {
++         insn.mnemonic() == mnemonic
++            && insn.op0_kind() == OpKind::Memory
++            && insn.memory_size().size() == size_of::<usize>()
++            && insn.memory_base() == node
++            && insn.memory_displacement64() == offset
++            && (mnemonic != Mnemonic::Cmp || insn.try_immediate(1).is_ok_and(|one| one == 1))
++      })
++   };
++   counts(Mnemonic::Cmp, 0) && counts(Mnemonic::Cmp, 8) && counts(Mnemonic::Dec, 0)
++}
++
++fn steps_by(insn: &Instruction, size: usize) -> bool {
++   insn.mnemonic() == Mnemonic::Add
++      && insn.op0_kind() == OpKind::Register
++      && insn.try_immediate(1).is_ok_and(|step| step == size as u64)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++enum Use {
++   Compared(u64),
++   Read(usize),
++   Lent,
++   Other,
++}
++
++const NONE: u64 = u64::MAX;
++const USES: [(usize, Use); 10] = [
++   (TIMED, Use::Compared(0)),
++   (TIME, Use::Read(8)),
++   (ID, Use::Lent),
++   (SYSTEM, Use::Compared(NONE)),
++   (SYSTEM, Use::Lent),
++   (APP, Use::Compared(NONE)),
++   (APP, Use::Lent),
++   (PLACE, Use::Compared(NONE)),
++   (PLACE, Use::Lent),
++   (KIND, Use::Read(1)),
++];
++
++fn used(insn: &Instruction) -> Use {
++   match insn.mnemonic() {
++      Mnemonic::Cmp if insn.op0_kind() == OpKind::Memory => {
++         insn.try_immediate(1).map_or(Use::Other, Use::Compared)
++      },
++      Mnemonic::Mov if insn.op0_kind() == OpKind::Register => {
++         Use::Read(insn.op0_register().size())
++      },
++      Mnemonic::Lea => Use::Lent,
++      _ => Use::Other,
++   }
++}
++
++fn reads_session(ix: &Index<'_>, row: &Func<'_>, body: &[Instruction]) -> Found<()> {
++   let session = ix.isa.arg(1).ok_or("no second argument")?;
++   let mut uses = BTreeSet::new();
++   let mut lent = Vec::new();
++   flow::follow(ix.isa, &row.steps(), session, |step, holds| {
++      let at = body.partition_point(|insn| insn.ip() < step.at as u64);
++      let Some(insn) = body.get(at).filter(|insn| insn.ip() == step.at as u64) else {
++         return;
++      };
++      let held = |register: Register| {
++         register.is_gpr64() && u8::try_from(register.number()).is_ok_and(holds)
++      };
++      if held(insn.memory_base()) {
++         let offset = usize::try_from(insn.memory_displacement64()).unwrap_or(usize::MAX);
++         uses.insert((offset, used(insn)));
++         if insn.mnemonic() == Mnemonic::Lea {
++            lent.push(at);
++         }
++      } else if insn.mnemonic() == Mnemonic::Add && held(insn.op0_register()) {
++         let offset = insn.try_immediate(1).unwrap_or(NONE);
++         uses.insert((usize::try_from(offset).unwrap_or(usize::MAX), Use::Lent));
++         lent.push(at);
++      }
++   });
++   if uses != BTreeSet::from(USES) {
++      return Err(format!("{row:?} reads its session as {uses:x?}"));
++   }
++   let copies = lent
++      .iter()
++      .filter_map(|&at| calls(&body[at..]).first().map(|call| call.1))
++      .collect::<Vec<_>>();
++   let copy = only(copies, "copy of a session's text")?;
++   if !copies_text(&insns(ix, &ix.func(copy)?)) {
++      return Err(format!("{copy:#x} does not only copy a text"));
++   }
++   Ok(())
++}
++
++fn copies_text(body: &[Instruction]) -> bool {
++   let opening = body
++      .iter()
++      .take_while(|insn| insn.mnemonic() != Mnemonic::Call)
++      .filter(|insn| insn.memory_base() == Register::RDX)
++      .map(|insn| (insn.memory_displacement64(), used(insn)))
++      .collect::<BTreeSet<_>>();
++   opening == BTreeSet::from([(8, Use::Read(8)), (0x10, Use::Read(8))])
++}
++
++#[cfg(test)]
++mod tests {
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++   };
++
++   use super::*;
++
++   fn body(code: &[&[u8]]) -> Vec<Instruction> {
++      Decoder::with_ip(64, &code.concat(), 0x1000, DecoderOptions::NONE)
++         .iter()
++         .collect()
++   }
++
++   #[test]
++   fn a_copy_reads_a_text_and_leaves_it_alone() {
++      const COPY: [&[u8]; 3] = [
++         &[0x48, 0x8B, 0x72, 0x10],
++         &[0x4C, 0x8B, 0x72, 0x08],
++         &[0xE8, 0, 0, 0, 0],
++      ];
++      assert!(copies_text(&body(&COPY)));
++      assert!(!copies_text(&body(&[COPY[0], COPY[2]])), "no pointer");
++      let writes: &[u8] = &[0x48, 0x89, 0x72, 0x10];
++      assert!(
++         !copies_text(&body(&[COPY[0], COPY[1], writes, COPY[2]])),
++         "a write to the session"
++      );
++   }
++
++   #[test]
++   fn a_field_is_told_by_how_it_is_used() {
++      let uses = body(&[
++         &[0x49, 0x83, 0x7C, 0x24, 0x28, 0xFF],
++         &[0x41, 0x8A, 0x4C, 0x24, 0x70],
++         &[0x49, 0x8D, 0x54, 0x24, 0x10],
++         &[0x41, 0x80, 0x3C, 0x24, 0x00],
++         &[0x4D, 0x89, 0x44, 0x24, 0x08],
++      ])
++      .iter()
++      .map(|insn| (insn.memory_displacement64(), used(insn)))
++      .collect::<Vec<_>>();
++      assert_eq!(uses, [
++         (0x28, Use::Compared(NONE)),
++         (0x70, Use::Read(1)),
++         (0x10, Use::Lent),
++         (0, Use::Compared(0)),
++         (8, Use::Other),
++      ]);
++   }
++}
+diff --git a/crates/sigs/src/locate/mosaic.rs b/crates/sigs/src/locate/mosaic.rs
+index df608992..17af3ba8 100644
+--- a/crates/sigs/src/locate/mosaic.rs
++++ b/crates/sigs/src/locate/mosaic.rs
+@@ -228,7 +228,7 @@ fn takes_lone_flag(ix: &Index<'_>, func: &Func<'_>) -> bool {
+       && reads(LONE, Mnemonic::Mov, false)
+ }
+ 
+-fn first_argument(body: &[Instruction]) -> Option<i64> {
++pub(super) fn first_argument(body: &[Instruction]) -> Option<i64> {
+    let frame = body
+       .iter()
+       .position(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == Register::RBP)?;
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index b871844f..8a6380d7 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1023,6 +1023,8 @@ pub static RING_CHOICE: Locator<usize> =
+    Locator::new("sounds::ring_choice", |ix| locate::sounds::ring_choice(ix));
+ pub static SPAM: Locator<locate::spam::Spam> =
+    Locator::new("spam::spam", |ix| locate::spam::spam(ix));
++pub static DEVICE_ROW: Locator<locate::device_row::DeviceRow> =
++   Locator::new("device_row::device_row", |ix| locate::device_row::device_row(ix));
+ pub static VOICE_CARD: Locator<locate::voice_card::VoiceCard> =
+    Locator::new("voice_card::voice_card", |ix| locate::voice_card::voice_card(ix));
+ pub static VOICE_PANEL: Locator<locate::voice_panel::VoicePanel> =
+@@ -1523,6 +1525,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &VOICE_CARD,
+    #[cfg(windows)]
++   &DEVICE_ROW,
++   #[cfg(windows)]
+    &LAYER_FADE,
+    #[cfg(windows)]
+    &SETTINGS_MENU,

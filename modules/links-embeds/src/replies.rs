@@ -1,12 +1,12 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
-use plumecord_sdk::quoted;
+use plumecord_sdk::{Kept, in_front, quoted};
 
 use crate::host::say_once;
 use crate::json::{items, text, unsigned};
 use crate::links::{MessageLink, Place, message_links, without_outside_links};
-use crate::previews::{self, Original, Want, partial};
+use crate::previews::{self, Ask, Original, Want, partial};
 use crate::rules::tip;
 use crate::sunbird::plugin::gateway::GatewayError;
 use crate::sunbird::plugin::host::defer;
@@ -16,52 +16,18 @@ use crate::sunbird::plugin::rewrite::enqueue;
 use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::find_message;
 use crate::sunbird::plugin::ui::{Decorator, Rendered, decorate};
-use crate::{Hook, Toggle, fields, is_on};
+use crate::{Hook, Toggle, fields, is_on, people};
 use sunbird_sdk::Event;
 
 const MOST_KNOWN: usize = 2_000;
 const MOST_TIPS: usize = 1_000;
 const MOST_MISSING: usize = 200;
 const REPLY: u64 = 19;
+const LEFT_OUT: &str = "From someone you blocked or ignored";
 const PLACES: [(Hook, &str, &str); 2] = [
     (Hook::LinkTip, "onLink", "message-link-tooltip"),
     (Hook::ReplyTip, "onReply", "reply-tooltip"),
 ];
-
-struct Kept<T> {
-    all: HashMap<u64, T>,
-    order: VecDeque<u64>,
-    most: usize,
-}
-
-impl<T> Kept<T> {
-    fn new(most: usize) -> Self {
-        Self {
-            all: HashMap::new(),
-            order: VecDeque::new(),
-            most,
-        }
-    }
-
-    fn insert(&mut self, id: u64, value: T) {
-        if self.all.insert(id, value).is_none() {
-            self.order.push_back(id);
-            if self.order.len() > self.most
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.all.remove(&oldest);
-            }
-        }
-    }
-
-    fn remove(&mut self, id: u64) -> bool {
-        let known = self.all.remove(&id).is_some();
-        if known {
-            self.order.retain(|other| *other != id);
-        }
-        known
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Known {
@@ -76,6 +42,7 @@ struct Missing {
 
 #[derive(Clone)]
 struct Tip {
+    author: Option<u64>,
     text: String,
     row: Option<String>,
 }
@@ -84,6 +51,7 @@ struct State {
     known: Kept<Known>,
     tips: Kept<Tip>,
     asked: HashSet<u64>,
+    pointed: HashSet<u64>,
     missing: VecDeque<Missing>,
 }
 
@@ -93,6 +61,7 @@ impl Default for State {
             known: Kept::new(MOST_KNOWN),
             tips: Kept::new(MOST_TIPS),
             asked: HashSet::new(),
+            pointed: HashSet::new(),
             missing: VecDeque::new(),
         }
     }
@@ -175,7 +144,7 @@ pub fn deleted(id: u64) {
     let shown = STATE.with_borrow_mut(|state| {
         state.known.remove(id);
         state.missing.retain(|missing| missing.id != id);
-        state.tips.remove(id)
+        state.tips.remove(id).is_some()
     });
     if shown {
         redraw(Some(id));
@@ -201,19 +170,56 @@ fn tip_of(message: &Json) -> Option<Tip> {
         &names(message),
     );
     Some(Tip {
+        author: unsigned(&author, "id"),
         text,
         row: previews::row(message),
     })
 }
 
 pub fn row(id: u64) -> Option<String> {
-    STATE.with_borrow(|state| state.tips.all.get(&id)?.row.clone())
+    STATE.with_borrow(|state| {
+        let tip = state.tips.all.get(&id)?;
+        tip.row.clone().filter(|_| !people::left_out(tip.author))
+    })
+}
+
+pub fn is_left_out(id: u64) -> bool {
+    STATE.with_borrow(|state| {
+        let tip = state.tips.all.get(&id);
+        tip.is_some_and(|tip| people::left_out(tip.author))
+    })
+}
+
+#[must_use]
+pub fn is_near(id: u64) -> bool {
+    STATE.with_borrow(|state| state.known.all.get(&id).is_some_and(|known| known.near))
+}
+
+pub fn pointed(id: u64) {
+    let first = STATE.with_borrow_mut(|state| {
+        if state.pointed.len() >= MOST_KNOWN {
+            state.pointed.clear();
+        }
+        state.pointed.insert(id)
+    });
+    if first {
+        defer(Hook::Point.into(), id);
+    }
+}
+
+pub fn point_again() {
+    STATE.with_borrow_mut(|state| state.pointed.clear());
+    previews::redraw_row(None);
 }
 
 pub fn note(message: &Json) -> bool {
+    remember(message).is_some_and(|link| previews::queue(link, Want::Reply, Ask::Nobody))
+}
+
+pub fn remember(message: &Json) -> Option<MessageLink> {
     let tooltips = is_on(Toggle::MessageLinkTooltip);
     let mut changed = None;
-    let load = STATE.with_borrow_mut(|state| {
+    let missing = STATE.with_borrow_mut(|state| {
         let id = unsigned(message, "id")?;
         let channel = unsigned(message, "channel_id")?;
         let guild = unsigned(message, "guild_id");
@@ -270,7 +276,7 @@ pub fn note(message: &Json) -> bool {
     if changed.is_some() {
         redraw(changed);
     }
-    load.is_some_and(|link| previews::queue(link, Want::Reply))
+    missing
 }
 
 pub fn render(id: u64) -> Option<Rendered> {
@@ -286,13 +292,31 @@ pub fn render(id: u64) -> Option<Rendered> {
         defer(Hook::Tip.into(), id);
     }
     let text = tip
-        .map(|tip| tip.text)
+        .map(|tip| {
+            if people::left_out(tip.author) {
+                LEFT_OUT.to_owned()
+            } else {
+                tip.text
+            }
+        })
         .or_else(|| previews::tip_is_loading(id).then(|| "Loading...".to_owned()));
     text.map(previews::rendered)
 }
 
-pub async fn find(id: u64) {
-    let known = STATE.with_borrow(|state| state.known.all.get(&id).copied());
+pub async fn find(id: u64, ask: Ask) {
+    let (known, missing) = STATE.with_borrow(|state| {
+        let missing = state
+            .missing
+            .iter()
+            .find(|missing| missing.link.message == id);
+        (
+            state.known.all.get(&id).copied(),
+            missing.map(|missing| missing.link),
+        )
+    });
+    if let Some(link) = missing {
+        previews::queue(link, Want::Reply, ask);
+    }
     let link = match known {
         Some(known) => Some(known.link),
         None => find_message(id).await.and_then(|message| {
@@ -305,11 +329,12 @@ pub async fn find(id: u64) {
     };
     if let Some(link) = link
         && is_on(Toggle::MessageLinkTooltip)
-        && previews::queue(link, Want::Tip)
+        && previews::queue(link, Want::Tip, ask)
+        && ask == Ask::Discord
     {
         redraw(Some(id));
-        previews::load().await;
     }
+    previews::load().await;
 }
 
 pub fn quote(message: &Json) -> Option<String> {
@@ -352,7 +377,14 @@ pub fn loaded(link: &MessageLink, original: &Original, place: &Place) {
                     &original.names,
                 );
                 let row = original.row.clone();
-                state.tips.insert(link.message, Tip { text: tip, row });
+                state.tips.insert(
+                    link.message,
+                    Tip {
+                        author: original.author,
+                        text: tip,
+                        row,
+                    },
+                );
             }
             shown
         });
@@ -387,7 +419,7 @@ fn give(waiting: VecDeque<Missing>, quote: &str) {
     for missing in waiting {
         let Missing { id, link } = missing;
         let update = partial(id, link.channel, link.guild, "referenced_message", quote);
-        match enqueue(Event::MessageUpdate.name(), &update) {
+        match enqueue(&in_front(Event::MessageUpdate.name()), &update) {
             Ok(()) => say_once(
                 Level::Info,
                 "missing replies: gave Discord an original it had not loaded, told once",

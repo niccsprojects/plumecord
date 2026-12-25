@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use common::{index, installed, module, plugin};
 use plumecord_manifest::{Grant, Risk};
 use plumecord_settings_ui::model::{
-    ACCOUNT_RISK_WARNING, Call, PluginView, Snapshot, Target, ToggleRow, ToggleState, calls, cards,
-    joined, not_working, page, third_party, turned_on, version_line,
+    ACCOUNT_RISK_WARNING, Call, PluginView, Snapshot, Target, ToggleRow, ToggleState, all_off,
+    calls, cards, joined, not_working, page, third_party, turned_on, version_line,
 };
 
 fn row<'a>(rows: &'a [ToggleRow], id: &str) -> &'a ToggleRow {
@@ -482,4 +482,32 @@ fn a_setting_shows_only_with_the_toggles_that_name_it() {
     };
     assert_eq!(keys("QuickReply"), ["prefix", "shared"]);
     assert_eq!(keys("ReadAll"), ["shared"]);
+}
+
+#[test]
+fn turning_everything_off_leaves_no_switch_on() {
+    let index = index();
+    let mut plugins = installed();
+    plugins.push(own_copy("from-a-friend", true));
+    plugins.push(own_copy("asleep", false));
+    let off = |plugin: &str| Call::SetEnabled {
+        plugin: plugin.to_owned(),
+        on: false,
+    };
+    assert_eq!(
+        all_off(&Snapshot {
+            index: &index,
+            plugins: &plugins,
+        }),
+        [
+            off("no-telemetry"),
+            Call::SetSwitch {
+                plugin: "message-actions".to_owned(),
+                key: "QuickReply".to_owned(),
+                on: false,
+            },
+            off("message-actions"),
+            off("from-a-friend"),
+        ]
+    );
 }

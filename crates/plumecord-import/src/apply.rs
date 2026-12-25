@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use plumecord_manifest::{Backend, Index, Module, Toggle, ToggleId};
 use serde_json::{Map, Value, json};
 
+use crate::convert::Chosen;
 use crate::plan::{Change, Plan};
 
 type Object = Map<String, Value>;
@@ -14,10 +15,31 @@ pub fn choices(
     confirmed: &BTreeSet<ToggleId>,
     index: &Index,
 ) -> Vec<u8> {
-    let mut top = match serde_json::from_slice(current) {
+    written(
+        top(current),
+        &plan.changes,
+        &plan.confirm,
+        &plan.settings,
+        confirmed,
+        index,
+    )
+}
+
+pub fn top(current: &[u8]) -> Object {
+    match serde_json::from_slice(current) {
         Ok(Value::Object(top)) => top,
         _ => Object::new(),
-    };
+    }
+}
+
+pub fn written(
+    mut top: Object,
+    changes: &[Change],
+    confirm: &[Change],
+    chosen: &BTreeMap<String, BTreeMap<String, Chosen>>,
+    confirmed: &BTreeSet<ToggleId>,
+    index: &Index,
+) -> Vec<u8> {
     let mut enabled = names(top.get("enabled"));
     let mut disabled = names(top.get("disabled"));
     let mut settings = match top.remove("settings") {
@@ -27,7 +49,7 @@ pub fn choices(
     let running: BTreeSet<String> = enabled.difference(&disabled).cloned().collect();
 
     let mut entries: BTreeMap<String, Object> = BTreeMap::new();
-    for (plugin, chosen) in &plan.settings {
+    for (plugin, chosen) in chosen {
         let mut entry = take(&mut settings, plugin);
         entry.extend(
             chosen
@@ -37,12 +59,11 @@ pub fn choices(
         entries.insert(plugin.clone(), entry);
     }
 
-    let wanted: Vec<(&Module, &Toggle, bool)> = plan
-        .changes
+    let wanted: Vec<(&Module, &Toggle, bool)> = changes
         .iter()
         .map(|change| (change, change.on))
         .chain(
-            plan.confirm
+            confirm
                 .iter()
                 .map(|change| (change, change.on && confirmed.contains(&change.toggle))),
         )

@@ -1,0 +1,753 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Let features that work on the same message share an order and
+ a pace
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/block_keywords.rs           | 126 +++++++++--
+ .../tests/plugins/gif_shuffle.rs              |  41 ++++
+ .../tests/plugins/text_replace.rs             |  15 ++
+ crates/runtime/src/wasm/imports.rs            |  63 +++++-
+ crates/runtime/src/wasm/mod.rs                |   2 +
+ crates/runtime/src/wasm/order.rs              | 106 +++++++++
+ crates/runtime/src/wasm/pace.rs               | 210 ++++++++++++++++++
+ crates/runtime/src/wasm/session.rs            |   2 +-
+ 8 files changed, 547 insertions(+), 18 deletions(-)
+ create mode 100644 crates/runtime/src/wasm/order.rs
+ create mode 100644 crates/runtime/src/wasm/pace.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/block_keywords.rs b/crates/plugin-harness/tests/plugins/block_keywords.rs
+index aaf06549..b8bf6bb2 100644
+--- a/crates/plugin-harness/tests/plugins/block_keywords.rs
++++ b/crates/plugin-harness/tests/plugins/block_keywords.rs
+@@ -1,8 +1,11 @@
+ use phoenix_runtime::folds;
+ use plugin_harness::{
++   Api,
++   App,
+    Change,
+    Event,
+    Message,
++   Read,
+    scenario,
+ };
+ 
+@@ -37,32 +40,95 @@ scenario!(reads_the_words_as_regexes_when_set_to, |app| {
+    assert!(app.receive(Event::MessageCreate, &blocked).is_none());
+ });
+ 
+-scenario!(never_hides_the_accounts_own_message, |app| {
++scenario!(a_pattern_fits_the_text_or_the_embed_alone, |app| {
++   app.setting("useRegex").switch(true);
++   app.setting("blockedWords").text("^spoiler$");
++   let with_embed = |id: u64, content: &str, title: &str| {
++      let mut message = serde_json::to_value(Message::new(id).saying(content)).unwrap();
++      message["embeds"] = serde_json::json!([{ "title": title }]);
++      message
++   };
++   let left_out = |message: &serde_json::Value| {
++      let id = message["id"].as_str().unwrap().parse().unwrap();
++      app.setting("ignoreBlockedMessages").switch(false);
++      app.event("MESSAGE_CREATE", message);
++      folds::folded(id)
++   };
++
++   assert!(left_out(&with_embed(920, "spoiler", "A film")));
++   assert!(left_out(&with_embed(921, "look", "spoiler")));
++   assert!(!left_out(&with_embed(922, "look", "A film")));
++});
++
++scenario!(a_broken_pattern_is_named, |app| {
++   app.setting("useRegex").switch(true);
++   app.setting("blockedWords").text("fine\nsp[oiler");
++
++   assert_eq!(app.toasts(), ["Patterns that can't be used: sp[oiler"]);
++});
++
++scenario!(folds_a_new_message_when_they_are_not_left_out, |app| {
++   app.setting("ignoreBlockedMessages").switch(false);
++   app.setting("blockedWords").text("spoiler, leak");
++
++   let blocked = Message::new(910).saying("a leak");
++   let fine = Message::new(911).saying("nothing to see");
++
++   assert!(app.receive(Event::MessageCreate, &blocked).is_some());
++   assert!(app.receive(Event::MessageCreate, &fine).is_some());
++   assert!(folds::folded(910));
++   assert!(!folds::folded(911));
++});
++
++scenario!(an_edit_folds_a_message_and_takes_it_out_again, |app| {
+    app.setting("blockedWords").text("spoiler");
++   let said = |content| Message::new(912).saying(content);
+ 
+-   let mine = Message::new(900).by(app.me()).saying("spoiler ahead");
++   assert!(
++      app.receive(Event::MessageUpdate, &said("a spoiler"))
++         .is_some()
++   );
++   assert!(folds::folded(912));
++   assert!(
++      app.receive(Event::MessageUpdate, &said("fine now"))
++         .is_some()
++   );
++   assert!(!folds::folded(912));
++});
++
++scenario!(hides_completely_when_set_to, |app| {
++   app.setting("hideCompletely").switch(true);
++   app.setting("ignoreBlockedMessages").switch(false);
++   app.setting("blockedWords").text("spoiler");
++
++   let blocked = Message::new(913).saying("a spoiler");
++
++   assert!(app.receive(Event::MessageCreate, &blocked).is_none());
++   assert!(!folds::folded(913));
++});
++
++scenario!(leaves_my_messages_with_another_account_signed_in, |app| {
++   app.setting("blockedWords").text("spoiler");
++   app.change(Change::SignedIn);
++   app.change(Change::SignedInElsewhere { server: 700 });
++
++   let mine = Message::new(914).by(app.me()).saying("a spoiler");
++   let theirs = Message::new(915).saying("a spoiler");
+ 
+    assert!(app.receive(Event::MessageCreate, &mine).is_some());
++   assert!(app.receive(Event::MessageCreate, &theirs).is_none());
+ });
+ 
+-scenario!(never_hides_own_messages_across_accounts, |app| {
++scenario!(never_hides_the_accounts_own_message, |app| {
+    app.setting("blockedWords").text("spoiler");
+-   let first = app.me();
+-   let second = 42;
+-   let stranger = 99;
+ 
+-   // A second account signing in via READY must not hide the first account's
+-   // own messages, and switching accounts must keep the new account's sends.
+-   app.gateway_json(Event::Ready, r#"{"user":{"id":"42"}}"#);
+-   assert!(app.receive(Event::MessageCreate, &Message::new(900).by(first).saying("spoiler")).is_some());
+-   assert!(app.receive(Event::MessageCreate, &Message::new(901).by(second).saying("spoiler")).is_some());
++   let mine = Message::new(900).by(app.me()).saying("spoiler ahead");
+ 
+-   app.accounts(77, false);
+-   assert!(app.receive(Event::MessageCreate, &Message::new(902).by(77).saying("spoiler")).is_some());
+-   assert!(app.receive(Event::MessageCreate, &Message::new(903).by(stranger).saying("spoiler")).is_none());
++   assert!(app.receive(Event::MessageCreate, &mine).is_some());
+ });
+ 
+ scenario!(hides_an_edit_that_adds_a_blocked_word, |app| {
++   app.setting("hideCompletely").switch(true);
+    app.setting("blockedWords").text("spoiler");
+ 
+    let edit = Message::new(900).saying("edited: spoiler");
+@@ -150,3 +216,35 @@ scenario!(a_pattern_that_takes_too_long_blocks_nothing, |app| {
+          .any(|setting| setting.key == "slowPatterns")
+    );
+ });
++
++fn page_with_a_blocked_person(app: &App) -> Vec<String> {
++   let (spammer, other) = (app.user().id(), app.user().id());
++   app.change(Change::Blocked { user: spammer });
++   let channel = app.dm().open().id();
++   let said = |id: u64, by: u64, text: &str| {
++      serde_json::to_value(Message::new(id).in_channel(channel).by(by).saying(text)).unwrap()
++   };
++   let page = std::iter::once(said(2_000, spammer, "hello"))
++      .chain((0..49).map(|at| said(1_999 - at, other, "fine")))
++      .collect::<Vec<_>>();
++   app.answer(
++      Api::Messages { channel },
++      200,
++      &[said(950, other, "a spoiler"), said(949, other, "fine")],
++   );
++   let read: Vec<serde_json::Value> = app.reads(Read::Messages { channel }, &page);
++   read
++      .iter()
++      .map(|message| message["id"].as_str().unwrap().to_owned())
++      .collect()
++}
++
++scenario!(what_fills_up_a_page_is_checked_for_words_too, beside: "no-blocked-messages", |app| {
++   app.setting("blockedWords").text("spoiler");
++
++   let shown = page_with_a_blocked_person(app);
++
++   assert!(!shown.contains(&"2000".to_owned()), "the blocked person is out");
++   assert!(shown.contains(&"950".to_owned()), "their place is filled");
++   assert!(folds::folded(950), "and the word in it is folded");
++});
+diff --git a/crates/plugin-harness/tests/plugins/gif_shuffle.rs b/crates/plugin-harness/tests/plugins/gif_shuffle.rs
+index 1f2816dd..450ac43d 100644
+--- a/crates/plugin-harness/tests/plugins/gif_shuffle.rs
++++ b/crates/plugin-harness/tests/plugins/gif_shuffle.rs
+@@ -78,3 +78,44 @@ scenario!(says_when_discord_refuses, |app| {
+ 
+    assert_eq!(app.toasts(), ["Discord refused the GIF (403)"]);
+ });
++
++scenario!(a_gif_is_as_silent_as_every_other_message, beside: "silent-message-toggle", |app| {
++   app.setting_of("silent-message-toggle", "always").switch(true);
++   app.favorite_gif(GIF);
++   let channel = app.dm().open();
++   app.reply(
++      Api::SendMessage {
++         channel: channel.id(),
++         content: GIF.to_owned(),
++      },
++      200,
++   );
++
++   app.button(MountSlot::GifPicker).press();
++
++   let sent = app.raw_requests().pop().expect("the GIF is sent");
++   let body = serde_json::from_slice::<serde_json::Value>(&sent.body).expect("JSON");
++   assert_eq!(body["content"], GIF);
++   assert_eq!(body["flags"], 1 << 12);
++   assert_eq!(app.toasts(), [""; 0]);
++});
++
++scenario!(the_silent_bell_counts_for_a_gif_too, beside: "silent-message-toggle", |app| {
++   app.favorite_gif(GIF);
++   let channel = app.dm().open();
++   app.reply(
++      Api::SendMessage {
++         channel: channel.id(),
++         content: GIF.to_owned(),
++      },
++      200,
++   );
++   let bell = || app.button(MountSlot::ComposerActions);
++   bell().press();
++   assert_eq!(bell().label(), "Turn off silent messages");
++
++   app.button(MountSlot::GifPicker).press();
++
++   assert_eq!(app.toasts(), [""; 0]);
++   assert_eq!(bell().label(), "Turn on silent messages", "the GIF took it");
++});
+diff --git a/crates/plugin-harness/tests/plugins/text_replace.rs b/crates/plugin-harness/tests/plugins/text_replace.rs
+index d8795e02..f32f86b6 100644
+--- a/crates/plugin-harness/tests/plugins/text_replace.rs
++++ b/crates/plugin-harness/tests/plugins/text_replace.rs
+@@ -157,3 +157,18 @@ scenario!(a_rule_that_takes_too_long_is_skipped_and_told, |app| {
+    app.setting("rules").text("brb=>be right back");
+    assert_eq!(slow(), None);
+ });
++
++scenario!(a_rule_reads_what_was_typed_before_links_get_a_mirror, beside: "fix-embeds", |app| {
++   app.setting("rules").text("x.com=>example.org");
++
++   assert_eq!(
++      app.send("https://x.com/sunbird/status/1").as_deref(),
++      Some("https://example.org/sunbird/status/1")
++   );
++   app.restart();
++   assert_eq!(
++      app.send("https://x.com/sunbird/status/1").as_deref(),
++      Some("https://example.org/sunbird/status/1"),
++      "turned on last, it still runs first"
++   );
++});
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 27f81e00..d9ca140b 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -136,6 +136,8 @@ use crate::{
+          Entity,
+          Lease,
+       },
++      order,
++      pace,
+       pages::{
+          self,
+          Made,
+@@ -1274,6 +1276,18 @@ fn hooked(event: EventId, rewrite: bool) -> bool {
+       .any(|hook| hook.event == event && hook.rewrite == rewrite)
+ }
+ 
++fn by_place<T>(
++   hooks: &mut [T],
++   session: impl Fn(&T) -> &Weak<Session>,
++   place: fn(&str) -> usize,
++) {
++   hooks.sort_by_cached_key(|hook| {
++      session(hook)
++         .upgrade()
++         .map_or(0, |session| place(&session.shared.name))
++   });
++}
++
+ fn front_last<T>(hooks: Vec<(T, u32, bool)>) -> Vec<(T, u32)> {
+    lookers_last(hooks, |&(.., front)| !front)
+       .into_iter()
+@@ -1291,6 +1305,9 @@ fn hooks_for(event: EventId, rewrite: bool, json: &Json) -> Vec<(Weak<Session>,
+       .map(|hook| (hook.session.clone(), hook.tag, hook.front))
+       .collect::<Vec<_>>();
+    let mut hooks = front_last(hooks);
++   if rewrite {
++      by_place(&mut hooks, |(session, _)| session, order::event);
++   }
+    hooks
+ }
+ 
+@@ -1722,10 +1739,11 @@ pub fn intercepts_sends() -> bool {
+ /// `text` after every wasm send hook, or `None` when one drops the send.
+ #[must_use]
+ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
+-   let sends = lock(&SENDS)
++   let mut sends = lock(&SENDS)
+       .iter()
+       .map(|send| (send.session.clone(), send.tag))
+       .collect::<Vec<_>>();
++   by_place(&mut sends, |(session, _)| session, order::text);
+    let place = Place {
+       channel: channel.and_then(|channel| channel.parse().ok()),
+       guild:   None,
+@@ -1844,6 +1862,7 @@ struct Watch {
+ }
+ 
+ static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
++const SILENT_MESSAGES: &str = "silent-message-toggle";
+ static WRITERS_WATCH: AtomicBool = AtomicBool::new(false);
+ 
+ fn watches_changed(watches: &[Watch]) {
+@@ -2201,6 +2220,27 @@ async fn set_game_activity(
+    })
+ }
+ 
++fn as_silent(path: &str, body: Vec<u8>) -> Vec<u8> {
++   let hooks = lock(&WATCHES)
++      .iter()
++      .filter(|watch| watch.requests && endpoint::is(&watch.endpoint, path))
++      .map(|watch| (watch.id, watch.session.clone()))
++      .collect::<Vec<_>>();
++   let silent = hooks
++      .into_iter()
++      .filter(|(_, session)| {
++         session
++            .upgrade()
++            .is_some_and(|session| session.shared.name == SILENT_MESSAGES)
++      })
++      .map(|(id, _)| id)
++      .collect::<Vec<_>>();
++   match intercept_request(&silent, "POST", path, &body) {
++      Ok(RequestAction::Replace(body)) => body,
++      _ => body,
++   }
++}
++
+ async fn api(
+    plugin: &Arc<Shared>,
+    method: &'static str,
+@@ -2210,6 +2250,14 @@ async fn api(
+    if !path.starts_with('/') || crate::discord::guarded(method, &path) {
+       return Err(discord::RequestError::BadPath);
+    }
++   let shares = method == "GET" && pace::shares(&plugin.name);
++   let (path, turn) = if shares {
++      let (path, first) = pace::marked(path);
++      let turn = pace::turn(&path, first).await;
++      (path, Some(turn.ok_or(discord::RequestError::Network)?))
++   } else {
++      (path, None)
++   };
+    let sent = off_thread(plugin, move || {
+       let platform = crate::platform().ok_or(discord::RequestError::NoSessionYet)?;
+       let headers = body
+@@ -2217,8 +2265,12 @@ async fn api(
+          .then(|| ("Content-Type".to_owned(), "application/json".to_owned()))
+          .into_iter()
+          .collect();
++      let mut body = body.map_or_default(String::into_bytes);
++      if method == "POST" && endpoint::messages_of(&path).is_some() {
++         body = as_silent(&path, body);
++      }
+       platform
+-         .discord(method, &path, headers, body.map_or_default(String::into_bytes))
++         .discord(method, &path, headers, body)
+          .map_err(|err| {
+             match err {
+                crate::discord::DiscordError::NoSession
+@@ -2233,6 +2285,10 @@ async fn api(
+    .await
+    .ok_or(discord::RequestError::Network)??;
+    let body = String::from_utf8_lossy(&sent.body).into_owned();
++   if shares && sent.status == 429 {
++      pace::refused(&body);
++   }
++   drop(turn);
+    // Not an error reply, which quotes back whatever the plugin sent, and not a
+    // write's.
+    if method == "GET" && (200..300).contains(&sent.status) {
+@@ -2754,11 +2810,12 @@ pub fn intercept_response(
+    if crate::discord::private(path) {
+       return (status, body);
+    }
+-   let watches = lock(&WATCHES)
++   let mut watches = lock(&WATCHES)
+       .iter()
+       .filter(|watch| matched.contains(&watch.id) && endpoint::is(&watch.endpoint, path))
+       .map(|watch| (watch.session.clone(), watch.tag, watch.writes))
+       .collect::<Vec<_>>();
++   by_place(&mut watches, |(session, ..)| session, order::answer);
+    let watches = lookers_last(watches, |&(.., writes)| writes);
+    let mut draft = Draft::new(status, body);
+    for (session, tag, writes) in watches {
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index cd19203c..620361b2 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -25,6 +25,8 @@ pub(crate) mod database;
+ pub mod files;
+ pub mod imports;
+ pub mod json;
++mod order;
++mod pace;
+ pub mod pages;
+ pub mod picks;
+ pub mod regex;
+diff --git a/crates/runtime/src/wasm/order.rs b/crates/runtime/src/wasm/order.rs
+new file mode 100644
+index 00000000..bb5e1233
+--- /dev/null
++++ b/crates/runtime/src/wasm/order.rs
+@@ -0,0 +1,106 @@
++const TEXT: Places = Places {
++   first: &[
++      "silent-message-toggle",
++      "text-replace",
++      "send-timestamps",
++      "gif-names",
++   ],
++   last:  &["links-embeds", "privacy-shield", "fix-embeds"],
++};
++const EVENT: Places = Places {
++   first: &["block-keywords", "no-blocked-messages"],
++   last:  &[],
++};
++const ANSWER: Places = Places {
++   first: &["message-logger"],
++   last:  &[
++      "no-profile-themes",
++      "no-blocked-messages",
++      "block-keywords",
++      "notifications-pings",
++   ],
++};
++
++struct Places {
++   first: &'static [&'static str],
++   last:  &'static [&'static str],
++}
++
++impl Places {
++   fn of(&self, plugin: &str) -> usize {
++      let at = |names: &[&str]| names.iter().position(|name| *name == plugin);
++      at(self.first)
++         .or_else(|| Some(self.first.len() + 1 + at(self.last)?))
++         .unwrap_or(self.first.len())
++   }
++}
++
++pub fn text(plugin: &str) -> usize {
++   TEXT.of(plugin)
++}
++
++pub fn event(plugin: &str) -> usize {
++   EVENT.of(plugin)
++}
++
++pub fn answer(plugin: &str) -> usize {
++   ANSWER.of(plugin)
++}
++
++#[cfg(test)]
++mod tests {
++   fn sorted<'names>(place: fn(&str) -> usize, mut names: Vec<&'names str>) -> Vec<&'names str> {
++      names.sort_by_key(|name| place(name));
++      names
++   }
++
++   #[test]
++   fn links_are_clean_before_they_go_to_a_mirror() {
++      assert_eq!(
++         sorted(super::text, vec![
++            "fix-embeds",
++            "added-by-the-user",
++            "privacy-shield",
++            "text-replace",
++         ]),
++         [
++            "text-replace",
++            "added-by-the-user",
++            "privacy-shield",
++            "fix-embeds"
++         ]
++      );
++   }
++
++   #[test]
++   fn hidden_messages_reach_no_other_plugin() {
++      assert_eq!(
++         sorted(super::event, vec![
++            "links-embeds",
++            "no-blocked-messages",
++            "block-keywords"
++         ]),
++         ["block-keywords", "no-blocked-messages", "links-embeds"]
++      );
++   }
++
++   #[test]
++   fn deleted_messages_are_back_before_words_are_blocked() {
++      assert_eq!(
++         sorted(super::answer, vec![
++            "block-keywords",
++            "no-profile-themes",
++            "message-actions",
++            "message-logger",
++            "no-blocked-messages",
++         ]),
++         [
++            "message-logger",
++            "message-actions",
++            "no-profile-themes",
++            "no-blocked-messages",
++            "block-keywords",
++         ]
++      );
++   }
++}
+diff --git a/crates/runtime/src/wasm/pace.rs b/crates/runtime/src/wasm/pace.rs
+new file mode 100644
+index 00000000..09275854
+--- /dev/null
++++ b/crates/runtime/src/wasm/pace.rs
+@@ -0,0 +1,210 @@
++use std::{
++   sync::{
++      Mutex,
++      PoisonError,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use futures::channel::oneshot;
++
++use super::session::{
++   clock,
++   exec,
++};
++
++const SHARING: [&str; 3] = ["valid-user", "expressions", "links-embeds"];
++const FIRST: &str = "#first";
++const GAP: Duration = Duration::from_secs(1);
++const UNNAMED: f64 = 60.0;
++const LONGEST: f64 = 3_600.0;
++
++struct Waiting {
++   path:  String,
++   first: bool,
++   go:    oneshot::Sender<Turn>,
++}
++
++struct Line {
++   waiting:  Vec<Waiting>,
++   running:  Option<String>,
++   ready_at: Option<Instant>,
++}
++
++static LINE: Mutex<Line> = Mutex::new(Line {
++   waiting:  Vec::new(),
++   running:  None,
++   ready_at: None,
++});
++
++fn line() -> std::sync::MutexGuard<'static, Line> {
++   LINE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub struct Turn(());
++
++impl Drop for Turn {
++   fn drop(&mut self) {
++      {
++         let mut line = line();
++         line.running = None;
++         line.pause(clock() + GAP);
++      }
++      next();
++   }
++}
++
++impl Line {
++   fn pause(&mut self, until: Instant) {
++      self.ready_at = self.ready_at.max(Some(until));
++   }
++
++   fn asks(&mut self, path: &str, first: bool) -> bool {
++      if let Some(waiting) = self.waiting.iter_mut().find(|waiting| waiting.path == path) {
++         waiting.first |= first;
++         return true;
++      }
++      self.running.as_deref() == Some(path)
++   }
++
++   fn pick(&mut self) -> Option<Waiting> {
++      self.waiting.retain(|waiting| !waiting.go.is_canceled());
++      if self.waiting.is_empty() {
++         return None;
++      }
++      let at = self
++         .waiting
++         .iter()
++         .position(|waiting| waiting.first)
++         .unwrap_or_default();
++      Some(self.waiting.remove(at))
++   }
++}
++
++pub fn shares(plugin: &str) -> bool {
++   SHARING.contains(&plugin)
++}
++
++pub fn marked(path: String) -> (String, bool) {
++   match path.strip_suffix(FIRST) {
++      Some(bare) => (bare.to_owned(), true),
++      None => (path, false),
++   }
++}
++
++pub async fn turn(path: &str, first: bool) -> Option<Turn> {
++   let (go, turn) = oneshot::channel();
++   {
++      let mut line = line();
++      if line.asks(path, first) {
++         return None;
++      }
++      line.waiting.push(Waiting {
++         path: path.to_owned(),
++         first,
++         go,
++      });
++   }
++   next();
++   turn.await.ok()
++}
++
++fn next() {
++   let picked = {
++      let mut line = line();
++      if line.running.is_some() || line.waiting.is_empty() {
++         return;
++      }
++      let left = line
++         .ready_at
++         .map_or(Duration::ZERO, |at| at.saturating_duration_since(clock()));
++      if !left.is_zero() {
++         drop(line);
++         if let Some(exec) = exec() {
++            exec.after(left, Box::new(next));
++         }
++         return;
++      }
++      let Some(picked) = line.pick() else {
++         return;
++      };
++      line.running = Some(picked.path);
++      picked.go
++   };
++   let _ = picked.send(Turn(()));
++}
++
++pub fn refused(body: &str) {
++   #[derive(serde::Deserialize)]
++   struct Refusal {
++      retry_after: f64,
++   }
++   let seconds = serde_json::from_str::<Refusal>(body)
++      .ok()
++      .map(|refusal| refusal.retry_after)
++      .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
++      .unwrap_or(UNNAMED)
++      .min(LONGEST);
++   line().pause(clock() + Duration::from_secs_f64(seconds));
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn ask(line: &mut Line, path: &str, first: bool) -> Option<oneshot::Receiver<Turn>> {
++      if line.asks(path, first) {
++         return None;
++      }
++      let (go, turn) = oneshot::channel();
++      line.waiting.push(Waiting {
++         path: path.to_owned(),
++         first,
++         go,
++      });
++      Some(turn)
++   }
++
++   fn order(line: &mut Line) -> Vec<String> {
++      std::iter::from_fn(|| line.pick().map(|waiting| waiting.path)).collect()
++   }
++
++   #[test]
++   fn what_is_pointed_at_goes_first_and_nothing_twice() {
++      let mut line = Line {
++         waiting:  Vec::new(),
++         running:  Some("/on-its-way".to_owned()),
++         ready_at: None,
++      };
++      let _one = ask(&mut line, "/1", false);
++      let _two = ask(&mut line, "/2", false);
++      let _three = ask(&mut line, "/3", true);
++      assert!(ask(&mut line, "/2", true).is_none(), "it waits already");
++      assert!(ask(&mut line, "/on-its-way", true).is_none());
++      assert_eq!(order(&mut line), ["/2", "/3", "/1"]);
++   }
++
++   #[test]
++   fn a_plugin_that_stopped_holds_nobody_up() {
++      let mut line = Line {
++         waiting:  Vec::new(),
++         running:  None,
++         ready_at: None,
++      };
++      drop(ask(&mut line, "/gone", true));
++      let _next = ask(&mut line, "/next", false);
++      assert_eq!(order(&mut line), ["/next"]);
++   }
++
++   #[test]
++   fn the_mark_never_leaves() {
++      assert_eq!(
++         marked("/a?b=1#first".to_owned()),
++         ("/a?b=1".to_owned(), true)
++      );
++      assert_eq!(marked("/a?b=1".to_owned()), ("/a?b=1".to_owned(), false));
++   }
++}
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 10c88729..065bb03b 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -1052,7 +1052,7 @@ pub fn manual_time() {
+    MANUAL.get_or_init(Instant::now);
+ }
+ 
+-fn clock() -> Instant {
++pub(crate) fn clock() -> Instant {
+    MANUAL.get().map_or_else(Instant::now, |&start| start + skew())
+ }
+ 

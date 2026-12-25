@@ -36,7 +36,9 @@ fn posts(app: &App, path: &str, body: &Value) -> Option<Value> {
     app.elapse(Duration::ZERO);
     match action {
         RequestAction::Pass => serde_json::from_str(&body).ok(),
-        RequestAction::Replace(body) => serde_json::from_slice(&body).ok(),
+        RequestAction::Replace(body) | RequestAction::Rewrite { body, .. } => {
+            serde_json::from_slice(&body).ok()
+        }
         RequestAction::Drop | RequestAction::Respond { .. } => None,
     }
 }
@@ -95,6 +97,63 @@ scenario!(strips_a_share_id_only_where_it_tracks, |app| {
             .as_deref(),
         Some("https://www.tiktok.com/@sunbird?lang=en")
     );
+});
+
+const LIST: &str = include_str!("../src/clearurls/data.min.json");
+
+fn listed_link(rules: &Value) -> Option<(String, String)> {
+    let host = rules["urlPattern"]
+        .as_str()?
+        .strip_prefix(r"^https?:\/\/(?:[a-z0-9-]+\.)*?")?
+        .replace(r"(?:\.[a-z]{2,}){1,}", ".com")
+        .replace(r"\.", ".");
+    let plain = |text: &str, more: char| {
+        text.chars()
+            .all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || letter == more)
+    };
+    let host = Some(host).filter(|host| {
+        host.contains('.') && host.split('.').all(|part| !part.is_empty() && plain(part, '-'))
+    })?;
+    let rule = rules["rules"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|rule| plain(rule, '_'))?;
+    let page = format!("https://www.{host}/page");
+    Some((
+        format!("{page}?{rule}=1&keep_me=2"),
+        format!("{page}?keep_me=2"),
+    ))
+}
+
+scenario!(cleans_every_site_of_the_list, |app| {
+    app.setting("ClearUrls").switch(true);
+    let list: Value = serde_json::from_str(LIST).expect("the list is JSON");
+    let links = list["providers"]
+        .as_object()
+        .expect("the list has sites")
+        .values()
+        .filter_map(listed_link)
+        .collect::<Vec<_>>();
+    assert!(links.len() > 100, "{}", links.len());
+    for (link, clean) in links {
+        assert_eq!(app.send(&link), Some(clean));
+    }
+    let unread = phoenix_runtime::console::lines()
+        .iter()
+        .any(|line| line.text.contains("a rule of the list is not read"));
+    assert!(!unread);
+});
+
+scenario!(leaves_links_the_list_spares, |app| {
+    app.setting("ClearUrls").switch(true);
+    for link in [
+        "https://accounts.google.com/x?utm_source=a",
+        "https://accounts.google.com/x?client=a",
+        "https://cdn.discordapp.com/attachments/1/2/a.png?ex=1&is=2&hm=3",
+    ] {
+        assert_eq!(app.send(link).as_deref(), Some(link));
+    }
 });
 
 scenario!(keeps_a_link_with_nothing_to_strip, |app| {

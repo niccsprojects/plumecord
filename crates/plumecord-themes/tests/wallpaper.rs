@@ -3,11 +3,11 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use flate2::{Compress, Compression as Level, FlushCompress};
-use plumecord_themes::store::{Dirs, keep_image};
+use plumecord_themes::store::{Dirs, MAX_IMAGE, StoreError, keep_image};
 use plumecord_themes::theme::Fit;
 use plumecord_themes::wallpaper::{
-    BUCKET, DRAW_SIDE, Entry, ImageError, Kind, MAX_CACHE, Reach, bucket, cached, decodes,
-    dimensions, enlarge, load, prepare, sniff, soft, step_blur, tones, trim,
+    BUCKET, DRAW_SIDE, Entry, ImageError, Kind, MAX_CACHE, MAX_SOURCE, Reach, bucket, cached,
+    decodes, dimensions, enlarge, kept, load, prepare, sniff, soft, step_blur, tones, trim,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -233,6 +233,28 @@ fn dimension_bomb_is_refused_before_decoding() {
         Err(ImageError::Damaged)
     );
     assert_eq!(decodes(), before);
+}
+
+#[test]
+fn a_large_picture_is_made_small_enough_to_keep() {
+    let (_temp, dirs) = setup();
+    let small = rgb_png(64, 64, &gradient(64, 64));
+    assert_eq!(kept(small.clone()), Ok(small.clone()));
+    let (width, height) = (3000_u32, 2000_u32);
+    let large = rgb_png(width, height, &noise(3000 * 2000 * 3, 7));
+    assert!(large.len() > MAX_IMAGE);
+    assert_eq!(keep_image(&large, &dirs), Err(StoreError::ImageTooLarge));
+    let kept_bytes = kept(large).unwrap();
+    assert!(kept_bytes.len() <= MAX_IMAGE);
+    let (wide, high) = dimensions(&kept_bytes).unwrap();
+    assert!(wide < width && wide > width / 2);
+    assert_eq!(wide / 3, high / 2);
+    assert!(keep_image(&kept_bytes, &dirs).is_ok());
+    let mut junk = vec![0; MAX_IMAGE + 1];
+    assert_eq!(kept(junk.clone()), Err(ImageError::Type));
+    junk.resize(MAX_SOURCE + 1, 0);
+    junk[..33].copy_from_slice(&small[..33]);
+    assert_eq!(kept(junk), Err(ImageError::TooLarge));
 }
 
 #[test]

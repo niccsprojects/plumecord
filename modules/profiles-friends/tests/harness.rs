@@ -505,7 +505,7 @@ scenario!(no_review_is_posted_without_a_press, |app| {
     assert_eq!(page.hinted(Hints::ICON), 3);
     assert_eq!(page.hinted(Hints::HOVER), 1);
     assert_eq!(page.hinted(Hints::SUBMIT), 1);
-    assert_eq!(page.hinted(Hints::POSITIVE), 0);
+    assert_eq!(page.hinted(Hints::POSITIVE), 1);
     assert_eq!(page.hinted(Hints::DANGER), 0);
     page.type_text(0, "Great to work with");
 
@@ -526,6 +526,36 @@ scenario!(no_review_is_posted_without_a_press, |app| {
     assert!(post.body.contains("Great to trade with"));
     assert!(post.body.contains("reviewdb-token"));
     only_reviewdb(app);
+});
+
+scenario!(a_draft_is_never_posted_by_another_account, |app| {
+    app.setting("ReviewDB").switch(true);
+    let (me, other) = (app.me(), app.me() + 1);
+    signed_in(app);
+    app.accounts(other, true);
+    signed_in(app);
+    app.accounts(me, true);
+    let person = app.user();
+    answer(app, person.id(), &[]);
+    let tab = app.profile_tab("User Reviews");
+    tab.open(person);
+    tab.open(person);
+    let page = app.page();
+    page.type_text(0, "Great to work with");
+    app.accounts(other, true);
+    page.submit(0, "Great to work with");
+    assert!(app.fetched().iter().all(|sent| sent.method == "GET"));
+
+    app.accounts(me, true);
+    tab.open(person);
+    tab.open(person);
+    app.page().submit(0, "Great to work with");
+    let posted = app
+        .fetched()
+        .into_iter()
+        .filter(|sent| sent.method == "PUT")
+        .count();
+    assert_eq!(posted, 1, "my own press still goes out");
 });
 
 scenario!(a_review_is_shaped_like_a_message, |app| {
@@ -769,4 +799,31 @@ scenario!(linked_accounts_stand_before_the_reviews, |app| {
     opens(app, HER, &json!([linked("twitch", "1", "her")]));
     let first = icons(app, HER).remove(0);
     assert_eq!(first.0, "her");
+});
+
+scenario!(blocked_reviewers_are_listed_in_both_shapes, |app| {
+    app.setting("ReviewDB").switch(true);
+    app.approve_authorization();
+    app.web(
+        &format!("{API}/auth"),
+        200,
+        &json!({ "success": true, "token": "reviewdb-token" }),
+    );
+    phoenix_runtime::press("profiles-friends", "login");
+    app.elapse(Duration::ZERO);
+    let rude = json!({ "discordID": "77", "username": "rude" });
+    for reply in [json!([rude]), json!({ "success": true, "users": [rude] })] {
+        app.web(&format!("{API}/blocks"), 200, &reply);
+        let before = app.fetched().len();
+        app.pick(0);
+        phoenix_runtime::press("profiles-friends", "blocks");
+        app.elapse(Duration::ZERO);
+
+        let sent = app.fetched().split_off(before);
+        assert!(
+            sent.iter()
+                .any(|sent| sent.method == "PATCH" && sent.body.contains("unblock")),
+            "{reply}: {sent:?}"
+        );
+    }
 });

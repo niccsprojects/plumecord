@@ -2,14 +2,17 @@ use std::cell::{Cell as Flag, RefCell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+use crate::drawing::RED;
+use crate::entries::STATE;
+use crate::events::{put_back, with_removed};
+use crate::options::switch;
 use crate::sunbird::plugin::host::defer;
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{Decorator, Rendered, decorate};
-
-use crate::{Hook, RED, STATE, Toggle, fields, host, put_back, switch, with_removed};
+use crate::{Hook, Toggle, fields, host};
 
 pub const DELETE_STYLE: &str = "deleteStyle";
 pub const COLLAPSE: &str = "collapseDeleted";

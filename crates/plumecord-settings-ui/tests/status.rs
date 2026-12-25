@@ -73,15 +73,19 @@ fn update_line_for_each_outcome() {
         "Plumecord 0.2.0, updates were not checked this time"
     );
     assert_eq!(
-        build_line(&status("current", "inject")),
+        build_line(&status("current", "inject"), true),
         "Discord 2.0.101321, supported"
     );
     assert_eq!(
-        build_line(&status("current", "unsupported")),
+        build_line(&status("current", "inject"), false),
+        "Discord 2.0.101321, not tested with Plumecord yet, some features may be missing"
+    );
+    assert_eq!(
+        build_line(&status("current", "unsupported"), false),
         "Discord 2.0.101321, waiting for support"
     );
     for launch in ["boot-guard", "quarantined", "asked"] {
-        let line = build_line(&status("current", launch));
+        let line = build_line(&status("current", launch), true);
         assert!(line.starts_with("Discord 2.0.101321, "), "{line}");
     }
 }
@@ -200,7 +204,7 @@ fn the_hold_line_says_what_is_held_and_what_waits() {
     );
     assert_eq!(
         hold_line(&held("holding", true, None)),
-        "Discord 2.0.101652 is the newest. Newer ones wait until Plumecord supports them"
+        "Staying on Discord 2.0.101652 until Plumecord supports a newer one"
     );
     assert_eq!(
         hold_line(&held("supported", false, Some("2.0.101700"))),

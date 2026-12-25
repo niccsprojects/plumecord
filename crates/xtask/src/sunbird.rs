@@ -334,7 +334,6 @@ fn patched_at<T>(
 
 const SDK_PATHS: [&str; 3] = ["wit/", "crates/sdk/", "crates/sdk-macros/"];
 const THEMES_PATHS: [&str; 1] = ["crates/themes/"];
-const THEMES_PATCHED_BY: &str = "0004-";
 
 #[must_use]
 pub fn touches_sdk(patch: &str) -> Vec<String> {
@@ -342,12 +341,8 @@ pub fn touches_sdk(patch: &str) -> Vec<String> {
 }
 
 #[must_use]
-pub fn touches_themes(name: &str, patch: &str) -> Vec<String> {
-    if name.starts_with(THEMES_PATCHED_BY) {
-        Vec::new()
-    } else {
-        touches(patch, &THEMES_PATHS)
-    }
+pub fn touches_themes(patch: &str) -> Vec<String> {
+    touches(patch, &THEMES_PATHS)
 }
 
 pub(crate) fn touches(patch: &str, dirs: &[&str]) -> Vec<String> {
@@ -407,8 +402,7 @@ pub fn check() -> Result<(), XtaskError> {
     for patch in list_patches(&root().join("patches/sunbird"))? {
         let text = std::fs::read_to_string(&patch).map_err(io_err(patch.display().to_string()))?;
         touched.extend(touches_sdk(&text));
-        let name = patch.file_name().unwrap_or_default().to_string_lossy();
-        themes.extend(touches_themes(&name, &text));
+        themes.extend(touches_themes(&text));
     }
     if !touched.is_empty() {
         return Err(XtaskError::SdkPatched(touched.join(", ")));
@@ -534,11 +528,8 @@ mod tests {
     }
 
     #[test]
-    fn later_patches_must_not_touch_the_themes_crate() {
+    fn no_patch_may_touch_the_themes_crate() {
         let themes = "diff --git a/crates/themes/src/css.rs b/crates/themes/src/css.rs\n";
-        assert_eq!(
-            touches_themes("0067-feat-x.patch", themes),
-            ["crates/themes/src/css.rs"]
-        );
+        assert_eq!(touches_themes(themes), ["crates/themes/src/css.rs"]);
     }
 }

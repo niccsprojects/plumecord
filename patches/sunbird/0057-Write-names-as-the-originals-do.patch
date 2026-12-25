@@ -1,0 +1,3057 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Write names as the originals do
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/lib.rs              |  19 +-
+ crates/plugin-harness/src/session.rs          |   2 +-
+ .../tests/plugins/no_profile_themes.rs        |  10 +
+ .../tests/plugins/show_me_your_name.rs        | 121 +++-
+ crates/runtime-desktop/src/accessories.rs     |  95 ++-
+ crates/runtime-desktop/src/author_text.rs     | 353 ++++++++++
+ crates/runtime-desktop/src/channels.rs        |   2 +-
+ crates/runtime-desktop/src/headers.rs         | 619 +++++++++++++-----
+ crates/runtime-desktop/src/lib.rs             |   1 +
+ crates/runtime-desktop/src/members.rs         |   6 +-
+ crates/runtime/src/platform.rs                |   2 +
+ crates/runtime/src/streamer.rs                | 201 ++++++
+ crates/runtime/src/wasm/decorations.rs        |   1 +
+ crates/sigs/src/locate.rs                     |  13 +
+ crates/sigs/src/locate/header.rs              | 301 +++++++++
+ crates/sigs/src/located.rs                    |   5 +
+ plugins/Cargo.lock                            |   4 +-
+ plugins/no-profile-themes/Cargo.toml          |   2 +-
+ plugins/no-profile-themes/src/lib.rs          | 152 +++--
+ plugins/show-me-your-name/Cargo.toml          |   2 +-
+ plugins/show-me-your-name/src/lib.rs          | 191 ++++--
+ plugins/show-timeout-duration/src/lib.rs      |   4 +
+ 22 files changed, 1848 insertions(+), 258 deletions(-)
+ create mode 100644 crates/runtime/src/streamer.rs
+
+diff --git a/crates/plugin-harness/src/lib.rs b/crates/plugin-harness/src/lib.rs
+index 411e9078..8f9dcf27 100644
+--- a/crates/plugin-harness/src/lib.rs
++++ b/crates/plugin-harness/src/lib.rs
+@@ -27,21 +27,24 @@ pub use app::{
+    ChannelAction,
+    Draft,
+    Event,
+-   Keys,
++   Fetched,
+    MediaButton,
++   MenuRow,
+    Message,
+    Method,
+    Panel,
+    Posted,
+    Preview,
++   ProfileTab,
+    Read,
+    Received,
+    Routine,
+    Server,
+-   ServerAction,
+    User,
+    UserAction,
+    run,
++   run_beside,
++   run_off,
+    run_with_settings,
+    run_with_storage,
+ };
+@@ -132,12 +135,22 @@ macro_rules! scenario {
+          );
+       }
+    };
++   ($name:ident, beside: [$($beside:expr),+], | $app:ident | $body:block) => {
++      #[test]
++      fn $name() {
++         $crate::run_beside(
++            concat!(module_path!(), "::", stringify!($name)),
++            &[$($beside),+],
++            |$app: &$crate::App| $body,
++         );
++      }
++   };
+    ($name:ident, beside: $beside:expr, | $app:ident | $body:block) => {
+       #[test]
+       fn $name() {
+          $crate::run_beside(
+             concat!(module_path!(), "::", stringify!($name)),
+-            $beside,
++            &[$beside],
+             |$app: &$crate::App| $body,
+          );
+       }
+diff --git a/crates/plugin-harness/src/session.rs b/crates/plugin-harness/src/session.rs
+index 285a7f8b..690a58c5 100644
+--- a/crates/plugin-harness/src/session.rs
++++ b/crates/plugin-harness/src/session.rs
+@@ -234,7 +234,7 @@ impl Session {
+          return Ok(session);
+       }
+       session.turn(true)?;
+-      if let Some(beside) = beside {
++      for beside in beside {
+          phoenix_runtime::set_enabled(beside, true);
+          session.wait()?;
+       }
+diff --git a/crates/plugin-harness/tests/plugins/no_profile_themes.rs b/crates/plugin-harness/tests/plugins/no_profile_themes.rs
+index 4a2950e0..8e37690c 100644
+--- a/crates/plugin-harness/tests/plugins/no_profile_themes.rs
++++ b/crates/plugin-harness/tests/plugins/no_profile_themes.rs
+@@ -4,7 +4,16 @@ use plugin_harness::{
+    scenario,
+ };
+ 
++scenario!(keeps_avatar_decorations_by_default, |app| {
++   let shown = app
++      .receive(Event::MessageCreate, &Message::new(900).decorated())
++      .expect("Discord takes the message");
++
++   assert!(shown.decorated());
++});
++
+ scenario!(strips_the_decoration_from_someone_else, |app| {
++   app.setting("avatarDecorations").switch(true);
+    let shown = app
+       .receive(Event::MessageCreate, &Message::new(900).decorated())
+       .expect("Discord takes the message");
+@@ -13,6 +22,7 @@ scenario!(strips_the_decoration_from_someone_else, |app| {
+ });
+ 
+ scenario!(keeps_my_own_decoration_unless_switched_off, |app| {
++   app.setting("avatarDecorations").switch(true);
+    let mine = Message::new(900).by(app.me()).decorated();
+ 
+    let kept = app
+diff --git a/crates/plugin-harness/tests/plugins/show_me_your_name.rs b/crates/plugin-harness/tests/plugins/show_me_your_name.rs
+index cfd82157..37c14588 100644
+--- a/crates/plugin-harness/tests/plugins/show_me_your_name.rs
++++ b/crates/plugin-harness/tests/plugins/show_me_your_name.rs
+@@ -1,12 +1,14 @@
+ use phoenix_runtime::Decoration;
+ use plugin_harness::{
+    App,
++   Host,
+    User,
+    scenario,
+ };
+ 
+ /// What the plugin writes after `user`'s name in the member list.
+ fn after_name(app: &App, user: User) -> Vec<String> {
++   app.setting("memberList").switch(true);
+    app.decorations(Decoration::MemberName, user.id())
+       .iter()
+       .map(|piece| piece.text().to_owned())
+@@ -17,14 +19,14 @@ scenario!(shows_the_username_of_someone_with_a_nickname, |app| {
+    let user = app.user();
+    app.server().member(user).nickname("Nick");
+ 
+-   assert_eq!(after_name(app, user), [user.username()]);
++   assert_eq!(after_name(app, user), [format!("({})", user.username())]);
+ });
+ 
+ scenario!(shows_the_username_of_someone_with_a_display_name, |app| {
+    let user = app.user();
+    user.display_name("Someone Else");
+ 
+-   assert_eq!(after_name(app, user), [user.username()]);
++   assert_eq!(after_name(app, user), [format!("({})", user.username())]);
+ });
+ 
+ scenario!(shows_a_matching_username_only_when_set_to, |app| {
+@@ -34,7 +36,7 @@ scenario!(shows_a_matching_username_only_when_set_to, |app| {
+ 
+    app.setting("always").switch(true);
+ 
+-   assert_eq!(after_name(app, user), [user.username()]);
++   assert_eq!(after_name(app, user), [format!("({})", user.username())]);
+ });
+ 
+ scenario!(writes_the_username_in_the_style_picked, |app| {
+@@ -46,14 +48,66 @@ scenario!(writes_the_username_in_the_style_picked, |app| {
+    assert_eq!(after_name(app, user), [format!("@{}", user.username())]);
+ });
+ 
+-scenario!(leaves_the_member_list_alone_when_switched_off, |app| {
++scenario!(leaves_the_member_list_alone_until_switched_on, |app| {
+    let user = app.user();
+    user.display_name("Someone Else");
+ 
+-   app.setting("memberList").switch(false);
++   assert!(
++      app.decorations(Decoration::MemberName, user.id())
++         .is_empty()
++   );
++});
+ 
+-   assert!(after_name(app, user).is_empty());
++fn on_a_message(app: &App, user: User) -> Vec<String> {
++   app.decorations(Decoration::AuthorText, user.id())
++      .iter()
++      .flat_map(|rendered| &rendered.pieces)
++      .map(|piece| piece.text.clone())
++      .collect()
++}
++
++scenario!(whatever_discord_shows_follows_the_username, |app| {
++   if !matches!(app.host(), Host::Windows | Host::Linux) {
++      return;
++   }
++   let (bare, named, nicked) = (app.user(), app.user(), app.user());
++   named.display_name("Someone Else");
++   app.server().member(nicked).nickname("Nick");
++   for user in [bare, named, nicked] {
++      assert_eq!(on_a_message(app, user), [
++         user.username(),
++         "({name})".to_owned()
++      ]);
++   }
+ });
++
++scenario!(a_friends_nickname_follows_the_username_everywhere_when_set, |app| {
++   if !matches!(app.host(), Host::Windows | Host::Linux) {
++      return;
++   }
++   let friend = app.user();
++   app.server().member(friend).nickname("Nick");
++   app.store(
++      "relationships",
++      &format!("{:020}", friend.id()),
++      &serde_json::json!({ "user_id": friend.id().to_string(), "type": 1, "nickname": "Pal" }),
++   );
++   app.setting("friendNicknames").pick("always");
++   assert_eq!(on_a_message(app, friend), [
++      friend.username(),
++      "(Pal)".to_owned()
++   ]);
++   app.setting("friendNicknames").pick("fallback");
++   assert_eq!(on_a_message(app, friend), [
++      friend.username(),
++      "({name})".to_owned()
++   ]);
++});
++
++scenario!(somebody_nobody_knows_keeps_their_name, |app| {
++   assert!(app.decorations(Decoration::AuthorText, 77_001).is_empty());
++});
++
+ scenario!(a_friends_nickname_shows_where_it_is_set_to, |app| {
+    if !matches!(app.host(), Host::Windows | Host::Linux) {
+       return;
+@@ -73,3 +127,58 @@ scenario!(a_friends_nickname_shows_where_it_is_set_to, |app| {
+    }
+ });
+ 
++scenario!(messages_can_keep_the_nickname_first, |app| {
++   if !matches!(app.host(), Host::Windows | Host::Linux) {
++      return;
++   }
++   let user = app.user();
++
++   app.setting("mode").pick("nick-user");
++   assert_eq!(on_a_message(app, user), [
++      "{name}".to_owned(),
++      format!("({})", user.username())
++   ]);
++
++   app.setting("mode").pick("user");
++   assert_eq!(on_a_message(app, user), [user.username()]);
++});
++
++scenario!(display_name_can_follow_the_nickname, |app| {
++   let user = app.user();
++   user.display_name("Someone Else");
++   app.server().member(user).nickname("Nick");
++
++   app.setting("displayNames").switch(true);
++
++   assert_eq!(after_name(app, user), ["(Someone Else)"]);
++});
++
++scenario!(display_name_alone_is_not_repeated, |app| {
++   let user = app.user();
++   user.display_name("Someone Else");
++
++   app.setting("displayNames").switch(true);
++
++   assert_eq!(after_name(app, user), [""; 0]);
++});
++
++scenario!(the_mark_for_streamer_mode_is_never_drawn, |app| {
++   if !matches!(app.host(), Host::Windows | Host::Linux) {
++      return;
++   }
++   let user = app.user();
++   app.server().member(user).nickname("Nick");
++   app.setting("memberList").switch(true);
++
++   for place in [Decoration::AuthorText, Decoration::MemberName] {
++      let drawn = app.decorations(place, user.id());
++      assert!(!drawn.is_empty());
++      assert!(
++         drawn
++            .iter()
++            .flat_map(|rendered| &rendered.pieces)
++            .all(|piece| piece.icons.is_empty()),
++         "{drawn:?}"
++      );
++   }
++});
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index a38d8990..4bfb618b 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -147,7 +147,7 @@ pub struct RenderedAccessory {
+    pub reason:     Option<String>,
+ }
+ 
+-/// Where a channel decoration draws in its row.
++/// Where a decoration draws in its row.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub enum Side {
+    /// Before the channel's name, the default.
+@@ -158,9 +158,14 @@ pub enum Side {
+    Leading,
+    /// At the row's right end, from `side: "end"`.
+    End,
++   Name,
+ }
+ 
+ impl RenderedAccessory {
++   pub const fn draws_nothing(&self) -> bool {
++      self.icons.is_empty() && self.text.is_empty()
++   }
++
+    /// What a wasm decorator drew, with its icons registered for drawing.
+    pub fn from_wasm(rendered: &Rendered, side: Side) -> Self {
+       Self {
+@@ -328,7 +333,10 @@ fn icon_of(glyph: &Glyph, text: &str) -> Option<gpui::Icon> {
+       .map(Arc::from);
+    #[cfg(not(windows))]
+    let link = None;
++   if let Some(path) = discords_own(glyph) {
++      return Some(gpui::Icon {
+          frames: [path].into(),
++         frame_ms: 100,
+          color: glyph.color,
+          uri: None,
+          radius: 0,
+@@ -336,6 +344,8 @@ fn icon_of(glyph: &Glyph, text: &str) -> Option<gpui::Icon> {
+          margin: [0; 2],
+          tip,
+          link,
++      });
++   }
+    let frames = glyph
+       .frames
+       .iter()
+@@ -388,7 +398,13 @@ fn margin_of(svg: &str) -> [i16; 2] {
+    })
+ }
+ 
++fn discords_own(glyph: &Glyph) -> Option<&'static str> {
++   let uri = glyph.uri.as_deref()?;
++   uri.strip_prefix("res://")?.strip_prefix("ic_mana_")?;
+    crate::context_menu::find_icon(uri)?;
++   crate::icons::path(&phoenix_runtime::IconSpec::Mana(uri.to_owned()))
++}
++
+ fn picture(glyph: &Glyph) -> Option<(&str, bool)> {
+    const CDN: &str = "https://cdn.discordapp.com/";
+    let uri = glyph.uri.as_deref()?;
+@@ -495,6 +511,13 @@ pub fn redecorate(message_id: Option<u64>) {
+       redraw();
+       return;
+    }
++   if waits(id) {
++      return;
++   }
++   ask_again(id);
++}
++
++fn ask_again(id: u64) {
+    // Wasm decorators only answer on the worker, so dropping the entry drew
+    // the row bare until it did (a one-frame flicker on each redecorate).
+    let queued = CACHE.write().is_ok_and(|mut map| {
+@@ -508,6 +531,37 @@ pub fn redecorate(message_id: Option<u64>) {
+       let _ = ensure_worker().send(id);
+    }
+ }
++
++static UNDRAWN: LazyLock<RwLock<BoundedCache<bool>>> =
++   LazyLock::new(|| RwLock::new(BoundedCache::new(1024)));
++
++fn looks_new(id: u64) {
++   if let Ok(mut undrawn) = UNDRAWN.write() {
++      undrawn.insert(id, false);
++   }
++}
++
++fn waits(id: u64) -> bool {
++   UNDRAWN.write().is_ok_and(|mut undrawn| {
++      let waits = undrawn.contains_key(id);
++      if waits {
++         undrawn.insert(id, true);
++      }
++      waits
++   })
++}
++
++fn drew(id: u64) -> bool {
++   if !UNDRAWN.read().is_ok_and(|undrawn| undrawn.contains_key(id)) {
++      return false;
++   }
++   UNDRAWN.write().is_ok_and(|mut undrawn| {
++      let waited = undrawn.get(id) == Some(&true);
++      undrawn.remove(id);
++      waited
++   })
++}
++
+ static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
+    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
+ static WORKER_TX: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+@@ -562,6 +616,7 @@ fn settled(mut items: Vec<RenderedAccessory>, wasm_after: bool) -> CacheEntry {
+ 
+ pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) {
+    if publish(message_id, items, revision) {
++      looks_new(message_id);
+       redraw();
+    }
+ }
+@@ -602,6 +657,7 @@ pub fn add_resolved(
+       let _ = ensure_worker().send(message_id);
+    }
+    if changed {
++      looks_new(message_id);
+       redraw();
+    }
+ }
+@@ -645,6 +701,10 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
+                   };
+                   let Some(drawn) = MESSAGE_PLACES
+                      .into_iter()
++                     .filter(|&decoration| {
++                        decoration != Decoration::MessageHeaderStart
++                           || crate::headers::has_header(mid)
++                     })
+                      .map(|decoration| {
+                         Some((decoration, phoenix_runtime::wasm_decorate(decoration, mid)?))
+                      })
+@@ -666,7 +726,10 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
+                            .map(|rendered| RenderedAccessory::of_message(decoration, rendered, mid)),
+                      );
+                   }
+-                  any_visible |= complete(mid, items, revision);
++                  if complete(mid, items, revision) {
++                     looks_new(mid);
++                     any_visible = true;
++                  }
+                }
+                if any_visible {
+                   redraw();
+@@ -678,6 +741,9 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
+ }
+ 
+ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedAccessory>> {
++   if drew(message_id) {
++      ask_again(message_id);
++   }
+    let in_header = crate::headers::has_header(message_id);
+    let cached = || {
+       let items = CACHE
+@@ -765,6 +831,17 @@ pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
+       })
+ }
+ 
++pub fn header_start_items(message_id: u64) -> Vec<RenderedAccessory> {
++   CACHE
++      .read()
++      .ok()
++      .and_then(|map| {
++         let items = map.get(message_id)?.shown().iter();
++         Some(items.filter(|item| item.start).cloned().collect())
++      })
++      .unwrap_or_default()
++}
++
+ /// Fast read-only tint lookup for the header detours (called inside
+ /// `MessageRow::render`). Cache misses are queued right afterward by
+ /// `render_row_detour`, which triggers a repaint.
+@@ -1545,6 +1622,20 @@ mod tests {
+          (Some("OWNER"), Some("Owns the server"))
+       );
+       assert!(why.text.is_empty() && why.piece().text.is_empty(), "it is only a tooltip");
++   fn a_message_off_screen_waits_until_a_row_draws_it() {
++      let id = 1 << 50;
++      assert!(!waits(id));
++      looks_new(id);
++      assert!(waits(id));
++      assert!(waits(id));
++      assert!(drew(id));
++      assert!(!waits(id));
++      looks_new(id);
++      assert!(!drew(id));
++      assert!(!waits(id));
++   }
++
++   #[test]
+    fn argb_to_rgba_preserves_channels_and_alpha() {
+       assert_eq!(argb_to_rgba(0xFFF2_3F43), 0xF23F_43FF);
+       assert_eq!(argb_to_rgba(0x8058_65F2), 0x5865_F280);
+diff --git a/crates/runtime-desktop/src/author_text.rs b/crates/runtime-desktop/src/author_text.rs
+index 593e0962..0741c67d 100644
+--- a/crates/runtime-desktop/src/author_text.rs
++++ b/crates/runtime-desktop/src/author_text.rs
+@@ -1 +1,354 @@
++use std::{
++   cell::RefCell,
++   collections::HashMap,
++   sync::{
++      LazyLock,
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicU64,
++         Ordering,
++         fence,
++      },
++   },
++};
++
++use crate::{
++   accessories::RenderedAccessory,
++   gpui::Piece,
++};
++
++const NAME: &str = "{name}";
++pub const MAX_NAME: usize = 512;
++const MAX_KEPT: usize = 2048;
++
++pub type RawName = (usize, usize);
++type ReleaseFn = unsafe extern "C" fn(*const RawName);
++type GiveUpFn = unsafe extern "C" fn(*const usize);
++
++static RELEASE: OnceLock<ReleaseFn> = OnceLock::new();
++static GIVE_UP: OnceLock<GiveUpFn> = OnceLock::new();
++static KEPT: LazyLock<Mutex<HashMap<String, Box<[AtomicU64]>>>> = LazyLock::new(Mutex::default);
++
++thread_local! {
++   static AFTER: RefCell<Vec<RenderedAccessory>> = const { RefCell::new(Vec::new()) };
++}
++
++/// # Safety
++///
++/// `release` is what the name producers free a name with on this build, and
++/// they take the name as [`RawName`]. `finished` is what they give up the
++/// finished name with that they take as their sixth argument.
++pub unsafe fn install(release: usize, finished: Option<usize>) {
++   // SAFETY: the caller vouches for the signatures.
++   unsafe {
++      let _ = RELEASE.set(std::mem::transmute::<usize, ReleaseFn>(release));
++      if let Some(give_up) = finished {
++         let _ = GIVE_UP.set(std::mem::transmute::<usize, GiveUpFn>(give_up));
++      }
++   }
++}
++
++pub fn hooked() -> bool {
++   RELEASE.get().is_some()
++}
++
++fn written(shown: &str, pieces: &[Piece]) -> (Option<String>, Vec<RenderedAccessory>) {
++   let Some((first, after)) = pieces.split_first() else {
++      return (None, Vec::new());
++   };
++   let name = first.text.replace(NAME, shown);
++   if name.trim().is_empty() {
++      return (None, Vec::new());
++   }
++   let same = |piece: &Piece| {
++      let other = if piece.text.contains(NAME) {
++         shown
++      } else {
++         bare(&piece.text)
++      };
++      other.trim().to_lowercase() == name.trim().to_lowercase()
++   };
++   if after.iter().any(same) {
++      let shows = pieces.iter().any(|piece| piece.text.contains(NAME));
++      return ((!shows && name != shown).then_some(name), Vec::new());
++   }
++   let after = after
++      .iter()
++      .map(|piece| {
++         RenderedAccessory {
++            text: piece.text.replace(NAME, shown),
++            color: piece.color,
++            ..RenderedAccessory::default()
++         }
++      })
++      .collect();
++   ((name != shown).then_some(name), after)
++}
++
++fn bare(text: &str) -> &str {
++   let text = text.trim();
++   text
++      .strip_prefix('(')
++      .and_then(|text| text.strip_suffix(')'))
++      .or_else(|| text.strip_prefix('@'))
++      .or_else(|| text.strip_prefix('\u{b7}'))
++      .unwrap_or(text)
++}
++
++/// # Safety
++///
++/// `raw` is a live `Arc<str>` where it is aligned and set.
++unsafe fn shown<'a>((counts, len): RawName) -> Option<&'a str> {
++   if counts == 0 || !counts.is_multiple_of(align_of::<usize>()) || len == 0 || len > MAX_NAME {
++      return None;
++   }
++   // SAFETY: the text follows both counts and lives as long as the caller's
++   // handle.
++   let bytes =
++      unsafe { std::slice::from_raw_parts((counts + 2 * size_of::<usize>()) as *const u8, len) };
++   std::str::from_utf8(bytes).ok()
++}
++
+ pub fn handle(name: &str) -> Option<RawName> {
++   if name.len() > MAX_NAME {
++      return None;
++   }
++   let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
++   if !kept.contains_key(name) {
++      if kept.len() >= MAX_KEPT {
++         kept.retain(|_, words| words[0].load(Ordering::Acquire) > 1);
++      }
++      if kept.len() >= MAX_KEPT {
++         return None;
++      }
++      let text = name.as_bytes().chunks(8).map(|bytes| {
++         let mut word = [0; 8];
++         word[..bytes.len()].copy_from_slice(bytes);
++         u64::from_ne_bytes(word)
++      });
++      let words = [1, 1].into_iter().chain(text).map(AtomicU64::new).collect();
++      kept.insert(name.to_owned(), words);
++   }
++   let words = kept.get(name)?;
++   words[0].fetch_add(1, Ordering::Relaxed);
++   let counts = words.as_ptr().expose_provenance();
++   drop(kept);
++   Some((counts, name.len()))
++}
++
++/// # Safety
++///
++/// `raw` is an owned, live `Arc<str>` of Discord's that nothing uses after.
++unsafe fn give_back(raw: RawName, release: ReleaseFn) {
++   // SAFETY: the strong count is the first word of a live `Arc<str>`.
++   let strong = unsafe { AtomicU64::from_ptr(raw.0 as *mut u64) };
++   if strong.fetch_sub(1, Ordering::Release) == 1 {
++      fence(Ordering::Acquire);
++      // SAFETY: the last strong handle is gone, which is when Discord calls it.
++      unsafe { release(&raw const raw) };
++   }
++}
++
++/// # Safety
++///
++/// `raw` and `finished` are what the producer was called with, which must then
++/// get the returned ones instead.
++pub unsafe fn rewrite(
++   raw: RawName,
++   finished: usize,
++   pieces: Option<&[Piece]>,
++) -> (RawName, usize) {
++   AFTER.with_borrow_mut(Vec::clear);
++   let (Some(&release), Some(pieces)) = (RELEASE.get(), pieces) else {
++      return (raw, finished);
++   };
++   // SAFETY: forwarded from the caller.
++   unsafe { swap(raw, finished, pieces, release, GIVE_UP.get().copied()) }
++}
++
++/// # Safety
++///
++/// As for [`rewrite`].
++unsafe fn swap(
++   raw: RawName,
++   finished: usize,
++   pieces: &[Piece],
++   release: ReleaseFn,
++   give_up: Option<GiveUpFn>,
++) -> (RawName, usize) {
++   // SAFETY: the producer owns `raw`, so it is live here.
++   let Some(shown) = (unsafe { shown(raw) }) else {
++      return (raw, finished);
++   };
++   let (name, after) = written(shown, pieces);
++   if name.is_some() && finished != 0 && give_up.is_none() {
++      return (raw, finished);
++   }
++   let taken = match name.as_deref().map(handle) {
++      Some(None) => return (raw, finished),
++      Some(taken) => taken,
++      None => None,
++   };
++   AFTER.set(after);
++   taken.map_or((raw, finished), |taken| {
++      // SAFETY: the producer gets `taken` and no finished name, so neither has
++      // an owner left.
++      unsafe {
++         give_back(raw, release);
++         if finished != 0
++            && let Some(give_up) = give_up
++         {
++            give_up(&raw const finished);
++         }
++      }
++      (taken, 0)
++   })
++}
++
++pub fn after() -> Vec<RenderedAccessory> {
++   AFTER.take()
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn piece(text: &str) -> Piece {
++      Piece {
++         text:  text.to_owned(),
++         color: None,
++         icons: Vec::new(),
++         owner: None,
++      }
++   }
++
++   fn line(shown: &str, pieces: &[&str]) -> String {
++      let pieces = pieces.iter().map(|text| piece(text)).collect::<Vec<_>>();
++      let (name, after) = written(shown, &pieces);
++      std::iter::once(name.unwrap_or_else(|| shown.to_owned()))
++         .chain(after.into_iter().map(|item| item.text))
++         .collect::<Vec<_>>()
++         .join(" ")
++   }
++
++   #[test]
++   fn the_username_takes_the_place_of_the_nickname() {
++      assert_eq!(line("Vee", &["ven", "({name})"]), "ven (Vee)");
++      assert_eq!(line("Vee", &["{name}", "(ven)"]), "Vee (ven)");
++      assert_eq!(line("Vee", &["ven"]), "ven");
++   }
++
++   #[test]
++   fn a_name_is_never_written_twice() {
++      assert_eq!(line("Ven", &["ven", "({name})"]), "Ven");
++      assert_eq!(line("VEN", &["{name}", "@ven"]), "VEN");
++      assert_eq!(line("_ven_", &["ven", "({name})"]), "ven (_ven_)");
++      for second in ["(ven)", "ven", "@ven", "\u{b7} ven"] {
++         assert_eq!(line("Ven", &["{name}", second]), "Ven", "{second}");
++      }
++   }
++
++   #[test]
++   fn brackets_of_a_name_are_its_own() {
++      assert_eq!(line("(ven)", &["ven", "({name})"]), "ven ((ven))");
++      assert_eq!(line("(ven)", &["{name}", "(ven)"]), "(ven) (ven)");
++      assert_eq!(line("@ven", &["{name}", "@ven"]), "@ven @ven");
++   }
++
++   #[test]
++   fn a_friends_nickname_stands_in_for_the_shown_name() {
++      assert_eq!(line("Server", &["ven", "(Pal)"]), "ven (Pal)");
++      assert_eq!(line("Server", &["ven", "(Ven)"]), "ven");
++   }
++
++   #[test]
++   fn nothing_to_write_leaves_the_name() {
++      assert_eq!(line("Vee", &[]), "Vee");
++      assert_eq!(line("Vee", &["", "(ven)"]), "Vee");
++   }
++
++   #[test]
++   fn a_handed_out_name_reads_back_and_keeps_our_count() {
++      let first = handle("someone with a long name").unwrap();
++      let second = handle("someone with a long name").unwrap();
++      assert_eq!(first, second);
++      // SAFETY: just made, and kept for as long as the count is above one.
++      assert_eq!(unsafe { shown(first) }, Some("someone with a long name"));
++      // SAFETY: as above.
++      let strong = unsafe { AtomicU64::from_ptr(first.0 as *mut u64) };
++      assert_eq!(strong.load(Ordering::Relaxed), 3);
++   }
++
++   #[test]
++   fn an_original_is_freed_only_by_its_last_owner() {
++      static FREED: AtomicU64 = AtomicU64::new(0);
++      unsafe extern "C" fn release(_: *const RawName) {
++         FREED.fetch_add(1, Ordering::Relaxed);
++      }
++      let mut counts = [2_u64, 1, 0];
++      let raw = (counts.as_mut_ptr().expose_provenance(), 3);
++      // SAFETY: two handles on live counts are given up, one after the other.
++      unsafe { give_back(raw, release) };
++      assert_eq!(FREED.load(Ordering::Relaxed), 0);
++      // SAFETY: as above.
++      unsafe { give_back(raw, release) };
++      assert_eq!(FREED.load(Ordering::Relaxed), 1);
++   }
++
++   #[test]
++   fn a_finished_name_goes_only_when_another_is_written() {
++      static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
++      unsafe extern "C" fn release(_: *const RawName) {
++         unreachable!("this keeps a count of each name");
++      }
++      unsafe extern "C" fn give_up(node: *const usize) {
++         // SAFETY: a live local of `swap`.
++         let node = unsafe { node.read() };
++         GIVEN_UP.fetch_add(node as u64, Ordering::Relaxed);
++      }
++      const NODE: usize = 7;
++      let run = |pieces: &[&str], finished, give_up| {
++         let pieces = pieces.iter().map(|text| piece(text)).collect::<Vec<_>>();
++         let raw = handle("Styled").unwrap();
++         // SAFETY: an owned name, and a node only `give_up` looks at.
++         let (name, left) = unsafe { swap(raw, finished, &pieces, release, give_up) };
++         // SAFETY: just returned and still owned.
++         let name = unsafe { shown(name) }.unwrap().to_owned();
++         let after = after().into_iter().map(|item| item.text).collect::<Vec<_>>();
++         (name, left, after)
++      };
++      let swapped = ("user".to_owned(), 0, vec!["(Styled)".to_owned()]);
++      let kept = |after: &[&str]| {
++         let after = after.iter().map(|&text| text.to_owned()).collect::<Vec<_>>();
++         ("Styled".to_owned(), NODE, after)
++      };
++      assert_eq!(run(&["user", "({name})"], 0, Some(give_up)), swapped);
++      assert_eq!(GIVEN_UP.load(Ordering::Relaxed), 0, "there was none");
++      assert_eq!(run(&["user", "({name})"], NODE, Some(give_up)), swapped);
++      assert_eq!(GIVEN_UP.load(Ordering::Relaxed), 7, "given up once");
++      assert_eq!(
++         run(&["{name}", "(user)"], NODE, Some(give_up)),
++         kept(&["(user)"]),
++         "the nickname first keeps its look"
++      );
++      assert_eq!(run(&["styled", "({name})"], NODE, Some(give_up)), kept(&[]));
++      assert_eq!(
++         run(&["user", "({name})"], NODE, None),
++         kept(&[]),
++         "never the same name twice"
++      );
++      assert_eq!(GIVEN_UP.load(Ordering::Relaxed), 7);
++   }
++
++   #[test]
++   fn a_bad_name_is_not_read() {
++      // SAFETY: none of these reach the read.
++      unsafe {
++         assert_eq!(shown((0, 3)), None);
++         assert_eq!(shown((9, 3)), None);
++         assert_eq!(shown((16, MAX_NAME + 1)), None);
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/channels.rs b/crates/runtime-desktop/src/channels.rs
+index 0549e2b5..aa9fc636 100644
+--- a/crates/runtime-desktop/src/channels.rs
++++ b/crates/runtime-desktop/src/channels.rs
+@@ -373,7 +373,7 @@ fn pieces_for(channel_id: u64) -> Option<Pieces> {
+    {
+       match item.side {
+          Side::Leading => &mut pieces.leading,
+-         Side::Start => &mut pieces.start,
++         Side::Start | Side::Name => &mut pieces.start,
+          Side::End => &mut pieces.end,
+       }
+       .push(item.piece());
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 70cc4e71..f246ac71 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -12,8 +12,13 @@
+ //!
+ //! A message tint also colors the name: the name producer takes the role color
+ //! as an argument ([`header::name_color`]), which a detour swaps for the tint.
++//! The same detour swaps the name's text ([`crate::author_text`]).
+ 
+ use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
+    collections::HashSet,
+    ffi::c_void,
+    sync::{
+@@ -23,6 +28,11 @@ use std::{
+       OnceLock,
+       PoisonError,
+       RwLock,
++      atomic::{
++         AtomicBool,
++         AtomicUsize,
++         Ordering,
++      },
+       mpsc,
+    },
+ };
+@@ -39,10 +49,13 @@ use crate::{
+    accessories::{
+       self,
+       RenderedAccessory,
++      Side,
+       redraw,
+    },
++   author_text,
+    cache::BoundedCache,
+    gpui::{
++      Icon,
+       NodeStyleFn,
+       Style,
+    },
+@@ -330,8 +343,8 @@ fn name_tint() -> Option<NameColor> {
+    })
+ }
+ 
+-/// The name producer up to its color, then the rest of its registers and the
+-/// stack words its callers pass, all forwarded untouched.
++/// The name producer up to its name and color, then the rest of its registers
++/// and the stack words its callers pass, all forwarded untouched.
+ type ProducerFn = unsafe extern "C" fn(
+    usize,
+    usize,
+@@ -351,14 +364,21 @@ type ProducerFn = unsafe extern "C" fn(
+ 
+ static PRODUCERS: [OnceLock<ProducerFn>; SITES] = [const { OnceLock::new() }; SITES];
+ 
+-/// Hooks the name producers that take the name's color.
+-fn install_name_tint(image: &Image<'static>, producers: &[usize]) {
++static TINTED: [AtomicBool; SITES] = [const { AtomicBool::new(false) }; SITES];
++static WRITTEN: [AtomicBool; SITES] = [const { AtomicBool::new(false) }; SITES];
++
++fn install_name(image: &Image<'static>, tinted: &[usize], text: Option<header::NameText>) {
++   let mut producers = tinted.to_vec();
++   producers.extend(text.iter().flat_map(|text| &text.producers));
++   producers.sort_unstable();
++   producers.dedup();
+    let detours: [usize; SITES] = [
+       producer_detour::<0> as *const () as usize,
+       producer_detour::<1> as *const () as usize,
+       producer_detour::<2> as *const () as usize,
+    ];
+-   for ((&producer, detour), orig) in producers.iter().zip(detours).zip(&PRODUCERS) {
++   let mut all = true;
++   for (at, (&producer, detour)) in producers.iter().zip(detours).enumerate() {
+       // SAFETY: runs from `prepare` before Discord threads execute; the detour
+       // forwards every argument register and the stack words callers pass.
+       let Some(hooked) = (unsafe {
+@@ -369,13 +389,35 @@ fn install_name_tint(image: &Image<'static>, producers: &[usize]) {
+             "desktop headers: name color hook failed",
+          )
+       }) else {
++         all = false;
+          continue;
+       };
+-      let _ = orig.set(hooked);
+-      log::info!("desktop headers: hooked the name color @ {producer:#x}");
++      TINTED[at].store(tinted.contains(&producer), Ordering::Release);
++      let written = text
++         .as_ref()
++         .is_some_and(|text| text.producers.contains(&producer));
++      WRITTEN[at].store(written, Ordering::Release);
++      let _ = PRODUCERS[at].set(hooked);
++      log::info!("desktop headers: hooked the name @ {producer:#x}");
++   }
++   if let Some(text) = text.filter(|_| all) {
++      // SAFETY: the locator read how the producers hold and free the name.
++      unsafe { author_text::install(text.release, text.finished) };
+    }
+ }
+ 
++fn author_pieces() -> Option<Vec<crate::gpui::Piece>> {
++   let message_id = accessories::current_rendering_message_id();
++   if message_id < MIN_SNOWFLAKE || !phoenix_runtime::wasm_decorates(Decoration::AuthorText) {
++      return None;
++   }
++   HEADERS
++      .lookup(author_of(message_id)?)?
++      .into_iter()
++      .find(|item| item.side == Side::Name)
++      .map(|item| item.pieces)
++}
++
+ #[allow(clippy::too_many_arguments)]
+ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
+    a0: usize,
+@@ -396,16 +438,72 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
+    let Some(orig) = PRODUCERS[PRODUCER].get() else {
+       return std::ptr::null_mut();
+    };
+-   let tint = std::panic::catch_unwind(name_tint).ok().flatten();
++   let tint = TINTED[PRODUCER]
++      .load(Ordering::Acquire)
++      .then(|| std::panic::catch_unwind(name_tint).ok().flatten())
++      .flatten();
+    let color = tint.as_ref().map_or(color, std::ptr::from_ref);
+-   // SAFETY: forwards the producer's own arguments, the color swapped for one
+-   // of the same layout that outlives the call.
++   let ((a1, a2), a5) = if WRITTEN[PRODUCER].load(Ordering::Acquire) {
++      let pieces = std::panic::catch_unwind(author_pieces).ok().flatten();
++      // SAFETY: the locator checked that these arguments are the owned name and
++      // the owned finished one, and the producer is called with what comes back.
++      phoenix_runtime::guard!("author text", ((a1, a2), a5), unsafe {
++         author_text::rewrite((a1, a2), a5, pieces.as_deref())
++      })
++   } else {
++      ((a1, a2), a5)
++   };
++   // SAFETY: forwards the producer's own arguments, the color and the name
++   // swapped for ones of the same layout, the color outliving the call.
+    unsafe { orig(a0, a1, a2, color, a4, a5, s0, s1, s2, s3, s4, s5, s6, s7) }
+ }
+ 
++static ROWS: [OnceLock<(RowFn, usize)>; SITES] = [const { OnceLock::new() }; SITES];
++static CALLED: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
++   static MESSAGE: Cell<u64> = const { Cell::new(0) };
++fn note_stack(cell: &'static AtomicUsize) -> Vec<u8> {
++   let mut code = vec![0x49, 0xBB];
++   code.extend(std::ptr::from_ref(cell).addr().to_le_bytes());
++   code.extend([0x49, 0x89, 0x23]);
++   code
++}
++
++/// # Safety
++///
++/// Where it does, `slot` is the locator's for that call.
++unsafe fn id_above(stack: usize, slot: usize, here: usize) -> u64 {
++   const FRAME: usize = 0x1000;
++   if !stack.is_multiple_of(align_of::<usize>()) || !(1..FRAME).contains(&stack.wrapping_sub(here))
++   {
++      return 0;
++   }
++   // SAFETY: the caller's; the builder's frame outlives the helper's call.
++   unsafe { std::ptr::with_exposed_provenance::<u64>(stack + slot).read_unaligned() }
++}
++
++/// Hooks the calls to the helpers that return a finished header, by site.
++fn install_rows(image: &Image<'static>, rows: &[Option<header::HeaderRow>]) {
++   for (((&row, detour), orig), called) in rows.iter().zip(detours).zip(&ROWS).zip(&CALLED) {
++      // returns the header's node, and the island leaves those alone.
++      match unsafe { image.hook_call(row.call, &note_stack(called), detour) } {
++         Ok(helper) => {
++            // SAFETY: the call's own target, of the type the locator checked.
++            let helper = unsafe { std::mem::transmute::<usize, RowFn>(helper) };
++            let _ = orig.set((helper, row.slot));
++            log::info!("desktop headers: hooked the header row @ {:#x}", row.call);
++         },
++         Err(err) => log::warn!("desktop headers: row hook failed: {err}"),
++   let stack = CALLED[SITE].load(Ordering::Relaxed);
++   let &(helper, slot) = ROWS[SITE].wait();
++   let here = (&raw const slot).addr();
++   // SAFETY: the island noted the stack at this very call, and the locator
++   // read the slot from its builder.
++   MESSAGE.set(unsafe { id_above(stack, slot, here) });
++   let node = unsafe { helper(flags, before, name, after) };
++   MESSAGE.set(0);
+ /// Hooks the header builders' name calls, from `DllMain`.
+ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+-   let (symbols, sites, frame, tinted) = match found {
++   let (symbols, sites, frame, tinted, text) = match found {
+       Ok(found) => found,
+       Err(err) => {
+          log::warn!("desktop headers: {err}, skipping");
+@@ -435,7 +533,7 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+          Err(err) => log::warn!("desktop headers: header name hook failed: {err}"),
+       }
+    }
+-   install_name_tint(image, &tinted);
++   install_name(image, &tinted, text);
+ }
+ 
+ /// [`header::TimeoutIcon::build`], with the rest of its registers.
+@@ -533,8 +631,14 @@ unsafe extern "C" fn timeout_text_detour(
+ }
+ 
+ /// The symbols, the call adding the name in each header builder, what the
+-/// detours read the message id from, and the name producers taking a color.
+-type Located = (Symbols, Vec<usize>, Frame, Vec<usize>);
++type Located = (
++   Symbols,
++   Vec<usize>,
++   Frame,
++   Vec<usize>,
++   Option<header::NameText>,
++   Vec<Option<header::HeaderRow>>,
++);
+ 
+ /// Finds [`Located`]. Runs before any hook goes in.
+ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
+@@ -565,11 +669,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+    let tinted = crate::located::NAME_COLOR.get(ix)
+       .inspect_err(|err| log::warn!("desktop headers: {err}, names keep their color"))
+       .map_or_else(|_| Vec::new(), |color| color.producers);
++   #[cfg(windows)]
++   let text = crate::located::NAME_TEXT
++      .get(ix)
++      .inspect_err(|err| log::warn!("desktop headers: {err}, names keep their text"))
++      .ok();
++   #[cfg(not(windows))]
++   let text = None;
+    Ok((
+       symbols,
+       sites,
+       Frame::of(phoenix_hook::x86::Abi::of(image)),
+       tinted,
++      text,
+    ))
+ }
+ 
+@@ -708,15 +820,25 @@ fn resolver() -> &'static mpsc::Sender<u64> {
+ static WITH_HEADER: LazyLock<RwLock<BoundedCache<()>>> =
+    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
+ 
+-/// Whether a wasm plugin draws on messages where their header takes it.
+-fn wasm_in_headers() -> bool {
+-   phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+-      || phoenix_runtime::wasm_decorates(Decoration::MessageMark)
+-}
+-
+ /// Whether anything draws in message headers.
+ fn active() -> bool {
+-   HEADERS.active() || wasm_in_headers()
++   HEADERS.active()
++      || decorated()
++      || phoenix_runtime::wasm_decorates(Decoration::MessageHeaderStart)
++}
++
++fn decorated() -> bool {
++   [
++      Decoration::MessageHeader,
++      Decoration::MessageMark,
++      Decoration::MessageTime,
++   ]
++   .into_iter()
++   .any(phoenix_runtime::wasm_decorates)
++}
++
++pub fn draws_start() -> bool {
++   cfg!(x86_desktop) && SYMBOLS.get().is_some()
+ }
+ 
+ /// Whether `message_id`'s header rendered, which takes its `message-header`
+@@ -727,6 +849,18 @@ pub fn has_header(message_id: u64) -> bool {
+       .is_ok_and(|seen| seen.contains_key(message_id))
+ }
+ 
++fn note_header(message_id: u64) {
++   if has_header(message_id) {
++      return;
++   }
++   if let Ok(mut seen) = WITH_HEADER.write() {
++      seen.insert(message_id, ());
++   }
++   if phoenix_runtime::wasm_decorates(Decoration::MessageHeaderStart) {
++      accessories::redecorate(Some(message_id));
++   }
++}
++
+ /// What the header decorations drew for `message_id`'s author, then what
+ /// `message-header` decorators drew for the message itself, queueing what is
+ /// unknown.
+@@ -738,81 +872,92 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
+       author_of(message_id)
+          .and_then(|author| HEADERS.lookup(author))
+          .unwrap_or_default()
++         .into_iter()
++         .filter(|item| item.side != Side::Name)
++         .collect()
+    } else {
+       Vec::new()
+    };
+-   if wasm_in_headers() {
+-      if !has_header(message_id)
+-         && let Ok(mut seen) = WITH_HEADER.write()
+-      {
+-         seen.insert(message_id, ());
+-      }
++   if decorated() {
++      note_header(message_id);
+       drawn.extend(accessories::header_items(message_id));
+    }
+    drawn
+ }
+ 
+-/// The message at `frame`, and what the header decorations drew for its
+-/// author, queueing what is unknown.
+-fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> (u64, Vec<RenderedAccessory>) {
+-   let Some(&slot) = symbols.slots.get(site) else {
+-      return (0, Vec::new());
+-   };
++/// The icons the header decorations drew for `message_id`'s author.
++#[cfg(arm64_desktop)]
++fn icons_for_message(message_id: u64) -> Vec<Icon> {
++   drawn_for_message(message_id)
++      .into_iter()
++      .flat_map(|item| item.icons)
++      .collect()
++}
++
++fn drawn_before_name(message_id: u64) -> Vec<RenderedAccessory> {
++   if message_id < MIN_SNOWFLAKE || !phoenix_runtime::wasm_decorates(Decoration::MessageHeaderStart)
++   {
++      return Vec::new();
++   }
++   note_header(message_id);
++   accessories::header_start_items(message_id)
++}
++
++fn message_at(symbols: &Symbols, site: usize, frame: *const u8) -> u64 {
+    // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
+-   let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
+-   (message_id, drawn_for_message(message_id))
++   symbols.slots.get(site).map_or(0, |&slot| unsafe {
++      frame.add(slot).cast::<u64>().read_unaligned()
++   })
++}
++
++fn in_a_row() -> Option<InRow> {
++   #[cfg(windows)]
++   if crate::inside::styles_nodes() {
++      return Some(InRow {
++         line:  crate::inside::icon_line,
++         inner: crate::inside::icon_row,
++      });
++   }
++   None
++}
++
++#[cfg(windows)]
++fn keeps_width() -> bool {
++   crate::inside::styles_nodes()
++}
++
++#[cfg(not(windows))]
++const fn keeps_width() -> bool {
++   false
++}
++
++#[cfg(windows)]
++fn as_wide_as_inside(holder: *mut c_void) -> *mut c_void {
++   crate::inside::name_row(holder)
++}
++
++#[cfg(not(windows))]
++const fn as_wide_as_inside(holder: *mut c_void) -> *mut c_void {
++   holder
+ }
+ 
+-/// Only a clickable header needs a holder around its icons. The holder's
+-/// fill identifies their bounds when GPUI paints the row.
+ fn append_icons(
+    nodes: &Nodes,
+    node: *mut c_void,
+    size: f32,
+-   icons: Vec<crate::gpui::Icon>,
++   icons: &[Icon],
++   in_header: bool,
+    fill: Option<[f32; 4]>,
+ ) -> *mut c_void {
+-   // SAFETY: the same live builder and node handles as in `append_text`.
+-   let holder = unsafe {
+-      fill.zip(nodes.text.as_ref()).and_then(|(fill, fns)| {
+-         let getter = fns.node?;
+-         let holder = (fns.new)();
+-         if holder.is_null() {
+-            return None;
+-         }
+-         if let Some(style) = Style::of_node(getter, holder) {
+-            style.mark_icon(fill);
+-         }
+-         Some(holder)
+-      })
++   let Some(holder) = fill.and_then(|fill| filled_node(nodes, icons.len(), fill)) else {
++      return push_tipped(nodes, node, size, icons, in_header);
+    };
+-   let mut parent = holder.unwrap_or(node);
+-   for icon in icons {
+-      let path = icon.path();
+-      let mut leaf = [0u64; LEAF_WORDS];
+-      let leaf = leaf.as_mut_ptr().cast::<u8>();
+-      // SAFETY: the layout fits LEAF_WORDS. Discord copies the path and moves
+-      // the leaf into the live parent, returning its replacement handle.
+-      unsafe {
+-         (nodes.svg_new)(leaf, path.as_ptr(), path.len(), size);
+-         if let Some(argb) = icon.color {
+-            leaf.add(nodes.svg_color).cast::<u32>().write_unaligned(1);
+-            leaf
+-               .add(nodes.svg_color + 4)
+-               .cast::<u32>()
+-               .write_unaligned(accessories::argb_to_rgba(argb));
+-         }
+-         parent = (nodes.push_svg)(parent, leaf);
+-      }
+-      if parent.is_null() {
+-         return if holder.is_some() { node } else { parent };
+-      }
+-   }
+-   if holder.is_some() {
+-      // SAFETY: the parent returned by push_svg is the live child handle.
+-      unsafe { (nodes.child_node)(node, parent) }
++   let holder = push_tipped(nodes, holder, size, icons, in_header);
++   if holder.is_null() {
++      node
+    } else {
+-      parent
++      // SAFETY: two live handles, as Discord's own header builder passes.
++      unsafe { (nodes.child_node)(node, holder) }
+    }
+ }
+ 
+@@ -980,6 +1125,7 @@ fn append_text(
+    fns: &TextFns,
+    text: &str,
+    color: Option<u32>,
++   style: Option<u32>,
+    clip: bool,
+    fill: Option<[f32; 4]>,
+ ) -> *mut c_void {
+@@ -1023,9 +1169,9 @@ fn append_text(
+    }
+ }
+ 
+-/// `child_node` adding the name wrapper, then the decorations' icons, or
+-/// their text where they drew none. The island hands it what the builder's
+-/// frame slots are addressed from as `frame`.
++/// `child_node` adding the name wrapper, the decorations' icons, or their
++/// text where they drew none, before and after it. The island hands it what the
++/// builder's frame slots are addressed from as `frame`.
+ unsafe extern "C" fn name_detour<const SITE: usize>(
+    node: *mut c_void,
+    child: *mut c_void,
+@@ -1034,24 +1180,81 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+    let Some(symbols) = SYMBOLS.get() else {
+       return node;
+    };
+-   // SAFETY: forwards `child_node`'s own arguments.
+-   let node = unsafe { (symbols.nodes.child_node)(node, child) };
+-   crate::edits::named();
+-   if !active() || node.is_null() || frame.is_null() {
++   let nodes = &symbols.nodes;
++   let mut after = author_text::after();
++   let message_id = if ROWS[SITE].get().is_some() {
++      MESSAGE.get()
++   } else if !frame.is_null() {
++      message_at(symbols, SITE, frame)
++   } else {
++      0
++   };
++   let message_id = if active() { message_id } else { 0 };
++   let before = std::panic::catch_unwind(|| drawn_before_name(message_id)).unwrap_or_default();
++   let gap = before.iter().all(RenderedAccessory::draws_nothing);
++   let node = if before.is_empty() || node.is_null() {
++      node
++   } else {
++      drew!("before the name on a message");
++      append_drawn(
++         nodes,
++         node,
++         before,
++         header_icon_size(nodes),
++         Spot::BeforeName(message_id),
++      )
++   };
++   if node.is_null() {
+       return node;
+    }
+-   let Ok((message, drawn)) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
++   // SAFETY: forwards `child_node`'s own arguments, the node with what goes
++   // before the name in it.
++   let node = unsafe { (nodes.child_node)(node, child) };
++   crate::edits::named();
++   if message_id == 0 || node.is_null() {
+       return node;
+-   };
++   }
++   if let Ok(drawn) = std::panic::catch_unwind(|| drawn_for_message(message_id)) {
++      if !drawn.is_empty() {
++         drew!("after the name on a message");
++      }
++      after.extend(drawn);
++   }
++   if ROWS[SITE].get().is_some() {
++      AFTER_TIME.set(after.extract_if(.., |item| item.time).collect());
++   }
+    append_drawn(
+-      &symbols.nodes,
++      nodes,
+       node,
+-      drawn,
+-      header_icon_size(&symbols.nodes),
+-      NameRow::Message(message),
++      after,
++      header_icon_size(nodes),
++      Spot::AfterName {
++         message: message_id,
++         gap,
++      },
+    )
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Spot {
++   Row,
++   #[cfg_attr(not(x86_desktop), allow(dead_code, reason = "profiles are x86 only"))]
++   Loose,
++   #[cfg(any(windows, test))]
++   Own,
++   BeforeName(u64),
++   AfterName { message: u64, gap: bool },
++}
++
++impl Spot {
++   const fn message(self) -> Option<u64> {
++      match self {
++         Self::BeforeName(id) | Self::AfterName { message: id, .. } => Some(id),
++         _ => None,
++      }
++   }
++}
++
+ /// The box header icons get: the name's line height, or [`ICON_SIZE`] where
+ /// that is unknown.
+ fn header_icon_size(nodes: &Nodes) -> f32 {
+@@ -1062,13 +1265,6 @@ fn header_icon_size(nodes: &Nodes) -> f32 {
+       .map_or(ICON_SIZE, |style| style.height)
+ }
+ 
+-#[derive(Clone, Copy, PartialEq, Eq)]
+-pub enum NameRow {
+-   Message(u64),
+-   Member,
+-   Profile,
+-}
+-
+ /// Appends `drawn` to `node` as the member list's name builder hook does, its
+ /// icons in `icon_size` px boxes, or leaves it as it is before the header
+ /// hooks are in.
+@@ -1077,71 +1273,61 @@ pub fn append_to_node(
+    node: *mut c_void,
+    drawn: Vec<RenderedAccessory>,
+    icon_size: f32,
+-   row: NameRow,
+ ) -> *mut c_void {
++   drew!("beside a name in a list");
+    SYMBOLS.get().map_or(node, |symbols| {
+-      append_drawn(&symbols.nodes, node, drawn, icon_size, row)
++      append_drawn(&symbols.nodes, node, drawn, icon_size, Spot::Row)
+    })
+ }
+ 
+ /// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
+-/// text where they drew none, and returns the node's handle. In a
+-/// message header, icons also get a space after them, before text or whatever
+-/// follows, and the last item does too: the header's name carries the gap
+-/// before the next thing in the row (the guild or APP tag), so what is placed
+-/// after the name would otherwise touch it. Member rows space their children
+-/// themselves.
++/// text where they drew none, and returns the node's handle. In a header, icons
++/// also get a space after them, before text or whatever follows, and the last
++/// item does too: the header's name carries the gap before the next thing in
++/// the row (the guild or APP tag), so what is placed after the name would
++/// otherwise touch it.
+ fn append_drawn(
+    nodes: &Nodes,
+    mut node: *mut c_void,
+    drawn: Vec<RenderedAccessory>,
+    icon_size: f32,
+-   row: NameRow,
++   spot: Spot,
+ ) -> *mut c_void {
+-   let message = match row {
+-      NameRow::Message(id) => Some(id),
+-      NameRow::Member | NameRow::Profile => None,
+-   };
+-   let message_header = message.is_some();
+-   // Give profile names, text and platform icons the same zoom-aware gap.
+-   let spaced = if row == NameRow::Profile
+-      && let Some(getter) = nodes.text.as_ref().and_then(|text| text.node)
+-      // SAFETY: the live profile name row after its name was added.
+-      && let Some(style) = unsafe { Style::of_node(getter, node) }
+-   {
+-      style.length(style.at.gap[0], crate::gpui::zoomed(4.0));
+-      true
+-   } else {
+-      false
+-   };
+-   // The name keeps its own gap, so only text right after other text needs one.
+-   // SVG leaves keep none, so icons right after any text get a space first.
+-   let mut after_text = false;
++   let in_header = spot.message().is_some();
++   let pad_icons = in_header;
++   let close = matches!(spot, Spot::BeforeName(_))
++      && needs_no_space(&drawn)
++      && node_tips::ready()
++      && in_a_row().is_some();
++   // Where the name keeps its own gap, only text right after other text needs
++   // one. SVG leaves keep none, so icons right after any text get a space first.
++   let mut after_text = matches!(spot, Spot::AfterName { gap: false, .. });
+    let mut after_icons = false;
+-   let mut first = true;
++   let mut first = spot != Spot::BeforeName;
+    for item in drawn {
+       let tag = item.tag.as_deref().and_then(|text| tag_node(text, spot));
+       if let Some(tag) = tag.map(|tag| with_reason(tag, item.reason.as_deref())) {
+       // A tint-only decoration draws nothing here, so it must not change the
+       // spacing around the items that do.
+-      if item.icons.is_empty() && item.text.is_empty() {
++      if item.draws_nothing() {
+          continue;
+       }
+-      if !spaced
+-         && let Some(fns) = &nodes.text
++      if let Some(fns) = &nodes.text
+          && (first || after_text)
+-         && !item.icons.is_empty()
++         && (!item.icons.is_empty() || item.text.is_empty())
+       {
+-         node = append_text(node, nodes.child_node, fns, " ", None, false, None);
++         node = append_text(node, nodes.child_node, fns, " ", None, None, false, None);
+          if node.is_null() {
+             return node;
+          }
+       }
+       first = false;
+-      let fill = message.and_then(|id| crate::double_click::header_icon_fill(id, item.owner));
++      let fill = spot
++         .message()
++         .and_then(|id| crate::double_click::header_icon_fill(id, item.owner));
+       node = match &nodes.text {
+          Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
+-            let text = if !spaced && (after_text || (message_header && after_icons)) {
++            let text = if after_text || (pad_icons && after_icons) {
+                format!(" {}", item.text)
+             } else {
+                item.text
+@@ -1154,25 +1340,35 @@ fn append_drawn(
+                fns,
+                &text,
+                item.color,
+-               !message_header,
++               None,
++               !pad_icons,
+                fill,
+             )
+          },
+          _ => {
+             after_text = false;
+             after_icons = !item.icons.is_empty();
+-            append_icons(nodes, node, icon_size, item.icons, fill)
++            append_icons(
++               nodes,
++               node,
++               icon_size,
++               &item.icons,
++               in_header,
++               fill,
++            )
+          },
+       };
+       if node.is_null() {
+          return node;
+       }
+    }
+-   if message_header
++   if pad_icons
++      && !close
++      && !first
+       && (after_icons || after_text)
+       && let Some(fns) = &nodes.text
+    {
+-      node = append_text(node, nodes.child_node, fns, " ", None, false, None);
++      node = append_text(node, nodes.child_node, fns, " ", None, None, false, None);
+    }
+    node
+ }
+@@ -1206,12 +1402,15 @@ pub mod arm64 {
+       Nodes,
+       PushSvgFn,
+       RenderedAccessory,
++      Spot,
+       SvgNewFn,
+       accessories,
+       active,
+       append_drawn,
+-      drawn_for_message,
++      append_icons,
++      append_text,
+       header_icon_size,
++      icons_for_message,
+       name_tint,
+    };
+    #[cfg(target_os = "macos")]
+@@ -1408,7 +1607,7 @@ pub mod arm64 {
+       icon_size: f32,
+    ) -> *mut c_void {
+       SYMBOLS.get().map_or(node, |symbols| {
+-         append_drawn(&symbols.nodes, node, drawn, icon_size, super::NameRow::Member)
++         append_drawn(&symbols.nodes, node, drawn, icon_size, Spot::Row)
+       })
+    }
+ 
+@@ -1428,18 +1627,26 @@ pub mod arm64 {
+          return node;
+       }
+       let message_id = accessories::current_rendering_message_id();
+-      let Ok(mut drawn) = std::panic::catch_unwind(|| drawn_for_message(message_id)) else {
++      let Ok(icons) = std::panic::catch_unwind(|| icons_for_message(message_id)) else {
+          return node;
+       };
+-      // The arm64 header only draws icons. Keep their decorator IDs for clicks.
+-      drawn.retain(|item| !item.icons.is_empty());
+-      append_drawn(
++      let drew = !icons.is_empty();
++      let node = append_icons(
+          &symbols.nodes,
+          node,
+-         drawn,
+          header_icon_size(&symbols.nodes),
+-         super::NameRow::Message(message_id),
+-      )
++         &icons,
++         false,
++         None,
++      );
++      // The same space after the icons as `name_detour` leaves before the
++      // guild tag.
++      match &symbols.nodes.text {
++         Some(fns) if drew && !node.is_null() => {
++            append_text(node, symbols.nodes.child_node, fns, " ", None, None, false, None)
++         },
++         _ => node,
++      }
+    }
+ }
+ 
+@@ -1447,6 +1654,117 @@ pub mod arm64 {
+ mod tests {
+    use super::*;
+ 
++   #[cfg(all(windows, target_arch = "x86_64"))]
++   #[test]
++   fn the_message_is_read_past_a_detour_between_builder_and_helper() {
++      static STACK: AtomicUsize = AtomicUsize::new(0);
++      static SLOT: AtomicUsize = AtomicUsize::new(0);
++      const ID: u64 = 1_234_567_890_123_456_789;
++      const COMMIT_RESERVE: u32 = 0x3000;
++      const EXECUTE_READ_WRITE: u32 = 0x40;
++
++      #[link(name = "kernel32")]
++      unsafe extern "system" {
++         fn VirtualAlloc(at: usize, len: usize, kind: u32, protect: u32) -> usize;
++      }
++
++      extern "C" fn detour(flags: usize, before: usize, name: usize, after: usize) -> u64 {
++         let frame = std::hint::black_box([flags, before, name, after, 0, 0, 0, 0]);
++         assert_eq!(frame[..4], [1, 2, 3, 4], "the stub keeps the arguments");
++         let slot = SLOT.load(Ordering::Relaxed);
++         // SAFETY: the stub just noted the stack, and the slot is a live local
++         // of the caller, or lies within its frame while it is 0.
++         unsafe { id_above(STACK.load(Ordering::Relaxed), slot, frame.as_ptr().addr()) }
++      }
++
++      let mut code = note_stack(&STACK);
++      code.extend([0x48, 0xB8]);
++      code.extend((detour as *const () as usize).to_le_bytes());
++      code.extend([0xFF, 0xE0]);
++      // SAFETY: a fresh page of at least `code.len()` writable bytes, which
++      // then holds a function that hands its arguments on to `detour`.
++      let call = unsafe {
++         let page = VirtualAlloc(0, code.len(), COMMIT_RESERVE, EXECUTE_READ_WRITE);
++         assert_ne!(page, 0);
++         std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
++         std::mem::transmute::<usize, extern "C" fn(usize, usize, usize, usize) -> u64>(page)
++      };
++      let id = ID;
++      let at = std::hint::black_box(&raw const id).expose_provenance();
++      let mut found = 0;
++      for _ in 0..2 {
++         found = std::hint::black_box(call)(1, 2, 3, 4);
++         SLOT.store(at - STACK.load(Ordering::Relaxed), Ordering::Relaxed);
++      }
++      assert_eq!(found, ID);
++   }
++
++   #[test]
++   fn a_name_and_what_follows_never_touch() {
++      thread_local! {
++         static LINE: RefCell<String> = const { RefCell::new(String::new()) };
++      }
++      unsafe extern "C" fn new() -> *mut c_void {
++         std::ptr::dangling_mut()
++      }
++      unsafe extern "C" fn color(node: *mut c_void, _: u32) -> *mut c_void {
++         node
++      }
++      unsafe extern "C" fn push(node: *mut c_void, text: *const SmolStr) -> *mut c_void {
++         // SAFETY: what `append_text` just made, short enough to be inline.
++         let raw = unsafe { &(*text).0 };
++         let text = std::str::from_utf8(&raw[1..=usize::from(raw[0])]).unwrap();
++         LINE.with_borrow_mut(|line| line.push_str(text));
++         node
++      }
++      unsafe extern "C" fn child(node: *mut c_void, _: *mut c_void) -> *mut c_void {
++         node
++      }
++      unsafe extern "C" fn no_leaf(out: *mut u8, _: *const u8, _: usize, _: f32) -> *mut u8 {
++         out
++      }
++      unsafe extern "C" fn no_svg(node: *mut c_void, _: *mut u8) -> *mut c_void {
++         node
++      }
++      let nodes = Nodes {
++         child_node: child,
++         svg_new:    no_leaf,
++         push_svg:   no_svg,
++         svg_color:  8,
++         text:       Some(TextFns {
++            new,
++            color,
++            push,
++            style: None,
++            node: None,
++         }),
++      };
++      let line = |texts: &[&str], spot| {
++         let drawn = texts
++            .iter()
++            .map(|&text| {
++               RenderedAccessory {
++                  text: text.to_owned(),
++                  ..RenderedAccessory::default()
++               }
++            })
++            .collect();
++         append_drawn(&nodes, std::ptr::dangling_mut(), drawn, ICON_SIZE, spot);
++         LINE.take()
++      };
++      let (own, lost) = (Spot::AfterName { message: 5, gap: true }, Spot::AfterName { message: 5, gap: false });
++      assert_eq!(line(&["(Nick)"], own), "(Nick) ");
++      assert_eq!(line(&["(Nick)"], lost), " (Nick) ");
++      assert_eq!(line(&["(Nick)", "2 s"], lost), " (Nick) 2 s ");
++      assert_eq!(line(&["", "(Nick)"], lost), " (Nick) ", "a tint draws nothing");
++      for spot in [own, lost, Spot::BeforeName(5), Spot::Row] {
++         assert_eq!(line(&[""], spot), "", "nothing to space");
++      }
++      assert_eq!(line(&["2 s"], Spot::BeforeName(5)), "2 s ");
++      assert_eq!(line(&["(Nick)", "2 s"], Spot::Row), "(Nick) 2 s");
++   }
++
++   #[test]
+    fn icons_under_one_tooltip_stand_side_by_side() {
+       #[derive(Default)]
+       struct Fake {
+@@ -1656,6 +1974,15 @@ mod tests {
+    }
+ 
+    #[test]
++   fn a_stack_from_elsewhere_names_no_message() {
++      let word = 5_u64;
++      let at = (&raw const word).addr();
++      for stack in [0, at + 1, at - 8, at, at + 0x1000] {
++         // SAFETY: refused before anything is read.
++         assert_eq!(unsafe { id_above(stack, 0, at) }, 0, "{stack:#x}");
++      }
++   }
++
+    #[test]
+    fn longer_tooltips_own_a_count_and_are_never_cut() {
+       let long = "This message was sent with a delay of 2 minutes and 13 seconds.";
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 596f494e..5117ab4d 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -2533,6 +2533,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
+       Decoration::MemberName
+       | Decoration::ProfileName
+       | Decoration::AuthorName
++      | Decoration::AuthorText
+       | Decoration::ChannelStart
+       | Decoration::ChannelEnd => {
+          if let Some(place) = members::Place::of(decoration) {
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index a38bb7c9..8c24b464 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -110,7 +110,9 @@ impl Place {
+       match self {
+          Self::Members => &[(Decoration::MemberName, Side::Start)],
+          Self::Profiles => &[(Decoration::ProfileName, Side::Start)],
+-         Self::Headers => &[(Decoration::AuthorName, Side::Start)],
++         Self::Headers => {
++            &[(Decoration::AuthorName, Side::Start), (Decoration::AuthorText, Side::Name)]
++         },
+          Self::Channels => {
+             &[(Decoration::ChannelStart, Side::Start), (Decoration::ChannelEnd, Side::End)]
+          },
+@@ -122,7 +124,7 @@ impl Place {
+       match decoration {
+          Decoration::MemberName => Some(Self::Members),
+          Decoration::ProfileName => Some(Self::Profiles),
+-         Decoration::AuthorName => Some(Self::Headers),
++         Decoration::AuthorName | Decoration::AuthorText => Some(Self::Headers),
+          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
+          Decoration::MessageContent
+          | Decoration::MessageContentMarkup
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 5ccbce9d..c6230cae 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -731,6 +731,8 @@ pub enum Decoration {
+    ProfileName,
+    /// After the author's name in message headers, by user id.
+    AuthorName,
++   AuthorText,
++   MessageHeaderStart,
+    /// Before a channel's name, by channel id.
+    ChannelStart,
+    /// At a channel row's end, by channel id.
+diff --git a/crates/runtime/src/streamer.rs b/crates/runtime/src/streamer.rs
+new file mode 100644
+index 00000000..60481e41
+--- /dev/null
++++ b/crates/runtime/src/streamer.rs
+@@ -0,0 +1,201 @@
++use std::{
++   collections::BTreeSet,
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicU8,
++         Ordering,
++      },
++   },
++   thread,
++   time::Duration,
++};
++
++use crate::{
++   Glyph,
++   Piece,
++   alerts,
++   wasm::decorations,
++};
++
++const EVERY: Duration = Duration::from_secs(2);
++
++const UNKNOWN: u8 = 0;
++const OFF: u8 = 1;
++const ON: u8 = 2;
++
++static MODE: AtomicU8 = AtomicU8::new(UNKNOWN);
++static MARKING: Mutex<Marking> = Mutex::new(Marking {
++   decorators: BTreeSet::new(),
++   watched:    false,
++});
++
++struct Marking {
++   decorators: BTreeSet<u64>,
++   watched:    bool,
++}
++
++fn marking() -> MutexGuard<'static, Marking> {
++   MARKING.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn shorten(decorator: u64, pieces: &mut [Piece]) {
++   let names = unmark(pieces);
++   if names.is_empty() {
++      return;
++   }
++   if hides() {
++      for (at, name) in names {
++         cut(&mut pieces[at].text, &name);
++      }
++   }
++   watch(decorator);
++}
++
++pub fn forget() {
++   MODE.store(UNKNOWN, Ordering::Release);
++}
++
++fn unmark(pieces: &mut [Piece]) -> Vec<(usize, String)> {
++   let mut names = Vec::new();
++   for (at, piece) in pieces.iter_mut().enumerate() {
++      piece.icons.retain(|icon| {
++         let name = icon
++            .uri
++            .as_deref()
++            .and_then(|uri| uri.strip_prefix(Glyph::USERNAME));
++         names.extend(name.map(|name| (at, name.to_owned())));
++         name.is_none()
++      });
++   }
++   names
++}
++
++fn cut(text: &mut String, name: &str) {
++   let short = name
++      .chars()
++      .next()
++      .map_or_else(String::new, |first| format!("{first}…"));
++   *text = if !name.is_empty() && text.contains(name) {
++      text.replacen(name, &short, 1)
++   } else {
++      short
++   };
++}
++
++fn hides() -> bool {
++   match MODE.load(Ordering::Acquire) {
++      OFF => false,
++      ON => true,
++      _ => {
++         let mode = read().unwrap_or(ON);
++         let now = MODE
++            .compare_exchange(UNKNOWN, mode, Ordering::AcqRel, Ordering::Acquire)
++            .map_or_else(|newer| newer, |_| mode);
++         now != OFF
++      },
++   }
++}
++
++fn read() -> Option<u8> {
++   if !cfg!(windows) {
++      return Some(OFF);
++   }
++   alerts::streaming().map(|on| if on { ON } else { OFF })
++}
++
++fn watch(decorator: u64) {
++   let mut marking = marking();
++   marking.decorators.insert(decorator);
++   if cfg!(windows) && !marking.watched {
++      marking.watched = thread::Builder::new()
++         .name("sunbird-streamer".to_owned())
++         .spawn(follow)
++         .is_ok();
++   }
++}
++
++fn follow() {
++   let mut seen = None;
++   loop {
++      thread::sleep(EVERY);
++      let decorators = {
++         let mut marking = marking();
++         marking
++            .decorators
++            .retain(|&decorator| decorations::is_registered(decorator));
++         if marking.decorators.is_empty() {
++            marking.watched = false;
++            return;
++         }
++         marking.decorators.clone()
++      };
++      let stamp = alerts::streaming_stamp();
++      if stamp.is_some() && stamp == seen {
++         continue;
++      }
++      let mode = read();
++      seen = stamp.filter(|_| mode.is_some());
++      let mode = mode.unwrap_or(ON);
++      if MODE.swap(mode, Ordering::AcqRel) != mode {
++         log::info!("streamer mode: usernames short {}", mode == ON);
++         decorations::redraw(&decorators);
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn piece(text: &str, uris: &[&str]) -> Piece {
++      Piece {
++         text:  text.to_owned(),
++         color: None,
++         icons: uris
++            .iter()
++            .map(|uri| {
++               Glyph {
++                  frames:   Vec::new(),
++                  frame_ms: 0,
++                  color:    None,
++                  uri:      Some((*uri).to_owned()),
++               }
++            })
++            .collect(),
++      }
++   }
++
++   #[test]
++   fn marks_go_and_other_icons_stay() {
++      let mut pieces = [
++         piece("(vee)", &["sunbird:username/vee"]),
++         piece("({name})", &[]),
++         piece("Mod", &[Glyph::TAG]),
++      ];
++      assert_eq!(unmark(&mut pieces), [(0, "vee".to_owned())]);
++      assert_eq!(pieces, [
++         piece("(vee)", &[]),
++         piece("({name})", &[]),
++         piece("Mod", &[Glyph::TAG]),
++      ]);
++   }
++
++   #[test]
++   fn only_the_first_letter_of_a_name_is_left() {
++      for (text, name, short) in [
++         ("vee", "vee", "v…"),
++         ("(vee)", "vee", "(v…)"),
++         ("@v.vee", "v.vee", "@v…"),
++         ("· élan", "élan", "· é…"),
++         ("something else", "vee", "v…"),
++         ("vee", "", ""),
++      ] {
++         let mut cut_text = text.to_owned();
++         cut(&mut cut_text, name);
++         assert_eq!(cut_text, short, "{name} in {text}");
++      }
++   }
++}
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index 8340760e..55d2f200 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -100,6 +100,7 @@ pub fn named(name: &str) -> Option<Decoration> {
+       "member-name" => Decoration::MemberName,
+       "profile-name" => Decoration::ProfileName,
+       "author-name" => Decoration::AuthorName,
++      "author-name-text" => Decoration::AuthorText,
+       "channel-start" => Decoration::ChannelStart,
+       "channel-end" => Decoration::ChannelEnd,
+       "server-tooltip" => Decoration::ServerTooltip,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 047e448a..8ffc2371 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -746,6 +746,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "header name text",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         header::message_header(ix)
++            .and_then(|found| header::name_text(ix, &found))
++            .map(|found| format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "header tooltips",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
+index 02364236..504eeb95 100644
+--- a/crates/sigs/src/locate/header.rs
++++ b/crates/sigs/src/locate/header.rs
+@@ -27,6 +27,7 @@ use crate::{
+    },
+    locate::{
+       clears,
++      mosaic::insns,
+       regs_of,
+       rows,
+       settings,
+@@ -86,6 +87,16 @@ pub struct HeaderSite {
+    /// The message id sits at this offset from the frame at the call: `rbp` on
+    /// Win64, the stack pointer elsewhere.
+    pub slot:     usize,
++   /// The builder's helper making the call, where it returns the row it adds
++   /// the name to. What is added to that row comes after everything of
++   /// Discord's, where names are over their message the time last.
++   pub row:      Option<HeaderRow>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct HeaderRow {
++   pub call: usize,
++   pub slot: usize,
+ }
+ 
+ /// Discord's node SVG leaf, drawn from an asset path.
+@@ -375,6 +386,35 @@ fn name_site(
+       producer,
+       slot: usize::try_from(id - frame)
+          .map_err(|_| format!("header message id below the frame ({id:#x})"))?,
++         .and_then(|helper| row_call(ix, steps, &regs, helper.start, id)),
++   })
++}
++
++fn row_call(
++   ix: &Index<'_>,
++   steps: &[Step],
++   regs: &[Regs],
++   helper: usize,
++   id: isize,
++) -> Option<HeaderRow> {
++   const PUSHED: isize = 8;
++   if !matches!(ix.isa, Isa::X86_64 { .. }) {
++      return None;
++   }
++   let mut calls = steps
++      .iter()
++      .zip(regs)
++      .filter(|(step, _)| step.op == Op::Call(helper));
++   let (step, regs) = calls.next()?;
++   if calls.next().is_some() || !rows::hookable(ix, step) {
++      return None;
++   }
++   let Val::Stack(sp) = regs[usize::from(ix.isa.sp())] else {
++      return None;
++   };
++   Some(HeaderRow {
++      call: step.at,
++      slot: usize::try_from(id - (sp - PUSHED)).ok()?,
+    })
+ }
+ 
+@@ -796,6 +836,238 @@ pub fn name_color(ix: &Index<'_>, header: &MessageHeader) -> Found<NameColor> {
+    Ok(NameColor { producers })
+ }
+ 
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct NameText {
++   pub producers: Vec<usize>,
++   pub release:   usize,
++   #[serde(default)]
++   pub finished:  Option<usize>,
++}
++
++pub fn name_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NameText> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("only looked for on Windows x64".into());
++   }
++   let mut producers = header
++      .sites
++      .iter()
++      .map(|site| site.producer.ok_or("a header name has no producer"))
++      .collect::<Result<Vec<_>, _>>()?;
++   producers.sort_unstable();
++   producers.dedup();
++   let releases = producers
++      .iter()
++      .map(|&producer| name_release(ix, producer))
++      .collect::<Found<Vec<_>>>()?;
++   let finished = producers
++      .iter()
++      .map(|&producer| finished_name(ix, producer, header.child_node))
++      .collect::<Option<Vec<_>>>()
++      .and_then(|finished| only(finished, "finished name").ok());
++   Ok(NameText {
++      producers,
++      release: only(releases, "header name release")?,
++      finished,
++   })
++}
++
++fn finished_name(ix: &Index<'_>, producer: usize, child_node: usize) -> Option<usize> {
++   use iced_x86::{
++      Code,
++      Mnemonic,
++      OpKind,
++      Register,
++   };
++   const SIXTH: u64 = 0x30;
++   const CLEANUPS: usize = 64;
++   let func = ix.func(producer).ok()?;
++   let body = insns(ix, &func);
++   let lea = body.iter().take(16).position(|insn| {
++      insn.mnemonic() == Mnemonic::Lea
++         && insn.op0_register() == Register::RBP
++         && insn.memory_base() == Register::RSP
++   })?;
++   let taken = body[..lea]
++      .iter()
++      .map(|insn| {
++         match insn.mnemonic() {
++            Mnemonic::Push => 8,
++            Mnemonic::Sub if insn.op0_register() == Register::RSP => insn.immediate(1),
++            _ => 0,
++         }
++      })
++      .sum::<u64>();
++   let slot = (taken + SIXTH).checked_sub(body[lea].memory_displacement64())?;
++   let in_slot = |insn: &iced_x86::Instruction| {
++      insn.memory_base() == Register::RBP
++         && insn.memory_index() == Register::None
++         && insn.memory_displacement64() == slot
++   };
++   let held = body
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register().is_gpr64()
++            && insn.op1_kind() == OpKind::Memory
++            && in_slot(insn)
++      })?
++      .op0_register();
++   let added = body.windows(2).any(|pair| {
++      pair[0].mnemonic() == Mnemonic::Mov
++         && pair[0].op0_register() == Register::RDX
++         && pair[0].op1_kind() == OpKind::Register
++         && pair[0].op1_register() == held
++         && pair[1].is_call_near()
++         && pair[1].near_branch_target() == child_node as u64
++   });
++   let cleanups = |end: usize| {
++      std::iter::successors(ix.function(end), |func| ix.function(func.end))
++         .take(CLEANUPS)
++         .map(|func| insns(ix, &func))
++         .take_while(|body| {
++            body.first().is_some_and(|insn| {
++               insn.code() == Code::Mov_rm64_r64
++                  && insn.memory_base() == Register::RSP
++                  && insn.op1_register() == Register::RDX
++            })
++         })
++         .collect::<Vec<_>>()
++   };
++   let given_up = cleanups(func.end)
++      .iter()
++      .filter(|body| {
++         body.iter().any(|insn| {
++            insn.mnemonic() == Mnemonic::Cmp
++               && insn.op1_kind() == OpKind::Immediate8to64
++               && insn.immediate(1) == 0
++               && in_slot(insn)
++         })
++      })
++      .flat_map(|body| {
++         body
++            .windows(2)
++            .filter(|pair| {
++               pair[0].mnemonic() == Mnemonic::Lea
++                  && pair[0].op0_register() == Register::RCX
++                  && in_slot(&pair[0])
++                  && pair[1].is_call_near()
++            })
++            .map(|pair| pair[1].near_branch_target())
++            .collect::<Vec<_>>()
++      })
++      .collect::<Vec<_>>();
++   let give_up = only(given_up, "finished name cleanup").ok()?;
++   let same = cleanups(ix.func(child_node).ok()?.end)
++      .iter()
++      .flatten()
++      .any(|insn| insn.is_call_near() && insn.near_branch_target() == give_up);
++   (added && same).then(|| usize::try_from(give_up).ok()).flatten()
++}
++
++fn name_release(ix: &Index<'_>, producer: usize) -> Found<usize> {
++   const HEAD: usize = 64;
++   const FREE_REACH: usize = 6;
++   let isa = ix.isa;
++   let (Some(out), Some(name), Some(len)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
++      return Err("no argument registers".into());
++   };
++   let func = ix.func(producer)?;
++   let steps = func.flat_steps().into_iter().take(HEAD).collect::<Vec<_>>();
++   let reads_text = steps.iter().enumerate().any(|(at, step)| {
++      matches!(step.op, Op::Offset { base, offset: 0x10, .. } if carries(isa, &steps, at, name, base))
++   });
++   if !reads_text {
++      return Err(format!(
++         "the name producer {producer:#x} reads no owned text"
++      ));
++   }
++   let kept = |held: Reg| {
++      steps
++         .iter()
++         .enumerate()
++         .filter_map(|(at, step)| {
++            match step.op {
++               Op::Store {
++                  value: Value::Reg(reg),
++                  base,
++                  offset,
++                  size: 8,
++               } if carries(isa, &steps, at, held, reg) => Some((base, offset)),
++               _ => None,
++            }
++         })
++         .collect::<Vec<_>>()
++   };
++   let (counts, lens) = (kept(name), kept(len));
++   let releases = steps
++      .iter()
++      .enumerate()
++      .filter(|&(at, step)| {
++         matches!(step.op, Op::Atomic { base, offset: 0 } if carries(isa, &steps, at, name, base))
++      })
++      .filter_map(|(at, _)| {
++         let after = &steps[at + 1..steps.len().min(at + 1 + FREE_REACH)];
++         let handed = after.iter().find_map(|step| {
++            match step.op {
++               Op::Offset { reg, base, offset } if reg == out => Some((base, offset)),
++               _ => None,
++            }
++         })?;
++         let pair = counts.contains(&handed) && lens.contains(&(handed.0, handed.1 + 8));
++         let call = after.iter().find_map(|step| {
++            match step.op {
++               Op::Call(callee) => Some(callee),
++               _ => None,
++            }
++         })?;
++         (pair && frees_text(ix, call)).then_some(call)
++      })
++      .collect();
++   only(releases, "header name release")
++}
++
++fn frees_text(ix: &Index<'_>, func: usize) -> bool {
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++      Mnemonic,
++      OpKind,
++      Register,
++   };
++   const HEAD: usize = 48;
++   let Some(code) = ix.image.read(func, HEAD) else {
++      return false;
++   };
++   let body = Decoder::with_ip(64, code, func as u64, DecoderOptions::NONE)
++      .into_iter()
++      .take_while(|insn| insn.mnemonic() != Mnemonic::Ret)
++      .collect::<Vec<_>>();
++   let loads = |offset: u64| {
++      body.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register().is_gpr64()
++            && insn.op1_kind() == OpKind::Memory
++            && matches!(insn.memory_base(), Register::RCX | Register::RAX)
++            && insn.memory_displacement64() == offset
++      })
++   };
++   let weak = body.iter().any(|insn| {
++      insn.has_lock_prefix()
++         && insn.mnemonic() == Mnemonic::Dec
++         && insn.memory_displacement64() == 8
++   });
++   let adds = |mnemonic: Mnemonic, value: i64| {
++      body.iter().any(|insn| {
++         insn.mnemonic() == mnemonic
++            && insn.op0_register().is_gpr64()
++            && insn
++               .try_immediate(1)
++               .is_ok_and(|immediate| immediate.cast_signed() == value)
++      })
++   };
++   loads(0) && loads(8) && weak && adds(Mnemonic::Add, 0x17) && adds(Mnemonic::And, -8)
++}
++
+ /// The functions holding the header name calls.
+ fn builders(header: &MessageHeader) -> Vec<usize> {
+    let mut builders = header
+@@ -1380,6 +1652,35 @@ fn inlined_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32,
+    })
+ }
+ 
++#[cfg(all(test, desktop_locators))]
++mod row_tests {
++   use super::returns_row;
++   use crate::index::test_image::{
++      BASE,
++      ROOM,
++      call,
++      x86_64,
++   };
++
++   #[test]
++   fn a_row_helper_returns_the_node_the_name_went_into() {
++      let returns = |after: &[u8]| {
++         let site = BASE + ROOM + 6;
++         let mut helper = vec![0x48, 0x89, 0xC1, 0x48, 0x89, 0xF2];
++         helper.extend(call(site, 0));
++         helper.extend(after);
++         x86_64(&[&[0xC3], &helper], |ix| {
++            returns_row(ix, &ix.func(BASE + ROOM).unwrap(), site)
++         })
++      };
++      let [a, b, c, d, e] = call(BASE + ROOM + 14, 0);
++      assert!(returns(&[0x48, 0x89, 0xC1, a, b, c, d, e, 0xC3]));
++      assert!(!returns(&[0x48, 0x89, 0xD9, a, b, c, d, e, 0xC3]));
++      assert!(!returns(&[0x48, 0x89, 0xD8, 0xC3]));
++      assert!(!returns(&[0x4C, 0x8B, 0x54, 0x24, 0x28, 0xC3]));
++   }
++}
++
+ /// `node_style(&node) -> &mut StyleRefinement`, the style Discord's node
+ /// setters write.
+ ///
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 849038be..51837968 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -675,6 +675,9 @@ pub static NAME_COLOR: Locator<locate::header::NameColor> =
+    Locator::new("header::name_color", |ix| {
+       locate::header::name_color(ix, &HEADER.get(ix)?)
+    });
++pub static NAME_TEXT: Locator<locate::header::NameText> = Locator::new("header::name_text", |ix| {
++   locate::header::name_text(ix, &HEADER.get(ix)?)
++});
+ pub static NODE_TIPS: Locator<locate::node_tips::NodeTips> =
+    Locator::new("node_tips::node_tips", |ix| {
+       locate::node_tips::node_tips(ix, &HEADER.get(ix)?)
+@@ -1163,6 +1166,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &ADD_FONTS,
+    &NAME_COLOR,
+    #[cfg(windows)]
++   &NAME_TEXT,
++   #[cfg(windows)]
+    &NODE_TIPS,
+    &ASSET_LOAD,
+    #[cfg(windows)]
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index d204dfef..df19b26b 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -497,7 +497,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "no-profile-themes"
+-version = "0.3.0"
++version = "0.4.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+@@ -700,7 +700,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "show-me-your-name"
+-version = "0.2.0"
++version = "0.4.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/no-profile-themes/Cargo.toml b/plugins/no-profile-themes/Cargo.toml
+index 7624369f..ba5145c0 100644
+--- a/plugins/no-profile-themes/Cargo.toml
++++ b/plugins/no-profile-themes/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "no-profile-themes"
+-version           = "0.3.0"
++version           = "0.4.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/no-profile-themes/src/lib.rs b/plugins/no-profile-themes/src/lib.rs
+index 991b38be..13f9f494 100644
+--- a/plugins/no-profile-themes/src/lib.rs
++++ b/plugins/no-profile-themes/src/lib.rs
+@@ -17,6 +17,10 @@ use sunbird::plugin::{
+    },
+    host::current_user,
+    json::Value,
++   log::{
++      Level,
++      write,
++   },
+    rewrite::intercept,
+ };
+ use sunbird_sdk::{
+@@ -32,7 +36,58 @@ struct Options {
+       description = "Your own profile keeps its look",
+       default = true
+    )]
+-   keep_own: bool,
++   keep_own:    bool,
++   #[setting(
++      key = "themeColors",
++      title = "Hide profile colors",
++      description = "The two Nitro colors of a profile",
++      default = true
++   )]
++   colors:      bool,
++   #[setting(
++      key = "profileEffects",
++      title = "Hide profile effects",
++      description = "The animation over a profile",
++      default = false
++   )]
++   effects:     bool,
++   #[setting(
++      key = "avatarDecorations",
++      title = "Hide avatar decorations",
++      description = "The frames around avatars",
++      default = false
++   )]
++   decorations: bool,
++   #[setting(
++      key = "nameplates",
++      title = "Hide nameplates",
++      description = "The backgrounds behind names in lists",
++      default = false
++   )]
++   nameplates:  bool,
++   #[setting(
++      key = "nameStyles",
++      title = "Hide name styles",
++      description = "The fonts and effects of names",
++      default = false
++   )]
++   styles:      bool,
++}
++
++impl Options {
++   fn keys(&self) -> Vec<String> {
++      [
++         (self.colors, "theme_colors"),
++         (self.effects, "profile_effect"),
++         (self.decorations, "avatar_decoration_data"),
++         (self.nameplates, "collectibles"),
++         (self.styles, "display_name_styles"),
++      ]
++      .into_iter()
++      .filter(|(on, _)| *on)
++      .map(|(_, key)| key.to_owned())
++      .collect()
++   }
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+@@ -41,14 +96,6 @@ enum Hook {
+    ReadSelf,
+ }
+ 
+-const THEMING: [&str; 5] = [
+-   "avatar_decoration_data",
+-   "collectibles",
+-   "display_name_styles",
+-   "theme_colors",
+-   "profile_effect",
+-];
+-
+ const EVENTS: [&str; 15] = [
+    Event::ReadySupplemental.name(),
+    "INITIAL_GUILD",
+@@ -73,22 +120,60 @@ thread_local! {
+    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+ }
+ 
+-/// Strips theming everywhere in `json`, leaving the user's own when they keep
+-/// it.
++/// Strips the chosen theming everywhere in `json`, leaving the user's own when
++/// they keep it.
+ fn strip(json: &Value) {
+-   let keep = Options::load()
++   let options = Options::load();
++   let keys = options.keys();
++   if keys.is_empty() {
++      return;
++   }
++   let keep = options
+       .keep_own
+       .then(|| SELF.with_borrow(|own| *own))
+       .flatten();
+-   json.remove_deep(&THEMING.map(str::to_owned), keep);
++   json.remove_deep(&keys, keep);
++}
++
++fn listen(options: &Options) -> Result<(), String> {
++   let all = Filter {
++      channel: None,
++      guild:   None,
++      author:  None,
++   };
++   let mut hooks = vec![subscribe(
++      Hook::ReadSelf.into(),
++      Event::ReadySupplemental.name(),
++      all,
++   )?];
++   let mut endpoints = vec![Api::Profile];
++   if options.decorations || options.nameplates || options.styles {
++      for name in EVENTS {
++         hooks.push(intercept(Hook::Rewrite.into(), name, all)?);
++      }
++      endpoints.push(Api::Messages);
++   }
++   HOOKS.set(hooks);
++   INTERCEPTORS.set(
++      endpoints
++         .into_iter()
++         .map(|endpoint| {
++            intercept_responses(Hook::Rewrite.into(), &Route {
++               method:   Some(Method::Get),
++               endpoint: endpoint.into(),
++            })
++         })
++         .collect(),
++   );
++   Ok(())
+ }
+ 
+ struct NoProfileThemes;
+ 
+ #[sunbird_sdk::plugin(
+       grants: [rewrite, discord_write],
+-   description: "Strips profile themes, effects, avatar decorations, and name styles",
+-   version: "0.3.0",
++   description: "Strips profile colors, and effects, avatar decorations, nameplates and name styles if chosen",
++   version: "0.4.0",
+    author: "amaanq",
+    tags: Hook,
+    settings: Options,
+@@ -96,31 +181,16 @@ struct NoProfileThemes;
+ impl Plugin for NoProfileThemes {
+    async fn init() -> Result<(), String> {
+       SELF.set(current_user());
+-      let all = Filter {
+-         channel: None,
+-         guild:   None,
+-         author:  None,
+-      };
+-      let mut hooks = Vec::new();
+-      for name in EVENTS {
+-         let hook = intercept(Hook::Rewrite.into(), name, all)?;
+-         hooks.push(hook);
++      listen(&Options::load())
++   }
++
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      if let Err(err) = listen(&options) {
++         write(
++            Level::Warn,
++            &format!("names and avatars keep their look: {err}"),
++         );
+       }
+-      let read_self = subscribe(Hook::ReadSelf.into(), Event::ReadySupplemental.name(), all)?;
+-      hooks.push(read_self);
+-      HOOKS.set(hooks);
+-      let interceptors = vec![
+-         intercept_responses(Hook::Rewrite.into(), &Route {
+-            method:   Some(Method::Get),
+-            endpoint: Api::Profile.into(),
+-         }),
+-         intercept_responses(Hook::Rewrite.into(), &Route {
+-            method:   Some(Method::Get),
+-            endpoint: Api::Messages.into(),
+-         }),
+-      ];
+-      INTERCEPTORS.set(interceptors);
+-      Ok(())
+    }
+ 
+    fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
+@@ -128,6 +198,10 @@ impl Plugin for NoProfileThemes {
+       rewrite_handler::Verdict::Keep
+    }
+ 
++   async fn account_switched(user: u64) {
++      SELF.set(Some(user));
++   }
++
+    async fn gateway_event(tag: Hook, _payload: &Payload) {
+       if tag == Hook::ReadSelf {
+          SELF.set(current_user());
+diff --git a/plugins/show-me-your-name/Cargo.toml b/plugins/show-me-your-name/Cargo.toml
+index 2d8f4e63..6dceb0d0 100644
+--- a/plugins/show-me-your-name/Cargo.toml
++++ b/plugins/show-me-your-name/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "show-me-your-name"
+-version           = "0.2.0"
++version           = "0.4.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/show-me-your-name/src/lib.rs b/plugins/show-me-your-name/src/lib.rs
+index 55332dcd..d035be4f 100644
+--- a/plugins/show-me-your-name/src/lib.rs
++++ b/plugins/show-me-your-name/src/lib.rs
+@@ -31,6 +31,8 @@ use sunbird::plugin::{
+    types::Platform,
+    ui::{
+       Decorator,
++      Glyph,
++      GlyphArt,
+       Piece,
+       Rendered,
+       decorate,
+@@ -41,6 +43,15 @@ use sunbird_sdk::{
+    Event,
+ };
+ 
++#[derive(Clone, Copy, Default, PartialEq, Eq, sunbird_sdk::Choice)]
++enum Mode {
++   #[default]
++   #[choice(value = "user-nick", label = "Username, then nickname")]
++   UserNick,
++   #[choice(value = "nick-user", label = "Nickname, then username")]
++   NickUser,
++   #[choice(value = "user", label = "Username only")]
++   User,
+    #[choice(value = "nick", label = "Nickname only")]
+    Nick,
+ }
+@@ -54,19 +65,32 @@ enum Friends {
+    Always,
+    #[choice(value = "fallback", label = "When there is no server nickname")]
+    Fallback,
++}
++
+ #[derive(Clone, Copy, Default, PartialEq, Eq, sunbird_sdk::Choice)]
+ enum Style {
+    #[default]
++   #[choice(value = "parens", label = "(username)")]
++   Parens,
+    #[choice(value = "plain", label = "username")]
+    Plain,
+    #[choice(value = "at", label = "@username")]
+    At,
+-   #[choice(value = "parens", label = "(username)")]
+-   Parens,
+    #[choice(value = "dot", label = "· username")]
+    Dot,
+ }
+ 
++impl Style {
++   fn write(self, name: &str) -> String {
++      match self {
++         Self::Plain => name.to_owned(),
++         Self::At => format!("@{name}"),
++         Self::Parens => format!("({name})"),
++         Self::Dot => format!("· {name}"),
++      }
++   }
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+ enum Color {
+    #[choice(value = "muted", label = "Muted gray")]
+@@ -83,23 +107,25 @@ enum Color {
+ struct Options {
+    #[setting(
+       key = "messageHeaders",
+-      title = "Show in message headers",
+-      description = "After each author's name, on Windows and Linux",
++      title = "Show in messages",
++      description = "Next to each author's name",
+       default = true
+    )]
+    message_headers: bool,
++   #[setting(key = "mode", title = "Names in messages", description = "What you see and in which order", default = Mode::UserNick)]
++   mode:            Mode,
+    #[setting(key = "friendNicknames", title = "Friend nicknames", description = "When messages show the name you gave a friend", default = Friends::Dms)]
+    friends:         Friends,
+    #[setting(
+       key = "memberList",
+       title = "Show in the member list",
+       description = "After each member's name, and in the DM list",
+-      default = true
++      default = false
+    )]
+    member_list:     bool,
+-   #[setting(key = "style", title = "Style", description = "How the username is written", default = Style::Plain)]
++   #[setting(key = "style", title = "Style", description = "How the second name is written", default = Style::Parens)]
+    style:           Style,
+-   #[setting(key = "color", title = "Color", description = "The color of the username", default = Color::Muted)]
++   #[setting(key = "color", title = "Color", description = "The color of the second name", default = Color::Muted)]
+    color:           Color,
+    #[setting(
+       key = "customColor",
+@@ -111,11 +137,17 @@ struct Options {
+    #[setting(
+       key = "always",
+       title = "Show matching usernames",
+-      description = "Even when both names are the same",
++      description = "In the member list, even when both names are the same",
+       default = false
+    )]
+    always:          bool,
++   #[setting(
++      key = "displayNames",
++      title = "Use display names",
+       description = "After a server nickname, instead of the username",
++      default = false
++   )]
++   display_names:   bool,
+ }
+ 
+ impl Options {
+@@ -142,6 +174,7 @@ impl Options {
+ #[derive(Clone, Copy, sunbird_sdk::Tag)]
+ enum Hook {
+    MemberList,
++   MessageNames,
+    MessageHeaders,
+    MemberUpdate,
+    UserUpdate,
+@@ -150,9 +183,30 @@ enum Hook {
+ 
+ struct Known {
+    username: String,
+-   /// A display name or a nickname differs from the username.
+-   differs:  bool,
++   global:   Option<String>,
++   nicked:   bool,
+    friend:   Option<String>,
++}
++
++impl Known {
++   fn name(&self, display_names: bool) -> &str {
++      match &self.global {
++         Some(global) if display_names => global,
++         _ => &self.username,
++      }
++   }
++
++   fn mark(&self, display_names: bool) -> Vec<Glyph> {
++      if display_names && self.global.is_some() {
++         return Vec::new();
++      }
++      vec![Glyph {
++         art:   GlyphArt::Svg(String::new()),
++         color: None,
++         uri:   Some(format!("{USERNAME}{}", self.username)),
++      }]
++   }
++
+    fn nickname(&self, friends: Friends) -> &str {
+       match (&self.friend, friends) {
+          (Some(friend), Friends::Always) => friend,
+@@ -161,28 +215,41 @@ struct Known {
+       }
+    }
+ 
++   fn differs(&self, display_names: bool) -> bool {
++      self.nicked
++         || !display_names
++            && self
++               .global
++               .as_ref()
++               .is_some_and(|global| !global.eq_ignore_ascii_case(&self.username))
++   }
+ }
+ 
+ #[derive(Default)]
+ struct State {
+-   hooks:   Vec<Subscription>,
+-   members: Option<Decorator>,
+-   headers: Option<Decorator>,
+-   users:   HashMap<u64, Known>,
+-   loading: HashSet<u64>,
++   hooks:         Vec<Subscription>,
++   members:       Option<Decorator>,
++   headers:       Option<Decorator>,
++   users:         HashMap<u64, Known>,
++   loading:       HashSet<u64>,
+    /// People with a server nickname anywhere, read once, since member keys are
+    /// `guild:user` and a lookup by user would scan the whole table.
+-   nicked:  Option<HashSet<u64>>,
+-   style:   Style,
+-   argb:    u32,
+-   always:  bool,
++   nicked:        Option<HashSet<u64>>,
++   style:         Style,
++   argb:          u32,
++   always:        bool,
++   mode:          Mode,
+    friends:       Friends,
++   display_names: bool,
+ }
+ 
+ thread_local! {
+    static STATE: RefCell<State> = RefCell::default();
+ }
+ 
++const NAME_TEXT: &str = "author-name-text";
++const USERNAME: &str = "sunbird:username/";
++
+ /// Phoenix stores people a moment after it first draws them.
+ const RETRIES_MS: [u32; 3] = [3000, 10_000, 30_000];
+ const MAX_USERS: usize = 20_000;
+@@ -195,22 +262,32 @@ impl State {
+    }
+ 
+    fn show(&mut self, place: Hook, enabled: bool) {
+-      let (slot, decoration) = match place {
+-         Hook::MessageHeaders => (&mut self.headers, Decoration::AuthorName),
+-         _ => (&mut self.members, Decoration::MemberName),
++      let (slot, places) = match place {
++         Hook::MessageHeaders => {
++            (
++               &mut self.headers,
++               &[
++                  (Hook::MessageNames, NAME_TEXT),
++                  (Hook::MessageHeaders, Decoration::AuthorName.name()),
++               ][..],
++            )
++         },
++         _ => {
++            (
++               &mut self.members,
++               &[(Hook::MemberList, Decoration::MemberName.name())][..],
++            )
++         },
+       };
+       if !enabled {
+          *slot = None;
+       } else if slot.is_none() {
+          // Below other decorators' 0, so the username sits right after the name.
+-         match decorate(place.into(), decoration.name(), -1) {
+-            Ok(decorator) => *slot = Some(decorator),
+-            Err(err) => {
+-               write(
+-                  Level::Warn,
+-                  &format!("{} names are off: {err:?}", decoration.name()),
+-               )
+-            },
++         *slot = places
++            .iter()
++            .find_map(|&(hook, name)| decorate(hook.into(), name, -1).ok());
++         if slot.is_none() {
++            write(Level::Warn, "names are off, there is no place for them");
+          }
+       }
+    }
+@@ -224,7 +301,9 @@ impl State {
+       self.style = options.style;
+       self.argb = options.argb();
+       self.always = options.always;
++      self.mode = options.mode;
+       self.friends = options.friends;
++      self.display_names = options.display_names;
+       self.invalidate(None);
+    }
+ 
+@@ -315,9 +394,8 @@ async fn load(user: u64) -> Option<()> {
+       sleep(wait).await;
+       found = cached(user).await;
+    }
+-   let (username, global_name) = found?;
+-   let differs = global_name.is_some_and(|name| !name.eq_ignore_ascii_case(&username))
+-      || nicknamed(user).await?;
++   let (username, global) = found?;
++   let nicked = nicknamed(user).await?;
+    let friend = friend_nickname(user).await;
+    if current_user() != account {
+       return None;
+@@ -326,8 +404,12 @@ async fn load(user: u64) -> Option<()> {
+       if state.users.len() >= MAX_USERS {
+          state.users.clear();
+       }
+-      state.users.insert(user, Known { username, differs });
++      state.users.insert(user, Known {
++         username,
++         global,
++         nicked,
+          friend,
++      });
+       state.invalidate(Some(user));
+    });
+    Some(())
+@@ -338,7 +420,6 @@ struct ShowMeYourName;
+ #[sunbird_sdk::plugin(
+    grants: [gateway],
+    description: "Shows people's usernames next to their nicknames and display names",
+-   version: "0.2.0",
+    version: "0.5.0",
+    author: "vimjoyer",
+    tags: Hook,
+@@ -395,38 +476,40 @@ impl Plugin for ShowMeYourName {
+    }
+ 
+    fn render(tag: Hook, id: u64) -> Option<Rendered> {
+-      let (text, argb) = STATE.with_borrow_mut(|state| {
++      let pieces = STATE.with_borrow_mut(|state| {
+          let Some(known) = state.users.get(&id) else {
+             if state.loading.insert(id) {
+                defer(tag.into(), id);
+             }
+             return None;
+          };
+-         if !known.differs && !state.always {
+-            return None;
+-         }
+-         let name = &known.username;
+-         let text = match state.style {
+-            Style::Plain => name.clone(),
+-            Style::At => format!("@{name}"),
+-            Style::Parens => format!("({name})"),
+-            Style::Dot => format!("· {name}"),
++         let name = known.name(state.display_names);
++         let piece = |text: String, color| {
++            Piece {
++               text,
++               color,
++               icons: Vec::new(),
++            }
+          };
+-         Some((text, state.argb))
++         let second = |name: &str| piece(state.style.write(name), Some(state.argb));
++         let own = |piece: Piece| {
++            Piece {
++               icons: known.mark(state.display_names),
++               ..piece
++            }
++         };
++         if matches!(tag, Hook::MessageNames) {
+             let nick = known.nickname(state.friends);
++            return Some(match state.mode {
+                Mode::UserNick => vec![own(piece(name.to_owned(), None)), second(nick)],
+                Mode::NickUser => vec![piece(nick.to_owned(), None), own(second(name))],
+                Mode::User => vec![own(piece(name.to_owned(), None))],
+                Mode::Nick => vec![piece(nick.to_owned(), None)],
++            });
++         }
++         (known.differs(state.display_names) || state.always).then(|| vec![own(second(name))])
+       })?;
+-      Some(Rendered {
+-         pieces: vec![Piece {
+-            text,
+-            color: Some(argb),
+-            icons: Vec::new(),
+-         }],
+-         tint:   None,
+-      })
++      Some(Rendered { pieces, tint: None })
+    }
+ 
+    async fn deferred(_tag: Hook, id: u64) {
+diff --git a/plugins/show-timeout-duration/src/lib.rs b/plugins/show-timeout-duration/src/lib.rs
+index 22c73923..95d53f8a 100644
+--- a/plugins/show-timeout-duration/src/lib.rs
++++ b/plugins/show-timeout-duration/src/lib.rs
+@@ -45,6 +45,10 @@ const RED: u32 = 0xFFED4245;
+ const CLOCK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20zm-1 5h2v5.4l3.6 2.1l-1 1.7L11 13.6z"/></svg>"#;
+ const CLOCK_PNG: &str =
+    "res://design_components_icon_native_redesign_generated_images_clockwarningicon";
++const CLOCK_ICON: &str = "res://ic_mana_clock_warning";
++const BEFORE_NAME: &str = "message-header-start";
++const TICK_MS: u32 = 1000;
++const PIECES: usize = 3;
+ 
+ #[derive(Clone, Copy, sunbird_sdk::Choice)]
+ enum Style {

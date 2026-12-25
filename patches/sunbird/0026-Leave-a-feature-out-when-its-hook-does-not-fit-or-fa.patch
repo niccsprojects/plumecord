@@ -1,0 +1,2830 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Leave a feature out when its hook does not fit or fails
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/hook/src/awake.rs                      | 199 ++++++++++++++
+ crates/hook/src/lib.rs                        |   2 +
+ crates/hook/src/shadowhook.rs                 |  21 ++
+ crates/hook/src/x86.rs                        | 243 ++++++++++++++++++
+ crates/runtime-desktop/src/accessories.rs     | 111 ++++----
+ crates/runtime-desktop/src/arity.rs           | 154 +++++++++++
+ crates/runtime-desktop/src/badges.rs          |  17 +-
+ crates/runtime-desktop/src/builtins.rs        |   5 +-
+ crates/runtime-desktop/src/channels.rs        |  22 +-
+ crates/runtime-desktop/src/composer.rs        |   4 +
+ crates/runtime-desktop/src/composer/input.rs  |   8 +-
+ crates/runtime-desktop/src/counts.rs          |   2 +-
+ crates/runtime-desktop/src/discord.rs         |  17 +-
+ crates/runtime-desktop/src/emoji.rs           |  57 ++--
+ crates/runtime-desktop/src/favorite_media.rs  |  16 ++
+ crates/runtime-desktop/src/folder_icons.rs    |   9 +
+ crates/runtime-desktop/src/gif_menu.rs        |  56 ++--
+ crates/runtime-desktop/src/gif_picker.rs      | 176 +++++++++----
+ crates/runtime-desktop/src/gpui/hosted.rs     |   8 +
+ .../runtime-desktop/src/gpui_theme/radius.rs  |  12 +-
+ crates/runtime-desktop/src/icons.rs           |   7 +-
+ crates/runtime-desktop/src/lib.rs             |  26 +-
+ crates/runtime-desktop/src/mana_theme.rs      |  10 +-
+ crates/runtime-desktop/src/modal.rs           |  15 +-
+ crates/runtime-desktop/src/os.rs              |  20 +-
+ crates/runtime-desktop/src/server_tooltip.rs  |  82 +++---
+ crates/runtime-desktop/src/settings.rs        | 169 ++++++++----
+ crates/runtime-desktop/src/sidebar.rs         |  32 ++-
+ crates/runtime-desktop/src/super_reactions.rs |  74 +++---
+ crates/runtime-desktop/src/toolbar.rs         |  96 ++++++-
+ crates/runtime-desktop/src/user_panel.rs      | 114 ++++----
+ crates/runtime-desktop/src/views.rs           |   2 +-
+ crates/runtime-desktop/src/wheel.rs           |   8 +-
+ crates/runtime/src/guard.rs                   | 199 ++++++++++++++
+ crates/runtime/src/lib.rs                     |   1 +
+ crates/sigscan/src/main.rs                    |  27 ++
+ 36 files changed, 1623 insertions(+), 398 deletions(-)
+ create mode 100644 crates/hook/src/awake.rs
+ create mode 100644 crates/runtime-desktop/src/arity.rs
+ create mode 100644 crates/runtime/src/guard.rs
+
+diff --git a/crates/hook/src/awake.rs b/crates/hook/src/awake.rs
+new file mode 100644
+index 00000000..a590ea05
+--- /dev/null
++++ b/crates/hook/src/awake.rs
+@@ -0,0 +1,199 @@
++use std::ffi::c_void;
++
++type Handle = *mut c_void;
++
++const SET_LIMITED_INFORMATION: u32 = 0x0400;
++const QUERY_LIMITED_INFORMATION: u32 = 0x0800;
++const HIGHEST: i32 = 2;
++const PRIORITY_ERROR: i32 = i32::MAX;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn GetCurrentProcess() -> Handle;
++   fn GetCurrentThreadId() -> u32;
++   fn GetThreadId(thread: Handle) -> u32;
++   fn GetThreadPriority(thread: Handle) -> i32;
++   fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
++   fn CloseHandle(handle: Handle) -> i32;
++}
++
++#[link(name = "ntdll", kind = "raw-dylib")]
++unsafe extern "system" {
++   fn NtGetNextThread(
++      process: Handle,
++      thread: Handle,
++      access: u32,
++      attributes: u32,
++      flags: u32,
++      next: *mut Handle,
++   ) -> i32;
++}
++
++struct Thread(Handle);
++
++impl Drop for Thread {
++   fn drop(&mut self) {
++      // SAFETY: the handle came from `NtGetNextThread` and is closed once.
++      unsafe { CloseHandle(self.0) };
++   }
++}
++
++pub struct Awake(Vec<(Thread, i32)>);
++
++impl Awake {
++   pub fn raise() -> Self {
++      let mut raised = Vec::new();
++      let mut last: Option<Thread> = None;
++      loop {
++         let mut next = std::ptr::null_mut();
++         let after = last
++            .as_ref()
++            .map_or(std::ptr::null_mut(), |thread| thread.0);
++         // SAFETY: `after` is null or an open thread handle, and `next` is
++         // writable.
++         let status = unsafe {
++            NtGetNextThread(
++               GetCurrentProcess(),
++               after,
++               SET_LIMITED_INFORMATION | QUERY_LIMITED_INFORMATION,
++               0,
++               0,
++               &raw mut next,
++            )
++         };
++         if let Some((thread, priority)) = last.take().and_then(raise) {
++            raised.push((thread, priority));
++         }
++         if status != 0 {
++            return Self(raised);
++         }
++         last = Some(Thread(next));
++      }
++   }
++}
++
++fn raise(thread: Thread) -> Option<(Thread, i32)> {
++   // SAFETY: the handle is open and may read and set the priority.
++   unsafe {
++      let priority = GetThreadPriority(thread.0);
++      let lower = priority != PRIORITY_ERROR && priority < HIGHEST;
++      (lower
++         && GetThreadId(thread.0) != GetCurrentThreadId()
++         && SetThreadPriority(thread.0, HIGHEST) != 0)
++         .then_some((thread, priority))
++   }
++}
++
++impl Drop for Awake {
++   fn drop(&mut self) {
++      for (thread, priority) in &self.0 {
++         // SAFETY: as in `raise`.
++         unsafe { SetThreadPriority(thread.0, *priority) };
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      hint::black_box,
++      os::windows::io::AsRawHandle as _,
++      ptr::NonNull,
++      sync::mpsc,
++      time::{
++         Duration,
++         Instant,
++      },
++   };
++
++   use super::{
++      Awake,
++      GetCurrentProcess,
++      GetThreadPriority,
++      HIGHEST,
++      Handle,
++      SetThreadPriority,
++   };
++   use crate::Hook as _;
++
++   const IDLE: i32 = -15;
++   const NORMAL: i32 = 0;
++
++   unsafe extern "system" {
++      fn GetCurrentThread() -> Handle;
++      fn SetPriorityClass(process: Handle, class: u32) -> i32;
++   }
++
++   #[test]
++   fn threads_are_raised_and_get_their_priority_back() {
++      let (stop, wait) = mpsc::channel::<()>();
++      let thread = std::thread::spawn(move || wait.recv());
++      let handle = thread.as_raw_handle().cast();
++      // SAFETY: the join handle keeps the thread handle open.
++      let priority = || unsafe { GetThreadPriority(handle) };
++      // SAFETY: as above.
++      unsafe { SetThreadPriority(handle, IDLE) };
++      // SAFETY: the pseudo handle is always valid.
++      let own = || unsafe { GetThreadPriority(GetCurrentThread()) };
++      let before = own();
++
++      let awake = Awake::raise();
++      assert_eq!(priority(), HIGHEST);
++      assert_eq!(own(), before);
++      drop(awake);
++
++      assert_eq!(priority(), IDLE);
++      drop(stop);
++      assert!(thread.join().is_ok());
++   }
++
++   #[inline(never)]
++   extern "C" fn target(value: u64) -> u64 {
++      black_box(value).wrapping_mul(3).wrapping_add(black_box(7))
++   }
++
++   extern "C" fn detour(value: u64) -> u64 {
++      value
++   }
++
++   #[test]
++   #[ignore = "keeps every core busy for a few seconds"]
++   fn a_busy_pc_does_not_hold_up_a_hook() {
++      let end = Instant::now() + Duration::from_secs(8);
++      let cores = std::thread::available_parallelism().map_or(8, usize::from);
++      // SAFETY: the pseudo handle is always valid.
++      unsafe { SetPriorityClass(GetCurrentProcess(), 0x20) };
++      let threads: Vec<_> = (0..cores)
++         .map(|_| (NORMAL, true))
++         .chain((0..8).map(|_| (IDLE, false)))
++         .map(|(priority, busy)| {
++            std::thread::spawn(move || {
++               // SAFETY: the pseudo handle is always valid.
++               unsafe { SetThreadPriority(GetCurrentThread(), priority) };
++               while Instant::now() < end {
++                  if !busy {
++                     std::thread::sleep(Duration::from_millis(5));
++                  }
++               }
++            })
++         })
++         .collect();
++      std::thread::sleep(Duration::from_millis(500));
++
++      let target = NonNull::new(target as *mut _).unwrap();
++      let detour = NonNull::new(detour as *mut _).unwrap();
++      let raised = Instant::now();
++      // SAFETY: `target` is a function of the detour's shape nothing else runs.
++      unsafe {
++         crate::Inline::attach(target, detour)
++            .unwrap()
++            .detach()
++            .unwrap();
++      };
++      let raised = raised.elapsed();
++      assert!(raised < Duration::from_millis(500), "{raised:?}");
++      for thread in threads {
++         thread.join().unwrap();
++      }
++   }
++}
+diff --git a/crates/hook/src/lib.rs b/crates/hook/src/lib.rs
+index 36db7cea..a8f646ea 100644
+--- a/crates/hook/src/lib.rs
++++ b/crates/hook/src/lib.rs
+@@ -15,6 +15,8 @@ use std::{
+ // scanning uses dl_iterate_phdr on Unix and PE module enumeration on Windows.
+ #[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
+ pub mod arm64;
++#[cfg(windows)]
++mod awake;
+ pub mod image;
+ pub mod pattern;
+ pub mod sorted;
+diff --git a/crates/hook/src/shadowhook.rs b/crates/hook/src/shadowhook.rs
+index 382f1c87..eb707b10 100644
+--- a/crates/hook/src/shadowhook.rs
++++ b/crates/hook/src/shadowhook.rs
+@@ -63,6 +63,23 @@ pub fn init() -> Result<(), Error> {
+    }
+ }
+ 
++#[cfg(windows)]
++pub(crate) fn stopped(work: impl FnOnce()) {
++   unsafe extern "C" {
++      fn sh_fixup_stop();
++      fn sh_fixup_resume(from: *const usize, to: *const usize, count: usize);
++   }
++
++   let _awake = crate::awake::Awake::raise();
++   // SAFETY: the two are sunhook's own pair, called in order on this thread,
++   // and no thread is moved.
++   unsafe {
++      sh_fixup_stop();
++      work();
++      sh_fixup_resume(ptr::null(), ptr::null(), 0);
++   }
++}
++
+ impl ShadowHook {
+    /// As [`Hook::attach`], but the original's entry also lands in `slot`
+    /// before the jump is written, so a stub that reads it can be the detour.
+@@ -89,6 +106,8 @@ impl ShadowHook {
+       slot: *mut *mut c_void,
+    ) -> Result<Self, Error> {
+       init()?;
++      #[cfg(windows)]
++      let _awake = crate::awake::Awake::raise();
+       // SAFETY: forwarded from the caller.
+       let stub = unsafe { shadowhook_hook_func_addr(target.as_ptr(), detour.as_ptr(), slot) };
+       let attach_error = || {
+@@ -122,6 +141,8 @@ impl Hook for ShadowHook {
+    }
+ 
+    unsafe fn detach(self) -> Result<(), Error> {
++      #[cfg(windows)]
++      let _awake = crate::awake::Awake::raise();
+       // SAFETY: the stub came from shadowhook_hook_func_addr and is unhooked
+       // once.
+       if unsafe { shadowhook_unhook(self.stub.as_ptr()) } == 0 {
+diff --git a/crates/hook/src/x86.rs b/crates/hook/src/x86.rs
+index fec90a8f..daecc965 100644
+--- a/crates/hook/src/x86.rs
++++ b/crates/hook/src/x86.rs
+@@ -667,6 +667,173 @@ pub fn sret_stores(abi: Abi, code: &[u8], ip: usize) -> Vec<(usize, usize)> {
+    stores
+ }
+ 
++#[must_use]
++#[expect(clippy::too_many_lines, reason = "one arm per frame instruction form")]
++pub fn stack_arg_words(abi: Abi, code: &[u8], ip: usize) -> usize {
++   use iced_x86::{
++      Code,
++      InstructionInfoFactory,
++      Mnemonic,
++      OpAccess,
++      OpKind,
++   };
++
++   let (regs, first) = match abi {
++      Abi::Win64 => (4, 0x28),
++      Abi::SysV => (6, 8),
++   };
++   let last = first + 8 * 32;
++   let immediate = |instruction: &Instruction| {
++      matches!(
++         instruction.op1_kind(),
++         OpKind::Immediate8to64
++            | OpKind::Immediate32to64
++            | OpKind::Immediate32
++            | OpKind::Immediate64
++      )
++      .then(|| instruction.immediate(1).cast_signed())
++   };
++
++   let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
++   let mut factory = InstructionInfoFactory::new();
++   let mut instruction = Instruction::default();
++   let mut depth = Some(0_i64);
++   let mut frame = None;
++   let mut size = None;
++   let mut body = None;
++   let mut words = 0;
++   while decoder.can_decode() {
++      decoder.decode_out(&mut instruction);
++      if instruction.is_invalid() {
++         break;
++      }
++      let info = factory.info(&instruction);
++      for memory in info.used_memory() {
++         if memory.index() != Register::None || memory.access() == OpAccess::NoMemAccess {
++            continue;
++         }
++         let displacement = memory.displacement().cast_signed();
++         let entry = match memory.base() {
++            Register::RSP => depth.map(|depth| displacement - depth),
++            Register::RBP => frame.map(|frame| displacement + frame),
++            _ => None,
++         };
++         if let Some(entry) = entry
++            && (first..last).contains(&entry)
++         {
++            words = words.max(regs + addr((entry - first).cast_unsigned()) / 8 + 1);
++         }
++      }
++
++      let op0 = (instruction.op0_kind() == OpKind::Register)
++         .then(|| instruction.op0_register().full_register());
++      let from_rsp =
++         instruction.op1_kind() == OpKind::Register && instruction.op1_register() == Register::RSP;
++      let based = |base| {
++         instruction.op1_kind() == OpKind::Memory
++            && instruction.memory_base() == base
++            && instruction.memory_index() == Register::None
++      };
++      let displacement = instruction.memory_displacement64().cast_signed();
++      let mut prologue = true;
++      match (instruction.mnemonic(), op0) {
++         (Mnemonic::Push, _) => depth = depth.map(|depth| depth + 8),
++         (Mnemonic::Pop, register) => {
++            depth = depth.map(|depth| depth - 8);
++            if register == Some(Register::RBP) {
++               frame = None;
++            }
++            prologue = false;
++         },
++         (Mnemonic::Sub, Some(Register::RSP)) => {
++            let amount = if instruction.op1_kind() == OpKind::Register {
++               size.filter(|_| instruction.op1_register().full_register() == Register::RAX)
++            } else {
++               immediate(&instruction)
++            };
++            depth = depth.zip(amount).map(|(depth, amount)| depth + amount);
++         },
++         (Mnemonic::Add, Some(Register::RSP)) => {
++            depth = depth
++               .zip(immediate(&instruction))
++               .map(|(depth, amount)| depth - amount);
++            prologue = false;
++         },
++         (Mnemonic::Lea, Some(Register::RBP)) if based(Register::RSP) => {
++            frame = depth.map(|depth| displacement - depth);
++         },
++         (Mnemonic::Mov, Some(Register::RBP)) if from_rsp => frame = depth.map(|depth| -depth),
++         (Mnemonic::Lea, Some(Register::RSP)) if based(Register::RBP) => {
++            depth = frame.map(|frame| -(frame + displacement));
++            prologue = false;
++         },
++         (Mnemonic::Mov, Some(Register::RSP))
++            if instruction.op1_kind() == OpKind::Register
++               && instruction.op1_register() == Register::RBP =>
++         {
++            depth = frame.map(|frame| -frame);
++            prologue = false;
++         },
++         (Mnemonic::Mov, Some(Register::RAX))
++            if matches!(
++               instruction.code(),
++               Code::Mov_r32_imm32 | Code::Mov_r64_imm64 | Code::Mov_rm64_imm32
++            ) =>
++         {
++            size = immediate(&instruction);
++         },
++         (Mnemonic::Call, _) if size.is_some() => {},
++         (Mnemonic::Call | Mnemonic::Ret, _) => prologue = false,
++         _ => {
++            prologue = false;
++            for used in info.used_registers() {
++               if !matches!(
++                  used.access(),
++                  OpAccess::Write
++                     | OpAccess::CondWrite
++                     | OpAccess::ReadWrite
++                     | OpAccess::ReadCondWrite
++               ) {
++                  continue;
++               }
++               match used.register().full_register() {
++                  Register::RSP => depth = None,
++                  Register::RBP => frame = None,
++                  Register::RAX => size = None,
++                  _ => {},
++               }
++            }
++         },
++      }
++      if !prologue && body.is_none() {
++         body = Some((depth, frame));
++      }
++      if matches!(
++         instruction.flow_control(),
++         FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
++      ) && let Some((at, base)) = body
++      {
++         depth = at;
++         frame = base;
++      }
++   }
++   words
++}
++
++pub fn stack_arity(image: &Image<'_>, func: usize) -> Result<usize, String> {
++   let end = match image.function_bounds(func) {
++      Some((start, _)) if start != func => {
++         return Err(format!("{func:#x} is inside the function at {start:#x}"));
++      },
++      Some((_, end)) => end,
++      None => leaf_end(image, func).ok_or("no unwind data bounds the function")?,
++   };
++   let code = image
++      .read(func, end - func)
++      .ok_or("the function is unmapped")?;
++   Ok(stack_arg_words(Abi::of(image), code, func))
++}
++
+ /// The length and callee of the call starting `code`, which sits at `ip`:
+ /// `call rel32`, or `call [rip + slot]` through a pointer to code, the form
+ /// ELF builds without a PLT take for most calls.
+@@ -981,6 +1148,82 @@ fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
+ mod tests {
+    use super::*;
+ 
++   #[test]
++   fn stack_arg_words_reads_win64_arguments_through_the_frame() {
++      let code = [
++         0x55, 0x56, 0x57,
++         0x48, 0x83, 0xEC, 0x40,
++         0x48, 0x8D, 0x6C, 0x24, 0x20,
++         0x48, 0x89, 0x4D, 0x40,
++         0x48, 0x8B, 0x45, 0x60,
++         0x48, 0x8B, 0x45, 0x68,
++         0x48, 0x8B, 0x45, 0x70,
++         0xC3,
++      ];
++      assert_eq!(stack_arg_words(Abi::Win64, &code, 0x1000), 7);
++      assert_eq!(stack_arg_words(Abi::Win64, &code[..24], 0x1000), 6);
++      assert_eq!(stack_arg_words(Abi::Win64, &code[..16], 0x1000), 0);
++   }
++
++   #[test]
++   fn stack_arg_words_skips_win64_home_slots() {
++      let home = [0x48, 0x8B, 0x44, 0x24, 0x20, 0xC3];
++      let fifth = [0x48, 0x8B, 0x44, 0x24, 0x28, 0xC3];
++      assert_eq!(stack_arg_words(Abi::Win64, &home, 0x1000), 0);
++      assert_eq!(stack_arg_words(Abi::Win64, &fifth, 0x1000), 5);
++   }
++
++   #[test]
++   fn stack_arg_words_reads_sysv_arguments_above_the_frame_pointer() {
++      let code = [
++         0x55,
++         0x48, 0x89, 0xE5,
++         0x48, 0x8B, 0x45, 0x10,
++         0x48, 0x8B, 0x45, 0x18,
++         0xC3,
++      ];
++      assert_eq!(stack_arg_words(Abi::SysV, &code[..8], 0x1000), 7);
++      assert_eq!(stack_arg_words(Abi::SysV, &code, 0x1000), 8);
++   }
++
++   #[test]
++   fn stack_arg_words_restores_the_frame_after_an_early_return() {
++      let code = [
++         0x53,
++         0x48, 0x83, 0xEC, 0x20,
++         0x48, 0x85, 0xC9,
++         0x74, 0x06,
++         0x48, 0x83, 0xC4, 0x20,
++         0x5B,
++         0xC3, // ret
++         0x48, 0x8B, 0x44, 0x24, 0x50,
++         0xC3,
++      ];
++      assert_eq!(stack_arg_words(Abi::Win64, &code, 0x1000), 5);
++   }
++
++   #[test]
++   fn stack_arg_words_follows_a_probed_frame() {
++      let code = [
++         0xB8, 0x00, 0x20, 0x00, 0x00,
++         0xE8, 0x00, 0x00, 0x00, 0x00,
++         0x48, 0x29, 0xC4,
++         0x48, 0x8B, 0x84, 0x24, 0x30, 0x20, 0x00, 0x00,
++         0xC3,
++      ];
++      assert_eq!(stack_arg_words(Abi::Win64, &code, 0x1000), 6);
++   }
++
++   #[test]
++   fn stack_arg_words_ignores_a_realigned_stack() {
++      let code = [
++         0x48, 0x83, 0xE4, 0xE0,
++         0x48, 0x8B, 0x44, 0x24, 0x50,
++         0xC3,
++      ];
++      assert_eq!(stack_arg_words(Abi::Win64, &code, 0x1000), 0);
++   }
++
+    #[test]
+    fn sret_stores_follow_the_return_pointer() {
+       let code = [
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index e55ab395..f77099fb 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -935,6 +935,7 @@ fn install_body_tint(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>)
+    );
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ unsafe extern "C" fn build_body_detour(
+    msg: *const c_void,
+    config: *mut c_void,
+@@ -1047,52 +1048,74 @@ unsafe extern "C" fn render_row_detour(
+    s6: usize,
+    #[cfg(not(windows))] f0: f32,
+ ) -> *mut RawAnyElement {
+-   let Some(orig) = ORIG_RENDER_ROW.get().copied() else {
+-      return sret;
+-   };
+-   // SAFETY: only decoded Window and App slots are read from these arguments.
+-   let render = unsafe {
+-      RenderContext::capture(
+-         RENDER_ARGS.get().copied(),
+-         &[sret.addr(), row.addr(), a2, a3, s0, s1, s2, s3, s4, s5, s6],
+-      )
+-   };
+-   let message_id = if row.is_null() {
+-      0
+-   } else {
+-      let offset = MSG_ID_OFFSET.load(Ordering::Relaxed);
+-      // SAFETY: `row` is Discord's live `&MessageRow` and `offset` was decoded
+-      // from its `message-content-{id}` formatting read.
+-      unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() }
+-   };
+-   if !row.is_null() {
+-      double_click::pane::note(message_id, &[a2]);
+-      // SAFETY: the row holds its message's `Arc` at the decoded `ROW_RC`, the
+-      // message `ROW_VALUE` into it, alive while the row renders.
+-      unsafe {
+-         let rc = row
+-            .cast::<u8>()
+-            .add(ROW_RC.load(Ordering::Relaxed))
+-            .cast::<[u8; 8]>()
+-            .read_unaligned();
+-         let rc = std::ptr::with_exposed_provenance::<u8>(usize::from_ne_bytes(rc));
+-         if !rc.is_null() {
+-            crate::rows::rendering(rc.add(ROW_VALUE.load(Ordering::Relaxed)), message_id);
++   phoenix_runtime::guard_around!(
++      "accessories::render_row",
++      ORIG_RENDER_ROW.get().map_or(sret, |orig| unsafe {
++         orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6, #[cfg(not(windows))] f0)
++      }),
++      |kept| {
++         let Some(orig) = ORIG_RENDER_ROW.get().copied() else {
++            return sret;
++         };
++         // SAFETY: only decoded Window and App slots are read from these arguments.
++         let render = unsafe {
++            RenderContext::capture(
++               RENDER_ARGS.get().copied(),
++               &[sret.addr(), row.addr(), a2, a3, s0, s1, s2, s3, s4, s5, s6],
++            )
++         };
++         let message_id = if row.is_null() {
++            0
++         } else {
++            let offset = MSG_ID_OFFSET.load(Ordering::Relaxed);
++            // SAFETY: `row` is Discord's live `&MessageRow` and `offset` was decoded
++            // from its `message-content-{id}` formatting read.
++            unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() }
++         };
++         if !row.is_null() {
++            double_click::pane::note(message_id, &[a2]);
++            // SAFETY: the row holds its message's `Arc` at the decoded `ROW_RC`, the
++            // message `ROW_VALUE` into it, alive while the row renders.
++            unsafe {
++               let rc = row
++                  .cast::<u8>()
++                  .add(ROW_RC.load(Ordering::Relaxed))
++                  .cast::<[u8; 8]>()
++                  .read_unaligned();
++               let rc = std::ptr::with_exposed_provenance::<u8>(usize::from_ne_bytes(rc));
++               if !rc.is_null() {
++                  crate::rows::rendering(rc.add(ROW_VALUE.load(Ordering::Relaxed)), message_id);
++               }
++            }
+          }
+-      }
+-   }
+-   let prev = RENDERING.with(|slot| slot.replace(message_id));
+-   // SAFETY: forwards all arguments verbatim to the original
+-   // `MessageRow::render`.
+-   let out = unsafe {
+-      orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6, #[cfg(not(windows))] f0)
+-   };
+-   RENDERING.with(|slot| slot.set(prev));
++         let prev = RENDERING.with(|slot| slot.replace(message_id));
++         // SAFETY: forwards all arguments verbatim to the original
++         // `MessageRow::render`.
++         let out = unsafe {
++            kept.keep(orig(
++               sret,
++               row,
++               a2,
++               a3,
++               s0,
++               s1,
++               s2,
++               s3,
++               s4,
++               s5,
++               s6,
++               #[cfg(not(windows))]
++               f0,
++            ))
++         };
++         RENDERING.with(|slot| slot.set(prev));
+ 
+-   if !sret.is_null() {
+-      decorate(sret, message_id, render);
+-   }
+-   out
++         if !sret.is_null() {
++            decorate(sret, message_id, render);
++         }
++         out
++      }
++   )
+ }
+ 
+ /// Wraps the row `sret` rendered for `message_id` with the accessories
+diff --git a/crates/runtime-desktop/src/arity.rs b/crates/runtime-desktop/src/arity.rs
+new file mode 100644
+index 00000000..3561aec6
+--- /dev/null
++++ b/crates/runtime-desktop/src/arity.rs
+@@ -0,0 +1,154 @@
++use phoenix_hook::image::Image;
++
++pub trait Arity {
++   const WORDS: Option<usize>;
++}
++
++impl Arity for usize {
++   const WORDS: Option<Self> = None;
++}
++
++const WIN64: bool = cfg!(windows);
++
++const fn param_words(size: usize, rust: bool) -> usize {
++   match size {
++      0 => 0,
++      1..=8 => 1,
++      9..=16 if rust || !WIN64 => 2,
++      _ if !rust && !WIN64 => size.div_ceil(8),
++      _ => 1,
++   }
++}
++
++const fn return_words(size: usize, rust: bool) -> usize {
++   let in_registers = if rust || !WIN64 {
++      size <= 16
++   } else {
++      size == 0 || (size.is_power_of_two() && size <= 8)
++   };
++   if in_registers { 0 } else { 1 }
++}
++
++macro_rules! arity {
++   ($($arg:ident)*) => {
++      impl<Ret, $($arg),*> Arity for unsafe extern "C" fn($($arg),*) -> Ret {
++         const WORDS: Option<usize> =
++            Some(return_words(size_of::<Ret>(), false) $(+ param_words(size_of::<$arg>(), false))*);
++      }
++
++      impl<Ret, $($arg),*> Arity for unsafe fn($($arg),*) -> Ret {
++         const WORDS: Option<usize> =
++            Some(return_words(size_of::<Ret>(), true) $(+ param_words(size_of::<$arg>(), true))*);
++      }
++   };
++}
++
++macro_rules! arities {
++   () => {
++      arity!();
++   };
++   ($head:ident $($tail:ident)*) => {
++      arity!($head $($tail)*);
++      arities!($($tail)*);
++   };
++}
++
++arities!(A B C D E F G H I J K L M N O P Q R S T);
++
++pub fn fits<F: Arity>(image: &Image<'_>, target: usize) -> Result<(), String> {
++   let Some(words) = F::WORDS else {
++      return Ok(());
++   };
++   if !crate::X86_CODE {
++      return Ok(());
++   }
++   match phoenix_hook::x86::stack_arity(image, target) {
++      Ok(read) if read > words => {
++         Err(format!(
++            "{target:#x} reads {read} argument words but the detour forwards {words}, not hooked"
++         ))
++      },
++      _ => Ok(()),
++   }
++}
++
++pub fn takes(image: &Image<'_>, callee: usize, words: usize) -> Result<(), String> {
++   if !crate::X86_CODE {
++      return Ok(());
++   }
++   let registers = phoenix_hook::x86::Abi::of(image).arg_regs().len();
++   match phoenix_hook::x86::stack_arity(image, callee) {
++      Ok(read) if mismatched(read, words, registers) => {
++         Err(format!(
++            "{callee:#x} reads {read} argument words but is called with {words}, not called"
++         ))
++      },
++      _ => Ok(()),
++   }
++}
++
++pub fn calls<F: Arity>(image: &Image<'_>, callee: usize) -> Result<(), String> {
++   F::WORDS.map_or(Ok(()), |words| takes(image, callee, words))
++}
++
++const fn mismatched(read: usize, words: usize, registers: usize) -> bool {
++   read > registers && read != words
++}
++
++pub fn fits_call<F: Arity>(image: &Image<'_>, site: usize) -> Result<(), String> {
++   if F::WORDS.is_none() || !crate::X86_CODE {
++      return Ok(());
++   }
++   match image
++      .read(site, 16)
++      .and_then(|code| phoenix_hook::x86::call_target(image, code, site))
++   {
++      Some((_, callee)) => fits::<F>(image, callee),
++      None => Ok(()),
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::ffi::c_void;
++
++   use super::*;
++
++   #[repr(C)]
++   struct Pair(usize, usize);
++
++   #[repr(C)]
++   struct Wide([u64; 4]);
++
++   #[test]
++   fn words_count_every_forwarded_argument() {
++      type MediaFetch =
++         unsafe fn(*const c_void, *const u8, usize, usize, usize, usize, usize) -> Pair;
++      type Render = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
++      assert_eq!(MediaFetch::WORDS, Some(7));
++      assert_eq!(Render::WORDS, Some(5));
++      assert_eq!(<unsafe extern "C" fn()>::WORDS, Some(0));
++      assert_eq!(usize::WORDS, None);
++   }
++
++   #[test]
++   fn a_call_mismatches_when_the_callee_reads_other_stack_words() {
++      assert!(mismatched(7, 8, 4));
++      assert!(mismatched(9, 8, 4));
++      assert!(mismatched(5, 4, 4));
++      assert!(!mismatched(8, 8, 4));
++      assert!(!mismatched(0, 8, 4));
++      assert!(!mismatched(4, 6, 4));
++      assert!(!mismatched(6, 6, 6));
++      assert!(mismatched(7, 6, 6));
++   }
++
++   #[test]
++   fn words_count_a_hidden_return_slot() {
++      assert_eq!(<unsafe fn(usize) -> Wide>::WORDS, Some(2));
++      assert_eq!(
++         <unsafe extern "C" fn(usize) -> Pair>::WORDS,
++         Some(if WIN64 { 2 } else { 1 })
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/badges.rs b/crates/runtime-desktop/src/badges.rs
+index 84f93fe1..cbce4b9d 100644
+--- a/crates/runtime-desktop/src/badges.rs
++++ b/crates/runtime-desktop/src/badges.rs
+@@ -60,14 +60,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // SAFETY: runs from `prepare` before Discord threads execute;
+    // `media_fetch_detour` matches `libdiscord_media::fetch`'s exact Rust ABI
+    // (`this, url.ptr, url.len, max_bytes -> Pin<Box<dyn Future>>`).
+-   let trampoline =
+-      match unsafe { image.hook_entry(func, media_fetch_detour as *const () as usize) } {
+-         Ok(trampoline) => trampoline,
+-         Err(err) => {
+-            log::warn!("desktop badges: media_fetch hook failed: {err}");
+-            return;
+-         },
+-      };
++   let trampoline = match unsafe {
++      crate::hook_entry::<MediaFetchFn>(image, func, media_fetch_detour as *const () as usize)
++   } {
++      Ok(trampoline) => trampoline,
++      Err(err) => {
++         log::warn!("desktop badges: media_fetch hook failed: {err}");
++         return;
++      },
++   };
+    // SAFETY: `trampoline` replays the 15-byte prologue and jumps to `func +
+    // 15`.
+    let orig = unsafe { std::mem::transmute::<usize, MediaFetchFn>(trampoline) };
+diff --git a/crates/runtime-desktop/src/builtins.rs b/crates/runtime-desktop/src/builtins.rs
+index 9bf59130..3e6fc588 100644
+--- a/crates/runtime-desktop/src/builtins.rs
++++ b/crates/runtime-desktop/src/builtins.rs
+@@ -378,6 +378,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       Ok(convert) => convert,
+       Err(err) => return off(&err),
+    };
++   if let Err(err) = crate::arity::calls::<ConvertFn>(image, code.make.func) {
++      return off(&err);
++   }
+    let clear = match DraftClear::new(run.clear) {
+       Ok(clear) => clear,
+       Err(err) => return off(&err),
+@@ -601,7 +604,7 @@ unsafe fn hook_runs(
+ /// # Safety
+ ///
+ /// As for [`crate::hook_sret`], with `F` the detour's type.
+-unsafe fn hook<F: Copy>(
++unsafe fn hook<F: Copy + crate::arity::Arity>(
+    image: &Image<'static>,
+    callee: Callee,
+    detour: usize,
+diff --git a/crates/runtime-desktop/src/channels.rs b/crates/runtime-desktop/src/channels.rs
+index f7c8def3..dc531001 100644
+--- a/crates/runtime-desktop/src/channels.rs
++++ b/crates/runtime-desktop/src/channels.rs
+@@ -192,14 +192,20 @@ unsafe extern "C" fn label_detour(
+    name: *mut c_void,
+    frame: *const u8,
+ ) -> *mut c_void {
+-   let Some(orig) = ORIG_LABEL.get().copied() else {
+-      return out;
+-   };
+-   // SAFETY: forwards the setter's own arguments.
+-   let item = unsafe { orig(out, item, name) };
+-   // SAFETY: `frame` is what the island handed over from the row's call.
+-   unsafe { decorate(item, frame) };
+-   item
++   phoenix_runtime::guard_around!(
++      "channels::label",
++      ORIG_LABEL.get().map_or(out, |orig| unsafe { orig(out, item, name) }),
++      |kept| {
++         let Some(orig) = ORIG_LABEL.get().copied() else {
++            return out;
++         };
++         // SAFETY: forwards the setter's own arguments.
++         let item = unsafe { kept.keep(orig(out, item, name)) };
++         // SAFETY: `frame` is what the island handed over from the row's call.
++         unsafe { decorate(item, frame) };
++         item
++      }
++   )
+ }
+ 
+ /// Wraps the label of the `item` the setter returned with the decorations of
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index dc7e4993..aa90b984 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -478,6 +478,10 @@ pub mod buttons {
+          ACCOUNT_DIV_ID.store(true, Ordering::Release);
+          return;
+       };
++      if let Err(err) = crate::arity::calls::<NodeComponentFn>(image, component.component) {
++         log::warn!("account buttons: {err}, account row buttons stay off");
++         return;
++      }
+       let ctor = match crate::sret_wrap(component.component) {
+          Ok(ctor) => ctor,
+          Err(err) => {
+diff --git a/crates/runtime-desktop/src/composer/input.rs b/crates/runtime-desktop/src/composer/input.rs
+index 8c284851..c1d08179 100644
+--- a/crates/runtime-desktop/src/composer/input.rs
++++ b/crates/runtime-desktop/src/composer/input.rs
+@@ -92,6 +92,12 @@ pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+          return;
+       },
+    };
++   if let Insert::Update { update, .. } = input.insert
++      && let Err(err) = crate::arity::calls::<Update>(image, update)
++   {
++      log::warn!("composer insertion: {err}");
++      return;
++   }
+    if let Some(field) = input.field {
+       // SAFETY: runs from `prepare` before Discord's threads, and the
+       // locator checked the render's Window and Context slots.
+@@ -148,7 +154,7 @@ unsafe extern "C" fn field_detour(
+    if FIELD_DRAWN.replace(previous_field) {
+       // SAFETY: the render has released its child borrows. Its pane,
+       // Window and Context stay live until this detour returns.
+-      unsafe { apply(a0, a1, a3, a4) };
++      phoenix_runtime::guard!("composer::field", (), unsafe { apply(a0, a1, a3, a4) });
+    }
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    LIST_DRAWN.set(previous_list);
+diff --git a/crates/runtime-desktop/src/counts.rs b/crates/runtime-desktop/src/counts.rs
+index b4158faa..b3b0e788 100644
+--- a/crates/runtime-desktop/src/counts.rs
++++ b/crates/runtime-desktop/src/counts.rs
+@@ -231,7 +231,7 @@ fn attach_badges(image: &Image<'static>, badges: &Badges) {
+ /// # Safety
+ ///
+ /// As for [`crate::hook`] and [`crate::hook_sret`], by `returns`.
+-unsafe fn attach<F: Copy>(
++unsafe fn attach<F: Copy + crate::arity::Arity>(
+    image: &Image<'static>,
+    func: Found<usize>,
+    detour: usize,
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index 700d301e..f900f95c 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -519,14 +519,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // It opens with the same register saves and `sub rsp` as a render frame.
+    // SAFETY: runs from `prepare` before Discord's own code, and `send_detour`
+    // matches `send`'s Rust ABI.
+-   let trampoline =
+-      match unsafe { image.hook_entry(found.send_fn, send_detour as *const () as usize) } {
+-         Ok(trampoline) => trampoline,
+-         Err(err) => {
+-            log::warn!("discord desktop: HTTP send not hooked: {err}");
+-            return;
+-         },
+-      };
++   let trampoline = match unsafe {
++      crate::hook_entry::<SendFn>(image, found.send_fn, send_detour as *const () as usize)
++   } {
++      Ok(trampoline) => trampoline,
++      Err(err) => {
++         log::warn!("discord desktop: HTTP send not hooked: {err}");
++         return;
++      },
++   };
+    // SAFETY: `http::http_transport` verified every target against
+    // `.pdata`, and the trampoline replays `send`'s prologue.
+    let poll = match found.response {
+diff --git a/crates/runtime-desktop/src/emoji.rs b/crates/runtime-desktop/src/emoji.rs
+index 1dda7183..df55e42e 100644
+--- a/crates/runtime-desktop/src/emoji.rs
++++ b/crates/runtime-desktop/src/emoji.rs
+@@ -59,14 +59,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    }
+    // SAFETY: runs before Discord's threads, and the detour takes and forwards
+    // every integer argument the check reads.
+-   let trampoline =
+-      match unsafe { image.hook_entry(found.func, unavailable_reason as *const () as usize) } {
+-         Ok(trampoline) => trampoline,
+-         Err(err) => {
+-            log::warn!("emoji check: {err}");
+-            return;
+-         },
+-      };
++   let trampoline = match unsafe {
++      crate::hook_entry::<CheckFn>(image, found.func, unavailable_reason as *const () as usize)
++   } {
++      Ok(trampoline) => trampoline,
++      Err(err) => {
++         log::warn!("emoji check: {err}");
++         return;
++      },
++   };
+    // SAFETY: the trampoline replays the displaced instructions and continues
+    // in the check.
+    let original = unsafe { std::mem::transmute::<usize, CheckFn>(trampoline) };
+@@ -95,21 +96,27 @@ extern "C" fn unavailable_reason(
+    a6: usize,
+    a7: usize,
+ ) -> u8 {
+-   // The jump is written just before `CHECK` is set, all before Discord runs.
+-   let &(original, slot, intention) = CHECK.wait();
+-   // SAFETY: the trampoline runs the original check with Phoenix's arguments,
+-   // and the ones past those it reads are never read.
+-   let reason = unsafe { original(a0, a1, a2, a3, a4, a5, a6, a7) };
+-   let unlocked = UNLOCKED.load(Ordering::Acquire) || WASM_UNLOCKED.load(Ordering::Acquire);
+-   if reason != PREMIUM_LOCKED || !unlocked {
+-      return reason;
+-   }
+-   let context = [a0, a1, a2, a3, a4, a5, a6, a7][slot] as *const u8;
+-   // SAFETY: Phoenix passes a live context, and the original just read this
+-   // byte of it.
+-   if unsafe { *context.add(intention) } == CHAT {
+-      USABLE
+-   } else {
+-      reason
+-   }
++   phoenix_runtime::guard_around!(
++      "emoji::unavailable_reason",
++      unsafe { (CHECK.wait().0)(a0, a1, a2, a3, a4, a5, a6, a7) },
++      |kept| {
++         // The jump is written just before `CHECK` is set, all before Discord runs.
++         let &(original, slot, intention) = CHECK.wait();
++         // SAFETY: the trampoline runs the original check with Phoenix's arguments,
++         // and the ones past those it reads are never read.
++         let reason = unsafe { kept.keep(original(a0, a1, a2, a3, a4, a5, a6, a7)) };
++         let unlocked = UNLOCKED.load(Ordering::Acquire) || WASM_UNLOCKED.load(Ordering::Acquire);
++         if reason != PREMIUM_LOCKED || !unlocked {
++            return reason;
++         }
++         let context = [a0, a1, a2, a3, a4, a5, a6, a7][slot] as *const u8;
++         // SAFETY: Phoenix passes a live context, and the original just read this
++         // byte of it.
++         if unsafe { *context.add(intention) } == CHAT {
++            USABLE
++         } else {
++            reason
++         }
++      }
++   )
+ }
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index 09d621ae..dbab741e 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -160,6 +160,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          return;
+       },
+    };
++   if let Err(err) = crate::arity::calls::<AccessoryFn>(image, found.accessory) {
++      log::warn!("favorite media: {err}");
++      return;
++   }
+    let _ = FOUND.set(found);
+    // Installation runs before Discord starts its threads, and each locator
+    // checks the ABI its detour below takes.
+@@ -299,6 +303,18 @@ fn install_poster(image: &Image<'static>, found: &FavoriteMedia) {
+       log::warn!("favorite poster: not located on this build, posters get no star");
+       return;
+    };
++   let fits = match poster.component {
++      PosterComponent::Str(component) | PosterComponent::Fallback { component, .. } => {
++         crate::arity::calls::<ComponentFn>(image, component)
++      },
++      PosterComponent::Id { component, .. } => {
++         crate::arity::calls::<IdComponentFn>(image, component)
++      },
++   };
++   if let Err(err) = fits {
++      log::warn!("favorite poster: {err}, posters get no star");
++      return;
++   }
+    // SAFETY: the locator checked this call returns the cover it takes first,
+    // with at most two more integer arguments, which the detour passes on.
+    if let Some(orig) = unsafe {
+diff --git a/crates/runtime-desktop/src/folder_icons.rs b/crates/runtime-desktop/src/folder_icons.rs
+index 63a3f20b..38fce9de 100644
+--- a/crates/runtime-desktop/src/folder_icons.rs
++++ b/crates/runtime-desktop/src/folder_icons.rs
+@@ -205,6 +205,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          return;
+       },
+    };
++   let fits = if found.takes_name {
++      crate::arity::fits::<NamedGridFn>(image, found.grid)
++   } else {
++      crate::arity::fits::<GridFn>(image, found.grid)
++   };
++   if let Err(err) = fits {
++      log::warn!("folder icons: {err}");
++      return;
++   }
+    // SAFETY: the locator found these with these signatures on this build,
+    // and `check` matched the sizes they return by value.
+    let (source, folder_id) = unsafe {
+diff --git a/crates/runtime-desktop/src/gif_menu.rs b/crates/runtime-desktop/src/gif_menu.rs
+index d8a7ae1b..d159563e 100644
+--- a/crates/runtime-desktop/src/gif_menu.rs
++++ b/crates/runtime-desktop/src/gif_menu.rs
+@@ -270,34 +270,36 @@ unsafe extern "C" fn pressed(
+    window: *mut c_void,
+    app: *mut c_void,
+ ) {
+-   // SAFETY: the menu's Rc owns this Click for the entire callback.
+-   let click = unsafe { &*data.read() };
+-   let (action, gif) = (click.action, (*click.gif).clone());
+-   // GPUI draws the picker over everything, a modal the row opens included,
+-   // so it closes first through Discord's own Ctrl+G (`nav::GifPicker`),
+-   // which toggles it; Escape only leaves its current page.
+-   // SAFETY: a menu click listener, with GPUI's live window and app.
+-   #[cfg(any(x86_desktop, target_os = "macos"))]
+-   let closed = unsafe { crate::gpui_shortcuts::press(window, app, b"g") };
+-   // No GPUI shortcut hook on arm64 Linux and Windows, so the picker stays.
+-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+-   let closed = {
+-      let _ = (window, app);
+-      false
+-   };
+-   if !closed {
+-      phoenix_runtime::wasm_gif_press(action, gif);
+-      return;
+-   }
+-   let spawned = std::thread::Builder::new()
+-      .name("sunbird-gif-press".to_owned())
+-      .spawn(move || {
+-         std::thread::sleep(std::time::Duration::from_millis(150));
++   phoenix_runtime::guard!("gif_menu::pressed", (), {
++      // SAFETY: the menu's Rc owns this Click for the entire callback.
++      let click = unsafe { &*data.read() };
++      let (action, gif) = (click.action, (*click.gif).clone());
++      // GPUI draws the picker over everything, a modal the row opens included,
++      // so it closes first through Discord's own Ctrl+G (`nav::GifPicker`),
++      // which toggles it; Escape only leaves its current page.
++      // SAFETY: a menu click listener, with GPUI's live window and app.
++      #[cfg(any(x86_desktop, target_os = "macos"))]
++      let closed = unsafe { crate::gpui_shortcuts::press(window, app, b"g") };
++      // No GPUI shortcut hook on arm64 Linux and Windows, so the picker stays.
++      #[cfg(not(any(x86_desktop, target_os = "macos")))]
++      let closed = {
++         let _ = (window, app);
++         false
++      };
++      if !closed {
+          phoenix_runtime::wasm_gif_press(action, gif);
+-      });
+-   if let Err(err) = spawned {
+-      log::warn!("gif menu: starting the press thread: {err}");
+-   }
++         return;
++      }
++      let spawned = std::thread::Builder::new()
++         .name("sunbird-gif-press".to_owned())
++         .spawn(move || {
++            std::thread::sleep(std::time::Duration::from_millis(150));
++            phoenix_runtime::wasm_gif_press(action, gif);
++         });
++      if let Err(err) = spawned {
++         log::warn!("gif menu: starting the press thread: {err}");
++      }
++   })
+ }
+ 
+ fn picked(url: &str) -> PickedGif {
+diff --git a/crates/runtime-desktop/src/gif_picker.rs b/crates/runtime-desktop/src/gif_picker.rs
+index bc77bb33..90d7766e 100644
+--- a/crates/runtime-desktop/src/gif_picker.rs
++++ b/crates/runtime-desktop/src/gif_picker.rs
+@@ -14,9 +14,14 @@ use std::{
+       PoisonError,
+       atomic::{
+          AtomicBool,
++         AtomicU64,
+          Ordering,
+       },
+    },
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
+@@ -51,6 +56,36 @@ struct Entry {
+ }
+ 
+ static BUTTONS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
++static CHAT: AtomicU64 = AtomicU64::new(0);
++static PRESSED: Mutex<Pressed> = Mutex::new(Pressed(None));
++
++struct Pressed(Option<(u64, Instant)>);
++
++impl Pressed {
++   const HOLDS: Duration = Duration::from_secs(10);
++
++   fn note(&mut self, chat: Option<u64>, now: Instant) {
++      self.0 = chat.map(|chat| (chat, now));
++   }
++
++   fn take(&mut self, now: Instant) -> Option<u64> {
++      let (chat, at) = self.0.take()?;
++      (now.saturating_duration_since(at) < Self::HOLDS).then_some(chat)
++   }
++}
++
++pub fn chat(id: u64) -> Option<u64> {
++   Some(CHAT.load(Ordering::Relaxed)).filter(|&chat| chat != 0 && holds(id))
++}
++
++pub fn note_press(id: u64, chat: Option<u64>) {
++   lock(&PRESSED).note(chat.filter(|_| holds(id)), Instant::now());
++}
++
++#[cfg(any(x86_desktop, arm64_desktop))]
++pub fn take_chat() -> Option<u64> {
++   lock(&PRESSED).take(Instant::now())
++}
+ 
+ type SearchBarFn =
+    unsafe extern "C" fn(*mut RawDiv, usize, usize, usize, usize, usize) -> *mut RawDiv;
+@@ -244,22 +279,28 @@ fn hook_search(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, rende
+ 
+ /// `GifPicker::search`, noting the text a category searches for.
+ unsafe extern "C" fn searched(picker: *mut u8, query: *mut RawString, cx: *mut c_void) {
+-   // SAFETY: `query` points to the `String` the caller moves in, read before
+-   // the search takes it.
+-   let text = unsafe {
+-      query.as_ref().and_then(|query| {
+-         (query.len <= query.capacity && query.len < 4096 && !query.bytes.is_null())
+-            .then(|| Box::<[u8]>::from(std::slice::from_raw_parts(query.bytes, query.len)))
+-      })
+-   };
+-   *lock(&SEARCHED) = text
+-      .filter(|text| !text.is_empty())
+-      .map(|text| (picker as usize, Searched::Text(text)));
+-   let orig = *SEARCH
+-      .get()
+-      .expect("the detour only runs once SEARCH is set");
+-   // SAFETY: the call's own arguments.
+-   unsafe { orig(picker, query, cx) };
++   phoenix_runtime::guard_around!(
++      "gif_picker::searched",
++      if let Some(&orig) = SEARCH.get() { unsafe { orig(picker, query, cx) } },
++      |kept| {
++         // SAFETY: `query` points to the `String` the caller moves in, read before
++         // the search takes it.
++         let text = unsafe {
++            query.as_ref().and_then(|query| {
++               (query.len <= query.capacity && query.len < 4096 && !query.bytes.is_null())
++                  .then(|| Box::<[u8]>::from(std::slice::from_raw_parts(query.bytes, query.len)))
++            })
++         };
++         *lock(&SEARCHED) = text
++            .filter(|text| !text.is_empty())
++            .map(|text| (picker as usize, Searched::Text(text)));
++         let orig = *SEARCH
++            .get()
++            .expect("the detour only runs once SEARCH is set");
++         // SAFETY: the call's own arguments.
++         unsafe { kept.keep(orig(picker, query, cx)) };
++      }
++   )
+ }
+ 
+ /// The search field's change handler, noting whether it searched or went
+@@ -296,44 +337,50 @@ unsafe extern "C" fn rendered(
+    window: *mut c_void,
+    cx: *mut c_void,
+ ) -> *mut u8 {
+-   if SEARCH_AGAIN.swap(false, Ordering::Relaxed) {
+-      let again = lock(&SEARCHED)
+-         .as_ref()
+-         .filter(|(at, _)| *at == picker as usize)
+-         .map(|(_, searched)| searched.clone());
+-      match again {
+-         Some(Searched::Field) => {
+-            if let Some(&orig) = QUERY_CHANGED.get() {
+-               // SAFETY: the render's own picker, window and `Context`, which
+-               // the handler takes as its subscription does.
+-               unsafe { orig(picker, window, cx) };
+-            }
+-         },
+-         Some(Searched::Text(text)) => {
+-            if let Some(&orig) = SEARCH.get() {
+-               // ponytail: leaks the text once per provider change, since the
+-               // task reads it after this returns and a capacity of 0 never
+-               // frees it.
+-               let text = Box::leak(text);
+-               let mut query = RawString {
+-                  capacity: 0,
+-                  bytes:    text.as_ptr(),
+-                  len:      text.len(),
+-               };
+-               // SAFETY: the render's own `&mut GifPicker` and `Context`, and
+-               // a `String` that borrows leaked bytes, which dropping it
+-               // never frees.
+-               unsafe { orig(picker, &raw mut query, cx) };
++   phoenix_runtime::guard_around!(
++      "gif_picker::rendered",
++      RENDER.get().map_or(out, |orig| unsafe { orig(out, picker, window, cx) }),
++      |kept| {
++         if SEARCH_AGAIN.swap(false, Ordering::Relaxed) {
++            let again = lock(&SEARCHED)
++               .as_ref()
++               .filter(|(at, _)| *at == picker as usize)
++               .map(|(_, searched)| searched.clone());
++            match again {
++               Some(Searched::Field) => {
++                  if let Some(&orig) = QUERY_CHANGED.get() {
++                     // SAFETY: the render's own picker, window and `Context`, which
++                     // the handler takes as its subscription does.
++                     unsafe { orig(picker, window, cx) };
++                  }
++               },
++               Some(Searched::Text(text)) => {
++                  if let Some(&orig) = SEARCH.get() {
++                     // ponytail: leaks the text once per provider change, since the
++                     // task reads it after this returns and a capacity of 0 never
++                     // frees it.
++                     let text = Box::leak(text);
++                     let mut query = RawString {
++                        capacity: 0,
++                        bytes:    text.as_ptr(),
++                        len:      text.len(),
++                     };
++                     // SAFETY: the render's own `&mut GifPicker` and `Context`, and
++                     // a `String` that borrows leaked bytes, which dropping it
++                     // never frees.
++                     unsafe { orig(picker, &raw mut query, cx) };
++                  }
++               },
++               None => {},
+             }
+-         },
+-         None => {},
++         }
++         let orig = *RENDER
++            .get()
++            .expect("the detour only runs once RENDER is set");
++         // SAFETY: the call's own arguments.
++         unsafe { kept.keep(orig(out, picker, window, cx)) }
+       }
+-   }
+-   let orig = *RENDER
+-      .get()
+-      .expect("the detour only runs once RENDER is set");
+-   // SAFETY: the call's own arguments.
+-   unsafe { orig(out, picker, window, cx) }
++   )
+ }
+ 
+ /// What a provider change does to the open picker: searches again for what
+@@ -485,7 +532,6 @@ pub fn set_button(button: Button, menu: Vec<MenuEntry>) {
+ 
+ /// Whether the plain button `id` sits in the picker. Rows with a menu are
+ /// Discord's select, which keeps the picker open.
+-#[cfg(any(x86_desktop, target_os = "macos"))]
+ pub fn holds(id: u64) -> bool {
+    lock(&BUTTONS)
+       .iter()
+@@ -571,6 +617,10 @@ fn with_div(slot: *mut RawDiv, edit: impl FnOnce(RawDiv) -> RawDiv) {
+ /// width in rems: Discord's own select over its rows, or a button like the
+ /// chat bar's.
+ fn cells() -> Vec<(RawDiv, f32)> {
++   CHAT.store(
++      crate::builtins::drawn_channel().unwrap_or(0),
++      Ordering::Relaxed,
++   );
+    let buttons = lock(&BUTTONS);
+    let built: Vec<(RawDiv, f32)> = buttons
+       .iter()
+@@ -643,3 +693,23 @@ unsafe fn select_changed(
+       accessories::invalidate_discord_windows();
+    });
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_press_says_once_and_for_a_while_where_its_text_goes() {
++      let start = Instant::now();
++      let mut pressed = Pressed(None);
++      assert_eq!(pressed.take(start), None);
++      pressed.note(Some(7), start);
++      assert_eq!(pressed.take(start + Duration::from_secs(9)), Some(7));
++      assert_eq!(pressed.take(start), None, "told once");
++      pressed.note(Some(7), start);
++      assert_eq!(pressed.take(start + Pressed::HOLDS), None, "too late");
++      pressed.note(Some(7), start);
++      pressed.note(None, start);
++      assert_eq!(pressed.take(start), None, "another button was pressed");
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui/hosted.rs b/crates/runtime-desktop/src/gpui/hosted.rs
+index d3ce8737..e7588dee 100644
+--- a/crates/runtime-desktop/src/gpui/hosted.rs
++++ b/crates/runtime-desktop/src/gpui/hosted.rs
+@@ -657,6 +657,8 @@ fn locate_checkbox(ix: &crate::located::LazyIndex<'_>) {
+       .and_then(|found| {
+          found
+             .map(|c| {
++               ix.calls::<CheckboxNewFn>(c.new)?;
++               ix.calls::<IntoAnyFn>(c.into_any)?;
+                Ok(Checkbox {
+                   new: sret_wrap(c.new)?,
+                   into_any: sret_wrap(c.into_any)?,
+@@ -800,6 +802,8 @@ fn locate_progress(ix: &crate::located::LazyIndex<'_>) {
+       .and_then(|found| {
+          found
+             .map(|p| {
++               ix.calls::<ProgressNewFn>(p.new)?;
++               ix.calls::<IntoAnyFn>(p.into_any)?;
+                Ok(Progress {
+                   new: sret_wrap(p.new)?,
+                   into_any: sret_wrap(p.into_any)?,
+@@ -981,6 +985,10 @@ fn locate_segmented(ix: &crate::located::LazyIndex<'_>) {
+       .and_then(|found| {
+          found
+             .map(|s| {
++               ix.calls::<NewFn>(s.new)?;
++               ix.calls::<OptionNewFn>(s.option_new)?;
++               ix.calls::<StrSetterFn>(s.value)?;
++               ix.calls::<IntoAnyFn>(s.into_any)?;
+                Ok(Segmented {
+                   new: sret_wrap(s.new)?,
+                   option_new: sret_wrap(s.option_new)?,
+diff --git a/crates/runtime-desktop/src/gpui_theme/radius.rs b/crates/runtime-desktop/src/gpui_theme/radius.rs
+index 7b55890a..0d33faf3 100644
+--- a/crates/runtime-desktop/src/gpui_theme/radius.rs
++++ b/crates/runtime-desktop/src/gpui_theme/radius.rs
+@@ -339,7 +339,9 @@ pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>
+    // Publish `SCENE` before activating the hook.
+    let _ = SCENE.set(found);
+    // SAFETY: runs during `prepare` before Discord's render thread exists.
+-   match unsafe { image.hook_entry(found.draw, abi::draw_detour as *const () as usize) } {
++   match unsafe {
++      crate::hook_entry::<abi::DrawFn>(image, found.draw, abi::draw_detour as *const () as usize)
++   } {
+       Ok(trampoline) => {
+          abi::set_orig(trampoline);
+          DRAW_HOOKED.store(true, std::sync::atomic::Ordering::Release);
+@@ -355,7 +357,13 @@ pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>
+    if found.entry != found.draw {
+       // SAFETY: as above. Until this hook is in, `draw` scales the scene
+       // itself.
+-      match unsafe { image.hook_entry(found.entry, abi::entry_detour as *const () as usize) } {
++      match unsafe {
++         crate::hook_entry::<abi::DrawFn>(
++            image,
++            found.entry,
++            abi::entry_detour as *const () as usize,
++         )
++      } {
+          Ok(trampoline) => {
+             abi::set_entry_orig(trampoline);
+             log::info!(
+diff --git a/crates/runtime-desktop/src/icons.rs b/crates/runtime-desktop/src/icons.rs
+index 381c24c6..00897440 100644
+--- a/crates/runtime-desktop/src/icons.rs
++++ b/crates/runtime-desktop/src/icons.rs
+@@ -347,12 +347,7 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
+          // SAFETY: forwards the loader's arguments.
+          unsafe { kept.keep(orig(sret, path, len)) }
+       }
+-   }
+-   let Some(orig) = ORIG_LOAD.get().copied() else {
+-      return sret;
+-   };
+-   // SAFETY: forwards the loader's arguments.
+-   unsafe { orig(sret, path, len) }
++   )
+ }
+ 
+ /// The Phoenix name of a Mana icon path, `icons/AngleBrackets.svg` to
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 70bc4253..f8648adf 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -346,6 +346,7 @@ use rquickjs::{
+ };
+ 
+ use crate::{
++   arity::Arity,
+    call_idle::Timer,
+    composer::buttons,
+    counts::Count,
+@@ -530,7 +531,7 @@ pub(crate) const X86_CODE: bool = cfg!(target_arch = "x86_64");
+ /// # Safety
+ ///
+ /// `hooked` runs the hooked code with `F`'s ABI.
+-unsafe fn typed<F: Copy>(hooked: Result<usize, phoenix_hook::Error>, what: &str) -> Option<F> {
++unsafe fn typed<F: Copy>(hooked: Result<usize, impl std::fmt::Display>, what: &str) -> Option<F> {
+    const { assert!(size_of::<F>() == size_of::<usize>()) };
+    match hooked {
+       // SAFETY: forwarded from the caller.
+@@ -550,7 +551,7 @@ unsafe fn typed<F: Copy>(hooked: Result<usize, phoenix_hook::Error>, what: &str)
+ ///
+ /// Runs before Discord's threads reach `target`, `detour` has its ABI, and `F`
+ /// is its function pointer type.
+-pub(crate) unsafe fn hook<F: Copy>(
++pub(crate) unsafe fn hook<F: Copy + Arity>(
+    image: &Image<'static>,
+    target: usize,
+    detour: usize,
+@@ -558,7 +559,16 @@ pub(crate) unsafe fn hook<F: Copy>(
+ ) -> Option<F> {
+    // SAFETY: forwarded from the caller, and the trampoline runs `target`'s
+    // displaced instructions.
+-   unsafe { typed(image.hook_entry(target, detour), what) }
++   unsafe { typed(hook_entry::<F>(image, target, detour), what) }
++}
++
++pub(crate) unsafe fn hook_entry<F: Arity>(
++   image: &Image<'static>,
++   target: usize,
++   detour: usize,
++) -> Result<usize, String> {
++   arity::fits::<F>(image, target)?;
++   unsafe { image.hook_entry(target, detour) }.map_err(|err| err.to_string())
+ }
+ 
+ /// Points the one call at `site` to `detour` and returns the call's original
+@@ -568,14 +578,16 @@ pub(crate) unsafe fn hook<F: Copy>(
+ ///
+ /// Runs before Discord's threads reach `site`, `detour` takes the target's
+ /// arguments, and `F` is the target's function pointer type.
+-pub(crate) unsafe fn hook_call<F: Copy>(
++pub(crate) unsafe fn hook_call<F: Copy + Arity>(
+    image: &Image<'static>,
+    site: usize,
+    detour: usize,
+    what: &str,
+ ) -> Option<F> {
++   let hooked = arity::fits_call::<F>(image, site)
++      .and_then(|()| unsafe { image.hook_call(site, &[], detour) }.map_err(|err| err.to_string()));
+    // SAFETY: forwarded from the caller.
+-   unsafe { typed(image.hook_call(site, &[], detour), what) }
++   unsafe { typed(hooked, what) }
+ }
+ 
+ /// Hooks an sret function `target` with `detour` (written in the x86-64
+@@ -586,7 +598,7 @@ pub(crate) unsafe fn hook_call<F: Copy>(
+ ///
+ /// Runs before Discord's threads reach `target`, `detour` has its x86-style
+ /// sret ABI, and `F` is its function pointer type.
+-pub(crate) unsafe fn hook_sret<F: Copy>(
++pub(crate) unsafe fn hook_sret<F: Copy + Arity>(
+    image: &Image<'static>,
+    target: usize,
+    detour: usize,
+@@ -597,7 +609,7 @@ pub(crate) unsafe fn hook_sret<F: Copy>(
+    let hooked = unsafe { image.hook_sret_entry(target, detour, None) };
+    // SAFETY: forwarded from the caller.
+    #[cfg(not(arm64_desktop))]
+-   let hooked = unsafe { image.hook_entry(target, detour) };
++   let hooked = unsafe { hook_entry::<F>(image, target, detour) };
+    // SAFETY: the trampoline runs `target`'s displaced instructions with `F`'s
+    // ABI.
+    unsafe { typed(hooked, what) }
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 5e447019..4a65ac38 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -432,7 +432,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // SAFETY: runs during `prepare` before Discord's threads reach `set_global`,
+    // and `set_global_detour` matches `App::set_global::<ManaTheme>`.
+    let trampoline = match unsafe {
+-      image.hook_entry(found.set_global, set_global_detour as *const () as usize)
++      crate::hook_entry::<SetGlobalFn>(
++         image,
++         found.set_global,
++         set_global_detour as *const () as usize,
++      )
+    } {
+       Ok(trampoline) => trampoline,
+       Err(err) => {
+@@ -460,7 +464,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       // SAFETY: runs during `prepare` like the `set_global` hook, and
+       // `pool_set_detour` matches `pool_set`'s signature.
+       Some(pool_set) => {
+-         match unsafe { image.hook_entry(pool_set, pool_set_detour as *const () as usize) } {
++         match unsafe {
++            crate::hook_entry::<PoolSetFn>(image, pool_set, pool_set_detour as *const () as usize)
++         } {
+             Ok(trampoline) => ORIG_POOL_SET.store(trampoline, Ordering::Release),
+             Err(err) => log::warn!("mana theme pool_set: {err}"),
+          }
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index cb0c059f..418413ad 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -2125,6 +2125,10 @@ pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
+       drop_in_place: gpui::noop_drop as *const c_void,
+       ..RcFnVtbl::sized(dismiss_modal as *const c_void, read(8), read(16))
+    }));
++   if let Err(err) = ix.calls::<DismissBuildFn>(found.build) {
++      log::warn!("desktop modal: {err}, Escape closes what modals are drawn over");
++      return;
++   }
+    let Ok(build) = sret_wrap(found.build) else {
+       log::warn!(
+          "desktop modal: no memory for a dismiss stack thunk, Escape closes what modals are drawn \
+@@ -3414,7 +3418,16 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+    };
+    let _ = MODAL_SYM.set(modal_sym);
+ 
+-   match crate::located::TEXT_FIELDS.get(ix) {
++   let fields = crate::located::TEXT_FIELDS.get(ix).and_then(|tf| {
++      match tf.set_value_arg {
++         ValueArg::Promoted => ix.calls::<SetValuePromotedFn>(tf.set_value),
++         ValueArg::Borrowed => ix.calls::<SetValueFn>(tf.set_value),
++         ValueArg::Windowless => ix.calls::<SetValueWindowlessFn>(tf.set_value),
++      }?;
++      ix.calls::<UpdateEntityDynFn>(tf.update_entity_dyn)?;
++      Ok(tf)
++   });
++   match fields {
+       Ok(tf) => {
+          let wrapped = (|| -> Result<TextFieldSymbols, &'static str> {
+             let cx_new_single = sret_wrap(tf.cx_new_single)?;
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index 014cdbd6..83f5f833 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -750,7 +750,8 @@ mod linux {
+       };
+       // SAFETY: from `prepare`, before Discord's threads run.
+       let trampoline = match unsafe {
+-         image.hook_entry(
++         crate::hook_entry::<PrimaryDisplayFn>(
++            image,
+             found.primary_display,
+             primary_display_detour as *const () as usize,
+          )
+@@ -848,14 +849,15 @@ mod linux {
+          };
+          // SAFETY: from `prepare`, before Discord's threads run; the detour
+          // has `frame`'s signature.
+-         let trampoline =
+-            match unsafe { image.hook_entry(found.frame, frame_detour as *const () as usize) } {
+-               Ok(trampoline) => trampoline,
+-               Err(err) => {
+-                  log::warn!("desktop redraw: {err}");
+-                  return;
+-               },
+-            };
++         let trampoline = match unsafe {
++            crate::hook_entry::<FrameFn>(image, found.frame, frame_detour as *const () as usize)
++         } {
++            Ok(trampoline) => trampoline,
++            Err(err) => {
++               log::warn!("desktop redraw: {err}");
++               return;
++            },
++         };
+          // SAFETY: both are functions of these signatures, located by sigs.
+          let _ = FRAME.set(unsafe {
+             Frame {
+diff --git a/crates/runtime-desktop/src/server_tooltip.rs b/crates/runtime-desktop/src/server_tooltip.rs
+index 1fa95321..88c4520e 100644
+--- a/crates/runtime-desktop/src/server_tooltip.rs
++++ b/crates/runtime-desktop/src/server_tooltip.rs
+@@ -380,43 +380,49 @@ extern "C" fn render(
+    window: *mut c_void,
+    cx: *mut c_void,
+ ) -> *mut RawAnyElement {
+-   // The jump is written just before `ORIGINAL` is set, all before Discord
+-   // runs.
+-   let original = *ORIGINAL.wait();
+-   // SAFETY: the trampoline runs the original with Phoenix's arguments.
+-   let returned = unsafe { original(out, this, window, cx) };
+-   if this.is_null() {
+-      return returned;
+-   }
+-   // SAFETY: the tooltip's `self` keeps the server's id at the decoded field.
+-   let guild = unsafe {
+-      this
+-         .offset(GUILD_FIELD.load(Ordering::Acquire))
+-         .cast::<u64>()
+-         .read_unaligned()
+-   };
+-   if guild < MIN_SNOWFLAKE {
+-      return returned;
+-   }
+-   #[cfg(any(x86_desktop, target_os = "macos"))]
+-   // SAFETY: the tooltip receives the live Window during GPUI rendering.
+-   unsafe { crate::redraw::capture(crate::redraw::Target::ServerTooltip(guild), window) };
+-   let opened = SHOWN.swap(guild, Ordering::AcqRel) != guild;
+-   if !active() {
+-      return returned;
+-   }
+-   drawn(guild);
+-   if let Some(rows) = lookup(guild, opened) {
+-      // The render draws the voice channels and streams under the line, and
+-      // nothing for a server without any: an element's first word is a
+-      // pointer, so 0 is no element.
+-      // SAFETY: the original filled what `out` points to.
+-      let drawn = unsafe { out.cast::<usize>().read_unaligned() } != 0;
+-      // `cx` is the render's `&mut App`, which `img` takes on newer builds.
+-      gpui::with_app(cx, || {
+-         gpui::wrap_with_rows(out, drawn, &rows, FONT_PX, Some(FONT_WEIGHT));
+-      });
+-   }
+-   returned
++   phoenix_runtime::guard_around!(
++      "server_tooltip::render",
++      unsafe { (*ORIGINAL.wait())(out, this, window, cx) },
++      |kept| {
++         // The jump is written just before `ORIGINAL` is set, all before Discord
++         // runs.
++         let original = *ORIGINAL.wait();
++         // SAFETY: the trampoline runs the original with Phoenix's arguments.
++         let returned = unsafe { kept.keep(original(out, this, window, cx)) };
++         if this.is_null() {
++            return returned;
++         }
++         // SAFETY: the tooltip's `self` keeps the server's id at the decoded field.
++         let guild = unsafe {
++            this
++               .offset(GUILD_FIELD.load(Ordering::Acquire))
++               .cast::<u64>()
++               .read_unaligned()
++         };
++         if guild < MIN_SNOWFLAKE {
++            return returned;
++         }
++         #[cfg(any(x86_desktop, target_os = "macos"))]
++         // SAFETY: the tooltip receives the live Window during GPUI rendering.
++         unsafe { crate::redraw::capture(crate::redraw::Target::ServerTooltip(guild), window) };
++         let opened = SHOWN.swap(guild, Ordering::AcqRel) != guild;
++         if !active() {
++            return returned;
++         }
++         drawn(guild);
++         if let Some(rows) = lookup(guild, opened) {
+             drew!("a row in a server's tooltip");
++            // The render draws the voice channels and streams under the line, and
++            // nothing for a server without any: an element's first word is a
++            // pointer, so 0 is no element.
++            // SAFETY: the original filled what `out` points to.
++            let drawn = unsafe { out.cast::<usize>().read_unaligned() } != 0;
++            // `cx` is the render's `&mut App`, which `img` takes on newer builds.
++            gpui::with_app(cx, || {
++               gpui::wrap_with_rows(out, drawn, &rows, FONT_PX, Some(FONT_WEIGHT));
++            });
++         }
++         returned
++      }
++   )
+ }
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index 6f03c4b8..2aed1db0 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -471,6 +471,9 @@ fn install_entry(
+       return false;
+    };
+    // SAFETY: the setter the locator decoded, `fn(state, page, cx)`.
++   if found(crate::arity::calls::<RowFn>(image, rows.row)).is_none() {
++      return false;
++   }
+    let _ = SETTER.set(unsafe { std::mem::transmute::<usize, SetterFn>(pages.setter) });
+    let group = sidebar_group(image, ix, &rows, size, align);
+    if push.is_none() && group.as_ref().is_none_or(|group| group.inline.is_none()) {
+@@ -559,6 +562,9 @@ fn hook_title(
+    let Some(title) = found(crate::located::SETTINGS_TITLE.get(ix)) else {
+       return false;
+    };
++   if found(crate::arity::calls::<TranslateFn>(image, title.translate)).is_none() {
++      return false;
++   }
+    let Some(translate) = found(crate::sret_wrap(title.translate).map_err(str::to_owned)) else {
+       return false;
+    };
+@@ -668,26 +674,38 @@ pub fn translated(key: &'static str, hash: u64, english: &'static str) -> Option
+ 
+ /// The header's call of the page-name function for its title.
+ unsafe extern "C" fn title_call_detour(sret: *mut c_void, page: u8) -> *mut c_void {
+-   let Some(title) = TITLE.get() else {
+-      return sret;
+-   };
+-   if OPEN.load(Ordering::Acquire) {
+-      return sunbird_title(sret, title);
+-   }
+-   // SAFETY: forwards the arguments to the page-name function.
+-   unsafe { (title.name)(sret, page) }
++   phoenix_runtime::guard_around!(
++      "settings::title_call",
++      TITLE.get().map_or(sret, |title| unsafe { (title.name)(sret, page) }),
++      |kept| {
++         let Some(title) = TITLE.get() else {
++            return sret;
++         };
++         if OPEN.load(Ordering::Acquire) {
++            return sunbird_title(sret, title);
++         }
++         // SAFETY: forwards the arguments to the page-name function.
++         unsafe { kept.keep((title.name)(sret, page)) }
++      }
++   )
+ }
+ 
+ /// Sunbird for the page the header names, its parent left alone.
+ unsafe extern "C" fn name_detour(sret: *mut c_void, page: u8) -> *mut c_void {
+-   let Some(title) = TITLE.get() else {
+-      return sret;
+-   };
+-   if u16::from(page) == TITLE_PAGE.load(Ordering::Acquire) {
+-      return sunbird_title(sret, title);
+-   }
+-   // SAFETY: forwards the arguments to the original function.
+-   unsafe { (title.name)(sret, page) }
++   phoenix_runtime::guard_around!(
++      "settings::name",
++      TITLE.get().map_or(sret, |title| unsafe { (title.name)(sret, page) }),
++      |kept| {
++         let Some(title) = TITLE.get() else {
++            return sret;
++         };
++         if u16::from(page) == TITLE_PAGE.load(Ordering::Acquire) {
++            return sunbird_title(sret, title);
++         }
++         // SAFETY: forwards the arguments to the original function.
++         unsafe { kept.keep((title.name)(sret, page)) }
++      }
++   )
+ }
+ 
+ unsafe extern "C" fn header_detour(
+@@ -828,26 +846,68 @@ unsafe extern "C" fn sidebar_detour(
+    window: *mut c_void,
+    cx: *mut c_void,
+ ) -> *mut RawAnyElement {
+-   #[cfg(any(x86_desktop, target_os = "macos"))]
+-   // SAFETY: the Settings sidebar receives the live Window on GPUI's UI thread.
+-   unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
+    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
+       return sret;
+    };
+-   AFTER_EXPERIENCE.set(false);
+-   NEXT_CATEGORY.set(ptr::null_mut());
+-   if PENDING.swap(false, Ordering::AcqRel) {
+-      select_phoenix(host_state, cx);
++   // SAFETY: the call's own arguments, which `draw` forwards verbatim.
++   unsafe {
++      draw_sidebar(host_state, window, cx, || {
++         orig(sret, host_state, host_data, window, cx)
++      })
+    }
+-   let open = OPEN.load(Ordering::Acquire);
+-   if let Some(call) = SELECTED_CALL.get() {
+-      call.show(open);
++}
++
++unsafe extern "C" fn flagged_sidebar_detour(
++   sret: *mut RawAnyElement,
++   host_state: *mut c_void,
++   host_data: *mut c_void,
++   flag: usize,
++   window: *mut c_void,
++   cx: *mut c_void,
++) -> *mut RawAnyElement {
++   let Some(orig) = ORIG_FLAGGED_SIDEBAR.get().copied() else {
++      return sret;
++   };
++   // SAFETY: as above.
++   unsafe {
++      draw_sidebar(host_state, window, cx, || {
++         orig(sret, host_state, host_data, flag, window, cx)
++      })
+    }
+-   UNSELECT.store(open, Ordering::Release);
+-   // SAFETY: forwards all arguments verbatim to the original render.
+-   let out = unsafe { orig(sret, host_state, host_data, window, cx) };
+-   UNSELECT.store(false, Ordering::Release);
+-   out
++}
++
++/// # Safety
++///
++/// The arguments are a live sidebar render's on the UI thread.
++unsafe fn draw_sidebar(
++   host_state: *mut c_void,
++   window: *mut c_void,
++   cx: *mut c_void,
++   draw: impl Fn() -> *mut RawAnyElement,
++) -> *mut RawAnyElement {
++      select_phoenix(host_state, cx);
++   phoenix_runtime::guard_around!(
++      "settings::sidebar",
++      draw(),
++      |kept| {
++         #[cfg(any(x86_desktop, target_os = "macos"))]
++         // SAFETY: the Settings sidebar receives the live Window on GPUI's UI thread.
++         unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
++         AFTER_EXPERIENCE.set(false);
++         NEXT_CATEGORY.set(ptr::null_mut());
++         if PENDING.swap(false, Ordering::AcqRel) {
++            select_host(host_state, cx);
++         }
++         let open = OPEN.load(Ordering::Acquire);
++         if let Some(call) = SELECTED_CALL.get() {
++            call.show(open);
++         }
++         UNSELECT.store(open, Ordering::Release);
++         let out = kept.keep(draw());
++         UNSELECT.store(false, Ordering::Release);
++         out
++      }
++   )
+ }
+ 
+ /// No page while the sidebar renders with Sunbird open, so only Sunbird's
+@@ -894,27 +954,40 @@ unsafe extern "C" fn select_detour(
+    cx: *mut c_void,
+    spare: usize,
+ ) -> usize {
+-   PENDING.store(false, Ordering::Release);
+    if OPEN.swap(false, Ordering::AcqRel) {
+-      refresh();
+-      phoenix_runtime::offer_pending_restart();
+-   }
+-   let Some(orig) = ORIG_SELECT.get().copied() else {
+-      return 0;
+-   };
+-   // SAFETY: forwards the argument registers verbatim to the original select.
+-   unsafe { orig(state, page, cx, spare) }
++   phoenix_runtime::guard_around!(
++      "settings::select",
++      ORIG_SELECT.get().map_or(0, |orig| unsafe { orig(state, page, cx, spare) }),
++      |kept| {
++         PENDING.store(false, Ordering::Release);
++         if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
++            refresh();
++            phoenix_runtime::offer_pending_restart();
++         }
++         let Some(orig) = ORIG_SELECT.get().copied() else {
++            return 0;
++         };
++         // SAFETY: forwards the argument registers verbatim to the original select.
++         unsafe { kept.keep(orig(state, page, cx, spare)) }
++      }
++   )
+ }
+ 
+ unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
+-   if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
+-      phoenix_runtime::offer_pending_restart();
+-   }
+-   let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
+-      return 0;
+-   };
+-   // SAFETY: forwards both arguments verbatim to the original handler.
+-   unsafe { orig(state, cx) }
++   phoenix_runtime::guard_around!(
++      "settings::page_changed",
++      ORIG_PAGE_CHANGED.get().map_or(0, |orig| unsafe { orig(state, cx) }),
++      |kept| {
++         if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
++            phoenix_runtime::offer_pending_restart();
++         }
++         let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
++            return 0;
++         };
++         // SAFETY: forwards both arguments verbatim to the original handler.
++         unsafe { kept.keep(orig(state, cx)) }
++      }
++   )
+ }
+ 
+ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *mut u8 {
+diff --git a/crates/runtime-desktop/src/sidebar.rs b/crates/runtime-desktop/src/sidebar.rs
+index d316857d..b1befe63 100644
+--- a/crates/runtime-desktop/src/sidebar.rs
++++ b/crates/runtime-desktop/src/sidebar.rs
+@@ -96,7 +96,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // SAFETY: `rail` is a small function taking no arguments and returning an
+    // `f32`, which the locator checked by the column width calling it alone.
+    let _ = RAIL.set(unsafe { std::mem::transmute::<usize, RailFn>(found.rail) });
+-   let column = hook(
++   let hooked = hook(
++      image,
++      &WIDTH,
++      found.width,
++      width_detour as *const () as usize,
++   ) && (hook(
+       image,
+       &COLUMN,
+       found.column,
+@@ -105,13 +110,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       image,
+       found.column_site,
+       column_width_detour as *const () as usize,
+-   );
+-   let hooked = hook(
+-      image,
+-      &WIDTH,
+-      found.width,
+-      width_detour as *const () as usize,
+-   ) && column
++   ))
+       && hook(
+          image,
+          &PUBLISH,
+@@ -126,8 +125,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
+       };
+    READY.store(hooked, Ordering::Release);
+-   match found.handle {
+-      Some(handle) => {
++}
++
++pub fn install_handle(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::CHANNEL_SIDEBAR.get(ix).map(|found| found.handle) {
++      Ok(Some(handle)) => {
+          hook(
+             image,
+             &HANDLE,
+@@ -135,7 +137,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+             handle_detour as *const () as usize,
+          );
+       },
+-      None => log::warn!("channel sidebar: inlined resize handle, server row unavailable"),
++      Ok(None) => log::warn!("channel sidebar: inlined resize handle, server row unavailable"),
++      Err(err) => log::warn!("channel sidebar: {err}"),
+    }
+ }
+ 
+@@ -189,7 +192,12 @@ fn hook_width_call(image: &Image<'static>, site: usize, detour: usize) -> bool {
+ }
+ 
+ /// Hooks `target` with `detour` and stores its original in `slot`.
+-fn hook<F: Copy>(image: &Image<'static>, slot: &OnceLock<F>, target: usize, detour: usize) -> bool {
++fn hook<F: Copy + crate::arity::Arity>(
++   image: &Image<'static>,
++   slot: &OnceLock<F>,
++   target: usize,
++   detour: usize,
++) -> bool {
+    // SAFETY: runs from `prepare` before Discord's threads; each detour has its
+    // target's signature as `F` and waits for `slot` before it calls the
+    // original.
+diff --git a/crates/runtime-desktop/src/super_reactions.rs b/crates/runtime-desktop/src/super_reactions.rs
+index f65ed142..0be8f22b 100644
+--- a/crates/runtime-desktop/src/super_reactions.rs
++++ b/crates/runtime-desktop/src/super_reactions.rs
+@@ -178,17 +178,27 @@ unsafe extern "C" fn entry(
+    add_only: usize,
+    cx: usize,
+ ) {
+-   let original = *ENTRY.wait();
+-   let burst = if ON.load(Ordering::Acquire) && burst.to_le_bytes()[0] == 0 {
+-      if add_only.to_le_bytes()[0] == 0 {
+-         mark(channel, message);
++   phoenix_runtime::guard_around!(
++      "super_reactions::entry",
++      unsafe { (*ENTRY.wait())(pane, channel, message, emoji, burst, location, add_only, cx) },
++      |kept| {
++         let original = *ENTRY.wait();
++         let burst = if ON.load(Ordering::Acquire) && burst.to_le_bytes()[0] == 0 {
++            if add_only.to_le_bytes()[0] == 0 {
++               mark(channel, message);
++            }
++            1
++         } else {
++            burst
++         };
++         // SAFETY: forwards the entry's arguments with the burst flag set.
++         unsafe {
++            kept.keep(original(
++               pane, channel, message, emoji, burst, location, add_only, cx,
++            ))
++         }
+       }
+-      1
+-   } else {
+-      burst
+-   };
+-   // SAFETY: forwards the entry's arguments with the burst flag set.
+-   unsafe { original(pane, channel, message, emoji, burst, location, add_only, cx) }
++   )
+ }
+ 
+ unsafe extern "C" fn has_reacted(
+@@ -196,25 +206,31 @@ unsafe extern "C" fn has_reacted(
+    args: *const CheckArgs,
+    caller: usize,
+ ) -> bool {
+-   let original = *CHECK.wait();
+-   REMOVE_NORMAL.set(false);
+-   // SAFETY: `args` is the pane task's live tuple of pointers to its channel,
+-   // message, emoji and burst flag.
+-   let (channel, message, burst) = unsafe { (*(*args).channel, *(*args).message, (*args).burst) };
+-   if !unmark(channel, message) {
+-      // SAFETY: forwards the check's arguments.
+-      return unsafe { original(client, args, caller) };
+-   }
+-   // SAFETY: `burst` points into the pane task's future, which the task reads
+-   // through a register, and is restored before returning.
+-   let normal = unsafe {
+-      *burst = 0;
+-      let normal = original(client, args, caller);
+-      *burst = 1;
+-      normal
+-   };
+-   REMOVE_NORMAL.set(normal);
+-   normal
++   phoenix_runtime::guard_around!(
++      "super_reactions::has_reacted",
++      unsafe { (*CHECK.wait())(client, args, caller) },
++      |kept| {
++         let original = *CHECK.wait();
++         REMOVE_NORMAL.set(false);
++         // SAFETY: `args` is the pane task's live tuple of pointers to its channel,
++         // message, emoji and burst flag.
++         let (channel, message, burst) = unsafe { (*(*args).channel, *(*args).message, (*args).burst) };
++         if !unmark(channel, message) {
++            // SAFETY: forwards the check's arguments.
++            return unsafe { kept.keep(original(client, args, caller)) };
++         }
++         // SAFETY: `burst` points into the pane task's future, which the task reads
++         // through a register, and is restored before returning.
++         let normal = unsafe {
++            *burst = 0;
++            let normal = kept.keep(original(client, args, caller));
++            *burst = 1;
++            normal
++         };
++         REMOVE_NORMAL.set(normal);
++         normal
++      }
++   )
+ }
+ 
+ unsafe extern "C" fn detour<const N: usize>(out: *mut u8, future: *mut u8, cx: *mut c_void) {
+diff --git a/crates/runtime-desktop/src/toolbar.rs b/crates/runtime-desktop/src/toolbar.rs
+index 57ba7d0a..32416dd9 100644
+--- a/crates/runtime-desktop/src/toolbar.rs
++++ b/crates/runtime-desktop/src/toolbar.rs
+@@ -36,16 +36,15 @@ use crate::gpui::{
+    SharedString,
+ };
+ 
+-/// `button(out, id, id_len, icon, tooltip, selected, _, cx) -> out`.
+ type ButtonFn = unsafe extern "C" fn(
+    *mut u8,
+    *const u8,
+    usize,
+    u32,
+    *mut SharedString,
+-   u8,
+-   u8,
+-   *mut c_void,
++   usize,
++   usize,
++   usize,
+ ) -> *mut u8;
+ /// `append(out, &mut toolbar, &mut button) -> out`.
+ type AppendFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
+@@ -66,6 +65,8 @@ static APPEND: OnceLock<AppendFn> = OnceLock::new();
+ static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
+ static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
+ static TOOLBAR_SIZE: AtomicUsize = AtomicUsize::new(0);
++static CX_WORD: AtomicUsize = AtomicUsize::new(0);
++const LEGACY_CX_WORD: usize = 7;
+ static READY: AtomicBool = AtomicBool::new(false);
+ static BUTTONS: RwLock<Vec<HeaderButton>> = RwLock::new(Vec::new());
+ static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+@@ -96,6 +97,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+             return;
+          },
+       };
++   let cx_word = match builder_cx_word(image, found.button) {
++      Ok(word) => word,
++      Err(err) => {
++         log::warn!("header buttons: {err}, none are drawn");
++         return;
++      },
++   };
++   CX_WORD.store(cx_word, Ordering::Release);
+    MEMBERS_ID.store(found.members_id, Ordering::Release);
+    ON_CLICK.store(found.on_click, Ordering::Release);
+    TOOLBAR_SIZE.store(found.toolbar_size, Ordering::Release);
+@@ -113,8 +122,37 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    READY.store(hooked, Ordering::Release);
+ }
+ 
++fn builder_cx_word(image: &Image<'static>, button: usize) -> Result<usize, String> {
++   if !crate::X86_CODE {
++      return Ok(LEGACY_CX_WORD);
++   }
++   let words = phoenix_hook::x86::stack_arity(image, button)
++      .map_err(|err| format!("the button builder's arguments are unreadable ({err})"))?;
++   cx_word(words).ok_or_else(|| format!("the button builder reads {words} argument words"))
++}
++
++const fn cx_word(words: usize) -> Option<usize> {
++   match words {
++      7 | 8 => Some(words - 1),
++      _ => None,
++   }
++}
++
++fn tail_words(cx: usize) -> (usize, usize) {
++   if CX_WORD.load(Ordering::Acquire) == LEGACY_CX_WORD {
++      (0, cx)
++   } else {
++      (cx, 0)
++   }
++}
++
+ /// Hooks `target` with `detour` and stores its original in `slot`.
+-fn hook<F: Copy>(image: &Image<'static>, slot: &OnceLock<F>, target: usize, detour: usize) -> bool {
++fn hook<F: Copy + crate::arity::Arity>(
++   image: &Image<'static>,
++   slot: &OnceLock<F>,
++   target: usize,
++   detour: usize,
++) -> bool {
+    // SAFETY: runs from `prepare` before Discord's threads; each detour has its
+    // target's signature as `F`, the return slot first, and waits for `slot`
+    // before it calls the original.
+@@ -181,16 +219,20 @@ unsafe extern "C" fn button_detour(
+    id_len: usize,
+    icon: u32,
+    tooltip: *mut SharedString,
+-   selected: u8,
+-   flag: u8,
+-   cx: *mut c_void,
++   selected: usize,
++   seventh: usize,
++   eighth: usize,
+ ) -> *mut u8 {
+    if id as usize == MEMBERS_ID.load(Ordering::Acquire) {
+-      APP.set(cx as usize);
++      APP.set(if CX_WORD.load(Ordering::Acquire) == LEGACY_CX_WORD {
++         eighth
++      } else {
++         seventh
++      });
+    }
+    let button = *BUTTON.wait();
+    // SAFETY: forwards the builder's own arguments.
+-   unsafe { button(out, id, id_len, icon, tooltip, selected, flag, cx) }
++   unsafe { button(out, id, id_len, icon, tooltip, selected, seventh, eighth) }
+ }
+ 
+ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut u8) -> *mut u8 {
+@@ -207,7 +249,11 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut
+       .clone();
+    if !buttons.is_empty() {
+       for button in &buttons {
+-         let _ = std::panic::catch_unwind(|| add(toolbar, button, cx as *mut c_void));
++         let _ = std::panic::catch_unwind(|| {
++            add(toolbar, button, cx, || {
++               Some((gpui::alloc_rc_u64(button.id)? as usize, &CLICK_VTBL))
++            });
++         });
+       }
+       crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
+    }
+@@ -217,7 +263,7 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut
+ /// Builds `button` like the member list button and adds it to `toolbar`,
+ /// which `append` pushes into in place before moving it to a separate return
+ /// slot.
+-fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
++fn add(toolbar: *mut u8, button: &HeaderButton, cx: usize) {
+    let (Some(build), Some(append)) = (BUTTON.get(), APPEND.get()) else {
+       return;
+    };
+@@ -225,6 +271,7 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
+    let mut raw = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
+    let mut out = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
+    let mut tooltip = SharedString::from_str(&button.label);
++   let (seventh, eighth) = tail_words(cx);
+    // SAFETY: Discord's builder with the member list button's argument
+    // shapes; it moves `tooltip` into the button and writes at most the
+    // decoded button size, which fits `raw`.
+@@ -236,8 +283,8 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
+          u32::from(button.icon),
+          &raw mut tooltip,
+          0,
+-         0,
+-         cx,
++         seventh,
++         eighth,
+       );
+    }
+    // `tooltip` now belongs to the button, which has no Drop of ours to run.
+@@ -299,3 +346,24 @@ fn worker() -> &'static mpsc::Sender<u64> {
+       tx
+    })
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn the_app_is_the_last_word_the_builder_reads() {
++      assert_eq!(cx_word(7), Some(6));
++      assert_eq!(cx_word(8), Some(LEGACY_CX_WORD));
++      assert_eq!(cx_word(6), None);
++      assert_eq!(cx_word(9), None);
++   }
++
++   #[test]
++   fn a_seven_word_builder_gets_the_app_in_its_seventh_word() {
++      CX_WORD.store(6, Ordering::Release);
++      assert_eq!(tail_words(0xA99), (0xA99, 0));
++      CX_WORD.store(LEGACY_CX_WORD, Ordering::Release);
++      assert_eq!(tail_words(0xA99), (0, 0xA99));
++   }
++}
+diff --git a/crates/runtime-desktop/src/user_panel.rs b/crates/runtime-desktop/src/user_panel.rs
+index e6e98cce..97d7571f 100644
+--- a/crates/runtime-desktop/src/user_panel.rs
++++ b/crates/runtime-desktop/src/user_panel.rs
+@@ -249,62 +249,74 @@ unsafe extern "C" fn detour(
+    a6: usize,
+    a7: usize,
+ ) -> usize {
+-   let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
+-   let app = [a0, a1, a2, a3, a4, a5, a6, a7][*APP_ARG.get().expect("set before the hook")];
+-   let outer = IN_PANEL.replace(true);
+-   let cards = CARDS.take();
+-   // The render's last argument is `&mut App`, which `img` takes on newer
+-   // builds; keep it on this thread while the render and panel cards build.
+-   // SAFETY: forwards every argument to the render.
+-   let out = crate::gpui::with_app(ptr::with_exposed_provenance_mut(app), || unsafe {
+-      orig(a0, a1, a2, a3, a4, a5, a6, a7)
+-   });
+-   IN_PANEL.set(outer);
+-   if !CARDS.replace(cards).is_empty() {
+-      // A `Div` has no drop of its own here, so cards the wrap call never took leak.
+-      log::warn!("user panel: the render returned before its wrap call");
+-   }
+-   out
++   phoenix_runtime::guard_around!(
++      "user_panel::render",
++      ORIG.get().map_or(0, |orig| unsafe { orig(a0, a1, a2, a3, a4, a5, a6, a7) }),
++      |kept| {
++         let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
++         let app = [a0, a1, a2, a3, a4, a5, a6, a7][*APP_ARG.get().expect("set before the hook")];
++         let outer = IN_PANEL.replace(true);
++         let cards = CARDS.take();
++         // The render's last argument is `&mut App`, which `img` takes on newer
++         // builds; keep it on this thread while the render and panel cards build.
++         // SAFETY: forwards every argument to the render.
++         let out = crate::gpui::with_app(ptr::with_exposed_provenance_mut(app), || unsafe {
++            kept.keep(orig(a0, a1, a2, a3, a4, a5, a6, a7))
++         });
++         IN_PANEL.set(outer);
++         if !CARDS.replace(cards).is_empty() {
++            // A `Div` has no drop of its own here, so cards the wrap call never took leak.
++            log::warn!("user panel: the render returned before its wrap call");
++         }
++         out
++      }
++   )
+ }
+ 
+ /// On arm64 the wrapper itself is hooked, and only its call from the render,
+ /// returning to `ret`, takes the panels.
+ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: usize) -> usize {
+-   let wrap = *WRAP.get().expect("the detour only runs once WRAP is set");
+-   #[cfg(arm64_desktop)]
+-   let ours = ret == WRAP_RETURN.load(std::sync::atomic::Ordering::Acquire);
+-   #[cfg(not(arm64_desktop))]
+-   let ours = {
+-      let _ = ret;
+-      true
+-   };
+-   if ours && crate::sidebar::collapsed() && !stack.is_null() {
+-      // Discord sizes the panel from the sidebar's width and never lays its
+-      // row out narrower than the 264 px the resize handle allows, so at the
+-      // rail's width the mic, headset and gear spill over the message box.
+-      // SAFETY: as below, `stack` is the render's finished stack `Div`.
+-      unsafe {
+-         let mut div = stack.cast::<RawDiv>().read_unaligned();
+-         style_div(&mut div, |s| s.set(s.at.display, DISPLAY_NONE));
+-         stack.cast::<RawDiv>().write_unaligned(div);
+-      }
+-   }
+-   let cards = if ours { CARDS.take() } else { Vec::new() };
+-   if !cards.is_empty() && !stack.is_null() {
+-      // SAFETY: `stack` is the render's finished stack `Div`, which the locator
+-      // checked the wrap call takes, and gets back the div it becomes. Appended
+-      // after Discord's children, the panels paint over the account area's
+-      // background.
+-      // Discord's local need not be as aligned as `RawDiv`'s scratch buffer.
+-      unsafe {
+-         let div = cards
+-            .into_iter()
+-            .fold(stack.cast::<RawDiv>().read_unaligned(), push_div);
+-         stack.cast::<RawDiv>().write_unaligned(div);
++   phoenix_runtime::guard_around!(
++      "user_panel::wrap",
++      unsafe { (*WRAP.wait())(slot, stack, rc) },
++      |kept| {
++         let wrap = *WRAP.get().expect("the detour only runs once WRAP is set");
++         #[cfg(arm64_desktop)]
++         let ours = ret == WRAP_RETURN.load(std::sync::atomic::Ordering::Acquire);
++         #[cfg(not(arm64_desktop))]
++         let ours = {
++            let _ = ret;
++            true
++         };
++         if ours && crate::sidebar::collapsed() && !stack.is_null() {
++            // Discord sizes the panel from the sidebar's width and never lays its
++            // row out narrower than the 264 px the resize handle allows, so at the
++            // rail's width the mic, headset and gear spill over the message box.
++            // SAFETY: as below, `stack` is the render's finished stack `Div`.
++            unsafe {
++               let mut div = stack.cast::<RawDiv>().read_unaligned();
++               style_div(&mut div, |s| s.set(s.at.display, DISPLAY_NONE));
++               stack.cast::<RawDiv>().write_unaligned(div);
++            }
++         }
++         let cards = if ours { CARDS.take() } else { Vec::new() };
++         if !cards.is_empty() && !stack.is_null() {
++            // SAFETY: `stack` is the render's finished stack `Div`, which the locator
++            // checked the wrap call takes, and gets back the div it becomes. Appended
++            // after Discord's children, the panels paint over the account area's
++            // background.
++            // Discord's local need not be as aligned as `RawDiv`'s scratch buffer.
++            unsafe {
++               let div = cards
++                  .into_iter()
++                  .fold(stack.cast::<RawDiv>().read_unaligned(), push_div);
++               stack.cast::<RawDiv>().write_unaligned(div);
++            }
++         }
++         // SAFETY: forwards the wrap call's own arguments.
++         unsafe { kept.keep(wrap(slot, stack, rc)) }
+       }
+-   }
+-   // SAFETY: forwards the wrap call's own arguments.
+-   unsafe { wrap(slot, stack, rc) }
++   )
+ }
+ 
+ /// Whether the user panel render is hooked, so panels draw.
+@@ -394,7 +406,7 @@ pub fn join(stack: *mut RawDiv) {
+ /// keeps those clear of its own cards only. Discord pads `channels` itself
+ /// after naming it, so that one takes a margin.
+ pub fn clear_under(id: &[u8], div: *mut RawDiv) {
+-   if id != b"rail" && id != b"channels" || !floating() {
++   if id != b"rail" && id != b"channels" || !floating() || crate::sidebar::collapsed() {
+       return;
+    }
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+diff --git a/crates/runtime-desktop/src/views.rs b/crates/runtime-desktop/src/views.rs
+index c3e48567..39b7b81e 100644
+--- a/crates/runtime-desktop/src/views.rs
++++ b/crates/runtime-desktop/src/views.rs
+@@ -203,7 +203,7 @@ fn hook(entry: usize) -> Result<(), String> {
+       .image;
+    // SAFETY: `entry` is a render entry `sigs` decoded, with `RenderFn`'s
+    // signature, and the detour forwards every argument to the original.
+-   let orig = unsafe { image.hook_entry(entry, DETOURS[slot] as usize) }
++   let orig = unsafe { crate::hook_entry::<RenderFn>(image, entry, DETOURS[slot] as usize) }
+       .map_err(|err| format!("hooking {entry:#x}: {err}"))?;
+    SLOTS[slot].1.store(orig, Ordering::Release);
+    SLOTS[slot].0.store(entry, Ordering::Release);
+diff --git a/crates/runtime-desktop/src/wheel.rs b/crates/runtime-desktop/src/wheel.rs
+index 8860d766..baf33a83 100644
+--- a/crates/runtime-desktop/src/wheel.rs
++++ b/crates/runtime-desktop/src/wheel.rs
+@@ -69,7 +69,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    };
+    // SAFETY: runs before Discord's threads, and each detour has its
+    // handler's ABI.
+-   let list = match unsafe { image.hook_entry(found.list, list_detour as *const () as usize) } {
++   let list = match unsafe {
++      crate::hook_entry::<HandlerFn>(image, found.list, list_detour as *const () as usize)
++   } {
+       Ok(trampoline) => trampoline,
+       Err(err) => {
+          log::warn!("wheel line height: {err}");
+@@ -78,7 +80,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    };
+    let glide = found.glide.and_then(|glide| {
+       // SAFETY: as above.
+-      match unsafe { image.hook_entry(glide, glide_detour as *const () as usize) } {
++      match unsafe {
++         crate::hook_entry::<HandlerFn>(image, glide, glide_detour as *const () as usize)
++      } {
+          Ok(trampoline) => Some(trampoline),
+          Err(err) => {
+             log::warn!("wheel line height: wheel glide: {err}");
+diff --git a/crates/runtime/src/guard.rs b/crates/runtime/src/guard.rs
+new file mode 100644
+index 00000000..de0b7ddd
+--- /dev/null
++++ b/crates/runtime/src/guard.rs
+@@ -0,0 +1,199 @@
++use std::{
++   any::Any,
++   cell::Cell,
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   sync::atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++pub struct Kept<T>(Cell<Option<T>>);
++
++impl<T: Copy> Kept<T> {
++   pub fn keep(&self, value: T) -> T {
++      self.0.set(Some(value));
++      value
++   }
++}
++
++pub struct Site {
++   name:    &'static str,
++   tripped: AtomicBool,
++}
++
++impl Site {
++   #[must_use]
++   pub const fn new(name: &'static str) -> Self {
++      Self {
++         name,
++         tripped: AtomicBool::new(false),
++      }
++   }
++
++   #[must_use]
++   pub fn tripped(&self) -> bool {
++      self.tripped.load(Ordering::Acquire)
++   }
++
++   pub fn run<T>(&self, fallback: impl FnOnce() -> T, work: impl FnOnce() -> T) -> T {
++      if self.tripped() {
++         return fallback();
++      }
++      match panic::catch_unwind(AssertUnwindSafe(work)) {
++         Ok(value) => value,
++         Err(payload) => {
++            self.trip(payload);
++            fallback()
++         },
++      }
++   }
++
++   pub fn around<T: Copy>(
++      &self,
++      original: impl FnOnce() -> T,
++      work: impl FnOnce(&Kept<T>) -> T,
++   ) -> T {
++      if self.tripped() {
++         return original();
++      }
++      let kept = Kept(Cell::new(None));
++      match panic::catch_unwind(AssertUnwindSafe(|| work(&kept))) {
++         Ok(value) => value,
++         Err(payload) => {
++            self.trip(payload);
++            kept.0.get().unwrap_or_else(original)
++         },
++      }
++   }
++
++   fn trip(&self, payload: Box<dyn Any + Send>) {
++      if !self.tripped.swap(true, Ordering::AcqRel) {
++         log::error!(
++            "{}: panicked ({}), off until Discord restarts",
++            self.name,
++            message(payload.as_ref())
++         );
++      }
++      std::mem::forget(payload);
++   }
++}
++
++pub(crate) fn contained<T>(work: impl FnOnce() -> T) -> Result<T, String> {
++   panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
++      let message = message(payload.as_ref()).to_owned();
++      std::mem::forget(payload);
++      message
++   })
++}
++
++fn message(payload: &(dyn Any + Send)) -> &str {
++   payload
++      .downcast_ref::<&str>()
++      .copied()
++      .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
++      .unwrap_or("no message")
++}
++
++#[macro_export]
++macro_rules! guard {
++   ($name:expr, $fallback:expr, $work:expr $(,)?) => {{
++      static SITE: $crate::guard::Site = $crate::guard::Site::new($name);
++      SITE.run(|| $fallback, || $work)
++   }};
++}
++
++#[macro_export]
++macro_rules! guard_around {
++   ($name:expr, $original:expr, $work:expr $(,)?) => {{
++      static SITE: $crate::guard::Site = $crate::guard::Site::new($name);
++      SITE.around(|| $original, $work)
++   }};
++}
++
++#[cfg(test)]
++mod tests {
++   use std::sync::atomic::AtomicUsize;
++
++   use super::*;
++
++   #[test]
++   fn a_panic_returns_the_fallback_and_turns_the_site_off() {
++      static SITE: Site = Site::new("test site");
++      static RUNS: AtomicUsize = AtomicUsize::new(0);
++      let work = || {
++         RUNS.fetch_add(1, Ordering::AcqRel);
++         panic!("boom")
++      };
++      assert_eq!(SITE.run(|| 7, || 1), 1);
++      assert!(!SITE.tripped());
++      assert_eq!(SITE.run(|| 7, work), 7);
++      assert!(SITE.tripped());
++      assert_eq!(SITE.run(|| 7, work), 7);
++      assert_eq!(SITE.run(|| 7, || 1), 7);
++      assert_eq!(RUNS.load(Ordering::Acquire), 1);
++   }
++
++   #[test]
++   fn contained_work_says_what_it_panicked_with_each_time() {
++      let work = |fail: bool| contained(|| if fail { panic!("boom") } else { 1 });
++      assert_eq!(work(true), Err("boom".to_owned()));
++      assert_eq!(work(false), Ok(1));
++      assert_eq!(work(true), Err("boom".to_owned()));
++   }
++
++   #[test]
++   fn the_macro_keeps_one_site_per_call_site() {
++      let guarded = |fail: bool| crate::guard!("test macro", 0, if fail { panic!("boom") } else { 1 });
++      assert_eq!(guarded(false), 1);
++      assert_eq!(guarded(true), 0);
++      assert_eq!(guarded(false), 0);
++   }
++
++   #[test]
++   fn a_panic_before_the_original_runs_it_once() {
++      static SITE: Site = Site::new("test before");
++      let calls = Cell::new(0);
++      let original = || {
++         calls.set(calls.get() + 1);
++         5
++      };
++      let got = SITE.around(original, |_| panic!("boom"));
++      assert_eq!((got, calls.get()), (5, 1));
++      assert_eq!(SITE.around(original, |_| 9), 5);
++      assert_eq!(calls.get(), 2);
++   }
++
++   #[test]
++   fn a_panic_after_the_original_keeps_its_result() {
++      static SITE: Site = Site::new("test after");
++      let calls = Cell::new(0);
++      let original = || {
++         calls.set(calls.get() + 1);
++         5
++      };
++      let got = SITE.around(original, |kept| {
++         let out = kept.keep(original());
++         assert!(out != 5, "boom");
++         out + 1
++      });
++      assert_eq!((got, calls.get()), (5, 1));
++   }
++
++   #[test]
++   fn a_quiet_detour_returns_its_own_result() {
++      static SITE: Site = Site::new("test quiet");
++      assert_eq!(SITE.around(|| 5, |kept| kept.keep(5) + 1), 6);
++      assert!(!SITE.tripped());
++   }
++
++   #[test]
++   fn a_panic_message_is_read_from_both_payload_kinds() {
++      assert_eq!(message(&"static"), "static");
++      assert_eq!(message(&String::from("owned")), "owned");
++      assert_eq!(message(&7_u8), "no message");
++   }
++}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 734145b6..982e96a9 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -61,6 +61,7 @@ pub mod discord;
+ pub mod favorites;
+ pub mod fetch;
+ pub mod gateway;
++pub mod guard;
+ pub mod highlight;
+ pub mod initial_plugins;
+ pub mod installer;
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index 1134479b..5bcfef99 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -142,6 +142,11 @@ enum Command {
+       #[pound(default = "40")]
+       count: usize,
+    },
++   /// print how many argument words the function at each addr reads
++   Arity {
++      #[pound(trailing)]
++      addrs: Vec<String>,
++   },
+    /// print count decoded index ops from addr
+    Ops {
+       addr:  Addr,
+@@ -319,6 +324,15 @@ fn scan(cli: Cli) -> misstep::Result<()> {
+          tools.dis(addr.resolve(base), count);
+          Ok(())
+       },
++      Command::Arity { addrs } => {
++         for text in addrs {
++            match text.parse::<Addr>() {
++               Ok(addr) => tools.arity(addr.resolve(base)),
++               Err(err) => println!("{err}"),
++            }
++         }
++         Ok(())
++      },
+       Command::Flat { from, to } => {
+          if !tools.arm64 {
+             return Err(misstep::Report::msg("flat reads only arm64 binaries"));
+@@ -1250,6 +1264,13 @@ impl Tools<'_> {
+       );
+    }
+ 
++   fn arity(&self, addr: usize) {
++      match phoenix_hook::x86::stack_arity(self.image, addr) {
++         Ok(words) => println!("{} reads {words} argument words", self.at(addr)),
++         Err(err) => println!("{}: {err}", self.at(addr)),
++      }
++   }
++
+    fn dis(&self, addr: usize, count: usize) {
+       let mapped = self
+          .image
+@@ -1268,6 +1289,12 @@ impl Tools<'_> {
+       let end = match self.image.function_bounds(addr) {
+          Some((start, end)) => {
+             println!("fn {} .. {:#x}, {} bytes", self.at(start), end, end - start);
++            if !self.arm64
++               && let Ok(words) = x86::stack_arity(self.image, start)
++               && words > 0
++            {
++               println!("reads {words} argument words");
++            }
+             end
+          },
+          None => usize::MAX,

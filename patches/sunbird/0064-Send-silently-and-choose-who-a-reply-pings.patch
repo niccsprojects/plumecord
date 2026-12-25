@@ -1,0 +1,1365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Send silently and choose who a reply pings
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |   8 +
+ .../tests/plugins/no_reply_mention.rs         |  49 +++-
+ .../tests/plugins/silent_message_toggle.rs    | 139 +++++++++++-
+ crates/runtime-desktop/src/composer.rs        |   2 +
+ .../src/composer/channel_left.rs              | 189 ++++++++++++++++
+ crates/runtime-desktop/src/composer/input.rs  |   2 +
+ crates/runtime-desktop/src/pin_confirm.rs     |  29 ++-
+ crates/runtime-desktop/src/reply_ping.rs      | 139 +++++++++++-
+ crates/runtime-desktop/src/wallpaper.rs       |   2 +-
+ crates/runtime/src/lib.rs                     |   4 +
+ crates/runtime/src/platform.rs                |  82 +++++++
+ crates/runtime/src/wasm/imports.rs            |  10 +
+ plugins/Cargo.lock                            |   2 +-
+ plugins/no-reply-mention/Cargo.toml           |   2 +-
+ plugins/no-reply-mention/src/lib.rs           | 126 ++++++++---
+ plugins/silent-message-toggle/src/lib.rs      | 213 +++++++++++++++---
+ 16 files changed, 918 insertions(+), 80 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index f89e213e..ebdb194e 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -3559,6 +3559,14 @@ impl Button<'_> {
+       self.spec.style
+    }
+ 
++   #[must_use]
++   pub fn svg(&self) -> Option<&str> {
++      match self.spec.icon.as_ref()? {
++         IconSpec::Svg(svg) => Some(svg),
++         _ => None,
++      }
++   }
++
+    /// Presses the button and waits for the plugin to finish with it.
+    ///
+    /// # Panics
+diff --git a/crates/plugin-harness/tests/plugins/no_reply_mention.rs b/crates/plugin-harness/tests/plugins/no_reply_mention.rs
+index 27cbd760..e46c820e 100644
+--- a/crates/plugin-harness/tests/plugins/no_reply_mention.rs
++++ b/crates/plugin-harness/tests/plugins/no_reply_mention.rs
+@@ -1,13 +1,56 @@
++use phoenix_runtime::{
++   ReplyPing,
++   Tweak,
++};
+ use plugin_harness::{
++   App,
+    Draft,
+    scenario,
+ };
+ 
+-scenario!(stops_a_reply_from_pinging, |app| {
++fn rules(app: &App) -> Vec<ReplyPing> {
++   app.tweaks()
++      .into_iter()
++      .map(|tweak| {
++         match tweak {
++            Tweak::ReplyPing(rule) => rule,
++            other => panic!("{other:?} is no rule for replies"),
++         }
++      })
++      .collect()
++}
++
++scenario!(starts_replies_with_the_ping_off, |app| {
++   assert_eq!(rules(app), [ReplyPing::Off]);
++});
++
++scenario!(leaves_a_ping_the_user_switched_on, |app| {
+    let sent = app
+       .post(Draft::new("on it").replying_to(900))
+       .expect("the reply is sent");
+ 
+-   assert!(!sent.pings_reply());
+-   assert_eq!(sent.content(), "on it");
++   assert!(sent.pings_reply());
++});
++
++scenario!(lists_users_and_roles_together, |app| {
++   app.setting("userList").text("7, 8 me");
++   app.setting("roleList").text("90,7");
++
++   assert_eq!(rules(app), [
++      ReplyPing::Listed(7),
++      ReplyPing::Listed(8),
++      ReplyPing::Listed(90),
++      ReplyPing::Off,
++   ]);
++
++   app.setting("shouldPingListed").pick("never");
++   app.setting("inverseShiftReply").switch(true);
++   app.setting("userList").text("");
++   app.setting("roleList").text("");
++
++   assert_eq!(rules(app), [
++      ReplyPing::Off,
++      ReplyPing::OffForListed,
++      ReplyPing::ShiftInverts,
++   ]);
+ });
+diff --git a/crates/plugin-harness/tests/plugins/silent_message_toggle.rs b/crates/plugin-harness/tests/plugins/silent_message_toggle.rs
+index 6b735c91..55482775 100644
+--- a/crates/plugin-harness/tests/plugins/silent_message_toggle.rs
++++ b/crates/plugin-harness/tests/plugins/silent_message_toggle.rs
+@@ -1,9 +1,32 @@
++use phoenix_runtime::MountSlot;
+ use plugin_harness::{
++   App,
+    Draft,
++   Host,
+    scenario,
+ };
+ 
++const fn on_a_phone(app: &App) -> bool {
++   matches!(app.host(), Host::Android | Host::Ios)
++}
++
++fn silent(app: &App, text: &str) -> bool {
++   app.post(Draft::new(text))
++      .expect("the message is sent")
++      .silent()
++}
++
++scenario!(sends_every_text_as_written_by_default, |app| {
++   let sent = app
++      .post(Draft::new("!s hello"))
++      .expect("the message is sent");
++
++   assert!(!sent.silent());
++   assert_eq!(sent.content(), "!s hello");
++});
++
+ scenario!(sends_a_prefixed_message_silently, |app| {
++   app.setting("prefix").text("!s ");
+    let sent = app
+       .post(Draft::new("!s hello"))
+       .expect("the message is sent");
+@@ -13,22 +36,128 @@ scenario!(sends_a_prefixed_message_silently, |app| {
+ });
+ 
+ scenario!(notifies_for_the_message_after_a_silent_one, |app| {
++   app.setting("prefix").text("!s ");
+    let _silent = app.post(Draft::new("!s hello"));
+ 
+-   let sent = app.post(Draft::new("hello")).expect("the message is sent");
+-
+-   assert!(!sent.silent());
++   assert!(!silent(app, "hello"));
+ });
+ 
+ scenario!(silences_everything_when_set_to, |app| {
+    app.setting("always").switch(true);
+ 
+-   let sent = app.post(Draft::new("hello")).expect("the message is sent");
++   assert!(silent(app, "hello"));
++});
+ 
+-   assert!(sent.silent());
++scenario!(toggle_resets_after_one_message, |app| {
++   if on_a_phone(app) {
++      return;
++   }
++   let button = || app.button(MountSlot::ComposerActions);
++   assert_eq!(button().label(), "Turn on silent messages");
++
++   button().press();
++
++   assert_eq!(button().label(), "Turn off silent messages");
++   assert!(silent(app, "hello"));
++   assert_eq!(button().label(), "Turn on silent messages");
++   assert!(!silent(app, "hello again"));
++});
++
++scenario!(toggle_stays_on_when_asked, |app| {
++   if on_a_phone(app) {
++      return;
++   }
++   app.setting("autoDisable").switch(false);
++
++   app.button(MountSlot::ComposerActions).press();
++
++   assert!(silent(app, "hello"));
++   assert!(silent(app, "hello again"));
++});
++
++scenario!(state_persists_when_asked, |app| {
++   if on_a_phone(app) {
++      return;
++   }
++   app.setting("persistState").pick("restarts");
++   app.button(MountSlot::ComposerActions).press();
++
++   app.restart();
++
++   assert_eq!(
++      app.button(MountSlot::ComposerActions).label(),
++      "Turn off silent messages"
++   );
++   assert!(silent(app, "hello"));
++});
++
++scenario!(the_bell_is_slashed_while_messages_notify, |app| {
++   if on_a_phone(app) {
++      return;
++   }
++   let slashed = || {
++      app.button(MountSlot::ComposerActions)
++         .svg()
++         .is_some_and(|svg| svg.contains("mask"))
++   };
++   assert!(slashed());
++
++   app.button(MountSlot::ComposerActions).press();
++
++   assert!(!slashed());
++});
++
++scenario!(the_bell_says_when_every_message_is_silent, |app| {
++   if on_a_phone(app) {
++      return;
++   }
++   let bell = || {
++      let button = app.button(MountSlot::ComposerActions);
++      let slashed = button.svg().is_some_and(|svg| svg.contains("mask"));
++      (button.label().to_owned(), slashed)
++   };
++   let always = || ("All your messages are sent silently".to_owned(), false);
++   app.setting("always").switch(true);
++   assert_eq!(bell(), always());
++
++   app.restart();
++   assert_eq!(bell(), always());
++
++   app.setting("always").switch(false);
++   assert_eq!(bell(), ("Turn on silent messages".to_owned(), true));
++});
++
++scenario!(changing_the_channel_turns_it_off_by_default, |app| {
++   if on_a_phone(app) {
++      return;
++   }
++   app.setting("autoDisable").switch(false);
++   app.button(MountSlot::ComposerActions).press();
++
++   app.leave_channel();
++
++   assert_eq!(
++      app.button(MountSlot::ComposerActions).label(),
++      "Turn on silent messages"
++   );
++   assert!(!silent(app, "hello"));
++   assert!(app.tweaks().is_empty());
++});
++
++scenario!(it_stays_on_between_channels_when_asked, |app| {
++   if on_a_phone(app) {
++      return;
++   }
++   app.setting("persistState").pick("channels");
++   app.button(MountSlot::ComposerActions).press();
++
++   app.leave_channel();
++
++   assert!(silent(app, "hello"));
+ });
+ 
+ scenario!(preview_does_not_consume_a_pending_silent_send, |app| {
++   app.setting("prefix").text("!s ");
+    assert_eq!(app.send("!s first").as_deref(), Some("first"));
+    assert_eq!(app.rehearse("plain").as_deref(), Some("plain"));
+    assert!(app.post(Draft::new("first")).unwrap().silent());
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index ef833590..7e6f95b7 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -22,6 +22,8 @@ use phoenix_sigs::locate::{
+    apply_all,
+ };
+ 
++#[cfg(windows)]
++pub mod channel_left;
+ #[cfg(windows)]
+ pub mod first;
+ #[cfg(any(x86_desktop, arm64_desktop))]
+diff --git a/crates/runtime-desktop/src/composer/channel_left.rs b/crates/runtime-desktop/src/composer/channel_left.rs
+index cd7376dc..29cc8ec1 100644
+--- a/crates/runtime-desktop/src/composer/channel_left.rs
++++ b/crates/runtime-desktop/src/composer/channel_left.rs
+@@ -1,3 +1,192 @@
++use std::{
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   thread,
++   time::Duration,
++};
++
++use super::{
++   buttons::invalidate_composers,
++   input::drawn_channel,
++};
++
++const SETTLE: Duration = Duration::from_millis(300);
++const DRAW: Duration = Duration::from_millis(500);
++
++struct Watch {
++   owner:   String,
++   tag:     u32,
++   channel: u64,
++}
++
++struct Open {
++   watches: Vec<Watch>,
++   boxes:   Vec<u64>,
++   looking: bool,
++}
++
++static ON: AtomicBool = AtomicBool::new(false);
++static OPEN: Mutex<Open> = Mutex::new(Open {
++   watches: Vec::new(),
++   boxes:   Vec::new(),
++   looking: false,
++});
++
++fn open() -> MutexGuard<'static, Open> {
++   OPEN.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++impl Open {
++   fn hold<'a>(&mut self, held: impl Iterator<Item = (&'a str, u32)>, here: u64) {
++      let mut before = std::mem::take(&mut self.watches);
++      self.watches = held
++         .map(|(owner, tag)| {
++            before
++               .iter()
++               .position(|watch| watch.owner == owner && watch.tag == tag)
++               .map_or_else(
++                  || {
++                     Watch {
++                        owner: owner.to_owned(),
++                        tag,
++                        channel: here,
++                     }
++                  },
++                  |at| before.swap_remove(at),
++               )
++         })
++         .collect();
++   }
++
++   fn drawn(&mut self, channel: u64) -> bool {
++      if self.looking {
++         if !self.boxes.contains(&channel) {
++            self.boxes.push(channel);
++         }
++         return false;
++      }
++      for watch in &mut self.watches {
++         if watch.channel == 0 {
++            watch.channel = channel;
++         }
++      }
++      let news = !self.boxes.contains(&channel)
+          && self.watches.iter().any(|watch| watch.channel != channel);
++      self.looking = news;
++      news
++   }
++
++   fn left(&mut self, here: u64) -> Vec<(String, u32)> {
++      self.looking = false;
++      if self.boxes.is_empty() {
++         return Vec::new();
++      }
++      self
++         .watches
++         .iter_mut()
++         .filter(|watch| !self.boxes.contains(&watch.channel))
++         .map(|watch| {
++            watch.channel = here;
++            (watch.owner.clone(), watch.tag)
++         })
++         .collect()
++   }
++}
++
+ pub fn hold<'a>(held: impl Iterator<Item = (&'a str, u32)>) {
++   let mut open = open();
++   open.hold(held, drawn_channel().unwrap_or(0));
+    ON.store(!open.watches.is_empty(), Ordering::Release);
++}
++
++pub fn drawn(channel: u64) {
++   if !ON.load(Ordering::Acquire) || channel == 0 || !open().drawn(channel) {
++      return;
++   }
++   let look = thread::Builder::new()
++      .name("sunbird-channel".to_owned())
++      .spawn(|| {
++         thread::sleep(SETTLE);
++         open().boxes.clear();
++         invalidate_composers();
++         thread::sleep(DRAW);
++         let left = open().left(drawn_channel().unwrap_or(0));
++         for (owner, tag) in left {
++            phoenix_runtime::wasm_channel_left(&owner, tag);
++         }
++      });
++   if let Err(err) = look {
++      log::warn!("open channel: {err}");
++      open().looking = false;
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn watching(channel: u64) -> Open {
++      let mut open = Open {
++         watches: Vec::new(),
++         boxes:   Vec::new(),
++         looking: false,
++      };
++      open.hold(std::iter::once(("bell", 0)), channel);
++      open
++   }
++
++   fn look(open: &mut Open, drawn: &[u64]) -> usize {
++      open.boxes.clear();
++      for &channel in drawn {
++         assert!(!open.drawn(channel), "a look is under way");
++      }
++      open.left(*drawn.last().unwrap_or(&0)).len()
++   }
++
++   #[test]
++   fn a_channel_is_left_once_its_box_is_gone() {
++      let mut open = watching(1);
++      assert!(!open.drawn(1), "the same channel");
++      assert!(open.drawn(2));
++      assert_eq!(look(&mut open, &[2]), 1);
++      assert!(!open.drawn(2), "it is the one waited on now");
++      assert!(open.drawn(1));
++      assert_eq!(look(&mut open, &[1]), 1);
++   }
++
++   #[test]
++   fn a_thread_beside_the_channel_leaves_nothing() {
++      let mut open = watching(1);
++      assert!(open.drawn(2));
++      assert_eq!(look(&mut open, &[1, 2]), 0);
++      assert!(!open.drawn(2) && !open.drawn(1), "both are known");
++      assert!(open.drawn(3));
++      assert_eq!(look(&mut open, &[3]), 1);
++   }
++
++   #[test]
++   fn boxes_that_do_not_draw_decide_nothing() {
++      let mut open = watching(1);
++      assert!(open.drawn(2));
++      assert_eq!(look(&mut open, &[]), 0);
++      assert!(open.drawn(2), "asked again with the next draw");
++   }
++
++   #[test]
++   fn holding_again_keeps_the_channel() {
++      let mut open = watching(0);
++      assert!(!open.drawn(1), "the first box is the one waited on");
++      open.hold([("bell", 0), ("other", 4)].into_iter(), 9);
++      assert_eq!(
++         open.watches.iter().map(|watch| watch.channel).collect::<Vec<_>>(),
++         [1, 9]
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/composer/input.rs b/crates/runtime-desktop/src/composer/input.rs
+index d5d18efb..102d32b0 100644
+--- a/crates/runtime-desktop/src/composer/input.rs
++++ b/crates/runtime-desktop/src/composer/input.rs
+@@ -359,6 +359,8 @@ unsafe fn here(channel: usize, window: usize) -> bool {
+       return false;
+    };
+    UI_THREAD.get_or_init(|| thread::current().id());
++   #[cfg(windows)]
++   super::channel_left::drawn(channel as u64);
+    let window = ptr::with_exposed_provenance::<*const usize>(window);
+    // SAFETY: the located Rc is owned by the live Window. Its two reference
+    // counts precede the activation byte, read on the only thread that sets it.
+diff --git a/crates/runtime-desktop/src/pin_confirm.rs b/crates/runtime-desktop/src/pin_confirm.rs
+index 9ba49a24..17a95ac8 100644
+--- a/crates/runtime-desktop/src/pin_confirm.rs
++++ b/crates/runtime-desktop/src/pin_confirm.rs
+@@ -60,15 +60,28 @@ pub fn skip(on: bool) {
+ }
+ 
+ /// Whether `command` runs without a question: as Shift says, and always for
+-/// Pin while the tweak is held.
+-fn skips(command: u8, pin: u8, shift: u8) -> u8 {
+    shift | u8::from(command == pin && SKIP.load(Ordering::Relaxed))
++/// Pin or Delete while its tweak is held. A reply's says that it does not ping.
++fn skips(command: u8, pin: u8, message: u64, shift: u8) -> u8 {
++   if AS_WITH_SHIFT.get() {
++      return 1;
++   }
++   let tapped = TAPPED.get();
++   let shift = if tapped.own_shift { 0 } else { shift };
++   if u64::from(command) == phoenix_sigs::locate::chat::REPLY {
++      return crate::reply_ping::pings(message, shift != 0)
++         .map_or_else(|| shift | u8::from(tapped.silent), |pings| u8::from(!pings));
++   }
++   shift
++      | u8::from(
++         command == pin && SKIP.load(Ordering::Relaxed) || crate::delete_confirm::skips(command),
++      )
+ }
+ 
+ unsafe extern "C" fn run_detour(pane: usize, command: u8, message: u64, shift: u8) {
+    let Runner { run, pin } = RUNNER.wait();
+    // SAFETY: forwards the runner's own arguments, `skip` as Shift sets it.
+-   unsafe { run(pane, command, message, skips(command, *pin, shift)) };
++   unsafe { run(pane, command, message, skips(command, *pin, message, shift)) };
+ }
+ 
+ #[cfg(test)]
+@@ -79,11 +92,13 @@ mod tests {
+    fn only_pinning_skips_its_question() {
+       const DELETE: u8 = 12;
+       const PIN: u8 = 10;
+-      assert_eq!(skips(PIN, PIN, 0), 0);
++      assert_eq!(skips(PIN, PIN, 5, 0), 0);
+       skip(true);
+-      assert_eq!(skips(PIN, PIN, 0), 1);
+-      assert_eq!(skips(DELETE, PIN, 0), 0);
+-      assert_eq!(skips(DELETE, PIN, 1), 1);
++      assert_eq!(skips(PIN, PIN, 5, 0), 1);
++      assert_eq!(skips(DELETE, PIN, 5, 0), 0);
++      assert_eq!(skips(DELETE, PIN, 5, 1), 1);
+       skip(false);
+    }
++      assert_eq!(as_with_shift(|| skips(0, 10, 5, 0)), 1);
++      assert_eq!(skips(0, 10, 5, 0), 0);
+ }
+diff --git a/crates/runtime-desktop/src/reply_ping.rs b/crates/runtime-desktop/src/reply_ping.rs
+index 1e2905ef..7c9e0580 100644
+--- a/crates/runtime-desktop/src/reply_ping.rs
++++ b/crates/runtime-desktop/src/reply_ping.rs
+@@ -1,11 +1,26 @@
++//! After Vencord's `NoReplyMention` by DustyAngel47, rae, pylix and outfoxxed.
++use std::{
++   collections::BTreeSet,
++   path::Path,
++   sync::{
+       LazyLock,
+       Mutex,
++      PoisonError,
++      RwLock,
++   },
++};
++
++use phoenix_runtime::{
++   ReplyPing,
+    off_thread,
+    store::{
+       self,
+       ChannelHolder,
+    },
+    wasm::entities::snowflake,
++};
++use serde_json::Value as Json;
++
+ use crate::{
+    cache::BoundedCache,
+    told::Told,
+@@ -15,15 +30,48 @@ static LATE: Told = Told::new();
+ static HOLDERS: LazyLock<Mutex<BoundedCache<ChannelHolder>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(256)));
+ 
++#[derive(Default, PartialEq, Eq)]
++struct Rules {
++   on:             bool,
++   off_for_listed: bool,
++   shift_inverts:  bool,
++   listed:         BTreeSet<u64>,
++}
++
++static RULES: RwLock<Rules> = RwLock::new(Rules {
++   on:             false,
++   off_for_listed: false,
++   shift_inverts:  false,
++   listed:         BTreeSet::new(),
++});
++
++impl Rules {
++   fn of(held: impl Iterator<Item = ReplyPing>) -> Self {
++      held.fold(Self::default(), |mut rules, rule| {
++         match rule {
++            ReplyPing::Off => rules.on = true,
++            ReplyPing::OffForListed => rules.off_for_listed = true,
++            ReplyPing::ShiftInverts => rules.shift_inverts = true,
++            ReplyPing::Listed(id) => {
++               rules.listed.insert(id);
++            },
++         }
++         rules
++      })
++   }
++
+    fn pings(&self, shift: bool, listed: impl FnOnce() -> Option<bool>) -> bool {
+       if shift && !self.shift_inverts {
+          return false;
++      }
+       let listed = if self.listed.is_empty() {
+          Some(false)
+       } else {
+          listed()
+       };
+       listed.is_some_and(|listed| shift != (listed != self.off_for_listed))
++   }
++
+    fn lists(&self, message: &Json, roles: impl FnOnce(u64) -> Option<Vec<u64>>) -> Option<bool> {
+       let author = snowflake(message.get("author")?.get("id")?)?;
+       Some(
+@@ -32,8 +80,38 @@ static HOLDERS: LazyLock<Mutex<BoundedCache<ChannelHolder>>> =
+                .iter()
+                .any(|role| self.listed.contains(role)),
+       )
++   }
++}
++
++pub fn hold(held: impl Iterator<Item = ReplyPing>) {
++   let rules = Rules::of(held);
++   let mut known = RULES.write().unwrap_or_else(PoisonError::into_inner);
++   if *known == rules {
++      return;
++   }
++   let noted = known.on && !known.listed.is_empty();
++   *known = rules;
++   let needed = known.on && !known.listed.is_empty();
++   drop(known);
++   if needed && !noted {
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++   }
++}
++
++pub fn needs_author() -> bool {
++   RULES
++      .read()
++      .is_ok_and(|rules| rules.on && !rules.listed.is_empty())
++}
++
++pub fn pings(message: u64, shift: bool) -> Option<bool> {
+    let rules = RULES.read().unwrap_or_else(PoisonError::into_inner);
++   rules
++      .on
+       .then(|| rules.pings(shift, || listed(&rules, message)))
++}
++
++fn listed(rules: &Rules, message: u64) -> Option<bool> {
+    let noted = crate::rows::json(message).and_then(|json| serde_json::from_str(&json).ok());
+    if let Some(json) = noted {
+       return rules.lists(&json, |author| {
+@@ -58,6 +136,9 @@ fn in_time<T: Send + 'static>(read: impl FnOnce() -> Option<T> + Send + 'static)
+       }
+       None
+    })
++}
++
++fn roles(files: &Path, message: &Json, author: u64) -> Option<Vec<u64>> {
+    let database = store::database(files).ok()?;
+    let guild = match message.get("guild_id").and_then(snowflake) {
+       Some(guild) => guild,
+@@ -68,8 +149,17 @@ fn in_time<T: Send + 'static>(read: impl FnOnce() -> Option<T> + Send + 'static)
+          }
+       },
+    };
++   let rows = store::query(
+       &database,
+-   held(rows.first("v")?.text()?)
++      "SELECT CAST(v AS TEXT) AS v FROM members WHERE k = ?",
++      &[format!("{guild:020}:{author:020}")],
++   )
++   .inspect_err(|err| log::warn!("reply ping: {err}, roles are not read"))
++   .ok()?;
++   match rows.first("v") {
++      Some(member) => held(member.text()?),
++      None => Some(Vec::new()),
++   }
+ }
+ 
+ fn holder(database: &Path, channel: u64) -> Option<ChannelHolder> {
+@@ -90,10 +180,55 @@ fn held(member: &str) -> Option<Vec<u64>> {
+       .iter()
+       .map(snowflake)
+       .collect()
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn rules(held: &[ReplyPing]) -> Rules {
++      Rules::of(held.iter().copied())
++   }
++
++   #[test]
++   fn a_reply_starts_without_a_ping_but_for_the_listed() {
++      let rules = rules(&[ReplyPing::Off, ReplyPing::Listed(7)]);
+       let pings = |shift, listed: bool| rules.pings(shift, || Some(listed));
++      assert!(!pings(false, false));
++      assert!(pings(false, true));
++      assert!(!pings(true, false), "Discord's Shift still turns it off");
++      assert!(!pings(true, true));
++   }
++
++   #[test]
++   fn only_the_listed_go_without_a_ping_when_asked() {
++      let rules = rules(&[
++         ReplyPing::Off,
++         ReplyPing::OffForListed,
++         ReplyPing::Listed(7),
++      ]);
+       assert!(rules.pings(false, || Some(false)));
+       assert!(!rules.pings(false, || Some(true)));
++   }
++
++   #[test]
++   fn shift_turns_the_ping_around_when_asked() {
++      let rules = rules(&[
++         ReplyPing::Off,
++         ReplyPing::ShiftInverts,
++         ReplyPing::Listed(7),
++      ]);
+       let pings = |shift, listed: bool| rules.pings(shift, || Some(listed));
++      assert!(!pings(false, false));
++      assert!(pings(true, false));
++      assert!(pings(false, true));
++      assert!(!pings(true, true));
++   }
++
++   #[test]
++   fn a_person_is_listed_by_id_or_by_role() {
++      let rules = rules(&[ReplyPing::Off, ReplyPing::Listed(7), ReplyPing::Listed(90)]);
++      let message = |author: &str| serde_json::json!({ "author": { "id": author } });
+       assert_eq!(rules.lists(&message("7"), |_| None), Some(true));
+       assert_eq!(
+          rules.lists(&message("8"), |author| Some(vec![author, 90])),
+@@ -152,3 +287,5 @@ fn held(member: &str) -> Option<Vec<u64>> {
+       println!("reply ping: {before:?} before, {after:?} after");
+       assert!(!pings, "it is not known yet that they are listed");
+       assert!(before >= slow && after < slow / 4);
++   }
++}
+diff --git a/crates/runtime-desktop/src/wallpaper.rs b/crates/runtime-desktop/src/wallpaper.rs
+index 2feaefdc..af2dc8d6 100644
+--- a/crates/runtime-desktop/src/wallpaper.rs
++++ b/crates/runtime-desktop/src/wallpaper.rs
+@@ -1527,7 +1527,7 @@ mod tests {
+    }
+ 
+    fn finish(state: &'static Mutex<State>) {
+-      for _ in 0..1000 {
++      for _ in 0..6000 {
+          if !lock(state).working {
+             return;
+          }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 32951c8a..3e45fa1f 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -929,6 +929,10 @@ pub fn wasm_button_of(id: u64) -> Option<(String, u32)> {
+    wasm::imports::button_of_id(id)
+ }
+ 
++pub fn wasm_channel_left(plugin: &str, tag: u32) {
++   wasm::imports::channel_left(plugin, tag);
++}
++
+ /// The mount slots wasm plugin `plugin` has a button in.
+ #[must_use]
+ pub fn wasm_slots(plugin: &str) -> Vec<MountSlot> {
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 38d83fd2..06c5a17e 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -410,6 +410,88 @@ pub struct ButtonScope {
+    pub shows: bool,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ReplyPing {
++   Off,
++   OffForListed,
++   ShiftInverts,
++   Listed(u64),
++}
++
++/// What a [`Tweak::Folders`] does to server folders.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum FolderAct {
++   /// Selecting a server outside every folder, or no server, closes them all.
++   CloseOutside,
++   /// Pressing Home closes every folder.
++   CloseOnHome,
++   /// Opening a folder closes the others.
++   CloseOthers,
++   /// Selecting a server in an open folder closes that folder.
++   CloseSelected,
++   /// Selecting a server in a closed folder opens that folder.
++   ForceOpen,
++}
++
++/// How the server rail of [`Tweak::HorizontalServers`] runs across the window.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub struct RowLook {
++   /// Along the window's bottom edge instead of its top one.
++   pub bottom:  bool,
++   pub align:   RowAlign,
++   /// Home comes first from the right.
++   pub reverse: bool,
++}
++
++/// Where the servers of a row sit that they do not fill.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub enum RowAlign {
++   /// Where the row begins: its left end, or its right one when reversed.
++   #[default]
++   Start,
++   Center,
++   End,
++}
++
++/// What follows `horizontal-servers`, like `:bottom:center:reverse`.
++impl FromStr for RowLook {
++   type Err = ();
++
++   fn from_str(options: &str) -> Result<Self, ()> {
++      let mut look = Self::default();
++      if options.is_empty() {
++         return Ok(look);
++      }
++      for option in options.strip_prefix(':').ok_or(())?.split(':') {
++         match option {
++            "bottom" => look.bottom = true,
++            "center" => look.align = RowAlign::Center,
++            "end" => look.align = RowAlign::End,
++            "reverse" => look.reverse = true,
++            _ => return Err(()),
++         }
++      }
++      Ok(look)
++   }
++}
++
++/// The name of [`Tweak::HorizontalServers`] before its [`RowLook`].
++const HORIZONTAL_SERVERS: &str = "horizontal-servers";
++/// Where [`Tweak::RoleColors`] colors names.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum RoleColorPlace {
++   /// User mentions in chat and, on Windows, in the message box.
++   Mentions,
++   /// The headers of roles in the member list.
++   MemberList,
++   /// People in voice, under their channel.
++   VoiceUsers,
++   /// The dialog of who reacted to a message.
++   Reactors,
++   /// The dialog of who voted in a poll.
++   PollVoters,
++}
++
+ /// The name of [`Tweak::QuickReactions`] before its count, like
+ /// `quick-reactions-5`.
+ const QUICK_REACTIONS: &str = "quick-reactions-";
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 1bb9463d..b766a5de 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -4524,6 +4524,16 @@ pub fn clicked(id: u64, click: OtherClick, channel: Option<u64>) {
+    send_mounted(id, None, UiEvent::Submit(name.to_owned()), channel);
+ }
+ 
++pub fn channel_left(plugin: &str, tag: u32) {
++   let id = lock(&MOUNTS).iter().find_map(|(&id, mount)| {
++      let (owner, slot) = mount.placed.as_ref()?;
++      (owner == plugin && *slot == MountSlot::ComposerActions && mount.tag == tag).then_some(id)
++   });
++   if let Some(id) = id {
++      send_mounted(id, None, UiEvent::Dismissed, None);
++   }
++}
++
+ /// A press on the dropdown row of button `id` sending `toggled` to `tag`.
+ pub fn menu_toggled(id: u64, tag: u32, on: bool) {
+    send_mounted(id, Some(tag), UiEvent::Toggled(on), None);
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 7bfc48d0..fbcc0ac0 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -504,7 +504,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "no-reply-mention"
+-version = "0.2.0"
++version = "0.3.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/no-reply-mention/Cargo.toml b/plugins/no-reply-mention/Cargo.toml
+index 33a0f47e..e58c21e6 100644
+--- a/plugins/no-reply-mention/Cargo.toml
++++ b/plugins/no-reply-mention/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "no-reply-mention"
+-version           = "0.2.0"
++version           = "0.3.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/no-reply-mention/src/lib.rs b/plugins/no-reply-mention/src/lib.rs
+index c999a99d..85b703e4 100644
+--- a/plugins/no-reply-mention/src/lib.rs
++++ b/plugins/no-reply-mention/src/lib.rs
+@@ -1,49 +1,111 @@
+-use std::cell::RefCell;
++use std::{
++   cell::RefCell,
++   collections::BTreeSet,
++};
+ 
+-use exports::sunbird::plugin::discord_write_handler;
+ use sunbird::plugin::{
+-   discord::{
+-      Interceptor,
+-      Method,
+-      Request,
+-      Route,
++   tweaks::{
++      Held,
++      take,
+    },
+-   discord_write::intercept_requests,
+-   entities::Body,
++   ui::toast,
+ };
+-use sunbird_sdk::Api;
++
++#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
++enum Listed {
++   #[choice(value = "never", label = "Never ping them")]
++   Never,
++   #[choice(value = "only", label = "Ping only them")]
++   Only,
++}
++
++#[derive(sunbird_sdk::Settings)]
++struct Options {
++   #[setting(
++      key = "userList",
++      title = "Users",
++      description = "User IDs, separated by commas or spaces",
++      default = "",
++      multiline
++   )]
++   users:         String,
++   #[setting(
++      key = "roleList",
++      title = "Roles",
++      description = "Role IDs, separated by commas or spaces",
++      default = "",
++      multiline
++   )]
++   roles:         String,
++   #[setting(
++      key = "shouldPingListed",
++      title = "People and roles above",
++      default = Listed::Only
++   )]
++   listed:        Listed,
++   #[setting(
++      key = "inverseShiftReply",
++      title = "Shift turns the ping on",
++      description = "Hold Shift as you press Reply to ping that person",
++      default = false
++   )]
++   shift_inverts: bool,
++}
++
++impl Options {
++   fn tweaks(&self) -> Vec<String> {
++      let ids = [&self.users, &self.roles]
++         .into_iter()
++         .flat_map(|list| list.split(|letter: char| letter == ',' || letter.is_whitespace()))
++         .filter_map(|id| id.parse::<u64>().ok())
++         .collect::<BTreeSet<_>>();
++      ids.into_iter()
++         .map(|id| format!("reply-ping-listed-{id}"))
++         .chain((self.listed == Listed::Never).then(|| "reply-ping-off-for-listed".to_owned()))
++         .chain(
++            self
++               .shift_inverts
++               .then(|| "reply-ping-shift-inverts".to_owned()),
++         )
++         .chain(["reply-ping-off".to_owned()])
++         .collect()
++   }
++}
+ 
+ thread_local! {
+-   static HOOK: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
++   static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
++}
++
++fn hold(options: &Options) -> Result<(), String> {
++   HELD.take();
++   let held = options
++      .tweaks()
++      .iter()
++      .map(|name| take(name))
++      .collect::<Result<Vec<_>, _>>()
++      .map_err(|_| "The @ switch above replies was not found in this Discord version".to_owned())?;
++   HELD.set(held);
++   Ok(())
+ }
+ 
+ struct NoReplyMention;
+ 
+-#[sunbird_sdk::plugin(grants: [discord_write], description: "Stops your replies from pinging the person you reply to", version: "0.2.0", author: "amaanq")]
++#[sunbird_sdk::plugin(
++   settings: Options,
++   grants: [],
++   description: "Starts your replies with the ping switched off (Desktop)",
++   version: "0.3.0",
++   author: "amaanq",
++   platform: "desktop",
++)]
+ impl Plugin for NoReplyMention {
+    async fn init() -> Result<(), String> {
+-      let hook = intercept_requests(0, &Route {
+-         method:   Some(Method::Post),
+-         endpoint: Api::Messages.into(),
+-      });
+-      HOOK.set(Some(hook));
+-      Ok(())
++      hold(&Options::load())
+    }
+ 
+-   fn discord_request(
+-      _tag: u32,
+-      _request: Request,
+-      body: &Body,
+-   ) -> discord_write_handler::RequestVerdict {
+-      for message in body.messages() {
+-         if message.reply_to().is_none() {
+-            continue;
+-         }
+-         if !message.reply_ping() {
+-            continue;
+-         }
+-         let _ = message.set_reply_ping(false);
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      if let Err(err) = hold(&options) {
++         toast(&err);
+       }
+-      discord_write_handler::RequestVerdict::Keep
+    }
+ }
+diff --git a/plugins/silent-message-toggle/src/lib.rs b/plugins/silent-message-toggle/src/lib.rs
+index f8544bc1..7d996447 100644
+--- a/plugins/silent-message-toggle/src/lib.rs
++++ b/plugins/silent-message-toggle/src/lib.rs
+@@ -6,6 +6,7 @@ use std::cell::{
+ use exports::sunbird::plugin::{
+    discord_write_handler,
+    messages_handler,
++   ui_handler,
+ };
+ use sunbird::plugin::{
+    discord::{
+@@ -19,14 +20,52 @@ use sunbird::plugin::{
+       Body,
+       MessageFlags,
+    },
++   host::running_on,
++   log::{
++      Level,
++      write,
++   },
+    messages::{
+       SendHook,
+       hook_send,
+       is_preview,
+    },
+-   types::Place,
++   storage,
++   tweaks::{
++      Held,
++      take,
++   },
++   types::{
++      Icon,
++      Place,
++      Platform,
++   },
++   ui::{
++      Button,
++      ButtonStyle,
++      Component,
++      Mounted,
++      Node,
++      mount,
++   },
++};
++use sunbird_sdk::{
++   Api,
++   Slot,
+ };
+-use sunbird_sdk::Api;
++
++const SILENT: &str = "silent";
++const CHANNEL_LEFT: &str = "channel-left-0";
++
++#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
++enum Persist {
++   #[choice(value = "none", label = "Until you change the channel")]
++   Channel,
++   #[choice(value = "channels", label = "Until Discord restarts")]
++   Session,
++   #[choice(value = "restarts", label = "Even after a restart")]
++   Restarts,
++}
+ 
+ #[derive(sunbird_sdk::Settings)]
+ struct Options {
+@@ -36,59 +75,165 @@ struct Options {
+       description = "Nobody gets a ping or a sound",
+       default = false
+    )]
+-   always: bool,
++   always:       bool,
+    #[setting(
+       key = "prefix",
+       title = "Silent prefix",
+       description = "Messages that start with it are silent, empty turns it off",
+-      default = "!s "
++      default = ""
+    )]
+-   prefix: String,
++   prefix:       String,
++   #[setting(
++      key = "autoDisable",
++      title = "Turn off after one message",
+       description = "The button turns itself off after you send",
+-      description = "How long it stays on if it doesn't turn off after one message",
++      default = true
++   )]
++   auto_disable: bool,
++   #[setting(
++      key = "persistState",
++      title = "Keep silent messages on",
++      description = "How long the button stays on if you don't send anything",
++      default = Persist::Channel
++   )]
++   persist:      Persist,
++}
++
+ const SNOOZING: &str = r#"<path d="M12.6 3.1a6.5 6.5 0 0 0-7.1 6.5v4.2l-2.1 2.9A.8.8 0 0 0 4 18h16a.8.8 0 0 0 .6-1.3l-2.1-2.9v-1.3h-3.7a2.4 2.4 0 0 1-2-3.8l1.3-1.9a2.4 2.4 0 0 1-1.5-3.7zM8.7 19.5h6.6a3.4 3.4 0 0 1-6.6 0z"/><path d="M15 2h6.5v1.8L18 8.6h3.5v2H15V8.8L18.5 4H15z"/>"#;
+ const RINGING: &str = r#"<path d="M12 2a6.5 6.5 0 0 0-6.5 6.5v5l-2.1 3.2A.8.8 0 0 0 4 18h16a.8.8 0 0 0 .6-1.3l-2.1-3.2v-5A6.5 6.5 0 0 0 12 2zM8.6 19.5h6.8a3.5 3.5 0 0 1-6.8 0z"/>"#;
+ const GAP: &str = r##"<mask id="gap"><path fill="#fff" d="M0 0h24v24H0z"/><path stroke="#000" stroke-width="5" d="M0 24 24 0"/></mask>"##;
++const SLASH: &str =
+    r#"<path fill="var(--status-danger)" d="M3.7 21.7 2.3 20.3 20.3 2.3 21.7 3.7z"/>"#;
++
++fn glyph(silent: bool) -> String {
+    let shape = if silent {
+       SNOOZING.to_owned()
++   } else {
+       format!(r#"{GAP}<g mask="url(#gap)">{RINGING}</g>{SLASH}"#)
++   };
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{shape}</svg>"#)
+ }
+ 
++fn look(on: bool, always: bool) -> Component {
++   let label = match (always, on) {
++      (true, _) => "All your messages are sent silently",
++      (false, true) => "Turn off silent messages",
++      (false, false) => "Turn on silent messages",
++   };
++   Component::Button(Button {
++      label:    label.to_owned(),
++      icon:     Some(Icon::Svg(glyph(on || always))),
++      style:    ButtonStyle::Icon,
++      active:   false,
++      disabled: false,
++   })
++}
++
++struct Toggle {
++   node:     Node,
++   _mounted: Mounted,
++}
++
+ thread_local! {
+    static NEXT_SILENT: Cell<bool> = const { Cell::new(false) };
++   static ON: Cell<bool> = const { Cell::new(false) };
++   static LEFT: RefCell<Option<Held>> = const { RefCell::new(None) };
++   static BUTTON: RefCell<Option<Toggle>> = const { RefCell::new(None) };
+    static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+    static SEND: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+ }
+ 
++fn set(on: bool, options: &Options) {
++   let persist = options.persist;
++   ON.set(on);
++   if persist == Persist::Restarts && on {
++      let _ = storage::set(SILENT, "true");
++   } else {
++      storage::delete(SILENT);
++   }
++   LEFT.take();
++   if persist == Persist::Channel && on {
++      match take(CHANNEL_LEFT) {
++         Ok(held) => LEFT.set(Some(held)),
++         Err(err) => {
++            write(
++               Level::Warn,
++               &format!("The button stays on in other channels: {}", err.name()),
++            );
++         },
++      }
++   }
++   BUTTON.with_borrow(|button| {
++      if let Some(button) = button {
++         let _ = button.node.update(&look(on, options.always));
++      }
++   });
++}
++
++fn mount_button(options: &Options) -> Result<(), String> {
++   if !matches!(
++      running_on(),
++      Platform::Windows | Platform::Linux | Platform::Macos
++   ) {
++      return Ok(());
++   }
++   let node = Node::create(0, &look(ON.get(), options.always))?;
++   if let Ok(mounted) = mount(Slot::ComposerActions.name(), &node) {
++      BUTTON.set(Some(Toggle {
++         node,
++         _mounted: mounted,
++      }));
++   }
++   Ok(())
++}
++
++fn strip_prefix(options: &Options, text: &str) -> Option<String> {
++   if options.prefix.is_empty() || !text.starts_with(&options.prefix) {
++      return None;
++   }
++   let rest = text[options.prefix.len()..].to_owned();
++   if rest.trim().is_empty() {
++      return None;
++   }
++   if !is_preview() {
++      NEXT_SILENT.set(true);
++   }
++   Some(rest)
++}
++
++fn take_silent(options: &Options) -> bool {
++   let toggled = ON.get();
++   if is_preview() {
++      return options.always || toggled;
++   }
++   let prefixed = NEXT_SILENT.replace(false);
++   if toggled && options.auto_disable {
++      set(false, options);
++   }
++   options.always || prefixed || toggled
++}
++
+ struct SilentMessageToggle;
+ 
+-#[sunbird_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Sends messages without notifying anyone, always or when they start with a prefix", version: "1.1.1", min_sunbird: "2026.12.21.2048", author: "Lil Poop")]
++#[sunbird_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Sends messages without notifying anyone, from a chat bar button, always or with a prefix", version: "1.3.1", author: "Lil Poop")]
+ impl Plugin for SilentMessageToggle {
+    async fn init() -> Result<(), String> {
+-      let hook = intercept_requests(0, &Route {
++      let options = Options::load();
++      ON.set(options.persist == Persist::Restarts && storage::get(SILENT).is_some());
++      mount_button(&options)?;
++      HOOKS.set(vec![intercept_requests(0, &Route {
+          method:   Some(Method::Post),
+          endpoint: Api::Messages.into(),
+-      });
+-      let send = hook_send(0);
+-      HOOKS.set(vec![hook]);
+-      SEND.set(Some(send));
++      })]);
++      SEND.set(Some(hook_send(0)));
+       Ok(())
+    }
+ 
+    fn send(_tag: u32, text: String, _place: Place) -> messages_handler::Verdict {
+-      let prefix = Options::load().prefix;
+-      let Some(rest) = text
+-         .strip_prefix(&prefix)
+-         .filter(|s| !prefix.is_empty() && !s.trim().is_empty())
+-      else {
+-         return messages_handler::Verdict::Keep;
+-      };
+-      if !is_preview() {
+-         NEXT_SILENT.set(true);
+-      }
+-      messages_handler::Verdict::Replace(rest.to_owned())
++      strip_prefix(&Options::load(), &text).map_or(
++         messages_handler::Verdict::Keep,
++         messages_handler::Verdict::Replace,
++      )
+    }
+ 
+    fn discord_request(
+@@ -96,13 +241,23 @@ impl Plugin for SilentMessageToggle {
+       _request: Request,
+       body: &Body,
+    ) -> discord_write_handler::RequestVerdict {
+-      let prefix = !is_preview() && NEXT_SILENT.replace(false);
+-      if !prefix && !Options::load().always {
+-         return discord_write_handler::RequestVerdict::Keep;
+-      }
+-      for message in body.messages() {
+-         let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
++      if take_silent(&Options::load()) {
++         for message in body.messages() {
++            let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
++         }
+       }
+       discord_write_handler::RequestVerdict::Keep
+    }
++
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      set(ON.get(), &options);
++   }
++
++   async fn ui_event(_tag: u32, event: ui_handler::Event, _place: Place) {
++      match event {
++         ui_handler::Event::Press => set(!ON.get(), &Options::load()),
++         ui_handler::Event::Dismissed => set(false, &Options::load()),
++         _ => {},
++      }
++   }
+ }

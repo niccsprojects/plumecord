@@ -155,7 +155,13 @@ fn an_older_install_crosses_the_step_and_only_its_launcher_changes_there() {
     let old = made(&dir.path().join("old"), "0.1.0-beta.1", 1, &OLD, &keys);
     let bundle = stepped(&dir.path().join("new"), &old, &keys);
     assert_eq!(bundle.files.len(), 11);
-    let text = page(&bundle, &DiscordBuilds::default(), "", &["One".to_owned()]);
+    let text = page(
+        &bundle,
+        &DiscordBuilds::default(),
+        "abc",
+        None,
+        &["One".to_owned()],
+    );
     assert!(text.contains("only there so that 0.1.0-beta.1 can update"));
 
     let url = serve(&bundle).unwrap();
@@ -324,20 +330,31 @@ fn the_release_page_starts_with_the_download() {
         canary: vec![Version::new(2, 0, 3)],
         ..DiscordBuilds::default()
     };
-    let text = page(&bundle, &builds, "Built from commit abc.", &news);
+    let text = page(&bundle, &builds, "abc", None, &news);
     assert!(text.contains(
         "\nWorks with Discord Stable 2.0.1, 2.0.2 and Canary 2.0.3. Built from commit abc.\n"
     ));
     assert!(text.starts_with(
-        "### [Download for Windows](https://github.com/niccsprojects/plumecord/releases/download/v0.1.0-beta.2/Plumecord-Setup.exe)\n"
+        "<a href=\"https://github.com/niccsprojects/plumecord/releases/download/v0.1.0-beta.2/Plumecord-Setup.exe\"><img src=\"https://raw.githubusercontent.com/niccsprojects/plumecord/main/.github/images/download.svg\""
     ));
     assert!(text.contains("\n- One thing\n- Another\n"));
     assert!(text.contains("the only file you need") && text.contains("**Keep anyway**"));
     assert!(text.contains(&bundle.setup_hash) && text.contains("commit abc"));
     assert!(text.contains("`source-0.1.0-beta.2.zip` is the source code"));
+    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/images");
+    assert!(images.join("download.svg").is_file());
+    assert!(!text.contains("gh attestation"));
+    let on_github = page(&bundle, &builds, "abc", Some(7), &news);
+    assert!(on_github.contains(
+        "built these files from commit abc in [this run](https://github.com/niccsprojects/plumecord/actions/runs/7)."
+    ));
+    assert!(on_github.contains(
+        ".Hash`\n\nGitHub built this file from the public code. With the [GitHub CLI](https://cli.github.com) you can check that\n\n```\ngh attestation verify Plumecord-Setup.exe -R niccsprojects/plumecord\n```\n\n</details>\n"
+    ));
+    assert!(!on_github.lines().any(|line| line.starts_with(' ')));
     fs::remove_file(dir.path().join("source-0.1.0-beta.2.zip")).unwrap();
     let bundle = xtask::publish::bundle(dir.path(), b"script", &keys.trust).unwrap();
-    assert!(page(&bundle, &builds, "", &news).contains(
+    assert!(page(&bundle, &builds, "abc", None, &news).contains(
         "The source code is with [0.1.0-beta.2](https://github.com/niccsprojects/plumecord/releases/tag/v0.1.0-beta.2)."
     ));
     assert!(!text.lines().any(|line| line.starts_with(' ')), "{text}");

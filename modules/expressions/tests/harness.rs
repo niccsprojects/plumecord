@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use phoenix_runtime::{Decoration, Tweak};
-use plugin_harness::{Api, App, Event, Message, Method, Read, scenario};
+use plugin_harness::{Api, App, Change, Event, Message, Method, Read, scenario};
 use serde_json::{Value, json};
 
 const MESSAGE: u64 = 7;
@@ -350,6 +350,74 @@ scenario!(turning_off_forgets_everyone_and_asks_nothing, |app| {
     stay(&app, &[MESSAGE], Duration::from_secs(3));
     assert!(app.requests().is_empty());
     app.setting("WhoReacted").switch(true);
+    stay(&app, &[MESSAGE], Duration::from_secs(3));
+    assert_eq!(shown(&app), [faces(THUMB, 3)]);
+});
+
+scenario!(people_i_blocked_or_ignore_are_left_out, |app| {
+    app.store(
+        "relationships",
+        &format!("{:020}", 11),
+        &json!({ "id": "11", "user_id": "11", "type": 2 }),
+    );
+    app.setting("WhoReacted").switch(true);
+    app.cache(&Message::new(MESSAGE).reacted(reaction(THUMB, 3, 0)));
+    app.answer(reactors(MESSAGE, THUMB_PATH, 0), 200, &people(3));
+    stay(&app, &[MESSAGE], Duration::from_secs(3));
+    assert_eq!(shown(&app), [faces(THUMB, 2)]);
+    assert_eq!(app.requests().len(), 1);
+
+    app.change(Change::Ignored { user: 12 });
+    assert_eq!(shown(&app), [faces(THUMB, 1)]);
+    app.change(Change::Forgiven { user: 11 });
+    assert_eq!(shown(&app), [faces(THUMB, 2)]);
+});
+
+fn channel_where_i_may(app: &App, everyone: u64) {
+    app.store(
+        "guilds",
+        &format!("{:020}", 5_000),
+        &json!({
+            "properties": { "owner_id": "99", "name": "Home" },
+            "roles": { "5000": { "id": "5000", "permissions": everyone.to_string() } },
+        }),
+    );
+    app.store(
+        "members",
+        &format!("{:020}:{:020}", 5_000, app.me()),
+        &json!({ "user_id": app.me().to_string(), "roles": [] }),
+    );
+    app.store(
+        "channels",
+        &format!("{:020}:{:020}", 5_000, 1),
+        &json!({ "id": "1", "guild_id": "5000", "type": 0, "name": "news" }),
+    );
+}
+
+const SEE: u64 = 1 << 10;
+const WRITE: u64 = 1 << 11;
+
+scenario!(channels_i_can_only_read_stay_plain_when_set_to, |app| {
+    channel_where_i_may(app, SEE);
+    app.setting("WhoReacted").switch(true);
+    app.setting("disableReadOnlyChannels").switch(true);
+    app.cache(&Message::new(MESSAGE).reacted(reaction(THUMB, 3, 0)));
+    app.answer(reactors(MESSAGE, THUMB_PATH, 0), 200, &people(3));
+    stay(&app, &[MESSAGE], Duration::from_secs(3));
+    assert!(app.requests().is_empty());
+    assert!(shown(&app).is_empty());
+
+    app.setting("disableReadOnlyChannels").switch(false);
+    stay(&app, &[MESSAGE], Duration::from_secs(3));
+    assert_eq!(shown(&app), [faces(THUMB, 3)]);
+});
+
+scenario!(channels_i_can_write_in_show_avatars_all_the_same, |app| {
+    channel_where_i_may(app, SEE | WRITE);
+    app.setting("WhoReacted").switch(true);
+    app.setting("disableReadOnlyChannels").switch(true);
+    app.cache(&Message::new(MESSAGE).reacted(reaction(THUMB, 3, 0)));
+    app.answer(reactors(MESSAGE, THUMB_PATH, 0), 200, &people(3));
     stay(&app, &[MESSAGE], Duration::from_secs(3));
     assert_eq!(shown(&app), [faces(THUMB, 3)]);
 });

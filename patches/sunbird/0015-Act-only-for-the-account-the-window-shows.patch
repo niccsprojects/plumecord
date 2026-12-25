@@ -1,0 +1,3567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Act only for the account the window shows
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |  70 +-
+ crates/plugin-harness/src/cache.rs            |   7 +
+ crates/plugin-harness/src/discord.rs          |   4 +
+ crates/plugin-harness/src/recorder.rs         |  35 +-
+ crates/plugin-harness/src/session.rs          |  13 +-
+ .../tests/plugins/message_latency.rs          |  13 +
+ .../tests/plugins/no_blocked_messages.rs      |  13 +
+ .../tests/plugins/server_list_indicators.rs   |  13 +
+ .../tests/plugins/voice_indicator.rs          |  35 +
+ crates/runtime-desktop/src/clients.rs         | 837 ++++++++++++++----
+ crates/runtime-desktop/src/discord.rs         |  68 +-
+ crates/runtime-desktop/src/lib.rs             |  20 +-
+ crates/runtime-desktop/src/modal.rs           |   1 +
+ crates/runtime-desktop/src/ready.rs           | 227 ++++-
+ crates/runtime/src/account.rs                 | 107 ++-
+ crates/runtime/src/discord.rs                 |  38 +-
+ crates/runtime/src/favorites.rs               |   3 +-
+ crates/runtime/src/gateway.rs                 | 266 ++++--
+ crates/runtime/src/platform.rs                |   6 +-
+ crates/runtime/src/presence.rs                | 216 ++++-
+ crates/runtime/src/store.rs                   |  46 +-
+ crates/runtime/src/vouches.rs                 |   3 +
+ crates/runtime/src/wasm/imports.rs            |  50 +-
+ crates/runtime/src/wasm/session.rs            |  20 +
+ crates/sigs/src/fixed.rs                      |   1 +
+ crates/sigs/src/locate.rs                     |  12 +
+ crates/sigs/src/locate/menu.rs                | 125 +++
+ crates/stand-in/src/lib.rs                    |  35 +-
+ plugins/no-blocked-messages/src/lib.rs        |   3 +
+ plugins/server-list-indicators/src/lib.rs     |   4 +
+ plugins/show-me-your-name/src/lib.rs          |  21 +-
+ plugins/typing-indicator/src/lib.rs           |   1 +
+ plugins/voice-indicator/src/lib.rs            |  18 +-
+ 33 files changed, 1953 insertions(+), 378 deletions(-)
+ create mode 100644 crates/runtime/src/vouches.rs
+ create mode 100644 crates/sigs/src/fixed.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index ac9f7aff..39a78ebe 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -409,6 +409,9 @@ pub enum Change {
+    /// The rest of the session arrives, with the presences of the friends
+    /// [`User::befriend`] made.
+    Presences,
++   PresencesElsewhere {
++      friend: u64,
++   },
+    /// The account's settings change, as [`App::hide_game_activity`] makes
+    /// them.
+    Settings,
+@@ -447,6 +450,30 @@ struct Merged {
+ #[derive(Serialize)]
+ struct Supplemental {
+    merged_presences: Merged,
++   merged_members:   [[OwnMember; 1]; 1],
++}
++
++#[derive(Serialize)]
++struct OwnMember {
++   user_id: String,
++}
++
++fn supplemental(account: u64, friends: Vec<u64>) -> serde_json::Result<String> {
++   let friends = friends
++      .into_iter()
++      .map(|user| {
++         Presence {
++            user_id: user.to_string(),
++            status:  "online",
++         }
++      })
++      .collect();
++   serde_json::to_string(&Supplemental {
++      merged_presences: Merged { friends },
++      merged_members:   [[OwnMember {
++         user_id: account.to_string(),
++      }]],
++   })
+ }
+ 
+ #[derive(Serialize)]
+@@ -651,20 +678,14 @@ impl Change {
+          Self::Ignored { user } => ("RELATIONSHIP_ADD", relationship(user, 0, true)),
+          Self::Forgiven { user } => ("RELATIONSHIP_REMOVE", relationship(user, 0, false)),
+          Self::Presences => {
+-            let friends = RECORDER
+-               .discord(|discord| discord.online_friends())
+-               .into_iter()
+-               .map(|user| {
+-                  Presence {
+-                     user_id: user.to_string(),
+-                     status:  "online",
+-                  }
+-               })
+-               .collect();
+-            let supplemental = Supplemental {
+-               merged_presences: Merged { friends },
+-            };
+-            ("READY_SUPPLEMENTAL", serde_json::to_string(&supplemental))
++            let friends = RECORDER.discord(|discord| discord.online_friends());
++            ("READY_SUPPLEMENTAL", supplemental(ACCOUNT, friends))
++         },
++         Self::PresencesElsewhere { friend } => {
++            (
++               "READY_SUPPLEMENTAL",
++               supplemental(ACCOUNT + 1, vec![friend]),
++            )
+          },
+          Self::Settings => {
+             // The plugins read the settings from the cache, not the frame.
+@@ -2252,6 +2273,27 @@ impl App {
+       );
+    }
+ 
++   pub fn events_of(&self, at: usize) {
++      let front = self.session.account(0).expect("an account is in front");
++      RECORDER.store_in_front(front);
++      self.session.account(at).expect("Discord keeps that many accounts");
++   }
++
++   pub fn start_before_the_window(&self, meanwhile: impl FnOnce()) {
++      RECORDER.nobody_in_front(true);
++      self.restart();
++      meanwhile();
++      RECORDER.nobody_in_front(false);
++      phoenix_runtime::account::nudge_now();
++      self.settle();
++   }
++
++   pub fn behind(&self, meanwhile: impl FnOnce()) {
++      RECORDER.behind(true);
++      meanwhile();
++      RECORDER.behind(false);
++   }
++
+    /// Delivers `change` from the gateway.
+    ///
+    /// # Panics
+diff --git a/crates/plugin-harness/src/cache.rs b/crates/plugin-harness/src/cache.rs
+index af14c110..29701b2d 100644
+--- a/crates/plugin-harness/src/cache.rs
++++ b/crates/plugin-harness/src/cache.rs
+@@ -147,10 +147,17 @@ pub struct Properties {}
+ #[derive(Serialize, Deserialize)]
+ pub struct Guild {
+    pub properties:   Properties,
++   pub roles:        Vec<Role>,
+    pub member_count: u32,
+    pub joined_at_ms: u64,
+ }
+ 
++#[derive(Serialize, Deserialize)]
++pub struct Role {
++   pub id:          String,
++   pub permissions: String,
++}
++
+ #[derive(Serialize, Deserialize)]
+ pub struct Channel {
+    pub id:              String,
+diff --git a/crates/plugin-harness/src/discord.rs b/crates/plugin-harness/src/discord.rs
+index 6336e901..c5cf27fe 100644
+--- a/crates/plugin-harness/src/discord.rs
++++ b/crates/plugin-harness/src/discord.rs
+@@ -443,6 +443,10 @@ impl Discord {
+       for (id, server) in &self.servers {
+          rows.push(Row::new(Table::Guilds, cache::key(*id), &cache::Guild {
+             properties:   cache::Properties {},
++            roles:        vec![cache::Role {
++               id:          id.to_string(),
++               permissions: "1024".to_owned(),
++            }],
+             member_count: u32::try_from(server.members.len()).unwrap_or(u32::MAX),
+             joined_at_ms: 0,
+          })?);
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 85707381..56832e67 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -78,6 +78,7 @@ use phoenix_runtime::{
+       Request,
+       Response,
+    },
++   gateway::FrontStore,
+    permissions::Permissions,
+    store::{
+       Rows,
+@@ -171,6 +172,9 @@ struct State {
+    /// The plugin's own settings page is on screen, which a recording needs.
+    settings: bool,
+    discord:  Discord,
++   nobody:   bool,
++   store:    Option<usize>,
++   behind:   bool,
+ }
+ 
+ impl State {
+@@ -336,6 +340,9 @@ impl Recorder {
+             pressing: VecDeque::new(),
+             settings: false,
+             discord:  Discord::default(),
++            nobody:   false,
++            store:    None,
++            behind:   false,
+          }
+       }))
+    }
+@@ -609,6 +616,18 @@ impl Recorder {
+    pub fn trace(&self) -> Vec<String> {
+       self.with(|state| state.trace.clone())
+    }
++   pub fn nobody_in_front(&self, nobody: bool) {
++      self.with(|state| state.nobody = nobody);
++   }
++
++   pub fn store_in_front(&self, store: usize) {
++      self.with(|state| state.store = Some(store));
++   }
++
++   pub fn behind(&self, behind: bool) {
++      self.with(|state| state.behind = behind);
++   }
++
+ }
+ 
+ impl Platform for Recorder {
+@@ -832,6 +851,14 @@ impl Platform for Recorder {
+       self.with(|state| !state.parallel && state.front == user)
+    }
+ 
++   fn front_store(&self, seen: &[usize]) -> FrontStore {
++      match self.with(|state| state.store) {
++         None => FrontStore::Untracked,
++         Some(store) if seen.contains(&store) => FrontStore::Known(store),
++         Some(_) => FrontStore::Unknown("it sent nothing"),
++      }
++   }
++
+    fn init(&self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+       Ok(())
+    }
+@@ -851,13 +878,15 @@ impl Platform for Recorder {
+ 
+    fn gateway(&self, _store: *mut c_void) {}
+ 
++   fn in_front(&self, _store: *mut c_void) -> bool {
++      !self.with(|state| state.behind)
++   }
++
+    fn started(&self, _first_run: bool, _plugins: &[String]) {}
+ 
+    fn here(&self) -> Here {
+-      Here {
+          channel: self.with(|state| state.discord.open().map(|channel| channel.to_string())),
+-         ..Here::default()
+-      }
++      Here { channel, guild }
+    }
+ 
+    fn refresh(&self) {}
+diff --git a/crates/plugin-harness/src/session.rs b/crates/plugin-harness/src/session.rs
+index 9d264600..4612002d 100644
+--- a/crates/plugin-harness/src/session.rs
++++ b/crates/plugin-harness/src/session.rs
+@@ -32,6 +32,7 @@ use crate::recorder::{
+    RECORDER,
+ };
+ 
++type Account = extern "C" fn(usize) -> *const c_void;
+ type Events = unsafe extern "C" fn(*const u8, usize) -> *const usize;
+ type Receive = unsafe extern "C" fn(*const u8, usize) -> bool;
+ type Taken = unsafe extern "C" fn(*mut u8, usize) -> usize;
+@@ -116,6 +117,7 @@ impl Paths {
+ pub struct Session {
+    name:    String,
+    files:   PathBuf,
++   account: Account,
+    receive: Receive,
+    taken:   Taken,
+ }
+@@ -192,6 +194,7 @@ impl Session {
+       let session = Self {
+          name: name.to_owned(),
+          files,
++         account,
+          receive,
+          taken,
+       };
+@@ -350,7 +353,10 @@ const fn exported(_library: *mut c_void, _name: &CStr) -> *mut c_void {
+ }
+ 
+ /// Loads the stand-in with one registry record per line of `names`.
+-fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegistry), Error> {
++fn gateway(
++   stand_in: &Path,
++   names: &str,
++) -> Result<(Account, Receive, Taken, GatewayRegistry), Error> {
+    let failed = |message: String| {
+       Error::StandIn {
+          path: stand_in.to_owned(),
+@@ -368,8 +374,9 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
+          .ok_or_else(|| failed(format!("no {}", name.to_string_lossy())))
+    };
+    // SAFETY: the stand-in exports these symbols with these signatures.
+-   let (receive, taken, events) = unsafe {
++   let (account, receive, taken, events) = unsafe {
+       (
++         std::mem::transmute::<*mut c_void, Account>(symbol(c"stand_in_gateway_account")?),
+          std::mem::transmute::<*mut c_void, Receive>(symbol(c"stand_in_gateway_receive")?),
+          std::mem::transmute::<*mut c_void, Taken>(symbol(c"stand_in_gateway_taken")?),
+          std::mem::transmute::<*mut c_void, Events>(symbol(c"stand_in_gateway_events")?),
+@@ -393,5 +400,5 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
+          }
+       })
+       .collect();
+-   Ok((receive, taken, GatewayRegistry::from_entries(entries)))
++   Ok((account, receive, taken, GatewayRegistry::from_entries(entries)))
+ }
+diff --git a/crates/plugin-harness/tests/plugins/message_latency.rs b/crates/plugin-harness/tests/plugins/message_latency.rs
+index d813fb20..bfa22240 100644
+--- a/crates/plugin-harness/tests/plugins/message_latency.rs
++++ b/crates/plugin-harness/tests/plugins/message_latency.rs
+@@ -24,4 +24,17 @@ scenario!(leaves_a_fast_message_alone, |app| {
+    let id = at(SENT + 100);
+    app.gateway(Event::MessageCreate, &Message::new(id).nonce(at(SENT)));
+    assert_eq!(app.decorations(Decoration::MessageHeader, id), []);
++scenario!(a_limit_of_none_marks_every_message, |app| {
++   if !desktop(app) {
++      return;
++   }
++   app.setting("threshold").number(0.0);
++   let id = at(SENT + 100);
++   arrives(app, id, at(SENT));
++   assert_eq!(
++      marked(app, id).map(|(text, _)| text).as_deref(),
++      Some("This message was sent with a delay of 0 seconds.")
++   );
++});
++
+ });
+diff --git a/crates/plugin-harness/tests/plugins/no_blocked_messages.rs b/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
+index f7d51be4..79f3a9bb 100644
+--- a/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
++++ b/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
+@@ -4,6 +4,19 @@ use plugin_harness::{
+    Message,
+    scenario,
+ };
++scenario!(learns_who_is_blocked_once_the_window_names_the_account, |app| {
++   let blocked = app.user().id();
++   app.store(
++      "relationships",
++      &format!("{blocked:020}"),
++      &json!({ "id": blocked.to_string(), "type": 2 }),
++   );
++   app.start_before_the_window(|| {
++      assert!(!hides(app, blocked), "nobody is in front yet");
++   });
++   assert!(hides(app, blocked));
++});
++
+ 
+ scenario!(keeps_a_blocked_user_out_until_unblocked, |app| {
+    let user = app.user().id();
+diff --git a/crates/plugin-harness/tests/plugins/server_list_indicators.rs b/crates/plugin-harness/tests/plugins/server_list_indicators.rs
+index a9842c43..62247d38 100644
+--- a/crates/plugin-harness/tests/plugins/server_list_indicators.rs
++++ b/crates/plugin-harness/tests/plugins/server_list_indicators.rs
+@@ -14,6 +14,18 @@ scenario!(counts_online_friends, |app| {
+    assert_eq!(app.button(MountSlot::ServerList).label(), "2 online");
+ });
+ 
++scenario!(counts_no_friends_of_another_account, |app| {
++   app.user().befriend();
++   app.change(Change::Presences);
++   app.change(Change::PresencesElsewhere {
++      friend: app.user().id(),
++   });
++
++   app.elapse(Duration::from_secs(31));
++
++   assert_eq!(app.button(MountSlot::ServerList).label(), "1 ONLINE");
++});
++
+ scenario!(counts_servers_when_set_to, |app| {
+    let _server = app.server();
+    app.user().befriend();
+@@ -24,5 +36,6 @@ scenario!(counts_servers_when_set_to, |app| {
+    assert_eq!(
+       app.button(MountSlot::ServerList).label(),
+       "1 online\n1 server"
++   app.change(Change::Presences);
+    );
+ });
+diff --git a/crates/plugin-harness/tests/plugins/voice_indicator.rs b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+index f758b232..2f498027 100644
+--- a/crates/plugin-harness/tests/plugins/voice_indicator.rs
++++ b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+@@ -4,6 +4,7 @@ use plugin_harness::{
+    Change,
+    scenario,
+ };
++use serde_json::json;
+ 
+ const SPEAKER: &str = "\u{1F50A}";
+ const STRUCK: &str = "\u{1F507}";
+@@ -24,6 +25,7 @@ scenario!(marks_someone_while_they_are_in_voice, |app| {
+    });
+    assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
+    assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
++   assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
+ 
+    app.change(Change::Voice {
+       user,
+@@ -32,6 +34,38 @@ scenario!(marks_someone_while_they_are_in_voice, |app| {
+    assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
+ });
+ 
++scenario!(another_account_signing_in_ends_no_call, |app| {
++   let (server, other) = (app.server(), app.server());
++   let user = app.user().id();
++   app.change(Change::Streaming {
++      user,
++      server: Some(server.id()),
++      channel: server.channel().id(),
++   });
++
++   let elsewhere = |server: u64| {
++      app.event(
++         "READY_SUPPLEMENTAL",
++         &json!({ "guilds": [{ "id": server.to_string(), "voice_states": [] }] }),
++      );
++   };
++   elsewhere(other.id());
++   assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
++
++   app.event(
++      "VOICE_STATE_UPDATE",
++      &json!({
++         "user_id": user.to_string(),
++         "guild_id": other.id().to_string(),
++         "channel_id": null,
++      }),
++   );
++   assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
++
++   elsewhere(server.id());
++   assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
++});
++
+ scenario!(strikes_the_speaker_for_a_muted_microphone, |app| {
+    let user = app.user().id();
+ 
+@@ -51,6 +85,7 @@ scenario!(draws_only_where_it_is_switched_on, |app| {
+ 
+    assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
+    assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
++   assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
+ });
+ 
+ scenario!(draws_only_in_the_member_list_with_headers_off, |app| {
+diff --git a/crates/runtime-desktop/src/clients.rs b/crates/runtime-desktop/src/clients.rs
+index 717ce933..5a2f2224 100644
+--- a/crates/runtime-desktop/src/clients.rs
++++ b/crates/runtime-desktop/src/clients.rs
+@@ -4,9 +4,10 @@
+ 
+ use std::{
+    ffi::c_void,
+-   ops::RangeInclusive,
++   path::Path,
+    sync::{
+       Mutex,
++      Once,
+       OnceLock,
+       PoisonError,
+       atomic::{
+@@ -14,9 +15,14 @@ use std::{
+          Ordering,
+       },
+    },
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
++use phoenix_runtime::gateway::FrontStore;
+ 
+ /// `Client::new`'s future poll, Rust ABI.
+ type ClientPollFn = unsafe fn(*mut u8, *mut c_void) -> ClientPoll;
+@@ -32,11 +38,44 @@ struct ClientPoll {
+ 
+ const CLIENT_OK: usize = 0;
+ 
++type FindFn = unsafe extern "C" fn(u32, u32, *const c_void) -> *const u8;
++
++#[repr(C)]
++struct Handle {
++   app:        *const c_void,
++   index:      u32,
++   generation: u32,
++}
++
+ static ORIG_CLIENT_POLL: OnceLock<ClientPollFn> = OnceLock::new();
+ /// Every client seen, each holding one strong count.
+ static KEPT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++static WORKSPACE_CLIENT: OnceLock<(FindFn, usize)> = OnceLock::new();
++static SHOWN: AtomicUsize = AtomicUsize::new(0);
++static OBSERVED: Mutex<Option<Observed>> = Mutex::new(None);
++static RESOLVED: Mutex<Option<(Resolved, Option<Instant>)>> = Mutex::new(None);
++static UNDRAWN: Once = Once::new();
++const SIGNING_IN: Duration = Duration::from_secs(3);
++
++const PROBE_SPAN: usize = 0xDC80;
++const HOP_SPAN: usize = 0x200;
++const PROBE_SIGHTINGS: usize = 24;
++
++#[derive(Clone, PartialEq, Eq)]
++struct Resolved {
++   client:   usize,
++   accounts: Vec<u64>,
++   user:     Option<u64>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Observed {
++   Unreadable,
++   Stray { kept: usize },
++   Shown { client: usize, kept: usize },
++}
+ /// Every store a gateway handler got, by address.
+-static STORES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    match crate::located::CLIENT_NEW.get(ix) {
+@@ -56,6 +95,244 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       },
+       Err(err) => log::warn!("clients: {err}"),
+    }
++   match crate::located::WORKSPACE_CLIENT.get(ix) {
++      Ok(found) => {
++         log::info!(
++            "clients: a workspace keeps its client at {:#x}",
++            found.client
++         );
++         let find = unsafe { std::mem::transmute::<usize, FindFn>(found.find) };
++         let _ = WORKSPACE_CLIENT.set((find, found.client));
++      },
++      Err(err) => log::warn!("clients: {err}"),
++   }
++}
++
++pub unsafe fn observe_workspace(cx: *const c_void) {
++   let Some(&(find, offset)) = WORKSPACE_CLIENT.get() else {
++      return;
++   };
++   let handle = unsafe { cx.cast::<Handle>().read() };
++   let workspace = unsafe { find(handle.index, handle.generation, handle.app) }.addr();
++   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   let observed = observed(workspace, offset, &kept);
++   let shown = match observed {
++      Observed::Shown { client, .. } => kept[client],
++      _ => 0,
++   };
++   SHOWN.store(shown, Ordering::Relaxed);
++   let before = OBSERVED
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .replace(observed);
++   if before == Some(observed) {
++      return;
++   }
++   match observed {
++      Observed::Unreadable => log::warn!("clients: the window's context names no workspace"),
++      Observed::Stray { kept: count } => {
++         let elsewhere = words(workspace, HOP_SPAN * 8)
++            .iter()
++            .enumerate()
++            .filter(|(_, word)| usize::try_from(**word).is_ok_and(|word| kept.contains(&word)))
++            .map(|(at, _)| at * 8)
++            .collect::<Vec<_>>();
++         log::warn!(
++            "clients: no client of {count} is at {offset:#x} in the window's workspace, but at \
++             {elsewhere:x?}"
++         );
++      },
++      Observed::Shown { client, kept } => {
++         log::info!("clients: the window shows client {} of {kept}", client + 1);
++         phoenix_runtime::account::window_changed();
++      },
++   }
++}
++
++fn observed(workspace: usize, offset: usize, kept: &[usize]) -> Observed {
++   let word = Some(workspace)
++      .filter(|&workspace| workspace != 0)
++      .and_then(|workspace| workspace.checked_add(offset))
++      .and_then(|field| phoenix_hook::x86::read_memory(field, 8))
++      .and_then(|word| Some(usize::from_le_bytes(word.try_into().ok()?)));
++   let Some(word) = word else {
++      return Observed::Unreadable;
++   };
++   kept.iter().position(|&client| client == word).map_or(
++      Observed::Stray { kept: kept.len() },
++      |client| {
++         Observed::Shown {
++            client,
++            kept: kept.len(),
++         }
++      },
++   )
++}
++
++#[must_use]
++pub fn shown_account(files: &Path) -> Option<u64> {
++   let client = SHOWN.load(Ordering::Relaxed);
++   if client == 0 {
++      let undrawn = OBSERVED.lock().unwrap_or_else(PoisonError::into_inner).is_none();
++      if undrawn && WORKSPACE_CLIENT.get().is_some() {
++         UNDRAWN.call_once(|| {
++            log::warn!("clients: no account in front, the main window's overlays have not drawn");
++         });
++      }
++      return None;
++   }
++   let known = RESOLVED
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .as_ref()
++      .and_then(|(seen, _)| still_signed_in(seen, client));
++   if known.is_some() {
++      return known;
++   }
++   let accounts = phoenix_runtime::store::accounts(files);
++   let user = account_of(client, accounts.iter().copied());
++   let resolved = Resolved {
++      client,
++      accounts,
++      user,
++   };
++   {
++      let mut last = RESOLVED.lock().unwrap_or_else(PoisonError::into_inner);
++      let now = Instant::now();
++      match last.as_mut() {
++         Some((seen, unsigned)) if *seen == resolved => {
++            if !unsigned.is_some_and(|since| now.duration_since(since) >= SIGNING_IN) {
++               return user;
++            }
++            *unsigned = None;
++         },
++         _ => {
++            *last = Some((resolved.clone(), user.is_none().then_some(now)));
++            if user.is_none() {
++               return None;
++            }
++         },
++      }
++   }
++   let accounts = resolved.accounts;
++   if let Some(user) = user {
++      log::info!(
++         "clients: the window shows account {}, one of {} with a cache",
++         tag(user),
++         accounts.len()
++      );
++      return Some(user);
++   }
++   log::warn!(
++      "clients: the window's client signs in as {} of the {} accounts with a cache",
++      accounts
++         .iter()
++         .filter(|&&user| !paired(client, user).is_empty())
++         .count(),
++      accounts.len()
++   );
++   for user in accounts {
++      log::warn!(
++         "clients: account {} sits in the window's client at {}",
++         tag(user),
++         probe(client, user)
++      );
++   }
++   None
++}
++
++fn tag(user: u64) -> String {
++   let hash = user
++      .to_le_bytes()
++      .iter()
++      .fold(0xCBF2_9CE4_8422_2325_u64, |hash, &byte| {
++         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
++      });
++   format!("#{:04x}", hash & 0xFFFF)
++}
++
++fn words(at: usize, span: usize) -> Vec<u64> {
++   phoenix_hook::x86::read_memory(at, span)
++      .unwrap_or_default()
++      .as_chunks::<8>()
++      .0
++      .iter()
++      .map(|word| u64::from_le_bytes(*word))
++      .collect()
++}
++
++fn sightings(words: &[u64], user: u64) -> Vec<String> {
++   let kind = |at: Option<usize>| {
++      match at.and_then(|at| words.get(at)).copied() {
++         Some(0) => '0',
++         Some(word) => {
++            match usize::try_from(word) {
++               Ok(inner) if shared_string(inner).is_some() => '*',
++               Ok(inner) if counted(inner) => 'a',
++               _ => '.',
++            }
++         },
++         None => '-',
++      }
++   };
++   words
++      .iter()
++      .enumerate()
++      .filter(|(_, word)| **word == user)
++      .take(PROBE_SIGHTINGS)
++      .map(|(at, _)| {
++         format!(
++            "{:#x}:{}{}",
++            at * 8,
++            kind(at.checked_sub(1)),
++            kind(Some(at + 1))
++         )
++      })
++      .collect()
++}
++
++fn counted(inner: usize) -> bool {
++   (0x1_0000..0x8000_0000_0000).contains(&inner)
++      && inner.is_multiple_of(8)
++      && matches!(
++         words(inner, 16).as_slice(),
++         [strong, weak] if (1..=u64::from(u32::MAX)).contains(strong)
++            && (1..=u64::from(u32::MAX)).contains(weak)
++      )
++}
++
++fn probe(arc: usize, user: u64) -> String {
++   let client = words(arc, PROBE_SPAN);
++   let behind = client
++      .iter()
++      .enumerate()
++      .filter_map(|(at, word)| Some((at, usize::try_from(*word).ok()?)))
++      .filter(|&(_, inner)| counted(inner))
++      .flat_map(|(at, inner)| {
++         sightings(&words(inner, HOP_SPAN), user)
++            .into_iter()
++            .map(move |seen| format!("{:#x}>{seen}", at * 8))
++      })
++      .take(PROBE_SIGHTINGS)
++      .collect::<Vec<_>>();
++   format!(
++      "{:?}, behind its pointers at {behind:?}",
++      sightings(&client, user)
++   )
++}
++
++fn still_signed_in(seen: &Resolved, client: usize) -> Option<u64> {
++   seen
++      .user
++      .filter(|&user| seen.client == client && !paired(client, user).is_empty())
++}
++
++fn account_of(arc: usize, accounts: impl IntoIterator<Item = u64>) -> Option<u64> {
++   let mut signed_in = accounts
++      .into_iter()
++      .filter(|&user| !paired(arc, user).is_empty());
++   let user = signed_in.next()?;
++   signed_in.next().is_none().then_some(user)
+ }
+ 
+ unsafe fn client_poll_detour(future: *mut u8, cx: *mut c_void) -> ClientPoll {
+@@ -86,9 +363,9 @@ fn keep(arc: usize) {
+ 
+ /// Notes the store a gateway handler got, for [`store_of`].
+ pub fn note_store(store: usize) {
+-   let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+-   if !stores.contains(&store) {
+-      stores.push(store);
++   let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
++   if !seen.contains(&store) {
++      seen.push(store);
+    }
+ }
+ 
+@@ -98,25 +375,99 @@ pub fn kept() -> bool {
+    ORIG_CLIENT_POLL.get().is_some()
+ }
+ 
+-/// The client of the account in front, which a local write such as a setting
+-/// change applies to, or the only client kept when Discord has not named one.
++/// The client the main window shows, which a local write such as a setting
++/// change applies to, or the only one kept while no window has named its own.
+ ///
+-/// Multiple accounts without a matching client return none rather than risk
+-/// changing another account's settings.
++/// Several clients without one in front return none rather than risk changing
++/// another account's settings.
+ pub fn for_front() -> Option<usize> {
++   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
++   front_of(SHOWN.load(Ordering::Relaxed), &kept)
++}
++
++static STORES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
++
++pub fn in_front(store: usize) -> bool {
+    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+-   let front = phoenix_runtime::state()
+-      .and_then(|state| phoenix_runtime::store::front_account(&state.files_dir()))
+-      .and_then(|id| id.parse::<u64>().ok());
+-   if let Some(user) = front
+-      && let Some(arc) = kept
+-         .iter()
+-         .copied()
+-         .find(|&arc| !credentials_in(arc, user).is_empty())
+-   {
+-      return Some(arc);
++   if kept.len() < 2 {
++      return true;
++   }
++   let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
++   let known = stores
++      .iter()
++      .find_map(|&(known, client)| (known == store).then_some(client));
++   let client = known.or_else(|| {
++      let client = holder(store, &kept)?;
++      log::info!(
++         "clients: matched a gateway to client {} of {}",
++         kept.iter().position(|&one| one == client).unwrap_or(0) + 1,
++         kept.len()
++      );
++      stores.push((store, client));
++      Some(client)
++   });
++   drop(stores);
++   client.is_some_and(|client| client == SHOWN.load(Ordering::Relaxed))
++}
++
++fn front_of(shown: usize, kept: &[usize]) -> Option<usize> {
++   match kept {
++      _ if kept.contains(&shown) => Some(shown),
++      &[only] => Some(only),
++      _ => None,
++   }
++}
++
++const STORE_SPAN: usize = 0x2000;
++const STORE_DATA: [usize; 2] = [0x18, 0x20];
++
++fn keeps(arc: usize, store: usize) -> bool {
++   words(arc, STORE_SPAN)
++      .into_iter()
++      .filter_map(|word| usize::try_from(word).ok())
++      .any(|inner| {
++         store
++            .checked_sub(inner)
++            .is_some_and(|start| STORE_DATA.contains(&start))
++            && counted(inner)
++      })
++}
++
++fn holder(store: usize, kept: &[usize]) -> Option<usize> {
++   let mut holding = kept.iter().copied().filter(|&arc| keeps(arc, store));
++   let client = holding.next()?;
++   holding.next().is_none().then_some(client)
++}
++
++pub fn front_store(seen: &[usize], several: bool) -> FrontStore {
++   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   front_store_of(SHOWN.load(Ordering::Relaxed), &kept, seen, several)
++}
++
++fn front_store_of(shown: usize, kept: &[usize], seen: &[usize], several: bool) -> FrontStore {
++   let one = kept.len() <= 1 && !several;
++   if !kept.contains(&shown) {
++      return if one {
++         FrontStore::Untracked
++      } else {
++         FrontStore::Unknown("the window has not named its client")
++      };
++   }
++   let mut own = seen
++      .iter()
++      .copied()
++      .filter(|&store| holder(store, kept) == Some(shown));
++   match (own.next(), own.next()) {
++      (Some(store), None) => FrontStore::Known(store),
++      (None, _) if one => FrontStore::Untracked,
++      (None, _) => FrontStore::Unknown("the window's client keeps none of those seen"),
++      _ => FrontStore::Unknown("the window's client keeps more than one"),
+    }
+-   (kept.len() == 1).then(|| kept[0])
++}
++
++pub fn account_of_store(store: usize, files: &Path) -> Option<u64> {
++   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   account_in(holder(store, &kept)?, files)
+ }
+ 
+ /// How far into a client's `ArcInner` its session is looked for. 2.0.100825
+@@ -125,25 +476,10 @@ const SESSION_SPAN: usize = 0x800;
+ /// A longer string is no credential, which keeps a stray match from reading
+ /// far.
+ const MAX_CREDENTIAL: usize = 0x400;
+-/// How far into a client's `ArcInner` its store's `Arc` is looked for. The
+-/// build of 2026-12-09 keeps it at 0x7a0 on Linux.
+-const STORE_SPAN: usize = 0x1000;
+-/// How far into a store's `ArcInner` the state handlers get can sit: past the
+-/// two counts and a lock of up to three words. It is 0x20 in that build.
+-const STATE: RangeInclusive<u64> = 0x10..=0x28;
+ /// How far into a message box's pane its client's `Arc` is looked for. That
+ /// build keeps it at 0x90.
+ const PANE_SPAN: usize = 0x1000;
+ 
+-/// The credentials Discord's clients signed in as `user` hold right now, read
+-/// from each client's own memory to be compared and dropped, never logged or
+-/// kept.
+-///
+-/// A client keeps its credential as an `Arc<String>` directly followed by the
+-/// user id it signs in as, so a slot counts only when that user id sits right
+-/// after it. Nothing assumes where the pair sits, and a build that splits it
+-/// pairs no credential, so plugin requests get no session rather than another
+-/// account's.
+ fn kept_clients() -> Vec<usize> {
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone()
+ }
+@@ -153,6 +489,15 @@ fn live(arc: usize) -> bool {
+    words(arc, 8).first().is_none_or(|&strong| strong > 1)
+ }
+ 
++/// The credentials Discord's clients signed in as `user` hold right now, read
++/// from each client's own memory to be compared and dropped, never logged or
++/// kept.
++///
++/// A client keeps its credential as an `Arc<String>` directly followed by the
++/// user id it signs in as, so a slot counts only when that user id sits right
++/// after it. Nothing assumes where the pair sits, and a build that splits it
++/// pairs no credential, so plugin requests get no session rather than another
++/// account's.
+ pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
+    let Ok(user) = user.parse::<u64>() else {
+       return Vec::new();
+@@ -179,23 +524,18 @@ pub fn runs(user: u64) -> bool {
+ 
+ /// The store gateway handlers get for the client signed in as `user`.
+ pub fn store_of(user: u64) -> Option<usize> {
+-   let stores = STORES
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .clone();
+-   store_among(&kept_clients(), &stores, user)
++   let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   store_among(&kept_clients(), &seen, user)
+ }
+ 
+-fn store_among(kept: &[usize], stores: &[usize], user: u64) -> Option<usize> {
++fn store_among(kept: &[usize], seen: &[usize], user: u64) -> Option<usize> {
+    let client = signed_in(kept, user)?;
+-   let [store] = stores_in(client, stores)?[..] else {
+-      return None;
+-   };
+-   kept
++   let mut own = seen
+       .iter()
+-      .filter(|&&arc| arc != client && live(arc))
+-      .all(|&arc| stores_in(arc, stores).is_some_and(|held| !held.contains(&store)))
+-      .then_some(store)
++      .copied()
++      .filter(|&store| holder(store, kept) == Some(client));
++   let store = own.next()?;
++   own.next().is_none().then_some(store)
+ }
+ 
+ /// Whether the message box pane at `pane` belongs to the client signed in as `user`.
+@@ -204,21 +544,30 @@ pub fn draws(pane: usize, user: u64) -> bool {
+ }
+ 
+ fn drawn_by(kept: &[usize], pane: usize, user: u64) -> bool {
+-   let Some(words) = all_words(pane, PANE_SPAN) else {
+-      return false;
+-   };
+-   let held = kept
++   matches!(held_by(kept, pane)[..], [client] if signed_in(kept, user) == Some(client))
++}
++
++fn held_by(kept: &[usize], pane: usize) -> Vec<usize> {
++   let words = words(pane, PANE_SPAN);
++   if words.len() < PANE_SPAN / 8 {
++      return Vec::new();
++   }
++   kept
+       .iter()
+       .copied()
+       .filter(|&arc| live(arc) && words.contains(&(arc as u64)))
+-      .collect::<Vec<_>>();
+-   matches!(held[..], [client] if signed_in(kept, user) == Some(client))
++      .collect()
+ }
+ 
+ /// Whether the text in `pane` may be taken for `user`, the account in front.
+ pub fn reads_as(pane: usize, user: Option<u64>) -> bool {
+-   let stores = STORES.lock().unwrap_or_else(PoisonError::into_inner).len();
+-   read_by(&kept_clients(), stores, pane, user)
++   let kept = kept_clients();
++   let stores = SEEN.lock().unwrap_or_else(PoisonError::into_inner).len();
++   read_by(&kept, stores, pane, user)
++      || held_by(&kept, pane).is_empty()
++         && user
++            .and_then(|user| signed_in(&kept, user))
++            .is_some_and(|client| client == SHOWN.load(Ordering::Relaxed))
+ }
+ 
+ fn read_by(kept: &[usize], stores: usize, pane: usize, user: Option<u64>) -> bool {
+@@ -240,43 +589,32 @@ fn signed_in(kept: &[usize], user: u64) -> Option<usize> {
+    clients.next().is_none().then_some(client)
+ }
+ 
+-/// The ones of `stores` the client `arc` holds an `Arc` of, None when it
+-/// can't be read.
+-fn stores_in(arc: usize, stores: &[usize]) -> Option<Vec<usize>> {
+-   let words = all_words(arc, STORE_SPAN)?;
+-   let held = stores
+-      .iter()
+-      .copied()
+-      .filter(|&store| {
+-         words
+-            .iter()
+-            .any(|&word| STATE.contains(&(store as u64).wrapping_sub(word)))
+-      })
+-      .collect();
+-   Some(held)
+-}
+-
+-/// [`words`], None when some can't be read: what they hold is unknown, not
+-/// absent.
+-fn all_words(at: usize, span: usize) -> Option<Vec<u64>> {
+-   Some(words(at, span)).filter(|words| words.len() == span / 8)
++#[must_use]
++pub fn account_holding(accounts: &[u64], credential: &str) -> Option<u64> {
++   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   let mut holding = accounts.iter().copied().filter(|&user| {
++      kept
++         .iter()
++         .flat_map(|&arc| credentials_in(arc, user))
++         .any(|own| own.as_slice() == credential.as_bytes())
++   });
++   let user = holding.next()?;
++   holding.next().is_none().then_some(user)
+ }
+ 
+-/// The words in the `span` bytes at `at`, as far as they can be read. Reads go
+-/// through `read_memory`, so a field Discord swaps or frees meanwhile fails the
+-/// comparison instead of faulting.
+-fn words(at: usize, span: usize) -> Vec<u64> {
+-   phoenix_hook::x86::read_memory(at, span)
+-      .unwrap_or_default()
+-      .as_chunks::<8>()
+-      .0
+-      .iter()
+-      .map(|word| u64::from_le_bytes(*word))
++/// The `Arc<String>` beside `user` in the client `arc`, which [`keep`] holds
++/// alive. Reads go through `read_memory`, so a field Discord swaps meanwhile
++/// fails the comparison instead of faulting.
++fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
++   paired(arc, user)
++      .into_iter()
++      .filter_map(|(ptr, len)| {
++         phoenix_hook::x86::read_memory(ptr, len).filter(|bytes| bytes.len() == len)
++      })
+       .collect()
+ }
+ 
+-/// The `Arc<String>` beside `user` in the client `arc`.
+-fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
++fn paired(arc: usize, user: u64) -> Vec<(usize, usize)> {
+    words(arc, SESSION_SPAN)
+       .windows(2)
+       .filter(|pair| pair[1] == user)
+@@ -285,9 +623,9 @@ fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
+       .collect()
+ }
+ 
+-/// The bytes of the `String` in the `ArcInner` at `inner`: the strong and
+-/// weak counts, then `cap`, `ptr` and `len`.
+-fn shared_string(inner: usize) -> Option<Vec<u8>> {
++/// Where the `String` in the `ArcInner` at `inner` keeps its bytes: the
++/// strong and weak counts, then `cap`, `ptr` and `len`.
++fn shared_string(inner: usize) -> Option<(usize, usize)> {
+    if inner == 0 || !inner.is_multiple_of(8) {
+       return None;
+    }
+@@ -303,10 +641,7 @@ fn shared_string(inner: usize) -> Option<Vec<u8>> {
+       && ptr != 0
+       && (1..=MAX_CREDENTIAL).contains(&len)
+       && len <= cap;
+-   if !shaped {
+-      return None;
+-   }
+-   phoenix_hook::x86::read_memory(ptr, len).filter(|bytes| bytes.len() == len)
++   shaped.then_some((ptr, len))
+ }
+ 
+ #[cfg(test)]
+@@ -327,61 +662,59 @@ mod tests {
+       assert_eq!(credentials_in(arc, 1), Vec::<Vec<u8>>::new());
+    }
+ 
+-   /// A client's words, signed in as `user` and holding the store whose state
+-   /// sits at `state`.
+-   fn client(credential: &std::sync::Arc<String>, user: usize, state: usize) -> Vec<usize> {
+-      let mut words = vec![0; STORE_SPAN / 8];
++   fn running(credential: &std::sync::Arc<String>, user: usize, locked: &Locked) -> Vec<usize> {
++      let mut client = client_with(locked);
+       // Discord's count and the one `keep` took.
+-      words[0] = 2;
+-      words[0x338 / 8] = std::sync::Arc::as_ptr(credential) as usize - 0x10;
+-      words[0x340 / 8] = user;
+-      words[0x7A0 / 8] = state - 0x20;
+-      words
++      client[0] = 2;
++      client[0x338 / 8] = std::sync::Arc::as_ptr(credential) as usize - 0x10;
++      client[0x340 / 8] = user;
++      client
+    }
+ 
+    #[test]
+    fn an_account_runs_on_the_store_its_own_client_holds() {
+       let credential = std::sync::Arc::new("a-1".to_owned());
++      let locks = [locked(), locked()];
++      let seen = [store_in(&locks[0]), store_in(&locks[1])];
+       let (first, second) = (
+-         client(&credential, 42, 0x5000),
+-         client(&credential, 43, 0x9000),
++         running(&credential, 42, &locks[0]),
++         running(&credential, 43, &locks[1]),
+       );
+       let kept = [first.as_ptr() as usize, second.as_ptr() as usize];
+-      let seen = [0x5000, 0x9000];
+-      assert_eq!(store_among(&kept, &seen, 42), Some(0x5000));
+-      assert_eq!(store_among(&kept, &seen, 43), Some(0x9000));
++      assert_eq!(store_among(&kept, &seen, 42), Some(seen[0]));
++      assert_eq!(store_among(&kept, &seen, 43), Some(seen[1]));
+       assert_eq!(store_among(&kept, &seen, 44), None);
+       // The account's own store has had no event yet, and the other's has.
+-      assert_eq!(store_among(&kept, &[0x9000], 42), None);
++      assert_eq!(store_among(&kept, &seen[1..], 42), None);
++      let shared = running(&credential, 43, &locks[0]);
++      let kept = [kept[0], shared.as_ptr() as usize];
++      assert_eq!(store_among(&kept, &seen, 42), None, "two hold it");
++      let twice = running(&credential, 42, &locks[1]);
++      let kept = [kept[0], twice.as_ptr() as usize];
++      assert_eq!(store_among(&kept, &seen, 42), None, "two sign in as it");
+    }
+ 
+    #[test]
+-   fn an_unclear_store_is_no_accounts() {
++   fn signing_out_and_in_again_matches_the_store_anew() {
+       let credential = std::sync::Arc::new("a-1".to_owned());
+-      let seen = [0x5000, 0x9000];
+-      let mut both = client(&credential, 42, 0x5000);
+-      both[0x7B0 / 8] = 0x9000 - 0x20;
+-      assert_eq!(store_among(&[both.as_ptr() as usize], &seen, 42), None);
+-      let (first, shared) = (
+-         client(&credential, 42, 0x5000),
+-         client(&credential, 43, 0x5000),
+-      );
+-      let kept = [first.as_ptr() as usize, shared.as_ptr() as usize];
+-      assert_eq!(store_among(&kept, &seen, 42), None);
+-      let twice = client(&credential, 42, 0x9000);
+-      let kept = [first.as_ptr() as usize, twice.as_ptr() as usize];
+-      assert_eq!(store_among(&kept, &seen, 42), None);
+-      // Nothing is mapped this low, so the other client could hold the store.
+-      let kept = [first.as_ptr() as usize, 8];
+-      assert_eq!(store_among(&kept, &seen, 42), None);
++      let locks = [locked(), locked()];
++      let seen = [store_in(&locks[0]), store_in(&locks[1])];
++      let mut old = running(&credential, 42, &locks[0]);
++      let new = running(&credential, 42, &locks[1]);
++      let kept = [old.as_ptr() as usize, new.as_ptr() as usize];
++      assert_eq!(store_among(&kept[..1], &seen, 42), Some(seen[0]));
++      old[0] = 1;
++      assert_eq!(store_among(&kept[..1], &seen, 42), None);
++      assert_eq!(store_among(&kept, &seen, 42), Some(seen[1]));
+    }
+ 
+    #[test]
+    fn a_message_box_belongs_to_the_client_its_pane_holds() {
+       let credential = std::sync::Arc::new("a-1".to_owned());
++      let locks = [locked(), locked()];
+       let (first, second) = (
+-         client(&credential, 42, 0x5000),
+-         client(&credential, 43, 0x9000),
++         running(&credential, 42, &locks[0]),
++         running(&credential, 43, &locks[1]),
+       );
+       let kept = [first.as_ptr() as usize, second.as_ptr() as usize];
+       let mut pane = vec![0; PANE_SPAN / 8];
+@@ -398,9 +731,10 @@ mod tests {
+    #[test]
+    fn a_box_is_read_unless_another_running_client_may_own_it() {
+       let credential = std::sync::Arc::new("a-1".to_owned());
++      let locks = [locked(), locked()];
+       let (first, mut second) = (
+-         client(&credential, 42, 0x5000),
+-         client(&credential, 43, 0x9000),
++         running(&credential, 42, &locks[0]),
++         running(&credential, 43, &locks[1]),
+       );
+       let kept = [first.as_ptr() as usize, second.as_ptr() as usize];
+       let mut pane = vec![0; PANE_SPAN / 8];
+@@ -433,28 +767,227 @@ mod tests {
+       assert!(!read_by(&[], 2, at, None));
+    }
+ 
++   fn client(credential: &std::sync::Arc<String>, user: usize) -> Vec<usize> {
++      let mut client = vec![0; SESSION_SPAN / 8];
++      client[3] = std::sync::Arc::as_ptr(credential) as usize - 0x10;
++      client[4] = user;
++      client
++   }
++
+    #[test]
+-   fn signing_out_and_in_again_matches_the_store_anew() {
++   fn a_remembered_account_holds_only_while_its_client_signs_in_as_it() {
+       let credential = std::sync::Arc::new("a-1".to_owned());
+-      let mut old = client(&credential, 42, 0x5000);
+-      let arc = old.as_ptr() as usize;
+-      assert_eq!(store_among(&[arc], &[0x5000], 42), Some(0x5000));
+-
+-      // Signed out, the client drops its credential and is still kept.
+-      old[0x338 / 8] = 0;
+-      assert_eq!(store_among(&[arc], &[0x5000], 42), None);
+-
+-      // Added again, the account gets a new client, then its store's first
+-      // event.
+-      let new = client(&credential, 42, 0x9000);
+-      let kept = [arc, new.as_ptr() as usize];
+-      assert_eq!(store_among(&kept, &[0x5000], 42), None);
+-      assert_eq!(store_among(&kept, &[0x5000, 0x9000], 42), Some(0x9000));
+-
+-      // Dropped client (strong == 1) with stale credential does not shadow a new sign-in.
+-      let mut dropped = client(&credential, 42, 0x5000);
+-      dropped[0] = 1;
+-      let kept = [dropped.as_ptr() as usize, new.as_ptr() as usize];
+-      assert_eq!(store_among(&kept, &[0x5000, 0x9000], 42), Some(0x9000));
++      let mut shown = client(&credential, 42);
++      let other = client(&credential, 42);
++      let at = shown.as_ptr() as usize;
++      let mut seen = Resolved {
++         client:   at,
++         accounts: vec![42, 43],
++         user:     Some(42),
++      };
++      assert_eq!(still_signed_in(&seen, at), Some(42));
++      assert_eq!(still_signed_in(&seen, other.as_ptr() as usize), None);
++      shown[4] = 43;
++      assert_eq!(still_signed_in(&seen, at), None);
++      seen.user = None;
++      assert_eq!(still_signed_in(&seen, at), None);
++   }
++
++   #[test]
++   fn the_account_in_front_is_the_one_the_window_shows() {
++      const OFFSET: usize = 0x20;
++      let credentials = [
++         std::sync::Arc::new("a-1".to_owned()),
++         std::sync::Arc::new("b-2".to_owned()),
++         std::sync::Arc::new("c-3".to_owned()),
++      ];
++      let clients = [
++         client(&credentials[0], 42),
++         client(&credentials[1], 43),
++         client(&credentials[2], 44),
++      ];
++      let kept = clients
++         .iter()
++         .map(|client| client.as_ptr() as usize)
++         .collect::<Vec<_>>();
++      let mut workspace = vec![0usize; 16];
++      let front = |workspace: &[usize]| {
++         match observed(workspace.as_ptr() as usize, OFFSET, &kept) {
++            Observed::Shown { client, .. } => account_of(kept[client], [42, 43, 44]),
++            _ => None,
++         }
++      };
++      assert_eq!(front(&workspace), None);
++      for (client, user) in [(1, 43), (0, 42), (2, 44), (1, 43)] {
++         workspace[OFFSET / 8] = kept[client];
++         assert_eq!(front(&workspace), Some(user));
++      }
++      let stray = client(&credentials[0], 42);
++      workspace[OFFSET / 8] = stray.as_ptr() as usize;
++      assert_eq!(front(&workspace), None);
++      workspace[OFFSET / 8] = kept[0];
++      workspace[OFFSET / 8 + 1] = kept[1];
++      assert_eq!(front(&workspace), Some(42));
++      assert!(observed(0, OFFSET, &kept) == Observed::Unreadable);
++      assert!(observed(8, OFFSET, &kept) == Observed::Unreadable);
++      assert!(observed(usize::MAX, OFFSET, &kept) == Observed::Unreadable);
++      assert!(observed(workspace.as_ptr() as usize, OFFSET, &[]) == Observed::Stray { kept: 0 });
++   }
++
++   type Locked = [usize; 8];
++
++   const fn locked() -> Locked {
++      [1, 1, 0, 0, 7, 7, 7, 7]
++   }
++
++   fn store_in(locked: &Locked) -> usize {
++      locked.as_ptr() as usize + 0x20
++   }
++
++   fn client_with(locked: &Locked) -> Vec<usize> {
++      let mut client = vec![0; STORE_SPAN / 8];
++      client[0x7E8 / 8] = locked.as_ptr() as usize;
++      client
++   }
++
++   #[test]
++   fn the_store_in_front_is_the_one_the_shown_client_keeps() {
++      for accounts in [2, 4] {
++         let locks = (0..accounts).map(|_| locked()).collect::<Vec<_>>();
++         let clients = locks.iter().map(client_with).collect::<Vec<_>>();
++         let kept = clients
++            .iter()
++            .map(|client| client.as_ptr() as usize)
++            .collect::<Vec<_>>();
++         let stores = locks.iter().map(store_in).collect::<Vec<_>>();
++         for front in 0..accounts {
++            for first in 0..accounts {
++               let order = (0..accounts)
++                  .map(|at| stores[(first + at) % accounts])
++                  .collect::<Vec<_>>();
++               for seen in 0..=accounts {
++                  let seen = &order[..seen];
++                  let found = front_store_of(kept[front], &kept, seen, true);
++                  if seen.contains(&stores[front]) {
++                     assert_eq!(found, FrontStore::Known(stores[front]));
++                  } else {
++                     assert!(matches!(found, FrontStore::Unknown(_)), "{found:?}");
++                  }
++               }
++            }
++            assert_eq!(holder(stores[front], &kept), Some(kept[front]));
++         }
++      }
++   }
++
++   #[test]
++   fn no_store_is_guessed_while_the_window_or_a_client_is_missing() {
++      let locks = [locked(), locked()];
++      let clients = [client_with(&locks[0]), client_with(&locks[1])];
++      let kept = [clients[0].as_ptr() as usize, clients[1].as_ptr() as usize];
++      let stores = [store_in(&locks[0]), store_in(&locks[1])];
++      let unknown = |shown, kept: &[usize], seen: &[usize], several| {
++         matches!(
++            front_store_of(shown, kept, seen, several),
++            FrontStore::Unknown(_)
++         )
++      };
++      assert!(unknown(0, &kept, &stores, true));
++      assert!(unknown(0, &kept, &stores[..1], false));
++      assert!(unknown(0, &kept[..1], &stores[..1], true));
++      assert!(unknown(0, &[], &stores[..1], true));
++      assert!(unknown(kept[1], &kept[..1], &stores, true));
++      assert!(unknown(kept[0], &kept, &stores[1..], true));
++      assert!(unknown(kept[0], &kept[..1], &stores[1..], true));
++      for kept in [&kept[..1], &[]] {
++         assert_eq!(
++            front_store_of(0, kept, &stores[..1], false),
++            FrontStore::Untracked
++         );
++      }
++   }
++
++   #[test]
++   fn a_new_sign_in_moves_on_to_its_own_store() {
++      let (old, new) = (locked(), locked());
++      let (first, second) = (client_with(&old), client_with(&new));
++      let kept = [first.as_ptr() as usize, second.as_ptr() as usize];
++      let seen = [store_in(&old), store_in(&new)];
++      assert_eq!(
++         front_store_of(kept[1], &kept, &seen, false),
++         FrontStore::Known(seen[1])
++      );
++   }
++
++   #[test]
++   fn only_a_live_lock_ahead_of_the_store_counts() {
++      let held = locked();
++      let client = client_with(&held);
++      let arc = client.as_ptr() as usize;
++      let store = store_in(&held);
++      assert!(keeps(arc, store));
++      assert!(!keeps(arc, store + 8));
++      assert!(!keeps(arc, store - 0x10));
++      assert_eq!(
++         holder(store, &[arc, arc]),
++         None,
++         "two clients name no owner"
++      );
++      let gone: Locked = [0, 1, 0, 0, 7, 7, 7, 7];
++      let client = client_with(&gone);
++      assert!(!keeps(client.as_ptr() as usize, store_in(&gone)));
++   }
++
++   #[test]
++   fn a_local_write_goes_to_the_shown_client_or_to_none() {
++      assert_eq!(front_of(2, &[1, 2]), Some(2));
++      assert_eq!(front_of(0, &[1]), Some(1));
++      assert_eq!(front_of(0, &[1, 2]), None);
++      assert_eq!(front_of(3, &[1, 2]), None);
++      assert_eq!(front_of(0, &[]), None);
++   }
++
++   #[test]
++   fn a_probe_names_offsets_and_never_an_account() {
++      const USER: usize = 0x0123_4567_89AB_CDEF;
++      let credential = std::sync::Arc::new("a-1".to_owned());
++      let inner = std::sync::Arc::as_ptr(&credential) as usize - 0x10;
++      let session = std::sync::Arc::new([0, inner, USER]);
++      let mut one = vec![0usize; PROBE_SPAN / 8];
++      one[3] = inner;
++      one[4] = USER;
++      one[9] = USER;
++      one[20] = std::sync::Arc::as_ptr(&session) as usize - 0x10;
++      let seen = probe(one.as_ptr() as usize, USER as u64);
++      assert!(seen.starts_with(r#"["0x20:*0", "0x48:00"], behind its pointers at ["#));
++      assert!(seen.contains(r#""0xa0>0x20:*"#));
++      assert_eq!(
++         probe(one.as_ptr() as usize, USER as u64 + 1),
++         "[], behind its pointers at []"
++      );
++      assert_ne!(tag(42), tag(43));
++      assert_eq!(tag(123_456_789_012_345_678).len(), 5);
++   }
++
++   #[test]
++   fn a_client_names_an_account_only_when_it_signs_in_as_just_that_one() {
++      let first = std::sync::Arc::new("a-1".to_owned());
++      let second = std::sync::Arc::new("b-2".to_owned());
++      let one = client(&first, 42);
++      let arc = one.as_ptr() as usize;
++      assert_eq!(account_of(arc, [42, 43]), Some(42));
++      assert_eq!(account_of(arc, [43, 42]), Some(42));
++      assert_eq!(account_of(arc, [43, 44]), None);
++      assert_eq!(account_of(arc, []), None);
++      let mut both = client(&first, 42);
++      both[7] = std::sync::Arc::as_ptr(&second) as usize - 0x10;
++      both[8] = 43;
++      let arc = both.as_ptr() as usize;
++      assert_eq!(account_of(arc, [42, 43]), None);
++      assert_eq!(account_of(arc, [42]), Some(42));
++      let mut bare = vec![0usize; SESSION_SPAN / 8];
++      bare[4] = 42;
++      assert_eq!(account_of(bare.as_ptr() as usize, [42]), None);
++      assert_eq!(account_of(8, [42]), None);
+    }
+ }
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index 9aeba354..a6dbb3e7 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -19,6 +19,7 @@ use std::{
+       self,
+       AssertUnwindSafe,
+    },
++   path::Path,
+    ptr,
+    slice,
+    str,
+@@ -1713,11 +1714,19 @@ fn front_session(
+    path: &str,
+    headers: Vec<(String, String)>,
+ ) -> Result<(String, Vec<(String, String)>), DiscordError> {
+-   // Discord's own record of the account switched to last, the one plugins
+-   // are told is in front, so a request never goes out as another account
+-   // than the last switch named.
+-   let front = phoenix_runtime::state()
+-      .and_then(|state| phoenix_runtime::store::front_account(&state.files_dir()));
++   let files = phoenix_runtime::state().map(phoenix_runtime::State::files_dir);
++   front_session_in(files.as_deref(), path, headers)
++}
++
++fn front_session_in(
++   files: Option<&Path>,
++   path: &str,
++   headers: Vec<(String, String)>,
++) -> Result<(String, Vec<(String, String)>), DiscordError> {
++   // The account the window shows, else Discord's own record of the account
++   // switched to last, the one plugins are told is in front, so a request
++   // never goes out as another account.
++   let front = files.and_then(phoenix_runtime::store::front_account);
+    // What the account's own clients sign in with, compared with each session
+    // Discord's requests carried and dropped when this returns.
+    let held = front
+@@ -1740,11 +1749,17 @@ fn front_session(
+          } else {
+             "Discord names no account in front"
+          };
+-         log::warn!("discord desktop: {why}, so plugin requests use the latest session");
++         log::warn!(
++            "discord desktop: {why}, so plugin requests go out only while one account is signed in"
++         );
+       });
+-      Account::Latest
++      Account::Sole
+    };
+-   session_request(account, path, headers)
++   let request = session_request(account, path, headers)?;
++   if held.is_none() && files.is_none_or(phoenix_runtime::store::several_accounts) {
++      return Err(DiscordError::NoFrontAccount);
++   }
++   Ok(request)
+ }
+ 
+ /// Sends `method path` as the account in front, through Discord's API transport.
+@@ -1865,6 +1880,43 @@ mod tests {
+       assert!(!writes_message("POST", "/science"));
+    }
+ 
++   #[test]
++   fn plugin_requests_never_guess_among_several_accounts() {
++      let observe = |credential: &str| {
++         let _ = phoenix_runtime::discord::observe_request(
++            "GET",
++            "https://discord.com/api/v9/users/@me",
++            &[("Authorization".to_owned(), credential.to_owned())],
++            &[],
++         );
++      };
++      let files = std::env::temp_dir().join(format!("phoenix-front-{}", std::process::id()));
++      let _ = std::fs::remove_dir_all(&files);
++      let cache = |id: &str| {
++         let dir = files.join("store").join(id);
++         std::fs::create_dir_all(&dir).unwrap();
++         std::fs::File::create(dir.join("cache.sqlite")).unwrap();
++      };
++      let refused = |files: Option<&Path>| {
++         matches!(
++            front_session_in(files, "/users/@me", Vec::new()),
++            Err(DiscordError::NoFrontAccount)
++         )
++      };
++      cache("1");
++      observe("a-1");
++      let (url, headers) = front_session_in(Some(&files), "/users/@me", Vec::new()).unwrap();
++      assert_eq!(url, "https://discord.com/api/v9/users/@me");
++      assert!(headers.iter().any(|(_, value)| value == "a-1"));
++      assert!(refused(None));
++      cache("2");
++      assert!(refused(Some(&files)));
++      std::fs::remove_dir_all(files.join("store").join("2")).unwrap();
++      observe("b-1");
++      assert!(refused(Some(&files)));
++      std::fs::remove_dir_all(&files).unwrap();
++   }
++
+    #[test]
+    fn rejects_relative_path_without_leading_slash() {
+       let err = send("GET", "users/@me", Vec::new(), Vec::new());
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 0c1cd825..ddac70f3 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -321,6 +321,7 @@ use phoenix_runtime::{
+       Request,
+       Response,
+    },
++   gateway::FrontStore,
+    permissions::{
+       Permission,
+       Permissions,
+@@ -1078,8 +1079,9 @@ impl Platform for Desktop {
+    }
+ 
+    fn front_account(&self) -> FrontAccount {
+-      // Discord's own record of the account switched to last, a file it
+-      // writes on every switch. Asking a client instead runs Discord's
++      // The account of the client the main window's workspace holds, read
++      // from memory Sunbird keeps, else Discord's own record of the account
++      // switched to last, a file. Asking a client instead runs Discord's
+       // command runner, which takes the store's lock and panics on a thread
+       // already holding it for write, as a plugin's gateway hook does.
+       let Some(state) = phoenix_runtime::state() else {
+@@ -1634,21 +1636,11 @@ impl Platform for Desktop {
+    }
+ 
+    fn here(&self) -> Here {
+-      #[derive(serde::Deserialize)]
+-      struct Me {
+-         id: String,
+-      }
+-
+       #[derive(serde::Deserialize)]
+       struct Selected {
+          channel_id: String,
+       }
+ 
+-      let Some(database) = phoenix_runtime::state()
+-         .and_then(|state| store::database(&state.files_dir()).ok())
+-      else {
+-         return Here::default();
+-      };
+       #[cfg(any(x86_desktop, arm64_desktop))]
+       let drawn = composer::input::drawn_channel();
+       #[cfg(not(any(x86_desktop, arm64_desktop)))]
+@@ -1908,6 +1900,10 @@ impl Platform for Desktop {
+       clients::note_store(store.addr());
+    }
+ 
++   fn in_front(&self, store: *mut c_void) -> bool {
++      clients::in_front(store.addr())
++   }
++
+    fn deliver(&self, event: &str, data: &str, expires: Instant) {
+       gateway_send::inject_raw(event, data, expires);
+    }
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index d716c00f..ac37a84b 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -3881,6 +3881,7 @@ unsafe extern "C" fn overlay_render_detour(
+       unsafe {
+          crate::redraw::observe_app(app);
+          crate::read_state::observe_workspace(cx);
++         crate::clients::observe_workspace(cx);
+       }
+       app
+    };
+diff --git a/crates/runtime-desktop/src/ready.rs b/crates/runtime-desktop/src/ready.rs
+index 7ee86e1f..a3e06e4c 100644
+--- a/crates/runtime-desktop/src/ready.rs
++++ b/crates/runtime-desktop/src/ready.rs
+@@ -14,6 +14,11 @@
+ 
+ use std::{
+    cell::Cell,
++   collections::VecDeque,
++   hash::{
++      DefaultHasher,
++      Hasher as _,
++   },
+    sync::{
+       Mutex,
+       OnceLock,
+@@ -35,20 +40,18 @@ type SourceFn = unsafe fn(*const u8) -> (*const u8, usize);
+ /// Largest READY rewritten. Above it Phoenix streams READY in entries, which
+ /// no rewrite has been tried on.
+ const TEXT_MAX: usize = 2 * 1024 * 1024;
+-/// How many rewritten READYs stay alive, so a hydration of the previous one
+-/// still reading its JSON never reads freed memory.
+-const KEPT: usize = 2;
++const KEPT_MAX: usize = 64 * 1024 * 1024;
++const SEEN_MOST: usize = 16;
+ /// Bytes of each end of a READY's original text kept to recognize its frame.
+ const ENDS: usize = 64;
+ 
+ static HANDLER: OnceLock<HandlerFn> = OnceLock::new();
+ static SUPPLEMENTAL: OnceLock<SupplementalFn> = OnceLock::new();
+ static SOURCE: OnceLock<SourceFn> = OnceLock::new();
+-/// The last rewritten READYs, newest last.
+-static REWRITTEN: Mutex<Vec<Rewrite>> = Mutex::new(Vec::new());
+-/// The last READY text plugin hooks saw, so the handler's later reads of the
++static REWRITTEN: Mutex<Kept> = Mutex::new(Kept::new());
++/// The last READY texts plugin hooks saw, so the handler's later reads of the
+ /// same frame don't run them again when they kept it as it was.
+-static SEEN: Mutex<Option<Text>> = Mutex::new(None);
++static SEEN: Mutex<VecDeque<Text>> = Mutex::new(VecDeque::new());
+ 
+ thread_local! {
+    /// Whether this thread is inside the READY handler, whose frame reads are
+@@ -56,35 +59,104 @@ thread_local! {
+    static IN_HANDLER: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+-/// A frame's original text, by address, length and ends.
++/// A frame's original text, by address, length, ends and hash.
+ #[derive(PartialEq, Eq)]
+ struct Text {
+    at:   (usize, usize),
+-   /// The text's ends, so a later frame that reuses its buffer at the same
+-   /// length is not taken for it.
+    ends: Vec<u8>,
++   hash: u64,
+ }
+ 
+ impl Text {
+    fn of(text: &[u8]) -> Self {
+-      let ends = if text.len() <= 2 * ENDS {
++      Self {
++         at:   (text.as_ptr() as usize, text.len()),
++         ends: Self::ends(text),
++         hash: Self::hash(text),
++      }
++   }
++
++   fn ends(text: &[u8]) -> Vec<u8> {
++      if text.len() <= 2 * ENDS {
+          text.to_vec()
+       } else {
+          [&text[..ENDS], &text[text.len() - ENDS..]].concat()
+-      };
+-      Self {
+-         at: (text.as_ptr() as usize, text.len()),
+-         ends,
+       }
+    }
++
++   fn hash(text: &[u8]) -> u64 {
++      let mut hasher = DefaultHasher::new();
++      hasher.write(text);
++      hasher.finish()
++   }
++
++   fn is(&self, text: &[u8], whole: bool) -> bool {
++      self.at == (text.as_ptr() as usize, text.len())
++         && self.ends == Self::ends(text)
++         && (!whole || self.hash == Self::hash(text))
++   }
+ }
+ 
+-/// A READY's rewritten JSON and the original text its frame still holds.
++/// A READY's rewritten JSON and the original text its frame holds.
+ struct Rewrite {
+    from: Text,
+    json: String,
+ }
+ 
++struct Kept {
++   all:   Vec<Rewrite>,
++   bytes: usize,
++}
++
++impl Kept {
++   const fn new() -> Self {
++      Self {
++         all:   Vec::new(),
++         bytes: 0,
++      }
++   }
++
++   const fn full(&self) -> bool {
++      self.bytes >= KEPT_MAX
++   }
++
++   fn add(&mut self, from: Text, json: String) -> (*const u8, usize) {
++      let at = (json.as_ptr(), json.len());
++      self.bytes += json.len();
++      self.all.push(Rewrite { from, json });
++      at
++   }
++
++   fn replaced_by(&mut self, text: &[u8]) {
++      let at = text.as_ptr() as usize;
++      for rewrite in &mut self.all {
++         if rewrite.from.at.0 == at {
++            rewrite.from.at = (0, 0);
++         }
++      }
++   }
++
++   fn find(&self, text: &[u8], whole: bool) -> Option<(*const u8, usize)> {
++      self
++         .all
++         .iter()
++         .rev()
++         .find(|rewrite| rewrite.from.is(text, whole))
++         .map(|rewrite| (rewrite.json.as_ptr(), rewrite.json.len()))
++   }
++}
++
++fn unseen(seen: &mut VecDeque<Text>, text: &[u8]) -> bool {
++   if seen.iter().any(|known| known.is(text, true)) {
++      return false;
++   }
++   if seen.len() == SEEN_MOST {
++      seen.pop_front();
++   }
++   seen.push_back(Text::of(text));
++   true
++}
++
+ /// Hooks the session's READY handler and the frame text accessor it reads
+ /// READY through from [`crate::prepare`], once the registry is read and before
+ /// Discord's threads run.
+@@ -132,18 +204,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+ 
+ /// The JSON standing in for the frame text at `ptr`, if it was rewritten.
+ fn swapped(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+-   REWRITTEN
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .iter()
+-      .rev()
+-      .find(|rewrite| {
+-         // SAFETY: Phoenix's accessor just returned this text from a live
+-         // frame.
+-         rewrite.from.at == (ptr as usize, len)
+-            && rewrite.from == Text::of(unsafe { std::slice::from_raw_parts(ptr, len) })
+-      })
+-      .map(|rewrite| (rewrite.json.as_ptr(), rewrite.json.len()))
++   let kept = REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
++   if ptr.is_null() || kept.all.is_empty() {
++      return None;
++   }
++   // SAFETY: Phoenix's accessor just returned this text from a live frame.
++   kept.find(
++      unsafe { std::slice::from_raw_parts(ptr, len) },
++      IN_HANDLER.get(),
++   )
+ }
+ 
+ /// Runs plugin hooks on READY's text at `ptr` once, and keeps their JSON for
+@@ -155,29 +224,31 @@ fn rewrite(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    }
+    // SAFETY: Phoenix's accessor just returned this text from a live frame.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+-   let text = Text::of(bytes);
+-   {
+-      let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+-      if seen.as_ref() == Some(&text) {
+-         return None;
+-      }
+-      *seen = Some(Text::of(bytes));
++   if !unseen(
++      &mut SEEN.lock().unwrap_or_else(PoisonError::into_inner),
++      bytes,
++   ) {
++      return None;
+    }
++   let full = {
++      let mut kept = REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
++      kept.replaced_by(bytes);
++      kept.full()
++   };
+    let original = std::str::from_utf8(bytes).ok()?;
+-   if len > TEXT_MAX {
++   if len > TEXT_MAX || full {
+       log::warn!("ready: READY of {} KB passes unrewritten", len / 1024);
+       gateway::observe(event, original);
+       return None;
+    }
+    let json = gateway::intercept(event, original)?;
+    log::info!("ready: READY rewritten ({} KB)", len / 1024);
+-   let at = (json.as_ptr(), json.len());
+-   let mut kept = REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+-   kept.push(Rewrite { from: text, json });
+-   let stale = kept.len().saturating_sub(KEPT);
+-   kept.drain(..stale);
+-   drop(kept);
+-   Some(at)
++   Some(
++      REWRITTEN
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .add(Text::of(bytes), json),
++   )
+ }
+ 
+ extern "C" fn handler_ready(out: *mut u8, this: usize, cx: usize, rest: usize) -> *mut u8 {
+@@ -246,3 +317,73 @@ extern "C" fn supplemental_parse(out: *mut u8, ptr: *const u8, len: usize) -> *m
+    // SAFETY: the trampoline runs the original parse with Phoenix's arguments.
+    unsafe { original(out, ptr, len) }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn read((ptr, len): (*const u8, usize)) -> String {
++      // SAFETY: `Kept` frees nothing while the test holds it.
++      String::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()).unwrap()
++   }
++
++   #[test]
++   fn every_account_keeps_its_rewritten_ready() {
++      let frames = (0..6)
++         .map(|account| format!("{{\"user\":{account}}}{}", " ".repeat(300)))
++         .collect::<Vec<_>>();
++      let mut kept = Kept::new();
++      let handed = frames
++         .iter()
++         .enumerate()
++         .map(|(account, frame)| {
++            kept.add(Text::of(frame.as_bytes()), format!("rewritten {account}"))
++         })
++         .collect::<Vec<_>>();
++      for (account, (frame, handed)) in frames.iter().zip(handed).enumerate() {
++         assert_eq!(read(handed), format!("rewritten {account}"));
++         for whole in [true, false] {
++            assert_eq!(kept.find(frame.as_bytes(), whole), Some(handed));
++         }
++      }
++   }
++
++   #[test]
++   fn a_frame_in_an_older_ones_buffer_is_not_taken_for_it() {
++      let mut buffer = vec![b' '; 1000];
++      let mut kept = Kept::new();
++      let mut seen = VecDeque::new();
++      assert!(unseen(&mut seen, &buffer));
++      let first = kept.add(Text::of(&buffer), "first".to_owned());
++      assert!(!unseen(&mut seen, &buffer));
++
++      buffer[500] = b'x';
++      assert_eq!(kept.find(&buffer, true), None);
++      assert!(unseen(&mut seen, &buffer));
++      kept.replaced_by(&buffer);
++      assert_eq!(kept.find(&buffer, false), None);
++      let second = kept.add(Text::of(&buffer), "second".to_owned());
++      for whole in [true, false] {
++         assert_eq!(kept.find(&buffer, whole), Some(second));
++      }
++      assert_eq!(read(first), "first");
++   }
++
++   #[test]
++   fn seen_and_kept_readys_are_bounded() {
++      let frames = (0..=SEEN_MOST).map(|at| at.to_string()).collect::<Vec<_>>();
++      let mut seen = VecDeque::new();
++      assert!(
++         frames
++            .iter()
++            .all(|frame| unseen(&mut seen, frame.as_bytes()))
++      );
++      assert_eq!(seen.len(), SEEN_MOST);
++
++      let mut kept = Kept::new();
++      assert!(!kept.full());
++      kept.bytes = KEPT_MAX - 1;
++      kept.add(Text::of(b"frame"), "{}".to_owned());
++      assert!(kept.full());
++   }
++}
+diff --git a/crates/runtime/src/account.rs b/crates/runtime/src/account.rs
+index ad5fe1b1..2d691295 100644
+--- a/crates/runtime/src/account.rs
++++ b/crates/runtime/src/account.rs
+@@ -58,6 +58,7 @@ struct State {
+    candidate: Option<(u64, u64)>,
+    /// Switches not yet told to plugins, oldest first.
+    switched:  VecDeque<u64>,
++   missed:    bool,
+    /// A check of the platform's front account is due.
+    check:     bool,
+    /// A pool thread is working through `check` and `switched`.
+@@ -70,6 +71,7 @@ impl State {
+          front:     None,
+          candidate: None,
+          switched:  VecDeque::new(),
++         missed:    false,
+          check:     false,
+          running:   false,
+       }
+@@ -77,8 +79,9 @@ impl State {
+ 
+    /// Takes one reading of who is in front at `now`, queueing a switch once a
+    /// new account held for [`SETTLE`]. The first account read is where
+-   /// plugins started, not a switch. Returns whether a new account waits to
+-   /// settle, so the caller reads again.
++   /// plugins started, not a switch, unless one asked before and got none.
++   /// Returns whether a new account waits to settle, so the caller reads
++   /// again.
+    fn read(&mut self, reading: FrontAccount, now: u64) -> bool {
+       let FrontAccount::User(user) = reading else {
+          // Not knowing who is in front says nothing about a switch, and
+@@ -86,36 +89,38 @@ impl State {
+          self.candidate = None;
+          return false;
+       };
+-      match self.front {
+-         None => {
++      if self.front.is_none_or(|front| front == user) {
++         self.front = Some(user);
++         self.candidate = None;
++         if std::mem::take(&mut self.missed) {
++            self.switched.push_back(user);
++         }
++         return false;
++      }
++      match self.candidate {
++         Some((seen, since)) if seen == user => {
++            if now.saturating_sub(since) < millis(SETTLE) {
++               return true;
++            }
+             self.front = Some(user);
+             self.candidate = None;
++            self.missed = false;
++            self.switched.push_back(user);
+             false
+          },
+-         Some(front) if front == user => {
+-            self.candidate = None;
+-            false
+-         },
+-         Some(_) => {
+-            match self.candidate {
+-               Some((seen, since)) if seen == user => {
+-                  if now.saturating_sub(since) < millis(SETTLE) {
+-                     return true;
+-                  }
+-                  self.front = Some(user);
+-                  self.candidate = None;
+-                  self.switched.push_back(user);
+-                  false
+-               },
+-               _ => {
+-                  self.candidate = Some((user, now));
+-                  true
+-               },
+-            }
++         _ => {
++            self.candidate = Some((user, now));
++            true
+          },
+       }
+    }
+ 
++   fn miss(&mut self, reading: FrontAccount) {
++      if self.front.is_none() || !matches!(reading, FrontAccount::User(_)) {
++         self.missed = true;
++      }
++   }
++
+    /// The worker's next job, or `None` once it stops.
+    fn next(&mut self) -> Option<Job> {
+       if std::mem::take(&mut self.check) {
+@@ -168,7 +173,16 @@ pub fn current_user() -> Option<u64> {
+       });
+       return Some(user);
+    }
+-   crate::store::current_user(&crate::state()?.files_dir())
++   let stored = crate::store::current_user(&crate::state()?.files_dir());
++   if stored.is_none() {
++      miss();
++   }
++   stored
++}
++
++pub fn miss() {
++   let reading = front_account();
++   state().miss(reading);
+ }
+ 
+ /// Asks the platform who is in front again, at most once per [`GAP`], for
+@@ -187,6 +201,11 @@ pub fn nudge() {
+    }
+ }
+ 
++pub fn window_changed() {
++   crate::streamer::forget();
++   nudge_now();
++}
++
+ /// Asks the platform who is in front again, for paths that run when the
+ /// account on screen may just have changed.
+ pub fn nudge_now() {
+@@ -255,7 +274,8 @@ fn work(mut running: Running) {
+ 
+ fn tell(user: u64) {
+    crate::gateway::account_switched(user);
+-   log::info!("account: another signed-in account came to the front");
++   log::info!("account: told plugins which account is in front");
++   crate::streamer::forget();
+    if let Some(host) = crate::wasm::host() {
+       host.account_switched(user);
+    }
+@@ -296,6 +316,41 @@ mod tests {
+       assert_eq!(run(&startup), Vec::<u64>::new());
+    }
+ 
++   #[test]
++   fn an_account_asked_for_too_early_is_told_once() {
++      let mut state = State::new();
++      state.read(FrontAccount::Untracked, 1);
++      state.missed = true;
++      state.read(FrontAccount::Untracked, 2);
++      assert!(state.switched.is_empty());
++      state.read(user(1), 3);
++      state.read(user(1), 4);
++      assert_eq!(state.switched, [1]);
++
++      state.missed = true;
++      state.read(user(2), 10);
++      state.read(user(2), 10 + SETTLED);
++      state.read(user(2), 20 + SETTLED);
++      assert_eq!(state.switched, [1, 2]);
++   }
++
++   #[test]
++   fn a_named_account_without_a_cache_is_not_told_again() {
++      let mut state = State::new();
++      state.miss(user(1));
++      state.read(user(1), 1);
++      assert_eq!(state.switched, [1]);
++      for at in 2..9 {
++         state.miss(user(1));
++         state.read(user(1), at);
++      }
++      assert_eq!(state.switched, [1]);
++
++      state.miss(FrontAccount::Untracked);
++      state.read(user(1), 9);
++      assert_eq!(state.switched, [1, 1], "nobody was named in between");
++   }
++
+    #[test]
+    fn a_new_account_counts_once_it_stayed_in_front() {
+       assert_eq!(
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index c3efa6a4..2efd4fd8 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -55,6 +55,8 @@ pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(600);
+ pub enum DiscordError {
+    #[error("Phoenix has not made an API request as this account yet, so there is no session")]
+    NoSession,
++   #[error("several accounts are signed in and Discord names none in front")]
++   NoFrontAccount,
+    #[error("{path}: not a path under the API base")]
+    Path { path: String },
+    #[error("Phoenix's bridge is not up yet")]
+@@ -593,8 +595,9 @@ const MAX_SESSIONS: usize = 16;
+ #[derive(Clone, Copy)]
+ pub enum Account<'a> {
+    /// The one Discord's latest request carried, on a platform that signs one
+-   /// account in at a time or can't tell which is in front.
++   /// account in at a time.
+    Latest,
++   Sole,
+    /// The one whose credential this says its account's client holds, and
+    /// never another account's. Desktop signs several accounts in at once, and
+    /// every client's requests pass the same transport, so a request carries
+@@ -641,6 +644,12 @@ impl Sessions {
+    fn of(&self, account: Account<'_>) -> Option<&Session> {
+       match account {
+          Account::Latest => self.latest(),
++         Account::Sole => {
++            match self.list.as_slice() {
++               [only] => Some(only),
++               _ => None,
++            }
++         },
+          Account::Holding(holds) => {
+             self
+                .list
+@@ -1079,12 +1088,15 @@ pub fn session_request(
+    let Session {
+       base,
+       headers: mut merged,
+-   } = SESSIONS
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .of(account)
+-      .cloned()
+-      .ok_or(DiscordError::NoSession)?;
++   } = {
++      let sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
++      sessions.of(account).cloned().ok_or_else(|| {
++         match account {
++            Account::Sole if sessions.list.len() > 1 => DiscordError::NoFrontAccount,
++            _ => DiscordError::NoSession,
++         }
++      })?
++   };
+    merged.retain(|(name, _)| {
+       !headers
+          .iter()
+@@ -1496,6 +1508,18 @@ mod tests {
+       assert_eq!(credential(sessions.of(Account::Latest)), Some("b-1"));
+    }
+ 
++   #[test]
++   fn the_sole_session_is_none_once_several_accounts_sign_in() {
++      assert!(Sessions::default().of(Account::Sole).is_none());
++      let sessions = sessions(&["a-1"]);
++      assert_eq!(
++         credential(sessions.lock().unwrap().of(Account::Sole)),
++         Some("a-1")
++      );
++      sessions.lock().unwrap().record(BASE, headers("b-1"));
++      assert!(sessions.lock().unwrap().of(Account::Sole).is_none());
++   }
++
+    #[test]
+    fn an_account_without_a_session_never_borrows_another() {
+       let sessions = sessions(&["b-1"]);
+diff --git a/crates/runtime/src/favorites.rs b/crates/runtime/src/favorites.rs
+index cf565259..30137cb9 100644
+--- a/crates/runtime/src/favorites.rs
++++ b/crates/runtime/src/favorites.rs
+@@ -42,7 +42,8 @@ pub fn favorite_gifs() -> Result<Vec<FavoriteGif>, FavoritesError> {
+       .discord("GET", "/users/@me/settings-proto/2", Vec::new(), Vec::new())
+       .map_err(|err| {
+          match err {
+-            crate::discord::DiscordError::NoSession => FavoritesError::NoSession,
++            crate::discord::DiscordError::NoSession
++            | crate::discord::DiscordError::NoFrontAccount => FavoritesError::NoSession,
+             _ => FavoritesError::Network,
+          }
+       })?;
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 06ec9119..f25a69f7 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -13,6 +13,8 @@ use std::{
+       Mutex,
+       OnceLock,
+       PoisonError,
++      RwLock,
++      RwLockReadGuard,
+       Weak,
+       atomic::{
+          AtomicBool,
+@@ -148,14 +150,14 @@ const _: () = assert!(QUEUE_TTL.as_secs() > DELIVER_WINDOW.as_secs() + 30);
+ 
+ /// Store addresses never cross the plugin boundary. Desktop keeps its clients
+ /// alive, so an index stays valid for the lifetime of the process.
+-static STORES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++static STORE_IDS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+ 
+ pub(crate) fn handling_store() -> Option<usize> {
+    Some(HANDLING.get()?.store.addr())
+ }
+ 
+ pub(crate) fn store_id(store: usize) -> u64 {
+-   let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
++   let mut stores = STORE_IDS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(at) = stores.iter().position(|&known| known == store) {
+       return at as u64;
+    }
+@@ -190,6 +192,7 @@ struct Queued {
+    event:    EventId,
+    data:     String,
+    at:       Instant,
++   store:    Option<usize>,
+    /// The stores it already ran on.
+    done:     Vec<usize>,
+    /// The stores whose injected frame for this entry already reached
+@@ -525,6 +528,12 @@ struct Handling {
+    ctx:   *mut c_void,
+ }
+ 
++pub(crate) fn for_front() -> bool {
++   HANDLING.get().is_none_or(|handling| {
++      crate::platform().is_none_or(|platform| platform.in_front(handling.store))
++   })
++}
++
+ /// Points every registry entry at `detour`.
+ ///
+ /// Phoenix looks handlers up in the registry on each dispatch, so a pointer
+@@ -714,21 +723,119 @@ pub fn listened(event: EventId) -> bool {
+       .is_some_and(|gateway| gateway.hooked[event.index()].load(Ordering::Acquire) != 0)
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FrontStore {
++   Known(usize),
++   Unknown(&'static str),
++   Untracked,
++}
++
++struct Stores(RwLock<Vec<usize>>);
++
++impl Stores {
++   const fn new() -> Self {
++      Self(RwLock::new(Vec::new()))
++   }
++
++   fn saw(&self, store: usize) {
++      if self.seen().contains(&store) {
++         return;
++      }
++      let mut seen = self.0.write().unwrap_or_else(PoisonError::into_inner);
++      if !seen.contains(&store) {
++         seen.push(store);
++      }
++   }
++
++   fn seen(&self) -> RwLockReadGuard<'_, Vec<usize>> {
++      self.0.read().unwrap_or_else(PoisonError::into_inner)
++   }
++   fn front(
++      &self,
++      platform: impl FnOnce(&[usize]) -> FrontStore,
++      signed_in: impl FnOnce() -> Option<usize>,
++   ) -> Result<usize, &'static str> {
++      let seen = self.seen().clone();
++      match (platform(&seen), &seen[..]) {
++         (FrontStore::Known(store), _) | (FrontStore::Untracked, &[store]) => Ok(store),
++         (FrontStore::Unknown(why), _) => Err(why),
++         (FrontStore::Untracked, []) => Err("no event came yet"),
++         (FrontStore::Untracked, _) => signed_in().ok_or("its sign-in was not seen"),
++      }
++}
++
++static STORES: Stores = Stores::new();
++static STORE_MISSED: AtomicBool = AtomicBool::new(false);
++
+ /// Runs `data` through Phoenix's own handler for `event`, once in each
+ /// signed-in account's store, right away where the platform can inject it.
+ pub fn enqueue(event: EventId, data: String) {
+    enqueue_for(event, data, None);
+ }
+ 
++fn front_store() -> Result<usize, &'static str> {
++   STORES.front(
++      |seen| crate::platform().map_or(FrontStore::Untracked, |platform| platform.front_store(seen)),
++      || crate::vouches::store_of(crate::account::current_user()?),
++   )
++}
++
++pub(crate) fn one_account() -> bool {
++   STORES.seen().len() == 1 && front_store().is_ok()
++}
++
++#[must_use]
++pub fn enqueue_one_account(event: EventId, data: String) -> bool {
++   match front_store() {
++      Ok(store) => {
++         STORE_MISSED.store(false, Ordering::Relaxed);
++         queue(event, data, None, Some(store), None);
++         true
++      },
++      Err(why) => {
++         if !STORE_MISSED.swap(true, Ordering::Relaxed) {
++            log::warn!(
++               "gateway: the open account's store is not known yet, {why}, {} stores seen",
++               STORES.seen().len()
++            );
++         }
++         look_for_stores(event, &data);
++         false
++      },
++   }
++}
++
++#[must_use]
++pub(crate) fn enqueue_in_front(event: EventId, data: String) -> bool {
++   if let Ok(store) = front_store() {
++      queue(event, data, None, Some(store), None);
++      return true;
++   }
++   let several = crate::state()
++      .is_some_and(|state| crate::store::several_accounts(&state.files_dir()));
++   let target = crate::account::current_user().filter(|_| several).map(|front| {
++      Destination {
++         front,
++         store: None,
++         behind: true,
++      }
++   });
++   if several && target.is_none() {
++      return false;
++   }
++   enqueue_for(event, data, target);
++   true
++}
++
+ pub(crate) fn enqueue_for(event: EventId, data: String, target: Option<Destination>) {
+-   queue(event, data, target, None);
++   queue(event, data, target, None, None);
+ }
+ 
+ /// [`enqueue`], answered as soon as any store takes it, or after the
+ /// queue deadline once all running handlers have answered.
+ pub fn apply(event: EventId, data: String) -> (u64, oneshot::Receiver<Applied>) {
+    let (tx, rx) = oneshot::channel();
+-   let id = queue(event, data, None, Some(tx));
++   let id = queue(event, data, None, None, Some(tx));
+    (id, rx)
+ }
+ 
+@@ -752,16 +859,13 @@ fn queue(
+    event: EventId,
+    data: String,
+    target: Option<Destination>,
++   store: Option<usize>,
+    watcher: Option<oneshot::Sender<Applied>>,
+ ) -> u64 {
+    let id = NEXT_QUEUED_ID.fetch_add(1, Ordering::Relaxed);
+-   let delivery = GATEWAY
+-      .get()
+-      .map(|gateway| gateway.registry.entry(event).name.as_str())
+-      .zip(crate::platform())
+-      // Every socket gets the wake-up. Keep scoped content inside the queue
+-      // until the reducer tells us which store received it.
+-      .zip(mark(id, if target.is_some() { "{}" } else { &data }));
++   // Every socket gets the wake-up. Keep scoped content inside the queue until
++   // the reducer tells us which store received it.
++   let frame = mark(id, if target.is_some() { "{}" } else { &data });
+    let at = Instant::now();
+    let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+    queue.push(Queued {
+@@ -770,6 +874,7 @@ fn queue(
+       event,
+       data,
+       at,
++      store,
+       done: Vec::new(),
+       mirrored: Vec::new(),
+       watcher: watcher.map(watch),
+@@ -777,12 +882,25 @@ fn queue(
+    // Under the lock, so a flush racing this cannot clear it afterwards.
+    QUEUED.store(true, Ordering::Release);
+    drop(queue);
+-   if let Some(((name, platform), marked)) = delivery {
+-      platform.deliver(name, &marked, at + DELIVER_WINDOW);
++   if let Some(frame) = frame {
++      deliver(event, &frame, at);
+    }
+    id
+ }
+ 
++fn deliver(event: EventId, frame: &str, at: Instant) {
++   if let Some((gateway, platform)) = GATEWAY.get().zip(crate::platform()) {
++      let name = &gateway.registry.entry(event).name;
++      platform.deliver(name, frame, at + DELIVER_WINDOW);
++   }
++}
++
++fn look_for_stores(event: EventId, data: &str) {
++   if let Some(frame) = mark(NEXT_QUEUED_ID.fetch_add(1, Ordering::Relaxed), data) {
++      deliver(event, &frame, Instant::now());
++   }
++}
++
+ /// A queued preview must not survive a switch away and back on an idle gateway.
+ /// Its removal does, to its own account's store.
+ pub(crate) fn account_switched(user: u64) {
+@@ -864,7 +982,9 @@ fn drain_for(
+          if !accepts(queued) {
+             return (Arrival::Spent, Vec::new());
+          }
+-         let spent = queued.mirrored.contains(&store) || queued.done.contains(&store);
++         let spent = queued.mirrored.contains(&store)
++            || queued.done.contains(&store)
++            || queued.store.is_some_and(|only| only != store);
+          queued.mirrored.push(store);
+          if spent {
+             return (Arrival::Spent, Vec::new());
+@@ -880,7 +1000,11 @@ fn drain_for(
+ 
+    let due = queue[..flush_len]
+       .iter_mut()
+-      .filter(|queued| accepts(queued) && !queued.done.contains(&store))
++      .filter(|queued| {
++         accepts(queued)
++            && !queued.done.contains(&store)
++            && queued.store.is_none_or(|only| only == store)
++      })
+       .map(|queued| queued.claim(store))
+       .collect();
+ 
+@@ -1092,9 +1216,12 @@ unsafe fn run_detour(
+       .expect("slots point here only after GATEWAY is set");
+    // SAFETY: the host passes a live event for the duration of the call.
+    let event = unsafe { &*event };
+-   if let Some(platform) = crate::platform() {
+-      platform.gateway(store);
+-   }
++   crate::guard!("gateway: the platform's events", (), {
++      if let Some(platform) = crate::platform() {
++         platform.gateway(store);
++      }
++      STORES.saw(store.addr());
++   });
+    // SAFETY: name is a borrowed string that outlives the call.
+    let name = unsafe { text(event.name) };
+    // SAFETY: data is a borrowed string that outlives the call.
+@@ -1147,7 +1274,7 @@ unsafe fn run_detour(
+       },
+       Arrival::Other => {},
+    }
+-   trace(name, data());
++   trace(name, incoming.map(|(_, data)| data));
+    match (name, data()) {
+       ("READY_SUPPLEMENTAL", Some(json)) => crate::presence::ready_supplemental(json),
+       ("PRESENCE_UPDATE", Some(json)) => crate::presence::presence_update(json),
+@@ -1182,7 +1309,11 @@ unsafe fn run_detour(
+       Before::Replace(json) => (replace(json, true), json.as_str()),
+    };
+    if let (Before::Replace(json), "MESSAGE_CREATE" | "MESSAGE_UPDATE") = (&before, name) {
+-      remember_original(original_data, json);
++      crate::guard!(
++         "gateway: changed messages",
++         (),
++         remember_original(original_data, json)
++      );
+    }
+    after_all(state, owners, id, name, data, result.is(gateway.ok), parsed);
+    HANDLING.set(None);
+@@ -1282,6 +1413,7 @@ mod tests {
+          event,
+          data: data.to_owned(),
+          at,
++         store: None,
+          done: Vec::new(),
+          mirrored: Vec::new(),
+          watcher: None,
+@@ -1452,49 +1584,73 @@ mod tests {
+    }
+ 
+    #[test]
+-   fn a_preview_and_its_removal_reach_only_the_store_their_account_runs_on() {
+-      let (delete, create) = event_ids();
++   fn event_for_one_store_never_runs_on_another() {
++      let (_, create) = event_ids();
+       let now = Instant::now();
+-      let scoped = |id, event, behind| {
+-         Queued {
+-            target: Some(Destination {
+-               front: 7,
+-               store: None,
+-               behind,
+-            }),
+-            ..queued(id, event, "preview", now)
+-         }
+-      };
+-      // Account 7 runs on store 10 and account 8 on store 20.
+-      let drain = |queue: &mut Vec<Queued>, incoming: Option<(EventId, &str)>, store, front| {
+-         drain_for(
+-            queue,
+-            incoming,
+-            store,
+-            now,
+-            || Some(front),
+-            |user| [(7, 10), (8, 20)].contains(&(user, store)),
+-         )
+-      };
+-      let frame = mark(1, "{}").unwrap();
+-      let incoming = Some((create, frame.as_str()));
++      let frame = mark(1, r#"{"id":"1"}"#).unwrap();
++      let mut queue = vec![Queued {
++         store: Some(10),
++         ..queued(1, create, r#"{"id":"1"}"#, now)
++      }];
+ 
+-      let mut queue = vec![scoped(1, create, false)];
+-      let (arrival, due) = drain(&mut queue, incoming, 20, 7);
++      let (arrival, due) = drain_queue(&mut queue, None, 20, now);
++      assert!(matches!(arrival, Arrival::Other));
++      assert!(due.is_empty());
++      let (arrival, due) = drain_queue(&mut queue, Some((create, &frame)), 20, now);
+       assert!(matches!(arrival, Arrival::Spent));
+       assert!(due.is_empty());
+-      assert!(drain(&mut queue, None, 20, 7).1.is_empty());
+-      let (arrival, _) = drain(&mut queue, incoming, 10, 7);
+-      assert!(matches!(arrival, Arrival::Queued(delivery, true) if delivery.data == "preview"));
+ 
+-      // With 8 in front, 7 gets no late preview and still loses its last one.
+-      let mut queue = vec![scoped(2, create, false), scoped(3, delete, true)];
+-      assert!(drain(&mut queue, None, 20, 8).1.is_empty());
+-      let (_, due) = drain(&mut queue, None, 10, 8);
+-      assert!(matches!(due.as_slice(), [delivery] if delivery.event == delete));
++      let (arrival, due) = drain_queue(&mut queue, None, 10, now);
++      assert!(matches!(arrival, Arrival::Other));
++      assert_eq!(due.len(), 1);
++      assert!(due[0].event == create && due[0].data == r#"{"id":"1"}"#);
+    }
+ 
+    #[test]
++   fn the_only_store_stands_in_until_a_second_one_shows() {
++      let stores = Stores::new();
++      let untracked = || stores.front(|_| FrontStore::Untracked, || None).ok();
++      assert_eq!(untracked(), None);
++
++      stores.saw(10);
++      stores.saw(10);
++      assert_eq!(untracked(), Some(10));
++
++      stores.saw(20);
++      stores.saw(10);
++      assert_eq!(*stores.seen(), [10, 20]);
++      assert_eq!(untracked(), None);
++      assert_eq!(stores.front(|_| FrontStore::Untracked, || Some(20)), Ok(20));
++   }
++
++   #[test]
++   fn the_only_store_so_far_is_not_taken_for_the_one_in_front() {
++      let front = |seen: &[usize]| {
++         if seen.contains(&40) {
++            FrontStore::Known(40)
++         } else {
++            FrontStore::Unknown("not yet")
++         }
++      };
++      for store in [10, 20, 30] {
++         stores.saw(store);
++         assert_eq!(stores.front(front, || Some(store)), Err("not yet"));
++      }
++      stores.saw(40);
++      assert_eq!(stores.front(front, || Some(10)), Ok(40));
++   }
++   #[test]
++   fn a_frame_that_looks_for_stores_runs_nowhere() {
++      let (_, create) = event_ids();
++      let now = Instant::now();
++      let frame = mark(9, r#"{"id":"1"}"#).unwrap();
++      let mut queue = vec![queued(1, create, r#"{"id":"1"}"#, now)];
++      for store in [10, 20, 30, 40] {
++         let (arrival, due) = drain_queue(&mut queue, Some((create, &frame)), store, now);
++         assert!(matches!(arrival, Arrival::Spent));
++         assert!(due.is_empty());
++      }
++      assert_eq!(queue[0].done, Vec::<usize>::new());
+    fn frame_after_a_flush_or_expiry_is_spent() {
+       let (delete, create) = event_ids();
+       let now = Instant::now();
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 1a203e46..3fee2b7a 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -37,6 +37,7 @@ use crate::{
+       Request,
+       Response,
+    },
++   gateway::FrontStore,
+    permissions::Permissions,
+    remote,
+    store::{
+@@ -1268,7 +1269,6 @@ pub enum Holding {
+ pub struct Here {
+    pub channel: Option<String>,
+    pub guild:   Option<String>,
+-   pub me:      Option<String>,
+ }
+ 
+ /// A picture on a plugin's banner, like an avatar or a server icon.
+@@ -1442,6 +1442,10 @@ pub trait Platform: Sync {
+    /// Runs first in every gateway handler call, with the store it received.
+    fn gateway(&self, store: *mut c_void);
+ 
++   fn in_front(&self, _store: *mut c_void) -> bool {
++      true
++   }
++
+    /// Hands a queued gateway event to every open gateway until `expires`, where
+    /// the platform can, instead of waiting for the next dispatch.
+    fn deliver(&self, _event: &str, _data: &str, _expires: Instant) {}
+diff --git a/crates/runtime/src/presence.rs b/crates/runtime/src/presence.rs
+index 5784699a..c72f9744 100644
+--- a/crates/runtime/src/presence.rs
++++ b/crates/runtime/src/presence.rs
+@@ -1,23 +1,103 @@
+ //! Which friends are online, from `READY_SUPPLEMENTAL`'s friend presences and
+-//! the guild-less `PRESENCE_UPDATE`s after it, which are friends' own.
++//! the guild-less `PRESENCE_UPDATE`s after it, which are friends' own. Every
++//! signed-in account brings its own, so they are kept together and counted by
++//! who is a friend of the account in front.
+ 
+ use std::{
+-   collections::HashMap,
++   collections::{
++      HashMap,
++      HashSet,
++   },
+    sync::{
+       Mutex,
+       PoisonError,
+    },
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ use serde::Deserialize;
+ 
+-/// By user id, whether that friend is online. `None` before
+-/// `READY_SUPPLEMENTAL`.
+-static FRIENDS: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
++use crate::store;
++
++const FRIENDS: &str =
++   "SELECT k FROM relationships WHERE json_extract(CAST(v AS TEXT), '$.type') = 1";
++const FRESH: Duration = Duration::from_secs(10);
++
++static PRESENCES: Mutex<Option<Presences>> = Mutex::new(None);
++static KNOWN: Mutex<Option<Friends>> = Mutex::new(None);
++
++struct Friends {
++   of:   u64,
++   read: Instant,
++   ids:  HashSet<u64>,
++}
++
++#[derive(Default)]
++struct Presences {
++   statuses: HashMap<u64, (bool, u32)>,
++   sessions: HashMap<u64, u32>,
++   session:  u32,
++}
++
++impl Presences {
++   fn start(&mut self, account: Option<u64>, friends: impl IntoIterator<Item = (u64, bool)>) {
++      self.session += 1;
++      if let Some(account) = account {
++         self.sessions.insert(account, self.session);
++      }
++      for (user, online) in friends {
++         self.set(user, online);
++      }
++   }
++
++   fn set(&mut self, user: u64, online: bool) {
++      self.statuses.insert(user, (online, self.session));
++   }
++
++   fn online(&self, account: u64, friends: &HashSet<u64>) -> usize {
++      let since = self.sessions.get(&account).copied().unwrap_or(0);
++      friends
++         .iter()
++         .filter_map(|friend| self.statuses.get(friend))
++         .filter(|&&(online, heard)| online && heard >= since)
++         .count()
++   }
++}
+ 
+ #[derive(Deserialize)]
+ struct Supplemental {
+    merged_presences: Merged,
++   #[serde(default)]
++   merged_members:   Vec<Vec<Member>>,
++}
++
++#[derive(Deserialize)]
++struct Member {
++   user_id: Option<String>,
++}
++
++impl Supplemental {
++   fn account(&self) -> Option<u64> {
++      let mut servers = self
++         .merged_members
++         .iter()
++         .filter(|members| !members.is_empty())
++         .map(|members| {
++            members
++               .iter()
++               .filter_map(|member| member.user_id.as_ref()?.parse().ok())
++               .collect::<HashSet<u64>>()
++         });
++      let mut everywhere = servers.next()?;
++      for members in servers {
++         everywhere.retain(|user| members.contains(user));
++      }
++      let mut everywhere = everywhere.into_iter();
++      everywhere.next().filter(|_| everywhere.next().is_none())
++   }
+ }
+ 
+ #[derive(Deserialize)]
+@@ -48,26 +128,28 @@ fn online(status: &str) -> bool {
+    status != "offline" && status != "invisible"
+ }
+ 
+-fn friends() -> std::sync::MutexGuard<'static, Option<HashMap<u64, bool>>> {
+-   FRIENDS.lock().unwrap_or_else(PoisonError::into_inner)
++fn presences() -> std::sync::MutexGuard<'static, Option<Presences>> {
++   PRESENCES.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
+-/// Starts over from the friend presences in `READY_SUPPLEMENTAL`'s `json`.
+ pub fn ready_supplemental(json: &str) {
+    let supplemental = match serde_json::from_str::<Supplemental>(json) {
+       Ok(supplemental) => supplemental,
+       Err(err) => {
+-         log::warn!("presence: READY_SUPPLEMENTAL does not parse: {err}");
++         log::warn!(
++            "presence: READY_SUPPLEMENTAL does not parse, {:?} error",
++            err.classify()
++         );
+          return;
+       },
+    };
+-   let statuses = supplemental
++   let account = supplemental.account();
++   let friends = supplemental
+       .merged_presences
+       .friends
+       .iter()
+-      .filter_map(|presence| Some((presence.user_id.parse().ok()?, online(&presence.status))))
+-      .collect();
+-   *friends() = Some(statuses);
++      .filter_map(|presence| Some((presence.user_id.parse().ok()?, online(&presence.status))));
++   presences().get_or_insert_default().start(account, friends);
+ }
+ 
+ /// Takes a friend's new status from a guild-less `PRESENCE_UPDATE`'s `json`.
+@@ -82,16 +164,110 @@ pub fn presence_update(json: &str) {
+    let (None, Ok(id)) = (update.guild_id, update.user.id.parse()) else {
+       return;
+    };
+-   if let Some(statuses) = friends().as_mut() {
+-      statuses.insert(id, online(&update.status));
++   if let Some(presences) = presences().as_mut() {
++      presences.set(id, online(&update.status));
+    }
+ }
+ 
+-/// How many friends are online, idle or busy. `None` before
+-/// `READY_SUPPLEMENTAL`.
+ #[must_use]
+ pub fn online_friends() -> Option<u32> {
+-   friends().as_ref().map(|statuses| {
+-      u32::try_from(statuses.values().filter(|&&online| online).count()).unwrap_or(u32::MAX)
+-   })
++   if presences().is_none() {
++      return None;
++   }
++   let account = crate::account::current_user()?;
++   let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
++   if !known
++      .as_ref()
++      .is_some_and(|friends| friends.of == account && friends.read.elapsed() < FRESH)
++   {
++      match friends_of(account) {
++         Some(ids) => {
++            *known = Some(Friends {
++               of: account,
++               read: Instant::now(),
++               ids,
++            });
++         },
++         None => log::debug!("presence: who is a friend could not be read"),
++      }
++   }
++   let friends = known.as_ref().filter(|friends| friends.of == account)?;
++   let count = presences().as_ref()?.online(account, &friends.ids);
++   Some(u32::try_from(count).unwrap_or(u32::MAX))
++}
++
++fn friends_of(account: u64) -> Option<HashSet<u64>> {
++   let database = store::database(&crate::state()?.files_dir()).ok()?;
++   if store::account_of(&database).is_some_and(|owner| owner != account) {
++      return None;
++   }
++   let found = store::query(&database, FRIENDS, &[]).ok()?;
++   Some(
++      found
++         .rows
++         .iter()
++         .filter_map(|row| row.first()?.text()?.parse().ok())
++         .collect(),
++   )
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const MINE: u64 = 1;
++   const OTHER: u64 = 2;
++
++   fn account(json: &str) -> Option<u64> {
++      serde_json::from_str::<Supplemental>(json)
++         .expect("a payload")
++         .account()
++   }
++
++   #[test]
++   fn each_account_counts_its_own_friends() {
++      let (mine, others) = (HashSet::from([10, 11, 12]), HashSet::from([12, 20, 21]));
++      let mut presences = Presences::default();
++      presences.start(Some(MINE), [(10, true), (12, true)]);
++      presences.start(Some(OTHER), [(12, true), (20, true), (21, true)]);
++      assert_eq!(presences.online(MINE, &mine), 2);
++      assert_eq!(presences.online(OTHER, &others), 3);
++
++      presences.set(11, true);
++      presences.set(20, false);
++      assert_eq!(presences.online(MINE, &mine), 3);
++      assert_eq!(presences.online(OTHER, &others), 2);
++   }
++
++   #[test]
++   fn who_left_while_disconnected_is_not_counted() {
++      let (mine, others) = (HashSet::from([10, 11]), HashSet::from([20]));
++      let mut presences = Presences::default();
++      presences.start(Some(MINE), [(10, true), (11, true)]);
++      presences.start(Some(OTHER), [(20, true)]);
++      presences.start(Some(MINE), [(11, true)]);
++      assert_eq!(presences.online(MINE, &mine), 1);
++      assert_eq!(presences.online(OTHER, &others), 1);
++
++      presences.start(None, [(20, true)]);
++      assert_eq!(presences.online(MINE, &mine), 1);
++   }
++
++   #[test]
++   fn a_session_names_its_account_by_the_member_in_every_server() {
++      assert_eq!(
++         account(
++            r#"{"merged_presences":{},"merged_members":[[{"user_id":"1"}],[],
++            [{"user_id":"5"},{"user_id":"1"}]]}"#
++         ),
++         Some(MINE)
++      );
++      for unsure in [
++         r#"{"merged_presences":{}}"#,
++         r#"{"merged_presences":{},"merged_members":[[{"user_id":"1"},{"user_id":"5"}]]}"#,
++         r#"{"merged_presences":{},"merged_members":[[{"user_id":"1"}],[{"user_id":"5"}]]}"#,
++      ] {
++         assert_eq!(account(unsure), None);
++      }
++   }
+ }
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index c25c759e..0547ad92 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -14,8 +14,14 @@ use std::{
+    },
+    sync::{
+       Mutex,
++      OnceLock,
+       PoisonError,
+    },
++   thread,
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ #[cfg(feature = "sqlite")]
+@@ -34,6 +40,11 @@ use serde::{
+    },
+ };
+ 
++use crate::{
++   Platform,
++   account::FrontAccount,
++};
++
+ /// Keeps a careless `select *` from copying a whole message table into JS.
+ pub const ROW_LIMIT: usize = 10_000;
+ 
+@@ -106,6 +117,8 @@ pub enum StoreError {
+    Sql { message: String },
+    #[error("phoenix has not started")]
+    NotStarted,
++   #[error("several accounts are signed in and Discord names none in front")]
++   Ambiguous,
+    #[error(transparent)]
+    Backend(Box<dyn std::error::Error + Send + Sync>),
+ }
+@@ -161,15 +174,24 @@ fn cache_of(files: &Path, front: Option<&str>) -> Result<PathBuf, StoreError> {
+    {
+       return Ok(path);
+    }
+-   fs::read_dir(&dir)
++   if several_accounts(files) {
++      return Err(StoreError::Ambiguous);
++   }
++   caches(&dir).next().ok_or(StoreError::Missing { dir })
++}
++
++#[must_use]
++pub fn several_accounts(files: &Path) -> bool {
++   caches(&files.join("store")).nth(1).is_some()
++}
++
++fn caches(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
++   fs::read_dir(dir)
+       .into_iter()
+       .flatten()
+       .filter_map(Result::ok)
+       .map(|entry| entry.path().join("cache.sqlite"))
+-      .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
+-      .max()
+-      .map(|(_, path)| path)
+-      .ok_or(StoreError::Missing { dir })
++      .filter(|path| path.is_file())
+ }
+ 
+ /// The account Desktop runs.
+@@ -492,11 +514,6 @@ impl From<rusqlite::Error> for StoreError {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::time::{
+-      Duration,
+-      SystemTime,
+-   };
+-
+    use super::*;
+ 
+    #[test]
+@@ -516,13 +533,12 @@ mod tests {
+    fn database_prefers_the_account_in_front() {
+       let files = std::env::temp_dir().join(format!("phoenix-store-{}", std::process::id()));
+       let _ = fs::remove_dir_all(&files);
+-      let cache = |id: &str, age: u64| {
++      assert!(matches!(database(&files), Err(StoreError::Missing { .. })));
++      assert!(!several_accounts(&files));
++      let cache = |id: &str| {
+          let dir = files.join("store").join(id);
+          fs::create_dir_all(&dir).unwrap();
+-         let file = fs::File::create(dir.join("cache.sqlite")).unwrap();
+-         file
+-            .set_modified(SystemTime::now() - Duration::from_secs(age))
+-            .unwrap();
++         fs::File::create(dir.join("cache.sqlite")).unwrap();
+          dir.join("cache.sqlite")
+       };
+       // Only `files`, so a real Discord's roaming folder never counts.
+diff --git a/crates/runtime/src/vouches.rs b/crates/runtime/src/vouches.rs
+new file mode 100644
+index 00000000..ff0c59ef
+--- /dev/null
++++ b/crates/runtime/src/vouches.rs
+@@ -0,0 +1,3 @@
++   known
++      .or_else(|| crate::platform()?.account_of_store(store))
++      .or_else(sole_account)
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index b4906c23..d8e57485 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -700,8 +700,11 @@ struct Hook {
+    event:   EventId,
+    filter:  gateway::Filter,
+    rewrite: bool,
++   front:   bool,
+ }
+ 
++const FRONT: &str = "@front";
++
+ static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+ 
+ pub struct Subscription {
+@@ -727,6 +730,9 @@ impl Guest {
+       filter: gateway::Filter,
+       rewrite: bool,
+    ) -> Result<Resource<Subscription>, gateway::GatewayError> {
++      let (name, front) = name
++         .strip_suffix(FRONT)
++         .map_or((name, false), |name| (name, true));
+       let event = crate::gateway::event(name).ok_or(gateway::GatewayError::NotInThisBuild)?;
+       let id = next_id();
+       lock(&HOOKS).push(Hook {
+@@ -736,6 +742,7 @@ impl Guest {
+          event,
+          filter,
+          rewrite,
++         front,
+       });
+       crate::gateway::install(event, Owner::Wasm);
+       self
+@@ -1044,13 +1051,24 @@ fn hooked(event: EventId, rewrite: bool) -> bool {
+       .any(|hook| hook.event == event && hook.rewrite == rewrite)
+ }
+ 
++fn front_last<T>(hooks: Vec<(T, u32, bool)>) -> Vec<(T, u32)> {
++   lookers_last(hooks, |&(.., front)| !front)
++      .into_iter()
++      .map(|(session, tag, _)| (session, tag))
++      .collect()
++}
++
+ /// The registrations for `event` on one side of the handler, by plugin.
+ fn hooks_for(event: EventId, rewrite: bool, json: &Json) -> Vec<(Weak<Session>, u32)> {
+-   lock(&HOOKS)
++   let in_front = std::cell::LazyCell::new(crate::gateway::for_front);
++   let hooks = lock(&HOOKS)
+       .iter()
+       .filter(|hook| hook.event == event && hook.rewrite == rewrite && matches(&hook.filter, json))
+-      .map(|hook| (hook.session.clone(), hook.tag))
+-      .collect()
++      .filter(|hook| !hook.front || *in_front)
++      .map(|hook| (hook.session.clone(), hook.tag, hook.front))
++      .collect::<Vec<_>>();
++   let mut hooks = front_last(hooks);
++   hooks
+ }
+ 
+ /// The links in the text the hooks so far accepted, once a check needed
+@@ -1146,7 +1164,9 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
+          verdict
+       });
+       lease.end();
++      let before = accepted.as_deref().unwrap_or(json);
+       if matches!(verdict, Some(Verdict::Drop)) {
++         session.withhold(event, name, before);
+          return Rewritten::Dropped;
+       }
+       let mut doc = lock(&current);
+@@ -1154,7 +1174,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
+          continue;
+       }
+       edited = true;
+-      let before = accepted.as_deref().unwrap_or(json);
++      session.withhold(event, name, before);
+       if verdict.is_some() {
+          match written(&doc.parsed) {
+             None => log::warn!("[{}] dropped a rewrite nested too deep", session.shared.name),
+@@ -1931,7 +1951,10 @@ async fn api(
+          .discord(method, &path, headers, body.map_or_default(String::into_bytes))
+          .map_err(|err| {
+             match err {
+-               crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
++               crate::discord::DiscordError::NoSession
++               | crate::discord::DiscordError::NoFrontAccount => {
++                  discord::RequestError::NoSessionYet
++               },
+                crate::discord::DiscordError::Path { .. } => discord::RequestError::BadPath,
+                _ => discord::RequestError::Network,
+             }
+@@ -2493,8 +2516,13 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
+    ) -> Result<stores::Rows, String> {
+       let files = crate::state().ok_or("the runtime has not started")?.files_dir();
+       off_thread(&owner(accessor), move || {
+-         let found = crate::store::database(&files)
++         let found = crate::store::database_once_named(&files)
+             .and_then(|database| crate::store::query(&database, &query, &args))
++            .inspect_err(|err| {
++               if matches!(err, crate::store::StoreError::Ambiguous) {
++                  crate::account::miss();
++               }
++            })
+             .map_err(|err| err.to_string())?;
+          Ok(stores::Rows {
+             columns: found.columns,
+@@ -4212,6 +4240,16 @@ mod tests {
+       drop(waiting);
+    }
+ 
++   #[test]
++   fn hooks_for_the_account_in_front_run_after_those_that_drop_messages() {
++      let hooks = vec![((), 1, true), ((), 2, false), ((), 3, true), ((), 4, false)];
++      let tags = super::front_last(hooks)
++         .into_iter()
++         .map(|((), tag)| tag)
++         .collect::<Vec<_>>();
++      assert_eq!(tags, [2, 4, 1, 3]);
++   }
++
+    #[test]
+    fn a_response_writer_never_edits_the_tree_an_observer_reads() {
+       let mut draft = Draft::new(200, br#"{"content":"hi"}"#.to_vec());
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 6a24e33d..446325e5 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -52,6 +52,7 @@ use std::{
+ };
+ 
+ use futures::channel::oneshot;
++use phoenix_sigs::registry::EventId;
+ use wasmtime::{
+    Engine,
+    Store,
+@@ -91,6 +92,8 @@ const IN_FLIGHT: usize = 64;
+ const IO_PER_PLUGIN: usize = 8;
+ /// How long an I/O thread waits for work before it exits.
+ const IDLE: Duration = Duration::from_secs(30);
++const WITHHELD: usize = 4096;
++const DELETES: [&str; 2] = ["MESSAGE_DELETE", "MESSAGE_DELETE_BULK"];
+ 
+ /// Another step held a plugin's store past the wait, so the call never ran.
+ #[derive(Debug)]
+@@ -128,6 +131,23 @@ impl Session {
+       }
+    }
+ 
++   pub(crate) fn withhold(&self, event: EventId, name: &str, json: &str) {
++      if !DELETES.contains(&name) {
++         return;
++      }
++      let mut withheld = lock(&self.shared.withheld);
++      if withheld
++         .iter()
++         .any(|(held, data)| *held == event && data == json)
++      {
++         return;
++      }
++      if withheld.len() >= WITHHELD {
++         withheld.pop_front();
++      }
++      withheld.push_back((event, json.to_owned()));
++   }
++
+    pub(crate) fn start(&self, live: Live) {
+       *lock(&self.live) = Some(live);
+    }
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+new file mode 100644
+index 00000000..365a7f54
+--- /dev/null
++++ b/crates/sigs/src/fixed.rs
+@@ -0,0 +1 @@
++      ("clients.rs", &["PROBE_SIGHTINGS", "STORE_DATA"]),
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 06c3c1d2..80565e75 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1198,6 +1198,18 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| on_profiles_target(ix, || menu::status_menu(ix).map(|found| format!("{found:#x}"))),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "workspace client",
++      families: DESKTOP,
++      run:      |ix| {
++         if redraw_desktop(ix) {
++            menu::workspace_client(ix).map(|found| found.to_string())
++         } else {
++            Ok("unsupported desktop target".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "target context menus",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/menu.rs b/crates/sigs/src/locate/menu.rs
+index 933ae80b..d34af0e2 100644
+--- a/crates/sigs/src/locate/menu.rs
++++ b/crates/sigs/src/locate/menu.rs
+@@ -1970,6 +1970,131 @@ pub fn mark_read(ix: &Index<'_>) -> Found<MarkRead> {
+    only(found, "the server list menu's Mark As Read handler").map(MarkRead::Row)
+ }
+ 
++#[cfg(desktop_locators)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct WorkspaceClient {
++   pub find:   usize,
++   pub client: usize,
++}
++
++#[cfg(desktop_locators)]
++impl std::fmt::Display for WorkspaceClient {
++   fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++      write!(out, "find {:#x}, client {:#x}", self.find, self.client)
++   }
++}
++
++#[cfg(desktop_locators)]
++fn workspace_find(ix: &Index<'_>, read: usize, depth: usize) -> Option<usize> {
++   #[derive(Clone, Copy, PartialEq, Eq)]
++   enum Held {
++      Context,
++      Field(isize, u8),
++   }
++   const HANDLE: [Held; 3] = [Held::Field(8, 4), Held::Field(12, 4), Held::Field(0, 8)];
++   let args = [ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(2)?];
++   let mut held = HashMap::from([(args[0], Held::Context)]);
++   for step in crate::index::op::decode_head(ix.image, ix.isa, read, read + 64, 16) {
++      match step.op {
++         Op::Load {
++            reg,
++            base,
++            offset,
++            size,
++         } if held.get(&base) == Some(&Held::Context) => {
++            held.insert(reg, Held::Field(offset, size));
++         },
++         Op::Move { dst, src } => {
++            match held.get(&src).copied() {
++               Some(value) => held.insert(dst, value),
++               None => held.remove(&dst),
++            };
++         },
++         Op::Call(callee) | Op::Jump(callee) => {
++            let passed = args.map(|arg| held.get(&arg).copied());
++            return if passed == HANDLE.map(Some) {
++               Some(callee)
++            } else if passed[0] == Some(Held::Context) && depth > 0 {
++               workspace_find(ix, callee, depth - 1)
++            } else {
++               None
++            };
++         },
++         Op::Branch(_) | Op::Ret => return None,
++         _ => held.retain(|&reg, _| step.writes & (1 << u32::from(reg)) == 0),
++      }
++   }
++   None
++}
++
++#[cfg(desktop_locators)]
++pub fn workspace_client(ix: &Index<'_>) -> Found<WorkspaceClient> {
++   const WORKSPACE: &[u8] = b"discord_desktop_workspace::workspace::Workspace";
++   let MarkRead::Action(handler) = mark_read(ix)? else {
++      return Err("the server menu names no actions".to_owned());
++   };
++   let Some(arg) = ix.isa.arg(0) else {
++      return Err("ISA has no argument registers".to_owned());
++   };
++   let ret = ix.isa.ret();
++   let reads = ix.literal(WORKSPACE);
++   let steps = ix.func(handler)?.flat_steps();
++   let mut found = Vec::new();
++   for (at, step) in steps.iter().enumerate() {
++      let Op::Call(read) = step.op else {
++         continue;
++      };
++      if !reads.iter().any(|func| func.start == read) {
++         continue;
++      }
++      let mut after = steps[at + 1..]
++         .iter()
++         .filter(|step| !matches!(step.op, Op::Move { dst, src } if dst == arg && src == ret));
++      let (client, offset) = match after.next().map(|step| step.op) {
++         Some(Op::Call(getter)) => {
++            let body = crate::index::op::decode_head(ix.image, ix.isa, getter, getter + 16, 2);
++            let [field, back] = body.as_slice() else {
++               continue;
++            };
++            let (Op::Offset { reg, base, offset }, Op::Ret) = (field.op, back.op) else {
++               continue;
++            };
++            let Some(Op::Load {
++               reg: client,
++               base: from,
++               offset: 0,
++               size: 8,
++            }) = after.next().map(|step| step.op)
++            else {
++               continue;
++            };
++            if reg != ret || base != arg || from != ret {
++               continue;
++            }
++            (client, offset)
++         },
++         Some(Op::Load {
++            reg,
++            base,
++            offset,
++            size: 8,
++         }) if base == ret => (reg, offset),
++         _ => continue,
++      };
++      let cloned = matches!(
++         after.next().map(|step| step.op),
++         Some(Op::Atomic { base, offset: 0 }) if base == client
++      );
++      if cloned
++         && let Ok(client) = usize::try_from(offset)
++         && let Some(find) = workspace_find(ix, read, 2)
++      {
++         found.push((find, client));
++      }
++   }
++   only(found, "the workspace's client").map(|(find, client)| WorkspaceClient { find, client })
++}
++
+ /// The `call` of the first boxed `Fn` over a `u64` that `boxing` or a
+ /// function it calls, two calls deep, loads the vtable of.
+ #[cfg(desktop_locators)]
+diff --git a/crates/stand-in/src/lib.rs b/crates/stand-in/src/lib.rs
+index cb13e22f..ba4c0731 100644
+--- a/crates/stand-in/src/lib.rs
++++ b/crates/stand-in/src/lib.rs
+@@ -14,7 +14,13 @@ use std::{
+    hint::black_box,
+    slice,
+    str,
+-   sync::Mutex,
++   sync::{
++      Mutex,
++      atomic::{
++         AtomicUsize,
++         Ordering,
++      },
++   },
+ };
+ 
+ use phoenix_sigs::{
+@@ -138,15 +144,29 @@ struct Store {
+    other:    bool,
+ }
+ 
+-static STORE: Mutex<Store> = Mutex::new(Store {
+-   messages: Vec::new(),
+-   other:    false,
+-});
+-
++static STORES: [Mutex<Store>; 4] = [const {
++   Mutex::new(Store {
++      messages: Vec::new(),
++      other:    false,
++   })
++}; 4];
+ static OTHER_STORE: Mutex<Store> = Mutex::new(Store {
+    messages: Vec::new(),
+    other:    true,
+ });
++static ACCOUNT: AtomicUsize = AtomicUsize::new(0);
++
++#[unsafe(no_mangle)]
++pub extern "C" fn stand_in_gateway_account(at: usize) -> *const c_void {
++   let Some(store) = STORES.get(at) else {
++      return std::ptr::null();
++   };
++   ACCOUNT.store(at, Ordering::Relaxed);
++   let store = store
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner);
++   (&raw const *store).cast()
++}
+ 
+ /// # Safety
+ ///
+@@ -338,7 +358,8 @@ pub unsafe extern "C" fn stand_in_gateway_receive(frame: *const u8, len: usize)
+       data: Str::borrowed(frame.d.get()),
+       rest: [0; REST_WORDS],
+    };
+-   let store = if frame.other { &OTHER_STORE } else { &STORE };
++   let store =
++      if frame.other { &OTHER_STORE } else { &STORES[ACCOUNT.load(Ordering::Relaxed)] };
+    let mut store = store
+       .lock()
+       .unwrap_or_else(std::sync::PoisonError::into_inner);
+diff --git a/plugins/no-blocked-messages/src/lib.rs b/plugins/no-blocked-messages/src/lib.rs
+index ff3c4cdd..b16dbc78 100644
+--- a/plugins/no-blocked-messages/src/lib.rs
++++ b/plugins/no-blocked-messages/src/lib.rs
+@@ -514,6 +514,9 @@ impl Plugin for NoBlockedMessages {
+       let mut now = STATE.with(|state| state.borrow().hidden());
+       now.retain(|id| !was.contains(id));
+       purge(now).await;
++      if let Err(err) = relationships::settle(&KNOWN).await {
++         write(Level::Warn, &format!("reading relationships: {err}"));
++      }
+    }
+ 
+    fn rewrite(tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
+diff --git a/plugins/server-list-indicators/src/lib.rs b/plugins/server-list-indicators/src/lib.rs
+index fd172726..b0701a74 100644
+--- a/plugins/server-list-indicators/src/lib.rs
++++ b/plugins/server-list-indicators/src/lib.rs
+@@ -179,4 +179,8 @@ impl Plugin for ServerListIndicators {
+    async fn setting_changed(_key: OptionsKey, _options: Options) {
+       refresh().await;
+    }
++
++   async fn account_switched(_user: u64) {
++      refresh().await;
++   }
+ }
+diff --git a/plugins/show-me-your-name/src/lib.rs b/plugins/show-me-your-name/src/lib.rs
+index f3001b6f..9b258c01 100644
+--- a/plugins/show-me-your-name/src/lib.rs
++++ b/plugins/show-me-your-name/src/lib.rs
+@@ -14,6 +14,7 @@ use sunbird::plugin::{
+       subscribe,
+    },
+    host::{
++      current_user,
+       defer,
+       running_on,
+       sleep,
+@@ -265,6 +266,7 @@ async fn nicknamed(user: u64) -> Option<bool> {
+ }
+ 
+ async fn load(user: u64) -> Option<()> {
++   let account = current_user();
+    let mut found = cached(user).await;
+    for wait in RETRIES_MS {
+       if found.is_some() {
+@@ -276,6 +278,9 @@ async fn load(user: u64) -> Option<()> {
+    let (username, global_name) = found?;
+    let differs = global_name.is_some_and(|name| !name.eq_ignore_ascii_case(&username))
+       || nicknamed(user).await?;
++   if current_user() != account {
++      return None;
++   }
+    STATE.with_borrow_mut(|state| {
+       if state.users.len() >= MAX_USERS {
+          state.users.clear();
+@@ -376,8 +381,22 @@ impl Plugin for ShowMeYourName {
+    }
+ 
+    async fn deferred(_tag: Hook, id: u64) {
++      let account = current_user();
+       load(id).await;
+-      STATE.with_borrow_mut(|state| state.loading.remove(&id));
++      STATE.with_borrow_mut(|state| {
++         state.loading.remove(&id);
++         if current_user() != account {
++            state.invalidate(Some(id));
++         }
++      });
++   }
++
++   async fn account_switched(_user: u64) {
++      STATE.with_borrow_mut(|state| {
++         state.users.clear();
++         state.nicked = None;
++         state.invalidate(None);
++      });
+    }
+ 
+    async fn setting_changed(_key: OptionsKey, options: Options) {
+diff --git a/plugins/typing-indicator/src/lib.rs b/plugins/typing-indicator/src/lib.rs
+index c194f928..20deca47 100644
+--- a/plugins/typing-indicator/src/lib.rs
++++ b/plugins/typing-indicator/src/lib.rs
+@@ -141,6 +141,7 @@ impl Plugin for TypingIndicator {
+    }
+ 
+    async fn gateway_event(_tag: u32, payload: &Payload) {
++         let _ = relationships::settle(&KNOWN).await;
+       let event = payload.event();
+       if event == Event::TypingStart.name() {
+          let Some(channel_id) = payload.channel() else {
+diff --git a/plugins/voice-indicator/src/lib.rs b/plugins/voice-indicator/src/lib.rs
+index 5ef2f40e..3b483489 100644
+--- a/plugins/voice-indicator/src/lib.rs
++++ b/plugins/voice-indicator/src/lib.rs
+@@ -159,7 +159,15 @@ impl State {
+          Kind::Object => {
+             let guild = id(json, "guild_id").or_else(|| id(json, "id")).or(guild);
+             if let Some(user) = id(json, "user_id") {
+-               self.track(user, call(json, guild));
++               let call = call(json, guild);
++               let late = call.is_none()
++                  && self
++                     .calls
++                     .get(&user)
++                     .is_some_and(|known| known.guild != guild);
++               if !late {
++                  self.track(user, call);
++               }
+             }
+             if let Some(states) = json.get("voice_states") {
+                self.read(&states, guild);
+@@ -274,9 +282,11 @@ impl Plugin for VoiceIndicator {
+          match tag {
+             Hook::Voice | Hook::Guild | Hook::Batch | Hook::CallCreate => state.read(&json, None),
+             Hook::Supplemental => {
+-               // Every server's calls as of login, so it replaces what a
+-               // reconnect missed.
+-               state.end(|call| call.guild.is_some());
++               let servers = items(&json, "guilds")
++                  .iter()
++                  .filter_map(|server| id(server, "id"))
++                  .collect::<Vec<_>>();
++               state.end(|call| call.guild.is_some_and(|guild| servers.contains(&guild)));
+                state.read(&json, None);
+             },
+             Hook::Passive => {

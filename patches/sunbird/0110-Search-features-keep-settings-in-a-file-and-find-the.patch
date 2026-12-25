@@ -1,0 +1,2552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Search features, keep settings in a file and find the feature
+ behind a problem
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui.rs            |  11 +-
+ .../runtime-desktop/src/gpui/find_feature.rs  | 466 ++++++++++
+ crates/runtime-desktop/src/gpui/general.rs    |  25 +-
+ crates/runtime-desktop/src/gpui/modules.rs    | 365 +++++++-
+ crates/runtime-desktop/src/gpui/page.rs       |   8 +-
+ .../runtime-desktop/src/gpui/plugin_page.rs   |   3 +-
+ .../runtime-desktop/src/gpui/settings_file.rs | 825 ++++++++++++++++++
+ crates/runtime-desktop/src/gpui/themes.rs     |   6 +
+ crates/runtime-desktop/src/gpui/themes/tab.rs |  18 +-
+ .../runtime-desktop/src/gpui/themes/work.rs   |  41 +
+ crates/runtime-desktop/src/lib.rs             |   2 +
+ crates/runtime-desktop/src/link_look.rs       |  14 +-
+ crates/runtime-desktop/src/markup.rs          |  12 +
+ crates/runtime-desktop/src/modal.rs           |   2 +-
+ crates/runtime-desktop/src/vencord_import.rs  |  79 +-
+ crates/runtime/src/lib.rs                     |   4 +
+ crates/runtime/src/wasm/imports.rs            |  54 +-
+ crates/runtime/src/wasm/mod.rs                |   6 +
+ 18 files changed, 1810 insertions(+), 131 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/gpui/find_feature.rs
+ create mode 100644 crates/runtime-desktop/src/gpui/settings_file.rs
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index cfb8852d..866380d5 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -45,6 +45,7 @@ use phoenix_sigs::{
+ 
+ mod chrome;
+ mod emoji_field;
++pub(crate) mod find_feature;
+ mod general;
+ pub mod hosted;
+ mod markup;
+@@ -54,6 +55,7 @@ mod page;
+ pub mod plugin_page;
+ mod plugins;
+ pub mod setting_nodes;
++pub(crate) mod settings_file;
+ pub(crate) mod themes;
+ 
+ use crate::sret_wrap;
+@@ -603,6 +605,7 @@ pub fn select_tab(tab: Tab) {
+    } else {
+       themes::leave();
+    }
++   modules::show_all();
+    let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    ui.tab = tab;
+    ui.module = None;
+@@ -667,7 +670,6 @@ enum Action {
+    OpenPluginsFolder,
+    OpenLogsFolder,
+    ImportVencord,
+-   RestoreImport,
+    TurnOffDiscordStartup,
+    RenameShortcut,
+ }
+@@ -802,10 +804,9 @@ fn run(action: Action, _window: *mut c_void, app: *mut c_void) {
+          Action::RestartSunbird => crate::restart_through_launcher(),
+          Action::UpdateDiscord => crate::update_discord(),
+          Action::ImportVencord => {
+-            std::thread::spawn(|| crate::vencord_import::start(None));
+-         },
+-         Action::RestoreImport => {
+-            std::thread::spawn(crate::vencord_import::restore_previous);
++            if !find_feature::in_the_way() {
++               std::thread::spawn(|| crate::vencord_import::start(None));
++            }
+          },
+          Action::TurnOffDiscordStartup => {
+             std::thread::spawn(general::turn_off_discord_startup);
+diff --git a/crates/runtime-desktop/src/gpui/find_feature.rs b/crates/runtime-desktop/src/gpui/find_feature.rs
+new file mode 100644
+index 00000000..a921b08d
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/find_feature.rs
+@@ -0,0 +1,466 @@
++use std::{
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::{
++      Arc,
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   thread,
++   time::Duration,
++};
++
++use plumecord_import::write_atomic;
++use plumecord_settings_ui::{
++   model::{
++      Target,
++      ToggleState,
++      page,
++   },
++   narrow::{
++      SEARCH_FILE,
++      Search,
++      Step,
++   },
++};
++
++use super::{
++   Action,
++   Builder,
++   RawDiv,
++   general,
++   modules::{
++      self,
++      Loaded,
++   },
++};
++use crate::{
++   modal::{
++      self,
++      ModalSection,
++   },
++   notices::{
++      self,
++      Notice,
++      NoticeAction,
++   },
++   vencord_import::option,
++};
++
++const TITLE: &str = "Find the feature behind it";
++const WAIT: Duration = Duration::from_secs(600);
++const NOTICE_WAIT: Duration = Duration::from_secs(30);
++const NOT_SAVED: &str = "Couldn't write down what is on, so nothing was turned off";
++const NO_NOTICES: &str = "Couldn't show the question, so your features are back on";
++const STOPPED: &str = "Stopped. Your features are back on";
++const CUT_SHORT: &str = "Finding the feature didn't finish. Your features are back on";
++
++static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
++static BUSY: AtomicBool = AtomicBool::new(false);
++
++struct Running {
++   search: Search,
++   notice: Option<u64>,
++}
++
++fn running() -> MutexGuard<'static, Option<Running>> {
++   RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub(crate) fn in_the_way() -> bool {
++   let searching = running().is_some();
++   if searching {
++      phoenix_ui_desktop::toast("Finish or stop finding the feature first, under General");
++   }
++   searching
++}
++
++pub(super) fn row(b: &Builder) -> RawDiv {
++   let asking = running().as_ref().map(|running| progress(&running.search));
++   let (text, button, run): (String, &str, fn()) = match asking {
++      Some(progress) => {
++         (
++            format!("{progress}. Your features come back when it ends"),
++            "Show Question",
++            ask_again,
++         )
++      },
++      None => {
++         (
++            "Turns features off in halves and asks if the problem is still there".to_owned(),
++            "Start",
++            start,
++         )
++      },
++   };
++   b.action_setting(
++      "plumecord-find-feature",
++      TITLE,
++      &text,
++      button,
++      Action::Press(Arc::new(move || step(run))),
++   )
++}
++
++fn progress(search: &Search) -> String {
++   format!(
++      "Question {} of about {}",
++      search.question(),
++      search.questions()
++   )
++}
++
++fn step(run: impl FnOnce() + Send + 'static) {
++   struct Done;
++   impl Drop for Done {
++      fn drop(&mut self) {
++         BUSY.store(false, Ordering::Release);
++      }
++   }
++
++   if BUSY.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   let done = Done;
++   let _ = thread::Builder::new()
++      .name("plumecord-find-feature".to_owned())
++      .spawn(move || {
++         let _done = done;
++         run();
++         crate::settings::redraw();
++      });
++}
++
++fn file() -> Option<PathBuf> {
++   phoenix_runtime::state().map(|state| state.home.join(SEARCH_FILE))
++}
++
++fn write_down(search: &Search) -> bool {
++   file().is_some_and(|path| {
++      write_atomic(&path, &search.json())
++         .inspect_err(|err| log::warn!("finding a feature: not written down, {}", err.kind()))
++         .is_ok()
++   })
++}
++
++fn forget(path: &Path) {
++   if let Err(err) = std::fs::remove_file(path)
++      && err.kind() != std::io::ErrorKind::NotFound
++   {
++      log::warn!("finding a feature: the file stays, {}", err.kind());
++   }
++}
++
++fn suspects(loaded: &Loaded) -> (Vec<String>, Vec<String>) {
++   let snapshot = loaded.snapshot();
++   let mut ids = Vec::new();
++   let mut restart = Vec::new();
++   for row in snapshot
++      .index
++      .modules
++      .iter()
++      .filter_map(|module| page(&snapshot, module.id.as_str(), ""))
++      .flatten()
++      .filter(|row| row.state == ToggleState::On)
++   {
++      let (Target::Plugin(plugin) | Target::ModuleSwitch { plugin, .. }) = &row.target;
++      let restarts = loaded
++         .infos
++         .iter()
++         .any(|info| info.name == *plugin && info.header.restart);
++      if restarts {
++         restart.push(row.title);
++      } else {
++         ids.push(row.id);
++      }
++   }
++   (ids, restart)
++}
++
++fn set(on: &[String], off: impl Fn(&str) -> bool) {
++   for id in on {
++      let Some(module) = modules::module_of(id) else {
++         continue;
++      };
++      let wanted = !off(id);
++      if modules::enabled(module, id) == wanted {
++         continue;
++      }
++      if wanted {
++         modules::confirm_toggle(module, id);
++      } else {
++         modules::set_toggle(module, id, false);
++      }
++   }
++}
++
++fn title(id: &str) -> String {
++   modules::feature_title(id).unwrap_or(id).to_owned()
++}
++
++fn first_question(count: usize, questions: usize) -> String {
++   let features = if count == 1 {
++      "the one feature you have on".to_owned()
++   } else {
++      format!("half of your {count} features at a time")
++   };
++   let questions = if questions == 1 {
++      "1 question".to_owned()
++   } else {
++      format!("about {questions} questions")
++   };
++   format!(
++      "First go to where the problem shows, so you can see it. Plumecord turns off {features} and \
++       asks if it is still there. That takes {questions}. Stop at any time and everything is as \
++       it was."
++   )
++}
++
++fn start() {
++   if phoenix_runtime::safe_mode() {
++      phoenix_ui_desktop::toast("Features are off in safe mode, so there is nothing to check");
++      return;
++   }
++   let (ids, _) = suspects(&modules::loaded());
++   let count = ids.len();
++   let Some(search) = Search::start(ids) else {
++      phoenix_ui_desktop::toast("No feature is on");
++      return;
++   };
++   let picked = modal::ask(
++      TITLE.to_owned(),
++      Some(ModalSection::Text {
++         title: None,
++         text:  first_question(count, search.questions()),
++      }),
++      vec![option("Start"), option("Cancel")],
++      WAIT,
++   );
++   if picked != 0 {
++      return;
++   }
++   if !write_down(&search) {
++      phoenix_ui_desktop::toast(NOT_SAVED);
++      return;
++   }
++   log::info!("finding a feature: {count} are on");
++   go_on(search);
++}
++
++fn go_on(search: Search) {
++   write_down(&search);
++   set(&search.on, |id| search.is_off(id));
++   *running() = Some(Running {
++      search,
++      notice: None,
++   });
++   ask_again();
++}
++
++fn ask_again() {
++   let Some((question, shown)) = running()
++      .as_ref()
++      .map(|running| (question(&running.search), running.notice))
++   else {
++      return;
++   };
++   if let Some(shown) = shown {
++      notices::dismiss(shown);
++   }
++   let notice = notices::show_when_ready(question, NOTICE_WAIT);
++   if notice.is_none() {
++      end();
++      phoenix_ui_desktop::toast(NO_NOTICES);
++      return;
++   }
++   if let Some(running) = running().as_mut() {
++      running.notice = notice;
++   }
++}
++
++fn banner(title: String, body: String, actions: Vec<NoticeAction>) -> Notice {
++   Notice {
++      source: "Plumecord".to_owned(),
++      title,
++      body: Some(body),
++      accent: None,
++      duration: None,
++      pressable: false,
++      picture: None,
++      actions,
++   }
++}
++
++fn question(search: &Search) -> Notice {
++   banner(
++      "Is it still there?".to_owned(),
++      format!(
++         "{}. Some of your features are off right now, so take your time and look.",
++         progress(search)
++      ),
++      vec![
++         NoticeAction::new("Still There", false, || step(|| answered(false))),
++         NoticeAction::new("Gone", false, || step(|| answered(true))),
++         NoticeAction::new("Stop", false, || step(stop)),
++      ],
++   )
++}
++
++fn answered(gone: bool) {
++   let Some(Running { mut search, .. }) = running().take() else {
++      return;
++   };
++   match search.answer(gone) {
++      Step::Ask => go_on(search),
++      Step::Found(id) => {
++         log::info!(
++            "finding a feature: found {id} after {} questions",
++            search.question() - 1
++         );
++         *running() = Some(Running {
++            search,
++            notice: None,
++         });
++         end();
++         let _ = notices::show_when_ready(found(&id), NOTICE_WAIT);
++      },
++      Step::Nothing => {
++         log::info!("finding a feature: none alone");
++         *running() = Some(Running {
++            search,
++            notice: None,
++         });
++         end();
++         let (_, restart) = suspects(&modules::loaded());
++         let _ = notices::show_when_ready(
++            banner(
++               "No single feature is behind it".to_owned(),
++               nothing(&restart),
++               vec![NoticeAction::new("OK", true, || {})],
++            ),
++            NOTICE_WAIT,
++         );
++      },
++   }
++}
++
++fn found(id: &str) -> Notice {
++   let off = id.to_owned();
++   banner(
++      format!("It's {}", title(id)),
++      "The problem went away when only this one was off. All your features are on again."
++         .to_owned(),
++      vec![
++         NoticeAction::new("Turn It Off", true, move || {
++            if let Some(module) = modules::module_of(&off) {
++               modules::set_toggle(module, &off, false);
++            }
++         }),
++         NoticeAction::new("Leave It On", false, || {}),
++         NoticeAction::new("Copy Report", false, general::copy_report),
++      ],
++   )
++}
++
++fn nothing(restart: &[String]) -> String {
++   let mut text = "It can come from Discord itself, or from two features together. Restart \
++                   Without Features under General shows if it is Discord. All your features are \
++                   on again."
++      .to_owned();
++   if !restart.is_empty() {
++      text.push_str(" Not checked, since they need a restart: ");
++      text.push_str(&restart.join(", "));
++   }
++   text
++}
++
++fn end() {
++   let Some(Running { search, notice }) = running().take() else {
++      return;
++   };
++   if let Some(notice) = notice {
++      notices::dismiss(notice);
++   }
++   put_back(&search);
++}
++
++fn put_back(search: &Search) {
++   set(&search.on, |_| false);
++   if let Some(path) = file() {
++      forget(&path);
++   }
++}
++
++fn stop() {
++   end();
++   phoenix_ui_desktop::toast(STOPPED);
++}
++
++pub(crate) fn after_start() {
++   let Some(path) = file().filter(|_| !phoenix_runtime::safe_mode()) else {
++      return;
++   };
++   let Ok(bytes) = std::fs::read(&path) else {
++      return;
++   };
++   let Some(search) = Search::parse(&bytes) else {
++      log::warn!("finding a feature: what was on can't be read");
++      forget(&path);
++      return;
++   };
++   put_back(&search);
++   log::info!("finding a feature: put back {} features", search.on.len());
++   let _ = notices::show_when_ready(Notice::plain("Plumecord", CUT_SHORT, None), NOTICE_WAIT);
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      Search,
++      first_question,
++      nothing,
++      progress,
++      question,
++   };
++
++   #[test]
++   fn the_start_says_what_happens_and_how_long_it_takes() {
++      let text = first_question(34, 7);
++      assert!(text.contains("half of your 34 features") && text.contains("about 7 questions"));
++      let text = first_question(1, 1);
++      assert!(
++         text.contains("off the one feature you have on and asks")
++            && text.contains("takes 1 question.")
++      );
++   }
++
++   #[test]
++   fn a_question_waits_for_an_answer() {
++      let search = Search::start(vec!["A".to_owned(), "B".to_owned(), "C".to_owned()]).unwrap();
++      assert_eq!(progress(&search), "Question 1 of about 3");
++      let notice = question(&search);
++      assert_eq!(notice.duration, None, "it stays while the user looks");
++      let labels: Vec<_> = notice
++         .actions
++         .iter()
++         .map(|action| action.label.as_str())
++         .collect();
++      assert_eq!(labels, ["Still There", "Gone", "Stop"]);
++   }
++
++   #[test]
++   fn no_result_names_what_was_not_checked() {
++      assert!(!nothing(&[]).contains("Not checked"));
++      assert!(
++         nothing(&["Custom fonts".to_owned(), "Block keywords".to_owned()])
++            .ends_with("need a restart: Custom fonts, Block keywords")
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 889b6c49..f42d7a1b 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -21,8 +21,13 @@ use super::{
+    Action,
+    Builder,
+    RawDiv,
+-   modules::loaded,
++   find_feature,
++   modules::{
++      self,
++      loaded,
++   },
+    release,
++   settings_file,
+ };
+ use crate::{
+    modal::{
+@@ -128,6 +133,7 @@ fn problem_rows(b: &Builder) -> Vec<RawDiv> {
+       rows.push(b.note_setting(BROKEN, &broken_line(&broken)));
+    }
+    rows.extend([
++      find_feature::row(b),
+       b.action_setting("sunbird-safe-mode", "Safe Mode", desc, button, action),
+       b.action_setting(
+          "plumecord-copy-report",
+@@ -163,7 +169,7 @@ const BUG_FORM: &str = "https://github.com/niccsprojects/plumecord/issues/new?te
+ const COPIED: &str = "Report copied";
+ const REPORT_SHOWN: Duration = Duration::from_secs(20);
+ 
+-fn copy_report() {
++pub(super) fn copy_report() {
+    phoenix_runtime::off_thread::later(|| {
+       let platform = phoenix_runtime::platform();
+       let copied = platform.is_some_and(|platform| {
+@@ -236,7 +242,7 @@ pub(super) fn set_debug_shell(on: bool) {
+          }),
+          vec![
+             ChoiceOption {
+-               label:  "Turn on".to_owned(),
++               label:  "Turn On".to_owned(),
+                danger: true,
+             },
+             ChoiceOption {
+@@ -484,7 +490,6 @@ fn save_shortcut_name() {
+    forget_startup_state();
+ }
+ 
+-   let mut rows = vec![b.action_setting(
+ fn import_row(b: &Builder) -> RawDiv {
+    b.action_setting(
+       "plumecord-import-vencord",
+@@ -492,17 +497,7 @@ fn import_row(b: &Builder) -> RawDiv {
+       "Brings your plugins over, also from Equicord, Vesktop and Equibop",
+       "Import",
+       Action::ImportVencord,
+-   )];
+-   if crate::vencord_import::can_restore() {
+-      rows.push(b.action_setting(
+-         "plumecord-restore-import",
+-         "Undo the import",
+-         "Puts your old settings back and restarts Discord",
+-         "Restore",
+-         Action::RestoreImport,
+-      ));
+-   }
+-   rows
++   )
+ }
+ 
+ pub(super) fn updates_tab(b: &Builder, root: RawDiv) -> RawDiv {
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+index 4d2e5de5..0269ccab 100644
+--- a/crates/runtime-desktop/src/gpui/modules.rs
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -1,10 +1,16 @@
+ use std::{
+-   collections::BTreeMap,
++   collections::{
++      BTreeMap,
++      BTreeSet,
++   },
+    ffi::c_void,
++   io,
++   path::Path,
+    sync::{
+       Arc,
+       Mutex,
+       MutexGuard,
++      OnceLock,
+       PoisonError,
+       atomic::{
+          AtomicU64,
+@@ -29,6 +35,8 @@ use plumecord_manifest::{
+ use plumecord_settings_ui::{
+    model::{
+       Call,
++      Filter,
++      Found,
+       ModuleCard,
+       PluginView,
+       Snapshot,
+@@ -37,8 +45,14 @@ use plumecord_settings_ui::{
+       ToggleState,
+       calls,
+       cards,
++      count,
++      found,
+       page,
+    },
++   news::{
++      KNOWN_FILE,
++      Known,
++   },
+    status::{
+       STATUS_KEY,
+       parse_status,
+@@ -48,6 +62,7 @@ use plumecord_settings_ui::{
+ use super::{
+    Action,
+    Builder,
++   FINE_PX,
+    Open,
+    ROW_TEXT_PX,
+    ROW_TITLE_PX,
+@@ -57,6 +72,7 @@ use super::{
+    fraction,
+    gpui_px,
+    plugins,
++   themes,
+ };
+ use crate::modal::{
+    ChoiceOption,
+@@ -68,6 +84,8 @@ const COLUMN: f32 = 0.47;
+ const COLUMN_GAP_PX: f32 = 32.0;
+ const BUILT_IN: &str = "Already in Discord";
+ const NOT_HERE: &str = "Not available on this platform";
++const FROM_VENCORD: &str =
++   "From Vencord? Its plugins are the features here, and their Vencord names work in the search.";
+ const CHEVRON_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                            d=\"M7.8 3.2 L9.3 1.7 L19.6 12 L9.3 22.3 L7.8 20.8 L16.6 12Z\"/></svg>";
+ 
+@@ -76,6 +94,18 @@ static EMPTY: Index = Index {
+    modules: Vec::new(),
+ };
+ 
++static NEW: OnceLock<BTreeSet<String>> = OnceLock::new();
++static NOTHING: BTreeSet<String> = BTreeSet::new();
++static SHOWN: Mutex<Shown> = Mutex::new(Shown {
++   filter: Filter::All,
++   kept:   BTreeSet::new(),
++});
++
++struct Shown {
++   filter: Filter,
++   kept:   BTreeSet<String>,
++}
++
+ pub struct Loaded {
+    pub infos: Vec<PluginInfo>,
+    pub views: Vec<PluginView>,
+@@ -97,6 +127,60 @@ pub fn index() -> &'static Index {
+    crate::managed::module_index().unwrap_or(&EMPTY)
+ }
+ 
++pub fn new_features() -> &'static BTreeSet<String> {
++   NEW.get().unwrap_or(&NOTHING)
++}
++
++pub fn note_features() {
++   let Some(state) = phoenix_runtime::state().filter(|_| !index().modules.is_empty()) else {
++      return;
++   };
++   match known_after_start(&state.home, super::release(), index()) {
++      Ok(known) => {
++         log::info!("features: {} new in this version", known.new.len());
++         let _ = NEW.set(known.new);
++      },
++      Err(err) => log::warn!("features: which are new is not known, {}", err.kind()),
++   }
++}
++
++fn known_after_start(home: &Path, version: &str, index: &Index) -> io::Result<Known> {
++   let path = home.join(KNOWN_FILE);
++   let before = match std::fs::read(&path) {
++      Ok(bytes) => Known::parse(&bytes),
++      Err(err) if err.kind() == io::ErrorKind::NotFound => None,
++      Err(err) => return Err(err),
++   };
++   let known = Known::after_start(before.clone(), version, index);
++   if before.as_ref() != Some(&known) {
++      plumecord_import::write_atomic(&path, &known.json())?;
++   }
++   Ok(known)
++}
++
++fn shown() -> MutexGuard<'static, Shown> {
++   SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn show(filter: Filter) {
++   *shown() = Shown {
++      filter,
++      kept: BTreeSet::new(),
++   };
++}
++
++pub(super) fn show_on() {
++   show(Filter::On);
++}
++
++pub fn working() -> usize {
++   count(&loaded().snapshot(), Filter::On, new_features())
++}
++
++pub(super) fn show_all() {
++   show(Filter::All);
++}
++
+ pub fn invalidate() {
+    CHANGES.fetch_add(1, Ordering::AcqRel);
+    *LOADED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+@@ -172,6 +256,27 @@ fn title_in<'a>(index: &'a Index, plugin: &str) -> Option<&'a str> {
+       })
+ }
+ 
++pub(super) fn module_of(toggle: &str) -> Option<&'static str> {
++   index()
++      .modules
++      .iter()
++      .find(|module| module.toggles.iter().any(|has| has.id.as_str() == toggle))
++      .map(|module| module.id.as_str())
++}
++
++pub(super) fn feature_title(toggle: &str) -> Option<&'static str> {
++   index()
++      .modules
++      .iter()
++      .flat_map(|module| &module.toggles)
++      .find(|has| has.id.as_str() == toggle)
++      .map(|has| has.title.as_str())
++}
++
++pub(super) fn enabled(module: &str, toggle: &str) -> bool {
++   row(&loaded(), module, toggle).is_some_and(|row| row.enabled)
++}
++
+ fn is_toggle(plugin: &str, key: &str) -> bool {
+    module(plugin).is_some_and(|module| {
+       module
+@@ -269,8 +374,22 @@ fn row(loaded: &Loaded, module: &str, toggle: &str) -> Option<ToggleRow> {
+       .find(|row| row.id == toggle)
+ }
+ 
++pub(super) fn on(snapshot: &Snapshot<'_>) -> usize {
++   index()
++      .modules
++      .iter()
++      .filter_map(|module| page(snapshot, module.id.as_str(), ""))
++      .flatten()
++      .filter(|row| super::settings_file::is_on(&row.state, row.enabled))
++      .count()
++}
++
+ fn apply(loaded: &Loaded, target: &Target, on: bool) {
+-   for call in calls(&loaded.snapshot(), target, on) {
++   run_calls(calls(&loaded.snapshot(), target, on));
++}
++
++pub(super) fn run_calls(calls: Vec<Call>) {
++   for call in calls {
+       match call {
+          Call::SetEnabled { plugin, on } => phoenix_runtime::set_enabled(&plugin, on),
+          Call::SetSwitch { plugin, key, on } => {
+@@ -368,7 +487,7 @@ pub fn confirm_dialog(title: &str, warning: &str) -> (String, ModalSection, Vec<
+       },
+       vec![
+          ChoiceOption {
+-            label:  "Turn on".to_owned(),
++            label:  "Turn On".to_owned(),
+             danger: true,
+          },
+          ChoiceOption {
+@@ -443,19 +562,137 @@ pub(super) fn render_tab(
+          query = field.text;
+       }
+    }
+-   let cards = cards(&snapshot, &query);
+-   if cards.is_empty() {
+-      let empty = if snapshot.index.modules.is_empty() {
+-         "This build of Plumecord ships no feature list."
+-      } else {
+-         "Nothing matches your search."
+-      };
+-      if let Some(line) = b.text_line(empty, b.theme.muted, ROW_TEXT_PX) {
++   if snapshot.index.modules.is_empty() {
++      if let Some(line) = b.text_line(
++         "This build of Plumecord ships no feature list.",
++         b.theme.muted,
++         ROW_TEXT_PX,
++      ) {
+          body = b.push_div(body, b.plain_rows([line]));
+       }
+       return b.push_div(root, body);
+    }
+-   b.push_div(root, b.push_div(body, overview(b, &cards)))
++   let filter = shown().filter;
++   if let Some(filters) = filters(b, &snapshot, filter) {
++      body = b.push_div(body, filters);
++   }
++   let query = query.trim();
++   if query.is_empty() && filter == Filter::All {
++      return b.push_div(root, b.push_div(body, overview(b, &cards(&snapshot, ""))));
++   }
++   b.push_div(root, b.push_div(body, results(b, &snapshot, query, filter)))
++}
++
++fn choices(chosen: Filter, count: impl Fn(Filter) -> usize) -> Vec<(String, Filter)> {
++   let mut choices = vec![("All".to_owned(), Filter::All)];
++   for (name, filter) in [
++      ("On", Filter::On),
++      ("New", Filter::New),
++      ("Not working", Filter::NotWorking),
++   ] {
++      let count = count(filter);
++      if count > 0 || filter == chosen {
++         choices.push((format!("{name}, {count}"), filter));
++      }
++   }
++   if choices.len() == 1 {
++      choices.clear();
++   }
++   choices
++}
++
++fn filters(b: &Builder, snapshot: &Snapshot<'_>, chosen: Filter) -> Option<RawDiv> {
++   let choices = choices(chosen, |filter| count(snapshot, filter, new_features()));
++   if choices.is_empty() {
++      return None;
++   }
++   let control = themes::segments_of(
++      b,
++      choices.iter().map(|(label, filter)| {
++         let filter = *filter;
++         let press = move || {
++            show(filter);
++            crate::settings::redraw();
++         };
++         (
++            label.as_str(),
++            filter == chosen,
++            Action::Press(Arc::new(press)),
++         )
++      }),
++   );
++   let below = b.px(10.0);
++   let mut row = b.push_div(b.h_row(0.0, false), control);
++   b.style_div(&mut row, |s| s.length(s.at.padding[2], below));
++   Some(row)
++}
++
++const fn nothing(searches: bool, filter: Filter) -> &'static str {
++   match filter {
++      Filter::All if searches => {
++         "Nothing matches your search. Names of Vencord plugins work here too, so a plugin that \
++          doesn't show up isn't in Plumecord."
++      },
++      _ if searches => "Nothing here matches your search. Try it again under All.",
++      Filter::All | Filter::On => "Nothing is on yet.",
++      Filter::New => "This version has no new features.",
++      Filter::NotWorking => "Nothing you turned on has a problem right now.",
++   }
++}
++
++fn results(b: &Builder, snapshot: &Snapshot<'_>, query: &str, filter: Filter) -> RawDiv {
++   let rows = {
++      let mut shown = shown();
++      let rows = found(snapshot, query, filter, new_features(), &shown.kept);
++      if filter != Filter::All {
++         shown
++            .kept
++            .extend(rows.iter().map(|found| found.row.id.clone()));
++      }
++      rows
++   };
++   let searches = !query.is_empty();
++   if rows.is_empty() {
++      let line = b
++         .text_line(nothing(searches, filter), b.theme.muted, ROW_TEXT_PX)
++         .unwrap_or_else(|| b.raw_div());
++      return b.plain_rows([line]);
++   }
++   let mut list = b.plain_rows(rows.iter().map(|found| result_row(b, found)));
++   if searches && let Some(mut line) = b.text_line(FROM_VENCORD, b.theme.muted, FINE_PX) {
++      let above = b.px(14.0);
++      b.style_div(&mut line, |s| s.length(s.at.padding[0], above));
++      list = b.push_div(list, line);
++   }
++   list
++}
++
++pub(super) fn new_rows(b: &Builder) -> Vec<RawDiv> {
++   found(
++      &loaded().snapshot(),
++      "",
++      Filter::New,
++      new_features(),
++      &NOTHING,
++   )
++   .iter()
++   .map(|found| result_row(b, found))
++   .collect()
++}
++
++fn result_row(b: &Builder, found: &Found) -> RawDiv {
++   if found.row.built_in {
++      let text = b.note_setting(&found.row.title, &found.row.description);
++      return with_place(b, text, BUILT_IN);
++   }
++   toggle_row(b, &found.module, &found.row, Some(&found.place))
++}
++
++fn with_place(b: &Builder, text: RawDiv, place: &str) -> RawDiv {
++   match b.text_line(place, b.theme.muted, FINE_PX) {
++      Some(line) => b.push_div(b.push_div(b.v_stack(4.0), text), line),
++      None => text,
++   }
+ }
+ 
+ pub(super) fn shrink(b: &Builder, mut div: RawDiv) -> RawDiv {
+@@ -547,7 +784,9 @@ fn module_page(b: &Builder, module: &Module, rows: &[ToggleRow]) -> RawDiv {
+       body = b.push_div(body, title);
+    }
+    let (switches, built_in) = split(rows);
+-   let list = switches.iter().map(|row| toggle_row(b, module, row));
++   let list = switches
++      .iter()
++      .map(|row| toggle_row(b, module.id.as_str(), row, None));
+    body = b.push_div(body, b.plain_rows(list));
+    if built_in.is_empty() {
+       return body;
+@@ -605,11 +844,11 @@ fn toggle_text(b: &Builder, row: &ToggleRow) -> RawDiv {
+    b.push_div(b.push_div(b.v_stack(4.0), head), text)
+ }
+ 
+-fn toggle_row(b: &Builder, module: &Module, row: &ToggleRow) -> RawDiv {
++fn toggle_row(b: &Builder, module: &str, row: &ToggleRow, place: Option<&str>) -> RawDiv {
+    let mut controls = b.h_row(12.0, false);
+    let open = || {
+       Action::Open(Open::Toggle {
+-         module: module.id.0.clone(),
++         module: module.to_owned(),
+          toggle: row.id.clone(),
+       })
+    };
+@@ -628,15 +867,20 @@ fn toggle_row(b: &Builder, module: &Module, row: &ToggleRow) -> RawDiv {
+          b.switch(
+             &format!("plumecord-toggle-{}", row.id),
+             &row.title,
+-            stands(&module.id.0, &row.id, row.enabled),
++            stands(module, &row.id, row.enabled),
+             Action::SetToggle {
+-               module: module.id.0.clone(),
++               module: module.to_owned(),
+                toggle: row.id.clone(),
+             },
+          ),
+       );
+    }
+-   b.setting_row(b.clickable(toggle_text(b, row), open()), controls)
++   let mut text = toggle_text(b, row);
++   if let Some(place) = place {
++      text = with_place(b, text, place);
++   }
++   let id = format!("plumecord-open-{}", row.id);
++   b.setting_row(b.lit(text, &id, 12.0, 8.0, open()), controls)
+ }
+ 
+ #[cfg(test)]
+@@ -663,11 +907,15 @@ mod tests {
+    };
+ 
+    use super::{
++      Filter,
+       Turn,
+       W_FULL,
++      choices,
+       complete,
+       gpui_px,
++      known_after_start,
+       note,
++      nothing,
+       snapshot_plugins,
+       split,
+       stands,
+@@ -711,6 +959,87 @@ mod tests {
+       assert!(broken.is_err() && !stands("m", "a", false));
+    }
+ 
++   #[test]
++   fn filters_show_only_what_has_something_in_it() {
++      let labels = |chosen, counts: [usize; 3]| {
++         choices(chosen, |filter| {
++            match filter {
++               Filter::All => unreachable!("all features have no count"),
++               Filter::On => counts[0],
++               Filter::New => counts[1],
++               Filter::NotWorking => counts[2],
++            }
++         })
++         .into_iter()
++         .map(|(label, _)| label)
++         .collect::<Vec<_>>()
++      };
++      assert_eq!(labels(Filter::All, [14, 3, 1]), [
++         "All",
++         "On, 14",
++         "New, 3",
++         "Not working, 1"
++      ]);
++      assert_eq!(labels(Filter::All, [2, 0, 0]), ["All", "On, 2"]);
++      assert!(
++         labels(Filter::All, [0; 3]).is_empty(),
++         "nothing to choose from"
++      );
++      assert_eq!(
++         labels(Filter::On, [0; 3]),
++         ["All", "On, 0"],
++         "the chosen one stays after the last switch went off"
++      );
++   }
++
++   #[test]
++   fn an_empty_search_says_where_to_look_next() {
++      assert!(nothing(true, Filter::All).contains("isn't in Plumecord."));
++      assert!(nothing(true, Filter::On).contains("under All"));
++      assert_eq!(nothing(false, Filter::On), "Nothing is on yet.");
++   }
++
++   #[test]
++   fn new_features_are_remembered_for_the_next_version() {
++      let index = |ids: &[&str]| {
++         let toggles: Vec<_> = ids
++            .iter()
++            .map(|id| {
++               serde_json::json!({
++                  "id": id,
++                  "title": id,
++                  "risk": ["cosmetic"],
++                  "status": "shipped"
++               })
++            })
++            .collect();
++         serde_json::from_value::<Index>(serde_json::json!({
++            "schema": 1,
++            "modules": [{
++               "id": "chat",
++               "name": "Chat",
++               "summary": "Chat helpers",
++               "tier": "P1",
++               "version": "0.1.0",
++               "authors": [],
++               "toggle": toggles
++            }]
++         }))
++         .unwrap()
++      };
++      let home = std::env::temp_dir().join(format!("plumecord-new-{}", std::process::id()));
++      std::fs::create_dir_all(&home).unwrap();
++      let new = |version: &str, ids: &[&str]| {
++         let known = known_after_start(&home, version, &index(ids)).unwrap();
++         known.new.into_iter().collect::<Vec<_>>()
++      };
++      assert!(new("0.1.0", &["A"]).is_empty());
++      assert_eq!(new("0.2.0", &["A", "B"]), ["B"]);
++      assert_eq!(new("0.2.0", &["A", "B"]), ["B"], "until the next version");
++      assert!(new("0.3.0", &["A", "B"]).is_empty());
++      std::fs::remove_dir_all(&home).unwrap();
++   }
++
+    #[test]
+    fn snapshot_maps_plugin_states() {
+       let switch = |key: &str, control| {
+diff --git a/crates/runtime-desktop/src/gpui/page.rs b/crates/runtime-desktop/src/gpui/page.rs
+index 6ec0b2e7..8fd1e405 100644
+--- a/crates/runtime-desktop/src/gpui/page.rs
++++ b/crates/runtime-desktop/src/gpui/page.rs
+@@ -50,10 +50,10 @@ pub(super) fn render(
+       column = b.push_div(column, b.divider());
+    }
+ 
+-   let page = ui
+-      .open
+-      .as_ref()
+-      .and_then(|open| plugin_page::render(b, &modules::loaded(), open, window, app));
++   let page = ui.open.as_ref().and_then(|open| {
++      let from = ui.module.is_none().then(|| ui.tab.title());
++      plugin_page::render(b, &modules::loaded(), open, from, window, app)
++   });
+    if let Some(open) = page {
+       column = b.push_div(column, open);
+       page_out(b, column, sret);
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index 1e275be7..1c943399 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -147,6 +147,7 @@ pub(super) fn render(
+    b: &Builder,
+    loaded: &Loaded,
+    open: &Open,
++   from: Option<&str>,
+    window: *mut c_void,
+    app: *mut c_void,
+ ) -> Option<RawDiv> {
+@@ -155,7 +156,7 @@ pub(super) fn render(
+       Open::Plugin(name) => plugin_page(loaded, name)?,
+    };
+    let mut body = b.v_stack(0.0);
+-   if let Some(back) = b.back(&page.back, Action::CloseSettings) {
++   if let Some(back) = b.back(from.unwrap_or(&page.back), Action::CloseSettings) {
+       body = b.push_div(body, back);
+    }
+    if let Some(title) = b.page_title(&page.title) {
+diff --git a/crates/runtime-desktop/src/gpui/settings_file.rs b/crates/runtime-desktop/src/gpui/settings_file.rs
+new file mode 100644
+index 00000000..68794673
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/settings_file.rs
+@@ -0,0 +1,825 @@
++use std::{
++   collections::{
++      BTreeMap,
++      BTreeSet,
++   },
++   fs::File,
++   io::{
++      self,
++      Read,
++   },
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::{
++      Arc,
++      Mutex,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         AtomicU64,
++         Ordering,
++      },
++   },
++   thread,
++   time::{
++      Duration,
++      SystemTime,
++   },
++};
++
++use phoenix_ui_desktop::Pick;
++use plumecord_import::{
++   Backup,
++   Before,
++   FILE_NAME,
++   LISTS,
++   LeftOut,
++   Loading,
++   MAX_FILE,
++   Noted,
++   Saved,
++   Target,
++   Themes,
++   newest,
++   note,
++   restore_from,
++   snapshot,
++   undo,
++   write_atomic,
++};
++use plumecord_manifest::ToggleId;
++use plumecord_settings_ui::model::{
++   ToggleState,
++   all_off,
++   third_party,
++};
++use plumecord_themes::store::Carried;
++use serde_json::Value;
++
++use super::{
++   Action,
++   Builder,
++   RawDiv,
++   find_feature,
++   modules,
++   themes,
++};
++use crate::{
++   modal::{
++      self,
++      ChoiceOption,
++      ModalButton,
++      ModalSection,
++      PageModalSpec,
++   },
++   vencord_import::{
++      NOT_RESTORED,
++      frozen,
++      option,
++      specs,
++   },
++};
++
++const WAIT: Duration = Duration::from_secs(600);
++const PICK: Pick = Pick {
++   title:      "Load Settings from a File",
++   label:      "Plumecord settings",
++   extensions: &["json"],
++};
++const SHOWS_THEMES: &str = "DesktopThemes";
++const SAVE: &str = "Save to a file";
++const LOAD: &str = "Load from a file";
++const NOT_READ: &str = "The settings could not be read, so nothing was changed.";
++const NOT_CHANGED: &str = "The change could not be saved. Everything is as it was.";
++const IN_SAFE_MODE: &str = "Restart Discord normally first, features are off in safe mode";
++const FILE_CHANGES: &str = "Only load a file from yourself or somebody you trust, it can change what \
++                            you send. This is what changes. Your settings are saved first, so Go Back under \
++                            General can bring them back. Logins, keys and plugins you added are \
++                            never in a file, and neither are GIF names, favorite files, hidden \
++                            chats, ignored calls or lists of user and chat IDs, because they \
++                            point to people and chats. All of these stay as they are.";
++
++static BUSY: AtomicBool = AtomicBool::new(false);
++static PAGE: AtomicU64 = AtomicU64::new(0);
++static NEWEST: Mutex<Option<Option<(Before, u64)>>> = Mutex::new(None);
++
++pub fn backups_changed() {
++   *NEWEST.lock().unwrap_or_else(PoisonError::into_inner) = None;
++}
++
++fn last_change() -> Option<(Before, u64)> {
++   *NEWEST
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .get_or_insert_with(|| {
++         let backup = newest(&phoenix_runtime::state()?.home)?;
++         Some((backup.noted.before, backup.taken))
++      })
++}
++
++fn when(taken: u64, now: i64, clock: &phoenix_runtime::markup::Clock) -> String {
++   let secs = i64::try_from(taken / 1000).unwrap_or(i64::MAX);
++   let text = crate::markup::spoken(secs, now, clock);
++   for (day, lower) in [("Today", "today"), ("Yesterday", "yesterday")] {
++      if let Some(rest) = text.strip_prefix(day) {
++         return format!("{lower}{rest}");
++      }
++   }
++   text
++}
++
++fn when_here(taken: u64) -> String {
++   when(taken, crate::markup::now(), &crate::markup::clock())
++}
++
++pub(super) fn rows(b: &Builder) -> Vec<RawDiv> {
++   let press = |run: fn()| Action::Press(Arc::new(move || off_page(run)));
++   let mut rows = vec![
++      b.action_setting(
++         "plumecord-save-settings",
++         SAVE,
++         "Features, settings, keywords, your own commands and themes. No logins, keys or lists of \
++          people and chats",
++         "Save",
++         press(save),
++      ),
++      b.action_setting(
++         "plumecord-load-settings",
++         LOAD,
++         "To bring your settings to another PC. Shows what changes before anything happens",
++         "Load",
++         press(load),
++      ),
++   ];
++   if let Some((before, taken)) = last_change() {
++      rows.push(b.action_setting(
++         "plumecord-go-back",
++         "Go back",
++         &format!(
++            "Your settings as they were before {}, {}. Restarts Discord",
++            before.name(),
++            when_here(taken)
++         ),
++         "Go Back",
++         press(go_back),
++      ));
++   }
++   rows.push(b.action_setting(
++      "plumecord-all-off",
++      "Turn everything off",
++      "Features and plugins you added. Their settings stay",
++      "Turn Off",
++      press(turn_off),
++   ));
++   rows
++}
++
++fn off_page(run: fn()) {
++   if BUSY.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   let started = thread::Builder::new()
++      .name("plumecord-settings-file".to_owned())
++      .spawn(move || {
++         struct Done;
++         impl Drop for Done {
++            fn drop(&mut self) {
++               BUSY.store(false, Ordering::Release);
++            }
++         }
++         let _done = Done;
++         run();
++      });
++   if started.is_err() {
++      BUSY.store(false, Ordering::Release);
++   }
++}
++
++fn say(title: &str, text: &str) {
++   modal::ask(
++      title.to_owned(),
++      Some(ModalSection::Text {
++         title: None,
++         text:  text.to_owned(),
++      }),
++      vec![option("OK")],
++      WAIT,
++   );
++}
++
++fn not_now() -> bool {
++   if phoenix_runtime::safe_mode() {
++      phoenix_ui_desktop::toast(IN_SAFE_MODE);
++      return true;
++   }
++   find_feature::in_the_way()
++}
++
++fn lists() -> BTreeMap<String, Value> {
++   LISTS
++      .iter()
++      .filter_map(|list| {
++         let json = phoenix_runtime::wasm_stored(list.plugin, list.key)?;
++         Some((list.id(), serde_json::from_str(&json).ok()?))
++      })
++      .collect()
++}
++
++fn keep_list(id: &str, value: Option<&Value>) -> bool {
++   if lists().get(id) == value {
++      return true;
++   }
++   let json = value.map(Value::to_string);
++   LISTS
++      .iter()
++      .find(|list| list.id() == id)
++      .is_none_or(|list| phoenix_runtime::keep_wasm_stored(list.plugin, list.key, json.as_deref()))
++}
++
++fn choices(path: &Path) -> io::Result<Vec<u8>> {
++   match std::fs::read(path) {
++      Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
++      read => read,
++   }
++}
++
++fn now<T>(run: impl FnOnce(&Target<'_>, &[u8]) -> T) -> Option<T> {
++   phoenix_runtime::save_now();
++   let current = phoenix_runtime::state().and_then(|state| choices(&state.choices_path()).ok())?;
++   let loaded = modules::loaded();
++   let specs = specs(&loaded.infos);
++   let snapshot = loaded.snapshot();
++   Some(run(
++      &Target {
++         index:   snapshot.index,
++         plugins: snapshot.plugins,
++         specs:   Some(&specs),
++      },
++      &current,
++   ))
++}
++
++fn save() {
++   if not_now() {
++      return;
++   }
++   let carried = themes::carried();
++   let themes = Themes {
++      own:    carried.own,
++      chosen: carried.chosen,
++   };
++   let version = crate::managed::running().unwrap_or_default();
++   let Some((saved, left_out)) =
++      now(|target, current| plumecord_import::save(target, current, &lists(), themes, version))
++   else {
++      say(SAVE, NOT_READ);
++      return;
++   };
++   let path = match phoenix_ui_desktop::save_path(FILE_NAME) {
++      Ok(Some(path)) => path,
++      Ok(None) => return,
++      Err(err) => {
++         log::warn!("settings file: no place to save it, {err}");
++         phoenix_ui_desktop::toast("Couldn't ask where to save the file");
++         return;
++      },
++   };
++   match write_atomic(&path, &saved.json()) {
++      Ok(()) => {
++         log::info!("settings file: saved, {left_out:?}");
++         phoenix_ui_desktop::toast(&saved_text(left_out));
++      },
++      Err(err) => {
++         log::warn!("settings file: not saved, {}", err.kind());
++         phoenix_ui_desktop::toast("Couldn't save the file there");
++      },
++   }
++}
++
++fn saved_text(left_out: LeftOut) -> String {
++   let mut text = match left_out.keys {
++      0 => "Settings saved".to_owned(),
++      1 => "Settings saved. 1 entry stayed out, it looks like a login or key".to_owned(),
++      keys => format!("Settings saved. {keys} entries stayed out, they look like logins or keys"),
++   };
++   if left_out.places > 0 {
++      text.push_str(". Lists of people and chats are not in the file");
++   }
++   text
++}
++
++fn read(path: &Path) -> Result<Saved, String> {
++   let mut bytes = Vec::new();
++   File::open(path)
++      .and_then(|file| {
++         file
++            .take(u64::try_from(MAX_FILE).unwrap_or(u64::MAX) + 1)
++            .read_to_end(&mut bytes)
++      })
++      .map_err(|err| {
++         log::warn!("settings file: not opened, {}", err.kind());
++         "The file could not be opened.".to_owned()
++      })?;
++   Saved::parse(&bytes).map_err(|err| format!("{err}."))
++}
++
++struct Work {
++   loading: Loading,
++   themes:  Carried,
++   choose:  bool,
++}
++
++fn load() {
++   if not_now() {
++      return;
++   }
++   let Some(path) = phoenix_ui_desktop::pick_path(&PICK) else {
++      return;
++   };
++   let saved = match read(&path) {
++      Ok(saved) => saved,
++      Err(text) => {
++         say(LOAD, &text);
++         return;
++      },
++   };
++   let carried = Carried {
++      own:    saved.themes.own.clone(),
++      chosen: saved.themes.chosen.clone(),
++   };
++   let choose =
++      saved.turns_on(SHOWS_THEMES) && carried.chosen.is_some() && themes::nothing_chosen();
++   let mut lines = themes::unknown(&carried);
++   if choose {
++      lines.push("The theme from the file, because you haven't picked one here yet".to_owned());
++   }
++   let themed = !lines.is_empty();
++   let Some(loading) =
++      now(|target, current| plumecord_import::load(&saved, target, current, &lists(), lines))
++   else {
++      say(LOAD, NOT_READ);
++      return;
++   };
++   log::info!(
++      "settings file: {} changes, {} to confirm, settings of {} plugins, {} lists",
++      loading.changes.len(),
++      loading.confirm.len(),
++      loading.reset.len(),
++      loading.lists.len()
++   );
++   if loading.is_empty() && !themed {
++      say(LOAD, nothing_changes(&loading));
++      return;
++   }
++   let work = Arc::new(Work {
++      loading,
++      themes: carried,
++      choose,
++   });
++   PAGE.store(modal::open_page(page(&work, apply_file)), Ordering::Release);
++}
++
++fn nothing_changes(loading: &Loading) -> &'static str {
++   if loading.report.is_empty() {
++      "This file has the settings you already have. Nothing changes."
++   } else if loading.leaves_some() {
++      "Nothing changes. The rest of this file can't be used here."
++   } else {
++      "Nothing changes. The rest of this file is for features this version of Plumecord doesn't \
++       have."
++   }
++}
++
++fn page(work: &Arc<Work>, run: fn(&Work)) -> PageModalSpec {
++   let mut sections = vec![ModalSection::Notice {
++      title:  String::new(),
++      text:   FILE_CHANGES.to_owned(),
++      danger: false,
++   }];
++   sections.extend(work.loading.report.iter().map(|section| {
++      ModalSection::List {
++         title: section.title.to_owned(),
++         note:  section.note.map(str::to_owned),
++         rows:  section.lines.clone(),
++      }
++   }));
++   let work = Arc::clone(work);
++   sections.push(ModalSection::Footer(vec![ModalButton {
++      label:    "Load and Restart Discord".to_owned(),
++      icon:     None,
++      size:     None,
++      danger:   false,
++      primary:  true,
++      on_press: Arc::new(move || {
++         let work = Arc::clone(&work);
++         let _ = thread::Builder::new()
++            .name("plumecord-settings-file".to_owned())
++            .spawn(move || run(&work));
++      }),
++   }]));
++   PageModalSpec {
++      title: LOAD.to_owned(),
++      sections,
++      frames: Vec::new(),
++   }
++}
++
++fn back_up(home: &Path, before: Before) -> io::Result<(PathBuf, Noted)> {
++   phoenix_runtime::save_now();
++   let mut now = lists();
++   let noted = Noted {
++      before,
++      lists: LISTS
++         .iter()
++         .map(|list| (list.id(), now.remove(&list.id())))
++         .collect(),
++      theme: None,
++   };
++   let path = snapshot(home, SystemTime::now())?;
++   let written = note(&path, &noted).inspect_err(|_| {
++      let _ = std::fs::remove_dir_all(&path);
++   });
++   backups_changed();
++   written.map(|()| (path, noted))
++}
++
++fn put_back(home: &Path, path: &Path, noted: &Noted) -> bool {
++   let lists = noted.lists.iter().fold(true, |kept, (id, value)| {
++      keep_list(id, value.as_ref()) && kept
++   });
++   if let Some(theme) = &noted.theme {
++      themes::unchoose(theme);
++   }
++   let files = undo(home, path).inspect_err(|err| {
++      log::error!("settings file: putting it back failed, {}", err.kind());
++   });
++   backups_changed();
++   lists && files.is_ok()
++}
++
++fn apply_file(work: &Work) {
++   if BUSY.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   if let Err(text) = load_now(work) {
++      say(LOAD, text);
++   }
++   BUSY.store(false, Ordering::Release);
++}
++
++fn load_now(work: &Work) -> Result<(), &'static str> {
++   let loading = &work.loading;
++   let confirmed: BTreeSet<ToggleId> = loading
++      .confirm
++      .iter()
++      .filter(|change| modules::agreed(change.module.as_str(), change.toggle.as_str()))
++      .map(|change| change.toggle.clone())
++      .collect();
++   let Some(state) = phoenix_runtime::state() else {
++      return Err(NOT_READ);
++   };
++   let path = state.choices_path();
++   let home = state.home.as_path();
++   let (backup, mut noted) = back_up(home, Before::File).map_err(|err| {
++      log::error!("settings file: no backup, {}", err.kind());
++      NOT_READ
++   })?;
++   let brought = themes::bring(&work.themes, work.choose);
++   noted.theme = brought.chosen.map(|id| id.to_string());
++   let done = note(&backup, &noted).and_then(|()| {
++      if loading
++         .lists
++         .iter()
++         .all(|(id, value)| keep_list(id, Some(value)))
++      {
++         Ok(())
++      } else {
++         Err(io::Error::other("a list was not saved"))
++      }
++   });
++   let written = done.and_then(|()| {
++      phoenix_runtime::save_now();
++      let bytes = plumecord_import::loaded(&choices(&path)?, loading, &confirmed, modules::index());
++      frozen(|| write_atomic(&path, &bytes))
++   });
++   if let Err(err) = written {
++      log::error!("settings file: not loaded, {}", err.kind());
++      return Err(if put_back(home, &backup, &noted) {
++         NOT_CHANGED
++      } else {
++         NOT_RESTORED
++      });
++   }
++   modal::close_page(PAGE.load(Ordering::Acquire));
++   log::info!(
++      "settings file: loaded with {} of {} confirmations and {} themes",
++      confirmed.len(),
++      loading.confirm.len(),
++      brought.added
++   );
++   restart_or_put_back(home, backup, noted);
++   Ok(())
++}
++
++fn restart_or_put_back(home: &'static Path, backup: PathBuf, noted: Noted) {
++   crate::restart_or(move || {
++      if put_back(home, &backup, &noted) {
++         "Couldn't restart Discord, so everything is as it was"
++      } else {
++         "Couldn't restart Discord. Press Go Back under General to put your settings back"
++      }
++   });
++}
++
++fn go_back() {
++   if find_feature::in_the_way() {
++      return;
++   }
++   let Some(home) = phoenix_runtime::state().map(|state| state.home.as_path()) else {
++      return;
++   };
++   let Some(to) = newest(home) else {
++      backups_changed();
++      crate::settings::redraw();
++      return;
++   };
++   let saved = |folder: &Path| choices(&folder.join("plugins.json")).ok();
++   let log = saved(home)
++      .zip(saved(&to.path))
++      .is_some_and(|(now, then)| plumecord_import::log_may_shrink(&now, &then));
++   let (text, options) = back_question(&to, &when_here(to.taken), log);
++   let picked = modal::ask(
++      "Go back?".to_owned(),
++      Some(ModalSection::Text { title: None, text }),
++      options,
++      WAIT,
++   );
++   if picked != 0 {
++      return;
++   }
++   let (backup, noted) = match back_up(home, Before::Back) {
++      Ok(made) => made,
++      Err(err) => {
++         log::error!("going back: no backup, {}", err.kind());
++         say("Go back", NOT_READ);
++         return;
++      },
++   };
++   if let Some(theme) = &to.noted.theme {
++      themes::unchoose(theme);
++   }
++   let listed = to
++      .noted
++      .lists
++      .iter()
++      .all(|(id, value)| keep_list(id, value.as_ref()));
++   let restored = if listed {
++      frozen(|| {
++         restore_from(home, &to.path)?;
++         crate::looks::reload_saved();
++         Ok(())
++      })
++   } else {
++      Err(io::Error::other("a list was not saved"))
++   };
++   if let Err(err) = restored {
++      log::error!("going back: it failed, {}", err.kind());
++      let same = put_back(home, &backup, &noted);
++      say("Go back", if same { NOT_CHANGED } else { NOT_RESTORED });
++      return;
++   }
++   log::info!("going back: to before {}", to.noted.before.name());
++   restart_or_put_back(home, backup, noted);
++}
++
++fn back_question(to: &Backup, when: &str, log: bool) -> (String, Vec<ChoiceOption>) {
++   let log = if log {
++      " Your message log follows the old settings again. What they don't keep is deleted from it \
++       for good."
++   } else {
++      ""
++   };
++   (
++      format!(
++         "Features and settings go back to how they were before {}, {when}. Changes you made \
++          after that are undone too. If you change your mind, Go Back again brings it all back. \
++          Discord restarts.{log}",
++         to.noted.before.name()
++      ),
++      vec![option("Go Back and Restart"), option("Cancel")],
++   )
++}
++
++fn off_question(features: usize, added: usize) -> String {
++   let count = |count: usize, one: &str, many: &str| {
++      let what = if count == 1 { one } else { many };
++      format!("{count} {what}")
++   };
++   let features = count(features, "feature", "features");
++   let what = match added {
++      0 => features,
++      added => {
++         format!(
++            "{features} and {}",
++            count(added, "plugin you added", "plugins you added")
++         )
++      },
++   };
++   format!("Turns off {what}. Their settings stay, and Go Back turns them on again.")
++}
++
++fn turn_off() {
++   if not_now() {
++      return;
++   }
++   let loaded = modules::loaded();
++   let snapshot = loaded.snapshot();
++   let calls = all_off(&snapshot);
++   if calls.is_empty() {
++      phoenix_ui_desktop::toast("Everything is off already");
++      return;
++   }
++   let features = modules::on(&snapshot);
++   let added = third_party(&snapshot)
++      .iter()
++      .filter(|plugin| !plugin.bundled && plugin.on)
++      .count();
++   let picked = modal::ask(
++      "Turn everything off?".to_owned(),
++      Some(ModalSection::Text {
++         title: None,
++         text:  off_question(features, added),
++      }),
++      vec![
++         ChoiceOption {
++            label:  "Turn Off".to_owned(),
++            danger: true,
++         },
++         option("Cancel"),
++      ],
++      WAIT,
++   );
++   let Some(home) = phoenix_runtime::state()
++      .map(|state| state.home.as_path())
++      .filter(|_| picked == 0)
++   else {
++      return;
++   };
++   if let Err(err) = back_up(home, Before::Off) {
++      log::error!("everything off: no backup, {}", err.kind());
++      say("Turn everything off", NOT_READ);
++      return;
++   }
++   modules::run_calls(calls);
++   log::info!("everything off: {features} features and {added} added plugins");
++   phoenix_ui_desktop::toast("Everything is off. Go Back under General turns it on again");
++}
++
++pub(super) const fn is_on(state: &ToggleState, enabled: bool) -> bool {
++   enabled && !matches!(state, ToggleState::Blocked(_) | ToggleState::Missing)
++}
++
++#[cfg(test)]
++mod tests {
++   use std::path::PathBuf;
++
++   use phoenix_runtime::markup::Clock;
++   use plumecord_import::{
++      Backup,
++      Before,
++      LeftOut,
++      Loading,
++      Noted,
++      Section,
++   };
++   use plumecord_themes::store::Carried;
++
++   use super::{
++      Arc,
++      ModalSection,
++      ToggleState,
++      Work,
++      back_question,
++      is_on,
++      nothing_changes,
++      off_question,
++      page,
++      read,
++      saved_text,
++      when,
++   };
++
++   fn section(title: &'static str, lines: &[&str]) -> Section {
++      Section {
++         title,
++         note: None,
++         lines: lines.iter().map(|line| (*line).to_owned()).collect(),
++      }
++   }
++
++   #[test]
++   fn the_page_shows_every_change_before_the_button() {
++      let work = Arc::new(Work {
++         loading: Loading {
++            report: vec![
++               section("Turned on", &["Clean links", "Quick reply"]),
++               section("Themes", &["Dusk"]),
++            ],
++            ..Loading::default()
++         },
++         themes:  Carried::default(),
++         choose:  false,
++      });
++      let spec = page(&work, |_| panic!("nothing runs before the press"));
++      let [
++         ModalSection::Notice {
++            text,
++            danger: false,
++            ..
++         },
++         ModalSection::List { title, rows, .. },
++         ModalSection::List { .. },
++         ModalSection::Footer(buttons),
++      ] = spec.sections.as_slice()
++      else {
++         panic!("notice, one list per report section, footer");
++      };
++      assert!(text.contains("lists of user and chat IDs"));
++      assert_eq!((title.as_str(), rows.len()), ("Turned on", 2));
++      assert_eq!(buttons[0].label, "Load and Restart Discord");
++   }
++
++   #[test]
++   fn a_file_that_changes_nothing_says_why() {
++      let mut loading = Loading::default();
++      assert!(nothing_changes(&loading).contains("already have"));
++      loading.report = vec![section("Not in this version of Plumecord", &["Later"])];
++      assert!(nothing_changes(&loading).contains("doesn't have"));
++      loading
++         .report
++         .push(section("Left as they are", &["Keywords"]));
++      assert!(nothing_changes(&loading).contains("can't be used here"));
++   }
++
++   #[test]
++   fn a_wrong_file_gets_a_plain_answer() {
++      let path = std::env::temp_dir().join(format!("plumecord-wrong-{}.json", std::process::id()));
++      std::fs::write(&path, "{}").unwrap();
++      assert_eq!(
++         read(&path).unwrap_err(),
++         "This file has no Plumecord settings in it."
++      );
++      std::fs::remove_file(&path).unwrap();
++      assert_eq!(read(&path).unwrap_err(), "The file could not be opened.");
++   }
++
++   #[test]
++   fn the_way_back_names_the_change_and_the_time() {
++      let clock = Clock::utc(false);
++      let noon = 1_766_404_800_i64;
++      let taken = u64::try_from(noon).unwrap() * 1000 + 999;
++      assert_eq!(when(taken, noon + 60, &clock), "today at 12:00");
++      assert_eq!(when(taken, noon + 86_400, &clock), "yesterday at 12:00");
++      assert_eq!(
++         when(taken, noon + 5 * 86_400, &clock),
++         "Dec 22, 2025, 12:00"
++      );
++      let to = Backup {
++         path: PathBuf::new(),
++         taken,
++         noted: Noted {
++            before: Before::File,
++            ..Noted::default()
++         },
++      };
++      let (text, options) = back_question(&to, "today at 12:00", false);
++      assert!(text.contains("before loading a file, today at 12:00."));
++      assert_eq!(options[0].label, "Go Back and Restart");
++      assert!(!text.contains("message log"));
++      let (text, _) = back_question(&to, "today at 12:00", true);
++      assert!(text.contains("message log"));
++   }
++
++   #[test]
++   fn questions_count_in_plain_words() {
++      assert!(off_question(1, 0).starts_with("Turns off 1 feature. "));
++      assert!(off_question(14, 1).starts_with("Turns off 14 features and 1 plugin you added. "));
++      let text = |keys, places| saved_text(LeftOut { keys, places });
++      assert_eq!(text(0, 0), "Settings saved");
++      assert!(text(1, 0).ends_with("1 entry stayed out, it looks like a login or key"));
++      assert!(text(3, 0).contains("3 entries"));
++      assert_eq!(
++         text(0, 2),
++         "Settings saved. Lists of people and chats are not in the file"
++      );
++   }
++
++   #[test]
++   fn a_broken_feature_still_counts_as_on() {
++      assert!(is_on(&ToggleState::Unavailable(String::new()), true));
++      assert!(!is_on(&ToggleState::Blocked(String::new()), true));
++      assert!(!is_on(&ToggleState::Off, false));
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index 5aaa7c65..034a9ade 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -27,6 +27,7 @@ pub(crate) use editor::leave;
+ pub(super) use tab::{
+    peek_pill,
+    render_tab,
++   segments_of,
+ };
+ pub(super) use work::{
+    Act,
+@@ -37,7 +38,12 @@ pub(super) use work::{
+ };
+ pub(crate) use work::{
+    adjust_ended,
++   bring,
++   carried,
+    load_saved,
++   nothing_chosen,
++   unchoose,
++   unknown,
+ };
+ 
+ const MAX_FILE: usize = phoenix_themes::import::MAX_THEME_BYTES;
+diff --git a/crates/runtime-desktop/src/gpui/themes/tab.rs b/crates/runtime-desktop/src/gpui/themes/tab.rs
+index 75926575..5c374199 100644
+--- a/crates/runtime-desktop/src/gpui/themes/tab.rs
++++ b/crates/runtime-desktop/src/gpui/themes/tab.rs
+@@ -552,6 +552,20 @@ pub(super) fn slider(b: &Builder, slider: &Slider<'_>, act: impl Fn(usize) -> Ac
+ }
+ 
+ pub(super) fn segmented(b: &Builder, options: Vec<(&str, bool, Act)>) -> RawDiv {
++   segments_of(
++      b,
++      options
++         .into_iter()
++         .map(|(text, on, act)| (text, on, theme(act))),
++   )
++}
++
++pub(in crate::gpui) fn segments_of<'a>(
++   b: &Builder,
++   options: impl IntoIterator<Item = (&'a str, bool, Action)>,
++) -> RawDiv {
++   let (edge, across, down) = (b.px(3.0), b.px(12.0), b.px(7.0));
++   let (outer, inner) = (b.px(8.0), b.px(5.0));
+    let mut control = styled(b, b.h_row(0.0, false), |s| {
+       s.length(s.at.min_size[0], gpui_px(TRACK));
+       s.float(s.at.flex_shrink, 0.0);
+@@ -560,7 +574,7 @@ pub(super) fn segmented(b: &Builder, options: Vec<(&str, bool, Act)>) -> RawDiv
+       s.lengths(&s.at.border_widths, gpui_px(1.0));
+       s.hsla(s.at.border_color, b.theme.field);
+    });
+-   for (text, on, act) in options {
++   for (text, on, action) in options {
+       let color = if on { b.theme.text } else { b.theme.muted };
+       let Some(text) = label(b, text, color, b.px(ROW_TEXT_PX), b.px(18.0), Some(500.0)) else {
+          continue;
+@@ -577,7 +591,7 @@ pub(super) fn segmented(b: &Builder, options: Vec<(&str, bool, Act)>) -> RawDiv
+             s.solid_background(Palette::alpha(b.theme.text, 0.12));
+          }
+       });
+-      control = b.push_div(control, b.clickable(b.push_div(option, text), theme(act)));
++      control = b.push_div(control, b.clickable(b.push_div(option, text), action));
+    }
+    control
+ }
+diff --git a/crates/runtime-desktop/src/gpui/themes/work.rs b/crates/runtime-desktop/src/gpui/themes/work.rs
+index 9d084710..04c6a396 100644
+--- a/crates/runtime-desktop/src/gpui/themes/work.rs
++++ b/crates/runtime-desktop/src/gpui/themes/work.rs
+@@ -49,6 +49,8 @@ use plumecord_themes::{
+       self,
+       ACTIVE,
+       Broken,
++      Brought,
++      Carried,
+       Dirs,
+       Id,
+       Listed,
+@@ -1270,6 +1272,45 @@ pub(super) fn pick(to: Option<Id>) {
+    });
+ }
+ 
++pub(crate) fn carried() -> Carried {
++   dirs().map_or_else(Carried::default, |dirs| store::carried(&dirs))
++}
++
++pub(crate) fn unknown(carried: &Carried) -> Vec<String> {
++   dirs().map_or_else(Vec::new, |dirs| store::missing(carried, &dirs))
++}
++
++pub(crate) fn nothing_chosen() -> bool {
++   dirs().is_some_and(|dirs| store::untouched(&dirs))
++}
++
++pub(crate) fn bring(carried: &Carried, choose: bool) -> Brought {
++   let brought = job(|dirs, installed| Ok(store::bring(carried, choose, dirs, installed)))
++      .inspect_err(|_| log::warn!("themes: those of a file were not added"))
++      .unwrap_or_default();
++   if brought.chosen.is_some() {
++      show(true);
++   }
++   read_lists();
++   brought
++}
++
++pub(crate) fn unchoose(id: &str) {
++   let gone = job(|dirs, installed| {
++      let chosen = store::state(dirs)
++         .theme
++         .is_some_and(|chosen| chosen.to_string() == id);
++      let ours = chosen && store::unchanged(dirs);
++      if ours {
++         store::select(None, dirs, installed)?;
++      }
++      Ok(ours)
++   });
++   if gone.is_ok_and(|gone| gone) {
++      show(false);
++   }
++}
++
+ fn unreadable(theme: &Theme) -> bool {
+    low_contrast(theme, None).iter().any(|(front, back, ratio)| {
+       *front == "text.normal" && *back == "chat.background" && *ratio < UNREADABLE
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index f523137e..1fa65f18 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -2185,6 +2185,8 @@ impl Platform for Desktop {
+          }
+       }
+       std::thread::spawn(|| {
++         gpui::modules::note_features();
++         gpui::find_feature::after_start();
+          std::thread::sleep(Duration::from_secs(5));
+          let Some(text) = gpui::modules::startup_notice() else {
+             return;
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index 208251fe..c1c2242d 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -24,10 +24,7 @@ use phoenix_runtime::{
+       self,
+       Link,
+    },
+-   markup::{
+-      Clock,
+-      TimeStyle,
+-   },
++   markup::Clock,
+    moment::Place,
+ };
+ use phoenix_sigs::locate::links::{
+@@ -663,14 +660,7 @@ fn today(id: u64, now: i64, clock: &Clock) -> Option<bool> {
+ }
+ 
+ pub fn stamp(id: u64, now: i64, clock: &Clock) -> Option<String> {
+-   let sent = sent(id)?;
+-   let day = |at: i64| at.saturating_add((clock.offset)(at)).div_euclid(DAY);
+-   let time = clock.format(sent, TimeStyle::ShortTime, now);
+-   Some(match day(now) - day(sent) {
+-      0 => format!("Today at {time}"),
+-      1 => format!("Yesterday at {time}"),
+-      _ => clock.format(sent, TimeStyle::MediumDateTime, now),
+-   })
++   Some(crate::markup::spoken(sent(id)?, now, clock))
+ }
+ 
+ pub fn said(place: Place, id: u64) -> Option<String> {
+diff --git a/crates/runtime-desktop/src/markup.rs b/crates/runtime-desktop/src/markup.rs
+index 476d6bde..9d7257eb 100644
+--- a/crates/runtime-desktop/src/markup.rs
++++ b/crates/runtime-desktop/src/markup.rs
+@@ -28,6 +28,7 @@ use phoenix_runtime::markup::{
+    Markup,
+    Names,
+    Server,
++   TimeStyle,
+ };
+ 
+ use crate::mana_theme::{
+@@ -133,6 +134,17 @@ pub fn clock() -> Clock {
+    Clock::local()
+ }
+ 
++pub fn spoken(at: i64, now: i64, clock: &Clock) -> String {
++   const DAY: i64 = 24 * 60 * 60;
++   let day = |at: i64| at.saturating_add((clock.offset)(at)).div_euclid(DAY);
++   let time = clock.format(at, TimeStyle::ShortTime, now);
++   match day(now) - day(at) {
++      0 => format!("Today at {time}"),
++      1 => format!("Yesterday at {time}"),
++      _ => clock.format(at, TimeStyle::MediumDateTime, now),
++   }
++}
++
+ /// Seconds since the epoch, for relative timestamps.
+ pub fn now() -> i64 {
+    std::time::SystemTime::now()
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 642519a5..2bffd443 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1861,7 +1861,7 @@ pub struct PageField {
+ /// The Sunbird page's search box, which keeps its text while the page is
+ /// closed.
+ pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> {
+-   const PLACEHOLDER: &str = "Search features";
++   const PLACEHOLDER: &str = "Search features, like deleted messages";
+    let tf = FIELD_SYM.get()?;
+    // SAFETY: called from the settings section's render on the GPUI main
+    // thread, with its live `app` and `window`.
+diff --git a/crates/runtime-desktop/src/vencord_import.rs b/crates/runtime-desktop/src/vencord_import.rs
+index 570e2ecc..e1bd15f3 100644
+--- a/crates/runtime-desktop/src/vencord_import.rs
++++ b/crates/runtime-desktop/src/vencord_import.rs
+@@ -6,7 +6,6 @@ use std::{
+    sync::{
+       Arc,
+       LazyLock,
+-      LazyLock,
+       atomic::{
+          AtomicBool,
+          AtomicU64,
+@@ -46,10 +45,8 @@ use plumecord_import::{
+    arrived,
+    choices,
+    find,
+-   latest,
+    plan,
+    read,
+-   restore,
+    settle,
+    should_prompt,
+    snapshot,
+@@ -80,28 +77,19 @@ use crate::{
+ 
+ const WAIT: Duration = Duration::from_secs(600);
+ const TITLE: &str = "Import from Vencord";
+-const RESTORED: &str = "Your settings from before the import are back, but Discord didn't restart. \
+-                        Close it and open Plumecord again to use them.";
+ const NOT_FOUND: &str =
+    "No Vencord, Equicord, Vesktop or Equibop settings were found on this computer.";
+ const STOPPED: &str = "The import stopped before changing anything.";
+ const NOT_WRITTEN: &str = "The import could not be written, your settings were put back.";
+-const NOT_RESTORED: &str = "The restore did not finish. Press Restore again.";
++pub const NOT_RESTORED: &str =
++   "Your settings are only partly back. Press Go Back under General again.";
+ const NOT_APPLIED: &str = "Couldn't restart Plumecord, so the import was not applied";
+ const NOT_PUT_BACK: &str =
+-   "Couldn't restart Plumecord. Press Restore under General to put your settings back";
++   "Couldn't restart Plumecord. Press Go Back under General to put your settings back";
+ 
+ pub static SHOW_FEATURES: LazyLock<modal::OnPress> = LazyLock::new(|| Arc::new(|| {}));
+ static PAGE: AtomicU64 = AtomicU64::new(0);
+ static IMPORTING: AtomicBool = AtomicBool::new(false);
+-static HAS_BACKUP: LazyLock<AtomicBool> = LazyLock::new(|| {
+-   AtomicBool::new(phoenix_runtime::state().is_some_and(|state| latest(&state.home).is_some()))
+-});
+-
+-pub fn can_restore() -> bool {
+-   HAS_BACKUP.load(Ordering::Acquire)
+-}
+-
+ static AFTER_START: AtomicBool = AtomicBool::new(false);
+ 
+ #[derive(Debug, PartialEq, Eq)]
+@@ -254,7 +242,7 @@ fn prompt(home: &Path, mut state: State, installs: Vec<Install>) -> io::Result<(
+    let picked = modal::ask(
+       title,
+       Some(ModalSection::Text { title: None, text }),
+-      vec![option("Review import"), option("Not now")],
++      vec![option("Review Import"), option("Not Now")],
+       WAIT,
+    );
+    log::info!("vencord import: offered once, review {}", picked == 0);
+@@ -319,7 +307,7 @@ fn arrivals(home: &Path, mut state: State) -> io::Result<()> {
+       && modal::ask(
+          title,
+          Some(ModalSection::Text { title: None, text }),
+-         vec![option("Turn on"), option("Not now")],
++         vec![option("Turn On"), option("Not Now")],
+          WAIT,
+       ) == 0;
+    if turn_on {
+@@ -351,46 +339,7 @@ pub fn start(installs: Option<Vec<Install>>) {
+    }
+ }
+ 
+-pub fn restore_previous() {
+-   let picked = modal::ask(
+-      "Restore your settings from before the import?".to_owned(),
+-      Some(ModalSection::Text {
+-         title: None,
+-         text:  "Plugins and settings go back to how they were before the import. Discord \
+-                 restarts to apply it."
+-            .to_owned(),
+-      }),
+-      vec![option("Restore"), option("Cancel")],
+-      WAIT,
+-   );
+-   let Some(state) = phoenix_runtime::state().filter(|_| picked == 0) else {
+-      return;
+-   };
+-   let restored = frozen(|| {
+-      restore(&state.home)?;
+-      crate::looks::reload_saved();
+-      Ok(())
+-   });
+-   match restored {
+-      Ok(()) => {
+-         if !restarts(crate::recovery::restart) {
+-            notice(RESTORED);
+-         }
+-      },
+-      Err(err) => {
+-         log::error!("vencord import: the restore failed, {}", err.kind());
+-         notice(NOT_RESTORED);
+-      },
+-   }
+-}
+-
+-fn restarts(restart: impl FnOnce() -> Result<(), String>) -> bool {
+-   restart()
+-      .inspect_err(|err| log::error!("vencord import: no restart after the restore, {err}"))
+-      .is_ok()
+-}
+-
+-fn frozen<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
++pub fn frozen<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    phoenix_runtime::freeze_choices();
+    let done = work();
+    if done.is_err() {
+@@ -399,7 +348,7 @@ fn frozen<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    done
+ }
+ 
+-fn option(label: &str) -> ChoiceOption {
++pub fn option(label: &str) -> ChoiceOption {
+    ChoiceOption {
+       label:  label.to_owned(),
+       danger: false,
+@@ -478,7 +427,7 @@ fn pick(installs: &[Install]) -> Option<(Kind, Result<Setup, ReadError>)> {
+    }
+ }
+ 
+-fn specs(infos: &[PluginInfo]) -> Specs {
++pub fn specs(infos: &[PluginInfo]) -> Specs {
+    let values = |options: &[Choice]| options.iter().map(|choice| choice.value.clone()).collect();
+    infos
+       .iter()
+@@ -535,7 +484,7 @@ fn page(plan: &Arc<Plan>, note: Option<&str>, work: fn(&Plan)) -> PageModalSpec
+    let kind = plan.source.name();
+    let mut text = format!(
+       "Plumecord turns on what is on in {kind} and turns off what is off there. Your current \
+-       settings are saved first, and you can restore them under General."
++       settings are saved first, so Go Back under General can bring them back."
+    );
+    if let Some(note) = note {
+       text.push_str("\n\n");
+@@ -555,7 +504,7 @@ fn page(plan: &Arc<Plan>, note: Option<&str>, work: fn(&Plan)) -> PageModalSpec
+    }));
+    let plan = Arc::clone(plan);
+    sections.push(ModalSection::Footer(vec![ModalButton {
+-      label:    "Import and restart Discord".to_owned(),
++      label:    "Import and Restart Discord".to_owned(),
+       icon:     None,
+       size:     None,
+       danger:   false,
+@@ -599,7 +548,7 @@ fn apply(plan: &Plan) -> Result<(), &'static str> {
+       log::error!("vencord import: no snapshot, {}", err.kind());
+       STOPPED
+    })?;
+-   HAS_BACKUP.store(true, Ordering::Release);
++   crate::gpui::settings_file::backups_changed();
+    let bytes = prepare(home, &path, plan, &confirmed).map_err(|err| {
+       log::error!("vencord import: stopped before the write, {}", err.kind());
+       if put_back(home, &backup) {
+@@ -653,7 +602,7 @@ fn put_back(home: &Path, backup: &Path) -> bool {
+          );
+       })
+       .is_ok();
+-   HAS_BACKUP.store(latest(home).is_some(), Ordering::Release);
++   crate::gpui::settings_file::backups_changed();
+    undone
+ }
+ 
+@@ -734,7 +683,6 @@ mod tests {
+       next,
+       page,
+       prompt_text,
+-      restarts,
+       setup_label,
+       specs,
+    };
+@@ -811,7 +759,7 @@ mod tests {
+          .iter()
+          .map(|option| (option.label.as_str(), option.danger))
+          .collect();
+-      assert_eq!(options, [("Turn on", true), ("Cancel", false)]);
++      assert_eq!(options, [("Turn On", true), ("Cancel", false)]);
+    }
+ 
+    fn index() -> Index {
+@@ -983,7 +931,6 @@ mod tests {
+       assert!(frozen(|| plumecord_import::write_atomic(&missing, b"{}")).is_err());
+       assert!(!phoenix_runtime::choices_frozen());
+       frozen(|| Ok(())).unwrap();
+-      assert!(!restarts(|| Err("no launcher".to_owned())));
+       assert!(phoenix_runtime::choices_frozen(), "the next save would write the import back");
+       phoenix_runtime::thaw_choices();
+    }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 6f05c162..d7eec45b 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -1207,6 +1207,10 @@ pub fn wasm_stored(plugin: &str, key: &str) -> Option<String> {
+    wasm::host()?.stored(plugin, key)
+ }
+ 
++pub fn keep_wasm_stored(plugin: &str, key: &str, json: Option<&str>) -> bool {
++   wasm::host().is_some_and(|host| host.keep_stored(plugin, key, json))
++}
++
+ /// Runs a button setting's `onPress`.
+ pub fn press(plugin: &str, key: &str) {
+    if let Some(host) = wasm_owner(plugin) {
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 17eedb58..27f81e00 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -447,15 +447,35 @@ impl Shared {
+          .with_stored(|values| values.get(key).map(|json| json.get().to_owned()))
+          .ok()?
+    }
+-}
+ 
+-impl Guest {
++   pub(crate) fn keep(self: &Arc<Self>, key: &str, json: Option<&str>) -> bool {
++      let Ok(value) = json
++         .map(|json| RawValue::from_string(json.to_owned()))
++         .transpose()
++      else {
++         return false;
++      };
++      let kept = self.with_stored(|values| {
++         match value {
++            Some(value) => values.insert(key.to_owned(), value.into()),
++            None => values.remove(key),
++         };
++      });
++      if kept.is_err() {
++         return false;
++      }
++      let _ = self.write_behind();
++      flush(Duration::from_secs(5));
++      let stored = lock(&self.stored);
++      !stored.failed && !stored.dirty && !stored.writing
++   }
++
+    /// Marks the file changed for the writer, so the store never waits on
+    /// serializing or the disk. Reports a write that failed since the last
+    /// change.
+-   fn write_behind(&self) -> Result<(), storage::StorageError> {
++   fn write_behind(self: &Arc<Self>) -> Result<(), storage::StorageError> {
+       let (start, failed) = {
+-         let mut stored = lock(&self.plugin.stored);
++         let mut stored = lock(&self.stored);
+          stored.dirty = true;
+          (
+             !std::mem::replace(&mut stored.writing, true),
+@@ -463,7 +483,7 @@ impl Guest {
+          )
+       };
+       if start {
+-         let writer = Writer::start(Arc::clone(&self.plugin));
++         let writer = Writer::start(Arc::clone(self));
+          detach(move || writer.run());
+       }
+       if failed {
+@@ -577,7 +597,7 @@ impl storage::Host for Guest {
+          log::warn!("[{}] its storage is full", self.plugin.name);
+          return Err(storage::StorageError::Disk);
+       }
+-      self.write_behind()
++      self.plugin.write_behind()
+    }
+ 
+    fn delete(&mut self, key: String) {
+@@ -600,7 +620,7 @@ impl storage::Host for Guest {
+          return;
+       }
+       if self.plugin.with_stored(|values| values.remove(&key).is_some()) == Ok(true)
+-         && let Err(err) = self.write_behind()
++         && let Err(err) = self.plugin.write_behind()
+       {
+          log::error!("[{}] storage: {err:?}", self.plugin.name);
+       }
+@@ -4868,6 +4888,26 @@ mod tests {
+       let _ = std::fs::remove_file(file);
+    }
+ 
++   #[test]
++   fn the_host_changes_a_key_and_leaves_the_others() {
++      let file = std::env::temp_dir().join(format!("plumecord-kept-{}.json", std::process::id()));
++      std::fs::write(&file, r#"{"lists":["a"],"token":"mine"}"#).unwrap();
++      let plugin = crate::wasm::Shared::for_test(file.clone());
++      assert!(!plugin.keep("lists", Some("not json")));
++      assert_eq!(plugin.stored("lists").as_deref(), Some(r#"["a"]"#));
++      assert!(plugin.keep("lists", Some(r#"["b"]"#)));
++      assert_eq!(
++         std::fs::read_to_string(&file).unwrap(),
++         r#"{"lists":["b"],"token":"mine"}"#
++      );
++      assert!(plugin.keep("lists", None));
++      assert_eq!(
++         std::fs::read_to_string(&file).unwrap(),
++         r#"{"token":"mine"}"#
++      );
++      let _ = std::fs::remove_file(file);
++   }
++
+    #[test]
+    fn an_update_repeats_only_its_own_messages_links() {
+       let message = |id: &str, channel: &str| {
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index c49512a0..cd19203c 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1467,6 +1467,12 @@ impl Host {
+       self.plugin(name)?.shared.stored(key)
+    }
+ 
++   pub(crate) fn keep_stored(&self, name: &str, key: &str, json: Option<&str>) -> bool {
++      self
++         .plugin(name)
++         .is_some_and(|plugin| plugin.shared.keep(key, json))
++   }
++
+    #[must_use]
+    pub fn requested(&self, name: &str) -> bool {
+       self.plugin(name).is_some_and(|plugin| plugin.requested())

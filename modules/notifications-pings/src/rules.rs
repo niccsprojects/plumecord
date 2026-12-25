@@ -74,10 +74,10 @@ pub fn decide(rules: &Rules, message: &Message) -> Verdict {
         .as_ref()
         .is_some_and(|silenced| silenced.contains(&author));
     let answered = rules.replies.as_ref().filter(|_| message.answers_me);
-    let wanted = if message.keyword {
-        true
-    } else if silenced {
+    let wanted = if silenced {
         false
+    } else if message.keyword {
+        true
     } else {
         answered.map_or(message.mentions_me, |replies| replies.ping(author))
     };

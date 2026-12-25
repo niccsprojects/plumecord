@@ -24,11 +24,12 @@ use sunbird::plugin::stores::{Cell as Field, sql};
 use sunbird::plugin::tweaks::Held as Hold;
 use sunbird::plugin::types::{Icon, Place};
 use sunbird::plugin::ui::{
-    Action as Row, Align, Badge as Pill, Button, ButtonStyle, Choice, Component, Image, Input,
-    InputStyle, MenuTarget, MessageAction, Mounted, Node, ProfileTab, Rendered, Scroll, Space,
-    Stack, Text, TextStyle, add_menu_action, add_profile_tab, choose, mount, open_page, open_url,
-    toast,
+    Action as Row, Align, Badge as Pill, Button, ButtonStyle, Choice, Component, Image, MenuTarget,
+    MessageAction, Mounted, Node, ProfileTab, Rendered, Scroll, Space, TextStyle, add_menu_action,
+    add_profile_tab, choose, mount, open_page, open_url, toast,
 };
+
+use parts::hint;
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
@@ -36,6 +37,7 @@ plumecord_sdk::times!(crate::sunbird::plugin);
 plumecord_sdk::relationships!(crate::sunbird::plugin);
 plumecord_sdk::group_chats!(crate::sunbird::plugin);
 plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::parts!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
 plumecord_sdk::rows!(crate::sunbird::plugin);
 
@@ -46,9 +48,7 @@ const PAGE_SIZE: u32 = 50;
 const PAGES_SHOWN: u32 = 5;
 const FOLDED: usize = 200;
 const MAX_LENGTH: usize = 500;
-const ERROR_COLOR: u32 = 0x00F2_3F42;
 const LINK_COLOR: u32 = 0x0000_A8FC;
-const POSITIVE_COLOR: u32 = 0x0023_A55A;
 const AVATAR: u32 = 40;
 const BADGE: u32 = 16;
 const BADGE_HOST: &str = "https://badges.vencord.dev/";
@@ -149,12 +149,6 @@ struct Reply {
     message: Option<String>,
 }
 
-#[derive(sunbird_sdk::FromJson, Default, Debug)]
-struct BlocksReply {
-    #[json(default)]
-    users: Vec<Sender>,
-}
-
 #[derive(sunbird_sdk::ToJson)]
 struct CommentBody {
     token: String,
@@ -208,6 +202,7 @@ enum Spot {
 }
 
 struct View {
+    account: Option<u64>,
     target: u64,
     name: Option<String>,
     server: bool,
@@ -524,6 +519,7 @@ fn title(name: Option<&str>, server: bool, count: u32) -> String {
 async fn open(target: u64, place: Spot) {
     forget_view();
     let generation = GENERATION.get();
+    let account = current_user();
     let server = place == Spot::Server;
     let name = name_of(target, server).await;
     if GENERATION.get() != generation {
@@ -548,6 +544,7 @@ async fn open(target: u64, place: Spot) {
         }
         .map_err(|err| err.name().to_owned())?;
         Ok(View {
+            account,
             target,
             name,
             server,
@@ -578,33 +575,12 @@ fn make(tag: u32, component: &Component) -> Result<Node, String> {
 }
 
 fn text(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, String> {
-    make(
-        next_tag(),
-        &Component::Text(Text {
-            value: value.to_owned(),
-            style,
-            color,
-        }),
-    )
+    make(next_tag(), &parts::text(value, style, color))
 }
 
 fn pressed_text(value: &str, color: Option<u32>, press: Press) -> Result<Node, String> {
-    make(
-        register(press),
-        &Component::Text(Text {
-            value: value.to_owned(),
-            style: TextStyle::Body,
-            color,
-        }),
-    )
-    .map(|node| hint(node, &["press"]))
-}
-
-fn hint(node: Node, names: &[&str]) -> Node {
-    for name in names {
-        let _ = mount(&format!("hint:{name}"), &node);
-    }
-    node
+    make(register(press), &parts::text(value, TextStyle::Body, color))
+        .map(|node| hint(node, &["press"]))
 }
 
 fn glyph(
@@ -617,49 +593,23 @@ fn glyph(
     let node = make(
         tag,
         &Component::Button(Button {
-            label: label.to_owned(),
-            icon: Some(Icon::Svg(svg.to_owned())),
-            style,
             active: tint.is_some() && style != ButtonStyle::Danger,
-            disabled: false,
+            ..parts::plain(label, Some(Icon::Svg(svg.to_owned())), style)
         }),
     )?;
     Ok(hint(hint(node, &["icon"]), tint.as_slice()))
 }
 
-fn button(label: &str, style: ButtonStyle, active: bool, tag: u32) -> Result<Node, String> {
-    make(
-        tag,
-        &Component::Button(Button {
-            label: label.to_owned(),
-            icon: None,
-            style,
-            active,
-            disabled: false,
-        }),
-    )
+fn button(label: &str, style: ButtonStyle, tag: u32) -> Result<Node, String> {
+    make(tag, &parts::button(label, style))
 }
 
 fn column(gap: Space, align: Align) -> Result<Node, String> {
-    make(
-        next_tag(),
-        &Component::Column(Stack {
-            gap,
-            align,
-            wrap: false,
-        }),
-    )
+    make(next_tag(), &parts::column(gap, align))
 }
 
 fn row(gap: Space, wrap: bool, children: &[Node]) -> Result<Node, String> {
-    let row = make(
-        next_tag(),
-        &Component::Row(Stack {
-            gap,
-            align: Align::Center,
-            wrap,
-        }),
-    )?;
+    let row = make(next_tag(), &parts::row(gap, wrap))?;
     for child in children {
         row.insert(child, None);
     }
@@ -764,14 +714,17 @@ fn actions(review: &Review, on_me: bool, by_me: bool) -> Result<Node, String> {
 }
 
 fn votes(review: &Review, vote: Option<bool>) -> Result<Node, String> {
-    let color = if review.score > 0.0 {
-        Some(POSITIVE_COLOR)
+    let tint: &[&str] = if review.score > 0.0 {
+        &["positive"]
     } else if review.score < 0.0 {
-        Some(ERROR_COLOR)
+        &["danger"]
     } else {
-        None
+        &[]
     };
-    let score = text(&review.score.to_string(), TextStyle::Muted, color)?;
+    let score = hint(
+        text(&review.score.to_string(), TextStyle::Muted, None)?,
+        tint,
+    );
     let arrow = |label, svg, up| {
         let tint = if up { "positive" } else { "danger" };
         glyph(
@@ -834,11 +787,7 @@ fn review_node(review: &Review, view: &View, me: Option<u64>) -> Result<Node, St
     }
     let entry = make(
         next_tag(),
-        &Component::Row(Stack {
-            gap: Space::Lg,
-            align: Align::Start,
-            wrap: false,
-        }),
+        &Component::Row(parts::stack(Space::Lg, Align::Start)),
     )
     .map(|node| hint(node, &["message"]))?;
     entry.insert(&avatar(&review.sender)?, None);
@@ -883,11 +832,9 @@ fn pager(view: &View, count: u32) -> Result<Option<Node>, String> {
         make(
             register(Press::Page((page - 1) * PAGE_SIZE)),
             &Component::Button(Button {
-                label: label.to_owned(),
-                icon: None,
-                style: ButtonStyle::Secondary,
                 active,
                 disabled,
+                ..parts::plain(label, None, ButtonStyle::Secondary)
             }),
         )
     };
@@ -906,7 +853,6 @@ fn composer(view: &View, mine: bool, signed_in: bool) -> Result<Node, String> {
         let login = button(
             "Log in to ReviewDB with Discord",
             ButtonStyle::Primary,
-            false,
             register(Press::Login),
         )?;
         return row(Space::Sm, false, &[login]);
@@ -916,18 +862,10 @@ fn composer(view: &View, mine: bool, signed_in: bool) -> Result<Node, String> {
         None if view.server => " this server".to_owned(),
         None => " this user".to_owned(),
     };
+    let asks = if mine { "Update review for" } else { "Review" };
     make(
         register(Press::Send),
-        &Component::Input(Input {
-            initial: view.draft.clone(),
-            placeholder: if mine {
-                format!("Update review for{whom}")
-            } else {
-                format!("Review{whom}")
-            },
-            style: InputStyle::Plain,
-            multiline: false,
-        }),
+        &parts::field(&view.draft, &format!("{asks}{whom}")),
     )
     .map(|node| hint(node, &["submit"]))
 }
@@ -992,7 +930,7 @@ fn view_nodes(view: &View) -> Result<Vec<Node>, String> {
         nodes.push(review_node(review, view, me)?);
     }
     if let Some(notice) = &view.notice {
-        nodes.push(text(notice, TextStyle::Muted, Some(ERROR_COLOR))?);
+        nodes.push(hint(text(notice, TextStyle::Muted, None)?, &["danger"]));
     }
     nodes.push(composer(view, !mine.is_empty(), signed_in)?);
     nodes.extend(pager(view, count)?);
@@ -1317,8 +1255,10 @@ async fn show_blocks() {
     let Some((account, token)) = signed_in_account() else {
         return;
     };
-    let users = match call::<BlocksReply>(Some(account), "/blocks", Method::Get, None).await {
-        Ok(reply) => reply.users,
+    let users = match call::<Json>(Some(account), "/blocks", Method::Get, None).await {
+        Ok(reply) => {
+            Vec::<Sender>::from_json(reply.get("users").unwrap_or(reply)).unwrap_or_default()
+        }
         Err(err) => {
             toast(&err);
             return;
@@ -1363,6 +1303,11 @@ async fn press(tag: u32) {
     let Some(press) = PRESSES.with_borrow(|presses| presses.get(&tag).cloned()) else {
         return;
     };
+    let account = VIEW.with_borrow(|view| view.as_ref().and_then(|view| view.account));
+    if account.is_some() && account != current_user() {
+        forget_view();
+        return;
+    }
     match press {
         Press::Vote(id, up) => vote(id, up).await,
         Press::Delete(id) => delete_review(id).await,

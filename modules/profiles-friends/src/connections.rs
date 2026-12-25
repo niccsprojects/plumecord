@@ -25,6 +25,7 @@ const BEFORE_REVIEWS: i32 = -1;
 const ACCOUNT: &str = "sunbird:account/";
 const VERIFIED: &str = "sunbird:verified";
 const OPENS: &str = "sunbird:opens";
+const NAME: &str = "sunbird:username/";
 const OPAQUE: u32 = 0xFF00_0000;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -239,6 +240,7 @@ pub fn render(user: u64) -> Option<Rendered> {
                 if page(account).is_some() {
                     icons.push(icon(OPENS.to_owned(), None));
                 }
+                icons.push(icon(format!("{NAME}{}", account.name), None));
                 Piece {
                     text: account.name.clone(),
                     color: None,

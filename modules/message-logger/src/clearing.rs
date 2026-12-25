@@ -3,22 +3,24 @@ use std::collections::{HashMap, HashSet};
 
 use plumecord_sdk::AccountScope;
 
-use crate::sunbird::plugin::host::defer;
+use crate::cache::{cell_text, rows};
+use crate::entries::{Forgotten, HeldRow, STATE, drop_entry, has_history, logged, remove};
+use crate::ignoring::{add_menu_row, add_target_row, menu_row};
+use crate::keeping::take_down_all;
+use crate::rules::shown_to;
+use crate::saving::{changed, ensure_account, new_save};
+use crate::sunbird::plugin::host::{current_user, defer};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{Action, MenuTarget};
-
-use crate::rules::shown_to;
-use crate::{
-    Forgotten, HeldRow, Hook, STATE, add_menu_row, add_target_row, cell_text, changed, drop_entry,
-    ensure_account, has_history, host, logged, menu_row, new_save, redraw, remove, rows,
-    take_down_all,
-};
+use crate::{Hook, redraw, versions};
 
 const CLOCK: &str = "Clock";
 const CLEAR_HISTORY: &str = "Clear History";
 const REMOVE_DELETED: &str = "Remove from View and Log";
 const TOGGLE_HIGHLIGHT: &str = "Toggle Deleted Highlight";
+const DIFFS_OFF: &str = "Disable Diff View";
+const DIFFS_ON: &str = "Enable Diff View";
 const CLEAR_LOG: &str = "Clear Message Log";
 const DIRECT_CHANNELS: &str = "SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids[0]'), json_extract(CAST(v AS TEXT), '$.id') FROM channels WHERE k GLOB '00000000000000000000:*' AND json_extract(CAST(v AS TEXT), '$.type') = 1";
 
@@ -48,6 +50,9 @@ pub fn offer() -> Rows {
         Some("Eye"),
         false,
     ));
+    for (tag, label) in [(Hook::DiffsOff, DIFFS_OFF), (Hook::DiffsOn, DIFFS_ON)] {
+        actions.extend(add_menu_row(tag, label, None, false));
+    }
     hold(
         "edited-action",
         Hook::Edits,
@@ -79,6 +84,7 @@ pub fn shown(tag: Hook, id: u64) -> bool {
     let deleted = match tag {
         Hook::RemoveDeleted | Hook::BarDeleted | Hook::Highlight => true,
         Hook::ClearHistory | Hook::BarHistory => false,
+        Hook::DiffsOff | Hook::DiffsOn => return versions::diff_row(tag, id),
         _ => return false,
     };
     logged(id)
@@ -102,9 +108,8 @@ fn channel_of(target: MenuTarget, id: u64) -> Option<u64> {
         MenuTarget::Channel => Some(id),
         MenuTarget::User => DIRECT
             .with_borrow_mut(|direct| {
-                direct.with_front(host::account(), |_, chats| chats.get(&id).copied())
+                direct.with_front(current_user(), |_, chats| chats.get(&id).copied())
             })
-            .ok()
             .flatten(),
         MenuTarget::Guild => None,
     }
@@ -182,9 +187,9 @@ fn unknown_chats() -> HashSet<u64> {
 }
 
 pub async fn learn_chats() {
-    let front = host::account();
+    let front = current_user();
     let unknown = unknown_chats();
-    if unknown.is_empty() || front == plumecord_sdk::Account::Unknown {
+    if unknown.is_empty() || front.is_none() {
         return;
     }
     LOOKED_FOR.with_borrow_mut(|looked_for| looked_for.extend(unknown));
@@ -198,7 +203,7 @@ pub async fn learn_chats() {
             ))
         })
         .collect::<HashMap<u64, u64>>();
-    if host::account() == front {
+    if current_user() == front {
         let _ =
             DIRECT.with_borrow_mut(|direct| direct.with_front(front, |_, chats| *chats = found));
     }

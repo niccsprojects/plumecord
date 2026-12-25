@@ -19,6 +19,7 @@ pub const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
 pub const APP_ID_KEY: &str = r"Software\Classes\AppUserModelId\Plumecord.Plumecord";
 pub const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Plumecord";
 pub const UNINSTALL_ARG: &str = "--uninstall";
+pub const FIRST_START_VAR: &str = "PLUMECORD_FIRST_START";
 pub const STARTUP_RECORD: &str = "discord-startup.json";
 pub const ALWAYS_KEY: &str = "always_with_plumecord";
 pub const SHORTCUT_FILE: &str = "shortcut-name.txt";
@@ -112,9 +113,9 @@ pub fn turn_off_discord_startup(
             before,
             wrote: state,
         });
-    fs::write(
-        home.join(STARTUP_RECORD),
-        serde_json::to_vec(&record).map_err(io::Error::other)?,
+    crate::write_atomic(
+        &home.join(STARTUP_RECORD),
+        &serde_json::to_vec(&record).map_err(io::Error::other)?,
     )
 }
 

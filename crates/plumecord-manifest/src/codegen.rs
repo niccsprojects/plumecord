@@ -154,11 +154,6 @@ fn host(out: &mut String, module: &Module, toggles: &[&Toggle]) {
         let _ = crate::sunbird::plugin::storage::set(::plumecord_sdk::STATUS_KEY, &status.to_json());
     }
 
-    #[must_use]
-    pub fn account() -> ::plumecord_sdk::Account {
-        ::plumecord_sdk::Account::from(crate::sunbird::plugin::host::current_user())
-    }
-
 ",
     );
     out.push_str(HELPERS);

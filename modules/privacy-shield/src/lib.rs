@@ -1,6 +1,7 @@
 mod blocklog;
 mod clear_urls;
 mod file_names;
+mod link_rules;
 mod no_track;
 
 use std::cell::{Cell, RefCell};
@@ -20,14 +21,14 @@ use sunbird::plugin::storage;
 use sunbird::plugin::tweaks;
 use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{
-    Align, Button, ButtonStyle, Component, Mounted, Node, Space, Stack, Text, TextStyle, open_page,
-    toast,
+    Align, ButtonStyle, Component, Mounted, Node, Space, Stack, TextStyle, open_page, toast,
 };
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::times!(crate::sunbird::plugin);
 plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::parts!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
 plumecord_sdk::rows!(crate::sunbird::plugin);
 
@@ -116,29 +117,12 @@ const fn stack(gap: Space, align: Align) -> Stack {
 }
 
 fn line(body: &Node, value: &str, style: TextStyle) -> Option<()> {
-    let text = create(
-        Hook::Page,
-        &Component::Text(Text {
-            value: value.to_owned(),
-            style,
-            color: None,
-        }),
-    )?;
-    body.insert(&text, None);
+    body.insert(&create(Hook::Page, &parts::text(value, style, None))?, None);
     Some(())
 }
 
 fn button(label: &str, tag: Hook, style: ButtonStyle) -> Option<Node> {
-    create(
-        tag,
-        &Component::Button(Button {
-            label: label.to_owned(),
-            icon: None,
-            style,
-            active: false,
-            disabled: false,
-        }),
-    )
+    create(tag, &parts::button(label, style))
 }
 
 fn page_body() -> Option<Node> {

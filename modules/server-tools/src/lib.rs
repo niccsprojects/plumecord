@@ -14,6 +14,8 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::times!(crate::sunbird::plugin);
 plumecord_sdk::rows!(crate::sunbird::plugin);
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::parts!(crate::sunbird::plugin);
 
 plumecord_sdk::tags! {
     enum Hook {
@@ -84,7 +86,7 @@ module! {
     tags: Hook,
     impl Plugin for ServerTools {
         async fn init() -> Result<(), String> {
-            host::define(Vec::new());
+            host::define(vec![info::sorting()]);
             host::report(&sync());
             load().await;
             Ok(())

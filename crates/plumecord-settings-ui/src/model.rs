@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use plumecord_manifest::{Backend, Grant, Index, Module, Risk, Source, Status, Toggle, Upstream};
 
-use crate::search::matches;
+use crate::search::{also_called, matches, starts_word};
 
 pub const ACCOUNT_RISK_WARNING: &str = "Discord can see that your client is modified, and using this can put your account at risk. Turn it on anyway?";
 
@@ -97,6 +97,22 @@ pub enum Call {
         key: String,
         on: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    On,
+    New,
+    NotWorking,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub module: String,
+    pub place: String,
+    pub row: ToggleRow,
 }
 
 impl<'a> Snapshot<'a> {
@@ -270,24 +286,91 @@ fn built_in_row(module: &Module, toggle: &Toggle) -> ToggleRow {
     }
 }
 
-fn hit(module: &Module, toggle: &Toggle, query: &str) -> bool {
-    let mut fields = vec![
-        module.name.as_str(),
-        module.summary.as_str(),
-        toggle.title.as_str(),
-        toggle.description.as_str(),
-        toggle.id.as_str(),
-    ];
-    fields.extend(
+fn rank(module: &Module, toggle: &Toggle, query: &str) -> Option<u8> {
+    let mut names = vec![toggle.id.as_str()];
+    names.extend(toggle.vencord.iter().map(String::as_str));
+    names.extend(
         toggle
             .upstream
             .as_ref()
             .map(|upstream| upstream.plugin.as_str()),
     );
     if let Backend::SunbirdPlugin { name, .. } = &toggle.backend {
-        fields.push(name);
+        names.push(name);
     }
-    matches(query, &fields)
+    let steps = [
+        vec![toggle.title.as_str()],
+        names,
+        vec![toggle.description.as_str()],
+        vec![also_called(toggle.id.as_str())],
+        vec![module.name.as_str(), module.summary.as_str()],
+    ];
+    let mut fields = Vec::new();
+    (0..).zip(steps).find_map(|(rank, step)| {
+        fields.extend(step);
+        matches(query, &fields).then_some(rank)
+    })
+}
+
+fn hit(module: &Module, toggle: &Toggle, query: &str) -> bool {
+    rank(module, toggle, query).is_some()
+}
+
+const fn broken(state: &ToggleState) -> bool {
+    matches!(state, ToggleState::Unavailable(_) | ToggleState::Blocked(_))
+}
+
+fn passes(filter: Filter, toggle: &Toggle, state: &ToggleState, new: &BTreeSet<String>) -> bool {
+    match filter {
+        Filter::All => true,
+        Filter::On => *state == ToggleState::On,
+        Filter::New => new.contains(toggle.id.as_str()),
+        Filter::NotWorking => broken(state),
+    }
+}
+
+#[must_use]
+pub fn count(snapshot: &Snapshot<'_>, filter: Filter, new: &BTreeSet<String>) -> usize {
+    snapshot
+        .index
+        .modules
+        .iter()
+        .flat_map(|module| shipped(module).map(move |toggle| (module, toggle)))
+        .filter(|(module, toggle)| passes(filter, toggle, &state(snapshot, module, toggle), new))
+        .count()
+}
+
+#[must_use]
+pub fn found(
+    snapshot: &Snapshot<'_>,
+    query: &str,
+    filter: Filter,
+    new: &BTreeSet<String>,
+    kept: &BTreeSet<String>,
+) -> Vec<Found> {
+    let mut found = Vec::new();
+    for module in &snapshot.index.modules {
+        let entry = |row| Found {
+            module: module.id.0.clone(),
+            place: module.name.clone(),
+            row,
+        };
+        for toggle in shipped(module) {
+            let shown = kept.contains(toggle.id.as_str())
+                || passes(filter, toggle, &state(snapshot, module, toggle), new);
+            if let Some(rank) = rank(module, toggle, query).filter(|_| shown) {
+                let inside = !starts_word(query, &toggle.title);
+                found.push(((false, rank, inside), entry(row(snapshot, module, toggle))));
+            }
+        }
+        for toggle in native(module).filter(|_| filter == Filter::All) {
+            if let Some(rank) = rank(module, toggle, query) {
+                found.push(((true, rank, false), entry(built_in_row(module, toggle))));
+            }
+        }
+    }
+    found.sort_by_key(|(order, _)| *order);
+    found.into_iter().map(|(_, found)| found).collect()
 }
 
 #[must_use]
@@ -313,9 +396,7 @@ pub fn cards(snapshot: &Snapshot<'_>, query: &str) -> Vec<ModuleCard> {
                 name: module.name.clone(),
                 summary: module.summary.clone(),
                 on: count(|state| *state == ToggleState::On),
-                unavailable: count(|state| {
-                    matches!(state, ToggleState::Unavailable(_) | ToggleState::Blocked(_))
-                }),
+                unavailable: count(broken),
             }
         })
         .collect()
@@ -431,6 +512,33 @@ pub fn calls(snapshot: &Snapshot<'_>, target: &Target, on: bool) -> Vec<Call> {
     } else {
         vec![set]
     }
+}
+
+#[must_use]
+pub fn all_off(snapshot: &Snapshot<'_>) -> Vec<Call> {
+    snapshot
+        .plugins
+        .iter()
+        .filter(|view| view.on)
+        .flat_map(|view| {
+            let module = snapshot
+                .module(&view.name)
+                .filter(|_| view.bundled)
+                .into_iter();
+            module
+                .flat_map(shipped)
+                .filter(move |toggle| toggle.backend == Backend::Module && switch_on(view, toggle))
+                .map(move |toggle| Call::SetSwitch {
+                    plugin: view.name.clone(),
+                    key: toggle.id.0.clone(),
+                    on: false,
+                })
+                .chain([Call::SetEnabled {
+                    plugin: view.name.clone(),
+                    on: false,
+                }])
+        })
+        .collect()
 }
 
 #[must_use]

@@ -476,6 +476,34 @@ pub(crate) fn installed() -> Vec<PhoenixInstall> {
         .collect()
 }
 
+fn located_builds(
+    args: &DistArgs,
+    files: &Path,
+) -> Result<Vec<(DiscordChannel, Version)>, XtaskError> {
+    let launcher = files.join(BINARIES[0].1);
+    let mut installed = installed();
+    installed.retain(|build| accepts(&launcher, &build.exe));
+    let mut located: Vec<&Path> = args
+        .discord_exe
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|exe| accepts(&launcher, exe))
+        .collect();
+    located.extend(installed.iter().map(|build| build.exe.as_path()));
+    if !located.is_empty() {
+        let sigscan = build_sigscan()?;
+        for exe in located {
+            sigscan.ship(exe, &files.join(TABLES))?;
+        }
+    }
+    let mut checked: Vec<_> = installed
+        .into_iter()
+        .map(|build| (build.channel, build.version))
+        .collect();
+    checked.extend(args.discord_build.iter().cloned());
+    Ok(checked)
+}
+
 pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     if trust.keys().is_empty() {
         return Err(XtaskError::Unpinned);
@@ -515,28 +543,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let pin = read_pin(&root.join("vendor/sunbird.pin"))?;
     let source = source_text(&args.version, &commit, &pin, &own, &bundled);
     write_legal(&root, &files, &notices, &source)?;
-    let launcher = files.join(BINARIES[0].1);
-    let mut installed = installed();
-    installed.retain(|build| accepts(&launcher, &build.exe));
-    let mut located: Vec<&Path> = args
-        .discord_exe
-        .iter()
-        .map(PathBuf::as_path)
-        .filter(|exe| accepts(&launcher, exe))
-        .collect();
-    located.extend(installed.iter().map(|build| build.exe.as_path()));
-    if !located.is_empty() {
-        let sigscan = build_sigscan()?;
-        for exe in located {
-            sigscan.ship(exe, &files.join(TABLES))?;
-        }
-    }
-    let mut checked: Vec<_> = installed
-        .into_iter()
-        .map(|build| (build.channel, build.version))
-        .collect();
-    checked.extend(args.discord_build.iter().cloned());
-    let builds = discord_builds(checked);
+    let builds = discord_builds(located_builds(args, &files)?);
     let builds_json = files.join(DISCORD_BUILDS);
     fs::write(&builds_json, builds.to_json()).map_err(io_err(builds_json.display().to_string()))?;
     println!("Supported Discord builds: {}", supported_line(&builds));

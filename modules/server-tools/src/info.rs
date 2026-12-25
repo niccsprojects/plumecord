@@ -2,14 +2,15 @@ use std::cell::{Cell, RefCell};
 
 use plumecord_sdk::avatar;
 
+use crate::parts::{self, mark};
 use crate::sunbird::plugin::log::{Level, write};
+use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::ui::{
     Action, Align, Component, Dialog, DialogSize, Image, MenuTarget, MessageAction, Mounted, Node,
-    Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, add_menu_action, mount,
-    open_dialog, open_url, toast,
+    Scroll, Select, SelectEntry, Space, TextStyle, add_menu_action, open_dialog, open_url, toast,
 };
-use crate::{Hook, rows, times};
+use crate::{Hook, fields, rows, times};
 
 const LEVELS: [&str; 5] = ["None", "Low", "Medium", "High", "Highest"];
 const LIST_HEIGHT: u32 = 480;
@@ -21,6 +22,7 @@ const LARGE_ICON: u32 = 480;
 const LETTERS: usize = 5;
 const FRIEND: i64 = 1;
 const BLOCKED: i64 = 2;
+const SORTING: &str = "sorting";
 const NO_SERVER: &str = "Discord has nothing about this server on this PC yet";
 const LOADED_ONLY: &str = "Only people Discord has loaded on this PC";
 const NO_MENU: &str = "the menu on a server was not found in this Discord version";
@@ -61,8 +63,7 @@ const PEOPLE: &str = "SELECT \
     FROM relationships r JOIN members m ON m.k = ? || ':' || r.k \
     LEFT JOIN users u ON u.k = r.k \
     WHERE json_extract(CAST(r.v AS TEXT), '$.type') IN (1, 2) \
-    OR json_extract(CAST(r.v AS TEXT), '$.user_ignored') = 1 \
-    ORDER BY 4 COLLATE NOCASE";
+    OR json_extract(CAST(r.v AS TEXT), '$.user_ignored') = 1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -108,6 +109,34 @@ struct Open {
 thread_local! {
     static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
     static ASKED: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn sorting() -> Spec {
+    fields::select_from(
+        SORTING,
+        "Sorting",
+        "The order of friends, blocked and ignored people",
+        &[
+            ("username", "Username"),
+            ("displayname", "Display name"),
+            ("none", "Don't sort"),
+        ],
+        "displayname",
+    )
+}
+
+fn sort(people: &mut [Person]) {
+    match fields::text_of(SORTING).as_str() {
+        "none" => {}
+        "username" => people.sort_by_cached_key(|person| {
+            person
+                .username
+                .as_ref()
+                .unwrap_or(&person.name)
+                .to_lowercase()
+        }),
+        _ => people.sort_by_cached_key(|person| person.name.to_lowercase()),
+    }
 }
 
 pub fn row() -> Result<Action, String> {
@@ -218,29 +247,13 @@ fn create(component: &Component) -> Option<Node> {
     Node::create(Hook::InfoPart.into(), component).ok()
 }
 
-const fn stack(gap: Space, align: Align) -> Stack {
-    Stack {
-        gap,
-        align,
-        wrap: false,
-    }
-}
-
 fn text(value: &str, style: TextStyle) -> Option<Node> {
-    create(&Component::Text(Text {
-        value: value.to_owned(),
-        style,
-        color: None,
-    }))
-}
-
-fn hint(node: &Node, name: &str) {
-    let _ = mount(&format!("hint:{name}"), node);
+    create(&parts::text(value, style, None))
 }
 
 fn pressed(hook: Hook, component: &Component) -> Option<Node> {
     let node = Node::create(hook.into(), component).ok()?;
-    hint(&node, "press");
+    mark(&node, "press");
     Some(node)
 }
 
@@ -250,7 +263,7 @@ const fn picture(url: String, (width, height): (u32, u32)) -> Component {
 
 fn round(url: String, size: u32) -> Option<Node> {
     let picture = create(&picture(url, (size, size)))?;
-    hint(&picture, "round");
+    mark(&picture, "round");
     Some(picture)
 }
 
@@ -284,15 +297,12 @@ fn scroll(max_height: Option<u32>, columns: u8) -> Option<Node> {
 }
 
 fn fact(title: &str, value: &str, owner: Option<&String>) -> Option<Node> {
-    let pair = create(&Component::Column(stack(Space::Xs, Align::Start)))?;
+    let pair = create(&parts::column(Space::Xs, Align::Start))?;
     put(&pair, text(title, TextStyle::Label));
     let value = text(value, TextStyle::Body);
     if let Some(face) = owner {
-        let line = pressed(
-            Hook::InfoOwner,
-            &Component::Row(stack(Space::Xs, Align::Center)),
-        )?;
-        hint(&line, "small");
+        let line = pressed(Hook::InfoOwner, &parts::row(Space::Xs, false))?;
+        mark(&line, "small");
         put(&line, round(face.clone(), OWNER));
         put(&line, value);
         pair.insert(&line, None);
@@ -305,7 +315,7 @@ fn fact(title: &str, value: &str, owner: Option<&String>) -> Option<Node> {
 fn person_row(index: usize, person: &Person) -> Option<Node> {
     let row = pressed(
         Hook::InfoPerson(u32::try_from(index).ok()?),
-        &Component::Row(stack(Space::Sm, Align::Center)),
+        &parts::row(Space::Sm, false),
     )?;
     put(
         &row,
@@ -336,16 +346,16 @@ impl Server {
     }
 
     fn header(&self) -> Option<Node> {
-        let row = create(&Component::Row(stack(Space::Sm, Align::Center)))?;
+        let row = create(&parts::row(Space::Sm, false))?;
         let icon = if let Some(icon) = &self.icon {
             pressed(Hook::InfoIcon, &picture(icon.clone(), (ICON, ICON)))
         } else {
             let tile = text(&letters(&self.name), TextStyle::Body)?;
-            hint(&tile, "letters");
+            mark(&tile, "letters");
             Some(tile)
         };
         put(&row, icon);
-        let names = create(&Component::Column(stack(Space::Xs, Align::Start)))?;
+        let names = create(&parts::column(Space::Xs, Align::Start))?;
         put(&names, text(&self.name, TextStyle::Heading));
         if let Some(description) = &self.description {
             put(&names, text(description, TextStyle::Muted));
@@ -377,12 +387,12 @@ impl Server {
     }
 
     fn body(&self, tab: Tab) -> Option<Node> {
-        let body = create(&Component::Column(stack(Space::Md, Align::Stretch)))?;
+        let body = create(&parts::column(Space::Md, Align::Stretch))?;
         if tab == Tab::Server {
             let page = scroll(Some(LIST_HEIGHT), 1)?;
-            let parts = create(&Component::Column(stack(Space::Md, Align::Stretch)))?;
+            let parts = create(&parts::column(Space::Md, Align::Stretch))?;
             if let Some(banner) = &self.banner {
-                let middle = create(&Component::Column(stack(Space::None, Align::Center)))?;
+                let middle = create(&parts::column(Space::None, Align::Center))?;
                 put(
                     &middle,
                     pressed(Hook::InfoBanner, &picture(banner.clone(), BANNER)),
@@ -390,7 +400,7 @@ impl Server {
                 parts.insert(&middle, None);
             }
             let grid = scroll(None, 3)?;
-            hint(&grid, "even");
+            mark(&grid, "even");
             for (index, (title, value)) in self.facts.iter().enumerate() {
                 let face = self.owner.as_ref().filter(|_| index == 0);
                 let face = face.map(|(_, face)| face);
@@ -421,7 +431,7 @@ impl Server {
             (self.banner.as_ref()?, (0, 0))
         };
         let url = url.replace("size=160", "size=1024");
-        let body = create(&Component::Column(stack(Space::Sm, Align::Center)))?;
+        let body = create(&parts::column(Space::Sm, Align::Center))?;
         put(&body, pressed(Hook::InfoLarge, &picture(url, size)));
         put(
             &body,
@@ -509,6 +519,14 @@ pub async fn show(guild: u64) {
         toast(NO_SERVER);
         return;
     };
+    let mut people = people.map_or_default(|found| {
+        found
+            .rows
+            .iter()
+            .filter_map(|row| person(row))
+            .collect::<Vec<_>>()
+    });
+    sort(&mut people);
     let server = Server {
         name: text_of(&row[0]).unwrap_or_else(|| "Server".to_owned()),
         description: text_of(&row[1]),
@@ -521,8 +539,7 @@ pub async fn show(guild: u64) {
             .and_then(|owner| owner.parse().ok())
             .map(|owner| (owner, avatar(owner, text_of(&row[13]).as_deref(), 64))),
         facts,
-        people: people
-            .map_or_default(|found| found.rows.iter().filter_map(|row| person(row)).collect()),
+        people,
     };
     if draw(server).is_none() {
         toast("Couldn't open Server Info");
@@ -532,7 +549,7 @@ pub async fn show(guild: u64) {
 fn draw(server: Server) -> Option<()> {
     let root = Node::create(
         Hook::InfoDialog.into(),
-        &Component::Column(stack(Space::Md, Align::Stretch)),
+        &parts::column(Space::Md, Align::Stretch),
     )
     .ok()?;
     put(&root, server.header());

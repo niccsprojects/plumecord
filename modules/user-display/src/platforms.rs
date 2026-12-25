@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 
+use crate::host::hold;
 use crate::json::{flag, items, text, unsigned};
 use crate::presence::{Client, Clients, Look, People, Sessions};
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
@@ -8,6 +9,7 @@ use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, sql};
+use crate::sunbird::plugin::tweaks::Held as Switch;
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
 use crate::{Hook, ToJson as _, Toggle, fields, is_on};
 use sunbird_sdk::{Decoration, Event};
@@ -15,6 +17,8 @@ use sunbird_sdk::{Decoration, Event};
 const LISTS: &str = "list";
 const MESSAGES: &str = "messages";
 const PROFILES: &str = "badges";
+const SHOW_BOTS: &str = "showBots";
+const PHONES: &str = "colorMobileIndicator";
 pub const PROFILE_NAME: &str = "profile-name";
 const MOST_ASKED: usize = 500;
 const BOTS: &str = "SELECT k FROM users WHERE k IN (SELECT printf('%020d', value) \
@@ -81,10 +85,12 @@ struct State {
     lists: Option<Decorator>,
     profiles: Option<Decorator>,
     messages: Option<Decorator>,
+    phones: Option<Switch>,
     people: People,
     sessions: Sessions,
     me: Option<u64>,
     asking: bool,
+    bots: bool,
 }
 
 thread_local! {
@@ -183,12 +189,19 @@ fn sessions(list: &[Json]) -> (Vec<String>, Clients) {
 
 pub fn settings() -> Vec<Spec> {
     [
-        (LISTS, "Lists", "Member list and DM list"),
-        (PROFILES, "Profiles", "Next to the name"),
-        (MESSAGES, "Messages", "Next to the author's name"),
+        (LISTS, "Lists", "Member list and DM list", true),
+        (PROFILES, "Profiles", "Next to the name", true),
+        (MESSAGES, "Messages", "Next to the author's name", true),
+        (SHOW_BOTS, "Bots", "Icons on bots too", false),
+        (
+            PHONES,
+            "Phone on avatars",
+            "Also for idle and do not disturb, in the color of the status",
+            true,
+        ),
     ]
     .into_iter()
-    .map(|(key, title, description)| fields::switch(key, title, description, true))
+    .map(|(key, title, description, on)| fields::switch(key, title, description, on))
     .collect()
 }
 
@@ -223,6 +236,11 @@ pub fn sync() {
             }
             return;
         }
+        hold(
+            &mut state.phones,
+            fields::is_on(PHONES),
+            "phone-status-dots",
+        );
         for (hook, key, place) in [
             (Hook::Lists, LISTS, Decoration::MemberName.name()),
             (Hook::Profiles, PROFILES, PROFILE_NAME),
@@ -245,6 +263,10 @@ pub fn sync() {
                     })
                     .ok();
             }
+        }
+        let bots = fields::is_on(SHOW_BOTS);
+        if std::mem::replace(&mut state.bots, bots) != bots {
+            state.redraw(None);
         }
     });
 }
@@ -310,7 +332,7 @@ pub fn render(tag: Hook, user: u64) -> Option<Rendered> {
         if state.me == Some(user) {
             return state.sessions.of(user);
         }
-        match state.people.look(user) {
+        match state.people.look(user, state.bots) {
             Look::Clients(clients) => Some(clients),
             Look::Ask => {
                 if !std::mem::replace(&mut state.asking, true) {

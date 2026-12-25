@@ -363,7 +363,7 @@ pub fn export(name: &str) -> Result<(), XtaskError> {
 pub fn test(name: &str) -> Result<(), XtaskError> {
     let (dir, _) = load(name)?;
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
-    test_in(&root, &checkout(&dir), &dir.join("target"))
+    test_in(&root, &checkout(&dir), &dir.join("target"), true)
 }
 
 pub fn remove(name: &str, force: bool) -> Result<(), XtaskError> {

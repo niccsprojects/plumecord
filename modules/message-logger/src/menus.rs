@@ -1,11 +1,10 @@
+use crate::filters::excluded_id;
+use crate::ignoring::{add_target_row, list_key, menu_row, toggle_listed};
+use crate::options::{ALWAYS_LOG, ignore_list, menu_ignored};
 use crate::sunbird::plugin::entities::{Message, User};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::ui::{Action, Choice, MenuTarget, MessageAction, add_message_action};
-
-use crate::{
-    ALWAYS_LOG, Hook, add_target_row, excluded_id, ignore_list, list_key, menu_ignored, menu_row,
-    toggle_listed, window,
-};
+use crate::{Hook, window};
 
 const TITLE: &str = "Message Logger";
 const OPEN: &str = "Open Logs";

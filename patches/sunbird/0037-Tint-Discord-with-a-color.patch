@@ -1,0 +1,625 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Tint Discord with a color
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/holds.rs      |   4 +
+ crates/runtime-desktop/src/mana_theme.rs | 344 +++++++++++++++++++++--
+ crates/runtime/src/platform.rs           |   7 +
+ 3 files changed, 332 insertions(+), 23 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index e27684c4..9c32f5bf 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -222,6 +222,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::PlainFolders => folder_icons::plain_ready(),
+       Hold::Folders(_) => crate::folder_toggle::ready(),
+       Hold::QuickReactions(_) => reactions::ready(),
++      Hold::ClientTheme(_) => crate::mana_theme::is_supported(),
+       Hold::SoundVolume(_) => sound_volume::ready(),
+       Hold::Sound(..) => crate::custom_sounds::ready(),
+       Hold::IdleTimeout(_) => idle_timeout::ready(),
+@@ -357,6 +358,9 @@ fn apply(held: &[Held]) {
+    idle_timeout::set(held.iter().filter_map(|entry| {
+       if let Hold::IdleTimeout(minutes) = entry.hold { Some(minutes) } else { None }
+    }));
++   crate::mana_theme::set_tint(held.iter().rev().find_map(|entry| {
++      if let Hold::ClientTheme(rgb) = entry.hold { Some(rgb) } else { None }
++   }));
+    crate::context_menu::hold_places(
+       held
+          .iter()
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index be292d85..8f6be9fb 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -242,6 +242,41 @@ impl CachedSpec {
+    }
+ }
+ 
++struct Tint {
++   rgb:   u32,
++   dark:  ResolvedPalette,
++   light: ResolvedPalette,
++}
++
++impl Tint {
++   fn new(rgb: u32) -> Self {
++      let pick = Color::from_rgba_u32(rgb << 8 | 0xff);
++      let spec = ThemeSpec::parse_css(&plumecord_themes::tint::sheet(pick));
++      Self {
++         rgb,
++         dark: spec.resolve(ThemeMode::Dark),
++         light: spec.resolve(ThemeMode::Light),
++      }
++   }
++
++   const fn for_mode(&self, base_mode: ThemeMode) -> &ResolvedPalette {
++      match base_mode {
++         ThemeMode::Dark => &self.dark,
++         ThemeMode::Light => &self.light,
++      }
++   }
++}
++
++fn layered<'a>(
++   tint: Option<&'a ResolvedPalette>,
++   theme: Option<&'a ResolvedPalette>,
++) -> impl Iterator<Item = (&'a String, &'a Color)> {
++   tint
++      .into_iter()
++      .chain(theme)
++      .flat_map(|palette| &palette.tokens)
++}
++
+ struct BaseSnapshot {
+    /// Unmodified `ManaTheme` bytes with `colors_ref` pointed at
+    /// `dummy_colors`, `pre_filter` preserved intact (with its `Arc` refcount
+@@ -263,6 +298,7 @@ struct ThemeState {
+    home:              Option<PathBuf>,
+    config:            ThemeConfig,
+    active_spec:       Option<CachedSpec>,
++   tint:              Option<Tint>,
+    /// Whether an ephemeral JS override (`setCss`) is
+    /// currently displayed on screen instead of the persisted `themes.json`
+    /// stack.
+@@ -293,6 +329,7 @@ impl Default for ThemeState {
+          home:                None,
+          config:              ThemeConfig::default(),
+          active_spec:         None,
++         tint:                None,
+          ephemeral_active:    false,
+          base:                None,
+          patched_installed:   false,
+@@ -381,6 +418,10 @@ const fn layout_within_bounds(size: usize, colors_size: usize, layout: ManaTheme
+       && layout.theme_ref + 16 <= size
+       && layout.colors_ref + 16 <= size
+       && layout.pre_filter + 16 <= size
++      && match layout.shared {
++         Some(shared) => shared.is_multiple_of(8) && shared + 8 <= size,
++         None => true,
++      }
+       && layout.base_theme < size
+       && layout.gradient_tag < size
+ }
+@@ -618,6 +659,8 @@ impl Showing {
+    }
+ 
+    fn watch(&mut self) {
++      #[cfg(windows)]
++      WATCH_BELL.ring();
+       let running = self
+          .watcher
+          .as_ref()
+@@ -636,36 +679,58 @@ impl Showing {
+ 
+    /// Shows the theme again once its file changed and its `mtime` and length
+    /// then held for a whole poll interval, so a save still being written is
+-   /// never read.
+-   fn poll(&mut self) {
++   /// never read. Returns whether there is nothing left to show.
++   fn poll(&mut self) -> bool {
+       let Some(theme) = &mut self.theme else {
+-         return;
++         return true;
+       };
+       let current = file_stamp(&theme.themes_dir, &theme.file);
+       if current.is_none() || current == theme.stamp {
+-         return;
++         return true;
+       }
+       if current != theme.pending {
+          theme.pending = current;
+-         return;
++         return false;
+       }
+       if let Err(err) = self.show() {
+          log::warn!("mana theme: hot-reload skipped: {err}");
+       }
++      false
+    }
+ }
+ 
+-/// Polls the theme file until none shows.
++#[cfg(windows)]
++static WATCH_BELL: LazyLock<crate::theme_folder::Bell> =
++   LazyLock::new(crate::theme_folder::Bell::new);
++
+ fn watch_loop() {
+    const POLL_INTERVAL: Duration = Duration::from_millis(600);
++   #[cfg(windows)]
++   let mut folder: Option<crate::theme_folder::Folder> = None;
+    loop {
+-      std::thread::sleep(POLL_INTERVAL);
+-      let mut showing = showing();
+-      if showing.theme.is_none() {
+-         showing.watcher = None;
+-         return;
++      let themes_dir = {
++         let mut showing = showing();
++         let Some(theme) = &showing.theme else {
++            showing.watcher = None;
++            return;
++         };
++         theme.themes_dir.clone()
++      };
++      #[cfg(windows)]
++      if !folder.as_ref().is_some_and(|folder| folder.is(&themes_dir)) {
++         folder = crate::theme_folder::Folder::open(&themes_dir);
++      }
++      let _ = themes_dir;
++      let settled = showing().poll();
++      #[cfg(windows)]
++      if settled && let Some(open) = &folder {
++         if open.wait(&WATCH_BELL) {
++            continue;
++         }
++         folder = None;
+       }
+-      showing.poll();
++      let _ = settled;
++      std::thread::sleep(POLL_INTERVAL);
+    }
+ }
+ 
+@@ -769,6 +834,20 @@ pub fn apply_file(file: &str) -> Result<(), String> {
+    saved
+ }
+ 
++pub fn set_tint(rgb: Option<u32>) {
++   let shown = |state: &ThemeState| state.tint.as_ref().map(|tint| tint.rgb);
++   if shown(&STATE.lock().unwrap_or_else(PoisonError::into_inner)) == rgb {
++      return;
++   }
++   let tint = rgb.map(Tint::new);
++   STATE.lock().unwrap_or_else(PoisonError::into_inner).tint = tint;
++   log::info!(
++      "mana theme: client theme color {}",
++      if rgb.is_some() { "set" } else { "cleared" }
++   );
++   request_apply();
++}
++
+ /// Drops the saved active theme from `themes.json`, keeping quick CSS, so a
+ /// theme a plugin replaced or cleared stays off at the next startup.
+ pub fn forget_saved() {
+@@ -960,6 +1039,9 @@ fn publish(spec: Option<CachedSpec>, by_plugin: bool) -> bool {
+       source,
+       state.home.as_deref(),
+    );
++   let painted = spec.as_ref().map(|spec| &spec.painted);
++   crate::elements::follow_gradient(painted);
++   crate::wallpaper::follow(painted, state.home.as_deref());
+    let active = spec.is_some();
+    let changed = state.active_spec != spec;
+    let drawn = state.base.is_some();
+@@ -995,6 +1077,8 @@ pub struct SunbirdPalette {
+    pub positive:   Color,
+    /// Discord's own interactive icons, like the chat bar's.
+    pub icon:       Color,
++   pub strong:     Color,
++   pub field:      Color,
+    pub bg_toast:   Color,
+ }
+ 
+@@ -1010,6 +1094,8 @@ impl SunbirdPalette {
+       danger:     Color::rgb(0xFF, 0x7B, 0x72),
+       positive:   Color::rgb(0x7E, 0xE7, 0x87),
+       icon:       Color::rgb(0xB5, 0xBA, 0xC1),
++      strong:     Color::rgb(0xF2, 0xF3, 0xF5),
++      field:      Color::rgb(0x3F, 0x41, 0x47),
+       bg_toast:   Self::SURFACE,
+    };
+ 
+@@ -1024,6 +1110,8 @@ impl SunbirdPalette {
+          self.danger.to_rgba_u32(),
+          self.positive.to_rgba_u32(),
+          self.icon.to_rgba_u32(),
++         self.strong.to_rgba_u32(),
++         self.field.to_rgba_u32(),
+          self.bg_toast.to_rgba_u32(),
+       ]
+    }
+@@ -1066,7 +1154,9 @@ pub fn sunbird_palette() -> SunbirdPalette {
+       danger:     Color::from_rgba_u32(PALETTE_CACHE[6].load(Ordering::Relaxed)),
+       positive:   Color::from_rgba_u32(PALETTE_CACHE[7].load(Ordering::Relaxed)),
+       icon:       Color::from_rgba_u32(PALETTE_CACHE[8].load(Ordering::Relaxed)),
+-      bg_toast:   Color::from_rgba_u32(PALETTE_CACHE[9].load(Ordering::Relaxed)),
++      strong:     Color::from_rgba_u32(PALETTE_CACHE[9].load(Ordering::Relaxed)),
++      field:      Color::from_rgba_u32(PALETTE_CACHE[10].load(Ordering::Relaxed)),
++      bg_toast:   Color::from_rgba_u32(PALETTE_CACHE[11].load(Ordering::Relaxed)),
+    }
+ }
+ 
+@@ -1353,7 +1443,13 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+       };
+       let base_mode = base.base_mode;
+       let (colors, mode, hits, radius) =
+-         build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
++         build_active_colors(
++            hooks,
++            &base.colors,
++            base_mode,
++            state.tint.as_ref(),
++            state.active_spec.as_ref(),
++         );
+       let radius_bits = sync_radius_scale(radius);
+       let elements = crate::elements::flush(mode);
+       let repaint = radius_bits != state.flushed_radius_bits || elements || state.repaint;
+@@ -1505,8 +1601,13 @@ fn patch_window_theme(hooks: &Hooks, theme: *mut u8) {
+          (colors, mode)
+       },
+    };
+-   let (table, mode, hits, _) =
+-      build_active_colors(hooks, &base, base_mode, state.active_spec.as_ref());
++   let (table, mode, hits, _) = build_active_colors(
++      hooks,
++      &base,
++      base_mode,
++      state.tint.as_ref(),
++      state.active_spec.as_ref(),
++   );
+    // Discord can set a mode here that the global does not have. The window
+    // draws in it until a flush copies the global over every window's theme, so
+    // the repaint waits for one and does not ask for it.
+@@ -1642,7 +1743,13 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+       // Before the flush, so a change that comes after it keeps its request.
+       PENDING_APPLY.store(false, Ordering::Release);
+       let (colors, mode, hits, radius) =
+-         build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
++         build_active_colors(
++            hooks,
++            &base.colors,
++            base_mode,
++            state.tint.as_ref(),
++            state.active_spec.as_ref(),
++         );
+       sync_radius_scale(radius);
+       state.repaint |= crate::elements::flush(mode) && running;
+       let patched = if hits > 0 {
+@@ -1739,13 +1846,15 @@ fn detect_mode(hooks: &Hooks, base_colors: &AlignedBuf) -> ThemeMode {
+ }
+ 
+ /// Builds a self-contained `BaseSnapshot` byte buffer from `incoming`:
+-/// increments `ThemeRef` and `pre_filter` `Arc` strong counts when present,
++/// increments `ThemeRef`, `pre_filter` and `shared` `Arc` strong counts when
++/// present,
+ /// points `colors_ref` at `dummy_colors`, and clears `gradient_tag` to
+ /// `gradient_none`. `pre_filter` is kept intact so clearing a theme restores it.
+ fn snapshot_base_raw(hooks: &Hooks, incoming: &[u8]) -> AlignedBuf {
+    let mut raw = AlignedBuf::from_bytes(incoming);
+    bump_theme_ref_arc(hooks, raw.as_bytes());
+    bump_pre_filter_arc(hooks, raw.as_bytes());
++   bump_shared_arc(hooks, raw.as_bytes());
+ 
+    let dummy_ptr = hooks.dummy_colors_ptr();
+    let bytes = raw.as_bytes_mut();
+@@ -1756,12 +1865,24 @@ fn snapshot_base_raw(hooks: &Hooks, incoming: &[u8]) -> AlignedBuf {
+ }
+ 
+ /// Clones a `BaseSnapshot`'s raw `ManaTheme` bytes, incrementing its `ThemeRef`
+-/// `Arc` strong count if tag 1 so the clone is independently droppable.
++/// `Arc` strong count if tag 1 and its `shared` one, so the clone is
++/// independently droppable.
+ fn clone_base_raw(hooks: &Hooks, base: &AlignedBuf) -> AlignedBuf {
+    bump_theme_ref_arc(hooks, base.as_bytes());
++   bump_shared_arc(hooks, base.as_bytes());
+    base.clone()
+ }
+ 
++fn bump_shared_arc(hooks: &Hooks, raw: &[u8]) {
++   let ptr = hooks.layout.shared.map_or(0, |shared| read_usize(raw, shared));
++   if ptr != 0 {
++      // SAFETY: the theme's drop counts down the first word behind this
++      // pointer, so it is a live `ArcInner`'s strong count.
++      let strong = unsafe { &*(ptr as *const AtomicUsize) };
++      strong.fetch_add(1, Ordering::Relaxed);
++   }
++}
++
+ fn bump_theme_ref_arc(hooks: &Hooks, raw: &[u8]) {
+    let tag = read_u64(raw, hooks.layout.theme_ref);
+    if tag == 1 {
+@@ -1853,11 +1974,14 @@ fn build_active_colors(
+    hooks: &Hooks,
+    base: &AlignedBuf,
+    base_mode: ThemeMode,
++   tint: Option<&Tint>,
+    spec: Option<&CachedSpec>,
+ ) -> (AlignedBuf, ThemeMode, usize, Option<f32>) {
+    let mut table = base.clone();
++   let tint = tint.map(|tint| tint.for_mode(base_mode));
+    let Some(spec) = spec else {
+-      return (table, base_mode, 0, None);
++      let hits = write_tokens(hooks, &mut table, layered(tint, None));
++      return (table, base_mode, hits, None);
+    };
+    let mut resolved = spec.for_mode(base_mode);
+    // Its surfaces are translucent for the shader under them, and with none
+@@ -1870,15 +1994,24 @@ fn build_active_colors(
+       opaque = resolved.opaque(lowest);
+       resolved = &opaque;
+    }
++   let hits = write_tokens(hooks, &mut table, layered(tint, Some(resolved)));
++   (table, resolved.mode, hits, resolved.radius_scale)
++}
++
++fn write_tokens<'a>(
++   hooks: &Hooks,
++   table: &mut AlignedBuf,
++   tokens: impl Iterator<Item = (&'a String, &'a Color)>,
++) -> usize {
+    let mut hits = 0usize;
+-   for (name, color) in &resolved.tokens {
+-      if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
++   for (name, color) in tokens {
++      if let Some(ptr) = lookup_token_mut(hooks.get_mut, table, name) {
+          // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+          unsafe { ptr.write(color.to_rgba_u32()) };
+          hits += 1;
+       }
+    }
+-   (table, resolved.mode, hits, resolved.radius_scale)
++   hits
+ }
+ 
+ fn read_u64(buf: &[u8], at: usize) -> u64 {
+@@ -1929,9 +2062,12 @@ pub(crate) mod tests {
+       PENDING_APPLY,
+       STATE,
+       ThemeMode,
++      ThemeSpec,
++      Tint,
+       apply_file,
+       flush_pending_inner,
+       handle_set_global,
++      layered,
+       layout_within_bounds,
+       load_persisted,
+       patch_window_theme,
+@@ -1944,6 +2080,7 @@ pub(crate) mod tests {
+       set_css,
+       set_quick_css,
+       set_theme_settings,
++      set_tint,
+       show_saved,
+       showing,
+       theme_params,
+@@ -1957,7 +2094,11 @@ pub(crate) mod tests {
+       {
+          let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+          state.home = None;
++         state.color_ring.clear();
++         state.ring_next = 0;
+          state.config = ThemeConfig::default();
++         state.tint = None;
++         state.repaint = false;
+       }
+       show_saved(true);
+       publish(None, false);
+@@ -2003,6 +2144,7 @@ pub(crate) mod tests {
+             theme_ref:        0,
+             colors_ref:       16,
+             pre_filter:       32,
++            shared:           None,
+             arc_theme_colors: 0,
+             arc_colors_data:  0,
+             base_theme:       48,
+@@ -2045,6 +2187,105 @@ pub(crate) mod tests {
+       reset_for_test();
+    }
+ 
++   #[test]
++   fn every_copy_of_a_theme_owns_what_it_shares() {
++      const COLORS: usize = 0x400;
++      const SHARED: usize = 56;
++      const SIZE: usize = 64;
++      static OWNERS: AtomicUsize = AtomicUsize::new(0);
++      static INSTALLED: Mutex<Option<Vec<u8>>> = Mutex::new(None);
++      unsafe extern "C" fn set_global(_: *mut c_void, theme: *mut u8) {
++         // SAFETY: an owned `ManaTheme` of `SIZE` bytes, moved in here.
++         let theme = unsafe { std::slice::from_raw_parts(theme, SIZE) }.to_vec();
++         let before = INSTALLED.lock().unwrap().replace(theme);
++         if let Some(mut before) = before {
++            // SAFETY: the theme installed before, which nobody else owns.
++            unsafe { drop_in_place(before.as_mut_ptr()) };
++         }
++      }
++      unsafe extern "C" fn sync_pool(_: *const c_void, _: *mut c_void) -> bool {
++         true
++      }
++      unsafe extern "C" fn sync_theme(_: *mut c_void) {}
++      unsafe extern "C" fn drop_in_place(theme: *mut u8) {
++         // SAFETY: a `ManaTheme` of `SIZE` bytes.
++         let shared = unsafe { theme.add(SHARED).cast::<usize>().read_unaligned() };
++         assert_eq!(shared, OWNERS.as_ptr() as usize);
++         assert_ne!(OWNERS.fetch_sub(1, Ordering::AcqRel), 0, "freed twice");
++      }
++      unsafe extern "C" fn get_mut(table: *mut u8, name: *const u8, len: usize) -> *mut u32 {
++         // SAFETY: a token's name, as `lookup_token_mut` passes it.
++         match unsafe { std::slice::from_raw_parts(name, len) } {
++            b"background-base-low" => table.cast(),
++            b"text-default" => table.wrapping_add(4).cast(),
++            _ => std::ptr::null_mut(),
++         }
++      }
++      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++      reset_for_test();
++      let layout = ManaThemeLayout {
++         theme_ref:        0,
++         colors_ref:       16,
++         pre_filter:       32,
++         shared:           Some(SHARED),
++         arc_theme_colors: 0,
++         arc_colors_data:  0,
++         base_theme:       48,
++         gradient_tag:     49,
++         gradient_none:    0,
++      };
++      assert!(layout_within_bounds(SIZE, COLORS, layout));
++      assert!(!layout_within_bounds(SIZE - 1, COLORS, layout));
++      let hooks = Hooks {
++         orig_set_global: set_global,
++         sync_pool,
++         sync_theme,
++         drop_in_place,
++         get_mut,
++         size: SIZE,
++         colors_size: COLORS,
++         layout,
++         gradient: None,
++         dummy_colors: Box::new([0; COLORS / 8]),
++      };
++      let mut table = [0_u32; COLORS / 4];
++      table[0] = 0xFF00_0000;
++      table[1] = 0xFFFF_FFFF;
++      let theme = || {
++         OWNERS.fetch_add(1, Ordering::AcqRel);
++         let mut words = [0_u64; SIZE / 8];
++         words[3] = table.as_ptr() as u64;
++         words[4] = u64::MAX;
++         words[SHARED / 8] = OWNERS.as_ptr() as u64;
++         AlignedBuf {
++            words: words.to_vec(),
++            len:   SIZE,
++         }
++      };
++      let app = std::ptr::null_mut();
++      let owners = || OWNERS.load(Ordering::Acquire);
++      for css in [":root { --text-default: #ff0000; }", ""] {
++         let _ = set_css(css);
++         for _ in 0..3 {
++            handle_set_global(&hooks, app, theme().as_mut_ptr(), &mut false);
++            assert_eq!(owners(), 2, "the one installed and the one kept");
++            PENDING_APPLY.store(true, Ordering::Release);
++            flush_pending_inner(&hooks, app);
++            assert_eq!(owners(), 2, "installed again");
++         }
++         let mut window = theme();
++         patch_window_theme(&hooks, window.as_mut_ptr());
++         assert_eq!(owners(), 3, "a window has its own");
++         // SAFETY: the window's theme, owned here.
++         unsafe { drop_in_place(window.as_mut_ptr()) };
++         assert_eq!(owners(), 2);
++      }
++      STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
++      INSTALLED.lock().unwrap().take();
++      let _ = set_css("");
++      reset_for_test();
++   }
++
+    /// `SemanticColors` ends in an `f32` saturation no token names (`+0xbc0` of
+    /// 0xbc4 on 2.0.101321), which Discord reads from the table it is handed to
+    /// draw status colors.
+@@ -2077,6 +2318,7 @@ pub(crate) mod tests {
+          theme_ref:        0,
+          colors_ref:       16,
+          pre_filter:       32,
++         shared:           None,
+          arc_theme_colors: 0,
+          arc_colors_data:  0,
+          base_theme:       48,
+@@ -2206,6 +2448,62 @@ pub(crate) mod tests {
+       reset_for_test();
+    }
+ 
++   #[test]
++   fn a_theme_wins_over_the_client_theme_where_it_sets_a_color() {
++      use std::collections::BTreeMap;
++
++      use phoenix_themes::Color;
++
++      let colors = |tint, theme| {
++         layered(tint, theme)
++            .map(|(name, color)| (name.as_str(), *color))
++            .collect::<BTreeMap<&str, Color>>()
++      };
++      let tint = Tint::new(0x0058_65f2);
++      let dark = tint.for_mode(ThemeMode::Dark);
++      let alone = colors(Some(dark), None);
++      let base = alone["background-base-lower"];
++      for (have, want) in [(base.r, 0x58_u8), (base.g, 0x65), (base.b, 0xf2)] {
++         assert!(have.abs_diff(want) <= 1, "{base:?}");
++      }
++      assert!(alone.len() > 100);
++      assert!(!alone.contains_key("background-brand"));
++      assert_ne!(
++         tint.for_mode(ThemeMode::Light).tokens["text-muted"],
++         alone["text-muted"]
++      );
++
++      let theme = ThemeSpec::parse_css(
++         ".theme-dark { --background-base-lower: #101010; --background-brand: #23a55a; }",
++      )
++      .resolve(ThemeMode::Dark);
++      let both = colors(Some(dark), Some(&theme));
++      assert_eq!(both["background-base-lower"], Color::rgb(0x10, 0x10, 0x10));
++      assert_eq!(both["background-brand"], Color::rgb(0x23, 0xa5, 0x5a));
++      assert_eq!(both["background-base-lowest"], alone["background-base-lowest"]);
++      assert_eq!(both["text-muted"], alone["text-muted"]);
++      assert_eq!(colors(None, Some(&theme)).len(), theme.tokens.len());
++      assert!(colors(None, None).is_empty());
++   }
++
++   #[test]
++   fn the_client_theme_color_is_set_changed_and_cleared() {
++      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++      reset_for_test();
++      let shown = || {
++         let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
++         state.tint.as_ref().map(|tint| tint.rgb)
++      };
++      assert_eq!(shown(), None);
++      set_tint(Some(0x0031_3338));
++      assert_eq!(shown(), Some(0x0031_3338));
++      set_tint(Some(0x0058_65f2));
++      assert_eq!(shown(), Some(0x0058_65f2));
++      set_tint(None);
++      assert_eq!(shown(), None);
++      reset_for_test();
++   }
++
+    #[test]
+    fn hot_reload_reapplies_edits_and_survives_malformed_file() {
+       let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 21e38d6a..e5c4ad9c 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -644,6 +644,13 @@ impl FromStr for Tweak {
+             if let Some(set) = name.strip_prefix(EMOJI_SET) {
+                return set.parse().map(Self::EmojiSet).map_err(drop);
+             }
++            if let Some(hex) = name.strip_prefix(CLIENT_THEME) {
++               return u32::from_str_radix(hex, 16)
++                  .ok()
++                  .filter(|_| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
++                  .map(Self::ClientTheme)
++                  .ok_or(());
++            }
+             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
+             return count.parse().map(Self::QuickReactions).map_err(drop);
+          },

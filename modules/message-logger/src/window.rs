@@ -2,7 +2,19 @@ use std::cell::{Cell as Flag, RefCell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+use plumecord_sdk::{default_avatar, message_link};
+use sunbird_sdk::Slot;
+
+use crate::cache::{cell_text, rows};
+use crate::clearing::forget_all;
+use crate::entries::{Entry, STATE, confirm, confirm_clear, has_history, last_at, remove};
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
+use crate::filters::excluded_entry;
+use crate::markup::Piece;
+use crate::options::{Options, PER_PAGE, SHOW_BUTTON, SORT_NEWEST, switch};
+use crate::parts::hint;
+use crate::rules::{CAPS, Key, PAGE, Query, Subject, Tab, in_tab, matches, parse_query, shown};
+use crate::saving::{Kept, kept_rows};
 use crate::sunbird::plugin::host::{current_user, now};
 use crate::sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
@@ -12,24 +24,12 @@ use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
     Action, Align, Button, ButtonStyle, Choice, Component, Image, Input, InputStyle, Mounted, Node,
-    Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, choose, copy, mount, notify,
-    open_page, open_url, toast,
+    Scroll, Select, SelectEntry, Space, Stack, TextStyle, choose, copy, mount, notify, open_page,
+    open_url, toast,
 };
-use plumecord_sdk::{default_avatar, message_link};
-use sunbird_sdk::Slot;
-
-use crate::clearing::forget_all;
-use crate::markup::Piece;
-use crate::rules::{CAPS, Key, PAGE, Query, Subject, Tab, in_tab, matches, parse_query, shown};
-use crate::times;
-use crate::{
-    Entry, Hook, InGuild, Kept, NAMES, Names, Options, PER_PAGE, SHOW_BUTTON, SORT_NEWEST, STATE,
-    Toggle, cell_text, confirm, confirm_clear, excluded_entry, files, has_history, host, kept_rows,
-    last_at, learn_names, markup, menus, names_in, remove, rows, switch,
-};
+use crate::{Hook, Toggle, files, host, markup, menus, names, parts, times};
 
 const TITLE: &str = "Message log";
-const RED: u32 = 0x00F2_3F43;
 const PLACES_LIMIT: usize = 1024;
 const BANNER_TEXT: usize = 200;
 const DISCORD_FILES: [&str; 4] = [
@@ -74,6 +74,7 @@ struct Window {
     root: Node,
     body: Node,
     tabs: Tabs,
+    sort: Node,
     tab: Tab,
     query: Query,
     pages: usize,
@@ -126,13 +127,11 @@ pub fn show_button() {
         .then(|| {
             create(
                 Hook::OpenLog,
-                &Component::Button(Button {
-                    label: "Open Logs".to_owned(),
-                    icon: Some(Icon::Mana("ClipboardList".to_owned())),
-                    style: ButtonStyle::Icon,
-                    active: false,
-                    disabled: false,
-                }),
+                &parts::glyph(
+                    "Open Logs",
+                    Icon::Mana("ClipboardList".to_owned()),
+                    ButtonStyle::Icon,
+                ),
             )
         })
         .flatten()
@@ -159,34 +158,11 @@ pub const fn stack(gap: Space, align: Align) -> Stack {
 }
 
 fn text(value: &str, style: TextStyle, color: Option<u32>) -> Option<Node> {
-    create(
-        Hook::Window,
-        &Component::Text(Text {
-            value: value.to_owned(),
-            style,
-            color,
-        }),
-    )
+    create(Hook::Window, &parts::text(value, style, color))
 }
 
-fn button(label: &str, tag: Hook, style: ButtonStyle, active: bool) -> Option<Node> {
-    create(
-        tag,
-        &Component::Button(Button {
-            label: label.to_owned(),
-            icon: None,
-            style,
-            active,
-            disabled: false,
-        }),
-    )
-}
-
-fn hint(node: Node, names: &[&str]) -> Node {
-    for name in names {
-        let _ = mount(&format!("hint:{name}"), &node);
-    }
-    node
+fn button(label: &str, tag: Hook, style: ButtonStyle) -> Option<Node> {
+    create(tag, &parts::button(label, style))
 }
 
 pub fn hinted(value: &str, style: TextStyle, color: Option<u32>, name: &str) -> Option<Node> {
@@ -194,27 +170,11 @@ pub fn hinted(value: &str, style: TextStyle, color: Option<u32>, name: &str) -> 
 }
 
 fn line(gap: Space, wrap: bool) -> Option<Node> {
-    create(
-        Hook::Window,
-        &Component::Row(Stack {
-            gap,
-            align: Align::Center,
-            wrap,
-        }),
-    )
+    create(Hook::Window, &parts::row(gap, wrap))
 }
 
 fn glyph(label: &str, svg: &str, tag: Hook, style: ButtonStyle) -> Option<Node> {
-    let node = create(
-        tag,
-        &Component::Button(Button {
-            label: label.to_owned(),
-            icon: Some(Icon::Svg(svg.to_owned())),
-            style,
-            active: false,
-            disabled: false,
-        }),
-    )?;
+    let node = create(tag, &parts::glyph(label, Icon::Svg(svg.to_owned()), style))?;
     let tint: &[&str] = if style == ButtonStyle::Danger {
         &["icon", "danger"]
     } else {
@@ -227,17 +187,14 @@ fn tab_buttons(current: Tab) -> Vec<Component> {
     TABS.iter()
         .map(|&(tab, _, label)| {
             Component::Button(Button {
-                label: label.to_owned(),
-                icon: None,
-                style: ButtonStyle::Pill,
                 active: tab == current,
-                disabled: false,
+                ..parts::plain(label, None, ButtonStyle::Pill)
             })
         })
         .collect()
 }
 
-fn tabs(root: &Node) -> Option<Tabs> {
+fn tabs(head: &Node) -> Option<Tabs> {
     let select = Select {
         entries: TABS
             .iter()
@@ -249,7 +206,7 @@ fn tabs(root: &Node) -> Option<Tabs> {
         selected: Some(TABS[0].1.to_owned()),
     };
     if let Ok(control) = Node::create_segmented(Hook::Tabs.into(), &select) {
-        root.insert(&control, None);
+        head.insert(&control, None);
         return Some(Tabs::Segmented);
     }
     let bar = create(
@@ -262,8 +219,17 @@ fn tabs(root: &Node) -> Option<Tabs> {
         bar.insert(&node, None);
         nodes.push(node);
     }
-    root.insert(&bar, None);
+    head.insert(&bar, None);
     Some(Tabs::Buttons(nodes))
+}
+
+fn sort_button(newest: bool) -> Component {
+    let label = if newest {
+        "Sort Oldest First"
+    } else {
+        "Sort Newest First"
+    };
+    parts::button(label, ButtonStyle::Secondary)
 }
 
 async fn footer(front: u64) -> String {
@@ -296,7 +262,12 @@ fn build(footer: String, filter: &str) -> Option<Window> {
         Hook::Window,
         &Component::Column(stack(Space::Md, Align::Stretch)),
     )?;
-    let tabs = tabs(&root)?;
+    let head = line(Space::Md, true)?;
+    root.insert(&head, None);
+    let tabs = tabs(&head)?;
+    let newest = newest_first();
+    let sort = create(Hook::Sort, &sort_button(newest))?;
+    head.insert(&sort, None);
     let search = create(
         Hook::Search,
         &Component::Input(Input {
@@ -321,10 +292,11 @@ fn build(footer: String, filter: &str) -> Option<Window> {
         root,
         body,
         tabs,
+        sort,
         tab: TABS[0].0,
         query: parse_query(filter),
         pages: 1,
-        newest: newest_first(),
+        newest,
         footer,
         rows: Vec::new(),
     })
@@ -399,11 +371,17 @@ fn link(id: u64, entry: &Entry) -> Option<String> {
     Some(message_link(entry.guild, entry.channel?, id))
 }
 
-fn pick(tab: Tab) {
+async fn change(edit: impl FnOnce(&mut Window)) {
     WINDOW.with_borrow_mut(|window| {
-        let Some(window) = window.as_mut() else {
-            return;
-        };
+        if let Some(window) = window {
+            edit(window);
+        }
+    });
+    redraw().await;
+}
+
+async fn pick(tab: Tab) {
+    change(|window| {
         window.tab = tab;
         window.pages = 1;
         if let Tabs::Buttons(nodes) = &window.tabs {
@@ -411,7 +389,8 @@ fn pick(tab: Tab) {
                 let _ = node.update(&component);
             }
         }
-    });
+    })
+    .await;
 }
 
 pub async fn event(tag: Hook, event: UiEvent) {
@@ -420,39 +399,25 @@ pub async fn event(tag: Hook, event: UiEvent) {
         (Hook::Window, UiEvent::Dismissed) => close(),
         (Hook::Tabs, UiEvent::Input(value)) => {
             if let Some(&(tab, ..)) = TABS.iter().find(|(_, known, _)| *known == value) {
-                pick(tab);
-                redraw().await;
+                pick(tab).await;
             }
         }
-        (Hook::Pick(tab), UiEvent::Press) => {
-            pick(tab);
-            redraw().await;
-        }
+        (Hook::Pick(tab), UiEvent::Press) => pick(tab).await,
         (Hook::Search, UiEvent::Input(typed) | UiEvent::Submit(typed)) => {
-            WINDOW.with_borrow_mut(|window| {
-                if let Some(window) = window.as_mut() {
-                    window.query = parse_query(&typed);
-                    window.pages = 1;
-                }
-            });
-            redraw().await;
+            change(|window| {
+                window.query = parse_query(&typed);
+                window.pages = 1;
+            })
+            .await;
         }
-        (Hook::More, UiEvent::Press) => {
-            WINDOW.with_borrow_mut(|window| {
-                if let Some(window) = window.as_mut() {
-                    window.pages += 1;
-                }
-            });
-            redraw().await;
-        }
+        (Hook::More, UiEvent::Press) => change(|window| window.pages += 1).await,
         (Hook::Sort, UiEvent::Press) => {
-            WINDOW.with_borrow_mut(|window| {
-                if let Some(window) = window.as_mut() {
-                    window.newest = !window.newest;
-                    let _ = storage::set(NEWEST, if window.newest { "true" } else { "false" });
-                }
-            });
-            redraw().await;
+            change(|window| {
+                window.newest = !window.newest;
+                let _ = window.sort.update(&sort_button(window.newest));
+                let _ = storage::set(NEWEST, if window.newest { "true" } else { "false" });
+            })
+            .await;
         }
         (Hook::ClearVisible, UiEvent::Press) => clear_visible().await,
         (Hook::SaveFile, UiEvent::Press) => files::save_log().await,
@@ -711,7 +676,7 @@ fn named(author: Option<&Json>, entry: &Entry) -> String {
         .or_else(|| name("username"))
         .or_else(|| {
             let author = entry.author?;
-            NAMES.with_borrow(|names| names.users.get(&author).cloned())
+            names::user(author)
         })
         .unwrap_or_else(|| "Someone".to_owned())
 }
@@ -740,7 +705,7 @@ fn avatar_url(author: Option<&Json>, entry: &Entry) -> String {
     }
 }
 
-async fn places(channels: &[u64]) {
+pub async fn places(channels: &[u64]) {
     let missing = PLACES.with_borrow(|places| {
         channels
             .iter()
@@ -777,7 +742,7 @@ async fn places(channels: &[u64]) {
     if !guilds.is_empty() {
         for row in rows(
             format!(
-                "SELECT k, json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k IN ({})",
+                "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds WHERE k IN ({})",
                 marks(guilds.len())
             ),
             guilds.iter().map(|guild| format!("{guild:020}")).collect(),
@@ -835,40 +800,40 @@ pub fn when(at: u64) -> String {
     times::shown_ms(at, times::TimeStyle::DateAndClock)
 }
 
-pub fn shown_text(entry: &Entry, text: &str) -> String {
-    NAMES.with_borrow(|names| {
-        markup::plain(
-            text,
-            &InGuild {
-                names,
-                guild: entry.guild,
-            },
-            now(),
-        )
+pub fn guild_of(entry: &Entry) -> Option<u64> {
+    entry.guild.or_else(|| {
+        let channel = entry.channel?;
+        PLACES
+            .with_borrow(|places| places.get(&channel).map(|spot| spot.guild))
+            .filter(|guild| *guild != 0)
     })
+}
+
+pub fn forget_names() {
+    PLACES.take();
+    names::forget();
 }
 
 pub fn pictured_text(entry: &Entry, text: &str) -> String {
-    NAMES.with_borrow(|names| {
-        markup::pictured(
-            text,
-            &InGuild {
-                names,
-                guild: entry.guild,
-            },
-            now(),
-        )
-    })
+    names::within(entry, |names| markup::pictured(text, names, now()))
 }
 
-pub fn drawn_text(text: &str, style: TextStyle, color: Option<u32>) -> Option<Node> {
+pub fn drawn_text(text: &str, style: TextStyle, deleted: bool) -> Option<Node> {
+    let said = |text: &str| {
+        let node = hinted(text, style, None, "message-body")?;
+        Some(if deleted {
+            hint(node, &["danger"])
+        } else {
+            node
+        })
+    };
     let lines = text.lines().map(markup::pieces).collect::<Vec<_>>();
     let all = || lines.iter().flatten();
     let emoji = all()
         .filter(|piece| matches!(piece, Piece::Emoji { .. }))
         .count();
     if emoji == 0 || all().count() > PIECES {
-        return hinted(&markup::unpictured(text), style, color, "message-body");
+        return said(&markup::unpictured(text));
     }
     let alone = emoji <= LARGE_EMOJI
         && all().all(|piece| match piece {
@@ -887,7 +852,7 @@ pub fn drawn_text(text: &str, style: TextStyle, color: Option<u32>) -> Option<No
         )?;
         for piece in line {
             let node = match *piece {
-                Piece::Text(text) => hinted(text, style, color, "message-body")?,
+                Piece::Text(text) => said(text)?,
                 Piece::Emoji { id, animated } => {
                     let kind = if animated { "gif" } else { "png" };
                     create(
@@ -928,16 +893,6 @@ fn card_text(entry: &Entry) -> String {
         }
     }
     texts.join("\n")
-}
-
-fn learn(rows: &[Shown]) {
-    let mut found = Names::default();
-    for row in rows {
-        if let Some(snapshot) = row.entry.message.as_deref().and_then(Json::parse) {
-            names_in(&snapshot, &mut found);
-        }
-    }
-    learn_names(found);
 }
 
 fn meta(entry: &Entry) -> String {
@@ -1089,7 +1044,7 @@ fn add_media(column: &Node, entry: &Entry) -> Option<()> {
     };
     for text in embed_text(&snapshot) {
         column.insert(
-            &drawn_text(&pictured_text(entry, &text), TextStyle::Muted, None)?,
+            &drawn_text(&pictured_text(entry, &text), TextStyle::Muted, false)?,
             None,
         );
     }
@@ -1105,11 +1060,7 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     let message = hint(
         create(
             Hook::MoreOf(index),
-            &Component::Row(Stack {
-                gap: Space::Lg,
-                align: Align::Start,
-                wrap: false,
-            }),
+            &Component::Row(parts::stack(Space::Lg, Align::Start)),
         )?,
         &["message", "right"],
     );
@@ -1123,22 +1074,17 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     ) {
         message.insert(&hint(avatar, &["round"]), None);
     }
-    let column = create(
-        Hook::Window,
-        &Component::Column(Stack {
-            gap: Space::None,
-            align: Align::Start,
-            wrap: false,
-        }),
-    )?;
+    message.insert(&draw_words(row, author.as_ref())?, None);
+    message.insert(&actions(index, row)?, None);
+    Some(message)
+}
+
+fn draw_words(row: &Shown, author: Option<&Json>) -> Option<Node> {
+    let entry = &row.entry;
+    let column = create(Hook::Window, &parts::column(Space::None, Align::Start))?;
     let head = line(Space::Sm, true)?;
     head.insert(
-        &hinted(
-            &named(author.as_ref(), entry),
-            TextStyle::Body,
-            None,
-            "message-name",
-        )?,
+        &hinted(&named(author, entry), TextStyle::Body, None, "message-name")?,
         None,
     );
     head.insert(
@@ -1157,8 +1103,8 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     } else {
         &shown
     };
-    let color = entry.deleted_at.is_some().then_some(RED);
-    column.insert(&drawn_text(body, TextStyle::Body, color)?, None);
+    let deleted = entry.deleted_at.is_some();
+    column.insert(&drawn_text(body, TextStyle::Body, deleted)?, None);
     if !entry.attachments.is_empty() {
         let files = entry
             .attachments
@@ -1178,11 +1124,9 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     }
     add_media(&column, entry)?;
     for version in earlier(entry) {
-        column.insert(&drawn_text(&version, TextStyle::Muted, None)?, None);
+        column.insert(&drawn_text(&version, TextStyle::Muted, false)?, None);
     }
-    message.insert(&column, None);
-    message.insert(&actions(index, row)?, None);
-    Some(message)
+    Some(column)
 }
 
 const fn empty_text(tab: Tab, searching: bool) -> &'static str {
@@ -1239,7 +1183,7 @@ fn draw_list(tab: Tab, searching: bool, rows: &[Shown], more: bool) -> Option<No
     if more {
         let pager = line(Space::Sm, false)?;
         pager.insert(
-            &button("Load More", Hook::More, ButtonStyle::Secondary, false)?,
+            &button("Load More", Hook::More, ButtonStyle::Secondary)?,
             None,
         );
         scroll.insert(&pager, None);
@@ -1247,55 +1191,36 @@ fn draw_list(tab: Tab, searching: bool, rows: &[Shown], more: bool) -> Option<No
     Some(scroll)
 }
 
-fn draw_body(
-    tab: Tab,
-    searching: bool,
-    rows: &[Shown],
-    more: bool,
-    newest: bool,
-    footer: &str,
-) -> Option<Node> {
+fn draw_body(tab: Tab, searching: bool, rows: &[Shown], more: bool, footer: &str) -> Option<Node> {
     let body = create(
         Hook::Window,
         &Component::Column(stack(Space::Md, Align::Stretch)),
     )?;
     body.insert(&draw_list(tab, searching, rows, more)?, None);
     body.insert(&create(Hook::Window, &Component::Divider)?, None);
-    let foot = line(Space::Md, false)?;
+    let foot = line(Space::Sm, true)?;
     foot.insert(&hinted(footer, TextStyle::Muted, None, "text-sm")?, None);
-    let sort = if newest {
-        "Sort Oldest First"
-    } else {
-        "Sort Newest First"
-    };
-    foot.insert(
-        &button(sort, Hook::Sort, ButtonStyle::Secondary, false)?,
-        None,
-    );
+    for (label, tag) in [
+        ("Save to File", Hook::SaveFile),
+        ("Add from File", Hook::ReadFile),
+    ] {
+        foot.insert(&button(label, tag, ButtonStyle::Secondary)?, None);
+    }
     if !rows.is_empty() {
         foot.insert(
             &button(
                 "Clear Visible Logs",
                 Hook::ClearVisible,
                 ButtonStyle::Secondary,
-                false,
             )?,
             None,
         );
     }
     foot.insert(
-        &button("Clear All Logs", Hook::ClearLog, ButtonStyle::Danger, false)?,
+        &button("Clear All Logs", Hook::ClearLog, ButtonStyle::Danger)?,
         None,
     );
     body.insert(&foot, None);
-    let files = line(Space::Md, true)?;
-    for (label, tag) in [
-        ("Save to File", Hook::SaveFile),
-        ("Add from File", Hook::ReadFile),
-    ] {
-        files.insert(&button(label, tag, ButtonStyle::Secondary, false)?, None);
-    }
-    body.insert(&files, None);
     Some(body)
 }
 
@@ -1328,12 +1253,13 @@ async fn redraw() {
         .filter_map(|row| row.entry.channel)
         .collect::<Vec<_>>();
     places(&channels).await;
+    let found = names::find(rows.iter().map(|row| &row.entry)).await;
     if DRAWS.get() != draw || current_user() != Some(front) {
         return;
     }
-    learn(&rows);
+    names::learn(found);
     let searching = query != Query::default();
-    let Some(body) = draw_body(tab, searching, &rows, total > rows.len(), newest, &footer) else {
+    let Some(body) = draw_body(tab, searching, &rows, total > rows.len(), &footer) else {
         return;
     };
     WINDOW.with_borrow_mut(|window| {
@@ -1358,11 +1284,13 @@ pub async fn ghost_banner(id: u64) {
     if let Some(channel) = entry.channel {
         places(&[channel]).await;
     }
+    let found = names::find([&entry]).await;
     if current_user() != front {
         return;
     }
+    names::learn(found);
     let place = place(&entry, "a DM");
-    let said = shown_text(&entry, &entry.content);
+    let said = names::within(&entry, |names| markup::plain(&entry.content, names, now()));
     let said = said.trim();
     let body = (!said.is_empty()).then(|| said.chars().take(BANNER_TEXT).collect::<String>());
     notify(

@@ -42,6 +42,13 @@ fn index() -> Index {
                             "keep": { "to": "keep" },
                             "mode": { "to": "mode", "values": { "0": "strict" } },
                             "extra": { "skip": "Phoenix has no such list" },
+                            "speed": { "skip": "Phoenix has one speed", "same": ["2", "fast"] },
+                            "always": { "skip": "Phoenix always does this", "same": ["true"] },
+                            "parts": {
+                                "skip": "Phoenix cleans both parts",
+                                "same": ["0"],
+                                "off": { "1": "queries", "2": "paths" }
+                            },
                             "sites.WEB.on": { "to": "webOn" },
                             "sites.WEB.name": { "to": "webName" },
                             "sites.APP.on": { "skip": "Phoenix cleans links in every app" }
@@ -209,12 +216,13 @@ fn plumecord_only_toggles_stay_as_they_are() {
 fn merged_names_turn_on_if_any_is_on() {
     let plan = run(&setup(&[
         ("BetterYouTubeEmbeds", false, json!({ "size": 2 })),
+        ("FixYoutubeEmbeds", true, json!({})),
         ("YoutubeAdblock", true, json!({ "level": 3 })),
     ]));
     assert_eq!(change(&plan, "BetterYouTubeEmbeds"), Some(true));
     assert_eq!(
         lines(&plan, "Turned on"),
-        ["Better YouTube embeds (YoutubeAdblock)"]
+        ["Better YouTube embeds (FixYoutubeEmbeds, YoutubeAdblock)"]
     );
     let all = run(&setup(&[
         ("BetterYouTubeEmbeds", true, json!({})),
@@ -225,13 +233,22 @@ fn merged_names_turn_on_if_any_is_on() {
         lines(&all, "Turned on"),
         ["Better YouTube embeds (FixYoutubeEmbeds, YoutubeAdblock)"]
     );
-    assert_eq!(plan.settings["chat"]["level"], Chosen::Number(3.0));
+    let both = run(&setup(&[
+        ("BetterYouTubeEmbeds", true, json!({})),
+        ("YoutubeAdblock", true, json!({ "level": 3, "size": 2 })),
+    ]));
     assert_eq!(
-        lines(&plan, "Settings not carried over"),
+        lines(&both, "Settings not carried over"),
         [
-            "BetterYouTubeEmbeds size: merged into Better YouTube embeds, YoutubeAdblock's settings were used"
+            "YoutubeAdblock: merged into Better YouTube embeds, BetterYouTubeEmbeds's settings were used"
         ]
     );
+    let one = run(&setup(&[
+        ("BetterYouTubeEmbeds", false, json!({ "size": 2 })),
+        ("YoutubeAdblock", true, json!({ "level": 3 })),
+    ]));
+    assert_eq!(one.settings["chat"]["level"], Chosen::Number(3.0));
+    assert_eq!(lines(&one, "Settings not carried over"), [""; 0]);
 }
 
 #[test]
@@ -257,16 +274,60 @@ fn settings_follow_the_rules() {
     assert_eq!(
         lines(&dry, "Settings not carried over"),
         [
-            "ClearURLs extra: Phoenix has no such list",
-            "ClearURLs other: Plumecord has no such setting",
+            "ClearURLs, Extra: Phoenix has no such list",
+            "ClearURLs: Plumecord has no setting for Other",
         ]
     );
     let live = run_with(&setup, Some(&specs));
     assert!(!live.settings["clear-urls"].contains_key("keep"));
     assert!(
         lines(&live, "Settings not carried over")
-            .contains(&"ClearURLs keep: Plumecord has no such setting")
+            .contains(&"ClearURLs: Plumecord has no setting for Keep and Other")
     );
+}
+
+#[test]
+fn only_what_somebody_loses_is_listed() {
+    let lost = |on, settings| {
+        let plan = run(&setup(&[("ClearURLs", on, settings)]));
+        lines(&plan, "Settings not carried over")
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let none: [&str; 0] = [];
+    let untouched = json!({
+        "extra": "", "speed": 2, "always": true, "newSwitch": false, "newList": []
+    });
+    assert_eq!(lost(true, untouched), none);
+    let chosen = json!({
+        "extra": "a", "speed": "slow", "always": false,
+        "customEngineURL": "x", "useNitro": true
+    });
+    assert_eq!(
+        lost(true, chosen.clone()),
+        [
+            "ClearURLs, Always: Phoenix always does this",
+            "ClearURLs, Extra: Phoenix has no such list",
+            "ClearURLs, Speed: Phoenix has one speed",
+            "ClearURLs: Plumecord has no setting for Custom Engine URL and Use Nitro",
+        ]
+    );
+    assert_eq!(lost(false, chosen), none);
+}
+
+#[test]
+fn a_choice_can_turn_one_of_two_settings_off() {
+    let carried = |value: Value| {
+        let plan = run(&setup(&[("ClearURLs", true, json!({ "parts": value }))]));
+        let lost = lines(&plan, "Settings not carried over").len();
+        (plan.settings.get("clear-urls").cloned(), lost)
+    };
+    let off = |key: &str| BTreeMap::from([(key.to_owned(), Chosen::Switch(false))]);
+    assert_eq!(carried(json!(1)), (Some(off("queries")), 0));
+    assert_eq!(carried(json!(2)), (Some(off("paths")), 0));
+    assert_eq!(carried(json!(0)), (None, 0));
+    assert_eq!(carried(json!(3)), (None, 1));
 }
 
 #[test]
@@ -288,10 +349,8 @@ fn settings_inside_a_setting_follow_their_own_rules() {
     assert_eq!(
         lines(&plan, "Settings not carried over"),
         [
-            "ClearURLs other: Plumecord has no such setting",
-            "ClearURLs sites.APP.on: Phoenix cleans links in every app",
-            "ClearURLs sites.TV: Plumecord has no such setting",
-            "ClearURLs sites.WEB.color: Plumecord has no such setting",
+            "ClearURLs, Sites, APP, On: Phoenix cleans links in every app",
+            "ClearURLs: Plumecord has no setting for Other, Sites, TV and Sites, WEB, Color",
         ]
     );
 }
@@ -345,10 +404,10 @@ fn planned_toggle_goes_to_pending_with_settings() {
         json!("google")
     );
     assert!(plan.pending.plugins["Translate"].on);
-    assert_eq!(lines(&plan, "Coming in a later update"), ["Translate"]);
+    assert_eq!(lines(&plan, "Not here yet"), ["Translate"]);
     let text = render(&plan.report);
     assert!(
-        text.contains("Coming in a later update\nPlumecord asks you about each one when it arrives\n\n- Translate\n"),
+        text.contains("Not here yet\nIf one of them comes, Plumecord asks you\n\n- Translate\n"),
         "{text}"
     );
     assert_eq!(lines(&plan, "Not in Plumecord"), [""; 0]);
@@ -368,11 +427,12 @@ fn internals_are_counted_not_listed() {
     let plan = run(&setup(&[
         ("CommandsAPI", true, json!({})),
         ("Settings", true, json!({ "settingsLocation": "top" })),
+        ("BlockPhoenix", true, json!({})),
         ("NoticesAPI", false, json!({})),
     ]));
     assert_eq!(
         lines(&plan, "Not in Plumecord"),
-        ["2 Vencord building blocks, Plumecord has its own"]
+        ["3 parts Vencord needs for itself"]
     );
 }
 
@@ -397,11 +457,18 @@ fn blocked_toggle_is_left_alone() {
 
 #[test]
 fn withheld_secret_is_reported_by_name() {
-    let mut setup = setup(&[("Translate", true, json!({}))]);
+    let mut setup = setup(&[
+        ("Translate", true, json!({})),
+        ("ReadAll", false, json!({})),
+    ]);
     setup.withheld = vec![
         Withheld {
             plugin: Some("Translate".to_owned()),
             key: "deeplApiKey".to_owned(),
+        },
+        Withheld {
+            plugin: Some("ReadAll".to_owned()),
+            key: "apiKey".to_owned(),
         },
         Withheld {
             plugin: None,
@@ -412,7 +479,7 @@ fn withheld_secret_is_reported_by_name() {
     assert_eq!(
         lines(&plan, "Settings not carried over"),
         [
-            "Translate deeplApiKey: Not copied, it looks like a password or key",
+            "Translate, Deepl Api Key: Not copied, please enter it again. Until then Translate uses Google",
             "themeLinks: Not copied, it looks like a password or key",
         ]
     );
@@ -422,16 +489,19 @@ fn withheld_secret_is_reported_by_name() {
 fn auto_update_is_never_touched() {
     let mut setup = setup(&[]);
     setup.auto_update = Some(false);
-    setup.other_core = vec!["frameless".to_owned(), "winCtrlQ".to_owned()];
+    setup.other_core = vec!["no window frame", "transparent window"];
     let plan = run(&setup);
     assert!(plan.changes.is_empty() && plan.confirm.is_empty() && plan.settings.is_empty());
     assert_eq!(
         lines(&plan, "Vencord settings"),
         [
-            "Automatic updates are not imported, Plumecord keeps its own update setting",
-            "No Plumecord equivalent: frameless, winCtrlQ",
+            "Automatic updates stay as they are in Plumecord, you can turn them off under Updates",
+            "Not taken over: no window frame, transparent window",
         ]
     );
+    setup.auto_update = Some(true);
+    setup.other_core.clear();
+    assert_eq!(run(&setup).report, []);
 }
 
 #[test]

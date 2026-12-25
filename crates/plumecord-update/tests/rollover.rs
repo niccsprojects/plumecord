@@ -1,8 +1,10 @@
 mod common;
 
-use common::{Signer, manifest, patch, signed, state, store};
+use common::{Signer, bytes, manifest, patch, signed, state, store};
 use plumecord_update::pinned::UNSET;
-use plumecord_update::{Channel, KeyId, TrustStore, UpdateError, apply_key_changes};
+use plumecord_update::{
+    Channel, KeyId, TrustStore, UpdateError, apply_key_changes, trust_own_release,
+};
 use serde_json::json;
 
 #[test]
@@ -216,4 +218,30 @@ fn a_pinned_ci_key_is_revoked_on_a_fresh_install_by_the_carried_revocation() {
     let verified = signed(&value, &primary, &again.trust).unwrap();
     apply_key_changes(&verified, &mut again).unwrap();
     assert_eq!(again.trust.keys().len(), 2);
+}
+
+#[test]
+fn a_setup_brings_its_keys_to_an_install_that_missed_them() {
+    let (primary, backup, ci, other) = (Signer::new(), Signer::new(), Signer::new(), Signer::new());
+    let pinned = TrustStore::from_pins(&primary.public, &backup.public, &ci.public).unwrap();
+    let old = state(1, "0.1.0", Channel::Alpha, store(&[&primary, &backup]));
+    let mut value = manifest();
+    value["serial"] = json!(9);
+    value["keys"]["add"] = json!([ci.public]);
+    let json = bytes(&value);
+
+    let mut rescued = old.clone();
+    trust_own_release(&mut rescued, &json, &ci.sign(&json), &pinned);
+    let verified = signed(&value, &ci, &rescued.trust).unwrap();
+    apply_key_changes(&verified, &mut rescued).unwrap();
+    assert!(trusts(&rescued.trust, &ci.id()));
+
+    for signer in [&primary, &other] {
+        let mut same = old.clone();
+        trust_own_release(&mut same, &json, &signer.sign(&json), &pinned);
+        assert_eq!(same, old);
+    }
+    let mut same = old.clone();
+    trust_own_release(&mut same, b"{}", &ci.sign(&json), &pinned);
+    assert_eq!(same, old);
 }

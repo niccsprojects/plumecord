@@ -23,6 +23,18 @@ scenario!(keeps_running_where_the_badge_cannot_be_narrowed, |app| {
 });
 
 const NOTIFIER: &str = "RelationshipNotifier";
+
+scenario!(the_first_toggle_of_a_module_that_is_off_turns_on, off, |app| {
+    assert!(!app.running());
+
+    app.turn_on_for(&["OpenAccountBadge"], NOTIFIER);
+
+    assert!(app.running());
+    assert!(app.switched_on(NOTIFIER));
+    assert!(!app.switched_on("OpenAccountBadge"));
+    assert_eq!(app.tweaks(), []);
+});
+
 const ANNA: u64 = 1_001;
 const BEN: u64 = 1_002;
 const CLUB: u64 = 2_001;
@@ -125,7 +137,44 @@ scenario!(a_lost_role_is_told_by_its_name, |app| {
             "roles": ["72"],
         }),
     );
+    app.elapse(SETTLED);
     assert_eq!(told(app), ["You lost Crew in Club"]);
+});
+
+scenario!(a_role_you_take_off_yourself_stays_quiet, |app| {
+    server(app, CLUB, "Club");
+    app.store(
+        "members",
+        &format!("{}:{}", key(CLUB), key(app.me())),
+        &json!({ "roles": ["71", "72", "73"] }),
+    );
+    app.setting(NOTIFIER).switch(true);
+    let left = |roles: &[&str]| {
+        app.event(
+            "GUILD_MEMBER_UPDATE",
+            &json!({
+                "guild_id": CLUB.to_string(),
+                "user": { "id": app.me().to_string() },
+                "roles": roles,
+            }),
+        );
+    };
+    let me = app.me();
+    app.answered("PATCH", &format!("/guilds/{CLUB}/members/{ANNA}"), 200);
+    app.answered("PUT", &format!("/guilds/{CLUB}/onboarding-responses"), 403);
+    left(&["71", "72"]);
+    app.elapse(SETTLED);
+    assert_eq!(told(app), ["You lost a role in Club"]);
+
+    left(&["71"]);
+    app.answered("PUT", &format!("/guilds/{CLUB}/onboarding-responses"), 200);
+    app.elapse(SETTLED);
+    assert_eq!(told(app).len(), 1);
+
+    app.answered("DELETE", &format!("/guilds/{CLUB}/members/{me}/roles/71"), 204);
+    left(&[]);
+    app.elapse(SETTLED);
+    assert_eq!(told(app).len(), 1);
 });
 
 scenario!(a_window_that_opens_late_loses_nothing, |app| {
@@ -158,6 +207,7 @@ scenario!(a_window_that_opens_late_loses_nothing, |app| {
             "roles": [],
         }),
     );
+    app.elapse(SETTLED);
     assert_eq!(told(app)[1..], ["You lost Crew in Club"]);
 });
 
@@ -853,7 +903,7 @@ scenario!(a_keyword_counts_only_where_it_should, |app| {
     assert_eq!((here("dog"), chat("dog")), (vec![me], vec![me]));
 });
 
-scenario!(a_keyword_wins_over_silence, |app| {
+scenario!(silence_wins_over_a_keyword, |app| {
     known(app);
     keywords(app, json!([keyword("bird")]));
     app.setting("SilenceUsers").switch(true);
@@ -863,7 +913,12 @@ scenario!(a_keyword_wins_over_silence, |app| {
         mentioned(&created(app, &with(saying(id, text), mentions)))
     };
     assert_eq!(ping(921, "hi"), NOBODY);
-    assert_eq!(ping(922, "bird"), [app.me()]);
+    assert_eq!(ping(922, "bird"), NOBODY);
+    app.elapse(Duration::from_secs(1));
+    assert!(app.banners().is_empty(), "no banner either");
+    app.setting("keywordMatches").press();
+    let texts = app.page().texts().join("\n");
+    assert!(texts.contains("bird"), "it still is among the matches: {texts}");
 });
 
 scenario!(a_slow_keyword_holds_nothing_up, |app| {

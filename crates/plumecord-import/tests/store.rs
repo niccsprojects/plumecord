@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plumecord_import::{
-    BACKUPS, Chosen, Install, Kind, Pending, Plugin, STATE_FILE, State, Target, and_list, arrived,
-    bundled_off, latest, restore, settle, should_prompt, snapshot, undo, write_atomic,
+    Arrival, BACKUPS, Before, Chosen, Install, Kind, Noted, Pending, Plan, Plugin, STATE_FILE,
+    Section, State, Target, and_list, arrived, bundled_off, latest, newest, note, restore,
+    restore_from, settle, should_prompt, snapshot, undo, write_atomic,
 };
 use plumecord_manifest::Index;
 use serde_json::{Value, json};
@@ -48,7 +49,91 @@ fn pending(plugins: &[(&str, Plugin)]) -> State {
                 .map(|(name, plugin)| ((*name).to_owned(), plugin.clone()))
                 .collect(),
         },
+        arrival: None,
     }
+}
+
+fn plan(title: &'static str, lines: &[&str]) -> Plan {
+    Plan {
+        source: Kind::Equicord,
+        changes: Vec::new(),
+        confirm: Vec::new(),
+        settings: BTreeMap::new(),
+        pending: Pending::default(),
+        report: vec![Section {
+            title,
+            note: None,
+            lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+        }],
+    }
+}
+
+#[test]
+fn an_import_is_announced_once_by_whichever_start_comes_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let before = pending(&[("Later", plugin(true, &json!({})))]);
+    before.save(home).unwrap();
+    assert_eq!(State::load(home).take_arrival(home).unwrap(), None);
+
+    State::arrive(home, &plan("Themes", &["QuickCSS is not imported"])).unwrap();
+    let mut killed_before_it_showed = State::load(home);
+    assert!(killed_before_it_showed.arrival.is_some());
+    assert_eq!(killed_before_it_showed.pending, before.pending);
+
+    let mut state = State::load(home);
+    let arrival = state.take_arrival(home).unwrap().unwrap();
+    assert_eq!(
+        (arrival.source, arrival.leaves_some),
+        (Kind::Equicord, true)
+    );
+    state.save(home).unwrap();
+    assert_eq!(State::load(home), before);
+
+    fs::remove_file(home.join(STATE_FILE)).unwrap();
+    fs::create_dir(home.join(STATE_FILE)).unwrap();
+    assert!(killed_before_it_showed.take_arrival(home).is_err());
+}
+
+#[test]
+fn an_import_that_was_put_back_is_not_announced() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    for before in [None, Some(pending(&[]))] {
+        if let Some(before) = &before {
+            before.save(home).unwrap();
+        }
+        let backup = snapshot(home, at(0)).unwrap();
+        State::arrive(home, &plan("Turned on", &["DeArrow"])).unwrap();
+        undo(home, &backup).unwrap();
+        assert_eq!(State::load(home).arrival, None);
+    }
+}
+
+#[test]
+fn the_announcement_says_what_is_on_and_only_a_real_loss() {
+    let arrival = |title, lines: &[&str]| Arrival {
+        source: Kind::Vencord,
+        leaves_some: plan(title, lines).leaves_some(),
+    };
+    let whole = arrival("Turned on", &["DeArrow"]);
+    assert_eq!(
+        whole.text(34),
+        (
+            "Your Vencord setup is here".to_owned(),
+            "34 features are on".to_owned()
+        )
+    );
+    assert_eq!(whole.text(1).1, "1 feature is on");
+    assert_eq!(whole.text(0).1, "No feature is on");
+    let own = "6 parts Vencord needs for itself";
+    assert!(!arrival("Not in Plumecord", &[own]).leaves_some);
+    let some = arrival("Not in Plumecord", &["FakeNitro: a paid feature", own]);
+    assert_eq!(
+        some.text(2).1,
+        "2 features are on. Not everything could come along. Import under General shows the list \
+         again"
+    );
 }
 
 fn install() -> Install {
@@ -484,4 +569,54 @@ fn an_arrived_setting_turns_on_the_toggle_it_names() {
     assert_eq!(arrived.settings["watch"]["interval"], Chosen::Number(30.0));
     let off = arrivals(&pending(&[("Watched", plugin(false, &settings))]));
     assert_eq!(off.on, []);
+}
+
+#[test]
+fn a_backup_says_what_it_was_made_before() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    assert_eq!(newest(home), None);
+    put(home, "plugins.json", b"one");
+    let first = snapshot(home, at(0)).unwrap();
+    let older = newest(home).unwrap();
+    assert_eq!(older.noted.before, Before::Import, "older ones say nothing");
+    assert_eq!(older.taken, 1_800_000_000_000);
+    let noted = Noted {
+        before: Before::File,
+        lists: BTreeMap::from([
+            ("chat/words".to_owned(), Some(json!(["a"]))),
+            ("chat/none".to_owned(), None),
+        ]),
+        theme: Some("mine/dusk".to_owned()),
+    };
+    let second = snapshot(home, at(1)).unwrap();
+    note(&second, &noted).unwrap();
+    let backup = newest(home).unwrap();
+    assert_eq!((backup.path, backup.noted), (second, noted));
+    put(home, "plugins.json", b"two");
+    restore_from(home, &first).unwrap();
+    assert_eq!(get(home, "plugins.json").unwrap(), b"one");
+}
+
+#[test]
+fn going_back_can_be_taken_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    put(home, "plugins.json", b"before");
+    snapshot(home, at(0)).unwrap();
+    put(home, "plugins.json", b"after");
+    for expected in [b"before".as_slice(), b"after"] {
+        let back = newest(home).unwrap();
+        let own = snapshot(home, at(1)).unwrap();
+        note(
+            &own,
+            &Noted {
+                before: Before::Back,
+                ..Noted::default()
+            },
+        )
+        .unwrap();
+        restore_from(home, &back.path).unwrap();
+        assert_eq!(get(home, "plugins.json").unwrap(), expected);
+    }
 }

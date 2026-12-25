@@ -1,0 +1,2245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Start Discord on its own where something does not fit
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                             |   3 +
+ crates/inject/Cargo.toml               |   1 +
+ crates/inject/src/helper.rs            |  45 +++
+ crates/inject/src/main.rs              | 465 ++++++++++++++++++++++---
+ crates/inject/src/signal.rs            |  23 ++
+ crates/inject/src/stand_in.rs          |  65 ++++
+ crates/inject/src/start.rs             | 357 +++++++++++++++++++
+ crates/loader/Cargo.toml               |   1 +
+ crates/loader/src/lib.rs               | 249 ++++++++++---
+ crates/runtime-desktop/src/health.rs   | 122 ++++++-
+ crates/runtime-desktop/src/lib.rs      |  22 +-
+ crates/runtime-desktop/src/located.rs  |  98 +++++-
+ crates/runtime-desktop/src/managed.rs  |   2 +-
+ crates/runtime-desktop/src/recovery.rs |  15 +
+ crates/runtime/src/lib.rs              |   2 +
+ crates/sigs/src/lib.rs                 |   2 +
+ crates/sigs/src/supported.rs           | 137 ++++++++
+ 17 files changed, 1493 insertions(+), 116 deletions(-)
+ create mode 100644 crates/inject/src/signal.rs
+ create mode 100644 crates/inject/src/stand_in.rs
+ create mode 100644 crates/inject/src/start.rs
+ create mode 100644 crates/sigs/src/supported.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 9b9bbf30..95b211c9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1154,6 +1154,7 @@ name = "phoenix-inject"
+ version = "0.8.7"
+ dependencies = [
+  "misstep",
++ "phoenix-sigs",
+  "plumecord-discovery",
+  "plumecord-update",
+  "semver",
+@@ -1322,6 +1323,8 @@ name = "plumecord-discovery"
+ version = "0.1.0"
+ dependencies = [
+  "semver",
++ "serde",
++ "serde_json",
+ ]
+ 
+ [[package]]
+diff --git a/crates/inject/Cargo.toml b/crates/inject/Cargo.toml
+index 6e571e5f..3c6dcdf6 100644
+--- a/crates/inject/Cargo.toml
++++ b/crates/inject/Cargo.toml
+@@ -7,6 +7,7 @@ version.workspace = true
+ 
+ [target.'cfg(windows)'.dependencies]
+ misstep             = { workspace = true }
++phoenix-sigs        = { features = [ "file" ], workspace = true }
+ plumecord-discovery = { workspace = true }
+ plumecord-update    = { workspace = true }
+ semver              = { workspace = true }
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index f53f78d6..edff246e 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -7,17 +7,24 @@
+       self,
+       Status,
+    },
++   boot::STILL_STARTING,
+    hold::{
+       self,
+       HoldState,
+    },
++      NOTICE,
+       UPDATE_CHECK_ARG,
++      message,
+       supported_builds,
+ const WM_TIMER: u32 = 0x0113;
+ const FIRST_UPDATE_CHECK: Duration = Duration::from_mins(10);
+ const UPDATE_CHECK_EVERY: Duration = Duration::from_hours(4);
+    fn SetTimer(window: Handle, id: usize, milliseconds: u32, timer: *const c_void) -> usize;
+    fn KillTimer(window: Handle, id: usize) -> i32;
++pub fn age(created: u64) -> Duration {
++   Duration::from_nanos(now().saturating_sub(created).saturating_mul(100))
++}
++
+ fn timer(id: usize, every: Duration) -> usize {
+    let every = u32::try_from(every.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: no window and no callback, so it only posts `WM_TIMER` to this thread.
+@@ -26,8 +33,25 @@ fn timer(id: usize, every: Duration) -> usize {
+ 
+    timer:    usize,
+    updates:  usize,
++fn end_plain(image: &Path) {
++   let open = running(image);
++   for &(process, other) in &open {
++      if !has_module(other, OsStr::new(LOADER)) && !crate::start::in_hooks(other) {
++         unsafe { TerminateProcess(process, 0) };
++      }
++   }
++   close(open, true);
++}
++
+    fn install(&self) -> Option<PhoenixInstall> {
+          Selection::Start(install) => Some(install),
++   fn others(&self, image: &Path, pid: u32) -> (bool, bool) {
++      let others: Vec<_> = open.iter().copied().filter(|&(_, other)| other != pid).collect();
++      let found = others
++         .any(|&(_, other)| has_module(other, OsStr::new(LOADER)));
++      let starting =
++         crate::start::unfinished(self.home, &others).is_some_and(|start| !start.hung);
++      (found, starting)
+       let Some(install) = self.install().filter(|install| {
+          install
+             .dir
+@@ -38,11 +62,26 @@ fn timer(id: usize, every: Duration) -> usize {
+       };
+       let supported = supported_builds(self.home, install.channel);
+       let moved_off = hold::moved_off(self.home, install.channel, &build, &supported);
++      let (plumecord_running, plumecord_starting) = self.others(&image, pid);
++         plumecord_running,
++         plumecord_starting,
+          moved_off,
+          listed: supported.contains(&build),
++         age:               age(created),
+       if moved_off {
+          self.watch_support(!start.by_launcher);
+       }
++         Response::Yield => {
++            log(
++               self.home,
++               &format!(
++                  "helper: Discord {build} started without Plumecord while it was still starting \
++                   with it, ending the plain one"
++               ),
++            );
++            end_plain(&image);
++            std::thread::spawn(|| message(STILL_STARTING, NOTICE));
++         },
+    fn watch_support(&mut self, now: bool) {
+       if self.timer == 0 {
+          self.timer = timer(0, hold::CHECK_EVERY);
+@@ -83,12 +122,18 @@ fn timer(id: usize, every: Duration) -> usize {
+       }
+    }
+ 
++      end_plain(image);
+       if let Err(err) = compat::note_restart(self.home, image, SystemTime::now()) {
+          log(
+             self.home,
+             &format!("helper: could not tell the launcher about the restart: {err}"),
+          );
+       }
++      let ended = child.try_wait();
++      if matches!(ended, Ok(None)) {
++         self.launcher = Some((child, wait));
++         return;
++      }
+       timer: 0,
+       updates: timer(0, FIRST_UPDATE_CHECK),
+          (true, WM_TIMER) => helper.timer_fired(msg.wparam),
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 9c594f2a..8c33aab9 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -28,6 +28,9 @@
+ #[cfg(windows)] mod discord;
+ #[cfg(windows)] mod http;
+ #[cfg(windows)] mod shortcuts;
++#[cfg(windows)] mod signal;
++#[cfg(all(windows, test))] mod stand_in;
++#[cfg(windows)] mod start;
+ #[cfg(windows)] mod update;
+ 
+ #[cfg(windows)]
+@@ -78,11 +81,29 @@ mod windows {
+    use plumecord_discovery::{
+       DiscordChannel,
+       PhoenixInstall,
++      boot::{
++         DID_NOT_FINISH,
++         LIMITS,
++         LastStart,
++         STILL_STARTING,
++      },
+       hold::{
+          self,
+          HoldState,
+          Verdict,
+       },
++      compat::{
++         self,
++         Boot,
++         BuildStamp,
++         CompatCache,
++         Launch,
++         LaunchKind,
++         Probe,
++         Reason,
++         Status,
++         UpdateOutcome,
++      },
+    };
+    use plumecord_update::{
+       Recovery,
+@@ -477,6 +498,8 @@ mod windows {
+    }
+ 
+    const RELAUNCHED: &str = "PLUMECORD_RELAUNCHED";
++   const UPDATED: &str = "updated";
++   const ROLLED_BACK: &str = "rolled-back";
+    /// Picks the Discord install like `--discord`. Discord inherits it, so
+    /// every restart through the launcher starts the same install.
+    const DISCORD_VAR: &str = "SUNBIRD_DISCORD";
+@@ -495,6 +518,45 @@ mod windows {
+       Ok(Some(PathBuf::from(dir)))
+    }
+ 
++   fn no_inject(args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>) -> Option<Launch> {
++      args.next_if(|arg| arg == "--no-inject").map(|_| {
++         Launch::Clean {
++            reason: Reason::Asked,
++            notify: false,
++         }
++      })
++   }
++
++   #[derive(Debug, PartialEq, Eq)]
++   enum Step {
++      Inject,
++      Clean { notify: Option<String> },
++   }
++
++   fn plan(launch: Launch, version: &semver::Version) -> Step {
++      match launch {
++         Launch::Inject => Step::Inject,
++         Launch::Clean { reason, notify } => {
++            Step::Clean {
++               notify: notify
++                  .then(|| compat::notice(reason, version))
++                  .filter(|text| !text.is_empty()),
++            }
++         },
++      }
++   }
++
++   fn probe(found: Result<Vec<String>, String>) -> Probe {
++      match found {
++         Ok(missing) if missing.is_empty() => Probe::Supported,
++         Ok(missing) => Probe::Unsupported { missing },
++         Err(why) => Probe::Unsupported { missing: vec![why] },
++      }
++   }
++
++   const COMPAT: &str = "compat.json";
++   const STATUS: &str = "status.json";
++
+    fn engine(home: &Path) -> String {
+       crate::update::load_state(&home.join(STATE))
+          .map_or_else(|_| String::new(), |state| state.version.to_string())
+@@ -515,7 +577,156 @@ mod windows {
+       }
+    }
+ 
++   fn decide_launch(home: &Path, phoenix: &PhoenixInstall, intended: bool) -> Launch {
+       let engine = engine(home);
++      let Ok(stamp) = BuildStamp::of(phoenix, &engine) else {
++         return Launch::Inject;
++      };
++      let attempts = crate::channel::root(&phoenix.dir)
++         .map_or(0, |root| compat::boot_attempts(root, &phoenix.version));
++      let mut cache = CompatCache::load(&home.join(COMPAT));
++      if let Some(pending) = cache.provisional(phoenix.channel, &stamp) {
++         save_compat(home, &pending);
++      }
++      let alive = discord_open(&phoenix.exe);
++      let last = LastStart::load(home);
++      let boot = Boot {
++         attempts,
++         intended,
++         alive,
++         last: last.as_ref(),
++         logon: crate::start::logon(),
++      };
++      let launch = compat::decide(
++         phoenix.channel,
++         &stamp,
++         &mut cache,
++         &boot,
++         || probe(phoenix_sigs::supported::check_file(&phoenix.exe)),
++      );
++      save_compat(home, &cache);
++      if launch != Launch::Inject {
++         LastStart::forget(home);
++      }
++      launch
++   }
++
++   fn past_an_unfinished_start(home: &Path, exe: &Path, quiet: bool) -> bool {
++      let open = running(exe);
++      let Some(start) = crate::start::unfinished(home, &open) else {
++         close(open, false);
++         return true;
++      };
++      log(
++         home,
++         &format!("discord is still starting with Plumecord, hung: {}", start.hung),
++      );
++      if quiet || !start.hung {
++         close(open, false);
++         if !quiet {
++            message(STILL_STARTING, NOTICE);
++         }
++         return false;
++      }
++      let end = ask(DID_NOT_FINISH);
++      if crate::start::unfinished(home, &open).is_none() {
++         close(open, false);
++         return true;
++      }
++      if end {
++         crate::start::give_up(home);
++         end_all(open);
++      } else {
++         close(open, false);
++      }
++      end
++   }
++
++   fn save_compat(home: &Path, cache: &CompatCache) {
++      let path = home.join(COMPAT);
++      if let Err(err) = cache.save(&path) {
++         log(home, &format!("could not save {}: {err}", path.display()));
++      }
++   }
++
++   fn mark_injected(home: &Path, channel: DiscordChannel) {
++      let mut cache = CompatCache::load(&home.join(COMPAT));
++      cache.mark_injected(channel);
++      save_compat(home, &cache);
++   }
++
++   fn close(open: Vec<(Handle, u32)>, wait: bool) {
++      for (process, _) in open {
++         if wait {
++            // SAFETY: opened with SYNCHRONIZE by `running`.
++            unsafe { WaitForSingleObject(process, 5000) };
++         }
++         // SAFETY: opened by `running`, closed once.
++         unsafe { CloseHandle(process) };
++      }
++   }
++
++   fn end_all(open: Vec<(Handle, u32)>) {
++      for &(process, _) in &open {
++         // SAFETY: opened with TERMINATE by `running`.
++         unsafe { TerminateProcess(process, 0) };
++      }
++      close(open, true);
++   }
++
++   const fn kind(launch: Launch) -> LaunchKind {
++      match launch {
++         Launch::Inject => LaunchKind::Inject,
++         Launch::Clean { reason, .. } => {
++            match reason {
++               Reason::Unsupported | Reason::Unfinished => LaunchKind::Unsupported,
++               Reason::BootGuard => LaunchKind::BootGuard,
++               Reason::Quarantined => LaunchKind::Quarantined,
++               Reason::Asked => LaunchKind::Asked,
++            }
++         },
++      }
++   }
++
++   fn write_status(home: &Path, status: &Status) {
++      use io::Write as _;
++
++      log(
++         home,
++         &format!("discord {}: {:?}", status.discord, status.launch),
++      );
++      let path = home.join(STATUS);
++      let tmp = home.join(format!("{STATUS}.{}.tmp", std::process::id()));
++      let written = serde_json::to_vec_pretty(status)
++         .map_err(io::Error::other)
++         .and_then(|bytes| {
++            let mut file = fs::File::create(&tmp)?;
++            file.write_all(&bytes)?;
++            file.sync_all()
++         })
++         .and_then(|()| fs::rename(&tmp, &path));
++      if let Err(err) = written {
++         let _ = fs::remove_file(&tmp);
++         log(home, &format!("could not write {STATUS}: {err}"));
++      }
++   }
++
++   fn launch_clean(exe: &Path, app: &Path, args: &[OsString]) -> misstep::Result<()> {
++      Command::new(exe)
++         .args(args)
++         .current_dir(app)
++         .env_remove("SUNBIRD_RESTART_EXE")
++         .env_remove("SUNBIRD_RESTART_ARGS")
++         .spawn()?;
++      Ok(())
++   fn launch_clean(
++      exe: &Path,
++      app: &Path,
++      args: &[OsString],
++      home: &Path,
++   ) -> misstep::Result<Started> {
++   }
++
+    /// Whether `args` hand the launcher a DLL: a dev run, which installs
+    /// nothing, so it starts the saved Discord like the installed launcher.
+    fn dev_run(args: &[OsString]) -> bool {
+@@ -590,10 +801,18 @@ mod windows {
+       Ok(install)
+    }
+ 
+-   fn take_env() -> bool {
+-      let relaunched = env::var_os(RELAUNCHED).is_some();
++   fn take_env() -> Option<(UpdateOutcome, &'static str)> {
++      let mark = env::var_os(RELAUNCHED)?;
+       unsafe { env::remove_var(RELAUNCHED) };
+-      relaunched
++      Some(relaunch_outcome(&mark))
++   }
++
++   fn relaunch_outcome(mark: &OsStr) -> (UpdateOutcome, &'static str) {
++      if mark == ROLLED_BACK {
++         (UpdateOutcome::Failed, compat::UPDATE_ROLLED_BACK)
++      } else {
++         (UpdateOutcome::Updated, "")
++      }
+    }
+ 
+    /// `launcher.conf` in Sunbird's home beside `app`'s data, which its
+@@ -636,6 +855,7 @@ mod windows {
+       }
+       let check = args.next_if(|arg| arg == hold::SUPPORT_CHECK_ARG).is_some();
+       let asked_app = discord_arg(&mut args)?;
++      let asked = no_inject(&mut args);
+       if args.peek().is_some_and(|arg| arg == "--uninstall") {
+          uninstall(&local, &home);
+          return Ok(());
+@@ -647,7 +867,7 @@ mod windows {
+       let mut phoenix = discord_install(&local, &home, asked_app.as_deref(), installing, login)?;
+       if installing {
+          install(&home, &installed, &phoenix.exe)?;
+-         return relaunch(&installed, false);
++         return relaunch(&installed, None);
+       }
+       let restarted = |phoenix: &PhoenixInstall| {
+          let intended = compat::take_restart(&home, &phoenix.version, SystemTime::now());
+@@ -657,22 +877,27 @@ mod windows {
+          intended
+       };
+       let explicit = args.next_if(|arg| is_dll(arg));
++      if explicit.is_none() && !past_an_unfinished_start(&home, &phoenix.exe, login || check) {
++         crate::helper::ensure(&home, updated);
++         return Ok(());
++      }
+       let mut back = false;
+-      let (launcher, dll) = if let Some(path) = &explicit {
+-         (env::current_exe()?, PathBuf::from(path))
++      let (launcher, dll, decided, checked) = if let Some(path) = &explicit {
+          restarted(&phoenix);
+          hold_env(false);
++         (
++            env::current_exe()?,
++            PathBuf::from(path),
++            asked.unwrap_or(Launch::Inject),
++            None,
++         )
+       } else {
+          let Turn::Ours(turn) = take_turn(&home)? else {
+             return Ok(());
+          };
+-         let ready = prepare(&local, &home, app, relaunched)?;
+-         drop(turn);
+-         if !ready {
+          let Some((update, detail)) = prepare(&local, &home, &phoenix.dir, relaunched)? else {
+             return Ok(());
+-         }
+-         (installed, home.join(LOADER))
++         };
+          let conf = fs::read_to_string(conf_path(&local, &phoenix.dir)).unwrap_or_default();
+          let builds = plumecord_discovery::installed_builds(&phoenix);
+          let (mut plan, latest, mut moved_off) =
+@@ -749,16 +974,43 @@ mod windows {
+             log(&home, &format!("could not save {}: {err}", hold::STATE));
+          }
+          log(&home, &hold_note(&state));
++         drop(turn);
++         (
++            installed,
++            home.join(LOADER),
++            decided,
++            Some((update, detail)),
++         )
+       };
+       let record = |launch: LaunchKind, restart_pending: bool| {
++         if let Some((update, detail)) = &checked {
++            write_status(&home, &Status {
++               checked_at: unix_now(),
++               update: *update,
++               detail: detail.clone(),
++               discord: phoenix.version.clone(),
++               launch,
+                restart_pending,
++            });
++         }
++      };
+       let (app, exe) = (&phoenix.dir, &phoenix.exe);
++      args.next_if(|arg| arg == "--");
++      let args: Vec<OsString> = args.collect();
++      if let Step::Clean { notify } = plan(decided, &phoenix.version) {
++         launch_clean(exe, app, &args).context(
++            "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and \
++             open it again.",
++         )?;
+          record(kind(decided), false);
++         if let Some(text) = notify {
++            message(&text, NOTICE);
++         }
++         return Ok(());
++      }
+       let dll = dll.canonicalize().context(
+          "Plumecord couldn't find its plumecord.dll. Open Plumecord again to download it.",
+       )?;
+-      args.next_if(|arg| arg == "--");
+-      let args: Vec<OsString> = args.collect();
+ 
+       // A second Discord hands off to the running one and exits, so Sunbird
+       // would never run in the Discord the user sees.
+@@ -804,6 +1056,12 @@ mod windows {
+          if !restart {
+             // Brings the running Discord forward, or leaves it as the user chose.
+             if with_sunbird {
++               if !past_an_unfinished_start(&home, exe, true) {
++                  if !login {
++                     message(STILL_STARTING, NOTICE);
++                  }
++                  return Ok(());
++               }
+                Command::new(exe).args(&args).current_dir(app).spawn()?;
+             } else if login || check {
+             }
+@@ -825,9 +1083,29 @@ mod windows {
+       record(LaunchKind::Inject, false);
+       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()));
+       launch(exe, app, &dll, &args).context(
++      first_env(first && !login);
++      let started = launch(exe, app, Some(&dll), &args, &home);
++      first_env(false);
++      let started = started.context(
+          "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and open \
+           it again.",
+-      )
++      )?;
++      if checked.is_some()
++         && let Ok(stamp) = BuildStamp::of(&phoenix, &engine(&home))
++      {
++         let start = LastStart::begin(
++            LastStart::load(&home).as_ref(),
++            &stamp,
++            started.pid,
++            started.created,
++            crate::start::logon(),
++         );
++         if let Err(err) = start.save(&home) {
++            log(&home, &format!("could not note the start of Discord: {err}"));
++         }
++         crate::start::watch(&home, start, started.process, started.hooked, LIMITS);
++      }
++      Ok(())
+    }
+ 
+    fn expired_question(plan: &hold::Plan, latest: Option<&hold::Latest>) -> Option<String> {
+@@ -879,7 +1157,7 @@ mod windows {
+       app: &Path,
+       dll: &Path,
+       args: &[OsString],
+-   ) -> misstep::Result<()> {
++   ) -> misstep::Result<Started> {
+       let mut command = Vec::new();
+       append_quoted(&mut command, exe.as_os_str());
+       for arg in args {
+@@ -915,6 +1193,16 @@ mod windows {
+       })?;
+ 
+       let queued = queue_load(&info, &wide(dll));
++      let started = Started {
++         process: info.process,
++         hooked: if dll.is_some() {
++            crate::signal::event(info.process_id)
++         } else {
++            ptr::null_mut()
++         },
++         pid: info.process_id,
++         created,
++      };
+       if queued.is_err() {
+          // SAFETY: `info.process` is the suspended child created above.
+          unsafe { TerminateProcess(info.process, 1) };
+@@ -922,18 +1210,15 @@ mod windows {
+          // SAFETY: `info.thread` is the child's suspended main thread.
+          unsafe { ResumeThread(info.thread) };
+       }
+-      // SAFETY: both handles came from CreateProcessW and are closed once.
+-      unsafe {
+-         CloseHandle(info.thread);
+-         CloseHandle(info.process);
+-      }
++      // SAFETY: the handle came from CreateProcessW and is closed once.
++      unsafe { CloseHandle(info.thread) };
+       queued?;
+       println!(
+          "started Discord (pid {}) with {}",
+          info.process_id,
+          dll.display()
+       );
+-      Ok(())
++      Ok(started)
+    }
+ 
+    /// Copies `dll` into the child and queues `LoadLibraryW` on its main
+@@ -1210,45 +1495,82 @@ mod windows {
+       if nothing_there { Ok(Outcome::NoChannel) } else { outcome }
+    }
+ 
+-   fn prepare(local: &Path, home: &Path, app: &Path, relaunched: bool) -> misstep::Result<bool> {
++   fn prepare(
++      local: &Path,
++      home: &Path,
++      app: &Path,
++      relaunched: Option<(UpdateOutcome, &'static str)>,
++   ) -> misstep::Result<Option<(UpdateOutcome, String)>> {
+       let (launcher, dll, state) = (home.join(LAUNCHER), home.join(LOADER), home.join(STATE));
+       let recovered = recover(home, &state).map_err(|err| repair(home, &err))?;
+       if recovered != Recovery::Clean {
+          log(home, &format!("an interrupted update was settled: {recovered:?}"));
+       }
+-      if recovered == Recovery::RolledBack && !relaunched {
+-         relaunch(&launcher, true)?;
+-         return Ok(false);
++      if recovered == Recovery::RolledBack && relaunched.is_none() {
++         relaunch(&launcher, Some(ROLLED_BACK))?;
++         return Ok(None);
+       }
+-      let note = if relaunched {
+-         "started by the launcher before it, with what is installed".to_owned()
++      let quiet = |update: UpdateOutcome, note: &str| (update, note.to_owned(), String::new());
++      let (update, note, detail) = if let Some((update, detail)) = relaunched {
++         (
++            update,
++            "started by the launcher before it, with what is installed".to_owned(),
++            detail.to_owned(),
++         )
+       } else if dll.is_file() && !auto_update(local, app) {
+-         "updates are off".to_owned()
++         quiet(UpdateOutcome::Off, "updates are off")
+       } else if cfg!(not(target_arch = "x86_64")) {
+-         "this build has no release channel".to_owned()
++         quiet(
++            UpdateOutcome::Unchecked,
++            "this build has no release channel",
++         )
+       } else {
+          match check_for_update(home) {
+             Ok(Outcome::Updated { launcher: true }) => {
+                log(home, "updated, starting the new launcher");
+-               relaunch(&launcher, true)?;
+-               return Ok(false);
++               relaunch(&launcher, Some(UPDATED))?;
++               return Ok(None);
++            },
++            Ok(Outcome::Updated { launcher: false }) => quiet(UpdateOutcome::Updated, "updated"),
++            Ok(Outcome::Current) => quiet(UpdateOutcome::Current, "up to date"),
++            Ok(Outcome::NoChannel) => {
++               (
++                  UpdateOutcome::Unchecked,
++                  "no release is published at the update address (HTTP 404)".to_owned(),
++                  compat::UPDATES_BY_SETUP.to_owned(),
++               )
+             },
+-            Ok(Outcome::Updated { launcher: false }) => "updated".to_owned(),
+-            Ok(Outcome::Current) => "up to date".to_owned(),
+             Ok(Outcome::Unpinned) => {
+-               "no release keys are pinned in this build, so it does not check for updates"
+-                  .to_owned()
++               quiet(
++                  UpdateOutcome::Unpinned,
++                  "no release keys are pinned in this build, so it does not check for updates",
++               )
+             },
+             Err(Failure::Check(err)) => {
+-               format!("update check failed, keeping the current install: {}", describe(&err))
++               (
++                  UpdateOutcome::Failed,
++                  format!(
++                     "update check failed, keeping the current install: {}",
++                     describe(&err)
++                  ),
++                  compat::UPDATE_CHECK_FAILED.to_owned(),
++               )
+             },
+             Err(Failure::Commit(StageError::RolledBack(err))) => {
+-               format!("update failed and was rolled back: {err}")
++               (
++                  UpdateOutcome::Failed,
++                  format!("update failed and was rolled back: {err}"),
++                  compat::UPDATE_ROLLED_BACK.to_owned(),
++               )
+             },
+             Err(Failure::Commit(err)) => {
+                log(home, &format!("update failed: {err}"));
+                let recovered = recover(home, &state).map_err(|err| repair(home, &err))?;
+-               format!("update failed, the install was settled: {recovered:?}")
++               (
++                  UpdateOutcome::Failed,
++                  format!("update failed, the install was settled: {recovered:?}"),
++                  compat::UPDATE_NOT_INSTALLED.to_owned(),
++               )
+             },
+          }
+       };
+@@ -1260,7 +1582,7 @@ mod windows {
+              antivirus.",
+          ));
+       }
+-      Ok(true)
++      Ok(Some((update, detail)))
+    fn update_check(local: &Path, home: &Path) {
+       let Some(install) = pick(local, home, saved_root(home).as_deref()) else {
+          return;
+@@ -1846,6 +2168,40 @@ mod windows {
+       }
+ 
+          for delay in [Duration::from_secs(20), LIMIT * 2 / 3, LIMIT / 4] {
++      #[test]
++      fn a_second_start_waits_for_a_discord_still_in_the_hooks() {
++         use crate::stand_in::{
++            StandIn,
++            WAITS,
++         };
++
++         let local = std::env::temp_dir().join(format!("plumecord-second-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&local);
++         let build = local.join("Discord").join("phoenix-2.0.101989");
++         std::fs::create_dir_all(&build).unwrap();
++         std::fs::write(local.join("Discord").join("Update.exe"), "").unwrap();
++         let exe = build.join("plumecord-stand-in.exe");
++         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
++         let past = || super::past_an_unfinished_start(&local, &exe, true);
++         assert!(past());
++         let mut discord = StandIn::run(&exe, WAITS, 0);
++         assert!(past(), "a Discord without Plumecord is not waited for");
++         let hooks = crate::signal::event(discord.id());
++         assert!(!past());
++         assert!(discord.running(), "the start was ended");
++         #[link(name = "kernel32")]
++         unsafe extern "system" {
++            fn SetEvent(event: super::Handle) -> i32;
++         }
++         // SAFETY: the event opened above.
++         unsafe { SetEvent(hooks) };
++         assert!(past());
++         // SAFETY: as above, closed once.
++         unsafe { super::CloseHandle(hooks) };
++         drop(discord);
++         let _ = std::fs::remove_dir_all(local);
++      }
++
+       #[test]
+       fn an_expired_build_asks_only_when_a_newer_one_is_out() {
+          use plumecord_discovery::hold::{
+@@ -1880,6 +2236,30 @@ mod windows {
+          }
+       }
+ 
++      #[test]
++      fn relaunch_marks_say_what_the_first_launcher_did() {
++         use plumecord_discovery::compat::UpdateOutcome;
++
++         assert_eq!(
++            super::relaunch_outcome(super::UPDATED.as_ref()),
++            (UpdateOutcome::Updated, "")
++         );
++         assert_eq!(
++            super::relaunch_outcome("1".as_ref()),
++            (UpdateOutcome::Updated, "")
++         );
++      }
++
++      #[test]
++      fn rollback_relaunch_reports_the_failure() {
++         use plumecord_discovery::compat::UpdateOutcome;
++
++         assert_eq!(
++            super::relaunch_outcome(super::ROLLED_BACK.as_ref()),
++            (UpdateOutcome::Failed, "The update was rolled back")
++         );
++      }
++
+       #[test]
+       fn takes_a_discord_folder() {
+          let args = |list: &[&str]| {
+@@ -2018,12 +2398,9 @@ mod windows {
+          let started = std::time::Instant::now();
+          super::wait_for_exit(u32::MAX, std::time::Duration::from_secs(15));
+          assert!(started.elapsed() < std::time::Duration::from_secs(1));
+-         let mut child = std::process::Command::new("cmd")
+-            .args(["/c", "ping -n 2 127.0.0.1 >nul"])
+-            .spawn()
+-            .unwrap();
++         let mut child = crate::stand_in::StandIn::new(std::time::Duration::from_secs(1), 0);
+          super::wait_for_exit(child.id(), std::time::Duration::from_secs(15));
+-         assert!(child.try_wait().unwrap().is_some());
++         assert!(!child.running());
+       }
+ 
+       #[test]
+diff --git a/crates/inject/src/signal.rs b/crates/inject/src/signal.rs
+new file mode 100644
+index 00000000..86c191dc
+--- /dev/null
++++ b/crates/inject/src/signal.rs
+@@ -0,0 +1,23 @@
++use std::{
++   ffi::c_void,
++   ptr,
++};
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn CreateEventW(
++      attributes: *const c_void,
++      manual: i32,
++      initial: i32,
++      name: *const u16,
++   ) -> *mut c_void;
++}
++
++pub fn name(pid: u32) -> Vec<u16> {
++   format!(r"Local\PlumecordStart-{pid}").encode_utf16().chain([0]).collect()
++}
++
++pub fn event(pid: u32) -> *mut c_void {
++   // SAFETY: the name is NUL-terminated and outlives the call.
++   unsafe { CreateEventW(ptr::null(), 1, 0, name(pid).as_ptr()) }
++}
+diff --git a/crates/inject/src/stand_in.rs b/crates/inject/src/stand_in.rs
+new file mode 100644
+index 00000000..84b16969
+--- /dev/null
++++ b/crates/inject/src/stand_in.rs
+@@ -0,0 +1,65 @@
++use std::{
++   ops::Deref,
++   os::windows::process::CommandExt as _,
++   path::Path,
++   process::{
++      Child,
++      Command,
++      Stdio,
++   },
++   time::Duration,
++};
++
++const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++const ROLE: &str = "PLUMECORD_STAND_IN";
++pub const WAITS: Duration = Duration::from_secs(30);
++
++pub struct StandIn(Child);
++
++impl StandIn {
++   pub fn run(exe: &Path, wait: Duration, code: i32) -> Self {
++      let child = Command::new(exe)
++         .args(["--exact", "stand_in::stands_in", "--nocapture"])
++         .env(ROLE, format!("{} {code}", wait.as_millis()))
++         .creation_flags(CREATE_NO_WINDOW)
++         .stdin(Stdio::null())
++         .stdout(Stdio::null())
++         .stderr(Stdio::null())
++         .spawn()
++         .unwrap();
++      Self(child)
++   }
++
++   pub fn new(wait: Duration, code: i32) -> Self {
++      Self::run(&std::env::current_exe().unwrap(), wait, code)
++   }
++
++   pub fn running(&mut self) -> bool {
++      self.0.try_wait().unwrap().is_none()
++   }
++}
++
++impl Deref for StandIn {
++   type Target = Child;
++
++   fn deref(&self) -> &Child {
++      &self.0
++   }
++}
++
++impl Drop for StandIn {
++   fn drop(&mut self) {
++      let _ = self.0.kill();
++      let _ = self.0.wait();
++   }
++}
++
++#[test]
++fn stands_in() {
++   let Ok(role) = std::env::var(ROLE) else {
++      return;
++   };
++   let (wait, code) = role.split_once(' ').unwrap();
++   std::thread::sleep(Duration::from_millis(wait.parse().unwrap()));
++   std::process::exit(code.parse().unwrap());
++}
+diff --git a/crates/inject/src/start.rs b/crates/inject/src/start.rs
+new file mode 100644
+index 00000000..1e06b1ce
+--- /dev/null
++++ b/crates/inject/src/start.rs
+@@ -0,0 +1,357 @@
++use std::{
++   ffi::{
++      OsStr,
++      c_void,
++   },
++   path::Path,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use plumecord_discovery::boot::{
++   Event,
++   LIMITS,
++   LastStart,
++   Limits,
++   Stage,
++};
++
++use crate::{
++   signal,
++   update::LOADER,
++   windows::{
++      has_module,
++      log,
++   },
++};
++
++type Handle = *mut c_void;
++
++const SYNCHRONIZE: u32 = 0x0010_0000;
++const TOKEN_QUERY: u32 = 0x8;
++const TOKEN_STATISTICS: i32 = 10;
++const SM_SHUTTINGDOWN: i32 = 0x2000;
++const WAIT_TIMEOUT: u32 = 258;
++const INFINITE: u32 = u32::MAX;
++const LOADS_WITHIN: Duration = Duration::from_secs(10);
++const GIVE_UP: Duration = Duration::from_mins(10);
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
++   fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
++   fn WaitForMultipleObjects(
++      count: u32,
++      handles: *const Handle,
++      all: i32,
++      milliseconds: u32,
++   ) -> u32;
++   fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
++   fn GetCurrentProcess() -> Handle;
++   fn CloseHandle(handle: Handle) -> i32;
++}
++
++#[link(name = "advapi32")]
++unsafe extern "system" {
++   fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
++   fn GetTokenInformation(
++      token: Handle,
++      class: i32,
++      info: *mut c_void,
++      len: u32,
++      needed: *mut u32,
++   ) -> i32;
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn GetSystemMetrics(index: i32) -> i32;
++}
++
++pub fn logon() -> u64 {
++   let mut token = std::ptr::null_mut();
++   // SAFETY: `token` receives a handle closed below.
++   if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
++      return 0;
++   }
++   let mut statistics = [0u64; 7];
++   let mut needed = 0;
++   let read = unsafe {
++      GetTokenInformation(
++         token,
++         TOKEN_STATISTICS,
++         statistics.as_mut_ptr().cast(),
++         56,
++         &raw mut needed,
++      )
++   };
++   // SAFETY: opened above, closed once.
++   unsafe { CloseHandle(token) };
++   if read == 0 { 0 } else { statistics[1] }
++}
++
++pub fn in_hooks(pid: u32) -> bool {
++   let name = signal::name(pid);
++   // SAFETY: the name is NUL-terminated.
++   let event = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
++   if event.is_null() {
++      return false;
++   }
++   // SAFETY: opened above with SYNCHRONIZE, closed once.
++   unsafe {
++      let unset = WaitForSingleObject(event, 0) == WAIT_TIMEOUT;
++      CloseHandle(event);
++      unset
++   }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Unfinished {
++   pub hung: bool,
++}
++
++pub fn unfinished(home: &Path, open: &[(Handle, u32)]) -> Option<Unfinished> {
++   open.iter().find_map(|&(process, pid)| {
++      let created = crate::helper::created_at(process);
++      let age = crate::helper::age(created);
++      if !in_hooks(pid) || age > LOADS_WITHIN && !has_module(pid, OsStr::new(LOADER)) {
++         return None;
++      }
++      let noted = LastStart::load(home).is_some_and(|last| {
++         (last.pid, last.created, last.stage) == (pid, created, Stage::Failed)
++      });
++      Some(Unfinished {
++         hung: noted || age > GIVE_UP,
++      })
++   })
++}
++
++pub fn give_up(home: &Path) {
++   let Some(last) = LastStart::load(home) else {
++      return;
++   };
++   note(home, &last.after(Event::Overdue, Duration::ZERO, LIMITS));
++}
++
++fn note(home: &Path, start: &LastStart) {
++   if let Err(err) = start.update(home) {
++      log(home, &format!("could not note how Discord started: {err}"));
++   }
++}
++
++fn millis(left: Duration) -> u32 {
++   u32::try_from(left.as_millis()).unwrap_or(INFINITE - 1)
++}
++
++pub fn watch(home: &Path, start: LastStart, process: Handle, hooked: Handle, limits: Limits) -> Stage {
++   let began = Instant::now();
++   let mut start = start;
++   let mut settles = limits.steady;
++   let objects = [hooked, process];
++   loop {
++      let (waiting, wait) = match start.stage {
++         Stage::Starting => (&objects[..], millis(limits.hung.saturating_sub(began.elapsed()))),
++         Stage::Failed => (&objects[..], INFINITE),
++         Stage::Hooked => (&objects[1..], millis(settles.saturating_sub(began.elapsed()))),
++         stage => return stage,
++      };
++      // SAFETY: both handles stay open for the call.
++      let woke = unsafe {
++         WaitForMultipleObjects(
++            u32::from(waiting.len() == 2) + 1,
++            waiting.as_ptr(),
++            0,
++            wait,
++         )
++      };
++      let age = began.elapsed();
++      let event = match (woke, waiting.len(), start.stage) {
++         (0, 2, _) => {
++            settles = age + limits.steady;
++            Event::Hooked
++         },
++         (0, 1, _) | (1, 2, _) => {
++            let mut code = 0;
++            // SAFETY: `process` is open with full access.
++            unsafe { GetExitCodeProcess(process, &raw mut code) };
++            Event::Exited {
++               code,
++               // SAFETY: a query without arguments to check.
++               signing_out: unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0,
++            }
++         },
++         (WAIT_TIMEOUT, _, Stage::Hooked) => Event::Steady,
++         (WAIT_TIMEOUT, ..) => Event::Overdue,
++         _ => return start.stage,
++      };
++      let next = start.after(event, age, limits);
++      if next != start {
++         note(home, &next);
++         log(
++            home,
++            &format!("discord {}: {:?} after {} ms", next.stamp.version, next.stage, age.as_millis()),
++         );
++      }
++      start = next;
++      if matches!(event, Event::Exited { .. }) {
++         return start.stage;
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::os::windows::io::AsRawHandle as _;
++
++   use plumecord_discovery::compat::BuildStamp;
++
++   use super::*;
++   use crate::stand_in::{
++      StandIn,
++      WAITS,
++   };
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn SetEvent(event: Handle) -> i32;
++      fn TerminateProcess(process: Handle, code: u32) -> i32;
++   }
++
++   const QUICK: Limits = Limits {
++      hung:   Duration::from_millis(400),
++      steady: Duration::from_millis(300),
++   };
++
++   struct Fake {
++      home:   std::path::PathBuf,
++      child:  StandIn,
++      hooked: usize,
++      start:  LastStart,
++   }
++
++   impl Fake {
++      fn new(name: &str, wait: Duration, code: i32) -> Self {
++         let home = std::env::temp_dir().join(format!("plumecord-{name}-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&home);
++         std::fs::create_dir_all(&home).unwrap();
++         let child = StandIn::new(wait, code);
++         let stamp = BuildStamp {
++            version:         semver::Version::new(2, 0, 101_989),
++            exe_len:         1,
++            exe_modified_ns: 1,
++            engine:          "0.1.0-beta.14".to_owned(),
++         };
++         let created = crate::helper::created_at(child.as_raw_handle());
++         let start = LastStart::begin(None, &stamp, child.id(), created, logon());
++         start.save(&home).unwrap();
++         Self {
++            home,
++            hooked: signal::event(child.id()).addr(),
++            child,
++            start,
++         }
++      }
++
++      fn hooked(&self) -> Handle {
++         std::ptr::with_exposed_provenance_mut(self.hooked)
++      }
++
++      fn watch(&self, limits: Limits) -> Stage {
++         let stage = watch(
++            &self.home,
++            self.start.clone(),
++            self.child.as_raw_handle(),
++            self.hooked(),
++            limits,
++         );
++         assert_eq!(LastStart::load(&self.home).unwrap().stage, stage);
++         stage
++      }
++
++      fn set_after(&self, wait: Duration) -> std::thread::JoinHandle<()> {
++         let event = self.hooked;
++         std::thread::spawn(move || {
++            std::thread::sleep(wait);
++            unsafe { SetEvent(std::ptr::with_exposed_provenance_mut(event)) };
++         })
++      }
++
++      fn seen(&self) -> Option<Unfinished> {
++         unfinished(&self.home, &[(self.child.as_raw_handle(), self.child.id())])
++      }
++   }
++
++   impl Drop for Fake {
++      fn drop(&mut self) {
++         let _ = unsafe { CloseHandle(self.hooked()) };
++         let _ = std::fs::remove_dir_all(&self.home);
++      }
++   }
++
++   #[test]
++   fn a_start_through_its_hooks_settles() {
++      let fake = Fake::new("start-steady", WAITS, 0);
++      assert_eq!(fake.seen(), Some(Unfinished { hung: false }));
++      let set = fake.set_after(Duration::from_millis(100));
++      assert_eq!(fake.watch(QUICK), Stage::Steady);
++      set.join().unwrap();
++      assert_eq!(fake.seen(), None);
++   }
++
++   #[test]
++   fn a_slow_start_that_finishes_counts_as_started() {
++      let fake = Fake::new("start-slow", WAITS, 0);
++      let set = fake.set_after(Duration::from_millis(900));
++      assert_eq!(fake.watch(QUICK), Stage::Steady);
++      set.join().unwrap();
++      let log = std::fs::read_to_string(fake.home.join(crate::update::LOG)).unwrap();
++      let at = |stage: &str| log.find(stage).unwrap_or_else(|| panic!("no {stage} in {log}"));
++      assert!(at("Failed") < at("Hooked") && at("Hooked") < at("Steady"), "{log}");
++   }
++
++   #[test]
++   fn a_hung_start_is_noted_while_it_still_hangs() {
++      let fake = Fake::new("start-hung", WAITS, 0);
++      let home = fake.home.clone();
++      let process = fake.child.as_raw_handle().expose_provenance();
++      let ends = std::thread::spawn(move || {
++         let began = Instant::now();
++         let mut noted = Stage::Starting;
++         while noted == Stage::Starting && began.elapsed() < WAITS / 2 {
++            std::thread::sleep(Duration::from_millis(20));
++            noted = LastStart::load(&home).map_or(noted, |start| start.stage);
++         }
++         // SAFETY: the stand-in's own handle, open until the watch is over.
++         unsafe { TerminateProcess(std::ptr::with_exposed_provenance_mut(process), 1) };
++         noted
++      });
++      assert_eq!(fake.watch(QUICK), Stage::Failed);
++      assert_eq!(ends.join().unwrap(), Stage::Failed);
++   }
++
++   #[test]
++   fn a_hung_start_is_reported_to_the_next_click() {
++      let fake = Fake::new("start-click", WAITS, 0);
++      assert_eq!(fake.seen(), Some(Unfinished { hung: false }));
++      give_up(&fake.home);
++      assert_eq!(fake.seen(), Some(Unfinished { hung: true }));
++   }
++
++   #[test]
++   fn a_start_ended_early_is_not_a_failure() {
++      let fake = Fake::new("start-early", Duration::ZERO, 1);
++      assert_eq!(fake.watch(LIMITS), Stage::EndedEarly);
++   }
++
++   #[test]
++   fn a_start_that_ends_after_its_hooks_is_told_apart_by_its_code() {
++      for (code, stage) in [(0, Stage::Quit), (1, Stage::Dropped)] {
++         let fake = Fake::new(&format!("start-exit-{code}"), Duration::from_millis(100), code);
++         fake.set_after(Duration::ZERO).join().unwrap();
++         assert_eq!(fake.watch(LIMITS), stage, "exit {code}");
++      }
++   }
++
++}
+diff --git a/crates/loader/Cargo.toml b/crates/loader/Cargo.toml
+index 87a5e414..09c9df54 100644
+--- a/crates/loader/Cargo.toml
++++ b/crates/loader/Cargo.toml
+@@ -29,6 +29,7 @@ plumecord-discovery = { workspace = true }
+ 
+ [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+ phoenix-runtime-desktop = { workspace = true }
++serde_json              = { workspace = true }
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index fa1922e8..cb91b48a 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -11,6 +11,9 @@
+ #[cfg(windows)]
+ #[path = "../../inject/src/channel.rs"]
+ mod channel;
++#[cfg(windows)]
++#[path = "../../inject/src/signal.rs"]
++mod signal;
+ #[cfg(target_os = "android")] mod faults;
+ 
+ use std::{
+@@ -59,14 +62,21 @@ pub unsafe extern "system" fn DllMain(
+          thread: *mut std::ffi::c_void,
+          data: usize,
+       ) -> u32;
++      fn SetEvent(event: *mut std::ffi::c_void) -> i32;
+    }
+ 
+    // Indexing joins threads, which block on the loader lock DllMain holds
+    // until it returns. The injector loads this library from an APC on
+    // Discord's suspended main thread, so an APC queued here runs right after
+    // LoadLibraryW returns, still before Discord's entry point.
++   //
++   // The launcher waits for the event, and the handle stays open so that a
++   // later launcher finds it too.
+    unsafe extern "system" fn hook(_: usize) {
++      let through = signal::event(std::process::id());
+       desktop();
++      // SAFETY: this process's own event, or null, which only fails.
++      unsafe { SetEvent(through) };
+    }
+ 
+    if reason == DLL_PROCESS_ATTACH {
+@@ -117,25 +127,64 @@ fn desktop() {
+    {
+       windows::name_timezone();
+       windows::restore_set_aside(&home());
++      phoenix_runtime_desktop::after_first_install();
+    }
+    #[cfg(target_os = "linux")]
+    linux::name_timezone();
+    let started = std::time::Instant::now();
+-   match panic::catch_unwind(AssertUnwindSafe(|| {
++   let locators = match panic::catch_unwind(AssertUnwindSafe(|| {
+       phoenix_runtime_desktop::prepare(&home())
+    })) {
+-      Ok(Ok(())) => {},
+-      Ok(Err(err)) => log::error!("phoenix could not hook Discord: {err}"),
+-      Err(_) => log::error!("phoenix panicked while hooking Discord"),
++      Ok(Ok(locators)) => locators,
++      Ok(Err(err)) => {
++         log::error!("phoenix could not hook Discord: {err}");
++         (0, 0)
++      },
++      Err(_) => {
++         log::error!("phoenix panicked while hooking Discord");
++         (0, 0)
++      },
++   };
++   if !phoenix_runtime_desktop::supported() {
++      log::error!("phoenix stays out of this Discord build");
++      return;
+    }
+    phoenix_runtime::native::load_early(&home());
+-   log::info!("hooked Discord in {:?}", started.elapsed());
++   let hooked = started.elapsed();
++   log::info!("hooked Discord in {hooked:?}");
+    let _ = std::thread::Builder::new()
+       .name("sunbird-init".to_owned())
+-      .spawn(run);
++      .spawn(move || {
++         let started = std::time::Instant::now();
++         let plugins = run();
++         record(hooked, started.elapsed(), locators, plugins);
++      });
++}
++
++#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
++fn record(
++   hooked: std::time::Duration,
++   started: std::time::Duration,
++   (reused, found): (usize, usize),
++   plugins: Option<usize>,
++) {
++   let perf = serde_json::json!({
++      "hook_ms": hooked.as_secs_f64() * 1000.0,
++      "start_ms": started.as_secs_f64() * 1000.0,
++      "locators_reused": reused,
++      "locators_found": found,
++      "plugins": plugins.unwrap_or(0),
++      "started": plugins.is_some(),
++      "safe_mode": phoenix_runtime::safe_mode(),
++      "js": phoenix_runtime::js_started(),
++   });
++   let path = home().join("perf.json");
++   if let Err(err) = phoenix_runtime::located::save(&path, &perf) {
++      log::warn!("could not write {}: {err}", path.display());
++   }
+ }
+ 
+-fn run() {
++fn run() -> Option<usize> {
+    // Unwinding out of a constructor aborts the host, so a bug here costs
+    // plugins, not the app.
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+@@ -160,9 +209,16 @@ fn run() {
+                .map_or_else(|| "no build ID".to_owned(), |id| id.to_string()),
+             started.plugins,
+          );
++         Some(started.plugins.len())
++      },
++      Ok(Err(err)) => {
++         log::error!("phoenix did not start: {err}");
++         None
++      },
++      Err(_) => {
++         log::error!("phoenix panicked while starting");
++         None
+       },
+-      Ok(Err(err)) => log::error!("phoenix did not start: {err}"),
+-      Err(_) => log::error!("phoenix panicked while starting"),
+    }
+ }
+ 
+@@ -384,64 +440,79 @@ mod windows {
+       cmp::Reverse,
+       env,
+       fs,
+-      io,
+-      path::Path,
++      io::{
++         self,
++         Write as _,
++      },
++      path::{
++         Path,
++         PathBuf,
++      },
++      sync::{
++         Mutex,
++         PoisonError,
++      },
++      time::SystemTime,
+    };
+ 
+-   /// The parts of Sunbird's home a user would miss.
+-   const KEPT: &[&str] = &[
++   const RESTORED: &[&str] = &[
+       "plugins",
+       "plugins.json",
+       "storage",
+       "themes",
+       "themes.json",
++      "themes-old",
++      "plumecord-themes",
++      "vouches",
++      "databases",
++      "import.json",
++      "import-backups",
++      "feature-search.json",
+       "launcher.conf",
+    ];
+ 
+-   /// Brings back what Sunbird saved in homes Discord set aside. Loaders that
+-   /// predate `<root>-PhoenixData` recreated `<root>\phoenix\sunbird` on each
+-   /// start, and Discord moved each one to `<data>.unmerged-<n>` on the next.
+-   /// Copies only what `home` lacks, newest first, out of each one after
+-   /// renaming it, so a folder that can't be marked restored is never copied
+-   /// and a plugin removed later can't come back from it.
+    pub fn restore_set_aside(home: &Path) {
+       let Some(data) = home.parent() else { return };
+-      let (Some(parent), Some(name)) = (data.parent(), data.file_name()) else {
++      let (Some(parent), Some(name), Some(folder)) =
++         (data.parent(), data.file_name(), home.file_name())
++      else {
+          return;
+       };
+       let mut prefix = name.to_os_string();
+-      prefix.push(".unmerged-");
++      prefix.push(".unmerged");
++      let mut restored = folder.to_os_string();
++      restored.push(".restored");
+       let (Some(prefix), Ok(entries)) = (prefix.to_str(), fs::read_dir(parent)) else {
+          return;
+       };
+       let mut set_aside: Vec<_> = entries
+          .flatten()
+          .filter_map(|entry| {
+-            let n: u32 = entry
+-               .file_name()
+-               .to_str()?
+-               .strip_prefix(prefix)?
+-               .parse()
+-               .ok()?;
+-            Some((n, entry.path().join("sunbird")))
++            let file = entry.file_name();
++            let count = file.to_str()?.strip_prefix(prefix)?;
++            let n: u32 = if count.is_empty() {
++               0
++            } else {
++               count.strip_prefix('-')?.parse().ok()?
++            };
++            Some((n, entry.path().join(folder)))
+          })
+          .filter(|(_, old)| old.is_dir())
+          .collect();
+       set_aside.sort_unstable_by_key(|(n, _)| Reverse(*n));
+       for (_, old) in set_aside {
+-         let marked = old.with_file_name("sunbird.restored");
++         let marked = old.with_file_name(&restored);
+          if let Err(err) = fs::rename(&old, &marked) {
+             log::warn!("couldn't mark {} restored: {err}", old.display());
+             continue;
+          }
+-         let copied = KEPT
++         let copied = RESTORED
+             .iter()
+             .try_for_each(|kept| copy_missing(&marked.join(kept), &home.join(kept)));
+          match copied {
+-            Ok(()) => log::info!("restored Sunbird's files from {}", marked.display()),
++            Ok(()) => log::info!("restored Plumecord's files from {}", marked.display()),
+             Err(err) => {
+                log::warn!("couldn't restore {}: {err}", marked.display());
+-               // Unmarked, so the next start tries again.
+                let _ = fs::rename(&marked, &old);
+             },
+          }
+@@ -461,32 +532,107 @@ mod windows {
+       Ok(())
+    }
+ 
++   const LOG: &str = "runtime.log";
++   const LOG_BEFORE: &str = "runtime.log.old";
++   const LOG_LIMIT: u64 = 1 << 20;
++
++   static KEPT: Mutex<Option<(fs::File, u64)>> = Mutex::new(None);
++
++   pub fn keep(line: &str) {
++      let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
++      keep_in(&mut kept, super::home, line);
++   }
++
++   fn keep_in(kept: &mut Option<(fs::File, u64)>, home: impl FnOnce() -> PathBuf, line: &str) {
++      if kept.as_ref().is_none_or(|(_, size)| *size > LOG_LIMIT) {
++         *kept = None;
++         let home = home();
++         let path = home.join(LOG);
++         let _ = fs::create_dir_all(&home);
++         let stuck = fs::metadata(&path).is_ok_and(|log| log.len() > LOG_LIMIT)
++            && fs::rename(&path, home.join(LOG_BEFORE)).is_err();
++         *kept = fs::OpenOptions::new()
++            .create(true)
++            .write(true)
++            .append(!stuck)
++            .truncate(stuck)
++            .open(&path)
++            .ok()
++            .map(|file| {
++               let size = file.metadata().map_or(0, |log| log.len());
++               (file, size)
++            });
++      }
++      let seconds = SystemTime::now()
++         .duration_since(SystemTime::UNIX_EPOCH)
++         .map_or(0, |since| since.as_secs());
++      let line = format!("{seconds} {line}\n");
++      if let Some((file, size)) = kept.as_mut()
++         && file.write_all(line.as_bytes()).is_ok()
++      {
++         *size += line.len() as u64;
++      }
++   }
++
+    #[cfg(test)]
+    mod tests {
+-      use std::fs;
++      use super::*;
++
++      #[test]
++      fn the_log_file_stays_bounded_and_keeps_one_file_before() {
++         let home = env::temp_dir().join(format!("phoenix-log-{}", std::process::id()));
++         let _ = fs::remove_dir_all(&home);
++         let mut kept = None;
++         let line = "x".repeat(1 << 16);
++         let size = |name: &str| fs::metadata(home.join(name)).map_or(0, |log| log.len());
++         for _ in 0..40 {
++            keep_in(&mut kept, || home.clone(), &line);
++            assert!(size(LOG) <= LOG_LIMIT + (1 << 17));
++            assert!(size(LOG_BEFORE) <= LOG_LIMIT + (1 << 17));
++         }
++         assert!(size(LOG) > 0 && size(LOG_BEFORE) > LOG_LIMIT);
++         drop(kept);
++         let mut kept = None;
++         keep_in(&mut kept, || home.clone(), "again");
++         let log = fs::read_to_string(home.join(LOG)).unwrap();
++         assert!(log.ends_with(" again\n"));
++         drop(kept);
++         fs::remove_file(home.join(LOG_BEFORE)).unwrap();
++         fs::create_dir(home.join(LOG_BEFORE)).unwrap();
++         fs::write(home.join(LOG_BEFORE).join("held"), "").unwrap();
++         fs::write(home.join(LOG), line.repeat(17)).unwrap();
++         let mut kept = None;
++         keep_in(&mut kept, || home.clone(), "over");
++         assert!(size(LOG) < 64);
++         drop(kept);
++         fs::remove_dir_all(&home).unwrap();
++      }
+ 
+       #[test]
+       fn restores_set_aside_homes_without_overwriting() {
+-         let root = std::env::temp_dir().join(format!("sunbird-unmerged-{}", std::process::id()));
++         let root = std::env::temp_dir().join(format!("plumecord-unmerged-{}", std::process::id()));
+          let _ = fs::remove_dir_all(&root);
+          let data = root.join("DiscordCanary-PhoenixData");
+-         let home = data.join("sunbird");
++         let home = data.join("plumecord");
+          fs::create_dir_all(home.join("plugins")).unwrap();
+          fs::write(home.join("plugins/kept.wasm"), "live").unwrap();
+-         for (n, plugin) in [(1, "older.wasm"), (2, "newer.wasm")] {
+-            let old = root.join(format!("DiscordCanary-PhoenixData.unmerged-{n}/sunbird"));
++         let set_aside =
++            |count: &str| root.join(format!("DiscordCanary-PhoenixData.unmerged{count}"));
++         for (count, plugin) in [("", "older.wasm"), ("-2", "newer.wasm")] {
++            let old = set_aside(count).join("plumecord");
+             fs::create_dir_all(old.join("plugins")).unwrap();
+             fs::write(old.join("plugins/kept.wasm"), "set aside").unwrap();
+             fs::write(old.join("plugins").join(plugin), "set aside").unwrap();
+-            fs::write(old.join("plugins.json"), n.to_string()).unwrap();
+-            fs::write(old.join("unclean-starts"), "3").unwrap();
++            fs::write(old.join("plugins.json"), count).unwrap();
++            fs::create_dir_all(old.join("plumecord-themes/own")).unwrap();
++            fs::write(old.join("plumecord-themes/own/look.toml"), count).unwrap();
++            fs::write(old.join("consents.json"), "{}").unwrap();
+          }
+-         // A folder that can't be marked restored stays untouched.
+          let unmarkable = root.join("DiscordCanary-PhoenixData.unmerged-3");
+-         fs::create_dir_all(unmarkable.join("sunbird/plugins")).unwrap();
+-         fs::write(unmarkable.join("sunbird/plugins/removed.wasm"), "set aside").unwrap();
+-         fs::create_dir_all(unmarkable.join("sunbird.restored")).unwrap();
+-         fs::write(unmarkable.join("sunbird.restored/taken"), "").unwrap();
++         fs::create_dir_all(unmarkable.join("plumecord/plugins")).unwrap();
++         fs::write(unmarkable.join("plumecord/plugins/removed.wasm"), "set aside").unwrap();
++         fs::create_dir_all(unmarkable.join("plumecord.restored")).unwrap();
++         fs::write(unmarkable.join("plumecord.restored/taken"), "").unwrap();
+ 
+          super::restore_set_aside(&home);
+ 
+@@ -494,14 +640,15 @@ mod windows {
+          assert_eq!(read("plugins/kept.wasm").as_deref(), Some("live"));
+          assert_eq!(read("plugins/older.wasm").as_deref(), Some("set aside"));
+          assert_eq!(read("plugins/newer.wasm").as_deref(), Some("set aside"));
+-         assert_eq!(read("plugins.json").as_deref(), Some("2"));
+-         assert_eq!(read("unclean-starts"), None);
++         assert_eq!(read("plugins.json").as_deref(), Some("-2"));
++         assert_eq!(read("plumecord-themes/own/look.toml").as_deref(), Some("-2"));
++         assert_eq!(read("consents.json"), None);
+          assert_eq!(read("plugins/removed.wasm"), None);
+-         assert!(unmarkable.join("sunbird").is_dir());
+-         for n in [1, 2] {
+-            let old = root.join(format!("DiscordCanary-PhoenixData.unmerged-{n}"));
+-            assert!(!old.join("sunbird").exists());
+-            assert!(old.join("sunbird.restored").is_dir());
++         assert!(unmarkable.join("plumecord").is_dir());
++         for count in ["", "-2"] {
++            let old = set_aside(count);
++            assert!(!old.join("plumecord").exists());
++            assert!(old.join("plumecord.restored").is_dir());
+          }
+          fs::remove_dir_all(&root).unwrap();
+       }
+diff --git a/crates/runtime-desktop/src/health.rs b/crates/runtime-desktop/src/health.rs
+index 74baa1c0..147039cd 100644
+--- a/crates/runtime-desktop/src/health.rs
++++ b/crates/runtime-desktop/src/health.rs
+@@ -1,14 +1,24 @@
+ //! What each patch [`crate::prepare`] installed came to. A critical patch
+-//! failing means Sunbird can't work on this Discord build (most likely Discord
++//! failing means Sunbird can't work on this Discord version (most likely Discord
+ //! updated first), which [`crate::recovery`] offers to fix. A feature patch
+ //! failing only turns that feature off.
+ 
+-use std::sync::{
+-   Mutex,
+-   PoisonError,
+-   atomic::{
+-      AtomicU8,
+-      Ordering,
++use std::{
++   cell::RefCell,
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicU8,
++         Ordering,
++      },
++      mpsc,
++   },
++   thread,
++   time::{
++      Duration,
++      Instant,
+    },
+ };
+ 
+@@ -125,16 +135,85 @@ pub fn record(name: &'static str, kind: Kind, outcome: Result<(), String>) {
+ // ponytail: counts this thread's warnings, so an installer that warns about a
+ // harmless fallback reads as failed and one that fails silently reads as ok.
+ // Have installers return their outcome when that matters.
++static INSTALLING: Mutex<&'static str> = Mutex::new("the locator prefetch");
++static RESOLVING: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
++
++pub fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
++   held.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++#[cfg(windows)]
++pub fn complete<const N: usize>(what: &str, parts: [(bool, &str); N], so: &str) -> bool {
++   let missing = parts.into_iter().find(|(found, _)| !found);
++   if let Some((_, missing)) = missing {
++      log::warn!("{what}: {missing}, {so}");
++   }
++   missing.is_none()
++}
++
++pub fn resolving<T>(name: &'static str, locate: impl FnOnce() -> T) -> T {
++   lock(&RESOLVING).push(name);
++   let found = locate();
++   let mut names = lock(&RESOLVING);
++   if let Some(at) = names.iter().position(|&running| running == name) {
++      names.swap_remove(at);
++   }
++   found
++}
++
++fn stalled() -> String {
++   let feature = *lock(&INSTALLING);
++   let names = lock(&RESOLVING);
++   if names.is_empty() {
++      format!("in {feature}, no locator running")
++   } else {
++      format!("in {feature}, resolving {}", names.join(", "))
++   }
++}
++
++pub fn watch(every: Duration) -> mpsc::Sender<()> {
++   let (done, wait) = mpsc::channel::<()>();
++   let started = Instant::now();
++   let _ = thread::Builder::new()
++      .name("startup watchdog".to_owned())
++      .spawn(move || {
++         while wait.recv_timeout(every) == Err(mpsc::RecvTimeoutError::Timeout) {
++            log::warn!(
++               "startup: still preparing after {} s, {}",
++               started.elapsed().as_secs(),
++               stalled()
++            );
++         }
++      });
++   done
++}
++
++thread_local! {
++   static REFUSED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
++}
++
++pub fn refused(what: &str) {
++   REFUSED.with_borrow_mut(|refused| refused.push(what.to_owned()));
++}
++
+ pub fn feature(name: &'static str, install: impl FnOnce()) {
++   *lock(&INSTALLING) = name;
+    let before = phoenix_runtime::console::problems();
++   REFUSED.take();
+    install();
+    let logged = phoenix_runtime::console::problems().wrapping_sub(before);
+-   let outcome = if logged == 0 {
++   record(name, Kind::Feature, outcome(&REFUSED.take(), logged));
++}
++
++fn outcome(refused: &[String], logged: u32) -> Result<(), String> {
++   if !refused.is_empty() {
++      return Err(format!("not hooked: {}", refused.join(", ")));
++   }
++   if logged == 0 {
+       Ok(())
+    } else {
+       Err(format!("{logged} warning(s) while installing, see the log"))
+-   };
+-   record(name, Kind::Feature, outcome);
++   }
+ }
+ 
+ #[must_use]
+@@ -171,6 +250,29 @@ mod tests {
+       PatchHealth,
+    };
+ 
++   #[test]
++   fn names_the_locator_running_until_it_returns() {
++      let inside = super::resolving("gif_picker::gif_search", super::stalled);
++      assert!(inside.ends_with("resolving gif_picker::gif_search"), "{inside}");
++      assert!(!super::stalled().contains("gif_picker::gif_search"));
++   }
++
++   #[test]
++   fn a_refused_hook_fails_its_feature_without_a_logger() {
++      super::feature("a test's feature", || super::refused("the poster"));
++      super::feature("a test's other one", || {});
++      let failed = super::snapshot().feature_failures();
++      let error = |name| {
++         failed
++            .iter()
++            .find(|patch| patch.name == name)
++            .and_then(|patch| patch.error.as_deref())
++      };
++      assert_eq!(error("a test's feature"), Some("not hooked: the poster"));
++      assert_eq!(super::outcome(&[], 0), Ok(()));
++      assert!(super::outcome(&[], 2).is_err());
++   }
++
+    #[test]
+    fn sorts_failures_by_kind() {
+       let mut health = PatchHealth::default();
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index d06c6875..d5943831 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -607,6 +607,12 @@ pub(crate) fn sret_wrap(addr: usize) -> Result<usize, &'static str> {
+ /// The target and its swapped gateway registry, once [`prepare`] hooked them.
+ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mutex::new(None);
+ 
++static GATE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
++
++pub fn supported() -> bool {
++   matches!(GATE.get(), Some(Ok(())))
++}
++
+ /// Hooks Discord from an APC queued by `DllMain` on Windows (outside the
+ /// loader lock, since indexing joins threads) or the constructor on Linux and
+ /// macOS, before its own code runs.
+@@ -616,13 +622,14 @@ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mut
+ /// later from [`start`]'s thread never run. [`start`] picks up what this
+ /// hooked.
+ #[expect(clippy::too_many_lines, reason = "one line per feature, in install order")]
+-pub fn prepare(home: &Path) -> Result<(), Error> {
++pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    use health::{
+       critical,
+       feature,
+       require,
+    };
+ 
++   let _watch = health::watch(std::time::Duration::from_secs(10));
+    phoenix_runtime::set_platform(&Desktop);
+    icon_packs::load(home);
+    let image = phoenix_runtime::target()?;
+@@ -893,15 +900,24 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    }
+    feature("message", || message::install(&ix));
+    health::log_summary();
+-   located::save();
++   let locators = located::save();
+    // The indexes are tens of MB and nothing reads them after startup.
+    drop(ix);
+    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
+-   Ok(())
++   Ok(locators)
+ }
+ 
+ /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
+ pub fn start(home: PathBuf, mut bundled: Vec<Plugin>) -> Result<Started, Error> {
++   match GATE.get() {
++      Some(Ok(())) => {},
++      Some(Err(missed)) => return Err(Error::UnsupportedBuild(missed.clone())),
++      None => {
++         return Err(Error::UnsupportedBuild(
++            "the build check did not finish".to_owned(),
++         ));
++      },
++   }
+    bundled.extend(managed::bundled());
+    managed::module_index();
+    managed::running();
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index 0f22b2c6..b441120c 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -585,6 +585,11 @@ pub static DM_KEYBIND_RETURN: Locator<usize> = Locator::new("dm_list::keybind_re
+ #[expect(clippy::too_many_lines, reason = "one line per prefetched locator")]
+ pub fn prefetch(ix: &LazyIndex<'_>) {
+    let locators: &[&dyn Prefetch] = &[
++      &REGISTRY,
++      &OK_WORD,
++      &HTTP,
++      &SETTINGS_SECTION,
++      &SETTINGS_ROWS,
+       #[cfg(any(x86_desktop, arm64_desktop))]
+       &COMPOSER_INPUT,
+       &TEXT_FIELDS,
+@@ -715,6 +720,34 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+    });
+ }
+ 
++const CRITICAL_KEYS: [&str; 8] = [
++   "registry::gateway",
++   "registry::ok_word",
++   "http::http_transport",
++   "locate::gpui::gpui",
++   "gpui_layout::gpui_layouts",
++   "modal::modal",
++   "locate::settings_section",
++   "locate::settings_sidebar_rows",
++];
++
++fn misses(results: Option<&Map<String, Value>>) -> Vec<&'static str> {
++   phoenix_sigs::supported::CRITICAL
++      .into_iter()
++      .zip(CRITICAL_KEYS)
++      .filter(|(_, key)| {
++         !results
++            .and_then(|results| results.get(*key))
++            .is_some_and(|found| found.get("Ok").is_some())
++      })
++      .map(|(name, _)| name)
++      .collect()
++}
++
++pub fn critical_misses() -> Vec<&'static str> {
++   misses(cache().as_ref().map(|cache| &cache.saved.results))
++}
++
+ /// The saved results, as `locators.json` holds them.
+ #[derive(Serialize, Deserialize)]
+ struct Saved {
+@@ -792,7 +825,7 @@ pub fn get<T: Serialize + DeserializeOwned>(
+       }
+       return found;
+    }
+-   let found = locate();
++   let found = crate::health::resolving(name, locate);
+    if let Some(cache) = cache().as_mut()
+       && let Ok(value) = serde_json::to_value(&found)
+    {
+@@ -805,21 +838,21 @@ pub fn get<T: Serialize + DeserializeOwned>(
+ 
+ /// Writes what changed for the next start, and logs how many results were
+ /// reused.
+-pub fn save() {
++pub fn save() -> (usize, usize) {
+    let Some(cache) = cache().take() else {
+-      return;
++      return (0, 0);
+    };
+    log::info!(
+       "locators: {} reused, {} found on this build",
+       cache.reused,
+       cache.found
+    );
+-   if !cache.changed {
+-      return;
+-   }
+-   if let Err(err) = write_cache(&cache.path, &cache.saved) {
++   if cache.changed
++      && let Err(err) = write_cache(&cache.path, &cache.saved)
++   {
+       log::warn!("locators: could not save {}: {err}", cache.path.display());
+    }
++   (cache.reused, cache.found)
+ }
+ 
+ /// This Discord file and these locators: the file's size and modification
+@@ -850,3 +883,54 @@ fn fnv(bytes: &[u8]) -> u64 {
+       (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
+ }
++
++#[cfg(test)]
++mod tests {
++   use serde_json::{
++      Value,
++      json,
++   };
++
++   use super::CRITICAL_KEYS;
++
++   #[test]
++   fn gate_refuses_when_a_critical_locator_missed() {
++      let all = phoenix_sigs::supported::CRITICAL;
++      let found = |change: &dyn Fn(&mut serde_json::Map<String, Value>)| {
++         let mut results = CRITICAL_KEYS
++            .into_iter()
++            .map(|key| (key.to_owned(), json!({ "Ok": {} })))
++            .collect::<serde_json::Map<_, _>>();
++         results.insert(
++            "menu::mark_read".to_owned(),
++            json!({ "Err": "mark read matched 2 times" }),
++         );
++         change(&mut results);
++         super::misses(Some(&results))
++      };
++      assert!(found(&|_| {}).is_empty());
++      assert_eq!(
++         found(&|results| {
++            results.insert(
++               "http::http_transport".to_owned(),
++               json!({ "Err": "send matched 0 times" }),
++            );
++         }),
++         ["http transport"]
++      );
++      assert_eq!(
++         found(&|results| {
++            results.remove("locate::settings_sidebar_rows");
++         }),
++         ["settings sidebar rows"]
++      );
++      assert_eq!(
++         found(&|results| {
++            results.insert("modal::modal".to_owned(), Value::Null);
++         }),
++         ["native modal"]
++      );
++      assert_eq!(super::misses(Some(&serde_json::Map::new())), all);
++      assert_eq!(super::misses(None), all);
++   }
++}
+diff --git a/crates/runtime-desktop/src/managed.rs b/crates/runtime-desktop/src/managed.rs
+index 60f00488..9fcd7600 100644
+--- a/crates/runtime-desktop/src/managed.rs
++++ b/crates/runtime-desktop/src/managed.rs
+@@ -50,7 +50,7 @@ pub fn loader() -> &'static Loader {
+    })
+ }
+ 
+-fn install_dir() -> Option<&'static Path> {
++pub fn install_dir() -> Option<&'static Path> {
+    match loader() {
+       Loader::Managed(path) => path.parent(),
+       Loader::Development(_) => None,
+diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
+index 0e24f6a2..d9d5fb06 100644
+--- a/crates/runtime-desktop/src/recovery.rs
++++ b/crates/runtime-desktop/src/recovery.rs
+@@ -85,9 +85,24 @@ pub fn restart() -> Result<(), String> {
+    let launcher = phoenix_ui_desktop::launcher().ok_or("the Plumecord launcher is not installed")?;
+    spawn_after_exit(&launcher, std::process::id())
+       .map_err(|err| format!("{}: {err}", launcher.display()))?;
++   #[cfg(windows)]
++   note_restart();
+    std::process::exit(0);
+ }
+ 
++#[cfg(windows)]
++fn note_restart() {
++   let Some(home) = managed::install_dir() else {
++      return;
++   };
++   let noted = std::env::current_exe().and_then(|exe| {
++      plumecord_discovery::compat::note_restart(home, &exe, std::time::SystemTime::now())
++   });
++   if let Err(err) = noted {
++      log::warn!("restart: could not tell the launcher: {err}");
++   }
++}
++
+ #[cfg(windows)]
+ fn spawn_after_exit(launcher: &Path, pid: u32) -> std::io::Result<()> {
+    std::process::Command::new(launcher)
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 809da372..cb436f73 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -166,6 +166,8 @@ pub enum Error {
+    PluginSetup(String),
+    #[error("the runtime has not started")]
+    NotStarted,
++   #[error("this Discord version is not supported, missing: {0}")]
++   UnsupportedBuild(String),
+    #[error("{path}: {source}")]
+    Io {
+       path:   PathBuf,
+diff --git a/crates/sigs/src/lib.rs b/crates/sigs/src/lib.rs
+index 305e0da5..8c61b517 100644
+--- a/crates/sigs/src/lib.rs
++++ b/crates/sigs/src/lib.rs
+@@ -15,6 +15,8 @@ pub mod layout;
+ pub mod ios;
+ pub mod locate;
+ pub mod registry;
++#[cfg(desktop_locators)]
++pub mod supported;
+ 
+ /// What a locator found, or why this build does not match it.
+ pub type Found<T> = Result<T, String>;
+diff --git a/crates/sigs/src/supported.rs b/crates/sigs/src/supported.rs
+new file mode 100644
+index 00000000..f53210bc
+--- /dev/null
++++ b/crates/sigs/src/supported.rs
+@@ -0,0 +1,137 @@
++use phoenix_hook::image::Image;
++
++use crate::{
++   Found,
++   index::Index,
++   locate,
++};
++
++pub const CRITICAL: [&str; 8] = [
++   "gateway registry",
++   "handler ok word",
++   "http transport",
++   "gpui builders",
++   "gpui layouts",
++   "native modal",
++   "settings section",
++   "settings sidebar rows",
++];
++
++fn listed(ix: &Index<'_>, name: &str) -> Found<()> {
++   locate::LOCATORS
++      .iter()
++      .find(|locator| locator.name == name)
++      .ok_or_else(|| format!("no locator {name:?}"))
++      .and_then(|locator| (locator.run)(ix))
++      .map(drop)
++}
++
++fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
++   handle
++      .join()
++      .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++}
++
++pub fn critical(image: &Image<'_>, ix: &Index<'_>) -> Vec<(&'static str, Found<()>)> {
++   std::thread::scope(|scope| {
++      let registry = scope.spawn(|| {
++         let registry = ix.registry();
++         let word = registry
++            .clone()
++            .and_then(|registry| registry.ok_word(image, ix.isa));
++         [registry.map(drop), word.map(drop)]
++      });
++      let http = scope.spawn(|| {
++         locate::http::http_transport(ix)
++            .and_then(|http| locate::entry_moved(image, http.send_fn))
++            .map(drop)
++      });
++      let builders = scope.spawn(|| listed(ix, CRITICAL[3]));
++      let gpui = scope.spawn(|| {
++         let gpui = locate::gpui::gpui(ix).map_err(|_| "needs the GPUI builders".to_owned());
++         let layouts = gpui
++            .as_ref()
++            .map_err(Clone::clone)
++            .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui));
++         let modal = gpui.and_then(|gpui| {
++            let layouts = layouts
++               .as_ref()
++               .map_err(|_| "needs the layouts".to_owned())?;
++            locate::modal::modal(ix, gpui.div_into_any, &layouts.div)
++         });
++         [layouts.map(drop), modal.map(drop)]
++      });
++      let section = scope.spawn(|| listed(ix, CRITICAL[6]));
++      let rows = scope.spawn(|| listed(ix, CRITICAL[7]));
++      let [registry, word] = joined(registry);
++      let [layouts, modal] = joined(gpui);
++      let found = [
++         registry,
++         word,
++         joined(http),
++         joined(builders),
++         layouts,
++         modal,
++         joined(section),
++         joined(rows),
++      ];
++      CRITICAL.into_iter().zip(found).collect()
++   })
++}
++
++#[cfg(feature = "file")]
++pub fn check_file(exe: &std::path::Path) -> Result<Vec<String>, String> {
++   use crate::{
++      file::{
++         BinaryFile,
++         Machine,
++      },
++      index::Isa,
++   };
++
++   let path = exe.display().to_string();
++   let data = std::fs::read(exe).map_err(|err| format!("{path}: {err}"))?;
++   let parsed = BinaryFile::parse(&path, &data).map_err(|err| err.to_string())?;
++   if parsed.machine() != Machine::X86_64 {
++      return Err(format!("{path}: not an x86-64 build"));
++   }
++   let image = parsed.image();
++   let ix = Index::new(image, Isa::X86_64 {
++      win64: image.pdata.is_some(),
++   });
++   Ok(critical(image, &ix)
++      .into_iter()
++      .filter_map(|(name, found)| found.err().map(|_| name.to_owned()))
++      .collect())
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn critical_names_are_stable() {
++      assert_eq!(CRITICAL, [
++         "gateway registry",
++         "handler ok word",
++         "http transport",
++         "gpui builders",
++         "gpui layouts",
++         "native modal",
++         "settings section",
++         "settings sidebar rows",
++      ]);
++   }
++
++   #[cfg(feature = "file")]
++   #[test]
++   fn check_file_reports_an_unreadable_file() {
++      let dir = std::env::temp_dir().join(format!("plumecord-supported-{}", std::process::id()));
++      std::fs::create_dir_all(&dir).unwrap();
++      assert!(check_file(&dir.join("missing.exe")).is_err());
++      let zeros = dir.join("zeros.exe");
++      std::fs::write(&zeros, [0u8; 16]).unwrap();
++      assert!(check_file(&zeros).is_err());
++      std::fs::remove_dir_all(dir).unwrap();
++   }
++}

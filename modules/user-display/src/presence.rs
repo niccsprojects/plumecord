@@ -122,7 +122,7 @@ impl People {
         before.unwrap_or_default() != clients && self.drawn.contains(&user)
     }
 
-    pub fn look(&mut self, user: u64) -> Look {
+    pub fn look(&mut self, user: u64, bots: bool) -> Look {
         if self.drawn.len() >= MOST_PEOPLE {
             self.drawn.clear();
         }
@@ -130,6 +130,9 @@ impl People {
         let Some(&clients) = self.clients.get(&user) else {
             return Look::Nothing;
         };
+        if bots {
+            return Look::Clients(clients);
+        }
         match self.bots.get(&user) {
             Some(true) => Look::Nothing,
             Some(false) => Look::Clients(clients),

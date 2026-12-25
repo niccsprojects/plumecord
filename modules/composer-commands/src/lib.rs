@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 
 use answers::Answer;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
-use plumecord_sdk::{Status, Switchboard, Unavailable, civil};
+use plumecord_sdk::{DISCORD_EPOCH, Status, Switchboard, Unavailable, civil, written_at};
 use sunbird::plugin::commands::{
     Branch, Command, CommandOption, CommandShape, Invocation, OptionKind, OptionValue, Outcome,
     Subcommand, declare_command,
@@ -27,12 +27,12 @@ use tags::{EPHEMERAL, MANAGE, SavedTag};
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::parts!(crate::sunbird::plugin);
 
 const SAVED: &str = "customCommands";
 const BROUGHT: &str = "customCommandsBrought";
 const COLORS: &str = "colorEffects";
 const NAME_OPTION: &str = "tag-name";
-const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const ONLY_YOU: u32 = 1 << 6;
 const TRIES: u32 = 8;
 const TRY_AGAIN_MS: u32 = 250;
@@ -427,7 +427,7 @@ fn sync() -> Status {
 
 fn only_you(answer: Answer, text: &str) -> String {
     let Answer { id, channel, guild } = answer;
-    let at = (id >> 22) + DISCORD_EPOCH;
+    let at = written_at(id);
     let seconds = at / 1000;
     let days = i64::try_from(seconds / 86_400).unwrap_or_default();
     let (year, month, day) = civil(days);

@@ -2,29 +2,29 @@ use std::cell::{Cell as Flag, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use plumecord_sdk::{Pacer, default_avatar, retry_after_ms};
+use plumecord_sdk::{default_avatar, in_front};
 
 use crate::exports::sunbird::plugin::rewrite_handler::Verdict;
-use crate::host::{say_once, sleep_until};
+use crate::host::say_once;
 use crate::json::{flag, items, text, unsigned};
 use crate::links::{
     self, Access, Linked, ListMode, MessageLink, Overwrite, Picture, Place, allowed, can_read,
     discord_media, embeds_json, frame_json, message_links, plain,
 };
 use crate::sunbird::plugin::discord::{Interceptor, Method, Route, get, observe};
-use crate::sunbird::plugin::entities::Body;
+use crate::sunbird::plugin::entities::{Body, Message};
 use crate::sunbird::plugin::gateway::{Filter, GatewayError, Payload, Subscription};
-use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
+use crate::sunbird::plugin::host::{current_user, defer, sleep};
 use crate::sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
 use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
-use crate::sunbird::plugin::ui::{Decorator, Piece, Rendered, decorate};
-use crate::{Hook, Toggle, fields, is_on, replies};
+use crate::sunbird::plugin::ui::{Decorator, Piece, Rendered, current_place, decorate};
+use crate::{Hook, Toggle, fields, is_on, people, replies};
 use sunbird_sdk::{Api, Event};
 
-const GAP_MS: u64 = 1_000;
+const FIRST: &str = "#first";
 const HISTORY_MS: u32 = 500;
 const SAVED_MS: u32 = 5_000;
 const MOST_FOUND: usize = 500;
@@ -38,6 +38,8 @@ const ID_LIST: &str = "idList";
 const SMALL: &str = "automodEmbeds";
 const WHITELIST: &str = "whitelist";
 
+const CACHED: &str = "SELECT CAST(v AS TEXT) FROM messages WHERE k > ? AND k < ? \
+    ORDER BY k DESC LIMIT 100";
 const PLACE: &str = "SELECT CAST(c.v AS TEXT), CAST(p.v AS TEXT), \
     json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'), \
     json_extract(CAST(g.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.roles'), \
@@ -62,6 +64,12 @@ pub enum Want {
     Tip,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    Nobody,
+    Discord,
+}
+
 impl Want {
     fn is_on(self) -> bool {
         is_on(match self {
@@ -73,6 +81,7 @@ impl Want {
 }
 
 pub struct Original {
+    pub author: Option<u64>,
     pub linked: Linked,
     pub names: Vec<(u64, String)>,
     pub quote: Option<String>,
@@ -87,7 +96,7 @@ struct Shown {
     links: Vec<MessageLink>,
     own: Vec<String>,
     suppressed: bool,
-    previewed: bool,
+    sent: Option<u64>,
 }
 
 struct Found {
@@ -101,6 +110,7 @@ struct Job {
     holder: u64,
     history: bool,
     want: Want,
+    ask: Ask,
 }
 
 #[derive(Default)]
@@ -114,7 +124,7 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     static WATCH: RefCell<Option<Hooks>> = const { RefCell::new(None) };
-    static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
+    static FAILED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     static ROWS: RefCell<Option<Decorator>> = const { RefCell::new(None) };
     static BUSY: Flag<bool> = const { Flag::new(false) };
     static LOADING: Flag<Option<MessageLink>> = const { Flag::new(None) };
@@ -164,7 +174,7 @@ pub fn sync() {
     if !Want::Preview.is_on() {
         take_back();
     }
-    if Want::Preview.is_on() || Want::Tip.is_on() {
+    if Want::Preview.is_on() || watches_replies() {
         let held = ROWS.with_borrow(Option::is_some);
         if !held {
             match decorate(Hook::Row.into(), "message-embed", 0) {
@@ -198,10 +208,9 @@ fn draws_row(original: &Original) -> bool {
 pub fn tip_is_loading(id: u64) -> bool {
     LOADING.get().is_some_and(|link| link.message == id)
         || STATE.with_borrow(|state| {
-            state
-                .waiting
-                .iter()
-                .any(|job| job.want == Want::Tip && job.link.message == id)
+            state.waiting.iter().any(|job| {
+                job.want == Want::Tip && job.ask == Ask::Discord && job.link.message == id
+            })
         })
 }
 
@@ -216,11 +225,18 @@ pub fn render_row(id: u64) -> Option<Rendered> {
         state
             .found
             .iter()
-            .find(|found| found.link.message == id)
+            .find(|found| {
+                found.link.message == id
+                    && !people::left_out(found.original.author)
+                    && state.may_show(found)
+            })
             .and_then(|found| found.original.row.clone())
     });
-    let text = text.or_else(|| replies::row(id))?;
-    Some(rendered(text))
+    let text = text.or_else(|| replies::row(id));
+    if text.is_none() && !replies::is_left_out(id) {
+        replies::pointed(id);
+    }
+    text.map(rendered)
 }
 
 pub fn rendered(text: String) -> Rendered {
@@ -242,7 +258,7 @@ fn hooks() -> Result<Hooks, String> {
         (Hook::Delete, Event::MessageDelete),
     ]
     .into_iter()
-    .map(|(hook, event)| intercept(hook.into(), event.name(), all))
+    .map(|(hook, event)| intercept(hook.into(), &in_front(event.name()), all))
     .collect::<Result<Vec<_>, _>>()
     .map_err(
         |_| "this Discord version does not hand out messages, so links and replies stay as they are",
@@ -274,6 +290,14 @@ fn listed(link: &MessageLink, author: u64) -> bool {
 }
 
 impl State {
+    fn may_show(&self, found: &Found) -> bool {
+        !found.place.age_restricted
+            || replies::is_near(found.link.message)
+            || self.shown.iter().any(|shown| {
+                shown.channel == found.link.channel && shown.links.contains(&found.link)
+            })
+    }
+
     fn found(&self, link: &MessageLink) -> Option<&Found> {
         self.found.iter().find(|found| found.link == *link)
     }
@@ -295,7 +319,6 @@ impl State {
             (Some(content), _) => message_links(content)
                 .into_iter()
                 .filter(|link| (link.channel, link.message) != (channel, id))
-                .filter(|link| listed(link, author))
                 .collect::<Vec<_>>(),
             (None, Some(old)) => old.links.clone(),
             (None, None) => return None,
@@ -329,7 +352,7 @@ impl State {
             links,
             own,
             suppressed,
-            previewed: old.is_some_and(|old| old.previewed),
+            sent: old.and_then(|old| old.sent),
         });
         Some(id)
     }
@@ -341,8 +364,10 @@ impl State {
         let ours = shown
             .links
             .iter()
+            .filter(|link| listed(link, shown.author))
             .filter_map(|link| self.found(link))
             .filter(|found| !found.place.age_restricted || found.link.channel == shown.channel)
+            .filter(|found| !people::left_out(found.original.author))
             .flat_map(|found| {
                 if draws_row(&found.original) {
                     vec![frame_json(&found.link, &found.place)]
@@ -368,8 +393,8 @@ impl State {
         let mut missing = shown
             .links
             .iter()
-            .filter(|link| self.found(link).is_none())
-            .filter(|link| !PACER.with_borrow(|pacer| pacer.is_failed(key(link))))
+            .filter(|link| listed(link, shown.author) && self.found(link).is_none())
+            .filter(|link| !is_failed(link))
             .filter(|link| {
                 !self
                     .waiting
@@ -390,6 +415,7 @@ impl State {
                 holder,
                 history,
                 want: Want::Preview,
+                ask: Ask::Discord,
             };
             if history {
                 self.waiting.push_back(job);
@@ -404,7 +430,20 @@ impl State {
         let at = self.shown.iter().position(|shown| shown.id == id)?;
         let embeds = self.embeds(&self.shown[at])?;
         let shown = &mut self.shown[at];
-        shown.previewed = true;
+        shown.sent = Some(hashed(&embeds));
+        Some(preview(shown, &embeds))
+    }
+
+    fn outdated(&mut self, id: u64) -> Option<String> {
+        let at = self.shown.iter().position(|shown| shown.id == id)?;
+        let embeds = self.embeds(&self.shown[at]);
+        let shown = &mut self.shown[at];
+        let sent = embeds.as_deref().map(hashed);
+        if sent == shown.sent || shown.suppressed {
+            return None;
+        }
+        shown.sent = sent;
+        let embeds = embeds.unwrap_or_else(|| shown.bare());
         Some(preview(shown, &embeds))
     }
 }
@@ -418,28 +457,48 @@ fn preview(shown: &Shown, embeds: &str) -> String {
     partial(shown.id, shown.channel, shown.guild, "embeds", embeds)
 }
 
-fn key(link: &MessageLink) -> u64 {
+impl Shown {
+    fn bare(&self) -> String {
+        format!("[{}]", self.own.join(","))
+    }
+}
+
+fn hashed(value: &(impl Hash + ?Sized)) -> u64 {
     let mut hasher = DefaultHasher::new();
-    link.hash(&mut hasher);
+    value.hash(&mut hasher);
     hasher.finish()
 }
 
-pub fn queue(link: MessageLink, want: Want) -> bool {
-    if PACER.with_borrow(|pacer| pacer.is_failed(key(&link))) {
+fn key(link: &MessageLink) -> u64 {
+    hashed(link)
+}
+
+pub fn queue(link: MessageLink, want: Want, ask: Ask) -> bool {
+    if is_failed(&link) {
         if want == Want::Reply && STATE.with_borrow(|state| state.gone.contains(&link.message)) {
             replies::gone(&link);
         }
         return false;
     }
     STATE.with_borrow_mut(|state| {
-        let known = |job: &Job| job.link == link && job.want == want;
-        if !state.waiting.iter().any(known) && state.waiting.len() < MOST_WAITING {
-            state.waiting.push_back(Job {
-                link,
-                holder: 0,
-                history: false,
-                want,
-            });
+        let known = |job: &Job| job.link == link && job.want == want && job.ask == ask;
+        if state.waiting.iter().any(known) {
+            return;
+        }
+        let job = Job {
+            link,
+            holder: 0,
+            history: false,
+            want,
+            ask,
+        };
+        if ask == Ask::Discord {
+            if state.waiting.len() >= MOST_WAITING {
+                state.waiting.pop_back();
+            }
+            state.waiting.push_front(job);
+        } else if state.waiting.len() < MOST_WAITING {
+            state.waiting.push_back(job);
         }
     });
     true
@@ -489,7 +548,7 @@ pub fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
     {
         STATE.with_borrow_mut(|state| {
             if let Some(shown) = state.shown.back_mut() {
-                shown.previewed = true;
+                shown.sent = Some(hashed(&embeds));
             }
         });
         added();
@@ -511,7 +570,7 @@ fn deliver(id: u64, last: bool) {
     let Some(update) = STATE.with_borrow_mut(|state| state.update(id)) else {
         return;
     };
-    match enqueue(Event::MessageUpdate.name(), &update) {
+    match enqueue(&in_front(Event::MessageUpdate.name()), &update) {
         Ok(()) => added(),
         Err(GatewayError::Refused) if !last => defer(Hook::Again.into(), id),
         Err(err) => write(
@@ -532,16 +591,65 @@ pub async fn history(channel: Option<u64>, status: u16, body: &Body) {
     if status != 200 {
         return;
     }
+    let messages = body
+        .messages()
+        .iter()
+        .filter(|message| {
+            watches_replies()
+                || message
+                    .content()
+                    .is_some_and(|content| content.contains("/channels/"))
+        })
+        .map(Message::json)
+        .collect::<Vec<_>>();
     if watches_replies() {
-        let load = body
-            .messages()
+        let load = messages
             .iter()
-            .filter(|message| replies::note(&message.json()))
+            .filter(|message| replies::note(message))
             .count();
         if load > 0 {
             defer(Hook::Load.into(), 0);
         }
     }
+    preview_page(channel, &messages).await;
+}
+
+pub async fn catch_up() {
+    if !Want::Preview.is_on() && !watches_replies() {
+        return;
+    }
+    replies::point_again();
+    let Some(channel) = current_place().channel else {
+        return;
+    };
+    let user = current_user();
+    let range = [':', ';'].map(|end| format!("{channel:020}{end}")).to_vec();
+    let rows = match sql(CACHED.to_owned(), range).await {
+        Ok(found) => found.rows,
+        Err(err) => {
+            write(
+                Level::Info,
+                &format!("message links: the open channel is not read ({err:?})"),
+            );
+            return;
+        }
+    };
+    if current_user() != user {
+        return;
+    }
+    let messages = rows
+        .iter()
+        .filter_map(|row| cell(row, 0))
+        .collect::<Vec<_>>();
+    if watches_replies() {
+        for message in &messages {
+            replies::remember(message);
+        }
+    }
+    preview_page(Some(channel), &messages).await;
+}
+
+async fn preview_page(channel: Option<u64>, messages: &[Json]) {
     if !Want::Preview.is_on() {
         return;
     }
@@ -549,14 +657,9 @@ pub async fn history(channel: Option<u64>, status: u16, body: &Body) {
         state
             .waiting
             .retain(|job| !job.history || Some(job.holder) == channel);
-        body.messages()
+        messages
             .iter()
-            .filter(|message| {
-                message
-                    .content()
-                    .is_some_and(|content| content.contains("/channels/"))
-            })
-            .filter_map(|message| state.note(&message.json()))
+            .filter_map(|message| state.note(message))
             .collect::<Vec<_>>()
     });
     if ids.is_empty() {
@@ -574,19 +677,51 @@ pub async fn history(channel: Option<u64>, status: u16, body: &Body) {
     load().await;
 }
 
+fn is_failed(link: &MessageLink) -> bool {
+    FAILED.with_borrow(|failed| failed.contains(&key(link)))
+}
+
+fn failed(link: &MessageLink) {
+    FAILED.with_borrow_mut(|failed| failed.insert(key(link)));
+}
+
+impl Job {
+    fn is_pointed_at(&self) -> bool {
+        self.want != Want::Preview && self.ask == Ask::Discord
+    }
+}
+
+impl State {
+    fn next(&mut self) -> Option<Job> {
+        self.waiting.pop_front()
+    }
+
+    fn pointed_at(&mut self) -> Option<Job> {
+        let at = self.waiting.iter().position(Job::is_pointed_at)?;
+        self.waiting.remove(at)
+    }
+}
+
 pub async fn load() {
     if BUSY.replace(true) {
+        work(State::pointed_at).await;
         return;
     }
+    work(State::next).await;
+    stop_loading();
+    BUSY.set(false);
+}
+
+async fn work(next: fn(&mut State) -> Option<Job>) {
     let mut refused = 0;
-    while let Some(job) = STATE.with_borrow_mut(|state| state.waiting.pop_front()) {
+    while let Some(job) = STATE.with_borrow_mut(next) {
         stop_loading();
         if !job.want.is_on() {
             continue;
         }
         let link = job.link;
-        LOADING.set((job.want == Want::Tip).then_some(link));
-        if PACER.with_borrow(|pacer| pacer.is_failed(key(&link))) {
+        LOADING.set((job.want == Want::Tip && job.ask == Ask::Discord).then_some(link));
+        if is_failed(&link) {
             continue;
         }
         if STATE.with_borrow(|state| state.found(&link).is_none()) {
@@ -600,12 +735,16 @@ pub async fn load() {
             };
             let original = match stored(&link).await {
                 Some(original) => Asked::Found(Box::new(original)),
-                None => ask(&link, user, job.want).await,
+                None if job.ask == Ask::Nobody => continue,
+                None => ask(&job, user).await,
             };
             match original {
                 Asked::Found(original) if current_user() == user => {
                     refused = 0;
                     STATE.with_borrow_mut(|state| {
+                        if state.found(&link).is_some() {
+                            return;
+                        }
                         if state.found.len() >= MOST_FOUND {
                             state.found.pop_front();
                         }
@@ -660,8 +799,6 @@ pub async fn load() {
             deliver(id, false);
         }
     }
-    stop_loading();
-    BUSY.set(false);
 }
 
 enum Asked {
@@ -671,63 +808,50 @@ enum Asked {
     Wait,
 }
 
-async fn ask(link: &MessageLink, user: Option<u64>, want: Want) -> Asked {
-    let Some(start) = PACER.with_borrow_mut(|pacer| pacer.next(now())) else {
-        return Asked::Nothing;
-    };
-    sleep_until(start).await;
-    if !want.is_on() || current_user() != user {
-        PACER.with_borrow_mut(|pacer| pacer.done(now()));
+async fn ask(job: &Job, user: Option<u64>) -> Asked {
+    let link = &job.link;
+    if !job.want.is_on() || current_user() != user {
         return Asked::Nothing;
     }
     say_once(
         Level::Info,
         "message links: asked Discord for a linked message, told once",
     );
+    let first = if job.is_pointed_at() { FIRST } else { "" };
     let answer = get(format!(
-        "/channels/{}/messages?around={}&limit=1",
+        "/channels/{}/messages?around={}&limit=1{first}",
         link.channel, link.message
     ))
     .await;
-    PACER.with_borrow_mut(|pacer| {
-        let at = now();
-        pacer.done(at);
-        let Ok(response) = answer else {
-            return Asked::Nothing;
-        };
-        let body = Json::parse(&response.body);
-        match response.status {
-            200 => {
-                let near = body.map_or_default(|body| body.items());
-                let linked = near
-                    .iter()
-                    .find(|message| unsigned(message, "id") == Some(link.message));
-                if let Some(original) = linked.and_then(original) {
-                    return Asked::Found(Box::new(original));
-                }
-                pacer.failed(key(link));
-                if linked.is_some() || near.is_empty() {
-                    Asked::Nothing
-                } else {
-                    Asked::Gone
-                }
+    let Ok(response) = answer else {
+        return Asked::Nothing;
+    };
+    match response.status {
+        200 => {
+            let near = Json::parse(&response.body).map_or_default(|body| body.items());
+            let linked = near
+                .iter()
+                .find(|message| unsigned(message, "id") == Some(link.message));
+            if let Some(original) = linked.and_then(original) {
+                return Asked::Found(Box::new(original));
             }
-            429 => {
-                let pause = retry_after_ms(body.and_then(|body| body.get("retry_after")?.number()));
-                pacer.pause_until(at.saturating_add(pause));
-                write(
-                    Level::Warn,
-                    &format!("message links: Discord asked to wait {pause} ms"),
-                );
-                Asked::Wait
-            }
-            400..500 => {
-                pacer.failed(key(link));
+            failed(link);
+            if linked.is_some() || near.is_empty() {
                 Asked::Nothing
+            } else {
+                Asked::Gone
             }
-            _ => Asked::Nothing,
         }
-    })
+        429 => {
+            write(Level::Warn, "message links: Discord asked to wait");
+            Asked::Wait
+        }
+        400..500 => {
+            failed(link);
+            Asked::Nothing
+        }
+        _ => Asked::Nothing,
+    }
 }
 
 async fn stored(link: &MessageLink) -> Option<Original> {
@@ -897,6 +1021,9 @@ fn avatar(author: &Json) -> Option<String> {
 
 fn original(message: &Json) -> Option<Original> {
     Some(Original {
+        author: message
+            .get("author")
+            .and_then(|author| unsigned(&author, "id")),
         linked: linked(message)?,
         names: if Want::Tip.is_on() {
             replies::names(message)
@@ -949,15 +1076,47 @@ pub fn forget() {
     STATE.take();
 }
 
+#[must_use]
+pub fn is_setting(key: &str) -> bool {
+    [SMALL, LIST_MODE, ID_LIST].contains(&key)
+}
+
+pub async fn refresh() {
+    if !Want::Preview.is_on() {
+        return;
+    }
+    let here = current_place().channel;
+    let updates = STATE.with_borrow_mut(|state| {
+        state.waiting.retain(|job| job.want != Want::Preview);
+        let all = state
+            .shown
+            .iter()
+            .map(|shown| (shown.id, Some(shown.channel) == here))
+            .collect::<Vec<_>>();
+        let mut updates = Vec::new();
+        for (id, on_screen) in all {
+            if on_screen {
+                state.wait_for(id, true);
+            }
+            updates.extend(state.outdated(id));
+        }
+        updates
+    });
+    for update in updates {
+        let _ = enqueue(&in_front(Event::MessageUpdate.name()), &update);
+    }
+    load().await;
+}
+
 fn take_back() {
     let shown = STATE.with_borrow_mut(|state| {
         state.waiting.retain(|job| job.want != Want::Preview);
         std::mem::take(&mut state.shown)
     });
-    for shown in shown.iter().filter(|shown| shown.previewed) {
+    for shown in shown.iter().filter(|shown| shown.sent.is_some()) {
         let _ = enqueue(
-            Event::MessageUpdate.name(),
-            &preview(shown, &format!("[{}]", shown.own.join(","))),
+            &in_front(Event::MessageUpdate.name()),
+            &preview(shown, &shown.bare()),
         );
     }
 }

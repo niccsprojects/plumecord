@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-const ADMINISTRATOR: u64 = 1 << 3;
+use plumecord_sdk::{ADMINISTRATOR, Overwrite, channel_permissions};
+
 const KICK_MEMBERS: u64 = 1 << 1;
 const BAN_MEMBERS: u64 = 1 << 2;
 const MANAGE_CHANNELS: u64 = 1 << 4;
@@ -59,14 +60,6 @@ impl Tag {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Overwrite {
-    pub id: u64,
-    pub member: bool,
-    pub allow: u64,
-    pub deny: u64,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Server {
     pub owner: Option<u64>,
@@ -90,23 +83,7 @@ impl Server {
             .chain([&guild])
             .filter_map(|role| self.roles.get(role))
             .fold(0, |all, permissions| all | permissions);
-        if base & ADMINISTRATOR != 0 {
-            return u64::MAX;
-        }
-        let apply = |permissions: u64, applies: &dyn Fn(&Overwrite) -> bool| {
-            let (allow, deny) = overwrites
-                .iter()
-                .filter(|overwrite| applies(overwrite))
-                .fold((0, 0), |(allow, deny), overwrite| {
-                    (allow | overwrite.allow, deny | overwrite.deny)
-                });
-            permissions & !deny | allow
-        };
-        let permissions = apply(base, &|found| !found.member && found.id == guild);
-        let permissions = apply(permissions, &|found| {
-            !found.member && found.id != guild && roles.contains(&found.id)
-        });
-        apply(permissions, &|found| found.member && found.id == user)
+        channel_permissions(base, guild, user, roles, overwrites)
     }
 }
 

@@ -37,9 +37,9 @@ Discord decides who gets it. For now that's people with full Nitro (not Basic or
 1. Click the button. If your browser holds the file back, open its list of downloads and choose to keep the file. In Edge that's the three dots, **Keep**, **Show more** and **Keep anyway**
 2. Open `Plumecord-Setup.exe`. If a blue Windows window says it protected your PC, click **More info**, the small link in the text, and then **Run anyway** ([why, with a picture](#windows-warning))
 3. Read the note in the setup and click **Install**. Discord opens with Plumecord, the first start can take a minute
-4. In the welcome window click **Open Plumecord Settings** or **Pick features**, open a group and turn on what you like. If you used Vencord or Equicord on this PC, you can bring your setup over instead
+4. In the welcome window click **Pick Features** and turn on what you like. If you used Vencord or Equicord on this PC, you can bring your setup over instead
 
-The green **Code** button at the top of this page only gives you the source code.
+The green **Code** button at the top of this page only gives you the source code. GitHub builds the setup from exactly that code, and you can [check it yourself](SECURITY.md#how-releases-are-signed).
 
 Updates install by themselves. Right now Plumecord runs on 64-bit Windows 10 and 11. Support for everything Sunbird runs on is planned, so Linux, macOS, Android, iOS and Windows on Arm too.
 
@@ -74,7 +74,7 @@ Most features started as plugins for [Vencord](https://github.com/Vendicated/Ven
 
 Plumecord keeps the messages others delete or edit, puts your own themes and wallpapers into Discord (also videos and Wallpaper Engine items), hides that you're typing and translates messages. X, Instagram and TikTok links you send get working previews again. You find everything in Discord's settings under Plumecord Settings, and almost all of it is off until you turn it on.
 
-In Discord the features sit in other groups than in the lists here. Type a feature's name into the search on the Features page, and it shows the group the feature is in. Names of Vencord plugins work too.
+In Discord the features sit in other groups than in the lists here. Type a feature's name into the search on the Features page, and it comes up with its switch. Names of Vencord plugins work too.
 
 <p align="center"><img src=".github/images/features.png" alt="The page of one feature group, each feature with its own switch" width="800"></p>
 
@@ -295,7 +295,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 ## Coming from Vencord
 
 > [!TIP]
-> Plumecord can take over your settings from Vencord, Equicord, Vesktop and Equibop. It shows you a list first, you can undo it under **General**, and your old files stay as they are.
+> Plumecord can take over your settings from Vencord, Equicord, Vesktop and Equibop. It shows you a list first, says when everything is there, and **Go Back** under General undoes it. Your old files stay as they are.
 
 Vencord themes and QuickCSS don't work in the new app.
 
@@ -358,7 +358,7 @@ These are on from the start, and each one can be turned off in Plumecord Setting
 | Discord opens with Plumecord when you sign in to Windows | General, Start when you sign in |
 | A small helper keeps running and restarts Discord with Plumecord if it opens without it | General, Always start Discord with Plumecord |
 | Discord's own updates wait until Plumecord supports the new version | Updates, Wait with Discord updates |
-| Plumecord looks for its own signed updates | General, Update Plumecord automatically |
+| Plumecord looks for its own signed updates | Updates, Update Plumecord automatically |
 | Plumecord has an icon in the system tray | General, Tray icon |
 | The taskbar badge counts only the account you have open | Notifications & Pings, Open account badge |
 
@@ -376,8 +376,8 @@ Plumecord goes into `%LOCALAPPDATA%\Plumecord`, with shortcuts in the Start menu
 
 <br>
 
-1. Open Windows Settings, then Installed apps, and uninstall Plumecord. Let it close Discord if it asks
-2. It asks whether to keep your settings, plugins and themes. **No** deletes them. **Yes** also keeps the messages Message Logger saved and your saved logins
+1. Press **Installed Apps** in Plumecord Settings, General, or open Windows Settings, then Installed apps. Uninstall Plumecord there
+2. **Keep My Settings** leaves your settings, plugins, themes, the messages Message Logger saved and your saved logins for a later install. **Delete Everything** deletes them. Discord closes for this if it's open
 3. Unpin Plumecord from the taskbar if you pinned it
 
 Discord, your login and Discord's own data stay. The uninstaller can't delete itself, so a copy named `plumecord-uninstall-*.exe` stays in `%TEMP%`, and you can delete it.

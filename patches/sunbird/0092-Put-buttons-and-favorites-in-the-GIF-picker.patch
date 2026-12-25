@@ -1,0 +1,892 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Put buttons and favorites in the GIF picker
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gif_picker.rs |  41 ++-
+ crates/runtime-desktop/src/gif_start.rs  | 207 +++++++++++++++
+ crates/runtime-desktop/src/holds.rs      |   4 +
+ crates/runtime-desktop/src/lib.rs        |   4 +
+ crates/sigs/src/locate.rs                |  18 ++
+ crates/sigs/src/locate/gif_picker.rs     |  80 ++++--
+ crates/sigs/src/locate/gif_start.rs      | 319 +++++++++++++++++++++++
+ crates/sigs/src/located.rs               |  15 ++
+ 8 files changed, 664 insertions(+), 24 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/gif_start.rs
+ create mode 100644 crates/sigs/src/locate/gif_start.rs
+
+diff --git a/crates/runtime-desktop/src/gif_picker.rs b/crates/runtime-desktop/src/gif_picker.rs
+index 22e5f356..1aa45b2c 100644
+--- a/crates/runtime-desktop/src/gif_picker.rs
++++ b/crates/runtime-desktop/src/gif_picker.rs
+@@ -125,6 +125,20 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       }
+    }
+    // Call-site hooks only rewrite x86 calls, and arm64 keeps the bar hook.
++   if let Some(site) = found.refreshed.filter(|_| crate::X86_CODE) {
++      // SAFETY: as the header row below.
++      if let Some(orig) = unsafe {
++         crate::hook_call::<ChildFn>(
++            image,
++            site,
++            refreshed as *const () as usize,
++            "gif refreshed picker row",
++         )
++      } {
++         let _ = REFRESHED_CHILD.set(orig);
++         log::info!("gif picker: hooked the refreshed header row @ {site:#x}");
++      }
++   }
+    if let Some(site) = found.header_row.filter(|_| crate::X86_CODE) {
+       // SAFETY: runs from `prepare` before Discord's threads, and `row` takes
+       // `Div::child`'s return slot, parent and child.
+@@ -245,6 +259,7 @@ fn hook_search(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, rende
+       ) else {
+          return;
+       };
++      let _ = SEARCH.set(search);
+       let Some(changed) = crate::hook::<QueryChangedFn>(
+          image,
+          found.query_changed,
+@@ -253,6 +268,7 @@ fn hook_search(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, rende
+       ) else {
+          return;
+       };
++      let _ = QUERY_CHANGED.set(changed);
+       let Some(spawn) = crate::hook_sret::<SpawnFn>(
+          image,
+          found.spawn,
+@@ -261,11 +277,7 @@ fn hook_search(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, rende
+       ) else {
+          return;
+       };
+-      let _ = (
+-         SEARCH.set(search),
+-         QUERY_CHANGED.set(changed),
+-         SPAWN.set(spawn),
+-      );
++      let _ = SPAWN.set(spawn);
+       if let Some(orig) = crate::hook_sret::<RenderFn>(
+          image,
+          render,
+@@ -424,6 +436,23 @@ unsafe extern "C" fn row(out: *mut RawDiv, header: *mut RawDiv, child: *mut RawD
+    unsafe { orig(out, header, child) }
+ }
+ 
++static REFRESHED_CHILD: OnceLock<ChildFn> = OnceLock::new();
++
++unsafe extern "C" fn refreshed(
++   out: *mut RawDiv,
++   header: *mut RawDiv,
++   child: *mut RawDiv,
++) -> *mut RawDiv {
++   let orig = *REFRESHED_CHILD
++      .get()
++      .expect("the detour only runs once REFRESHED_CHILD is set");
++   if !child.is_null() {
++      let _ = panic::catch_unwind(AssertUnwindSafe(|| join(child)));
++   }
++   // SAFETY: the call's own arguments.
++   unsafe { orig(out, header, child) }
++}
++
+ #[cfg(windows)]
+ type NodeChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+ #[cfg(windows)]
+@@ -506,7 +535,7 @@ pub fn buttons_ready() -> bool {
+    if NODE_CHILD.get().is_some() {
+       return true;
+    }
+-   SEARCH_BAR.get().is_some() || ROW_CHILD.get().is_some()
++   SEARCH_BAR.get().is_some() || ROW_CHILD.get().is_some() || REFRESHED_CHILD.get().is_some()
+ }
+ 
+ /// Adds or replaces the button with `button.id` and redraws when that changes
+diff --git a/crates/runtime-desktop/src/gif_start.rs b/crates/runtime-desktop/src/gif_start.rs
+new file mode 100644
+index 00000000..59e27742
+--- /dev/null
++++ b/crates/runtime-desktop/src/gif_start.rs
+@@ -0,0 +1,207 @@
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::gif_start::{
++   GifStart,
++   OlderStart,
++   TabStart,
++};
++
++use crate::told::Told;
++
++type TabFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
++type LoadFn = unsafe extern "C" fn(*mut u8, *mut [usize; 4], usize);
++type OlderFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
++
++const OPENED: u64 = 0;
++const OTHER: u64 = 1;
++
++static TAB: OnceLock<(TabFn, LoadFn, TabStart)> = OnceLock::new();
++static OLDER: OnceLock<(OlderFn, OlderStart)> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static TOLD: Told = Told::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::GIF_TAB.get(ix) {
++      // SAFETY: the detour takes the constructor's four arguments, checked
++      // against its code, the return slot first.
++      Ok(found) => {
++         if let Some(orig) = unsafe {
++            crate::hook::<TabFn>(
++               image,
++               found.start.build,
++               tab as *const () as usize,
++               "gif favorites: hook failed",
++            )
++         } {
++            // SAFETY: the locator checked the load's three arguments against
++            // Discord's own calls.
++            let load = unsafe { std::mem::transmute::<usize, LoadFn>(found.load) };
++            let _ = TAB.set((orig, load, found));
++            log::info!("gif favorites: hooked the GIF tab");
++         }
++      },
++      Err(err) => log::warn!("gif favorites: {err}, the GIF picker opens as always"),
++   }
++   match crate::located::GIF_OLDER.get(ix) {
++      // SAFETY: as above, with five arguments.
++      Ok(found) => {
++         if let Some(orig) = unsafe {
++            crate::hook::<OlderFn>(
++               image,
++               found.start.build,
++               older as *const () as usize,
++               "gif favorites: hook of the older picker failed",
++            )
++         } {
++            let _ = OLDER.set((orig, found));
++         }
++      },
++      Err(err) => log::info!("gif favorites: {err}, the older picker opens as always"),
++   }
++}
++
++pub fn ready() -> bool {
++   TAB.get().is_some()
++}
++
++pub fn enable(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      TOLD.forget();
++   }
++}
++
++/// # Safety
++///
++/// `picker` is a finished one that nobody else has yet, laid out as `start`
++/// says.
++unsafe fn favorites_first(picker: *mut u8, start: &GifStart) -> bool {
++   // SAFETY: the locator found the byte inside the picker.
++   let view = unsafe { &mut *picker.add(start.view) };
++   let front = *view == start.front;
++   if front {
++      *view = start.favorites;
++   }
++   if TOLD.first(if front { OPENED } else { OTHER }) {
++      log::info!("gif favorites: a picker opened, on favorites {front}");
++   }
++   front
++}
++
++/// # Safety
++///
++/// As [`favorites_first`], and `load` and `cx` are what [`TabStart`] says.
++unsafe fn tab_first(picker: *mut u8, start: &GifStart, load: LoadFn, cx: usize) {
++   // SAFETY: the caller's contract. An empty `String` owns nothing, so the load
++   // may keep it, and with the flag off it reports no search.
++   unsafe {
++      if favorites_first(picker, start) {
++         load(picker, &mut [0, 1, 0, 0], cx);
++      }
++   }
++}
++
++unsafe extern "C" fn tab(out: *mut u8, a1: usize, a2: usize, a3: usize) -> *mut u8 {
++   let (orig, load, found) = TAB.wait();
++   // SAFETY: the call's own arguments.
++   let out = unsafe { orig(out, a1, a2, a3) };
++   if ON.load(Ordering::Acquire) && !out.is_null() {
++      // SAFETY: the constructor returned the caller's slot, filled.
++      unsafe { tab_first(out, &found.start, *load, a3) };
++   }
++   out
++}
++
++/// # Safety
++///
++/// As [`favorites_first`].
++unsafe fn older_first(picker: *mut u8, found: &OlderStart) {
++   // SAFETY: the locator found both fields inside the picker.
++   unsafe {
++      if picker.add(found.shared).cast::<usize>().read_unaligned() == 0
++         && favorites_first(picker, &found.start)
++      {
++         picker.add(found.kind).write(1);
++      }
++   }
++}
++
++unsafe extern "C" fn older(out: *mut u8, a1: usize, a2: usize, a3: usize, a4: usize) -> *mut u8 {
++   let (orig, found) = OLDER.wait();
++   // SAFETY: the call's own arguments.
++   let out = unsafe { orig(out, a1, a2, a3, a4) };
++   if ON.load(Ordering::Acquire) && !out.is_null() {
++      // SAFETY: the constructor returned the caller's slot, filled.
++      unsafe { older_first(out, found) };
++   }
++   out
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const TAB: GifStart = GifStart {
++      build:     0,
++      view:      0x30,
++      front:     0xFF,
++      favorites: 1,
++   };
++   const OLDER: OlderStart = OlderStart {
++      start:  GifStart {
++         build:     0,
++         view:      0x31,
++         front:     0,
++         favorites: 4,
++      },
++      kind:   0x32,
++      shared: 0x20,
++   };
++
++   #[test]
++   fn only_a_front_page_becomes_the_favorites() {
++      for (before, after) in [(0xFF, 1), (0, 0), (4, 4), (5, 5)] {
++         let mut picker = [7_u8; 0x40];
++         picker[0x30] = before;
++         assert_eq!(
++            unsafe { favorites_first(picker.as_mut_ptr(), &TAB) },
++            before == 0xFF
++         );
++         assert_eq!(picker[0x30], after);
++         picker[0x30] = 7;
++         assert_eq!(picker, [7; 0x40]);
++      }
++   }
++
++   #[test]
++   fn every_picker_that_opens_on_the_favorites_loads_them() {
++      static LOADED: std::sync::Mutex<Vec<(u8, [usize; 4], usize)>> =
++         std::sync::Mutex::new(Vec::new());
++      unsafe extern "C" fn load(picker: *mut u8, text: *mut [usize; 4], cx: usize) {
++         let seen = unsafe { (*picker.add(TAB.view), *text, cx) };
++         LOADED.lock().unwrap().push(seen);
++      }
++      for before in [0xFF, 0, 1, 4, 0xFF] {
++         let mut picker = [before; 0x40];
++         unsafe { tab_first(picker.as_mut_ptr(), &TAB, load, 9) };
++      }
++      assert_eq!(*LOADED.lock().unwrap(), [(1, [0, 1, 0, 0], 9); 2]);
++   }
++
++   #[test]
++   fn the_older_picker_names_the_kind_and_stays_where_another_draws() {
++      let mut picker = [0_u8; 0x40];
++      unsafe { older_first(picker.as_mut_ptr(), &OLDER) };
++      assert_eq!((picker[0x31], picker[0x32]), (4, 1));
++      let mut picker = [0_u8; 0x40];
++      picker[0x20] = 1;
++      unsafe { older_first(picker.as_mut_ptr(), &OLDER) };
++      assert_eq!((picker[0x31], picker[0x32]), (0, 0));
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 0c5d9bd6..a3d18aa3 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -570,6 +570,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::TypingMyself => crate::typing_line::ready_for_myself(),
+       #[cfg(windows)]
++      Hold::GifFavoritesFirst => crate::gif_start::ready(),
++      #[cfg(windows)]
+       Hold::WholeRelativeTimes => crate::reading::times_ready(),
+       #[cfg(windows)]
+       Hold::MessageTimes(_) => crate::message_clock::ready(),
+@@ -853,6 +855,8 @@ fn apply(held: &[Held]) {
+       on(Hold::TypingMyself),
+    ]);
+    #[cfg(windows)]
++   crate::gif_start::enable(on(Hold::GifFavoritesFirst));
++   #[cfg(windows)]
+    crate::message_clock::set(held.iter().rev().find_map(|entry| {
+       if let Hold::MessageTimes(formats) = entry.hold { Some(formats) } else { None }
+    }));
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 2fe81bd6..a7577211 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -108,6 +108,8 @@ mod gif_menu;
+ #[cfg(any(x86_desktop, arm64_desktop))]
+ mod gif_paste;
+ mod gif_picker;
++#[cfg(windows)]
++mod gif_start;
+ mod gpui;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod gpui_shortcuts;
+@@ -810,6 +812,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("composer", || composer::install(&image, &ix));
+    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+    feature("gif_picker", || gif_picker::install(&image, &ix));
++   #[cfg(windows)]
++   feature("gif_start", || gif_start::install(&image, &ix));
+    feature("user_panel", || user_panel::install(&image, &ix));
+    #[cfg(windows)]
+    feature("voice_line", || voice_line::install(&image, &ix));
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 4fd6120b..22691d2d 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1008,6 +1008,24 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| gif_picker::gif_front_page(ix).and_then(|func| hookable(ix, func)),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "gif start",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let front = gif_picker::gif_front_page(ix)?;
++         let render = gif_picker::gif_picker(ix)?.render;
++         let search = gif_picker::gif_search(ix)?.search;
++         let tab = gif_start::gif_tab(ix, front)?;
++         let older = gif_start::older(ix, front, render, search)?;
++         hookable(ix, tab.start.build)?;
++         hookable(ix, older.start.build)?;
++         Ok(format!("{tab:x?} {older:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "gif search",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/gif_picker.rs b/crates/sigs/src/locate/gif_picker.rs
+index 41d2ca06..c9f4c4d9 100644
+--- a/crates/sigs/src/locate/gif_picker.rs
++++ b/crates/sigs/src/locate/gif_picker.rs
+@@ -39,6 +39,7 @@ pub struct GifPicker {
+    /// buttons go after the input. Found on builds that add the bar's children
+    /// in the render.
+    pub header_row: Option<usize>,
++   pub refreshed:  Option<usize>,
+    pub nodes:      Option<usize>,
+ }
+ 
+@@ -151,6 +152,39 @@ fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
+       .ok_or_else(|| "no GIF header row after the search bar".to_owned())
+ }
+ 
++fn refreshed_row(ix: &Index<'_>, render: &Func<'_>) -> Option<usize> {
++   let calls = render.calls();
++   let func = ix
++      .literal(b"gif-search")
++      .iter()
++      .find(|func| func.start != render.start && calls.contains(&func.start))
++      .cloned()?;
++   let load = input_load(ix, &func)?;
++   let steps = func.flat_steps();
++   let regs = regs_of(ix, &steps);
++   let (slot, arg) = (ix.isa.slot()?, ix.isa.slot_arg(1)?);
++   let load = steps.iter().position(|step| step.at == load)?;
++   let mut before = None;
++   for (at, step) in steps.iter().enumerate().skip(load) {
++      let Op::Call(callee) = step.op else {
++         continue;
++      };
++      if ix.call_sites(callee).len() < SHARED || imported(ix, callee) {
++         continue;
++      }
++      let regs = &regs[at];
++      let (Val::Stack(out), Val::Stack(child)) = (regs[usize::from(slot)], regs[usize::from(arg)])
++      else {
++         continue;
++      };
++      if before == Some((callee, child)) {
++         return Some(step.at);
++      }
++      before = Some((callee, out));
++   }
++   None
++}
++
+ fn node_row(ix: &Index<'_>) -> Option<usize> {
+    if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+       return None;
+@@ -379,6 +413,7 @@ pub fn gif_picker(ix: &Index<'_>) -> Found<GifPicker> {
+       render: render.start,
+       search_bar,
+       header_row,
++      refreshed: refreshed_row(ix, &render),
+       nodes: node_row(ix),
+    })
+ }
+@@ -410,11 +445,12 @@ pub fn gif_send(ix: &Index<'_>) -> Found<usize> {
+ ///
+ /// Discord keeps them for the session under the locale and media format
+ /// alone, and the read writes `u64::MAX` to `out` when nothing is cached. The
+-/// picker's constructor and `gif_shared` call it, the only client GIF op with
+-/// two callers that writes that miss.
++/// picker's constructor and `gif_shared` call it, and from 101989 the
++/// expression picker's GIF tab too, the only client GIF op with more than one
++/// caller that writes that miss.
+ pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
+    ix.source("client/src/ops/gif_picker.rs")
+-      .filter(|func| func.callers().iter().count() == 2 && writes_miss(ix, func))
++      .filter(|func| func.callers().iter().count() >= 2 && writes_miss(ix, func))
+       .one("GIF front page cache read")
+       .map(|func| func.start)
+ }
+@@ -429,10 +465,7 @@ fn writes_miss(ix: &Index<'_>, func: &Func<'_>) -> bool {
+          ..
+       } = step.op
+       {
+-         miss |= match value {
+-            crate::index::Value::Imm(imm) => imm == u64::MAX,
+-            crate::index::Value::Reg(reg) => regs[usize::from(reg)] == Val::Imm(u64::MAX),
+-         };
++         miss |= flow::imm_of(value, regs) == Some(u64::MAX);
+       }
+    });
+    miss
+@@ -455,8 +488,10 @@ pub struct GifSearch {
+ /// The picker's searches.
+ ///
+ /// The constructor reading the front page also runs the change handler, and
+-/// the handler and `search` are the only callers of a task builder that loads
+-/// the vtable of an async block in the picker's file.
++/// the handler and `search` call a task builder that loads the vtable of an
++/// async block in the picker's file. From 101989 the refreshed picker's render
++/// calls the builder too, and spawns blocks of its own where `search` does
++/// not.
+ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
+    let front = gif_front_page(ix)?;
+    let blocks = ix
+@@ -478,7 +513,7 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
+       func
+          .calls()
+          .into_iter()
+-         .filter_map(|callee| ix.function(callee).filter(|func| func.start == callee))
++         .filter_map(|callee| ix.func(callee).ok())
+          .collect::<Vec<_>>()
+    };
+    let mut found = BTreeSet::new();
+@@ -492,14 +527,23 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
+          let callers = spawn.callers();
+          let (changed, others): (Vec<_>, Vec<_>) = callers
+             .iter()
+-            .map(|func| func.start)
+-            .collect::<Vec<_>>();
+-         if let [a, b] = from[..]
+-            && near.contains(&a) != near.contains(&b)
+-            && spawns(&spawn)
+-         {
+-            let (query_changed, search) = if near.contains(&a) { (a, b) } else { (b, a) };
+-            found.insert((search, query_changed, spawn.start));
++            .partition(|func| near.iter().any(|near| near.start == func.start));
++         let search = match others[..] {
++            [search] => Some(search),
++            _ => {
++               let thin = others
++                  .iter()
++                  .copied()
++                  .filter(|func| !spawns(func))
++                  .collect::<Vec<_>>();
++               match thin[..] {
++                  [search] => Some(search),
++                  _ => None,
++               }
++            },
++         };
++         if let ([query_changed], Some(search)) = (&changed[..], search) {
++            found.insert((search.start, query_changed.start, spawn.start));
+          }
+       }
+    }
+diff --git a/crates/sigs/src/locate/gif_start.rs b/crates/sigs/src/locate/gif_start.rs
+new file mode 100644
+index 00000000..d84edcdc
+--- /dev/null
++++ b/crates/sigs/src/locate/gif_start.rs
+@@ -0,0 +1,319 @@
++use std::collections::BTreeSet;
++
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++};
++
++const TAB: &str = "discord-desktop-expression-picker-view/src/gif.rs";
++const PICKER: &str = "chat/gif_picker.rs";
++const NEAR: usize = 24;
++const FEW: usize = 32;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct GifStart {
++   pub build:     usize,
++   pub view:      usize,
++   pub front:     u8,
++   pub favorites: u8,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct TabStart {
++   pub start: GifStart,
++   pub load:  usize,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct OlderStart {
++   pub start:  GifStart,
++   pub kind:   usize,
++   pub shared: usize,
++}
++
++fn field(insn: &Instruction, operand: u32) -> Option<(Register, usize)> {
++   (insn.op_kind(operand) == OpKind::Memory
++      && !insn.is_ip_rel_memory_operand()
++      && insn.memory_index() == Register::None
++      && !matches!(insn.memory_base(), Register::RBP | Register::RSP))
++   .then(|| {
++      Some((
++         insn.memory_base(),
++         usize::try_from(insn.memory_displacement64()).ok()?,
++      ))
++   })?
++}
++
++fn bytes(body: &[Instruction], mnemonic: Mnemonic, value: u8) -> BTreeSet<usize> {
++   body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == mnemonic
++            && insn.op1_kind() == OpKind::Immediate8
++            && insn.memory_size().size() == 1
++            && insn.immediate8() == value
++      })
++      .filter_map(|insn| Some(field(insn, 0)?.1))
++      .collect()
++}
++
++fn writes_one(body: &[Instruction], at: usize, offset: usize) -> bool {
++   let insn = &body[at];
++   if insn.mnemonic() != Mnemonic::Mov
++      || insn.memory_size().size() != 1
++      || field(insn, 0).is_none_or(|(_, to)| to != offset)
++   {
++      return false;
++   }
++   if insn.op1_kind() == OpKind::Immediate8 {
++      return insn.immediate8() == 1;
++   }
++   let from = insn.op1_register();
++   body[at.saturating_sub(NEAR)..at]
++      .iter()
++      .rev()
++      .find(|insn| insn.op0_register().full_register() == from.full_register())
++      .is_some_and(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == from
++            && insn.op1_kind() == OpKind::Immediate8
++            && insn.immediate8() == 1
++      })
++}
++
++fn calls(insn: &Instruction, target: usize) -> bool {
++   insn.mnemonic() == Mnemonic::Call
++      && insn.op0_kind() == OpKind::NearBranch64
++      && usize::try_from(insn.near_branch64()) == Ok(target)
++}
++
++fn stored(part: &[Instruction], offset: usize, size: usize) -> Option<usize> {
++   part.iter().rposition(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.memory_size().size() == size
++         && field(insn, 0) == Some((Register::RDX, offset))
++   })
++}
++
++fn empty_text(part: &[Instruction]) -> bool {
++   let zero = |offset| {
++      stored(part, offset, 8).is_some_and(|at| {
++         let from = part[at].op1_register();
++         part[..at]
++            .iter()
++            .rev()
++            .find(|insn| insn.op0_register().full_register() == from.full_register())
++            .is_some_and(|insn| {
++               insn.mnemonic() == Mnemonic::Xor && insn.op0_register() == insn.op1_register()
++            })
++      })
++   };
++   zero(0)
++      && zero(0x10)
++      && stored(part, 8, 8)
++         .is_some_and(|at| part[at].try_immediate(1).is_ok_and(|value| value == 1))
++      && stored(part, 0x18, 1).is_some()
++}
++
++fn takes_text(load: &[Instruction]) -> bool {
++   let asks = |size, value| {
++      load
++         .iter()
++         .filter(|insn| {
++            insn.mnemonic() == Mnemonic::Cmp
++               && insn.memory_size().size() == size
++               && insn.try_immediate(1).is_ok_and(|set| set == value)
++         })
++         .filter_map(|insn| field(insn, 0))
++         .collect::<Vec<_>>()
++   };
++   let flags = asks(1, 0);
++   asks(8, u64::MAX)
++      .into_iter()
++      .any(|(base, at)| at == 0 && flags.contains(&(base, 0x18)))
++}
++
++fn passes_fourth(body: &[Instruction], load: usize) -> bool {
++   let writes = |insn: &Instruction, register: Register| {
++      insn.op0_register().full_register() == register
++         && !matches!(
++            insn.mnemonic(),
++            Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push
++         )
++   };
++   let kept = body
++      .iter()
++      .position(|insn| insn.mnemonic() == Mnemonic::Mov && insn.op1_register() == Register::R9);
++   let Some(kept) = kept else { return false };
++   let own = body[kept].op0_register();
++   let Some(call) = body.iter().position(|insn| calls(insn, load)) else {
++      return false;
++   };
++   kept < call
++      && matches!(
++         own,
++         Register::RBX
++            | Register::RSI
++            | Register::RDI
++            | Register::R12
++            | Register::R13
++            | Register::R14
++            | Register::R15
++      )
++      && !body[..=kept].windows(2).any(|pair| {
++         let probe = pair[1].mnemonic() == Mnemonic::Sub
++            && pair[1].op0_register() == Register::RSP
++            && pair[1].op1_register() == Register::RAX;
++         pair[0].mnemonic() == Mnemonic::Call && !probe || writes(&pair[0], Register::R9)
++      })
++      && !body[kept + 1..call].iter().any(|insn| writes(insn, own))
++      && body[..call]
++         .iter()
++         .rev()
++         .find(|insn| writes(insn, Register::R8))
++         .is_some_and(|insn| insn.mnemonic() == Mnemonic::Mov && insn.op1_register() == own)
++}
++
++fn moved(body: &[Instruction]) -> usize {
++   body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == Register::R8D
++            && insn.op1_kind() == OpKind::Immediate32
++      })
++      .map(|insn| insn.immediate32() as usize)
++      .max()
++      .unwrap_or_default()
++}
++
++fn build<'ix>(ix: &'ix Index<'_>, front: usize, source: &str) -> Found<Func<'ix>> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("a new GIF picker is only known on Windows".to_owned());
++   }
++   let file = ix.source(source);
++   ix.func(front)?
++      .callers()
++      .and(&file)
++      .one("GIF picker constructor")
++}
++
++pub fn gif_tab(ix: &Index<'_>, front: usize) -> Found<TabStart> {
++   const FRONT: u8 = 0xFF;
++   const FAVORITES: u8 = 1;
++   let build = build(ix, front, TAB)?;
++   let body = insns(ix, &build);
++   let size = moved(&body);
++   let starts = |view: usize| {
++      bytes(&body, Mnemonic::Mov, FRONT).contains(&view)
++         || body.iter().any(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op1_kind() == OpKind::Immediate16
++               && insn.memory_size().size() == 2
++               && insn.immediate16().to_le_bytes()[1] == FRONT
++               && field(insn, 0).is_some_and(|(_, at)| at + 1 == view)
++         })
++   };
++   let mut views = BTreeSet::new();
++   for load in build.calls() {
++      let sites = ix.call_sites(load);
++      if sites.len() > FEW {
++         continue;
++      }
++      let users = ix.funcs(sites);
++      let users = users
++         .iter()
++         .filter(|user| user.start != build.start)
++         .map(|user| insns(ix, user))
++         .collect::<Vec<_>>();
++      for back in &users {
++         let asked = bytes(back, Mnemonic::Cmp, FAVORITES);
++         let left = bytes(back, Mnemonic::Mov, FRONT);
++         let clicked = asked.intersection(&left).copied().filter(|&view| {
++            view < size
++               && starts(view)
++               && users.iter().any(|body| {
++                  (0..body.len()).any(|at| {
++                     let after = &body[at..body.len().min(at + NEAR)];
++                     writes_one(body, at, view)
++                        && after
++                           .iter()
++                           .position(|insn| calls(insn, load))
++                           .is_some_and(|call| empty_text(&after[..call]))
++                  })
++               })
++         });
++         views.extend(clicked.map(|view| (view, load)));
++      }
++   }
++   let views = views.into_iter().collect::<Vec<_>>();
++   let (view, load) = crate::one("view of the GIF tab", &views)?;
++   if !passes_fourth(&body, load) || !takes_text(&insns(ix, &ix.func(load)?)) {
++      return Err("the GIF tab loads its favorites another way".to_owned());
++   }
++   Ok(TabStart {
++      start: GifStart {
++         build: build.start,
++         view,
++         front: FRONT,
++         favorites: FAVORITES,
++      },
++      load,
++   })
++}
++
++pub fn older(ix: &Index<'_>, front: usize, render: usize, search: usize) -> Found<OlderStart> {
++   const FRONT: u8 = 0;
++   const FAVORITES: u8 = 4;
++   let build = build(ix, front, PICKER)?;
++   let size = moved(&insns(ix, &build));
++   let render = insns(ix, &ix.func(render)?);
++   let shared = render
++      .iter()
++      .find(|insn| insn.mnemonic() == Mnemonic::Cmp && field(insn, 0).is_some())
++      .filter(|insn| insn.memory_size().size() == 8 && insn.immediate(1) == 0)
++      .and_then(|insn| field(insn, 0))
++      .ok_or("the GIF picker's render starts another way")?
++      .1;
++   let mut views = BTreeSet::new();
++   for open in ix.func(search)?.callers().iter() {
++      let body = insns(ix, open);
++      views.extend(
++         bytes(&body, Mnemonic::Mov, FAVORITES)
++            .into_iter()
++            .filter(|&view| {
++               view + 1 < size
++                  && bytes(&render, Mnemonic::Cmp, FRONT).contains(&view)
++                  && bytes(&render, Mnemonic::Cmp, FAVORITES).contains(&view)
++                  && (0..body.len()).any(|at| writes_one(&body, at, view + 1))
++            }),
++      );
++   }
++   let views = views.into_iter().collect::<Vec<_>>();
++   let view = crate::one("view of the older GIF picker", &views)?;
++   if shared + 8 > view {
++      return Err("the older GIF picker is laid out another way".to_owned());
++   }
++   Ok(OlderStart {
++      start: GifStart {
++         build: build.start,
++         view,
++         front: FRONT,
++         favorites: FAVORITES,
++      },
++      kind: view + 1,
++      shared,
++   })
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 54848324..25470300 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -671,6 +671,19 @@ pub static GIF_PICKER: Locator<locate::gif_picker::GifPicker> =
+ pub static GIF_FRONT_PAGE: Locator<usize> = Locator::new("gif_picker::gif_front_page", |ix| {
+    locate::gif_picker::gif_front_page(ix)
+ });
++pub static GIF_TAB: Locator<locate::gif_start::TabStart> =
++   Locator::new("gif_start::gif_tab", |ix| {
++      locate::gif_start::gif_tab(ix, GIF_FRONT_PAGE.get(ix)?)
++   });
++pub static GIF_OLDER: Locator<locate::gif_start::OlderStart> =
++   Locator::new("gif_start::older", |ix| {
++      locate::gif_start::older(
++         ix,
++         GIF_FRONT_PAGE.get(ix)?,
++         GIF_PICKER.get(ix)?.render,
++         GIF_SEARCH.get(ix)?.search,
++      )
++   });
+ pub static GIF_SEARCH: Locator<locate::gif_picker::GifSearch> =
+    Locator::new("gif_picker::gif_search", |ix| {
+       locate::gif_picker::gif_search(ix)
+@@ -1348,6 +1361,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &GIF_SEND,
+    &GIF_PICKER,
+    &GIF_FRONT_PAGE,
++   &GIF_TAB,
++   &GIF_OLDER,
+    &GIF_SEARCH,
+    &HOSTED_SLIDER,
+    &HOSTED_CHECKBOX,

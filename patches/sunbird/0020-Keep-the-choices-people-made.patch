@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Keep the choices people made
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/recovery.rs |  1 +
+ crates/runtime/src/js/mod.rs           | 90 +++++++++++++++++++++++++-
+ crates/runtime/src/lib.rs              | 33 ++++++++++
+ 3 files changed, 122 insertions(+), 2 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
+index d9d5fb06..1041adcb 100644
+--- a/crates/runtime-desktop/src/recovery.rs
++++ b/crates/runtime-desktop/src/recovery.rs
+@@ -83,6 +83,7 @@ fn run() {
+ /// exits. Returns only when it could not.
+ pub fn restart() -> Result<(), String> {
+    let launcher = phoenix_ui_desktop::launcher().ok_or("the Plumecord launcher is not installed")?;
++   phoenix_runtime::save_now();
+    spawn_after_exit(&launcher, std::process::id())
+       .map_err(|err| format!("{}: {err}", launcher.display()))?;
+    #[cfg(windows)]
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 2edce17a..bbe6a575 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -192,6 +192,7 @@ pub struct Engine {
+    plugins: BTreeMap<String, Loaded>,
+    /// A successor may be installed after the user's other choices are saved.
+    pending: BTreeSet<String>,
++   saved:   (BTreeSet<String>, BTreeSet<String>),
+ }
+ 
+ struct Warm {
+@@ -449,6 +450,7 @@ impl Engine {
+          chosen: BTreeMap::new(),
+          plugins: BTreeMap::new(),
+          pending: BTreeSet::new(),
++         saved: (BTreeSet::new(), BTreeSet::new()),
+       }
+    }
+ 
+@@ -934,9 +936,13 @@ impl Engine {
+    }
+ 
+    pub fn save_choices(&self) {
++   pub fn all_loaded(&mut self) {
++      self.saved = Default::default();
++   }
++
+       // Safe mode's plugins are off only for this start; saving now would
+       // make that permanent.
+-      if crate::safe_mode() {
++      if crate::safe_mode() || crate::choices_frozen() {
+          return;
+       }
+       let host = crate::wasm::host();
+@@ -960,7 +966,7 @@ impl Engine {
+             disabled.insert(name.clone());
+          }
+       }
+-      let wasm = crate::wasm::host().map(|host| {
++      let wasm = host.map(|host| {
+          let (on, off) = host.toggled();
+          enabled.extend(on);
+          disabled.extend(off);
+@@ -1384,6 +1390,14 @@ fn installed(dir: &std::path::Path) -> Result<Vec<(String, String)>, Error> {
+    Ok(found)
+ }
+ 
++fn keep_broken(path: &std::path::Path) {
++   let kept = path.with_extension("json.broken");
++   match fs::copy(path, &kept) {
++      Ok(_) => log::error!("plugins get their defaults, the old file is {}", kept.display()),
++      Err(err) => log::error!("{}: {err}", kept.display()),
++   }
++}
++
+ /// Evaluates `bundled` plus every `*.js` file in the plugins directory, in name
+ /// order, skipping the ones the user turned off.
+ #[expect(
+@@ -1469,6 +1483,7 @@ pub fn load_plugins(
+       engine.chosen = chosen;
+    }
+    engine.plugins = plugins;
++   engine.saved = (choices.disabled, choices.enabled);
+    let enabled = engine
+       .plugins
+       .iter()
+@@ -1785,6 +1800,16 @@ pub(crate) mod tests {
+       assert!(held());
+    }
+ 
++   #[test]
++   fn a_choices_file_that_does_not_parse_is_kept() {
++      let (_guard, state) = crate::tests::started();
++      let broken = r#"{"disabled":["one"],"settings":{"two":{"three":null}}}"#;
++      fs::write(state.choices_path(), broken).unwrap();
++      load_plugins(state, Vec::new()).unwrap();
++      let kept = state.choices_path().with_extension("json.broken");
++      assert_eq!(fs::read_to_string(kept).unwrap(), broken);
++   }
++
+    #[test]
+    fn a_plugin_that_cannot_start_keeps_the_engine_cold() {
+       let (_guard, state) = crate::tests::started();
+@@ -1843,4 +1868,65 @@ pub(crate) mod tests {
+    }
+ 
+    #[test]
++   fn save_now_writes_the_current_choices() {
++      let (_guard, state) = crate::tests::started();
++      load_plugins(state, Vec::new()).unwrap();
++      let _ = fs::remove_file(state.choices_path());
++      crate::save_now();
++      assert_eq!(saved_shell(state), Some(false));
++   }
++
++   #[test]
++   fn a_save_during_the_start_keeps_plugins_that_did_not_load_yet() {
++      let (_guard, state) = crate::tests::started();
++      let left = r#"{"enabled":["module"],"disabled":["component"]}"#;
++      fs::write(state.choices_path(), left).unwrap();
++      load_plugins(state, Vec::new()).unwrap();
++      let saved = || {
++         crate::save_now();
++         let bytes = fs::read(state.choices_path()).unwrap();
++         let choices = serde_json::from_slice::<Choices>(&bytes).unwrap();
++         let names = |names: BTreeSet<String>| names.into_iter().collect::<String>();
++         (names(choices.enabled), names(choices.disabled))
++      };
++      assert_eq!(saved(), ("module".to_owned(), "component".to_owned()));
++      crate::plugin_table().unwrap().all_loaded();
++      assert_eq!(saved(), (String::new(), String::new()));
++   }
++
++   #[test]
++   fn frozen_choices_are_not_overwritten() {
++      let (_guard, state) = crate::tests::started();
++      let name = crate::tests::SHIPPED;
++      let source =
++         "phoenix.settings.define({mark: {type: \"switch\", title: \"Mark\"}});".to_owned();
++      load_plugins(state, vec![(name.to_owned(), source)]).unwrap();
++      let other = b"written by the import";
++      fs::write(state.choices_path(), other).unwrap();
++      crate::set_enabled(name, true);
++      assert_ne!(fs::read(state.choices_path()).unwrap(), other);
++
++      crate::freeze_choices();
++      fs::write(state.choices_path(), other).unwrap();
++      crate::set_setting(name, "mark", crate::Chosen::Switch(true));
++      crate::set_enabled(name, false);
++      crate::save_now();
++      assert_eq!(fs::read(state.choices_path()).unwrap(), other);
++   }
++
++   #[test]
++   fn thawed_choices_save_again() {
++      let (_guard, state) = crate::tests::started();
++      let name = crate::tests::SHIPPED;
++      load_plugins(state, vec![(name.to_owned(), String::new())]).unwrap();
++      let other = b"left by a failed import";
++      crate::freeze_choices();
++      fs::write(state.choices_path(), other).unwrap();
++      crate::set_enabled(name, true);
++      assert_eq!(fs::read(state.choices_path()).unwrap(), other);
++
++      crate::thaw_choices();
++      crate::set_enabled(name, false);
++      assert_ne!(fs::read(state.choices_path()).unwrap(), other);
++   }
+ }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index b374f090..c7b0f441 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -268,6 +268,26 @@ pub fn safe_mode() -> bool {
+    SAFE_MODE.load(Ordering::Acquire)
+ }
+ 
++static CHOICES_FROZEN: AtomicBool = AtomicBool::new(false);
++
++pub fn save_now() {
++   save_choices();
++}
++
++pub fn freeze_choices() {
++   let _saving = plugin_table();
++   CHOICES_FROZEN.store(true, Ordering::Release);
++}
++
++pub fn thaw_choices() {
++   CHOICES_FROZEN.store(false, Ordering::Release);
++}
++
++#[must_use]
++pub fn choices_frozen() -> bool {
++   CHOICES_FROZEN.load(Ordering::Acquire)
++}
++
+ /// The running runtime, once [`start`] published it.
+ #[must_use]
+ pub fn state() -> Option<&'static State> {
+@@ -1130,6 +1150,15 @@ pub fn press(plugin: &str, key: &str) {
+ fn save_choices() {
+    if let Some(engine) = plugin_table() {
+       engine.save_choices();
++      let save = || {
++      };
++      if let Err(err) = std::thread::Builder::new()
++         .name("sunbird-save".to_owned())
++         .spawn(save)
++      {
++         log::warn!("saving settings: {err}");
++         save();
++      }
+    }
+ }
+ 
+@@ -1591,6 +1620,9 @@ pub fn start_hooked(
+             &state.choices_path(),
+             components,
+          ));
++         if let Some(mut engine) = plugin_table() {
++            engine.all_loaded();
++         }
+       },
+       Err(err) => log::error!("wasm plugins are off: {err}"),
+    }
+@@ -1664,6 +1696,7 @@ pub(crate) mod tests {
+       static SERIAL: Mutex<()> = Mutex::new(());
+       let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+       BUNDLED.get_or_init(|| [SHIPPED.to_owned()].into());
++      CHOICES_FROZEN.store(false, Ordering::Release);
+       let state = STATE.get_or_init(|| {
+          State {
+             image: Image {

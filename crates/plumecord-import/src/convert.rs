@@ -47,21 +47,38 @@ impl fmt::Display for Skip {
     }
 }
 
+pub fn loses_nothing(rule: Option<&Rule>, value: &Value) -> bool {
+    match rule {
+        Some(rule) if !rule.same.is_empty() => rule.same.contains(&plain(value)),
+        _ => match value {
+            Value::Null => true,
+            Value::Bool(on) => !on,
+            Value::String(text) => text.is_empty(),
+            Value::Array(items) => items.is_empty(),
+            Value::Object(entries) => entries.is_empty(),
+            Value::Number(_) => false,
+        },
+    }
+}
+
+pub fn plain(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
 pub fn convert(rule: &Rule, value: &Value, kind: Option<&SettingKind>) -> Result<Chosen, Skip> {
     if let Some(reason) = &rule.skip {
         return Err(Skip::Declared(reason.clone()));
     }
-    if rule.to.is_none() {
+    if rule.to.is_none() || rule.same.contains(&plain(value)) {
         return Err(Skip::NoSetting);
     }
     let no_match = || Skip::NoMatch(shown(value));
     let converted = if rule.invert {
         Value::Bool(!value.as_bool().ok_or_else(no_match)?)
     } else if !rule.values.is_empty() {
-        let text = value
-            .as_str()
-            .map_or_else(|| value.to_string(), str::to_owned);
-        Value::String(rule.values.get(&text).ok_or_else(no_match)?.clone())
+        Value::String(rule.values.get(&plain(value)).ok_or_else(no_match)?.clone())
     } else if let Some(separator) = &rule.split {
         let text = value.as_str().ok_or_else(no_match)?;
         Value::Array(
@@ -144,11 +161,15 @@ fn patterns(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut at = 0;
+    let last_set = text.rfind(']').unwrap_or_default();
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
         let kept = match c {
-            '[' => rest.find(']'),
-            '{' => rest.find('}').filter(|&end| quantifier(&rest[1..end])),
+            '[' if at < last_set => rest.find(']'),
+            '{' => rest[1..]
+                .find(|c: char| !c.is_ascii_digit() && c != ',')
+                .map(|end| end + 1)
+                .filter(|&end| rest[end..].starts_with('}') && quantifier(&rest[1..end])),
             _ => None,
         };
         if let Some(end) = kept {
@@ -178,7 +199,7 @@ fn quantifier(inner: &str) -> bool {
     }
 }
 
-fn same(value: &Value, kind: Option<&SettingKind>) -> Option<Chosen> {
+pub fn same(value: &Value, kind: Option<&SettingKind>) -> Option<Chosen> {
     let list = || {
         value
             .as_array()?

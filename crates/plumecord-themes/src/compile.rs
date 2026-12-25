@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use phoenix_themes::Color;
 
-use crate::derive::{index, resolve, token};
+use crate::derive::{index, over_picture, resolve, token};
 use crate::mapping::{Cap, SLOTS, Support};
 use crate::slots::is_color_slot;
 use crate::store::is_sha;
@@ -13,7 +13,7 @@ use crate::theme::{
 };
 use crate::tokens::TOKENS;
 
-pub const COMPILER: u32 = 5;
+pub const COMPILER: u32 = 6;
 
 const MAX_META: usize = 280;
 const GAP: u8 = 8;
@@ -254,6 +254,7 @@ pub fn shown(theme: &Theme, caps: &Caps, installed: &dyn Fn(&str) -> Option<Stri
 
 #[must_use]
 pub fn compile(theme: &Theme, sha: &str, installed: &dyn Fn(&str) -> Option<String>) -> String {
+    let theme = &over_picture(theme);
     let solid = resolve(theme);
     let mut table = solid;
     if let Some((wallpaper, _)) = wallpaper(theme) {

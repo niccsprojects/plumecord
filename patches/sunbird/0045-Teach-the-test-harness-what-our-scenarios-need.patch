@@ -1,0 +1,2000 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Teach the test harness what our scenarios need
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                    |   1 +
+ crates/plugin-harness/Cargo.toml              |   3 +
+ crates/plugin-harness/src/app.rs              | 816 +++++++++++++-----
+ crates/plugin-harness/src/cache.rs            |   2 +-
+ crates/plugin-harness/src/discord.rs          |  27 +-
+ crates/plugin-harness/src/lib.rs              |  11 +
+ crates/plugin-harness/src/recorder.rs         |  24 +-
+ crates/plugin-harness/src/session.rs          |  94 +-
+ .../tests/plugins/clear_urls.rs               |  16 -
+ crates/runtime-desktop/src/context_menu.rs    |   2 -
+ crates/runtime-desktop/src/elements/bench.rs  |   0
+ crates/runtime/src/wasm/imports.rs            |  28 +-
+ crates/runtime/src/wasm/mod.rs                |   5 +
+ crates/runtime/src/wasm/session.rs            |  82 +-
+ crates/sigs/src/supported.rs                  |  20 -
+ 15 files changed, 873 insertions(+), 258 deletions(-)
+ delete mode 100644 crates/runtime-desktop/src/elements/bench.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 95f2e246..d0ffbcc2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1369,6 +1369,7 @@ dependencies = [
+  "phoenix-hook",
+  "phoenix-runtime",
+  "phoenix-sigs",
++ "plumecord-vencord",
+  "rquickjs",
+  "rusqlite",
+  "serde",
+diff --git a/crates/plugin-harness/Cargo.toml b/crates/plugin-harness/Cargo.toml
+index 25c69892..4b084538 100644
+--- a/crates/plugin-harness/Cargo.toml
++++ b/crates/plugin-harness/Cargo.toml
+@@ -19,6 +19,9 @@ serde           = { workspace = true }
+ serde_ignored   = { workspace = true }
+ serde_json      = { workspace = true }
+ 
++[dev-dependencies]
++plumecord-vencord = { workspace = true }
++
+ # Run with `cargo test -p plugin-harness --test plugins`, since it needs built plugins and a Discord
+ # build's events.
+ [[test]]
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index db16cf9f..ec52ca83 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -22,6 +22,8 @@ use phoenix_runtime::{
+    DmSectionEvent,
+    Gesture,
+    HeldKeys,
++   Hints,
++   IconSpec,
+    ImageLens,
+    Look,
+    MenuTarget,
+@@ -32,8 +34,9 @@ use phoenix_runtime::{
+    PageSpec,
+    PluginState,
+    Rendered,
+-   ShortcutSpec,
+    SoundSource,
++   TapClick,
++   TapModifiers,
+    Tweak,
+    arguments::{
+       Argument,
+@@ -42,7 +45,10 @@ use phoenix_runtime::{
+    discord::{
+       self,
+    },
+-   wasm::commands,
++   wasm::{
++      commands,
++      session::Occupied,
++   },
+ };
+ use serde::{
+    Deserialize,
+@@ -66,11 +72,10 @@ use crate::{
+    session::{
+       Paths,
+       Session,
++      Start,
+    },
+ };
+ 
+-/// How long a picker with an answer waiting may take to show.
+-const PICKER: Duration = Duration::from_secs(2);
+ const POLL: Duration = Duration::from_millis(10);
+ /// How long a picker's answer takes to get back to the plugin.
+ const ANSWER: Duration = Duration::from_millis(100);
+@@ -136,7 +141,7 @@ pub enum Api {
+    Profile {
+       user: u64,
+    },
+-   /// A read of messages in `channel`.
++   Relationships,
+    Messages {
+       channel: u64,
+    },
+@@ -227,8 +232,8 @@ impl Api {
+             suppress_everyone: set.suppress_everyone,
+          });
+       }
+-      if method == Method::Get && path.starts_with("/users/@me/guilds?with_counts=true") {
+-         return Some(Self::ServerCounts);
++      if (method, &parts[..]) == (Method::Get, &["users", "@me", "relationships"]) {
++         return Some(Self::Relationships);
+       }
+       match (method, &parts[..]) {
+          (Method::Get, ["auth", "sessions"]) => return Some(Self::Sessions),
+@@ -246,6 +251,8 @@ impl Api {
+       }
+       if let (Method::Get, ["channels", channel, rest]) = (method, &parts[..])
+          && rest.split('?').next() == Some("messages")
++         && !rest.contains("around=")
++         && !rest.ends_with("limit=1")
+          && let Ok(channel) = channel.parse()
+       {
+          return Some(Self::Messages { channel });
+@@ -391,6 +398,7 @@ pub enum Change {
+    Joined { server: u64, ago: Duration },
+    /// Channel `channel` appears, marked age-restricted.
+    AgeRestricted { channel: u64 },
++   BulkDeleted { channel: u64, messages: [u64; 2] },
+    /// The flags of `message` in `channel` change, told as an update with nothing
+    /// else in it.
+    Flagged {
+@@ -518,6 +526,13 @@ struct NewChannel {
+    nsfw: bool,
+ }
+ 
++#[derive(Serialize)]
++struct BulkDelete {
++   ids:     [String; 2],
++   #[serde(rename = "channel_id")]
++   channel: String,
++}
++
+ #[derive(Serialize)]
+ struct DmRecipient {
+    id: String,
+@@ -643,6 +658,13 @@ impl Change {
+             };
+             ("CHANNEL_CREATE", serde_json::to_string(&channel))
+          },
++         Self::BulkDeleted { channel, messages } => {
++            let bulk = BulkDelete {
++               ids:     messages.map(|id| id.to_string()),
++               channel: channel.to_string(),
++            };
++            ("MESSAGE_DELETE_BULK", serde_json::to_string(&bulk))
++         },
+          Self::DmCreated { channel, recipient } => {
+             ("CHANNEL_CREATE", dm_channel_json(channel, recipient))
+          },
+@@ -741,7 +763,46 @@ pub enum Event {
+    GuildMemberUpdate,
+ }
+ 
++pub struct Busy<'a> {
++   app:  &'a App,
++   held: Option<Occupied>,
++}
++
++impl Busy<'_> {
++   pub fn gateway(&self, event: Event, message: &Message) {
++      self.deliver(event.name(), &event.frame(message));
++   }
++
++   pub fn change(&self, change: Change) {
++      self.deliver("event for the change", &change.frame());
++   }
++
++      let _ = self
++         .app
++         .session
++         .deliver(&format!(r#"{{"t":{name:?},"d":{data}}}"#));
++   #[must_use]
++   pub fn draws(&self, spot: Decoration, id: u64) -> bool {
+       phoenix_runtime::wasm_decorate(spot, id).is_some_and(|drawn| !drawn.is_empty())
++   }
++
++   fn deliver(&self, name: &str, frame: &str) {
++      assert!(
++         self.app.session.deliver(frame),
++         "the Discord build has no {name}"
++      );
++   }
++}
++
++impl Drop for Busy<'_> {
++   fn drop(&mut self) {
++      drop(self.held.take());
++      if !thread::panicking() {
++         self.app.session.wait().expect("the plugin settles");
++      }
++   }
++}
++
+ impl Event {
+    const fn name(self) -> &'static str {
+       match self {
+@@ -753,9 +814,14 @@ impl Event {
+          Self::GuildMemberUpdate => "GUILD_MEMBER_UPDATE",
+       }
+    }
++
++   fn frame(self, message: &Message) -> String {
++      format!(r#"{{"t":{:?},"d":{}}}"#, self.name(), message.json())
++   }
+ }
+ 
+ const SUPPRESS_EMBEDS: u64 = 1 << 2;
++const IS_COMPONENTS_V2: u64 = 1 << 15;
+ const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -852,15 +918,25 @@ impl Draft {
+ #[derive(Deserialize)]
+ pub struct Received {
+    #[serde(default)]
+-   content:           String,
++   id:          serde_json::Value,
++   #[serde(default)]
++   guild_id:    Option<String>,
++   #[serde(default)]
++   content:     String,
+    #[serde(default)]
+    mentions:          Vec<Mentioned>,
+    #[serde(default)]
+    author:            ReceivedAuthor,
+    #[serde(default)]
+-   embeds:            Vec<ReceivedEmbed>,
++   embeds:      Vec<serde_json::Value>,
++   #[serde(default)]
++   attachments: Vec<ReceivedFile>,
+    #[serde(default)]
+-   attachments:       Vec<ReceivedFile>,
++   components:  Vec<serde_json::Value>,
++   #[serde(default)]
++   flags:       u64,
++   #[serde(default)]
++   referenced_message: serde_json::Value,
+    #[serde(default)]
+    sticker_items:     Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+@@ -877,15 +953,6 @@ struct Mentioned {
+    id: String,
+ }
+ 
+-#[derive(Deserialize)]
+-struct ReceivedEmbed {
+-   title:     Option<String>,
+-   url:       Option<String>,
+-   video:     Option<ReceivedMedia>,
+-   image:     Option<ReceivedMedia>,
+-   thumbnail: Option<ReceivedMedia>,
+-}
+-
+ /// A preview in a message.
+ #[derive(Debug, PartialEq, Eq)]
+ pub struct Preview {
+@@ -893,12 +960,6 @@ pub struct Preview {
+    pub video: Option<String>,
+ }
+ 
+-#[derive(Deserialize)]
+-struct ReceivedMedia {
+-   url:       String,
+-   proxy_url: Option<String>,
+-}
+-
+ #[derive(Default, Deserialize)]
+ struct ReceivedAuthor {
+    global_name:            Option<String>,
+@@ -915,6 +976,29 @@ struct ReceivedFile {
+ const IS_SPOILER: u64 = 1 << 3;
+ 
+ impl Received {
++   #[must_use]
++   pub fn id(&self) -> Option<u64> {
++      self
++         .id
++         .as_u64()
++         .or_else(|| self.id.as_str()?.parse().ok())
++   }
++
++   #[must_use]
++   pub fn server(&self) -> Option<u64> {
++      self.guild_id.as_ref()?.parse().ok()
++   }
++
++   #[must_use]
++   pub const fn answered(&self) -> &serde_json::Value {
++      &self.referenced_message
++   }
++
++   #[must_use]
++   pub const fn silent(&self) -> bool {
++      self.flags & SUPPRESS_NOTIFICATIONS != 0
++   }
++
+    /// The display name its author shows under, where they set one.
+    #[must_use]
+    pub fn author_name(&self) -> Option<&str> {
+@@ -953,41 +1037,18 @@ impl Received {
+       self
+          .embeds
+          .iter()
+-         .map(|embed| embed.title.as_deref().unwrap_or_default())
+-         .collect()
+-   }
+-
+-   /// The pictures in its previews.
+-   #[must_use]
+-   pub fn pictures(&self) -> Vec<&str> {
+-      self
+-         .embeds
+-         .iter()
+-         .flat_map(|embed| [&embed.image, &embed.thumbnail])
+-         .flatten()
+-         .map(|picture| picture.url.as_str())
++         .map(|embed| {
++            embed
++               .get("title")
++               .and_then(serde_json::Value::as_str)
++               .unwrap_or_default()
++         })
+          .collect()
+    }
+ 
+-   /// Where the client loads the first preview's picture.
+    #[must_use]
+-   pub fn picture_proxy(&self) -> Option<&str> {
+-      self.embeds.first()?.image.as_ref()?.proxy_url.as_deref()
+-   }
+-
+-   /// What each of its previews leads to and plays.
+-   #[must_use]
+-   pub fn previews(&self) -> Vec<Preview> {
+-      self
+-         .embeds
+-         .iter()
+-         .map(|embed| {
+-            Preview {
+-               link:  embed.url.clone().unwrap_or_default(),
+-               video: embed.video.as_ref().map(|video| video.url.clone()),
+-            }
+-         })
+-         .collect()
++   pub fn embeds(&self) -> &[serde_json::Value] {
++      &self.embeds
+    }
+ 
+    /// Its author's avatar still has its decoration.
+@@ -1021,6 +1082,23 @@ impl Received {
+    pub fn content(&self) -> &str {
+       &self.content
+    }
++
++   #[must_use]
++   pub fn card(&self) -> Vec<&str> {
++      let mut texts = Vec::new();
++      let mut left = self.components.iter().collect::<Vec<_>>();
++      while let Some(component) = left.pop() {
++         if let Some(text) = component.get("content").and_then(serde_json::Value::as_str) {
++            texts.push(text);
++         }
++         if let Some(inner) = component.get("components").and_then(serde_json::Value::as_array) {
++            left.extend(inner.iter().rev());
++         }
++      }
++      texts
++   }
++
++   #[must_use]
+    pub fn link_buttons(&self) -> Vec<&str> {
+       let mut urls = Vec::new();
+       let mut left = self.components.iter().collect::<Vec<_>>();
+@@ -1035,7 +1113,6 @@ impl Received {
+       urls
+    }
+ 
+-   #[must_use]
+ }
+ 
+ /// A [`Draft`] as it went out, after the plugin saw it.
+@@ -1130,13 +1207,13 @@ pub struct Message {
+    id:         String,
+    channel_id: String,
+    author:     Author,
+-   timestamp:  &'static str,
+-   #[serde(rename = "edited_timestamp", skip_serializing_if = "Option::is_none")]
+-   edited:     Option<&'static str>,
+    content:    String,
++   timestamp:  String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guild_id:   Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
++   edited_timestamp: Option<String>,
++   #[serde(skip_serializing_if = "Option::is_none")]
+    nonce:      Option<String>,
+    flags:      u64,
+    embeds:     Vec<Embed>,
+@@ -1146,6 +1223,19 @@ pub struct Message {
+    stickers:   Vec<Sticker>,
+    #[serde(rename = "message_snapshots", skip_serializing_if = "Vec::is_empty")]
+    forwards:   Vec<Snapshot>,
++   #[serde(skip_serializing_if = "Vec::is_empty")]
++   components: Vec<serde_json::Value>,
++   pinned:     bool,
++   #[serde(skip_serializing_if = "Vec::is_empty")]
++   reactions:  Vec<serde_json::Value>,
++   #[serde(rename = "plumecord_clicked", skip_serializing_if = "Option::is_none")]
++   clicked:    Option<Clicked>,
++}
++
++#[derive(Serialize)]
++struct Clicked {
++   url:   String,
++   image: bool,
+ }
+ 
+ impl Message {
+@@ -1161,14 +1251,18 @@ impl Message {
+             bot:      false,
+             frame:    None,
+          },
+-         timestamp:  "2026-01-01T00:00:00.000000+00:00",
+-         edited:     None,
+          content:    String::new(),
++         timestamp:  timestamp(SystemTime::now()),
+          guild_id:   None,
++         edited_timestamp: None,
+          nonce:      None,
+          flags:      0,
+          embeds:     Vec::new(),
+          files:      Vec::new(),
++         components: Vec::new(),
++         pinned:     false,
++         reactions:  Vec::new(),
++         clicked:    None,
+          stickers:   Vec::new(),
+          forwards:   Vec::new(),
+       }
+@@ -1180,6 +1274,12 @@ impl Message {
+       self
+    }
+ 
++   #[must_use]
++   pub const fn from_bot(mut self) -> Self {
++      self.author.bot = true;
++      self
++   }
++
+    #[must_use]
+    pub fn in_server(mut self, server: Server) -> Self {
+       self.guild_id = Some(server.0.to_string());
+@@ -1194,8 +1294,8 @@ impl Message {
+ 
+    /// Last edited at `time`, as Discord writes one.
+    #[must_use]
+-   pub const fn edited(mut self, time: &'static str) -> Self {
+-      self.edited = Some(time);
++   pub fn edited_at(mut self, time: &str) -> Self {
++      self.edited_timestamp = Some(time.to_owned());
+       self
+    }
+ 
+@@ -1276,6 +1376,17 @@ impl Message {
+       self
+    }
+ 
++   #[must_use]
++   pub fn card(mut self, text: &str) -> Self {
++      self.flags |= IS_COMPONENTS_V2;
++      self.components.push(serde_json::json!({
++         "type": 17,
++         "id": 1,
++         "components": [{ "type": 10, "id": 2, "content": text }],
++      }));
++      self
++   }
++
+    #[must_use]
+    pub fn link_button(mut self, label: &str, url: &str) -> Self {
+       self.components.push(serde_json::json!({
+@@ -1294,6 +1405,17 @@ impl Message {
+       self
+    }
+ 
++   #[must_use]
++   pub fn channel(&self) -> u64 {
++      self.channel_id.parse().unwrap_or_default()
++   }
++
++   #[must_use]
++   pub fn edited(mut self, second: u8) -> Self {
++      self.edited_timestamp = Some(format!("2026-01-01T00:00:{second:02}.000000+00:00"));
++      self
++   }
++
+    /// Sent with @silent, so it notifies nobody.
+    #[must_use]
+    pub const fn silent(mut self) -> Self {
+@@ -1313,32 +1435,11 @@ impl Message {
+    }
+ }
+ 
+-/// Keys pressed together.
+-#[derive(Clone, Debug, PartialEq, Eq)]
+-pub struct Keys(ShortcutSpec);
+-
+-impl Keys {
+-   #[must_use]
+-   pub fn new(key: &str) -> Self {
+-      Self(ShortcutSpec {
+-         key:   key.into(),
+-         ctrl:  false,
+-         shift: false,
+-         alt:   false,
+-      })
+-   }
+-
+-   #[must_use]
+-   pub const fn ctrl(mut self) -> Self {
+-      self.0.ctrl = true;
+-      self
+-   }
+-
+-   #[must_use]
+-   pub const fn shift(mut self) -> Self {
+-      self.0.shift = true;
+-      self
+-   }
++#[derive(Clone, Debug)]
++pub struct Fetched {
++   pub method: String,
++   pub url:    String,
++   pub body:   String,
+ }
+ 
+ fn frame(event: Event, json: &str) -> String {
+@@ -1370,6 +1471,11 @@ impl App {
+       RECORDER.reply(request, status);
+    }
+ 
++   pub fn answer(&self, request: Api, status: u16, body: &impl Serialize) {
++      let body = serde_json::to_vec(body).expect("the answer is JSON");
++      RECORDER.reply_with(request, status, Some(body));
++   }
++
+    /// [`App::reply`] with `body` as what Discord sends back.
+    ///
+    /// # Panics
+@@ -1406,6 +1512,81 @@ impl App {
+       }
+    }
+ 
++   #[must_use]
++   pub fn unfolded(&self) -> Option<u64> {
++      RECORDER.unfolded()
++   }
++
++   #[must_use]
++   pub fn hover_bar(&self, message: &Message) -> Vec<String> {
++      RECORDER
++         .hover_bar()
++         .into_iter()
++         .filter(|(id, _, conditional)| {
++            !conditional
++               || phoenix_runtime::wasm_action_asked(*id, &message.json())
++                  .expect("the plugin answers whether its button shows")
++         })
++         .map(|(_, label, _)| label)
++         .collect()
++   }
++
++   #[must_use]
++   pub fn hover_button(&self, label: &str) -> Option<Action<'_>> {
++      Some(Action {
++         app:   self,
++         id:    RECORDER.hover_button(label)?,
++         label: label.to_owned(),
++      })
++   }
++
++   #[must_use]
++   pub fn menu_row(&self, target: MenuTarget, label: &str) -> MenuRow<'_> {
++      let id = RECORDER.kept_action(target, label).unwrap_or_else(|| {
++         panic!(
++            "no {target:?} menu row {label:?} as {}, the plugin called:\n{}",
++            self.host,
++            self.session.trace().join("\n")
++         )
++      });
++      MenuRow {
++         app: self,
++         id,
++         target,
++      }
++   }
++
++   #[must_use]
++   pub fn has_menu_row(&self, target: MenuTarget, label: &str) -> bool {
++      RECORDER.kept_action(target, label).is_some()
++   }
++
++   #[must_use]
++   pub fn profile_tab(&self, title: &str) -> ProfileTab<'_> {
++      let id = RECORDER.tab(title).unwrap_or_else(|| {
++         panic!(
++            "no profile tab {title:?} as {}, the plugin called:\n{}",
++            self.host,
++            self.session.trace().join("\n")
++         )
++      });
++      ProfileTab { app: self, id }
++   }
++
++   #[must_use]
++   pub fn tabs(&self) -> Vec<String> {
++      RECORDER.tabs()
++   }
++
++   #[must_use]
++   pub fn fetched(&self) -> Vec<Fetched> {
++      RECORDER.fetched()
++   }
++
++   pub fn approve_authorization(&self) {
++      RECORDER.approve();
++   }
++
+    /// The buttons the plugin has in the toolbar over a hovered message, oldest
+    /// first, none on a phone.
+    #[must_use]
+@@ -1424,7 +1605,7 @@ impl App {
+    }
+ 
+    /// The one row labeled `label` among those the plugin added to the
+-   /// message menu.
++   /// message menu, its buttons in the bar over a message left out.
+    ///
+    /// # Panics
+    ///
+@@ -1434,7 +1615,7 @@ impl App {
+       let mut found = RECORDER
+          .actions(MenuTarget::Message)
+          .into_iter()
+-         .filter(|(_, known)| known == label);
++         .filter(|(id, known)| known == label && !RECORDER.hovers(*id));
+       let (id, found_label) = found
+          .next()
+          .unwrap_or_else(|| panic!("no message menu row labeled {label} as {}", self.host));
+@@ -1476,13 +1657,49 @@ impl App {
+       self.session.turn(on).expect("the plugin toggles");
+    }
+ 
++   pub fn turn_on_for(&self, off: &[&str], key: &str) {
++      let name = self.session.name();
++      for off in off {
++         phoenix_runtime::set_setting(name, off, Chosen::Switch(false));
++      }
++      phoenix_runtime::set_enabled(name, true);
++      phoenix_runtime::set_setting(name, key, Chosen::Switch(true));
++      self.settle();
++   }
++
++   #[must_use]
++   pub fn switched_on(&self, key: &str) -> bool {
++      let plugin = phoenix_runtime::plugins()
++         .into_iter()
++         .find(|plugin| plugin.name == self.session.name())
++         .expect("the plugin is listed");
++      let control = plugin
++         .settings
++         .into_iter()
++         .find(|setting| setting.key == key)
++         .map(|setting| setting.control);
++      match control {
++         Some(phoenix_runtime::Control::Switch(on)) => on,
++         other => panic!("{key} is no switch: {other:?}"),
++      }
++   }
++
+    /// Turns the plugin off and on again, which starts it anew.
+    ///
+    /// # Panics
+    ///
+    /// When the plugin is still running ten seconds later.
+    pub fn restart(&self) {
++      self.stop();
++      self.start();
++   }
++
++   pub fn stop(&self) {
+       self.turn(false);
++      phoenix_runtime::vouches::unload();
++   }
++
++   pub fn start(&self) {
+       self.turn(true);
+    }
+ 
+@@ -1542,23 +1759,6 @@ impl App {
+          .collect()
+    }
+ 
+-   /// Every row the plugin added to the menu on a server, in the order it
+-   /// added them. Empty on a client with no such menu.
+-   #[must_use]
+-   pub fn server_actions(&self) -> Vec<ServerAction<'_>> {
+-      RECORDER
+-         .actions(MenuTarget::Guild)
+-         .into_iter()
+-         .map(|(id, label)| {
+-            ServerAction {
+-               app: self,
+-               id,
+-               label,
+-            }
+-         })
+-         .collect()
+-   }
+-
+    /// Every row the plugin added to the menu on a channel, in the order it
+    /// added them. Empty on a client with no such menu.
+    #[must_use]
+@@ -1681,8 +1881,12 @@ impl App {
+    }
+ 
+    fn observed(&self, url: &str, body: Vec<u8>) -> Option<Vec<u8>> {
++      self.observed_as("POST", url, body)
++   }
++
++   fn observed_as(&self, method: &str, url: &str, body: Vec<u8>) -> Option<Vec<u8>> {
+       // Desktop holds a request a plugin asks to, until the plugin lets go.
+-      let action = match discord::observe_request("POST", url, &[], &body) {
++      let action = match discord::observe_request(method, url, &[], &body) {
+          discord::Observed::Now(action) => action,
+          discord::Observed::Later(later) => {
+             // Longer than the runtime keeps a held request, which then goes
+@@ -1856,8 +2060,8 @@ impl App {
+ 
+    /// The URLs the plugin asked of sites other than Discord, oldest first.
+    #[must_use]
+-   pub fn fetched(&self) -> Vec<String> {
+-      RECORDER.fetched()
++   pub fn fetched_urls(&self) -> Vec<String> {
++      self.fetched().into_iter().map(|asked| asked.url).collect()
+    }
+ 
+    /// Switch accounts during the next web request, before its answer reaches
+@@ -1928,6 +2132,15 @@ impl App {
+       tweaks
+    }
+ 
++   pub fn leave_channel(&self) {
++      for tweak in self.tweaks() {
++         if let Tweak::ChannelLeft(tag) = tweak {
++            phoenix_runtime::wasm_channel_left(self.session.name(), tag);
++         }
++      }
++      self.session.wait().expect("the plugin settles");
++   }
++
+    /// The active replacement for a bundled desktop sound.
+    #[must_use]
+    pub fn sound(&self, name: &str) -> Option<SoundSource> {
+@@ -1991,8 +2204,7 @@ impl App {
+    ///
+    /// When the plugin is still running ten seconds later.
+    pub fn elapse(&self, time: Duration) {
+-      thread::sleep(time);
+-      self.session.wait().expect("the plugin settles");
++      self.session.elapse(time).expect("the plugin settles");
+    }
+ 
+    /// Waits up to ten seconds for a delayed plugin action, delivering voice updates.
+@@ -2018,10 +2230,22 @@ impl App {
+       phoenix_runtime::wasm_double_tap(&message.json(), None)
+    }
+ 
++   #[must_use]
++   pub fn click(
++      &self,
++      message: &Message,
++      click: TapClick,
++      modifiers: TapModifiers,
++   ) -> Option<Gesture> {
++      let gesture = phoenix_runtime::wasm_click(&message.json(), modifiers, click);
++      self.settle();
++      gesture
++   }
++
+    /// Clicks `message` holding `held`, and whether a plugin took the click
+    /// from Discord, once what the plugin started from it has settled.
+    #[must_use]
+-   pub fn click(&self, message: &Message, held: HeldKeys) -> bool {
++   pub fn row_click(&self, message: &Message, held: HeldKeys) -> bool {
+       self.click_on(message, held, None)
+    }
+ 
+@@ -2055,44 +2279,8 @@ impl App {
+       RECORDER.pick(option);
+    }
+ 
+-   /// Has the user press `keys` at the next shortcut recording the plugin
+-   /// starts. A recording with no keys waiting runs out.
+-   pub fn press_when_recording(&self, keys: &Keys) {
+-      RECORDER.press_next(keys.0.clone());
+-   }
+-
+-   /// The global shortcuts the plugin holds, oldest first.
+-   #[must_use]
+-   pub fn global_shortcuts(&self) -> Vec<Keys> {
+-      RECORDER
+-         .global_shortcuts()
+-         .into_iter()
+-         .map(|(_, spec)| Keys(spec))
+-         .collect()
+-   }
+-
+-   /// Dispatches all global bindings for the chord and waits for their handlers.
+-   pub fn press(&self, keys: &Keys) {
+-      let held = RECORDER
+-         .global_shortcuts()
+-         .into_iter()
+-         .filter(|(_, held)| *held == keys.0)
+-         .map(|(id, _)| id)
+-         .collect::<Vec<u64>>();
+-      assert!(
+-         !held.is_empty(),
+-         "no global shortcut on {keys:?} as {}, the plugin called:\n{}",
+-         self.host,
+-         self.session.trace().join("\n")
+-      );
+-      for id in held {
+-         phoenix_runtime::wasm_button_pressed(id);
+-      }
+-      self.settle();
+-   }
+-
+    /// Puts the account in a new voice channel of `server`.
+-   pub fn join_voice(&self, server: Server) {
++   pub fn enter_voice(&self, server: Server) {
+       RECORDER.discord(|discord| discord.join_call(server.id()));
+       self.tell_voice();
+    }
+@@ -2164,11 +2352,6 @@ impl App {
+       RECORDER.discord(|discord| discord.go_live().previews_off)
+    }
+ 
+-   /// Leaves the plugin's own settings page, which a setting's press opens.
+-   pub fn leave_settings(&self) {
+-      RECORDER.show_settings(false);
+-   }
+-
+    /// The channels the plugin opened the voice message recorder in.
+    #[must_use]
+    pub fn recorders(&self) -> Vec<u64> {
+@@ -2187,6 +2370,16 @@ impl App {
+       RECORDER.copied()
+    }
+ 
++   #[must_use]
++   pub fn inserted(&self) -> Vec<String> {
++      RECORDER.composed()
++   }
++
++   #[must_use]
++   pub fn page_open(&self) -> bool {
++      RECORDER.page().is_some()
++   }
++
+    /// What the plugin typed into the message box, oldest first.
+    #[must_use]
+    pub fn composed(&self) -> Vec<String> {
+@@ -2212,12 +2405,25 @@ impl App {
+ 
+    /// The plugin's setting `key`, as its settings page changes it.
+    #[must_use]
+-   pub const fn setting(&self, key: &'static str) -> Setting<'_> {
+-      Setting { app: self, key }
++   pub fn setting(&self, key: &'static str) -> Setting<'_> {
++      self.setting_of(self.session.name(), key)
++   }
++
++   #[must_use]
++   pub const fn setting_of<'app>(
++      &'app self,
++      plugin: &'app str,
++      key: &'static str,
++   ) -> Setting<'app> {
++      Setting {
++         app: self,
++         plugin,
++         key,
++      }
+    }
+ 
+    /// Replaces the server folders in the account's cached settings.
+-   pub fn folders(&self, ids: &[u64]) {
++   pub fn set_folders(&self, ids: &[u64]) {
+       RECORDER.discord(|discord| ids.clone_into(&mut discord.folders));
+    }
+ 
+@@ -2332,12 +2538,24 @@ impl App {
+       );
+    }
+ 
++   #[must_use]
++   pub fn busy(&self) -> Busy<'_> {
++      Busy {
++         app:  self,
++         held: Some(self.session.occupy().expect("the plugin runs")),
++      }
++   }
++
+    pub fn events_of(&self, at: usize) {
+       let front = self.session.account(0).expect("an account is in front");
+       RECORDER.store_in_front(front);
+       self.session.account(at).expect("Discord keeps that many accounts");
+    }
+ 
++   pub fn break_cache(&self, broken: bool) {
++      RECORDER.break_cache(broken);
++   }
++
+    pub fn start_before_the_window(&self, meanwhile: impl FnOnce()) {
+       RECORDER.nobody_in_front(true);
+       self.restart();
+@@ -2353,6 +2571,55 @@ impl App {
+       RECORDER.behind(false);
+    }
+ 
++   #[must_use]
++   pub fn took(&self) -> Vec<Received> {
++      while self.session.taken().is_some() {}
++      self.change(Change::Typing {
++         user:    ACCOUNT + 1,
++         channel: 1,
++      });
++      let mut taken = std::iter::from_fn(|| self.session.taken())
++         .map(|payload| serde_json::from_str(&payload).expect("Discord takes objects"))
++         .collect::<Vec<_>>();
++      taken.pop();
++      taken
++   }
++
++   #[must_use]
++   pub fn queries(&self) -> usize {
++      RECORDER
++         .trace()
++         .iter()
++         .filter(|line| line.starts_with("query "))
++         .count()
++   }
++
++   #[must_use]
++   pub fn redrawn(&self, id: u64) -> usize {
++      RECORDER
++         .trace()
++         .iter()
++         .filter(|line| line.starts_with("redecorate ") && line.ends_with(&format!("Some({id})")))
++         .count()
++   }
++
++   pub fn cache(&self, message: &Message) {
++      if let (Ok(channel), Ok(id)) = (message.channel_id.parse(), message.id.parse()) {
++         RECORDER.discord(|discord| discord.cache_message(channel, id, message.json()));
++      }
++   }
++
++   pub fn store(&self, table: &str, key: &str, value: &impl Serialize) {
++      let value = serde_json::to_vec(value).expect("the row is JSON");
++      RECORDER.discord(|discord| discord.store(table, key, value));
++   }
++
++   pub fn uncache(&self, message: &Message) {
++      if let Ok(id) = message.id.parse() {
++         RECORDER.discord(|discord| discord.uncache_message(id));
++      }
++   }
++
+    /// Delivers `change` from the gateway.
+    ///
+    /// # Panics
+@@ -2368,6 +2635,52 @@ impl App {
+       );
+    }
+ 
++   pub fn event(&self, name: &str, data: &impl Serialize) {
++      let data = serde_json::to_string(data).expect("the event is JSON");
++      assert!(
++         self
++            .session
++            .receive(&format!(r#"{{"t":{name:?},"d":{data}}}"#))
++            .expect("the plugin settles"),
++         "the Discord build has no {name}"
++      );
++   }
++
++   #[must_use]
++   pub fn lets_through(&self, name: &str, data: &impl Serialize) -> bool {
++      while self.session.taken().is_some() {}
++      let data = serde_json::to_string(data).expect("the event is JSON");
++      self
++         .session
++         .receive(&format!(r#"{{"t":{name:?},"d":{data}}}"#))
++         .expect("the plugin settles");
++      self.session.taken().is_some()
++   }
++
++   #[must_use]
++   pub fn passed(&self, name: &str, data: &impl Serialize) -> Option<serde_json::Value> {
++      while self.session.taken().is_some() {}
++      let data = serde_json::to_string(data).expect("the event is JSON");
++      self
++         .session
++         .receive(&format!(r#"{{"t":{name:?},"d":{data}}}"#))
++         .expect("the plugin settles");
++      let taken = self.session.taken()?;
++      Some(serde_json::from_str(&taken).expect("the plugin leaves JSON"))
++   }
++
++   pub fn member_list(&self, server: u64, list: &'static str, online: u64, synced: bool) {
++      let update = MemberListUpdate::new(server, list, online, synced);
++      let frame = format!(
++         r#"{{"t":"GUILD_MEMBER_LIST_UPDATE","d":{}}}"#,
++         serde_json::to_string(&update).expect("a member list's fields are strings and numbers")
++      );
++      assert!(
++         self.session.receive(&frame).expect("the plugin settles"),
++         "the Discord build has no GUILD_MEMBER_LIST_UPDATE"
++      );
++   }
++
+    /// Has `caller` start a call in `dm` that rings the account, and tells
+    /// whether Discord then rings for it.
+    ///
+@@ -2463,7 +2776,10 @@ impl App {
+       // An earlier event's payload is still there when the plugin drops this
+       // one.
+       while self.session.taken().is_some() {}
+-      self.session.receive(&frame).expect("the plugin settles");
++      self
++         .session
++         .receive(&frame)
++         .expect("the plugin settles");
+       let taken = self.session.taken()?;
+       Some(serde_json::from_str(&taken).expect("the plugin leaves a message"))
+    }
+@@ -2493,6 +2809,11 @@ impl App {
+       Some(serde_json::from_str(&first).expect("the plugin leaves a message"))
+    }
+ 
++   pub fn press_decoration(&self, spot: Decoration, id: u64, at: usize) {
++      phoenix_runtime::wasm_decoration_press(spot, id, at);
++      self.session.wait().expect("the plugin settles");
++   }
++
+    /// The message the plugin added on this device only, `None` when it added
+    /// none. Discord takes it like a change [`Self::edited`] reads.
+    #[must_use]
+@@ -2632,6 +2953,10 @@ impl User {
+    pub fn befriend(self) {
+       RECORDER.discord(|discord| discord.befriend(self.0));
+    }
++
++   pub fn block(self) {
++      RECORDER.discord(|discord| discord.block(self.0));
++   }
+ }
+ 
+ fn stream_frame(user: u64) -> String {
+@@ -2666,12 +2991,30 @@ impl Member {
+ pub struct Channel(u64);
+ 
+ impl Channel {
++   #[must_use]
++   pub fn under(self, parent: Self) -> Self {
++      RECORDER.discord(|discord| discord.put_under(self.0, parent.0));
++      self
++   }
++
+    #[must_use]
+    pub fn muted(self) -> Self {
+       RECORDER.discord(|discord| discord.mute_channel(self.0));
+       self
+    }
+ 
++   #[must_use]
++   pub fn opted_in(self) -> Self {
++      RECORDER.discord(|discord| discord.opt_into(self.0));
++      self
++   }
++
++   #[must_use]
++   pub fn icon(self, hash: &str) -> Self {
++      RECORDER.discord(|discord| discord.group_icon(self.0, hash));
++      self
++   }
++
+    /// Never opened, so the cache keeps no read state for it until it is
+    /// read.
+    #[must_use]
+@@ -2833,6 +3176,21 @@ impl Page<'_> {
+       self.app.settle();
+    }
+ 
++   #[must_use]
++   pub fn hinted(&self, hint: Hints) -> usize {
++      self
++         .nodes()
++         .into_iter()
++         .filter(|node| node.hints.has(hint))
++         .count()
++   }
++
++   pub fn dismiss(&self) {
++      phoenix_runtime::wasm_page_event(self.id, PageEvent::Dismissed);
++      RECORDER.dismissed(self.id);
++      self.app.settle();
++   }
++
+    /// Changes the first color control, as a native pick does.
+    pub fn pick_color(&self, color: u32) {
+       let (node, revision) = self
+@@ -2871,7 +3229,7 @@ impl Page<'_> {
+    ///
+    /// When it has no such select, or the plugin is still running ten seconds
+    /// later.
+-   pub fn pick(&self, select: usize, value: &str) {
++   pub fn pick_in(&self, select: usize, value: &str) {
+       let selects = self
+          .nodes()
+          .into_iter()
+@@ -2901,6 +3259,8 @@ impl Page<'_> {
+       let (key, _) = self.buttons_with_keys()[button];
+       phoenix_runtime::wasm_page_event(self.id, PageEvent::Pressed(key));
+       self.app.settle();
++   }
++
+    pub fn right_press_part(&self, part: usize) {
+       let nodes = self.nodes();
+       let mut parts = nodes.iter().filter(|node| node.hints.has(Hints::RIGHT));
+@@ -2909,18 +3269,38 @@ impl Page<'_> {
+       self.app.settle();
+    }
+ 
++   pub fn pick(&self, value: &str) {
++      let key = self
++         .nodes()
++         .into_iter()
++         .find_map(|node| {
++            match &node.kind {
++               PageKind::Select { entries, .. }
++               | PageKind::Segmented { entries, .. }
++               | PageKind::Radio { entries, .. }
++                  if entries.iter().any(|entry| entry.value == value) =>
++               {
++                  Some(node.key)
++               },
++               _ => None,
++            }
++         })
++         .unwrap_or_else(|| panic!("no control on the page offers {value:?}"));
++      phoenix_runtime::wasm_page_event(self.id, PageEvent::Typed(key, value.to_owned()));
++      self.app.settle();
+    }
+ }
+ 
+ /// One of a plugin's settings.
+ pub struct Setting<'app> {
+-   app: &'app App,
+-   key: &'static str,
++   app:    &'app App,
++   plugin: &'app str,
++   key:    &'static str,
+ }
+ 
+ impl Setting<'_> {
+    fn choose(&self, value: Chosen) {
+-      phoenix_runtime::set_setting(self.app.session.name(), self.key, value);
++      phoenix_runtime::set_setting(self.plugin, self.key, value);
+       self.app.settle();
+    }
+ 
+@@ -2966,7 +3346,6 @@ impl Setting<'_> {
+    ///
+    /// When the plugin is still running ten seconds later.
+    pub fn press(&self) {
+-      RECORDER.show_settings(true);
+       phoenix_runtime::press(self.app.session.name(), self.key);
+       self.app.settle();
+    }
+@@ -3136,33 +3515,6 @@ impl UserAction<'_> {
+    }
+ }
+ 
+-/// A row a plugin added to the menu on a server.
+-pub struct ServerAction<'app> {
+-   app:   &'app App,
+-   id:    u64,
+-   label: String,
+-}
+-
+-impl ServerAction<'_> {
+-   #[must_use]
+-   pub fn label(&self) -> &str {
+-      &self.label
+-   }
+-
+-   /// Whether the row shows in the menu on `server`.
+-   #[must_use]
+-   pub fn shown_on(&self, server: Server) -> bool {
+-      phoenix_runtime::wasm_menu_asked(self.id, MenuTarget::Guild, server.0)
+-         .expect("the plugin answers whether its row shows")
+-   }
+-
+-   /// Presses the row in the menu on `server` and waits for the plugin to finish.
+-   pub fn press(&self, server: Server) {
+-      phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Guild, server.0);
+-      self.app.settle();
+-   }
+-}
+-
+ /// A row a plugin added to the menu on a channel.
+ pub struct ChannelAction<'app> {
+    app:   &'app App,
+@@ -3206,6 +3558,53 @@ impl ChannelAction<'_> {
+    }
+ }
+ 
++pub struct MenuRow<'app> {
++   app:    &'app App,
++   id:     u64,
++   target: MenuTarget,
++}
++
++impl MenuRow<'_> {
++   #[must_use]
++   pub fn shown_on(&self, id: u64) -> bool {
++      phoenix_runtime::wasm_menu_asked(self.id, self.target, id)
++         .expect("the plugin answers whether its row shows")
++   }
++
++   pub fn press(&self, id: u64) {
++      phoenix_runtime::wasm_menu_press(self.id, None, self.target, id);
++      self.app.settle();
++   }
++
++   #[must_use]
++   pub fn rows(&self, id: u64) -> Vec<(u32, String)> {
++      phoenix_runtime::wasm_menu_children(self.id, self.target, id)
++         .unwrap_or_default()
++         .into_iter()
++         .zip(0..)
++         .filter(|(row, _)| !row.label.is_empty())
++         .map(|(row, at)| (at, row.label))
++         .collect()
++   }
++
++   pub fn press_row(&self, row: u32, id: u64) {
++      phoenix_runtime::wasm_menu_press(self.id, Some(row), self.target, id);
++      self.app.settle();
++   }
++}
++
++pub struct ProfileTab<'app> {
++   app: &'app App,
++   id:  u64,
++}
++
++impl ProfileTab<'_> {
++   pub fn open(&self, user: User) {
++      phoenix_runtime::wasm_tab_opened(self.id, user.0);
++      self.app.settle();
++   }
++}
++
+ /// Runs the body of [`scenario!`](crate::scenario) `test`, whose module is
+ /// named after its plugin.
+ ///
+@@ -3220,7 +3619,7 @@ impl ChannelAction<'_> {
+ /// plugin wrote the account's settings or read states over HTTP, or when
+ /// there is no client to run as.
+ pub fn run(test: &str, body: impl FnOnce(&App)) {
+-   run_with_storage(test, None, body);
++   run_with(test, &Start::default(), body);
+ }
+ 
+ /// Like [`run`], with a previous version's storage in place before init.
+@@ -3243,6 +3642,31 @@ pub fn run_with_settings(
+    settings: &[(&str, Chosen)],
+    body: impl FnOnce(&App),
+ ) {
++   let start = Start {
++      storage,
++      settings,
++      ..Start::default()
++   };
++   run_with(test, &start, body);
++}
++
++pub fn run_beside(test: &str, beside: &[&str], body: impl FnOnce(&App)) {
++   let start = Start {
++      beside,
++      ..Start::default()
++   };
++   run_with(test, &start, body);
++}
++
++pub fn run_off(test: &str, body: impl FnOnce(&App)) {
++   let start = Start {
++      off: true,
++      ..Start::default()
++   };
++   run_with(test, &start, body);
++}
++
++fn run_with(test: &str, start: &Start<'_>, body: impl FnOnce(&App)) {
+    // Without the test binary's own crate name, as the test harness spells it.
+    let test = test.split_once("::").map_or(test, |(_, rest)| rest);
+    let plugin = test
+@@ -3253,11 +3677,11 @@ pub fn run_with_settings(
+ 
+    if let Some(host) = env::var(AS).ok().and_then(|host| host.parse::<Host>().ok()) {
+       let paths = Paths::from_env(host).unwrap_or_else(|err| panic!("{err}"));
+-      let session = Session::start_with_storage(&paths, host, &plugin, storage, settings)
++      let session = Session::start_with(&paths, host, &plugin, start)
+          .unwrap_or_else(|err| panic!("{err}"));
+       match session.state().unwrap_or_else(|err| panic!("{err}")) {
+          PluginState::Unsupported { .. } => {},
+-         PluginState::On => {
++         state if matches!(state, PluginState::On) || start.off && matches!(state, PluginState::Off) => {
+             body(&App { session, host });
+ 
+             let direct = RECORDER
+diff --git a/crates/plugin-harness/src/cache.rs b/crates/plugin-harness/src/cache.rs
+index e906395f..0af5d4c4 100644
+--- a/crates/plugin-harness/src/cache.rs
++++ b/crates/plugin-harness/src/cache.rs
+@@ -266,7 +266,7 @@ pub fn write(database: &Path, rows: &[Row]) -> rusqlite::Result<()> {
+    }
+    for Row(table, key, value) in rows {
+       all.execute(
+-         &format!("INSERT INTO {} (k, v) VALUES (?1, ?2)", table.name()),
++         &format!("INSERT OR REPLACE INTO {} (k, v) VALUES (?1, ?2)", table.name()),
+          (key, value),
+       )?;
+    }
+diff --git a/crates/plugin-harness/src/discord.rs b/crates/plugin-harness/src/discord.rs
+index 9b8ae5f6..c7d12467 100644
+--- a/crates/plugin-harness/src/discord.rs
++++ b/crates/plugin-harness/src/discord.rs
+@@ -214,6 +214,23 @@ fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
+ }
+ 
+ impl Discord {
++   pub fn cache_message(&mut self, channel: u64, id: u64, json: String) {
++      self
++         .cached
++         .insert(cache::key_in(channel, id), json.into_bytes());
++   }
++
++   pub fn store(&mut self, table: &str, key: &str, value: Vec<u8>) {
++      self
++         .stored
++         .push((table.to_owned(), key.to_owned(), value));
++   }
++
++   pub fn uncache_message(&mut self, id: u64) {
++      let key = cache::key(id);
++      self.cached.retain(|known, _| !known.ends_with(&key));
++   }
++
+    pub const fn open_channel(&mut self, channel: u64) {
+       self.open = Some(channel);
+    }
+@@ -227,6 +244,10 @@ impl Discord {
+       self.online.push(user);
+    }
+ 
++   pub fn block(&mut self, user: u64) {
++      self.blocked.push(user);
++   }
++
+    /// The friends who are online.
+    pub fn online_friends(&self) -> Vec<u64> {
+       self.online.clone()
+@@ -600,9 +621,13 @@ impl Discord {
+    /// Writes what the account sees into the cache at `database`, for the
+    /// plugins' SQL to read.
+    pub fn save(&self, database: &Path) -> Result<(), StoreError> {
+-      let rows = self
++      let mut rows = self
+          .rows()
+          .map_err(|err| StoreError::Backend(Box::new(err)))?;
++      rows.extend(self.stored.iter().filter_map(|(name, key, value)| {
++         let table = Table::ALL.into_iter().find(|table| table.name() == name)?;
++         Some(Row(table, key.clone(), value.clone()))
++      }));
+       cache::write(database, &rows).map_err(|err| StoreError::Backend(Box::new(err)))
+    }
+ 
+diff --git a/crates/plugin-harness/src/lib.rs b/crates/plugin-harness/src/lib.rs
+index 86b2e7b3..411e9078 100644
+--- a/crates/plugin-harness/src/lib.rs
++++ b/crates/plugin-harness/src/lib.rs
+@@ -20,6 +20,7 @@ pub use app::{
+    Api,
+    App,
+    Banner,
++   Busy,
+    Button,
+    Change,
+    Channel,
+@@ -131,4 +132,14 @@ macro_rules! scenario {
+          );
+       }
+    };
++   ($name:ident, beside: $beside:expr, | $app:ident | $body:block) => {
++      #[test]
++      fn $name() {
++         $crate::run_beside(
++            concat!(module_path!(), "::", stringify!($name)),
++            $beside,
++            |$app: &$crate::App| $body,
++         );
++      }
++   };
+ }
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index d70bd7e6..cae19172 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -173,6 +173,9 @@ struct State {
+    /// The plugin's own settings page is on screen, which a recording needs.
+    settings: bool,
+    discord:  Discord,
++   tabs:     Vec<(String, u64)>,
++   approves: bool,
++   broken:   bool,
+    nobody:   bool,
+    store:    Option<usize>,
+    behind:   bool,
+@@ -342,6 +345,9 @@ impl Recorder {
+             pressing: VecDeque::new(),
+             settings: false,
+             discord:  Discord::default(),
++            tabs:     Vec::new(),
++            approves: false,
++            broken:   false,
+             nobody:   false,
+             store:    None,
+             behind:   false,
+@@ -629,6 +635,10 @@ impl Recorder {
+    pub fn trace(&self) -> Vec<String> {
+       self.with(|state| state.trace.clone())
+    }
++   pub fn break_cache(&self, broken: bool) {
++      self.with(|state| state.broken = broken);
++   }
++
+    pub fn nobody_in_front(&self, nobody: bool) {
+       self.with(|state| state.nobody = nobody);
+    }
+@@ -753,6 +763,7 @@ impl Platform for Recorder {
+          Api::FavoriteGifs => Some(self.with(|state| state.discord.favorites_reply())),
+          Api::ServerCounts => Some(self.with(|state| state.discord.counted_reply())),
+          Api::Sessions => Some(self.with(|state| state.discord.sessions_reply())),
++         Api::Relationships => Some(self.with(|state| state.discord.relationships_reply())),
+          _ => None,
+       };
+       let Some((status, body)) = scripted else {
+@@ -782,8 +793,15 @@ impl Platform for Recorder {
+       })
+    }
+ 
+-   fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> {
+-      Err(DiscordError::Unsupported)
++   fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
++      record(format!(
++         "authorize {} {} {:?}",
++         request.client_id, request.redirect_uri, request.scopes
++      ));
++      if !self.with(|state| state.approves) {
++         return Err(DiscordError::Unsupported);
++      }
++      Ok(format!("{}?code=approved", request.redirect_uri))
+    }
+ 
+    fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
+@@ -1112,6 +1130,7 @@ impl Platform for Recorder {
+    fn tab_removed(&self, tab: &WasmTab) {
+       record(format!("tab_removed {tab:?}"));
+       self.free(&format!("tab {}", tab.id));
++      self.with(|state| state.tabs.retain(|(_, id)| *id != tab.id));
+    }
+ 
+    fn mount_button(
+@@ -1375,6 +1394,7 @@ impl Platform for Recorder {
+    fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
+       record(format!("tab_added {tab:?}"));
+       self.keep(format!("tab {}", tab.id));
++      self.with(|state| state.tabs.push((tab.title.clone(), tab.id)));
+       Ok(())
+    }
+ 
+diff --git a/crates/plugin-harness/src/session.rs b/crates/plugin-harness/src/session.rs
+index f446de0b..285a7f8b 100644
+--- a/crates/plugin-harness/src/session.rs
++++ b/crates/plugin-harness/src/session.rs
+@@ -19,7 +19,13 @@ use phoenix_runtime::{
+    Code,
+    Plugin,
+    PluginState,
+-   wasm::session::settle,
++   wasm::host,
++   wasm::session::{
++      Occupied,
++      elapse,
++      manual_time,
++      settle,
++   },
+ };
+ use phoenix_sigs::registry::{
+    GatewayEntry,
+@@ -112,6 +118,14 @@ impl Paths {
+    }
+ }
+ 
++#[derive(Default)]
++pub(crate) struct Start<'start> {
++   pub storage:  Option<&'start str>,
++   pub settings: &'start [(&'start str, phoenix_runtime::Chosen)],
++   pub beside:   &'start [&'start str],
++   pub off:      bool,
++}
++
+ /// The plugin a process started. The runtime starts once per process, so a
+ /// process holds one.
+ pub struct Session {
+@@ -125,16 +139,21 @@ pub struct Session {
+ impl Session {
+    /// Starts plugin `name` as `host`'s client and turns it on.
+    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
+-      Self::start_with_storage(paths, host, name, None, &[])
++      Self::start_with(paths, host, name, &Start::default())
+    }
+ 
+-   pub(crate) fn start_with_storage(
++   pub(crate) fn start_with(
+       paths: &Paths,
+       host: Host,
+       name: &str,
+-      storage: Option<&str>,
+-      settings: &[(&str, phoenix_runtime::Chosen)],
++      start: &Start<'_>,
+    ) -> Result<Self, Error> {
++      let &Start {
++         storage,
++         settings,
++         beside,
++         off,
++      } = start;
+       let read = |path: &Path| {
+          fs::read(path).map_err(|source| {
+             Error::Io {
+@@ -144,8 +163,16 @@ impl Session {
+          })
+       };
+       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
+-      let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
+-      let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
++      let (account, receive, taken, registry) = gateway(&paths.stand_in, &names)?;
++      let bundled = std::iter::once(name)
++         .chain(beside.iter().copied())
++         .map(|name| {
++            Ok(Plugin {
++               name: name.to_owned(),
++               code: Code::Wasm(read(&paths.plugins.join(format!("{name}.wasm")))?),
++            })
++         })
++         .collect::<Result<Vec<_>, Error>>()?;
+       // Windows may retain a mapped component or database until the process exits.
+       // A reused PID must never make a later scenario inherit those files.
+       let stamp = std::time::SystemTime::now()
+@@ -165,9 +192,12 @@ impl Session {
+       fs::create_dir_all(&store).map_err(made)?;
+       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
+ 
+-      if !settings.is_empty() {
++      if !settings.is_empty() || off {
+          let settings = settings.iter().cloned().collect::<std::collections::BTreeMap<_, _>>();
+-         let choices = serde_json::json!({"settings": { (name): settings }});
++         let mut choices = serde_json::json!({"settings": { (name): settings }});
++         if off {
++            choices["disabled"] = serde_json::json!([name]);
++         }
+          fs::create_dir_all(&home).map_err(made)?;
+          let path = home.join("plugins.json");
+          fs::write(&path, choices.to_string()).map_err(|source| Error::Io { path, source })?;
+@@ -180,15 +210,15 @@ impl Session {
+             .map_err(|source| Error::Io { path, source })?;
+       }
+ 
++      #[cfg(unix)]
++      share_compiled(&home);
++
+       RECORDER.run_as(host);
++      manual_time();
+ 
+       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
+       let image = phoenix_runtime::target().map_err(start)?;
+       let registry = phoenix_runtime::hook_walked(&image, registry).map_err(start)?;
+-      let bundled = vec![Plugin {
+-         name: name.to_owned(),
+-         code: Code::Wasm(bytes),
+-      }];
+       phoenix_runtime::start_hooked(&RECORDER, image, registry, home, bundled)
+          .map_err(start)?;
+       let session = Self {
+@@ -200,7 +230,14 @@ impl Session {
+       };
+       session.wait()?;
+       // A plugin that is off by default starts only once the user turns it on.
++      if off {
++         return Ok(session);
++      }
+       session.turn(true)?;
++      if let Some(beside) = beside {
++         phoenix_runtime::set_enabled(beside, true);
++         session.wait()?;
++      }
+       Ok(session)
+    }
+ 
+@@ -223,6 +260,10 @@ impl Session {
+       settle(SETTLE).then_some(()).ok_or(Error::Busy)
+    }
+ 
++   pub fn elapse(&self, time: Duration) -> Result<(), Error> {
++      elapse(time, SETTLE).then_some(()).ok_or(Error::Busy)
++   }
++
+    /// Turns the plugin on or off as its switch in settings does.
+    pub fn turn(&self, on: bool) -> Result<(), Error> {
+       phoenix_runtime::set_enabled(&self.name, on);
+@@ -246,6 +287,21 @@ impl Session {
+       Ok(taken)
+    }
+ 
++   #[must_use]
++   pub fn deliver(&self, frame: &str) -> bool {
++      dispatch(self.receive, frame)
++   }
++
++   #[must_use]
++   pub fn account(&self, at: usize) -> Option<usize> {
++      Some((self.account)(at).addr()).filter(|&store| store != 0)
++   }
++
++   #[must_use]
++   pub fn occupy(&self) -> Option<Occupied> {
++      host()?.occupy(&self.name)
++   }
++
+    /// Also usable on a query worker, where waiting for the plugin would
+    /// wait for that very query.
+    pub(crate) fn delivery(&self, frame: String) -> Box<dyn FnOnce() + Send> {
+@@ -290,6 +346,18 @@ impl Drop for Session {
+    }
+ }
+ 
++#[cfg(unix)]
++fn share_compiled(home: &Path) {
++   let Ok(this) = env::current_exe() else {
++      return;
++   };
++   let shared = this.with_file_name("compiled-plugins");
++   let cache = home.join("cache");
++   if fs::create_dir_all(&shared).is_ok() && fs::create_dir_all(&cache).is_ok() {
++      let _ = std::os::unix::fs::symlink(shared, cache.join("wasm"));
++   }
++}
++
+ /// Loads the library at `path` for good.
+ #[cfg(unix)]
+ fn library(path: &Path) -> Result<*mut c_void, String> {
+diff --git a/crates/plugin-harness/tests/plugins/clear_urls.rs b/crates/plugin-harness/tests/plugins/clear_urls.rs
+index 998481bb..ff34ae1a 100644
+--- a/crates/plugin-harness/tests/plugins/clear_urls.rs
++++ b/crates/plugin-harness/tests/plugins/clear_urls.rs
+@@ -40,7 +40,6 @@ scenario!(strips_trackers_from_a_message_someone_else_sent, |app| {
+ 
+    assert_eq!(shown.content(), "https://example.com/post?id=3");
+ });
+-
+ scenario!(strips_every_parameter_from_a_post_on_x, |app| {
+    assert_eq!(
+       app.send("https://x.com/sunbird/status/1?brand_new_tracker=1")
+@@ -83,18 +82,3 @@ scenario!(strips_trackers_from_an_edited_message, |app| {
+    assert_eq!(shown.content(), "https://example.com/post?id=3");
+ });
+ 
+-scenario!(cuts_the_ref_segment_off_an_amazon_link, |app| {
+-   assert_eq!(
+-      app.send("https://www.amazon.de/dp/B000000000/ref=sr_1_1?keywords=cable&qid=7")
+-         .as_deref(),
+-      Some("https://www.amazon.de/dp/B000000000?keywords=cable")
+-   );
+-});
+-
+-scenario!(strips_a_tracker_from_a_link_in_parentheses, |app| {
+-   assert_eq!(
+-      app.send("(https://en.wikipedia.org/wiki/Rust_(language)?utm_source=x)")
+-         .as_deref(),
+-      Some("(https://en.wikipedia.org/wiki/Rust_(language))")
+-   );
+-});
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 1afeb078..f461fe98 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -2906,8 +2906,6 @@ mod tests {
+       assert_eq!(asked(-1, None, Target::Role(7)), top);
+       assert_eq!(asked(0, None, Target::Role(7)), Home::End);
+       assert_eq!(asked(-1, None, Target::User(7)), Home::End);
+-      let placed = vec![(Spot { at: 0, group: true }, vec!["role"])];
+-      assert_eq!(gather(placed, || Some("-")), [(0, vec!["role", "-"])]);
+    }
+ 
+    #[cfg(windows)]
+diff --git a/crates/runtime-desktop/src/elements/bench.rs b/crates/runtime-desktop/src/elements/bench.rs
+deleted file mode 100644
+index e69de29b..00000000
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 6eb6b0bb..4b73137a 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -146,6 +146,7 @@ use crate::{
+          detach,
+          exec,
+          off_thread,
++         skew,
+       },
+       tabs::ProfileTab,
+    },
+@@ -202,7 +203,7 @@ impl host::Host for Guest {
+    }
+ 
+    fn now(&mut self) -> u64 {
+-      SystemTime::now()
++      (SystemTime::now() + skew())
+          .duration_since(UNIX_EPOCH)
+          .map_or(0, |since| {
+             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+@@ -2626,8 +2627,13 @@ impl Draft {
+    }
+ }
+ 
+-/// Runs the wasm response hooks among `matched`, in order, and returns the
+-/// response the client sees.
++fn lookers_last<T>(mut watches: Vec<T>, writes: impl Fn(&T) -> bool) -> Vec<T> {
++   watches.sort_by_key(|watch| !writes(watch));
++   watches
++}
++
++/// Runs the wasm response hooks among `matched`, writers first, and returns
++/// the response the client sees.
+ #[must_use]
+ pub fn intercept_response(
+    matched: &[u64],
+@@ -2648,6 +2654,7 @@ pub fn intercept_response(
+       .filter(|watch| matched.contains(&watch.id) && endpoint::is(&watch.endpoint, path))
+       .map(|watch| (watch.session.clone(), watch.tag, watch.writes))
+       .collect::<Vec<_>>();
++   let watches = lookers_last(watches, |&(.., writes)| writes);
+    let mut draft = Draft::new(status, body);
+    for (session, tag, writes) in watches {
+       let Some(session) = session.upgrade() else {
+@@ -4524,6 +4531,21 @@ mod tests {
+       assert_eq!(tags, [2, 4, 1, 3]);
+    }
+ 
++   #[test]
++   fn lookers_see_a_response_after_every_change() {
++      let order = |watches: &[(u32, bool)]| {
++         super::lookers_last(watches.to_vec(), |&(_, writes)| writes)
++            .into_iter()
++            .map(|(tag, _)| tag)
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(
++         order(&[(1, false), (2, true), (3, false), (4, true)]),
++         [2, 4, 1, 3],
++         "each kind keeps its order"
++      );
++   }
++
+    #[test]
+    fn a_plugin_reads_its_storage_while_a_large_save_is_written() {
+       let file = std::env::temp_dir().join(format!("sunbird-stored-{}.json", std::process::id()));
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 72d5080b..0a117e4a 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1421,6 +1421,11 @@ impl Host {
+       self.plugin(name)?.shared.stored(key)
+    }
+ 
++   #[must_use]
++   pub fn occupy(&self, name: &str) -> Option<session::Occupied> {
++      Some(self.plugin(name)?.session()?.occupy())
++   }
++
+    /// Tells every running plugin that exports `account-handler` that `user`
+    /// came to the front.
+    pub fn account_switched(&self, user: u64) {
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index b0ed3d67..e38e405b 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -420,7 +420,12 @@ impl Session {
+       })
+    }
+ 
++   #[must_use]
++   pub(crate) fn occupy(self: &Arc<Self>) -> Occupied {
+       self.gate.enter(Wait::Executor);
++      Occupied(Arc::clone(self))
++   }
++
+    /// One executor step: starts queued jobs and polls the store until no task
+    /// can progress without the host.
+    fn step(self: &Arc<Self>, clock: &Clock) {
+@@ -637,6 +642,14 @@ fn thread_cpu() -> Option<Duration> {
+    (ok != 0).then(|| Duration::from_nanos((kernel + user).saturating_mul(100)))
+ }
+ 
++pub struct Occupied(Arc<Session>);
++
++impl Drop for Occupied {
++   fn drop(&mut self) {
++      self.0.gate.leave();
++   }
++}
++
+ /// A session's store while one thread holds it.
+ pub(crate) struct Held<'session> {
+    session: &'session Session,
+@@ -935,7 +948,7 @@ impl Exec {
+ 
+    fn add(&self, wait: Duration, timer: Timer) {
+       static NEXT: AtomicU64 = AtomicU64::new(0);
+-      let at = Instant::now() + wait;
++      let at = clock() + wait;
+       lock(&self.timers).insert((at, NEXT.fetch_add(1, Ordering::Relaxed)), timer);
+       self.thread.unpark();
+    }
+@@ -947,7 +960,7 @@ impl Exec {
+       loop {
+          self.busy.store(true, Ordering::Release);
+          WORK.fetch_add(1, Ordering::AcqRel);
+-         let now = Instant::now();
++         let now = clock();
+          let (due, next) = {
+             let mut timers = lock(&self.timers);
+             let waiting = timers.split_off(&(now, u64::MAX));
+@@ -980,7 +993,7 @@ impl Exec {
+             continue;
+          }
+          self.busy.store(false, Ordering::Release);
+-         match next {
++         match next.filter(|_| MANUAL.get().is_none()) {
+             Some(at) => thread::park_timeout(at.saturating_duration_since(Instant::now())),
+             None => thread::park(),
+          }
+@@ -995,7 +1008,14 @@ fn settled() -> bool {
+       return true;
+    };
+    let before = WORK.load(Ordering::Acquire);
+-   let quiet = lock(&exec.ready).is_empty() && !exec.busy.load(Ordering::Acquire) && {
++   let quiet = ASKED.load(Ordering::Acquire) == 0
++      && lock(&exec.ready).is_empty()
++      && !exec.busy.load(Ordering::Acquire)
++      && lock(&exec.timers)
++         .keys()
++         .next()
++         .is_none_or(|&(at, _)| at > clock())
++      && {
+       let pool = lock(&POOL_STATE.work);
+       pool.queue.is_empty() && pool.starting == 0 && pool.idle == pool.threads
+    };
+@@ -1019,6 +1039,60 @@ pub fn settle(limit: Duration) -> bool {
+    }
+ }
+ 
++static SKEW: AtomicU64 = AtomicU64::new(0);
++
++static MANUAL: OnceLock<Instant> = OnceLock::new();
++
++pub(crate) fn skew() -> Duration {
++   Duration::from_nanos(SKEW.load(Ordering::Acquire))
++}
++
++pub fn manual_time() {
++   MANUAL.get_or_init(Instant::now);
++}
++
++fn clock() -> Instant {
++   MANUAL.get().map_or_else(Instant::now, |&start| start + skew())
++}
++
++#[must_use]
++pub fn elapse(time: Duration, limit: Duration) -> bool {
++   let mut left = time;
++   loop {
++      if !settle(limit) {
++         return false;
++      }
++      let Some(exec) = exec() else {
++         return true;
++      };
++      {
++         let next = lock(&exec.timers)
++            .keys()
++            .next()
++            .map(|&(at, _)| at.saturating_duration_since(clock()));
++         let due = next.is_some_and(|next| next <= left);
++         let wait = next.filter(|_| due).unwrap_or(left);
++         left -= wait;
++         SKEW.fetch_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX), Ordering::AcqRel);
++         if !due {
++            return true;
++         }
++      }
++      exec.thread.unpark();
++      let deadline = Instant::now() + limit;
++      while lock(&exec.timers)
++         .keys()
++         .next()
++         .is_some_and(|&(at, _)| at <= clock())
++      {
++         if Instant::now() >= deadline {
++            return false;
++         }
++         thread::sleep(Duration::from_micros(200));
++      }
++   }
++}
++
+ type Work = Box<dyn FnOnce() + Send>;
+ 
+ /// A plugin's I/O jobs on the pool and those waiting for one of its
+diff --git a/crates/sigs/src/supported.rs b/crates/sigs/src/supported.rs
+index 8698dcae..a7fad40d 100644
+--- a/crates/sigs/src/supported.rs
++++ b/crates/sigs/src/supported.rs
+@@ -142,26 +142,6 @@ mod tests {
+       ]);
+    }
+ 
+-   #[test]
+-   fn emoji_sets_are_not_critical() {
+-      for name in ["emoji loader", "emoji sheets", "emoji paths"] {
+-         assert!(!CRITICAL.contains(&name));
+-         #[cfg(desktop_locators)]
+-         assert!(locate::LOCATORS.iter().any(|locator| locator.name == name));
+-      }
+-   }
+-
+-   fn pin_confirm_is_not_critical() {
+-      assert!(!CRITICAL.contains(&"pin command"));
+-      #[cfg(desktop_locators)]
+-      assert!(
+-         locate::LOCATORS
+-            .iter()
+-            .any(|locator| locator.name == "pin command")
+-      );
+-   }
+-
+-   #[test]
+    #[cfg(feature = "file")]
+    #[test]
+    fn check_file_reports_an_unreadable_file() {

@@ -1,0 +1,988 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Show who is in voice
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/voice_indicator.rs          | 156 ++++++-
+ crates/runtime/src/gateway.rs                 |   1 +
+ crates/runtime/src/voice.rs                   | 108 +++++
+ plugins/Cargo.lock                            |   1 -
+ plugins/voice-indicator/Cargo.toml            |   1 -
+ plugins/voice-indicator/src/lib.rs            | 437 +++++++++++-------
+ 6 files changed, 520 insertions(+), 184 deletions(-)
+ create mode 100644 crates/runtime/src/voice.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/voice_indicator.rs b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+index e3c8b00a..597c296a 100644
+--- a/crates/plugin-harness/tests/plugins/voice_indicator.rs
++++ b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+@@ -1,4 +1,8 @@
+-use phoenix_runtime::Decoration;
++use phoenix_runtime::{
++   Decoration,
++   MenuTarget,
++   voice,
++};
+ use plugin_harness::{
+    App,
+    Change,
+@@ -17,11 +21,10 @@ fn beside(app: &App, spot: Decoration, user: u64) -> Vec<String> {
+          if !drawn.text().starts_with("In Voice Chat") {
+             return drawn.text();
+          }
+-         let speaker = drawn
++         let struck = drawn
+             .icons()
+-            .any(|icon| icon.frames.iter().any(|svg| svg.contains("M12 3a1")));
+-         if speaker { SPEAKER } else { STRUCK }.to_owned()
+             .any(|icon| icon.frames.iter().any(|svg| svg.contains("Slash\"")));
++         if struck { STRUCK } else { SPEAKER }.to_owned()
+       })
+       .collect()
+ }
+@@ -109,6 +112,20 @@ scenario!(another_account_signing_in_ends_no_call, |app| {
+    assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
+ });
+ 
++scenario!(knows_who_was_in_voice_before_discord, |app| {
++   let user = app.user().id();
++   voice::carried(&format!(
++      r#"{{"id":"40","voice_states":[
++         {{"user_id":"{user}","channel_id":"500","self_mute":true}}]}}"#
++   ));
++
++   assert_eq!(beside(app, Decoration::MemberName, user), [STRUCK]);
++   assert!(
++      app.menu_row(MenuTarget::User, "Copy Voice Channel Link")
++         .shown_on(user)
++   );
++});
++
+ scenario!(strikes_the_speaker_for_a_muted_microphone, |app| {
+    let user = app.user().id();
+ 
+@@ -130,6 +147,23 @@ scenario!(draws_only_where_it_is_switched_on, |app| {
+    assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
+ });
+ 
++scenario!(indicator_never_joins_voice_on_its_own, |app| {
++   let user = app.user();
++   let row = app.menu_row(MenuTarget::User, "Copy Voice Channel Link");
++   assert!(!row.shown_on(user.id()));
++
++   app.change(Change::Voice {
++      user:    user.id(),
++      channel: Some(500),
++   });
++   assert!(row.shown_on(user.id()));
++   row.press(user.id());
++
++   assert_eq!(app.copied().len(), 1);
++   assert!(app.copied()[0].ends_with("/500"), "{:?}", app.copied());
++   assert!(app.requests().is_empty(), "{:?}", app.requests());
++});
++
+ scenario!(draws_only_in_the_member_list_with_headers_off, |app| {
+    let user = app.user().id();
+    app.change(Change::Voice {
+@@ -170,7 +204,7 @@ scenario!(keeps_a_place_switched_off_after_a_restart, |app| {
+    assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
+ });
+ 
+-scenario!(forgets_server_voice_on_a_reconnect_but_not_calls, |app| {
++scenario!(a_login_that_lists_no_server_ends_no_voice, |app| {
+    let (in_server, in_call) = (app.user().id(), app.user().id());
+    app.change(Change::Streaming {
+       user:    in_server,
+@@ -185,11 +219,121 @@ scenario!(forgets_server_voice_on_a_reconnect_but_not_calls, |app| {
+ 
+    app.change(Change::Presences);
+ 
+-   assert_eq!(beside(app, Decoration::MemberName, in_server), [""; 0]);
++   assert_eq!(beside(app, Decoration::MemberName, in_server), [SPEAKER]);
+    assert_eq!(beside(app, Decoration::MemberName, in_call), [SPEAKER]);
+ });
++
++fn room(app: &App, everyone: u64, overwrites: &serde_json::Value) {
++   app.store(
++      "guilds",
++      &format!("{:020}", 5000),
++      &json!({
++         "properties": { "owner_id": "99", "name": "Home" },
++         "roles": { "5000": { "id": "5000", "permissions": everyone.to_string() } },
++      }),
++   );
++   app.store(
++      "members",
++      &format!("{:020}:{:020}", 5000, app.me()),
++      &json!({ "user_id": app.me().to_string(), "roles": ["5001"] }),
++   );
++   app.store(
++      "channels",
++      &format!("{:020}:{:020}", 5000, 6000),
++      &json!({
++         "id": "6000", "guild_id": "5000", "type": 2, "name": "Lounge",
++         "permission_overwrites": overwrites,
++      }),
++   );
++}
++
++fn join(app: &App, user: u64) {
++   app.event(
++      "VOICE_STATE_UPDATE",
++      &json!({ "user_id": user.to_string(), "guild_id": "5000", "channel_id": "6000" }),
++   );
++}
++
++const SEE: u64 = 1 << 10;
++const SEE_AND_JOIN: u64 = SEE | 1 << 20;
++
++scenario!(nobody_is_given_away_in_a_hidden_channel, |app| {
++   if in_a_message(app) == SPEAKER {
++      return;
++   }
++   let user = app.user().id();
++   let hidden = json!([{ "id": "5000", "type": 0, "allow": "0", "deny": SEE.to_string() }]);
++   room(app, SEE_AND_JOIN, &hidden);
++   join(app, user);
++
++   assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
++   assert!(
++      !app
++         .menu_row(MenuTarget::User, "Copy Voice Channel Link")
++         .shown_on(user)
++   );
++});
++
++scenario!(a_role_can_open_a_hidden_channel, |app| {
++   if in_a_message(app) == SPEAKER {
++      return;
++   }
++   let user = app.user().id();
++   let rules = json!([
++      { "id": "5000", "type": 0, "allow": "0", "deny": SEE.to_string() },
++      { "id": "5001", "type": 0, "allow": SEE.to_string(), "deny": "0" },
++   ]);
++   room(app, SEE_AND_JOIN, &rules);
++   join(app, user);
++
++   let drawn = app.decorations(Decoration::MemberName, user);
++   assert_eq!(drawn[0].text(), "In Voice Chat\nLounge");
++   assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
++});
++
++scenario!(a_lock_marks_a_channel_i_cannot_join, |app| {
++   if in_a_message(app) == SPEAKER {
++      return;
++   }
++   let user = app.user().id();
++   room(app, SEE, &json!([]));
++   join(app, user);
++
++   let drawn = app.decorations(Decoration::MemberName, user);
++   let icon = drawn[0].icons().next().expect("an icon");
+    assert!(
+       icon.frames[0].contains("\"VoiceLock\""),
+       "{:?}",
+       icon.frames
+    );
++});
++
++scenario!(the_menu_gives_nobody_away_before_a_name_was_drawn, |app| {
++   if in_a_message(app) == SPEAKER {
++      return;
++   }
++   let user = app.user().id();
++   let hidden = json!([{ "id": "5000", "type": 0, "allow": "0", "deny": SEE.to_string() }]);
++   room(app, SEE_AND_JOIN, &hidden);
++   join(app, user);
++
++   assert!(
++      !app
++         .menu_row(MenuTarget::User, "Copy Voice Channel Link")
++         .shown_on(user)
++   );
++});
++
++scenario!(a_failed_read_gives_nobody_away, |app| {
++   if in_a_message(app) == SPEAKER {
++      return;
++   }
++   let user = app.user().id();
++   let hidden = json!([{ "id": "5000", "type": 0, "allow": "0", "deny": SEE.to_string() }]);
++   room(app, SEE_AND_JOIN, &hidden);
++   app.break_cache(true);
++   join(app, user);
++
++   assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
++   app.break_cache(false);
++});
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 5bb71f6e..26505745 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -1305,6 +1305,7 @@ unsafe fn run_detour(
+       ("GUILD_CREATE", Some(json)) => {
+          crate::guard!("gateway: voice of a server", (), crate::voice::server(json));
+       },
++      ("GUILD_DELETE" | "CALL_DELETE", Some(json)) => crate::voice::gone(json),
+       _ => {},
+    }
+ 
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+new file mode 100644
+index 00000000..bfd0c614
+--- /dev/null
++++ b/crates/runtime/src/voice.rs
+@@ -0,0 +1,108 @@
++   collections::{
++      HashMap,
++      HashSet,
++   },
++pub const STATE_KEY: &str = "sunbird:voice-state:";
++   guild:    Option<u64>,
++   channel:  u64,
++   since:    Option<u64>,
++   streams:  bool,
++   muted:    bool,
++   deafened: bool,
++   self_mute:    Option<bool>,
++   mute:         Option<bool>,
++   self_deaf:    Option<bool>,
++   deaf:         Option<bool>,
++#[derive(serde::Deserialize)]
++struct Gone<'a> {
++   id:          Option<&'a str>,
++   channel_id:  Option<&'a str>,
++   #[serde(default)]
++   unavailable: bool,
++}
++
++pub fn gone(json: &str) {
++   if let Ok(gone) = serde_json::from_str::<Gone>(json) {
++      end(&mut calls(), &gone);
++   }
++}
++
++fn end(calls: &mut HashMap<u64, Call>, gone: &Gone<'_>) {
++   if gone.unavailable {
++      return;
++   }
++   let (server, channel) = (id(gone.id), id(gone.channel_id));
++   calls.retain(|_, call| {
++      match channel {
++         Some(channel) => call.channel != channel,
++         None => server.is_none() || call.guild != server,
++      }
++   });
++}
++
++      drop_missing(calls, guild);
++      muted: state.self_mute == Some(true) || state.mute == Some(true),
++      deafened: state.self_deaf == Some(true) || state.deaf == Some(true),
++   if let Some(user) = key.strip_prefix(STATE_KEY) {
++      let call = user.parse().ok().and_then(|user: u64| calls().get(&user).copied());
++      return Some(call.map(state));
++   }
++fn state(call: Call) -> String {
++   let guild = call
++      .guild
++      .map(|guild| format!(r#""guild_id":"{guild}","#))
++      .unwrap_or_default();
++   format!(
++      r#"{{{guild}"channel_id":"{}","muted":{},"deafened":{}}}"#,
++      call.channel, call.muted, call.deafened
++   )
++}
++
++            guild:    None,
++            channel:  5,
++            since:    Some(1_799_999_990_000),
++            streams:  false,
++            muted:    false,
++            deafened: false,
++         joined.map(|call| Call { muted: true, ..call })
++            muted: true,
++            deafened: false,
++      assert_eq!(
++         state(call(Some(9))),
++         r#"{"guild_id":"9","channel_id":"5","muted":true,"deafened":false}"#
++      );
++      assert_eq!(
++         state(call(None)),
++         r#"{"channel_id":"5","muted":true,"deafened":false}"#
++      );
++   }
++
++   #[test]
++   fn calls_end_with_their_server_and_with_a_login_without_them() {
++      let mut calls = HashMap::new();
++      let login = |calls: &mut HashMap<u64, Call>, json: &str| {
++         carry(calls, &serde_json::from_str(json).expect("a payload"));
++      };
++      let end = |calls: &mut HashMap<u64, Call>, json: &str| {
++         super::end(calls, &serde_json::from_str(json).expect("a payload"));
++         let mut users = calls.keys().copied().collect::<Vec<_>>();
++         users.sort_unstable();
++         users
++      };
++      login(
++         &mut calls,
++         r#"{"guilds":[
++            {"id":"9","voice_states":[{"user_id":"1","channel_id":"5","connected_at":1700000000},
++               {"user_id":"2","channel_id":"5"}]},
++            {"id":"8","voice_states":[{"user_id":"3","channel_id":"6"}]}]}"#,
++      );
++      login(
++         &mut calls,
++         r#"{"guilds":[{"id":"9","voice_states":[{"user_id":"1","channel_id":"5"}]}]}"#,
++      );
++      assert_eq!(calls[&1].since, Some(1_700_000_000_000));
++      assert_eq!(end(&mut calls, r#"{"id":"9","unavailable":true}"#), [1, 3]);
++      assert_eq!(end(&mut calls, r#"{"id":"7"}"#), [1, 3]);
++      assert_eq!(end(&mut calls, r#"{"id":"9"}"#), [3]);
++      assert_eq!(end(&mut calls, r#"{"channel_id":"5"}"#), [3]);
++      assert_eq!(end(&mut calls, r#"{"channel_id":"6"}"#), [0; 0]);
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index e242c7df..95d1ef8c 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -862,7 +862,6 @@ dependencies = [
+ 
+ [[package]]
+ name = "voice-indicator"
+-version = "0.1.0"
+ version = "0.3.0"
+ dependencies = [
+  "base64",
+diff --git a/plugins/voice-indicator/Cargo.toml b/plugins/voice-indicator/Cargo.toml
+index c792bb3d..175072c1 100644
+--- a/plugins/voice-indicator/Cargo.toml
++++ b/plugins/voice-indicator/Cargo.toml
+@@ -1,6 +1,5 @@
+ [package]
+ name              = "voice-indicator"
+-version           = "0.1.0"
+ version           = "0.3.0"
+ edition.workspace = true
+ publish.workspace = true
+diff --git a/plugins/voice-indicator/src/lib.rs b/plugins/voice-indicator/src/lib.rs
+index f665aa20..59bb60ef 100644
+--- a/plugins/voice-indicator/src/lib.rs
++++ b/plugins/voice-indicator/src/lib.rs
+@@ -1,6 +1,9 @@
+ use std::{
+    cell::RefCell,
+-   collections::HashMap,
++   collections::{
++      HashMap,
++      HashSet,
++   },
+    sync::LazyLock,
+ };
+ 
+@@ -16,7 +19,9 @@ use sunbird::plugin::{
+       subscribe,
+    },
+    host::{
++      current_user,
+       defer,
++      now,
+       running_on,
+    },
+    json::{
+@@ -27,6 +32,7 @@ use sunbird::plugin::{
+       Level,
+       write,
+    },
++   storage,
+    stores::{
+       Cell,
+       sql,
+@@ -36,12 +42,19 @@ use sunbird::plugin::{
+       Platform,
+    },
+    ui::{
++      Action,
++      Choice,
+       Decorator,
+       Glyph,
+       GlyphArt,
++      MenuAction,
++      MenuTarget,
+       Piece,
+       Rendered,
++      add_menu_action,
++      copy,
+       decorate,
++      toast,
+    },
+ };
+ use sunbird_sdk::{
+@@ -77,32 +90,36 @@ struct Options {
+ #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+ enum Hook {
+    Voice,
+-   Guild,
+-   GuildLeave,
+-   Supplemental,
+-   Batch,
+-   Passive,
+-   CallCreate,
+-   CallDelete,
++   Place,
+    MemberList,
+    MessageHeaders,
+    Profiles,
++   Menu,
+ }
+ 
+ const PROFILE_NAME: &str = "profile-name";
+ 
+ const GRAY: u32 = 0xFFA9_ABB3;
+-const CHANNEL_NAME: &str =
+-   "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
++const PLACE: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.name'), json_extract(CAST(c.v AS \
++                     TEXT), '$.permission_overwrites'), json_extract(CAST(g.v AS TEXT), \
++                     '$.properties.owner_id'), json_extract(CAST(g.v AS TEXT), '$.roles'), \
++                     json_extract(CAST(m.v AS TEXT), '$.roles') FROM channels c LEFT JOIN guilds \
++                     g ON g.k = ?2 LEFT JOIN members m ON m.k = ?2 || ':' || ?3 WHERE c.k LIKE ?1 \
++                     LIMIT 1";
++const ADMINISTRATOR: u64 = 1 << 3;
++const VIEW_CHANNEL: u64 = 1 << 10;
++const CONNECT: u64 = 1 << 20;
++const FRESH_MS: u64 = 5 * 60_000;
++const AGAIN_MS: u64 = 10_000;
+ 
+ #[derive(Clone, Copy)]
+ enum Look {
+    Speaker,
+    Muted,
+    Deafened,
++   Locked,
+ }
+ 
+-const SHAPES: [&str; 3] = [
+ const SHAPES: [(&str, &str); 4] = [
+    (
+       "VoiceNormal",
+@@ -122,6 +139,14 @@ const SHAPES: [(&str, &str); 4] = [
+    ),
+ ];
+ 
++#[derive(Clone, PartialEq, Eq)]
++struct Place {
++   name:    String,
++   seen:    bool,
++   joined:  bool,
++   read_at: u64,
++}
++
+ /// Phones draw no SVG, so they show these.
+ static PNGS: LazyLock<[String; 3]> = LazyLock::new(|| {
+    [
+@@ -131,7 +156,7 @@ static PNGS: LazyLock<[String; 3]> = LazyLock::new(|| {
+    ]
+ });
+ 
+-#[derive(Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, Copy)]
+ struct Call {
+    guild:    Option<u64>,
+    channel:  u64,
+@@ -142,11 +167,11 @@ struct Call {
+ #[derive(Default)]
+ struct State {
+    hooks:   Vec<Subscription>,
+-   calls:   HashMap<u64, Call>,
+    members: Option<Decorator>,
+    headers: Option<Decorator>,
+    profile: Option<Decorator>,
+-   names:   HashMap<u64, String>,
++   action:  Option<Action>,
++   places:  HashMap<u64, Place>,
+    desktop: bool,
+ }
+ 
+@@ -168,61 +193,6 @@ impl State {
+       }
+    }
+ 
+-   fn track(&mut self, user: u64, call: Option<Call>) {
+-      let before = match call {
+-         Some(call) => self.calls.insert(user, call),
+-         None => self.calls.remove(&user),
+-      };
+-      if before != call {
+-         self.invalidate(Some(user));
+-      }
+-   }
+-
+-   fn end(&mut self, ended: impl Fn(&Call) -> bool) {
+-      let gone = self
+-         .calls
+-         .iter()
+-         .filter(|(_, call)| ended(call))
+-         .map(|(&user, _)| user)
+-         .collect::<Vec<_>>();
+-      for user in gone {
+-         self.track(user, None);
+-      }
+-   }
+-
+-   /// Reads voice states wherever a payload carries them: a bare state, a
+-   /// `voice_states` list, a list of either, or a `guilds` list of those.
+-   fn read(&mut self, json: &Value, guild: Option<u64>) {
+-      match json.kind() {
+-         Kind::Array => {
+-            for item in json.items() {
+-               self.read(&item, guild);
+-            }
+-         },
+-         Kind::Object => {
+-            let guild = id(json, "guild_id").or_else(|| id(json, "id")).or(guild);
+-            if let Some(user) = id(json, "user_id") {
+-               let call = call(json, guild);
+-               let late = call.is_none()
+-                  && self
+-                     .calls
+-                     .get(&user)
+-                     .is_some_and(|known| known.guild != guild);
+-               if !late {
+-                  self.track(user, call);
+-               }
+-            }
+-            if let Some(states) = json.get("voice_states") {
+-               self.read(&states, guild);
+-            }
+-            if let Some(guilds) = json.get("guilds") {
+-               self.read(&guilds, None);
+-            }
+-         },
+-         _ => {},
+-      }
+-   }
+-
+    fn show(&mut self, place: Hook, enabled: bool) {
+       let (slot, decoration) = match place {
+          Hook::MemberList => (&mut self.members, Decoration::MemberName.name()),
+@@ -246,26 +216,38 @@ fn id(json: &Value, key: &str) -> Option<u64> {
+    json.get(key)?.unsigned()
+ }
+ 
+-fn items(json: &Value, key: &str) -> Vec<Value> {
+-   json.get(key).map(|list| list.items()).unwrap_or_default()
+-}
+-
+-/// The call a voice state reports, none once it leaves its channel.
+-fn call(state: &Value, guild: Option<u64>) -> Option<Call> {
+-   let flag = |key: &str| {
+-      state
+-         .get(key)
+-         .and_then(|flag| flag.boolean())
+-         .unwrap_or(false)
+-   };
++fn call(user: u64) -> Option<Call> {
++   let json = Value::parse(&storage::get(&format!("sunbird:voice-state:{user}"))?)?;
++   let flag = |key: &str| json.get(key).and_then(|flag| flag.boolean()) == Some(true);
+    Some(Call {
+-      guild,
+-      channel: id(state, "channel_id")?,
+-      muted: flag("self_mute") || flag("mute"),
+-      deafened: flag("self_deaf") || flag("deaf"),
++      guild:    id(&json, "guild_id"),
++      channel:  id(&json, "channel_id")?,
++      muted:    flag("muted"),
++      deafened: flag("deafened"),
+    })
+ }
+ 
++fn people(json: &Value) -> Vec<u64> {
++   let list = |key: &str| json.get(key).map(|list| list.items()).unwrap_or_default();
++   let mut users = id(json, "user_id").into_iter().collect::<Vec<_>>();
++   for key in ["voice_states", "updated_voice_states"] {
++      users.extend(list(key).iter().filter_map(|state| id(state, "user_id")));
++   }
++   users.extend(
++      list("removed_voice_states")
++         .iter()
++         .filter_map(|user| user.unsigned()),
++   );
++   users
++}
++
++fn link(call: Call) -> String {
++   let place = call
++      .guild
++      .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
++   format!("https://discord.com/channels/{place}/{}", call.channel)
++}
++
+ fn drawn(look: Look, message: bool) -> String {
+    let (name, shape) = SHAPES[look as usize];
+    let width = if message { r#" width="20""# } else { "" };
+@@ -274,18 +256,96 @@ fn drawn(look: Look, message: bool) -> String {
+    )
+ }
+ 
+-async fn channel_name(channel: u64) -> Option<String> {
+-   let rows = sql(CHANNEL_NAME.to_owned(), vec![format!("%{channel:020}")])
++fn allowed(base: u64, rules: &[(u64, u64, u64)], guild: u64, mine: &HashSet<u64>, me: u64) -> u64 {
++   let steps: [&dyn Fn(u64) -> bool; 3] = [
++      &|id| id == guild,
++      &|id| id != guild && mine.contains(&id),
++      &|id| id == me,
++   ];
++   steps.iter().fold(base, |permissions, applies| {
++      let (allow, deny) = rules
++         .iter()
++         .filter(|(id, ..)| applies(*id))
++         .fold((0, 0), |(allow, deny), rule| {
++            (allow | rule.1, deny | rule.2)
++         });
++      permissions & !deny | allow
++   })
++}
++
++async fn place(channel: u64, guild: Option<u64>) -> Option<Place> {
++   let mut place = Place {
++      name:    String::new(),
++      seen:    true,
++      joined:  true,
++      read_at: now(),
++   };
++   let Some(me) = current_user() else {
++      return Some(place);
++   };
++   let server = guild
++      .map(|guild| format!("{guild:020}"))
++      .unwrap_or_default();
++   let asked = vec![format!("%{channel:020}"), server, format!("{me:020}")];
++   let rows = sql(PLACE.to_owned(), asked)
+       .await
++      .inspect_err(|err| write(Level::Warn, &format!("reading a voice channel: {err}")))
+       .ok()?;
+-   match rows.rows.into_iter().next()?.into_iter().next()? {
+-      Cell::Text(name) => Some(name),
+-      _ => None,
++   let Some(row) = rows.rows.into_iter().next() else {
++      return Some(place);
++   };
++   let text = |at: usize| {
++      match row.get(at) {
++         Some(Cell::Text(text)) => Some(text.as_str()),
++         _ => None,
++      }
++   };
++   place.name = text(0).unwrap_or_default().to_owned();
++   let (Some(guild), Some(roles)) = (guild, text(3).and_then(Value::parse)) else {
++      return Some(place);
++   };
++   let mine: HashSet<u64> = text(4)
++      .and_then(Value::parse)
++      .map(|mine| mine.items().iter().filter_map(Value::unsigned).collect())
++      .unwrap_or_default();
++   let roles = match roles.kind() {
++      Kind::Object => roles.entries().into_iter().map(|(_, role)| role).collect(),
++      _ => roles.items(),
++   };
++   let base = roles
++      .iter()
++      .filter(|role| id(role, "id").is_some_and(|role| role == guild || mine.contains(&role)))
++      .filter_map(|role| id(role, "permissions"))
++      .fold(0, |all, permissions| all | permissions);
++   if base & ADMINISTRATOR != 0 || text(2).and_then(|owner| owner.parse().ok()) == Some(me) {
++      return Some(place);
+    }
++   let rules = text(1)
++      .and_then(Value::parse)
++      .map(|rules| rules.items())
++      .unwrap_or_default()
++      .iter()
++      .filter_map(|rule| {
++         let bits = |key| id(rule, key).unwrap_or_default();
++         Some((id(rule, "id")?, bits("allow"), bits("deny")))
++      })
++      .collect::<Vec<_>>();
++   let permissions = allowed(base, &rules, guild, &mine, me);
++   place.seen = permissions & VIEW_CHANNEL != 0;
++   place.joined = place.seen && permissions & CONNECT != 0;
++   Some(place)
+ }
+ 
+-fn unavailable(json: &Value) -> bool {
+-   json.get("unavailable").and_then(|flag| flag.boolean()) == Some(true)
++fn unread(known: Option<&Place>, now: u64) -> Place {
++   Place {
++      read_at: now.saturating_sub(FRESH_MS - AGAIN_MS),
++      ..known.cloned().unwrap_or(Place {
++         name:    String::new(),
++         seen:    false,
++         joined:  false,
++         read_at: 0,
++      })
++   }
+ }
+ 
+ struct VoiceIndicator;
+@@ -293,8 +353,7 @@ struct VoiceIndicator;
+ #[sunbird_sdk::plugin(
+    grants: [gateway],
+    description: "Shows a speaker icon next to the name of anyone in a voice channel you can see",
+-   version: "0.1.0",
+-   version: "0.4.0",
++   version: "0.5.0",
+    author: "Renan Giuliasse, amaanq",
+    tags: Hook,
+    settings: Options,
+@@ -314,22 +373,42 @@ impl Plugin for VoiceIndicator {
+       // The rest only add starting points and cleanup, and some builds lack
+       // them.
+       for (hook, event) in [
+-         (Hook::Supplemental, Event::ReadySupplemental.name()),
+-         (Hook::Guild, Event::GuildCreate.name()),
+-         (Hook::GuildLeave, Event::GuildDelete.name()),
+-         (Hook::Batch, Event::VoiceStateUpdateBatch.name()),
+-         (Hook::Passive, Event::PassiveUpdateV2.name()),
+-         (Hook::CallCreate, Event::CallCreate.name()),
+-         (Hook::CallDelete, Event::CallDelete.name()),
++         (Hook::Voice, Event::VoiceStateUpdateBatch.name()),
++         (Hook::Voice, Event::PassiveUpdateV2.name()),
++         (Hook::Voice, Event::CallCreate.name()),
++         (Hook::Place, Event::ReadySupplemental.name()),
++         (Hook::Place, Event::GuildCreate.name()),
++         (Hook::Place, "INITIAL_GUILD"),
++         (Hook::Place, Event::GuildDelete.name()),
++         (Hook::Place, Event::CallDelete.name()),
+       ] {
+          match subscribe(hook.into(), event, all) {
+             Ok(subscription) => hooks.push(subscription),
+             Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
+          }
+       }
++      let row = MenuAction {
++         row:         Choice {
++            label:  "Copy Voice Channel Link".to_owned(),
++            icon:   Some(Icon::Mana("Link".to_owned())),
++            danger: false,
++         },
++         priority:    0,
++         conditional: true,
++         children:    Vec::new(),
++      };
++      let action = add_menu_action(Hook::Menu.into(), MenuTarget::User, &row)
++         .inspect_err(|err| {
++            write(
++               Level::Warn,
++               &format!("no menu row on people: {}", err.name()),
++            )
++         })
++         .ok();
+       let options = Options::load();
+       STATE.with_borrow_mut(|state| {
+          state.hooks = hooks;
++         state.action = action;
+          state.desktop = matches!(
+             running_on(),
+             Platform::Windows | Platform::Linux | Platform::Macos
+@@ -344,83 +423,51 @@ impl Plugin for VoiceIndicator {
+    }
+ 
+    async fn gateway_event(tag: Hook, payload: &Payload) {
+-      let json = payload.json();
+-      STATE.with_borrow_mut(|state| {
+-         match tag {
+-            Hook::Voice | Hook::Guild | Hook::Batch | Hook::CallCreate => state.read(&json, None),
+-            Hook::Supplemental => {
+-               let servers = items(&json, "guilds")
+-                  .iter()
+-                  .filter_map(|server| id(server, "id"))
+-                  .collect::<Vec<_>>();
+-               state.end(|call| call.guild.is_some_and(|guild| servers.contains(&guild)));
+-               state.read(&json, None);
+-            },
+-            Hook::Passive => {
+-               // Voice changes in servers that are not open, as deltas.
+-               let Some(guild) = id(&json, "guild_id") else {
+-                  return;
+-               };
+-               for voice in items(&json, "updated_voice_states") {
+-                  if let Some(user) = id(&voice, "user_id") {
+-                     state.track(user, call(&voice, Some(guild)));
+-                  }
+-               }
+-               for user in items(&json, "removed_voice_states") {
+-                  if let Some(user) = user.unsigned()
+-                     && state
+-                        .calls
+-                        .get(&user)
+-                        .is_some_and(|call| call.guild == Some(guild))
+-                  {
+-                     state.track(user, None);
+-                  }
++      let users = (tag == Hook::Voice).then(|| people(&payload.json()));
++      STATE.with_borrow(|state| {
++         match users {
++            Some(users) => {
++               for user in users {
++                  state.invalidate(Some(user));
+                }
+             },
+-            // An outage marks a guild or call unavailable while it goes on.
+-            Hook::GuildLeave if !unavailable(&json) => {
+-               if let Some(guild) = id(&json, "id") {
+-                  state.end(|call| call.guild == Some(guild));
+-               }
+-            },
+-            Hook::CallDelete if !unavailable(&json) => {
+-               if let Some(channel) = id(&json, "channel_id") {
+-                  state.end(|call| call.channel == channel);
+-               }
+-            },
+-            _ => {},
++            None => state.invalidate(None),
+          }
+       });
+    }
+ 
+    fn render(tag: Hook, id: u64) -> Option<Rendered> {
+       let message = tag == Hook::MessageHeaders;
+-      let (call, name) = STATE.with_borrow(|state| {
+-         let call = state.calls.get(&id).copied()?;
+-         let name = state
++      let call = call(id)?;
++      let place = STATE.with_borrow(|state| {
++         state
+             .desktop
+-            .then(|| state.names.get(&call.channel).cloned());
+-         Some((call, name))
+-      })?;
++            .then(|| state.places.get(&call.channel).cloned())
++      });
++      if let Some(place) = &place
++         && place
++            .as_ref()
++            .is_none_or(|place| now().saturating_sub(place.read_at) > FRESH_MS)
++      {
++         defer(tag.into(), id);
++      }
++      let place = match place {
++         Some(place) => Some(place.filter(|place| place.seen)?),
++         None => None,
++      };
+       // Discord shows deafened over muted.
+-      let (look, mark) = if call.deafened {
++      let (look, mark) = if place.as_ref().is_some_and(|place| !place.joined) {
++         (Look::Locked, "\u{1F50A}")
++      } else if call.deafened {
+          (Look::Deafened, "\u{1F507}")
+       } else if call.muted {
+          (Look::Muted, "\u{1F507}")
+       } else {
+          (Look::Speaker, "\u{1F50A}")
+       };
+-      let (text, uri) = match name {
+-         Some(name) => {
+-            if name.is_none() {
+-               defer(tag.into(), call.channel);
+-            }
+-            let text = match name.filter(|name| !name.is_empty()) {
+-               Some(name) => format!("In Voice Chat\n{name}"),
+-               None => "In Voice Chat".to_owned(),
+-            };
+-            (text, link(call))
+-         },
++      let (text, uri) = match place {
++         Some(Place { name, .. }) if name.is_empty() => ("In Voice Chat".to_owned(), link(call)),
++         Some(Place { name, .. }) => (format!("In Voice Chat\n{name}"), link(call)),
+          None => (mark.to_owned(), PNGS[look as usize].clone()),
+       };
+       Some(Rendered {
+@@ -437,28 +484,44 @@ impl Plugin for VoiceIndicator {
+       })
+    }
+ 
+-   async fn deferred(_tag: Hook, channel: u64) {
+-      if STATE.with_borrow(|state| state.names.contains_key(&channel)) {
++   async fn deferred(_tag: Hook, user: u64) {
++      let Some(call) = call(user) else {
++         return;
++      };
++      let known = STATE.with_borrow_mut(|state| {
++         state.places.get_mut(&call.channel).is_some_and(|place| {
++            let fresh = now().saturating_sub(place.read_at) <= FRESH_MS;
++            if !fresh {
++               place.read_at = now();
++            }
++            fresh
++         })
++      });
++      if known {
++         return;
++      }
++      let account = current_user();
++      let place = place(call.channel, call.guild).await;
++      if current_user() != account {
+          return;
+       }
+-      let name = channel_name(channel).await.unwrap_or_default();
+       STATE.with_borrow_mut(|state| {
+          let place = place.unwrap_or_else(|| unread(state.places.get(&call.channel), now()));
+-         let named = !name.is_empty();
+-         state.names.insert(channel, name);
+-         if !named {
+-            return;
+-         }
+-         let here = state
+-            .calls
+-            .iter()
+-            .filter(|(_, call)| call.channel == channel);
+-         for (&user, _) in here {
+-            state.invalidate(Some(user));
++         let shown = |place: &Place| (place.name.clone(), place.seen, place.joined);
++         let before = state.places.insert(call.channel, place.clone());
++         if before.as_ref().map(shown) != Some(shown(&place)) {
++            state.invalidate(None);
+          }
+       });
+    }
+ 
++   async fn account_switched(_user: u64) {
++      STATE.with_borrow_mut(|state| {
++         state.places.clear();
++         state.invalidate(None);
++      });
++   }
++
+    async fn setting_changed(key: OptionsKey, options: Options) {
+       STATE.with_borrow_mut(|state| {
+          match key {
+@@ -469,4 +532,26 @@ impl Plugin for VoiceIndicator {
+          }
+       });
+    }
++
++   fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
++      let Some(call) = call(id).filter(|_| target == MenuTarget::User) else {
++         return false;
++      };
++      let (desktop, seen) = STATE.with_borrow(|state| {
++         let place = state.places.get(&call.channel);
++         (state.desktop, place.map(|place| place.seen))
++      });
++      if desktop && seen.is_none() {
++         defer(Hook::Menu.into(), id);
++      }
++      seen.unwrap_or(!desktop || call.guild.is_none())
++   }
++
++   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
++      let Some(call) = call(id) else {
++         return;
++      };
++      copy(&link(call));
++      toast("Voice channel link copied");
++   }
+ }

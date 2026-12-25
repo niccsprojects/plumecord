@@ -34,7 +34,7 @@ Most features in Plumecord started as someone else's plugin, and the engine unde
 | Hide blocked messages | no-blocked-messages | Nachtasyl |
 | Hide Nitro and Shop | no-ads | Jack |
 | Hide request badges | no-pending-count | 0Allu |
-| Keep deleted and edited messages | message-logger | amaanq |
+| Keep deleted and edited messages | message-logger | amaanq, edit diffs after Equicord's MessageLogger by justjxke and f3tch |
 | Mark all as read | read-all | acasamit, toxin.zero |
 | Member count | member-count | acasamit |
 | Message click actions | taptap | mantikafasi |
@@ -59,7 +59,7 @@ Most features in Plumecord started as someone else's plugin, and the engine unde
 | Stay in calls | disable-call-idle | catboysense |
 | Text replace | text-replace | amaanq |
 | Themes | desktop-themes | sh-ayu |
-| Timeout duration | show-timeout-duration | hakuxyz, after Valenced's ShowTimeoutDuration by Palm |
+| Timeout duration | show-timeout-duration | hakuxyz, nrmu, after Valenced's ShowTimeoutDuration by Palm |
 | Translate | translate | amaanq |
 | Typing in channel list | typing-indicator | mantikafasi |
 | View icons | view-icons | acasamit |
@@ -159,6 +159,8 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 
 Better code blocks takes the colors of its 60 themes from [tm-themes](https://github.com/shikijs/textmate-grammars-themes), whose notice names the author and licence of each. The language icons are from [Devicon](https://github.com/devicons/devicon), MIT, Copyright (c) 2015 konpa. The app icons of Better sessions are those of Vencord's plugin.
 
+Clean links uses the list of [ClearURLs Rules](https://github.com/ClearURLs/Rules) by Kevin Roebert and contributors, LGPL-3.0. It comes with Plumecord unchanged, so nothing is downloaded for it.
+
 ## Equicord
 
 [Equicord](https://github.com/Equicord/Equicord) by its contributors, GPL-3.0-or-later. These features follow its plugins.
@@ -177,6 +179,7 @@ Better code blocks takes the colors of its 60 themes from [tm-themes](https://gi
 | Find reply | FindReply | newwares |
 | Hide messages | HideMessages | yash |
 | Jump to | JumpTo | Samwich, thororen |
+| Keep deleted and edited messages, edit diffs | MessageLogger | justjxke, f3tch |
 | Keyword notify | KeywordNotify, parts of Sunbird's keyword-notify | camila314, x3rt, benjas333, faukah, amaanq |
 | Link colors | UrlHighlighter | prism |
 | Message click actions | MessageClickActions | Vendicated, keircn, ZcraftElite, omaw |

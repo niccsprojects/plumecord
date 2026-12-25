@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use phoenix_themes::Color;
 use toml::{Table, Value};
 
+use crate::derive::Tones;
 use crate::is_token;
 use crate::slots::{COLORS, CORNERS, HIDEABLE, color_tables, is_color_slot};
 use crate::store::{MAX_IMAGE, is_sha};
@@ -99,6 +100,7 @@ pub struct Wallpaper {
     pub animate: bool,
     pub zoom: f32,
     pub focus: (f32, f32),
+    pub tones: Option<Tones>,
 }
 
 impl Wallpaper {
@@ -122,6 +124,7 @@ impl Default for Wallpaper {
             animate: true,
             zoom: 1.0,
             focus: (0.5, 0.5),
+            tones: None,
         }
     }
 }
@@ -171,7 +174,7 @@ pub enum FormatError {
     TooLarge,
     #[error("This is not a theme file")]
     NotText,
-    #[error("This is a Vencord theme. Plumecord can't use Vencord themes, pick a Plumecord theme")]
+    #[error("Vencord and BetterDiscord themes don't work here. Pick or make a Plumecord theme")]
     Vencord,
     #[error("This is not a Plumecord theme file")]
     NotATheme,
@@ -797,6 +800,7 @@ fn known(
 
 fn wallpaper(r: &mut Reader, path: &[&str], value: &Value) -> Option<Wallpaper> {
     let mut wallpaper = Wallpaper::default();
+    let (mut dark, mut bright) = (None, None);
     let table = r.entries(path, value, |r, key, full, value| {
         match key {
             "image" => {
@@ -829,9 +833,15 @@ fn wallpaper(r: &mut Reader, path: &[&str], value: &Value) -> Option<Wallpaper> 
             }
             "x" => wallpaper.focus.0 = r.fine(full, value).unwrap_or(wallpaper.focus.0),
             "y" => wallpaper.focus.1 = r.fine(full, value).unwrap_or(wallpaper.focus.1),
+            "darkest" => dark = r.color(full, value),
+            "brightest" => bright = r.color(full, value),
             _ => return false,
         }
         true
+    });
+    wallpaper.tones = dark.zip(bright).map(|(dark, bright)| Tones {
+        dark: dark.with_alpha(255),
+        bright: bright.with_alpha(255),
     });
     table.then_some(wallpaper)
 }
@@ -1223,6 +1233,10 @@ fn wallpaper_section(out: &mut Out, theme: &Theme, image: Option<&[u8]>, kept: O
     }
     if !wallpaper.animate {
         lines.push(("animate", "false".to_owned()));
+    }
+    if let Some(tones) = wallpaper.tones {
+        lines.push(("darkest", color(tones.dark)));
+        lines.push(("brightest", color(tones.bright)));
     }
     let start = out.text.len();
     out.section("wallpaper", &lines, kept, &[]);

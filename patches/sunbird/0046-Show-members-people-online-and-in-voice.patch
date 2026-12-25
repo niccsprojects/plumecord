@@ -1,0 +1,1742 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Show members, people online and in voice
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |  50 ++
+ crates/plugin-harness/src/recorder.rs         |  12 +
+ .../tests/plugins/member_count.rs             | 138 ++++
+ crates/runtime-desktop/src/builtins.rs        |   4 +-
+ crates/runtime-desktop/src/gpui.rs            |  38 +-
+ crates/runtime-desktop/src/lib.rs             |  26 +-
+ crates/runtime-desktop/src/located.rs         |   1 +
+ crates/runtime-desktop/src/member_header.rs   | 241 +++++++
+ crates/runtime-desktop/src/redraw.rs          |   1 +
+ crates/runtime-desktop/src/server_tooltip.rs  |   6 +-
+ crates/runtime/src/wasm/imports.rs            |   3 +
+ crates/sigs/src/locate.rs                     |  13 +
+ crates/sigs/src/locate/gpui.rs                |  19 +
+ crates/sigs/src/locate/rows.rs                | 107 ++-
+ plugins/Cargo.lock                            |   3 +-
+ plugins/member-count/Cargo.toml               |   3 +-
+ plugins/member-count/src/lib.rs               | 636 +++++++++++++++++-
+ 17 files changed, 1257 insertions(+), 44 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index ec52ca83..72d586e6 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -575,6 +575,47 @@ struct TypingStart {
+    channel: String,
+ }
+ 
++#[derive(Serialize)]
++struct ListGroup {
++   id:    &'static str,
++   count: u64,
++}
++
++#[derive(Serialize)]
++struct ListOp {
++   op: &'static str,
++}
++
++#[derive(Serialize)]
++struct MemberListUpdate {
++   guild_id: String,
++   id:       &'static str,
++   groups:   [ListGroup; 2],
++   ops:      [ListOp; 1],
++}
++
++impl MemberListUpdate {
++   fn new(server: u64, list: &'static str, online: u64, synced: bool) -> Self {
++      Self {
++         guild_id: server.to_string(),
++         id:       list,
++         groups:   [
++            ListGroup {
++               id:    "online",
++               count: online,
++            },
++            ListGroup {
++               id:    "offline",
++               count: 1000,
++            },
++         ],
++         ops:      [ListOp {
++            op: if synced { "SYNC" } else { "UPDATE" },
++         }],
++      }
++   }
++}
++
+ #[derive(Serialize)]
+ struct Ready {
+    user:       ReadyUser,
+@@ -1703,6 +1744,15 @@ impl App {
+       self.turn(true);
+    }
+ 
++   pub fn refuse(&self, name: &str) {
++      RECORDER.refuse(name);
++   }
++
++   #[must_use]
++   pub fn running(&self) -> bool {
++      matches!(self.session.state(), Ok(PluginState::On))
++   }
++
+    /// The row the plugin added to the menu on a user.
+    ///
+    /// # Panics
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index cae19172..554dae83 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -635,6 +635,11 @@ impl Recorder {
+    pub fn trace(&self) -> Vec<String> {
+       self.with(|state| state.trace.clone())
+    }
++
++   pub fn refuse(&self, name: &str) {
++      self.with(|state| state.refused.insert(name.to_owned()));
++   }
++
+    pub fn break_cache(&self, broken: bool) {
+       self.with(|state| state.broken = broken);
+    }
+@@ -651,6 +656,9 @@ impl Recorder {
+       self.with(|state| state.behind = behind);
+    }
+ 
++   fn refuses(&self, named: impl Fn(&str) -> bool) -> bool {
++      self.with(|state| state.refused.iter().any(|name| named(name)))
++   }
+ }
+ 
+ impl Platform for Recorder {
+@@ -967,6 +975,10 @@ impl Platform for Recorder {
+       Ok(())
+    }
+ 
++   fn decorates(&self, decoration: Decoration) -> bool {
++      !self.refuses(|name| phoenix_runtime::decoration_named(name) == Some(decoration))
++   }
++
+    fn decorator_added(&self, decorator: &WasmDecorator) {
+       record(format!(
+          "decorator_added {} {:?} priority={}",
+diff --git a/crates/plugin-harness/tests/plugins/member_count.rs b/crates/plugin-harness/tests/plugins/member_count.rs
+index 973906e5..9c10afd4 100644
+--- a/crates/plugin-harness/tests/plugins/member_count.rs
++++ b/crates/plugin-harness/tests/plugins/member_count.rs
+@@ -1,6 +1,7 @@
+ use phoenix_runtime::Decoration;
+ use plugin_harness::{
+    App,
++   Change,
+    scenario,
+ };
+ 
+@@ -17,6 +18,7 @@ scenario!(draws_who_is_online_and_how_many_members, |app| {
+ 
+    assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
+    assert_eq!(tooltip(app, empty.id()), ["0  0"]);
++   assert_eq!(tooltip(app, empty.id()), ["?  0"]);
+ });
+ 
+ scenario!(groups_digits_the_way_the_language_does, |app| {
+@@ -26,15 +28,151 @@ scenario!(groups_digits_the_way_the_language_does, |app| {
+    assert_eq!(tooltip(app, server.id()), ["678  12.345"]);
+ });
+ 
++fn header(app: &App, server: u64) -> Vec<String> {
++   app.decorations(Decoration::MemberListHeader, server)
++      .iter()
++      .map(|drawn| {
++         drawn
++            .pieces
++            .iter()
++            .filter(|piece| piece.icons.is_empty())
++            .map(|piece| piece.text.as_str())
++            .collect::<Vec<_>>()
++            .join(" ")
++      })
++      .collect()
++}
++
++fn header_tips(app: &App, server: u64) -> Vec<String> {
++   app.decorations(Decoration::MemberListHeader, server)
++      .into_iter()
++      .flat_map(|drawn| drawn.pieces)
++      .filter(|piece| !piece.icons.is_empty())
++      .map(|piece| piece.text)
++      .collect()
++}
++
++scenario!(header_asks_discord_nothing, |app| {
++   let server = app.server().population(12_345, 678);
++
++   assert_eq!(header(app, server.id()), ["? 12,345"]);
++   app.member_list(server.id(), "everyone", 600, false);
++   assert_eq!(header(app, server.id()), ["678 12,345"]);
++   assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
++   assert_eq!(app.requests(), []);
++});
++
++scenario!(tooltip_asks_discord_nothing, |app| {
++   let server = app.server().population(12_345, 678);
++
++   for _ in 0..3 {
++      assert_eq!(tooltip(app, server.id()), ["?  12,345"]);
++      app.elapse(Duration::from_mins(6));
++   }
++   assert_eq!(app.requests(), []);
++});
++
++scenario!(member_list_switch_off_removes_the_header, |app| {
++   let server = app.server().population(12_345, 678);
++   app.member_list(server.id(), "everyone", 678, false);
++   app.setting("memberList").switch(false);
++
++   assert_eq!(header(app, server.id()), [""; 0]);
++   assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
++});
++
++scenario!(tooltip_switch_off_keeps_the_header, |app| {
++   let server = app.server().population(12_345, 678);
++   app.setting("toolTip").switch(false);
++   app.member_list(server.id(), "everyone", 678, false);
++
++   assert_eq!(tooltip(app, server.id()), [""; 0]);
++   assert_eq!(header(app, server.id()), ["678 12,345"]);
++});
++
++scenario!(missing_header_keeps_the_tooltip, |app| {
++   let server = app.server().population(12_345, 678);
++   app.refuse("member-list-header");
++   app.restart();
++   app.member_list(server.id(), "everyone", 678, false);
++
++   assert!(app.running());
++   assert_eq!(header(app, server.id()), [""; 0]);
++   assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
++});
++
++scenario!(counts_who_can_see_the_open_channel, |app| {
++   let server = app.server().population(12_345, 678);
++   let staff = server.channel().open();
++   app.member_list(server.id(), "staff", 12, true);
++
++   assert_eq!(header(app, server.id()), ["12 12,345"]);
++   assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
++
++   app.member_list(server.id(), "staff", 15, false);
++   assert_eq!(header(app, server.id()), ["15 12,345"]);
++
++   let general = server.channel().open();
++   assert_eq!(header(app, server.id()), ["678 12,345"]);
++   app.member_list(server.id(), "everyone", 600, true);
++   assert_eq!(header(app, server.id()), ["600 12,345"]);
++
++   let _ = staff.open();
++   assert_eq!(header(app, server.id()), ["15 12,345"]);
++   let _ = general.open();
++   assert_eq!(header(app, server.id()), ["600 12,345"]);
++});
++
++scenario!(another_servers_list_leaves_the_open_channel_alone, |app| {
++   let server = app.server().population(12_345, 678);
++   let other = app.server().population(50, 5);
++   let _ = server.channel().open();
++   app.member_list(other.id(), "everyone", 4, true);
++
++   assert_eq!(header(app, server.id()), ["678 12,345"]);
++   assert_eq!(header(app, server.id()), ["? 12,345"]);
++   assert_eq!(header(app, other.id()), ["5 50"]);
++});
++
++scenario!(whole_server_when_switched_off, |app| {
++   let server = app.server().population(12_345, 678);
++   let _ = server.channel().open();
++   app.member_list(server.id(), "staff", 12, true);
++   app.setting("channelOnline").switch(false);
++
++   assert_eq!(header(app, server.id()), ["678 12,345"]);
++});
++
++scenario!(people_in_voice_come_after_the_total, |app| {
++   let server = app.server().population(12_345, 678);
++   let channel = server.channel().id();
++   app.member_list(server.id(), "everyone", 678, false);
++   for _ in 0..2 {
++      app.change(Change::Streaming {
++         user: app.user().id(),
++         server: Some(server.id()),
++         channel,
++      });
++   }
++
++   assert_eq!(header(app, server.id()), ["678 12,345 2"]);
++   assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
++
++   app.setting("voiceActivity").switch(false);
++   assert_eq!(header(app, server.id()), ["678 12,345"]);
++});
++
+ scenario!(groups_digits_by_language_without_its_region, |app| {
+    app.language("pt-BR");
+    let server = app.server().population(12_345, 678);
++   app.member_list(server.id(), "everyone", 678, false);
+ 
+    assert_eq!(tooltip(app, server.id()), ["678  12.345"]);
+ });
+ 
+ scenario!(keeps_the_counts_it_read_for_five_minutes, |app| {
+    let server = app.server().population(12_345, 678);
++   app.member_list(server.id(), "everyone", 678, false);
+    assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
+ 
+    let recounted = server.population(99_999, 999);
+diff --git a/crates/runtime-desktop/src/builtins.rs b/crates/runtime-desktop/src/builtins.rs
+index fcc83fca..924fd20d 100644
+--- a/crates/runtime-desktop/src/builtins.rs
++++ b/crates/runtime-desktop/src/builtins.rs
+@@ -1948,12 +1948,12 @@ fn content_type(filename: &str) -> &'static str {
+ }
+ 
+ #[cfg(any(x86_desktop, arm64_desktop))]
+-fn drawn_channel() -> Option<u64> {
++pub fn drawn_channel() -> Option<u64> {
+    crate::composer::input::drawn_channel()
+ }
+ 
+ #[cfg(not(any(x86_desktop, arm64_desktop)))]
+-const fn drawn_channel() -> Option<u64> {
++pub const fn drawn_channel() -> Option<u64> {
+    None
+ }
+ 
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index ad5af7b1..186f1add 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -3030,8 +3030,12 @@ pub const fn icon_px(font_px: f32) -> f32 {
+ /// [`inline_row`] with its text at `weight`, sized in rems so icons, text and
+ /// gaps follow Discord's zoom.
+ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Option<f32>) -> RawDiv {
+-   let size = icon_px(font_px);
+-   let icon_size = zoomed(size);
++   let look = PieceLook {
++      font_px,
++      line_px: font_px + 4.0,
++      weight,
++      icon_px: icon_px(font_px),
++   };
+    let mut row = b.h_row_gap(zoomed(4.0), false);
+    for piece in pieces {
+       row = push_piece(b, row, piece, &look);
+@@ -3106,10 +3110,40 @@ fn push_piece(b: &Builder, row: RawDiv, piece: &Piece, look: &PieceLook) -> RawD
+          });
+          b.push_any(&mut icons, &mut element);
+       }
++      return b.push_div(row, icons);
++   }
++   if !piece.text.is_empty()
++      && let Some(line) = b.text_line_sized(
++         &piece.text,
++         hsla,
++         zoomed(look.font_px),
++         zoomed(look.line_px),
++         look.weight,
++      )
++   {
++      return b.push_decoration(row, line, piece.owner);
+    }
+    row
+ }
+ 
++fn counter_row(b: &Builder, line: usize, pieces: &[Piece], look: &CounterLook) -> RawDiv {
++   let mut row = b.h_row_gap(zoomed(look.group_gap), false);
++   let mut counter: Option<RawDiv> = None;
++   for piece in pieces {
++      if !piece.icons.is_empty()
++         && let Some(done) = counter.take()
++      {
++         row = b.push_div(row, done);
++      }
++      let open = counter.unwrap_or_else(|| b.h_row_gap(zoomed(look.icon_gap), false));
++      counter = Some(push_piece(b, open, piece, &look.piece));
++   }
++   match counter {
++      Some(done) => b.push_div(row, done),
++      None => row,
++   }
++}
++
+ thread_local! {
+    /// Whether an animated icon was drawn since [`take_animation_drawn`] last
+    /// asked.
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 791062c5..39da4db4 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -161,6 +161,7 @@ mod looks;
+ pub mod mana_theme;
+ mod managed;
+ mod markup;
++mod member_header;
+ mod members;
+ mod message;
+ #[cfg(x86_desktop)]
+@@ -758,7 +759,7 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("account_badge", || account_badge::install(&image, &ix));
+    feature("counts", || counts::install(&image, &ix));
+    feature("server_tooltip", || server_tooltip::install(&image, &ix));
+-   feature("folder_icons", || folder_icons::install(&image, &ix));
++   feature("member_list_header", || member_header::install(&image, &ix));
+    feature("server_list", || server_list::install(&image, &ix));
+    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+    #[cfg(x86_desktop)]
+@@ -2459,7 +2460,28 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
+       | Decoration::MessageEdits
+       | Decoration::MessageTime => accessories::redecorate(id),
+       Decoration::ServerTooltip => server_tooltip::redecorate(id),
+-      Decoration::ProfileSection => {},
++      Decoration::MemberListHeader => member_header::redecorate(id),
++      Decoration::VoiceCard => accessories::invalidate_discord_windows(),
++      #[cfg(windows)]
++      Decoration::DeviceRow => device_row::redecorate(),
++      #[cfg(windows)]
++      Decoration::ProfileSection => profile_card::redecorate(id),
++      #[cfg(windows)]
++      Decoration::LinkTooltip | Decoration::ReplyTooltip | Decoration::MessageEmbed => {
++         link_look::redecorate(decoration, id);
++      },
++      #[cfg(windows)]
++      Decoration::ReactionPill => reaction_pills::redecorate(id),
++      #[cfg(windows)]
++      Decoration::EmbedButton => embed_button::redecorate(id),
++      #[cfg(not(windows))]
++      Decoration::LinkTooltip
++      | Decoration::ReplyTooltip
++      | Decoration::ReactionPill
++      | Decoration::EmbedButton
++      | Decoration::DeviceRow
++      | Decoration::ProfileSection
++      | Decoration::MessageEmbed => {},
+       #[cfg(x86_desktop)]
+       Decoration::ComposerCount => char_count::redecorate(),
+       #[cfg(not(x86_desktop))]
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index 34eab790..e9709163 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -114,6 +114,7 @@ use phoenix_sigs::{
+       rows::{
+          self,
+          DmRow,
++         ListHeader,
+       },
+       scale_fade::{
+          self,
+diff --git a/crates/runtime-desktop/src/member_header.rs b/crates/runtime-desktop/src/member_header.rs
+index 2acccadc..15e0ba43 100644
+--- a/crates/runtime-desktop/src/member_header.rs
++++ b/crates/runtime-desktop/src/member_header.rs
+@@ -1,6 +1,247 @@
++use std::{
++   ffi::c_void,
++   sync::{
++      LazyLock,
++      Mutex,
++      OnceLock,
++      PoisonError,
++      RwLock,
++      atomic::{
++         AtomicBool,
++         AtomicU64,
++         Ordering,
++      },
++      mpsc,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::Decoration;
++
++use crate::{
++   accessories::RenderedAccessory,
++   cache::{
++      BoundedCache,
++      batch,
++   },
++   gpui::{
++      self,
++      Piece,
++      RawAnyElement,
++   },
++   members::MIN_SNOWFLAKE,
++   server_tooltip::same_rows,
++};
++
++type BuildFn = unsafe extern "C" fn(
++   *mut RawAnyElement,
++   *const [u64; 2],
++   *mut c_void,
++   *mut c_void,
++) -> *mut RawAnyElement;
++
++type Rows = Vec<Vec<Piece>>;
++
++const LOOK: gpui::CounterLook = gpui::CounterLook {
++   piece:     gpui::PieceLook {
++      font_px: 16.0,
++      line_px: 19.2,
++      weight:  Some(400.0),
++      icon_px: 18.0,
++   },
++   icon_gap:  8.0,
++   group_gap: 13.6,
++   padding:   [16.0, 16.0, 0.0, 16.0],
++};
++const MAX_CACHE_ENTRIES: usize = 256;
++const SERVER: u64 = 1;
++
++static ORIGINAL: OnceLock<BuildFn> = OnceLock::new();
++static WINDOW: AtomicBool = AtomicBool::new(false);
++static SHOWN: AtomicU64 = AtomicU64::new(0);
++static CHANNEL: AtomicU64 = AtomicU64::new(0);
++static CACHE: LazyLock<RwLock<BoundedCache<Option<Rows>>>> =
++   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
++static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
++static STARTING: Mutex<()> = Mutex::new(());
++static WARNED: AtomicBool = AtomicBool::new(false);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   if !gpui::supports_accessories() {
++      log::warn!("member list header: GPUI text/push primitives unavailable, skipping");
++      return;
++   }
++   gpui::locate_svg(ix);
++   let found = match crate::located::MEMBER_LIST_HEADER.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("member list header: {err}");
++         return;
++      },
++   };
++   WINDOW.store(found.window, Ordering::Release);
++   if let Some(original) = unsafe {
++      crate::hook_sret::<BuildFn>(
++         image,
++         found.build,
++         build as *const () as usize,
++         "member list header",
++      )
++   } {
++      let _ = ORIGINAL.set(original);
++      log::info!(
++         "member list header: hooked @ {:#x}, window {}",
++         found.build,
++         found.window
++      );
++   }
++}
++
++pub fn hooked() -> bool {
++   ORIGINAL.get().is_some()
++}
++
++pub fn redecorate(guild: Option<u64>) {
++   let shown = SHOWN.load(Ordering::Acquire);
++   if let Ok(mut cache) = CACHE.write() {
++      match guild {
++         Some(guild) if guild != shown => cache.remove(guild),
++         Some(_) => {},
++         None => {
++            let kept = cache.get(shown).cloned();
++            cache.clear();
++            if let Some(kept) = kept {
++               cache.insert(shown, kept);
++            }
++         },
++      }
++   }
++   if shown != 0 && guild.is_none_or(|guild| guild == shown) {
++      ask(shown);
++   }
++}
++
++fn invalidate() {
++   #[cfg(any(x86_desktop, target_os = "macos"))]
+    crate::redraw::invalidate_drawn(&[crate::redraw::Target::MemberListHeader]);
++   #[cfg(not(any(x86_desktop, target_os = "macos")))]
++   crate::accessories::invalidate_discord_windows();
++}
++
++fn worker() -> Option<&'static mpsc::Sender<u64>> {
++   if let Some(tx) = WORKER.get() {
++      return Some(tx);
++   }
++   let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
++   if let Some(tx) = WORKER.get() {
++      return Some(tx);
++   }
++   let (tx, rx) = mpsc::channel::<u64>();
++   match std::thread::Builder::new()
++      .name("sunbird-member-header".to_owned())
++      .spawn(move || render_requests(&rx))
++   {
++      Ok(_) => Some(WORKER.get_or_init(|| tx)),
++      Err(err) => {
++         if !WARNED.swap(true, Ordering::Relaxed) {
++            log::warn!("member list header: no thread to render rows on: {err}");
++         }
++         None
++      },
++   }
++}
++
++fn ask(guild: u64) -> bool {
++   worker().is_some_and(|tx| tx.send(guild).is_ok())
++}
++
++fn render_requests(rx: &mpsc::Receiver<u64>) {
++   while let Ok(guild) = rx.recv() {
++      for guild in batch(guild, rx) {
++         let Some(revision) = CACHE.write().ok().and_then(|mut cache| {
++            if !cache.contains_key(guild) {
++               cache.insert(guild, None);
++            }
++            cache.revision(guild)
++         }) else {
++            continue;
++         };
+          let Some(drawn) = phoenix_runtime::wasm_decorate(Decoration::MemberListHeader, guild)
+          else {
+             continue;
+          };
+          let rows = drawn
++            .into_iter()
++            .map(|rendered| rendered.pieces.iter().map(RenderedAccessory::piece_of).collect())
++            .collect::<Rows>();
++         let changed = CACHE.write().is_ok_and(|mut cache| {
++            let same = match cache.get(guild) {
++               Some(Some(old)) => same_rows(old, &rows),
++               _ => rows.is_empty(),
++            };
++            cache.replace_at(guild, revision, Some(rows)).is_some() && !same
++         });
++         if changed && SHOWN.load(Ordering::Acquire) == guild {
++            invalidate();
++         }
++      }
++   }
++}
++
++fn lookup(guild: u64) -> Option<Rows> {
++   if let Ok(cache) = CACHE.read()
++      && let Some(entry) = cache.get(guild)
++   {
++      return entry.clone().filter(|rows| !rows.is_empty());
++   }
++   let pending = CACHE.write().is_ok_and(|mut cache| {
++      if cache.contains_key(guild) {
++         return false;
++      }
++      cache.insert(guild, None);
++      true
++   });
++   if pending
++      && !ask(guild)
++      && let Ok(mut cache) = CACHE.write()
++   {
++      cache.remove(guild);
++   }
++   None
++}
++
++extern "C" fn build(
++   out: *mut RawAnyElement,
++   key: *const [u64; 2],
++   window: *mut c_void,
++   cx: *mut c_void,
++) -> *mut RawAnyElement {
++   let original = *ORIGINAL.wait();
++   let server = (!key.is_null())
++      .then(|| unsafe { key.read_unaligned() })
++      .and_then(|[kind, id]| (kind == SERVER && id >= MIN_SNOWFLAKE).then_some(id));
++   let returned = unsafe { original(out, key, window, cx) };
++   SHOWN.store(server.unwrap_or(0), Ordering::Release);
++   let Some(guild) = server else {
++      return returned;
++   };
++   if out.is_null() {
++      return returned;
++   }
++   #[cfg(any(x86_desktop, target_os = "macos"))]
++   if WINDOW.load(Ordering::Acquire) {
++      unsafe { crate::redraw::capture(crate::redraw::Target::MemberListHeader, window) };
++   }
++   if !phoenix_runtime::wasm_decorates(Decoration::MemberListHeader) {
++      return returned;
++   }
++   let channel = crate::builtins::drawn_channel().unwrap_or(0);
++   if CHANNEL.swap(channel, Ordering::AcqRel) != channel {
++      ask(guild);
++   }
++   if let Some(rows) = lookup(guild) {
++      let filled = unsafe { out.cast::<usize>().read_unaligned() } != 0;
++      gpui::rows_above(out, filled, &rows, &LOOK);
++   }
++   returned
++}
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index 296790fa..a8cf3876 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -42,6 +42,7 @@ pub enum Target {
+    Channels,
+    ServerRail,
+    ServerTooltip(u64),
++   MemberListHeader,
+    AccountRow,
+    View(usize),
+    Settings,
+diff --git a/crates/runtime-desktop/src/server_tooltip.rs b/crates/runtime-desktop/src/server_tooltip.rs
+index 88c4520e..dd98ce72 100644
+--- a/crates/runtime-desktop/src/server_tooltip.rs
++++ b/crates/runtime-desktop/src/server_tooltip.rs
+@@ -53,9 +53,9 @@ type RenderFn = unsafe extern "C" fn(
+    *mut c_void,
+ ) -> *mut RawAnyElement;
+ 
+-/// The rows' text, a little larger and bolder than the tooltip's own lines.
++/// The rows' text, a little larger than the tooltip's own lines.
+ const FONT_PX: f32 = 16.0;
+-const FONT_WEIGHT: f32 = 600.0;
++const FONT_WEIGHT: f32 = 400.0;
+ const MAX_CACHE_ENTRIES: usize = 4096;
+ 
+ /// What each plugin adds to one server's tooltip: a row of pieces each.
+@@ -277,7 +277,7 @@ fn store(guild: u64, rows: Rows, generation: u64, seen: Option<u64>) {
+    }
+ }
+ 
+-fn same_rows(a: &Rows, b: &Rows) -> bool {
++pub fn same_rows(a: &Rows, b: &Rows) -> bool {
+    a.len() == b.len()
+       && a.iter().zip(b).all(|(a, b)| {
+          a.len() == b.len()
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 4b73137a..b86a090b 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -4210,6 +4210,9 @@ impl ui::Host for Guest {
+    ) -> Result<Resource<crate::wasm::decorations::Decorator>, ui::UiError> {
+       let decoration =
+          crate::wasm::decorations::named(&decoration).ok_or(ui::UiError::NotFoundInThisBuild)?;
++      if crate::platform().is_some_and(|platform| !platform.decorates(decoration)) {
++         return Err(ui::UiError::NotFoundInThisBuild);
++      }
+       self.add_decorator(tag, decoration, priority, String::new())
+    }
+ 
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 13a7569a..9826d51c 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1478,6 +1478,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "member list header",
++      families: DESKTOP,
++      run:      |ix| {
++         let found = rows::member_list_header(ix)?;
++         Ok(format!(
++            "build {}, window {}",
++            hookable(ix, found.build)?,
++            found.window
++         ))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "dm row",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/gpui.rs b/crates/sigs/src/locate/gpui.rs
+index 4caf2594..e5bc89f9 100644
+--- a/crates/sigs/src/locate/gpui.rs
++++ b/crates/sigs/src/locate/gpui.rs
+@@ -1718,6 +1718,25 @@ pub(super) fn render_window(ix: &Index<'_>, render: usize, current_view: usize)
+    unique(slots, "composer Window/Context arguments")
+ }
+ 
++pub(super) fn takes_window(ix: &Index<'_>, func: &Func<'_>, window: Reg, context: Reg) -> bool {
++   let (Some(receiver), Some(second), Ok(view)) = (ix.isa.arg(0), ix.isa.arg(1), current_view(ix))
++   else {
++      return false;
++   };
++   let window = Expr::Arg(window);
++   let app = Expr::Arg(context).field(0, 8);
++   let steps = func.flat_steps();
++   let mut reaches = false;
++   trace(ix, &steps[..steps.len().min(160)], |step, regs| {
++      if let Op::Call(callee) = step.op
++         && regs.get(receiver) == window
++      {
++         reaches |= callee == view || regs.get(second) == app;
++      }
++   });
++   reaches
++}
++
+ /// What an incoming integer argument reads as at entry, counting the x86
+ /// return slot as `entry_arg` does.
+ fn slot_expr(isa: Isa, slot: usize) -> Option<Expr> {
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index b1f8117c..c4f428b5 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -40,6 +40,8 @@ const MEMBER_ID: &[u8] = b"member-{}-{}";
+ const NAME_GRADIENT: &[u8] = b"member-role-name-gradient";
+ const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
+ const DM_STATUS: &[u8] = b"dm-status";
++const LIST_SLOT: &[u8] = b"member-list-referral";
++const LIST: &[u8] = b"member-list-aside";
+ /// Discord's text style for member and author names, which `header::name_style`
+ /// reads from the message header.
+ const NAME_STYLE: u64 = 19;
+@@ -129,6 +131,12 @@ pub struct NodeRow {
+    pub id:    usize,
+ }
+ 
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct ListHeader {
++   pub build:  usize,
++   pub window: bool,
++}
++
+ /// A function's steps with the registers before each.
+ struct Code {
+    steps: Vec<Step>,
+@@ -167,6 +175,101 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
+    .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
+ }
+ 
++pub fn member_list_header(ix: &Index<'_>) -> Found<ListHeader> {
++   let Isa::X86_64 { .. } = ix.isa else {
++      return Err("the member list header is located on x86-64 only".to_owned());
++   };
++   let (Some(out), Some(key), Some(window), Some(context)) = (
++      ix.isa.arg(0),
++      ix.isa.slot_arg(0),
++      ix.isa.slot_arg(1),
++      ix.isa.slot_arg(2),
++   ) else {
++      return Err("no argument registers".to_owned());
++   };
++   let build = one_loader(ix, &ix.text(LIST_SLOT), "member list header slot")?;
++   let list = build.callers().one("the member list header slot's caller")?;
++   if !loaders(ix, &ix.text(LIST))
++      .iter()
++      .any(|func| func.start == list.start)
++   {
++      return Err(format!(
++         "{:#x} fills the header slot without drawing the member list",
++         list.start
++      ));
++   }
++   let steps = list.flat_steps();
++   let slots = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| callee(step) == Some(build.start))
++      .filter_map(|(call, _)| {
++         let set = steps[..call]
++            .iter()
++            .rev()
++            .take(CALL_REACH)
++            .find(|step| step.writes & 1 << out != 0)?;
++         match set.op {
++            Op::Offset { base, offset, .. } => Some((base, offset)),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   let (base, offset) = crate::only(slots, "member list header slot")?;
++   let empty = Op::Store {
++      value: Value::Imm(0),
++      base,
++      offset,
++      size: 8,
++   };
++   if !steps
++      .iter()
++      .any(|step| step.op == empty || super::clears(ix, step) == Some((base, offset, 8)))
++   {
++      return Err(format!(
++         "{:#x} never leaves the header slot empty",
++         list.start
++      ));
++   }
++   let mut tag = None;
++   let (mut keyed, mut id) = (false, false);
++   flow::follow(ix.isa, &build.flat_steps(), key, |step, holds| {
++      match step.op {
++         Op::Load {
++            reg,
++            base,
++            offset: 0,
++            size: 8,
++         } if holds(base) => {
++            tag = Some(reg);
++            return;
++         },
++         Op::Load {
++            base,
++            offset: 8,
++            size: 8,
++            ..
++         } if holds(base) => id = true,
++         Op::Cmp { reg, value: 2 } if tag == Some(reg) => keyed = true,
++         _ => {},
++      }
++      if tag.is_some_and(|reg| step.writes & 1 << reg != 0) {
++         tag = None;
++      }
++   });
++   if !(keyed && id) {
++      return Err(format!(
++         "{:#x} does not read a server key",
++         build.start
++      ));
++   }
++   super::entry_hookable(ix, build.start)?;
++   Ok(ListHeader {
++      build:  build.start,
++      window: super::gpui::takes_window(ix, &build, window, context),
++   })
++}
++
+ /// Locates [`MemberName::Builder`]: each row loads its user id from a frame
+ /// slot next to formatting `member-{}-{}`, itself or through a helper, and
+ /// hands the same slot to one name builder as its first argument.
+@@ -1309,7 +1412,7 @@ pub(crate) const fn callee(step: &Step) -> Option<usize> {
+ }
+ 
+ /// `(reg, base, offset)` of an 8-byte load.
+-pub(super) const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
++pub(crate) const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
+    match step.op {
+       Op::Load {
+          reg,
+@@ -1322,7 +1425,7 @@ pub(super) const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
+ }
+ 
+ /// `(value, base, offset)` of an 8-byte register store.
+-pub(super) const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
++pub(crate) const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
+    match step.op {
+       Op::Store {
+          value: Value::Reg(value),
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index e30fc294..1ac83ef1 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -392,7 +392,8 @@ dependencies = [
+ 
+ [[package]]
+ name = "member-count"
+-version = "1.1.0"
++version = "1.3.0"
++version = "1.6.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/member-count/Cargo.toml b/plugins/member-count/Cargo.toml
+index f5ec5044..915ac971 100644
+--- a/plugins/member-count/Cargo.toml
++++ b/plugins/member-count/Cargo.toml
+@@ -1,6 +1,7 @@
+ [package]
+ name              = "member-count"
+-version           = "1.1.0"
++version           = "1.3.0"
++version           = "1.6.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/member-count/src/lib.rs b/plugins/member-count/src/lib.rs
+index c1d94b10..a60a06c2 100644
+--- a/plugins/member-count/src/lib.rs
++++ b/plugins/member-count/src/lib.rs
+@@ -1,19 +1,40 @@
+ use std::{
+    cell::RefCell,
+-   collections::HashMap,
++   collections::{
++      HashMap,
++      HashSet,
++   },
+ };
+ 
+ use sunbird::plugin::{
+    discord::get,
++   gateway::{
++      Filter,
++      Payload,
++      Subscription,
++      subscribe,
++   },
+    host::{
++      current_user,
+       defer,
+       now,
+    },
++   json::{
++      Kind as JsonKind,
++      Value as Json,
++   },
+    json::Value,
+    log::{
+       Level,
+       write,
+    },
++   settings::{
++      self,
++      Kind,
++      Spec,
++      SwitchSpec,
++      define,
++   },
+    stores::{
+       Cell,
+       sql,
+@@ -24,11 +45,13 @@ use sunbird::plugin::{
+       GlyphArt,
+       Piece,
+       Rendered,
++      current_place,
+       decorate,
+    },
+ };
+ use sunbird_sdk::{
+    Decoration,
++   Event,
+    USER_SETTINGS,
+    UserSettings,
+ };
+@@ -36,12 +59,37 @@ use sunbird_sdk::{
+ #[derive(Clone, Copy, sunbird_sdk::Tag)]
+ enum Hook {
+    Tooltip,
++   Header,
++   MemberList,
++   Voice,
++   Calls,
++   Passive,
++   Access,
+ }
+ 
+-const ONLINE: u32 = 0xFF23A55A;
+-const OFFLINE: u32 = 0xFF80848E;
+-const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>"#;
+-const RING: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0-14zm0 2.6a4.4 4.4 0 1 1 0 8.8a4.4 4.4 0 1 1 0-8.8z"/></svg>"#;
++const HEADER: &str = "member-list-header";
++const MEMBER_LIST: &str = "memberList";
++const TOOL_TIP: &str = "toolTip";
++const CHANNEL_ONLINE: &str = "channelOnline";
++const VOICE_ACTIVITY: &str = "voiceActivity";
++const MEMBER_LIST_UPDATE: &str = "GUILD_MEMBER_LIST_UPDATE";
++const ROLES: &str = "SELECT json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'), \
++                     json_extract(CAST(g.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), \
++                     '$.roles') FROM guilds g LEFT JOIN members m ON m.k = g.k || ':' || ?2 WHERE \
++                     g.k = ?1";
++const RULES: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.permission_overwrites') FROM \
++                     channels WHERE k IN (SELECT ?1 || ':' || value FROM json_each(?2))";
++const ADMINISTRATOR: u64 = 1 << 3;
++const VIEW_CHANNEL: u64 = 1 << 10;
++const CHANNEL_OF: &str = "SELECT 1 FROM channels WHERE k = ?";
++
++const ONLINE: u32 = 0xFF3D9E60;
++const TOTAL: u32 = 0xFF84858D;
++const RING_COLOR: u32 = 0xFF9D9EA5;
++const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
++const RING: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 3.667a8.333 8.333 0 1 0 0 16.666a8.333 8.333 0 1 0 0-16.666zm0 3.333a5 5 0 1 1 0 10a5 5 0 1 1 0-10z"/></svg>"#;
++
++const MICROPHONE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3.2 -3.2 38.4 38.4"><path d="M15.6668 3C14.2523 3 12.8958 3.5619 11.8956 4.5621C10.8954 5.56229 10.3335 6.91884 10.3335 8.33333V13.6666C10.3335 15.0811 10.8954 16.4378 11.8956 17.438C12.8958 18.4381 14.2523 19 15.6668 19C17.0813 19 18.4378 18.4381 19.438 17.438C20.4382 16.4378 21.0001 15.0811 21.0001 13.6666V8.33333C21.0001 6.91884 20.4382 5.56229 19.438 4.5621C18.4378 3.5619 17.0813 3 15.6668 3Z"/><path d="M7.66667 13.6666C7.66667 13.313 7.52619 12.9739 7.27614 12.7238C7.02609 12.4738 6.68695 12.3333 6.33333 12.3333C5.97971 12.3333 5.64057 12.4738 5.39052 12.7238C5.14047 12.9739 5 13.313 5 13.6666C4.99911 16.2653 5.94692 18.7749 7.66545 20.7243C9.38399 22.6736 11.7551 23.9285 14.3334 24.2533V27H11.6667C11.3131 27 10.9739 27.1404 10.7239 27.3905C10.4738 27.6405 10.3334 27.9797 10.3334 28.3333C10.3334 28.6869 10.4738 29.0261 10.7239 29.2761C10.9739 29.5262 11.3131 29.6666 11.6667 29.6666H19.6667C20.0203 29.6666 20.3595 29.5262 20.6095 29.2761C20.8596 29.0261 21 28.6869 21 28.3333C21 27.9797 20.8596 27.6405 20.6095 27.3905C20.3595 27.1404 20.0203 27 19.6667 27H17V24.2533C19.5783 23.9285 21.9494 22.6736 23.6679 20.7243C25.3864 18.7749 26.3343 16.2653 26.3334 13.6666C26.3334 13.313 26.1929 12.9739 25.9428 12.7238C25.6928 12.4738 25.3536 12.3333 25 12.3333C24.6464 12.3333 24.3073 12.4738 24.0572 12.7238C23.8072 12.9739 23.6667 13.313 23.6667 13.6666C23.6667 15.7884 22.8238 17.8232 21.3235 19.3235C19.8233 20.8238 17.7884 21.6666 15.6667 21.6666C13.545 21.6666 11.5101 20.8238 10.0098 19.3235C8.50952 17.8232 7.66667 15.7884 7.66667 13.6666Z"/></svg>"#;
+ 
+ const NBSP: char = '\u{a0}';
+ 
+@@ -76,6 +124,55 @@ const FRESH_MS: u64 = 5 * 60_000;
+ /// The most servers `/users/@me/guilds` returns at once.
+ const PAGE: usize = 200;
+ 
++#[derive(sunbird_sdk::FromJson)]
++struct Group {
++   id:    String,
++   #[json(default)]
++   count: u64,
++}
++
++#[derive(sunbird_sdk::FromJson)]
++struct Op {
++   op: String,
++}
++
++#[derive(sunbird_sdk::FromJson)]
++struct ListUpdate {
++   id:     String,
++   groups: Vec<Group>,
++   #[json(default)]
++   ops:    Vec<Op>,
++}
++
++#[derive(Default)]
++struct Calls {
++   people:  HashMap<u64, u64>,
++   visible: HashSet<u64>,
++   hidden:  HashSet<u64>,
++   read_at: u64,
++   reading: bool,
++}
++
++impl Calls {
++   fn count(&self) -> u64 {
++      let seen = self
++         .people
++         .values()
++         .filter(|channel| self.visible.contains(channel));
++      seen.count() as u64
++   }
++
++   fn unsure(&self) -> bool {
++      !self.reading
++         && !self.people.is_empty()
++         && (now().saturating_sub(self.read_at) > FRESH_MS
++            || self
++               .people
++               .values()
++               .any(|channel| !self.visible.contains(channel) && !self.hidden.contains(channel)))
++   }
++}
++
+ #[derive(Clone, Default)]
+ struct Counts {
+    members: Option<u64>,
+@@ -90,6 +187,13 @@ struct State {
+    fetching:   bool,
+    separator:  Option<char>,
+    tooltip:    Option<Decorator>,
++   header:     Option<Decorator>,
++   missing:    bool,
++   calls:      HashMap<u64, Calls>,
++   calls_hook: Vec<Subscription>,
++   lists_hook: Option<Subscription>,
++   lists:      HashMap<(u64, String), u64>,
++   channels:   HashMap<u64, (u64, String)>,
+ }
+ 
+ thread_local! {
+@@ -99,6 +203,13 @@ thread_local! {
+       fetching:   false,
+       separator:  None,
+       tooltip:    None,
++      header:     None,
++      missing:    false,
++      calls:      HashMap::new(),
++      calls_hook: Vec::new(),
++      lists_hook: None,
++      lists:      HashMap::new(),
++      channels:   HashMap::new(),
+    });
+ }
+ 
+@@ -118,15 +229,28 @@ fn grouped(n: u64, separator: char) -> String {
+    out
+ }
+ 
+-fn tooltip_row(guild: u64) -> Option<Rendered> {
+-   let (counts, separator) = STATE.with_borrow(|state| {
++fn channel_online(guild: u64) -> Option<u64> {
++   let channel = current_place().channel?;
++   STATE.with_borrow(|state| {
++      let (server, list) = state.channels.get(&channel)?;
++      if *server != guild {
++         return None;
++      }
++      state.lists.get(&(guild, list.clone())).copied()
++   })
++}
++
++fn row(guild: u64, online: Option<u64>, spaced: bool) -> Option<Rendered> {
++   let (counts, separator, voice) = STATE.with_borrow(|state| {
+       (
+          state.counts.get(&guild).cloned(),
+          state.separator.unwrap_or(','),
++         state.calls.get(&guild).map_or(0, Calls::count),
+       )
+    });
+    let counts = counts?;
+    let members = counts.members?;
++   let online = online.or(counts.online);
+    let icon = |svg: &str, color: u32| {
+       Piece {
+          text:  String::new(),
+@@ -138,31 +262,428 @@ fn tooltip_row(guild: u64) -> Option<Rendered> {
+          }],
+       }
+    };
+-   let number = |n: u64, color: u32| {
++   let text = |text: String, color: Option<u32>| {
+       Piece {
+-         text:  grouped(n, separator),
+-         color: Some(color),
++         text,
++         color,
+          icons: Vec::new(),
+       }
+    };
+-   let mut pieces = Vec::new();
+-   if let Some(online) = counts.online {
+-      pieces.push(icon(DOT, ONLINE));
+-      pieces.push(number(online, ONLINE));
+-      // A wider gap between the two counts than within each.
+-      pieces.push(Piece {
+-         text:  "  ".to_owned(),
+-         color: None,
+-         icons: Vec::new(),
+-      });
++   let number = |n: u64, color: u32| text(grouped(n, separator), Some(color));
++   let mut pieces = vec![
++      icon(DOT, ONLINE),
++      online.map_or_else(
++         || text("?".to_owned(), Some(ONLINE)),
++         |online| number(online, ONLINE),
++      ),
++   ];
++   if spaced {
++      pieces.push(text("  ".to_owned(), None));
++   }
++   pieces.push(icon(RING, RING_COLOR));
++   pieces.push(number(members, TOTAL));
++   if !spaced && voice > 0 && on(VOICE_ACTIVITY) {
++      pieces.push(icon(MICROPHONE, TOTAL));
++      pieces.push(number(voice, TOTAL));
+    }
+-   pieces.push(icon(RING, OFFLINE));
+-   pieces.push(number(members, OFFLINE));
+    Some(Rendered { pieces, tint: None })
+ }
+ 
++fn on(key: &str) -> bool {
++   !matches!(settings::get(key), settings::Value::Switch(false))
++}
++
++fn define_page(member_list: &str) {
++   let switch = |key: &str, title: &str, description: &str| {
++      Spec {
++         key:         key.to_owned(),
++         title:       title.to_owned(),
++         description: Some(description.to_owned()),
++         kind:        Kind::Switch(SwitchSpec {
++            default: true,
++            holds:   None,
++         }),
++      }
++   };
++   define(&[
++      switch(MEMBER_LIST, "Member list", member_list),
++      switch(
++         TOOL_TIP,
++         "Server tooltip",
+          "When you point at a server in the server list",
++      ),
++      switch(
++         CHANNEL_ONLINE,
++         "Online in this channel",
+          "Counts only members who can see the open channel",
++      ),
++      switch(
++         VOICE_ACTIVITY,
++         "People in voice",
++         "Above the member list, in channels you can see",
++      ),
++   ]);
++}
++
++fn place() -> Result<(), String> {
++   if !on(TOOL_TIP) {
++      STATE.with_borrow_mut(|state| state.tooltip = None);
++   } else if STATE.with_borrow(|state| state.tooltip.is_none()) {
++      let tooltip = decorate(Hook::Tooltip.into(), Decoration::ServerTooltip.name(), 0)?;
++      STATE.with_borrow_mut(|state| state.tooltip = Some(tooltip));
++   }
++   if !on(MEMBER_LIST) {
++      STATE.with_borrow_mut(|state| state.header = None);
++   } else if STATE.with_borrow(|state| state.header.is_none() && !state.missing) {
++      match decorate(Hook::Header.into(), HEADER, 0) {
++         Ok(header) => STATE.with_borrow_mut(|state| state.header = Some(header)),
++         Err(err) => {
++            STATE.with_borrow_mut(|state| state.missing = true);
++            write(
++               Level::Warn,
++               &format!("member-count: no row above the member list: {}", err.name()),
++            );
++            define_page("Not available on this Discord version");
++         },
++      }
++   }
++   listen_to_calls();
++   let lists =
++      on(MEMBER_LIST) && on(CHANNEL_ONLINE) && STATE.with_borrow(|state| state.header.is_some());
++   if !lists {
++      STATE.with_borrow_mut(|state| {
++         state.lists_hook = None;
++         state.lists.clear();
++         state.channels.clear();
++      });
++   } else if STATE.with_borrow(|state| state.lists_hook.is_none()) {
++      match subscribe(Hook::MemberList.into(), MEMBER_LIST_UPDATE, ALL) {
++         Ok(hook) => STATE.with_borrow_mut(|state| state.lists_hook = Some(hook)),
++         Err(err) => {
++            write(
++               Level::Warn,
++               &format!(
++                  "member-count: no member lists to count from: {}",
++                  err.name()
++               ),
++            );
++         },
++      }
++   }
++   Ok(())
++}
++
++const ALL: Filter = Filter {
++   channel: None,
++   guild:   None,
++   author:  None,
++};
++
++fn listen_to_calls() {
++   let wanted = on(VOICE_ACTIVITY) && STATE.with_borrow(|state| state.header.is_some());
++   if !wanted {
++      STATE.with_borrow_mut(|state| {
++         state.calls_hook.clear();
++         state.calls.clear();
++      });
++      return;
++   }
++   if STATE.with_borrow(|state| !state.calls_hook.is_empty()) {
++      return;
++   }
++   let hooks = [
++      (Hook::Voice, Event::VoiceStateUpdate),
++      (Hook::Voice, Event::VoiceStateUpdateBatch),
++      (Hook::Calls, Event::GuildCreate),
++      (Hook::Calls, Event::ReadySupplemental),
++      (Hook::Passive, Event::PassiveUpdateV2),
++   ]
++   .into_iter()
++   .filter_map(|(hook, event)| subscribe(hook.into(), event.name(), ALL).ok())
++   .collect();
++   STATE.with_borrow_mut(|state| state.calls_hook = hooks);
++}
++
++fn id(json: &Json, key: &str) -> Option<u64> {
++   json.get(key)?.unsigned()
++}
++
++fn list(json: &Json, key: &str) -> Vec<Json> {
++   json.get(key).map(|list| list.items()).unwrap_or_default()
++}
++
++fn track(changed: &mut HashSet<u64>, voice: &Json, guild: Option<u64>) {
++   let Some(guild) = id(voice, "guild_id").or(guild) else {
++      return;
++   };
++   let Some(user) = id(voice, "user_id") else {
++      return;
++   };
++   STATE.with_borrow_mut(|state| {
++      let calls = state.calls.entry(guild).or_default();
++      let before = match id(voice, "channel_id") {
++         Some(channel) => calls.people.insert(user, channel) != Some(channel),
++         None => calls.people.remove(&user).is_some(),
++      };
++      if before {
++         changed.insert(guild);
++      }
++   });
++}
++
++fn take_calls(tag: Hook, json: &Json) {
++   let mut changed = HashSet::new();
++   match tag {
++      Hook::Voice if json.kind() == JsonKind::Array => {
++         for voice in json.items() {
++            track(&mut changed, &voice, None);
++         }
++      },
++      Hook::Voice => {
++         let guild = id(json, "guild_id");
++         if json.get("user_id").is_some() {
++            track(&mut changed, json, guild);
++         }
++         for voice in list(json, "voice_states") {
++            track(&mut changed, &voice, guild);
++         }
++      },
++      Hook::Calls => {
++         let guilds = list(json, "guilds");
++         let own = id(json, "id").map(|guild| (guild, list(json, "voice_states")));
++         let listed = guilds
++            .iter()
++            .filter_map(|guild| Some((id(guild, "id")?, list(guild, "voice_states"))));
++         for (guild, voices) in own.into_iter().chain(listed) {
++            STATE.with_borrow_mut(|state| {
++               if let Some(calls) = state.calls.get_mut(&guild) {
++                  calls.people.clear();
++               }
++            });
++            changed.insert(guild);
++            for voice in voices {
++               track(&mut changed, &voice, Some(guild));
++            }
++         }
++      },
++      Hook::Passive => {
++         let Some(guild) = id(json, "guild_id") else {
++            return;
++         };
++         for voice in list(json, "updated_voice_states") {
++            track(&mut changed, &voice, Some(guild));
++         }
++         for user in list(json, "removed_voice_states") {
++            let gone = user.unsigned().is_some_and(|user| {
++               STATE.with_borrow_mut(|state| {
++                  let calls = state.calls.get_mut(&guild);
++                  calls.is_some_and(|calls| calls.people.remove(&user).is_some())
++               })
++            });
++            if gone {
++               changed.insert(guild);
++            }
++         }
++      },
++      _ => {},
++   }
++   STATE.with_borrow(|state| {
++      if let Some(header) = &state.header {
++         for guild in changed {
++            header.invalidate(Some(guild));
++         }
++      }
++   });
++}
++
++struct Access {
++   guild: u64,
++   me:    u64,
++   base:  u64,
++   mine:  HashSet<u64>,
++   all:   bool,
++}
++
++impl Access {
++   fn new(
++      guild: u64,
++      me: u64,
++      owner: Option<u64>,
++      roles: &[(u64, u64)],
++      mine: HashSet<u64>,
++   ) -> Self {
++      let base = roles
++         .iter()
++         .filter(|(role, _)| *role == guild || mine.contains(role))
++         .fold(0, |all, (_, permissions)| all | permissions);
++      Self {
++         guild,
++         me,
++         base,
++         mine,
++         all: owner == Some(me) || base & ADMINISTRATOR != 0,
++      }
++   }
++
++   fn sees(&self, rules: &[(u64, u64, u64)]) -> bool {
++      let apply = |permissions: u64, applies: &dyn Fn(u64) -> bool| {
++         let (allow, deny) = rules
++            .iter()
++            .filter(|(id, ..)| applies(*id))
++            .fold((0, 0), |(allow, deny), rule| {
++               (allow | rule.1, deny | rule.2)
++            });
++         permissions & !deny | allow
++      };
++      let permissions = apply(self.base, &|id| id == self.guild);
++      let permissions = apply(permissions, &|id| {
++         id != self.guild && self.mine.contains(&id)
++      });
++      let permissions = apply(permissions, &|id| id == self.me);
++      self.all || permissions & VIEW_CHANNEL != 0
++   }
++}
++
++fn parsed(cell: Option<&Cell>) -> Option<Json> {
++   match cell? {
++      Cell::Text(text) => Json::parse(text),
++      _ => None,
++   }
++}
++
++async fn access(guild: u64) -> Option<Access> {
++   let me = current_user()?;
++   let rows = sql(ROLES.to_owned(), vec![
++      format!("{guild:020}"),
++      format!("{me:020}"),
++   ])
++   .await
++   .ok()?;
++   let row = rows.rows.first()?;
++   let owner = match row.first() {
++      Some(Cell::Text(owner)) => owner.parse().ok(),
++      _ => None,
++   };
++   let roles = parsed(row.get(1))?;
++   let roles = match roles.kind() {
++      JsonKind::Object => roles.entries().into_iter().map(|(_, role)| role).collect(),
++      _ => roles.items(),
++   };
++   let roles = roles
++      .iter()
++      .filter_map(|role| Some((id(role, "id")?, id(role, "permissions")?)))
++      .collect::<Vec<_>>();
++   let mine = parsed(row.get(2))
++      .map(|mine| mine.items().iter().filter_map(Json::unsigned).collect())
++      .unwrap_or_default();
++   Some(Access::new(guild, me, owner, &roles, mine))
++}
++
++async fn look_up(guild: u64) {
++   let used = STATE.with_borrow(|state| {
++      let people = &state.calls.get(&guild)?.people;
++      Some(people.values().copied().collect::<HashSet<_>>())
++   });
++   let Some(used) = used else {
++      return;
++   };
++   let keys = used
++      .iter()
++      .map(|channel| format!("\"{channel:020}\""))
++      .collect::<Vec<_>>()
++      .join(",");
++   let mut visible = HashSet::new();
++   if let Some(access) = access(guild).await
++      && let Ok(rows) = sql(RULES.to_owned(), vec![
++         format!("{guild:020}"),
++         format!("[{keys}]"),
++      ])
++      .await
++   {
++      for row in &rows.rows {
++         let Some(Cell::Text(key)) = row.first() else {
++            continue;
++         };
++         let rules = parsed(row.get(1))
++            .map(|rules| rules.items())
++            .unwrap_or_default()
++            .iter()
++            .filter_map(|rule| {
++               let bits = |key| id(rule, key).unwrap_or_default();
++               Some((id(rule, "id")?, bits("allow"), bits("deny")))
++            })
++            .collect::<Vec<_>>();
++         if access.sees(&rules)
++            && let Some(channel) = key.rsplit(':').next().and_then(|id| id.parse().ok())
++         {
++            visible.insert(channel);
++         }
++      }
++   }
++   let changed = STATE.with_borrow_mut(|state| {
++      let Some(calls) = state.calls.get_mut(&guild) else {
++         return false;
++      };
++      let before = calls.count();
++      calls.hidden = used.difference(&visible).copied().collect();
++      calls.visible = visible;
++      calls.read_at = now();
++      calls.reading = false;
++      let more = calls.people.values().any(|channel| !used.contains(channel));
++      more || before != calls.count()
++   });
++   if changed {
++      redraw(guild);
++   }
++}
++
++async fn in_guild(channel: u64, guild: u64) -> bool {
++   let key = format!("{guild:020}:{channel:020}");
++   sql(CHANNEL_OF.to_owned(), vec![key])
++      .await
++      .is_ok_and(|rows| !rows.rows.is_empty())
++}
++
++async fn take_list(payload: &Payload) {
++   let Some(guild) = payload.guild() else {
++      return;
++   };
++   let Some(list) = ListUpdate::from_json(payload.json()) else {
++      return;
++   };
++   if list
++      .groups
++      .first()
++      .is_none_or(|group| group.id == "unknown")
++   {
++      return;
++   }
++   let online = list
++      .groups
++      .iter()
++      .filter(|group| group.id != "offline")
++      .map(|group| group.count)
++      .sum::<u64>();
++   let mut changed = STATE.with_borrow_mut(|state| {
++      state.lists.insert((guild, list.id.clone()), online) != Some(online)
++   });
++   if list.ops.iter().any(|op| op.op == "SYNC")
++      && let Some(channel) = current_place().channel
++      && in_guild(channel, guild).await
++   {
++      let open = (guild, list.id);
++      changed |=
++         STATE.with_borrow_mut(|state| state.channels.insert(channel, open.clone()) != Some(open));
++   }
++   if changed {
++      STATE.with_borrow(|state| {
++         if let Some(header) = &state.header {
++            header.invalidate(Some(guild));
++         }
++      });
++   }
++}
++
+ /// The account's language, for the thousands separator.
+ async fn localize() {
+    let settings = sql(USER_SETTINGS.to_owned(), Vec::new()).await.ok();
+@@ -223,8 +744,8 @@ async fn fetch() -> Result<(), String> {
+    STATE.with_borrow_mut(|state| {
+       state.counts = counts;
+       state.fetched_at = now();
+-      if let Some(tooltip) = &state.tooltip {
+-         tooltip.invalidate(None);
++      for decorator in state.tooltip.iter().chain(&state.header) {
++         decorator.invalidate(None);
+       }
+    });
+    Ok(())
+@@ -235,20 +756,54 @@ struct MemberCount;
+ #[sunbird_sdk::plugin(
+    platform: "desktop",
+    grants: [discord_read, gateway],
+-   description: "Shows how many members a server has, and how many are online, in its tooltip in the server list",
+-   version: "1.1.0",
++   description: "Shows how many members a server has, and how many are online, above the member list and in its tooltip in the server list",
++   version: "1.3.0",
++   version: "1.6.0",
+    author: "acasamit",
+    tags: Hook,
+ )]
+ impl Plugin for MemberCount {
+    async fn init() -> Result<(), String> {
+-      let decorator = decorate(Hook::Tooltip.into(), Decoration::ServerTooltip.name(), 0)?;
+-      STATE.with_borrow_mut(|state| state.tooltip = Some(decorator));
+-      Ok(())
+       define_page("Above the list, on the right of a server");
++      place()
+    }
+ 
+-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
++   async fn setting_changed(key: String, _value: settings::Value) {
++      if let Err(err) = place() {
++         write(Level::Warn, &format!("member-count: {err}"));
++      }
++      if key == CHANNEL_ONLINE || key == VOICE_ACTIVITY {
++         STATE.with_borrow(|state| {
++            if let Some(header) = &state.header {
++               header.invalidate(None);
++            }
++         });
++      }
++   }
++
++   async fn account_switched(_user: u64) {
++      STATE.with_borrow_mut(|state| {
++         for calls in state.calls.values_mut() {
++            calls.visible.clear();
++            calls.hidden.clear();
++         }
++      });
++      STATE.with_borrow(|state| {
++         if let Some(header) = &state.header {
++            header.invalidate(None);
++         }
++      });
++   }
++
++   async fn gateway_event(tag: Hook, payload: &Payload) {
++      if matches!(tag, Hook::MemberList) {
++         take_list(payload).await;
++      } else {
++         take_calls(tag, &payload.json());
++      }
++   }
++
++   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+       let stale = STATE.with_borrow_mut(|state| {
+          let stale = !state.fetching && now().saturating_sub(state.fetched_at) > FRESH_MS;
+          state.fetching |= stale;
+@@ -257,7 +812,21 @@ impl Plugin for MemberCount {
+       if stale {
+          defer(Hook::Tooltip.into(), id);
+       }
+-      tooltip_row(id)
++      let header = matches!(tag, Hook::Header);
++      let unsure = header
++         && STATE.with_borrow_mut(|state| {
++            let calls = state.calls.get_mut(&id).filter(|calls| calls.unsure());
++            calls.map(|calls| calls.reading = true).is_some()
++         });
++      if unsure {
++         defer(Hook::Access.into(), id);
++      }
++      let online = if header && on(CHANNEL_ONLINE) {
++         channel_online(id)
++      } else {
++         None
++      };
++      row(id, online, !header)
+    }
+ 
+    async fn deferred(_tag: Hook, _id: u64) {
+@@ -265,5 +834,10 @@ impl Plugin for MemberCount {
+          write(Level::Warn, &format!("member-count: {err}"));
+       }
+       STATE.with_borrow_mut(|state| state.fetching = false);
++   async fn deferred(tag: Hook, id: u64) {
++      if matches!(tag, Hook::Access) {
++         look_up(id).await;
++         return;
++      }
+    }
+ }

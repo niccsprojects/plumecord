@@ -76,8 +76,8 @@ module! {
 
         async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, channel: u64) {
             match tag {
-                Hook::FirstMessage => jump::go(channel, End::First).await,
-                Hook::LastMessage => jump::go(channel, End::Last).await,
+                Hook::FirstMessage => jump::go_from_menu(channel, End::First).await,
+                Hook::LastMessage => jump::go_from_menu(channel, End::Last).await,
                 _ => {}
             }
         }

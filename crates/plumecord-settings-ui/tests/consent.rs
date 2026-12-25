@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use plumecord_settings_ui::consent::{Ask, Candidate, Ledger, ask, describe};
+use plumecord_settings_ui::consent::{
+    Ask, Candidate, Ledger, ask, describe, other_source, warning,
+};
 
 const NAMES: [&str; 9] = [
     "gateway",
@@ -191,4 +193,47 @@ fn only_a_missing_file_opens_as_an_empty_ledger() {
     );
     assert!(Ledger::open(dir.path()).is_err());
     assert_eq!(Ledger::load(dir.path()), Ledger::default());
+}
+
+#[test]
+fn a_plugin_from_somebody_else_is_noticed() {
+    let first = "https://raw.githubusercontent.com/one/plugins/v1/tidy.js";
+    for same in [
+        "https://raw.githubusercontent.com/one/plugins/v2/dist/tidy.js",
+        "https://github.com/One/other/raw/main/tidy.js",
+        "the code editor",
+        "your plugins folder",
+    ] {
+        assert!(!other_source(first, same), "{same}");
+    }
+    for other in [
+        "https://raw.githubusercontent.com/two/plugins/v1/tidy.js",
+        "https://example.com/one/tidy.js",
+        "https://github.com.example.com/one/tidy.js",
+        "tidy.js",
+    ] {
+        assert!(other_source(first, other), "{other}");
+    }
+    assert!(other_source("tidy.js", first));
+    assert!(!other_source("tidy.js", "tidy-2.js"));
+
+    let mut ledger = Ledger::default();
+    ledger.approve(&candidate("tidy", b"one", &[]));
+    assert_eq!(ledger.origin("tidy"), Some("https://example.com/plugin.js"));
+    assert_eq!(ledger.origin("other"), None);
+}
+
+#[test]
+fn permissions_that_are_worse_together_say_so() {
+    let says = |names: &[&str], word: &str| {
+        warning(&grants(names)).is_some_and(|text| text.contains(word))
+    };
+    for reads in ["gateway", "rewrite", "messages", "discord-read"] {
+        assert!(says(&[reads, "http"], "send your messages"), "{reads}");
+        assert_eq!(warning(&grants(&[reads])), None, "{reads}");
+    }
+    assert!(says(&["discord-write"], "in your name"));
+    assert!(says(&["hooks"], "everything") && says(&["native", "http"], "everything"));
+    assert_eq!(warning(&grants(&["http"])), None);
+    assert_eq!(warning(&grants(&[])), None);
 }

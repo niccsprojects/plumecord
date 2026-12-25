@@ -1,0 +1,511 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:15:31 +0100
+Subject: [PATCH] Leave out counts of offers and requests
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/no_pending_count.rs         |  30 ++++-
+ crates/runtime-desktop/src/counts.rs          |  51 ++++++--
+ crates/runtime-desktop/src/holds.rs           |   1 +
+ crates/runtime-desktop/src/js/ui.rs           |   2 +-
+ crates/runtime-desktop/src/lib.rs             |   1 +
+ crates/runtime/src/platform.rs                |   2 +
+ crates/sigs/src/locate.rs                     |  13 ++
+ crates/sigs/src/locate/counts.rs              | 115 ++++++++++++++++++
+ plugins/Cargo.lock                            |   2 +-
+ plugins/no-pending-count/Cargo.toml           |   2 +-
+ plugins/no-pending-count/src/lib.rs           |  68 +++++++----
+ 11 files changed, 246 insertions(+), 41 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/no_pending_count.rs b/crates/plugin-harness/tests/plugins/no_pending_count.rs
+index ef385256..0878adaa 100644
+--- a/crates/plugin-harness/tests/plugins/no_pending_count.rs
++++ b/crates/plugin-harness/tests/plugins/no_pending_count.rs
+@@ -1,13 +1,37 @@
+ use phoenix_runtime::Tweak;
+ use plugin_harness::scenario;
+ 
+-scenario!(hides_both_counts_until_one_is_switched_off, |app| {
++scenario!(hides_every_count_until_one_is_switched_off, |app| {
+    assert_eq!(app.tweaks(), [
+       Tweak::HideFriendRequestCount,
+-      Tweak::HideMessageRequestCount
++      Tweak::HideMessageRequestCount,
++      Tweak::HidePremiumOffersCount
+    ]);
+ 
+    app.setting("friendRequests").switch(false);
+ 
+-   assert_eq!(app.tweaks(), [Tweak::HideMessageRequestCount]);
++   assert_eq!(app.tweaks(), [
++      Tweak::HideMessageRequestCount,
++      Tweak::HidePremiumOffersCount
++   ]);
++});
++
++scenario!(nitro_offers_count_can_stay, |app| {
++   app.setting("hidePremiumOffersCount").switch(false);
++
++   assert_eq!(app.tweaks(), [
++      Tweak::HideFriendRequestCount,
++      Tweak::HideMessageRequestCount
++   ]);
++});
++
++scenario!(missing_offers_count_keeps_the_request_counts, |app| {
++   app.refuse("hide-premium-offers-count");
++   app.restart();
++
++   assert!(app.running());
++   assert_eq!(app.tweaks(), [
++      Tweak::HideFriendRequestCount,
++      Tweak::HideMessageRequestCount
++   ]);
+ });
+diff --git a/crates/runtime-desktop/src/counts.rs b/crates/runtime-desktop/src/counts.rs
+index b3b0e788..b3feafaa 100644
+--- a/crates/runtime-desktop/src/counts.rs
++++ b/crates/runtime-desktop/src/counts.rs
+@@ -26,13 +26,16 @@ use std::{
+ use phoenix_hook::image::Image;
+ use phoenix_sigs::{
+    Found,
+-   locate::counts::{
+-      self,
+-      Badges,
+-      FRIENDS_BADGE,
+-      FriendRequests,
+-      MESSAGE_REQUESTS_BADGE,
+-      TALLIES,
++   locate::{
++      CodePatch,
++      apply_all,
++      counts::{
++         Badges,
++         FRIENDS_BADGE,
++         FriendRequests,
++         MESSAGE_REQUESTS_BADGE,
++         TALLIES,
++      },
+    },
+ };
+ 
+@@ -57,6 +60,8 @@ const STATE_NONE: u32 = 0;
+ 
+ static HIDE_FRIEND_REQUESTS: AtomicBool = AtomicBool::new(false);
+ static HIDE_MESSAGE_REQUESTS: AtomicBool = AtomicBool::new(false);
++static HIDE_OFFERS: AtomicBool = AtomicBool::new(false);
++static OFFERS: OnceLock<CodePatch> = OnceLock::new();
+ /// Linux builds draw each DM badge through its own copy of the badge.
+ const BADGES: usize = 2;
+ static BADGE: [OnceLock<BadgeFn>; BADGES] = [const { OnceLock::new() }; BADGES];
+@@ -74,6 +79,7 @@ const TALLY_DETOURS: [TallyFn; TALLIES] = [tally::<0>, tally::<1>];
+ pub enum Count {
+    FriendRequests,
+    MessageRequests,
++   PremiumOffers,
+ }
+ 
+ impl FromStr for Count {
+@@ -83,6 +89,7 @@ impl FromStr for Count {
+       match name {
+          "friendRequests" => Ok(Self::FriendRequests),
+          "messageRequests" => Ok(Self::MessageRequests),
++         "premiumOffers" => Ok(Self::PremiumOffers),
+          _ => Err(()),
+       }
+    }
+@@ -112,8 +119,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let home = crate::located::HOME_COUNT.get(ix);
+    let home_state = crate::located::HOME_BADGE.get(ix);
+    let tallies = crate::located::RELATIONSHIP_COUNTS.get(ix);
+-   if let Ok(_home) = &home {
+-      match crate::located::HOME_OFFERS.get(ix) {
++   match crate::located::HOME_OFFERS.get(ix) {
++      Ok(patch) => {
++         let _ = OFFERS.set(patch);
++      },
++      Err(err) => log::warn!("pending counts: {err}, the Home button keeps its offers count"),
++   }
+ 
+    attach_badges(image, &found.badges);
+    // SAFETY: as above, for the count's ABI.
+@@ -252,20 +263,38 @@ unsafe fn attach<F: Copy + crate::arity::Arity>(
+ 
+ /// Hides each count in `hidden` and shows the others again.
+ pub fn hide(hidden: impl IntoIterator<Item = Count>) {
+-   let (mut friends, mut requests) = (false, false);
++   let (mut friends, mut requests, mut offers) = (false, false, false);
+    for count in hidden {
+       match count {
+          Count::FriendRequests => friends = true,
+          Count::MessageRequests => requests = true,
++         Count::PremiumOffers => offers = true,
+       }
+    }
+    let friends_changed = HIDE_FRIEND_REQUESTS.swap(friends, Ordering::AcqRel) != friends;
+    let requests_changed = HIDE_MESSAGE_REQUESTS.swap(requests, Ordering::AcqRel) != requests;
+-   if friends_changed || requests_changed {
++   let offers_changed = HIDE_OFFERS.swap(offers, Ordering::AcqRel) != offers;
++   if offers_changed {
++      write_offers(offers);
++   }
++   if friends_changed || requests_changed || offers_changed {
+       crate::accessories::invalidate_discord_windows();
+    }
+ }
+ 
++pub fn offers_found() -> bool {
++   OFFERS.get().is_some()
++}
++
++fn write_offers(on: bool) {
++   let (Some(patch), Some(state)) = (OFFERS.get(), phoenix_runtime::state()) else {
++      return;
++   };
++   if let Err(err) = unsafe { apply_all(&state.image, std::slice::from_ref(patch), on) } {
++      log::error!("pending counts: {err}");
++   }
++}
++
+ extern "C" fn badge<const N: usize>(
+    out: *mut u8,
+    id: *const u8,
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index e997f7af..627728af 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -245,6 +245,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::SuperReactions => super_reactions::ready(),
+       Hold::HiddenCalls => call_buttons::ready(),
+       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
++      Hold::HiddenCount(Count::PremiumOffers) => counts::offers_found(),
+       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
+    };
+    note(owner, &hold, taken);
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index a9b52fb4..786f33af 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -4240,7 +4240,7 @@ fn hide_count<'js>(ctx: &Ctx<'js>, plugin: &str, name: &str) -> rquickjs::Result
+    let count = name.parse::<Count>().map_err(|()| {
+       Exception::throw_type(
+          ctx,
+-         &format!("unknown count {name:?}, expected \"friendRequests\" or \"messageRequests\""),
++         &format!("unknown count {name:?}, expected \"friendRequests\", \"messageRequests\" or \"premiumOffers\""),
+       )
+    })?;
+    hold_handle(ctx, plugin, Hold::HiddenCount(count))
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 4ca52afa..40693c19 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1481,6 +1481,7 @@ impl Platform for Desktop {
+       let hold = match tweak {
+          Tweak::HideFriendRequestCount => Hold::HiddenCount(Count::FriendRequests),
+          Tweak::HideMessageRequestCount => Hold::HiddenCount(Count::MessageRequests),
++         Tweak::HidePremiumOffersCount => Hold::HiddenCount(Count::PremiumOffers),
+          Tweak::KeepDmCalls => Hold::CallIdleOff(Timer::DmCall),
+          Tweak::NoAfkMove => Hold::CallIdleOff(Timer::GuildAfk),
+          Tweak::SaveAvatars => Hold::AvatarViewer,
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 37a6fe45..d5c362a8 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -168,6 +168,7 @@ pub enum Tweak {
+    IdleTimeout(u16),
+    HideFriendRequestCount,
+    HideMessageRequestCount,
++   HidePremiumOffersCount,
+    KeepDmCalls,
+    NoAfkMove,
+    SaveAvatars,
+@@ -464,6 +465,7 @@ impl FromStr for Tweak {
+       Ok(match name {
+          "hide-friend-request-count" => Self::HideFriendRequestCount,
+          "hide-message-request-count" => Self::HideMessageRequestCount,
++         "hide-premium-offers-count" => Self::HidePremiumOffersCount,
+          "keep-dm-calls" => Self::KeepDmCalls,
+          "no-afk-move" => Self::NoAfkMove,
+          "save-avatars" => Self::SaveAvatars,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 165ee485..c6e48620 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2342,6 +2342,19 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| emoji_sets::paths(ix).map(|func| format!("{func:#x}")),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "home offers",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
++            return Ok("x86-64 only".to_owned());
++         }
++         let found = counts::pending_counts(ix)?;
++         let home = counts::home_count(ix, &found)?;
++         counts::home_offers(ix, &home).map(|patch| format!("{patch:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "unread badge",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/counts.rs b/crates/sigs/src/locate/counts.rs
+index 699c8fda..96246d76 100644
+--- a/crates/sigs/src/locate/counts.rs
++++ b/crates/sigs/src/locate/counts.rs
+@@ -1,11 +1,19 @@
+ //! What draws and computes Phoenix's pending friend and message request counts.
+ 
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Mnemonic,
++   OpKind,
++};
++
+ use crate::{
+    Found,
+    index::{
+       Func,
+       Index,
+       Isa,
++      Native,
+       Op,
+       Reg,
+       Step,
+@@ -14,8 +22,10 @@ use crate::{
+          self,
+          Val,
+       },
++      op::Cond,
+    },
+    locate::{
++      CodePatch,
+       entry_hookable,
+       regs_of,
+       stack_arity,
+@@ -294,6 +304,111 @@ pub fn home_badge(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
+    )
+ }
+ 
++const TEST_OPCODE: u8 = 0x85;
++const OFFERS_REACH: usize = 3;
++
++pub fn home_offers(ix: &Index<'_>, home: &Home) -> Found<CodePatch> {
++   if !matches!(ix.isa, Isa::X86_64 { .. }) {
++      return Err("the Home button's offers count is found on x86-64 only".into());
++   }
++   let sites = ix
++      .func(home.func)?
++      .callers()
++      .iter()
++      .filter_map(|func| offers_add(ix, func, home.func))
++      .collect::<Vec<_>>();
++   let [site] = sites[..] else {
++      return Err(format!(
++         "{} callers of the Home count add a count to it, not 1",
++         sites.len()
++      ));
++   };
++   CodePatch::at(ix, site, &[TEST_OPCODE])
++}
++
++fn offers_add(ix: &Index<'_>, func: &Func<'_>, home: usize) -> Option<usize> {
++   let steps = func.steps();
++   let call = steps.iter().position(|step| step.op == Op::Call(home))?;
++   let mut held = 1_u32 << ix.isa.ret();
++   for (at, step) in steps.iter().enumerate().skip(call + 1) {
++      if let Some((dst, src, opcode)) = add_regs(ix, step)
++         && held & 1 << dst != 0
++      {
++         return (first_call_out(ix, &steps[..at], src) && saturates(&steps[at + 1..], dst))
++            .then_some(opcode);
++      }
++      match step.op {
++         Op::Move { dst, src } if held & 1 << src != 0 => held |= 1 << dst,
++         Op::Call(_) => held &= !ix.isa.caller_saved(),
++         _ => held &= !step.writes,
++      }
++   }
++   None
++}
++
++fn add_regs(ix: &Index<'_>, step: &Step) -> Option<(Reg, Reg, usize)> {
++   if !matches!(step.native, Native::X86(Mnemonic::Add)) {
++      return None;
++   }
++   let code = ix.image.read(step.at, usize::from(step.len))?;
++   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
++   if insn.op_count() != 2
++      || insn.op0_kind() != OpKind::Register
++      || insn.op1_kind() != OpKind::Register
++      || insn.op0_register().size() != 4
++      || insn.op1_register().size() != 4
++   {
++      return None;
++   }
++   let rex = usize::from(matches!(code.first(), Some(0x40..=0x4F)));
++   if !matches!(code.get(rex), Some(0x01 | 0x03)) {
++      return None;
++   }
++   let reg = |register: iced_x86::Register| Reg::try_from(register.full_register().number()).ok();
++   Some((
++      reg(insn.op0_register())?,
++      reg(insn.op1_register())?,
++      step.at + rex,
++   ))
++}
++
++fn first_call_out(ix: &Index<'_>, before: &[Step], src: Reg) -> bool {
++   let Some(load) = before.iter().rposition(|step| step.writes & 1 << src != 0) else {
++      return false;
++   };
++   let Op::Load {
++      base,
++      offset,
++      size: 4,
++      ..
++   } = before[load].op
++   else {
++      return false;
++   };
++   let (Some(call), Some(reg)) = (
++      before
++         .iter()
++         .position(|step| matches!(step.op, Op::Call(_))),
++      ix.isa.slot(),
++   ) else {
++      return false;
++   };
++   call < load
++      && before[..call]
++         .iter()
++         .any(|step| step.op == Op::Offset { reg, base, offset })
++}
++
++fn saturates(after: &[Step], dst: Reg) -> bool {
++   after
++      .iter()
++      .take(OFFERS_REACH)
++      .find(|step| !matches!(step.op, Op::Imm { .. } | Op::Move { .. }))
++      .is_some_and(|step| {
++         matches!(step.op, Op::Select { cond: Cond::Hs | Cond::Lo, if_true, dst: to, .. } if if_true == dst || to == dst)
++      })
++}
++
+ /// The tally words the Friends page reads, `out[0..=4]`.
+ const TAB_WORDS: u8 = 0b1_1111;
+ 
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 5600c900..07a0b4a2 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -490,7 +490,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "no-pending-count"
+-version = "0.2.0"
++version = "0.3.0"
+ dependencies = [
+  "sunbird-sdk",
+ ]
+diff --git a/plugins/no-pending-count/Cargo.toml b/plugins/no-pending-count/Cargo.toml
+index a623eb86..779bb6ba 100644
+--- a/plugins/no-pending-count/Cargo.toml
++++ b/plugins/no-pending-count/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name              = "no-pending-count"
+-version           = "0.2.0"
++version           = "0.3.0"
+ edition.workspace = true
+ publish.workspace = true
+ 
+diff --git a/plugins/no-pending-count/src/lib.rs b/plugins/no-pending-count/src/lib.rs
+index e7d23e14..1a350093 100644
+--- a/plugins/no-pending-count/src/lib.rs
++++ b/plugins/no-pending-count/src/lib.rs
+@@ -1,35 +1,55 @@
+-#[derive(sunbird_sdk::Settings)]
+-#[expect(dead_code, reason = "the host reads these switches itself")]
+-struct Options {
+-   #[setting(
+-      key = "friendRequests",
+-      title = "Hide friend requests count",
+-      description = "On the Home button, the Friends row and the inbox's Friends tab",
+-      default = true,
+-      tweak = HideFriendRequestCount
+-   )]
+-   friend_requests:  bool,
+-   #[setting(
+-      key = "messageRequests",
+-      title = "Hide message requests count",
+-      description = "On the Home button and the Message Requests row, which still shows while \
+-                     there are requests",
+-      default = true,
+-      tweak = HideMessageRequestCount
+-   )]
+-   message_requests: bool,
++use sunbird::plugin::settings::{
++   Hold,
++   Kind,
++   Spec,
++   SwitchSpec,
++   define,
++};
++use sunbird_sdk::Tweak;
++
++fn switch(key: &str, title: &str, description: &str, tweak: &str) -> Spec {
++   Spec {
++      key:         key.to_owned(),
++      title:       title.to_owned(),
++      description: Some(description.to_owned()),
++      kind:        Kind::Switch(SwitchSpec {
++         default: true,
++         holds:   Some(Hold::Tweak(tweak.to_owned())),
++      }),
++   }
+ }
+ 
+ struct NoPendingCount;
+ 
+ #[sunbird_sdk::plugin(
+    platform: "desktop",
+-   settings: Options,
+    grants: [],
+-   description: "Hides the badge counts of incoming friend requests and message requests (Desktop)",
+-   version: "0.2.0",
++   description: "Hides the badge counts of incoming friend requests, message requests and Nitro offers (Desktop)",
++   version: "0.3.0",
+    author: "0Allu",
+ )]
+-impl Plugin for NoPendingCount {}
++impl Plugin for NoPendingCount {
++   async fn init() -> Result<(), String> {
++      define(&[
++         switch(
++            "friendRequests",
++            "Hide friend request count",
+             "On Home, the Friends row and the inbox",
++            Tweak::HideFriendRequestCount.name(),
++         ),
++         switch(
++            "messageRequests",
++            "Hide message request count",
+             "On Home and the Message Requests row",
++            Tweak::HideMessageRequestCount.name(),
++         ),
++         switch(
++            "hidePremiumOffersCount",
++            "Hide Nitro offer count",
++            "On the Home button",
++            "hide-premium-offers-count",
++         ),
++      ]);
++      Ok(())
++   }
++}

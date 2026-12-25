@@ -175,6 +175,18 @@ fn videos_past_the_caps_are_refused_before_decoding() {
     assert!(!allowed((4096, 2305)));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_video_that_is_only_in_the_cloud_is_told_from_a_missing_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("cloud.mp4");
+    std::fs::write(&file, mp4(b"isom", (320, 180), false, false)).unwrap();
+    assert_eq!(probe(&file), Ok((320, 180)));
+    let marked = Command::new("attrib").arg("+O").arg(&file).status();
+    assert!(marked.is_ok_and(|status| status.success()));
+    assert_eq!(probe(&file), Err(VideoError::InCloud));
+}
+
 #[test]
 fn the_still_is_taken_about_a_tenth_in() {
     assert_eq!(moments(Some(1000)), vec![100, 250, 400, 550, 700]);
@@ -286,6 +298,11 @@ fn the_helpers_refusals_and_output_are_read_back() {
         VideoError::Codec,
         VideoError::Type,
         VideoError::Missing,
+        VideoError::Hevc,
+        VideoError::Av1,
+        VideoError::NoMedia,
+        VideoError::InCloud,
+        VideoError::Heavy,
     ] {
         let script = format!("exit {}", error.code());
         assert_eq!(collect(shell(&script), long, 1024), Err(error));
@@ -306,7 +323,7 @@ fn the_helpers_refusals_and_output_are_read_back() {
         collect(shell("echo still"), long, 3),
         Err(VideoError::TooLarge)
     );
-    for code in 0..20 {
+    for code in 0..25 {
         assert_eq!(
             VideoError::from_code(VideoError::from_code(code).code()),
             VideoError::from_code(code)

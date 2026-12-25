@@ -20,6 +20,7 @@ const fn latest(patch: u64) -> Latest {
 }
 
 struct Case {
+    channel: DiscordChannel,
     enabled: bool,
     expired: bool,
     next: Version,
@@ -32,6 +33,7 @@ struct Case {
 impl Case {
     fn new() -> Self {
         Self {
+            channel: DiscordChannel::Stable,
             enabled: true,
             expired: false,
             next: v(101_652),
@@ -44,6 +46,7 @@ impl Case {
 
     fn plan(&self) -> Plan {
         plan(&Inputs {
+            channel: self.channel,
             enabled: self.enabled,
             expired: self.expired,
             next: &self.next,
@@ -110,6 +113,46 @@ fn an_expired_build_keeps_holding_and_says_so() {
         ..case
     };
     assert_eq!(listed.plan().verdict, Verdict::Supported);
+}
+
+#[test]
+fn the_mark_of_the_build_before_does_not_make_the_newest_one_expired() {
+    let updated = Case {
+        expired: true,
+        next: v(101_700),
+        installed: vec![v(101_652), v(101_700)],
+        supported: vec![v(101_652), v(101_700)],
+        ..Case::new()
+    };
+    assert_eq!(updated.plan().verdict, Verdict::Holding);
+    let unknown = Case {
+        latest: None,
+        ..updated
+    };
+    assert_eq!(unknown.plan().verdict, Verdict::Expired);
+}
+
+#[test]
+fn leaving_a_channel_without_a_list_ends_with_the_next_build() {
+    let left = Case {
+        channel: DiscordChannel::Ptb,
+        supported: Vec::new(),
+        moved_off: Some(v(101_652)),
+        ..Case::new()
+    };
+    assert_eq!(left.plan().verdict, Verdict::MovedOff);
+    let updated = Case {
+        next: v(101_700),
+        installed: vec![v(101_652), v(101_700)],
+        ..left
+    };
+    assert_eq!(updated.plan().verdict, Verdict::Holding);
+    assert_eq!(updated.plan().start, v(101_700));
+    let unreadable = Case {
+        channel: DiscordChannel::Stable,
+        ..updated
+    };
+    assert_eq!(unreadable.plan().verdict, Verdict::MovedOff);
 }
 
 #[test]
@@ -217,6 +260,7 @@ fn the_notice_waits_on_a_held_newer_or_expired_build() {
         latest: Some(latest(101_700)),
         moved_off: None,
         told: None,
+        listed: true,
     };
     state.verdict = Verdict::Expired;
     assert!(state.waiting());
@@ -286,6 +330,7 @@ fn the_hold_state_is_kept_per_channel_and_moved_off() {
         latest: Some(latest(101_700)),
         moved_off: None,
         told: None,
+        listed: true,
     };
     state.save(&home).unwrap();
     assert_eq!(HoldState::load(&home), Some(state.clone()));

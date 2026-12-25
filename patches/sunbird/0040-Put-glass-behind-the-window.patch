@@ -1,0 +1,1337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Put glass behind the window
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/elements/layout.rs |   2 +
+ crates/runtime-desktop/src/glass.rs           | 572 ++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs             |   4 +
+ crates/runtime-desktop/src/located.rs         | 499 +--------------
+ crates/runtime-desktop/src/mana_theme.rs      |   8 +
+ crates/sigs/src/locate.rs                     |  21 +
+ crates/sigs/src/locate/appearance.rs          |  99 +++
+ 7 files changed, 718 insertions(+), 487 deletions(-)
+ create mode 100644 crates/sigs/src/locate/appearance.rs
+
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index 94690602..cb002b60 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -418,6 +418,8 @@ unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
+       let _ = WINDOW.try_with(|cell| cell.set(window));
+       #[cfg(windows)]
+       crate::video::sync();
++      #[cfg(windows)]
++      crate::glass::follow();
+    }
+    if let Some(found) = FOUND.get()
+       && !div.is_null()
+diff --git a/crates/runtime-desktop/src/glass.rs b/crates/runtime-desktop/src/glass.rs
+index 329503c5..48f45252 100644
+--- a/crates/runtime-desktop/src/glass.rs
++++ b/crates/runtime-desktop/src/glass.rs
+@@ -1,17 +1,382 @@
++use std::fmt;
++
++const SYSTEM_BACKDROP_BUILD: u32 = 22621;
++const ACCENT_BUILD: u32 = 17134;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Mode {
++   Mica,
++   MicaAlt,
++   Acrylic,
++   Blur,
++}
++
++impl Mode {
++   pub fn parse(text: &str) -> Option<Self> {
++      match text.trim().to_ascii_lowercase().as_str() {
++         "mica" => Some(Self::Mica),
++         "mica-alt" | "mica_alt" | "micaalt" => Some(Self::MicaAlt),
++         "acrylic" => Some(Self::Acrylic),
++         "blur" => Some(Self::Blur),
++         _ => None,
++      }
++   }
++
++   const fn backdrop(self) -> Option<u32> {
++      match self {
++         Self::Mica => Some(2),
++         Self::Acrylic => Some(3),
++         Self::MicaAlt => Some(4),
++         Self::Blur => None,
++      }
++   }
++}
++
++impl fmt::Display for Mode {
++   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++      f.write_str(match self {
++         Self::Mica => "mica",
++         Self::MicaAlt => "mica-alt",
++         Self::Acrylic => "acrylic",
++         Self::Blur => "blur",
++      })
++   }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Plan {
++   Backdrop(u32),
++   Accent,
++   Off,
++}
++
++impl fmt::Display for Plan {
++   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++      match self {
++         Self::Backdrop(2) => f.write_str("DWMSBT_MAINWINDOW"),
++         Self::Backdrop(3) => f.write_str("DWMSBT_TRANSIENTWINDOW"),
++         Self::Backdrop(4) => f.write_str("DWMSBT_TABBEDWINDOW"),
++         Self::Backdrop(other) => write!(f, "DWMSBT {other}"),
++         Self::Accent => f.write_str("ACCENT_ENABLE_ACRYLICBLURBEHIND"),
++         Self::Off => f.write_str("nothing"),
++      }
++   }
++}
++
++pub const fn plan(mode: Mode, build: u32) -> Plan {
++   match mode.backdrop() {
++      Some(kind) if build >= SYSTEM_BACKDROP_BUILD => Plan::Backdrop(kind),
++      _ if build >= ACCENT_BUILD => Plan::Accent,
++      _ => Plan::Off,
++   }
++}
++
++pub const OPAQUE: u8 = 0;
++pub const TRANSPARENT: u8 = 1;
++pub const BLURRED: u8 = 2;
++pub const MICA: u8 = 3;
++pub const MICA_ALT: u8 = 4;
++
++pub const fn appearance(chosen: Plan) -> u8 {
++   match chosen {
++      Plan::Backdrop(4) => MICA_ALT,
++      Plan::Backdrop(_) => MICA,
++      Plan::Accent => BLURRED,
++      Plan::Off => OPAQUE,
++   }
++}
++
+ pub const fn cleared(now: u8, on: bool, glass: bool) -> Option<u8> {
+    match (now, on) {
+       (OPAQUE, true) => Some(TRANSPARENT),
+       (TRANSPARENT, false) if !glass => Some(OPAQUE),
+       _ => None,
++   }
++}
++
++#[cfg(windows)] pub use os::{
+    clear,
+    clearable,
++   follow,
++   install,
+    main_window,
++};
++
++#[cfg(windows)]
++mod os {
++   use std::{
++      cell::RefCell,
++      ffi::c_void,
++      sync::OnceLock,
++      time::{
++         Duration,
++         Instant,
++      },
++   };
++
+    use crate::{
+       forward_source::word,
+       located::Calls as _,
+    };
++   use phoenix_hook::x86;
++   use phoenix_sigs::locate::appearance::WindowAppearance;
++
++   use super::{
++      ACCENT_BUILD,
++      BLURRED,
++      MICA,
++      MICA_ALT,
++      Mode,
++      OPAQUE,
++      Plan,
++      TRANSPARENT,
++      plan,
++   };
++
++   const VAR: &str = "PLUMECORD_BACKDROP";
++   const RECHECK: Duration = Duration::from_secs(1);
++   const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
++   const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
++   const WCA_ACCENT_POLICY: u32 = 19;
++   const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
++   const GWLP_USERDATA: i32 = -21;
++
++   type SetFn = unsafe extern "C" fn(*const usize, u8);
++
++   static SETTER: OnceLock<WindowAppearance> = OnceLock::new();
++
++   const fn appearance_name(value: u8) -> &'static str {
++      match value {
++         OPAQUE => "Opaque",
++         TRANSPARENT => "Transparent",
++         BLURRED => "Blurred",
++         MICA => "MicaBackdrop",
++         MICA_ALT => "MicaAltBackdrop",
++         _ => "unknown",
++      }
++   }
++
++   #[repr(C)]
++   struct Margins {
++      left:   i32,
++      right:  i32,
++      top:    i32,
++      bottom: i32,
++   }
++
++   #[repr(C)]
++   #[derive(Default)]
++   struct Accent {
++      state:     u32,
++      flags:     u32,
++      gradient:  u32,
++      animation: u32,
++   }
++
++   #[repr(C)]
++   struct Attribute {
++      kind: u32,
++      data: *mut c_void,
++      size: usize,
++   }
++
++   #[repr(C)]
++   struct Version {
++      size:     u32,
++      major:    u32,
++      minor:    u32,
++      build:    u32,
++      platform: u32,
++      service:  [u16; 128],
++   }
++
++   type CompositionFn = unsafe extern "system" fn(isize, *mut Attribute) -> i32;
++
++   #[link(name = "dwmapi")]
++   unsafe extern "system" {
++      fn DwmSetWindowAttribute(window: isize, kind: u32, data: *const c_void, size: u32) -> i32;
++      fn DwmGetWindowAttribute(window: isize, kind: u32, data: *mut c_void, size: u32) -> i32;
++      fn DwmExtendFrameIntoClientArea(window: isize, margins: *const Margins) -> i32;
++   }
++
++   #[link(name = "user32")]
++   unsafe extern "system" {
++      fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
++      fn IsWindow(window: isize) -> i32;
++   }
++
++   #[link(name = "kernel32")]
++   unsafe extern "system" {
++      fn GetModuleHandleW(name: *const u16) -> *mut c_void;
++      fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
++   }
++
++   #[link(name = "ntdll")]
++   unsafe extern "system" {
++      fn RtlGetVersion(info: *mut Version) -> i32;
++   }
++
++   #[derive(Default)]
++   #[expect(clippy::struct_excessive_bools)]
++   struct Glass {
++      window:    isize,
++      checked:   Option<Instant>,
++      dark:      Option<bool>,
++      framed:    bool,
++      unframed:  bool,
++      applied:   bool,
++      reset:     bool,
++      unread:    bool,
++      contested: bool,
++      failed:    bool,
++   }
++
++   thread_local! {
++      static GLASS: RefCell<Glass> = RefCell::new(Glass::default());
++   }
++
++   fn build() -> u32 {
++      let mut info = Version {
++         size:     u32::try_from(size_of::<Version>()).unwrap_or_default(),
++         major:    0,
++         minor:    0,
++         build:    0,
++         platform: 0,
++         service:  [0; 128],
++      };
++      unsafe { RtlGetVersion(&raw mut info) };
++      info.build
++   }
++
++   fn setting() -> Option<Plan> {
++      static SETTING: OnceLock<Option<Plan>> = OnceLock::new();
++      *SETTING.get_or_init(|| {
++         let text = std::env::var(VAR).ok()?;
++         let Some(mode) = Mode::parse(&text) else {
++            log::warn!(
++               "glass: {VAR}={text:?} is not mica, mica-alt, acrylic or blur, Discord stays opaque"
++            );
++            return None;
++         };
++         let build = build();
++         let chosen = plan(mode, build);
++         match (mode, chosen) {
++            (Mode::Blur, Plan::Accent) | (_, Plan::Backdrop(_)) => {
++               log::info!("glass: {mode} on Windows build {build} applies {chosen}");
++            },
++            (_, Plan::Accent) => {
++               log::warn!(
++                  "glass: {mode} needs Windows build 22621, build {build} falls back to blur \
++                   ({chosen})"
++               );
++            },
++            (_, Plan::Off) => {
++               log::warn!(
++                  "glass: {mode} needs Windows build {ACCENT_BUILD} or later, build {build} stays \
++                   opaque"
++               );
++            },
++         }
++         (chosen != Plan::Off).then_some(chosen)
++      })
++   }
++
++   pub fn install(ix: &crate::located::LazyIndex<'_>) {
++      match crate::located::WINDOW_APPEARANCE
++         .get(ix)
++         .and_then(|found| ix.calls::<SetFn>(found.set).map(|()| found))
++      {
++         Ok(found) => {
++            let _ = SETTER.set(found);
++         },
++         Err(error) => {
+             log::info!(
++               "glass: GPUI's window appearance setter wasn't found ({error}), Discord's frame \
++                stays opaque"
++            );
++         },
++      }
++   }
++
++   fn wide(text: &str) -> Vec<u16> {
++      text.encode_utf16().chain([0]).collect()
++   }
++
+    pub fn main_window() -> isize {
++      crate::wallpaper::windows()
++         .into_iter()
++         .rev()
++         .max_by_key(|(_, window)| u64::from(window.size.0) * u64::from(window.size.1))
++         .map_or(0, |(window, _)| window)
++   }
++
++   fn state(window: isize, found: &WindowAppearance) -> Option<usize> {
++      let data = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) }.cast_unsigned();
++      let rc = word(data).filter(|&rc| rc != 0 && rc != usize::MAX)?;
++      word(rc).filter(|&strong| strong != 0)?;
++      (word(rc.checked_add(found.hwnd)?)? == window.cast_unsigned()).then_some(rc)
++   }
++
++   fn current(rc: usize, found: &WindowAppearance) -> Option<u8> {
++      x86::read_memory(rc.checked_add(found.appearance)?, 1)?
++         .first()
++         .copied()
++   }
++
++   fn composition(name: &[u8]) -> Option<CompositionFn> {
++      let user32 = unsafe { GetModuleHandleW(wide("user32.dll").as_ptr()) };
++      if user32.is_null() {
++         return None;
++      }
++      let found = unsafe { GetProcAddress(user32, name.as_ptr()) };
++      (!found.is_null())
++         .then(|| unsafe { std::mem::transmute::<*mut c_void, CompositionFn>(found) })
++   }
++
++   fn accent_state(window: isize) -> Option<u32> {
++      static GET: OnceLock<Option<CompositionFn>> = OnceLock::new();
++      let get = (*GET.get_or_init(|| composition(b"GetWindowCompositionAttribute\0")))?;
++      let mut accent = Accent::default();
++      let mut attribute = Attribute {
++         kind: WCA_ACCENT_POLICY,
++         data: (&raw mut accent).cast(),
++         size: size_of::<Accent>(),
++      };
++      (unsafe { get(window, &raw mut attribute) } != 0).then_some(accent.state)
++   }
++
++   fn read_u32(window: isize, kind: u32) -> Option<u32> {
++      let mut value = 0u32;
++      let hr = unsafe { DwmGetWindowAttribute(window, kind, (&raw mut value).cast(), 4) };
++      (hr >= 0).then_some(value)
++   }
++
++   fn write_u32(window: isize, kind: u32, value: u32) -> Result<(), String> {
++      let hr = unsafe { DwmSetWindowAttribute(window, kind, (&raw const value).cast(), 4) };
++      if hr < 0 {
++         return Err(format!(
++            "DwmSetWindowAttribute({kind}, {value}) failed with {hr:#010x}"
++         ));
++      }
++      Ok(())
++   }
++
++   fn set_backdrop(window: isize, kind: u32) -> Result<(), String> {
++      let sheet = Margins {
++         left:   -1,
++         right:  -1,
++         top:    -1,
++         bottom: -1,
++      };
++      let hr = unsafe { DwmExtendFrameIntoClientArea(window, &raw const sheet) };
++      if hr < 0 {
++         return Err(format!(
++            "DwmExtendFrameIntoClientArea failed with {hr:#010x}"
++         ));
++      }
++      write_u32(window, DWMWA_SYSTEMBACKDROP_TYPE, kind)
++   }
++
+    fn set(window: isize, want: impl FnOnce(u8) -> Option<u8>) -> Result<u8, String> {
+       let found = SETTER
+          .get()
+@@ -35,13 +400,179 @@ pub const fn cleared(now: u8, on: bool, glass: bool) -> Option<u8> {
+       set(window, |was| super::cleared(was, on, setting().is_some())).map(|_| ())
+    }
+ 
++   impl Glass {
+       fn follow(&mut self, want: u8, chosen: Plan) {
++         if self.failed {
++            return;
++         }
++         if self.window == 0 || unsafe { IsWindow(self.window) } == 0 {
++            let window = main_window();
++            if window == 0 {
++               return;
++            }
++            *self = Self {
++               window,
++               ..Self::default()
++            };
++         }
++         if self.checked.is_some_and(|at| at.elapsed() < RECHECK) {
++            return;
++         }
++         self.checked = Some(Instant::now());
++         let applied = self.frame(want).and_then(|()| {
+             self.theme();
+             self.apply(chosen, want)
++         });
++         if let Err(error) = applied {
++            log::warn!("glass: {error} on {:#x}, Discord stays opaque", self.window);
++            self.failed = true;
++         }
++      }
++
++      fn set(&self, want: u8, force: bool) -> Result<u8, String> {
+          set(self.window, |was| (force || was != want).then_some(want))
++      }
++
++      fn frame(&mut self, want: u8) -> Result<(), String> {
++         let was = self.set(want, false)?;
++         if was == want {
++            self.framed = true;
++            return Ok(());
++         }
++         if !self.framed {
++            log::info!(
++               "glass: GPUI's appearance on {:#x} was {}, set it to {} so the frame clears \
++                transparent",
++               self.window,
++               appearance_name(was),
++               appearance_name(want)
++            );
++         } else if !self.unframed {
++            log::info!(
++               "glass: something set GPUI's appearance on {:#x} back to {}, setting {} again each \
++                second",
++               self.window,
++               appearance_name(was),
++               appearance_name(want)
++            );
++            self.unframed = true;
++         }
++         self.framed = true;
++         Ok(())
++      }
++
++      fn theme(&mut self) {
++         let Some(dark) = crate::mana_theme::dark() else {
++            return;
++         };
++         let shown = read_u32(self.window, DWMWA_USE_IMMERSIVE_DARK_MODE).map(|value| value != 0);
++         if shown == Some(dark) && self.dark == Some(dark) {
++            return;
++         }
++         if self.dark == Some(dark) && !self.contested {
++            log::info!(
++               "glass: something set dark mode to {shown:?}, setting {dark} again each second"
++            );
++            self.contested = true;
++         }
++         match write_u32(self.window, DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)) {
++            Ok(()) => {
++               if self.dark != Some(dark) {
++                  log::info!("glass: dark mode {dark} on {:#x}", self.window);
++               }
++               self.dark = Some(dark);
++            },
++            Err(error) => log::warn!("glass: {error}, the backdrop keeps Windows' tint"),
++         }
++      }
++
++      fn apply(&mut self, chosen: Plan, want: u8) -> Result<(), String> {
++         match chosen {
++            Plan::Backdrop(kind) => {
++               let current = read_u32(self.window, DWMWA_SYSTEMBACKDROP_TYPE);
++               if self.applied && current == Some(kind) {
++                  return Ok(());
++               }
++               if self.applied && !self.reset {
++                  log::info!(
++                     "glass: something set the system backdrop on {:#x} to {current:?}, applying \
++                      {chosen} again each second",
++                     self.window
++                  );
++                  self.reset = true;
++               }
++               set_backdrop(self.window, kind)?;
++            },
++            Plan::Accent => {
++               if self.unread {
++                  return Ok(());
++               }
++               match accent_state(self.window) {
++                  None => {
++                     log::info!(
++                        "glass: Windows doesn't read the accent of {:#x} back, GPUI's {} call \
++                         stands unchecked",
++                        self.window,
++                        appearance_name(want)
++                     );
++                     self.unread = true;
++                  },
++                  Some(ACCENT_ENABLE_ACRYLICBLURBEHIND) => {},
++                  Some(state) => {
++                     if !self.reset {
++                        log::info!(
++                           "glass: the accent of {:#x} reads {state}, not {chosen}, calling \
++                            GPUI's {} again each second",
++                           self.window,
++                           appearance_name(want)
++                        );
++                        self.reset = true;
++                     }
++                     self.set(want, true)?;
++                  },
++               }
++            },
++            Plan::Off => return Ok(()),
++         }
++         if !self.applied {
++            log::info!("glass: applied {chosen} on {:#x}", self.window);
++         }
++         self.applied = true;
++         Ok(())
++      }
++   }
++
++   pub fn follow() {
+       let Some(chosen) = setting() else {
++         return;
++      };
++      if SETTER.get().is_none() {
++         return;
++      }
++      let _ = GLASS.try_with(|cell| {
++         if let Ok(mut state) = cell.try_borrow_mut() {
+             state.follow(super::appearance(chosen), chosen);
++         }
++      });
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      BLURRED,
++      MICA,
++      MICA_ALT,
++      Mode,
++      OPAQUE,
++      Plan,
++      TRANSPARENT,
++      appearance,
+       cleared,
++      plan,
++   };
++
++   #[test]
+    fn a_video_clears_the_frame_and_gives_it_back() {
+       assert_eq!(cleared(OPAQUE, true, false), Some(TRANSPARENT));
+       assert_eq!(cleared(TRANSPARENT, true, false), None);
+@@ -49,3 +580,44 @@ pub const fn cleared(now: u8, on: bool, glass: bool) -> Option<u8> {
+       assert_eq!(cleared(OPAQUE, false, false), None);
+       assert_eq!(cleared(MICA, true, true), None);
+       assert_eq!(cleared(MICA, false, true), None);
++   }
++
++   #[test]
++   fn each_plan_asks_gpui_for_an_appearance_that_clears_transparent() {
++      assert_eq!(appearance(Plan::Backdrop(2)), MICA);
++      assert_eq!(appearance(Plan::Backdrop(3)), MICA);
++      assert_eq!(appearance(Plan::Backdrop(4)), MICA_ALT);
++      assert_eq!(appearance(Plan::Accent), BLURRED);
++      assert_eq!(appearance(Plan::Off), OPAQUE);
++   }
++
++   #[test]
++   fn parses_each_mode_and_refuses_others() {
++      assert_eq!(Mode::parse("mica"), Some(Mode::Mica));
++      assert_eq!(Mode::parse(" Mica-Alt "), Some(Mode::MicaAlt));
++      assert_eq!(Mode::parse("mica_alt"), Some(Mode::MicaAlt));
++      assert_eq!(Mode::parse("ACRYLIC"), Some(Mode::Acrylic));
++      assert_eq!(Mode::parse("blur"), Some(Mode::Blur));
++      assert_eq!(Mode::parse(""), None);
++      assert_eq!(Mode::parse("1"), None);
++      assert_eq!(Mode::parse("transparent"), None);
++   }
++
++   #[test]
++   fn windows_11_22h2_gets_system_backdrops() {
++      assert_eq!(plan(Mode::Mica, 22621), Plan::Backdrop(2));
++      assert_eq!(plan(Mode::Acrylic, 26300), Plan::Backdrop(3));
++      assert_eq!(plan(Mode::MicaAlt, 22631), Plan::Backdrop(4));
++      assert_eq!(plan(Mode::Blur, 26300), Plan::Accent);
++   }
++
++   #[test]
++   fn older_builds_fall_back_to_blur_then_nothing() {
++      for mode in [Mode::Mica, Mode::MicaAlt, Mode::Acrylic, Mode::Blur] {
++         assert_eq!(plan(mode, 22000), Plan::Accent);
++         assert_eq!(plan(mode, 19045), Plan::Accent);
++         assert_eq!(plan(mode, 17134), Plan::Accent);
++         assert_eq!(plan(mode, 16299), Plan::Off);
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 4750d647..cd452e12 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -98,6 +98,8 @@ mod folder_toggle;
+ mod forward;
+ mod frames;
+ mod gateway_send;
++#[cfg(any(windows, test))]
++mod glass;
+ mod gif_menu;
+ #[cfg(any(x86_desktop, arm64_desktop))]
+ mod gif_paste;
+@@ -888,6 +890,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+       place.prepare(&image, &ix);
+    }
+    feature("window_frames", || frames::install(&ix));
++   #[cfg(windows)]
++   feature("window_appearance", || glass::install(&ix));
+    feature("os_redraw", || Os::install(&image, &ix));
+    #[cfg(target_os = "macos")]
+    feature("krisp", || krisp::install(&image));
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index 16e8846e..34eab790 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -166,493 +166,18 @@ impl Calls for LazyIndex<'_> {
+ mod tests {
+    use std::path::Path;
+ 
+-   fn deref(&self) -> &Index<'img> {
+-      self.index.get_or_init(|| {
+-         let started = std::time::Instant::now();
+-         let index = Index::new(self.image, Isa::HOST);
+-         log::info!(
+-            "locators: indexed Discord's code in {:?}",
+-            started.elapsed()
+-         );
+-         index
+-      })
+-   }
+-}
+-
+-/// A locator that its call sites and [`prefetch`] share, so both save one
+-/// result under one name.
+-pub struct Locator<T> {
+-   name:   &'static str,
+-   locate: fn(&LazyIndex<'_>) -> Found<T>,
+-}
+-
+-impl<T: Serialize + DeserializeOwned> Locator<T> {
+-   const fn new(name: &'static str, locate: fn(&LazyIndex<'_>) -> Found<T>) -> Self {
+-      Self { name, locate }
+-   }
+-
+-   /// [`get`] for this locator.
+-   pub fn get(&self, ix: &LazyIndex<'_>) -> Found<T> {
+-      get(self.name, || (self.locate)(ix))
+-   }
+-}
+-
+-/// A [`Locator`] of any result.
+-trait Prefetch: Sync {
+-   fn name(&self) -> &'static str;
+-   fn run(&self, ix: &LazyIndex<'_>);
+-}
+-
+-impl<T: Serialize + DeserializeOwned> Prefetch for Locator<T> {
+-   fn name(&self) -> &'static str {
+-      self.name
+-   }
+-
+-   fn run(&self, ix: &LazyIndex<'_>) {
+-      let _ = self.get(ix);
+-   }
+-}
+-
+-pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix| {
+-   locate::access_gate(ix).map(|func| func.start)
+-});
+-pub static BUILD_DATE: Locator<String> =
+-   Locator::new("locate::build_date", |ix| locate::build_date(ix.image));
+-pub static BUILD_EXPIRY: Locator<Vec<BuildExpiry>> =
+-   Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
+-pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
+-#[cfg(any(x86_desktop, arm64_desktop))]
+-pub static COMPOSER_INPUT: Locator<gpui::composer_input::ComposerInput> =
+-   Locator::new("gpui::composer_input", |ix| gpui::composer_input::locate(ix));
+-#[cfg(any(x86_desktop, target_os = "macos"))]
+-pub static RICH_TEXT_FOCUS: Locator<gpui::composer_input::RichTextFocus> =
+-   Locator::new("gpui::composer_input::focus", |ix| gpui::composer_input::focus(ix));
+-pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("gpui_layout::gpui_layouts", |ix| {
+-   gpui_layout::gpui_layouts(ix, &GPUI.get(ix)?)
+-});
+-pub static MODAL: Locator<Modal> = Locator::new("modal::modal", |ix| {
+-   let layout = GPUI_LAYOUTS.get(ix)?;
+-   modal::modal(ix, GPUI.get(ix)?.div_into_any, &layout.div)
+-});
+-#[cfg(any(x86_desktop, target_os = "macos"))]
+-pub static VIEW_NOTIFY: Locator<gpui::ViewNotify> =
+-   Locator::new("gpui::view_notify", |ix| gpui::view_notify(ix));
+-#[cfg(any(x86_desktop, target_os = "macos"))]
+-pub static NEXT_FRAME: Locator<gpui::NextFrame> =
+-   Locator::new("gpui::next_frame", |ix| gpui::next_frame(ix));
+-#[cfg(any(x86_desktop, target_os = "macos"))]
+-pub static APP_BORROW: Locator<gpui::AppBorrow> =
+-   Locator::new("gpui::app_borrow", |ix| gpui::app_borrow(ix));
+-#[cfg(any(x86_desktop, target_os = "macos"))]
+-pub static GPUI_ACTIONS: Locator<locate::gpui_action::Actions> =
+-   Locator::new("gpui_action::actions", |ix| locate::gpui_action::actions(ix));
+-#[cfg(any(x86_desktop, target_os = "macos"))]
+-pub static KEYSTROKE_DISPATCH: Locator<gpui::KeystrokeDispatch> =
+-   Locator::new("gpui::keystroke_dispatch", |ix| gpui::keystroke_dispatch(ix));
+-#[cfg(all(target_os = "linux", x86_desktop))]
+-pub static LINUX_EVENT_LOOP: Locator<gpui::LinuxEventLoop> =
+-   Locator::new("gpui::linux_event_loop", |ix| gpui::linux_event_loop(ix));
+-pub static TEXT_FIELDS: Locator<TextFields> =
+-   Locator::new("fields::text_fields", |ix| fields::text_fields(ix));
+-pub static ANIMATION_FRAME: Locator<usize> =
+-   Locator::new("modal::animation_frame", |ix| modal::animation_frame(ix));
+-pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
+-   Locator::new("menu::message_context_menu", |ix| {
+-      menu::message_context_menu(ix)
+-   });
+-pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus", |ix| {
+-   // The `MenuItem` stride comes from the message menu's layout, which is
+-   // located and cached already.
+-   let item = MESSAGE_CONTEXT_MENU.get(ix)?.layout.size;
+-   menu::target_menus(ix, item)
+-});
+-pub static STATUS_MENU: Locator<usize> =
+-   Locator::new("menu::status_menu", |ix| menu::status_menu(ix));
+-#[cfg(x86_desktop)]
+-pub static SERVER_DROPDOWN: Locator<menu::ServerDropdown> =
+-   Locator::new("menu::server_dropdown", |ix| {
+-      let items = TARGET_MENUS
+-         .get(ix)?
+-         .guild?
+-         .items
+-         .ok_or("the server menu is made of message menu items")?;
+-      menu::server_dropdown(ix, items.new)
+-   });
+-pub static SEARCH_RESULT_MENU: Locator<SearchResultMenu> =
+-   Locator::new("menu::search_result_menu", |ix| {
+-      // The `MenuItem` stride and `Message::channel_id` come from the message
+-      // menu, which is located and cached already.
+-      let message = MESSAGE_CONTEXT_MENU.get(ix)?;
+-      menu::search_result_menu(ix, message.layout.size, message.message_channel_offset)
+-   });
+-pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
+-#[cfg(x86_desktop)]
+-pub static PROFILE_NAME: Locator<ProfileName> = Locator::new("profiles::profile_name", |ix| {
+-   profiles::profile_name(ix, &GPUI_LAYOUTS.get(ix)?, &HEADER_TEXT.get(ix)?)
+-});
+-#[cfg(x86_desktop)]
+-pub static FRIEND_ROW: Locator<FriendRow> = Locator::new("profiles::friend_row", |ix| {
+-   profiles::friend_row(ix, &DM_ROW.get(ix)?, &GPUI_LAYOUTS.get(ix)?)
+-});
+-#[cfg(target_os = "linux")]
+-pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
+-   Locator::new("locate::linux_primary_display", |ix| {
+-      locate::linux_primary_display(ix)
+-   });
+-#[cfg(target_os = "linux")]
+-pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
+-   Locator::new("locate::wayland_frame", |ix| locate::wayland_frame(ix));
+-#[cfg(target_os = "linux")]
+-pub static X11_FRAME: Locator<locate::X11Frame> =
+-   Locator::new("locate::x11_frame", |ix| locate::x11_frame(ix));
+-pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
+-pub static MANA_THEME: Locator<ManaTheme> =
+-   Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
+-pub static ELEMENT_LAYOUT: Locator<locate::elements::ElementLayout> =
+-   Locator::new("elements::element_layout", |ix| locate::elements::element_layout(ix));
+-pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
+-   Locator::new("elements::element_styles", |ix| {
+-      let layouts = GPUI_LAYOUTS.get(ix)?;
+-      // The names and arguments `gpui::locate_svg` and `locate_img` save these under.
+-      let svg = get("svg::svg_builders", || locate::svg::svg_builders(ix))?;
+-      let img = get("image::img_builders", || {
+-         locate::image::img_builders(ix, &layouts.div)
+-      })?;
+-      locate::elements::element_styles(ix, &GPUI.get(ix)?, &layouts, &svg, &img)
+-   });
+-pub static ELEMENT_NODES: Locator<locate::elements::NodeLayout> =
+-   Locator::new("elements::node_layout", |ix| locate::elements::node_layout(ix));
+-pub static ELEMENT_SVG: Locator<locate::svg::SvgLayout> = Locator::new("svg::svg_layout", |ix| {
+-   locate::svg::svg_layout(
+-      ix,
+-      &get("svg::svg_builders", || locate::svg::svg_builders(ix))?,
+-   )
+-});
+-pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
+-   Locator::new("paint::paints", |ix| locate::paint::paints(ix));
+-#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::picture", |ix| {
+-   locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
+-});
+-#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-pub static MOUSE_INPUT: Locator<locate::mouse_input::MouseInput> =
+-   Locator::new("mouse_input::mouse_input", |ix| {
+-      let found = KEYSTROKE_DISPATCH.get(ix)?;
+-      locate::mouse_input::mouse_input(ix, found.dispatch, found.key_down.tag)
+-   });
+-pub static SCENE_DRAW: Locator<SceneDraw> =
+-   Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
+-#[cfg(all(windows, x86_desktop))]
+-pub static PICTURE_DRAW: Locator<locate::picture_draw::PictureDraw> =
+-   Locator::new("picture_draw::picture_draw", |ix| {
+-      locate::picture_draw::picture_draw(ix, &SCENE_DRAW.get(ix)?)
+-   });
+-#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
+-   Locator::new("frames::window_frames", |ix| {
+-      phoenix_sigs::locate::frames::window_frames(ix)
+-   });
+-pub static MARK_READ: Locator<MarkRead> = Locator::new("menu::mark_read", |ix| menu::mark_read(ix));
+-pub static VOICE_CONTROLS: Locator<locate::voice_controls::VoiceControls> =
+-   Locator::new("voice_controls::voice_controls", |ix| {
+-      locate::voice_controls::voice_controls(ix)
+-   });
+-#[cfg(all(windows, x86_desktop))]
+-pub static GO_LIVE_CONTROLS: Locator<locate::stream_source::StreamControls> =
+-   Locator::new("stream_source::controls", |ix| locate::stream_source::controls(ix));
+-pub static USER_SETTINGS_SET: Locator<usize> =
+-   Locator::new("settings::user_settings_set", |ix| {
+-      phoenix_sigs::locate::settings::user_settings_set(ix)
+-   });
+-pub static BUILTIN_TABLE: Locator<BuiltinTable> =
+-   Locator::new("commands::builtin_table", |ix| commands::builtin_table(ix));
+-pub static BUILTIN_CODE: Locator<BuiltinCode> = Locator::new("commands::builtin_code", |ix| {
+-   commands::builtin_code(ix, &BUILTIN_TABLE.get(ix)?)
+-});
+-pub static SUBMIT: Locator<Callee> = Locator::new("commands::submit", |ix| commands::submit(ix));
+-pub static BUILTIN_RUN: Locator<BuiltinRun> = Locator::new("commands::builtin_run", |ix| {
+-   commands::builtin_run(ix, &BUILTIN_CODE.get(ix)?)
+-});
+-pub static BUILTIN_LOOKUP: Locator<BuiltinLookup> =
+-   Locator::new("commands::builtin_lookup", |ix| {
+-      commands::builtin_lookup(ix, &BUILTIN_TABLE.get(ix)?, &BUILTIN_RUN.get(ix)?)
+-   });
+-pub static BUILTIN_CHOICES: Locator<BuiltinChoices> =
+-   Locator::new("commands::builtin_choices", |ix| {
+-      commands::builtin_choices(ix, &BUILTIN_CODE.get(ix)?)
+-   });
+-pub static BUILTIN_OPTIONS: Locator<OptionLayout> =
+-   Locator::new("commands::builtin_option_layout", |ix| {
+-      commands::builtin_option_layout(ix, &BUILTIN_CHOICES.get(ix)?)
+-   });
+-pub static BUILTIN_SECTIONS: Locator<BuiltinSections> =
+-   Locator::new("commands::builtin_sections", |ix| {
+-      commands::builtin_sections(ix, &BUILTIN_TABLE.get(ix)?, &BUILTIN_CODE.get(ix)?)
+-   });
+-pub static GUILD_AFK: Locator<GuildAfk> =
+-   Locator::new("call_idle::guild_afk", |ix| call_idle::guild_afk(ix));
+-pub static VIEWS: Locator<Views> = Locator::new("views::views", |ix| views::views(ix));
+-pub static DELETE_COMMAND: Locator<DeleteCommand> =
+-   Locator::new("chat::delete_command", |ix| chat::delete_command(ix));
+-pub static PANE_COMMANDS: Locator<PaneCommands> =
+-   Locator::new("chat::pane_commands", |ix| chat::pane_commands(ix));
+-#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-pub static RECORD_VOICE: Locator<usize> =
+-   Locator::new("chat::record_voice", |ix| chat::record_voice(ix));
+-pub static AVATAR_VIEWER: Locator<AvatarViewer> =
+-   Locator::new("media_viewer::avatar_viewer", |ix| {
+-      media_viewer::avatar_viewer(ix)
+-   });
+-#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-pub static HIDDEN_CURSOR: Locator<u8> =
+-   Locator::new("media_viewer::hidden_cursor", |ix| media_viewer::hidden_cursor(ix));
+-#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-pub static VIEWER_OPENER: Locator<media_viewer::Opener> =
+-   Locator::new("media_viewer::opener", |ix| {
+-      media_viewer::opener(ix, &AVATAR_VIEWER.get(ix)?)
+-   });
+-#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-pub static VIEWER_ZOOM: Locator<usize> =
+-   Locator::new("media_viewer::set_zoom", |ix| media_viewer::set_zoom(ix));
+-pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
+-   Locator::new("favorite_media::favorite_media", |ix| {
+-      favorite_media::favorite_media(ix)
+-   });
+-pub static GIF_MENU: Locator<GifMenu> =
+-   Locator::new("gif_menu::gif_menu", |ix| gif_menu::gif_menu(ix));
+-pub static GIF_ITEM: Locator<GifItem> =
+-   Locator::new("gif_menu::gif_item", |ix| gif_menu::gif_item(ix));
+-pub static AUTOCOMPLETE: Locator<Autocomplete> =
+-   Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
+-pub static PENDING_COUNTS: Locator<PendingCounts> =
+-   Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
+-pub static UNREAD_BADGE: Locator<locate::CodePatch> =
+-   Locator::new("badge::unread_badge", |ix| {
+-      phoenix_sigs::locate::badge::unread_badge(ix)
+-   });
+-pub static SELECTABLE: Locator<Selectable> =
+-   Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+-pub static SELECTION_COPY: Locator<usize> =
+-   Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
+-pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
+-pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
+-pub static RAIL_FOLDERS: Locator<rail::Folders> =
+-   Locator::new("rail::folders", |ix| rail::folders(ix));
+-pub static FOLDER_TRANSITION: Locator<usize> =
+-   Locator::new("rail::folder_transition", |ix| rail::folder_transition(ix));
+-pub static FOLDER_AREA: Locator<rail::FolderArea> =
+-   Locator::new("rail::folder_area", |ix| rail::folder_area(ix));
+-pub static RAIL_TOOLTIPS: Locator<Vec<rail::Tooltip>> =
+-   Locator::new("rail::tooltips", |ix| rail::tooltips(ix));
+-pub static RAIL_BOXES: Locator<channel::RailBoxes> = Locator::new("channel::rail_boxes", |ix| {
+-   channel::rail_boxes(ix, &CHANNEL_SIDEBAR.get(ix)?)
+-});
+-pub static PUBLISHED_COLUMN: Locator<channel::PublishedColumn> =
+-   Locator::new("channel::published_column", |ix| {
+-      channel::published_column(ix, &CHANNEL_SIDEBAR.get(ix)?)
+-   });
+-pub static DISMISS_STACK: Locator<DismissStack> =
+-   Locator::new("dismiss_stack::dismiss_stack", |ix| {
+-      dismiss_stack::dismiss_stack(ix)
+-   });
+-pub static CHANNEL_SIDEBAR: Locator<ChannelSidebar> =
+-   Locator::new("channel::channel_sidebar", |ix| {
+-      channel::channel_sidebar(ix)
+-   });
+-pub static STREAM_QUALITY: Locator<StreamQuality> =
+-   Locator::new("stream::stream_quality", |ix| stream::stream_quality(ix));
+-pub static SERVER_TOOLTIP: Locator<Tooltip> =
+-   Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
+-pub static HEADER: Locator<locate::header::MessageHeader> =
+-   Locator::new("header::message_header", |ix| locate::header::message_header(ix));
+-#[cfg(x86_desktop)]
+-pub static TIMEOUT_ICON: Locator<locate::header::TimeoutIcon> =
+-   Locator::new("header::timeout_icon", |ix| {
+-      locate::header::timeout_icon(ix)
+-   });
+-/// Read before the arm64 header hooks rewrite `child_node` and the producer.
+-#[cfg(x86_desktop)]
+-pub static MESSAGE_TOOLBAR: Locator<locate::message_toolbar::MessageToolbar> =
+-   Locator::new("message_toolbar", |ix| {
+-      locate::message_toolbar::message_toolbar(ix, HEADER.get(ix)?.child_node)
+-   });
+-#[cfg(x86_desktop)]
+-pub static FOLDS: Locator<locate::folds::Folds> =
+-   Locator::new("folds", |ix| locate::folds::folds(ix));
+-pub static NODE_STYLE: Locator<usize> = Locator::new("header::node_style", |ix| {
+-   locate::header::node_style(
+-      ix,
+-      &HEADER_TEXT.get(ix)?,
+-      GPUI_LAYOUTS.get(ix)?.style.text_color,
+-   )
+-});
+-pub static HEADER_TEXT: Locator<locate::header::NodeText> =
+-   Locator::new("header::node_text", |ix| {
+-      locate::header::node_text(ix, &HEADER.get(ix)?)
+-   });
+-#[cfg(x86_desktop)]
+-pub static NAME_STYLE: Locator<locate::header::NameStyle> =
+-   Locator::new("header::name_style", |ix| {
+-      locate::header::name_style(ix, &HEADER.get(ix)?)
+-   });
+-pub static MESSAGE_ROW: Locator<MessageRow> =
+-   Locator::new("message::message_row", |ix| message::message_row(ix));
+-pub static SCALE_FADE: Locator<ScaleFade> =
+-   Locator::new("scale_fade::scale_fade", |ix| scale_fade::scale_fade(ix));
+-pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
+-   Locator::new("folder_icon::folder_grid", |ix| {
+-      let div = GPUI_LAYOUTS.get(ix)?.div;
+-      // The name and arguments `gpui::locate_img` saves this under.
+-      let img = get("image::img_builders", || {
+-         locate::image::img_builders(ix, &div)
+-      })?;
+-      locate::folder_icon::folder_grid(ix, img.new)
+-   });
+-pub static FOLDER_OPEN: Locator<locate::folder_icon::OpenTile> =
+-   Locator::new("folder_icon::open_tile", |ix| {
+-      locate::folder_icon::open_tile(ix, FOLDER_GRID.get(ix)?.grid)
+-   });
+-pub static GUILD_ICON: Locator<locate::guild_icon::GuildIcon> =
+-   Locator::new("guild_icon::guild_icon", |ix| locate::guild_icon::guild_icon(ix));
+-pub static FOLDER_TOGGLE: Locator<locate::folder_toggle::FolderToggle> =
+-   Locator::new("folder_toggle::folder_toggle", |ix| {
+-      locate::folder_toggle::folder_toggle(ix)
+-   });
+-pub static SELECTED_SERVER: Locator<locate::folder_toggle::Selected> =
+-   Locator::new("folder_toggle::selected", |ix| locate::folder_toggle::selected(ix));
+-pub static FOLDER_HOVER: Locator<usize> = Locator::new("folder_icon::tile_hover", |ix| {
+-   let grid = FOLDER_GRID.get(ix)?;
+-   let wrap = grid.wrap.ok_or("no plain wrap")?;
+-   locate::folder_icon::tile_hover(ix, FOLDER_OPEN.get(ix)?.tile, wrap, grid.mask_size)
+-});
+-pub static DM_LIST: Locator<locate::dm_list::DmList> =
+-   Locator::new("dm_list::dm_list", |ix| locate::dm_list::dm_list(ix));
+-pub static DM_KEYBIND_RETURN: Locator<usize> = Locator::new("dm_list::keybind_return", |ix| {
+-   locate::dm_list::keybind_return(ix, DM_LIST.get(ix)?.private_channel_ids)
+-});
+-
+-/// Runs the slowest locators this build has no saved result for on every
+-/// core, before any hook changes the code they read, so their call sites find
+-/// them saved. Run serially they took most of a 3.3 s cold start on Linux.
+-/// The ones reading only the image follow the access gate, which builds the
+-/// index, so they run while it builds.
+-#[expect(clippy::too_many_lines, reason = "one line per prefetched locator")]
+-pub fn prefetch(ix: &LazyIndex<'_>) {
+-   let locators: &[&dyn Prefetch] = &[
+-      &REGISTRY,
+-      &OK_WORD,
+-      &HTTP,
+-      &SETTINGS_SECTION,
+-      &SETTINGS_ROWS,
+-      &SETTINGS_CHANGED,
+-      &SETTINGS_SELECT,
+-      &GPUI,
+-      &GPUI_LAYOUTS,
+-      #[cfg(any(x86_desktop, arm64_desktop))]
+-      &COMPOSER_INPUT,
+-      &TEXT_FIELDS,
+-      &ANIMATION_FRAME,
+-      #[cfg(any(x86_desktop, target_os = "macos"))]
+-      &VIEW_NOTIFY,
+-      #[cfg(any(x86_desktop, target_os = "macos"))]
+-      &NEXT_FRAME,
+-      #[cfg(any(x86_desktop, target_os = "macos"))]
+-      &APP_BORROW,
+-      #[cfg(any(x86_desktop, target_os = "macos"))]
+-      &KEYSTROKE_DISPATCH,
+-      #[cfg(any(x86_desktop, target_os = "macos"))]
+-      &GPUI_ACTIONS,
+-      #[cfg(all(target_os = "linux", x86_desktop))]
+-      &LINUX_EVENT_LOOP,
+-      &MESSAGE_CONTEXT_MENU,
+-      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-      &MOUSE_INPUT,
+-      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-      &VIEWER_OPENER,
+-      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-      &VIEWER_ZOOM,
+-      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-      &HIDDEN_CURSOR,
+-      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-      &PICTURE,
+-      &TARGET_MENUS,
+-      &STATUS_MENU,
+-      #[cfg(x86_desktop)]
+-      &SERVER_DROPDOWN,
+-      &SEARCH_RESULT_MENU,
+-      &DM_ROW,
+-      #[cfg(x86_desktop)]
+-      &PROFILE_NAME,
+-      #[cfg(x86_desktop)]
+-      &FRIEND_ROW,
+-      &MODAL,
+-      #[cfg(target_os = "linux")]
+-      &PRIMARY_DISPLAY,
+-      #[cfg(target_os = "linux")]
+-      &WAYLAND_FRAME,
+-      #[cfg(target_os = "linux")]
+-      &X11_FRAME,
+-      &SUBMENU,
+-      &MANA_THEME,
+-      &MARK_READ,
+-      &VOICE_CONTROLS,
+-      #[cfg(all(windows, x86_desktop))]
+-      &GO_LIVE_CONTROLS,
+-      &BUILTIN_TABLE,
+-      &BUILTIN_CODE,
+-      &SUBMIT,
+-      &BUILTIN_RUN,
+-      &BUILTIN_LOOKUP,
+-      &BUILTIN_CHOICES,
+-      &BUILTIN_OPTIONS,
+-      &BUILTIN_SECTIONS,
+-      &GUILD_AFK,
+-      &VIEWS,
+-      &DELETE_COMMAND,
+-      &PANE_COMMANDS,
+-      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-      &RECORD_VOICE,
+-      &SCENE_DRAW,
+-      #[cfg(all(windows, x86_desktop))]
+-      &PICTURE_DRAW,
+-      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-      &WINDOW_FRAMES,
+-      &AVATAR_VIEWER,
+-      &FAVORITE_MEDIA,
+-      #[cfg(x86_desktop)]
+-      &GIF_MENU,
+-      #[cfg(x86_desktop)]
+-      &GIF_ITEM,
+-      #[cfg(x86_desktop)]
+-      &AUTOCOMPLETE,
+-      &PENDING_COUNTS,
+-      &UNREAD_BADGE,
+-      &SELECTABLE,
+-      &SELECTION_COPY,
+-      &RAIL_ITEM,
+-      &RAIL_FOLDERS,
+-      &DISMISS_STACK,
+-      &CHANNEL_SIDEBAR,
+-      &STREAM_QUALITY,
+-      &SERVER_TOOLTIP,
+-      #[cfg(x86_desktop)]
+-      &MESSAGE_ROW,
+-      #[cfg(any(x86_desktop, target_os = "macos"))]
+-      &NODE_STYLE,
+-      &HEADER_TEXT,
+-      #[cfg(x86_desktop)]
+-      &NAME_STYLE,
+-      #[cfg(x86_desktop)]
+-      &TIMEOUT_ICON,
+-      // Reads the server list entry's body, which `server_list` hooks.
+-      &FOLDER_GRID,
+-      &FOLDER_OPEN,
+-      &FOLDER_TOGGLE,
+-      &GUILD_ICON,
+-      &SELECTED_SERVER,
+-      &FOLDER_HOVER,
+-      &DM_LIST,
+-      &DM_KEYBIND_RETURN,
++   const ALONE: [&str; 11] = [
++      "http::host_allocator",
++      "locate::http_source_check",
++      "locate::video::va_scaler",
++      "locate::video_fallbacks",
++      "macos::pages_under_frame",
++      "macos::relaunch",
++      "modal::dismiss",
++      "registry::gateway",
++      "rows::node_row",
++      "titlebar::decorations",
++      "wheel::wheel",
+    ];
+ 
+    fn read(dir: &Path, found: &mut Vec<String>) {
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index ceba2f4f..c9ec0102 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -1416,6 +1416,14 @@ pub(crate) fn request_apply() {
+    crate::backdrop::check_soon();
+ }
+ 
++#[cfg(windows)]
++pub fn dark() -> Option<bool> {
++   STATE
++      .try_lock()
++      .ok()
++      .map(|state| state.active_mode == ThemeMode::Dark)
++}
++
+ /// Whether the theme showing has a `@shader background`.
+ pub fn background_shader() -> bool {
+    STATE
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 92604c71..d528735e 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -4,6 +4,8 @@
+ #[cfg(desktop_locators)]
+ pub mod abi;
+ #[cfg(desktop_locators)]
++pub mod appearance;
++#[cfg(desktop_locators)]
+ pub mod autocomplete;
+ #[cfg(desktop_locators)]
+ pub mod badge;
+@@ -2080,6 +2082,25 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "window appearance",
++      families: DESKTOP,
++      run:      |ix| {
++         if ix.isa == (Isa::X86_64 { win64: true }) {
++            appearance::window_appearance(ix).and_then(|found| {
++               Ok(format!(
++                  "set {}, appearance +{:#x}, hwnd +{:#x}",
++                  hookable(ix, found.set)?,
++                  found.appearance,
++                  found.hwnd
++               ))
++            })
++         } else {
++            Ok("Windows x86-64 only".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "optimistic delete",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/appearance.rs b/crates/sigs/src/locate/appearance.rs
+new file mode 100644
+index 00000000..1c7ce50d
+--- /dev/null
++++ b/crates/sigs/src/locate/appearance.rs
+@@ -0,0 +1,99 @@
++use serde::{
++   Deserialize,
++   Serialize,
++};
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Reg,
++      Value,
++   },
++   one,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct WindowAppearance {
++   pub set:        usize,
++   pub appearance: usize,
++   pub hwnd:       usize,
++}
++
++const RCX: Reg = 1;
++const ACCENT_CALLS: usize = 3;
++const MOST_CALLERS: usize = 64;
++
++pub fn window_appearance(ix: &Index<'_>) -> Found<WindowAppearance> {
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("the window appearance is located on Windows x86-64 only".to_owned());
++   }
++   let accents = ix.literal(b"SetWindowCompositionAttribute");
++   let callers = accents.callers();
++   if callers.len() > MOST_CALLERS {
++      return Err(format!(
++         "{} candidates for the window appearance setter, more than the {MOST_CALLERS} it reads",
++         callers.len()
++      ));
++   }
++   let found = callers
++      .iter()
++      .filter_map(|func| {
++         let calls = func.calls();
++         accents
++            .iter()
++            .any(|accent| calls.iter().filter(|&&at| at == accent.start).count() >= ACCENT_CALLS)
++            .then(|| fields(func).map(|(appearance, hwnd)| (func.start, appearance, hwnd)))
++            .flatten()
++      })
++      .collect::<Vec<_>>();
++   let (set, appearance, hwnd) = one("window appearance setter", &found)?;
++   Ok(WindowAppearance {
++      set,
++      appearance,
++      hwnd,
++   })
++}
++
++fn fields(func: &Func<'_>) -> Option<(usize, usize)> {
++   let mut ops = func
++      .head(12)
++      .into_iter()
++      .map(|step| step.op)
++      .filter(|op| matches!(op, Op::Load { .. } | Op::Store { .. }));
++   let Some(Op::Load {
++      reg: window,
++      base: RCX,
++      offset: 0,
++      size: 8,
++   }) = ops.next()
++   else {
++      return None;
++   };
++   let Some(Op::Store {
++      value: Value::Reg(_),
++      base,
++      offset: appearance,
++      size: 1,
++   }) = ops.next()
++   else {
++      return None;
++   };
++   let Some(Op::Load {
++      reg: RCX,
++      base: hwnd_base,
++      offset: hwnd,
++      size: 8,
++   }) = ops.next()
++   else {
++      return None;
++   };
++   (base == window && hwnd_base == window).then_some(())?;
++   Some((
++      usize::try_from(appearance).ok()?,
++      usize::try_from(hwnd).ok()?,
++   ))
++}

@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
 use plumecord_themes::player::{
-    Bar, CLEAR_FOR, COUNT_FOR, Change, Command, Guard, Intake, Late, Pause, RELEASE_AFTER,
-    RESTARTS, Rect, Report, START_WITHIN, STEADY_AFTER, Show, Step, Tally, target, visible,
+    AGAIN_AFTER, Bar, CLEAR_FOR, COUNT_FOR, Change, Command, Guard, Intake, Late, Pause,
+    RELEASE_AFTER, REST_AFTER, RESTARTS, Rect, Report, START_WITHIN, STEADY_AFTER, Show, Step,
+    Tally, target, visible,
 };
 use plumecord_themes::video::VideoError;
 
@@ -23,6 +24,8 @@ fn a_video_pauses_at_once_and_goes_on() {
     let mut show = playing(now);
     assert_eq!(show.tick(now, None), None);
     for why in [
+        Pause::Away,
+        Pause::Remote,
         Pause::Minimized,
         Pause::Hidden,
         Pause::Covered,
@@ -65,6 +68,40 @@ fn a_long_pause_frees_the_decoder_once_and_keeps_the_last_frame() {
 }
 
 #[test]
+fn a_player_nobody_sees_for_minutes_is_ended_and_starts_again() {
+    let now = Instant::now();
+    for (why, ends) in [
+        (Pause::Away, true),
+        (Pause::Minimized, true),
+        (Pause::Hidden, true),
+        (Pause::Covered, true),
+        (Pause::FullScreen, false),
+        (Pause::Battery, false),
+        (Pause::Settings, false),
+    ] {
+        let mut show = playing(now);
+        show.tick(now, Some(why));
+        let released = now + RELEASE_AFTER;
+        show.tick(released, Some(why));
+        assert_eq!(show.tick(released + REST_AFTER / 2, Some(why)), None);
+        let late = released + REST_AFTER;
+        assert_eq!(
+            show.tick(late, Some(why)),
+            ends.then_some(Step::Rest),
+            "{why}"
+        );
+        assert_eq!(show.shown(), !ends, "{why}");
+        assert_eq!(show.tick(late + SECOND, Some(why)), None, "{why}");
+        let next = if ends {
+            Step::Start
+        } else {
+            Step::Tell(Command::Play)
+        };
+        assert_eq!(show.tick(late + SECOND, None), Some(next), "{why}");
+    }
+}
+
+#[test]
 fn nothing_starts_while_paused_except_behind_settings() {
     let now = Instant::now();
     let mut show = Show::default();
@@ -89,8 +126,48 @@ fn a_crashing_player_is_restarted_a_few_times_with_longer_waits() {
         show.failed(now, VideoError::Failed),
         Step::GiveUp(VideoError::Failed)
     );
-    assert!(show.over() && !show.shown());
+    assert!(!show.over() && !show.shown());
     assert_eq!(show.tick(now + STEADY_AFTER, None), None);
+    now += AGAIN_AFTER;
+    assert_eq!(show.tick(now, Some(Pause::Minimized)), None);
+    assert_eq!(show.tick(now, None), Some(Step::Start));
+    assert_eq!(
+        show.failed(now, VideoError::Failed),
+        Step::GiveUp(VideoError::Failed)
+    );
+    assert_eq!(show.tick(now + AGAIN_AFTER, None), None);
+    assert_eq!(show.tick(now + 2 * AGAIN_AFTER, None), Some(Step::Start));
+}
+
+#[test]
+fn a_lost_graphics_device_does_not_end_a_video_that_played() {
+    let mut now = Instant::now();
+    let mut show = playing(now);
+    for _ in 0..RESTARTS {
+        assert_eq!(show.failed(now, VideoError::Codec), Step::Stop);
+        now += 20 * SECOND;
+        assert_eq!(show.tick(now, None), Some(Step::Start));
+    }
+    show.ready(now);
+    assert!(show.shown());
+}
+
+#[test]
+fn a_missing_file_is_looked_for_again() {
+    let now = Instant::now();
+    let mut show = Show::default();
+    show.tick(now, None);
+    assert_eq!(
+        show.failed(now, VideoError::Missing),
+        Step::GiveUp(VideoError::Missing)
+    );
+    assert!(!show.over());
+    assert_eq!(show.tick(now + AGAIN_AFTER / 2, None), None);
+    assert_eq!(show.tick(now + AGAIN_AFTER, None), Some(Step::Start));
+    assert_eq!(
+        show.ready(now + AGAIN_AFTER),
+        Some(Step::Tell(Command::Play))
+    );
 }
 
 #[test]
@@ -111,8 +188,10 @@ fn a_minute_of_play_forgives_earlier_crashes() {
 fn a_file_that_can_not_play_is_not_tried_again() {
     let now = Instant::now();
     for error in [
-        VideoError::Missing,
         VideoError::Codec,
+        VideoError::Hevc,
+        VideoError::Av1,
+        VideoError::NoMedia,
         VideoError::Type,
         VideoError::TooWide,
         VideoError::TooLarge,
@@ -120,6 +199,7 @@ fn a_file_that_can_not_play_is_not_tried_again() {
         let mut show = Show::default();
         show.tick(now, None);
         assert_eq!(show.failed(now, error), Step::GiveUp(error));
+        assert!(show.over(), "{error}");
     }
 }
 
@@ -142,7 +222,7 @@ fn a_player_decoding_on_the_processor_gives_way_to_the_still() {
     assert_eq!(show.used(now + 15 * SECOND, 9 * SECOND), None);
     assert_eq!(
         show.used(now + 20 * SECOND, 4 * SECOND),
-        Some(Step::GiveUp(VideoError::Codec))
+        Some(Step::GiveUp(VideoError::Heavy))
     );
     assert!(show.over());
 }

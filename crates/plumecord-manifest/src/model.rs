@@ -226,6 +226,10 @@ pub struct Rule {
     pub older: bool,
     #[serde(default)]
     pub json: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub off: BTreeMap<String, String>,
 }
 
 const fn yes() -> bool {

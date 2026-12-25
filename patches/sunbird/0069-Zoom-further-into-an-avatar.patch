@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Zoom further into an avatar
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/avatar_crop.rs | 203 ++++++++++++++++++++++
+ crates/sigs/src/locate.rs                 |  16 ++
+ crates/sigs/src/locate/avatar_crop.rs     | 140 +++++++++++++++
+ 3 files changed, 359 insertions(+)
+ create mode 100644 crates/sigs/src/locate/avatar_crop.rs
+
+diff --git a/crates/runtime-desktop/src/avatar_crop.rs b/crates/runtime-desktop/src/avatar_crop.rs
+index 6daa8231..7ebd6bf4 100644
+--- a/crates/runtime-desktop/src/avatar_crop.rs
++++ b/crates/runtime-desktop/src/avatar_crop.rs
+@@ -1,2 +1,205 @@
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicU8,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::avatar_crop::{
++   AvatarCrop,
++   MOST,
++};
++
++use crate::told::Told;
++
++type SliderFn = unsafe extern "C" fn(*mut u8, usize) -> *mut u8;
++type ZoomFn = unsafe extern "C" fn(*mut u8, f32);
++
+ pub const STEPS: std::ops::RangeInclusive<u8> = 2..=16;
++const DRAWN: u64 = 1;
++const ZOOMED: u64 = 2;
++const CHANGED: u64 = 3;
++
++static FOUND: OnceLock<AvatarCrop> = OnceLock::new();
++static SLIDER: OnceLock<SliderFn> = OnceLock::new();
++static ZOOM: OnceLock<ZoomFn> = OnceLock::new();
++static LARGEST: AtomicU8 = AtomicU8::new(0);
++static TOLD: Told = Told::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let found = match crate::located::AVATAR_CROP.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("avatar zoom: {err}, cropping zooms as far as Discord lets it");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   // SAFETY: the locator read both signatures from the code: properties copied
++   // to the first argument and returned, and a clamp of the second, a float,
++   // written to the first.
++   unsafe {
++      if let Some(orig) = crate::hook::<ZoomFn>(
++         image,
++         found.zoom,
++         zoom_detour as *const () as usize,
++         "avatar zoom: clamp",
++      ) {
++         let _ = ZOOM.set(orig);
++      }
++      if let Some(orig) = crate::hook_sret::<SliderFn>(
++         image,
++         found.slider,
++         slider_detour as *const () as usize,
++         "avatar zoom: slider",
++      ) {
++         let _ = SLIDER.set(orig);
++      }
++   }
++   if ready() {
++      log::info!("avatar zoom: hooked the image crop tool @ {:#x}", found.slider);
++   }
++}
++
++pub fn ready() -> bool {
++   SLIDER.get().is_some() && ZOOM.get().is_some()
++}
++
++pub fn set(largest: Option<u8>) {
++   if LARGEST.swap(largest.unwrap_or(0), Ordering::AcqRel) != largest.unwrap_or(0) {
++      TOLD.forget();
++   }
++}
++
++fn largest() -> Option<f32> {
++   let largest = f32::from(LARGEST.load(Ordering::Acquire));
++   (largest > MOST).then_some(largest)
++}
++
++unsafe extern "C" fn slider_detour(out: *mut u8, tool: usize) -> *mut u8 {
++   let made = unsafe { SLIDER.wait()(out, tool) };
++   if let (Some(largest), Some(found)) = (largest(), FOUND.get()) {
++      // SAFETY: Discord just wrote the slider's properties to `out`.
++      if unsafe { lengthen(out.add(found.most), largest) } {
++         if TOLD.first(DRAWN) {
++            log::info!("avatar zoom: the zoom slider goes up to {largest}");
++         }
++      } else if TOLD.first(CHANGED) {
++         log::warn!("avatar zoom: the zoom slider has another range, left as it is");
++      }
++   }
++   made
++}
++
++unsafe fn lengthen(most: *mut u8, largest: f32) -> bool {
++   let most = most.cast::<f32>();
++   let discords = unsafe { most.read_unaligned() }.to_bits() == MOST.to_bits();
++   if discords {
++      unsafe { most.write_unaligned(largest) };
++   }
++   discords
++}
++
++unsafe extern "C" fn zoom_detour(geometry: *mut u8, zoom: f32) {
++   let orig = *ZOOM.wait();
++   match (largest(), FOUND.get()) {
++      (Some(largest), Some(found)) if zoom > MOST && !geometry.is_null() => {
++         // SAFETY: Discord lends its geometry to this call alone.
++         unsafe { zoom_past(orig, found, geometry, zoom.min(largest)) };
++         if TOLD.first(ZOOMED) {
++            log::info!("avatar zoom: zoomed past Discord's limit");
++         }
++      },
++      _ => unsafe { orig(geometry, zoom) },
++   }
++}
++
++unsafe fn zoom_past(orig: ZoomFn, found: &AvatarCrop, geometry: *mut u8, zoom: f32) {
++   let sides = found
++      .size
++      .map(|at| unsafe { geometry.add(at) }.cast::<f32>());
++   unsafe {
++      let size = sides.map(|side| side.read_unaligned());
++      for (side, length) in sides.into_iter().zip(size) {
++         side.write_unaligned(length * (zoom / MOST));
++      }
++      orig(geometry, MOST);
++      for (side, length) in sides.into_iter().zip(size) {
++         side.write_unaligned(length);
++      }
++      geometry.add(found.at).cast::<f32>().write_unaligned(zoom);
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const FOUND: AvatarCrop = AvatarCrop {
++      slider: 0,
++      most:   0xE4,
++      zoom:   0,
++      at:     0x30,
++      size:   [8, 12],
++   };
++
++   type Geometry = [f32; 14];
++
++   fn worked_out(geometry: &mut Geometry, zoom: f32) {
++      let reach = |side: f32, crop: f32| (side.mul_add(zoom, -crop)) / 2.0;
++      let (x, y) = (
++         reach(geometry[2], geometry[4]),
++         reach(geometry[3], geometry[5]),
++      );
++      geometry[12] = zoom;
++      (geometry[6], geometry[7], geometry[8], geometry[9]) = (y, -y, -x, x);
++      geometry[10] = geometry[10].max(-x).min(x);
++      geometry[11] = geometry[11].max(-y).min(y);
++   }
++
++   unsafe extern "C" fn discords(geometry: *mut u8, zoom: f32) {
++      let geometry = unsafe { &mut *geometry.cast::<Geometry>() };
++      worked_out(geometry, zoom.clamp(1.0, MOST));
++   }
++
++   fn geometry() -> Geometry {
++      let mut geometry = [0.0; 14];
++      geometry[2..6].copy_from_slice(&[640.0, 480.0, 320.0, 320.0]);
++      geometry[10..12].copy_from_slice(&[900.0, -5_000.0]);
++      geometry
++   }
++
++   #[test]
++   fn a_zoom_past_discords_moves_as_far_as_the_image_reaches() {
++      for zoom in [2.5, 4.0, 10.0, 16.0] {
++         let (mut ours, mut wanted) = (geometry(), geometry());
++         unsafe { zoom_past(discords, &FOUND, (&raw mut ours).cast(), zoom) };
++         worked_out(&mut wanted, zoom);
++         for (ours, wanted) in ours.iter().zip(wanted) {
++            assert!((ours - wanted).abs() < 0.01, "{zoom}: {ours} is not {wanted}");
++         }
++         assert_eq!(ours[2..4], geometry()[2..4]);
++      }
++   }
++
++   #[test]
++   fn only_discords_own_range_is_lengthened() {
++      let mut most = [MOST, 0.025];
++      assert!(unsafe { lengthen((&raw mut most).cast(), 8.0) });
++      assert_eq!(most, [8.0, 0.025]);
++      let mut other = 3.0_f32;
++      assert!(!unsafe { lengthen((&raw mut other).cast(), 8.0) });
++      assert_eq!(other, 3.0);
++   }
++
++   #[test]
++   fn a_zoom_no_larger_than_discords_changes_nothing() {
++      for (held, past) in [(None, None), (Some(2), None), (Some(4), Some(4.0))] {
++         set(held);
++         assert_eq!(largest(), past);
++      }
++      set(None);
++   }
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 2ba76550..a4f35d56 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -11,6 +11,8 @@ pub mod appearance;
+ pub mod clicked;
+ pub mod autocomplete;
+ #[cfg(desktop_locators)]
++pub mod avatar_crop;
++#[cfg(desktop_locators)]
+ pub mod badge;
+ #[cfg(desktop_locators)]
+ pub mod call_idle;
+@@ -2602,6 +2604,20 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "avatar crop",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = avatar_crop::avatar_crop(ix)?;
++         hookable(ix, found.slider)?;
++         hookable(ix, found.zoom)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "message clock",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/avatar_crop.rs b/crates/sigs/src/locate/avatar_crop.rs
+new file mode 100644
+index 00000000..eb715206
+--- /dev/null
++++ b/crates/sigs/src/locate/avatar_crop.rs
+@@ -0,0 +1,140 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const LABEL: &[u8] = b"IMAGE_UPLOAD_SCALE_A11Y_LABEL";
++const LEAST: f32 = 1.0;
++pub const MOST: f32 = 2.0;
++const REACH: u64 = 0x200;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct AvatarCrop {
++   pub slider: usize,
++   pub most:   usize,
++   pub zoom:   usize,
++   pub at:     usize,
++   pub size:   [usize; 2],
++}
++
++pub fn avatar_crop(ix: &Index<'_>) -> Found<AvatarCrop> {
++   let slider = ix.literal(LABEL).one("image crop slider")?;
++   let most = largest(&insns(ix, &slider))?;
++   let fields = |func: &Func<'_>| geometry(ix, &insns(ix, func));
++   let zoom = ix
++      .funcs(slider.callers().iter().flat_map(Func::calls))
++      .filter(|func| fields(func).is_some())
++      .one("image crop zoom")?;
++   let (at, size) = fields(&zoom).ok_or("the image crop zoom changed")?;
++   Ok(AvatarCrop {
++      slider: slider.start,
++      most,
++      zoom: zoom.start,
++      at,
++      size,
++   })
++}
++
++fn largest(body: &[Instruction]) -> Found<usize> {
++   let range = u64::from(MOST.to_bits()) << 32 | u64::from(LEAST.to_bits());
++   let mut ranges = Vec::new();
++   for (at, insn) in body.iter().enumerate() {
++      if insn.mnemonic() == Mnemonic::Mov
++         && insn.op1_kind() == OpKind::Immediate64
++         && insn.immediate64() == range
++         && let Some(store) = body[at + 1..].iter().take(4).find(|store| {
++            store.mnemonic() == Mnemonic::Mov
++               && store.op0_kind() == OpKind::Memory
++               && store.memory_base() == Register::RBP
++               && store.op1_register() == insn.op0_register()
++         })
++      {
++         ranges.push(store.memory_displacement64());
++      }
++   }
++   let range = crate::only(ranges, "image crop slider range")?;
++   let copied = body
++      .iter()
++      .rev()
++      .skip_while(|insn| insn.mnemonic() != Mnemonic::Call)
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.op0_register() == Register::RDX
++            && insn.memory_base() == Register::RBP
++      })
++      .ok_or("the image crop slider is not copied out")?
++      .memory_displacement64();
++   let at = range.wrapping_sub(copied);
++   if at >= REACH {
++      return Err(format!("the image crop slider's range is at {at:#x}"));
++   }
++   usize::try_from(at + 4).map_err(|err| err.to_string())
++}
++
++fn geometry(ix: &Index<'_>, body: &[Instruction]) -> Option<(usize, [usize; 2])> {
++   if body.iter().any(|insn| insn.mnemonic() == Mnemonic::Call) {
++      return None;
++   }
++   let constant = |insn: &Instruction, wanted: f32| {
++      insn.mnemonic() == Mnemonic::Movss
++         && insn.op0_register().is_xmm()
++         && insn.is_ip_rel_memory_operand()
++         && usize::try_from(insn.ip_rel_memory_address())
++            .ok()
++            .and_then(|at| ix.image.read(at, size_of::<f32>()))
++            .is_some_and(|bytes| bytes == wanted.to_le_bytes())
++   };
++   let on = |insn: &Instruction, first: Mnemonic, second: Register| {
++      insn.mnemonic() == first && insn.op1_register() == second
++   };
++   let least = body.iter().position(|insn| constant(insn, LEAST))?;
++   let most = body.iter().position(|insn| constant(insn, MOST))?;
++   let zoom = body[most].op0_register();
++   let raised = body.get(least + 1)?;
++   let clamped = body.get(most + 1)?;
++   if !(on(raised, Mnemonic::Maxss, Register::XMM1)
++      && raised.op0_register() == body[least].op0_register()
++      && on(clamped, Mnemonic::Minss, raised.op0_register())
++      && clamped.op0_register() == zoom)
++   {
++      return None;
++   }
++   let field = |insn: &Instruction| {
++      (insn.memory_base() == Register::RCX && insn.memory_displacement64() < REACH)
++         .then(|| usize::try_from(insn.memory_displacement64()).ok())
++         .flatten()
++   };
++   let at = body[most..]
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Movss
++            && insn.op0_kind() == OpKind::Memory
++            && insn.op1_register() == zoom
++      })
++      .and_then(field)?;
++   let size = body
++      .windows(2)
++      .filter(|pair| {
++         pair[0].mnemonic() == Mnemonic::Movss
++            && pair[0].op1_kind() == OpKind::Memory
++            && on(&pair[1], Mnemonic::Mulss, zoom)
++            && pair[1].op0_register() == pair[0].op0_register()
++      })
++      .filter_map(|pair| field(&pair[0]))
++      .collect::<Vec<_>>();
++   let &[width, height] = size.as_slice() else {
++      return None;
++   };
++   Some((at, [width, height]))
++}

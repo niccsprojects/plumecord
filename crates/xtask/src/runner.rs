@@ -22,7 +22,7 @@ use crate::publish::{
     run_gh, script_of, serve, try_script, try_updates, upload, works_with,
 };
 use crate::release::{SETUP_NAME, review, sign_command, verify_signed};
-use crate::source::{REPOSITORY, archive_name};
+use crate::source::archive_name;
 use crate::step::{self, CiKeys};
 use crate::sunbird::{io_err, root};
 use crate::{DistArgs, SignArgs, XtaskError};
@@ -277,12 +277,10 @@ fn packed(args: &PackArgs) -> Result<Bundle, XtaskError> {
     let news = news(&String::from_utf8_lossy(&read(&args.notes)?))?;
     let bundle = bundle(&args.dist, &read(&args.dist.join(INSTALL))?, &trust)?;
     let builds: DiscordBuilds = serde_json::from_slice(&read(&release.join(DISCORD_BUILDS))?)?;
-    let built = format!(
-        "GitHub built these files from commit {commit} in [this run]({REPOSITORY}/actions/runs/{}). To check that yourself, run `gh attestation verify {SETUP_NAME} --repo {}`.",
-        args.run,
-        repo_name()
-    );
-    write(&bundle.page, page(&bundle, &builds, &built, &news))?;
+    write(
+        &bundle.page,
+        page(&bundle, &builds, &commit, Some(args.run), &news),
+    )?;
     Ok(bundle)
 }
 

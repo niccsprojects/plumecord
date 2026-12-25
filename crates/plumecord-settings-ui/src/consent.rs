@@ -120,6 +120,11 @@ impl Ledger {
     pub fn forget(&mut self, name: &str) {
         self.0.remove(name);
     }
+
+    #[must_use]
+    pub fn origin(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(|approval| approval.origin.as_str())
+    }
 }
 
 #[must_use]
@@ -151,19 +156,74 @@ pub fn ask(ledger: &Ledger, candidate: &Candidate<'_>) -> Ask {
     }
 }
 
+fn source(origin: &str) -> Option<(String, Option<String>)> {
+    let rest = origin.strip_prefix("https://")?;
+    let mut parts = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .map(str::to_ascii_lowercase);
+    let host = parts.next()?;
+    let github = host == "github.com" || host.ends_with(".githubusercontent.com");
+    Some(if github {
+        ("github.com".to_owned(), parts.next())
+    } else {
+        (host, None)
+    })
+}
+
+#[must_use]
+pub fn other_source(before: &str, now: &str) -> bool {
+    let picked = |origin: &str| {
+        Path::new(origin)
+            .extension()
+            .is_some_and(|end| end.eq_ignore_ascii_case("js") || end.eq_ignore_ascii_case("wasm"))
+    };
+    match (source(before), source(now)) {
+        (Some(before), Some(now)) => before != now,
+        (None, Some(_)) => true,
+        (Some(_), None) => picked(now),
+        (None, None) => false,
+    }
+}
+
+pub const NO_GRANTS: &str = "Asks for no permissions. It can still change how Discord looks, add \
+                             its own buttons and messages, and see a message you use them on";
+
+#[must_use]
+pub fn warning(grants: &BTreeSet<String>) -> Option<&'static str> {
+    let has = |names: &[&str]| names.iter().any(|name| grants.contains(*name));
+    let reads = has(&["gateway", "rewrite", "messages", "discord-read"]);
+    if has(&["hooks", "native"]) {
+        Some("This gives it everything in your Discord. Only continue if you trust its author")
+    } else if has(&["http"]) && reads {
+        Some(
+            "Together this lets it send your messages to a website. Only continue if you trust \
+             its author",
+        )
+    } else if has(&["discord-write"]) {
+        Some("It can write in your name without asking. Only continue if you trust its author")
+    } else {
+        None
+    }
+}
+
 #[must_use]
 pub fn describe(grant: &str) -> &'static str {
     match grant {
         "gateway" => {
             "Sees every event Discord sends you, including messages in every chat you can read"
         }
-        "rewrite" => "Can change or hide events before Discord shows them",
+        "rewrite" => "Can change, hide or invent messages and events before you see them",
         "gateway-send" => {
             "Can change or block what Discord sends for you, like your status and voice state"
         }
         "discord-read" => "Can read from Discord as you, and sees the requests Discord makes",
         "discord-write" => "Can act as you on Discord, like sending messages or changing settings",
-        "http" => "Can contact any website and load images and links from anywhere",
+        "http" => {
+            "Can contact any website or device in your network and load pictures from anywhere"
+        }
         "messages" => "Can read and rewrite messages and what you type",
         "hooks" => "Reaches inside Discord itself, which opens up everything except native code",
         "native" => "Runs its own native code on your computer with nothing holding it back",

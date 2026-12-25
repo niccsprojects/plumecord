@@ -1,0 +1,1749 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Theme code, show whole times and put favorite emoji first
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs          |  14 +
+ crates/runtime-desktop/src/accessories.rs |  46 ++-
+ crates/runtime-desktop/src/completions.rs |  43 ++-
+ crates/runtime-desktop/src/emoji_order.rs | 404 ++++++++++++++++++++++
+ crates/runtime-desktop/src/gpui.rs        |   7 +-
+ crates/runtime-desktop/src/holds.rs       |  10 +-
+ crates/runtime-desktop/src/lib.rs         |   5 +
+ crates/runtime-desktop/src/mana_theme.rs  |  13 -
+ crates/runtime-desktop/src/reading.rs     | 291 ++++++++++++++++
+ crates/runtime/src/favorites.rs           |  54 ++-
+ crates/runtime/src/platform.rs            |   2 +
+ crates/runtime/src/wasm/endpoint.rs       |  17 +-
+ crates/sigs/src/fixed.rs                  |   2 +
+ crates/sigs/src/locate.rs                 |  29 ++
+ crates/sigs/src/locate/autocomplete.rs    |  75 ++++
+ crates/sigs/src/locate/reading.rs         | 193 +++++++++++
+ crates/sigs/src/located.rs                |  15 +
+ crates/sigs/src/supported.rs              |   1 +
+ 18 files changed, 1191 insertions(+), 30 deletions(-)
+ create mode 100644 crates/sigs/src/locate/reading.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 48c4db56..5d7acc45 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -948,6 +948,11 @@ pub enum Read {
+    Badges { user: u64 },
+    /// The newest messages of `channel`.
+    Messages { channel: u64 },
++   Reactors {
++      channel: u64,
++      message: u64,
++      emoji:   &'static str,
++   },
+ }
+ 
+ /// A banner a plugin showed.
+@@ -2220,6 +2225,15 @@ impl App {
+          Read::Messages { channel } => {
+             format!("https://discord.com/api/v9/channels/{channel}/messages?limit=50")
+          },
++         Read::Reactors {
++            channel,
++            message,
++            emoji,
++         } => {
++            format!(
++               "https://discord.com/api/v9/channels/{channel}/messages/{message}/reactions/{emoji}?limit=100&type=0"
++            )
++         },
+       };
+       let sent = serde_json::to_vec(answer).expect("the answer is JSON");
+       let got = match discord::watch_response("GET", &url, headers) {
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index c2a2709a..fd6feed1 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -367,15 +367,14 @@ fn icon_of(glyph: &Glyph, text: &str) -> Option<gpui::Icon> {
+       .map(|svg| crate::icons::register(svg))
+       .collect::<Option<std::sync::Arc<[_]>>>()
+       .filter(|frames| !frames.is_empty())?;
+-   // A wasm glyph's `uri` stays undrawn: nothing here knows the plugin's
+-   // permissions to check it against.
++   let picture = picture(glyph);
+    let picture = picture(glyph);
+    Some(gpui::Icon {
+       frames,
+       frame_ms: glyph.frame_ms.clamp(16, 10_000),
+       color: glyph.color,
+-      uri: None,
+-      radius: 0,
++      uri: picture.map(|(uri, _)| uri.into()),
++      radius: if picture.is_some_and(|(_, round)| round) { u8::MAX } else { 0 },
+       uri: picture.map(|(uri, _)| uri.into()),
+       radius: if picture.is_some_and(|(_, round)| round) { u8::MAX } else { 0 },
+       width: glyph.frames.first().and_then(|svg| width_of(svg)),
+@@ -431,6 +430,18 @@ fn picture(glyph: &Glyph) -> Option<(&str, bool)> {
+       .then_some((uri, round))
+ }
+ 
++fn picture(glyph: &Glyph) -> Option<(&str, bool)> {
++   const CDN: &str = "https://cdn.discordapp.com/";
++   let uri = glyph.uri.as_deref()?;
++   let path = uri.strip_prefix(CDN)?;
++   let plain = path
++      .bytes()
++      .all(|byte| byte.is_ascii_alphanumeric() || b"/_.?=".contains(&byte));
++   let round = path.starts_with("avatars/") || path.starts_with("embed/avatars/");
++   (plain && !path.contains("..") && (round || path.starts_with("emojis/")))
++      .then_some((uri, round))
++}
++
+ #[derive(PartialEq, Eq)]
+ enum CacheEntry {
+    /// What the previous render drew, shown until this one settles so a
+@@ -1418,7 +1429,7 @@ fn add_accessories(sret: *mut RawAnyElement, message_id: u64, render: RenderCont
+    let (header, marks) = (pieces(&header), pieces(&marks));
+    let lines = rest
+       .into_iter()
+-      .filter(|item| !item.text.is_empty())
++      .filter(|item| !item.text.is_empty() || !item.pieces.is_empty())
+       .map(|item| {
+          gpui::Line {
+             text:   item.text,
+@@ -1731,6 +1742,31 @@ mod tests {
+          assert_eq!(shown(uri), round, "{uri}");
+       }
+    }
++
++   #[test]
++   fn only_discords_avatars_and_emoji_are_drawn_from_an_address() {
++      let shown = |uri: &str| {
++         picture(&Glyph {
++            frames:   Vec::new(),
++            frame_ms: 0,
++            color:    None,
++            uri:      Some(uri.to_owned()),
++         })
++         .map(|(_, round)| round)
++      };
++      for (uri, round) in [
++         ("https://cdn.discordapp.com/avatars/1/a_b2.webp?size=32", Some(true)),
++         ("https://cdn.discordapp.com/embed/avatars/3.png", Some(true)),
++         ("https://cdn.discordapp.com/emojis/12.webp?size=32", Some(false)),
++         ("https://cdn.discordapp.com/attachments/1/2/a.png", None),
++         ("https://cdn.discordapp.com/avatars/../attachments/1/2/a.png", None),
++         ("https://cdn.discordapp.com.example.com/avatars/1/2.webp", None),
++         ("https://example.com/avatars/1/2.webp", None),
++         ("http://cdn.discordapp.com/avatars/1/2.webp", None),
++      ] {
++         assert_eq!(shown(uri), round, "{uri}");
++      }
++   }
+ }
+ 
+ /// `MessageRow::render` on macOS, arm64 ([`message::message_row`]).
+diff --git a/crates/runtime-desktop/src/completions.rs b/crates/runtime-desktop/src/completions.rs
+index edaeccc1..3d322b5d 100644
+--- a/crates/runtime-desktop/src/completions.rs
++++ b/crates/runtime-desktop/src/completions.rs
+@@ -31,7 +31,7 @@ use crate::discord::{
+ 
+ /// Some arguments are narrow integers with unspecified high bits. Forward their
+ /// object representation in the platform's integer registers and stack slots.
+-type Word = std::mem::MaybeUninit<usize>;
++pub type Word = std::mem::MaybeUninit<usize>;
+ type BuildFn = unsafe extern "C" fn(
+    *mut u8,
+    Word,
+@@ -86,6 +86,21 @@ impl Raw {
+    pub const fn is_none(&self) -> bool {
+       self.cap == usize::MAX
+    }
++
++   /// # Safety
++   ///
++   /// The words are a live `String` or an absent one.
++   pub const unsafe fn bytes<'a>(self, most: usize) -> Option<&'a [u8]> {
++      if self.cap > isize::MAX.cast_unsigned()
++         || self.ptr.is_null()
++         || self.len > self.cap
++         || self.len > most
++      {
++         return None;
++      }
++      // SAFETY: a `String`'s first `len` bytes are initialized and live with it.
++      Some(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
++   }
+ }
+ 
+ struct Registration {
+@@ -205,7 +220,7 @@ unsafe extern "C" fn build(
+    let ret = unsafe {
+       original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13)
+    };
+-   if ACTIVE.load(Ordering::Acquire)
++   if (ACTIVE.load(Ordering::Acquire) || crate::emoji_order::on())
+       && !out.is_null()
+       && let Some(found) = FOUND.get()
+    {
+@@ -216,7 +231,25 @@ unsafe extern "C" fn build(
+    ret
+ }
+ 
+-/// Appends the rows matching an open `:` query to the state at `state`.
++pub fn ready() -> bool {
++   BUILD.get().is_some()
++}
++
++/// # Safety
++///
++/// `vec` points at three readable words.
++pub unsafe fn items(vec: *const u8) -> Option<(*mut u8, usize)> {
++   // SAFETY: the caller's `Vec`, three words.
++   let raw = unsafe { read_raw(vec) };
++   (raw.len <= raw.cap
++      && raw.cap <= MAX_ITEMS
++      && !raw.ptr.is_null()
++      && raw.ptr.addr().is_multiple_of(ITEM_ALIGN))
++   .then_some((raw.ptr, raw.len))
++}
++
++/// Appends the rows matching an open `:` query to the state at `state`, after
++/// putting favorites first.
+ ///
+ /// # Safety
+ ///
+@@ -235,6 +268,10 @@ unsafe fn append(found: &Autocomplete, state: *mut u8) {
+    let Some(query) = (unsafe { query_at(state.add(found.query)) }) else {
+       return;
+    };
++   if crate::emoji_order::on() && !crate::emoji_order::ranks() {
++      // SAFETY: the items are a `Vec` inside the state.
++      unsafe { crate::emoji_order::sort(found, state.add(found.items)) };
++   }
+    let rows = matching(&query);
+    if rows.is_empty() {
+       return;
+diff --git a/crates/runtime-desktop/src/emoji_order.rs b/crates/runtime-desktop/src/emoji_order.rs
+index e5fd076b..f08c7c34 100644
+--- a/crates/runtime-desktop/src/emoji_order.rs
++++ b/crates/runtime-desktop/src/emoji_order.rs
+@@ -1 +1,405 @@
++use std::{
++   collections::{
++      BTreeMap,
++      HashSet,
++      btree_map::Entry,
++   },
++   ptr,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::autocomplete::Autocomplete;
++
++use crate::{
++   completions::{
++      Raw,
++      Word,
++   },
++   told::Told,
++};
++
++type RankFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, usize, Word, Word) -> *mut u8;
++
++const ALL: usize = 1000;
++const LEAST_ID: u64 = 1 << 50;
+ const FRESH: Duration = Duration::from_secs(2);
++const LONGEST: usize = 1024;
++const EMOJI_PATH: &str = "/emojis/";
++const MOVED: u64 = 1;
++const FAILED: u64 = 2;
++
++struct Favorites {
++   account: Option<u64>,
++   read:    Instant,
++   keys:    HashSet<String>,
++   ids:     HashSet<u64>,
++}
++
++static RANK: OnceLock<RankFn> = OnceLock::new();
++static ITEM: OnceLock<Autocomplete> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static FAVORITES: Mutex<Option<Favorites>> = Mutex::new(None);
++static ASKED: Mutex<BTreeMap<u64, Option<Vec<String>>>> = Mutex::new(BTreeMap::new());
++static TOLD: Told = Told::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = crate::located::EMOJI_RANK
++      .get(ix)
++      .and_then(|site| Ok((site, crate::located::AUTOCOMPLETE.get(ix)?)));
++   let (site, item) = match found {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("favorite emoji: {err}, only the matches Discord shows are sorted");
++         return;
++      },
++   };
++   let _ = ITEM.set(item);
++   // SAFETY: runs before Discord's threads, and the locator checked that the
++   // callee takes these eight words, the first its return slot.
++   if let Some(original) = unsafe {
++      crate::hook_call::<RankFn>(
++         image,
++         site,
++         rank as *const () as usize,
++         "favorite emoji: hook failed",
++      )
++   } {
++      let _ = RANK.set(original);
++      log::info!("favorite emoji: hooked the ranking @ {site:#x}");
++   }
++}
++
++pub fn ranks() -> bool {
++   RANK.get().is_some()
++}
++
++unsafe extern "C" fn rank(
++   out: *mut u8,
++   a1: Word,
++   a2: Word,
++   a3: Word,
++   a4: Word,
++   limit: usize,
++   a6: Word,
++   a7: Word,
++) -> *mut u8 {
++   let original = *RANK.wait();
++   let on = on();
++   let limit = if on && any() {
++      limit.max(ALL)
++   } else {
++      limit
++   };
++   // SAFETY: Discord's own arguments. A higher limit only has it keep more of
++   // what it ranked, and its caller cuts whatever comes back.
++   let ret = unsafe { original(out, a1, a2, a3, a4, limit, a6, a7) };
++   if on
++      && !out.is_null()
++      && let Some(item) = ITEM.get()
++   {
++      // SAFETY: the call just built its `Vec` in `out`, which its caller owns on
++      // this thread.
++      let _ = std::panic::catch_unwind(|| unsafe { sort(item, out) });
++   }
++   ret
++}
++
++pub fn set(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      TOLD.forget();
++      *lock() = None;
++   }
++}
++
++pub fn on() -> bool {
++   ON.load(Ordering::Acquire)
++}
++
++fn any() -> bool {
++   lock().as_ref().is_some_and(|held| !held.keys.is_empty())
++}
++
++fn lock() -> std::sync::MutexGuard<'static, Option<Favorites>> {
++   FAVORITES.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn refresh() {
++   let account = phoenix_runtime::account::current_user();
++   {
++      let mut held = lock();
++      let old = held.take().filter(|held| held.account == account);
++      if old.as_ref().is_some_and(|held| held.read.elapsed() < FRESH) {
++         *held = old;
++         return;
++      }
++      let (keys, ids) = old.map_or_default(|old| (old.keys, old.ids));
++      *held = Some(Favorites {
++         account,
++         read: Instant::now(),
++         keys,
++         ids,
++      });
++   }
++   std::thread::spawn(move || {
++      let cached = phoenix_runtime::favorites::favorite_emojis();
++      let Some(emojis) = cached.or_else(|| fetched(account?)) else {
++         return;
++      };
++      if let Some(held) = lock().as_mut().filter(|held| held.account == account) {
++         held.ids = emojis.iter().filter_map(|key| key.parse().ok()).collect();
++         held.keys = emojis.into_iter().collect();
++      }
++   });
++}
++
++fn fetched(account: u64) -> Option<Vec<String>> {
++   let asked = || ASKED.lock().unwrap_or_else(PoisonError::into_inner);
++   match asked().entry(account) {
++      Entry::Occupied(answer) => return answer.get().clone(),
++      Entry::Vacant(answer) => {
++         answer.insert(None);
++      },
++   }
++   let found = phoenix_runtime::favorites::fetched_emojis()
++      .inspect(|_| log::info!("favorite emoji: not in Discord's cache yet, asked Discord once"))
++      .inspect_err(|err| {
++         if TOLD.first(FAILED) {
++            log::warn!("favorite emoji: {err}, the list keeps its order");
++         }
++      })
++      .ok();
++   asked().insert(account, found.clone());
++   found
++}
++
++/// # Safety
++///
++/// `vec` is a live `Vec` of items laid out as `found` says, which no other
++/// thread touches.
++pub unsafe fn sort(found: &Autocomplete, vec: *mut u8) {
++   refresh();
++   let moved = lock()
++      .as_ref()
++      .filter(|held| !held.keys.is_empty())
++      // SAFETY: the caller's `Vec`.
++      .is_some_and(|favorites| unsafe { favorites_first(found, vec, favorites) });
++   if moved && TOLD.first(MOVED) {
++      log::info!("favorite emoji: put one first in the list");
++   }
++}
++
++unsafe fn favorites_first(found: &Autocomplete, vec: *mut u8, favorites: &Favorites) -> bool {
++   let size = found.item_size;
++   // SAFETY: the caller's `Vec`, three words.
++   let Some((data, len)) = (unsafe { crate::completions::items(vec) }) else {
++      return false;
++   };
++   let liked = (0..len)
++      // SAFETY: the first `len` items are initialized.
++      .map(|index| unsafe { is_favorite(found, data.add(index * size), favorites) })
++      .collect::<Vec<bool>>();
++   if liked.is_sorted_by(|one, next| one >= next) {
++      return false;
++   }
++   let mut sorted = Vec::<u8>::with_capacity(len * size);
++   let order = (0..len)
++      .filter(|&index| liked[index])
++      .chain((0..len).filter(|&index| !liked[index]));
++   // SAFETY: every item moves exactly once, first to the buffer and then back
++   // into the same allocation, and nothing in between drops or reads one.
++   unsafe {
++      for (place, index) in order.enumerate() {
++         ptr::copy_nonoverlapping(
++            data.add(index * size),
++            sorted.as_mut_ptr().add(place * size),
++            size,
++         );
++      }
++      ptr::copy_nonoverlapping(sorted.as_ptr(), data, len * size);
++   }
++   true
++}
++
++unsafe fn is_favorite(found: &Autocomplete, item: *const u8, favorites: &Favorites) -> bool {
++   let texts = || {
++      [found.label, found.insert]
++         .into_iter()
++         .chain(found.absent.iter().copied())
++         // SAFETY: the locator read these fields, all `String`s or absent ones,
++         // off the item's drop glue.
++         .filter_map(move |at| unsafe { text(item.add(at)) })
++   };
++   let custom = texts().any(|text| text.starts_with('<') || text.contains(EMOJI_PATH));
++   let liked = |name: &str| {
++      if custom {
++         name
++            .parse()
++            .is_ok_and(|id| id >= LEAST_ID && favorites.ids.contains(&id))
++      } else {
++         favorites.keys.contains(name)
++      }
++   };
++   if texts().flat_map(names).any(liked) {
++      return true;
++   }
++   !favorites.ids.is_empty()
++      && (0..found.item_size / size_of::<u64>()).any(|word| {
++         // SAFETY: inside the item.
++         let word = unsafe {
++            item
++               .add(word * size_of::<u64>())
++               .cast::<u64>()
++               .read_unaligned()
++         };
++         word >= LEAST_ID && favorites.ids.contains(&word)
++      })
++}
++
++unsafe fn text<'a>(field: *const u8) -> Option<&'a str> {
++   // SAFETY: the caller's field, three words.
++   let bytes = unsafe { field.cast::<Raw>().read_unaligned().bytes(LONGEST) }?;
++   std::str::from_utf8(bytes).ok()
++}
++
++fn names(text: &str) -> impl Iterator<Item = &str> {
++   let text = text.trim();
++   let tag = text
++      .strip_prefix('<')
++      .and_then(|text| text.strip_suffix('>'))
++      .and_then(|text| text.rsplit(':').next());
++   let art = text
++      .split_once(EMOJI_PATH)
++      .and_then(|(_, file)| file.split(['.', '?']).next());
++   [Some(text.trim_matches(':')), tag, art]
++      .into_iter()
++      .flatten()
++      .filter(|name| !name.is_empty())
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const SIZE: usize = 0x60;
++
++   fn found() -> Autocomplete {
++      Autocomplete {
++         build:      0,
++         state_size: 0,
++         none:       2,
++         trigger:    0,
++         query:      0,
++         items:      0,
++         item_size:  SIZE,
++         label:      0x10,
++         insert:     0x28,
++         absent:     vec![0x40],
++      }
++   }
++
++   fn favorites(keys: &[&str]) -> Favorites {
++      Favorites {
++         account: None,
++         read:    Instant::now(),
++         keys:    keys.iter().map(|&key| key.to_owned()).collect(),
++         ids:     keys.iter().filter_map(|key| key.parse().ok()).collect(),
++      }
++   }
++
++   struct Item {
++      label: &'static str,
++      art:   Option<&'static str>,
++      id:    u64,
++   }
++
++   fn item(label: &'static str) -> Item {
++      Item {
++         label,
++         art: None,
++         id: 0,
++      }
++   }
++
++   fn sorted(items: &[Item], keys: &[&str]) -> (bool, Vec<String>) {
++      let mut words = Vec::<u64>::new();
++      for item in items {
++         let string = |text: &str| [text.len() as u64, text.as_ptr() as u64, text.len() as u64];
++         words.extend([1, item.id]);
++         words.extend(string(item.label));
++         words.extend(string(item.label));
++         words.extend(item.art.map_or([u64::MAX, 0, 0], string));
++         words.push(7);
++      }
++      let mut vec = [items.len(), words.as_mut_ptr() as usize, items.len()];
++      let moved = unsafe { favorites_first(&found(), vec.as_mut_ptr().cast(), &favorites(keys)) };
++      let labels = (0..items.len())
++         .map(|index| unsafe {
++            text(words.as_ptr().cast::<u8>().add(index * SIZE + 0x10))
++               .unwrap()
++               .to_owned()
++         })
++         .collect();
++      (moved, labels)
++   }
++
++   #[test]
++   fn favorites_move_up_and_the_rest_keeps_its_order() {
++      let items = [
++         item(":joy:"),
++         item(":joy_cat:"),
++         item(":joystick:"),
++         item(":enjoy:"),
++      ];
++      let (moved, labels) = sorted(&items, &["joystick", "enjoy"]);
++      assert!(moved);
++      assert_eq!(labels, [":joystick:", ":enjoy:", ":joy:", ":joy_cat:"]);
++      assert!(!sorted(&items, &["joy"]).0);
++      assert!(!sorted(&items, &["other"]).0);
++      assert!(!sorted(&[], &["joy"]).0);
++   }
++
++   #[test]
++   fn a_custom_emoji_called_like_a_favorite_is_none() {
++      let namesake = Item {
++         art: Some("https://cdn.discordapp.com/emojis/1234567890123456789.webp?size=48"),
++         ..item(":100:")
++      };
++      let (moved, labels) = sorted(&[namesake, item(":1000:"), item(":100:")], &["100"]);
++      assert!(moved);
++      assert_eq!(labels, [":100:", ":100:", ":1000:"]);
++      let namesake = item("<:skull:1234567890123456789>");
++      assert!(!sorted(&[item(":skull_:"), namesake], &["skull"]).0);
++   }
++
++   #[test]
++   fn a_custom_emoji_is_known_by_its_id() {
++      let id = 1_234_567_890_123_456_789_u64;
++      let drawn = Item {
++         art: Some("https://cdn.discordapp.com/emojis/1234567890123456789.webp?size=48"),
++         ..item(":pog:")
++      };
++      let held = Item {
++         id,
++         ..item(":pog:")
++      };
++      for custom in [drawn, held, item("<:pog:1234567890123456789>")] {
++         let label = custom.label;
++         let (moved, labels) = sorted(&[item(":pogo:"), custom], &["1234567890123456789"]);
++         assert!(moved, "{label}");
++         assert_eq!(labels, [label, ":pogo:"]);
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index ca841478..cd522d40 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2366,7 +2366,6 @@ pub fn supports_accessories() -> bool {
+       .is_some_and(|s| s.div_push_any.is_some() && s.str_into_any.is_some())
+ }
+ 
+-/// One accessory line under a message: plain `text`, or its `markup`.
+ pub struct Line {
+    pub text:   String,
+    pub color:  Option<u32>,
+@@ -2462,6 +2461,10 @@ pub fn wrap_with_accessories(
+             acc_box = b.push_div(acc_box, note::draw(&b, note, message));
+             continue;
+          }
++         if !pieces.is_empty() {
++            acc_box = b.push_div(acc_box, inline_row(&b, pieces, 13.0));
++            continue;
++         }
+          if let Some(markup) = markup {
+             let drawn = markup::draw(&b, markup, message, color.map(argb_to_hsla));
+             acc_box = b.push_decoration(acc_box, drawn, *owner);
+@@ -2606,7 +2609,7 @@ fn accessory_muted() -> [f32; 4] {
+ 
+ /// One piece of an inline accessory: SVG icons when it has them and the build
+ /// can draw them, else its text.
+-#[derive(Clone, Debug)]
++#[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Piece {
+    pub text:  String,
+    pub color: Option<u32>,
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 3fbce51a..a23e9b7f 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -559,9 +559,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::QuickReactions(_) => reactions::ready(),
+       Hold::EmojiSet(_) => crate::emoji_sets::ready(),
+       Hold::ClientTheme(_) => crate::mana_theme::is_supported(),
+-      Hold::ClientTheme(_) => crate::mana_theme::is_supported(),
+       #[cfg(windows)]
+       Hold::CodeTheme(_) => crate::code_blocks::ready(),
++      Hold::FavoriteEmojiFirst => crate::completions::ready(),
++      #[cfg(windows)]
+       Hold::TypingNames
+       | Hold::TypingAvatars
+       | Hold::TypingRoleColors
+@@ -569,10 +570,13 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::TypingMyself => crate::typing_line::ready_for_myself(),
+       #[cfg(windows)]
++      Hold::WholeRelativeTimes => crate::reading::times_ready(),
++      #[cfg(windows)]
+       Hold::MessageTimes(_) => crate::message_clock::ready(),
+       #[cfg(windows)]
+       Hold::CharacterCount(_) => crate::typed_count::ready(),
+       #[cfg(windows)]
++      Hold::NoCodeBlockGap => crate::reading::fence_ready(),
+       Hold::SoundVolume(_) => sound_volume::ready(),
+       Hold::Sound(..) => crate::custom_sounds::ready(),
+       Hold::IdleTimeout(_) => idle_timeout::ready(),
+@@ -837,6 +841,9 @@ fn apply(held: &[Held]) {
+    #[cfg(windows)]
+    crate::code_blocks::set(held.iter().rev().find_map(|entry| {
+       if let Hold::CodeTheme(look) = entry.hold { Some(look) } else { None }
++   }));
++   crate::emoji_order::set(on(Hold::FavoriteEmojiFirst));
++   #[cfg(windows)]
+    crate::typing_line::set([
+       on(Hold::TypingNames),
+       on(Hold::TypingAvatars),
+@@ -853,6 +860,7 @@ fn apply(held: &[Held]) {
+       if let Hold::CharacterCount(colors) = entry.hold { Some(colors) } else { None }
+    }));
+    #[cfg(windows)]
++   crate::reading::set(on(Hold::WholeRelativeTimes), on(Hold::NoCodeBlockGap));
+    crate::context_menu::hold_places(
+       held
+          .iter()
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 5b57f69c..d17d0908 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -78,6 +78,7 @@ mod embed_scripts;
+ #[cfg_attr(windows, expect(dead_code, reason = "earlier versions of a message are off there"))]
+ mod edits;
+ mod emoji;
++mod emoji_order;
+ mod emoji_sets;
+ #[cfg(x86_desktop)]
+ mod favorite_media;
+@@ -212,6 +213,8 @@ mod reaction_pills;
+ mod reply_ping;
+ mod rail_row;
+ mod reactions;
++#[cfg(windows)]
++mod reading;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod read_state;
+ mod ready;
+@@ -755,6 +758,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("search_menu", || search_menu::install(&image, &ix));
+    feature("gif_menu", || gif_menu::install(&image, &ix));
+    feature("completions", || completions::install(&image, &ix));
++   #[cfg(windows)]
++   feature("emoji_order", || emoji_order::install(&image, &ix));
+    feature("double_click", || double_click::pane::install(&ix));
+    feature("clients", || clients::install(&image, &ix));
+    feature("user_settings", || user_settings::install(&ix));
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index ee4279bc..5c0355e7 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -109,7 +109,6 @@ static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+ /// gradient, so [`SUNBIRD_THEMED`] turns it off.
+ static GRADIENT_TINT: AtomicU64 = AtomicU64::new(0);
+ /// Lock-free mirror of `ThemeState::patched_installed` for render passes.
+-/// Lock-free mirror of `ThemeState::patched_installed` for render passes.
+ static SUNBIRD_THEMED: AtomicBool = AtomicBool::new(false);
+ /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
+ /// from the resolved active mode's palette.
+@@ -1513,22 +1512,17 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+             *word ^= 0x0000_0001_0000_0001;
+          }
+          let theme = make_patched_theme(hooks, &mut state, &base_raw, &nudged);
+-         let theme = make_patched_theme(hooks, &mut state, &base_raw, &nudged);
+          state.flushed_radius_bits = radius_bits;
+          state.repaint = false;
+          state.patched_installed = true;
+          SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+-         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+          drop(state);
+          PENDING_APPLY.store(true, Ordering::Release);
+          return install_theme(hooks, app, theme);
+       }
+       let patched = if hits > 0 {
+          make_patched_theme(hooks, &mut state, &base_raw, &colors)
+-         make_patched_theme(hooks, &mut state, &base_raw, &colors)
+       } else {
+-         let orig_grad = base.orig_gradient_tag;
+-         let orig_static = base.orig_static_colors_ptr;
+          let orig_grad = base.orig_gradient_tag;
+          let orig_static = base.orig_static_colors_ptr;
+          make_restored_theme(hooks, &mut state, &base_raw, &colors, orig_grad, orig_static)
+@@ -1539,7 +1533,6 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+       state.active_mode = mode;
+       state.patched_installed = hits > 0;
+       SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+-      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+       drop(state);
+       patched
+    };
+@@ -1661,7 +1654,6 @@ fn patch_window_theme(hooks: &Hooks, theme: *mut u8) {
+    }
+    let mut snapshot = snapshot_base_raw(hooks, incoming);
+    let patched = make_patched_theme(hooks, &mut state, &snapshot, &table);
+-   let patched = make_patched_theme(hooks, &mut state, &snapshot, &table);
+    drop(state);
+    // SAFETY: `snapshot` owns the `ThemeRef` and `pre_filter` counts
+    // `snapshot_base_raw` added, and `theme` is Discord's owned theme, whose
+@@ -1719,7 +1711,6 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+          GRADIENT_TINT.store(0, Ordering::Relaxed);
+          state.patched_installed = false;
+          SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+-         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
+          store_palette_cache(SunbirdPalette::default());
+          sync_radius_scale(None);
+          state.base.take()
+@@ -1800,7 +1791,6 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+       state.repaint |= crate::elements::flush(mode) && running;
+       let patched = if hits > 0 {
+          Some(make_patched_theme(hooks, &mut state, &base_raw, &colors))
+-         Some(make_patched_theme(hooks, &mut state, &base_raw, &colors))
+       } else if own_ptr {
+          Some(make_restored_theme(
+             hooks,
+@@ -2027,7 +2017,6 @@ fn build_active_colors(
+    let mut table = base.clone();
+    let tint = tint.map(|tint| tint.for_mode(base_mode));
+    let Some(spec) = spec else {
+-      let hits = write_tokens(hooks, &mut table, layered(tint, None));
+       let hits = write_tokens(hooks, &mut table, layered(tint, None));
+       return (table, base_mode, hits, None);
+    };
+@@ -2046,7 +2035,6 @@ fn build_active_colors(
+       resolved = &opaque;
+    }
+    let hits = write_tokens(hooks, &mut table, layered(tint, Some(resolved)));
+-   let hits = write_tokens(hooks, &mut table, layered(tint, Some(resolved)));
+    (table, resolved.mode, hits, resolved.radius_scale)
+ }
+ 
+@@ -2507,7 +2495,6 @@ pub(crate) mod tests {
+       use phoenix_themes::Color;
+ 
+       let colors = |tint, theme| {
+-         layered(tint, theme)
+          layered(tint, theme)
+             .map(|(name, color)| (name.as_str(), *color))
+             .collect::<BTreeMap<&str, Color>>()
+diff --git a/crates/runtime-desktop/src/reading.rs b/crates/runtime-desktop/src/reading.rs
+index 2768327c..0ffd3635 100644
+--- a/crates/runtime-desktop/src/reading.rs
++++ b/crates/runtime-desktop/src/reading.rs
+@@ -6,6 +6,96 @@ use std::{
+          AtomicBool,
+          Ordering,
+       },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::reading::{
++   CodeFence,
++   UNITS,
++};
++
++use crate::{
++   redraw::{
++      Target,
++      invalidate_or_fallback,
++   },
++   told::Told,
++};
++
++#[repr(C)]
++#[derive(Debug, PartialEq)]
++struct Words {
++   unit:    u64,
++   counted: u64,
++   count:   f64,
++}
++
++type WordsFn = unsafe extern "C" fn(*mut Words, f64, u8) -> *mut Words;
++type NextFn = unsafe extern "C" fn(u64, u8) -> u64;
++type RuleFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> *mut u8;
++
++const WORDED: u64 = 1;
++const JOINED: u64 = 2;
++
++static WORDS: OnceLock<WordsFn> = OnceLock::new();
++static NEXT: OnceLock<NextFn> = OnceLock::new();
++static RULE: OnceLock<RuleFn> = OnceLock::new();
++static FENCE: OnceLock<CodeFence> = OnceLock::new();
++static WHOLE: AtomicBool = AtomicBool::new(false);
++static NO_GAP: AtomicBool = AtomicBool::new(false);
++static TOLD: Told = Told::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::RELATIVE_TIME.get(ix) {
++      // SAFETY: the locator read both signatures and every limit from the code.
++      // Both take plain numbers, and the first writes the three words of its
++      // return slot.
++      Ok(found) => unsafe {
++         if let Some(orig) = crate::hook::<NextFn>(
++            image,
++            found.next,
++            next_detour as *const () as usize,
++            "relative times: next change",
++         ) {
++            let _ = NEXT.set(orig);
++         }
++         if let Some(orig) = crate::hook_sret::<WordsFn>(
++            image,
++            found.words,
++            words_detour as *const () as usize,
++            "relative times: words",
++         ) {
++            let _ = WORDS.set(orig);
++         }
++         if times_ready() {
++            log::info!("relative times: hooked {:#x}", found.words);
++         }
++      },
++      Err(err) => log::warn!("relative times: {err}, they stay rounded"),
++   }
++   match crate::located::CODE_FENCE.get(ix) {
++      Ok(found) => {
++         let rule = found.rule;
++         let _ = FENCE.set(found);
++         // SAFETY: the locator read the return slot, the text and its length
++         // from the code. The fourth word goes on as it came.
++         if let Some(orig) = unsafe {
++            crate::hook_sret::<RuleFn>(
++               image,
++               rule,
++               rule_detour as *const () as usize,
++               "code blocks: rule",
++            )
++         } {
++            let _ = RULE.set(orig);
++            log::info!("code blocks: hooked {rule:#x}");
++         }
++      },
++      Err(err) => log::warn!("code blocks: {err}, the line under them stays"),
++   }
++}
++
+ thread_local! {
+    static UNCOUNTED: Cell<bool> = const { Cell::new(false) };
+ }
+@@ -17,6 +107,66 @@ pub fn uncounted<T>(say: impl FnOnce() -> T) -> T {
+    said
+ }
+ 
++pub fn times_ready() -> bool {
++   WORDS.get().is_some() && NEXT.get().is_some()
++}
++
++pub fn fence_ready() -> bool {
++   RULE.get().is_some()
++}
++
++pub fn set(whole: bool, no_gap: bool) {
++   let times = WHOLE.swap(whole, Ordering::AcqRel) != whole;
++   let gaps = NO_GAP.swap(no_gap, Ordering::AcqRel) != no_gap;
++   if times || gaps {
++      TOLD.forget();
++      invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++fn whole(seconds: f64, short: bool) -> (usize, Option<f64>) {
++   let limit = if short { 60.0 } else { 45.0 };
++   let count = seconds.floor();
++   if !short && count <= 44.0 {
++      return (0, None);
++   }
++   if count < limit {
++      return (0, Some(count));
++   }
++   let days = seconds / 86_400.0;
++   let months = days * 4_800.0 / 146_097.0;
++   [
++      (1, seconds / 60.0, limit),
++      (2, seconds / 3_600.0, 22.0),
++      (3, days, 26.0),
++      (4, months, 11.0),
++      (5, months / 12.0, f64::INFINITY),
++   ]
++   .into_iter()
++   .map(|(unit, count, most)| (unit, count.floor(), most))
++   .find(|(_, count, most)| *count <= 1.0 || count < most)
++   .map_or((5, Some(f64::INFINITY)), |(unit, count, _)| {
++      (unit, (count > 1.0).then_some(count))
++   })
++}
++
++#[expect(
++   clippy::cast_possible_truncation,
++   clippy::cast_precision_loss,
++   clippy::cast_sign_loss,
++   reason = "ages are far below 2^52 seconds, and a cast stops at the ends"
++)]
++fn next_change(age: u64, short: bool) -> u64 {
++   let seconds = age as f64;
++   let at = match whole(seconds, short) {
++      (0, None) => 45.0,
++      (unit, None) => 2.0 * UNITS[unit],
++      (unit, Some(_)) => ((seconds / UNITS[unit]).floor() + 1.0) * UNITS[unit],
++   };
++   (at.ceil() as u64).max(age.saturating_add(1))
++}
++
++unsafe extern "C" fn words_detour(out: *mut Words, seconds: f64, short: u8) -> *mut Words {
+    if UNCOUNTED.get() && !out.is_null() {
+       // SAFETY: as below.
+       unsafe {
+@@ -28,6 +178,107 @@ pub fn uncounted<T>(say: impl FnOnce() -> T) -> T {
+       }
+       return out;
+    }
++   if !WHOLE.load(Ordering::Acquire) || out.is_null() || !seconds.is_finite() {
++      return unsafe { WORDS.wait()(out, seconds, short) };
++   }
++   let (unit, count) = whole(seconds, short != 0);
++   // SAFETY: `out` is the caller's slot for the three words.
++   unsafe {
++      out.write(Words {
++         unit:    unit as u64,
++         counted: u64::from(count.is_some()),
++         count:   count.unwrap_or(0.0),
++      });
++   }
++   if TOLD.first(WORDED) {
++      log::info!("relative times: counted a time in whole units");
++   }
++   out
++}
++
++unsafe extern "C" fn next_detour(age: u64, short: u8) -> u64 {
++   if WHOLE.load(Ordering::Acquire) {
++      next_change(age, short != 0)
++   } else {
++      unsafe { NEXT.wait()(age, short) }
++   }
++}
++
++unsafe extern "C" fn rule_detour(
++   out: *mut u8,
++   text: *const u8,
++   len: usize,
++   state: usize,
++) -> *mut u8 {
++   let node = unsafe { RULE.wait()(out, text, len, state) };
++   if NO_GAP.load(Ordering::Acquire)
++      && !out.is_null()
++      && !text.is_null()
++      && let Some(found) = FENCE.get()
++      // SAFETY: the rule just wrote the node, whose fields the locator read, and
++      // borrows `len` bytes of text.
++      && unsafe { take_break(found, out, text, len) }
++      && TOLD.first(JOINED)
++   {
++      log::info!("code blocks: took the line break under one");
++   }
++   node
++}
++
++/// # Safety
++///
++/// `node` is a node the rule wrote, `text` holds `len` bytes.
++const unsafe fn take_break(found: &CodeFence, node: *mut u8, text: *const u8, len: usize) -> bool {
++   if unsafe { node.read() } != found.tag {
++      return false;
++   }
++   let end = unsafe { node.add(found.took).cast::<usize>().read_unaligned() };
++   let on = end < len && unsafe { text.add(end).read() } == b'\n';
++   if on {
++      unsafe {
++         node
++            .add(found.took)
++            .cast::<usize>()
++            .write_unaligned(end + 1);
++      }
++   }
++   on
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const DAY: f64 = 86_400.0;
++
++   #[test]
++   fn a_time_counts_whole_units() {
++      for (seconds, words) in [
++         (44.9, (0, None)),
++         (45.0, (1, None)),
++         (119.0, (1, None)),
++         (120.0, (1, Some(2.0))),
++         (44.9 * 60.0, (1, Some(44.0))),
++         (45.0 * 60.0, (2, None)),
++         (1.9 * 3_600.0, (2, None)),
++         (21.9 * 3_600.0, (2, Some(21.0))),
++         (22.0 * 3_600.0, (3, None)),
++         (1.9 * DAY, (3, None)),
++         (25.9 * DAY, (3, Some(25.0))),
++         (26.0 * DAY, (4, None)),
++         (62.0 * DAY, (4, Some(2.0))),
++         (340.0 * DAY, (5, None)),
++         (7.6 * 365.2425 * DAY, (5, Some(7.0))),
++      ] {
++         assert_eq!(whole(seconds, false), words, "{seconds}");
++      }
++      assert_eq!(whole(10.9, true), (0, Some(10.0)));
++      assert_eq!(whole(59.9, true), (0, Some(59.0)));
++      assert_eq!(whole(60.0, true), (1, None));
++      assert_eq!(whole(50.0 * 60.0, true), (1, Some(50.0)));
++   }
++
++   #[test]
+    fn a_single_second_is_not_counted() {
+       let mut words = Words {
+          unit:    9,
+@@ -44,3 +295,43 @@ pub fn uncounted<T>(say: impl FnOnce() -> T) -> T {
+    }
+ 
+    #[test]
++   fn the_words_stay_until_the_age_they_are_said_to_change_at() {
++      for short in [false, true] {
++         let mut age = 0_u64;
++         while age < 40_000_000 {
++            let next = next_change(age, short);
++            assert!(next > age);
++            let words = |age: u64| whole(f64::from(u32::try_from(age).unwrap()), short);
++            assert_eq!(words(next - 1), words(age), "{age} to {next}");
++            assert!(
++               words(next) != words(age) || words(next + 1) != words(age),
++               "{age} to {next}"
++            );
++            age = next;
++         }
++      }
++   }
++
++   #[test]
++   fn a_code_block_takes_one_line_break() {
++      let found = CodeFence {
++         rule: 0,
++         tag:  0x0C,
++         took: 0x58,
++      };
++      let taken = |tag: u8, text: &str, took: usize| {
++         let mut node = [0_u8; 0x60];
++         node[0] = tag;
++         node[0x58..].copy_from_slice(&took.to_ne_bytes());
++         let on = unsafe { take_break(&found, node.as_mut_ptr(), text.as_ptr(), text.len()) };
++         let after = usize::from_ne_bytes(node[0x58..].try_into().unwrap());
++         assert_eq!(on, after != took);
++         after
++      };
++      assert_eq!(taken(0x0C, "```a```\nb", 7), 8);
++      assert_eq!(taken(0x0C, "```a```\n\nb", 7), 8);
++      assert_eq!(taken(0x0C, "```a```b", 7), 7);
++      assert_eq!(taken(0x0C, "```a```", 7), 7);
++      assert_eq!(taken(0xFF, "```a```\nb", 7), 7);
++   }
++}
+diff --git a/crates/runtime/src/favorites.rs b/crates/runtime/src/favorites.rs
+index 6e331c3c..7fdc21b0 100644
+--- a/crates/runtime/src/favorites.rs
++++ b/crates/runtime/src/favorites.rs
+@@ -1,3 +1,5 @@
++use std::path::Path;
++
+ use base64::{
+    Engine,
+    engine::general_purpose::STANDARD,
+@@ -45,8 +47,16 @@ pub fn favorite_gifs() -> Result<Vec<FavoriteGif>, FavoritesError> {
+    Ok(gifs)
+ }
+ 
++#[must_use]
++pub fn favorite_emojis() -> Option<Vec<String>> {
++   decode_favorite_emojis(&frecency()?)
++}
++
+ fn cached() -> Option<Vec<FavoriteGif>> {
+-   decode_favorite_gifs(frecency).filter(|gifs| !gifs.is_empty())
++   decode_favorite_gifs(&frecency()?).filter(|gifs| !gifs.is_empty())
++}
++
++fn frecency() -> Option<Vec<u8>> {
+    settings_proto(&crate::state()?.files_dir(), "settings.frecency")
+ }
+ 
+@@ -61,7 +71,15 @@ pub(crate) fn settings_proto(files: &Path, key: &str) -> Option<Vec<u8>> {
+    }
+ }
+ 
++pub fn fetched_emojis() -> Result<Vec<String>, FavoritesError> {
++   decode_favorite_emojis(&fetched_settings()?).ok_or(FavoritesError::Unreadable)
++}
++
+ fn fetched() -> Result<Vec<FavoriteGif>, FavoritesError> {
++   decode_favorite_gifs(&fetched_settings()?).ok_or(FavoritesError::Unreadable)
++}
++
++fn fetched_settings() -> Result<Vec<u8>, FavoritesError> {
+    let platform = crate::platform().ok_or(FavoritesError::NoSession)?;
+    let response = platform
+       .discord("GET", "/users/@me/settings-proto/2", Vec::new(), Vec::new())
+@@ -77,10 +95,9 @@ fn fetched() -> Result<Vec<FavoriteGif>, FavoritesError> {
+    }
+    let settings: Settings =
+       serde_json::from_slice(&response.body).map_err(|_| FavoritesError::Unreadable)?;
+-   let frecency = STANDARD
++   STANDARD
+       .decode(settings.settings)
+-      .map_err(|_| FavoritesError::Unreadable)?;
+-   decode_favorite_gifs(&frecency).ok_or(FavoritesError::Unreadable)
++      .map_err(|_| FavoritesError::Unreadable)
+ }
+ 
+ /// One field of a protobuf message, by its wire type.
+@@ -132,6 +149,21 @@ pub(crate) fn fields(mut bytes: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
+    Some(out)
+ }
+ 
++fn decode_favorite_emojis(frecency: &[u8]) -> Option<Vec<String>> {
++   let mut emojis = Vec::new();
++   for (number, field) in fields(frecency)? {
++      let (5, Field::Bytes(favorites)) = (number, field) else {
++         continue;
++      };
++      for (number, field) in fields(favorites)? {
++         if let (1, Field::Bytes(emoji)) = (number, field) {
++            emojis.push(String::from_utf8(emoji.to_vec()).ok()?);
++         }
++      }
++   }
++   Some(emojis)
++}
++
+ /// `FrecencyUserSettings.favorite_gifs` (2), a `FavoriteGIFs` whose `gifs` (1)
+ /// map each URL to a `FavoriteGIF { format = 1, src = 2, width = 3,
+ /// height = 4, order = 5 }`.
+@@ -175,3 +207,17 @@ fn decode_favorite_gifs(frecency: &[u8]) -> Option<Vec<FavoriteGif>> {
+    }
+    Some(gifs)
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn favorite_emoji_are_read_past_the_other_settings() {
++      let settings = b"\x0a\x02\x08\x02\x2a\x17\x0a\x03joy\x0a\x101234567890123456\x32\x00";
++      let read = decode_favorite_emojis(settings);
++      assert_eq!(read, Some(vec!["joy".to_owned(), "1234567890123456".to_owned()]));
++      assert_eq!(decode_favorite_emojis(b"\x32\x00"), Some(Vec::new()));
++      assert_eq!(decode_favorite_emojis(b"\x2a\x18\x0a"), None);
++   }
++}
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index f7eeab21..84d1e4fb 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -771,7 +771,9 @@ impl FromStr for Tweak {
+             if let Some(set) = name.strip_prefix(EMOJI_SET) {
+                return set.parse().map(Self::EmojiSet).map_err(drop);
+             }
++            if let Some(theme) = name.strip_prefix(CODE_THEME) {
+                return theme.parse().map(Self::CodeTheme);
++            }
+             if let Some(formats) = name.strip_prefix(MESSAGE_TIMES) {
+                return crate::moment::Formats::read(formats)
+                   .map(crate::moment::keep)
+diff --git a/crates/runtime/src/wasm/endpoint.rs b/crates/runtime/src/wasm/endpoint.rs
+index 5fdb9ec0..09314312 100644
+--- a/crates/runtime/src/wasm/endpoint.rs
++++ b/crates/runtime/src/wasm/endpoint.rs
+@@ -25,6 +25,7 @@ enum Known {
+    Badges,
+    Relationships,
+    Reaction,
++   Reactors,
+ }
+ 
+ impl Known {
+@@ -40,6 +41,7 @@ impl Known {
+          Self::Badges => "badges",
+          Self::Relationships => "relationships",
+          Self::Reaction => "reaction",
++         Self::Reactors => "reactors",
+       }
+    }
+ }
+@@ -59,6 +61,7 @@ impl FromStr for Known {
+          Self::Badges,
+          Self::Relationships,
+          Self::Reaction,
++         Self::Reactors,
+       ]
+       .into_iter()
+       .find(|known| known.name() == name)
+@@ -101,6 +104,12 @@ impl Parts {
+                ..Self::channel(id(channel))
+             })
+          },
++         ["channels", channel, "messages", message, "reactions", _] => {
++            (Known::Reactors, Self {
++               message: id(message),
++               ..Self::channel(id(channel))
++            })
++         },
+          ["channels", channel, "attachments"] => {
+             (Known::Attachments, Self::channel(id(channel)))
+          },
+@@ -200,7 +209,7 @@ pub fn filter(method: Option<&str>, endpoint: &Endpoint) -> Option<RequestFilter
+          let known = name.parse::<Known>().ok()?;
+          let (prefix, suffix) = match known {
+             Known::Messages => ("/channels/", Some("/messages")),
+-            Known::Message | Known::Pins => ("/channels/", None),
++            Known::Message | Known::Pins | Known::Reactors => ("/channels/", None),
+             Known::Search => ("/", None),
+             Known::Attachments => ("/channels/", Some("/attachments")),
+             Known::Typing => ("/channels/", Some("/typing")),
+@@ -216,6 +225,10 @@ pub fn filter(method: Option<&str>, endpoint: &Endpoint) -> Option<RequestFilter
+       method:        method.map(str::to_owned),
+       path_prefix:   Some(prefix.to_owned()),
+       path_suffix:   suffix.map(str::to_owned),
+-      path_includes: (known == Some(Known::Search)).then(|| "/messages/search".to_owned()),
++      path_includes: match known {
++         Some(Known::Search) => Some("/messages/search".to_owned()),
++         Some(Known::Reactors) => Some("/reactions/".to_owned()),
++         _ => None,
++      },
+    })
+ }
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index 439f34c5..91891afd 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -15,4 +15,6 @@
+       ("ID", 0x10),
+    ]),
+       ("clients.rs", &["PROBE_SIGHTINGS", "STORE_DATA"]),
++      ("emoji_order.rs", &["ALL"]),
++      ("folder_column.rs", &["VEC_LEN"]),
+       ("gpui/emoji_field.rs", &["ID_DIGITS"]),
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 26348e1c..0daa63c5 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -153,6 +153,8 @@ pub mod rail;
+ #[cfg(desktop_locators)]
+ pub mod reactions;
+ #[cfg(desktop_locators)]
++pub mod reading;
++#[cfg(desktop_locators)]
+ pub mod ready;
+ #[cfg(desktop_locators)]
+ pub mod role_colors;
+@@ -2923,6 +2925,20 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "relative time",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = reading::relative_time(ix)?;
++         hookable(ix, found.words)?;
++         hookable(ix, found.next)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "message clock",
+       families: DESKTOP,
+@@ -2945,6 +2961,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "code block rule",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = reading::code_fence(ix)?;
++         hookable(ix, found.rule)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "emoji loader",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/autocomplete.rs b/crates/sigs/src/locate/autocomplete.rs
+index ce0bdbb7..8610cfb7 100644
+--- a/crates/sigs/src/locate/autocomplete.rs
++++ b/crates/sigs/src/locate/autocomplete.rs
+@@ -193,6 +193,81 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
+    })
+ }
+ 
++pub fn emoji_rank(ix: &Index<'_>, found: &Autocomplete) -> Found<usize> {
++   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++      return Err("the emoji ranking is only located on Windows".to_owned());
++   }
++   let callees = ix
++      .source("client/src/ops/autocomplete.rs")
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<BTreeSet<_>>();
++   only(
++      callees
++         .into_iter()
++         .filter_map(|at| rank_call(ix, &ix.func(at).ok()?, found.item_size))
++         .collect(),
++      "emoji ranking call",
++   )
++}
++
++fn rank_call(ix: &Index<'_>, func: &Func<'_>, item_size: usize) -> Option<usize> {
++   const LIMIT_SLOT: u64 = 0x28;
++   const WORDS: usize = 8;
++   let steps = func.steps();
++   let code = steps
++      .iter()
++      .map(|step| super::rows::decode(ix, step))
++      .collect::<Option<Vec<_>>>()?;
++   let holding = |limit: u64| {
++      code
++         .iter()
++         .filter(|ins| {
++            ins.mnemonic() == Mnemonic::Mov
++               && ins.op0_kind() == OpKind::Register
++               && ins.try_immediate(1).is_ok_and(|value| value == limit)
++         })
++         .map(|ins| ins.op0_register().full_register())
++         .collect::<Vec<_>>()
++   };
++   let (few, many) = (holding(10), holding(50));
++   let limit = code.iter().find_map(|ins| {
++      let (into, from) = (
++         ins.op0_register().full_register(),
++         ins.op1_register().full_register(),
++      );
++      (matches!(ins.mnemonic(), Mnemonic::Cmove | Mnemonic::Cmovne)
++         && (few.contains(&into) && many.contains(&from)
++            || many.contains(&into) && few.contains(&from)))
++      .then_some(into)
++   })?;
++   let passed = code.iter().position(|ins| {
++      ins.mnemonic() == Mnemonic::Mov
++         && ins.op0_kind() == OpKind::Memory
++         && ins.memory_base() == Register::RSP
++         && ins.memory_index() == Register::None
++         && ins.memory_displacement64() == LIMIT_SLOT
++         && ins.op1_kind() == OpKind::Register
++         && ins.op1_register() == limit
++   })?;
++   let call = passed
++      + steps[passed..]
++         .iter()
++         .position(|step| matches!(step.op, Op::Call(_)))?;
++   let Op::Call(target) = steps[call].op else {
++      return None;
++   };
++   let cuts = code[call..].iter().any(|ins| {
++      ins.mnemonic() == Mnemonic::Imul
++         && ins.op_count() == 3
++         && usize::try_from(ins.immediate(2)).is_ok_and(|size| size == item_size)
++   });
++   (cuts
++      && crate::locate::stack_arity(ix, &ix.func(target).ok()?) == Some(WORDS)
++      && super::rows::hookable(ix, &steps[call]))
++   .then_some(steps[call].at)
++}
++
+ fn builder<'a>(ix: &'a Index<'a>) -> Found<Func<'a>> {
+    let candidates = ix
+       .source("autocomplete_query.rs")
+diff --git a/crates/sigs/src/locate/reading.rs b/crates/sigs/src/locate/reading.rs
+new file mode 100644
+index 00000000..e894cb61
+--- /dev/null
++++ b/crates/sigs/src/locate/reading.rs
+@@ -0,0 +1,193 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   callee,
++   insns,
++   naming,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const RELATIVE: &str = r"intl/src\relative.rs";
++const WORDING: [f64; 10] = [
++   44.0, 45.0, 60.0, 3_600.0, 86_400.0, 4_800.0, 146_097.0, 12.0, 22.0, 26.0,
++];
++const MONTHS: f64 = 11.0;
++pub const UNITS: [f64; 6] = [1.0, 60.0, 3_600.0, 86_400.0, 2_629_746.0, 31_556_952.0];
++const HALVES: [f64; 3] = [0.5, 1.5, 44.5];
++
++const PARSER: &str = r"crates/markup/src\parser.rs";
++const FENCE: &[u8] = b"```";
++const FENCE_LEN: i64 = 0x20;
++const NODE_MOST: u64 = 0x200;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct RelativeTime {
++   pub words: usize,
++   pub next:  usize,
++}
++
++pub fn relative_time(ix: &Index<'_>) -> Found<RelativeTime> {
++   let pairs = ix
++      .source(RELATIVE)
++      .iter()
++      .filter_map(|next| {
++         let body = insns(ix, next);
++         let words = ix.func(body.iter().find_map(callee)?).ok()?;
++         (units(ix, &body) && has(ix, &body, &HALVES) && counts(ix, &words))
++            .then_some((words.start, next.start))
++      })
++      .collect::<Vec<_>>();
++   let (words, next) = crate::only(pairs, "relative time words")?;
++   Ok(RelativeTime { words, next })
++}
++
++fn counts(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   let body = insns(ix, func);
++   let writes = body
++      .iter()
++      .filter(|insn| {
++         insn.op0_kind() == OpKind::Memory
++            && !matches!(insn.memory_base(), Register::RSP | Register::RBP)
++            && matches!(
++               insn.mnemonic(),
++               Mnemonic::Mov | Mnemonic::Movsd | Mnemonic::Movupd | Mnemonic::Movups
++            )
++      })
++      .map(Instruction::memory_displacement64)
++      .collect::<Vec<u64>>();
++   has(ix, &body, &WORDING)
++      && has(ix, &body, &[MONTHS])
++      && [0, 8, 16].iter().all(|at| writes.contains(at))
++      && writes.iter().all(|at| *at <= 16)
++}
++
++fn has(ix: &Index<'_>, body: &[Instruction], wanted: &[f64]) -> bool {
++   let read = body
++      .iter()
++      .filter(|insn| insn.is_ip_rel_memory_operand())
++      .filter_map(|insn| double(ix, usize::try_from(insn.ip_rel_memory_address()).ok()?))
++      .collect::<Vec<u64>>();
++   wanted.iter().all(|value| read.contains(&value.to_bits()))
++}
++
++fn units(ix: &Index<'_>, body: &[Instruction]) -> bool {
++   body
++      .iter()
++      .filter(|insn| insn.mnemonic() == Mnemonic::Lea && insn.is_ip_rel_memory_operand())
++      .filter_map(|insn| usize::try_from(insn.ip_rel_memory_address()).ok())
++      .any(|table| {
++         UNITS
++            .iter()
++            .enumerate()
++            .all(|(index, unit)| double(ix, table + index * 8) == Some(unit.to_bits()))
++      })
++}
++
++fn double(ix: &Index<'_>, at: usize) -> Option<u64> {
++   Some(u64::from_le_bytes(ix.image.read(at, 8)?.try_into().ok()?))
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub struct CodeFence {
++   pub rule: usize,
++   pub tag:  u8,
++   pub took: usize,
++}
++
++pub fn code_fence(ix: &Index<'_>) -> Found<CodeFence> {
++   let parser = ix.source(PARSER);
++   let fences = naming(ix, FENCE).filter(|fence| {
++      fence
++         .callers()
++         .iter()
++         .any(|rule| is_rule(rule) && parser.iter().any(|known| known.start == rule.start))
++   });
++   let mut found = Vec::new();
++   for fence in fences.iter() {
++      for rule in fence.callers().iter() {
++         if is_rule(rule) && !parser.iter().any(|known| known.start == rule.start) {
++            found.extend(block(ix, rule, fence.start));
++         }
++      }
++   }
++   crate::only(found, "code block rule")
++}
++
++fn is_rule(func: &Func<'_>) -> bool {
++   func.callers().iter().next().is_none()
++}
++
++fn block(ix: &Index<'_>, rule: &Func<'_>, fence: usize) -> Option<CodeFence> {
++   let body = insns(ix, rule);
++   let call = body.iter().position(|insn| callee(insn) == Some(fence))?;
++   let mut asked = body[..call].iter().rev();
++   let slot = asked
++      .find(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == Register::RCX)
++      .filter(|insn| insn.memory_base() == Register::RBP)?
++      .memory_displacement64();
++   if body[..call].iter().any(|insn| {
++      insn.op0_kind() == OpKind::Register
++         && [Register::RDX, Register::R8].contains(&insn.op0_register().full_register())
++   }) {
++      return None;
++   }
++   let node = body[..call]
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_register() == Register::RCX
++      })?
++      .op0_register();
++   let len = slot.wrapping_add_signed(FENCE_LEN);
++   let taken = body[call..]
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == Register::RBP
++            && insn.memory_displacement64() == len
++      })?
++      .op0_register();
++   let into_node = |insn: &&Instruction| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == node
++         && insn.memory_index() == Register::None
++   };
++   let tags = body[call..]
++      .iter()
++      .filter(into_node)
++      .filter(|insn| insn.op1_kind() == OpKind::Immediate8 && insn.memory_displacement64() == 0)
++      .map(Instruction::immediate8)
++      .filter(|tag| *tag != u8::MAX)
++      .collect::<Vec<u8>>();
++   let took = body[call..]
++      .iter()
++      .filter(into_node)
++      .filter(|insn| insn.op1_kind() == OpKind::Register && insn.op1_register() == taken)
++      .map(Instruction::memory_displacement64)
++      .collect::<Vec<u64>>();
++   let (&[tag], &[took]) = (tags.as_slice(), took.as_slice()) else {
++      return None;
++   };
++   (took < NODE_MOST).then_some(CodeFence {
++      rule: rule.start,
++      tag,
++      took: usize::try_from(took).ok()?,
++   })
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index c590cce4..3f8d2e32 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -475,6 +475,9 @@ pub static GIF_ITEM: Locator<GifItem> =
+ pub static AUTOCOMPLETE: Locator<Autocomplete> = Locator::new("autocomplete::autocomplete", |ix| {
+    autocomplete::autocomplete(ix)
+ });
++pub static EMOJI_RANK: Locator<usize> = Locator::new("autocomplete::emoji_rank", |ix| {
++   autocomplete::emoji_rank(ix, &AUTOCOMPLETE.get(ix)?)
++});
+ pub static PENDING_COUNTS: Locator<PendingCounts> =
+    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
+ pub static UNREAD_BADGE: Locator<locate::CodePatch> = Locator::new("badge::unread_badge", |ix| {
+@@ -1079,6 +1082,10 @@ pub static REPLY_BAR: Locator<locate::links::ReplyBar> =
+    Locator::new("links::reply_bar", |ix| locate::links::reply_bar(ix));
+ pub static LINK_PIECE: Locator<locate::links::LinkPiece> =
+    Locator::new("links::link_piece", |ix| locate::links::link_piece(ix));
++pub static RELATIVE_TIME: Locator<locate::reading::RelativeTime> =
++   Locator::new("reading::relative_time", |ix| {
++      locate::reading::relative_time(ix)
++   });
+ pub static MESSAGE_CLOCK: Locator<locate::message_clock::MessageClock> =
+    Locator::new("message_clock::message_clock", |ix| {
+       locate::message_clock::message_clock(ix)
+@@ -1091,6 +1098,8 @@ pub static MEDIA_BLUR: Locator<locate::media_blur::MediaBlur> =
+    Locator::new("media_blur::media_blur", |ix| locate::media_blur::media_blur(ix));
+ pub static CODE_BLOCK: Locator<locate::code_block::CodeBlock> =
+    Locator::new("code_block::code_block", |ix| locate::code_block::code_block(ix));
++pub static CODE_FENCE: Locator<locate::reading::CodeFence> =
++   Locator::new("reading::code_fence", |ix| locate::reading::code_fence(ix));
+ 
+ static ALL: &[&dyn Prefetch] = &[
+    &PLUGIN_REQUESTS,
+@@ -1167,10 +1176,14 @@ static ALL: &[&dyn Prefetch] = &[
+    &LINK_PIECE,
+    #[cfg(windows)]
+    &TYPING_LINE,
++   &RELATIVE_TIME,
++   #[cfg(windows)]
+    &MESSAGE_CLOCK,
+    #[cfg(windows)]
+    &TYPED_COUNT,
+    #[cfg(windows)]
++   &CODE_FENCE,
++   #[cfg(windows)]
+    &CODE_BLOCK,
+    #[cfg(windows)]
+    &MEDIA_BLUR,
+@@ -1251,6 +1264,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &GIF_ITEM,
+    #[cfg(x86_desktop)]
+    &AUTOCOMPLETE,
++   #[cfg(windows)]
++   &EMOJI_RANK,
+    &PENDING_COUNTS,
+    &UNREAD_BADGE,
+    &ACCOUNT_BADGES,
+diff --git a/crates/sigs/src/supported.rs b/crates/sigs/src/supported.rs
+index a7fad40d..3047350f 100644
+--- a/crates/sigs/src/supported.rs
++++ b/crates/sigs/src/supported.rs
+@@ -142,6 +142,7 @@ mod tests {
+       ]);
+    }
+ 
++      for name in ["relative time", "code block rule"] {
+    #[cfg(feature = "file")]
+    #[test]
+    fn check_file_reports_an_unreadable_file() {

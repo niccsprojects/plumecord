@@ -5,6 +5,7 @@ use crate::sunbird::plugin::discord::{RequestError, Response, get};
 use crate::sunbird::plugin::entities::Message;
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
+use crate::sunbird::plugin::stores::sql;
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
@@ -18,6 +19,13 @@ const ALSO_IN: &str = "channel-action";
 const TOP: &str = "Jump To Top";
 const FIRST: &str = "Jump To First Message";
 const LAST: &str = "Jump To Last Message";
+
+const POST_OF: &str = "SELECT 1 FROM channels c \
+    JOIN channels f ON f.k = substr(c.k, 1, 20) || ':' || ?2 \
+    WHERE c.k LIKE '%:' || ?1 \
+    AND json_extract(CAST(c.v AS TEXT), '$.type') BETWEEN 10 AND 12 \
+    AND CAST(json_extract(CAST(c.v AS TEXT), '$.parent_id') AS INTEGER) = CAST(?2 AS INTEGER) \
+    AND json_extract(CAST(f.v AS TEXT), '$.type') IN (15, 16) LIMIT 1";
 
 const NO_HEADER: &str = "The bar over the chat was not found in this Discord version";
 const NO_LINKS: &str = "This Discord version has no way to jump to a message";
@@ -122,6 +130,17 @@ const fn newest_or_oldest(end: End) -> &'static str {
     }
 }
 
+pub async fn go_from_menu(channel: u64, end: End) {
+    go(open_post(channel).await.unwrap_or(channel), end).await;
+}
+
+async fn open_post(forum: u64) -> Option<u64> {
+    let open = current_place().channel.filter(|open| *open != forum)?;
+    let args = [open, forum].map(|id| format!("{id:020}"));
+    let found = sql(POST_OF.to_owned(), args.to_vec()).await.ok()?;
+    (!found.rows.is_empty()).then_some(open)
+}
+
 pub async fn go(channel: u64, end: End) {
     let path = format!("/channels/{channel}/messages?{}", newest_or_oldest(end));
     let answer = get(path).await;
@@ -189,6 +208,7 @@ fn failed(what: &str, answer: &Result<Response, RequestError>) {
         &format!("jump: no {what} from Discord ({why})"),
     );
     toast(match answer {
+        Ok(Response { status: 400, .. }) => "This channel has no messages to jump to",
         Ok(Response { status: 403, .. }) => "You can't read the messages there",
         Ok(Response { status: 429, .. }) => "That was too fast for Discord, wait a moment",
         _ => "Discord didn't answer, try again",

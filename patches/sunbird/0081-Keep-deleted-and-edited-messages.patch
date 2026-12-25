@@ -1,0 +1,5177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Keep deleted and edited messages
+
+Copyright 2026 nrmu and Plumecord contributors. Licensed under EUPL-1.2. Gray pictures, hiding Discord's hover buttons and the click on (edited) are ported from Sunbird commit 40a3330b by nrmu.
+Copyright 2026 nrmu and Plumecord contributors. Licensed under EUPL-1.2. The folding is ported from Sunbird by nrmu.
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/recorder.rs       |    5 +
+ crates/runtime-desktop/src/accessories.rs   |    4 +
+ crates/runtime-desktop/src/context_menu.rs  | 1386 +++++++++++++++----
+ crates/runtime-desktop/src/edited_mark.rs   |  254 ++++
+ crates/runtime-desktop/src/elements/mod.rs  |    5 +-
+ crates/runtime-desktop/src/gpui.rs          |    3 +
+ crates/runtime-desktop/src/headers.rs       |   83 +-
+ crates/runtime-desktop/src/hover_actions.rs |   95 +-
+ crates/runtime-desktop/src/lib.rs           |   28 +
+ crates/runtime-desktop/src/members.rs       |    4 +
+ crates/runtime-desktop/src/reply_pages.rs   |    6 +
+ crates/runtime-desktop/src/search_menu.rs   |   31 +-
+ crates/runtime-desktop/src/up_arrow.rs      |  102 ++
+ crates/runtime/src/lib.rs                   |    6 +
+ crates/runtime/src/log_files.rs             |  313 +++++
+ crates/runtime/src/platform.rs              |    4 +
+ crates/runtime/src/save.rs                  |   33 +-
+ crates/runtime/src/wasm/decorations.rs      |    9 +
+ crates/sigs/src/locate.rs                   |   58 +
+ crates/sigs/src/locate/chat.rs              |  422 +++++-
+ crates/sigs/src/locate/edited_mark.rs       |   66 +
+ crates/sigs/src/locate/header.rs            |   68 +-
+ crates/sigs/src/locate/hover_bar.rs         |  127 +-
+ crates/sigs/src/locate/menu.rs              |  190 ++-
+ crates/sigs/src/locate/paint.rs             |  195 ++-
+ crates/sigs/src/located.rs                  |   34 +
+ crates/ui-desktop/src/webview.rs            |  181 ++-
+ 27 files changed, 3290 insertions(+), 422 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/edited_mark.rs
+ create mode 100644 crates/runtime-desktop/src/up_arrow.rs
+ create mode 100644 crates/runtime/src/log_files.rs
+ create mode 100644 crates/sigs/src/locate/edited_mark.rs
+
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index a0930d17..63639357 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -1741,6 +1741,11 @@ impl Platform for Recorder {
+       }))
+    }
+ 
++   fn open_path(&self) -> Result<Option<PathBuf>, UiRefusal> {
++      self.asked("open_path".to_owned(), Host::desktop_ui)?;
++      Ok(self.with(|state| state.save_to.clone()))
++   }
++
+    fn saves(&self, _plugin: &str, tag: u32) -> Option<Saving> {
+       self.with(|state| {
+          state.tweaks.iter().rev().find_map(|(_, held)| {
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 0d03dc21..c2a2709a 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -109,6 +109,10 @@ pub enum Header {
+ 
+ /// One rendered plugin message accessory line for Desktop GPUI.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
++#[expect(
++   clippy::struct_excessive_bools,
++   reason = "one per place that draws nothing but itself"
++)]
+ pub struct RenderedAccessory {
+    pub priority:   i32,
+    pub text:       String,
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 94e40971..f857d91c 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -39,12 +39,15 @@ use phoenix_hook::image::Image;
+ use phoenix_runtime::{
+    ChoiceSpec,
+    IconSpec,
++   MenuRow,
+    MenuSide,
+    MenuTarget,
+    RowPlace,
+    WasmAction,
+    WasmTab,
+ };
++#[cfg(windows)]
++use phoenix_sigs::locate::menu::RowPicture;
+ use phoenix_sigs::{
+    layout,
+    locate::menu::{
+@@ -53,10 +56,12 @@ use phoenix_sigs::{
+       ItemStyle,
+       MenuLayout,
+       SubmenuLayout,
++      TargetMenu,
+    },
+ };
+ 
+ use crate::{
++   demand,
+    double_click,
+    gpui::{
+       self,
+@@ -193,6 +198,57 @@ unsafe impl Sync for MenuSymbols {}
+ 
+ static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
+ 
++type DropItemFn = unsafe extern "C" fn(*mut u8);
++static DROP_ITEM: OnceLock<DropItemFn> = OnceLock::new();
++
++#[cfg(windows)]
++const COMMANDS: [&[u8]; 19] = [
++   b"add-reaction",
++   b"apps",
++   b"bookmark",
++   b"delete",
++   b"edit",
++   b"end-poll-early",
++   b"forward",
++   b"guild-official-set",
++   b"guild-official-unset",
++   b"mark-unread",
++   b"pin",
++   b"publish",
++   b"reactions",
++   b"reminder",
++   b"remove-emoji-reactions",
++   b"remove-reactions",
++   b"reply",
++   b"thread",
++   b"unpin",
++];
++#[cfg(windows)]
++const SUBMENU_ID: usize = 0x10;
++
++type ShowMenuFn = unsafe extern "C" fn(
++   sret: *mut c_void,
++   context: usize,
++   id: *const u8,
++   len: usize,
++   rows: *const *mut usize,
++   s1: u64,
++   s2: u64,
++   s3: u64,
++) -> *mut c_void;
++
++const COMPOSER_MENU: &[u8] = b"channel-attach";
++#[cfg(windows)]
++const MESSAGE_MENU: &[u8] = b"message-menu";
++const COMPOSER_AFTER: &str = "create-poll";
++const RC_COUNTS: usize = 2;
++
++static SHOW_ORIG: OnceLock<ShowMenuFn> = OnceLock::new();
++static COMPOSER_ROWS: Mutex<Vec<ActionMeta>> = Mutex::new(Vec::new());
++static COMPOSER_COUNT: AtomicUsize = AtomicUsize::new(0);
++
++static COMPOSER_ROW_VTBL: RcFnVtbl = RcFnVtbl::for_u64(composer_row_callback as *const c_void);
++
+ /// The channel `message` is in, once the message menu was located.
+ ///
+ /// # Safety
+@@ -232,6 +288,7 @@ static DROPDOWN_CLICK_ORIG: OnceLock<DropdownClickFn> = OnceLock::new();
+ #[cfg(x86_desktop)]
+ static DROPDOWN_ROWS: OnceLock<ItemRows> = OnceLock::new();
+ /// The search result menu's original builder and `Message::id`'s offset.
++#[cfg(not(windows))]
+ static SEARCH_MENU: OnceLock<(BuildMenuFn, usize)> = OnceLock::new();
+ /// The id prefix of the rows [`menu_item`] makes, short enough that
+ /// `smol_str` keeps the whole id inline.
+@@ -252,19 +309,39 @@ enum BuilderRows {
+ struct ItemRows {
+    menu:         ItemMenu,
+    label_offset: Option<usize>,
+-   /// Whether every row of Discord's here has an icon. Else none has, and the
+-   /// plugin rows among them draw none either.
+-   icons:        bool,
+ }
+ 
+ thread_local! {
+    /// `(rows_slot, target)` of the menu currently being built. Only the
+    /// matching rows step consumes it so another menu's step cannot steal it.
+    static BUILDING: std::cell::Cell<Option<(usize, Target)>> = const { std::cell::Cell::new(None) };
++   static BARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++   static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++#[cfg(windows)]
++pub fn without_icons<T>(make: impl FnOnce() -> T) -> T {
++   struct Back(bool);
++   impl Drop for Back {
++      fn drop(&mut self) {
++         PLAIN.set(self.0);
++      }
++   }
++   let _back = Back(PLAIN.replace(true));
++   make()
+ }
+ 
+ /// Whether this build hooked the menu for `target`.
+ pub fn supports(target: MenuTarget) -> bool {
++   match target {
++      #[cfg(not(windows))]
++      MenuTarget::Channel => demand::GROUP_MENU.ask(),
++      #[cfg(x86_desktop)]
++      MenuTarget::Guild => demand::SERVER_DROPDOWN.ask(),
++      MenuTarget::Folder => demand::FOLDER_MENU.ask(),
++      MenuTarget::Status => demand::STATUS_MENU.ask(),
++      _ => {},
++   }
+    match target {
+       MenuTarget::Message => MENU_SYMS.get().is_some(),
+       MenuTarget::User => TARGET_ORIG[0].get().is_some(),
+@@ -295,9 +372,13 @@ pub enum Target {
+    User(u64),
+    Channel(u64),
+    Guild(u64),
++   #[cfg(windows)]
++   Role(u64),
+    Folder(u64),
+    /// The menu where you set your status, on your own id.
+    Status(u64),
++   #[cfg(windows)]
++   Talk(u64),
+ }
+ 
+ impl Target {
+@@ -307,8 +388,12 @@ impl Target {
+          Self::User(_) => MenuTarget::User,
+          Self::Channel(_) => MenuTarget::Channel,
+          Self::Guild(_) => MenuTarget::Guild,
++         #[cfg(windows)]
++         Self::Role(_) => MenuTarget::User,
+          Self::Folder(_) => MenuTarget::Folder,
+          Self::Status(_) => MenuTarget::Status,
++         #[cfg(windows)]
++         Self::Talk(_) => MenuTarget::Channel,
+       }
+    }
+ 
+@@ -320,6 +405,8 @@ impl Target {
+          | Self::Guild(id)
+          | Self::Folder(id)
+          | Self::Status(id) => id,
++         #[cfg(windows)]
++         Self::Role(id) | Self::Talk(id) => id,
+       }
+    }
+ 
+@@ -523,6 +610,28 @@ pub fn wasm_added(action: &WasmAction) {
+    merge();
+ }
+ 
++pub fn hold_places(places: Vec<(String, u32, RowPlace)>) {
++   let mut held = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
++   if *held == places {
++      return;
++   }
++   *held = places;
++   drop(held);
++   merge();
++}
++
++fn place_of(action: u64) -> Option<RowPlace> {
++   let tags = TAGS.lock().unwrap_or_else(PoisonError::into_inner);
++   let (_, plugin, tag) = tags.iter().find(|(id, ..)| *id == action)?;
++   PLACES
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .rev()
++      .find(|(owner, held, _)| owner == plugin && held == tag)
++      .map(|(.., place)| *place)
++}
++
+ /// Moves wasm action `action`'s row to `place`.
+ pub fn wasm_placed(action: u64, place: RowPlace) {
+    if let Ok(mut guard) = WASM_ACTIONS.write() {
+@@ -643,12 +752,18 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
+                   Some(actions.iter().find(|meta| meta.id == click.action)?.owner)
+                });
+                let message = match click.target {
+-                  Target::Message { id, channel } => Some((id, channel)),
++                  Target::Message {
++                     id,
++                     channel,
++                     clicked,
++                  } => Some((id, channel, clicked)),
+                   Target::User(_)
+                   | Target::Channel(_)
+                   | Target::Guild(_)
+                   | Target::Folder(_)
+                   | Target::Status(_) => None,
++                  #[cfg(windows)]
++                  Target::Role(_) | Target::Talk(_) => None,
+                };
+                match (owner, message) {
+                   (Some(Owner::Wasm { action, child }), Some((id, channel, clicked))) => {
+@@ -729,14 +844,10 @@ struct ItemIds {
+ }
+ 
+ impl ItemIds {
+-   fn begin(&mut self, target: Target, actions: &[ActionMeta]) {
++   fn begin(&mut self, target: Target) {
+       if self.target != Some(target) {
+          self.target = Some(target);
+          self.tokens.clear();
+-      } else if self.tokens.len() > actions.len() {
+-         self
+-            .tokens
+-            .retain(|id, _| actions.iter().any(|a| a.id == *id));
+       }
+    }
+ 
+@@ -762,15 +873,17 @@ unsafe extern "C" fn menu_action_callback(
+    _window: *mut c_void,
+    _app: *mut c_void,
+ ) {
+-   if data.is_null() {
+-      return;
+-   }
+-   // SAFETY: `data` points to `RcInner::action_id` allocated by `alloc_rc_u64`.
+-   press(unsafe { ptr::read_unaligned(data) });
++   phoenix_runtime::guard!("context_menu::menu_action", (), {
++      if data.is_null() {
++         return;
++      }
++      // SAFETY: `data` points to `RcInner::action_id` allocated by `alloc_rc_u64`.
++      press_token(unsafe { ptr::read_unaligned(data) });
++   })
+ }
+ 
+ /// Runs the plugin action `token` stands for.
+-pub fn press(token: u64) {
++pub fn press_token(token: u64) {
+    let click = CLICKS
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+@@ -1025,6 +1138,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       ..syms
+    };
+    let _ = MENU_SYMS.set(syms);
++   #[cfg(windows)]
++   match crate::located::MENU_ITEM_DROP.get(ix) {
++      Ok(drop) => {
++         // SAFETY: the locator checked that it frees one item by its tag.
++         let _ = DROP_ITEM.set(unsafe { std::mem::transmute::<usize, DropItemFn>(drop) });
++      },
++      Err(err) => log::warn!("desktop context menu: {err}, Discord's own rows stay"),
++   }
+    log::info!(
+       "desktop context menu: hooked MessageContextMenu @ {:#x} (msg +{:#x}, id +{:#x}, ch +{:#x}) \
+        {:x?}",
+@@ -1035,15 +1156,70 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       menu.layout,
+    );
+    install_target_menus(image, ix);
+-   install_status_menu(image, ix);
+-   #[cfg(x86_desktop)]
+-   install_dropdown(image, ix);
++   install_composer_menu(image, ix);
++   #[cfg(not(windows))]
+    install_search_menu(image, ix);
++   #[cfg(windows)]
++   install_right_click(image, ix);
++}
++
++#[cfg(windows)]
++type RightClickFn = unsafe extern "C" fn(*mut RawMenuVec, usize, usize, usize) -> *mut RawMenuVec;
++
++#[cfg(windows)]
++static RIGHT_CLICK: OnceLock<RightClickFn> = OnceLock::new();
++
++#[cfg(windows)]
++fn install_right_click(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let menu = match crate::located::RIGHT_CLICK_MENU.get(ix) {
++      Ok(menu) => menu,
++      Err(err) => {
++         log::warn!("message menu: {err}, deleted messages keep the reactions to pick from");
++         return;
++      },
++   };
++   // SAFETY: the locator checked that its arguments fit in registers.
++   if let Some(orig) = unsafe {
++      crate::hook::<RightClickFn>(
++         image,
++         menu,
++         right_click_detour as *const () as usize,
++         "message menu: right click hook failed",
++      )
++   } {
++      let _ = RIGHT_CLICK.set(orig);
++      log::info!("message menu: hooked the right click @ {menu:#x}");
++   }
++}
++
++#[cfg(windows)]
++unsafe extern "C" fn right_click_detour(
++   out: *mut RawMenuVec,
++   state: usize,
++   app: usize,
++   a3: usize,
++) -> *mut RawMenuVec {
++   const MOST: usize = 256;
++   BARE.set(false);
++   // SAFETY: Discord's own arguments.
++   let built = unsafe { RIGHT_CLICK.wait()(out, state, app, a3) };
++   if BARE.replace(false)
++      && !out.is_null()
++      && let Some(syms) = MENU_SYMS.get()
++   {
++      // SAFETY: `out` is the `Vec<MenuItem>` the builder just filled.
++      let (ptr, len, cap) = unsafe { ((*out).ptr, (*out).len, (*out).cap) };
++      if !ptr.is_null() && len <= cap && cap <= MOST {
++         let _ = std::panic::catch_unwind(|| cut_reactions(syms, out));
++      }
++   }
++   built
+ }
+ 
+ /// Hooks the menu message search results open, which gets the message menu's
+ /// plugin rows. Its rows are the message menu's `MenuItem`s, so the message
+-/// menu's constructors make them.
++/// menu's constructors make them. [`crate::search_menu`] has it on Windows.
++#[cfg(not(windows))]
+ fn install_search_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let menu = match crate::located::SEARCH_RESULT_MENU.get(ix) {
+       Ok(menu) => menu,
+@@ -1073,6 +1249,7 @@ fn install_search_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_
+    }
+ }
+ 
++#[cfg(not(windows))]
+ #[allow(clippy::too_many_arguments)]
+ unsafe extern "C" fn search_menu_detour(
+    sret: *mut RawMenuVec,
+@@ -1136,7 +1313,11 @@ unsafe extern "C" fn build_context_menu_detour(
+ 
+    // Read `message_id` and `channel_id` BEFORE calling `orig_build`, because
+    // `MessageContextMenu` takes `input` by value and drops it before returning.
+-   let wanted = active(MenuTarget::Message) > 0 || double_click::pending();
++   #[cfg(windows)]
++   let bares = phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::MessageToolbar);
++   #[cfg(not(windows))]
++   let bares = false;
++   let wanted = active(MenuTarget::Message) > 0 || double_click::pending() || bares;
+    let (message_id, channel_id) = if wanted && !input.is_null() {
+       // SAFETY: `input` is a live `MessageContextMenuInput`; offsets were
+       // decoded from `MessageContextMenu` and its permission check callee.
+@@ -1177,6 +1358,15 @@ unsafe extern "C" fn build_context_menu_detour(
+          crate::link_open::menu_selection().map(|text| (message_id, text));
+    }
+ 
++   #[cfg(windows)]
++   let bare = bares && !sret.is_null() && crate::accessories::bare_toolbar(message_id);
++   #[cfg(windows)]
++   BARE.set(bare);
++   #[cfg(windows)]
++   if bare {
++      // SAFETY: `sret` is the `Vec<MenuItem>` the builder just filled.
++      unsafe { remove_commands(syms, sret) };
++   }
+    if !sret.is_null()
+       && let Some(press) = double_click::take_press(message_id)
+       && std::panic::catch_unwind(|| press_item(syms, sret, &press.item, press.window, press.app))
+@@ -1196,8 +1386,12 @@ unsafe extern "C" fn build_context_menu_detour(
+    }
+ 
+    let _ = std::panic::catch_unwind(|| {
+-      add_rows(syms, sret, Target::Message {
+-         id:      message_id,
++      #[cfg(windows)]
++      let clicked = crate::clicked::take();
++      #[cfg(not(windows))]
++      let clicked = 0;
++      place_rows(syms, sret, Target::Message {
++         id: message_id,
+          channel: channel_id,
+          clicked,
+       });
+@@ -1205,8 +1399,165 @@ unsafe extern "C" fn build_context_menu_detour(
+    out
+ }
+ 
+-/// Hooks the menus on a person, a channel, a server and a folder, which need
+-/// the message menu's item constructors, so this runs after them.
++#[cfg(windows)]
++pub fn removes_rows() -> bool {
++   DROP_ITEM.get().is_some()
++      && MENU_SYMS
++         .get()
++         .is_some_and(|syms| syms.id_offset.is_some())
++}
++
++#[cfg(windows)]
++static BARED: crate::told::Told = crate::told::Told::new();
++
++/// # Safety
++/// `vec` is a live `Vec<MenuItem>` nothing else borrows.
++#[cfg(windows)]
++unsafe fn remove_commands(syms: &MenuSymbols, vec: *mut RawMenuVec) {
++   // SAFETY: the caller's.
++   unsafe {
++      remove_rows(syms, vec, |items, size, id_at| {
++         let stay = staying(items, size, id_at, syms.separator_tag);
++         if BARED.first(0) {
++            let (kept, all) = (stay.iter().filter(|stays| **stays).count(), stay.len());
++            log::info!("message menu: a deleted message's keeps {kept} of Discord's {all} rows");
++         }
++         stay
++      });
++   }
++}
++
++#[cfg(windows)]
++fn remove_reactions(syms: &MenuSymbols, rc: *mut usize) {
++   if let Some(vec) = rows_in(rc) {
++      cut_reactions(syms, vec);
++   }
++}
++
++#[cfg(windows)]
++fn cut_reactions(syms: &MenuSymbols, vec: *mut RawMenuVec) {
++   // SAFETY: only this menu holds the rows, and it is not drawn yet.
++   unsafe {
++      remove_rows(syms, vec, |items, size, id_at| {
++         let stay = without_reactions(items, size, id_at, syms.separator_tag);
++         if BARED.first(1) {
++            let gone = stay.iter().filter(|stays| !**stays).count();
++            log::info!(
++               "message menu: a deleted message's loses {gone} of {} items, its reactions",
++               stay.len()
++            );
++         }
++         stay
++      });
++   }
++}
++
++#[cfg(windows)]
++const REACTION: &[u8] = b"quick-";
++
++#[cfg(windows)]
++fn without_reactions(
++   items: &[u8],
++   size: usize,
++   id_at: usize,
++   separator: Option<u64>,
++) -> Vec<bool> {
++   let mut started = false;
++   items
++      .chunks_exact(size)
++      .map(|item| {
++         let named = item.get(id_at).copied().is_some_and(|len| {
++            (REACTION.len() + 1..=REACTION.len() + 2).contains(&usize::from(len))
++         });
++         let reaction = named
++            && item
++               .get(id_at + 1..)
++               .is_some_and(|id| id.starts_with(REACTION));
++         let line = separator.is_some_and(|tag| item.starts_with(&tag.to_ne_bytes()));
++         started |= !reaction && !line;
++         started && !reaction
++      })
++      .collect()
++}
++
++/// # Safety
++/// `vec` is a live `Vec<MenuItem>` nothing else borrows.
++#[cfg(windows)]
++unsafe fn remove_rows(
++   syms: &MenuSymbols,
++   vec: *mut RawMenuVec,
++   staying: impl Fn(&[u8], usize, usize) -> Vec<bool>,
++) {
++   let (Some(id_at), Some(drop)) = (syms.id_offset, DROP_ITEM.get()) else {
++      return;
++   };
++   let size = syms.layout.size;
++   // SAFETY: the vector holds `len` items `size` bytes apart. It counts none
++   // while they move, so an item is freed here or by its owner, never by both.
++   // A freed item's place is only written over, by one after it.
++   unsafe {
++      let (items, len) = ((*vec).ptr.cast::<u8>(), (*vec).len);
++      if items.is_null() || len == 0 {
++         return;
++      }
++      let stay = staying(std::slice::from_raw_parts(items, len * size), size, id_at);
++      (*vec).len = 0;
++      let mut kept = 0;
++      for (at, stays) in stay.into_iter().enumerate() {
++         let item = items.add(at * size);
++         if stays {
++            if kept != at {
++               ptr::copy_nonoverlapping(item, items.add(kept * size), size);
++            }
++            kept += 1;
++         } else {
++            drop(item);
++         }
++      }
++      (*vec).len = kept;
++   }
++}
++
++#[cfg(windows)]
++fn staying(
++   items: &[u8],
++   size: usize,
++   id_at: usize,
++   separator: Option<u64>,
++) -> Vec<bool> {
++   let tag = |item: &[u8]| item.first_chunk::<8>().map(|tag| u64::from_le_bytes(*tag));
++   let is_command = |item: &[u8]| {
++      [id_at, id_at + SUBMENU_ID].into_iter().any(|at| {
++         COMMANDS.iter().any(|id| {
++            item.get(at).is_some_and(|&len| usize::from(len) == id.len())
++               && item.get(at + 1..at + 1 + id.len()) == Some(*id)
++         })
++      })
++   };
++   let is_separator = |item: &[u8]| separator.is_some() && tag(item) == separator;
++   let mut stay = Vec::with_capacity(items.len() / size);
++   let mut waiting = None;
++   let mut rows = false;
++   for (at, item) in items.chunks_exact(size).enumerate() {
++      if is_separator(item) {
++         stay.push(false);
++         waiting = rows.then_some(at);
++         continue;
++      }
++      let stays = !is_command(item);
++      if stays {
++         rows = true;
++         if let Some(separator) = waiting.take() {
++            stay[separator] = true;
++         }
++      }
++      stay.push(stays);
++   }
++   stay
++}
++
++/// Hooks the menus on a person, a channel and a server, which need the
++/// message menu's item constructors, so this runs after them.
+ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let menus = match crate::located::TARGET_MENUS.get(ix) {
+       Ok(menus) => menus,
+@@ -1215,11 +1566,11 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
+          return;
+       },
+    };
+-   let folder = menus.folder.as_ref();
+    let menus = [
+       ("person", &menus.user),
+       ("channel", &menus.channel),
+       ("server", &menus.guild),
++      #[cfg(not(windows))]
+       ("group dm", &menus.group_dm),
+    ]
+    .map(|(what, menu)| {
+@@ -1271,50 +1622,85 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
+          hooked_rows.push((step, slot));
+       }
+    }
+-   let builder_detours = [
++   let _ = ROW_STEPS.set(hooked_rows);
++   for (kind, menu) in menus.into_iter().enumerate().take(3) {
++      if let Some((what, menu)) = menu {
++         hook_builder_in_step(image, kind, what, &menu);
++      }
++   }
++}
++
++static ROW_STEPS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
++
++fn hook_builder_in_step(image: &Image<'static>, kind: usize, what: &str, menu: &TargetMenu) {
++   let step = ROW_STEPS
++      .get()
++      .and_then(|steps| steps.iter().find(|&&(step, _)| step == menu.rows));
++   if let Some(&(_, slot)) = step {
++      hook_builder(image, kind, what, menu.build, menu.id_arg, BuilderRows::Step(slot));
++   } else {
++      log::warn!("desktop context menu: no rows on the {what} menu, its step is not hooked");
++   }
++}
++
++fn hook_builder(
++   image: &Image<'static>,
++   kind: usize,
++   what: &str,
++   build: usize,
++   id_arg: usize,
++   rows: BuilderRows,
++) {
++   let detours = [
+       target_detour::<0> as *const () as usize,
+       target_detour::<1> as *const () as usize,
+       target_detour::<2> as *const () as usize,
+       target_detour::<3> as *const () as usize,
+       target_detour::<4> as *const () as usize,
+    ];
+-   let hook = |kind: usize, what: &str, build: usize, id_arg, rows| {
+-      // SAFETY: installed before Discord threads run. The locator checked
+-      // that the builder fits the eight arguments the detour forwards.
+-      if let Some(orig) = unsafe {
+-         crate::hook_sret::<BuildTargetFn>(
+-            image,
+-            build,
+-            builder_detours[kind],
+-            &format!("desktop context menu: {what} menu hook failed"),
+-         )
+-      } {
+-         let _ = TARGET_ORIG[kind].set(Builder {
+-            build: orig,
+-            id_arg,
+-            rows,
+-         });
+-         log::info!("desktop context menu: hooked the {what} menu @ {build:#x}");
+-      }
+-   };
+-   for (kind, menu) in menus.into_iter().enumerate() {
+-      if let Some((what, menu)) = menu
+-         && let Some(&(_, slot)) = hooked_rows.iter().find(|&&(addr, _)| addr == menu.rows)
+-      {
+-         hook(kind, what, menu.build, menu.id_arg, BuilderRows::Step(slot));
+-      }
++   // SAFETY: the locator checked that the builder fits the eight arguments the
++   // detour forwards.
++   if let Some(orig) = unsafe {
++      crate::hook_sret::<BuildTargetFn>(
++         image,
++         build,
++         detours[kind],
++         &format!("desktop context menu: {what} menu hook failed"),
++      )
++   } {
++      let _ = TARGET_ORIG[kind].set(Builder {
++         build: orig,
++         id_arg,
++         rows,
++      });
++      log::info!("desktop context menu: hooked the {what} menu @ {build:#x}");
+    }
+-   if let Ok(Some(menu)) =
+-      folder.inspect_err(|err| log::warn!("desktop context menu: no folder menu: {err}"))
+-      && let Some(rows) = item_rows(image, None, &menu.items)
+-   {
+-      hook(
+-         4,
+-         "folder",
+-         menu.build,
+-         menu.id_arg,
+-         BuilderRows::Returned(rows),
+-      );
++}
++
++#[cfg(not(windows))]
++pub fn install_group_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::TARGET_MENUS.get(ix).and_then(|menus| menus.group_dm) {
++      Ok(menu) => hook_builder_in_step(image, 3, "group dm", &menu),
++      Err(err) => log::warn!("desktop context menu: no rows on the group dm menu: {err}"),
++   }
++}
++
++pub fn install_folder_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::TARGET_MENUS.get(ix).and_then(|menus| menus.folder) {
++      Ok(Some(menu)) => {
++         if let Some(rows) = item_rows(image, None, &menu.items) {
++            hook_builder(
++               image,
++               4,
++               "folder",
++               menu.build,
++               menu.id_arg,
++               BuilderRows::Returned(rows),
++            );
++         }
++      },
++      Ok(None) => {},
++      Err(err) => log::warn!("desktop context menu: no folder menu: {err}"),
+    }
+ }
+ 
+@@ -1341,21 +1727,20 @@ fn item_rows(image: &Image<'static>, slot: Option<usize>, items: &ItemMenu) -> O
+    Some(ItemRows {
+       label_offset: item_label_offset(&menu),
+       menu,
+-      icons: false,
+    })
+ }
+ 
+ /// Hooks the menu under a server's name, which shows the server's rows too. It
+ /// needs the item type of the right-click menu, so this runs after that one.
+ #[cfg(x86_desktop)]
+-fn install_dropdown(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++pub fn install_dropdown(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let Some(rows) = ROWS_ITEMS.iter().find_map(OnceLock::get) else {
+       return;
+    };
+    let dropdown = match crate::located::SERVER_DROPDOWN.get(ix) {
+       Ok(dropdown) => dropdown,
+       Err(err) => {
+-         log::warn!("desktop context menu: {err}, no rows under the server's name");
++         log::info!("desktop context menu: {err}, no rows under the server's name");
+          return;
+       },
+    };
+@@ -1382,7 +1767,6 @@ fn install_dropdown(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>)
+             ..rows.menu
+          },
+          label_offset: rows.label_offset,
+-         icons:        true,
+       });
+       if let Some(items) = crate::hook_sret::<DropdownItemsFn>(
+          image,
+@@ -1403,13 +1787,11 @@ unsafe extern "C" fn dropdown_items_detour(
+    kinds: *const c_void,
+    len: usize,
+ ) -> *mut RawMenuVec {
+-   let (Some(&items), Some(rows)) = (DROPDOWN_ITEMS_ORIG.get(), DROPDOWN_ROWS.get()) else {
+-      return out;
+-   };
++   let (items, rows) = (*DROPDOWN_ITEMS_ORIG.wait(), DROPDOWN_ROWS.wait());
+    // SAFETY: forwards all arguments verbatim to Discord's function.
+    let out = unsafe { items(out, cx, guild, kinds, len) };
+    if active(MenuTarget::Guild) > 0 {
+-      let _ = std::panic::catch_unwind(|| add_rows(rows, out, Target::Guild(guild)));
++      let _ = std::panic::catch_unwind(|| place_rows(rows, out, Target::Guild(guild)));
+    }
+    out
+ }
+@@ -1419,9 +1801,9 @@ unsafe extern "C" fn dropdown_click_detour(handler: *const c_void, id: *const u8
+    // SAFETY: Discord passes the clicked row's id.
+    if let Some(click) = unsafe { item_click(id) } {
+       let _ = ensure_worker().send(click);
+-   } else if let Some(&click) = DROPDOWN_CLICK_ORIG.get() {
++   } else {
+       // SAFETY: forwards all arguments verbatim to Discord's handler.
+-      unsafe { click(handler, id, cx) };
++      unsafe { DROPDOWN_CLICK_ORIG.wait()(handler, id, cx) };
+    }
+ }
+ 
+@@ -1488,9 +1870,7 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
+    s2: u64,
+    s3: u64,
+ ) -> *mut c_void {
+-   let Some(builder) = TARGET_ORIG[KIND].get() else {
+-      return sret;
+-   };
++   let builder = TARGET_ORIG[KIND].wait();
+    let id = match builder.id_arg {
+       1 => a2 as u64,
+       2 => a3 as u64,
+@@ -1502,7 +1882,14 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
+       4 => Target::Folder(id),
+       _ => Target::Guild(id),
+    };
+-   let wanted = active(target.kind()) > 0;
++   #[cfg_attr(not(windows), expect(unused_mut, reason = "only Windows adds to it"))]
++   let mut wanted = active(target.kind()) > 0;
++   #[cfg(windows)]
++   if KIND == 0 {
++      // SAFETY: the arguments of the person menu's builder.
++      unsafe { crate::talk_menus::person_opened([a2 as u64, a3 as u64, s0, s1, s2, s3]) };
++      wanted |= crate::talk_menus::on();
++   }
+    let held = BUILDING.replace(match builder.rows {
+       BuilderRows::Step(slot) if wanted => Some((slot, target)),
+       _ => None,
+@@ -1510,11 +1897,15 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
+    // SAFETY: forwards all arguments verbatim to the original builder.
+    let out = unsafe { (builder.build)(sret, a1, a2, a3, s0, s1, s2, s3) };
+    BUILDING.set(held);
++   #[cfg(windows)]
++   if KIND == 0 {
++      crate::talk_menus::person_built();
++   }
+    if wanted
+       && !sret.is_null()
+       && let BuilderRows::Returned(rows) = &builder.rows
+    {
+-      let _ = std::panic::catch_unwind(|| add_rows(rows, sret.cast(), target));
++      let _ = std::panic::catch_unwind(|| place_rows(rows, sret.cast(), target));
+    }
+    out
+ }
+@@ -1530,7 +1921,7 @@ const STATUS_MENU_ID: &[u8] = b"account-status";
+ 
+ /// Hooks the dropdown the account panel opens to set a status, so plugin
+ /// rows show under Invisible. Its items reach it in an `Rc` only it holds.
+-fn install_status_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++pub fn install_status_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // The builder is located on the Windows and Linux x86-64 builds alone, which
+    // is where `sigscan check` runs its locator.
+    if !crate::X86_CODE || cfg!(target_os = "macos") {
+@@ -1575,9 +1966,7 @@ unsafe extern "C" fn status_menu_detour(
+    items: *mut *mut c_void,
+    cx: usize,
+ ) -> *mut c_void {
+-   let original = *STATUS_ORIG
+-      .get()
+-      .expect("status_menu_detour only runs after STATUS_ORIG is set");
++   let original = *STATUS_ORIG.wait();
+    // The same builder makes the account panel's other dropdowns, like the
+    // account switcher, whose rows would get the status rows too.
+    // SAFETY: `id` and `len` are the menu's id string, which the panel passes
+@@ -1602,7 +1991,7 @@ unsafe extern "C" fn status_menu_detour(
+             return;
+          };
+          // SAFETY: as above; the vec is the `Rc`'s value, ours to grow.
+-         add_rows(syms, unsafe { &raw mut (*rc).value }, Target::Status(me));
++         place_rows(syms, unsafe { &raw mut (*rc).value }, Target::Status(me));
+       });
+    }
+    // SAFETY: forwards every argument to the original builder.
+@@ -1630,10 +2019,17 @@ unsafe extern "C" fn rows_detour<const SLOT: usize>(
+    {
+       BUILDING.set(None);
+       let _ = std::panic::catch_unwind(|| {
+-         if let Some(menu) = ROWS_ITEMS[SLOT].get() {
+-            add_rows(menu, items, target);
+-         } else if let Some(menu) = MENU_SYMS.get() {
+-            add_rows(menu, items, target);
++         let place = |target: Target| {
++            if let Some(menu) = ROWS_ITEMS[SLOT].get() {
++               place_rows(menu, items, target);
++            } else if let Some(menu) = MENU_SYMS.get() {
++               place_rows(menu, items, target);
++            }
++         };
++         place(target);
++         #[cfg(windows)]
++         if matches!(target, Target::User(_)) {
++            crate::talk_menus::add_to_person(place);
+          }
+       });
+    }
+@@ -1684,6 +2080,8 @@ pub fn menu_message(id: u64) -> Option<String> {
+ /// guest on every frame.
+ const ASKED_FRESH: std::time::Duration = std::time::Duration::from_millis(500);
+ 
++const BUSY_FRESH: std::time::Duration = std::time::Duration::from_millis(100);
++
+ /// Hard cap on cached `(action_id, target_id)` entries.
+ const ASKED_MAX: usize = 256;
+ 
+@@ -1749,6 +2147,26 @@ impl<V> MenuCache<V> {
+    }
+ }
+ 
++impl MenuCache<bool> {
++   fn settle(
++      &mut self,
++      epoch: u64,
++      key: (u64, u64),
++      told: Option<bool>,
++      now: std::time::Instant,
++   ) -> bool {
++      let answer = told.unwrap_or_else(|| self.map.get(&key).is_some_and(|(answer, _)| *answer));
++      let asked = if told.is_some() {
++         now
++      } else {
++         now.checked_sub(ASKED_FRESH.saturating_sub(BUSY_FRESH))
++            .unwrap_or(now)
++      };
++      self.insert_if_current(epoch, key, answer, asked);
++      answer
++   }
++}
++
+ /// What a conditional row last answered for the thing a menu is on.
+ static ASKED: LazyLock<Mutex<MenuCache<bool>>> = LazyLock::new(|| Mutex::new(MenuCache::new()));
+ 
+@@ -1761,20 +2179,20 @@ fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> boo
+    let key = (action, target.key());
+    let epoch = {
+       let held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+-      if let Some(&answer) = held.fresh(&key, now) {
++      if let Some(&answer) = held.fresh(&key, std::time::Instant::now()) {
+          return answer;
+       }
+       held.epoch
+    };
+    // The guest call runs without the lock so another menu or worker click does
+    // not wait on it.
+-   let fresh = ask();
+-   let mut held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+-   let Some(answer) = fresh else {
+-      return held.map.get(&key).is_some_and(|(answer, _)| *answer);
+-   };
+-   held.insert_if_current(epoch, key, answer, now);
+-   answer
++   let told = ask();
++   ASKED.lock().unwrap_or_else(PoisonError::into_inner).settle(
++      epoch,
++      key,
++      told,
++      std::time::Instant::now(),
++   )
+ }
+ 
+ /// Whether `action`, a row or a submenu row, shows on `target`'s menu.
+@@ -1823,6 +2241,7 @@ fn drawn_elsewhere(action: &ActionMeta, target: Target) -> bool {
+          || crate::hover_actions::drawn(action).is_some()
+          || crate::hover_actions::right_only(action)
+          || crate::upload_actions::draws(action)
++         || crate::edited_mark::draws(action)
+          || crate::role_menu::draws(action) != matches!(target, Target::Role(_));
+    }
+    #[cfg(windows)]
+@@ -1869,6 +2288,24 @@ fn without_doubles(actions: &mut Vec<ActionMeta>, cut: &[u64]) {
+    actions.retain(|action| !cut.contains(&action.id) || !labels.contains(&action.label));
+ }
+ 
++#[cfg(windows)]
++const DELETES: &str = "quick-delete";
++
++#[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "not const on Windows"))]
++fn deletes_again(action: &ActionMeta, target: Target) -> bool {
++   #[cfg(windows)]
++   if let (Owner::Wasm { action, .. }, Target::Message { id, .. }) = (action.owner, target) {
++      return TAGS
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .iter()
++         .any(|(offered, plugin, _)| *offered == action && plugin == DELETES)
++         && crate::accessories::bare_toolbar(id);
++   }
++   let _ = (action, target);
++   false
++}
++
+ #[cfg(windows)]
+ pub struct HoverRow {
+    pub action: u64,
+@@ -1901,8 +2338,13 @@ pub fn hover_rows(message: u64) -> Vec<HoverRow> {
+       },
+    );
+    held.sort_by(|(_, (one, _)), (_, (other, _))| one.cmp(other));
++   let owners = crate::accessories::bare_toolbar(message)
++      .then(|| phoenix_runtime::wasm_decorators(phoenix_runtime::Decoration::MessageToolbar));
+    held
+       .into_iter()
++      .filter(|(_, ((_, plugin, _), _))| {
++         owners.as_ref().is_none_or(|owners| owners.contains(plugin))
++      })
+       .filter(|(_, ((_, plugin, tag), _))| crate::hover_actions::fits(plugin, *tag))
+       .filter(|(action, _)| is_action_visible(action, hovered_message(message)))
+       .map(|(action, (_, icon))| {
+@@ -1933,11 +2375,32 @@ pub fn press(action: u64, message: u64) {
+    });
+ }
+ 
++#[cfg(windows)]
++pub fn press_registered(action: u64, message: u64) {
++   match row_of(action) {
++      Some(row) => press(row, message),
++      None => log::warn!("message menu: the pressed action has no row"),
++   }
++}
++
++#[cfg(windows)]
++fn row_of(action: u64) -> Option<u64> {
++   ACTIONS
++      .read()
++      .ok()?
++      .iter()
++      .find(|row| {
++         matches!(row.owner, Owner::Wasm { action: id, child: None } if id == action)
++      })
++      .map(|row| row.id)
++}
++
+ /// The actions registered for `target`'s menu, and the top-level ones it
+ /// shows.
+ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
+    let kind = target.kind();
+-   let actions: Vec<ActionMeta> = ACTIONS.read().map_or_else(
++   let cut = cut_from_bar(target);
++   let mut actions: Vec<ActionMeta> = ACTIONS.read().map_or_else(
+       |_| Vec::new(),
+       |guard| {
+          guard
+@@ -1947,10 +2410,12 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
+             .filter(|action| {
+                !target.is_picture() || action.parent.is_some() || goes_by_link(action)
+             })
++            .filter(|action| !deletes_again(action, target))
+             .cloned()
+             .collect()
+       },
+    );
++   without_doubles(&mut actions, &cut);
+    if actions.is_empty() {
+       return (actions, Vec::new());
+    }
+@@ -1964,6 +2429,64 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
+    (actions, visible)
+ }
+ 
++fn goes_by_link(action: &ActionMeta) -> bool {
++   action
++      .place
++      .is_some_and(|place| place.only && place.by == MenuRow::Link)
++}
++
++#[cfg(windows)]
++pub fn add_viewer_rows(vec: &mut RawMenuVec, clicked: u64) {
++   const MOST: usize = 64;
++   if active(MenuTarget::Message) == 0
++      || vec.len == 0
++      || vec.len > vec.cap
++      || vec.cap > MOST
++      || !vec.ptr.addr().is_multiple_of(align_of::<u64>())
++   {
++      return;
++   }
++   add_rows(vec, Target::Message {
++      id: 0,
++      channel: 0,
++      clicked,
++   });
++}
++
++#[cfg(windows)]
++pub fn take_icons(vec: *mut RawMenuVec, picture: RowPicture) -> usize {
++   let Some(syms) = MENU_SYMS.get() else {
++      return 0;
++   };
++   let (size, props) = (syms.layout.size, syms.layout.props);
++   // SAFETY: `vec` is the live `Vec<MenuItem>` a builder just returned.
++   let items = unsafe {
++      if (*vec).ptr.is_null() || (*vec).len > (*vec).cap {
++         return 0;
++      }
++      std::slice::from_raw_parts_mut((*vec).ptr.cast::<u8>(), (*vec).len * size)
++   };
++   bare_rows(items, size, props, syms.layout.action_tag, picture)
++}
++
++#[cfg(windows)]
++fn bare_rows(items: &mut [u8], size: usize, props: usize, tag: u64, picture: RowPicture) -> usize {
++   items
++      .chunks_exact_mut(size)
++      .filter(|item| item.starts_with(&tag.to_ne_bytes()))
++      .filter_map(|item| item.get_mut(props..props + size_of::<u64>()))
++      .filter(|first| **first == picture.icon.to_ne_bytes())
++      .map(|first| first.copy_from_slice(&picture.none.to_ne_bytes()))
++      .count()
++}
++
++#[cfg(windows)]
++pub fn add_rows(vec: *mut RawMenuVec, target: Target) -> usize {
++   MENU_SYMS
++      .get()
++      .map_or(0, |syms| place_rows(syms, vec, target))
++}
++
+ /// One menu item type: how a plugin's rows are made as it, and Discord's read.
+ trait Rows {
+    fn size(&self) -> usize;
+@@ -1972,6 +2495,8 @@ trait Rows {
+    fn separator(&self) -> Option<u64>;
+    /// Where `item`, no separator, holds its label.
+    fn label_at(&self, item: &[u8]) -> Option<usize>;
++   fn id<'a>(&self, item: &'a [u8]) -> Option<&'a [u8]>;
++   fn begin(&self, _target: Target) {}
+    fn item(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem>;
+    /// `action` as a submenu, `None` on a build without one to copy.
+    fn submenu(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem>;
+@@ -2058,6 +2583,14 @@ impl Rows for MenuSymbols {
+       Some(props + self.label_offset?)
+    }
+ 
++   fn id<'a>(&self, item: &'a [u8]) -> Option<&'a [u8]> {
++      let at = self.id_offset?;
++      let len = usize::from(*item.get(at)?);
++      (len < size_of::<Text>())
++         .then(|| item.get(at + 1..at + 1 + len))
++         .flatten()
++   }
++
+    fn item(&self, action: &ActionMeta, target: Target) -> Option<RawMenuItem> {
+       action_item(self, action, target)
+    }
+@@ -2098,13 +2631,24 @@ impl Rows for ItemRows {
+       self.label_offset
+    }
+ 
++   fn id<'a>(&self, _item: &'a [u8]) -> Option<&'a [u8]> {
++      None
++   }
++
++   fn begin(&self, target: Target) {
++      ITEM_IDS
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .begin(target);
++   }
++
+    fn item(&self, action: &ActionMeta, _target: Target) -> Option<RawMenuItem> {
+-      Some(menu_item(self, action))
++      Some(menu_item(&self.menu, action))
+    }
+ 
+    fn submenu(&self, action: &ActionMeta, _target: Target) -> Option<RawMenuItem> {
+       let flag = self.menu.style.submenu?.flag;
+-      let mut row = menu_item(self, action);
++      let mut row = menu_item(&self.menu, action);
+       row.put(flag, true);
+       Some(row)
+    }
+@@ -2113,19 +2657,42 @@ impl Rows for ItemRows {
+ /// Past any label of Discord's.
+ const LABEL_MAX: usize = 256;
+ 
+-/// Adds `target`'s plugin rows to the menu `vec`, each where it asked to be.
+-/// The rest go last, under a separator of their own.
+-fn add_rows(menu: &impl Rows, vec: *mut RawMenuVec, target: Target) {
++/// # Safety
++///
++/// `vec` is the live `Vec` of items `size` bytes apart, which nothing changes
++/// while they are borrowed.
++unsafe fn items<'a>(vec: *const RawMenuVec, size: usize) -> &'a [u8] {
++   // SAFETY: the caller's `Vec`, whose pointer is never null.
++   unsafe { std::slice::from_raw_parts((*vec).ptr.cast::<u8>(), (*vec).len * size) }
++}
++
++/// Adds `target`'s plugin rows to the menu `vec`, each where it asked to be,
++/// and says how many. The rest go last, under a separator of their own.
++fn place_rows(menu: &impl Rows, vec: *mut RawMenuVec, target: Target) -> usize {
+    let (actions, visible) = menu_actions(target);
++   menu.begin(target);
+    if visible.is_empty() {
+       return 0;
+    }
+-   if matches!(target, Target::Guild(_) | Target::Folder(_)) {
+-      ITEM_IDS.lock().unwrap_or_else(PoisonError::into_inner).begin(target, &actions);
+-   }
++   // SAFETY: `vec` is the live `Vec` of the menu's items, and the slice is gone
++   // before the first push.
++   let (has_rows, spots) = {
++      let items = unsafe { items(vec, menu.size()) }
++         .chunks_exact(menu.size())
++         .collect::<Vec<_>>();
++      let spots = visible
++         .iter()
++         .map(|action| home(menu, &items, action, target))
++         .collect::<Vec<_>>();
++      (!items.is_empty(), spots)
++   };
+    let mut placed = Vec::new();
+    let mut rest = Vec::new();
+-   for action in &visible {
++   let mut shown = 0;
++   for (action, home) in visible.iter().zip(spots) {
++      if home == Home::Nowhere {
++         continue;
++      }
+       let mut children = actions
+          .iter()
+          .filter(|child| child.parent == Some(action.id))
+@@ -2148,85 +2715,251 @@ fn add_rows(menu: &impl Rows, vec: *mut RawMenuVec, target: Target) {
+             .filter_map(|child| menu.item(child, target))
+             .collect::<Vec<_>>()
+       };
+-      // SAFETY: `vec` is the live `Vec` of the menu's items, untouched so far.
+-      let items =
+-         unsafe { std::slice::from_raw_parts((*vec).ptr.cast::<u8>(), (*vec).len * menu.size()) };
+-      match action.place.and_then(|place| position(menu, items, place)) {
+-         Some(at) => placed.push((at, rows)),
+-         None => rest.extend(rows),
++      shown += rows.len();
++      match home {
++         Home::At(spot) => placed.push((spot, rows)),
++         _ => rest.extend(rows),
+       }
+    }
+ 
+    let push = menu.pusher();
+    // SAFETY: `vec` is live, and `push` moves one item, which fits `row`.
+    let add = |row: &mut RawMenuItem| unsafe { push.push(vec.cast(), row.as_mut_ptr()) };
+-   // SAFETY: `vec` is live.
+-   let has_rows = unsafe { (*vec).len > 0 };
++   let separator = || {
++      let mut separator = RawMenuItem::zeroed();
++      separator.put(0, menu.separator()?);
++      Some(separator)
++   };
+    if has_rows
+       && !rest.is_empty()
+-      && let Some(tag) = menu.separator()
++      && let Some(mut separator) = separator()
+    {
+-      let mut separator = RawMenuItem::zeroed();
+-      separator.put(0, tag);
+       add(&mut separator);
+    }
+    rest.iter_mut().for_each(add);
+    // From the last place up, so the places before it stay right.
+-   placed.sort_by_key(|(at, _)| *at);
+-   for (at, mut rows) in placed.into_iter().rev() {
++   for (at, mut rows) in gather(placed, separator).into_iter().rev() {
+       for row in rows.iter_mut().rev() {
+          add(row);
+          // SAFETY: the items are plain values `size` bytes apart that Rust
+          // moves by copying, and `at` was in the menu before it grew.
+-         let items = unsafe {
+-            std::slice::from_raw_parts_mut((*vec).ptr.cast::<u8>(), (*vec).len * menu.size())
+-         };
+-         items[at * menu.size()..].rotate_right(menu.size());
++         unsafe { rows_to(menu.size(), vec, (*vec).len.saturating_sub(1), at) };
+       }
+       let text = crate::settings::translated(self.key, self.hash, self.english)
+          .unwrap_or_else(|| self.english.to_owned());
+       texts.insert(self.hash, (text.clone(), std::time::Instant::now()));
+       text
+    }
++   let replaces = |action: &ActionMeta| {
++      action
++         .place
++         .is_some_and(|place| (place.side, place.by) == (MenuSide::Instead, MenuRow::Search))
++   };
++   if visible.iter().any(replaces) {
++      menu.remove(vec, SEARCH_ROW);
++   }
++   shown
++}
++
++#[cfg(windows)]
++static TEXT_ACTIONS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
++
++#[cfg(windows)]
++pub fn hold_text_actions(held: Vec<(String, u32)>) {
++   let mut holding = TEXT_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
++   if *holding == held {
++      return;
++   }
++   *holding = held;
++   drop(holding);
++   merge();
++}
++
++#[cfg(windows)]
++fn is_about_text(action: u64) -> bool {
++   follows_copy_text(action) || place_of(action).is_some_and(|place| place.by == MenuRow::Search)
++}
++
++#[cfg(windows)]
++const fn text_place() -> RowPlace {
++   RowPlace {
++      side: MenuSide::After,
++      by:   MenuRow::Text,
++      only: false,
++   }
++}
++
++#[cfg(windows)]
++pub fn finds_rows() -> bool {
++   MENU_SYMS.get().is_some_and(|syms| syms.id_offset.is_some())
++}
++
++#[cfg(windows)]
++fn follows_copy_text(action: u64) -> bool {
++   let held = TEXT_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
++   !held.is_empty()
++      && TAGS
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .iter()
++         .any(|(id, plugin, tag)| {
++            *id == action && held.iter().any(|(of, held)| of == plugin && held == tag)
++         })
++}
++
++fn row_at(syms: &MenuSymbols, vec: *mut RawMenuVec, id: &[u8]) -> Option<usize> {
++   let size = syms.layout.size;
++   let id_at = syms.id_offset?;
++   // SAFETY: `vec` is a live `Vec<MenuItem>` of `size`-byte items.
++   let items = unsafe {
++      if (*vec).ptr.is_null() {
++         return None;
++      }
++      std::slice::from_raw_parts((*vec).ptr.cast::<u8>(), (*vec).len * size)
++   };
++   named_row(items, size, id_at, id)
++}
++
++fn named_row(items: &[u8], size: usize, id_at: usize, id: &[u8]) -> Option<usize> {
++   items.chunks_exact(size).position(|item| {
++      item.get(id_at).map(|&len| usize::from(len)) == Some(id.len())
++         && item.get(id_at + 1..id_at + 1 + id.len()) == Some(id)
++   })
++}
++
++/// # Safety
++///
++/// `vec` is a live `Vec` of items `size` bytes apart nothing else reads
++/// meanwhile.
++unsafe fn rows_to(size: usize, vec: *mut RawMenuVec, from: usize, to: usize) {
++   // SAFETY: the caller's guarantee.
++   unsafe {
++      let len = (*vec).len;
++      if to < from && len > from {
++         std::slice::from_raw_parts_mut(
++            (*vec).ptr.cast::<u8>().add(to * size),
++            (len - to) * size,
++         )
++         .rotate_right((len - from) * size);
++      }
++   }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Spot {
++   at:    usize,
++   group: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Home {
++   At(Spot),
++   End,
++   Nowhere,
++}
++
++fn home(menu: &impl Rows, items: &[&[u8]], action: &ActionMeta, target: Target) -> Home {
++   #[cfg(windows)]
++   if action.priority < 0 && !items.is_empty() && matches!(target, Target::Role(_)) {
++      return Home::At(Spot { at: 0, group: true });
++   }
++   let _ = target;
++   match action.place.map(|place| (position(menu, items, place), place.only)) {
++      Some((Some(spot), _)) => Home::At(spot),
++      Some((None, true)) => Home::Nowhere,
++      Some((None, false)) | None => Home::End,
++   }
++}
++
++fn gather<T>(
++   mut placed: Vec<(Spot, Vec<T>)>,
++   separator: impl Fn() -> Option<T>,
++) -> Vec<(usize, Vec<T>)> {
++   placed.sort_by_key(|(spot, _)| (spot.at, !spot.group));
++   let mut out = Vec::<(Spot, Vec<T>)>::new();
++   for (spot, rows) in placed {
++      match out.last_mut() {
++         Some((held, group)) if *held == spot => group.extend(rows),
++         _ => out.push((spot, rows)),
++      }
++   }
++   out.into_iter()
++      .map(|(spot, mut rows)| {
++         if spot.group {
++            rows.extend(separator());
++         }
++         (spot.at, rows)
++      })
++      .collect()
+ }
+ 
+ /// Where in `items` a row placed at `place` goes, `None` when the menu lacks
+ /// the row it goes by.
+-fn position(menu: &impl Rows, items: &[u8], place: RowPlace) -> Option<usize> {
+-   let names = place.by.iter().map(Label::text).collect::<Vec<_>>();
+-   let items = items.chunks_exact(menu.size()).collect::<Vec<_>>();
+-   let at = items
+-      .iter()
+-      .position(|item| menu.label(item).is_some_and(|label| names.contains(&label)))?;
+-   Some(match place.side {
+-      MenuSide::Before => at,
+-      MenuSide::With if menu.separator().is_some() => {
+-         let rest = &items[at..];
+-         at + rest
++fn position(menu: &impl Rows, items: &[&[u8]], place: RowPlace) -> Option<Spot> {
++   let start_of = |at: usize| {
++      items[..at]
++         .iter()
++         .rposition(|item| menu.is_separator(item))
++         .map_or(0, |separator| separator + 1)
++   };
++   let end_of = |at: usize| {
++      items[at..]
++         .iter()
++         .position(|item| menu.is_separator(item))
++         .map_or(items.len(), |rest| at + rest)
++   };
++   let at = match place.by {
++      MenuRow::Last => items.len().checked_sub(1)?,
++      MenuRow::Link => items.iter().position(|item| menu.id(item) == Some(LINK_ROW))?,
++      MenuRow::Text => {
++         [b"copy-text".as_slice(), b"copy"]
+             .iter()
+-            .position(|item| menu.is_separator(item))
+-            .unwrap_or(rest.len())
++            .find_map(|id| items.iter().position(|item| menu.id(item) == Some(*id)))?
+       },
+-      MenuSide::After | MenuSide::With => at + 1,
++      MenuRow::Search => items.iter().position(|item| menu.id(item) == Some(SEARCH_ROW))?,
++      MenuRow::Delete => named(menu, items, b"delete", DELETE)?,
++      MenuRow::CopyId => named(menu, items, b"copy-id", COPY_ID)?,
++      MenuRow::MarkRead => labelled(menu, items, MARK_READ)?,
++      MenuRow::Mute => labelled(menu, items, MUTE)?,
++      MenuRow::Privacy => labelled(menu, items, PRIVACY)?,
++      MenuRow::Roles => labelled(menu, items, ROLES)?,
++      MenuRow::CloseDm => items
++         .iter()
++         .position(|item| menu.id(item) == Some(b"close-dm"))
++         .or_else(|| labelled(menu, items, CLOSE_DM))?,
++      MenuRow::LeaveGroup => labelled(menu, items, LEAVE_GROUP)?,
++      MenuRow::MessageLink => labelled(menu, items, MESSAGE_LINK)?,
++   };
++   let group = place.side == MenuSide::Above;
++   Some(Spot {
++      at: match place.side {
++         MenuSide::Above => start_of(at),
++         MenuSide::Before | MenuSide::Instead => at,
++         MenuSide::After => at + 1,
++         MenuSide::With if menu.separator().is_some() => end_of(at),
++         MenuSide::With => at + 1,
++      },
++      group,
+    })
+ }
+ 
+-/// Where a plugin's row goes.
+-#[derive(Clone, Copy, Debug)]
+-pub struct RowPlace {
+-   side: MenuSide,
+-   /// Every label the row it goes by can have.
+-   by:   &'static [Label],
++fn named(menu: &impl Rows, items: &[&[u8]], id: &[u8], labels: &[Label]) -> Option<usize> {
++   items
++      .iter()
++      .position(|item| menu.id(item) == Some(id))
++      .or_else(|| labelled(menu, items, labels))
+ }
+ 
+-impl RowPlace {
+-   /// `None` for a row no menu is known to have.
+-   pub fn new(side: MenuSide, row: &str) -> Option<Self> {
+-      let (_, by) = ROWS.iter().find(|(name, _)| *name == row)?;
+-      Some(Self { side, by })
+-   }
++fn labelled(menu: &impl Rows, items: &[&[u8]], labels: &[Label]) -> Option<usize> {
++   let names = labels.iter().map(Label::text).collect::<Vec<_>>();
++   items
++      .iter()
++      .position(|item| menu.label(item).is_some_and(|label| names.contains(&label)))
+ }
+ 
++const SEARCH_ROW: &[u8] = b"search-google";
++const LINK_ROW: &[u8] = b"copy-native-link";
++
+ /// One of Discord's texts.
+ #[derive(Debug)]
+ struct Label {
+@@ -2240,77 +2973,39 @@ const fn label(key: &'static str, hash: u64, english: &'static str) -> Label {
+    Label { key, hash, english }
+ }
+ 
+-/// Discord's rows by the names `action.place` takes. Few have an id, so they
+-/// are told apart by label.
+-const ROWS: &[(&str, &[Label])] = &[
+-   ("mark-read", &[
+-      label("MARK_AS_READ", 0xF014_962C_716C_A47B, "Mark As Read"),
+-      label(
+-         "SERVER_FOLDER_MARK_AS_READ",
+-         0xFE28_BE0B_24D1_1CB6,
+-         "Mark Folder As Read",
+-      ),
+-   ]),
+-   ("mute", &[
+-      label(
+-         "MUTE_CHANNEL_GENERIC",
+-         0x3D16_139C_4491_B7B5,
+-         "Mute Channel",
+-      ),
+-      label(
+-         "UNMUTE_CHANNEL_GENERIC",
+-         0x4DBA_00E8_999F_8739,
+-         "Unmute Channel",
+-      ),
+-      label("MUTE_CATEGORY", 0xF325_2162_8302_D3A4, "Mute Category"),
+-      label("UNMUTE_CATEGORY", 0xB8C7_0064_7881_56A2, "Unmute Category"),
+-      label(
+-         "MUTE_CONVERSATION",
+-         0xBDCA_B7AB_68E4_ED2C,
+-         "Mute Conversation",
+-      ),
+-      label(
+-         "UNMUTE_CONVERSATION",
+-         0xF5D8_BA66_7EF9_9FB3,
+-         "Unmute Conversation",
+-      ),
+-      label("MUTE_SERVER", 0x3A4F_64FF_ECE9_1CBD, "Mute Server"),
+-      label("UNMUTE_SERVER", 0xB2A8_532A_4C01_ED0D, "Unmute Server"),
+-   ]),
+-   ("privacy", &[label(
+-      "PRIVACY_SETTINGS",
+-      0xE213_A885_02A2_AC05,
+-      "Privacy Settings",
+-   )]),
+-   ("roles", &[label(
+-      "ROLES_LIST",
+-      0x8319_6182_A234_2B3C,
+-      "Roles",
+-   )]),
+-   ("close-dm", &[label(
+-      "CLOSE_DM",
+-      0xF6E6_C87E_73E0_CB8E,
+-      "Close DM",
+-   )]),
+-   ("leave-group", &[label(
+-      "LEAVE_GROUP_DM",
+-      0x9EC3_072C_A2B8_A0DB,
+-      "Leave Group",
+-   )]),
+-   ("copy-text", &[label(
+-      "COPY_TEXT",
+-      0xB51C_7C4D_EC83_B126,
+-      "Copy Text",
+-   )]),
+-   ("copy-link", &[label(
+-      "COPY_MESSAGE_LINK",
+-      0x0046_5A83_3E79_BB5E,
+-      "Copy Message Link",
+-   )]),
+-   ("delete", &[
+-      label("DELETE_MESSAGE", 0xEE89_F2BF_0F2A_03C7, "Delete Message"),
+-      label("DELETE_FOLDER", 0x6AB4_EF83_2317_6B52, "Delete Folder"),
+-   ]),
++/// Not every menu gives these an id, so they are told apart by label too.
++const DELETE: &[Label] = &[
++   label("DELETE_MESSAGE", 0xEE89_F2BF_0F2A_03C7, "Delete Message"),
++   label("DELETE_FOLDER", 0x6AB4_EF83_2317_6B52, "Delete Folder"),
++];
++const MARK_READ: &[Label] = &[
++   label("MARK_AS_READ", 0xF014_962C_716C_A47B, "Mark As Read"),
++   label("SERVER_FOLDER_MARK_AS_READ", 0xFE28_BE0B_24D1_1CB6, "Mark Folder As Read"),
++];
++const MUTE: &[Label] = &[
++   label("MUTE_CHANNEL_GENERIC", 0x3D16_139C_4491_B7B5, "Mute Channel"),
++   label("UNMUTE_CHANNEL_GENERIC", 0x4DBA_00E8_999F_8739, "Unmute Channel"),
++   label("MUTE_CATEGORY", 0xF325_2162_8302_D3A4, "Mute Category"),
++   label("UNMUTE_CATEGORY", 0xB8C7_0064_7881_56A2, "Unmute Category"),
++   label("MUTE_CONVERSATION", 0xBDCA_B7AB_68E4_ED2C, "Mute Conversation"),
++   label("UNMUTE_CONVERSATION", 0xF5D8_BA66_7EF9_9FB3, "Unmute Conversation"),
++   label("MUTE_SERVER", 0x3A4F_64FF_ECE9_1CBD, "Mute Server"),
++   label("UNMUTE_SERVER", 0xB2A8_532A_4C01_ED0D, "Unmute Server"),
++];
++const PRIVACY: &[Label] = &[label("PRIVACY_SETTINGS", 0xE213_A885_02A2_AC05, "Privacy Settings")];
++const ROLES: &[Label] = &[label("ROLES_LIST", 0x8319_6182_A234_2B3C, "Roles")];
++const CLOSE_DM: &[Label] = &[label("CLOSE_DM", 0xF6E6_C87E_73E0_CB8E, "Close DM")];
++const LEAVE_GROUP: &[Label] = &[label("LEAVE_GROUP_DM", 0x9EC3_072C_A2B8_A0DB, "Leave Group")];
++const MESSAGE_LINK: &[Label] =
++   &[label("COPY_MESSAGE_LINK", 0x0046_5A83_3E79_BB5E, "Copy Message Link")];
++const COPY_ID: &[Label] = &[
++   label("COPY_ID_USER", 0x1D7D_6E40_9CD8_05FC, "Copy User ID"),
++   label("COPY_ID_GUILD", 0x38BB_28B3_0F4B_89F7, "Copy Server ID"),
++   label("COPY_ID_CHANNEL", 0x613F_A84A_DEC8_5180, "Copy Channel ID"),
++   label("COPY_ID_THREAD", 0xCDAF_9302_EEFD_0E0D, "Copy Thread ID"),
++   label("COPY_ID_CATEGORY", 0x0483_D1A7_0BAC_F8DA, "Copy Category ID"),
++   label("COPY_ID_MESSAGE", 0xA682_D3FE_9507_1ACC, "Copy Message ID"),
++   label("COPY_ID_ROLE", 0xAB4D_A301_2E1A_CBB0, "Copy Role ID"),
+ ];
+ 
+ impl Label {
+@@ -2336,8 +3031,7 @@ impl Label {
+ 
+ /// `action`'s row as an [`ItemMenu`] item. Its id carries a click token,
+ /// which [`select_detour`] turns into the row's handler.
+-fn menu_item(rows: &ItemRows, action: &ActionMeta) -> RawMenuItem {
+-   let layout = &rows.menu;
++fn menu_item(layout: &ItemMenu, action: &ActionMeta) -> RawMenuItem {
+    let token = ITEM_IDS.lock().unwrap_or_else(PoisonError::into_inner).token(action.id);
+    let id = format!("{ITEM_ID}{token}");
+    let mut label: Text = [0; 3];
+@@ -2351,14 +3045,7 @@ fn menu_item(rows: &ItemRows, action: &ActionMeta) -> RawMenuItem {
+       text(&raw mut label, action.label.as_ptr(), action.label.len());
+       new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
+    }
+-   let icon = if action.place.is_none() {
+-      row_icon(action)
+-   } else if rows.icons {
+-      map_icon(action.icon.as_deref())
+-   } else {
+-      None
+-   };
+-   if let (Some(at), Some(icon)) = (layout.style.icon, icon) {
++   if let (Some(at), Some(icon)) = (layout.style.icon, row_icon(action)) {
+       item.put(at, icon);
+    }
+    if let Some(at) = layout.style.color
+@@ -2369,15 +3056,11 @@ fn menu_item(rows: &ItemRows, action: &ActionMeta) -> RawMenuItem {
+    item
+ }
+ 
+-/// The icon `action`'s row draws. Outside the message menu few of Discord's own
+-/// rows carry one, and no submenu row does, so a row without one there gets
+-/// none rather than the puzzle piece.
+ fn row_icon(action: &ActionMeta) -> Option<u16> {
+-   let among_bare = action.place.is_some() && action.kind != MenuTarget::Message;
+-   if action.icon.is_none() && (action.parent.is_some() || among_bare) {
++   if PLAIN.get() {
+       return None;
+    }
+-   map_icon(action.icon.as_deref())
++   find_icon(action.icon.as_deref()?)
+ }
+ 
+ /// The click token in `id`, when it is of a row [`menu_item`] made.
+@@ -2458,9 +3141,7 @@ unsafe extern "C" fn select_detour<const SLOT: usize>(
+    s2: u64,
+    s3: u64,
+ ) -> *mut [usize; 3] {
+-   let Some(&(_, select, tag)) = SELECT_ORIG[SLOT].get() else {
+-      return out;
+-   };
++   let (_, select, tag) = *SELECT_ORIG[SLOT].wait();
+    // SAFETY: Discord passes the clicked row's id.
+    let click = unsafe { item_click(id) };
+    if let Some(click) = click
+@@ -2543,9 +3224,7 @@ fn click_item(
+    let at = &syms.layout;
+    let mut item = RawMenuItem::zeroed();
+    item.put(0, at.action_tag);
+-   // The status dropdown's own rows carry 1 here, and it calls no handler
+-   // under 0, which context menus use.
+-   item.put(at.on_click_tag, u64::from(matches!(target, Target::Status(_))));
++   item.put(at.on_click_tag, click_tag);
+    item.put(at.on_click, rc_ptr);
+    item.put(at.on_click + 8, ptr::from_ref(handler));
+    Some(finish_item(syms, item, at.props, action))
+@@ -2614,6 +3293,19 @@ unsafe extern "C" fn show_menu_detour(
+    s3: u64,
+ ) -> *mut c_void {
+    let show = *SHOW_ORIG.wait();
++   #[cfg(windows)]
++   if len == MESSAGE_MENU.len()
++      && !id.is_null()
++      && !rows.is_null()
++      // SAFETY: Discord's own string of `len` bytes.
++      && unsafe { std::slice::from_raw_parts(id, len) } == MESSAGE_MENU
++      && BARE.replace(false)
++      && let Some(syms) = MENU_SYMS.get()
++   {
++      // SAFETY: the live `Rc` of the rows this menu draws.
++      let rc = unsafe { rows.read() };
++      let _ = std::panic::catch_unwind(|| remove_reactions(syms, rc));
++   }
+    if len == COMPOSER_MENU.len()
+       && COMPOSER_COUNT.load(Ordering::Acquire) > 0
+       && !id.is_null()
+@@ -2627,9 +3319,9 @@ unsafe extern "C" fn show_menu_detour(
+    unsafe { show(sret, context, id, len, rows, s1, s2, s3) }
+ }
+ 
+-fn add_composer_rows(syms: &MenuSymbols, rc: *mut usize) {
++fn rows_in(rc: *mut usize) -> Option<*mut RawMenuVec> {
+    if rc.is_null() {
+-      return;
++      return None;
+    }
+    let (counts, vec) = unsafe {
+       (
+@@ -2637,10 +3329,14 @@ fn add_composer_rows(syms: &MenuSymbols, rc: *mut usize) {
+          rc.add(RC_COUNTS).cast::<RawMenuVec>(),
+       )
+    };
+-   let before = unsafe { (*vec).len };
+-   if counts != [1, 1] || unsafe { (*vec).ptr.is_null() || before > (*vec).cap } {
++   (counts == [1, 1] && unsafe { !(*vec).ptr.is_null() && (*vec).len <= (*vec).cap }).then_some(vec)
++}
++
++fn add_composer_rows(syms: &MenuSymbols, rc: *mut usize) {
++   let Some(vec) = rows_in(rc) else {
+       return;
+-   }
++   };
++   let before = unsafe { (*vec).len };
+    let after = row_at(syms, vec, COMPOSER_AFTER.as_bytes()).map_or(before, |at| at + 1);
+    let rows = COMPOSER_ROWS
+       .lock()
+@@ -2885,7 +3581,7 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
+ /// Rust `extern "C"` function returning a 24-byte struct does too, so the
+ /// detour is native. The item constructors take their result slot in `x8`
+ /// and are called through `image::sret_caller` thunks, so
+-/// [`add_rows`] calls them the x86 way.
++/// [`place_rows`] calls them the x86 way.
+ #[cfg(arm64_desktop)]
+ mod arm64 {
+    use std::{
+@@ -2906,7 +3602,7 @@ mod arm64 {
+       Target,
+       VecPusher,
+       active,
+-      add_rows,
++      place_rows,
+    };
+ 
+    type BuildFn = unsafe extern "C" fn(
+@@ -2992,9 +3688,6 @@ mod arm64 {
+       let _ = IDS.set((menu.message_id_offset, menu.channel_id_offset, menu.message));
+       log::info!("desktop context menu: hooked MessageContextMenu {menu:x?}");
+       super::install_target_menus(image, ix);
+-      super::install_status_menu(image, ix);
+-      #[cfg(x86_desktop)]
+-      super::install_dropdown(image, ix);
+    }
+ 
+    unsafe extern "C" fn detour(
+@@ -3055,8 +3748,8 @@ mod arm64 {
+          }
+          if active {
+             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-               add_rows(syms, &raw mut out, Target::Message {
+-                  id:      message,
++               place_rows(syms, &raw mut out, Target::Message {
++                  id: message,
+                   channel,
+                   clicked: 0,
+                });
+@@ -3098,13 +3791,14 @@ fn label_offset(syms: &MenuSymbols) -> Option<usize> {
+    // static label owns nothing to free.
+    unsafe { (syms.props_new)(props.as_mut_ptr(), &raw const label, 0, 0) };
+    let text = PROBE.as_ptr().addr().to_ne_bytes();
+-   let (words, _) = props.bytes()[..syms.layout.props_size].as_chunks::<8>();
++   let bytes = props.bytes().get(..syms.layout.props_size)?;
++   let (words, _) = bytes.as_chunks::<8>();
+    let at = words
+       .iter()
+       .position(|word| *word == text)?
+       .checked_sub(1)?
+       * 8;
+-   (props.bytes()[at] == SharedString::STATIC).then_some(at)
++   (bytes[at] == SharedString::STATIC).then_some(at)
+ }
+ 
+ /// Finds where an [`ItemMenu`] item stores its label by giving it one.
+@@ -3120,7 +3814,7 @@ fn item_label_offset(menu: &ItemMenu) -> Option<usize> {
+       text(&raw mut label, PROBE.as_ptr(), PROBE.len());
+       new(&raw mut item, b"-".as_ptr(), 1, &raw const label);
+    }
+-   inline_at(&item.bytes()[..menu.size], PROBE)
++   inline_at(item.bytes().get(..menu.size)?, PROBE)
+ }
+ 
+ /// Runs the click handler of the item with id `id` in the menu `vec`, with
+@@ -3181,7 +3875,34 @@ fn press_item(
+ 
+ #[cfg(test)]
+ mod tests {
+-   use super::*;
++   use std::collections::{
++      HashMap,
++      VecDeque,
++   };
++
++   use super::{
++      ActionMeta,
++      ClickTable,
++      Home,
++      ItemIds,
++      MAX_PENDING_CLICKS,
++      MenuCache,
++      MenuTarget,
++      Owner,
++      PendingClick,
++      PendingSubmenu,
++      RawMenuItem,
++      Rows,
++      Spot,
++      Target,
++      VecPusher,
++      gather,
++      home,
++      position,
++      named_row,
++      submenu_rows,
++      with_content,
++   };
+ 
+    #[test]
+    fn a_row_rebuilt_every_frame_keeps_its_click_token() {
+@@ -3340,6 +4061,125 @@ mod tests {
+       ]);
+    }
+ 
++   #[cfg(windows)]
++   #[test]
++   fn a_bare_message_keeps_the_rows_that_only_read_it() {
++      const SIZE: usize = 0x40;
++      const ID_AT: usize = 0x10;
++      let row = |id: &str, at: usize| {
++         let mut item = [0_u8; SIZE];
++         item[0] = 2;
++         item[at] = u8::try_from(id.len()).unwrap();
++         item[at + 1..=at + id.len()].copy_from_slice(id.as_bytes());
++         item
++      };
++      let line = || {
++         let mut item = [0_u8; SIZE];
++         item[0] = 4;
++         item
++      };
++      let items = [
++         row("add-reaction", ID_AT + super::SUBMENU_ID),
++         line(),
++         row("edit", ID_AT),
++         row("reply", ID_AT),
++         line(),
++         row("copy-text", ID_AT),
++         row("pin", ID_AT),
++         line(),
++         row("delete", ID_AT),
++         line(),
++         row("copy-id", ID_AT),
++         line(),
++      ];
++      let stay = super::staying(items.as_flattened(), SIZE, ID_AT, Some(4));
++      assert_eq!(stay, [
++         false, false, false, false, false, true, false, false, false, true, true, false,
++      ]);
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn a_bare_message_loses_the_reactions_to_pick_from() {
++      const SIZE: usize = 0x40;
++      const ID_AT: usize = 0x10;
++      let row = |id: &str| {
++         let mut item = [0_u8; SIZE];
++         item[0] = 2;
++         item[ID_AT] = u8::try_from(id.len()).unwrap();
++         item[ID_AT + 1..=ID_AT + id.len()].copy_from_slice(id.as_bytes());
++         item
++      };
++      let mut line = [0_u8; SIZE];
++      line[0] = 4;
++      let stay = |items: &[[u8; SIZE]]| {
++         super::without_reactions(items.as_flattened(), SIZE, ID_AT, Some(4))
++      };
++      assert_eq!(
++         stay(&[row("quick-0"), row("quick-1"), line, row("copy-text"), line, row("copy-id")]),
++         [false, false, false, true, true, true]
++      );
++      assert_eq!(stay(&[row("quick-10"), row("quick-delete"), line]), [false, true, true]);
++      assert_eq!(stay(&[row("copy-text")]), [true]);
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn an_action_is_pressed_by_the_id_of_its_row() {
++      let action = phoenix_runtime::WasmAction {
++         id:          7_301,
++         plugin:      "message-logger".to_owned(),
++         tag:         1,
++         row:         super::ChoiceSpec {
++            label:  "Edit History".to_owned(),
++            icon:   None,
++            danger: false,
++         },
++         priority:    0,
++         conditional: false,
++         children:    Vec::new(),
++         target:      super::MenuTarget::Message,
++      };
++      super::wasm_added(&action);
++      let row = super::row_of(action.id).expect("the action has a row");
++      let held = super::ACTIONS
++         .read()
++         .unwrap()
++         .iter()
++         .find(|held| held.id == row)
++         .map(|held| held.owner);
++      assert!(matches!(held, Some(super::Owner::Wasm { action: 7_301, child: None })));
++      super::wasm_removed(action.id);
++      assert_eq!(super::row_of(action.id), None);
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn only_an_icon_is_taken_off_a_row() {
++      let picture = super::RowPicture {
++         icon: 5,
++         none: u64::MAX - 1,
++      };
++      let rows = [[2, 0, 5, 498], [2, 0, 1, 7], [4, 0, 5, 1], [2, 0, picture.none, 0]];
++      let mut items = rows
++         .as_flattened()
++         .iter()
++         .flat_map(|word: &u64| word.to_ne_bytes())
++         .collect::<Vec<_>>();
++      assert_eq!(super::bare_rows(&mut items, 32, 16, 2, picture), 1);
++      let mut bare = rows;
++      bare[0][2] = picture.none;
++      let bare = bare.as_flattened().iter().flat_map(|word| word.to_ne_bytes());
++      assert!(items.into_iter().eq(bare));
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn rows_go_without_icons_only_while_asked() {
++      super::without_icons(|| assert!(super::PLAIN.get()));
++      assert!(!super::PLAIN.get());
++   }
++
+    #[test]
+    fn a_row_is_found_by_its_whole_id() {
+       let mut items = [0_u8; 48];
+@@ -3414,7 +4254,7 @@ mod tests {
+    fn rebuilding_a_large_menu_keeps_its_parent_and_switching_servers_expires_it() {
+       let mut ids = ItemIds::default();
+       let target = Target::Guild(42);
+-      ids.begin(target, &[]);
++      ids.begin(target);
+       let parent = ids.token(1);
+       for action in 2..=u64::try_from(MAX_PENDING_CLICKS).unwrap() + 1 {
+          ids.token(action);
+@@ -3424,10 +4264,10 @@ mod tests {
+          ids.click(parent),
+          Some(PendingClick { action: 1, target })
+       );
+-      ids.begin(Target::Guild(43), &[]);
++      ids.begin(Target::Guild(43));
+       assert!(ids.click(parent).is_none());
+       let server = ids.token(1);
+-      ids.begin(Target::Folder(43), &[]);
++      ids.begin(Target::Folder(43));
+       assert!(ids.click(server).is_none());
+       let row = ids.token(1);
+       assert_eq!(
+@@ -3435,4 +4275,32 @@ mod tests {
+          Some(Target::Folder(43))
+       );
+    }
++
++   #[cfg(windows)]
++   #[test]
++   fn what_a_narrow_chat_cuts_from_the_bar_is_in_the_menu() {
++      assert!(super::may_be_cut(vec![1, 2]).is_empty());
++      assert_eq!(super::may_be_cut(vec![1, 2, 3]), [1, 2]);
++   }
++
++   #[test]
++   fn a_row_the_menu_has_does_not_come_twice() {
++      let row = |id, label: &str| {
++         super::ActionMeta {
++            id,
++            label: label.to_owned(),
++            icon: None,
++            danger: false,
++            priority: 0,
++            has_visible: false,
++            parent: None,
++            place: None,
++            owner: super::Owner::Js,
++            kind: phoenix_runtime::MenuTarget::Message,
++         }
++      };
++      let mut rows = vec![row(1, "Hide"), row(2, "Quick Mention"), row(3, "Hide")];
++      super::without_doubles(&mut rows, &[1, 2]);
++      assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [2, 3]);
++   }
+ }
+diff --git a/crates/runtime-desktop/src/edited_mark.rs b/crates/runtime-desktop/src/edited_mark.rs
+new file mode 100644
+index 00000000..b69c30a9
+--- /dev/null
++++ b/crates/runtime-desktop/src/edited_mark.rs
+@@ -0,0 +1,254 @@
++//! Clicks on Discord's own "(edited)" mark, for the `edited-action-<tag>`
++//! tweak, which runs the message action a plugin registered under `tag`.
++//!
++//! Discord names the mark `edited-<message>` as it builds it. The mark then
++//! gets a clear box over all of it, which takes the press and points.
++
++use std::{
++   ffi::c_void,
++   sync::{
++      Mutex,
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::{
++   MenuTarget,
++   WasmAction,
++};
++
++use crate::{
++   completions::Raw,
++   context_menu,
++   double_click,
++   favorite_media,
++   gpui::{
++      self,
++      RawAnyElement,
++      RcFnVtbl,
++   },
++   health::lock,
++   modal,
++   told::Told,
++};
++
++type NameFn = unsafe extern "C" fn(usize, *const Raw) -> usize;
++
++const POSITION_ABSOLUTE: u8 = 1;
++const LONGEST: usize = 27;
++
++struct Offered {
++   id:     u64,
++   plugin: String,
++   tag:    u32,
++}
++
++/// A press on a mark, which carries its message's ID.
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++static NAME: OnceLock<NameFn> = OnceLock::new();
++static TOLD: Told = Told::new();
++static ON: AtomicBool = AtomicBool::new(false);
++/// The plugin and tag of each held action.
++static HELD: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
++static OFFERED: Mutex<Vec<Offered>> = Mutex::new(Vec::new());
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let name = match crate::located::EDITED_MARK.get(ix) {
++      Ok(name) => name,
++      Err(err) => {
++         log::warn!("edited mark: {err}, it takes no clicks");
++         return;
++      },
++   };
++   // SAFETY: the locator read both arguments off its callers and its head.
++   if let Some(orig) = unsafe {
++      crate::hook::<NameFn>(
++         image,
++         name,
++         name_detour as *const () as usize,
++         "edited mark: hook failed",
++      )
++   } {
++      let _ = NAME.set(orig);
++      log::info!("edited mark: hooked @ {name:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   NAME.get().is_some() && favorite_media::takes_components() && modal::listens_mouse_down()
++}
++
++fn clicking() -> bool {
++   ON.load(Ordering::Acquire)
++}
++
++unsafe extern "C" fn name_detour(node: usize, name: *const Raw) -> usize {
++   // SAFETY: Discord hands over a live `String`, read before it is moved.
++   let message = clicking()
++      .then(|| unsafe { named(name) })
++      .flatten();
++   // SAFETY: Discord's own arguments.
++   let node = unsafe { NAME.wait()(node, name) };
++   let Some(message) = message.filter(|_| node != 0) else {
++      return node;
++   };
++   std::panic::catch_unwind(|| {
++      let draw = Box::new(move || {
++         let drawn = cover(message);
++         if TOLD.first(0) {
++            log::info!("edited mark: takes clicks, drawn {}", drawn.is_some());
++         }
++         drawn
++      });
++      // SAFETY: the node Discord just built, on the UI thread.
++      unsafe { crate::drawn::append(node, &format!("plumecord-edited-{message:x}"), draw) }
++   })
++   .unwrap_or(node)
++}
++
++/// # Safety
++///
++/// `name` is null or a live `String`.
++unsafe fn named(name: *const Raw) -> Option<u64> {
++   // SAFETY: the caller's.
++   marked(unsafe { name.as_ref()?.bytes(LONGEST) }?)
++}
++
++fn cover(message: u64) -> Option<RawAnyElement> {
++   let mut layer = gpui::raw_div()?;
++   gpui::pointing(&mut layer);
++   gpui::style_div(&mut layer, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, gpui::gpui_px(0.0));
++   });
++   let message = usize::try_from(message).ok()?;
++   modal::listen_mouse_down(&mut layer, std::ptr::without_provenance_mut(message), &PRESS);
++   gpui::div_any(layer)
++}
++
++pub fn hold(held: Vec<(String, u32)>) {
++   let mut holding = lock(&HELD);
++   if *holding == held {
++      return;
++   }
++   ON.store(!held.is_empty(), Ordering::Release);
++   *holding = held;
++   drop(holding);
++   TOLD.forget();
++   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
++}
++
++pub fn added(action: &WasmAction) {
++   if action.target == MenuTarget::Message {
++      lock(&OFFERED).push(Offered {
++         id:     action.id,
++         plugin: action.plugin.clone(),
++         tag:    action.tag,
++      });
++   }
++}
++
++pub fn removed(action: u64) {
++   lock(&OFFERED).retain(|offered| offered.id != action);
++}
++
++fn held(offered: &Offered) -> bool {
++   lock(&HELD)
++      .iter()
++      .any(|(plugin, tag)| *plugin == offered.plugin && *tag == offered.tag)
++}
++
++/// Whether `action` runs from the mark, and so has no row in the menu.
++pub fn draws(action: u64) -> bool {
++   clicking()
++      && lock(&OFFERED)
++         .iter()
++         .any(|offered| offered.id == action && held(offered))
++}
++
++fn marked(id: &[u8]) -> Option<u64> {
++   std::str::from_utf8(id.strip_prefix(b"edited-")?)
++      .ok()?
++      .parse()
++      .ok()
++}
++
++/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
++unsafe fn press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      // SAFETY: GPUI hands a listener the live press.
++      if phase != modal::PHASE_BUBBLE
++         || !modal::hovered(hitbox, window)
++         || !unsafe { double_click::is_left(event) }
++      {
++         return;
++      }
++      let actions = lock(&OFFERED)
++         .iter()
++         .filter(|offered| held(offered))
++         .map(|offered| offered.id)
++         .collect::<Vec<_>>();
++      log::info!("edited mark: clicked, {} actions run", actions.len());
++      // The row below must not take the press as a click on the message.
++      // SAFETY: the live `&mut App` GPUI handed this listener.
++      unsafe { modal::stop_propagation(app) };
++      for action in actions {
++         context_menu::press_registered(action, data.addr() as u64);
++      }
++   });
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn only_the_mark_of_a_message_is_one() {
++      assert_eq!(marked(b"edited-1446"), Some(1446));
++      for other in [&b"edited-"[..], b"edited-x", b"message-edited-1446", b"1446"] {
++         assert_eq!(marked(other), None);
++      }
++   }
++
++   #[test]
++   fn only_a_short_name_is_read() {
++      let read = |text: &str| {
++         let name = text.to_owned();
++         // SAFETY: a live `String`.
++         unsafe { named((&raw const name).cast()) }
++      };
++      assert_eq!(read("edited-18446744073709551615"), Some(u64::MAX));
++      assert_eq!(read("edited-000000000000000000001"), None);
++      // SAFETY: null is allowed.
++      assert_eq!(unsafe { named(std::ptr::null()) }, None);
++   }
++
++   #[test]
++   fn a_held_action_runs_from_the_mark() {
++      lock(&OFFERED).push(Offered {
++         id:     7_001,
++         plugin: "message-logger".to_owned(),
++         tag:    4,
++      });
++      assert!(!draws(7_001));
++      hold(vec![("message-logger".to_owned(), 4)]);
++      assert!(draws(7_001));
++      assert!(!draws(7_002));
++      hold(vec![("message-logger".to_owned(), 5)]);
++      assert!(!draws(7_001));
++      hold(Vec::new());
++      removed(7_001);
++   }
++}
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index 819963bb..0c9bf939 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -553,10 +553,6 @@ fn gradient(own: &[u8]) -> Option<[u8; phoenix_sigs::layout::BACKGROUND]> {
+    *GRADIENT.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
+-pub fn running() -> bool {
+-   FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+-}
+-
+ /// Switches element rules off for the rest of the run, at once on the UI
+ /// thread and everywhere at the next flush.
+ fn off(why: String) {
+@@ -761,6 +757,7 @@ impl Flushed {
+          if recording != self.recording || paints_changed || padded {
+             self.recording = recording;
+             sync(sheet(|_| true).as_deref().map(Deref::deref));
++            return true;
+          }
+          return fonts || lit || paints_changed;
+       }
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 11e47a65..f3da5133 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2416,6 +2416,9 @@ pub fn wrap_with_accessories(
+          s.solid_background([h, sat, l, 0.12]);
+       });
+    }
++   if let Some(wash) = wash {
++      b.style_div(&mut outer, |s| s.solid_background(argb_to_hsla(wash)));
++   }
+    if !b.push_any(&mut outer, &mut orig) {
+       // SAFETY: restore original element if push failed.
+       unsafe { ptr::write(sret, orig) };
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 5e35eca7..9fb08a9b 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -140,6 +140,8 @@ struct TextFns {
+ struct NameStyle {
+    typography:  TypographyFn,
+    style:       u32,
++   /// The style of the time beside the name, or the name's own.
++   time:        u32,
+    scale:       Scale,
+    line_height: LineHeightFn,
+    height:      f32,
+@@ -463,9 +465,19 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
+    unsafe { orig(a0, a1, a2, color, a4, a5, s0, s1, s2, s3, s4, s5, s6, s7) }
+ }
+ 
++/// `row(flags, before, name, after) -> node`, which puts a header's parts
++/// together, the time last where names are over their message.
++type RowFn = unsafe extern "C" fn(usize, usize, usize, usize) -> *mut c_void;
++
+ static ROWS: [OnceLock<(RowFn, usize)>; SITES] = [const { OnceLock::new() }; SITES];
+ static CALLED: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
++
++thread_local! {
++   /// What goes after the time of the header being built.
++   static AFTER_TIME: RefCell<Vec<RenderedAccessory>> = const { RefCell::new(Vec::new()) };
+    static MESSAGE: Cell<u64> = const { Cell::new(0) };
++}
++
+ fn note_stack(cell: &'static AtomicUsize) -> Vec<u8> {
+    let mut code = vec![0x49, 0xBB];
+    code.extend(std::ptr::from_ref(cell).addr().to_le_bytes());
+@@ -488,7 +500,17 @@ unsafe fn id_above(stack: usize, slot: usize, here: usize) -> u64 {
+ 
+ /// Hooks the calls to the helpers that return a finished header, by site.
+ fn install_rows(image: &Image<'static>, rows: &[Option<header::HeaderRow>]) {
++   let detours: [usize; SITES] = [
++      row_detour::<0> as *const () as usize,
++      row_detour::<1> as *const () as usize,
++      row_detour::<2> as *const () as usize,
++   ];
+    for (((&row, detour), orig), called) in rows.iter().zip(detours).zip(&ROWS).zip(&CALLED) {
++      let Some(row) = row else {
++         continue;
++      };
++      // SAFETY: runs from `prepare` before Discord threads execute; the
++      // locator checked that the helper takes its arguments in registers and
+       // returns the header's node, and the island leaves those alone.
+       match unsafe { image.hook_call(row.call, &note_stack(called), detour) } {
+          Ok(helper) => {
+@@ -498,17 +520,69 @@ fn install_rows(image: &Image<'static>, rows: &[Option<header::HeaderRow>]) {
+             log::info!("desktop headers: hooked the header row @ {:#x}", row.call);
+          },
+          Err(err) => log::warn!("desktop headers: row hook failed: {err}"),
++      }
++   }
++}
++
++/// Whether every header can draw after its time.
++#[cfg(windows)]
++pub fn reaches_time() -> bool {
++   SYMBOLS.get().is_some_and(|symbols| {
++      symbols.nodes.text.is_some()
++         && (0..symbols.slots.len()).all(|site| ROWS[site].get().is_some())
++   })
++}
++
++unsafe extern "C" fn row_detour<const SITE: usize>(
++   flags: usize,
++   before: usize,
++   name: usize,
++   after: usize,
++) -> *mut c_void {
+    let stack = CALLED[SITE].load(Ordering::Relaxed);
+    let &(helper, slot) = ROWS[SITE].wait();
+    let here = (&raw const slot).addr();
+    // SAFETY: the island noted the stack at this very call, and the locator
+    // read the slot from its builder.
+    MESSAGE.set(unsafe { id_above(stack, slot, here) });
++   AFTER_TIME.take();
++   // SAFETY: Discord's own arguments.
+    let node = unsafe { helper(flags, before, name, after) };
+    MESSAGE.set(0);
++   let drawn = AFTER_TIME.take();
++   let Some(symbols) = SYMBOLS.get() else {
++      return node;
++   };
++   let Some(fns) = &symbols.nodes.text else {
++      return node;
++   };
++   let style = fns.style.as_ref().map(|style| style.time);
++   drawn
++      .into_iter()
++      .filter(|item| !item.text.is_empty())
++      .fold(node, |node, item| {
++         if node.is_null() {
++            return node;
++         }
++         phoenix_runtime::guard!("desktop headers: after the time", node, {
++            let text = format!(" {}", item.text);
++            append_text(
++               node,
++               symbols.nodes.child_node,
++               fns,
++               &text,
++               item.color,
++               style,
++               false,
++               None,
++            )
++         })
++      })
++}
++
+ /// Hooks the header builders' name calls, from `DllMain`.
+ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+-   let (symbols, sites, frame, tinted, text) = match found {
++   let (symbols, sites, frame, tinted, text, rows) = match found {
+       Ok(found) => found,
+       Err(err) => {
+          log::warn!("desktop headers: {err}, skipping");
+@@ -539,6 +613,7 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+       }
+    }
+    install_name(image, &tinted, text);
++   install_rows(image, &rows);
+ }
+ 
+ /// [`header::TimeoutIcon::build`], with the rest of its registers.
+@@ -636,6 +711,8 @@ unsafe extern "C" fn timeout_text_detour(
+ }
+ 
+ /// The symbols, the call adding the name in each header builder, what the
++/// detours read the message id from, the name producers taking a color, how
++/// they take the name, and what returns each builder's finished header.
+ type Located = (
+    Symbols,
+    Vec<usize>,
+@@ -687,6 +764,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+       Frame::of(phoenix_hook::x86::Abi::of(image)),
+       tinted,
+       text,
++      found.sites.iter().map(|site| site.row).collect(),
+    ))
+ }
+ 
+@@ -723,6 +801,7 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
+             NameStyle {
+                typography:  std::mem::transmute::<usize, TypographyFn>(style.typography),
+                style:       style.style,
++               time:        style.time.unwrap_or(style.style),
+                scale:       Scale::typed(style.scale),
+                line_height: std::mem::transmute::<usize, LineHeightFn>(style.line_height),
+                height:      style.height,
+@@ -1144,7 +1223,7 @@ fn append_text(
+       if !piece.is_null()
+          && let Some(name) = &fns.style
+       {
+-         piece = (name.typography)(piece, name.style);
++         piece = (name.typography)(piece, style.unwrap_or(name.style));
+          if !piece.is_null() {
+             piece = (name.line_height)(piece, name.scale.apply(name.height));
+          }
+diff --git a/crates/runtime-desktop/src/hover_actions.rs b/crates/runtime-desktop/src/hover_actions.rs
+index e5b4a11c..31365b82 100644
+--- a/crates/runtime-desktop/src/hover_actions.rs
++++ b/crates/runtime-desktop/src/hover_actions.rs
+@@ -18,7 +18,10 @@ use phoenix_runtime::{
+    MenuTarget,
+    WasmAction,
+ };
+-use phoenix_sigs::locate::hover_bar::HoverBar;
++use phoenix_sigs::locate::hover_bar::{
++   Bare,
++   HoverBar,
++};
+ 
+ use crate::{
+    composer::buttons,
+@@ -47,6 +50,7 @@ const ICON_PX: f32 = 20.0;
+ const RADIUS_PX: f32 = 4.0;
+ const HOVER_ALPHA: f32 = 0.12;
+ const CENTER: u8 = 4;
++const PROPS_WORDS: usize = 32;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Press {
+@@ -87,13 +91,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          return;
+       },
+    };
++   let (bar, frame) = (found.bar, found.frame);
++   if found.bare.is_none() {
++      log::warn!("hover bar: its props can't be read, Discord's buttons stay on every message");
++   }
+    let _ = FOUND.set(found);
+    // SAFETY: the locator checked how many arguments each reads, and both
+    // return the node they built.
+    unsafe {
+       if let Some(orig) = crate::hook::<BarFn>(
+          image,
+-         found.bar,
++         bar,
+          bar_detour as *const () as usize,
+          "hover bar: bar",
+       ) {
+@@ -101,7 +109,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       }
+       if let Some(orig) = crate::hook::<FrameFn>(
+          image,
+-         found.frame,
++         frame,
+          frame_detour as *const () as usize,
+          "hover bar: frame",
+       ) {
+@@ -109,11 +117,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       }
+    }
+    if BAR.get().is_some() && FRAME.get().is_some() {
+-      log::info!(
+-         "hover bar: hooked @ {:#x} and {:#x}",
+-         found.bar,
+-         found.frame
+-      );
++      log::info!("hover bar: hooked @ {bar:#x} and {frame:#x}");
+    }
+ }
+ 
+@@ -132,6 +136,10 @@ pub fn ready() -> bool {
+    crate::health::complete("hover bar", parts, "plugins get no buttons there")
+ }
+ 
++pub fn bares() -> bool {
++   BAR.get().is_some() && FOUND.get().is_some_and(|found| found.bare.is_some())
++}
++
+ pub fn on() -> bool {
+    ON.load(Ordering::Acquire)
+ }
+@@ -239,19 +247,67 @@ fn remember(press: Press) -> usize {
+ }
+ 
+ unsafe extern "C" fn bar_detour(props: *const u8, theme: usize, flag: u8) -> usize {
+-   if on()
+-      && !props.is_null()
++   if !props.is_null()
+       && let Some(found) = FOUND.get()
+    {
+       // SAFETY: both bars read these eight bytes of their props first.
+       let message = unsafe { props.add(found.message_at).cast::<u64>().read_unaligned() };
+-      BUILDING.set(Some(message));
++      BUILDING.set(on().then_some(message));
++      if crate::accessories::bare_toolbar(message) {
++         let empty = !on()
++            || phoenix_runtime::guard!(
++               "hover bar: rows of a deleted message",
++               false,
++               context_menu::hover_rows(message).is_empty()
++            );
++         if let Some(node) = empty.then(crate::headers::empty_node).flatten() {
++            BUILDING.set(None);
++            return node;
++         }
++         if let Some(bare) = &found.bare {
++            // SAFETY: the props are live, and as long as the bar reads them.
++            let props = unsafe { without_buttons(props, bare) };
++            if TOLD.first(3) {
++               log::info!("hover bar: placed one without Discord's buttons");
++            }
++            // SAFETY: the bar only reads its props, which outlive the call.
++            let node = unsafe { BAR.wait()(props.as_ptr().cast(), theme, flag) };
++            BUILDING.set(None);
++            return node;
++         }
++      }
+    }
+    let node = unsafe { BAR.wait()(props, theme, flag) };
+    BUILDING.set(None);
+    node
+ }
+ 
++/// # Safety
++///
++/// `props` points to `bare.size` readable bytes.
++unsafe fn without_buttons(props: *const u8, bare: &Bare) -> [u64; PROPS_WORDS] {
++   let mut words = [0_u64; PROPS_WORDS];
++   let copy = words.as_mut_ptr().cast::<u8>();
++   let set = |at: usize, bytes: &[u8]| {
++      if at + bytes.len() <= size_of_val(&words) {
++         // SAFETY: checked to lie in `words`.
++         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), copy.add(at), bytes.len()) };
++      }
++   };
++   // SAFETY: the caller's, and no more than `words` holds.
++   set(0, unsafe {
++      std::slice::from_raw_parts(props, bare.size.min(PROPS_WORDS * 8))
++   });
++   set(bare.other, &[0]);
++   for at in bare.counts {
++      set(at, &[0; 8]);
++   }
++   for &(at, off) in &bare.flags {
++      set(at, &[off]);
++   }
++   words
++}
++
+ unsafe extern "C" fn frame_detour(theme: usize, flag: u8) -> usize {
+    let node = unsafe { FRAME.wait()(theme, flag) };
+    let Some(message) = BUILDING.take().filter(|_| node != 0) else {
+@@ -389,6 +445,23 @@ mod tests {
+       });
+    }
+ 
++   #[test]
++   fn a_bare_bar_keeps_everything_but_the_buttons() {
++      let props = [0x01_u8; 32];
++      let bare = Bare {
++         size:   24,
++         other:  5,
++         counts: [8, 16],
++         flags:  vec![(1, 0), (3, 2)],
++      };
++      // SAFETY: `props` holds more than `size` bytes.
++      let copy = unsafe { without_buttons(props.as_ptr(), &bare) };
++      let bytes = copy.map(u64::to_le_bytes);
++      assert_eq!(bytes[0], [1, 0, 1, 2, 1, 0, 1, 1]);
++      assert_eq!(bytes[1..4], [[0; 8]; 3]);
++      assert_eq!(props, [1; 32], "Discord's own stay as they were");
++   }
++
+    #[test]
+    fn only_holders_get_hover_buttons() {
+       offer(9_001, "message-actions", 3);
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index b215f981..5a58ef81 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -259,6 +259,8 @@ mod titlebar;
+ mod told;
+ mod toolbar;
+ #[cfg(windows)]
++mod up_arrow;
++#[cfg(windows)]
+ mod typing_line;
+ mod unread_badge;
+ mod user_link;
+@@ -764,6 +766,7 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+       feature("node_tips", || node_tips::install(&ix));
+       feature("tags", || tags::install(&image, &ix));
+       feature("route", || route::install(&image, &ix));
++      feature("edited_mark", || edited_mark::install(&image, &ix));
+    }
+    feature("accessories", || accessories::install(&image, &ix));
+    #[cfg(not(windows))]
+@@ -1921,6 +1924,14 @@ impl Platform for Desktop {
+       phoenix_ui_desktop::save_path(suggested).map_err(|_| UiRefusal::Failed)
+    }
+ 
++   fn open_path(&self) -> Result<Option<PathBuf>, UiRefusal> {
++      Ok(phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick {
++         title:      "Choose a Message Log (.json)",
++         label:      "Message logs",
++         extensions: &["json"],
++      }))
++   }
++
+    fn show_in_folder(&self, path: &Path) -> Result<(), UiRefusal> {
+       phoenix_ui_desktop::show_in_folder(path).map_err(|_| UiRefusal::Failed)
+    }
+@@ -2402,6 +2413,8 @@ impl Platform for Desktop {
+       #[cfg(windows)]
+       hover_actions::added(action);
+       #[cfg(windows)]
++      edited_mark::added(action);
++      #[cfg(windows)]
+       role_menu::added(action);
+       Ok(())
+    }
+@@ -2415,6 +2428,8 @@ impl Platform for Desktop {
+       #[cfg(windows)]
+       hover_actions::removed(action.id);
+       #[cfg(windows)]
++      edited_mark::removed(action.id);
++      #[cfg(windows)]
+       role_menu::removed(action.id);
+    }
+ 
+@@ -2580,6 +2595,19 @@ impl Platform for Desktop {
+    }
+ }
+ 
++fn forget_slow(decoration: Decoration) {
++   if let Some(place) = members::Place::of(decoration) {
++      place.decorations().clear_cache();
++   }
++}
++
++/// Has the image hook go in or out where `decoration` is what it is for.
++fn regray(decoration: Decoration) {
++   if decoration == Decoration::MessageMedia {
++      mana_theme::request_apply();
++   }
++}
++
+ /// Forgets what was drawn at `decoration` for `id`, or for every item.
+ fn redecorate(decoration: Decoration, id: Option<u64>) {
+    match decoration {
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index 8c24b464..16c18abd 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -133,6 +133,10 @@ impl Place {
+          | Decoration::MessageMark
+          | Decoration::TimeoutTooltip
+          | Decoration::MessageText
++         | Decoration::MessageRow
++         | Decoration::MessageToolbar
++         | Decoration::MessageMedia
++         | Decoration::MessageTime
+          | Decoration::ServerTooltip
+          | Decoration::LinkTooltip
+          | Decoration::ReplyTooltip
+diff --git a/crates/runtime-desktop/src/reply_pages.rs b/crates/runtime-desktop/src/reply_pages.rs
+index 8b9b167f..38ef0b8f 100644
+--- a/crates/runtime-desktop/src/reply_pages.rs
++++ b/crates/runtime-desktop/src/reply_pages.rs
+@@ -1,2 +1,8 @@
++   let mut cross = cell(CLOSE, Some("close"))?;
++fn cell(token: usize, name: Option<&str>) -> Option<RawDiv> {
++   if let Some(name) = name.filter(|_| gpui::supports_hover_style()) {
+       gpui::hover_background(
+          color_to_hsla(sunbird_palette().icon, Some(0.12)),
++      Some(page) => cell(page + 1, Some(path))?,
++   let name = page.to_string();
++   let mut cell = cell(page + 1, (!open).then_some(name.as_str()))?;
+diff --git a/crates/runtime-desktop/src/search_menu.rs b/crates/runtime-desktop/src/search_menu.rs
+index 5ea3af02..fd860870 100644
+--- a/crates/runtime-desktop/src/search_menu.rs
++++ b/crates/runtime-desktop/src/search_menu.rs
+@@ -16,6 +16,7 @@ use phoenix_hook::{
+    image::Image,
+    x86::read_memory,
+ };
++use phoenix_sigs::locate::menu::RowPicture;
+ 
+ use crate::{
+    context_menu::{
+@@ -42,6 +43,7 @@ type BuildFn = unsafe extern "C" fn(
+ struct Found {
+    build:      BuildFn,
+    channel_at: usize,
++   picture:    Option<RowPicture>,
+ }
+ 
+ static FOUND: OnceLock<Found> = OnceLock::new();
+@@ -50,6 +52,7 @@ static TOLD: Told = Told::new();
+ const ADDED: u64 = 0;
+ const NOTHING: u64 = 1;
+ const UNREADABLE: u64 = 2;
++const ICONS: u64 = 3;
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let located = crate::located::MESSAGE_CONTEXT_MENU.get(ix).and_then(|message| {
+@@ -75,6 +78,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       let _ = FOUND.set(Found {
+          build: orig,
+          channel_at,
++         picture: crate::located::ROW_PICTURE
++            .get(ix)
++            .inspect_err(|err| log::warn!("search menu: {err}, Pin Message keeps its icon"))
++            .ok(),
+       });
+       log::info!("search menu: hooked @ {build:#x}");
+    }
+@@ -135,15 +142,21 @@ unsafe extern "C" fn build_detour(
+       return built;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+-      let rows = target.map(|target| {
+-         let commands = match target {
+-            Target::Message { id, channel, .. } => {
+-               context_menu::menu_message(id)
+-                  .map_or(0, |json| search_commands::add(out, id, channel, &json))
+-            },
+-            _ => 0,
+-         };
+-         commands + context_menu::add_rows(out, target)
++      let icons = found
++         .picture
++         .map_or(0, |picture| context_menu::take_icons(out, picture));
++      if icons > 0 && TOLD.first(ICONS) {
++         log::info!("search menu: took the icon off {icons} of Discord's rows, told once");
++      }
++      let rows = context_menu::without_icons(|| {
++         target.map(|(id, channel, json)| {
++            search_commands::add(out, id, channel, &json)
++               + context_menu::add_rows(out, Target::Message {
++                  id,
++                  channel,
++                  clicked: 0,
++               })
++         })
+       });
+       match rows {
+          Some(0) if TOLD.first(NOTHING) => {
+diff --git a/crates/runtime-desktop/src/up_arrow.rs b/crates/runtime-desktop/src/up_arrow.rs
+new file mode 100644
+index 00000000..054c670c
+--- /dev/null
++++ b/crates/runtime-desktop/src/up_arrow.rs
+@@ -0,0 +1,102 @@
++//! The Up arrow in an empty message box, which edits the user's newest message,
++//! passing over messages a plugin keeps without Discord's own commands on them.
++
++use std::sync::OnceLock;
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::chat::OwnEditable;
++
++/// `fn(&Message, user id) -> bool`, whether the user may edit the message.
++type EditableFn = unsafe extern "C" fn(*const u8, u64) -> u8;
++type EntryFn = unsafe extern "C" fn(*const u8, *const u8) -> *const u8;
++
++struct Check<F> {
++   editable:   F,
++   message_id: usize,
++}
++
++static CHECK: OnceLock<Check<EditableFn>> = OnceLock::new();
++static ENTRY: OnceLock<Check<EntryFn>> = OnceLock::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = crate::located::OWN_EDITABLE
++      .get(ix)
++      .and_then(|check| Ok((check, crate::located::MESSAGE_WRITER.get(ix)?.message_id)));
++   let (check, message_id) = match found {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("up arrow: {err}, it may stop at a deleted message");
++         return;
++      },
++   };
++   const FAILED: &str = "up arrow: hook failed";
++   let hooked = match check {
++      // SAFETY: runs before Discord's threads; the locator checked that the
++      // function takes a message and a user's ID, and the detour forwards both.
++      OwnEditable::Message(check) => {
++         unsafe {
++            crate::hook::<EditableFn>(image, check, detour as *const () as usize, FAILED)
++         }
++         .and_then(|editable| {
++            CHECK
++               .set(Check {
++                  editable,
++                  message_id,
++               })
++               .ok()
++         })
++      },
++      // SAFETY: as above, for one that takes an entry and answers with its
++      // message.
++      OwnEditable::Entry(check) => {
++         unsafe {
++            crate::hook::<EntryFn>(image, check, entry_detour as *const () as usize, FAILED)
++         }
++         .and_then(|editable| {
++            ENTRY
++               .set(Check {
++                  editable,
++                  message_id,
++               })
++               .ok()
++         })
++      },
++   };
++   if hooked.is_some() {
++      log::info!("up arrow: hooked {check:x?}");
++   }
++}
++
++unsafe extern "C" fn entry_detour(closure: *const u8, entry: *const u8) -> *const u8 {
++   let Check {
++      editable,
++      message_id,
++   } = ENTRY.wait();
++   // SAFETY: Discord's own arguments.
++   let message = unsafe { editable(closure, entry) };
++   if message.is_null() {
++      return message;
++   }
++   // SAFETY: a live message, whose ID the locator saw Discord read here.
++   let id = unsafe { message.add(*message_id).cast::<u64>().read_unaligned() };
++   if crate::accessories::bare_toolbar(id) {
++      std::ptr::null()
++   } else {
++      message
++   }
++}
++
++unsafe extern "C" fn detour(message: *const u8, user: u64) -> u8 {
++   let Check {
++      editable,
++      message_id,
++   } = CHECK.wait();
++   // SAFETY: Discord's own arguments.
++   let editable = unsafe { editable(message, user) };
++   if editable & 1 == 0 {
++      return editable;
++   }
++   // SAFETY: a live message, whose ID the locator saw Discord read here.
++   let id = unsafe { message.add(*message_id).cast::<u64>().read_unaligned() };
++   u8::from(!crate::accessories::bare_toolbar(id))
++}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index d684c89e..6e88f885 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -69,6 +69,7 @@ pub mod installer;
+ pub mod js;
+ pub mod links;
+ pub mod local;
++mod log_files;
+ pub mod markup;
+ pub mod moment;
+ pub mod native;
+@@ -801,6 +802,11 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
+    wasm::decorations::active(decoration)
+ }
+ 
++#[must_use]
++pub fn wasm_decorators(decoration: Decoration) -> Vec<String> {
++   wasm::decorations::plugins(decoration)
++}
++
+ /// What every wasm decorator at `decoration` draws for `id`, by priority.
+ /// Blocks on each plugin, so call it off Discord's UI threads. `None` when one
+ /// stayed busy, which redecorates `id` once that plugin is free.
+diff --git a/crates/runtime/src/log_files.rs b/crates/runtime/src/log_files.rs
+new file mode 100644
+index 00000000..cb8cedfe
+--- /dev/null
++++ b/crates/runtime/src/log_files.rs
+@@ -0,0 +1,313 @@
++use std::{
++   collections::VecDeque,
++   fmt,
++   fs::File,
++   io::Read as _,
++   path::Path,
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++   },
++};
++
++use serde::{
++   Deserialize,
++   Deserializer,
++   de::{
++      SeqAccess,
++      Visitor,
++   },
++};
++use serde_json::{
++   json,
++   value::RawValue,
++};
++
++const MODULE: &str = "message-logger";
++const KEY: &str = "plumecord:file";
++const SAVE: &str = "/save/";
++const OPEN: &str = "/open";
++
++const LARGEST: u64 = 64 << 20;
++const PIECE: usize = 256 << 10;
++const ENTRY: usize = 128 << 10;
++const ACCOUNT: usize = 24;
++
++const NO_LOG: &str = "That file is not a message log";
++const TOO_LARGE: &str = "That file is larger than 64 MB";
++const NOT_READ: &str = "That file can't be read";
++const NO_DIALOG: &str = "The file window did not open";
++
++enum State {
++   Waiting,
++   Answered(VecDeque<String>),
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++fn state() -> MutexGuard<'static, Option<State>> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn asks(plugin: &str, key: &str) -> bool {
++   plugin == MODULE && key.starts_with(KEY)
++}
++
++pub(crate) fn read(plugin: &str, key: &str) -> Option<Option<String>> {
++   if !asks(plugin, key) {
++      return None;
++   }
++   let mut state = state();
++   let answer = match state.as_mut() {
++      Some(State::Waiting) => return Some(Some("\"waiting\"".to_owned())),
++      Some(State::Answered(answers)) => answers.pop_front(),
++      None => None,
++   };
++   if answer.is_none() || matches!(&*state, Some(State::Answered(left)) if left.is_empty()) {
++      *state = None;
++   }
++   Some(answer)
++}
++
++pub(crate) fn forget(plugin: &str, key: &str) -> bool {
++   let asks = asks(plugin, key);
++   if asks {
++      let mut state = state();
++      if matches!(&*state, Some(State::Answered(_))) {
++         *state = None;
++      }
++   }
++   asks
++}
++
++pub(crate) fn ask(plugin: &str, key: &str, json: &str) -> Option<bool> {
++   if !asks(plugin, key) {
++      return None;
++   }
++   let what = key.strip_prefix(KEY).unwrap_or_default();
++   let name = what.strip_prefix(SAVE).filter(|name| !name.is_empty());
++   if name.is_none() && what != OPEN {
++      return Some(false);
++   }
++   {
++      let mut state = state();
++      if matches!(&*state, Some(State::Waiting)) {
++         return Some(false);
++      }
++      *state = Some(State::Waiting);
++   }
++   let started = match name {
++      Some(name) => {
++         crate::save::start_then(name.to_owned(), json.as_bytes().to_vec(), |saved| {
++            answer([match saved {
++               Ok(Some(name)) => json!({ "saved": name }).to_string(),
++               Ok(None) => "\"cancelled\"".to_owned(),
++               Err(refused) => json!({ "refused": refused }).to_string(),
++            }]);
++         })
++      },
++      None => {
++         std::thread::Builder::new()
++            .name("plumecord-open".to_owned())
++            .spawn(open)
++            .is_ok()
++      },
++   };
++   if !started {
++      answer([json!({ "refused": NO_DIALOG }).to_string()]);
++   }
++   Some(true)
++}
++
++fn answer(answers: impl Into<VecDeque<String>>) {
++   *state() = Some(State::Answered(answers.into()));
++}
++
++fn open() {
++   let picked = crate::platform().map(|platform| platform.open_path());
++   answer(match picked {
++      Some(Ok(Some(path))) => {
++         match log_in(&path) {
++            Ok(answers) => {
++               log::info!("log file: read one in {} pieces", answers.len());
++               answers
++            },
++            Err(refused) => {
++               log::warn!("log file: {refused}");
++               [json!({ "refused": refused }).to_string()].into()
++            },
++         }
++      },
++      Some(Ok(None)) => ["\"cancelled\"".to_owned()].into(),
++      Some(Err(_)) | None => [json!({ "refused": NO_DIALOG }).to_string()].into(),
++   });
++}
++
++fn log_in(path: &Path) -> Result<VecDeque<String>, &'static str> {
++   let file = File::open(path).map_err(|_| NOT_READ)?;
++   let about = file.metadata().map_err(|_| NOT_READ)?;
++   if !about.is_file() {
++      return Err(NOT_READ);
++   }
++   if about.len() > LARGEST {
++      return Err(TOO_LARGE);
++   }
++   let mut text = String::new();
++   let read = file
++      .take(LARGEST + 1)
++      .read_to_string(&mut text)
++      .map_err(|err| {
++         match err.kind() {
++            std::io::ErrorKind::InvalidData => NO_LOG,
++            _ => NOT_READ,
++         }
++      })?;
++   if read as u64 > LARGEST {
++      return Err(TOO_LARGE);
++   }
++   answers(&text).ok_or(NO_LOG)
++}
++
++fn answers(text: &str) -> Option<VecDeque<String>> {
++   #[derive(Deserialize)]
++   struct Log<'text> {
++      #[serde(borrow)]
++      account:  Option<&'text RawValue>,
++      messages: Pieces,
++   }
++
++   let log = serde_json::from_str::<Log<'_>>(text.trim_start_matches('\u{feff}')).ok()?;
++   let account = log
++      .account
++      .map(RawValue::get)
++      .filter(|account| account.len() <= ACCOUNT)
++      .unwrap_or("null");
++   let mut answers = log.messages.0;
++   answers.push_front(format!("{{\"account\":{account}}}"));
++   answers.push_back("\"end\"".to_owned());
++   Some(answers)
++}
++
++struct Pieces(VecDeque<String>);
++
++impl<'de> Deserialize<'de> for Pieces {
++   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++      struct Entries;
++
++      impl<'de> Visitor<'de> for Entries {
++         type Value = Pieces;
++
++         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++            formatter.write_str("a list of messages")
++         }
++
++         fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Pieces, A::Error> {
++            let mut pieces = VecDeque::new();
++            let mut piece = String::from("[");
++            while let Some(entry) = entries.next_element::<&RawValue>()? {
++               let entry = Some(entry.get())
++                  .filter(|entry| {
++                     entry.len() <= ENTRY && serde_json::from_str::<serde_json::Value>(entry).is_ok()
++                  })
++                  .unwrap_or("null");
++               if piece.len() > 1 {
++                  if piece.len() + entry.len() > PIECE {
++                     piece.push(']');
++                     pieces.push_back(std::mem::replace(&mut piece, String::from("[")));
++                  } else {
++                     piece.push(',');
++                  }
++               }
++               piece.push_str(entry);
++            }
++            if piece.len() > 1 {
++               piece.push(']');
++               pieces.push_back(piece);
++            }
++            Ok(Pieces(pieces))
++         }
++      }
++
++      deserializer.deserialize_seq(Entries)
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_log_comes_in_pieces_with_its_account() {
++      let entry = format!("{{\"id\":\"1\",\"content\":\"{}\"}}", "a".repeat(100_000));
++      let text = format!(
++         "\u{feff}{{\"version\":1,\"account\":\"42\",\"messages\":[{entry}, {entry},{entry}]}}"
++      );
++      let answers = Vec::from(answers(&text).unwrap());
++      assert_eq!(answers.len(), 4);
++      assert_eq!(answers[0], r#"{"account":"42"}"#);
++      assert_eq!(answers[1], format!("[{entry},{entry}]"));
++      assert_eq!(answers[2], format!("[{entry}]"));
++      assert_eq!(answers[3], "\"end\"");
++   }
++
++   #[test]
++   fn a_log_of_equicord_names_no_account() {
++      let found = answers(r#"{ "messages": [ {"message_id":"1"} ] }"#).unwrap();
++      assert_eq!(found, [r#"{"account":null}"#, r#"[{"message_id":"1"}]"#, "\"end\""]);
++      assert_eq!(answers(r#"{"messages":[]}"#).unwrap(), [r#"{"account":null}"#, "\"end\""]);
++   }
++
++   #[test]
++   fn an_entry_too_long_for_a_message_is_left_out() {
++      let text = format!("{{\"messages\":[\"{}\",1]}}", "a".repeat(ENTRY));
++      assert_eq!(answers(&text).unwrap()[1], "[null,1]");
++   }
++
++   #[test]
++   fn an_entry_nobody_can_read_leaves_the_others_alone() {
++      let text = r#"{"messages":[1,{"content":"\ud83d"},1e999,2]}"#;
++      assert_eq!(answers(text).unwrap()[1], "[1,null,null,2]");
++   }
++
++   #[test]
++   fn anything_else_is_no_log() {
++      for text in [
++         "",
++         "[]",
++         "{}",
++         "null",
++         r#"{"messages":{}}"#,
++         r#"{"messages":[1}"#,
++         r#"{"messages":[1]} and more"#,
++      ] {
++         assert_eq!(answers(text), None, "{text}");
++      }
++      let account = format!("{{\"account\":[{}1],\"messages\":[]}}", "1,".repeat(20));
++      assert_eq!(answers(&account).unwrap()[0], r#"{"account":null}"#);
++   }
++
++   #[test]
++   fn only_a_file_of_a_bearable_size_is_read() {
++      let dir = std::env::temp_dir().join(format!("plumecord-log-{}", std::process::id()));
++      std::fs::create_dir_all(&dir).unwrap();
++      let path = dir.join("log.json");
++      std::fs::write(&path, br#"{"messages":[1]}"#).unwrap();
++      assert_eq!(log_in(&path).map(|answers| answers.len()), Ok(3));
++      std::fs::write(&path, b"\xff\xfe{").unwrap();
++      assert_eq!(log_in(&path), Err(NO_LOG));
++      File::create(&path).unwrap().set_len(LARGEST + 1).unwrap();
++      assert_eq!(log_in(&path), Err(TOO_LARGE));
++      assert_eq!(log_in(&dir), Err(NOT_READ));
++      std::fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[test]
++   fn only_the_module_has_the_key() {
++      assert_eq!(read("another", "plumecord:file"), None);
++      assert_eq!(ask("another", "plumecord:file/open", "true"), None);
++      assert!(!forget("another", "plumecord:file"));
++      assert_eq!(read(MODULE, "saved:42"), None);
++      assert_eq!(ask(MODULE, "plumecord:file/delete", "true"), Some(false));
++   }
++}
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 2ac64ad1..9d6aa0d9 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -2226,6 +2226,10 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   fn open_path(&self) -> Result<Option<PathBuf>, UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
+    fn show_in_folder(&self, _path: &Path) -> Result<(), UiRefusal> {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+diff --git a/crates/runtime/src/save.rs b/crates/runtime/src/save.rs
+index 814af54b..395352ce 100644
+--- a/crates/runtime/src/save.rs
++++ b/crates/runtime/src/save.rs
+@@ -805,6 +805,8 @@ fn told(saving: Option<Saving>, saved: Result<Option<Saved>, Refused>) -> Option
+    }
+ }
+ 
++const UNFINISHED: &str = "Another save is not finished yet";
++
+ static BUSY: AtomicBool = AtomicBool::new(false);
+ static PRESSED: Mutex<Option<String>> = Mutex::new(None);
+ 
+@@ -836,6 +838,35 @@ pub(crate) fn start_bytes(name: String, bytes: Vec<u8>) {
+    run(None, move |platform| save_bytes(&name, &bytes, &platform));
+ }
+ 
++pub(crate) fn start_then(
++   name: String,
++   bytes: Vec<u8>,
++   done: impl FnOnce(Result<Option<String>, &'static str>) + Send + 'static,
++) -> bool {
++   let Some(platform) = crate::platform() else {
++      return false;
++   };
++   if BUSY.swap(true, Ordering::AcqRel) {
++      done(Err(UNFINISHED));
++      return true;
++   }
++   let busy = Busy;
++   std::thread::Builder::new()
++      .name("plumecord-save".to_owned())
++      .spawn(move || {
++         let _busy = busy;
++         let saved = save_bytes(&name, &bytes, &platform);
++         done(match saved {
++            Ok(saved) => Ok(saved.map(|saved| saved.name)),
++            Err(refused) => {
++               log::warn!("save: refused, {refused:?}");
++               Err(refused.text(None))
++            },
++         });
++      })
++      .is_ok()
++}
++
+ pub fn start_link(url: &str, failed: impl FnOnce(&str) + Send + 'static) -> bool {
+    let (Some(platform), Some(name)) = (crate::platform(), download_name(url)) else {
+       return false;
+@@ -875,7 +906,7 @@ fn run(
+       return;
+    };
+    if BUSY.swap(true, Ordering::AcqRel) {
+-      platform.toast("Another save is not finished yet");
++      platform.toast(UNFINISHED);
+       return;
+    }
+    let busy = Busy;
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index 83b8abcf..1191515d 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -190,6 +190,15 @@ impl ui::HostDecorator for Guest {
+    }
+ }
+ 
++#[must_use]
++pub fn plugins(decoration: Decoration) -> Vec<String> {
++   lock(&REGISTRATIONS)
++      .iter()
++      .filter(|registration| registration.decorator.decoration == decoration)
++      .map(|registration| registration.decorator.plugin.clone())
++      .collect()
++}
++
+ #[must_use]
+ pub fn active(decoration: Decoration) -> bool {
+    COUNTS[slot(decoration)].load(Ordering::Acquire) > 0
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index a8c1c75c..65501d2c 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -51,6 +51,8 @@ pub mod fields;
+ #[cfg(desktop_locators)]
+ pub mod links;
+ #[cfg(desktop_locators)]
++pub mod edited_mark;
++#[cfg(desktop_locators)]
+ pub mod favorite_media;
+ #[cfg(desktop_locators)]
+ pub mod serde_layout;
+@@ -59,6 +61,8 @@ pub mod debug_layout;
+ #[cfg(desktop_locators)]
+ pub mod folder_icon;
+ #[cfg(desktop_locators)]
++pub mod folds;
++#[cfg(desktop_locators)]
+ pub mod elements;
+ #[cfg(desktop_locators)]
+ pub mod emoji_sets;
+@@ -1395,6 +1399,30 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "search row icon",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let menu = menu::message_context_menu(ix)?;
++         let search = menu::search_menu(ix, &menu)?;
++         menu::row_picture(ix, &menu, search).map(|found| format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "right click menu",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         hookable(ix, menu::right_click_menu(ix, &menu::message_context_menu(ix)?)?)
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "search result menu",
+       families: DESKTOP,
+@@ -1781,6 +1809,21 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| message::message_row(ix).map(|row| format!("{row:x?}")),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "message folds",
++      families: DESKTOP,
++      run:      |ix| folds::folds(ix).map(|found| format!("{found:x?}")),
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "message up arrow",
++      families: DESKTOP,
++      run:      |ix| {
++         let id = message::message_writer(ix)?.message_id;
++         chat::own_editable(ix, id).map(|found| format!("{found:x?}, id +{id:#x}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "message json",
+       families: DESKTOP,
+@@ -2741,10 +2784,25 @@ pub const LOCATORS: &[Locator] = &[
+          let found = hover_bar::hover_bar(ix)?;
+          hookable(ix, found.bar)?;
+          hookable(ix, found.frame)?;
++         if found.bare.is_none() {
++            return Err("its props can't be read, Discord's buttons stay".to_owned());
++         }
+          Ok(format!("{found:x?}"))
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "edited mark",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let name = edited_mark::edited_mark(ix)?;
++         hookable(ix, name)
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "avatar crop",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/chat.rs b/crates/sigs/src/locate/chat.rs
+index ea321dc8..2377e136 100644
+--- a/crates/sigs/src/locate/chat.rs
++++ b/crates/sigs/src/locate/chat.rs
+@@ -1,8 +1,15 @@
+ //! The chat pane's message commands (reply, edit), which the message menu's
+ //! items and the row's hover buttons run.
+ 
++#[cfg(desktop_locators)]
++use iced_x86::{
++   Mnemonic,
++   OpKind,
++};
+ use phoenix_hook::arm64::Insn;
+ 
++#[cfg(desktop_locators)]
++use crate::index::Reg;
+ use crate::{
+    Found,
+    index::{
+@@ -32,8 +39,11 @@ pub struct PaneCommands {
+ }
+ 
+ /// `MessageCommand` numbers, as `chat/message_command.rs` matches them.
+-const REPLY: u64 = 0;
+-const EDIT: u64 = 1;
++pub const REPLY: u64 = 0;
++pub const EDIT: u64 = 1;
++const THREAD: u64 = 2;
++const FORWARD: u64 = 4;
++const PIN: u64 = 10;
+ const DELETE: u64 = 12;
+ 
+ /// `chat/message_command.rs` runs a command on the pane.
+@@ -89,6 +99,287 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
+    })
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct PinCommand {
++   pub run:     usize,
++   pub command: u8,
++}
++
++pub fn pin_command(ix: &Index<'_>) -> Found<PinCommand> {
++   /// Steps before the call that set its arguments.
++   const ARGS: usize = 12;
++   let (runner, shim) = command_runner(ix)?;
++   let find = |via: usize| command_callback(ix, via, PIN, b"pin");
++   let (via, callback) = match find(shim.start) {
++      Ok(callback) => (shim, callback),
++      Err(err) => {
++         let callback = find(runner.start).map_err(|_| err)?;
++         (callback, callback)
++      },
++   };
++   if !menu_item_runs(ix, b"pin", handler(ix, &callback)?) {
++      return Err("the menu's pin item does not run the pin command".to_owned());
++   }
++   let skip = ix.isa.arg(3).ok_or("no fourth argument register")?;
++   let steps = via.flat_steps();
++   let call = steps
++      .iter()
++      .position(|step| via.callee(step) == Some(runner.start))
++      .ok_or("the pin command does not reach its runner")?;
++   if !steps[call.saturating_sub(ARGS)..call]
++      .iter()
++      .any(|step| step.writes & (1 << skip) != 0)
++   {
++      return Err("the pin command hands its runner no skip".to_owned());
++   }
++   Ok(PinCommand {
++      run:     runner.start,
++      command: PIN.to_le_bytes()[0],
++   })
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub enum OwnEditable {
++   /// `fn(&Message, user id) -> bool`.
++   Message(usize),
++   Entry(usize),
++}
++
++/// Locates what tells whether the user may edit a message.
++///
++/// The Up arrow in an empty message box asks it of one message after the other
++/// from the newest on. `id` is where a message keeps its id.
++///
++/// ```text
++/// predicate: ..; mov rax, [message + author]; cmp [rax + id], user; jne no; ..
++/// caller:    ..; lea message, [rc + 0x10]; ..; call predicate; ..
++///            mov _, [rc + 0x10 + id]                      (what it edits)
++/// ```
++///
++/// From 102200 on it takes an entry of the list instead, and answers with the
++/// message in it.
++///
++/// ```text
++/// predicate: cmp byte [entry + 8], 0; jne no; mov rc, [entry]; ..
++///            mov user, [[[closure]]]; mov _, [rc + 0x10 + author]
++///            cmp [_ + id], user; jne no; ..; lea _, [rc + 0x10]; ..
++/// ```
++#[cfg(desktop_locators)]
++pub fn own_editable(ix: &Index<'_>, id: usize) -> Found<OwnEditable> {
++   /// The predicate compares the author this early.
++   const HEAD: usize = 16;
++   /// An `Rc`'s counts, ahead of the message.
++   const COUNTS: isize = 0x10;
++   if !matches!(ix.isa, Isa::X86_64 { .. }) {
++      return Err("the Up arrow's check reads x86-64 code only".to_owned());
++   }
++   let id = COUNTS + isize::try_from(id).map_err(|err| err.to_string())?;
++   let (message, user) = (
++      ix.isa.arg(0).ok_or("no argument registers")?,
++      ix.isa.arg(1).ok_or("no argument registers")?,
++   );
++   let entries = ix.heads(ENTRY_HEAD, |steps| compares_entry(ix, steps));
++   if entries.len() != 0 {
++      return entries
++         .one("the Up arrow's check of an entry")
++         .map(|func| OwnEditable::Entry(func.start));
++   }
++   ix.heads(HEAD, |steps| compares_author(ix, steps, message, user))
++      .filter(|func| {
++         func.callers().iter().any(|caller| {
++            let steps = caller.steps();
++            let Some(call) = steps
++               .iter()
++               .position(|step| step.op == Op::Call(func.start))
++            else {
++               return false;
++            };
++            steps[..call].iter().rev().take(HEAD).any(|step| {
++               matches!(step.op, Op::Offset { reg, base: rc, offset: COUNTS }
++                  if reg == message
++                     && steps[call..].iter().any(|step| {
++                        matches!(step.op, Op::Load { base, offset, size: 8, .. }
++                           if base == rc && offset == id)
++                     }))
++            })
++         })
++      })
++      .one("the Up arrow's check")
++      .map(|func| OwnEditable::Message(func.start))
++}
++
++#[cfg(desktop_locators)]
++const ENTRY_HEAD: usize = 64;
++
++#[cfg(desktop_locators)]
++fn compares_entry(ix: &Index<'_>, steps: &[Step]) -> bool {
++   const FLAG: isize = 8;
++   /// An `Rc`'s counts, ahead of the message.
++   const COUNTS: isize = 0x10;
++   let (Some(closure), Some(entry)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
++      return false;
++   };
++   if !matches!(steps.first(), Some(Step {
++      op: Op::CmpMem { base, offset: FLAG, size: 1, value: 0 }, ..
++   }) if *base == entry)
++   {
++      return false;
++   }
++   let mut led = [None::<u8>; 32];
++   let (mut rc, mut author) = (None, None);
++   let mut compared = false;
++   led[usize::from(closure)] = Some(0);
++   for step in steps {
++      if matches!(step.op, Op::Call(_)) {
++         return false;
++      }
++      if let Some(author) = author
++         && let Some(user) = led.iter().position(|led| *led == Some(3))
++         && super::selectable::accesses(ix, step)
++            .iter()
++            .any(|access| access.base == author && access.size == 8 && !access.write)
++         && Reg::try_from(user).is_ok_and(|user| compares_with(ix, step, user))
++      {
++         compared = true;
++      }
++      if compared
++         && let Some(rc) = rc
++         && matches!(step.op, Op::Offset { base, offset: COUNTS, .. } if base == rc)
++      {
++         return true;
++      }
++      let (mut next, mut holds, mut field) = (None, false, false);
++      if let Op::Load {
++         base,
++         offset,
++         size: 8,
++         ..
++      } = step.op
++      {
++         holds = base == entry && offset == 0 && rc.is_none();
++         field = rc == Some(base) && offset > COUNTS;
++         next = led[usize::from(base)]
++            .filter(|&times| offset == 0 && times < 3)
++            .map(|times| times + 1);
++      }
++      for reg in (0..32).filter(|reg| step.writes & (1 << reg) != 0) {
++         led[usize::from(reg)] = next;
++         if holds {
++            rc = Some(reg);
++         } else if rc == Some(reg) {
++            rc = None;
++         }
++         if field && !compared {
++            author = Some(reg);
++         } else if author == Some(reg) {
++            author = None;
++         }
++      }
++   }
++   false
++}
++
++/// Whether `steps`, a function's head, compares a field of what `message`
++/// points at with `user`, both as they came in, before it calls anything.
++#[cfg(desktop_locators)]
++fn compares_author(ix: &Index<'_>, steps: &[Step], message: Reg, user: Reg) -> bool {
++   let mut author = None;
++   for step in steps {
++      if matches!(step.op, Op::Call(_)) {
++         return false;
++      }
++      if let Some(author) = author
++         && super::selectable::accesses(ix, step)
++            .iter()
++            .any(|access| access.base == author && access.size == 8 && !access.write)
++         && compares_with(ix, step, user)
++      {
++         return true;
++      }
++      match step.op {
++         Op::Load {
++            reg,
++            base,
++            size: 8,
++            ..
++         } if base == message => author = Some(reg),
++         _ => {
++            if author.is_some_and(|author| step.writes & (1 << author) != 0) {
++               author = None;
++            }
++         },
++      }
++      if step.writes & (1 << message | 1 << user) != 0 {
++         return false;
++      }
++   }
++   false
++}
++
++/// Whether `step` is `cmp [..], reg`.
++#[cfg(desktop_locators)]
++fn compares_with(ix: &Index<'_>, step: &Step, reg: Reg) -> bool {
++   super::rows::decode(ix, step).is_some_and(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op_kind(0) == OpKind::Memory
++         && insn.op_kind(1) == OpKind::Register
++         && insn.op1_register().is_gpr64()
++         && insn.op1_register().number() == usize::from(reg)
++   })
++}
++
++/// The function running every message command, and its busiest caller, the
++/// shim menu items go through.
++fn command_runner<'ix>(ix: &'ix Index<'_>) -> Found<(Func<'ix>, Func<'ix>)> {
++   let mut runner = ix
++      .source("message_command.rs")
++      .iter()
++      .flat_map(|func| {
++         let callers = func.callers().iter().copied().collect::<Vec<_>>();
++         std::iter::once(*func).chain(callers)
++      })
++      .filter_map(|func| func.callers().one("").ok())
++      .filter(|runner| runner.callers().iter().count() >= 2)
++      .collect::<Vec<_>>();
++   runner.sort_unstable_by_key(|func| func.start);
++   runner.dedup_by_key(|func| func.start);
++   let [runner] = runner.as_slice() else {
++      return Err(format!("message command runners: {runner:?}"));
++   };
++   let shim = runner
++      .callers()
++      .iter()
++      .max_by_key(|func| func.flat_callers().iter().count())
++      .copied()
++      .ok_or("message command runner has no callers")?;
++   Ok((*runner, shim))
++}
++
++/// The update callback running `command` through `via`.
++fn command_callback<'ix>(
++   ix: &'ix Index<'_>,
++   via: usize,
++   command: u64,
++   id: &[u8],
++) -> Found<Func<'ix>> {
++   let mut found = ix
++      .func(via)?
++      .flat_callers()
++      .iter()
++      .filter(|func| passes(ix, func, via, command))
++      .copied()
++      .collect::<Vec<_>>();
++   // 101557 also runs reply from a second closure, so the menu's item picks
++   // between them.
++   if found.len() > 1 {
++      found.retain(|func| handler(ix, func).is_ok_and(|run| menu_item_runs(ix, id, run)));
++   }
++   match found.as_slice() {
++      [func] => Ok(*func),
++      funcs => Err(format!("message command {command} callbacks: {funcs:?}")),
++   }
++}
++
+ /// The handler of "Record Voice Message" in the message box's `+` menu.
+ ///
+ /// It is `fn(pane: &WeakEntity<ChatPaneView>, app: &&mut App, channel_id:
+@@ -226,58 +517,6 @@ pub fn delete_command(ix: &Index<'_>) -> Found<DeleteCommand> {
+    })
+ }
+ 
+-/// The function running every message command, and its busiest caller, the
+-/// shim menu items go through.
+-fn command_runner<'ix>(ix: &'ix Index<'_>) -> Found<(Func<'ix>, Func<'ix>)> {
+-   let mut runner = ix
+-      .source("message_command.rs")
+-      .iter()
+-      .flat_map(|func| {
+-         let callers = func.callers().iter().copied().collect::<Vec<_>>();
+-         std::iter::once(*func).chain(callers)
+-      })
+-      .filter_map(|func| func.callers().one("").ok())
+-      .filter(|runner| runner.callers().iter().count() >= 2)
+-      .collect::<Vec<_>>();
+-   runner.sort_unstable_by_key(|func| func.start);
+-   runner.dedup_by_key(|func| func.start);
+-   let [runner] = runner.as_slice() else {
+-      return Err(format!("message command runners: {runner:?}"));
+-   };
+-   let shim = runner
+-      .callers()
+-      .iter()
+-      .max_by_key(|func| func.flat_callers().iter().count())
+-      .copied()
+-      .ok_or("message command runner has no callers")?;
+-   Ok((*runner, shim))
+-}
+-
+-/// The update callback running `command` through `via`.
+-fn command_callback<'ix>(
+-   ix: &'ix Index<'_>,
+-   via: usize,
+-   command: u64,
+-   id: &[u8],
+-) -> Found<Func<'ix>> {
+-   let mut found = ix
+-      .func(via)?
+-      .flat_callers()
+-      .iter()
+-      .filter(|func| passes(ix, func, via, command))
+-      .copied()
+-      .collect::<Vec<_>>();
+-   // 101557 also runs reply from a second closure, so the menu's item picks
+-   // between them.
+-   if found.len() > 1 {
+-      found.retain(|func| handler(ix, func).is_ok_and(|run| menu_item_runs(ix, id, run)));
+-   }
+-   match found.as_slice() {
+-      [func] => Ok(*func),
+-      funcs => Err(format!("message command {command} callbacks: {funcs:?}")),
+-   }
+-}
+-
+ /// Whether some menu builds its item with id `id` around a click handler that
+ /// calls `handler`.
+ ///
+@@ -476,17 +715,7 @@ fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
+          _ => return None,
+       }
+    }
+-   let mut block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
+-   // macOS x86-64 2.0.101557 jumps from each case to a shared `pop rbp; ret`.
+-   if let Some(jump) = block.iter().take(8).position(|step| matches!(step.op, Op::Jump(_)))
+-      && !block[..jump].iter().any(|step| step.op == Op::Ret)
+-      && let Op::Jump(tail) = block[jump].op
+-      && (func.start..func.end).contains(&tail)
+-   {
+-      block.truncate(jump);
+-      block.extend(crate::index::op::decode(ix.image, ix.isa, tail, func.end));
+-   }
+-   let ret = block.iter().take(8).position(|step| step.op == Op::Ret)?;
++   let ret = block.iter().position(|step| step.op == Op::Ret)?;
+    let regs = crate::locate::regs_of(ix, &block[..=ret]);
+    // A `&str` comes back in the first two return registers.
+    let (Val::Addr(text), Val::Imm(size @ 1..=LONGEST)) = (regs[ret][0], regs[ret][2]) else {
+@@ -632,3 +861,66 @@ fn moved_halves(steps: &[Step]) -> Vec<u64> {
+    }
+    halves
+ }
++
++#[cfg(all(test, desktop_locators))]
++mod tests {
++   use super::{
++      OwnEditable,
++      own_editable,
++   };
++   use crate::index::test_image::{
++      BASE,
++      ROOM,
++      call,
++      x86_64,
++   };
++
++   #[test]
++   fn the_up_arrow_check_is_the_one_whose_caller_takes_the_message_id() {
++      const ID: usize = 0x1E8;
++      let check = [
++         0x4C, 0x8B, 0x81, 0x10, 0x02, 0, 0, // mov r8, [rcx + 0x210]
++         0x48, 0x8B, 0x81, 0xD0, 0x01, 0, 0, // mov rax, [rcx + 0x1d0]
++         0x48, 0x39, 0x50, 0x38, // cmp [rax + 0x38], rdx
++         0x0F, 0x94, 0xC0, 0xC3, // sete al; ret
++      ];
++      let caller = |at: usize, to: usize, id: u8| {
++         let mut code = vec![0x49, 0x8D, 0x4C, 0x24, 0x10]; // lea rcx, [r12 + 0x10]
++         code.extend(call(BASE + ROOM * at + code.len(), to));
++         code.extend([0x49, 0x8B, 0x8C, 0x24, id, 0x01, 0, 0, 0xC3]); // mov rcx, [r12 + id]; ret
++         code
++      };
++      let found = |id: u8| {
++         let (one, other) = (caller(2, 0, id), caller(3, 1, 0xA0));
++         x86_64(&[&check, &check, &one, &other], |ix| own_editable(ix, ID))
++      };
++      assert_eq!(found(0xF8), Ok(OwnEditable::Message(BASE)));
++      assert!(found(0xA8).is_err());
++   }
++
++   #[test]
++   fn the_up_arrow_check_of_102200_takes_an_entry() {
++      let check = |counts: u8| {
++         [
++            0x80, 0x7A, 0x08, 0x00,
++            0x75, 0x25,
++            0x48, 0x8B, 0x12,
++            0x48, 0x8B, 0x01,
++            0x48, 0x8B, 0x00,
++            0x48, 0x8B, 0x00,
++            0x48, 0x8B, 0x8A, 0xE0, 0x01, 0, 0,
++            0x48, 0x39, 0x41, 0x38,
++            0x75, 0x0F,
++            0x48, 0x8D, 0x4A, counts,
++            0x31, 0xC0,
++            0x80, 0x7A, 0x50, 0x00,
++            0x48, 0x0F, 0x44, 0xC1,
++            0xC3,
++            0x31, 0xC0, 0xC3,
++         ]
++      };
++      let found = |counts| x86_64(&[&check(counts)], |ix| own_editable(ix, 0x1E8));
++      assert_eq!(found(0x10), Ok(OwnEditable::Entry(BASE)));
++      assert!(found(0x18).is_err());
++   }
++}
+diff --git a/crates/sigs/src/locate/edited_mark.rs b/crates/sigs/src/locate/edited_mark.rs
+new file mode 100644
+index 00000000..b17ba05e
+--- /dev/null
++++ b/crates/sigs/src/locate/edited_mark.rs
+@@ -0,0 +1,66 @@
++use iced_x86::Mnemonic;
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::Index,
++   only,
++};
++
++const NAME: &[u8] = b"\x07edited-\xc0";
++const REACH: usize = 40;
++
++pub fn edited_mark(ix: &Index<'_>) -> Found<usize> {
++   let templates = ix.text(NAME);
++   let mut names = Vec::new();
++   for func in ix.literal(NAME).iter() {
++      let body = insns(ix, func);
++      for (at, insn) in body.iter().enumerate() {
++         let loads = insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && usize::try_from(insn.memory_displacement64())
++               .is_ok_and(|target| templates.contains(&target));
++         if !loads {
++            continue;
++         }
++         names.push(
++            body[at..]
++               .iter()
++               .take(REACH)
++               .filter(|insn| insn.is_call_near())
++               .nth(1)
++               .and_then(|insn| usize::try_from(insn.near_branch64()).ok())
++               .ok_or("the edited mark's name goes nowhere")?,
++         );
++      }
++   }
++   let name = only(names, "edited mark name")?;
++   let words = phoenix_hook::x86::stack_arity(ix.image, name)?;
++   if words != 0 {
++      return Err(format!("{name:#x} reads {words} argument words"));
++   }
++   if !reads_text(ix, name)? {
++      return Err(format!("{name:#x} does not take a text second"));
++   }
++   Ok(name)
++}
++
++fn reads_text(ix: &Index<'_>, func: usize) -> Found<bool> {
++   use iced_x86::Register::{
++      RAX,
++      RDX,
++   };
++
++   let body = insns(ix, &ix.func(func)?);
++   let mut read = [false; 2];
++   for insn in body.iter().take_while(|insn| !insn.is_call_near()) {
++      if insn.mnemonic() == Mnemonic::Mov && matches!(insn.memory_base(), RAX | RDX) {
++         match insn.memory_displacement64() {
++            0x8 => read[0] = true,
++            0x10 => read[1] = true,
++            _ => {},
++         }
++      }
++   }
++   Ok(read == [true; 2])
++}
+diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
+index 884008b6..ff9e7ba7 100644
+--- a/crates/sigs/src/locate/header.rs
++++ b/crates/sigs/src/locate/header.rs
+@@ -386,6 +386,9 @@ fn name_site(
+       producer,
+       slot: usize::try_from(id - frame)
+          .map_err(|_| format!("header message id below the frame ({id:#x})"))?,
++      row: ix
++         .function(call.at)
++         .filter(|helper| helper.start != builder && returns_row(ix, helper, call.at))
+          .and_then(|helper| row_call(ix, steps, &regs, helper.start, id)),
+    })
+ }
+@@ -418,6 +421,34 @@ fn row_call(
+    })
+ }
+ 
++/// Whether `helper` takes at most four arguments, all in registers, and
++/// returns the node its call at `site` returned, handed on from call to call.
++fn returns_row(ix: &Index<'_>, helper: &Func<'_>, site: usize) -> bool {
++   let Some(node) = ix.isa.arg(0) else {
++      return false;
++   };
++   if phoenix_hook::x86::stack_arity(ix.image, helper.start) != Ok(0) {
++      return false;
++   }
++   let (ret, steps) = (ix.isa.ret(), helper.steps());
++   let Some(at) = steps.iter().position(|step| step.at == site) else {
++      return false;
++   };
++   let mut handed_on = false;
++   for step in &steps[at + 1..] {
++      match step.op {
++         Op::Ret => return !handed_on,
++         Op::Call(_) if handed_on => handed_on = false,
++         Op::Move { dst, src } if dst == node && src == ret => handed_on = true,
++         Op::Call(_) | Op::Jump(_) | Op::Branch(_) => return false,
++         _ if !handed_on && step.writes & (1 << ret) != 0 => return false,
++         _ if handed_on && step.writes & (1 << node) != 0 => return false,
++         _ => {},
++      }
++   }
++   false
++}
++
+ /// The calls adding the name in the helpers only `builder` calls: the builder
+ /// hands a helper the name in an argument after the first, and the helper adds
+ /// it with `child_node` directly or after one call taking it first.
+@@ -768,6 +799,8 @@ pub struct NameStyle {
+    pub typography:  usize,
+    /// The name's text style, before a setting adds to it for bolder names.
+    pub style:       u32,
++   /// The text style of the time beside the name, as every builder sets it.
++   pub time:        Option<u32>,
+    /// How Discord's zoom applies to a size.
+    pub scale:       Scale,
+    /// `line_height(node, px: f32) -> node`.
+@@ -1466,7 +1499,39 @@ pub fn name_style(ix: &Index<'_>, header: &MessageHeader) -> Found<NameStyle> {
+       .collect::<Vec<_>>();
+    styles.sort_by_key(|style| style.typography);
+    styles.dedup();
+-   one("name style", &styles)
++   let style = one("name style", &styles)?;
++   Ok(NameStyle {
++      time: time_style(ix, header, style.typography),
++      ..style
++   })
++}
++
++/// The one style the builders themselves hand `typography`, on the time: the
++/// name's is set by its producer.
++fn time_style(ix: &Index<'_>, header: &MessageHeader, typography: usize) -> Option<u32> {
++   const ARGS: usize = 4;
++   let style = ix.isa.arg(1)?;
++   let mut styles = Vec::new();
++   for builder in builders(header) {
++      let steps = ix.func(builder).ok()?.steps();
++      let set = steps.iter().enumerate().find_map(|(at, step)| {
++         if step.op != Op::Call(typography) {
++            return None;
++         }
++         steps[at.saturating_sub(ARGS)..at]
++            .iter()
++            .rev()
++            .find_map(|step| {
++               match step.op {
++                  Op::Imm { reg, value } if reg == style => u32::try_from(value).ok(),
++                  _ => None,
++               }
++            })
++      })?;
++      styles.push(set);
++   }
++   styles.dedup();
++   one("time style", &styles).ok()
+ }
+ 
+ /// The [`NameStyle`] `func` sets on a node, if it styles one as a name.
+@@ -1489,6 +1554,7 @@ fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
+       Some(NameStyle {
+          typography,
+          style,
++         time: None,
+          scale,
+          line_height,
+          height,
+diff --git a/crates/sigs/src/locate/hover_bar.rs b/crates/sigs/src/locate/hover_bar.rs
+index 24126c14..9c6f9515 100644
+--- a/crates/sigs/src/locate/hover_bar.rs
++++ b/crates/sigs/src/locate/hover_bar.rs
+@@ -19,11 +19,20 @@ const CHOOSE_WORDS: usize = 5;
+ const ARGS: usize = 12;
+ const FRAME: &[u8] = b"hover-bar-frame";
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct HoverBar {
+    pub bar:        usize,
+    pub frame:      usize,
+    pub message_at: usize,
++   pub bare:       Option<Bare>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Bare {
++   pub size:   usize,
++   pub other:  usize,
++   pub counts: [usize; 2],
++   pub flags:  Vec<(usize, u8)>,
+ }
+ 
+ pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
+@@ -54,9 +63,125 @@ pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
+       bar: bar.start,
+       frame: frame.start,
+       message_at,
++      bare: bare(ix, &insns(ix, &bar), frame.start as u64),
+    })
+ }
+ 
++fn bare(ix: &Index<'_>, body: &[Instruction], frame: u64) -> Option<Bare> {
++   const MOST: usize = 0x100;
++   const BUTTONS: std::ops::RangeInclusive<usize> = 6..=16;
++
++   let props = body
++      .iter()
++      .take_while(|insn| !insn.is_call_near())
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::RCX
++      })?
++      .op0_register();
++   let field = |insn: &Instruction| {
++      let reads = (0..insn.op_count()).any(|op| insn.op_kind(op) == OpKind::Memory);
++      (reads
++         && [props, Register::RCX].contains(&insn.memory_base())
++         && insn.memory_index() == Register::None)
++         .then(|| usize::try_from(insn.memory_displacement64()).ok())
++         .flatten()
++   };
++   let tests = |insn: &&Instruction| {
++      insn.mnemonic() == Mnemonic::Cmp && insn.memory_size().size() == 1 && field(insn).is_some()
++   };
++   let drawn = body
++      .iter()
++      .position(|insn| insn.is_call_near() && insn.near_branch64() == frame)?;
++   let (before, after) = body.split_at(drawn + 1);
++   let other = field(before.iter().find(tests)?)?;
++   let end = after.iter().position(|insn| tests(&insn))?;
++   let buttons = &after[..end];
++   let mut flags = Vec::new();
++   for (at, insn) in buttons.iter().enumerate() {
++      let loads = insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Register
++         && insn.op0_register().size() == 1;
++      let Some(flag) = field(insn).filter(|_| loads) else {
++         continue;
++      };
++      let button = buttons[at..].iter().find(|insn| insn.is_call_near())?;
++      let button = insns(ix, &ix.func(usize::try_from(button.near_branch64()).ok()?).ok()?);
++      let first = button.iter().find(|insn| insn.mnemonic() == Mnemonic::Cmp)?;
++      let direct = insn.op0_register() == Register::R8L;
++      let off = match (first.op0_kind(), first.immediate8()) {
++         (OpKind::Memory, 1) if !direct => 0,
++         (OpKind::Register, none) if direct && first.op0_register() == Register::R8L => none,
++         _ => return None,
++      };
++      flags.push((flag, off));
++   }
++   let counts = <[usize; 2]>::try_from(counts(before, &field)).ok()?;
++   let size = body
++      .iter()
++      .filter(|insn| insn.memory_base() == props)
++      .filter_map(|insn| Some(field(insn)? + insn.memory_size().size()))
++      .chain(flags.iter().map(|&(flag, _)| flag + 1))
++      .chain([other + 1])
++      .max()?
++      .next_multiple_of(8);
++   (BUTTONS.contains(&flags.len()) && size <= MOST).then_some(Bare {
++      size,
++      other,
++      counts,
++      flags,
++   })
++}
++
++fn counts(body: &[Instruction], field: &impl Fn(&Instruction) -> Option<usize>) -> Vec<usize> {
++   let mut held: Vec<(Register, usize)> = Vec::new();
++   let mut counts = Vec::new();
++   for insn in body {
++      if insn.is_call_near() {
++         break;
++      }
++      let to = insn.op0_register();
++      if insn.op0_kind() != OpKind::Register || !to.is_gpr64() {
++         continue;
++      }
++      let from = |held: &[(Register, usize)], reg: Register| {
++         held.iter().find(|(known, _)| *known == reg).map(|(_, at)| *at)
++      };
++      let now = match insn.mnemonic() {
++         Mnemonic::Mov => field(insn),
++         Mnemonic::Imul if insn.op1_kind() == OpKind::Register => from(&held, insn.op1_register()),
++         Mnemonic::Add if insn.op1_kind() == OpKind::Register => {
++            if let (Some(length), Some(first)) = (from(&held, to), from(&held, insn.op1_register()))
++               && length == first + 8
++            {
++               counts.push(length);
++            }
++            None
++         },
++         Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push => continue,
++         _ => None,
++      };
++      held.retain(|(known, _)| *known != to);
++      held.extend(now.map(|at| (to, at)));
++   }
++   counts
++}
++
++      .array_windows()
++      .filter(|[edit, reply, gone]| {
++         edit.mnemonic() == Mnemonic::Movzx
++            && edit.op1_kind() == OpKind::Memory
++            && edit.memory_base() == rights
++            && reply.mnemonic() == Mnemonic::Cmp
++            && reply.op0_kind() == OpKind::Memory
++            && reply.memory_base() == rights
++            && reply.memory_size().size() == 1
++            && reply.immediate8() == 0
++            && gone.mnemonic() == Mnemonic::Cmove
++            && gone.op0_register() == edit.op0_register()
++      .filter_map(|[_, reply, _]| usize::try_from(reply.memory_displacement64()).ok())
+ pub fn hover_buttons(ix: &Index<'_>) -> Found<usize> {
+    let both = ix
+       .literal(BUILDER)
+diff --git a/crates/sigs/src/locate/menu.rs b/crates/sigs/src/locate/menu.rs
+index 6b58b2ba..42e84a53 100644
+--- a/crates/sigs/src/locate/menu.rs
++++ b/crates/sigs/src/locate/menu.rs
+@@ -593,6 +593,57 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
+    }
+ }
+ 
++/// `drop(&mut MenuItem)`, which frees one item of the message menu.
++///
++/// The builder frees the items it holds where it unwinds, in the cleanup
++/// functions laid out right after it. This one reads the item's tag and jumps
++/// by it, and hands on the addresses of a row's props and of its handler.
++#[cfg(desktop_locators)]
++pub fn item_drop(ix: &Index<'_>, menu: &MessageMenu) -> Found<usize> {
++   const CLEANUPS: usize = 96;
++   const HEAD: usize = 12;
++   const MOST: usize = 0x180;
++   let item = ix.isa.arg(0).ok_or("no argument registers")?;
++   let (props, handler) = (
++      isize::try_from(menu.layout.props).map_err(|err| err.to_string())?,
++      isize::try_from(menu.layout.on_click_tag).map_err(|err| err.to_string())?,
++   );
++   let mut freed = Vec::new();
++   let mut func = ix.func(menu.build_fn)?;
++   for _ in 0..CLEANUPS {
++      let Some(next) = func.next() else {
++         break;
++      };
++      freed.extend(next.calls());
++      func = next;
++   }
++   freed.sort_unstable();
++   freed.dedup();
++   let drops = freed
++      .into_iter()
++      .filter(|&callee| {
++         ix.func(callee).is_ok_and(|func| {
++            if func.start != callee || func.size() > MOST {
++               return false;
++            }
++            let steps = func.steps();
++            let mut tagged = false;
++            flow::follow(ix.isa, &steps[..steps.len().min(HEAD)], item, |step, holds| {
++               tagged |=
++                  matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if holds(base));
++            });
++            let hands_on = |at: isize| {
++               steps
++                  .iter()
++                  .any(|step| matches!(step.op, Op::Offset { offset, .. } if offset == at))
++            };
++            tagged && hands_on(props) && hands_on(handler)
++         })
++      })
++      .collect::<Vec<_>>();
++   crate::one("menu item drop", &drops)
++}
++
+ #[cfg(desktop_locators)]
+ #[expect(clippy::too_many_lines, reason = "one pass per located part")]
+ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
+@@ -846,6 +897,112 @@ pub fn search_menu(ix: &Index<'_>, menu: &MessageMenu) -> Found<usize> {
+    Ok(build.start)
+ }
+ 
++#[cfg(desktop_locators)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct RowPicture {
++   pub icon: u64,
++   pub none: u64,
++}
++
++#[cfg(desktop_locators)]
++pub fn row_picture(ix: &Index<'_>, menu: &MessageMenu, search: usize) -> Found<RowPicture> {
++   use iced_x86::{
++      Mnemonic,
++      OpKind,
++      Register,
++   };
++
++   const SHORT: usize = 16;
++   let body = |start: usize| {
++      ix.func(start)
++         .map_or_else(|_| Vec::new(), |func| super::mosaic::insns(ix, &func))
++   };
++   let none_of = |set: usize| {
++      let set = body(set);
++      let props = set.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == Register::EAX
++            && insn.op1_kind() == OpKind::Immediate32
++            && insn.immediate32() as usize == menu.layout.props
++      });
++      set.iter()
++         .find(|insn| {
++            insn.mnemonic() == Mnemonic::Cmp
++               && insn.op0_kind() == OpKind::Memory
++               && insn.memory_index() == Register::RAX
++               && insn.memory_displacement64() == 0
++               && insn.op1_kind() == OpKind::Immediate8to32
++         })
++         .filter(|_| props)
++         .map(|insn| i64::from(insn.immediate8to32()).cast_unsigned())
++   };
++   let mut found = ix
++      .func(search)?
++      .calls()
++      .into_iter()
++      .filter_map(|callee| {
++         let body = body(callee);
++         let at = body.windows(2).take(SHORT).position(|pair| {
++            let [tag, icon] = pair else {
++               return false;
++            };
++            let stores = |insn: &iced_x86::Instruction, at: u64| {
++               insn.mnemonic() == Mnemonic::Mov
++                  && insn.op0_kind() == OpKind::Memory
++                  && insn.memory_displacement64() == at
++            };
++            stores(tag, 0)
++               && tag.op1_kind() == OpKind::Immediate32to64
++               && stores(icon, 8)
++               && icon.op1_register() == Register::R8W
++               && tag.memory_base() == icon.memory_base()
++         })?;
++         let set = body[at..]
++            .iter()
++            .take(SHORT)
++            .find(|insn| insn.mnemonic() == Mnemonic::Call)?;
++         Some(RowPicture {
++            icon: body[at].immediate32to64().cast_unsigned(),
++            none: none_of(usize::try_from(set.near_branch64()).ok()?)?,
++         })
++      })
++      .collect::<Vec<_>>();
++   found.dedup();
++   crate::one("icon of a search result menu's row", &found)
++}
++
++#[cfg(desktop_locators)]
++pub fn right_click_menu(ix: &Index<'_>, menu: &MessageMenu) -> Found<usize> {
++   const NAMED: &[u8] = b"message-menu";
++   let named = ix.literal(NAMED);
++   let build = ix
++      .func(menu.build_fn)?
++      .callers()
++      .filter(|caller| !named.iter().any(|named| named.start == caller.start))
++      .filter(|caller| walks_items(ix, caller, menu))
++      .one("right click menu")?;
++   match phoenix_hook::x86::stack_arity(ix.image, build.start)? {
++      0 => Ok(build.start),
++      words => Err(format!("{build:?} takes {words} arguments, not up to 4")),
++   }
++}
++
++#[cfg(desktop_locators)]
++fn walks_items(ix: &Index<'_>, func: &Func<'_>, menu: &MessageMenu) -> bool {
++   use iced_x86::Mnemonic;
++
++   super::mosaic::insns(ix, func)
++      .iter()
++      .skip_while(|insn| {
++         insn.mnemonic() != Mnemonic::Call || insn.near_branch64() != menu.build_fn as u64
++      })
++      .any(|insn| {
++         insn.mnemonic() == Mnemonic::Imul
++            && insn.op_count() == 3
++            && insn.immediate(2) == menu.layout.size as u64
++      })
++}
++
+ #[cfg(desktop_locators)]
+ fn message_clone(ix: &Index<'_>, menu: &MessageMenu) -> Option<usize> {
+    const HEAD: usize = 64;
+@@ -1203,6 +1360,11 @@ pub fn server_dropdown(ix: &Index<'_>, new: usize) -> Found<ServerDropdown> {
+    let items = only(items, "the server dropdown's items")?;
+    crate::locate::hookable(ix, items)?;
+    Abi::sret(&[Ptr, Scalar, Ptr, Scalar]).check(ix, "server dropdown items", items)?;
++   if !crate::locate::abi::takes(ix, items, 1)? {
++      return Err(format!(
++         "the server dropdown's items {items:#x} take no server id"
++      ));
++   }
+    let click = ix
+       .literal(b"server menu row has no workspace")
+       .one("the server dropdown's click handler")?
+@@ -1466,6 +1628,27 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
+    }
+ }
+ 
++#[cfg(desktop_locators)]
++fn outer_menu(ix: &Index<'_>, what: &str, inner: usize, item_size: usize) -> Found<TargetMenu> {
++   let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
++   let callers = ix.func(inner)?.callers();
++   let outer = callers.one(&format!("the {what} menu builder's caller"))?;
++   let build = takes_id(ix, what, outer.start)?;
++   let mut hands_on = false;
++   flow::follow(ix.isa, &outer.flat_steps(), id, |step, holds| {
++      hands_on |= step.op == Op::Call(inner) && holds(id);
++   });
++   if !hands_on {
++      return Err(format!("the {what} menu builder's caller keeps the id"));
++   }
++   Ok(TargetMenu {
++      build,
++      rows: menu_rows(ix, build, item_size)?,
++      id_arg: 0,
++      items: None,
++   })
++}
++
+ /// The dropdown the account panel opens to set a status (Online, Idle, Do
+ /// Not Disturb, Invisible).
+ ///
+@@ -1644,14 +1827,11 @@ fn item_style(
+       match step.op {
+          Op::CmpMem {
+             offset: 0, value, ..
+-         } => usize::try_from(value).ok(),
++         } if (1..0x10).contains(&value) => Some(value),
+          _ => None,
+       }
+-      .filter(|tag| (1..0x10).contains(tag))
+    });
+-   let separator = only(tags.collect(), "the server menu separator")
+-      .ok()
+-      .and_then(|tag| u64::try_from(tag).ok());
++   let separator = only(tags.collect(), "the server menu separator").ok();
+ 
+    let flags = item_new(ix, steps, b"mute-guild").and_then(|nested| {
+       Ok(stored_constants(ix, &ix.func(nested)?, nested, 1, size)
+diff --git a/crates/sigs/src/locate/paint.rs b/crates/sigs/src/locate/paint.rs
+index a3524c54..70395572 100644
+--- a/crates/sigs/src/locate/paint.rs
++++ b/crates/sigs/src/locate/paint.rs
+@@ -196,34 +196,87 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
+    })
+ }
+ 
+-/// The arguments of `paint_image` needed to paint the picture again.
+-#[cfg(x86_desktop)]
++fn one_insert<'ix>(
++   ix: &'ix Index<'ix>,
++   image: &Func<'ix>,
++) -> Found<(Funcs<'ix>, Func<'ix>, Func<'ix>)> {
++   const HEAD: usize = 24;
++   const ENOUGH: usize = 8;
++   let svgs = ix.source("src/elements/svg.rs");
++   let mut calls = image.calls();
++   calls.sort_unstable();
++   calls.dedup();
++   let found = calls
++      .into_iter()
++      .filter_map(|call| {
++         let insert = ix.func(call).ok()?;
++         if insert.calls().len() < ENOUGH {
++            return None;
++         }
++         let painters = insert.callers();
++         let paints = |func: &Func<'_>| painters.iter().any(|painter| painter.start == func.start);
++         let glyph = painters
++            .iter()
++            .copied()
++            .filter(|func| {
++               func.start != image.start
++                  && kept(ix, func, ix.isa.int_arg(1, 2), HEAD)
++                  && kept(ix, func, ix.isa.int_arg(2, 2), HEAD)
++                  && subject(ix, &func.steps(), "paint_glyph's color").is_ok()
++                  && func.calls().into_iter().any(|callee| {
++                     callee != insert.start
++                        && ix.func(callee).is_ok_and(|atlas| {
++                           let users = atlas.callers();
++                           users.len() == 2 && users.iter().all(&paints)
++                        })
++                  })
++            })
++            .collect::<Vec<_>>();
++         let svg = painters
++            .iter()
++            .copied()
++            .filter(|func| {
++               func.start != image.start
++                  && svgs.iter().any(|caller| caller.calls().contains(&func.start))
++            })
++            .collect::<Vec<_>>();
++         Some((
++            painters,
++            crate::one("paint_glyph", &glyph).ok()?,
++            crate::one("paint_svg", &svg).ok()?,
++         ))
++      })
++      .collect::<Vec<_>>();
++   match <[_; 1]>::try_from(found) {
++      Ok([found]) => Ok(found),
++      Err(found) => {
++         Err(format!(
++            "paint_image and paint_glyph share {} inserts",
++            found.len()
++         ))
++      },
++   }
++}
++
++/// The arguments of `paint_image` that decide how a picture is painted.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct Picture {
+    /// The flag that paints the picture in grayscale.
+    pub gray:   usize,
+    /// The two `&Bounds` it is painted within: what shows of it, and all of it.
+    pub bounds: [usize; 2],
+-   /// Its `Arc<RenderImage>`, which the function takes.
+-   pub image:  usize,
++   /// Its `Arc<RenderImage>`, which the function takes, where that is told
++   /// apart.
++   pub image:  Option<usize>,
+ }
+ 
+-/// The arguments of `paint_image`, at `image`.
+-///
+-/// The flag is the one it reads a byte of, and of the two left beside the
+-/// window, the bounds and the corners, it reads through the picture but not
+-/// through the frame number.
+-#[cfg(x86_desktop)]
++/// The arguments of `paint_image`, at `image`. The flag is the one it reads a
++/// byte of.
+ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
+    let steps = ix.func(image)?.steps();
+-   let bounds = (1..8)
+-      .filter(|&index| reads(ix, &steps, index) == (u16::MAX, true))
+-      .collect::<Vec<_>>();
+-   let bounds: [usize; 2] = bounds
+-      .try_into()
+-      .map_err(|found| format!("paint_image's bounds are arguments {found:?}"))?;
++   let bounds = clipped(ix, &steps).ok_or("paint_image does not clip its bounds first")?;
+    let regs = regs_of(ix, &steps);
+-   let bytes = steps
++   let mut bytes = steps
+       .iter()
+       .enumerate()
+       .filter_map(|(at, step)| {
+@@ -243,16 +296,20 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
+          }
+       })
+       .collect::<Vec<_>>();
+-   let gray = only(bytes, "paint_image's gray flag")?;
++   bytes.sort_unstable();
++   bytes.dedup();
++   let gray = crate::one("paint_image's gray flag", &bytes)?;
++   // Of the two left beside the window, the bounds and the corners, it reads
++   // through the picture but not through the frame number.
+    let corners = subject(ix, &steps, "paint_image's corners")?;
+    let pictures = (1..gray)
+       .filter(|index| !bounds.contains(index) && *index != corners)
+-      .filter(|&index| reads(ix, &steps, index) != (0, false))
++      .filter(|&index| reads(ix, &steps, index, 1) != (0, false))
+       .collect::<Vec<_>>();
+    Ok(Picture {
+       gray,
+       bounds,
+-      image: crate::one("paint_image's picture", &pictures)?,
++      image: crate::one("paint_image's picture", &pictures).ok(),
+    })
+ }
+ 
+@@ -343,8 +400,11 @@ fn reads_last_mask(ix: &Index<'_>, tail: &[Step], ptr: Reg, len: Reg) -> bool {
+ /// which it, or a function it hands it to, reads exactly the 16 bytes of an
+ /// `Hsla` or a set of corners. Bounds and a matrix lead to more ([`reads`]).
+ fn subject(ix: &Index<'_>, steps: &[Step], what: &str) -> Found<usize> {
++   let steps = &without_restores(steps);
++   let bounds = clipped(ix, steps).unwrap_or_default();
+    let found = |depth| {
+       (1..8)
++         .filter(|index| !bounds.contains(index))
+          .filter(|&index| reads(ix, steps, index, depth) == (u16::MAX, false))
+          .collect::<Vec<_>>()
+    };
+@@ -352,6 +412,73 @@ fn subject(ix: &Index<'_>, steps: &[Step], what: &str) -> Found<usize> {
+    crate::one(what, &if direct.is_empty() { found(2) } else { direct })
+ }
+ 
++/// `steps` without the registers a return in their middle takes back from the
++/// stack, as what follows it is jumped to from before and still holds its own.
++fn without_restores(steps: &[Step]) -> Vec<Step> {
++   let mut kept = Vec::with_capacity(steps.len());
++   for step in steps {
++      if step.op == Op::Ret {
++         while kept.last().is_some_and(is_pop) {
++            kept.pop();
++         }
++      }
++      kept.push(*step);
++   }
++   kept
++}
++
++fn is_pop(step: &Step) -> bool {
++   matches!(step.native, Native::X86(iced_x86::Mnemonic::Pop))
++}
++
++/// The two `&Bounds` that `steps` first have clipped to each other, where that
++/// is the first call they make: `clip(out, &shown, &whole)`.
++fn clipped(ix: &Index<'_>, steps: &[Step]) -> Option<[usize; 2]> {
++   const BOUNDS: [usize; 2] = [1, 2];
++   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
++      return None;
++   }
++   let at = steps.iter().position(flow::calls)?;
++   let Op::Call(clip) = steps[at].op else {
++      return None;
++   };
++   let clip = ix.func(clip).ok()?.steps();
++   BOUNDS
++      .into_iter()
++      .all(|index| {
++         ix.isa.arg(index).is_some_and(|arg| {
++            let mut kept = false;
++            flow::follow(ix.isa, &steps[..=at], arg, |step, holds| {
++               if step.at == steps[at].at {
++                  kept = holds(arg);
++               }
++            });
++            kept && reads_bounds(ix, &clip, arg)
++         })
++      })
++      .then_some(BOUNDS)
++}
++
++/// Whether `steps` read all 16 bytes of the `Bounds` at `arg` and nothing past
++/// them.
++fn reads_bounds(ix: &Index<'_>, steps: &[Step], arg: Reg) -> bool {
++   let (mut within, mut past) = (0_u16, false);
++   flow::follow(ix.isa, steps, arg, |step, holds| {
++      for access in super::selectable::accesses(ix, step) {
++         if !holds(access.base) {
++            continue;
++         }
++         match usize::try_from(access.offset) {
++            Ok(at) if access.size > 0 && at + access.size <= 16 && !access.write => {
++               within |= (u16::MAX >> (16 - access.size)) << at;
++            },
++            _ => past = true,
++         }
++      }
++   });
++   within == u16::MAX && !past
++}
++
+ /// What `steps` read through integer argument `index`: which of its first 16
+ /// bytes, a bit each, and whether it leads to more than a color or corners:
+ /// they read past those, or add its last two floats, the size of bounds, to
+@@ -1079,4 +1206,32 @@ mod tests {
+       // ldr q0, [x1]; ldr q1, [x2]; ret
+       assert!(subject(&[0x3DC0_0020, 0x3DC0_0041, 0xD65F_03C0]).is_err());
+    }
++
++   #[cfg(desktop_locators)]
++   #[test]
++   fn the_corners_are_not_the_bounds_and_are_found_past_an_early_return() {
++      use crate::index::test_image::{
++         ROOM,
++         call,
++         x86_64,
++      };
++      let clip = [
++         0x0F, 0x10, 0x02, // movups xmm0, [rdx]
++         0x41, 0x0F, 0x10, 0x08, // movups xmm1, [r8]
++         0xC3,
++      ];
++      let mut paint = vec![0x57, 0x4C, 0x89, 0xCF]; // push rdi; mov rdi, r9
++      paint.extend(call(BASE + ROOM + paint.len(), 0));
++      paint.extend([
++         0x74, 0x02, // je past
++         0x5F, 0xC3, // pop rdi; ret
++         0x0F, 0x10, 0x07, // past: movups xmm0, [rdi]
++         0x5F, 0xC3, // pop rdi; ret
++      ]);
++      x86_64(&[&clip, &paint], |ix| {
++         let steps = ix.func(BASE + ROOM).unwrap().steps();
++         assert_eq!(super::clipped(ix, &steps), Some([1, 2]));
++         assert_eq!(subject(ix, &steps, "corners"), Ok(3));
++      });
++   }
+ }
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index b51ee73f..e6995acd 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -348,6 +348,16 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
+    Locator::new("menu::message_context_menu", |ix| {
+       menu::message_context_menu(ix)
+    });
++pub static MENU_ITEM_DROP: Locator<usize> = Locator::new("menu::item_drop", |ix| {
++   menu::item_drop(ix, &MESSAGE_CONTEXT_MENU.get(ix)?)
++});
++#[cfg(x86_desktop)]
++pub static FOLDS: Locator<locate::folds::Folds> =
++   Locator::new("folds::folds", |ix| locate::folds::folds(ix));
++#[cfg(x86_desktop)]
++pub static OWN_EDITABLE: Locator<locate::chat::OwnEditable> = Locator::new("chat::own_editable", |ix| {
++   locate::chat::own_editable(ix, MESSAGE_WRITER.get(ix)?.message_id)
++});
+ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus", |ix| {
+    // The `MenuItem` stride comes from the message menu's layout, which is
+    // located and cached already.
+@@ -625,6 +635,9 @@ pub static STAY_AFTER_FORWARD: Locator<locate::CodePatch> =
+    Locator::new("forward::stay_after_forward", |ix| {
+       locate::forward::stay_after_forward(ix)
+    });
++pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::picture", |ix| {
++   locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
++});
+ pub static GATEWAY_SEND: Locator<locate::gateway::GatewaySend> =
+    Locator::new("gateway::send", |ix| locate::gateway::send(ix));
+ pub static GATEWAY_RECV: Locator<locate::gateway::GatewayRecv> =
+@@ -989,6 +1002,12 @@ pub static EMBED_PLAYER: Locator<locate::embed_player::EmbedPlayer> =
+    Locator::new("embed_player::embed_player", |ix| {
+       locate::embed_player::embed_player(ix)
+    });
++pub static ROW_PICTURE: Locator<menu::RowPicture> = Locator::new("menu::row_picture", |ix| {
++   menu::row_picture(ix, &MESSAGE_CONTEXT_MENU.get(ix)?, SEARCH_MENU.get(ix)?)
++});
++pub static RIGHT_CLICK_MENU: Locator<usize> = Locator::new("menu::right_click_menu", |ix| {
++   menu::right_click_menu(ix, &MESSAGE_CONTEXT_MENU.get(ix)?)
++});
+ pub static SEARCH_MENU: Locator<usize> = Locator::new("menu::search_menu", |ix| {
+    menu::search_menu(ix, &MESSAGE_CONTEXT_MENU.get(ix)?)
+ });
+@@ -1036,6 +1055,9 @@ pub static HOVER_BAR: Locator<locate::hover_bar::HoverBar> =
+    Locator::new("hover_bar::hover_bar", |ix| {
+       locate::hover_bar::hover_bar(ix)
+    });
++pub static EDITED_MARK: Locator<usize> = Locator::new("edited_mark::edited_mark", |ix| {
++   locate::edited_mark::edited_mark(ix)
++});
+ pub static AVATAR_CROP: Locator<locate::avatar_crop::AvatarCrop> =
+    Locator::new("avatar_crop::avatar_crop", |ix| {
+       locate::avatar_crop::avatar_crop(ix)
+@@ -1102,6 +1124,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &HOVER_BAR,
+    #[cfg(windows)]
++   &EDITED_MARK,
++   #[cfg(windows)]
+    &OWNER_ROWS,
+    #[cfg(windows)]
+    &ROLE_MENUS,
+@@ -1144,6 +1168,10 @@ static ALL: &[&dyn Prefetch] = &[
+    &MEDIA_BLUR,
+    #[cfg(windows)]
+    &SEARCH_MENU,
++   #[cfg(windows)]
++   &RIGHT_CLICK_MENU,
++   #[cfg(windows)]
++   &ROW_PICTURE,
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    &RICH_TEXT_FOCUS,
+    #[cfg(windows)]
+@@ -1158,6 +1186,7 @@ static ALL: &[&dyn Prefetch] = &[
+    &ELEMENT_SVG,
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    &ELEMENT_PAINTS,
++   &PICTURE,
+    &RAIL_LIST,
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    &HEADER,
+@@ -1259,6 +1288,7 @@ static ALL: &[&dyn Prefetch] = &[
+    &EMOJI_SHEETS,
+    &EMOJI_PATHS,
+    &STAY_AFTER_FORWARD,
++   &MENU_ITEM_DROP,
+    &GATEWAY_SEND,
+    &GATEWAY_RECV,
+    #[cfg(any(x86_desktop, arm64_desktop))]
+@@ -1293,6 +1323,10 @@ static ALL: &[&dyn Prefetch] = &[
+    &MEMBER_ROW,
+    &MESSAGE_WRITER,
+    #[cfg(x86_desktop)]
++   &FOLDS,
++   #[cfg(x86_desktop)]
++   &OWN_EDITABLE,
++   #[cfg(x86_desktop)]
+    &MESSAGE_FADE,
+    #[cfg(windows)]
+    &FORCE_UPDATE,
+diff --git a/crates/ui-desktop/src/webview.rs b/crates/ui-desktop/src/webview.rs
+index cf9d01ca..fb7addba 100644
+--- a/crates/ui-desktop/src/webview.rs
++++ b/crates/ui-desktop/src/webview.rs
+@@ -23,9 +23,8 @@ use std::{
+ 
+ const WM_NULL: u32 = 0x0000;
+ const WM_KEYDOWN: u32 = 0x0100;
+-const WM_KEYUP: u32 = 0x0101;
+ const WM_SYSKEYDOWN: u32 = 0x0104;
+-const WM_SYSKEYUP: u32 = 0x0105;
++const WM_MOUSEWHEEL: u32 = 0x020A;
+ const WH_GETMESSAGE: i32 = 3;
+ const HC_ACTION: i32 = 0;
+ /// The message is leaving the queue, so each key press is seen once.
+@@ -65,7 +64,6 @@ struct Msg {
+    message: u32,
+    wparam:  usize,
+    lparam:  isize,
+-   time:    u32,
+ }
+ 
+ type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+@@ -79,8 +77,10 @@ unsafe extern "system" {
+    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+    fn GetCursorPos(pt: *mut Point) -> i32;
+    fn ScreenToClient(hwnd: *mut c_void, pt: *mut Point) -> i32;
+-   fn IsWindow(hwnd: *mut c_void) -> i32;
++   fn WindowFromPoint(pt: Point) -> *mut c_void;
+    fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
++   fn IsWindow(hwnd: *mut c_void) -> i32;
++   fn IsIconic(hwnd: *mut c_void) -> i32;
+    fn GetKeyState(vk: i32) -> i16;
+    fn SetWindowsHookExW(id: i32, proc: HookProc, module: *mut c_void, thread: u32) -> *mut c_void;
+    fn CallNextHookEx(hook: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
+@@ -97,13 +97,14 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
+       // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
+       // which the hook may rewrite before the thread dispatches it.
+       let msg = unsafe { &mut *(lparam as *mut Msg) };
+-      let global = matches!(
+-         msg.message,
+-         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+-      ) && crate::global_keys::window_key(msg.message, msg.wparam, msg.time);
+-      if global
+-         || (matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam))
+-      {
++      crate::minimize::guard(msg.hwnd);
++      let taken = match msg.message {
++         WM_KEYDOWN if msg.wparam == VK_ESCAPE && crate::take_input(crate::Input::Escape) => true,
++         WM_KEYDOWN | WM_SYSKEYDOWN => take_key(msg.wparam, msg.lparam),
++         WM_MOUSEWHEEL => crate::take_input(crate::Input::Wheel(wheel(msg.wparam))),
++         _ => false,
++      };
++      if taken {
+          // Taken: Discord gets nothing to dispatch.
+          msg.message = WM_NULL;
+       }
+@@ -151,6 +152,37 @@ fn take_key(wparam: usize, lparam: isize) -> bool {
+    (shortcut.ctrl || shortcut.alt) && crate::take_shortcut(shortcut)
+ }
+ 
++/// The pointer from the top left corner of the window of this process it is
++/// over, in GPUI's logical pixels.
++#[must_use]
++#[expect(
++   clippy::cast_precision_loss,
++   reason = "screen pixels stay far inside what f32 counts exactly"
++)]
++pub fn pointer_in_window() -> Option<(f32, f32)> {
++   const UNSCALED: f32 = 96.0;
++   let mut at = Point { x: 0, y: 0 };
++   let mut pid = 0;
++   // SAFETY: Win32 queries writing only into `at` and `pid`, on the window the
++   // system just named.
++   let dpi = unsafe {
++      if GetCursorPos(&raw mut at) == 0 {
++         return None;
++      }
++      let window = WindowFromPoint(Point { ..at });
++      if window.is_null()
++         || GetWindowThreadProcessId(window, &raw mut pid) == 0
++         || pid != std::process::id()
++         || ScreenToClient(window, &raw mut at) == 0
++      {
++         return None;
++      }
++      GetDpiForWindow(window)
++   };
++   let scale = dpi as f32 / UNSCALED;
++   (scale > 0.0).then_some((at.x as f32 / scale, at.y as f32 / scale))
++}
++
+ #[must_use]
+ pub fn alt_gr_down() -> bool {
+    // SAFETY: reads the calling window thread's keyboard state.
+@@ -159,12 +191,13 @@ pub fn alt_gr_down() -> bool {
+ }
+ 
+ struct FindCtx {
+-   pid:  u32,
+-   hwnd: *mut c_void,
++   pid:       u32,
++   hwnd:      *mut c_void,
++   minimized: *mut c_void,
+ }
+ 
+ unsafe extern "system" fn enum_discord_windows(hwnd: *mut c_void, lparam: isize) -> i32 {
+-   // SAFETY: `lparam` points to `FindCtx` on `find_discord_hwnd`'s stack.
++   // SAFETY: `lparam` points to `FindCtx` on `find_windows`' stack.
+    unsafe {
+       let ctx = &mut *(lparam as *mut FindCtx);
+       let mut pid = 0u32;
+@@ -181,6 +214,12 @@ unsafe extern "system" fn enum_discord_windows(hwnd: *mut c_void, lparam: isize)
+             return 1;
+          }
+       }
++      if IsIconic(hwnd) != 0 {
++         if ctx.minimized.is_null() && crate::minimize::is_gpui(hwnd) {
++            ctx.minimized = hwnd;
++         }
++         return 1;
++      }
+       let mut rect = Rect {
+          left:   0,
+          top:    0,
+@@ -196,15 +235,16 @@ unsafe extern "system" fn enum_discord_windows(hwnd: *mut c_void, lparam: isize)
+    }
+ }
+ 
+-fn find_discord_hwnd() -> *mut c_void {
++fn find_windows() -> FindCtx {
+    // SAFETY: Win32 process ID and EnumWindows with stack-owned `FindCtx`.
+    unsafe {
+       let mut ctx = FindCtx {
+-         pid:  GetCurrentProcessId(),
+-         hwnd: ptr::null_mut(),
++         pid:       GetCurrentProcessId(),
++         hwnd:      ptr::null_mut(),
++         minimized: ptr::null_mut(),
+       };
+       EnumWindows(enum_discord_windows, (&raw mut ctx) as isize);
+-      ctx.hwnd
++      ctx
+    }
+ }
+ 
+@@ -219,7 +259,7 @@ fn discord_hwnd() -> *mut c_void {
+    if !cached.is_null() && unsafe { IsWindow(cached) } != 0 {
+       return cached;
+    }
+-   let found = find_discord_hwnd();
++   let found = find_windows().hwnd;
+    FOUND.store(found as isize, Ordering::Relaxed);
+    found
+ }
+@@ -259,24 +299,14 @@ pub fn window_metrics() -> Option<((f32, f32), f32)> {
+    (size.0 > 0.0 && size.1 > 0.0).then_some((size, scale))
+ }
+ 
+-/// The pointer from the top left corner of Discord's main window, in points.
+-#[expect(
+-   clippy::cast_precision_loss,
+-   reason = "screen pixels stay far inside what f32 counts exactly"
+-)]
+-pub fn pointer() -> Option<(f32, f32)> {
+-   let (_, scale) = window_metrics()?;
+-   let mut at = Point { x: 0, y: 0 };
+-   // SAFETY: Win32 queries writing only into `at`, on a window handle
+-   // `window_metrics` just read.
+-   let read =
+-      unsafe { GetCursorPos(&raw mut at) != 0 && ScreenToClient(discord_hwnd(), &raw mut at) != 0 };
+-   read.then_some((at.x as f32 / scale, at.y as f32 / scale))
+-}
+-
+ /// Hooks the thread that owns Discord's main window, once it exists.
+ fn hook_window_thread() -> bool {
+-   let found = find_discord_hwnd();
++   let windows = find_windows();
++   let found = if windows.hwnd.is_null() {
++      windows.minimized
++   } else {
++      windows.hwnd
++   };
+    if found.is_null() {
+       return false;
+    }
+@@ -301,16 +331,79 @@ pub fn start_window_hook() {
+    let _ = thread::Builder::new()
+       .name("sunbird-hwnd".to_owned())
+       .spawn(|| {
+-         for _ in 0..240 {
+-            if hook_window_thread() {
+-               // Windows drops a hook when the thread that set it exits, so
+-               // this one stays, asleep, for as long as Discord runs.
+-               loop {
+-                  thread::park();
+-               }
++         let mut looks = 0_u32;
++         while !hook_window_thread() {
++            looks = looks.saturating_add(1);
++            if looks == OFTEN {
++               log::info!("devtools: no window of Discord yet, Ctrl+Shift+X comes with it");
+             }
+-            thread::sleep(Duration::from_millis(250));
++            thread::sleep(pause(looks));
++         }
++         // Windows drops a hook when the thread that set it exits, so
++         // this one stays, asleep, for as long as Discord runs.
++         loop {
++            thread::park();
+          }
+-         log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+X stays off");
+       });
+ }
++
++const OFTEN: u32 = 240;
++
++const fn pause(looks: u32) -> Duration {
++   if looks < OFTEN {
++      Duration::from_millis(250)
++   } else {
++      Duration::from_secs(1)
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::first_window::tests::{
++      SW_HIDE,
++      SW_SHOWMINIMIZED,
++      close,
++      on_hidden_desktop,
++      show,
++      window,
++   };
++
++   const GWLP_WNDPROC: i32 = -4;
++
++   #[link(name = "user32")]
++   unsafe extern "system" {
++      fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
++      fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
++   }
++
++   #[test]
++   fn a_window_that_starts_minimized_is_hooked_and_a_hidden_one_once_it_shows() {
++      on_hidden_desktop("window-hook", || {
++         assert!(!hook_window_thread(), "no window yet");
++         let main = window(SW_HIDE);
++         assert!(!hook_window_thread(), "in the tray");
++         show(main, SW_SHOWMINIMIZED);
++         // SAFETY: a window of this thread.
++         let proc = || unsafe { GetWindowLongPtrW(main, GWLP_WNDPROC) };
++         let before = proc();
++         assert!(
++            find_windows().hwnd.is_null(),
++            "a minimized one has no size to measure"
++         );
++         assert!(hook_window_thread());
++         // SAFETY: as above.
++         unsafe { PostMessageW(main, WM_NULL, 0, 0) };
++         crate::first_window::tests::turn();
++         assert_ne!(proc(), before, "the minimize guard is on it");
++         close(main);
++      });
++   }
++
++   #[test]
++   fn the_wait_for_a_window_gets_slower_and_never_ends() {
++      assert_eq!(pause(1), Duration::from_millis(250));
++      assert_eq!(pause(OFTEN), Duration::from_secs(1));
++      assert_eq!(pause(u32::MAX), Duration::from_secs(1));
++   }
++}

@@ -1,0 +1,1237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Keep favorite files in the GIF picker
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/recorder.rs         |   7 +-
+ .../runtime-desktop/src/attachment_actions.rs |  82 ++-
+ crates/runtime-desktop/src/favorite_media.rs  | 142 +++--
+ crates/runtime-desktop/src/gpui.rs            |  14 +
+ crates/runtime-desktop/src/inside.rs          |  25 +-
+ crates/runtime-desktop/src/redraw.rs          |   5 +-
+ crates/stand-in/src/leyline.rs                |  55 ++
+ plugins/Cargo.lock                            |   1 -
+ plugins/favorite-anything/Cargo.toml          |   1 -
+ plugins/favorite-anything/src/files.rs        | 489 ++++++++++++++++++
+ plugins/favorite-anything/src/lib.rs          |  31 +-
+ 11 files changed, 770 insertions(+), 82 deletions(-)
+
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index c3401cad..a1403278 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -202,7 +202,12 @@ impl State {
+             .tweaks
+             .iter()
+             .any(|(_, held)| {
+-               [Tweak::AttachmentAction(tag), Tweak::AttachmentFold(tag)].contains(held)
++               [
++                  Tweak::AttachmentAction(tag),
++                  Tweak::AttachmentFold(tag),
++                  Tweak::AttachmentCard(tag),
++               ]
++               .contains(held)
+             })
+       })
+    }
+diff --git a/crates/runtime-desktop/src/attachment_actions.rs b/crates/runtime-desktop/src/attachment_actions.rs
+index d20f8d70..18d09666 100644
+--- a/crates/runtime-desktop/src/attachment_actions.rs
++++ b/crates/runtime-desktop/src/attachment_actions.rs
+@@ -54,7 +54,11 @@ const ROW_LOOK: Look = Look {
+    lead: 16.0,
+    rest: 1.0,
+ };
++const CARD_LOOK: Look = Look {
++   size: 20.0,
+    lead: 4.0,
++   rest: 1.0,
++};
+ const ARROW_PX: f32 = 16.0;
+ const ARROW_BOX_PX: [f32; 2] = [48.0, 18.0];
+ const CLOSED_PX: f32 = 4.0;
+@@ -71,6 +75,7 @@ const PATIENCE: u32 = 10;
+ pub enum Place {
+    Row,
+    Fold,
++   Card,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -116,6 +121,7 @@ static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
+ 
+ thread_local! {
+    static FILE: Cell<Option<(u64, *const u8)>> = const { Cell::new(None) };
++   static ROWED: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -169,7 +175,7 @@ pub fn ready(place: Place) -> bool {
+       (Place::Row, Some(_)) if PREVIEW.get().is_some() && WHOLE.get().is_some() => {
+          inside::missing()
+       },
+-      (Place::Fold, Some(found)) if CARD.get().is_some() => {
++      (Place::Fold | Place::Card, Some(found)) if CARD.get().is_some() => {
+          inside::missing()
+             .or_else(|| (!inside::wraps(&found.style)).then_some("the card takes no second line"))
+       },
+@@ -281,7 +287,7 @@ fn as_shown(offered: &Offered, attachment: u64) -> Shown {
+ }
+ 
+ fn shown(
+-   place: Place,
++   places: &[Place],
+    attachment: u64,
+    whole: bool,
+    ask: impl Fn(u64) -> Option<bool>,
+@@ -290,7 +296,7 @@ fn shown(
+       let held = lock(&HELD);
+       lock(&OFFERED)
+          .iter()
+-         .filter(|offered| place_of(&held, offered) == Some(place))
++         .filter(|offered| place_of(&held, offered).is_some_and(|place| places.contains(&place)))
+          .map(|offered| {
+             (
+                (offered.priority, offered.plugin.clone(), offered.tag),
+@@ -370,9 +376,15 @@ unsafe extern "C" fn card_detour(
+    compact: u8,
+    cx: usize,
+ ) -> usize {
++   ROWED.set(false);
+    let node = unsafe { CARD.wait()(message, attachment, compact, cx) };
+    if on() && node != 0 && !attachment.is_null() {
+-      let _ = std::panic::catch_unwind(|| unsafe { fold(node, message, attachment) });
++      let _ = std::panic::catch_unwind(|| unsafe {
++         if !ROWED.get() {
++            beside(node, message, attachment);
++         }
++         fold(node, message, attachment)
++      });
+    }
+    node
+ }
+@@ -398,6 +410,7 @@ unsafe extern "C" fn whole_detour(row: usize, button: usize) -> usize {
+    let Some((message, attachment)) = FILE.take().filter(|_| row != 0) else {
+       return row;
+    };
++   ROWED.set(true);
+    std::panic::catch_unwind(|| unsafe { in_row(row, message, attachment) })
+       .ok()
+       .flatten()
+@@ -407,9 +420,9 @@ unsafe extern "C" fn whole_detour(row: usize, button: usize) -> usize {
+ unsafe fn file(
+    message: u64,
+    attachment: *const u8,
+-   place: Place,
++   places: &[Place],
+ ) -> Option<(u64, String, Vec<Shown>)> {
+-   if !lock(&HELD).iter().any(|held| held.place == place) {
++   if !lock(&HELD).iter().any(|held| places.contains(&held.place)) {
+       return None;
+    }
+    let url = unsafe { inside::link(attachment, &FOUND.get()?.texts) };
+@@ -423,7 +436,7 @@ unsafe fn file(
+    let whole = crate::rows::json(message).and_then(|json| attachments::alone(&json, id));
+    let is_whole = whole.is_some();
+    let json = whole.or_else(|| attachments::from_link(message, &url))?;
+-   let shown = shown(place, id, is_whole, |action| {
++   let shown = shown(places, id, is_whole, |action| {
+       phoenix_runtime::wasm_action_asked(action, &json)
+    });
+    (!shown.is_empty()).then_some((id, json, shown))
+@@ -438,9 +451,25 @@ fn drew(built: bool) {
+ }
+ 
+ unsafe fn in_row(row: usize, message: u64, attachment: *const u8) -> Option<usize> {
+-   let (id, json, shown) = unsafe { file(message, attachment, Place::Row) }?;
++   let places = [Place::Row, Place::Card];
++   let (id, json, shown) = unsafe { file(message, attachment, &places) }?;
+    let key = format!("{NAME}-{message:x}-{id:x}");
+-   let draw = Box::new(move || {
++   Some(unsafe { crate::drawn::append(row, &key, buttons(id, json, shown, ROW_LOOK)) })
++}
++
++unsafe fn beside(frame: usize, message: u64, attachment: *const u8) -> Option<()> {
++   let found = FOUND.get()?;
++   let (id, json, shown) = unsafe { file(message, attachment, &[Place::Card]) }?;
++   let key = format!("{NAME}-card-{message:x}-{id:x}");
++   let draw = buttons(id, json, shown, CARD_LOOK);
++   if !unsafe { inside::add(frame, (&found.style, &found.nodes), &key, draw, false) } {
++      tell("a file card is built another way");
++   }
++   Some(())
++}
++
++fn buttons(id: u64, json: String, shown: Vec<Shown>, look: Look) -> crate::drawn::Draw {
++   Box::new(move || {
+       let buttons = shown
+          .iter()
+          .map(|shown| {
+@@ -451,16 +480,15 @@ unsafe fn in_row(row: usize, message: u64, attachment: *const u8) -> Option<usiz
+             }
+          })
+          .collect::<Vec<_>>();
+-      let drawn = inside::row(NAME, &buttons, ROW_LOOK, &PRESS);
++      let drawn = inside::row(NAME, &buttons, look, &PRESS);
+       drew(drawn.is_some());
+       drawn
+-   });
+-   Some(unsafe { crate::drawn::append(row, &key, draw) })
++   })
+ }
+ 
+ unsafe fn fold(frame: usize, message: u64, attachment: *const u8) -> Option<()> {
+    let found = FOUND.get()?;
+-   let (id, json, shown) = unsafe { file(message, attachment, Place::Fold) }?;
++   let (id, json, shown) = unsafe { file(message, attachment, &[Place::Fold]) }?;
+    let action = shown.first()?.action;
+    let key = format!("{NAME}-fold-{message:x}-{id:x}");
+    let draw = Box::new(move || {
+@@ -468,7 +496,7 @@ unsafe fn fold(frame: usize, message: u64, attachment: *const u8) -> Option<()>
+       drew(drawn.is_some());
+       drawn
+    });
+-   if !unsafe { inside::add_line(frame, (&found.style, &found.nodes), &key, draw) } {
++   if !unsafe { inside::add(frame, (&found.style, &found.nodes), &key, draw, true) } {
+       tell("a file card is built another way");
+    }
+    Some(())
+@@ -589,19 +617,25 @@ mod tests {
+          Some(action == 2)
+       };
+       let ids = |shown: Vec<Shown>| shown.iter().map(|shown| shown.action).collect::<Vec<_>>();
+-      assert_eq!(ids(shown(Place::Row, 50, true, ask)), [2]);
+-      assert_eq!(ids(shown(Place::Row, 50, true, ask)), [2]);
++      assert_eq!(ids(shown(&[Place::Row], 50, true, ask)), [2]);
++      assert_eq!(ids(shown(&[Place::Row], 50, true, ask)), [2]);
+       assert_eq!(*lock(&asked), [2, 1]);
+-      assert_eq!(ids(shown(Place::Row, 51, true, |_| Some(true))), [2, 1]);
++      assert_eq!(ids(shown(&[Place::Row], 51, true, |_| Some(true))), [2, 1]);
+ 
+-      assert_eq!(ids(shown(Place::Row, 52, true, |_| None)), [0_u64; 0]);
+-      assert_eq!(ids(shown(Place::Row, 52, true, |_| Some(true))), [2, 1]);
++      assert_eq!(ids(shown(&[Place::Row], 52, true, |_| None)), [0_u64; 0]);
++      assert_eq!(ids(shown(&[Place::Row], 52, true, |_| Some(true))), [2, 1]);
+       assert_eq!(
+-         ids(shown(Place::Row, 53, false, |_| Some(false))),
++         ids(shown(&[Place::Row], 53, false, |_| Some(false))),
+          [0_u64; 0]
+       );
+-      assert_eq!(ids(shown(Place::Row, 53, true, |_| Some(true))), [2, 1]);
++      assert_eq!(ids(shown(&[Place::Row], 53, true, |_| Some(true))), [2, 1]);
++
++      offer(6, "expressions", 1, 0, false);
++      lock(&HELD).push(held("expressions", 1, Place::Card));
++      assert!(draws(6));
++      let everywhere = [Place::Row, Place::Card];
+       assert_eq!(ids(shown(&everywhere, 51, true, |_| None)), [2, 6, 1]);
++      assert_eq!(ids(shown(&[Place::Card], 51, true, |_| None)), [6]);
+ 
+       lock(&OFFERED).retain(|offered| offered.id != 6);
+       offer(7, "expressions", 1, 0, false);
+@@ -609,10 +643,10 @@ mod tests {
+ 
+       offer(5, "media-viewer", 5, 0, false);
+       assert!(draws(5));
+-      assert_eq!(ids(shown(Place::Fold, 51, true, |_| Some(true))), [5]);
++      assert_eq!(ids(shown(&[Place::Fold], 51, true, |_| Some(true))), [5]);
+ 
+       let labels = |attachment| {
+-         shown(Place::Row, attachment, true, |_| Some(true))
++         shown(&[Place::Row], attachment, true, |_| Some(true))
+             .into_iter()
+             .map(|shown| shown.label)
+             .collect::<Vec<_>>()
+@@ -625,7 +659,7 @@ mod tests {
+ 
+       lock(&OFFERED).retain(|offered| offered.id != 2);
+       assert!(!draws(2));
+-      assert_eq!(ids(shown(Place::Row, 51, true, |_| Some(true))), [1]);
++      assert_eq!(ids(shown(&[Place::Row], 51, true, |_| Some(true))), [1]);
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index 75f4bb30..d2a7f3dc 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -57,6 +57,7 @@ use crate::gpui::{
+ };
+ 
+ type BuildFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
++type StringFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+ type AccessoryFn =
+    unsafe extern "C" fn(*mut u8, usize, *const u8, usize, u8, u8, u8, usize) -> *mut u8;
+ type AnimatedFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u8) -> bool;
+@@ -952,13 +953,20 @@ impl Drop for Star {
+             PosterContext::Copied { drop, .. } => RcDrop::Full(drop),
+             PosterContext::Shared { drop, .. } => drop,
+          };
+-         let context = self.context.as_mut_ptr();
+          // SAFETY: the clone or provider gave us one owned context on the UI thread.
+-         unsafe {
+-            if let Some(target) = release_target(context, drop) {
+-               std::mem::transmute::<usize, ContextDropFn>(target)(context);
+-            }
+-         }
++         unsafe { release_context(self.context.as_mut_ptr(), drop) };
++      }
++   }
++}
++
++/// # Safety
++/// The slot owns the context, for `Last` as one strong count of a live Rc on
++/// this thread.
++unsafe fn release_context(context: *mut u8, drop: RcDrop) {
++   // SAFETY: the caller's, and the target takes the slot.
++   unsafe {
++      if let Some(target) = release_target(context, drop) {
++         std::mem::transmute::<usize, ContextDropFn>(target)(context);
+       }
+    }
+ }
+@@ -970,9 +978,8 @@ unsafe fn release_target(context: *const u8, drop: RcDrop) -> Option<usize> {
+       RcDrop::Full(target) => Some(target),
+       RcDrop::Last(target) => {
+          // SAFETY: the Rc's first word is its strong count.
+-         let strong = unsafe { &*context.cast::<*const Cell<usize>>().read_unaligned() };
+-         strong.set(strong.get() - 1);
+-         (strong.get() == 0).then_some(target)
++         unsafe { gpui::release_rc(context.cast::<*mut usize>().read_unaligned()) }
++            .then_some(target)
+       },
+    }
+ }
+@@ -1101,31 +1108,57 @@ pub unsafe fn push_component(
+    alloc: gpui::AllocOrOomFn,
+ ) -> usize {
+    let mut element = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+-   // SAFETY: the locator checked the constructors. The component takes the
+-   // Rc and fallback, and the push moves the component into the cover.
++   // SAFETY: the locator checked these; the component takes the Rc and node
++   // (and moves the id the key helper made, or the fallback holding the boxed
++   // node).
+    unsafe {
+-      let node_new = std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(poster.node_new);
+-      let child = node_new();
+-      let mut boxed = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+-      let fallback = if let Some(tag) = poster.component.box_tag {
+-         boxed.put(0, tag);
+-         boxed.put(8, gpui::alloc_box_usize(child)?);
+-         boxed.as_mut_ptr() as usize
+-      } else {
+-         child
+-      };
+-      std::mem::transmute::<usize, ComponentFn>(poster.component.build)(
+-         element.as_mut_ptr(),
+-         key.as_ptr(),
+-         key.len(),
+-         rc,
+-         &raw const STAR_VTABLE,
+-         fallback,
+-      );
+-      Some(std::mem::transmute::<usize, PushFn>(poster.push)(
+-         node,
+-         element.as_mut_ptr(),
+-      ))
++      let fallback =
++         std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(poster.node_new)();
++      match poster.component {
++         PosterComponent::Str(component) => {
++            std::mem::transmute::<usize, ComponentFn>(component)(
++               element.as_mut_ptr(),
++               key.as_ptr(),
++               key.len(),
++               rc,
++               vtable,
++               fallback,
++            );
++         },
++         PosterComponent::Fallback { component, tag, .. } => {
++            let mut boxed = boxed_node(alloc, tag, fallback);
++            std::mem::transmute::<usize, ComponentFn>(component)(
++               element.as_mut_ptr(),
++               key.as_ptr(),
++               key.len(),
++               rc,
++               vtable,
++               boxed.as_mut_ptr() as usize,
++            );
++         },
++         PosterComponent::Id {
++            key: make_id,
++            component,
++            boxed,
++         } => {
++            let mut id = Scratch::<64>::zeroed();
++            std::mem::transmute::<usize, StringFn>(make_id)(
++               id.as_mut_ptr(),
++               key.as_ptr(),
++               key.len(),
++            );
++            let mut boxed = boxed.map(|tag| boxed_node(alloc, tag, fallback));
++            std::mem::transmute::<usize, IdComponentFn>(component)(
++               element.as_mut_ptr(),
++               id.as_ptr(),
++               rc,
++               vtable,
++               boxed
++                  .as_mut()
++                  .map_or(fallback, |boxed| boxed.as_mut_ptr() as usize),
++            );
++         },
++      }
+    }
+ }
+ 
+@@ -1184,20 +1217,55 @@ unsafe extern "C" fn call_star(
+ mod tests {
+    use phoenix_sigs::locate::favorite_media::GifLayout;
+ 
+-   use super::{Cell, Favorite, RcDrop, release_target, still_image};
++   use stand_in::leyline;
++
++   use super::{
++      Favorite,
++      RcDrop,
++      release_context,
++      release_target,
++      still_image,
++   };
++
++   fn row_and_posters(release: unsafe fn(*mut u8)) -> Vec<String> {
++      // SAFETY: the row owns its context until `context_leave`, and each
++      // poster one count of it that `release` gives back.
++      unsafe {
++         let row = leyline::context_new();
++         let mut posters = [leyline::context_share(row), leyline::context_share(row)];
++         for poster in &mut posters {
++            release(poster.as_mut_ptr().cast());
++         }
++         let mut redrawn = leyline::context_share(row);
++         release(redrawn.as_mut_ptr().cast());
++         leyline::context_leave(row);
++      }
++      leyline::audit()
++   }
++
++   #[test]
++   fn posters_leave_the_rows_context_to_the_row() {
++      let faults = row_and_posters(|context| {
++         let drop_slow = leyline::context_drop_slow as *const () as usize;
++         // SAFETY: `row_and_posters` hands over one count.
++         unsafe { release_context(context, RcDrop::Last(drop_slow)) };
++      });
++      assert_eq!(faults, Vec::<String>::new());
++   }
+ 
+    #[test]
+    fn only_the_last_poster_releases_the_shared_context() {
+-      let strong = Cell::new(2usize);
+-      let rc = &raw const strong;
++      let mut strong = 2usize;
++      let rc = &raw mut strong;
+       let slot = (&raw const rc).cast();
+       // SAFETY: the slot points to the live count for both releases.
+       unsafe {
+          assert_eq!(release_target(slot, RcDrop::Full(1)), Some(1));
+          assert_eq!(release_target(slot, RcDrop::Last(2)), None);
+          assert_eq!(release_target(slot, RcDrop::Last(2)), Some(2));
++         assert_eq!(release_target(slot, RcDrop::Last(2)), None);
+       }
+-      assert_eq!(strong.get(), 0);
++      assert_eq!(strong, 0);
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index bda3b1d2..e63d4f74 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2287,6 +2287,20 @@ pub fn rc_box<T>(alloc: AllocOrOomFn, capture: Box<T>) -> *mut RcInner {
+    rc
+ }
+ 
++/// # Safety
++/// `strong` is the live count of an `Rc` this thread owns one count of.
++#[must_use]
++pub const unsafe fn release_rc(strong: *mut usize) -> bool {
++   // SAFETY: the caller's.
++   unsafe {
++      let Some(left) = strong.read().checked_sub(1) else {
++         return false;
++      };
++      strong.write(left);
++      left == 0
++   }
++}
++
+ /// Allocates an `RcInner { strong: 1, weak: 1, action_id: value }` on
+ /// `Discord.exe`'s own heap so Discord's `Rc::drop` frees it cleanly.
+ pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
+diff --git a/crates/runtime-desktop/src/inside.rs b/crates/runtime-desktop/src/inside.rs
+index 025f74e8..6d4b6f25 100644
+--- a/crates/runtime-desktop/src/inside.rs
++++ b/crates/runtime-desktop/src/inside.rs
+@@ -212,11 +212,12 @@ unsafe fn first_child(node: usize, at: &NodeList) -> Option<*mut usize> {
+       .then(|| std::ptr::with_exposed_provenance_mut(slot))
+ }
+ 
+-pub unsafe fn add_line(
++pub unsafe fn add(
+    frame: usize,
+    (style, nodes): (&NodeStyle, &NodeList),
+    key: &str,
+    draw: Draw,
++   wraps: bool,
+ ) -> bool {
+    let (Some(at), Some(parts), Some(alloc)) = (
+       gpui::style_offsets(),
+@@ -227,15 +228,16 @@ pub unsafe fn add_line(
+    };
+    unsafe {
+       let style = std::mem::transmute::<usize, StyleFn>(style.at);
+-      add_line_with(frame, (style, at, nodes), |card| {
++      add_with(frame, (style, at, nodes), wraps, |card| {
+          crate::drawn::append_with(parts, alloc, card, key, draw)
+       })
+    }
+ }
+ 
+-unsafe fn add_line_with(
++unsafe fn add_with(
+    frame: usize,
+    (style, at, nodes): (StyleFn, &'static StyleOffsets, &NodeList),
++   wraps: bool,
+    append: impl FnOnce(usize) -> usize,
+ ) -> bool {
+    let Some(slot) = (unsafe { first_child(frame, nodes) }) else {
+@@ -246,7 +248,9 @@ unsafe fn add_line_with(
+       return false;
+    }
+    unsafe {
+-      gpui::Style::at(card, at).set(at.flex_wrap, FLEX_WRAP);
++      if wraps {
++         gpui::Style::at(card, at).set(at.flex_wrap, FLEX_WRAP);
++      }
+       slot.write(append(slot.read()));
+    }
+    true
+@@ -468,7 +472,8 @@ mod tests {
+    }
+ 
+    #[test]
+-   fn a_card_wraps_and_gets_one_more_line() {
++   fn a_card_gets_one_more_child_and_wraps_for_a_line() {
++      const UNSET: u8 = 0xFF;
+       unsafe extern "C" fn style_of_a_shared_node(slot: *mut usize) -> *mut u8 {
+          unsafe {
+             leyline::node_drop(slot.read());
+@@ -476,12 +481,16 @@ mod tests {
+             leyline::node_style(slot)
+          }
+       }
+-      for style in [leyline::node_style as StyleFn, style_of_a_shared_node] {
++      for (style, wraps) in [
++         (leyline::node_style as StyleFn, true),
++         (leyline::node_style, false),
++         (style_of_a_shared_node, true),
++      ] {
+          unsafe {
+             let card = leyline::node_new();
+             let mut frame = frame(&[child(0, card as u64)], &mut Vec::new());
+             let at = frame.as_mut_ptr().expose_provenance();
+-            let added = add_line_with(at, (style, offsets(), &NODES), |card| {
++            let added = add_with(at, (style, offsets(), &NODES), wraps, |card| {
+                crate::drawn::append_with(
+                   &parts(),
+                   leyline::alloc_or_oom,
+@@ -494,7 +503,7 @@ mod tests {
+             let mut card = usize::try_from(frame[NODES.list / 8 + 1]).unwrap();
+             assert_eq!(
+                leyline::node_style(&raw mut card).add(0x276).read(),
+-               FLEX_WRAP
++               if wraps { FLEX_WRAP } else { UNSET }
+             );
+             assert_eq!(leyline::children(card).len(), 1);
+             leyline::node_drop(card);
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index dfdd9278..3710ec31 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -506,10 +506,7 @@ impl Drop for AppGuard {
+             .byte_add(fields.borrow_flag)
+             .cast::<isize>()
+             .write(0);
+-         let strong = self.cell;
+-         let count = strong.read() - 1;
+-         strong.write(count);
+-         if count == 0 {
++         if crate::gpui::release_rc(self.cell) {
+             (self.layout.strong_drop)(&raw const self.cell);
+          }
+       }
+diff --git a/crates/stand-in/src/leyline.rs b/crates/stand-in/src/leyline.rs
+index cca94cb1..8d1c71ec 100644
+--- a/crates/stand-in/src/leyline.rs
++++ b/crates/stand-in/src/leyline.rs
+@@ -268,6 +268,61 @@ unsafe fn content_drop(content: usize) {
+    }
+ }
+ 
++const CONTEXT_BYTES: usize = 0x30;
++
++#[must_use]
++pub unsafe fn context_new() -> usize {
++   let rc = unsafe { alloc(CONTEXT_BYTES, 8) }.addr();
++   unsafe {
++      put(rc, 1);
++      put(rc + 8, 1);
++   }
++   rc
++}
++
++fn context_live(rc: usize, what: &str) -> bool {
++   let live = HEAP.with_borrow(|heap| heap.live.contains_key(&rc));
++   if !live {
++      fault(format!("{what} a context that is already freed"));
++   }
++   live
++}
++
++#[must_use]
++pub unsafe fn context_share(rc: usize) -> [usize; 2] {
++   if context_live(rc, "shares") {
++      unsafe { put(rc, word(rc) + 1) };
++   }
++   [rc, 0]
++}
++
++pub unsafe extern "C" fn context_drop_slow(slot: *mut u8) {
++   let rc = address(unsafe { word(slot.addr()) });
++   if !context_live(rc, "drops") {
++      return;
++   }
++   let owners = unsafe { word(rc) };
++   if owners != 0 {
++      fault(format!("context dropped with {owners} owners"));
++   }
++   unsafe {
++      put(rc + 8, word(rc + 8) - 1);
++      dealloc(rc as *mut u8, CONTEXT_BYTES, 8);
++   }
++}
++
++pub unsafe fn context_leave(rc: usize) {
++   if !context_live(rc, "leaves") {
++      return;
++   }
++   let left = unsafe { word(rc) } - 1;
++   unsafe { put(rc, left) };
++   if left == 0 {
++      let mut slot = [rc, 0];
++      unsafe { context_drop_slow(slot.as_mut_ptr().cast()) };
++   }
++}
++
+ pub type DrawnRow = (f32, u8, Vec<(Vec<usize>, f32)>);
+ 
+ #[must_use]
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 9a70c6c0..676d4083 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -223,7 +223,6 @@ dependencies = [
+ 
+ [[package]]
+ name = "favorite-anything"
+-version = "0.4.2"
+ version = "0.5.1"
+ dependencies = [
+  "sunbird-sdk",
+diff --git a/plugins/favorite-anything/Cargo.toml b/plugins/favorite-anything/Cargo.toml
+index 779d1902..0926d640 100644
+--- a/plugins/favorite-anything/Cargo.toml
++++ b/plugins/favorite-anything/Cargo.toml
+@@ -1,6 +1,5 @@
+ [package]
+ name              = "favorite-anything"
+-version           = "0.4.2"
+ version           = "0.5.1"
+ edition.workspace = true
+ publish.workspace = true
+diff --git a/plugins/favorite-anything/src/files.rs b/plugins/favorite-anything/src/files.rs
+index 9b5ee393..58810b33 100644
+--- a/plugins/favorite-anything/src/files.rs
++++ b/plugins/favorite-anything/src/files.rs
+@@ -1,8 +1,214 @@
++use std::cell::{
++   Cell,
++   RefCell,
++};
++
++use exports::sunbird::plugin::ui_handler::Event;
++use sunbird::plugin::{
++   discord_write::{
++      Write,
++      WriteMethod,
++      send,
++   },
++   entities::Message,
++   json::{
++      Kind,
++      Value,
++   },
++   log::{
++      Level,
++      write,
++   },
++   storage,
++   tweaks::{
++      Held,
++      take,
++   },
++   types::{
++      Icon,
++      Place,
++   },
++   ui::{
++      Action,
++      Align,
++      Button,
++      ButtonStyle,
++      Choice,
++      Component,
++      Dialog,
++      DialogSize,
++      Input,
++      InputStyle,
++      MessageAction,
++      Mounted,
++      Node,
++      Scroll,
++      Space,
++      Stack,
++      Text,
++      TextStyle,
++      add_message_action,
++      insert_composer,
++      mount,
++      open_dialog,
++      toast,
++   },
++};
++use sunbird_sdk::Slot;
++
++use crate::{
++   ToJson as _,
++   exports,
++   sunbird,
++};
++
++const STORED: &str = "files";
++const PASTES: &str = "sunbird:gif-paste";
++const TITLE: &str = "Favorite files";
++const ADD: u32 = 1;
++const REMOVE: u32 = 2;
++const OPEN: u32 = 3;
++const ROOT: u32 = 4;
++const SEARCH: u32 = 5;
++const ROWS: u32 = 16;
++const MOST: usize = 1000;
++const DRAWN: usize = 100;
++const HOSTS: [&str; 2] = ["https://cdn.discordapp.com/", "https://media.discordapp.net/"];
++
++#[derive(Clone, sunbird_sdk::ToJson)]
++struct File {
++   url:  String,
++   name: String,
++   size: u64,
++}
++
++struct List {
++   _mounted: Mounted,
++   scroll:   Node,
++   rows:     Node,
++   search:   String,
++   shown:    Vec<String>,
++   first:    u32,
++   channel:  Option<u64>,
++}
++
++#[derive(Default)]
++struct State {
++   files:   Vec<File>,
++   locked:  bool,
++   stars:   Vec<(Action, Held)>,
++   _button: Option<(Node, Mounted)>,
++   list:    Option<List>,
++}
++
++thread_local! {
++   static STATE: RefCell<State> = RefCell::default();
++   static NEXT_ROW: Cell<u32> = const { Cell::new(ROWS) };
++   static SENDING: Cell<bool> = const { Cell::new(false) };
++}
++
++fn key(url: &str) -> &str {
++   url.split(['?', '#']).next().unwrap_or(url)
++}
++
++fn decode(raw: &str) -> Option<Vec<File>> {
++   let list = Value::parse(raw).filter(|list| list.kind() == Kind::Array)?;
++   list
++      .items()
++      .iter()
++      .map(|file| {
++         Some(File {
++            url:  file.get("url")?.text()?,
++            name: file.get("name")?.text()?,
++            size: file.get("size")?.unsigned()?,
++         })
++      })
++      .collect()
++}
++
++fn file_of(message: &Message) -> Option<File> {
++   let json = message.json().get("attachments");
++   let sizes = json.map(|files| files.items()).unwrap_or_default();
++   message
++      .attachments()
++      .iter()
++      .enumerate()
++      .find_map(|(at, file)| {
++         let url = file.url()?;
++         let kind = file.content_type().unwrap_or_default();
++         let media = kind.starts_with("image/") || kind.starts_with("video/");
++         if media || !HOSTS.iter().any(|host| url.starts_with(host)) {
++            return None;
++         }
++         let name = file
++            .filename()
++            .or_else(|| Some(key(&url).rsplit('/').next()?.to_owned()))?;
++         let size = sizes
++            .get(at)
++            .and_then(|file| file.get("size")?.unsigned())
++            .unwrap_or(0);
++         Some(File { url, name, size })
++      })
++}
++
++fn is_favorite(url: &str) -> bool {
++   STATE.with_borrow(|state| state.files.iter().any(|file| key(&file.url) == key(url)))
++}
++
++fn store(files: Vec<File>) -> Result<(), &'static str> {
++   if STATE.with_borrow(|state| state.locked) {
++      return Err("Your favorite files could not be read, so they stay as they are");
++   }
++   storage::set(STORED, &files.to_json()).map_err(|_| "Couldn't save your favorite files")?;
++   STATE.with_borrow_mut(|state| state.files = files);
++   Ok(())
++}
++
++fn add(file: File) -> Result<(), &'static str> {
++   let mut files = STATE.with_borrow(|state| state.files.clone());
++   files.retain(|other| key(&other.url) != key(&file.url));
++   if files.len() >= MOST {
++      return Err("You have too many favorite files, remove one first");
++   }
++   files.insert(0, file);
++   store(files)
++}
++
++fn remove(url: &str) -> Result<(), &'static str> {
++   let mut files = STATE.with_borrow(|state| state.files.clone());
++   files.retain(|file| key(&file.url) != key(url));
++   store(files)
++}
++
++fn stars() -> Result<(), &'static str> {
++   let mut stars = Vec::new();
++   for (tag, label, icon) in [
++      (ADD, "Add to Favorites", "StarOutline"),
++      (REMOVE, "Remove from Favorites", "Star"),
++   ] {
+       let held = place(tag)?;
++      let action = add_message_action(tag, &MessageAction {
++         row:         Choice {
++            label:  label.to_owned(),
++            icon:   Some(Icon::Mana(icon.to_owned())),
++            danger: false,
++         },
++         priority:    0,
++         conditional: true,
++         children:    Vec::new(),
++      })
++      .map_err(|err| err.name())?;
++      stars.push((action, held));
++   }
++   STATE.with_borrow_mut(|state| state.stars = stars);
++   Ok(())
++}
++
+ fn place(tag: u32) -> Result<Held, &'static str> {
+    take(&format!("attachment-card-{tag}")).map_err(|err| err.name())
+ }
+ 
++fn restar() {
+    let placed = [ADD, REMOVE]
+       .into_iter()
+       .map(place)
+@@ -20,15 +226,298 @@ fn place(tag: u32) -> Result<Held, &'static str> {
+          drop(before);
+       },
+       Err(err) => write(Level::Warn, &format!("favorite files: no star on files: {err}")),
++   }
++}
++
++pub fn start() {
++   if let Err(err) = stars() {
++      write(Level::Info, &format!("favorite files: no star on files: {err}"));
++      return;
++   }
++   let raw = storage::get(STORED);
++   let files = raw.as_deref().map(decode);
++   let locked = matches!(files, Some(None));
++   if locked {
++      write(Level::Warn, "favorite files: the stored list is not readable, it stays untouched");
++   }
++   let button = button(OPEN, TITLE, "File", ButtonStyle::Icon).and_then(|node| {
++      let mounted = mount(Slot::GifPicker.name(), &node).map_err(|err| err.name())?;
++      Ok((node, mounted))
++   });
++   if let Err(err) = &button {
++      write(Level::Warn, &format!("favorite files: no button in the GIF picker: {err}"));
++   }
++   STATE.with_borrow_mut(|state| {
++      state.files = files.flatten().unwrap_or_default();
++      state.locked = locked;
++      state._button = button.ok();
++   });
++   restar();
++}
++
++pub fn shows(tag: u32, message: &Message) -> bool {
++   file_of(message).is_some_and(|file| is_favorite(&file.url) == (tag == REMOVE))
++}
++
++pub fn pressed(tag: u32, message: &Message) {
++   let Some(file) = file_of(message) else {
++      return;
++   };
++   let done = if tag == REMOVE {
++      remove(&file.url)
++   } else {
++      add(file)
++   };
++   match done {
++      Ok(()) => restar(),
++      Err(why) => toast(why),
++   }
++}
++
++fn node(tag: u32, component: &Component) -> Result<Node, &'static str> {
++   Node::create(tag, component).map_err(|err| err.name())
++}
++
++const fn stack(gap: Space, align: Align) -> Stack {
++   Stack {
++      gap,
++      align,
++      wrap: false,
++   }
++}
++
++fn text(value: &str, style: TextStyle) -> Result<Node, &'static str> {
++   node(
++      0,
++      &Component::Text(Text {
++         value: value.to_owned(),
++         style,
++         color: None,
++      }),
++   )
++}
++
++fn button(tag: u32, label: &str, icon: &str, style: ButtonStyle) -> Result<Node, &'static str> {
++   node(
++      tag,
++      &Component::Button(Button {
++         label: label.to_owned(),
++         icon: Some(Icon::Mana(icon.to_owned())),
++         style,
++         active: false,
++         disabled: false,
++      }),
++   )
++}
++
+ fn glyph(tag: u32, label: &str, icon: &str) -> Result<Node, &'static str> {
+    let node = button(tag, label, icon, ButtonStyle::Icon)?;
+    let _ = mount("hint:icon", &node);
+    Ok(node)
+ }
+ 
++fn size(bytes: u64) -> String {
++   const UNITS: [&str; 4] = ["bytes", "KB", "MB", "GB"];
++   let mut unit = 0;
++   let mut scale = 1;
++   while bytes / scale >= 1024 && unit + 1 < UNITS.len() {
++      scale *= 1024;
++      unit += 1;
++   }
++   let (whole, tenth) = (bytes / scale, bytes % scale * 10 / scale);
++   match (unit, tenth) {
++      (0, _) | (_, 0) => format!("{whole} {}", UNITS[unit]),
++      _ => format!("{whole}.{tenth} {}", UNITS[unit]),
++   }
++}
++
++fn found<'files>(files: &'files [File], search: &str) -> Vec<&'files File> {
++   let search = search.to_lowercase();
++   files
++      .iter()
++      .filter(|file| {
++         let name = file.name.to_lowercase();
++         search.split_whitespace().all(|word| name.contains(word))
++      })
++      .collect()
++}
++
++fn rows(search: &str) -> Result<(Node, Vec<String>, u32), &'static str> {
++   let list = node(0, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
++   let files = STATE.with_borrow(|state| {
++      found(&state.files, search)
++         .into_iter()
++         .cloned()
++         .collect::<Vec<_>>()
++   });
++   if files.is_empty() {
++      let why = if search.trim().is_empty() {
++         "Click the star to favorite a file. Favorite files will show up here!"
++      } else {
++         "No files match your search."
++      };
++      list.insert(&text(why, TextStyle::Muted)?, None);
++   }
++   let first = NEXT_ROW.get();
++   let mut tag = first;
++   for file in files.iter().take(DRAWN) {
++      let row = node(0, &Component::Row(stack(Space::Md, Align::Center)))?;
+       let about = node(0, &Component::Column(stack(Space::None, Align::Stretch)))?;
+       about.insert(&text(&file.name, TextStyle::Body)?, None);
++      if file.size > 0 {
+          about.insert(&text(&size(file.size), TextStyle::Muted)?, None);
++      }
+       row.insert(&about, None);
+       row.insert(&glyph(tag, "Send", "SendMessage")?, None);
+       row.insert(&glyph(tag + 1, "Remove from Favorites", "Star")?, None);
++      list.insert(&row, None);
++      tag += 2;
++   }
++   if files.len() > DRAWN {
++      list.insert(
++         &text("Search to see more of your files.", TextStyle::Muted)?,
++         None,
++      );
++   }
++   NEXT_ROW.set(if tag > u32::MAX / 2 { ROWS } else { tag });
++   let shown = files.into_iter().take(DRAWN).map(|file| file.url).collect();
++   Ok((list, shown, first))
++}
++
++fn open(channel: Option<u64>) -> Result<(), &'static str> {
++   let root = node(ROOT, &Component::Column(stack(Space::Md, Align::Stretch)))?;
++   let input = node(
++      SEARCH,
++      &Component::Input(Input {
++         initial:     String::new(),
++         placeholder: "Search files".to_owned(),
++         style:       InputStyle::Search,
++         multiline:   false,
++      }),
++   )?;
++   root.insert(&input, None);
++   let scroll = node(
++      0,
++      &Component::Scroll(Scroll {
++         max_height: None,
++         columns:    1,
++      }),
++   )?;
++   let (rows, shown, first) = rows("")?;
++   scroll.insert(&rows, None);
++   root.insert(&scroll, None);
++   let mounted = open_dialog(
++      &Dialog {
++         title:    TITLE.to_owned(),
++         subtitle: None,
++         size:     DialogSize::Medium,
++      },
++      &root,
++      None,
++   )
++   .map_err(|err| err.name())?;
++   let list = List {
++      _mounted: mounted,
++      scroll,
++      rows,
++      search: String::new(),
++      shown,
++      first,
++      channel,
++   };
++   let before = STATE.with_borrow_mut(|state| state.list.replace(list));
++   drop(before);
++   Ok(())
++}
++
++fn close() {
++   let list = STATE.with_borrow_mut(|state| state.list.take());
++   drop(list);
++}
++
++fn redraw(typed: Option<String>) {
++   let Some(search) = STATE.with_borrow_mut(|state| {
++      let list = state.list.as_mut()?;
++      if let Some(typed) = typed {
++         list.search = typed;
++      }
++      Some(list.search.clone())
++   }) else {
++      return;
++   };
++   let Ok((rows, shown, first)) = rows(&search) else {
++      return;
++   };
++   STATE.with_borrow_mut(|state| {
++      if let Some(list) = state.list.as_mut() {
++         list.scroll.remove(&list.rows);
++         list.scroll.insert(&rows, None);
++         list.rows = rows;
++         list.shown = shown;
++         list.first = first;
++      }
++   });
++}
++
++async fn share(url: &str, channel: Option<u64>) -> Result<(), String> {
++   if storage::get(PASTES).is_some() {
++      return insert_composer(&format!("{url} "))
++         .map_err(|err| format!("Couldn't put the file into the message box ({})", err.name()));
++   }
++   let channel = channel.ok_or("Open a channel first")?;
++   let response = send(Write {
++      method: WriteMethod::Post,
++      path:   format!("/channels/{channel}/messages"),
++      body:   Some(format!("{{\"content\":{}}}", url.to_owned().to_json())),
++   })
++   .await
++   .map_err(|err| format!("Couldn't send the file ({})", err.name()))?;
++   if !(200..300).contains(&response.status) {
++      return Err(format!("Discord refused the file ({})", response.status));
++   }
++   Ok(())
++}
++
++async fn row_pressed(tag: u32) {
++   let Some((url, channel, sends)) = STATE.with_borrow(|state| {
++      let list = state.list.as_ref()?;
++      let at = tag.checked_sub(list.first)?;
++      let url = list.shown.get(usize::try_from(at / 2).ok()?)?;
++      Some((url.clone(), list.channel, at % 2 == 0))
++   }) else {
++      return;
++   };
++   if !sends {
++      match remove(&url) {
++         Ok(()) => {
++            restar();
++            redraw(None);
++         },
++         Err(why) => toast(why),
++      }
++      return;
++   }
++   if SENDING.replace(true) {
++      return;
++   }
++   let sent = share(&url, channel).await;
++   SENDING.set(false);
++   match sent {
++      Ok(()) => close(),
++      Err(why) => toast(&why),
++   }
++}
++
++pub async fn event(tag: u32, event: Event, place: Place) {
++   match (tag, event) {
++      (OPEN, Event::Press) => {
++         if let Err(err) = open(place.channel) {
++            write(Level::Warn, &format!("favorite files: the list did not open: {err}"));
++         }
++      },
++      (ROOT, Event::Dismissed) => close(),
++      (SEARCH, Event::Input(typed) | Event::Submit(typed)) => redraw(Some(typed)),
++      (tag, Event::Press) if tag >= ROWS => row_pressed(tag).await,
++      _ => {},
++   }
++}
+diff --git a/plugins/favorite-anything/src/lib.rs b/plugins/favorite-anything/src/lib.rs
+index 3ac42bdf..e5bc1add 100644
+--- a/plugins/favorite-anything/src/lib.rs
++++ b/plugins/favorite-anything/src/lib.rs
+@@ -1,8 +1,15 @@
++mod files;
++
+ use std::cell::RefCell;
+ 
+-use sunbird::plugin::tweaks::{
+-   Held,
+-   take,
++use exports::sunbird::plugin::ui_handler::Event;
++use sunbird::plugin::{
++   entities::Message,
++   tweaks::{
++      Held,
++      take,
++   },
++   types::Place,
+ };
+ use sunbird_sdk::Tweak;
+ 
+@@ -14,9 +21,8 @@ struct FavoriteAnything;
+ 
+ #[sunbird_sdk::plugin(
+    platform: ["android", "ios", "windows-x86_64", "linux-x86_64"],
+-   grants: [],
+-   description: "Adds the GIF favorite star to images, image links and videos (Windows, x86-64 Linux, Android and iOS media viewer)",
+-   version: "0.4.2",
++   grants: [discord_write],
++   description: "Adds the GIF favorite star to images, image links and videos (Windows, x86-64 Linux, Android and iOS media viewer), and on Windows a star to files with a list of them in the GIF picker",
+    version: "0.5.1",
+    author: "TheUnrealZaka, Nouvborne",
+ )]
+@@ -25,6 +31,19 @@ impl Plugin for FavoriteAnything {
+       let held = take(Tweak::FavoriteMedia.name())
+          .map_err(|err| format!("Media favorite buttons are unavailable: {}", err.name()))?;
+       HELD.set(Some(held));
++      files::start();
+       Ok(())
+    }
++
++   fn action_visible(tag: u32, message: &Message) -> bool {
++      files::shows(tag, message)
++   }
++
++   async fn message_action(tag: u32, _child: Option<u32>, message: &Message) {
++      files::pressed(tag, message);
++   }
++
++   async fn ui_event(tag: u32, event: Event, place: Place) {
++      files::event(tag, event, place).await;
++   }
+ }

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::store::{MAX_IMAGE, open_plain, plain_dir, plain_file, read_plain};
+use crate::store::{open_plain, plain_dir, plain_file, read_plain};
 use crate::text::capped;
 use crate::video;
-use crate::wallpaper::{ImageError, dimensions};
+use crate::wallpaper::{ImageError, MAX_SOURCE, dimensions};
 
 pub const APP: &str = "431960";
 pub const MAX_ITEMS: usize = 500;
@@ -49,7 +49,7 @@ impl Item {
         {
             return Err(ImageError::Missing);
         }
-        read_plain(&self.folder.join(name), MAX_IMAGE).map_err(|error| match error.kind() {
+        read_plain(&self.folder.join(name), MAX_SOURCE).map_err(|error| match error.kind() {
             ErrorKind::FileTooLarge => ImageError::TooLarge,
             _ => ImageError::Missing,
         })
@@ -213,7 +213,7 @@ fn plain_name(name: &str, allowed: &[&str]) -> bool {
 
 fn measure(path: &Path) -> Option<(u32, u32)> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if !plain_file(&meta) || meta.len() > MAX_IMAGE as u64 {
+    if !plain_file(&meta) || meta.len() > MAX_SOURCE as u64 {
         return None;
     }
     let mut head = Vec::new();

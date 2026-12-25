@@ -1,5 +1,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use plumecord_sdk::in_front;
+
 use crate::hiding::{hides_media, spot};
 use crate::host::say_once;
 use crate::json::items;
@@ -102,7 +104,7 @@ pub fn remove(message: &Message) {
 fn put(head: &str, embeds: &[Json], flags: &str) -> bool {
     let embeds = embeds.iter().map(Json::to_text).collect::<Vec<_>>();
     let update = format!("{{{head},\"embeds\":[{}]{flags}}}", embeds.join(","));
-    let done = enqueue(Event::MessageUpdate.name(), &update);
+    let done = enqueue(&in_front(Event::MessageUpdate.name()), &update);
     if let Err(err) = &done {
         write(
             Level::Warn,

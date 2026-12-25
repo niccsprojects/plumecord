@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xtask::notices::{Package, allowed, chosen, data, library, render, shipped, texts};
+use xtask::notices::{DATA, Package, allowed, chosen, data, library, render, shipped, texts};
 
 fn known() -> BTreeSet<String> {
     let deny = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../patches/sunbird/deny.toml");
@@ -229,6 +229,15 @@ fn equal_texts_are_printed_once() {
     );
     assert_eq!(text.matches("\r\none\r\n").count(), 1);
     assert!(!text.replace("\r\n", "").contains('\n'));
+}
+
+#[test]
+fn every_notice_of_our_data_names_its_licence_and_text() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in DATA {
+        let notices = data(&fs::read_to_string(root.join(file)).unwrap()).unwrap();
+        assert!(!notices.is_empty(), "{file}");
+    }
 }
 
 #[test]

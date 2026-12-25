@@ -5,15 +5,16 @@ use plumecord_sdk::default_avatar;
 
 use crate::card::Card;
 use crate::exports::sunbird::plugin::ui_handler::Event;
+use crate::parts::hint;
 use crate::sunbird::plugin::host::current_user;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{
     Action, Align, ButtonStyle, Component, Dialog, DialogSize, Image, MenuTarget, Mounted, Node,
-    Scroll, Space, Stack, TextStyle, add_menu_action, open_dialog, open_url, toast,
+    Scroll, Space, TextStyle, add_menu_action, open_dialog, open_url, toast,
 };
 use crate::{
-    AVATAR, LIST_HEIGHT, button, column, group_chats, hint, make, next_tag, row, rows, text,
+    AVATAR, LIST_HEIGHT, button, column, group_chats, make, next_tag, parts, row, rows, text,
 };
 
 pub const MUTUAL_GROUPS: &str = "Mutual Groups";
@@ -127,14 +128,7 @@ fn show(title: String, subtitle: Option<String>, entries: Vec<Entry>) {
 
 fn open(title: String, subtitle: Option<String>, entries: Vec<Entry>) -> Result<Shown, String> {
     let closed = next_tag();
-    let root = make(
-        closed,
-        &Component::Column(Stack {
-            gap: Space::Md,
-            align: Align::Stretch,
-            wrap: false,
-        }),
-    )?;
+    let root = make(closed, &parts::column(Space::Md, Align::Stretch))?;
     let scroll = make(
         next_tag(),
         &Component::Scroll(Scroll {
@@ -182,12 +176,7 @@ impl Shown {
             }
         } else if self.more.is_none() {
             let tag = next_tag();
-            let more = button(
-                &format!("Show {PAGE} more"),
-                ButtonStyle::Secondary,
-                false,
-                tag,
-            )?;
+            let more = button(&format!("Show {PAGE} more"), ButtonStyle::Secondary, tag)?;
             let holder = row(Space::None, false, &[more])?;
             self.root.insert(&holder, None);
             self.more = Some((tag, holder));
@@ -214,14 +203,7 @@ fn line(entry: &Entry, press: u32) -> Result<Node, String> {
         &hint(text(&entry.detail, TextStyle::Muted, None)?, &["text-sm"]),
         None,
     );
-    let line = make(
-        press,
-        &Component::Row(Stack {
-            gap: Space::Md,
-            align: Align::Center,
-            wrap: false,
-        }),
-    )?;
+    let line = make(press, &parts::row(Space::Md, false))?;
     line.insert(&hint(picture, &["round"]), None);
     line.insert(&words, None);
     Ok(hint(line, &["press"]))

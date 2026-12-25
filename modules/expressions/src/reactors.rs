@@ -1,6 +1,8 @@
 use std::cell::{Cell as Flag, RefCell};
 
-use plumecord_sdk::{Pacer, Unavailable, retry_after_ms};
+use plumecord_sdk::{
+    Overwrite, Pacer, Relationships, Unavailable, channel_permissions, retry_after_ms,
+};
 use sunbird_sdk::Event;
 
 use crate::faces::{Emoji, Job, Known, Limits, MOST_REACTIONS, Reaction, emoji_in};
@@ -10,25 +12,38 @@ use crate::sunbird::plugin::discord::{
     Endpoint, Interceptor, Method, Request, Route, get, observe,
 };
 use crate::sunbird::plugin::entities::Body;
-use crate::sunbird::plugin::gateway::{Filter, Subscription, subscribe};
+use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
 use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
-use crate::sunbird::plugin::json::Value as Json;
+use crate::sunbird::plugin::json::{Kind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
-use crate::{Hook, fields, is_watching, redraw};
+use crate::{Hook, fields, is_watching, redraw, relationships};
 
 const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8" fill="currentColor"/></svg>"#;
 pub const CLICKABLE: &str = "clickableAvatars";
 const REACTION_LIMIT: &str = "reactionLimit";
 const REACTOR_LIMIT: &str = "reactorLimit";
+const NOT_READ_ONLY: &str = "disableReadOnlyChannels";
+const SEND_MESSAGES: u64 = 1 << 11;
+const SEND_IN_THREADS: u64 = 1 << 38;
 const GAP_MS: u64 = 1_000;
 const LOOK_MS: u32 = 400;
 const MOST_REFUSED: u8 = 3;
 const REFUSED_MS: u64 = 600_000;
 const AVATARS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.avatar') FROM users \
     WHERE k IN (SELECT printf('%020d', value) FROM json_each(?))";
+const ROOM: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.type'), \
+    json_extract(CAST(coalesce(p.v, c.v) AS TEXT), '$.permission_overwrites'), \
+    substr(c.k, 1, 20), json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'), \
+    json_extract(CAST(g.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.roles') \
+    FROM channels c JOIN guilds g ON g.k = substr(c.k, 1, 20) \
+    JOIN members m ON m.k = g.k || ':' || ?2 \
+    LEFT JOIN channels p ON json_extract(CAST(c.v AS TEXT), '$.type') BETWEEN 10 AND 12 \
+    AND p.k = g.k || ':' || printf('%020d', \
+    CAST(json_extract(CAST(c.v AS TEXT), '$.parent_id') AS INTEGER)) \
+    WHERE c.k LIKE '%:' || ?1 LIMIT 1";
 const EVENTS: [(Hook, &str); 6] = [
     (Hook::Add, "MESSAGE_REACTION_ADD"),
     (Hook::AddMany, "MESSAGE_REACTION_ADD_MANY"),
@@ -42,6 +57,7 @@ pub struct Watch {
     decorator: Decorator,
     _read: Interceptor,
     _events: Vec<Subscription>,
+    _people: Vec<Subscription>,
 }
 
 impl Watch {
@@ -52,12 +68,14 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
+        PEOPLE.set(Relationships::new());
         forget();
     }
 }
 
 thread_local! {
     static KNOWN: RefCell<Known> = RefCell::new(Known::default());
+    static PEOPLE: RefCell<Relationships> = const { RefCell::new(Relationships::new()) };
     static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
     static BUSY: Flag<bool> = const { Flag::new(false) };
     static REFUSED: Flag<u8> = const { Flag::new(0) };
@@ -86,6 +104,7 @@ pub fn watch() -> Result<Watch, Unavailable> {
             },
         ),
         _events: events,
+        _people: relationships::follow(Hook::Person.into()).unwrap_or_default(),
     })
 }
 
@@ -109,6 +128,12 @@ pub fn settings() -> Vec<Spec> {
             "No avatars on reactions with more people, 0 for no limit",
             0.0,
         ),
+        fields::switch(
+            NOT_READ_ONLY,
+            "Not in read-only channels",
+            "No avatars where you can't write, like announcements",
+            false,
+        ),
     ]
 }
 
@@ -120,6 +145,7 @@ fn limits() -> Limits {
     Limits {
         reactions: number(REACTION_LIMIT, MOST_REACTIONS),
         people: number(REACTOR_LIMIT, 0.0),
+        only_where_i_write: fields::is_on(NOT_READ_ONLY),
     }
 }
 
@@ -130,6 +156,37 @@ pub fn limit() -> bool {
 pub fn forget() {
     KNOWN.take();
     limit();
+    leave_out();
+}
+
+fn leave_out() -> bool {
+    let front = current_user();
+    let people = PEOPLE.with_borrow(|people| {
+        people
+            .iter()
+            .filter(|_| people.knows(front))
+            .filter(|person| person.blocked() || person.ignored)
+            .map(|person| person.user)
+            .collect()
+    });
+    KNOWN.with_borrow_mut(|known| known.leave_out(people))
+}
+
+pub async fn know_people() {
+    let known = PEOPLE.with_borrow(|people| people.knows(current_user()));
+    if is_watching() && !known && relationships::load(&PEOPLE).await.is_ok() && leave_out() {
+        redraw(None);
+    }
+}
+
+pub async fn person(payload: &Payload) {
+    relationships::take(&PEOPLE, payload);
+    if leave_out() {
+        redraw(None);
+    }
+    if relationships::settle(&PEOPLE).await.is_ok() && leave_out() {
+        redraw(None);
+    }
 }
 
 fn emoji_of(json: &Json, burst: bool) -> Option<Emoji> {
@@ -296,8 +353,77 @@ fn reactions_of(message: &Json) -> Vec<Reaction> {
         .collect()
 }
 
+fn parsed(row: &[Cell], at: usize) -> Option<Json> {
+    match row.get(at)? {
+        Cell::Text(text) => Json::parse(text),
+        _ => None,
+    }
+}
+
+async fn is_read_only(channel: u64) -> Option<bool> {
+    let me = current_user()?;
+    let args = [channel, me].map(|id| format!("{id:020}"));
+    let rows = sql(ROOM.to_owned(), args.to_vec()).await.ok()?;
+    let row = rows.rows.first()?;
+    let id = |at: usize| match row.get(at) {
+        Some(Cell::Text(id)) => id.parse::<u64>().ok(),
+        _ => None,
+    };
+    if id(3) == Some(me) {
+        return Some(false);
+    }
+    let guild = id(2)?;
+    let roles = parsed(row, 4)?;
+    let mine = parsed(row, 5)?
+        .items()
+        .iter()
+        .filter_map(Json::unsigned)
+        .collect::<Vec<_>>();
+    let roles = match roles.kind() {
+        Kind::Object => roles.entries().into_iter().map(|(_, role)| role).collect(),
+        _ => roles.items(),
+    };
+    let base = roles
+        .iter()
+        .filter(|role| unsigned(role, "id").is_some_and(|id| id == guild || mine.contains(&id)))
+        .filter_map(|role| unsigned(role, "permissions"))
+        .fold(0, |all, permissions| all | permissions);
+    let overwrites = parsed(row, 1)
+        .map_or_default(|rules| rules.items())
+        .iter()
+        .filter_map(|rule| {
+            let bits = |key| unsigned(rule, key).unwrap_or_default();
+            Some(Overwrite {
+                id: unsigned(rule, "id")?,
+                member: unsigned(rule, "type")? == 1,
+                allow: bits("allow"),
+                deny: bits("deny"),
+            })
+        })
+        .collect::<Vec<_>>();
+    let needed = match row.first() {
+        Some(Cell::Integer(10..=12)) => SEND_IN_THREADS,
+        _ => SEND_MESSAGES,
+    };
+    Some(channel_permissions(base, guild, me, &mine, &overwrites) & needed == 0)
+}
+
+async fn learn_room(id: u64) {
+    let Some(channel) = KNOWN.with_borrow(|known| known.unsure_room(id)) else {
+        return;
+    };
+    KNOWN.with_borrow_mut(|known| known.ask_room(channel));
+    let user = current_user();
+    let read_only = is_read_only(channel).await.unwrap_or(false);
+    if current_user() == user {
+        KNOWN.with_borrow_mut(|known| known.learn_room(channel, read_only));
+        redraw(None);
+    }
+}
+
 pub async fn look(id: u64) {
     if KNOWN.with_borrow(|known| known.is_looked_at(id)) {
+        learn_room(id).await;
         load().await;
         return;
     }
@@ -317,6 +443,7 @@ pub async fn look(id: u64) {
     }
     let reactions = reactions_of(&message.json());
     KNOWN.with_borrow_mut(|known| known.look(id, channel, reactions));
+    learn_room(id).await;
     load().await;
 }
 
@@ -391,7 +518,7 @@ async fn ask(job: &Job) -> bool {
 pub fn render(id: u64) -> Option<Rendered> {
     let opens = !matches!(setting(CLICKABLE), Value::Switch(false));
     let (pieces, look) = KNOWN.with_borrow_mut(|known| {
-        known.is_drawn(id);
+        known.mark_drawn(id);
         let pieces = known
             .faces(id)
             .into_iter()
@@ -414,7 +541,9 @@ pub fn render(id: u64) -> Option<Rendered> {
                     .collect(),
             })
             .collect::<Vec<_>>();
-        let look = !known.is_looked_at(id) || !BUSY.get() && known.has_work();
+        let look = !known.is_looked_at(id)
+            || known.unsure_room(id).is_some()
+            || !BUSY.get() && known.has_work();
         (pieces, look)
     });
     if look {

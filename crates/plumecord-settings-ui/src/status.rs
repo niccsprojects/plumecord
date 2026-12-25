@@ -52,8 +52,11 @@ pub fn by_setup(status: Option<&Status>) -> bool {
 }
 
 #[must_use]
-pub fn build_line(status: &Status) -> String {
+pub fn build_line(status: &Status, listed: bool) -> String {
     let state = match status.launch {
+        LaunchKind::Inject if !listed => {
+            "not tested with Plumecord yet, some features may be missing"
+        }
         LaunchKind::Inject => "supported",
         LaunchKind::Unsupported => "waiting for support",
         LaunchKind::BootGuard => "started without Plumecord after a failed start",
@@ -64,7 +67,7 @@ pub fn build_line(status: &Status) -> String {
 }
 
 pub const HOLD_NOTICE_TITLE: &str = "Discord update waiting";
-pub const MOVE_OFF: &str = "Update now without Plumecord";
+pub const MOVE_OFF: &str = "Update Now without Plumecord";
 pub const DISMISS: &str = "Dismiss";
 const WILL_UPDATE: &str = "Plumecord will update Discord once it supports the new version.";
 
@@ -119,6 +122,9 @@ pub fn hold_line(state: &HoldState) -> String {
             "Discord runs without Plumecord and updates itself this time".to_owned()
         }
         Verdict::Expired => format!("Discord {running} has expired. {waits}"),
+        Verdict::Holding if state.latest.is_none() => {
+            format!("Staying on Discord {running} until Plumecord supports a newer one")
+        }
         Verdict::Holding => state.newer().map_or_else(
             || {
                 format!(

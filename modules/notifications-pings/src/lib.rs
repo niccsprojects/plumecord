@@ -34,6 +34,7 @@ plumecord_sdk::relationships!(crate::sunbird::plugin);
 plumecord_sdk::group_chats!(crate::sunbird::plugin);
 plumecord_sdk::times!(crate::sunbird::plugin);
 plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::parts!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
 plumecord_sdk::rows!(crate::sunbird::plugin);
 
@@ -231,6 +232,8 @@ module! {
         async fn discord_response(tag: Hook, request: Request, status: u16, _body: &Body) {
             if tag == Hook::Read {
                 dms::own_request(&request, status);
+            } else if tag == Hook::OwnRoles {
+                lost_roles::own_request(&request, status);
             } else {
                 gone::own_request(&request, status);
             }

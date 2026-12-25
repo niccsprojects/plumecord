@@ -1,0 +1,1533 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Show pictures in mentions
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |   8 +
+ .../tests/plugins/member_count.rs             |   4 +
+ crates/runtime-desktop/src/gpui.rs            |  29 +-
+ crates/runtime-desktop/src/jump_links.rs      |  35 +
+ crates/runtime-desktop/src/mention_icons.rs   | 727 ++++++++++++++++++
+ crates/runtime-desktop/src/modal.rs           |  64 ++
+ crates/runtime/src/platform.rs                |   6 +-
+ crates/runtime/src/wasm/imports.rs            |   2 +-
+ crates/sigs/src/locate.rs                     |  17 +
+ crates/sigs/src/locate/mentions.rs            | 361 +++++++++
+ crates/sigs/src/located.rs                    |   6 +
+ crates/sigs/src/supported.rs                  |   1 +
+ plugins/member-count/src/lib.rs               |  36 +-
+ 13 files changed, 1270 insertions(+), 26 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/jump_links.rs
+ create mode 100644 crates/runtime-desktop/src/mention_icons.rs
+ create mode 100644 crates/sigs/src/locate/mentions.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index e4a31f33..b4675b2f 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -3358,6 +3358,14 @@ impl Page<'_> {
+       self.app.settle();
+    }
+ 
++   pub fn press_part(&self, part: usize) {
++      let nodes = self.nodes();
++      let mut parts = nodes.iter().filter(|node| node.hints.has(Hints::PRESS));
++      let key = parts.nth(part).expect("no such part").key;
++      phoenix_runtime::wasm_page_event(self.id, PageEvent::Pressed(key));
++      self.app.settle();
++   }
++
+    pub fn right_press_part(&self, part: usize) {
+       let nodes = self.nodes();
+       let mut parts = nodes.iter().filter(|node| node.hints.has(Hints::RIGHT));
+diff --git a/crates/plugin-harness/tests/plugins/member_count.rs b/crates/plugin-harness/tests/plugins/member_count.rs
+index 0837c44b..152a3c31 100644
+--- a/crates/plugin-harness/tests/plugins/member_count.rs
++++ b/crates/plugin-harness/tests/plugins/member_count.rs
+@@ -110,6 +110,10 @@ scenario!(counts_who_can_see_the_open_channel, |app| {
+    app.member_list(server.id(), "staff", 12, true);
+ 
+    assert_eq!(header(app, server.id()), ["12 12,345"]);
++   assert_eq!(header_tips(app, server.id()), [
++      "12 online in this channel",
++      "12,345 total server members"
++   ]);
+    assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
+ 
+    app.member_list(server.id(), "staff", 15, false);
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 0b2cf66d..0a60ba3d 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -3134,20 +3134,27 @@ fn push_piece(b: &Builder, row: RawDiv, piece: &Piece, look: &PieceLook) -> RawD
+ 
+ fn counter_row(b: &Builder, line: usize, pieces: &[Piece], look: &CounterLook) -> RawDiv {
+    let mut row = b.h_row_gap(zoomed(look.group_gap), false);
+-   let mut counter: Option<RawDiv> = None;
+-   for piece in pieces {
+-      if !piece.icons.is_empty()
+-         && let Some(done) = counter.take()
++   for (at, counter) in pieces.chunk_by(|_, next| next.icons.is_empty()).enumerate() {
++      let mut drawn = b.h_row_gap(zoomed(look.icon_gap), false);
++      for piece in counter {
++         drawn = push_piece(b, drawn, piece, &look.piece);
++      }
++      let tip = counter[0]
++         .icons
++         .first()
++         .and_then(|icon| icon.tip.as_deref());
++      if let Some(tip) = tip
++         && crate::composer::buttons::tooltips_ready()
+       {
+-         row = b.push_div(row, done);
++         let id = intern_str(&format!("plumecord-counter-{line}-{at}"));
++         if let Some(mut labeled) = crate::composer::buttons::labeled(drawn, id, tip, |_| {}) {
++            b.push_any(&mut row, &mut labeled);
++         }
++         continue;
+       }
+-      let open = counter.unwrap_or_else(|| b.h_row_gap(zoomed(look.icon_gap), false));
+-      counter = Some(push_piece(b, open, piece, &look.piece));
+-   }
+-   match counter {
+-      Some(done) => b.push_div(row, done),
+-      None => row,
++      row = b.push_div(row, drawn);
+    }
++   row
+ }
+ 
+ thread_local! {
+diff --git a/crates/runtime-desktop/src/jump_links.rs b/crates/runtime-desktop/src/jump_links.rs
+new file mode 100644
+index 00000000..14385a01
+--- /dev/null
++++ b/crates/runtime-desktop/src/jump_links.rs
+@@ -0,0 +1,35 @@
++fn path(url: &str) -> Option<&str> {
++   let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
++   matches!(
++      host,
++      "discord.com" | "ptb.discord.com" | "canary.discord.com"
++   )
++   .then_some(path)
++}
++
++fn id(part: &str) -> Option<u64> {
++   part.parse::<u64>().ok().filter(|id| id.to_string() == part)
++}
++
++fn profile(url: &str) -> Option<String> {
++   let user = match url.strip_prefix("discord://-/users/") {
++      Some(user) => user,
++      None => path(url)?.strip_prefix("users/")?,
++   };
++   let user = id(user)?;
++   Some(format!("discord://-/users/{user}"))
++}
++
++   let path = path.strip_prefix("channels/")?;
++   (profile(url).is_some() || ON.load(Ordering::Acquire)) && go(url)
++      assert_eq!(
++         in_app("https://discord.com/users/2").as_deref(),
++         Some("discord://-/users/2")
++      );
++         "https://discord.com/users/@me",
++         "https://discord.com/users/2/3",
++         "https://discord.com/users/2 --logout",
++         "discord://-/users/2 --logout",
++         "discord://-/channels/1/2",
++         "https://discord.com.example/users/2",
++         "http://discord.com/users/1",
+diff --git a/crates/runtime-desktop/src/mention_icons.rs b/crates/runtime-desktop/src/mention_icons.rs
+new file mode 100644
+index 00000000..35cce695
+--- /dev/null
++++ b/crates/runtime-desktop/src/mention_icons.rs
+@@ -0,0 +1,727 @@
++use std::{
++   collections::HashMap,
++   panic::catch_unwind,
++   path::Path,
++   sync::{
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++      mpsc,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::store::{
++   self,
++   Cell,
++   StoreError,
++};
++use phoenix_sigs::locate::mentions::{
++   AFTER,
++   BEFORE,
++   GAP,
++   ICON,
++   ID,
++   INDEX,
++   KIND,
++   LOWER,
++   LOWERED,
++   MentionIcons,
++   NAME,
++   PIECE,
++   RADIUS,
++   SIZE,
++   SPAN,
++   SYMBOL,
++   TEXT_SIZE,
++};
++
++use crate::{
++   asker::Asker,
++   cache::{
++      BoundedCache,
++      batch,
++   },
++   completions,
++   gpui::{
++      Scratch,
++      SharedString,
++   },
++   members::MIN_SNOWFLAKE,
++   redraw::{
++      self,
++      Target,
++   },
++   told::Told,
++};
++
++type DrawFn = unsafe extern "C" fn(
++   *mut u8,
++   *mut u8,
++   *const u8,
++   usize,
++   usize,
++   usize,
++   *const u8,
++) -> *mut u8;
++type PictureFn =
++   unsafe extern "C" fn(*mut [u64; 4], *mut completions::Raw, u8, f32) -> *mut [u64; 4];
++type PushFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
++
++const DRAWS: usize = 12;
++const PLAIN: u8 = 6;
++const ADDRESS: usize = 0x20;
++const TOOLTIP: usize = 0x50;
++const NO_TEXT: u8 = 0xFF;
++const PIXELS: u16 = 40;
++const TEXT_SIZES: std::ops::RangeInclusive<f32> = 4.0..=96.0;
++const MOST_SPANS: usize = 4096;
++const MOST_PICTURES: usize = 2048;
++const LONGEST_HASH: usize = 64;
++const CONTENT: usize = 0x40;
++const CONTENT_TEXT: u8 = 0;
++const TEXT: usize = 0x48;
++const FRESH: Duration = Duration::from_mins(5);
++const ROLE: u64 = 1 << 63;
++const NO_ICON: &str = "";
++const PEOPLE_SYMBOL: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M14 8.00598C14 10.211 12.206 12.006 10 12.006C7.795 12.006 6 10.211 6 8.00598C6 5.80098 7.794 4.00598 10 4.00598C12.206 4.00598 14 5.80098 14 8.00598ZM2 19.006C2 15.473 5.29 13.006 10 13.006C14.711 13.006 18 15.473 18 19.006V20.006H2V19.006Z"/><path d="M20.0001 20.006H22.0001V19.006C22.0001 16.4433 20.2697 14.4415 17.5213 13.5352C19.0621 14.9127 20.0001 16.8059 20.0001 19.006V20.006Z"/><path d="M14.8834 11.9077C16.6657 11.5044 18.0001 9.9077 18.0001 8.00598C18.0001 5.96916 16.4693 4.28218 14.4971 4.0367C15.4322 5.09511 16.0001 6.48524 16.0001 8.00598C16.0001 9.44888 15.4889 10.7742 14.6378 11.8102C14.7203 11.8418 14.8022 11.8743 14.8834 11.9077Z"/></svg>"#;
++
++const PEOPLE: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.avatar'), \
++                      json_extract(CAST(v AS TEXT), '$.discriminator') FROM users WHERE k IN \
++                      (SELECT printf('%020d', value) FROM json_each(?))";
++const MEMBERS: &str = "SELECT substr(k, 22), substr(k, 1, 20), json_extract(CAST(v AS TEXT), \
++                       '$.avatar') FROM members WHERE k IN (SELECT substr(channel.k, 1, 21) || \
++                       printf('%020d', value) FROM channels AS channel, json_each(?1) WHERE \
++                       channel.k GLOB '*:' || printf('%020d', ?2)) AND \
++                       json_extract(CAST(v AS TEXT), '$.avatar') IS NOT NULL";
++const ROLES: &str = "SELECT json_extract(role.value, '$.id'), json_extract(role.value, '$.icon') \
++                     FROM guilds, json_each(CAST(guilds.v AS TEXT), '$.roles') AS role WHERE \
++                     json_extract(role.value, '$.icon') IS NOT NULL AND EXISTS (SELECT 1 FROM \
++                     json_each(CAST(guilds.v AS TEXT), '$.properties.features') WHERE value = \
++                     'ROLE_ICONS')";
++
++const DREW: u64 = 0;
++const NO_SIZE: u64 = 1;
++const OTHER_TEXT: u64 = 2;
++
++static FOUND: OnceLock<MentionIcons> = OnceLock::new();
++static ORIGINALS: [OnceLock<DrawFn>; DRAWS] = [const { OnceLock::new() }; DRAWS];
++static ON: AtomicBool = AtomicBool::new(false);
++static NO_AT: AtomicBool = AtomicBool::new(false);
++static PICTURES: LazyLock<Mutex<Pictures>> = LazyLock::new(Mutex::default);
++static WORKER: Asker = Asker::new("plumecord-mention-avatars", answer);
++static TOLD: Told = Told::new();
++
++struct Known {
++   address: Option<String>,
++   asked:   Instant,
++   channel: u64,
++}
++
++struct Pictures(BoundedCache<Known>);
++
++impl Default for Pictures {
++   fn default() -> Self {
++      Self(BoundedCache::new(MOST_PICTURES))
++   }
++}
++
++impl Pictures {
++   fn of(&mut self, key: u64, channel: u64, now: Instant) -> (Option<String>, bool) {
++      let channel = if key & ROLE == 0 { channel } else { 0 };
++      let known = self.0.get(key);
++      let address = known.and_then(|known| known.address.clone());
++      let stale = known.is_none_or(|known| {
++         known.channel != channel || now.duration_since(known.asked) >= FRESH
++      });
++      if stale {
++         self.0.insert(key, Known {
++            address: address.clone(),
++            asked: now,
++            channel,
++         });
++      }
++      (address, stale)
++   }
++
++   fn by_channel(&self, keys: &[u64]) -> HashMap<u64, Vec<u64>> {
++      let mut asked = HashMap::<_, Vec<_>>::new();
++      for &key in keys {
++         let channel = self.0.get(key).map_or(0, |known| known.channel);
++         asked.entry(channel).or_default().push(key);
++      }
++      asked
++   }
++
++   fn learn(&mut self, key: u64, address: Option<String>) -> bool {
++      let Some(known) = self.0.get(key) else {
++         return false;
++      };
++      if known.address == address {
++         return false;
++      }
++      let (asked, channel) = (known.asked, known.channel);
++      self.0.insert(key, Known {
++         address,
++         asked,
++         channel,
++      });
++      true
++   }
++}
++
++fn pictures() -> MutexGuard<'static, Pictures> {
++   PICTURES.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::MENTION_ICONS.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("mention avatars: {err}, mentions stay plain");
++         return;
++      },
++   };
++   if found.draws.len() > DRAWS {
++      log::warn!("mention avatars: {} kinds of mentions, skipping", found.draws.len());
++      return;
++   }
++   let detours: [usize; DRAWS] = [
++      draw_detour::<0> as *const () as usize,
++      draw_detour::<1> as *const () as usize,
++      draw_detour::<2> as *const () as usize,
++      draw_detour::<3> as *const () as usize,
++      draw_detour::<4> as *const () as usize,
++      draw_detour::<5> as *const () as usize,
++      draw_detour::<6> as *const () as usize,
++      draw_detour::<7> as *const () as usize,
++      draw_detour::<8> as *const () as usize,
++      draw_detour::<9> as *const () as usize,
++      draw_detour::<10> as *const () as usize,
++      draw_detour::<11> as *const () as usize,
++   ];
++   let found = FOUND.get_or_init(|| found);
++   let mut hooked = 0;
++   for ((&draw, detour), original) in found.draws.iter().zip(detours).zip(&ORIGINALS) {
++      // SAFETY: the locator checked the argument count; the detour forwards
++      // every argument and returns what Discord returned.
++      if let Some(orig) =
++         unsafe { crate::hook::<DrawFn>(image, draw, detour, "mention avatars: hook failed") }
++      {
++         let _ = original.set(orig);
++         hooked += 1;
++      }
++   }
++   log::info!(
++      "mention avatars: hooked {hooked} of {} kinds of mentions",
++      found.draws.len()
++   );
++}
++
++pub fn ready() -> bool {
++   ORIGINALS.iter().any(|draw| draw.get().is_some())
++      && crate::discord::host_allocator().0.is_some()
++}
++
++pub fn show(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      pictures().0.clear();
++      TOLD.forget();
++      redraw::invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++pub fn hide_at(on: bool) {
++   if NO_AT.swap(on, Ordering::AcqRel) != on {
++      redraw::invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++/// # Safety
++///
++/// `piece` is a live piece the caller owns, for the `len` bytes of a text.
++unsafe fn blank_at(piece: *mut u8, len: usize) -> bool {
++   // SAFETY: a piece is `PIECE` bytes, and one of text holds a `SharedString`
++   // here. Anything else has another tag, or a text of another length.
++   unsafe {
++      if piece.add(CONTENT).read() != CONTENT_TEXT {
++         return false;
++      }
++      let text = piece.add(TEXT);
++      let first = match SharedString::text_at(text) {
++         Some((first, found)) if found == len && len > 1 => first.cast_mut(),
++         _ => return false,
++      };
++      let own = match text.read() {
++         SharedString::STATIC => false,
++         SharedString::ARC => {
++            first.sub(16).cast::<[usize; 2]>().read_unaligned() == [1, 1]
++         },
++         _ => true,
++      };
++      if !own || first.read() != b'@' {
++         return false;
++      }
++      first.write(b' ');
++   }
++   true
++}
++
++/// # Safety
++///
++/// `text` is a live text, laid out as `found` says.
++unsafe fn mentioned(
++   found: &MentionIcons,
++   text: *const u8,
++   start: usize,
++   end: usize,
++) -> Option<u64> {
++   // SAFETY: forwarded from the caller.
++   let [spans, count] = unsafe { text.add(found.spans).cast::<[usize; 2]>().read_unaligned() };
++   if spans == 0 || count > MOST_SPANS {
++      return None;
++   }
++   let spans = std::ptr::with_exposed_provenance::<u8>(spans);
++   (0..count).find_map(|index| {
++      // SAFETY: the text's own spans, `count` of them.
++      let word = |at: usize| unsafe { spans.add(index * SPAN + at).cast::<u64>().read_unaligned() };
++      let (from, to) = (word(0), word(8));
++      let key = match word(KIND) {
++         kind if kind == found.person && from == start as u64 => word(ID),
++         kind
++            if kind == found.role
++               && from <= start as u64
++               && to == end as u64
++               && start < end
++               && word(ID) & 0xFF == 1 =>
++         {
++            word(ID + 8) | ROLE
++         },
++         _ => return None,
++      };
++      (key & !ROLE >= MIN_SNOWFLAKE).then_some(key)
++   })
++}
++
++fn picture(key: u64) -> Option<String> {
++   let channel = crate::builtins::drawn_channel().unwrap_or(0);
++   let (address, read) = pictures().of(key, channel, Instant::now());
++   if read {
++      WORKER.ask(key);
++   }
++   address
++}
++
++fn answer(asked: &mpsc::Receiver<u64>) {
++   while let Ok(first) = asked.recv() {
++      let keys = batch(first, asked);
++      let read = phoenix_runtime::state()
++         .ok_or(StoreError::NotStarted)
++         .and_then(|state| store::database_once_named(&state.files_dir()))
++         .and_then(|database| {
++            let asked = pictures().by_channel(&keys);
++            let mut found = HashMap::new();
++            for (channel, keys) in asked {
++               found.extend(read(&database, &keys, channel)?);
++            }
++            Ok(found)
++         });
++      let mut read = match read {
++         Ok(read) => read,
++         Err(err) => {
++            log::warn!("mention avatars: {err}");
++            continue;
++         },
++      };
++      let changed = {
++         let mut pictures = pictures();
++         keys.iter().fold(false, |changed, &key| {
++            pictures.learn(key, read.remove(&key)) | changed
++         })
++      };
++      if changed && ON.load(Ordering::Acquire) {
++         redraw::invalidate_or_fallback(&[Target::Messages]);
++      }
++   }
++}
++
++fn read(database: &Path, keys: &[u64], channel: u64) -> Result<HashMap<u64, String>, StoreError> {
++   let (roles, people): (Vec<u64>, Vec<u64>) = keys.iter().partition(|&key| key & ROLE != 0);
++   let mut found = HashMap::new();
++   if !people.is_empty() {
++      let rows = store::query(database, PEOPLE, &[format!("{people:?}")])?.rows;
++      found.extend(rows.iter().filter_map(|row| {
++         let id = number(row.first()?)?;
++         Some((id, avatar(id, row.get(1)?.text(), row.get(2).and_then(number))?))
++      }));
++      let asked = [format!("{people:?}"), channel.to_string()];
++      let rows = store::query(database, MEMBERS, &asked)?.rows;
++      found.extend(rows.iter().filter_map(|row| {
++         let id = number(row.first()?)?;
++         Some((
++            id,
++            server_avatar(number(row.get(1)?)?, id, row.get(2)?.text()?)?,
++         ))
++      }));
++   }
++   if !roles.is_empty() {
++      let rows = store::query(database, ROLES, &[])?.rows;
++      found.extend(rows.iter().filter_map(|row| {
++         let id = number(row.first()?)?;
++         Some((id | ROLE, role_icon(id, row.get(1)?.text()?)?))
++      }));
++      for role in roles {
++         found.entry(role).or_insert_with(|| NO_ICON.to_owned());
++      }
++   }
++   Ok(found)
++}
++
++pub fn number(cell: &Cell) -> Option<u64> {
++   match cell {
++      Cell::Integer(number) => u64::try_from(*number).ok(),
++      cell => cell.text()?.parse().ok(),
++   }
++}
++
++fn is_hash(hash: &str) -> bool {
++   (1..=LONGEST_HASH).contains(&hash.len())
++      && hash
++         .bytes()
++         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
++}
++
++fn avatar(id: u64, hash: Option<&str>, number: Option<u64>) -> Option<String> {
++   if let Some(hash) = hash {
++      return is_hash(hash)
++         .then(|| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.webp?size={PIXELS}"));
++   }
++   let plain = match number {
++      Some(number @ 1..) => number % 5,
++      _ => (id >> 22) % 6,
++   };
++   Some(format!("https://cdn.discordapp.com/embed/avatars/{plain}.png"))
++}
++
++fn server_avatar(server: u64, id: u64, hash: &str) -> Option<String> {
++   is_hash(hash).then(|| {
++      format!(
++         "https://cdn.discordapp.com/guilds/{server}/users/{id}/avatars/{hash}.webp?size={PIXELS}"
++      )
++   })
++}
++
++fn role_icon(id: u64, hash: &str) -> Option<String> {
++   is_hash(hash).then(|| {
++      format!(
++         "https://cdn.discordapp.com/role-icons/{id}/{hash}.webp?size={PIXELS}&quality=lossless"
++      )
++   })
++}
++
++fn icon(address: &str, size: f32, role: Option<usize>) -> Scratch<ICON> {
++   let mut icon = Scratch::<ICON>::zeroed();
++   if address != NO_ICON {
++      icon.put(ADDRESS, SharedString::from_str(address));
++   }
++   icon.put(TOOLTIP, NO_TEXT);
++   icon.put(NAME, SharedString::from_static("plumecord-mention-avatar"));
++   icon.put(SIZE, size);
++   icon.put(INDEX, role.unwrap_or(0));
++   if role.is_some() {
++      icon.put(BEFORE, GAP);
++   } else if !NO_AT.load(Ordering::Acquire) {
++      icon.put(AFTER, GAP);
++   }
++   icon.put(LOWERED, LOWER);
++   icon.put(RADIUS, if role.is_some() { 0.0 } else { size / 2.0 });
++   icon
++}
++
++/// # Safety
++///
++/// `piece` is a live piece the caller owns, and `found` comes from this build.
++unsafe fn add(
++   piece: *mut u8,
++   found: &MentionIcons,
++   address: &str,
++   size: f32,
++   role: Option<usize>,
++) -> bool {
++   let mut icon = icon(address, size, role);
++   let mut moved = Scratch::<PIECE>::zeroed();
++   if address == NO_ICON {
++      let Some(path) = crate::icons::register(PEOPLE_SYMBOL) else {
++         return false;
++      };
++      icon.put(0, SYMBOL);
++      icon.put(8, SharedString::from_static(path));
++      // SAFETY: a symbol is its tag and its asset's path, which Discord reads
++      // for its own the same way. The icon and the piece move into the piece at
++      // its old place.
++      unsafe {
++         let push = std::mem::transmute::<usize, PushFn>(found.push);
++         std::ptr::copy_nonoverlapping(piece, moved.as_mut_ptr(), PIECE);
++         push(piece, moved.as_mut_ptr(), icon.as_mut_ptr());
++      }
++      return true;
++   }
++   let (Some(alloc), _) = crate::discord::host_allocator() else {
++      return false;
++   };
++   let Some(mut text) = completions::host_string(address, alloc) else {
++      return false;
++   };
++   let mut picture = [0_u64; 4];
++   // SAFETY: the locator read both steps and every size from Discord's code.
++   // The address moves into the picture, the picture into the icon, the icon
++   // and the piece into the piece at its old place.
++   unsafe {
++      let load = std::mem::transmute::<usize, PictureFn>(found.picture);
++      let push = std::mem::transmute::<usize, PushFn>(found.push);
++      load(&raw mut picture, &raw mut text, PLAIN, f32::from(PIXELS));
++      icon.put(0, picture);
++      std::ptr::copy_nonoverlapping(piece, moved.as_mut_ptr(), PIECE);
++      push(piece, moved.as_mut_ptr(), icon.as_mut_ptr());
++   }
++   true
++}
++
++unsafe extern "C" fn draw_detour<const DRAW: usize>(
++   out: *mut u8,
++   piece: *mut u8,
++   text: *const u8,
++   start: usize,
++   end: usize,
++   context: usize,
++   style: *const u8,
++) -> *mut u8 {
++   let wanted = if ON.load(Ordering::Acquire) && !text.is_null() && !style.is_null() {
++      FOUND.get().and_then(|found| {
++         // SAFETY: Discord lends the text and its style to this step.
++         catch_unwind(|| unsafe {
++            let key = mentioned(found, text, start, end)?;
++            let size = style.add(TEXT_SIZE).cast::<f32>().read_unaligned();
++            Some((found, key, size, picture(key)?))
++         })
++         .ok()
++         .flatten()
++      })
++   } else {
++      None
++   };
++   if NO_AT.load(Ordering::Acquire)
++      && !piece.is_null()
++      && wanted.as_ref().is_some_and(|&(_, key, ..)| key & ROLE == 0)
++      // SAFETY: Discord moves the piece it owns into this step.
++      && !unsafe { blank_at(piece, end.saturating_sub(start)) }
++      && TOLD.first(OTHER_TEXT)
++   {
++      log::warn!("mention avatars: a mention's text reads differently, its @ stays, told once");
++   }
++   // SAFETY: Discord's own arguments.
++   let drawn = unsafe { ORIGINALS[DRAW].wait()(out, piece, text, start, end, context, style) };
++   if let Some((found, key, size, address)) = wanted {
++      if !TEXT_SIZES.contains(&size) {
++         if TOLD.first(NO_SIZE) {
++            log::warn!("mention avatars: a mention has no size, told once");
++         }
++      // SAFETY: Discord just moved the finished piece to `out`.
++      } else if phoenix_runtime::guard!("mention avatars: picture", false, unsafe {
++         add(
++            out,
++            found,
++            &address,
++            size,
++            (key & ROLE != 0).then(|| end.saturating_sub(start)),
++         )
++      }) && TOLD.first(DREW)
++      {
++         log::info!("mention avatars: put a picture into a mention, told once");
++      }
++   }
++   drawn
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const PERSON: u64 = MIN_SNOWFLAKE + 7;
++
++   fn found() -> MentionIcons {
++      MentionIcons {
++         draws:   Vec::new(),
++         picture: 0,
++         push:    0,
++         spans:   0x38,
++         person:  6,
++         role:    7,
++      }
++   }
++
++   fn at(spans: &[[u64; SPAN / 8]], start: usize, end: usize) -> Option<u64> {
++      let mut text = [0_usize; 9];
++      text[7] = spans.as_ptr().expose_provenance();
++      text[8] = spans.len();
++      unsafe { mentioned(&found(), text.as_ptr().cast(), start, end) }
++   }
++
++   const fn span(start: u64, end: u64, kind: u64, id: [u64; 2]) -> [u64; SPAN / 8] {
++      [start, end, kind, id[0], id[1], 0, 0, 0, 0, 0]
++   }
++
++   #[test]
++   fn people_get_a_picture_at_the_start_and_roles_at_the_end() {
++      let spans = [
++         span(0, 4, 2, [9, 9]),
++         span(5, 12, 6, [PERSON, 0]),
++         span(20, 25, 7, [0xAA01, PERSON + 1]),
++         span(30, 39, 7, [0xAA00, PERSON + 2]),
++         span(40, 45, 8, [PERSON, 0]),
++         span(50, 55, 6, [3, 0]),
++      ];
++      let role = Some((PERSON + 1) | ROLE);
++      assert_eq!(at(&spans, 5, 12), Some(PERSON));
++      assert_eq!(at(&spans, 5, 8), Some(PERSON));
++      assert_eq!(at(&spans, 20, 25), role);
++      assert_eq!(at(&spans, 23, 25), role);
++      for (start, end) in [
++         (0, 4),
++         (6, 12),
++         (12, 20),
++         (20, 23),
++         (19, 25),
++         (25, 25),
++         (30, 39),
++         (40, 45),
++         (50, 55),
++         (99, 100),
++      ] {
++         assert_eq!(at(&spans, start, end), None, "{start}");
++      }
++      assert_eq!(at(&[], 0, 1), None);
++   }
++
++   #[test]
++   fn pictures_come_from_discords_addresses() {
++      let id = 175_928_847_299_117_063;
++      let host = "https://cdn.discordapp.com";
++      assert_eq!(
++         avatar(id, Some("a_0123456789abcdef"), None).unwrap(),
++         format!("{host}/avatars/{id}/a_0123456789abcdef.webp?size=40")
++      );
++      let plain = |number| avatar(id, None, number).unwrap();
++      assert_eq!(plain(None), format!("{host}/embed/avatars/2.png"));
++      assert_eq!(plain(Some(0)), format!("{host}/embed/avatars/2.png"));
++      assert_eq!(plain(Some(1234)), format!("{host}/embed/avatars/4.png"));
++      assert_eq!(
++         role_icon(id, "0123").unwrap(),
++         format!("{host}/role-icons/{id}/0123.webp?size=40&quality=lossless")
++      );
++      assert_eq!(
++         server_avatar(9, id, "0123").unwrap(),
++         format!("{host}/guilds/9/users/{id}/avatars/0123.webp?size=40")
++      );
++      for odd in ["", "../x", "a/b", "a?b", &"a".repeat(65)] {
++         assert_eq!(avatar(id, Some(odd), None), None);
++         assert_eq!(role_icon(id, odd), None);
++         assert_eq!(server_avatar(1, id, odd), None);
++      }
++   }
++
++   #[test]
++   fn a_picture_is_read_once_until_it_is_stale() {
++      let mut pictures = Pictures::default();
++      let now = Instant::now();
++      let address = Some("one".to_owned());
++      assert_eq!(pictures.of(PERSON, 1, now), (None, true));
++      assert_eq!(pictures.of(PERSON, 1, now), (None, false));
++      assert!(pictures.learn(PERSON, address.clone()));
++      assert!(!pictures.learn(PERSON, address.clone()));
++      assert_eq!(pictures.of(PERSON, 1, now), (address.clone(), false));
++      assert_eq!(pictures.of(PERSON, 1, now + FRESH), (address.clone(), true));
++      assert_eq!(pictures.of(PERSON, 2, now + FRESH), (address, true));
++      assert_eq!(pictures.by_channel(&[PERSON]), HashMap::from([(2, vec![PERSON])]));
++      assert_eq!(pictures.of(PERSON | ROLE, 1, now), (None, true));
++      assert_eq!(pictures.of(PERSON | ROLE, 2, now), (None, false));
++      assert!(pictures.learn(PERSON, None));
++      assert!(!pictures.learn(PERSON + 1, Some("two".to_owned())));
++   }
++
++   #[test]
++   fn an_icon_is_laid_out_like_discords() {
++      let icon = icon("https://cdn.discordapp.com/embed/avatars/0.png", 16.0, None);
++      let bytes = icon.bytes();
++      let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
++      assert_eq!([BEFORE, SIZE, AFTER, LOWERED, RADIUS].map(float), [
++         0.0, 16.0, 3.0, 3.2, 8.0
++      ]);
++      assert_eq!(bytes[TOOLTIP], NO_TEXT);
++      assert_eq!(bytes[NAME], SharedString::STATIC);
++      assert_eq!(bytes[0x80..0x9C], [0; 0x1C]);
++   }
++
++   #[test]
++   fn the_at_becomes_a_space_of_the_same_length() {
++      #[repr(C, align(8))]
++      struct Counted([usize; 2], [u8; 32]);
++      let long = |strong: usize| {
++         let mut bytes = [b'x'; 32];
++         bytes[..6].copy_from_slice("@Jörg".as_bytes());
++         Counted([strong, 1], bytes)
++      };
++      let piece = |tag: u8, text: &[u8]| {
++         let mut piece = Scratch::<PIECE>::zeroed();
++         piece.put(CONTENT, tag);
++         piece.put(TEXT, u8::try_from(text.len()).unwrap());
++         for (at, byte) in (TEXT + 1..).zip(text) {
++            piece.put(at, *byte);
++         }
++         piece
++      };
++      let held = |tag: u8, first: *const u8, len: usize| {
++         let mut piece = Scratch::<PIECE>::zeroed();
++         piece.put(TEXT, tag);
++         piece.put(TEXT + 8, first);
++         piece.put(TEXT + 16, len);
++         piece
++      };
++      let blank = |mut piece: Scratch<PIECE>, len| {
++         let done = unsafe { blank_at(piece.as_mut_ptr(), len) };
++         (done, piece.bytes()[TEXT + 1])
++      };
++      assert_eq!(blank(piece(CONTENT_TEXT, b"@name"), 5), (true, b' '));
++      assert_eq!(blank(piece(CONTENT_TEXT, b"@name"), 4), (false, b'@'));
++      assert_eq!(blank(piece(1, b"@name"), 5), (false, b'@'));
++      assert_eq!(blank(piece(CONTENT_TEXT, b"name"), 4), (false, b'n'));
++      assert_eq!(blank(piece(CONTENT_TEXT, b"@"), 1), (false, b'@'));
++      for (strong, tag, done) in [(1, SharedString::ARC, true), (2, SharedString::ARC, false)] {
++         let mut text = long(strong);
++         let at = (&raw mut text).cast::<u8>().cast_const();
++         assert_eq!(blank(held(tag, at, 32), 32).0, done);
++         assert_eq!(text.1[0], if done { b' ' } else { b'@' });
++      }
++      assert!(!blank(held(SharedString::STATIC, b"@name".as_ptr(), 5), 5).0);
++   }
++
++   #[test]
++   fn a_role_without_an_icon_gets_a_symbol_after_its_name() {
++      let icon = icon(NO_ICON, 16.0, Some(9));
++      let bytes = icon.bytes();
++      let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
++      assert_eq!([BEFORE, AFTER, RADIUS].map(float), [3.0, 0.0, 0.0]);
++      assert_eq!(bytes[INDEX..INDEX + 8], 9_u64.to_le_bytes());
++      assert_eq!(bytes[..TOOLTIP], [0; TOOLTIP]);
++   }
++}
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 02d45381..172852a1 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -4414,6 +4414,9 @@ const GLYPH_PX: f32 = 20.0;
+ const DISABLED: f32 = 0.5;
+ const GLYPH_PAD_PX: f32 = 6.0;
+ const HOVER_BAR_RADIUS_PX: f32 = 8.0;
++const TILE_PX: f32 = 48.0;
++const TILE_RADIUS_PX: f32 = 12.0;
++const TILE_LETTERS: usize = 5;
+ #[cfg(x86_desktop)]
+ const HOVER_BAR_EDGE_ALPHA: f32 = 0.04;
+ const LIST_MIN_PX: f32 = 248.0;
+@@ -4531,6 +4534,31 @@ fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
+    gpui::push_any(&mut wrap, &mut image).then_some(wrap)
+ }
+ 
++fn letter_tile(letters: &str) -> Option<RawDiv> {
++   let pal = crate::mana_theme::sunbird_palette();
++   let color = |color| crate::mana_theme::color_to_hsla(color, None);
++   let mut tile = gpui::dialog_row(0.0, false)?;
++   gpui::style_div(&mut tile, |s| {
++      s.length(s.at.size[0], gpui_px(TILE_PX));
++      s.length(s.at.size[1], gpui_px(TILE_PX));
++      s.float(s.at.flex_shrink, 0.0);
++      s.lengths(&s.at.corner_radii, gpui_px(TILE_RADIUS_PX));
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++      s.solid_background(color(pal.bg_code));
++      if let Some(field) = s.at.font_weight {
++         s.float(field, SEMIBOLD);
++      }
++   });
++   let shown: String = letters.chars().take(TILE_LETTERS).collect();
++   let size = if shown.chars().count() > 3 {
++      12.0
++   } else {
++      16.0
++   };
++   Some(gpui::push_div(tile, plain_text_div(&shown, None, size)?))
++}
++
+ fn image_px(len: u32) -> f32 {
+    f32::from(u16::try_from(len).unwrap_or(u16::MAX))
+ }
+@@ -5845,6 +5873,13 @@ impl Tree<'_> {
+       if node.hints.has(Hints::RIGHT) {
+          self.right_pressable(node, &mut drawn);
+       }
++      Some(if node.hints.has(Hints::PRESS) {
++         self.pressable(node, drawn)
++      } else {
++         drawn
++      })
++   }
++
+    fn right_pressable(&self, node: &PageNode, drawn: &mut RawDiv) {
+       if DISMISS_SYM.get().is_none() {
+          return;
+@@ -5856,9 +5891,37 @@ impl Tree<'_> {
+       listen_mouse_down(drawn, (action + 1) as *mut u8, &MODAL_RIGHT_PRESS_VTBL);
+    }
+ 
++   fn pressable(&self, node: &PageNode, mut drawn: RawDiv) -> RawDiv {
++      if DISMISS_SYM.get().is_none() {
++         return drawn;
++      }
++      let (key, on_event) = (node.key, Arc::clone(self.on_event));
++      let press: OnPress = Arc::new(move || on_event(PageEvent::Pressed(key)));
++      let action = register_modal_action(ModalAction::PageButton(press));
++      if !listen_mouse_down(&mut drawn, (action + 1) as *mut u8, &MODAL_PRESS_VTBL) {
++         return drawn;
++      }
++      gpui::pointing(&mut drawn);
++      if matches!(node.kind, PageKind::Row { .. }) {
++         gpui::style_div(&mut drawn, |s| {
++            s.pad_xy(GLYPH_PAD_PX, GLYPH_PAD_PX);
++            s.lengths(&s.at.corner_radii, gpui_px(HOVER_BAR_RADIUS_PX));
+             if node.hints.has(Hints::SMALL) {
+                s.lengths(&s.at.margin, gpui_px(-GLYPH_PAD_PX));
+             }
++         });
++         #[cfg(x86_desktop)]
++         {
++            let lit = crate::mana_theme::sunbird_palette().text;
++            gpui::hover_style(&mut drawn, &self.id(node), |s| {
++               s.solid_background(crate::mana_theme::color_to_hsla(lit, Some(0.08)));
++            });
++         }
++      }
++      drawn
++   }
++
++   fn drawn(&self, node: &PageNode) -> Option<RawDiv> {
+       match &node.kind {
+          PageKind::Row { gap, align, wrap } => {
+             if let [image, badge] = node.children.as_slice()
+@@ -5930,6 +5993,7 @@ impl Tree<'_> {
+             }
+             Some(scroll)
+          },
++         PageKind::Text { text, .. } if node.hints.has(Hints::LETTERS) => letter_tile(text),
+          PageKind::Text { text, style, color } => self.text(node, text, *style, *color),
+          PageKind::Button {
+             label,
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index a454431f..8d39710b 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -1052,7 +1052,7 @@ pub struct PageNode {
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+-pub struct Hints(u16);
++pub struct Hints(u32);
+ 
+ impl Hints {
+    pub const BOLD: Self = Self(1 << 1);
+@@ -1061,6 +1061,7 @@ impl Hints {
+    pub const EVEN: Self = Self(1 << 14);
+    pub const HOVER: Self = Self(1 << 2);
+    pub const ICON: Self = Self(1 << 3);
++   pub const LETTERS: Self = Self(1 << 16);
+    pub const LIST: Self = Self(1 << 12);
+    pub const MESSAGE: Self = Self(1 << 11);
+    pub const MESSAGE_BODY: Self = Self(1 << 8);
+@@ -1068,6 +1069,7 @@ impl Hints {
+    pub const MESSAGE_TIME: Self = Self(1 << 9);
+    pub const NONE: Self = Self(0);
+    pub const POSITIVE: Self = Self(1 << 4);
++   pub const PRESS: Self = Self(1 << 15);
+    pub const RIGHT: Self = Self(1 << 18);
+    pub const ROUND: Self = Self(1 << 0);
+    pub const SUBMIT: Self = Self(1 << 6);
+@@ -1090,7 +1092,9 @@ impl Hints {
+          "message" => Self::MESSAGE,
+          "list" => Self::LIST,
+          "center" => Self::CENTER,
++         "press" => Self::PRESS,
+          "right" => Self::RIGHT,
++         "letters" => Self::LETTERS,
+          "even" => Self::EVEN,
+          _ => return None,
+       })
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index a3b41912..6e2acbb2 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -4697,7 +4697,7 @@ mod tests {
+          ("hint:positive", Hints::POSITIVE),
+          ("hint:text-sm", Hints::TEXT_SM),
+          ("hint:center", Hints::CENTER),
+-         ("hint:right", Hints::RIGHT),
++         ("hint:letters", Hints::LETTERS),
+       ] {
+          assert_eq!(Hints::named(name), Some(hint));
+       }
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index c6e48620..ef2d5cb2 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -51,6 +51,8 @@ pub mod elements;
+ #[cfg(desktop_locators)]
+ pub mod emoji_sets;
+ #[cfg(desktop_locators)]
++pub mod mentions;
++#[cfg(desktop_locators)]
+ pub mod paint;
+ #[cfg(desktop_locators)]
+ pub mod folder_toggle;
+@@ -1287,6 +1289,21 @@ pub const LOCATORS: &[Locator] = &[
+          ))
+       },
+    },
++      name:     "mention pictures",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let icons = mentions::mention_icons(ix)?;
++         for draw in &icons.draws {
++            hookable(ix, *draw)?;
++         }
++         Ok(format!("{icons:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
+    Locator {
+       name:     "menu submenu",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/mentions.rs b/crates/sigs/src/locate/mentions.rs
+new file mode 100644
+index 00000000..005c38a2
+--- /dev/null
++++ b/crates/sigs/src/locate/mentions.rs
+@@ -0,0 +1,361 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   mosaic::{
++      callee,
++      insns,
++      stack_argument,
++      words,
++   },
++   reaction_pill::moves,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const GAME: &[u8] = b"game-mention-icon";
++const SERVER: &[u8] = b"mention-guild-icon";
++const DRAW_WORDS: usize = 7;
++const STEP_WORDS: usize = 0;
++const PLAIN: u64 = 6;
++const NICHE: u64 = 1 << 63;
++const NEAR: usize = 48;
++const BLOCK: usize = 70;
++
++pub const PIECE: usize = 0xA8;
++pub const ICON: usize = 0xB0;
++pub const NAME: usize = 0x68;
++pub const INDEX: usize = 0x80;
++pub const SYMBOL: u64 = 5;
++pub const SIZE: usize = 0x9C;
++pub const AFTER: usize = 0xA0;
++pub const BEFORE: usize = 0xA4;
++pub const LOWERED: usize = 0xA8;
++pub const RADIUS: usize = 0xAC;
++pub const GAP: f32 = 3.0;
++pub const LOWER: f32 = 3.2;
++pub const TEXT_SIZE: usize = 0x10;
++pub const SPAN: usize = 0x50;
++pub const KIND: usize = 0x10;
++pub const ID: usize = 0x18;
++
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct MentionIcons {
++   pub draws:   Vec<usize>,
++   pub picture: usize,
++   pub push:    usize,
++   pub spans:   usize,
++   pub person:  u64,
++   pub role:    u64,
++}
++
++pub fn mention_icons(ix: &Index<'_>) -> Found<MentionIcons> {
++   let draws = ix.literal(SERVER).and(&ix.literal(GAME));
++   let mut found: Option<(usize, usize)> = None;
++   let mut spans = Vec::new();
++   let mut kinds = Vec::new();
++   for draw in draws.iter() {
++      words(ix, draw.start, DRAW_WORDS)?;
++      let body = insns(ix, draw);
++      let steps = steps(ix, draw, &body)?;
++      found.get_or_insert(steps);
++      for text in draw.callers().iter() {
++         let body = insns(ix, text);
++         let (list, span) =
++            list(&body).ok_or_else(|| format!("{text:?} does not walk its spans"))?;
++         spans.push(list);
++         kinds.extend(mentions(ix, &body, &span));
++      }
++   }
++   let (picture, push) = found.ok_or("no mention draws a picture")?;
++   words(ix, ix.func(picture)?.start, STEP_WORDS)?;
++   let step = ix.func(push)?;
++   words(ix, step.start, STEP_WORDS)?;
++   let body = insns(ix, &step);
++   if moves(&body, ICON) < 2 || moves(&body, PIECE) == 0 {
++      return Err(format!("{step:?} moves icons or pieces of another size"));
++   }
++   let (person, role) = crate::only(kinds, "kinds of mentions")?;
++   Ok(MentionIcons {
++      draws: draws.iter().map(|draw| draw.start).collect(),
++      picture,
++      push,
++      spans: crate::only(spans, "spans of a text")?,
++      person,
++      role,
++   })
++}
++
++fn at(insn: &Instruction, operand: u32, base: Register, offset: usize) -> bool {
++   insn.op_kind(operand) == OpKind::Memory
++      && insn.memory_base() == base
++      && insn.memory_index() == Register::None
++      && insn.memory_displacement64() == offset as u64
++}
++
++fn steps(ix: &Index<'_>, draw: &Func<'_>, body: &[Instruction]) -> Found<(usize, usize)> {
++   let game = ix.text(GAME);
++   let named = body
++      .iter()
++      .position(|insn| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && game
++               .iter()
++               .any(|&name| name as u64 == insn.ip_rel_memory_address())
++      })
++      .ok_or_else(|| format!("{draw:?} does not name a game's icon"))?;
++   let name = body
++      .get(named + 1)
++      .filter(|insn| insn.mnemonic() == Mnemonic::Mov && insn.op0_kind() == OpKind::Memory)
++      .ok_or("a game's icon does not keep its name")?;
++   let icon = name.memory_base();
++   let before = &body[named.saturating_sub(NEAR)..named];
++   let after = &body[named..body.len().min(named + NEAR)];
++   let number = |offset: usize, value: u64| {
++      before
++         .iter()
++         .chain(after)
++         .any(|insn| at(insn, 0, icon, offset) && insn.op1_kind() != OpKind::Register && insn.immediate(1) == value)
++   };
++   let float = |offset: usize| {
++      before
++         .iter()
++         .rfind(|insn| insn.mnemonic() == Mnemonic::Movss && at(insn, 0, icon, offset))
++         .map(Instruction::op1_register)
++   };
++   let size = float(SIZE).ok_or("a game's icon has no size")?;
++   let style = before
++      .iter()
++      .rfind(|insn| insn.mnemonic() == Mnemonic::Movss && insn.op0_register() == size)
++      .filter(|insn| {
++         insn.op1_kind() == OpKind::Memory && insn.memory_displacement64() == TEXT_SIZE as u64
++      })
++      .map(Instruction::memory_base)
++      .ok_or("a game's icon is not as large as its text")?;
++   let last = stack_argument(body, DRAW_WORDS - 1).ok_or("a mention has no frame")?;
++   let styled = body[..named].iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_register() == style
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RBP
++         && insn.memory_displacement64() == last
++   });
++   let laid_out = at(name, 0, icon, NAME + 8)
++      && number(NAME, 0x18)
++      && number(NAME + 16, GAME.len() as u64)
++      && number(AFTER, u64::from(GAP.to_bits()))
++      && number(LOWERED, u64::from(LOWER.to_bits()))
++      && float(RADIUS).is_some();
++   if !places_symbols(body) {
++      return Err(format!("{draw:?} places its symbols differently"));
++   }
++   if !styled || !laid_out {
++      return Err(format!("{draw:?} lays its icons out differently"));
++   }
++   let push = after
++      .iter()
++      .find_map(callee)
++      .ok_or("a game's icon is not pushed")?;
++   let pictures = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == Register::R8L
++            && insn.op1_kind() == OpKind::Immediate8
++            && insn.immediate(1) == PLAIN
++      })
++      .filter_map(|(at, _)| body[at..].iter().take(4).find_map(callee))
++      .collect::<Vec<_>>();
++   Ok((crate::only(pictures, "game picture")?, push))
++}
++
++fn places_symbols(body: &[Instruction]) -> bool {
++   let Some(start) = body
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::R9
++      })
++      .map(Instruction::op0_register)
++   else {
++      return false;
++   };
++   body.windows(2).enumerate().any(|(index, pair)| {
++      let counted = pair[0].mnemonic() == Mnemonic::Sub
++         && pair[0].op1_kind() == OpKind::Register
++         && pair[0].op1_register() == start
++         && pair[1].mnemonic() == Mnemonic::Mov
++         && pair[1].op0_kind() == OpKind::Memory
++         && pair[1].op1_kind() == OpKind::Register
++         && pair[1].op1_register() == pair[0].op0_register();
++      let icon = pair[1].memory_displacement64().checked_sub(INDEX as u64);
++      counted
++         && body[index..].iter().take(8).any(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Memory
++               && insn.memory_base() == pair[1].memory_base()
++               && Some(insn.memory_displacement64()) == icon
++               && insn.try_immediate(1).is_ok_and(|tag| tag == SYMBOL)
++         })
++   })
++}
++
++struct Walk {
++   reg:  Register,
++   into: usize,
++}
++
++impl Walk {
++   fn at(&self, insn: &Instruction, operand: u32, offset: usize) -> bool {
++      insn.op_kind(operand) == OpKind::Memory
++         && insn.memory_base() == self.reg
++         && insn.memory_index() == Register::None
++         && insn.memory_displacement64() == (offset as u64).wrapping_sub(self.into as u64)
++   }
++}
++
++fn list(body: &[Instruction]) -> Option<(usize, Walk)> {
++   [0, KIND].into_iter().find_map(|into| list_at(body, into))
++}
++
++fn list_at(body: &[Instruction], into: usize) -> Option<(usize, Walk)> {
++   let step = (4..body.len()).find(|&step| {
++      let insn = &body[step];
++      let span = insn.op0_register();
++      insn.mnemonic() == Mnemonic::Add
++         && span.is_gpr64()
++         && insn.op1_kind() != OpKind::Register
++         && insn.op1_kind() != OpKind::Memory
++         && insn.immediate(1) == SPAN as u64
++         && body[step - 4].mnemonic() == Mnemonic::Cmp
++         && Walk { reg: span, into }.at(&body[step - 4], 0, 0)
++         && body[step - 2].mnemonic() == Mnemonic::Cmp
++         && Walk { reg: span, into }.at(&body[step - 2], 1, 8)
++   })?;
++   let span = body[step].op0_register();
++   let before = &body[step.saturating_sub(NEAR)..step];
++   let moved = before.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Add
++         && insn.op0_register() == span
++         && insn.try_immediate(1).is_ok_and(|by| by == into as u64)
++   });
++   if into != 0 && !moved {
++      return None;
++   }
++   let first = before.iter().rfind(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_register() == span
++         && insn.op1_kind() == OpKind::Memory
++   })?;
++   let list = first.memory_displacement64();
++   before
++      .iter()
++      .any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register().is_gpr64()
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_displacement64() == list + 8
++      })
++      .then(|| usize::try_from(list).ok())?
++      .map(|list| (list, Walk { reg: span, into }))
++}
++
++struct Pressed {
++   action: Option<u64>,
++   id:     bool,
++   role:   bool,
++}
++
++fn mentions(ix: &Index<'_>, body: &[Instruction], span: &Walk) -> Vec<(u64, u64)> {
++   let mut found = Vec::new();
++   for (jump, insn) in body.iter().enumerate() {
++      if insn.mnemonic() != Mnemonic::Movsxd || insn.memory_index_scale() != 4 {
++         continue;
++      }
++      let before = &body[jump.saturating_sub(10)..jump];
++      let value = |mnemonic: Mnemonic| {
++         before
++            .iter()
++            .rfind(|insn| {
++               insn.mnemonic() == mnemonic
++                  && insn.op0_register().is_gpr64()
++                  && !matches!(insn.op1_kind(), OpKind::Register | OpKind::Memory)
++            })
++            .map(|insn| insn.immediate(1))
++      };
++      let table = before
++         .iter()
++         .rfind(|insn| insn.mnemonic() == Mnemonic::Lea && insn.is_ip_rel_memory_operand())
++         .map(Instruction::ip_rel_memory_address);
++      let (Some(first), Some(last), Some(table)) =
++         (value(Mnemonic::Sub), value(Mnemonic::Cmp), table)
++      else {
++         continue;
++      };
++      let pressed = (0..=last.min(0x40))
++         .map(|kind| {
++            let slot = usize::try_from(table + 4 * kind).ok()?;
++            let offset = i32::from_le_bytes(ix.image.read(slot, 4)?.try_into().ok()?);
++            let target = table.checked_add_signed(offset.into())?;
++            let start = body
++               .binary_search_by_key(&target, Instruction::ip)
++               .ok()?;
++            Some(presses(&body[start..], span))
++         })
++         .collect::<Vec<_>>();
++      for (kind, pair) in pressed.windows(2).enumerate() {
++         if let [Some(person), Some(role)] = pair
++            && let (Some(one), Some(other)) = (person.action, role.action)
++            && person.id
++            && !person.role
++            && role.role
++            && other.abs_diff(one) == 1
++         {
++            let kind = first + kind as u64;
++            found.push((kind, kind + 1));
++         }
++      }
++   }
++   found
++}
++
++fn presses(block: &[Instruction], span: &Walk) -> Pressed {
++   let block = block
++      .iter()
++      .take(BLOCK)
++      .take_while(|insn| insn.mnemonic() != Mnemonic::Jmp)
++      .collect::<Vec<_>>();
++   let reads = |offset: usize, wide: bool| {
++      block.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && span.at(insn, 1, offset)
++            && if wide {
++               insn.op0_register().is_gpr64()
++            } else {
++               insn.op0_register().is_gpr8()
++            }
++      })
++   };
++   Pressed {
++      action: block
++         .iter()
++         .filter(|insn| insn.op1_kind() == OpKind::Immediate64)
++         .map(|insn| insn.immediate64())
++         .find(|value| value & NICHE != 0),
++      id:     reads(ID, true),
++      role:   reads(ID, false) && reads(ID + 8, true),
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 07965545..7d80a5bf 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -954,6 +954,10 @@ pub static ATTACHMENT_CARD: Locator<locate::attachment_card::AttachmentCard> =
+    Locator::new("attachment_card::attachment_card", |ix| {
+       locate::attachment_card::attachment_card(ix)
+    });
++pub static MENTION_ICONS: Locator<locate::mentions::MentionIcons> =
++   Locator::new("mentions::mention_icons", |ix| {
++      locate::mentions::mention_icons(ix)
++   });
+ pub static PIN_COMMAND: Locator<PinCommand> =
+    Locator::new("chat::pin_command", |ix| chat::pin_command(ix));
+ pub static AVATAR_CROP: Locator<locate::avatar_crop::AvatarCrop> =
+@@ -993,6 +997,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &PIN_COMMAND,
+    #[cfg(windows)]
++   &MENTION_ICONS,
++   #[cfg(windows)]
+    &AVATAR_CROP,
+    #[cfg(windows)]
+    &MESSAGE_CLOCK,
+diff --git a/crates/sigs/src/supported.rs b/crates/sigs/src/supported.rs
+index a7fad40d..c79adade 100644
+--- a/crates/sigs/src/supported.rs
++++ b/crates/sigs/src/supported.rs
+@@ -142,6 +142,7 @@ mod tests {
+       ]);
+    }
+ 
++      for name in ["owner crown", "mention pictures", "role menus", "status dots"] {
+    #[cfg(feature = "file")]
+    #[test]
+    fn check_file_reports_an_unreadable_file() {
+diff --git a/plugins/member-count/src/lib.rs b/plugins/member-count/src/lib.rs
+index 7ba4e8c0..363014aa 100644
+--- a/plugins/member-count/src/lib.rs
++++ b/plugins/member-count/src/lib.rs
+@@ -248,10 +248,9 @@ fn row(guild: u64, online: Option<u64>, spaced: bool) -> Option<Rendered> {
+    });
+    let counts = counts?;
+    let members = counts.members?;
+-   let online = online.or(counts.online);
+-   let icon = |svg: &str, color: u32| {
++   let icon = |svg: &str, color: u32, tip: String| {
+       Piece {
+-         text:  String::new(),
++         text:  if spaced { String::new() } else { tip },
+          color: None,
+          icons: vec![Glyph {
+             art:   GlyphArt::Svg(svg.to_owned()),
+@@ -267,22 +266,33 @@ fn row(guild: u64, online: Option<u64>, spaced: bool) -> Option<Rendered> {
+          icons: Vec::new(),
+       }
+    };
+-   let number = |n: u64, color: u32| text(grouped(n, separator), Some(color));
++   let shown = |n: u64| grouped(n, separator);
++   let place = if online.is_some() {
++      " in this channel"
++   } else {
++      ""
++   };
++   let online = online
++      .or(counts.online)
++      .map_or_else(|| "?".to_owned(), shown);
+    let mut pieces = vec![
+-      icon(DOT, ONLINE),
+-      online.map_or_else(
+-         || text("?".to_owned(), Some(ONLINE)),
+-         |online| number(online, ONLINE),
+-      ),
++      icon(DOT, ONLINE, format!("{online} online{place}")),
++      text(online, Some(ONLINE)),
+    ];
+    if spaced {
+       pieces.push(text("  ".to_owned(), None));
+    }
+-   pieces.push(icon(RING, RING_COLOR));
+-   pieces.push(number(members, TOTAL));
++   let members = shown(members);
++   pieces.push(icon(
++      RING,
++      RING_COLOR,
++      format!("{members} total server members"),
++   ));
++   pieces.push(text(members, Some(TOTAL)));
+    if !spaced && voice > 0 && on(VOICE_ACTIVITY) {
+-      pieces.push(icon(MICROPHONE, TOTAL));
+-      pieces.push(number(voice, TOTAL));
++      let voice = shown(voice);
++      pieces.push(icon(MICROPHONE, TOTAL, format!("{voice} members in voice")));
++      pieces.push(text(voice, Some(TOTAL)));
+    }
+    Some(Rendered { pieces, tint: None })
+ }

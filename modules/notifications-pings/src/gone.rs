@@ -220,13 +220,17 @@ pub fn hooks() -> Result<Hooks, String> {
     ] {
         events.push(subscribe(hook.into(), event, all).map_err(refused)?);
     }
+    let roles = [Method::Put, Method::Patch, Method::Delete]
+        .map(|method| (Hook::OwnRoles, method, lost_roles::SERVERS));
     let own = LEAVING
         .iter()
-        .map(|&prefix| {
+        .map(|&prefix| (Hook::Own, Method::Delete, prefix))
+        .chain(roles)
+        .map(|(hook, method, prefix)| {
             observe(
-                Hook::Own.into(),
+                hook.into(),
                 &Route {
-                    method: Some(Method::Delete),
+                    method: Some(method),
                     endpoint: Endpoint::Path(Pattern {
                         prefix: prefix.to_owned(),
                         suffix: None,

@@ -316,6 +316,7 @@ fn the_hold_starts_the_new_build_once_the_release_lists_it() {
     };
     let plan = |supported: &[Version], next: &Version| {
         hold::plan(&Inputs {
+            channel: DiscordChannel::Stable,
             enabled: true,
             expired: false,
             next,

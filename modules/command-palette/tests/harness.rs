@@ -89,6 +89,46 @@ scenario!(a_chat_without_a_message_to_go_to_says_why, |app| {
     );
 });
 
+scenario!(a_channel_that_holds_no_messages_says_so, |app| {
+    let forum = app.server().channel().id();
+    app.setting(ROWS).switch(true);
+    app.answer(oldest(forum), 400, &json!({ "code": 50_024 }));
+    app.menu_row(MenuTarget::Channel, FIRST).press(forum);
+    assert!(app.opened().is_empty());
+    assert_eq!(app.toasts(), ["This channel has no messages to jump to"]);
+});
+
+scenario!(rows_on_a_forum_go_to_the_post_that_is_open, |app| {
+    let server = app.server();
+    let (forum, news) = (server.channel().id(), server.channel().id());
+    let post = server.channel().open().id();
+    let put = |id: u64, kind: u8, parent: Option<u64>| {
+        app.store(
+            "channels",
+            &format!("{:020}:{id:020}", server.id()),
+            &json!({
+                "id": id.to_string(),
+                "guild_id": server.id().to_string(),
+                "type": kind,
+                "parent_id": parent.map(|parent| parent.to_string()),
+            }),
+        );
+    };
+    put(forum, 15, None);
+    put(news, 0, None);
+    put(post, 11, Some(forum));
+    app.setting(ROWS).switch(true);
+    app.answer(oldest(post), 200, &found(60));
+    app.answer(oldest(news), 200, &found(70));
+
+    app.menu_row(MenuTarget::Channel, FIRST).press(forum);
+    app.menu_row(MenuTarget::Channel, FIRST).press(news);
+    assert_eq!(
+        app.opened(),
+        [link(server.id(), post, 60), link(server.id(), news, 70)]
+    );
+});
+
 scenario!(rows_on_a_channel_go_to_both_ends, |app| {
     let server = app.server();
     let channel = server.channel().id();

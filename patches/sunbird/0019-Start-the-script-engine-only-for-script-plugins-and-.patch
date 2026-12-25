@@ -1,0 +1,1271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Start the script engine only for script plugins and keep
+ plugins small
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui/general.rs |  12 +
+ crates/runtime/src/gateway.rs              |   5 +-
+ crates/runtime/src/js/hooks.rs             |   4 +-
+ crates/runtime/src/js/mod.rs               | 469 +++++++++++++++------
+ crates/runtime/src/js/settings.rs          |   3 +-
+ crates/runtime/src/lib.rs                  |  87 ++--
+ crates/runtime/src/remote.rs               |   4 +-
+ crates/runtime/src/wasm/mod.rs             | 106 ++++-
+ plugins/.cargo/config.toml                 |   2 +-
+ 9 files changed, 521 insertions(+), 171 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 0ab31a13..2c4f6530 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -120,6 +120,18 @@ fn developer_card(b: &Builder) -> RawDiv {
+          action,
+       ),
+    );
++   dev_card = b.push_div(dev_card, b.divider());
++   dev_card = b.push_div(
++      dev_card,
++      b.text_block(
++         "JavaScript engine",
++         if phoenix_runtime::js_started() {
++            "On"
++         } else {
++            "Off"
++         },
++      ),
++   );
+    dev_card
+    rows.push(b.action_setting(
+       "plumecord-open-logs",
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index ee3ddc5a..25d9a963 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -1400,8 +1400,9 @@ fn run_js<T>(
+          .js
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+-      work(&mut engine)
+-   })?;
++      engine.started().then(|| work(&mut engine))
++   })
++   .flatten()?;
+    outcome.inspect_err(|err| log::error!("{err}")).ok()
+ }
+ 
+diff --git a/crates/runtime/src/js/hooks.rs b/crates/runtime/src/js/hooks.rs
+index f43a5d05..d37bb976 100644
+--- a/crates/runtime/src/js/hooks.rs
++++ b/crates/runtime/src/js/hooks.rs
+@@ -431,8 +431,6 @@ pub fn add_gateway_send_api<'js>(
+ mod tests {
+    use std::sync::Mutex;
+ 
+-   use phoenix_sigs::registry::GatewayRegistry;
+-
+    use super::*;
+    use crate::gateway::SendAction;
+ 
+@@ -462,7 +460,7 @@ mod tests {
+    #[test]
+    fn rewrites_mutates_chains_drops_and_cleans_up() {
+       let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+-      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
++      let engine = crate::js::tests::started_engine();
+ 
+       // blocked opcodes and bad args throw TypeError
+       assert!(run_plugin(&engine, "t", "gateway.onSend(2, () => {});").is_err());
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 363f25ea..2edce17a 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -170,7 +170,7 @@ impl SeenUrls {
+ 
+ /// The name the debug shell's `phoenix` object goes by, which no plugin may
+ /// take, since grants are looked up by name.
+-const CONSOLE: &str = "console";
++pub(crate) const CONSOLE: &str = "console";
+ 
+ /// `phoenix.platform`, the client the runtime is built into.
+ const PLATFORM: &str = if cfg!(target_os = "android") {
+@@ -186,6 +186,15 @@ const PLATFORM: &str = if cfg!(target_os = "android") {
+ };
+ 
+ pub struct Engine {
++   events:  &'static GatewayRegistry,
++   warm:    Option<Warm>,
++   chosen:  ChosenMap,
++   plugins: BTreeMap<String, Loaded>,
++   /// A successor may be installed after the user's other choices are saved.
++   pending: BTreeSet<String>,
++}
++
++struct Warm {
+    runtime:  Runtime,
+    context:  Context,
+    /// The debug shell's prompt, a realm of its own so its unrestricted
+@@ -194,9 +203,6 @@ pub struct Engine {
+    budget:   Arc<Budget>,
+    /// Drains in a row that ran out of budget with jobs left.
+    overruns: Cell<u32>,
+-   plugins:  BTreeMap<String, Loaded>,
+-   /// A successor may be installed after the user's other choices are saved.
+-   pending:  BTreeSet<String>,
+ }
+ 
+ /// The deadline `QuickJS`'s interrupt handler checks, which every entry into
+@@ -292,9 +298,7 @@ struct Choices<'a> {
+    #[serde(default)]
+    settings:        Cow<'a, ChosenMap>,
+    #[serde(default)]
+-   staff:           bool,
+-   #[serde(default)]
+-   remote_shell:    bool,
++   debug_shell: bool,
+    #[serde(default = "default_true")]
+    expand_composer: bool,
+ }
+@@ -302,11 +306,10 @@ struct Choices<'a> {
+ impl Default for Choices<'_> {
+    fn default() -> Self {
+       Self {
+-         disabled:        BTreeSet::new(),
+-         enabled:         BTreeSet::new(),
+-         settings:        Cow::Owned(BTreeMap::new()),
+-         staff:           false,
+-         remote_shell:    false,
++         disabled:    BTreeSet::new(),
++         enabled:     BTreeSet::new(),
++         settings:    Cow::Owned(BTreeMap::new()),
++         debug_shell: false,
+          expand_composer: true,
+       }
+    }
+@@ -321,6 +324,7 @@ impl Choices<'_> {
+       };
+       let mut choices = serde_json::from_slice::<Self>(&bytes).unwrap_or_else(|err| {
+          log::error!("{}: {err}", path.display());
++         keep_broken(path);
+          Self::default()
+       });
+       let mut changed = false;
+@@ -437,7 +441,27 @@ fn state() -> &'static State {
+ }
+ 
+ impl Engine {
+-   pub fn new(events: &GatewayRegistry) -> Result<Self, Error> {
++   #[must_use]
++   pub const fn new(events: &'static GatewayRegistry) -> Self {
++      Self {
++         events,
++         warm: None,
++         chosen: BTreeMap::new(),
++         plugins: BTreeMap::new(),
++         pending: BTreeSet::new(),
++      }
++   }
++
++   #[must_use]
++   pub const fn started(&self) -> bool {
++      self.warm.is_some()
++   }
++
++   pub fn warm(&mut self) -> Result<(), Error> {
++      if self.warm.is_some() {
++         return Ok(());
++      }
++      let (events, chosen) = (self.events, &self.chosen);
+       let runtime = Runtime::new().map_err(|err| Error::Js(err.to_string()))?;
+       runtime.set_max_stack_size(512 * 1024);
+       runtime.set_memory_limit(HEAP_LIMIT);
+@@ -454,6 +478,7 @@ impl Engine {
+          let registry = registry(&ctx, events, Arc::clone(&budget))
+             .catch(&ctx)
+             .map_err(js_error)?;
++         registry.chosen.borrow_mut().clone_from(chosen);
+          let handles = registry
+             .handles
+             .iter()
+@@ -466,22 +491,31 @@ impl Engine {
+          }
+          lockdown(&ctx, handles).catch(&ctx).map_err(js_error)
+       })?;
+-      Ok(Self {
++      self.chosen.clear();
++      self.warm = Some(Warm {
+          runtime,
+          context,
+          console,
+          budget,
+          overruns: Cell::new(0),
+-         plugins: BTreeMap::new(),
+-         pending: BTreeSet::new(),
+-      })
++      });
++      log::info!("quickjs started for javascript plugins");
++      Ok(())
++   }
++
++   const fn warmed(&self) -> &Warm {
++      self
++         .warm
++         .as_ref()
++         .expect("engine() hands out only a started engine")
+    }
+ 
+    /// Runs `work` in the engine's context, then the promise reactions it
+    /// queued.
+    pub fn with<R>(&self, work: impl FnOnce(Ctx<'_>) -> R) -> R {
+-      self.budget.restart();
+-      let result = self.context.with(work);
++      let warm = self.warmed();
++      warm.budget.restart();
++      let result = warm.context.with(work);
+       self.drain();
+       result
+    }
+@@ -492,11 +526,12 @@ impl Engine {
+    /// after [`OVERRUNS`] entries is starved, since starving fails every
+    /// plugin's pending jobs.
+    fn drain(&self) {
+-      self.budget.restart();
++      let warm = self.warmed();
++      warm.budget.restart();
+       // drain_jobs runs the whole queue. Short jobs can keep queuing more
+       // without ever hitting the interpreter's interrupt check.
+-      let empty = self.context.with(|ctx| {
+-         while !self.budget.spent() {
++      let empty = warm.context.with(|ctx| {
++         while !warm.budget.spent() {
+             let mut owner = std::ptr::null_mut();
+             // SAFETY: Context::with holds the live runtime's lock. QuickJS
+             // writes a borrowed context to owner, which we never retain.
+@@ -515,18 +550,18 @@ impl Engine {
+          false
+       });
+       if empty {
+-         self.overruns.set(0);
++         warm.overruns.set(0);
+          JOBS_LEFT.store(false, Ordering::Release);
+          return;
+       }
+-      let overruns = self.overruns.get() + 1;
++      let overruns = warm.overruns.get() + 1;
+       if overruns < OVERRUNS {
+-         self.overruns.set(overruns);
++         warm.overruns.set(overruns);
+          JOBS_LEFT.store(true, Ordering::Release);
+          log::warn!("promise jobs ran past {BUDGET:?}, the rest wait for the next call");
+          return;
+       }
+-      self.overruns.set(0);
++      warm.overruns.set(0);
+       self.starve();
+       JOBS_LEFT.store(false, Ordering::Release);
+    }
+@@ -536,14 +571,16 @@ impl Engine {
+    /// queues two more on every run would outgrow the budget forever. A cap at
+    /// the heap's current size let each job reuse what the last one freed.
+    fn starve(&self) {
+-      self.runtime.set_memory_limit(1);
++      let warm = self.warmed();
++      let runtime = &warm.runtime;
++      runtime.set_memory_limit(1);
+       let mut failed = 0_u64;
+-      self.context.with(|ctx| {
++      warm.context.with(|ctx| {
+          while ctx.drain_jobs().is_err() {
+             failed += 1;
+          }
+       });
+-      self.runtime.set_memory_limit(HEAP_LIMIT);
++      runtime.set_memory_limit(HEAP_LIMIT);
+       log::error!("promise jobs ran past {BUDGET:?}, {failed} more failed to finish");
+    }
+ 
+@@ -565,48 +602,56 @@ impl Engine {
+ 
+    #[must_use]
+    pub fn plugins(&self) -> Vec<PluginInfo> {
++      if !self.started() {
++         return self.listing(None, None);
++      }
+       self.with(|ctx| {
+          let registry = ctx.userdata::<Registry<'_>>();
+          let defined = registry.as_ref().map(|registry| registry.defined.borrow());
+          let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
+-         self
+-            .plugins
+-            .iter()
+-            .map(|(name, loaded)| {
+-               let settings = defined
+-                  .as_ref()
+-                  .and_then(|defined| defined.get(name))
+-                  .into_iter()
+-                  .flatten()
+-                  .map(|definition| {
+-                     let picked = chosen
+-                        .as_ref()
+-                        .and_then(|chosen| chosen.get(name)?.get(&definition.key));
+-                     Setting {
+-                        key:         definition.key.clone(),
+-                        title:       definition.title.clone(),
+-                        description: definition.description.clone(),
+-                        control:     definition.kind.current(picked),
+-                        multiline:   definition.multiline,
+-                     }
+-                  })
+-                  .collect();
+-               PluginInfo {
+-                  name: name.clone(),
+-                  state: loaded.state.clone(),
+-                  installed: !matches!(loaded.origin, Origin::Bundled),
+-                  header: loaded.header.clone(),
+-                  settings,
+-                  permissions: loaded
+-                     .source
+-                     .parse::<Permissions>()
+-                     .map_or_else(|_| Vec::new(), |permissions| permissions.declared()),
+-               }
+-            })
+-            .collect()
++         self.listing(defined.as_deref(), chosen.as_deref())
+       })
+    }
+ 
++   fn listing(
++      &self,
++      defined: Option<&BTreeMap<String, Vec<Definition<'_>>>>,
++      chosen: Option<&ChosenMap>,
++   ) -> Vec<PluginInfo> {
++      self
++         .plugins
++         .iter()
++         .map(|(name, loaded)| {
++            let settings = defined
++               .and_then(|defined| defined.get(name))
++               .into_iter()
++               .flatten()
++               .map(|definition| {
++                  let picked = chosen.and_then(|chosen| chosen.get(name)?.get(&definition.key));
++                  Setting {
++                     key:         definition.key.clone(),
++                     title:       definition.title.clone(),
++                     description: definition.description.clone(),
++                     control:     definition.kind.current(picked),
++                     multiline:   definition.multiline,
++                  }
++               })
++               .collect();
++            PluginInfo {
++               name: name.clone(),
++               state: loaded.state.clone(),
++               installed: !matches!(loaded.origin, Origin::Bundled),
++               header: loaded.header.clone(),
++               settings,
++               permissions: loaded
++                  .source
++                  .parse::<Permissions>()
++                  .map_or_else(|_| Vec::new(), |permissions| permissions.declared()),
++            }
++         })
++         .collect()
++   }
++
+    /// Evaluates `name` with a fresh `phoenix` object, recording any error,
+    /// which it also returns.
+    fn eval(&mut self, name: &str) -> Option<SourceError> {
+@@ -614,9 +659,8 @@ impl Engine {
+          .plugins
+          .get(name)
+          .filter(|loaded| loaded.state.approved())?;
+-      let source = loaded.source.as_str();
+-      let outcome = (name != CONSOLE)
+-         .then_some(source)
++      let checked = (name != CONSOLE)
++         .then_some(loaded.source.as_str())
+          .ok_or_else(|| Error::Js(format!("the name {CONSOLE} belongs to the debug shell")))
+          .and_then(|source| {
+             if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
+@@ -636,22 +680,30 @@ impl Engine {
+             }
+             source
+                .parse::<Permissions>()
+-               .map(|permissions| crate::native::grant(name, permissions))
+                .map_err(|err| Error::Js(err.to_string()))
+          })
+-         .map_err(|err| SourceError::nowhere(err.to_string()))
+          .and_then(|permissions| {
+-            let permissions = Arc::new(permissions);
+-            self.with(|ctx| {
+-               let run = || -> rquickjs::Result<()> {
+-                  let phoenix = api(&ctx, name, &permissions)?;
+-                  compile(&ctx, source)?.call((phoenix,))
+-               };
+-               run()
+-                  .catch(&ctx)
+-                  .map_err(|err| SourceError::caught(&err, source))
+-            })
+-         });
++            self
++               .warm()
++               .map(|()| crate::native::grant(name, permissions))
++         })
++         .map_err(|err| SourceError::nowhere(err.to_string()));
++      let source = self
++         .plugins
++         .get(name)
++         .map_or("", |loaded| loaded.source.as_str());
++      let outcome = checked.and_then(|permissions| {
++         let permissions = Arc::new(permissions);
++         self.with(|ctx| {
++            let run = || -> rquickjs::Result<()> {
++               let phoenix = api(&ctx, name, &permissions)?;
++               compile(&ctx, source)?.call((phoenix,))
++            };
++            run()
++               .catch(&ctx)
++               .map_err(|err| SourceError::caught(&err, source))
++         })
++      });
+       if outcome.is_err() {
+          // What it registered before it threw would otherwise stay live.
+          self.unload(name);
+@@ -697,6 +749,9 @@ impl Engine {
+    /// Drops every hook `name` registered, and turns off events nobody else
+    /// listens to.
+    pub(super) fn unload(&self, name: &str) {
++      if !self.started() {
++         return;
++      }
+       self.with(|ctx| {
+          let Some(registry) = ctx.userdata::<Registry<'_>>() else {
+             return;
+@@ -844,11 +899,15 @@ impl Engine {
+          crate::Uninstalled::RestoredBundled
+       } else {
+          self.plugins.remove(name);
+-         self.with(|ctx| {
+-            if let Some(registry) = ctx.userdata::<Registry<'_>>() {
+-               registry.chosen.borrow_mut().remove(name);
+-            }
+-         });
++         if self.started() {
++            self.with(|ctx| {
++               if let Some(registry) = ctx.userdata::<Registry<'_>>() {
++                  registry.chosen.borrow_mut().remove(name);
++               }
++            });
++         } else {
++            self.chosen.remove(name);
++         }
+          crate::Uninstalled::Removed
+       };
+       self.save_choices();
+@@ -880,7 +939,13 @@ impl Engine {
+       if crate::safe_mode() {
+          return;
+       }
+-      let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
++      let host = crate::wasm::host();
++      let waits = |name: &&String| {
++         !self.plugins.contains_key(*name) && !host.is_some_and(|host| host.owns(name))
++      };
++      let waiting = |names: &BTreeSet<String>| names.iter().filter(waits).cloned().collect();
++      let (mut disabled, mut enabled): (BTreeSet<_>, BTreeSet<_>) =
++         (waiting(&self.saved.0), waiting(&self.saved.1));
+       for name in &self.pending {
+          if !self.plugins.contains_key(name) && crate::wasm_owner(name).is_none() {
+             enabled.insert(name.clone());
+@@ -902,11 +967,7 @@ impl Engine {
+          host.chosen()
+       });
+       let debug_shell = crate::remote::saved();
+-      let json = self.with(|ctx| {
+-         let registry = ctx.userdata::<Registry<'_>>();
+-         let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
+-         let empty = BTreeMap::new();
+-         let js = chosen.as_deref().unwrap_or(&empty);
++      let encode = |js: &ChosenMap| {
+          let settings = match wasm {
+             Some(wasm) if !wasm.is_empty() => {
+                let mut merged = js.clone();
+@@ -919,10 +980,19 @@ impl Engine {
+             disabled,
+             enabled,
+             settings,
+-            remote_shell,
++            debug_shell,
+             expand_composer: crate::expand_composer_enabled(),
+          })
+-      });
++      };
++      let json = if self.started() {
++         self.with(|ctx| {
++            let registry = ctx.userdata::<Registry<'_>>();
++            let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
++            encode(chosen.as_deref().unwrap_or(&BTreeMap::new()))
++         })
++      } else {
++         encode(&self.chosen)
++      };
+       let path = state().choices_path();
+       let write = || -> std::io::Result<()> {
+          crate::atomic_file::write_if_changed(&path, &json?)
+@@ -935,8 +1005,9 @@ impl Engine {
+    /// The result as JSON when it has a JSON form, else as `String(result)`.
+    /// The prompt sees a `phoenix` object of its own, named "console".
+    pub fn evaluate(&self, code: &str) -> Result<String, Error> {
+-      self.budget.restart();
+-      let result = self.console.with(|ctx| {
++      let warm = self.warmed();
++      warm.budget.restart();
++      let result = warm.console.with(|ctx| {
+          let run = || -> rquickjs::Result<String> {
+             if !ctx.globals().contains_key("phoenix")? {
+                let phoenix = api(&ctx, CONSOLE, &Arc::new(Permissions::Console))?;
+@@ -1120,7 +1191,7 @@ fn here_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+    };
+    out.set("channelId", id(here.channel)?)?;
+    out.set("guildId", id(here.guild)?)?;
+-   out.set("userId", id(here.me)?)?;
++   out.set("userId", id(crate::account::current_user().map(|user| user.to_string()))?)?;
+    Ok(out)
+ }
+ 
+@@ -1325,15 +1396,29 @@ pub fn load_plugins(
+ ) -> Result<Vec<String>, Error> {
+    let dir = state.plugins_dir();
+    let choices = Choices::read(&state.choices_path(), &dir)?;
+-   crate::STAFF.store(choices.staff, std::sync::atomic::Ordering::Release);
+    crate::EXPAND_COMPOSER.store(choices.expand_composer, std::sync::atomic::Ordering::Release);
+-   crate::set_remote_shell_flag(choices.remote_shell);
++   crate::remote::set_saved(choices.debug_shell);
++   crate::set_remote_shell_flag(choices.debug_shell);
+ 
+    let mut plugins = bundled
+       .into_iter()
+       .map(|(name, source)| (name, Loaded::new(source, Origin::Bundled)))
+       .collect::<BTreeMap<String, Loaded>>();
++   let ledger = crate::ledger();
++   let mut unapproved = BTreeSet::new();
+    for (name, source) in installed(&dir)? {
++      if !crate::approved(&ledger, &name, source.as_bytes()) {
++         if crate::is_bundled(&name) {
++            log::warn!(
++               "{name}: left out, replacing a plugin that ships with Plumecord needs your approval"
++            );
++         } else {
++            log::warn!("{name}: not approved, review it in Plugins before it runs");
++            plugins.insert(name.clone(), Loaded::new(source, Origin::Installed));
++            unapproved.insert(name);
++         }
++         continue;
++      }
+       match plugins.get_mut(&name) {
+          Some(loaded) => loaded.install(source),
+          None => {
+@@ -1367,17 +1452,22 @@ pub fn load_plugins(
+       .js
+       .lock()
+       .unwrap_or_else(std::sync::PoisonError::into_inner);
+-   engine.pending = choices.enabled;
++   engine.pending.clone_from(&choices.enabled);
+    engine.pending.retain(|name| {
+       RETIRED.iter().any(|(_, new)| name == new)
+          && !plugins.contains_key(name)
+          && !dir.join(format!("{name}.wasm")).is_file()
+    });
+-   engine.with(|ctx| {
+-      if let Some(registry) = ctx.userdata::<Registry<'_>>() {
+-         *registry.chosen.borrow_mut() = choices.settings.into_owned();
+-      }
+-   });
++   let chosen = choices.settings.into_owned();
++   if engine.started() {
++      engine.with(|ctx| {
++         if let Some(registry) = ctx.userdata::<Registry<'_>>() {
++            *registry.chosen.borrow_mut() = chosen;
++         }
++      });
++   } else {
++      engine.chosen = chosen;
++   }
+    engine.plugins = plugins;
+    let enabled = engine
+       .plugins
+@@ -1400,12 +1490,12 @@ pub fn load_plugins(
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+    use super::*;
+ 
+    #[test]
+    fn random_bytes_differ_and_are_bounded() {
+-      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
++      let engine = started_engine();
+       engine.with(|ctx| {
+          let bytes = Function::new(ctx.clone(), random_bytes).unwrap();
+          let holds = |code: &str| {
+@@ -1448,7 +1538,7 @@ mod tests {
+             "custom-folder-icons": {"folder-1": "https://a.test/1", "folder-2": "old"},
+             "better-folders": {"folder-2": "new", "sidebar": false}
+          },
+-         "staff": true
++         "debug_shell": true
+       }"#;
+       fs::write(&path, old).unwrap();
+       let saved = Choices::read(&path, &dir).unwrap();
+@@ -1457,7 +1547,7 @@ mod tests {
+          BTreeSet::from(["better-folders".into(), "other".into()])
+       );
+       assert_eq!(saved.disabled, BTreeSet::from(["off".into()]));
+-      assert!(saved.staff);
++      assert!(saved.debug_shell);
+       assert_eq!(saved.settings.len(), 1);
+       assert_eq!(
+          saved.settings["better-folders"],
+@@ -1486,26 +1576,6 @@ mod tests {
+       fs::remove_dir_all(home).unwrap();
+    }
+ 
+-   #[test]
+-   fn promise_jobs_resume_on_the_next_entry_after_the_budget_expires() {
+-      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
+-      let budget = Arc::clone(&engine.budget);
+-      engine.console.with(|ctx| {
+-         let expire = Function::new(ctx.clone(), move || {
+-            budget.deadline.store(0, Ordering::Relaxed);
+-         })
+-         .unwrap();
+-         ctx.globals().set("expire", expire).unwrap();
+-         ctx.eval::<(), _>("Promise.resolve().then(expire).then(() => globalThis.done = true)")
+-            .unwrap();
+-      });
+-      engine.drain();
+-      assert!(engine.runtime.is_job_pending());
+-      engine.with(|_| {});
+-      assert!(!engine.runtime.is_job_pending());
+-      assert!(engine.console.with(|ctx| ctx.globals().get::<_, bool>("done").unwrap()));
+-   }
+-
+    #[test]
+    fn a_file_that_cannot_be_read_leaves_the_other_plugins() {
+       let dir = std::env::temp_dir().join(format!("phoenix-installed-{}", std::process::id()));
+@@ -1537,6 +1607,12 @@ mod tests {
+       assert!(bundled.header.default_off);
+    }
+ 
++   pub(crate) fn started_engine() -> Engine {
++      let mut engine = Engine::new(Box::leak(Box::default()));
++      engine.warm().expect("engine starts");
++      engine
++   }
++
+    fn loaded(state: PluginState) -> Loaded {
+       let mut loaded = Loaded::new("const works = 1;".to_owned(), Origin::Installed);
+       loaded.state = state;
+@@ -1545,7 +1621,7 @@ mod tests {
+ 
+    #[test]
+    fn unsupported_install_and_replacement_never_run() {
+-      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
++      let mut engine = Engine::new(Box::leak(Box::default()));
+       let source = "// @platform unknown\nthrow new Error('unsupported code ran');";
+       engine.install("p", source.to_owned(), true).unwrap();
+       assert!(matches!(engine.set_enabled("p", true), Err(crate::ToggleError::Unsupported)));
+@@ -1566,7 +1642,7 @@ mod tests {
+ 
+    #[test]
+    fn here_reads_ids_as_strings_or_null() {
+-      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
++      let engine = started_engine();
+       let here = engine.with(|ctx| {
+          let here = here_object(&ctx).expect("here runs without a platform");
+          ctx.json_stringify(here)
+@@ -1582,7 +1658,7 @@ mod tests {
+ 
+    #[test]
+    fn code_for_a_plugin_that_is_off_is_saved_without_running() {
+-      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
++      let mut engine = Engine::new(Box::leak(Box::default()));
+       engine
+          .plugins
+          .insert("p".to_owned(), loaded(PluginState::Off));
+@@ -1595,6 +1671,137 @@ mod tests {
+       ));
+    }
+ 
++   const QUIET: &str = "// @description Stays quiet\nthrow new Error('quiet ran');";
++
++   fn boot_quiet(state: &'static State) {
++      let bundled = vec![(crate::tests::SHIPPED.to_owned(), QUIET.to_owned())];
++      assert_eq!(load_plugins(state, bundled).unwrap(), Vec::<String>::new());
++   }
++
++   fn shipped() -> PluginInfo {
++      crate::plugins()
++         .into_iter()
++         .find(|plugin| plugin.name == crate::tests::SHIPPED)
++         .unwrap()
++   }
++
++   #[test]
++   fn engine_stays_cold_without_enabled_js_plugins() {
++      let (_guard, state) = crate::tests::started();
++      boot_quiet(state);
++      assert!(!crate::js_started());
++      assert!(crate::engine().is_none());
++      assert!(crate::try_engine().is_none());
++   }
++
++   #[test]
++   fn cold_engine_lists_disabled_js_plugins() {
++      let (_guard, state) = crate::tests::started();
++      boot_quiet(state);
++      let info = shipped();
++      assert!(matches!(info.state, PluginState::Off));
++      assert_eq!(info.header.description.as_deref(), Some("Stays quiet"));
++      assert!(!info.installed);
++      assert_eq!(crate::source(crate::tests::SHIPPED).as_deref(), Some(QUIET));
++      assert!(!crate::js_started());
++   }
++
++   #[test]
++   fn enabling_a_js_plugin_starts_the_engine() {
++      let (_guard, state) = crate::tests::started();
++      let bundled = vec![(
++         crate::tests::SHIPPED.to_owned(),
++         "// @description Runs\nphoenix.log.info('ran');".to_owned(),
++      )];
++      load_plugins(state, bundled).unwrap();
++      assert!(!crate::js_started());
++      crate::set_enabled(crate::tests::SHIPPED, true);
++      assert!(crate::js_started());
++      assert!(crate::engine().is_some());
++      assert!(matches!(shipped().state, PluginState::On));
++   }
++
++   #[test]
++   fn debug_shell_eval_starts_the_engine() {
++      let (_guard, state) = crate::tests::started();
++      boot_quiet(state);
++      assert!(!crate::js_started());
++      assert_eq!(crate::evaluate_capture("1 + 1").as_deref(), Ok("2"));
++      assert!(crate::js_started());
++      assert!(matches!(shipped().state, PluginState::Off));
++   }
++
++   #[test]
++   fn warm_twice_builds_one_runtime() {
++      let mut engine = Engine::new(Box::leak(Box::default()));
++      assert!(!engine.started());
++      engine.warm().unwrap();
++      assert!(engine.started());
++      let first = Arc::as_ptr(&engine.warmed().budget);
++      engine.warm().unwrap();
++      assert!(std::ptr::eq(first, Arc::as_ptr(&engine.warmed().budget)));
++   }
++
++   #[test]
++   fn promise_jobs_resume_on_the_next_entry_after_the_budget_expires() {
++      let mut engine = Engine::new(Box::leak(Box::default()));
++      engine.warm().unwrap();
++      let warm = engine.warmed();
++      let budget = Arc::clone(&warm.budget);
++      warm.console.with(|ctx| {
++         let expire = Function::new(ctx.clone(), move || {
++            budget.deadline.store(0, Ordering::Relaxed);
++         })
++         .unwrap();
++         ctx.globals().set("expire", expire).unwrap();
++         ctx.eval::<(), _>("Promise.resolve().then(expire).then(() => globalThis.done = true)")
++            .unwrap();
++      });
++      engine.drain();
++      assert!(warm.runtime.is_job_pending());
++      engine.with(|_| {});
++      assert!(!warm.runtime.is_job_pending());
++      assert!(
++         warm
++            .console
++            .with(|ctx| ctx.globals().get::<_, bool>("done").unwrap())
++      );
++   }
++
++   #[test]
++   fn js_started_never_waits_for_the_engine() {
++      let (_guard, state) = crate::tests::started();
++      boot_quiet(state);
++      let held = || {
++         let table = crate::plugin_table().unwrap();
++         let seen = std::thread::scope(|scope| scope.spawn(crate::js_started).join().unwrap());
++         drop(table);
++         seen
++      };
++      assert!(!crate::js_started());
++      assert!(!held());
++      crate::set_enabled(crate::tests::SHIPPED, true);
++      assert!(crate::js_started());
++      assert!(held());
++   }
++
++   #[test]
++   fn a_plugin_that_cannot_start_keeps_the_engine_cold() {
++      let (_guard, state) = crate::tests::started();
++      let bundled = vec![
++         (
++            crate::tests::SHIPPED.to_owned(),
++            "// @min-sunbird 999.0.0\nphoenix.log.info('ran');".to_owned(),
++         ),
++         (CONSOLE.to_owned(), "phoenix.log.info('ran');".to_owned()),
++      ];
++      load_plugins(state, bundled).unwrap();
++      crate::set_enabled(crate::tests::SHIPPED, true);
++      crate::set_enabled(CONSOLE, true);
++      assert!(shipped().state.error().is_some());
++      assert!(!crate::js_started());
++   }
++
+    fn saved_shell(state: &crate::State) -> Option<bool> {
+       let bytes = fs::read(state.choices_path()).unwrap();
+       serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["debug_shell"].as_bool()
+diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
+index 7d03b71f..decb962d 100644
+--- a/crates/runtime/src/js/settings.rs
++++ b/crates/runtime/src/js/settings.rs
+@@ -449,8 +449,7 @@ mod tests {
+ 
+    #[test]
+    fn switch_assignment_is_typed_and_scoped_to_the_plugin() {
+-      let engine = Engine::new(&phoenix_sigs::registry::GatewayRegistry::default())
+-         .expect("engine initializes");
++      let engine = crate::js::tests::started_engine();
+       engine.with(|ctx| {
+          let verify = ctx
+             .eval::<Function<'_>, _>(
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 25cc5fac..b374f090 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -543,18 +543,32 @@ pub enum Chosen {
+ 
+ /// The engine when no other thread holds it, for callers that must not wait.
+ pub fn try_engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
+-   STATE.get()?.js.try_lock().map_or_else(
+-      |err| {
+-         match err {
+-            std::sync::TryLockError::Poisoned(poisoned) => Some(poisoned.into_inner()),
+-            std::sync::TryLockError::WouldBlock => None,
+-         }
+-      },
+-      Some,
+-   )
++   try_table().filter(|engine| engine.started())
+ }
+ 
++fn try_table() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
++   STATE
++      .get()?
++      .js
++      .try_lock()
++      .map_or_else(
++         |err| {
++            match err {
++               std::sync::TryLockError::Poisoned(poisoned) => Some(poisoned.into_inner()),
++               std::sync::TryLockError::WouldBlock => None,
++            }
++         },
++         Some,
++      )
++}
++
++#[must_use]
+ pub fn engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
++   plugin_table().filter(|engine| engine.started())
++}
++
++#[must_use]
++pub(crate) fn plugin_table() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
+    Some(
+       STATE
+          .get()?
+@@ -564,6 +578,17 @@ pub fn engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
+    )
+ }
+ 
++static JS_SEEN: AtomicBool = AtomicBool::new(false);
++
++#[must_use]
++pub fn js_started() -> bool {
++   let Some(started) = try_table().map(|engine| engine.started()) else {
++      return JS_SEEN.load(Ordering::Acquire);
++   };
++   JS_SEEN.store(started, Ordering::Release);
++   started
++}
++
+ /// Runs the matching wasm `on-request` hooks on what the JS hooks' `js`
+ /// action left of an outgoing Discord API request.
+ fn after_js_hooks(
+@@ -903,7 +928,7 @@ pub fn toast(message: &str) {
+ /// Every plugin found at start, enabled or not.
+ #[must_use]
+ pub fn plugins() -> Vec<PluginInfo> {
+-   let mut plugins = engine().map_or_default(|engine| engine.plugins());
++   let mut plugins = plugin_table().map_or_default(|engine| engine.plugins());
+    if let Some(host) = wasm::host() {
+       plugins.extend(host.plugins());
+       plugins.sort_by(|left, right| left.name.cmp(&right.name));
+@@ -940,7 +965,7 @@ pub fn set_remote_shell_flag(enabled: bool) {
+ pub fn set_remote_shell_enabled(enabled: bool) {
+    remote::set_saved(enabled);
+    remote::set_enabled(enabled);
+-   if let Some(engine) = engine() {
++   if let Some(engine) = plugin_table() {
+       engine.save_choices();
+    }
+ }
+@@ -949,7 +974,7 @@ pub fn set_remote_shell_enabled(enabled: bool) {
+ /// formatted result or error.
+ pub fn evaluate_capture(code: &str) -> Result<String, String> {
+    log::info!("> {code}");
+-   let result = engine().map(|engine| engine.evaluate(code));
++   let result = console(code);
+    match result {
+       Some(Ok(result)) => {
+          log::info!("{result}");
+@@ -988,7 +1013,7 @@ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
+       host.set_enabled(name, enabled)?;
+       save_choices();
+    } else {
+-      engine()
++      plugin_table()
+          .ok_or(ToggleError::Missing)?
+          .set_enabled(name, enabled)?;
+    }
+@@ -1103,7 +1128,7 @@ pub fn press(plugin: &str, key: &str) {
+ }
+ 
+ fn save_choices() {
+-   if let Some(engine) = engine() {
++   if let Some(engine) = plugin_table() {
+       engine.save_choices();
+    }
+ }
+@@ -1112,7 +1137,7 @@ fn save_choices() {
+ /// result.
+ pub fn evaluate(code: &str) {
+    log::info!("> {code}");
+-   let result = engine().map(|engine| engine.evaluate(code));
++   let result = console(code);
+    match result {
+       Some(Ok(result)) => log::info!("{result}"),
+       Some(Err(err)) => log::error!("{err}"),
+@@ -1120,6 +1145,11 @@ pub fn evaluate(code: &str) {
+    }
+ }
+ 
++pub(crate) fn console(code: &str) -> Option<Result<String, Error>> {
++   let mut engine = plugin_table()?;
++   Some(engine.warm().and_then(|()| engine.evaluate(code)))
++}
++
+ pub struct Pending {
+    pub name:   String,
+    pub origin: String,
+@@ -1297,7 +1327,7 @@ fn save_wasm_locked(name: &str, bytes: &[u8], grants: &BTreeSet<String>) -> Resu
+    }
+    // Unloading the JS copy forgets every hook registered under its name, so
+    // it goes before the component's `init` registers its own.
+-   if let Some(mut engine) = engine() {
++   if let Some(mut engine) = plugin_table() {
+       engine.hand_over(name);
+    }
+    host.load_checked(
+@@ -1328,7 +1358,7 @@ fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<()
+       handle.sync_all()
+    };
+    write().map_err(io_error(&pending))?;
+-   let started = engine().map_or(Ok(()), |mut engine| {
++   let started = plugin_table().map_or(Ok(()), |mut engine| {
+       engine.install(name, source, enable_new)
+    });
+    if let Err(error) = started {
+@@ -1356,13 +1386,13 @@ fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<()
+ /// A plugin's current code.
+ #[must_use]
+ pub fn source(name: &str) -> Option<String> {
+-   engine()?.source(name)
++   plugin_table()?.source(name)
+ }
+ 
+ /// The bundled copy, whether it runs or an installed plugin replaced it.
+ #[must_use]
+ pub fn bundled_source(name: &str) -> Option<String> {
+-   engine()?.bundled(name)
++   plugin_table()?.bundled(name)
+ }
+ 
+ /// The bundled copy of plugin `name`, JS or a component.
+@@ -1437,7 +1467,7 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+    let file = state.plugins_dir().join(format!("{name}.js"));
+    std::fs::remove_file(&file).map_err(io_error(&file))?;
+    native::forget(name);
+-   let outcome = engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name));
++   let outcome = plugin_table().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name));
+    match (wasm::host(), bundled) {
+       (Some(host), Some(bundled)) if outcome == Uninstalled::Removed => {
+          host.activate_bundled(name, bundled, state.storage_path(name));
+@@ -1453,7 +1483,7 @@ pub fn reload(name: &str) {
+       host.reload(name);
+       return;
+    }
+-   if let Some(mut engine) = engine() {
++   if let Some(mut engine) = plugin_table() {
+       engine.reload(name);
+    }
+ }
+@@ -1531,11 +1561,10 @@ pub fn start_hooked(
+    bundled: Vec<Plugin>,
+ ) -> Result<Started, Error> {
+    set_platform(platform);
+-   let engine = js::Engine::new(registry)?;
+    let state = State {
+       image,
+       home,
+-      js: Mutex::new(engine),
++      js: Mutex::new(js::Engine::new(registry)),
+    };
+    STATE.set(state).map_err(|_| Error::AlreadyStarted)?;
+    let state = STATE.get().expect("STATE was set above");
+@@ -1651,23 +1680,25 @@ pub(crate) mod tests {
+                data_hits:       DataHits::default(),
+             },
+             home:  std::env::temp_dir().join(format!("plumecord-consent-{}", std::process::id())),
+-            js:    Mutex::new(
+-               js::Engine::new(&GatewayRegistry::default()).expect("engine initializes"),
+-            ),
++            js:    Mutex::new(js::Engine::new(Box::leak(Box::default()))),
+          }
+       });
+       let _ = std::fs::remove_dir_all(&state.home);
+       std::fs::create_dir_all(state.plugins_dir()).unwrap();
+-      if let Some(engine) = engine() {
++      if let Some(mut engine) = plugin_table() {
+          for plugin in engine.plugins() {
+             engine.unload(&plugin.name);
+          }
++         std::mem::forget(std::mem::replace(
++            &mut *engine,
++            js::Engine::new(Box::leak(Box::default())),
++         ));
+       }
+       (guard, state)
+    }
+ 
+    fn boot(state: &'static State, bundled: &[(&str, &str)]) {
+-      if let Some(engine) = engine() {
++      if let Some(engine) = plugin_table() {
+          for plugin in engine.plugins() {
+             engine.unload(&plugin.name);
+          }
+diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
+index 28ccc10d..abc42c63 100644
+--- a/crates/runtime/src/remote.rs
++++ b/crates/runtime/src/remote.rs
+@@ -801,8 +801,8 @@ fn complete(body: &[u8]) -> Reply {
+    let code = format!(
+       "(() => {{ const names = new Set(); for (let at = {base}; at != null; at =        Object.getPrototypeOf(at)) for (const name of Object.getOwnPropertyNames(at))        names.add(name); return JSON.stringify([...names]); }})()"
+    );
+-   let names = crate::engine()
+-      .and_then(|engine| engine.evaluate(&code).ok())
++   let names = crate::console(&code)
++      .and_then(Result::ok)
+       .unwrap_or_else(|| "[]".to_owned());
+    ("200 OK", "application/json", names.into_bytes())
+ }
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 119fe51e..5fc80f7d 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -65,6 +65,7 @@ use std::{
+    time::{
+       Duration,
+       Instant,
++      SystemTime,
+    },
+ };
+ 
+@@ -114,6 +115,10 @@ const INSTANTIATE_BUDGET: Duration = Duration::from_secs(5);
+ /// bounds its peak memory: the 39 bundled plugins peak at 87 MB on 8.
+ const COMPILERS: usize = 8;
+ 
++const KEPT_CODE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
++
++const BUNDLED_DIR: &str = "bundled";
++
+ /// Restarts after a trap, in order. A plugin that traps once more stays off.
+ const BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+@@ -605,6 +610,40 @@ fn hash(value: &impl std::hash::Hash) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+ }
+ 
++fn sweep_code(all: &Path, used: &BTreeSet<PathBuf>, now: SystemTime) {
++   let entries = |dir: &Path| {
++      std::fs::read_dir(dir)
++         .into_iter()
++         .flatten()
++         .filter_map(Result::ok)
++         .map(|entry| entry.path())
++         .collect::<Vec<_>>()
++   };
++   let old = |path: &Path| {
++      std::fs::metadata(path)
++         .and_then(|meta| meta.modified())
++         .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > KEPT_CODE))
++   };
++   let mut gone = 0;
++   for engine in entries(all) {
++      let bundled = engine.join(BUNDLED_DIR);
++      for code in entries(&engine).into_iter().chain(entries(&bundled)) {
++         if code.extension().is_some_and(|kind| kind == "cwasm" || kind == "wasm")
++            && !used.contains(&code)
++            && old(&code)
++            && std::fs::remove_file(&code).is_ok()
++         {
++            gone += 1;
++         }
++      }
++      let _ = std::fs::remove_dir(&bundled);
++      let _ = std::fs::remove_dir(&engine);
++   }
++   if gone > 0 {
++      log::info!("wasm: deleted {gone} cached files of plugins not used any more");
++   }
++}
++
+ impl Host {
+    fn store_bundled(&self, bytes: &[u8]) -> Source {
+       let sha256: [u8; 32] = sha2::Sha256::digest(bytes).into();
+@@ -698,6 +737,22 @@ impl Host {
+       });
+    }
+ 
++   fn sweep(&self, used: BTreeSet<PathBuf>) {
++      if cfg!(target_os = "android") {
++         return;
++      }
++      let Some(all) = self.cache.parent().map(Path::to_owned) else {
++         return;
++      };
++      let sweep = move || sweep_code(&all, &used, SystemTime::now());
++      if let Err(err) = thread::Builder::new()
++         .name("sunbird-wasm-sweep".to_owned())
++         .spawn(sweep)
++      {
++         log::warn!("wasm: old code stays cached: {err}");
++      }
++   }
++
+    /// Compiles `bytes`, or loads the cached code for them.
+    fn compile(&self, name: &str, bytes: &[u8]) -> Result<Component, WasmError> {
+       let cached = self.cache_path(bytes);
+@@ -1154,7 +1209,7 @@ impl Host {
+       for (name, bytes) in bundled {
+          let source = self.store_bundled(&bytes);
+          lock(&self.bundled).insert(name.clone(), source.clone());
+-         if crate::engine().is_some_and(|engine| engine.source(&name).is_some()) {
++         if crate::plugin_table().is_some_and(|engine| engine.source(&name).is_some()) {
+             log::info!("{name}: the installed .js copy replaces the one that ships with Plumecord");
+             continue;
+          }
+@@ -1184,7 +1239,8 @@ impl Host {
+                      "{name}: left out, replacing a plugin that ships with Plumecord needs your \
+                       approval"
+                   );
+-               } else if crate::engine().is_some_and(|engine| engine.source(&name).is_some()) {
++               } else if crate::plugin_table().is_some_and(|engine| engine.source(&name).is_some())
++               {
+                   log::warn!("{name}: the .wasm copy is not approved, the .js one stays");
+                } else {
+                   log::warn!("{name}: not approved, review it in Plugins before it runs");
+@@ -1210,6 +1266,23 @@ impl Host {
+       if let Ok(saved) = &saved {
+          self.compile_missing(&found, saved);
+       }
++      let copies = lock(&self.bundled)
++         .values()
++         .filter_map(|source| {
++            match source {
++               Source::File { path, .. } => Some(path.clone()),
++               Source::Bytes(_) => None,
++            }
++         })
++         .collect::<Vec<_>>();
++      self.sweep(
++         found
++            .values()
++            .flatten()
++            .map(|(_, bytes)| self.cache_path(bytes))
++            .chain(copies)
++            .collect(),
++      );
+       let mut names = Vec::new();
+       for (name, entry) in found {
+          let loaded = entry
+@@ -1721,6 +1794,35 @@ fn manifest(bytes: &[u8]) -> Option<Manifest> {
+ mod platform_tests {
+    use super::*;
+ 
++   #[test]
++   fn only_old_code_no_plugin_uses_is_deleted() {
++      let all = std::env::temp_dir().join(format!("plumecord-sweep-{}", std::process::id()));
++      let (now, before) = (all.join("now"), all.join("before"));
++      for dir in [&now, &before] {
++         std::fs::create_dir_all(dir.join(BUNDLED_DIR)).unwrap();
++      }
++      let files = [
++         now.join("a.cwasm"),
++         now.join(BUNDLED_DIR).join("a.wasm"),
++         now.join("notes.txt"),
++         now.join("b.cwasm"),
++         now.join(BUNDLED_DIR).join("b.wasm"),
++         before.join("a.cwasm"),
++         before.join(BUNDLED_DIR).join("a.wasm"),
++      ];
++      for file in &files {
++         std::fs::write(file, "x").unwrap();
++      }
++      let left = || files.each_ref().map(|file| file.exists());
++      let keep = BTreeSet::from([files[0].clone(), files[1].clone()]);
++      sweep_code(&all, &keep, SystemTime::now());
++      assert_eq!(left(), [true; 7], "all of it is new");
++      sweep_code(&all, &keep, SystemTime::now() + KEPT_CODE * 2);
++      assert_eq!(left(), [true, true, true, false, false, false, false]);
++      assert!(!before.exists() && now.exists());
++      std::fs::remove_dir_all(&all).unwrap();
++   }
++
+    #[test]
+    fn bundled_components_default_to_off_whatever_their_manifest_says() {
+       crate::BUNDLED.get_or_init(|| ["shipped".to_owned()].into());
+diff --git a/plugins/.cargo/config.toml b/plugins/.cargo/config.toml
+index b258f318..fdefe00a 100644
+--- a/plugins/.cargo/config.toml
++++ b/plugins/.cargo/config.toml
+@@ -2,7 +2,7 @@
+ target = "wasm32-unknown-unknown"
+ 
+ [target.wasm32-unknown-unknown]
+-rustflags = [ "-Cpanic=immediate-abort", "-Zunstable-options" ]
++rustflags = [ "-Cpanic=immediate-abort", "-Zunstable-options", "-Clink-arg=-zstack-size=262144" ]
+ 
+ [unstable]
+ build-std = [ "panic_abort", "std" ]

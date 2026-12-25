@@ -1,5 +1,6 @@
 use plumecord_sdk::{
     avatar, civil, default_avatar, is_discords, message_link, percent_decoded, quoted, tags,
+    written_at,
 };
 
 tags! {
@@ -64,6 +65,7 @@ fn addresses_are_discords_own() {
 #[test]
 fn days_become_dates() {
     assert_eq!(civil(0), (1970, 1, 1));
+    assert_eq!(written_at(175_928_847_299_117_063), 1_462_015_105_796);
     assert_eq!(civil(-1), (1969, 12, 31));
     assert_eq!(civil(19_782), (2024, 2, 29));
     assert_eq!(civil(20_088), (2024, 12, 31));

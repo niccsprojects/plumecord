@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::UpdateError;
 use crate::manifest::{Channel, FileEntry, SafePath, Sha256Hex};
-use crate::trust::{TrustStore, Verified};
+use crate::trust::{TrustStore, Verified, verify_manifest};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +48,19 @@ pub fn apply_key_changes(verified: &Verified, state: &mut InstallState) -> Resul
     admit(verified, state)?;
     state.trust = state.trust.with_changes(&verified.manifest().keys)?;
     Ok(())
+}
+
+pub fn trust_own_release(
+    state: &mut InstallState,
+    manifest: &[u8],
+    minisig: &str,
+    pinned: &TrustStore,
+) {
+    if verify_manifest(manifest, minisig, &state.trust).is_err()
+        && verify_manifest(manifest, minisig, pinned).is_ok()
+    {
+        state.trust = pinned.clone();
+    }
 }
 
 fn admit(verified: &Verified, state: &InstallState) -> Result<(), UpdateError> {

@@ -40,18 +40,50 @@ const REASONS: &[(&str, &str)] = &[
     ("CrashHandler", ELECTRON),
     ("ConcatenatedModules", "A tool for the old Electron app"),
     ("Summaries", "Discord removed this feature"),
+    (
+        "MessageTranslate",
+        "Translate does this here, with Auto translate in its settings",
+    ),
     ("canary", "it changes which Discord version you get"),
 ];
 
-const ELSEWHERE: &[(&str, &str)] = &[(
-    "KeywordNotify",
-    "KeywordNotify: Equicord keeps your keywords in its browser database, which Plumecord doesn't read, so please add them again",
-)];
+const ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "BetterSessions",
+        "BetterSessions: names you gave your devices stay in the old app, so please name them again",
+    ),
+    (
+        "KeywordNotify",
+        "KeywordNotify: Equicord keeps your keywords in its browser database, which Plumecord doesn't read, so please add them again",
+    ),
+    (
+        "MessageLoggerEnhanced",
+        "MessageLoggerEnhanced: messages it saved stay in the old app, Plumecord starts a log of its own",
+    ),
+    (
+        "ReviewDB",
+        "ReviewDB: to write reviews, please log in again in its settings",
+    ),
+];
+
+pub const TRANSLATE_KEY: &str =
+    "Not copied, please enter it again. Until then Translate uses Google";
 
 const INTERNAL: &[&str] = &[
+    "BlockPhoenix",
+    "ConcatenatedComponentExtractor",
+    "DisableDeepLinks",
+    "EquicordHelper",
+    "FixDiscordCss",
+    "NewPluginsManager",
     "Settings",
     "SupportHelper",
-    "ConcatenatedComponentExtractor",
+    "VesktopPatches",
+    "WebContextMenus",
+    "WebKeybinds",
+    "WebPWA",
+    "WebScreenShare",
+    "WebScreenShareFixes",
 ];
 
 #[must_use]

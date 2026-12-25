@@ -151,7 +151,7 @@ macro_rules! relationships {
                 };
                 let mut held = [CHANGED[0], CHANGED[1], REMOVED]
                     .into_iter()
-                    .map(|event| subscribe(tag, event, all))
+                    .map(|event| subscribe(tag, &$crate::in_front(event), all))
                     .collect::<Result<Vec<_>, _>>()?;
                 held.extend(subscribe(tag, READY, all));
                 Ok(held)
@@ -166,7 +166,7 @@ macro_rules! relationships {
                         && let Some(list) = json.get("relationships").map(|list| list.items())
                         && !list.is_empty()
                     {
-                        let list = list.iter().filter_map(|one| from_json(one, 0));
+                        let list = list.iter().filter_map(|one| from_json(one, None));
                         known.with_borrow_mut(|known| known.signed_in(account, list));
                     }
                     return;
@@ -178,8 +178,7 @@ macro_rules! relationships {
                     if event == REMOVED {
                         known.remove(user);
                     } else if CHANGED.contains(&event.as_str()) {
-                        let kind = known.get(user).map_or(0, |one| one.kind);
-                        if let Some(relationship) = from_json(&json, kind) {
+                        if let Some(relationship) = from_json(&json, known.get(user)) {
                             known.change(relationship);
                         }
                     }
@@ -193,7 +192,7 @@ macro_rules! relationships {
                     .or_else(|| json.get("user")?.get("id")?.unsigned())
             }
 
-            fn from_json(json: &Value, kind: u64) -> Option<Relationship> {
+            fn from_json(json: &Value, before: Option<&Relationship>) -> Option<Relationship> {
                 let user = json.get("user");
                 let text = |key| user.as_ref()?.get(key)?.text();
                 Some(Relationship {
@@ -201,8 +200,11 @@ macro_rules! relationships {
                     kind: json
                         .get("type")
                         .and_then(|kind| kind.unsigned())
-                        .unwrap_or(kind),
-                    ignored: json.get("user_ignored").and_then(|flag| flag.boolean()) == Some(true),
+                        .unwrap_or_else(|| before.map_or(0, |one| one.kind)),
+                    ignored: json
+                        .get("user_ignored")
+                        .and_then(|flag| flag.boolean())
+                        .unwrap_or_else(|| before.is_some_and(|one| one.ignored)),
                     username: text("username"),
                     discriminator: text("discriminator"),
                 })

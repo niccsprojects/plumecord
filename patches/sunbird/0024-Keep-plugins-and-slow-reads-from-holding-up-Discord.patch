@@ -1,0 +1,3768 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Keep plugins and slow reads from holding up Discord
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |   3 +-
+ .../tests/plugins/valid_user.rs               | 105 ++-
+ crates/runtime-desktop/src/accessories.rs     |  22 +-
+ crates/runtime-desktop/src/builtins.rs        |   2 +-
+ crates/runtime-desktop/src/gpui.rs            |  11 +-
+ crates/runtime-desktop/src/gpui/modules.rs    |  78 +++
+ crates/runtime-desktop/src/lib.rs             |   1 +
+ crates/runtime-desktop/src/markup.rs          |  21 +-
+ crates/runtime-desktop/src/member_header.rs   |   5 +
+ crates/runtime-desktop/src/members.rs         |  55 +-
+ crates/runtime-desktop/src/quick_reply.rs     | 169 +++++
+ crates/runtime-desktop/src/recovery.rs        |   3 +
+ crates/runtime-desktop/src/redraw.rs          |   1 +
+ crates/runtime-desktop/src/reply_ping.rs      | 154 +++++
+ crates/runtime-desktop/src/search_commands.rs | 141 ++++
+ crates/runtime-desktop/src/server_tooltip.rs  |   7 +-
+ crates/runtime-desktop/src/sticker.rs         |   5 +-
+ crates/runtime/src/account.rs                 |   3 +-
+ crates/runtime/src/clock.rs                   |   4 +
+ crates/runtime/src/js/mod.rs                  |  55 +-
+ crates/runtime/src/js/settings.rs             |  30 +-
+ crates/runtime/src/lib.rs                     |  39 +-
+ crates/runtime/src/markup.rs                  |  15 +-
+ crates/runtime/src/off_thread.rs              | 223 ++++++
+ crates/runtime/src/store.rs                   |  79 ++-
+ crates/runtime/src/wasm/actions.rs            |   6 +-
+ crates/runtime/src/wasm/commands.rs           |   4 +-
+ crates/runtime/src/wasm/decorations.rs        | 318 +++++----
+ crates/runtime/src/wasm/imports.rs            | 134 +++-
+ crates/runtime/src/wasm/mod.rs                |  13 +-
+ crates/runtime/src/wasm/pages.rs              |   2 +-
+ crates/runtime/src/wasm/session.rs            | 651 ++++++++++++++----
+ crates/runtime/src/wasm/tabs.rs               |   2 +-
+ plugins/valid-user/src/lib.rs                 | 104 +--
+ 34 files changed, 2027 insertions(+), 438 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/gpui/modules.rs
+ create mode 100644 crates/runtime-desktop/src/member_header.rs
+ create mode 100644 crates/runtime-desktop/src/quick_reply.rs
+ create mode 100644 crates/runtime-desktop/src/reply_ping.rs
+ create mode 100644 crates/runtime-desktop/src/search_commands.rs
+ create mode 100644 crates/runtime/src/clock.rs
+ create mode 100644 crates/runtime/src/off_thread.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 0ccff9e4..2ccbcdf3 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -741,6 +741,7 @@ pub enum Event {
+    GuildMemberUpdate,
+ }
+ 
++      phoenix_runtime::wasm_decorate(spot, id).is_some_and(|drawn| !drawn.is_empty())
+ impl Event {
+    const fn name(self) -> &'static str {
+       match self {
+@@ -2510,7 +2511,7 @@ impl App {
+       // The first draw can start work that ends in a redraw.
+       drop(phoenix_runtime::wasm_decorate(spot, id));
+       self.session.wait().expect("the plugin settles");
+-      phoenix_runtime::wasm_decorate(spot, id)
++      phoenix_runtime::wasm_decorate(spot, id).expect("the plugin is free")
+    }
+ 
+    /// The requests the plugin sent to Discord's API, in order.
+diff --git a/crates/plugin-harness/tests/plugins/valid_user.rs b/crates/plugin-harness/tests/plugins/valid_user.rs
+index 97f004f5..f4bd1809 100644
+--- a/crates/plugin-harness/tests/plugins/valid_user.rs
++++ b/crates/plugin-harness/tests/plugins/valid_user.rs
+@@ -1,3 +1,5 @@
++use std::time::Duration;
++
+ use phoenix_runtime::Tweak;
+ use plugin_harness::{
+    Api,
+@@ -16,6 +18,11 @@ use serde::{
+ const WRITER: u64 = 100_000_000_000_000_001;
+ const STRANGER: u64 = 100_000_000_000_000_002;
+ 
++#[derive(Serialize)]
++struct RateLimit {
++   retry_after: f64,
++}
++
+ /// A profile Discord's client opened, as far as its user goes.
+ #[derive(Deserialize, Serialize)]
+ struct Opened {
+@@ -46,7 +53,9 @@ scenario!(names_someone_who_wrote_earlier, |app| {
+    app.receive(Event::MessageCreate, &earlier)
+       .expect("Discord takes the message");
+ 
+-   assert_eq!(mentioning(app, 901, &[WRITER]).mentions(), [WRITER]);
++   assert!(mentioning(app, 901, &[WRITER]).mentions().is_empty());
++   let edited = app.edited().expect("the plugin updates the message");
++   assert_eq!(edited.mentions(), [WRITER]);
+    assert_eq!(app.requests(), []);
+ });
+ 
+@@ -57,7 +66,9 @@ scenario!(fetches_someone_unknown_then_updates_the_message, |app| {
+ 
+    let edited = app.edited().expect("the plugin updates the message");
+    assert_eq!(edited.mentions(), [STRANGER]);
+-   assert_eq!(mentioning(app, 902, &[STRANGER]).mentions(), [STRANGER]);
++   assert!(mentioning(app, 902, &[STRANGER]).mentions().is_empty());
++   let edited = app.edited().expect("the plugin updates the message");
++   assert_eq!(edited.mentions(), [STRANGER]);
+    assert_eq!(app.requests(), [Api::Profile { user: STRANGER }]);
+ });
+ 
+@@ -77,17 +88,64 @@ scenario!(asks_for_nobody_in_a_message_that_mentions_many, |app| {
+    assert_eq!(app.requests(), []);
+ });
+ 
++scenario!(waits_a_second_between_two_people, |app| {
++   let three = [STRANGER, STRANGER + 1, STRANGER + 2];
++   let asked = three.map(|user| Api::Profile { user });
++   for request in &asked {
++      app.reply(request.clone(), 200);
++   }
++
++   assert!(mentioning(app, 901, &three).mentions().is_empty());
++   assert_eq!(app.requests(), asked[..1]);
++   app.elapse(Duration::from_millis(1_000));
++   assert_eq!(app.requests(), asked[..2]);
++   app.elapse(Duration::from_millis(1_000));
++   assert_eq!(app.requests(), asked);
++
++   let edited = app.edited().expect("the plugin updates the message");
++   assert_eq!(edited.mentions(), three);
++});
++
++scenario!(asks_again_once_discords_pause_is_over, |app| {
++   let request = Api::Profile { user: STRANGER };
++   app.answer(request.clone(), 429, &RateLimit { retry_after: 90.0 });
++
++   assert!(mentioning(app, 901, &[STRANGER]).mentions().is_empty());
++   app.reply(request.clone(), 200);
++   app.elapse(Duration::from_secs(80));
++   assert!(mentioning(app, 902, &[STRANGER + 1]).mentions().is_empty());
++   assert_eq!(app.requests(), [request.clone()]);
++
++   app.elapse(Duration::from_secs(10));
++   assert_eq!(app.requests(), [request.clone(), request]);
++   let edited = app.edited().expect("the plugin updates the message");
++   assert_eq!(edited.mentions(), [STRANGER]);
++});
++
++scenario!(skips_someone_who_wrote_while_they_waited, |app| {
++   let two = [STRANGER, WRITER];
++   app.reply(Api::Profile { user: STRANGER }, 200);
++
++   assert!(mentioning(app, 901, &two).mentions().is_empty());
++   let wrote = Message::new(902).by(WRITER).saying("hi");
++   app.receive(Event::MessageCreate, &wrote)
++      .expect("Discord takes the message");
++   app.elapse(Duration::from_secs(5));
++
++   assert_eq!(app.requests(), [Api::Profile { user: STRANGER }]);
++});
++
+ scenario!(names_someone_tagged_by_nickname, |app| {
+    let earlier = Message::new(900).by(WRITER).saying("hi");
+    app.receive(Event::MessageCreate, &earlier)
+       .expect("Discord takes the message");
+ 
+    let tagged = Message::new(901).saying(&format!("<@!{WRITER}>"));
+-   let received = app
+-      .receive(Event::MessageCreate, &tagged)
++   app.receive(Event::MessageCreate, &tagged)
+       .expect("Discord takes the message");
+ 
+-   assert_eq!(received.mentions(), [WRITER]);
++   let edited = app.edited().expect("the plugin updates the message");
++   assert_eq!(edited.mentions(), [WRITER]);
+ });
+ 
+ scenario!(names_someone_in_an_edited_message, |app| {
+@@ -96,11 +154,11 @@ scenario!(names_someone_in_an_edited_message, |app| {
+       .expect("Discord takes the message");
+ 
+    let edit = Message::new(901).saying(&format!("<@{WRITER}>"));
+-   let received = app
+-      .receive(Event::MessageUpdate, &edit)
++   app.receive(Event::MessageUpdate, &edit)
+       .expect("Discord takes the edit");
+ 
+-   assert_eq!(received.mentions(), [WRITER]);
++   let edited = app.edited().expect("the plugin updates the message");
++   assert_eq!(edited.mentions(), [WRITER]);
+    assert_eq!(app.requests(), []);
+ });
+ 
+@@ -113,21 +171,10 @@ scenario!(learns_someone_from_a_profile_discord_opened, |app| {
+    };
+    let _: Opened = app.reads(Read::Profile { user: STRANGER }, &opened);
+ 
+-   assert_eq!(mentioning(app, 901, &[STRANGER]).mentions(), [STRANGER]);
+-   assert_eq!(app.requests(), []);
+-});
+-
+-scenario!(asks_for_each_of_three_strangers_in_a_message, |app| {
+-   let three = [STRANGER, STRANGER + 1, STRANGER + 2];
+-   for user in three {
+-      app.reply(Api::Profile { user }, 200);
+-   }
+-
+-   assert!(mentioning(app, 901, &three).mentions().is_empty());
+-
++   assert!(mentioning(app, 901, &[STRANGER]).mentions().is_empty());
+    let edited = app.edited().expect("the plugin updates the message");
+-   assert_eq!(edited.mentions(), three);
+-   assert_eq!(app.requests(), three.map(|user| Api::Profile { user }));
++   assert_eq!(edited.mentions(), [STRANGER]);
++   assert_eq!(app.requests(), []);
+ });
+ 
+ scenario!(still_asks_for_a_stranger_first_seen_among_many, |app| {
+@@ -145,3 +192,17 @@ scenario!(still_asks_for_a_stranger_first_seen_among_many, |app| {
+ scenario!(makes_mentions_of_unloaded_people_clickable, |app| {
+    assert_eq!(app.tweaks(), [Tweak::OpenUnloadedUsers]);
+ });
++
++scenario!(asks_again_after_discord_failed, |app| {
++   let request = Api::Profile { user: STRANGER };
++   app.reply(request.clone(), 500);
++   assert!(mentioning(app, 901, &[STRANGER]).mentions().is_empty());
++
++   app.reply(request.clone(), 200);
++   app.elapse(Duration::from_secs(5));
++   assert!(mentioning(app, 902, &[STRANGER]).mentions().is_empty());
++
++   assert_eq!(app.requests(), [request.clone(), request]);
++   let edited = app.edited().expect("the plugin updates the message");
++   assert_eq!(edited.mentions(), [STRANGER]);
++});
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 0c4da364..e55ab395 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -529,6 +529,15 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
+                   }) else {
+                      continue;
+                   };
++                  let Some(drawn) = MESSAGE_PLACES
++                     .into_iter()
++                     .map(|decoration| {
++                        Some((decoration, phoenix_runtime::wasm_decorate(decoration, mid)?))
++                     })
++                     .collect::<Option<Vec<_>>>()
++                  else {
++                     continue;
++                  };
+                   let mut items = if partial {
+                      Vec::new()
+                   } else {
+@@ -536,9 +545,9 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
+                         crate::js::ui::render_accessories(&engine, mid, revision)
+                      })
+                   };
+-                  for decoration in MESSAGE_PLACES {
++                  for (decoration, drawn) in drawn {
+                      items.extend(
+-                        phoenix_runtime::wasm_decorate(decoration, mid)
++                        drawn
+                            .iter()
+                            .map(|rendered| RenderedAccessory::of_message(decoration, rendered, mid)),
+                      );
+@@ -602,21 +611,22 @@ static SLOW: AtomicBool = AtomicBool::new(false);
+ 
+ /// Runs `render` on the calling render thread when the plugin engine is free,
+ /// so the first frame shows what it draws without a forced redraw. `None`
+-/// leaves it to a worker: when another thread holds the engine, or for good
+-/// once one render takes over [`INLINE_BUDGET`] (until the plugins change).
++/// leaves it to a worker: when another thread holds the engine, when it needs
++/// names from Phoenix's cache, or for good once one render takes over
++/// [`INLINE_BUDGET`] (until the plugins change).
+ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Option<T> {
+    if slow.load(Ordering::Relaxed) {
+       return None;
+    }
+    let engine = phoenix_runtime::try_engine()?;
+    let started = Instant::now();
+-   let out = render(&engine);
++   let out = crate::markup::inline(|| render(&engine));
+    drop(engine);
+    let took = started.elapsed();
+    if took > INLINE_BUDGET && !slow.swap(true, Ordering::Relaxed) {
+       log::warn!("desktop decorations: a render took {took:?}, rendering off the UI thread");
+    }
+-   Some(out)
++   out
+ }
+ 
+ /// What one inline render may cost Discord's frame before renders move to
+diff --git a/crates/runtime-desktop/src/builtins.rs b/crates/runtime-desktop/src/builtins.rs
+index 790b9fd5..9bf59130 100644
+--- a/crates/runtime-desktop/src/builtins.rs
++++ b/crates/runtime-desktop/src/builtins.rs
+@@ -111,7 +111,7 @@ const SECTION_APP: usize = 1;
+ /// Built-in ids are `-{kind}`, which this never parses as.
+ const ID: &str = "-sunbird-";
+ /// How long Discord's UI thread waits for a plugin; a slower one sends late.
+-const RUN_WAIT: Duration = Duration::from_millis(250);
++const RUN_WAIT: Duration = Duration::from_millis(30);
+ /// Executor tags: send the `String` after it, a picker already open (which
+ /// leaves the draft alone), and an error.
+ const SEND: usize = 0;
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 0270f580..bb9e4199 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -592,7 +592,10 @@ pub fn selected_tab() -> Tab {
+ 
+ pub fn select_tab(tab: Tab) {
+    if tab == Tab::Updates {
+-      crate::managed::refresh_updates();
++      off_thread::later(|| {
++         crate::managed::refresh_updates();
++         crate::settings::redraw();
++      });
+    }
+    UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab = tab;
+ }
+@@ -829,8 +832,12 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+             ui.filter_open = !ui.filter_open;
+          },
++         Action::SetToggle { module, toggle, on } => modules::switch(module, toggle, on),
++         Action::ConfirmToggle { module, toggle } => {
++            off_thread::later(move || modules::confirm_toggle(&module, &toggle));
++         },
+          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
+-         Action::ReloadAll => phoenix_runtime::reload_all(),
++         Action::ReloadAll => off_thread::later(phoenix_runtime::reload_all),
+          Action::SetAllPlugins(on) => set_all_plugins(on),
+          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
+          Action::RestartSunbird => crate::restart_through_launcher(),
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+new file mode 100644
+index 00000000..a08147a8
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -0,0 +1,78 @@
++      MutexGuard,
++   off_thread,
++   view.unavailable = phoenix_runtime::wasm_stored(&info.name, STATUS_KEY)
++      .map_or_default(|status| parse_status(&status));
++static SWITCHED: Mutex<Vec<Switched>> = Mutex::new(Vec::new());
++static NEXT: AtomicU64 = AtomicU64::new(0);
++
++struct Switched {
++   turn:   u64,
++   module: String,
++   toggle: String,
++   on:     bool,
++}
++
++fn switched() -> MutexGuard<'static, Vec<Switched>> {
++   SWITCHED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++struct Turn(u64);
++
++impl Turn {
++   fn take(module: &str, toggle: &str, on: bool) -> Self {
++      let turn = NEXT.fetch_add(1, Ordering::Relaxed);
++      switched().push(Switched {
++         turn,
++         module: module.to_owned(),
++         toggle: toggle.to_owned(),
++         on,
++      });
++      Self(turn)
++   }
++}
++
++impl Drop for Turn {
++   fn drop(&mut self) {
++      switched().retain(|switched| switched.turn != self.0);
++      crate::settings::redraw();
++   }
++}
++
++pub(super) fn stands(module: &str, toggle: &str, enabled: bool) -> bool {
++   switched()
++      .iter()
++      .rfind(|switched| switched.module == module && switched.toggle == toggle)
++      .map_or(enabled, |switched| switched.on)
++}
++
++pub(super) fn switch(module: String, toggle: String, on: bool) {
++   let turn = Turn::take(&module, &toggle, on);
++   crate::settings::redraw();
++   off_thread::later(move || {
++      let _turn = turn;
++      set_toggle(&module, &toggle, on);
++   });
++}
++
++            stands(&module.id.0, &row.id, row.enabled),
++      Turn,
++      stands,
++      switchable,
++   fn a_switch_stands_as_the_user_left_it_until_it_is_through() {
++      let first = Turn::take("m", "a", false);
++      assert!(!stands("m", "a", true));
++      assert!(stands("m", "b", true) && stands("n", "a", true));
++      let second = Turn::take("m", "a", true);
++      assert!(stands("m", "a", false), "the last press counts");
++      drop(first);
++      assert!(stands("m", "a", false));
++      drop(second);
++      assert!(!stands("m", "a", false));
++      let broken = std::panic::catch_unwind(|| {
++         let _turn = Turn::take("m", "a", true);
++         panic!("in a test");
++      });
++      assert!(broken.is_err() && !stands("m", "a", false));
++   }
++
++   #[test]
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 0ef9da0a..70bc4253 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -322,6 +322,7 @@ use phoenix_runtime::{
+       Response,
+    },
+    gateway::FrontStore,
++   off_thread,
+    permissions::{
+       Permission,
+       Permissions,
+diff --git a/crates/runtime-desktop/src/markup.rs b/crates/runtime-desktop/src/markup.rs
+index 1295cb48..c2bec10e 100644
+--- a/crates/runtime-desktop/src/markup.rs
++++ b/crates/runtime-desktop/src/markup.rs
+@@ -4,6 +4,7 @@
+ //! [`crate::gpui::wrap_with_accessories`] draws it on every frame.
+ 
+ use std::{
++   cell::Cell,
+    collections::HashSet,
+    hash::{
+       BuildHasher,
+@@ -56,6 +57,16 @@ impl Prepared {
+    }
+ }
+ 
++thread_local! {
++   static INLINE: Cell<Option<bool>> = const { Cell::new(None) };
++}
++
++pub fn inline<T>(render: impl FnOnce() -> T) -> Option<T> {
++   INLINE.set(Some(false));
++   let drawn = render();
++   (INLINE.take() == Some(false)).then_some(drawn)
++}
++
+ /// `text` parsed as markup under message `message_id`, with the names its
+ /// mentions show in the message's server. `None` for empty text.
+ pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
+@@ -63,7 +74,15 @@ pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
+       return None;
+    }
+    let markup = markup::parse(text);
+-   let names = markup::names_for(&markup, message_id, live_guild(message_id));
++   let names = if markup::names_somebody(&markup) {
++      if INLINE.get().is_some() {
++         INLINE.set(Some(true));
++         return None;
++      }
++      markup::names_for(&markup, message_id, live_guild(message_id))
++   } else {
++      Names::default()
++   };
+    Some(Arc::new(Prepared {
+       markup,
+       names,
+diff --git a/crates/runtime-desktop/src/member_header.rs b/crates/runtime-desktop/src/member_header.rs
+new file mode 100644
+index 00000000..51b90c97
+--- /dev/null
++++ b/crates/runtime-desktop/src/member_header.rs
+@@ -0,0 +1,5 @@
++         let Some(drawn) = phoenix_runtime::wasm_decorate(Decoration::MemberListHeader, guild)
++         else {
++            continue;
++         };
++         let rows = drawn
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index 62f85564..8b873283 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -118,15 +118,22 @@ impl Place {
+          Decoration::MessageContent
+          | Decoration::MessageContentMarkup
+          | Decoration::MessageHeader
++         | Decoration::MessageHeaderStart
+          | Decoration::MessageMark
+          | Decoration::TimeoutTooltip
+          | Decoration::MessageText
+          | Decoration::ServerTooltip
+-         | Decoration::MessageEdits
+-         | Decoration::MessageRow
+-         | Decoration::MessageToolbar
+-         | Decoration::MessageMedia
++         | Decoration::LinkTooltip
++         | Decoration::ReplyTooltip
++         | Decoration::ReactionPill
++         | Decoration::MessageEmbed
++         | Decoration::MessageNote
++         | Decoration::EmbedButton
++         | Decoration::VoiceCard
++         | Decoration::DeviceRow
++         | Decoration::MemberListHeader
+          | Decoration::ProfileSection
++         | Decoration::MessageEdits
+          | Decoration::ComposerCount => None,
+       }
+    }
+@@ -265,6 +272,17 @@ impl Decorations {
+                      }) else {
+                         continue;
+                      };
++                     let Some(drawn) = self
++                        .place
++                        .wasm()
++                        .iter()
++                        .map(|&(decoration, side)| {
++                           Some((phoenix_runtime::wasm_decorate(decoration, uid)?, side))
++                        })
++                        .collect::<Option<Vec<_>>>()
++                     else {
++                        continue;
++                     };
+                      let mut items = if partial {
+                         Vec::new()
+                      } else {
+@@ -272,9 +290,9 @@ impl Decorations {
+                            crate::js::ui::render_decorations(&engine, self.place, uid)
+                         })
+                      };
+-                     for &(decoration, side) in self.place.wasm() {
++                     for (drawn, side) in drawn {
+                         items.extend(
+-                           phoenix_runtime::wasm_decorate(decoration, uid)
++                           drawn
+                               .into_iter()
+                               .map(|rendered| RenderedAccessory::from_wasm(&rendered, side)),
+                         );
+@@ -320,16 +338,13 @@ impl Decorations {
+             _ => None,
+          };
+       }
+-      let queue = self.cache.write().is_ok_and(|mut map| {
++      let revision = self.cache.write().ok().and_then(|mut map| {
+          if map.contains_key(user_id) {
+-            return false;
++            return None;
+          }
+          map.insert(user_id, CacheEntry::Pending);
+-         true
+-      });
+-      if !queue {
+-         return None;
+-      }
++         map.revision(user_id)
++      })?;
+       let mut items = if self.active.load(Ordering::Relaxed) > 0 {
+          let Some(items) = render_now(&self.slow, |engine| {
+             crate::js::ui::render_decorations(engine, self.place, user_id)
+@@ -368,7 +383,7 @@ impl Decorations {
+             items.extend(wasm_items);
+             items.sort_by_key(|a| a.priority);
+             if let Ok(mut map) = self.cache.write() {
+-               map.insert(user_id, CacheEntry::Ready(items.clone()));
++               map.replace_at(user_id, revision, CacheEntry::Ready(items.clone()));
+             }
+             return (!items.is_empty()).then_some(items);
+          }
+@@ -807,9 +822,7 @@ unsafe extern "C" fn node_add_detour(
+       return row;
+    }
+    match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
+-      Ok(Some(drawn)) => {
+-         crate::headers::append_to_node(row, drawn, ICON_SIZE, crate::headers::NameRow::Member)
+-      },
++      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+       _ => row,
+    }
+ }
+@@ -831,9 +844,7 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
+       return row;
+    }
+    match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
+-      Ok(Some(drawn)) => {
+-         crate::headers::append_to_node(row, drawn, ICON_SIZE, crate::headers::NameRow::Member)
+-      },
++      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+       _ => row,
+    }
+ }
+@@ -905,7 +916,9 @@ pub fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
+       return;
+    }
+    if let Some(lines) = lines_for(user_id) {
+-      let _ = std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, Some(lead)));
++      let _ = std::panic::catch_unwind(|| {
++         gpui::with_tips(user_id, || gpui::append_pieces(row, &lines, Some(lead)))
++      });
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/quick_reply.rs b/crates/runtime-desktop/src/quick_reply.rs
+new file mode 100644
+index 00000000..14c22144
+--- /dev/null
++++ b/crates/runtime-desktop/src/quick_reply.rs
+@@ -0,0 +1,169 @@
++      Arc,
++use phoenix_runtime::{
++   off_thread,
++   store::{
++      self,
++      ChannelHolder,
++   },
++   wasm::entities::snowflake,
++};
++type Place = (Option<u64>, u64);
++
++   place: Place,
++   reply: Option<u64>,
++   edit:  Option<u64>,
++   place: (None, 0),
++   reply: None,
++   edit:  None,
++struct Stored {
++   place:    Place,
++   messages: Vec<(u64, String)>,
++   avoided:  Vec<u64>,
++}
++
++struct Kept {
++   asked:  Place,
++   stored: Option<Arc<Stored>>,
++}
++
++static KEPT: Mutex<Kept> = Mutex::new(Kept {
++   asked:  (None, 0),
++   stored: None,
++});
++
++impl Kept {
++   fn keep(&mut self, read: &Arc<Stored>) {
++      if self.asked == read.place {
++         self.stored = Some(Arc::clone(read));
++      }
++   }
++
++   fn of(&self, place: Place) -> Option<Arc<Stored>> {
++      self
++         .stored
++         .clone()
++         .filter(|stored| stored.place == place)
++   }
++}
++
++fn kept() -> MutexGuard<'static, Kept> {
++   KEPT.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn stored(
++   place: Place,
++   read: impl FnOnce() -> Option<Stored> + Send + 'static,
++) -> Option<Arc<Stored>> {
++   kept().asked = place;
++   off_thread::within(off_thread::WAIT, move || {
++      let read = Arc::new(read()?);
++      kept().keep(&read);
++      Some(read)
++   })
++   .flatten()
++   .or_else(|| kept().of(place))
++}
++
++fn read((account, channel): Place) -> Option<Stored> {
++   let database = store::database(&phoenix_runtime::state()?.files_dir()).ok()?;
++   if account.is_some() && store::account_of(&database) != account {
++      return None;
++   }
++   Some(Stored {
++      place:    (account, channel),
++      messages: store::newest_messages(&database, channel, LOADED)?,
++      avoided:  store::avoided(&database)?,
++   })
++}
++
++   let account = phoenix_runtime::current_user();
++   let place = (account, channel);
++      if at.place != place {
++            place,
++   let me = account.filter(|_| edit);
++   let stored = stored(place, move || read(place));
++   let known = stored.is_some();
++   let (stored, avoided) = stored
++      .as_ref()
++      .map_or((&[][..], &[][..]), |stored| (&*stored.messages, &*stored.avoided));
++   match step(messages, from, up, known) {
++         } else if !known || NO_PING.load(Ordering::Acquire) {
++fn step(mut messages: Vec<u64>, from: Option<u64>, up: bool, known: bool) -> Step {
++      return if known || from.is_none() {
++         Step::To(newest)
++      } else {
++         Step::Stay
++      };
++      assert_eq!(step(messages(), None, true, true), Step::To(30));
++      assert_eq!(step(messages(), None, false, true), Step::To(30));
++      assert_eq!(step(messages(), Some(30), true, true), Step::To(20));
++      assert_eq!(step(messages(), Some(10), true, true), Step::Stay);
++      assert_eq!(step(messages(), Some(10), false, true), Step::To(20));
++      assert_eq!(step(messages(), Some(30), false, true), Step::LetGo);
++      assert_eq!(step(messages(), Some(25), true, true), Step::To(30));
++      assert_eq!(step(Vec::new(), None, true, true), Step::Stay);
++   }
++
++   #[test]
++   fn a_picked_message_is_kept_while_only_the_rows_on_screen_are_known() {
++      let shown = || vec![30, 20];
++      assert_eq!(step(shown(), Some(10), true, false), Step::Stay);
++      assert_eq!(step(shown(), Some(30), true, false), Step::To(20));
++      assert_eq!(step(shown(), None, true, false), Step::To(30));
++   }
++
++   #[test]
++   fn a_late_answer_only_counts_where_the_user_still_is() {
++      let read = |place| {
++         Arc::new(Stored {
++            place,
++            messages: Vec::new(),
++            avoided:  Vec::new(),
++         })
++      };
++      let (here, there, other) = ((Some(1), 5), (Some(1), 6), (Some(2), 5));
++      let mut kept = Kept {
++         asked:  here,
++         stored: None,
++      };
++      kept.keep(&read(here));
++      assert!(kept.of(here).is_some());
++      assert!(kept.of(there).is_none() && kept.of(other).is_none());
++      kept.asked = there;
++      kept.keep(&read(there));
++      kept.keep(&read(here));
++      assert!(kept.of(there).is_some(), "the slow read of the last channel");
++      kept.asked = other;
++      kept.keep(&read(here));
++      assert!(kept.of(other).is_none(), "the slow read of the last account");
++   }
++
++   #[test]
++   fn a_slow_database_does_not_hold_a_key_up() {
++      let slow = Duration::from_millis(600);
++      let place = (Some(77), 88);
++      let answer = move || {
++         std::thread::sleep(slow);
++         Some(Stored {
++            place,
++            messages: vec![(1, String::new())],
++            avoided:  Vec::new(),
++         })
++      };
++      let begun = Instant::now();
++      let _ = answer();
++      let before = begun.elapsed();
++      let begun = Instant::now();
++      let first = stored(place, answer);
++      let after = begun.elapsed();
++      let begun = Instant::now();
++      let second = stored(place, answer);
++      let again = begun.elapsed();
++      println!("quick reply: {before:?} before, {after:?} after, {again:?} for the next key");
++      assert!(first.is_none() && second.is_none());
++      assert!(before >= slow && after < slow / 4 && again < slow / 4);
++      let until = Instant::now() + Duration::from_secs(20);
++      while kept().of(place).is_none() {
++         assert!(Instant::now() < until, "the late answer was never kept");
++         let _ = stored(place, answer);
++      }
+diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
+index 1041adcb..b28abc21 100644
+--- a/crates/runtime-desktop/src/recovery.rs
++++ b/crates/runtime-desktop/src/recovery.rs
+@@ -9,6 +9,7 @@ use std::{
+       AtomicBool,
+       Ordering,
+    },
++   time::Duration,
+ };
+ 
+ use phoenix_runtime::update::VERSION;
+@@ -20,6 +21,7 @@ use phoenix_ui_desktop::{
+ use crate::managed;
+ 
+ const TITLE: &str = "Plumecord can't start";
++const SETTLE: Duration = Duration::from_secs(6);
+ 
+ static RUNNING: AtomicBool = AtomicBool::new(false);
+ 
+@@ -83,6 +85,7 @@ fn run() {
+ /// exits. Returns only when it could not.
+ pub fn restart() -> Result<(), String> {
+    let launcher = phoenix_ui_desktop::launcher().ok_or("the Plumecord launcher is not installed")?;
++   phoenix_runtime::off_thread::settle(SETTLE);
+    phoenix_runtime::save_now();
+    spawn_after_exit(&launcher, std::process::id())
+       .map_err(|err| format!("{}: {err}", launcher.display()))?;
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index 07e87df8..baa25190 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -259,6 +259,7 @@ pub unsafe fn observe_app(app: *mut c_void) {
+       // SAFETY: the active render still owns the App while we release this count.
+       unsafe { weak.write(weak.read() - 1) };
+    } else {
++      phoenix_runtime::off_thread::mark_ui();
+       #[cfg(not(target_os = "linux"))]
+       if let Some(wake) = transport::Wake::new() {
+          let _ = WAKE.set(wake);
+diff --git a/crates/runtime-desktop/src/reply_ping.rs b/crates/runtime-desktop/src/reply_ping.rs
+new file mode 100644
+index 00000000..1e2905ef
+--- /dev/null
++++ b/crates/runtime-desktop/src/reply_ping.rs
+@@ -0,0 +1,154 @@
++      LazyLock,
++      Mutex,
++   off_thread,
++   store::{
++      self,
++      ChannelHolder,
++   },
++   wasm::entities::snowflake,
++use crate::{
++   cache::BoundedCache,
++   told::Told,
++};
++
++static LATE: Told = Told::new();
++static HOLDERS: LazyLock<Mutex<BoundedCache<ChannelHolder>>> =
++   LazyLock::new(|| Mutex::new(BoundedCache::new(256)));
++
++   fn pings(&self, shift: bool, listed: impl FnOnce() -> Option<bool>) -> bool {
++      if shift && !self.shift_inverts {
++         return false;
++      let listed = if self.listed.is_empty() {
++         Some(false)
++      } else {
++         listed()
++      };
++      listed.is_some_and(|listed| shift != (listed != self.off_for_listed))
++   fn lists(&self, message: &Json, roles: impl FnOnce(u64) -> Option<Vec<u64>>) -> Option<bool> {
++      let author = snowflake(message.get("author")?.get("id")?)?;
++      Some(
++         self.listed.contains(&author)
++            || roles(author)?
++               .iter()
++               .any(|role| self.listed.contains(role)),
++      )
++   let rules = RULES.read().unwrap_or_else(PoisonError::into_inner);
++      .then(|| rules.pings(shift, || listed(&rules, message)))
++   let noted = crate::rows::json(message).and_then(|json| serde_json::from_str(&json).ok());
++   if let Some(json) = noted {
++      return rules.lists(&json, |author| {
++         let json = json.clone();
++         in_time(move || roles(&phoenix_runtime::state()?.files_dir(), &json, author))
++      });
++   }
++   let (json, held) = in_time(move || {
++      let files = phoenix_runtime::state()?.files_dir();
++      let json = store::message(&files, message)?;
++      let author = snowflake(json.get("author")?.get("id")?)?;
++      let held = roles(&files, &json, author);
++      Some((json, held))
++   })?;
++   rules.lists(&json, |_| held)
++}
++
++fn in_time<T: Send + 'static>(read: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
++   off_thread::within(off_thread::WAIT, read).unwrap_or_else(|| {
++      if LATE.first(0) {
++         log::warn!("reply ping: the database was too slow, that reply pings nobody");
++      }
++      None
++   })
++   let database = store::database(files).ok()?;
++   let guild = match message.get("guild_id").and_then(snowflake) {
++      Some(guild) => guild,
++      None => {
++         match holder(&database, snowflake(message.get("channel_id")?)?)? {
++            ChannelHolder::Dm => return Some(Vec::new()),
++            ChannelHolder::Guild(guild) => guild,
++         }
++      },
++   };
++      &database,
++   held(rows.first("v")?.text()?)
++}
++
++fn holder(database: &Path, channel: u64) -> Option<ChannelHolder> {
++   let holders = || HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
++   let known = holders().get(channel).copied();
++   known.or_else(|| {
++      let holder = store::channel_holder_in(database, channel)?;
++      holders().insert(channel, holder);
++      Some(holder)
++   })
++}
++
++fn held(member: &str) -> Option<Vec<u64>> {
++   let member = serde_json::from_str::<Json>(member).ok()?;
++   member
++      .get("roles")?
++      .as_array()?
++      .iter()
++      .map(snowflake)
++      .collect()
++      let pings = |shift, listed: bool| rules.pings(shift, || Some(listed));
++      assert!(rules.pings(false, || Some(false)));
++      assert!(!rules.pings(false, || Some(true)));
++      let pings = |shift, listed: bool| rules.pings(shift, || Some(listed));
++      assert_eq!(rules.lists(&message("7"), |_| None), Some(true));
++      assert_eq!(
++         rules.lists(&message("8"), |author| Some(vec![author, 90])),
++         Some(true)
++      );
++      assert_eq!(rules.lists(&message("8"), |_| Some(vec![91])), Some(false));
++      assert_eq!(rules.lists(&message("8"), |_| None), None);
++      assert_eq!(rules.lists(&serde_json::json!({}), |_| Some(vec![90])), None);
++   }
++
++   #[test]
++   fn a_member_without_readable_roles_is_unknown() {
++      assert_eq!(held(r#"{"roles":["90",91]}"#), Some(vec![90, 91]));
++      assert_eq!(held(r#"{"roles":[]}"#), Some(Vec::new()));
++      for unknown in ["", "{}", r#"{"roles":null}"#, r#"{"roles":["x"]}"#] {
++         assert_eq!(held(unknown), None, "{unknown}");
++      }
++   }
++
++   #[test]
++   fn nobody_is_pinged_while_it_is_unknown_who_they_are() {
++      let ways = [ReplyPing::OffForListed, ReplyPing::ShiftInverts];
++      for more in 0..1 << ways.len() {
++         let mut held = vec![ReplyPing::Off, ReplyPing::Listed(7)];
++         held.extend((0..ways.len()).filter(|way| more & 1 << way != 0).map(|way| ways[way]));
++         for shift in [false, true] {
++            assert!(!rules(&held).pings(shift, || None), "{more} {shift}");
++         }
++      }
++      let nobody_listed = rules(&[ReplyPing::Off, ReplyPing::OffForListed]);
++      assert!(nobody_listed.pings(false, || None), "there is nothing to ask");
++      let off = rules(&[ReplyPing::Off, ReplyPing::Listed(7)]);
++      assert!(!off.pings(true, || unreachable!("Shift alone answers it")));
++   }
++
++   #[test]
++   fn a_slow_database_does_not_hold_a_reply_up() {
++      use std::time::{
++         Duration,
++         Instant,
++      };
++
++      let slow = Duration::from_millis(600);
++      let rules = rules(&[ReplyPing::Off, ReplyPing::OffForListed, ReplyPing::Listed(90)]);
++      let roles = move || {
++         std::thread::sleep(slow);
++         Some(vec![90])
++      };
++      let begun = Instant::now();
++      let _ = roles();
++      let before = begun.elapsed();
++      let message = serde_json::json!({ "author": { "id": "8" } });
++      let begun = Instant::now();
++      let pings = rules.pings(false, || rules.lists(&message, |_| in_time(roles)));
++      let after = begun.elapsed();
++      println!("reply ping: {before:?} before, {after:?} after");
++      assert!(!pings, "it is not known yet that they are listed");
++      assert!(before >= slow && after < slow / 4);
+diff --git a/crates/runtime-desktop/src/search_commands.rs b/crates/runtime-desktop/src/search_commands.rs
+new file mode 100644
+index 00000000..c8835576
+--- /dev/null
++++ b/crates/runtime-desktop/src/search_commands.rs
+@@ -0,0 +1,141 @@
++      LazyLock,
++use phoenix_runtime::{
++   off_thread,
++   store::{
++      self,
++      ChannelHolder,
++   },
++};
++   cache::BoundedCache,
++   composer,
++   me:      Option<u64>,
++   place:   Option<Place>,
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Place {
++   server:   Option<u64>,
++   threaded: bool,
++}
++
++impl Place {
++   const UNKNOWN: Self = Self {
++      server:   None,
++      threaded: false,
++   };
++
++   fn of(holder: ChannelHolder, kind: u16) -> Self {
++      let server = match holder {
++         ChannelHolder::Dm => None,
++         ChannelHolder::Guild(server) => Some(server),
++      };
++      Self {
++         server,
++         threaded: server.is_some() && THREADED.contains(&kind),
++      }
++   }
++}
++
++const MOST_PLACES: usize = 256;
++static PLACES: LazyLock<Mutex<BoundedCache<Place>>> =
++   LazyLock::new(|| Mutex::new(BoundedCache::new(MOST_PLACES)));
++
++   let offered = offered_now(message, channel, json, phoenix_runtime::current_user());
++   let rows = (0_u64..)
++      .zip(COMMANDS)
++      .zip(offered)
++      .filter_map(|((at, (_, label)), offered)| offered.then_some((at, label)))
++      .collect::<Vec<_>>();
++fn offered_now(
++   message: u64,
++   channel: u64,
++   json: &str,
++   me: Option<u64>,
++) -> [bool; COMMANDS.len()] {
++   let known = lock(&OPEN)
++      .filter(|open| open.message == message && open.me == me)
++      .map(|open| (open.offered, open.place.is_some()));
++   match known {
++      Some((offered, placed)) if placed || lock(&PLACES).get(channel).is_none() => offered,
++      _ => {
++         let new = look_up(message, channel, json, me);
++         let offered = new.offered;
++         *lock(&OPEN) = Some(new);
++         offered
++      },
++   }
++}
++
++fn look_up(message: u64, channel: u64, json: &str, me: Option<u64>) -> Open {
++   let place = place(channel);
++   let threaded = place.is_some_and(|place| place.threaded);
++      me,
++      place,
++      offered: offered(json, channel, me, threaded)
++fn place(channel: u64) -> Option<Place> {
++   let known = lock(&PLACES).get(channel).copied();
++   known.or_else(|| off_thread::within(off_thread::WAIT, move || read_place(channel)))
++}
++
++fn read_place(channel: u64) -> Place {
++   let place = phoenix_runtime::state()
++      .and_then(|state| store::channel_place(&state.files_dir(), channel))
++      .map(|(holder, kind)| Place::of(holder, kind));
++   if let Some(place) = place {
++      lock(&PLACES).insert(channel, place);
++   }
++   place.unwrap_or(Place::UNKNOWN)
++}
++
++   let open = look_up(message, channel, json, phoenix_runtime::current_user());
++      let Some((message, channel, place)) = lock(&OPEN)
++         .map(|open| (open.message, open.channel, open.place))
++      if let Some(place) = place {
++         go(place, channel, message);
++         return;
++      }
++      let seen = seen();
++      let asked = off_thread::run(move || {
++         let place = read_place(channel);
++         if !waits(message, item, Instant::now()) {
++            return;
++         }
++         if self::seen() == seen {
++            go(place, channel, message);
++         } else {
++            log::info!("search menu: {item} did not run, the user went on before its place was read");
++            let _ = take(message, Instant::now());
++         }
++      });
++      if !asked {
++         log::warn!("search menu: {item} did not run, Discord's cache is too slow");
++fn seen() -> (Option<u64>, Option<u64>) {
++   (
++      phoenix_runtime::current_user(),
++      composer::input::drawn_channel(),
++   )
++}
++
++fn go(place: Place, channel: u64, message: u64) {
++   if !jump_links::go(&jump_links::link(place.server, channel, message)) {
++      let _ = take(message, Instant::now());
++   }
++}
++
++fn waits(message: u64, item: &str, now: Instant) -> bool {
++   lock(&WAITING)
++      .as_ref()
++      .is_some_and(|waiting| {
++         waiting.message == message && waiting.item == item && now < waiting.until
++      })
++}
++
++      assert!(waits(1, "edit", now));
++      assert!(!waits(1, "reply", now) && !waits(2, "edit", now) && !waits(1, "edit", now + WAIT));
++      assert!(!wants(1) && !waits(1, "edit", now));
++   }
++
++   #[test]
++   fn only_text_channels_of_a_server_start_threads() {
++      let place = Place::of(ChannelHolder::Guild(7), 0);
++      assert_eq!((place.server, place.threaded), (Some(7), true));
++      assert!(!Place::of(ChannelHolder::Guild(7), 11).threaded);
++      assert_eq!(Place::of(ChannelHolder::Dm, 0), Place::UNKNOWN);
+diff --git a/crates/runtime-desktop/src/server_tooltip.rs b/crates/runtime-desktop/src/server_tooltip.rs
+index 638c4bae..1fa95321 100644
+--- a/crates/runtime-desktop/src/server_tooltip.rs
++++ b/crates/runtime-desktop/src/server_tooltip.rs
+@@ -324,10 +324,15 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
+          let Some(seen) = CACHE.read().ok().and_then(|cache| cache.revision(guild)) else {
+             continue;
+          };
++         let Some(drawn) =
++            phoenix_runtime::wasm_decorate(phoenix_runtime::Decoration::ServerTooltip, guild)
++         else {
++            continue;
++         };
+          let mut rows = phoenix_runtime::engine()
+             .map_or_default(|engine| crate::js::ui::render_server_tooltip(&engine, guild));
+          rows.extend(
+-            phoenix_runtime::wasm_decorate(phoenix_runtime::Decoration::ServerTooltip, guild)
++            drawn
+                .into_iter()
+                .map(|rendered| rendered.pieces.iter().map(RenderedAccessory::piece_of).collect()),
+          );
+diff --git a/crates/runtime-desktop/src/sticker.rs b/crates/runtime-desktop/src/sticker.rs
+index 849f058f..d4fc3636 100644
+--- a/crates/runtime-desktop/src/sticker.rs
++++ b/crates/runtime-desktop/src/sticker.rs
+@@ -140,8 +140,9 @@ extern "C" fn send(
+             return false;
+          };
+          phoenix_runtime::wasm_sticker_pick(id, Some(channel))
+-            || phoenix_runtime::engine()
+-               .is_some_and(|engine| crate::js::ui::pick_sticker(&engine, id, channel))
++            || JS.load(Ordering::Acquire)
++               && phoenix_runtime::engine()
++                  .is_some_and(|engine| crate::js::ui::pick_sticker(&engine, id, channel))
+       })
+       .unwrap_or(false);
+    if taken {
+diff --git a/crates/runtime/src/account.rs b/crates/runtime/src/account.rs
+index 2d691295..bd6b044e 100644
+--- a/crates/runtime/src/account.rs
++++ b/crates/runtime/src/account.rs
+@@ -173,7 +173,8 @@ pub fn current_user() -> Option<u64> {
+       });
+       return Some(user);
+    }
+-   let stored = crate::store::current_user(&crate::state()?.files_dir());
++   let files = crate::state()?.files_dir();
++   let stored = crate::off_thread::read(move || crate::store::current_user(&files)).flatten();
+    if stored.is_none() {
+       miss();
+    }
+diff --git a/crates/runtime/src/clock.rs b/crates/runtime/src/clock.rs
+new file mode 100644
+index 00000000..e13a7bae
+--- /dev/null
++++ b/crates/runtime/src/clock.rs
+@@ -0,0 +1,4 @@
++      None => {
++         crate::off_thread::read(move || learn(account, None))
++            .unwrap_or_else(|| habits_of(&[], os_language(), hour12))
++      },
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index bbe6a575..a68894c2 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -31,6 +31,8 @@ use std::{
+    path::Path,
+    sync::{
+       Arc,
++      Mutex,
++      PoisonError,
+       atomic::{
+          AtomicBool,
+          AtomicU64,
+@@ -185,6 +187,33 @@ const PLATFORM: &str = if cfg!(target_os = "android") {
+    "linux"
+ };
+ 
++static TURN: AtomicU64 = AtomicU64::new(0);
++static SAVED: Mutex<u64> = Mutex::new(0);
++
++#[must_use]
++pub struct ToSave {
++   turn: u64,
++   json: Vec<u8>,
++}
++
++impl ToSave {
++   pub fn save(self) {
++      let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
++      if self.turn < *saved || crate::choices_frozen() {
++         return;
++      }
++      *saved = self.turn;
++      let path = state().choices_path();
++      if let Err(err) = crate::atomic_file::write_if_changed(&path, &self.json) {
++         log::error!("{}: {err}", path.display());
++      }
++   }
++}
++
++pub fn wait_for_save() {
++   drop(SAVED.lock().unwrap_or_else(PoisonError::into_inner));
++}
++
+ pub struct Engine {
+    events:  &'static GatewayRegistry,
+    warm:    Option<Warm>,
+@@ -829,7 +858,6 @@ impl Engine {
+       } else {
+          self.unload(name);
+       }
+-      self.save_choices();
+       Ok(())
+    }
+ 
+@@ -936,14 +964,21 @@ impl Engine {
+    }
+ 
+    pub fn save_choices(&self) {
++      if let Some(choices) = self.choices() {
++         choices.save();
++      }
++   }
++
+    pub fn all_loaded(&mut self) {
+       self.saved = Default::default();
+    }
+ 
++   #[must_use]
++   pub fn choices(&self) -> Option<ToSave> {
+       // Safe mode's plugins are off only for this start; saving now would
+       // make that permanent.
+       if crate::safe_mode() || crate::choices_frozen() {
+-         return;
++         return None;
+       }
+       let host = crate::wasm::host();
+       let waits = |name: &&String| {
+@@ -999,13 +1034,15 @@ impl Engine {
+       } else {
+          encode(&self.chosen)
+       };
+-      let path = state().choices_path();
+-      let write = || -> std::io::Result<()> {
+-         crate::atomic_file::write_if_changed(&path, &json?)
+-      };
+-      if let Err(err) = write() {
+-         log::error!("{}: {err}", path.display());
+-      }
++      json
++         .inspect_err(|err| log::error!("plugin choices: {err}"))
++         .ok()
++         .map(|json| {
++            ToSave {
++               turn: TURN.fetch_add(1, Ordering::AcqRel) + 1,
++               json,
++            }
++         })
+    }
+ 
+    /// The result as JSON when it has a JSON form, else as `String(result)`.
+diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
+index decb962d..514985c2 100644
+--- a/crates/runtime/src/js/settings.rs
++++ b/crates/runtime/src/js/settings.rs
+@@ -44,26 +44,27 @@ impl<'js> IntoJs<'js> for Control {
+ }
+ 
+ impl Engine {
+-   pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) {
+-      let saved = self.with(|ctx| {
++   pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) -> bool {
++      self.with(|ctx| {
+          let Some(registry) = ctx.userdata::<Registry<'_>>() else {
+             return false;
+          };
+          let change = {
+             let defined = registry.defined.borrow();
+-            let Some(definition) = defined
++            let definition = defined
+                .get(plugin)
+-               .and_then(|list| list.iter().find(|d| d.key == key))
+-            else {
+-               return false;
++               .and_then(|list| list.iter().find(|d| d.key == key));
++            let accepted = match definition {
++               Some(definition) => definition.kind.accept(value),
++               None => Some(value),
+             };
+-            let Some(value) = definition.kind.accept(value) else {
++            let Some(value) = accepted else {
+                return false;
+             };
+-            let change = definition
+-               .on_change
+-               .clone()
+-               .map(|callback| (callback, definition.kind.current(Some(&value))));
++            let change = definition.and_then(|definition| {
++               let callback = definition.on_change.clone()?;
++               Some((callback, definition.kind.current(Some(&value))))
++            });
+             registry
+                .chosen
+                .borrow_mut()
+@@ -79,10 +80,7 @@ impl Engine {
+             log::error!("[{plugin}] {key} onChange: {err}");
+          }
+          true
+-      });
+-      if saved {
+-         self.save_choices();
+-      }
++      })
+    }
+ 
+    pub fn press(&self, plugin: &str, key: &str) {
+@@ -419,7 +417,7 @@ mod tests {
+ 
+    #[test]
+    fn validates_settings_before_changing_the_page_or_saving() {
+-      let engine = Engine::new(&phoenix_sigs::registry::GatewayRegistry::default()).unwrap();
++      let engine = crate::js::tests::started_engine();
+       engine.with(|ctx| {
+          let verify = ctx.eval::<Function<'_>, _>(r##"settings => {
+             function rejects(f) {
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index ccb7b2fa..734145b6 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -271,12 +271,17 @@ pub fn safe_mode() -> bool {
+ static CHOICES_FROZEN: AtomicBool = AtomicBool::new(false);
+ 
+ pub fn save_now() {
+-   save_choices();
++   let choices = plugin_table().and_then(|engine| engine.choices());
++   if let Some(choices) = choices {
++      choices.save();
++   }
+ }
+ 
+ pub fn freeze_choices() {
+-   let _saving = plugin_table();
++   let saving = plugin_table();
+    CHOICES_FROZEN.store(true, Ordering::Release);
++   drop(saving);
++   js::wait_for_save();
+ }
+ 
+ pub fn thaw_choices() {
+@@ -783,9 +788,10 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
+ }
+ 
+ /// What every wasm decorator at `decoration` draws for `id`, by priority.
+-/// Blocks on each plugin, so call it off Discord's UI threads.
++/// Blocks on each plugin, so call it off Discord's UI threads. `None` when one
++/// stayed busy, which redecorates `id` once that plugin is free.
+ #[must_use]
+-pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
++pub fn wasm_decorate(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+    wasm::decorations::render(decoration, id)
+ }
+ 
+@@ -990,9 +996,7 @@ pub fn set_remote_shell_flag(enabled: bool) {
+ pub fn set_remote_shell_enabled(enabled: bool) {
+    remote::set_saved(enabled);
+    remote::set_enabled(enabled);
+-   if let Some(engine) = plugin_table() {
+-      engine.save_choices();
+-   }
++   save_choices();
+ }
+ 
+ /// Runs `code` in the plugin runtime's global scope, logs it, and returns its
+@@ -1036,12 +1040,12 @@ pub enum ToggleError {
+ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
+    if let Some(host) = wasm_owner(name) {
+       host.set_enabled(name, enabled)?;
+-      save_choices();
+    } else {
+       plugin_table()
+          .ok_or(ToggleError::Missing)?
+          .set_enabled(name, enabled)?;
+    }
++   save_choices();
+    needs_restart(name);
+    plugins_changed();
+    Ok(())
+@@ -1066,8 +1070,9 @@ pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
+       save_choices();
+       return;
+    }
+-   if let Some(engine) = engine() {
+-      engine.set_setting(plugin, key, value);
++   let changed = engine().is_some_and(|engine| engine.set_setting(plugin, key, value));
++   if changed {
++      save_choices();
+    }
+ }
+ 
+@@ -1141,6 +1146,11 @@ pub fn offer_pending_restart() {
+    });
+ }
+ 
++#[must_use]
++pub fn wasm_stored(plugin: &str, key: &str) -> Option<String> {
++   wasm::host()?.stored(plugin, key)
++}
++
+ /// Runs a button setting's `onPress`.
+ pub fn press(plugin: &str, key: &str) {
+    if let Some(host) = wasm_owner(plugin) {
+@@ -1153,9 +1163,14 @@ pub fn press(plugin: &str, key: &str) {
+ }
+ 
+ fn save_choices() {
+-   if let Some(engine) = plugin_table() {
+-      engine.save_choices();
++   static WAITS: AtomicBool = AtomicBool::new(false);
++
++   if !off_thread::on_ui() {
++      save_now();
++   } else if !WAITS.swap(true, Ordering::AcqRel) {
+       let save = || {
++         WAITS.store(false, Ordering::Release);
++         save_now();
+       };
+       if let Err(err) = std::thread::Builder::new()
+          .name("sunbird-save".to_owned())
+diff --git a/crates/runtime/src/markup.rs b/crates/runtime/src/markup.rs
+index 12012edb..99808b13 100644
+--- a/crates/runtime/src/markup.rs
++++ b/crates/runtime/src/markup.rs
+@@ -1227,16 +1227,21 @@ pub enum Server {
+    In(u64),
+ }
+ 
+-/// The names `markup` shows under message `id` in `server`.
+ #[must_use]
+-pub fn names_for(markup: &Markup, id: u64, server: Server) -> Names {
+-   let mentions = markup.mentions();
+-   if !mentions
++pub fn names_somebody(markup: &Markup) -> bool {
++   markup
++      .mentions()
+       .iter()
+       .any(|mention| matches!(mention, Mention::User(_) | Mention::Channel(_) | Mention::Role(_)))
+-   {
++}
++
++/// The names `markup` shows under message `id` in `server`.
++#[must_use]
++pub fn names_for(markup: &Markup, id: u64, server: Server) -> Names {
++   if !names_somebody(markup) {
+       return Names::default();
+    }
++   let mentions = markup.mentions();
+    let Some(database) = crate::state().and_then(|state| store::database(&state.files_dir()).ok())
+    else {
+       return Names::default();
+diff --git a/crates/runtime/src/off_thread.rs b/crates/runtime/src/off_thread.rs
+new file mode 100644
+index 00000000..5a277d83
+--- /dev/null
++++ b/crates/runtime/src/off_thread.rs
+@@ -0,0 +1,223 @@
++use std::{
++   sync::{
++      Arc,
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         AtomicUsize,
++         Ordering,
++      },
++      mpsc,
++   },
++   thread::{
++      self,
++      ThreadId,
++   },
++   time::Duration,
++};
++
++use crate::guard::contained;
++
++pub const WAIT: Duration = Duration::from_millis(15);
++const MOST: usize = 4;
++const CHANGER: &str = "sunbird-changes";
++
++type Job = Box<dyn FnOnce() + Send>;
++
++static UI: OnceLock<ThreadId> = OnceLock::new();
++static READS: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
++static CHANGES: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
++static OVERDUE: AtomicUsize = AtomicUsize::new(0);
++
++pub fn mark_ui() {
++   let _ = UI.set(thread::current().id());
++}
++
++#[must_use]
++pub fn on_ui() -> bool {
++   UI.get().is_some_and(|ui| *ui == thread::current().id())
++}
++
++fn serve(name: &'static str, jobs: mpsc::Receiver<Job>) -> bool {
++   thread::Builder::new()
++      .name(name.to_owned())
++      .spawn(move || {
++         for job in jobs {
++            if let Err(message) = contained(job) {
++               log::error!("{name}: a job panicked: {message}");
++            }
++         }
++      })
++      .inspect_err(|err| log::warn!("{name}: no thread: {err}"))
++      .is_ok()
++}
++
++pub fn run(read: impl FnOnce() + Send + 'static) -> bool {
++   READS
++      .get_or_init(|| {
++         let (sender, jobs) = mpsc::sync_channel(MOST);
++         serve("sunbird-ui-reads", jobs).then_some(sender)
++      })
++      .as_ref()
++      .is_some_and(|reads| reads.try_send(Box::new(read)).is_ok())
++}
++
++struct Ended(Arc<AtomicBool>);
++
++impl Drop for Ended {
++   fn drop(&mut self) {
++      if self.0.swap(true, Ordering::AcqRel) {
++         OVERDUE.fetch_sub(1, Ordering::AcqRel);
++      }
++   }
++}
++
++pub fn within<T: Send + 'static>(
++   limit: Duration,
++   read: impl FnOnce() -> T + Send + 'static,
++) -> Option<T> {
++   if OVERDUE.load(Ordering::Acquire) > 0 {
++      return None;
++   }
++   let (answer, answered) = mpsc::sync_channel(1);
++   let ended = Arc::new(AtomicBool::new(false));
++   let theirs = Ended(Arc::clone(&ended));
++   let asked = run(move || {
++      let _ended = theirs;
++      let _ = answer.send(read());
++   });
++   if !asked {
++      return None;
++   }
++   if let Ok(found) = answered.recv_timeout(limit) {
++      return Some(found);
++   }
++   OVERDUE.fetch_add(1, Ordering::AcqRel);
++   drop(Ended(ended));
++   answered.try_recv().ok()
++}
++
++pub fn read<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> Option<T> {
++   if on_ui() {
++      within(WAIT, read)
++   } else {
++      Some(read())
++   }
++}
++
++pub fn later(change: impl FnOnce() + Send + 'static) {
++   let changes = CHANGES.get_or_init(|| {
++      let (sender, jobs) = mpsc::channel();
++      serve(CHANGER, jobs).then_some(sender)
++   });
++   let change: Job = Box::new(change);
++   let left = match changes {
++      Some(changes) => changes.send(change).err().map(|err| err.0),
++      None => Some(change),
++   };
++   if let Some(change) = left {
++      change();
++   }
++}
++
++pub fn settle(limit: Duration) {
++   if CHANGES.get().is_none() || thread::current().name() == Some(CHANGER) {
++      return;
++   }
++   let (done, all) = mpsc::sync_channel(1);
++   later(move || {
++      let _ = done.send(());
++   });
++   if all.recv_timeout(limit).is_err() {
++      log::warn!("restart: a change of the settings is still being made");
++   }
++}
++
++#[cfg(test)]
++pub mod tests {
++   use std::{
++      sync::{
++         Mutex,
++         MutexGuard,
++         PoisonError,
++      },
++      time::Instant,
++   };
++
++   use super::*;
++
++   const LONG: Duration = Duration::from_secs(20);
++
++   pub fn alone() -> MutexGuard<'static, ()> {
++      static ALONE: Mutex<()> = Mutex::new(());
++      let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
++      idle();
++      alone
++   }
++
++   fn idle() {
++      let until = Instant::now() + LONG;
++      while OVERDUE.load(Ordering::Acquire) > 0 {
++         assert!(Instant::now() < until, "a read stays overdue");
++         thread::yield_now();
++      }
++   }
++
++   #[test]
++   fn a_slow_read_holds_nobody_up_and_the_next_does_not_wait_at_all() {
++      let _alone = alone();
++      assert_eq!(within(LONG, || 1), Some(1));
++      assert_eq!(within(LONG, || -> u8 { panic!("in a test") }), None);
++      idle();
++      assert_eq!(within(LONG, || 2), Some(2), "the thread is still there");
++
++      let (go, wait) = mpsc::channel::<()>();
++      let (kept, late) = mpsc::channel();
++      let slow = within(WAIT, move || {
++         let _ = wait.recv();
++         let _ = kept.send(3);
++      });
++      assert_eq!(slow, None);
++      assert_eq!(within(LONG, || 4), None, "it would wait behind the slow one");
++      assert!((0..4 * MOST).any(|_| !run(|| {})), "the queue has an end");
++      go.send(()).expect("the read waits");
++      assert_eq!(late.recv_timeout(LONG), Ok(3));
++      idle();
++      let until = Instant::now() + LONG;
++      while within(LONG, || 5) != Some(5) {
++         assert!(Instant::now() < until, "the queue stays full");
++      }
++   }
++
++   #[test]
++   fn changes_come_in_order_and_a_restart_waits_for_them() {
++      let made = Arc::new(Mutex::new(Vec::new()));
++      let (go, held) = mpsc::channel::<()>();
++      later(move || {
++         let _ = held.recv_timeout(LONG);
++      });
++      for change in 0..3 {
++         let made = Arc::clone(&made);
++         later(move || {
++            thread::sleep(Duration::from_millis(100));
++            made.lock().unwrap().push(change);
++         });
++      }
++      later(|| panic!("in a test"));
++      assert!(made.lock().unwrap().is_empty(), "asking waited for the changes");
++      drop(go);
++      settle(LONG);
++      assert_eq!(*made.lock().unwrap(), [0, 1, 2]);
++      let restarted = Arc::new(AtomicBool::new(false));
++      let theirs = Arc::clone(&restarted);
++      later(move || {
++         settle(2 * LONG);
++         theirs.store(true, Ordering::Release);
++      });
++      settle(LONG);
++      assert!(
++         restarted.load(Ordering::Acquire),
++         "a change that restarts waits for itself"
++      );
++   }
++}
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index 49de39ba..67afd773 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -49,6 +49,7 @@ use serde::{
+ use crate::{
+    Platform,
+    account::FrontAccount,
++   off_thread,
+ };
+ 
+ /// Keeps a careless `select *` from copying a whole message table into JS.
+@@ -129,6 +130,8 @@ pub enum StoreError {
+    NotStarted,
+    #[error("several accounts are signed in and Discord names none in front")]
+    Ambiguous,
++   #[error("Discord's cache took too long to answer")]
++   Slow,
+    #[error(transparent)]
+    Backend(Box<dyn std::error::Error + Send + Sync>),
+ }
+@@ -373,15 +376,20 @@ pub fn channel_guild(files: &Path, channel: u64) -> Option<u64> {
+ /// `channel`'s type as Discord numbers it, from the channel Phoenix keeps.
+ #[must_use]
+ pub fn channel_type(files: &Path, channel: u64) -> Option<u16> {
++   channel_place(files, channel).map(|(_, kind)| kind)
++}
++
++#[must_use]
++pub fn channel_place(files: &Path, channel: u64) -> Option<(ChannelHolder, u16)> {
+    #[derive(serde::Deserialize)]
+    struct Channel {
+       #[serde(rename = "type")]
+       kind: u16,
+    }
+    let rows = channel_row(&database(files).ok()?, channel)?;
+-   serde_json::from_str::<Channel>(rows.first("v")?.text()?)
+-      .ok()
+-      .map(|channel| channel.kind)
++   let holder = holder_of_key(rows.first("k")?.text()?, channel)?;
++   let kept = serde_json::from_str::<Channel>(rows.first("v")?.text()?).ok()?;
++   Some((holder, kept.kind))
+ }
+ 
+ /// Message `id`, from the `<channel>:<message>` key Phoenix keeps it under.
+@@ -500,9 +508,21 @@ fn first_colors(found: Rows) -> HashMap<u64, u32> {
+ }
+ 
+ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+-   crate::platform()
+-      .ok_or(StoreError::NotStarted)?
+-      .query(database, sql, args)
++   let platform = crate::platform().ok_or(StoreError::NotStarted)?;
++   in_time(database, sql, args, |database, sql, args| {
++      platform.query(database, sql, args)
++   })
++}
++
++fn in_time(
++   database: &Path,
++   sql: &str,
++   args: &[String],
++   query: impl FnOnce(&Path, &str, &[String]) -> Result<Rows, StoreError> + Send + 'static,
++) -> Result<Rows, StoreError> {
++   let (database, sql, args) = (database.to_owned(), sql.to_owned(), args.to_vec());
++   off_thread::read(move || query(&database, &sql, &args))
++      .unwrap_or(Err(StoreError::Slow))
+ }
+ 
+ /// Runs a single statement against a read-only view of Phoenix's cache.
+@@ -520,7 +540,7 @@ pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, Store
+    #[cfg(not(unix))]
+    {
+       let mut conn = Connection::open_with_flags(database, flags)?;
+-      let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
++      let _ = conn.busy_timeout(patience(thread::current().name()));
+       confine(&mut conn, Instant::now() + TIME_LIMIT)?;
+       execute(&conn, sql, args)
+    }
+@@ -552,6 +572,16 @@ const fn reads(asked: AuthContext<'_>) -> Authorization {
+    }
+ }
+ 
++#[cfg(all(feature = "sqlite", not(unix)))]
++fn patience(thread: Option<&str>) -> Duration {
++   match thread {
++      Some(name) if name.starts_with("sunbird") && name != "sunbird-wasm-exec" => {
++         Duration::from_secs(3)
++      },
++      _ => Duration::from_millis(20),
++   }
++}
++
+ #[cfg(feature = "sqlite")]
+ fn execute(conn: &Connection, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+@@ -607,6 +637,41 @@ impl From<rusqlite::Error> for StoreError {
+ mod tests {
+    use super::*;
+ 
++   #[cfg(all(feature = "sqlite", not(unix)))]
++   #[test]
++   fn only_a_worker_waits_long_for_a_locked_cache() {
++      let long = Duration::from_secs(1);
++      assert!(patience(Some("sunbird-wasm-io")) > long);
++      for hurried in [None, Some("main"), Some("sunbird-wasm-exec")] {
++         assert!(patience(hurried) < long, "{hurried:?}");
++      }
++   }
++
++   #[test]
++   fn a_slow_cache_holds_a_worker_up_but_not_the_window() {
++      let _alone = off_thread::tests::alone();
++      let slow = Duration::from_millis(600);
++      let ask = || {
++         let begun = Instant::now();
++         let found = in_time(Path::new("cache"), "SELECT ?", &["1".to_owned()], move |_, _, args| {
++            thread::sleep(slow);
++            Ok(Rows {
++               columns: args.to_vec(),
++               rows:    Vec::new(),
++            })
++         });
++         (found, begun.elapsed())
++      };
++      let (found, before) = ask();
++      assert_eq!(found.unwrap().columns, ["1"]);
++      off_thread::mark_ui();
++      let (first, after) = ask();
++      let (second, again) = ask();
++      println!("a query: {before:?} before, {after:?} after, {again:?} for the next one");
++      assert!(matches!(first, Err(StoreError::Slow)) && matches!(second, Err(StoreError::Slow)));
++      assert!(before >= slow && after < slow / 4 && again < slow / 4);
++   }
++
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_query_only_reads_the_cache() {
+diff --git a/crates/runtime/src/wasm/actions.rs b/crates/runtime/src/wasm/actions.rs
+index e2e7509a..a0500b47 100644
+--- a/crates/runtime/src/wasm/actions.rs
++++ b/crates/runtime/src/wasm/actions.rs
+@@ -777,7 +777,7 @@ pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
+    let (Some((session, tag)), Some(target)) = (registered(id), to_wit(target)) else {
+       return;
+    };
+-   session.run(Box::new(move |accessor, instance| {
++   session.run("menu press", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+          let Some(handler) = instance.menu.as_ref() else {
+             return Ok(());
+@@ -805,7 +805,7 @@ pub fn media_press(id: u64, message: &str) {
+ 
+ fn run_message_action(session: &Arc<Session>, tag: u32, child: Option<u32>, message: &str) {
+    let lease = lease_of(message);
+-   session.run(Box::new(move |accessor, instance| {
++   session.run("message press", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+          let Some(handler) = instance.ui.as_ref() else {
+             return Ok(());
+@@ -837,7 +837,7 @@ pub fn gif_press(id: u64, gif: PickedGif) {
+       width:  gif.width,
+       height: gif.height,
+    };
+-   session.run(Box::new(move |accessor, instance| {
++   session.run("gif press", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+          match instance.gif.as_ref() {
+             Some(handler) => handler.call_on_gif_action(accessor, tag, gif).await,
+diff --git a/crates/runtime/src/wasm/commands.rs b/crates/runtime/src/wasm/commands.rs
+index d79903e9..e68dae39 100644
+--- a/crates/runtime/src/wasm/commands.rs
++++ b/crates/runtime/src/wasm/commands.rs
+@@ -479,7 +479,7 @@ pub fn run(name: &str, input: Input<'_>, channel: Option<u64>) -> Option<Command
+    };
+    let place = place(channel);
+    let (tx, rx) = mpsc::sync_channel(1);
+-   session.run(Box::new(move |accessor, instance| {
++   session.run("command", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+          let result = match run {
+             Run::Invoked(invocation) => {
+@@ -587,7 +587,7 @@ pub fn suggest(
+    let place = place(channel);
+    let parameter = parameter.to_owned();
+    let (tx, rx) = mpsc::sync_channel(1);
+-   session.run(Box::new(move |accessor, instance| {
++   session.run("command suggestions", Box::new(move |accessor, instance| {
+       Box::pin(async move {
+          let result = match (&instance.option_hints, &instance.suggestions) {
+             (Some(handler), _) => {
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index 70cf233f..f96e56b0 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -2,14 +2,17 @@
+ //! channels and server tooltips, asked for per item by the platforms'
+ //! drawing workers.
+ 
+-use std::sync::{
+-   Mutex,
+-   Weak,
+-   atomic::{
+-      AtomicU64,
+-      AtomicUsize,
+-      Ordering,
++use std::{
++   sync::{
++      Mutex,
++      Weak,
++      atomic::{
++         AtomicU64,
++         AtomicUsize,
++         Ordering,
++      },
+    },
++   time::Duration,
+ };
+ 
+ use wasmtime::component::Resource;
+@@ -22,12 +25,16 @@ use crate::{
+    WasmDecorator,
+    wasm::{
+       Guest,
+-      bindings::sunbird::plugin::ui,
++      bindings::{
++         exports::sunbird::plugin::ui_handler::Event as UiEvent,
++         sunbird::plugin::ui,
++      },
+       imports::refusal,
+       lock,
+       session::{
+          Busy,
+          Session,
++         Wait,
+       },
+    },
+ };
+@@ -41,7 +48,7 @@ struct Registration {
+ static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+ /// Registrations per [`Decoration`], read on Discord's render paths without
+ /// the lock.
+-static COUNTS: [AtomicUsize; 17] = [const { AtomicUsize::new(0) }; 17];
++static COUNTS: [AtomicUsize; 30] = [const { AtomicUsize::new(0) }; 30];
+ 
+ const fn slot(decoration: Decoration) -> usize {
+    match decoration {
+@@ -55,13 +62,26 @@ const fn slot(decoration: Decoration) -> usize {
+       Decoration::ProfileSection => 7,
+       Decoration::MessageContentMarkup => 8,
+       Decoration::MessageText => 9,
+-      Decoration::MessageEdits => 10,
+-      Decoration::MessageRow => 11,
+-      Decoration::MessageToolbar => 12,
+-      Decoration::MessageMedia => 13,
+-      Decoration::MessageMark => 14,
+-      Decoration::ComposerCount => 15,
+-      Decoration::TimeoutTooltip => 16,
++      Decoration::MemberListHeader => 10,
++      Decoration::LinkTooltip => 11,
++      Decoration::ReplyTooltip => 12,
++      Decoration::AuthorText => 13,
++      Decoration::MessageHeaderStart => 14,
++      Decoration::ReactionPill => 15,
++      Decoration::MessageToolbar => 16,
++      Decoration::MessageMedia => 17,
++      Decoration::MessageTime => 18,
++      Decoration::MessageEmbed => 19,
++      Decoration::MessageNote => 20,
++      Decoration::ProfileName => 21,
++      Decoration::VoiceCard => 22,
++      Decoration::EmbedButton => 23,
++      Decoration::MessageRow => 24,
++      Decoration::MessageEdits => 25,
++      Decoration::MessageMark => 26,
++      Decoration::ComposerCount => 27,
++      Decoration::DeviceRow => 28,
++      Decoration::TimeoutTooltip => 29,
+    }
+ }
+ 
+@@ -73,6 +93,7 @@ pub fn named(name: &str) -> Option<Decoration> {
+       "message-content" => Decoration::MessageContent,
+       "message-content-markup" => Decoration::MessageContentMarkup,
+       "message-header" => Decoration::MessageHeader,
++      "message-header-start" => Decoration::MessageHeaderStart,
+       "message-mark" => Decoration::MessageMark,
+       "timeout-tooltip" => Decoration::TimeoutTooltip,
+       "message-text" => Decoration::MessageText,
+@@ -81,11 +102,21 @@ pub fn named(name: &str) -> Option<Decoration> {
+       "channel-start" => Decoration::ChannelStart,
+       "channel-end" => Decoration::ChannelEnd,
+       "server-tooltip" => Decoration::ServerTooltip,
+-      "message-edits" => Decoration::MessageEdits,
+-      "message-row" => Decoration::MessageRow,
++      "member-list-header" => Decoration::MemberListHeader,
++      "message-link-tooltip" => Decoration::LinkTooltip,
++      "reply-tooltip" => Decoration::ReplyTooltip,
++      "reaction-pill" => Decoration::ReactionPill,
+       "message-toolbar" => Decoration::MessageToolbar,
+       "message-media" => Decoration::MessageMedia,
++      "message-time" => Decoration::MessageTime,
++      "message-embed" => Decoration::MessageEmbed,
++      "message-note" => Decoration::MessageNote,
++      "embed-button" => Decoration::EmbedButton,
++      "voice-card" => Decoration::VoiceCard,
++      "message-row" => Decoration::MessageRow,
++      "message-edits" => Decoration::MessageEdits,
+       "composer-count" => Decoration::ComposerCount,
++      "device-row" => Decoration::DeviceRow,
+       _ => return None,
+    })
+ }
+@@ -160,50 +191,80 @@ pub fn active(decoration: Decoration) -> bool {
+    COUNTS[slot(decoration)].load(Ordering::Acquire) > 0
+ }
+ 
+-/// How often [`render`] asks a decorator whose plugin was busy, each ask
+-/// waiting on the plugin as long as a blocking hook does.
+-const BUSY_TRIES: usize = 8;
++pub fn press(decoration: Decoration, id: u64, at: usize) {
++   tell(decoration, "decoration", &UiEvent::Input(format!("{id} {at}")));
++}
+ 
+-/// What `ask` gives for each of `decorators`. One that is busy is asked again
+-/// once the others were, [`BUSY_TRIES`] times at most, since what a row
+-/// draws is kept and a decorator that was skipped would stay undrawn on it.
+-/// What they give keeps the order of `decorators`, whichever was busy.
+-fn settle<T>(decorators: Vec<u64>, mut ask: impl FnMut(u64) -> Result<Option<T>, Busy>) -> Vec<T> {
+-   let mut answers = decorators
+-      .into_iter()
+-      .map(|decorator| (decorator, Err(Busy)))
++pub fn note_pressed(message: u64) {
++   tell(Decoration::MessageNote, "note", &UiEvent::Submit(message.to_string()));
++}
++
++fn tell(decoration: Decoration, what: &'static str, event: &UiEvent) {
++   let told = lock(&REGISTRATIONS)
++      .iter()
++      .filter(|registration| registration.decorator.decoration == decoration)
++      .filter_map(|registration| Some((registration.session.upgrade()?, registration.tag)))
+       .collect::<Vec<_>>();
+-   for _ in 0..BUSY_TRIES {
+-      let mut busy = false;
+-      for (decorator, answer) in &mut answers {
+-         if answer.is_err() {
+-            *answer = ask(*decorator);
+-            busy |= answer.is_err();
+-         }
+-      }
+-      if !busy {
+-         break;
+-      }
++   for (session, tag) in told {
++      let event = event.clone();
++      let place = super::imports::place_here();
++      session.run(what, Box::new(move |accessor, exports| {
++         Box::pin(async move {
++            match exports.ui.as_ref() {
++               Some(handler) => handler.call_on_event(accessor, tag, event, place).await,
++               None => Ok(()),
++            }
++         })
++      }));
+    }
+-   answers
+-      .into_iter()
+-      .filter_map(|(_, answer)| answer.ok().flatten())
+-      .collect()
+ }
+ 
+-/// What each plugin decorating at `decoration` draws for `id`, by priority.
+-/// Blocks on each plugin, and on a busy one more than once.
++const RENDER_WAIT: Duration = Duration::from_millis(250);
++
++/// What each plugin decorating at `decoration` draws for `id`, by priority, or
++/// `None` when one stayed busy past [`RENDER_WAIT`].
+ #[must_use]
+-pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
+-   // Plugins may register or drop decorators, so the lock goes before calling them.
++pub fn render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
++   render_with(decoration, id, true)
++}
++
++#[expect(
++   clippy::needless_collect,
++   reason = "plugins may register or drop decorators, so the lock goes before calling them"
++)]
++fn render_with(decoration: Decoration, id: u64, blocking: bool) -> Option<Vec<Rendered>> {
+    let decorators = lock(&REGISTRATIONS)
+       .iter()
+       .filter(|registration| registration.decorator.decoration == decoration)
+       .map(|registration| registration.decorator.id)
+       .collect::<Vec<_>>();
+-   let mut drawn = settle(decorators, |decorator| render_one(decorator, id));
++   let mut drawn = Vec::new();
++   let mut busy = false;
++   for decorator in decorators {
++      match render_one_with(decorator, id, blocking) {
++         Ok(rendered) => drawn.extend(rendered),
++         Err(_) if !blocking => return None,
++         Err(Unavailable::Busy) => busy = true,
++         Err(Unavailable::Gone) => {},
++      }
++   }
+    drawn.sort_by_key(|rendered| rendered.priority);
+-   drawn
++   (!busy).then_some(drawn)
++}
++
++pub(crate) fn redecorate(owed: impl IntoIterator<Item = (u64, u64)>) {
++   let Some(platform) = crate::platform() else {
++      return;
++   };
++   for (decorator, id) in owed {
++      let found = lock(&REGISTRATIONS)
++         .iter()
++         .find(|registration| registration.decorator.id == decorator)
++         .map(|registration| registration.decorator.clone());
++      if let Some(found) = found {
++         platform.redecorate(&found, Some(id));
++      }
++   }
+ }
+ 
+ /// The session of the plugin that registered `decorator`, while it is
+@@ -215,6 +276,25 @@ pub(crate) fn owner(decorator: u64) -> Option<Weak<Session>> {
+       .map(|registration| registration.session.clone())
+ }
+ 
++pub(crate) fn is_registered(decorator: u64) -> bool {
++   lock(&REGISTRATIONS)
++      .iter()
++      .any(|registration| registration.decorator.id == decorator)
++}
++
++pub(crate) fn redraw(decorators: &BTreeSet<u64>) {
++   let found = lock(&REGISTRATIONS)
++      .iter()
++      .filter(|registration| decorators.contains(&registration.decorator.id))
++      .map(|registration| registration.decorator.clone())
++      .collect::<Vec<_>>();
++   if let Some(platform) = crate::platform() {
++      for decorator in &found {
++         platform.redecorate(decorator, None);
++      }
++   }
++}
++
+ /// Non-blocking variant of [`render`]: returns `None` if any active decorator's
+ /// plugin store is currently busy so the caller can fall back to a worker.
+ #[must_use]
+@@ -222,19 +302,7 @@ pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+    if !active(decoration) {
+       return Some(Vec::new());
+    }
+-   let decorators = lock(&REGISTRATIONS)
+-      .iter()
+-      .filter(|registration| registration.decorator.decoration == decoration)
+-      .map(|registration| registration.decorator.id)
+-      .collect::<Vec<_>>();
+-   let mut drawn = Vec::new();
+-   for decorator in decorators {
+-      if let Some(rendered) = render_one_with(decorator, id, false).ok()? {
+-         drawn.push(rendered);
+-      }
+-   }
+-   drawn.sort_by_key(|rendered| rendered.priority);
+-   Some(drawn)
++   render_with(decoration, id, false)
+ }
+ 
+ /// What `decorator` draws for `id`, or [`Busy`] when another step held its
+@@ -244,11 +312,32 @@ pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+ /// Plugins may register or drop decorators, so the lock goes before calling
+ /// them.
+ pub fn render_one(decorator: u64, id: u64) -> Result<Option<Rendered>, Busy> {
+-   render_one_with(decorator, id, true)
++   match render_one_with(decorator, id, true) {
++      Ok(rendered) => Ok(rendered),
++      Err(Unavailable::Busy) => Err(Busy),
++      Err(Unavailable::Gone) => Ok(None),
++   }
++}
++
++thread_local! {
++   static NAMES: Cell<bool> = const { Cell::new(false) };
++}
++
++pub(crate) fn draws_names() -> bool {
++   NAMES.get()
+ }
+ 
+-fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendered>, Busy> {
+-   let Some((session, tag, priority, decoration)) = lock(&REGISTRATIONS)
++enum Unavailable {
++   Busy,
++   Gone,
++}
++
++fn render_one_with(
++   decorator: u64,
++   id: u64,
++   blocking: bool,
++) -> Result<Option<Rendered>, Unavailable> {
++   let (session, tag, priority, decoration) = lock(&REGISTRATIONS)
+       .iter()
+       .find(|registration| registration.decorator.id == decorator)
+       .map(|registration| {
+@@ -259,23 +348,35 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
+             registration.decorator.decoration,
+          )
+       })
+-   else {
+-      return Ok(None);
+-   };
+-   let Some(session) = session.upgrade() else {
+-      return Ok(None);
+-   };
++      .ok_or(Unavailable::Gone)?;
++   let session = session.upgrade().ok_or(Unavailable::Gone)?;
+    let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
+                      exports: &crate::wasm::Exports| match exports.ui.as_ref() {
+       Some(handler) => handler.call_render(accessor, tag, id).await,
+       None => Ok(None),
+    };
+-   let Some(Some(rendered)) =
+-      session.blocking_or_busy(wait, format_args!("render {decoration:?}"), call)?
+-   else {
++   let held = if blocking {
++      session.wait_for("render", Wait::Worker(RENDER_WAIT))
++   } else {
++      session.try_hold()
++   };
++   let Some(held) = held else {
++      if blocking {
++         session.owe(decorator, id);
++      }
++      return Err(Unavailable::Busy);
++   };
++   let names = matches!(
++      decoration,
++      Decoration::MemberName | Decoration::ProfileName
++   );
++   let outer = NAMES.replace(names);
++   let rendered = session.run_held(held, "render", call);
++   NAMES.set(outer);
++   let Some(rendered) = rendered.ok_or(Unavailable::Gone)? else {
+       return Ok(None);
+    };
+-   let pieces = rendered
++   let mut pieces = rendered
+       .pieces
+       .into_iter()
+       .map(|piece| {
+@@ -285,12 +386,13 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
+             icons: piece.icons.into_iter().map(Glyph::from).collect(),
+          }
+       })
+-      .filter(|piece| {
+-         !piece.text.is_empty()
+-            || !piece.icons.is_empty()
+-            || (decoration == Decoration::MessageText && piece.color.is_some())
+-      })
+       .collect::<Vec<_>>();
++   crate::streamer::shorten(decorator, &mut pieces);
++   pieces.retain(|piece| {
++      !piece.text.is_empty()
++         || !piece.icons.is_empty()
++         || (decoration == Decoration::MessageText && piece.color.is_some())
++   });
+    // Answering at all is what hides a toolbar's buttons and grays pictures.
+    let draws = !pieces.is_empty()
+       || rendered.tint.is_some()
+@@ -320,57 +422,3 @@ impl From<ui::Glyph> for Glyph {
+       }
+    }
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-   use super::*;
+-
+-   #[test]
+-   fn a_busy_decorator_is_asked_again() {
+-      let mut asks = Vec::new();
+-      let drawn = settle(vec![1, 2, 3], |decorator| {
+-         asks.push(decorator);
+-         let asked = asks.iter().filter(|asked| **asked == decorator).count();
+-         match decorator {
+-            // Busy for its first two asks.
+-            1 if asked < 3 => Err(Busy),
+-            // Draws nothing.
+-            2 => Ok(None),
+-            _ => Ok(Some(decorator)),
+-         }
+-      });
+-      assert_eq!(drawn, [1, 3], "the busy one draws in its place once its plugin is free");
+-      assert_eq!(asks, [1, 2, 3, 1, 1], "only the busy one is asked again");
+-   }
+-
+-   #[test]
+-   fn drawings_keep_the_order_of_their_decorators() {
+-      // How many asks each decorator is busy for.
+-      for busy in [[0, 0, 0], [2, 1, 0], [1, 0, 2], [0, 3, 1]] {
+-         let mut left = busy;
+-         let drawn = settle(vec![0, 1, 2], |decorator| {
+-            let left = &mut left[usize::try_from(decorator).expect("an index")];
+-            if *left > 0 {
+-               *left -= 1;
+-               return Err(Busy);
+-            }
+-            Ok(Some(decorator))
+-         });
+-         assert_eq!(drawn, [0, 1, 2], "busy for {busy:?}");
+-      }
+-   }
+-
+-   #[test]
+-   fn a_decorator_that_stays_busy_is_given_up() {
+-      let mut asks = 0;
+-      let drawn = settle(vec![1, 2], |decorator| {
+-         if decorator == 1 {
+-            asks += 1;
+-            return Err(Busy);
+-         }
+-         Ok(Some(decorator))
+-      });
+-      assert_eq!(drawn, [2]);
+-      assert_eq!(asks, BUSY_TRIES);
+-   }
+-}
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index e756b613..ab48e540 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -216,9 +216,7 @@ impl host::Host for Guest {
+       let Some(session) = self.session.upgrade() else {
+          return;
+       };
+-      session.run(Box::new(move |accessor, exports| {
+-         Box::pin(async move { exports.lifecycle.call_deferred(accessor, tag, id).await })
+-      }));
++      session.defer(tag, id);
+    }
+ }
+ 
+@@ -249,6 +247,8 @@ impl guest_log::Host for Guest {
+    }
+ }
+ 
++type Values = BTreeMap<String, Arc<RawValue>>;
++
+ /// A plugin's storage file, parsed once and written behind on the I/O pool.
+ /// Every copy of a plugin shares it through [`stored`], so a replaced plugin
+ /// reads writes still queued and two writers never race on one file.
+@@ -326,6 +326,14 @@ pub(crate) fn flush(wait: Duration) {
+    );
+ }
+ 
++fn serialized(values: &Values) -> serde_json::Result<Vec<u8>> {
++   let values = values
++      .iter()
++      .map(|(key, value)| (key, &**value))
++      .collect::<BTreeMap<_, _>>();
++   serde_json::to_vec(&values)
++}
++
+ /// Writes a plugin's storage until it stops changing. Dropped unrun or
+ /// unwound, it lets the next change start another.
+ struct Writer(Option<Arc<Shared>>);
+@@ -336,24 +344,25 @@ impl Writer {
+       Self(Some(plugin))
+    }
+ 
+-   fn run(mut self) {
++   fn run(self) {
++      self.run_with(serialized);
++   }
++
++   fn run_with(mut self, serialized: impl Fn(&Values) -> serde_json::Result<Vec<u8>>) {
+       let Some(plugin) = self.0.as_ref() else {
+          return;
+       };
+       let mut wait = BUSY_WAIT;
+       loop {
+-         let bytes = {
++         let values = {
+             let mut stored = lock(&plugin.stored);
+             if !std::mem::take(&mut stored.dirty) {
+                stored.writing = false;
+                break;
+             }
+-            stored
+-               .values
+-               .as_ref()
+-               .map(serde_json::to_vec)
+-               .transpose()
++            stored.values.clone()
+          };
++         let bytes = values.as_ref().map(&serialized).transpose();
+          let written = match bytes {
+             Ok(Some(bytes)) => crate::atomic_file::save(&plugin.storage, &bytes),
+             Ok(None) => Ok(()),
+@@ -398,7 +407,7 @@ impl Guest {
+    /// parsed is an error, so a write never replaces it.
+    fn with_stored<R>(
+       &self,
+-      use_values: impl FnOnce(&mut BTreeMap<String, Box<RawValue>>) -> R,
++      use_values: impl FnOnce(&mut Values) -> R,
+    ) -> Result<R, storage::StorageError> {
+       let mut stored = lock(&self.plugin.stored);
+       let values = match stored.values.take() {
+@@ -408,7 +417,7 @@ impl Guest {
+       Ok(use_values(stored.values.insert(values)))
+    }
+ 
+-   fn read_stored(&self) -> Result<BTreeMap<String, Box<RawValue>>, storage::StorageError> {
++   fn read_stored(&self) -> Result<Values, storage::StorageError> {
+       let bytes = match std::fs::read(&self.plugin.storage) {
+          Ok(bytes) => bytes,
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+@@ -417,10 +426,12 @@ impl Guest {
+             return Err(storage::StorageError::Disk);
+          },
+       };
+-      serde_json::from_slice(&bytes).map_err(|err| {
++      let values = serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(&bytes);
++      let values = values.map_err(|err| {
+          log::error!("[{}] storage is not JSON: {err}", self.plugin.name);
+          storage::StorageError::BadJson
+-      })
++      })?;
++      Ok(values.into_iter().map(|(key, value)| (key, value.into())).collect())
+    }
+ 
+    /// Marks the file changed for the writer, so the store never waits on
+@@ -497,6 +508,7 @@ impl storage::Host for Guest {
+       }
+       let value = RawValue::from_string(json).map_err(|_| storage::StorageError::BadJson)?;
+       self.with_stored(|values| values.insert(key, value))?;
++      self.plugin.with_stored(|values| values.insert(key, value.into()))?;
+       self.write_behind()
+    }
+ 
+@@ -1405,7 +1417,7 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
+       };
+       let lease = Lease::new(&current, false);
+       let name = name.to_owned();
+-      session.run(Box::new(move |accessor, exports| {
++      session.run(name.clone(), Box::new(move |accessor, exports| {
+          Box::pin(async move {
+             let Some(handler) = exports.gateway.as_ref() else {
+                return Ok(());
+@@ -2656,7 +2668,7 @@ pub fn intercept_response(
+       };
+       let held = lease.clone();
+       let (tx, rx) = mpsc::channel::<Option<discord::Response>>();
+-      session.run(Box::new(move |accessor, exports| {
++      session.run("response", Box::new(move |accessor, exports| {
+          Box::pin(async move {
+             let view = accessor.with(|mut access| access.get().table.push(view))?;
+             let borrowed = Resource::new_borrow(view.rep());
+@@ -4421,7 +4433,7 @@ fn send_mounted(id: u64, row: Option<u32>, event: UiEvent, channel: Option<u64>)
+    else {
+       return;
+    };
+-   session.run(Box::new(move |accessor, exports| {
++   session.run("button", Box::new(move |accessor, exports| {
+       Box::pin(async move {
+          match exports.ui.as_ref() {
+             Some(handler) => handler.call_on_event(accessor, tag, event, place).await,
+@@ -4447,7 +4459,9 @@ mod tests {
+       Links,
+       PanelButtonId,
+       Permissions,
++      RawValue,
+       Vouched,
++      Writer,
+       button_ids,
+       held_links,
+       lock,
+@@ -4491,6 +4505,92 @@ mod tests {
+       assert_eq!(tags, [2, 4, 1, 3]);
+    }
+ 
++   #[test]
++   fn a_plugin_reads_its_storage_while_a_large_save_is_written() {
++      let file = std::env::temp_dir().join(format!("sunbird-stored-{}.json", std::process::id()));
++      let plugin = crate::wasm::Shared::for_test(file.clone());
++      let value = |json: &str| Arc::<RawValue>::from(RawValue::from_string(json.to_owned()).unwrap());
++      let set = |json: &str| {
++         plugin.with_stored(|values| values.insert("history".to_owned(), value(json))).unwrap();
++         lock(&plugin.stored).dirty = true;
++      };
++      set("1");
++      let runs = std::cell::Cell::new(0);
++      Writer::start(Arc::clone(&plugin)).run_with(|values| {
++         assert!(plugin.stored.try_lock().is_ok(), "the writer holds the storage");
++         assert_eq!(plugin.stored("history").as_deref(), Some(values["history"].get()));
++         if runs.replace(runs.get() + 1) == 0 {
++            set("2");
++         }
++         serialized(values)
++      });
++      assert_eq!(runs.get(), 2, "a change during the save is saved too");
++      assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"history":2}"#);
++      let _ = std::fs::remove_file(file);
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn a_full_disk_is_told_from_a_busy_file() {
++      let of = std::io::Error::from_raw_os_error;
++      let (full, handle_full, busy, denied) = (of(112), of(39), of(32), of(5));
++      assert!(super::is_full(&full) && super::is_full(&handle_full));
++      assert!(!super::is_full(&busy) && !super::is_full(&denied));
++      assert!(!crate::atomic_file::is_busy(&full));
++   }
++
++   #[cfg(windows)]
++   #[test]
++   fn what_a_plugin_deletes_stays_gone_while_its_file_is_busy() {
++      use crate::atomic_file::{
++         self,
++         tests::{
++            SHARE_READ,
++            hold,
++            wait_until,
++         },
++      };
++
++      let file = std::env::temp_dir().join(format!("sunbird-gone-{}.json", std::process::id()));
++      let save = |change: &dyn Fn(&mut super::Values)| {
++         let plugin = crate::wasm::Shared::for_test(file.clone());
++         plugin.with_stored(|values| change(values)).unwrap();
++         lock(&plugin.stored).dirty = true;
++         Writer::start(plugin).run();
++      };
++      save(&|values| {
++         let secret = RawValue::from_string("\"secret\"".to_owned()).unwrap();
++         values.insert("history".to_owned(), secret.into());
++      });
++      let held = hold(&file, SHARE_READ);
++      save(&|values| {
++         values.remove("history").expect("it was saved");
++      });
++      assert!(std::fs::read_to_string(&file).unwrap().contains("secret"));
++      let restarted = crate::wasm::Shared::for_test(file.clone());
++      assert_eq!(restarted.stored("history"), None);
++      drop(held);
++      wait_until(|| atomic_file::is_settled(&file));
++      assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
++
++      let next = file.with_extension("json.next");
++      for path in [&file, &next] {
++         std::fs::write(path, r#"{"history":"secret"}"#).unwrap();
++      }
++      let both = [hold(&file, SHARE_READ), hold(&next, SHARE_READ)];
++      let free = std::thread::spawn(move || {
++         std::thread::sleep(std::time::Duration::from_secs(1));
++         drop(both);
++      });
++      save(&|values| {
++         values.remove("history").expect("it was saved");
++      });
++      free.join().unwrap();
++      wait_until(|| atomic_file::is_settled(&file));
++      assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
++      let _ = std::fs::remove_file(file);
++   }
++
+    #[test]
+    fn an_update_repeats_only_its_own_messages_links() {
+       let message = |id: &str, channel: &str| {
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 5fc80f7d..e15599b5 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1035,7 +1035,7 @@ impl Host {
+             traps,
+          };
+       }
+-      session.run(Box::new(move |accessor, instance| {
++      session.run("init", Box::new(move |accessor, instance| {
+          Box::pin(async move {
+             let started = instance.lifecycle.call_init(accessor).await?;
+             if let Err(message) = started {
+@@ -1377,7 +1377,8 @@ impl Host {
+       let Some(session) = plugin.session() else {
+          return;
+       };
+-      session.run(Box::new(move |accessor, instance| {
++      let shared = Arc::clone(&plugin.shared);
++      session.run("setting change", Box::new(move |accessor, instance| {
+          Box::pin(async move {
+             accessor.with(|mut access| access.get().sync_holds());
+             let Some(value) = shared.accept_setting(&key, value) else {
+@@ -1403,7 +1404,7 @@ impl Host {
+       let Some(session) = plugin.session() else {
+          return;
+       };
+-      session.run(Box::new(move |accessor, instance| {
++      session.run("setting press", Box::new(move |accessor, instance| {
+          Box::pin(async move {
+             match instance.settings.as_ref() {
+                Some(handler) => handler.call_on_press(accessor, key).await,
+@@ -1413,12 +1414,16 @@ impl Host {
+       }));
+    }
+ 
++   pub(crate) fn stored(&self, name: &str, key: &str) -> Option<String> {
++      self.plugin(name)?.shared.stored(key)
++   }
++
+    /// Tells every running plugin that exports `account-handler` that `user`
+    /// came to the front.
+    pub fn account_switched(&self, user: u64) {
+       let plugins = lock(&self.plugins).values().cloned().collect::<Vec<_>>();
+       for session in plugins.iter().filter_map(|plugin| plugin.session()) {
+-         session.run(Box::new(move |accessor, instance| {
++         session.run("account switch", Box::new(move |accessor, instance| {
+             Box::pin(async move {
+                match instance.account.as_ref() {
+                   Some(handler) => handler.call_switched(accessor, user).await,
+diff --git a/crates/runtime/src/wasm/pages.rs b/crates/runtime/src/wasm/pages.rs
+index 44756971..0adfc232 100644
+--- a/crates/runtime/src/wasm/pages.rs
++++ b/crates/runtime/src/wasm/pages.rs
+@@ -740,7 +740,7 @@ pub fn event(id: u64, event: PageEvent) {
+       return;
+    };
+    let place = place_here();
+-   session.run(Box::new(move |accessor, exports| {
++   session.run("page event", Box::new(move |accessor, exports| {
+       Box::pin(async move {
+          // A plugin update can overtake a queued pick. Validate while holding
+          // the plugin store, immediately before the callback.
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 446325e5..b0ed3d67 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -12,8 +12,10 @@
+ //! - One epoch thread ticks only while guest code runs.
+ 
+ use std::{
++   borrow::Cow,
+    collections::{
+       BTreeMap,
++      HashSet,
+       VecDeque,
+    },
+    mem::ManuallyDrop,
+@@ -60,14 +62,18 @@ use wasmtime::{
+    component::Accessor,
+ };
+ 
+-use crate::wasm::{
+-   Exports,
+-   Guest,
+-   Job,
+-   Plugin,
+-   Shared,
+-   host,
+-   lock,
++use crate::{
++   guard::contained,
++   wasm::{
++      Exports,
++      Guest,
++      Job,
++      Plugin,
++      Shared,
++      decorations,
++      host,
++      lock,
++   },
+ };
+ 
+ /// How long a blocking hook waits for the executor to finish a step on its
+@@ -83,6 +89,8 @@ const TICK: Duration = Duration::from_millis(1);
+ /// How long async guest code may run without letting every task wait on the
+ /// host, instantiation included.
+ const ASYNC_BUDGET: Duration = Duration::from_secs(5);
++const STEP_SLOW: Duration = Duration::from_millis(20);
++const STEP_LOGGED: Duration = Duration::from_secs(10);
+ /// Callbacks queued for a plugin before more are dropped.
+ const QUEUED: usize = 256;
+ /// Callbacks a plugin may have running at once, waiting on the host.
+@@ -94,6 +102,121 @@ const IO_PER_PLUGIN: usize = 8;
+ const IDLE: Duration = Duration::from_secs(30);
+ const WITHHELD: usize = 4096;
+ const DELETES: [&str; 2] = ["MESSAGE_DELETE", "MESSAGE_DELETE_BULK"];
++const DEFERRED: usize = 65_536;
++
++type What = Cow<'static, str>;
++
++enum Queued {
++   Host(What, Job),
++   Deferred(u32, u64),
++}
++
++#[derive(Default)]
++struct Pending {
++   work: VecDeque<Queued>,
++   host: usize,
++}
++
++impl Pending {
++   fn host(&mut self, what: What, job: Job) -> bool {
++      if self.host >= QUEUED {
++         return false;
++      }
++      self.host += 1;
++      self.work.push_back(Queued::Host(what, job));
++      true
++   }
++
++   fn defer(&mut self, tag: u32, id: u64) -> bool {
++      if self.work.len() - self.host >= DEFERRED {
++         return false;
++      }
++      self.work.push_back(Queued::Deferred(tag, id));
++      true
++   }
++
++   fn next(&mut self) -> Option<Queued> {
++      let work = self.work.pop_front()?;
++      if matches!(work, Queued::Host(..)) {
++         self.host -= 1;
++      }
++      Some(work)
++   }
++}
++
++#[derive(Default)]
++struct Tasks {
++   next:     u64,
++   running:  Vec<(u64, What)>,
++   finished: Vec<What>,
++}
++
++impl Tasks {
++   fn start(&mut self, what: What) -> u64 {
++      self.next += 1;
++      self.running.push((self.next, what));
++      self.next
++   }
++
++   fn finish(&mut self, id: u64) {
++      if let Some(at) = self.running.iter().position(|(task, _)| *task == id) {
++         self.finished.push(self.running.swap_remove(at).1);
++      }
++   }
++
++   fn describe(&self) -> String {
++      let list = |tasks: &mut dyn Iterator<Item = &What>| {
++         let mut counted = BTreeMap::<&str, usize>::new();
++         for what in tasks {
++            *counted.entry(what).or_default() += 1;
++         }
++         if counted.is_empty() {
++            return "nothing".to_owned();
++         }
++         counted
++            .into_iter()
++            .map(|(what, count)| {
++               if count == 1 {
++                  what.to_owned()
++               } else {
++                  format!("{count}x {what}")
++               }
++            })
++            .collect::<Vec<_>>()
++            .join(", ")
++      };
++      format!(
++         "finished {}, still running {}",
++         list(&mut self.finished.iter()),
++         list(&mut self.running.iter().map(|(_, what)| what))
++      )
++   }
++}
++
++#[derive(Default)]
++struct SlowSteps {
++   logged:  Option<Instant>,
++   skipped: u32,
++   longest: Duration,
++}
++
++impl SlowSteps {
++   fn note(&mut self, now: Instant, took: Duration) -> Option<(u32, Duration)> {
++      if self
++         .logged
++         .is_some_and(|logged| now.saturating_duration_since(logged) < STEP_LOGGED)
++      {
++         self.skipped += 1;
++         self.longest = self.longest.max(took);
++         return None;
++      }
++      self.logged = Some(now);
++      Some((
++         std::mem::take(&mut self.skipped),
++         std::mem::take(&mut self.longest),
++      ))
++   }
++}
+ 
+ /// Another step held a plugin's store past the wait, so the call never ran.
+ #[derive(Debug)]
+@@ -109,12 +232,16 @@ pub struct Session {
+    pub(crate) plugin: Weak<Plugin>,
+    live:              Mutex<Option<Live>>,
+    /// Whether the executor or a blocking caller holds `live`. Blocking
+-   /// callers wait out the holder for [`LOCK_WAIT`] at most.
+-   held:              Mutex<bool>,
+-   released:          Condvar,
+-   jobs:              Mutex<VecDeque<Job>>,
++   /// callers wait out the holder for [`LOCK_WAIT`] at most, and only the
++   /// first of a burst does.
++   gate:              Gate,
++   jobs:              Mutex<Pending>,
+    in_flight:         AtomicUsize,
+    scheduled:         AtomicBool,
++   owed:              Mutex<HashSet<(u64, u64)>>,
++   tasks:             Mutex<Tasks>,
++   slow:              Mutex<SlowSteps>,
++   skipped:           Mutex<SlowSteps>,
+ }
+ 
+ impl Session {
+@@ -123,11 +250,14 @@ impl Session {
+          shared,
+          plugin,
+          live: Mutex::new(None),
+-         held: Mutex::new(false),
+-         released: Condvar::new(),
+-         jobs: Mutex::new(VecDeque::new()),
++         gate: Gate::default(),
++         jobs: Mutex::new(Pending::default()),
+          in_flight: AtomicUsize::new(0),
+          scheduled: AtomicBool::new(false),
++         owed: Mutex::new(HashSet::new()),
++         tasks: Mutex::new(Tasks::default()),
++         slow: Mutex::new(SlowSteps::default()),
++         skipped: Mutex::new(SlowSteps::default()),
+       }
+    }
+ 
+@@ -154,27 +284,31 @@ impl Session {
+ 
+    /// Drops the store, which drops every resource and so every registration.
+    pub(crate) fn close(&self) {
+-      lock(&self.jobs).clear();
++      *lock(&self.jobs) = Pending::default();
+       let dead = lock(&self.live).take();
+       drop(dead);
+-      // A recording the plugin started still takes the next key otherwise.
+-      if let Some(platform) = crate::platform() {
+-         platform.cancel_shortcut_recording(&self.shared.name);
+-      }
+    }
+ 
+    /// Queues async work, run by the executor.
+-   pub(crate) fn run(self: &Arc<Self>, job: Job) {
+-      {
+-         let mut jobs = lock(&self.jobs);
+-         if jobs.len() >= QUEUED {
+-            log::warn!(
+-               "[{}] {QUEUED} callbacks queued, dropped one",
+-               self.shared.name
+-            );
+-            return;
+-         }
+-         jobs.push_back(job);
++   pub(crate) fn run(self: &Arc<Self>, what: impl Into<What>, job: Job) {
++      let what = what.into();
++      if !lock(&self.jobs).host(what.clone(), job) {
++         log::warn!(
++            "[{}] {QUEUED} callbacks queued, dropped {what}",
++            self.shared.name
++         );
++         return;
++      }
++      self.schedule();
++   }
++
++   pub(crate) fn defer(self: &Arc<Self>, tag: u32, id: u64) {
++      if !lock(&self.jobs).defer(tag, id) {
++         log::error!(
++            "[{}] {DEFERRED} deferred calls queued, dropped one",
++            self.shared.name
++         );
++         return;
+       }
+       self.schedule();
+    }
+@@ -190,41 +324,49 @@ impl Session {
+    /// Whether queued jobs wait on a free in-flight slot, which a finished
+    /// task frees without waking anything.
+    fn startable(&self) -> bool {
+-      !lock(&self.jobs).is_empty() && self.in_flight.load(Ordering::Acquire) < IN_FLIGHT
++      !lock(&self.jobs).work.is_empty() && self.in_flight.load(Ordering::Acquire) < IN_FLIGHT
+    }
+ 
+    /// Runs `call` on the caller's thread within [`BLOCKING_BUDGET`]. `None`
+    /// when the store is gone, busy past [`LOCK_WAIT`], or trapped.
+    pub(crate) fn blocking<R>(
+       self: &Arc<Self>,
+-      hook: &str,
++      what: &str,
+       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+    ) -> Option<R> {
+-      self.blocking_or_busy(true, hook, call).ok().flatten()
++      let live = self.wait_for(what, Wait::Hook)?;
++      self.run_held(live, what, call)
+    }
+ 
+-   /// Like [`Self::blocking`], telling a store another step still holds apart
+-   /// from one that is gone or trapped. Without `wait`, a held store is busy
+-   /// at once, so UI threads never wait on plugins.
+-   pub(crate) fn blocking_or_busy<R>(
+-      self: &Arc<Self>,
+-      wait: bool,
+-      hook: impl std::fmt::Display,
+-      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+-   ) -> Result<Option<R>, Busy> {
+-      let live = if wait {
+-         self.hold(Some(LOCK_WAIT))
+-      } else {
+-         self.try_hold()
++   pub(crate) fn wait_for(&self, what: &str, wait: Wait) -> Option<Held<'_>> {
++      let held = self.hold(wait);
++      if held.is_none() {
++         self.note_skipped(what);
+       }
+-      .ok_or(Busy)?;
+-      Ok(self.run_held(live, hook, call))
++      held
+    }
+ 
+-   fn run_held<R>(
++   fn note_skipped(&self, what: &str) {
++      let Some((more, _)) = lock(&self.skipped).note(Instant::now(), Duration::ZERO) else {
++         return;
++      };
++      let more = if more == 0 {
++         String::new()
++      } else {
++         format!(", {more} more since the last line")
++      };
++      log::warn!("[{}] busy, {what} hook skipped{more}", self.shared.name);
++   }
++
++   pub(crate) fn owe(self: &Arc<Self>, decorator: u64, id: u64) {
++      lock(&self.owed).insert((decorator, id));
++      self.schedule();
++   }
++
++   pub(crate) fn run_held<R>(
+       self: &Arc<Self>,
+       mut live: Held<'_>,
+-      hook: impl std::fmt::Display,
++      what: &str,
+       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+    ) -> Option<R> {
+       let host = host()?;
+@@ -232,23 +374,16 @@ impl Session {
+       let instance = Arc::clone(instance);
+       store.data_mut().blocking = true;
+       arm(store, BLOCKING_BUDGET);
+-      host.clock.enter();
++      let ticking = host.clock.enter();
+       let started = Instant::now();
+-      let (outcome, woken, parked) = Caller::block_on(
++      let (outcome, woken) = Caller::block_on(
+          self,
+          store.run_concurrent(async |accessor| call(accessor, &instance).await),
+       );
+-      host.clock.leave();
++      drop(ticking);
+       let took = started.elapsed();
+       if took > BLOCKING_SLOW {
+-         let cpu = thread_cpu().map_or_else(
+-            || "unavailable".to_owned(),
+-            |now| format!("{:?}", now.saturating_sub(store.data().cpu_at)),
+-         );
+-         log::warn!(
+-            "[{}] blocking {hook} took {took:?} (thread CPU {cpu}, parked {parked:?})",
+-            self.shared.name
+-         );
++         log::warn!("[{}] the {what} hook took {took:?}", self.shared.name);
+       }
+       store.data_mut().blocking = false;
+       let (value, failed) = match outcome {
+@@ -264,59 +399,39 @@ impl Session {
+       value
+    }
+ 
+-   fn try_hold(&self) -> Option<Held<'_>> {
+-      let mut held = self.held.try_lock().ok()?;
+-      if *held {
++   pub(crate) fn try_hold(&self) -> Option<Held<'_>> {
++      if !self.gate.try_enter() {
+          return None;
+       }
+-      let live = self.live.try_lock().ok()?;
+-      *held = true;
+-      drop(held);
+       Some(Held {
+          session: self,
+-         live:    ManuallyDrop::new(live),
++         live:    ManuallyDrop::new(lock(&self.live)),
+       })
+    }
+ 
+-   /// Holds the store once its holder lets go, waiting `wait` at most.
+-   fn hold(&self, wait: Option<Duration>) -> Option<Held<'_>> {
+-      let held = lock(&self.held);
+-      let mut held = match wait {
+-         Some(wait) => {
+-            let (held, _) = self
+-               .released
+-               .wait_timeout_while(held, wait, |held| *held)
+-               .unwrap_or_else(PoisonError::into_inner);
+-            if *held {
+-               log::warn!("[{}] busy past {wait:?}, hook skipped", self.shared.name);
+-               return None;
+-            }
+-            held
+-         },
+-         None => {
+-            self
+-               .released
+-               .wait_while(held, |held| *held)
+-               .unwrap_or_else(PoisonError::into_inner)
+-         },
+-      };
+-      *held = true;
+-      drop(held);
++   /// Holds the store once its holder lets go.
++   fn hold(&self, wait: Wait) -> Option<Held<'_>> {
++      if !self.gate.enter(wait) {
++         return None;
++      }
+       Some(Held {
+          session: self,
+          live:    ManuallyDrop::new(lock(&self.live)),
+       })
+    }
+ 
++      self.gate.enter(Wait::Executor);
+    /// One executor step: starts queued jobs and polls the store until no task
+    /// can progress without the host.
+    fn step(self: &Arc<Self>, clock: &Clock) {
+       self.scheduled.store(false, Ordering::Release);
+-      let Some(mut live) = self.hold(None) else {
++      let Some(mut live) = self.hold(Wait::Executor) else {
+          return;
+       };
+       let failed = live.as_mut().and_then(|live| self.drive(live, clock));
+       self.release(live, failed);
++      let owed = std::mem::take(&mut *lock(&self.owed));
++      decorations::redecorate(owed);
+    }
+ 
+    pub(crate) fn catch_up(self: &Arc<Self>) {
+@@ -350,19 +465,33 @@ impl Session {
+ 
+    fn drive(self: &Arc<Self>, live: &mut Live, clock: &Clock) -> Option<wasmtime::Error> {
+       let Live { store, instance } = live;
++      lock(&self.tasks).finished.clear();
+       while self.in_flight.load(Ordering::Acquire) < IN_FLIGHT {
+-         let Some(job) = lock(&self.jobs).pop_front() else {
+-            break;
++         let (what, job): (What, Job) = match lock(&self.jobs).next() {
++            Some(Queued::Host(what, job)) => (what, job),
++            Some(Queued::Deferred(tag, id)) => {
++               (
++                  format!("deferred {tag}").into(),
++                  Box::new(move |accessor, exports| {
++                     Box::pin(async move {
++                        exports.lifecycle.call_deferred(accessor, tag, id).await
++                     })
++                  }),
++               )
++            },
++            None => break,
+          };
+          let instance = Arc::clone(instance);
+          let session = Arc::downgrade(self);
+          let name = self.shared.name.clone();
+          self.in_flight.fetch_add(1, Ordering::AcqRel);
++         let task = lock(&self.tasks).start(what);
+          let spawned = store.spawn(
+             async move |accessor: &Accessor<Guest>| {
+                let outcome = job(accessor, instance).await;
+                if let Some(session) = session.upgrade() {
+                   session.in_flight.fetch_sub(1, Ordering::AcqRel);
++                  lock(&session.tasks).finish(task);
+                }
+                if let Err(err) = &outcome {
+                   log::error!("[{name}] {err:#}");
+@@ -372,18 +501,22 @@ impl Session {
+          );
+          if spawned.is_err() {
+             self.in_flight.fetch_sub(1, Ordering::AcqRel);
++            lock(&self.tasks).finish(task);
+          }
+       }
+       arm(store, ASYNC_BUDGET.saturating_sub(store.data().burst));
+       let waker = Waker::from(Arc::new(Wakes(Arc::downgrade(self))));
+-      clock.enter();
++      let ticking = clock.enter();
++      let started = Instant::now();
+       let polled = {
+          let mut driven = pin!(store.run_concurrent(async |_| std::future::pending::<()>().await));
+          driven.as_mut().poll(&mut Context::from_waker(&waker))
+       };
+-      clock.leave();
++      drop(ticking);
+       let guest = store.data_mut();
+-      guest.burst += thread_cpu().unwrap_or_default().saturating_sub(guest.cpu_at);
++      let cpu = thread_cpu().unwrap_or_default().saturating_sub(guest.cpu_at);
++      guest.burst += cpu;
++      self.note_step(started, cpu);
+       match polled {
+          Poll::Ready(Err(err)) => Some(err),
+          Poll::Ready(Ok(())) | Poll::Pending => {
+@@ -400,6 +533,27 @@ impl Session {
+       }
+    }
+ 
++   fn note_step(&self, started: Instant, cpu: Duration) {
++      let now = Instant::now();
++      let took = now.saturating_duration_since(started);
++      if took <= STEP_SLOW {
++         return;
++      }
++      let Some((skipped, longest)) = lock(&self.slow).note(now, took) else {
++         return;
++      };
++      let since = if skipped == 0 {
++         String::new()
++      } else {
++         format!(", {skipped} more slow steps since the last line, the longest {longest:?}")
++      };
++      log::warn!(
++         "[{}] a step took {took:?} with {cpu:?} of CPU: {}{since}",
++         self.shared.name,
++         lock(&self.tasks).describe()
++      );
++   }
++
+    fn trapped(self: &Arc<Self>, err: &wasmtime::Error) {
+       if let Some(plugin) = self.plugin.upgrade() {
+          plugin.trapped_in(self, err);
+@@ -484,7 +638,7 @@ fn thread_cpu() -> Option<Duration> {
+ }
+ 
+ /// A session's store while one thread holds it.
+-struct Held<'session> {
++pub(crate) struct Held<'session> {
+    session: &'session Session,
+    live:    ManuallyDrop<MutexGuard<'session, Option<Live>>>,
+ }
+@@ -507,8 +661,84 @@ impl Drop for Held<'_> {
+    fn drop(&mut self) {
+       // SAFETY: `live` is dropped once, here, and never used after.
+       unsafe { ManuallyDrop::drop(&mut self.live) };
+-      *lock(&self.session.held) = false;
+-      self.session.released.notify_one();
++      self.session.gate.leave();
++   }
++}
++
++#[derive(Default)]
++struct Gate {
++   holders:  Mutex<Holders>,
++   released: Condvar,
++}
++
++#[derive(Default)]
++struct Holders {
++   held:     bool,
++   waiting:  usize,
++   given_up: bool,
++}
++
++#[derive(Clone, Copy)]
++pub(crate) enum Wait {
++   Executor,
++   Worker(Duration),
++   Hook,
++}
++
++impl Gate {
++   fn enter(&self, wait: Wait) -> bool {
++      let hook = matches!(wait, Wait::Hook);
++      let wait = match wait {
++         Wait::Executor => None,
++         Wait::Worker(wait) => Some(wait),
++         Wait::Hook => Some(LOCK_WAIT),
++      };
++      let mut holders = lock(&self.holders);
++      if hook && holders.held && holders.given_up {
++         return false;
++      }
++      if let Some(wait) = wait {
++         holders.waiting += 1;
++         let (mut waited, _) = self
++            .released
++            .wait_timeout_while(holders, wait, |holders| holders.held)
++            .unwrap_or_else(PoisonError::into_inner);
++         waited.waiting -= 1;
++         if waited.held {
++            waited.given_up |= hook;
++            drop(waited);
++            self.released.notify_all();
++            return false;
++         }
++         holders = waited;
++      } else {
++         holders = self
++            .released
++            .wait_while(holders, |holders| holders.held || holders.waiting > 0)
++            .unwrap_or_else(PoisonError::into_inner);
++      }
++      holders.held = true;
++      true
++   }
++
++   fn try_enter(&self) -> bool {
++      let Ok(mut holders) = self.holders.try_lock() else {
++         return false;
++      };
++      if holders.held {
++         return false;
++      }
++      holders.held = true;
++      true
++   }
++
++   fn leave(&self) {
++      {
++         let mut holders = lock(&self.holders);
++         holders.held = false;
++         holders.given_up = false;
++      }
++      self.released.notify_all();
+    }
+ }
+ 
+@@ -526,8 +756,9 @@ struct Caller {
+ }
+ 
+ impl Caller {
+-   /// Returns the output, whether a wake came in, and time waiting for wakes.
+-   fn block_on<T>(session: &Arc<Session>, future: impl Future<Output = T>) -> (T, bool, Duration) {
++   /// Polls `future` on this thread, and whether a wake came in its last poll
++   /// or after it.
++   fn block_on<T>(session: &Arc<Session>, future: impl Future<Output = T>) -> (T, bool) {
+       let caller = Arc::new(Self {
+          session: Arc::downgrade(session),
+          thread:  thread::current(),
+@@ -538,23 +769,16 @@ impl Caller {
+       // `run_concurrent` polls the call before the other tasks, so a wake from
+       // an earlier poll may be for a task the last poll never reached.
+       let mut woken = false;
+-      let mut parked = Duration::ZERO;
+       let output = loop {
+          woken |= caller.state.swap(POLLING, Ordering::AcqRel) == WOKEN;
+          if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
+             break output;
+          }
+          while caller.state.load(Ordering::Acquire) == POLLING {
+-            let at = Instant::now();
+             thread::park();
+-            parked += at.elapsed();
+          }
+       };
+-      (
+-         output,
+-         caller.state.swap(DONE, Ordering::AcqRel) == WOKEN || woken,
+-         parked,
+-      )
++      (output, caller.state.swap(DONE, Ordering::AcqRel) == WOKEN || woken)
+    }
+ }
+ 
+@@ -622,14 +846,20 @@ impl Clock {
+    }
+ 
+    /// Counts guest code in, waking the ticker when none ran.
+-   pub(crate) fn enter(&self) {
++   pub(crate) fn enter(&self) -> Ticking<'_> {
+       if self.running.fetch_add(1, Ordering::AcqRel) == 0 {
+          self.ticker.unpark();
+       }
++      Ticking(&self.running)
+    }
++}
++
++#[must_use]
++pub(crate) struct Ticking<'a>(&'a AtomicUsize);
+ 
+-   pub(crate) fn leave(&self) {
+-      self.running.fetch_sub(1, Ordering::AcqRel);
++impl Drop for Ticking<'_> {
++   fn drop(&mut self) {
++      self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+ }
+ 
+@@ -652,6 +882,8 @@ pub(crate) struct Exec {
+ /// nothing ran while it looked.
+ static WORK: AtomicU64 = AtomicU64::new(0);
+ 
++pub(crate) static ASKED: AtomicUsize = AtomicUsize::new(0);
++
+ static EXEC: OnceLock<Exec> = OnceLock::new();
+ 
+ pub(crate) fn exec() -> Option<&'static Exec> {
+@@ -709,7 +941,8 @@ impl Exec {
+    }
+ 
+    /// Fires due timers between steps, so a session that keeps waking itself
+-   /// can't hold back sleeps and restarts.
++   /// can't hold back sleeps and restarts. Every plugin runs on this one
++   /// thread, so a panic of one must not end it.
+    fn serve(&self) -> ! {
+       loop {
+          self.busy.store(true, Ordering::Release);
+@@ -727,13 +960,22 @@ impl Exec {
+                Timer::Wake(done) => {
+                   let _ = done.send(());
+                },
+-               Timer::Run(run) => run(),
++               Timer::Run(run) => {
++                  if let Err(message) = contained(run) {
++                     log::error!("a plugin timer panicked: {message}");
++                  }
++               },
+             }
+          }
+          let ready = lock(&self.ready).pop_front();
+          if let Some(session) = ready {
+-            if let Some(host) = host() {
+-               session.step(&host.clock);
++            if let Some(host) = host()
++               && let Err(message) = contained(|| session.step(&host.clock))
++               && let Err(message) = contained(|| {
++                  session.trapped(&wasmtime::format_err!("its step panicked: {message}"));
++               })
++            {
++               log::error!("[{}] can't restart: {message}", session.shared.name);
+             }
+             continue;
+          }
+@@ -746,8 +988,8 @@ impl Exec {
+    }
+ }
+ 
+-/// Whether no plugin work is running or queued: the executor is parked with
+-/// nothing ready and the pool is idle. Tasks waiting on a timer still wait.
++/// Whether no plugin work is running or queued: no question is open, the
++/// executor is parked with nothing ready and the pool is idle. Tasks waiting on a timer still wait.
+ fn settled() -> bool {
+    let Some(exec) = exec() else {
+       return true;
+@@ -932,3 +1174,170 @@ fn next_job(started: &mut bool) -> Option<Work> {
+    }
+    job
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn host_job() -> Job {
++      Box::new(|_, _| Box::pin(async { Ok(()) }))
++   }
++
++   #[test]
++   fn a_burst_of_deferred_calls_is_kept_whole_and_in_order() {
++      let mut pending = Pending::default();
++      let burst = 4 * QUEUED as u64;
++      for id in 0..burst {
++         assert!(pending.defer(7, id), "deferred call {id} was dropped");
++      }
++      for _ in 0..QUEUED {
++         assert!(pending.host("job".into(), host_job()));
++      }
++      assert!(!pending.host("job".into(), host_job()));
++      assert!(pending.defer(7, burst));
++      for id in 0..burst {
++         assert!(matches!(pending.next(), Some(Queued::Deferred(7, next)) if next == id));
++      }
++      for _ in 0..QUEUED {
++         assert!(matches!(pending.next(), Some(Queued::Host(..))));
++      }
++      assert!(pending.host("job".into(), host_job()));
++      assert!(matches!(pending.next(), Some(Queued::Deferred(7, next)) if next == burst));
++      assert!(matches!(pending.next(), Some(Queued::Host(..))));
++      assert!(pending.next().is_none());
++   }
++
++   #[test]
++   fn a_waiting_hook_goes_before_the_executor_s_next_step() {
++      const LONG: Duration = Duration::from_secs(30);
++
++      let gate = Arc::new(Gate::default());
++      assert!(gate.enter(Wait::Executor));
++      let hook = {
++         let gate = Arc::clone(&gate);
++         thread::spawn(move || {
++            let entered = gate.enter(Wait::Worker(LONG));
++            if entered {
++               gate.leave();
++            }
++            entered
++         })
++      };
++      let until = Instant::now() + LONG;
++      while lock(&gate.holders).waiting == 0 {
++         assert!(Instant::now() < until, "the hook never waited");
++         thread::yield_now();
++      }
++      gate.leave();
++      assert!(gate.enter(Wait::Executor));
++      assert_eq!(lock(&gate.holders).waiting, 0, "the executor went first");
++      gate.leave();
++      assert!(hook.join().unwrap(), "the hook waited out the executor");
++   }
++
++   #[test]
++   fn only_the_first_hook_of_a_burst_waits_for_a_busy_store() {
++      let gate = Gate::default();
++      let burst = |hooks: u32, wait: Wait| {
++         let started = Instant::now();
++         for _ in 0..hooks {
++            assert!(!gate.enter(wait));
++         }
++         started.elapsed()
++      };
++      assert!(gate.enter(Wait::Executor));
++      assert!(burst(1, Wait::Hook) >= LOCK_WAIT);
++      assert!(burst(50, Wait::Hook) < 25 * LOCK_WAIT);
++      assert!(burst(1, Wait::Worker(LOCK_WAIT)) >= LOCK_WAIT);
++      gate.leave();
++      assert!(gate.enter(Wait::Hook));
++      assert!(burst(1, Wait::Hook) >= LOCK_WAIT);
++      gate.leave();
++   }
++
++   #[test]
++   fn deletes_a_plugin_kept_outlive_its_restart() {
++      let registry = phoenix_sigs::registry::GatewayRegistry::from_entries(vec![
++         phoenix_sigs::registry::GatewayEntry {
++            name:    DELETES[0].to_owned(),
++            slots:   Vec::new(),
++            handler: 0,
++         },
++      ]);
++      let event = registry.id(DELETES[0]).unwrap();
++      let shared = Shared::for_test(std::path::PathBuf::new());
++      for json in ["{\"id\":\"1\"}", "{\"id\":\"2\"}"] {
++         let session = Session::new(Arc::clone(&shared), Weak::new());
++         session.withhold(event, DELETES[0], json);
++         session.close();
++      }
++      assert_eq!(lock(&shared.withheld).len(), 2);
++   }
++
++   #[test]
++   fn a_timer_that_panics_leaves_the_executor_running() {
++      start_exec().unwrap();
++      let exec = exec().unwrap();
++      let (sender, fired) = std::sync::mpsc::channel();
++      exec.after(Duration::ZERO, Box::new(|| panic!("boom")));
++      exec.after(
++         Duration::from_millis(50),
++         Box::new(move || {
++            let _ = sender.send(());
++         }),
++      );
++      assert_eq!(fired.recv_timeout(Duration::from_secs(30)), Ok(()));
++   }
++
++   #[test]
++   fn guest_code_that_panics_stops_the_epoch_clock() {
++      let clock = Clock::start(Engine::default()).unwrap();
++      let outcome = contained(|| {
++         let _ticking = clock.enter();
++         panic!("boom");
++      });
++      assert!(outcome.is_err());
++      assert_eq!(clock.running.load(Ordering::Acquire), 0);
++   }
++
++   #[test]
++   fn deferred_calls_stop_at_their_own_bound() {
++      let mut pending = Pending::default();
++      for id in 0..DEFERRED as u64 {
++         assert!(pending.defer(1, id));
++      }
++      assert!(!pending.defer(1, 0));
++      assert!(pending.host("job".into(), host_job()));
++   }
++
++   #[test]
++   fn a_slow_step_names_what_it_finished_and_what_still_runs() {
++      let mut tasks = Tasks::default();
++      assert_eq!(tasks.describe(), "finished nothing, still running nothing");
++      let first = tasks.start("MESSAGE_CREATE".into());
++      let second = tasks.start("MESSAGE_CREATE".into());
++      let _ = tasks.start("deferred 14".into());
++      tasks.finish(first);
++      tasks.finish(second);
++      tasks.finish(second);
++      assert_eq!(
++         tasks.describe(),
++         "finished 2x MESSAGE_CREATE, still running deferred 14"
++      );
++   }
++
++   #[test]
++   fn slow_steps_share_one_line_per_window() {
++      let mut slow = SlowSteps::default();
++      let start = Instant::now();
++      let ms = Duration::from_millis;
++      assert_eq!(slow.note(start, ms(30)), Some((0, Duration::ZERO)));
++      assert_eq!(slow.note(start + ms(1), ms(40)), None);
++      assert_eq!(slow.note(start + ms(2), ms(35)), None);
++      assert_eq!(slow.note(start + STEP_LOGGED, ms(21)), Some((2, ms(40))));
++      assert_eq!(
++         slow.note(start + STEP_LOGGED * 2, ms(21)),
++         Some((0, Duration::ZERO))
++      );
++   }
++}
+diff --git a/crates/runtime/src/wasm/tabs.rs b/crates/runtime/src/wasm/tabs.rs
+index 574ee46d..a9095892 100644
+--- a/crates/runtime/src/wasm/tabs.rs
++++ b/crates/runtime/src/wasm/tabs.rs
+@@ -115,7 +115,7 @@ pub fn opened(tab: u64, user: u64) {
+       return;
+    };
+    let place = place_here();
+-   session.run(Box::new(move |accessor, exports| {
++   session.run("tab", Box::new(move |accessor, exports| {
+       Box::pin(async move {
+          match exports.ui.as_ref() {
+             Some(handler) => {
+diff --git a/plugins/valid-user/src/lib.rs b/plugins/valid-user/src/lib.rs
+index d6ed8402..6d4c5d84 100644
+--- a/plugins/valid-user/src/lib.rs
++++ b/plugins/valid-user/src/lib.rs
+@@ -10,7 +10,6 @@ use std::{
+    },
+ };
+ 
+-use exports::sunbird::plugin::rewrite_handler;
+ use sunbird::plugin::{
+    discord::{
+       Interceptor,
+@@ -38,10 +37,7 @@ use sunbird::plugin::{
+       Level,
+       write,
+    },
+-   rewrite::{
+-      enqueue,
+-      intercept,
+-   },
++   rewrite::enqueue,
+    stores::{
+       Cell,
+       sql,
+@@ -199,33 +195,38 @@ fn flush(
+    if entry.unknown.iter().any(|unknown| pending.contains_key(unknown)) {
+       return true;
+    }
+-   if entry.added {
+-      // The account can switch while a lookup runs, so the added mentions
+-      // leave out whoever is signed in when the update goes out.
+-      let Some(me) = account.id() else {
+-         return true;
+-      };
+-      entry.added = false;
+-      let mentions = entry
+-         .mentions
+-         .iter()
+-         .enumerate()
+-         .filter(|&(at, user)| at < entry.given || user.id.parse::<u64>() != Ok(me))
+-         .map(|(_, user)| user.clone())
+-         .collect();
+-      let update = Update {
+-         id: message,
+-         channel_id: channel,
+-         guild_id: entry.guild,
+-         mentions,
+-      };
+-      if let Err(err) = enqueue(Event::MessageUpdate.name(), &update.to_json()) {
+-         write(Level::Warn, &format!("updating a message: {err:?}"));
+-      }
++   if entry.added && !send(channel, message, entry, account) {
++      return true;
+    }
+    !entry.unknown.is_empty()
+ }
+ 
++fn send(channel: u64, message: u64, entry: &mut Waiting, account: &Account) -> bool {
++   // The account can switch while a lookup runs, so the added mentions leave
++   // out whoever is signed in when the update goes out.
++   let Some(me) = account.id() else {
++      return false;
++   };
++   entry.added = false;
++   let mentions = entry
++      .mentions
++      .iter()
++      .enumerate()
++      .filter(|&(at, user)| at < entry.given || user.id.parse::<u64>() != Ok(me))
++      .map(|(_, user)| user.clone())
++      .collect();
++   let update = Update {
++      id: message,
++      channel_id: channel,
++      guild_id: entry.guild,
++      mentions,
++   };
++   if let Err(err) = enqueue(Event::MessageUpdate.name(), &update.to_json()) {
++      write(Level::Warn, &format!("updating a message: {err:?}"));
++   }
++   true
++}
++
+ fn id_of(value: &Value, key: &str) -> Option<u64> {
+    value.get(key)?.unsigned()
+ }
+@@ -321,8 +322,9 @@ impl State {
+    }
+ 
+    /// Fills what is known now and waits on the rest, so the message updates
+-   /// once they arrive.
+-   fn watch(&mut self, message: &Value, account: &Account) {
++   /// once they arrive. A message that is `live` reached Discord before this
++   /// plugin, so what is known goes out as an update too.
++   fn watch(&mut self, message: &Value, account: &Account, live: bool) {
+       let (Some(id), Some(channel)) = (id_of(message, "id"), id_of(message, "channel_id")) else {
+          return;
+       };
+@@ -349,19 +351,23 @@ impl State {
+          .into_iter()
+          .filter(|unknown| self.queue(*unknown, ask))
+          .collect::<Vec<_>>();
+-      if unknown.is_empty() {
++      let mut entry = Waiting {
++         guild: id_of(message, "guild_id"),
++         added: live && mentions.len() > given,
++         mentions,
++         given,
++         unknown,
++      };
++      if entry.added {
++         send(channel, id, &mut entry, account);
++      }
++      if entry.unknown.is_empty() {
+          return;
+       }
+       if self.waiting.len() >= WAITING_MAX {
+          self.waiting.clear();
+       }
+-      self.waiting.insert((channel, id), Waiting {
+-         guild: id_of(message, "guild_id"),
+-         mentions,
+-         given,
+-         unknown,
+-         added: false,
+-      });
++      self.waiting.insert((channel, id), entry);
+    }
+ }
+ 
+@@ -427,7 +433,12 @@ async fn fetch() {
+          .and_then(|body| body.get("user"));
+       STATE.with_borrow_mut(|state| {
+          let account = Account::default();
+-         if state.learn(user, &account).is_none() {
++         if state.learn(user, &account).is_some() {
++            return;
++         }
++         if status == 0 || status >= 500 {
++            state.settle(id, None, &account);
++         } else {
+             state.miss(id, &account);
+          }
+       });
+@@ -451,8 +462,8 @@ impl Plugin for ValidUser {
+          author:  None,
+       };
+       HOOKS.set(vec![
+-         intercept(Hook::MessageCreate.into(), Event::MessageCreate.name(), all)?,
+-         intercept(Hook::MessageUpdate.into(), Event::MessageUpdate.name(), all)?,
++         subscribe(Hook::MessageCreate.into(), Event::MessageCreate.name(), all)?,
++         subscribe(Hook::MessageUpdate.into(), Event::MessageUpdate.name(), all)?,
+          subscribe(Hook::MessageDelete.into(), Event::MessageDelete.name(), all)?,
+          subscribe(
+             Hook::MessageDeleteBulk.into(),
+@@ -484,13 +495,12 @@ impl Plugin for ValidUser {
+       Ok(())
+    }
+ 
+-   fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
+-      STATE.with_borrow_mut(|state| state.watch(&payload.json(), &Account::default()));
+-      rewrite_handler::Verdict::Keep
+-   }
+-
+    async fn gateway_event(tag: Hook, payload: &Payload) {
+       let json = payload.json();
++      if matches!(tag, Hook::MessageCreate | Hook::MessageUpdate) {
++         STATE.with_borrow_mut(|state| state.watch(&json, &Account::default(), true));
++         return;
++      }
+       let Some(channel) = id_of(&json, "channel_id") else {
+          return;
+       };
+@@ -534,7 +544,7 @@ impl Plugin for ValidUser {
+             state.learn(message.get("author"), &account);
+          }
+          for message in &list {
+-            state.watch(message, &account);
++            state.watch(message, &account, false);
+          }
+       });
+       None

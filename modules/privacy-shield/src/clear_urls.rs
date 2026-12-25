@@ -5,35 +5,12 @@ use crate::sunbird::plugin::entities::Body;
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription};
 use crate::sunbird::plugin::messages::{SendHook, hook_send};
 use crate::sunbird::plugin::rewrite::{intercept, set_content};
-use crate::{Hook, ToJson as _, blocked};
+use crate::{Hook, ToJson as _, blocked, link_rules};
 use plumecord_sdk::percent_decoded;
 use sunbird_sdk::{Api, Event};
 
 const EVERYWHERE: &[&str] = &[
-    "utm_*",
-    "ref_src",
-    "ref_url",
-    "fbclid",
-    "gclid",
-    "dclid",
-    "gbraid",
-    "wbraid",
-    "msclkid",
-    "yclid",
-    "twclid",
-    "ttclid",
-    "igshid",
-    "igsh",
-    "mc_eid",
-    "mc_cid",
-    "_hsenc",
-    "_hsmi",
-    "mkt_tok",
-    "oly_anon_id",
-    "oly_enc_id",
-    "vero_id",
-    "wickedid",
-    "__s",
+    "ref_src", "ref_url", "gbraid", "wbraid", "ttclid", "igshid", "igsh", "_hsmi",
 ];
 
 const TWITTER: &[&str] = &[
@@ -62,54 +39,12 @@ const SITES: &[Site] = &[
         params: &["_r", "_t", "s", "t"],
     },
     Site {
-        domains: &["youtube.com", "youtu.be"],
-        params: &["feature", "pp", "si"],
-    },
-    Site {
-        domains: &["spotify.com", "soundcloud.com"],
+        domains: &["soundcloud.com"],
         params: &["si"],
     },
     Site {
         domains: AMAZON,
-        params: &[
-            "ref",
-            "ref_*",
-            "tag",
-            "psc",
-            "th",
-            "content-id",
-            "pd_rd_*",
-            "pf_rd_*",
-            "crid",
-            "dib",
-            "dib_tag",
-            "sprefix",
-            "qid",
-            "sr",
-            "linkCode",
-            "linkId",
-            "camp",
-            "creative",
-            "creativeASIN",
-            "_encoding",
-            "__mk_*",
-            "ascsubtag",
-            "social_share",
-            "dchild",
-            "rnid",
-            "aaxitk",
-            "hsa_cr_id",
-            "colid",
-            "coliid",
-            "refRID",
-            "spIA",
-            "skipTwisterOG",
-            "starsLeft",
-        ],
-    },
-    Site {
-        domains: &["reddit.com"],
-        params: &["share_id", "rdt", "ref_campaign", "ref_source"],
+        params: &["ref_*", "tag", "psc", "pd_rd_*", "pf_rd_*", "linkId"],
     },
     Site {
         domains: &["instagram.com", "threads.net", "threads.com"],
@@ -128,20 +63,13 @@ const SITES: &[Site] = &[
     },
     Site {
         domains: &["google.*"],
-        params: &[
-            "ved", "ei", "sca_esv", "sca_upv", "sxsrf", "gs_*", "oq", "aqs", "sourceid", "ie",
-            "rlz", "uact", "sclient", "bih", "biw", "client",
-        ],
+        params: &["gs_*", "sclient", "client"],
     },
     Site {
         domains: &["linkedin.com"],
         params: &[
-            "trk",
             "trkInfo",
-            "trackingId",
             "rcm",
-            "lipi",
-            "refId",
             "midToken",
             "midSig",
             "eid",
@@ -151,32 +79,17 @@ const SITES: &[Site] = &[
     Site {
         domains: &["ebay.*"],
         params: &[
-            "_trkparms",
-            "_trksid",
-            "hash",
-            "amdata",
-            "mkcid",
-            "mkevt",
-            "mkrid",
-            "campid",
-            "customid",
-            "toolid",
-            "_from",
+            "amdata", "mkcid", "mkevt", "mkrid", "campid", "customid", "toolid",
         ],
     },
     Site {
         domains: &["aliexpress.*", "aliexpress.us"],
         params: &[
-            "spm",
-            "scm",
             "aff_*",
             "algo_*",
             "pdp_*",
             "utparam",
-            "gps-id",
             "pvid",
-            "btsid",
-            "sk",
             "gatewayAdapt",
         ],
     },
@@ -208,12 +121,14 @@ fn matches(pattern: &str, key: &str) -> bool {
         .map_or(pattern == key, |prefix| key.starts_with(prefix))
 }
 
-fn tracker(key: &str, host: &str) -> bool {
-    EVERYWHERE.iter().any(|pattern| matches(pattern, key))
-        || SITES
-            .iter()
-            .filter(|site| on(host, site.domains))
-            .any(|site| site.params.iter().any(|pattern| matches(pattern, key)))
+fn tracker(key: &str, host: &str, listed: &link_rules::Fitting) -> bool {
+    listed.track(key)
+        || !listed.spared()
+            && (EVERYWHERE.iter().any(|pattern| matches(pattern, key))
+                || SITES
+                    .iter()
+                    .filter(|site| on(host, site.domains))
+                    .any(|site| site.params.iter().any(|pattern| matches(pattern, key))))
 }
 
 fn post(host: &str, path: &str) -> bool {
@@ -257,13 +172,14 @@ fn clean(url: &str, notes: &mut Vec<String>) -> String {
     };
     let post = post(host, path);
     let pairs = query.map_or_else(Vec::new, |query| query.split('&').collect());
+    let listed = query.map_or_else(link_rules::Fitting::default, |_| link_rules::fitting(url));
     let mut kept = Vec::with_capacity(pairs.len());
     for pair in &pairs {
         if pair.is_empty() {
             continue;
         }
         let key = percent_decoded(pair.split('=').next().unwrap_or_default())
-            .filter(|key| tracker(key, host));
+            .filter(|key| tracker(key, host, &listed));
         match key {
             Some(key) => {
                 stripped = true;

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, ErrorKind};
@@ -20,12 +21,14 @@ use crate::store::{
     Dirs, MAX_IMAGE, folder, image_path, is_sha, plain_file, read_plain, write_atomic,
 };
 use crate::theme::Fit;
+use crate::video::fit;
 
 pub const MAX_SIDE: u32 = 8192;
 pub const MAX_PIXELS: u64 = 24_000_000;
 pub const DRAW_SIDE: u32 = 2560;
 pub const BUCKET: u32 = 256;
 pub const MAX_CACHE: u64 = 256 << 20;
+pub const MAX_SOURCE: usize = 48 << 20;
 pub const BLURS: [u8; 6] = [0, 5, 10, 20, 30, 40];
 pub const SOFT: &str = "Small picture, it looks soft at this size";
 const SOFT_RATIO: u32 = 2;
@@ -69,7 +72,7 @@ pub enum Kind {
 pub enum ImageError {
     #[error("The wallpaper is not a PNG, JPEG, GIF or WebP image")]
     Type,
-    #[error("The wallpaper is larger than 12 MB or 24 megapixels")]
+    #[error("Pictures can be up to 48 MB and 24 megapixels, animated ones up to 12 MB")]
     TooLarge,
     #[error("The wallpaper is wider or taller than 8192 pixels")]
     TooWide,
@@ -412,6 +415,39 @@ fn sheet(bytes: &[u8], blur: u8, grow: bool) -> Option<(Rgb, Strip)> {
     ))
 }
 
+pub fn kept(bytes: Vec<u8>) -> Result<Vec<u8>, ImageError> {
+    if bytes.len() <= MAX_IMAGE {
+        return Ok(bytes);
+    }
+    let kind = sniff(&bytes).ok_or(ImageError::Type)?;
+    let size = dimensions(&bytes)?;
+    if bytes.len() > MAX_SOURCE || moves(&bytes) {
+        return Err(ImageError::TooLarge);
+    }
+    let (pixels, channels) = decoded(&bytes, kind, size)?;
+    drop(bytes);
+    let rgb = shrink(&pixels, channels, size, size);
+    drop(pixels);
+    within(&rgb, size).ok_or(ImageError::Damaged)
+}
+
+pub(crate) fn within(rgb: &[u8], size: (u32, u32)) -> Option<Vec<u8>> {
+    let mut longest = size.0.max(size.1);
+    loop {
+        let out = fit(size, longest);
+        let pixels = if out == size {
+            Cow::Borrowed(rgb)
+        } else {
+            Cow::Owned(shrink(rgb, 3, size, out))
+        };
+        let png = rgb_png(&pixels, out, Compression::Balanced)?;
+        if png.len() <= MAX_IMAGE {
+            return Some(png);
+        }
+        longest = longest * 7 / 8;
+    }
+}
+
 pub fn load(path: &Path) -> Result<Vec<u8>, ImageError> {
     let bytes = read_plain(path, MAX_ENTRY).map_err(|error| match error.kind() {
         ErrorKind::NotFound => ImageError::Missing,
@@ -458,13 +494,7 @@ fn prepare_rgb(
     let (width, height) = dimensions(bytes)?;
     let sharp = blur == 0 && reach != Reach::Natural;
     let (out_w, out_h) = fitted((width, height), target, reach, sharp);
-    DECODES.with(|count| count.set(count.get() + 1));
-    let (pixels, channels) = catch_unwind(AssertUnwindSafe(|| match kind {
-        Kind::Png => decode_png(bytes, width, height),
-        Kind::Jpeg => decode_jpeg(bytes, width, height),
-        Kind::Gif | Kind::Webp => anim::first(bytes, kind, (width, height)),
-    }))
-    .map_err(|_| ImageError::Damaged)??;
+    let (pixels, channels) = decoded(bytes, kind, (width, height))?;
     let mut rgb = resized(&pixels, channels, (width, height), (out_w, out_h));
     drop(pixels);
     let radius = blur_radius(blur, target, (out_w, out_h));
@@ -474,6 +504,20 @@ fn prepare_rgb(
         height: out_h,
         pixels: rgb,
     })
+}
+
+fn decoded(
+    bytes: &[u8],
+    kind: Kind,
+    (width, height): (u32, u32),
+) -> Result<(Vec<u8>, usize), ImageError> {
+    DECODES.with(|count| count.set(count.get() + 1));
+    catch_unwind(AssertUnwindSafe(|| match kind {
+        Kind::Png => decode_png(bytes, width, height),
+        Kind::Jpeg => decode_jpeg(bytes, width, height),
+        Kind::Gif | Kind::Webp => anim::first(bytes, kind, (width, height)),
+    }))
+    .map_err(|_| ImageError::Damaged)?
 }
 
 pub(crate) fn png_header(bytes: &[u8]) -> Option<(u32, u32)> {

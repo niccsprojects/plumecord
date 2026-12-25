@@ -21,6 +21,7 @@ pub struct Start<'a> {
     pub plumecord_running: bool,
     pub plumecord_starting: bool,
     pub moved_off: bool,
+    pub listed: bool,
     pub existing: bool,
     pub signing_in: bool,
     pub age: Duration,
@@ -72,10 +73,12 @@ pub fn decide(
         return Response::Ignore;
     }
     let started_clean = |last: &Status| {
-        matches!(
-            last.launch,
-            LaunchKind::Unsupported | LaunchKind::BootGuard | LaunchKind::Quarantined
-        ) && last.discord == *start.build
+        let clean = match last.launch {
+            LaunchKind::Unsupported => !start.listed,
+            LaunchKind::BootGuard | LaunchKind::Quarantined => true,
+            LaunchKind::Inject | LaunchKind::Asked => false,
+        };
+        clean && last.discord == *start.build
     };
     if last.is_some_and(started_clean) {
         return Response::Ignore;
@@ -152,6 +155,7 @@ mod tests {
             plumecord_running: false,
             plumecord_starting: false,
             moved_off: false,
+            listed: false,
             existing: false,
             signing_in: false,
             age: Duration::from_secs(age),
@@ -267,6 +271,25 @@ mod tests {
                 Response::Restart
             );
         }
+    }
+
+    #[test]
+    fn a_build_that_a_release_lists_since_gets_plumecord_back() {
+        let build = build();
+        let listed = Start {
+            listed: true,
+            ..vanilla(&build, 1)
+        };
+        let answer = |start: &Start<'_>, launch| {
+            let last = status(launch, build.clone());
+            decide(start, true, Some(&last), &mut Backoff::default(), NOW)
+        };
+        assert_eq!(answer(&listed, LaunchKind::Unsupported), Response::Restart);
+        assert_eq!(answer(&listed, LaunchKind::Quarantined), Response::Ignore);
+        assert_eq!(
+            answer(&vanilla(&build, 1), LaunchKind::Unsupported),
+            Response::Ignore
+        );
     }
 
     #[test]

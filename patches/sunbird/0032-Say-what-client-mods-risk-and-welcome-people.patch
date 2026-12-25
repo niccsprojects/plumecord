@@ -1,0 +1,823 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Say what client mods risk and welcome people
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui_shortcuts.rs |  21 +-
+ crates/runtime-desktop/src/onboarding.rs     | 330 +++++++++++++++----
+ crates/runtime-desktop/src/os.rs             |   1 +
+ crates/runtime-desktop/src/settings.rs       | 168 +++++++++-
+ crates/runtime-desktop/src/vencord_import.rs |  60 ++++
+ 5 files changed, 509 insertions(+), 71 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index 6ab4af82..5536c48d 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -8,6 +8,10 @@ use std::{
+       Mutex,
+       OnceLock,
+       PoisonError,
++      atomic::{
++         AtomicU8,
++         Ordering,
++      },
+    },
+ };
+ 
+@@ -23,6 +27,10 @@ static ORIGINAL: OnceLock<Dispatch> = OnceLock::new();
+ static DROP_EVENT: OnceLock<DropEvent> = OnceLock::new();
+ static KEY_DOWN: OnceLock<KeyDown> = OnceLock::new();
+ static AFTER: Mutex<&[&[u8; 1]]> = Mutex::new(&[]);
++static CAME: AtomicU8 = AtomicU8::new(WAITS);
++const WAITS: u8 = 0;
++const IGNORED: u8 = 1;
++const TAKEN: u8 = 2;
+ 
+ thread_local! {
+    static IN_INPUT: Cell<bool> = const { Cell::new(false) };
+@@ -110,10 +118,12 @@ fn alt_gr() -> bool {
+ /// Presses `keys` in turn as [`press`] does once the input GPUI is dispatching
+ /// now returns. A key-down inside a mouse listener redraws a dirty window while
+ /// GPUI holds that frame's mouse listeners, and the redraw panics.
++///
+ /// Only the UI thread may ask for this. From another the click may be over, and
+ /// the keys wait for whatever the user does next. So they would for a listener
+ /// Discord runs once the input is through, which gets one of its own.
+ pub fn press_after_input(keys: &'static [&'static [u8; 1]]) {
++   CAME.store(WAITS, Ordering::Release);
+    *AFTER.lock().unwrap_or_else(PoisonError::into_inner) = keys;
+    #[cfg(windows)]
+    if !IN_INPUT.get() {
+@@ -159,6 +169,14 @@ mod nudge {
+    }
+ }
+ 
++pub fn came_of_it() -> &'static str {
++   match CAME.load(Ordering::Acquire) {
++      WAITS => "its shortcut still waits for an input",
++      IGNORED => "nothing took its shortcut",
++      _ => "its shortcut was taken",
++   }
++}
++
+ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
+    let original = *ORIGINAL.wait();
+    let layout = KEY_DOWN.wait();
+@@ -295,7 +313,8 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+    let after = mem::take(&mut *AFTER.lock().unwrap_or_else(PoisonError::into_inner));
+    for key in after {
+       // SAFETY: this dispatcher's window and app stay live until it returns.
+-      unsafe { press(window, app, key) };
++      let taken = unsafe { press(window, app, key) };
++      CAME.store(if taken { TAKEN } else { IGNORED }, Ordering::Release);
+    }
+    crate::double_click::pane::run_queued(window, app.cast());
+    result
+diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
+index 4b9fc937..c49259a6 100644
+--- a/crates/runtime-desktop/src/onboarding.rs
++++ b/crates/runtime-desktop/src/onboarding.rs
+@@ -1,11 +1,12 @@
+-//! The first-launch modal: how the launcher starts Sunbird, saved to
+-//! `launcher.conf` however it is closed. A modal hook that installed but never
+-//! draws is a silent failure only this notices, so a modal that stays undrawn
+-//! hands over to [`crate::recovery`].
++//! The first-launch modal: over from another mod or a start with nothing. It
++//! counts as answered in `launcher.conf` however it is closed. A modal hook
++//! that installed but never draws is a silent failure only this notices, so a
++//! modal that stays undrawn hands over to [`crate::recovery`].
+ 
+ use std::{
+    sync::{
+       Arc,
++      LazyLock,
+       atomic::{
+          AtomicBool,
+          AtomicU64,
+@@ -13,33 +14,41 @@ use std::{
+       },
+    },
+    thread,
+-   time::{
+-      Duration,
+-      Instant,
+-   },
++   time::Duration,
+ };
+ 
+-use phoenix_runtime::discord;
++use phoenix_runtime::{
++   DialogSize,
++   discord,
++};
++use plumecord_import::Install;
+ 
+ use crate::{
+-   config::{
+-      self,
+-      LauncherConfig,
+-   },
++   config,
+    modal::{
+       self,
++      ModalButton,
+       ModalSection,
+       PageModalSpec,
+    },
++   os::{
++      DesktopOs as _,
++      Os,
++   },
++   vencord_import,
+ };
+ 
+ /// How long Discord's window may take to draw its first frame after sign-in.
+ const WINDOW_WAIT: Duration = Duration::from_secs(12);
+-/// How long an opened modal may take to reach a frame.
++/// How long an opened modal may take to reach a frame while the window shows.
+ const RENDER_WAIT: Duration = Duration::from_secs(5);
++const RENDER_POLL: Duration = Duration::from_millis(250);
++const HIDDEN_POLL: Duration = Duration::from_secs(1);
+ 
+ static PAGE: AtomicU64 = AtomicU64::new(0);
+ static ANSWERED: AtomicBool = AtomicBool::new(false);
++static OPEN_SETTINGS: LazyLock<modal::OnPress> = LazyLock::new(|| Arc::new(done));
++static FOUND: LazyLock<Vec<Install>> = LazyLock::new(vencord_import::found);
+ 
+ /// Shows the modal once Discord draws, on a thread of its own.
+ pub fn start() {
+@@ -56,14 +65,33 @@ fn run() {
+       while !discord::signed_in() {
+          thread::sleep(Duration::from_millis(250));
+       }
+-      let deadline = Instant::now() + WINDOW_WAIT;
+-      while !modal::window_seen() && Instant::now() < deadline {
+-         thread::sleep(Duration::from_millis(100));
++      wait_while_shown(
++         WINDOW_WAIT,
++         modal::window_seen,
++         Os::window_shown,
++         thread::sleep,
++      );
++   }
++}
++
++fn wait_while_shown(
++   mut left: Duration,
++   done: impl Fn() -> bool,
++   shown: impl Fn() -> bool,
++   sleep: impl Fn(Duration),
++) {
++   while !left.is_zero() && !done() {
++      if shown() {
++         sleep(RENDER_POLL);
++         left = left.saturating_sub(RENDER_POLL);
++      } else {
++         sleep(HIDDEN_POLL);
+       }
+    }
+    open();
+-   thread::sleep(RENDER_WAIT);
+-   if modal::rendered() || ANSWERED.load(Ordering::Acquire) {
++   let answered = || modal::rendered() || ANSWERED.load(Ordering::Acquire);
++   wait_while_shown(RENDER_WAIT, answered, Os::window_shown, thread::sleep);
++   if answered() {
+       return;
+    }
+    modal::close_page(PAGE.load(Ordering::Acquire));
+@@ -72,65 +100,237 @@ fn run() {
+ }
+ 
+ fn open() {
+-   let id = modal::open_page_closing(spec(), Some(Arc::new(finish)));
++   let spec = spec_for(vencord_import::subject(&FOUND).as_deref());
++   let id = modal::open_page_closing(spec, Some(Arc::new(finish)));
+    PAGE.store(id, Ordering::Release);
+ }
+ 
+-fn spec() -> PageModalSpec {
+-   let config = config::load();
+-   let switch =
+-      |id: &str, label: &str, description: &str, checked, set: fn(&mut LauncherConfig, bool)| {
+-         ModalSection::Switch {
+-            id: id.to_owned(),
+-            label: label.to_owned(),
+-            description: Some(description.to_owned()),
+-            checked,
+-            on_toggle: Arc::new(move |on| toggle(|config| set(config, on))),
+-         }
+-      };
++fn spec_for(subject: Option<&str>) -> PageModalSpec {
++   let mut sections = vec![
++      #[cfg(not(windows))]
++      ModalSection::Notice {
++         title:  String::new(),
++         text:   "Client mods like Plumecord are against Discord's Terms of Service. Discord can \
++                  see that your app is modified, and that can cost you your account."
++            .to_owned(),
++         danger: true,
++      },
++      ModalSection::Text {
++         title: None,
++         text:  "Plumecord is running. Discord looks the same for now, because almost every \
++                 feature starts off. You find them all in User Settings, under Plumecord Settings."
++            .to_owned(),
++      },
++   ];
++   match subject {
++      Some(subject) => sections.extend(ways(subject)),
++      None => sections.push(ModalSection::Footer(buttons(settings_open()))),
++   }
++   sections.push(ModalSection::Dialog {
++      subtitle: None,
++      size:     DialogSize::Medium,
++   });
+    PageModalSpec {
+-      title:    "Welcome to Plumecord".to_owned(),
+-      sections: vec![
+-         #[cfg(not(windows))]
+-         ModalSection::Text {
+-            title: None,
+-            text:  "Plumecord is running inside Discord. Choose how it starts; you can change \
+-                    this any time in User Settings -> Plumecord Settings -> General."
+-               .to_owned(),
+-         },
+-         switch(
+-            "sunbird-onboard-auto-start",
+-            "Start when you sign in",
+-            "Opens Discord with Plumecord when you sign in to Windows",
+-            config.auto_start,
+-            |config, on| config.auto_start = on,
+-         ),
+-         switch(
+-            "sunbird-onboard-auto-update",
+-            "Update Plumecord automatically",
+-            "Gets new versions from github.com before Discord opens",
+-            config.auto_update,
+-            |config, on| config.auto_update = on,
+-         ),
+-      ],
+-      frames:   Vec::new(),
++      title: "Welcome to Plumecord".to_owned(),
++      sections,
++      frames: Vec::new(),
+    }
+ }
+ 
+-fn toggle(change: impl FnOnce(&mut LauncherConfig)) {
+-   config::update(change);
+-   config::save_or_report();
+-   if !modal::replace_page(PAGE.load(Ordering::Acquire), spec()) {
+-      // An `AppKit` panel can't be rebuilt in place, so it is reopened with
+-      // the new state; closing the old one saves it, which is harmless.
++fn ways(subject: &str) -> [ModalSection; 2] {
++   let (label, on_press): (_, modal::OnPress) = if settings_open() {
++      ("Pick Features", Arc::clone(&OPEN_SETTINGS))
++   } else {
++      ("Start with Nothing", Arc::new(done))
++   };
++   [
++      ModalSection::Action {
++         label:       "Bring your setup over".to_owned(),
++         description: format!(
++            "Turns on the features you use in {subject}. You see the full list first"
++         ),
++         button:      ModalButton {
++            label:    format!("Import from {subject}"),
++            icon:     None,
++            size:     None,
++            danger:   false,
++            primary:  true,
++            on_press: Arc::new(import),
++         },
++      },
++      ModalSection::Action {
++         label:       "Start fresh".to_owned(),
++         description: "Nothing is turned on for you, you pick what you like".to_owned(),
++         button:      ModalButton {
++            label: label.to_owned(),
++            icon: None,
++            size: None,
++            danger: false,
++            primary: false,
++            on_press,
++         },
++      },
++   ]
++}
++
++fn import() {
++   done();
++   vencord_import::start_found(FOUND.clone());
++}
++
++fn settings_open() -> bool {
++   #[cfg(any(x86_desktop, target_os = "macos"))]
++   let ready = crate::gpui_shortcuts::ready();
++   #[cfg(not(any(x86_desktop, target_os = "macos")))]
++   let ready = false;
++   ready
++}
++
++fn done() {
++   modal::close_page(PAGE.load(Ordering::Acquire));
++   finish();
++}
++
++pub fn pressed(press: &modal::OnPress) {
++   #[cfg(any(x86_desktop, target_os = "macos"))]
++   if Arc::ptr_eq(press, &OPEN_SETTINGS) {
+       modal::close_page(PAGE.load(Ordering::Acquire));
+-      open();
++      crate::settings::open_from_outside();
++   } else if Arc::ptr_eq(press, &vencord_import::SHOW_FEATURES) {
++      crate::gpui::select_features_on();
++      crate::settings::open_from_outside();
++   }
++   #[cfg(not(any(x86_desktop, target_os = "macos")))]
++   let _ = press;
++}
++
++fn buttons(opens: bool) -> Vec<ModalButton> {
++   let button = |label: &str, primary, on_press| {
++      ModalButton {
++         label: label.to_owned(),
++         icon: None,
++         size: None,
++         danger: false,
++         primary,
++         on_press,
++      }
++   };
++   if opens {
++      vec![
++         button("Not Now", false, Arc::new(done)),
++         button("Pick Features", true, Arc::clone(&OPEN_SETTINGS)),
++      ]
++   } else {
++      vec![button("Done", true, Arc::new(done))]
+    }
+ }
+ 
+-/// Saves the toggles with `onboarded` set, so the modal never returns.
+ fn finish() {
+    ANSWERED.store(true, Ordering::Release);
+    config::update(|config| config.onboarded = true);
+    config::save_or_report();
++   if !FOUND.is_empty() {
++      vencord_import::offered();
++   }
++   vencord_import::after_start();
++}
++
++#[cfg(test)]
++mod tests {
++   use std::cell::Cell;
++
++   use super::*;
++
++   #[test]
++   fn the_wait_for_the_window_counts_only_while_it_shows() {
++      let waited = Cell::new(Duration::ZERO);
++      let sleep = |time| waited.set(waited.get() + time);
++      let day = Duration::from_secs(24 * 60 * 60);
++      let restored = || waited.get() >= day;
++      wait_while_shown(WINDOW_WAIT, || false, restored, sleep);
++      assert_eq!(waited.get(), day + WINDOW_WAIT);
++
++      waited.set(Duration::ZERO);
++      let drawn = || waited.get() >= day + RENDER_POLL;
++      wait_while_shown(WINDOW_WAIT, drawn, restored, sleep);
++      assert_eq!(waited.get(), day + RENDER_POLL);
++   }
++
++   fn labels(spec: &PageModalSpec) -> Vec<(Option<&str>, &str, bool)> {
++      spec
++         .sections
++         .iter()
++         .flat_map(|section| {
++            let (about, buttons) = match section {
++               ModalSection::Action {
++                  description,
++                  button,
++                  ..
++               } => (Some(description.as_str()), std::slice::from_ref(button)),
++               ModalSection::Footer(buttons) => (None, buttons.as_slice()),
++               _ => (None, &[][..]),
++            };
++            buttons
++               .iter()
++               .map(move |button| (about, button.label.as_str(), button.primary))
++         })
++         .collect()
++   }
++
++   #[test]
++   fn a_found_setup_gives_two_ways_to_start() {
++      let spec = spec_for(Some("Equicord"));
++      assert_eq!(labels(&spec), [
++         (
++            Some("Turns on the features you use in Equicord. You see the full list first"),
++            "Import from Equicord",
++            true
++         ),
++         (
++            Some("Nothing is turned on for you, you pick what you like"),
++            "Start with Nothing",
++            false
++         ),
++      ]);
++   }
++
++   #[test]
++   fn the_welcome_only_asks_how_to_start() {
++      for subject in [None, Some("Vencord")] {
++         let spec = spec_for(subject);
++         assert!(
++            spec
++               .sections
++               .iter()
++               .all(|section| !matches!(section, ModalSection::Switch { .. }))
++         );
++         assert!(spec.sections.iter().any(|section| {
++            matches!(section, ModalSection::Dialog {
++               size: DialogSize::Medium,
++               ..
++            })
++         }));
++         assert!(!labels(&spec).is_empty());
++      }
++   }
++
++   #[test]
++   fn without_another_mod_nothing_about_an_import_shows() {
++      let spec = spec_for(None);
++      assert_eq!(labels(&spec)[0], (None, "Done", true));
++      assert!(labels(&spec).iter().all(|(_, label, _)| !label.contains("Import")));
++   }
++
++   #[test]
++   fn the_main_button_leads_to_the_features() {
++      let main = |opens| {
++         buttons(opens)
++            .iter()
++            .filter(|button| button.primary)
++            .map(|button| (button.label.clone(), Arc::ptr_eq(&button.on_press, &OPEN_SETTINGS)))
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(main(true), [("Pick Features".to_owned(), true)]);
++      assert_eq!(main(false), [("Done".to_owned(), false)]);
++   }
+ }
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index 8d58729d..095db08a 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -110,6 +110,7 @@ mod windows {
+       fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
+       fn IsHungAppWindow(hwnd: isize) -> i32;
++      fn IsIconic(hwnd: isize) -> i32;
+    }
+ 
+    #[repr(C)]
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index e282af6b..20190c0d 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -16,7 +16,8 @@
+ //! 3. Discord's page-changed handler closes Sunbird on every page change but
+ //!    that one, and the select every sidebar row's click runs with its page
+ //!    (the one already shown too) closes it first. Settings select Account each
+-//!    time they open, which closes Sunbird too.
++//!    time they open, which closes Sunbird too, unless [`open_from_outside`]
++//!    opened them.
+ //!
+ //! Sunbird never writes the page byte itself; only Discord's setter does. While
+ //! Sunbird is open, the sidebar's selected-page map answers no page during the
+@@ -30,7 +31,9 @@ use std::{
+    },
+    ptr,
+    sync::{
++      Mutex,
+       OnceLock,
++      PoisonError,
+       atomic::{
+          AtomicBool,
+          AtomicU8,
+@@ -39,6 +42,10 @@ use std::{
+          Ordering,
+       },
+    },
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
+@@ -118,6 +125,15 @@ type SidebarFn = unsafe extern "C" fn(
+    cx: *mut c_void,
+ ) -> *mut RawAnyElement;
+ 
++type FlaggedSidebarFn = unsafe extern "C" fn(
++   sret: *mut RawAnyElement,
++   host_state: *mut c_void,
++   host_data: *mut c_void,
++   flag: usize,
++   window: *mut c_void,
++   cx: *mut c_void,
++) -> *mut RawAnyElement;
++
+ const SIDEBAR_ARGS: usize = 5;
+ 
+ /// `fn(&mut HostState, &mut Context)`. Its result, if any, passes through.
+@@ -275,6 +291,7 @@ static OPEN: AtomicBool = AtomicBool::new(false);
+ static ORIG_SECTION: OnceLock<OrigSection> = OnceLock::new();
+ static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
+ static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
++static ORIG_FLAGGED_SIDEBAR: OnceLock<FlaggedSidebarFn> = OnceLock::new();
+ static ORIG_SELECTED: OnceLock<SelectedFn> = OnceLock::new();
+ static TITLE: OnceLock<Title> = OnceLock::new();
+ static ORIG_HEADER: OnceLock<HeaderFn> = OnceLock::new();
+@@ -290,6 +307,67 @@ static ORIG_SELECT: OnceLock<SelectFn> = OnceLock::new();
+ /// A Sunbird row was clicked and the Privacy page is still to be selected.
+ static PENDING: AtomicBool = AtomicBool::new(false);
+ static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
++static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
++
++#[derive(Clone, Copy)]
++struct Opening {
++   asked: Instant,
++   begun: bool,
++   drawn: Option<Instant>,
++}
++
++impl Opening {
++   const LIMIT: Duration = Duration::from_secs(10);
++   const SETTLE: Duration = Duration::from_millis(250);
++
++   const fn new(asked: Instant) -> Self {
++      Self {
++         asked,
++         begun: false,
++         drawn: None,
++      }
++   }
++
++   fn picks(&self, now: Instant) -> bool {
++      let (from, long) = self
++         .drawn
++         .map_or((self.asked, Self::LIMIT), |drawn| (drawn, Self::SETTLE));
++      now.saturating_duration_since(from) < long
++   }
++}
++
++fn opening() -> std::sync::MutexGuard<'static, Option<Opening>> {
++   OPENING.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn stays_open() -> bool {
++   let mut opening = opening();
++   let stays = opening
++      .as_mut()
++      .is_some_and(|opening| {
++         let picks = opening.picks(Instant::now());
++         opening.begun |= picks;
++         picks
++      });
++   drop(opening);
++   if stays {
++      PENDING.store(true, Ordering::Release);
++   }
++   stays
++}
++
++fn sidebar_drawn() {
++   if let Some(opening) = opening().as_mut()
++      && opening.drawn.is_none()
++   {
++      opening.begun = true;
++      opening.drawn = Some(Instant::now());
++      log::info!(
++         "desktop settings: opened on Plumecord after {} ms",
++         opening.asked.elapsed().as_millis()
++      );
++   }
++}
+ /// [`locate::SettingsTitle::state_arg`].
+ static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
+ /// [`locate::SettingsTitle::takes_page`].
+@@ -737,13 +815,33 @@ fn hook_unselect(
+    let Some(_) = found(ix.hookable(rows.sidebar)) else {
+       return false;
+    };
+-   if let Some(args) = rows.sidebar_args.filter(|&args| args > SIDEBAR_ARGS) {
+-      log::warn!("desktop settings: the sidebar takes {args} arguments");
++   let flagged = rows.sidebar_flag && rows.sidebar_args == Some(SIDEBAR_ARGS + 1);
++   if let Some(args) = rows
++      .sidebar_args
++      .filter(|&args| !flagged && (args > SIDEBAR_ARGS || rows.sidebar_flag))
++   {
++      log::warn!("desktop settings: the sidebar takes {args} arguments in an unknown order");
+       return false;
+    }
+    if !hook_selected(image, ix, rows) {
+       return false;
+    }
++   if flagged {
++      // SAFETY: runs from `prepare` before Discord's threads; the sidebar
++      // render takes `(sret, state, data, flag, window, cx)`.
++      let Some(orig) = (unsafe {
++         crate::hook_sret::<FlaggedSidebarFn>(
++            image,
++            rows.sidebar,
++            flagged_sidebar_detour as *const () as usize,
++            "desktop settings: sidebar hook failed",
++         )
++      }) else {
++         return false;
++      };
++      let _ = ORIG_FLAGGED_SIDEBAR.set(orig);
++      return true;
++   }
+    // SAFETY: runs from `prepare` before Discord's threads; the sidebar render
+    // takes `(sret, state, data, window, cx)`.
+    let Some(orig) = (unsafe {
+@@ -877,6 +975,7 @@ unsafe fn draw_sidebar(
+          unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
+          AFTER_EXPERIENCE.set(false);
+          NEXT_CATEGORY.set(ptr::null_mut());
++         sidebar_drawn();
+          if PENDING.swap(false, Ordering::AcqRel) {
+             select_host(host_state, cx);
+          }
+@@ -941,7 +1040,7 @@ unsafe extern "C" fn select_detour(
+       ORIG_SELECT.get().map_or(0, |orig| unsafe { orig(state, page, cx, spare) }),
+       |kept| {
+          PENDING.store(false, Ordering::Release);
+-         if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
++         if !SELECTING.get() && !stays_open() && OPEN.swap(false, Ordering::AcqRel) {
+             refresh();
+             phoenix_runtime::off_thread::later(phoenix_runtime::offer_pending_restart);
+          }
+@@ -959,7 +1058,7 @@ unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) ->
+       "settings::page_changed",
+       ORIG_PAGE_CHANGED.get().map_or(0, |orig| unsafe { orig(state, cx) }),
+       |kept| {
+-         if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
++         if !SELECTING.get() && !stays_open() && OPEN.swap(false, Ordering::AcqRel) {
+             phoenix_runtime::off_thread::later(phoenix_runtime::offer_pending_restart);
+          }
+          let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
+@@ -1120,6 +1219,36 @@ unsafe extern "C" fn entry_clicked(
+    open();
+ }
+ 
++#[cfg(any(x86_desktop, target_os = "macos"))]
++pub fn open_from_outside() {
++   if !crate::gpui_shortcuts::ready() || !hooked() {
++      return stayed_shut("their shortcut or page is out of reach");
++   }
++   let asked = Instant::now();
++   *opening() = Some(Opening::new(asked));
++   open();
++   crate::gpui_shortcuts::press_after_input(&[b","]);
++   let _ = std::thread::Builder::new()
++      .name("sunbird-settings-opening".to_owned())
++      .spawn(move || {
++         std::thread::sleep(Duration::from_secs(1));
++         if opening()
++            .take_if(|opening| opening.asked == asked && !opening.begun)
++            .is_some()
++         {
++            PENDING.store(false, Ordering::Release);
++            OPEN.store(false, Ordering::Release);
++            stayed_shut(crate::gpui_shortcuts::came_of_it());
++         }
++      });
++}
++
++#[cfg(any(x86_desktop, target_os = "macos"))]
++fn stayed_shut(why: &str) {
++   log::warn!("desktop settings: they did not open from outside, {why}");
++   phoenix_ui_desktop::toast("Open User Settings, then Plumecord Settings");
++}
++
+ #[cfg(windows)]
+ pub fn section_title() -> &'static str {
+    SECTION_TEXT.to_str().unwrap_or_default()
+@@ -1239,3 +1368,32 @@ unsafe fn render_section(
+    }
+    false
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn only_the_page_discord_opens_on_is_passed_over() {
++      let asked = Instant::now();
++      let after = |ms| asked + Duration::from_millis(ms);
++      let mut opening = Opening::new(asked);
++      assert!(opening.picks(after(0)));
++      assert!(opening.picks(after(3_000)), "a slow first time");
++      assert!(!opening.picks(after(10_000)), "they never opened");
++      opening.drawn = Some(after(3_000));
++      assert!(opening.picks(after(3_100)));
++      assert!(!opening.picks(after(3_250)), "a click");
++   }
++
++   #[test]
++   fn sunbird_outlasts_the_page_discord_opens_on() {
++      PENDING.store(false, Ordering::Release);
++      assert!(!stays_open(), "nothing was asked for");
++      *opening() = Some(Opening::new(Instant::now()));
++      assert!(stays_open());
++      assert!(PENDING.swap(false, Ordering::AcqRel), "its page is picked again");
++      assert!(opening().take().is_some_and(|opening| opening.begun));
++      assert!(!stays_open());
++   }
++}
+diff --git a/crates/runtime-desktop/src/vencord_import.rs b/crates/runtime-desktop/src/vencord_import.rs
+index e84c2b27..3dc97216 100644
+--- a/crates/runtime-desktop/src/vencord_import.rs
++++ b/crates/runtime-desktop/src/vencord_import.rs
+@@ -2,6 +2,50 @@ use plumecord_discovery::old_app::{
+    Blocker,
+    blocker,
+ };
++pub fn found() -> Vec<Install> {
++   if !modal::hooked() || phoenix_runtime::safe_mode() {
++      return Vec::new();
++   }
++   let Some(state) = phoenix_runtime::state() else {
++      return Vec::new();
++   };
++   let installs = find(&Roots::from_env());
++   if should_prompt(&State::load(&state.home), &installs) {
++      installs
++   } else {
++      Vec::new()
++   }
++}
++
++pub fn subject(installs: &[Install]) -> Option<String> {
++   kinds(installs).into_iter().next()
++}
++
++pub fn offered() {
++   let Some(home) = phoenix_runtime::state().map(|state| state.home.as_path()) else {
++      return;
++   };
++   if let Err(err) = note_offered(home) {
++      log::error!("vencord import: the state was not saved, {}", err.kind());
++   }
++}
++
++fn note_offered(home: &Path) -> io::Result<()> {
++   let mut state = State::load(home);
++   if state.prompted {
++      return Ok(());
++   }
++   state.prompted = true;
++   state.save(home)
++}
++
++pub fn start_found(installs: Vec<Install>) {
++   let _ = thread::Builder::new()
++      .name("plumecord-import".to_owned())
++      .spawn(move || start(Some(installs)));
++}
++
++   let subject = subject(installs).unwrap_or_else(|| Kind::Vencord.name().to_owned());
+    let id = modal::open_page_closing(page(&plan, old_app_note().as_deref(), import), None);
+ fn old_app_note() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+@@ -16,6 +60,22 @@ fn page(plan: &Arc<Plan>, note: Option<&str>, work: fn(&Plan)) -> PageModalSpec
+       text.push_str("\n\n");
+       text.push_str(note);
+    }
++   fn an_offer_in_the_welcome_is_not_repeated() {
++      let home = scratch("welcome-offer");
++      let state = remembered(false);
++      state.save(&home).unwrap();
++      super::note_offered(&home).unwrap();
++      let saved = State::load(&home);
++      assert!(saved.prompted);
++      assert_eq!(saved.pending, state.pending);
++      assert_ne!(
++         next(&saved, || vec![install(Kind::Vencord)]),
++         Next::Prompt(vec![install(Kind::Vencord)])
++      );
++      std::fs::remove_dir_all(home).unwrap();
++   }
++
++   #[test]
+       let spec = page(&plan, None, waits_for_an_answer);
+       let spec = page(&plan, Some("About the old app"), waits_for_an_answer);
+       let spec = page(&Arc::new(plan), None, waits_for_an_answer);

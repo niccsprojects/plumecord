@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -6,11 +5,10 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use png::Compression;
 use thiserror::Error;
 
-use crate::store::{MAX_IMAGE, open_plain};
-use crate::wallpaper::{rgb_png, shrink};
+use crate::store::{in_cloud, open_plain};
+use crate::wallpaper::within;
 
 pub const STILL_ARG: &str = "--video-still";
 pub const EXTENSIONS: [&str; 3] = ["mp4", "m4v", "webm"];
@@ -53,6 +51,18 @@ pub enum VideoError {
     Timeout,
     #[error("Couldn't take a still from the video")]
     Failed,
+    #[error("Windows needs the HEVC Video Extensions from the Microsoft Store for this video")]
+    Hevc,
+    #[error("Windows needs the AV1 Video Extension from the Microsoft Store for this video")]
+    Av1,
+    #[error(
+        "This Windows has no media features. Add the Media Feature Pack under Optional features in Windows Settings"
+    )]
+    NoMedia,
+    #[error("The video is only in the cloud. Download it to this PC first")]
+    InCloud,
+    #[error("The video takes too much of this PC's processor")]
+    Heavy,
 }
 
 impl VideoError {
@@ -66,6 +76,11 @@ impl VideoError {
             Self::Missing => 14,
             Self::Timeout => 15,
             Self::Failed => 16,
+            Self::Hevc => 17,
+            Self::Av1 => 18,
+            Self::NoMedia => 19,
+            Self::InCloud => 20,
+            Self::Heavy => 21,
         }
     }
 
@@ -78,6 +93,11 @@ impl VideoError {
             13 => Self::Codec,
             14 => Self::Missing,
             15 => Self::Timeout,
+            17 => Self::Hevc,
+            18 => Self::Av1,
+            19 => Self::NoMedia,
+            20 => Self::InCloud,
+            21 => Self::Heavy,
             _ => Self::Failed,
         }
     }
@@ -97,7 +117,13 @@ pub fn probe(path: &Path) -> Result<(u32, u32), VideoError> {
 }
 
 pub fn open(path: &Path) -> Result<(File, (u32, u32)), VideoError> {
-    let mut file = open_plain(path).map_err(|_| VideoError::Missing)?;
+    let mut file = open_plain(path).map_err(|_| {
+        if in_cloud(path) {
+            VideoError::InCloud
+        } else {
+            VideoError::Missing
+        }
+    })?;
     let len = file.metadata().map_err(|_| VideoError::Missing)?.len();
     if len > MAX_VIDEO {
         return Err(VideoError::TooLarge);
@@ -435,20 +461,7 @@ pub fn still(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, VideoError
         .iter()
         .flat_map(|&[b, g, r, _]| [r, g, b])
         .collect();
-    let mut side = width.max(height);
-    loop {
-        let out = fit((width, height), side);
-        let pixels = if out == (width, height) {
-            Cow::Borrowed(rgb.as_slice())
-        } else {
-            Cow::Owned(shrink(&rgb, 3, (width, height), out))
-        };
-        let png = rgb_png(&pixels, out, Compression::Balanced).ok_or(VideoError::Failed)?;
-        if png.len() <= MAX_IMAGE {
-            return Ok(png);
-        }
-        side = side * 7 / 8;
-    }
+    within(&rgb, (width, height)).ok_or(VideoError::Failed)
 }
 
 pub fn collect(mut command: Command, timeout: Duration, cap: usize) -> Result<Vec<u8>, VideoError> {

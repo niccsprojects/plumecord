@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::convert::Chosen;
-use crate::locate::Install;
-use crate::plan::{Change, ENHANCED, LOGGER, Pending, Target, carry, keep, spread};
+use crate::locate::{Install, Kind};
+use crate::plan::{Change, ENHANCED, LOGGER, Pending, Plan, Target, carry, keep, spread};
 
 pub const STATE_FILE: &str = "import.json";
 pub const BACKUPS: &str = "import-backups";
@@ -22,6 +22,7 @@ const KEEP: usize = 3;
 
 const PLUGINS_FILE: &str = "plugins.json";
 const THEMES_FILE: &str = "themes.json";
+const NOTED: &str = "before.json";
 const ADDED_THEMES: &str = "themes-added.json";
 const SAVED: [&str; 3] = [PLUGINS_FILE, STATE_FILE, THEMES_FILE];
 
@@ -30,6 +31,31 @@ const SAVED: [&str; 3] = [PLUGINS_FILE, STATE_FILE, THEMES_FILE];
 pub struct State {
     pub prompted: bool,
     pub pending: Pending,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival: Option<Arrival>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arrival {
+    pub source: Kind,
+    pub leaves_some: bool,
+}
+
+impl Arrival {
+    #[must_use]
+    pub fn text(self, on: usize) -> (String, String) {
+        let mut body = match on {
+            0 => "No feature is on".to_owned(),
+            1 => "1 feature is on".to_owned(),
+            on => format!("{on} features are on"),
+        };
+        if self.leaves_some {
+            body.push_str(
+                ". Not everything could come along. Import under General shows the list again",
+            );
+        }
+        (format!("Your {} setup is here", self.source.name()), body)
+    }
 }
 
 impl State {
@@ -43,6 +69,23 @@ impl State {
 
     pub fn save(&self, home: &Path) -> io::Result<()> {
         write_atomic(&home.join(STATE_FILE), &self.bytes()?)
+    }
+
+    pub fn arrive(home: &Path, plan: &Plan) -> io::Result<()> {
+        let mut state = Self::load(home);
+        state.arrival = Some(Arrival {
+            source: plan.source,
+            leaves_some: plan.leaves_some(),
+        });
+        state.save(home)
+    }
+
+    pub fn take_arrival(&mut self, home: &Path) -> io::Result<Option<Arrival>> {
+        let arrival = self.arrival.take();
+        if arrival.is_some() {
+            self.save(home)?;
+        }
+        Ok(arrival)
     }
 
     fn bytes(&self) -> io::Result<Vec<u8>> {
@@ -121,6 +164,59 @@ pub fn latest(home: &Path) -> Option<PathBuf> {
         .map(|newest| backups.join(newest.to_string()))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Before {
+    #[default]
+    Import,
+    File,
+    Off,
+    Back,
+}
+
+impl Before {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Import => "the import",
+            Self::File => "loading a file",
+            Self::Off => "turning everything off",
+            Self::Back => "the last Go Back",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Noted {
+    pub before: Before,
+    pub lists: BTreeMap<String, Option<Value>>,
+    pub theme: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backup {
+    pub path: PathBuf,
+    pub taken: u64,
+    pub noted: Noted,
+}
+
+pub fn note(backup: &Path, noted: &Noted) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(noted).map_err(io::Error::other)?;
+    write_atomic(&backup.join(NOTED), &bytes)
+}
+
+#[must_use]
+pub fn newest(home: &Path) -> Option<Backup> {
+    let path = latest(home)?;
+    let taken = path.file_name()?.to_str()?.parse().ok()?;
+    let noted = fs::read(path.join(NOTED))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    Some(Backup { path, taken, noted })
+}
+
 pub fn restore(home: &Path) -> io::Result<()> {
     let backup = latest(home).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     restore_from(home, &backup)
@@ -132,7 +228,7 @@ pub fn undo(home: &Path, backup: &Path) -> io::Result<()> {
     sync_dir(backup.parent())
 }
 
-fn restore_from(home: &Path, backup: &Path) -> io::Result<()> {
+pub fn restore_from(home: &Path, backup: &Path) -> io::Result<()> {
     let saved: Vec<Option<Vec<u8>>> = SAVED
         .iter()
         .map(|name| existing(&backup.join(name)))

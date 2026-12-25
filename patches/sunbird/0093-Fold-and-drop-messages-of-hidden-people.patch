@@ -1,0 +1,1503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:44:29 +0100
+Subject: [PATCH] Fold and drop messages of hidden people
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |   7 +
+ .../tests/plugins/block_keywords.rs           |   4 +
+ crates/runtime-desktop/src/holds.rs           |   4 +
+ crates/runtime-desktop/src/lib.rs             |   6 +
+ crates/runtime-desktop/src/message_folds.rs   |  76 ++++++
+ crates/runtime-desktop/src/spam.rs            | 177 +++++++++++++
+ crates/runtime/src/folds.rs                   |  53 ++++
+ crates/runtime/src/hidden_authors.rs          |  74 ++++++
+ crates/runtime/src/lib.rs                     |   2 +
+ crates/runtime/src/wasm/imports.rs            |  28 ++-
+ crates/runtime/src/wasm/mod.rs                |   1 +
+ crates/sigs/src/locate.rs                     |  29 +++
+ crates/sigs/src/locate/message_folds.rs       |  46 ++++
+ crates/sigs/src/locate/spam.rs                | 181 ++++++++++++++
+ crates/sigs/src/located.rs                    |  10 +
+ plugins/block-keywords/src/entries.rs         |  58 +++++
+ plugins/block-keywords/src/lib.rs             | 235 +++++++++++-------
+ plugins/no-blocked-messages/src/lib.rs        |  30 ++-
+ 18 files changed, 932 insertions(+), 89 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/message_folds.rs
+ create mode 100644 crates/runtime-desktop/src/spam.rs
+ create mode 100644 crates/runtime/src/folds.rs
+ create mode 100644 crates/runtime/src/hidden_authors.rs
+ create mode 100644 crates/sigs/src/locate/message_folds.rs
+ create mode 100644 crates/sigs/src/locate/spam.rs
+ create mode 100644 plugins/block-keywords/src/entries.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index eab35fd2..391ec374 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -874,10 +874,17 @@ impl Busy<'_> {
+       self.deliver("event for the change", &change.frame());
+    }
+ 
++   #[must_use]
++   pub fn lets_through(&self, name: &str, data: &impl Serialize) -> bool {
++      while self.app.session.taken().is_some() {}
++      let data = serde_json::to_string(data).expect("the event is JSON");
+       let _ = self
+          .app
+          .session
+          .deliver(&format!(r#"{{"t":{name:?},"d":{data}}}"#));
++      self.app.session.taken().is_some()
++   }
++
+    #[must_use]
+    pub fn draws(&self, spot: Decoration, id: u64) -> bool {
+       phoenix_runtime::wasm_decorate(spot, id).is_some_and(|drawn| !drawn.is_empty())
+diff --git a/crates/plugin-harness/tests/plugins/block_keywords.rs b/crates/plugin-harness/tests/plugins/block_keywords.rs
+index fdc845d1..aaf06549 100644
+--- a/crates/plugin-harness/tests/plugins/block_keywords.rs
++++ b/crates/plugin-harness/tests/plugins/block_keywords.rs
+@@ -1,3 +1,4 @@
++use phoenix_runtime::folds;
+ use plugin_harness::{
+    Change,
+    Event,
+@@ -5,6 +6,9 @@ use plugin_harness::{
+    scenario,
+ };
+ 
++#[path = "../../../../plugins/block-keywords/src/entries.rs"]
++mod entries;
++
+ scenario!(keeps_a_message_with_a_blocked_word_from_discord, |app| {
+    app.setting("blockedWords").text("spoiler\nleak");
+ 
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index a3d18aa3..038d2596 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -677,6 +677,10 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+             composer::hide_gift(false);
+          },
+          Hold::Spotify(tweak) => spotify::release(tweak),
++         #[cfg(windows)]
++         Hold::ShowSpam => crate::spam::release(),
++         #[cfg(not(windows))]
++         Hold::ShowSpam => {},
+          Hold::QuickReactions(_) => reactions_gone = true,
+          Hold::AvatarViewer
+          | Hold::FavoriteMedia
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index a7577211..7cac7a2e 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -252,6 +252,8 @@ mod shortcuts;
+ mod sidebar;
+ mod slider;
+ mod sound_volume;
++#[cfg(windows)]
++mod spam;
+ mod spotify;
+ mod sticker;
+ mod stream;
+@@ -274,12 +276,14 @@ mod user_link;
+ mod user_panel;
+ #[cfg(windows)]
+ mod voice_line;
++#[cfg(windows)]
+ mod voice_card;
+ #[cfg(windows)]
+ mod layer_fade;
+ #[cfg(windows)]
+ mod settings_menu;
+ #[cfg(windows)]
++mod message_folds;
+ mod user_settings;
+ mod vencord_import;
+ #[cfg(windows)]
+@@ -817,12 +821,14 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("user_panel", || user_panel::install(&image, &ix));
+    #[cfg(windows)]
+    feature("voice_line", || voice_line::install(&image, &ix));
++   #[cfg(windows)]
+    feature("voice_card", || voice_card::install(&image, &ix));
+    #[cfg(windows)]
+    feature("layer_fade", || layer_fade::install(&image, &ix));
+    #[cfg(windows)]
+    feature("settings_menu", || settings_menu::install(&image, &ix));
+    #[cfg(windows)]
++   feature("message_folds", || message_folds::install(&image, &ix));
+    if X86_CODE {
+       views::install(&ix);
+    }
+diff --git a/crates/runtime-desktop/src/message_folds.rs b/crates/runtime-desktop/src/message_folds.rs
+new file mode 100644
+index 00000000..baca5951
+--- /dev/null
++++ b/crates/runtime-desktop/src/message_folds.rs
+@@ -0,0 +1,76 @@
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::folds;
++
++type BlockedFn = unsafe extern "C" fn(usize, *const u8) -> bool;
++
++static BLOCKED: OnceLock<BlockedFn> = OnceLock::new();
++static MESSAGE_ID: OnceLock<usize> = OnceLock::new();
++static ENABLED: AtomicBool = AtomicBool::new(false);
++static TOLD: AtomicBool = AtomicBool::new(false);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = crate::located::BLOCKED_MESSAGE
++      .get(ix)
++      .and_then(|blocked| Ok((blocked, crate::located::MESSAGE_ROW.get(ix)?.message_id)));
++   let (blocked, id) = match found {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("message folds: {err}, plugins hide messages completely instead");
++         return;
++      },
++   };
++   let _ = MESSAGE_ID.set(id);
++   // SAFETY: runs from `prepare` before Discord's threads, and the detour takes
++   // the store and the message and answers in `al` as the function does.
++   if let Some(orig) = unsafe {
++      crate::hook::<BlockedFn>(
++         image,
++         blocked,
++         detour as *const () as usize,
++         "message folds: hook failed",
++      )
++   } {
++      let _ = BLOCKED.set(orig);
++      log::info!("message folds: hooked who counts as blocked @ {blocked:#x} (id +{id:#x})");
++   }
++}
++
++pub fn ready() -> bool {
++   BLOCKED.get().is_some()
++}
++
++pub fn enable(on: bool) {
++   if ENABLED.swap(on, Ordering::AcqRel) && !on {
++      folds::clear();
++   }
++}
++
++unsafe extern "C" fn detour(store: usize, message: *const u8) -> bool {
++   // SAFETY: Discord's own arguments.
++   if unsafe { BLOCKED.wait()(store, message) } {
++      return true;
++   }
++   if message.is_null() || !ENABLED.load(Ordering::Acquire) {
++      return false;
++   }
++   // SAFETY: a live message, whose id the row locator found at this offset.
++   let id = unsafe {
++      message
++         .add(*MESSAGE_ID.wait())
++         .cast::<u64>()
++         .read_unaligned()
++   };
++   let folded = folds::folded(id);
++   if folded && !TOLD.swap(true, Ordering::Relaxed) {
++      log::info!("message folds: folded a message, told once");
++   }
++   folded
++}
+diff --git a/crates/runtime-desktop/src/spam.rs b/crates/runtime-desktop/src/spam.rs
+new file mode 100644
+index 00000000..c08c9c50
+--- /dev/null
++++ b/crates/runtime-desktop/src/spam.rs
+@@ -0,0 +1,177 @@
++//! After Vencord's iLoveSpam by botato and Nyako.
++use std::sync::{
++   Mutex,
++   OnceLock,
++   PoisonError,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::{
++   CodePatch,
++   apply_all,
++};
++
++const ALLOWED: usize = 1 << 63;
++
++#[repr(C)]
++struct Refusal {
++   capacity: usize,
++   name:     *mut u8,
++}
++
++type MarkedFn = unsafe extern "C" fn(usize, usize) -> bool;
++type JumpFn = unsafe extern "C" fn(*mut Refusal, usize, usize) -> *mut Refusal;
++
++static MARKED: OnceLock<MarkedFn> = OnceLock::new();
++static JUMP: OnceLock<JumpFn> = OnceLock::new();
++static NOTIFY: OnceLock<CodePatch> = OnceLock::new();
++static SHOWN: AtomicBool = AtomicBool::new(false);
++static HOLDERS: Mutex<usize> = Mutex::new(0);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::SPAM.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("likely spammers: {err}, their messages stay folded");
++         return;
++      },
++   };
++   // SAFETY: runs from `prepare` before Discord's threads. The locator found
++   // both functions by what they do with these arguments, and each detour
++   // waits for its original before forwarding.
++   let (marked, jump) = unsafe {
++      (
++         crate::hook::<MarkedFn>(
++            image,
++            found.marked,
++            marked as *const () as usize,
++            "likely spammers",
++         ),
++         crate::hook::<JumpFn>(
++            image,
++            found.jump,
++            jump as *const () as usize,
++            "jumps to likely spammers",
++         ),
++      )
++   };
++   if let Some(marked) = marked {
++      let _ = MARKED.set(marked);
++   }
++   if let Some(jump) = jump {
++      let _ = JUMP.set(jump);
++   }
++   let _ = NOTIFY.set(found.notify);
++   log::info!("likely spammers: hooked @ {:#x}", found.marked);
++}
++
++pub fn acquire() -> bool {
++   if MARKED.get().is_none() || JUMP.get().is_none() || crate::discord::host_allocator().1.is_none()
++   {
++      return false;
++   }
++   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
++   if *holders == 0 && !show(true) {
++      return false;
++   }
++   *holders += 1;
++   true
++}
++
++pub fn release() {
++   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
++   *holders = holders.saturating_sub(1);
++   if *holders == 0 {
++      show(false);
++   }
++   // Held through the write, so an acquire cannot patch in between.
++   drop(holders);
++}
++
++fn show(on: bool) -> bool {
++   let (Some(patch), Some(state)) = (NOTIFY.get(), phoenix_runtime::state()) else {
++      return false;
++   };
++   // SAFETY: the locator patches one two-byte branch inside one word, so a
++   // thread there sees the old or the new one whole.
++   let written = unsafe { apply_all(&state.image, std::slice::from_ref(patch), on) }
++      .inspect_err(|err| log::error!("likely spammers: {err}"))
++      .is_ok();
++   if written || !on {
++      SHOWN.store(on, Ordering::Release);
++      crate::accessories::redraw();
++   }
++   written
++}
++
++unsafe extern "C" fn marked(store: usize, message: usize) -> bool {
++   // SAFETY: Discord's own arguments.
++   let marked = unsafe { MARKED.wait()(store, message) };
++   marked && !SHOWN.load(Ordering::Acquire)
++}
++
++unsafe extern "C" fn jump(out: *mut Refusal, store: usize, message: usize) -> *mut Refusal {
++   // SAFETY: Discord's own arguments.
++   let ret = unsafe { JUMP.wait()(out, store, message) };
++   if SHOWN.load(Ordering::Acquire)
++      && let (_, Some(dealloc)) = crate::discord::host_allocator()
++   {
++      // SAFETY: the original filled Discord's slot, which nothing else holds.
++      unsafe { allow(out, |name, size| dealloc(name, size, 1)) };
++   }
++   ret
++}
++
++/// # Safety
++/// `refusal` is a filled refusal that nothing else reads.
++unsafe fn allow(refusal: *mut Refusal, free: impl FnOnce(*mut u8, usize)) {
++   // SAFETY: the caller's. Only the first word is set in every refusal.
++   unsafe {
++      let capacity = (&raw const (*refusal).capacity).read();
++      if capacity >= ALLOWED {
++         return;
++      }
++      let name = (&raw const (*refusal).name).read();
++      (&raw mut (*refusal).capacity).write(ALLOWED);
++      if capacity != 0 {
++         free(name, capacity);
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn allowed(capacity: usize) -> (usize, Option<(usize, usize)>) {
++      let mut refusal = Refusal {
++         capacity,
++         name: std::ptr::without_provenance_mut(0x10),
++      };
++      let mut freed = None;
++      // SAFETY: the slot is this test's own.
++      unsafe {
++         allow(&raw mut refusal, |name, size| {
++            freed = Some((name.addr(), size));
++         });
++      };
++      (refusal.capacity, freed)
++   }
++
++   #[test]
++   fn a_likely_spammers_refusal_is_taken_back_and_its_name_freed() {
++      assert_eq!(allowed(8), (ALLOWED, Some((0x10, 8))));
++      assert_eq!(allowed(0), (ALLOWED, None));
++   }
++
++   #[test]
++   fn blocked_and_ignored_people_stay_refused() {
++      for refused in [ALLOWED, ALLOWED | 1, ALLOWED | 2] {
++         assert_eq!(allowed(refused), (refused, None));
++      }
++   }
++}
+diff --git a/crates/runtime/src/folds.rs b/crates/runtime/src/folds.rs
+new file mode 100644
+index 00000000..2dd0c0c8
+--- /dev/null
++++ b/crates/runtime/src/folds.rs
+@@ -0,0 +1,53 @@
++use std::{
++   collections::HashSet,
++   sync::{
++      LazyLock,
++      PoisonError,
++      RwLock,
++   },
++};
++
++pub const KEY: &str = "sunbird:fold:";
++const MOST: usize = 100_000;
++
++static FOLDED: LazyLock<RwLock<HashSet<u64>>> = LazyLock::new(RwLock::default);
++
++pub fn set(message: u64, on: bool) {
++   let mut folded = FOLDED.write().unwrap_or_else(PoisonError::into_inner);
++   if !on {
++      folded.remove(&message);
++      return;
++   }
++   if folded.len() >= MOST {
++      folded.clear();
++   }
++   folded.insert(message);
++}
++
++#[must_use]
++pub fn folded(message: u64) -> bool {
++   FOLDED
++      .read()
++      .unwrap_or_else(PoisonError::into_inner)
++      .contains(&message)
++}
++
++pub fn clear() {
++   FOLDED
++      .write()
++      .unwrap_or_else(PoisonError::into_inner)
++      .clear();
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_message_folds_until_it_is_taken_out() {
++      set(u64::MAX, true);
++      assert!(folded(u64::MAX));
++      set(u64::MAX, false);
++      assert!(!folded(u64::MAX));
++   }
++}
+diff --git a/crates/runtime/src/hidden_authors.rs b/crates/runtime/src/hidden_authors.rs
+new file mode 100644
+index 00000000..f428f099
+--- /dev/null
++++ b/crates/runtime/src/hidden_authors.rs
+@@ -0,0 +1,74 @@
++use std::collections::HashSet;
++
++use serde::Deserialize;
++use serde_json::Value;
++
++pub const KEY: &str = "sunbird:hide-messages-of";
++const AUTOMOD: u64 = 24;
++
++#[derive(Debug, Default, Deserialize)]
++pub struct Rules {
++   users:        HashSet<u64>,
++   replies:      bool,
++   keep_automod: bool,
++}
++
++impl Rules {
++   #[must_use]
++   pub fn hides(&self, message: &Value) -> bool {
++      if self.keep_automod && message["type"] == AUTOMOD {
++         return false;
++      }
++      let author = &message["author"];
++      let answers = self.replies || author["bot"] == true;
++      let hidden = |user: &Value| {
++         user["id"]
++            .as_str()
++            .and_then(|id| id.parse().ok())
++            .is_some_and(|id: u64| self.users.contains(&id))
++      };
++      hidden(author)
++         || hidden(&message["interaction"]["user"])
++         || hidden(&message["interaction_metadata"]["user"])
++         || answers && hidden(&message["referenced_message"]["author"])
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use serde_json::json;
++
++   use super::*;
++
++   fn rules(replies: bool, keep_automod: bool) -> Rules {
++      serde_json::from_value(json!({
++         "users": [7], "replies": replies, "keep_automod": keep_automod,
++      }))
++      .unwrap()
++   }
++
++   #[test]
++   fn their_messages_and_what_answers_them_go() {
++      let by = |id: &str| json!({ "type": 0, "author": { "id": id } });
++      assert!(rules(false, true).hides(&by("7")));
++      assert!(!rules(false, true).hides(&by("8")));
++
++      let mut answer = by("8");
++      answer["referenced_message"] = by("7");
++      assert!(!rules(false, true).hides(&answer));
++      assert!(rules(true, true).hides(&answer));
++      answer["author"]["bot"] = json!(true);
++      assert!(rules(false, true).hides(&answer));
++
++      let mut command = by("8");
++      command["interaction_metadata"] = json!({ "user": { "id": "7" } });
++      assert!(rules(false, true).hides(&command));
++   }
++
++   #[test]
++   fn automod_stays_when_asked() {
++      let notice = json!({ "type": 24, "author": { "id": "7" } });
++      assert!(!rules(false, true).hides(&notice));
++      assert!(rules(false, false).hides(&notice));
++   }
++}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 9c02e9ee..d6588b2d 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -88,6 +88,8 @@ mod streamer;
+ pub mod timestamps;
+ pub mod traffic;
+ pub mod update;
++pub mod folds;
++pub mod hidden_authors;
+ pub mod typing;
+ pub mod voice;
+ pub mod vouches;
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index f0e74022..0e4ce780 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -525,6 +525,27 @@ impl storage::Host for Guest {
+       if lock(&self.plugin.stored).last_read == LastRead::Failed {
+          return Err(storage::StorageError::Disk);
+       }
++      if let Some(asked) = crate::log_files::ask(&self.plugin.name, &key, &json) {
++         return asked.then_some(()).ok_or(storage::StorageError::Disk);
++      }
++      if crate::vouches::reserved(&key) {
++         if crate::vouches::keep_key(&key)
++            && self.plugin.permissions.allows(Permission::DiscordWrite)
++         {
++            crate::vouches::keep();
++         }
++         return Ok(());
++      }
++      if key == crate::hidden_authors::KEY {
++         let rules = serde_json::from_str(&json).map_err(|_| storage::StorageError::BadJson)?;
++         *lock(&self.plugin.hides) = Some(rules);
++         return Ok(());
++      }
++      if let Some(message) = key.strip_prefix(crate::folds::KEY) {
++         let message = message.parse().map_err(|_| storage::StorageError::BadJson)?;
++         crate::folds::set(message, json == "true");
++         return Ok(());
++      }
+       if let Some(setting) = key.strip_prefix(OWN_SETTING) {
+          let value = serde_json::from_str::<Chosen>(&json)
+             .map_err(|_| storage::StorageError::BadJson)?;
+@@ -1326,7 +1347,12 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
+       });
+       lease.end();
+       let before = accepted.as_deref().unwrap_or(json);
+-      if matches!(verdict, Some(Verdict::Drop)) {
++      let missed = verdict.is_none()
++         && matches!(name, "MESSAGE_CREATE" | "MESSAGE_UPDATE")
++         && lock(&session.shared.hides)
++            .as_ref()
++            .is_some_and(|rules| rules.hides(&lock(&current).parsed));
++      if missed || matches!(verdict, Some(Verdict::Drop)) {
+          session.withhold(event, name, before);
+          return Rewritten::Dropped;
+       }
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 8c5fc27b..7ac868c4 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -967,6 +967,7 @@ impl Host {
+             chosen:      Mutex::new(chosen),
+             database:    Mutex::default(),
+             stored:      imports::stored(&storage),
++            hides:       Mutex::default(),
+             slow:        Arc::default(),
+             withheld:    Mutex::default(),
+             storage,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 22691d2d..9e9512d3 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -178,6 +178,8 @@ pub mod server_tooltip;
+ pub mod settings;
+ #[cfg(desktop_locators)]
+ pub mod sounds;
++#[cfg(desktop_locators)]
++pub mod spam;
+ pub mod spotify;
+ #[cfg(desktop_locators)]
+ pub mod sticker;
+@@ -195,12 +197,14 @@ pub mod user_link;
+ pub mod user_panel;
+ #[cfg(desktop_locators)]
+ pub mod voice_panel;
++#[cfg(desktop_locators)]
+ pub mod voice_card;
+ #[cfg(desktop_locators)]
+ pub mod layer_fade;
+ #[cfg(desktop_locators)]
+ pub mod settings_menu;
+ #[cfg(desktop_locators)]
++pub mod message_folds;
+ pub mod vec_push;
+ #[cfg(desktop_locators)]
+ pub mod voice_message;
+@@ -2536,6 +2540,31 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "blocked message",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         message_folds::blocked_message(ix).and_then(|func| hookable(ix, func))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "likely spammers",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = spam::spam(ix)?;
++         hookable(ix, found.marked)?;
++         hookable(ix, found.jump)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "voice card",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/message_folds.rs b/crates/sigs/src/locate/message_folds.rs
+new file mode 100644
+index 00000000..7d500a75
+--- /dev/null
++++ b/crates/sigs/src/locate/message_folds.rs
+@@ -0,0 +1,46 @@
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++   only,
++};
++
++const IGNORED_OR_NONE: &[u8] = b"\xFE\xC8\x0C\x02";
++const SUSPENDED: &[u8] = b"\xF6\x82";
++const KIND_MOST: usize = 0x80;
++
++pub fn blocked_message(ix: &Index<'_>) -> Found<usize> {
++   folded_kind(ix).map(|(_, blocked)| blocked)
++}
++
++pub(super) fn folded_kind(ix: &Index<'_>) -> Found<(usize, usize)> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the folded messages are only known on Windows".to_owned());
++   }
++   let found = ix
++      .image
++      .find_bytes(IGNORED_OR_NONE)
++      .into_iter()
++      .filter_map(|at| ix.function(at))
++      .filter_map(|func| kind(ix, &func))
++      .collect();
++   only(found, "folded message kind")
++}
++
++fn kind(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
++   let code = ix.image.read(func.start, func.end - func.start)?;
++   if code.len() > KIND_MOST {
++      return None;
++   }
++   code
++      .windows(SUSPENDED.len() + 5)
++      .any(|bytes| bytes.starts_with(SUSPENDED) && bytes.ends_with(&[2]))
++      .then_some(())?;
++   match func.calls_at()[..] {
++      [(_, blocked), (_, ignored)] if blocked != ignored => Some((func.start, blocked)),
++      _ => None,
++   }
++}
+diff --git a/crates/sigs/src/locate/spam.rs b/crates/sigs/src/locate/spam.rs
+new file mode 100644
+index 00000000..281750a1
+--- /dev/null
++++ b/crates/sigs/src/locate/spam.rs
+@@ -0,0 +1,181 @@
++use iced_x86::{
++   Code,
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   CodePatch,
++   message_folds,
++   mosaic::insns,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++   only,
++};
++
++const BIT: u64 = 20;
++const MARK: u64 = 1 << BIT;
++const AUTO_MODERATION: u64 = 0x18;
++const KIND: u64 = 3;
++const REASON: u64 = 3;
++const REFUSALS: [u64; 3] = [1 << 63, (1 << 63) | 1, (1 << 63) | 2];
++const KIND_MOST: usize = 0x100;
++const PLACE_MOST: usize = 0x800;
++
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct Spam {
++   pub marked: usize,
++   pub jump:   usize,
++   pub notify: CodePatch,
++}
++
++pub fn spam(ix: &Index<'_>) -> Found<Spam> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("likely spammers are only known on Windows".to_owned());
++   }
++   let marked = marked(ix)?;
++   let calls = marked.calls();
++   let &[lookup] = &calls[..] else {
++      return Err(format!(
++         "{marked:?} calls {} functions, not one",
++         calls.len()
++      ));
++   };
++   let mut jumps = Vec::new();
++   let mut branches = Vec::new();
++   for place in ix.func(lookup)?.callers().iter() {
++      if place.size() > PLACE_MOST {
++         continue;
++      }
++      let body = insns(ix, place);
++      let Some(test) = body.iter().position(tests_mark) else {
++         continue;
++      };
++      if REFUSALS
++         .iter()
++         .all(|&word| body.iter().any(|insn| loads(insn, word)))
++      {
++         jumps.push(place.start);
++      } else {
++         branches.push(
++            keeps_back(&body, test)
++               .ok_or_else(|| format!("{place:?} tests the mark for something unknown"))?,
++         );
++      }
++   }
++   let site = only(branches, "kept back notification")?;
++   if site % 8 == 7 {
++      return Err(format!("the branch at {site:#x} is not in one word"));
++   }
++   Ok(Spam {
++      marked: marked.start,
++      jump:   only(jumps, "refused jump")?,
++      notify: CodePatch::at(ix, site, &[0x90, 0x90])?,
++   })
++}
++
++fn marked<'ix>(ix: &'ix Index<'_>) -> Found<Func<'ix>> {
++   let folded = ix.func(message_folds::folded_kind(ix)?.0)?;
++   let found = folded
++      .callers()
++      .iter()
++      .filter(|caller| caller.size() <= KIND_MOST)
++      .filter_map(|caller| {
++         let body = insns(ix, caller);
++         let at = body.windows(3).position(|run| {
++            run[0].is_call_near()
++               && run[1].code() == Code::Dec_rm8
++               && run[1].op0_register() == Register::AL
++               && run[2].mnemonic() == Mnemonic::Or
++               && run[2].op0_register() == Register::AL
++               && run[2].op1_kind() == OpKind::Immediate8
++               && run[2].immediate(1) == KIND
++         })?;
++         usize::try_from(body[at].near_branch64()).ok()
++      })
++      .collect();
++   let func = ix.func(only(found, "likely spammer check")?)?;
++   let body = insns(ix, &func);
++   let shifts = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Shr
++         && insn.op1_kind() == OpKind::Immediate8
++         && insn.immediate(1) == BIT
++   });
++   let asks_type = body.iter().any(|insn| {
++      insn.code() == Code::Cmp_rm8_imm8
++         && insn.op0_kind() == OpKind::Memory
++         && insn.immediate(1) == AUTO_MODERATION
++   });
++   if !shifts || !asks_type {
++      return Err(format!(
++         "{func:?} does not test the mark of a likely spammer"
++      ));
++   }
++   Ok(func)
++}
++
++fn tests_mark(insn: &Instruction) -> bool {
++   insn.mnemonic() == Mnemonic::And
++      && insn.op0_kind() == OpKind::Register
++      && insn.op0_register().is_gpr32()
++      && insn.op1_kind() == OpKind::Immediate32
++      && insn.immediate(1) == MARK
++}
++
++fn loads(insn: &Instruction, word: u64) -> bool {
++   insn.code() == Code::Mov_r64_imm64 && insn.immediate(1) == word
++}
++
++fn keeps_back(body: &[Instruction], test: usize) -> Option<usize> {
++   let reason = body.get(test.checked_sub(1)?)?;
++   let branch = body.get(test + 1)?;
++   (reason.code() == Code::Mov_r8_imm8
++      && reason.op0_register() == Register::AL
++      && reason.immediate(1) == REASON
++      && branch.code() == Code::Jne_rel8_64)
++      .then(|| usize::try_from(branch.ip()).ok())
++      .flatten()
++}
++
++#[cfg(test)]
++mod tests {
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++   };
++
++   use super::*;
++
++   fn decode(code: &[u8]) -> Vec<Instruction> {
++      Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE)
++         .into_iter()
++         .collect()
++   }
++
++   #[test]
++   fn the_branch_after_the_mark_keeps_a_notification_back() {
++      let code = [0xB0, 3, 0x81, 0xE1, 0, 0, 0x10, 0, 0x75, 0x40];
++      let body = decode(&code);
++      assert_eq!(body.iter().position(tests_mark), Some(1));
++      assert_eq!(keeps_back(&body, 1), Some(0x1008));
++   }
++
++   #[test]
++   fn another_reason_or_branch_is_not_it() {
++      for code in [
++         &[0xB0, 4, 0x81, 0xE1, 0, 0, 0x10, 0, 0x75, 0x40][..],
++         &[0xB0, 3, 0x81, 0xE1, 0, 0, 0x10, 0, 0x74, 0x40],
++      ] {
++         assert_eq!(keeps_back(&decode(code), 1), None);
++      }
++      assert!(!tests_mark(&decode(&[0x81, 0xE1, 0, 0, 0x20, 0])[0]));
++   }
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 25470300..237eae98 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1013,6 +1013,12 @@ pub static USER_PANELS: Locator<locate::user_panel::UserPanel> =
+    Locator::new("user_panel::user_panels", |ix| {
+       locate::user_panel::user_panels(ix)
+    });
++pub static BLOCKED_MESSAGE: Locator<usize> =
++   Locator::new("message_folds::blocked_message", |ix| {
++      locate::message_folds::blocked_message(ix)
++   });
++pub static SPAM: Locator<locate::spam::Spam> =
++   Locator::new("spam::spam", |ix| locate::spam::spam(ix));
+ pub static VOICE_CARD: Locator<locate::voice_card::VoiceCard> =
+    Locator::new("voice_card::voice_card", |ix| locate::voice_card::voice_card(ix));
+ pub static VOICE_PANEL: Locator<locate::voice_panel::VoicePanel> =
+@@ -1498,6 +1504,10 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &SETTINGS_SUBMENUS,
+    #[cfg(windows)]
++   &BLOCKED_MESSAGE,
++   #[cfg(windows)]
++   &SPAM,
++   #[cfg(windows)]
+    &VOICE_PLAYER,
+    #[cfg(any(x86_desktop, arm64_desktop))]
+    &VOICE_JOIN,
+diff --git a/plugins/block-keywords/src/entries.rs b/plugins/block-keywords/src/entries.rs
+new file mode 100644
+index 00000000..a46b4146
+--- /dev/null
++++ b/plugins/block-keywords/src/entries.rs
+@@ -0,0 +1,58 @@
++pub fn split(text: &str) -> Vec<String> {
++   text
++      .lines()
++      .flat_map(split_line)
++      .map(|entry| entry.trim().to_owned())
++      .filter(|entry| !entry.is_empty())
++      .collect()
++}
++
++fn split_line(line: &str) -> Vec<&str> {
++   let mut entries = Vec::new();
++   let (mut start, mut at) = (0, 0);
++   while at < line.len() {
++      let rest = &line[at..];
++      let step = if rest.starts_with('[') {
++         rest.find(']').map_or(1, |end| end + 1)
++      } else if rest.starts_with('{') {
++         count(rest).unwrap_or(1)
++      } else if rest.starts_with(',') {
++         entries.push(&line[start..at]);
++         start = at + 1;
++         1
++      } else {
++         rest.chars().next().map_or(1, char::len_utf8)
++      };
++      at += step;
++   }
++   entries.push(&line[start..]);
++   entries
++}
++
++fn count(text: &str) -> Option<usize> {
++   let end = text.find('}')?;
++   let inner = &text[1..end];
++   let digits = inner.bytes().filter(u8::is_ascii_digit).count();
++   let commas = inner.bytes().filter(|&byte| byte == b',').count();
++   (digits > 0 && commas <= 1 && digits + commas == inner.len()).then_some(end + 1)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::split;
++
++   #[test]
++   fn commas_split_except_inside_a_pattern() {
++      for (text, entries) in [
++         ("one, two\nthree", vec!["one", "two", "three"]),
++         ("sp[o,0]iler,leak", vec!["sp[o,0]iler", "leak"]),
++         ("a{2,4},b{,3},c{2}", vec!["a{2,4}", "b{,3}", "c{2}"]),
++         ("{a,b}", vec!["{a", "b}"]),
++         ("[open,end", vec!["[open", "end"]),
++         ("grüße,ß", vec!["grüße", "ß"]),
++         (" , ,\n", vec![]),
++      ] {
++         assert_eq!(split(text), entries, "{text}");
++      }
++   }
++}
+diff --git a/plugins/block-keywords/src/lib.rs b/plugins/block-keywords/src/lib.rs
+index f6d8c832..202803de 100644
+--- a/plugins/block-keywords/src/lib.rs
++++ b/plugins/block-keywords/src/lib.rs
+@@ -1,9 +1,6 @@
+ use std::{
+    cell::RefCell,
+-   collections::{
+-      HashSet,
+-      VecDeque,
+-   },
++   collections::VecDeque,
+ };
+ 
+ use exports::sunbird::plugin::rewrite_handler;
+@@ -24,6 +21,7 @@ use sunbird::plugin::{
+    host::{
+       current_user,
+       now,
++      sleep,
+    },
+    json::{
+       Kind,
+@@ -38,6 +36,11 @@ use sunbird::plugin::{
+       PatternFlags,
+    },
+    rewrite::intercept,
++   storage,
++   tweaks::{
++      Held,
++      take,
++   },
+    ui::toast,
+ };
+ use sunbird_sdk::{
+@@ -45,7 +48,12 @@ use sunbird_sdk::{
+    Event,
+ };
+ 
++mod entries;
++
++const FOLDS: &str = "fold-messages";
++const FOLD: &str = "sunbird:fold:";
+ const TYPED: &str = "(?#limited)";
++const TYPED_MS: u32 = 1200;
+ const OWN_MESSAGES_MAX: usize = 512;
+ const TOP_UP_PAGES: usize = 3;
+ const TOP_UP_BUDGET_MS: u64 = 2500;
+@@ -55,15 +63,15 @@ struct Options {
+    #[setting(
+       key = "blockedWords",
+       title = "Blocked words",
+-      description = "One per line. Without regular expressions, commas split them too",
++      description = "Separated by commas or new lines",
+       default = "",
+       multiline
+    )]
+    blocked_words:        String,
+    #[setting(
+       key = "useRegex",
+-      title = "Treat entries as regular expressions",
+-      description = "One pattern per line, commas stay part of it",
++      title = "Use patterns",
++      description = "For advanced users, regular expressions like sp[o0]iler",
+       default = false
+    )]
+    use_regex:            bool,
+@@ -88,9 +96,31 @@ struct Options {
+       default = true
+    )]
+    notify_invalid_regex: bool,
++   #[setting(
++      key = "ignoreBlockedMessages",
++      title = "Hide new matches completely",
++      description = "When off, they fold into the line of blocked messages too",
++      default = true
++   )]
++   leave_out_new:        bool,
++   #[setting(
++      key = "hideCompletely",
++      title = "Hide older matches completely",
++      description = "Without Discord's line that says how many are hidden",
++      default = false
++   )]
++   hide_completely:      bool,
++   #[setting(
++      key = "tryText",
++      title = "Try your words",
++      description = "Type a message to see which of your words match",
++      default = ""
++   )]
++   try_text:             String,
+ }
+ 
+ struct Matcher {
++   entry:   String,
+    pattern: Pattern,
+ }
+ 
+@@ -114,7 +144,10 @@ impl Matcher {
+          format!(r"(?<![\p{{L}}\p{{N}}_]){escaped}(?![\p{{L}}\p{{N}}_])")
+       };
+       let pattern = Pattern::parse(&source, flags)?;
+-      Ok(Self { pattern })
++      Ok(Self {
++         entry: entry.to_owned(),
++         pattern,
++      })
+    }
+ 
+    fn is_match(&self, haystack: &str) -> bool {
+@@ -126,10 +159,8 @@ struct State {
+    options:                Options,
+    matchers:               Vec<Matcher>,
+    last_invalid_signature: String,
+-   /// Every logged-in account seen via `current_user()` or `READY`, so own
+-   /// messages are never dropped when multiple accounts share one client.
+-   known_self_ids:         HashSet<u64>,
+    own_messages:           VecDeque<u64>,
++   folds:                  Option<Held>,
+    _subscriptions:         Vec<Subscription>,
+    _response_interceptor:  Option<Interceptor>,
+ }
+@@ -140,16 +171,19 @@ impl State {
+       subscriptions: Vec<Subscription>,
+       response_interceptor: Interceptor,
+    ) -> Self {
+-      let mut known_self_ids = HashSet::new();
+-      if let Some(id) = current_user() {
+-         known_self_ids.insert(id);
+-      }
+       let mut state = Self {
+          options,
+          matchers: Vec::new(),
+          last_invalid_signature: String::new(),
+-         known_self_ids,
+          own_messages: VecDeque::new(),
++         folds: take(FOLDS)
++            .inspect_err(|err| {
++               log(
++                  Level::Info,
++                  &format!("matches are hidden completely here: {}", err.name()),
++               );
++            })
++            .ok(),
+          _subscriptions: subscriptions,
+          _response_interceptor: Some(response_interceptor),
+       };
+@@ -157,13 +191,6 @@ impl State {
+       state
+    }
+ 
+-   fn refresh_self_ids(&mut self) -> bool {
+-      if let Some(id) = current_user() {
+-         self.known_self_ids.insert(id);
+-      }
+-      !self.known_self_ids.is_empty()
+-   }
+-
+    fn remember_own_message(&mut self, id: u64) {
+       if self.own_messages.contains(&id) {
+          return;
+@@ -178,24 +205,7 @@ impl State {
+       let use_regex = self.options.use_regex;
+       let case_sensitive = self.options.case_sensitive;
+       let notify_invalid_regex = self.options.notify_invalid_regex;
+-      // Regex mode splits only on newlines so quantifiers like `{2,4}` stay intact.
+-      let entries: Vec<&str> = if use_regex {
+-         self
+-            .options
+-            .blocked_words
+-            .lines()
+-            .map(str::trim)
+-            .filter(|entry| !entry.is_empty())
+-            .collect()
+-      } else {
+-         self
+-            .options
+-            .blocked_words
+-            .split(['\n', ','])
+-            .map(str::trim)
+-            .filter(|entry| !entry.is_empty())
+-            .collect()
+-      };
++      let entries = entries::split(&self.options.blocked_words);
+ 
+       if entries.is_empty() {
+          self.matchers.clear();
+@@ -208,13 +218,16 @@ impl State {
+       for entry in &entries {
+          match Matcher::compile(entry, use_regex, case_sensitive) {
+             Ok(matcher) => compiled.push(matcher),
+-            Err(err) => {
+-               invalid.push(*entry);
+-               log(Level::Warn, &format!("Invalid pattern \"{entry}\": {err}"));
+-            },
++            Err(_) => invalid.push(entry.as_str()),
+          }
+       }
+       self.matchers = compiled;
++      if !invalid.is_empty() {
++         log(
++            Level::Warn,
++            &format!("patterns that can't be used: {}", invalid.len()),
++         );
++      }
+ 
+       if use_regex && !invalid.is_empty() {
+          let signature = format!("{case_sensitive}|{}", invalid.join("\n"));
+@@ -222,8 +235,8 @@ impl State {
+             self.last_invalid_signature = signature;
+             if show_toast && notify_invalid_regex {
+                toast(&format!(
+-                  "{} blocked regex pattern(s) invalid",
+-                  invalid.len()
++                  "Patterns that can't be used: {}",
++                  invalid.join(", ")
+                ));
+             }
+          }
+@@ -232,15 +245,36 @@ impl State {
+       }
+    }
+ 
++   fn folding(&self) -> bool {
++      self.folds.is_some() && !self.options.hide_completely
++   }
++
++   fn verdict(&self, text: &str) -> String {
++      if self.matchers.is_empty() {
++         return "No blocked words yet".to_owned();
++      }
++      let matching = self
++         .matchers
++         .iter()
++         .filter(|matcher| matcher.is_match(text))
++         .map(|matcher| matcher.entry.as_str())
++         .collect::<Vec<_>>();
++      if matching.is_empty() {
++         "No word matches".to_owned()
++      } else {
++         format!("Matches {}", matching.join(", "))
++      }
++   }
++
+    fn should_block(&mut self, message: &Value) -> bool {
+       // Pass messages through until identity is known so own messages are never hidden.
+-      if !self.refresh_self_ids() {
++      let Some(self_id) = current_user() else {
+          return false;
+-      }
++      };
+ 
+       let msg_id = message_id(message);
+       match message_author_id(message) {
+-         Some(author) if self.known_self_ids.contains(&author) => {
++         Some(author) if author == self_id => {
+             if let Some(id) = msg_id {
+                self.remember_own_message(id);
+             }
+@@ -259,12 +293,11 @@ impl State {
+          return false;
+       }
+ 
+-      let haystack = collect_searchable_text(message, self.options.check_embeds);
+-      if haystack.is_empty() {
+-         return false;
+-      }
+-
+-      self.matchers.iter().any(|matcher| matcher.is_match(&haystack))
++      let texts = searchable_texts(message, self.options.check_embeds);
++      self
++         .matchers
++         .iter()
++         .any(|matcher| texts.iter().any(|text| matcher.is_match(text)))
+    }
+ }
+ 
+@@ -276,14 +309,6 @@ fn log(level: Level, message: &str) {
+    log_write(level, &format!("[Block Keywords] {message}"));
+ }
+ 
+-fn add_self_id(user_id: u64) {
+-   STATE.with_borrow_mut(|state| {
+-      if let Some(state) = state.as_mut() {
+-         state.known_self_ids.insert(user_id);
+-      }
+-   });
+-}
+-
+ fn escape_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+@@ -337,7 +362,7 @@ fn push_content_and_embeds(message: &Value, check_embeds: bool, parts: &mut Vec<
+    }
+ }
+ 
+-fn collect_searchable_text(message: &Value, check_embeds: bool) -> String {
++fn searchable_texts(message: &Value, check_embeds: bool) -> Vec<String> {
+    let mut parts = Vec::new();
+    push_content_and_embeds(message, check_embeds, &mut parts);
+ 
+@@ -349,7 +374,7 @@ fn collect_searchable_text(message: &Value, check_embeds: bool) -> String {
+       }
+    }
+ 
+-   parts.join("\n")
++   parts
+ }
+ 
+ fn should_block_value(message: &Value) -> bool {
+@@ -360,6 +385,19 @@ fn should_block_value(message: &Value) -> bool {
+    })
+ }
+ 
++fn folding() -> bool {
++   STATE.with_borrow(|state| state.as_ref().is_some_and(State::folding))
++}
++
++fn fold(message: &Value, on: bool) {
++   if let Some(id) = message_id(message) {
++      let _ = storage::set(
++         &format!("{FOLD}{id}"),
++         if on { "true" } else { "false" },
++      );
++   }
++}
++
+ fn visible(list: &[Value]) -> Vec<String> {
+    list
+       .iter()
+@@ -461,8 +499,8 @@ struct BlockKeywords;
+    tags: Hook,
+    settings: Options,
+    grants: [rewrite, discord_write],
+-   description: "Hides messages containing words or patterns you choose",
+-   version: "1.0.5",
++   description: "Folds messages with words or patterns you choose into Discord's line of blocked messages, or hides them completely",
++   version: "1.1.1",
+    author: "Toxin.Zero",
+    restart: true,
+ )]
+@@ -498,26 +536,27 @@ impl Plugin for BlockKeywords {
+          return rewrite_handler::Verdict::Keep;
+       }
+ 
+-      if should_block_value(&payload.json()) {
+-         rewrite_handler::Verdict::Drop
+-      } else {
+-         rewrite_handler::Verdict::Keep
++      let message = payload.json();
++      let blocked = should_block_value(&message);
++      if !folding() {
++         return if blocked {
++            rewrite_handler::Verdict::Drop
++         } else {
++            rewrite_handler::Verdict::Keep
++         };
+       }
+-   }
+-
+-   async fn gateway_event(tag: Hook, payload: &Payload) {
+-      if tag != Hook::Ready {
+-         return;
++      let leave_out = STATE.with_borrow(|state| {
++         state
++            .as_ref()
++            .is_some_and(|state| state.options.leave_out_new)
++      });
++      if tag == Hook::MessageCreate && blocked && leave_out {
++         return rewrite_handler::Verdict::Drop;
+       }
+-
+-      let user_id = payload
+-         .json()
+-         .get("user")
+-         .and_then(|user| user.get("id"))
+-         .and_then(|id| id.unsigned());
+-      if let Some(user_id) = user_id {
+-         add_self_id(user_id);
++      if blocked || message.get("content").is_some() {
++         fold(&message, blocked);
+       }
++      rewrite_handler::Verdict::Keep
+    }
+ 
+    async fn discord_rewrite_response(
+@@ -535,6 +574,12 @@ impl Plugin for BlockKeywords {
+          return None;
+       }
+       let list = list.items();
++      if folding() {
++         for message in &list {
++            fold(message, should_block_value(message));
++         }
++         return None;
++      }
+       let kept = visible(&list);
+       if kept.len() == list.len() {
+          return None;
+@@ -570,12 +615,28 @@ impl Plugin for BlockKeywords {
+       })
+    }
+ 
+-   async fn setting_changed(_key: OptionsKey, options: Options) {
++   async fn setting_changed(key: OptionsKey, options: Options) {
++      let trying = matches!(key, OptionsKey::TryText).then(|| options.try_text.clone());
+       STATE.with_borrow_mut(|state| {
+          if let Some(state) = state.as_mut() {
+             state.options = options;
+-            state.rebuild_matchers(true);
++            if trying.is_none() {
++               state.rebuild_matchers(true);
++            }
+          }
+       });
++      let Some(text) = trying.filter(|text| !text.trim().is_empty()) else {
++         return;
++      };
++      sleep(TYPED_MS).await;
++      let verdict = STATE.with_borrow(|state| {
++         state
++            .as_ref()
++            .filter(|state| state.options.try_text == text)
++            .map(|state| state.verdict(&text))
++      });
++      if let Some(verdict) = verdict {
++         toast(&verdict);
++      }
+    }
+ }
+diff --git a/plugins/no-blocked-messages/src/lib.rs b/plugins/no-blocked-messages/src/lib.rs
+index 0a3cd2a2..ed07f29b 100644
+--- a/plugins/no-blocked-messages/src/lib.rs
++++ b/plugins/no-blocked-messages/src/lib.rs
+@@ -108,6 +108,7 @@ enum Hook {
+ }
+ 
+ const OLD_COPY: &str = "relationships";
++const WHILE_BUSY: &str = "sunbird:hide-messages-of";
+ const AUTOMOD: u64 = 24;
+ const TOP_UP_PAGES: usize = 3;
+ const TOP_UP_BUDGET_MS: u64 = 2500;
+@@ -163,11 +164,32 @@ fn hidden() -> Vec<u64> {
+    })
+ }
+ 
++fn tell_runtime() {
++   let options = Options::load();
++   let users = hidden()
++      .iter()
++      .map(u64::to_string)
++      .collect::<Vec<_>>()
++      .join(",");
++   let rules = format!(
++      r#"{{"users":[{users}],"replies":{},"keep_automod":{}}}"#,
++      options.hide_replies, options.keep_automod
++   );
++   if let Err(err) = storage::set(WHILE_BUSY, &rules) {
++      write(
++         Level::Warn,
++         &format!("who is hidden did not reach the runtime: {err:?}"),
++      );
++   }
++}
++
+ async fn learn() -> Result<(), String> {
+    if KNOWN.with_borrow(|known| known.knows(current_user())) {
+       return Ok(());
+    }
+-   relationships::load(&KNOWN).await
++   relationships::load(&KNOWN).await?;
++   tell_runtime();
++   Ok(())
+ }
+ 
+ async fn learn_and_purge() {
+@@ -375,6 +397,7 @@ impl Plugin for NoBlockedMessages {
+    }
+ 
+    async fn setting_changed(_key: OptionsKey, _options: Options) {
++      tell_runtime();
+       purge(hidden()).await;
+    }
+ 
+@@ -388,6 +411,7 @@ impl Plugin for NoBlockedMessages {
+       }
+       let was = hidden();
+       relationships::take(&KNOWN, payload);
++      tell_runtime();
+       let mut now = hidden();
+       let taken = now.clone();
+       now.retain(|id| !was.contains(id));
+@@ -395,6 +419,10 @@ impl Plugin for NoBlockedMessages {
+       if let Err(err) = relationships::settle(&KNOWN).await {
+          write(Level::Warn, &format!("reading relationships: {err}"));
+       }
++      tell_runtime();
++      let mut late = hidden();
++      late.retain(|id| !taken.contains(id));
++      purge(late).await;
+    }
+ 
+    fn rewrite(tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
