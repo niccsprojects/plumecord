@@ -451,19 +451,39 @@ fn every_workflow_job_waits_for_the_owner_switch() {
         count += 1;
         let mut guarded = false;
         while let Some(body) = lines.next_if(|next| next.is_empty() || next.starts_with("   ")) {
-            guarded |=
-                body.trim() == "if: vars.DISCORD_PIPELINE == 'on'" && body.starts_with("    if:");
+            guarded |= body
+                .strip_prefix("    if: vars.DISCORD_PIPELINE == 'on'")
+                .is_some_and(|rest| {
+                    rest.is_empty() || (rest.starts_with(" && ") && !rest.contains("||"))
+                });
         }
         assert!(guarded, "job {line} runs without the owner switch");
     }
     assert!(count > 0);
-    assert!(!workflow.contains("upload-artifact"));
+    let (_, upload) = workflow.split_once("upload-artifact@").unwrap();
+    let (_, files) = upload.split_once("path: |\n").unwrap();
+    let files: Vec<&str> = files
+        .lines()
+        .take_while(|line| line.starts_with("            "))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        files,
+        [
+            "${{ env.WORK }}/plan.json",
+            "${{ env.WORK }}/report.md",
+            "${{ env.WORK }}/dist/release/",
+        ]
+    );
     let secrets: Vec<&str> = workflow
         .lines()
         .filter(|line| line.contains("secrets."))
         .collect();
     assert_eq!(secrets.len(), 2, "{secrets:?}");
     assert!(secrets.iter().all(|line| line.contains("PLUMECORD_CI_KEY")));
+    let (build, release) = workflow.split_once("\n  release:\n").unwrap();
+    assert!(!build.contains("secrets.") && !build.contains("contents: write"));
+    assert!(release.contains("\n    environment: release\n"));
 }
 
 #[test]

@@ -533,7 +533,7 @@ scenario!(hide_sits_under_copy_text, |app| {
     let places = app
         .tweaks()
         .into_iter()
-        .filter(|held| matches!(held, Tweak::PlaceRow(..)))
+        .filter(|held| matches!(held, Tweak::PlaceRow(tag, _) if *tag == HIDE_ROW))
         .collect::<Vec<_>>();
     assert_eq!(places, [format!("place-row-{HIDE_ROW}-after-copy-text").parse().unwrap()]);
 });
@@ -1235,4 +1235,73 @@ scenario!(without_the_bar_every_button_is_in_the_menu, |app| {
     ] {
         assert_eq!(app.action_labeled(label).label(), label);
     }
+});
+
+fn hidden_dms(app: &App) -> Vec<Tweak> {
+    app.tweaks()
+        .into_iter()
+        .filter(|held| matches!(held, Tweak::HiddenDm(_)))
+        .collect()
+}
+
+fn dm_rows(app: &App, user: u64) -> Vec<&'static str> {
+    ["Hide DM", "Unhide DM", "Show Hidden DMs", "Hide Hidden DMs"]
+        .into_iter()
+        .filter(|label| app.menu_row(MenuTarget::User, label).shown_on(user))
+        .collect()
+}
+
+scenario!(a_dm_is_hidden_until_it_is_asked_for, |app| {
+    app.setting("HideMessages").switch(true);
+    let place = "before-close-dm-only".parse().unwrap();
+    let row = |label| app.menu_row(MenuTarget::User, label);
+    assert_eq!(row("Hide DM").place(), Some(place));
+    let (ada, bob) = (app.user(), app.user());
+    let dm = app.dm_with(ada).id();
+    let other = app.dm_with(bob).id();
+    assert_eq!(dm_rows(app, ada.id()), ["Hide DM"]);
+    row("Hide DM").press(ada.id());
+    assert_eq!(hidden_dms(app), [Tweak::HiddenDm(dm)]);
+    assert_eq!(dm_rows(app, bob.id()), ["Hide DM", "Show Hidden DMs"]);
+    row("Hide DM").press(bob.id());
+    assert_eq!(hidden_dms(app), [Tweak::HiddenDm(dm), Tweak::HiddenDm(other)]);
+
+    row("Show Hidden DMs").press(ada.id());
+    assert_eq!(hidden_dms(app), []);
+    assert_eq!(dm_rows(app, ada.id()), ["Unhide DM", "Hide Hidden DMs"]);
+    row("Unhide DM").press(ada.id());
+    row("Hide Hidden DMs").press(bob.id());
+    assert_eq!(hidden_dms(app), [Tweak::HiddenDm(other)]);
+    assert_eq!(app.toasts(), Vec::<String>::new());
+
+    app.setting("showHiddenDms").press();
+    assert_eq!(hidden_dms(app), []);
+    row("Unhide DM").press(bob.id());
+    app.setting("showHiddenDms").press();
+    assert_eq!(
+        app.toasts(),
+        ["Hidden DMs show in the list", "No hidden DMs"]
+    );
+    row("Hide DM").press(app.user().id());
+    assert_eq!(app.toasts().last().unwrap(), "Couldn't hide the DM");
+    assert_eq!(hidden_dms(app), []);
+    assert_eq!(app.requests(), []);
+});
+
+scenario!(hidden_dms_stay_hidden_after_a_restart_when_asked, |app| {
+    app.setting("HideMessages").switch(true);
+    let ada = app.user();
+    let dm = app.dm_with(ada).id();
+    app.menu_row(MenuTarget::User, "Hide DM").press(ada.id());
+    app.restart();
+    assert_eq!(hidden_dms(app), [], "gone with the session");
+
+    app.menu_row(MenuTarget::User, "Hide DM").press(ada.id());
+    app.setting("keepHidden").switch(true);
+    app.restart();
+    assert_eq!(hidden_dms(app), [Tweak::HiddenDm(dm)]);
+    app.setting("HideMessages").switch(false);
+    assert_eq!(hidden_dms(app), []);
+    app.setting("HideMessages").switch(true);
+    assert_eq!(hidden_dms(app), [Tweak::HiddenDm(dm)]);
 });

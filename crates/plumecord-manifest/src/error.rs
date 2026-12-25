@@ -6,13 +6,17 @@ use crate::model::{Grant, Risk};
 pub enum ManifestError {
     #[error("malformed manifest: {0}")]
     Parse(String),
-    #[error("malformed id `{0}`")]
+    #[error(
+        "malformed id `{0}`. A module or Sunbird plugin id is lowercase letters, digits and single dashes, at most 48. A toggle id is letters and digits, starts with a letter, is no Rust keyword and at most 64"
+    )]
     BadId(String),
     #[error("toggle `{0}` is declared twice")]
     DuplicateToggle(String),
-    #[error("toggle `{0}` has no risk label")]
+    #[error("toggle `{0}` has no risk label, use [\"cosmetic\"] when it reads and sends nothing")]
     EmptyRisk(String),
-    #[error("toggle `{0}` mixes cosmetic with other risk labels")]
+    #[error(
+        "toggle `{0}` mixes cosmetic with other risk labels, cosmetic means it reads and sends nothing"
+    )]
     CosmeticMixed(String),
     #[error("toggle `{0}` rules out an outside service but has no third-party label")]
     OutsideService(String),
@@ -26,7 +30,7 @@ pub enum ManifestError {
         problem: &'static str,
     },
     #[error(
-        "toggle `{toggle}` is missing the risk labels {} its grants need",
+        "toggle `{toggle}` is missing the risk labels {} its grants need. Add them to its risk, or give the toggle its own grants when it needs fewer than the module",
         labels(missing)
     )]
     RiskBelowGrants {

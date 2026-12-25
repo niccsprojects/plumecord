@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod fields;
 mod groups;
 mod pace;
 mod relationships;
+mod rows;
 mod status;
 mod switchboard;
 mod times;

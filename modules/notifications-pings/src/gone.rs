@@ -366,7 +366,7 @@ pub fn told(hook: Hook, payload: &Payload) -> bool {
             }
             true
         }
-        Hook::Own | Hook::Roles => false,
+        _ => false,
     }
 }
 

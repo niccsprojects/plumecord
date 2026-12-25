@@ -7,8 +7,9 @@ use plumecord_manifest::{Backend, Grant, Index, Status};
 
 use crate::XtaskError;
 use crate::dist::{cross_check, load_modules, run};
-use crate::reach::{check_reach, declared};
-use crate::sunbird::{io_err, root, with_patched, with_patched_at};
+use crate::new_module::unregistered;
+use crate::reach::{check_reach, declared, implied, mentioned};
+use crate::sunbird::{io_err, root, with_patched_at};
 
 const HARNESS: &str = "tools/module-harness";
 const BESIDE: [&str; 1] = ["message-latency"];
@@ -171,7 +172,7 @@ pub(crate) fn verify_reach(
     Ok(())
 }
 
-fn pack(
+pub(crate) fn pack(
     tree: &Path,
     target: &Path,
     dirs: &[PathBuf],
@@ -219,20 +220,18 @@ pub fn import_targets(index: &Index, plugins: &Path, modules: &Path) -> Vec<Stri
             .iter()
             .filter(|toggle| toggle.status == Status::Shipped && !toggle.import.is_empty())
         {
-            let (src, plugin) = match &toggle.backend {
-                Backend::SunbirdPlugin { name, .. } => (plugins.join(name).join("src"), true),
-                Backend::Module => (modules.join(module.id.as_str()).join("src"), false),
-            };
-            let sources: Vec<String> = rust_files(&src)
-                .iter()
-                .filter_map(|path| fs::read_to_string(path).ok())
-                .collect();
-            for to in toggle
-                .import
-                .values()
-                .flat_map(BTreeMap::values)
-                .filter_map(|rule| rule.to.as_deref())
-            {
+            let rules = toggle.import.values().flat_map(BTreeMap::values);
+            for (receiver, to) in rules.filter_map(|rule| {
+                Some((module.receiver(toggle, Some(rule))?, rule.to.as_deref()?))
+            }) {
+                let (src, plugin) = match &receiver.backend {
+                    Backend::SunbirdPlugin { name, .. } => (plugins.join(name).join("src"), true),
+                    Backend::Module => (modules.join(module.id.as_str()).join("src"), false),
+                };
+                let sources: Vec<String> = rust_files(&src)
+                    .iter()
+                    .filter_map(|path| fs::read_to_string(path).ok())
+                    .collect();
                 let (key, literal) = (format!("key = \"{to}\""), format!("\"{to}\""));
                 if !sources.iter().any(|source| {
                     source.contains(&key)
@@ -246,13 +245,41 @@ pub fn import_targets(index: &Index, plugins: &Path, modules: &Path) -> Vec<Stri
     missing
 }
 
+pub fn missing_grants(index: &Index, modules: &Path) -> Result<Vec<String>, XtaskError> {
+    let mut problems = Vec::new();
+    for module in &index.modules {
+        let granted = implied(module.component_grants());
+        for path in rust_files(&modules.join(module.id.as_str()).join("src")) {
+            let text = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
+            problems.extend(
+                mentioned(&text)
+                    .into_iter()
+                    .filter(|(_, grant)| !granted.contains(grant))
+                    .map(|(interface, grant)| {
+                        format!(
+                            "{}: sunbird::plugin::{interface} needs the grant \"{}\" in module.toml",
+                            path.display(),
+                            grant.ident()
+                        )
+                    }),
+            );
+        }
+    }
+    Ok(problems)
+}
+
 pub fn check() -> Result<(), XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let modules = root.join("modules");
     refuse_unsafe(&crates(&modules))?;
     let index = load_modules(&modules)?;
     refuse_sends(&index, &modules)?;
-    with_patched("module-check", |tree| {
+    let mut problems = unregistered(&root, &crate_names(&crates(&modules)))?;
+    problems.extend(missing_grants(&index, &modules)?);
+    if !problems.is_empty() {
+        return Err(XtaskError::Modules(problems.join("\n")));
+    }
+    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
         cross_check(&index, &tree.join("plugins"))?;
         let missing = import_targets(&index, &tree.join("plugins"), &modules);
         if missing.is_empty() {
@@ -335,9 +362,55 @@ pub(crate) fn harness_env<'a>(
         .env("SUNBIRD_PLUGINS", plugins)
 }
 
+pub fn linux_check(root: &Path, steps: Option<&str>) -> Result<(), XtaskError> {
+    let mut command = Command::new("powershell");
+    command
+        .current_dir(root)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(root.join("tools/linux-check/run.ps1"));
+    if let Some(steps) = steps {
+        command.arg("-Steps").arg(steps);
+    }
+    run(&mut command)
+}
+
+pub fn docker_steps(names: &[String]) -> Result<String, XtaskError> {
+    names
+        .iter()
+        .try_fold("cargo xtask module test".to_owned(), |steps, name| {
+            if name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_:".contains(&byte))
+            {
+                Ok(format!("{steps} {name}"))
+            } else {
+                Err(XtaskError::Modules(format!(
+                    "`{name}` names no module or scenario"
+                )))
+            }
+        })
+}
+
+fn test_in_docker(root: &Path, names: &[String]) -> Result<(), XtaskError> {
+    let steps = docker_steps(names)?;
+    let running = Command::new("docker")
+        .arg("info")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !running {
+        return Err(XtaskError::Build(
+            "scenarios run on Linux and macOS, and on Windows inside Docker. Start Docker Desktop and run this again, or run it in WSL. `cargo xtask module dev` tries a module in Discord without either".to_owned(),
+        ));
+    }
+    println!("running the scenarios in Docker, the first run builds the engine and takes long");
+    linux_check(root, Some(&steps))
+}
+
 pub fn test(names: &[String]) -> Result<(), XtaskError> {
-    require_unix()?;
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
+    if cfg!(windows) {
+        return test_in_docker(&root, names);
+    }
     let index = load_modules(&root.join("modules"))?;
     let modules = crates(&root.join("modules"));
     let fixtures = crates(&root.join(HARNESS).join("fixtures"));

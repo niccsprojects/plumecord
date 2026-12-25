@@ -8,7 +8,7 @@ use xtask::dist::{
     clean_commit, cross_check, discord_builds, dist, imports, load_modules, plugin_allowlist,
     refuse_runtime_imports, refuse_user_paths, release_flags, write_legal,
 };
-use xtask::module::{refuse_sends, sends};
+use xtask::module::{docker_steps, refuse_sends, sends};
 use xtask::sunbird::with_patched;
 use xtask::{DistArgs, XtaskError};
 
@@ -93,14 +93,18 @@ fn paid_tweak_users_are_marked_paid() {
 
 #[test]
 fn every_shipped_toggle_names_its_origin() {
-    let own: Vec<String> = repo_index()
+    let silent: Vec<String> = repo_index()
         .modules
         .iter()
         .flat_map(|module| &module.toggles)
         .filter(|toggle| toggle.status == Status::Shipped && toggle.upstream.is_none())
         .map(|toggle| toggle.id.to_string())
         .collect();
-    assert_eq!(own, ["OpenAccountBadge"]);
+    assert_eq!(
+        silent,
+        Vec::<String>::new(),
+        "a shipped toggle names the plugin it follows as its upstream. An idea of your own is `upstream = {{ source = \"plumecord\", plugin = \"<its id>\", authors = [\"<you>\"] }}`"
+    );
 }
 
 #[test]
@@ -141,6 +145,37 @@ fn modules_dir(entries: &[(&str, Option<String>)]) -> tempfile::TempDir {
         }
     }
     dir
+}
+
+#[test]
+fn every_broken_manifest_is_told_at_once() {
+    let dir = modules_dir(&[
+        ("one", Some(module_toml("other", None))),
+        ("two", Some("id = 1".to_owned())),
+        ("three", Some(module_toml("three", None))),
+    ]);
+    let err = load_modules(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("`other` differs"), "{err}");
+    assert!(err.contains("malformed manifest"), "{err}");
+    assert!(!err.contains("three"), "{err}");
+}
+
+#[test]
+fn only_names_reach_the_docker_shell() {
+    let names = |list: &[&str]| {
+        list.iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        docker_steps(&names(&[
+            "word-count",
+            "reading::code_follows_its_settings"
+        ]))
+        .unwrap(),
+        "cargo xtask module test word-count reading::code_follows_its_settings"
+    );
+    assert!(docker_steps(&names(&["a; rm -rf ."])).is_err());
 }
 
 #[test]
@@ -234,7 +269,7 @@ fn repo_intercept_only_modules_never_send() {
         .filter(|module| module.intercept_only)
         .map(|module| module.id.as_str())
         .collect();
-    for id in ["privacy-shield", "message-logger"] {
+    for id in ["privacy-shield", "message-logger", "notifications-pings"] {
         assert!(intercepting.contains(id), "{intercepting:?}");
     }
     refuse_sends(&index, &root().join("modules")).unwrap_or_else(|err| panic!("{err}"));

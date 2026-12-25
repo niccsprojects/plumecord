@@ -71,6 +71,8 @@ pub struct Entry {
 #[derive(Default)]
 struct Level {
     path: String,
+    group: String,
+    groups: usize,
     key: Option<String>,
     index: usize,
     valued: bool,
@@ -88,7 +90,8 @@ impl Level {
     fn next(&mut self) -> String {
         let name = self.key.take().unwrap_or_else(|| {
             self.index += 1;
-            format!("#{}", self.index)
+            let dot = if self.group.is_empty() { "" } else { "." };
+            format!("{}{dot}#{}", self.group, self.index)
         });
         self.joined(&name)
     }
@@ -101,7 +104,14 @@ impl Level {
 
     fn open(&mut self) -> Self {
         let valued = self.key.is_some();
+        let group = if valued {
+            String::new()
+        } else {
+            self.groups += 1;
+            format!("{}({})", self.group, self.groups)
+        };
         Self {
+            group,
             path: if valued {
                 self.next()
             } else {
@@ -397,9 +407,12 @@ fn values(
     out: &mut Vec<Finding>,
 ) {
     let (before, after) = (places(old), places(new));
-    for (path, count) in &before {
-        if let Some(now) = after.get(path).filter(|now| *now != count) {
-            let name = if path.is_empty() { "result" } else { path };
+    let listed = before.keys().chain(after.keys()).collect::<BTreeSet<_>>();
+    for path in listed {
+        let count = |places: &BTreeMap<&str, usize>| places.get(path).copied().unwrap_or_default();
+        let (count, now) = (count(&before), count(&after));
+        if now != count {
+            let name = if path.is_empty() { "result" } else { *path };
             out.push(finding(
                 Verdict::ChangedShape,
                 format!("{name}: {now} places instead of {count}"),
@@ -1149,6 +1162,29 @@ mod tests {
             &Value::Word("None".to_owned())
         );
         assert_eq!(value(&nested, "guild.items.size"), &Value::Number(0x4b0));
+    }
+
+    #[test]
+    fn values_in_brackets_do_not_replace_the_address_before_them() {
+        let found = entries("0x1489d0000 (5 slots, ok 0x1489d1000), sites [1489d2000]");
+        assert_eq!(value(&found, "#1"), &Value::Code(0x1_489d_0000));
+        assert_eq!(value(&found, "(1).#2"), &Value::Code(0x1_489d_1000));
+        assert_eq!(value(&found, "(2).#1"), &Value::Code(0x1_489d_2000));
+        let paths = found.iter().map(|entry| &entry.path);
+        assert_eq!(paths.collect::<BTreeSet<_>>().len(), found.len());
+    }
+
+    #[test]
+    fn a_list_that_became_empty_is_named() {
+        let only = binary(&[(0x1000, checks())]);
+        let (full, empty) = ("sites: [140001000]", "sites: []");
+        let (verdict, text) = compared((&only, full), (&only, empty), &[]);
+        assert_eq!(
+            (verdict, text.as_str()),
+            (Verdict::ChangedShape, "sites: 0 places instead of 1")
+        );
+        let (verdict, _) = compared((&only, empty), (&only, full), &[]);
+        assert_eq!(verdict, Verdict::ChangedShape);
     }
 
     #[test]

@@ -64,6 +64,16 @@ impl Module {
     }
 
     #[must_use]
+    pub fn receiver<'a>(&'a self, toggle: &'a Toggle, rule: Option<&Rule>) -> Option<&'a Toggle> {
+        let Some(other) = rule.and_then(|rule| rule.toggle.as_deref()) else {
+            return Some(toggle);
+        };
+        self.toggles
+            .iter()
+            .find(|toggle| toggle.id.as_str() == other && toggle.status == Status::Shipped)
+    }
+
+    #[must_use]
     pub fn unclaimed<'a>(&self, settings: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
         let shipped = self
             .toggles
@@ -198,6 +208,8 @@ pub struct Rule {
     #[serde(default)]
     pub skip: Option<String>,
     #[serde(default)]
+    pub toggle: Option<String>,
+    #[serde(default)]
     pub invert: bool,
     #[serde(default)]
     pub values: BTreeMap<String, String>,
@@ -222,7 +234,22 @@ const fn is_yes(value: &bool) -> bool {
     *value
 }
 
+impl Rule {
+    #[must_use]
+    pub const fn switches(&self) -> bool {
+        self.toggle.is_some() && self.to.is_none()
+    }
+}
+
 impl Toggle {
+    #[must_use]
+    pub const fn backing<'a>(&'a self, module: &'a Module) -> &'a str {
+        match &self.backend {
+            Backend::Module => module.id.as_str(),
+            Backend::SunbirdPlugin { name, .. } => name.as_str(),
+        }
+    }
+
     #[must_use]
     pub fn third_party(&self) -> bool {
         self.outside_service && self.risk.contains(&Risk::ThirdParty)
@@ -234,7 +261,7 @@ impl Toggle {
                 .import
                 .values()
                 .flat_map(BTreeMap::values)
-                .any(|rule| rule.to.as_deref() == Some(setting))
+                .any(|rule| rule.toggle.is_none() && rule.to.as_deref() == Some(setting))
     }
 
     #[must_use]
@@ -271,6 +298,7 @@ pub enum Source {
     Equicord,
     Sunbird,
     BetterDiscord,
+    Plumecord,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

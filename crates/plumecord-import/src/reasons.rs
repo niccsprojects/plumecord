@@ -47,6 +47,11 @@ const REASONS: &[(&str, &str)] = &[
     ),
 ];
 
+const ELSEWHERE: &[(&str, &str)] = &[(
+    "KeywordNotify",
+    "KeywordNotify: Equicord keeps your keywords in its browser database, which Plumecord doesn't read, so please add them again",
+)];
+
 const INTERNAL: &[&str] = &[
     "Settings",
     "SupportHelper",
@@ -65,6 +70,14 @@ pub fn reason(name: &str) -> Option<&'static str> {
         .iter()
         .find(|(known, _)| folded(known).eq(folded(name)))
         .map(|(_, reason)| *reason)
+}
+
+#[must_use]
+pub fn elsewhere(name: &str) -> Option<&'static str> {
+    ELSEWHERE
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, note)| *note)
 }
 
 #[must_use]

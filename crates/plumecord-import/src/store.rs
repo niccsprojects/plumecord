@@ -7,7 +7,7 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use plumecord_manifest::Backend;
+use plumecord_manifest::{Rule, Toggle};
 use plumecord_settings_ui::model::{Snapshot, ToggleState, page};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -370,11 +370,13 @@ pub fn arrived(state: &State, target: &Target<'_>) -> Arrived {
                 .into_iter()
                 .filter(|name| pending.contains_key(*name))
                 .collect();
-            let ready = rows.iter().any(|row| {
-                row.id == toggle.id.as_str()
-                    && !matches!(row.state, ToggleState::Blocked(_) | ToggleState::Missing)
-            });
-            let Some(first) = present.first().copied().filter(|_| ready) else {
+            let ready = |toggle: &Toggle| {
+                rows.iter().any(|row| {
+                    row.id == toggle.id.as_str()
+                        && !matches!(row.state, ToggleState::Blocked(_) | ToggleState::Missing)
+                })
+            };
+            let Some(first) = present.first().copied().filter(|_| ready(toggle)) else {
                 continue;
             };
             arrived
@@ -382,25 +384,32 @@ pub fn arrived(state: &State, target: &Target<'_>) -> Arrived {
                 .extend(present.iter().map(|name| (*name).to_owned()));
             enhanced |= present.contains(&ENHANCED) && pending[ENHANCED].on;
             let lit = present.iter().copied().find(|name| pending[*name].on);
-            let change = Change {
+            let change = |toggle: &Toggle, on| Change {
                 module: module.id.clone(),
                 toggle: toggle.id.clone(),
                 title: toggle.title.clone(),
-                on: lit.is_some(),
+                on,
             };
             if lit.is_some() {
-                arrived.on.push(change);
+                arrived.on.push(change(toggle, true));
             } else {
-                arrived.off.push(change);
+                arrived.off.push(change(toggle, false));
             }
             let supplier = lit.unwrap_or(first);
-            let backing = match &toggle.backend {
-                Backend::Module => module.id.as_str(),
-                Backend::SunbirdPlugin { name, .. } => name.as_str(),
-            };
             let rules = toggle.import.get(supplier);
             for (key, value) in spread(&pending[supplier].settings, rules) {
                 let rule = rules.and_then(|rules| rules.get(&key));
+                let Some(receiver) = module.receiver(toggle, rule).filter(|toggle| ready(toggle))
+                else {
+                    continue;
+                };
+                if rule.is_some_and(Rule::switches) {
+                    if lit.is_some() && value.as_bool() == Some(true) {
+                        arrived.on.push(change(receiver, true));
+                    }
+                    continue;
+                }
+                let backing = receiver.backing(module);
                 if let Ok((to, chosen)) = carry(rule, value, backing, target.specs) {
                     let settings = arrived.settings.entry(backing.to_owned()).or_default();
                     keep(settings, rule, &key, to, chosen);

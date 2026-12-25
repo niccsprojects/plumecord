@@ -9,7 +9,7 @@ use crate::sunbird::plugin::ui::{
 };
 
 use crate::rules::written_at;
-use crate::window::{create, hinted, shown_text, stack, when};
+use crate::window::{create, drawn_text, hinted, pictured_text, stack, when};
 use crate::{Entry, Hook, Names, STATE, learn_names, logged, names_in};
 
 const TITLE: &str = "Message Edit History";
@@ -160,13 +160,13 @@ fn tab(at: u64, active: bool, disabled: bool) -> Component {
 }
 
 fn body(entry: &Entry, text: &str) -> Option<Node> {
-    let text = shown_text(entry, text);
+    let text = pictured_text(entry, text);
     let text = if text.trim().is_empty() {
         "(empty)"
     } else {
         &text
     };
-    hinted(text, TextStyle::Body, None, "message-body")
+    drawn_text(text, TextStyle::Body, None)
 }
 
 pub fn event(tag: Hook, event: &UiEvent) {

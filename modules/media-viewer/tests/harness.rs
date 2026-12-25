@@ -1,7 +1,8 @@
-use phoenix_runtime::{MenuTarget, Tweak};
+use phoenix_runtime::{MenuTarget, Tweak, links::Link};
 use plugin_harness::{App, Event, Message, Read, Received, scenario};
 
-const TOGGLES: [&str; 5] = [
+const TOGGLES: [&str; 6] = [
+    "DirectFileDownload",
     "NoMosaic",
     "ImageLink",
     "FixImagesQuality",
@@ -18,6 +19,18 @@ scenario!(no_mosaic_holds_its_switch, |app| {
     app.setting("inlineVideo").switch(false);
     app.setting("NoMosaic").switch(true);
     assert_eq!(app.tweaks(), [Tweak::NoMosaic]);
+});
+
+scenario!(files_are_saved_only_with_their_toggle, |app| {
+    app.setting("DirectFileDownload").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::Link(Link::SaveFiles)]);
+    app.setting("DirectFileDownload").switch(false);
+    assert_eq!(app.tweaks(), []);
+
+    app.refuse("save-linked-files");
+    app.setting("DirectFileDownload").switch(true);
+    assert_eq!(app.tweaks(), []);
+    assert!(app.stored().contains("so files open in your browser"));
 });
 
 scenario!(inline_video_follows_its_setting, |app| {

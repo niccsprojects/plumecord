@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:30:36 +0100
+Subject: [PATCH] Tell which signed-in account a gateway event is for
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs      | 18 +++++++++++++++
+ crates/plugin-harness/src/recorder.rs | 10 ++++++++
+ crates/runtime-desktop/src/clients.rs | 25 ++++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs     |  4 ++++
+ crates/runtime/src/gateway.rs         |  6 +++++
+ crates/runtime/src/platform.rs        |  4 ++++
+ crates/runtime/src/wasm/imports.rs    | 33 ++++++++++++++++++++++++---
+ 7 files changed, 97 insertions(+), 3 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 110a2adf..39fa4e88 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -2213,6 +2213,12 @@ impl App {
+       self.settle();
+    }
+ 
++   pub fn behind(&self, meanwhile: impl FnOnce()) {
++      RECORDER.behind(true);
++      meanwhile();
++      RECORDER.behind(false);
++   }
++
+    #[must_use]
+    pub fn took(&self) -> Vec<Received> {
+       while self.session.taken().is_some() {}
+@@ -2307,6 +2313,18 @@ impl App {
+       self.session.taken().is_some()
+    }
+ 
++   #[must_use]
++   pub fn passed(&self, name: &str, data: &impl Serialize) -> Option<serde_json::Value> {
++      while self.session.taken().is_some() {}
++      let data = serde_json::to_string(data).expect("the event is JSON");
++      self
++         .session
++         .receive(&format!(r#"{{"t":{name:?},"d":{data}}}"#))
++         .expect("the plugin settles");
++      let taken = self.session.taken()?;
++      Some(serde_json::from_str(&taken).expect("the plugin leaves JSON"))
++   }
++
+    pub fn member_list(&self, server: u64, list: &'static str, online: u64, synced: bool) {
+       let update = MemberListUpdate::new(server, list, online, synced);
+       let frame = format!(
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 72007e09..884ceca0 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -147,6 +147,7 @@ struct State {
+    broken:   bool,
+    nobody:   bool,
+    store:    Option<usize>,
++   behind:   bool,
+ }
+ 
+ fn fill(fields: &mut BTreeMap<u32, String>, node: &PageNode) {
+@@ -294,6 +295,7 @@ impl Recorder {
+             broken:   false,
+             nobody:   false,
+             store:    None,
++            behind:   false,
+          }
+       }))
+    }
+@@ -614,6 +616,10 @@ impl Recorder {
+       self.with(|state| state.store = Some(store));
+    }
+ 
++   pub fn behind(&self, behind: bool) {
++      self.with(|state| state.behind = behind);
++   }
++
+    fn refuses(&self, named: impl Fn(&str) -> bool) -> bool {
+       self.with(|state| state.refused.iter().any(|name| named(name)))
+    }
+@@ -781,6 +787,10 @@ impl Platform for Recorder {
+ 
+    fn gateway(&self, _store: *mut c_void) {}
+ 
++   fn in_front(&self, _store: *mut c_void) -> bool {
++      !self.with(|state| state.behind)
++   }
++
+    fn started(&self, _first_run: bool, _plugins: &[String]) {}
+ 
+    fn here(&self) -> Here {
+diff --git a/crates/runtime-desktop/src/clients.rs b/crates/runtime-desktop/src/clients.rs
+index ce18bb9c..dfc86788 100644
+--- a/crates/runtime-desktop/src/clients.rs
++++ b/crates/runtime-desktop/src/clients.rs
+@@ -439,6 +439,31 @@ pub fn for_front() -> Option<usize> {
+    front_of(SHOWN.load(Ordering::Relaxed), &kept)
+ }
+ 
++static STORES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
++
++pub fn in_front(store: usize) -> bool {
++   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   if kept.len() < 2 {
++      return true;
++   }
++   let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
++   let known = stores
++      .iter()
++      .find_map(|&(known, client)| (known == store).then_some(client));
++   let client = known.or_else(|| {
++      let client = holder(store, &kept)?;
++      log::info!(
++         "clients: matched a gateway to client {} of {}",
++         kept.iter().position(|&one| one == client).unwrap_or(0) + 1,
++         kept.len()
++      );
++      stores.push((store, client));
++      Some(client)
++   });
++   drop(stores);
++   client.is_some_and(|client| client == SHOWN.load(Ordering::Relaxed))
++}
++
+ fn front_of(shown: usize, kept: &[usize]) -> Option<usize> {
+    match kept {
+       _ if kept.contains(&shown) => Some(shown),
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 79f2817b..ab56de16 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1844,6 +1844,10 @@ impl Platform for Desktop {
+ 
+    fn gateway(&self, _store: *mut c_void) {}
+ 
++   fn in_front(&self, store: *mut c_void) -> bool {
++      clients::in_front(store.addr())
++   }
++
+    fn deliver(&self, event: &str, data: &str, expires: Instant) {
+       gateway_send::inject_raw(event, data, expires);
+    }
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index f6b9d528..29ba85ad 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -403,6 +403,12 @@ struct Handling {
+    ctx:   *mut c_void,
+ }
+ 
++pub(crate) fn for_front() -> bool {
++   HANDLING.get().is_none_or(|handling| {
++      crate::platform().is_none_or(|platform| platform.in_front(handling.store))
++   })
++}
++
+ /// Points every registry entry at `detour`.
+ ///
+ /// Phoenix looks handlers up in the registry on each dispatch, so a pointer
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index febbe7bc..842ea303 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -1396,6 +1396,10 @@ pub trait Platform: Sync {
+    /// Runs first in every gateway handler call, with the store it received.
+    fn gateway(&self, store: *mut c_void);
+ 
++   fn in_front(&self, _store: *mut c_void) -> bool {
++      true
++   }
++
+    /// Hands a queued gateway event to every open gateway until `expires`, where
+    /// the platform can, instead of waiting for the next dispatch.
+    fn deliver(&self, _event: &str, _data: &str, _expires: Instant) {}
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index d74a78af..d067efcc 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -619,8 +619,11 @@ struct Hook {
+    event:   EventId,
+    filter:  gateway::Filter,
+    rewrite: bool,
++   front:   bool,
+ }
+ 
++const FRONT: &str = "@front";
++
+ static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+ 
+ pub struct Subscription {
+@@ -646,6 +649,9 @@ impl Guest {
+       filter: gateway::Filter,
+       rewrite: bool,
+    ) -> Result<Resource<Subscription>, gateway::GatewayError> {
++      let (name, front) = name
++         .strip_suffix(FRONT)
++         .map_or((name, false), |name| (name, true));
+       let event = crate::gateway::event(name).ok_or(gateway::GatewayError::NotInThisBuild)?;
+       let id = next_id();
+       lock(&HOOKS).push(Hook {
+@@ -655,6 +661,7 @@ impl Guest {
+          event,
+          filter,
+          rewrite,
++         front,
+       });
+       crate::gateway::install(event, Owner::Wasm);
+       self
+@@ -880,13 +887,23 @@ fn hooked(event: EventId, rewrite: bool) -> bool {
+       .any(|hook| hook.event == event && hook.rewrite == rewrite)
+ }
+ 
++fn front_last<T>(hooks: Vec<(T, u32, bool)>) -> Vec<(T, u32)> {
++   lookers_last(hooks, |&(.., front)| !front)
++      .into_iter()
++      .map(|(session, tag, _)| (session, tag))
++      .collect()
++}
++
+ /// The registrations for `event` on one side of the handler, by plugin.
+ fn hooks_for(event: EventId, rewrite: bool, json: &Json) -> Vec<(Weak<Session>, u32)> {
+-   lock(&HOOKS)
++   let in_front = std::cell::LazyCell::new(crate::gateway::for_front);
++   let hooks = lock(&HOOKS)
+       .iter()
+       .filter(|hook| hook.event == event && hook.rewrite == rewrite && matches(&hook.filter, json))
+-      .map(|hook| (hook.session.clone(), hook.tag))
+-      .collect()
++      .filter(|hook| !hook.front || *in_front)
++      .map(|hook| (hook.session.clone(), hook.tag, hook.front))
++      .collect::<Vec<_>>();
++   front_last(hooks)
+ }
+ 
+ /// The links in the text the hooks so far accepted, once a check needed
+@@ -3348,6 +3365,16 @@ mod tests {
+       written,
+    };
+ 
++   #[test]
++   fn hooks_for_the_account_in_front_run_after_those_that_drop_messages() {
++      let hooks = vec![((), 1, true), ((), 2, false), ((), 3, true), ((), 4, false)];
++      let tags = super::front_last(hooks)
++         .into_iter()
++         .map(|((), tag)| tag)
++         .collect::<Vec<_>>();
++      assert_eq!(tags, [2, 4, 1, 3]);
++   }
++
+    #[test]
+    fn lookers_see_a_response_after_every_change() {
+       let order = |watches: &[(u32, bool)]| {

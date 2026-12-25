@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use plumecord_manifest::Grant;
-use xtask::reach::{check_reach, component_reach, implied};
+use xtask::reach::{check_reach, component_reach, implied, mentioned};
 
 fn leb(mut value: usize, out: &mut Vec<u8>) {
     loop {
@@ -126,5 +126,17 @@ fn fails_when_a_component_reaches_other_than_declared() {
             .unwrap_err()
             .to_string()
             .contains("gone: no")
+    );
+}
+
+#[test]
+fn finds_the_interfaces_a_source_names() {
+    let source = "use crate::sunbird::plugin::discord_write::send;\nuse sunbird::plugin::stores::sql;\nuse sunbird::plugin::ui::toast;\nuse exports::sunbird::plugin::messages_handler::Verdict;\n";
+    assert_eq!(
+        mentioned(source),
+        BTreeMap::from([
+            ("discord_write".to_owned(), Grant::DiscordWrite),
+            ("stores".to_owned(), Grant::Gateway),
+        ])
     );
 }

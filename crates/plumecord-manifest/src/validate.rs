@@ -140,7 +140,10 @@ pub fn validate(module: &Module) -> Result<(), ManifestError> {
     check_text(module)?;
     module.toggles.iter().try_for_each(check_risk)?;
     module.toggles.iter().try_for_each(check_confirm)?;
-    module.toggles.iter().try_for_each(check_import)?;
+    module
+        .toggles
+        .iter()
+        .try_for_each(|toggle| check_import(module, toggle))?;
     module.toggles.iter().try_for_each(check_native)?;
     module
         .toggles
@@ -362,7 +365,9 @@ fn check_confirm(toggle: &Toggle) -> Result<(), ManifestError> {
 const SKIP_REASON_MIN: usize = 10;
 
 fn rule_problem(rule: &Rule) -> Option<&'static str> {
-    if rule.to.is_some() == rule.skip.is_some() {
+    if rule.toggle.is_some() && rule.skip.is_some()
+        || rule.toggle.is_none() && rule.to.is_some() == rule.skip.is_some()
+    {
         return Some("needs exactly one of to and skip");
     }
     if rule
@@ -384,7 +389,7 @@ fn rule_problem(rule: &Rule) -> Option<&'static str> {
     (converters > 1 || converters == 1 && rule.to.is_none()).then_some("one converter per rule")
 }
 
-fn check_import(toggle: &Toggle) -> Result<(), ManifestError> {
+fn check_import(module: &Module, toggle: &Toggle) -> Result<(), ManifestError> {
     let names = toggle.vencord_names();
     let failure = |key: &str, problem| ManifestError::ImportRule {
         toggle: toggle.id.0.clone(),
@@ -407,6 +412,9 @@ fn check_import(toggle: &Toggle) -> Result<(), ManifestError> {
             }
             if let Some(problem) = rule_problem(rule) {
                 return Err(failure(key, problem));
+            }
+            if module.receiver(toggle, Some(rule)).is_none() {
+                return Err(failure(key, "names no shipped toggle of its module"));
             }
         }
     }

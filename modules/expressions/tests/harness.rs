@@ -93,6 +93,13 @@ scenario!(favorites_hold_their_switch, |app| {
     assert_eq!(app.tweaks(), []);
 });
 
+scenario!(the_gif_picker_holds_its_switch, |app| {
+    app.setting("BetterGifPicker").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::GifFavoritesFirst]);
+    app.setting("BetterGifPicker").switch(false);
+    assert_eq!(app.tweaks(), []);
+});
+
 scenario!(each_reaction_on_screen_is_asked_for_once, |app| {
     app.setting("WhoReacted").switch(true);
     app.cache(

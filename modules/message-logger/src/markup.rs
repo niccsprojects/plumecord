@@ -10,6 +10,10 @@ pub trait Names {
     fn channel(&self, id: u64) -> Option<&str>;
     fn role(&self, id: u64) -> Option<&str>;
     fn time(&self, seconds: i64, style: u8) -> String;
+
+    fn emoji(&self, name: &str, _id: u64, _animated: bool) -> String {
+        format!(":{name}:")
+    }
 }
 
 pub fn mentions(text: &str) -> Vec<Mention> {
@@ -39,6 +43,81 @@ pub fn plain(text: &str, names: &impl Names, now: u64) -> String {
         if !rest.is_empty() && !rest.starts_with('\n') {
             out.push('\n');
         }
+    }
+    out
+}
+
+const PICTURE: char = '\u{F8F0}';
+const PICTURE_END: char = '\u{F8F1}';
+
+struct Pictured<'a, N>(&'a N);
+
+impl<N: Names> Names for Pictured<'_, N> {
+    fn user(&self, id: u64) -> Option<&str> {
+        self.0.user(id)
+    }
+
+    fn channel(&self, id: u64) -> Option<&str> {
+        self.0.channel(id)
+    }
+
+    fn role(&self, id: u64) -> Option<&str> {
+        self.0.role(id)
+    }
+
+    fn time(&self, seconds: i64, style: u8) -> String {
+        self.0.time(seconds, style)
+    }
+
+    fn emoji(&self, name: &str, id: u64, animated: bool) -> String {
+        let kind = if animated { "a:" } else { ":" };
+        format!("{PICTURE}{kind}{name}:{id}{PICTURE_END}")
+    }
+}
+
+pub fn pictured(text: &str, names: &impl Names, now: u64) -> String {
+    let own = text.replace([PICTURE, PICTURE_END], "");
+    plain(&own, &Pictured(names), now)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Piece<'a> {
+    Text(&'a str),
+    Emoji { id: u64, animated: bool },
+}
+
+pub fn pieces(line: &str) -> Vec<Piece<'_>> {
+    let mut found = Vec::new();
+    for (at, part) in line.split(PICTURE).enumerate() {
+        let (picture, text) = part
+            .split_once(PICTURE_END)
+            .filter(|_| at > 0)
+            .map_or((None, part), |(picture, text)| (Some(picture), text));
+        if let Some(picture) = picture
+            && let Some((name, id)) = picture.rsplit_once(':')
+            && let Some(id) = snowflake(id)
+        {
+            found.push(Piece::Emoji {
+                id,
+                animated: name.starts_with('a'),
+            });
+        }
+        found.extend(text.split_inclusive(' ').map(Piece::Text));
+    }
+    found
+}
+
+pub fn unpictured(text: &str) -> String {
+    let mut parts = text.split(PICTURE);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (picture, rest) = part.split_once(PICTURE_END).unwrap_or(("", part));
+        if let Some(name) = picture.split(':').nth(1) {
+            out.push(':');
+            out.push_str(name);
+            out.push(':');
+        }
+        out.push_str(rest);
     }
     out
 }
@@ -219,7 +298,11 @@ fn masked_link(text: &str) -> Option<(&str, usize)> {
 
 enum Token<'a> {
     Mention(Mention),
-    Emoji(&'a str),
+    Emoji {
+        name: &'a str,
+        id: u64,
+        animated: bool,
+    },
     Time(i64, u8),
     Command(&'a str),
     Text(&'static str),
@@ -244,11 +327,7 @@ impl Token<'_> {
                 out.push('#');
                 out.push_str(names.channel(id).unwrap_or("unknown"));
             }
-            Self::Emoji(name) => {
-                out.push(':');
-                out.push_str(name);
-                out.push(':');
-            }
+            Self::Emoji { name, id, animated } => out.push_str(&names.emoji(name, id, animated)),
             Self::Time(secs, style) => out.push_str(&timestamp(secs, style, names, now)),
             Self::Command(name) => {
                 out.push('/');
@@ -289,11 +368,14 @@ fn token(text: &str) -> Option<(usize, Token<'_>)> {
         Token::Mention(Mention::Channel(snowflake(id)?))
     } else if let Some(emoji) = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':')) {
         let (name, id) = emoji.split_once(':')?;
-        snowflake(id)?;
         if name.is_empty() || !name.bytes().all(word) {
             return None;
         }
-        Token::Emoji(name)
+        Token::Emoji {
+            name,
+            id: snowflake(id)?,
+            animated: inner.starts_with('a'),
+        }
     } else if let Some(time) = inner.strip_prefix("t:") {
         let (secs, style) = match time.split_once(':') {
             Some((secs, style))

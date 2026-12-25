@@ -2096,3 +2096,27 @@ scenario!(a_right_click_on_a_row_offers_what_more_does, |app| {
     assert_eq!(app.copied(), ["900"]);
     assert_eq!(app.toasts(), ["Copied Message ID"]);
 });
+
+scenario!(server_emoji_in_the_log_are_pictures, |app| {
+    both_on(app);
+    delete_logged(
+        app,
+        &in_known_channel(app, 900).saying("look <:cat:42> and <a:dog:43>"),
+    );
+    open_log(app);
+
+    let page = app.page();
+    let images = page.images();
+    for wanted in ["emojis/42.png?size=44", "emojis/43.gif?size=44"] {
+        assert!(
+            images.iter().any(|url| url.ends_with(wanted)),
+            "{wanted} in {images:?}"
+        );
+    }
+    let texts = page.texts();
+    assert!(
+        texts.contains(&"look ") && texts.contains(&"and "),
+        "{texts:?}"
+    );
+    assert_eq!(app.requests(), []);
+});

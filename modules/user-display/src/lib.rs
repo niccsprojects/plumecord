@@ -5,6 +5,7 @@ mod role_members;
 mod roles;
 mod tag_rules;
 mod tags;
+mod typing;
 
 use std::cell::RefCell;
 
@@ -149,6 +150,10 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             "round-status-dots",
             "the status dots were not found in this Discord version",
         ),
+        Toggle::TypingTweaks => switch(
+            "typing-names",
+            "the line that says who is typing was not found in this Discord version",
+        ),
     }
 }
 
@@ -180,6 +185,7 @@ async fn sync() -> Status {
     platforms::sync();
     tags::sync();
     sync_at_symbol();
+    typing::sync(is_on(Toggle::TypingTweaks));
     if had_roles != is_on(Toggle::BetterRoleContext) {
         role_members::close();
         roles::load().await;
@@ -197,6 +203,7 @@ module! {
             settings.push(at_symbol());
             settings.extend(tags::settings());
             settings.extend(roles::settings());
+            settings.extend(typing::settings());
             host::define(settings);
             host::report(&sync().await);
             Ok(())

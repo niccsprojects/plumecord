@@ -66,7 +66,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | View raw | view-raw | cmdr-chara |
 | Voice indicator | voice-indicator | Renan Giuliasse, amaanq |
 
-Friend and server counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0, and Game activity button, Silent messages, Silent typing, Send timestamps and Translate use Vencord's icons. Translate's language lists are Vencord's too.
+Friend and server counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0. Translate's language lists and the player scripts of Better YouTube embeds and Quieter Spotify embeds are Vencord's, changed for Discord's native client. They are in `crates/plumecord-vencord` with their notice.
 
 ## Vencord
 
@@ -76,12 +76,16 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 |---|---|---|
 | Client theme | ClientTheme | Nuckyz |
 | Better code blocks | ShikiCodeblocks | Vap0r1ze |
+| Better sessions | BetterSessions | amia |
+| Better settings | BetterSettings | Kyuuhachi |
 | Copy file contents | CopyFileContents | Obsidian, Nuckyz |
 | Copy user URLs | CopyUserURLs | castdrian |
 | Custom commands | CustomCommands | Vendicated, Luna |
+| Direct file download | DirectFileDownload | I'm not playing in real life |
 | Don't round times | DontRoundMyTimestamps | Lexi |
 | Download voice messages | VoiceDownload | puv |
 | Favorite emoji first | FavoriteEmojiFirst | Syncxv, Vendicated |
+| Favorite GIFs first | BetterGifPicker | Samwich |
 | Full quality images | FixImagesQuality | Nuckyz, Vendicated |
 | Full menu in search results | FullSearchContext | Vendicated, Syncxv |
 | GIF descriptions | BetterGifAltText | Vendicated |
@@ -97,6 +101,7 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 | No gap under code blocks | FixCodeblockGap | Grzesiek11 |
 | No image grid | NoMosaic | AutumnVN |
 | No onboarding delay | NoOnboardingDelay | nekohaxx |
+| One ping per DM | OnePingPerDM | ProffDea |
 | Owner crown | ForceOwnerCrown | D3SOX, Nickyux |
 | Pictures in mentions | MentionAvatars | Vendicated, SerStars |
 | Platform icons | PlatformIndicators | kemo, sunnie, Nuckyz, Vendicated |
@@ -113,10 +118,11 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 | Show likely spammers | iLoveSpam | botato, Nyako |
 | Show paused invites | ShowHiddenThings | Dolfies |
 | More avatar zoom | UnlockedAvatarZoom | nakoyasha |
+| Typing tweaks | TypingTweaks | zt, sadan, showing yourself after Equicord by MrDiamond |
 | Upload with one click | BetterUploadButton | fawn, Vendicated |
 | Who reacted | WhoReacted | Vendicated, Kanna, newwares, paige, BioTomateDE |
 
-Better code blocks takes the colors of its 60 themes from [tm-themes](https://github.com/shikijs/textmate-grammars-themes), whose notice names the author and licence of each. The language icons are from [Devicon](https://github.com/devicons/devicon), MIT, Copyright (c) 2015 konpa.
+Better code blocks takes the colors of its 60 themes from [tm-themes](https://github.com/shikijs/textmate-grammars-themes), whose notice names the author and licence of each. The language icons are from [Devicon](https://github.com/devicons/devicon), MIT, Copyright (c) 2015 konpa. The app icons of Better sessions are those of Vencord's plugin.
 
 ## Equicord
 
@@ -134,16 +140,20 @@ Better code blocks takes the colors of its 60 themes from [tm-themes](https://gi
 | Export messages | ExportMessages | veygax, dat_insanity |
 | Find reply | FindReply | newwares |
 | Hide messages | HideMessages | yash |
+| Keyword notify | KeywordNotify, parts of Sunbird's keyword-notify | camila314, x3rt, benjas333, faukah, amaanq |
 | Link colors | UrlHighlighter | prism |
 | Message click actions | MessageClickActions | Vendicated, keircn, ZcraftElite, omaw |
 | Message log window and ghost pings | MessageLoggerEnhanced | Syncxv, Key |
 | Message tooltips | MessageLinkTooltip | Kyuuhachi |
 | More tags on names | MoreUserTags | Cyn, TheSun, RyanCaoDev, LordElias, AutumnVN, Hen, meowabyte |
+| Notification title | NotificationTitle | Kyuuhachi |
 | Open links in apps | OpenInApp | Vendicated, surgedevs |
 | Pin without asking | BypassPinPrompt | thororen |
 | Plain message links | NormalizeMessageLinks | bb010g |
 | Preview any link | ShowMessageEmbeds | Suffocate |
 | Keep apps out of Discord | NoRPC | Cynosphere |
+| Reply ping control | ReplyPingControl | ant0n, MrDiamond, keircn |
+| Silence users | SilenceUsers | dka |
 | Zip preview | ZipPreview | justjxke |
 
 ## BetterDiscord

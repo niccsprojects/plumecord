@@ -374,7 +374,7 @@ pub fn export(name: &str) -> Result<(), XtaskError> {
     for (file, _) in &plan.writes {
         println!("wrote {file}");
     }
-    Ok(())
+    crate::series::write(&patch_dir)
 }
 
 pub fn test(name: &str) -> Result<(), XtaskError> {

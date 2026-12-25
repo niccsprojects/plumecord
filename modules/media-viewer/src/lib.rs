@@ -241,6 +241,10 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             "image-filename",
             "the images of messages were not found in this Discord version, so they show no name",
         ),
+        Toggle::DirectFileDownload => (
+            "save-linked-files",
+            "the step that opens a link was not found in this Discord version, so files open in your browser",
+        ),
         Toggle::VoiceDownload => (
             "voice-download",
             "neither the voice message player nor the message menu was found in this Discord version",

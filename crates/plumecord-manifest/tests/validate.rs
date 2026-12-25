@@ -763,6 +763,23 @@ fn planned_toggles_follow_the_import_rules() {
     );
 }
 
+#[test]
+fn an_idea_of_ones_own_comes_from_plumecord() {
+    let module = single(
+        "risk = [\"cosmetic\"]\ndefault = false\n\
+         upstream = { source = \"plumecord\", plugin = \"WordCount\", authors = [\"ada\"] }",
+    )
+    .unwrap();
+    assert_eq!(
+        module.toggles[0].upstream,
+        Some(Upstream {
+            source: Source::Plumecord,
+            plugin: "WordCount".into(),
+            authors: vec!["ada".into()],
+        })
+    );
+}
+
 const WHERE: &str = "Open an image, then press Zoom In in the media viewer.";
 
 fn native(body: &str) -> Result<plumecord_manifest::Module, ManifestError> {
@@ -950,4 +967,26 @@ fn a_setting_belongs_to_a_shipped_toggle() {
         ["early", "nobodys"]
     );
     assert_eq!(unclaimed(&format!("{first}{later}")), [] as [&str; 0]);
+}
+
+#[test]
+fn an_import_rule_may_name_a_shipped_toggle_of_its_module() {
+    assert!(
+        importing(
+            "",
+            "[toggle.import.Thing]\nx = { toggle = \"Thing\", to = \"y\" }"
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        importing("", "[toggle.import.Thing]\nx = { toggle = \"Nobody\" }"),
+        rule_error("x", "names no shipped toggle of its module")
+    );
+    assert_eq!(
+        importing(
+            "",
+            "[toggle.import.Thing]\nx = { toggle = \"Thing\", skip = \"a reason that is long\" }"
+        ),
+        rule_error("x", "needs exactly one of to and skip")
+    );
 }

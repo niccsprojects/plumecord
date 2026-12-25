@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use plumecord_discovery::{DiscordChannel, PhoenixInstall, find_installs, installed_builds};
-use plumecord_manifest::{Backend, Index, Source, Status, Upstream, build_index, parse};
+use plumecord_manifest::{Backend, Index, Module, Source, Status, Upstream, build_index, parse};
 use plumecord_update::{DISCORD_BUILDS, DiscordBuilds, TrustStore, asset_name};
 use semver::Version;
 
@@ -42,6 +42,33 @@ const BINARIES: [(&str, &str); 2] = [
     ("phoenix.dll", "plumecord.dll"),
 ];
 
+fn load_module(dir: &Path) -> Result<Option<Module>, String> {
+    let path = dir.join("module.toml");
+    if !path.is_file() {
+        return if dir.join("Cargo.toml").is_file() {
+            Err(format!(
+                "{} holds a crate but no module.toml",
+                dir.display()
+            ))
+        } else {
+            Ok(None)
+        };
+    }
+    let module = fs::read_to_string(&path)
+        .map_err(|err| err.to_string())
+        .and_then(|text| parse(&text).map_err(|err| err.to_string()))
+        .map_err(|why| format!("{}: {why}", path.display()))?;
+    if dir.file_name().and_then(|name| name.to_str()) == Some(module.id.as_str()) {
+        Ok(Some(module))
+    } else {
+        Err(format!(
+            "{}: module id `{}` differs from its directory",
+            path.display(),
+            module.id
+        ))
+    }
+}
+
 pub fn load_modules(dir: &Path) -> Result<Index, XtaskError> {
     let refuse = |why: String| XtaskError::Modules(why);
     let mut dirs: Vec<PathBuf> = fs::read_dir(dir)
@@ -51,28 +78,15 @@ pub fn load_modules(dir: &Path) -> Result<Index, XtaskError> {
         .filter(|path| path.is_dir())
         .collect();
     dirs.sort();
-    let mut modules = Vec::new();
+    let (mut modules, mut problems) = (Vec::new(), Vec::new());
     for module_dir in &dirs {
-        let path = module_dir.join("module.toml");
-        if !path.is_file() {
-            if module_dir.join("Cargo.toml").is_file() {
-                return Err(refuse(format!(
-                    "{} holds a crate but no module.toml",
-                    module_dir.display()
-                )));
-            }
-            continue;
+        match load_module(module_dir) {
+            Ok(module) => modules.extend(module),
+            Err(why) => problems.push(why),
         }
-        let text = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
-        let module = parse(&text).map_err(|err| refuse(format!("{}: {err}", path.display())))?;
-        if module_dir.file_name().and_then(|name| name.to_str()) != Some(module.id.as_str()) {
-            return Err(refuse(format!(
-                "{}: module id `{}` differs from its directory",
-                path.display(),
-                module.id
-            )));
-        }
-        modules.push(module);
+    }
+    if !problems.is_empty() {
+        return Err(refuse(problems.join("\n")));
     }
     let index = build_index(modules).map_err(|err| refuse(format!("{}: {err}", dir.display())))?;
     let plugins = plugin_allowlist(&index);

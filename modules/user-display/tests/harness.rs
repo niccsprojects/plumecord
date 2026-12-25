@@ -185,6 +185,35 @@ scenario!(the_at_goes_only_while_mentions_have_pictures, |app| {
     assert_eq!(app.tweaks(), [Tweak::MentionAvatars]);
 });
 
+scenario!(the_typing_line_follows_its_settings, |app| {
+    app.setting("amITyping").switch(true);
+    assert_eq!(app.tweaks(), []);
+    app.setting("TypingTweaks").switch(true);
+    assert_eq!(
+        app.tweaks(),
+        [
+            Tweak::TypingAvatars,
+            Tweak::TypingMyself,
+            Tweak::TypingNames,
+            Tweak::TypingOthers,
+            Tweak::TypingRoleColors,
+        ]
+    );
+    for key in ["amITyping", "showAvatars", "showRoleColors", "alternativeFormatting"] {
+        app.setting(key).switch(false);
+    }
+    assert_eq!(app.tweaks(), [Tweak::TypingNames]);
+    app.setting("showAvatars").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::TypingAvatars, Tweak::TypingNames]);
+    app.setting("TypingTweaks").switch(false);
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(the_account_itself_stays_out_of_the_typing_line_at_first, |app| {
+    app.setting("TypingTweaks").switch(true);
+    assert!(!app.tweaks().contains(&Tweak::TypingMyself));
+});
+
 scenario!(a_role_gives_its_color_and_icon, |app| {
     app.store(
         "guilds",

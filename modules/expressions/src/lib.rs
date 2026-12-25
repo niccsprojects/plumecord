@@ -47,6 +47,9 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                 "the emoji list was not found in this Discord version, so it keeps its order".into()
             })
         }
+        Toggle::BetterGifPicker => take("gif-favorites-first").map(Held::Switch).map_err(|_| {
+            "the GIF picker was not found in this Discord version, so it opens as always".into()
+        }),
     }
 }
 

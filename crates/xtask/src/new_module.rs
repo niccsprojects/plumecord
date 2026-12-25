@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use plumecord_manifest::{
     Backend, DESCRIPTION_MAX, EXCLUDED, Grant, Risk, SUMMARY_MAX, Source, Status, Tier, Toggle,
-    ToggleId, Upstream, required_risks,
+    ToggleId, Upstream, parse, required_risks,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -17,6 +17,7 @@ use crate::{NewModuleArgs, XtaskError};
 const MAP: &str = "crates/xtask/modules.json";
 const PLUGINS: &str = "vendor/sunbird/plugins";
 const WORKSPACE: &str = "modules/Cargo.toml";
+const FIXTURES: &str = "tools/module-harness/fixtures";
 const REGISTRY: &str = "tools/module-harness/tests/modules.rs";
 const KEYWORDS: &[&str] = &[
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
@@ -28,12 +29,24 @@ const KEYWORDS: &[&str] = &[
 const SHOWS_TO_WRITE: &str = "Say where on screen this shows and when, from the plugin's source";
 const HARNESS_PATH: (&str, &str) = ("#[path = \"../../../modules/", "/tests/harness.rs\"]");
 
-const CARGO_TOML: &str = include_str!("../templates/module/Cargo.toml.tpl");
+const LISTED: &str = "    check! {\n";
+const LISTED_END: &str = "    }";
+
+macro_rules! example {
+    ($file:literal) => {
+        include_str!(concat!(
+            "../../../tools/module-harness/fixtures/example-module/",
+            $file
+        ))
+    };
+}
+
+const EXAMPLE_TOML: &str = example!("module.toml");
+const CARGO_TOML: &str = example!("Cargo.toml");
+const BUILD_RS: &str = example!("build.rs");
+const LIB_RS: &str = example!("src/lib.rs");
+const HARNESS_RS: &str = example!("tests/harness.rs");
 const MODULE_TOML: &str = include_str!("../templates/module/module.toml.tpl");
-const BUILD_RS: &str = include_str!("../templates/module/build.rs.tpl");
-const LIB_RS: &str = include_str!("../templates/module/lib.rs.tpl");
-const HARNESS_RS: &str = include_str!("../templates/module/harness.rs.tpl");
-const PAGE_MD: &str = include_str!("../templates/module/page.md.tpl");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spec {
@@ -59,33 +72,24 @@ impl Spec {
             toggles: if manifest_only {
                 Vec::new()
             } else {
-                vec![example()]
+                vec![example(slug)]
             },
             manifest_only,
         }
     }
 }
 
-fn example() -> Toggle {
-    Toggle {
-        id: ToggleId("Example".to_owned()),
-        title: "Example".to_owned(),
-        description: "Keeps F1 from opening Discord's help page".to_owned(),
-        shows: "Nothing new on screen. F1 does nothing while this is on.".to_owned(),
-        risk: BTreeSet::from([Risk::Cosmetic]),
-        default: false,
-        paid_unlock: false,
-        confirm: None,
-        status: Status::Shipped,
-        upstream: None,
-        backend: Backend::Module,
-        vencord: Vec::new(),
-        grants: None,
-        settings: Vec::new(),
-        outside_service: true,
-        intercept_only: false,
-        import: BTreeMap::new(),
+fn example(slug: &str) -> Toggle {
+    let mut toggle = parse(EXAMPLE_TOML)
+        .expect("the example's manifest is valid")
+        .toggles
+        .remove(0);
+    toggle.id = ToggleId(pascal(slug));
+    toggle.title = words(slug);
+    if let Some(upstream) = &mut toggle.upstream {
+        upstream.plugin = pascal(slug);
     }
+    toggle
 }
 
 fn words(slug: &str) -> String {
@@ -356,6 +360,9 @@ fn toggle_toml(toggle: &Toggle) -> String {
         lines.push("paid-unlock = true".to_owned());
     }
     lines.push(format!("status = {}", quoted(&toggle.status)));
+    if !toggle.settings.is_empty() {
+        lines.push(format!("settings = {}", quoted(&toggle.settings)));
+    }
     if let Some(upstream) = &toggle.upstream {
         lines.push(format!(
             "upstream = {{ source = {}, plugin = {} }}",
@@ -401,21 +408,16 @@ pub fn scaffold(spec: &Spec) -> Vec<(PathBuf, String)> {
     if spec.manifest_only {
         return files;
     }
-    let crate_name = crate_ident(&spec.slug);
-    let values = [
-        ("slug", spec.slug.as_str()),
-        ("name", spec.name.as_str()),
-        ("crate", crate_name.as_str()),
-    ];
+    let toggle = pascal(&spec.slug);
+    let from_example = |text: &str| {
+        text.replace("example-module", &spec.slug)
+            .replace("ExampleModule", &toggle)
+    };
     files.extend([
-        (dir.join("Cargo.toml"), render(CARGO_TOML, &values)),
-        (dir.join("build.rs"), render(BUILD_RS, &values)),
-        (dir.join("src/lib.rs"), render(LIB_RS, &values)),
-        (dir.join("tests/harness.rs"), render(HARNESS_RS, &values)),
-        (
-            Path::new("docs/modules").join(format!("{}.md", spec.slug)),
-            render(PAGE_MD, &values),
-        ),
+        (dir.join("Cargo.toml"), from_example(CARGO_TOML)),
+        (dir.join("build.rs"), from_example(BUILD_RS)),
+        (dir.join("src/lib.rs"), from_example(LIB_RS)),
+        (dir.join("tests/harness.rs"), from_example(HARNESS_RS)),
     ]);
     files
 }
@@ -431,6 +433,25 @@ fn members(workspace_toml: &str) -> Option<(usize, usize, BTreeSet<String>)> {
         .map(str::to_owned)
         .collect();
     Some((start, end, names))
+}
+
+pub fn unregistered(root: &Path, slugs: &[String]) -> Result<Vec<String>, XtaskError> {
+    let (workspace, tests) = (read(&root.join(WORKSPACE))?, read(&root.join(REGISTRY))?);
+    let (prefix, suffix) = HARNESS_PATH;
+    let mut problems = Vec::new();
+    for slug in slugs {
+        if !workspace.contains(&format!("\"{slug}\"")) {
+            problems.push(format!("{slug}: add \"{slug}\" to members in {WORKSPACE}"));
+        }
+        if !tests.contains(&format!("{prefix}{slug}{suffix}"))
+            || !tests.contains(&format!(": \"{slug}\","))
+        {
+            problems.push(format!(
+                "{slug}: its scenarios never run, add it to both lists in {REGISTRY}"
+            ));
+        }
+    }
+    Ok(problems)
 }
 
 #[must_use]
@@ -456,11 +477,32 @@ pub fn register(workspace_toml: &str, tests_rs: &str, slug: &str) -> (String, St
         .filter_map(|line| line.trim().strip_prefix(prefix)?.strip_suffix(suffix))
         .collect();
     slugs.insert(slug);
-    let tests = slugs.iter().fold(String::new(), |mut tests, slug| {
+    let rest = tests_rs.rfind(suffix).map_or(tests_rs, |at| {
+        tests_rs[at..].splitn(3, '\n').nth(2).unwrap_or_default()
+    });
+    let mut tests = slugs.iter().fold(String::new(), |mut tests, slug| {
         let _ = writeln!(tests, "{prefix}{slug}{suffix}\nmod {};", crate_ident(slug));
         tests
     });
+    tests.push_str(&listed(rest, slug));
     (workspace, tests)
+}
+
+fn listed(rest: &str, slug: &str) -> String {
+    let Some(start) = rest.find(LISTED).map(|at| at + LISTED.len()) else {
+        return rest.to_owned();
+    };
+    let Some(end) = rest[start..].find(LISTED_END).map(|at| start + at) else {
+        return rest.to_owned();
+    };
+    let line = format!("        {}: \"{slug}\",", crate_ident(slug));
+    let mut lines: BTreeSet<&str> = rest[start..end].lines().collect();
+    lines.insert(&line);
+    let lines = lines.into_iter().fold(String::new(), |mut all, line| {
+        let _ = writeln!(all, "{line}");
+        all
+    });
+    format!("{}{lines}{}", &rest[..start], &rest[end..])
 }
 
 fn read(path: &Path) -> Result<String, XtaskError> {
@@ -474,7 +516,7 @@ fn write(path: &Path, text: &str) -> Result<(), XtaskError> {
     fs::write(path, text).map_err(io_err(path.display().to_string()))
 }
 
-fn check_slug(slug: &str) -> Result<(), XtaskError> {
+fn check_slug(root: &Path, slug: &str) -> Result<(), XtaskError> {
     let refuse = |why: String| Err(XtaskError::Modules(why));
     if !slug.starts_with(|c: char| c.is_ascii_lowercase()) {
         return refuse(format!(
@@ -484,6 +526,11 @@ fn check_slug(slug: &str) -> Result<(), XtaskError> {
     if KEYWORDS.contains(&crate_ident(slug).as_str()) {
         return refuse(format!(
             "module slug `{slug}` is a Rust keyword, so it cannot name the harness module"
+        ));
+    }
+    if root.join(FIXTURES).join(slug).exists() {
+        return refuse(format!(
+            "`{slug}` is a module the harness tests itself with, pick another name"
         ));
     }
     Ok(())
@@ -515,7 +562,7 @@ fn write_all(
 }
 
 pub fn create(root: &Path, spec: &Spec) -> Result<Vec<PathBuf>, XtaskError> {
-    check_slug(&spec.slug)?;
+    check_slug(root, &spec.slug)?;
     let dir = root.join("modules").join(&spec.slug);
     if dir.exists() {
         return Err(XtaskError::Modules(format!(
@@ -533,7 +580,7 @@ pub fn create(root: &Path, spec: &Spec) -> Result<Vec<PathBuf>, XtaskError> {
 }
 
 pub fn adopt(root: &Path, slug: &str) -> Result<Vec<PathBuf>, XtaskError> {
-    check_slug(slug)?;
+    check_slug(root, slug)?;
     let dir = root.join("modules").join(slug);
     let manifest = dir.join("module.toml");
     if !manifest.is_file() {
@@ -589,6 +636,18 @@ pub fn run(args: &NewModuleArgs) -> Result<(), XtaskError> {
     };
     for path in written {
         println!("wrote {}", path.display());
+    }
+    let slug = &args.slug;
+    if args.adopt {
+        println!(
+            "\nmodule.toml was kept. src/lib.rs works on this toggle, so add it there or change the code\n{}",
+            toggle_toml(&example(slug))
+        );
+    }
+    if !args.manifest_only {
+        println!(
+            "\nnext\n  cargo xtask module check\n  cargo xtask module dev {slug}\n  cargo xtask module test {slug}"
+        );
     }
     Ok(())
 }

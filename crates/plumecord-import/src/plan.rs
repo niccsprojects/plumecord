@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::convert::{Chosen, Skip, Specs, bundled, convert};
 use crate::locate::Kind;
 use crate::read::{Plugin, Setup};
-use crate::reasons::{is_internal, reason};
+use crate::reasons::{elsewhere, is_internal, reason};
 
 pub const LOGGER: &str = "MessageLogger";
 pub const ENHANCED: &str = "MessageLoggerEnhanced";
@@ -146,6 +146,26 @@ impl Draft<'_> {
         }
     }
 
+    fn offer(
+        &mut self,
+        module: &Module,
+        toggle: &Toggle,
+        row: &ToggleRow,
+        present: &[&str],
+        lifted: bool,
+    ) -> bool {
+        let left = match &row.state {
+            ToggleState::Blocked(why) => why.as_str(),
+            ToggleState::Missing => "not installed",
+            _ => {
+                self.switch(module, toggle, row, present, lifted);
+                return true;
+            }
+        };
+        self.lines[LEFT].push(format!("{}: {left}", label(&toggle.title, present)));
+        false
+    }
+
     fn switch(
         &mut self,
         module: &Module,
@@ -179,14 +199,34 @@ impl Draft<'_> {
         self.plan.changes.push(change);
     }
 
-    fn settings(&mut self, module: &Module, toggle: &Toggle, present: &[&str], supplier: &str) {
-        let backing = match &toggle.backend {
-            Backend::Module => module.id.as_str(),
-            Backend::SunbirdPlugin { name, .. } => name.as_str(),
-        };
+    fn settings(
+        &mut self,
+        module: &Module,
+        toggle: &Toggle,
+        rows: &[ToggleRow],
+        present: &[&str],
+        supplier: &str,
+    ) {
+        if let Some(note) = elsewhere(supplier).filter(|_| self.on(supplier)) {
+            self.lines[SETTINGS].push(note.to_owned());
+        }
         let rules = toggle.import.get(supplier);
         for (key, value) in spread(&self.setup.plugins[supplier].settings, rules) {
             let rule = rules.and_then(|rules| rules.get(&key));
+            let Some(receiver) = module.receiver(toggle, rule) else {
+                continue;
+            };
+            if rule.is_some_and(Rule::switches) {
+                let row = rows.iter().find(|row| row.id == receiver.id.as_str());
+                if let Some(row) = row
+                    && self.on(supplier)
+                    && value.as_bool() == Some(true)
+                {
+                    self.offer(module, receiver, row, &[supplier], false);
+                }
+                continue;
+            }
+            let backing = receiver.backing(module);
             match carry(rule, value, backing, self.specs) {
                 Ok((to, chosen)) => {
                     let settings = self.plan.settings.entry(backing.to_owned()).or_default();
@@ -313,19 +353,12 @@ pub fn plan(setup: &Setup, target: &Target<'_>) -> Plan {
             let Some(row) = rows.iter().find(|row| row.id == toggle.id.as_str()) else {
                 continue;
             };
-            let left = match &row.state {
-                ToggleState::Blocked(why) => Some(why.as_str()),
-                ToggleState::Missing => Some("not installed"),
-                _ => None,
-            };
-            if let Some(why) = left {
-                draft.lines[LEFT].push(format!("{}: {why}", label(&toggle.title, &present)));
+            if !draft.offer(module, toggle, row, &present, lifted) {
                 continue;
             }
-            draft.switch(module, toggle, row, &present, lifted);
             let lit = present.iter().copied().find(|name| draft.on(name));
             if let Some(supplier) = lit.or_else(|| present.first().copied()) {
-                draft.settings(module, toggle, &present, supplier);
+                draft.settings(module, toggle, &rows, &present, supplier);
             }
         }
     }

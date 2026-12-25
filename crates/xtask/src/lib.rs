@@ -5,6 +5,7 @@ pub mod bench;
 pub mod cache;
 pub mod commits;
 pub mod compat;
+pub mod dev;
 pub mod discord;
 pub mod dist;
 pub mod emoji;
@@ -18,6 +19,7 @@ pub mod patched;
 pub mod probe;
 pub mod reach;
 pub mod release;
+pub mod series;
 pub mod source;
 pub mod sunbird;
 pub mod tokens;
@@ -62,9 +64,9 @@ pub enum Command {
     Compat(compat::CompatArgs),
     #[command(about = "Check commit messages against the convention")]
     Commits(CommitsArgs),
-    #[command(about = "Scaffold a module under modules/")]
+    #[command(hide = true, about = "The same as `module new`")]
     NewModule(NewModuleArgs),
-    #[command(subcommand, about = "Work with the modules under modules/")]
+    #[command(subcommand, about = "Write, run and check the modules under modules/")]
     Module(ModuleCmd),
     #[command(about = "Measure Plumecord against stock Discord on Windows")]
     Bench(BenchArgs),
@@ -198,11 +200,28 @@ pub struct NewModuleArgs {
     pub adopt: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct DevArgs {
+    #[arg(help = "Folder of the module under modules/")]
+    pub name: String,
+    #[arg(
+        long,
+        num_args = 1..,
+        value_name = "TOGGLE",
+        help = "Toggles to turn on once the module is loaded"
+    )]
+    pub on: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ModuleCmd {
-    #[command(about = "Validate every module.toml and check it against the Sunbird plugins")]
+    #[command(about = "Write a module that builds, with a menu row, a setting and scenarios")]
+    New(NewModuleArgs),
+    #[command(about = "Load a module into the running Discord, again after each change")]
+    Dev(DevArgs),
+    #[command(about = "Validate every module.toml and check it against the code and the plugins")]
     Check,
-    #[command(about = "Run module tests on Sunbird's plugin harness (Linux or macOS)")]
+    #[command(about = "Run module scenarios, on Windows inside Docker")]
     Test {
         #[arg(help = "Modules or tests to run, all when empty")]
         names: Vec<String>,
@@ -522,7 +541,8 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Setup(args) => release::setup_command(args),
         Command::Compat(args) => compat::compat_command(args),
         Command::Commits(args) => commits::run(&args.range),
-        Command::NewModule(args) => new_module::run(args),
+        Command::NewModule(args) | Command::Module(ModuleCmd::New(args)) => new_module::run(args),
+        Command::Module(ModuleCmd::Dev(args)) => dev::run(args),
         Command::Module(ModuleCmd::Check) => module::check(),
         Command::Module(ModuleCmd::Test { names }) => module::test(names),
         Command::Module(ModuleCmd::Reach { dir }) => module::reach(dir.as_deref()),
@@ -613,6 +633,16 @@ mod tests {
             Cli::try_parse_from(["xtask", "new-module", "demo", "--adopt", "--manifest-only"])
                 .is_err()
         );
+        let cli = Cli::try_parse_from(["xtask", "module", "new", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Module(ModuleCmd::New(NewModuleArgs { slug, .. })) if slug == "demo"
+        ));
+        let cli = Cli::try_parse_from(["xtask", "module", "dev", "demo", "--on", "Demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Module(ModuleCmd::Dev(DevArgs { name, on })) if name == "demo" && on == ["Demo"]
+        ));
         let cli = Cli::try_parse_from(["xtask", "module", "test", "a", "b"]).unwrap();
         assert!(
             matches!(cli.command, Command::Module(ModuleCmd::Test { names }) if names == ["a", "b"])

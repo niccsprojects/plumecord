@@ -20,7 +20,7 @@ use links::{Access, Linked, ListMode, MessageLink, Overwrite, Picture, Place};
 use local::{
     Hidden, MAX_HIDDEN, MAX_LINKS, Seen, Spot, bare_links, label, mentioned, place_in, replies_to,
 };
-use logger_markup::{Mention, Names, mentions, plain};
+use logger_markup::{Mention, Names, Piece, mentions, pictured, pieces, plain, unpictured};
 use logger_rules::{
     CAPS, Caps, Key, Owner, PAGE, Query, SAVE_EVERY_MS, Size, Subject, TEXT_MAX, Tab, Term,
     attribute, clipped, export, ghost_ping, in_tab, keep, matches, parse_ids, parse_query,
@@ -469,6 +469,39 @@ impl Names for Known {
 
 fn show(text: &str) -> String {
     plain(text, &Known, 1_765_000_000_000)
+}
+
+#[test]
+fn server_emoji_in_the_log_are_pictures_and_never_lose_the_text() {
+    let shown = pictured("hi <:cat:42> <a:dog:43>! <@1>", &Known, 0);
+    assert_eq!(
+        pieces(&shown),
+        [
+            Piece::Text("hi "),
+            Piece::Emoji {
+                id: 42,
+                animated: false
+            },
+            Piece::Text(" "),
+            Piece::Emoji {
+                id: 43,
+                animated: true
+            },
+            Piece::Text("! "),
+            Piece::Text("@Ada"),
+        ]
+    );
+    assert_eq!(unpictured(&shown), "hi :cat: :dog:! @Ada");
+    assert_eq!(show("<:cat:42>"), ":cat:");
+
+    let forged = pictured("a\u{F8F0}a:x:7\u{F8F1}b `<:cat:42>`", &Known, 0);
+    assert_eq!(unpictured(&forged), "aa:x:7b <:cat:42>");
+    assert!(
+        pieces(&forged)
+            .iter()
+            .all(|piece| matches!(piece, Piece::Text(_)))
+    );
+    assert_eq!(pieces(""), []);
 }
 
 #[test]

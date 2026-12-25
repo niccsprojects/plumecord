@@ -1,0 +1,506 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:30:36 +0100
+Subject: [PATCH] Open the groups of the gear's menu as submenus
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/holds.rs         |  11 +-
+ crates/runtime-desktop/src/lib.rs           |   1 +
+ crates/runtime-desktop/src/settings_menu.rs | 194 +++++++++++++++++++-
+ crates/runtime-mobile/src/lib.rs            |   1 +
+ crates/runtime/src/platform.rs              |   2 +
+ crates/sigs/src/locate.rs                   |   4 +-
+ crates/sigs/src/locate/settings_menu.rs     |  73 ++++++++
+ crates/sigs/src/located.rs                  |   6 +
+ 8 files changed, 289 insertions(+), 3 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index d247463a..8241fb4f 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -70,6 +70,7 @@ pub enum Hold {
+    NativeTitlebar,
+    NoMessageFade,
+    NoLayerFade,
++   OrganizeSettingsMenu,
+    CtrlEnterSend,
+    GifPaste,
+    NoRpcServer,
+@@ -187,6 +188,7 @@ impl Hold {
+          Self::NativeTitlebar => "titlebar",
+          Self::NoMessageFade => "message fade",
+          Self::NoLayerFade => "settings fade",
++         Self::OrganizeSettingsMenu => "settings menu",
+          Self::CtrlEnterSend => "message box keys",
+          Self::GifPaste => "GIF picker",
+          Self::NoRpcServer => "local RPC server",
+@@ -326,8 +328,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::NoMessageFade => false,
+       #[cfg(windows)]
+       Hold::NoLayerFade => crate::layer_fade::ready(),
++      #[cfg(windows)]
++      Hold::OrganizeSettingsMenu => crate::settings_menu::organizes(),
+       #[cfg(not(windows))]
+-      Hold::NoLayerFade => false,
++      Hold::NoLayerFade | Hold::OrganizeSettingsMenu => false,
+       #[cfg(any(x86_desktop, target_os = "macos"))]
+       Hold::CtrlEnterSend => crate::ctrl_enter::ready(),
+       #[cfg(not(any(x86_desktop, target_os = "macos")))]
+@@ -654,6 +658,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::FavoriteMedia
+          | Hold::NoMessageFade
+          | Hold::NoLayerFade
++         | Hold::OrganizeSettingsMenu
+          | Hold::NativeTitlebar
+          | Hold::CtrlEnterSend
+          | Hold::GifPaste
+@@ -845,6 +850,10 @@ fn apply(held: &[Held]) {
+    crate::message_fade::enable(held.iter().any(|entry| entry.hold == Hold::NoMessageFade));
+    #[cfg(windows)]
+    crate::layer_fade::enable(held.iter().any(|entry| entry.hold == Hold::NoLayerFade));
++   #[cfg(windows)]
++   crate::settings_menu::organize(
++      held.iter().any(|entry| entry.hold == Hold::OrganizeSettingsMenu),
++   );
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
+    #[cfg(any(x86_desktop, arm64_desktop))]
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index c2259711..6e8fe5bf 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1355,6 +1355,7 @@ impl Platform for Desktop {
+          Tweak::NativeTitlebar if cfg!(target_os = "linux") => Hold::NativeTitlebar,
+          Tweak::NoAnimationMessageFade if cfg!(x86_desktop) => Hold::NoMessageFade,
+          Tweak::NoLayerFade => Hold::NoLayerFade,
++         Tweak::OrganizeSettingsMenu => Hold::OrganizeSettingsMenu,
+          Tweak::CtrlEnterSend if cfg!(any(x86_desktop, target_os = "macos")) => Hold::CtrlEnterSend,
+          Tweak::GifPaste => Hold::GifPaste,
+          Tweak::NoRpcServer if cfg!(windows) => Hold::NoRpcServer,
+diff --git a/crates/runtime-desktop/src/settings_menu.rs b/crates/runtime-desktop/src/settings_menu.rs
+index 80cc7798..1fca530f 100644
+--- a/crates/runtime-desktop/src/settings_menu.rs
++++ b/crates/runtime-desktop/src/settings_menu.rs
+@@ -1,5 +1,6 @@
+ use std::{
+    ffi::c_void,
++   ops::Range,
+    ptr,
+    sync::{
+       OnceLock,
+@@ -12,6 +13,7 @@ use std::{
+ 
+ use phoenix_hook::image::Image;
+ use phoenix_sigs::locate::settings_menu::{
++   ROWS,
+    SettingsMenu,
+    TITLE_TEXT,
+ };
+@@ -32,6 +34,8 @@ type FinishFn =
+ type InsertFn = unsafe extern "C" fn(*mut c_void, *mut Text, *mut c_void, *const RcFnVtbl) -> usize;
+ type NewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const Text) -> *mut u8;
+ type TextFn = unsafe extern "C" fn(*mut Text, *const u8, usize) -> *mut Text;
++type EmptyFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
++type AddFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void, *const RcFnVtbl, *mut u8);
+ 
+ type Text = [u64; 3];
+ type Item = Scratch<{ phoenix_sigs::layout::SCRATCH_CAP }>;
+@@ -49,7 +53,14 @@ struct Menu {
+    id:     usize,
+ }
+ 
++struct Submenus {
++   empty: EmptyFn,
++   add:   AddFn,
++}
++
+ static MENU: OnceLock<Menu> = OnceLock::new();
++static SUBMENUS: OnceLock<Submenus> = OnceLock::new();
++static ORGANIZED: AtomicBool = AtomicBool::new(false);
+ static FINISH: OnceLock<FinishFn> = OnceLock::new();
+ static MISSED: AtomicBool = AtomicBool::new(false);
+ 
+@@ -66,9 +77,40 @@ static CLICK: RcFnVtbl = RcFnVtbl {
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    if let Err(err) = hook(image, ix) {
+       log::warn!("settings menu: {err}, Plumecord's pages stay out of it");
++      return;
++   }
++   match submenus(image, ix) {
++      Ok(found) => {
++         let _ = SUBMENUS.set(found);
++      },
++      Err(err) => log::warn!("settings menu: {err}, its groups stay open"),
+    }
+ }
+ 
++pub fn organizes() -> bool {
++   MENU.get().is_some() && SUBMENUS.get().is_some()
++}
++
++pub fn organize(on: bool) {
++   ORGANIZED.store(on, Ordering::Release);
++}
++
++fn submenus(
++   image: &Image<'static>,
++   ix: &crate::located::LazyIndex<'_>,
++) -> Result<Submenus, String> {
++   let found = crate::located::SETTINGS_SUBMENUS.get(ix)?;
++   crate::arity::takes(image, found.empty, 1)?;
++   crate::arity::takes(image, found.add, 5)?;
++   // SAFETY: the locator found both as functions of these shapes.
++   Ok(unsafe {
++      Submenus {
++         empty: std::mem::transmute::<usize, EmptyFn>(found.empty),
++         add:   std::mem::transmute::<usize, AddFn>(found.add),
++      }
++   })
++}
++
+ fn hook(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> Result<(), String> {
+    let found = crate::located::SETTINGS_MENU.get(ix)?;
+    let items = found.items;
+@@ -147,7 +189,14 @@ unsafe extern "C" fn finished(
+          {
+             // SAFETY: `out` holds the finished rows, and only this thread has
+             // them.
+-            unsafe { add_pages(menu, out) };
++            unsafe {
++               add_pages(menu, out);
++               if ORGANIZED.load(Ordering::Acquire)
++                  && let Some(submenus) = SUBMENUS.get()
++               {
++                  close_groups(menu, submenus, out);
++               }
++            }
+          }
+          answer
+       }
+@@ -174,6 +223,101 @@ fn place(rows: &[Row<'_>]) -> Option<Result<usize, &'static str>> {
+    })
+ }
+ 
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Part {
++   Kept(usize),
++   Group { title: usize, rows: Range<usize> },
++}
++
++fn parts(rows: &[Row<'_>]) -> Vec<Part> {
++   let mut parts = Vec::new();
++   let mut at = 0;
++   while at < rows.len() {
++      let titled = |title: usize| {
++         let first = title + 1;
++         let len = rows[first..]
++            .iter()
++            .take_while(|row| matches!(row, Row::Item(_)))
++            .count();
++         (rows[title] == Row::Title && len > 0).then_some(first..first + len)
++      };
++      if let Some(rows) = titled(at) {
++         at = rows.end;
++         parts.push(Part::Group {
++            title: rows.start - 1,
++            rows,
++         });
++         continue;
++      }
++      let between = rows[at] == Row::Separator
++         && matches!(parts.last(), Some(Part::Group { .. }))
++         && at + 1 < rows.len()
++         && titled(at + 1).is_some();
++      if !between {
++         parts.push(Part::Kept(at));
++      }
++      at += 1;
++   }
++   parts
++}
++
++/// # Safety
++///
++/// As for [`add_pages`].
++unsafe fn close_groups(menu: &Menu, submenus: &Submenus, out: *mut RawVec) {
++   let size = menu.found.items.size;
++   // SAFETY: the caller's.
++   let mut old = unsafe { std::slice::from_raw_parts((*out).ptr, (*out).len * size) }.to_vec();
++   let kinds = old.chunks_exact(size).map(|item| menu.row(item)).collect::<Vec<_>>();
++   let parts = parts(&kinds);
++   if !parts.iter().any(|part| matches!(part, Part::Group { .. })) {
++      return;
++   }
++   // SAFETY: `old` owns the rows from here on, and each is moved out of it
++   // once: into the menu, into the rows a group opens, or, of a title, its
++   // text into the row that opens them. A separator left out owns nothing.
++   unsafe { (*out).len = 0 };
++   for (nth, part) in parts.into_iter().enumerate() {
++      match part {
++         Part::Kept(at) => {
++            // SAFETY: as above.
++            unsafe { menu.push.push(out.cast(), old[at * size..].as_mut_ptr()) };
++         },
++         Part::Group { title, rows } => {
++            let id = format!("plumecord-group-{nth}");
++            let mut opened = Scratch::<ROWS>::zeroed();
++            let mut row = Item::zeroed();
++            // SAFETY: as above. `empty` fills `opened`, whose `Vec` comes
++            // first, `new` the row, which `hook` checked fits, and `add` takes
++            // both. No click of its own is what Discord gives such rows too.
++            unsafe {
++               (submenus.empty)(opened.as_mut_ptr());
++               for at in rows {
++                  menu.push.push(
++                     opened.as_mut_ptr().cast(),
++                     old[at * size..].as_mut_ptr(),
++                  );
++               }
++               let mut text: Text = [0; 3];
++               ptr::copy_nonoverlapping(
++                  old[title * size + TITLE_TEXT..].as_ptr(),
++                  (&raw mut text).cast::<u8>(),
++                  size_of::<Text>(),
++               );
++               (menu.new)(row.as_mut_ptr(), id.as_ptr(), id.len(), &raw const text);
++               (submenus.add)(
++                  out.cast(),
++                  row.as_mut_ptr(),
++                  ptr::null_mut(),
++                  ptr::null(),
++                  opened.as_mut_ptr(),
++               );
++            }
++         },
++      }
++   }
++}
++
+ impl Menu {
+    fn row<'a>(&self, item: &'a [u8]) -> Row<'a> {
+       let kind = item
+@@ -322,6 +466,54 @@ mod tests {
+       assert!(matches!(place(&[Row::Separator, Row::Title, OTHER]), Some(Err(_))));
+    }
+ 
++   #[test]
++   fn each_titled_group_is_behind_one_row() {
++      use Row::{
++         Separator,
++         Title,
++      };
++      let menu = [
++         Separator, OTHER, Separator, Title, OTHER, LONG, Separator, Title, OTHER, Separator, OTHER,
++      ];
++      assert_eq!(parts(&menu), [
++         Part::Kept(0),
++         Part::Kept(1),
++         Part::Kept(2),
++         Part::Group { title: 3, rows: 4..6 },
++         Part::Group { title: 7, rows: 8..9 },
++         Part::Kept(9),
++         Part::Kept(10),
++      ]);
++   }
++
++   #[test]
++   fn no_row_is_lost_or_there_twice() {
++      use Row::{
++         Separator,
++         Title,
++      };
++      let kinds = [Separator, Title, OTHER];
++      for seed in 0..3_usize.pow(8) {
++         let menu = (0..8)
++            .map(|at| kinds[seed / 3_usize.pow(at) % 3])
++            .collect::<Vec<_>>();
++         let mut seen = parts(&menu)
++            .into_iter()
++            .flat_map(|part| match part {
++               Part::Kept(at) => vec![at],
++               Part::Group { title, rows } => std::iter::once(title).chain(rows).collect(),
++            })
++            .collect::<Vec<_>>();
++         assert!(seen.is_sorted(), "{menu:?} keeps its order");
++         let left_out = (0..8)
++            .filter(|at| menu[*at] == Separator && !seen.contains(at))
++            .collect::<Vec<_>>();
++         seen.extend(left_out);
++         seen.sort_unstable();
++         assert_eq!(seen, (0..8).collect::<Vec<_>>(), "{menu:?}");
++      }
++   }
++
+    #[test]
+    fn every_row_opens_its_own_page() {
+       for tab in Tab::ALL {
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 1716375b..ed03365f 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -322,6 +322,7 @@ impl Platform for Mobile {
+          | Tweak::WheelLineHeight
+          | Tweak::NoAnimationMessageFade
+          | Tweak::NoLayerFade
++         | Tweak::OrganizeSettingsMenu
+          | Tweak::CtrlEnterSend
+          | Tweak::GifPaste
+          | Tweak::NoRpcServer
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 30c7d68c..febbe7bc 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -160,6 +160,7 @@ pub enum Tweak {
+    /// New and deleted messages appear and disappear without fading.
+    NoAnimationMessageFade,
+    NoLayerFade,
++   OrganizeSettingsMenu,
+    /// In a message box Enter starts a new line and Ctrl+Enter sends.
+    CtrlEnterSend,
+    /// A GIF chosen in the picker goes into the message box instead of being
+@@ -469,6 +470,7 @@ impl FromStr for Tweak {
+          "wheel-line-height" => Self::WheelLineHeight,
+          "no-animation-message-fade" => Self::NoAnimationMessageFade,
+          "no-layer-fade" => Self::NoLayerFade,
++         "organize-settings-menu" => Self::OrganizeSettingsMenu,
+          "ctrl-enter-send" => Self::CtrlEnterSend,
+          "gif-paste" => Self::GifPaste,
+          "no-rpc-server" => Self::NoRpcServer,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 778c7f78..ee9db82b 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1973,7 +1973,9 @@ pub const LOCATORS: &[Locator] = &[
+             .guild?
+             .items
+             .ok_or("the server menu has rows of another kind")?;
+-         settings_menu::settings_menu(ix, items).map(|found| format!("{found:x?}"))
++         let menu = settings_menu::settings_menu(ix, items)?;
++         let submenus = settings_menu::settings_submenus(ix, &menu)?;
++         Ok(format!("{menu:x?} {submenus:x?}"))
+       },
+    },
+    #[cfg(desktop_locators)]
+diff --git a/crates/sigs/src/locate/settings_menu.rs b/crates/sigs/src/locate/settings_menu.rs
+index 2464cbc2..b842551f 100644
+--- a/crates/sigs/src/locate/settings_menu.rs
++++ b/crates/sigs/src/locate/settings_menu.rs
+@@ -30,6 +30,12 @@ pub struct SettingsMenu {
+    pub items:  ItemMenu,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct SettingsSubmenus {
++   pub empty: usize,
++   pub add:   usize,
++}
++
+ pub const ROWS: usize = 0xD8;
+ pub const TITLE_TEXT: usize = 8;
+ 
+@@ -84,6 +90,63 @@ pub fn settings_menu(ix: &Index<'_>, items: ItemMenu) -> Found<SettingsMenu> {
+    Ok(SettingsMenu { finish, insert, clicks, title, items })
+ }
+ 
++pub fn settings_submenus(ix: &Index<'_>, menu: &SettingsMenu) -> Found<SettingsSubmenus> {
++   const ADD_ARGS: usize = 5;
++   let VecPush::Inline { grow, .. } = menu.items.push else {
++      return Err("the settings menu adds its rows in another way".to_owned());
++   };
++   let flag = menu.items.style.submenu.ok_or("rows of this kind open nothing")?.flag;
++   let calls = builder(ix)?.calls();
++   let add = ix
++      .funcs(calls.iter().copied())
++      .filter(|func| {
++         let body = insns(ix, func);
++         func.calls().contains(&grow)
++            && super::stack_arity(ix, func) == Some(ADD_ARGS)
++            && member_calls(&body).contains(&(menu.clicks, menu.insert))
++            && body.iter().any(|insn| {
++               insn.mnemonic() == Mnemonic::Mov
++                  && insn.op0_kind() == OpKind::Memory
++                  && insn.memory_displacement64() == flag as u64
++                  && insn.op1_kind() == OpKind::Immediate8
++                  && insn.immediate8() == 1
++            })
++      })
++      .one("settings menu submenu")?;
++   let empty = ix
++      .funcs(calls)
++      .filter(|func| filled(&insns(ix, func)) == Some(ROWS))
++      .one("empty settings menu")?;
++   Ok(SettingsSubmenus {
++      empty: empty.start,
++      add:   add.start,
++   })
++}
++
++fn filled(body: &[Instruction]) -> Option<usize> {
++   let out = body
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::RCX
++      })?
++      .op0_register();
++   let mut parts = body
++      .iter()
++      .filter(|insn| insn.op0_kind() == OpKind::Memory && insn.memory_base() == out)
++      .map(|insn| {
++         usize::try_from(insn.memory_displacement64()).map(|at| (at, insn.memory_size().size()))
++      })
++      .collect::<Result<Vec<_>, _>>()
++      .ok()?;
++   parts.sort_unstable();
++   parts
++      .into_iter()
++      .try_fold(0, |end, (at, size)| (at == end).then_some(end + size))
++}
++
+ fn builder<'ix>(ix: &'ix Index<'_>) -> Found<Func<'ix>> {
+    let sites = ix.text(MENU).into_iter().flat_map(|at| ix.loads_of(at..at + 1));
+    ix.funcs(sites.map(|(site, _)| site)).one("settings menu")
+@@ -230,6 +293,16 @@ mod tests {
+       assert_eq!(tag(&body(&[mark])), None);
+    }
+ 
++   #[test]
++   fn a_struct_with_a_gap_is_not_filled() {
++      let out: &[u8] = &[0x48, 0x89, 0xCE];
++      let first: &[u8] = &[0x0F, 0x11, 0x06];
++      let last: &[u8] = &[0x48, 0x89, 0x46, 0x10];
++      assert_eq!(filled(&body(&[out, last, first])), Some(0x18));
++      assert_eq!(filled(&body(&[out, last])), None);
++      assert_eq!(filled(&body(&[first, last])), None, "nothing of the caller's");
++   }
++
+    #[test]
+    fn only_an_address_inside_the_rows_is_a_map() {
+       let map: &[u8] = &[0x48, 0x8D, 0x4E, 0x18, 0xE8, 0, 0, 0, 0];
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 2e5788a7..564c9934 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -772,6 +772,10 @@ pub static SETTINGS_MENU: Locator<locate::settings_menu::SettingsMenu> =
+          .ok_or("the server menu has rows of another kind")?;
+       locate::settings_menu::settings_menu(ix, items)
+    });
++pub static SETTINGS_SUBMENUS: Locator<locate::settings_menu::SettingsSubmenus> =
++   Locator::new("settings_menu::settings_submenus", |ix| {
++      locate::settings_menu::settings_submenus(ix, &SETTINGS_MENU.get(ix)?)
++   });
+ pub static MOSAIC: Locator<locate::mosaic::Mosaic> =
+    Locator::new("mosaic::mosaic", |ix| locate::mosaic::mosaic(ix));
+ pub static DISPATCH_OBSERVERS: Locator<locate::gateway::DispatchObservers> =
+@@ -1290,6 +1294,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &SETTINGS_MENU,
+    #[cfg(windows)]
++   &SETTINGS_SUBMENUS,
++   #[cfg(windows)]
+    &BLOCKED_MESSAGE,
+    #[cfg(windows)]
+    &SPAM,

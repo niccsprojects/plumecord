@@ -81,6 +81,15 @@ pub fn component_reach(bytes: &[u8]) -> Result<BTreeSet<Grant>, String> {
 }
 
 #[must_use]
+pub fn mentioned(source: &str) -> BTreeMap<String, Grant> {
+    INTERFACES
+        .iter()
+        .filter_map(|(interface, grant)| Some((interface.replace('-', "_"), (*grant)?)))
+        .filter(|(interface, _)| source.contains(&format!("sunbird::plugin::{interface}::")))
+        .collect()
+}
+
+#[must_use]
 pub fn declared(index: &Index) -> BTreeMap<String, BTreeSet<Grant>> {
     let mut declared = BTreeMap::new();
     for module in &index.modules {

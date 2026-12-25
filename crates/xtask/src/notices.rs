@@ -12,7 +12,10 @@ use crate::sunbird::io_err;
 
 pub const THIRD_PARTY: &str = "THIRD-PARTY.txt";
 const DENY: &str = "patches/sunbird/deny.toml";
-const DATA: &str = "crates/plumecord-themes/src/code/NOTICE";
+const DATA: [&str; 2] = [
+    "crates/plumecord-themes/src/code/NOTICE",
+    "crates/plumecord-vencord/NOTICE",
+];
 const WASM: &str = "wasm32-unknown-unknown";
 const BINARY_CRATES: [&str; 2] = ["phoenix-inject", "phoenix-loader"];
 const OWN: [&str; 2] = ["EUPL-1.2", "GPL-3.0-or-later"];
@@ -531,7 +534,10 @@ pub fn data(notices: &str) -> Result<Vec<Component>, XtaskError> {
                 Some((name, license)) if !text.is_empty() => {
                     Ok((name.to_owned(), license.to_owned(), vec![text]))
                 }
-                _ => Err(refuse(format!("{DATA} has a part without licence or text"))),
+                _ => Err(refuse(format!(
+                    "a notice without licence or text: {name}",
+                    name = head.trim()
+                ))),
             }
         })
         .collect()
@@ -630,10 +636,12 @@ pub fn third_party(
         return Err(refuse(problems.join("\n")));
     }
     components.extend(library(&sysroot, &linked(&sysroot)?, &known)?);
-    let notices = root.join(DATA);
-    components.extend(data(
-        &fs::read_to_string(&notices).map_err(io_err(notices.display().to_string()))?,
-    )?);
+    for file in DATA {
+        let notices = root.join(file);
+        components.extend(data(
+            &fs::read_to_string(&notices).map_err(io_err(notices.display().to_string()))?,
+        )?);
+    }
     println!(
         "{THIRD_PARTY} covers {} crates and the Rust standard library",
         packages.len()

@@ -1,0 +1,568 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:30:35 +0100
+Subject: [PATCH] Hide direct messages from the list
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/context_menu.rs |   1 +
+ crates/runtime-desktop/src/dm_order.rs     | 233 +++++++++++++++++++++
+ crates/runtime-desktop/src/holds.rs        |  15 ++
+ crates/runtime-desktop/src/lib.rs          |   6 +
+ crates/runtime-mobile/src/lib.rs           |   1 +
+ crates/runtime/src/platform.rs             |   9 +
+ crates/sigs/src/locate.rs                  |  13 ++
+ crates/sigs/src/locate/dm_order.rs         |  72 +++++++
+ crates/sigs/src/located.rs                 |   4 +
+ 9 files changed, 354 insertions(+)
+ create mode 100644 crates/runtime-desktop/src/dm_order.rs
+ create mode 100644 crates/sigs/src/locate/dm_order.rs
+
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 57469f09..29c8f630 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -2459,6 +2459,7 @@ fn position(menu: &impl Rows, items: &[&[u8]], place: RowPlace) -> Option<Spot>
+       MenuRow::Search => items.iter().position(|item| menu.id(item) == Some(SEARCH_ROW))?,
+       MenuRow::Delete => named(menu, items, b"delete", DELETE)?,
+       MenuRow::CopyId => named(menu, items, b"copy-id", COPY_ID)?,
++      MenuRow::CloseDm => items.iter().position(|item| menu.id(item) == Some(b"close-dm"))?,
+    };
+    let group = place.side == MenuSide::Above;
+    Some(Spot {
+diff --git a/crates/runtime-desktop/src/dm_order.rs b/crates/runtime-desktop/src/dm_order.rs
+new file mode 100644
+index 00000000..adc16892
+--- /dev/null
++++ b/crates/runtime-desktop/src/dm_order.rs
+@@ -0,0 +1,233 @@
++//! After Equicord's `HideMessages` by yash.
++use std::{
++   collections::HashSet,
++   sync::{
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++
++use crate::{
++   redraw,
++   told::Told,
++};
++
++type OrderFn = unsafe extern "Rust" fn(usize, usize) -> (usize, usize);
++
++const MOST: usize = 20_000;
++const OLDEST: u64 = 1 << 32;
++const KEPT: usize = 16;
++const KEPT_FOR: Duration = Duration::from_secs(60);
++
++static ORDER: OnceLock<OrderFn> = OnceLock::new();
++static STATE: Mutex<State> = Mutex::new(State::new());
++static TOLD: Told = Told::new();
++const LEFT_OUT: u64 = 0;
++const ODD: u64 = 1;
++
++struct Copy {
++   theirs: Vec<u64>,
++   ours:   Box<[u64]>,
++}
++
++struct State {
++   hidden: Option<HashSet<u64>>,
++   copy:   Option<Copy>,
++   old:    Vec<(Instant, Copy)>,
++}
++
++fn state() -> MutexGuard<'static, State> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++impl State {
++   const fn new() -> Self {
++      Self {
++         hidden: None,
++         copy:   None,
++         old:    Vec::new(),
++      }
++   }
++
++   fn hide(&mut self, hidden: HashSet<u64>) -> bool {
++      let hidden = Some(hidden).filter(|hidden| !hidden.is_empty());
++      let changed = self.hidden != hidden;
++      if changed {
++         self.hidden = hidden;
++         self.retire();
++      }
++      changed
++   }
++
++   fn retire(&mut self) {
++      if let Some(copy) = self.copy.take() {
++         self.old.push((Instant::now(), copy));
++      }
++      while self.old.len() > KEPT && self.old[0].0.elapsed() > KEPT_FOR {
++         self.old.remove(0);
++      }
++   }
++
++   fn answer(&mut self, theirs: &[u64]) -> Option<&[u64]> {
++      let hidden = self.hidden.as_ref()?;
++      if self.copy.as_ref().is_none_or(|copy| copy.theirs != theirs) {
++         let known = |id: &u64| (OLDEST..1 << 63).contains(id);
++         if !theirs.iter().all(known) {
++            if TOLD.first(ODD) {
++               log::warn!("dm list: holds something that is no channel, it stays as it is");
++            }
++            return None;
++         }
++         if !theirs.iter().any(|id| hidden.contains(id)) {
++            return None;
++         }
++         let ours = theirs
++            .iter()
++            .copied()
++            .filter(|id| !hidden.contains(id))
++            .collect::<Box<[_]>>();
++         if TOLD.first(LEFT_OUT) {
++            let gone = theirs.len() - ours.len();
++            log::info!("dm list: leaves out {gone} hidden of {}", theirs.len());
++         }
++         self.retire();
++         self.copy = Some(Copy {
++            theirs: theirs.to_vec(),
++            ours,
++         });
++      }
++      self.copy.as_ref().map(|copy| &*copy.ours)
++   }
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let order = match crate::located::DM_ORDER.get(ix) {
++      Ok(order) => order,
++      Err(err) => {
++         log::warn!("dm list: {err}, no DM can be hidden");
++         return;
++      },
++   };
++   // SAFETY: the locator checked that its arguments fit in registers and that
++   // its answer is a pointer and a count.
++   if let Some(orig) = unsafe {
++      crate::hook::<OrderFn>(
++         image,
++         order,
++         order_detour as *const () as usize,
++         "dm list: hook failed",
++      )
++   } {
++      let _ = ORDER.set(orig);
++      log::info!("dm list: hooked its order @ {order:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   ORDER.get().is_some()
++}
++
++pub fn hold(hidden: HashSet<u64>) {
++   if state().hide(hidden) {
++      TOLD.forget();
++      redraw::invalidate_or_fallback(&[redraw::Target::Dms]);
++      crate::accessories::invalidate_discord_windows();
++   }
++}
++
++unsafe extern "Rust" fn order_detour(workspace: usize, app: usize) -> (usize, usize) {
++   // SAFETY: Discord's own arguments.
++   let theirs @ (ids, count) = unsafe { ORDER.wait()(workspace, app) };
++   if ids == 0 || !ids.is_multiple_of(align_of::<u64>()) || !(1..=MOST).contains(&count) {
++      return theirs;
++   }
++   std::panic::catch_unwind(|| {
++      let mut state = state();
++      state.hidden.as_ref()?;
++      // SAFETY: the list Discord lends its caller, checked for null, alignment
++      // and size. It changes on this thread alone, after the caller is done.
++      let list = unsafe {
++         std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u64>(ids), count)
++      };
++      state
++         .answer(list)
++         .map(|ours| (ours.as_ptr().expose_provenance(), ours.len()))
++   })
++   .ok()
++   .flatten()
++   .unwrap_or(theirs)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const FIRST: u64 = 1_000_000_000_000_000_000;
++
++   fn ids(count: u64) -> Vec<u64> {
++      (FIRST..FIRST + count).collect()
++   }
++
++   fn hiding(hidden: &[u64]) -> State {
++      let mut state = State::new();
++      state.hide(hidden.iter().copied().collect());
++      state
++   }
++
++   #[test]
++   fn only_hidden_dms_are_left_out() {
++      let list = ids(4);
++      let mut state = hiding(&[FIRST + 1, 7]);
++      assert_eq!(
++         state.answer(&list),
++         Some(&[FIRST, FIRST + 2, FIRST + 3][..])
++      );
++      assert_eq!(state.answer(&list[2..]), None, "none of these is hidden");
++      assert_eq!(hiding(&list).answer(&list), Some(&[][..]));
++      assert_eq!(hiding(&[]).answer(&list), None);
++   }
++
++   #[test]
++   fn a_list_with_anything_else_in_it_stays() {
++      let list = [FIRST, 3, FIRST + 1];
++      assert_eq!(hiding(&[FIRST]).answer(&list), None);
++      assert_eq!(hiding(&[FIRST]).answer(&[FIRST, u64::MAX]), None);
++   }
++
++   #[test]
++   fn a_new_copy_is_made_only_on_a_change() {
++      let list = ids(5);
++      let mut state = hiding(&[FIRST]);
++      let first = state.answer(&list).unwrap().as_ptr();
++      assert_eq!(state.answer(&list).unwrap().as_ptr(), first);
++      assert!(!state.hide(HashSet::from([FIRST])), "nothing changed");
++      assert_eq!(state.answer(&list).unwrap().as_ptr(), first);
++      assert!(state.old.is_empty());
++      assert_ne!(state.answer(&ids(6)).unwrap().as_ptr(), first);
++      assert_eq!(state.old.len(), 1);
++   }
++
++   #[test]
++   fn a_copy_handed_out_outlives_every_change_of_its_draw() {
++      let mut state = hiding(&[FIRST]);
++      let list = ids(3);
++      let held = state.answer(&list).unwrap().as_ptr();
++      for round in 0..200 {
++         state.hide(HashSet::from([FIRST, FIRST + 1 + round % 2]));
++         let _ = state.answer(&list);
++      }
++      let kept = state
++         .old
++         .iter()
++         .find(|(_, copy)| copy.ours.as_ptr() == held);
++      assert_eq!(&*kept.unwrap().1.ours, [FIRST + 1, FIRST + 2]);
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index b477b16e..0fecdd4d 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -111,6 +111,7 @@ pub enum Hold {
+    BlurMediaNot(u64),
+    FoldMessage(u64),
+    ReplyPage(phoenix_runtime::ReplyPage),
++   HiddenDm(u64),
+    ChannelLeft(u32),
+    ButtonScope(ButtonScope),
+    TextAction(u32),
+@@ -212,6 +213,7 @@ impl Hold {
+          Self::BlurMedia(_) | Self::BlurMediaNot(_) => "pictures in messages",
+          Self::FoldMessage(_) => "folded messages",
+          Self::ReplyPage(_) => "the pages of replies above the message box",
++         Self::HiddenDm(_) => "the order of the DM list",
+          Self::ChannelLeft(_) => "the open channel",
+          Self::ButtonScope(_) => "the buttons in the message box",
+          Self::TextAction(_) => "the menu of a message",
+@@ -450,6 +452,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(windows)]
+       Hold::ReplyPage(_) => crate::reply_pages::ready(),
+       #[cfg(windows)]
++      Hold::HiddenDm(_) => crate::dm_order::ready(),
++      #[cfg(windows)]
+       Hold::ChannelLeft(_) => composer::input::located(),
+       #[cfg(windows)]
+       Hold::ButtonScope(_) => composer::first::hooked(),
+@@ -489,6 +493,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       | Hold::ReplyPing(_)
+       | Hold::FoldMessage(_)
+       | Hold::ReplyPage(_)
++      | Hold::HiddenDm(_)
+       | Hold::ChannelLeft(_)
+       | Hold::ButtonScope(_)
+       | Hold::TextAction(_) => false,
+@@ -654,6 +659,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::ReplyPing(_)
+          | Hold::FoldMessage(_)
+          | Hold::ReplyPage(_)
++         | Hold::HiddenDm(_)
+          | Hold::ChannelLeft(_)
+          | Hold::ButtonScope(_)
+          | Hold::TextAction(_)
+@@ -906,6 +912,15 @@ fn apply(held: &[Held]) {
+          .collect(),
+    );
+    #[cfg(windows)]
++   crate::dm_order::hold(
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::HiddenDm(channel) = entry.hold { Some(channel) } else { None }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
+    crate::reply_pages::hold(
+       held
+          .iter()
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 9f971609..0952aac7 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -87,6 +87,8 @@ mod holds;
+ #[cfg(windows)]
+ mod hover_actions;
+ #[cfg(windows)]
++mod dm_order;
++#[cfg(windows)]
+ mod hover_buttons;
+ #[cfg(windows)]
+ mod edited_mark;
+@@ -743,6 +745,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("hover_actions", || hover_actions::install(&image, &ix));
+    #[cfg(windows)]
++   feature("dm_order", || dm_order::install(&image, &ix));
++   #[cfg(windows)]
+    feature("hover_buttons", || hover_buttons::install(&image, &ix));
+    #[cfg(windows)]
+    feature("owner_crown", || owner_crown::install(&image, &ix));
+@@ -1391,6 +1395,7 @@ impl Platform for Desktop {
+          Tweak::RoleAction(tag) if cfg!(windows) => Hold::RoleAction(tag),
+          Tweak::PlaceRow(tag, place) => Hold::PlaceRow(tag, place),
+          Tweak::ReplyPage(reply) if cfg!(windows) => Hold::ReplyPage(reply),
++         Tweak::HiddenDm(channel) if cfg!(windows) => Hold::HiddenDm(channel),
+          Tweak::BackspaceClick(tag) if cfg!(windows) => Hold::BackspaceClick(tag),
+          Tweak::TripleClick(tag) if cfg!(windows) => Hold::TripleClick(tag),
+          Tweak::SingleClick(tag) if cfg!(windows) => Hold::SingleClick(tag),
+@@ -1498,6 +1503,7 @@ impl Platform for Desktop {
+          | Tweak::ReplyPing(_)
+          | Tweak::FoldMessage(_)
+          | Tweak::ReplyPage(_)
++         | Tweak::HiddenDm(_)
+          | Tweak::ChannelLeft(_)
+          | Tweak::ButtonScope(_)
+          | Tweak::TextAction(_)
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index f838dbea..5ab88c2d 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -341,6 +341,7 @@ impl Platform for Mobile {
+          | Tweak::RoleAction(_)
+          | Tweak::PlaceRow(..)
+          | Tweak::ReplyPage(_)
++         | Tweak::HiddenDm(_)
+          | Tweak::BackspaceClick(_)
+          | Tweak::TripleClick(_)
+          | Tweak::SingleClick(_)
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index a1f61f75..2defd48c 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -209,6 +209,7 @@ pub enum Tweak {
+    /// Discord folds this message into one row with the held ones around it.
+    FoldMessage(u64),
+    ReplyPage(ReplyPage),
++   HiddenDm(u64),
+    ChannelLeft(u32),
+    ButtonScope(ButtonScope),
+    TextAction(u32),
+@@ -305,6 +306,7 @@ pub enum MenuRow {
+    Delete,
+    /// The one copying an id, which only developer mode shows.
+    CopyId,
++   CloseDm,
+    /// Whichever comes last.
+    Last,
+ }
+@@ -332,6 +334,7 @@ impl FromStr for RowPlace {
+             "search" => MenuRow::Search,
+             "delete" => MenuRow::Delete,
+             "copy-id" => MenuRow::CopyId,
++            "close-dm" => MenuRow::CloseDm,
+             "last" => MenuRow::Last,
+             _ => return Err(()),
+          },
+@@ -422,6 +425,7 @@ const BLUR_MEDIA_NOT: &str = "blur-media-not-";
+ const BLUR_MEDIA: &str = "blur-media-";
+ const FOLD_MESSAGE: &str = "fold-message-";
+ const REPLY_PAGE: &str = "reply-page-";
++const HIDDEN_DM: &str = "hidden-dm-";
+ const CHANNEL_LEFT: &str = "channel-left-";
+ const BUTTON_IN: &str = "button-in-";
+ const BUTTON_NOT_IN: &str = "button-not-in-";
+@@ -581,6 +585,9 @@ impl FromStr for Tweak {
+             if let Some(reply) = name.strip_prefix(REPLY_PAGE) {
+                return reply.parse().map(Self::ReplyPage);
+             }
++            if let Some(channel) = name.strip_prefix(HIDDEN_DM) {
++               return channel.parse().map(Self::HiddenDm).map_err(drop);
++            }
+             if let Some(id) = name.strip_prefix(FOLD_MESSAGE) {
+                return id.parse().map(Self::FoldMessage).map_err(drop);
+             }
+@@ -1806,6 +1813,8 @@ mod tests {
+       for name in ["reply-page-5-9", "reply-page-1-5-9-2", "reply-page-1--9"] {
+          assert_eq!(name.parse::<Tweak>(), Err(()));
+       }
++      assert_eq!("hidden-dm-42".parse(), Ok(Tweak::HiddenDm(42)));
++      assert_eq!("hidden-dm-me".parse::<Tweak>(), Err(()));
+       assert_eq!("channel-left-1".parse(), Ok(Tweak::ChannelLeft(1)));
+       assert_eq!("text-action-2".parse(), Ok(Tweak::TextAction(2)));
+       assert_eq!("user-tags".parse(), Ok(Tweak::UserTags));
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index eed63c28..ae541b70 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -69,6 +69,8 @@ pub mod node_tips;
+ #[cfg(desktop_locators)]
+ pub mod paint;
+ #[cfg(desktop_locators)]
++pub mod dm_order;
++#[cfg(desktop_locators)]
+ pub mod forward;
+ #[cfg(desktop_locators)]
+ pub mod frames;
+@@ -1233,6 +1235,17 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "dm list order",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         hookable(ix, dm_order::dm_order(ix)?)
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "right click menu",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/dm_order.rs b/crates/sigs/src/locate/dm_order.rs
+new file mode 100644
+index 00000000..1aadf351
+--- /dev/null
++++ b/crates/sigs/src/locate/dm_order.rs
+@@ -0,0 +1,72 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const EMPTY: &[u8] = b"dm-empty";
++const TOP: &[u8] = b"dm-top-item";
++const LONGEST: usize = 0x140;
++
++pub fn dm_order(ix: &Index<'_>) -> Found<usize> {
++   let from_row = ix.literal(TOP).one("dm list row")?.calls();
++   let mut found = Vec::new();
++   for list in ix.literal(EMPTY).iter() {
++      let body = insns(ix, list);
++      let walked = body
++         .iter()
++         .enumerate()
++         .filter(|(at, insn)| {
++            insn.mnemonic() == Mnemonic::Call
++               && insn.op0_kind() == OpKind::NearBranch64
++               && walks_ids(&body[at + 1..])
++         })
++         .filter_map(|(_, insn)| usize::try_from(insn.near_branch64()).ok())
++         .filter(|callee| from_row.contains(callee))
++         .filter(|&callee| ix.func(callee).is_ok_and(|func| answers_nothing(ix, &func)));
++      found.extend(walked);
++   }
++   found.sort_unstable();
++   found.dedup();
++   let order = crate::one("order of the dm list", &found)?;
++   match phoenix_hook::x86::stack_arity(ix.image, order)? {
++      0 => Ok(order),
++      words => Err(format!("{order:#x} takes {words} arguments, not up to 4")),
++   }
++}
++
++fn walks_ids(after: &[Instruction]) -> bool {
++   const NEAR: usize = 3;
++   after.iter().take(NEAR).any(|insn| {
++      insn.mnemonic() == Mnemonic::Lea
++         && insn.memory_base() == Register::RAX
++         && insn.memory_index() == Register::RDX
++         && insn.memory_index_scale() == 8
++         && insn.memory_displacement64() == 0
++   })
++}
++
++fn answers_nothing(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   const ALIGN: u32 = 8;
++   let body = insns(ix, func);
++   func.size() <= LONGEST
++      && body.windows(2).any(|pair| {
++         pair[0].mnemonic() == Mnemonic::Xor
++            && pair[0].op0_register() == Register::EDX
++            && pair[0].op1_register() == Register::EDX
++            && pair[1].mnemonic() == Mnemonic::Mov
++            && pair[1].op0_register() == Register::EAX
++            && pair[1].op1_kind() == OpKind::Immediate32
++            && pair[1].immediate32() == ALIGN
++      })
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index ceab3f63..000fe25c 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -865,6 +865,8 @@ pub static EMBED_PLAYER: Locator<locate::embed_player::EmbedPlayer> =
+    Locator::new("embed_player::embed_player", |ix| {
+       locate::embed_player::embed_player(ix)
+    });
++pub static DM_ORDER: Locator<usize> =
++   Locator::new("dm_order::dm_order", |ix| locate::dm_order::dm_order(ix));
+ pub static ROW_PICTURE: Locator<menu::RowPicture> = Locator::new("menu::row_picture", |ix| {
+    menu::row_picture(ix, &MESSAGE_CONTEXT_MENU.get(ix)?, SEARCH_MENU.get(ix)?.build)
+ });
+@@ -1042,6 +1044,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &RIGHT_CLICK_MENU,
+    #[cfg(windows)]
++   &DM_ORDER,
++   #[cfg(windows)]
+    &ROW_PICTURE,
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    &RICH_TEXT_FOCUS,

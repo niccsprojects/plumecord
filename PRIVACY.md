@@ -71,12 +71,14 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Adding a theme by link contacts the site in the link
 - Installing a plugin by link contacts GitHub or the site in the link. Such a plugin can reach other services if you allow it in the dialog
 - Downloading a voice message opens Discord's file server in your browser
+- Direct file download gets the file you press from Discord's file server, after you chose where to save it
 - Pressing the arrow on a zip downloads that file from Discord's file server to list what is inside and to show its texts and pictures. A file is saved only if you press Download there and pick a place
 - Opening Server Info loads the server's icon and banner and the avatars it lists from Discord's file server. Everything else in it comes from what Discord already keeps on your PC
 - The log window of Message Logger loads the profile pictures and up to four pictures of each message it lists from Discord's file server, while it is open
 - Full quality images loads larger copies of the pictures in chat from Discord's file server, or the originals if you turn that on
 - Typing in channel list, Message link embeds, View icons, Removal alerts and ReviewDB also show profile pictures and icons from Discord's file server
 - Pictures in mentions makes Discord load the small profile picture or role icon of whoever a message mentions, from Discord's file server. Which picture it is comes from what Discord already keeps on your PC
+- Typing tweaks makes Discord load the small profile picture of people who are typing where you are, and the list of Keyword notify those of the people in it while it is open, both from Discord's file server
 - Pressing the copy button under a text file downloads that file from Discord's file server and copies its text. Nothing is saved
 - Download all attachments downloads the files of that message from Discord's file server, after you chose where to save them. Export message saves one message as text. Neither writes anything before you picked a place. Windows treats the saved files as downloads, except on drives that can't store that, such as FAT sticks, and then the message after saving says so
 
@@ -91,8 +93,11 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Removal alerts keeps the IDs, names and picture names of your friends, incoming friend requests, servers and groups, one list per account, in files that are not encrypted. Turning it off deletes the lists. Nobody is told that you compare them
 - Custom commands keeps your tags in a file that is not encrypted, also when you turn it off, until you delete them. A tag leaves your PC only as the message you send with it. Discord saves the answers only you see, so Custom commands notes their IDs and takes them out at the next start, or when you turn it off
 - Keep current channel has Discord note the place you have open in its own settings on this PC, one per account. In the Shop it also notes what you searched for. After you turn it off, the note is cleared the next time you open something in that account
-- Hide media keeps the IDs of what you hid and a copy of the file links and embeds, so it can show them again. The copies stay until you do, also when you turn Hide media off or the message is deleted. Hide messages keeps its IDs only with Keep messages hidden after a restart on, otherwise it forgets them when Discord closes. Nobody is told what you hide, but showing hidden messages again can load them from Discord one by one
+- Keyword notify keeps your keywords and the last 50 messages that had one, more or fewer if you change that, one list per account, in files that are not encrypted. Turning it off does not delete them, Clear all in the list does. The IDs of up to 500 matches you removed stay, so they do not come back when Discord loads the message again. It asks Discord for no messages
+- Silence users and Reply ping control keep the IDs of the people you pick, also when you turn them off. Nobody is told that you silence them
+- Hide media keeps the IDs of what you hid and a copy of the file links and embeds, so it can show them again. The copies stay until you do, also when you turn Hide media off or the message is deleted. Hide messages keeps the IDs of messages, and of the DMs and people you hid, only with Keep messages and DMs hidden after a restart on, otherwise it forgets them when Discord closes. Nobody is told what you hide, but showing hidden messages again can load them from Discord one by one
 - Translate keys and the ReviewDB token are kept in files that are not encrypted either, also when you turn the feature off. Logging out of ReviewDB deletes its token, emptying the field deletes a key
+- Better sessions keeps the names you give your devices and a number for each device you have seen, one list per account, also when you turn it off. The number is made from the ID Discord has for the device. It reads what Settings, Devices shows and asks Discord for nothing
 - Favorite files, GIF names, text rules, the places for Silent typing, the devices New login alerts knows and the number of things Block Discord analytics stopped are kept there too, until you remove them or uninstall
 - `launcher.log` and `runtime.log` can contain user IDs, names of files and your Windows user name. Read them before you share them, also what `/debug` copied
 

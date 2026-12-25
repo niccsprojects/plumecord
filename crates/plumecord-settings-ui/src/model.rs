@@ -173,20 +173,19 @@ fn state(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleSta
 }
 
 fn credit(upstream: &Upstream) -> String {
+    let authors = upstream.authors.join(", ");
     let source = match upstream.source {
+        Source::Plumecord if authors.is_empty() => return "Made for Plumecord".to_owned(),
+        Source::Plumecord => return format!("Made for Plumecord by {authors}"),
         Source::Vencord => "Vencord",
         Source::Equicord => "Equicord",
         Source::Sunbird => "Sunbird",
         Source::BetterDiscord => "BetterDiscord",
     };
-    if upstream.authors.is_empty() {
+    if authors.is_empty() {
         format!("From {} ({source})", upstream.plugin)
     } else {
-        format!(
-            "From {} by {} ({source})",
-            upstream.plugin,
-            upstream.authors.join(", ")
-        )
+        format!("From {} by {authors} ({source})", upstream.plugin)
     }
 }
 

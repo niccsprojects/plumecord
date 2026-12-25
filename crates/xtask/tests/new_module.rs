@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use plumecord_manifest::{Backend, Grant, Module, Risk, Status, parse};
+use plumecord_manifest::{Backend, Grant, Module, Risk, Source, Status, parse};
 use serde_json::json;
 use xtask::NewModuleArgs;
 use xtask::module::hand_written_unsafe;
 use xtask::new_module::{
     Spec, adopt, create, planned_risk, register, scaffold, slug, spec, sunbird_plugin_grants,
+    unregistered,
 };
 
 fn root() -> PathBuf {
@@ -57,7 +58,6 @@ fn scaffold_lists_every_file() {
         "modules/demo/build.rs",
         "modules/demo/src/lib.rs",
         "modules/demo/tests/harness.rs",
-        "docs/modules/demo.md",
     ]
     .into_iter()
     .map(PathBuf::from)
@@ -80,11 +80,61 @@ fn scaffolded_manifest_validates() {
     assert_eq!(module.name, "Demo");
     assert_eq!(module.toggles.len(), 1);
     let example = &module.toggles[0];
-    assert_eq!(example.id.as_str(), "Example");
+    assert_eq!(example.id.as_str(), "Demo");
     assert_eq!(example.risk, BTreeSet::from([Risk::Cosmetic]));
     assert!(!example.default);
     assert_eq!(example.status, Status::Shipped);
     assert_eq!(example.backend, Backend::Module);
+    let upstream = example.upstream.as_ref().unwrap();
+    assert_eq!(
+        (upstream.source, upstream.plugin.as_str()),
+        (Source::Plumecord, "Demo")
+    );
+}
+
+const REGISTRY: &str = "#[path = \"../../../modules/a/tests/harness.rs\"]
+mod a;
+#[path = \"../../../modules/c/tests/harness.rs\"]
+mod c;
+
+mod settings_belong_to_a_toggle {
+    macro_rules! check {
+        ($($name:ident: $folder:literal),* $(,)?) => {};
+    }
+
+    check! {
+        a: \"a\",
+        c: \"c\",
+    }
+}
+";
+
+#[test]
+fn a_module_left_out_of_a_list_is_told() {
+    let dir = scratch_root();
+    let registry = dir.path().join("tools/module-harness/tests/modules.rs");
+    std::fs::write(&registry, REGISTRY).unwrap();
+    let demo = ["demo".to_owned()];
+    assert_eq!(unregistered(dir.path(), &demo).unwrap().len(), 2);
+    create(dir.path(), &Spec::new("demo", false)).unwrap();
+    assert_eq!(
+        unregistered(dir.path(), &demo).unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn the_scaffold_leaves_nothing_of_the_example_behind() {
+    for (path, text) in scaffold(&Spec::new("word-count", false)) {
+        let text = text.to_lowercase();
+        assert!(
+            !["example-module", "example module", "examplemodule", "{{"]
+                .iter()
+                .any(|left| text.contains(left)),
+            "{}",
+            path.display()
+        );
+    }
 }
 
 #[test]
@@ -99,6 +149,19 @@ fn register_keeps_lists_sorted() {
     assert_eq!(
         tests,
         "#[path = \"../../../modules/a/tests/harness.rs\"]\nmod a;\n#[path = \"../../../modules/b/tests/harness.rs\"]\nmod b;\n#[path = \"../../../modules/c/tests/harness.rs\"]\nmod c;\n"
+    );
+    let (_, tests) = register("members = []\n", REGISTRY, "b-b");
+    assert_eq!(
+        tests,
+        REGISTRY
+            .replace(
+                "mod a;\n",
+                "mod a;\n#[path = \"../../../modules/b-b/tests/harness.rs\"]\nmod b_b;\n"
+            )
+            .replace(
+                "        c: \"c\",",
+                "        b_b: \"b-b\",\n        c: \"c\","
+            )
     );
     let (workspace, tests) = register("members = []\n", "", "my-module");
     assert_eq!(workspace, "members = [\n    \"my-module\",\n]\n");
@@ -152,7 +215,7 @@ fn creates_and_registers_a_module_without_unsafe() {
             "{file}"
         );
     }
-    assert!(dir.path().join("docs/modules/demo.md").is_file());
+    assert!(!dir.path().join("docs").exists());
     let workspace = std::fs::read_to_string(dir.path().join("modules/Cargo.toml")).unwrap();
     assert!(workspace.contains("\"demo\""));
     assert_eq!(

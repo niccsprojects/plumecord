@@ -49,6 +49,7 @@ fn index() -> Index {
                         } }
                     })),
                     shipped("ReadAll", "Mark all read", &json!({})),
+                    shipped("KeywordNotify", "Keyword notify", &json!({})),
                     shipped("NoAds", "Hide ads", &json!({})),
                     shipped("BetterYouTubeEmbeds", "Better YouTube embeds", &json!({
                         "vencord": ["BetterYouTubeEmbeds", "FixYoutubeEmbeds", "YoutubeAdblock"],
@@ -63,6 +64,15 @@ fn index() -> Index {
                     })),
                     shipped("OwnCopy", "Own copy", &json!({
                         "backend": { "sunbird-plugin": { "name": "own-copy" } }
+                    })),
+                    shipped("Alerts", "Alerts", &json!({
+                        "backend": { "sunbird-plugin": { "name": "alerts" } }
+                    })),
+                    shipped("Devices", "Devices", &json!({
+                        "import": { "Devices": {
+                            "watch": { "toggle": "Alerts" },
+                            "every": { "toggle": "Alerts", "to": "interval" }
+                        } }
                     })),
                     shipped("Gone", "Gone plugin", &json!({
                         "backend": { "sunbird-plugin": { "name": "gone" } }
@@ -120,6 +130,7 @@ fn view(name: &str, on: bool, bundled: bool, switches: &[(&str, bool)]) -> Plugi
 fn installed() -> Vec<PluginView> {
     vec![
         view("clear-urls", false, true, &[]),
+        view("alerts", false, true, &[]),
         view("chat", true, true, &[("ReadAll", true), ("NoAds", true)]),
         view("own-copy", true, false, &[]),
         view("message-logger", false, true, &[]),
@@ -287,6 +298,19 @@ fn settings_inside_a_setting_follow_their_own_rules() {
             "ClearURLs sites.WEB.color: Plumecord has no such setting",
         ]
     );
+}
+
+#[test]
+fn keywords_outside_the_settings_file_are_told() {
+    let on = run(&setup(&[("KeywordNotify", true, json!({}))]));
+    assert_eq!(
+        lines(&on, "Settings not carried over"),
+        [
+            "KeywordNotify: Equicord keeps your keywords in its browser database, which Plumecord doesn't read, so please add them again"
+        ]
+    );
+    let off = run(&setup(&[("KeywordNotify", false, json!({}))]));
+    assert_eq!(lines(&off, "Settings not carried over"), Vec::<&str>::new());
 }
 
 #[test]
@@ -476,4 +500,20 @@ fn native_plugin_is_listed_as_built_in() {
     let off = run(&setup(&[("ImageZoom", false, json!({ "zoom": 2 }))]));
     assert_eq!(off.report, []);
     assert_eq!(off.changes, []);
+}
+
+#[test]
+fn a_setting_can_turn_on_another_toggle() {
+    let settings = |watch| json!({ "watch": watch, "every": 30 });
+    let on = run(&setup(&[("Devices", true, settings(true))]));
+    assert_eq!(change(&on, "Devices"), Some(true));
+    assert_eq!(change(&on, "Alerts"), Some(true));
+    assert_eq!(on.settings["alerts"]["interval"], Chosen::Number(30.0));
+    assert_eq!(lines(&on, "Turned on"), ["Devices", "Alerts (Devices)"]);
+    assert_eq!(lines(&on, "Settings not carried over"), [] as [&str; 0]);
+
+    let quiet = run(&setup(&[("Devices", true, settings(false))]));
+    assert_eq!(change(&quiet, "Alerts"), None);
+    let off = run(&setup(&[("Devices", false, settings(true))]));
+    assert_eq!(change(&off, "Alerts"), None);
 }

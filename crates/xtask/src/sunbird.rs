@@ -151,6 +151,11 @@ impl Drop for Worktree {
 pub(crate) fn paths() -> Result<(PathBuf, PathBuf, String), XtaskError> {
     let root = root();
     let pin = read_pin(&root.join("vendor/sunbird.pin"))?;
+    if !root.join("vendor/sunbird/.git").exists() {
+        return Err(XtaskError::Build(
+            "vendor/sunbird is empty, fill it with `git submodule update --init`".to_owned(),
+        ));
+    }
     Ok((
         root.join("vendor/sunbird"),
         root.join("patches/sunbird"),
@@ -190,8 +195,8 @@ pub fn export() -> Result<(), XtaskError> {
             &out,
             &range,
         ],
-    )
-    .map(drop)
+    )?;
+    crate::series::write(&patch_dir)
 }
 
 pub fn with_patched<T>(
@@ -221,11 +226,22 @@ fn owns(path: &Path) -> bool {
     real(Path::new(back.trim())).is_some_and(|back| Some(back) == real(&path.join(".git")))
 }
 
+fn spare_a_clone(path: &Path) -> Result<(), XtaskError> {
+    if path.join(".git").is_dir() {
+        return Err(XtaskError::Tree(format!(
+            "{} is a clone of its own, not the tree xtask keeps there. Nothing was deleted. Move the clone somewhere else and run this again",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn with_patched_at<T>(
     path: &Path,
     run: impl FnOnce(&Path) -> Result<T, XtaskError>,
 ) -> Result<T, XtaskError> {
     let _lock = crate::cache::exclusive(path)?;
+    spare_a_clone(path)?;
     let (submodule, patch_dir, pin) = paths()?;
     let series = series_key(&pin, &list_patches(&patch_dir)?)?;
     let stamp = path.with_extension("series");
@@ -390,6 +406,21 @@ pub fn check() -> Result<(), XtaskError> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_clone_in_place_of_the_tree_is_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("sunbird-tree");
+        std::fs::create_dir_all(&clone).unwrap();
+        git(&clone, &["init", "-q"]).unwrap();
+        std::fs::write(clone.join("work.rs"), "mine").unwrap();
+        let err = with_patched_at(&clone, |_| Ok(())).unwrap_err().to_string();
+        assert!(err.contains("Nothing was deleted"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(clone.join("work.rs")).unwrap(),
+            "mine"
+        );
+    }
 
     #[test]
     fn series_must_not_touch_wit_or_sdk() {

@@ -77,7 +77,7 @@ pub fn settings() -> Vec<Spec> {
     specs.push(switch(
         DOMAIN,
         "Websites",
-        "Any website opens without asking, programs still ask",
+        "Any website opens without asking, programs and .zip files still ask",
         true,
     ));
     let programs = take(PROGRAMS_SWITCH).is_ok();
@@ -86,7 +86,7 @@ pub fn settings() -> Vec<Spec> {
         FILE,
         "Programs too",
         if programs {
-            "Files that can harm your PC download at once. Needs Websites"
+            "Files that can harm your PC, .zip too, open at once. Needs Websites"
         } else {
             "Not available on this Discord version, programs always ask"
         },

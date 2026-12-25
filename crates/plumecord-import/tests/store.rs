@@ -282,6 +282,15 @@ fn index() -> Index {
                 toggle("MessageLoggerEnhanced", "shipped", json!({
                     "backend": { "sunbird-plugin": { "name": "enhanced" } }
                 })),
+                toggle("Watch", "shipped", json!({
+                    "backend": { "sunbird-plugin": { "name": "watch" } }
+                })),
+                toggle("Watched", "shipped", json!({
+                    "import": { "Watched": {
+                        "watch": { "toggle": "Watch" },
+                        "every": { "toggle": "Watch", "to": "interval" }
+                    } }
+                })),
                 toggle("Someday", "planned", json!({}))
             ]
         }]
@@ -468,4 +477,19 @@ fn only_an_older_import_backup_puts_the_theme_choice_back() {
     put(fresh, "themes.json", b"{\"active\":\"imported.theme.css\"}");
     restore(fresh).unwrap();
     assert!(get(fresh, "themes.json").is_none());
+}
+
+#[test]
+fn an_arrived_setting_turns_on_the_toggle_it_names() {
+    let settings = json!({ "watch": true, "every": 30 });
+    let arrived = arrivals(&pending(&[("Watched", plugin(true, &settings))]));
+    let on: Vec<_> = arrived
+        .on
+        .iter()
+        .map(|change| change.toggle.as_str())
+        .collect();
+    assert_eq!(on, ["Watched", "Watch"]);
+    assert_eq!(arrived.settings["watch"]["interval"], Chosen::Number(30.0));
+    let off = arrivals(&pending(&[("Watched", plugin(false, &settings))]));
+    assert_eq!(off.on, []);
 }

@@ -1,4 +1,5 @@
 mod actions;
+mod dms;
 mod files;
 mod hiding;
 mod local;
@@ -72,6 +73,10 @@ enum Hook {
     MediaBulk,
     CopyTooLarge,
     RemoveEmbed,
+    HideDm,
+    UnhideDm,
+    ShowDms,
+    VeilDms,
 }
 
 #[expect(
@@ -607,11 +612,13 @@ module! {
             host::define(settings);
             host::report(&sync());
             hiding::started();
+            dms::sync();
             Ok(())
         }
 
         async fn setting_changed(key: String, _value: Value) {
             host::report(&sync());
+            dms::sync();
             match key.as_str() {
                 hiding::NO_BUTTON => hiding::sync_button(),
                 hiding::KEEP => hiding::keep_changed(),
@@ -622,6 +629,7 @@ module! {
         async fn setting_pressed(key: String) {
             match key.as_str() {
                 hiding::SHOW_HIDDEN => hiding::show_messages().await,
+                dms::SHOW_HIDDEN => dms::turn(),
                 transfer::COPY_FRIENDS => transfer::copy_friends().await,
                 _ => {}
             }
@@ -631,6 +639,7 @@ module! {
             hiding::forget_copies();
             replies::forget();
             host::report(&sync());
+            dms::sync();
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
@@ -722,6 +731,9 @@ module! {
             match tag {
                 Hook::CopyLink => !status_buttons(user).is_empty(),
                 Hook::CopyServerColors => server_colors(user).is_some(),
+                Hook::HideDm | Hook::UnhideDm | Hook::ShowDms | Hook::VeilDms => {
+                    dms::row_shown(tag, user)
+                }
                 _ => true,
             }
         }
@@ -744,6 +756,9 @@ module! {
             match tag {
                 Hook::CopyMention => copy(&actions::mention(user)),
                 Hook::CopyUrl => copy(&actions::profile_url(user)),
+                Hook::HideDm => dms::hide(user).await,
+                Hook::UnhideDm => dms::unhide(user),
+                Hook::ShowDms | Hook::VeilDms => dms::show(tag == Hook::ShowDms),
                 Hook::CopyColors => {
                     copy_colors(PEOPLE.with_borrow(|people| people.colors.get(&user).copied()));
                 }

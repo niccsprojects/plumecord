@@ -97,7 +97,7 @@ fn native_rows_follow_switch_rows() {
     let found = cards(&snapshot, "ImageZoom");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "media-viewer");
-    assert_eq!(found[0].total, 10);
+    assert_eq!(found[0].total, 11);
 }
 
 #[test]
@@ -141,4 +141,33 @@ fn only_toggles_with_an_outside_service_are_tagged() {
     assert!(!sends("composer-commands", "SilentTyping"));
     assert!(sends("notifications-pings", "SessionNotifier"));
     assert!(sends("expressions", "WhoReacted"));
+}
+
+#[test]
+fn an_idea_of_ones_own_is_credited_to_plumecord() {
+    let mut index = repo_index();
+    let credit = |index: &Index| {
+        let snapshot = Snapshot {
+            index,
+            plugins: &[],
+        };
+        page(&snapshot, "notifications-pings", "")
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == "OpenAccountBadge")
+            .and_then(|row| row.credit)
+    };
+    assert_eq!(credit(&index).as_deref(), Some("Made for Plumecord"));
+
+    let toggle = index
+        .modules
+        .iter_mut()
+        .flat_map(|module| &mut module.toggles)
+        .find(|toggle| toggle.id.as_str() == "OpenAccountBadge")
+        .unwrap();
+    toggle.upstream.as_mut().unwrap().authors = vec!["ada".to_owned(), "bob".to_owned()];
+    assert_eq!(
+        credit(&index).as_deref(),
+        Some("Made for Plumecord by ada, bob")
+    );
 }

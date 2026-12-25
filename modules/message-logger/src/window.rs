@@ -18,6 +18,7 @@ use crate::sunbird::plugin::ui::{
 use sunbird_sdk::Slot;
 
 use crate::clearing::forget_all;
+use crate::markup::Piece;
 use crate::rules::{CAPS, Key, PAGE, Query, Subject, Tab, in_tab, matches, parse_query, shown};
 use crate::times;
 use crate::{
@@ -36,6 +37,8 @@ const DISCORD_FILES: [&str; 3] = [
     "https://images-ext-1.discordapp.net/",
 ];
 const AVATAR: u32 = 40;
+const LARGE_EMOJI: usize = 30;
+const PIECES: usize = 600;
 const DEFAULT_AVATARS: u64 = 6;
 const LIST_HEIGHT: u32 = 420;
 const COPY_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 2h12a2 2 0 0 1 2 2v12h-2.5V4.5H8zM4 6h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/></svg>"#;
@@ -870,6 +873,68 @@ pub fn shown_text(entry: &Entry, text: &str) -> String {
     })
 }
 
+pub fn pictured_text(entry: &Entry, text: &str) -> String {
+    NAMES.with_borrow(|names| {
+        markup::pictured(
+            text,
+            &InGuild {
+                names,
+                guild: entry.guild,
+            },
+            now(),
+        )
+    })
+}
+
+pub fn drawn_text(text: &str, style: TextStyle, color: Option<u32>) -> Option<Node> {
+    let lines = text.lines().map(markup::pieces).collect::<Vec<_>>();
+    let all = || lines.iter().flatten();
+    let emoji = all()
+        .filter(|piece| matches!(piece, Piece::Emoji { .. }))
+        .count();
+    if emoji == 0 || all().count() > PIECES {
+        return hinted(&markup::unpictured(text), style, color, "message-body");
+    }
+    let alone = emoji <= LARGE_EMOJI
+        && all().all(|piece| match piece {
+            Piece::Text(text) => text.trim().is_empty(),
+            Piece::Emoji { .. } => true,
+        });
+    let size = if alone { 48 } else { 22 };
+    let column = create(
+        Hook::Window,
+        &Component::Column(stack(Space::None, Align::Start)),
+    )?;
+    for line in &lines {
+        let row = create(
+            Hook::Window,
+            &Component::Row(stack(Space::None, Align::Center)),
+        )?;
+        for piece in line {
+            let node = match *piece {
+                Piece::Text(text) => hinted(text, style, color, "message-body")?,
+                Piece::Emoji { id, animated } => {
+                    let kind = if animated { "gif" } else { "png" };
+                    create(
+                        Hook::Window,
+                        &Component::Image(Image {
+                            url: format!(
+                                "https://cdn.discordapp.com/emojis/{id}.{kind}?size={}",
+                                size * 2
+                            ),
+                            width: size,
+                            height: size,
+                        }),
+                    )?
+                }
+            };
+            row.insert(&node, None);
+        }
+        column.insert(&row, None);
+    }
+    Some(column)
+}
+
 fn card_text(entry: &Entry) -> String {
     let mut left = entry
         .message
@@ -917,7 +982,7 @@ fn earlier(entry: &Entry) -> impl Iterator<Item = String> {
         if change.removed {
             return format!("Removed {} ({})", change.text, when(change.at));
         }
-        let earlier = shown_text(entry, &change.text);
+        let earlier = pictured_text(entry, &change.text);
         let earlier = if earlier.trim().is_empty() {
             "(empty)"
         } else {
@@ -1044,12 +1109,7 @@ fn add_media(column: &Node, entry: &Entry) -> Option<()> {
     };
     for text in embed_text(&snapshot) {
         column.insert(
-            &hinted(
-                &shown_text(entry, &text),
-                TextStyle::Muted,
-                None,
-                "message-body",
-            )?,
+            &drawn_text(&pictured_text(entry, &text), TextStyle::Muted, None)?,
             None,
         );
     }
@@ -1111,14 +1171,14 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     } else {
         entry.content.clone()
     };
-    let shown = shown_text(entry, &text);
+    let shown = pictured_text(entry, &text);
     let body = if shown.trim().is_empty() {
         "(no text)"
     } else {
         &shown
     };
     let color = entry.deleted_at.is_some().then_some(RED);
-    column.insert(&hinted(body, TextStyle::Body, color, "message-body")?, None);
+    column.insert(&drawn_text(body, TextStyle::Body, color)?, None);
     if !entry.attachments.is_empty() {
         let files = entry
             .attachments
@@ -1138,10 +1198,7 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     }
     add_media(&column, entry)?;
     for version in earlier(entry) {
-        column.insert(
-            &hinted(&version, TextStyle::Muted, None, "message-body")?,
-            None,
-        );
+        column.insert(&drawn_text(&version, TextStyle::Muted, None)?, None);
     }
     message.insert(&column, None);
     message.insert(&actions(index, row)?, None);

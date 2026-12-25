@@ -1,0 +1,1711 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:30:35 +0100
+Subject: [PATCH] Draw pictures and role colors in the typing line
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/silent_typing.rs            |  13 +
+ crates/runtime-desktop/src/holds.rs           |  39 +
+ crates/runtime-desktop/src/lib.rs             |  14 +
+ crates/runtime-desktop/src/mention_icons.rs   |   2 +-
+ crates/runtime-desktop/src/redraw.rs          |   1 +
+ crates/runtime-desktop/src/typing_line.rs     | 891 ++++++++++++++++++
+ crates/runtime-mobile/src/lib.rs              |   5 +
+ crates/runtime/src/lib.rs                     |   1 +
+ crates/runtime/src/platform.rs                |  10 +
+ crates/runtime/src/store.rs                   |  60 ++
+ crates/runtime/src/typing.rs                  |  68 ++
+ crates/runtime/src/wasm/imports.rs            |  21 +
+ crates/sigs/src/fixed.rs                      |   7 +
+ crates/sigs/src/locate.rs                     |  15 +
+ crates/sigs/src/locate/typing_line.rs         | 251 +++++
+ crates/sigs/src/located.rs                    |   5 +
+ 16 files changed, 1402 insertions(+), 1 deletion(-)
+ create mode 100644 crates/runtime-desktop/src/typing_line.rs
+ create mode 100644 crates/runtime/src/typing.rs
+ create mode 100644 crates/sigs/src/locate/typing_line.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/silent_typing.rs b/crates/plugin-harness/tests/plugins/silent_typing.rs
+index 2f540e85..11b3217b 100644
+--- a/crates/plugin-harness/tests/plugins/silent_typing.rs
++++ b/crates/plugin-harness/tests/plugins/silent_typing.rs
+@@ -22,6 +22,19 @@ scenario!(shows_typing_again_when_switched_off, |app| {
+    assert!(app.reports(Routine::Typing));
+ });
+ 
++scenario!(what_the_account_sees_of_its_typing_follows, |app| {
++   let channel = app.server().channel();
++   let _ = channel.open();
++   let seen = || phoenix_runtime::typing::is_seen(channel.id());
++   assert!(!seen());
++   assert!(!app.reports(Routine::Typing));
++   assert!(!seen());
++
++   app.setting("enabled").switch(false);
++   assert!(app.reports(Routine::Typing));
++   assert!(seen());
++});
++
+ scenario!(listed_channel_still_shows_typing, |app| {
+    let server = app.server();
+    let listed = server.channel();
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 54c0f207..5e0de7a3 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -147,6 +147,11 @@ pub enum Hold {
+    NoCodeBlockGap,
+    FavoriteEmojiFirst,
+    GifFavoritesFirst,
++   TypingNames,
++   TypingAvatars,
++   TypingRoleColors,
++   TypingOthers,
++   TypingMyself,
+    Link(Link),
+ }
+ 
+@@ -249,6 +254,11 @@ impl Hold {
+          Self::WholeRelativeTimes => "relative times",
+          Self::NoCodeBlockGap => "code blocks",
+          Self::FavoriteEmojiFirst => "the emoji autocomplete",
++         Self::TypingNames
++         | Self::TypingAvatars
++         | Self::TypingRoleColors
++         | Self::TypingOthers
++         | Self::TypingMyself => "the line that says who is typing",
+          Self::GifFavoritesFirst => "the GIF picker's first page",
+          Self::Link(Link::ReplyTimestamps) => "the line above a reply",
+          Self::Link(Link::Search(_)) => "the search engine",
+@@ -513,6 +523,13 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::CodeTheme(_) => crate::code_blocks::ready(),
+       Hold::FavoriteEmojiFirst => crate::completions::ready(),
+       #[cfg(windows)]
++      Hold::TypingNames
++      | Hold::TypingAvatars
++      | Hold::TypingRoleColors
++      | Hold::TypingOthers => crate::typing_line::ready(),
++      #[cfg(windows)]
++      Hold::TypingMyself => crate::typing_line::ready_for_myself(),
++      #[cfg(windows)]
+       Hold::GifFavoritesFirst => crate::gif_start::ready(),
+       #[cfg(windows)]
+       Hold::WholeRelativeTimes => crate::reading::times_ready(),
+@@ -521,6 +538,12 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       #[cfg(not(windows))]
+       Hold::WholeRelativeTimes | Hold::NoCodeBlockGap | Hold::CodeTheme(_) => false,
+       #[cfg(not(windows))]
++      Hold::TypingNames
++      | Hold::TypingAvatars
++      | Hold::TypingRoleColors
++      | Hold::TypingOthers
++      | Hold::TypingMyself => false,
++      #[cfg(not(windows))]
+       Hold::GifFavoritesFirst => false,
+       Hold::SoundVolume(_) => sound_volume::ready(),
+       Hold::HiddenGift => composer::hide_gift(true),
+@@ -704,6 +727,11 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::WholeRelativeTimes
+          | Hold::NoCodeBlockGap
+          | Hold::FavoriteEmojiFirst
++         | Hold::TypingNames
++         | Hold::TypingAvatars
++         | Hold::TypingRoleColors
++         | Hold::TypingOthers
++         | Hold::TypingMyself
+          | Hold::GifFavoritesFirst
+          | Hold::Link(_)
+          | Hold::HiddenCount(_)
+@@ -772,6 +800,17 @@ fn apply(held: &[Held]) {
+       held.iter().any(|entry| entry.hold == Hold::FavoriteEmojiFirst),
+    );
+    #[cfg(windows)]
++   {
++      let holds = |hold: Hold| held.iter().any(|entry| entry.hold == hold);
++      crate::typing_line::set([
++         holds(Hold::TypingNames),
++         holds(Hold::TypingAvatars),
++         holds(Hold::TypingRoleColors),
++         holds(Hold::TypingOthers),
++         holds(Hold::TypingMyself),
++      ]);
++   }
++   #[cfg(windows)]
+    crate::gif_start::enable(held.iter().any(|entry| entry.hold == Hold::GifFavoritesFirst));
+    #[cfg(windows)]
+    crate::reading::set(
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index f9f16df0..5762d873 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -216,6 +216,8 @@ mod toolbar;
+ mod folds;
+ #[cfg(windows)]
+ mod up_arrow;
++#[cfg(windows)]
++mod typing_line;
+ mod unread_badge;
+ mod user_link;
+ mod user_panel;
+@@ -789,6 +791,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("reading", || reading::install(&image, &ix));
+    #[cfg(windows)]
++   feature("typing_line", || typing_line::install(&image, &ix));
++   #[cfg(windows)]
+    feature("reaction_pills", || reaction_pills::install(&image, &ix));
+    #[cfg(windows)]
+    feature("profile_card", || profile_card::install(&image, &ix));
+@@ -1433,6 +1437,11 @@ impl Platform for Desktop {
+          Tweak::WholeRelativeTimes if cfg!(windows) => Hold::WholeRelativeTimes,
+          Tweak::NoCodeBlockGap if cfg!(windows) => Hold::NoCodeBlockGap,
+          Tweak::FavoriteEmojiFirst => Hold::FavoriteEmojiFirst,
++         Tweak::TypingNames if cfg!(windows) => Hold::TypingNames,
++         Tweak::TypingAvatars if cfg!(windows) => Hold::TypingAvatars,
++         Tweak::TypingRoleColors if cfg!(windows) => Hold::TypingRoleColors,
++         Tweak::TypingOthers if cfg!(windows) => Hold::TypingOthers,
++         Tweak::TypingMyself if cfg!(windows) => Hold::TypingMyself,
+          Tweak::GifFavoritesFirst if cfg!(windows) => Hold::GifFavoritesFirst,
+          Tweak::QuickReactions(_)
+          | Tweak::SoundVolume(_)
+@@ -1478,6 +1487,11 @@ impl Platform for Desktop {
+          | Tweak::WholeRelativeTimes
+          | Tweak::NoCodeBlockGap
+          | Tweak::GifFavoritesFirst
++         | Tweak::TypingNames
++         | Tweak::TypingAvatars
++         | Tweak::TypingRoleColors
++         | Tweak::TypingOthers
++         | Tweak::TypingMyself
+          | Tweak::Link(_)
+          | Tweak::FullSearchContext
+          | Tweak::JumpLinks
+diff --git a/crates/runtime-desktop/src/mention_icons.rs b/crates/runtime-desktop/src/mention_icons.rs
+index 70d0739e..7be79d3e 100644
+--- a/crates/runtime-desktop/src/mention_icons.rs
++++ b/crates/runtime-desktop/src/mention_icons.rs
+@@ -357,7 +357,7 @@ fn answer(asked: &mpsc::Receiver<u64>) {
+    }
+ }
+ 
+-fn read(database: &Path, keys: &[u64], channel: u64) -> Result<HashMap<u64, String>, StoreError> {
++pub fn read(database: &Path, keys: &[u64], channel: u64) -> Result<HashMap<u64, String>, StoreError> {
+    let (roles, people): (Vec<u64>, Vec<u64>) = keys.iter().partition(|&key| key & ROLE != 0);
+    let mut found = HashMap::new();
+    if !people.is_empty() {
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index a4cc4c48..39ce303e 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -39,6 +39,7 @@ pub enum Target {
+    Profiles,
+    Channels,
+    Reactions,
++   Typing,
+    ServerRail,
+    ServerTooltip(u64),
+    MemberListHeader,
+diff --git a/crates/runtime-desktop/src/typing_line.rs b/crates/runtime-desktop/src/typing_line.rs
+new file mode 100644
+index 00000000..8d954276
+--- /dev/null
++++ b/crates/runtime-desktop/src/typing_line.rs
+@@ -0,0 +1,891 @@
++use std::{
++   cell::Cell,
++   collections::BTreeMap,
++   ffi::c_void,
++   panic::{
++      AssertUnwindSafe,
++      catch_unwind,
++   },
++   ptr,
++   sync::{
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicU8,
++         AtomicUsize,
++         Ordering,
++      },
++      mpsc,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::store::{
++   self,
++   StoreError,
++};
++use phoenix_sigs::locate::typing_line::{
++   ID,
++   LEN,
++   NAME,
++   NOBODY,
++   PART,
++   PERSON,
++   TypingLine,
++};
++
++use crate::{
++   cache::BoundedCache,
++   discord::HostDeallocFn,
++   double_click,
++   favorite_media,
++   gpui::{
++      self,
++      RawAnyElement,
++      RcFnVtbl,
++      SharedString,
++      zoomed,
++   },
++   jump_links,
++   mana_theme,
++   members::MIN_SNOWFLAKE,
++   mention_icons,
++   modal,
++   redraw::{
++      self,
++      Target,
++   },
++   told::Told,
++};
++
++type TypingFn = unsafe extern "C" fn(*mut RawList, *const u8, usize) -> *mut RawList;
++type TextFn = unsafe extern "C" fn(*const u8, usize, usize, usize) -> usize;
++type TypersFn = unsafe extern "C" fn(*mut RawList, *const u8, u64) -> *mut RawList;
++
++#[repr(C)]
++struct RawList {
++   capacity: usize,
++   items:    *mut u64,
++   len:      usize,
++}
++
++const NAMES: u8 = 1;
++const AVATARS: u8 = 1 << 1;
++const COLORS: u8 = 1 << 2;
++const OTHERS: u8 = 1 << 3;
++const MYSELF: u8 = 1 << 4;
++const FLAGS: [u8; 5] = [NAMES, AVATARS, COLORS, OTHERS, MYSELF];
++
++const WORD: usize = size_of::<u64>();
++const WORDS: usize = PERSON / WORD;
++const KINDS: usize = 2;
++const MOST_PEOPLE: usize = 512;
++const MOST_KNOWN: usize = 512;
++const LONGEST: usize = 256;
++const NAMED: usize = 3;
++const COUNTED: usize = 2;
++const FRESH: Duration = Duration::from_mins(5);
++
++const FACE_PX: f32 = 16.0;
++const FACE_GAP_PX: f32 = 4.0;
++const WEIGHT: f32 = 600.0;
++const ONE_LINE: u8 = 1;
++const CLIPPED: u8 = 2;
++const ALIGN_CENTER: u8 = 4;
++const RIGHT: usize = 1;
++
++const DREW: u64 = 0;
++const KEPT: u64 = 1;
++const NO_ELEMENT: u64 = 2;
++
++static FOUND: OnceLock<TypingLine> = OnceLock::new();
++static TYPING: OnceLock<TypingFn> = OnceLock::new();
++static TEXTS: [OnceLock<TextFn>; KINDS] = [const { OnceLock::new() }; KINDS];
++static TYPERS: OnceLock<TypersFn> = OnceLock::new();
++static ON: AtomicU8 = AtomicU8::new(0);
++static KNOWN: LazyLock<Mutex<BoundedCache<Known>>> =
++   LazyLock::new(|| Mutex::new(BoundedCache::new(MOST_KNOWN)));
++static WORKER: OnceLock<Mutex<mpsc::Sender<(u64, u64)>>> = OnceLock::new();
++static TOLD: Told = Told::new();
++
++static VTABLE: RcFnVtbl = RcFnVtbl {
++   drop_in_place: drop_line as *const c_void,
++   ..RcFnVtbl::for_u64(call_line as *const c_void)
++};
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++
++std::thread_local! {
++   static ROW: Cell<usize> = const { Cell::new(0) };
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Person {
++   id:   u64,
++   name: String,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Piece {
++   Person(Person),
++   Words(String),
++}
++
++struct Line {
++   channel: u64,
++   pieces:  Vec<Piece>,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++struct Known {
++   picture: Option<String>,
++   color:   Option<u32>,
++   channel: u64,
++   asked:   Instant,
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::TYPING_LINE.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("typing line: {err}, it stays as Discord draws it");
++         return;
++      },
++   };
++   if found.texts.len() > KINDS {
++      log::warn!(
++         "typing line: {} kinds of lines, it stays as it is",
++         found.texts.len()
++      );
++      return;
++   }
++   let found = FOUND.get_or_init(|| found);
++   // SAFETY: the detours forward every argument and return what Discord
++   // returned. The locator found the calls and what they hand over.
++   unsafe {
++      let detours = [
++         text::<0> as *const () as usize,
++         text::<1> as *const () as usize,
++      ];
++      for ((&site, detour), original) in found.texts.iter().zip(detours).zip(&TEXTS) {
++         if let Some(orig) = crate::hook_call::<TextFn>(image, site, detour, "typing line: text") {
++            let _ = original.set(orig);
++         }
++      }
++      if let Some(orig) = crate::hook_call::<TypersFn>(
++         image,
++         found.typers.site,
++         typers as *const () as usize,
++         "typing line: who types",
++      ) {
++         let _ = TYPERS.set(orig);
++      }
++      if let Some(orig) = crate::hook::<TypingFn>(
++         image,
++         found.typing,
++         typing as *const () as usize,
++         "typing line: row",
++      ) {
++         let _ = TYPING.set(orig);
++      }
++   }
++   phoenix_runtime::typing::on_change(|| {
++      if ON.load(Ordering::Acquire) & MYSELF != 0 {
++         crate::accessories::invalidate_discord_windows();
++      }
++   });
++   log::info!("typing line: hooked, ready {}", ready());
++}
++
++pub fn ready() -> bool {
++   let hooked = FOUND.get().is_some_and(|found| {
++      TEXTS
++         .iter()
++         .take(found.texts.len())
++         .all(|text| text.get().is_some())
++   });
++   hooked
++      && TYPING.get().is_some()
++      && favorite_media::takes_components()
++      && favorite_media::components().is_some()
++      && gpui::img_ready()
++      && modal::listens_mouse_down()
++}
++
++pub fn ready_for_myself() -> bool {
++   ready() && TYPERS.get().is_some() && crate::discord::host_allocator().1.is_some()
++}
++
++pub fn set(held: [bool; FLAGS.len()]) {
++   let on = FLAGS
++      .into_iter()
++      .zip(held)
++      .fold(0, |on, (flag, held)| if held { on | flag } else { on });
++   if ON.swap(on, Ordering::AcqRel) != on {
++      TOLD.forget();
++      known().clear();
++      redraw::invalidate_drawn(&[Target::Typing]);
++   }
++}
++
++fn is_on(flag: u8) -> bool {
++   ON.load(Ordering::Acquire) & flag != 0
++}
++
++fn known() -> MutexGuard<'static, BoundedCache<Known>> {
++   KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// # Safety
++///
++/// `items` holds `len` people as Discord lays them out, or either is garbage of
++/// an address the process can read.
++unsafe fn people(items: *const u8, len: usize) -> Option<Vec<Person>> {
++   if items.is_null() || !items.addr().is_multiple_of(8) || len == 0 || len > MOST_PEOPLE {
++      return None;
++   }
++   (0..len)
++      .map(|at| {
++         // SAFETY: the caller's list. An `Arc<str>` has two counts before its
++         // text.
++         unsafe {
++            let person = items.add(at * PERSON);
++            let text = person.cast::<*const u8>().read_unaligned();
++            let length = person.add(LEN).cast::<usize>().read_unaligned();
++            let id = person.add(ID).cast::<u64>().read_unaligned();
++            if text.is_null()
++               || !text.addr().is_multiple_of(8)
++               || length > LONGEST * 4
++               || id < MIN_SNOWFLAKE
++            {
++               return None;
++            }
++            let name = std::slice::from_raw_parts(text.add(16), length);
++            Some(Person {
++               id,
++               name: std::str::from_utf8(name).ok()?.to_owned(),
++            })
++         }
++      })
++      .collect()
++}
++
++/// # Safety
++///
++/// `parts` holds `count` parts of Discord's.
++unsafe fn sentence(parts: *const u8, count: usize) -> Option<Vec<(String, bool)>> {
++   if parts.is_null() || count > MOST_PEOPLE {
++      return None;
++   }
++   (0..count)
++      .map(|at| {
++         // SAFETY: the caller's parts, each with a `SharedString` first.
++         unsafe {
++            let part = parts.add(at * PART);
++            let (text, len) = SharedString::text_at(part)?;
++            if len > LONGEST * 4 {
++               return None;
++            }
++            let text = std::str::from_utf8(std::slice::from_raw_parts(text, len)).ok()?;
++            Some((text.to_owned(), part.add(NAME).read() == 1))
++         }
++      })
++      .collect()
++}
++
++fn plan(sentence: &[(String, bool)], people: &[Person], others: bool) -> Option<Vec<Piece>> {
++   if others && people.len() > NAMED {
++      let mut pieces = Vec::new();
++      for person in &people[..people.len() - COUNTED] {
++         pieces.push(Piece::Person(person.clone()));
++         pieces.push(Piece::Words(", ".to_owned()));
++      }
++      pieces.push(Piece::Words(format!("and {COUNTED} others are typing...")));
++      return Some(pieces);
++   }
++   let mut left = people.iter();
++   let pieces = sentence
++      .iter()
++      .map(|(text, is_name)| {
++         if !is_name {
++            return Some(Piece::Words(text.clone()));
++         }
++         left
++            .next()
++            .filter(|person| person.name == *text)
++            .cloned()
++            .map(Piece::Person)
++      })
++      .collect::<Option<Vec<_>>>()?;
++   left.next().is_none().then_some(pieces)
++}
++
++unsafe extern "C" fn typing(out: *mut RawList, row: *const u8, cx: usize) -> *mut RawList {
++   // SAFETY: Discord's own arguments.
++   let out = unsafe { TYPING.wait()(out, row, cx) };
++   ROW.set(row.expose_provenance());
++   let _ = catch_unwind(|| {
++      let Some(me) = phoenix_runtime::account::current_user() else {
++         return;
++      };
++      if out.is_null() || row.is_null() {
++         return;
++      }
++      // SAFETY: the locator found the row's channel, and `out` is the list the
++      // call just returned.
++      unsafe {
++         let channel = row.add(FOUND.wait().channel).cast::<u64>().read_unaligned();
++         if !(is_on(MYSELF) && phoenix_runtime::typing::is_seen(channel)) {
++            leave_out(&mut *out, me);
++         }
++      }
++   });
++   out
++}
++
++/// # Safety
++///
++/// `list` is a live list of people nobody else reads.
++unsafe fn leave_out(list: &mut RawList, person: u64) {
++   if list.items.is_null() || list.len == 0 || list.len > MOST_PEOPLE {
++      return;
++   }
++   let id = |at: usize| unsafe { list.items.add(at * WORDS + ID / WORD).read() };
++   let Some(at) = (0..list.len).find(|&at| id(at) == person) else {
++      return;
++   };
++   // SAFETY: an `Arc<str>` starts with its strong count. Given back once, the
++   // ones after it move up over it.
++   unsafe {
++      let item = list.items.add(at * WORDS);
++      let count = &*item.cast::<*const AtomicUsize>().read();
++      if count
++         .try_update(Ordering::Release, Ordering::Relaxed, |held| {
++            (held > 1).then(|| held - 1)
++         })
++         .is_err()
++      {
++         return;
++      }
++      ptr::copy(item.add(WORDS), item, (list.len - at - 1) * WORDS);
++   }
++   list.len -= 1;
++}
++
++unsafe extern "C" fn typers(out: *mut RawList, store: *const u8, channel: u64) -> *mut RawList {
++   // SAFETY: Discord's own arguments.
++   let out = unsafe { TYPERS.wait()(out, store, channel) };
++   if is_on(MYSELF)
++      && let Some(found) = FOUND.get()
++      && let Some(free) = crate::discord::host_allocator().1
++      && !out.is_null()
++      && !store.is_null()
++   {
++      // SAFETY: the locator found the function and the store's fields, which
++      // the call above read too, under the lock its caller holds.
++      unsafe {
++         let word = |at: usize| store.add(at).cast::<u64>().read_unaligned();
++         if word(found.typers.user[0]) != NOBODY {
++            let all = std::mem::transmute::<usize, TypersFn>(found.typers.all);
++            let mut everyone = RawList {
++               capacity: 0,
++               items:    ptr::dangling_mut(),
++               len:      0,
++            };
++            all(&raw mut everyone, store, channel);
++            put_back(&mut *out, everyone, word(found.typers.user[1]), free);
++         }
++      }
++   }
++   out
++}
++
++/// # Safety
++///
++/// Both are lists of ids from Discord's allocator, which `free` belongs to.
++unsafe fn put_back(list: &mut RawList, mut everyone: RawList, person: u64, free: HostDeallocFn) {
++   // SAFETY: forwarded from the caller. A list without room has no buffer.
++   unsafe {
++      let drop_ids = |list: &RawList| {
++         if list.capacity != 0 {
++            free(list.items.cast(), list.capacity * WORD, WORD);
++         }
++      };
++      let of = |list: &RawList| std::slice::from_raw_parts(list.items, list.len).to_vec();
++      let (kept, all) = (of(list), of(&everyone));
++      if !all.contains(&person) {
++         drop_ids(&everyone);
++         return;
++      }
++      let mut len = 0;
++      for id in all {
++         if id == person || kept.contains(&id) {
++            everyone.items.add(len).write(id);
++            len += 1;
++         }
++      }
++      everyone.len = len;
++      drop_ids(list);
++      *list = everyone;
++   }
++}
++
++/// # Safety
++///
++/// `parts` are Discord's own `count` parts.
++unsafe fn line(parts: *const u8, count: usize) -> Option<usize> {
++   let row = ROW.take();
++   if row == 0 || !is_on(NAMES) {
++      return None;
++   }
++   let found = FOUND.get()?;
++   let row = ptr::with_exposed_provenance::<u8>(row);
++   // SAFETY: the row asked who is typing on this thread right before, so it is
++   // the one that draws, and the locator found its fields.
++   let (channel, people, sentence) = unsafe {
++      let word = |at: usize| row.add(at).cast::<usize>().read_unaligned();
++      (
++         row.add(found.channel).cast::<u64>().read_unaligned(),
++         people(
++            ptr::with_exposed_provenance(word(found.named)),
++            word(found.named + LEN),
++         )?,
++         sentence(parts, count)?,
++      )
++   };
++   let pieces = plan(&sentence, &people, is_on(OTHERS));
++   if TOLD.first(if pieces.is_some() { DREW } else { KEPT }) {
++      log::info!("typing line: replaced a sentence {}", pieces.is_some());
++   }
++   let made = favorite_media::components()?;
++   let alloc = gpui::allocator()?;
++   let rc = gpui::rc_box(
++      alloc,
++      Box::new(Line {
++         channel,
++         pieces: pieces?,
++      }),
++   );
++   // SAFETY: the parts of a component were located together. The fresh node
++   // takes the component, which takes the `Rc`.
++   unsafe {
++      let node = std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(made.node_new)();
++      let key = format!("plumecord-typing-{channel}");
++      Some(favorite_media::push_component(
++         node, &key, rc, &VTABLE, made, alloc,
++      ))
++   }
++}
++
++unsafe extern "C" fn text<const KIND: usize>(
++   parts: *const u8,
++   count: usize,
++   cx: usize,
++   bold: usize,
++) -> usize {
++   // SAFETY: Discord's own arguments.
++   let ours = catch_unwind(|| unsafe { line(parts, count) })
++      .ok()
++      .flatten();
++   // SAFETY: as above.
++   ours.unwrap_or_else(|| unsafe { TEXTS[KIND].wait()(parts, count, cx, bold) })
++}
++
++unsafe extern "C" fn drop_line(data: *mut *mut Line) {
++   // SAFETY: Discord drops the value once, the box that `line` leaked.
++   drop(unsafe { Box::from_raw(data.read()) });
++}
++
++/// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement`.
++unsafe extern "C" fn call_line(
++   out: *mut RawAnyElement,
++   data: *const *mut Line,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> *mut RawAnyElement {
++   // SAFETY: the `Rc` holds the line until its drop.
++   let line = unsafe { &*data.read() };
++   let element = catch_unwind(AssertUnwindSafe(|| {
++      // SAFETY: the window that draws this component.
++      unsafe { redraw::capture(Target::Typing, window) };
++      let element = gpui::with_app(app, || draw(line));
++      if element.is_none() && TOLD.first(NO_ELEMENT) {
++         log::warn!("typing line: the names could not be built");
++      }
++      element
++   }))
++   .ok()
++   .flatten();
++   if let Some(element) = element.or_else(|| gpui::div_any(gpui::raw_div()?)) {
++      // SAFETY: `out` is Discord's return slot.
++      unsafe { out.write(element) };
++   }
++   out
++}
++
++fn draw(line: &Line) -> Option<RawAnyElement> {
++   let mut row = gpui::flex(gpui::raw_div()?)?;
++   gpui::style_div(&mut row, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(s.at.white_space, ONE_LINE);
++      s.set(s.at.overflow_x, CLIPPED);
++      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++   });
++   for piece in &line.pieces {
++      let mut element = match piece {
++         Piece::Person(person) => name(person, line.channel)?,
++         Piece::Words(words) => {
++            let mut around = gpui::raw_div()?;
++            gpui::style_div(&mut around, |s| s.float(s.at.flex_shrink, 0.0));
++            gpui::push_any(&mut around, &mut gpui::str_to_any(words)?);
++            gpui::div_any(around)?
++         },
++      };
++      gpui::push_any(&mut row, &mut element);
++   }
++   gpui::div_any(row)
++}
++
++fn name(person: &Person, channel: u64) -> Option<RawAnyElement> {
++   let (picture, color) = if is_on(AVATARS | COLORS) {
++      looks(person.id, channel)
++   } else {
++      (None, None)
++   };
++   let strong = mana_theme::color_to_hsla(mana_theme::sunbird_palette().strong, None);
++   let color = color
++      .filter(|_| is_on(COLORS))
++      .map_or(strong, |rgb| gpui::argb_to_hsla(0xFF00_0000 | rgb));
++   let mut around = gpui::flex(gpui::raw_div()?)?;
++   gpui::style_div(&mut around, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.float(s.at.flex_shrink, 0.0);
++      s.hsla(s.at.text_color, color);
++      if let Some(weight) = s.at.font_weight {
++         s.float(weight, WEIGHT);
++      }
++   });
++   if let Some(picture) = picture.filter(|_| is_on(AVATARS)) {
++      let mut face = gpui::image_styled(&picture, |s| {
++         s.lengths(&s.at.size, zoomed(FACE_PX));
++         s.lengths(&s.at.corner_radii, zoomed(FACE_PX / 2.0));
++         s.length(s.at.margin[RIGHT], zoomed(FACE_GAP_PX));
++         s.float(s.at.flex_shrink, 0.0);
++      })?;
++      gpui::push_any(&mut around, &mut face);
++   }
++   gpui::push_any(&mut around, &mut gpui::str_to_any(&person.name)?);
++   gpui::pointing(&mut around);
++   if let Ok(id) = usize::try_from(person.id) {
++      modal::listen_mouse_down(&mut around, ptr::without_provenance_mut(id), &PRESS);
++   }
++   gpui::div_any(around)
++}
++
++unsafe fn press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = catch_unwind(|| {
++      // SAFETY: GPUI hands a listener the live press and `&mut App`.
++      if phase == modal::PHASE_BUBBLE
++         && modal::hovered(hitbox, window)
++         && unsafe { double_click::is_left(event) }
++      {
++         unsafe { modal::stop_propagation(app) };
++         let went = jump_links::go(&format!("https://discord.com/users/{}", data.addr()));
++         log::info!("typing line: a name was pressed, profile asked for: {went}");
++      }
++   });
++}
++
++fn looks(person: u64, channel: u64) -> (Option<String>, Option<u32>) {
++   let now = Instant::now();
++   let mut all = known();
++   let held = all
++      .get(person)
++      .filter(|held| held.channel == channel)
++      .cloned();
++   if held
++      .as_ref()
++      .is_none_or(|held| now.duration_since(held.asked) >= FRESH)
++   {
++      all.insert(person, Known {
++         picture: held.as_ref().and_then(|held| held.picture.clone()),
++         color: held.as_ref().and_then(|held| held.color),
++         channel,
++         asked: now,
++      });
++      drop(all);
++      ask(person, channel);
++   }
++   held.map_or((None, None), |held| (held.picture, held.color))
++}
++
++fn ask(person: u64, channel: u64) {
++   let sender = WORKER.get_or_init(|| {
++      let (sender, asked) = mpsc::channel();
++      let spawned = std::thread::Builder::new()
++         .name("sunbird-typing-line".to_owned())
++         .spawn(move || answer(&asked));
++      if let Err(err) = spawned {
++         log::warn!("typing line: no thread to read people on: {err}");
++      }
++      Mutex::new(sender)
++   });
++   let _ = sender
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .send((channel, person));
++}
++
++fn answer(asked: &mpsc::Receiver<(u64, u64)>) {
++   while let Ok(first) = asked.recv() {
++      let mut channels = BTreeMap::<u64, Vec<u64>>::new();
++      for (channel, person) in std::iter::once(first).chain(asked.try_iter()) {
++         channels.entry(channel).or_default().push(person);
++      }
++      if channels
++         .into_iter()
++         .fold(false, |changed, (channel, people)| {
++            learn(channel, people) | changed
++         })
++      {
++         redraw::invalidate_drawn(&[Target::Typing]);
++      }
++   }
++}
++
++fn learn(channel: u64, people: Vec<u64>) -> bool {
++   let read = phoenix_runtime::state()
++      .ok_or(StoreError::NotStarted)
++      .and_then(|state| store::database_once_named(&state.files_dir()))
++      .and_then(|database| {
++         Ok((
++            mention_icons::read(&database, &people, channel)?,
++            store::role_colors(&database, &people, channel)?,
++         ))
++      });
++   let (mut pictures, colors) = match read {
++      Ok(read) => read,
++      Err(err) => {
++         log::warn!("typing line: {err}");
++         return false;
++      },
++   };
++   let mut changed = false;
++   let mut all = known();
++   for person in people {
++      let Some(held) = all.get(person).filter(|held| held.channel == channel) else {
++         continue;
++      };
++      let next = Known {
++         picture: pictures.remove(&person),
++         color: colors.get(&person).copied(),
++         ..held.clone()
++      };
++      changed |= *held != next;
++      all.insert(person, next);
++   }
++   changed
++}
++
++#[cfg(test)]
++mod tests {
++   use std::alloc::{
++      Layout,
++      alloc,
++      dealloc,
++   };
++
++   use super::*;
++
++   fn crowd(count: usize) -> Vec<Person> {
++      ["Anna", "Ben", "Cleo", "Dan", "Eve", "Fay", "Gus", "Hal"][..count]
++         .iter()
++         .zip(1..)
++         .map(|(name, at)| {
++            Person {
++               id:   MIN_SNOWFLAKE + at,
++               name: (*name).to_owned(),
++            }
++         })
++         .collect()
++   }
++
++   fn discords(people: &[Person]) -> Vec<(String, bool)> {
++      let name = |at: usize| (people[at].name.clone(), true);
++      let words = |text: &str| (text.to_owned(), false);
++      match people.len() {
++         1 => vec![name(0), words(" is typing...")],
++         2 => vec![name(0), words(" and "), name(1), words(" are typing...")],
++         3 => {
++            vec![
++               name(0),
++               words(", "),
++               name(1),
++               words(", and "),
++               name(2),
++               words(" are typing..."),
++            ]
++         },
++         _ => vec![words("Several people are typing...")],
++      }
++   }
++
++   fn read(pieces: &[Piece]) -> String {
++      pieces
++         .iter()
++         .map(|piece| {
++            match piece {
++               Piece::Person(person) => format!("[{}]", person.name),
++               Piece::Words(words) => words.clone(),
++            }
++         })
++         .collect()
++   }
++
++   #[test]
++   fn one_to_eight_people_read_right() {
++      let long = |count: usize| {
++         let people = crowd(count);
++         read(&plan(&discords(&people), &people, true).unwrap())
++      };
++      assert_eq!(long(1), "[Anna] is typing...");
++      assert_eq!(long(2), "[Anna] and [Ben] are typing...");
++      assert_eq!(long(3), "[Anna], [Ben], and [Cleo] are typing...");
++      assert_eq!(long(4), "[Anna], [Ben], and 2 others are typing...");
++      assert_eq!(long(5), "[Anna], [Ben], [Cleo], and 2 others are typing...");
++      assert_eq!(
++         long(8),
++         "[Anna], [Ben], [Cleo], [Dan], [Eve], [Fay], and 2 others are typing..."
++      );
++   }
++
++   #[test]
++   fn discords_own_sentence_stays_without_the_names_in_it() {
++      let several = crowd(4);
++      assert_eq!(plan(&discords(&several), &several, false), None);
++      let two = crowd(2);
++      let narrow = [
++         ("Multiple people".to_owned(), true),
++         (" are typing...".to_owned(), false),
++      ];
++      assert_eq!(plan(&narrow, &two, true), None);
++      assert_eq!(plan(&discords(&crowd(1)), &two, true), None);
++      let mut swapped = two.clone();
++      swapped.reverse();
++      assert_eq!(plan(&discords(&two), &swapped, true), None);
++   }
++
++   fn arcs(people: &[Person], count: usize) -> Vec<Vec<u64>> {
++      people
++         .iter()
++         .map(|person| {
++            let mut words = vec![count as u64, 1];
++            words.extend(person.name.as_bytes().chunks(8).map(|chunk| {
++               let mut word = [0; 8];
++               word[..chunk.len()].copy_from_slice(chunk);
++               u64::from_le_bytes(word)
++            }));
++            words
++         })
++         .collect()
++   }
++
++   fn items(people: &[Person], arcs: &[Vec<u64>]) -> Vec<u64> {
++      people
++         .iter()
++         .zip(arcs)
++         .flat_map(|(person, arc)| [arc.as_ptr() as u64, person.name.len() as u64, person.id])
++         .collect()
++   }
++
++   #[test]
++   fn the_rows_list_is_read_and_anything_else_is_not() {
++      let crowd = crowd(3);
++      let arcs = arcs(&crowd, 2);
++      let mut list = items(&crowd, &arcs);
++      let read = |list: &[u64]| unsafe { people(list.as_ptr().cast(), list.len() / 3) };
++      assert_eq!(read(&list), Some(crowd));
++      list[2] = 7;
++      assert_eq!(read(&list), None);
++      assert_eq!(unsafe { people(ptr::null(), 1) }, None);
++      assert_eq!(unsafe { people(list.as_ptr().cast(), 0) }, None);
++      assert_eq!(
++         unsafe { people(list.as_ptr().cast(), MOST_PEOPLE + 1) },
++         None
++      );
++   }
++
++   #[test]
++   fn somebody_left_out_gives_their_name_back_once() {
++      let crowd = crowd(3);
++      let arcs = arcs(&crowd, 2);
++      let mut words = items(&crowd, &arcs);
++      let mut list = RawList {
++         capacity: 3,
++         items:    words.as_mut_ptr(),
++         len:      3,
++      };
++      unsafe { leave_out(&mut list, crowd[1].id) };
++      let left = unsafe { people(list.items.cast(), list.len) }.unwrap();
++      assert_eq!(left, [crowd[0].clone(), crowd[2].clone()]);
++      let counts = arcs
++         .iter()
++         .map(|arc| unsafe { arc.as_ptr().read_volatile() })
++         .collect::<Vec<_>>();
++      assert_eq!(counts, [2, 1, 2]);
++      unsafe { leave_out(&mut list, crowd[1].id) };
++      assert_eq!(list.len, 2);
++   }
++
++   unsafe extern "C" fn free(at: *mut u8, size: usize, align: usize) {
++      unsafe { dealloc(at, Layout::from_size_align(size, align).unwrap()) };
++   }
++
++   fn ids(ids: &[u64]) -> RawList {
++      if ids.is_empty() {
++         return RawList {
++            capacity: 0,
++            items:    ptr::dangling_mut(),
++            len:      0,
++         };
++      }
++      #[expect(clippy::cast_ptr_alignment, reason = "laid out for words")]
++      let items = unsafe { alloc(Layout::array::<u64>(ids.len()).unwrap()) }.cast::<u64>();
++      unsafe { ptr::copy_nonoverlapping(ids.as_ptr(), items, ids.len()) };
++      RawList {
++         capacity: ids.len(),
++         items,
++         len: ids.len(),
++      }
++   }
++
++   #[test]
++   fn the_account_comes_back_and_blocked_people_do_not() {
++      let put = |kept: &[u64], all: &[u64]| {
++         let mut list = ids(kept);
++         unsafe { put_back(&mut list, ids(all), 1, free) };
++         let left = unsafe { std::slice::from_raw_parts(list.items, list.len) }.to_vec();
++         if list.capacity != 0 {
++            unsafe { free(list.items.cast(), list.capacity * WORD, WORD) };
++         }
++         left
++      };
++      assert_eq!(put(&[2, 4], &[2, 1, 3, 4]), [2, 1, 4]);
++      assert_eq!(put(&[], &[1]), [1]);
++      assert_eq!(put(&[2], &[2, 3]), [2]);
++      assert_eq!(put(&[], &[]), [0; 0]);
++   }
++}
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 2cf0bcf9..9949e477 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -310,6 +310,11 @@ impl Platform for Mobile {
+          | Tweak::WholeRelativeTimes
+          | Tweak::NoCodeBlockGap
+          | Tweak::FavoriteEmojiFirst
++         | Tweak::TypingNames
++         | Tweak::TypingAvatars
++         | Tweak::TypingRoleColors
++         | Tweak::TypingOthers
++         | Tweak::TypingMyself
+          | Tweak::GifFavoritesFirst
+          | Tweak::SpotifyKeepPlayingInVoice
+          | Tweak::SpotifyKeepActivityWhenIdle
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 9bb0cccc..40669860 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -82,6 +82,7 @@ pub mod traffic;
+ pub mod update;
+ pub mod folds;
+ pub mod hidden_authors;
++pub mod typing;
+ pub mod voice;
+ pub mod vouches;
+ pub mod wasm;
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 4e592948..d25ee6bd 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -249,6 +249,11 @@ pub enum Tweak {
+    NoCodeBlockGap,
+    FavoriteEmojiFirst,
+    GifFavoritesFirst,
++   TypingNames,
++   TypingAvatars,
++   TypingRoleColors,
++   TypingOthers,
++   TypingMyself,
+    Link(crate::links::Link),
+ }
+ 
+@@ -505,6 +510,11 @@ impl FromStr for Tweak {
+          "whole-relative-times" => Self::WholeRelativeTimes,
+          "no-code-block-gap" => Self::NoCodeBlockGap,
+          "favorite-emoji-first" => Self::FavoriteEmojiFirst,
++         "typing-names" => Self::TypingNames,
++         "typing-avatars" => Self::TypingAvatars,
++         "typing-role-colors" => Self::TypingRoleColors,
++         "typing-others" => Self::TypingOthers,
++         "typing-myself" => Self::TypingMyself,
+          "gif-favorites-first" => Self::GifFavoritesFirst,
+          "youtube-block-ads" => Self::YoutubeBlockAds,
+          "youtube-unblock" => Self::YoutubeUnblock,
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index aa152aaa..5294e599 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -6,6 +6,7 @@
+ 
+ #[cfg(all(feature = "sqlite", unix))] mod snapshot;
+ use std::{
++   collections::HashMap,
+    fs,
+    path::{
+       Path,
+@@ -414,6 +415,38 @@ pub fn avoided(database: &Path) -> Option<Vec<u64>> {
+    Some(people.collect())
+ }
+ 
++const ROLES: &str = "SELECT substr(member.k, 22), coalesce(nullif(json_extract(role.value, \
++                     '$.colors.primary_color'), 0), json_extract(role.value, '$.color')) AS rgb \
++                     FROM channels AS channel JOIN guilds AS guild ON guild.k = \
++                     substr(channel.k, 1, 20) JOIN members AS member ON member.k IN (SELECT \
++                     substr(channel.k, 1, 21) || printf('%020d', value) FROM json_each(?1)), \
++                     json_each(CAST(guild.v AS TEXT), '$.roles') AS role WHERE channel.k GLOB \
++                     '*:' || printf('%020d', ?2) AND rgb > 0 AND EXISTS (SELECT 1 FROM \
++                     json_each(CAST(member.v AS TEXT), '$.roles') AS held WHERE CAST(held.value \
++                     AS TEXT) = CAST(json_extract(role.value, '$.id') AS TEXT)) ORDER BY \
++                     json_extract(role.value, '$.position') DESC, CAST(json_extract(role.value, \
++                     '$.id') AS INTEGER)";
++
++pub fn role_colors(
++   database: &Path,
++   people: &[u64],
++   channel: u64,
++) -> Result<HashMap<u64, u32>, StoreError> {
++   query(database, ROLES, &[format!("{people:?}"), channel.to_string()]).map(first_colors)
++}
++
++fn first_colors(found: Rows) -> HashMap<u64, u32> {
++   let mut colors = HashMap::new();
++   for row in found.rows {
++      if let [Cell::Text(person), Cell::Integer(rgb)] = &row[..]
++         && let (Ok(person), Ok(rgb)) = (person.parse(), u32::try_from(*rgb))
++      {
++         colors.entry(person).or_insert(rgb & 0x00FF_FFFF);
++      }
++   }
++   colors
++}
++
+ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+    let platform = crate::platform().ok_or(StoreError::NotStarted)?;
+    in_time(database, sql, args, |database, sql, args| {
+@@ -547,6 +580,33 @@ impl From<rusqlite::Error> for StoreError {
+ mod tests {
+    use super::*;
+ 
++   #[cfg(feature = "sqlite")]
++   #[test]
++   fn the_highest_colored_role_names_the_color() {
++      let dir = std::env::temp_dir().join(format!("plumecord-typing-{}", std::process::id()));
++      std::fs::create_dir_all(&dir).unwrap();
++      let database = dir.join("cache.db");
++      let _ = std::fs::remove_file(&database);
++      let sql = "CREATE TABLE channels (k TEXT, v BLOB); CREATE TABLE guilds (k TEXT, v BLOB); \
++                 CREATE TABLE members (k TEXT, v BLOB); INSERT INTO channels VALUES \
++                 ('00000000000000000009:00000000000000000050', '{}'); INSERT INTO guilds VALUES \
++                 ('00000000000000000009', '{\"roles\":[{\"id\":\"9\",\"position\":0,\"color\":0},\
++                 {\"id\":\"10\",\"position\":2,\"color\":255},{\"id\":\"11\",\"position\":3,\
++                 \"color\":0},{\"id\":\"12\",\"position\":1,\"color\":7,\"colors\":\
++                 {\"primary_color\":65280}}]}'); INSERT INTO members VALUES \
++                 ('00000000000000000009:00000000000000000001', '{\"roles\":[\"12\",\"11\",\"10\"]}'), \
++                 ('00000000000000000009:00000000000000000002', '{\"roles\":[\"12\"]}'), \
++                 ('00000000000000000009:00000000000000000003', '{\"roles\":[\"11\"]}');";
++      Connection::open(&database).unwrap().execute_batch(sql).unwrap();
++      let of = |people: &str, channel: &str| {
++         let asked = [people.to_owned(), channel.to_owned()];
++         first_colors(sqlite(&database, ROLES, &asked).unwrap())
++      };
++      assert_eq!(of("[1, 2, 3, 4]", "50"), HashMap::from([(1, 255), (2, 65280)]));
++      assert!(of("[1]", "51").is_empty());
++      std::fs::remove_dir_all(&dir).unwrap();
++   }
++
+    #[cfg(all(feature = "sqlite", not(unix)))]
+    #[test]
+    fn only_a_worker_waits_long_for_a_locked_cache() {
+diff --git a/crates/runtime/src/typing.rs b/crates/runtime/src/typing.rs
+new file mode 100644
+index 00000000..a1c3e273
+--- /dev/null
++++ b/crates/runtime/src/typing.rs
+@@ -0,0 +1,68 @@
++use std::{
++   collections::HashMap,
++   sync::{
++      LazyLock,
++      Mutex,
++      OnceLock,
++      PoisonError,
++   },
++};
++
++const MOST: usize = 256;
++
++static KEPT: LazyLock<Mutex<HashMap<u64, bool>>> = LazyLock::new(Mutex::default);
++static CHANGED: OnceLock<fn()> = OnceLock::new();
++
++pub fn on_change(then: fn()) {
++   let _ = CHANGED.set(then);
++}
++
++fn channel_of(method: &str, path: &str) -> Option<u64> {
++   if !method.eq_ignore_ascii_case("POST") {
++      return None;
++   }
++   let path = path.split('?').next()?.strip_suffix("/typing")?;
++   path.rsplit_once("/channels/")?.1.parse().ok()
++}
++
++pub fn asked(method: &str, path: &str, kept: bool) {
++   let Some(channel) = channel_of(method, path) else {
++      return;
++   };
++   let before = {
++      let mut known = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
++      if known.len() >= MOST {
++         known.clear();
++      }
++      known.insert(channel, kept)
++   };
++   if before != Some(kept)
++      && let Some(changed) = CHANGED.get()
++   {
++      changed();
++   }
++}
++
++pub fn is_seen(channel: u64) -> bool {
++   !crate::wasm::imports::watches_request(&format!("/channels/{channel}/typing"))
++      || KEPT
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .get(&channel)
++         .copied()
++         .unwrap_or(false)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn only_the_typing_request_names_a_channel() {
++      assert_eq!(channel_of("POST", "/api/v9/channels/42/typing"), Some(42));
++      assert_eq!(channel_of("post", "/channels/42/typing?a=b"), Some(42));
++      assert_eq!(channel_of("GET", "/channels/42/typing"), None);
++      assert_eq!(channel_of("POST", "/channels/42/messages"), None);
++      assert_eq!(channel_of("POST", "/channels/x/typing"), None);
++   }
++}
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 676b5afb..50737e0b 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -1284,6 +1284,7 @@ pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -
+ 
+ struct Watch {
+    id:       u64,
++   requests: bool,
+    session:  Weak<Session>,
+    tag:      u32,
+    writes:   bool,
+@@ -1317,6 +1318,7 @@ pub(crate) fn watch_every_page() -> Interceptor {
+    let mut watches = lock(&WATCHES);
+    watches.push(Watch {
+       id,
++      requests: true,
+       session: Weak::new(),
+       tag: 0,
+       writes: true,
+@@ -1405,6 +1407,7 @@ impl Guest {
+       let mut watches = lock(&WATCHES);
+       watches.push(Watch {
+          id,
++         requests,
+          session: self.session.clone(),
+          tag,
+          writes,
+@@ -1676,6 +1679,13 @@ fn adds_foreign(plugin: &Shared, before: &[u8], after: &str) -> bool {
+    plugin.permissions.added(&before, &after, |_| false).is_some()
+ }
+ 
++#[must_use]
++pub fn watches_request(path: &str) -> bool {
++   lock(&WATCHES)
++      .iter()
++      .any(|watch| watch.requests && watch.writes && endpoint::is(&watch.endpoint, path))
++}
++
+ /// Runs the wasm request interceptors among `matched` on a request the client
+ /// is about to send. An error is what waits for one that asked to be asked
+ /// again.
+@@ -1684,6 +1694,17 @@ pub fn intercept_request(
+    method: &str,
+    path: &str,
+    body: &[u8],
++) -> Result<RequestAction, Waiting> {
++   let action = ask_hooks(matched, method, path, body)?;
++   crate::typing::asked(method, path, !matches!(action, RequestAction::Drop));
++   Ok(action)
++}
++
++fn ask_hooks(
++   matched: &[u64],
++   method: &str,
++   path: &str,
++   body: &[u8],
+ ) -> Result<RequestAction, Waiting> {
+    use crate::wasm::bindings::exports::sunbird::plugin::discord_write_handler::RequestVerdict;
+    if crate::discord::private(path) {
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index da1c4e56..6316e2c8 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -130,6 +130,13 @@ pub static FIXED: &[&[Fixed]] = &[
+       ("COUNT", 0x110),
+       ("BURST", 0x114),
+    ]),
++   &all("typing line", "sigs/src/locate/typing_line.rs", [
++      ("PART", 0x20),
++      ("NAME", 0x18),
++      ("PERSON", 0x18),
++      ("LEN", 0x08),
++      ("ID", 0x10),
++   ]),
+    &all("waiting file", "sigs/src/locate/upload_tile.rs", [
+       ("RECORD", 0x58),
+       ("HANDLER", 0x40),
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 9ce87e34..c54fe443 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -87,6 +87,8 @@ pub mod gif_picker;
+ #[cfg(desktop_locators)]
+ pub mod gif_start;
+ #[cfg(desktop_locators)]
++pub mod typing_line;
++#[cfg(desktop_locators)]
+ pub mod header;
+ #[cfg(desktop_locators)]
+ pub mod hosted;
+@@ -1332,6 +1334,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "typing line",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let line = typing_line::typing_line(ix)?;
++         hookable(ix, line.typing)?;
++         Ok(format!("{line:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "role menus",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/typing_line.rs b/crates/sigs/src/locate/typing_line.rs
+new file mode 100644
+index 00000000..e5ae9b88
+--- /dev/null
++++ b/crates/sigs/src/locate/typing_line.rs
+@@ -0,0 +1,251 @@
++use std::collections::BTreeSet;
++
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   mosaic::insns,
++   voice_panel,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++};
++
++const TEXT: &[u8] = b"typing-users-text";
++const ROW: &[u8] = b"chat-typing-fade";
++const SELECTOR: &[u8] = b"libdiscord_api::selectors::typing::ChannelTypers";
++
++pub const PART: usize = 0x20;
++pub const NAME: usize = 0x18;
++pub const PERSON: usize = 0x18;
++pub const LEN: usize = 8;
++pub const ID: usize = 0x10;
++pub const NOBODY: u64 = 2;
++
++const DEPTH: usize = 3;
++const FIRST: usize = 8;
++
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct TypingLine {
++   pub typing:  usize,
++   pub channel: usize,
++   pub named:   usize,
++   pub texts:   Vec<usize>,
++   pub typers:  Typers,
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub struct Typers {
++   pub site: usize,
++   pub all:  usize,
++   pub user: [usize; 2],
++}
++
++fn field(insn: &Instruction, operand: u32) -> Option<(Register, usize)> {
++   (insn.op_kind(operand) == OpKind::Memory
++      && !insn.is_ip_rel_memory_operand()
++      && insn.memory_index() == Register::None
++      && !matches!(insn.memory_base(), Register::RBP | Register::RSP))
++   .then(|| {
++      Some((
++         insn.memory_base(),
++         usize::try_from(insn.memory_displacement64()).ok()?,
++      ))
++   })?
++}
++
++fn loads(insn: &Instruction) -> Option<(Register, Register, usize)> {
++   let (base, at) = field(insn, 1)?;
++   (insn.mnemonic() == Mnemonic::Mov && insn.op0_register().is_gpr64())
++      .then(|| (insn.op0_register(), base, at))
++}
++
++fn is_immediate(insn: &Instruction, mnemonic: Mnemonic, register: Register, value: u64) -> bool {
++   insn.mnemonic() == mnemonic
++      && insn.op0_register().full_register() == register.full_register()
++      && insn.op_count() == 2
++      && insn.op1_kind() != OpKind::Register
++      && insn.op1_kind() != OpKind::Memory
++      && insn.immediate(1) == value
++}
++
++fn takes_parts(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   let body = insns(ix, func);
++   let counts = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Shl
++         && insn.op0_register() == Register::RSI
++         && insn.op1_kind() == OpKind::Immediate8
++         && 1 << insn.immediate8() == PART
++   });
++   let steps = body
++      .iter()
++      .any(|insn| is_immediate(insn, Mnemonic::Add, Register::RDI, PART as u64));
++   let asks = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Movzx
++         && insn.memory_size().size() == 1
++         && field(insn, 1) == Some((Register::RDI, NAME))
++   });
++   counts && steps && asks
++}
++
++fn is_under(func: &Func<'_>, row: usize, depth: usize) -> bool {
++   func.start == row
++      || depth > 0
++         && func
++            .callers()
++            .iter()
++            .any(|caller| is_under(caller, row, depth - 1))
++}
++
++fn option(body: &[Instruction], from: Register) -> Option<usize> {
++   let (at, (tag, _, offset)) = body
++      .iter()
++      .enumerate()
++      .filter_map(|(at, insn)| Some((at, loads(insn)?)))
++      .find(|&(_, (_, base, _))| base == from)?;
++   let asked = body[at + 1..]
++      .iter()
++      .take(FIRST)
++      .any(|insn| is_immediate(insn, Mnemonic::Cmp, tag, NOBODY));
++   asked.then_some(offset)
++}
++
++pub fn typing_line(ix: &Index<'_>) -> Found<TypingLine> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the typing line is only known on Windows".to_owned());
++   }
++   let row = ix.literal(ROW).one("typing row")?;
++   let lines = ix.literal(TEXT);
++   if lines.is_empty() || !lines.iter().all(|line| is_under(line, row.start, DEPTH)) {
++      return Err("the typing row does not draw every line of who is typing".to_owned());
++   }
++   let mut texts = Vec::new();
++   for line in lines.iter() {
++      let calls = voice_panel::calls(ix, voice_panel::name_load(ix, line, TEXT)?)?;
++      let text = calls
++         .iter()
++         .filter(|call| {
++            ix.func(call.target)
++               .is_ok_and(|func| takes_parts(ix, &func))
++         })
++         .map(|call| call.at)
++         .collect::<Vec<_>>();
++      texts.push(crate::one("text of a typing line", &text)?);
++   }
++
++   let body = insns(ix, &row);
++   let own = option(&body, Register::RDX).ok_or("the typing row knows no channel")?;
++   let channel = own
++      .checked_sub(8)
++      .ok_or("the typing row starts with a server")?;
++   let typing = row
++      .calls_at()
++      .into_iter()
++      .take(FIRST)
++      .filter_map(|(_, callee)| ix.func(callee).ok())
++      .filter(|callee| {
++         let body = insns(ix, callee);
++         option(&body, Register::RDX) == Some(own)
++            && [channel, own + 8].iter().all(|&at| {
++               body
++                  .iter()
++                  .any(|insn| loads(insn).is_some_and(|(_, _, from)| from == at))
++            })
++      })
++      .map(|callee| callee.start)
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .collect::<Vec<_>>();
++   Ok(TypingLine {
++      typing: crate::one("who the typing row names", &typing)?,
++      channel,
++      named: named(&body)?,
++      texts,
++      typers: typers(ix)?,
++   })
++}
++
++fn named(body: &[Instruction]) -> Found<usize> {
++   let lists = body
++      .windows(4)
++      .filter_map(|insns| {
++         let [first, count, thrice, end] = insns else {
++            return None;
++         };
++         let (list, base, at) = loads(first)?;
++         let (length, from, len) = loads(count)?;
++         let scaled = |insn: &Instruction, to, base, index, scale| {
++            insn.mnemonic() == Mnemonic::Lea
++               && insn.op0_register() == to
++               && insn.memory_base() == base
++               && insn.memory_index() == index
++               && insn.memory_index_scale() == scale
++               && insn.memory_displacement64() == 0
++         };
++         (list == Register::RDX
++            && from == base
++            && len == at + LEN
++            && scaled(thrice, length, length, length, 2)
++            && scaled(end, Register::R8, list, length, 8))
++         .then_some(at)
++      })
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .collect::<Vec<_>>();
++   crate::one("list of who the typing row names", &lists)
++}
++
++fn typers(ix: &Index<'_>) -> Found<Typers> {
++   let width = ix.image.pointer_width;
++   let steps = ix
++      .literal(SELECTOR)
++      .iter()
++      .flat_map(Func::calls)
++      .filter_map(|callee| ix.func(callee).ok())
++      .flat_map(|callee| callee.loads())
++      .flat_map(|vtable| (3..5).filter_map(move |slot| ix.image.read_usize(vtable + slot * width)))
++      .filter_map(|entry| ix.func(entry).ok())
++      .flat_map(|entry| entry.calls())
++      .collect::<BTreeSet<_>>();
++   let leaves_out = |callee: usize| {
++      let func = ix.func(callee).ok()?;
++      let body = insns(ix, &func);
++      let store = option(&body, Register::RDX)?;
++      let user = body
++         .iter()
++         .filter_map(loads)
++         .map(|(_, _, at)| at)
++         .find(|&at| at > store && at <= store + 0x40)?;
++      let calls = func.calls();
++      Some((*calls.first()?, [store, user], calls.len()))
++   };
++   let mut found = Vec::new();
++   for step in steps {
++      let Ok(func) = ix.func(step) else {
++         continue;
++      };
++      let asks = func
++         .calls_at()
++         .into_iter()
++         .filter_map(|(site, callee)| Some((site, leaves_out(callee)?)))
++         .collect::<Vec<_>>();
++      let [(_, (all, user, 1)), (site, (same, own, 2))] = asks[..] else {
++         continue;
++      };
++      if all == same && user == own {
++         found.push(Typers { site, all, user });
++      }
++   }
++   crate::only(found, "selectors of who is typing")
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index e06707c3..064274db 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -916,6 +916,10 @@ pub static REACTION_PILL: Locator<locate::reaction_pill::ReactionPill> =
+    Locator::new("reaction_pill::reaction_pill", |ix| {
+       locate::reaction_pill::reaction_pill(ix)
+    });
++pub static TYPING_LINE: Locator<locate::typing_line::TypingLine> =
++   Locator::new("typing_line::typing_line", |ix| {
++      locate::typing_line::typing_line(ix)
++   });
+ pub static ROLE_MENUS: Locator<[usize; 2]> = Locator::new("names::role_menus", |ix| {
+    locate::names::role_menus(ix, MESSAGE_CONTEXT_MENU.get(ix)?.layout.size)
+ });
+@@ -1044,6 +1048,7 @@ static ALL: &[&dyn Prefetch] = &[
+    &LINK_PIECE,
+    #[cfg(windows)]
+    &REACTION_PILL,
++   &TYPING_LINE,
+    #[cfg(windows)]
+    &RELATIVE_TIME,
+    #[cfg(windows)]

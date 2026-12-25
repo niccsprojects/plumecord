@@ -561,17 +561,7 @@ fn execute(root: &Path, base: &str, kind: &Kind) -> Result<(), XtaskError> {
                 Ok(())
             })
         }
-        Kind::Linux(steps) => {
-            let mut command = Command::new("powershell");
-            command
-                .current_dir(root)
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(root.join("tools/linux-check/run.ps1"));
-            if let Some(steps) = steps {
-                command.arg("-Steps").arg(steps);
-            }
-            run(&mut command)
-        }
+        Kind::Linux(steps) => module::linux_check(root, steps.as_deref()),
     }
 }
 

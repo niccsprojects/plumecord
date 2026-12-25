@@ -18,7 +18,7 @@ use crate::sunbird::plugin::ui::{
     Action, Decorator, Piece, Rendered, current_place, decorate, toast,
 };
 use crate::{
-    Hook, ToJson, Toggle, drawn_row, history, host, in_hover_bar, is_on, items, message_row,
+    Hook, ToJson, Toggle, dms, drawn_row, history, host, in_hover_bar, is_on, items, message_row,
     say_once, watch,
 };
 use sunbird_sdk::{Decoration, Event};
@@ -47,6 +47,7 @@ pub struct Hooks {
     _place: Option<Switch>,
     _bar: Vec<Switch>,
     note: Option<Decorator>,
+    _dms: Option<dms::Hooks>,
 }
 
 struct Lists {
@@ -124,7 +125,7 @@ fn save(key: &str, hidden: &Hidden) {
     }
 }
 
-fn keeps() -> bool {
+pub fn keeps() -> bool {
     matches!(get(KEEP), Value::Switch(true))
 }
 
@@ -138,6 +139,7 @@ fn save_messages(user: u64, hidden: &Hidden) {
 
 pub fn keep_changed() {
     lists(|user, lists| save_messages(user, &lists.messages));
+    dms::save();
 }
 
 pub fn hides_message(id: u64) -> bool {
@@ -173,7 +175,7 @@ pub fn settings() -> Vec<Spec> {
         },
         Spec {
             key: KEEP.to_owned(),
-            title: "Keep messages hidden after a restart".to_owned(),
+            title: "Keep messages and DMs hidden after a restart".to_owned(),
             description: Some("Otherwise they show again once Discord restarts".to_owned()),
             kind: Kind::Switch(SwitchSpec {
                 default: false,
@@ -184,6 +186,15 @@ pub fn settings() -> Vec<Spec> {
             key: SHOW_HIDDEN.to_owned(),
             title: "Show hidden messages".to_owned(),
             description: Some("Brings back every message you hid with this account".to_owned()),
+            kind: Kind::Button(None),
+        },
+        Spec {
+            key: dms::SHOW_HIDDEN.to_owned(),
+            title: "Show or hide hidden DMs".to_owned(),
+            description: Some(
+                "Until you press again. Unhide DM in the menu of a DM brings it back for good"
+                    .to_owned(),
+            ),
             kind: Kind::Button(None),
         },
     ]
@@ -224,6 +235,7 @@ pub fn message_hooks() -> Result<Hooks, String> {
         .ok(),
         _bar: Vec::new(),
         note: None,
+        _dms: dms::hooks(),
     };
     add_button();
     Ok(hooks)
@@ -263,6 +275,7 @@ pub fn media_hooks() -> Result<Hooks, String> {
             );
         })
         .ok(),
+        _dms: None,
     };
     if STARTED.get() {
         for (spot, kept) in kept_media() {
