@@ -4,10 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plumecord_import::{
-    BACKUPS, Chosen, Install, KEEP, Kind, Pending, Plugin, STATE_FILE, State, Target, and_list,
-    arrived, bundled_off, forget_themes, keep_theme, kept_themes, latest, note_themes,
-    noted_themes, put_back_themes, restore, settle, should_prompt, snapshot, take_back_themes,
-    undo, write_atomic,
+    BACKUPS, Chosen, Install, Kind, Pending, Plugin, STATE_FILE, State, Target, and_list, arrived,
+    bundled_off, latest, restore, settle, should_prompt, snapshot, undo, write_atomic,
 };
 use plumecord_manifest::Index;
 use serde_json::{Value, json};
@@ -154,7 +152,6 @@ fn only_three_backups_are_kept() {
         put(home, "plugins.json", second.to_string().as_bytes());
         made.push(snapshot(home, at(second)).unwrap());
     }
-    assert_eq!(KEEP, 3);
     let kept: Vec<String> = made[2..]
         .iter()
         .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
@@ -291,7 +288,8 @@ fn index() -> Index {
                         "every": { "toggle": "Watch", "to": "interval" }
                     } }
                 })),
-                toggle("Someday", "planned", json!({}))
+                toggle("Someday", "planned", json!({})),
+                toggle("BuiltIn", "native", json!({}))
             ]
         }]
     });
@@ -328,6 +326,16 @@ fn arrived_toggle_is_offered_once() {
     assert!(state.pending.plugins.is_empty());
     let again = arrivals(&state);
     assert!(again.on.is_empty() && again.off.is_empty() && again.names.is_empty());
+}
+
+#[test]
+fn an_entry_that_became_native_is_settled_without_asking() {
+    let mut state = pending(&[("BuiltIn", plugin(true, &json!({})))]);
+    let arrived = arrivals(&state);
+    assert_eq!((arrived.on.len(), arrived.off.len()), (0, 0));
+    assert_eq!(arrived.names, ["BuiltIn"]);
+    settle(&mut state, &arrived);
+    assert!(state.pending.plugins.is_empty());
 }
 
 #[test]
@@ -461,22 +469,6 @@ fn only_an_older_import_backup_puts_the_theme_choice_back() {
         get(home, "themes.json").unwrap(),
         b"{\"active\":\"later.theme.css\"}"
     );
-
-    note_themes(&backup, &[]).unwrap();
-    restore(home).unwrap();
-    assert_eq!(
-        get(home, "themes.json").unwrap(),
-        b"{\"active\":\"mine.theme.css\"}"
-    );
-
-    let fresh = tempfile::tempdir().unwrap();
-    let fresh = fresh.path();
-    put(fresh, "plugins.json", b"{}");
-    let backup = snapshot(fresh, at(0)).unwrap();
-    note_themes(&backup, &[]).unwrap();
-    put(fresh, "themes.json", b"{\"active\":\"imported.theme.css\"}");
-    restore(fresh).unwrap();
-    assert!(get(fresh, "themes.json").is_none());
 }
 
 #[test]

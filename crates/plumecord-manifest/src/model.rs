@@ -46,6 +46,7 @@ pub struct Module {
     pub summary: String,
     pub tier: Tier,
     pub version: Version,
+    #[serde(default)]
     pub authors: Vec<String>,
     #[serde(default)]
     pub grants: BTreeSet<Grant>,
@@ -56,6 +57,12 @@ pub struct Module {
 }
 
 impl Module {
+    pub fn switches(&self) -> impl Iterator<Item = &Toggle> {
+        self.toggles
+            .iter()
+            .filter(|toggle| toggle.status == Status::Shipped && toggle.backend == Backend::Module)
+    }
+
     #[must_use]
     pub fn shows_setting(&self, toggle: &Toggle, setting: &str) -> bool {
         toggle.backend != Backend::Module
@@ -75,11 +82,7 @@ impl Module {
 
     #[must_use]
     pub fn unclaimed<'a>(&self, settings: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-        let shipped = self
-            .toggles
-            .iter()
-            .filter(|toggle| toggle.status == Status::Shipped && toggle.backend == Backend::Module)
-            .collect::<Vec<_>>();
+        let shipped = self.switches().collect::<Vec<_>>();
         if shipped.len() < 2 {
             return Vec::new();
         }
@@ -93,9 +96,7 @@ impl Module {
     #[must_use]
     pub fn component_grants(&self) -> BTreeSet<Grant> {
         let shipped = self
-            .toggles
-            .iter()
-            .filter(|toggle| toggle.status == Status::Shipped && toggle.backend == Backend::Module)
+            .switches()
             .map(|toggle| toggle.grants.as_ref())
             .collect::<Option<Vec<_>>>();
         match shipped {
@@ -171,10 +172,12 @@ impl Risk {
 pub struct Toggle {
     pub id: ToggleId,
     pub title: String,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub shows: String,
     pub risk: BTreeSet<Risk>,
+    #[serde(default)]
     pub default: bool,
     #[serde(default)]
     pub paid_unlock: bool,

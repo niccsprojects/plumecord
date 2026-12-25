@@ -4,10 +4,10 @@ use plumecord_sdk::Unavailable;
 
 use crate::sunbird::plugin::entities::Message;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Choice as Pick, Kind, Select, Spec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{Action, insert_composer, toast};
-use crate::{Hook, Toggle, actions, in_hover_bar, is_on, message_row};
+use crate::{Hook, Toggle, actions, fields, in_hover_bar, is_on, message_row};
 
 const PING: &str = "shouldMention";
 const NO_PING: &str = "off";
@@ -18,23 +18,16 @@ thread_local! {
 }
 
 pub fn settings() -> Vec<Spec> {
-    let pick = |value: &str, label: &str| Pick {
-        value: value.to_owned(),
-        label: label.to_owned(),
-    };
-    vec![Spec {
-        key: PING.to_owned(),
-        title: "Ping when replying".to_owned(),
-        description: Some("For replies you start with Ctrl and the arrow keys".to_owned()),
-        kind: Kind::Select(Select {
-            options: vec![
-                pick("default", "As Discord does"),
-                pick(ALWAYS, "Always"),
-                pick(NO_PING, "Never"),
-            ],
-            default: "default".to_owned(),
-        }),
-    }]
+    vec![fields::select(
+        PING,
+        "Ping when replying",
+        "For replies you start with Ctrl and the arrow keys",
+        &[
+            ("default", "As Discord does"),
+            (ALWAYS, "Always"),
+            (NO_PING, "Never"),
+        ],
+    )]
 }
 
 pub fn all_buttons() -> Result<Switch, Unavailable> {

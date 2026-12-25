@@ -39,7 +39,7 @@ const MAX_DIM: u8 = 90;
 const MAX_ENTRY: usize = 52 << 20;
 const MAX_SCANS: usize = 32;
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+pub(crate) const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG: &[u8] = b"\xff\xd8\xff";
 const GIF87: &[u8] = b"GIF87a";
 const GIF89: &[u8] = b"GIF89a";
@@ -468,11 +468,7 @@ fn prepare_rgb(
     let mut rgb = resized(&pixels, channels, (width, height), (out_w, out_h));
     drop(pixels);
     let radius = blur_radius(blur, target, (out_w, out_h));
-    if radius > 0 {
-        for _ in 0..3 {
-            box_blur(&mut rgb, out_w as usize, out_h as usize, radius);
-        }
-    }
+    box_blur(&mut rgb, out_w as usize, out_h as usize, radius);
     Ok(Rgb {
         width: out_w,
         height: out_h,
@@ -480,7 +476,7 @@ fn prepare_rgb(
     })
 }
 
-fn png_header(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn png_header(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.get(8..16)? != b"\0\0\0\x0dIHDR" {
         return None;
     }
@@ -583,13 +579,7 @@ fn decode_png(bytes: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, usize),
     let out = reader
         .next_frame(&mut pixels)
         .map_err(|_| ImageError::Damaged)?;
-    let channels = match out.color_type {
-        ColorType::Grayscale => 1,
-        ColorType::GrayscaleAlpha => 2,
-        ColorType::Rgb => 3,
-        ColorType::Rgba => 4,
-        ColorType::Indexed => return Err(ImageError::Damaged),
-    };
+    let channels = out.color_type.samples();
     if (out.width, out.height) != (width, height)
         || out.bit_depth != BitDepth::Eight
         || out.line_size != width as usize * channels
@@ -806,12 +796,17 @@ pub fn shrink(src: &[u8], channels: usize, image: (u32, u32), out: (u32, u32)) -
 }
 
 pub(crate) fn box_blur(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
-    let mut line = Vec::new();
-    for y in 0..height {
-        blur_line(pixels, &mut line, y * width * 3, 3, width, radius);
+    if radius == 0 {
+        return;
     }
-    for x in 0..width {
-        blur_line(pixels, &mut line, x * 3, width * 3, height, radius);
+    let mut line = Vec::new();
+    for _ in 0..3 {
+        for y in 0..height {
+            blur_line(pixels, &mut line, y * width * 3, 3, width, radius);
+        }
+        for x in 0..width {
+            blur_line(pixels, &mut line, x * 3, width * 3, height, radius);
+        }
     }
 }
 
@@ -938,19 +933,34 @@ fn strip_of(bytes: &[u8]) -> Option<Strip> {
     (fits && (2..=MAX_FRAMES).contains(&count)).then_some(strip)
 }
 
-fn seal(rgb: &Rgb, strip: Option<&Strip>) -> Result<Vec<u8>, ImageError> {
+pub(crate) fn rgb_png(
+    pixels: &[u8],
+    (width, height): (u32, u32),
+    compression: Compression,
+) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, rgb.width, rgb.height);
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
     encoder.set_color(ColorType::Rgb);
     encoder.set_depth(BitDepth::Eight);
-    encoder.set_compression(Compression::Fast);
-    encoder
-        .write_header()
-        .and_then(|mut writer| {
-            writer.write_image_data(&rgb.pixels)?;
-            writer.finish()
-        })
-        .map_err(|_| ImageError::Damaged)?;
+    encoder.set_compression(compression);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(pixels).ok()?;
+    writer.finish().ok()?;
+    Some(bytes)
+}
+
+fn tail(body: &[u8]) -> Result<Vec<u8>, ImageError> {
+    let mut data = vec![SEAL_FORMAT];
+    data.extend_from_slice(&Sha256::digest(body));
+    let mut tail = Vec::with_capacity(SEAL_LEN + IEND.len());
+    chunk(&mut tail, *SEAL, &data)?;
+    tail.extend_from_slice(IEND);
+    Ok(tail)
+}
+
+fn seal(rgb: &Rgb, strip: Option<&Strip>) -> Result<Vec<u8>, ImageError> {
+    let mut bytes = rgb_png(&rgb.pixels, (rgb.width, rgb.height), Compression::Fast)
+        .ok_or(ImageError::Damaged)?;
     if !bytes.ends_with(IEND) {
         return Err(ImageError::Damaged);
     }
@@ -962,16 +972,8 @@ fn seal(rgb: &Rgb, strip: Option<&Strip>) -> Result<Vec<u8>, ImageError> {
             &strip_data(strip).ok_or(ImageError::TooLarge)?,
         )?;
     }
-    let mut data = vec![SEAL_FORMAT];
-    data.extend_from_slice(&Sha256::digest(&bytes));
-    bytes.extend_from_slice(&u32::try_from(SEAL_DATA).unwrap_or(0).to_be_bytes());
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(SEAL);
-    crc.update(&data);
-    bytes.extend_from_slice(SEAL);
-    bytes.extend_from_slice(&data);
-    bytes.extend_from_slice(&crc.finalize().to_be_bytes());
-    bytes.extend_from_slice(IEND);
+    let tail = tail(&bytes)?;
+    bytes.extend(tail);
     Ok(bytes)
 }
 
@@ -979,18 +981,8 @@ fn sealed(bytes: &[u8]) -> bool {
     let Some(body_len) = bytes.len().checked_sub(SEAL_LEN + IEND.len()) else {
         return false;
     };
-    let (body, tail) = bytes.split_at(body_len);
-    let (chunk, end) = tail.split_at(SEAL_LEN);
-    let data = &chunk[8..8 + SEAL_DATA];
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(SEAL);
-    crc.update(data);
-    end == IEND
-        && chunk[..4] == u32::try_from(SEAL_DATA).unwrap_or(0).to_be_bytes()
-        && chunk[4..8] == SEAL[..]
-        && chunk[8 + SEAL_DATA..] == crc.finalize().to_be_bytes()
-        && data[0] == SEAL_FORMAT
-        && data[1..] == Sha256::digest(body)[..]
+    let (body, end) = bytes.split_at(body_len);
+    tail(body).is_ok_and(|tail| tail == end)
         && sniff(body) == Some(Kind::Png)
         && png_header(body).is_some_and(|(w, h)| {
             (1..=SHEET_SIDE).contains(&w)

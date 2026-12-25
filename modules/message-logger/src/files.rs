@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
+use crate::json::items;
 use crate::rules::{
     AT_MOST, Caps, Read, Size, copied, discord_file, instant, keep, plain_name, sane, told,
     written_at,
@@ -71,7 +72,7 @@ async fn asked(key: &str, json: &str) -> Option<Json> {
     (answer.kind() == Kind::Object).then_some(answer)
 }
 
-fn account() -> Option<u64> {
+pub fn account() -> Option<u64> {
     let account = current_user();
     if account.is_none() {
         toast("Couldn't tell which account is signed in");
@@ -277,7 +278,7 @@ fn foreign_row(item: &Json, message: &Json) -> Option<SavedRow> {
     Some(SavedRow {
         id,
         content: text("content").unwrap_or_default(),
-        attachments: list(message, "attachments")
+        attachments: items(message, "attachments")
             .iter()
             .filter_map(|file| {
                 Some(AttachmentData {
@@ -286,7 +287,7 @@ fn foreign_row(item: &Json, message: &Json) -> Option<SavedRow> {
                 })
             })
             .collect(),
-        changes: list(message, "editHistory")
+        changes: items(message, "editHistory")
             .iter()
             .filter_map(|edit| {
                 Some(Change {
@@ -312,10 +313,6 @@ fn foreign_row(item: &Json, message: &Json) -> Option<SavedRow> {
         message: Some(message.to_text()),
         owner: None,
     })
-}
-
-fn list(value: &Json, key: &str) -> Vec<Json> {
-    value.get(key).map_or_default(|list| list.items())
 }
 
 fn number(value: &Json, keys: &[&str]) -> Option<u64> {
@@ -377,12 +374,12 @@ fn snapshot(message: &Json, answers: bool) -> Option<String> {
     }
     let content = string(message, &["content"]).unwrap_or_default();
     out.text("content", clipped(&content));
-    let files = list(message, "attachments");
+    let files = items(message, "attachments");
     out.put(
         "attachments",
         &joined(files.iter().take(AT_MOST).filter_map(file)),
     );
-    let mentions = list(message, "mentions");
+    let mentions = items(message, "mentions");
     out.put(
         "mentions",
         &joined(mentions.iter().take(PEOPLE).filter_map(person)),

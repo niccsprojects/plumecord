@@ -2,22 +2,24 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use plumecord_sdk::is_discords;
+
+use crate::Hook;
 use crate::exports::sunbird::plugin::ui_handler::Event;
 use crate::files::{
-    ENTRIES, Folder, Listing, Name, Opens, ZIP_CAP, ZipError, file_name, folders, is_discords,
-    is_zip, opening, opens, size_text, title, unpacked, zip_entries,
+    ENTRIES, Folder, Listing, Name, Opens, ZIP_CAP, ZipError, file_name, folders, is_zip, opening,
+    opens, size_text, title, unpacked, zip_entries,
 };
+use crate::host::say_once;
 use crate::sunbird::plugin::entities::Message;
 use crate::sunbird::plugin::http::{FetchError, Method, Request, fetch};
 use crate::sunbird::plugin::log::Level;
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize, Image, MessageAction,
-    Mounted, Node, Scroll, Space, Stack, Text, TextStyle, copy, mount, open_dialog, toast,
+    Align, Button, ButtonStyle, Component, Dialog, DialogSize, Image, Mounted, Node, Scroll, Space,
+    Stack, Text, TextStyle, copy, mount, open_dialog, toast,
 };
-use crate::{Hook, once};
 
-const LABEL: &str = "Preview ZIP";
 const LIMIT_HEADER: &str = "plumecord-limit";
 const TEXT_HEIGHT: u32 = 480;
 const PAGE: usize = 100;
@@ -74,19 +76,6 @@ thread_local! {
     static LINKS: RefCell<Links> = RefCell::new(Links::default());
     static LAST: RefCell<Option<Arc<Zip>>> = const { RefCell::new(None) };
     static OPENED: RefCell<Option<Opened>> = const { RefCell::new(None) };
-}
-
-pub fn row() -> MessageAction {
-    MessageAction {
-        row: Choice {
-            label: LABEL.to_owned(),
-            icon: Some(Icon::Mana("ChevronSmallDown".to_owned())),
-            danger: false,
-        },
-        priority: 0,
-        conditional: true,
-        children: Vec::new(),
-    }
 }
 
 fn attached(message: &Message) -> Option<Attached> {
@@ -167,14 +156,14 @@ pub async fn toggle(message: &Message) {
         return;
     }
     if unfold(id).is_none() {
-        once(Level::Warn, "zip preview: the card could not be unfolded");
+        say_once(Level::Warn, "zip preview: the card could not be unfolded");
         toast("The preview could not be opened");
         return;
     }
     let loaded = load(url).await;
     match &loaded {
-        Ok(_) => once(Level::Info, "zip preview: listed a zip"),
-        Err(refused) => once(Level::Info, &format!("zip preview: refused, {refused}")),
+        Ok(_) => say_once(Level::Info, "zip preview: listed a zip"),
+        Err(refused) => say_once(Level::Info, &format!("zip preview: refused, {refused}")),
     }
     PANELS.with_borrow_mut(|panels| {
         let Some(panel) = panels.get_mut(&id) else {

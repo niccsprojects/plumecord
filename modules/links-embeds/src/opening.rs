@@ -3,15 +3,13 @@ use std::cell::{Cell, RefCell};
 use crate::rules::{APPS, CUSTOM, ENGINES, color_switches, engine_id};
 use crate::sunbird::plugin::entities::Message;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{
-    Choice, Kind, Select, Spec, SwitchSpec, Value, get as setting,
-};
+use crate::sunbird::plugin::settings::{Kind, Spec, Value, get as setting};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
     Action, Choice as Row, MessageAction, add_message_action, open_url,
 };
-use crate::{Hook, Toggle, is_on};
+use crate::{Hook, Toggle, fields, is_on};
 
 const DOMAIN: &str = "domain";
 const FILE: &str = "file";
@@ -52,29 +50,15 @@ struct Engine {
     id: String,
 }
 
-fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
-    Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Switch(SwitchSpec {
-            default,
-            holds: None,
-        }),
-    }
-}
-
 pub fn settings() -> Vec<Spec> {
-    let choice = |value: &str, label: &str| Choice {
-        value: value.to_owned(),
-        label: label.to_owned(),
-    };
     let mut specs = APPS
         .iter()
         .zip(TITLES)
-        .map(|(app, title)| switch(app, title, &format!("Open {title} links in the app"), true))
+        .map(|(app, title)| {
+            fields::switch(app, title, &format!("Open {title} links in the app"), true)
+        })
         .collect::<Vec<_>>();
-    specs.push(switch(
+    specs.push(fields::switch(
         DOMAIN,
         "Websites",
         "Any website opens without asking, programs and .zip files still ask",
@@ -82,7 +66,7 @@ pub fn settings() -> Vec<Spec> {
     ));
     let programs = take(PROGRAMS_SWITCH).is_ok();
     PROGRAMS.set(programs);
-    specs.push(switch(
+    specs.push(fields::switch(
         FILE,
         "Programs too",
         if programs {
@@ -92,33 +76,28 @@ pub fn settings() -> Vec<Spec> {
         },
         false,
     ));
-    specs.push(Spec {
-        key: ENGINE.to_owned(),
-        title: "Search engine".to_owned(),
-        description: Some("Used by Search Text in the right-click menu".to_owned()),
-        kind: Kind::Select(Select {
-            options: [
-                choice(OFF, "Choose each time"),
-                choice(CUSTOM, "My own engine"),
-            ]
-            .into_iter()
-            .chain(ENGINES.iter().map(|engine| choice(engine, engine)))
-            .collect(),
-            default: OFF.to_owned(),
-        }),
-    });
-    specs.push(Spec {
-        key: ENGINE_NAME.to_owned(),
-        title: "Name of my own engine".to_owned(),
-        description: Some("When empty, the menu shows its website".to_owned()),
-        kind: Kind::Text(String::new()),
-    });
-    specs.push(Spec {
-        key: ENGINE_ADDRESS.to_owned(),
-        title: "Address of my own engine".to_owned(),
-        description: Some("Starts with https://. Your text goes to %s, or to the end".to_owned()),
-        kind: Kind::Text(String::new()),
-    });
+    let engines = [(OFF, "Choose each time"), (CUSTOM, "My own engine")]
+        .into_iter()
+        .chain(ENGINES.iter().map(|&engine| (engine, engine)))
+        .collect::<Vec<_>>();
+    specs.push(fields::select(
+        ENGINE,
+        "Search engine",
+        "Used by Search Text in the right-click menu",
+        &engines,
+    ));
+    specs.push(fields::text(
+        ENGINE_NAME,
+        "Name of my own engine",
+        "When empty, the menu shows its website",
+        "",
+    ));
+    specs.push(fields::text(
+        ENGINE_ADDRESS,
+        "Address of my own engine",
+        "Starts with https://. Your text goes to %s, or to the end",
+        "",
+    ));
     specs.push(Spec {
         key: PATTERNS.to_owned(),
         title: "Websites and colors".to_owned(),
@@ -127,13 +106,13 @@ pub fn settings() -> Vec<Spec> {
         ),
         kind: Kind::Multiline(String::new()),
     });
-    specs.push(switch(
+    specs.push(fields::switch(
         BOLD,
         "Bold links",
         "Links with a color are bold too",
         false,
     ));
-    specs.push(switch(
+    specs.push(fields::switch(
         EVERYWHERE,
         "Embeds and named links",
         "Links in embeds and links behind other text get their color too",
@@ -142,19 +121,12 @@ pub fn settings() -> Vec<Spec> {
     specs
 }
 
-fn is_set(key: &str) -> bool {
-    matches!(setting(key), Value::Switch(true))
-}
-
-fn text(key: &str) -> String {
-    match setting(key) {
-        Value::Text(text) => text,
-        _ => String::new(),
-    }
-}
-
 fn one_engine() -> Option<String> {
-    engine_id(&text(ENGINE), &text(ENGINE_ADDRESS), &text(ENGINE_NAME))
+    engine_id(
+        &fields::text_of(ENGINE),
+        &fields::text_of(ENGINE_ADDRESS),
+        &fields::text_of(ENGINE_NAME),
+    )
 }
 
 fn engines() -> Vec<Engine> {
@@ -162,8 +134,13 @@ fn engines() -> Vec<Engine> {
         label: (*engine).to_owned(),
         id: engine.to_ascii_lowercase(),
     });
-    let own = engine_id(CUSTOM, &text(ENGINE_ADDRESS), &text(ENGINE_NAME)).map(|id| {
-        let name = text(ENGINE_NAME).trim().to_owned();
+    let own = engine_id(
+        CUSTOM,
+        &fields::text_of(ENGINE_ADDRESS),
+        &fields::text_of(ENGINE_NAME),
+    )
+    .map(|id| {
+        let name = fields::text_of(ENGINE_NAME).trim().to_owned();
         let host = id.split('/').nth(2).unwrap_or_default().to_owned();
         Engine {
             label: if name.is_empty() { host } else { name },
@@ -262,7 +239,7 @@ pub fn wanted() -> Vec<String> {
     }
     if is_on(Toggle::AlwaysTrust) && !matches!(setting(DOMAIN), Value::Switch(false)) {
         wanted.push("skip-link-warning".to_owned());
-        if PROGRAMS.get() && is_set(FILE) {
+        if PROGRAMS.get() && fields::is_on(FILE) {
             wanted.push(PROGRAMS_SWITCH.to_owned());
         }
     }
@@ -273,13 +250,13 @@ pub fn wanted() -> Vec<String> {
         wanted.push("reply-timestamps".to_owned());
     }
     if is_on(Toggle::UrlHighlighter) {
-        let colors = color_switches(&text(PATTERNS));
+        let colors = color_switches(&fields::text_of(PATTERNS));
         if !colors.is_empty() {
             for (key, switch) in [
                 (BOLD, "link-colors-bold"),
                 (EVERYWHERE, "link-colors-everywhere"),
             ] {
-                if is_set(key) {
+                if fields::is_on(key) {
                     wanted.push(switch.to_owned());
                 }
             }

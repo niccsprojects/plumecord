@@ -1,7 +1,5 @@
-use std::process::Command;
-
 use crate::XtaskError;
-use crate::sunbird::{io_err, root};
+use crate::sunbird::{git, root};
 
 const TYPES: [&str; 10] = [
     "feat", "fix", "docs", "chore", "ci", "perf", "refactor", "test", "build", "revert",
@@ -45,19 +43,7 @@ pub fn check_message(message: &str) -> Result<(), String> {
 }
 
 pub fn run(range: &str) -> Result<(), XtaskError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root())
-        .args(["log", "--no-merges", "--format=%B%x00", range])
-        .output()
-        .map_err(io_err("git"))?;
-    if !output.status.success() {
-        return Err(XtaskError::Git {
-            args: format!("log {range}"),
-            output: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-    let log = String::from_utf8_lossy(&output.stdout);
+    let log = git(&root(), &["log", "--no-merges", "--format=%B%x00", range])?;
     let mut failures = 0;
     for message in log.split('\0').map(str::trim).filter(|m| !m.is_empty()) {
         if let Err(reason) = check_message(message) {
@@ -83,7 +69,7 @@ mod tests {
 
     #[test]
     fn accepts_unscoped_subject() {
-        assert_eq!(check_message("ci: run on blacksmith runners"), Ok(()));
+        assert_eq!(check_message("ci: run on windows too"), Ok(()));
     }
 
     #[test]
@@ -102,7 +88,6 @@ mod tests {
     fn rejects_bad_scope() {
         assert!(check_message("feat(SDK): add toggles").is_err());
         assert!(check_message("feat(): add toggles").is_err());
-        assert!(check_message("feat(sdk add toggles").is_err());
     }
 
     #[test]

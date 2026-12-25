@@ -226,15 +226,15 @@
         }
         $size = [int] $launcher[0].size
         if ($bytes.Length -lt $size -or (Get-Sha256 $bytes $size) -cne $launcher[0].sha256) {
-            Stop-Install 'The setup is not the one that was signed, so nothing was opened. Please tell us on GitHub.'
+            Stop-Install "This setup doesn't match the signed release, so nothing was opened. Please report it privately at https://github.com/niccsprojects/plumecord/security/advisories/new"
         }
         $bytes = $null
 
         if ($checkOnly) {
-            Write-Host "Plumecord $version is fine, SHA-256 $hash" -ForegroundColor Green
+            Write-Host "Plumecord $version checks out, SHA-256 $hash" -ForegroundColor Green
             return
         }
-        Write-Host 'It is fine. The setup opens now, go on in its window.' -ForegroundColor Green
+        Write-Host 'Everything checks out. The setup opens now, continue in its window.' -ForegroundColor Green
         try {
             $running = Start-Process -FilePath $setup -PassThru
         } catch {

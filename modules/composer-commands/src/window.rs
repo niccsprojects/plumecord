@@ -45,37 +45,32 @@ thread_local! {
     static SHOWN: RefCell<Option<List>> = const { RefCell::new(None) };
 }
 
+fn make(component: &Component) -> Result<Node, UiError> {
+    Node::create(Hook::Window.into(), component)
+}
+
 fn column(gap: Space) -> Result<Node, UiError> {
-    Node::create(
-        Hook::Window.into(),
-        &Component::Column(Stack {
-            gap,
-            align: Align::Stretch,
-            wrap: false,
-        }),
-    )
+    make(&Component::Column(Stack {
+        gap,
+        align: Align::Stretch,
+        wrap: false,
+    }))
 }
 
 fn row() -> Result<Node, UiError> {
-    Node::create(
-        Hook::Window.into(),
-        &Component::Row(Stack {
-            gap: Space::Sm,
-            align: Align::Center,
-            wrap: false,
-        }),
-    )
+    make(&Component::Row(Stack {
+        gap: Space::Sm,
+        align: Align::Center,
+        wrap: false,
+    }))
 }
 
 fn text(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, UiError> {
-    Node::create(
-        Hook::Window.into(),
-        &Component::Text(Text {
-            value: value.to_owned(),
-            style,
-            color,
-        }),
-    )
+    make(&Component::Text(Text {
+        value: value.to_owned(),
+        style,
+        color,
+    }))
 }
 
 fn labeled(label: &str, style: ButtonStyle, disabled: bool) -> Component {

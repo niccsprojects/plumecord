@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:25:31 +0100
+Subject: [PATCH] Refuse plugins whose name leads to the files of another
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime/src/lib.rs | 133 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 133 insertions(+)
+
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index d964b238..026f5235 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -208,6 +208,10 @@ pub enum Error {
+       "{name}: its code reaches more than the permissions you were shown, so it was not installed"
+    )]
+    PluginGrants { name: String },
++   #[error("{name}: you already have {known}, and names can't differ only in upper and lower case")]
++   PluginTwin { name: String, known: String },
++   #[error("{name}: rename the file, only letters, digits, - and _ work, and not names like con")]
++   PluginName { name: String },
+    #[error("{name}: this is TypeScript source, install its bundled .js")]
+    PluginTypeScript { name: String },
+    #[error("{name}: {error}")]
+@@ -682,6 +686,10 @@ fn consent_lock() -> std::sync::MutexGuard<'static, ()> {
+ }
+ 
+ pub(crate) fn approved(ledger: &Ledger, name: &str, bytes: &[u8]) -> bool {
++   if let Err(err) = check_name(name) {
++      log::warn!("{err}");
++      return false;
++   }
+    if is_bundled(name) {
+       ledger.replaces_bundled(name, bytes)
+    } else {
+@@ -1174,7 +1182,46 @@ pub fn stage_review(name: &str) -> Result<Pending, Error> {
+    stage(name.to_owned(), bytes, "your plugins folder")
+ }
+ 
++fn plain_name(name: &str) -> bool {
++   const LONGEST: usize = 100;
++   let device = ["con", "prn", "aux", "nul"]
++      .iter()
++      .any(|device| name.eq_ignore_ascii_case(device))
++      || matches!(name.as_bytes(), [port @ .., b'0'..=b'9']
++         if port.eq_ignore_ascii_case(b"com") || port.eq_ignore_ascii_case(b"lpt"));
++   (1..=LONGEST).contains(&name.len())
++      && name
++         .bytes()
++         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
++      && !device
++}
++
++fn check_twin<'known>(
++   name: &str,
++   mut known: impl Iterator<Item = &'known String>,
++) -> Result<(), Error> {
++   known
++      .find(|known| *known != name && known.eq_ignore_ascii_case(name))
++      .map_or(Ok(()), |known| {
++         Err(Error::PluginTwin {
++            name:  name.to_owned(),
++            known: known.clone(),
++         })
++      })
++}
++
++fn check_name(name: &str) -> Result<(), Error> {
++   if !plain_name(name) {
++      return Err(Error::PluginName {
++         name: name.to_owned(),
++      });
++   }
++   check_twin(name, BUNDLED.get().into_iter().flatten())
++}
++
+ pub(crate) fn stage(name: String, bytes: Vec<u8>, origin: &str) -> Result<Pending, Error> {
++   check_name(&name)?;
++   check_twin(&name, plugins().iter().map(|plugin| &plugin.name))?;
+    let reach = if bytes.starts_with(WASM_MAGIC) {
+       wasm::runnable(&name, &bytes).map_err(Error::Wasm)?;
+       component_reach(&name, &bytes)?
+@@ -1743,6 +1790,92 @@ pub(crate) mod tests {
+       assert!(files(state).is_empty());
+    }
+ 
++   #[test]
++   fn a_plugins_name_leads_to_its_own_files_only() {
++      for name in ["mine", "Mine_2", "a-b", "console", "com10", "com", "nul-2"] {
++         assert!(plain_name(name), "{name}");
++      }
++      let long = "a".repeat(101);
++      for name in [
++         "",
++         "shipped.",
++         "shipped ",
++         " shipped",
++         "shipped:stream",
++         "a/shipped",
++         "a\\shipped",
++         "..",
++         "SHIPPE~1",
++         "\u{17f}hipped",
++         "ship\u{200b}ped",
++         "ship\0ped",
++         "nul",
++         "CON",
++         "Com1",
++         "lpt0",
++         &long,
++      ] {
++         assert!(!plain_name(name), "{name:?}");
++         assert!(
++            matches!(
++               stage(name.to_owned(), marked("odd").into_bytes(), "test"),
++               Err(Error::PluginName { .. })
++            ),
++            "{name:?}"
++         );
++      }
++   }
++
++   #[test]
++   fn one_approved_before_the_check_does_not_run() {
++      let (_guard, state) = started();
++      for (name, kind) in [("Shipped", "js"), ("SHIPPED", "wasm"), ("shipped.", "js")] {
++         let bytes = if kind == "js" {
++            marked("old").into_bytes()
++         } else {
++            component()
++         };
++         let mut ledger = Ledger::default();
++         ledger.approve(&Candidate {
++            name,
++            bytes: &bytes,
++            grants: BTreeSet::new(),
++            origin: "before",
++            bundled: false,
++         });
++         assert!(!approved(&ledger, name, &bytes), "{name}");
++         if kind == "js" {
++            let file = state.plugins_dir().join(format!("{name}.js"));
++            std::fs::write(&file, &bytes).unwrap();
++            ledger.save(&state.consents_path()).unwrap();
++            boot(state, &[(SHIPPED, &marked("ours"))]);
++            assert!(!found(name).unwrap().state.approved(), "{name}");
++            assert!(mark(name).is_none(), "{name} never ran");
++            std::fs::remove_file(file).unwrap();
++         }
++      }
++   }
++
++   #[test]
++   fn a_name_in_other_letters_is_refused() {
++      let (_guard, state) = started();
++      boot(state, &[]);
++      let refused = |file: &str| {
++         match stage_install_file(file, marked("other").into_bytes()) {
++            Err(Error::PluginTwin { known, .. }) => Some(known),
++            _ => None,
++         }
++      };
++      assert_eq!(refused("Shipped.js").as_deref(), Some(SHIPPED));
++      assert_eq!(refused("mine.js"), None);
++      let mine = stage_install_file("mine.js", marked("mine").into_bytes()).unwrap();
++      confirm_install(mine).unwrap();
++      assert_eq!(refused("MINE.js").as_deref(), Some("mine"));
++      assert_eq!(refused("mine.js"), None, "its own update");
++      std::fs::write(state.plugins_dir().join("sHipped.js"), marked("dropped")).unwrap();
++      assert!(matches!(stage_review("sHipped"), Err(Error::PluginTwin { .. })));
++   }
++
+    #[test]
+    fn confirm_records_the_approval() {
+       let (_guard, state) = started();

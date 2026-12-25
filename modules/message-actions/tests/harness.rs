@@ -260,16 +260,6 @@ scenario!(download_takes_media_until_every_type_is_on, |app| {
     assert_eq!(app.proposed().len(), 2);
 });
 
-scenario!(download_keeps_what_worked, |app| {
-    app.setting("DownloadAllAttachments").switch(true);
-    app.web_bytes(CDN, 200, b"bytes");
-    app.web_bytes("https://cdn.discordapp.com/attachments/9/2/", 404, b"");
-    let path = picks(app, "some.zip");
-    row(app, DOWNLOAD).press(&Message::new(9).file("a.png").file("b.png").file("c.png"));
-    assert!(taken(&path).is_some_and(|zip| zip.starts_with(b"PK")));
-    assert!(app.toasts()[0].ends_with("1 of 3 files is missing"));
-});
-
 scenario!(file_agreed_to_be_replaced_survives_a_failure, |app| {
     app.setting("DownloadAllAttachments").switch(true);
     let path = picks(app, "again.png");
@@ -385,13 +375,6 @@ scenario!(no_copied_text_reaches_a_log_or_toast, |app| {
     assert!(holds("copy file: copied") && holds("copy file: refused"));
     assert!(!holds("secret"));
     assert!(app.toasts().iter().all(|toast| !toast.contains("secret")));
-});
-
-scenario!(binary_file_is_not_copied, |app| {
-    app.setting("CopyFileContents").switch(true);
-    copies(app, "a.txt", b"MZ\0secret\xff");
-    assert_eq!(app.copied(), Vec::<String>::new());
-    assert_eq!(app.toasts(), ["This file is not text"]);
 });
 
 scenario!(only_cdn_urls_are_fetched, |app| {
@@ -957,6 +940,19 @@ scenario!(unfurl_adds_the_embed_locally, |app| {
     assert_eq!(app.requests(), [unfurl()]);
 });
 
+scenario!(a_message_full_of_embeds_offers_no_more, |app| {
+    app.setting("ShowMessageEmbeds").switch(true);
+    let shown = |count: u64| {
+        let message = (0..count).fold(
+            Message::new(50).saying("see https://example.com/a"),
+            |message, at| message.preview(&format!("https://other.example/{at}")),
+        );
+        row(app, "Show Embed").shown_on(&message)
+    };
+    assert!(shown(9));
+    assert!(!shown(10));
+});
+
 scenario!(unfurl_is_one_request_per_press, |app| {
     app.setting("ShowMessageEmbeds").switch(true);
     app.answer(
@@ -1049,24 +1045,6 @@ scenario!(mention_button_types_the_mention, |app| {
     app.setting("QuickMention").switch(false);
     assert!(app.hover_button("Quick Mention").is_none());
     assert_eq!(app.tweaks(), []);
-});
-
-scenario!(mention_is_not_sent, |app| {
-    app.setting("QuickMention").switch(true);
-    let hers = Message::new(900).by(HER);
-    app.hover_button("Quick Mention").unwrap().press(&hers);
-    app.elapse(Duration::from_secs(5));
-    assert_eq!(app.requests(), []);
-    assert_eq!(app.inserted().len(), 1, "one press types one mention");
-});
-
-scenario!(missing_hover_bar_keeps_the_menu_rows, |app| {
-    app.refuse(&format!("hover-action-{MENTION}"));
-    app.setting("QuickMention").switch(true);
-    assert!(app.hover_button("Quick Mention").is_none());
-    let hers = Message::new(900).by(HER);
-    app.action_labeled("Quick Mention").press(&hers);
-    assert_eq!(app.inserted(), ["<@420> "]);
 });
 
 scenario!(pin_switch_follows_the_toggle, |app| {

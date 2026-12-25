@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use plumecord_manifest::{EXCLUDED, Index, build_index, parse};
+use plumecord_manifest::{Index, build_index, is_excluded, parse};
 use serde_json::Value;
 
 const MERGED: &str = "merged upstream into ";
@@ -65,7 +65,7 @@ fn every_map_plugin_has_a_home() {
         .flat_map(|module| strings(&module["plugins"], "name"))
         .chain(strings(&map["sunbirdUpgrades"], "vencordName"))
         .chain(merged)
-        .filter(|name| index.toggle_for_vencord(name).is_none() && !excluded(name))
+        .filter(|name| index.toggle_for_vencord(name).is_none() && !is_excluded(name))
         .collect();
     homeless.sort_unstable();
     homeless.dedup();

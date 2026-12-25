@@ -1,6 +1,6 @@
 # Credits
 
-Plumecord builds on other people's work. Each feature also shows its origin on its settings page.
+Most features in Plumecord started as someone else's plugin, and the engine under it is Sunbird. Thanks to everyone whose work is in here. Each feature also shows where it comes from on its settings page.
 
 ## Sunbird
 
@@ -66,7 +66,39 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | View raw | view-raw | cmdr-chara |
 | Voice indicator | voice-indicator | Renan Giuliasse, amaanq |
 
-Friend and server counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0. Translate's language lists and the player scripts of Better YouTube embeds and Quieter Spotify embeds are Vencord's, changed for Discord's native client. They are in `crates/plumecord-vencord` with their notice. Character counter finds its place the way Sunbird's character-counter by ganondorofu and komeniki does.
+### GPL-3.0 parts in these plugins
+
+These plugins also hold code translated to Rust, texts, lists or drawings of the plugins named here. Those parts are under GPL-3.0-or-later, also where a patch in `patches/sunbird` brings them in.
+
+| Feature | Plugin | Original | Authors |
+|---|---|---|---|
+| Block keywords | block-keywords | Equicord's BlockKeywords | catcraft, secp192k1 |
+| Call timer | call-timer | Vencord's CallTimer | Vendicated |
+| DeArrow | dearrow | Vencord's Dearrow | Vendicated |
+| Favorite any media | favorite-anything | Equicord's FavoriteAnything | Davri, nin0dev |
+| Game activity button | game-activity-toggle | Vencord's GameActivityToggle | Nuckyz, RuukuLada |
+| Member count | member-count | Vencord's MemberCount | Vendicated, Commandtechno, Apexo |
+| Message delay | message-latency | Vencord's MessageLatency | arHSM |
+| New server defaults | new-guild-settings | Equicord's NewGuildSettings | Glitchy, Nuckyz, carince, Mopi, GabiRP |
+| Hide blocked messages | no-blocked-messages | Equicord's NoBlockedMessages | rushii, Samu, jamesbt365, Elvyra, Etorix |
+| Reverse image search | reverse-image-search | Vencord's ReverseImageSearch | Vendicated, Nuckyz |
+| Send timestamps | send-timestamps | Vencord's SendTimestamps | Vendicated, GGTyler, Grzesiek11 |
+| Friend and server counts | server-list-indicators | Vencord's ServerListIndicators | Rini |
+| New login alerts | session-notifier | Vencord's BetterSessions | amia |
+| Show usernames | show-me-your-name | Vencord's ShowMeYourName | Rini, TheKodeToad, rae |
+| Timeout duration | show-timeout-duration | Valenced's ShowTimeoutDuration, Vencord's ShowTimeoutDuration | Palm, Vendicated, Sqaaakoi |
+| Silent messages | silent-message-toggle | Vencord's SilentMessageToggle | Nuckyz, CatNoir |
+| Silent typing | silent-typing | Equicord's SilentTyping | Vendicated, Rini, Im_Banana, Etorix |
+| Message click actions | taptap | Equicord's MessageClickActions | Vendicated, keircn, ZcraftElite, omaw |
+| Text replace | text-replace | Equicord's TextReplace | AutumnVN, TheKodeToad, Etorix, Ape, rot |
+| Translate | translate | Vencord's Translate | Vendicated, AshtonMemer, koish1 |
+| Typing in channel list | typing-indicator | Vencord's TypingIndicator | Nuckyz, fawn, Sqaaakoi |
+| Show or hide embeds | unsuppress-embeds | Vencord's UnsuppressEmbeds | rad, HypedDomi |
+| View icons | view-icons | Vencord's ViewIcons | Vendicated, TheKodeToad, Nuckyz, verticalsync |
+| View raw | view-raw | Vencord's ViewRaw | King Fish, Vendicated, rad, lillith |
+| Voice indicator | voice-indicator | Vencord's UserVoiceShow | Nuckyz, LordElias |
+
+Translate's language lists and the player scripts of Better YouTube embeds and Quieter Spotify embeds are Vencord's too, changed for Discord's native client. They are in `crates/plumecord-vencord` with their notice. No reply pings follows Vencord's NoReplyMention by DustyAngel47, rae, pylix and outfoxxed. Character counter finds its place the way Sunbird's character-counter by ganondorofu and komeniki does.
 
 ## Vencord
 

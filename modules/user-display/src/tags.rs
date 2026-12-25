@@ -1,18 +1,22 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
+use crate::fields::{self, switch};
+use crate::host::hold;
+use crate::json::{flag, items, unsigned};
+use crate::platforms::{PROFILE_NAME, listed_members};
+use crate::sunbird::plugin::gateway::{Payload, Subscription};
 use crate::sunbird::plugin::host::defer;
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{
     Decorator, Glyph, GlyphArt, Piece, Rendered, current_place, decorate,
 };
 use crate::tag_rules::{Overwrite, Server, Tag, earned};
-use crate::{Hook, Toggle, is_on};
+use crate::{Hook, ToJson as _, Toggle, follow, is_on};
 use sunbird_sdk::Decoration;
 
 const NO_BOTS: &str = "dontShowForBots";
@@ -20,7 +24,6 @@ const NO_APP: &str = "dontShowBotTag";
 const FOLLOWED: &str = "showWebhookTagFully";
 const SAY_BOT: &str = "noAppsAllowed";
 const AS_TAG: &str = "sunbird:tag";
-const PROFILE_NAME: &str = "profile-name";
 const CLYDE: u64 = 1;
 const NOBODY: &str = "0000";
 const PLAIN_MESSAGE: u64 = 0;
@@ -80,11 +83,11 @@ const fn keys(tag: Tag) -> Keys {
 
 const fn who(tag: Tag) -> &'static str {
     match tag {
-        Tag::Webhook => "Messages sent by webhooks",
+        Tag::Webhook => "Sent by a webhook",
         Tag::Owner => "Owns the server",
         Tag::Admin => "Has the Administrator permission",
         Tag::Staff => "Can manage the server, channels or roles",
-        Tag::Mod => "Can manage messages or kick and ban people",
+        Tag::Mod => "Can manage messages, kick or ban people",
         Tag::VoiceMod => "Can move, mute or deafen people in voice",
         Tag::ChatMod => "Can time people out",
     }
@@ -320,7 +323,9 @@ impl State {
         let id = unsigned(&user, "id")?;
         let known = self.people.get(&(guild, id)).map(|known| known.bot);
         let whole = user.get("username").is_some();
-        let bot = (whole || is_bot(&user)).then(|| is_bot(&user)).or(known)?;
+        let bot = (whole || flag(&user, "bot"))
+            .then(|| flag(&user, "bot"))
+            .or(known)?;
         let person = Person {
             roles: ids(&roles),
             bot,
@@ -402,20 +407,8 @@ impl State {
     }
 }
 
-fn unsigned(json: &Json, key: &str) -> Option<u64> {
-    json.get(key)?.unsigned()
-}
-
-fn items(json: &Json, key: &str) -> Vec<Json> {
-    json.get(key).map_or_default(|list| list.items())
-}
-
 fn ids(list: &Json) -> Vec<u64> {
     list.items().iter().filter_map(Json::unsigned).collect()
-}
-
-fn is_bot(user: &Json) -> bool {
-    user.get("bot").and_then(|bot| bot.boolean()) == Some(true)
 }
 
 fn role_of(role: &Json) -> Option<(u64, u64)> {
@@ -450,7 +443,7 @@ fn note(message: &Json) -> Option<Note> {
     Some(Note {
         channel: unsigned(message, "channel_id")?,
         author: id,
-        bot: is_bot(&author),
+        bot: flag(&author, "bot"),
         webhook,
         followed: unsigned(message, "type") == Some(PLAIN_MESSAGE)
             && message
@@ -545,12 +538,7 @@ async fn load_people(asked: Vec<(u64, u64)>) {
         servers.entry(guild).or_default().push(user);
     }
     for (guild, users) in servers {
-        let list = users
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let rows = read(PEOPLE, vec![format!("{guild:020}"), format!("[{list}]")]).await;
+        let rows = read(PEOPLE, vec![format!("{guild:020}"), users.to_json()]).await;
         STATE.with_borrow_mut(|state| {
             for user in users {
                 if state.people.contains_key(&(guild, user)) {
@@ -593,53 +581,39 @@ pub async fn ask() {
 }
 
 pub fn settings() -> Vec<Spec> {
-    let switch = |key: &str, title: String, description: Option<&str>, default| Spec {
-        key: key.to_owned(),
-        title,
-        description: description.map(str::to_owned),
-        kind: Kind::Switch(SwitchSpec {
-            default,
-            holds: None,
-        }),
-    };
     let mut specs = vec![
-        switch(
-            NO_BOTS,
-            "No tags on bots".to_owned(),
-            Some("Webhooks keep theirs"),
-            false,
-        ),
+        switch(NO_BOTS, "No tags on bots", "Webhooks keep theirs", false),
         switch(
             NO_APP,
-            "Hide the APP tag".to_owned(),
-            Some("Bots show only the tags from here"),
+            "Hide the APP tag",
+            "Bots show only the tags from here",
             false,
         ),
         switch(
             FOLLOWED,
-            "Webhook tag in followed channels".to_owned(),
-            Some("Also on announcements from other servers"),
+            "Webhook tag in followed channels",
+            "Also on announcements from other servers",
             false,
         ),
         switch(
             SAY_BOT,
-            "BOT instead of APP".to_owned(),
-            Some("Discord's own tag on apps says BOT again"),
+            "BOT instead of APP",
+            "Discord's own tag on apps says BOT again",
             false,
         ),
     ];
     for tag in Tag::ALL {
         let (name, keys) = (tag.name(), keys(tag));
-        specs.push(Spec {
-            key: keys.text.to_owned(),
-            title: format!("{name} tag"),
-            description: Some(who(tag).to_owned()),
-            kind: Kind::Text(name.to_owned()),
-        });
-        specs.push(switch(keys.chat, format!("{name} in messages"), None, true));
+        specs.push(fields::text(
+            keys.text,
+            &format!("{name} tag"),
+            who(tag),
+            name,
+        ));
+        specs.push(switch(keys.chat, &format!("{name} in messages"), "", true));
         if let Some(key) = keys.lists {
             let title = format!("{name} in member list and profiles");
-            specs.push(switch(key, title, None, true));
+            specs.push(switch(key, &title, "", true));
         }
     }
     specs
@@ -652,24 +626,7 @@ pub fn enable() -> Result<Switch, String> {
             err.name()
         )
     })?;
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
-    let events = EVENTS
-        .into_iter()
-        .filter_map(|(hook, event)| {
-            subscribe(hook.into(), event, all)
-                .inspect_err(|err| {
-                    write(
-                        Level::Warn,
-                        &format!("user tags: {event} is not tracked: {err:?}"),
-                    );
-                })
-                .ok()
-        })
-        .collect();
+    let events = follow(&EVENTS, "user tags");
     let decorators = [
         (Hook::TagMessages, Decoration::MessageHeader.name()),
         (Hook::TagLists, Decoration::MemberName.name()),
@@ -692,21 +649,6 @@ pub fn enable() -> Result<Switch, String> {
     Ok(tags)
 }
 
-fn hold(held: &mut Option<Switch>, key: &str, tweak: &str) {
-    let wanted = matches!(setting(key), Value::Switch(true));
-    if wanted != held.is_some() {
-        *held = wanted
-            .then(|| {
-                take(tweak)
-                    .inspect_err(|err| {
-                        write(Level::Warn, &format!("user tags: no {tweak}: {err:?}"));
-                    })
-                    .ok()
-            })
-            .flatten();
-    }
-}
-
 pub fn sync() {
     let on = is_on(Toggle::MoreUserTags);
     STATE.with_borrow_mut(|state| {
@@ -724,8 +666,8 @@ pub fn sync() {
                 state.redraw(hook, id);
             }
         }
-        hold(&mut state.say_bot, SAY_BOT, "bot-tag");
-        hold(&mut state.no_app, NO_APP, "no-app-tag");
+        hold(&mut state.say_bot, fields::is_on(SAY_BOT), "bot-tag");
+        hold(&mut state.no_app, fields::is_on(NO_APP), "no-app-tag");
     });
 }
 
@@ -748,16 +690,8 @@ pub fn event(tag: Hook, payload: &Payload) {
             };
             let mut changed = HashSet::new();
             changed.extend(state.member(guild, &json));
-            for member in items(&json, "members") {
+            for member in listed_members(&json) {
                 changed.extend(state.member(guild, &member));
-            }
-            for change in items(&json, "ops") {
-                let listed = items(&change, "items")
-                    .into_iter()
-                    .chain(change.get("item"));
-                for member in listed.filter_map(|item| item.get("member")) {
-                    changed.extend(state.member(guild, &member));
-                }
             }
             state.refresh_people(&changed);
         }
@@ -778,16 +712,18 @@ pub fn render(tag: Hook, id: u64) -> Option<Rendered> {
         let Answer::Known(Some(tag)) = answer else {
             return None;
         };
-        Some(Rendered {
-            pieces: vec![Piece {
-                text: state.look.as_ref()?.texts[tag as usize].clone(),
+        let piece = |text| Piece {
+            text,
+            color: None,
+            icons: vec![Glyph {
+                art: GlyphArt::Svg(String::new()),
                 color: None,
-                icons: vec![Glyph {
-                    art: GlyphArt::Svg(String::new()),
-                    color: None,
-                    uri: Some(AS_TAG.to_owned()),
-                }],
+                uri: Some(AS_TAG.to_owned()),
             }],
+        };
+        let text = state.look.as_ref()?.texts[tag as usize].clone();
+        Some(Rendered {
+            pieces: vec![piece(text), piece(who(tag).to_owned())],
             tint: None,
         })
     })

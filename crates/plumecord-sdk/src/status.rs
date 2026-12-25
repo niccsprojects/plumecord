@@ -15,16 +15,18 @@ impl Status {
             if index > 0 {
                 out.push(',');
             }
-            quote(&mut out, id);
+            out.push_str(&quoted(id));
             out.push(':');
-            quote(&mut out, reason);
+            out.push_str(&quoted(reason));
         }
         out.push('}');
         out
     }
 }
 
-fn quote(out: &mut String, text: &str) {
+#[must_use]
+pub fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
         match c {
@@ -40,4 +42,5 @@ fn quote(out: &mut String, text: &str) {
         }
     }
     out.push('"');
+    out
 }

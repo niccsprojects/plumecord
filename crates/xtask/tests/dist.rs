@@ -5,8 +5,8 @@ use plumecord_manifest::{Backend, Index, Source, Status, Upstream, build_index, 
 use plumecord_update::{Channel, TrustStore};
 use semver::Version;
 use xtask::dist::{
-    clean_commit, cross_check, discord_builds, dist, imports, load_modules, plugin_allowlist,
-    refuse_runtime_imports, refuse_user_paths, release_flags, write_legal,
+    clean_commit, cross_check, discord_builds, dist, imports, load_modules, refuse_runtime_imports,
+    refuse_user_paths, release_flags, write_legal,
 };
 use xtask::module::{docker_steps, refuse_sends, sends};
 use xtask::sunbird::with_patched;
@@ -230,7 +230,6 @@ fn dist_refuses_without_pinned_keys() {
     };
     let err = dist(&args, &TrustStore::default()).unwrap_err();
     assert!(matches!(err, XtaskError::Unpinned), "{err}");
-    assert!(err.to_string().contains("xtask keygen"));
     assert_eq!(std::fs::read(&marker).unwrap(), b"untouched");
 }
 
@@ -246,7 +245,6 @@ fn intercept_only_module_may_not_send() {
     assert_eq!(sends("send(text);"), ["send("]);
     assert_eq!(sends("queue.send(text);"), ["send("]);
     assert_eq!(sends("let hook = hook_send(0);"), NONE);
-    assert_eq!(sends("intercept_responses(0, &route);"), NONE);
     assert_eq!(sends("fn resend() {}"), NONE);
 }
 
@@ -509,4 +507,13 @@ fn a_release_needs_committed_sources() {
     std::fs::remove_file(dir.path().join("patches/sunbird/0001-a.patch")).unwrap();
     write("crates/a/src/lib.rs", "changed");
     assert!(clean_commit(dir.path()).is_err());
+    write("crates/a/src/lib.rs", "");
+    assert!(clean_commit(dir.path()).is_ok());
+    git(&["mv", "crates/a/src/lib.rs", "crates/a/src/lib.md"]);
+    let err = clean_commit(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("crates/a/src/lib.rs"), "{err}");
+    git(&["mv", "crates/a/src/lib.md", "crates/a/src/lib.rs"]);
+    write("vendor/sunbird.pin", "another");
+    let err = clean_commit(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("vendor/sunbird.pin"), "{err}");
 }

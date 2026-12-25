@@ -6,12 +6,13 @@ use plumecord_sdk::AccountScope;
 use crate::sunbird::plugin::host::defer;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
-use crate::sunbird::plugin::ui::{Action, MenuTarget, UiError, add_menu_action};
+use crate::sunbird::plugin::ui::{Action, MenuTarget};
 
 use crate::rules::shown_to;
 use crate::{
-    Forgotten, HeldRow, Hook, STATE, add_menu_row, cell_text, changed, drop_entry, ensure_account,
-    has_history, host, logged, menu_row, new_save, redraw, remove, rows, take_down_all,
+    Forgotten, HeldRow, Hook, STATE, add_menu_row, add_target_row, cell_text, changed, drop_entry,
+    ensure_account, has_history, host, logged, menu_row, new_save, redraw, remove, rows,
+    take_down_all,
 };
 
 const CLOCK: &str = "Clock";
@@ -55,18 +56,8 @@ pub fn offer() -> Rows {
         &mut held,
     );
     for target in [MenuTarget::User, MenuTarget::Channel] {
-        match add_menu_action(
-            Hook::ClearLogged.into(),
-            target,
-            &menu_row(CLEAR_LOG, Some(CLOCK), true),
-        ) {
-            Ok(row) => actions.push(row),
-            Err(UiError::NotOnThisPlatform) => {}
-            Err(err) => write(
-                Level::Warn,
-                &format!("{CLEAR_LOG} is unavailable ({err:?})"),
-            ),
-        }
+        let action = menu_row(CLEAR_LOG, Some(CLOCK), true);
+        actions.extend(add_target_row(Hook::ClearLogged, target, &action));
     }
     Rows {
         _actions: actions,

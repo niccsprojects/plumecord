@@ -16,9 +16,11 @@ use serde::Serialize;
 use crate::XtaskError;
 use crate::discord::parse_critical;
 use crate::dist;
+use crate::new_module::{crate_ident, slug};
 use crate::sunbird::{io_err, root, with_patched_at};
 
 pub use binary::Binary;
+pub(crate) use binary::{read_u16, read_u32, read_u64};
 use rank::{Anchors, Ranked, Signals};
 
 const SUGGESTIONS: usize = 3;
@@ -45,11 +47,6 @@ pub struct SuggestArgs {
     pub only: Vec<String>,
     #[arg(long, help = "Report directory, defaults to target/locators")]
     pub out: Option<PathBuf>,
-    #[arg(
-        long,
-        help = "Also rank locators that still match and score the suggestions against what they find"
-    )]
-    pub eval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,17 +212,19 @@ impl Sources {
     }
 }
 
-fn sigscan() -> Result<(PathBuf, Sources), XtaskError> {
+pub(crate) fn sigscan<T>(
+    read: impl FnOnce(&Path) -> Result<T, XtaskError>,
+) -> Result<(PathBuf, T), XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let target = root.join("target/sunbird");
     with_patched_at(&root.join("target/sunbird-tree"), |tree| {
-        let sources = Sources::read(tree)?;
+        let read = read(tree)?;
         dist::cargo(tree, &target, &["-p", "sigscan"])?;
         Ok((
             target
                 .join("release")
                 .join(format!("sigscan{}", std::env::consts::EXE_SUFFIX)),
-            sources,
+            read,
         ))
     })
 }
@@ -277,8 +276,6 @@ pub struct Field {
     pub old_function: Option<String>,
     pub confidence: Option<&'static str>,
     pub candidates: Vec<Candidate>,
-    pub truth: Option<String>,
-    pub hit: Option<usize>,
     pub hunk: Option<String>,
     pub note: Option<String>,
 }
@@ -289,26 +286,6 @@ pub struct Locator {
     pub critical: bool,
     pub new_state: String,
     pub fields: Vec<Field>,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct Score {
-    pub fields: usize,
-    pub top1: usize,
-    pub top3: usize,
-}
-
-impl Score {
-    fn add(&mut self, fields: &[Field]) {
-        for field in fields
-            .iter()
-            .filter(|field| field.truth.is_some() && !field.candidates.is_empty())
-        {
-            self.fields += 1;
-            self.top1 += usize::from(field.hit == Some(1));
-            self.top3 += usize::from(field.hit.is_some());
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -323,7 +300,6 @@ pub struct Report {
     pub still_matching: Vec<String>,
     pub missing_on_old: Vec<String>,
     pub suggestions: Vec<Locator>,
-    pub score: Option<Score>,
     pub seconds: f64,
 }
 
@@ -331,20 +307,11 @@ fn hex(value: u64) -> String {
     format!("{value:#x}")
 }
 
-fn ident(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    out.trim_matches('_').to_owned()
-}
-
 fn hunk(module: &Module, locator: &str, field: &str, pattern: &str) -> String {
-    let name = ident(&format!("{locator} {}", field.trim_start_matches('#')));
+    let name = crate_ident(&slug(&format!(
+        "{locator} {}",
+        field.trim_start_matches('#')
+    )));
     let lines = &module.lines;
     let at = lines
         .iter()
@@ -396,7 +363,6 @@ struct Job<'a> {
     name: &'a str,
     field: &'a str,
     at: u64,
-    truth: Option<u64>,
 }
 
 impl<'a> Run<'a> {
@@ -431,8 +397,6 @@ impl<'a> Run<'a> {
             old_function: None,
             confidence: None,
             candidates: Vec::new(),
-            truth: job.truth.map(hex),
-            hit: None,
             hunk: None,
             note: None,
         };
@@ -451,7 +415,6 @@ impl<'a> Run<'a> {
         let start = old.funcs[func as usize].start;
         out.old_function = Some(hex(start));
         out.confidence = Some(rank::confidence(ranked));
-        let truth_func = job.truth.and_then(|at| new.func_at(at));
         for (index, ranked) in ranked.iter().enumerate() {
             let entry = new.funcs[ranked.func as usize].start;
             let address = if job.at == start {
@@ -464,9 +427,6 @@ impl<'a> Run<'a> {
                 evidence.push("no instruction like the old site in it".to_owned());
             }
             let pattern = address.and_then(|at| new.unique_pattern(at));
-            if truth_func == Some(ranked.func) && out.hit.is_none() {
-                out.hit = Some(index + 1);
-            }
             out.candidates.push(Candidate {
                 rank: index + 1,
                 function: hex(entry),
@@ -505,17 +465,6 @@ fn markdown(report: &Report) -> String {
         report.still_matching.len(),
         report.missing_on_old.len()
     );
-    if let Some(score) = &report.score {
-        let _ = writeln!(
-            out,
-            "Evaluation: {} fields, top 1 {} ({:.0}%), top 3 {} ({:.0}%)\n",
-            score.fields,
-            score.top1,
-            percent(score.top1, score.fields),
-            score.top3,
-            percent(score.top3, score.fields)
-        );
-    }
     for locator in &report.suggestions {
         let _ = writeln!(
             out,
@@ -527,7 +476,7 @@ fn markdown(report: &Report) -> String {
         for field in &locator.fields {
             let _ = writeln!(
                 out,
-                "### {} at {} (function {}){}{}\n",
+                "### {} at {} (function {}){}\n",
                 field.field,
                 field.old,
                 field.old_function.as_deref().unwrap_or("none"),
@@ -535,15 +484,6 @@ fn markdown(report: &Report) -> String {
                     .confidence
                     .map_or_else(String::new, |confidence| format!(
                         ", confidence {confidence}"
-                    )),
-                field
-                    .truth
-                    .as_ref()
-                    .map_or_else(String::new, |truth| format!(
-                        ", truth {truth}, {}",
-                        field
-                            .hit
-                            .map_or_else(|| "missed".to_owned(), |hit| format!("hit at {hit}"))
                     ))
             );
             if let Some(note) = &field.note {
@@ -580,26 +520,18 @@ fn markdown(report: &Report) -> String {
     out
 }
 
-fn percent(part: usize, whole: usize) -> f64 {
-    let part = u32::try_from(part).unwrap_or(u32::MAX);
-    let whole = u32::try_from(whole.max(1)).unwrap_or(u32::MAX);
-    f64::from(part) * 100.0 / f64::from(whole)
-}
+type Inputs = (Vec<Row>, Vec<Row>, Binary, Binary);
 
-type Inputs = (Sources, Vec<Row>, Vec<Row>, Binary, Binary);
-
-fn inputs(args: &SuggestArgs) -> Result<Inputs, XtaskError> {
-    let (sigscan, sources) = sigscan()?;
+fn inputs(sigscan: &Path, old: &Path, new: &Path, only: &[String]) -> Result<Inputs, XtaskError> {
     let (old_rows, new_rows, old, new) = std::thread::scope(|scope| {
-        let old_rows = scope.spawn(|| check(&sigscan, &args.old));
-        let new_rows = scope.spawn(|| check(&sigscan, &args.new));
-        let old = scope.spawn(|| load(&args.old));
-        let new = load(&args.new);
+        let old_rows = scope.spawn(|| check(sigscan, old));
+        let new_rows = scope.spawn(|| check(sigscan, new));
+        let old = scope.spawn(|| load(old));
+        let new = load(new);
         (join(old_rows), join(new_rows), join(old), new)
     });
     let (old_rows, new_rows, old, new) = (old_rows?, new_rows?, old?, new?);
-    let unknown = args
-        .only
+    let unknown = only
         .iter()
         .filter(|only| old_rows.iter().all(|row| &row.name != *only))
         .cloned()
@@ -610,21 +542,20 @@ fn inputs(args: &SuggestArgs) -> Result<Inputs, XtaskError> {
             unknown.join(", ")
         )));
     }
-    Ok((sources, old_rows, new_rows, old, new))
+    Ok((old_rows, new_rows, old, new))
 }
 
 pub fn suggest(args: &SuggestArgs) -> Result<(), XtaskError> {
     let clock = Instant::now();
-    let (sources, old_rows, new_rows, old, new) = inputs(args)?;
+    let (sigscan, sources) = sigscan(Sources::read)?;
+    let (old_rows, new_rows, old, new) = inputs(&sigscan, &args.old, &args.new, &args.only)?;
     let wanted = |name: &str| args.only.is_empty() || args.only.iter().any(|only| only == name);
     let new_by_name = new_rows
         .iter()
         .map(|row| (row.name.as_str(), row))
         .collect::<HashMap<_, _>>();
     let ranked = |row: &Row| {
-        row.ok
-            && wanted(&row.name)
-            && (args.eval || !new_by_name.get(row.name.as_str()).is_some_and(|new| new.ok))
+        row.ok && wanted(&row.name) && !new_by_name.get(row.name.as_str()).is_some_and(|new| new.ok)
     };
     let checked = old_rows
         .iter()
@@ -640,37 +571,25 @@ pub fn suggest(args: &SuggestArgs) -> Result<(), XtaskError> {
     let jobs = rows
         .iter()
         .flat_map(|row| {
-            let truth = new_by_name
-                .get(row.name.as_str())
-                .filter(|other| args.eval && other.ok && same_shape(row, other));
-            row.fields
-                .iter()
-                .enumerate()
-                .map(move |(index, (field, at))| Job {
-                    name: &row.name,
-                    field,
-                    at: *at,
-                    truth: truth.map(|other| other.fields[index].1),
-                })
+            row.fields.iter().map(|(field, at)| Job {
+                name: &row.name,
+                field,
+                at: *at,
+            })
         })
         .collect::<Vec<_>>();
     let run = Run::new(&old, &new, &sources, &anchors, &jobs);
     let mut fields = binary::parallel(&jobs, |job| run.field(job)).into_iter();
-    let mut score = Score::default();
     let suggestions = rows
         .iter()
-        .map(|row| {
-            let fields = fields.by_ref().take(row.fields.len()).collect::<Vec<_>>();
-            score.add(&fields);
-            Locator {
-                name: row.name.clone(),
-                critical: sources.critical.contains(&row.name),
-                new_state: new_by_name.get(row.name.as_str()).map_or_else(
-                    || "not reported".to_owned(),
-                    |other| format!("{} {}", if other.ok { "ok" } else { "MISS" }, other.detail),
-                ),
-                fields,
-            }
+        .map(|row| Locator {
+            name: row.name.clone(),
+            critical: sources.critical.contains(&row.name),
+            new_state: new_by_name.get(row.name.as_str()).map_or_else(
+                || "not reported".to_owned(),
+                |other| format!("{} {}", if other.ok { "ok" } else { "MISS" }, other.detail),
+            ),
+            fields: fields.by_ref().take(row.fields.len()).collect(),
         })
         .collect();
     let report = Report {
@@ -692,7 +611,6 @@ pub fn suggest(args: &SuggestArgs) -> Result<(), XtaskError> {
             .map(|row| row.name.clone())
             .collect(),
         suggestions,
-        score: args.eval.then_some(score),
         seconds: (clock.elapsed().as_secs_f64() * 10.0).round() / 10.0,
     };
     write(
@@ -850,7 +768,10 @@ mod tests {
         let (pattern, unique) = new.unique_pattern(BASE + 0x1010).unwrap();
         assert_eq!(pattern, "48 8D 15 ?? ?? ?? ?? 41 B8 09 00 00 00");
         assert!(unique);
-        assert_eq!(new.find(&new.mask_at(BASE + 0x1040, 4)), [BASE + 0x1040]);
+        assert_eq!(
+            new.find(&new.mask_at(BASE + 0x1040, 4).concat()),
+            [BASE + 0x1040]
+        );
     }
 
     #[test]

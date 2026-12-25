@@ -14,11 +14,10 @@ const LOCAL_SUFFIXES: [&str; 8] = [
 pub enum Refused {
     NotHttps,
     Local,
-    Relative,
     Malformed,
 }
 
-pub fn allowed(url: &str) -> Result<(), Refused> {
+pub fn allowed(url: &str) -> Result<String, Refused> {
     let rest = url.strip_prefix("https://").ok_or(Refused::NotHttps)?;
     if url.chars().any(|c| c.is_control() || c == ' ') {
         return Err(Refused::Malformed);
@@ -45,38 +44,21 @@ pub fn allowed(url: &str) -> Result<(), Refused> {
         || !host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if numeric || local || malformed {
+    if numeric || local {
         return Err(Refused::Local);
     }
-    Ok(())
-}
-
-#[must_use]
-pub fn host(url: &str) -> Option<String> {
-    allowed(url).ok().map(|()| authority(url))
-}
-
-pub(crate) fn authority(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host);
-    host.to_ascii_lowercase()
+    if malformed {
+        return Err(Refused::Malformed);
+    }
+    Ok(host.to_owned())
 }
 
 pub(crate) fn github_page(url: &str) -> bool {
-    let host = authority(url);
-    let path = url
-        .strip_prefix("https://")
-        .and_then(|rest| rest.find(['/', '?', '#']).map(|at| &rest[at..]))
-        .unwrap_or_default();
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let mut parts = rest.split(['?', '#']).next().unwrap_or_default().split('/');
+    let host = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let host = host.rsplit_once(':').map_or(&*host, |(host, _)| host);
     matches!(host.trim_end_matches('.'), "github.com" | "www.github.com")
-        && path
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .split('/')
-            .nth(3)
-            == Some("blob")
+        && url.starts_with("https://")
+        && parts.nth(2) == Some("blob")
 }

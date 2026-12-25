@@ -10,6 +10,8 @@ use iced_x86::{
 };
 use memchr::memmem;
 
+use super::rank::share;
+
 const EXECUTABLE: u32 = 0x2000_0000;
 const CHAINED: u8 = 4;
 const POSTING_CAP: usize = 256;
@@ -81,20 +83,10 @@ impl Posting {
             self.funcs = Vec::new();
         }
     }
-
-    #[must_use]
-    pub fn listed(&self) -> &[u32] {
-        if self.count as usize > POSTING_CAP {
-            &[]
-        } else {
-            &self.funcs
-        }
-    }
 }
 
 #[derive(Default)]
 pub struct Features {
-    pub calls: Vec<u32>,
     pub targets: Vec<u64>,
     pub strings: Vec<(u64, String)>,
     pub consts: Vec<u64>,
@@ -163,15 +155,15 @@ pub fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) ->
     done.into_iter().map(|(_, result)| result).collect()
 }
 
-fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+pub fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
 }
 
-fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+pub fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
+pub fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
@@ -605,11 +597,6 @@ impl Binary {
         let mut features = walk.features;
         features.targets.sort_unstable();
         features.targets.dedup();
-        features.calls = features
-            .targets
-            .iter()
-            .filter_map(|&target| self.start_of(target))
-            .collect();
         features.arity = walk.read.max(walk.stack_words);
         features.strings.sort_unstable();
         features.strings.dedup_by_key(|entry| entry.0);
@@ -680,9 +667,7 @@ impl Binary {
         for operand in 0..instruction.op_count() {
             if immediate_kind(instruction.op_kind(operand)) {
                 let value = instruction.immediate(operand);
-                if value.cast_signed().unsigned_abs() > 0xff
-                    && !(self.base..self.end).contains(&value)
-                {
+                if value.cast_signed().unsigned_abs() > 0xff && !self.holds(value) {
                     walk.features
                         .consts
                         .push(hashed(b'C', &value.to_le_bytes()));
@@ -720,7 +705,7 @@ impl Binary {
     }
 
     #[must_use]
-    pub fn mask_at(&self, at: u64, steps: usize) -> Vec<Option<u8>> {
+    pub fn mask_at(&self, at: u64, steps: usize) -> Vec<Vec<Option<u8>>> {
         let Some(func) = self.func_at(at) else {
             return Vec::new();
         };
@@ -764,7 +749,7 @@ impl Binary {
             );
             let address = (0..instruction.op_count())
                 .filter(|&operand| immediate_kind(instruction.op_kind(operand)))
-                .any(|operand| (self.base..self.end).contains(&instruction.immediate(operand)));
+                .any(|operand| self.holds(instruction.immediate(operand)));
             if (branch || address) && offsets.has_immediate() {
                 blank(offsets.immediate_offset(), offsets.immediate_size());
             }
@@ -777,7 +762,7 @@ impl Binary {
                 break;
             }
         }
-        mask.into_iter().flatten().collect()
+        mask
     }
 
     fn exec_slices(&self) -> impl Iterator<Item = (u64, &[u8])> {
@@ -823,15 +808,13 @@ impl Binary {
 
     #[must_use]
     pub fn unique_pattern(&self, at: u64) -> Option<(String, bool)> {
-        let full = self.mask_at(at, PATTERN_STEPS);
+        let steps = self.mask_at(at, PATTERN_STEPS);
+        let full = steps.concat();
         let mut hits: Option<Vec<u64>> = None;
         let mut len = 0;
-        for end in instruction_ends(self, at, PATTERN_STEPS) {
-            if end > full.len() {
-                break;
-            }
-            len = end;
-            let prefix = &full[..end];
+        for step in &steps {
+            len += step.len();
+            let prefix = &full[..len];
             hits = match hits {
                 Some(found) => Some(
                     found
@@ -840,7 +823,7 @@ impl Binary {
                         .collect(),
                 ),
                 None if longest_run(prefix)
-                    .is_some_and(|(_, run)| run >= 6 || run >= 4 && end >= 24) =>
+                    .is_some_and(|(_, run)| run >= 6 || run >= 4 && len >= 24) =>
                 {
                     Some(self.find(prefix))
                 }
@@ -856,43 +839,20 @@ impl Binary {
 
     #[must_use]
     pub fn site_in(&self, old: &Self, site: u64, old_func: u32, new_func: u32) -> Option<u64> {
-        let mask = old.mask_at(site, 3);
+        let mask = old.mask_at(site, 3).concat();
         if mask.is_empty() {
             return None;
         }
         let old_entry = old.funcs.get(old_func as usize)?;
-        let ratio = ratio_in(site - old_entry.start, old_entry.size);
+        let ratio = share(site - old_entry.start, old_entry.size);
         let entry = self.funcs.get(new_func as usize)?;
         self.part_ranges(new_func)
             .flat_map(|(start, end)| (start..end).filter(|&at| self.matches_at(at, &mask)))
             .min_by(|left, right| {
-                let distance = |at: u64| (ratio_in(at - entry.start, entry.size) - ratio).abs();
+                let distance = |at: u64| (share(at - entry.start, entry.size) - ratio).abs();
                 distance(*left).total_cmp(&distance(*right))
             })
     }
-}
-
-fn ratio_in(offset: u64, size: u64) -> f64 {
-    let offset = u32::try_from(offset).unwrap_or(u32::MAX);
-    let size = u32::try_from(size.max(1)).unwrap_or(u32::MAX);
-    f64::from(offset) / f64::from(size)
-}
-
-fn instruction_ends(binary: &Binary, at: u64, steps: usize) -> Vec<usize> {
-    let Some(code) = binary.read(at, steps * 15) else {
-        return Vec::new();
-    };
-    let mut decoder = Decoder::with_ip(64, code, at, DecoderOptions::NONE);
-    let mut instruction = Instruction::default();
-    let mut ends = Vec::new();
-    while decoder.can_decode() && ends.len() < steps {
-        decoder.decode_out(&mut instruction);
-        if instruction.is_invalid() {
-            break;
-        }
-        ends.push(usize::try_from(decoder.ip() - at).unwrap_or(0));
-    }
-    ends
 }
 
 fn longest_run(mask: &[Option<u8>]) -> Option<(usize, usize)> {

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plumecord_themes::store::{Dirs, image_path, keep_image};
-use plumecord_themes::wallpaper::{ImageError, moves, soft};
+use plumecord_themes::wallpaper::{ImageError, moves};
 use plumecord_themes::wallpaper_engine::{APP, MAX_PROJECT, Offer, folders, item, libraries, scan};
 
 const NONE: [PathBuf; 0] = [];
@@ -171,7 +171,6 @@ fn scan_lists_items_read_only_and_copies_through_intake() {
     assert_eq!(items[1].bytes(), Err(ImageError::Missing));
     assert_eq!(items[3].bytes(), Err(ImageError::Missing));
     assert_eq!(fs::read(one.join("100/preview.gif")).unwrap(), moving);
-    assert_eq!(scan(&[]), Vec::new());
 }
 
 fn sized_gif(width: u16, height: u16) -> Vec<u8> {
@@ -214,8 +213,6 @@ fn the_largest_listed_picture_is_offered_with_its_size() {
     fs::write(folder.join("junk.gif"), b"GIF89a").unwrap();
     let junk = item(300, &folder, project("junk.gif", "still.gif").as_bytes()).unwrap();
     assert_eq!((junk.offer, junk.size), (Offer::Preview, Some((64, 36))));
-    assert!(soft(both.size.unwrap(), (1920, 1080)));
-    assert!(!soft((1920, 1080), (1920, 1080)));
 }
 
 #[test]

@@ -15,7 +15,7 @@ fn finds_each_kind_under_its_folder() {
     for kind in Kind::ALL {
         plant(root.path(), kind);
     }
-    let found = find(&Roots(vec![root.path().to_owned()]));
+    let found = find(&Roots(Some(root.path().to_owned())));
     assert_eq!(found.len(), 4);
     for (install, kind) in found.iter().zip(Kind::ALL) {
         assert_eq!(
@@ -36,10 +36,6 @@ fn finds_each_kind_under_its_folder() {
         ["Vencord", "Equicord", "vesktop", "equibop"]
     );
     assert_eq!(
-        Kind::ALL.map(Kind::name),
-        ["Vencord", "Equicord", "Vesktop", "Equibop"]
-    );
-    assert_eq!(
         serde_json::to_string(&Kind::Vesktop).unwrap(),
         "\"Vesktop\""
     );
@@ -57,7 +53,7 @@ fn missing_settings_is_not_an_install() {
     )
     .unwrap();
     plant(root.path(), Kind::Equibop);
-    let found = find(&Roots(vec![root.path().to_owned()]));
+    let found = find(&Roots(Some(root.path().to_owned())));
     assert_eq!(
         found.iter().map(|install| install.kind).collect::<Vec<_>>(),
         [Kind::Equibop]

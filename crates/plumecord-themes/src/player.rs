@@ -288,8 +288,9 @@ pub enum Step {
     GiveUp(VideoError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
+    #[default]
     Idle,
     Starting(Instant),
     Playing(Instant),
@@ -299,21 +300,11 @@ enum Phase {
     Over,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Show {
     phase: Phase,
     failures: u32,
     measured: Option<(Instant, Duration)>,
-}
-
-impl Default for Show {
-    fn default() -> Self {
-        Self {
-            phase: Phase::Idle,
-            failures: 0,
-            measured: None,
-        }
-    }
 }
 
 impl Show {

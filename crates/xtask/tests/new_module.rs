@@ -2,12 +2,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use plumecord_manifest::{Backend, Grant, Module, Risk, Source, Status, parse};
-use serde_json::json;
-use xtask::NewModuleArgs;
 use xtask::module::hand_written_unsafe;
 use xtask::new_module::{
-    Spec, adopt, create, planned_risk, register, scaffold, slug, spec, sunbird_plugin_grants,
-    unregistered,
+    Spec, adopt, create, register, scaffold, sunbird_plugin_grants, unregistered,
 };
 
 fn root() -> PathBuf {

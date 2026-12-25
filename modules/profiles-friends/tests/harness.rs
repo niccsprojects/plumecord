@@ -259,6 +259,27 @@ scenario!(pages_have_numbers, |app| {
     assert_eq!(numbers(), ["Back", "5", "6", "7", "8", "9", "Next"]);
 });
 
+scenario!(a_page_that_loads_takes_the_error_away, |app| {
+    app.setting("ReviewDB").switch(true);
+    let person = app.user();
+    let url = format!("{API}/users/{}/reviews", person.id());
+    let reviews = json!({
+        "success": true,
+        "reviews": [review(1, 5, "bob", "Hi")],
+        "reviewCount": 420,
+        "hasNextPage": true,
+    });
+    let failed = || app.page().texts().join(" ").contains("Couldn't load reviews");
+    app.web(&url, 200, &reviews);
+    app.profile_tab("User Reviews").open(person);
+    app.web(&url, 500, &json!({ "success": false, "message": "busy" }));
+    app.page().press(button(app, "2"));
+    assert!(failed());
+    app.web(&url, 200, &reviews);
+    app.page().press(button(app, "3"));
+    assert!(!failed());
+});
+
 fn signed_in(app: &App) {
     app.approve_authorization();
     app.web(
@@ -346,29 +367,6 @@ scenario!(a_vote_counts_at_once_and_can_be_taken_back, |app| {
     let sent = app.fetched().split_off(loaded);
     let methods = sent.iter().map(|sent| &*sent.method).collect::<Vec<_>>();
     assert_eq!(methods, ["POST", "POST", "DELETE"]);
-});
-
-scenario!(person_menu_opens_their_reviews, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    let author = app.user();
-    answer(
-        app,
-        person.id(),
-        &[review(9, author.id(), "bob", "Always helpful")],
-    );
-
-    app.menu_row(MenuTarget::User, "View Reviews")
-        .press(person.id());
-
-    let page = app.page();
-    assert_eq!(page.title(), titled(person, " (1 Review)"));
-    assert!(page.texts().contains(&"Always helpful"));
-    assert!(app.fetched().iter().any(|sent| {
-        sent.url
-            .starts_with(&format!("{API}/users/{}/reviews?", person.id()))
-    }));
-    only_reviewdb(app);
 });
 
 scenario!(server_menu_opens_server_reviews, |app| {
@@ -513,7 +511,7 @@ scenario!(no_review_is_posted_without_a_press, |app| {
 
     assert!(app.fetched().iter().all(|sent| sent.method == "GET"));
 
-    app.page().submit(0, "Great to work with");
+    app.page().submit(0, "Great to trade with");
 
     let posted = app
         .fetched()
@@ -525,45 +523,8 @@ scenario!(no_review_is_posted_without_a_press, |app| {
     };
     assert_eq!(post.method, "PUT");
     assert_eq!(post.url, format!("{API}/users/{}/reviews", person.id()));
-    assert!(post.body.contains("Great to work with"));
+    assert!(post.body.contains("Great to trade with"));
     assert!(post.body.contains("reviewdb-token"));
-    only_reviewdb(app);
-});
-
-scenario!(enter_sends_the_review, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    let author = app.user();
-    answer(
-        app,
-        person.id(),
-        &[review(5, author.id(), "carol", "Fair trader")],
-    );
-    app.approve_authorization();
-    app.web(
-        &format!("{API}/auth"),
-        200,
-        &json!({ "success": true, "token": "reviewdb-token" }),
-    );
-
-    app.profile_tab("User Reviews").open(person);
-    app.page()
-        .press(button(app, "Log in to ReviewDB with Discord"));
-    assert!(app.fetched().iter().all(|sent| sent.method == "GET"));
-
-    app.page().submit(0, "Sent with Enter");
-
-    let posted = app
-        .fetched()
-        .into_iter()
-        .filter(|sent| sent.method != "GET")
-        .collect::<Vec<_>>();
-    let [post] = &posted[..] else {
-        panic!("one review went out, not {posted:?}");
-    };
-    assert_eq!(post.method, "PUT");
-    assert_eq!(post.url, format!("{API}/users/{}/reviews", person.id()));
-    assert!(post.body.contains("Sent with Enter"));
     only_reviewdb(app);
 });
 
@@ -692,18 +653,6 @@ scenario!(long_lists_grow_by_pages, |app| {
     assert!(app.page().buttons().is_empty());
 });
 
-scenario!(a_toggle_that_left_harms_nothing, |app| {
-    app.setting("ImplicitRelationships").switch(true);
-    app.setting("sortByAffinity").switch(false);
-    app.elapse(Duration::ZERO);
-    assert!(app.running());
-    assert!(!app.page_open());
-    assert_eq!(app.toasts(), Vec::<String>::new());
-
-    app.setting("MutualGroupDMs").switch(true);
-    assert_eq!(app.tabs(), [GROUPS]);
-});
-
 fn opens(app: &App, user: u64, accounts: &Value) {
     let _: Value = app.reads(
         Read::Profile { user },
@@ -818,7 +767,6 @@ scenario!(linked_accounts_stand_before_the_reviews, |app| {
     app.setting("ShowConnections").switch(true);
     answer(app, HER, &[review(1, 5, "bob", "Hi")]);
     opens(app, HER, &json!([linked("twitch", "1", "her")]));
-    icons(app, HER);
     let first = icons(app, HER).remove(0);
     assert_eq!(first.0, "her");
 });

@@ -2,29 +2,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use minisign::{KeyAlgorithm, KeyPair, SecretKey};
 use plumecord_update::{
     Channel, FileEntry, KeyChanges, KeyId, Manifest, SafePath, Sha256Hex, TrustStore, TrustedKey,
-    asset_name, verify_file, verify_manifest,
+    asset_name, verify_manifest,
 };
 use semver::Version;
 
-use crate::sunbird::io_err;
+use crate::compat::{LAUNCHER, MANIFEST, SIGNATURE, read, verified};
+use crate::sunbird::{io_err, root};
 use crate::{KeygenArgs, ManifestArgs, SetupArgs, SignArgs, XtaskError};
 
-const MANIFEST_NAME: &str = "manifest.json";
-const SIGNATURE_NAME: &str = "manifest.json.minisig";
-const LAUNCHER: &str = "plumecord.exe";
 pub const SETUP_NAME: &str = "Plumecord-Setup.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedKeys {
     pub primary: String,
     pub backup: String,
-    pub primary_id: KeyId,
-    pub backup_id: KeyId,
 }
 
 fn trusted_from_file(path: &Path) -> Result<TrustedKey, XtaskError> {
@@ -46,7 +41,7 @@ pub fn key_changes(add: &[PathBuf], revoke: &[PathBuf]) -> Result<KeyChanges, Xt
 }
 
 fn is_manifest_artifact(name: &str) -> bool {
-    name == MANIFEST_NAME || name.starts_with("manifest.json.")
+    name == MANIFEST || name.starts_with("manifest.json.")
 }
 
 fn collect(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(), XtaskError> {
@@ -109,7 +104,7 @@ pub fn build_manifest(
 }
 
 pub fn write_manifest(dist: &Path, manifest: &Manifest) -> Result<PathBuf, XtaskError> {
-    let path = dist.join(MANIFEST_NAME);
+    let path = dist.join(MANIFEST);
     let mut json = serde_json::to_vec_pretty(manifest)?;
     json.push(b'\n');
     fs::write(&path, json).map_err(io_err(path.display().to_string()))?;
@@ -119,17 +114,13 @@ pub fn write_manifest(dist: &Path, manifest: &Manifest) -> Result<PathBuf, Xtask
 pub fn sign_manifest(manifest: &Path, secret: &SecretKey) -> Result<PathBuf, XtaskError> {
     let bytes = fs::read(manifest).map_err(io_err(manifest.display().to_string()))?;
     let signature = minisign::sign(None, secret, Cursor::new(bytes), None, None)?;
-    let mut name = manifest.as_os_str().to_owned();
-    name.push(".minisig");
-    let path = PathBuf::from(name);
+    let path = manifest.with_added_extension("minisig");
     fs::write(&path, signature.into_string()).map_err(io_err(path.display().to_string()))?;
     Ok(path)
 }
 
 pub fn verify_signed(manifest: &Path, trust: &TrustStore) -> Result<(), XtaskError> {
-    let mut name = manifest.as_os_str().to_owned();
-    name.push(".minisig");
-    let sig_path = PathBuf::from(name);
+    let sig_path = manifest.with_added_extension("minisig");
     let json = fs::read(manifest).map_err(io_err(manifest.display().to_string()))?;
     let sig = fs::read_to_string(&sig_path).map_err(io_err(sig_path.display().to_string()))?;
     if trust.keys().is_empty() {
@@ -140,21 +131,6 @@ pub fn verify_signed(manifest: &Path, trust: &TrustStore) -> Result<(), XtaskErr
     verify_manifest(&json, &sig, trust)
         .map(|_| ())
         .map_err(|e| XtaskError::NotPinned(e.to_string()))
-}
-
-fn repo_root() -> Option<PathBuf> {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let from_git = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(manifest_dir)
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()));
-    from_git
-        .unwrap_or_else(|| manifest_dir.join("../.."))
-        .canonicalize()
-        .ok()
 }
 
 fn resolved(dir: &Path) -> Result<PathBuf, XtaskError> {
@@ -180,8 +156,7 @@ fn resolved(dir: &Path) -> Result<PathBuf, XtaskError> {
 }
 
 fn ensure_outside_repo(dir: &Path) -> Result<(), XtaskError> {
-    let root =
-        repo_root().ok_or_else(|| XtaskError::InsideRepo("repository root not found".into()))?;
+    let root = root().canonicalize().map_err(io_err("repository root"))?;
     if resolved(dir)?.starts_with(&root) {
         return Err(XtaskError::InsideRepo(dir.display().to_string()));
     }
@@ -248,12 +223,7 @@ pub fn keygen(
         keys.next().unwrap_or_default(),
         keys.next().unwrap_or_default(),
     );
-    Ok(GeneratedKeys {
-        primary_id: KeyId::of(&primary),
-        backup_id: KeyId::of(&backup),
-        primary,
-        backup,
-    })
+    Ok(GeneratedKeys { primary, backup })
 }
 
 pub fn keygen_ci(dir: &Path, password: &str) -> Result<String, XtaskError> {
@@ -293,8 +263,8 @@ pub fn keygen_command(args: &KeygenArgs) -> Result<(), XtaskError> {
     println!("pub const PRIMARY: &str = \"{}\";", keys.primary);
     println!("pub const BACKUP: &str = \"{}\";", keys.backup);
     println!("\nKey ids (for --revoke-key checks)");
-    println!("primary {}", keys.primary_id);
-    println!("backup  {}", keys.backup_id);
+    println!("primary {}", KeyId::of(&keys.primary));
+    println!("backup  {}", KeyId::of(&keys.backup));
     Ok(())
 }
 
@@ -323,13 +293,10 @@ pub fn review(manifest_path: &Path) -> Result<Manifest, XtaskError> {
     let release = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     let json = fs::read(manifest_path).map_err(io_err(manifest_path.display().to_string()))?;
     let manifest: Manifest = serde_json::from_slice(&json)?;
-    let mut expected: BTreeSet<String> = [MANIFEST_NAME, SIGNATURE_NAME].map(str::to_owned).into();
+    let mut expected: BTreeSet<String> = [MANIFEST, SIGNATURE].map(str::to_owned).into();
     for entry in &manifest.files {
-        let name = asset_name(&entry.path);
-        let path = release.join(&name);
-        let bytes = fs::read(&path).map_err(io_err(path.display().to_string()))?;
-        verify_file(entry, &bytes).map_err(|err| XtaskError::Build(format!("{name}: {err}")))?;
-        expected.insert(name);
+        verified(release, entry)?;
+        expected.insert(asset_name(&entry.path));
     }
     let listing = fs::read_dir(release).map_err(io_err(release.display().to_string()))?;
     let extra: Vec<String> = listing
@@ -371,7 +338,8 @@ pub fn summary(manifest: &Manifest) -> String {
 }
 
 pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
-    println!("{}", summary(&review(&args.manifest)?));
+    let reviewed = review(&args.manifest)?;
+    println!("{}", summary(&reviewed));
     let password = match &args.password_file {
         Some(path) => fs::read_to_string(path)
             .map_err(io_err("reading password file"))?
@@ -380,7 +348,6 @@ pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
         None => rpassword::prompt_password("Key password: ").map_err(io_err("reading password"))?,
     };
     let secret = SecretKey::from_file(&args.key, Some(password))?;
-    let reviewed = review(&args.manifest)?;
     let sig = sign_manifest(&args.manifest, &secret)?;
     if review(&args.manifest)? != reviewed {
         let _ = fs::remove_file(&sig);
@@ -397,20 +364,13 @@ pub fn sign_command(args: &SignArgs) -> Result<(), XtaskError> {
 }
 
 pub fn build_setup(release: &Path, out: &Path, trust: &TrustStore) -> Result<(), XtaskError> {
-    let manifest_path = release.join(MANIFEST_NAME);
+    let manifest_path = release.join(MANIFEST);
     verify_signed(&manifest_path, trust)?;
-    let read = |name: &str| {
-        let path = release.join(name);
-        fs::read(&path).map_err(io_err(path.display().to_string()))
-    };
-    let json = read(MANIFEST_NAME)?;
+    let json = read(release, MANIFEST)?;
     let manifest: Manifest = serde_json::from_slice(&json)?;
     let mut assets = BTreeMap::new();
     for entry in &manifest.files {
-        let name = asset_name(&entry.path);
-        let bytes = read(&name)?;
-        verify_file(entry, &bytes).map_err(|err| XtaskError::Build(format!("{name}: {err}")))?;
-        assets.insert(name, bytes);
+        assets.insert(asset_name(&entry.path), verified(release, entry)?);
     }
     let launcher = manifest
         .files
@@ -418,17 +378,14 @@ pub fn build_setup(release: &Path, out: &Path, trust: &TrustStore) -> Result<(),
         .find(|entry| entry.path.as_str() == LAUNCHER)
         .map(|entry| assets[&asset_name(&entry.path)].clone())
         .ok_or_else(|| XtaskError::Build(format!("the manifest lists no {LAUNCHER}")))?;
-    assets.insert(SIGNATURE_NAME.to_owned(), read(SIGNATURE_NAME)?);
-    assets.insert(MANIFEST_NAME.to_owned(), json);
+    assets.insert(SIGNATURE.to_owned(), read(release, SIGNATURE)?);
+    assets.insert(MANIFEST.to_owned(), json);
     fs::write(out, plumecord_update::setup::pack(&launcher, &assets))
         .map_err(io_err(out.display().to_string()))
 }
 
 pub fn setup_command(args: &SetupArgs) -> Result<(), XtaskError> {
-    let dist = args
-        .dist
-        .clone()
-        .unwrap_or_else(|| crate::sunbird::root().join("dist"));
+    let dist = args.dist.clone().unwrap_or_else(|| root().join("dist"));
     let out = dist.join(SETUP_NAME);
     build_setup(&dist.join("release"), &out, &TrustStore::pinned())?;
     let size = fs::metadata(&out).map_or(0, |meta| meta.len());

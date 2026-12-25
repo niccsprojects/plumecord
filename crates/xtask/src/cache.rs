@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use crate::XtaskError;
@@ -10,21 +10,16 @@ use crate::sunbird::io_err;
 const CACHE_SIZE: &str = "30G";
 const DEFAULT_SLOTS: usize = 2;
 
-fn sccache() -> Option<&'static Path> {
-    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let found = Command::new("sccache")
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success());
-            if !found {
-                eprintln!("sccache not found, builds run uncached: cargo install sccache --locked");
-            }
-            found.then(|| PathBuf::from("sccache"))
-        })
-        .as_deref()
-}
+static SCCACHE: LazyLock<bool> = LazyLock::new(|| {
+    let found = Command::new("sccache")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !found {
+        eprintln!("sccache not found, builds run uncached: cargo install sccache --locked");
+    }
+    found
+});
 
 pub(crate) fn wrap(command: &mut Command) {
     if command.get_program() != "cargo"
@@ -33,8 +28,8 @@ pub(crate) fn wrap(command: &mut Command) {
     {
         return;
     }
-    if let Some(sccache) = sccache() {
-        command.env("RUSTC_WRAPPER", sccache);
+    if *SCCACHE {
+        command.env("RUSTC_WRAPPER", "sccache");
         if std::env::var_os("SCCACHE_CACHE_SIZE").is_none() {
             command.env("SCCACHE_CACHE_SIZE", CACHE_SIZE);
         }

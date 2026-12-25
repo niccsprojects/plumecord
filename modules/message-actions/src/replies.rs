@@ -1,17 +1,17 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use crate::hiding::{hides_message, spot};
+use crate::hiding::{deleted_ids, hides_message, spot};
+use crate::host::say_once;
 use crate::local::{Seen, Spot, mentioned, replies_to};
 use crate::sunbird::plugin::discord::Interceptor;
 use crate::sunbird::plugin::entities::{Body, Message};
 use crate::sunbird::plugin::gateway::{Payload, Subscription};
-use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get};
+use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{Action, current_place, open_url, toast};
-use crate::{Hook, history, in_hover_bar, items, message_row, say_once, watch};
+use crate::{Hook, fields, history, in_hover_bar, message_row, watch};
 use sunbird_sdk::Event;
 
 const MAX_SEEN: usize = 4_000;
@@ -57,23 +57,8 @@ thread_local! {
 pub fn settings() -> Vec<Spec> {
     SWITCHES
         .iter()
-        .map(|&(key, title, description, default)| Spec {
-            key: key.to_owned(),
-            title: title.to_owned(),
-            description: Some(description.to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default,
-                holds: None,
-            }),
-        })
+        .map(|&(key, title, description, default)| fields::switch(key, title, description, default))
         .collect()
-}
-
-fn switch(key: &str) -> bool {
-    match get(key) {
-        Value::Switch(on) => on,
-        _ => false,
-    }
 }
 
 pub fn hooks() -> Result<Hooks, String> {
@@ -141,13 +126,7 @@ pub fn page(body: &Body) {
 
 pub fn deleted(payload: &Payload) {
     SEEN.with_borrow_mut(|all| {
-        if let Some(id) = payload.id() {
-            all.remove(&id);
-        }
-        for id in items(&payload.json(), "ids")
-            .iter()
-            .filter_map(Json::unsigned)
-        {
+        for id in deleted_ids(payload) {
             all.remove(&id);
         }
     });
@@ -172,8 +151,8 @@ fn replies(message: &Message) -> Vec<Spot> {
             all.range(target.id..)
                 .map(|(_, seen)| seen)
                 .filter(|seen| !hides_message(seen.id)),
-            switch(INCLUDE_PINGS),
-            switch(INCLUDE_AUTHOR),
+            fields::is_on(INCLUDE_PINGS),
+            fields::is_on(INCLUDE_AUTHOR),
         )
     })
     .into_iter()
@@ -215,7 +194,7 @@ fn page_through(replies: &[Spot]) {
 }
 
 pub fn row_shown(message: &Message) -> bool {
-    !switch(HIDE_BUTTON) || !replies(message).is_empty()
+    !fields::is_on(HIDE_BUTTON) || !replies(message).is_empty()
 }
 
 pub fn jump(message: &Message) {

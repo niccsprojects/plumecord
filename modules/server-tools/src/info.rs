@@ -1,13 +1,15 @@
 use std::cell::{Cell, RefCell};
 
+use plumecord_sdk::avatar;
+
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::ui::{
-    Action, Align, Choice, Component, Dialog, DialogSize, Image, MenuTarget, MessageAction,
-    Mounted, Node, Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, add_menu_action,
-    mount, open_dialog, open_url, toast,
+    Action, Align, Component, Dialog, DialogSize, Image, MenuTarget, MessageAction, Mounted, Node,
+    Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, add_menu_action, mount,
+    open_dialog, open_url, toast,
 };
-use crate::{Hook, times};
+use crate::{Hook, rows, times};
 
 const LEVELS: [&str; 5] = ["None", "Low", "Medium", "High", "Highest"];
 const LIST_HEIGHT: u32 = 480;
@@ -17,10 +19,8 @@ const OWNER: u32 = 20;
 const BANNER: (u32, u32) = (594, 334);
 const LARGE_ICON: u32 = 480;
 const LETTERS: usize = 5;
-const DEFAULT_AVATARS: u64 = 6;
 const FRIEND: i64 = 1;
 const BLOCKED: i64 = 2;
-const IGNORED: i64 = 0;
 const NO_SERVER: &str = "Discord has nothing about this server on this PC yet";
 const LOADED_ONLY: &str = "Only people Discord has loaded on this PC";
 const NO_MENU: &str = "the menu on a server was not found in this Discord version";
@@ -50,7 +50,8 @@ const SERVER: &str = "SELECT \
     FROM (SELECT k, CAST(v AS TEXT) AS g FROM guilds WHERE k = ?) server";
 
 const PEOPLE: &str = "SELECT \
-    CASE json_extract(CAST(r.v AS TEXT), '$.type') WHEN 1 THEN 1 WHEN 2 THEN 2 ELSE 0 END, \
+    json_extract(CAST(r.v AS TEXT), '$.type'), \
+    coalesce(json_extract(CAST(r.v AS TEXT), '$.user_ignored'), 0), \
     CAST(r.k AS INTEGER), \
     coalesce(json_extract(CAST(m.v AS TEXT), '$.nick'), \
         json_extract(CAST(u.v AS TEXT), '$.global_name'), \
@@ -61,7 +62,7 @@ const PEOPLE: &str = "SELECT \
     LEFT JOIN users u ON u.k = r.k \
     WHERE json_extract(CAST(r.v AS TEXT), '$.type') IN (1, 2) \
     OR json_extract(CAST(r.v AS TEXT), '$.user_ignored') = 1 \
-    ORDER BY 3 COLLATE NOCASE";
+    ORDER BY 4 COLLATE NOCASE";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -79,14 +80,14 @@ const TABS: [(Tab, &str, &str); 4] = [
 ];
 
 struct Person {
-    kind: i64,
+    kind: Option<i64>,
+    ignored: bool,
     id: u64,
     name: String,
     username: Option<String>,
     avatar: Option<String>,
 }
 
-#[derive(Default)]
 struct Server {
     name: String,
     description: Option<String>,
@@ -111,14 +112,8 @@ thread_local! {
 
 pub fn row() -> Result<Action, String> {
     let action = MessageAction {
-        row: Choice {
-            label: "Server Info".to_owned(),
-            icon: None,
-            danger: false,
-        },
-        priority: 0,
         conditional: false,
-        children: Vec::new(),
+        ..rows::row("Server Info", None)
     };
     add_menu_action(Hook::ServerInfo.into(), MenuTarget::Guild, &action)
         .map_err(|_| NO_MENU.to_owned())
@@ -205,12 +200,13 @@ fn facts(row: &[Field]) -> Option<Vec<(&'static str, String)>> {
 }
 
 fn person(row: &[Field]) -> Option<Person> {
-    let [kind, id, name, username, avatar] = row else {
+    let [kind, ignored, id, name, username, avatar] = row else {
         return None;
     };
     let id = u64::try_from(number_of(id)?).ok()?;
     Some(Person {
-        kind: number_of(kind)?,
+        kind: number_of(kind),
+        ignored: number_of(ignored) == Some(1),
         id,
         name: text_of(name).unwrap_or_else(|| format!("ID {id}")),
         username: text_of(username),
@@ -306,18 +302,6 @@ fn fact(title: &str, value: &str, owner: Option<&String>) -> Option<Node> {
     Some(pair)
 }
 
-fn avatar(id: u64, hash: Option<&String>) -> String {
-    hash.map_or_else(
-        || {
-            format!(
-                "https://cdn.discordapp.com/embed/avatars/{}.png",
-                (id >> 22) % DEFAULT_AVATARS
-            )
-        },
-        |hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.webp?size=64"),
-    )
-}
-
 fn person_row(index: usize, person: &Person) -> Option<Node> {
     let row = pressed(
         Hook::InfoPerson(u32::try_from(index).ok()?),
@@ -325,7 +309,7 @@ fn person_row(index: usize, person: &Person) -> Option<Node> {
     )?;
     put(
         &row,
-        round(avatar(person.id, person.avatar.as_ref()), AVATAR),
+        round(avatar(person.id, person.avatar.as_deref(), 64), AVATAR),
     );
     put(&row, text(&person.name, TextStyle::Body));
     if let Some(username) = person
@@ -340,16 +324,15 @@ fn person_row(index: usize, person: &Person) -> Option<Node> {
 
 impl Server {
     fn those(&self, tab: Tab) -> impl Iterator<Item = (usize, &Person)> {
-        let kind = match tab {
-            Tab::Server => None,
-            Tab::Friends => Some(FRIEND),
-            Tab::Blocked => Some(BLOCKED),
-            Tab::Ignored => Some(IGNORED),
-        };
         self.people
             .iter()
             .enumerate()
-            .filter(move |(_, person)| Some(person.kind) == kind)
+            .filter(move |(_, person)| match tab {
+                Tab::Server => false,
+                Tab::Friends => person.kind == Some(FRIEND),
+                Tab::Blocked => person.kind == Some(BLOCKED),
+                Tab::Ignored => person.ignored,
+            })
     }
 
     fn header(&self) -> Option<Node> {
@@ -536,7 +519,7 @@ pub async fn show(guild: u64) {
         }),
         owner: text_of(&row[3])
             .and_then(|owner| owner.parse().ok())
-            .map(|owner| (owner, avatar(owner, text_of(&row[13]).as_ref()))),
+            .map(|owner| (owner, avatar(owner, text_of(&row[13]).as_deref(), 64))),
         facts,
         people: people
             .map_or_default(|found| found.rows.iter().filter_map(|row| person(row)).collect()),

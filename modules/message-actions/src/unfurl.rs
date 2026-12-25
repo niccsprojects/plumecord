@@ -1,6 +1,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::hiding::{hides_media, spot};
+use crate::host::say_once;
+use crate::json::items;
 use crate::local::{bare_links, label, place_in, same_page};
 use crate::sunbird::plugin::discord_write::{Write, WriteMethod, send};
 use crate::sunbird::plugin::entities::Message;
@@ -9,7 +11,7 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::rewrite::enqueue;
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{Action, Choice, choose, toast};
-use crate::{Hook, ToJson, answered, clicked, is_refused, items, message_row, say_once, turn};
+use crate::{Hook, ToJson, answered, clicked, is_refused, message_row, turn};
 use sunbird_sdk::Event;
 
 const SUPPRESS_EMBEDS: u64 = 1 << 2;
@@ -44,6 +46,9 @@ fn urls(json: &Json, key: &str) -> Vec<String> {
 
 fn missing(message: &Message) -> Vec<String> {
     let json = message.json();
+    if items(&json, "embeds").len() >= MAX_EMBEDS {
+        return Vec::new();
+    }
     let content = message.content().unwrap_or_default();
     let clicked = clicked(&json);
     if clicked.is_none() && !content.contains("http") {

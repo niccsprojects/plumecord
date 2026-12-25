@@ -88,7 +88,7 @@ fn labels(risks: &BTreeSet<Risk>) -> String {
         .join(", ")
 }
 
-fn grants(grants: &BTreeSet<Grant>) -> String {
+pub fn grants(grants: &BTreeSet<Grant>) -> String {
     grants
         .iter()
         .map(|grant| grant.ident())

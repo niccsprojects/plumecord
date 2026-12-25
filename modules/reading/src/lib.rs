@@ -1,10 +1,12 @@
 use std::cell::RefCell;
 
 use plumecord_sdk::{Status, Switchboard, Unavailable};
-use sunbird::plugin::settings::{Choice, Kind, Select, Spec, Value, get as setting};
+use sunbird::plugin::settings::{Spec, Value, get as setting};
 use sunbird::plugin::tweaks::{Held as Switch, take};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
+
+plumecord_sdk::fields!(crate::sunbird::plugin);
 
 const THEMES: &str = include_str!("../../../crates/plumecord-themes/src/code/themes.tsv");
 const THEME: &str = "codeTheme";
@@ -111,55 +113,34 @@ fn look() -> Look {
     }
 }
 
-fn select(choices: impl Iterator<Item = (&'static str, &'static str)>, default: usize) -> Kind {
-    let options = choices
-        .map(|(value, label)| Choice {
-            value: value.to_owned(),
-            label: label.to_owned(),
-        })
-        .collect::<Vec<_>>();
-    Kind::Select(Select {
-        default: options[default].value.clone(),
-        options,
-    })
-}
-
 fn times() -> String {
     TIMES
-        .map(|(key, ..)| match setting(key) {
-            Value::Text(format) => format.replace(['\n', '\r'], " "),
-            _ => String::new(),
-        })
+        .map(|(key, ..)| fields::text_of(key).replace(['\n', '\r'], " "))
         .join("\n")
 }
 
 fn settings() -> Vec<Spec> {
     let mut specs = vec![
-        Spec {
-            key: THEME.to_owned(),
-            title: "Theme".to_owned(),
-            description: None,
-            kind: select(themes(), 0),
-        },
-        Spec {
-            key: ICONS.to_owned(),
-            title: "Language icons".to_owned(),
-            description: None,
-            kind: select(ICON_CHOICES.into_iter(), PLAIN_ICONS),
-        },
-        Spec {
-            key: OPACITY.to_owned(),
-            title: "Background".to_owned(),
-            description: Some("How much of the theme's background shows, 0 to 100".to_owned()),
-            kind: Kind::Number(100.0),
-        },
+        fields::select(THEME, "Theme", "", &themes().collect::<Vec<_>>()),
+        fields::select_from(
+            ICONS,
+            "Language icons",
+            "",
+            &ICON_CHOICES,
+            ICON_CHOICES[PLAIN_ICONS].0,
+        ),
+        fields::number(
+            OPACITY,
+            "Background",
+            "How much of the theme's background shows, 0 to 100",
+            100.0,
+        ),
     ];
-    specs.extend(TIMES.map(|(key, title, description, default)| Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Text(default.to_owned()),
-    }));
+    specs.extend(
+        TIMES.map(|(key, title, description, default)| {
+            fields::text(key, title, description, default)
+        }),
+    );
     specs
 }
 

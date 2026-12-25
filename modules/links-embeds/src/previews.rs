@@ -2,9 +2,11 @@ use std::cell::{Cell as Flag, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use plumecord_sdk::{Pacer, retry_after_ms};
+use plumecord_sdk::{Pacer, default_avatar, retry_after_ms};
 
 use crate::exports::sunbird::plugin::rewrite_handler::Verdict;
+use crate::host::{say_once, sleep_until};
+use crate::json::{flag, items, text, unsigned};
 use crate::links::{
     self, Access, Linked, ListMode, MessageLink, Overwrite, Picture, Place, allowed, can_read,
     discord_media, embeds_json, frame_json, message_links, plain,
@@ -16,16 +18,15 @@ use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
 use crate::sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
-use crate::sunbird::plugin::settings::{Choice, Kind, Select, Spec, Value, get as setting};
+use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
 use crate::sunbird::plugin::ui::{Decorator, Piece, Rendered, decorate};
-use crate::{Hook, Toggle, is_on, replies};
+use crate::{Hook, Toggle, fields, is_on, replies};
 use sunbird_sdk::{Api, Event};
 
 const GAP_MS: u64 = 1_000;
 const HISTORY_MS: u32 = 500;
 const SAVED_MS: u32 = 5_000;
-const LONGEST_SLEEP_MS: u64 = 3_600_000;
 const MOST_FOUND: usize = 500;
 const MOST_SHOWN: usize = 500;
 const MOST_WAITING: usize = 100;
@@ -117,52 +118,35 @@ thread_local! {
     static ROWS: RefCell<Option<Decorator>> = const { RefCell::new(None) };
     static BUSY: Flag<bool> = const { Flag::new(false) };
     static LOADING: Flag<Option<MessageLink>> = const { Flag::new(None) };
-    static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
-}
-
-pub fn say_once(level: Level, text: &'static str) {
-    if SAID.with_borrow_mut(|said| said.insert(text)) {
-        write(level, text);
-    }
 }
 
 pub fn settings() -> Vec<Spec> {
-    let choice = |value: &str, label: &str| Choice {
-        value: value.to_owned(),
-        label: label.to_owned(),
-    };
     vec![
-        Spec {
-            key: SMALL.to_owned(),
-            title: "Short preview".to_owned(),
-            description: Some("Author, text and pictures only".to_owned()),
-            kind: Kind::Select(Select {
-                options: vec![
-                    choice("never", "Never"),
-                    choice("prefer", "When nothing gets left out"),
-                    choice("always", "Always"),
-                ],
-                default: "never".to_owned(),
-            }),
-        },
-        Spec {
-            key: LIST_MODE.to_owned(),
-            title: "Servers, channels and people below".to_owned(),
-            description: Some("What happens to links to their messages".to_owned()),
-            kind: Kind::Select(Select {
-                options: vec![
-                    choice("blacklist", "Never preview them"),
-                    choice(WHITELIST, "Only preview them"),
-                ],
-                default: "blacklist".to_owned(),
-            }),
-        },
-        Spec {
-            key: ID_LIST.to_owned(),
-            title: "IDs".to_owned(),
-            description: Some("Server, channel or user IDs, separated by commas".to_owned()),
-            kind: Kind::Text(String::new()),
-        },
+        fields::select(
+            SMALL,
+            "Short preview",
+            "Author, text and pictures only",
+            &[
+                ("never", "Never"),
+                ("prefer", "When nothing gets left out"),
+                ("always", "Always"),
+            ],
+        ),
+        fields::select(
+            LIST_MODE,
+            "Servers, channels and people below",
+            "What happens to links to their messages",
+            &[
+                ("blacklist", "Never preview them"),
+                (WHITELIST, "Only preview them"),
+            ],
+        ),
+        fields::text(
+            ID_LIST,
+            "IDs",
+            "Server, channel or user IDs, separated by commas",
+            "",
+        ),
     ]
 }
 
@@ -174,8 +158,7 @@ pub fn watch() -> Result<(), String> {
 }
 
 pub fn sync() {
-    let on = |want: Want| want.is_on();
-    if ![Want::Preview, Want::Reply, Want::Tip].into_iter().any(on) {
+    if !Want::Preview.is_on() && !watches_replies() {
         WATCH.take();
     }
     if !Want::Preview.is_on() {
@@ -207,10 +190,8 @@ pub fn redraw_row(id: Option<u64>) {
 
 fn draws_row(original: &Original) -> bool {
     let whole = original.linked.files == 0 && original.linked.embeds.is_empty();
-    let small = match setting(SMALL) {
-        Value::Text(small) => small == "always" || small == "prefer" && whole,
-        _ => false,
-    };
+    let small = fields::text_of(SMALL);
+    let small = small == "always" || small == "prefer" && whole;
     !small && original.row.is_some() && ROWS.with_borrow(Option::is_some)
 }
 
@@ -239,22 +220,22 @@ pub fn render_row(id: u64) -> Option<Rendered> {
             .and_then(|found| found.original.row.clone())
     });
     let text = text.or_else(|| replies::row(id))?;
-    Some(Rendered {
+    Some(rendered(text))
+}
+
+pub fn rendered(text: String) -> Rendered {
+    Rendered {
         pieces: vec![Piece {
             text,
             color: None,
             icons: Vec::new(),
         }],
         tint: None,
-    })
+    }
 }
 
 fn hooks() -> Result<Hooks, String> {
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
+    let all = Filter::default();
     let events = [
         (Hook::Create, Event::MessageCreate),
         (Hook::Update, Event::MessageUpdate),
@@ -279,28 +260,17 @@ fn hooks() -> Result<Hooks, String> {
 }
 
 fn listed(link: &MessageLink, author: u64) -> bool {
-    let text = |key| match setting(key) {
-        Value::Text(text) => text,
-        _ => String::new(),
-    };
-    let mode = if text(LIST_MODE) == WHITELIST {
+    let mode = if fields::text_of(LIST_MODE) == WHITELIST {
         ListMode::Whitelist
     } else {
         ListMode::Blacklist
     };
-    allowed(link, author, mode, &links::parse_ids(&text(ID_LIST)))
-}
-
-pub fn text(json: &Json, key: &str) -> Option<String> {
-    json.get(key)?.text().filter(|text| !text.is_empty())
-}
-
-pub fn unsigned(json: &Json, key: &str) -> Option<u64> {
-    json.get(key)?.unsigned()
-}
-
-pub fn items(json: &Json, key: &str) -> Vec<Json> {
-    json.get(key).map_or_default(|list| list.items())
+    allowed(
+        link,
+        author,
+        mode,
+        &links::parse_ids(&fields::text_of(ID_LIST)),
+    )
 }
 
 impl State {
@@ -435,18 +405,17 @@ impl State {
         let embeds = self.embeds(&self.shown[at])?;
         let shown = &mut self.shown[at];
         shown.previewed = true;
-        Some(partial(shown, &embeds))
+        Some(preview(shown, &embeds))
     }
 }
 
-fn partial(shown: &Shown, embeds: &str) -> String {
-    let guild = shown
-        .guild
-        .map_or_default(|guild| format!("\"guild_id\":\"{guild}\","));
-    format!(
-        "{{\"id\":\"{}\",\"channel_id\":\"{}\",{guild}\"embeds\":{embeds}}}",
-        shown.id, shown.channel
-    )
+pub fn partial(id: u64, channel: u64, guild: Option<u64>, field: &str, value: &str) -> String {
+    let guild = guild.map_or_default(|guild| format!("\"guild_id\":\"{guild}\","));
+    format!("{{\"id\":\"{id}\",\"channel_id\":\"{channel}\",{guild}\"{field}\":{value}}}")
+}
+
+fn preview(shown: &Shown, embeds: &str) -> String {
+    partial(shown.id, shown.channel, shown.guild, "embeds", embeds)
 }
 
 fn key(link: &MessageLink) -> u64 {
@@ -706,13 +675,7 @@ async fn ask(link: &MessageLink, user: Option<u64>, want: Want) -> Asked {
     let Some(start) = PACER.with_borrow_mut(|pacer| pacer.next(now())) else {
         return Asked::Nothing;
     };
-    loop {
-        let left = start.saturating_sub(now()).min(LONGEST_SLEEP_MS);
-        let Ok(left @ 1..) = u32::try_from(left) else {
-            break;
-        };
-        sleep(left).await;
-    }
+    sleep_until(start).await;
     if !want.is_on() || current_user() != user {
         PACER.with_borrow_mut(|pacer| pacer.done(now()));
         return Asked::Nothing;
@@ -803,12 +766,12 @@ async fn place(link: &MessageLink) -> Option<Place> {
     let channel = cell(row, 0)?;
     let parent = cell(row, 1);
     let kind = unsigned(&channel, "type")?;
-    let flag = |json: &Json| json.get("nsfw").and_then(|flag| flag.boolean()) == Some(true);
+    let restricted = |channel: &Json| flag(channel, "nsfw");
     let (title, icon) = heading(link, kind, &channel, row);
     let place = Place {
         title,
         icon,
-        age_restricted: flag(&channel) || parent.as_ref().is_some_and(flag),
+        age_restricted: restricted(&channel) || parent.as_ref().is_some_and(restricted),
     };
     if link.guild.is_none() {
         return matches!(kind, 1 | 3).then_some(place);
@@ -929,12 +892,7 @@ fn image_url(folder: &str, id: u64, hash: &str) -> Option<String> {
 fn avatar(author: &Json) -> Option<String> {
     let id = unsigned(author, "id")?;
     let own = text(author, "avatar").and_then(|hash| image_url("avatars", id, &hash));
-    Some(own.unwrap_or_else(|| {
-        format!(
-            "https://cdn.discordapp.com/embed/avatars/{}.png",
-            (id >> 22) % 6
-        )
-    }))
+    Some(own.unwrap_or_else(|| default_avatar(id)))
 }
 
 fn original(message: &Json) -> Option<Original> {
@@ -999,7 +957,7 @@ fn take_back() {
     for shown in shown.iter().filter(|shown| shown.previewed) {
         let _ = enqueue(
             Event::MessageUpdate.name(),
-            &partial(shown, &format!("[{}]", shown.own.join(","))),
+            &preview(shown, &format!("[{}]", shown.own.join(","))),
         );
     }
 }

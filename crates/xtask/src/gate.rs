@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::dist::{TARGET, clean_commit, exec, run};
+use crate::notices::metadata;
 use crate::patched::{CHECK_ARGS, PACKAGES, deny_in};
 use crate::sunbird::{git, io_err, root, touches, with_patched_at};
 use crate::{GateArgs, XtaskError, audit, commits, module, patched, sunbird};
@@ -290,7 +291,7 @@ pub fn plan(
     if modules_all || seen.has("modules") || seen.has("patches") {
         steps.push(step(
             Kind::ModuleCheck,
-            seen.why(&["modules-all", "modules", "patches"]),
+            seen.why(&["modules-all", "modules", "crates", "patches"]),
         ));
     }
     let mut module_tests: Option<Option<BTreeSet<String>>> = if modules_all || seen.has("harness") {
@@ -301,7 +302,11 @@ pub fn plan(
         Some(Some(built))
     };
     let mut plugin_tests: Option<Option<BTreeSet<String>>> = None;
-    let mut linux_why = vec![seen.why(&["modules-all", "modules", "harness"])];
+    let mut linux_why = vec![seen.why(if modules_all {
+        &["modules-all", "modules", "crates", "harness"]
+    } else {
+        &["modules-all", "modules", "harness"]
+    })];
     if seen.has("patches") || seen.has("sunbird-deny") {
         let why = seen.why(&["patches", "sunbird-deny"]);
         steps.push(step(Kind::SunbirdCheck, why.clone()));
@@ -374,25 +379,8 @@ fn linux_steps(
 }
 
 fn members(workspace: &Path) -> Result<Vec<Member>, XtaskError> {
-    let output = Command::new("cargo")
-        .current_dir(workspace)
-        .args([
-            "metadata",
-            "--no-deps",
-            "--offline",
-            "--format-version",
-            "1",
-        ])
-        .output()
-        .map_err(io_err("cargo metadata"))?;
-    if !output.status.success() {
-        return Err(XtaskError::Build(format!(
-            "cargo metadata in {} failed\n{}",
-            workspace.display(),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&metadata(workspace, &["--no-deps", "--offline"])?)?;
     let root = Path::new(value["workspace_root"].as_str().unwrap_or_default());
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
     Ok(value["packages"]
@@ -432,6 +420,7 @@ fn changed(root: &Path, base: &str) -> Result<(String, Vec<String>), XtaskError>
         &[
             "diff",
             "--name-only",
+            "--no-renames",
             "--ignore-submodules=all",
             &merge_base,
         ],
@@ -754,6 +743,13 @@ mod tests {
         write("crates/c/src/lib.rs");
         let (_, files) = changed(root, "HEAD~1").unwrap();
         assert_eq!(files, ["crates/b/src/lib.rs", "modules/m/src/lib.rs"]);
+        std::fs::create_dir_all(root.join("crates/d/src")).unwrap();
+        git(root, &["mv", "crates/a/src/lib.rs", "crates/d/src/lib.rs"]).unwrap();
+        let (_, files) = changed(root, "HEAD").unwrap();
+        assert!(
+            files.contains(&"crates/a/src/lib.rs".to_owned()),
+            "{files:?}"
+        );
     }
 
     #[test]
@@ -770,6 +766,10 @@ mod tests {
         assert!(got.contains(&Kind::ModuleClippy(None)));
         assert!(got.contains(&Kind::ModuleCheck));
         assert!(got.contains(&Kind::Linux(Some("cargo xtask module test".to_owned()))));
+        let changed = ["crates/plumecord-manifest/src/lib.rs".to_owned()];
+        for step in plan(&changed, &BTreeMap::new(), &cx(), false) {
+            assert!(!step.why.is_empty(), "{:?}", step.kind);
+        }
     }
 
     #[test]
@@ -799,7 +799,10 @@ mod tests {
         assert!(got.contains(&Kind::ModuleCheck));
         assert!(got.contains(&Kind::SunbirdCrates {
             deny: false,
-            test: vec!["phoenix-runtime-desktop".to_owned()],
+            test: vec![
+                "phoenix-hook".to_owned(),
+                "phoenix-runtime-desktop".to_owned(),
+            ],
             harness: false,
         }));
         assert!(

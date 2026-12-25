@@ -12,23 +12,24 @@ use std::collections::{HashMap, HashSet};
 
 use exports::sunbird::plugin::rewrite_handler::Verdict;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+use json::items;
 use plumecord_sdk::{Account, AccountScope, Status, Switchboard, ToggleSet as _, Unavailable};
 use rules::{
-    CAPS, Caps, Owner, Rows, SAVE_EVERY_MS, Size, Tab, attribute, clipped, elements, export,
-    ghost_ping, instant, keep, owed, parse_ids, read_back, released, save_due, shown_to, toggled,
+    CAPS, Caps, DAY, Rows, SAVE_EVERY_MS, Size, Tab, clipped, elements, export, ghost_ping,
+    instant, keep, owed, parse_ids, read_back, released, save_due, shown_to, toggled,
 };
 use sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Request, Response, Route};
 use sunbird::plugin::discord_write::intercept_responses;
 use sunbird::plugin::entities::{Attachment, Body, Message, MessageFlags, User};
 use sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
-use sunbird::plugin::host::{current_user, defer, now, running_on, sleep};
+use sunbird::plugin::host::{current_user, defer, now, sleep};
 use sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::rewrite::{enqueue, intercept, set_raw_json};
-use sunbird::plugin::settings::{self, Kind, Spec, SwitchSpec, Value};
+use sunbird::plugin::settings::{self, Spec, Value};
 use sunbird::plugin::storage;
 use sunbird::plugin::stores::{Cell, sql};
-use sunbird::plugin::types::{Icon, Place, Platform};
+use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{
     Action, Choice, Decorator, MenuTarget, MessageAction, Piece, Rendered, UiError,
     add_menu_action, add_message_action, choose, copy, current_place, decorate, toast,
@@ -38,6 +39,9 @@ use sunbird_sdk::{Api, Decoration, Event};
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::times!(crate::sunbird::plugin);
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::rows!(crate::sunbird::plugin);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
@@ -211,6 +215,10 @@ const SAVE_SLICE: usize = 100;
 const SAVED_SLACK: usize = 65_536;
 const SLOW_SAVE_MS: u64 = 1_000;
 const LOAD_WAIT_MS: u32 = 20;
+const CLEAR_WAIT_MS: u32 = 100;
+const CLEAR_CHECKS: u32 = 30;
+const SETTLED: &str = "sunbird:settled";
+const STILL_IN_USE: &str = "The log won't show again. Another program still has its file open, it is emptied as soon as that is free";
 const SAVED: &str = "history:";
 const HELD: &str = "held";
 const IGNORED: &str = "ignored:";
@@ -218,7 +226,6 @@ const SAVED_CAPS: Caps = Caps {
     rows: CAPS.rows,
     bytes: CAPS.bytes - 1,
 };
-const DAY: u64 = 86_400_000;
 const NAMES_LIMIT: usize = 4096;
 const KNOWN_LIMIT: usize = 2048;
 const MARKUP: &str = "message-content-markup";
@@ -385,91 +392,69 @@ const UNUSED_AUTHOR_FIELDS: [&str; 5] = [
     "display_name_styles",
 ];
 
-fn spec(key: &str, title: &str, description: Option<&str>, kind: Kind) -> Spec {
-    Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: description.map(str::to_owned),
-        kind,
-    }
-}
-
 fn switch_spec(&(key, title, description, default): &(&str, &str, &str, bool)) -> Spec {
-    spec(
-        key,
-        title,
-        Some(description),
-        Kind::Switch(SwitchSpec {
-            default,
-            holds: None,
-        }),
-    )
+    fields::switch(key, title, description, default)
 }
 
 fn settings_page() -> Vec<Spec> {
     let mut specs = vec![switch_spec(&SWITCHES[0]), looks::style_spec()];
     specs.push(switch_spec(&SWITCHES[8]));
     specs.extend(SWITCHES[1..6].iter().map(switch_spec));
-    specs.extend(LISTS.iter().map(|&(key, title, description)| {
-        spec(key, title, Some(description), Kind::Text(String::new()))
-    }));
+    specs.extend(
+        LISTS
+            .iter()
+            .map(|&(key, title, description)| fields::text(key, title, description, "")),
+    );
     specs.push(switch_spec(&SWITCHES[6]));
-    specs.push(spec(
+    specs.push(fields::number(
         DAYS_TO_KEEP,
         "Days to keep saved history",
-        Some("0 keeps it until the space for it is full"),
-        Kind::Number(DAYS_DEFAULT),
+        "0 keeps it until the space for it is full",
+        DAYS_DEFAULT,
     ));
     specs.extend(SWITCHES[9..11].iter().map(switch_spec));
-    specs.push(spec(
+    specs.push(fields::number(
         PER_PAGE,
         "Messages per page",
-        Some("How many the log window shows at once"),
-        Kind::Number(50.0),
+        "How many the log window shows at once",
+        50.0,
     ));
     specs.push(switch_spec(&SWITCHES[7]));
     specs.extend(SWITCHES[11..].iter().map(switch_spec));
-    specs.extend(
-        [
-            (
-                ALWAYS_LOG,
-                "Always logged",
-                "IDs kept even with Ignore bots or Ignore muted channels on",
-            ),
-            (
-                NEVER_LOG,
-                "Never logged",
-                "User, channel or server IDs. Adds to the Ignored lists",
-            ),
-        ]
-        .map(|(key, title, description)| {
-            spec(key, title, Some(description), Kind::Text(String::new()))
-        }),
-    );
-    specs.push(spec(
-        EXPORT_LOG,
-        "Copy log as JSON",
-        Some("Everything kept for this account, to your clipboard"),
-        Kind::Button(None),
-    ));
-    specs.push(spec(
-        SAVE_LOG,
-        "Save log to a file",
-        Some("Everything kept for this account, where you choose"),
-        Kind::Button(None),
-    ));
-    specs.push(spec(
-        READ_LOG,
-        "Add a log from a file",
-        Some("One saved here or by MessageLoggerEnhanced. What is already kept stays"),
-        Kind::Button(None),
-    ));
-    specs.push(spec(
-        CLEAR_SAVED,
-        "Clear log",
-        Some("Deletes everything kept for this account on this PC"),
-        Kind::Button(None),
-    ));
+    specs.extend([
+        fields::text(
+            ALWAYS_LOG,
+            "Always logged",
+            "IDs kept even with Ignore bots or Ignore muted channels on",
+            "",
+        ),
+        fields::text(
+            NEVER_LOG,
+            "Never logged",
+            "User, channel or server IDs. Adds to the Ignored lists",
+            "",
+        ),
+        fields::button(
+            EXPORT_LOG,
+            "Copy log as JSON",
+            "Everything kept for this account, to your clipboard",
+        ),
+        fields::button(
+            SAVE_LOG,
+            "Save log to a file",
+            "Everything kept for this account, where you choose",
+        ),
+        fields::button(
+            READ_LOG,
+            "Add a log from a file",
+            "One saved here or by MessageLoggerEnhanced. What is already kept stays",
+        ),
+        fields::button(
+            CLEAR_SAVED,
+            "Clear log",
+            "Deletes everything kept for this account on this PC",
+        ),
+    ]);
     specs
 }
 
@@ -482,13 +467,6 @@ fn switch(key: &str) -> bool {
     }
 }
 
-fn text(key: &str) -> String {
-    match settings::get(key) {
-        Value::Text(text) => text,
-        _ => String::new(),
-    }
-}
-
 fn menu_ignored(key: &str) -> String {
     storage::get(&format!("{IGNORED}{key}"))
         .as_deref()
@@ -497,7 +475,7 @@ fn menu_ignored(key: &str) -> String {
 }
 
 fn ignore_list(key: &str) -> String {
-    format!("{} {}", text(key), menu_ignored(key))
+    format!("{} {}", fields::text_of(key), menu_ignored(key))
 }
 
 #[expect(
@@ -636,7 +614,6 @@ struct Names {
     nicks: HashMap<(u64, u64), String>,
     channels: HashMap<u64, String>,
     roles: HashMap<u64, String>,
-    asked: HashSet<(u64, markup::Mention)>,
 }
 
 impl Names {
@@ -738,7 +715,6 @@ thread_local! {
     static KNOWN: RefCell<AccountScope<HashMap<u64, bool>>> = const { RefCell::new(AccountScope::new()) };
     static MUTED: RefCell<AccountScope<HashSet<u64>>> = const { RefCell::new(AccountScope::new()) };
     static LEFT_OUT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
-    static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
     static DIRTY: Flag<bool> = const { Flag::new(false) };
     static ARMED: Flag<bool> = const { Flag::new(false) };
     static LOOKING: Flag<bool> = const { Flag::new(false) };
@@ -779,16 +755,9 @@ fn redraw(id: Option<u64>) {
 }
 
 fn menu_row(label: &str, icon: Option<&str>, danger: bool) -> MessageAction {
-    MessageAction {
-        row: Choice {
-            label: label.to_owned(),
-            icon: icon.map(|name| Icon::Mana(name.to_owned())),
-            danger,
-        },
-        priority: 0,
-        conditional: true,
-        children: Vec::new(),
-    }
+    let mut action = rows::row(label, icon);
+    action.row.danger = danger;
+    action
 }
 
 fn add_menu_row(tag: Hook, label: &str, icon: Option<&str>, danger: bool) -> Option<Action> {
@@ -802,6 +771,18 @@ fn add_menu_row(tag: Hook, label: &str, icon: Option<&str>, danger: bool) -> Opt
         .ok()
 }
 
+fn add_target_row(tag: Hook, target: MenuTarget, action: &MessageAction) -> Option<Action> {
+    match add_menu_action(tag.into(), target, action) {
+        Ok(row) => return Some(row),
+        Err(UiError::NotOnThisPlatform) => {}
+        Err(err) => write(
+            Level::Warn,
+            &format!("{} is unavailable ({err:?})", action.row.label),
+        ),
+    }
+    None
+}
+
 fn add_ignore_rows() -> Vec<Action> {
     let mut rows = Vec::new();
     for target in [MenuTarget::User, MenuTarget::Channel, MenuTarget::Guild] {
@@ -809,11 +790,8 @@ fn add_ignore_rows() -> Vec<Action> {
             (Hook::Unignore, "Stop ignoring in Message Logger", "Eye"),
             (Hook::Ignore, "Ignore in Message Logger", "EyeSlash"),
         ] {
-            match add_menu_action(tag.into(), target, &menu_row(label, Some(icon), false)) {
-                Ok(row) => rows.push(row),
-                Err(UiError::NotOnThisPlatform) => {}
-                Err(err) => write(Level::Warn, &format!("{label} is unavailable ({err:?})")),
-            }
+            let action = menu_row(label, Some(icon), false);
+            rows.extend(add_target_row(tag, target, &action));
         }
     }
     rows
@@ -851,11 +829,7 @@ async fn toggle_listed(key: &str, id: u64) {
 }
 
 fn hooks() -> Result<Logger, String> {
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
+    let all = Filter::default();
     let mut hooks = vec![subscribe(Hook::Ready.into(), Event::Ready.name(), all)?];
     for (tag, event) in [
         (Hook::Create, Event::MessageCreate),
@@ -872,17 +846,8 @@ fn hooks() -> Result<Logger, String> {
         hooks.push(intercept(tag.into(), event.name(), all)?);
     }
     hooks.extend(subscribe(Hook::Mutes.into(), USER_GUILD_SETTINGS_UPDATE, all).ok());
-    let (history, deleted) = if let Ok(history) = decorate(Hook::History.into(), MARKUP, 1) {
-        HOST_MARKUP.set(true);
-        (history, decorate(Hook::Deleted.into(), MARKUP, 1)?)
-    } else {
-        HOST_MARKUP.set(false);
-        let place = Decoration::MessageContent.name();
-        (
-            decorate(Hook::History.into(), place, 1)?,
-            decorate(Hook::Deleted.into(), place, 1)?,
-        )
-    };
+    let history = decorate(Hook::History.into(), MARKUP, 1)?;
+    let deleted = decorate(Hook::Deleted.into(), MARKUP, 1)?;
     let marks = marks();
     let clearing = clearing::offer();
     let menu = add_ignore_rows();
@@ -964,13 +929,6 @@ fn sync() -> Status {
 
 fn excluded_id(list: &str, id: Option<u64>) -> bool {
     id.is_some_and(|id| parse_ids(list).contains(&id))
-}
-
-fn desktop() -> bool {
-    matches!(
-        running_on(),
-        Platform::Windows | Platform::Linux | Platform::Macos
-    )
 }
 
 fn excluded(
@@ -1250,9 +1208,7 @@ fn mentioned(entry: &Entry, snapshot: Option<&Json>) -> Vec<u64> {
         .collect::<Vec<_>>();
     if let Some(snapshot) = snapshot {
         ids.extend(
-            snapshot
-                .get("mentions")
-                .map_or_else(Vec::new, |value| value.items())
+            items(snapshot, "mentions")
                 .iter()
                 .filter_map(|user| user.get("id")?.unsigned()),
         );
@@ -1421,8 +1377,7 @@ async fn save() {
 }
 
 async fn export_log() {
-    let Some(account) = current_user() else {
-        toast("Couldn't tell which account is signed in");
+    let Some(account) = files::account() else {
         return;
     };
     bound(account).await;
@@ -1488,20 +1443,18 @@ fn restored_row(mut row: SavedRow, account: u64, options: &Options) -> Option<En
     if excluded(options, row.author, row.channel, row.guild, bot, true) {
         return None;
     }
-    let message = row.message.filter(|_| {
+    let snapshot = snapshot.filter(|value| {
         row.author.is_some()
-            && snapshot.is_some_and(|value| {
-                value.get("id").and_then(|id| id.unsigned()) == Some(row.id)
-                    && value
-                        .get("timestamp")
-                        .and_then(|value| value.text())
-                        .is_some()
-                    && value
-                        .get("author")
-                        .and_then(|author| author.get("id"))
-                        .and_then(|id| id.unsigned())
-                        == row.author
-            })
+            && value.get("id").and_then(|id| id.unsigned()) == Some(row.id)
+            && value
+                .get("timestamp")
+                .and_then(|value| value.text())
+                .is_some()
+            && value
+                .get("author")
+                .and_then(|author| author.get("id"))
+                .and_then(|id| id.unsigned())
+                == row.author
     });
     let mut changes = row.changes;
     changes.drain(..changes.len().saturating_sub(CHANGES_LIMIT));
@@ -1517,11 +1470,10 @@ fn restored_row(mut row: SavedRow, account: u64, options: &Options) -> Option<En
         guild: row.guild,
         author: row.author,
         bot,
-        message,
+        message: row.message.filter(|_| snapshot.is_some()),
         owner: Some(owner),
         ghost: false,
     };
-    let snapshot = entry.message.as_deref().and_then(Json::parse);
     entry.ghost = is_ghost(&entry, snapshot.as_ref());
     Some(entry)
 }
@@ -1710,28 +1662,6 @@ fn history_markup(entry: &Entry) -> String {
         .join("\n")
 }
 
-fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
-    let at = now();
-    entry
-        .changes
-        .iter()
-        .map(|change| {
-            if change.removed {
-                format!("Removed {} · {}", change.text, clock(change.at))
-            } else {
-                let text = markup::plain(&change.text, names, at);
-                let shown = if text.trim().is_empty() {
-                    "(empty)"
-                } else {
-                    &text
-                };
-                format!("{shown} (edited {})", clock(change.at))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn mark_deleted(options: &Options, id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
     let marked = STATE.with_borrow_mut(|state| {
         if state.skipped.contains(&id) {
@@ -1787,31 +1717,28 @@ fn mark_deleted(options: &Options, id: u64, channel: Option<u64>, guild: Option<
 }
 
 async fn cached(id: u64, channel: Option<u64>) -> Result<Option<Entry>, String> {
-    let mut lookups = Vec::new();
-    if let Some(channel) = channel {
-        lookups.push((
-            "SELECT CAST(v AS TEXT) FROM messages WHERE k = ? LIMIT 1",
-            format!("{channel:020}:{id:020}"),
-        ));
-    }
-    lookups.push((
-        "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1",
-        format!("%{id:020}"),
-    ));
-    for (query, key) in lookups {
-        let rows = sql(query.to_owned(), vec![key])
-            .await
-            .inspect_err(|err| write(Level::Warn, &format!("reading message {id}: {err:?}")))?;
-        if let Some(entry) = rows
-            .rows
-            .first()
-            .and_then(|row| cell_text(row.first()))
-            .and_then(|text| entry_from_json(id, &text))
-        {
-            return Ok(Some(entry));
-        }
-    }
-    Ok(None)
+    let (query, key) = channel.map_or_else(
+        || {
+            (
+                "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1",
+                format!("%{id:020}"),
+            )
+        },
+        |channel| {
+            (
+                "SELECT CAST(v AS TEXT) FROM messages WHERE k = ? LIMIT 1",
+                format!("{channel:020}:{id:020}"),
+            )
+        },
+    );
+    let rows = sql(query.to_owned(), vec![key])
+        .await
+        .inspect_err(|err| write(Level::Warn, &format!("reading message {id}: {err:?}")))?;
+    Ok(rows
+        .rows
+        .first()
+        .and_then(|row| cell_text(row.first()))
+        .and_then(|text| entry_from_json(id, &text)))
 }
 
 fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
@@ -1821,9 +1748,7 @@ fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
     }
     copy.get("timestamp")?.text()?;
     let author = copy.get("author")?;
-    let attachments = copy
-        .get("attachments")
-        .map_or_else(Vec::new, |value| value.items())
+    let attachments = items(&copy, "attachments")
         .iter()
         .filter_map(|attachment| {
             Some(AttachmentData {
@@ -1835,14 +1760,13 @@ fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
             })
         })
         .collect();
-    let entry = Entry {
+    copy.remove_deep(&unused_fields(), None);
+    Some(Entry {
         content: copy
             .get("content")
             .and_then(|content| content.text())
             .unwrap_or_default(),
         attachments,
-        changes: Vec::new(),
-        deleted_at: None,
         channel: copy.get("channel_id").and_then(|id| id.unsigned()),
         guild: copy.get("guild_id").and_then(|id| id.unsigned()),
         author: Some(author.get("id")?.unsigned()?),
@@ -1852,14 +1776,8 @@ fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
                 .and_then(|bot| bot.boolean())
                 .unwrap_or(false),
         ),
-        message: None,
-        owner: None,
-        ghost: false,
-    };
-    copy.remove_deep(&unused_fields(), None);
-    Some(Entry {
         message: Some(copy.to_text()),
-        ..entry
+        ..Entry::default()
     })
 }
 
@@ -1983,7 +1901,7 @@ async fn fill_deleted(id: u64, again: bool) {
             entry.deleted_at.is_some() && !excluded_entry(&options, entry, state.account)
         })
     });
-    if !kept || (filled != Filled::Yes && (!desktop() || options.ignore_self)) {
+    if !kept || (filled != Filled::Yes && options.ignore_self) {
         forget(id);
     } else {
         redraw(Some(id));
@@ -2188,8 +2106,7 @@ fn remove(id: u64) {
 }
 
 async fn clear_saved() {
-    let Some(account) = current_user() else {
-        toast("Couldn't tell which account is signed in");
+    let Some(account) = files::account() else {
         return;
     };
     bound(account).await;
@@ -2201,36 +2118,28 @@ async fn clear_saved() {
             .map(|(id, _)| *id)
             .collect::<Vec<_>>()
     });
-    for id in ids {
-        forget(id);
-    }
-    new_save();
+    clearing::forget_all(&ids);
     storage::delete(&format!("{SAVED}{account}"));
     storage::delete(&format!("{VOUCHES}:{account}"));
+    save_held();
+    for _ in 0..CLEAR_CHECKS {
+        if storage::get(SETTLED).as_deref() == Some("true") {
+            toast("Message log cleared");
+            return;
+        }
+        sleep(CLEAR_WAIT_MS).await;
+    }
+    toast(STILL_IN_USE);
+}
+
+async fn confirm(title: &str, text: String) -> bool {
+    let options = ["Clear", "Cancel"].map(|label| menu_row(label, None, label == "Clear").row);
+    choose(Some(title.to_owned()), Some(text), options.to_vec()).await == Some(0)
 }
 
 async fn confirm_clear() {
-    let options = vec![
-        Choice {
-            label: "Clear".to_owned(),
-            icon: None,
-            danger: true,
-        },
-        Choice {
-            label: "Cancel".to_owned(),
-            icon: None,
-            danger: false,
-        },
-    ];
-    let picked = choose(
-        Some("Clear the whole message log?".to_owned()),
-        Some(
-            "Deletes every message and edit kept for this account, saved ones included".to_owned(),
-        ),
-        options,
-    )
-    .await;
-    if picked == Some(0) {
+    let text = "Deletes every message and edit kept for this account, saved ones included";
+    if confirm("Clear the whole message log?", text.to_owned()).await {
         clear_saved().await;
     }
 }
@@ -2318,11 +2227,8 @@ fn with_removed(message: &Json, old: Option<&Entry>, removed: &[AttachmentData])
     let original = old
         .and_then(|entry| entry.message.as_deref())
         .and_then(Json::parse)
-        .and_then(|value| value.get("attachments"))
-        .map_or_else(Vec::new, |value| value.items());
-    let mut attachments = message
-        .get("attachments")
-        .map_or_else(Vec::new, |value| value.items());
+        .map_or_default(|value| items(&value, "attachments"));
+    let mut attachments = items(message, "attachments");
     attachments.extend(original.into_iter().filter(|attachment| {
         attachment
             .get("id")
@@ -2529,9 +2435,7 @@ fn on_missed_delete(id: u64) {
 }
 
 fn mark_bulk(options: &Options, bulk: &Json) -> (Vec<u64>, Vec<u64>) {
-    let ids = bulk
-        .get("ids")
-        .map_or_else(Vec::new, |value| value.items())
+    let ids = items(bulk, "ids")
         .iter()
         .filter_map(Json::unsigned)
         .collect::<Vec<_>>();
@@ -2764,13 +2668,6 @@ fn show_again(message: &Json) {
     }
 }
 
-const fn front_id(account: Account) -> Option<u64> {
-    match account {
-        Account::Front(user) => Some(user),
-        Account::Unknown => None,
-    }
-}
-
 async fn channel_known(front: Account, channel: u64) -> Option<bool> {
     let cached = KNOWN
         .with_borrow_mut(|known| {
@@ -2834,18 +2731,17 @@ async fn attribute_entry(id: u64) {
         Some(true) => held(id, channel).await.filter(|_| host::account() == front),
         known => known,
     };
-    if front_id(front).is_none() || known.is_none() {
+    let (Account::Front(owner), Some(known)) = (front, known) else {
         look_later(id);
         return;
-    }
-    let owner = attribute(front_id(front), known);
-    if owner == Owner::Unknown {
+    };
+    if !known {
         return;
     }
     let attributed = STATE.with_borrow_mut(|state| {
         state.seen.get_mut(&id).is_some_and(|entry| {
-            entry.owner = entry.owner.or_else(|| owner.into());
-            entry.owner.is_some()
+            entry.owner = entry.owner.or(Some(owner));
+            true
         })
     });
     if attributed {
@@ -2883,9 +2779,7 @@ async fn rows(query: String, args: Vec<String>) -> Vec<Vec<Cell>> {
 }
 
 fn names_in(snapshot: &Json, found: &mut Names) {
-    let mut users = snapshot
-        .get("mentions")
-        .map_or_else(Vec::new, |value| value.items());
+    let mut users = items(snapshot, "mentions");
     users.extend(snapshot.get("author"));
     for user in users {
         let Some(id) = user.get("id").and_then(|id| id.unsigned()) else {
@@ -3035,28 +2929,11 @@ fn learn_names(found: Names) {
     });
 }
 
-fn render_history(id: u64, entry: &Entry) -> Rendered {
-    let color = entry.deleted_at.is_some().then_some(RED);
-    let text = if HOST_MARKUP.get() {
-        history_markup(entry)
-    } else {
-        let guild = entry.guild;
-        let (text, missing) = NAMES.with_borrow_mut(|names| {
-            let mut missing = false;
-            for mention in history_mentions(entry) {
-                missing |= names.asked.insert((guild.unwrap_or(0), mention));
-            }
-            (history_text(entry, &InGuild { names, guild }), missing)
-        });
-        if missing {
-            defer(Hook::Names.into(), id);
-        }
-        text
-    };
+fn render_history(entry: &Entry) -> Rendered {
     Rendered {
         pieces: vec![Piece {
-            text,
-            color,
+            text: history_markup(entry),
+            color: entry.deleted_at.is_some().then_some(RED),
             icons: Vec::new(),
         }],
         tint: None,
@@ -3160,6 +3037,9 @@ module! {
                     | ALWAYS_LOG
                     | NEVER_LOG
                     | ALWAYS_DMS
+                    | ALWAYS_CURRENT
+                    | KEEP_EDITS
+                    | IGNORE_MUTED
             ) {
                 redraw(None);
             }
@@ -3238,7 +3118,7 @@ module! {
             })?;
             match tag {
                 Hook::History if options.keep_edits && !entry.changes.is_empty() => {
-                    Some(render_history(id, &entry))
+                    Some(render_history(&entry))
                 }
                 Hook::Deleted => entry.deleted_at.and_then(|_| render_deleted(id, &entry)),
                 Hook::Look => entry.deleted_at.and_then(|_| looks::render(id)),
@@ -3296,23 +3176,17 @@ module! {
         }
 
         async fn message_action(tag: Hook, child: Option<u32>, message: &Message) {
+            if tag == Hook::LogMenu {
+                menus::press_message(child, message).await;
+                return;
+            }
+            let Some(id) = message.id() else {
+                return;
+            };
             match tag {
-                Hook::LogMenu => menus::press_message(child, message).await,
-                Hook::Edits => {
-                    if let Some(id) = message.id() {
-                        versions::open(id);
-                    }
-                }
-                Hook::Highlight => {
-                    if let Some(id) = message.id() {
-                        looks::toggle_highlight(id);
-                    }
-                }
-                _ => {
-                    if let Some(id) = message.id() {
-                        clearing::press(tag, id);
-                    }
-                }
+                Hook::Edits => versions::open(id),
+                Hook::Highlight => looks::toggle_highlight(id),
+                _ => clearing::press(tag, id),
             }
         }
 

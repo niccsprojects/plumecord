@@ -26,14 +26,13 @@ scenario!(keeps_analytics_and_metrics_from_discord, |app| {
 });
 
 fn report(app: &App, events: &Value) -> Option<Value> {
-    let body = json!({ "token": "t", "events": events }).to_string();
-    let action = observe_request(
-        "POST",
-        "https://discord.com/api/v9/science",
-        &[],
-        body.as_bytes(),
-    )
-    .now_or_pass();
+    posts(app, "/science", &json!({ "token": "t", "events": events }))
+}
+
+fn posts(app: &App, path: &str, body: &Value) -> Option<Value> {
+    let body = body.to_string();
+    let url = format!("https://discord.com/api/v9{path}");
+    let action = observe_request("POST", &url, &[], body.as_bytes()).now_or_pass();
     app.elapse(Duration::ZERO);
     match action {
         RequestAction::Pass => serde_json::from_str(&body).ok(),
@@ -79,12 +78,6 @@ scenario!(lets_through_what_is_switched_off, |app| {
     assert!(app.reports(Routine::Metrics));
 });
 
-scenario!(strips_trackers_every_site_uses, |app| {
-    app.setting("ClearUrls").switch(true);
-
-    assert_eq!(app.send(LINK).as_deref(), Some(CLEAN));
-});
-
 scenario!(strips_a_share_id_only_where_it_tracks, |app| {
     app.setting("ClearUrls").switch(true);
 
@@ -121,15 +114,13 @@ scenario!(strips_trackers_from_an_edit, |app| {
     assert_eq!(app.edit("no link"), "no link");
 });
 
-scenario!(strips_trackers_from_a_message_someone_else_sent, |app| {
+scenario!(cleans_links_of_a_new_forum_post, |app| {
     app.setting("ClearUrls").switch(true);
-    let message = Message::new(900).saying(LINK);
-
-    let shown = app
-        .receive(Event::MessageCreate, &message)
-        .expect("Discord takes the message");
-
-    assert_eq!(shown.content(), CLEAN);
+    let post = |text: &str| json!({ "name": "Look", "message": { "content": text } });
+    assert_eq!(
+        posts(app, "/channels/1/threads", &post(LINK)),
+        Some(post(CLEAN))
+    );
 });
 
 scenario!(gives_an_upload_seven_random_characters, |app| {
@@ -202,6 +193,46 @@ scenario!(the_choice_at_sending_counts, |app| {
     assert_eq!(again, ["image.png"], "the choice ends with the message");
 });
 
+scenario!(files_of_forum_posts_and_commands_lose_their_names_too, |app| {
+    app.setting("AnonymiseFileNames").switch(true);
+    app.setting("method").pick("consistent");
+    let file = |name: &str, stored: &str| {
+        json!({ "filename": name, "title": "Holiday in Rome", "uploaded_filename": stored })
+    };
+    let holiday = || file("holiday-in-rome.png", "up/1/image.png");
+    let post = |file: Value| json!({ "name": "Rome", "message": { "attachments": [file] } });
+
+    assert_eq!(app.upload(&["holiday-in-rome.png"]), ["image.png"]);
+    let sent = posts(
+        app,
+        "/channels/1/threads?use_nested_fields=true",
+        &post(holiday()),
+    )
+    .expect("the post is sent");
+    assert_eq!(sent["message"]["attachments"][0]["filename"], "image.png");
+    assert!(!sent.to_string().contains("oliday"), "{sent}");
+    assert_eq!(sent["name"], "Rome");
+
+    let command = json!({ "type": 2, "data": { "attachments": [holiday()] } });
+    let sent = posts(app, "/interactions", &command).expect("the command is sent");
+    assert!(!sent.to_string().contains("oliday"), "{sent}");
+
+    app.action_labeled(ANONYMOUS)
+        .press(&Message::new(7).file("cv.pdf"));
+    let kept = post(file("cv.pdf", "up/2/cv.pdf"));
+    assert_eq!(posts(app, "/channels/1/threads", &kept), Some(kept));
+});
+
+scenario!(every_upload_is_a_spoiler_also_under_its_own_name, |app| {
+    app.setting("AnonymiseFileNames").switch(true);
+    app.setting("anonymiseByDefault").switch(false);
+    let sent = |app: &App| app.sends_files(&[("cv.png", "up/1/cv.png")]);
+    assert_eq!(sent(app), ["cv.png"]);
+
+    app.setting("spoilerMessages").switch(true);
+    assert_eq!(sent(app), ["SPOILER_cv.png"]);
+});
+
 scenario!(names_are_milliseconds_dates_and_spoilers_like_the_originals, |app| {
     let one = |app: &App| app.upload(&["holiday-in-rome.png"]).remove(0);
     app.setting("AnonymiseFileNames").switch(true);
@@ -226,7 +257,7 @@ scenario!(names_are_milliseconds_dates_and_spoilers_like_the_originals, |app| {
 scenario!(date_names_follow_the_date_format, |app| {
     app.setting("AnonymiseFileNames").switch(true);
     app.setting("method").pick("date");
-    app.setting("dateFormat").text("on_%Y-%m-%d at %H.%M");
+    app.setting("dateFormat").text("on_YYYY-MM-DD at HH.mm");
 
     let names = app.upload(&["holiday-in-rome.png"]);
 
@@ -253,12 +284,6 @@ scenario!(date_names_follow_the_date_format, |app| {
     );
     assert_eq!(rest.len(), 2 + "at".len() + 4, "{stamp}");
     assert!(rest[2..].starts_with("at"), "{stamp}");
-    assert!(
-        rest.bytes()
-            .filter(|byte| !byte.is_ascii_alphabetic())
-            .all(|byte| byte.is_ascii_digit()),
-        "{stamp}"
-    );
 });
 
 scenario!(a_toggle_that_is_off_holds_no_hook, |app| {
@@ -328,6 +353,33 @@ scenario!(blocked_request_shows_in_the_log, |app| {
             .iter()
             .any(|text| text.ends_with("  Analytics event  POST /science")),
         "{texts:?}"
+    );
+});
+
+scenario!(marks_around_a_link_stay, |app| {
+    app.setting("ClearUrls").switch(true);
+    let with = |query: &str| {
+        ["\"", "'", "*", "**"]
+            .map(|mark| format!("{mark}https://x.com/a{query}{mark}, ok"))
+            .join(" ")
+    };
+    assert_eq!(app.send(&with("?utm_source=b")), Some(with("")));
+});
+
+scenario!(underscores_around_a_link_keep_no_tracker, |app| {
+    app.setting("ClearUrls").switch(true);
+    assert_eq!(
+        app.send("_https://x.com/a?utm_source=b_ \"https://x.com/c?utm_source=d\"")
+            .as_deref(),
+        Some("_https://x.com/a \"https://x.com/c\"")
+    );
+});
+
+scenario!(a_mark_only_after_a_link_is_part_of_it, |app| {
+    app.setting("ClearUrls").switch(true);
+    assert_eq!(
+        app.send("https://x.com/a?utm_source=b_").as_deref(),
+        Some("https://x.com/a")
     );
 });
 

@@ -30,7 +30,6 @@ pub enum Chosen {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Skip {
-    NoRule,
     Declared(String),
     NoMatch(String),
     NoSetting,
@@ -40,7 +39,7 @@ pub enum Skip {
 impl fmt::Display for Skip {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoRule | Self::NoSetting => f.write_str("Plumecord has no such setting"),
+            Self::NoSetting => f.write_str("Plumecord has no such setting"),
             Self::Declared(reason) => f.write_str(reason),
             Self::NoMatch(value) => write!(f, "{value} has no match in Plumecord"),
             Self::Secret => f.write_str("Not copied, it looks like a password or key"),
@@ -53,7 +52,7 @@ pub fn convert(rule: &Rule, value: &Value, kind: Option<&SettingKind>) -> Result
         return Err(Skip::Declared(reason.clone()));
     }
     if rule.to.is_none() {
-        return Err(Skip::NoRule);
+        return Err(Skip::NoSetting);
     }
     let no_match = || Skip::NoMatch(shown(value));
     let converted = if rule.invert {

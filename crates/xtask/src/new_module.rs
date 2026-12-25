@@ -1,21 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use plumecord_manifest::{
-    Backend, DESCRIPTION_MAX, EXCLUDED, Grant, Risk, SUMMARY_MAX, Source, Status, Tier, Toggle,
-    ToggleId, Upstream, parse, required_risks,
-};
+use plumecord_manifest::{Grant, Tier, Toggle, ToggleId, parse};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::reach::implied;
 use crate::sunbird::{io_err, root};
 use crate::{NewModuleArgs, XtaskError};
 
-const MAP: &str = "crates/xtask/modules.json";
-const PLUGINS: &str = "vendor/sunbird/plugins";
 const WORKSPACE: &str = "modules/Cargo.toml";
 const FIXTURES: &str = "tools/module-harness/fixtures";
 const REGISTRY: &str = "tools/module-harness/tests/modules.rs";
@@ -26,7 +20,6 @@ const KEYWORDS: &[&str] = &[
     "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
     "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
 ];
-const SHOWS_TO_WRITE: &str = "Say where on screen this shows and when, from the plugin's source";
 const HARNESS_PATH: (&str, &str) = ("#[path = \"../../../modules/", "/tests/harness.rs\"]");
 
 const LISTED: &str = "    check! {\n";
@@ -114,29 +107,12 @@ pub fn slug(name: &str) -> String {
         .join("-")
 }
 
-fn crate_ident(slug: &str) -> String {
+pub(crate) fn crate_ident(slug: &str) -> String {
     slug.replace('-', "_")
-}
-
-fn toggle_id(name: &str) -> String {
-    name.chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
 fn pascal(plugin: &str) -> String {
     words(plugin).replace(' ', "")
-}
-
-fn normalized(name: &str) -> String {
-    name.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-fn excluded(name: &str) -> bool {
-    EXCLUDED
-        .iter()
-        .any(|entry| normalized(entry) == normalized(name))
 }
 
 fn attribute_from(source: &str) -> &str {
@@ -166,182 +142,6 @@ pub fn sunbird_plugin_grants(source: &str) -> Result<BTreeSet<Grant>, String> {
         .collect()
 }
 
-fn brief(text: &str, most: usize) -> String {
-    let mut short = String::new();
-    for word in text.split_whitespace() {
-        if short.chars().count() + 1 + word.chars().count() > most {
-            break;
-        }
-        if !short.is_empty() {
-            short.push(' ');
-        }
-        short.push_str(word);
-    }
-    short.trim_end_matches(['.', ',', ':', ';']).to_owned()
-}
-
-fn sunbird_plugin_description(source: &str) -> String {
-    let attribute = attribute_from(source);
-    attribute
-        .find("description:")
-        .map(|at| attribute[at + "description:".len()..].trim_start())
-        .and_then(|rest| rest.strip_prefix('"'))
-        .and_then(|rest| rest.split_once('"'))
-        .map_or_else(String::new, |(text, _)| text.to_owned())
-}
-
-fn flag(entry: &Value, key: &str) -> bool {
-    !entry[key].is_null() && entry[key] != false
-}
-
-#[must_use]
-pub fn planned_risk(entry: &Value, grants: &BTreeSet<Grant>) -> BTreeSet<Risk> {
-    let mut risk = required_risks(grants, false);
-    if flag(entry, "paidUnlock") || flag(entry, "accountRisk") {
-        risk.insert(Risk::AccountRisk);
-    }
-    if flag(entry, "thirdParty") {
-        risk.insert(Risk::ThirdParty);
-    }
-    if risk.is_empty() {
-        risk.insert(Risk::Cosmetic);
-    }
-    risk
-}
-
-fn planned(entry: &Value, grants: &BTreeSet<Grant>) -> Option<Toggle> {
-    let name = entry["name"].as_str()?;
-    let source = if entry["bestVersion"]
-        .as_str()
-        .is_some_and(|best| best.contains("Equicord"))
-    {
-        Source::Equicord
-    } else {
-        Source::Vencord
-    };
-    Some(Toggle {
-        id: ToggleId(toggle_id(name)),
-        title: name.to_owned(),
-        description: brief(entry["note"].as_str().unwrap_or_default(), DESCRIPTION_MAX),
-        shows: String::new(),
-        risk: planned_risk(entry, grants),
-        default: false,
-        paid_unlock: flag(entry, "paidUnlock"),
-        confirm: None,
-        status: Status::Planned,
-        upstream: Some(Upstream {
-            source,
-            plugin: name.to_owned(),
-            authors: Vec::new(),
-        }),
-        backend: Backend::Module,
-        vencord: Vec::new(),
-        grants: None,
-        settings: Vec::new(),
-        outside_service: true,
-        intercept_only: false,
-        import: BTreeMap::new(),
-    })
-}
-
-fn shipped(plugin: &str, id: String, plugins: &Path) -> Result<Option<Toggle>, XtaskError> {
-    let path = plugins.join(plugin).join("src/lib.rs");
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let source = fs::read_to_string(&path).map_err(io_err(path.display().to_string()))?;
-    let grants = sunbird_plugin_grants(&source)
-        .map(implied)
-        .map_err(|why| XtaskError::Modules(format!("{}: {why}", path.display())))?;
-    let mut risk = required_risks(&grants, false);
-    if risk.is_empty() {
-        risk.insert(Risk::Cosmetic);
-    }
-    Ok(Some(Toggle {
-        title: id.clone(),
-        id: ToggleId(id),
-        description: brief(&sunbird_plugin_description(&source), DESCRIPTION_MAX),
-        shows: SHOWS_TO_WRITE.to_owned(),
-        risk,
-        default: false,
-        paid_unlock: false,
-        confirm: None,
-        status: Status::Shipped,
-        upstream: None,
-        backend: Backend::SunbirdPlugin {
-            name: plugin.to_owned(),
-            grants,
-        },
-        vencord: Vec::new(),
-        grants: None,
-        settings: Vec::new(),
-        outside_service: true,
-        intercept_only: false,
-        import: BTreeMap::new(),
-    }))
-}
-
-pub fn prefill(spec: &mut Spec, map: &Value, plugins: &Path) -> Result<bool, XtaskError> {
-    let Some(module) = map["modules"].as_array().and_then(|modules| {
-        modules.iter().find(|module| {
-            module["module"]
-                .as_str()
-                .is_some_and(|name| slug(name) == spec.slug)
-        })
-    }) else {
-        return Ok(false);
-    };
-    if let Some(name) = module["module"].as_str() {
-        name.clone_into(&mut spec.name);
-    }
-    if let Some(summary) = module["summary"].as_str() {
-        spec.summary = brief(summary, SUMMARY_MAX);
-    }
-    if let Ok(tier) = serde_json::from_value(module["moduleTier"].clone()) {
-        spec.tier = tier;
-    }
-    let folded: Vec<&str> = module["sunbirdPluginsFoldedIn"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let mut toggles = Vec::new();
-    for &plugin in &folded {
-        let listed = map["sunbirdUpgrades"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|upgrade| upgrade["sunbirdPlugin"] == plugin)
-            .and_then(|upgrade| upgrade["vencordName"].as_str());
-        let id = listed.map_or_else(|| pascal(plugin), toggle_id);
-        toggles.extend(shipped(plugin, id, plugins)?);
-    }
-    toggles.extend(
-        module["plugins"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|entry| {
-                !entry["sunbirdDuplicate"]
-                    .as_str()
-                    .is_some_and(|plugin| folded.contains(&plugin))
-            })
-            .filter_map(|entry| planned(entry, &spec.grants)),
-    );
-    for toggle in toggles {
-        let names = [
-            Some(toggle.id.as_str()),
-            toggle.upstream.as_ref().map(|up| up.plugin.as_str()),
-        ];
-        let taken = spec.toggles.iter().any(|seen| seen.id == toggle.id);
-        if !taken && !names.into_iter().flatten().any(excluded) {
-            spec.toggles.push(toggle);
-        }
-    }
-    Ok(true)
-}
-
 fn quoted(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("plain values always serialize")
 }
@@ -355,11 +155,8 @@ fn toggle_toml(toggle: &Toggle) -> String {
         format!("shows = {}", quoted(&toggle.shows)),
         format!("risk = {}", quoted(&toggle.risk)),
         format!("default = {}", toggle.default),
+        format!("status = {}", quoted(&toggle.status)),
     ];
-    if toggle.paid_unlock {
-        lines.push("paid-unlock = true".to_owned());
-    }
-    lines.push(format!("status = {}", quoted(&toggle.status)));
     if !toggle.settings.is_empty() {
         lines.push(format!("settings = {}", quoted(&toggle.settings)));
     }
@@ -368,13 +165,6 @@ fn toggle_toml(toggle: &Toggle) -> String {
             "upstream = {{ source = {}, plugin = {} }}",
             quoted(&upstream.source),
             quoted(&upstream.plugin)
-        ));
-    }
-    if let Backend::SunbirdPlugin { name, grants } = &toggle.backend {
-        lines.push(format!(
-            "backend = {{ sunbird-plugin = {{ name = {}, grants = {} }} }}",
-            quoted(name),
-            quoted(grants)
         ));
     }
     lines.join("\n") + "\n"
@@ -613,18 +403,14 @@ pub fn adopt(root: &Path, slug: &str) -> Result<Vec<PathBuf>, XtaskError> {
     write_all(root, slug, &files, true)
 }
 
-pub fn spec(root: &Path, args: &NewModuleArgs) -> Result<Spec, XtaskError> {
+#[must_use]
+pub fn spec(args: &NewModuleArgs) -> Spec {
     let mut spec = Spec::new(&args.slug, args.manifest_only);
-    let map_path = root.join(MAP);
-    let map: Value = serde_json::from_str(&read(&map_path)?)?;
-    let prefilled = prefill(&mut spec, &map, &root.join(PLUGINS))?;
     if let Some(name) = &args.name {
         name.clone_into(&mut spec.name);
-        if !prefilled {
-            name.clone_into(&mut spec.summary);
-        }
+        name.clone_into(&mut spec.summary);
     }
-    Ok(spec)
+    spec
 }
 
 pub fn run(args: &NewModuleArgs) -> Result<(), XtaskError> {
@@ -632,7 +418,7 @@ pub fn run(args: &NewModuleArgs) -> Result<(), XtaskError> {
     let written = if args.adopt {
         adopt(&root, &args.slug)?
     } else {
-        create(&root, &spec(&root, args)?)?
+        create(&root, &spec(args))?
     };
     for path in written {
         println!("wrote {}", path.display());

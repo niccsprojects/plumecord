@@ -10,6 +10,7 @@ use semver::Version;
 
 use crate::compat::TABLES;
 use crate::discord::build_sigscan;
+use crate::locators::{read_u16, read_u32};
 use crate::module::{
     crate_names, crates, refuse_sending, refuse_sends, refuse_unsafe, verify_reach,
 };
@@ -26,7 +27,15 @@ const LICENSES: [(&str, &str); 2] = [
     ("LICENSE", "LICENSE.txt"),
     ("vendor/sunbird/LICENSE", "LICENSE-Sunbird.txt"),
 ];
-const RELEASE_PATHS: [&str; 3] = ["patches", "crates", "modules"];
+const RELEASE_PATHS: [&str; 7] = [
+    "patches",
+    "crates",
+    "modules",
+    "vendor/sunbird.pin",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+];
 const REFUSED_IMPORTS: [&str; 3] = ["vcruntime", "msvcp", "msvcr"];
 pub(crate) const BINARY_ARGS: [&str; 6] = [
     "--target",
@@ -264,14 +273,8 @@ pub fn refuse_user_paths(name: &str, bytes: &[u8], home: &Path) -> Result<(), Xt
 
 #[must_use]
 pub fn imports(image: &[u8]) -> Option<Vec<String>> {
-    let word = |at: usize| {
-        let bytes = image.get(at..at.checked_add(4)?)?;
-        usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()
-    };
-    let half = |at: usize| {
-        let bytes = image.get(at..at.checked_add(2)?)?;
-        Some(usize::from(u16::from_le_bytes(bytes.try_into().ok()?)))
-    };
+    let word = |at: usize| usize::try_from(read_u32(image, at)?).ok();
+    let half = |at: usize| read_u16(image, at).map(usize::from);
     let pe = word(0x3c)?;
     if image.get(..2)? != b"MZ" || image.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
         return None;
@@ -332,7 +335,13 @@ pub fn refuse_runtime_imports(name: &str, image: &[u8]) -> Result<(), XtaskError
 }
 
 pub fn clean_commit(root: &Path) -> Result<String, XtaskError> {
-    let mut args = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+    let mut args = vec![
+        "status",
+        "--porcelain",
+        "--no-renames",
+        "--untracked-files=all",
+        "--",
+    ];
     args.extend(RELEASE_PATHS);
     let dirty: Vec<String> = git(root, &args)?
         .lines()
@@ -456,14 +465,13 @@ fn accepts(launcher: &Path, exe: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn installed_and_accepted(launcher: &Path) -> Vec<PhoenixInstall> {
+pub(crate) fn installed() -> Vec<PhoenixInstall> {
     let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)) else {
         return Vec::new();
     };
     find_installs(Path::new(&local))
         .iter()
         .flat_map(installed_builds)
-        .filter(|build| accepts(launcher, &build.exe))
         .collect()
 }
 
@@ -507,7 +515,8 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let source = source_text(&args.version, &commit, &pin, &own, &bundled);
     write_legal(&root, &files, &notices, &source)?;
     let launcher = files.join(BINARIES[0].1);
-    let installed = installed_and_accepted(&launcher);
+    let mut installed = installed();
+    installed.retain(|build| accepts(&launcher, &build.exe));
     let mut located: Vec<&Path> = args
         .discord_exe
         .iter()

@@ -6,7 +6,6 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 
 const MAGIC: &[u8; 8] = b"PLMSETU2";
-const PLAIN: &[u8; 8] = b"PLMSETUP";
 const TRAILER: usize = 16;
 const SAME_AS_EXE: u8 = 1;
 const DEFLATED: u8 = 2;
@@ -76,8 +75,7 @@ fn stored<'a>(exe: &[u8], from: &'a [u8]) -> Option<(Vec<u8>, &'a [u8])> {
 pub fn unpack(file: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
     let (body, trailer) = file.split_at_checked(file.len().checked_sub(TRAILER)?)?;
     let (start, magic) = trailer.split_at(8);
-    let plain = magic == PLAIN;
-    if !plain && magic != MAGIC {
+    if magic != MAGIC {
         return None;
     }
     let start = usize::try_from(u64::from_le_bytes(start.try_into().ok()?)).ok()?;
@@ -85,12 +83,7 @@ pub fn unpack(file: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
     let mut assets = BTreeMap::new();
     while !rest.is_empty() {
         let (name, tail) = take(rest)?;
-        let (bytes, tail) = if plain {
-            let (bytes, tail) = take(tail)?;
-            (bytes.to_vec(), tail)
-        } else {
-            stored(exe, tail)?
-        };
+        let (bytes, tail) = stored(exe, tail)?;
         assets.insert(String::from_utf8(name.to_vec()).ok()?, bytes);
         rest = tail;
     }

@@ -69,10 +69,12 @@ pub struct Clients([Option<Dot>; Client::ALL.len()]);
 
 impl Clients {
     #[must_use]
-    pub fn read<'a>(statuses: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+    pub fn read<T: AsRef<str>>(statuses: impl IntoIterator<Item = (T, T)>) -> Self {
         let mut clients = Self::default();
         for (client, status) in statuses {
-            if let (Some(client), Some(dot)) = (Client::named(client), Dot::named(status)) {
+            if let (Some(client), Some(dot)) =
+                (Client::named(client.as_ref()), Dot::named(status.as_ref()))
+            {
                 let held = &mut clients.0[client as usize];
                 *held = (*held).max(Some(dot));
             }

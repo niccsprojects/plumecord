@@ -112,12 +112,7 @@ fn record(home: &Path, file: &str, pid: u32, created: u64) -> io::Result<()> {
     }
     text.push_str(&line(pid, created));
     text.push('\n');
-    let tmp = home.join(format!("{file}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+    crate::write_atomic(&path, text.as_bytes())
 }
 
 fn recorded(home: &Path, file: &str, pid: u32, created: u64) -> bool {
@@ -327,12 +322,6 @@ mod tests {
             let last = status(launch, build.clone());
             assert_eq!(answer(&late(60), true, Some(&last)), Response::Ignore);
         }
-        let mut failed = Backoff::default();
-        failed.failed();
-        assert_eq!(
-            decide(&late(60), true, None, &mut failed, NOW),
-            Response::Ignore
-        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
+use std::collections::BTreeSet;
+
 use plumecord_themes::emoji::{
-    CATEGORIES, HOST, MAX_IMAGE, MAX_SIDE, SETS, category, image_url, is_png, name, set,
-    set_in_css, set_in_link, svg,
+    CATEGORIES, HOST, SETS, category, image_url, is_png, name, set_in_css, set_in_link, svg,
 };
-use plumecord_themes::emoji_names::{NAMES, STEMS};
+use plumecord_themes::emoji_names::STEMS;
 
 #[test]
 fn urls_are_built_only_from_known_parts() {
@@ -31,7 +32,7 @@ fn urls_are_built_only_from_known_parts() {
     ] {
         assert_eq!(image_url(set, name), None, "{set} {name}");
     }
-    for &(name, _) in NAMES {
+    for &(_, name, _) in STEMS {
         let url = image_url("Apple", name).expect(name);
         assert!(url.starts_with(&format!("https://{HOST}/")), "{url}");
         assert!(plumecord_themes::link::allowed(&url).is_ok(), "{url}");
@@ -48,15 +49,14 @@ fn tones_find_their_category() {
 
 #[test]
 fn names_are_sorted_and_unique() {
-    assert!(NAMES.len() > 3000);
-    assert!(NAMES.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    assert!(STEMS.len() > 3000);
     assert!(STEMS.windows(2).all(|pair| pair[0].0 < pair[1].0));
-    assert!(
-        NAMES
-            .iter()
-            .all(|&(_, category)| CATEGORIES.contains(&category))
-    );
-    assert!(STEMS.iter().all(|&(_, name)| category(name).is_some()));
+    let names: BTreeSet<&str> = STEMS.iter().map(|&(_, name, _)| name).collect();
+    assert_eq!(names.len(), STEMS.len());
+    assert!(STEMS.iter().all(|&(_, name, at)| {
+        let known = CATEGORIES.get(usize::from(at)).copied();
+        known.is_some() && category(name) == known
+    }));
 }
 
 #[test]
@@ -119,8 +119,6 @@ fn only_png_is_kept() {
     assert!(!is_png(b"<svg onload=\"x\">"));
     assert!(!is_png(b"\x89PNG"));
     assert!(!is_png(b""));
-    assert_eq!(MAX_SIDE, 160);
-    assert_eq!(MAX_IMAGE, 256 * 1024);
 }
 
 #[test]

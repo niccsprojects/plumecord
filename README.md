@@ -4,40 +4,292 @@
 
 # Plumecord
 
-Plumecord adds more than 100 extras to Discord on Windows, like themes, a log of deleted messages and better link previews.
+More than 100 extras for Discord's new Windows app, from a message logger to themes. Inspired by Vencord and Equicord.
 
-<img src=".github/images/settings.png" alt="Discord with Plumecord's settings open" width="800">
+[![Latest release](https://img.shields.io/github/v/release/niccsprojects/plumecord?include_prereleases&label=Latest%20release)](https://github.com/niccsprojects/plumecord/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/niccsprojects/plumecord/total?label=Downloads&color=2ea043)](https://github.com/niccsprojects/plumecord/releases)
+
+**[Download](#download) · [Features](#features) · [FAQ](#faq) · [Bugs](#bugs)**
+
+<img src=".github/images/settings.png" alt="Discord with Plumecord's settings open, most features turned on" width="800">
 
 </div>
 
-## First, do you have the new Discord app?
-
-Plumecord only works with it. Discord calls it **Phoenix**. In Discord, open User Settings (the cogwheel), type `Phoenix` in the search and open the result.
-
-| You see | Then |
-|---|---|
-| **You're using Phoenix** | You have it. Install Plumecord |
-| **Switch to Phoenix** | Press it. Discord restarts in the new app. Then install Plumecord |
-| Nothing | Discord has not opened it for your account yet. You can only wait |
-
-Right now it is for people with full Nitro, not Nitro Basic or Classic, and for a few others Discord picks. It comes to everybody later, [Discord's page](https://support.discord.com/hc/en-us/articles/45653406599575-How-to-Try-Discord-Phoenix-with-Nitro-Early-Access) names no date. Plumecord can't get it for you.
-
-## Install
+## Download
 
 <a href="https://github.com/niccsprojects/plumecord/releases/latest/download/Plumecord-Setup.exe"><img src=".github/images/download.svg" alt="Download for Windows" height="56"></a>
 
-1. **Download** the setup with the button
-2. **Open** it. If a blue Windows window says it protected your PC, click **More info**, then **Run anyway** ([why?](#windows-warning))
-3. **Read** the note in the setup and agree. Discord opens with Plumecord, the first time can take a minute
+> [!IMPORTANT]
+> Plumecord only works with Discord's new app, which Discord calls **Phoenix**. To check, open User Settings in Discord on this PC, search for `Phoenix` and open the result.
 
-Then open Discord's settings and look for **Features** under Plumecord Settings. Almost everything is off until you switch it on. New versions install by themselves.
+- **You're using Phoenix** means you're ready
+- **Switch to Phoenix** means you press it, and Discord restarts in the new app
+- If nothing shows up and you use Vencord or Equicord, turn off **Block Discord Phoenix** in its settings and look again
+- Otherwise Discord hasn't opened it for your account yet, and you have to wait
+
+Discord decides who gets it. For now that's people with full Nitro (not Basic or Classic) and a few others, and everybody gets it later. [Discord's page](https://support.discord.com/hc/en-us/articles/45653406599575-How-to-Try-Discord-Phoenix-with-Nitro-Early-Access) gives no date, and Plumecord can't get it for you.
+
+1. Open `Plumecord-Setup.exe`
+2. If a blue Windows window says it protected your PC, click **More info** and then **Run anyway** ([why?](#windows-warning))
+3. Read the note in the setup and click **Install**. Discord opens with Plumecord, the first start can take a minute
+
+Updates install by themselves. Right now Plumecord runs on 64-bit Windows 10 and 11. Support for everything Sunbird runs on is planned, so Linux, macOS, Android, iOS and Windows on Arm too.
+
+<details>
+<summary>Install with PowerShell</summary>
+
+<br>
+
+This downloads the same setup, checks its hash and signature and opens it, without admin rights.
+
+```powershell
+irm https://github.com/niccsprojects/plumecord/releases/latest/download/install.ps1 | iex
+```
+
+</details>
 
 > [!WARNING]
-> Client mods are against Discord's Terms of Service, and Discord can see that yours is modified. **It can cost you your account.** If you can't afford to lose it, don't use Plumecord.
+> Client mods are against Discord's Terms of Service, and Discord can see that your app is modified. **It can cost you your account**, like Vencord, BetterDiscord or any other mod. If you can't risk that, don't use Plumecord.
 
-This is a beta for Windows 10 and 11 on 64-bit PCs. Things break sometimes, most often after a Discord update. Plumecord is not made by Discord and has nothing to do with it.
+Plumecord tries to keep that risk small, but it can't take it away.
 
-## Questions
+- In the settings, features are marked **Reads data**, **Sends requests**, **Third-party service** or **Account risk** where that applies. Features marked Account risk ask before they turn on. Right now that's only Stay in calls
+- It never sends messages, reacts, joins calls or accepts requests without your click. Some features do ask Discord for data on their own while they're on, and New server defaults sets the notifications of servers you join. [PRIVACY.md](PRIVACY.md) lists all of it
+- It doesn't get you past Discord's check for who may use Phoenix. Sunbird, the engine under it, can do that, and Plumecord leaves that part out
+- Plugins that get around a paywall, like FakeNitro, aren't included
+
+Plumecord is an unofficial beta and has nothing to do with Discord. Things break now and then, mostly after Discord updates. If your Discord version isn't supported yet, Discord starts without Plumecord and tells you.
+
+## Features
+
+Most features started as plugins for [Vencord](https://github.com/Vendicated/Vencord) and [Equicord](https://github.com/Equicord/Equicord), and everything runs on [Sunbird](https://github.com/sunbird-tools/sunbird). See [Credits](#credits).
+
+Plumecord keeps the messages others delete or edit, puts your own themes and wallpapers into Discord (also videos and Wallpaper Engine items), hides that you're typing and translates messages. X, Instagram and TikTok links you send get working previews again. You find everything in Discord's settings under Plumecord Settings, and almost all of it is off until you turn it on.
+
+<p align="center"><img src=".github/images/features.png" alt="The page of one feature group, each feature with its own switch" width="800"></p>
+
+<details>
+<summary><b>Message logger</b> (2)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Keep deleted and edited messages** | You still see what others deleted or changed |
+| **Message log window and ghost pings** | Search everything that was kept, including ghost pings |
+
+</details>
+
+<details>
+<summary><b>Messages</b> (32)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Silent typing** | Others don't see when you're typing |
+| **Silent messages** | Send messages without a ping or sound |
+| **Text replace** | Replaces words in your messages as you send them |
+| **Send timestamps** | Send times that show in each reader's own time zone |
+| **No reply pings** | Your replies start with the ping turned off |
+| **Ctrl+Enter to send** | <kbd>Enter</kbd> starts a new line, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> sends |
+| **Translate** | Translate messages, and your own before you send them |
+| **Character counter** | See how long your message is while you write it |
+| **Custom commands** | Save texts as tags and send them with your own slash commands |
+| **Jump to** | Right-click a channel or DM to jump to its first or last message |
+| **Jump to top** | An arrow over the chat that jumps to its first message |
+| **Keep current channel** | Discord opens the channel you had open last |
+| **Quick delete** | Delete your messages without the confirmation |
+| **View raw** | See and copy the raw text and data of messages and more |
+| **Message click actions** | Reply, edit or delete by clicking a message |
+| **Quick reply** | Reply and edit with <kbd>Ctrl</kbd> and the arrow keys |
+| **Quick mention** | A button over messages that mentions the author |
+| **Show all message buttons** | Every message button without holding <kbd>Shift</kbd> |
+| **Pin without asking** | Pin and unpin messages without Discord's question |
+| **Full menu in search results** | Reply, edit and more when you right-click a result |
+| **Hide messages** | Hide single messages and DMs, only on this PC |
+| **Hide media** | Hide a message's pictures, files and embeds on this PC |
+| **Export messages** | Save a message as a text file |
+| **Download all attachments** | Save every image and video of a message at once |
+| **Copy file contents** | Copy the text of an attached file |
+| **Preview any link** | Get the preview when a link shows none |
+| **Find reply** | Jump from a message to its first reply |
+| **Better forwards** | See where a forward is from and choose what you forward |
+| **Copy mention** | Copy a mention of someone from their right-click menu |
+| **Copy user URLs** | Copy a link to someone's profile from their right-click menu |
+| **Copy status links** | Copy the links behind the buttons in someone's status |
+| **Copy profile colors** | Copy the two color codes of someone's profile |
+
+</details>
+
+<details>
+<summary><b>Look and reading</b> (9)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Themes** | Turns on the theme you pick, make or import on the Themes page |
+| **Custom fonts** | Pick your own fonts for Discord |
+| **Client theme** | Tint Discord's greys with one color |
+| **Emoji set** | Emoji in Apple's, Google's or another style |
+| **Message delay** | Show when a message arrived late |
+| **No gap under code blocks** | Text under a code block starts right below it |
+| **Custom timestamps** | Show message times in your own format |
+| **Don't round times** | After 7.6 years it says 7 years ago, not 8 |
+| **Better code blocks** | Adds themes, line numbers and a copy button to code |
+
+</details>
+
+<details>
+<summary><b>Links and embeds</b> (14)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Show or hide embeds** | Take previews off a message or bring them back |
+| **Fix social embeds** | Working previews for X, Instagram and TikTok links you send |
+| **DeArrow** | YouTube titles and thumbnails without clickbait, by the community |
+| **Message link embeds** | Shows the message behind a message link |
+| **Message tooltips** | Point at a message link or a reply to read the message |
+| **Plain message links** | Message links from PTB or Canary are sent as normal discord.com links |
+| **Load missing replies** | Shows the message a reply answers when Discord couldn't load it |
+| **Reply timestamps** | Replies show when the message they answer was sent |
+| **Link colors** | Links to websites you pick get their own color |
+| **Open links in apps** | Spotify, Steam and other links you click open in their apps |
+| **Always trust links** | Links open without Discord asking, also ones that hide where they lead |
+| **Better YouTube embeds** | YouTube players without ads, and more videos play inside Discord |
+| **Quieter Spotify embeds** | Spotify players in messages start at the volume you pick |
+| **Search engine** | Search selected text with an engine you pick |
+
+</details>
+
+<details>
+<summary><b>Media, emoji and GIFs</b> (21)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Reverse image search** | Find an image on Google, Yandex, SauceNAO, TinEye and more |
+| **View icons** | Open and save avatars, icons and banners full size |
+| **Full quality images** | Images open in full quality, not as Discord's smaller copies |
+| **No image grid** | Images in a message sit one under another, uncropped |
+| **Image file names** | Point at an image to see its file name |
+| **Keep image links** | The link stays visible above its image |
+| **GIF descriptions** | GIFs without alt text get one from their tags or file name |
+| **Zip preview** | See what is inside a zip before you save it |
+| **Direct file download** | Files save to a folder you pick, not through your browser |
+| **Download voice messages** | A download button in every voice message, after the volume |
+| **More avatar zoom** | Zoom in further when you crop an avatar or server icon |
+| **More quick reactions** | More emoji in the bar when you point at a message |
+| **Favorite any media** | Add images, videos and files to your favorites |
+| **GIF shuffle** | A button in the GIF picker that sends a random favorite |
+| **GIF names** | Name your GIFs and send them with `:name:` |
+| **Paste GIFs** | Picked GIFs wait in the message box until you send |
+| **Favorite emoji first** | Your favorites come first when you type an emoji name |
+| **Paste stickers** | Picked stickers wait in the message box until you send |
+| **Favorite GIFs first** | The GIF picker opens on your favorites |
+| **Who reacted** | Shows who reacted, right inside each reaction |
+| **Upload with one click** | Click the plus to upload a file, right click for its menu |
+
+</details>
+
+<details>
+<summary><b>Notifications</b> (10)</summary>
+
+| Feature | What it does |
+|---|---|
+| **New login alerts** | A banner when your account signs in on a new device |
+| **Notification volume** | Set how loud Discord's own sounds are |
+| **Notification title** | Windows notifications say who replied to whom, and where |
+| **One ping per DM** | Only the first unread message of a chat makes a sound |
+| **Reply ping control** | Choose whose replies ping you |
+| **Silence users** | People you pick no longer ping you |
+| **Open account badge** | The taskbar badge counts only the account you have open |
+| **Better sessions** | Name your devices and see which ones are new |
+| **Removal alerts** | A banner when you lose a friend, server, group or role |
+| **Keyword notify** | Messages with your keywords ping you like a mention |
+
+</details>
+
+<details>
+<summary><b>Voice and streaming</b> (8)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Call timer** | How long you've been in the call |
+| **Stay in calls** | Discord no longer removes you from calls when you're idle |
+| **Double-click to join** | Join voice channels only with a double-click |
+| **Voice indicator** | An icon after the name of anyone in voice |
+| **Full size stream preview** | See what someone is streaming before you join |
+| **Spotify tweaks** | Spotify keeps playing while you talk in voice |
+| **Secret ringtone** | Calls always ring with one of Discord's two secret ringtones |
+| **Game activity button** | A button next to Mute that shows or hides the game you play |
+
+</details>
+
+<details>
+<summary><b>People and servers</b> (23)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Show usernames** | Usernames before nicknames in chat |
+| **Badges from other mods** | Shows badges people have in Vencord and other mods |
+| **Fix unknown mentions** | Names instead of `@unknown-user` |
+| **Expand roles** | Profiles show every role right away |
+| **Typing in channel list** | See in the channel list where people are typing |
+| **Pictures in mentions** | Profile pictures before names, role icons after them |
+| **More tags on names** | Tags for server owners, admins, mods and webhooks |
+| **Owner crown** | The crown beside a server's owner in the member list |
+| **More in role menus** | See who has a role, copy its color, view its icon |
+| **Round status dots** | Every status dot is a full circle, told apart by its color |
+| **Typing tweaks** | Profile pictures and role colors where it says who is typing |
+| **Platform icons** | Shows if people are on desktop, phone, web or console |
+| **ReviewDB** | Read and write reviews of people and servers |
+| **Linked accounts on profiles** | Icons of someone's linked accounts on their profile |
+| **Mutual groups** | See which group chats you share with someone |
+| **Member count** | Total and online members above the member list |
+| **New server defaults** | Your notification settings for every server you join |
+| **Timeout duration** | See how long someone's timeout still lasts |
+| **Server info** | A server's owner, age, boosts and more in one place |
+| **Show paused invites** | See when a server has paused its invites |
+| **Friend and server counts** | Friends online or your server count under Home |
+| **Mark all as read** | A button that marks every server as read |
+| **Collapse channel list** | Fold the channel list away with a button or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> |
+
+</details>
+
+<details>
+<summary><b>Privacy and filters</b> (8)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Block Discord analytics** | Stops Discord's reports on how you use the app |
+| **Clean links** | Remove tracking from links you send and receive |
+| **Anonymous file names** | Others see a new name instead of your file's name |
+| **Keep apps out of Discord** | Games and apps on your PC can't connect to Discord |
+| **Block keywords** | Hide messages that contain words you choose |
+| **Hide blocked messages** | Messages from blocked people disappear completely |
+| **Blur NSFW** | Blur media in age-restricted channels until you point at it |
+| **Show likely spammers** | Show messages from people Discord marks as likely spammers |
+
+</details>
+
+<details>
+<summary><b>Less clutter</b> (7)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Hide Nitro and Shop** | Removes Nitro, Shop, Quests and the Gift button |
+| **Hide request badges** | Removes the counts for requests and Nitro offers |
+| **Plain profiles** | No Nitro colors on other people's profiles |
+| **Fewer animations** | Messages appear and disappear without fading |
+| **No F1 help** | <kbd>F1</kbd> no longer opens Discord's help page |
+| **No onboarding delay** | Server welcome screens open without the 3 second wait |
+| **Better settings** | Settings open without fading, and the gear menu by your name is sorted |
+
+</details>
+
+## Coming from Vencord
+
+> [!TIP]
+> Plumecord can take over your settings from Vencord, Equicord, Vesktop and Equibop. It shows you a list first, you can undo it under **General**, and your old files stay as they are.
+
+Vencord themes and QuickCSS don't work in the new app.
+
+## FAQ
 
 <a name="windows-warning"></a>
 <details>
@@ -47,27 +299,11 @@ This is a beta for Windows 10 and 11 on 64-bit PCs. Things break sometimes, most
 
 <img src=".github/images/smartscreen.svg" alt="Drawing of the blue Windows window, with Run anyway marked" width="420">
 
-Windows shows this for every program it has not seen often. A certificate that names the maker costs money each year, and Plumecord has none. Every new version starts from zero again.
+Windows does this for every program it hasn't seen often. A certificate with the maker's name costs money every year and Plumecord has none, so each new version starts from zero. The warning doesn't say the file is bad, and it doesn't say it's good either.
 
-The warning does not say that the file is bad, and it does not say that it is good. To be sure you have the real one
+To be sure you have the real file, only download it from here. You can also compare its SHA-256 with the one on the [release page](https://github.com/niccsprojects/plumecord/releases/latest) by running `Get-FileHash .\Plumecord-Setup.exe` in PowerShell in your Downloads folder.
 
-- Only download it from this page
-- Compare its SHA-256 with the one on the [release page](https://github.com/niccsprojects/plumecord/releases/latest). Open PowerShell in your Downloads folder and run `Get-FileHash .\Plumecord-Setup.exe`
-
-Your browser may hold the file back too. In Edge, click the three dots next to the download, then **Keep**.
-
-If there is no **Run anyway**, Smart App Control or the owner of the PC blocks unknown programs. Please don't turn that off just for Plumecord.
-
-</details>
-
-<details>
-<summary><b>I come from Vencord or Equicord</b></summary>
-
-<br>
-
-Plumecord can read your settings from Vencord, Equicord, Vesktop and Equibop and switch on the features it has too. It shows you a list first, and you can undo it under **General**. Your old files stay as they are.
-
-Vencord themes and QuickCSS don't work in the new Discord app.
+If Edge holds the download back, click the three dots next to it and then **Keep**. If there is no **Run anyway**, Smart App Control or the owner of the PC blocks unknown programs. Please don't turn that off just for Plumecord.
 
 </details>
 
@@ -76,7 +312,7 @@ Vencord themes and QuickCSS don't work in the new Discord app.
 
 <br>
 
-These things are on from the start, and each has a switch in Plumecord Settings.
+These are on from the start, and each one can be turned off in Plumecord Settings.
 
 | What | Where to turn it off |
 |---|---|
@@ -87,11 +323,11 @@ These things are on from the start, and each has a switch in Plumecord Settings.
 | Plumecord has an icon in the system tray | General, Tray icon |
 | The taskbar badge counts only the account you have open | Notifications & Pings, Open account badge |
 
-With the helper switch off, the helper asks once instead of restarting Discord.
+With the helper turned off, it asks you once instead of restarting Discord.
 
-Plumecord goes into `%LOCALAPPDATA%\Plumecord`, with shortcuts in the Start menu and on the desktop. Its settings are in a `plumecord` folder inside Discord's data folder. Discord's program files are not changed.
+While Discord's updates wait, you also don't get the fixes in them. If you don't want that, turn the switch off. Discord then starts without Plumecord until Plumecord supports the new version.
 
-If Plumecord does not support your Discord version yet, Discord starts without it and a message says so.
+Plumecord goes into `%LOCALAPPDATA%\Plumecord`, with shortcuts in the Start menu and on the desktop. Its settings are in a `plumecord` folder inside Discord's data folder. Discord's program files stay untouched.
 
 </details>
 
@@ -100,14 +336,13 @@ If Plumecord does not support your Discord version yet, Discord starts without i
 
 <br>
 
-1. Open Windows Settings, then Installed apps, and uninstall Plumecord
-2. Let it close Discord if it asks
-3. It asks whether to keep your settings, plugins and themes. **No** deletes them. **Yes** also keeps the messages Message Logger saved and your saved logins
-4. Unpin Plumecord from the taskbar if you pinned it
+1. Open Windows Settings, then Installed apps, and uninstall Plumecord. Let it close Discord if it asks
+2. It asks whether to keep your settings, plugins and themes. **No** deletes them. **Yes** also keeps the messages Message Logger saved and your saved logins
+3. Unpin Plumecord from the taskbar if you pinned it
 
-Discord, your login and Discord's own data stay. A copy of the uninstaller, `plumecord-uninstall-*.exe`, is left in `%TEMP%` because it can't delete itself. You can delete it.
+Discord, your login and Discord's own data stay. The uninstaller can't delete itself, so a copy named `plumecord-uninstall-*.exe` stays in `%TEMP%`, and you can delete it.
 
-If Plumecord is not in the list, run `%LOCALAPPDATA%\Plumecord\plumecord.exe --uninstall`.
+If Plumecord isn't in the list, press <kbd>Win</kbd>+<kbd>R</kbd> and enter `%LOCALAPPDATA%\Plumecord\plumecord.exe --uninstall`.
 
 </details>
 
@@ -116,11 +351,9 @@ If Plumecord is not in the list, run `%LOCALAPPDATA%\Plumecord\plumecord.exe --u
 
 <br>
 
-Plumecord has no analytics and no server of its own. By default it asks GitHub for its updates and Discord's update server for the current Discord version. Some features use other services once you turn them on. [PRIVACY.md](PRIVACY.md) lists them all.
+Plumecord has no analytics and no server of its own. By default it asks GitHub for its updates and Discord's update server for the current Discord version. Some features use other services once you turn them on, and [PRIVACY.md](PRIVACY.md) lists all of them.
 
-Plumecord runs inside Discord and can reach what Discord can reach, also your account. That is why you should only get it from here.
-
-It never sends messages, reacts, joins calls or accepts anything on its own.
+It runs inside Discord and can reach everything Discord can, your account too. That's why you should only get it from here. It never sends messages, reacts, joins calls or accepts anything on its own.
 
 </details>
 
@@ -129,37 +362,23 @@ It never sends messages, reacts, joins calls or accepts anything on its own.
 
 <br>
 
-Yes. Discord's app checks for mods and knows the engine Plumecord uses by name. Expect Discord to see it, also in its crash reports. Plumecord does not hide itself, does not touch those reports and does not get anybody past Discord's check for the new app.
+Yes. Discord's app checks for mods and knows the engine under Plumecord by name, so expect Discord to see it, also in its crash reports. Plumecord doesn't hide itself, doesn't touch those reports and doesn't get anyone past Discord's check for the new app.
 
 </details>
 
-<details>
-<summary><b>Something is broken</b></summary>
+## Bugs
 
-<br>
+> [!NOTE]
+> **Copy Report** in Plumecord Settings, **General**, below **Something is wrong**, copies your versions and which features are on. No names, IDs or messages, and nothing is sent.
 
-1. In Discord's settings, open **General** under Plumecord Settings. Below **Something is wrong**, press **Copy Report**. It copies your versions and which features are on, no names, IDs or messages, and nothing is sent
-2. Open a [bug report](https://github.com/niccsprojects/plumecord/issues/new?template=bug.yml) and paste it
+Paste it into a [bug report](https://github.com/niccsprojects/plumecord/issues/new?template=bug.yml). Please check first whether it also happens without Plumecord, and if it doesn't, don't report it to Discord. Security problems go to [SECURITY.md](SECURITY.md).
 
-Check first if it also happens when Discord runs without Plumecord. Please don't report it to Discord if it doesn't. Security problems go to [SECURITY.md](SECURITY.md).
+## Building
 
-</details>
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the setup. `cargo build` builds the tools and shared crates. On Windows, `cargo xtask dist --channel alpha --version 0.1.0-dev.1 --serial 1` builds the mod itself, from a commit without open changes.
 
-<details>
-<summary><b>Install with PowerShell instead</b></summary>
+## Credits
 
-<br>
+Most features started as plugins for [Vencord](https://github.com/Vendicated/Vencord) and [Equicord](https://github.com/Equicord/Equicord), and some come from BetterDiscord. Plumecord runs on [Sunbird](https://github.com/sunbird-tools/sunbird), the engine that gets code into the new app and keeps it working across Discord versions. A big thanks to everyone behind them. [CREDITS.md](CREDITS.md) names each plugin and its authors.
 
-```powershell
-irm https://github.com/niccsprojects/plumecord/releases/latest/download/install.ps1 | iex
-```
-
-It downloads the same setup, checks its hash and Plumecord's signature, and opens it. It needs no administrator rights.
-
-</details>
-
-## For developers
-
-Plumecord runs on the [Sunbird](https://github.com/sunbird-tools/sunbird) engine. [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup. `cargo build` covers the tools and shared crates, the mod itself is built by `cargo xtask dist` on Windows.
-
-Plumecord's own code is under GPL-3.0-or-later, see [LICENSE](LICENSE). Sunbird, its plugins and Plumecord's patches to them are under EUPL-1.2. [CREDITS.md](CREDITS.md) names the people whose work is in here.
+Plumecord's own code is under GPL-3.0-or-later, see [LICENSE](LICENSE). Sunbird, its plugins and Plumecord's patches to them are under EUPL-1.2. About half of those plugins also hold GPL-3.0 code or texts, and [CREDITS.md](CREDITS.md) names them.

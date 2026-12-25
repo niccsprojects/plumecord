@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use plumecord_manifest::{Backend, Index, Module, Status, Toggle, ToggleId};
+use plumecord_manifest::{Backend, Index, Module, Toggle, ToggleId};
 use serde_json::{Map, Value, json};
 
 use crate::plan::{Change, Plan};
@@ -63,7 +63,7 @@ pub fn choices(
             .entry(id.to_owned())
             .or_insert_with(|| take(&mut settings, id));
         if !running.contains(id) {
-            for toggle in switches(module) {
+            for toggle in module.switches() {
                 if switch_on(entry, toggle) {
                     entry.insert(toggle.id.0.clone(), Value::Bool(false));
                 }
@@ -75,7 +75,7 @@ pub fn choices(
         {
             entry.insert(toggle.id.0.clone(), Value::Bool(*on));
         }
-        let any = switches(module).any(|toggle| switch_on(entry, toggle));
+        let any = module.switches().any(|toggle| switch_on(entry, toggle));
         turn(&mut enabled, &mut disabled, id, any);
     }
 
@@ -117,13 +117,6 @@ fn find<'a>(index: &'a Index, change: &Change) -> Option<(&'a Module, &'a Toggle
         .iter()
         .find(|toggle| toggle.id == change.toggle)?;
     Some((module, toggle))
-}
-
-fn switches(module: &Module) -> impl Iterator<Item = &Toggle> {
-    module
-        .toggles
-        .iter()
-        .filter(|toggle| toggle.status == Status::Shipped && toggle.backend == Backend::Module)
 }
 
 fn switch_on(entry: &Object, toggle: &Toggle) -> bool {

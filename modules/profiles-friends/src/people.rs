@@ -1,19 +1,19 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use plumecord_sdk::default_avatar;
+
 use crate::card::Card;
 use crate::exports::sunbird::plugin::ui_handler::Event;
 use crate::sunbird::plugin::host::current_user;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{
-    Action, Align, ButtonStyle, Choice, Component, Dialog, DialogSize, Image, MenuTarget,
-    MessageAction, Mounted, Node, Scroll, Space, Stack, TextStyle, add_menu_action, open_dialog,
-    open_url, toast,
+    Action, Align, ButtonStyle, Component, Dialog, DialogSize, Image, MenuTarget, Mounted, Node,
+    Scroll, Space, Stack, TextStyle, add_menu_action, open_dialog, open_url, toast,
 };
 use crate::{
-    AVATAR, DEFAULT_AVATARS, LIST_HEIGHT, button, column, group_chats, hint, make, next_tag, row,
-    text,
+    AVATAR, LIST_HEIGHT, button, column, group_chats, hint, make, next_tag, row, rows, text,
 };
 
 pub const MUTUAL_GROUPS: &str = "Mutual Groups";
@@ -47,32 +47,12 @@ pub fn jumps() -> Result<Switch, String> {
 }
 
 pub fn groups_row(tag: u32) -> Result<Action, String> {
-    add_menu_action(
-        tag,
-        MenuTarget::User,
-        &MessageAction {
-            row: Choice {
-                label: MUTUAL_GROUPS.to_owned(),
-                icon: None,
-                danger: false,
-            },
-            priority: 0,
-            conditional: true,
-            children: Vec::new(),
-        },
-    )
-    .map_err(|_| "the menu of people was not found in this Discord version".to_owned())
+    add_menu_action(tag, MenuTarget::User, &rows::row(MUTUAL_GROUPS, None))
+        .map_err(|_| "the menu of people was not found in this Discord version".to_owned())
 }
 
 pub fn groups_shown(user: u64) -> bool {
     current_user() != Some(user)
-}
-
-fn default_picture(id: u64) -> String {
-    format!(
-        "https://cdn.discordapp.com/embed/avatars/{}.png",
-        (id >> 22) % DEFAULT_AVATARS
-    )
 }
 
 fn count_of(groups: usize) -> String {
@@ -93,7 +73,7 @@ pub async fn groups_card(user: u64) -> Result<Card, String> {
         count: groups.len(),
         faces: groups
             .iter()
-            .map(|group| group.picture().unwrap_or_else(|| default_picture(group.id)))
+            .map(|group| group.picture().unwrap_or_else(|| default_avatar(group.id)))
             .collect(),
         ..Card::default()
     })
@@ -108,10 +88,6 @@ pub async fn show_groups(user: u64) {
             return;
         }
     };
-    write(
-        Level::Info,
-        &format!("mutual groups: found {}", groups.len()),
-    );
     let title = count_of(groups.len());
     let none = groups
         .is_empty()
@@ -119,7 +95,7 @@ pub async fn show_groups(user: u64) {
     let entries = groups
         .into_iter()
         .map(|group| Entry {
-            picture: group.picture().unwrap_or_else(|| default_picture(group.id)),
+            picture: group.picture().unwrap_or_else(|| default_avatar(group.id)),
             detail: match group.members {
                 1 => "1 Member".to_owned(),
                 members => format!("{members} Members"),

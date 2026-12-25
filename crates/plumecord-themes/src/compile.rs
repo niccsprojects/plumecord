@@ -14,7 +14,6 @@ use crate::theme::{
 use crate::tokens::TOKENS;
 
 pub const COMPILER: u32 = 5;
-pub const MAX_RULES: usize = 256;
 
 const MAX_META: usize = 280;
 const GAP: u8 = 8;
@@ -111,10 +110,6 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
         .find(|(text, _)| *text == word("-area"))?
         .1;
     let fit = Fit::WORDS.iter().find(|(text, _)| *text == word("-fit"))?.1;
-    let dim = get("-dim")
-        .and_then(|text| text.parse::<f32>().ok())
-        .filter(|dim| (0.0..=0.9).contains(dim))
-        .unwrap_or(0.0);
     let blur = get("-blur")
         .and_then(|text| text.parse::<u8>().ok())
         .filter(|blur| *blur <= 40)
@@ -135,7 +130,7 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
         sha: sha.to_owned(),
         area,
         fit,
-        dim,
+        dim: part("-dim", 0.0, 0.9, 0.0),
         blur,
         animate: get("-animate") != Some("off"),
         zoom: part("-zoom", ZOOM.0, ZOOM.1, 1.0),
@@ -195,7 +190,7 @@ impl Caps {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
-    pub left_out: Vec<(&'static str, String)>,
+    pub left_out: Vec<&'static str>,
     pub missing_fonts: Vec<String>,
     pub skipped: usize,
     pub unknown: usize,
@@ -206,10 +201,9 @@ impl Shown {
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.left_out.is_empty() {
-            let labels: Vec<&str> = self.left_out.iter().map(|(label, _)| *label).collect();
             lines.push(format!(
                 "Not shown on this Discord version: {}",
-                labels.join(", ")
+                self.left_out.join(", ")
             ));
         }
         for font in &self.missing_fonts {
@@ -233,19 +227,15 @@ impl Shown {
 
 #[must_use]
 pub fn shown(theme: &Theme, caps: &Caps, installed: &dyn Fn(&str) -> Option<String>) -> Shown {
-    let mut left_out: Vec<(&'static str, String)> = Vec::new();
+    let mut left_out = Vec::new();
     for slot in SLOTS.iter().filter(|slot| is_set(theme, slot.key)) {
-        let reason = match slot.support {
-            Support::Yes => {
-                (!caps.tokens).then(|| "Colors are off on this Discord version".to_owned())
-            }
-            Support::Needs(cap) => (!caps.has(cap)).then(|| cap.to_string()),
-            Support::No(why) => Some(why.to_string()),
+        let drawn = match slot.support {
+            Support::Yes => caps.tokens,
+            Support::Needs(cap) => caps.has(cap),
+            Support::No(_) => false,
         };
-        if let Some(reason) = reason
-            && !left_out.iter().any(|(label, _)| *label == slot.label)
-        {
-            left_out.push((slot.label, reason));
+        if !drawn && !left_out.contains(&slot.label) {
+            left_out.push(slot.label);
         }
     }
     let missing_fonts = [&theme.font, &theme.code_font]
@@ -467,7 +457,6 @@ fn rules(
     table: &[u32; TOKENS.len()],
     solid: &[u32; TOKENS.len()],
 ) {
-    let mut count = 0;
     for slot in SLOTS {
         let ruled = matches!(
             slot.support,
@@ -488,11 +477,7 @@ fn rules(
             }
         }
         for (selector, body) in blocks {
-            if count == MAX_RULES {
-                return;
-            }
             let _ = writeln!(css, "{selector} {{{body} }}");
-            count += 1;
         }
     }
     let Some((wallpaper, _)) = wallpaper(theme) else {
@@ -509,7 +494,7 @@ fn rules(
             veil(token(solid, CARD.1), wallpaper).to_hex()
         ));
     }
-    for rule in extra.into_iter().take(MAX_RULES - count) {
+    for rule in extra {
         let _ = writeln!(css, "{rule}");
     }
 }

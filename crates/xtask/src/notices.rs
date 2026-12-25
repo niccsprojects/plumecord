@@ -8,10 +8,9 @@ use serde::Deserialize;
 
 use crate::XtaskError;
 use crate::dist::TARGET;
-use crate::sunbird::io_err;
+use crate::sunbird::{DENY, io_err};
 
 pub const THIRD_PARTY: &str = "THIRD-PARTY.txt";
-const DENY: &str = "patches/sunbird/deny.toml";
 const DATA: [&str; 2] = [
     "crates/plumecord-themes/src/code/NOTICE",
     "crates/plumecord-vencord/NOTICE",
@@ -155,17 +154,17 @@ pub fn shipped(metadata: &[u8], roots: &BTreeSet<String>) -> Result<Vec<Package>
         .collect())
 }
 
-fn metadata(dir: &Path, platform: &str) -> Result<Vec<u8>, XtaskError> {
+pub(crate) fn metadata(dir: &Path, args: &[&str]) -> Result<Vec<u8>, XtaskError> {
     let output = Command::new("cargo")
         .current_dir(dir)
-        .args(["metadata", "--format-version", "1", "--locked"])
-        .args(["--filter-platform", platform])
+        .args(["metadata", "--format-version", "1"])
+        .args(args)
         .output()
         .map_err(io_err("cargo metadata"))?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
-        Err(refuse(format!(
+        Err(XtaskError::Build(format!(
             "cargo metadata failed in {}\n{}",
             dir.display(),
             String::from_utf8_lossy(&output.stderr)
@@ -611,7 +610,8 @@ pub fn third_party(
         (tree.join("plugins"), WASM, plugins),
         (root.join("modules"), WASM, modules),
     ] {
-        packages.extend(shipped(&metadata(&dir, platform)?, roots)?);
+        let found = metadata(&dir, &["--locked", "--filter-platform", platform])?;
+        packages.extend(shipped(&found, roots)?);
     }
     let deny = root.join(DENY);
     let known = allowed(&fs::read_to_string(&deny).map_err(io_err(deny.display().to_string()))?)?;

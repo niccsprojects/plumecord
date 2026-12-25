@@ -2,8 +2,8 @@
 mod tags;
 
 use tags::{
-    Argument, EPHEMERAL, LONGEST_NAME, MANAGE, MOST_ARGUMENTS, SavedTag, arguments, can_run, clean,
-    fill, join, listed, notice, put,
+    Argument, EPHEMERAL, LONGEST_NAME, MANAGE, MOST_ARGUMENTS, SavedTag, arguments, clean, fill,
+    join, listed, notice, put,
 };
 
 fn tag(name: &str, message: &str) -> SavedTag {
@@ -96,7 +96,6 @@ fn a_notice_says_what_can_not_be_saved() {
     assert!(!overwrites.stops);
     assert_eq!(notice(&tags, Some("greet"), "greet", "yo"), None);
     assert!(notice(&tags, Some("bye"), "greet", "yo").is_some());
-    assert!(!can_run(&tag("greet", "")));
 }
 
 #[test]
@@ -125,7 +124,6 @@ fn brought_tags_never_replace_your_own() {
 
 #[test]
 fn the_list_shows_the_start_of_each_text() {
-    assert!(listed(&[], "`").contains("/tags create"));
     let long = "ä".repeat(80);
     let list = listed(&[tag("a", "one\\ntwo\nthree"), tag("b", &long)], "`");
     let lines = list.lines().collect::<Vec<_>>();

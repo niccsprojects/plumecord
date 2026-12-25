@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use plumecord_manifest::{Backend, Index, Module, ModuleId, Rule, Status, Toggle, ToggleId};
-use plumecord_settings_ui::model::{PluginView, Snapshot, ToggleRow, ToggleState, page};
+use plumecord_manifest::{Index, Module, ModuleId, Rule, Status, Toggle, ToggleId, exclusion_key};
+use plumecord_settings_ui::model::{PluginView, Snapshot, ToggleRow, ToggleState, backing, page};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -77,19 +77,11 @@ pub struct Plan {
     pub report: Vec<Section>,
 }
 
-fn letters(name: &str) -> String {
-    name.chars()
-        .filter(|letter| letter.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 fn label(title: &str, originals: &[&str]) -> String {
-    let same = letters(title);
     let others: Vec<&str> = originals
         .iter()
         .copied()
-        .filter(|name| letters(name) != same)
+        .filter(|name| !exclusion_key(name).eq(exclusion_key(title)))
         .collect();
     if others.is_empty() {
         title.to_owned()
@@ -254,10 +246,9 @@ impl Draft<'_> {
             if is_internal(name) {
                 internal += 1;
             } else {
-                self.lines[MISSING].push(reason(name).map_or_else(
-                    || name.clone(),
-                    |why| format!("{name}: {}", why.trim_start_matches("Not in Plumecord, ")),
-                ));
+                self.lines[MISSING].push(
+                    reason(name).map_or_else(|| name.clone(), |why| format!("{name}: {why}")),
+                );
             }
         }
         if internal > 0 {
@@ -415,7 +406,7 @@ pub fn carry(
     backing: &str,
     specs: Option<&Specs>,
 ) -> Result<(String, Chosen), Skip> {
-    let rule = rule.ok_or(Skip::NoRule)?;
+    let rule = rule.ok_or(Skip::NoSetting)?;
     let kind = match (&rule.to, specs) {
         (Some(to), Some(specs)) => Some(
             specs
@@ -461,10 +452,7 @@ pub fn bundled_off(index: &Index) -> Vec<PluginView> {
             .iter()
             .filter(|toggle| toggle.status == Status::Shipped)
         {
-            let (name, grants) = match &toggle.backend {
-                Backend::Module => (module.id.as_str(), &module.grants),
-                Backend::SunbirdPlugin { name, grants } => (name.as_str(), grants),
-            };
+            let (name, grants) = backing(module, toggle);
             views.entry(name).or_insert_with(|| PluginView {
                 name: name.to_owned(),
                 bundled: true,

@@ -9,11 +9,13 @@ mod transfer;
 mod unfurl;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use actions::{Activity, ROWS, StatusButton};
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+use host::say_once;
+use json::items;
 use plumecord_sdk::{Pacer, Status, Switchboard, Unavailable, retry_after_ms};
 use sunbird::plugin::discord::{
     Interceptor, Method, Request, RequestError, Response, Route, get, observe,
@@ -34,6 +36,9 @@ use sunbird_sdk::{Api, Event};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::rows!(crate::sunbird::plugin);
 plumecord_sdk::relationships!(crate::sunbird::plugin);
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
@@ -127,13 +132,6 @@ thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
     static PEOPLE: RefCell<People> = RefCell::new(People::default());
     static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
-    static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
-}
-
-fn say_once(level: Level, text: &'static str) {
-    if SAID.with_borrow_mut(|said| said.insert(text)) {
-        write(level, text);
-    }
 }
 
 fn is_on(toggle: Toggle) -> bool {
@@ -153,16 +151,8 @@ fn message_row(hook: Hook, label: &str, icon: &str) -> Result<Action, String> {
 }
 
 fn drawn_row(hook: Hook, label: &str, icon: Icon) -> Result<Action, String> {
-    let action = MessageAction {
-        row: Choice {
-            label: label.to_owned(),
-            icon: Some(icon),
-            danger: false,
-        },
-        priority: 0,
-        conditional: true,
-        children: Vec::new(),
-    };
+    let mut action = rows::row(label, None);
+    action.row.icon = Some(icon);
     add_message_action(hook.into(), &action)
         .map_err(|_| "the message menu was not found in this Discord version".to_owned())
 }
@@ -187,14 +177,9 @@ fn in_hover_bar(hook: Hook) -> Option<Switch> {
 }
 
 fn watch(events: &[(Hook, &str)]) -> Option<Vec<Subscription>> {
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
     events
         .iter()
-        .map(|&(hook, event)| subscribe(hook.into(), event, all).ok())
+        .map(|&(hook, event)| subscribe(hook.into(), event, Filter::default()).ok())
         .collect()
 }
 
@@ -222,38 +207,24 @@ fn person_row(
     conditional: bool,
     children: usize,
 ) -> Result<Action, Unavailable> {
-    let row = |label: &str| Choice {
-        label: label.to_owned(),
-        icon: Some(Icon::Mana(icon.to_owned())),
-        danger: false,
-    };
     let action = MessageAction {
-        row: row(label),
-        priority: 0,
         conditional,
-        children: vec![row(""); children],
+        children: vec![rows::row("", Some(icon)).row; children],
+        ..rows::row(label, Some(icon))
     };
     add_menu_action(hook.into(), MenuTarget::User, &action).map_err(|_| Unavailable::from(NO_MENU))
 }
 
 fn presences() -> Result<Vec<Subscription>, Unavailable> {
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
-    let presence =
-        subscribe(Hook::Presence.into(), Event::PresenceUpdate.name(), all).map_err(|_| {
-            Unavailable::from("this Discord version does not say what people are doing")
-        })?;
-    let mut held = vec![presence];
+    let mut held = watch(&[(Hook::Presence, Event::PresenceUpdate.name())])
+        .ok_or("this Discord version does not say what people are doing")?;
     for (hook, event) in [
         (Hook::Friends, Event::ReadySupplemental.name()),
         (Hook::Replaced, "PRESENCES_REPLACE"),
         (Hook::Members, "GUILD_MEMBERS_CHUNK"),
         (Hook::List, "GUILD_MEMBER_LIST_UPDATE"),
     ] {
-        match subscribe(hook.into(), event, all) {
+        match subscribe(hook.into(), event, Filter::default()) {
             Ok(subscription) => held.push(subscription),
             Err(err) => write(
                 Level::Warn,
@@ -357,10 +328,6 @@ fn sync() -> Status {
         replies::forget();
     }
     status
-}
-
-fn items(json: &Json, key: &str) -> Vec<Json> {
-    json.get(key).map_or_default(|list| list.items())
 }
 
 fn user_of(json: &Json) -> Option<u64> {

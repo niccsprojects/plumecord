@@ -15,6 +15,7 @@ use crate::sunbird::plugin::ui::{
     Scroll, Select, SelectEntry, Space, Stack, Text, TextStyle, choose, copy, mount, notify,
     open_page, open_url, toast,
 };
+use plumecord_sdk::{default_avatar, message_link};
 use sunbird_sdk::Slot;
 
 use crate::clearing::forget_all;
@@ -23,23 +24,24 @@ use crate::rules::{CAPS, Key, PAGE, Query, Subject, Tab, in_tab, matches, parse_
 use crate::times;
 use crate::{
     Entry, Hook, InGuild, Kept, NAMES, Names, Options, PER_PAGE, SHOW_BUTTON, SORT_NEWEST, STATE,
-    Toggle, cell_text, confirm_clear, excluded_entry, files, has_history, host, kept_rows, last_at,
-    learn_names, markup, menus, names_in, remove, rows, switch,
+    Toggle, cell_text, confirm, confirm_clear, excluded_entry, files, has_history, host, kept_rows,
+    last_at, learn_names, markup, menus, names_in, remove, rows, switch,
 };
 
 const TITLE: &str = "Message log";
 const RED: u32 = 0x00F2_3F43;
 const PLACES_LIMIT: usize = 1024;
 const BANNER_TEXT: usize = 200;
-const DISCORD_FILES: [&str; 3] = [
+const DISCORD_FILES: [&str; 4] = [
     "https://cdn.discordapp.com/",
     "https://media.discordapp.net/",
     "https://images-ext-1.discordapp.net/",
+    "https://images-ext-2.discordapp.net/",
 ];
+const IS_SPOILER: u64 = 1 << 3;
 const AVATAR: u32 = 40;
 const LARGE_EMOJI: usize = 30;
 const PIECES: usize = 600;
-const DEFAULT_AVATARS: u64 = 6;
 const LIST_HEIGHT: u32 = 420;
 const COPY_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 2h12a2 2 0 0 1 2 2v12h-2.5V4.5H8zM4 6h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/></svg>"#;
 const REMOVE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 2h6l1 2h5v2.5H3V4h5zM5 8.5h14L18 22H6z"/></svg>"#;
@@ -348,8 +350,7 @@ pub fn forget_sorting() {
 
 pub async fn open(filter: &str) {
     close();
-    let Some(front) = current_user() else {
-        toast("Couldn't tell which account is signed in");
+    let Some(front) = files::account() else {
         return;
     };
     let Some(window) = build(footer(front).await, filter) else {
@@ -395,13 +396,7 @@ fn entry(id: u64) -> Option<Entry> {
 }
 
 fn link(id: u64, entry: &Entry) -> Option<String> {
-    let channel = entry.channel?;
-    let guild = entry
-        .guild
-        .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-    Some(format!(
-        "https://discord.com/channels/{guild}/{channel}/{id}"
-    ))
+    Some(message_link(entry.guild, entry.channel?, id))
 }
 
 fn pick(tab: Tab) {
@@ -550,23 +545,8 @@ async fn clear_visible() {
         return;
     }
     let ending = if ids.len() == 1 { "" } else { "s" };
-    let options = [("Clear", true), ("Cancel", false)]
-        .map(|(label, danger)| Choice {
-            label: label.to_owned(),
-            icon: None,
-            danger,
-        })
-        .to_vec();
-    let picked = choose(
-        Some("Clear Logs".to_owned()),
-        Some(format!(
-            "Are you sure you want to clear {} log{ending}?",
-            ids.len()
-        )),
-        options,
-    )
-    .await;
-    if picked == Some(0) {
+    let text = format!("Are you sure you want to clear {} log{ending}?", ids.len());
+    if confirm("Clear Logs", text).await {
         forget_all(&ids);
         refresh().await;
     }
@@ -660,8 +640,6 @@ fn logged_channels(front: u64) -> Vec<u64> {
             .values()
             .filter(|entry| entry.owner == Some(front) && has_history(entry))
             .filter_map(|entry| entry.channel)
-            .collect::<HashSet<_>>()
-            .into_iter()
             .collect()
     })
 }
@@ -758,10 +736,7 @@ fn avatar_url(author: Option<&Json>, entry: &Entry) -> String {
         (Some(id), Some(hash)) => {
             format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=80")
         }
-        _ => format!(
-            "https://cdn.discordapp.com/embed/avatars/{}.png",
-            (id.unwrap_or_default() >> 22) % DEFAULT_AVATARS
-        ),
+        _ => default_avatar(id.unwrap_or_default()),
     }
 }
 
@@ -1071,6 +1046,11 @@ fn pictures(snapshot: &Json) -> Vec<Node> {
                 .get("filename")
                 .and_then(|name| name.text())
                 .is_some_and(|name| name.starts_with("SPOILER_"))
+        })
+        .filter(|file| {
+            file.get("flags")
+                .and_then(|flags| flags.unsigned())
+                .is_none_or(|flags| flags & IS_SPOILER == 0)
         })
         .chain(embedded)
         .filter_map(|picture| {

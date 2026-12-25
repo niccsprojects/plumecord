@@ -6,7 +6,7 @@ use std::process::Command;
 use plumecord_manifest::{Backend, Grant, Index, Status};
 
 use crate::XtaskError;
-use crate::dist::{cross_check, load_modules, run};
+use crate::dist::{cargo, cross_check, load_modules, reset, run};
 use crate::new_module::unregistered;
 use crate::reach::{check_reach, declared, implied, mentioned};
 use crate::sunbird::{io_err, root, with_patched_at};
@@ -323,21 +323,8 @@ pub(crate) fn prepare(
     plugins: &Path,
     dirs: &[&[PathBuf]],
 ) -> Result<Prepared, XtaskError> {
-    run(Command::new("cargo")
-        .current_dir(tree)
-        .env("CARGO_TARGET_DIR", target)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "stand-in",
-            "-p",
-            "plugin-pack",
-        ]))?;
-    if plugins.exists() {
-        fs::remove_dir_all(plugins).map_err(io_err(plugins.display().to_string()))?;
-    }
+    cargo(tree, target, &["-p", "stand-in", "-p", "plugin-pack"])?;
+    reset(plugins)?;
     for group in dirs {
         pack(tree, target, group, plugins, true)?;
     }
@@ -449,13 +436,8 @@ pub fn reach(dir: Option<&Path>) -> Result<(), XtaskError> {
     let target = root.join("target/sunbird");
     let plugins = root.join("target/module-reach/plugins");
     with_patched_at(&root.join("target/sunbird-tree"), |tree| {
-        run(Command::new("cargo")
-            .current_dir(tree)
-            .env("CARGO_TARGET_DIR", &target)
-            .args(["build", "--release", "--locked", "-p", "plugin-pack"]))?;
-        if plugins.exists() {
-            fs::remove_dir_all(&plugins).map_err(io_err(plugins.display().to_string()))?;
-        }
+        cargo(tree, &target, &["-p", "plugin-pack"])?;
+        reset(&plugins)?;
         pack(tree, &target, &modules, &plugins, false)
     })?;
     verify_reach(&index, &required, &plugins)

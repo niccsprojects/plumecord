@@ -212,11 +212,6 @@ pub fn darker(color: Color, by: f32) -> Color {
     from_oklab([(l - by).max(0.0), a, b], color.a)
 }
 
-#[must_use]
-pub fn contrast(a: Color, b: Color) -> f32 {
-    a.contrast_ratio(b)
-}
-
 fn flat(over: Color, under: Color) -> Color {
     under
         .with_alpha(255)
@@ -258,7 +253,7 @@ fn ratio(
         })
     };
     let (front, back) = pair;
-    let on = |back: Color| contrast(flat(color(front), back), back);
+    let on = |back: Color| flat(color(front), back).contrast_ratio(back);
     match (&theme.wallpaper, tones) {
         (Some(wallpaper), Some(tones)) if covered(theme, back) => {
             let tint = token(table, "chat-background-default").with_alpha(255);

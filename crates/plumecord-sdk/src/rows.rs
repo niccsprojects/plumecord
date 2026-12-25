@@ -10,11 +10,11 @@ macro_rules! rows {
                 Action, Choice, MenuTarget, MessageAction, add_menu_action, add_message_action,
             };
 
-            fn row(label: &str, icon: &str) -> MessageAction {
+            pub fn row(label: &str, icon: Option<&str>) -> MessageAction {
                 MessageAction {
                     row: Choice {
                         label: label.to_owned(),
-                        icon: Some(Icon::Mana(icon.to_owned())),
+                        icon: icon.map(|icon| Icon::Mana(icon.to_owned())),
                         danger: false,
                     },
                     priority: 0,
@@ -28,7 +28,7 @@ macro_rules! rows {
                 label: &str,
                 icon: &str,
             ) -> Result<Action, Unavailable> {
-                add_message_action(tag.into(), &row(label, icon)).map_err(|err| {
+                add_message_action(tag.into(), &row(label, Some(icon))).map_err(|err| {
                     Unavailable(format!(
                         "the message menu was not found in this Discord build ({})",
                         err.name()
@@ -42,7 +42,7 @@ macro_rules! rows {
                 label: &str,
                 icon: &str,
             ) -> Result<Action, Unavailable> {
-                add_menu_action(tag.into(), target, &row(label, icon)).map_err(|err| {
+                add_menu_action(tag.into(), target, &row(label, Some(icon))).map_err(|err| {
                     let on = match target {
                         MenuTarget::User => "a person",
                         MenuTarget::Channel => "a channel",

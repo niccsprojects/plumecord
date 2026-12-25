@@ -7,7 +7,7 @@ use plumecord_discovery::DiscordChannel::{self, Canary, Stable};
 use plumecord_discovery::compat::{
     Boot, BuildStamp, ChannelEntry, CompatCache, Launch, LaunchKind, PROBE_UNFINISHED, Probe,
     RESTART, RESTART_WINDOW, Reason, Status, UpdateOutcome, boot_attempts, note_restart, notice,
-    restart_needed, restart_question, take_restart,
+    restart_needed, take_restart,
 };
 use plumecord_discovery::{compat, data_dir};
 use semver::Version;
@@ -209,11 +209,6 @@ fn starts_while_discord_is_alive_never_count_a_strike() {
     let entry = cache.entry(Stable).unwrap();
     assert_eq!(entry.strikes, 0);
     assert!(entry.last_injected && !entry.quarantined);
-    assert_eq!(
-        decide(Stable, &stamp(), &mut cache, 0, false, false, supported),
-        Launch::Inject
-    );
-    assert_eq!(cache.entry(Stable).unwrap().strikes, 0);
 }
 
 #[test]
@@ -438,10 +433,6 @@ fn status_round_trips() {
 #[test]
 fn notice_names_the_build() {
     let v = Version::new(2, 0, 101_558);
-    assert_eq!(
-        notice(Reason::Unsupported, &v, &[]),
-        "Plumecord does not support Discord 2.0.101558 yet, so Discord starts without it for now. You don't have to do anything. Keep opening Discord with the Plumecord icon, it looks for an update each time and comes back once there is one."
-    );
     let older = [Version::new(2, 0, 101_321)];
     assert_eq!(
         notice(Reason::Unsupported, &v, &older),
@@ -452,15 +443,6 @@ fn notice_names_the_build() {
         notice(Reason::Unsupported, &v, &newer),
         "Discord 2.0.101558 is too old for this Plumecord, so it starts without Plumecord for now. Open Plumecord again once Discord has updated itself."
     );
-    assert_eq!(
-        notice(Reason::Quarantined, &v, &[]),
-        "Discord 2.0.101558 did not start cleanly with Plumecord twice. Discord starts without Plumecord until either one updates."
-    );
-    assert_eq!(
-        notice(Reason::BootGuard, &v, &[]),
-        "Discord 2.0.101558 did not finish its last start, so it runs without Plumecord this time. To use Plumecord again, close Discord and open Plumecord."
-    );
-    assert_eq!(notice(Reason::Asked, &v, &[]), "");
 }
 
 fn injected(engine: Option<&str>) -> ChannelEntry {

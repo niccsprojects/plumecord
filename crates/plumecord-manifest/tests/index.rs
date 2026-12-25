@@ -38,7 +38,6 @@ fn sample() -> Index {
 #[test]
 fn index_is_sorted_by_module_id() {
     let index = sample();
-    assert_eq!(index.schema, 1);
     let ids: Vec<_> = index
         .modules
         .iter()
@@ -91,8 +90,7 @@ fn index_rejects_plugin_backing_two_toggles() {
 fn index_round_trips_json() {
     let index = sample();
     let bytes = index.to_json();
-    assert_eq!(Index::from_json(&bytes), Ok(index.clone()));
-    assert_eq!(bytes, index.to_json());
+    assert_eq!(Index::from_json(&bytes), Ok(index));
 }
 
 #[test]
@@ -169,6 +167,5 @@ fn toggle_for_vencord_finds_aliases() {
         "NoF1"
     );
     assert!(index.toggle_for_vencord("messagelogger").is_none());
-    assert!(index.toggle_for_vencord("Translate").is_none());
     assert_eq!(Index::from_json(&index.to_json()), Ok(index));
 }

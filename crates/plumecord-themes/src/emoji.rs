@@ -1,7 +1,9 @@
-use std::fmt::Write as _;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
 use crate::emoji_codes::{CODES, MARKED};
-use crate::emoji_names::{NAMES, STEMS, UNNAMED};
+use crate::emoji_names::{STEMS, UNNAMED};
+use crate::wallpaper::{PNG, png_header};
 
 pub const HOST: &str = "mwittrien.github.io";
 pub const SETS: [&str; 13] = [
@@ -30,9 +32,6 @@ const LONGEST: usize = 12;
 const JOINER: char = '\u{200d}';
 const PICTURE: char = '\u{fe0f}';
 const BASE: &str = "https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/";
-const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-const IHDR: [u8; 8] = [0, 0, 0, 13, b'I', b'H', b'D', b'R'];
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn found(table: &'static [(&str, &str)], key: &str) -> Option<&'static str> {
     table
@@ -41,14 +40,26 @@ fn found(table: &'static [(&str, &str)], key: &str) -> Option<&'static str> {
         .map(|at| table[at].1)
 }
 
+fn row(stem: &str) -> Option<(&'static str, u8)> {
+    let at = STEMS
+        .binary_search_by_key(&stem, |&(known, ..)| known)
+        .ok()?;
+    let (_, name, category) = STEMS[at];
+    Some((name, category))
+}
+
 #[must_use]
 pub fn category(name: &str) -> Option<&'static str> {
-    found(NAMES, name)
+    let (known, category) = row(found(CODES, name)?)?;
+    CATEGORIES
+        .get(usize::from(category))
+        .copied()
+        .filter(|_| known == name)
 }
 
 #[must_use]
 pub fn name(stem: &str) -> Option<&'static str> {
-    found(STEMS, stem)
+    row(stem).map(|(name, _)| name)
 }
 
 #[must_use]
@@ -87,7 +98,7 @@ pub fn leading(text: &str) -> Option<(String, usize)> {
         let (at, point) = text.char_indices().nth(last)?;
         let end = at + point.len_utf8();
         let stem = stem(&text[..end]);
-        (found(STEMS, &stem).is_some() || found(UNNAMED, &stem).is_some())
+        (row(&stem).is_some() || found(UNNAMED, &stem).is_some())
             .then(|| spelled(&stem))
             .flatten()
             .map(|emoji| (emoji, end))
@@ -173,14 +184,9 @@ pub fn image_url(set_name: &str, name: &str) -> Option<String> {
 
 #[must_use]
 pub fn is_png(bytes: &[u8]) -> bool {
-    let side = |at: usize| {
-        bytes
-            .get(at..at + 4)
-            .and_then(|side| side.try_into().ok())
-            .map(u32::from_be_bytes)
-            .is_some_and(|side| (1..=MAX_SIDE).contains(&side))
-    };
-    bytes.starts_with(&PNG) && bytes.get(8..16) == Some(&IHDR) && side(16) && side(20)
+    let small = |side| (1..=MAX_SIDE).contains(&side);
+    bytes.starts_with(PNG)
+        && png_header(bytes).is_some_and(|(width, height)| small(width) && small(height))
 }
 
 #[must_use]
@@ -190,18 +196,7 @@ pub fn svg(png: &[u8]) -> String {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
          viewBox=\"0 0 36 36\"><image width=\"36\" height=\"36\" xlink:href=\"data:image/png;base64,",
     );
-    for chunk in png.chunks(3) {
-        let word = chunk.iter().enumerate().fold(0_u32, |word, (at, &byte)| {
-            word | u32::from(byte) << (16 - 8 * at)
-        });
-        for at in 0..4 {
-            if at <= chunk.len() {
-                out.push(char::from(BASE64[(word >> (18 - 6 * at) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    let _ = write!(out, "\"/></svg>");
+    STANDARD.encode_string(png, &mut out);
+    out.push_str("\"/></svg>");
     out
 }

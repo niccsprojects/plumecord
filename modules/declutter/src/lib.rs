@@ -1,10 +1,12 @@
 use std::cell::RefCell;
 
 use plumecord_sdk::{Status, Switchboard, ToggleSet, Unavailable};
-use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get};
+use sunbird::plugin::settings::{Spec, Value};
 use sunbird::plugin::tweaks::{Held as Switch, take};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
+
+plumecord_sdk::fields!(crate::sunbird::plugin);
 
 const NO_ONBOARDING_DELAY: &str = "no-onboarding-delay";
 
@@ -41,15 +43,7 @@ thread_local! {
 fn settings() -> Vec<Spec> {
     BETTER_SETTINGS
         .iter()
-        .map(|part| Spec {
-            key: part.key.to_owned(),
-            title: part.title.to_owned(),
-            description: Some(part.about.to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: true,
-                holds: None,
-            }),
-        })
+        .map(|part| fields::switch(part.key, part.title, part.about, true))
         .collect()
 }
 
@@ -66,7 +60,7 @@ fn sync_parts(on: bool) -> Vec<&'static str> {
     PARTS.with_borrow_mut(|held| {
         let mut missing = Vec::new();
         for (slot, part) in held.iter_mut().zip(&BETTER_SETTINGS) {
-            if !on || !matches!(get(part.key), Value::Switch(true)) {
+            if !on || !fields::is_on(part.key) {
                 *slot = None;
             } else if slot.is_none() {
                 *slot = take(part.switch).ok();

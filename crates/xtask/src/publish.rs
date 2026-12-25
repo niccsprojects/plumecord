@@ -221,9 +221,12 @@ pub fn page(
     format!(
         "### [Download for Windows]({link})\n\
          \n\
-         You already have Plumecord? Then there is nothing to do, it updates itself.\n\
+         Already using Plumecord? It updates itself, so there's nothing to do.\n\
          \n\
-         ## What is new\n\
+         > [!IMPORTANT]\n\
+         > Needs Discord's new app, Phoenix. To check, search for `Phoenix` in Discord's User Settings. If nothing shows up, [Discord hasn't opened it for your account yet]({PHOENIX}).\n\
+         \n\
+         ## What's new\n\
          \n\
          {news}\
          \n\
@@ -231,11 +234,10 @@ pub fn page(
          \n\
          1. Download the setup with the link above\n\
          2. Open it. If a blue Windows window says it protected your PC, click **More info**, then **Run anyway**. Windows shows it because the setup has no paid certificate\n\
-         3. Read the note in the setup and agree\n\
+         3. Read the note in the setup and click **Install**\n\
          \n\
-         **Needs Discord's new app, Phoenix.** To check, type `Phoenix` in Discord's User Settings. If nothing shows up, [Discord has not opened it for your account yet]({PHOENIX}).\n\
-         \n\
-         Client mods are against Discord's Terms of Service and can cost you your account.\n\
+         > [!WARNING]\n\
+         > Client mods are against Discord's Terms of Service and can cost you your account.\n\
          \n\
          <details>\n\
          <summary>Check the download</summary>\n\
@@ -251,7 +253,7 @@ pub fn page(
          </details>\n\
          \n\
          <details>\n\
-         <summary>What are all these files?</summary>\n\
+         <summary>What are the other files?</summary>\n\
          \n\
          You only need `{SETUP_NAME}`. Plumecord loads the others itself when it updates. {source}\n\
          \n\

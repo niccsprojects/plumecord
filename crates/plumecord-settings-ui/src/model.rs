@@ -33,9 +33,7 @@ pub struct ModuleCard {
     pub name: String,
     pub summary: String,
     pub on: usize,
-    pub total: usize,
     pub unavailable: usize,
-    pub risks: Vec<Risk>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +129,8 @@ fn native(module: &Module) -> impl Iterator<Item = &Toggle> {
         .filter(|toggle| toggle.status == Status::Native)
 }
 
-fn backing<'a>(module: &'a Module, toggle: &'a Toggle) -> (&'a str, &'a BTreeSet<Grant>) {
+#[must_use]
+pub fn backing<'a>(module: &'a Module, toggle: &'a Toggle) -> (&'a str, &'a BTreeSet<Grant>) {
     match &toggle.backend {
         Backend::Module => (module.id.as_str(), &module.grants),
         Backend::SunbirdPlugin { name, grants } => (name, grants),
@@ -153,7 +152,7 @@ fn state(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleSta
     if !view.bundled {
         return ToggleState::Blocked(REPLACED.to_owned());
     }
-    if !exceeds(declared, &view.grants).is_empty() {
+    if !view.grants.is_subset(declared) {
         return ToggleState::Blocked(NEEDS_REVIEW.to_owned());
     }
     let module_switch = toggle.backend == Backend::Module;
@@ -237,8 +236,7 @@ fn row(snapshot: &Snapshot<'_>, module: &Module, toggle: &Toggle) -> ToggleRow {
             .cloned()
             .collect(),
         enabled: view.is_some_and(|view| {
-            (view.on || view.error.is_some())
-                && (toggle.backend != Backend::Module || switch_on(view, toggle))
+            view.on && (toggle.backend != Backend::Module || switch_on(view, toggle))
         }),
         built_in: false,
         target: match &toggle.backend {
@@ -315,16 +313,9 @@ pub fn cards(snapshot: &Snapshot<'_>, query: &str) -> Vec<ModuleCard> {
                 name: module.name.clone(),
                 summary: module.summary.clone(),
                 on: count(|state| *state == ToggleState::On),
-                total: rows.len(),
                 unavailable: count(|state| {
                     matches!(state, ToggleState::Unavailable(_) | ToggleState::Blocked(_))
                 }),
-                risks: rows
-                    .iter()
-                    .flat_map(|row| row.risks.iter().copied())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
             }
         })
         .collect()
@@ -440,11 +431,6 @@ pub fn calls(snapshot: &Snapshot<'_>, target: &Target, on: bool) -> Vec<Call> {
     } else {
         vec![set]
     }
-}
-
-#[must_use]
-pub fn exceeds(declared: &BTreeSet<Grant>, actual: &BTreeSet<Grant>) -> BTreeSet<Grant> {
-    actual.difference(declared).copied().collect()
 }
 
 #[must_use]

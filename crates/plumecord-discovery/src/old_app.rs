@@ -41,8 +41,8 @@ impl Blocker {
     pub fn note(self) -> String {
         let name = self.name();
         format!(
-            "\"Block Discord Phoenix\" is on in {name}'s settings, so if you open the old Discord \
-             again, that is the one that starts from then on, without Plumecord."
+            "\"Block Discord Phoenix\" is on in {name}'s settings. If you open the old Discord \
+             again, it starts instead from then on, without Plumecord."
         )
     }
 
@@ -81,7 +81,7 @@ pub fn needs_phoenix(local_app_data: &Path, blocker: Option<Blocker>, in_setup: 
         "Install Discord and sign in. There"
     };
     format!(
-        "Plumecord only works with Discord's new app, Phoenix. {found}{nothing}\n\n{first}{place}, open User Settings, type Phoenix in the search and choose Switch to Phoenix. Then {again}.\n\nIf there is no such switch, Discord has not opened it for your account yet. Right now it is for people with full Nitro and a few others. It comes to everybody later, so you can only wait."
+        "Plumecord only works with Discord's new app, Phoenix. {found}{nothing}\n\n{first}{place}, open User Settings, type Phoenix in the search and choose Switch to Phoenix. Then {again}.\n\nIf there is no such switch, Discord hasn't opened Phoenix for your account yet. For now it's for people with full Nitro and a few others, and everybody gets it later. Until then there is nothing to do but wait."
     )
 }
 
@@ -161,7 +161,7 @@ fn is_on(files: &Files) -> bool {
         })
 }
 
-fn read(path: &Path, most: u64) -> Option<Vec<u8>> {
+pub(crate) fn read(path: &Path, most: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
         .ok()?

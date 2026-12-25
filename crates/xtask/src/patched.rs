@@ -4,17 +4,18 @@ use std::process::{Command, Stdio};
 
 use crate::XtaskError;
 use crate::dist::{TARGET, cargo_binaries, load_modules, plugin_allowlist, run};
-use crate::module::{harness_env, prepare, require_unix, test_filters};
-use crate::sunbird::{io_err, root, with_patched_at};
+use crate::module::{harness_env, prepare, require_unix};
+use crate::sunbird::{DENY, io_err, root, with_patched_at};
 
-pub const PACKAGES: [&str; 5] = [
+pub const PACKAGES: [&str; 7] = [
+    "phoenix-hook",
     "phoenix-inject",
     "phoenix-loader",
     "phoenix-runtime",
     "phoenix-runtime-desktop",
     "phoenix-sigs",
+    "phoenix-ui-desktop",
 ];
-const DENY: &str = "patches/sunbird/deny.toml";
 const HARNESS: &str = "tools/module-harness/Cargo.toml";
 pub const LOCK_ARGS: [&str; 5] = [
     "metadata",
@@ -77,10 +78,9 @@ pub(crate) fn deny_in(root: &Path, tree: &Path) -> Result<(), XtaskError> {
 
 #[must_use]
 pub fn plugin_filters(names: &BTreeSet<String>) -> Vec<String> {
-    let names: Vec<String> = names.iter().cloned().collect();
-    test_filters(&names)
-        .into_iter()
-        .map(|name| format!("{name}::"))
+    names
+        .iter()
+        .map(|name| format!("{}::", name.replace('-', "_")))
         .collect()
 }
 
@@ -129,11 +129,7 @@ pub fn plugins_test(names: &[String]) -> Result<(), XtaskError> {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-
     use super::*;
-    use crate::dist::BINARY_ARGS;
-    use crate::{Cli, Command, SunbirdCmd};
 
     #[test]
     fn filters_follow_the_allowlist() {

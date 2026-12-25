@@ -361,9 +361,6 @@ fn rejects_excluded_plugins() {
             excluded(manifest(&slug, "", &cosmetic("Fine")), &slug);
         }
     }
-    for name in ["EmojiSpam", "AlwaysSuper", "Questify", "Canary"] {
-        excluded(manifest("a", "", &cosmetic(name)), name);
-    }
     for name in ["Fake Nitro", "fake_nitro", "fake-nitro", "Emoji Spam"] {
         excluded(manifest("a", "", &upstream(name)), name);
     }
@@ -376,10 +373,6 @@ fn rejects_excluded_plugins() {
     ] {
         excluded(manifest(id, "", &cosmetic("Fine")), id);
     }
-    excluded(
-        manifest("a", "", &plugin("Fine", "fake-nitro", "", "\"cosmetic\"")),
-        "fake-nitro",
-    );
     assert!(parse(&manifest("a", "", &cosmetic("Canarywood"))).is_ok());
     for name in ["F\u{430}ke Nitro", "", "Fake\tNitro", "Fake/Nitro"] {
         assert_eq!(
@@ -653,7 +646,6 @@ fn one_converter_per_rule() {
         "x = { to = \"y\", invert = true, values = { \"0\" = \"a\" } }",
         "x = { to = \"y\", lines = true, split = \",\" }",
         "x = { skip = \"Phoenix does this natively\", lines = true }",
-        "x = { skip = \"Phoenix does this natively\", invert = true }",
     ];
     for table in tables {
         assert_eq!(

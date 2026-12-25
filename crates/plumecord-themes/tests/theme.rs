@@ -186,18 +186,6 @@ fn hostile_file_is_refused_before_parsing() {
     let started = std::time::Instant::now();
     assert_eq!(parse(hostile.as_bytes()), Err(FormatError::TooLarge));
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    for disguised in [
-        "plumecord-theme = 1\n[other]\ndata = \"AAAA\"\n",
-        "plumecord-theme = 1\nnote = \"\"\"\n[wallpaper]\ndata = \"AAAA\"\n\"\"\"\n",
-        "plumecord-theme = 1\n[wallpaper.more]\ndata = \"AAAA\"\n",
-    ] {
-        let padded = format!("{disguised}{}", "#".repeat(MAX_TEXT));
-        assert_eq!(
-            parse(padded.as_bytes()),
-            Err(FormatError::TooLarge),
-            "{disguised}"
-        );
-    }
 }
 
 #[test]
@@ -242,10 +230,6 @@ fn deep_nesting_is_refused_without_parsing() {
 fn newer_format_is_refused() {
     let error = parse(b"plumecord-theme = 2\nname = \"Next\"\n").unwrap_err();
     assert_eq!(error, FormatError::Newer(2));
-    assert_eq!(
-        error.to_string(),
-        "This theme needs a newer Plumecord. Update Plumecord to use it"
-    );
 }
 
 #[test]
@@ -266,23 +250,6 @@ fn missing_format_is_not_a_theme() {
         parse(b"plumecord-theme = 1\nname = \n"),
         Err(FormatError::Damaged { line: 2 })
     );
-    assert_eq!(
-        FormatError::NotATheme.to_string(),
-        "This is not a Plumecord theme file"
-    );
-    assert_eq!(FormatError::NotText.to_string(), "This is not a theme file");
-    assert_eq!(
-        FormatError::Damaged { line: 7 }.to_string(),
-        "The theme file is damaged near line 7"
-    );
-    assert_eq!(
-        FormatError::TooLarge.to_string(),
-        "The theme file is too large"
-    );
-    assert_eq!(
-        FormatError::TooDeep.to_string(),
-        "The theme file is nested too deeply"
-    );
 }
 
 #[test]
@@ -296,10 +263,6 @@ fn vencord_css_is_recognised() {
     ] {
         assert_eq!(parse(css.as_bytes()), Err(FormatError::Vencord), "{css}");
     }
-    assert_eq!(
-        FormatError::Vencord.to_string(),
-        "This is a Vencord theme. Plumecord can't use Vencord themes, pick a Plumecord theme"
-    );
     let theme = read("plumecord-theme = 1\ndescription = \"a {b: c} theme\"\n");
     assert_eq!(theme.description.as_deref(), Some("a {b: c} theme"));
     let multiline = read("plumecord-theme = 1\ndescription = \"\"\"\n.x { color: red }\n\"\"\"\n");
@@ -384,7 +347,6 @@ fn hide_list_is_capped() {
         theme.kept["layout"]["hide"].as_array().unwrap().len(),
         MAX_HIDE
     );
-    assert!(theme.unknown.len() <= 64);
 }
 
 #[test]

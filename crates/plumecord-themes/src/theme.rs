@@ -10,6 +10,7 @@ use toml::{Table, Value};
 
 use crate::is_token;
 use crate::slots::{COLORS, CORNERS, HIDEABLE, color_tables, is_color_slot};
+use crate::store::{MAX_IMAGE, is_sha};
 use crate::text::{capped, plain};
 
 pub const FORMAT: u32 = 1;
@@ -18,7 +19,6 @@ pub const MAX_FILE: usize = MAX_TEXT + MAX_DATA;
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_TOKENS: usize = 1024;
 pub const MAX_HIDE: usize = 32;
-const MAX_IMAGE: usize = 12 << 20;
 const MAX_DATA: usize = MAX_IMAGE.div_ceil(3) * 4;
 const MAX_UNKNOWN: usize = 64;
 const MAX_NAME: usize = 64;
@@ -250,12 +250,7 @@ fn sized(bytes: &[u8]) -> Result<Option<Split>, FormatError> {
 
 #[must_use]
 pub fn write(theme: &Theme) -> String {
-    render(theme, None)
-}
-
-#[must_use]
-pub fn write_shared(theme: &Theme, image: Option<&[u8]>) -> String {
-    render(theme, image)
+    write_shared(theme, None)
 }
 
 #[must_use]
@@ -564,13 +559,6 @@ pub(crate) fn hex(text: &str) -> Option<Color> {
         8 => Some(Color::from_rgba_u32(packed)),
         _ => None,
     }
-}
-
-fn is_sha(text: &str) -> bool {
-    text.len() == 64
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn decode(text: &str) -> Option<Vec<u8>> {
@@ -1051,7 +1039,8 @@ fn head(theme: &Theme, tables: &[&str]) -> Out {
     out
 }
 
-fn render(theme: &Theme, image: Option<&[u8]>) -> String {
+#[must_use]
+pub fn write_shared(theme: &Theme, image: Option<&[u8]>) -> String {
     let kept = |path: &[&str]| kept_at(theme, path);
     let tables: Vec<&str> = color_tables().collect();
     let mut out = head(theme, &tables);

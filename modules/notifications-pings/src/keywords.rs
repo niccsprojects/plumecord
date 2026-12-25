@@ -12,12 +12,12 @@ use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
 use crate::sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::regex::{Pattern, PatternFlags};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::notify;
-use crate::{FromJson as _, Hook, ToJson as _, editor, incoming, matches};
+use crate::{FromJson as _, Hook, ToJson as _, editor, fields, incoming, matches};
 
 pub const EDIT: &str = "keywords";
 pub const SHOW: &str = "keywordMatches";
@@ -152,34 +152,25 @@ impl Drop for Hooks {
 }
 
 pub fn settings() -> Vec<Spec> {
-    let button = |key: &str, title: &str, description: &str| Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Button(None),
-    };
     vec![
-        button(EDIT, "Keywords", "Add words and say where they count"),
-        button(
+        fields::button(EDIT, "Keywords", "Add words and say where they count"),
+        fields::button(
             SHOW,
             "Matches",
             "The messages that had one of your keywords",
         ),
-        Spec {
-            key: BUTTON.to_owned(),
-            title: "Button for the matches".to_owned(),
-            description: Some("In the bar over the chat".to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: true,
-                holds: None,
-            }),
-        },
-        Spec {
-            key: KEEP.to_owned(),
-            title: "Matches to keep".to_owned(),
-            description: Some(format!("The newest ones, {MOST_KEPT} at most")),
-            kind: Kind::Number(50.0),
-        },
+        fields::switch(
+            BUTTON,
+            "Button for the matches",
+            "In the bar over the chat",
+            true,
+        ),
+        fields::number(
+            KEEP,
+            "Matches to keep",
+            &format!("The newest ones, {MOST_KEPT} at most"),
+            50.0,
+        ),
     ]
 }
 

@@ -298,27 +298,22 @@ struct Runs {
 
 pub fn run(args: &BenchArgs) -> Result<(), XtaskError> {
     if !cfg!(windows) {
-        return Err(XtaskError::Bench(
+        return Err(XtaskError::Build(
             "cargo xtask bench measures Discord on Windows only".to_owned(),
         ));
     }
     let local = std::env::var_os("LOCALAPPDATA")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| XtaskError::Bench("LOCALAPPDATA is unset".to_owned()))?;
+        .ok_or_else(|| XtaskError::Build("LOCALAPPDATA is unset".to_owned()))?;
     let (install, target) = locate(&local)?;
     if running(&target.process)? {
-        return Err(XtaskError::Bench(format!(
+        return Err(XtaskError::Build(format!(
             "{} is running, quit it from its tray icon and run the bench again",
             target.process
         )));
     }
     let plumecord = installed_version(&local);
-    if !records_perf(&plumecord) {
-        return Err(XtaskError::Bench(format!(
-            "Plumecord {plumecord} does not record its starts, install {FIRST_PERF_RECORD} or newer"
-        )));
-    }
     let budgets = args.profile.budgets();
     println!(
         "Benchmarking {:?} {} with Plumecord {plumecord}, {} stock and {} injected starts, profile {}.",
@@ -396,11 +391,11 @@ fn locate(local: &Path) -> Result<(PhoenixInstall, Target), XtaskError> {
     let install = plumecord_discovery::find_installs(local)
         .into_iter()
         .next()
-        .ok_or_else(|| XtaskError::Bench("no Discord Phoenix install found".to_owned()))?;
+        .ok_or_else(|| XtaskError::Build("no Discord Phoenix install found".to_owned()))?;
     let root_dir = install
         .dir
         .parent()
-        .ok_or_else(|| XtaskError::Bench(format!("{} has no parent", install.dir.display())))?
+        .ok_or_else(|| XtaskError::Build(format!("{} has no parent", install.dir.display())))?
         .to_path_buf();
     let data = plumecord_discovery::data_dir(&root_dir);
     let target = Target {
@@ -416,7 +411,7 @@ fn locate(local: &Path) -> Result<(PhoenixInstall, Target), XtaskError> {
         root: root_dir,
     };
     if !target.launcher.is_file() {
-        return Err(XtaskError::Bench(format!(
+        return Err(XtaskError::Build(format!(
             "{} is missing, install Plumecord first",
             target.launcher.display()
         )));
@@ -491,7 +486,7 @@ fn measure(
         .flatten()
         .and_then(|json| parse_perf_run(&json));
     let perf = if inject {
-        confirm_injected(fresh(&target.perf, launched).as_deref()).map_err(XtaskError::Bench)?
+        confirm_injected(fresh(&target.perf, launched).as_deref()).map_err(XtaskError::Build)?
     } else {
         Value::Null
     };
@@ -527,7 +522,7 @@ fn shell(script: &str) -> Result<std::process::Output, XtaskError> {
 }
 
 fn failed(output: &std::process::Output) -> XtaskError {
-    XtaskError::Bench(format!(
+    XtaskError::Build(format!(
         "powershell failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     ))
@@ -563,7 +558,7 @@ fn launch(target: &Target, inject: bool) -> Result<f64, XtaskError> {
     match output.status.code() {
         Some(0) => {}
         Some(2) => {
-            return Err(XtaskError::Bench(format!(
+            return Err(XtaskError::Build(format!(
                 "Discord's window did not show within {WINDOW_TIMEOUT_SECONDS} s, close Discord and run the bench again"
             )));
         }
@@ -572,7 +567,7 @@ fn launch(target: &Target, inject: bool) -> Result<f64, XtaskError> {
     let shown = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     shown
         .parse()
-        .map_err(|_| XtaskError::Bench(format!("unexpected window time {shown:?}")))
+        .map_err(|_| XtaskError::Build(format!("unexpected window time {shown:?}")))
 }
 
 fn sample(process: &str) -> Result<(u64, u64, f64), XtaskError> {
@@ -581,7 +576,7 @@ fn sample(process: &str) -> Result<(u64, u64, f64), XtaskError> {
         quoted(process)
     ))?;
     parse_process(&json).ok_or_else(|| {
-        XtaskError::Bench(format!(
+        XtaskError::Build(format!(
             "could not read {process}'s memory and CPU time from {json:?}"
         ))
     })

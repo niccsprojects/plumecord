@@ -197,7 +197,9 @@ fn theme_link_with_a_token_is_withheld() {
     assert_eq!(setup.themes, 2);
     assert!(!debug(&setup).contains("token=abc"));
     for link in [
-        "http://x.example/a.css",
+        "x.example/a.css",
+        "http://user:pw@x.example/a.css",
+        "http://x.example/a.css?token=abc",
         "https://user:pw@x.example/a.css",
         "https://x.example/a.css#access_token=abc",
         "https://x.example/a.css?a=1&Api-Key=abc",
@@ -341,7 +343,6 @@ fn settings_without_plugins_are_refused() {
     for bytes in [&b"[]"[..], b"\"x\"", b"{}", b"{\"plugins\": []}", b"null"] {
         let error = parse(Kind::Vencord, &themes(), bytes).unwrap_err();
         assert_eq!(error, ReadError::NoPlugins);
-        assert_eq!(error.to_string(), "The settings file has no plugins");
     }
 }
 
@@ -357,7 +358,6 @@ fn huge_file_is_refused() {
         .unwrap();
     let error = read(&install).unwrap_err();
     assert_eq!(error, ReadError::TooLarge);
-    assert_eq!(error.to_string(), "The settings file is larger than 4 MB");
 }
 
 #[test]
@@ -370,7 +370,6 @@ fn missing_file_is_gone() {
     };
     let error = read(&install).unwrap_err();
     assert_eq!(error, ReadError::Missing);
-    assert_eq!(error.to_string(), "The settings file is gone");
 }
 
 #[test]
@@ -383,7 +382,6 @@ fn folder_is_refused() {
     };
     let error = read(&install).unwrap_err();
     assert_eq!(error, ReadError::NotAFile);
-    assert_eq!(error.to_string(), "The settings file is not a plain file");
 }
 
 #[cfg(windows)]
@@ -398,7 +396,7 @@ fn windows_link_is_refused() {
         return;
     }
     assert_eq!(
-        find(&Roots(vec![root.path().to_owned()])),
+        find(&Roots(Some(root.path().to_owned()))),
         Vec::<Install>::new()
     );
     let install = Install {
@@ -407,6 +405,19 @@ fn windows_link_is_refused() {
         themes: root.path().join("Vencord").join("themes"),
     };
     assert_eq!(read(&install), Err(ReadError::NotAFile));
+}
+
+#[test]
+fn deep_json_is_not_json() {
+    let deep = format!(
+        "{{\"plugins\":{{}},\"x\":{}{}}}",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    assert_eq!(
+        parse(Kind::Vencord, &themes(), deep.as_bytes()),
+        Err(ReadError::NotJson)
+    );
 }
 
 #[cfg(unix)]
@@ -419,7 +430,7 @@ fn link_is_refused() {
     fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(&real, dir.join("settings.json")).unwrap();
     assert_eq!(
-        find(&Roots(vec![root.path().to_owned()])),
+        find(&Roots(Some(root.path().to_owned()))),
         Vec::<Install>::new()
     );
     let install = Install {
@@ -459,7 +470,7 @@ fn reading_leaves_the_vencord_folder_untouched() {
     let mut before = Vec::new();
     listing(root.path(), &mut before);
 
-    let found = find(&Roots(vec![root.path().to_owned()]));
+    let found = find(&Roots(Some(root.path().to_owned())));
     assert_eq!(found, std::slice::from_ref(&install));
     let setup = read(&found[0]).unwrap();
     assert_eq!(
@@ -530,20 +541,17 @@ fn themes_are_counted_not_stored() {
     let links = [
         "@light https://x.example/day.theme.css",
         "@dark https://y.example/night.theme.css",
+        "@light http://x.example/a.css",
         "https://127.0.0.1/a.css",
     ];
     let setup = parse(Kind::Vencord, root.path(), &with_themes(&names, &links)).unwrap();
-    assert_eq!(setup.themes, 7);
+    assert_eq!(setup.themes, 8);
     assert!(!setup.plugins.contains_key("EmojiReplace"));
     let text = debug(&setup);
     for kept in ["night", "github.io", "x.example", "127.0.0.1"] {
         assert!(!text.contains(kept), "{text}");
     }
-    for bad in [
-        "@light http://x.example/a.css",
-        "@sepia https://x.example/a.css",
-    ] {
-        let setup = parse(Kind::Vencord, &themes(), &with_themes(&[], &[bad])).unwrap();
-        assert_eq!(setup.themes, 0, "{bad}");
-    }
+    let bad = "@sepia https://x.example/a.css";
+    let setup = parse(Kind::Vencord, &themes(), &with_themes(&[], &[bad])).unwrap();
+    assert_eq!(setup.themes, 0);
 }

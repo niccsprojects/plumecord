@@ -37,9 +37,5 @@ module! {
         async fn setting_changed(_key: String, _value: Value) {
             host::report(&sync());
         }
-
-        async fn account_switched(_user: u64) {
-            host::report(&sync());
-        }
     }
 }

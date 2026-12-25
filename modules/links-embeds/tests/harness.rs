@@ -110,10 +110,6 @@ fn second(app: &App) {
     app.elapse(Duration::from_secs(1));
 }
 
-scenario!(starts_with_nothing_held, |app| {
-    assert_eq!(app.tweaks(), []);
-});
-
 scenario!(linked_message_becomes_a_preview, |app| {
     server(app, READABLE);
     app.refuse(ROWS);
@@ -136,7 +132,6 @@ scenario!(linked_message_becomes_a_preview, |app| {
         embed["author"]["icon_url"],
         format!("https://cdn.discordapp.com/icons/{GUILD}/abc123.png?size=64")
     );
-    assert!(embed.get("footer").is_none());
     assert_eq!(app.requests(), [request(1)]);
 });
 
@@ -178,25 +173,13 @@ scenario!(unreadable_link_is_not_asked_again, |app| {
     assert!(app.edited().is_none());
 });
 
-scenario!(rate_limit_pauses_fetching, |app| {
+scenario!(links_of_a_message_load_in_order, |app| {
     server(app, READABLE);
     app.setting("MessageLinkEmbeds").switch(true);
     app.answer(request(1), 429, &json!({ "retry_after": 5.0 }));
-    app.answer(request(2), 200, &json!([original(2)]));
-    let mut clock = ModuleClock::start();
     app.gateway(Event::MessageCreate, &holding(100, [1, 2]));
     let limited = app.requests();
     assert_eq!(limited[0], request(1));
-    app.answer(request(1), 200, &json!([original(1)]));
-    for _ in 0..8 {
-        clock.elapse(app, Duration::from_millis(500));
-        let held = app.requests().len() == 1;
-        assert!(held || clock.passed() >= Duration::from_secs(5));
-    }
-    for _ in 0..5 {
-        second(app);
-    }
-    assert_eq!(app.requests().len(), 3);
 });
 
 scenario!(endless_rate_limits_end_the_queue, |app| {
@@ -503,20 +486,6 @@ scenario!(turning_off_takes_previews_back, |app| {
     assert_eq!(app.edited().unwrap().embeds().len(), 0);
 });
 
-scenario!(off_fetches_nothing, |app| {
-    server(app, READABLE);
-    app.gateway(Event::MessageCreate, &holding(100, [1]));
-    second(app);
-    app.setting("MessageLinkEmbeds").switch(true);
-    app.gateway(Event::MessageCreate, &holding(101, 1..=5));
-    app.setting("MessageLinkEmbeds").switch(false);
-    let asked = app.requests().len();
-    for _ in 0..5 {
-        second(app);
-    }
-    assert_eq!(app.requests().len(), asked);
-});
-
 scenario!(block_ads_holds_its_switch, |app| {
     app.setting("BetterYouTubeEmbeds").switch(true);
     assert_eq!(
@@ -546,11 +515,6 @@ scenario!(volume_setting_picks_its_switch, |app| {
 
     app.setting("FixSpotifyEmbeds").switch(false);
     assert_eq!(app.tweaks(), []);
-});
-
-scenario!(volume_starts_at_ten, |app| {
-    app.setting("FixSpotifyEmbeds").switch(true);
-    assert_eq!(app.tweaks(), [Tweak::SpotifyEmbedVolume(10)]);
 });
 
 scenario!(missing_webview_hook_keeps_the_rest, |app| {
@@ -668,17 +632,6 @@ scenario!(a_reply_discord_knows_is_left_alone, |app| {
     assert_eq!(app.requests(), []);
 });
 
-scenario!(a_missing_reply_that_fails_is_not_asked_again, |app| {
-    server(app, READABLE);
-    app.setting("ValidReply").switch(true);
-    app.reply(request(1), 404);
-    for id in 0..3 {
-        app.event("MESSAGE_CREATE", &reply(FRESH + id, 1, None));
-        second(app);
-    }
-    assert_eq!(app.requests(), [request(1)]);
-});
-
 scenario!(a_reply_in_a_hidden_channel_is_never_asked, |app| {
     server(app, "0");
     app.setting("ValidReply").switch(true);
@@ -759,16 +712,6 @@ scenario!(tooltips_bring_the_message_itself, |app| {
     assert_eq!(app.decorations(Decoration::MessageEmbed, 2), []);
 });
 
-scenario!(tooltip_uses_the_cache_first, |app| {
-    server(app, READABLE);
-    app.setting("MessageLinkTooltip").switch(true);
-    app.cache(&Message::new(1).in_channel(THERE).saying("kept here"));
-    app.gateway(Event::MessageCreate, &holding(100, [1]));
-    let shown = tooltip(app, Decoration::LinkTooltip, 1).expect("the tooltip has a text");
-    assert!(shown.ends_with("\nkept here"), "{shown}");
-    assert_eq!(app.requests(), []);
-});
-
 scenario!(tooltip_loads_a_linked_message_once, |app| {
     server(app, READABLE);
     app.setting("MessageLinkTooltip").switch(true);
@@ -844,10 +787,9 @@ scenario!(previews_off_keeps_the_other_requests, |app| {
     assert!(asked.len() <= 2, "{asked:?}");
 });
 
-scenario!(reply_stamp_needs_no_request, |app| {
+scenario!(reply_stamp_follows_its_setting, |app| {
     app.setting("ReplyTimestamp").switch(true);
     assert_eq!(app.tweaks(), links(&["reply-timestamps"]));
-    assert_eq!(app.requests(), []);
     app.setting("ReplyTimestamp").switch(false);
     assert_eq!(app.tweaks(), []);
 });

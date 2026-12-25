@@ -154,10 +154,13 @@ fn videos_past_the_caps_are_refused_before_decoding() {
         (MAX_VIDEO_SIDE + 1, 1080),
         (1080, MAX_VIDEO_SIDE + 1),
         (4096, 4096),
-        (0, 1080),
     ] {
         let file = path("big.mp4", &mp4(b"isom", size, false, false));
         assert_eq!(probe(&file), Err(VideoError::TooWide), "{size:?}");
+    }
+    for size in [(0, 0), (0, 1080), (1920, 0)] {
+        let file = path("empty.mp4", &mp4(b"isom", size, false, false));
+        assert_eq!(probe(&file), Err(VideoError::Type), "{size:?}");
     }
     assert_eq!(
         probe(&path("fake.mp4", b"not a video at all")),

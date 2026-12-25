@@ -1,10 +1,12 @@
 use std::cell::RefCell;
 
 use plumecord_sdk::{Status, Switchboard, Unavailable};
-use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting, request_restart};
+use sunbird::plugin::settings::{Spec, Value, request_restart};
 use sunbird::plugin::tweaks::{Held as Switch, take};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
+
+plumecord_sdk::fields!(crate::sunbird::plugin);
 
 const ONLY_SNOW: &str = "onlySnow";
 
@@ -17,26 +19,19 @@ thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
 }
 
-fn only_snow() -> bool {
-    matches!(setting(ONLY_SNOW), Value::Switch(true))
-}
-
 fn settings() -> Vec<Spec> {
-    vec![Spec {
-        key: ONLY_SNOW.to_owned(),
-        title: "Only Snow Halation".to_owned(),
-        description: Some("Never the beat".to_owned()),
-        kind: Kind::Switch(SwitchSpec {
-            default: false,
-            holds: None,
-        }),
-    }]
+    vec![fields::switch(
+        ONLY_SNOW,
+        "Only Snow Halation",
+        "Never the beat",
+        false,
+    )]
 }
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
         Toggle::SecretRingToneEnabler => {
-            let only_snow = only_snow();
+            let only_snow = fields::is_on(ONLY_SNOW);
             let tweak = if only_snow {
                 "secret-ringtone-snow"
             } else {
@@ -70,7 +65,7 @@ fn sync() -> Status {
         let ringtone = Toggle::SecretRingToneEnabler;
         if switchboard
             .held(ringtone)
-            .is_some_and(|held| held.only_snow != only_snow())
+            .is_some_and(|held| held.only_snow != fields::is_on(ONLY_SNOW))
         {
             switchboard.sync(|toggle| toggle != ringtone && host::wanted(toggle), enable);
         }
@@ -94,10 +89,6 @@ module! {
             if held() != before {
                 request_restart();
             }
-        }
-
-        async fn account_switched(_user: u64) {
-            host::report(&sync());
         }
     }
 }

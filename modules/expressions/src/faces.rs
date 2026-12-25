@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
-const CDN: &str = "https://cdn.discordapp.com";
+use plumecord_sdk::percent_decoded;
+
 const MOST_MESSAGES: usize = 300;
 const MOST_FACES: usize = 2_000;
 const MOST_PEOPLE: usize = 100;
@@ -166,7 +167,8 @@ impl Known {
                 .collect::<HashSet<_>>();
             self.faces.retain(|id, _| shown.contains(id));
         }
-        self.faces.insert(person, avatar_url(person, avatar));
+        self.faces
+            .insert(person, plumecord_sdk::avatar(person, avatar, 40));
     }
 
     pub fn look(&mut self, id: u64, channel: u64, reactions: Vec<Reaction>) {
@@ -334,34 +336,12 @@ impl Known {
     }
 }
 
-fn avatar_url(person: u64, avatar: Option<&str>) -> String {
-    avatar.map_or_else(
-        || format!("{CDN}/embed/avatars/{}.png", (person >> 22) % 6),
-        |hash| format!("{CDN}/avatars/{person}/{hash}.webp?size=40"),
-    )
-}
-
 pub fn emoji_in(path: &str, burst: bool) -> Option<Emoji> {
     let (_, rest) = path.split_once("/reactions/")?;
-    let text = decoded(rest.split(['?', '/']).next()?)?;
+    let text = percent_decoded(rest.split(['?', '/']).next()?)?;
     let custom = text
         .rsplit_once(':')
         .and_then(|(name, id)| Some((name.to_owned(), id.parse().ok()?)));
     let (name, id) = custom.map_or((text, None), |(name, id)| (name, Some(id)));
     (!name.is_empty()).then_some(Emoji { id, name, burst })
-}
-
-fn decoded(text: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text.bytes();
-    while let Some(byte) = rest.next() {
-        bytes.push(if byte == b'%' {
-            let digit = |byte: Option<u8>| char::from(byte?).to_digit(16);
-            let (high, low) = (digit(rest.next())?, digit(rest.next())?);
-            u8::try_from(high * 16 + low).ok()?
-        } else {
-            byte
-        });
-    }
-    String::from_utf8(bytes).ok()
 }

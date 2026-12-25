@@ -6,6 +6,8 @@ use std::path::Path;
 use plumecord_themes::emoji::CATEGORIES;
 pub use plumecord_themes::emoji::stem;
 
+use crate::locators::{read_u16, read_u32, read_u64};
+use crate::sunbird::io_err;
 use crate::{XtaskError, tokens};
 
 const OUT: &str = "crates/plumecord-themes/src/emoji_names.rs";
@@ -108,10 +110,10 @@ struct Rdata<'a> {
 
 impl<'a> Rdata<'a> {
     fn of(exe: &'a [u8]) -> Option<Self> {
-        let u16_at = |at: usize| Some(u16::from_le_bytes(exe.get(at..at + 2)?.try_into().ok()?));
-        let u32_at = |at: usize| Some(u32::from_le_bytes(exe.get(at..at + 4)?.try_into().ok()?));
+        let u16_at = |at| read_u16(exe, at);
+        let u32_at = |at| read_u32(exe, at);
         let pe = usize::try_from(u32_at(0x3c)?).ok()?;
-        let image = u64::from_le_bytes(exe.get(pe + 48..pe + 56)?.try_into().ok()?);
+        let image = read_u64(exe, pe + 48)?;
         let first = pe + 24 + usize::from(u16_at(pe + 20)?);
         (0..usize::from(u16_at(pe + 6)?))
             .map(|index| first + index * SECTION)
@@ -127,9 +129,7 @@ impl<'a> Rdata<'a> {
     }
 
     fn word(&self, at: usize) -> Option<u64> {
-        Some(u64::from_le_bytes(
-            self.bytes.get(at..at + 8)?.try_into().ok()?,
-        ))
+        read_u64(self.bytes, at)
     }
 
     fn text(&self, ptr: u64, len: u64) -> Option<&'a str> {
@@ -198,8 +198,8 @@ pub fn records(exe: &[u8]) -> Vec<Emoji> {
 }
 
 pub fn render(records: &[Emoji], gaps: &[&str], build: &str) -> Result<String, XtaskError> {
-    let fail = |text: String| Err(XtaskError::Tokens(text));
-    let mut names = BTreeMap::new();
+    let fail = |text: String| Err(XtaskError::Build(text));
+    let mut names = BTreeSet::new();
     let mut stems = BTreeMap::new();
     let mut unnamed = BTreeMap::new();
     let mut unused: BTreeSet<&str> = gaps.iter().copied().collect();
@@ -220,12 +220,15 @@ pub fn render(records: &[Emoji], gaps: &[&str], build: &str) -> Result<String, X
             unused.remove(gap);
             unnamed.insert(stem.as_str(), first).is_some()
         } else {
-            let Some(category) = category.filter(|_| is_name(name)) else {
+            let Some(category) = category
+                .filter(|_| is_name(name))
+                .and_then(|category| CATEGORIES.iter().position(|known| *known == category))
+            else {
                 return fail(format!(
                     "{stem} ({first}) has no usable name or category, add it to GAPS"
                 ));
             };
-            names.insert(name, category).is_some() || stems.insert(stem.as_str(), name).is_some()
+            !names.insert(name) || stems.insert(stem.as_str(), (name, category)).is_some()
         };
         if twice {
             return fail(format!("{stem} ({first}) is listed twice"));
@@ -236,14 +239,16 @@ pub fn render(records: &[Emoji], gaps: &[&str], build: &str) -> Result<String, X
             "GAPS lists emoji Discord does not have: {unused:?}"
         ));
     }
-    let mut out = format!("pub const BUILD: &str = {build:?};\n");
-    for (table, rows) in [("NAMES", names), ("STEMS", stems), ("UNNAMED", unnamed)] {
-        let _ = write!(out, "pub const {table}: &[(&str, &str)] = &[");
-        for (key, value) in rows {
-            let _ = write!(out, "({key:?}, {value:?}),");
-        }
-        out.push_str("];\n");
+    let mut out =
+        format!("pub const BUILD: &str = {build:?};\npub const STEMS: &[(&str, &str, u8)] = &[");
+    for (stem, (name, category)) in stems {
+        let _ = write!(out, "({stem:?}, {name:?}, {category}),");
     }
+    out.push_str("];\npub const UNNAMED: &[(&str, &str)] = &[");
+    for (stem, name) in unnamed {
+        let _ = write!(out, "({stem:?}, {name:?}),");
+    }
+    out.push_str("];\n");
     Ok(out)
 }
 
@@ -276,13 +281,10 @@ pub fn render_codes(records: &[Emoji], build: &str) -> String {
 
 pub fn generate(exe: Option<&Path>) -> Result<(), XtaskError> {
     let (exe, build) = tokens::exe_and_build(exe)?;
-    let bytes = fs::read(&exe).map_err(|source| XtaskError::Io {
-        context: exe.display().to_string(),
-        source,
-    })?;
+    let bytes = fs::read(&exe).map_err(io_err(exe.display().to_string()))?;
     let records = records(&bytes);
     if records.len() < MIN_EMOJI {
-        return Err(XtaskError::Tokens(format!(
+        return Err(XtaskError::Build(format!(
             "{} holds {} emoji in a row, expected at least {MIN_EMOJI}",
             exe.display(),
             records.len()

@@ -40,20 +40,26 @@ macro_rules! fields {
                 description: &str,
                 options: &[(&str, &str)],
             ) -> Spec {
+                let first = options.first().map_or("", |&(value, _)| value);
+                select_from(key, title, description, options, first)
+            }
+
+            pub fn select_from(
+                key: &str,
+                title: &str,
+                description: &str,
+                options: &[(&str, &str)],
+                default: &str,
+            ) -> Spec {
                 let options = options
                     .iter()
                     .map(|&(value, label)| Choice {
                         value: value.to_owned(),
                         label: label.to_owned(),
                     })
-                    .collect::<Vec<_>>();
-                let kind = Kind::Select(Select {
-                    default: options
-                        .first()
-                        .map_or_else(String::new, |first| first.value.clone()),
-                    options,
-                });
-                spec(key, title, description, kind)
+                    .collect();
+                let default = default.to_owned();
+                spec(key, title, description, Kind::Select(Select { default, options }))
             }
 
             pub fn is_on(key: &str) -> bool {

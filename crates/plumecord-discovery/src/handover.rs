@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::compat::CompatCache;
+use crate::old_app::read;
 use crate::startup::{APPROVED_KEY, RUN_KEY, Registry, Value, turned_off_by_us};
 use crate::{CHANNELS, DiscordChannel};
 
@@ -54,7 +55,7 @@ impl Home {
 
     #[must_use]
     pub fn on_old_app(&self) -> bool {
-        read_all(
+        read(
             &self.root.join("launcher_settings.toml"),
             SETTINGS_MAX as u64,
         )
@@ -135,7 +136,7 @@ fn safe_link(link: &str) -> bool {
 }
 
 fn takes_links(launcher: &Path) -> bool {
-    let Some(bytes) = read_all(launcher, LAUNCHER_MAX) else {
+    let Some(bytes) = read(launcher, LAUNCHER_MAX) else {
         return false;
     };
     bytes
@@ -152,16 +153,6 @@ fn takes_links(launcher: &Path) -> bool {
         })
         .and_then(|digits| digits.parse::<u32>().ok())
         .is_some_and(|version| version >= LINKS_SINCE)
-}
-
-fn read_all(path: &Path, most: u64) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(most + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= most).then_some(bytes)
 }
 
 pub const FOREIGN_DLL: &str =

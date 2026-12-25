@@ -1,20 +1,18 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::incoming::{EVERY, Hooks};
+use crate::incoming::Hooks;
 use crate::rules::{OnePing, Unread, ids};
 use crate::sunbird::plugin::discord::{
     Endpoint, Interceptor, Method, Pattern, Request, Route, observe,
 };
-use crate::sunbird::plugin::gateway::{Payload, Subscription, subscribe};
+use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
 use crate::sunbird::plugin::host::{current_user, defer, sleep};
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{
-    Choice, Kind, Select, Spec, SwitchSpec, Value, get as setting,
-};
+use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
-use crate::{Hook, gone};
+use crate::{Hook, fields};
 
 const SOUND: &str = "message-sound";
 const AFFECTED: &str = "channelToAffect";
@@ -61,7 +59,7 @@ pub fn hooks(incoming: Rc<Hooks>) -> Result<Quiet, String> {
             err.name()
         )
     })?;
-    let acks = subscribe(Hook::Read.into(), "MESSAGE_ACK@front", EVERY)
+    let acks = subscribe(Hook::Read.into(), "MESSAGE_ACK@front", Filter::default())
         .map_err(|_| "this Discord version does not say what you read".to_owned())?;
     let own = [(CHANNELS, Some(ACK)), (BULK, None)].map(|(prefix, suffix)| {
         observe(
@@ -85,65 +83,46 @@ pub fn hooks(incoming: Rc<Hooks>) -> Result<Quiet, String> {
 }
 
 pub fn settings() -> Vec<Spec> {
-    let switch = |key: &str, title: &str, description: &str| Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Switch(SwitchSpec {
-            default: false,
-            holds: None,
-        }),
-    };
     vec![
-        Spec {
-            key: AFFECTED.to_owned(),
-            title: "Where to ping once".to_owned(),
-            description: None,
-            kind: Kind::Select(Select {
-                options: [
-                    (BOTH, "People and groups"),
-                    (PEOPLE, "Only people"),
-                    (GROUPS, "Only groups"),
-                ]
-                .map(|(value, label)| Choice {
-                    value: value.to_owned(),
-                    label: label.to_owned(),
-                })
-                .to_vec(),
-                default: BOTH.to_owned(),
-            }),
-        },
-        switch(
+        fields::select(
+            AFFECTED,
+            "Where to ping once",
+            "",
+            &[
+                (BOTH, "People and groups"),
+                (PEOPLE, "Only people"),
+                (GROUPS, "Only groups"),
+            ],
+        ),
+        fields::switch(
             MENTIONS,
             "Always hear mentions",
             "A message that mentions you makes its sound anyway",
+            false,
         ),
-        switch(
+        fields::switch(
             EVERYONE,
             "Always hear @everyone and @here",
             "In groups, they make their sound anyway",
+            false,
         ),
-        Spec {
-            key: NEVER.to_owned(),
-            title: "Always hear these people".to_owned(),
-            description: Some("User IDs, separated by commas".to_owned()),
-            kind: Kind::Text(String::new()),
-        },
+        fields::text(
+            NEVER,
+            "Always hear these people",
+            "User IDs, separated by commas",
+            "",
+        ),
     ]
 }
 
 pub fn rule() -> OnePing {
-    let text = |key| match setting(key) {
-        Value::Text(text) => text,
-        _ => String::new(),
-    };
-    let affected = text(AFFECTED);
+    let affected = fields::text_of(AFFECTED);
     OnePing {
         people: affected != GROUPS,
         groups: affected != PEOPLE,
-        mentions: gone::switch(MENTIONS),
-        everyone: gone::switch(EVERYONE),
-        never: ids(&text(NEVER)),
+        mentions: fields::is_on(MENTIONS),
+        everyone: fields::is_on(EVERYONE),
+        never: ids(&fields::text_of(NEVER)),
     }
 }
 

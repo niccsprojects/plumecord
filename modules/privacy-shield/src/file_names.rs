@@ -1,21 +1,19 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::fmt::Write as _;
 
+use plumecord_sdk::civil;
 use sunbird_sdk::Api;
 
-use crate::sunbird::plugin::discord::{Interceptor, Method, Route};
+use crate::sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Route};
 use crate::sunbird::plugin::discord_write::intercept_requests;
 use crate::sunbird::plugin::entities::{Body, Message};
 use crate::sunbird::plugin::host::{local_offset, now};
+use crate::sunbird::plugin::json::Kind;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{
-    Choice, Kind, Select, Spec, SwitchSpec, Value, get as setting,
-};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::tweaks::{Held, take};
-use crate::sunbird::plugin::types::Icon;
-use crate::sunbird::plugin::ui::{Action, Choice as Row, MessageAction, add_message_action};
-use crate::{Hook, blocked, blocklog, number, spec, text};
+use crate::sunbird::plugin::ui::{Action, add_message_action};
+use crate::{Hook, ToJson as _, blocked, blocklog, fields, rows};
 
 const ALPHABET: &[u8; 27] = b"0123456789bdfhjkmnpqrstvwxz";
 const MAX_PART_LEN: usize = 64;
@@ -28,6 +26,12 @@ const BY_DEFAULT: &str = "anonymiseByDefault";
 const MOST_KNOWN: usize = 200;
 const SPOILER: &str = "spoilerMessages";
 const SPOILER_PREFIX: &str = "SPOILER_";
+const ELSEWHERE: [(&str, Option<&str>); 3] = [
+    ("/channels/", Some("/threads")),
+    ("/interactions", None),
+    ("/users/@me/scheduled-messages", None),
+];
+const UPLOADED: &str = "uploaded_filename";
 const DEFAULT_LENGTH: f64 = 7.0;
 const DEFAULT_NAME: &str = "image";
 const DEFAULT_DATE_FORMAT: &str = "YYYY-MM-DD_HH-mm-ss-SSS";
@@ -63,7 +67,7 @@ struct Options {
 
 impl Options {
     fn load() -> Self {
-        let method = match text(METHOD, METHODS[0].0).as_str() {
+        let method = match fields::text_of(METHOD).as_str() {
             "consistent" => MethodKind::Consistent,
             "timestamp" => MethodKind::Timestamp,
             "date" => MethodKind::Date,
@@ -71,73 +75,53 @@ impl Options {
         };
         Self {
             method,
-            randomised_length: number(LENGTH, DEFAULT_LENGTH),
-            consistent: text(CONSISTENT, DEFAULT_NAME),
-            prefix: text(PREFIX, ""),
-            date_format: text(DATE_FORMAT, DEFAULT_DATE_FORMAT),
-            is_spoiler: matches!(setting(SPOILER), Value::Switch(true)),
+            randomised_length: fields::number_of(LENGTH).unwrap_or(DEFAULT_LENGTH),
+            consistent: fields::text_of(CONSISTENT),
+            prefix: fields::text_of(PREFIX),
+            date_format: fields::text_of(DATE_FORMAT),
+            is_spoiler: fields::is_on(SPOILER),
         }
     }
 }
 
 pub fn settings() -> Vec<Spec> {
     vec![
-        spec(
+        fields::switch(
             BY_DEFAULT,
             "Rename by default",
             "The button on a waiting file changes it for that file",
-            Kind::Switch(SwitchSpec {
-                default: true,
-                holds: None,
-            }),
+            true,
         ),
-        spec(
+        fields::select(
             METHOD,
             "New name",
             "What files are called after you add them",
-            Kind::Select(Select {
-                options: METHODS
-                    .iter()
-                    .map(|(value, label)| Choice {
-                        value: (*value).to_owned(),
-                        label: (*label).to_owned(),
-                    })
-                    .collect(),
-                default: METHODS[0].0.to_owned(),
-            }),
+            &METHODS,
         ),
-        spec(
+        fields::number(
             LENGTH,
             "Length of random names",
             "From 1 to 32 characters",
-            Kind::Number(DEFAULT_LENGTH),
+            DEFAULT_LENGTH,
         ),
-        spec(
+        fields::text(
             CONSISTENT,
             "The same name",
             "Used with Always the same name",
-            Kind::Text(DEFAULT_NAME.to_owned()),
+            DEFAULT_NAME,
         ),
-        spec(
-            PREFIX,
-            "Prefix",
-            "Goes before the new name",
-            Kind::Text(String::new()),
-        ),
-        spec(
+        fields::text(PREFIX, "Prefix", "Goes before the new name", ""),
+        fields::text(
             DATE_FORMAT,
             "Date format",
             "Used with Date and time. YYYY, MM, DD, HH, mm, ss and SSS work",
-            Kind::Text(DEFAULT_DATE_FORMAT.to_owned()),
+            DEFAULT_DATE_FORMAT,
         ),
-        spec(
+        fields::switch(
             SPOILER,
             "Hide every upload as a spoiler",
             "Others press it to see it",
-            Kind::Switch(SwitchSpec {
-                default: false,
-                holds: None,
-            }),
+            false,
         ),
     ]
 }
@@ -153,17 +137,8 @@ pub fn buttons() -> Buttons {
     let button = |(hook, label, icon): (Hook, &str, &str)| {
         let tag = u32::from(hook);
         let held = take(&format!("upload-action-{tag}")).ok()?;
-        let action = MessageAction {
-            row: Row {
-                label: label.to_owned(),
-                icon: Some(Icon::Mana(icon.to_owned())),
-                danger: false,
-            },
-            priority: 0,
-            conditional: true,
-            children: Vec::new(),
-        };
-        Some((add_message_action(tag, &action).ok()?, held))
+        let action = add_message_action(tag, &rows::row(label, Some(icon)));
+        Some((action.ok()?, held))
     };
     let buttons = states.into_iter().filter_map(button).collect::<Vec<_>>();
     if buttons.is_empty() {
@@ -207,22 +182,30 @@ fn remember(names: &'static std::thread::LocalKey<RefCell<HashSet<String>>>, nam
 }
 
 pub fn hooks() -> Vec<Interceptor> {
-    [
-        (Hook::Upload, Method::Post, Api::Attachments),
-        (Hook::Message, Method::Post, Api::Messages),
-        (Hook::Edit, Method::Patch, Api::Message),
-    ]
-    .into_iter()
-    .map(|(hook, method, api)| {
-        intercept_requests(
-            hook.into(),
-            &Route {
-                method: Some(method),
-                endpoint: api.into(),
-            },
-        )
-    })
-    .collect()
+    let known: [(Hook, Method, Endpoint); 3] = [
+        (Hook::Upload, Method::Post, Api::Attachments.into()),
+        (Hook::Message, Method::Post, Api::Messages.into()),
+        (Hook::Edit, Method::Patch, Api::Message.into()),
+    ];
+    known
+        .into_iter()
+        .chain(ELSEWHERE.map(|(prefix, suffix)| {
+            let path = Endpoint::Path(Pattern {
+                prefix: prefix.to_owned(),
+                suffix: suffix.map(str::to_owned),
+            });
+            (Hook::Elsewhere, Method::Post, path)
+        }))
+        .map(|(hook, method, endpoint)| {
+            intercept_requests(
+                hook.into(),
+                &Route {
+                    method: Some(method),
+                    endpoint,
+                },
+            )
+        })
+        .collect()
 }
 
 struct Rng {
@@ -294,57 +277,24 @@ fn sanitize_part(raw: &str) -> String {
         .collect()
 }
 
-fn civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
-}
-
 fn formatted(pattern: &str, at: u64) -> String {
     let offset = local_offset(at).map_or(0, i64::from);
     let secs = i64::try_from(at / 1000).unwrap_or(0) + offset;
     let (year, month, day) = civil(secs.div_euclid(86_400));
     let time = secs.rem_euclid(86_400);
-    if !pattern.contains('%') {
-        return [
-            ("YYYY", format!("{year:04}")),
-            ("MM", format!("{month:02}")),
-            ("DD", format!("{day:02}")),
-            ("HH", format!("{:02}", time / 3600)),
-            ("mm", format!("{:02}", time % 3600 / 60)),
-            ("SSS", format!("{:03}", at % 1000)),
-            ("ss", format!("{:02}", time % 60)),
-        ]
-        .iter()
-        .fold(pattern.to_owned(), |name, (part, value)| {
-            name.replace(part, value)
-        });
-    }
-    let mut out = String::with_capacity(pattern.len() + 8);
-    let mut chars = pattern.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            out.push(ch);
-            continue;
-        }
-        let _ = match chars.next() {
-            Some('Y') => write!(out, "{year:04}"),
-            Some('m') => write!(out, "{month:02}"),
-            Some('d') => write!(out, "{day:02}"),
-            Some('H') => write!(out, "{:02}", time / 3600),
-            Some('M') => write!(out, "{:02}", time % 3600 / 60),
-            Some('S') => write!(out, "{:02}", time % 60),
-            Some('%') | None => write!(out, "%"),
-            Some(other) => write!(out, "%{other}"),
-        };
-    }
-    out
+    [
+        ("YYYY", format!("{year:04}")),
+        ("MM", format!("{month:02}")),
+        ("DD", format!("{day:02}")),
+        ("HH", format!("{:02}", time / 3600)),
+        ("mm", format!("{:02}", time % 3600 / 60)),
+        ("SSS", format!("{:03}", at % 1000)),
+        ("ss", format!("{:02}", time % 60)),
+    ]
+    .iter()
+    .fold(pattern.to_owned(), |name, (part, value)| {
+        name.replace(part, value)
+    })
 }
 
 fn dated(pattern: &str) -> String {
@@ -433,39 +383,77 @@ pub fn rename_uploads(body: &Body) {
     }
 }
 
-pub fn rename_message_attachments(body: &Body) {
-    let mut sent = Vec::new();
-    for message in body.messages() {
-        for attachment in message.attachments() {
-            let Some(uploaded) = attachment.uploaded_filename() else {
-                continue;
-            };
-            let Some(filename) = attachment.filename() else {
-                continue;
-            };
-            sent.push(filename.clone());
-            if !is_anonymous(&filename) {
-                continue;
-            }
-            let Some(name) = uploaded.rsplit('/').next().filter(|name| !name.is_empty()) else {
-                continue;
-            };
-            let name = if GIVEN.with_borrow_mut(|given| given.remove(name)) {
-                name.to_owned()
-            } else {
-                anonymise(&filename, &Options::load(), &mut Rng::new())
-            };
-            if filename == name && attachment.title().is_none() {
-                continue;
-            }
-            if attachment.set_filename(&name).is_ok() {
-                let _ = attachment.clear_title();
-            }
-        }
+fn outgoing(filename: &str, uploaded: &str, options: &Options) -> Option<String> {
+    if !is_anonymous(filename) {
+        return (options.is_spoiler && !filename.starts_with(SPOILER_PREFIX))
+            .then(|| format!("{SPOILER_PREFIX}{filename}"));
     }
+    let name = uploaded
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())?;
+    Some(if GIVEN.with_borrow_mut(|given| given.remove(name)) {
+        name.to_owned()
+    } else {
+        anonymise(filename, options, &mut Rng::new())
+    })
+}
+
+fn sent(names: &[String]) {
     PICKED.with_borrow_mut(|picked| {
-        for name in &sent {
+        for name in names {
             picked.remove(name);
         }
     });
+}
+
+pub fn rename_message_attachments(body: &Body) {
+    let options = Options::load();
+    let mut names = Vec::new();
+    for message in body.messages() {
+        for attachment in message.attachments() {
+            let (Some(uploaded), Some(filename)) =
+                (attachment.uploaded_filename(), attachment.filename())
+            else {
+                continue;
+            };
+            if let Some(name) = outgoing(&filename, &uploaded, &options)
+                && (filename != name || attachment.title().is_some())
+                && attachment.set_filename(&name).is_ok()
+                && is_anonymous(&filename)
+            {
+                let _ = attachment.clear_title();
+            }
+            names.push(filename);
+        }
+    }
+    sent(&names);
+}
+
+pub fn rename_nested_attachments(body: &Body) {
+    if body.text().is_none_or(|text| !text.contains(UPLOADED)) {
+        return;
+    }
+    let options = Options::load();
+    let mut names = Vec::new();
+    let mut left = body.json().into_iter().collect::<Vec<_>>();
+    while let Some(value) = left.pop() {
+        let text = |key: &str| value.get(key).and_then(|value| value.text());
+        if let (Some(uploaded), Some(filename)) = (text(UPLOADED), text("filename")) {
+            if let Some(name) = outgoing(&filename, &uploaded, &options)
+                && value.set("filename", &name.to_json())
+                && is_anonymous(&filename)
+            {
+                value.remove("title");
+            }
+            names.push(filename);
+            continue;
+        }
+        match value.kind() {
+            Kind::Array => left.extend(value.items()),
+            Kind::Object => left.extend(value.entries().into_iter().map(|(_, value)| value)),
+            _ => {}
+        }
+    }
+    sent(&names);
 }

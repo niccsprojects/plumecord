@@ -30,18 +30,15 @@ pub fn forget() {
     KNOWN.take();
 }
 
-fn text(field: Option<&Field>) -> Option<String> {
+pub fn text(field: Option<&Field>) -> Option<String> {
     match field? {
         Field::Text(text) if !text.is_empty() => Some(text.clone()),
         _ => None,
     }
 }
 
-fn listed(json: &str) -> Roles {
-    json.split('"')
-        .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-        .map(str::to_owned)
-        .collect()
+fn listed(roles: &Json) -> Roles {
+    roles.items().iter().filter_map(Json::text).collect()
 }
 
 pub async fn learn() {
@@ -58,7 +55,8 @@ pub async fn learn() {
     KNOWN.with_borrow_mut(|known| {
         for row in found.rows {
             let server = text(row.first()).and_then(|server| server.parse().ok());
-            if let Some((server, roles)) = server.zip(text(row.get(1))) {
+            let roles = text(row.get(1)).and_then(|roles| Json::parse(&roles));
+            if let Some((server, roles)) = server.zip(roles) {
                 known.entry(server).or_insert_with(|| listed(&roles));
             }
         }
@@ -77,11 +75,7 @@ pub async fn changed(payload: &Payload, sticky: bool) {
     ) else {
         return;
     };
-    let now = roles
-        .items()
-        .iter()
-        .filter_map(Json::text)
-        .collect::<Roles>();
+    let now = listed(&roles);
     let before = KNOWN.with_borrow_mut(|known| known.insert(server, now.clone()));
     let lost = before
         .unwrap_or_default()

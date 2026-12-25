@@ -1,18 +1,22 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::links::{MessageLink, Place, message_links, quoted, without_outside_links};
-use crate::previews::{self, Original, Want, items, say_once, text, unsigned};
+use plumecord_sdk::quoted;
+
+use crate::host::say_once;
+use crate::json::{items, text, unsigned};
+use crate::links::{MessageLink, Place, message_links, without_outside_links};
+use crate::previews::{self, Original, Want, partial};
 use crate::rules::tip;
 use crate::sunbird::plugin::gateway::GatewayError;
 use crate::sunbird::plugin::host::defer;
 use crate::sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use crate::sunbird::plugin::log::Level;
 use crate::sunbird::plugin::rewrite::enqueue;
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::find_message;
-use crate::sunbird::plugin::ui::{Decorator, Piece, Rendered, decorate};
-use crate::{Hook, Toggle, is_on};
+use crate::sunbird::plugin::ui::{Decorator, Rendered, decorate};
+use crate::{Hook, Toggle, fields, is_on};
 use sunbird_sdk::Event;
 
 const MOST_KNOWN: usize = 2_000;
@@ -67,8 +71,6 @@ struct Known {
 
 struct Missing {
     id: u64,
-    channel: u64,
-    guild: Option<u64>,
     link: MessageLink,
 }
 
@@ -111,15 +113,7 @@ pub fn settings() -> Vec<Spec> {
         ),
     ]
     .into_iter()
-    .map(|(key, title, description)| Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Switch(SwitchSpec {
-            default: true,
-            holds: None,
-        }),
-    })
+    .map(|(key, title, description)| fields::switch(key, title, description, true))
     .collect()
 }
 
@@ -267,12 +261,7 @@ pub fn note(message: &Json) -> bool {
                     state.missing.pop_front();
                 }
                 state.missing.retain(|missing| missing.id != id);
-                state.missing.push_back(Missing {
-                    id,
-                    channel,
-                    guild: link.guild,
-                    link,
-                });
+                state.missing.push_back(Missing { id, link });
                 Some(link)
             }
             _ => None,
@@ -299,14 +288,7 @@ pub fn render(id: u64) -> Option<Rendered> {
     let text = tip
         .map(|tip| tip.text)
         .or_else(|| previews::tip_is_loading(id).then(|| "Loading...".to_owned()));
-    text.map(|text| Rendered {
-        pieces: vec![Piece {
-            text,
-            color: None,
-            icons: Vec::new(),
-        }],
-        tint: None,
-    })
+    text.map(previews::rendered)
 }
 
 pub async fn find(id: u64) {
@@ -403,13 +385,8 @@ fn give(waiting: VecDeque<Missing>, quote: &str) {
         return;
     }
     for missing in waiting {
-        let guild = missing
-            .guild
-            .map_or_default(|guild| format!("\"guild_id\":\"{guild}\","));
-        let update = format!(
-            "{{\"id\":\"{}\",\"channel_id\":\"{}\",{guild}\"referenced_message\":{quote}}}",
-            missing.id, missing.channel
-        );
+        let Missing { id, link } = missing;
+        let update = partial(id, link.channel, link.guild, "referenced_message", quote);
         match enqueue(Event::MessageUpdate.name(), &update) {
             Ok(()) => say_once(
                 Level::Info,

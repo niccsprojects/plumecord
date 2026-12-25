@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args;
-use plumecord_discovery::{DiscordChannel, find_installs, installed_builds};
+use plumecord_discovery::DiscordChannel;
 use plumecord_update::{
     DISCORD_BUILDS, DiscordBuilds, FileEntry, Manifest, SafePath, Sha256Hex, TrustStore,
     asset_name, verify_file, verify_manifest,
@@ -12,15 +12,15 @@ use plumecord_update::{
 use semver::Version;
 
 use crate::discord::{
-    CHECK_TIME, Current, Next, Sigscan, build_sigscan, listed, next_release, run_bounded,
+    CHECK_TIME, Current, Next, Sigscan, build_sigscan, fail, listed, next_release, run_bounded,
 };
-use crate::dist::{reset, supported_line};
+use crate::dist::{installed, reset, supported_line};
 use crate::release::write_manifest;
 use crate::sunbird::{io_err, root};
 use crate::{XtaskError, parse_discord_build};
 
-const MANIFEST: &str = "manifest.json";
-const SIGNATURE: &str = "manifest.json.minisig";
+pub(crate) const MANIFEST: &str = "manifest.json";
+pub(crate) const SIGNATURE: &str = "manifest.json.minisig";
 pub const LAUNCHER: &str = "plumecord.exe";
 pub const TABLES: &str = "locations";
 const REFUSED: i32 = 3;
@@ -68,10 +68,6 @@ pub fn parse_exe(value: &str) -> Result<Build, String> {
     })
 }
 
-fn fail(message: impl Into<String>) -> XtaskError {
-    XtaskError::Discord(message.into())
-}
-
 #[derive(Debug, Clone)]
 pub struct Published {
     pub dir: PathBuf,
@@ -79,12 +75,12 @@ pub struct Published {
     pub builds: DiscordBuilds,
 }
 
-fn read(dir: &Path, name: &str) -> Result<Vec<u8>, XtaskError> {
+pub(crate) fn read(dir: &Path, name: &str) -> Result<Vec<u8>, XtaskError> {
     let path = dir.join(name);
     fs::read(&path).map_err(io_err(path.display().to_string()))
 }
 
-fn verified(dir: &Path, entry: &FileEntry) -> Result<Vec<u8>, XtaskError> {
+pub(crate) fn verified(dir: &Path, entry: &FileEntry) -> Result<Vec<u8>, XtaskError> {
     let name = asset_name(&entry.path);
     let bytes = read(dir, &name)?;
     verify_file(entry, &bytes)
@@ -419,21 +415,6 @@ pub fn check_typed_version(build: &Build) -> Result<(), XtaskError> {
     }
 }
 
-fn installed() -> Vec<Build> {
-    let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)) else {
-        return Vec::new();
-    };
-    find_installs(Path::new(&local))
-        .iter()
-        .flat_map(installed_builds)
-        .map(|install| Build {
-            channel: install.channel,
-            version: install.version,
-            exe: install.exe,
-        })
-        .collect()
-}
-
 pub fn compat_command(args: &CompatArgs) -> Result<(), XtaskError> {
     let trust = TrustStore::pinned();
     if trust.keys().is_empty() {
@@ -441,6 +422,13 @@ pub fn compat_command(args: &CompatArgs) -> Result<(), XtaskError> {
     }
     let builds = if args.exes.is_empty() {
         installed()
+            .into_iter()
+            .map(|install| Build {
+                channel: install.channel,
+                version: install.version,
+                exe: install.exe,
+            })
+            .collect()
     } else {
         args.exes.iter().try_for_each(check_typed_version)?;
         args.exes.clone()
@@ -484,14 +472,14 @@ pub fn compat_command(args: &CompatArgs) -> Result<(), XtaskError> {
         release.join(MANIFEST).display(),
         next.version,
         next.serial,
-        manifest.files.len() - 1
+        manifest.files.len() - 1 - located(&tables)?.len()
     );
     println!(
         "Next: cargo xtask sign --manifest {} --key <primary.key>",
         release.join(MANIFEST).display()
     );
     println!(
-        "Then optionally cargo xtask setup --dist {}, and publish every file in {} as {}",
+        "Then cargo xtask setup --dist {}, and publish it with every file in {} as {}",
         out.display(),
         release.display(),
         next.tag

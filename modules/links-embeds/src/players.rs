@@ -1,10 +1,9 @@
 use std::cell::RefCell;
 
-use crate::links::volume_step;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
-use crate::{Toggle, is_on, opening};
+use crate::{Toggle, fields, is_on, opening};
 
 const VOLUME: &str = "volume";
 const VOLUME_DEFAULT: f64 = 10.0;
@@ -39,31 +38,26 @@ thread_local! {
 pub fn settings() -> Vec<Spec> {
     let mut specs = YOUTUBE
         .iter()
-        .map(|part| Spec {
-            key: part.key.to_owned(),
-            title: part.title.to_owned(),
-            description: Some(part.description.to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: true,
-                holds: None,
-            }),
-        })
+        .map(|part| fields::switch(part.key, part.title, part.description, true))
         .collect::<Vec<_>>();
-    specs.push(Spec {
-        key: VOLUME.to_owned(),
-        title: "Volume".to_owned(),
-        description: Some("From 0 to 100 percent, for players you open next".to_owned()),
-        kind: Kind::Number(VOLUME_DEFAULT),
-    });
+    specs.push(fields::number(
+        VOLUME,
+        "Volume",
+        "From 0 to 100 percent, for players you open next",
+        VOLUME_DEFAULT,
+    ));
     specs
 }
 
 fn volume_switch() -> String {
     let percent = match setting(VOLUME) {
-        Value::Number(percent) => percent,
+        Value::Number(percent) if !percent.is_nan() => percent,
         _ => VOLUME_DEFAULT,
     };
-    format!("spotify-embed-volume-{}", volume_step(percent))
+    let step = (0..100_u8)
+        .find(|&step| percent < f64::from(step) + 0.5)
+        .unwrap_or(100);
+    format!("spotify-embed-volume-{step}")
 }
 
 pub fn youtube() -> Result<(), &'static str> {

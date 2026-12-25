@@ -1,7 +1,7 @@
 #[path = "../../../modules/message-actions/src/files.rs"]
 mod files;
 
-use files::{Contact, NOT_TEXT, TEXT_CAP, TOO_LARGE, contact_list, is_discords, is_text, text_of};
+use files::{Contact, NOT_TEXT, TEXT_CAP, TOO_LARGE, contact_list, is_text, text_of};
 
 #[test]
 fn text_files_are_known_by_type_or_name() {
@@ -54,6 +54,6 @@ fn contacts_are_grouped_as_equicord_groups_them() {
     ]);
     assert_eq!(
         list,
-        r#"{"friendsAdded":["one","five"],"blockedUsers":["two"],"incomingFriendRequests":["three#1234"],"outgoingFriendRequests":["a\"b\\c "]}"#
+        r#"{"friendsAdded":["one","five"],"blockedUsers":["two"],"incomingFriendRequests":["three#1234"],"outgoingFriendRequests":["a\"b\\c\n"]}"#
     );
 }

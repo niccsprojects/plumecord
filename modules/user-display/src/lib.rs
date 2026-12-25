@@ -11,101 +11,50 @@ use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Status, Switchboard, Unavailable};
-use sunbird::plugin::gateway::Payload;
-use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
+use sunbird::plugin::log::{Level, write};
+use sunbird::plugin::settings::{Spec, Value, get as setting};
 use sunbird::plugin::tweaks::{Held as Switch, take};
 use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{MenuTarget, Rendered};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::rows!(crate::sunbird::plugin);
+
 const AT_SYMBOL: &str = "showAtSymbol";
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Hook {
-    Presence,
-    Listed,
-    Members,
-    Supplemental,
-    Ready,
-    Sessions,
-    Lists,
-    Profiles,
-    Authors,
-    Bots,
-    Role,
-    Server,
-    CopyColor,
-    ViewIcon,
-    ViewMembers,
-    Page,
-    RoleMembers,
-    TagMessages,
-    TagLists,
-    TagProfiles,
-    TagAsk,
-    TagNote,
-    TagPerson,
-    TagRole,
-    TagServer,
-    TagRoom,
-    RolePerson(u32),
-}
-
-impl Hook {
-    const PLAIN: [Self; 26] = [
-        Self::Presence,
-        Self::Listed,
-        Self::Members,
-        Self::Supplemental,
-        Self::Ready,
-        Self::Sessions,
-        Self::Lists,
-        Self::Profiles,
-        Self::Authors,
-        Self::Bots,
-        Self::Role,
-        Self::Server,
-        Self::CopyColor,
-        Self::ViewIcon,
-        Self::ViewMembers,
-        Self::Page,
-        Self::RoleMembers,
-        Self::TagMessages,
-        Self::TagLists,
-        Self::TagProfiles,
-        Self::TagAsk,
-        Self::TagNote,
-        Self::TagPerson,
-        Self::TagRole,
-        Self::TagServer,
-        Self::TagRoom,
-    ];
-    const FIRST_PERSON: u32 = 1 << 16;
-}
-
-impl From<Hook> for u32 {
-    fn from(hook: Hook) -> Self {
-        match hook {
-            Hook::RolePerson(index) => Hook::FIRST_PERSON.saturating_add(index),
-            plain => Hook::PLAIN
-                .into_iter()
-                .zip(0..)
-                .find_map(|(hook, tag)| (hook == plain).then_some(tag))
-                .unwrap_or(Self::MAX),
-        }
-    }
-}
-
-impl TryFrom<u32> for Hook {
-    type Error = u32;
-
-    fn try_from(tag: u32) -> Result<Self, u32> {
-        if let Some(index) = tag.checked_sub(Self::FIRST_PERSON) {
-            return Ok(Self::RolePerson(index));
-        }
-        let at = usize::try_from(tag).map_err(|_| tag)?;
-        Self::PLAIN.get(at).copied().ok_or(tag)
+plumecord_sdk::tags! {
+    enum Hook {
+        Presence,
+        Listed,
+        Members,
+        Supplemental,
+        Ready,
+        Sessions,
+        Lists,
+        Profiles,
+        Authors,
+        Bots,
+        Role,
+        Server,
+        CopyColor,
+        ViewIcon,
+        ViewMembers,
+        Page,
+        RoleMembers,
+        TagMessages,
+        TagLists,
+        TagProfiles,
+        TagAsk,
+        TagNote,
+        TagPerson,
+        TagRole,
+        TagServer,
+        TagRoom,
+        ..RolePerson
     }
 }
 
@@ -157,26 +106,35 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     }
 }
 
+fn follow(events: &[(Hook, &str)], what: &str) -> Vec<Subscription> {
+    events
+        .iter()
+        .filter_map(|&(hook, event)| {
+            subscribe(hook.into(), event, Filter::default())
+                .inspect_err(|err| {
+                    write(
+                        Level::Warn,
+                        &format!("{what}: {event} is not tracked: {err:?}"),
+                    );
+                })
+                .ok()
+        })
+        .collect()
+}
+
 fn at_symbol() -> Spec {
-    Spec {
-        key: AT_SYMBOL.to_owned(),
-        title: "Show the @".to_owned(),
-        description: Some("In front of names with a picture".to_owned()),
-        kind: Kind::Switch(SwitchSpec {
-            default: true,
-            holds: None,
-        }),
-    }
+    fields::switch(
+        AT_SYMBOL,
+        "Show the @",
+        "In front of names with a picture",
+        true,
+    )
 }
 
 fn sync_at_symbol() {
     let hidden =
         is_on(Toggle::MentionAvatars) && matches!(setting(AT_SYMBOL), Value::Switch(false));
-    NO_AT.with_borrow_mut(|held| {
-        if hidden != held.is_some() {
-            *held = hidden.then(|| take("mention-no-at").ok()).flatten();
-        }
-    });
+    NO_AT.with_borrow_mut(|held| host::hold(held, hidden, "mention-no-at"));
 }
 
 async fn sync() -> Status {

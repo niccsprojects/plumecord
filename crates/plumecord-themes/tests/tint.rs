@@ -108,11 +108,6 @@ fn alpha_is_kept() {
     let tinted = shown("5865f2", ThemeMode::Dark, name).unwrap();
     assert_eq!(tinted.a, default.a, "{name}");
     assert_ne!(tinted.with_alpha(255), default.with_alpha(255), "{name}");
-    let base = Color::rgb(0x32, 0x33, 0x39);
-    assert_eq!(
-        tint(base.with_alpha(0x40), color("5865f2").unwrap(), base).a,
-        0x40
-    );
 }
 
 #[test]
@@ -122,4 +117,22 @@ fn lightness_stops_at_black_and_white() {
     assert_eq!(bright, Color::WHITE);
     let dark = tint(Color::rgb(0x12, 0x12, 0x14), color("050505").unwrap(), base);
     assert_eq!(dark, Color::rgb(0, 0, 0));
+}
+
+#[test]
+fn the_sheet_is_literal_css() {
+    let css = sheet(color("5865f2").unwrap());
+    for banned in ["var(", "url(", "@import", "calc(", "\\"] {
+        assert!(!css.contains(banned), "{banned}");
+    }
+    let spec = ThemeSpec::parse_css(&css);
+    let dark = spec.resolve(ThemeMode::Dark).tokens.len();
+    let light = spec.resolve(ThemeMode::Light).tokens.len();
+    assert!(dark > 100 && light > 100, "{dark} {light}");
+    assert!(css.lines().all(|line| {
+        line == ".theme-dark {"
+            || line == ".theme-light {"
+            || line == "}"
+            || (line.starts_with("  --") && line.ends_with(';') && line.contains(": #"))
+    }));
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 pub mod boot;
@@ -196,8 +197,24 @@ pub fn installed_builds(install: &PhoenixInstall) -> Vec<PhoenixInstall> {
     }
 }
 
-fn build_version(dir: &Path) -> Option<Version> {
+#[must_use]
+pub fn build_version(dir: &Path) -> Option<Version> {
     Version::parse(dir.file_name()?.to_str()?.strip_prefix("phoenix-")?).ok()
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 fn string_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {

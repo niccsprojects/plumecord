@@ -1,13 +1,12 @@
-use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::boot::{LastStart, Stage};
-use crate::{DiscordChannel, PhoenixInstall};
+use crate::{DiscordChannel, PhoenixInstall, write_atomic};
 
 pub const STRIKES_TO_QUARANTINE: u32 = 2;
 pub const PROBE_UNFINISHED: &str = "probe did not finish";
@@ -49,8 +48,7 @@ pub enum Probe {
     Unsupported { missing: Vec<String> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     Unsupported,
     Unfinished,
@@ -112,19 +110,8 @@ impl CompatCache {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(".{}.tmp", std::process::id()));
-        let tmp = PathBuf::from(tmp);
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        let written = std::fs::File::create(&tmp).and_then(|mut file| {
-            file.write_all(&bytes)?;
-            file.sync_all()
-        });
-        written
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
-            })
+        write_atomic(path, &bytes)
     }
 
     #[must_use]

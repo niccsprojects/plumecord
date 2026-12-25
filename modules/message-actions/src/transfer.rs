@@ -1,25 +1,23 @@
 use std::cell::{Cell, RefCell};
 
-use plumecord_sdk::Unavailable;
+use plumecord_sdk::{Unavailable, is_discords};
 
-use crate::files::{
-    Contact, NOT_TEXT, TEXT_CAP, TOO_LARGE, contact_list, is_discords, is_text, text_of,
-};
+use crate::files::{Contact, NOT_TEXT, TEXT_CAP, TOO_LARGE, contact_list, is_text, text_of};
+use crate::host::{hold, say_once};
+use crate::json::items;
 use crate::sunbird::plugin::entities::Message;
 use crate::sunbird::plugin::host::sleep;
 use crate::sunbird::plugin::http::{FetchError, Method, Request, fetch};
 use crate::sunbird::plugin::log::Level;
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
-use crate::sunbird::plugin::types::Icon;
-use crate::sunbird::plugin::ui::{Action, Choice, MessageAction, add_message_action, copy, toast};
-use crate::{Hook, Toggle, in_hover_bar, is_on, items, relationships, say_once};
+use crate::sunbird::plugin::ui::{Action, copy, toast};
+use crate::{Hook, Toggle, fields, in_hover_bar, is_on, message_row, relationships};
 
 const EVERY_TYPE: &str = "downloadAllFileTypes";
 const SHOW_FOLDER: &str = "openFileAfterExport";
 pub const COPY_FRIENDS: &str = "copyFriendsList";
 const LIMIT_HEADER: &str = "plumecord-limit";
-const NO_MENU: &str = "the message menu was not found in this Discord version";
 const NO_DIALOG: &str = "Plumecord can't ask where to save a file on this system";
 const NOT_DOWNLOADED: &str = "This file could not be downloaded";
 const NO_FRIENDS: &str = "Discord has no friends list on this PC right now";
@@ -46,70 +44,54 @@ thread_local! {
 
 pub fn settings() -> Vec<Spec> {
     vec![
-        Spec {
-            key: EVERY_TYPE.to_owned(),
-            title: "Every file type".to_owned(),
-            description: Some("Only turn this on if you trust the people you talk to".to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: false,
-                holds: None,
-            }),
-        },
-        Spec {
-            key: SHOW_FOLDER.to_owned(),
-            title: "Open the folder".to_owned(),
-            description: Some("After an export, with the new file selected".to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: true,
-                holds: None,
-            }),
-        },
-        Spec {
-            key: COPY_FRIENDS.to_owned(),
-            title: "Copy friends list".to_owned(),
-            description: Some("Names of your friends, requests and blocked people".to_owned()),
-            kind: Kind::Button(None),
-        },
+        fields::switch(
+            EVERY_TYPE,
+            "Every file type",
+            "Only turn this on if you trust the people you talk to",
+            false,
+        ),
+        fields::switch(
+            SHOW_FOLDER,
+            "Open the folder",
+            "After an export, with the new file selected",
+            true,
+        ),
+        fields::button(
+            COPY_FRIENDS,
+            "Copy friends list",
+            "Names of your friends, requests and blocked people",
+        ),
     ]
 }
 
-fn row(label: &str, icon: Option<&str>) -> MessageAction {
-    MessageAction {
-        row: Choice {
-            label: label.to_owned(),
-            icon: icon.map(|name| Icon::Mana(name.to_owned())),
-            danger: false,
-        },
-        priority: 0,
-        conditional: true,
-        children: Vec::new(),
-    }
-}
-
-fn saving(hook: Hook, row: &MessageAction, what: &str) -> Result<(Action, Switch), Unavailable> {
-    let action = add_message_action(hook.into(), row).map_err(|_| Unavailable::from(NO_MENU))?;
+fn saving(
+    hook: Hook,
+    label: &str,
+    icon: &str,
+    what: &str,
+) -> Result<(Action, Switch), Unavailable> {
+    let action = message_row(hook, label, icon)?;
     let switch = take(&format!("save-{what}-{}", u32::from(hook)))
         .map_err(|_| Unavailable::from(NO_DIALOG))?;
     Ok((action, switch))
 }
 
 pub fn export_row() -> Result<(Action, Switch), Unavailable> {
-    saving(
-        Hook::Export,
-        &row("Export Message", Some("Paper")),
-        "message",
-    )
+    saving(Hook::Export, "Export Message", "Paper", "message")
 }
 
 pub fn download_row() -> Result<(Action, Switch, Option<Switch>), Unavailable> {
-    let row = row("Download all attachments", Some("CloudDownload"));
-    let (action, switch) = saving(Hook::Download, &row, "media")?;
+    let (action, switch) = saving(
+        Hook::Download,
+        "Download all attachments",
+        "CloudDownload",
+        "media",
+    )?;
     Ok((action, switch, in_hover_bar(Hook::Download)))
 }
 
 pub fn copy_button() -> Result<CopyButton, Unavailable> {
-    let row = self::row("Copy File Contents", Some("Copy"));
-    let action = add_message_action(Hook::CopyFile.into(), &row).map_err(|_| {
+    let action = message_row(Hook::CopyFile, "Copy File Contents", "Copy").map_err(|_| {
         Unavailable::from(
             "neither the file attachments nor the message menu was found in this Discord version",
         )
@@ -122,8 +104,7 @@ pub fn copy_button() -> Result<CopyButton, Unavailable> {
         );
     }
     let too_large = placed.as_ref().and_then(|_| {
-        let sign = self::row("File too large to copy", Some("Deny"));
-        let sign = add_message_action(Hook::CopyTooLarge.into(), &sign).ok()?;
+        let sign = message_row(Hook::CopyTooLarge, "File too large to copy", "Deny").ok()?;
         Some((sign, in_preview(Hook::CopyTooLarge)?))
     });
     Ok(CopyButton {
@@ -140,22 +121,11 @@ fn in_preview(hook: Hook) -> Option<Switch> {
 pub fn sync() {
     let shown =
         is_on(Toggle::ExportMessages) && !matches!(setting(SHOW_FOLDER), Value::Switch(false));
-    SHOWN.with_borrow_mut(|held| {
-        if !shown {
-            *held = None;
-        } else if held.is_none() {
-            *held = take(&format!("save-message-shown-{}", u32::from(Hook::Export))).ok();
-        }
-    });
-    let every =
-        is_on(Toggle::DownloadAllAttachments) && matches!(setting(EVERY_TYPE), Value::Switch(true));
-    EVERY.with_borrow_mut(|held| {
-        if !every {
-            *held = None;
-        } else if held.is_none() {
-            *held = take(&format!("save-files-{}", u32::from(Hook::Download))).ok();
-        }
-    });
+    let tweak = format!("save-message-shown-{}", u32::from(Hook::Export));
+    SHOWN.with_borrow_mut(|held| hold(held, shown, &tweak));
+    let every = is_on(Toggle::DownloadAllAttachments) && fields::is_on(EVERY_TYPE);
+    let tweak = format!("save-files-{}", u32::from(Hook::Download));
+    EVERY.with_borrow_mut(|held| hold(held, every, &tweak));
 }
 
 fn text_file(message: &Message) -> Option<TextFile> {

@@ -93,8 +93,7 @@ fn backstop<'a>(next: &'a Version, installed: &'a [Version], supported: &[Versio
         .unwrap_or(next)
 }
 
-#[must_use]
-pub fn still_moved_off(left: &Version, running: &Version, supported: &[Version]) -> bool {
+fn still_moved_off(left: &Version, running: &Version, supported: &[Version]) -> bool {
     running <= left || !supported.contains(running)
 }
 
@@ -179,7 +178,7 @@ impl HoldState {
 
     pub fn save(&self, home: &Path) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(home.join(STATE), bytes)
+        crate::write_atomic(&home.join(STATE), &bytes)
     }
 
     #[must_use]

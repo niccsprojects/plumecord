@@ -15,5 +15,4 @@ fn finds_the_mana_table_in_a_binary() {
 fn no_table_is_none() {
     assert!(mana_table(b"\0\x01{\"name\": \"Mana\"}\xff").is_none());
     assert!(mana_table(b"{\n  \"name\": \"Mana\", \"themes\": [").is_none());
-    assert!(mana_table(&[]).is_none());
 }

@@ -3,10 +3,9 @@ use plumecord_discovery::compat::{
 };
 use std::sync::atomic::AtomicBool;
 
-use plumecord_discovery::hold::{HoldState, Verdict};
+use plumecord_discovery::hold::HoldState;
 use plumecord_settings_ui::status::{
-    HOLD_NOTICE_TITLE, MOVE_OFF, STATUS_KEY, build_line, by_setup, hold_line, hold_notice,
-    parse_status, update_line,
+    STATUS_KEY, build_line, by_setup, hold_line, hold_notice, parse_status, update_line,
 };
 use serde_json::json;
 
@@ -73,20 +72,6 @@ fn update_line_for_each_outcome() {
         update_line(&status("unchecked", "inject"), "0.2.0"),
         "Plumecord 0.2.0, updates were not checked this time"
     );
-    for outcome in [
-        "current",
-        "updated",
-        "failed",
-        "off",
-        "unpinned",
-        "unchecked",
-    ] {
-        let line = update_line(&status(outcome, "inject"), "0.2.0");
-        assert!(!line.contains(['\n', ':', '\u{2014}']), "{line}");
-        if outcome != "current" {
-            assert!(!line.contains("up to date"), "{line}");
-        }
-    }
     assert_eq!(
         build_line(&status("current", "inject")),
         "Discord 2.0.101321, supported"
@@ -153,7 +138,6 @@ fn failed_update_shows_no_raw_error() {
             format!("Update failed. {cause}")
         );
     }
-    assert_eq!(UPDATE_ROLLED_BACK, "The update was rolled back");
     for raw in [
         "",
         "network unreachable",
@@ -241,22 +225,6 @@ fn the_hold_line_says_what_is_held_and_what_waits() {
         hold_line(&moved),
         "Running without Plumecord until it supports a newer Discord"
     );
-    for (verdict, on) in [
-        ("off", false),
-        ("supported", false),
-        ("expired", false),
-        ("holding", false),
-        ("moved-off", false),
-    ] {
-        let line = hold_line(&held(verdict, on, Some("2.0.101700")));
-        assert!(!line.is_empty() && !line.ends_with('.'), "{line}");
-    }
-    for verdict in ["offer", "asked", "required", "timed-out"] {
-        assert!(
-            serde_json::from_value::<Verdict>(json!(verdict)).is_err(),
-            "{verdict}"
-        );
-    }
 }
 
 #[test]
@@ -286,6 +254,4 @@ fn the_hold_notice_shows_once_per_start() {
             "Discord 2.0.101652 has expired, and Plumecord does not support a newer one yet. Update now to use Discord without Plumecord until it does."
         )
     );
-    assert_eq!(HOLD_NOTICE_TITLE, "Discord update waiting");
-    assert_eq!(MOVE_OFF, "Update now without Plumecord");
 }

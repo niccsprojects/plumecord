@@ -1,10 +1,11 @@
 use std::cell::{Cell as Flag, RefCell};
-use std::collections::HashSet;
 
 use plumecord_sdk::{Pacer, Unavailable, retry_after_ms};
 use sunbird_sdk::Event;
 
 use crate::faces::{Emoji, Job, Known, Limits, MOST_REACTIONS, Reaction, emoji_in};
+use crate::host::{say_once, sleep_until};
+use crate::json::{flag, text, unsigned};
 use crate::sunbird::plugin::discord::{
     Endpoint, Interceptor, Method, Request, Route, get, observe,
 };
@@ -13,18 +14,17 @@ use crate::sunbird::plugin::gateway::{Filter, Subscription, subscribe};
 use crate::sunbird::plugin::host::{current_user, defer, now, sleep};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, find_message, sql};
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
-use crate::{Hook, is_watching, redraw};
+use crate::{Hook, fields, is_watching, redraw};
 
 const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8" fill="currentColor"/></svg>"#;
-const CLICKABLE: &str = "clickableAvatars";
+pub const CLICKABLE: &str = "clickableAvatars";
 const REACTION_LIMIT: &str = "reactionLimit";
 const REACTOR_LIMIT: &str = "reactorLimit";
 const GAP_MS: u64 = 1_000;
 const LOOK_MS: u32 = 400;
-const LONGEST_SLEEP_MS: u64 = 3_600_000;
 const MOST_REFUSED: u8 = 3;
 const REFUSED_MS: u64 = 600_000;
 const AVATARS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.avatar') FROM users \
@@ -61,24 +61,13 @@ thread_local! {
     static PACER: RefCell<Pacer> = RefCell::new(Pacer::new(GAP_MS));
     static BUSY: Flag<bool> = const { Flag::new(false) };
     static REFUSED: Flag<u8> = const { Flag::new(0) };
-    static SAID: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
-}
-
-fn say_once(level: Level, text: &'static str) {
-    if SAID.with_borrow_mut(|said| said.insert(text)) {
-        write(level, text);
-    }
 }
 
 pub fn watch() -> Result<Watch, Unavailable> {
     let missing = "reactions were not found in this Discord version, so no avatars show";
     let decorator =
         decorate(Hook::Faces.into(), "reaction-pill", 0).map_err(|_| Unavailable::from(missing))?;
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
+    let all = Filter::default();
     let events = EVENTS
         .into_iter()
         .chain([(Hook::Delete, Event::MessageDelete.name())])
@@ -101,41 +90,26 @@ pub fn watch() -> Result<Watch, Unavailable> {
 }
 
 pub fn settings() -> Vec<Spec> {
-    let clickable = Spec {
-        key: CLICKABLE.to_owned(),
-        title: "Avatars open profiles".to_owned(),
-        description: Some("When off, a click on an avatar adds your reaction".to_owned()),
-        kind: Kind::Switch(SwitchSpec {
-            default: true,
-            holds: None,
-        }),
-    };
-    let limits = [
-        (
+    vec![
+        fields::switch(
+            CLICKABLE,
+            "Avatars open profiles",
+            "When off, a click on an avatar adds your reaction",
+            true,
+        ),
+        fields::number(
             REACTION_LIMIT,
             "Reaction limit",
             "No avatars on messages with more different reactions than this",
             MOST_REACTIONS,
         ),
-        (
+        fields::number(
             REACTOR_LIMIT,
             "People limit",
             "No avatars on reactions with more people, 0 for no limit",
             0.0,
         ),
     ]
-    .into_iter()
-    .map(|(key, title, description, default)| Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Number(default),
-    });
-    std::iter::once(clickable).chain(limits).collect()
-}
-
-pub fn is_clickable(key: &str) -> bool {
-    key == CLICKABLE
 }
 
 fn limits() -> Limits {
@@ -158,14 +132,6 @@ pub fn forget() {
     limit();
 }
 
-fn unsigned(json: &Json, key: &str) -> Option<u64> {
-    json.get(key)?.unsigned()
-}
-
-fn text(json: &Json, key: &str) -> Option<String> {
-    json.get(key)?.text().filter(|text| !text.is_empty())
-}
-
 fn emoji_of(json: &Json, burst: bool) -> Option<Emoji> {
     let emoji = json.get("emoji")?;
     let id = unsigned(&emoji, "id");
@@ -181,7 +147,7 @@ fn meet(known: &mut Known, user: &Json) -> Option<u64> {
 
 fn joined(json: &Json) -> Option<(u64, Vec<(Emoji, u64)>)> {
     let message = unsigned(json, "message_id")?;
-    let burst = json.get("burst").and_then(|burst| burst.boolean()) == Some(true);
+    let burst = flag(json, "burst");
     if let Some(reactions) = json.get("reactions") {
         let people = reactions
             .items()
@@ -244,7 +210,7 @@ pub async fn event(hook: Hook, json: &Json) {
             return None;
         }
         let message = unsigned(json, "message_id")?;
-        let burst = json.get("burst").and_then(|burst| burst.boolean()) == Some(true);
+        let burst = flag(json, "burst");
         let changed = match hook {
             Hook::Clear => known.clear(message),
             Hook::ClearEmoji => known.clear_emoji(message, &emoji_of(json, burst)?),
@@ -354,16 +320,6 @@ pub async fn look(id: u64) {
     load().await;
 }
 
-async fn sleep_until(at: u64) {
-    loop {
-        let left = at.saturating_sub(now()).min(LONGEST_SLEEP_MS);
-        let Ok(left @ 1..) = u32::try_from(left) else {
-            return;
-        };
-        sleep(left).await;
-    }
-}
-
 async fn load() {
     if BUSY.replace(true) {
         return;
@@ -458,9 +414,10 @@ pub fn render(id: u64) -> Option<Rendered> {
                     .collect(),
             })
             .collect::<Vec<_>>();
-        (pieces, !known.is_looked_at(id) || known.has_work())
+        let look = !known.is_looked_at(id) || !BUSY.get() && known.has_work();
+        (pieces, look)
     });
-    if look && (!BUSY.get() || KNOWN.with_borrow(|known| !known.is_looked_at(id))) {
+    if look {
         defer(Hook::Look.into(), id);
     }
     (!pieces.is_empty()).then_some(Rendered { pieces, tint: None })

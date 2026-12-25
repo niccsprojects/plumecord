@@ -6,11 +6,11 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use png::{BitDepth, ColorType, Compression};
+use png::Compression;
 use thiserror::Error;
 
 use crate::store::{MAX_IMAGE, open_plain};
-use crate::wallpaper::shrink;
+use crate::wallpaper::{rgb_png, shrink};
 
 pub const STILL_ARG: &str = "--video-still";
 pub const EXTENSIONS: [&str; 3] = ["mp4", "m4v", "webm"];
@@ -21,7 +21,6 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 pub const DARK: u8 = 24;
 pub const SHARES: [u64; 5] = [10, 25, 40, 55, 70];
 const MAX_BOXES: usize = 256;
-const MIN_SIDE: u32 = 640;
 const POLL: Duration = Duration::from_millis(20);
 const BRANDS: [&[u8; 4]; 13] = [
     b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ",
@@ -121,7 +120,9 @@ pub fn measure<R: Read + Seek>(reader: &mut R, len: u64) -> Result<(u32, u32), V
     } else {
         return Err(VideoError::Type);
     };
-    found.ok_or(VideoError::Type)
+    found
+        .filter(|&(width, height)| width > 0 && height > 0)
+        .ok_or(VideoError::Type)
 }
 
 fn read_at<R: Read + Seek>(reader: &mut R, at: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -442,31 +443,12 @@ pub fn still(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, VideoError
         } else {
             Cow::Owned(shrink(&rgb, 3, (width, height), out))
         };
-        let png = encode(&pixels, out)?;
+        let png = rgb_png(&pixels, out, Compression::Balanced).ok_or(VideoError::Failed)?;
         if png.len() <= MAX_IMAGE {
             return Ok(png);
         }
         side = side * 7 / 8;
-        if side < MIN_SIDE {
-            return Err(VideoError::TooLarge);
-        }
     }
-}
-
-fn encode(rgb: &[u8], size: (u32, u32)) -> Result<Vec<u8>, VideoError> {
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, size.0, size.1);
-    encoder.set_color(ColorType::Rgb);
-    encoder.set_depth(BitDepth::Eight);
-    encoder.set_compression(Compression::Balanced);
-    encoder
-        .write_header()
-        .and_then(|mut writer| {
-            writer.write_image_data(rgb)?;
-            writer.finish()
-        })
-        .map_err(|_| VideoError::Failed)?;
-    Ok(bytes)
 }
 
 pub fn collect(mut command: Command, timeout: Duration, cap: usize) -> Result<Vec<u8>, VideoError> {

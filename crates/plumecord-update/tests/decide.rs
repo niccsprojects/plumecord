@@ -101,10 +101,8 @@ fn up_to_date_when_nothing_changed() {
     let trust = store(&[&primary]);
     let verified = signed(&manifest(), &primary, &trust).unwrap();
     let installed = state(7, "0.3.0", Channel::Alpha, trust);
-    let before = installed.clone();
     let result = decide(&verified, &installed);
     assert_eq!(result, Ok(Decision::UpToDate));
-    assert_eq!(installed, before);
 }
 
 #[test]

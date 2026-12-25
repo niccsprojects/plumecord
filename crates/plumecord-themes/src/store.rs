@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::builtin::{BUILT_IN, built_in};
 use crate::compile::{COMPILER, compile, header};
-use crate::link::{Refused, allowed, github_page, host};
+use crate::link::{Refused, allowed, github_page};
 use crate::text::{capped, shown};
 use crate::theme::{
     FORMAT, FormatError, MAX_FILE, MAX_TEXT, Theme, fits, merge, parse, write, write_shared,
@@ -469,16 +469,12 @@ pub fn add_link(
     if github_page(url) {
         return Err(StoreError::GitHubPage);
     }
-    allowed(url).map_err(|refused| match refused {
+    let host = allowed(url).map_err(|refused| match refused {
         Refused::Local => StoreError::Local,
         Refused::Malformed => StoreError::Malformed,
-        Refused::NotHttps | Refused::Relative => StoreError::NotHttps,
+        Refused::NotHttps => StoreError::NotHttps,
     })?;
-    let host = host(url).unwrap_or_default();
     let bytes = fetch(url).map_err(|_| StoreError::Download { host })?;
-    if bytes.len() > MAX_FILE {
-        return Err(FormatError::TooLarge.into());
-    }
     add_bytes(&bytes, dirs)
 }
 
@@ -619,12 +615,16 @@ pub fn delete(slug: &str, dirs: &Dirs) -> Result<(), StoreError> {
         .ok()
         .and_then(|theme| image_of(&theme));
     let mut raw = raw_state(dirs)?;
+    let id = Id::Mine(slug.to_owned()).to_string();
+    let selected = raw.get("theme").and_then(Value::as_str) == Some(id.as_str());
+    if selected && matches!(look(dirs), Err(StoreError::Unreadable)) {
+        return Err(StoreError::Unreadable);
+    }
     fs::remove_file(&path).map_err(|error| match error.kind() {
         ErrorKind::NotFound => StoreError::Missing,
         _ => StoreError::Save,
     })?;
-    let id = Id::Mine(slug.to_owned()).to_string();
-    if raw.get("theme").and_then(Value::as_str) == Some(id.as_str()) {
+    if selected {
         drop_look(dirs)?;
         raw.remove("theme");
         save_state(&raw, dirs)?;
@@ -749,7 +749,7 @@ pub(crate) fn plain_file(meta: &Metadata) -> bool {
     meta.file_type().is_file()
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
@@ -773,7 +773,22 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    written
+    written?;
+    sync_dir(path.parent())
+}
+
+#[cfg(unix)]
+pub fn sync_dir(dir: Option<&Path>) -> io::Result<()> {
+    match dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => fs::File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+pub const fn sync_dir(_: Option<&Path>) -> io::Result<()> {
+    Ok(())
 }
 
 pub(crate) fn read_plain(path: &Path, cap: usize) -> io::Result<Vec<u8>> {

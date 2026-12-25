@@ -1,6 +1,5 @@
 mod files;
 mod gifs;
-mod media;
 mod zip;
 
 use std::cell::RefCell;
@@ -9,73 +8,37 @@ use exports::sunbird::plugin::rewrite_handler::Verdict;
 use exports::sunbird::plugin::ui_handler::Event;
 use plumecord_sdk::{Status, Switchboard, Unavailable};
 use sunbird::plugin::discord::{Request, Response};
-use sunbird::plugin::entities::{Body, Message};
+use sunbird::plugin::entities::{Body, Message, MessageFlags};
 use sunbird::plugin::gateway::Payload;
 use sunbird::plugin::log::{Level, write};
-use sunbird::plugin::settings::{
-    Choice as Pick, Kind, Select, Spec, SwitchSpec, Value, get as setting,
-};
+use sunbird::plugin::settings::{Spec, Value, get as setting};
 use sunbird::plugin::tweaks::{Held as Switch, take};
-use sunbird::plugin::types::{Icon, Place};
-use sunbird::plugin::ui::{Action, Choice, MessageAction, add_message_action, open_url};
+use sunbird::plugin::types::Place;
+use sunbird::plugin::ui::{Action, add_message_action, open_url};
 
 use gifs::Gifs;
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hook {
-    Voice,
-    Zip,
-    ZipDialog,
-    ZipPart,
-    ZipCopy,
-    ZipSave,
-    Gif,
-    ZipLink(u32),
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::rows!(crate::sunbird::plugin);
+
+plumecord_sdk::tags! {
+    enum Hook {
+        Voice,
+        Zip,
+        ZipDialog,
+        ZipPart,
+        ZipCopy,
+        ZipSave,
+        Gif,
+        ..ZipLink
+    }
 }
 
 impl Hook {
-    const PLAIN: [Self; 7] = [
-        Self::Voice,
-        Self::Zip,
-        Self::ZipDialog,
-        Self::ZipPart,
-        Self::ZipCopy,
-        Self::ZipSave,
-        Self::Gif,
-    ];
-    const FIRST_LINK: u32 = 1 << 16;
     const LINKS: u32 = 1 << 30;
-}
-
-impl From<Hook> for u32 {
-    fn from(hook: Hook) -> Self {
-        match hook {
-            Hook::Voice => 0,
-            Hook::Zip => 1,
-            Hook::ZipDialog => 2,
-            Hook::ZipPart => 3,
-            Hook::ZipCopy => 4,
-            Hook::ZipSave => 5,
-            Hook::Gif => 6,
-            Hook::ZipLink(link) => Hook::FIRST_LINK + link,
-        }
-    }
-}
-
-impl TryFrom<u32> for Hook {
-    type Error = u32;
-
-    fn try_from(tag: u32) -> Result<Self, u32> {
-        if let Some(link) = tag.checked_sub(Self::FIRST_LINK) {
-            return Ok(Self::ZipLink(link));
-        }
-        Self::PLAIN
-            .into_iter()
-            .find(|&hook| u32::from(hook) == tag)
-            .ok_or(tag)
-    }
 }
 
 #[expect(
@@ -132,17 +95,7 @@ const EXTRAS: [Extra; 3] = [
 
 thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
-    static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static HELD_EXTRAS: RefCell<[Option<Switch>; EXTRAS.len()]> = const { RefCell::new([const { None }; EXTRAS.len()]) };
-}
-
-fn once(level: Level, line: &str) {
-    SAID.with_borrow_mut(|said| {
-        if !said.iter().any(|known| known == line) {
-            write(level, line);
-            said.push(line.to_owned());
-        }
-    });
 }
 
 fn zoom() -> String {
@@ -153,58 +106,39 @@ fn zoom() -> String {
 }
 
 fn zoom_setting() -> Spec {
-    Spec {
-        key: ZOOM.to_owned(),
-        title: "Largest zoom".to_owned(),
-        description: Some("Discord stops at 2 times".to_owned()),
-        kind: Kind::Select(Select {
-            options: ZOOMS
-                .map(|zoom| Pick {
-                    value: zoom.to_string(),
-                    label: format!("{zoom} times"),
-                })
-                .collect(),
-            default: DEFAULT_ZOOM.to_string(),
-        }),
-    }
+    let zooms = ZOOMS.map(|zoom| (zoom.to_string(), format!("{zoom} times")));
+    let options = zooms.collect::<Vec<_>>();
+    let options = options
+        .iter()
+        .map(|(value, label)| (value.as_str(), label.as_str()))
+        .collect::<Vec<_>>();
+    fields::select_from(
+        ZOOM,
+        "Largest zoom",
+        "Discord stops at 2 times",
+        &options,
+        &DEFAULT_ZOOM.to_string(),
+    )
 }
 
 fn settings() -> Vec<Spec> {
     EXTRAS
         .iter()
-        .map(|extra| Spec {
-            key: extra.key.to_owned(),
-            title: extra.title.to_owned(),
-            description: Some(extra.description.to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: extra.default,
-                holds: None,
-            }),
-        })
+        .map(|extra| fields::switch(extra.key, extra.title, extra.description, extra.default))
         .chain([zoom_setting()])
         .collect()
 }
 
 fn zip_button() -> Result<Held, Unavailable> {
     const MISSING: &str = "the file attachments were not found in this Discord version";
-    let action = add_message_action(Hook::Zip.into(), &zip::row())
-        .map_err(|_| Unavailable::from(MISSING))?;
+    let action = add_message_action(
+        Hook::Zip.into(),
+        &rows::row("Preview ZIP", Some("ChevronSmallDown")),
+    )
+    .map_err(|_| Unavailable::from(MISSING))?;
     take(&format!("attachment-fold-{}", u32::from(Hook::Zip)))
         .map(|arrow| Held::Zip(action, arrow))
         .map_err(|_| MISSING.into())
-}
-
-fn voice_row() -> MessageAction {
-    MessageAction {
-        row: Choice {
-            label: "Download voice message".to_owned(),
-            icon: Some(Icon::Mana("Download".to_owned())),
-            danger: false,
-        },
-        priority: 0,
-        conditional: true,
-        children: Vec::new(),
-    }
 }
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
@@ -253,7 +187,8 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match take(switch) {
         Ok(held) => Ok(Held::Switch(held)),
         Err(_) if toggle == Toggle::VoiceDownload => {
-            add_message_action(Hook::Voice.into(), &voice_row())
+            let row = rows::row("Download voice message", Some("Download"));
+            add_message_action(Hook::Voice.into(), &row)
                 .map(Held::VoiceRow)
                 .map_err(|_| missing.into())
         }
@@ -274,17 +209,8 @@ fn sync() -> Status {
         }
         HELD_EXTRAS.with_borrow_mut(|held| {
             for (extra, held) in EXTRAS.iter().zip(held) {
-                let wanted = switchboard.is_on(extra.toggle)
-                    && matches!(setting(extra.key), Value::Switch(true));
-                if !wanted {
-                    *held = None;
-                } else if held.is_none() {
-                    *held = take(extra.switch)
-                        .inspect_err(|err| {
-                            write(Level::Warn, &format!("{}: {}", extra.switch, err.name()));
-                        })
-                        .ok();
-                }
+                let wanted = switchboard.is_on(extra.toggle) && fields::is_on(extra.key);
+                host::hold(held, wanted, extra.switch);
             }
         });
         status
@@ -292,7 +218,7 @@ fn sync() -> Status {
 }
 
 fn recording(message: &Message) -> Option<String> {
-    if !media::is_voice_message(message.encode_flags(message.flags())) {
+    if !message.flags().contains(MessageFlags::IS_VOICE_MESSAGE) {
         return None;
     }
     message.attachments().first()?.url()

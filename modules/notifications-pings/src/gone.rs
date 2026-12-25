@@ -1,17 +1,18 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::lost_roles::{self, text};
 use crate::sunbird::plugin::discord::{
     Endpoint, Interceptor, Method, Pattern, Request, Route, observe,
 };
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
 use crate::sunbird::plugin::host::{current_user, now, sleep};
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::ui::{PictureShape, notify_picture};
-use crate::{FromJson as _, Hook, ToJson as _, group_chats, lost_roles, relationships};
+use crate::{FromJson as _, Hook, ToJson as _, fields, group_chats, relationships};
 
 const SAVED: &str = "relationships:";
 const LEAVING: [&str; 3] = [
@@ -185,20 +186,8 @@ thread_local! {
 pub fn settings() -> Vec<Spec> {
     SWITCHES
         .iter()
-        .map(|&(key, title, description, default)| Spec {
-            key: key.to_owned(),
-            title: title.to_owned(),
-            description: Some(description.to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default,
-                holds: None,
-            }),
-        })
+        .map(|&(key, title, description, default)| fields::switch(key, title, description, default))
         .collect()
-}
-
-pub fn switch(key: &str) -> bool {
-    matches!(setting(key), Value::Switch(true))
 }
 
 fn saved_key(account: u64) -> String {
@@ -220,11 +209,7 @@ fn save(account: u64, known: &Known) {
 
 pub fn hooks() -> Result<Hooks, String> {
     let refused = |_| "this Discord version does not say when somebody removes you".to_owned();
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
+    let all = Filter::default();
     let mut events = relationships::follow(Hook::Person.into()).map_err(refused)?;
     for (hook, event) in [
         (Hook::ServerGone, "GUILD_DELETE"),
@@ -392,12 +377,8 @@ async fn read(account: u64) -> Result<Seen, String> {
     let people = relationships::stored().await?;
     let groups = group_chats::with(None).await?;
     let found = sql(SERVERS.to_owned(), Vec::new()).await?.rows;
-    let text = |row: &[Field], at: usize| match row.get(at) {
-        Some(Field::Text(text)) => Some(text.clone()),
-        _ => None,
-    };
     let mut rows = found.iter();
-    let owner = rows.next().and_then(|row| text(row, 0)?.parse().ok());
+    let owner = rows.next().and_then(|row| text(row.first())?.parse().ok());
     if owner != Some(account) || current_user() != Some(account) {
         return Err("the lists belong to another account".to_owned());
     }
@@ -422,9 +403,9 @@ async fn read(account: u64) -> Result<Seen, String> {
             servers: rows
                 .filter_map(|row| {
                     Some(Entry {
-                        id: text(row, 0)?.parse().ok()?,
-                        name: text(row, 1).unwrap_or_else(|| "a server".to_owned()),
-                        icon: text(row, 2),
+                        id: text(row.first())?.parse().ok()?,
+                        name: text(row.get(1)).unwrap_or_else(|| "a server".to_owned()),
+                        icon: text(row.get(2)),
                     })
                 })
                 .collect(),
@@ -559,10 +540,10 @@ async fn picture(lost: &Lost) -> Option<(String, PictureShape)> {
 }
 
 async fn tell(lost: &[Lost]) {
-    let sticky = switch(STICKY);
-    let offline = switch(OFFLINE);
+    let sticky = fields::is_on(STICKY);
+    let offline = fields::is_on(OFFLINE);
     for sort in Sort::ALL {
-        if !switch(sort.key()) {
+        if !fields::is_on(sort.key()) {
             continue;
         }
         let of = lost

@@ -267,7 +267,12 @@ fn message_box_plugins_carry_their_state_and_lists() {
             br#"{ "plugins": { "SilentTyping": { "enabled": true, "chatIcon": true, "enabledGlobally": true, "disabledLocations": "7", "showIcon": false, "isEnabled": false, "showTypingIn": "" } } }"#,
             "silent-typing",
         ),
-        json!({ "show_button": true, "enabled": true, "disabledLocations": "7" }),
+        json!({
+            "show_button": true,
+            "enabled": true,
+            "disabledLocations": "7",
+            "chatIconLeftClickAction": "channel",
+        }),
         "what Equicord wrote counts, not what is left from Vencord"
     );
     assert_eq!(
@@ -334,5 +339,118 @@ fn text_replace_carries_both_lists_as_one() {
             r#"{{ "plugins": {{ "TextReplace": {{ "enabled": true, "stringRules": {empty}, "regexRules": {empty} }} }} }}"#
         )),
         Value::Null
+    );
+}
+
+#[test]
+fn a_number_as_client_theme_color_is_reported_and_not_written() {
+    let index = repo_index();
+    let plugins = bundled_off(&index);
+    let specs: plumecord_import::Specs = [(
+        "client-theme".to_owned(),
+        [("color".to_owned(), plumecord_import::SettingKind::Text)].into(),
+    )]
+    .into();
+
+    let odd = parse(
+        Kind::Vencord,
+        Path::new("themes"),
+        br#"{ "plugins": { "ClientTheme": { "enabled": false, "color": 3224376, "resetColor": true } } }"#,
+    )
+    .unwrap();
+    let plan = plumecord_import::plan(
+        &odd,
+        &Target {
+            index: &index,
+            plugins: &plugins,
+            specs: Some(&specs),
+        },
+    );
+    assert!(!plan.settings.contains_key("client-theme"));
+    let skipped = plan
+        .report
+        .iter()
+        .find(|section| section.title == "Settings not carried over")
+        .unwrap();
+    assert_eq!(
+        skipped.lines,
+        [
+            "ClientTheme color: 3224376 has no match in Plumecord",
+            "ClientTheme resetColor: Plumecord has no such setting"
+        ]
+    );
+}
+
+#[test]
+fn a_setting_never_written_keeps_what_the_old_mod_did() {
+    let index = repo_index();
+    let plugins = bundled_off(&index);
+    let settings = |kind, entries: Value| {
+        let setup = parse(
+            kind,
+            Path::new("themes"),
+            json!({ "plugins": entries }).to_string().as_bytes(),
+        )
+        .unwrap();
+        let plan = plan(
+            &setup,
+            &Target {
+                index: &index,
+                plugins: &plugins,
+                specs: None,
+            },
+        );
+        let lost = plan
+            .report
+            .iter()
+            .filter(|section| section.title == "Settings not carried over")
+            .count();
+        assert_eq!(lost, 0, "{:?}", plan.report);
+        let file: Value =
+            serde_json::from_slice(&choices(b"{}", &plan, &BTreeSet::new(), &index)).unwrap();
+        file["settings"].clone()
+    };
+    let on = json!({ "enabled": true });
+    let vencord = json!({
+        "NewGuildSettings": on, "SilentMessageToggle": on,
+        "SilentTyping": on, "TextReplace": on
+    });
+    for kind in [Kind::Vencord, Kind::Vesktop] {
+        assert_eq!(
+            settings(kind, vencord.clone()),
+            json!({
+                "new-guild-settings": { "mobilePush": false },
+                "silent-message-toggle": { "persistState": "none" },
+                "silent-typing": { "show_button": false },
+            })
+        );
+    }
+    let equicord = json!({
+        "BetterForwards": on, "NewGuildSettings": on,
+        "ReadAllNotificationsButton": on, "ShowMeYourName": on, "SilentMessageToggle": on,
+        "SilentTyping": on
+    });
+    for kind in [Kind::Equicord, Kind::Equibop] {
+        assert_eq!(
+            settings(kind, equicord.clone()),
+            json!({
+                "send-and-forget": { "dontFollowForwards": false },
+                "read-all": { "look": "icon" },
+                "show-me-your-name": { "mode": "nick-user" },
+                "silent-message-toggle": { "persistState": "none" },
+                "silent-typing": { "chatIconLeftClickAction": "channel" },
+            })
+        );
+    }
+    assert_eq!(
+        settings(
+            Kind::Vencord,
+            json!({
+                "NewGuildSettings": { "enabled": true, "mobilePush": true },
+                "SilentTyping": { "enabled": false }
+            })
+        ),
+        json!({ "new-guild-settings": { "mobilePush": true } }),
+        "what was written stays, and what is off gets nothing"
     );
 }

@@ -1,5 +1,6 @@
-use std::fmt::Write as _;
 use std::ops::Range;
+
+use plumecord_sdk::{message_link, quoted};
 
 pub const DISCORD_HOSTS: [&str; 4] = [
     "discord.com",
@@ -36,13 +37,7 @@ pub struct MessageLink {
 impl MessageLink {
     #[must_use]
     pub fn url(&self) -> String {
-        let place = self
-            .guild
-            .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-        format!(
-            "{SCHEME}discord.com/channels/{place}/{}/{}",
-            self.channel, self.message
-        )
+        message_link(self.guild, self.channel, self.message)
     }
 
     fn parse(url: &str) -> Option<Self> {
@@ -131,7 +126,16 @@ fn address(text: &str) -> &str {
 fn code(text: &str) -> Vec<Range<usize>> {
     covered(text)
         .into_iter()
-        .filter(|span| text[span.start..].starts_with('`'))
+        .flat_map(|span| {
+            if text[span.start..].starts_with('`') {
+                return vec![span];
+            }
+            let inside = span.start + 2;
+            code(&text[inside..span.end - 2])
+                .into_iter()
+                .map(|found| found.start + inside..found.end + inside)
+                .collect()
+        })
         .collect()
 }
 
@@ -361,24 +365,6 @@ pub fn plain(text: &str) -> String {
     out
 }
 
-#[must_use]
-pub fn quoted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn object(fields: &[(&str, Option<String>)]) -> String {
     let fields = fields
         .iter()
@@ -458,12 +444,4 @@ pub fn embeds_json(link: &MessageLink, linked: &Linked, place: &Place) -> Vec<St
         ])
     });
     std::iter::once(first).chain(more).collect()
-}
-
-#[must_use]
-pub fn volume_step(percent: f64) -> u8 {
-    const LOUDEST: u8 = 100;
-    (0..=LOUDEST)
-        .find(|&step| percent < f64::from(step) + 0.5)
-        .unwrap_or_else(|| if percent.is_nan() { 10 } else { LOUDEST })
 }

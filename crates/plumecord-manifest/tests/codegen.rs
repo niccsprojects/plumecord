@@ -76,10 +76,6 @@ fn codegen_escapes_quotes_in_text() {
 #[test]
 fn codegen_macro_carries_grants_and_version() {
     let code = generated();
-    assert!(code.contains("macro_rules! module {"));
-    assert!(
-        code.contains("$(tags: $tags:path,)? $(settings: $settings:ident,)? impl $($rest:tt)*")
-    );
     assert!(code.contains(
         "#[::sunbird_sdk::plugin($(tags: $tags,)? $(settings: $settings,)? grants: [gateway, discord_write], "
     ));

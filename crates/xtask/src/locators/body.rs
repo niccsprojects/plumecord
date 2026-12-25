@@ -20,7 +20,6 @@ pub struct Step {
     pub number: Option<u64>,
     pub call: Option<u64>,
     pub text: Option<String>,
-    pub mnemonic: Mnemonic,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -292,11 +291,9 @@ fn step(
         number: None,
         call: None,
         text: None,
-        mnemonic,
     };
     if leaves(instruction, own) {
         out.call = Some(instruction.near_branch_target());
-        out.mnemonic = Mnemonic::Call;
         out.key = hashed(b'K', b"call");
         return Some(out);
     }

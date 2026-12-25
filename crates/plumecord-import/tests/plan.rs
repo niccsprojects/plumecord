@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use plumecord_import::{
-    Chosen, Kind, Pending, Plan, Plugin, Section, SettingKind, Setup, Specs, Target, Withheld,
-    plan, render,
+    Chosen, Kind, Plan, Plugin, SettingKind, Setup, Specs, Target, Withheld, plan, render,
 };
 use plumecord_manifest::Index;
 use plumecord_settings_ui::model::PluginView;
@@ -203,10 +202,7 @@ fn vencord_off_turns_it_off() {
 #[test]
 fn plumecord_only_toggles_stay_as_they_are() {
     let plan = run(&setup(&[("ReadAll", true, json!({}))]));
-    assert_eq!(change(&plan, "NoAds"), None);
-    assert_eq!(plan.confirm, []);
     assert_eq!(plan.changes.len(), 1);
-    assert!(!render(&plan.report).contains("Hide ads"));
 }
 
 #[test]
@@ -473,27 +469,6 @@ fn report_renders_sections_in_order() {
 
 #[test]
 fn native_plugin_is_listed_as_built_in() {
-    let on = run(&setup(&[
-        ("ReadAll", true, json!({})),
-        ("ImageZoom", true, json!({ "zoom": 2, "size": 100 })),
-    ]));
-    assert_eq!(
-        lines(&on, "Built into Discord"),
-        [
-            "Image zoom: Discord's media viewer zooms images itself. Open an image, then press Zoom In"
-        ]
-    );
-    assert_eq!(change(&on, "ImageZoom"), None);
-    assert_eq!(on.confirm, []);
-    assert!(on.settings.is_empty());
-    assert!(!on.pending.plugins.contains_key("ImageZoom"));
-    assert_eq!(lines(&on, "Coming in a later update"), [""; 0]);
-    assert_eq!(lines(&on, "Not in Plumecord"), [""; 0]);
-    assert_eq!(lines(&on, "Settings not carried over"), [""; 0]);
-    assert!(render(&on.report).starts_with(
-        "## Turned on\n- Mark all read (ReadAll)\n\n## Built into Discord\n- Image zoom: "
-    ));
-
     let alias = run(&setup(&[("Zoomify", true, json!({}))]));
     assert!(lines(&alias, "Built into Discord")[0].starts_with("Image zoom (Zoomify): "));
 

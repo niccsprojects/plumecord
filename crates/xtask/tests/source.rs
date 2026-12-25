@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use semver::Version;
-use xtask::source::{source_text, write_archive};
+use xtask::source::{PORTED, source_text, write_archive};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let done = Command::new("git")
@@ -116,6 +116,22 @@ fn the_source_archive_holds_the_patched_engine_and_nothing_private() {
 }
 
 #[test]
+fn credits_name_every_plugin_with_gpl_parts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let credits = fs::read_to_string(root.join("CREDITS.md")).unwrap();
+    let (_, section) = credits
+        .split_once("### GPL-3.0 parts in these plugins")
+        .expect("CREDITS.md has the section");
+    let listed: Vec<&str> = section
+        .lines()
+        .take_while(|line| !line.starts_with("## "))
+        .filter_map(|line| line.strip_prefix("| ")?.split(" | ").nth(1))
+        .filter(|name| !matches!(*name, "Plugin" | "---"))
+        .collect();
+    assert_eq!(listed, PORTED);
+}
+
+#[test]
 fn the_source_note_names_the_licence_of_every_part() {
     let names = |name: &str| BTreeSet::from([name.to_owned()]);
     let text = source_text(
@@ -123,7 +139,7 @@ fn the_source_note_names_the_licence_of_every_part() {
         "abc",
         "def",
         &names("message-logger"),
-        &["member-count", "view-raw"].map(str::to_owned).into(),
+        &["member-count", "quick-delete"].map(str::to_owned).into(),
     );
     let (gpl, rest) = text.split_once("Under the EUPL 1.2").unwrap();
     let (engine, own) = rest.split_once("Under the GPL 3.0 or later").unwrap();
@@ -135,7 +151,7 @@ fn the_source_note_names_the_licence_of_every_part() {
         assert!(gpl.contains(file), "{text}");
     }
     assert!(gpl.contains("GPL 3.0"), "{text}");
-    assert!(engine.contains("plugins/view-raw.wasm"), "{text}");
+    assert!(engine.contains("plugins/quick-delete.wasm"), "{text}");
     assert!(!engine.contains("member-count"), "{text}");
     assert!(own.contains("plugins/message-logger.wasm"), "{text}");
     assert!(own.contains("Plumecord-0.1.0-source.zip"), "{text}");

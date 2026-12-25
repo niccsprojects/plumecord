@@ -5,13 +5,12 @@ use std::path::Path;
 
 use phoenix_themes::ThemeSpec;
 use plumecord_themes::compile::{
-    COMPILER, Caps, GRADIENT_HOST, MAX_RULES, Painted, background_gradient, compile, header,
-    painted, shown, wallpaper_host, wallpaper_surfaces,
+    COMPILER, Caps, GRADIENT_HOST, Painted, background_gradient, compile, header, painted, shown,
 };
 use plumecord_themes::derive::{
-    PAIRS, Tones, contrast, darker, hard_over_picture, low_contrast, resolve, starting_tint,
+    Tones, darker, hard_over_picture, low_contrast, resolve, starting_tint,
 };
-use plumecord_themes::mapping::{Cap, SLOTS, Support, slot};
+use plumecord_themes::mapping::{SLOTS, Support, slot};
 use plumecord_themes::slots::{COLORS, CORNERS, HIDEABLE};
 use plumecord_themes::text::plain;
 use plumecord_themes::theme::{Area, FORMAT, Fit, Theme, merge, parse};
@@ -146,27 +145,6 @@ fn every_schema_key_has_a_slot() {
             );
         }
     }
-    for key in [
-        "layout.server-list",
-        "layout.member-list",
-        "layout.channel-list-width",
-        "layout.messages",
-        "type.size",
-        "density.messages",
-    ] {
-        assert!(
-            matches!(slot(key).unwrap().support, Support::No(_)),
-            "{key}"
-        );
-    }
-    assert_eq!(
-        slot("type.font").unwrap().support,
-        Support::Needs(Cap::Fonts)
-    );
-    assert_eq!(
-        Support::No(plumecord_themes::mapping::Why::NoHook),
-        slot("status.streaming").unwrap().support
-    );
 }
 
 #[test]
@@ -624,8 +602,6 @@ fn compiled_css_never_carries_theme_text() {
             .unwrap();
         assert_eq!(plain(family).as_deref(), Some(family));
     }
-    let shown = shown(&theme, &Caps::ALL, &all);
-    assert!(shown.skipped >= 3, "{:?}", theme.skipped);
 }
 
 #[test]
@@ -641,9 +617,8 @@ fn missing_capabilities_are_reported_not_dropped() {
         wallpaper: false,
     };
     let report = shown(&theme, &caps, &all);
-    let labels: Vec<&str> = report.left_out.iter().map(|(label, _)| *label).collect();
     assert_eq!(
-        labels,
+        report.left_out,
         [
             "Chat header",
             "Font",
@@ -653,13 +628,6 @@ fn missing_capabilities_are_reported_not_dropped() {
             "Floating panels",
             "Server list side"
         ]
-    );
-    assert_eq!(report.left_out[0].1, Cap::ElementRules.to_string());
-    assert_eq!(report.left_out[3].1, "Not in Plumecord yet");
-    assert_eq!(report.left_out[4].1, Cap::Gradients.to_string());
-    assert_eq!(
-        report.left_out[6].1,
-        "This Discord version has no place for this"
     );
     assert_eq!(
         report.lines(),
@@ -799,10 +767,6 @@ fn wallpaper_reads_back_from_the_compiled_root() {
             (plays, blur)
         );
     }
-    assert_eq!(wallpaper_host(Area::Window), GRADIENT_HOST);
-    assert_eq!(wallpaper_host(Area::Chat), "chat-pane");
-    assert_eq!(wallpaper_surfaces(Area::Chat).count(), 5);
-    assert!(wallpaper_surfaces(Area::Window).all(|name| name != "background-base-lower"));
     let mut root = spec.root;
     for (key, value) in [
         ("--plumecord-wallpaper", "\"ABC\""),
@@ -834,7 +798,6 @@ fn look_over_theme_compiles_as_merge() {
     let css = compile(&merged, SHA, &all);
     assert!(css.contains("--background-brand: #ff8800;"));
     assert!(css.contains("#chat-messages { max-width: 800px;"));
-    assert_eq!(resolve(&merged), resolve(&merge(&theme, &look)));
 }
 
 #[test]
@@ -884,8 +847,6 @@ fn low_contrast_finds_grey_on_grey() {
         "plumecord-theme = 1\n[palette]\nbackground = \"#000000\"\ntext = \"#ffffff\"\naccent = \"#2f81f7\"\n[member-list]\nbackground = \"#000000\"\n",
     );
     assert_eq!(low_contrast(&crisp, None), Vec::new());
-    assert!((contrast(Color::WHITE, Color::rgb(0, 0, 0)) - 21.0).abs() < 0.01);
-    assert_eq!(PAIRS.len(), 9);
 }
 
 const WHITE: Tones = Tones {

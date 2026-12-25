@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:02:15 +0100
+Subject: [PATCH] Hide blocked people and hidden channels when the cache can't
+ be read
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/typing_indicator.rs         | 12 +++++++
+ .../tests/plugins/voice_indicator.rs          | 14 ++++++++
+ plugins/typing-indicator/src/lib.rs           | 33 +++++++++++++++---
+ plugins/voice-indicator/src/lib.rs            | 34 +++++++++++++------
+ 4 files changed, 78 insertions(+), 15 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/typing_indicator.rs b/crates/plugin-harness/tests/plugins/typing_indicator.rs
+index 434fe91c..4b07ebb2 100644
+--- a/crates/plugin-harness/tests/plugins/typing_indicator.rs
++++ b/crates/plugin-harness/tests/plugins/typing_indicator.rs
+@@ -156,3 +156,15 @@ scenario!(the_tooltip_names_people_as_the_server_does, |app| {
+    let face = drawn[0].icons().next().and_then(|icon| icon.uri.clone());
+    assert!(face.is_some_and(|face| face.contains("/avatars/77001/face")));
+ });
++
++scenario!(a_failed_read_shows_nobody_who_is_blocked, |app| {
++   let user = app.user().id();
++   app.change(Change::Blocked { user });
++   app.break_cache(true);
++   app.elapse(std::time::Duration::from_secs(46));
++
++   app.change(Change::Typing { user, channel: 500 });
++   app.break_cache(false);
++
++   assert_eq!(dots(app, 500), 0);
++});
+diff --git a/crates/plugin-harness/tests/plugins/voice_indicator.rs b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+index dd8cba08..794248bb 100644
+--- a/crates/plugin-harness/tests/plugins/voice_indicator.rs
++++ b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+@@ -248,3 +248,17 @@ scenario!(a_lock_marks_a_channel_i_cannot_join, |app| {
+       icon.frames
+    );
+ });
++
++scenario!(a_failed_read_gives_nobody_away, |app| {
++   if in_a_message(app) == SPEAKER {
++      return;
++   }
++   let user = app.user().id();
++   let hidden = json!([{ "id": "5000", "type": 0, "allow": "0", "deny": SEE.to_string() }]);
++   room(app, SEE_AND_JOIN, &hidden);
++   app.break_cache(true);
++   join(app, user);
++
++   assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
++   app.break_cache(false);
++});
+diff --git a/plugins/typing-indicator/src/lib.rs b/plugins/typing-indicator/src/lib.rs
+index f7d08527..55320d62 100644
+--- a/plugins/typing-indicator/src/lib.rs
++++ b/plugins/typing-indicator/src/lib.rs
+@@ -20,6 +20,10 @@ use sunbird::plugin::{
+       sleep,
+    },
+    json::Value,
++   log::{
++      Level,
++      write,
++   },
+    stores::{
+       Cell,
+       sql,
+@@ -145,6 +149,7 @@ thread_local! {
+    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+    static SELF_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
++   static LEFT_OUT_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BLOCKED_USERS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static IGNORED_USERS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static AVATARS: RefCell<HashMap<(u64, u64), Face>> = RefCell::new(HashMap::new());
+@@ -188,8 +193,14 @@ async fn muted(channel_id: u64) -> bool {
+ async fn load_left_out() {
+    let rows = sql(LEFT_OUT.to_owned(), Vec::new())
+       .await
+-      .map(|rows| rows.rows)
+-      .unwrap_or_default();
++      .inspect_err(|err| write(Level::Warn, &format!("reading who is blocked: {err}")));
++   keep_left_out(rows.ok().map(|rows| rows.rows));
++}
++
++fn keep_left_out(rows: Option<Vec<Vec<Cell>>>) {
++   let Some(rows) = rows else {
++      return;
++   };
+    let those = |column: usize| {
+       rows
+          .iter()
+@@ -199,6 +210,13 @@ async fn load_left_out() {
+    };
+    BLOCKED_USERS.set(those(1));
+    IGNORED_USERS.set(those(2));
++   LEFT_OUT_READ.set(true);
++}
++
++fn left_out(user: u64, blocked_too: bool, ignored_too: bool) -> bool {
++   let listed = |known: &HashSet<u64>| !LEFT_OUT_READ.get() || known.contains(&user);
++   !blocked_too && BLOCKED_USERS.with_borrow(listed)
++      || !ignored_too && IGNORED_USERS.with_borrow(listed)
+ }
+ 
+ fn relationship(json: &Value, removed: bool) {
+@@ -277,10 +295,14 @@ fn redraw(channel: u64) {
+ 
+ async fn shows(channel_id: u64, user_id: u64) -> bool {
+    let options = Options::load();
+-   if !options.include_blocked_users && BLOCKED_USERS.with_borrow(|known| known.contains(&user_id)) {
+-      return false;
++   if !LEFT_OUT_READ.get() {
++      load_left_out().await;
+    }
+-   if !options.include_ignored_users && IGNORED_USERS.with_borrow(|known| known.contains(&user_id)) {
++   if left_out(
++      user_id,
++      options.include_blocked_users,
++      options.include_ignored_users,
++   ) {
+       return false;
+    }
+    if !options.include_current_channel && current_place().channel == Some(channel_id) {
+@@ -452,6 +474,7 @@ impl Plugin for TypingIndicator {
+ 
+    async fn account_switched(user: u64) {
+       SELF_ID.set(Some(user));
++      LEFT_OUT_READ.set(false);
+       BLOCKED_USERS.with_borrow_mut(HashSet::clear);
+       IGNORED_USERS.with_borrow_mut(HashSet::clear);
+       load_left_out().await;
+diff --git a/plugins/voice-indicator/src/lib.rs b/plugins/voice-indicator/src/lib.rs
+index 37d41bfc..01c4e3d0 100644
+--- a/plugins/voice-indicator/src/lib.rs
++++ b/plugins/voice-indicator/src/lib.rs
+@@ -110,6 +110,7 @@ const ADMINISTRATOR: u64 = 1 << 3;
+ const VIEW_CHANNEL: u64 = 1 << 10;
+ const CONNECT: u64 = 1 << 20;
+ const FRESH_MS: u64 = 5 * 60_000;
++const AGAIN_MS: u64 = 10_000;
+ 
+ #[derive(Clone, Copy)]
+ enum Look {
+@@ -272,7 +273,7 @@ fn allowed(base: u64, rules: &[(u64, u64, u64)], guild: u64, mine: &HashSet<u64>
+    })
+ }
+ 
+-async fn place(channel: u64, guild: Option<u64>) -> Place {
++async fn place(channel: u64, guild: Option<u64>) -> Option<Place> {
+    let mut place = Place {
+       name:    String::new(),
+       seen:    true,
+@@ -280,18 +281,18 @@ async fn place(channel: u64, guild: Option<u64>) -> Place {
+       read_at: now(),
+    };
+    let Some(me) = current_user() else {
+-      return place;
++      return Some(place);
+    };
+    let server = guild
+       .map(|guild| format!("{guild:020}"))
+       .unwrap_or_default();
+    let asked = vec![format!("%{channel:020}"), server, format!("{me:020}")];
+-   let Some(row) = sql(PLACE.to_owned(), asked)
++   let rows = sql(PLACE.to_owned(), asked)
+       .await
+-      .ok()
+-      .and_then(|rows| rows.rows.into_iter().next())
+-   else {
+-      return place;
++      .inspect_err(|err| write(Level::Warn, &format!("reading a voice channel: {err}")))
++      .ok()?;
++   let Some(row) = rows.rows.into_iter().next() else {
++      return Some(place);
+    };
+    let text = |at: usize| {
+       match row.get(at) {
+@@ -301,7 +302,7 @@ async fn place(channel: u64, guild: Option<u64>) -> Place {
+    };
+    place.name = text(0).unwrap_or_default().to_owned();
+    let (Some(guild), Some(roles)) = (guild, text(3).and_then(Value::parse)) else {
+-      return place;
++      return Some(place);
+    };
+    let mine: HashSet<u64> = text(4)
+       .and_then(Value::parse)
+@@ -317,7 +318,7 @@ async fn place(channel: u64, guild: Option<u64>) -> Place {
+       .filter_map(|role| id(role, "permissions"))
+       .fold(0, |all, permissions| all | permissions);
+    if base & ADMINISTRATOR != 0 || text(2).and_then(|owner| owner.parse().ok()) == Some(me) {
+-      return place;
++      return Some(place);
+    }
+    let rules = text(1)
+       .and_then(Value::parse)
+@@ -332,7 +333,19 @@ async fn place(channel: u64, guild: Option<u64>) -> Place {
+    let permissions = allowed(base, &rules, guild, &mine, me);
+    place.seen = permissions & VIEW_CHANNEL != 0;
+    place.joined = place.seen && permissions & CONNECT != 0;
+-   place
++   Some(place)
++}
++
++fn unread(known: Option<&Place>, now: u64) -> Place {
++   Place {
++      read_at: now.saturating_sub(FRESH_MS - AGAIN_MS),
++      ..known.cloned().unwrap_or(Place {
++         name:    String::new(),
++         seen:    false,
++         joined:  false,
++         read_at: 0,
++      })
++   }
+ }
+ 
+ struct VoiceIndicator;
+@@ -490,6 +503,7 @@ impl Plugin for VoiceIndicator {
+          return;
+       }
+       STATE.with_borrow_mut(|state| {
++         let place = place.unwrap_or_else(|| unread(state.places.get(&call.channel), now()));
+          let shown = |place: &Place| (place.name.clone(), place.seen, place.joined);
+          let before = state.places.insert(call.channel, place.clone());
+          if before.as_ref().map(shown) != Some(shown(&place)) {

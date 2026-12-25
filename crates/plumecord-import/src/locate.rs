@@ -57,7 +57,7 @@ impl Install {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Roots(pub Vec<PathBuf>);
+pub struct Roots(pub Option<PathBuf>);
 
 impl Roots {
     #[must_use]
@@ -71,7 +71,7 @@ impl Roots {
             absolute(env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
                 .or_else(|| home().map(|home| home.join(".config")))
         };
-        Self(root.into_iter().collect())
+        Self(root)
     }
 }
 
@@ -81,16 +81,12 @@ fn absolute(path: Option<PathBuf>) -> Option<PathBuf> {
 
 #[must_use]
 pub fn find(roots: &Roots) -> Vec<Install> {
-    Kind::ALL
-        .into_iter()
-        .filter_map(|kind| {
-            roots
-                .0
-                .iter()
-                .map(|root| Install::at(kind, root))
-                .find(|install| {
-                    fs::symlink_metadata(&install.settings).is_ok_and(|meta| plain_file(&meta))
-                })
+    roots
+        .0
+        .iter()
+        .flat_map(|root| Kind::ALL.map(|kind| Install::at(kind, root)))
+        .filter(|install| {
+            fs::symlink_metadata(&install.settings).is_ok_and(|meta| plain_file(&meta))
         })
         .collect()
 }

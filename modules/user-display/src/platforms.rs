@@ -1,20 +1,21 @@
 use std::cell::RefCell;
 
+use crate::json::{flag, items, text, unsigned};
 use crate::presence::{Client, Clients, Look, People, Sessions};
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
 use crate::sunbird::plugin::host::{current_user, defer};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
-use crate::{Hook, Toggle, is_on};
+use crate::{Hook, ToJson as _, Toggle, fields, is_on};
 use sunbird_sdk::{Decoration, Event};
 
 const LISTS: &str = "list";
 const MESSAGES: &str = "messages";
 const PROFILES: &str = "badges";
-const PROFILE_NAME: &str = "profile-name";
+pub const PROFILE_NAME: &str = "profile-name";
 const MOST_ASKED: usize = 500;
 const BOTS: &str = "SELECT k FROM users WHERE k IN (SELECT printf('%020d', value) \
     FROM json_each(?)) AND json_extract(CAST(v AS TEXT), '$.bot')";
@@ -110,8 +111,8 @@ impl State {
         let user = presence.get("user");
         let id = user
             .as_ref()
-            .and_then(|user| id(user, "id"))
-            .or_else(|| id(presence, "user_id"));
+            .and_then(|user| unsigned(user, "id"))
+            .or_else(|| unsigned(presence, "user_id"));
         if let Some(id) = id {
             self.set(id, clients(presence));
         }
@@ -127,7 +128,7 @@ impl State {
         let Some(user) = member.get("user") else {
             return;
         };
-        let Some(id) = id(&user, "id").or_else(|| id(member, "user_id")) else {
+        let Some(id) = unsigned(&user, "id").or_else(|| unsigned(member, "user_id")) else {
             return;
         };
         self.people.learn(id, flag(&user, "bot"));
@@ -137,67 +138,47 @@ impl State {
     }
 
     fn members(&mut self, update: &Json) {
-        for member in items(update, "members") {
+        for member in listed_members(update) {
             self.member(&member);
-        }
-        for change in items(update, "ops") {
-            let listed = items(&change, "items")
-                .into_iter()
-                .chain(change.get("item"));
-            for member in listed.filter_map(|item| item.get("member")) {
-                self.member(&member);
-            }
         }
     }
 }
 
-fn id(json: &Json, key: &str) -> Option<u64> {
-    json.get(key)?.unsigned()
-}
-
-fn flag(json: &Json, key: &str) -> bool {
-    json.get(key).and_then(|flag| flag.boolean()) == Some(true)
-}
-
-fn items(json: &Json, key: &str) -> Vec<Json> {
-    json.get(key).map_or_default(|list| list.items())
+pub fn listed_members(update: &Json) -> impl Iterator<Item = Json> {
+    let changed = items(update, "ops")
+        .into_iter()
+        .flat_map(|change| {
+            items(&change, "items")
+                .into_iter()
+                .chain(change.get("item"))
+        })
+        .filter_map(|item| item.get("member"));
+    items(update, "members").into_iter().chain(changed)
 }
 
 fn clients(presence: &Json) -> Clients {
     let statuses = presence
         .get("client_status")
-        .map_or_default(|statuses| statuses.entries())
-        .into_iter()
-        .filter_map(|(client, status)| Some((client, status.text()?)))
-        .collect::<Vec<_>>();
+        .map_or_default(|statuses| statuses.entries());
     Clients::read(
         statuses
-            .iter()
-            .map(|(client, status)| (client.as_str(), status.as_str())),
+            .into_iter()
+            .filter_map(|(client, status)| Some((client, status.text()?))),
     )
 }
 
 fn sessions(list: &[Json]) -> (Vec<String>, Clients) {
-    let text = |json: &Json, key: &str| json.get(key).and_then(|text| text.text());
     let known = list
         .iter()
         .filter_map(|session| text(session, "session_id"))
         .collect();
-    let statuses = list
-        .iter()
-        .filter_map(|session| {
-            Some((
-                text(&session.get("client_info")?, "client")?,
-                text(session, "status")?,
-            ))
-        })
-        .collect::<Vec<_>>();
-    let clients = Clients::read(
-        statuses
-            .iter()
-            .map(|(client, status)| (client.as_str(), status.as_str())),
-    );
-    (known, clients)
+    let statuses = list.iter().filter_map(|session| {
+        Some((
+            text(&session.get("client_info")?, "client")?,
+            text(session, "status")?,
+        ))
+    });
+    (known, Clients::read(statuses))
 }
 
 pub fn settings() -> Vec<Spec> {
@@ -207,24 +188,12 @@ pub fn settings() -> Vec<Spec> {
         (MESSAGES, "Messages", "Next to the author's name"),
     ]
     .into_iter()
-    .map(|(key, title, description)| Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Switch(SwitchSpec {
-            default: true,
-            holds: None,
-        }),
-    })
+    .map(|(key, title, description)| fields::switch(key, title, description, true))
     .collect()
 }
 
 pub fn enable() -> Result<(), String> {
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
+    let all = Filter::default();
     let mut events = Vec::new();
     for (hook, event) in EVENTS {
         match subscribe(hook.into(), event, all) {
@@ -309,7 +278,7 @@ pub fn event(tag: Hook, payload: &Payload) {
             }
         }
         Hook::Ready => {
-            let Some(user) = json.get("user").and_then(|user| id(&user, "id")) else {
+            let Some(user) = json.get("user").and_then(|user| unsigned(&user, "id")) else {
                 return;
             };
             let session = json.get("session_id").and_then(|text| text.text());
@@ -377,12 +346,7 @@ pub async fn ask() {
         if asked.is_empty() {
             return;
         }
-        let list = asked
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let bots = match sql(BOTS.to_owned(), vec![format!("[{list}]")]).await {
+        let bots = match sql(BOTS.to_owned(), vec![asked.to_json()]).await {
             Ok(rows) => rows
                 .rows
                 .iter()

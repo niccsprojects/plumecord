@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::fields;
+use crate::json::{flag, items, text};
 use crate::sunbird::plugin::discord::{Endpoint, Interceptor, Method, Route, observe};
 use crate::sunbird::plugin::json::Value as Json;
-use crate::sunbird::plugin::settings::{
-    Choice, Kind, Select, Spec, SwitchSpec, Value, get as setting,
-};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::ui::{
     Decorator, Glyph, GlyphArt, Piece, Rendered, add_profile_section, copy, open_url, toast,
 };
@@ -82,45 +82,28 @@ fn page(account: &Account) -> Option<String> {
         "twitch" => format!("https://www.twitch.tv/{name}"),
         "twitter" => format!("https://x.com/{name}"),
         "twitter_legacy" => format!("https://twitter.com/{name}"),
+        "xbox" => format!("https://www.xbox.com/en-US/play/user/{name}"),
         "youtube" => format!("https://www.youtube.com/channel/{id}"),
         _ => return None,
     })
 }
 
 pub fn settings() -> Vec<Spec> {
-    let choice = |value: &str, label: &str| Choice {
-        value: value.to_owned(),
-        label: label.to_owned(),
-    };
     vec![
-        Spec {
-            key: ICON_SIZE.to_owned(),
-            title: "Icon size".to_owned(),
-            description: Some("In pixels, 8 to 128".to_owned()),
-            kind: Kind::Number(DEFAULT_SIZE),
-        },
-        Spec {
-            key: ICON_SPACING.to_owned(),
-            title: "Space between icons".to_owned(),
-            description: None,
-            kind: Kind::Select(Select {
-                options: vec![
-                    choice(COMPACT, "Compact"),
-                    choice(COZY, "Cozy"),
-                    choice(ROOMY, "Roomy"),
-                ],
-                default: COZY.to_owned(),
-            }),
-        },
-        Spec {
-            key: IN_FULL.to_owned(),
-            title: "Icons in the full profile".to_owned(),
-            description: Some("Discord lists the accounts there too".to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: false,
-                holds: None,
-            }),
-        },
+        fields::number(ICON_SIZE, "Icon size", "In pixels, 8 to 128", DEFAULT_SIZE),
+        fields::select_from(
+            ICON_SPACING,
+            "Space between icons",
+            "",
+            &[(COMPACT, "Compact"), (COZY, "Cozy"), (ROOMY, "Roomy")],
+            COZY,
+        ),
+        fields::switch(
+            IN_FULL,
+            "Icons in the full profile",
+            "Discord lists the accounts there too",
+            false,
+        ),
     ]
 }
 
@@ -171,16 +154,12 @@ pub fn redraw() {
     });
 }
 
-fn text(json: &Json, key: &str) -> Option<String> {
-    json.get(key)?.text().filter(|text| !text.is_empty())
-}
-
 fn account(json: &Json) -> Option<Account> {
     Some(Account {
         platform: text(json, "type")?,
         id: text(json, "id").unwrap_or_default(),
         name: text(json, "name")?,
-        verified: json.get("verified").and_then(|flag| flag.boolean()) == Some(true),
+        verified: flag(json, "verified"),
     })
 }
 
@@ -202,9 +181,7 @@ pub fn learn(profile: &Json) {
         return;
     };
     let person = Person {
-        accounts: profile
-            .get("connected_accounts")
-            .map_or_default(|list| list.items())
+        accounts: items(profile, "connected_accounts")
             .iter()
             .filter_map(account)
             .collect(),
@@ -243,7 +220,7 @@ pub fn render(user: u64) -> Option<Rendered> {
         Value::Text(spacing) if spacing == ROOMY => 8,
         _ => 6,
     };
-    let place = if matches!(setting(IN_FULL), Value::Switch(true)) {
+    let place = if fields::is_on(IN_FULL) {
         "full"
     } else {
         "popout"
@@ -282,13 +259,7 @@ pub fn press(pressed: &str) {
     let Some(account) = account else {
         return;
     };
-    let address = if account.platform == "xbox" {
-        let name = encoded(&account.name);
-        Some(format!("https://www.xbox.com/en-US/play/user/{name}"))
-    } else {
-        page(&account)
-    };
-    if address.is_none_or(|address| open_url(&address).is_err()) {
+    if page(&account).is_none_or(|address| open_url(&address).is_err()) {
         copy(&account.name);
         toast("Copied to clipboard");
     }

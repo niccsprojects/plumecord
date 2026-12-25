@@ -2,9 +2,7 @@ mod common;
 
 use common::{Signer, manifest, patch, signed, state, store};
 use plumecord_update::pinned::UNSET;
-use plumecord_update::{
-    Channel, Decision, KeyId, TrustStore, UpdateError, apply_key_changes, decide,
-};
+use plumecord_update::{Channel, KeyId, TrustStore, UpdateError, apply_key_changes};
 use serde_json::json;
 
 #[test]

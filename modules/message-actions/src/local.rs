@@ -25,13 +25,7 @@ impl Spot {
 
     #[must_use]
     pub fn link(&self) -> String {
-        let guild = self
-            .guild
-            .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-        format!(
-            "https://discord.com/channels/{guild}/{}/{}",
-            self.channel, self.id
-        )
+        plumecord_sdk::message_link(self.guild, self.channel, self.id)
     }
 }
 
@@ -169,8 +163,12 @@ pub fn replies_to<'a>(
 
 fn links(content: &str) -> Vec<&str> {
     let mut found = Vec::new();
-    for text in content.split('`').step_by(2) {
-        let mut rest = text;
+    let pieces = content.split('`').collect::<Vec<_>>();
+    for (at, text) in pieces.iter().enumerate() {
+        if at % 2 == 1 && at + 1 != pieces.len() {
+            continue;
+        }
+        let mut rest = *text;
         while let Some(at) = rest.find("http") {
             let link = &rest[at..];
             let end = link

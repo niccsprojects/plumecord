@@ -15,7 +15,7 @@ use sunbird::plugin::entities::{Body, Message};
 use sunbird::plugin::gateway::{Payload, Subscription};
 use sunbird::plugin::host::{defer, now, sleep};
 use sunbird::plugin::messages::SendHook;
-use sunbird::plugin::settings::{self, Kind, Spec, SwitchSpec, Value};
+use sunbird::plugin::settings::Value;
 use sunbird::plugin::storage;
 use sunbird::plugin::tweaks;
 use sunbird::plugin::types::Place;
@@ -27,6 +27,9 @@ use sunbird::plugin::ui::{
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::times!(crate::sunbird::plugin);
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::rows!(crate::sunbird::plugin);
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -34,9 +37,11 @@ enum Hook {
     Metrics,
     Links,
     LinkEdit,
+    LinkPost,
     Upload,
     Message,
     Edit,
+    Elsewhere,
     Flush,
     Page,
     Refresh,
@@ -57,7 +62,7 @@ const NOTHING_YET: &str = "Nothing blocked yet. Use Discord for a moment and loo
 )]
 enum Held {
     NoTrack(Vec<Interceptor>),
-    ClearUrls([Subscription; 2], SendHook, Interceptor),
+    ClearUrls([Subscription; 2], SendHook, [Interceptor; 2]),
     FileNames(Vec<Interceptor>, file_names::Buttons),
     NoRpc(tweaks::Held),
 }
@@ -208,49 +213,12 @@ fn redraw() {
     });
 }
 
-fn spec(key: &str, title: &str, description: &str, kind: Kind) -> Spec {
-    Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind,
-    }
-}
-
-const fn switch_kind(default: bool) -> Kind {
-    Kind::Switch(SwitchSpec {
-        default,
-        holds: None,
-    })
-}
-
-fn switch(key: &str, default: bool) -> bool {
-    match settings::get(key) {
-        Value::Switch(on) => on,
-        _ => default,
-    }
-}
-
-fn text(key: &str, default: &str) -> String {
-    match settings::get(key) {
-        Value::Text(text) => text,
-        _ => default.to_owned(),
-    }
-}
-
-fn number(key: &str, default: f64) -> f64 {
-    match settings::get(key) {
-        Value::Number(number) => number,
-        _ => default,
-    }
-}
-
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
         Toggle::NoTrack => Ok(Held::NoTrack(no_track::hooks())),
         Toggle::ClearUrls => {
-            let (rewrites, send, edits) = clear_urls::hooks().map_err(Unavailable)?;
-            Ok(Held::ClearUrls(rewrites, send, edits))
+            let (rewrites, send, requests) = clear_urls::hooks().map_err(Unavailable)?;
+            Ok(Held::ClearUrls(rewrites, send, requests))
         }
         Toggle::AnonymiseFileNames => {
             Ok(Held::FileNames(file_names::hooks(), file_names::buttons()))
@@ -278,11 +246,10 @@ module! {
                 [
                     no_track::settings(),
                     file_names::settings(),
-                    vec![spec(
+                    vec![fields::button(
                         SHOW_BLOCKED,
                         "Show what was blocked",
                         "Since Discord started, plus totals. The list stays on this PC",
-                        Kind::Button(None),
                     )],
                 ]
                 .concat(),
@@ -305,10 +272,7 @@ module! {
             }
         }
 
-        async fn deferred(tag: Hook, _id: u64) {
-            if !matches!(tag, Hook::Flush) {
-                return;
-            }
+        async fn deferred(_tag: Hook, _id: u64) {
             sleep(u32::try_from(FLUSH_MS).unwrap_or(u32::MAX)).await;
             FLUSHING.set(false);
             LOG.with_borrow_mut(|log| save_if_due(log, now()));
@@ -348,8 +312,16 @@ module! {
                     file_names::rename_message_attachments(body);
                     RequestVerdict::Keep
                 }
+                Hook::Elsewhere => {
+                    file_names::rename_nested_attachments(body);
+                    RequestVerdict::Keep
+                }
                 Hook::LinkEdit => {
                     clear_urls::edited(body);
+                    RequestVerdict::Keep
+                }
+                Hook::LinkPost => {
+                    clear_urls::posted(body);
                     RequestVerdict::Keep
                 }
                 _ => RequestVerdict::Keep,

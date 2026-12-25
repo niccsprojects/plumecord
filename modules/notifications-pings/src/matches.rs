@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use plumecord_sdk::default_avatar;
 use sunbird_sdk::Slot;
 
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
@@ -14,12 +15,11 @@ use crate::sunbird::plugin::ui::{
     Align, Badge, ButtonStyle, Choice, Component, Image, Mounted, Node, Scroll, Space, Stack,
     TextStyle, choose, mount, open_page, open_url, toast,
 };
-use crate::{Hook, Toggle, gone, host, times};
+use crate::{Hook, Toggle, fields, host, times};
 
 const TITLE: &str = "Keyword matches";
 const HEIGHT: u32 = 480;
 const AVATAR: u32 = 40;
-const DEFAULT_AVATARS: u64 = 6;
 const EPOCH: u64 = 1_420_070_400_000;
 const JUMP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 10.7h12.6l-4.4-4.4L13 4.5l7.5 7.5-7.5 7.5-1.8-1.8 4.4-4.4H3z"/></svg>"#;
 const PLACES: &str = "SELECT substr(c.k, 22), json_extract(CAST(c.v AS TEXT), '$.name'), \
@@ -40,7 +40,7 @@ thread_local! {
 }
 
 pub fn show_button() {
-    let node = (gone::switch(BUTTON) && host::wanted(Toggle::KeywordNotify))
+    let node = (fields::is_on(BUTTON) && host::wanted(Toggle::KeywordNotify))
         .then(|| {
             button(
                 TITLE,
@@ -143,12 +143,7 @@ fn avatar(found: &Match) -> String {
     });
     let id = found.author;
     hash.map_or_else(
-        || {
-            format!(
-                "https://cdn.discordapp.com/embed/avatars/{}.png",
-                (id >> 22) % DEFAULT_AVATARS
-            )
-        },
+        || default_avatar(id),
         |hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=80"),
     )
 }

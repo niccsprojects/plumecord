@@ -1,13 +1,10 @@
 use crate::sunbird::plugin::entities::{Message, User};
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::types::Icon;
-use crate::sunbird::plugin::ui::{
-    Action, Choice, MenuTarget, MessageAction, UiError, add_menu_action, add_message_action,
-};
+use crate::sunbird::plugin::ui::{Action, Choice, MenuTarget, MessageAction, add_message_action};
 
 use crate::{
-    ALWAYS_LOG, Hook, IGNORE_CHANNELS, IGNORE_GUILDS, IGNORE_USERS, excluded_id, ignore_list,
-    menu_ignored, toggle_listed, window,
+    ALWAYS_LOG, Hook, add_target_row, excluded_id, ignore_list, list_key, menu_ignored, menu_row,
+    toggle_listed, window,
 };
 
 const TITLE: &str = "Message Logger";
@@ -16,14 +13,9 @@ const KINDS: [&str; 3] = ["User", "Channel", "Server"];
 
 fn submenu(labels: impl IntoIterator<Item = String>) -> MessageAction {
     MessageAction {
-        row: Choice {
-            label: TITLE.to_owned(),
-            icon: Some(Icon::Mana("ClipboardList".to_owned())),
-            danger: false,
-        },
-        priority: 0,
         conditional: false,
         children: rows(labels),
+        ..menu_row(TITLE, Some("ClipboardList"), false)
     }
 }
 
@@ -48,15 +40,8 @@ pub fn offer() -> Vec<Action> {
         .into_iter()
         .collect::<Vec<_>>();
     for target in [MenuTarget::User, MenuTarget::Channel, MenuTarget::Guild] {
-        match add_menu_action(
-            Hook::LogMenu.into(),
-            target,
-            &submenu(labels(target, false, false)),
-        ) {
-            Ok(row) => held.push(row),
-            Err(UiError::NotOnThisPlatform) => {}
-            Err(err) => write(Level::Warn, &format!("{TITLE} is unavailable ({err:?})")),
-        }
+        let action = submenu(labels(target, false, false));
+        held.extend(add_target_row(Hook::LogMenu, target, &action));
     }
     held
 }
@@ -66,14 +51,6 @@ const fn kind(target: MenuTarget) -> &'static str {
         MenuTarget::User => KINDS[0],
         MenuTarget::Channel => KINDS[1],
         MenuTarget::Guild => KINDS[2],
-    }
-}
-
-const fn ignored_in(target: MenuTarget) -> &'static str {
-    match target {
-        MenuTarget::User => IGNORE_USERS,
-        MenuTarget::Channel => IGNORE_CHANNELS,
-        MenuTarget::Guild => IGNORE_GUILDS,
     }
 }
 
@@ -97,18 +74,14 @@ fn labels(target: MenuTarget, ignored: bool, always: bool) -> [String; 4] {
 
 pub fn children(target: MenuTarget, id: u64) -> Vec<Choice> {
     let listed = |key: &str| excluded_id(&menu_ignored(key), Some(id));
-    rows(labels(
-        target,
-        listed(ignored_in(target)),
-        listed(ALWAYS_LOG),
-    ))
+    rows(labels(target, listed(list_key(target)), listed(ALWAYS_LOG)))
 }
 
 pub async fn press(child: Option<u32>, target: MenuTarget, id: u64) {
     match child {
         Some(1) => window::open(&format!("{}:{id}", kind(target).to_lowercase())).await,
         Some(2) => {
-            let key = ignored_in(target);
+            let key = list_key(target);
             toggle_listed(key, id).await;
             if excluded_id(&ignore_list(key), Some(id)) {
                 unlist(ALWAYS_LOG, id).await;
@@ -117,7 +90,7 @@ pub async fn press(child: Option<u32>, target: MenuTarget, id: u64) {
         Some(3) => {
             toggle_listed(ALWAYS_LOG, id).await;
             if excluded_id(&ignore_list(ALWAYS_LOG), Some(id)) {
-                unlist(ignored_in(target), id).await;
+                unlist(list_key(target), id).await;
             }
         }
         _ => window::open("").await,

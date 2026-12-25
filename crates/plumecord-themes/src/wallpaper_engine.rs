@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::store::{MAX_IMAGE, open_plain, plain_dir, plain_file, read_plain};
+use crate::text::capped;
 use crate::video;
 use crate::wallpaper::{ImageError, dimensions};
 
@@ -225,18 +226,11 @@ fn measure(path: &Path) -> Option<(u32, u32)> {
 }
 
 fn title(value: Option<&Value>, id: u64) -> String {
-    let text: String = value
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_TITLE)
-        .collect();
-    let text = text.trim();
+    let text = capped(value.and_then(Value::as_str).unwrap_or_default(), MAX_TITLE);
     if text.is_empty() {
         format!("Workshop item {id}")
     } else {
-        text.to_owned()
+        text
     }
 }
 

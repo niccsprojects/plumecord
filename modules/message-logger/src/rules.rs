@@ -1,26 +1,3 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owner {
-    Account(u64),
-    Unknown,
-}
-
-impl From<Owner> for Option<u64> {
-    fn from(owner: Owner) -> Self {
-        match owner {
-            Owner::Account(account) => Some(account),
-            Owner::Unknown => None,
-        }
-    }
-}
-
-#[must_use]
-pub const fn attribute(front: Option<u64>, channel_known_to_front: Option<bool>) -> Owner {
-    match (front, channel_known_to_front) {
-        (Some(front), Some(true)) => Owner::Account(front),
-        _ => Owner::Unknown,
-    }
-}
-
 #[must_use]
 pub fn instant(iso: &str) -> Option<u64> {
     let (date, time) = iso.split_once('T')?;
@@ -43,7 +20,7 @@ pub fn instant(iso: &str) -> Option<u64> {
 
 #[must_use]
 pub fn parse_ids(list: &str) -> Vec<u64> {
-    list.split(|c: char| c == ',' || c.is_ascii_whitespace())
+    list.split(|c: char| c == ',' || c.is_whitespace())
         .filter_map(|value| value.parse().ok())
         .collect()
 }
@@ -456,7 +433,7 @@ fn fits(term: &Term, subject: &Subject) -> bool {
     }
 }
 
-const DAY: u64 = 86_400_000;
+pub const DAY: u64 = 86_400_000;
 
 #[must_use]
 pub fn matches(query: &Query, subject: &Subject) -> bool {

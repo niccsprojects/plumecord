@@ -1,17 +1,14 @@
 use std::fmt::Write;
 
-use crate::model::{Backend, Module, Status, Toggle};
+use crate::error::grants;
+use crate::model::{Grant, Module, Toggle};
 
 #[must_use]
 pub fn codegen(module: &Module) -> String {
-    let toggles: Vec<&Toggle> = module
-        .toggles
-        .iter()
-        .filter(|toggle| toggle.status == Status::Shipped && toggle.backend == Backend::Module)
-        .collect();
+    let toggles: Vec<&Toggle> = module.switches().collect();
     let mut out = String::new();
     toggle_set(&mut out, &toggles);
-    host(&mut out, &toggles);
+    host(&mut out, module, &toggles);
     module_macro(
         &mut out,
         module,
@@ -67,7 +64,52 @@ fn toggle_set(out: &mut String, toggles: &[&Toggle]) {
     out.push_str("    }\n}\n\n");
 }
 
-fn host(out: &mut String, toggles: &[&Toggle]) {
+const HELPERS: &str = "    pub fn say_once(level: crate::sunbird::plugin::log::Level, text: &str) {
+        thread_local! {
+            static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let new = SAID.with_borrow_mut(|said| {
+            let new = !said.iter().any(|known| known == text);
+            if new {
+                said.push(text.to_owned());
+            }
+            new
+        });
+        if new {
+            crate::sunbird::plugin::log::write(level, text);
+        }
+    }
+
+    pub fn hold(
+        held: &mut Option<crate::sunbird::plugin::tweaks::Held>,
+        wanted: bool,
+        tweak: &str,
+    ) {
+        if !wanted {
+            *held = None;
+        } else if held.is_none() {
+            *held = crate::sunbird::plugin::tweaks::take(tweak)
+                .inspect_err(|err| {
+                    let text = format!(\"{tweak} is not available: {}\", err.name());
+                    say_once(crate::sunbird::plugin::log::Level::Warn, &text);
+                })
+                .ok();
+        }
+    }
+
+    pub async fn sleep_until(at: u64) {
+        const LONGEST_MS: u64 = 3_600_000;
+        loop {
+            let left = at.saturating_sub(crate::sunbird::plugin::host::now()).min(LONGEST_MS);
+            let Ok(left @ 1..) = u32::try_from(left) else {
+                break;
+            };
+            crate::sunbird::plugin::host::sleep(left).await;
+        }
+    }
+}\n\n";
+
+fn host(out: &mut String, module: &Module, toggles: &[&Toggle]) {
     out.push_str(
         "pub mod host {
     #[must_use]
@@ -116,17 +158,28 @@ fn host(out: &mut String, toggles: &[&Toggle]) {
     pub fn account() -> ::plumecord_sdk::Account {
         ::plumecord_sdk::Account::from(crate::sunbird::plugin::host::current_user())
     }
-}\n\n",
+
+",
     );
+    out.push_str(HELPERS);
+    if module
+        .component_grants()
+        .iter()
+        .any(|grant| matches!(grant, Grant::Gateway | Grant::Rewrite))
+    {
+        out.push_str(
+            "#[allow(clippy::derivable_impls, reason = \"the type is generated\")]
+impl Default for crate::sunbird::plugin::gateway::Filter {
+    fn default() -> Self {
+        Self { channel: None, guild: None, author: None }
+    }
+}\n\n",
+        );
+    }
 }
 
 fn module_macro(out: &mut String, module: &Module, starts: bool) {
-    let grants = module
-        .component_grants()
-        .iter()
-        .map(|grant| grant.ident())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let grants = grants(&module.component_grants());
     let _ = writeln!(
         out,
         "macro_rules! module {{

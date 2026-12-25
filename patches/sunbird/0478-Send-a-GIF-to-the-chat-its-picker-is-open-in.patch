@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:25:32 +0100
+Subject: [PATCH] Send a GIF to the chat its picker is open in
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/composer.rs       |  4 +-
+ crates/runtime-desktop/src/composer/input.rs |  6 +-
+ crates/runtime-desktop/src/gif_paste.rs      | 28 ++++++++-
+ crates/runtime-desktop/src/gif_picker.rs     | 60 +++++++++++++++++++-
+ 4 files changed, 90 insertions(+), 8 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index 7021b64f..0b8dbd23 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -1348,13 +1348,14 @@ pub mod buttons {
+             && unsafe { crate::double_click::is_left(event) }
+          {
+             let id = data as u64;
++            let chat = crate::gif_picker::chat(id);
+             // GPUI draws the picker over the toast a press may raise, so it
+             // closes through Discord's own Ctrl+G, as `gif_menu` does.
+             #[cfg(any(x86_desktop, target_os = "macos"))]
+             if crate::gif_picker::holds(id) {
+                crate::gpui_shortcuts::press_after_input(&[b"g"]);
+             }
+-            let _ = worker().send((id, None, None));
++            let _ = worker().send((id, chat, None));
+          }
+       });
+    }
+@@ -1517,6 +1518,7 @@ pub mod buttons {
+             .name("sunbird-composer".to_owned())
+             .spawn(move || {
+                while let Ok((id, channel, click)) = rx.recv() {
++                  crate::gif_picker::note_press(id, channel);
+                   if let Some(click) = click {
+                      if id & OWNED != 0 {
+                         imports::clicked(id, click, channel);
+diff --git a/crates/runtime-desktop/src/composer/input.rs b/crates/runtime-desktop/src/composer/input.rs
+index 22635146..73f62193 100644
+--- a/crates/runtime-desktop/src/composer/input.rs
++++ b/crates/runtime-desktop/src/composer/input.rs
+@@ -167,10 +167,8 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
+    {
+       return Err(UiRefusal::Failed);
+    }
+-   let channel = desktop
+-      .here()
+-      .channel
+-      .and_then(|id| id.parse().ok())
++   let channel = crate::gif_picker::take_chat()
++      .or_else(|| desktop.here().channel?.parse().ok())
+       .ok_or(UiRefusal::Failed)?;
+    request(
+       channel,
+diff --git a/crates/runtime-desktop/src/gif_paste.rs b/crates/runtime-desktop/src/gif_paste.rs
+index 61023923..b7453a1b 100644
+--- a/crates/runtime-desktop/src/gif_paste.rs
++++ b/crates/runtime-desktop/src/gif_paste.rs
+@@ -11,7 +11,7 @@ use std::sync::{
+ 
+ use phoenix_hook::image::Image;
+ 
+-/// `<ChatPaneView as PanePickers>::chat_send_gif_link(&mut self, _, link:
++/// `<ChatPaneView as PanePickers>::chat_send_gif_link(&mut self, channel, link:
+ /// String, ...)`, the link passed by pointer and dropped by the send. Eight
+ /// words cover its arguments on every desktop.
+ type SendFn =
+@@ -27,6 +27,7 @@ struct RawString {
+ 
+ /// Longer than any GIF link the picker offers.
+ const LINK_MAX: usize = 4096;
++const LEAST_ID: u64 = 1 << 50;
+ 
+ static ON: AtomicBool = AtomicBool::new(false);
+ static SEND: OnceLock<SendFn> = OnceLock::new();
+@@ -82,6 +83,12 @@ unsafe fn read(link: *const RawString) -> Option<String> {
+    text.starts_with("https://").then(|| text.to_owned())
+ }
+ 
++fn chat(channel: usize, drawn: impl FnOnce() -> Option<u64>) -> Option<u64> {
++   Some(channel as u64)
++      .filter(|&channel| channel >= LEAST_ID)
++      .or_else(drawn)
++}
++
+ extern "C" fn send(
+    pane: usize,
+    a1: usize,
+@@ -101,7 +108,7 @@ extern "C" fn send(
+             log::warn!("gif paste: no link where expected");
+             return false;
+          };
+-         let Some(channel) = crate::composer::input::drawn_channel() else {
++         let Some(channel) = chat(a1, crate::composer::input::drawn_channel) else {
+             return false;
+          };
+          crate::composer::input::queue(channel, &format!("{text} "));
+@@ -116,3 +123,20 @@ extern "C" fn send(
+    // SAFETY: the trampoline runs the send with Phoenix's arguments.
+    unsafe { original(pane, a1, link, a3, a4, a5, a6, a7) };
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_gif_goes_to_the_chat_it_was_picked_in() {
++      const CHANNEL: u64 = 1_100_000_000_000_000_000;
++      const THREAD: u64 = 1_200_000_000_000_000_000;
++      let picked = usize::try_from(CHANNEL).unwrap();
++      assert_eq!(chat(picked, || Some(THREAD)), Some(CHANNEL));
++      for no_channel in [0, 1, 0x7FFF_FFFF_F000] {
++         assert_eq!(chat(no_channel, || Some(THREAD)), Some(THREAD));
++      }
++      assert_eq!(chat(0, || None), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/gif_picker.rs b/crates/runtime-desktop/src/gif_picker.rs
+index ba6b2bc5..22c75eb8 100644
+--- a/crates/runtime-desktop/src/gif_picker.rs
++++ b/crates/runtime-desktop/src/gif_picker.rs
+@@ -14,9 +14,14 @@ use std::{
+       PoisonError,
+       atomic::{
+          AtomicBool,
++         AtomicU64,
+          Ordering,
+       },
+    },
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
+@@ -51,6 +56,36 @@ struct Entry {
+ }
+ 
+ static BUTTONS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
++static CHAT: AtomicU64 = AtomicU64::new(0);
++static PRESSED: Mutex<Pressed> = Mutex::new(Pressed(None));
++
++struct Pressed(Option<(u64, Instant)>);
++
++impl Pressed {
++   const HOLDS: Duration = Duration::from_secs(10);
++
++   fn note(&mut self, chat: Option<u64>, now: Instant) {
++      self.0 = chat.map(|chat| (chat, now));
++   }
++
++   fn take(&mut self, now: Instant) -> Option<u64> {
++      let (chat, at) = self.0.take()?;
++      (now.saturating_duration_since(at) < Self::HOLDS).then_some(chat)
++   }
++}
++
++pub fn chat(id: u64) -> Option<u64> {
++   Some(CHAT.load(Ordering::Relaxed)).filter(|&chat| chat != 0 && holds(id))
++}
++
++pub fn note_press(id: u64, chat: Option<u64>) {
++   lock(&PRESSED).note(chat.filter(|_| holds(id)), Instant::now());
++}
++
++#[cfg(any(x86_desktop, arm64_desktop))]
++pub fn take_chat() -> Option<u64> {
++   lock(&PRESSED).take(Instant::now())
++}
+ 
+ type SearchBarFn =
+    unsafe extern "C" fn(*mut RawDiv, usize, usize, usize, usize, usize) -> *mut RawDiv;
+@@ -528,7 +563,6 @@ pub fn set_button(button: Button, menu: Vec<MenuEntry>) {
+ 
+ /// Whether the plain button `id` sits in the picker. Rows with a menu are
+ /// Discord's select, which keeps the picker open.
+-#[cfg(any(x86_desktop, target_os = "macos"))]
+ pub fn holds(id: u64) -> bool {
+    lock(&BUTTONS)
+       .iter()
+@@ -614,6 +648,10 @@ fn with_div(slot: *mut RawDiv, edit: impl FnOnce(RawDiv) -> RawDiv) {
+ /// width in rems: Discord's own select over its rows, or a button like the
+ /// chat bar's.
+ fn cells() -> Vec<(RawDiv, f32)> {
++   CHAT.store(
++      crate::builtins::drawn_channel().unwrap_or(0),
++      Ordering::Relaxed,
++   );
+    let buttons = lock(&BUTTONS);
+    buttons
+       .iter()
+@@ -681,3 +719,23 @@ unsafe fn select_changed(
+       accessories::invalidate_discord_windows();
+    });
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_press_says_once_and_for_a_while_where_its_text_goes() {
++      let start = Instant::now();
++      let mut pressed = Pressed(None);
++      assert_eq!(pressed.take(start), None);
++      pressed.note(Some(7), start);
++      assert_eq!(pressed.take(start + Duration::from_secs(9)), Some(7));
++      assert_eq!(pressed.take(start), None, "told once");
++      pressed.note(Some(7), start);
++      assert_eq!(pressed.take(start + Pressed::HOLDS), None, "too late");
++      pressed.note(Some(7), start);
++      pressed.note(None, start);
++      assert_eq!(pressed.take(start), None, "another button was pressed");
++   }
++}

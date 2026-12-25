@@ -20,6 +20,9 @@ use sunbird::plugin::ui::Rendered;
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
     Create,

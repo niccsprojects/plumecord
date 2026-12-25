@@ -17,11 +17,6 @@ impl KeyId {
     pub fn of(public_key: &str) -> Self {
         Self(hex(&Sha256::digest(public_key.trim().as_bytes())[..8]))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl TryFrom<String> for KeyId {

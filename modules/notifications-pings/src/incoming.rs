@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+use crate::json::unsigned;
 use crate::rules::{Kind, Mention, Message, Rules, Spot, Verdict, decide};
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription};
 use crate::sunbird::plugin::host::current_user;
@@ -12,12 +13,6 @@ const EVENTS: [&str; 2] = ["MESSAGE_CREATE@front", "MESSAGE_UPDATE@front"];
 const CREATED: &str = "MESSAGE_CREATE";
 const ALERT: &str = "plumecord_alert";
 const GROUP: u64 = 3;
-
-pub const EVERY: Filter = Filter {
-    channel: None,
-    guild: None,
-    author: None,
-};
 
 pub struct Hooks {
     _events: Vec<Subscription>,
@@ -34,7 +29,7 @@ pub fn hooks() -> Result<Rc<Hooks>, String> {
     }
     let events = EVENTS
         .iter()
-        .map(|event| intercept(Hook::Incoming.into(), event, EVERY))
+        .map(|event| intercept(Hook::Incoming.into(), event, Filter::default()))
         .collect::<Result<_, _>>()
         .map_err(|_| "this Discord version does not pass on new messages".to_owned())?;
     let hooks = Rc::new(Hooks { _events: events });
@@ -50,12 +45,8 @@ pub fn learn_rules() {
     });
 }
 
-fn number_of(json: &Json, key: &str) -> Option<u64> {
-    json.get(key)?.unsigned()
-}
-
 fn is(user: &Json, id: u64) -> bool {
-    number_of(user, "id") == Some(id)
+    unsigned(user, "id") == Some(id)
 }
 
 fn joined(users: impl Iterator<Item = String>) -> String {
@@ -63,9 +54,9 @@ fn joined(users: impl Iterator<Item = String>) -> String {
 }
 
 fn kind(message: &Json) -> Kind {
-    if number_of(message, "guild_id").is_some() {
+    if unsigned(message, "guild_id").is_some() {
         Kind::Server
-    } else if number_of(message, "channel_type") == Some(GROUP) {
+    } else if unsigned(message, "channel_type") == Some(GROUP) {
         Kind::Group
     } else {
         Kind::Person
@@ -128,7 +119,7 @@ pub fn loaded(message: &Json, id: u64, channel: u64, server: Option<u64>, until:
     let Some(author) = message.get("author") else {
         return;
     };
-    let Some(from) = number_of(&author, "id").filter(|&from| from != id) else {
+    let Some(from) = unsigned(&author, "id").filter(|&from| from != id) else {
         return;
     };
     let spot = spot(&author, from, channel, server);
@@ -151,9 +142,9 @@ pub fn rewrite(payload: &Payload) {
         return;
     };
     let (Some(from), Some(channel), Some(number)) = (
-        number_of(&author, "id"),
-        number_of(&message, "channel_id"),
-        number_of(&message, "id"),
+        unsigned(&author, "id"),
+        unsigned(&message, "channel_id"),
+        unsigned(&message, "id"),
     ) else {
         return;
     };
@@ -171,7 +162,7 @@ pub fn rewrite(payload: &Payload) {
         return;
     }
     let mentioned = mentioned(&message);
-    let spot = spot(&author, from, channel, number_of(&message, "guild_id"));
+    let spot = spot(&author, from, channel, unsigned(&message, "guild_id"));
     let word = on(Toggle::KeywordNotify)
         .then(|| keywords::hit(&message, &spot, keywords::until()))
         .flatten();

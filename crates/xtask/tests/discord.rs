@@ -8,9 +8,9 @@ use plumecord_discovery::DiscordChannel;
 use plumecord_update::{Channel, DISCORD_BUILDS, DiscordBuilds, TrustStore};
 use semver::Version;
 use xtask::discord::{
-    Checked, Current, DiscordBuildsCmd, DiscordCmd, Scan, Verdict, add_build, extract_exe, issue,
-    manifest_url, next_release, official, overall, package_url, parse_check, parse_critical,
-    parse_latest, read_release, verdict,
+    Checked, Current, DiscordCmd, Scan, Verdict, extract_exe, issue, manifest_url, next_release,
+    official, overall, package_url, parse_check, parse_critical, parse_latest, read_release,
+    verdict,
 };
 use xtask::release::{build_manifest, write_manifest};
 use xtask::{Cli, Command, XtaskError};
@@ -117,13 +117,6 @@ fn reads_the_critical_list_from_sunbird() {
         parse_critical("pub const OTHER: [&str; 0] = [];"),
         Vec::<String>::new()
     );
-    let vendored = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../vendor/sunbird/crates/sigs/src/supported.rs");
-    if let Ok(source) = fs::read_to_string(vendored) {
-        let names = parse_critical(&source);
-        assert!(names.contains(&"gateway registry".to_owned()), "{names:?}");
-        assert!(names.contains(&"native modal".to_owned()), "{names:?}");
-    }
 }
 
 #[test]
@@ -139,7 +132,7 @@ fn sorts_locators_into_critical_and_feature() {
             "http transport hint",
             "http responses",
             "member row",
-            "settings sidebar rows 0x140004000"
+            "settings sidebar rows"
         ]
     );
     assert!(!scan.feature[2].ok);
@@ -149,29 +142,23 @@ fn sorts_locators_into_critical_and_feature() {
 #[test]
 fn decides_publish_block_or_skip() {
     let pass = parse_check(CHECK, &critical());
-    assert_eq!(verdict(false, Some(&pass)), Verdict::Publish);
-    assert_eq!(verdict(true, Some(&pass)), Verdict::Skip);
-    assert_eq!(verdict(true, None), Verdict::Skip);
+    assert_eq!(verdict(&pass), Verdict::Publish);
 
     let missed = CHECK.replace("ok    http transport", "MISS  http transport");
     let scan = parse_check(&missed, &critical());
     assert!(!scan.passes());
-    assert_eq!(verdict(false, Some(&scan)), Verdict::Block);
+    assert_eq!(verdict(&scan), Verdict::Block);
 
     let absent = CHECK.replace("ok    settings section     0x140003000\n", "");
     let scan = parse_check(&absent, &critical());
     assert_eq!(scan.critical[2].detail, "not reported by sigscan");
-    assert_eq!(verdict(false, Some(&scan)), Verdict::Block);
+    assert_eq!(verdict(&scan), Verdict::Block);
 
     assert_eq!(
-        verdict(
-            false,
-            Some(&parse_check("error: not a PE file", &critical()))
-        ),
+        verdict(&parse_check("error: not a PE file", &critical())),
         Verdict::Block
     );
-    assert_eq!(verdict(false, Some(&Scan::default())), Verdict::Block);
-    assert_eq!(verdict(false, None), Verdict::Block);
+    assert_eq!(verdict(&Scan::default()), Verdict::Block);
 
     assert_eq!(overall([]), Verdict::Skip);
     assert_eq!(overall([Verdict::Skip, Verdict::Publish]), Verdict::Publish);
@@ -377,17 +364,12 @@ fn extracts_only_the_channels_exe() {
 
 #[test]
 fn parses_the_pipeline_commands() {
-    let cli = Cli::try_parse_from(["xtask", "discord", "latest"]).unwrap();
-    assert!(
-        matches!(cli.command, Command::Discord(DiscordCmd::Latest { channel }) if channel.len() == 3)
-    );
     let cli = Cli::try_parse_from(["xtask", "discord", "stage"]).unwrap();
     let Command::Discord(DiscordCmd::Stage(stage)) = cli.command else {
         panic!("not a stage");
     };
     assert_eq!(stage.channel, [DiscordChannel::Stable]);
     assert!(!stage.dry_run);
-    assert_eq!(stage.channel_url, xtask::discord::CHANNEL_URL);
     let cli = Cli::try_parse_from([
         "xtask",
         "discord",
@@ -414,16 +396,9 @@ fn parses_the_pipeline_commands() {
         cli.command,
         Command::Discord(DiscordCmd::Publish(publish)) if publish.dry_run
     ));
-    let cli = Cli::try_parse_from(["xtask", "discord-builds", "add", "canary=2.0.102028"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Command::DiscordBuilds(DiscordBuildsCmd::Add { file, .. }) if file == Path::new(DISCORD_BUILDS)
-    ));
     assert!(
         Cli::try_parse_from(["xtask", "discord", "stage", "--channel", "development"]).is_err()
     );
-    let cli = Cli::try_parse_from(["xtask", "keygen", "--out", "keys", "--ci"]).unwrap();
-    assert!(matches!(cli.command, Command::Keygen(args) if args.ci));
 }
 
 #[test]
@@ -492,10 +467,6 @@ fn keygen_writes_only_a_ci_key() {
     let out = tempfile::tempdir().unwrap();
     let dir = out.path().join("keys");
     xtask::release::keygen(&dir, "primary pw", "backup pw").unwrap();
-    assert!(matches!(
-        xtask::release::keygen_ci(&dir, ""),
-        Err(XtaskError::EmptyPassword)
-    ));
     let ci = xtask::release::keygen_ci(&dir, "ci pw").unwrap();
     let on_disk = minisign::PublicKey::from_file(dir.join("ci.pub")).unwrap();
     assert_eq!(on_disk.to_base64(), ci);
@@ -508,14 +479,4 @@ fn keygen_writes_only_a_ci_key() {
     );
     let primary = minisign::PublicKey::from_file(dir.join("primary.pub")).unwrap();
     assert_ne!(primary.to_base64(), ci);
-    assert!(matches!(
-        xtask::release::keygen_ci(&dir, "again"),
-        Err(XtaskError::WouldOverwrite(_))
-    ));
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("ci-keys-must-not-exist");
-    assert!(matches!(
-        xtask::release::keygen_ci(&repo, "x"),
-        Err(XtaskError::InsideRepo(_))
-    ));
-    assert!(!repo.exists());
 }

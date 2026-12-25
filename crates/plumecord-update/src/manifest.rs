@@ -205,14 +205,6 @@ impl TryFrom<String> for Sha256Hex {
     }
 }
 
-impl FromStr for Sha256Hex {
-    type Err = UpdateError;
-
-    fn from_str(hash: &str) -> Result<Self, Self::Err> {
-        Self::try_from(hash.to_owned())
-    }
-}
-
 impl From<Sha256Hex> for String {
     fn from(hash: Sha256Hex) -> Self {
         hash.0

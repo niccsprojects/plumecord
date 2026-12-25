@@ -6,18 +6,17 @@ use std::cell::{Cell, RefCell};
 
 use answers::Answer;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
-use plumecord_sdk::{Status, Switchboard, Unavailable};
+use plumecord_sdk::{Status, Switchboard, Unavailable, civil};
 use sunbird::plugin::commands::{
     Branch, Command, CommandOption, CommandShape, Invocation, OptionKind, OptionValue, Outcome,
     Subcommand, declare_command,
 };
 use sunbird::plugin::gateway::GatewayError;
 use sunbird::plugin::host::{current_user, defer, now, sleep};
-use sunbird::plugin::http::require_grant;
 use sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::rewrite::enqueue;
-use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use sunbird::plugin::settings::{Kind, Spec, Value, get as setting};
 use sunbird::plugin::storage;
 use sunbird::plugin::tweaks::{Held as Switch, take};
 use sunbird::plugin::types::Place;
@@ -26,6 +25,8 @@ use sunbird_sdk::Event;
 use tags::{EPHEMERAL, MANAGE, SavedTag};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
+
+plumecord_sdk::fields!(crate::sunbird::plugin);
 
 const SAVED: &str = "customCommands";
 const BROUGHT: &str = "customCommandsBrought";
@@ -73,15 +74,10 @@ impl From<Hook> for u32 {
             Hook::Run(at) => MANY + at * KINDS,
             Hook::Edit(at) => MANY + at * KINDS + 1,
             Hook::Delete(at) => MANY + at * KINDS + 2,
-            Hook::Manage => 0,
-            Hook::Window => 1,
-            Hook::Name => 2,
-            Hook::Response => 3,
-            Hook::Guide => 4,
-            Hook::Cancel => 5,
-            Hook::Save => 6,
-            Hook::Create => 7,
-            Hook::Tell => 8,
+            fixed => (0..)
+                .zip(FIXED)
+                .find_map(|(tag, known)| (known == fixed).then_some(tag))
+                .unwrap_or(Self::MAX),
         }
     }
 }
@@ -433,7 +429,8 @@ fn only_you(answer: Answer, text: &str) -> String {
     let Answer { id, channel, guild } = answer;
     let at = (id >> 22) + DISCORD_EPOCH;
     let seconds = at / 1000;
-    let (year, month, day) = date(seconds / 86_400);
+    let days = i64::try_from(seconds / 86_400).unwrap_or_default();
+    let (year, month, day) = civil(days);
     let clock = seconds % 86_400;
     let guild = guild.map_or_default(|guild| format!("\"guild_id\":\"{guild}\","));
     format!(
@@ -448,22 +445,6 @@ fn only_you(answer: Answer, text: &str) -> String {
         clock % 60,
         at % 1000,
     )
-}
-
-fn date(days: u64) -> (u64, u64, u64) {
-    let days = days + 719_468;
-    let era = days / 146_097;
-    let of_era = days % 146_097;
-    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year + year / 4 - year / 100);
-    let shifted = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * shifted + 2) / 5 + 1;
-    let month = if shifted < 10 {
-        shifted + 3
-    } else {
-        shifted - 9
-    };
-    (year + era * 400 + u64::from(month <= 2), month, day)
 }
 
 struct Said {
@@ -651,7 +632,6 @@ module! {
     tags: Hook,
     impl Plugin for Module {
         async fn init() -> Result<(), String> {
-            require_grant();
             host::define(vec![
                 Spec {
                     key: window::LIST.to_owned(),
@@ -659,15 +639,12 @@ module! {
                     description: None,
                     kind: Kind::Multiline(String::new()),
                 },
-                Spec {
-                    key: COLORS.to_owned(),
-                    title: "Colors near the limit".to_owned(),
-                    description: Some("Yellow from half on, then orange, then red".to_owned()),
-                    kind: Kind::Switch(SwitchSpec {
-                        default: true,
-                        holds: None,
-                    }),
-                },
+                fields::switch(
+                    COLORS,
+                    "Colors near the limit",
+                    "Yellow from half on, then orange, then red",
+                    true,
+                ),
             ]);
             host::report(&sync());
             Ok(())

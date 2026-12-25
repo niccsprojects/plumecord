@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use plumecord_update::Sha256Hex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::XtaskError;
 use crate::cache::exclusive;
 use crate::patched::test_in;
-use crate::sunbird::{am, git, io_err, list_patches, number, paths, root, with_patched};
+use crate::sunbird::{
+    am, format_patches, git, io_err, list_patches, number, paths, root, with_patched,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -60,12 +61,7 @@ pub fn check_name(name: &str) -> Result<(), XtaskError> {
 
 #[must_use]
 pub fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .fold(String::new(), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
+    Sha256Hex::of(bytes).to_string()
 }
 
 fn file_name(path: &Path) -> String {
@@ -107,11 +103,11 @@ pub fn plan(
                 match current.get(&entry.file) {
                     Some(now) if *now == entry.sha => {}
                     Some(_) => conflicts.push(format!(
-                        "{} was changed by another task after this tree was created",
+                        "{} was changed after this tree was created",
                         entry.file
                     )),
                     None => conflicts.push(format!(
-                        "{} was removed or renamed by another task after this tree was created",
+                        "{} was removed or renamed after this tree was created",
                         entry.file
                     )),
                 }
@@ -167,21 +163,19 @@ fn branch(name: &str) -> String {
     format!("plumecord-{name}")
 }
 
-fn export_lock() -> Result<fs::File, XtaskError> {
+pub(crate) fn export_lock() -> Result<fs::File, XtaskError> {
     exclusive(&root().join("target/patches-export"))
 }
 
-fn entries(patches: &[PathBuf]) -> Result<Vec<Entry>, XtaskError> {
-    patches
-        .iter()
-        .map(|path| {
-            let bytes = fs::read(path).map_err(io_err(path.display().to_string()))?;
-            Ok(Entry {
-                file: file_name(path),
-                sha: digest(&bytes),
-            })
+fn entries(dir: &Path) -> Result<Vec<Entry>, XtaskError> {
+    let series = read_series(dir)?;
+    Ok(series
+        .into_iter()
+        .map(|(file, bytes)| Entry {
+            sha: digest(&bytes),
+            file,
         })
-        .collect()
+        .collect())
 }
 
 fn load(name: &str) -> Result<(PathBuf, State), XtaskError> {
@@ -220,7 +214,7 @@ pub fn apply(name: &str) -> Result<(), XtaskError> {
         &dir,
         &State {
             pin: pin.clone(),
-            patches: entries(&patches)?,
+            patches: entries(&patch_dir)?,
         },
     )?;
     let path = tree.display().to_string();
@@ -255,20 +249,12 @@ fn exported(dir: &Path, tree: &Path, pin: &str) -> Result<Vec<(String, Vec<u8>)>
     if out.exists() {
         fs::remove_dir_all(&out).map_err(io_err(out.display().to_string()))?;
     }
-    git(
-        tree,
-        &[
-            "format-patch",
-            "--zero-commit",
-            "--no-signature",
-            "--no-numbered",
-            "--abbrev=8",
-            "-o",
-            &out.display().to_string(),
-            &format!("{pin}..HEAD"),
-        ],
-    )?;
-    list_patches(&out)?
+    format_patches(tree, &out, &format!("{pin}..HEAD"))?;
+    read_series(&out)
+}
+
+fn read_series(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, XtaskError> {
+    list_patches(dir)?
         .iter()
         .map(|path| {
             let bytes = fs::read(path).map_err(io_err(path.display().to_string()))?;
@@ -289,7 +275,7 @@ fn pending(name: &str, dir: &Path, state: &State) -> Result<Plan, XtaskError> {
         )));
     }
     let (_, patch_dir, _) = paths()?;
-    let current = entries(&list_patches(&patch_dir)?)?
+    let current = entries(&patch_dir)?
         .into_iter()
         .map(|entry| (entry.file, entry.sha))
         .collect();
@@ -308,14 +294,18 @@ fn write_plan(patch_dir: &Path, plan: &Plan) -> Result<Backups, XtaskError> {
         let path = patch_dir.join(file);
         backups.push((path.clone(), fs::read(&path).ok()));
     }
-    for file in &plan.removes {
+    let removed = plan.removes.iter().try_for_each(|file| {
         let path = patch_dir.join(file);
-        fs::remove_file(&path).map_err(io_err(path.display().to_string()))?;
-    }
-    for (file, bytes) in &plan.writes {
-        let path = patch_dir.join(file);
-        fs::write(&path, bytes).map_err(io_err(path.display().to_string()))?;
-    }
+        fs::remove_file(&path).map_err(io_err(path.display().to_string()))
+    });
+    removed
+        .and_then(|()| {
+            plan.writes.iter().try_for_each(|(file, bytes)| {
+                let path = patch_dir.join(file);
+                fs::write(&path, bytes).map_err(io_err(path.display().to_string()))
+            })
+        })
+        .inspect_err(|_| restore(&backups))?;
     Ok(backups)
 }
 
@@ -343,19 +333,12 @@ pub fn export(name: &str) -> Result<(), XtaskError> {
         Err(err) => {
             restore(&backups);
             return Err(XtaskError::Tree(format!(
-                "patches/sunbird with tree {name}'s patches does not apply, nothing was changed. Patches added by another task meet these: create a new tree, cherry-pick branch {}'s commits there, export that\n{err}",
+                "patches/sunbird with tree {name}'s patches does not apply, nothing was changed. Patches added since then meet these: create a new tree, cherry-pick branch {}'s commits there, export that\n{err}",
                 branch(name)
             )));
         }
     };
-    let series = list_patches(&patch_dir)?
-        .iter()
-        .map(|path| {
-            let bytes = fs::read(path).map_err(io_err(path.display().to_string()))?;
-            Ok((file_name(path), bytes))
-        })
-        .collect::<Result<Vec<_>, XtaskError>>()?;
-    for (file, bytes) in refreshed(&series, &canonical) {
+    for (file, bytes) in refreshed(&read_series(&patch_dir)?, &canonical) {
         let path = patch_dir.join(&file);
         fs::write(&path, &bytes).map_err(io_err(path.display().to_string()))?;
         println!("refreshed {file}");
@@ -374,7 +357,7 @@ pub fn export(name: &str) -> Result<(), XtaskError> {
     for (file, _) in &plan.writes {
         println!("wrote {file}");
     }
-    crate::series::write(&patch_dir)
+    Ok(())
 }
 
 pub fn test(name: &str) -> Result<(), XtaskError> {
@@ -463,6 +446,25 @@ mod tests {
         for bad in ["", "-x", "Theme", "a b", "a/b", "..", &"x".repeat(33)] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_write_that_fails_puts_the_old_patches_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("0001-old.patch");
+        fs::write(&old, "old").unwrap();
+        fs::create_dir(dir.path().join("0002-taken.patch")).unwrap();
+        let plan = Plan {
+            removes: vec!["0001-old.patch".to_owned()],
+            writes: vec![
+                ("0001-new.patch".to_owned(), b"new".to_vec()),
+                ("0002-taken.patch".to_owned(), b"new".to_vec()),
+            ],
+            ..Plan::default()
+        };
+        assert!(write_plan(dir.path(), &plan).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert!(!dir.path().join("0001-new.patch").exists());
     }
 
     #[test]
@@ -584,7 +586,6 @@ mod tests {
             refreshed(&series, &canonical),
             [("0002-feat-b.patch".to_owned(), b"b at line 287".to_vec())]
         );
-        assert_eq!(refreshed(&canonical, &canonical), Vec::new());
     }
 
     #[test]

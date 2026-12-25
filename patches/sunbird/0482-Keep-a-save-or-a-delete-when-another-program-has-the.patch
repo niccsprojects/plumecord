@@ -1,0 +1,626 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:43:27 +0100
+Subject: [PATCH] Keep a save or a delete when another program has the file
+ open
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime/src/atomic_file.rs  | 247 ++++++++++++++++++++++++++++-
+ crates/runtime/src/js/mod.rs       |  45 +++++-
+ crates/runtime/src/lib.rs          |   3 +
+ crates/runtime/src/vouches.rs      |  73 +++++++--
+ crates/runtime/src/wasm/imports.rs |  80 +++++++++-
+ 5 files changed, 429 insertions(+), 19 deletions(-)
+
+diff --git a/crates/runtime/src/atomic_file.rs b/crates/runtime/src/atomic_file.rs
+index 95f18f98..a6c0cebb 100644
+--- a/crates/runtime/src/atomic_file.rs
++++ b/crates/runtime/src/atomic_file.rs
+@@ -1,6 +1,7 @@
+ //! Same-directory replacement for runtime JSON files.
+ 
+ use std::{
++   collections::BTreeSet,
+    fs::{
+       self,
+       OpenOptions,
+@@ -10,15 +11,156 @@ use std::{
+       ErrorKind,
+       Write as _,
+    },
+-   path::Path,
+-   sync::atomic::{
+-      AtomicU64,
+-      Ordering,
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicU64,
++         Ordering,
++      },
++   },
++   thread,
++   time::{
++      Duration,
++      SystemTime,
+    },
+ };
+ 
+ static NEXT: AtomicU64 = AtomicU64::new(0);
+ 
++static SETTLING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
++const FIRST_TRY: Duration = Duration::from_millis(50);
++const SHORT_TRIES: u32 = 4;
++const LAST_TRY: Duration = Duration::from_secs(30);
++const LEFT_OVER: Duration = Duration::from_mins(1);
++
++fn settling() -> MutexGuard<'static, BTreeSet<PathBuf>> {
++   SETTLING.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn is_busy(err: &io::Error) -> bool {
++   const ACCESS_DENIED: i32 = 5;
++   const SHARING_VIOLATION: i32 = 32;
++   cfg!(windows) && matches!(err.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION))
++}
++
++fn waiting(path: &Path) -> PathBuf {
++   let mut name = path.as_os_str().to_owned();
++   name.push(".next");
++   name.into()
++}
++
++pub fn is_settled(path: &Path) -> bool {
++   !waiting(path).exists()
++}
++
++pub fn read(path: &Path) -> io::Result<Vec<u8>> {
++   let mut files = settling();
++   match fs::read(waiting(path)) {
++      Err(err) if err.kind() == ErrorKind::NotFound => fs::read(path),
++      Err(err) => Err(err),
++      Ok(bytes) => {
++         settle(&mut files, path);
++         Ok(bytes)
++      },
++   }
++}
++
++pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
++   if is_settled(path) {
++      match replace(path, bytes) {
++         Err(err) if is_busy(&err) => {},
++         done => return done,
++      }
++   }
++   let mut files = settling();
++   let mut left = SHORT_TRIES;
++   loop {
++      match replace(&waiting(path), bytes) {
++         Err(err) if left > 0 && is_busy(&err) => left -= 1,
++         done => {
++            done?;
++            settle(&mut files, path);
++            return Ok(());
++         },
++      }
++      thread::sleep(FIRST_TRY);
++   }
++}
++
++pub fn remove(path: &Path) -> io::Result<()> {
++   if is_settled(path) {
++      match fs::remove_file(path) {
++         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
++         Err(err) if is_busy(&err) => {},
++         done => return done,
++      }
++   }
++   save(path, b"{}")
++}
++
++fn settle(files: &mut BTreeSet<PathBuf>, path: &Path) {
++   if move_in(path).is_ok() || files.contains(path) {
++      return;
++   }
++   log::warn!("{} is in use, what it holds is replaced later", path.display());
++   let file = path.to_owned();
++   let spawned = thread::Builder::new()
++      .name("sunbird-settle".to_owned())
++      .spawn(move || settle_later(&file));
++   if spawned.is_ok() {
++      files.insert(path.to_owned());
++   }
++}
++
++fn settle_later(path: &Path) {
++   let mut wait = FIRST_TRY;
++   loop {
++      thread::sleep(wait);
++      wait = (wait * 2).min(LAST_TRY);
++      let mut files = settling();
++      if move_in(path).is_ok() {
++         files.remove(path);
++         return;
++      }
++   }
++}
++
++fn move_in(path: &Path) -> io::Result<()> {
++   let from = waiting(path);
++   match fs::rename(&from, path) {
++      Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
++      Err(err) if is_busy(&err) => {},
++      done => return done,
++   }
++   let bytes = fs::read(&from)?;
++   let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
++   file.write_all(&bytes)?;
++   file.sync_all()?;
++   fs::remove_file(&from)
++}
++
++pub fn sweep(dir: &Path) {
++   for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
++      let name = entry.file_name();
++      let ours = name
++         .to_str()
++         .is_some_and(|name| name.starts_with(".sunbird-") && name.ends_with(".tmp"));
++      let old = || {
++         let changed = entry.metadata().and_then(|meta| meta.modified()).ok()?;
++         SystemTime::now().duration_since(changed).ok()
++      };
++      if ours && old().is_some_and(|age| age >= LEFT_OVER) {
++         let _ = fs::remove_file(entry.path());
++      }
++   }
++}
++
+ /// Keep the old file until a complete replacement has been written and synced.
+ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs::read(path) {
+@@ -58,3 +200,100 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    }
+    result
+ }
++
++#[cfg(all(test, windows))]
++pub(crate) mod tests {
++   use std::{
++      fs::File,
++      os::windows::fs::OpenOptionsExt as _,
++      time::Instant,
++   };
++
++   use super::*;
++
++   pub(crate) const SHARE_READ: u32 = 1;
++   const SHARE_WRITE: u32 = 2;
++
++   pub(crate) fn hold(path: &Path, share: u32) -> File {
++      OpenOptions::new().read(true).share_mode(share).open(path).unwrap()
++   }
++
++   pub(crate) fn wait_until(done: impl Fn() -> bool) {
++      let until = Instant::now() + Duration::from_mins(1);
++      while !done() {
++         assert!(Instant::now() < until, "it never came");
++         thread::sleep(Duration::from_millis(10));
++      }
++   }
++
++   fn file(name: &str) -> PathBuf {
++      let dir = std::env::temp_dir().join(format!("sunbird-{name}-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&dir);
++      fs::create_dir_all(&dir).unwrap();
++      dir.join("a.json")
++   }
++
++   #[test]
++   fn a_busy_file_is_never_read_again_and_takes_the_last_save() {
++      let path = file("busy");
++      save(&path, b"secret").unwrap();
++      let held = hold(&path, SHARE_READ);
++      for bytes in ["one", "two", "three"] {
++         save(&path, bytes.as_bytes()).unwrap();
++         assert_eq!(read(&path).unwrap(), bytes.as_bytes());
++      }
++      assert!(!is_settled(&path));
++      assert_eq!(fs::read(&path).unwrap(), b"secret", "the file is held");
++      drop(held);
++      wait_until(|| is_settled(&path));
++      assert_eq!(fs::read(&path).unwrap(), b"three");
++      save(&path, b"four").unwrap();
++      assert_eq!(fs::read(&path).unwrap(), b"four");
++      fs::remove_dir_all(path.parent().unwrap()).unwrap();
++   }
++
++   #[test]
++   fn a_busy_file_is_emptied_where_it_can_not_be_deleted() {
++      let path = file("emptied");
++      save(&path, b"secret").unwrap();
++      let held = hold(&path, SHARE_READ | SHARE_WRITE);
++      remove(&path).unwrap();
++      assert!(is_settled(&path));
++      assert_eq!(fs::read(&path).unwrap(), b"{}");
++      drop(held);
++      remove(&path).unwrap();
++      assert!(!path.exists());
++      fs::remove_dir_all(path.parent().unwrap()).unwrap();
++   }
++
++   #[test]
++   fn what_waited_over_a_restart_still_counts() {
++      let path = file("restart");
++      fs::write(&path, "secret").unwrap();
++      fs::write(waiting(&path), "{}").unwrap();
++      let held = hold(&path, SHARE_READ);
++      assert_eq!(read(&path).unwrap(), b"{}");
++      drop(held);
++      wait_until(|| is_settled(&path));
++      assert_eq!(fs::read(&path).unwrap(), b"{}");
++      fs::remove_dir_all(path.parent().unwrap()).unwrap();
++   }
++
++   #[test]
++   fn only_old_files_of_a_crash_are_swept() {
++      let path = file("swept");
++      let dir = path.parent().unwrap();
++      let (old, new) = (dir.join(".sunbird-1-2.tmp"), dir.join(".sunbird-1-3.tmp"));
++      for file in [&path, &old, &new] {
++         fs::write(file, "secret").unwrap();
++      }
++      let before = SystemTime::now() - 2 * LEFT_OVER;
++      for file in [&path, &old] {
++         let file = OpenOptions::new().write(true).open(file).unwrap();
++         file.set_modified(before).unwrap();
++      }
++      sweep(dir);
++      assert!(path.exists() && new.exists() && !old.exists());
++      fs::remove_dir_all(dir).unwrap();
++   }
++}
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index e55dd378..f26019f5 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -181,6 +181,7 @@ const PLATFORM: &str = if cfg!(target_os = "android") {
+ 
+ static TURN: AtomicU64 = AtomicU64::new(0);
+ static SAVED: Mutex<u64> = Mutex::new(0);
++const SAVE_AGAIN: Duration = Duration::from_secs(5);
+ 
+ #[must_use]
+ pub struct ToSave {
+@@ -196,8 +197,18 @@ impl ToSave {
+       }
+       *saved = self.turn;
+       let path = state().choices_path();
+-      if let Err(err) = crate::atomic_file::write_if_changed(&path, &self.json) {
+-         log::error!("{}: {err}", path.display());
++      let Err(err) = crate::atomic_file::write_if_changed(&path, &self.json) else {
++         return;
++      };
++      log::error!("{}: {err}", path.display());
++      drop(saved);
++      if crate::atomic_file::is_busy(&err) {
++         let _ = std::thread::Builder::new()
++            .name("sunbird-save-again".to_owned())
++            .spawn(move || {
++               std::thread::sleep(SAVE_AGAIN);
++               self.save();
++            });
+       }
+    }
+ }
+@@ -1674,6 +1685,36 @@ mod tests {
+       assert!(!crate::remote::enabled());
+    }
+ 
++   #[cfg(windows)]
++   #[test]
++   fn choices_wait_for_a_busy_file_and_the_last_ones_win() {
++      use crate::atomic_file::tests::{
++         SHARE_READ,
++         hold,
++         wait_until,
++      };
++
++      let (_guard, state) = crate::tests::started();
++      load_plugins(state, Vec::new()).unwrap();
++      let path = state.choices_path();
++      let save = |json: &str| {
++         ToSave {
++            turn: TURN.fetch_add(1, Ordering::Relaxed) + 1,
++            json: json.into(),
++         }
++         .save();
++      };
++      save("[0]");
++      let held = hold(&path, SHARE_READ);
++      save("[1]");
++      save("[2]");
++      assert_eq!(fs::read(&path).unwrap(), b"[0]");
++      drop(held);
++      wait_until(|| fs::read(&path).is_ok_and(|bytes| bytes == b"[2]"));
++      std::thread::sleep(SAVE_AGAIN * 2);
++      assert_eq!(fs::read(&path).unwrap(), b"[2]", "the first came late");
++   }
++
+    #[test]
+    fn save_now_writes_the_current_choices() {
+       let (_guard, state) = crate::tests::started();
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 026f5235..00dd0a54 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -1583,6 +1583,9 @@ pub fn start_hooked(
+ 
+    let _ = BUNDLED.set(bundled.iter().map(|plugin| plugin.name.clone()).collect());
+    let first_run = !state.choices_path().exists();
++   for dir in ["", "storage", "vouches"] {
++      atomic_file::sweep(&state.home.join(dir));
++   }
+    platform.before_plugins(&state.home);
+    let (mut js, mut components) = (Vec::new(), BTreeMap::new());
+    for Plugin { name, code } in bundled {
+diff --git a/crates/runtime/src/vouches.rs b/crates/runtime/src/vouches.rs
+index 0559d8eb..4aeba3a4 100644
+--- a/crates/runtime/src/vouches.rs
++++ b/crates/runtime/src/vouches.rs
+@@ -4,7 +4,6 @@ use std::{
+       BTreeSet,
+    },
+    fs,
+-   io::ErrorKind,
+    path::{
+       Path,
+       PathBuf,
+@@ -289,7 +288,7 @@ fn file(account: u64) -> Option<PathBuf> {
+ fn book(books: &mut Books, account: u64) -> &mut Book {
+    books.by_account.entry(account).or_insert_with(|| {
+       file(account)
+-         .and_then(|path| fs::read(path).ok())
++         .and_then(|path| atomic_file::read(&path).ok())
+          .map_or_else(Book::default, |bytes| Book::parse(&bytes, now()))
+    })
+ }
+@@ -487,7 +486,7 @@ fn write(due: Due, exiting: bool) {
+    for (account, path, messages) in due {
+       let written = to_json(&messages)
+          .map_err(std::io::Error::other)
+-         .and_then(|bytes| atomic_file::replace(&path, &bytes));
++         .and_then(|bytes| atomic_file::save(&path, &bytes));
+       if let Err(err) = written {
+          if exiting {
+             continue;
+@@ -545,10 +544,29 @@ pub fn unload() {
+    write(due, false);
+ }
+ 
+-fn remove(path: &Path, removed: std::io::Result<()>) {
+-   if let Err(err) = removed
+-      && err.kind() != ErrorKind::NotFound
+-   {
++fn saved() -> Vec<PathBuf> {
++   let entries = dir().and_then(|dir| fs::read_dir(dir).ok());
++   entries
++      .into_iter()
++      .flatten()
++      .flatten()
++      .map(|entry| entry.path())
++      .map(|path| {
++         match path.extension() {
++            Some(end) if end == "next" => path.with_extension(""),
++            _ => path,
++         }
++      })
++      .collect()
++}
++
++#[must_use]
++pub fn settled() -> bool {
++   saved().iter().all(|path| atomic_file::is_settled(path))
++}
++
++fn remove(path: &Path) {
++   if let Err(err) = atomic_file::remove(path) {
+       log::warn!("forgetting link vouches in {}: {err}", path.display());
+    }
+ }
+@@ -596,12 +614,15 @@ pub fn forget(account: Option<u64>) {
+    if let Some(account) = account {
+       books.by_account.remove(&account);
+       if let Some(path) = file(account) {
+-         remove(&path, fs::remove_file(&path));
++         remove(&path);
+       }
+    } else {
+       books.keep = false;
++      for path in saved() {
++         remove(&path);
++      }
+       if let Some(dir) = dir() {
+-         remove(&dir, fs::remove_dir_all(&dir));
++         let _ = fs::remove_dir(dir);
+       }
+    }
+    drop(books);
+@@ -861,6 +882,40 @@ mod tests {
+       assert!(!vouched_in(&item, 5, Some(9_004), LINK));
+    }
+ 
++   #[cfg(windows)]
++   #[test]
++   fn a_forgotten_account_stays_forgotten_while_its_file_is_busy() {
++      use atomic_file::tests::{
++         SHARE_READ,
++         hold,
++         wait_until,
++      };
++
++      const USER: u64 = 9_007;
++      let _one = lock(&ONE_AT_A_TIME);
++      let (_guard, _) = crate::tests::started();
++      let path = file(USER).unwrap();
++      let messages = BTreeMap::from([(7_u64, Arc::new(Vouch {
++         at: now(),
++         ..vouch(5, Some(8), &[LINK])
++      }))]);
++      atomic_file::save(&path, &to_json(&messages).unwrap()).unwrap();
++      let vouches = || {
++         let mut books = lock(&BOOKS);
++         books.by_account.remove(&USER);
++         book(&mut books, USER).vouches(held(7, 5, Some(8)), LINK, now())
++      };
++      assert!(vouches());
++      let busy = hold(&path, SHARE_READ);
++      forget(Some(USER));
++      assert!(!vouches() && !settled());
++      drop(busy);
++      wait_until(settled);
++      assert!(!vouches());
++      forget(Some(USER));
++      assert!(!path.exists());
++   }
++
+    #[test]
+    fn an_arriving_message_waits_for_nobody() {
+       let _one = lock(&ONE_AT_A_TIME);
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 73181779..2b7a7303 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -283,6 +283,8 @@ pub fn reread_storage(path: &Path) {
+    }
+ }
+ 
++const BUSY_WAIT: Duration = Duration::from_secs(1);
++
+ /// Storage writers running or queued, which [`flush`] waits out.
+ static WRITERS: Mutex<usize> = Mutex::new(0);
+ static WRITTEN: Condvar = Condvar::new();
+@@ -334,13 +336,21 @@ impl Writer {
+          };
+          let bytes = values.as_ref().map(&serialized).transpose();
+          let written = match bytes {
+-            Ok(Some(bytes)) => crate::atomic_file::replace(&plugin.storage, &bytes),
++            Ok(Some(bytes)) => crate::atomic_file::save(&plugin.storage, &bytes),
+             Ok(None) => Ok(()),
+             Err(err) => Err(err.into()),
+          };
+-         if let Err(err) = written {
++         if let Err(err) = &written {
+             log::error!("[{}] storage: {err}", plugin.name);
+-            lock(&plugin.stored).failed = true;
++         }
++         let again = written.as_ref().is_err_and(crate::atomic_file::is_busy);
++         {
++            let mut stored = lock(&plugin.stored);
++            stored.failed = written.is_err();
++            stored.dirty |= again;
++         }
++         if again {
++            std::thread::sleep(BUSY_WAIT);
+          }
+       }
+       self.0 = None;
+@@ -373,7 +383,7 @@ impl Shared {
+    }
+ 
+    fn read_stored(&self) -> Result<Values, storage::StorageError> {
+-      let bytes = match std::fs::read(&self.storage) {
++      let bytes = match crate::atomic_file::read(&self.storage) {
+          Ok(bytes) => bytes,
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+          Err(err) => {
+@@ -421,6 +431,7 @@ impl Guest {
+ }
+ 
+ const OWN_SETTING: &str = "setting:";
++const SETTLED: &str = "sunbird:settled";
+ const PASTES_GIFS: &str = "sunbird:gif-paste";
+ 
+ impl storage::Host for Guest {
+@@ -442,6 +453,15 @@ impl storage::Host for Guest {
+             .then(|| crate::devices::answer(device))
+             .flatten();
+       }
++      if key == SETTLED {
++         let stored = lock(&self.plugin.stored);
++         let written = !(stored.dirty || stored.writing || stored.failed);
++         drop(stored);
++         let settled = written
++            && crate::atomic_file::is_settled(&self.plugin.storage)
++            && crate::vouches::settled();
++         return Some(settled.to_string());
++      }
+       if key == PASTES_GIFS {
+          return crate::platform()
+             .is_some_and(|platform| platform.pastes_gifs())
+@@ -3414,6 +3434,58 @@ mod tests {
+       let _ = std::fs::remove_file(file);
+    }
+ 
++   #[cfg(windows)]
++   #[test]
++   fn what_a_plugin_deletes_stays_gone_while_its_file_is_busy() {
++      use crate::atomic_file::{
++         self,
++         tests::{
++            SHARE_READ,
++            hold,
++            wait_until,
++         },
++      };
++
++      let file = std::env::temp_dir().join(format!("sunbird-gone-{}.json", std::process::id()));
++      let save = |change: &dyn Fn(&mut super::Values)| {
++         let plugin = crate::wasm::Shared::for_test(file.clone());
++         plugin.with_stored(|values| change(values)).unwrap();
++         lock(&plugin.stored).dirty = true;
++         Writer::start(plugin).run();
++      };
++      save(&|values| {
++         let secret = RawValue::from_string("\"secret\"".to_owned()).unwrap();
++         values.insert("history".to_owned(), secret.into());
++      });
++      let held = hold(&file, SHARE_READ);
++      save(&|values| {
++         values.remove("history").expect("it was saved");
++      });
++      assert!(std::fs::read_to_string(&file).unwrap().contains("secret"));
++      let restarted = crate::wasm::Shared::for_test(file.clone());
++      assert_eq!(restarted.stored("history"), None);
++      drop(held);
++      wait_until(|| atomic_file::is_settled(&file));
++      assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
++
++      let next = file.with_extension("json.next");
++      for path in [&file, &next] {
++         std::fs::write(path, r#"{"history":"secret"}"#).unwrap();
++      }
++      let both = [hold(&file, SHARE_READ), hold(&next, SHARE_READ)];
++      let free = std::thread::spawn(move || {
++         std::thread::sleep(std::time::Duration::from_secs(1));
++         drop(both);
++      });
++      save(&|values| {
++         values.remove("history").expect("it was saved");
++      });
++      free.join().unwrap();
++      wait_until(|| atomic_file::is_settled(&file));
++      assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
++      let _ = std::fs::remove_file(file);
++   }
++
+    #[test]
+    fn an_update_repeats_only_its_own_messages_links() {
+       let message = |id: &str, channel: &str| {

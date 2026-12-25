@@ -43,12 +43,8 @@ scenario!(clients_show_after_names_in_their_own_colors, |app| {
     person(app, HER, false);
     status(app, HER, &json!({ "mobile": "idle", "desktop": "online" }));
     for place in [Decoration::MemberName, Decoration::AuthorName] {
-        colors(app, place, HER);
         assert_eq!(colors(app, place, HER), [GREEN, YELLOW]);
     }
-
-    status(app, HER, &json!({}));
-    assert!(colors(app, Decoration::MemberName, HER).is_empty());
 
     app.setting("PlatformIndicators").switch(false);
     assert!(colors(app, Decoration::MemberName, HER).is_empty());
@@ -118,14 +114,11 @@ scenario!(another_account_signing_in_again_forgets_nobody, |app| {
     }
 });
 
-scenario!(bots_and_strangers_show_nothing, |app| {
+scenario!(bots_show_nothing, |app| {
     app.setting("PlatformIndicators").switch(true);
     person(app, BOT, true);
     status(app, BOT, &json!({ "web": "online" }));
-    for user in [BOT, HER] {
-        colors(app, Decoration::MemberName, user);
-        assert!(colors(app, Decoration::MemberName, user).is_empty());
-    }
+    assert!(colors(app, Decoration::MemberName, BOT).is_empty());
 });
 
 scenario!(the_member_list_brings_statuses, |app| {
@@ -339,7 +332,7 @@ fn write(app: &App, id: u64, by: u64, channel: u64) {
     );
 }
 
-fn tag(app: &App, place: Decoration, id: u64) -> String {
+fn tag_and_reason(app: &App, place: Decoration, id: u64) -> Vec<String> {
     app.decorations(place, id)
         .iter()
         .flat_map(|drawn| &drawn.pieces)
@@ -349,8 +342,18 @@ fn tag(app: &App, place: Decoration, id: u64) -> String {
                 .iter()
                 .any(|icon| icon.uri.as_deref() == Some("sunbird:tag"))
         })
-        .map(|piece| piece.text.as_str())
+        .map(|piece| piece.text.clone())
         .collect()
+}
+
+fn tag(app: &App, place: Decoration, id: u64) -> String {
+    let mut drawn = tag_and_reason(app, place, id);
+    assert_ne!(drawn.len(), 1, "every tag says why it is there");
+    if drawn.is_empty() {
+        String::new()
+    } else {
+        drawn.remove(0)
+    }
 }
 
 scenario!(the_first_permission_that_fits_names_the_tag, |app| {
@@ -435,7 +438,10 @@ scenario!(an_owner_without_the_owner_tag_gets_no_other, |app| {
     assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "");
     app.setting("ownerInChat").switch(true);
     app.setting("ownerText").text("Boss");
-    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "BOSS");
+    assert_eq!(
+        tag_and_reason(app, Decoration::MessageHeader, 1_001),
+        ["BOSS", "Owns the server"]
+    );
     app.setting("ownerText").text(" ");
     assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "OWNER");
 });

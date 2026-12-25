@@ -30,7 +30,7 @@ impl DiscordBuilds {
 
     #[must_use]
     pub fn to_json(&self) -> Vec<u8> {
-        let mut json = serde_json::to_vec_pretty(self).unwrap_or_default();
+        let mut json = serde_json::to_vec_pretty(self).expect("versions always serialize");
         json.push(b'\n');
         json
     }

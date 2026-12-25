@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 14:41:26 +0100
+Subject: [PATCH] Put the bars of a late message in the middle of the name's
+ line
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/message_latency.rs          |  85 ++++++++++
+ crates/runtime-desktop/src/accessories.rs     |  47 +++++-
+ crates/runtime-desktop/src/gpui.rs            |   1 +
+ crates/runtime-desktop/src/headers.rs         | 146 ++++++++++++++----
+ crates/runtime-desktop/src/inside.rs          |  12 ++
+ crates/runtime-desktop/src/js/ui.rs           |   1 +
+ plugins/message-latency/src/lib.rs            |  22 ++-
+ 7 files changed, 274 insertions(+), 40 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/message_latency.rs b/crates/plugin-harness/tests/plugins/message_latency.rs
+index 24b8341e..79c3631e 100644
+--- a/crates/plugin-harness/tests/plugins/message_latency.rs
++++ b/crates/plugin-harness/tests/plugins/message_latency.rs
+@@ -19,6 +19,8 @@ const SENT: u64 = 100_000_000_000;
+ const MUTED: u32 = 0xFF94_9BA4;
+ const YELLOW: u32 = 0xFFF0_B232;
+ const RED: u32 = 0xFFF2_3F43;
++const GREEN: u32 = 0xFF23_A55A;
++const AHEAD: u64 = 1_471_228_928;
+ 
+ fn desktop(app: &App) -> bool {
+    matches!(app.host(), Host::Windows | Host::Linux)
+@@ -64,6 +66,89 @@ scenario!(colors_follow_how_late_a_message_is, |app| {
+    }
+ });
+ 
++fn number(svg: &str, name: &str) -> f32 {
++   svg.split_once(name).map_or(0.0, |(_, rest)| {
++      let end = rest
++         .find(|c: char| !matches!(c, '-' | '.' | '0'..='9'))
++         .unwrap_or(rest.len());
++      rest[..end].parse().expect("a number")
++   })
++}
++
++fn drawn_bars(icons: &[Glyph]) -> (Vec<[f32; 4]>, f32) {
++   const LINE: f32 = 22.0;
++   let svgs = icons
++      .iter()
++      .map(|icon| icon.frames[0].as_str())
++      .collect::<Vec<&str>>();
++   let mut at = number(svgs[0], "margin-left:");
++   let mut bars = Vec::new();
++   for svg in &svgs {
++      let size = number(svg, " width=\"");
++      let view = svg.split_once("viewBox=\"").unwrap().1;
++      let view = view
++         .split('"')
++         .next()
++         .unwrap()
++         .split(' ')
++         .map(|part| part.parse::<f32>().unwrap())
++         .collect::<Vec<_>>();
++      let [x, y, wide, tall] = view[..] else {
++         panic!("{svg}");
++      };
++      assert!((wide - tall).abs() < 0.001);
++      let scale = size / wide;
++      let top = (LINE - size) / 2.0;
++      for bar in svg.split("<rect").skip(1) {
++         let left = at + (number(bar, " x=\"") - x) * scale;
++         let high = top + (number(bar, " y=\"") - y) * scale;
++         bars.push([
++            left,
++            high,
++            left + number(bar, " width=\"") * scale,
++            high + number(bar, " height=\"") * scale,
++         ]);
++      }
++      at += size;
++   }
++   (bars, at + number(svgs[svgs.len() - 1], "margin-right:"))
++}
++
++scenario!(the_bars_are_one_icon_of_12_px_in_every_color, |app| {
++   if !desktop(app) {
++      return;
++   }
++   app.setting("detectDiscordKotlin").switch(true);
++   let mut seen = Vec::new();
++   for (id, nonce) in [
++      (at(SENT + 3_000), at(SENT)),
++      (at(SENT + 4_000), at(SENT)),
++      (at(SENT + 120_000), at(SENT)),
++      (at(SENT), at(SENT + AHEAD)),
++   ] {
++      arrives(app, id, nonce);
++      let drawn = app.decorations(Decoration::MessageHeaderStart, id);
++      let icons = drawn[0].icons().cloned().collect::<Vec<Glyph>>();
++      seen.push(icons.iter().map(|icon| icon.color).collect::<Vec<_>>());
++      let (bars, end) = drawn_bars(&icons);
++      let wanted = [[1.2, 13.4, 3.6, 15.8], [4.8, 9.8, 7.2, 15.8], [
++         8.4, 6.2, 10.8, 15.8,
++      ]];
++      assert_eq!(bars.len(), 3);
++      for (bar, wanted) in bars.iter().flatten().zip(wanted.iter().flatten()) {
++         assert!((bar - wanted).abs() < 0.01, "{bars:?}");
++      }
++      assert!((end - 12.0).abs() < 0.01, "{end}");
++   }
++   assert_eq!(
++      seen,
++      [[YELLOW, MUTED], [RED, MUTED], [MUTED, MUTED], [
++         GREEN, MUTED
++      ]]
++      .map(|two| two.map(Some).to_vec())
++   );
++});
++
+ scenario!(a_clock_that_runs_ahead_is_told_apart, |app| {
+    if !desktop(app) {
+       return;
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 18f61ae3..21dddcf9 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -318,6 +318,7 @@ fn icon_of(glyph: &Glyph, text: &str) -> Option<gpui::Icon> {
+          uri: None,
+          radius: 0,
+          width: None,
++         margin: [0; 2],
+          tip,
+          link,
+       });
+@@ -337,19 +338,39 @@ fn icon_of(glyph: &Glyph, text: &str) -> Option<gpui::Icon> {
+       uri: picture.map(|(uri, _)| uri.into()),
+       radius: if picture.is_some_and(|(_, round)| round) { u8::MAX } else { 0 },
+       width: glyph.frames.first().and_then(|svg| width_of(svg)),
++      margin: glyph.frames.first().map_or([0; 2], |svg| margin_of(svg)),
+       tip,
+       link,
+    })
+ }
+ 
+-fn width_of(svg: &str) -> Option<u8> {
++fn attribute<'svg>(svg: &'svg str, name: &str) -> Option<&'svg str> {
+    let tag = &svg[svg.find("<svg")?..];
+    let tag = &tag[..tag.find('>')?];
+-   let (_, rest) = tag.split_once(" width=\"")?;
+-   let width = rest.split('"').next()?.parse::<u8>().ok()?;
++   let (_, rest) = tag.split_once(&format!(" {name}=\""))?;
++   rest.split('"').next()
++}
++
++fn width_of(svg: &str) -> Option<u8> {
++   let width = attribute(svg, "width")?.parse::<u8>().ok()?;
+    (1..=64).contains(&width).then_some(width)
+ }
+ 
++#[expect(clippy::cast_possible_truncation, reason = "at most 64 px")]
++fn margin_of(svg: &str) -> [i16; 2] {
++   const MOST: f32 = 64.0;
++   let style = attribute(svg, "style").unwrap_or_default();
++   ["margin-left", "margin-right"].map(|side| {
++      style
++         .split(';')
++         .filter_map(|rule| rule.split_once(':'))
++         .find(|(name, _)| name.trim() == side)
++         .and_then(|(_, px)| px.trim().strip_suffix("px")?.parse::<f32>().ok())
++         .filter(|px| px.abs() <= MOST)
++         .map_or(0, |px| (px * 10.0).round() as i16)
++   })
++}
++
+ fn discords_own(glyph: &Glyph) -> Option<&'static str> {
+    let uri = glyph.uri.as_deref()?;
+    uri.strip_prefix("res://")?.strip_prefix("ic_mana_")?;
+@@ -1442,6 +1463,26 @@ mod tests {
+       assert_eq!(width_of(r#"<svg width="9000"/>"#), None);
+    }
+ 
++   #[test]
++   fn an_svg_names_its_own_margins() {
++      let of = |style: &str| margin_of(&format!(r#"<svg width="10" style="{style}"><g/></svg>"#));
++      assert_eq!(of("margin-left:-5.2px"), [-52, 0]);
++      assert_eq!(of("margin-left: 1px; margin-right: -2.8px"), [10, -28]);
++      for none in [
++         "margin-left:-5.2",
++         "margin-left:900px",
++         "margin-left:NaNpx",
++         "color:red",
++         "",
++      ] {
++         assert_eq!(of(none), [0; 2], "{none}");
++      }
++      assert_eq!(
++         margin_of(r#"<svg><g style="margin-left:4px"/></svg>"#),
++         [0; 2]
++      );
++   }
++
+    #[test]
+    fn a_tag_is_told_from_the_text_and_icons_beside_it() {
+       let piece = |text: &str, uri: Option<&str>| {
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index bfb1e012..6627bbf4 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2374,6 +2374,7 @@ pub struct Icon {
+    /// draws it round.
+    pub radius:   u8,
+    pub width:    Option<u8>,
++   pub margin:   [i16; 2],
+    pub tip:      Option<Arc<str>>,
+    pub link:     Option<Arc<str>>,
+ }
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 9b316006..6fce84dc 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -115,7 +115,7 @@ struct Nodes {
+    text:       Option<TextFns>,
+ }
+ 
+-type InRowFn = fn(*mut c_void) -> *mut c_void;
++type InRowFn = fn(*mut c_void, f32, [f32; 2]) -> *mut c_void;
+ 
+ struct TextFns {
+    new:   NodeNewFn,
+@@ -906,7 +906,7 @@ fn message_at(symbols: &Symbols, site: usize, frame: *const u8) -> u64 {
+ fn in_a_row() -> Option<InRowFn> {
+    #[cfg(windows)]
+    if crate::inside::styles_nodes() {
+-      return Some(crate::inside::name_row);
++      return Some(crate::inside::icon_row);
+    }
+    None
+ }
+@@ -954,7 +954,7 @@ fn hold_icons(
+          // Discord makes its own nodes.
+          let mut holder = unsafe { (fns.new)() };
+          if let Some(row) = row {
+-            holder = row(holder);
++            holder = row(holder, size, margins(icons));
+          }
+          holder = push_icons(nodes, holder, size, icons);
+          if !holder.is_null() {
+@@ -976,6 +976,25 @@ fn hold_icons(
+    node
+ }
+ 
++fn margins(icons: &[Icon]) -> [f32; 2] {
++   [
++      icons
++         .first()
++         .map_or(0.0, |icon| f32::from(icon.margin[0]) / 10.0),
++      icons
++         .last()
++         .map_or(0.0, |icon| f32::from(icon.margin[1]) / 10.0),
++   ]
++}
++
++fn needs_no_space(drawn: &[RenderedAccessory]) -> bool {
++   let mut shown = drawn.iter().filter(|item| !item.draws_nothing());
++   shown
++      .next()
++      .is_some_and(|item| margins(&item.icons)[1] < 0.0 && item.tag.is_none())
++      && shown.next().is_none()
++}
++
+ fn under_tips(
+    icons: &[Icon],
+    row: Option<InRowFn>,
+@@ -1222,6 +1241,10 @@ fn append_drawn(
+ ) -> *mut c_void {
+    let in_header = matches!(spot, Spot::BeforeName | Spot::AfterName { .. });
+    let pad_icons = in_header;
++   let close = spot == Spot::BeforeName
++      && needs_no_space(&drawn)
++      && node_tips::ready()
++      && in_a_row().is_some();
+    // Where the name keeps its own gap, only text right after other text needs
+    // one. SVG leaves keep none, so icons right after any text get a space first.
+    let mut after_text = spot == (Spot::AfterName { gap: false });
+@@ -1289,6 +1312,7 @@ fn append_drawn(
+       }
+    }
+    if pad_icons
++      && !close
+       && !first
+       && (after_icons || after_text)
+       && let Some(fns) = &nodes.text
+@@ -1708,8 +1732,10 @@ mod tests {
+    fn icons_under_one_tooltip_stand_side_by_side() {
+       #[derive(Default)]
+       struct Fake {
+-         row:   bool,
+-         inner: Vec<Inner>,
++         row:    bool,
++         height: f32,
++         margin: [f32; 2],
++         inner:  Vec<Inner>,
+       }
+       enum Inner {
+          Icon(f32),
+@@ -1728,8 +1754,12 @@ mod tests {
+             std::ptr::without_provenance_mut(nodes.len())
+          })
+       }
+-      fn row(node: *mut c_void) -> *mut c_void {
+-         with(node, |fake| fake.row = true);
++      fn row(node: *mut c_void, height: f32, margin: [f32; 2]) -> *mut c_void {
++         with(node, |fake| {
++            fake.row = true;
++            fake.height = height;
++            fake.margin = margin;
++         });
+          node
+       }
+       unsafe extern "C" fn leaf(out: *mut u8, _: *const u8, _: usize, size: f32) -> *mut u8 {
+@@ -1755,6 +1785,8 @@ mod tests {
+       }
+       fn lay_out(nodes: &[Fake], node: usize, at: [f32; 2], out: &mut Vec<[f32; 2]>) -> [f32; 2] {
+          let fake = &nodes[node - ROOT];
++         let [left, right] = fake.margin;
++         let at = [at[0] + left, at[1]];
+          let mut size = [0.0_f32; 2];
+          for inner in &fake.inner {
+             let place = if fake.row {
+@@ -1764,7 +1796,12 @@ mod tests {
+             };
+             let [wide, tall] = match *inner {
+                Inner::Icon(px) => {
+-                  out.push(place);
++                  let middle = if fake.height > 0.0 {
++                     (fake.height - px) / 2.0
++                  } else {
++                     0.0
++                  };
++                  out.push([place[0], place[1] + middle]);
+                   [px, px]
+                },
+                Inner::Node(node) => lay_out(nodes, node, place, out),
+@@ -1775,7 +1812,7 @@ mod tests {
+                [size[0].max(wide), size[1] + tall]
+             };
+          }
+-         size
++         [left + size[0] + right, size[1].max(fake.height)]
+       }
+       let fns = TextFns {
+          new,
+@@ -1790,23 +1827,24 @@ mod tests {
+          svg_color:  8,
+          text:       None,
+       };
+-      let icon = |tip: &str| {
++      let icon = |tip: &str, margin: [i16; 2]| {
+          Icon {
+-            frames:   Arc::from(["bar.svg"]),
++            frames: Arc::from(["bar.svg"]),
+             frame_ms: 0,
+-            color:    None,
+-            uri:      None,
+-            radius:   0,
+-            width:    Some(10),
+-            tip:      Some(Arc::from(tip)),
+-            link:     None,
++            color: None,
++            uri: None,
++            radius: 0,
++            width: Some(10),
++            margin,
++            tip: Some(Arc::from(tip)),
++            link: None,
+          }
+       };
+       let places = |icons: &[Icon], rows: Option<InRowFn>| {
+          NODES.take();
+          let tips = Cell::new(0);
+          // SAFETY: the fake above.
+-         let header = row(unsafe { new() });
++         let header = row(unsafe { new() }, 0.0, [0.0; 2]);
+          hold_icons(
+             &nodes,
+             &fns,
+@@ -1820,21 +1858,67 @@ mod tests {
+             },
+          );
+          let mut out = Vec::new();
+-         NODES.with_borrow(|nodes| lay_out(nodes, ROOT, [0.0; 2], &mut out));
+-         (out, tips.get())
++         let [wide, _] = NODES.with_borrow(|nodes| lay_out(nodes, ROOT, [0.0; 2], &mut out));
++         (out, wide, tips.get())
+       };
+-      let bars = [icon("2 seconds"), icon("2 seconds")];
+-      let in_line = vec![[0.0, 0.0], [10.0, 0.0]];
+-      assert_eq!(places(&bars, Some(row)), (in_line.clone(), 1));
+-      assert_eq!(
+-         places(&bars, None),
+-         (in_line.clone(), 2),
+-         "a tooltip each where a holder would stack them"
++      const TOP: f32 = (ICON_SIZE - 10.0) / 2.0;
++      const NONE: [i16; 2] = [0; 2];
++      let near = |found: &[[f32; 2]], wanted: &[[f32; 2]]| {
++         found.len() == wanted.len()
++            && found
++               .iter()
++               .flatten()
++               .zip(wanted.iter().flatten())
++               .all(|(one, two)| (one - two).abs() < 0.001)
++      };
++      for (left, right) in [(0, 0), (-52, -28), (-16, -64)] {
++         let bars = [icon("2 seconds", [left, 0]), icon("2 seconds", [0, right])];
++         let [left, right] = [left, right].map(|tenths| f32::from(tenths) / 10.0);
++         let (found, wide, tips) = places(&bars, Some(row));
++         assert!(
++            near(&found, &[[left, TOP], [left + 10.0, TOP]]),
++            "{found:?}"
++         );
++         assert!((wide - (20.0 + left + right)).abs() < 0.001, "{wide}");
++         assert_eq!(tips, 1);
++
++         let (found, wide, tips) = places(&bars, None);
++         assert!(near(&found, &[[0.0, 0.0], [10.0, 0.0]]), "{found:?}");
++         assert_eq!(
++            (wide.to_bits(), tips),
++            (20.0_f32.to_bits(), 2),
++            "a tooltip each"
++         );
++      }
++      let (found, _, tips) = places(&[icon("a", NONE), icon("b", NONE)], Some(row));
++      assert!(
++         near(&found, &[[0.0, 0.0], [10.0, 0.0]]),
++         "one icon stays as it was"
++      );
++      assert_eq!(tips, 2);
++      let bars = [icon("2 seconds", NONE), icon("2 seconds", NONE)];
++      let (found, ..) = places(&bars, Some(|node, _, _| node));
++      assert!(
++         near(&found, &[[0.0, 0.0], [0.0, 10.0]]),
++         "a column stacks them"
+       );
+-      assert_eq!(places(&[icon("a"), icon("b")], Some(row)), (in_line, 2));
+-      assert_eq!(places(&bars, Some(|node| node)).0, [[0.0, 0.0], [
+-         0.0, 10.0
+-      ]]);
++
++      let shown = |icons: Vec<Icon>, text: &str| {
++         RenderedAccessory {
++            icons,
++            text: text.to_owned(),
++            ..RenderedAccessory::default()
++         }
++      };
++      let bars = || vec![icon("2 seconds", [-52, 0]), icon("2 seconds", [0, -28])];
++      let nothing = || shown(Vec::new(), "");
++      assert!(needs_no_space(&[nothing(), shown(bars(), "")]));
++      assert!(!needs_no_space(&[
++         shown(bars(), ""),
++         shown(Vec::new(), "2 s")
++      ]));
++      assert!(!needs_no_space(&[shown(vec![icon("a", NONE)], "")]));
++      assert!(!needs_no_space(&[nothing()]) && !needs_no_space(&[]));
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-desktop/src/inside.rs b/crates/runtime-desktop/src/inside.rs
+index 5a4dc158..ca72d6f8 100644
+--- a/crates/runtime-desktop/src/inside.rs
++++ b/crates/runtime-desktop/src/inside.rs
+@@ -33,6 +33,7 @@ const DISPLAY_FLEX: u8 = 1;
+ const ROW: u8 = 0;
+ const NAME_GAP: f32 = 4.0;
+ const ALIGN_CENTER: u8 = 4;
++const RIGHT: usize = 1;
+ const LEFT: usize = 3;
+ const REM: f32 = 16.0;
+ 
+@@ -100,6 +101,17 @@ pub fn name_row(row: *mut c_void) -> *mut c_void {
+    })
+ }
+ 
++pub fn icon_row(row: *mut c_void, height: f32, margin: [f32; 2]) -> *mut c_void {
++   styled(row, |style| icon_line(style, height, margin))
++}
++
++fn icon_line(style: &gpui::Style, height: f32, [left, right]: [f32; 2]) {
++   line_up(style);
++   style.length(style.at.size[1], gpui::zoomed(height));
++   style.length(style.at.margin[LEFT], gpui::zoomed(left));
++   style.length(style.at.margin[RIGHT], gpui::zoomed(right));
++}
++
+ fn line_up(style: &gpui::Style) {
+    style.set(style.at.display, DISPLAY_FLEX);
+    style.set(style.at.flex_direction, ROW);
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 07021335..ce4024a0 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -338,6 +338,7 @@ fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon
+             uri,
+             radius,
+             width: None,
++            margin: [0; 2],
+             tip: None,
+             link: None,
+          })
+diff --git a/plugins/message-latency/src/lib.rs b/plugins/message-latency/src/lib.rs
+index 61723771..aff1cef4 100644
+--- a/plugins/message-latency/src/lib.rs
++++ b/plugins/message-latency/src/lib.rs
+@@ -229,10 +229,10 @@ fn tooltip(late: Late, limit: u64, millis: bool) -> String {
+    }
+ }
+ 
+-fn square(bars: &str, x: &str, color: u32) -> Glyph {
++fn square(bars: &str, x: &str, margin: &str, color: u32) -> Glyph {
+    Glyph {
+       art:   GlyphArt::Svg(format!(
+-         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" viewBox="{x} 1.3333 13.3333 13.3333">{bars}</svg>"#
++         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" style="{margin}" viewBox="{x} 1.3333 13.3333 13.3333">{bars}</svg>"#
+       )),
+       color: Some(color),
+       uri:   None,
+@@ -243,13 +243,23 @@ fn bars([first, second]: [u32; 2]) -> Vec<Glyph> {
+    let [low, middle, high] = BARS;
+    if first == second {
+       vec![
+-         square(&format!("{low}{middle}"), "-2.1333", first),
+-         square(high, "11.2", MUTED),
++         square(
++            &format!("{low}{middle}"),
++            "-2.1333",
++            "margin-left:-1.6px",
++            first,
++         ),
++         square(high, "11.2", "margin-right:-6.4px", MUTED),
+       ]
+    } else {
+       vec![
+-         square(low, "-6.9333", first),
+-         square(&format!("{middle}{high}"), "6.4", second),
++         square(low, "-6.9333", "margin-left:-5.2px", first),
++         square(
++            &format!("{middle}{high}"),
++            "6.4",
++            "margin-right:-2.8px",
++            second,
++         ),
+       ]
+    }
+ }

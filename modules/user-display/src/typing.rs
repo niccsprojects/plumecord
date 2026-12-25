@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
-use crate::sunbird::plugin::tweaks::{Held, take};
+use crate::fields;
+use crate::host::hold;
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
+use crate::sunbird::plugin::tweaks::Held;
 
 struct Part {
     key: &'static str,
@@ -49,15 +51,7 @@ thread_local! {
 pub fn settings() -> Vec<Spec> {
     PARTS
         .iter()
-        .map(|part| Spec {
-            key: part.key.to_owned(),
-            title: part.title.to_owned(),
-            description: Some(part.description.to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: part.default,
-                holds: None,
-            }),
-        })
+        .map(|part| fields::switch(part.key, part.title, part.description, part.default))
         .collect()
 }
 
@@ -69,9 +63,7 @@ pub fn sync(on: bool) {
                     Value::Switch(wanted) => wanted,
                     _ => part.default,
                 };
-            if wanted != held.is_some() {
-                *held = wanted.then(|| take(part.tweak).ok()).flatten();
-            }
+            hold(held, wanted, part.tweak);
         }
     });
 }

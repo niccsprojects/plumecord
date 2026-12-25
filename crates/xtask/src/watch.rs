@@ -69,9 +69,7 @@ impl State {
 
     pub fn save(&self, dir: &Path) -> Result<(), XtaskError> {
         let path = dir.join(STATE);
-        let part = path.with_extension("part");
-        fs::write(&part, serde_json::to_vec_pretty(self)?)
-            .and_then(|()| fs::rename(&part, &path))
+        plumecord_import::write_atomic(&path, &serde_json::to_vec_pretty(self)?)
             .map_err(io_err(path.display().to_string()))
     }
 
@@ -241,8 +239,6 @@ fn watch(
             to: exe,
             only: Vec::new(),
             sigscan: None,
-            from_check: None,
-            to_check: None,
             out: None,
         },
         scanner,

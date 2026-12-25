@@ -301,6 +301,13 @@ scenario!(tabs_list_people_in_the_server, |app| {
     }
     app.page().pick("server");
     assert!(shown(app).contains(&"Server Owner".to_owned()));
+    let both = json!({ "id": FRIEND.to_string(), "type": 1, "user_ignored": true });
+    person(app, server, FRIEND, "Finn", &both);
+    app.menu_row(MenuTarget::Guild, "Server Info").press(server);
+    for tab in ["friends", "ignored"] {
+        app.page().pick(tab);
+        assert!(shown(app).contains(&"Finn".to_owned()), "{tab}");
+    }
     assert_eq!(app.requests(), []);
 });
 

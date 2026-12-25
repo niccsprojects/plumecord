@@ -1,4 +1,7 @@
-use crate::files::{gif_alt, is_gif, json_text};
+use crate::Hook;
+use crate::files::{gif_alt, is_gif};
+use crate::host::say_once;
+use crate::json::{items, text};
 use crate::sunbird::plugin::discord::{Interceptor, Method, Route};
 use crate::sunbird::plugin::discord_write::intercept_responses;
 use crate::sunbird::plugin::entities::{Body, Message};
@@ -6,7 +9,7 @@ use crate::sunbird::plugin::gateway::{Filter, GatewayError, Subscription};
 use crate::sunbird::plugin::json::Value;
 use crate::sunbird::plugin::log::Level;
 use crate::sunbird::plugin::rewrite::intercept;
-use crate::{Hook, once};
+use plumecord_sdk::quoted;
 use sunbird_sdk::{Api, Event};
 
 const KEY: &str = "description";
@@ -22,11 +25,7 @@ pub struct Gifs {
 }
 
 pub fn hook() -> Result<Gifs, GatewayError> {
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
+    let all = Filter::default();
     let events = [Event::MessageCreate, Event::MessageUpdate]
         .into_iter()
         .map(|event| intercept(Hook::Gif.into(), event.name(), all))
@@ -71,17 +70,6 @@ pub fn describe(message: &Message) {
     }
 }
 
-fn items(value: &Value, key: &str) -> Vec<Value> {
-    value.get(key).map_or_default(|list| list.items())
-}
-
-fn text(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(|text| text.text())
-        .filter(|text| !text.is_empty())
-}
-
 fn describe_in(message: &Value) {
     for file in items(message, "attachments") {
         let name = text(&file, "filename").unwrap_or_default();
@@ -109,9 +97,9 @@ fn set(media: &Value, from: &str) {
     let Some(description) = gif_alt(from) else {
         return;
     };
-    if media.set(KEY, &json_text(&description)) {
-        once(Level::Info, "gif descriptions: described a GIF");
+    if media.set(KEY, &quoted(&description)) {
+        say_once(Level::Info, "gif descriptions: described a GIF");
     } else {
-        once(Level::Warn, "gif descriptions: refused, a GIF is read-only");
+        say_once(Level::Warn, "gif descriptions: refused, a GIF is read-only");
     }
 }

@@ -1,3 +1,5 @@
+use plumecord_sdk::quoted;
+
 pub const TEXT_CAP: usize = 1 << 20;
 pub const TOO_LARGE: &str = "This file is larger than 1 MB";
 pub const NOT_TEXT: &str = "This file is not text";
@@ -79,16 +81,6 @@ pub fn is_text(name: &str, content_type: Option<&str>) -> bool {
         })
 }
 
-#[must_use]
-pub fn is_discords(url: &str) -> bool {
-    [
-        "https://cdn.discordapp.com/",
-        "https://media.discordapp.net/",
-    ]
-    .iter()
-    .any(|host| url.starts_with(host))
-}
-
 pub fn text_of(bytes: Vec<u8>) -> Result<String, &'static str> {
     if bytes.len() > TEXT_CAP {
         return Err(TOO_LARGE);
@@ -117,19 +109,6 @@ impl Contact {
             Some(tag) => format!("{}#{tag}", self.username),
         }
     }
-}
-
-fn quoted(text: &str) -> String {
-    let mut out = String::from("\"");
-    for letter in text.chars() {
-        match letter {
-            '"' | '\\' => out.extend(['\\', letter]),
-            letter if letter.is_control() => out.push(' '),
-            letter => out.push(letter),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[must_use]

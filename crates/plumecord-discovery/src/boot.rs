@@ -120,14 +120,8 @@ impl LastStart {
     }
 
     pub fn save(&self, home: &Path) -> io::Result<()> {
-        let path = home.join(LAST_START);
-        let tmp = home.join(format!("{LAST_START}.{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        std::fs::write(&tmp, bytes)
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
-            })
+        crate::write_atomic(&home.join(LAST_START), &bytes)
     }
 
     pub fn update(&self, home: &Path) -> io::Result<()> {

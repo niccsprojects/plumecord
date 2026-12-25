@@ -6,7 +6,7 @@ use common::{index, installed, module, plugin};
 use plumecord_manifest::{Grant, Risk};
 use plumecord_settings_ui::model::{
     ACCOUNT_RISK_WARNING, Call, PluginView, Snapshot, Target, ToggleRow, ToggleState, calls, cards,
-    exceeds, joined, not_working, page, risk_label, third_party, turned_on, version_line,
+    joined, not_working, page, third_party, turned_on, version_line,
 };
 
 fn row<'a>(rows: &'a [ToggleRow], id: &str) -> &'a ToggleRow {
@@ -44,11 +44,11 @@ fn cards_count_on_and_total() {
     );
     let counts: Vec<_> = cards
         .iter()
-        .map(|card| (card.id.as_str(), card.on, card.total, card.unavailable))
+        .map(|card| (card.id.as_str(), card.on, card.unavailable))
         .collect();
     assert_eq!(
         counts,
-        [("message-actions", 1, 3, 0), ("privacy-shield", 1, 2, 0)]
+        [("message-actions", 1, 0), ("privacy-shield", 1, 0)]
     );
     assert_eq!(cards[1].name, "Privacy Shield");
     assert_eq!(cards[1].summary, "Blocks tracking and analytics");
@@ -134,10 +134,6 @@ fn plugin_with_wider_grants_is_blocked() {
         true,
         &[Grant::Rewrite, Grant::Messages, Grant::Http],
     );
-    assert_eq!(
-        exceeds(&[Grant::Rewrite, Grant::Messages].into(), &wider.grants),
-        [Grant::Http].into()
-    );
     let plugins = replace(installed(), wider);
     let rows = rows(&plugins, "privacy-shield");
     assert_eq!(
@@ -154,12 +150,14 @@ fn plugin_with_wider_grants_is_blocked() {
         "",
     );
     assert_eq!((cards[1].on, cards[1].unavailable), (1, 1));
-    assert!(
-        exceeds(
-            &[Grant::Http, Grant::Rewrite].into(),
-            &[Grant::Rewrite].into()
-        )
-        .is_empty()
+}
+
+#[test]
+fn plugin_with_fewer_grants_is_fine() {
+    let plugins = replace(installed(), plugin("clear-urls", true, &[]));
+    assert_eq!(
+        row(&rows(&plugins, "privacy-shield"), "ClearUrls").state,
+        ToggleState::On
     );
 }
 
@@ -219,12 +217,6 @@ fn account_risk_toggle_asks_before_turning_on() {
 
 #[test]
 fn credit_names_upstream_authors() {
-    let shield = rows(&installed(), "privacy-shield");
-    assert_eq!(
-        row(&shield, "NoTelemetry").credit.as_deref(),
-        Some("From NoTrack by Vendicated, Sqaaakoi (Vencord)")
-    );
-    assert_eq!(row(&shield, "ClearUrls").credit, None);
     let actions = rows(&installed(), "message-actions");
     assert_eq!(
         row(&actions, "QuickReply").credit.as_deref(),

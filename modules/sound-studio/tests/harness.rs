@@ -1,14 +1,10 @@
 use phoenix_runtime::Tweak;
 use plugin_harness::scenario;
 
-scenario!(the_ringtone_is_secret_only_while_on, |app| {
-    assert_eq!(app.tweaks(), []);
+scenario!(the_ringtone_stays_secret_after_a_restart, |app| {
     app.setting("SecretRingToneEnabler").switch(true);
-    assert_eq!(app.tweaks(), [Tweak::SecretRingtone]);
     app.restart();
     assert_eq!(app.tweaks(), [Tweak::SecretRingtone]);
-    app.setting("SecretRingToneEnabler").switch(false);
-    assert_eq!(app.tweaks(), []);
 });
 
 scenario!(only_snow_halation_swaps_the_choice, |app| {

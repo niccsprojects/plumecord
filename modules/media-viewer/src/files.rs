@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use plumecord_sdk::percent_decoded;
+
 pub const ZIP_CAP: usize = 50 << 20;
 pub const ENTRIES: usize = 1_000;
 pub const OPENED_CAP: usize = 10 << 20;
@@ -338,21 +340,6 @@ pub fn opening(text: &str) -> (&str, bool) {
     (&text[..end], end == text.len())
 }
 
-fn decoded(text: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut bytes = text.bytes();
-    while let Some(byte) = bytes.next() {
-        out.push(if byte == b'%' {
-            let digit = |byte: Option<u8>| char::from(byte?).to_digit(16);
-            let (high, low) = (digit(bytes.next())?, digit(bytes.next())?);
-            u8::try_from(high * 16 + low).ok()?
-        } else {
-            byte
-        });
-    }
-    String::from_utf8(out).ok()
-}
-
 #[must_use]
 pub fn is_zip(name: &str, content_type: Option<&str>) -> bool {
     name.rsplit_once('.')
@@ -372,32 +359,8 @@ pub fn is_gif(name: &str, content_type: Option<&str>) -> bool {
 }
 
 #[must_use]
-pub fn is_discords(url: &str) -> bool {
-    [
-        "https://cdn.discordapp.com/",
-        "https://media.discordapp.net/",
-    ]
-    .iter()
-    .any(|host| url.starts_with(host))
-}
-
-#[must_use]
 pub fn title(name: &str) -> String {
     shown_name(name).1
-}
-
-#[must_use]
-pub fn json_text(text: &str) -> String {
-    let mut out = String::from("\"");
-    for letter in text.chars() {
-        match letter {
-            '"' | '\\' => out.extend(['\\', letter]),
-            letter if letter.is_control() => out.push(' '),
-            letter => out.push(letter),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[must_use]
@@ -405,7 +368,7 @@ pub fn gif_alt(from: &str) -> Option<String> {
     const WORDS: usize = 20;
     const LETTERS: usize = 300;
     let path = from.split(['?', '#']).next()?;
-    let name = decoded(path.rsplit('/').next()?)?;
+    let name = percent_decoded(path.rsplit('/').next()?)?;
     let stem = name
         .rsplit_once('.')
         .filter(|(_, extension)| extension.eq_ignore_ascii_case("gif"))

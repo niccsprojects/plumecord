@@ -14,13 +14,13 @@ use plumecord_update::{
 };
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::compat;
 use crate::dist::{self, discord_builds};
 use crate::locators::compare::{self, CompareArgs};
+use crate::locators::{self, parse_rows};
 use crate::publish::{INSTALL, bundle, page, repo_name, run_gh, upload};
-use crate::sunbird::{git, io_err, root, with_patched_at};
+use crate::sunbird::{git, io_err, root};
 use crate::watch::{self, WatchArgs};
 use crate::{DistArgs, XtaskError, parse_discord_build};
 
@@ -45,11 +45,6 @@ const BODY_CAP: usize = 60_000;
 
 #[derive(Debug, Subcommand)]
 pub enum DiscordCmd {
-    #[command(about = "Print Discord's latest Phoenix build per channel from its public manifest")]
-    Latest {
-        #[arg(long, value_delimiter = ',', value_parser = parse_channel, default_value = "stable,ptb,canary")]
-        channel: Vec<DiscordChannel>,
-    },
     #[command(
         about = "Download Discord's latest package of a channel, check its hash and extract only its exe"
     )]
@@ -92,8 +87,6 @@ pub struct StageArgs {
     pub channel: Vec<DiscordChannel>,
     #[arg(long, help = "Work directory, defaults to target/discord-pipeline")]
     pub out: Option<PathBuf>,
-    #[arg(long, default_value = CHANNEL_URL, help = "Release channel holding the published release")]
-    pub channel_url: String,
     #[arg(long, help = "Scan and decide only, build nothing")]
     pub dry_run: bool,
 }
@@ -112,17 +105,6 @@ pub struct PublishArgs {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Subcommand)]
-pub enum DiscordBuildsCmd {
-    #[command(about = "Add a Discord build to a discord-builds.json list, once")]
-    Add {
-        #[arg(value_parser = parse_discord_build, value_name = "CHANNEL=VERSION")]
-        build: (DiscordChannel, Version),
-        #[arg(long, default_value = DISCORD_BUILDS)]
-        file: PathBuf,
-    },
-}
-
 pub fn parse_channel(value: &str) -> Result<DiscordChannel, String> {
     CHANNELS
         .into_iter()
@@ -130,7 +112,7 @@ pub fn parse_channel(value: &str) -> Result<DiscordChannel, String> {
         .ok_or_else(|| "expected stable, ptb or canary".to_owned())
 }
 
-fn fail(message: impl Into<String>) -> XtaskError {
+pub(crate) fn fail(message: impl Into<String>) -> XtaskError {
     XtaskError::Discord(message.into())
 }
 
@@ -277,29 +259,6 @@ pub fn latest(channel: DiscordChannel) -> Result<Latest, XtaskError> {
     parse_latest(channel, &get(&url, MANIFEST_CAP, false)?).map_err(fail)
 }
 
-fn sha256_file(path: &Path) -> Result<Sha256Hex, XtaskError> {
-    let mut file = File::open(path).map_err(io_err(path.display().to_string()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(io_err(path.display().to_string()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let hex = hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        });
-    Sha256Hex::try_from(hex).map_err(|err| fail(err.to_string()))
-}
-
 pub fn extract_exe(
     archive: impl Read,
     name: &str,
@@ -356,7 +315,8 @@ pub fn fetch(latest: &Latest, out: &Path) -> Result<PathBuf, XtaskError> {
                 latest.url
             )));
         }
-        let got = sha256_file(&package)?;
+        let got =
+            Sha256Hex::of(&fs::read(&package).map_err(io_err(package.display().to_string()))?);
         if got != latest.sha256 {
             return Err(fail(format!(
                 "{} has the SHA-256 {got}, Discord's manifest gives {}",
@@ -411,64 +371,33 @@ pub fn parse_critical(source: &str) -> Vec<String> {
         })
 }
 
-fn named<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
-    let tail = rest.strip_prefix(name)?;
-    let pad = 21usize.saturating_sub(name.chars().count()).max(1);
-    let cut = tail
-        .char_indices()
-        .nth(pad)
-        .map_or(tail.len(), |(at, _)| at);
-    tail[..cut]
-        .bytes()
-        .all(|byte| byte == b' ')
-        .then(|| &tail[cut..])
-}
-
 #[must_use]
 pub fn parse_check(output: &str, critical: &[String]) -> Scan {
-    let rows: Vec<(bool, &str)> = output
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("ok    ")
-                .map(|rest| (true, rest))
-                .or_else(|| line.strip_prefix("MISS  ").map(|rest| (false, rest)))
+    let mut feature: Vec<Row> = parse_rows(output)
+        .into_iter()
+        .map(|row| Row {
+            name: row.name,
+            ok: row.ok,
+            detail: row.detail,
         })
         .collect();
-    let critical_rows = critical
+    let critical = critical
         .iter()
         .map(|name| {
-            rows.iter()
-                .find_map(|&(ok, rest)| named(rest, name).map(|detail| (ok, detail)))
+            feature
+                .iter()
+                .position(|row| row.name == *name)
                 .map_or_else(
                     || Row {
                         name: name.clone(),
                         ok: false,
                         detail: "not reported by sigscan".to_owned(),
                     },
-                    |(ok, detail)| Row {
-                        name: name.clone(),
-                        ok,
-                        detail: detail.trim().to_owned(),
-                    },
+                    |at| feature.remove(at),
                 )
         })
         .collect();
-    let feature = rows
-        .iter()
-        .filter(|(_, rest)| critical.iter().all(|name| named(rest, name).is_none()))
-        .map(|&(ok, rest)| {
-            let (name, detail) = rest.split_once("  ").unwrap_or((rest, ""));
-            Row {
-                name: name.trim().to_owned(),
-                ok,
-                detail: detail.trim().to_owned(),
-            }
-        })
-        .collect();
-    Scan {
-        critical: critical_rows,
-        feature,
-    }
+    Scan { critical, feature }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -480,11 +409,11 @@ pub enum Verdict {
 }
 
 #[must_use]
-pub fn verdict(listed: bool, scan: Option<&Scan>) -> Verdict {
-    match scan {
-        _ if listed => Verdict::Skip,
-        Some(scan) if scan.passes() => Verdict::Publish,
-        _ => Verdict::Block,
+pub fn verdict(scan: &Scan) -> Verdict {
+    if scan.passes() {
+        Verdict::Publish
+    } else {
+        Verdict::Block
     }
 }
 
@@ -508,15 +437,6 @@ pub fn entries(builds: &DiscordBuilds) -> Vec<(DiscordChannel, Version)> {
 #[must_use]
 pub fn listed(builds: &DiscordBuilds, channel: DiscordChannel, version: &Version) -> bool {
     entries(builds).contains(&(channel, version.clone()))
-}
-
-#[must_use]
-pub fn add_build(
-    builds: &DiscordBuilds,
-    build: (DiscordChannel, Version),
-) -> Option<DiscordBuilds> {
-    (!listed(builds, build.0, &build.1))
-        .then(|| discord_builds(entries(builds).into_iter().chain([build])))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -670,9 +590,7 @@ pub struct Sigscan {
 }
 
 pub fn build_sigscan() -> Result<Sigscan, XtaskError> {
-    let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
-    let target = root.join("target/sunbird");
-    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
+    let (exe, critical) = locators::sigscan(|tree| {
         let supported = tree.join("crates/sigs/src/supported.rs");
         let source =
             fs::read_to_string(&supported).map_err(io_err(supported.display().to_string()))?;
@@ -683,14 +601,9 @@ pub fn build_sigscan() -> Result<Sigscan, XtaskError> {
                 supported.display()
             )));
         }
-        dist::cargo(tree, &target, &["-p", "sigscan"])?;
-        Ok(Sigscan {
-            exe: target
-                .join("release")
-                .join(format!("sigscan{}", std::env::consts::EXE_SUFFIX)),
-            critical,
-        })
-    })
+        Ok(critical)
+    })?;
+    Ok(Sigscan { exe, critical })
 }
 
 impl Sigscan {
@@ -854,7 +767,7 @@ pub fn stage(args: &StageArgs) -> Result<(), XtaskError> {
     for stale in [PLAN, REPORT] {
         let _ = fs::remove_file(out.join(stale));
     }
-    let current = current_release(&args.channel_url)?;
+    let current = current_release(CHANNEL_URL)?;
     println!(
         "Published release {} (serial {}) supports {} Discord builds",
         current.version,
@@ -926,7 +839,7 @@ fn try_compat(
     fresh: &[(Latest, PathBuf)],
 ) -> Result<Option<Next>, XtaskError> {
     let dir = work.join("published");
-    download_release(&args.channel_url, &dir)?;
+    download_release(CHANNEL_URL, &dir)?;
     let published = compat::read_published(&dir, &TrustStore::pinned())?;
     let builds: Vec<compat::Build> = fresh
         .iter()
@@ -1016,7 +929,7 @@ fn check_and_build(
     for (latest, exe) in fresh {
         let (scan, raw) = sigscan.scan(&exe)?;
         checked.push(Checked {
-            verdict: verdict(false, Some(&scan)),
+            verdict: verdict(&scan),
             latest,
             scan: Some(scan),
             raw,
@@ -1183,19 +1096,6 @@ pub fn publish(args: &PublishArgs) -> Result<(), XtaskError> {
 
 pub fn run(command: &DiscordCmd) -> Result<(), XtaskError> {
     match command {
-        DiscordCmd::Latest { channel } => {
-            for &channel in channel {
-                let latest = latest(channel)?;
-                println!(
-                    "{} {} {} {}",
-                    channel.name(),
-                    latest.version,
-                    latest.sha256,
-                    latest.url
-                );
-            }
-            Ok(())
-        }
         DiscordCmd::Fetch { build, out } => {
             let latest = latest(build.0)?;
             if latest.version != build.1 {
@@ -1210,7 +1110,7 @@ pub fn run(command: &DiscordCmd) -> Result<(), XtaskError> {
         }
         DiscordCmd::Scan { exe, report } => {
             let (scan, _) = build_sigscan()?.scan(exe)?;
-            let verdict = verdict(false, Some(&scan));
+            let verdict = verdict(&scan);
             let text = section(&exe.display().to_string(), verdict, Some(&scan), None);
             print!("{text}");
             if let Some(path) = report {
@@ -1226,28 +1126,6 @@ pub fn run(command: &DiscordCmd) -> Result<(), XtaskError> {
         DiscordCmd::Stage(args) => stage(args),
         DiscordCmd::Publish(args) => publish(args),
     }
-}
-
-pub fn run_builds(command: &DiscordBuildsCmd) -> Result<(), XtaskError> {
-    let DiscordBuildsCmd::Add { build, file } = command;
-    let builds = match fs::read(file) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => DiscordBuilds::default(),
-        Err(err) => return Err(io_err(file.display().to_string())(err)),
-    };
-    let (channel, version) = build;
-    match add_build(&builds, build.clone()) {
-        Some(next) => {
-            fs::write(file, next.to_json()).map_err(io_err(file.display().to_string()))?;
-            println!(
-                "Added Discord {} {version} to {}",
-                channel.name(),
-                file.display()
-            );
-        }
-        None => println!("Discord {} {version} is already listed", channel.name()),
-    }
-    Ok(())
 }
 
 #[cfg(test)]

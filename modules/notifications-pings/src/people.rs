@@ -1,16 +1,16 @@
 use std::collections::HashMap;
 
+use crate::fields::text_of;
 use crate::rules::{Replies, listed, mark, retyped};
 use crate::sunbird::plugin::host::current_user;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
-use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
     Action, Choice, MenuAction, MenuTarget, add_menu_action, choose, toast,
 };
-use crate::{FromJson as _, Hook, ToJson as _, gone, incoming};
+use crate::{FromJson as _, Hook, ToJson as _, fields, incoming, rows};
 
 const SILENCED: &str = "mutedUserIds";
 pub const SHOW_SILENCED: &str = "showSilenced";
@@ -23,13 +23,6 @@ const MOST_NAMES: usize = 200;
 const NAMES: &str = "SELECT k, coalesce(json_extract(CAST(v AS TEXT), '$.global_name'), \
     json_extract(CAST(v AS TEXT), '$.username')) FROM users \
     WHERE k IN (SELECT printf('%020d', value) FROM json_each(?))";
-
-fn typed(key: &str) -> String {
-    match setting(key) {
-        Value::Text(text) => text,
-        _ => String::new(),
-    }
-}
 
 fn marked(key: &str) -> String {
     storage::get(&format!("{MARKED}{key}"))
@@ -49,11 +42,11 @@ fn keep(key: &str, marked: &str) -> bool {
 }
 
 fn list(key: &str) -> Vec<u64> {
-    listed(&typed(key), &marked(key))
+    listed(&text_of(key), &marked(key))
 }
 
 fn put(key: &str, id: u64, on: bool) {
-    if !keep(key, &mark(&typed(key), &marked(key), id, on)) {
+    if !keep(key, &mark(&text_of(key), &marked(key), id, on)) {
         toast("Couldn't save that");
     }
     incoming::learn_rules();
@@ -65,7 +58,7 @@ pub fn silenced() -> Vec<u64> {
 
 pub fn replies() -> Replies {
     Replies {
-        always: gone::switch(ALWAYS),
+        always: fields::is_on(ALWAYS),
         allowed: list(ALLOWED),
         refused: list(REFUSED),
     }
@@ -77,65 +70,50 @@ pub fn changed(key: &str) {
     }
 }
 
-fn text(key: &str, title: &str, description: &str) -> Spec {
-    Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Text(String::new()),
-    }
-}
-
 pub fn settings() -> Vec<Spec> {
     vec![
-        text(
+        fields::text(
             SILENCED,
             "User IDs to silence",
             "Separated by commas. You can also right click a person",
+            "",
         ),
-        Spec {
-            key: SHOW_SILENCED.to_owned(),
-            title: "People you silenced".to_owned(),
-            description: Some("Shows their names. Press one to hear their pings again".to_owned()),
-            kind: Kind::Button(None),
-        },
-        Spec {
-            key: ALWAYS.to_owned(),
-            title: "Ping me for every reply".to_owned(),
-            description: Some("Also when the other person turned the ping off".to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: false,
-                holds: None,
-            }),
-        },
-        text(
+        fields::button(
+            SHOW_SILENCED,
+            "People you silenced",
+            "Shows their names. Press one to hear their pings again",
+        ),
+        fields::switch(
+            ALWAYS,
+            "Ping me for every reply",
+            "Also when the other person turned the ping off",
+            false,
+        ),
+        fields::text(
             ALLOWED,
             "Always ping me for replies from",
             "User IDs, separated by commas. You can also right click a person",
+            "",
         ),
-        text(
+        fields::text(
             REFUSED,
             "Never ping me for replies from",
             "User IDs, separated by commas. This one wins over the two above",
+            "",
         ),
     ]
 }
 
 fn row(label: &str, icon: &str, conditional: bool, children: &[&str]) -> MenuAction {
     MenuAction {
-        row: choice(label, Some(icon)),
-        priority: 0,
         conditional,
-        children: children.iter().map(|label| choice(label, None)).collect(),
+        children: children.iter().map(|label| choice(label)).collect(),
+        ..rows::row(label, Some(icon))
     }
 }
 
-fn choice(label: &str, icon: Option<&str>) -> Choice {
-    Choice {
-        label: label.to_owned(),
-        icon: icon.map(|icon| Icon::Mana(icon.to_owned())),
-        danger: false,
-    }
+fn choice(label: &str) -> Choice {
+    rows::row(label, None).row
 }
 
 fn offer(rows: &[(Hook, MenuAction)]) -> Vec<Action> {
@@ -205,7 +183,7 @@ pub fn row_children(person: u64) -> Vec<Choice> {
         rules.refused.contains(&person),
     )
     .iter()
-    .map(|label| choice(label, None))
+    .map(|label| choice(label))
     .collect()
 }
 
@@ -259,7 +237,7 @@ pub async fn show_silenced() {
         .iter()
         .map(|person| {
             let name = names.get(person).cloned();
-            choice(&name.unwrap_or_else(|| person.to_string()), None)
+            choice(&name.unwrap_or_else(|| person.to_string()))
         })
         .collect();
     let picked = choose(Some("People you silenced".to_owned()), None, rows).await;

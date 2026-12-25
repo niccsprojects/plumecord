@@ -33,6 +33,9 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 plumecord_sdk::relationships!(crate::sunbird::plugin);
 plumecord_sdk::group_chats!(crate::sunbird::plugin);
 plumecord_sdk::times!(crate::sunbird::plugin);
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::rows!(crate::sunbird::plugin);
 
 #[expect(
     dead_code,
@@ -219,7 +222,7 @@ module! {
             } else if tag == Hook::Names {
                 titles::told(payload);
             } else if tag == Hook::Roles {
-                lost_roles::changed(payload, gone::switch(gone::STICKY)).await;
+                lost_roles::changed(payload, fields::is_on(gone::STICKY)).await;
             } else if gone::told(tag, payload) {
                 watch();
             }

@@ -217,13 +217,14 @@ fn plugin_name(toggle: &Toggle) -> Option<&str> {
     }
 }
 
-fn exclusion_key(name: &str) -> impl Iterator<Item = u8> + '_ {
+pub fn exclusion_key(name: &str) -> impl Iterator<Item = u8> + '_ {
     name.bytes()
         .filter(u8::is_ascii_alphanumeric)
         .map(|byte| byte.to_ascii_lowercase())
 }
 
-fn is_excluded(name: &str) -> bool {
+#[must_use]
+pub fn is_excluded(name: &str) -> bool {
     EXCLUDED
         .iter()
         .any(|excluded| exclusion_key(excluded).eq(exclusion_key(name)))

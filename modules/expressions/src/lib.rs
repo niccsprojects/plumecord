@@ -15,6 +15,9 @@ use reactors::Watch;
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
     Faces,
@@ -88,7 +91,7 @@ module! {
 
         async fn setting_changed(key: String, _value: Value) {
             host::report(&sync());
-            if reactors::limit() || reactors::is_clickable(&key) {
+            if reactors::limit() || key == reactors::CLICKABLE {
                 redraw(None);
             }
         }

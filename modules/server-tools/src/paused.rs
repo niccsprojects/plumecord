@@ -50,12 +50,7 @@ pub fn hooks() -> Result<Hooks, String> {
         1,
     )
     .map_err(|_| NO_TOOLTIP.to_owned())?;
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
-    let update = subscribe(Hook::PausedUpdate.into(), "GUILD_UPDATE", all)
+    let update = subscribe(Hook::PausedUpdate.into(), "GUILD_UPDATE", Filter::default())
         .inspect_err(|err| {
             write(
                 Level::Warn,

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -11,7 +12,7 @@ use serde::Serialize;
 use super::binary::{Binary, parallel};
 use super::body::{Body, Step, align, likeness};
 use super::rank::{self, Anchors};
-use super::{Row, join, load, parse_rows};
+use super::{Row, inputs};
 use crate::XtaskError;
 use crate::sunbird::{io_err, root};
 
@@ -44,10 +45,6 @@ pub struct CompareArgs {
         help = "An already built sigscan, instead of building one from the patched tree"
     )]
     pub sigscan: Option<PathBuf>,
-    #[arg(long, help = "Saved `sigscan check` output of the old exe")]
-    pub from_check: Option<PathBuf>,
-    #[arg(long, help = "Saved `sigscan check` output of the new exe")]
-    pub to_check: Option<PathBuf>,
     #[arg(
         long,
         help = "Report directory, defaults to target/discord-compare in the repository root"
@@ -430,7 +427,7 @@ fn values(
             (Some(Value::Word(from)), Some(Value::Word(to))) if from != to => {
                 out.push(shape(format!("{to} instead of {from}")));
             }
-            (Some(from), Some(to)) if kind(from) != kind(to) => {
+            (Some(from), Some(to)) if discriminant(from) != discriminant(to) => {
                 out.push(shape(format!("{} instead of {}", show(to), show(from))));
             }
             (Some(Value::Word(word)), None) if word != "Some" && word != "None" => {
@@ -757,14 +754,6 @@ fn places(values: &BTreeMap<String, Value>) -> BTreeMap<&str, usize> {
     out
 }
 
-const fn kind(value: &Value) -> u8 {
-    match value {
-        Value::Code(_) => 0,
-        Value::Number(_) => 1,
-        Value::Word(_) => 2,
-    }
-}
-
 fn show(value: &Value) -> String {
     match value {
         Value::Code(at) | Value::Number(at) => format!("{at:#x}"),
@@ -958,18 +947,6 @@ pub fn markdown(report: &Report) -> String {
     out
 }
 
-fn saved(path: &Path) -> Result<Vec<Row>, XtaskError> {
-    let text = fs::read_to_string(path).map_err(io_err(path.display().to_string()))?;
-    let rows = parse_rows(&text);
-    if rows.is_empty() {
-        return Err(XtaskError::Discord(format!(
-            "{} holds no `sigscan check` output",
-            path.display()
-        )));
-    }
-    Ok(rows)
-}
-
 fn told(sigscan: &Path, what: &str) -> Result<String, XtaskError> {
     let output = Command::new(sigscan)
         .arg(what)
@@ -994,7 +971,7 @@ impl Scanner {
     pub fn new(built: Option<&Path>) -> Result<Self, XtaskError> {
         let exe = match built {
             Some(exe) => exe.to_path_buf(),
-            None => super::sigscan()?.0,
+            None => super::sigscan(|_| Ok(()))?.0,
         };
         Ok(Self {
             critical: told(&exe, "critical")?.lines().map(str::to_owned).collect(),
@@ -1006,26 +983,8 @@ impl Scanner {
 
 pub fn measure(args: &CompareArgs, scanner: &Scanner) -> Result<Report, XtaskError> {
     let clock = Instant::now();
-    let rows = |exe: &Path, check: Option<&Path>| {
-        check.map_or_else(|| super::check(&scanner.exe, exe), saved)
-    };
-    let (old_rows, new_rows, old, new) = std::thread::scope(|scope| {
-        let old_rows = scope.spawn(|| rows(&args.from, args.from_check.as_deref()));
-        let new_rows = scope.spawn(|| rows(&args.to, args.to_check.as_deref()));
-        let old = scope.spawn(|| load(&args.from));
-        let new = load(&args.to);
-        (join(old_rows), join(new_rows), join(old), new)
-    });
-    let (mut old_rows, new_rows, old, new) = (old_rows?, new_rows?, old?, new?);
-    if let Some(unknown) = args
-        .only
-        .iter()
-        .find(|only| old_rows.iter().all(|row| &row.name != *only))
-    {
-        return Err(XtaskError::Discord(format!(
-            "sigscan reports no locator named {unknown}"
-        )));
-    }
+    let (mut old_rows, new_rows, old, new) =
+        inputs(&scanner.exe, &args.from, &args.to, &args.only)?;
     old_rows.retain(|row| args.only.is_empty() || args.only.contains(&row.name));
     let locators = compare(&old, &new, &old_rows, &new_rows, &scanner.fixed);
     let mut counts = BTreeMap::<String, usize>::new();
@@ -1078,6 +1037,7 @@ pub fn run(args: &CompareArgs) -> Result<(), XtaskError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::parse_rows;
     use super::super::tests::pe;
     use super::*;
 

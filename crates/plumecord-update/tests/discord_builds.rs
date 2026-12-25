@@ -1,9 +1,8 @@
 mod common;
 
-use common::{Signer, bytes, hash, manifest, signed, state, store};
+use common::{Signer, hash, manifest, signed, state, store};
 use plumecord_update::{
     Channel, DISCORD_BUILDS, Decision, DiscordBuilds, InstallState, UpdateError, decide,
-    verify_manifest,
 };
 use semver::Version;
 use serde_json::json;

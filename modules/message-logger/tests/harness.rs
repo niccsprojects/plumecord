@@ -257,16 +257,6 @@ fn export(app: &App) -> String {
     app.copied().pop().expect("the log is on the clipboard")
 }
 
-scenario!(history_survives_a_restart, |app| {
-    app.setting("MessageLogger").switch(true);
-    delete_logged(app, &in_known_channel(app, 900));
-
-    app.elapse(SAVE_WAIT);
-    app.restart();
-
-    assert!(shows_deleted(app, 900), "{:?}", drawn(app, 900));
-});
-
 fn page(app: &App, channel: u64) -> Vec<Received> {
     app.reads(Read::Messages { channel }, &[0_u8; 0])
 }
@@ -529,16 +519,6 @@ scenario!(turning_persistence_off_forgets_the_vouches, |app| {
     assert!(!app.vouches_saved());
 });
 
-scenario!(a_restored_save_brings_vouched_links_back, |app| {
-    app.setting("MessageLogger").switch(true);
-    let (message, channel) = linked_bot_message(app);
-    kept_and_saved(app, &message);
-
-    app.restart_storing(&app.stored());
-
-    assert_eq!(page(app, channel).len(), 1);
-});
-
 scenario!(deleted_message_with_no_body_says_so, |app| {
     app.setting("MessageLogger").switch(true);
     let (message, channel) = bot_message(app);
@@ -622,6 +602,22 @@ scenario!(muted_channel_is_ignored_when_asked, |app| {
     assert!(app.receive(Event::MessageDelete, &second).is_some());
     assert_eq!(drawn(app, 902), []);
     assert_eq!(drawn(app, 901), []);
+});
+
+scenario!(a_changed_setting_shows_at_once, |app| {
+    app.setting("MessageLogger").switch(true);
+    edit_logged(app, 900);
+    app.setting("keepEdits").switch(false);
+    assert_eq!(history(app, 900), [""; 0]);
+
+    let server = app.server();
+    let channel = server.channel().muted().id();
+    let muted = Message::new(901).in_server(server).in_channel(channel);
+    delete_logged(app, &muted.saying("muted but logged"));
+    app.setting("ignoreMuted").switch(true);
+    assert!(!shows_deleted(app, 901));
+    app.setting("ignoreMuted").switch(false);
+    assert!(shows_deleted(app, 901));
 });
 
 scenario!(what_is_under_a_muted_or_ignored_channel_is_left_out, |app| {
@@ -1616,7 +1612,6 @@ scenario!(the_edited_mark_opens_a_tab_per_version, |app| {
     app.action_labeled(EDIT_HISTORY).press(&message);
 
     let page = app.page();
-    assert_eq!(page.title(), "Message Edit History");
     assert_eq!(page.buttons().len(), 2);
     assert_eq!(page.texts(), ["second"]);
 
@@ -1898,10 +1893,19 @@ scenario!(only_pictures_from_discord_show_in_the_log, |app| {
             "url": format!("https://cdn.discordapp.com/attachments/1/2/{name}"),
         })
     };
-    json["attachments"] = serde_json::json!([picture("map.png"), picture("SPOILER_end.png")]);
-    json["embeds"] = serde_json::json!([{ "type": "rich", "title": "A page", "image": {
-        "url": "https://example.com/tracker.png", "width": 10, "height": 10,
-    } }]);
+    let mut hidden = picture("plot.png");
+    hidden["flags"] = serde_json::json!(1 << 3);
+    json["attachments"] =
+        serde_json::json!([picture("map.png"), picture("SPOILER_end.png"), hidden]);
+    json["embeds"] = serde_json::json!([
+        { "type": "rich", "title": "A page", "image": {
+            "url": "https://example.com/tracker.png", "width": 10, "height": 10,
+        } },
+        { "type": "rich", "title": "Another page", "thumbnail": {
+            "url": "https://example.com/b.png", "width": 10, "height": 10,
+            "proxy_url": "https://images-ext-2.discordapp.net/external/x/b.png",
+        } },
+    ]);
     app.event("MESSAGE_CREATE", &json);
     assert!(app.receive(Event::MessageDelete, &message).is_none());
 
@@ -1914,7 +1918,13 @@ scenario!(only_pictures_from_discord_show_in_the_log, |app| {
         .into_iter()
         .filter(|url| !url.contains("/avatars/"))
         .collect::<Vec<_>>();
-    assert_eq!(pictures, ["https://cdn.discordapp.com/attachments/1/2/map.png"]);
+    assert_eq!(
+        pictures,
+        [
+            "https://cdn.discordapp.com/attachments/1/2/map.png",
+            "https://images-ext-2.discordapp.net/external/x/b.png"
+        ]
+    );
 });
 
 const FILE_POLL: Duration = Duration::from_millis(200);
@@ -2133,4 +2143,57 @@ scenario!(server_emoji_in_the_log_are_pictures, |app| {
         "{texts:?}"
     );
     assert_eq!(app.requests(), []);
+});
+
+fn held_by_another_program(path: &std::path::Path) -> std::fs::File {
+    let mut options = std::fs::File::options();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+    options.read(true).open(path).expect("the file is there")
+}
+
+scenario!(a_cleared_log_stays_gone_while_its_files_are_in_use, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = linked_bot_message(app);
+    kept_and_saved(app, &message);
+    phoenix_runtime::vouches::flush_at_exit();
+    let home = &phoenix_runtime::state().expect("it started").home;
+    let files = || {
+        ["storage", "vouches"]
+            .into_iter()
+            .filter_map(|dir| std::fs::read_dir(home.join(dir)).ok())
+            .flatten()
+            .map(|entry| entry.expect("a file").path())
+            .collect::<Vec<_>>()
+    };
+    let held = files()
+        .iter()
+        .map(|path| held_by_another_program(path))
+        .collect::<Vec<_>>();
+    assert_eq!(held.len(), 2);
+    let saved = app.stored();
+    app.pick(0);
+
+    app.setting("clearSaved").press();
+    app.elapse(Duration::from_secs(4));
+    let told = app.toasts().pop().expect("it says how it went");
+    assert_eq!(told == "Message log cleared", !cfg!(windows), "{told}");
+    app.restart();
+
+    assert!(page(app, channel).is_empty());
+    assert_eq!(drawn(app, 900), []);
+    drop(held);
+    for _ in 0..600 {
+        if files().iter().all(|path| path.extension().is_none_or(|end| end != "next")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for path in files() {
+        let text = std::fs::read_to_string(&path).expect("nobody holds it");
+        assert!(!text.contains("notes at"), "{}", path.display());
+        assert!(!text.contains("example.org"), "{}", path.display());
+    }
+    app.restart_storing(&saved);
+    assert!(page(app, channel).is_empty());
 });

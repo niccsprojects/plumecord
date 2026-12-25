@@ -1,0 +1,783 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:48:03 +0100
+Subject: [PATCH] Show the count of characters beside the buttons
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/composer.rs    |  31 ++-
+ crates/runtime-desktop/src/typed_count.rs | 271 +++++++++++++++++-----
+ crates/sigs/src/locate/typed_count.rs     | 191 ++++++++++-----
+ 3 files changed, 369 insertions(+), 124 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index ca88193f..6dc7e613 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -935,12 +935,18 @@ pub mod buttons {
+          .iter()
+          .filter(|button| super::scope::shows(button.id, channel))
+          .peekable();
+-      shown.peek()?;
++      let count = crate::typed_count::beside();
++      if shown.peek().is_none() && count.is_none() {
++         return None;
++      }
+       let mut ours = h_row(0.0, false)?;
+       style_div(&mut ours, |s| {
+          s.lengths(&s.at.gap, gpui_rems(ROW_GAP_REMS));
+          s.set(s.at.align_items, ALIGN_CENTER);
+       });
++      if let Some(count) = count.and_then(|(text, color)| count_text(&text, color)) {
++         ours = push_div(ours, count);
++      }
+       for button in shown {
+          if let Some(cell) = button_cell(button, ROW_PAD_REMS, Some(channel)) {
+             ours = push_cell(ours, cell, button, "sunbird-composer");
+@@ -950,6 +956,29 @@ pub mod buttons {
+       Some(ours)
+    }
+ 
++   #[cfg(windows)]
++   fn count_text(text: &str, color: Option<u32>) -> Option<RawDiv> {
++      const NOWRAP: u8 = 1;
++      const MEDIUM: f32 = 500.0;
++      let color = color.map_or_else(
++         || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().text_muted, None),
++         gpui::argb_to_hsla,
++      );
++      let mut div = raw_div()?;
++      style_div(&mut div, |s| {
++         s.length(s.at.font_size, gpui_rems(0.75));
++         s.length(s.at.line_height, gpui_rems(1.0));
++         if let Some(weight) = s.at.font_weight {
++            s.float(weight, MEDIUM);
++         }
++         s.hsla(s.at.text_color, color);
++         s.set(s.at.white_space, NOWRAP);
++         s.float(s.at.flex_shrink, 0.0);
++      });
++      let mut text = str_to_any(text)?;
++      push_any(&mut div, &mut text).then_some(div)
++   }
++
+    /// Builds the row of account buttons, with right padding when nested inside
+    /// `account-input-pair` on pre-2.0.101321 builds.
+    fn build_account_row(pad_right: bool) -> Option<RawDiv> {
+diff --git a/crates/runtime-desktop/src/typed_count.rs b/crates/runtime-desktop/src/typed_count.rs
+index 79bd0924..94267453 100644
+--- a/crates/runtime-desktop/src/typed_count.rs
++++ b/crates/runtime-desktop/src/typed_count.rs
+@@ -12,6 +12,7 @@ use std::{
+ use phoenix_hook::image::Image;
+ use phoenix_sigs::locate::typed_count::{
+    EditorText,
++   Kind,
+    Room,
+    TypedCount,
+ };
+@@ -22,7 +23,7 @@ type CountFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> *mut u8
+ type LengthFn = unsafe extern "C" fn(*const u8, usize) -> usize;
+ type WriteFn = unsafe extern "C" fn(*mut u8, *const i64) -> *mut u8;
+ type ColorFn = unsafe extern "C" fn(usize, u32) -> usize;
+-type ReserveFn = unsafe extern "C" fn(*const u8) -> f32;
++type StyleFn = unsafe extern "C" fn(usize, u16) -> usize;
+ type LeastFn = unsafe extern "C" fn(*mut u8, *mut u8, u32, f32) -> *mut u8;
+ type EdgeFn = unsafe extern "C" fn(usize, f32) -> usize;
+ type ReadFn = unsafe fn(usize, u32, u32) -> Editor;
+@@ -48,6 +49,9 @@ const ORANGE: u32 = 0xFA97_46FF;
+ const RED: u32 = 0xF85B_5FFF;
+ 
+ const NUMBER: u64 = 1;
++const NONE: usize = 2;
++const NO_REASON: u8 = u8::MAX;
++const COUNT_WORDS: usize = 16;
+ 
+ const LOWER: f32 = 0.2;
+ 
+@@ -55,6 +59,9 @@ thread_local! {
+    static EDITOR: Cell<*const u8> = const { Cell::new(std::ptr::null()) };
+    static SHOWN: Cell<Option<Shown>> = const { Cell::new(None) };
+    static COLOR: Cell<Option<u32>> = const { Cell::new(None) };
++   static BESIDE: Cell<Option<Shown>> = const { Cell::new(None) };
++   static UNDER: Cell<bool> = const { Cell::new(false) };
++   static SMALL: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+ const PLACES: usize = 4;
+@@ -62,12 +69,14 @@ const PLACES: usize = 4;
+ static COUNTS: [OnceLock<CountFn>; PLACES] = [const { OnceLock::new() }; PLACES];
+ static WRITES: [OnceLock<WriteFn>; PLACES] = [const { OnceLock::new() }; PLACES];
+ static PAINTS: [OnceLock<ColorFn>; PLACES] = [const { OnceLock::new() }; PLACES];
++static STYLES: [OnceLock<(StyleFn, u16)>; PLACES] = [const { OnceLock::new() }; PLACES];
++static KINDS: [OnceLock<Kind>; PLACES] = [const { OnceLock::new() }; PLACES];
+ static ROOM: OnceLock<Room> = OnceLock::new();
+-static RESERVE: OnceLock<ReserveFn> = OnceLock::new();
+ static LEAST: OnceLock<LeastFn> = OnceLock::new();
+ static BOTTOM: OnceLock<EdgeFn> = OnceLock::new();
+ static READ: OnceLock<ReadFn> = OnceLock::new();
+ static DISCORD: OnceLock<Discord> = OnceLock::new();
++static FITS: AtomicBool = AtomicBool::new(false);
+ static READY: AtomicBool = AtomicBool::new(false);
+ static ON: AtomicBool = AtomicBool::new(false);
+ static COLORS: AtomicBool = AtomicBool::new(false);
+@@ -107,8 +116,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    });
+    if answer(image, &found) {
+       match &found.room {
+-         Ok(room) => keep_low(image, *room),
+-         Err(err) => log::warn!("character count: {err}, message boxes grow for it"),
++         Ok(room) => {
++            let _ = ROOM.set(*room);
++            let fits = shrink(image, &found) && keep_low(image, *room);
++            FITS.store(fits, Ordering::Release);
++         },
++         Err(err) => log::warn!("character count: {err}, it only shows near the limit"),
+       }
+       READY.store(true, Ordering::Release);
+       log::info!(
+@@ -143,6 +156,9 @@ fn answer(image: &Image<'static>, found: &TypedCount) -> bool {
+    });
+    drawn
+       && found.boxes.iter().enumerate().all(|(at, place)| {
++         if let Some(kind) = place.kind {
++            let _ = KINDS[at].set(kind);
++         }
+          // SAFETY: as above.
+          let hooked = unsafe {
+             crate::hook_call::<CountFn>(image, place.count, counts[at] as *const () as usize, WHAT)
+@@ -161,27 +177,33 @@ fn answer(image: &Image<'static>, found: &TypedCount) -> bool {
+       })
+ }
+ 
+-fn keep_low(image: &Image<'static>, room: Room) {
++fn shrink(image: &Image<'static>, found: &TypedCount) -> bool {
++   const WHAT: &str = "character count: size";
++   let styles: [StyleFn; PLACES] = [style::<0>, style::<1>, style::<2>, style::<3>];
++   found.drawn.iter().enumerate().all(|(at, place)| {
++      place.small.is_some_and(|small| {
++         // SAFETY: runs before Discord's threads, and the locator read what the
++         // call takes from the code.
++         unsafe {
++            crate::hook_call::<StyleFn>(image, small.call, styles[at] as *const () as usize, WHAT)
++         }
++         .is_some_and(|original| STYLES[at].set((original, small.style)).is_ok())
++      })
++   })
++}
++
++fn keep_low(image: &Image<'static>, room: Room) -> bool {
+    const WHAT: &str = "character count: room";
+-   let _ = ROOM.set(room);
+    // SAFETY: runs before Discord's threads, and the locator read what each call
+    // takes from the code.
+    unsafe {
+-      if let Some(original) =
+-         crate::hook_call::<ReserveFn>(image, room.reserve, reserve as *const () as usize, WHAT)
+-      {
+-         let _ = RESERVE.set(original);
+-      }
+-      if let Some(original) =
++      let least =
+          crate::hook_call::<LeastFn>(image, room.edited, least as *const () as usize, WHAT)
+-      {
+-         let _ = LEAST.set(original);
+-      }
+-      if let Some(original) =
++            .is_some_and(|original| LEAST.set(original).is_ok());
++      let bottom =
+          crate::hook_call::<EdgeFn>(image, room.bottom, bottom as *const () as usize, WHAT)
+-      {
+-         let _ = BOTTOM.set(original);
+-      }
++            .is_some_and(|original| BOTTOM.set(original).is_ok());
++      least && bottom
+    }
+ }
+ 
+@@ -262,6 +284,49 @@ unsafe fn selected(discord: &Discord, state: *const u8, len: usize) -> usize {
+    unsafe { (discord.length)((text as *const u8).add(start), end - start) }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Place {
++   Beside,
++   Under,
++   Other,
++   Discords,
++}
++
++const fn place(kind: Option<Kind>, row: bool, fits: bool) -> Place {
++   match kind {
++      Some(Kind::Chat) if row => Place::Beside,
++      Some(Kind::Edit) if fits => Place::Under,
++      Some(Kind::Other) => Place::Other,
++      _ => Place::Discords,
++   }
++}
++
++/// # Safety
++///
++/// `count` holds a count that is not [`NONE`], laid out as `discord` says.
++unsafe fn shown(discord: &Discord, count: *const u8, selected: usize) -> Shown {
++   // SAFETY: from the caller.
++   let word = |at: usize| unsafe { count.add(at).cast::<usize>().read_unaligned() };
++   Shown {
++      left: word(discord.left).cast_signed() as i64,
++      limit: word(discord.limit),
++      used: word(discord.used),
++      selected,
++   }
++}
++
++/// # Safety
++///
++/// As for [`shown`], and the count has no reason, so it owns nothing.
++unsafe fn take(discord: &Discord, count: *mut u8, selected: usize) -> Shown {
++   // SAFETY: from the caller. The tag is the first word.
++   unsafe {
++      let shown = shown(discord, count, selected);
++      count.cast::<usize>().write_unaligned(NONE);
++      shown
++   }
++}
++
+ unsafe extern "C" fn count<const AT: usize>(
+    out: *mut u8,
+    text: *const u8,
+@@ -270,32 +335,73 @@ unsafe extern "C" fn count<const AT: usize>(
+ ) -> *mut u8 {
+    let editor = EDITOR.replace(std::ptr::null());
+    SHOWN.set(None);
++   BESIDE.set(None);
++   UNDER.set(false);
++   let discords = |out: *mut u8| {
++      // SAFETY: Discord's own arguments.
++      unsafe { COUNTS[AT].wait()(out, text, len, limit) }
++   };
+    let discord = DISCORD
+       .get()
+       .filter(|_| len > 0 && !out.is_null() && ON.load(Ordering::Acquire));
+    let Some(discord) = discord else {
+-      // SAFETY: Discord's own arguments.
+-      return unsafe { COUNTS[AT].wait()(out, text, len, limit) };
++      return discords(out);
+    };
+-   // SAFETY: the same arguments, and the count goes to the same slot. The
+-   // editor was handed out in this very draw.
++   let place = place(
++      KINDS[AT].get().copied(),
++      crate::composer::first::hooked(),
++      FITS.load(Ordering::Acquire),
++   );
++   // SAFETY: the editor was handed out in this very draw.
++   let selected = unsafe { selected(discord, editor, len) };
++   // SAFETY: the same arguments, and the count goes to the same slot, which
++   // holds one afterwards.
+    unsafe {
+-      let answer = (discord.always)(out, text, len, limit);
+-      let word = |at: usize| out.add(at).cast::<usize>().read_unaligned();
+-      SHOWN.set(Some(Shown {
+-         left:     word(discord.left).cast_signed() as i64,
+-         limit:    word(discord.limit),
+-         used:     word(discord.used),
+-         selected: selected(discord, editor, len),
+-      }));
+-      answer
++      match place {
++         Place::Under | Place::Other => {
++            let answer = (discord.always)(out, text, len, limit);
++            UNDER.set(place == Place::Under);
++            SHOWN.set(Some(shown(discord, out, selected)));
++            answer
++         },
++         Place::Beside | Place::Discords => {
++            let answer = discords(out);
++            if out.cast::<usize>().read_unaligned() == NONE {
++               if place == Place::Beside {
++                  let mut own = [0_usize; COUNT_WORDS];
++                  let own = own.as_mut_ptr().cast::<u8>();
++                  (discord.always)(own, text, len, limit);
++                  BESIDE.set(Some(shown(discord, own, selected)));
++               }
++            } else {
++               let reason = ROOM.get().map(|room| room.reason);
++               match reason.filter(|_| place == Place::Beside) {
++                  Some(reason) if out.add(reason).read() == NO_REASON => {
++                     BESIDE.set(Some(take(discord, out, selected)));
++                  },
++                  _ => SHOWN.set(Some(shown(discord, out, selected))),
++               }
++            }
++            answer
++         },
++      }
++   }
++}
++
++pub fn beside() -> Option<(String, Option<u32>)> {
++   let shown = BESIDE.take()?;
++   if TOLD.first(NUMBER) {
++      log::info!("character count: showed one");
+    }
++   let color = shown.color(COLORS.load(Ordering::Acquire));
++   Some((shown.text(), color.map(|rgba| rgba.rotate_right(8))))
+ }
+ 
+ unsafe extern "C" fn write<const AT: usize>(out: *mut u8, left: *const i64) -> *mut u8 {
+    // SAFETY: Discord's own arguments.
+    let answer = unsafe { WRITES[AT].wait()(out, left) };
+    COLOR.set(None);
++   SMALL.set(false);
+    if let Some(shown) = SHOWN.take()
+       && !out.is_null()
+       // SAFETY: the number Discord just wrote out.
+@@ -304,6 +410,7 @@ unsafe extern "C" fn write<const AT: usize>(out: *mut u8, left: *const i64) -> *
+       && unsafe { crate::builtins::replace_string(out, &shown.text()) }
+    {
+       COLOR.set(shown.color(COLORS.load(Ordering::Acquire)));
++      SMALL.set(UNDER.get());
+       if TOLD.first(NUMBER) {
+          log::info!("character count: showed one");
+       }
+@@ -317,12 +424,11 @@ unsafe extern "C" fn paint<const AT: usize>(element: usize, color: u32) -> usize
+    unsafe { PAINTS[AT].wait()(element, color) }
+ }
+ 
+-const fn chat_height(room: &Room, px: f32) -> f32 {
+-   if px.to_bits() == room.counted.to_bits() {
+-      room.resting
+-   } else {
+-      px
+-   }
++unsafe extern "C" fn style<const AT: usize>(element: usize, style: u16) -> usize {
++   let &(original, small) = STYLES[AT].wait();
++   // SAFETY: Discord's own arguments, but for the style, which is one more of
++   // its table.
++   unsafe { original(element, if SMALL.take() { small } else { style }) }
+ }
+ 
+ const fn grows(room: &Room, px: f32) -> bool {
+@@ -330,13 +436,9 @@ const fn grows(room: &Room, px: f32) -> bool {
+ }
+ 
+ fn room() -> Option<&'static Room> {
+-   ROOM.get().filter(|_| ON.load(Ordering::Acquire))
+-}
+-
+-unsafe extern "C" fn reserve(count: *const u8) -> f32 {
+-   // SAFETY: Discord's own argument.
+-   let px = unsafe { RESERVE.wait()(count) };
+-   room().map_or(px, |room| chat_height(room, px))
++   ROOM
++      .get()
++      .filter(|_| ON.load(Ordering::Acquire) && FITS.load(Ordering::Acquire))
+ }
+ 
+ unsafe extern "C" fn least(out: *mut u8, element: *mut u8, set: u32, px: f32) -> *mut u8 {
+@@ -351,7 +453,7 @@ unsafe extern "C" fn least(out: *mut u8, element: *mut u8, set: u32, px: f32) ->
+ }
+ 
+ unsafe extern "C" fn bottom(element: usize, px: f32) -> usize {
+-   let lower = room().is_some() && SHOWN.get().is_some();
++   let lower = room().is_some() && UNDER.get() && SHOWN.get().is_some();
+    // SAFETY: Discord's own arguments, but for the length, which is any number.
+    unsafe { BOTTOM.wait()(element, if lower { px * LOWER } else { px }) }
+ }
+@@ -400,6 +502,40 @@ mod tests {
+       assert_eq!(nitro.color(true), None);
+    }
+ 
++   #[test]
++   fn a_count_goes_where_it_touches_nothing() {
++      for (kind, row, fits, wanted) in [
++         (Some(Kind::Chat), true, true, Place::Beside),
++         (Some(Kind::Chat), false, true, Place::Discords),
++         (Some(Kind::Edit), true, true, Place::Under),
++         (Some(Kind::Edit), true, false, Place::Discords),
++         (Some(Kind::Other), false, false, Place::Other),
++         (None, true, true, Place::Discords),
++      ] {
++         assert_eq!(place(kind, row, fits), wanted, "{kind:?} {row} {fits}");
++      }
++   }
++
++   #[test]
++   fn the_row_gets_the_count_once_with_its_color() {
++      BESIDE.set(Some(shown(1900, 5)));
++      COLORS.store(true, Ordering::Release);
++      assert_eq!(beside(), Some(("5/1900/2000".to_owned(), Some(0xFFF8_5B5F))));
++      assert_eq!(beside(), None);
++   }
++
++   #[test]
++   fn an_edited_message_keeps_its_height() {
++      let room = Room {
++         reason: 0x28,
++         edited: 0,
++         taller: 90.0,
++         bottom: 0,
++      };
++      assert!(!grows(&room, 90.0));
++      assert!(grows(&room, 114.0), "a reason needs its room");
++   }
++
+    unsafe extern "C" fn always(
+       out: *mut u8,
+       _text: *const u8,
+@@ -414,21 +550,38 @@ mod tests {
+       str::from_utf8(text).unwrap().encode_utf16().count()
+    }
+ 
++   const DISCORDS: Discord = Discord {
++      always,
++      length,
++      left: 8,
++      limit: 0x30,
++      used: 0x38,
++      text: EditorText {
++         text:  0,
++         len:   8,
++         start: 0x10,
++         end:   0x18,
++      },
++   };
++
++   #[test]
++   fn a_count_taken_out_leaves_only_the_tag_for_none() {
++      let mut count = [1_usize, 300, 11, 12, 13, 14, 2000, 1700, 15];
++      let before = count;
++      let taken = unsafe { take(&DISCORDS, count.as_mut_ptr().cast(), 4) };
++      assert_eq!(taken, Shown {
++         left:     300,
++         limit:    2000,
++         used:     1700,
++         selected: 4,
++      });
++      assert_eq!(count[0], NONE);
++      assert_eq!(count[1..], before[1..]);
++   }
++
+    #[test]
+    fn only_a_real_selection_counts() {
+-      let discord = Discord {
+-         always,
+-         length,
+-         left: 8,
+-         limit: 0x30,
+-         used: 0x38,
+-         text: EditorText {
+-            text:  0,
+-            len:   8,
+-            start: 0x10,
+-            end:   0x18,
+-         },
+-      };
++      let discord = DISCORDS;
+       let text = "a😀bc";
+       let count = |len: usize, start: usize, end: usize, given: usize| {
+          let editor = [text.as_ptr() as usize, len, start, end];
+diff --git a/crates/sigs/src/locate/typed_count.rs b/crates/sigs/src/locate/typed_count.rs
+index 17a310f5..fb0b2175 100644
+--- a/crates/sigs/src/locate/typed_count.rs
++++ b/crates/sigs/src/locate/typed_count.rs
+@@ -30,6 +30,11 @@ const READ_REACH: usize = 60;
+ const COLOR_REACH: usize = 24;
+ const NEAR: usize = 14;
+ const PIXELS: std::ops::Range<f32> = 1.0..400.0;
++const STYLE: usize = 0x28;
++const NAME: usize = 40;
++const STYLES: u16 = 64;
++const SMALL: f32 = 10.0;
++const LINE: f32 = 12.0;
+ const THEME_COLORS: u64 = 0x100;
+ 
+ #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+@@ -47,12 +52,19 @@ pub struct TypedCount {
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+ pub struct Room {
+-   pub reserve: usize,
+-   pub counted: f32,
+-   pub resting: f32,
+-   pub edited:  usize,
+-   pub taller:  f32,
+-   pub bottom:  usize,
++   pub reason: usize,
++   pub edited: usize,
++   pub taller: f32,
++   pub bottom: usize,
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub enum Kind {
++   Chat,
++   Edit,
++   Other,
+ }
+ 
+ #[derive(
+@@ -61,6 +73,7 @@ pub struct Room {
+ pub struct TextBox {
+    pub count: usize,
+    pub read:  Option<usize>,
++   pub kind:  Option<Kind>,
+ }
+ 
+ #[derive(
+@@ -69,6 +82,15 @@ pub struct TextBox {
+ pub struct DrawnCount {
+    pub value: usize,
+    pub color: usize,
++   pub small: Option<Small>,
++}
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub struct Small {
++   pub call:  usize,
++   pub style: u16,
+ }
+ 
+ #[derive(
+@@ -111,6 +133,7 @@ pub fn typed_count(ix: &Index<'_>) -> Found<TypedCount> {
+       "count for any text",
+    )?;
+    let text = editor_text(ix)?;
++   let corner = corner(ix);
+    let mut boxes = Vec::new();
+    let mut used = Vec::new();
+    for (state, _) in states.iter().filter(|(state, _)| *state != always) {
+@@ -130,6 +153,7 @@ pub fn typed_count(ix: &Index<'_>) -> Found<TypedCount> {
+                boxes.push(TextBox {
+                   count: usize::try_from(insn.ip()).map_err(|err| err.to_string())?,
+                   read:  editor_read(&body[..at], &text),
++                  kind:  corner.as_ref().ok().map(|corner| corner.kind(func.start)),
+                });
+             }
+          }
+@@ -157,7 +181,7 @@ pub fn typed_count(ix: &Index<'_>) -> Found<TypedCount> {
+       boxes,
+       drawn: used,
+       text,
+-      room: room(ix),
++      room: corner.map(|corner| corner.room),
+    })
+ }
+ 
+@@ -343,9 +367,64 @@ fn drawn(ix: &Index<'_>, func: &Func<'_>) -> Option<DrawnCount> {
+    let &[color] = pairs.as_slice() else {
+       return None;
+    };
++   let after = body.iter().position(|insn| insn.ip() > value.ip())?;
+    Some(DrawnCount {
+       value: usize::try_from(value.ip()).ok()?,
+       color: usize::try_from(color.ip()).ok()?,
++      small: small(ix, &body[after..]),
++   })
++}
++
++fn small(ix: &Index<'_>, body: &[Instruction]) -> Option<Small> {
++   let (style, call) = body.windows(2).find_map(|pair| {
++      let sets = pair[0].mnemonic() == Mnemonic::Mov
++         && pair[0].op0_kind() == OpKind::Register
++         && pair[0].op0_register() == Register::DX
++         && pair[0].op1_kind() == OpKind::Immediate16;
++      (sets && called(&pair[1]).is_some()).then(|| (pair[0].immediate16(), &pair[1]))
++   })?;
++   let styles = insns(ix, &ix.function(called(call)?)?)
++      .iter()
++      .filter_map(|insn| ix.function(called(insn)?))
++      .flat_map(|func| insns(ix, &func))
++      .filter(|insn| insn.mnemonic() == Mnemonic::Lea && insn.is_ip_rel_memory_operand())
++      .filter_map(|insn| {
++         let table = usize::try_from(insn.ip_rel_memory_address()).ok()?;
++         let named = text_style(ix, table, style)?;
++         let weight = named.name.split_once('/')?.1;
++         let wanted = format!("footnote/{weight}");
++         (0..STYLES).find(|&at| {
++            text_style(ix, table, at)
++               .is_some_and(|small| small.name == wanted && small.px == SMALL && small.line == LINE)
++         })
++      })
++      .collect::<BTreeSet<_>>();
++   let mut styles = styles.into_iter();
++   let (Some(style), None) = (styles.next(), styles.next()) else {
++      return None;
++   };
++   Some(Small {
++      call: usize::try_from(call.ip()).ok()?,
++      style,
++   })
++}
++
++struct TextStyle {
++   name: String,
++   px:   f32,
++   line: f32,
++}
++
++fn text_style(ix: &Index<'_>, table: usize, at: u16) -> Option<TextStyle> {
++   let entry = ix.image.read(table + usize::from(at) * STYLE, STYLE)?;
++   let word = |at: usize| entry[at..at + 8].try_into().map(usize::from_le_bytes).ok();
++   let length = |at: usize| entry[at..at + 4].try_into().map(f32::from_le_bytes).ok();
++   let len = word(8).filter(|len| (1..=NAME).contains(len))?;
++   let name = str::from_utf8(ix.image.read(word(0)?, len)?).ok()?;
++   Some(TextStyle {
++      name: name.to_owned(),
++      px:   length(16)?,
++      line: length(20)?,
+    })
+ }
+ 
+@@ -443,7 +522,25 @@ fn clamped(body: &[Instruction]) -> Option<EditorText> {
+    })
+ }
+ 
+-fn room(ix: &Index<'_>) -> Found<Room> {
++struct Corner {
++   room: Room,
++   chat: usize,
++   edit: usize,
++}
++
++impl Corner {
++   const fn kind(&self, func: usize) -> Kind {
++      if func == self.chat {
++         Kind::Chat
++      } else if func == self.edit {
++         Kind::Edit
++      } else {
++         Kind::Other
++      }
++   }
++}
++
++fn corner(ix: &Index<'_>) -> Found<Corner> {
+    let (holder, bottom) = crate::only(
+       ix.literal(HOLDER)
+          .iter()
+@@ -469,47 +566,30 @@ fn room(ix: &Index<'_>) -> Found<Room> {
+          };
+          let site = usize::try_from(insn.ip()).map_err(|err| err.to_string())?;
+          let inner = insns(ix, &target);
+-         if let Some([reasoned, counted]) = reserved(ix, &inner)
++         if let Some((reason, [reasoned, counted])) = reserved(ix, &inner)
+             && reasoned > counted
++            && reason < WORDS * 8
+          {
+-            chats.push((site, counted, func.start));
++            chats.push((reason, func.start));
+          } else if sets_least(&inner)
+             && let Some([reasoned, taller]) = least(ix, &body)
+             && reasoned > taller
+          {
+-            edits.push((site, taller));
++            edits.push((site, taller, func.start));
+          }
+       }
+    }
+-   let (reserve, counted, chat) = crate::only(chats, "room for the count of the chat")?;
+-   let (edited, taller) = crate::only(edits, "room for the count of an edited message")?;
+-   let resting = crate::only(
+-      ix.func(chat)?
+-         .callers()
+-         .iter()
+-         .flat_map(|func| {
+-            let body = insns(ix, func);
+-            body
+-               .iter()
+-               .enumerate()
+-               .filter(|(_, insn)| called(insn) == Some(chat))
+-               .filter_map(|(at, _)| resting(ix, &body[at + 1..]))
+-               .collect::<Vec<_>>()
+-         })
+-         .collect(),
+-      "height of the chat's box",
+-   )?;
+-   let [counted, resting, taller] = [counted, resting, taller].map(f32::from_bits);
+-   if resting >= counted {
+-      return Err(format!("the chat's box is {resting} and {counted} px tall"));
+-   }
+-   Ok(Room {
+-      reserve,
+-      counted,
+-      resting,
+-      edited,
+-      taller,
+-      bottom,
++   let (reason, chat) = crate::only(chats, "room for the count of the chat")?;
++   let (edited, taller, edit) = crate::only(edits, "room for the count of an edited message")?;
++   Ok(Corner {
++      room: Room {
++         reason,
++         edited,
++         taller: f32::from_bits(taller),
++         bottom,
++      },
++      chat,
++      edit,
+    })
+ }
+ 
+@@ -540,7 +620,7 @@ fn picked(ix: &Index<'_>, body: &[Instruction]) -> Option<[u32; 2]> {
+    Some([pixels(ix, table)?, pixels(ix, table + 4)?])
+ }
+ 
+-fn reserved(ix: &Index<'_>, body: &[Instruction]) -> Option<[u32; 2]> {
++fn reserved(ix: &Index<'_>, body: &[Instruction]) -> Option<(usize, [u32; 2])> {
+    let [clear, test, pick, table, load, back, ..] = body else {
+       return None;
+    };
+@@ -549,13 +629,18 @@ fn reserved(ix: &Index<'_>, body: &[Instruction]) -> Option<[u32; 2]> {
+       && test.mnemonic() == Mnemonic::Cmp
+       && test.op0_kind() == OpKind::Memory
+       && test.memory_base() == Register::RCX
++      && test.memory_index() == Register::None
+       && test.op1_kind() == OpKind::Immediate8
+       && test.immediate8() == u8::MAX
+       && pick.mnemonic() == Mnemonic::Sete
+       && pick.op0_register() == Register::AL
+       && load.op0_register() == Register::XMM0
+       && back.mnemonic() == Mnemonic::Ret;
+-   reads.then(|| picked(ix, &[*table, *load])).flatten()
++   let reason = usize::try_from(test.memory_displacement64()).ok()?;
++   reads
++      .then(|| picked(ix, &[*table, *load]))
++      .flatten()
++      .map(|heights| (reason, heights))
+ }
+ 
+ fn sets_least(body: &[Instruction]) -> bool {
+@@ -591,28 +676,6 @@ fn least(ix: &Index<'_>, body: &[Instruction]) -> Option<[u32; 2]> {
+    .ok()
+ }
+ 
+-fn resting(ix: &Index<'_>, after: &[Instruction]) -> Option<u32> {
+-   let loads = after
+-      .iter()
+-      .take(NEAR)
+-      .filter(|insn| {
+-         insn.mnemonic() == Mnemonic::Movss
+-            && insn.op0_kind() == OpKind::Register
+-            && insn.op1_kind() == OpKind::Memory
+-      })
+-      .collect::<Vec<_>>();
+-   let &[counted, none] = loads.as_slice() else {
+-      return None;
+-   };
+-   if counted.op0_register() != none.op0_register()
+-      || counted.is_ip_rel_memory_operand()
+-      || !none.is_ip_rel_memory_operand()
+-   {
+-      return None;
+-   }
+-   pixels(ix, usize::try_from(none.ip_rel_memory_address()).ok()?)
+-}
+-
+ fn bottom(ix: &Index<'_>, body: &[Instruction]) -> Option<usize> {
+    let asks = body.iter().take(NEAR).any(|insn| {
+       insn.mnemonic() == Mnemonic::Cmp

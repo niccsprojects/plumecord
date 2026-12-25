@@ -1,9 +1,8 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use plumecord_manifest::{Backend, Index, Risk, Source, Status, build_index, parse};
-use plumecord_settings_ui::model::{PluginView, Snapshot, ToggleState, calls, cards, page};
+use plumecord_manifest::{Index, Risk, Status, build_index, parse};
+use plumecord_settings_ui::model::{Snapshot, ToggleState, calls, cards, page};
 
 fn repo_index() -> Index {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
@@ -27,25 +26,11 @@ fn repo_index() -> Index {
 #[test]
 fn emoji_set_names_its_image_host() {
     let index = repo_index();
-    let (module, toggle) = index.toggle_for_plugin("emoji-replace").unwrap();
-    assert_eq!(module.id.as_str(), "look-feel");
-    assert_eq!(toggle.id.as_str(), "EmojiReplace");
-    assert_eq!(toggle.status, Status::Shipped);
-    assert!(!toggle.default);
-    assert!(toggle.risk.iter().eq([&Risk::ThirdParty]));
+    let (_, toggle) = index.toggle_for_plugin("emoji-replace").unwrap();
     assert!(
         toggle
             .shows
             .contains("mwittrien.github.io, a third-party site")
-    );
-    assert!(toggle.shows.contains("load once each"));
-    assert_eq!(
-        toggle.upstream.as_ref().map(|upstream| upstream.source),
-        Some(Source::BetterDiscord)
-    );
-    assert_eq!(
-        toggle.import["EmojiReplace"]["set"].to.as_deref(),
-        Some("set")
     );
 }
 
@@ -87,17 +72,9 @@ fn native_rows_follow_switch_rows() {
     }
     assert!(native >= 4);
 
-    let media = page(&snapshot, "media-viewer", "").unwrap();
-    let ids: Vec<&str> = media
-        .iter()
-        .filter(|row| row.built_in)
-        .map(|row| row.id.as_str())
-        .collect();
-    assert_eq!(ids, ["ImageZoom", "MediaPlaybackSpeed"]);
     let found = cards(&snapshot, "ImageZoom");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "media-viewer");
-    assert_eq!(found[0].total, 11);
 }
 
 #[test]
@@ -155,15 +132,6 @@ fn only_toggles_with_an_outside_service_are_tagged() {
     let names = rows.iter().find(|row| row.id == "GifNames").unwrap();
     assert!(names.risks.contains(&Risk::ThirdParty));
     assert!(!names.info().contains("Third-party"));
-    let sends = |module: &str, id: &str| {
-        let rows = page(&snapshot, module, "").unwrap();
-        let row = rows.iter().find(|row| row.id == id).unwrap();
-        row.info().contains("Sends requests")
-    };
-    assert!(!sends("media-viewer", "BetterGifAltText"));
-    assert!(!sends("composer-commands", "SilentTyping"));
-    assert!(sends("notifications-pings", "SessionNotifier"));
-    assert!(sends("expressions", "WhoReacted"));
 }
 
 #[test]

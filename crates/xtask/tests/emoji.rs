@@ -110,8 +110,7 @@ fn the_table_holds_named_emoji_and_lists_the_rest() {
     let table = render(&found, &["pi\u{f1}ata", "skin-tone-1"], "2.0.1").unwrap();
     for part in [
         "BUILD: &str = \"2.0.1\"",
-        "NAMES: &[(&str, &str)] = &[(\"flag_us\", \"flags\"),(\"grinning\", \"people\"),]",
-        "STEMS: &[(&str, &str)] = &[(\"1f1fa-1f1f8\", \"flag_us\"),(\"1f600\", \"grinning\"),]",
+        "STEMS: &[(&str, &str, u8)] = &[(\"1f1fa-1f1f8\", \"flag_us\", 7),(\"1f600\", \"grinning\", 0),]",
         "UNNAMED: &[(&str, &str)] = &[(\"1f3fb\", \"skin-tone-1\"),(\"1fa85\", \"pi\u{f1}ata\"),]",
     ] {
         assert!(table.contains(part), "{part} in {table}");
@@ -138,7 +137,7 @@ fn every_emoji_of_the_shipped_build_has_a_name_or_is_a_known_gap() {
     for &(stem, name) in UNNAMED {
         assert!(is_gap(GAPS, name), "{stem} {name}");
     }
-    for &(stem, name) in STEMS {
+    for &(stem, name, _) in STEMS {
         assert!(!is_gap(GAPS, name), "{stem} {name}");
     }
     for gap in GAPS {
@@ -147,8 +146,10 @@ fn every_emoji_of_the_shipped_build_has_a_name_or_is_a_known_gap() {
             "{gap}"
         );
     }
-    let stems: BTreeSet<&str> = STEMS.iter().chain(UNNAMED).map(|&(stem, _)| stem).collect();
+    let stems: BTreeSet<&str> = STEMS
+        .iter()
+        .map(|&(stem, ..)| stem)
+        .chain(UNNAMED.iter().map(|&(stem, _)| stem))
+        .collect();
     assert_eq!(stems.len(), STEMS.len() + UNNAMED.len());
-    assert_eq!(stems.len(), 3975);
-    assert_eq!(UNNAMED.len(), 616);
 }

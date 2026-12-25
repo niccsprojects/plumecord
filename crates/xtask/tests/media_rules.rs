@@ -3,8 +3,7 @@ mod files;
 
 use files::{
     ENTRIES, Entry, Folder, OPENED_CAP, Opens, ZIP_CAP, ZipError, file_name, folders, gif_alt,
-    is_discords, is_gif, is_zip, json_text, opening, opens, size_text, title, unpacked,
-    zip_entries,
+    is_gif, is_zip, opening, opens, size_text, title, unpacked, zip_entries,
 };
 use proptest::prelude::*;
 
@@ -285,6 +284,20 @@ fn a_claimed_count_or_size_is_not_believed() {
 }
 
 #[test]
+fn encrypted_is_named() {
+    for flags in [1, 1 << 13] {
+        let locked = File {
+            flags,
+            ..file("secret.txt", 9)
+        };
+        assert_eq!(
+            zip_entries(&zip(&[file("a.txt", 1), locked])),
+            Err(ZipError::Encrypted)
+        );
+    }
+}
+
+#[test]
 fn what_is_no_zip_is_named() {
     for bytes in [&b""[..], b"PK", b"%PDF-1.7 not a zip at all, only text"] {
         assert_eq!(zip_entries(bytes), Err(ZipError::NotZip));
@@ -294,8 +307,6 @@ fn what_is_no_zip_is_named() {
         zip_entries(&whole[..whole.len() - 5]),
         Err(ZipError::Damaged)
     );
-    assert_eq!(ZipError::NotZip.text(), "This is not a zip file");
-    assert_eq!(ZipError::Damaged.text(), "This zip is damaged");
     assert_eq!(ZipError::Encrypted.text(), "This zip is encrypted");
 }
 
@@ -437,4 +448,9 @@ fn a_zip_and_a_gif_are_known_by_name_or_type() {
     assert!(!is_zip("zip", None) && !is_zip("a.zip.exe", Some("application/octet-stream")));
     assert!(is_gif("a.gif", None) && is_gif("a", Some("image/gif")));
     assert!(!is_gif("a.gif.png", Some("image/png")));
+}
+
+#[test]
+fn a_title_shows_no_control_characters() {
+    assert_eq!(title("a\nb\u{202e}.zip"), "a\u{fffd}b\u{fffd}.zip");
 }

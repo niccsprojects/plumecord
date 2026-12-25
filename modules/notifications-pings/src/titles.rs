@@ -2,9 +2,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::incoming::{EVERY, Hooks};
+use crate::incoming::Hooks;
+use crate::json::text;
 use crate::rules::Kind;
-use crate::sunbird::plugin::gateway::{Payload, Subscription, subscribe};
+use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
 use crate::sunbird::plugin::host::{current_user, defer};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
@@ -55,7 +56,7 @@ pub fn hooks(incoming: Rc<Hooks>) -> Result<Titles, String> {
     let names = SERVERS
         .iter()
         .chain(&PEOPLE)
-        .filter_map(|event| subscribe(Hook::Names.into(), event, EVERY).ok())
+        .filter_map(|event| subscribe(Hook::Names.into(), event, Filter::default()).ok())
         .collect();
     defer(Hook::Names.into(), 0);
     Ok(Titles {
@@ -67,10 +68,6 @@ pub fn hooks(incoming: Rc<Hooks>) -> Result<Titles, String> {
 
 pub fn forget() {
     KNOWN.take();
-}
-
-fn text(json: &Json, key: &str) -> Option<String> {
-    json.get(key)?.text().filter(|text| !text.is_empty())
 }
 
 pub async fn learn() {

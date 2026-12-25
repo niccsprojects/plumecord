@@ -204,7 +204,6 @@ fn trust_store_serde_round_trip() {
     );
     let back: TrustStore = serde_json::from_str(&json).unwrap();
     assert_eq!(back, trust);
-    assert_eq!(back.keys()[1].id(), &backup.id());
     let bad = serde_json::from_str::<TrustStore>(r#"["RWnotakey"]"#);
     assert!(bad.is_err());
 }

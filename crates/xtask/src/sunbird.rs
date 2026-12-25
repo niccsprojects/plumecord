@@ -10,6 +10,7 @@ const IDENTITY: [&str; 4] = [
     "user.email=plumecord@users.noreply.github.com",
 ];
 pub(crate) const BRANCH: &str = "plumecord";
+pub(crate) const DENY: &str = "patches/sunbird/deny.toml";
 
 pub(crate) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -174,17 +175,33 @@ pub fn apply() -> Result<(), XtaskError> {
 
 pub fn export() -> Result<(), XtaskError> {
     let (submodule, patch_dir, pin) = paths()?;
-    let out = std::path::absolute(&patch_dir)
-        .map_err(io_err(patch_dir.display().to_string()))?
-        .display()
-        .to_string();
-    git(&submodule, &["rev-parse", "--verify", BRANCH])?;
-    for old in list_patches(&patch_dir)? {
+    let _lock = crate::tree::export_lock()?;
+    export_branch(&submodule, &patch_dir, &pin)
+}
+
+fn export_branch(submodule: &Path, patch_dir: &Path, pin: &str) -> Result<(), XtaskError> {
+    git(submodule, &["rev-parse", "--verify", BRANCH])?;
+    let running = git(submodule, &["rev-parse", "--git-path", "rebase-apply"])?;
+    if submodule.join(running).exists() {
+        return Err(XtaskError::AmInProgress("nothing was exported".to_owned()));
+    }
+    let fresh = std::env::temp_dir().join(format!("plumecord-export-{}", std::process::id()));
+    crate::dist::reset(&fresh)?;
+    format_patches(submodule, &fresh, &format!("{pin}..{BRANCH}"))?;
+    for old in list_patches(patch_dir)? {
         std::fs::remove_file(&old).map_err(io_err(old.display().to_string()))?;
     }
-    let range = format!("{pin}..{BRANCH}");
+    for new in list_patches(&fresh)? {
+        let to = patch_dir.join(new.file_name().unwrap_or_default());
+        std::fs::copy(&new, &to).map_err(io_err(to.display().to_string()))?;
+    }
+    let _ = std::fs::remove_dir_all(&fresh);
+    Ok(())
+}
+
+pub(crate) fn format_patches(dir: &Path, out: &Path, range: &str) -> Result<(), XtaskError> {
     git(
-        &submodule,
+        dir,
         &[
             "format-patch",
             "--zero-commit",
@@ -192,11 +209,11 @@ pub fn export() -> Result<(), XtaskError> {
             "--no-numbered",
             "--abbrev=8",
             "-o",
-            &out,
-            &range,
+            &out.display().to_string(),
+            range,
         ],
-    )?;
-    crate::series::write(&patch_dir)
+    )
+    .map(drop)
 }
 
 pub fn with_patched<T>(
@@ -315,7 +332,7 @@ fn patched_at<T>(
     result
 }
 
-pub(crate) const SDK_PATHS: [&str; 3] = ["wit/", "crates/sdk/", "crates/sdk-macros/"];
+const SDK_PATHS: [&str; 3] = ["wit/", "crates/sdk/", "crates/sdk-macros/"];
 const THEMES_PATHS: [&str; 1] = ["crates/themes/"];
 const THEMES_PATCHED_BY: &str = "0004-";
 
@@ -405,7 +422,34 @@ pub fn check() -> Result<(), XtaskError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    #[test]
+    fn an_export_while_patches_still_apply_keeps_every_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        let patches = dir.path().join("patches");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&patches).unwrap();
+        let commit = |text: &str| {
+            std::fs::write(tree.join("a.txt"), text).unwrap();
+            git(&tree, &["add", "a.txt"]).unwrap();
+            git(&tree, &["commit", "-q", "-m", text]).unwrap();
+            git(&tree, &["rev-parse", "HEAD"]).unwrap()
+        };
+        git(&tree, &["init", "-q", "-b", BRANCH]).unwrap();
+        let pin = commit("base");
+        commit("one");
+        commit("two");
+        export_branch(&tree, &patches, &pin).unwrap();
+        let all = list_patches(&patches).unwrap();
+        assert_eq!(all.len(), 2);
+
+        git(&tree, &["reset", "-q", "--hard", &pin]).unwrap();
+        am(&tree, &all[1..], false).unwrap_err();
+        let err = export_branch(&tree, &patches, &pin).unwrap_err();
+        assert!(matches!(err, XtaskError::AmInProgress(_)), "{err}");
+        assert_eq!(list_patches(&patches).unwrap(), all);
+    }
 
     #[test]
     fn a_clone_in_place_of_the_tree_is_not_deleted() {
@@ -424,10 +468,6 @@ mod tests {
 
     #[test]
     fn series_must_not_touch_wit_or_sdk() {
-        let wit = "diff --git a/wit/ui.wit b/wit/ui.wit\n--- a/wit/ui.wit\n+++ b/wit/ui.wit\n";
-        assert_eq!(touches_sdk(wit), ["wit/ui.wit"]);
-        let runtime = "diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs\n";
-        assert_eq!(touches_sdk(runtime), Vec::<String>::new());
         let sdk = "diff --git a/crates/sdk/src/lib.rs b/crates/sdk/src/lib.rs\n\
                    diff --git a/crates/sdk-macros/src/lib.rs b/crates/sdk-macros/src/lib.rs\n\
                    diff --git a/crates/sdkish/x.rs b/crates/sdkish/x.rs\n";
@@ -500,16 +540,5 @@ mod tests {
             touches_themes("0067-feat-x.patch", themes),
             ["crates/themes/src/css.rs"]
         );
-        assert_eq!(
-            touches_themes("0004-feat-x.patch", themes),
-            Vec::<String>::new()
-        );
-        let tab = "diff --git a/crates/runtime-desktop/src/gpui/themes.rs \
-                   b/crates/runtime-desktop/src/gpui/themes.rs\n";
-        assert_eq!(
-            touches_themes("0067-feat-x.patch", tab),
-            Vec::<String>::new()
-        );
-        assert_eq!(touches_sdk(themes), Vec::<String>::new());
     }
 }

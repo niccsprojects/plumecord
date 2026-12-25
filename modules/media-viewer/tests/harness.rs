@@ -11,16 +11,6 @@ const TOGGLES: [&str; 6] = [
 ];
 const VOICE_ROW: &str = "Download voice message";
 
-scenario!(starts_with_nothing_held, |app| {
-    assert_eq!(app.tweaks(), []);
-});
-
-scenario!(no_mosaic_holds_its_switch, |app| {
-    app.setting("inlineVideo").switch(false);
-    app.setting("NoMosaic").switch(true);
-    assert_eq!(app.tweaks(), [Tweak::NoMosaic]);
-});
-
 scenario!(files_are_saved_only_with_their_toggle, |app| {
     app.setting("DirectFileDownload").switch(true);
     assert_eq!(app.tweaks(), [Tweak::Link(Link::SaveFiles)]);

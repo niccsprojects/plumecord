@@ -1,11 +1,12 @@
 use crate::blocklog::{Kind, link_note};
-use crate::sunbird::plugin::discord::{Interceptor, Method, Route};
+use crate::sunbird::plugin::discord::{Endpoint, Interceptor, Method, Pattern, Route};
 use crate::sunbird::plugin::discord_write::intercept_requests;
 use crate::sunbird::plugin::entities::Body;
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription};
 use crate::sunbird::plugin::messages::{SendHook, hook_send};
 use crate::sunbird::plugin::rewrite::{intercept, set_content};
-use crate::{Hook, blocked};
+use crate::{Hook, ToJson as _, blocked};
+use plumecord_sdk::percent_decoded;
 use sunbird_sdk::{Api, Event};
 
 const EVERYWHERE: &[&str] = &[
@@ -224,23 +225,6 @@ fn post(host: &str, path: &str) -> bool {
         || (on(host, TIKTOK) && (id_after("/video/") || id_after("/photo/")))
 }
 
-fn percent_decoded(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%' {
-            let hex = text.get(at + 1..at + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            at += 3;
-        } else {
-            out.push(bytes[at]);
-            at += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 fn clean(url: &str, notes: &mut Vec<String>) -> String {
     let (before, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
     let (base, query) = before
@@ -336,12 +320,15 @@ fn link_length(text: &str) -> usize {
     at
 }
 
-fn trailing(link: &str) -> usize {
+fn trailing(link: &str, before: Option<char>) -> usize {
+    let mark = before.filter(|before| matches!(before, '"' | '\'' | '*'));
     let mut rest = link;
     loop {
         if let Some(stripped) = rest.strip_suffix("**").or_else(|| rest.strip_suffix("~~")) {
             rest = stripped;
         } else if let Some(stripped) = rest.strip_suffix(['.', ',', '!', '?', ';', ':', ']']) {
+            rest = stripped;
+        } else if let Some(stripped) = mark.and_then(|mark| rest.strip_suffix(mark)) {
             rest = stripped;
         } else {
             return link.len() - rest.len();
@@ -364,21 +351,18 @@ fn clean_links(text: &str, notes: &mut Vec<String>) -> String {
         };
         out.push_str(&rest[..start]);
         let link = &rest[start..start + link_length(&rest[start..])];
-        let (url, suffix) = link.split_at(link.len() - trailing(link));
+        let (url, suffix) =
+            link.split_at(link.len() - trailing(link, rest[..start].chars().next_back()));
         out.push_str(&clean(url, notes));
         out.push_str(suffix);
         rest = &rest[start + link.len()..];
     }
 }
 
-pub fn hooks() -> Result<([Subscription; 2], SendHook, Interceptor), String> {
-    let all = || Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
-    let create = intercept(Hook::Links.into(), Event::MessageCreate.name(), all())?;
-    let update = intercept(Hook::Links.into(), Event::MessageUpdate.name(), all())?;
+pub fn hooks() -> Result<([Subscription; 2], SendHook, [Interceptor; 2]), String> {
+    let all = Filter::default();
+    let create = intercept(Hook::Links.into(), Event::MessageCreate.name(), all)?;
+    let update = intercept(Hook::Links.into(), Event::MessageUpdate.name(), all)?;
     let edits = intercept_requests(
         Hook::LinkEdit.into(),
         &Route {
@@ -386,7 +370,18 @@ pub fn hooks() -> Result<([Subscription; 2], SendHook, Interceptor), String> {
             endpoint: Api::Message.into(),
         },
     );
-    Ok(([create, update], hook_send(Hook::Links.into()), edits))
+    let posts = intercept_requests(
+        Hook::LinkPost.into(),
+        &Route {
+            method: Some(Method::Post),
+            endpoint: Endpoint::Path(Pattern {
+                prefix: "/channels/".to_owned(),
+                suffix: Some("/threads".to_owned()),
+            }),
+        },
+    );
+    let send = hook_send(Hook::Links.into());
+    Ok(([create, update], send, [edits, posts]))
 }
 
 fn cleaned(text: &str) -> Option<(String, Vec<String>)> {
@@ -418,6 +413,16 @@ pub fn edited(body: &Body) {
         {
             note_all(Kind::LinkSent, &notes);
         }
+    }
+}
+
+pub fn posted(body: &Body) {
+    if let Some(message) = body.json().and_then(|post| post.get("message"))
+        && let Some(content) = message.get("content").and_then(|content| content.text())
+        && let Some((cleaned, notes)) = cleaned(&content)
+        && message.set("content", &cleaned.to_json())
+    {
+        note_all(Kind::LinkSent, &notes);
     }
 }
 

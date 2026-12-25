@@ -5,7 +5,7 @@ use crate::sunbird::plugin::discord_write::intercept_requests;
 use crate::sunbird::plugin::entities::Body;
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::settings::Spec;
-use crate::{Hook, blocked, spec, switch, switch_kind};
+use crate::{Hook, blocked, fields};
 
 const SCIENCE: &str = "science";
 const METRICS: &str = "metrics";
@@ -19,23 +19,23 @@ const STREAM_EVENTS: [&str; 3] = [
 
 pub fn settings() -> Vec<Spec> {
     vec![
-        spec(
+        fields::switch(
             SCIENCE,
             "Block analytics events",
             "Discord's reports on how you use the app",
-            switch_kind(true),
+            true,
         ),
-        spec(
+        fields::switch(
             BADGES,
             "Keep badge progress",
             "Still sends the reports on games you play and your streams, which some badges count",
-            switch_kind(true),
+            true,
         ),
-        spec(
+        fields::switch(
             METRICS,
             "Block performance reports",
             "Speed and error counts, not crash reports",
-            switch_kind(true),
+            true,
         ),
     ]
 }
@@ -97,10 +97,10 @@ pub fn verdict(tag: Hook, request: &Request, body: &Body) -> RequestVerdict {
         Hook::Metrics => (METRICS, Kind::Metrics),
         _ => (SCIENCE, Kind::Analytics),
     };
-    if !switch(key, true) {
+    if !fields::is_on(key) {
         return RequestVerdict::Keep;
     }
-    let badges = (kind == Kind::Analytics && switch(BADGES, true))
+    let badges = (kind == Kind::Analytics && fields::is_on(BADGES))
         .then(|| badge_events(body))
         .flatten();
     if matches!(badges, Some((_, 0))) {

@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 use crate::sunbird::plugin::host::defer;
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{self, Choice as Pick, Kind, Select, Spec, Value};
+use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::ui::{Decorator, Rendered, decorate};
 
-use crate::{Hook, RED, STATE, Toggle, host, put_back, spec, switch, with_removed};
+use crate::{Hook, RED, STATE, Toggle, fields, host, put_back, switch, with_removed};
 
 pub const DELETE_STYLE: &str = "deleteStyle";
 pub const COLLAPSE: &str = "collapseDeleted";
@@ -27,34 +27,24 @@ thread_local! {
 }
 
 pub fn style_spec() -> Spec {
-    let pick = |value: &str, label: &str| Pick {
-        value: value.to_owned(),
-        label: label.to_owned(),
-    };
-    spec(
+    fields::select(
         DELETE_STYLE,
         "Look of deleted messages",
-        None,
-        Kind::Select(Select {
-            options: vec![
-                pick(DEFAULT, "Red text and background"),
-                pick(TEXT, "Red text"),
-                pick(OVERLAY, "Red overlay"),
-            ],
-            default: DEFAULT.to_owned(),
-        }),
+        "",
+        &[
+            (DEFAULT, "Red text and background"),
+            (TEXT, "Red text"),
+            (OVERLAY, "Red overlay"),
+        ],
     )
 }
 
-fn style() -> String {
-    match settings::get(DELETE_STYLE) {
-        Value::Text(style) => style,
-        _ => DEFAULT.to_owned(),
-    }
-}
-
 pub fn restyle(on: bool) {
-    let style = if on { style() } else { DEFAULT.to_owned() };
+    let style = if on {
+        fields::text_of(DELETE_STYLE)
+    } else {
+        DEFAULT.to_owned()
+    };
     let place = match style.as_str() {
         TEXT => "message-text",
         OVERLAY => "message-row",

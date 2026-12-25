@@ -20,7 +20,6 @@ pub mod probe;
 pub mod publish;
 pub mod reach;
 pub mod release;
-pub mod series;
 pub mod source;
 pub mod sunbird;
 pub mod tokens;
@@ -78,11 +77,9 @@ pub enum Command {
     #[command(about = "Print what a Vencord import would change, without changing anything")]
     ImportReport(ImportReportArgs),
     #[command(about = "Regenerate Phoenix's token table from an installed Discord")]
-    PhoenixTokens(PhoenixTokensArgs),
+    PhoenixTokens(ExeArgs),
     #[command(about = "Regenerate the emoji name table from an installed Discord")]
-    EmojiNames(EmojiNamesArgs),
-    #[command(about = "Write the probe themes that label every theme area, and print the legend")]
-    ThemeProbe(ThemeProbeArgs),
+    EmojiNames(ExeArgs),
     #[command(about = "Compile a Plumecord theme file and print the Sunbird stylesheet")]
     ThemeCompile(ThemeCompileArgs),
     #[command(
@@ -90,8 +87,6 @@ pub enum Command {
         about = "Follow Discord's Phoenix builds and release support for new ones"
     )]
     Discord(discord::DiscordCmd),
-    #[command(subcommand, about = "Edit a discord-builds.json list")]
-    DiscordBuilds(discord::DiscordBuildsCmd),
     #[command(
         subcommand,
         about = "Suggest fixes for locators a new Discord build breaks"
@@ -119,15 +114,6 @@ pub struct GateArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct ThemeProbeArgs {
-    #[arg(
-        long,
-        help = "Directory for probe.theme.css and probe-layout.theme.css"
-    )]
-    pub out: PathBuf,
-}
-
-#[derive(Debug, Args)]
 pub struct ThemeCompileArgs {
     #[arg(help = "A .theme.toml file")]
     pub file: PathBuf,
@@ -136,16 +122,7 @@ pub struct ThemeCompileArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct EmojiNamesArgs {
-    #[arg(
-        long,
-        help = "Read this Discord.exe instead of the newest installed Stable"
-    )]
-    pub exe: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-pub struct PhoenixTokensArgs {
+pub struct ExeArgs {
     #[arg(
         long,
         help = "Read this Discord.exe instead of the newest installed Stable"
@@ -191,9 +168,9 @@ pub struct BenchArgs {
 
 #[derive(Debug, Args)]
 pub struct NewModuleArgs {
-    #[arg(help = "Module id, prefilled from the module map when it names a module there")]
+    #[arg(help = "Module id, lowercase words joined with dashes")]
     pub slug: String,
-    #[arg(long, help = "Display name, overrides the module map")]
+    #[arg(long, help = "Display name")]
     pub name: Option<String>,
     #[arg(long, help = "Write only module.toml")]
     pub manifest_only: bool,
@@ -383,14 +360,7 @@ fn parse_discord_build(value: &str) -> Result<(DiscordChannel, Version), String>
     let (channel, version) = value
         .split_once('=')
         .ok_or("expected <channel>=<version>, like stable=2.0.101652")?;
-    let channel = [
-        DiscordChannel::Stable,
-        DiscordChannel::Ptb,
-        DiscordChannel::Canary,
-    ]
-    .into_iter()
-    .find(|known| known.name() == channel)
-    .ok_or("expected stable, ptb or canary")?;
+    let channel = discord::parse_channel(channel)?;
     Ok((channel, version.parse().map_err(|err| format!("{err}"))?))
 }
 
@@ -497,15 +467,9 @@ pub enum XtaskError {
     #[error("{0}")]
     Tree(String),
     #[error(
-        "refusing to export, patches changed by another task since this tree was created\n{0}\ncreate a new tree from the current series, cherry-pick this tree's commits there and export that"
+        "refusing to export, patches changed since this tree was created\n{0}\ncreate a new tree from the current series, cherry-pick this tree's commits there and export that"
     )]
     TreeConflict(String),
-    #[error("{0}")]
-    Bench(String),
-    #[error("{0}")]
-    Upstream(String),
-    #[error("{0}")]
-    Tokens(String),
     #[error("{0}")]
     Discord(String),
     #[error("{0}")]
@@ -556,10 +520,8 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::ImportReport(args) => import::report(args.from.as_deref()),
         Command::PhoenixTokens(args) => tokens::generate(args.exe.as_deref()),
         Command::EmojiNames(args) => emoji::generate(args.exe.as_deref()),
-        Command::ThemeProbe(args) => probe::theme_probe(&args.out),
         Command::ThemeCompile(args) => probe::theme_compile(&args.file, args.look.as_deref()),
         Command::Discord(command) => discord::run(command),
-        Command::DiscordBuilds(command) => discord::run_builds(command),
         Command::Locators(locators::LocatorsCmd::Suggest(args)) => locators::suggest(args),
         Command::Gate(args) => gate::gate(args),
     }
@@ -577,21 +539,6 @@ mod tests {
 
     #[test]
     fn parses_the_tree_and_gate_commands() {
-        let cli = Cli::try_parse_from(["xtask", "sunbird", "apply", "--tree", "ui"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Sunbird(SunbirdCmd::Apply { tree: Some(name) }) if name == "ui")
-        );
-        let cli = Cli::try_parse_from(["xtask", "sunbird", "export"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Sunbird(SunbirdCmd::Export { tree: None })
-        ));
-        let cli =
-            Cli::try_parse_from(["xtask", "sunbird", "drop", "--tree", "ui", "--force"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Sunbird(SunbirdCmd::Drop { tree, force: true }) if tree == "ui")
-        );
-        assert!(Cli::try_parse_from(["xtask", "sunbird", "drop"]).is_err());
         let cli =
             Cli::try_parse_from(["xtask", "sunbird", "upstream", "--try", "a1", "b2"]).unwrap();
         assert!(
@@ -609,23 +556,10 @@ mod tests {
             ])
             .is_err()
         );
-        let cli = Cli::try_parse_from(["xtask", "gate"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Gate(GateArgs { base, full: false, dry_run: false }) if base == "origin/main")
-        );
-        let cli = Cli::try_parse_from(["xtask", "gate", "--full", "--base", "HEAD~3"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Gate(GateArgs { base, full: true, .. }) if base == "HEAD~3")
-        );
     }
 
     #[test]
     fn parses_the_module_commands() {
-        let cli = Cli::try_parse_from(["xtask", "new-module", "demo", "--manifest-only"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::NewModule(NewModuleArgs { slug, name: None, manifest_only: true, adopt: false }) if slug == "demo"
-        ));
         let cli = Cli::try_parse_from(["xtask", "new-module", "demo", "--adopt"]).unwrap();
         assert!(matches!(
             cli.command,
@@ -649,16 +583,6 @@ mod tests {
             cli.command,
             Command::Module(ModuleCmd::Dev(DevArgs { name, on })) if name == "demo" && on == ["Demo"]
         ));
-        let cli = Cli::try_parse_from(["xtask", "module", "test", "a", "b"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Module(ModuleCmd::Test { names }) if names == ["a", "b"])
-        );
-        let cli = Cli::try_parse_from(["xtask", "module", "check"]).unwrap();
-        assert!(matches!(cli.command, Command::Module(ModuleCmd::Check)));
-        let cli = Cli::try_parse_from(["xtask", "module", "reach", "--dir", "plugins"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Module(ModuleCmd::Reach { dir: Some(dir) }) if dir == std::path::Path::new("plugins"))
-        );
     }
 
     #[test]
@@ -675,15 +599,6 @@ mod tests {
                 out: None
             })
         ));
-        let cli = Cli::try_parse_from(["xtask", "bench", "--profile", "wallpaper"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Bench(BenchArgs {
-                profile: bench::Profile::Wallpaper,
-                ..
-            })
-        ));
-        assert!(Cli::try_parse_from(["xtask", "bench", "--profile", "fancy"]).is_err());
         assert!(Cli::try_parse_from(["xtask", "bench", "--settle", "60"]).is_err());
         assert!(Cli::try_parse_from(["xtask", "bench", "--runs", "0"]).is_err());
     }

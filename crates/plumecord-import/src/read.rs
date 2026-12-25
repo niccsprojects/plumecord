@@ -8,7 +8,7 @@ use plumecord_manifest::{is_plain_key, is_secret_key};
 use plumecord_themes::emoji::{set_in_css, set_in_link};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::locate::{Install, Kind};
 
@@ -168,6 +168,12 @@ pub fn parse(kind: Kind, themes: &Path, bytes: &[u8]) -> Result<Setup, ReadError
         }
     }
 
+    for (name, key, value) in unset(kind) {
+        if let Some(plugin) = plugins.get_mut(name).filter(|plugin| plugin.on) {
+            plugin.settings.entry(key.to_owned()).or_insert(value);
+        }
+    }
+
     top.remove("blockPhoenix");
     let auto_update = top.remove("autoUpdate").and_then(|value| value.as_bool());
     let quick_css = top.remove("useQuickCss").and_then(|value| value.as_bool()) == Some(true);
@@ -224,6 +230,27 @@ const PLAIN_TEXT_MAX: usize = 40;
 #[must_use]
 pub fn looks_secret(value: &Value) -> bool {
     secret_value("", "", value, false)
+}
+
+fn unset(kind: Kind) -> Vec<(&'static str, &'static str, Value)> {
+    let mut unset = vec![("SilentMessageToggle", "persistState", json!("none"))];
+    unset.extend(match kind {
+        Kind::Vencord | Kind::Vesktop => vec![
+            ("NewGuildSettings", "mobilePush", json!(false)),
+            ("SilentTyping", "showIcon", json!(false)),
+        ],
+        Kind::Equicord | Kind::Equibop => vec![
+            ("BetterForwards", "dontFollowForwards", json!(false)),
+            ("ReadAllNotificationsButton", "compact", json!(false)),
+            (
+                "ShowMeYourName",
+                "includedNames",
+                json!("{custom, friend, nick} [{display}] (@{user})"),
+            ),
+            ("SilentTyping", "chatIconLeftClickAction", json!("channel")),
+        ],
+    });
+    unset
 }
 
 fn secret_value(plugin: &str, path: &str, value: &Value, plain: bool) -> bool {
@@ -341,7 +368,10 @@ fn safe_link(link: &str) -> bool {
         .iter()
         .find_map(|mode| link.strip_prefix(mode))
         .map_or(link, str::trim_start);
-    let Some(rest) = link.strip_prefix("https://") else {
+    let Some(rest) = link
+        .strip_prefix("https://")
+        .or_else(|| link.strip_prefix("http://"))
+    else {
         return false;
     };
     let (path, extra) = rest.split_once(['?', '#']).unwrap_or((rest, ""));

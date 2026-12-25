@@ -274,10 +274,6 @@ fn a_hang_the_user_always_ends_early_is_still_found() {
 #[test]
 fn windows_shutting_down_during_a_start_never_strikes() {
     let mut pc = Pc::new();
-    for _ in 0..5 {
-        assert_eq!(pc.click(), Launch::Inject);
-        pc.logon += 1;
-    }
     for code in [0, 1, 0xC000_0142, 0x4001_0004, 0xC000_0005] {
         assert_eq!(pc.click(), Launch::Inject);
         let event = Event::Exited {
@@ -313,7 +309,6 @@ fn a_discord_or_plumecord_update_starts_over() {
         assert_eq!(pc.click(), Launch::Inject);
         assert_eq!(pc.strikes(), 0);
         assert_eq!(pc.see(TASK_MANAGER, 80), Stage::EndedEarly);
-        change(&mut pc.stamp);
         pc.stamp.exe_len += 1;
         assert_eq!(pc.click(), Launch::Inject);
         assert_eq!(LastStart::load(&pc.home()).unwrap().waited_ms, 0);

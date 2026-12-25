@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use exports::sunbird::plugin::ui_handler::Event;
-use plumecord_sdk::{Account, Relationship, Relationships, Status, Switchboard, Unavailable};
+use plumecord_sdk::{
+    Relationship, Relationships, Status, Switchboard, Unavailable, default_avatar, is_discords,
+};
 use sunbird::plugin::discord::Request as Asked;
 use sunbird::plugin::discord_write::authorize;
 use sunbird::plugin::entities::Body;
@@ -16,7 +18,7 @@ use sunbird::plugin::host::current_user;
 use sunbird::plugin::http::{FetchError, Method, Request, fetch};
 use sunbird::plugin::json::Value as Json;
 use sunbird::plugin::log::{Level, write};
-use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
+use sunbird::plugin::settings::{Spec, Value};
 use sunbird::plugin::storage;
 use sunbird::plugin::stores::{Cell as Field, sql};
 use sunbird::plugin::tweaks::Held as Hold;
@@ -33,6 +35,9 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 plumecord_sdk::times!(crate::sunbird::plugin);
 plumecord_sdk::relationships!(crate::sunbird::plugin);
 plumecord_sdk::group_chats!(crate::sunbird::plugin);
+plumecord_sdk::fields!(crate::sunbird::plugin);
+plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::rows!(crate::sunbird::plugin);
 
 const API: &str = "https://manti.vendicated.dev/api/reviewdb";
 const CLIENT_ID: u64 = 915_703_782_174_752_809;
@@ -56,7 +61,6 @@ const LIST_HEIGHT: u32 = 420;
 const USER_NAME: &str = "SELECT json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ?";
 const SERVER_NAME: &str =
     "SELECT json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds WHERE k = ?";
-const DEFAULT_AVATARS: u64 = 6;
 const WARNING_FLAG: u32 = 2;
 const SYSTEM_REVIEW: u32 = 3;
 const TAB: u32 = 1;
@@ -263,15 +267,12 @@ fn on() -> bool {
     is_on(Toggle::ReviewDB)
 }
 
-fn front() -> Option<u64> {
-    match host::account() {
-        Account::Front(user) => Some(user),
-        Account::Unknown => None,
-    }
-}
-
-fn flag(key: &str) -> bool {
-    matches!(setting(key), Value::Switch(true))
+fn change(edit: impl FnOnce(&mut View)) {
+    VIEW.with_borrow_mut(|view| {
+        if let Some(view) = view {
+            edit(view);
+        }
+    });
 }
 
 fn token_key(account: u64) -> String {
@@ -344,7 +345,7 @@ async fn call<T: FromJson>(
 }
 
 async fn login() {
-    let Some(account) = front() else {
+    let Some(account) = current_user() else {
         toast(SIGNED_OUT);
         return;
     };
@@ -361,7 +362,7 @@ async fn sign_in(account: u64) -> Result<(), String> {
     let redirect = format!("{API}/auth");
     let location = authorize(CLIENT_ID, redirect.clone(), vec!["identify".to_owned()]).await?;
     let failed = || "ReviewDB login failed".to_owned();
-    if !location.starts_with(&format!("{redirect}?")) || front() != Some(account) {
+    if !location.starts_with(&format!("{redirect}?")) || current_user() != Some(account) {
         return Err(failed());
     }
     let response = fetch(Request {
@@ -385,7 +386,7 @@ async fn sign_in(account: u64) -> Result<(), String> {
             .and_then(|field| field.text())
             .unwrap_or_else(failed));
     };
-    if front() != Some(account) {
+    if current_user() != Some(account) {
         return Err(failed());
     }
     storage::set(&token_key(account), &token.to_json()).map_err(|_| failed())
@@ -394,7 +395,11 @@ async fn sign_in(account: u64) -> Result<(), String> {
 type Loaded = (ReviewsPage, Option<HashMap<u64, bool>>);
 
 async fn fetch_page(account: Option<u64>, target: u64, query: &str) -> Result<ReviewsPage, String> {
-    let flags = if flag(SHOW_WARNING) { 0 } else { WARNING_FLAG };
+    let flags = if fields::is_on(SHOW_WARNING) {
+        0
+    } else {
+        WARNING_FLAG
+    };
     call(
         account,
         &format!("/users/{target}/reviews?flags={flags}{query}"),
@@ -460,9 +465,9 @@ async fn reload() {
     else {
         return;
     };
-    let account = front();
+    let account = current_user();
     let generation = GENERATION.get();
-    if flag(HIDE_BLOCKED)
+    if fields::is_on(HIDE_BLOCKED)
         && !KNOWN.with_borrow(|known| known.knows(current_user()))
         && let Err(err) = relationships::load(&KNOWN).await
     {
@@ -483,6 +488,7 @@ async fn reload() {
             Ok((page, votes)) => {
                 view.page = Some(page);
                 view.votes = votes;
+                view.notice = None;
             }
             Err(err) => view.notice = Some(format!("Couldn't load reviews: {err}")),
         }
@@ -669,28 +675,13 @@ fn date(timestamp: u64) -> String {
     times::shown_ms(ms, times::TimeStyle::Date)
 }
 
-fn discord_picture(url: &str) -> bool {
-    [
-        "https://cdn.discordapp.com/",
-        "https://media.discordapp.net/",
-    ]
-    .iter()
-    .any(|host| url.starts_with(host))
-}
-
 fn picture_of(sender: &Sender) -> String {
     sender
         .profile_photo
         .as_deref()
-        .filter(|url| discord_picture(url))
+        .filter(|url| is_discords(url))
         .map_or_else(
-            || {
-                let id = sender.discord_id.parse::<u64>().unwrap_or_default();
-                format!(
-                    "https://cdn.discordapp.com/embed/avatars/{}.png",
-                    (id >> 22) % DEFAULT_AVATARS
-                )
-            },
+            || default_avatar(sender.discord_id.parse().unwrap_or_default()),
             str::to_owned,
         )
 }
@@ -711,7 +702,7 @@ fn badge(badge: &Badge) -> Result<Node, String> {
     let Some(url) = badge
         .icon
         .as_deref()
-        .filter(|url| discord_picture(url) || url.starts_with(BADGE_HOST))
+        .filter(|url| is_discords(url) || url.starts_with(BADGE_HOST))
     else {
         return tag(&badge.name);
     };
@@ -793,15 +784,7 @@ fn votes(review: &Review, vote: Option<bool>) -> Result<Node, String> {
         .map(|node| hint(node, &["small"]))
     };
     let arrows = [arrow("▲", UP_ICON, true)?, arrow("▼", DOWN_ICON, false)?];
-    let up_down = make(
-        next_tag(),
-        &Component::Column(Stack {
-            gap: Space::None,
-            align: Align::Center,
-            wrap: false,
-        }),
-    )
-    .map(|node| hint(node, &["small"]))?;
+    let up_down = hint(column(Space::None, Align::Center)?, &["small"]);
     for arrow in &arrows {
         up_down.insert(arrow, None);
     }
@@ -830,7 +813,7 @@ fn review_node(review: &Review, view: &View, me: Option<u64>) -> Result<Node, St
         named.push(badge(shown)?);
     }
     let mut title = vec![row(Space::Xs, false, &named)?];
-    if !flag(HIDE_TIMESTAMPS) && !system && review.timestamp != 0 {
+    if !fields::is_on(HIDE_TIMESTAMPS) && !system && review.timestamp != 0 {
         let when = text(&date(review.timestamp), TextStyle::Label, None)?;
         title.push(hint(when, &["message-time"]));
     }
@@ -956,9 +939,9 @@ fn is_blocked(author: &str) -> bool {
 }
 
 fn view_nodes(view: &View) -> Result<Vec<Node>, String> {
-    let me = front();
+    let me = current_user();
     let signed_in = me.is_some_and(|account| token(account).is_some());
-    let hide_blocked = flag(HIDE_BLOCKED);
+    let hide_blocked = fields::is_on(HIDE_BLOCKED);
     let (notices, reviews): (Vec<&Review>, Vec<&Review>) = view
         .page
         .iter()
@@ -1042,7 +1025,7 @@ fn draw() {
 }
 
 fn signed_in_account() -> Option<(u64, String)> {
-    let Some(account) = front() else {
+    let Some(account) = current_user() else {
         toast(SIGNED_OUT);
         return None;
     };
@@ -1058,7 +1041,7 @@ async fn act(
     reload_after: bool,
     work: impl Future<Output = Result<Option<String>, String>>,
 ) {
-    if front() != Some(account) {
+    if current_user() != Some(account) {
         return;
     }
     let generation = GENERATION.get();
@@ -1071,11 +1054,7 @@ async fn act(
             if let Some(said) = said {
                 toast(&said);
             }
-            VIEW.with_borrow_mut(|view| {
-                if let Some(view) = view.as_mut() {
-                    view.notice = None;
-                }
-            });
+            change(|view| view.notice = None);
             if reload_after {
                 reload().await;
             } else {
@@ -1083,11 +1062,7 @@ async fn act(
             }
         }
         Err(err) => {
-            VIEW.with_borrow_mut(|view| {
-                if let Some(view) = view.as_mut() {
-                    view.notice = Some(err);
-                }
-            });
+            change(|view| view.notice = Some(err));
             draw();
         }
     }
@@ -1374,17 +1349,13 @@ async fn show_blocks() {
 }
 
 fn logout() {
-    let Some(account) = front() else {
+    let Some(account) = current_user() else {
         toast(SIGNED_OUT);
         return;
     };
     storage::delete(&token_key(account));
     toast("Logged out of ReviewDB");
-    VIEW.with_borrow_mut(|view| {
-        if let Some(view) = view.as_mut() {
-            view.votes = None;
-        }
-    });
+    change(|view| view.votes = None);
     draw();
 }
 
@@ -1398,19 +1369,13 @@ async fn press(tag: u32) {
         Press::Report(id) => report(id).await,
         Press::Block(discord_id, username) => block(discord_id, username).await,
         Press::Page(offset) => {
-            VIEW.with_borrow_mut(|view| {
-                if let Some(view) = view.as_mut() {
-                    view.offset = offset;
-                }
-            });
+            change(|view| view.offset = offset);
             reload().await;
         }
         Press::Person(id) => open_person(&id),
         Press::More(id) => {
-            VIEW.with_borrow_mut(|view| {
-                if let Some(view) = view.as_mut() {
-                    view.unfolded.insert(id);
-                }
+            change(|view| {
+                view.unfolded.insert(id);
             });
             draw();
         }
@@ -1421,11 +1386,7 @@ async fn press(tag: u32) {
 
 fn typed(tag: u32, text: String) {
     if PRESSES.with_borrow(|presses| matches!(presses.get(&tag), Some(Press::Send))) {
-        VIEW.with_borrow_mut(|view| {
-            if let Some(view) = view.as_mut() {
-                view.draft = text;
-            }
-        });
+        change(|view| view.draft = text);
     }
 }
 
@@ -1442,14 +1403,8 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
                 ))
             })?;
             let action = MessageAction {
-                row: Choice {
-                    label: "View Reviews".to_owned(),
-                    icon: None,
-                    danger: false,
-                },
-                priority: 0,
                 conditional: false,
-                children: Vec::new(),
+                ..rows::row("View Reviews", None)
             };
             let row = add_menu_action(SERVER_ROW, MenuTarget::Guild, &action)
                 .inspect_err(|err| {
@@ -1523,58 +1478,37 @@ fn sync() -> Status {
     status
 }
 
-fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
-    Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Switch(SwitchSpec {
-            default,
-            holds: None,
-        }),
-    }
-}
-
-fn press_spec(key: &str, title: &str, description: &str) -> Spec {
-    Spec {
-        key: key.to_owned(),
-        title: title.to_owned(),
-        description: Some(description.to_owned()),
-        kind: Kind::Button(None),
-    }
-}
-
 fn settings_page() -> Vec<Spec> {
     vec![
-        switch(
+        fields::switch(
             SHOW_WARNING,
             "Show ReviewDB's warning",
             "Its reminder to be respectful, above the reviews",
             true,
         ),
-        switch(
+        fields::switch(
             HIDE_TIMESTAMPS,
             "Hide dates",
             "No dates next to reviews",
             false,
         ),
-        switch(
+        fields::switch(
             HIDE_BLOCKED,
             "Hide reviews from people you blocked",
             "Uses the list of blocked people Discord keeps on your PC",
             true,
         ),
-        press_spec(
+        fields::button(
             LOGIN,
             "Log in to ReviewDB",
             "ReviewDB learns your Discord username, ID and avatar",
         ),
-        press_spec(
+        fields::button(
             LOGOUT,
             "Log out of ReviewDB",
             "Forgets the login of the Discord account you use now",
         ),
-        press_spec(
+        fields::button(
             BLOCKS,
             "Blocked ReviewDB users",
             "See who you blocked on ReviewDB and unblock them",

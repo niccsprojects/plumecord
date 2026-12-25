@@ -2,18 +2,17 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::role_art::{Role, hex, icon_url};
-use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
+use crate::sunbird::plugin::gateway::{Payload, Subscription};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::settings::{Choice as Pick, Kind, Select, Spec, Value, get as setting};
+use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::tweaks::{Held, take};
-use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Action, Choice, Component, Image, MenuTarget, MessageAction, Mounted, Node, add_menu_action,
-    copy, open_page,
+    Action, Component, Image, MenuTarget, MessageAction, Mounted, Node, add_menu_action, copy,
+    open_page,
 };
-use crate::{Hook, Toggle, is_on};
+use crate::{Hook, Toggle, fields, follow, is_on, rows};
 
 const FORMAT: &str = "roleIconFileFormat";
 const FULL_SIZE: u32 = 512;
@@ -43,21 +42,12 @@ thread_local! {
 }
 
 pub fn settings() -> Vec<Spec> {
-    let options = ["png", "webp", "jpg"]
-        .map(|format| Pick {
-            value: format.to_owned(),
-            label: format.to_uppercase(),
-        })
-        .to_vec();
-    vec![Spec {
-        key: FORMAT.to_owned(),
-        title: "Role icon format".to_owned(),
-        description: Some("For View Role Icon".to_owned()),
-        kind: Kind::Select(Select {
-            options,
-            default: "png".to_owned(),
-        }),
-    }]
+    vec![fields::select(
+        FORMAT,
+        "Role icon format",
+        "For View Role Icon",
+        &[("png", "PNG"), ("webp", "WEBP"), ("jpg", "JPG")],
+    )]
 }
 
 pub fn enable() -> Result<Menu, String> {
@@ -74,42 +64,18 @@ pub fn enable() -> Result<Menu, String> {
                 .map_err(|err| format!("the menus on a role were not found ({})", err.name()))?,
         );
         let row = MessageAction {
-            row: Choice {
-                label: label.to_owned(),
-                icon: Some(Icon::Mana(icon.to_owned())),
-                danger: false,
-            },
             priority,
-            conditional: true,
-            children: Vec::new(),
+            ..rows::row(label, Some(icon))
         };
         rows.push(
             add_menu_action(tag, MenuTarget::User, &row)
                 .map_err(|err| format!("{label} could not be added ({})", err.name()))?,
         );
     }
-    let all = Filter {
-        channel: None,
-        guild: None,
-        author: None,
-    };
-    let events = EVENTS
-        .into_iter()
-        .filter_map(|(hook, event)| {
-            subscribe(hook.into(), event, all)
-                .inspect_err(|err| {
-                    write(
-                        Level::Warn,
-                        &format!("role menu: {event} is not tracked: {err:?}"),
-                    );
-                })
-                .ok()
-        })
-        .collect();
     Ok(Menu {
         places,
         rows,
-        events,
+        events: follow(&EVENTS, "role menu"),
     })
 }
 

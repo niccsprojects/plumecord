@@ -2,6 +2,8 @@ use std::cell::{Cell, RefCell};
 
 use plumecord_sdk::AccountScope;
 
+use crate::host::say_once;
+use crate::json::items;
 use crate::local::{Hidden, MAX_HIDDEN, Spot};
 use crate::sunbird::plugin::discord::{Interceptor, Request, get as ask};
 use crate::sunbird::plugin::entities::{Body, Message};
@@ -10,7 +12,7 @@ use crate::sunbird::plugin::host::{current_user, sleep};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::rewrite::enqueue;
-use crate::sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get};
+use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::types::Icon;
@@ -18,8 +20,8 @@ use crate::sunbird::plugin::ui::{
     Action, Decorator, Piece, Rendered, current_place, decorate, toast,
 };
 use crate::{
-    Hook, ToJson, Toggle, dms, drawn_row, history, host, in_hover_bar, is_on, items, message_row,
-    say_once, watch,
+    Hook, ToJson, Toggle, dms, drawn_row, fields, history, host, in_hover_bar, is_on, message_row,
+    watch,
 };
 use sunbird_sdk::{Decoration, Event};
 
@@ -126,7 +128,7 @@ fn save(key: &str, hidden: &Hidden) {
 }
 
 pub fn keeps() -> bool {
-    matches!(get(KEEP), Value::Switch(true))
+    fields::is_on(KEEP)
 }
 
 fn save_messages(user: u64, hidden: &Hidden) {
@@ -164,45 +166,34 @@ pub fn spot(message: &Message) -> Option<Spot> {
 
 pub fn settings() -> Vec<Spec> {
     vec![
-        Spec {
-            key: NO_BUTTON.to_owned(),
-            title: "No button on messages".to_owned(),
-            description: Some("Hide stays in the message menu".to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: false,
-                holds: None,
-            }),
-        },
-        Spec {
-            key: KEEP.to_owned(),
-            title: "Keep messages and DMs hidden after a restart".to_owned(),
-            description: Some("Otherwise they show again once Discord restarts".to_owned()),
-            kind: Kind::Switch(SwitchSpec {
-                default: false,
-                holds: None,
-            }),
-        },
-        Spec {
-            key: SHOW_HIDDEN.to_owned(),
-            title: "Show hidden messages".to_owned(),
-            description: Some("Brings back every message you hid with this account".to_owned()),
-            kind: Kind::Button(None),
-        },
-        Spec {
-            key: dms::SHOW_HIDDEN.to_owned(),
-            title: "Show or hide hidden DMs".to_owned(),
-            description: Some(
-                "Until you press again. Unhide DM in the menu of a DM brings it back for good"
-                    .to_owned(),
-            ),
-            kind: Kind::Button(None),
-        },
+        fields::switch(
+            NO_BUTTON,
+            "No button on messages",
+            "Hide stays in the message menu",
+            false,
+        ),
+        fields::switch(
+            KEEP,
+            "Keep messages and DMs hidden after a restart",
+            "Otherwise they show again once Discord restarts",
+            false,
+        ),
+        fields::button(
+            SHOW_HIDDEN,
+            "Show hidden messages",
+            "Brings back every message you hid with this account",
+        ),
+        fields::button(
+            dms::SHOW_HIDDEN,
+            "Show or hide hidden DMs",
+            "Until you press again. Unhide DM in the menu of a DM brings it back for good",
+        ),
     ]
 }
 
 fn add_button() {
     BUTTON.set(None);
-    if matches!(get(NO_BUTTON), Value::Switch(true)) {
+    if fields::is_on(NO_BUTTON) {
         return;
     }
     if let Some(switch) = in_hover_bar(Hook::HideButton)
@@ -473,14 +464,12 @@ async fn bring_back(spot: Spot) -> u32 {
     let back = !hides_message(spot.id)
         && current_place().channel == Some(spot.channel)
         && copy.is_some_and(|copy| put_back(&copy));
-    write(
-        Level::Info,
-        if back {
-            "hide: put a message back"
-        } else {
-            "hide: a message could not be put back, it is gone or its channel closed"
-        },
-    );
+    if !back {
+        write(
+            Level::Info,
+            "hide: a message could not be put back, it is gone or its channel closed",
+        );
+    }
     PAUSE_MS
 }
 
@@ -509,9 +498,7 @@ async fn load(spot: Spot) -> Result<Option<String>, u32> {
 
 pub fn messages_off() {
     BUTTON.set(None);
-    if !COPIES.with_borrow(Vec::is_empty) {
-        put_back_open();
-    }
+    put_back_open();
 }
 
 pub async fn message_changed(payload: &Payload) {
@@ -525,7 +512,7 @@ pub async fn message_changed(payload: &Payload) {
     }
 }
 
-fn deleted_ids(payload: &Payload) -> Vec<u64> {
+pub fn deleted_ids(payload: &Payload) -> Vec<u64> {
     let bulk = items(&payload.json(), "ids");
     payload
         .id()
@@ -631,16 +618,15 @@ pub fn has_media(message: &Json) -> bool {
     has_own_media(message) || forwarded(message).iter().any(has_own_media)
 }
 
-fn fields<'a>(kept: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
-    kept.into_iter()
+fn joined(kept: &[(&str, String)]) -> String {
+    kept.iter()
         .map(|(key, value)| format!("\"{key}\":{value}"))
         .collect::<Vec<_>>()
         .join(",")
 }
 
 fn object(kept: &[(&str, String)]) -> String {
-    let pairs = kept.iter().map(|(key, value)| (*key, value.as_str()));
-    format!("{{{}}}", fields(pairs))
+    format!("{{{}}}", joined(kept))
 }
 
 fn strip(spot: Spot, kept: &Json) -> bool {
@@ -682,11 +668,7 @@ fn kept_media() -> Vec<(Spot, Json)> {
 
 fn give_back(spot: Spot, kept: &Json) -> bool {
     let media = media(kept);
-    media.is_empty()
-        || update(
-            spot,
-            &fields(media.iter().map(|(key, value)| (*key, value.as_str()))),
-        )
+    media.is_empty() || update(spot, &joined(&media))
 }
 
 fn redraw(id: u64) {

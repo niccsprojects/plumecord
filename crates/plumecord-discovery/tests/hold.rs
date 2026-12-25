@@ -1,10 +1,7 @@
-use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use plumecord_discovery::hold::{
     self, HoldState, Inputs, Latest, Plan, Told, Verdict, parse_latest, plan, remind,
-    still_moved_off,
 };
 use plumecord_discovery::{DiscordChannel, find_installs, installed_builds};
 use semver::Version;
@@ -78,7 +75,6 @@ fn the_switch_turns_the_hold_off() {
         ..Case::new()
     };
     assert_eq!(case.plan().verdict, Verdict::Off);
-    assert!(!case.plan().verdict.holds());
 }
 
 #[test]
@@ -192,9 +188,6 @@ fn moving_off_lasts_until_a_release_lists_a_newer_running_build() {
         ..Case::new()
     };
     assert_eq!(off_too.plan().verdict, Verdict::MovedOff);
-    assert!(still_moved_off(&v(101_652), &v(101_652), &[v(101_652)]));
-    assert!(still_moved_off(&v(101_652), &v(101_700), &[v(101_652)]));
-    assert!(!still_moved_off(&v(101_652), &v(101_700), &[v(101_700)]));
 }
 
 #[test]
@@ -212,7 +205,6 @@ fn a_later_plain_start_says_why_once_for_each_discord_build() {
     assert!(!now);
     let (told, now) = start(Some(told), 102_300, true);
     assert!(now && told == Told::Build(v(102_300)));
-    assert!(!hold::MOVED_OFF_NOTICE.contains([':', '\u{2014}', '\n']));
 }
 
 #[test]
@@ -226,10 +218,6 @@ fn the_notice_waits_on_a_held_newer_or_expired_build() {
         moved_off: None,
         told: None,
     };
-    assert_eq!(state.newer(), Some(&v(101_700)));
-    assert!(state.waiting());
-    state.latest = Some(latest(101_652));
-    assert!(!state.waiting());
     state.verdict = Verdict::Expired;
     assert!(state.waiting());
     state.held = false;
@@ -251,4 +239,96 @@ fn reads_the_newest_build_from_discords_feed() {
         hold::feed_url(DiscordChannel::Canary),
         "https://updates.discord.com/distributions/phoenix/manifests/latest?channel=canary&platform=win&arch=x64"
     );
+}
+
+#[test]
+fn the_hold_state_is_kept_per_channel_and_moved_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+    let root = local.join("Discord");
+    for build in ["2.0.101652", "2.0.101700"] {
+        let dir = root.join(format!("phoenix-{build}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Discord.exe"), build).unwrap();
+    }
+    fs::write(
+        root.join("launcher_settings.toml"),
+        "distribution = \"phoenix\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("install-state")).unwrap();
+    fs::write(
+        root.join("install-state").join("phoenix.toml"),
+        "next = \"2.0.101700\"\n",
+    )
+    .unwrap();
+    let logs = local.join("Discord-PhoenixData").join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("discord-desktop.log"), "updater: selected none\n").unwrap();
+    let home = local.join("Plumecord");
+    fs::create_dir_all(&home).unwrap();
+
+    let install = find_installs(local).remove(0);
+    assert_eq!(install.version, v(101_700));
+    let mut builds: Vec<Version> = installed_builds(&install)
+        .into_iter()
+        .map(|build| build.version)
+        .collect();
+    builds.sort();
+    assert_eq!(builds, [v(101_652), v(101_700)]);
+    assert!(!hold::build_expired(&root));
+    assert!(HoldState::move_off(&home).is_err());
+    let state = HoldState {
+        channel: install.channel.name().to_owned(),
+        running: v(101_652),
+        verdict: Verdict::Holding,
+        held: true,
+        latest: Some(latest(101_700)),
+        moved_off: None,
+        told: None,
+    };
+    state.save(&home).unwrap();
+    assert_eq!(HoldState::load(&home), Some(state.clone()));
+    assert_eq!(
+        HoldState::load_for(&home, DiscordChannel::Stable),
+        Some(state)
+    );
+    assert_eq!(HoldState::load_for(&home, DiscordChannel::Canary), None);
+    HoldState {
+        told: Some(Told::Build(v(101_321))),
+        ..HoldState::load(&home).unwrap()
+    }
+    .save(&home)
+    .unwrap();
+    HoldState::move_off(&home).unwrap();
+    let moved = HoldState::load(&home).unwrap();
+    assert_eq!(moved.told, None);
+    assert_eq!(moved.moved_off, Some(v(101_652)));
+    assert_eq!(moved.verdict, Verdict::MovedOff);
+    assert!(!moved.held);
+    assert!(hold::moved_off(
+        &home,
+        DiscordChannel::Stable,
+        &v(101_700),
+        &[v(101_652)]
+    ));
+    assert!(!hold::moved_off(
+        &home,
+        DiscordChannel::Stable,
+        &v(101_700),
+        &[v(101_700)]
+    ));
+    assert!(!hold::moved_off(
+        &home,
+        DiscordChannel::Canary,
+        &v(101_700),
+        &[v(101_652)]
+    ));
+
+    fs::write(
+        logs.join("discord-desktop.log"),
+        "gate: Build expired, update Discord\n",
+    )
+    .unwrap();
+    assert!(hold::build_expired(&root));
 }

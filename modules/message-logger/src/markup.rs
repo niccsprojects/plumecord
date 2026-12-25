@@ -142,13 +142,10 @@ fn prose(text: &str, names: &impl Names, now: u64, out: &mut String) {
     let lines = text
         .split('\n')
         .map(|line| {
-            let mut line = line;
-            for quote in [">>> ", "> "] {
-                if let Some(rest) = line.strip_prefix(quote) {
-                    line = rest;
-                    break;
-                }
-            }
+            let line = line
+                .strip_prefix(">>> ")
+                .or_else(|| line.strip_prefix("> "))
+                .unwrap_or(line);
             for heading in ["### ", "## ", "# ", "-# "] {
                 if let Some(rest) = line.strip_prefix(heading) {
                     return rest.to_owned();
@@ -282,7 +279,7 @@ fn closing(text: &str, at: usize, mark: &str) -> Option<usize> {
 fn masked_link(text: &str) -> Option<(&str, usize)> {
     let close = text.find("](")?;
     let label = &text[1..close];
-    if label.is_empty() || label.contains('\n') {
+    if label.is_empty() || label.contains(['\n', '[']) {
         return None;
     }
     let url = &text[close + 2..];
@@ -379,7 +376,7 @@ fn token(text: &str) -> Option<(usize, Token<'_>)> {
     } else if let Some(time) = inner.strip_prefix("t:") {
         let (secs, style) = match time.split_once(':') {
             Some((secs, style))
-                if style.len() == 1 && b"tTdDfFR".contains(&style.as_bytes()[0]) =>
+                if style.len() == 1 && b"tTdDfFsSR".contains(&style.as_bytes()[0]) =>
             {
                 (secs, style.as_bytes()[0])
             }
@@ -410,11 +407,6 @@ fn timestamp(secs: i64, style: u8, names: &impl Names, now: u64) -> String {
     if style == b'R' {
         return relative(secs, now);
     }
-    let style = if b"tTdDFsS".contains(&style) {
-        style
-    } else {
-        b'f'
-    };
     names.time(secs, style)
 }
 

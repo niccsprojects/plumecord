@@ -17,6 +17,6 @@ pub use model::{
 #[cfg(feature = "toml")]
 pub use validate::parse;
 pub use validate::{
-    DESCRIPTION_MAX, EXCLUDED, SECRET_KEY_PARTS, SUMMARY_MAX, is_plain_key, is_secret_key,
-    required_risks, validate,
+    DESCRIPTION_MAX, EXCLUDED, SECRET_KEY_PARTS, SUMMARY_MAX, exclusion_key, is_excluded,
+    is_plain_key, is_secret_key, required_risks, validate,
 };

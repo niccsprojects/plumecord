@@ -289,7 +289,7 @@ impl fmt::Display for NameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("The name is empty."),
-            Self::TooLong => write!(f, "Keep the name under {MAX_NAME} characters."),
+            Self::TooLong => write!(f, "Keep the name to at most {MAX_NAME} characters."),
             Self::Character(found) => write!(f, "A shortcut name can't hold {found:?}."),
             Self::Taken => f.write_str("That name belongs to Discord or Windows."),
         }
@@ -314,10 +314,10 @@ pub fn shortcut_name(input: &str) -> Result<String, NameError> {
         return Err(NameError::Character('.'));
     }
     let lower = name.to_lowercase();
-    let device = DEVICE_NAMES.contains(&lower.as_str())
+    let stem = lower.split('.').next().unwrap_or_default().trim_end();
+    let device = DEVICE_NAMES.contains(&stem)
         || ["com", "lpt"].iter().any(|prefix| {
-            lower
-                .strip_prefix(prefix)
+            stem.strip_prefix(prefix)
                 .is_some_and(|rest| rest.len() == 1 && rest.chars().all(|c| c.is_ascii_digit()))
         });
     if device || DISCORD_NAMES.contains(&lower.as_str()) {
@@ -449,6 +449,17 @@ mod tests {
     }
 
     #[test]
+    fn the_run_entry_starts_the_launcher_for_login() {
+        let fake = Fake::with(&[(RUN_KEY, RUN_VALUE, text(&format!("\"{LAUNCHER}\"")))]);
+        sync_run_entry(&fake, Path::new(LAUNCHER)).unwrap();
+        assert_eq!(
+            fake.get(RUN_KEY, RUN_VALUE),
+            Some(text(&format!("\"{LAUNCHER}\" --login")))
+        );
+        assert_eq!(fake.keys().len(), 1);
+    }
+
+    #[test]
     fn links_are_claimed_from_the_build_or_this_installs_root_launcher_only() {
         let ours = claimed_command(Path::new(LAUNCHER));
         let build = Path::new(BUILD);
@@ -542,7 +553,6 @@ mod tests {
         assert_eq!(fake.get(RUN_KEY, "Discord"), Some(discord_run));
         assert_eq!(fake.get(APPROVED_KEY, "Discord"), Some(approved));
         assert_eq!(fake.keys().len(), 3);
-        uninstall(&Fake::default(), launcher, dir.path(), None).unwrap();
     }
 
     #[test]
@@ -640,14 +650,18 @@ mod tests {
             "com1",
             "LPT9",
             "nul",
+            "aux.old",
+            "con .discord",
+            "Com1.a.b",
         ] {
             assert_eq!(shortcut_name(name), Err(NameError::Taken), "{name}");
         }
         assert!(shortcut_name("com10").is_ok());
         assert!(shortcut_name("Discord+").is_ok());
+        assert!(shortcut_name("my.aux").is_ok());
         assert_eq!(
-            NameError::Character('/').to_string(),
-            "A shortcut name can't hold '/'."
+            NameError::TooLong.to_string(),
+            "Keep the name to at most 60 characters."
         );
     }
 }

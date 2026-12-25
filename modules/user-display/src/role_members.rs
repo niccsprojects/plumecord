@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 
+use plumecord_sdk::avatar;
+
 use crate::Hook;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::stores::{Cell, sql};
@@ -86,18 +88,8 @@ fn text(value: &str, style: TextStyle) -> Result<Node, UiError> {
 }
 
 fn line(index: u32, person: &Person) -> Result<Node, UiError> {
-    let id = person.id;
-    let url = person.avatar.as_ref().map_or_else(
-        || {
-            format!(
-                "https://cdn.discordapp.com/embed/avatars/{}.png",
-                (id >> 22) % 6
-            )
-        },
-        |hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.webp?size=64"),
-    );
     let picture = make(&Component::Image(Image {
-        url,
+        url: avatar(person.id, person.avatar.as_deref(), 64),
         width: AVATAR,
         height: AVATAR,
     }))?;

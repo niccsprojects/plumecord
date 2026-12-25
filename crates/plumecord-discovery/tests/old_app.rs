@@ -135,6 +135,17 @@ fn another_mod_or_a_damaged_loader_is_left_out() {
 }
 
 #[test]
+fn the_mod_that_keeps_the_old_app_is_named() {
+    for blocker in [Blocker::Vencord, Blocker::Equicord] {
+        let needs = needs_phoenix(Path::new("nowhere"), Some(blocker), true);
+        assert!(
+            needs.contains(&format!("{}'s settings", blocker.name())),
+            "{needs}"
+        );
+    }
+}
+
+#[test]
 fn a_missing_new_app_says_who_gets_it_and_what_to_do_next() {
     let pc = Pc::new();
     let local = pc.root().parent().unwrap().to_owned();

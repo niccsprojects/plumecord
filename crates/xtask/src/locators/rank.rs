@@ -105,11 +105,7 @@ impl Anchors {
 
     fn expected(&self, func: u32) -> Option<(i64, i64)> {
         let at = self.sorted.partition_point(|&(from, _)| from < func);
-        let below = self.sorted[..at]
-            .iter()
-            .rev()
-            .find(|&&(from, _)| from != func)
-            .copied();
+        let below = self.sorted[..at].last().copied();
         let above = self.sorted[at..]
             .iter()
             .find(|&&(from, _)| from != func)
@@ -196,9 +192,9 @@ pub(super) fn jaccard(left: &[u64], right: &[u64]) -> Option<f64> {
     Some(share(shared, union))
 }
 
-fn share(part: usize, whole: usize) -> f64 {
-    let part = u32::try_from(part).unwrap_or(u32::MAX);
-    let whole = u32::try_from(whole.max(1)).unwrap_or(u32::MAX);
+pub(super) fn share<T: TryInto<u32>>(part: T, whole: T) -> f64 {
+    let part = part.try_into().unwrap_or(u32::MAX);
+    let whole = whole.try_into().unwrap_or(u32::MAX).max(1);
     f64::from(part) / f64::from(whole)
 }
 
@@ -233,14 +229,14 @@ impl Target<'_> {
             if let Some(posting) = self.new.strings.get(key)
                 && posting.count <= RARE
             {
-                pool.extend(posting.listed());
+                pool.extend(&posting.funcs);
             }
         }
         for key in &self.features.consts {
             if let Some(posting) = self.new.consts.get(key)
                 && posting.count <= RARE
             {
-                pool.extend(posting.listed());
+                pool.extend(&posting.funcs);
             }
         }
     }

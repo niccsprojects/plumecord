@@ -25,15 +25,6 @@ pub enum Why {
     Later,
 }
 
-impl fmt::Display for Why {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::NoHook => "This Discord version has no place for this",
-            Self::Later => "Not in Plumecord yet",
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Support {
     Yes,

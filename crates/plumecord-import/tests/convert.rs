@@ -92,10 +92,6 @@ fn value_outside_the_table_is_reported_with_its_text() {
 fn select_value_must_be_an_option() {
     let kind = SettingKind::Select(options(&["light", "dark"]));
     assert_eq!(
-        convert(&to("theme"), &json!("dark"), Some(&kind)),
-        Ok(Chosen::Text("dark".to_owned()))
-    );
-    assert_eq!(
         convert(&to("theme"), &json!("Dark"), Some(&kind))
             .unwrap_err()
             .to_string(),

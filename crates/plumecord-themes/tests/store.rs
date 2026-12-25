@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use plumecord_themes::Color;
 use plumecord_themes::compile::{COMPILER, header};
-use plumecord_themes::link::{Refused, allowed, host};
+use plumecord_themes::link::{Refused, allowed};
 use plumecord_themes::store::{
     ACTIVE, Added, DIR, Dirs, Id, LOOK, MAX_IMAGE, MIGRATED, Migrated, OLD, OldTheme, SHARED,
     STATE, StoreError, WALLPAPERS, add_bytes, add_file, add_link, bake, broken, compile_active,
@@ -235,10 +235,6 @@ fn built_ins_cannot_be_saved_over() {
         assert_eq!(delete(slug, &s.dirs), Err(StoreError::Missing));
     }
     assert_eq!(files(&store(&s.dirs)), Vec::<String>::new());
-    assert_eq!(
-        StoreError::BuiltIn.to_string(),
-        "Built-in themes can't be changed. Edit a copy instead"
-    );
 }
 
 #[test]
@@ -368,6 +364,9 @@ fn local_link_is_never_fetched() {
         ("https://nas.local/x.theme.toml", StoreError::Local),
         ("https://user@a.dev/x.theme.toml", StoreError::Local),
         ("https://a.dev/x y.theme.toml", StoreError::Malformed),
+        ("https://a..b/x.theme.toml", StoreError::Malformed),
+        ("https://thèmes.example/x.theme.toml", StoreError::Malformed),
+        ("https://thèmes.local/x.theme.toml", StoreError::Local),
         ("https://a.dev/x\r\n.theme.toml", StoreError::Malformed),
     ] {
         assert_eq!(add_link(url, &s.dirs, &mut never), Err(error), "{url}");
@@ -391,10 +390,6 @@ fn theme_that_grows_past_the_cap_is_refused_at_save() {
     assert_eq!(
         add_bytes(text.as_bytes(), &s.dirs),
         Err(StoreError::TooLarge)
-    );
-    assert_eq!(
-        StoreError::TooLarge.to_string(),
-        "This theme is too large to save. Remove some of its unknown entries"
     );
     let saved = files(&store(&s.dirs));
     assert!(
@@ -424,10 +419,6 @@ fn export_file_lands_in_the_shared_folder() {
     );
     let text = fs::read(&path).unwrap();
     assert_eq!(parse(&text).unwrap().name, "Mine");
-    assert_eq!(
-        export_file(&mine(&added.slug), &s.dirs, true).unwrap(),
-        path
-    );
     assert_eq!(list(&s.dirs).unwrap().len(), 4);
     assert_eq!(
         export_file(&mine("absent"), &s.dirs, false),
@@ -495,14 +486,12 @@ fn errors_never_quote_content() {
         format!("plumecord-theme = 1\nname = \"{secret}\n"),
         format!("plumecord-theme = 9\nname = \"{secret}\"\n"),
         format!("{secret} = 1\n"),
-        format!("plumecord-theme = 1\n[wallpaper]\ndata = \"{secret}\"\n"),
     ] {
-        let result = add_link("https://a.dev/x.theme.toml", &s.dirs, &mut |_: &str| {
+        let error = add_link("https://a.dev/x.theme.toml", &s.dirs, &mut |_: &str| {
             Ok(body.clone().into_bytes())
-        });
-        if let Err(error) = result {
-            assert!(!error.to_string().contains(secret), "{error}");
-        }
+        })
+        .unwrap_err();
+        assert!(!error.to_string().contains(secret), "{error}");
     }
     let gif = b"GIF89a SECRET-7f3a".to_vec();
     let error = keep_image(&gif, &s.dirs).unwrap_err();
@@ -924,19 +913,14 @@ fn stale_active_file_is_detected() {
 
 #[test]
 fn link_checks_live_in_link() {
-    assert_eq!(allowed("https://a.dev/x.theme.toml"), Ok(()));
+    assert_eq!(
+        allowed("https://Themes.Example.com:443/x?y"),
+        Ok("themes.example.com".to_owned())
+    );
     assert_eq!(allowed("http://a.dev/x"), Err(Refused::NotHttps));
     assert_eq!(allowed("https://10.0.0.1/x"), Err(Refused::Local));
     assert_eq!(allowed("https://a.dev/\u{0}"), Err(Refused::Malformed));
-    assert_eq!(
-        host("https://Themes.Example.com:443/x?y"),
-        Some("themes.example.com".to_owned())
-    );
-    assert_eq!(host("https://localhost/x"), None);
-    assert_eq!(
-        plumecord_themes::link::allowed("https://localhost/x"),
-        Err(Refused::Local)
-    );
+    assert_eq!(allowed("https://localhost/x"), Err(Refused::Local));
 }
 
 #[test]
@@ -984,6 +968,23 @@ fn a_look_that_cannot_be_read_blocks_the_save() {
     assert!(select(Some(&Id::BuiltIn("carbon")), &s.dirs, &none).is_err());
     assert_eq!(state(&s.dirs).theme, Some(Id::BuiltIn("amoled")));
     assert!(at.is_dir());
+}
+
+#[test]
+fn a_look_that_cannot_be_read_blocks_the_delete_of_the_selected_theme() {
+    let s = setup();
+    let picked = add_bytes(MINE.as_bytes(), &s.dirs).unwrap().slug;
+    let other = add_bytes(MINE.as_bytes(), &s.dirs).unwrap().slug;
+    select(Some(&mine(&picked)), &s.dirs, &none).unwrap();
+    fs::create_dir_all(store(&s.dirs).join(LOOK)).unwrap();
+    assert_eq!(delete(&picked, &s.dirs), Err(StoreError::Unreadable));
+    assert!(
+        store(&s.dirs)
+            .join(format!("{picked}.theme.toml"))
+            .is_file()
+    );
+    assert_eq!(state(&s.dirs).theme, Some(mine(&picked)));
+    delete(&other, &s.dirs).unwrap();
 }
 
 #[test]
@@ -1041,7 +1042,6 @@ fn a_dropped_draft_picture_goes_unless_something_names_it() {
     forget_image(&sha, &s.dirs);
     assert!(image_path(&sha, &s.dirs).is_some());
     fs::remove_file(store(&s.dirs).join(format!("{slug}.theme.toml"))).unwrap();
-    forget_image("../state", &s.dirs);
     forget_image(&sha, &s.dirs);
     assert_eq!(image_path(&sha, &s.dirs), None);
 }

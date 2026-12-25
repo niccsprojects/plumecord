@@ -14,17 +14,31 @@ const ENGINE: &str = "vendor/sunbird";
 const PATCHED: &str = "target/sunbird-tree";
 const ANDROID: &str = "web/plugins/frida-gadget-*";
 pub const REPOSITORY: &str = "https://github.com/niccsprojects/plumecord";
-const PORTED: [&str; 11] = [
+pub const PORTED: [&str; 25] = [
+    "block-keywords",
+    "call-timer",
     "dearrow",
+    "favorite-anything",
+    "game-activity-toggle",
     "member-count",
     "message-latency",
+    "new-guild-settings",
+    "no-blocked-messages",
+    "reverse-image-search",
     "send-timestamps",
     "server-list-indicators",
     "session-notifier",
+    "show-me-your-name",
     "show-timeout-duration",
     "silent-message-toggle",
     "silent-typing",
+    "taptap",
+    "text-replace",
     "translate",
+    "typing-indicator",
+    "unsuppress-embeds",
+    "view-icons",
+    "view-raw",
     "voice-indicator",
 ];
 
@@ -60,7 +74,7 @@ pub fn source_text(
          \x20 plumecord.exe\n\
          \x20 plumecord.dll\n\
          \n\
-         Plugins that also hold code or pictures of GPL plugins, CREDITS.md names them\n\
+         Plugins that also hold code, texts or pictures of GPL plugins, CREDITS.md names them\n\
          {}\
          \n\
          Under the EUPL 1.2, see LICENSE-Sunbird.txt\n\

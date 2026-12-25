@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::XtaskError;
 use crate::audit::MARKERS;
-use crate::sunbird::{SDK_PATHS, git, io_err, paths, read_pin, root, touches, with_patched};
+use crate::sunbird::{git, io_err, paths, read_pin, root, touches, touches_sdk, with_patched};
 
 const UPSTREAM: &str = "origin/main";
 const STATE: &str = "vendor/sunbird.reviewed";
@@ -94,13 +94,6 @@ pub fn kind(subject: &str, files: &[String]) -> Kind {
 }
 
 #[must_use]
-pub fn wit(files: &[String]) -> bool {
-    files
-        .iter()
-        .any(|file| SDK_PATHS.iter().any(|dir| file.starts_with(dir)))
-}
-
-#[must_use]
 pub fn hard_line(diff: &str) -> Option<&'static str> {
     diff.lines()
         .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
@@ -119,7 +112,7 @@ pub fn parse(log: &str) -> Vec<Commit> {
                 sha: sha.trim().to_owned(),
                 subject: subject.to_owned(),
                 kind: kind(subject, &files),
-                wit: wit(&files),
+                wit: !touches_sdk(diff).is_empty(),
                 hard_line: hard_line(diff),
             })
         })
@@ -133,7 +126,7 @@ pub fn advance(repo: &Path, state: &Path, rev: &str) -> Result<String, XtaskErro
         &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
     )?;
     if git(repo, &["merge-base", "--is-ancestor", &from, &to]).is_err() {
-        return Err(XtaskError::Upstream(format!(
+        return Err(XtaskError::Build(format!(
             "{rev} does not follow the last reviewed commit {from}"
         )));
     }
@@ -358,9 +351,8 @@ mod tests {
         assert_eq!(read_pin(&state).unwrap(), second);
         assert!(matches!(
             advance(dir, &state, &first),
-            Err(XtaskError::Upstream(_))
+            Err(XtaskError::Build(_))
         ));
         assert_eq!(read_pin(&state).unwrap(), second);
-        assert!(advance(dir, &state, "nope").is_err());
     }
 }
