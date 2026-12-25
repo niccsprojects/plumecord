@@ -6,6 +6,7 @@ pub mod code;
 pub mod compile;
 pub mod derive;
 pub mod emoji;
+pub mod emoji_codes;
 pub mod emoji_names;
 pub mod framing;
 pub mod link;

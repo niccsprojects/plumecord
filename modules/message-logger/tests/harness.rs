@@ -109,6 +109,20 @@ fn edit_logged(app: &App, id: u64) -> Message {
     message
 }
 
+scenario!(edits_are_not_recorded_while_their_switch_is_off, |app| {
+    app.setting("MessageLogger").switch(true);
+    app.setting("keepEdits").switch(false);
+    let message = Message::new(900).saying("first");
+    app.gateway(Event::MessageCreate, &message);
+    app.gateway(Event::MessageUpdate, &Message::new(900).saying("second"));
+    app.setting("keepEdits").switch(true);
+    assert!(history(app, 900).is_empty());
+
+    app.gateway(Event::MessageUpdate, &Message::new(900).saying("third"));
+    let shown = format!("{:?}", history(app, 900));
+    assert!(shown.contains("second") && !shown.contains("first"), "{shown}");
+});
+
 scenario!(remove_history_row_is_hidden_on_a_plain_message, |app| {
     app.setting("MessageLogger").switch(true);
     let message = Message::new(900).saying("nothing happened");

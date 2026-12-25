@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 10:07:34 +0100
+Subject: [PATCH] Read emoji by name for the reactions of a double click
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui.rs            |   1 +
+ .../runtime-desktop/src/gpui/emoji_field.rs   | 286 ++++++++++++++++++
+ .../runtime-desktop/src/gpui/plugin_page.rs   |   6 +-
+ crates/runtime/src/store.rs                   |  41 +++
+ crates/sigs/src/fixed.rs                      |   1 +
+ plugins/taptap/src/lib.rs                     |   7 +-
+ 6 files changed, 338 insertions(+), 4 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/gpui/emoji_field.rs
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 95b6d37e..653ca94c 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -44,6 +44,7 @@ use phoenix_sigs::{
+ };
+ 
+ mod chrome;
++mod emoji_field;
+ mod general;
+ pub mod hosted;
+ mod markup;
+diff --git a/crates/runtime-desktop/src/gpui/emoji_field.rs b/crates/runtime-desktop/src/gpui/emoji_field.rs
+new file mode 100644
+index 00000000..fd7d6d1d
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/emoji_field.rs
+@@ -0,0 +1,286 @@
++use std::{
++   ffi::c_void,
++   sync::Arc,
++};
++
++use phoenix_runtime::{
++   Chosen,
++   Control,
++   Setting,
++   store,
++};
++use plumecord_themes::emoji;
++
++use super::{
++   Builder,
++   ROW_TEXT_PX,
++   RawDiv,
++   plugin_page::under,
++};
++
++const PLUGIN: &str = "taptap";
++const FIELDS: [(&str, usize); 2] = [("reactEmoji", 1), ("additionalReactEmojis", 8)];
++const PICTURE_PX: f32 = 24.0;
++const PICTURES: &str = "https://cdn.discordapp.com/emojis";
++const LONGEST: usize = 100;
++const WRAP: u8 = 1;
++const ID_DIGITS: usize = 15;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Entry {
++   Unicode(String),
++   Server { name: String, id: u64 },
++   Unknown(String),
++}
++
++impl Entry {
++   fn saved(&self) -> String {
++      match self {
++         Self::Unicode(text) | Self::Unknown(text) => text.clone(),
++         Self::Server { name, id } => format!("{name}:{id}"),
++      }
++   }
++}
++
++fn is_name(text: &str) -> bool {
++   !text.is_empty()
++      && text
++         .chars()
++         .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+'))
++}
++
++const fn separates(c: char) -> bool {
++   c == ',' || c.is_whitespace()
++}
++
++fn server(text: &str) -> Option<Entry> {
++   let bare = text
++      .strip_prefix('<')
++      .and_then(|text| text.strip_suffix('>'))
++      .unwrap_or(text);
++   let (name, id) = bare.rsplit_once(':')?;
++   if id.len() < ID_DIGITS || !id.bytes().all(|byte| byte.is_ascii_digit()) {
++      return None;
++   }
++   let name = name
++      .strip_prefix("a:")
++      .filter(|_| text.starts_with('<'))
++      .or_else(|| name.strip_prefix(':'))
++      .unwrap_or(name);
++   let name = name.split_once('~').map_or(name, |(name, _)| name);
++   Some(Entry::Server {
++      name: Some(name).filter(|name| is_name(name))?.to_owned(),
++      id:   id.parse().ok()?,
++   })
++}
++
++fn read(text: &str, find: impl Fn(&str) -> Option<(u64, String)>) -> Vec<Entry> {
++   let mut entries = Vec::new();
++   let mut rest = text;
++   loop {
++      rest = rest.trim_start_matches(separates);
++      if rest.is_empty() {
++         return entries;
++      }
++      let (entry, len) = next(rest, &find);
++      if !entries.contains(&entry) {
++         entries.push(entry);
++      }
++      rest = &rest[len..];
++   }
++}
++
++fn next(rest: &str, find: &impl Fn(&str) -> Option<(u64, String)>) -> (Entry, usize) {
++   if let Some((emoji, len)) = emoji::leading(rest) {
++      return (Entry::Unicode(emoji), len);
++   }
++   let end = rest
++      .char_indices()
++      .skip(1)
++      .find(|&(at, c)| separates(c) || c == '<' || emoji::leading(&rest[at..]).is_some())
++      .map_or(rest.len(), |(at, _)| at);
++   let word = &rest[..end];
++   if let Some(entry) = server(word) {
++      return (entry, end);
++   }
++   let code = word
++      .strip_prefix(':')
++      .and_then(|word| word.split_once(':'))
++      .map(|(code, _)| code)
++      .filter(|code| is_name(code));
++   if let Some(code) = code {
++      let len = code.len() + 2;
++      if let Some(emoji) = emoji::named(code) {
++         return (Entry::Unicode(emoji), len);
++      }
++      if let Some((id, name)) = find(code) {
++         return (Entry::Server { name, id }, len);
++      }
++   }
++   (Entry::Unknown(word.chars().take(LONGEST).collect()), end)
++}
++
++fn saved(entries: &[Entry]) -> String {
++   entries
++      .iter()
++      .map(Entry::saved)
++      .collect::<Vec<_>>()
++      .join(", ")
++}
++
++fn of_servers(name: &str) -> Option<(u64, String)> {
++   let database = store::database(&phoenix_runtime::state()?.files_dir()).ok()?;
++   store::emoji_named(&database, name)
++      .inspect_err(|err| log::warn!("emoji field: {err}"))
++      .ok()?
++}
++
++fn note(entries: &[Entry], most: usize) -> Option<String> {
++   let (unknown, known): (Vec<_>, Vec<_>) = entries
++      .iter()
++      .partition(|entry| matches!(entry, Entry::Unknown(_)));
++   let mut lines = Vec::new();
++   if !unknown.is_empty() {
++      let words = unknown
++         .into_iter()
++         .map(Entry::saved)
++         .collect::<Vec<_>>()
++         .join(", ");
++      lines.push(format!("Not understood: {words}"));
++   }
++   if known.len() > most {
++      lines.push(match most {
++         1 => "Only the first one is used".to_owned(),
++         most => format!("Only the first {most} are used"),
++      });
++   }
++   (!lines.is_empty()).then(|| lines.join(". "))
++}
++
++pub(super) fn block(
++   b: &Builder,
++   plugin: &str,
++   setting: &Setting,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> Option<RawDiv> {
++   let Control::Text(value) = &setting.control else {
++      return None;
++   };
++   if plugin != PLUGIN {
++      return None;
++   }
++   let &(_, most) = FIELDS.iter().find(|(key, _)| *key == setting.key)?;
++   let (owner, key) = (plugin.to_owned(), setting.key.clone());
++   let change = move |typed: String| {
++      let text = saved(&read(&typed, of_servers));
++      phoenix_runtime::set_setting(&owner, &key, Chosen::Text(text));
++      crate::settings::refresh();
++   };
++   let id = format!("sunbird-set-{plugin}-{}", setting.key);
++   let field =
++      crate::modal::setting_field(window, app, &id, value, setting.multiline, Arc::new(change));
++   let mut block = under(b, setting, field);
++   let entries = read(value, |_| None);
++   let mut pictures = b.h_row(8.0, false);
++   b.style_div(&mut pictures, |s| s.set(s.at.flex_wrap, WRAP));
++   let known = entries
++      .iter()
++      .filter(|entry| !matches!(entry, Entry::Unknown(_)))
++      .take(most);
++   let mut any = false;
++   for entry in known {
++      if let Some(picture) = picture(b, entry) {
++         pictures = b.push_div(pictures, picture);
++         any = true;
++      }
++   }
++   if any {
++      block = b.push_div(block, pictures);
++   }
++   if let Some(line) =
++      note(&entries, most).and_then(|text| b.text_line(&text, b.theme.danger, ROW_TEXT_PX))
++   {
++      block = b.push_div(block, line);
++   }
++   Some(block)
++}
++
++fn picture(b: &Builder, entry: &Entry) -> Option<RawDiv> {
++   match entry {
++      Entry::Unicode(text) => {
++         let size = b.px(PICTURE_PX);
++         b.text_line_sized(text, b.theme.text, size, size, None)
++      },
++      Entry::Server { id, .. } => {
++         let url = format!("{PICTURES}/{id}.webp?size=48");
++         let mut image = super::image_any(&url, PICTURE_PX, PICTURE_PX, 0.0)?;
++         let mut held = b.raw_div();
++         b.push_any(&mut held, &mut image).then_some(held)
++      },
++      Entry::Unknown(_) => None,
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const POG: u64 = 123_456_789_012_345_678;
++
++   fn typed(text: &str) -> String {
++      let find = |name: &str| (name == "pog").then(|| (POG, "Pog".to_owned()));
++      saved(&read(text, find))
++   }
++
++   #[test]
++   fn names_server_emoji_and_pasted_ones_are_saved_as_discord_spells_them() {
++      assert_eq!(typed(":skull:"), "\u{1F480}");
++      assert_eq!(
++         typed("\u{1F480}\u{1F525} \u{2764}"),
++         "\u{1F480}, \u{1F525}, \u{2764}\u{FE0F}"
++      );
++      assert_eq!(
++         typed(":skull::fire:,:pog:"),
++         format!("\u{1F480}, \u{1F525}, Pog:{POG}")
++      );
++      for text in ["<:cat:ID>", "<a:cat:ID>", ":cat:ID", "cat:ID", "cat~1:ID"] {
++         let text = text.replace("ID", &POG.to_string());
++         assert_eq!(typed(&text), format!("cat:{POG}"), "{text}");
++      }
++      assert_eq!(
++         typed(&format!("<:a:{POG}><a:b:{POG}>")),
++         format!("a:{POG}, b:{POG}")
++      );
++      assert_eq!(
++         typed("\u{1F525},:fire:\n\u{1F525}"),
++         "\u{1F525}",
++         "each once"
++      );
++      assert_eq!(typed(" ,\n "), "");
++   }
++
++   #[test]
++   fn what_is_saved_reads_the_same_again() {
++      let text = typed(":skull: :pog: what :nope: 12:30 \u{1F525}");
++      assert_eq!(typed(&text), text);
++      assert_eq!(
++         saved(&read(&text, |_| None)),
++         text,
++         "no server is asked again"
++      );
++   }
++
++   #[test]
++   fn what_is_not_understood_stays_and_is_named() {
++      let entries = read(":skull:, :nope:, what, :sk", |_| None);
++      assert_eq!(saved(&entries), "\u{1F480}, :nope:, what, :sk");
++      assert_eq!(
++         note(&entries, 1).as_deref(),
++         Some("Not understood: :nope:, what, :sk")
++      );
++      let two = read(":skull: :fire:", |_| None);
++      assert_eq!(note(&two, 1).as_deref(), Some("Only the first one is used"));
++      assert_eq!(note(&two, 8), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index 63f82943..60c7a1ae 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -38,6 +38,7 @@ use super::{
+    SharedString,
+    W_FULL,
+    chrome::Theme,
++   emoji_field,
+    gpui_px,
+    modules::{
+       self,
+@@ -339,6 +340,9 @@ fn setting_block(
+    if let Some(nodes) = setting_nodes::drawn(b, plugin, &setting.key) {
+       return b.push_div(b.push_div(b.v_stack(10.0), heading(b, setting)), nodes);
+    }
++   if let Some(block) = emoji_field::block(b, plugin, setting, window, app) {
++      return block;
++   }
+    let id = format!("sunbird-set-{plugin}-{}", setting.key);
+    let (owner, key) = (plugin.to_owned(), setting.key.clone());
+    let title = setting.title.as_str();
+@@ -468,7 +472,7 @@ fn heading(b: &Builder, setting: &Setting) -> RawDiv {
+       .unwrap_or_else(|| b.text_block(&setting.title, text.unwrap_or_default()))
+ }
+ 
+-fn under(
++pub(super) fn under(
+    b: &Builder,
+    setting: &Setting,
+    control: Option<super::RawAnyElement>,
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index 5294e599..0912f165 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -293,6 +293,20 @@ const CHANNEL: &str = concat!(
+ const MESSAGE: &str =
+    "SELECT v FROM messages WHERE k = (SELECT k FROM messages WHERE k GLOB '*:' || ?1 LIMIT 1)";
+ 
++const EMOJI: &str = "SELECT json_extract(e.value, '$.id') AS id, json_extract(e.value, \
++                     '$.name') AS name FROM guild_emojis, json_each(CAST(v AS TEXT)) AS e WHERE \
++                     json_extract(e.value, '$.name') = ?1 COLLATE NOCASE ORDER BY \
++                     json_extract(e.value, '$.name') = ?1 DESC, json_extract(e.value, \
++                     '$.available') DESC, k LIMIT 1";
++
++pub fn emoji_named(database: &Path, name: &str) -> Result<Option<(u64, String)>, StoreError> {
++   let found = query(database, EMOJI, &[name.to_owned()])?;
++   let text = |column| found.first(column).and_then(Cell::text);
++   Ok(text("id")
++      .and_then(|id| id.parse().ok())
++      .zip(text("name").map(str::to_owned)))
++}
++
+ const NEWEST: &str = "SELECT k, v FROM messages WHERE k > ?1 AND k < ?2 ORDER BY k DESC LIMIT \
+                       CAST(?3 AS INTEGER)";
+ 
+@@ -679,6 +693,33 @@ mod tests {
+       let _ = fs::remove_file(&file);
+    }
+ 
++   #[cfg(feature = "sqlite")]
++   #[test]
++   fn a_servers_emoji_is_found_by_its_name() {
++      let file = std::env::temp_dir().join(format!("phoenix-emoji-{}", std::process::id()));
++      let _ = fs::remove_file(&file);
++      Connection::open(&file)
++         .unwrap()
++         .execute_batch(
++            r#"CREATE TABLE guild_emojis (k TEXT PRIMARY KEY, v BLOB);
++               INSERT INTO guild_emojis VALUES
++                  ('07', '[{"id":"1","name":"Cat","animated":false,"available":true},
++                           {"id":"2","name":"dog","animated":true,"available":false}]'),
++                  ('08', '[{"id":"3","name":"cat","animated":false,"available":true},
++                           {"id":"4","name":"dog","animated":false,"available":true}]');"#,
++         )
++         .unwrap();
++      let named = |name| {
++         let rows = sqlite(&file, EMOJI, &[String::from(name)]).unwrap();
++         rows.first("id").and_then(Cell::text).map(str::to_owned)
++      };
++      assert_eq!(named("cat").as_deref(), Some("3"), "the exact name first");
++      assert_eq!(named("CAT").as_deref(), Some("1"));
++      assert_eq!(named("dog").as_deref(), Some("4"), "one that can be used first");
++      assert_eq!(named("' OR 1=1 --"), None);
++      let _ = fs::remove_file(&file);
++   }
++
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_query_only_reads_the_cache() {
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index dc2471de..e57c881a 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -234,6 +234,7 @@ mod tests {
+       ("emoji.rs", &["ARGS"]),
+       ("emoji_order.rs", &["ALL"]),
+       ("folder_icon.rs", &["FIELDS", "MASK_SIZES"]),
++      ("gpui/emoji_field.rs", &["ID_DIGITS"]),
+       ("gpui/themes/editor.rs", &["TOKENS_SHOWN"]),
+       ("gpui/themes/preview.rs", &["NAME_FITS"]),
+       ("gpui/themes/setting.rs", &["STOPS"]),
+diff --git a/plugins/taptap/src/lib.rs b/plugins/taptap/src/lib.rs
+index 55f7f785..80439ccf 100644
+--- a/plugins/taptap/src/lib.rs
++++ b/plugins/taptap/src/lib.rs
+@@ -252,7 +252,8 @@ struct Options {
+    #[setting(
+       key = "reactEmoji",
+       title = "Reaction",
+-      description = "The emoji React adds, or takes back when it is there already",
++      description = "What React adds, or takes back when it is there already. An emoji or its \
++                     :name:, also one of your servers",
+       default = "💀"
+    )]
+    emoji:         String,
+@@ -266,7 +267,7 @@ struct Options {
+    #[setting(
+       key = "additionalReactEmojis",
+       title = "Emoji for more reactions",
+-      description = "Up to 8, separated by commas. Each is one more request to Discord for every \
++      description = "Up to 8, written the same way. Each is one more request to Discord for every \
+                      click",
+       default = ""
+    )]
+@@ -451,7 +452,7 @@ fn reaction(text: &str) -> Option<String> {
+ }
+ 
+ fn reactions(options: &Options) -> Option<Vec<String>> {
+-   let mut names = vec![reaction(&options.emoji)?];
++   let mut names = vec![options.emoji.split([',', '\n']).find_map(reaction)?];
+    if options.more {
+       let more = options
+          .more_emoji

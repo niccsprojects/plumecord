@@ -77,6 +77,7 @@ fn emoji(stem: &str, names: &[&str], category: Option<&'static str>) -> Emoji {
         stem: stem.to_owned(),
         names: names.iter().map(|&name| name.to_owned()).collect(),
         category,
+        marked: false,
     }
 }
 

@@ -66,7 +66,7 @@ Plumecord builds on other people's work. Each feature also shows its origin on i
 | View raw | view-raw | cmdr-chara |
 | Voice indicator | voice-indicator | Renan Giuliasse, amaanq |
 
-Friend and server counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0. Translate's language lists and the player scripts of Better YouTube embeds and Quieter Spotify embeds are Vencord's, changed for Discord's native client. They are in `crates/plumecord-vencord` with their notice.
+Friend and server counts, New login alerts and Timeout duration are ports of plugins under GPL-3.0. Translate's language lists and the player scripts of Better YouTube embeds and Quieter Spotify embeds are Vencord's, changed for Discord's native client. They are in `crates/plumecord-vencord` with their notice. Character counter finds its place the way Sunbird's character-counter by ganondorofu and komeniki does.
 
 ## Vencord
 
@@ -74,6 +74,7 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 
 | Feature | Plugin | Authors |
 |---|---|---|
+| Character counter | CharacterCounter | thororen, creations |
 | Client theme | ClientTheme | Nuckyz |
 | Better code blocks | ShikiCodeblocks | Vap0r1ze |
 | Better sessions | BetterSessions | amia |
@@ -91,6 +92,7 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 | GIF descriptions | BetterGifAltText | Vendicated |
 | Hide media | HideMedia | Vendicated, c0nnorgg |
 | Image file names | ImageFilename | Vendicated |
+| Jump to top | JumpToTop | Kaerion |
 | Keep current channel | KeepCurrentChannel | Nuckyz |
 | Keep image links | ImageLink | Kyuuhachi, Sqaaakoi |
 | Linked accounts on profiles | ShowConnections | TheKodeToad |
@@ -103,6 +105,7 @@ Friend and server counts, New login alerts and Timeout duration are ports of plu
 | No onboarding delay | NoOnboardingDelay | nekohaxx |
 | One ping per DM | OnePingPerDM | ProffDea |
 | Owner crown | ForceOwnerCrown | D3SOX, Nickyux |
+| Paste stickers | StickerPaste | Im_Banana |
 | Pictures in mentions | MentionAvatars | Vendicated, SerStars |
 | Platform icons | PlatformIndicators | kemo, sunnie, Nuckyz, Vendicated |
 | Quick mention | QuickMention | kemo |
@@ -136,10 +139,12 @@ Better code blocks takes the colors of its 60 themes from [tm-themes](https://gi
 | Copy mention | CopyUserMention | Cortex, castdrian |
 | Copy profile colors | CopyProfileColors | Crxa, Cortex, gir0fa |
 | Copy status links | CopyStatusUrls | sadan |
+| Custom timestamps | CustomTimestamps | rini, nvhhr, Suffocate, Obsidian |
 | Download all attachments | DownloadAllAttachments | dhopcs, ShaunLWM |
 | Export messages | ExportMessages | veygax, dat_insanity |
 | Find reply | FindReply | newwares |
 | Hide messages | HideMessages | yash |
+| Jump to | JumpTo | Samwich, thororen |
 | Keyword notify | KeywordNotify, parts of Sunbird's keyword-notify | camila314, x3rt, benjas333, faukah, amaanq |
 | Link colors | UrlHighlighter | prism |
 | Message click actions | MessageClickActions | Vendicated, keircn, ZcraftElite, omaw |

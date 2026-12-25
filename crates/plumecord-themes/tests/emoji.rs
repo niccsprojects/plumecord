@@ -185,3 +185,38 @@ fn emoji_replace_links_are_recognised() {
         assert_eq!(set_in_link(&link), None, "{link}");
     }
 }
+
+#[test]
+fn codes_and_pasted_emoji_come_out_as_discord_spells_them() {
+    use plumecord_themes::emoji::{leading, named};
+    assert_eq!(named("skull").as_deref(), Some("\u{1f480}"));
+    assert_eq!(named("heart").as_deref(), Some("\u{2764}\u{fe0f}"));
+    assert_eq!(named("one").as_deref(), Some("1\u{fe0f}\u{20e3}"));
+    assert_eq!(named("+1"), named("thumbsup"));
+    assert_eq!(named("no such emoji"), None);
+
+    let heart = "\u{2764}\u{fe0f}";
+    assert_eq!(leading("\u{2764}"), Some((heart.to_owned(), 3)));
+    assert_eq!(
+        leading("\u{2764}\u{fe0f}\u{1f525}"),
+        Some((heart.to_owned(), 6))
+    );
+    let coder = "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}";
+    assert_eq!(
+        leading(&format!("{coder}!")),
+        Some((coder.to_owned(), coder.len()))
+    );
+    let flags = "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}";
+    assert_eq!(leading(flags), Some((flags[..8].to_owned(), 8)));
+    assert_eq!(leading("1 cat"), None);
+    assert_eq!(leading(""), None);
+}
+
+#[test]
+fn every_code_has_an_emoji() {
+    use plumecord_themes::emoji::named;
+    use plumecord_themes::emoji_codes::{CODES, MARKED};
+    assert!(CODES.len() > 3900 && MARKED.len() > 100);
+    assert!(CODES.is_sorted_by(|a, b| a.0 < b.0) && MARKED.is_sorted());
+    assert!(CODES.iter().all(|(code, _)| named(code).is_some()));
+}

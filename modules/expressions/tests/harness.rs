@@ -9,6 +9,26 @@ const THUMB: &str = "\u{1f44d}";
 const THUMB_PATH: &str = "%F0%9F%91%8D";
 const STEP: Duration = Duration::from_millis(200);
 
+scenario!(stickers_wait_only_while_the_toggle_is_on, |app| {
+    assert_eq!(app.tweaks(), []);
+    app.setting("StickerPaste").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::StickerPaste]);
+    assert!(app.requests().is_empty());
+    app.setting("StickerPaste").switch(false);
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(a_missed_sticker_place_keeps_the_toggle_off, |app| {
+    app.refuse("sticker-paste");
+    app.setting("StickerPaste").switch(true);
+    assert_eq!(app.tweaks(), []);
+    assert!(app.running());
+    assert!(
+        app.stored()
+            .contains("the place where a sticker is picked was not found")
+    );
+});
+
 fn person(id: u64, avatar: Option<&str>) -> Value {
     json!({ "id": id.to_string(), "username": "someone", "avatar": avatar })
 }

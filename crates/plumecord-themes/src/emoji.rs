@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
-use crate::emoji_names::{NAMES, STEMS};
+use crate::emoji_codes::{CODES, MARKED};
+use crate::emoji_names::{NAMES, STEMS, UNNAMED};
 
 pub const HOST: &str = "mwittrien.github.io";
 pub const SETS: [&str; 13] = [
@@ -25,6 +26,9 @@ pub const MAX_IMAGE: usize = 256 * 1024;
 pub const MAX_CACHE: u64 = 128 << 20;
 pub const MAX_SIDE: u32 = 160;
 
+const LONGEST: usize = 12;
+const JOINER: char = '\u{200d}';
+const PICTURE: char = '\u{fe0f}';
 const BASE: &str = "https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/";
 const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 const IHDR: [u8; 8] = [0, 0, 0, 13, b'I', b'H', b'D', b'R'];
@@ -45,6 +49,49 @@ pub fn category(name: &str) -> Option<&'static str> {
 #[must_use]
 pub fn name(stem: &str) -> Option<&'static str> {
     found(STEMS, stem)
+}
+
+#[must_use]
+pub fn stem(surrogates: &str) -> String {
+    let joined = surrogates.contains(JOINER);
+    surrogates
+        .chars()
+        .filter(|&point| joined || point != PICTURE)
+        .map(|point| format!("{:x}", u32::from(point)))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn spelled(stem: &str) -> Option<String> {
+    let mut points = stem
+        .split('-')
+        .map(|point| char::from_u32(u32::from_str_radix(point, 16).ok()?));
+    let mut out = String::from(points.next()??);
+    if MARKED.binary_search(&stem).is_ok() {
+        out.push(PICTURE);
+    }
+    for point in points {
+        out.push(point?);
+    }
+    Some(out)
+}
+
+#[must_use]
+pub fn named(code: &str) -> Option<String> {
+    spelled(found(CODES, code)?)
+}
+
+#[must_use]
+pub fn leading(text: &str) -> Option<(String, usize)> {
+    (0..LONGEST).rev().find_map(|last| {
+        let (at, point) = text.char_indices().nth(last)?;
+        let end = at + point.len_utf8();
+        let stem = stem(&text[..end]);
+        (found(STEMS, &stem).is_some() || found(UNNAMED, &stem).is_some())
+            .then(|| spelled(&stem))
+            .flatten()
+            .map(|emoji| (emoji, end))
+    })
 }
 
 #[must_use]

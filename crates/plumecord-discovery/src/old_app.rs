@@ -46,22 +46,49 @@ impl Blocker {
         )
     }
 
-    #[must_use]
-    pub fn needs_phoenix(self) -> String {
-        let name = self.name();
-        format!(
-            "Plumecord needs Discord Phoenix, the new Discord app. {name} keeps Discord on the old \
-             one while \"Block Discord Phoenix\" is on in {name}'s settings.\n\nIf you want to \
-             switch, turn that off there first. Then switch to Phoenix and start this again."
-        )
-    }
-
     fn of(loader: &Path) -> Option<Self> {
         let text = loader.to_str()?.to_ascii_lowercase();
         [Self::Equicord, Self::Vencord]
             .into_iter()
             .find(|blocker| text.contains(&blocker.name().to_ascii_lowercase()))
     }
+}
+
+pub const NEEDS_PHOENIX_TITLE: &str = "You need the new Discord app first";
+
+#[must_use]
+pub fn needs_phoenix(local_app_data: &Path, blocker: Option<Blocker>, in_setup: bool) -> String {
+    let old = has_discord(local_app_data);
+    let found = if old {
+        "This PC still uses the old one."
+    } else {
+        "Plumecord found no Discord on this PC."
+    };
+    let (nothing, again) = if in_setup {
+        (" Nothing was installed.", "open this setup again")
+    } else {
+        ("", "open Plumecord again")
+    };
+    let first = blocker.map_or_else(String::new, |blocker| {
+        let name = blocker.name();
+        format!(
+            "{name} keeps Discord on the old app while \"Block Discord Phoenix\" is on in {name}'s settings. Turn that off there first.\n\n"
+        )
+    });
+    let place = if old {
+        "In Discord"
+    } else {
+        "Install Discord and sign in. There"
+    };
+    format!(
+        "Plumecord only works with Discord's new app, Phoenix. {found}{nothing}\n\n{first}{place}, open User Settings, type Phoenix in the search and choose Switch to Phoenix. Then {again}.\n\nIf there is no such switch, Discord has not opened it for your account yet. Right now it is for people with full Nitro and a few others. It comes to everybody later, so you can only wait."
+    )
+}
+
+fn has_discord(local_app_data: &Path) -> bool {
+    crate::CHANNELS
+        .iter()
+        .any(|(_, root, _)| local_app_data.join(root).join("Update.exe").is_file())
 }
 
 #[must_use]

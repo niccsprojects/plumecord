@@ -1,4 +1,4 @@
-use phoenix_runtime::{Decoration, MenuTarget, Tweak};
+use phoenix_runtime::{Decoration, MenuTarget, MountSlot, Tweak};
 use plugin_harness::{Action, Api, App, Event, Message, Method, Read, Received, scenario};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1255,28 +1255,33 @@ scenario!(a_dm_is_hidden_until_it_is_asked_for, |app| {
     app.setting("HideMessages").switch(true);
     let place = "before-close-dm-only".parse().unwrap();
     let row = |label| app.menu_row(MenuTarget::User, label);
+    let eye = || app.button(MountSlot::DmHeading);
     assert_eq!(row("Hide DM").place(), Some(place));
+    assert_eq!(eye().label(), "No Hidden DMs");
+    eye().press();
+    assert_eq!(eye().label(), "No Hidden DMs");
     let (ada, bob) = (app.user(), app.user());
     let dm = app.dm_with(ada).id();
     let other = app.dm_with(bob).id();
     assert_eq!(dm_rows(app, ada.id()), ["Hide DM"]);
     row("Hide DM").press(ada.id());
-    assert_eq!(hidden_dms(app), [Tweak::HiddenDm(dm)]);
-    assert_eq!(dm_rows(app, bob.id()), ["Hide DM", "Show Hidden DMs"]);
     row("Hide DM").press(bob.id());
     assert_eq!(hidden_dms(app), [Tweak::HiddenDm(dm), Tweak::HiddenDm(other)]);
+    assert_eq!(eye().label(), "Show Hidden DMs");
 
-    row("Show Hidden DMs").press(ada.id());
+    eye().press();
     assert_eq!(hidden_dms(app), []);
-    assert_eq!(dm_rows(app, ada.id()), ["Unhide DM", "Hide Hidden DMs"]);
+    assert_eq!(eye().label(), "Hide Hidden DMs");
+    assert_eq!(dm_rows(app, ada.id()), ["Unhide DM"]);
     row("Unhide DM").press(ada.id());
-    row("Hide Hidden DMs").press(bob.id());
+    eye().press();
     assert_eq!(hidden_dms(app), [Tweak::HiddenDm(other)]);
     assert_eq!(app.toasts(), Vec::<String>::new());
 
     app.setting("showHiddenDms").press();
     assert_eq!(hidden_dms(app), []);
     row("Unhide DM").press(bob.id());
+    assert_eq!(eye().label(), "No Hidden DMs");
     app.setting("showHiddenDms").press();
     assert_eq!(
         app.toasts(),
@@ -1286,6 +1291,21 @@ scenario!(a_dm_is_hidden_until_it_is_asked_for, |app| {
     assert_eq!(app.toasts().last().unwrap(), "Couldn't hide the DM");
     assert_eq!(hidden_dms(app), []);
     assert_eq!(app.requests(), []);
+});
+
+scenario!(without_the_eye_the_menu_shows_hidden_dms, |app| {
+    app.refuse("dm-heading");
+    app.setting("HideMessages").switch(true);
+    let row = |label| app.menu_row(MenuTarget::User, label);
+    let ada = app.user();
+    let dm = app.dm_with(ada).id();
+    row("Hide DM").press(ada.id());
+    assert_eq!(dm_rows(app, ada.id()), ["Unhide DM", "Show Hidden DMs"]);
+    row("Show Hidden DMs").press(ada.id());
+    assert_eq!(hidden_dms(app), []);
+    assert_eq!(dm_rows(app, ada.id()), ["Unhide DM", "Hide Hidden DMs"]);
+    row("Hide Hidden DMs").press(ada.id());
+    assert_eq!(hidden_dms(app), [Tweak::HiddenDm(dm)]);
 });
 
 scenario!(hidden_dms_stay_hidden_after_a_restart_when_asked, |app| {

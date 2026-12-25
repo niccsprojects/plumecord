@@ -2450,7 +2450,9 @@ fn on_update(payload: &Payload) {
         .as_ref()
         .map_or_else(Vec::new, |entry| entry.changes.clone());
     let known = changes.len();
-    if let Some(old) = old.as_ref().filter(|old| old.content != content) {
+    if options.keep_edits
+        && let Some(old) = old.as_ref().filter(|old| old.content != content)
+    {
         changes.push(earlier(old, &changes, at));
     }
     if !removed.is_empty() && options.keep_attachments {

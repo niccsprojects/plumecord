@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use clap::{Args, Subcommand};
 use plumecord_discovery::DiscordChannel;
 use plumecord_update::{
-    Channel, DISCORD_BUILDS, DiscordBuilds, Manifest, Sha256Hex, TrustStore, asset_name,
-    verify_file, verify_manifest,
+    Channel, DISCORD_BUILDS, DiscordBuilds, Sha256Hex, TrustStore, asset_name, verify_file,
+    verify_manifest,
 };
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use crate::compat;
 use crate::dist::{self, discord_builds};
 use crate::locators::compare::{self, CompareArgs};
-use crate::release::verify_signed;
-use crate::sunbird::{io_err, root, with_patched_at};
+use crate::publish::{INSTALL, bundle, page, repo_name, run_gh, upload};
+use crate::sunbird::{git, io_err, root, with_patched_at};
 use crate::watch::{self, WatchArgs};
 use crate::{DistArgs, XtaskError, parse_discord_build};
 
@@ -1128,60 +1128,33 @@ fn open_issue(out: &Path, index: usize, issue: &Issue, dry_run: bool) -> Result<
 }
 
 fn release(out: &Path, plan: &Plan, dry_run: bool) -> Result<(), XtaskError> {
-    let dir = out.join("dist").join("release");
-    let manifest_path = dir.join("manifest.json");
+    let dist = out.join("dist");
     if dry_run {
-        println!("Would publish {} from {}", plan.tag, dir.display());
+        println!("Would publish {} from {}", plan.tag, dist.display());
         return Ok(());
     }
-    verify_signed(&manifest_path, &TrustStore::pinned())?;
-    let bytes = fs::read(&manifest_path).map_err(io_err(manifest_path.display().to_string()))?;
-    let manifest: Manifest = serde_json::from_slice(&bytes)?;
-    if !manifest.keys.add.is_empty() || !manifest.keys.revoke.is_empty() {
+    let root = root();
+    let script = fs::read(root.join(INSTALL)).map_err(io_err(INSTALL))?;
+    let bundle = bundle(&dist, &script, &TrustStore::pinned())?;
+    if !bundle.manifest.keys.add.is_empty() || !bundle.manifest.keys.revoke.is_empty() {
         return Err(fail(
             "the staged manifest changes keys, the pipeline never publishes key changes",
         ));
     }
-    if format!("v{}", manifest.version) != plan.tag {
+    if bundle.tag != plan.tag {
         return Err(fail(format!(
             "the staged manifest is {}, the plan names {}",
-            manifest.version, plan.tag
+            bundle.tag, plan.tag
         )));
     }
-    let view = gh([
-        "release", "view", &plan.tag, "--json", "isDraft", "--jq", ".isDraft",
-    ])?;
-    if view.status.success() {
-        if String::from_utf8_lossy(&view.stdout).trim() == "true" {
-            return Err(fail(format!(
-                "a draft release {} is left over from an earlier run, delete it and run again",
-                plan.tag
-            )));
-        }
-        println!("{} is already published", plan.tag);
-        return Ok(());
-    }
-    if !String::from_utf8_lossy(&view.stderr).contains("not found") {
-        gh_ok(&view, "release view")?;
-    }
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-        .map_err(io_err(dir.display().to_string()))?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .collect();
-    files.sort();
-    let notes = out.join(REPORT);
-    let mut args: Vec<&OsStr> = [
-        "release", "create", &plan.tag, "--title", &plan.tag, "--latest",
-    ]
-    .into_iter()
-    .map(OsStr::new)
-    .collect();
-    args.extend([OsStr::new("--notes-file"), notes.as_os_str()]);
-    args.extend(files.iter().map(|path| path.as_os_str()));
-    print!("{}", gh_ok(&gh(args)?, "release create")?);
-    Ok(())
+    let listed = dist.join("release").join(DISCORD_BUILDS);
+    let builds: DiscordBuilds =
+        serde_json::from_slice(&fs::read(&listed).map_err(io_err(listed.display().to_string()))?)?;
+    let commit = git(&root, &["rev-parse", "HEAD"])?;
+    let news = ["Works with the newest Discord version".to_owned()];
+    fs::write(&bundle.page, page(&bundle, &builds, None, &news))
+        .map_err(io_err(bundle.page.display().to_string()))?;
+    upload(&bundle, Some(&commit), repo_name(), &mut run_gh)
 }
 
 pub fn publish(args: &PublishArgs) -> Result<(), XtaskError> {

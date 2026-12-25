@@ -4,10 +4,12 @@ use std::fs;
 use std::path::Path;
 
 use plumecord_themes::emoji::CATEGORIES;
+pub use plumecord_themes::emoji::stem;
 
 use crate::{XtaskError, tokens};
 
 const OUT: &str = "crates/plumecord-themes/src/emoji_names.rs";
+const CODES: &str = "crates/plumecord-themes/src/emoji_codes.rs";
 const MAX_SURROGATES: u64 = 64;
 const MAX_NAMES: u64 = 16;
 const MIN_EMOJI: usize = 3900;
@@ -76,6 +78,7 @@ pub struct Emoji {
     pub stem: String,
     pub names: Vec<String>,
     pub category: Option<&'static str>,
+    pub marked: bool,
 }
 
 fn is_name(name: &str) -> bool {
@@ -89,17 +92,6 @@ fn is_name(name: &str) -> bool {
 #[must_use]
 pub fn is_gap(gaps: &[&str], name: &str) -> bool {
     gap(gaps, name).is_some()
-}
-
-#[must_use]
-pub fn stem(surrogates: &str) -> String {
-    let joined = surrogates.contains('\u{200d}');
-    surrogates
-        .chars()
-        .filter(|&point| joined || point != '\u{fe0f}')
-        .map(|point| format!("{:x}", u32::from(point)))
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 fn gap<'a>(gaps: &[&'a str], name: &str) -> Option<&'a str> {
@@ -171,6 +163,7 @@ impl<'a> Rdata<'a> {
             .collect::<Option<Vec<_>>>()?;
         Some(Emoji {
             stem: stem(surrogates),
+            marked: surrogates.contains('\u{fe0f}') && !surrogates.contains('\u{200d}'),
             names,
             category: CATEGORIES.get(category).copied(),
         })
@@ -214,6 +207,7 @@ pub fn render(records: &[Emoji], gaps: &[&str], build: &str) -> Result<String, X
         stem,
         names: known,
         category,
+        ..
     } in records
     {
         let first = known[0].as_str();
@@ -253,6 +247,33 @@ pub fn render(records: &[Emoji], gaps: &[&str], build: &str) -> Result<String, X
     Ok(out)
 }
 
+#[must_use]
+pub fn render_codes(records: &[Emoji], build: &str) -> String {
+    let mut codes = BTreeMap::new();
+    let mut marked = BTreeSet::new();
+    for emoji in records {
+        if emoji.marked {
+            marked.insert(emoji.stem.as_str());
+        }
+        for name in &emoji.names {
+            codes
+                .entry(name.as_str())
+                .or_insert_with(|| emoji.stem.as_str());
+        }
+    }
+    let mut out = format!("pub const BUILD: &str = {build:?};\n");
+    out.push_str("pub const CODES: &[(&str, &str)] = &[");
+    for (name, stem) in codes {
+        let _ = write!(out, "({name:?}, {stem:?}),");
+    }
+    out.push_str("];\npub const MARKED: &[&str] = &[");
+    for stem in marked {
+        let _ = write!(out, "{stem:?},");
+    }
+    out.push_str("];\n");
+    out
+}
+
 pub fn generate(exe: Option<&Path>) -> Result<(), XtaskError> {
     let (exe, build) = tokens::exe_and_build(exe)?;
     let bytes = fs::read(&exe).map_err(|source| XtaskError::Io {
@@ -268,8 +289,9 @@ pub fn generate(exe: Option<&Path>) -> Result<(), XtaskError> {
         )));
     }
     tokens::write(OUT, &render(&records, GAPS, &build)?)?;
+    tokens::write(CODES, &render_codes(&records, &build))?;
     println!(
-        "Wrote {OUT} from {} emoji in Discord {build}",
+        "Wrote {OUT} and {CODES} from {} emoji in Discord {build}",
         records.len()
     );
     Ok(())

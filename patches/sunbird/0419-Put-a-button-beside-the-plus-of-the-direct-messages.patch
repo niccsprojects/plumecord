@@ -1,0 +1,461 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 10:07:34 +0100
+Subject: [PATCH] Put a button beside the plus of the direct messages
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/dm_heading.rs  | 211 ++++++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs         |  21 +++
+ crates/runtime-mobile/src/patches/wasm.rs |   5 +-
+ crates/runtime/src/platform.rs            |   1 +
+ crates/runtime/src/wasm/imports.rs        |   1 +
+ crates/sigs/src/locate.rs                 |  11 ++
+ crates/sigs/src/locate/dm_order.rs        |  64 +++++++
+ crates/sigs/src/located.rs                |   4 +
+ 8 files changed, 317 insertions(+), 1 deletion(-)
+ create mode 100644 crates/runtime-desktop/src/dm_heading.rs
+
+diff --git a/crates/runtime-desktop/src/dm_heading.rs b/crates/runtime-desktop/src/dm_heading.rs
+new file mode 100644
+index 00000000..c73e5d3c
+--- /dev/null
++++ b/crates/runtime-desktop/src/dm_heading.rs
+@@ -0,0 +1,211 @@
++use std::{
++   ffi::c_void,
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   ptr,
++   sync::{
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++   },
++};
++
++use phoenix_hook::image::Image;
++
++use crate::{
++   double_click,
++   gpui::{
++      self,
++      RawAnyElement,
++      RcFnVtbl,
++   },
++   inside::{
++      self,
++      Look,
++   },
++   modal,
++   redraw,
++   told::Told,
++};
++
++type PlusFn = unsafe extern "C" fn(
++   *mut RawAnyElement,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++) -> *mut RawAnyElement;
++
++const NAME: &str = "plumecord-dm-heading";
++const SIZE_PX: f32 = 14.0;
++const REST: f32 = 0.8;
++const OFF: f32 = 0.4;
++const GAP_REM: f32 = 0.2;
++const ALIGN_CENTER: u8 = 4;
++
++static PLUS: OnceLock<PlusFn> = OnceLock::new();
++static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
++static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++static TOLD: Told = Told::new();
++const DREW: u64 = 0;
++const FAILED: u64 = 1;
++
++#[derive(Clone, PartialEq, Eq)]
++pub struct Button {
++   pub id:    u64,
++   pub label: String,
++   pub icon:  Option<&'static str>,
++   pub off:   bool,
++}
++
++fn buttons() -> MutexGuard<'static, Vec<Button>> {
++   BUTTONS.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let site = match crate::located::DM_PLUS.get(ix) {
++      Ok(site) => site,
++      Err(err) => {
++         log::warn!("dm heading: {err}, no plugin buttons there");
++         return;
++      },
++   };
++   // SAFETY: runs from `prepare` before Discord's threads, and the locator
++   // checked the arguments of the one call and that it fills an `AnyElement`.
++   if let Some(orig) =
++      unsafe { crate::hook_call::<PlusFn>(image, site, plus as *const () as usize, "dm heading") }
++   {
++      let _ = PLUS.set(orig);
++      log::info!("dm heading: hooked its + @ {site:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   PLUS.get().is_some() && gpui::supports_push_any() && inside::missing().is_none()
++}
++
++fn redraw() {
++   redraw::invalidate_or_fallback(&[redraw::Target::Dms]);
++   crate::accessories::invalidate_discord_windows();
++}
++
++pub fn set(button: Button) {
++   let mut buttons = buttons();
++   if buttons.contains(&button) {
++      return;
++   }
++   match buttons.iter_mut().find(|known| known.id == button.id) {
++      Some(known) => *known = button,
++      None => buttons.push(button),
++   }
++   drop(buttons);
++   redraw();
++}
++
++pub fn remove(id: u64) {
++   let mut buttons = buttons();
++   let before = buttons.len();
++   buttons.retain(|button| button.id != id);
++   let gone = buttons.len() != before;
++   drop(buttons);
++   if gone {
++      redraw();
++   }
++}
++
++unsafe extern "C" fn plus(
++   out: *mut RawAnyElement,
++   icon: usize,
++   id: usize,
++   menu: usize,
++   vtable: usize,
++   window: usize,
++   cx: usize,
++) -> *mut RawAnyElement {
++   // SAFETY: Discord's own arguments.
++   let out = unsafe { PLUS.wait()(out, icon, id, menu, vtable, window, cx) };
++   if !out.is_null() {
++      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
++         let buttons = buttons().clone();
++         if buttons.is_empty() {
++            return;
++         }
++         let done = decorate(out, &buttons).is_some();
++         if TOLD.first(if done { DREW } else { FAILED }) {
++            if done {
++               log::info!("dm heading: drew {} beside the +", buttons.len());
++            } else {
++               log::warn!("dm heading: the buttons could not be built");
++            }
++         }
++      }));
++   }
++   out
++}
++
++fn decorate(out: *mut RawAnyElement, buttons: &[Button]) -> Option<()> {
++   let mut row = gpui::flex(gpui::raw_div()?)?;
++   gpui::style_div(&mut row, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.float(s.at.flex_shrink, 0.0);
++      s.length(s.at.gap[0], gpui::gpui_rems(GAP_REM));
++   });
++   for button in buttons {
++      let look = Look {
++         size: SIZE_PX,
++         lead: 0.0,
++         rest: if button.off { OFF } else { REST },
++      };
++      let wanted = inside::Button {
++         label: button.label.clone(),
++         icon:  button.icon?,
++         token: usize::try_from(button.id).ok()?,
++      };
++      let mut drawn = inside::row(&format!("{NAME}-{}", button.id), &[wanted], look, &PRESS)?;
++      if !gpui::push_any(&mut row, &mut drawn) {
++         return None;
++      }
++   }
++   // SAFETY: takes the element Discord just wrote out of its slot, which holds
++   // an element again before this returns.
++   let mut plus = unsafe { ptr::read(out) };
++   if !gpui::push_any(&mut row, &mut plus) {
++      // SAFETY: puts the untouched element back.
++      unsafe { ptr::write(out, plus) };
++      return None;
++   }
++   gpui::write_any(row, out);
++   Some(())
++}
++
++unsafe fn press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = panic::catch_unwind(|| {
++      // SAFETY: GPUI hands a listener the live press.
++      if phase != modal::PHASE_BUBBLE
++         || !modal::hovered(hitbox, window)
++         || !unsafe { double_click::is_left(event) }
++      {
++         return;
++      }
++      // SAFETY: the live `&mut App` GPUI handed this listener.
++      unsafe { modal::stop_propagation(app) };
++      let Ok(id) = u64::try_from(data.addr()) else {
++         return;
++      };
++      if buttons().iter().any(|button| button.id == id) {
++         modal::page_work(move || phoenix_runtime::wasm_button_pressed(id));
++      }
++   });
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index c7625c99..8e7626a7 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -91,6 +91,8 @@ mod holds;
+ #[cfg(windows)]
+ mod hover_actions;
+ #[cfg(windows)]
++mod dm_heading;
++#[cfg(windows)]
+ mod dm_order;
+ #[cfg(windows)]
+ mod hover_buttons;
+@@ -773,6 +775,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("dm_order", || dm_order::install(&image, &ix));
+    #[cfg(windows)]
++   feature("dm_heading", || dm_heading::install(&image, &ix));
++   #[cfg(windows)]
+    feature("hover_buttons", || hover_buttons::install(&image, &ix));
+    #[cfg(windows)]
+    feature("owner_crown", || owner_crown::install(&image, &ix));
+@@ -1078,6 +1082,10 @@ impl Platform for Desktop {
+          MountSlot::ServerList => server_list::ready(),
+          MountSlot::GifPicker => gif_picker::buttons_ready(),
+          MountSlot::ComposerMenu => context_menu::composer_menu_hooked(),
++         #[cfg(windows)]
++         MountSlot::DmHeading => dm_heading::ready(),
++         #[cfg(not(windows))]
++         MountSlot::DmHeading => false,
+       };
+       if !drawn {
+          return Err(UiRefusal::NotFoundInThisBuild);
+@@ -1171,6 +1179,15 @@ impl Platform for Desktop {
+             };
+             context_menu::set_composer_row(id, label, icon);
+          },
++         #[cfg(windows)]
++         Some(MountSlot::DmHeading) => dm_heading::set(dm_heading::Button {
++            id,
++            label,
++            icon: button.icon.as_ref().and_then(icons::path),
++            off: button.disabled,
++         }),
++         #[cfg(not(windows))]
++         Some(MountSlot::DmHeading) => {},
+          None => {},
+       }
+    }
+@@ -1186,6 +1203,10 @@ impl Platform for Desktop {
+          Some(MountSlot::ServerList) => server_list::remove(&[id]),
+          Some(MountSlot::GifPicker) => gif_picker::remove(id),
+          Some(MountSlot::ComposerMenu) => context_menu::remove_composer_row(id),
++         #[cfg(windows)]
++         Some(MountSlot::DmHeading) => dm_heading::remove(id),
++         #[cfg(not(windows))]
++         Some(MountSlot::DmHeading) => {},
+          None => folder_icons::remove(id),
+       }
+    }
+diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
+index c4dcce32..e595acd4 100644
+--- a/crates/runtime-mobile/src/patches/wasm.rs
++++ b/crates/runtime-mobile/src/patches/wasm.rs
+@@ -295,7 +295,10 @@ pub fn mount_button(
+       MountSlot::ComposerActions => Target::Composer,
+       MountSlot::HeaderActions => Target::Header,
+       MountSlot::GifPicker => Target::GifPicker,
+-      MountSlot::ServerList | MountSlot::AccountActions | MountSlot::ComposerMenu => {
++      MountSlot::ServerList
++      | MountSlot::AccountActions
++      | MountSlot::ComposerMenu
++      | MountSlot::DmHeading => {
+          return Err(UiRefusal::NotOnThisPlatform);
+       },
+    };
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index c0775771..d29e6c24 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -58,6 +58,7 @@ pub enum MountSlot {
+    /// Beside the search bar in the GIF picker.
+    GifPicker,
+    ComposerMenu,
++   DmHeading,
+ }
+ 
+ #[derive(Clone, Debug)]
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index cbe93410..ffdd8fd6 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -2597,6 +2597,7 @@ fn slot_named(name: &str) -> Option<MountSlot> {
+       "server-list" => MountSlot::ServerList,
+       "gif-picker" => MountSlot::GifPicker,
+       "composer-menu" => MountSlot::ComposerMenu,
++      "dm-heading" => MountSlot::DmHeading,
+       _ => return None,
+    })
+ }
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 90f7137e..742fbb3a 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1280,6 +1280,17 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "dm heading plus",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         dm_order::dm_plus(ix).map(|site| format!("{site:#x}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "right click menu",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/dm_order.rs b/crates/sigs/src/locate/dm_order.rs
+index 1aadf351..57055575 100644
+--- a/crates/sigs/src/locate/dm_order.rs
++++ b/crates/sigs/src/locate/dm_order.rs
+@@ -12,6 +12,7 @@ use crate::{
+       Func,
+       Index,
+    },
++   layout,
+ };
+ 
+ const EMPTY: &[u8] = b"dm-empty";
+@@ -45,6 +46,69 @@ pub fn dm_order(ix: &Index<'_>) -> Found<usize> {
+    }
+ }
+ 
++const MORE: &[u8] = b"dm-header-more-tree";
++const PLUS_WORDS: usize = 7;
++
++pub fn dm_plus(ix: &Index<'_>) -> Found<usize> {
++   const CALLS: usize = 2;
++   const HALF: u64 = layout::ANY_ELEMENT as u64 / 2;
++   let heading = ix.literal(MORE).one("dm heading")?;
++   let body = insns(ix, &heading);
++   let texts = ix.text(MORE);
++   let loads = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && texts
++               .iter()
++               .any(|&text| insn.ip_rel_memory_address() == text as u64)
++      })
++      .map(|(at, _)| at)
++      .collect::<Vec<_>>();
++   let load = crate::one("the id of the dm heading's +", &loads)?;
++   let (at, call) = body[load..]
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| insn.mnemonic() == Mnemonic::Call)
++      .nth(CALLS - 1)
++      .map(|(at, insn)| (load + at, insn))
++      .ok_or("the dm heading calls nothing for its +")?;
++   if call.op0_kind() != OpKind::NearBranch64 {
++      return Err("the dm heading's + is built through a pointer".to_owned());
++   }
++   let site = usize::try_from(call.ip()).map_err(|err| err.to_string())?;
++   let plus = usize::try_from(call.near_branch64()).map_err(|err| err.to_string())?;
++   if ix.call_sites(plus).len() != 1 {
++      return Err(format!("{plus:#x} builds more than the dm heading's +"));
++   }
++   match phoenix_hook::x86::stack_arity(ix.image, plus)? {
++      PLUS_WORDS => {},
++      words => return Err(format!("{plus:#x} takes {words} words, not {PLUS_WORDS}")),
++   }
++   let out = body[load..at]
++      .iter()
++      .rfind(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == Register::RCX)
++      .map(|insn| (insn.memory_base(), insn.memory_displacement64()))
++      .ok_or("the dm heading's + goes nowhere")?;
++   let moved = |from: u64| {
++      body[at + 1..].iter().any(|insn| {
++         matches!(
++            insn.mnemonic(),
++            Mnemonic::Movups | Mnemonic::Movdqu | Mnemonic::Movaps
++         ) && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == out.0
++            && insn.memory_displacement64() == from
++      })
++   };
++   if moved(out.1) && moved(out.1.wrapping_add(HALF)) {
++      Ok(site)
++   } else {
++      Err(format!("what {plus:#x} fills is no element"))
++   }
++}
++
+ fn walks_ids(after: &[Instruction]) -> bool {
+    const NEAR: usize = 3;
+    after.iter().take(NEAR).any(|insn| {
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 4099ff92..dcb78697 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -903,6 +903,8 @@ pub static EMBED_PLAYER: Locator<locate::embed_player::EmbedPlayer> =
+    });
+ pub static DM_ORDER: Locator<usize> =
+    Locator::new("dm_order::dm_order", |ix| locate::dm_order::dm_order(ix));
++pub static DM_PLUS: Locator<usize> =
++   Locator::new("dm_order::dm_plus", |ix| locate::dm_order::dm_plus(ix));
+ pub static ROW_PICTURE: Locator<menu::RowPicture> = Locator::new("menu::row_picture", |ix| {
+    menu::row_picture(ix, &MESSAGE_CONTEXT_MENU.get(ix)?, SEARCH_MENU.get(ix)?.build)
+ });
+@@ -1108,6 +1110,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &DM_ORDER,
+    #[cfg(windows)]
++   &DM_PLUS,
++   #[cfg(windows)]
+    &ROW_PICTURE,
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    &RICH_TEXT_FOCUS,

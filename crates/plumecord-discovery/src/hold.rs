@@ -134,7 +134,7 @@ pub fn plan(inputs: &Inputs<'_>) -> Plan {
     }
 }
 
-pub const MOVED_OFF_NOTICE: &str = "You chose to update Discord before Plumecord supports the new version, so Discord opens without Plumecord until you install a newer Plumecord.";
+pub const MOVED_OFF_NOTICE: &str = "You chose to update Discord before Plumecord supports the new version, so Discord opens without Plumecord for now. Plumecord looks for an update every hour and asks you when it is ready.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

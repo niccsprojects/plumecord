@@ -440,7 +440,7 @@ fn notice_names_the_build() {
     let v = Version::new(2, 0, 101_558);
     assert_eq!(
         notice(Reason::Unsupported, &v, &[]),
-        "Plumecord does not support Discord 2.0.101558 yet, so Discord starts without Plumecord until there is a newer Plumecord."
+        "Plumecord does not support Discord 2.0.101558 yet, so Discord starts without it for now. You don't have to do anything. Keep opening Discord with the Plumecord icon, it looks for an update each time and comes back once there is one."
     );
     let older = [Version::new(2, 0, 101_321)];
     assert_eq!(

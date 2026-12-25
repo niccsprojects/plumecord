@@ -57,10 +57,12 @@ fn every_setting_has_a_rule() {
                     .settings
                     .keys()
                     .filter(|key| {
-                        toggle
-                            .import
-                            .get(name)
-                            .is_none_or(|rules| !rules.contains_key(*key))
+                        let inside = format!("{key}.");
+                        toggle.import.get(name).is_none_or(|rules| {
+                            !rules
+                                .keys()
+                                .any(|rule| rule == *key || rule.starts_with(&inside))
+                        })
                     })
                     .map(|key| format!("{name} {key}"))
                     .collect::<Vec<_>>()

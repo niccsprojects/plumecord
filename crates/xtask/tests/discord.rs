@@ -473,6 +473,7 @@ fn every_workflow_job_waits_for_the_owner_switch() {
             "${{ env.WORK }}/plan.json",
             "${{ env.WORK }}/report.md",
             "${{ env.WORK }}/dist/release/",
+            "${{ env.WORK }}/dist/Plumecord-*-source.zip",
         ]
     );
     let secrets: Vec<&str> = workflow

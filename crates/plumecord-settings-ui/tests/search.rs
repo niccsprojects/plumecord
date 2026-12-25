@@ -59,6 +59,15 @@ fn search_ignores_case_dashes_and_word_order() {
 }
 
 #[test]
+fn search_finds_a_feature_by_what_it_does() {
+    assert_eq!(card_ids("one click"), ["message-actions"]);
+    assert_eq!(
+        row_ids("privacy-shield", "tracking parameters").unwrap(),
+        ["ClearUrls"]
+    );
+}
+
+#[test]
 fn empty_query_matches_everything() {
     assert!(matches("", &[]));
     assert!(matches("   ", &["anything"]));

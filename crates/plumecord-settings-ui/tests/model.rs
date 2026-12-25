@@ -6,7 +6,7 @@ use common::{index, installed, module, plugin};
 use plumecord_manifest::{Grant, Risk};
 use plumecord_settings_ui::model::{
     ACCOUNT_RISK_WARNING, Call, PluginView, Snapshot, Target, ToggleRow, ToggleState, calls, cards,
-    exceeds, joined, page, risk_label, third_party, version_line,
+    exceeds, joined, not_working, page, risk_label, third_party, turned_on, version_line,
 };
 
 fn row<'a>(rows: &'a [ToggleRow], id: &str) -> &'a ToggleRow {
@@ -52,6 +52,29 @@ fn cards_count_on_and_total() {
     );
     assert_eq!(cards[1].name, "Privacy Shield");
     assert_eq!(cards[1].summary, "Blocks tracking and analytics");
+}
+
+#[test]
+fn lists_name_features_by_their_titles() {
+    let index = index();
+    let mut actions = module(
+        "message-actions",
+        true,
+        &[("QuickReply", true), ("ReadAll", true)],
+    );
+    actions
+        .unavailable
+        .insert("ReadAll".to_owned(), "gif_picker".to_owned());
+    let plugins = replace(installed(), actions);
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &plugins,
+    };
+    assert_eq!(
+        turned_on(&snapshot),
+        ["Quick reply", "Block Discord analytics"]
+    );
+    assert_eq!(not_working(&snapshot), ["Mark all read"]);
 }
 
 #[test]

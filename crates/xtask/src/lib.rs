@@ -17,6 +17,7 @@ pub mod new_module;
 pub mod notices;
 pub mod patched;
 pub mod probe;
+pub mod publish;
 pub mod reach;
 pub mod release;
 pub mod series;
@@ -58,6 +59,10 @@ pub enum Command {
     Dist(DistArgs),
     #[command(about = "Pack the signed release into Plumecord-Setup.exe")]
     Setup(SetupArgs),
+    #[command(
+        about = "Test, build, sign and check a release, show what would be uploaded, and publish it with --upload"
+    )]
+    Release(publish::ReleaseArgs),
     #[command(
         about = "Release support for new Discord builds the published release already handles, without a rebuild"
     )]
@@ -539,6 +544,7 @@ pub fn run(command: &Command) -> Result<(), XtaskError> {
         Command::Sign(args) => release::sign_command(args),
         Command::Dist(args) => dist::dist(args, &plumecord_update::TrustStore::pinned()),
         Command::Setup(args) => release::setup_command(args),
+        Command::Release(args) => publish::release(args),
         Command::Compat(args) => compat::compat_command(args),
         Command::Commits(args) => commits::run(&args.range),
         Command::NewModule(args) | Command::Module(ModuleCmd::New(args)) => new_module::run(args),

@@ -42,6 +42,11 @@ thread_local! {
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
         Toggle::WhoReacted => reactors::watch().map(Held::Reactors),
+        Toggle::StickerPaste => take("sticker-paste").map(Held::Switch).map_err(|_| {
+            "the place where a sticker is picked was not found in this Discord version, so \
+             Discord sends stickers as usual"
+                .into()
+        }),
         Toggle::FavoriteEmojiFirst => {
             take("favorite-emoji-first").map(Held::Switch).map_err(|_| {
                 "the emoji list was not found in this Discord version, so it keeps its order".into()

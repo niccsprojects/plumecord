@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use actions::{Activity, ROWS, StatusButton};
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Pacer, Status, Switchboard, Unavailable, retry_after_ms};
 use sunbird::plugin::discord::{
     Interceptor, Method, Request, RequestError, Response, Route, get, observe,
@@ -24,7 +25,7 @@ use sunbird::plugin::json::Value as Json;
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::settings::Value;
 use sunbird::plugin::tweaks::{Held as Switch, take};
-use sunbird::plugin::types::Icon;
+use sunbird::plugin::types::{Icon, Place};
 use sunbird::plugin::ui::{
     Action, Choice, MenuTarget, MessageAction, Rendered, add_menu_action, add_message_action, copy,
     current_place, toast,
@@ -77,6 +78,7 @@ enum Hook {
     UnhideDm,
     ShowDms,
     VeilDms,
+    DmEye,
 }
 
 #[expect(
@@ -720,6 +722,12 @@ module! {
                 Hook::CopyFile => transfer::copy_text_file(message).await,
                 Hook::Mention => quick::mention(message),
                 _ => {}
+            }
+        }
+
+        async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+            if tag == Hook::DmEye && matches!(event, UiEvent::Press) {
+                dms::look();
             }
         }
 

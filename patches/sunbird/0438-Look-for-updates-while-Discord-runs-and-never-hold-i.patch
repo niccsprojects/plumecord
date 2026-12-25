@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:19:13 +0100
+Subject: [PATCH] Look for updates while Discord runs and never hold it up for
+ long
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/helper.rs | 31 ++++++++++++++----
+ crates/inject/src/main.rs   | 64 ++++++++++++++++++++++++++++++++++---
+ 2 files changed, 83 insertions(+), 12 deletions(-)
+
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index 5ed702bb..936212dc 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -61,6 +61,7 @@ use crate::{
+    windows::{
+       NOTICE,
+       Selection,
++      UPDATE_CHECK_ARG,
+       ask,
+       close,
+       conf_is,
+@@ -99,6 +100,8 @@ const QUERY_LIMITED: u32 = 0x1000;
+ const ALREADY_EXISTS: i32 = 183;
+ const WAIT_ABANDONED: u32 = 0x80;
+ const WINDOW_CLASS: &str = "Zed::Window";
++const FIRST_UPDATE_CHECK: Duration = Duration::from_mins(10);
++const UPDATE_CHECK_EVERY: Duration = Duration::from_hours(4);
+ 
+ static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
+ 
+@@ -298,6 +301,12 @@ struct Vanilla {
+    created: u64,
+ }
+ 
++fn timer(id: usize, every: Duration) -> usize {
++   let every = u32::try_from(every.as_millis()).unwrap_or(u32::MAX);
++   // SAFETY: no window and no callback, so it only posts `WM_TIMER` to this thread.
++   unsafe { SetTimer(ptr::null_mut(), id, every, ptr::null()) }
++}
++
+ struct Helper<'a> {
+    local:    &'a Path,
+    home:     &'a Path,
+@@ -306,6 +315,7 @@ struct Helper<'a> {
+    backoff:  Backoff,
+    launcher: Option<(Child, Handle)>,
+    timer:    usize,
++   updates:  usize,
+    sign_in:  Option<Instant>,
+ }
+ 
+@@ -461,16 +471,18 @@ impl Helper<'_> {
+ 
+    fn watch_support(&mut self, now: bool) {
+       if self.timer == 0 {
+-         let every = u32::try_from(hold::CHECK_EVERY.as_millis()).unwrap_or(u32::MAX);
+-         self.timer = unsafe { SetTimer(ptr::null_mut(), 0, every, ptr::null()) };
++         self.timer = timer(0, hold::CHECK_EVERY);
+       }
+       if now {
+          self.check_support();
+       }
+    }
+ 
+-   fn timer_fired(&mut self) {
+-      if HoldState::load(self.home).is_some_and(|saved| saved.moved_off.is_some())
++   fn timer_fired(&mut self, fired: usize) {
++      if fired == self.updates {
++         self.updates = timer(self.updates, UPDATE_CHECK_EVERY);
++         self.ask_launcher(UPDATE_CHECK_ARG);
++      } else if HoldState::load(self.home).is_some_and(|saved| saved.moved_off.is_some())
+          && self.install().is_some()
+       {
+          self.check_support();
+@@ -481,14 +493,18 @@ impl Helper<'_> {
+    }
+ 
+    fn check_support(&self) {
++      self.ask_launcher(hold::SUPPORT_CHECK_ARG);
++   }
++
++   fn ask_launcher(&self, what: &str) {
+       if let Err(err) = Command::new(self.home.join(LAUNCHER))
+-         .arg(hold::SUPPORT_CHECK_ARG)
++         .arg(what)
+          .current_dir(self.home)
+          .spawn()
+       {
+          log(
+             self.home,
+-            &format!("helper: could not ask the launcher about Discord support: {err}"),
++            &format!("helper: could not start the launcher with {what}: {err}"),
+          );
+       }
+    }
+@@ -616,6 +632,7 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+       backoff: Backoff::default(),
+       launcher: None,
+       timer: 0,
++      updates: timer(0, FIRST_UPDATE_CHECK),
+       sign_in: login.then(Instant::now),
+    };
+    let mut msg = Msg {
+@@ -634,7 +651,7 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+             helper.consider(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
+          },
+          (true, WM_LAUNCHER_DONE) => helper.launcher_done(),
+-         (true, WM_TIMER) => helper.timer_fired(),
++         (true, WM_TIMER) => helper.timer_fired(msg.wparam),
+          (true, WM_ANSWER) => {
+             helper.answered(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
+          },
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index d566ee1f..5fa5ce10 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -273,6 +273,9 @@ mod windows {
+       }
+    }
+ 
++   pub const UPDATE_CHECK_ARG: &str = "--update-check";
++   const TAKE_UPDATE_ARG: &str = "--take-update";
++
+    const FIRST_INSTALL: &str = "Client mods like Plumecord are against Discord's Terms of Service. \
+                                 Discord can see that your client is modified, and that can put \
+                                 your account at risk.\n\nOK installs Plumecord. Cancel changes \
+@@ -925,7 +928,7 @@ mod windows {
+       if !raised {
+          return None;
+       }
+-      let background = [HELPER_ARG, LOGIN_ARG, hold::SUPPORT_CHECK_ARG];
++      let background = [HELPER_ARG, LOGIN_ARG, hold::SUPPORT_CHECK_ARG, UPDATE_CHECK_ARG];
+       let quiet = args.into_iter().any(|arg| background.iter().any(|name| arg == *name));
+       Some(if quiet { Refusal::Quiet } else { Refusal::Told })
+    }
+@@ -948,6 +951,10 @@ mod windows {
+          println!("{}", missing.join("\n"));
+          std::process::exit(3);
+       }
++      if args.next_if(|arg| arg == TAKE_UPDATE_ARG).is_some() {
++         let folder = PathBuf::from(args.next().context("--take-update needs a folder")?);
++         std::process::exit(take_update(&folder, &home));
++      }
+       if let Some(refusal) = refusal(crate::start::raised(), env::args_os().skip(1)) {
+          if refusal == Refusal::Told {
+             alert(RAISED);
+@@ -957,6 +964,10 @@ mod windows {
+       if args.next_if(|arg| arg == HELPER_ARG).is_some() {
+          return crate::helper::run(&local, &home, args.any(|arg| arg == LOGIN_ARG));
+       }
++      if args.next_if(|arg| arg == UPDATE_CHECK_ARG).is_some() {
++         update_check(&local, &home);
++         return Ok(());
++      }
+       if args.next_if(|arg| arg == SHORTCUTS_ARG).is_some() {
+          rename_shortcuts(&home, &args.next().unwrap_or_default());
+       }
+@@ -1656,10 +1667,16 @@ mod windows {
+    }
+ 
+    fn check_for_update(home: &Path, channel: &str, limit: Duration) -> Result<Outcome, Failure> {
++      let began = Instant::now();
+       let state = crate::update::load_state(&home.join(STATE)).map_err(Failure::Check)?;
+       let mut nothing_there = false;
+-      let outcome = crate::update::update(home, &state, limit, &mut |name, cap, limit| {
+-         fetch(channel, name, cap, limit).inspect_err(|err| {
++      let outcome = crate::update::update(home, &state, limit, &mut |name, cap, each| {
++         let left = if limit < CHECK_TIMEOUT {
++            each.min(limit.saturating_sub(began.elapsed()))
++         } else {
++            each
++         };
++         fetch(channel, name, cap, left).inspect_err(|err| {
+             nothing_there |=
+                name == crate::update::MANIFEST && err.to_string().ends_with(": HTTP 404");
+          })
+@@ -1860,6 +1877,43 @@ mod windows {
+       }
+    }
+ 
++   fn update_check(local: &Path, home: &Path) {
++      let Selection::Start(install) = pick(local, home, saved_root(home).as_deref()) else {
++         return;
++      };
++      if !home.join(LOADER).is_file() || !auto_update(local, &install.dir) {
++         return;
++      }
++      match channel() {
++         Ok(channel) => finish_check(home, &channel),
++         Err(err) => log(home, &describe(&err)),
++      }
++   }
++
++   fn take_update(folder: &Path, home: &Path) -> i32 {
++      if folder == home || same_file(folder, home) {
++         println!("refused: {} is the install in use", folder.display());
++         return 3;
++      }
++      let taken = channel()
++         .map_err(Failure::Check)
++         .and_then(|channel| check_for_update(folder, &channel, CHECK_TIMEOUT));
++      match taken {
++         Ok(outcome) => {
++            println!("{outcome:?}");
++            0
++         },
++         Err(Failure::Check(err)) => {
++            println!("refused: {}", describe(&err));
++            3
++         },
++         Err(Failure::Commit(err)) => {
++            println!("refused: {err}");
++            3
++         },
++      }
++   }
++
+    fn fetched(home: &Path, channel: &str) -> misstep::Result<Option<Assets>> {
+       let state = crate::update::load_state(&home.join(STATE))?;
+       crate::update::download(home, &state, &mut |name, cap, limit| {
+@@ -2123,7 +2177,7 @@ mod windows {
+             assert_eq!(refusal(true, args), Some(Refusal::Told), "{args:?}");
+             assert_eq!(refusal(false, args), None, "{args:?}");
+          }
+-         for args in [&["--helper", "--login"][..], &["--login"], &["--support-check"]] {
++         for args in [&["--helper", "--login"][..], &["--login"], &["--support-check"], &["--update-check"]] {
+             assert_eq!(refusal(true, args), Some(Refusal::Quiet), "{args:?}");
+             assert_eq!(refusal(false, args), None, "{args:?}");
+          }
+@@ -2664,7 +2718,7 @@ mod windows {
+          use crate::update::tests::LOADER;
+ 
+          let home = installed_home("check-slow");
+-         for delay in [Duration::from_secs(20), LIMIT * 2 / 3] {
++         for delay in [Duration::from_secs(20), LIMIT * 2 / 3, LIMIT / 4] {
+             let (prepared, took) = prepared(&home, &release(delay, LOADER), LIMIT);
+             assert!(prepared.late);
+             assert!(took >= LIMIT && took < LIMIT + SLACK, "{took:?}");

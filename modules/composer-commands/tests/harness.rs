@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use phoenix_runtime::CommandOutcome;
+use phoenix_runtime::{CommandOutcome, Tweak};
 use plugin_harness::{App, scenario};
 use serde_json::json;
 
@@ -39,10 +39,7 @@ fn sent(app: &App, name: &str, typed: &str) -> String {
 
 fn shown(app: &App, name: &str, typed: &str) -> Vec<String> {
     let _ = app.took();
-    assert!(matches!(
-        app.command(name, typed),
-        CommandOutcome::Nothing
-    ));
+    assert!(matches!(app.command(name, typed), CommandOutcome::Nothing));
     app.took()
         .iter()
         .map(|message| message.content().to_owned())
@@ -70,26 +67,23 @@ scenario!(a_tag_becomes_a_command_that_sends_its_text, |app| {
     on(app);
     create(app, "greet", "Hello {{user}}! I am {{mood = great}}.\\nBye");
     assert!(!app.page_open(), "saving closes the window");
-    assert_eq!(
-        sent(app, "greet", "Ada"),
-        "Hello Ada! I am great.\nBye"
-    );
+    assert_eq!(sent(app, "greet", "Ada"), "Hello Ada! I am great.\nBye");
     assert_eq!(
         sent(app, "greet", "Ada tired"),
         "Hello Ada! I am tired.\nBye"
     );
     assert_eq!(names(app), ["greet"]);
-    assert!(app.requests().is_empty(), "Discord sends it, not the module");
+    assert!(
+        app.requests().is_empty(),
+        "Discord sends it, not the module"
+    );
 });
 
 scenario!(ephemeral_keeps_the_answer_to_yourself, |app| {
     let _ = app.dm().open();
     on(app);
     create(app, "greet", "Hello https://example.org");
-    assert_eq!(
-        shown(app, "greet", "true"),
-        ["Hello https://example.org"]
-    );
+    assert_eq!(shown(app, "greet", "true"), ["Hello https://example.org"]);
     assert_eq!(sent(app, "greet", "false"), "Hello https://example.org");
     assert!(app.toasts().is_empty());
 });
@@ -321,4 +315,29 @@ scenario!(tags_from_vencord_come_once, |app| {
     assert_eq!(names(app), ["greet"]);
     app.restart();
     assert_eq!(names(app), ["greet"]);
+});
+
+scenario!(the_count_follows_its_colors, |app| {
+    app.setting("colorEffects").switch(false);
+    assert_eq!(app.tweaks(), []);
+    app.setting("CharacterCounter").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::CharacterCount(false)]);
+    app.setting("colorEffects").switch(true);
+    assert_eq!(app.tweaks(), [Tweak::CharacterCount(true)]);
+    app.setting("CharacterCounter").switch(false);
+    assert_eq!(app.tweaks(), []);
+});
+
+scenario!(a_count_that_was_not_found_leaves_commands_on, |app| {
+    app.refuse("character-count");
+    app.setting("CharacterCounter").switch(true);
+    on(app);
+    assert_eq!(app.tweaks(), []);
+    assert!(app.running());
+    assert!(
+        app.stored()
+            .contains("the character count was not found in this Discord version")
+    );
+    create(app, "hello", "world");
+    assert_eq!(sent(app, "hello", ""), "world");
 });

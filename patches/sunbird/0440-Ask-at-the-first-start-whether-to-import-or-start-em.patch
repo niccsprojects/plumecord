@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:24:23 +0100
+Subject: [PATCH] Ask at the first start whether to import or start empty
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/onboarding.rs     | 125 +++++++++++++++++--
+ crates/runtime-desktop/src/vencord_import.rs |  68 +++++++++-
+ 2 files changed, 177 insertions(+), 16 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
+index 00e04041..f5421fd5 100644
+--- a/crates/runtime-desktop/src/onboarding.rs
++++ b/crates/runtime-desktop/src/onboarding.rs
+@@ -21,6 +21,7 @@ use std::{
+ };
+ 
+ use phoenix_runtime::discord;
++use plumecord_import::Install;
+ 
+ use crate::{
+    config::{
+@@ -37,6 +38,7 @@ use crate::{
+       DesktopOs as _,
+       Os,
+    },
++   vencord_import,
+ };
+ 
+ /// How long Discord's window may take to draw its first frame after sign-in.
+@@ -48,6 +50,7 @@ const RENDER_POLL: Duration = Duration::from_millis(250);
+ static PAGE: AtomicU64 = AtomicU64::new(0);
+ static ANSWERED: AtomicBool = AtomicBool::new(false);
+ static OPEN_SETTINGS: LazyLock<modal::OnPress> = LazyLock::new(|| Arc::new(done));
++static FOUND: LazyLock<Vec<Install>> = LazyLock::new(vencord_import::found);
+ 
+ /// Shows the modal once Discord draws, on a thread of its own.
+ pub fn start() {
+@@ -95,7 +98,10 @@ fn open() {
+ }
+ 
+ fn spec() -> PageModalSpec {
+-   let config = config::load();
++   spec_for(config::load(), vencord_import::subject(&FOUND).as_deref())
++}
++
++fn spec_for(config: LauncherConfig, subject: Option<&str>) -> PageModalSpec {
+    let switch =
+       |id: &str, label: &str, description: &str, checked, set: fn(&mut LauncherConfig, bool)| {
+          ModalSection::Switch {
+@@ -106,7 +112,7 @@ fn spec() -> PageModalSpec {
+             on_toggle: Arc::new(move |on| toggle(|config| set(config, on))),
+          }
+       };
+-   PageModalSpec {
++   let mut spec = PageModalSpec {
+       title:    "Welcome to Plumecord".to_owned(),
+       sections: vec![
+          #[cfg(not(windows))]
+@@ -121,8 +127,8 @@ fn spec() -> PageModalSpec {
+             title: None,
+             text:  "Plumecord is running, and almost every feature starts off. \
+                     Only Open account badge is on, so the taskbar counts just the account \
+-                    you have open. Turn on what you like in User Settings under Plumecord \
+-                    Settings."
++                    you have open. Everything can be changed later in User Settings under \
++                    Plumecord Settings."
+                .to_owned(),
+          },
+          switch(
+@@ -139,14 +145,61 @@ fn spec() -> PageModalSpec {
+             config.auto_update,
+             |config, on| config.auto_update = on,
+          ),
+-         ModalSection::Buttons {
+-            title:   None,
+-            buttons: buttons(),
+-         },
+       ],
++   };
++   let Some(subject) = subject else {
++      spec.sections.push(ModalSection::Buttons {
++         title:   None,
++         buttons: buttons(),
++      });
++      return spec;
++   };
++   spec.sections.push(way(
++      &format!("Turns on what you have on in {subject}. You see the full list first"),
++      ModalButton {
++         label:    format!("Import from {subject}"),
++         danger:   false,
++         primary:  true,
++         on_press: Arc::new(import),
++      },
++   ));
++   let (label, on_press): (_, modal::OnPress) = if settings_open() {
++      ("Pick features", Arc::clone(&OPEN_SETTINGS))
++   } else {
++      ("Start with nothing", Arc::new(done))
++   };
++   spec.sections.push(way(
++      "Nothing is turned on for you, you pick what you like",
++      ModalButton {
++         label: label.to_owned(),
++         danger: false,
++         primary: false,
++         on_press,
++      },
++   ));
++   spec
++}
++
++fn way(about: &str, button: ModalButton) -> ModalSection {
++   ModalSection::Buttons {
++      title:   Some(about.to_owned()),
++      buttons: vec![button],
+    }
+ }
+ 
++fn import() {
++   done();
++   vencord_import::start_found(FOUND.clone());
++}
++
++fn settings_open() -> bool {
++   #[cfg(any(x86_desktop, target_os = "macos"))]
++   let ready = crate::gpui_shortcuts::ready();
++   #[cfg(not(any(x86_desktop, target_os = "macos")))]
++   let ready = false;
++   ready
++}
++
+ fn done() {
+    modal::close_page(PAGE.load(Ordering::Acquire));
+    finish();
+@@ -163,15 +216,13 @@ pub fn pressed(press: &modal::OnPress) {
+ }
+ 
+ fn buttons() -> Vec<ModalButton> {
+-   #[cfg_attr(not(any(x86_desktop, target_os = "macos")), expect(unused_mut))]
+    let mut buttons = vec![ModalButton {
+       label:    "Save & Continue".to_owned(),
+       danger:   false,
+       primary:  true,
+       on_press: Arc::new(done),
+    }];
+-   #[cfg(any(x86_desktop, target_os = "macos"))]
+-   if crate::gpui_shortcuts::ready() {
++   if settings_open() {
+       buttons.push(ModalButton {
+          label:    "Open Plumecord Settings".to_owned(),
+          danger:   false,
+@@ -197,5 +248,55 @@ fn finish() {
+    ANSWERED.store(true, Ordering::Release);
+    config::update(|config| config.onboarded = true);
+    config::save_or_report();
+-   crate::vencord_import::after_start();
++   if !FOUND.is_empty() {
++      vencord_import::offered();
++   }
++   vencord_import::after_start();
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn labels(spec: &PageModalSpec) -> Vec<(Option<&str>, &str, bool)> {
++      spec
++         .sections
++         .iter()
++         .filter_map(|section| {
++            match section {
++               ModalSection::Buttons { title, buttons } => Some((title.as_deref(), buttons)),
++               _ => None,
++            }
++         })
++         .flat_map(|(title, buttons)| {
++            buttons
++               .iter()
++               .map(move |button| (title, button.label.as_str(), button.primary))
++         })
++         .collect()
++   }
++
++   #[test]
++   fn a_found_setup_gives_two_ways_to_start() {
++      let spec = spec_for(LauncherConfig::default(), Some("Equicord"));
++      assert_eq!(labels(&spec), [
++         (
++            Some("Turns on what you have on in Equicord. You see the full list first"),
++            "Import from Equicord",
++            true
++         ),
++         (
++            Some("Nothing is turned on for you, you pick what you like"),
++            "Start with nothing",
++            false
++         ),
++      ]);
++   }
++
++   #[test]
++   fn without_another_mod_nothing_about_an_import_shows() {
++      let spec = spec_for(LauncherConfig::default(), None);
++      assert_eq!(labels(&spec)[0], (None, "Save & Continue", true));
++      assert!(labels(&spec).iter().all(|(_, label, _)| !label.contains("Import")));
++   }
+ }
+diff --git a/crates/runtime-desktop/src/vencord_import.rs b/crates/runtime-desktop/src/vencord_import.rs
+index 4ccf46dc..55524429 100644
+--- a/crates/runtime-desktop/src/vencord_import.rs
++++ b/crates/runtime-desktop/src/vencord_import.rs
+@@ -116,6 +116,53 @@ fn next(state: &State, find: impl FnOnce() -> Vec<Install>) -> Next {
+    }
+ }
+ 
++pub fn found() -> Vec<Install> {
++   if !modal::hooked() || phoenix_runtime::safe_mode() {
++      return Vec::new();
++   }
++   let Some(state) = phoenix_runtime::state() else {
++      return Vec::new();
++   };
++   let installs = find(&Roots::from_env());
++   if should_prompt(&State::load(&state.home), &installs) {
++      installs
++   } else {
++      Vec::new()
++   }
++}
++
++pub fn subject(installs: &[Install]) -> Option<String> {
++   match kinds(installs).as_slice() {
++      [] => None,
++      [one] => Some(one.clone()),
++      _ => Some(Kind::Vencord.name().to_owned()),
++   }
++}
++
++pub fn offered() {
++   let Some(home) = phoenix_runtime::state().map(|state| state.home.as_path()) else {
++      return;
++   };
++   if let Err(err) = note_offered(home) {
++      log::error!("vencord import: the state was not saved, {}", err.kind());
++   }
++}
++
++fn note_offered(home: &Path) -> io::Result<()> {
++   let mut state = State::load(home);
++   if state.prompted {
++      return Ok(());
++   }
++   state.prompted = true;
++   state.save(home)
++}
++
++pub fn start_found(installs: Vec<Install>) {
++   let _ = thread::Builder::new()
++      .name("plumecord-import".to_owned())
++      .spawn(move || start(Some(installs)));
++}
++
+ pub fn after_start() {
+    if !modal::hooked() || phoenix_runtime::safe_mode() || AFTER_START.swap(true, Ordering::AcqRel) {
+       return;
+@@ -158,10 +205,7 @@ fn kinds(installs: &[Install]) -> Vec<String> {
+ 
+ fn prompt_text(installs: &[Install]) -> (String, String) {
+    let kinds = kinds(installs);
+-   let subject = match kinds.as_slice() {
+-      [one] => one.as_str(),
+-      _ => Kind::Vencord.name(),
+-   };
++   let subject = subject(installs).unwrap_or_else(|| Kind::Vencord.name().to_owned());
+    (
+       format!("Bring over your {subject} setup?"),
+       format!(
+@@ -815,6 +859,22 @@ mod tests {
+       }
+    }
+ 
++   #[test]
++   fn an_offer_in_the_welcome_is_not_repeated() {
++      let home = scratch("welcome-offer");
++      let state = remembered(false);
++      state.save(&home).unwrap();
++      super::note_offered(&home).unwrap();
++      let saved = State::load(&home);
++      assert!(saved.prompted);
++      assert_eq!(saved.pending, state.pending);
++      assert_ne!(
++         next(&saved, || vec![install(Kind::Vencord)]),
++         Next::Prompt(vec![install(Kind::Vencord)])
++      );
++      std::fs::remove_dir_all(home).unwrap();
++   }
++
+    #[test]
+    fn answered_prompt_reads_nothing_else() {
+       let answered = State {

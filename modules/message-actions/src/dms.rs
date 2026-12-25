@@ -6,9 +6,13 @@ use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
-use crate::sunbird::plugin::ui::{Action, toast};
+use crate::sunbird::plugin::types::Icon;
+use crate::sunbird::plugin::ui::{
+    Action, Button, ButtonStyle, Component, Mounted, Node, mount, toast,
+};
 use crate::{Hook, ToJson, Toggle, hiding, is_on, person_row};
 
+const HEADING: &str = "dm-heading";
 pub const SHOW_HIDDEN: &str = "showHiddenDms";
 const MOST: usize = 200;
 const DM_WITH: &str = "SELECT json_extract(CAST(v AS TEXT), '$.id') FROM channels WHERE k GLOB '00000000000000000000:*' AND json_extract(CAST(v AS TEXT), '$.type') = 1 AND json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') = ?";
@@ -79,6 +83,7 @@ impl Dms {
 
 thread_local! {
     static DMS: RefCell<Dms> = RefCell::new(Dms::default());
+    static EYE: RefCell<Option<(Mounted, Node)>> = const { RefCell::new(None) };
 }
 
 fn key(user: u64) -> String {
@@ -87,6 +92,45 @@ fn key(user: u64) -> String {
 
 fn switch(channel: u64) -> Option<Switch> {
     take(&format!("hidden-dm-{channel}")).ok()
+}
+
+fn eye(front: Option<u64>) -> Component {
+    let (any, shown) = DMS.with_borrow(|dms| {
+        (
+            front.is_some_and(|front| dms.of(front).next().is_some()),
+            dms.shown,
+        )
+    });
+    let label = match (any, shown) {
+        (false, _) => "No Hidden DMs",
+        (true, true) => "Hide Hidden DMs",
+        (true, false) => "Show Hidden DMs",
+    };
+    Component::Button(Button {
+        label: label.to_owned(),
+        icon: Some(Icon::Mana("Eye".to_owned())),
+        style: ButtonStyle::Icon,
+        active: false,
+        disabled: !any,
+    })
+}
+
+fn mount_eye() -> Option<(Mounted, Node)> {
+    let node = Node::create(Hook::DmEye.into(), &eye(None)).ok()?;
+    let mounted = mount(HEADING, &node)
+        .inspect_err(|err| write(Level::Info, &format!("hide: no eye over the DMs ({err:?})")))
+        .ok()?;
+    Some((mounted, node))
+}
+
+fn apply(front: Option<u64>) -> bool {
+    let held = DMS.with_borrow_mut(|dms| dms.apply(front));
+    EYE.with_borrow(|mounted| {
+        if let Some((_, node)) = mounted {
+            let _ = node.update(&eye(front));
+        }
+    });
+    held
 }
 
 pub fn hooks() -> Option<Hooks> {
@@ -108,6 +152,7 @@ pub fn hooks() -> Option<Hooks> {
             "hide: this Discord build has no place for Hide DM",
         );
     }
+    EYE.set(rows.is_some().then(mount_eye).flatten());
     rows.map(|rows| Hooks { _rows: rows })
 }
 
@@ -115,14 +160,15 @@ pub fn row_shown(hook: Hook, user: u64) -> bool {
     let Some(account) = current_user() else {
         return false;
     };
+    let eyeless = EYE.with_borrow(Option::is_none);
     DMS.with_borrow(|dms| {
         let hidden = dms.of(account).any(|dm| dm.user == user);
         let any = dms.of(account).next().is_some();
         match hook {
             Hook::HideDm => !hidden,
             Hook::UnhideDm => hidden,
-            Hook::ShowDms => any && !dms.shown,
-            Hook::VeilDms => any && dms.shown,
+            Hook::ShowDms => eyeless && any && !dms.shown,
+            Hook::VeilDms => eyeless && any && dms.shown,
             _ => false,
         }
     })
@@ -160,6 +206,7 @@ fn saved(account: u64) -> Vec<(u64, u64)> {
 pub fn sync() {
     if !is_on(Toggle::HideMessages) {
         DMS.take();
+        EYE.take();
         return;
     }
     let front = current_user();
@@ -172,8 +219,8 @@ pub fn sync() {
                 }
             }
         }
-        dms.apply(front);
     });
+    apply(front);
 }
 
 async fn channel_with(user: u64) -> Option<u64> {
@@ -194,15 +241,16 @@ pub async fn hide(user: u64) {
         return;
     }
     let hidden = front.zip(channel).is_some_and(|(account, channel)| {
-        DMS.with_borrow_mut(|dms| {
-            dms.add(account, user, channel);
-            let held = dms.apply(front);
-            if !held {
+        DMS.with_borrow_mut(|dms| dms.add(account, user, channel));
+        let held = apply(front);
+        if !held {
+            DMS.with_borrow_mut(|dms| {
                 dms.hidden
                     .retain(|dm| (dm.account, dm.channel) != (account, channel));
-            }
-            held
-        })
+            });
+            apply(front);
+        }
+        held
     });
     if hidden {
         save();
@@ -216,16 +264,18 @@ pub fn unhide(user: u64) {
     DMS.with_borrow_mut(|dms| {
         dms.hidden
             .retain(|dm| Some(dm.account) != front || dm.user != user);
-        dms.apply(front);
     });
+    apply(front);
     save();
 }
 
 pub fn show(shown: bool) {
-    DMS.with_borrow_mut(|dms| {
-        dms.shown = shown;
-        dms.apply(current_user());
-    });
+    DMS.with_borrow_mut(|dms| dms.shown = shown);
+    apply(current_user());
+}
+
+pub fn look() {
+    show(!DMS.with_borrow(|dms| dms.shown));
 }
 
 pub fn turn() {

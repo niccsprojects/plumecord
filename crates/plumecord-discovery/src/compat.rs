@@ -341,7 +341,7 @@ pub fn notice(reason: Reason, version: &Version, supported: &[Version]) -> Strin
             )
         }
         Reason::Unsupported => format!(
-            "Plumecord does not support Discord {version} yet, so Discord starts without Plumecord until there is a newer Plumecord."
+            "Plumecord does not support Discord {version} yet, so Discord starts without it for now. You don't have to do anything. Keep opening Discord with the Plumecord icon, it looks for an update each time and comes back once there is one."
         ),
         Reason::Unfinished => format!(
             "Plumecord could not finish checking Discord {version}, so Discord starts without Plumecord this time. Start Discord again and Plumecord checks it once more."

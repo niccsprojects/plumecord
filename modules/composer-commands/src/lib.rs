@@ -17,8 +17,9 @@ use sunbird::plugin::http::require_grant;
 use sunbird::plugin::json::{Kind as JsonKind, Value as Json};
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::rewrite::enqueue;
-use sunbird::plugin::settings::{Kind, Spec, Value, get as setting};
+use sunbird::plugin::settings::{Kind, Spec, SwitchSpec, Value, get as setting};
 use sunbird::plugin::storage;
+use sunbird::plugin::tweaks::{Held as Switch, take};
 use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{current_place, toast};
 use sunbird_sdk::Event;
@@ -28,6 +29,7 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 const SAVED: &str = "customCommands";
 const BROUGHT: &str = "customCommandsBrought";
+const COLORS: &str = "colorEffects";
 const NAME_OPTION: &str = "tag-name";
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const ONLY_YOU: u32 = 1 << 6;
@@ -103,6 +105,11 @@ impl TryFrom<u32> for Hook {
     }
 }
 
+enum Held {
+    Commands { _command: Command },
+    Count { colors: bool, _switch: Switch },
+}
+
 struct Running {
     id: u32,
     name: String,
@@ -118,7 +125,7 @@ struct State {
 }
 
 thread_local! {
-    static SWITCHBOARD: RefCell<Switchboard<Toggle, Command>> = RefCell::new(Switchboard::new());
+    static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
     static STATE: RefCell<State> = RefCell::new(State::default());
     static NEXT: Cell<u32> = const { Cell::new(0) };
 }
@@ -337,8 +344,29 @@ fn manage() -> CommandShape {
     ])
 }
 
-fn enable(toggle: Toggle) -> Result<Command, Unavailable> {
+fn colors() -> bool {
+    !matches!(setting(COLORS), Value::Switch(false))
+}
+
+fn count(colors: bool) -> Result<Held, Unavailable> {
+    let name = if colors {
+        "character-count"
+    } else {
+        "character-count-plain"
+    };
+    take(name)
+        .map(|switch| Held::Count {
+            colors,
+            _switch: switch,
+        })
+        .map_err(|_| {
+            "the character count was not found in this Discord version, so it stays as it is".into()
+        })
+}
+
+fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
+        Toggle::CharacterCounter => count(colors()),
         Toggle::CustomCommands => declare_command(
             Hook::Manage.into(),
             MANAGE,
@@ -346,6 +374,7 @@ fn enable(toggle: Toggle) -> Result<Command, Unavailable> {
             None,
             &manage(),
         )
+        .map(|command| Held::Commands { _command: command })
         .map_err(|err| {
             write(
                 Level::Warn,
@@ -362,7 +391,14 @@ fn is_on() -> bool {
 
 fn sync() -> Status {
     let was_on = is_on();
-    let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
+    let status = SWITCHBOARD.with_borrow_mut(|switchboard| {
+        let count = Toggle::CharacterCounter;
+        if matches!(switchboard.held(count), Some(Held::Count { colors: held, .. }) if *held != colors())
+        {
+            switchboard.sync(|toggle| toggle != count && host::wanted(toggle), enable);
+        }
+        switchboard.sync(host::wanted, enable)
+    });
     if is_on() {
         if !was_on {
             answers::clear_old();
@@ -616,12 +652,23 @@ module! {
     impl Plugin for Module {
         async fn init() -> Result<(), String> {
             require_grant();
-            host::define(vec![Spec {
-                key: window::LIST.to_owned(),
-                title: "Registered Tags".to_owned(),
-                description: None,
-                kind: Kind::Multiline(String::new()),
-            }]);
+            host::define(vec![
+                Spec {
+                    key: window::LIST.to_owned(),
+                    title: "Registered Tags".to_owned(),
+                    description: None,
+                    kind: Kind::Multiline(String::new()),
+                },
+                Spec {
+                    key: COLORS.to_owned(),
+                    title: "Colors near the limit".to_owned(),
+                    description: Some("Yellow from half on, then orange, then red".to_owned()),
+                    kind: Kind::Switch(SwitchSpec {
+                        default: true,
+                        holds: None,
+                    }),
+                },
+            ]);
             host::report(&sync());
             Ok(())
         }

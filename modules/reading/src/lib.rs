@@ -16,18 +16,64 @@ const ICON_CHOICES: [(&str, &str); 3] = [
     ("colored", "In their own colors"),
 ];
 const PLAIN_ICONS: usize = 1;
+const TIMES: [(&str, &str, &str, &str); 8] = [
+    (
+        "cozyFormat",
+        "Next to the name",
+        "[calendar] writes one of the four formats at the end. Empty keeps Discord's time",
+        "[calendar]",
+    ),
+    (
+        "compactFormat",
+        "In compact mode",
+        "Also shows when you point at a message without a name",
+        "LT",
+    ),
+    (
+        "tooltipFormat",
+        "When you point at a time",
+        "[relative] writes how long ago it was",
+        "LLLL • [relative]",
+    ),
+    (
+        "ariaLabelFormat",
+        "For screen readers",
+        "What a screen reader says",
+        "[calendar]",
+    ),
+    (
+        "sameDayFormat",
+        "[calendar] today",
+        "Text in [brackets] stays as it is",
+        "[Today at] HH:mm:ss",
+    ),
+    (
+        "lastDayFormat",
+        "[calendar] yesterday",
+        "HH counts to 24, hh to 12 with A for AM or PM",
+        "[Yesterday at] HH:mm:ss",
+    ),
+    (
+        "lastWeekFormat",
+        "[calendar] in the last week",
+        "ddd is the short day, dddd the long one",
+        "ddd DD.MM.YYYY HH:mm:ss",
+    ),
+    (
+        "sameElseFormat",
+        "[calendar] before that",
+        "MM is the month as a number, MMMM its name",
+        "ddd DD.MM.YYYY HH:mm:ss",
+    ),
+];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct Look {
     theme: usize,
     opacity: u8,
     icons: usize,
 }
 
-struct Held {
-    look: Option<Look>,
-    _switch: Switch,
-}
+type Held = RefCell<(String, Switch)>;
 
 thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
@@ -78,8 +124,17 @@ fn select(choices: impl Iterator<Item = (&'static str, &'static str)>, default: 
     })
 }
 
+fn times() -> String {
+    TIMES
+        .map(|(key, ..)| match setting(key) {
+            Value::Text(format) => format.replace(['\n', '\r'], " "),
+            _ => String::new(),
+        })
+        .join("\n")
+}
+
 fn settings() -> Vec<Spec> {
-    vec![
+    let mut specs = vec![
         Spec {
             key: THEME.to_owned(),
             title: "Theme".to_owned(),
@@ -98,47 +153,71 @@ fn settings() -> Vec<Spec> {
             description: Some("How much of the theme's background shows, 0 to 100".to_owned()),
             kind: Kind::Number(100.0),
         },
-    ]
+    ];
+    specs.extend(TIMES.map(|(key, title, description, default)| Spec {
+        key: key.to_owned(),
+        title: title.to_owned(),
+        description: Some(description.to_owned()),
+        kind: Kind::Text(default.to_owned()),
+    }));
+    specs
+}
+
+fn name(toggle: Toggle) -> String {
+    match toggle {
+        Toggle::ShikiCodeblocks => {
+            let Look {
+                theme,
+                opacity,
+                icons,
+            } = look();
+            format!("code-theme-{theme}-{opacity}-{icons}")
+        }
+        Toggle::CustomTimestamps => format!("message-times-{}", times()),
+        Toggle::DontRoundMyTimestamps => "whole-relative-times".to_owned(),
+        Toggle::FixCodeblockGap => "no-code-block-gap".to_owned(),
+    }
+}
+
+const fn missing(toggle: Toggle) -> &'static str {
+    match toggle {
+        Toggle::ShikiCodeblocks => {
+            "code blocks were not found in this Discord version, so they stay as they are"
+        }
+        Toggle::CustomTimestamps => {
+            "the times of messages were not found in this Discord version, so they stay as they are"
+        }
+        Toggle::DontRoundMyTimestamps => {
+            "relative times were not found in this Discord version, so they stay rounded"
+        }
+        Toggle::FixCodeblockGap => {
+            "code blocks were not found in this Discord version, so the gap stays"
+        }
+    }
 }
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
-    let look = look();
-    let (look, name, missing) = match toggle {
-        Toggle::ShikiCodeblocks => (
-            Some(look),
-            format!("code-theme-{}-{}-{}", look.theme, look.opacity, look.icons),
-            "code blocks were not found in this Discord version, so they stay as they are",
-        ),
-        Toggle::DontRoundMyTimestamps => (
-            None,
-            "whole-relative-times".to_owned(),
-            "relative times were not found in this Discord version, so they stay rounded",
-        ),
-        Toggle::FixCodeblockGap => (
-            None,
-            "no-code-block-gap".to_owned(),
-            "code blocks were not found in this Discord version, so the gap stays",
-        ),
-    };
+    let name = name(toggle);
     take(&name)
-        .map(|switch| Held {
-            look,
-            _switch: switch,
-        })
-        .map_err(|_| missing.into())
+        .map(|switch| RefCell::new((name, switch)))
+        .map_err(|_| missing(toggle).into())
 }
 
 fn sync() -> Status {
     SWITCHBOARD.with_borrow_mut(|switchboard| {
-        let code = Toggle::ShikiCodeblocks;
-        let look = look();
-        if switchboard
-            .held(code)
-            .is_some_and(|held| held.look != Some(look))
-        {
-            switchboard.sync(|toggle| toggle != code && host::wanted(toggle), enable);
+        let status = switchboard.sync(host::wanted, enable);
+        for toggle in [Toggle::ShikiCodeblocks, Toggle::CustomTimestamps] {
+            let Some(held) = switchboard.held(toggle) else {
+                continue;
+            };
+            let name = name(toggle);
+            if held.borrow().0 != name
+                && let Ok(switch) = take(&name)
+            {
+                held.replace((name, switch));
+            }
         }
-        switchboard.sync(host::wanted, enable)
+        status
     })
 }
 

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::dist::{TARGET, exec, run};
+use crate::dist::{TARGET, clean_commit, exec, run};
 use crate::patched::{CHECK_ARGS, PACKAGES, deny_in};
 use crate::sunbird::{git, io_err, root, touches, with_patched_at};
 use crate::{GateArgs, XtaskError, audit, commits, module, patched, sunbird};
@@ -595,6 +595,13 @@ fn free_running_exe() {
     );
 }
 
+const PASSED: &str = "target/gate-passed.txt";
+
+#[must_use]
+pub fn passed_for(root: &Path, commit: &str) -> bool {
+    std::fs::read_to_string(root.join(PASSED)).is_ok_and(|passed| passed.trim() == commit)
+}
+
 pub fn gate(args: &GateArgs) -> Result<(), XtaskError> {
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let (merge_base, changed) = changed(&root, &args.base)?;
@@ -630,6 +637,12 @@ pub fn gate(args: &GateArgs) -> Result<(), XtaskError> {
         }
     }
     println!("gate passed in {}", seconds(started.elapsed()));
+    if args.full
+        && let Ok(commit) = clean_commit(&root)
+    {
+        let path = root.join(PASSED);
+        std::fs::write(&path, commit).map_err(io_err(path.display().to_string()))?;
+    }
     for line in ran {
         println!("  {line}");
     }

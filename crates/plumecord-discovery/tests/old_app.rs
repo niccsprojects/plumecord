@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use plumecord_discovery::old_app::{Blocker, any_blocker, blocker};
+use plumecord_discovery::old_app::{Blocker, any_blocker, blocker, needs_phoenix};
 use tempfile::TempDir;
 
 struct Pc {
@@ -131,5 +131,25 @@ fn another_mod_or_a_damaged_loader_is_left_out() {
     for text in ["", "require(", "require(5)"] {
         fs::write(&app, text).unwrap();
         assert_eq!(blocker(&pc.root()), None, "{text}");
+    }
+}
+
+#[test]
+fn a_missing_new_app_says_who_gets_it_and_what_to_do_next() {
+    let pc = Pc::new();
+    let local = pc.root().parent().unwrap().to_owned();
+    let none = needs_phoenix(&local, None, true);
+    assert!(none.contains("found no Discord on this PC"), "{none}");
+    fs::create_dir_all(pc.root()).unwrap();
+    fs::write(pc.root().join("Update.exe"), "").unwrap();
+    let setup = needs_phoenix(&local, None, true);
+    assert!(setup.contains("still uses the old one. Nothing was installed."));
+    assert!(setup.contains("Then open this setup again."), "{setup}");
+    let later = needs_phoenix(&local, None, false);
+    assert!(!later.contains("Nothing was installed"), "{later}");
+    assert!(later.contains("Then open Plumecord again."), "{later}");
+    for text in [none, setup, later] {
+        assert!(text.contains("people with full Nitro and a few others"));
+        assert!(!text.contains([':', '\u{2014}']), "{text}");
     }
 }

@@ -277,6 +277,7 @@ fn hit(module: &Module, toggle: &Toggle, query: &str) -> bool {
         module.name.as_str(),
         module.summary.as_str(),
         toggle.title.as_str(),
+        toggle.description.as_str(),
         toggle.id.as_str(),
     ];
     fields.extend(
@@ -343,6 +344,29 @@ pub fn page(snapshot: &Snapshot<'_>, module: &str, query: &str) -> Option<Vec<To
             )
             .collect(),
     )
+}
+
+fn titles(snapshot: &Snapshot<'_>, wanted: fn(&ToggleState) -> bool) -> Vec<String> {
+    snapshot
+        .index
+        .modules
+        .iter()
+        .flat_map(|module| shipped(module).map(move |toggle| (module, toggle)))
+        .filter(|(module, toggle)| wanted(&state(snapshot, module, toggle)))
+        .map(|(_, toggle)| toggle.title.clone())
+        .collect()
+}
+
+#[must_use]
+pub fn turned_on(snapshot: &Snapshot<'_>) -> Vec<String> {
+    titles(snapshot, |state| *state == ToggleState::On)
+}
+
+#[must_use]
+pub fn not_working(snapshot: &Snapshot<'_>) -> Vec<String> {
+    titles(snapshot, |state| {
+        matches!(state, ToggleState::Unavailable(_))
+    })
 }
 
 #[must_use]

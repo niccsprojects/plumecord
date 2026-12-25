@@ -6,7 +6,7 @@ Plumecord has no analytics, no accounts and no server of its own. This page list
 
 | Service | Why | What it gets | Turn it off |
 |---|---|---|---|
-| github.com | Looks for a signed Plumecord update at each start | A plain download request | General, Update Plumecord automatically |
+| github.com | Looks for a signed Plumecord update at each start, then ten minutes after you sign in to Windows and every four hours | A plain download request | General, Update Plumecord automatically |
 | updates.discord.com | Asks for the current Discord version, at most once an hour | Your Discord channel (Stable, PTB or Canary), `win` and `x64` | Updates, Wait with Discord updates |
 
 Discord keeps sending what it always sends. Its client checks for mods, and its sign-in data and crash reports have fields for the result. Crash reports go to Discord's account at sentry.io. Plumecord does not block or change any of this. Block Discord analytics only stops analytics events and performance reports. The few events badges count, about games you play and your streams, still go out until you turn off Keep badge progress.
@@ -59,9 +59,10 @@ When you press something
 - Favorite any media gives images and videos Discord's own star, so those are saved to your account. Files stay on this PC, and Send in their list sends the link
 - GIF shuffle sends a favorite GIF. It reads your favorites from Discord only if none are stored on your PC
 - Favorite emoji first reads your favorite emoji from Discord once, and only if none are stored on your PC
+- Jump to top and Jump to ask for the first or last message of the channel you jump in. For the messages of one person they use Discord's own search
 - Quick delete, Show or hide embeds and Mark all as read do what they say
 - Game activity button changes the setting from Activity Privacy, and Discord's app saves it to your account
-- Message click actions deletes your message when you click it while holding Backspace, and pins or reacts to a message if you pick that
+- Message click actions deletes your message when you click it while holding Backspace, and pins or reacts to a message if you pick that. Double-clicking again takes back the main reaction and the others it added
 - Logging in to ReviewDB asks Discord to confirm your account
 
 Who you blocked or ignored, your friends, the group chats you share with someone, the people Discord thinks you know and the member and online numbers of your servers come from what Discord already keeps on your PC or gets by itself. No request goes out for them.
@@ -70,6 +71,7 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 
 - Adding a theme by link contacts the site in the link
 - Installing a plugin by link contacts GitHub or the site in the link. Such a plugin can reach other services if you allow it in the dialog
+- The settings of Message click actions load the pictures of the server emoji you typed there from Discord's file server
 - Downloading a voice message opens Discord's file server in your browser
 - Direct file download gets the file you press from Discord's file server, after you chose where to save it
 - Pressing the arrow on a zip downloads that file from Discord's file server to list what is inside and to show its texts and pictures. A file is saved only if you press Download there and pick a place
@@ -82,7 +84,7 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Pressing the copy button under a text file downloads that file from Discord's file server and copies its text. Nothing is saved
 - Download all attachments downloads the files of that message from Discord's file server, after you chose where to save them. Export message saves one message as text. Neither writes anything before you picked a place. Windows treats the saved files as downloads, except on drives that can't store that, such as FAT sticks, and then the message after saving says so
 
-- The `/debug` command copies your recent Plumecord log, your Windows and Discord version and the list of features you use to your clipboard. Nothing is sent, you choose where to paste it
+- Copy Report under General copies your versions and which features are on or not working, and how many plugins of your own are on. The `/debug` command copies your recent Plumecord log, your Windows and Discord version and the list of features you use to your clipboard. Nothing is sent, you choose where to paste it
 
 ## What stays on your PC
 

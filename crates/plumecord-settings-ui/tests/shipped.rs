@@ -101,6 +101,29 @@ fn native_rows_follow_switch_rows() {
 }
 
 #[test]
+fn everyday_words_find_shipped_features() {
+    let index = repo_index();
+    let snapshot = Snapshot {
+        index: &index,
+        plugins: &[],
+    };
+    for (query, wanted) in [
+        ("youtube ads", "BetterYouTubeEmbeds"),
+        ("favorites", "FavoriteAnything"),
+        ("nickname", "ShowMeYourName"),
+        ("tiktok", "FixEmbeds"),
+        ("who is typing", "TypingTweaks"),
+    ] {
+        let found = index
+            .modules
+            .iter()
+            .flat_map(|module| page(&snapshot, module.id.as_str(), query).unwrap())
+            .any(|row| row.id == wanted);
+        assert!(found, "{query}");
+    }
+}
+
+#[test]
 fn only_toggles_with_an_outside_service_are_tagged() {
     let index = repo_index();
     let snapshot = Snapshot {

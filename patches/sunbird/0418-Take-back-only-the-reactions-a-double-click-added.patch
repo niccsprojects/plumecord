@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 10:07:34 +0100
+Subject: [PATCH] Take back only the reactions a double click added
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/tests/plugins/taptap.rs |  59 +++++-
+ plugins/taptap/src/lib.rs                     | 199 +++++++++++++-----
+ 2 files changed, 207 insertions(+), 51 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/taptap.rs b/crates/plugin-harness/tests/plugins/taptap.rs
+index 70c1fe4e..40a32a00 100644
+--- a/crates/plugin-harness/tests/plugins/taptap.rs
++++ b/crates/plugin-harness/tests/plugins/taptap.rs
+@@ -11,6 +11,7 @@ use plugin_harness::{
+    Method,
+    scenario,
+ };
++use serde_json::json;
+ 
+ const DISCORD: u64 = 643_945_264_868_098_049;
+ const DELETE: Api = Api::DeleteMessage {
+@@ -149,7 +150,7 @@ scenario!(more_reactions_come_one_after_the_other_and_go_together, |app| {
+    for emoji in ["💀", "🔥", "cat:42"] {
+       app.reply(react(emoji), 204);
+    }
+-   for name in ["%F0%9F%92%80", "%F0%9F%94%A5"] {
++   for name in ["%F0%9F%92%80", "cat%3A42"] {
+       app.reply(gone(name), 204);
+    }
+    let wait = std::time::Duration::from_millis(300);
+@@ -166,13 +167,65 @@ scenario!(more_reactions_come_one_after_the_other_and_go_together, |app| {
+    app.elapse(wait);
+    assert_eq!(app.requests()[1..], [react("💀"), react("cat:42")]);
+ 
+-   let there = message().reaction("💀", true).reaction("🔥", true);
++   let there = message()
++      .reaction("💀", true)
++      .reaction("🔥", true)
++      .reacted(json!({
++         "emoji": { "id": "42", "name": "cat" },
++         "count": 1,
++         "me": true,
++      }));
++   let _ = click(app, &there, TapClick::Double);
++   app.elapse(wait);
++   app.elapse(wait);
++   assert_eq!(
++      app.requests()[3..],
++      [gone("%F0%9F%92%80"), gone("cat%3A42")],
++      "the fire was there before the click"
++   );
++});
++
++scenario!(a_reaction_set_again_by_hand_stays, |app| {
++   let gone = |name: &str| {
++      other(
++         Method::Delete,
++         &format!("/channels/500/messages/900/reactions/{name}/@me"),
++      )
++   };
++   for emoji in ["💀", "🔥", "🐈"] {
++      app.reply(react(emoji), 204);
++   }
++   app.reply(gone("%F0%9F%92%80"), 204);
++   app.reply(gone("%F0%9F%90%88"), 204);
++   app.setting("doubleClickOthersAction").pick("REACT");
++   app.setting("addAdditionalReacts").switch(true);
++   app.setting("additionalReactEmojis").text("🔥,🐈");
++   let wait = std::time::Duration::from_millis(300);
++   let _ = click(app, &message(), TapClick::Double);
++   app.elapse(wait);
++   app.elapse(wait);
++   assert_eq!(app.requests().len(), 3);
++   let removed = |user: u64| {
++      json!({
++         "message_id": "900",
++         "channel_id": "500",
++         "user_id": user.to_string(),
++         "emoji": { "id": null, "name": "🔥" }
++      })
++   };
++   let _ = app.lets_through("MESSAGE_REACTION_REMOVE", &removed(app.me() + 1));
++   let _ = app.lets_through("MESSAGE_REACTION_REMOVE", &removed(app.me()));
++
++   let there = message()
++      .reaction("💀", true)
++      .reaction("🔥", true)
++      .reaction("🐈", true);
+    let _ = click(app, &there, TapClick::Double);
+    app.elapse(wait);
+    app.elapse(wait);
+    assert_eq!(app.requests()[3..], [
+       gone("%F0%9F%92%80"),
+-      gone("%F0%9F%94%A5")
++      gone("%F0%9F%90%88")
+    ]);
+ });
+ 
+diff --git a/plugins/taptap/src/lib.rs b/plugins/taptap/src/lib.rs
+index 1974b23e..55f7f785 100644
+--- a/plugins/taptap/src/lib.rs
++++ b/plugins/taptap/src/lib.rs
+@@ -11,6 +11,12 @@ use sunbird::plugin::{
+       send,
+    },
+    entities::Message,
++   gateway::{
++      Filter,
++      Payload,
++      Subscription,
++      subscribe,
++   },
+    host::{
+       current_user,
+       defer,
+@@ -40,6 +46,12 @@ use sunbird::plugin::{
+ 
+ const REACTION_DELAY_MS: u32 = 300;
+ const MORE_REACTIONS: usize = 8;
++const MOST_ADDED: usize = 512;
++const REMOVED: [&str; 3] = [
++   "MESSAGE_REACTION_REMOVE",
++   "MESSAGE_REACTION_REMOVE_EMOJI",
++   "MESSAGE_REACTION_REMOVE_ALL",
++];
+ const DISCORD: u64 = 643_945_264_868_098_049;
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -303,7 +315,8 @@ struct Job {
+ }
+ 
+ enum Work {
+-   Requests(Vec<Write>, &'static str),
++   Request(Write, &'static str),
++   React(Vec<(Write, Option<String>)>),
+    Quote(String),
+ }
+ 
+@@ -311,6 +324,8 @@ thread_local! {
+    static TAPS: RefCell<Vec<Tap>> = const { RefCell::new(Vec::new()) };
+    static JOBS: RefCell<Vec<Job>> = const { RefCell::new(Vec::new()) };
+    static BUSY: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++   static ADDED: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
++   static REMOVALS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+    static LATE: RefCell<Option<Switch>> = const { RefCell::new(None) };
+    static ANSWER: RefCell<Vec<Switch>> = const { RefCell::new(Vec::new()) };
+ }
+@@ -336,6 +351,7 @@ fn ask_about(click: Click, key: Modifier) -> Result<Tap, String> {
+ }
+ 
+ fn sync(options: &Options) {
++   watch(options);
+    TAPS.take();
+    let runs = |action: Action| action != Action::None;
+    let double = runs(options.double_mine.into()) || runs(options.double_theirs.into());
+@@ -464,19 +480,115 @@ fn escaped(text: &str) -> String {
+       .collect()
+ }
+ 
++fn named(emoji: &Json) -> Option<String> {
++   let of = |key| emoji.get(key).and_then(|value| value.text());
++   let name = of("name")?;
++   Some(match of("id") {
++      Some(id) => format!("{name}:{id}"),
++      None => name,
++   })
++}
++
+ fn reacted(message: &Json, name: &str) -> bool {
+    message.get("reactions").is_some_and(|reactions| {
+       reactions.items().iter().any(|entry| {
+-         let named = entry.get("emoji").is_some_and(|emoji| {
+-            let of = |key| emoji.get(key).and_then(|value| value.text());
+-            let shown = of("name").unwrap_or_default();
+-            of("id").map_or_else(|| shown == name, |id| format!("{shown}:{id}") == name)
+-         });
++         let named = entry
++            .get("emoji")
++            .and_then(|emoji| named(&emoji))
++            .is_some_and(|known| known == name);
+          named && entry.get("me").and_then(|me| me.boolean()) == Some(true)
+       })
+    })
+ }
+ 
++fn added(message: u64, name: &str) -> bool {
++   ADDED.with_borrow(|added| {
++      added
++         .iter()
++         .any(|(at, known)| *at == message && known == name)
++   })
++}
++
++fn note_added(message: u64, name: String) {
++   ADDED.with_borrow_mut(|added| {
++      if added.len() >= MOST_ADDED {
++         added.remove(0);
++      }
++      added.push((message, name));
++   });
++}
++
++fn removed(payload: &Payload) {
++   let json = payload.json();
++   let Some(message) = json.get("message_id").and_then(|id| id.unsigned()) else {
++      return;
++   };
++   let user = json.get("user_id").and_then(|id| id.unsigned());
++   if user.is_some() && user != current_user() {
++      return;
++   }
++   let name = json.get("emoji").and_then(|emoji| named(&emoji));
++   ADDED.with_borrow_mut(|added| {
++      added.retain(|(at, known)| *at != message || name.as_ref().is_some_and(|name| name != known));
++   });
++}
++
++fn watch(options: &Options) {
++   if !options.more {
++      REMOVALS.take();
++      ADDED.take();
++   } else if REMOVALS.with_borrow(Vec::is_empty) {
++      let all = Filter {
++         channel: None,
++         guild:   None,
++         author:  None,
++      };
++      let heard = REMOVED
++         .iter()
++         .map(|event| subscribe(Click::Double.into(), event, all).ok())
++         .collect::<Option<Vec<_>>>();
++      if heard.is_none() {
++         write(
++            Level::Warn,
++            "removed reactions are not heard, so only the main one is taken back",
++         );
++      }
++      REMOVALS.set(heard.unwrap_or_default());
++   }
++}
++
++async fn react(message: u64, requests: Vec<(Write, Option<String>)>) {
++   let mut failed = None;
++   for (at, (request, name)) in requests.into_iter().enumerate() {
++      if at > 0 {
++         sleep(REACTION_DELAY_MS).await;
++      }
++      let gone = request.method == WriteMethod::Delete;
++      match send(request).await {
++         Ok(answer) if (200..300).contains(&answer.status) => {
++            if let Some(name) = name.filter(|_| !REMOVALS.with_borrow(Vec::is_empty)) {
++               note_added(message, name);
++            }
++         },
++         Ok(answer) if gone && answer.status == 404 => {},
++         Ok(answer) => {
++            failed = Some(format!("Discord answered {}", answer.status));
++            if answer.status != 400 {
++               break;
++            }
++         },
++         Err(err) => {
++            failed = Some(format!("{err:?}"));
++            break;
++         },
++      }
++   }
++   if let Some(why) = failed {
++      toast("Couldn't react");
++      write(Level::Warn, &format!("couldn't react: {why}"));
++   }
++}
++
+ fn request(method: WriteMethod, path: String) -> Write {
+    Write {
+       method,
+@@ -553,10 +665,7 @@ fn run(action: Action, message: &Message, mine: bool, options: &Options) -> Opti
+             let path = format!("/channels/{channel}/messages/{id}");
+             queue(
+                id,
+-               Work::Requests(
+-                  vec![request(WriteMethod::Delete, path)],
+-                  "delete the message",
+-               ),
++               Work::Request(request(WriteMethod::Delete, path), "delete the message"),
+             );
+          }
+       },
+@@ -567,23 +676,26 @@ fn run(action: Action, message: &Message, mine: bool, options: &Options) -> Opti
+          };
+          let json = message.json();
+          let there = reacted(&json, &names[0]);
+-         let method = if there {
+-            WriteMethod::Delete
+-         } else {
+-            WriteMethod::Put
+-         };
+          let requests = names
+-            .iter()
+-            .filter(|name| reacted(&json, name) == there)
+-            .map(|name| {
+-               let name = escaped(name);
+-               request(
+-                  method,
+-                  format!("/channels/{channel}/messages/{id}/reactions/{name}/@me"),
+-               )
++            .into_iter()
++            .enumerate()
++            .filter(|(at, name)| {
++               reacted(&json, name) == there && (!there || *at == 0 || added(id, name))
++            })
++            .map(|(at, name)| {
++               let method = if there {
++                  WriteMethod::Delete
++               } else {
++                  WriteMethod::Put
++               };
++               let path = format!(
++                  "/channels/{channel}/messages/{id}/reactions/{}/@me",
++                  escaped(&name)
++               );
++               (request(method, path), (!there && at > 0).then_some(name))
+             })
+             .collect();
+-         queue(id, Work::Requests(requests, "react"));
++         queue(id, Work::React(requests));
+       },
+       Action::Pin => {
+          let pinned = message
+@@ -596,7 +708,7 @@ fn run(action: Action, message: &Message, mine: bool, options: &Options) -> Opti
+             (WriteMethod::Put, "pin the message")
+          };
+          let path = format!("/channels/{channel}/messages/pins/{id}");
+-         queue(id, Work::Requests(vec![request(method, path)], what));
++         queue(id, Work::Request(request(method, path), what));
+       },
+    }
+    None
+@@ -607,7 +719,7 @@ struct Taptap;
+ #[sunbird_sdk::plugin(
+    settings: Options,
+    tags: Click,
+-   grants: [discord_write],
++   grants: [discord_write, gateway],
+    description: "Double-click a message to reply, or your own to edit, and more",
+    version: "2.0.0",
+    author: "mantikafasi",
+@@ -622,6 +734,10 @@ impl Plugin for Taptap {
+       sync(&options);
+    }
+ 
++   async fn gateway_event(_tag: Click, payload: &Payload) {
++      removed(payload);
++   }
++
+    fn double_tapped(click: Click, message: &Message) -> Option<Gesture> {
+       ANSWER.take();
+       let options = Options::load();
+@@ -661,33 +777,20 @@ impl Plugin for Taptap {
+                write(Level::Warn, &format!("quote: {}", err.name()));
+             }
+          },
+-         Some(Work::Requests(requests, what)) => {
+-            let mut failed = None;
+-            for (at, request) in requests.into_iter().enumerate() {
+-               if at > 0 {
+-                  sleep(REACTION_DELAY_MS).await;
+-               }
+-               let gone = request.method == WriteMethod::Delete;
+-               match send(request).await {
+-                  Ok(answer) if (200..300).contains(&answer.status) => {},
+-                  Ok(answer) if gone && answer.status == 404 => {},
+-                  Ok(answer) => {
+-                     failed = Some(format!("Discord answered {}", answer.status));
+-                     if answer.status != 400 {
+-                        break;
+-                     }
+-                  },
+-                  Err(err) => {
+-                     failed = Some(format!("{err:?}"));
+-                     break;
+-                  },
+-               }
+-            }
++         Some(Work::Request(request, what)) => {
++            let gone = request.method == WriteMethod::Delete;
++            let failed = match send(request).await {
++               Ok(answer) if (200..300).contains(&answer.status) => None,
++               Ok(answer) if gone && answer.status == 404 => None,
++               Ok(answer) => Some(format!("Discord answered {}", answer.status)),
++               Err(err) => Some(format!("{err:?}")),
++            };
+             if let Some(why) = failed {
+                toast(&format!("Couldn't {what}"));
+                write(Level::Warn, &format!("couldn't {what}: {why}"));
+             }
+          },
++         Some(Work::React(requests)) => react(message, requests).await,
+          None => {},
+       }
+       BUSY.with_borrow_mut(|busy| busy.retain(|&held| held != message));
