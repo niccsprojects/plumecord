@@ -207,6 +207,22 @@ fn tag(app: &App, place: Decoration, id: u64) -> String {
     }
 }
 
+scenario!(tags_switched_off_leave_nothing_behind, |app| {
+    tagged(app, 1 << 3);
+    write(app, 1_001, HER, CHANNEL);
+    assert_eq!(tag(app, Decoration::MessageHeader, 1_001), "ADMIN");
+
+    app.setting("MoreUserTags").switch(false);
+    for (place, id) in [
+        (Decoration::MessageHeader, 1_001),
+        (Decoration::MemberName, HER),
+        (Decoration::ProfileName, HER),
+    ] {
+        assert!(app.decorations(place, id).is_empty(), "{place:?}");
+    }
+    assert!(app.draws_anew_last());
+});
+
 scenario!(the_first_permission_that_fits_names_the_tag, |app| {
     tagged(app, 0);
     write(app, 1_001, HER, CHANNEL);

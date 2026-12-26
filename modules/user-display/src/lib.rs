@@ -199,11 +199,11 @@ module! {
             }
         }
 
-        async fn deferred(tag: Hook, _id: u64) {
-            if tag == Hook::TagAsk {
-                tags::ask().await;
-            } else {
-                platforms::ask().await;
+        async fn deferred(tag: Hook, id: u64) {
+            match tag {
+                Hook::TagAsk => tags::ask().await,
+                Hook::Supplemental => platforms::settled(id).await,
+                _ => platforms::ask().await,
             }
         }
 

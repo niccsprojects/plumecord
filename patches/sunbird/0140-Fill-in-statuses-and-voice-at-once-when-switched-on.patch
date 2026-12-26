@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:42:13 +0100
+Subject: [PATCH 140/144] Fill in statuses and voice at once when switched on
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../runtime-desktop/src/gpui/find_feature.rs  |   2 +-
+ crates/runtime-desktop/src/gpui/modules.rs    |  46 +++++--
+ .../runtime-desktop/src/gpui/settings_file.rs |   5 +-
+ crates/runtime-desktop/src/phone_dots.rs      |  55 +++++++++
+ crates/runtime/src/gateway.rs                 |   1 +
+ crates/runtime/src/presence.rs                | 112 ++++++++++++++++++
+ crates/runtime/src/voice.rs                   |  14 +++
+ crates/runtime/src/wasm/imports.rs            |   3 +
+ plugins/member-count/src/lib.rs               |  27 +++++
+ 9 files changed, 252 insertions(+), 13 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui/find_feature.rs b/crates/runtime-desktop/src/gpui/find_feature.rs
+index 4278bc7a1..00e273d9c 100644
+--- a/crates/runtime-desktop/src/gpui/find_feature.rs
++++ b/crates/runtime-desktop/src/gpui/find_feature.rs
+@@ -361,7 +361,7 @@ fn found(id: &str) -> Notice {
+          NoticeAction::new("Turn It Off", true, move || {
+             if let Some(module) = modules::module_of(&off) {
+                modules::set_toggle(module, &off, false);
+-               if modules::keeps_loaded(&off) {
++               if modules::keeps_loaded(&off, false) {
+                   phoenix_ui_desktop::toast(&format!(
+                      "{} is off. What Discord already loaded changes after a restart",
+                      title(&off)
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+index e179e4718..7bf8cc495 100644
+--- a/crates/runtime-desktop/src/gpui/modules.rs
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -264,8 +264,20 @@ pub(super) fn module_of(toggle: &str) -> Option<&'static str> {
+       .map(|module| module.id.as_str())
+ }
+ 
+-pub(super) fn keeps_loaded(toggle: &str) -> bool {
+-   toggle == "BetterGifAltText" || KEPT_BY_DISCORD.iter().any(|(kept, _)| *kept == toggle)
++fn kept_by_discord(toggle: &str, on: bool) -> Option<&'static Kept> {
++   KEPT_BY_DISCORD
++      .iter()
++      .find(|kept| kept.toggle == toggle && (on || !kept.only_on))
++}
++
++pub(super) fn keeps_loaded(toggle: &str, on: bool) -> bool {
++   kept_by_discord(toggle, on).is_some()
++}
++
++fn offer_restart(toggle: &str, on: bool) {
++   if let Some(kept) = kept_by_discord(toggle, on) {
++      phoenix_runtime::request_restart(kept.plugin);
++   }
+ }
+ 
+ pub(super) fn feature_title(toggle: &str) -> Option<&'static str> {
+@@ -429,10 +441,28 @@ pub fn set_toggle(module: &str, toggle: &str, on: bool) {
+    });
+ }
+ 
+-const KEPT_BY_DISCORD: [(&str, &str); 3] = [
+-   ("Dearrow", "dearrow"),
+-   ("GlobalBadges", "global-badges"),
+-   ("NoProfileThemes", "no-profile-themes"),
++struct Kept {
++   toggle:  &'static str,
++   plugin:  &'static str,
++   only_on: bool,
++}
++
++const fn kept(toggle: &'static str, plugin: &'static str, only_on: bool) -> Kept {
++   Kept {
++      toggle,
++      plugin,
++      only_on,
++   }
++}
++
++const KEPT_BY_DISCORD: [Kept; 7] = [
++   kept("Dearrow", "dearrow", false),
++   kept("GlobalBadges", "global-badges", false),
++   kept("NoProfileThemes", "no-profile-themes", false),
++   kept("BetterGifAltText", "media-viewer", false),
++   kept("ShowConnections", "profiles-friends", true),
++   kept("CopyProfileColors", "message-actions", true),
++   kept("CopyStatusUrls", "message-actions", true),
+ ];
+ 
+ static SWITCHED: Mutex<Vec<Switched>> = Mutex::new(Vec::new());
+@@ -484,9 +514,7 @@ pub(super) fn switch(module: String, toggle: String, on: bool) {
+    off_thread::later(move || {
+       let _turn = turn;
+       set_toggle(&module, &toggle, on);
+-      if let Some((_, plugin)) = KEPT_BY_DISCORD.iter().find(|(kept, _)| *kept == toggle) {
+-         phoenix_runtime::request_restart(plugin);
+-      }
++      offer_restart(&toggle, on);
+    });
+ }
+ 
+diff --git a/crates/runtime-desktop/src/gpui/settings_file.rs b/crates/runtime-desktop/src/gpui/settings_file.rs
+index 631b908d1..3af0f3dce 100644
+--- a/crates/runtime-desktop/src/gpui/settings_file.rs
++++ b/crates/runtime-desktop/src/gpui/settings_file.rs
+@@ -777,9 +777,8 @@ fn stays_open(loading: &Loading) -> String {
+       .changes
+       .iter()
+       .chain(&loading.confirm)
+-      .map(|change| change.toggle.as_str())
+-      .filter(|toggle| modules::keeps_loaded(toggle))
+-      .filter_map(modules::feature_title)
++      .filter(|change| modules::keeps_loaded(change.toggle.as_str(), change.on))
++      .filter_map(|change| modules::feature_title(change.toggle.as_str()))
+       .collect::<Vec<_>>();
+    if kept.is_empty() {
+       return STAYS_OPEN.to_owned();
+diff --git a/crates/runtime-desktop/src/phone_dots.rs b/crates/runtime-desktop/src/phone_dots.rs
+index 495e253b2..9e7d2e399 100644
+--- a/crates/runtime-desktop/src/phone_dots.rs
++++ b/crates/runtime-desktop/src/phone_dots.rs
+@@ -7,11 +7,18 @@ use std::sync::{
+ };
+ 
+ use phoenix_hook::image::Image;
++use phoenix_runtime::presence::Clients;
+ use phoenix_sigs::locate::phones::{
+    NOBODY,
+    PhoneStatus,
+ };
+ 
++use crate::members::{
++   HEADERS,
++   MEMBERS,
++   PROFILES,
++};
++
+ type AskFn = unsafe extern "C" fn(*const u8, u64) -> bool;
+ type PresenceFn = unsafe extern "C" fn(*const u8, u64) -> *const u8;
+ 
+@@ -57,6 +64,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       let _ = ASK.set(ask);
+    }
+    HOOKED.store(true, Ordering::Release);
++   if found.mobile == found.desktop + 1 && found.vr == found.desktop + 4 {
++      phoenix_runtime::presence::readable();
++   } else {
++      log::warn!("phone dots: the clients of a status moved, icons fill in as statuses change");
++   }
+    log::info!("phone dots: hooked {} calls", found.sites.len());
+ }
+ 
+@@ -75,6 +87,14 @@ pub fn show(on: bool) {
+ }
+ 
+ unsafe extern "C" fn ask_detour(store: *const u8, user: u64) -> bool {
++   if !store.is_null()
++      && let Some((at, presence)) = STORE.get()
++   {
++      phoenix_runtime::guard!("phone dots: statuses", (), {
++         // SAFETY: as for `away_on_phone` below.
++         unsafe { read_wanted(at, *presence, store) }
++      });
++   }
+    // SAFETY: Discord's own arguments.
+    let online = unsafe { ASK.wait()(store, user) };
+    if online || !on() || store.is_null() {
+@@ -87,6 +107,41 @@ unsafe extern "C" fn ask_detour(store: *const u8, user: u64) -> bool {
+    })
+ }
+ 
++/// # Safety
++///
++/// `store` is live and laid out as `at` says, and `presence` looks into it.
++unsafe fn read_wanted(at: &PhoneStatus, presence: PresenceFn, store: *const u8) {
++   let found = phoenix_runtime::presence::wanted()
++      .into_iter()
++      .filter_map(|user| {
++         // SAFETY: forwarded from the caller.
++         let presence = unsafe { presence(store, user) };
++         if presence.is_null() {
++            return None;
++         }
++         // SAFETY: a presence is borrowed from the store, which nothing changes
++         // during this call. `install` checked that the bytes of all five
++         // clients follow the desktop's.
++         let clients = unsafe { presence.add(at.desktop).cast::<Clients>().read() };
++         clients
++            .iter()
++            .any(|&status| status <= DO_NOT_DISTURB)
++            .then_some((user, clients))
++      })
++      .collect::<Vec<_>>();
++   if found.is_empty() {
++      return;
++   }
++   phoenix_runtime::presence::read(&found);
++   phoenix_runtime::off_thread::later(move || {
++      for (user, _) in found {
++         for names in [&MEMBERS, &PROFILES, &HEADERS] {
++            names.redecorate(Some(user));
++         }
++      }
++   });
++}
++
+ /// # Safety
+ ///
+ /// `store` is live and laid out as `at` says, and `presence` looks into it.
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 2116c293b..b5216e2ed 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -1367,6 +1367,7 @@ unsafe fn run_detour(
+             (),
+             crate::vouches::ready(store.addr(), json)
+          );
++         crate::guard!("gateway: statuses", (), crate::presence::reconnected());
+       },
+       ("VOICE_STATE_UPDATE", Some(json)) => {
+          crate::guard!("gateway: voice", (), crate::voice::update(json));
+diff --git a/crates/runtime/src/presence.rs b/crates/runtime/src/presence.rs
+index 453f28dbd..22f994964 100644
+--- a/crates/runtime/src/presence.rs
++++ b/crates/runtime/src/presence.rs
+@@ -9,9 +9,15 @@ use std::{
+       HashSet,
+    },
+    sync::{
++      LazyLock,
+       Mutex,
+       PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
+    },
++   thread,
+    time::{
+       Duration,
+       Instant,
+@@ -26,6 +32,25 @@ const FRIENDS: &str =
+    "SELECT k FROM relationships WHERE json_extract(CAST(v AS TEXT), '$.type') = 1";
+ const FRESH: Duration = Duration::from_secs(10);
+ 
++pub const KEY: &str = "sunbird:statuses:";
++const CLIENTS: [&str; 5] = ["desktop", "mobile", "web", "embedded", "vr"];
++const STATUSES: [&str; 3] = ["online", "idle", "dnd"];
++const MOST_WANTED: usize = 4096;
++const DRAWN_BY: Duration = Duration::from_millis(200);
++
++pub type Clients = [u8; CLIENTS.len()];
++
++#[derive(Default)]
++struct Asked {
++   wanted: HashSet<u64>,
++   read:   HashMap<u64, (Instant, Clients)>,
++}
++
++static ASKED: LazyLock<Mutex<Asked>> = LazyLock::new(Mutex::default);
++static READABLE: AtomicBool = AtomicBool::new(false);
++static WANTED: AtomicBool = AtomicBool::new(false);
++static WAITING: AtomicBool = AtomicBool::new(false);
++
+ static PRESENCES: Mutex<Option<Presences>> = Mutex::new(None);
+ static KNOWN: Mutex<Option<Friends>> = Mutex::new(None);
+ 
+@@ -170,6 +195,93 @@ pub fn presence_update(json: &str) {
+    }
+ }
+ 
++fn asked() -> std::sync::MutexGuard<'static, Asked> {
++   ASKED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn reconnected() {
++   let mut asked = asked();
++   asked.wanted.clear();
++   asked.read.clear();
++   WANTED.store(false, Ordering::Release);
++}
++
++pub fn readable() {
++   READABLE.store(true, Ordering::Release);
++}
++
++pub fn answer(key: &str) -> Option<Option<String>> {
++   let user = key.strip_prefix(KEY)?.parse::<u64>().ok();
++   Some(user.and_then(|user| {
++      let mut asked = asked();
++      if let Some((at, clients)) = asked.read.remove(&user)
++         && at.elapsed() < FRESH
++      {
++         return Some(written(clients));
++      }
++      if READABLE.load(Ordering::Acquire) {
++         if asked.wanted.len() >= MOST_WANTED {
++            asked.wanted.clear();
++         }
++         asked.wanted.insert(user);
++         drop(asked);
++         if !WANTED.swap(true, Ordering::AcqRel) {
++            draw_if_none_reads();
++         }
++      }
++      None
++   }))
++}
++
++fn written(clients: Clients) -> String {
++   let statuses = CLIENTS
++      .iter()
++      .zip(clients)
++      .filter_map(|(client, status)| {
++         let status = STATUSES.get(usize::from(status))?;
++         Some(format!(r#""{client}":"{status}""#))
++      })
++      .collect::<Vec<_>>();
++   format!(r#"{{"client_status":{{{}}}}}"#, statuses.join(","))
++}
++
++fn draw_if_none_reads() {
++   if WAITING.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   let waits = thread::Builder::new()
++      .name("sunbird-statuses".to_owned())
++      .spawn(|| {
++         thread::sleep(DRAWN_BY);
++         WAITING.store(false, Ordering::Release);
++         if WANTED.load(Ordering::Acquire) {
++            crate::switched();
++         }
++      });
++   if waits.is_err() {
++      WAITING.store(false, Ordering::Release);
++   }
++}
++
++#[must_use]
++pub fn wanted() -> Vec<u64> {
++   if !WANTED.load(Ordering::Relaxed) {
++      return Vec::new();
++   }
++   let mut asked = asked();
++   WANTED.store(false, Ordering::Release);
++   asked.wanted.drain().collect()
++}
++
++pub fn read(people: &[(u64, Clients)]) {
++   let now = Instant::now();
++   let mut asked = asked();
++   asked.read.retain(|_, (at, _)| at.elapsed() < FRESH);
++   asked
++      .read
++      .extend(people.iter().map(|&(user, clients)| (user, (now, clients))));
++}
++
+ #[must_use]
+ pub fn online_friends() -> Option<u32> {
+    if presences().is_none() {
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+index fd4eb0a97..9aebf9111 100644
+--- a/crates/runtime/src/voice.rs
++++ b/crates/runtime/src/voice.rs
+@@ -21,6 +21,7 @@ pub const KEY: &str = "sunbird:voice";
+ pub const STREAM_KEY: &str = "sunbird:stream:";
+ pub const STATE_KEY: &str = "sunbird:voice-state:";
+ pub const ROOM_KEY: &str = "sunbird:voice-room:";
++pub const SERVER_KEY: &str = "sunbird:voice-server:";
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Call {
+@@ -248,6 +249,10 @@ pub fn answer(key: &str) -> Option<Option<String>> {
+       let channel = channel.parse().ok();
+       return Some(channel.and_then(|channel| room(&calls(), channel)));
+    }
++   if let Some(guild) = key.strip_prefix(SERVER_KEY) {
++      let guild = guild.parse().ok();
++      return Some(guild.map(|guild| in_server(&calls(), guild)));
++   }
+    if let Some(user) = key.strip_prefix(STATE_KEY) {
+       let call = user.parse().ok().and_then(|user: u64| calls().get(&user).copied());
+       return Some(call.map(state));
+@@ -280,6 +285,15 @@ fn room(calls: &HashMap<u64, Call>, channel: u64) -> Option<String> {
+    (!people.is_empty()).then(|| format!(r#"["{}"]"#, people.join(r#"",""#)))
+ }
+ 
++fn in_server(calls: &HashMap<u64, Call>, guild: u64) -> String {
++   let people = calls
++      .iter()
++      .filter(|(_, call)| call.guild == Some(guild))
++      .map(|(user, call)| format!(r#""{user}":"{}""#, call.channel))
++      .collect::<Vec<_>>();
++   format!("{{{}}}", people.join(","))
++}
++
+ fn state(call: Call) -> String {
+    let guild = call
+       .guild
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index bf3f8161d..9b79d77db 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -512,6 +512,9 @@ fn fits(values: &Values, key: &str, size: usize, most: usize) -> bool {
+ 
+ impl storage::Host for Guest {
+    fn get(&mut self, key: String) -> Option<String> {
++      if let Some(statuses) = crate::presence::answer(&key) {
++         return statuses.filter(|_| self.plugin.permissions.allows(Permission::Gateway));
++      }
+       if let Some(call) = crate::voice::answer(&key) {
+          return call.filter(|_| self.plugin.permissions.allows(Permission::Gateway));
+       }
+diff --git a/plugins/member-count/src/lib.rs b/plugins/member-count/src/lib.rs
+index 93c11f927..25726ecb9 100644
+--- a/plugins/member-count/src/lib.rs
++++ b/plugins/member-count/src/lib.rs
+@@ -33,6 +33,7 @@ use sunbird::plugin::{
+       SwitchSpec,
+       define,
+    },
++   storage,
+    stores::{
+       Cell,
+       sql,
+@@ -210,6 +211,28 @@ thread_local! {
+ }
+ 
+ impl State {
++   fn starts_from_voice(&mut self, guild: u64) -> bool {
++      if self.calls_hook.is_empty() || self.calls.contains_key(&guild) {
++         return false;
++      }
++      let Some(voice) = storage::get(&format!("sunbird:voice-server:{guild}"))
++         .and_then(|voice| Json::parse(&voice))
++      else {
++         return false;
++      };
++      let people = voice
++         .entries()
++         .into_iter()
++         .filter_map(|(user, channel)| Some((user.parse().ok()?, channel.unsigned()?)))
++         .collect::<HashMap<_, _>>();
++      let any = !people.is_empty();
++      self.calls.insert(guild, Calls {
++         people,
++         ..Calls::default()
++      });
++      any
++   }
++
+    fn reads(&self) -> bool {
+       self.read_at == 0 || now().saturating_sub(self.read_at) > FRESH_MS
+    }
+@@ -427,6 +450,9 @@ fn track(changed: &mut HashSet<u64>, voice: &Json, guild: Option<u64>) {
+       return;
+    };
+    STATE.with_borrow_mut(|state| {
++      if state.starts_from_voice(guild) {
++         changed.insert(guild);
++      }
+       let calls = state.calls.entry(guild).or_default();
+       let before = match id(voice, "channel_id") {
+          Some(channel) => calls.people.insert(user, channel) != Some(channel),
+@@ -821,6 +847,7 @@ impl Plugin for MemberCount {
+       let header = matches!(tag, Hook::Header);
+       let unsure = header
+          && STATE.with_borrow_mut(|state| {
++            state.starts_from_voice(id);
+             let calls = state.calls.get_mut(&id).filter(|calls| calls.unsure());
+             calls.map(|calls| calls.reading = true).is_some()
+          });

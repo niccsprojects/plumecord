@@ -16,7 +16,7 @@ use sunbird::plugin::entities::{Body, Message};
 use sunbird::plugin::gateway::{Payload, Subscription};
 use sunbird::plugin::host::{defer, now, sleep};
 use sunbird::plugin::messages::SendHook;
-use sunbird::plugin::settings::Value;
+use sunbird::plugin::settings::{Value, cancel_restart, request_restart};
 use sunbird::plugin::storage;
 use sunbird::plugin::tweaks;
 use sunbird::plugin::types::Place;
@@ -79,6 +79,11 @@ thread_local! {
     static LOG: RefCell<BlockLog> = const { RefCell::new(BlockLog::new()) };
     static FLUSHING: Cell<bool> = const { Cell::new(false) };
     static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+    static NO_RPC_AT_START: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_on(toggle: Toggle) -> bool {
+    SWITCHBOARD.with_borrow(|switchboard| switchboard.is_on(toggle))
 }
 
 fn save_if_due(log: &mut BlockLog, at: u64) -> bool {
@@ -239,11 +244,22 @@ module! {
                 .concat(),
             );
             host::report(&sync());
+            NO_RPC_AT_START.set(is_on(Toggle::NoRPC));
             Ok(())
         }
 
         async fn setting_changed(_key: String, _value: Value) {
+            let before = is_on(Toggle::NoRPC);
             host::report(&sync());
+            let now = is_on(Toggle::NoRPC);
+            if now == before {
+                return;
+            }
+            if now == NO_RPC_AT_START.get() {
+                cancel_restart();
+            } else {
+                request_restart();
+            }
         }
 
         async fn account_switched(_user: u64) {

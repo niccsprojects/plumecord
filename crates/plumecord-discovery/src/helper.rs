@@ -13,6 +13,9 @@ pub const RATE_LIMIT: usize = 2;
 pub const PAUSE: Duration = Duration::from_mins(10);
 pub const STARTS: &str = "starts.txt";
 pub const ANSWERS: &str = "answers.txt";
+const STOPS: &str = "helper-stops.txt";
+const STOP_WINDOW: Duration = Duration::from_mins(10);
+const STOP_LIMIT: usize = 3;
 const KEEP: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -128,6 +131,61 @@ pub fn decide(
     Response::Restart
 }
 
+fn stops(home: &Path, now: u64) -> Vec<u64> {
+    std::fs::read_to_string(home.join(STOPS))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|at| at.parse().ok())
+        .filter(|at| now.abs_diff(*at) < STOP_WINDOW.as_secs())
+        .collect()
+}
+
+#[must_use]
+pub fn may_return(home: &Path, now: u64) -> bool {
+    let mut stops = stops(home, now);
+    stops.push(now);
+    let text = stops
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    crate::write_atomic(&home.join(STOPS), text.as_bytes()).is_ok() && stops.len() <= STOP_LIMIT
+}
+
+#[must_use]
+pub fn rests(home: &Path, now: u64) -> bool {
+    stops(home, now).len() > STOP_LIMIT
+}
+
+pub fn forget_stops(home: &Path) {
+    let _ = std::fs::remove_file(home.join(STOPS));
+}
+
+#[must_use]
+pub fn without_names(text: &str, names: &[String]) -> String {
+    let plain = |word: &str| {
+        let lower = word.to_lowercase();
+        let bare = lower.trim_matches(|c: char| !c.is_alphanumeric());
+        let known = names
+            .iter()
+            .any(|name| bare == name || name.len() > 2 && lower.contains(name));
+        if word.contains(['\\', '/']) {
+            "<path>".to_owned()
+        } else if known {
+            "<name>".to_owned()
+        } else if word.chars().filter(char::is_ascii_digit).count() > 9 {
+            "<number>".to_owned()
+        } else {
+            word.to_owned()
+        }
+    };
+    text.split_whitespace()
+        .take(40)
+        .map(plain)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn line(pid: u32, created: u64) -> String {
     format!("{pid} {created}")
 }
@@ -179,6 +237,17 @@ pub fn first_offer(home: &Path, pid: u32, created: u64) -> bool {
 mod tests {
     use super::*;
     use crate::compat::UpdateOutcome;
+
+    #[test]
+    fn after_three_returns_in_ten_minutes_the_helper_stays_away() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        for at in [1000, 1001, 1200] {
+            assert!(may_return(home, at) && !rests(home, at));
+        }
+        assert!(!may_return(home, 1300) && rests(home, 1300));
+        assert!(!rests(home, 1700) && may_return(home, 1700));
+    }
 
     #[test]
     fn a_discord_in_use_is_asked_about_and_one_that_keeps_ending_is_left_open() {

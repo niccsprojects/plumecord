@@ -1,17 +1,19 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 use crate::host::hold;
 use crate::json::{flag, items, text, unsigned};
-use crate::presence::{Client, Clients, Look, People, Sessions};
+use crate::presence::{Client, Clients, Look, MOST_PEOPLE, People, Sessions};
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
-use crate::sunbird::plugin::host::{current_user, defer};
+use crate::sunbird::plugin::host::{current_user, defer, sleep};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
+use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::tweaks::Held as Switch;
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
-use crate::{Hook, ToJson as _, Toggle, fields, is_on};
+use crate::{Hook, ToJson as _, Toggle, fields, follow, is_on};
 use sunbird_sdk::{Decoration, Event};
 
 const LISTS: &str = "list";
@@ -24,7 +26,7 @@ const MOST_ASKED: usize = 500;
 const BOTS: &str = "SELECT k FROM users WHERE k IN (SELECT printf('%020d', value) \
     FROM json_each(?)) AND json_extract(CAST(v AS TEXT), '$.bot')";
 
-const EVENTS: [(Hook, &str); 9] = [
+const EVENTS: [(Hook, &str); 7] = [
     (Hook::Presence, "PRESENCE_UPDATE"),
     (Hook::Presence, "PRESENCES_REPLACE"),
     (Hook::Listed, "GUILD_CREATE"),
@@ -32,9 +34,10 @@ const EVENTS: [(Hook, &str); 9] = [
     (Hook::Members, "GUILD_MEMBER_LIST_UPDATE"),
     (Hook::Members, "THREAD_MEMBER_LIST_UPDATE"),
     (Hook::Supplemental, "READY_SUPPLEMENTAL"),
-    (Hook::Ready, "READY"),
-    (Hook::Sessions, "SESSIONS_REPLACE"),
 ];
+const OWN: [(Hook, &str); 2] = [(Hook::Ready, "READY"), (Hook::Sessions, "SESSIONS_REPLACE")];
+const STATUSES: &str = "sunbird:statuses:";
+const SETTLED_MS: u32 = 1_000;
 
 const fn shape(client: Client) -> (&'static str, &'static str) {
     match client {
@@ -82,6 +85,10 @@ fn art(client: Client, message: bool) -> String {
 #[derive(Default)]
 struct State {
     events: Vec<Subscription>,
+    own: Vec<Subscription>,
+    heard: HashSet<u64>,
+    reconnects: u64,
+    reconnecting: bool,
     lists: Option<Decorator>,
     profiles: Option<Decorator>,
     messages: Option<Decorator>,
@@ -107,7 +114,26 @@ impl State {
         }
     }
 
+    fn ask_discord(&mut self, user: u64) {
+        if self.reconnecting || self.heard.contains(&user) || self.people.knows(user) {
+            return;
+        }
+        let held = storage::get(&format!("{STATUSES}{user}")).and_then(|held| Json::parse(&held));
+        if let Some(held) = held {
+            self.hear(user);
+            self.people.set(user, clients(&held));
+        }
+    }
+
+    fn hear(&mut self, user: u64) {
+        if self.heard.len() >= MOST_PEOPLE {
+            self.heard.clear();
+        }
+        self.heard.insert(user);
+    }
+
     fn set(&mut self, user: u64, clients: Clients) {
+        self.hear(user);
         if self.people.set(user, clients) {
             self.redraw(Some(user));
         }
@@ -222,6 +248,10 @@ pub fn enable() -> Result<(), String> {
     }
     STATE.with_borrow_mut(|state| {
         state.events = events;
+        if state.own.is_empty() {
+            state.own = follow(&OWN, "platform icons");
+        }
+        state.reconnecting = false;
         state.me = current_user();
     });
     Ok(())
@@ -232,7 +262,11 @@ pub fn sync() {
     STATE.with_borrow_mut(|state| {
         if !on {
             if !state.events.is_empty() {
-                *state = State::default();
+                *state = State {
+                    own: std::mem::take(&mut state.own),
+                    sessions: std::mem::take(&mut state.sessions),
+                    ..State::default()
+                };
             }
             return;
         }
@@ -291,6 +325,10 @@ pub fn event(tag: Hook, payload: &Payload) {
         Hook::Listed => state.presences(json.get("presences")),
         Hook::Members => state.members(&json),
         Hook::Supplemental => {
+            if state.reconnecting {
+                state.reconnects += 1;
+                defer(Hook::Supplemental.into(), state.reconnects);
+            }
             let Some(merged) = json.get("merged_presences") else {
                 return;
             };
@@ -310,6 +348,9 @@ pub fn event(tag: Hook, payload: &Payload) {
                 .signed_in(user, session.unwrap_or_default(), clients);
             if again && current_user() == Some(user) {
                 state.people.forget_statuses();
+                state.heard.clear();
+                state.reconnects += 1;
+                state.reconnecting = true;
                 state.redraw(None);
             } else {
                 state.redraw(Some(user));
@@ -326,12 +367,25 @@ pub fn event(tag: Hook, payload: &Payload) {
     });
 }
 
+pub async fn settled(reconnect: u64) {
+    sleep(SETTLED_MS).await;
+    STATE.with_borrow_mut(|state| {
+        if state.reconnecting && state.reconnects == reconnect {
+            state.reconnecting = false;
+            state.redraw(None);
+        }
+    });
+}
+
 pub fn render(tag: Hook, user: u64) -> Option<Rendered> {
     let message = tag == Hook::Authors;
     let clients = STATE.with_borrow_mut(|state| {
-        if state.me == Some(user) {
-            return state.sessions.of(user);
+        if state.me == Some(user)
+            && let Some(clients) = state.sessions.of(user)
+        {
+            return Some(clients);
         }
+        state.ask_discord(user);
         match state.people.look(user, state.bots) {
             Look::Clients(clients) => Some(clients),
             Look::Ask => {

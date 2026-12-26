@@ -122,6 +122,11 @@ impl People {
         before.unwrap_or_default() != clients && self.drawn.contains(&user)
     }
 
+    #[must_use]
+    pub fn knows(&self, user: u64) -> bool {
+        self.clients.contains_key(&user)
+    }
+
     pub fn look(&mut self, user: u64, bots: bool) -> Look {
         if self.drawn.len() >= MOST_PEOPLE {
             self.drawn.clear();

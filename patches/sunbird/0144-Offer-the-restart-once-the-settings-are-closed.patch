@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:42:17 +0100
+Subject: [PATCH 144/144] Offer the restart once the settings are closed
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui/modules.rs | 49 ++++++++++++----------
+ crates/runtime-desktop/src/modal.rs        | 12 ++++++
+ crates/runtime-desktop/src/settings.rs     | 38 ++++++++++++++++-
+ crates/runtime/src/lib.rs                  | 48 ++++++++++++++-------
+ 4 files changed, 106 insertions(+), 41 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+index 7bf8cc495..f06350a48 100644
+--- a/crates/runtime-desktop/src/gpui/modules.rs
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -240,7 +240,10 @@ pub(super) fn module(id: &str) -> Option<&'static Module> {
+ }
+ 
+ pub fn title_of(plugin: &str) -> String {
+-   title_in(index(), plugin).unwrap_or(plugin).to_owned()
++   title_in(index(), plugin)
++      .or_else(|| feature_title(plugin))
++      .unwrap_or(plugin)
++      .to_owned()
+ }
+ 
+ fn title_in<'a>(index: &'a Index, plugin: &str) -> Option<&'a str> {
+@@ -264,19 +267,20 @@ pub(super) fn module_of(toggle: &str) -> Option<&'static str> {
+       .map(|module| module.id.as_str())
+ }
+ 
+-fn kept_by_discord(toggle: &str, on: bool) -> Option<&'static Kept> {
+-   KEPT_BY_DISCORD
+-      .iter()
+-      .find(|kept| kept.toggle == toggle && (on || !kept.only_on))
++fn kept_by_discord(toggle: &str) -> Option<&'static Kept> {
++   KEPT_BY_DISCORD.iter().find(|kept| kept.toggle == toggle)
+ }
+ 
+ pub(super) fn keeps_loaded(toggle: &str, on: bool) -> bool {
+-   kept_by_discord(toggle, on).is_some()
++   kept_by_discord(toggle).is_some_and(|kept| on || !kept.only_on)
+ }
+ 
+ fn offer_restart(toggle: &str, on: bool) {
+-   if let Some(kept) = kept_by_discord(toggle, on) {
+-      phoenix_runtime::request_restart(kept.plugin);
++   match kept_by_discord(toggle) {
++      Some(kept) if !kept.only_on => phoenix_runtime::flip_restart(toggle),
++      Some(_) if on => phoenix_runtime::request_restart(toggle),
++      Some(_) => phoenix_runtime::cancel_restart(toggle),
++      None => {},
+    }
+ }
+ 
+@@ -443,26 +447,21 @@ pub fn set_toggle(module: &str, toggle: &str, on: bool) {
+ 
+ struct Kept {
+    toggle:  &'static str,
+-   plugin:  &'static str,
+    only_on: bool,
+ }
+ 
+-const fn kept(toggle: &'static str, plugin: &'static str, only_on: bool) -> Kept {
+-   Kept {
+-      toggle,
+-      plugin,
+-      only_on,
+-   }
++const fn kept(toggle: &'static str, only_on: bool) -> Kept {
++   Kept { toggle, only_on }
+ }
+ 
+ const KEPT_BY_DISCORD: [Kept; 7] = [
+-   kept("Dearrow", "dearrow", false),
+-   kept("GlobalBadges", "global-badges", false),
+-   kept("NoProfileThemes", "no-profile-themes", false),
+-   kept("BetterGifAltText", "media-viewer", false),
+-   kept("ShowConnections", "profiles-friends", true),
+-   kept("CopyProfileColors", "message-actions", true),
+-   kept("CopyStatusUrls", "message-actions", true),
++   kept("Dearrow", false),
++   kept("GlobalBadges", false),
++   kept("NoProfileThemes", false),
++   kept("BetterGifAltText", false),
++   kept("ShowConnections", true),
++   kept("CopyProfileColors", true),
++   kept("CopyStatusUrls", true),
+ ];
+ 
+ static SWITCHED: Mutex<Vec<Switched>> = Mutex::new(Vec::new());
+@@ -513,8 +512,12 @@ pub(super) fn switch(module: String, toggle: String, on: bool) {
+    crate::settings::redraw();
+    off_thread::later(move || {
+       let _turn = turn;
++      let before = enabled(&module, &toggle);
+       set_toggle(&module, &toggle, on);
+-      offer_restart(&toggle, on);
++      if before != enabled(&module, &toggle) {
++         offer_restart(&toggle, on);
++      }
++      crate::settings::ask_once_closed(false);
+    });
+ }
+ 
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 5274664c9..916b903f6 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -771,6 +771,18 @@ pub fn settings_drawn_since(since: u64) -> Option<bool> {
+    (under >= since && gpui::now_ms().saturating_sub(under) >= FRAME_MS).then_some(false)
+ }
+ 
++pub fn settings_closed() -> bool {
++   let since = gpui::now_ms();
++   crate::redraw::invalidate(&[crate::redraw::Target::SettingsLayer]);
++   std::thread::sleep(SETTINGS_ANSWER);
++   if settings_drawn_since(since) == Some(true) {
++      return false;
++   }
++   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Overlays]);
++   std::thread::sleep(SETTINGS_ANSWER);
++   settings_drawn_since(since) == Some(false)
++}
++
+ pub fn can_peek() -> bool {
+    ORIG_SETTINGS_LAYER.get().is_some()
+ }
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index c3fde7df4..23e24d25a 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -322,6 +322,8 @@ static GOING: AtomicU16 = AtomicU16::new(NOWHERE);
+ const NOWHERE: u16 = u16::MAX;
+ static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
+ static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
++static ASKS_ONCE_CLOSED: AtomicBool = AtomicBool::new(false);
++const CLOSED_LOOK: Duration = Duration::from_millis(250);
+ 
+ #[derive(Clone, Copy)]
+ struct Opening {
+@@ -1081,7 +1083,7 @@ unsafe extern "C" fn select_detour(
+             gpui::themes::leave();
+             gpui::themes::hold(gpui::themes::Way::Away);
+             refresh();
+-            phoenix_runtime::off_thread::later(phoenix_runtime::offer_pending_restart);
++            ask_once_closed(true);
+          }
+          let Some(orig) = ORIG_SELECT.get().copied() else {
+             return 0;
+@@ -1105,7 +1107,7 @@ unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) ->
+             crate::modal::set_peek(false);
+             gpui::themes::leave();
+             gpui::themes::hold(gpui::themes::Way::Away);
+-            phoenix_runtime::off_thread::later(phoenix_runtime::offer_pending_restart);
++            ask_once_closed(true);
+          }
+          let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
+             return 0;
+@@ -1322,6 +1324,37 @@ pub fn closed() {
+    OPEN.store(false, Ordering::Release);
+ }
+ 
++pub fn ask_once_closed(left: bool) {
++   if !phoenix_runtime::restart_pending() {
++      return;
++   }
++   if !crate::modal::can_peek() {
++      if left {
++         phoenix_runtime::off_thread::later(phoenix_runtime::offer_pending_restart);
++      }
++      return;
++   }
++   if ASKS_ONCE_CLOSED.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   let watch = std::thread::Builder::new()
++      .name("plumecord-restart-question".to_owned())
++      .spawn(|| {
++         while phoenix_runtime::restart_pending() {
++            if crate::modal::settings_closed() {
++               phoenix_runtime::offer_pending_restart();
++               break;
++            }
++            std::thread::sleep(CLOSED_LOOK);
++         }
++         ASKS_ONCE_CLOSED.store(false, Ordering::Release);
++      });
++   if let Err(err) = watch {
++      ASKS_ONCE_CLOSED.store(false, Ordering::Release);
++      log::warn!("desktop settings: no question about the restart: {err}");
++   }
++}
++
+ pub fn go_to(tab: Tab) {
+    gpui::select_tab(tab);
+    open();
+@@ -1429,6 +1462,7 @@ unsafe fn render_section(
+       && ENTRY.load(Ordering::Acquire)
+       && OPEN.load(Ordering::Acquire)
+    {
++      ask_once_closed(false);
+       return std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
+          .unwrap_or(false);
+    }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 595819b46..348e5f254 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -1094,6 +1094,9 @@ pub enum ToggleError {
+ }
+ 
+ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
++   let restarts = plugins().iter().any(|plugin| {
++      plugin.name == name && plugin.header.restart && plugin.state.requested() != enabled
++   });
+    if let Some(host) = wasm_owner(name) {
+       host.set_enabled(name, enabled)?;
+    } else {
+@@ -1102,7 +1105,9 @@ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
+          .set_enabled(name, enabled)?;
+    }
+    save_choices();
+-   needs_restart(name);
++   if restarts {
++      flip_restart(name);
++   }
+    plugins_changed();
+    switched();
+    Ok(())
+@@ -1143,7 +1148,13 @@ pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
+ /// Plugins that asked for a restart, or declare `restart` and were installed,
+ /// uninstalled, turned on or off, or had a setting changed, since Discord last
+ /// offered to restart.
+-static RESTART_PENDING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
++static RESTART_PENDING: Mutex<BTreeSet<(String, bool)>> = Mutex::new(BTreeSet::new());
++
++fn restarts() -> std::sync::MutexGuard<'static, BTreeSet<(String, bool)>> {
++   RESTART_PENDING
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner)
++}
+ 
+ fn needs_restart(name: &str) {
+    if plugins()
+@@ -1157,28 +1168,31 @@ fn needs_restart(name: &str) {
+ /// Adds `name` to the plugins [`offer_pending_restart`] names, for a change
+ /// the plugin says applies only after a restart.
+ pub fn request_restart(name: &str) {
+-   RESTART_PENDING
+-      .lock()
+-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+-      .insert(name.to_owned());
++   restarts().insert((name.to_owned(), false));
++}
++
++pub fn flip_restart(name: &str) {
++   let flipped = (name.to_owned(), true);
++   let mut restarts = restarts();
++   if !restarts.remove(&flipped) {
++      restarts.insert(flipped);
++   }
++}
++
++#[must_use]
++pub fn restart_pending() -> bool {
++   !restarts().is_empty()
+ }
+ 
+ /// Takes `name` back off that list.
+ pub fn cancel_restart(name: &str) {
+-   RESTART_PENDING
+-      .lock()
+-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+-      .remove(name);
++   restarts().remove(&(name.to_owned(), false));
+ }
+ 
+ /// Offers to restart Discord for the plugins changed since the last offer.
+ /// Platforms call it when the user leaves Sunbird's settings.
+ pub fn offer_pending_restart() {
+-   let names = std::mem::take(
+-      &mut *RESTART_PENDING
+-         .lock()
+-         .unwrap_or_else(std::sync::PoisonError::into_inner),
+-   );
++   let names = std::mem::take(&mut *restarts());
+    if names.is_empty() {
+       return;
+    }
+@@ -1189,7 +1203,9 @@ pub fn offer_pending_restart() {
+       };
+       let names = names
+          .iter()
+-         .map(|name| platform.plugin_title(name))
++         .map(|(name, _)| platform.plugin_title(name))
++         .collect::<BTreeSet<_>>()
++         .into_iter()
+          .collect::<Vec<_>>()
+          .join(", ");
+       let picked = platform.choose(

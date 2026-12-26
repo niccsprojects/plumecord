@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:42:14 +0100
+Subject: [PATCH 141/144] Log what goes wrong in the helper and bring it back
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/helper.rs | 241 ++++++++++++++++++++++++++++--------
+ crates/inject/src/main.rs   |  16 ++-
+ 2 files changed, 198 insertions(+), 59 deletions(-)
+
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index 459f4d3d9..82ea14ae2 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -9,6 +9,11 @@ use std::{
+    },
+    fs,
+    os::windows::io::AsRawHandle as _,
++   panic::{
++      self,
++      AssertUnwindSafe,
++      PanicHookInfo,
++   },
+    path::{
+       Path,
+       PathBuf,
+@@ -68,6 +73,8 @@ use crate::{
+    windows::{
+       COMPAT,
+       NOTICE,
++      TURN_WAIT,
++      Turn,
+       UPDATE_CHECK_ARG,
+       close,
+       conf_is,
+@@ -85,6 +92,8 @@ use crate::{
+       save_compat,
+       saved_root,
+       supported_builds,
++      unix_now,
++      wait_for_turn,
+       wide,
+    },
+ };
+@@ -127,6 +136,9 @@ const OWN_KEY_PRESS: Duration = Duration::from_secs(2);
+ const FIRST_UPDATE_CHECK: Duration = Duration::from_mins(10);
+ const UPDATE_CHECK_EVERY: Duration = Duration::from_hours(4);
+ 
++const RAN: &str = "helper-ran.txt";
++const NOTES_AGAIN: Duration = Duration::from_mins(1);
++
+ static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
+ 
+ type WinEventProc = unsafe extern "system" fn(Handle, u32, Handle, i32, i32, u32, u32);
+@@ -143,6 +155,20 @@ struct Msg {
+    private: u32,
+ }
+ 
++impl Msg {
++   const fn empty() -> Self {
++      Self {
++         window:  ptr::null_mut(),
++         message: 0,
++         wparam:  0,
++         lparam:  0,
++         time:    0,
++         point:   [0; 2],
++         private: 0,
++      }
++   }
++}
++
+ #[link(name = "user32")]
+ unsafe extern "system" {
+    fn SetWinEventHook(
+@@ -165,6 +191,7 @@ unsafe extern "system" {
+       data: isize,
+    ) -> i32;
+    fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
++   fn PeekMessageW(msg: *mut Msg, window: Handle, min: u32, max: u32, remove: u32) -> i32;
+    fn GetMessageW(msg: *mut Msg, window: Handle, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+@@ -473,6 +500,84 @@ pub fn asks_first(home: &Path, exe: &Path) -> bool {
+    first
+ }
+ 
++fn aside(home: &Path, work: impl FnOnce() + Send + 'static) {
++   if let Err(err) = std::thread::Builder::new().spawn(work) {
++      log(home, &format!("helper: Windows has no room for a thread: {err}"));
++   }
++}
++
++fn told_by(panic: &PanicHookInfo<'_>) -> String {
++   let names: Vec<String> = ["USERNAME", "USERPROFILE"]
++      .iter()
++      .filter_map(|name| std::env::var(name).ok())
++      .filter_map(|value| Some(Path::new(&value).file_name()?.to_str()?.to_lowercase()))
++      .flat_map(|name| name.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
++      .collect();
++   let text = panic.payload_as_str().unwrap_or("no message");
++   let place = panic.location().map_or_else(String::new, |place| {
++      let file = Path::new(place.file()).file_name().unwrap_or_default().to_string_lossy();
++      format!(" at {file}:{}", place.line())
++   });
++   format!("{}{place}", helper::without_names(text, &names))
++}
++
++fn log_panics(home: &Path) {
++   let (home, before) = (home.to_path_buf(), panic::take_hook());
++   panic::set_hook(Box::new(move |panic| {
++      log(&home, &format!("helper: an error of its own, {}", told_by(panic)));
++      before(panic);
++   }));
++}
++
++struct Alive<'a> {
++   home:  &'a Path,
++   logon: u64,
++   noted: Option<Instant>,
++}
++
++impl Alive<'_> {
++   fn note(&mut self) {
++      if self.noted.is_none_or(|at| at.elapsed() >= NOTES_AGAIN) {
++         self.noted = Some(Instant::now());
++         let _ = fs::write(self.home.join(RAN), format!("{} {}", self.logon, unix_now()));
++      }
++   }
++
++   fn tell_of_the_last(&self) {
++      let Ok(text) = fs::read_to_string(self.home.join(RAN)) else {
++         return;
++      };
++      if let Some((logon, at)) = text.split_once(' ')
++         && logon == self.logon.to_string()
++         && let Ok(at) = at.parse::<u64>()
++      {
++         let ago = unix_now().saturating_sub(at) / 60;
++         log(
++            self.home,
++            &format!("helper: the one before stopped without a word, last seen {at}, {ago} minutes ago"),
++         );
++      }
++   }
++}
++
++fn asked_to_stop() -> bool {
++   let mut msg = Msg::empty();
++   // SAFETY: a live slot, and it only takes our own message out.
++   unsafe { PeekMessageW(&raw mut msg, ptr::null_mut(), WM_STOP, WM_STOP, 1) != 0 }
++}
++
++fn come_back(home: &Path, login: bool) {
++   if !helper::may_return(home, unix_now()) {
++      log(home, "helper: a fourth error in ten minutes, so no new one starts for now");
++      return;
++   }
++   match wait_for_turn(home, TURN_WAIT) {
++      Ok(Turn::Ours(turn)) => drop(turn),
++      _ => return log(home, "helper: another Plumecord is busy, so no new one starts"),
++   }
++   ensure(home, false, login);
++}
++
+ impl Helper<'_> {
+    fn install(&self) -> Option<PhoenixInstall> {
+       let local = discord_base(self.local, self.home, None);
+@@ -654,7 +759,7 @@ impl Helper<'_> {
+             );
+             end_plain(&image);
+             if !start.signing_in {
+-               std::thread::spawn(|| message(STILL_STARTING, NOTICE));
++               aside(self.home, || _ = message(STILL_STARTING, NOTICE));
+             }
+          },
+          Response::Offer | Response::TryAgain => {
+@@ -686,7 +791,7 @@ impl Helper<'_> {
+          return;
+       }
+       self.seen.remove(&(pid, created));
+-      std::thread::spawn(move || {
++      aside(self.home, move || {
+          std::thread::sleep(LOOK_AGAIN);
+          post(WM_SEEN, pid as usize, isize::from(existing));
+       });
+@@ -740,7 +845,7 @@ impl Helper<'_> {
+           end."
+       };
+       self.offered.insert(pid, vanilla);
+-      std::thread::spawn(move || {
++      aside(self.home, move || {
+          let answer = Process::open(pid).and_then(|discord| ask_while_open(&discord, text));
+          post(
+             WM_ANSWER,
+@@ -832,7 +937,7 @@ impl Helper<'_> {
+             let _ = fs::remove_file(self.home.join(compat::RESTART));
+             self.backoff.failed(now() / 10_000_000);
+             if !std::mem::replace(&mut self.told, true) {
+-               std::thread::spawn(|| message(CANT_START, NOTICE));
++               aside(self.home, || _ = message(CANT_START, NOTICE));
+             }
+          },
+       }
+@@ -859,14 +964,61 @@ impl Helper<'_> {
+    }
+ }
+ 
+-pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
++fn watch(local: &Path, home: &Path, login: bool, alive: &mut Alive<'_>) -> bool {
++   let mut helper = Helper {
++      local,
++      home,
++      seen: HashSet::new(),
++      offered: HashMap::new(),
++      backoff: Backoff::default(),
++      launcher: None,
++      closed: PathBuf::new(),
++      ours: None,
++      told: false,
++      skipped: HashSet::new(),
++      timer: 0,
++      updates: timer(0, FIRST_UPDATE_CHECK),
++      sign_in: login.then(Instant::now),
++   };
++   log(home, "helper: runs");
++   let mut msg = Msg::empty();
++   loop {
++      alive.note();
++      // SAFETY: a live slot.
++      match unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } {
++         0 => return true,
++         -1 => {
++            let err = std::io::Error::last_os_error();
++            log(home, &format!("helper: Windows gives no more messages: {err}"));
++            return false;
++         },
++         _ => {},
++      }
++      match (msg.window.is_null(), msg.message) {
++         (true, WM_STOP) => return true,
++         (true, WM_SEEN) => {
++            helper.consider(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
++         },
++         (true, WM_LAUNCHER_DONE) => helper.launcher_done(),
++         (true, WM_TIMER) => helper.timer_fired(msg.wparam),
++         (true, WM_ANSWER) => {
++            let answer = (msg.lparam >= 0).then_some(msg.lparam != 0);
++            helper.answered(u32::try_from(msg.wparam).unwrap_or(0), answer);
++         },
++         _ => unsafe {
++            TranslateMessage(&raw const msg);
++            DispatchMessageW(&raw const msg);
++         },
++      }
++   }
++}
++
++pub fn run(local: &Path, home: &Path, login: bool) {
+    let name = wide(MUTEX);
+    let mutex = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
+    if mutex.is_null() {
+-      misstep::bail!(
+-         "Plumecord's helper could not start: {}",
+-         std::io::Error::last_os_error()
+-      );
++      let err = std::io::Error::last_os_error();
++      return log(home, &format!("helper: could not start: {err}"));
+    }
+    if unsafe { GetLastError() } == ALREADY_EXISTS {
+       // SAFETY: opened above, and closed once when it stays with the other helper.
+@@ -874,10 +1026,20 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+          let waited = WaitForSingleObject(mutex, TAKES_OVER);
+          if waited != 0 && waited != WAIT_ABANDONED {
+             CloseHandle(mutex);
+-            return Ok(());
++            return;
+          }
+       }
+    }
++   if helper::rests(home, unix_now()) {
++      // SAFETY: owned since above, let go and closed once.
++      unsafe {
++         ReleaseMutex(mutex);
++         CloseHandle(mutex);
++      }
++      return;
++   }
++   let began = Instant::now();
++   log_panics(home);
+    MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+    let stop_name = wide(STOP);
+    let stop = unsafe { CreateEventW(ptr::null(), 0, 0, stop_name.as_ptr()) };
+@@ -898,50 +1060,18 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+    } else {
+       unsafe { EnumWindows(existing, 0) };
+    }
+-   let mut helper = Helper {
+-      local,
++   let mut alive = Alive {
+       home,
+-      seen: HashSet::new(),
+-      offered: HashMap::new(),
+-      backoff: Backoff::default(),
+-      launcher: None,
+-      closed: PathBuf::new(),
+-      ours: None,
+-      told: false,
+-      skipped: HashSet::new(),
+-      timer: 0,
+-      updates: timer(0, FIRST_UPDATE_CHECK),
+-      sign_in: login.then(Instant::now),
+-   };
+-   log(home, "helper: runs");
+-   let mut msg = Msg {
+-      window:  ptr::null_mut(),
+-      message: 0,
+-      wparam:  0,
+-      lparam:  0,
+-      time:    0,
+-      point:   [0; 2],
+-      private: 0,
++      logon: crate::start::logon(),
++      noted: None,
+    };
+-   while !hook.is_null() && unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } > 0 {
+-      match (msg.window.is_null(), msg.message) {
+-         (true, WM_STOP) => break,
+-         (true, WM_SEEN) => {
+-            helper.consider(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
+-         },
+-         (true, WM_LAUNCHER_DONE) => helper.launcher_done(),
+-         (true, WM_TIMER) => helper.timer_fired(msg.wparam),
+-         (true, WM_ANSWER) => {
+-            let answer = (msg.lparam >= 0).then_some(msg.lparam != 0);
+-            helper.answered(u32::try_from(msg.wparam).unwrap_or(0), answer);
+-         },
+-         _ => unsafe {
+-            TranslateMessage(&raw const msg);
+-            DispatchMessageW(&raw const msg);
+-         },
+-      }
+-   }
+-   log(home, "helper: ended");
++   alive.tell_of_the_last();
++   let wanted = !hook.is_null()
++      && panic::catch_unwind(AssertUnwindSafe(|| watch(local, home, login, &mut alive)))
++         .unwrap_or(false);
++   let wanted = wanted || asked_to_stop();
++   let _ = fs::remove_file(home.join(RAN));
++   log(home, if wanted { "helper: ended" } else { "helper: ended by an error" });
+    unsafe {
+       if !hook.is_null() {
+          UnhookWinEvent(hook);
+@@ -955,7 +1085,9 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+       ReleaseMutex(mutex);
+       CloseHandle(mutex);
+    }
+-   Ok(())
++   if !wanted {
++      come_back(home, login && began.elapsed() <= helper::SIGN_IN_WINDOW);
++   }
+ }
+ 
+ pub fn stop() {
+@@ -982,6 +1114,9 @@ pub fn stop() {
+ }
+ 
+ pub fn ensure(home: &Path, restart: bool, login: bool) {
++   if restart {
++      helper::forget_stops(home);
++   }
+    let name = wide(MUTEX);
+    let mutex = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if !mutex.is_null() {
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 7e311f741..7aea19197 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -1198,7 +1198,8 @@ mod windows {
+          return Ok(());
+       }
+       if args.next_if(|arg| arg == HELPER_ARG).is_some() {
+-         return crate::helper::run(&local, &home, args.any(|arg| arg == LOGIN_ARG));
++         crate::helper::run(&local, &home, args.any(|arg| arg == LOGIN_ARG));
++         return Ok(());
+       }
+       if args.next_if(|arg| arg == UPDATE_CHECK_ARG).is_some() {
+          update_check(&discord_base(&local, &home, None), &home);
+@@ -1687,6 +1688,8 @@ mod windows {
+       args: &[OsString],
+       home: &Path,
+    ) -> misstep::Result<Started> {
++      use io::Write as _;
++
+       let mut command = Vec::new();
+       append_quoted(&mut command, exe.as_os_str());
+       for arg in args {
+@@ -1750,7 +1753,7 @@ mod windows {
+       // SAFETY: the handle came from CreateProcessW and is closed once.
+       unsafe { CloseHandle(info.thread) };
+       queued.context(not_started(None))?;
+-      println!("started Discord (pid {})", info.process_id);
++      let _ = writeln!(io::stdout(), "started Discord (pid {})", info.process_id);
+       Ok(started)
+    }
+ 
+@@ -1815,6 +1818,7 @@ mod windows {
+    }
+ 
+    fn forgive(home: &Path) {
++      plumecord_discovery::helper::forget_stops(home);
+       let path = home.join(COMPAT);
+       if path.is_file() {
+          let mut cache = CompatCache::load(&path);
+@@ -1847,7 +1851,7 @@ mod windows {
+       ))
+    }
+ 
+-   fn wait_for_turn(home: &Path, limit: Duration) -> misstep::Result<Turn> {
++   pub fn wait_for_turn(home: &Path, limit: Duration) -> misstep::Result<Turn> {
+       let began = Instant::now();
+       loop {
+          let turn = take_turn(home)?;
+@@ -1949,7 +1953,7 @@ mod windows {
+       }
+    }
+ 
+-   enum Turn {
++   pub enum Turn {
+       Ours(fs::File),
+       Taken,
+    }
+@@ -2101,7 +2105,7 @@ mod windows {
+       matches!(checked, Err(Failure::Check(_))) && took >= CHECK_TIMEOUT
+    }
+ 
+-   const TURN_WAIT: Duration = Duration::from_mins(5);
++   pub const TURN_WAIT: Duration = Duration::from_mins(5);
+ 
+    struct Prepared {
+       update:     UpdateOutcome,
+@@ -2423,7 +2427,7 @@ mod windows {
+    const FEED_CAP: usize = 256 << 10;
+    const FEED_LASTS: Duration = Duration::from_hours(24);
+ 
+-   fn unix_now() -> u64 {
++   pub fn unix_now() -> u64 {
+       SystemTime::now()
+          .duration_since(SystemTime::UNIX_EPOCH)
+          .map_or(0, |since| since.as_secs())

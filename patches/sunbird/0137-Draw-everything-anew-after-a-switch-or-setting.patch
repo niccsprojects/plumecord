@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:42:10 +0100
+Subject: [PATCH 137/144] Draw everything anew after a switch or setting
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs         |  7 +++++++
+ crates/plugin-harness/src/recorder.rs    |  4 ++++
+ crates/runtime-desktop/src/emoji_sets.rs | 14 ++++----------
+ crates/runtime-desktop/src/lib.rs        |  8 ++++++++
+ crates/runtime-desktop/src/redraw.rs     |  8 ++++++++
+ crates/runtime/src/lib.rs                |  8 ++++++++
+ crates/runtime/src/platform.rs           |  2 ++
+ crates/runtime/src/wasm/decorations.rs   |  9 +++++++++
+ crates/runtime/src/wasm/mod.rs           |  8 ++++++--
+ 9 files changed, 56 insertions(+), 12 deletions(-)
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 8845459e2..a1735bad0 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -2936,6 +2936,13 @@ impl App {
+          .count()
+    }
+ 
++   #[must_use]
++   pub fn draws_anew_last(&self) -> bool {
++      let trace = RECORDER.trace();
++      let last = |start: &str| trace.iter().rposition(|line| line.starts_with(start));
++      last("switched") > last("decorator_removed ")
++   }
++
+    pub fn cache(&self, message: &Message) {
+       if let (Ok(channel), Ok(id)) = (message.channel_id.parse(), message.id.parse()) {
+          RECORDER.discord(|discord| discord.cache_message(channel, id, message.json()));
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 6423443d9..111f40f2c 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -1134,6 +1134,10 @@ impl Platform for Recorder {
+ 
+    fn refresh(&self) {}
+ 
++   fn switched(&self) {
++      record("switched".to_owned());
++   }
++
+    fn toast(&self, message: &str) {
+       record(format!("toast {message:?}"));
+       self.with(|state| state.toasts.push(message.to_owned()));
+diff --git a/crates/runtime-desktop/src/emoji_sets.rs b/crates/runtime-desktop/src/emoji_sets.rs
+index 3a48bfd50..230bbfddd 100644
+--- a/crates/runtime-desktop/src/emoji_sets.rs
++++ b/crates/runtime-desktop/src/emoji_sets.rs
+@@ -42,13 +42,7 @@ use plumecord_themes::emoji::{
+    MAX_IMAGE,
+ };
+ 
+-use crate::{
+-   icons::Loaded,
+-   redraw::{
+-      self,
+-      Target,
+-   },
+-};
++use crate::icons::Loaded;
+ 
+ type LoadFn = unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded;
+ 
+@@ -356,7 +350,7 @@ pub fn set(set: Option<u8>) {
+       log::error!("emoji sets: {err}");
+    }
+    log::info!("emoji sets: {}", set.unwrap_or("off"));
+-   redraw::invalidate_or_fallback(&[Target::Messages]);
++   crate::accessories::invalidate_discord_windows();
+    let (Some((asked, turn)), Some(set)) = (work, set) else {
+       return;
+    };
+@@ -366,7 +360,7 @@ pub fn set(set: Option<u8>) {
+       if !SETS.sweep(&home, set, turn) {
+          return;
+       }
+-      redraw::invalidate_or_fallback(&[Target::Messages]);
++      crate::accessories::invalidate_discord_windows();
+       for _ in 1..WORKERS {
+          let asked = Arc::clone(&asked);
+          thread::spawn(move || serve(&asked, set, turn));
+@@ -382,7 +376,7 @@ fn serve(asked: &Mutex<Receiver<&'static str>>, set: &'static str, turn: u64) {
+       };
+       let fetched = crate::gpui::themes::fetch_image(&url, MAX_IMAGE, Instant::now() + WAIT);
+       if SETS.keep(turn, name, fetched) {
+-         redraw::invalidate_or_fallback(&[Target::Messages]);
++         crate::accessories::invalidate_discord_windows();
+       }
+    }
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index f180cde52..dabfd3bc9 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -2262,6 +2262,14 @@ impl Platform for Desktop {
+       backdrop::check_soon();
+    }
+ 
++   fn switched(&self) {
++      #[cfg(any(x86_desktop, target_os = "macos"))]
++      if !redraw::has_drawn() {
++         return;
++      }
++      accessories::invalidate_discord_windows();
++   }
++
+    fn backdrop_changed(&self) {
+       backdrop::changed();
+    }
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index 4dec4136f..84c9930be 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -317,6 +317,10 @@ pub unsafe fn observe_app(app: *mut c_void) {
+    }
+ }
+ 
++pub fn has_drawn() -> bool {
++   APP.get().is_some()
++}
++
+ pub fn app() -> *mut c_void {
+    let (Some(layout), Some(app)) = (LAYOUT.get(), APP.get()) else {
+       return ptr::null_mut();
+@@ -350,6 +354,10 @@ pub fn has_target(target: Target) -> bool {
+ 
+ #[track_caller]
+ pub fn invalidate(targets: &[Target]) -> bool {
++   #[cfg(x86_desktop)]
++   if targets.contains(&Target::Members) {
++      crate::kept_rows::outdate();
++   }
+    crate::accessories::count_repaint(targets, std::panic::Location::caller());
+    invalidate_with(|queue| queue.enqueue(targets))
+ }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 3c57c6096..595819b46 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -1104,9 +1104,16 @@ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
+    save_choices();
+    needs_restart(name);
+    plugins_changed();
++   switched();
+    Ok(())
+ }
+ 
++pub(crate) fn switched() {
++   if let Some(platform) = platform() {
++      platform.switched();
++   }
++}
++
+ /// Tells the platform the plugin list or a plugin's switch changed. Callers
+ /// hold no engine lock, as the platform may list the plugins.
+ fn plugins_changed() {
+@@ -1129,6 +1136,7 @@ pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
+    let changed = engine().is_some_and(|engine| engine.set_setting(plugin, key, value));
+    if changed {
+       save_choices();
++      switched();
+    }
+ }
+ 
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 6bfe067e1..f0ef6827a 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -2002,6 +2002,8 @@ pub trait Platform: Sync {
+    /// A plugin was turned on or off, installed, or removed after the start.
+    fn plugins_changed(&self) {}
+ 
++   fn switched(&self) {}
++
+    fn plugin_title(&self, plugin: &str) -> String {
+       plugin.to_owned()
+    }
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index 1191515d8..41d54a4d1 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -295,6 +295,15 @@ pub(crate) fn is_registered(decorator: u64) -> bool {
+       .any(|registration| registration.decorator.id == decorator)
+ }
+ 
++pub(crate) fn redraw_of(plugin: &str) {
++   let drawn = lock(&REGISTRATIONS)
++      .iter()
++      .filter(|registration| registration.decorator.plugin == plugin)
++      .map(|registration| registration.decorator.id)
++      .collect();
++   redraw(&drawn);
++}
++
+ pub(crate) fn redraw(decorators: &BTreeSet<u64>) {
+    let found = lock(&REGISTRATIONS)
+       .iter()
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 08a05bc30..e2a8084aa 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1100,6 +1100,7 @@ impl Host {
+             if let Err(message) = started {
+                accessor.with(|mut access| access.get().refused = Some(message));
+             }
++            crate::switched();
+             Ok(())
+          })
+       }));
+@@ -1454,14 +1455,17 @@ impl Host {
+             let Some(value) = shared.accept_setting(&key, value) else {
+                return Ok(());
+             };
+-            match instance.settings.as_ref() {
++            let taken = match instance.settings.as_ref() {
+                Some(handler) => {
+                   handler
+                      .call_on_change(accessor, key, imports::value_of(&value))
+                      .await
+                },
+                None => Ok(()),
+-            }
++            };
++            decorations::redraw_of(&shared.name);
++            crate::switched();
++            taken
+          })
+       }));
+    }

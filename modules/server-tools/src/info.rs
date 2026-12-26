@@ -142,7 +142,7 @@ fn sort(people: &mut [Person]) {
 pub fn row() -> Result<Action, String> {
     let action = MessageAction {
         conditional: false,
-        ..rows::row("Server Info", None)
+        ..rows::row("Server Info", Some("Server"))
     };
     add_menu_action(Hook::ServerInfo.into(), MenuTarget::Guild, &action)
         .map_err(|_| NO_MENU.to_owned())

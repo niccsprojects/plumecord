@@ -1349,7 +1349,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             })?;
             let action = MessageAction {
                 conditional: false,
-                ..rows::row("View Reviews", None)
+                ..rows::row("View Reviews", Some("Star"))
             };
             let row = add_menu_action(SERVER_ROW, MenuTarget::Guild, &action)
                 .inspect_err(|err| {
