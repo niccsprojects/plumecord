@@ -11,6 +11,8 @@ pub const STILL_STARTING: &str =
     "Discord is still starting with Plumecord. The first start after an update can take a minute.";
 pub const DID_NOT_FINISH: &str = "Discord did not finish starting with Plumecord.\n\nEnd it and start Discord without Plumecord this time?";
 
+pub const KEPT_OUT: &str = "Windows or an antivirus kept Plumecord out of Discord, so Discord is open without it.\n\nAllow Plumecord in your antivirus, then close Discord and open it again. It can't run on a PC with Smart App Control on, or where the owner blocks unknown programs.";
+
 const FIRST_CRASH_CODE: u32 = 0xC000_0000;
 const CTRL_C_EXIT: u32 = 0xC000_013A;
 const DLL_INIT_FAILED: u32 = 0xC000_0142;
@@ -36,11 +38,13 @@ pub enum Stage {
     EndedEarly,
     Dropped,
     Failed,
+    KeptOut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Overdue,
+    KeptOut,
     Hooked,
     Steady,
     Exited { code: u32, signing_out: bool },
@@ -95,6 +99,7 @@ impl LastStart {
                 },
             ) => self.stage,
             (Stage::Starting, Event::Overdue) => Stage::Failed,
+            (Stage::Starting, Event::KeptOut) => Stage::KeptOut,
             (Stage::Starting | Stage::Failed, Event::Hooked) => Stage::Hooked,
             (Stage::Hooked, Event::Steady) => Stage::Steady,
             (Stage::Hooked, Event::Exited { code: 0, .. }) => Stage::Quit,

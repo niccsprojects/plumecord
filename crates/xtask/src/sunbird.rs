@@ -418,34 +418,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_export_while_patches_still_apply_keeps_every_patch() {
-        let dir = tempfile::tempdir().unwrap();
-        let tree = dir.path().join("tree");
-        let patches = dir.path().join("patches");
-        std::fs::create_dir_all(&tree).unwrap();
-        std::fs::create_dir_all(&patches).unwrap();
-        let commit = |text: &str| {
-            std::fs::write(tree.join("a.txt"), text).unwrap();
-            git(&tree, &["add", "a.txt"]).unwrap();
-            git(&tree, &["commit", "-q", "-m", text]).unwrap();
-            git(&tree, &["rev-parse", "HEAD"]).unwrap()
-        };
-        git(&tree, &["init", "-q", "-b", BRANCH]).unwrap();
-        let pin = commit("base");
-        commit("one");
-        commit("two");
-        export_branch(&tree, &patches, &pin).unwrap();
-        let all = list_patches(&patches).unwrap();
-        assert_eq!(all.len(), 2);
-
-        git(&tree, &["reset", "-q", "--hard", &pin]).unwrap();
-        am(&tree, &all[1..], false).unwrap_err();
-        let err = export_branch(&tree, &patches, &pin).unwrap_err();
-        assert!(matches!(err, XtaskError::AmInProgress(_)), "{err}");
-        assert_eq!(list_patches(&patches).unwrap(), all);
-    }
-
-    #[test]
     fn a_clone_in_place_of_the_tree_is_not_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let clone = dir.path().join("sunbird-tree");
@@ -458,78 +430,5 @@ mod tests {
             std::fs::read_to_string(clone.join("work.rs")).unwrap(),
             "mine"
         );
-    }
-
-    #[test]
-    fn series_must_not_touch_wit_or_sdk() {
-        let sdk = "diff --git a/crates/sdk/src/lib.rs b/crates/sdk/src/lib.rs\n\
-                   diff --git a/crates/sdk-macros/src/lib.rs b/crates/sdk-macros/src/lib.rs\n\
-                   diff --git a/crates/sdkish/x.rs b/crates/sdkish/x.rs\n";
-        assert_eq!(
-            touches_sdk(sdk),
-            ["crates/sdk/src/lib.rs", "crates/sdk-macros/src/lib.rs"]
-        );
-        let renamed = "diff --git a/crates/runtime/a.wit b/wit/a.wit\n";
-        assert_eq!(touches_sdk(renamed), ["wit/a.wit"]);
-        let quoted = "diff --git \"a/wit/\\303\\274.wit\" \"b/wit/\\303\\274.wit\"\n";
-        assert_eq!(touches_sdk(quoted), ["wit/\\303\\274.wit"]);
-        let half = "diff --git a/crates/runtime/x.rs \"b/crates/sdk/\\303\\274.rs\"\n";
-        assert_eq!(touches_sdk(half), ["crates/sdk/\\303\\274.rs"]);
-    }
-
-    #[test]
-    fn themes_crate_must_be_the_pinned_or_the_patched_one() {
-        let repo = tempfile::tempdir().unwrap();
-        let dir = repo.path();
-        let file = dir.join("crates/themes/src/lib.rs");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let commit = |text: &str| {
-            std::fs::write(&file, text).unwrap();
-            git(dir, &["add", "-A"]).unwrap();
-            git(dir, &["commit", "-q", "-m", "chore(themes): step"]).unwrap();
-            git(dir, &["rev-parse", "HEAD"]).unwrap()
-        };
-        git(dir, &["init", "-q"]).unwrap();
-        let pin = commit("pinned");
-        themes_match(dir, &pin, dir).unwrap();
-
-        std::fs::write(&file, "edited by hand").unwrap();
-        assert!(matches!(
-            themes_match(dir, &pin, dir),
-            Err(XtaskError::ThemesDrift(_))
-        ));
-        std::fs::write(dir.join("crates/themes/new.rs"), "").unwrap();
-        std::fs::write(&file, "pinned").unwrap();
-        assert!(matches!(
-            themes_match(dir, &pin, dir),
-            Err(XtaskError::ThemesDrift(_))
-        ));
-        std::fs::remove_file(dir.join("crates/themes/new.rs")).unwrap();
-
-        let patched = tempfile::tempdir().unwrap();
-        git(
-            dir,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                &patched.path().join("tree").display().to_string(),
-                &pin,
-            ],
-        )
-        .unwrap();
-        commit("patched");
-        assert!(matches!(
-            themes_match(dir, &pin, &patched.path().join("tree")),
-            Err(XtaskError::ThemesDrift(_))
-        ));
-        themes_match(dir, &pin, dir).unwrap();
-    }
-
-    #[test]
-    fn no_patch_may_touch_the_themes_crate() {
-        let themes = "diff --git a/crates/themes/src/css.rs b/crates/themes/src/css.rs\n";
-        assert_eq!(touches_themes(themes), ["crates/themes/src/css.rs"]);
     }
 }

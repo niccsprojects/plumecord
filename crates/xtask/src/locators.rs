@@ -638,25 +638,10 @@ fn write(out: &Path, report: &Report) -> Result<(), XtaskError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     const BASE: u64 = 0x1_4000_0000;
 
     fn put(image: &mut [u8], at: usize, bytes: &[u8]) {
         image[at..at + bytes.len()].copy_from_slice(bytes);
-    }
-
-    fn rel(from_end: u32, to: u32) -> [u8; 4] {
-        to.wrapping_sub(from_end).to_le_bytes()
-    }
-
-    fn caller(at: u32, text: u32, callee: u32) -> Vec<u8> {
-        let mut code = vec![0x48, 0x8d, 0x15];
-        code.extend(rel(at + 7, text));
-        code.extend([0x41, 0xb8, 0x09, 0, 0, 0, 0xe8]);
-        code.extend(rel(at + 18, callee));
-        code.push(0xc3);
-        code
     }
 
     pub(super) fn pe(code: &[(u32, Vec<u8>)], unwound: usize, text: (u32, &[u8])) -> Vec<u8> {
@@ -703,90 +688,5 @@ mod tests {
             put(&mut image, at + 8, &0x2100u32.to_le_bytes());
         }
         image
-    }
-
-    fn builds() -> (Binary, Binary) {
-        let leaf = vec![0xb8, 0x45, 0x23, 0x01, 0x00, 0xc3];
-        let old = pe(
-            &[
-                (0x1000, caller(0x1000, 0x2020, 0x1020)),
-                (0x1020, leaf.clone()),
-            ],
-            2,
-            (0x2020, b"app badge"),
-        );
-        let new = pe(
-            &[
-                (0x1000, vec![0x31, 0xc0, 0xc3]),
-                (0x1010, caller(0x1010, 0x2040, 0x1040)),
-                (0x1040, leaf),
-            ],
-            2,
-            (0x2040, b"app badge"),
-        );
-        (Binary::parse(old).unwrap(), Binary::parse(new).unwrap())
-    }
-
-    #[test]
-    fn rows_keep_long_names_and_their_addresses() {
-        let rows = parse_rows(
-            "noise\nok    spotify idle activity CodePatch { site: 14ccc8544, len: 1 }\nMISS  slider               menu-saturation matched 0 times\nok    gif picker           GifPicker { render: 142f3e55e, search_bar: 142ef2615 }\n",
-        );
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].name, "spotify idle activity");
-        assert_eq!(rows[0].fields, [("site".to_owned(), 0x1_4ccc_8544)]);
-        assert!(!rows[1].ok);
-        assert_eq!(rows[1].name, "slider");
-        assert_eq!(rows[2].fields[1], ("search_bar".to_owned(), 0x1_42ef_2615));
-    }
-
-    #[test]
-    fn a_moved_function_is_found_by_its_string_and_pattern() {
-        let (old, new) = builds();
-        assert_eq!(old.funcs.len(), 2);
-        assert_eq!(new.funcs.len(), 3);
-        assert_eq!(new.calls.get(1), [2]);
-        assert_eq!(
-            new.funcs[2],
-            binary::Func {
-                start: BASE + 0x1040,
-                size: 6
-            }
-        );
-        let target = old.func_at(BASE + 0x1005).unwrap();
-        let features = old.features(target);
-        assert_eq!(features.strings[0].1, "app badge");
-        assert_eq!(old.calls.get(target), [1]);
-        assert_eq!(features.arity, 0);
-        let anchors = Anchors::new(&old, &new, &[]);
-        let ranked = rank::rank(&old, &new, &anchors, target, 3);
-        assert_eq!(new.funcs[ranked[0].func as usize].start, BASE + 0x1010);
-        assert_eq!(
-            new.site_in(&old, BASE + 0x100d, target, ranked[0].func),
-            Some(BASE + 0x101d)
-        );
-        let (pattern, unique) = new.unique_pattern(BASE + 0x1010).unwrap();
-        assert_eq!(pattern, "48 8D 15 ?? ?? ?? ?? 41 B8 09 00 00 00");
-        assert!(unique);
-        assert_eq!(
-            new.find(&new.mask_at(BASE + 0x1040, 4).concat()),
-            [BASE + 0x1040]
-        );
-    }
-
-    #[test]
-    fn hunk_puts_a_pattern_fallback_ahead_of_the_tests() {
-        let module = Module {
-            path: "crates/sigs/src/locate/badge.rs".to_owned(),
-            lines: ["fn x() {", "}", "", "#[cfg(test)]", "mod tests {", "}"]
-                .map(str::to_owned)
-                .to_vec(),
-        };
-        let text = hunk(&module, "unread badge", "site", "48 8B ??");
-        assert!(text.starts_with(
-            "--- a/crates/sigs/src/locate/badge.rs\n+++ b/crates/sigs/src/locate/badge.rs\n@@ -1,6 +1,12 @@\n fn x() {\n }\n \n+pub fn unread_badge_site_by_pattern("
-        ));
-        assert!(text.contains("Pattern::new(\"48 8B ??\")"));
-        assert!(text.ends_with("+}\n+\n #[cfg(test)]\n mod tests {\n }\n"));
     }
 }

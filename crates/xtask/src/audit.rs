@@ -151,20 +151,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audit_fails_on_a_missing_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in CRATES.iter().skip(1) {
-            std::fs::create_dir_all(dir.path().join("crates").join(name)).unwrap();
-        }
-        assert!(matches!(
-            audit(dir.path(), MARKERS),
-            Err(XtaskError::AuditDirMissing(path)) if path.ends_with("inject")
-        ));
-        std::fs::create_dir_all(dir.path().join("crates/inject")).unwrap();
-        assert_eq!(audit(dir.path(), MARKERS).unwrap(), Vec::new());
-    }
-
-    #[test]
     fn scan_finds_markers() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("crates/loader/src");

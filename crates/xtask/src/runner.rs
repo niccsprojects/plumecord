@@ -1,22 +1,22 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
-use plumecord_discovery::DiscordChannel;
+use plumecord_discovery::{DiscordChannel, test_build};
 use plumecord_update::pinned::{BACKUP, CI, PRIMARY, REVOKED, UNSET};
 use plumecord_update::{
-    Channel, DISCORD_BUILDS, DiscordBuilds, KeyChanges, KeyId, Manifest, PACKS, TrustStore,
-    asset_name, verify_manifest,
+    Channel, DISCORD_BUILDS, DiscordBuilds, InstallState, KeyChanges, KeyId, Manifest, PACKS,
+    TrustStore, asset_name, setup, verify_manifest,
 };
 use semver::Version;
 
 use crate::compat::{LAUNCHER, launcher_check, read_published};
 use crate::discord::{
-    CHANNEL_URL, current_release, download_release, entries, fetch, latest, parse_channel,
+    CHANNEL_URL, Current, current_release, download_release, entries, fetch, latest, parse_channel,
     published_file,
 };
-use crate::dist::{dist, installed, reset};
+use crate::dist::{Part, clean_commit, dist, dist_from, installed, part, reset};
 use crate::publish::{
     Bundle, Gh, INSTALL, MANIFEST, SIGNATURE, SUMS, built_from, bundle, news, page, repo_name,
     run_gh, script_of, serve, try_script, try_updates, upload, works_with,
@@ -33,6 +33,8 @@ const WORKFLOW: &str = ".github/workflows/release.yml";
 
 #[derive(Debug, Subcommand)]
 pub enum RunnerCmd {
+    #[command(about = "Build one half of a release, so GitHub can do both at the same time")]
+    Part(PartArgs),
     #[command(about = "Build an unsigned release for the newest Discord, on GitHub's runner")]
     Build(BuildArgs),
     #[command(about = "Sign the manifest with the CI key, or take a signature made elsewhere")]
@@ -41,16 +43,29 @@ pub enum RunnerCmd {
     Pack(PackArgs),
     #[command(about = "Try the update with these files and publish them")]
     Publish(PackArgs),
+    #[command(about = "Build a folder to try this commit from, that never installs or updates")]
+    Test(TestArgs),
     #[command(about = "Get the files a run on GitHub built and check where they come from")]
     Fetch(FetchArgs),
 }
 
 #[derive(Debug, Args)]
-pub struct BuildArgs {
+pub struct NextArgs {
     #[arg(long)]
     pub version: Version,
     #[arg(long)]
     pub serial: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct BuildArgs {
+    #[command(flatten)]
+    pub next: NextArgs,
+    #[arg(
+        long,
+        help = "The directory with both halves, instead of building them here"
+    )]
+    pub parts: Option<PathBuf>,
     #[arg(
         long,
         value_delimiter = ',',
@@ -59,6 +74,22 @@ pub struct BuildArgs {
         help = "Discord channels whose newest build this release has to support"
     )]
     pub channel: Vec<DiscordChannel>,
+}
+
+#[derive(Debug, Args)]
+pub struct PartArgs {
+    #[arg(value_enum)]
+    pub which: Part,
+    #[command(flatten)]
+    pub next: NextArgs,
+    #[arg(long, help = "Directory for this half, cleared first")]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct TestArgs {
+    #[arg(long, help = "The number of this run, for the name of the build")]
+    pub run: u64,
 }
 
 #[derive(Debug, Args)]
@@ -124,14 +155,34 @@ pub fn only_carries_pins(keys: &KeyChanges, ci: &str, revoked: &[&str]) -> bool 
             .all(|id| revoked.iter().any(|key| KeyId::of(key) == *id))
 }
 
-fn build(args: &BuildArgs) -> Result<(), XtaskError> {
+fn next_after(next: &NextArgs) -> Result<Current, XtaskError> {
     let current = current_release(CHANNEL_URL)?;
-    if args.serial <= current.serial || args.version <= current.version {
+    if next.serial <= current.serial || next.version <= current.version {
         return Err(fail(format!(
             "{} serial {} has to be higher than the published {} serial {}",
-            args.version, args.serial, current.version, current.serial
+            next.version, next.serial, current.version, current.serial
         )));
     }
+    Ok(current)
+}
+
+fn keep_tool(dir: &Path) -> Result<(), XtaskError> {
+    let tool = std::env::current_exe().map_err(io_err("this program"))?;
+    write(&dir.join(TOOL), read(&tool)?)
+}
+
+fn build_part(args: &PartArgs) -> Result<(), XtaskError> {
+    next_after(&args.next)?;
+    let out = std::path::absolute(&args.out).map_err(io_err(args.out.display().to_string()))?;
+    part(args.which, &out)?;
+    if args.which == Part::Engine {
+        keep_tool(&out)?;
+    }
+    Ok(())
+}
+
+fn build(args: &BuildArgs) -> Result<(), XtaskError> {
+    let current = next_after(&args.next)?;
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let out = root.join("dist");
     let work = root.join("target/runner-discord");
@@ -142,8 +193,7 @@ fn build(args: &BuildArgs) -> Result<(), XtaskError> {
     let manifest = review(&out.join("release").join(MANIFEST))?;
     let commit = built_from(&out, &manifest)?;
     write(&out.join(INSTALL), script_of(&root, &commit)?)?;
-    let tool = std::env::current_exe().map_err(io_err("this program"))?;
-    write(&out.join(TOOL), read(&tool)?)
+    keep_tool(&out)
 }
 
 fn built(
@@ -163,11 +213,11 @@ fn built(
             builds.push(build);
         }
     }
-    dist(
+    dist_from(
         &DistArgs {
             channel: Channel::Alpha,
-            version: args.version.clone(),
-            serial: args.serial,
+            version: args.next.version.clone(),
+            serial: args.next.serial,
             downgrade_from: Vec::new(),
             add_key: Vec::new(),
             revoke_key: Vec::new(),
@@ -176,6 +226,7 @@ fn built(
             out: Some(out.to_path_buf()),
         },
         &TrustStore::pinned(),
+        args.parts.as_deref(),
     )?;
     let launcher = out.join("files").join(LAUNCHER);
     for exe in &exes {
@@ -300,11 +351,8 @@ fn made(dist: &Path) -> Result<Vec<Vec<u8>>, XtaskError> {
 fn pack(args: &PackArgs) -> Result<(), XtaskError> {
     if let Some(given) = &args.step_signature {
         let text = String::from_utf8_lossy(&read(given)?).into_owned();
-        let previous = args.dist.join("previous");
-        reset(&previous)?;
-        download_release(CHANNEL_URL, &previous)?;
         step::write(
-            &previous,
+            &step::published(&args.dist)?,
             &args.dist,
             CiKeys::pinned(),
             &TrustStore::pinned(),
@@ -393,6 +441,77 @@ fn names(manifest: &Manifest) -> BTreeSet<&str> {
         .collect()
 }
 
+const TEST_NOTE: &str = "\
+This is a test build of Plumecord, made from the newest code. It isn't finished and can break.\r\n\
+\r\n\
+Start  Quit Discord, then open plumecord-test.exe in this folder.\r\n\
+Back   Quit Discord and open it as always.\r\n\
+\r\n\
+Your normal Plumecord and its settings stay as they are. The test build works on a copy of the settings, \
+without your saved messages. What you change in it is gone once your normal Plumecord starts again.\r\n\
+It doesn't update itself. Delete this folder when you're done.\r\n";
+
+fn build_test(args: &TestArgs) -> Result<(), XtaskError> {
+    let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
+    let commit = clean_commit(&root)?;
+    let version = format!("0.0.0-test.{}+{}", args.run, &commit[..7]);
+    let out = root.join("dist");
+    dist(
+        &DistArgs {
+            channel: Channel::Alpha,
+            version: Version::parse(&version).map_err(|err| fail(err.to_string()))?,
+            serial: 1,
+            downgrade_from: Vec::new(),
+            add_key: Vec::new(),
+            revoke_key: Vec::new(),
+            discord_build: Vec::new(),
+            discord_exe: Vec::new(),
+            out: Some(out.clone()),
+        },
+        &TrustStore::pinned(),
+    )?;
+    let manifest = review(&out.join("release").join(MANIFEST))?;
+    let size = test_folder(&manifest, &out.join("files"), &out.join("test"))?;
+    write(&out.join("setup-size.txt"), size.to_string())
+}
+
+pub fn test_folder(manifest: &Manifest, files: &Path, folder: &Path) -> Result<usize, XtaskError> {
+    reset(folder)?;
+    let mut state = InstallState {
+        serial: 0,
+        version: manifest.version.clone(),
+        channel: manifest.channel,
+        trust: TrustStore::default(),
+        files: BTreeMap::new(),
+    };
+    let (mut launcher, mut assets) = (Vec::new(), BTreeMap::new());
+    for entry in &manifest.files {
+        let name = match entry.path.as_str() {
+            LAUNCHER => test_build::LAUNCHER,
+            "plumecord.dll" => test_build::LOADER,
+            name => name,
+        };
+        let bytes = read(&files.join(entry.path.as_str()))?;
+        let to = folder.join(name);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(io_err(parent.display().to_string()))?;
+        }
+        write(&to, &bytes)?;
+        let path = name.parse().map_err(|err| fail(format!("{name}: {err}")))?;
+        state.files.insert(path, entry.sha256.clone());
+        if name == test_build::LAUNCHER {
+            launcher.clone_from(&bytes);
+        }
+        assets.insert(asset_name(&entry.path), bytes);
+    }
+    write(
+        &folder.join("state.json"),
+        serde_json::to_vec_pretty(&state)?,
+    )?;
+    write(&folder.join("READ ME.txt"), TEST_NOTE)?;
+    Ok(setup::pack(&launcher, &assets).len())
+}
+
 fn fetch_run(args: &FetchArgs) -> Result<(), XtaskError> {
     let repo = repo_name();
     let commit = commit_of(args.run, repo, &mut run_gh)?;
@@ -479,10 +598,12 @@ fn fetch_run(args: &FetchArgs) -> Result<(), XtaskError> {
 
 pub fn run(command: &RunnerCmd) -> Result<(), XtaskError> {
     match command {
+        RunnerCmd::Part(args) => build_part(args),
         RunnerCmd::Build(args) => build(args),
         RunnerCmd::Sign(args) => sign(args),
         RunnerCmd::Pack(args) => pack(args),
         RunnerCmd::Publish(args) => publish(args),
         RunnerCmd::Fetch(args) => fetch_run(args),
+        RunnerCmd::Test(args) => build_test(args),
     }
 }

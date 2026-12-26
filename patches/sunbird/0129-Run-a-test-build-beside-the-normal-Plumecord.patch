@@ -1,0 +1,392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:22:21 +0100
+Subject: [PATCH 129/129] Run a test build beside the normal Plumecord
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/main.rs                  | 62 +++++++++++++++++++---
+ crates/loader/src/lib.rs                   |  2 +-
+ crates/runtime-desktop/src/config.rs       |  3 ++
+ crates/runtime-desktop/src/gpui/general.rs | 11 ++++
+ crates/runtime-desktop/src/lib.rs          | 23 ++++++--
+ crates/runtime-desktop/src/managed.rs      | 34 ++++++++++--
+ crates/runtime-desktop/src/recovery.rs     | 14 ++++-
+ 7 files changed, 133 insertions(+), 16 deletions(-)
+
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index cd52b7bb4..b62d12d81 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -134,6 +134,7 @@ mod windows {
+          LOGIN_ARG,
+          UNINSTALL_ARG,
+       },
++      test_build,
+    };
+    use plumecord_update::{
+       Recovery,
+@@ -294,6 +295,12 @@ mod windows {
+    const DISCORDS_PAGE: &str = "https://support.discord.com/hc/en-us/articles/45653406599575-How-to-Try-Discord-Phoenix-with-Nitro-Early-Access";
+    const RESTART_AGREED: &str = "PLUMECORD_RESTART_AGREED";
+ 
++   const TEST_BUILD: &str = "This is a test build of Plumecord. It isn't finished and can break.\n\n\
++                             Your normal Plumecord and its settings stay as they are, this one \
++                             works on a copy without your saved messages. To go back, quit Discord \
++                             and open it as always.\n\nClient mods are against Discord's Terms of \
++                             Service and can cost you your account.\n\nStart the test build?";
++
+    fn first_install(home: &Path) -> bool {
+       !home.join(LAUNCHER).is_file()
+    }
+@@ -1210,7 +1217,19 @@ mod windows {
+       if args.peek().is_some_and(|arg| arg == UNINSTALL_ARG) {
+          return uninstall(&local, &home);
+       }
+-      let args: Vec<OsString> = args.collect();
++      let mut args: Vec<OsString> = args.collect();
++      let test = test_build::loader_beside(&env::current_exe()?);
++      if let Some(dll) = &test {
++         if !dll.is_file() {
++            return Err(misstep::Report::msg(format!("{} is missing", dll.display())).context(
++               "This test build is not unpacked. Right-click the downloaded file, choose Extract \
++                All and open plumecord-test.exe in the new folder.",
++            ));
++         }
++         if !dev_run(&args) {
++            args.insert(0, dll.clone().into_os_string());
++         }
++      }
+       let installed = home.join(LAUNCHER);
+       let installing = !dev_run(&args) && !same_file(&env::current_exe()?, &installed);
+       let mut phoenix = discord_install(
+@@ -1230,6 +1249,10 @@ mod windows {
+          let mark = install(&home, &installed)?;
+          return relaunch(&installed, mark);
+       }
++      let data = crate::discord::data_dir(&local, &phoenix.dir);
++      if test.is_some() && !test_build::has_copy(&data) && !ask(TEST_BUILD) {
++         return Ok(());
++      }
+       let conf = fs::read_to_string(conf_path(&local, &phoenix.dir)).unwrap_or_default();
+       if login && conf_off(&conf, "auto_start") {
+          crate::helper::ensure(&home, false, true);
+@@ -1248,7 +1271,9 @@ mod windows {
+          if !login && !check {
+             message(DISCORD_RAISED, NOTICE);
+          }
+-         crate::helper::ensure(&home, updated, login);
++         if test.is_none() {
++            crate::helper::ensure(&home, updated, login);
++         }
+          return Ok(());
+       }
+       if by_helper {
+@@ -1269,7 +1294,10 @@ mod windows {
+       let mut reminds = false;
+       let (launcher, dll, decided, checked) = if let Some(path) = &explicit {
+          restarted(&phoenix);
+-         hold_env(false);
++         hold_env(
++            test.is_some()
++               && HoldState::load_for(&home, phoenix.channel).is_some_and(|saved| saved.held),
++         );
+          (
+             env::current_exe()?,
+             PathBuf::from(path),
+@@ -1511,10 +1539,13 @@ mod windows {
+             Running::AskInject => {
+                !login
+                   && (agreed
+-                     || ask(
++                     || ask(if test.is_some() {
++                        "Discord is open.\n\nRestart it with the test build? A call you are in \
++                         will end."
++                     } else {
+                         "Discord is already running without Plumecord.\n\nRestart it with \
+-                         Plumecord? A call you are in will end.",
+-                     ))
++                         Plumecord? A call you are in will end."
++                     }))
+             },
+             Running::AskFinish => ask(&compat::restart_question(&version)),
+          };
+@@ -1554,6 +1585,14 @@ mod windows {
+          }
+       }
+ 
++      if test.is_some() {
++         test_build::copy_settings(&data, DATA)
++            .context("Plumecord couldn't copy your settings, so the test build wasn't started.")?;
++      } else if explicit.is_none()
++         && let Err(err) = test_build::forget(&data)
++      {
++         log(&home, &format!("could not remove the settings copy of a test build: {err}"));
++      }
+       if checked.is_some() {
+          mark_injected(&home, phoenix.channel);
+       }
+@@ -2565,6 +2604,16 @@ mod windows {
+       data
+    }
+ 
++   fn test_copies(local: &Path, home: &Path) -> Vec<PathBuf> {
++      [Some(local), home.parent()]
++         .into_iter()
++         .flatten()
++         .flat_map(plumecord_discovery::data_dirs)
++         .flat_map(|dir| [test_build::DATA, test_build::HALF_COPIED].map(|name| dir.join(name)))
++         .filter(|dir| dir.is_dir())
++         .collect()
++   }
++
+    fn uninstall(local: &Path, home: &Path) -> misstep::Result<()> {
+       let launcher = home.join(LAUNCHER);
+       let exe = env::current_exe()?;
+@@ -2646,6 +2695,7 @@ mod windows {
+       for dir in data
+          .into_iter()
+          .filter(|_| !keep)
++         .chain(test_copies(local, home))
+          .chain([home.to_path_buf()])
+       {
+          match fs::remove_dir_all(&dir) {
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index b71fcc713..b5caa2914 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -310,7 +310,7 @@ fn home() -> PathBuf {
+                .map_or_else(env::temp_dir, PathBuf::from)
+                .join("Plumecord")
+          })
+-         .join("plumecord")
++         .join(phoenix_runtime_desktop::data_folder())
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/config.rs b/crates/runtime-desktop/src/config.rs
+index 0dca03389..9daeab457 100644
+--- a/crates/runtime-desktop/src/config.rs
++++ b/crates/runtime-desktop/src/config.rs
+@@ -154,6 +154,9 @@ fn save() -> Result<(), String> {
+    std::fs::write(&tmp, config.render())
+       .and_then(|()| std::fs::rename(&tmp, &path))
+       .map_err(|err| format!("{}: {err}", path.display()))?;
++   if crate::managed::is_test() {
++      return Ok(());
++   }
+    phoenix_ui_desktop::set_autostart(config.autostart()).map_err(|err| err.to_string())
+ }
+ 
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index b8046fa8e..e58224335 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -313,6 +313,9 @@ fn windows_startup_rows(
+    config: crate::config::LauncherConfig,
+    rows: &mut Vec<RawDiv>,
+ ) {
++   if crate::managed::is_test() {
++      return;
++   }
+    rows.push(b.switch_setting(
+       "plumecord-always-with-plumecord",
+       "Always start Discord with Plumecord",
+@@ -456,6 +459,14 @@ pub(super) fn updates_tab(b: &Builder, root: RawDiv) -> RawDiv {
+       .iter()
+       .map(|(title, text)| b.value_setting(title, text))
+       .collect();
++   if crate::managed::is_test() {
++      let test = vec![b.note_setting(
++         "This is a test build",
++         "It isn't finished, can break and doesn't update itself. Your normal Plumecord and its \
++          settings stay as they are. Quit Discord and open it as always to go back.",
++      )];
++      return b.push_div(root, b.sections([("Test build", test), ("About", about)]));
++   }
+    let mut actions = vec![
+       b.switch_setting(
+          "sunbird-auto-update",
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index fa69a54f5..5a8c36f86 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -713,7 +713,7 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    phoenix_runtime::set_platform(&Desktop);
+    icon_packs::load(home);
+    let image = phoenix_runtime::target()?;
+-   let shipped = managed::install_dir().map(|dir| dir.join(located::TABLES));
++   let shipped = managed::files_dir().map(|dir| dir.join(located::TABLES));
+    located::load(&image, home, shipped.as_deref());
+    let ix = located::LazyIndex::new(&image);
+    located::prefetch(&ix);
+@@ -1029,6 +1029,17 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    Ok(locators)
+ }
+ 
++/// The folder in Discord's data that holds Plumecord's own files. A test
++/// build works on a copy.
++#[must_use]
++pub fn data_folder() -> &'static str {
++   if managed::is_test() {
++      plumecord_discovery::test_build::DATA
++   } else {
++      "plumecord"
++   }
++}
++
+ #[must_use]
+ pub fn starts_safe(home: &Path) -> bool {
+    safe_mode::is_next(home)
+@@ -2224,9 +2235,11 @@ impl Platform for Desktop {
+          hold_notice();
+          discord_startup_notice();
+       });
+-      match phoenix_ui_desktop::claim_links() {
+-         Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
+-         Err(err) => log::info!("discord links stay with Discord: {err}"),
++      if !managed::is_test() {
++         match phoenix_ui_desktop::claim_links() {
++            Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
++            Err(err) => log::info!("discord links stay with Discord: {err}"),
++         }
+       }
+       let config = config::load();
+       if !health::snapshot().critical_failures().is_empty() {
+@@ -3059,7 +3072,7 @@ fn turn_off_discord_startup() {
+ #[cfg(windows)]
+ fn discord_startup_notice() {
+    let config = config::load();
+-   if config.always_with_plumecord || !config.onboarded {
++   if config.always_with_plumecord || !config.onboarded || managed::is_test() {
+       return;
+    }
+    let plumecord_discovery::startup::DiscordStartup::On(command) =
+diff --git a/crates/runtime-desktop/src/managed.rs b/crates/runtime-desktop/src/managed.rs
+index 4d4beaf44..7b8583ac6 100644
+--- a/crates/runtime-desktop/src/managed.rs
++++ b/crates/runtime-desktop/src/managed.rs
+@@ -19,12 +19,15 @@ use phoenix_runtime::{
+    Code,
+    Plugin,
+ };
++use plumecord_discovery::test_build;
+ 
+ /// Where the running loader came from.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum Loader {
+    /// The launcher's own copy, at this path.
+    Managed(PathBuf),
++   /// A test build in a folder of its own, at this path.
++   Test(PathBuf),
+    /// Anything else, from this path when the OS says.
+    Development(Option<PathBuf>),
+ }
+@@ -54,6 +57,7 @@ pub fn loader() -> &'static Loader {
+ pub fn helper() -> Option<PathBuf> {
+    match loader() {
+       Loader::Managed(dll) => dll.parent().map(|dir| dir.join("plumecord.exe")),
++      Loader::Test(_) => test_launcher(),
+       Loader::Development(dll) => {
+          dll.as_deref()
+             .and_then(Path::parent)
+@@ -66,17 +70,40 @@ pub fn helper() -> Option<PathBuf> {
+ pub fn install_dir() -> Option<&'static Path> {
+    match loader() {
+       Loader::Managed(path) => path.parent(),
++      Loader::Test(_) | Loader::Development(_) => None,
++   }
++}
++
++/// Where the running release keeps its files, also a test build's.
++pub fn files_dir() -> Option<&'static Path> {
++   match loader() {
++      Loader::Managed(path) | Loader::Test(path) => path.parent(),
+       Loader::Development(_) => None,
+    }
+ }
+ 
++/// Never logs, since the log file's folder depends on it.
++pub fn is_test() -> bool {
++   static TEST: OnceLock<bool> = OnceLock::new();
++
++   *TEST.get_or_init(|| loaded_path().is_ok_and(|path| test_build::is_loader(&path)))
++}
++
++/// The launcher that starts this test build again.
++pub fn test_launcher() -> Option<PathBuf> {
++   let Loader::Test(dll) = loader() else {
++      return None;
++   };
++   Some(dll.with_file_name(test_build::LAUNCHER)).filter(|launcher| launcher.is_file())
++}
++
+ pub fn release() -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Installed {
+       version: String,
+    }
+ 
+-   let state = std::fs::read(install_dir()?.join("state.json")).ok()?;
++   let state = std::fs::read(files_dir()?.join("state.json")).ok()?;
+    serde_json::from_slice::<Installed>(&state)
+       .ok()
+       .map(|installed| installed.version)
+@@ -157,7 +184,7 @@ pub fn refresh_updates() {
+ pub fn module_index() -> Option<&'static plumecord_manifest::Index> {
+    static INDEX: OnceLock<Option<plumecord_manifest::Index>> = OnceLock::new();
+ 
+-   INDEX.get_or_init(|| index_in(install_dir()?)).as_ref()
++   INDEX.get_or_init(|| index_in(files_dir()?)).as_ref()
+ }
+ 
+ fn index_in(dir: &Path) -> Option<plumecord_manifest::Index> {
+@@ -179,7 +206,7 @@ fn index_in(dir: &Path) -> Option<plumecord_manifest::Index> {
+ }
+ 
+ pub fn bundled() -> Vec<Plugin> {
+-   let Some(dir) = install_dir() else {
++   let Some(dir) = files_dir() else {
+       return Vec::new();
+    };
+    match listed(&dir.join("state.json")) {
+@@ -246,6 +273,7 @@ fn plugins_in(dir: &Path, files: &[String]) -> Vec<Plugin> {
+ /// `loaded` is managed when it is the file at `managed`.
+ fn classify(loaded: Option<PathBuf>, managed: Option<PathBuf>) -> Loader {
+    match (loaded, managed) {
++      (Some(loaded), _) if test_build::is_loader(&loaded) => Loader::Test(loaded),
+       (Some(loaded), Some(managed)) if same_file(&loaded, &managed) => Loader::Managed(loaded),
+       (loaded, _) => Loader::Development(loaded),
+    }
+diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
+index 2a19c9815..5a0a1d21b 100644
+--- a/crates/runtime-desktop/src/recovery.rs
++++ b/crates/runtime-desktop/src/recovery.rs
+@@ -62,6 +62,16 @@ fn run() {
+       );
+       return;
+    }
++   if managed::is_test() {
++      alert(
++         TITLE,
++         &format!(
++            "This test build of Plumecord does not work with this Discord version:\n\n{failed}\n\n\
++             Quit Discord and open it as always, then your normal Plumecord is back."
++         ),
++      );
++      return;
++   }
+    let asked = format!(
+       "Plumecord {VERSION} does not work with this Discord version yet:\n\n{failed}\n\nDiscord most likely \
+        updated before Plumecord did. Restart Discord now, so the launcher can install a Plumecord \
+@@ -84,7 +94,9 @@ fn run() {
+ /// Spawns the launcher to start Discord again once this process exits, then
+ /// exits. Returns only when it could not.
+ pub fn restart() -> Result<(), String> {
+-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Plumecord launcher is not installed")?;
++   let launcher = managed::test_launcher()
++      .or_else(phoenix_ui_desktop::launcher)
++      .ok_or("the Plumecord launcher is not installed")?;
+    phoenix_runtime::off_thread::settle(SETTLE);
+    phoenix_runtime::save_now();
+    spawn_after_exit(&launcher, std::process::id())

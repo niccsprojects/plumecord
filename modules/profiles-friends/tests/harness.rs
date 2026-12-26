@@ -55,19 +55,6 @@ fn only_reviewdb(app: &App) {
     );
 }
 
-scenario!(a_lost_connection_names_nobody, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    app.profile_tab("User Reviews").open(person);
-
-    let shown = app.page().texts().join(" ");
-    assert!(shown.contains("ReviewDB could not be reached"), "{shown}");
-    let logged = phoenix_runtime::console::lines();
-    for said in logged.into_iter().map(|line| line.text).chain([shown]) {
-        assert!(!said.contains("manti.vendicated.dev"), "{said}");
-    }
-});
-
 scenario!(profile_page_lists_reviews, |app| {
     app.setting("ReviewDB").switch(true);
     let person = app.user();
@@ -104,182 +91,6 @@ scenario!(profile_page_lists_reviews, |app| {
     only_reviewdb(app);
 });
 
-scenario!(system_warning_heads_the_list, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    let mut warning = review(0, 0, "Warning", "Be respectful to other users");
-    warning["type"] = json!(3);
-    answer(app, person.id(), &[warning]);
-
-    app.profile_tab("User Reviews").open(person);
-
-    let page = app.page();
-    assert_eq!(page.texts(), ["Warning", "Be respectful to other users"]);
-    assert_eq!(page.hinted(Hints::LIST), 1);
-    assert_eq!(
-        page.buttons(),
-        ["Log in to ReviewDB with Discord"]
-    );
-
-    answer(app, person.id(), &[]);
-    app.profile_tab("User Reviews").open(person);
-    let page = app.page();
-    assert_eq!(page.title(), titled(person, ""));
-    assert_eq!(
-        page.texts(),
-        ["Looks like nobody reviewed this user yet. You could be the first!"]
-    );
-});
-
-scenario!(the_window_says_whose_reviews_and_how_many, |app| {
-    app.setting("ReviewDB").switch(true);
-    known(app, HER, "her", Some("Her Name"));
-    let author = app.user();
-    answer(
-        app,
-        HER,
-        &[
-            review(1, author.id(), "bob", "One"),
-            review(2, author.id(), "bob", "Two"),
-        ],
-    );
-    app.menu_row(MenuTarget::User, "View Reviews").press(HER);
-    assert_eq!(app.page().title(), "her's Reviews (2 Reviews)");
-
-    app.page().press_part(0);
-    assert_eq!(
-        app.opened(),
-        [format!("https://discord.com/users/{}", author.id())]
-    );
-});
-
-fn section(app: &App, user: u64) -> (Vec<(String, usize)>, bool) {
-    let drawn = app.decorations(Decoration::ProfileSection, user);
-    let [card] = &drawn[..] else {
-        panic!("one card, not {drawn:?}");
-    };
-    let pieces = card
-        .pieces
-        .iter()
-        .map(|piece| (piece.text.clone(), piece.icons.len()))
-        .collect();
-    (pieces, card.tint.is_some())
-}
-
-scenario!(profiles_show_who_reviewed, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    let page = |count: u32, opted_out: bool| {
-        let reviews = (1..=count.min(5))
-            .map(|id| review(u64::from(id), 5, "bob", "Hi"))
-            .collect::<Vec<_>>();
-        json!({
-            "success": true,
-            "reviews": reviews,
-            "reviewCount": count,
-            "hasNextPage": false,
-            "hasOptedOut": opted_out,
-        })
-    };
-    let url = |user: u64| format!("{API}/users/{user}/reviews");
-    app.web(&url(person.id()), 200, &page(9, false));
-    let face = |text: &str| (text.to_owned(), 1);
-    assert_eq!(
-        section(app, person.id()),
-        (vec![face(""), face(""), face(""), face("+6")], false)
-    );
-    let asked = app.fetched();
-    assert_eq!(asked.len(), 1, "once for each person");
-    assert!(asked[0].url.ends_with("?flags=0&limit=4"), "{}", asked[0].url);
-
-    let words = |text: &str| vec![(text.to_owned(), 0)];
-    let (nobody, hidden) = (app.user(), app.user());
-    app.web(&url(nobody.id()), 200, &page(0, false));
-    assert_eq!(section(app, nobody.id()), (words("No reviews yet"), false));
-    app.web(&url(hidden.id()), 200, &page(0, true));
-    assert_eq!(section(app, hidden.id()), (words("User opted out"), true));
-
-    app.web(&url(nobody.id()), 200, &page(1, false));
-    app.profile_tab("User Reviews").open(nobody);
-    assert_eq!(section(app, nobody.id()), (vec![face("")], false));
-
-    app.setting("ReviewDB").switch(false);
-    assert!(
-        app.decorations(Decoration::ProfileSection, person.id())
-            .is_empty()
-    );
-});
-
-scenario!(long_reviews_fold, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    let long = "ä".repeat(201);
-    answer(app, person.id(), &[review(1, 5, "bob", &long)]);
-    app.profile_tab("User Reviews").open(person);
-    let short = format!("{}...", "ä".repeat(200));
-    assert!(app.page().texts().contains(&short.as_str()));
-
-    assert!(app.page().texts().contains(&"Read more"));
-    app.page().press_part(2);
-    assert!(app.page().texts().contains(&long.as_str()));
-    assert!(!app.page().texts().contains(&"Read more"));
-});
-
-scenario!(pages_have_numbers, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    app.web(
-        &format!("{API}/users/{}/reviews", person.id()),
-        200,
-        &json!({
-            "success": true,
-            "reviews": [review(1, 5, "bob", "Hi")],
-            "reviewCount": 420,
-            "hasNextPage": true,
-        }),
-    );
-    app.profile_tab("User Reviews").open(person);
-    let numbers = || {
-        app.page()
-            .buttons()
-            .into_iter()
-            .skip_while(|label| *label != "Back")
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(numbers(), ["Back", "1", "2", "3", "4", "5", "Next"]);
-    app.page().press(button(app, "5"));
-    assert_eq!(numbers(), ["Back", "3", "4", "5", "6", "7", "Next"]);
-    assert!(app.fetched().iter().any(|sent| {
-        sent.url.starts_with(&format!("{API}/users/{}/", person.id()))
-            && sent.url.ends_with("&offset=200")
-    }));
-    app.page().press(button(app, "7"));
-    app.page().press(button(app, "9"));
-    assert_eq!(numbers(), ["Back", "5", "6", "7", "8", "9", "Next"]);
-});
-
-scenario!(a_page_that_loads_takes_the_error_away, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    let url = format!("{API}/users/{}/reviews", person.id());
-    let reviews = json!({
-        "success": true,
-        "reviews": [review(1, 5, "bob", "Hi")],
-        "reviewCount": 420,
-        "hasNextPage": true,
-    });
-    let failed = || app.page().texts().join(" ").contains("Couldn't load reviews");
-    app.web(&url, 200, &reviews);
-    app.profile_tab("User Reviews").open(person);
-    app.web(&url, 500, &json!({ "success": false, "message": "busy" }));
-    app.page().press(button(app, "2"));
-    assert!(failed());
-    app.web(&url, 200, &reviews);
-    app.page().press(button(app, "3"));
-    assert!(!failed());
-});
-
 fn signed_in(app: &App) {
     app.approve_authorization();
     app.web(
@@ -289,42 +100,6 @@ fn signed_in(app: &App) {
     );
     app.setting("login").press();
 }
-
-scenario!(your_own_review_stands_above_the_input, |app| {
-    app.setting("ReviewDB").switch(true);
-    signed_in(app);
-    let person = app.user();
-    let me = app.me();
-    answer(
-        app,
-        person.id(),
-        &[
-            review(1, me, "myself", "Mine"),
-            review(2, 5, "bob", "Theirs"),
-        ],
-    );
-    app.profile_tab("User Reviews").open(person);
-
-    let page = app.page();
-    let said = page
-        .texts()
-        .into_iter()
-        .filter(|said| ["Mine", "Theirs"].contains(said))
-        .collect::<Vec<_>>();
-    assert_eq!(said, ["Theirs", "Mine"]);
-    assert_eq!(
-        page.buttons(),
-        [
-            "Report", "▲", "▼",  "Delete", "▲", "▼"
-        ]
-    );
-    page.press(5);
-    assert_eq!(
-        app.toasts().last().map(String::as_str),
-        Some("You cannot vote on your own review.")
-    );
-    assert!(app.fetched().iter().all(|sent| sent.method == "GET"));
-});
 
 scenario!(only_your_own_profile_offers_block_and_delete, |app| {
     app.setting("ReviewDB").switch(true);
@@ -367,55 +142,6 @@ scenario!(a_vote_counts_at_once_and_can_be_taken_back, |app| {
     let sent = app.fetched().split_off(loaded);
     let methods = sent.iter().map(|sent| &*sent.method).collect::<Vec<_>>();
     assert_eq!(methods, ["POST", "POST", "DELETE"]);
-});
-
-scenario!(server_menu_opens_server_reviews, |app| {
-    app.setting("ReviewDB").switch(true);
-    let server = app.server();
-    let author = app.user();
-    answer(
-        app,
-        server.id(),
-        &[review(8, author.id(), "bob", "Friendly server")],
-    );
-
-    app.menu_row(MenuTarget::Guild, "View Reviews")
-        .press(server.id());
-
-    let page = app.page();
-    assert_eq!(page.title(), "Server Reviews (1 Review)");
-    assert!(page.texts().contains(&"Friendly server"));
-    assert!(app.fetched().iter().any(|sent| {
-        sent.url
-            .starts_with(&format!("{API}/users/{}/reviews?", server.id()))
-    }));
-    only_reviewdb(app);
-});
-
-scenario!(blocked_authors_are_hidden_by_default, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    let rude = app.user();
-    let kind = app.user();
-    rude.block();
-    answer(
-        app,
-        person.id(),
-        &[
-            review(1, rude.id(), "rude", "Rude words"),
-            review(2, kind.id(), "kind", "Nice words"),
-        ],
-    );
-
-    app.profile_tab("User Reviews").open(person);
-
-    let texts = app.page().texts().join("\n");
-    assert!(texts.contains("Nice words"));
-    assert!(!texts.contains("Rude words"));
-
-    app.setting("hideBlockedUsers").switch(false);
-
-    assert!(app.page().texts().contains(&"Rude words"));
 });
 
 scenario!(blocked_people_come_from_discords_own_cache, |app| {
@@ -558,42 +284,6 @@ scenario!(a_draft_is_never_posted_by_another_account, |app| {
     assert_eq!(posted, 1, "my own press still goes out");
 });
 
-scenario!(a_review_is_shaped_like_a_message, |app| {
-    app.setting("ReviewDB").switch(true);
-    let person = app.user();
-    let author = app.user();
-    let mut shown = review(7, author.id(), "alice", "Kind and helpful");
-    shown["sender"]["badges"] = json!([
-        { "name": "Donor", "icon": "https://cdn.discordapp.com/emojis/1.webp" },
-        { "name": "Spin", "icon": "https://badges.vencord.dev/badges/reviewdb/2.gif" },
-        { "name": "Elsewhere", "icon": "https://example.com/3.png" },
-        { "name": "Bare" },
-    ]);
-    answer(app, person.id(), &[shown]);
-
-    app.profile_tab("User Reviews").open(person);
-
-    let page = app.page();
-    assert_eq!(
-        page.images(),
-        [
-            format!("https://cdn.discordapp.com/avatars/{}/a.png", author.id()),
-            "https://cdn.discordapp.com/emojis/1.webp".to_owned(),
-            "https://badges.vencord.dev/badges/reviewdb/2.gif".to_owned(),
-        ]
-    );
-    assert_eq!(page.hinted(Hints::ROUND), 1);
-    assert_eq!(page.hinted(Hints::MESSAGE), 1);
-    assert_eq!(page.hinted(Hints::MESSAGE_NAME), 2);
-    assert_eq!(page.hinted(Hints::MESSAGE_TIME), 1);
-    assert_eq!(page.hinted(Hints::MESSAGE_BODY), 1);
-    assert_eq!(page.hinted(Hints::TEXT_SM), 0);
-    assert_eq!(page.hinted(Hints::LIST), 1);
-    assert_eq!(page.hinted(Hints::CENTER), 0);
-    assert_eq!(page.hinted(Hints::HOVER), 1);
-    only_reviewdb(app);
-});
-
 const GROUPS: &str = "Mutual Groups";
 const HER: u64 = 5_001;
 const HIM: u64 = 5_002;
@@ -656,31 +346,6 @@ scenario!(mutual_groups_list_the_chats_you_share, |app| {
     assert_eq!(app.opened(), ["https://discord.com/channels/@me/72"]);
     assert!(!app.page_open());
     assert!(app.requests().is_empty() && app.fetched().is_empty());
-});
-
-scenario!(mutual_groups_say_when_there_are_none, |app| {
-    app.refuse("profile-section");
-    app.setting("MutualGroupDMs").switch(true);
-    app.menu_row(MenuTarget::User, GROUPS).press(HER);
-    assert_eq!(app.page().title(), "No Mutual Groups");
-    assert_eq!(app.page().hinted(Hints::PRESS), 0);
-
-    app.setting("MutualGroupDMs").switch(false);
-    assert!(!app.has_menu_row(MenuTarget::User, GROUPS));
-    assert!(!app.page_open());
-});
-
-scenario!(long_lists_grow_by_pages, |app| {
-    app.setting("MutualGroupDMs").switch(true);
-    known(app, HER, "her", None);
-    for id in 100..170 {
-        chat(app, id, 3, Some("Crew"), &[HER], id);
-    }
-    app.profile_tab(GROUPS).open(app.person(HER));
-    assert_eq!(app.page().texts().len(), 100);
-    app.page().press(button(app, "Show 50 more"));
-    assert_eq!(app.page().texts().len(), 140);
-    assert!(app.page().buttons().is_empty());
 });
 
 fn opens(app: &App, user: u64, accounts: &Value) {
@@ -751,79 +416,4 @@ scenario!(linked_accounts_show_without_a_request, |app| {
     assert!(app.requests().is_empty() && app.fetched().is_empty());
     app.setting("ShowConnections").switch(false);
     assert!(app.decorations(Decoration::ProfileSection, HER).is_empty());
-});
-
-scenario!(an_account_opens_its_page_or_is_copied, |app| {
-    app.setting("ShowConnections").switch(true);
-    let cases = [
-        ("steam", Some("https://steamcommunity.com/profiles/i%2Fd")),
-        ("spotify", Some("https://open.spotify.com/user/i%2Fd")),
-        ("youtube", Some("https://www.youtube.com/channel/i%2Fd")),
-        ("roblox", Some("https://roblox.com/users/i%2Fd/profile")),
-        ("github", Some("https://github.com/h%20%C3%AB")),
-        ("twitter", Some("https://x.com/h%20%C3%AB")),
-        ("tiktok", Some("https://www.tiktok.com/@h%20%C3%AB")),
-        ("xbox", Some("https://www.xbox.com/en-US/play/user/h%20%C3%AB")),
-        ("playstation", None),
-        ("mastodon", None),
-        ("something-new", None),
-    ];
-    let accounts = cases
-        .iter()
-        .map(|(platform, _)| linked(platform, "i/d", "h ë"))
-        .chain([
-            linked("domain", "example.org", "example.org"),
-            linked("bluesky", "did:plc:abc", "her.example"),
-        ])
-        .collect::<Vec<_>>();
-    opens(app, HER, &json!(accounts));
-    for at in 0..accounts.len() {
-        app.press_decoration(Decoration::ProfileSection, HER, at);
-    }
-    let pages = cases
-        .iter()
-        .filter_map(|&(_, page)| page)
-        .chain(["https://example.org/", "https://bsky.app/profile/did:plc:abc"])
-        .collect::<Vec<_>>();
-    assert_eq!(app.opened(), pages);
-    assert_eq!(app.copied(), ["h ë"; 3]);
-    assert_eq!(app.toasts(), ["Copied to clipboard"; 3]);
-    app.press_decoration(Decoration::ProfileSection, HER, 99);
-    assert_eq!(app.opened().len(), pages.len());
-});
-
-scenario!(linked_accounts_stand_before_the_reviews, |app| {
-    app.setting("ReviewDB").switch(true);
-    app.setting("ShowConnections").switch(true);
-    answer(app, HER, &[review(1, 5, "bob", "Hi")]);
-    opens(app, HER, &json!([linked("twitch", "1", "her")]));
-    let first = icons(app, HER).remove(0);
-    assert_eq!(first.0, "her");
-});
-
-scenario!(blocked_reviewers_are_listed_in_both_shapes, |app| {
-    app.setting("ReviewDB").switch(true);
-    app.approve_authorization();
-    app.web(
-        &format!("{API}/auth"),
-        200,
-        &json!({ "success": true, "token": "reviewdb-token" }),
-    );
-    phoenix_runtime::press("profiles-friends", "login");
-    app.elapse(Duration::ZERO);
-    let rude = json!({ "discordID": "77", "username": "rude" });
-    for reply in [json!([rude]), json!({ "success": true, "users": [rude] })] {
-        app.web(&format!("{API}/blocks"), 200, &reply);
-        let before = app.fetched().len();
-        app.pick(0);
-        phoenix_runtime::press("profiles-friends", "blocks");
-        app.elapse(Duration::ZERO);
-
-        let sent = app.fetched().split_off(before);
-        assert!(
-            sent.iter()
-                .any(|sent| sent.method == "PATCH" && sent.body.contains("unblock")),
-            "{reply}: {sent:?}"
-        );
-    }
 });

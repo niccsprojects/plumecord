@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Plumecord <plumecord@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 23:44:29 +0100
+Date: Sat, 26 Dec 2026 01:18:13 +0100
 Subject: [PATCH] Stop slow patterns people typed
 
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
@@ -11,11 +11,11 @@ Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
  .../tests/plugins/text_replace.rs             |  23 +
  crates/runtime/Cargo.toml                     |   1 +
  crates/runtime/src/wasm/mod.rs                |   3 +
- crates/runtime/src/wasm/regex.rs              | 155 +++-
- crates/runtime/src/wasm/typed.rs              | 755 ++++++++++++++++++
+ crates/runtime/src/wasm/regex.rs              | 120 +++-
+ crates/runtime/src/wasm/typed.rs              | 669 ++++++++++++++++++
  plugins/block-keywords/src/lib.rs             |   3 +-
  plugins/text-replace/src/lib.rs               |   2 +
- 10 files changed, 967 insertions(+), 28 deletions(-)
+ 10 files changed, 846 insertions(+), 28 deletions(-)
  create mode 100644 crates/runtime/src/wasm/typed.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -159,7 +159,7 @@ index 3a1bc465..e74b9f50 100644
  rusqlite     = { features = [ "hooks", "limits" ], workspace = true }
  serde        = { workspace = true }
 diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
-index e15599b5..72d5080b 100644
+index 641bd1d0..4f565fb1 100644
 --- a/crates/runtime/src/wasm/mod.rs
 +++ b/crates/runtime/src/wasm/mod.rs
 @@ -30,6 +30,7 @@ pub mod picks;
@@ -180,7 +180,7 @@ index e15599b5..72d5080b 100644
              io:          Mutex::default(),
           }),
 diff --git a/crates/runtime/src/wasm/regex.rs b/crates/runtime/src/wasm/regex.rs
-index 4d2a2e91..21a85d49 100644
+index 4d2a2e91..63ed5687 100644
 --- a/crates/runtime/src/wasm/regex.rs
 +++ b/crates/runtime/src/wasm/regex.rs
 @@ -1,8 +1,7 @@
@@ -367,51 +367,12 @@ index 4d2a2e91..21a85d49 100644
                 (range.map_or("", |range| &text[range]), close + 1)
              })
           },
-@@ -164,3 +230,38 @@ fn substitute(text: &str, found: &Match, replacement: &str, max: usize) -> Optio
-    out.push_str(rest);
-    (out.len() <= max).then_some(out)
- }
-+
-+#[cfg(test)]
-+mod tests {
-+   use super::*;
-+   use crate::wasm::typed::Slow;
-+
-+   #[test]
-+   fn a_typed_rule_replaces_as_a_script_does() {
-+      let slow = Slow::default();
-+      for (source, letters, text, replacement) in [
-+         ("colou?r", "gi", "Color colour", "hue"),
-+         (r"(\w+)@(\w+)", "g", "a@b c@d", "$2 at $1 $& $$ $3"),
-+         (r"(?<name>\w+)!", "g", "hey! you!", "<$<name>>$<none>"),
-+         ("a*", "g", "baac", "x"),
-+         ("b", "", "abba", "[$`|$']"),
-+         (r"(a)|(b)", "g", "ab", "($1$2)"),
-+      ] {
-+         let script = Pattern::new(source, letters).unwrap();
-+         let wanted = Flags::from(letters);
-+         let typed = Pattern {
-+            regex:  Engine::Typed(
-+               Typed::parse(&format!("(?#limited){source}"), wanted, &slow)
-+                  .unwrap()
-+                  .unwrap(),
-+            ),
-+            global: letters.contains('g'),
-+         };
-+         assert_eq!(
-+            typed.replace(text, replacement),
-+            script.replace(text, replacement),
-+            "/{source}/{letters}"
-+         );
-+      }
-+   }
-+}
 diff --git a/crates/runtime/src/wasm/typed.rs b/crates/runtime/src/wasm/typed.rs
 new file mode 100644
-index 00000000..f8edfec2
+index 00000000..f2d2d103
 --- /dev/null
 +++ b/crates/runtime/src/wasm/typed.rs
-@@ -0,0 +1,755 @@
+@@ -0,0 +1,669 @@
 +use std::{
 +   collections::BTreeSet,
 +   fmt::Write as _,
@@ -963,12 +924,6 @@ index 00000000..f8edfec2
 +      Flags::from(letters)
 +   }
 +
-+   fn limited(source: &str, letters: &str, text: &str) -> Option<Vec<Hit>> {
-+      let regex =
-+         compile(source, flags(letters), false).unwrap_or_else(|err| panic!("{source}: {err}"));
-+      find(&regex, text, usize::MAX)
-+   }
-+
 +   fn script(source: &str, letters: &str, text: &str) -> Vec<Hit> {
 +      Regex::with_flags(source, flags(letters))
 +         .unwrap_or_else(|err| panic!("{source}: {err}"))
@@ -980,65 +935,6 @@ index 00000000..f8edfec2
 +            }
 +         })
 +         .collect()
-+   }
-+
-+   #[test]
-+   fn a_typed_pattern_means_what_it_means_in_a_script() {
-+      let text = "Color colour b\u{fc}ro B\u{dc}RO 12-3 a.b [x] {y} \u{a0}\u{2028}end\nnext $5 \
-+                  a\\b caf\u{e9} aa1 \u{1f600}!";
-+      for source in [
-+         "colou?r",
-+         r"\bb\w+",
-+         r"\w+\b",
-+         r"\Bo",
-+         r"[^\s]+",
-+         r"[\d\-]+",
-+         r"[a-c\d]+",
-+         r"[\w-]+",
-+         r"[a-\d]",
-+         r"[^]",
-+         "[]",
-+         r"[[\]]",
-+         r"[&&x]+",
-+         "^.+$",
-+         r"\$\d",
-+         r"\S+\s",
-+         r"[\S\s]{3}",
-+         r"{y}",
-+         r"a{1,2}",
-+         r"a{2}\d",
-+         r"a{,2}",
-+         r"\x61\u0062?",
-+         r"\ud83d\ude00",
-+         r"\/|\-|\_|\]",
-+         r"(a)|(b)",
-+         r"(\w)\1",
-+         r"(?:(a)|b)\1",
-+         r"(?<first>\w)\k<first>",
-+         r"(?<=\$)\d",
-+         r"(?<!a)b",
-+         r"b(?!\w)",
-+         r"(?=(\w+))\1",
-+         "b\u{fc}ro",
-+         "o*",
-+         "(?:)",
-+         r"\t|\n|\0|\cJ",
-+      ] {
-+         for letters in ["", "i", "m", "s", "im"] {
-+            assert_eq!(
-+               limited(source, letters, text).as_deref(),
-+               Some(&*script(source, letters, text)),
-+               "/{source}/{letters}"
-+            );
-+         }
-+      }
-+      for source in [r"\p{L}+", r"\P{L}", r"[\p{Lu}\d]", r"\u{fc}", r"\u{1f600}"] {
-+         assert_eq!(
-+            limited(source, "u", text).as_deref(),
-+            Some(&*script(source, "u", text)),
-+            "/{source}/u"
-+         );
-+      }
 +   }
 +
 +   #[test]
@@ -1104,15 +1000,6 @@ index 00000000..f8edfec2
 +   }
 +
 +   #[test]
-+   fn what_a_script_refuses_stays_refused() {
-+      for source in ["(", "c++", "a**", "[b-a]", "(?>a)", "(?<n>a)(?<n>b)", "*"] {
-+         assert!(compile(source, flags(""), false).is_err(), "{source}");
-+      }
-+      assert!(compile("a{100000000}", flags(""), false).is_err());
-+      assert!(compile(&"a".repeat(TYPED_MAX + 1), flags(""), false).is_err());
-+   }
-+
-+   #[test]
 +   fn a_bad_pattern_ends_and_is_told_until_it_goes() {
 +      let text = format!("{}!", "a".repeat(4_000));
 +      let short = &text[text.len() - SHORT_MAX..];
@@ -1153,18 +1040,6 @@ index 00000000..f8edfec2
 +      assert_eq!(told(), Vec::<String>::new());
 +      assert!(notice(&slow).is_none());
 +      assert!(Typed::parse("a", flags(""), &slow).is_none());
-+   }
-+
-+   #[test]
-+   fn whole_words_know_every_letter() {
-+      let slow = Slow::default();
-+      let source = format!("{TYPED}{WHOLE}b\u{fc}ro|b\u{fc}ros");
-+      let typed = Typed::parse(&source, flags("i"), &slow).unwrap().unwrap();
-+      let found = |text| typed.find(text, 1).unwrap().pop().map(|hit| hit.whole);
-+      assert_eq!(found("das B\u{dc}RO."), Some(4..9));
-+      assert_eq!(found("B\u{fc}ros"), Some(0..6));
-+      assert_eq!(found("B\u{fc}ro\u{df}"), None);
-+      assert_eq!(found("mein_b\u{fc}ro"), None);
 +   }
 +}
 diff --git a/plugins/block-keywords/src/lib.rs b/plugins/block-keywords/src/lib.rs

@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:22:18 +0100
+Subject: [PATCH 127/129] Show the still while a web player is over the video
+ wallpaper
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../runtime-desktop/src/gpui_theme/radius.rs  | 26 +++++++--
+ crates/runtime-desktop/src/video.rs           | 35 +++++++++++-
+ crates/sigs/src/fixed.rs                      |  5 ++
+ crates/sigs/src/locate.rs                     |  3 +-
+ crates/sigs/src/locate/mana_theme.rs          | 53 +++++++++++++++++--
+ 5 files changed, 110 insertions(+), 12 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui_theme/radius.rs b/crates/runtime-desktop/src/gpui_theme/radius.rs
+index 32a0f5e05..b1acb8373 100644
+--- a/crates/runtime-desktop/src/gpui_theme/radius.rs
++++ b/crates/runtime-desktop/src/gpui_theme/radius.rs
+@@ -64,6 +64,12 @@ const CLIP: Layout = Layout {
+    radii: &[(16, 0), (48, 32)],
+ };
+ const MAX_PRIMITIVES: usize = 65_536;
++#[cfg(windows)]
++const SURFACE_SIZE: usize = 256;
++#[cfg(windows)]
++const SURFACE_KIND: std::ops::Range<usize> = 24..28;
++#[cfg(windows)]
++const PAGE: u32 = 3;
+ 
+ /// Restores every changed geometry field when `draw` returns (or unwinds),
+ /// so re-presenting the same `Scene` never compounds `--radius-scale`.
+@@ -193,7 +199,7 @@ unsafe fn adjust_scene(scene: usize) -> Option<GeometryGuard> {
+             }
+          }
+          if panes {
+-            settle_panes(scene, found.quads, &mut guard.saved);
++            settle_panes(scene, found, &mut guard.saved);
+          }
+       }
+    }))
+@@ -203,10 +209,9 @@ unsafe fn adjust_scene(scene: usize) -> Option<GeometryGuard> {
+ 
+ /// # Safety
+ ///
+-/// `scene + at` must be a live `Vec` of quads not accessed concurrently.
+-unsafe fn settle_panes(scene: usize, at: usize, saved: &mut Vec<(*mut u8, [f32; 4])>) {
++unsafe fn settle_panes(scene: usize, found: &SceneDraw, saved: &mut Vec<(*mut u8, [f32; 4])>) {
+    // SAFETY: forwarded from the caller.
+-   let Some(quads) = (unsafe { primitives(scene, at, QUAD_SIZE) }) else {
++   let Some(quads) = (unsafe { primitives(scene, found.quads, QUAD_SIZE) }) else {
+       return;
+    };
+    let base = quads.as_mut_ptr();
+@@ -214,7 +219,18 @@ unsafe fn settle_panes(scene: usize, at: usize, saved: &mut Vec<(*mut u8, [f32;
+    crate::elements::panes::settle(quads, &mut save);
+    #[cfg(windows)]
+    if crate::video::wanted() {
+-      crate::video::drawn(quads, &mut save);
++      let page = found
++         .pages
++         // SAFETY: forwarded from the caller.
++         .and_then(|at| unsafe { primitives(scene, at, SURFACE_SIZE) })
++         .is_some_and(|surfaces| {
++            surfaces
++               .as_chunks::<SURFACE_SIZE>()
++               .0
++               .iter()
++               .any(|surface| surface[SURFACE_KIND] == PAGE.to_le_bytes())
++         });
++      crate::video::drawn(quads, page, &mut save);
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/video.rs b/crates/runtime-desktop/src/video.rs
+index 5dd50bd8f..cb4704e5d 100644
+--- a/crates/runtime-desktop/src/video.rs
++++ b/crates/runtime-desktop/src/video.rs
+@@ -78,6 +78,7 @@ const THREAD: &str = "plumecord-video";
+ const POLL: Duration = Duration::from_millis(500);
+ const LINGER: Duration = Duration::from_millis(500);
+ const EXIT: Duration = Duration::from_secs(2);
++const PAGE_GONE: Duration = Duration::from_secs(1);
+ const LONGEST_REPORT: u64 = 64;
+ const MOST_TOLD: u32 = 60;
+ const MOST_MISSED: u32 = 60;
+@@ -128,6 +129,8 @@ static CHILD: AtomicIsize = AtomicIsize::new(0);
+ static PARENT: AtomicIsize = AtomicIsize::new(0);
+ static SHOWN: AtomicU64 = AtomicU64::new(0);
+ static MISSED: AtomicU32 = AtomicU32::new(0);
++static PAGE: AtomicBool = AtomicBool::new(false);
++static ASIDE: AtomicBool = AtomicBool::new(false);
+ 
+ #[derive(Default)]
+ struct Screen {
+@@ -215,6 +218,7 @@ struct Director {
+    asked:   u64,
+    why:     Option<Pause>,
+    told:    u32,
++   aside:   Option<Instant>,
+ }
+ 
+ impl Director {
+@@ -232,6 +236,7 @@ impl Director {
+          asked: 0,
+          why: None,
+          told: 0,
++         aside: None,
+       }
+    }
+ 
+@@ -341,11 +346,30 @@ impl Director {
+       crate::redraw::invalidate_or_fallback(&[Target::Wallpaper]);
+    }
+ 
++   fn step_aside(&mut self, now: Instant) {
++      if !ASIDE.load(Ordering::Acquire) {
++         return;
++      }
++      if self.aside.is_none() {
++         self.say("a web page of Discord's is on screen, the still is shown");
++      }
++      let seen = *self.aside.get_or_insert(now);
++      if PAGE.load(Ordering::Acquire) {
++         self.aside = Some(now);
++      } else if now.duration_since(seen) >= PAGE_GONE {
++         self.aside = None;
++         self.say("goes on, the web page is gone");
++         ASIDE.store(false, Ordering::Release);
++         crate::redraw::invalidate_or_fallback(&[Target::Wallpaper]);
++      }
++   }
++
+    fn tick(&mut self) {
+       if self.want.is_none() || self.show.over() {
+          return;
+       }
+       let now = Instant::now();
++      self.step_aside(now);
+       let window = PARENT.load(Ordering::Acquire);
+       if window == 0 {
+          return;
+@@ -508,7 +532,10 @@ pub fn sync() {
+    if !wanted() && CHILD.load(Ordering::Acquire) == 0 {
+       return;
+    }
+-   let live = desk().live.clone();
++   let live = desk()
++      .live
++      .clone()
++      .filter(|_| !ASIDE.load(Ordering::Acquire));
+    let _ = SCREEN.try_with(|screen| {
+       if let Ok(mut screen) = screen.try_borrow_mut() {
+          screen.sync(window, live.as_ref());
+@@ -534,11 +561,15 @@ pub fn expected() {
+    }
+ }
+ 
+-pub fn drawn(quads: &mut [u8], save: impl FnMut(usize, [f32; 4])) {
++pub fn drawn(quads: &mut [u8], page: bool, save: impl FnMut(usize, [f32; 4])) {
+    let Some(layer) = under::find(quads).filter(|layer| crate::wallpaper::owns_layer(layer.id))
+    else {
+       return;
+    };
++   PAGE.store(page, Ordering::Release);
++   if page && !ASIDE.swap(true, Ordering::AcqRel) {
++      crate::redraw::invalidate(&[Target::Wallpaper]);
++   }
+    let Some(below) = under::below(quads, &layer) else {
+       return;
+    };
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index a9f54e066..6943a451f 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -195,6 +195,11 @@ pub static FIXED: &[&[Fixed]] = &[
+       "runtime-desktop/src/gpui_theme/geometry.rs",
+       [("QUAD_SIZE", 0xA0)],
+    ),
++   &all(
++      "scene draw",
++      "runtime-desktop/src/gpui_theme/radius.rs",
++      [("SURFACE_SIZE", 0x100)],
++   ),
+    &all("sticker send", "runtime-desktop/src/sticker.rs", [
+       ("CHANNEL_ID", 0x08),
+       ("STICKER_ID", 0x18),
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 0f9b8e583..ddc204cb9 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2550,11 +2550,12 @@ pub const LOCATORS: &[Locator] = &[
+             let offset =
+                |at: Option<usize>| at.map_or_else(|| "off".to_owned(), |at| format!("+{at:#x}"));
+             Ok(format!(
+-               "draw {}, entry {entry}, quads +{:#x}, shadows {}, clips {}",
++               "draw {}, entry {entry}, quads +{:#x}, shadows {}, clips {}, pages {}",
+                hookable(ix, found.draw)?,
+                found.quads,
+                offset(found.shadows),
+                offset(found.clips),
++               offset(found.pages),
+             ))
+          })
+       },
+diff --git a/crates/sigs/src/locate/mana_theme.rs b/crates/sigs/src/locate/mana_theme.rs
+index d60739dd0..35f4f1ebd 100644
+--- a/crates/sigs/src/locate/mana_theme.rs
++++ b/crates/sigs/src/locate/mana_theme.rs
+@@ -15,6 +15,7 @@
+ use phoenix_hook::{
+    arm64::Insn,
+    image::Format,
++   pattern::Pattern,
+ };
+ 
+ use crate::{
+@@ -1391,6 +1392,8 @@ pub struct SceneDraw {
+    /// panic names it.
+    #[serde(default)]
+    pub pictures: Option<usize>,
++   #[serde(default)]
++   pub pages:    Option<usize>,
+ }
+ 
+ /// Locates the GPUI renderer's `draw(&mut self, scene: &Scene)` and
+@@ -1426,6 +1429,7 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
+    let quad_idx = piece_idx(b"quads").ok_or("scene template has no quads")?;
+    let shadow_idx = piece_idx(b"shadows");
+    let picture_idx = piece_idx(b"poly");
++   let surface_idx = piece_idx(b"surfaces");
+ 
+    // Only inspect loads before the template address load inside `formatter`.
+    // When `formatter` returns a struct via hidden `sret`, `&Scene` shifts from
+@@ -1473,12 +1477,13 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
+             quads,
+             shadow_idx.and_then(|idx| lens[idx].checked_sub(0x10)),
+             picture_idx.and_then(|idx| lens[idx].checked_sub(0x10)),
++            surface_idx.and_then(|idx| lens[idx].checked_sub(0x10)),
+          ));
+       }
+    }
+    matched.sort_unstable();
+    matched.dedup();
+-   let (quads, shadows, pictures) = one("Scene::quads offset", &matched)?;
++   let (quads, shadows, pictures, surfaces) = one("Scene::quads offset", &matched)?;
+ 
+    let draw = formatter.callers().one("renderer draw")?;
+    // `draw` must read `Scene::quads` `ptr` or `len` through a register or
+@@ -1501,10 +1506,14 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
+    let shadows = shadows.filter(|&at| {
+       isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
+    });
+-   let (entry, clips) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+-      (scene_entry(ix, draw, scene_arg), clip_shapes(ix, &draw))
++   let (entry, clips, pages) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      (
++         scene_entry(ix, draw, scene_arg),
++         clip_shapes(ix, &draw),
++         surfaces.filter(|&at| clears_pages(ix, at)),
++      )
+    } else {
+-      (draw.start, None)
++      (draw.start, None, None)
+    };
+    Ok(SceneDraw {
+       draw: draw.start,
+@@ -1513,9 +1522,44 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
+       shadows,
+       clips,
+       pictures,
++      pages,
+    })
+ }
+ 
++fn clears_pages(ix: &Index<'_>, surfaces: usize) -> bool {
++   const PUSH: Pattern =
++      Pattern::new("48 C1 E1 08 48 03 8E ?? ?? ?? ?? 48 8D 55 ?? 41 B8 00 01 00 00");
++   const CLEAR: [Pattern; 2] = [
++      Pattern::new("C7 44 24 ?? 03 00 00 00 48 8D 4C 24 ?? 48 89 4C 24 20"),
++      Pattern::new("C7 85 ?? ?? ?? ?? 03 00 00 00 48 8D 8D ?? ?? ?? ?? 48 89 4C 24 20"),
++   ];
++   const KIND: Pattern = Pattern::new("48 8D 4F 18 41 B8 B8 00 00 00");
++   let Ok(ptr) = u32::try_from(surfaces + 8) else {
++      return false;
++   };
++   let clears = CLEAR
++      .into_iter()
++      .flat_map(|clear| ix.image.scan(clear))
++      .collect::<Vec<_>>();
++   let [clear] = clears[..] else {
++      return false;
++   };
++   let built = ix.function(clear).is_some_and(|func| {
++      func.calls().into_iter().any(|callee| {
++         ix.func(callee)
++            .ok()
++            .and_then(|func| ix.image.read(func.start, func.end - func.start))
++            .is_some_and(|body| !KIND.find_in(body).is_empty())
++      })
++   });
++   built
++      && ix
++         .image
++         .scan(PUSH)
++         .into_iter()
++         .any(|at| ix.image.read(at + 7, 4) == Some(&ptr.to_le_bytes()[..]))
++}
++
+ /// Whether `draw` or one of its direct callees scales quad indices by
+ /// `size_of::<Quad>()`.
+ fn strides_quads(ix: &Index<'_>, draw: &Func<'_>, quads: usize) -> bool {
+@@ -1988,6 +2032,7 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
+       quads,
+       shadows: None,
+       pictures: None,
++      pages: None,
+    })
+ }
+ 

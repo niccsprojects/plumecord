@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use clap::ValueEnum;
 use plumecord_discovery::{DiscordChannel, PhoenixInstall, find_installs, installed_builds};
 use plumecord_manifest::{Backend, Index, Module, Source, Status, Upstream, build_index, parse};
 use plumecord_update::pinned::{CI, REVOKED};
@@ -10,7 +11,7 @@ use plumecord_update::{DISCORD_BUILDS, DiscordBuilds, TrustStore, asset_name};
 use semver::Version;
 
 use crate::compat::TABLES;
-use crate::discord::build_sigscan;
+use crate::discord::{Sigscan, build_sigscan};
 use crate::locators::{read_u16, read_u32};
 use crate::module::{
     crate_names, crates, refuse_sending, refuse_sends, refuse_unsafe, verify_reach,
@@ -23,6 +24,8 @@ use crate::source::{SOURCE, source_text, write_archive};
 use crate::sunbird::{git, io_err, read_pin, root, themes_crate_is_known, with_patched_at};
 use crate::{DistArgs, XtaskError};
 
+const COMMIT: &str = "commit.txt";
+const SIGSCAN: &str = "sigscan.exe";
 pub(crate) const TARGET: &str = "x86_64-pc-windows-msvc";
 const LICENSES: [(&str, &str); 2] = [
     ("LICENSE", "LICENSE.txt"),
@@ -238,7 +241,10 @@ pub(crate) fn cargo_binaries(tree: &Path, target: &Path) -> Result<(), XtaskErro
 }
 
 pub fn release_flags(tree: &Path) -> Result<Vec<String>, XtaskError> {
-    let mut flags = vec!["-Ctarget-feature=+crt-static".to_owned()];
+    let mut flags = vec![
+        "-Ctarget-feature=+crt-static".to_owned(),
+        "-Clink-arg=/Brepro".to_owned(),
+    ];
     flags.extend(path_flags(tree)?);
     Ok(flags)
 }
@@ -379,20 +385,33 @@ pub fn write_legal(
     Ok(())
 }
 
-fn build(
+fn take_binaries(
+    built: &Path,
+    files: &Path,
+    name: fn(&(&str, &str)) -> String,
+) -> Result<(), XtaskError> {
+    for binary in BINARIES {
+        let from = built.join(name(&binary));
+        let image = fs::read(&from).map_err(io_err(from.display().to_string()))?;
+        refuse_runtime_imports(binary.1, &image)?;
+        copy(&from, &files.join(binary.1))?;
+    }
+    Ok(())
+}
+
+fn build_binaries(tree: &Path, target: &Path, files: &Path) -> Result<(), XtaskError> {
+    cargo_binaries(tree, target)?;
+    take_binaries(&target.join(TARGET).join("release"), files, |(from, _)| {
+        (*from).to_owned()
+    })
+}
+
+fn build_plugins(
     tree: &Path,
     target: &Path,
     workspaces: &[Vec<PathBuf>],
     files: &Path,
 ) -> Result<(), XtaskError> {
-    cargo_binaries(tree, target)?;
-    let built = target.join(TARGET).join("release");
-    for (from, to) in BINARIES {
-        let from = built.join(from);
-        let image = fs::read(&from).map_err(io_err(from.display().to_string()))?;
-        refuse_runtime_imports(to, &image)?;
-        copy(&from, &files.join(to))?;
-    }
     if workspaces.iter().all(Vec::is_empty) {
         return Ok(());
     }
@@ -479,6 +498,7 @@ pub(crate) fn installed() -> Vec<PhoenixInstall> {
 fn located_builds(
     args: &DistArgs,
     files: &Path,
+    parts: Option<&Path>,
 ) -> Result<Vec<(DiscordChannel, Version)>, XtaskError> {
     let launcher = files.join(BINARIES[0].1);
     let mut installed = installed();
@@ -491,7 +511,10 @@ fn located_builds(
         .collect();
     located.extend(installed.iter().map(|build| build.exe.as_path()));
     if !located.is_empty() {
-        let sigscan = build_sigscan()?;
+        let sigscan = match parts {
+            Some(parts) => Sigscan::built(&parts.join(Part::Plugins.name()).join(SIGSCAN))?,
+            None => build_sigscan()?,
+        };
         for exe in located {
             sigscan.ship(exe, &files.join(TABLES))?;
         }
@@ -504,7 +527,89 @@ fn located_builds(
     Ok(checked)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Part {
+    Engine,
+    Plugins,
+}
+
+impl Part {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Engine => "engine",
+            Self::Plugins => "plugins",
+        }
+    }
+}
+
+pub fn part(which: Part, out: &Path) -> Result<(), XtaskError> {
+    let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
+    let commit = clean_commit(&root)?;
+    println!("Building the {} from commit {commit}", which.name());
+    reset(out)?;
+    let target = root.join("target/sunbird");
+    with_patched_at(&root.join("target/sunbird-tree"), |tree| {
+        if which == Part::Engine {
+            themes_crate_is_known(tree)?;
+            return build_binaries(tree, &target, out);
+        }
+        let modules = root.join("modules");
+        let index = load_modules(&modules)?;
+        let own = crates(&modules);
+        refuse_unsafe(&own)?;
+        refuse_sends(&index, &modules)?;
+        let sunbird = tree.join("plugins");
+        cross_check(&index, &sunbird)?;
+        let bundled = plugin_allowlist(&index)
+            .iter()
+            .map(|name| sunbird.join(name))
+            .collect();
+        build_plugins(tree, &target, &[own, bundled], out)
+    })?;
+    if which == Part::Plugins {
+        copy(build_sigscan()?.exe(), &out.join(SIGSCAN))?;
+    }
+    let record = out.join(COMMIT);
+    fs::write(&record, &commit).map_err(io_err(record.display().to_string()))
+}
+
+pub fn take_parts(parts: &Path, commit: &str, files: &Path) -> Result<(), XtaskError> {
+    for part in [Part::Engine, Part::Plugins] {
+        let record = parts.join(part.name()).join(COMMIT);
+        let from = fs::read_to_string(&record).map_err(io_err(record.display().to_string()))?;
+        if from.trim() != commit {
+            return Err(XtaskError::Build(format!(
+                "the {} are from commit {}, this build is from {commit}",
+                part.name(),
+                from.trim()
+            )));
+        }
+    }
+    take_binaries(&parts.join(Part::Engine.name()), files, |(_, to)| {
+        (*to).to_owned()
+    })?;
+    let plugins = parts.join(Part::Plugins.name()).join("plugins");
+    let listed = fs::read_dir(&plugins).map_err(io_err(plugins.display().to_string()))?;
+    for entry in listed {
+        let entry = entry.map_err(io_err(plugins.display().to_string()))?;
+        copy(
+            &entry.path(),
+            &files.join("plugins").join(entry.file_name()),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
+    dist_from(args, trust, None)
+}
+
+pub fn dist_from(
+    args: &DistArgs,
+    trust: &TrustStore,
+    parts: Option<&Path>,
+) -> Result<(), XtaskError> {
     if trust.keys().is_empty() {
         return Err(XtaskError::Unpinned);
     }
@@ -532,7 +637,12 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
         let sunbird = tree.join("plugins");
         cross_check(&index, &sunbird)?;
         let plugins = bundled.iter().map(|name| sunbird.join(name)).collect();
-        build(tree, &target, &[module_crates, plugins], &files)?;
+        if let Some(parts) = parts {
+            take_parts(parts, &commit, &files)?;
+        } else {
+            build_binaries(tree, &target, &files)?;
+            build_plugins(tree, &target, &[module_crates, plugins], &files)?;
+        }
         let archive = write_archive(&root, tree, &commit, &args.version, &out)?;
         Ok((notices, archive))
     })?;
@@ -543,7 +653,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     let pin = read_pin(&root.join("vendor/sunbird.pin"))?;
     let source = source_text(&args.version, &commit, &pin, &own, &bundled);
     write_legal(&root, &files, &notices, &source)?;
-    let builds = discord_builds(located_builds(args, &files)?);
+    let builds = discord_builds(located_builds(args, &files, parts)?);
     let builds_json = files.join(DISCORD_BUILDS);
     fs::write(&builds_json, builds.to_json()).map_err(io_err(builds_json.display().to_string()))?;
     println!("Supported Discord builds: {}", supported_line(&builds));
@@ -572,7 +682,7 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
             "the repository moved off {commit} while this was building, run dist again"
         )));
     }
-    let record = out.join("commit.txt");
+    let record = out.join(COMMIT);
     let line = format!("{} serial {} {commit}\n", args.version, args.serial);
     fs::write(&record, line).map_err(io_err(record.display().to_string()))?;
     println!(

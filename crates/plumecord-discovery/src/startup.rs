@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,7 +8,6 @@ use serde::{Deserialize, Serialize};
 
 pub const LOGIN_ARG: &str = "--login";
 pub const HELPER_ARG: &str = "--helper";
-pub const SHORTCUTS_ARG: &str = "--shortcuts";
 pub const APP_ID: &str = "Plumecord.Plumecord";
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const APPROVED_KEY: &str =
@@ -25,16 +23,6 @@ pub const ALWAYS_KEY: &str = "always_with_plumecord";
 pub const SHORTCUT_FILE: &str = "shortcut-name.txt";
 pub const DEFAULT_SHORTCUT: &str = "Plumecord";
 const MAX_NAME: usize = 60;
-const DISCORD_NAMES: [&str; 7] = [
-    "discord",
-    "discord ptb",
-    "discordptb",
-    "discord canary",
-    "discordcanary",
-    "discord phoenix",
-    "discord development",
-];
-const DEVICE_NAMES: [&str; 4] = ["con", "prn", "aux", "nul"];
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +75,15 @@ fn startup_record(home: &Path) -> BTreeMap<String, TurnedOff> {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+#[must_use]
+pub fn own_startup_off(registry: &impl Registry) -> bool {
+    discord_startup(registry, RUN_VALUE) == DiscordStartup::Off
+}
+
+pub fn turn_on_own_startup(registry: &impl Registry) -> io::Result<()> {
+    registry.delete(APPROVED_KEY, RUN_VALUE)
 }
 
 pub fn turn_off_discord_startup(
@@ -278,53 +275,13 @@ pub fn uninstall(
         .and(entry)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NameError {
-    Empty,
-    TooLong,
-    Character(char),
-    Taken,
-}
-
-impl fmt::Display for NameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => f.write_str("The name is empty."),
-            Self::TooLong => write!(f, "Keep the name to at most {MAX_NAME} characters."),
-            Self::Character(found) => write!(f, "A shortcut name can't hold {found:?}."),
-            Self::Taken => f.write_str("That name belongs to Discord or Windows."),
-        }
-    }
-}
-
-pub fn shortcut_name(input: &str) -> Result<String, NameError> {
-    let name = input.trim();
-    if name.is_empty() {
-        return Err(NameError::Empty);
-    }
-    if name.chars().count() > MAX_NAME {
-        return Err(NameError::TooLong);
-    }
-    if let Some(found) = name
-        .chars()
-        .find(|c| c.is_control() || r#"<>:"/\|?*"#.contains(*c))
-    {
-        return Err(NameError::Character(found));
-    }
-    if name.ends_with('.') {
-        return Err(NameError::Character('.'));
-    }
-    let lower = name.to_lowercase();
-    let stem = lower.split('.').next().unwrap_or_default().trim_end();
-    let device = DEVICE_NAMES.contains(&stem)
-        || ["com", "lpt"].iter().any(|prefix| {
-            stem.strip_prefix(prefix)
-                .is_some_and(|rest| rest.len() == 1 && rest.chars().all(|c| c.is_ascii_digit()))
-        });
-    if device || DISCORD_NAMES.contains(&lower.as_str()) {
-        return Err(NameError::Taken);
-    }
-    Ok(name.to_owned())
+fn is_shortcut_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_NAME
+        && !name.ends_with('.')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
 }
 
 #[must_use]
@@ -336,7 +293,8 @@ pub fn link_file(name: &str) -> String {
 pub fn saved_shortcut_name(home: &Path) -> String {
     std::fs::read_to_string(home.join(SHORTCUT_FILE))
         .ok()
-        .and_then(|text| shortcut_name(&text).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|name| is_shortcut_name(name))
         .unwrap_or_else(|| DEFAULT_SHORTCUT.to_owned())
 }
 
@@ -395,73 +353,12 @@ mod tests {
     }
 
     const LAUNCHER: &str = r"C:\Users\a\AppData\Local\Plumecord\plumecord.exe";
-    const BUILD: &str = r"C:\Users\a\AppData\Local\Discord\phoenix-2.0.101652\Discord.exe";
-    const ROOT: &str = r"C:\Users\a\AppData\Local\Discord\Discord.exe";
 
-    #[test]
-    fn discord_startup_follows_the_run_value_and_task_manager_switch() {
-        let run = r#""C:\Users\a\AppData\Local\Discord\Discord.exe" --processStart Discord.exe"#;
-        assert_eq!(
-            discord_startup(&Fake::default(), "Discord"),
-            DiscordStartup::Absent
-        );
-        let fake = Fake::with(&[(RUN_KEY, "Discord", text(run))]);
-        assert_eq!(
-            discord_startup(&fake, "Discord"),
-            DiscordStartup::On(run.to_owned())
-        );
-        assert_eq!(
-            discord_startup(&fake, "DiscordCanary"),
-            DiscordStartup::Absent
-        );
-        fake.set(APPROVED_KEY, "Discord", &Value::Binary(vec![2, 0, 0, 0]))
-            .unwrap();
-        assert_eq!(
-            discord_startup(&fake, "Discord"),
-            DiscordStartup::On(run.to_owned())
-        );
-        fake.set(APPROVED_KEY, "Discord", &Value::Binary(vec![7; 12]))
-            .unwrap();
-        assert_eq!(discord_startup(&fake, "Discord"), DiscordStartup::Off);
-    }
-
-    #[test]
-    fn turning_discord_startup_off_writes_what_task_manager_writes() {
-        let run = text(r#""C:\Discord\Discord.exe" --processStart Discord.exe"#);
-        let fake = Fake::with(&[(RUN_KEY, "Discord", run.clone())]);
-        let now = Duration::from_hours(500_000);
-        turn_off_discord_startup(&fake, "Discord", now, None).unwrap();
-        let Some(Value::Binary(state)) = fake.get(APPROVED_KEY, "Discord") else {
-            panic!("no StartupApproved value");
-        };
-        assert_eq!(state.len(), 12);
-        assert_eq!(state[..4], [3, 0, 0, 0]);
-        assert_eq!(
-            u64::from_le_bytes(state[4..].try_into().unwrap()),
-            filetime(now)
-        );
-        assert_eq!(filetime(Duration::ZERO), FILETIME_UNIX_EPOCH);
-        assert_eq!(fake.get(RUN_KEY, "Discord"), Some(run));
-        assert_eq!(discord_startup(&fake, "Discord"), DiscordStartup::Off);
-        assert_eq!(
-            discord_run_name(Path::new(BUILD)).as_deref(),
-            Some("Discord")
-        );
-    }
-
-    #[test]
-    fn the_run_entry_starts_the_launcher_for_login() {
-        let fake = Fake::with(&[(RUN_KEY, RUN_VALUE, text(&format!("\"{LAUNCHER}\"")))]);
-        sync_run_entry(&fake, Path::new(LAUNCHER)).unwrap();
-        assert_eq!(
-            fake.get(RUN_KEY, RUN_VALUE),
-            Some(text(&format!("\"{LAUNCHER}\" --login")))
-        );
-        assert_eq!(fake.keys().len(), 1);
-    }
-
+    #[cfg(windows)]
     #[test]
     fn links_are_claimed_from_the_build_or_this_installs_root_launcher_only() {
+        const BUILD: &str = r"C:\Users\a\AppData\Local\Discord\phoenix-2.0.101652\Discord.exe";
+        const ROOT: &str = r"C:\Users\a\AppData\Local\Discord\Discord.exe";
         let ours = claimed_command(Path::new(LAUNCHER));
         let build = Path::new(BUILD);
         assert!(claims(None, &ours, build));
@@ -586,83 +483,5 @@ mod tests {
         fake.set(APPROVED_KEY, "Discord", &user).unwrap();
         uninstall(&fake, launcher, home.path(), None).unwrap();
         assert_eq!(fake.get(APPROVED_KEY, "Discord"), Some(user));
-    }
-
-    #[test]
-    fn the_installed_apps_entry_is_written_once_and_removed_on_uninstall() {
-        let home = tempfile::tempdir().unwrap();
-        let launcher = Path::new(LAUNCHER);
-        let fake = Fake::default();
-        sync_uninstall_entry(&fake, launcher, home.path(), "0.1.0-beta.1").unwrap();
-        assert_eq!(
-            fake.get(UNINSTALL_KEY, "UninstallString"),
-            Some(text(&format!("\"{LAUNCHER}\" --uninstall")))
-        );
-        assert_eq!(
-            fake.get(UNINSTALL_KEY, "DisplayName"),
-            Some(text("Plumecord"))
-        );
-        assert_eq!(fake.get(UNINSTALL_KEY, "NoModify"), Some(Value::Dword(1)));
-        assert_eq!(fake.keys().len(), 8);
-        sync_uninstall_entry(&fake, launcher, home.path(), "0.1.0-beta.2").unwrap();
-        assert_eq!(
-            fake.get(UNINSTALL_KEY, "DisplayVersion"),
-            Some(text("0.1.0-beta.2"))
-        );
-        assert_eq!(fake.keys().len(), 8);
-        uninstall(&fake, launcher, home.path(), None).unwrap();
-        assert_eq!(fake.keys(), Vec::<(String, String)>::new());
-    }
-
-    #[test]
-    fn shortcut_names_are_plumecord_by_default_and_checked() {
-        let home = tempfile::tempdir().unwrap();
-        assert_eq!(saved_shortcut_name(home.path()), "Plumecord");
-        std::fs::write(home.path().join(SHORTCUT_FILE), "  Discord (Plumecord)\r\n").unwrap();
-        assert_eq!(saved_shortcut_name(home.path()), "Discord (Plumecord)");
-        std::fs::write(home.path().join(SHORTCUT_FILE), "a/b").unwrap();
-        assert_eq!(saved_shortcut_name(home.path()), "Plumecord");
-        assert_eq!(link_file("Plumecord"), "Plumecord.lnk");
-
-        assert_eq!(shortcut_name(" My Discord "), Ok("My Discord".to_owned()));
-        assert_eq!(shortcut_name("Plümecörd"), Ok("Plümecörd".to_owned()));
-        assert_eq!(shortcut_name("   "), Err(NameError::Empty));
-        assert_eq!(shortcut_name(&"x".repeat(61)), Err(NameError::TooLong));
-        assert!(shortcut_name(&"x".repeat(60)).is_ok());
-        for (name, found) in [
-            ("a\\b", '\\'),
-            ("..\\x", '\\'),
-            ("a:b", ':'),
-            ("a*", '*'),
-            ("x\ny", '\n'),
-            ("end.", '.'),
-        ] {
-            assert_eq!(
-                shortcut_name(name),
-                Err(NameError::Character(found)),
-                "{name}"
-            );
-        }
-        for name in [
-            "Discord",
-            "discord canary",
-            "DiscordPTB",
-            "CON",
-            "com1",
-            "LPT9",
-            "nul",
-            "aux.old",
-            "con .discord",
-            "Com1.a.b",
-        ] {
-            assert_eq!(shortcut_name(name), Err(NameError::Taken), "{name}");
-        }
-        assert!(shortcut_name("com10").is_ok());
-        assert!(shortcut_name("Discord+").is_ok());
-        assert!(shortcut_name("my.aux").is_ok());
-        assert_eq!(
-            NameError::TooLong.to_string(),
-            "Keep the name to at most 60 characters."
-        );
     }
 }

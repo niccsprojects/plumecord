@@ -33,7 +33,11 @@ cargo test --workspace
 cargo xtask module check
 ```
 
-Please run these yourself. The checks on GitHub are started by hand, so a pull request without a result is normal.
+Please run these yourself. GitHub runs them too, and the tests of the modules, once the maintainer has looked at your pull request and started them. Until then it shows no result.
+
+## Trying the newest code
+
+GitHub makes a [test build](https://github.com/niccsprojects/plumecord/actions/workflows/test-build.yml) from each change on `main` that ends up in Plumecord. Open the newest green run, sign in to GitHub and download it at the bottom of the page. Unpack it, quit Discord and open `plumecord-test.exe`. It isn't finished and can break. Your normal Plumecord and its settings stay as they are, and you're back on them once you quit Discord and open it as always.
 
 ## Code style
 

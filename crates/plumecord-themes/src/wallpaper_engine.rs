@@ -1,14 +1,15 @@
 use std::cmp::Ordering;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::store::{open_plain, plain_dir, plain_file, read_plain};
+use crate::scene;
+use crate::store::{Dirs, MAX_IMAGE, open_plain, plain_dir, plain_file, read_plain};
 use crate::text::capped;
 use crate::video;
-use crate::wallpaper::{ImageError, MAX_SOURCE, dimensions};
+use crate::wallpaper::{self, Entry, ImageError, MAX_SOURCE, dimensions};
 
 pub const APP: &str = "431960";
 pub const MAX_ITEMS: usize = 500;
@@ -21,13 +22,17 @@ const MAX_NAME: usize = 255;
 const HEAD: u64 = 512 << 10;
 const IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 const MOVING: [&str; 2] = ["gif", "webp"];
-const NEVER: [&str; 3] = ["scene", "web", "application"];
+const NEVER: [&str; 2] = ["web", "application"];
+const SCENE: &str = "scene.pkg";
+const GLANCE: (u32, u32) = (192, 108);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offer {
     Image,
     Preview,
     Still,
+    Scene,
+    Backdrop,
     Later,
 }
 
@@ -38,6 +43,8 @@ pub struct Item {
     pub offer: Offer,
     pub size: Option<(u32, u32)>,
     file: Option<String>,
+    span: Option<(u64, u64)>,
+    preview: Option<String>,
     folder: PathBuf,
 }
 
@@ -49,10 +56,30 @@ impl Item {
         {
             return Err(ImageError::Missing);
         }
+        if let Some((at, len)) = self.span {
+            let mut bytes = Vec::new();
+            return open_plain(&self.folder.join(name))
+                .and_then(|mut file| {
+                    file.seek(SeekFrom::Start(at))?;
+                    file.take(len).read_to_end(&mut bytes)
+                })
+                .map(|_| bytes)
+                .map_err(|_| ImageError::Missing);
+        }
         read_plain(&self.folder.join(name), MAX_SOURCE).map_err(|error| match error.kind() {
             ErrorKind::FileTooLarge => ImageError::TooLarge,
             _ => ImageError::Missing,
         })
+    }
+
+    #[must_use]
+    pub fn glance(&self, dirs: &Dirs, live: &[PathBuf]) -> Option<Entry> {
+        let name = self.preview.as_deref()?;
+        if !fs::symlink_metadata(&self.folder).is_ok_and(|meta| plain_dir(&meta)) {
+            return None;
+        }
+        let bytes = read_plain(&self.folder.join(name), MAX_IMAGE).ok()?;
+        wallpaper::small(&bytes, GLANCE, dirs, live).ok()
     }
 
     #[must_use]
@@ -255,6 +282,26 @@ pub fn item(id: u64, folder: &Path, project: &[u8]) -> Option<Item> {
         (Offer::Image, name("file", &IMAGES)),
         (Offer::Preview, name("preview", &MOVING)),
     ];
+    let preview = name("preview", &IMAGES);
+    if kind == "scene" {
+        let found = open_plain(&folder.join(SCENE))
+            .ok()
+            .and_then(scene::background)?;
+        return Some(Item {
+            id,
+            title: title(json.get("title"), id),
+            offer: if found.layers == 1 {
+                Offer::Scene
+            } else {
+                Offer::Backdrop
+            },
+            size: Some(found.size),
+            file: Some(SCENE.to_owned()),
+            span: Some((found.at, found.len)),
+            preview,
+            folder: folder.to_path_buf(),
+        });
+    }
     if kind == "video"
         && let Some(file) = name("file", &video::EXTENSIONS)
         && let Ok(size) = video::probe(&folder.join(&file))
@@ -265,6 +312,8 @@ pub fn item(id: u64, folder: &Path, project: &[u8]) -> Option<Item> {
             offer: Offer::Still,
             size: Some(size),
             file: Some(file),
+            span: None,
+            preview,
             folder: folder.to_path_buf(),
         });
     }
@@ -292,6 +341,8 @@ pub fn item(id: u64, folder: &Path, project: &[u8]) -> Option<Item> {
         offer,
         size,
         file,
+        span: None,
+        preview,
         folder: folder.to_path_buf(),
     })
 }

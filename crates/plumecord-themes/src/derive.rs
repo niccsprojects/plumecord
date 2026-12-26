@@ -40,7 +40,10 @@ const PROBES: [(&str, &str); 8] = [
 
 const BLACK: Color = Color::rgb(0, 0, 0);
 
-const TINTS: [f32; 8] = [SURFACES, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95];
+const TINTS: [f32; 11] = [
+    0.45, 0.5, 0.55, SURFACES, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95,
+];
+const EASY: f32 = 5.5;
 
 const ACCENT_TINTS: [&str; 14] = [
     "mention-background",
@@ -354,6 +357,7 @@ pub fn low_contrast(theme: &Theme, tones: Option<Tones>) -> Vec<(&'static str, &
 
 #[must_use]
 pub fn hard_over_picture(theme: &Theme, tones: Tones) -> bool {
+    let theme = &over_picture(theme);
     let solid = low_contrast(theme, None);
     low_contrast(theme, Some(tones))
         .iter()
@@ -368,13 +372,19 @@ pub fn hard_over_picture(theme: &Theme, tones: Tones) -> bool {
 #[must_use]
 pub fn starting_tint(theme: &Theme, tones: Tones) -> f32 {
     let mut theme = theme.clone();
+    let easy = |theme: &Theme| {
+        let table = resolve(theme);
+        let text = |tones| ratio(theme, &table, ("text.normal", "chat.background"), tones);
+        text(None) < EASY || text(Some(tones)) >= EASY
+    };
     TINTS
         .into_iter()
         .find(|tint| {
             if let Some(wallpaper) = &mut theme.wallpaper {
                 wallpaper.surfaces = *tint;
+                wallpaper.tones = Some(tones);
             }
-            !hard_over_picture(&theme, tones)
+            easy(&theme) && !hard_over_picture(&theme, tones)
         })
         .unwrap_or(TINTS[TINTS.len() - 1])
 }

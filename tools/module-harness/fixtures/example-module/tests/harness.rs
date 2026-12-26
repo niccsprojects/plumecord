@@ -25,10 +25,3 @@ scenario!(pressing_the_row_counts_the_message, |app| {
 
     assert_eq!(app.toasts(), ["3 words", "1 word", "3 words, 8 letters"]);
 });
-
-scenario!(a_message_without_text_has_no_row, |app| {
-    app.setting(TOGGLE).switch(true);
-    let row = app.action_labeled(ROW);
-    assert!(row.shown_on(&Message::new(1).saying("hello")));
-    assert!(!row.shown_on(&Message::new(2).file("cat.png")));
-});

@@ -1,0 +1,674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:22:12 +0100
+Subject: [PATCH 123/129] Start and set up on PCs that are unlike ours
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/build.rs         |   6 +
+ crates/inject/src/helper.rs    |  30 ++++-
+ crates/inject/src/main.rs      | 209 +++++++++++++++++++++++++++------
+ crates/inject/src/shortcuts.rs |  60 ++++++----
+ crates/inject/src/start.rs     |  31 ++++-
+ crates/inject/src/update.rs    |   9 ++
+ 6 files changed, 277 insertions(+), 68 deletions(-)
+
+diff --git a/crates/inject/build.rs b/crates/inject/build.rs
+index 8e7c8012f..e98b118c8 100644
+--- a/crates/inject/build.rs
++++ b/crates/inject/build.rs
+@@ -18,6 +18,12 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
+       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+     </application>
+   </compatibility>
++  <application xmlns="urn:schemas-microsoft-com:asm.v3">
++    <windowsSettings>
++      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
++      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
++    </windowsSettings>
++  </application>
+   <dependency>
+     <dependentAssembly>
+       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index 9f5ac3df5..371a0020d 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -54,7 +54,6 @@ use plumecord_discovery::{
+ };
+ 
+ use crate::{
+-   shortcuts::same,
+    update::{
+       LAUNCHER,
+       LOADER,
+@@ -71,8 +70,10 @@ use crate::{
+       has_module,
+       log,
+       message,
++      out_of_reach,
+       pick,
+       running,
++      same_file,
+       saved_root,
+       supported_builds,
+       wide,
+@@ -251,6 +252,23 @@ unsafe extern "system" fn existing(window: Handle, _data: isize) -> i32 {
+    1
+ }
+ 
++unsafe extern "system" fn windows_of(window: Handle, asked: isize) -> i32 {
++   // SAFETY: `asked` is the slot of [`has_window`], which waits for the call.
++   let (pid, found) = unsafe { &mut *ptr::with_exposed_provenance_mut::<(u32, bool)>(asked.cast_unsigned()) };
++   let mut owner = 0;
++   // SAFETY: a window handle from Windows and a live slot.
++   unsafe { GetWindowThreadProcessId(window, &raw mut owner) };
++   *found = owner == *pid && is_discord_window(window);
++   i32::from(!*found)
++}
++
++pub fn has_window(pid: u32) -> bool {
++   let mut asked = (pid, false);
++   // SAFETY: the slot outlives the call.
++   unsafe { EnumWindows(windows_of, (&raw mut asked).expose_provenance().cast_signed()) };
++   asked.1
++}
++
+ unsafe extern "system" fn signaled(context: *mut c_void, _timed_out: u8) {
+    post(u32::try_from(context.addr()).unwrap_or(WM_STOP), 0, 0);
+ }
+@@ -383,10 +401,14 @@ impl Helper<'_> {
+             .dir
+             .parent()
+             .zip(image.parent().and_then(Path::parent))
+-            .is_some_and(|(root, parent)| same(root, parent))
++            .is_some_and(|(root, parent)| same_file(root, parent))
+       }) else {
+          return;
+       };
++      if out_of_reach(&image) {
++         log(self.home, &format!("helper: Discord {build} runs as administrator, left alone"));
++         return;
++      }
+       let supported = supported_builds(self.home, install.channel);
+       let moved_off = hold::moved_off(self.home, install.channel, &build, &supported);
+       let (plumecord_running, plumecord_starting) = self.others(&image, pid);
+@@ -404,9 +426,7 @@ impl Helper<'_> {
+          age:               age(created),
+          build:             &build,
+       };
+-      let conf = image.parent().map_or_else(String::new, |app| {
+-         fs::read_to_string(conf_path(self.local, app)).unwrap_or_default()
+-      });
++      let conf = fs::read_to_string(conf_path(self.local, &install.dir)).unwrap_or_default();
+       let last = fs::read(self.home.join(crate::windows::STATUS))
+          .ok()
+          .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok());
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index d8575a851..8252138aa 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -102,6 +102,7 @@ mod windows {
+       PhoenixInstall,
+       boot::{
+          DID_NOT_FINISH,
++         KEPT_OUT,
+          LIMITS,
+          LastStart,
+          STILL_STARTING,
+@@ -355,6 +356,10 @@ mod windows {
+    const SNAPSHOT_MODULES: u32 = 0x8 | 0x10;
+    /// `TERMINATE | QUERY_LIMITED_INFORMATION | SYNCHRONIZE`.
+    const PROCESS_ACCESS: u32 = 0x0010_1001;
++   const LOOK_ACCESS: u32 = 0x0010_1000;
++   const ACCESS_DENIED: i32 = 5;
++   const ELEVATION_REQUIRED: i32 = 740;
++   const BAD_LENGTH: i32 = 24;
+ 
+    /// The UTF-16 text in `entry` from byte `at`, up to its NUL.
+    fn entry_text(entry: &[u8], at: usize) -> OsString {
+@@ -455,7 +460,30 @@ mod windows {
+    }
+ 
+    pub fn running(exe: &Path) -> Vec<(Handle, u32)> {
++      processes(exe, PROCESS_ACCESS)
++   }
++
++   pub fn out_of_reach(exe: &Path) -> bool {
++      let seen = processes(exe, LOOK_ACCESS);
++      let raised = seen.iter().any(|&(_, pid)| {
++         // SAFETY: opens by pid, and closes what it opened once.
++         unsafe {
++            let process = OpenProcess(PROCESS_ACCESS, 0, pid);
++            if process.is_null() {
++               return io::Error::last_os_error().raw_os_error() == Some(ACCESS_DENIED);
++            }
++            CloseHandle(process);
++         }
++         false
++      });
++      close(seen, false);
++      raised
++   }
++
++   fn processes(exe: &Path, access: u32) -> Vec<(Handle, u32)> {
++      let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+       let name = exe.file_name().unwrap_or_default();
++      let exe = &real(exe);
+       let want = exe.as_os_str().to_string_lossy().to_lowercase();
+       let channel = |exe: &Path| {
+          let root = crate::channel::root(exe.parent()?)?;
+@@ -478,7 +506,7 @@ mod windows {
+          let pid = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+          if entry_text(bytes, 44).eq_ignore_ascii_case(name) {
+             // SAFETY: opens by pid, checked for null below.
+-            let process = unsafe { OpenProcess(PROCESS_ACCESS, 0, pid) };
++            let process = unsafe { OpenProcess(access, 0, pid) };
+             if !process.is_null() {
+                let mut path = [0u16; 1024];
+                let mut len = u32::try_from(path.len()).unwrap_or(1024);
+@@ -486,9 +514,10 @@ mod windows {
+                let named = unsafe {
+                   QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len)
+                } != 0;
+-               let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
+-               let same = path == want
+-                  || want_channel.is_some() && channel(Path::new(&path)) == want_channel;
++               let path = OsString::from_wide(&path[..len as usize]);
++               let path = real(Path::new(&path));
++               let same = path.as_os_str().to_string_lossy().to_lowercase() == want
++                  || want_channel.is_some() && channel(&path) == want_channel;
+                if named && same {
+                   found.push((process, pid));
+                } else {
+@@ -507,8 +536,19 @@ mod windows {
+ 
+    /// Whether process `pid` has a module named `dll` loaded.
+    pub fn has_module(pid: u32, dll: &OsStr) -> bool {
+-      // SAFETY: a module snapshot of one process.
+-      let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_MODULES, pid) };
++      let mut tries = 0;
++      let snapshot = loop {
++         // SAFETY: a module snapshot of one process.
++         let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_MODULES, pid) };
++         tries += 1;
++         if snapshot as isize != -1
++            || tries == 20
++            || io::Error::last_os_error().raw_os_error() != Some(BAD_LENGTH)
++         {
++            break snapshot;
++         }
++         std::thread::sleep(Duration::from_millis(5));
++      };
+       if snapshot as isize == -1 {
+          return false;
+       }
+@@ -1069,6 +1109,26 @@ mod windows {
+                          from PowerShell, close it, open a new one from the Start menu without \
+                          \"Run as administrator\" and run the line again.";
+ 
++   const DISCORD_RAISED: &str = "Discord runs as administrator, and Plumecord can't join it there.\n\nQuit \
++                                 Discord from its icon in the system tray. If it always starts \
++                                 that way, right-click Discord, choose Properties and then \
++                                 Compatibility, and turn off \"Run this program as an \
++                                 administrator\". Then open Plumecord again.";
++
++   const fn not_started(code: Option<i32>) -> &'static str {
++      match code {
++         Some(ELEVATION_REQUIRED) => {
++            "Discord is set to run as administrator, so Plumecord can't start it.\n\nRight-click \
++             Discord, choose Properties and then Compatibility, and turn off \"Run this program as \
++             an administrator\". Then open Plumecord again."
++         },
++         _ => {
++            "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and open \
++             it again."
++         },
++      }
++   }
++
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Refusal {
+       Told,
+@@ -1171,6 +1231,14 @@ mod windows {
+          }
+          intended
+       };
++      if out_of_reach(&phoenix.exe) {
++         log(&home, "discord runs as administrator, so it is left alone");
++         if !login && !check {
++            message(DISCORD_RAISED, NOTICE);
++         }
++         crate::helper::ensure(&home, updated, login);
++         return Ok(());
++      }
+       let explicit = args.next_if(|arg| is_dll(arg));
+       if explicit.is_none() && !past_an_unfinished_start(&home, &phoenix.exe, login || check) {
+          crate::helper::ensure(&home, updated, login);
+@@ -1356,10 +1424,7 @@ mod windows {
+       }
+       let supported = supported_builds(&home, phoenix.channel);
+       if let Step::Clean { notify } = plan(decided, &phoenix.version, &supported) {
+-         launch_clean(exe, app, &args, &home).context(
+-            "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and \
+-             open it again.",
+-         )?;
++         launch_clean(exe, app, &args, &home)?;
+          record(kind(decided), false);
+          if let Some(text) = notify {
+             message(&text, BESIDE);
+@@ -1368,7 +1433,10 @@ mod windows {
+          }
+          return Ok(());
+       }
+-      let dll = dll.canonicalize().context(
++      let real = dll.canonicalize().or_else(|err| {
++         if dll.is_file() { std::path::absolute(&dll) } else { Err(err) }
++      });
++      let dll = real.context(
+          "Plumecord couldn't find its plumecord.dll. Run the Plumecord setup again, it puts missing \
+           files back.",
+       )?;
+@@ -1447,10 +1515,7 @@ mod windows {
+       first_env(first && !login);
+       let started = launch(exe, app, Some(&dll), &args, &home);
+       first_env(false);
+-      let started = started.context(
+-         "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and open \
+-          it again.",
+-      )?;
++      let started = started?;
+       if checked.is_some()
+          && let Ok(stamp) = BuildStamp::of(&phoenix, &engine(&home))
+       {
+@@ -1464,7 +1529,17 @@ mod windows {
+          if let Err(err) = start.save(&home) {
+             log(&home, &format!("could not note the start of Discord: {err}"));
+          }
+-         crate::start::watch(&home, start, started.process, started.hooked, LIMITS);
++         let stage = crate::start::watch(
++            &home,
++            start,
++            started.process,
++            started.hooked,
++            LIMITS,
++            crate::start::kept_out,
++         );
++         if stage == Stage::KeptOut && !login {
++            message(KEPT_OUT, BESIDE);
++         }
+       }
+       Ok(())
+    }
+@@ -1552,6 +1627,10 @@ mod windows {
+             startup.as_ptr().cast(),
+             &raw mut info,
+          ) != 0
++      })
++      .map_err(|err| {
++         let text = not_started(err.raw_os_error());
++         misstep::Report::new(err).context(text)
+       })?;
+ 
+       let created = crate::helper::created_at(info.process);
+@@ -1578,7 +1657,7 @@ mod windows {
+       }
+       // SAFETY: the handle came from CreateProcessW and is closed once.
+       unsafe { CloseHandle(info.thread) };
+-      queued?;
++      queued.context(not_started(None))?;
+       println!("started Discord (pid {})", info.process_id);
+       Ok(started)
+    }
+@@ -1639,10 +1718,25 @@ mod windows {
+       } else if !launcher.is_file() {
+          fs::copy(&exe, launcher).with_context(failed)?;
+       }
+-      let _ = crate::shortcuts::sync(launcher, home, true);
++      forgive(home);
++      if let Err(err) = crate::shortcuts::sync(launcher, home, true) {
++         log(home, &format!("could not make every shortcut: {}", describe(&err)));
++      }
+       Ok(mark)
+    }
+ 
++   fn forgive(home: &Path) {
++      let path = home.join(COMPAT);
++      if path.is_file() {
++         let mut cache = CompatCache::load(&path);
++         cache.forgive();
++         save_compat(home, &cache);
++      }
++      if LastStart::load(home).is_some_and(|last| last.stage == Stage::Failed) {
++         LastStart::forget(home);
++      }
++   }
++
+    const SETUP_WAIT: Duration = Duration::from_secs(20);
+ 
+    #[derive(Debug, PartialEq, Eq)]
+@@ -1829,7 +1923,13 @@ mod windows {
+    fn spawn(command: &mut Command, launcher: &Path) -> misstep::Result<Child> {
+       Ok(command
+          .spawn()
+-         .with_context(|| format!("Plumecord couldn't start {}.", launcher.display()))?)
++         .with_context(|| {
++            format!(
++               "Plumecord couldn't start {}.\n\nIf an antivirus blocked it, allow Plumecord and run \
++                the setup again.",
++               launcher.display()
++            )
++         })?)
+    }
+ 
+    fn relaunch(launcher: &Path, mark: Option<&str>) -> misstep::Result<()> {
+@@ -1857,7 +1957,8 @@ mod windows {
+       log(home, &format!("the install needs repair: {err}"));
+       misstep::Report::msg(err.to_string()).context(format!(
+          "An update of Plumecord in {} was interrupted and could not be undone, so Discord \
+-          wasn't started.\n\nUninstall Plumecord in Windows Settings, then run its setup again.",
++          wasn't started.\n\nRestart your PC and open Plumecord again. If that doesn't help, \
++          uninstall Plumecord in Windows Settings and run its setup again.",
+          home.display()
+       ))
+    }
+@@ -1884,7 +1985,12 @@ mod windows {
+       let began = Instant::now();
+       let state = crate::update::load_state(&home.join(STATE)).map_err(Failure::Check)?;
+       let mut nothing_there = false;
+-      let outcome = crate::update::update(home, &state, limit, &mut |name, cap, each| {
++      let take = if home.join(LOADER).is_file() {
++         crate::update::update
++      } else {
++         crate::update::restore
++      };
++      let outcome = take(home, &state, limit, &mut |name, cap, each| {
+          let left = if limit < CHECK_TIMEOUT {
+             each.min(limit.saturating_sub(began.elapsed()))
+          } else {
+@@ -2330,11 +2436,13 @@ mod windows {
+       }
+    }
+ 
+-   fn same_file(a: &Path, b: &Path) -> bool {
+-      a.canonicalize()
+-         .ok()
+-         .zip(b.canonicalize().ok())
+-         .is_some_and(|(a, b)| a == b)
++   pub fn same_file(a: &Path, b: &Path) -> bool {
++      crate::shortcuts::same(a, b)
++         || a
++            .canonicalize()
++            .ok()
++            .zip(b.canonicalize().ok())
++            .is_some_and(|(a, b)| a == b)
+    }
+ 
+    const UNINSTALL: &str = "Uninstall Plumecord?";
+@@ -2398,18 +2506,23 @@ mod windows {
+    fn uninstall(local: &Path, home: &Path) -> misstep::Result<()> {
+       let launcher = home.join(LAUNCHER);
+       let exe = env::current_exe()?;
++      let mut aside = None;
+       if same_file(&exe, &launcher) {
+          let copy = env::temp_dir().join(format!("plumecord-uninstall-{}.exe", std::process::id()));
+-         fs::copy(&exe, &copy)
+-            .and_then(|_| {
+-               Command::new(&copy)
+-                  .arg("--wait-pid")
+-                  .arg(std::process::id().to_string())
+-                  .arg(UNINSTALL_ARG)
+-                  .spawn()
+-            })
+-            .context("Plumecord couldn't start its uninstall.")?;
+-         return Ok(());
++         let started = fs::copy(&exe, &copy).and_then(|_| {
++            Command::new(&copy)
++               .arg("--wait-pid")
++               .arg(std::process::id().to_string())
++               .arg(UNINSTALL_ARG)
++               .spawn()
++         });
++         match started {
++            Ok(_) => return Ok(()),
++            Err(err) => {
++               log(home, &format!("uninstalling without a copy, which did not start: {err}"));
++               aside = Some(copy);
++            },
++         }
+       }
+       let build = pick(local, home, saved_root(home).as_deref()).map(|install| install.exe);
+       let links_to = build.clone().or_else(|| {
+@@ -2453,7 +2566,9 @@ mod windows {
+          }
+       }
+       crate::helper::stop();
+-      let downloading = running(&launcher);
++      let (own, downloading): (Vec<_>, Vec<_>) =
++         running(&launcher).into_iter().partition(|&(_, pid)| pid == std::process::id());
++      close(own, false);
+       for &(process, _) in &downloading {
+          // SAFETY: opened with TERMINATE by `running`.
+          unsafe { TerminateProcess(process, 0) };
+@@ -2462,6 +2577,9 @@ mod windows {
+       let pin = crate::shortcuts::pinned(home);
+       let _ = crate::shortcuts::remove(&launcher, home);
+       let _ = startup::uninstall(&Hkcu, &launcher, home, links_to.as_deref());
++      if let Some(aside) = aside {
++         let _ = fs::rename(&launcher, aside);
++      }
+       let mut left = Vec::new();
+       for dir in data
+          .into_iter()
+@@ -3006,6 +3124,23 @@ mod windows {
+          std::fs::remove_dir_all(home).unwrap();
+       }
+ 
++      #[test]
++      fn a_loader_an_antivirus_took_comes_back_from_the_same_release() {
++         use crate::update::tests::LOADER;
++
++         let home = installed_home("loader-gone");
++         let url = release(Duration::ZERO, LOADER);
++         let loader = home.join(super::LOADER);
++         let serial = || crate::update::load_state(&home.join(super::STATE)).unwrap().serial;
++         prepared(&home, &url, super::CHECK_TIMEOUT);
++         let installed = serial();
++         std::fs::remove_file(&loader).unwrap();
++         prepared(&home, &url, super::CHECK_TIMEOUT);
++         assert_eq!(std::fs::read(&loader).unwrap(), LOADER);
++         assert_eq!(serial(), installed);
++         std::fs::remove_dir_all(home).unwrap();
++      }
++
+       #[test]
+       fn an_install_that_is_not_complete_checks_before_the_start() {
+          use super::UpdateOutcome;
+diff --git a/crates/inject/src/shortcuts.rs b/crates/inject/src/shortcuts.rs
+index f6fad67bf..87c8c9524 100644
+--- a/crates/inject/src/shortcuts.rs
++++ b/crates/inject/src/shortcuts.rs
+@@ -28,9 +28,12 @@ use plumecord_discovery::startup::{
+    saved_shortcut_name,
+ };
+ 
+-use crate::appid::{
+-   self,
+-   Guid,
++use crate::{
++   appid::{
++      self,
++      Guid,
++   },
++   update::LAUNCHER,
+ };
+ 
+ const FOLDER_PROGRAMS: Guid = Guid::new(0xA77F_5D77_2E2B_44C3_A6A2_ABA6_0105_4A51);
+@@ -240,11 +243,15 @@ fn ours(shortcut: &Path, launcher: &Path) -> bool {
+    read(shortcut).is_some_and(|(target, ..)| same(&target, launcher))
+ }
+ 
+-fn folders() -> misstep::Result<[PathBuf; 2]> {
+-   Ok([
+-      known_folder(&FOLDER_PROGRAMS)?,
+-      known_folder(&FOLDER_DESKTOP)?,
+-   ])
++fn folders() -> Vec<PathBuf> {
++   [FOLDER_PROGRAMS, FOLDER_DESKTOP]
++      .iter()
++      .filter_map(|id| known_folder(id).ok())
++      .collect()
++}
++
++fn left_behind(target: &Path) -> bool {
++   target.file_name().is_some_and(|name| name.eq_ignore_ascii_case(LAUNCHER)) && !target.exists()
+ }
+ 
+ pub enum Renamed {
+@@ -255,27 +262,34 @@ pub enum Renamed {
+ pub fn sync(launcher: &Path, home: &Path, add_missing: bool) -> misstep::Result<()> {
+    init_com()?;
+    let name = link_file(&saved_shortcut_name(home));
+-   for folder in folders()? {
+-      let lnk = folder.join(&name);
+-      let write = if lnk.exists() {
+-         read(&lnk).is_some_and(|(target, icon, index)| {
+-            same(&target, launcher) && !(same(&icon, launcher) && index == 0)
+-         })
+-      } else {
+-         add_missing
+-      };
+-      if write {
+-         create(&lnk, launcher)?;
+-      }
++   let mut result = Ok(());
++   for folder in folders() {
++      let synced = sync_link(&folder.join(&name), launcher, add_missing);
++      result = result.and(synced);
+    }
+-   Ok(())
++   result
++}
++
++fn sync_link(lnk: &Path, launcher: &Path, add_missing: bool) -> misstep::Result<()> {
++   let write = if lnk.exists() {
++      read(lnk).is_some_and(|(target, icon, index)| {
++         if same(&target, launcher) {
++            !(same(&icon, launcher) && index == 0)
++         } else {
++            add_missing && left_behind(&target)
++         }
++      })
++   } else {
++      add_missing
++   };
++   if write { create(lnk, launcher) } else { Ok(()) }
+ }
+ 
+ pub fn rename(launcher: &Path, home: &Path, name: &str) -> misstep::Result<Renamed> {
+    init_com()?;
+    let old = link_file(&saved_shortcut_name(home));
+    let new = link_file(name);
+-   let folders = folders()?;
++   let folders = folders();
+    if !old.eq_ignore_ascii_case(&new) {
+       for folder in &folders {
+          let lnk = folder.join(&new);
+@@ -310,7 +324,7 @@ pub fn remove(launcher: &Path, home: &Path) -> misstep::Result<()> {
+       link_file(&saved_shortcut_name(home)),
+       link_file(DEFAULT_SHORTCUT),
+    ];
+-   for folder in folders()? {
++   for folder in folders() {
+       for name in &names {
+          let lnk = folder.join(name);
+          if lnk.exists() && ours(&lnk, launcher) {
+diff --git a/crates/inject/src/start.rs b/crates/inject/src/start.rs
+index 087117e22..03ca25a7c 100644
+--- a/crates/inject/src/start.rs
++++ b/crates/inject/src/start.rs
+@@ -39,6 +39,7 @@ const SM_SHUTTINGDOWN: i32 = 0x2000;
+ const WAIT_TIMEOUT: u32 = 258;
+ const INFINITE: u32 = u32::MAX;
+ const LOADS_WITHIN: Duration = Duration::from_secs(10);
++const LOOKS: Duration = Duration::from_secs(5);
+ const GIVE_UP: Duration = Duration::from_mins(10);
+ 
+ #[link(name = "kernel32")]
+@@ -211,14 +212,28 @@ fn millis(left: Duration) -> u32 {
+    u32::try_from(left.as_millis()).unwrap_or(INFINITE - 1)
+ }
+ 
+-pub fn watch(home: &Path, start: LastStart, process: Handle, hooked: Handle, limits: Limits) -> Stage {
++pub fn kept_out(pid: u32, late: bool) -> bool {
++   (late || crate::helper::has_window(pid)) && !has_module(pid, OsStr::new(LOADER))
++}
++
++pub fn watch(
++   home: &Path,
++   start: LastStart,
++   process: Handle,
++   hooked: Handle,
++   limits: Limits,
++   kept_out: impl Fn(u32, bool) -> bool,
++) -> Stage {
+    let began = Instant::now();
+    let mut start = start;
+    let mut settles = limits.steady;
+    let objects = [hooked, process];
+    loop {
+       let (waiting, wait) = match start.stage {
+-         Stage::Starting => (&objects[..], millis(limits.hung.saturating_sub(began.elapsed()))),
++         Stage::Starting => {
++            let left = limits.hung.saturating_sub(began.elapsed());
++            (&objects[..], millis(left.min(LOOKS)))
++         },
+          Stage::Failed => (&objects[..], INFINITE),
+          Stage::Hooked => (&objects[1..], millis(settles.saturating_sub(began.elapsed()))),
+          stage => return stage,
+@@ -249,7 +264,16 @@ pub fn watch(home: &Path, start: LastStart, process: Handle, hooked: Handle, lim
+             }
+          },
+          (WAIT_TIMEOUT, _, Stage::Hooked) => Event::Steady,
+-         (WAIT_TIMEOUT, ..) => Event::Overdue,
++         (WAIT_TIMEOUT, _, Stage::Starting) => {
++            let late = age >= limits.hung;
++            if kept_out(start.pid, late) {
++               Event::KeptOut
++            } else if late {
++               Event::Overdue
++            } else {
++               continue;
++            }
++         },
+          _ => return start.stage,
+       };
+       let next = start.after(event, age, limits);
+@@ -331,6 +355,7 @@ mod tests {
+             self.child.as_raw_handle(),
+             self.hooked(),
+             limits,
++            |_, _| false,
+          );
+          assert_eq!(LastStart::load(&self.home).unwrap().stage, stage);
+          stage
+diff --git a/crates/inject/src/update.rs b/crates/inject/src/update.rs
+index c13387e84..bfef53cc2 100644
+--- a/crates/inject/src/update.rs
++++ b/crates/inject/src/update.rs
+@@ -220,6 +220,15 @@ pub fn update(
+    apply(home, state, false, limit, fetch)
+ }
+ 
++pub fn restore(
++   home: &Path,
++   state: &InstallState,
++   limit: Duration,
++   fetch: Fetch<'_>,
++) -> Result<Outcome, Failure> {
++   apply(home, state, true, limit, fetch)
++}
++
+ fn fetch_all(
+    admitted: &Admitted,
+    limit: Duration,

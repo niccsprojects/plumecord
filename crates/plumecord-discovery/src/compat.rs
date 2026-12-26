@@ -154,6 +154,17 @@ impl CompatCache {
         }
     }
 
+    pub fn forgive(&mut self) {
+        for entry in [&mut self.stable, &mut self.ptb, &mut self.canary]
+            .into_iter()
+            .flatten()
+        {
+            entry.strikes = 0;
+            entry.quarantined = false;
+            entry.notified = false;
+        }
+    }
+
     const fn slot(&mut self, channel: DiscordChannel) -> &mut Option<ChannelEntry> {
         match channel {
             DiscordChannel::Stable => &mut self.stable,
@@ -243,7 +254,7 @@ fn judge(boot: &Boot<'_>, stamp: &BuildStamp) -> Judged {
         Some(Stage::Failed) => judged(true, false, false),
         Some(Stage::Quit) => judged(false, true, false),
         Some(Stage::Steady) => judged(false, true, unasked),
-        Some(Stage::Starting | Stage::EndedEarly) => judged(false, false, unasked),
+        Some(Stage::Starting | Stage::EndedEarly | Stage::KeptOut) => judged(false, false, unasked),
         Some(Stage::Dropped) => judged(tried, !tried, false),
         Some(Stage::Hooked) if last.is_some_and(|last| last.logon != boot.logon) => {
             judged(false, !tried, false)
@@ -324,20 +335,20 @@ pub fn notice(reason: Reason, version: &Version, supported: &[Version]) -> Strin
             if !supported.is_empty() && supported.iter().all(|build| build > version) =>
         {
             format!(
-                "Discord {version} is too old for this Plumecord, so it starts without Plumecord for now. Open Plumecord again once Discord has updated itself."
+                "Discord {version} is too old for this Plumecord, so it starts without Plumecord for now. Open Discord again once it has updated itself."
             )
         }
         Reason::Unsupported => format!(
-            "Plumecord does not support Discord {version} yet, so Discord starts without it for now. You don't have to do anything. Keep opening Discord with the Plumecord icon, it looks for an update each time and comes back once there is one."
+            "Plumecord does not support Discord {version} yet, so Discord starts without it for now. You don't have to do anything. Plumecord looks for an update by itself and comes back once there is one."
         ),
         Reason::Unfinished => format!(
             "Plumecord could not finish checking Discord {version}, so Discord starts without Plumecord this time. Start Discord again and Plumecord checks it once more."
         ),
         Reason::Quarantined => format!(
-            "Discord {version} did not start cleanly with Plumecord twice. Discord starts without Plumecord until either one updates."
+            "Discord {version} did not start cleanly with Plumecord twice. Discord starts without Plumecord until either one updates. To try it again now, run the Plumecord setup again."
         ),
         Reason::BootGuard => format!(
-            "Discord {version} did not finish its last start, so it runs without Plumecord this time. To use Plumecord again, close Discord and open Plumecord."
+            "Discord {version} did not finish its last start, so it runs without Plumecord this time. To use Plumecord again, close Discord and open it again."
         ),
         Reason::Asked => String::new(),
     }

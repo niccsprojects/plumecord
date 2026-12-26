@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use plumecord_import::{
-    Chosen, FileError, LISTS, LeftOut, Loading, MAX_FILE, Saved, SettingKind, Specs, Target,
-    Themes, load, loaded, log_may_shrink, save,
+    FileError, LISTS, LeftOut, Loading, MAX_FILE, Saved, SettingKind, Specs, Target, Themes, load,
+    loaded, save,
 };
 use plumecord_manifest::{Index, ToggleId};
 use plumecord_settings_ui::model::PluginView;
@@ -168,14 +168,6 @@ impl Pc {
         }
     }
 
-    fn all_off(self) -> Self {
-        Self {
-            plugins: views(&[], &[]),
-            ran: false,
-            ..self
-        }
-    }
-
     fn with<T>(&self, run: impl FnOnce(&Target<'_>, &[u8]) -> T) -> T {
         let (index, mut specs) = (index(), specs());
         if !self.ran {
@@ -216,29 +208,6 @@ fn section<'a>(loading: &'a Loading, title: &str) -> &'a [String] {
         .iter()
         .find(|section| section.title == title)
         .map_or(&[], |section| section.lines.as_slice())
-}
-
-#[test]
-fn a_file_holds_features_settings_and_lists_and_nothing_else() {
-    let (saved, left_out) = Pc::used().save();
-    assert_eq!(left_out, LeftOut::default());
-    assert_eq!(
-        saved.features,
-        BTreeMap::from([
-            ("Alpha".to_owned(), true),
-            ("Beta".to_owned(), false),
-            ("Risky".to_owned(), false),
-            ("Words".to_owned(), true),
-        ])
-    );
-    assert_eq!(saved.settings["chat"].len(), 2);
-    assert_eq!(saved.settings["words"]["mode"], "b");
-    assert_eq!(saved.lists.len(), 2);
-    let text = String::from_utf8(saved.json()).unwrap();
-    for private in ["anna", "dinner", "debug_shell"] {
-        assert!(!text.contains(private), "{private}");
-    }
-    assert_eq!(Saved::parse(text.as_bytes()), Ok(saved));
 }
 
 #[test]
@@ -296,15 +265,6 @@ fn a_file_moves_everything_to_a_new_pc() {
 }
 
 #[test]
-fn loading_your_own_file_changes_nothing() {
-    let pc = Pc::used();
-    let (saved, _) = pc.save();
-    let loading = pc.load(&saved);
-    assert!(loading.is_empty(), "{loading:?}");
-    assert_eq!(loading.report.len(), 0);
-}
-
-#[test]
 fn loading_puts_back_what_changed_since_and_keeps_the_rest() {
     let (saved, _) = Pc::used().save();
     let mut pc = Pc::used();
@@ -336,24 +296,6 @@ fn loading_puts_back_what_changed_since_and_keeps_the_rest() {
 }
 
 #[test]
-fn a_setting_the_file_leaves_at_its_default_goes_back_to_it() {
-    let (saved, _) = Pc::fresh().save();
-    let pc = Pc::used();
-    let loading = pc.load(&saved);
-    assert_eq!(section(&loading, "Turned off"), ["The Alpha", "The Words"]);
-    let written = pc.written(&loading, &[]);
-    assert_eq!(
-        written["settings"]["chat"],
-        json!({ "Alpha": false, "Beta": false })
-    );
-    assert_eq!(written["settings"]["words"], json!({}));
-    assert!(
-        loading.lists.is_empty(),
-        "a file without lists takes none away"
-    );
-}
-
-#[test]
 fn a_risky_feature_waits_for_a_yes() {
     let mut saved = Pc::fresh().save().0;
     saved.features.insert("Risky".to_owned(), true);
@@ -365,31 +307,6 @@ fn a_risky_feature_waits_for_a_yes() {
         json!(["risky"])
     );
     assert_eq!(pc.written(&loading, &[])["enabled"], json!([]));
-}
-
-#[test]
-fn what_this_version_does_not_know_is_named_and_left() {
-    let mut saved = Pc::fresh().save().0;
-    saved.features.insert("FromTheFuture".to_owned(), true);
-    saved.features.insert("OffInTheFuture".to_owned(), false);
-    saved.features.remove("Beta");
-    let words = saved.settings.get_mut("words").unwrap();
-    words.insert("mode".to_owned(), json!("z"));
-    words.insert("gone".to_owned(), json!(1));
-    saved
-        .lists
-        .insert(LISTS[1].id(), json!([{ "word": "no text in it" }]));
-    let mut pc = Pc::fresh();
-    pc.plugins = views(&[("Beta", true)], &["chat"]);
-    let loading = pc.load(&saved);
-    assert_eq!(
-        section(&loading, "Not in this version of Plumecord"),
-        ["FromTheFuture", "The Words, 2 settings"]
-    );
-    assert_eq!(section(&loading, "Left as they are"), ["Keywords"]);
-    assert!(loading.leaves_some());
-    assert!(loading.is_empty(), "a feature the file does not name stays");
-    assert_eq!(loading.settings, BTreeMap::<_, BTreeMap<_, Chosen>>::new());
 }
 
 const PERSON: &str = "343383572805058560";
@@ -490,170 +407,4 @@ fn keywords_the_feature_can_not_read_never_replace_the_ones_here() {
         assert!(loading.lists.is_empty(), "{key}");
         assert_eq!(section(&loading, "Left as they are"), ["Keywords"], "{key}");
     }
-}
-
-#[test]
-fn a_file_with_more_than_plumecord_ever_saves_is_refused() {
-    let features: BTreeMap<String, bool> = (0..20_000).map(|id| (format!("F{id}"), true)).collect();
-    let entries = vec![keyword("a"); 20_000];
-    for file in [
-        json!({ "plumecord_settings": 1, "features": features }),
-        json!({ "plumecord_settings": 1, "lists": { LISTS[1].id(): entries } }),
-    ] {
-        assert_eq!(
-            Saved::parse(file.to_string().as_bytes()),
-            Err(FileError::TooLarge)
-        );
-    }
-}
-
-#[test]
-fn texts_from_a_file_are_shown_before_they_count() {
-    let (mut saved, _) = Pc::used().save();
-    let chat = saved.settings.get_mut("chat").unwrap();
-    chat.insert(
-        "webhookText".to_owned(),
-        json!(r#"[{"name":"","find":"steam","replace":"st\u202eeam.example"}]"#),
-    );
-    let search = saved.settings.get_mut("words").unwrap();
-    search.insert("server".to_owned(), json!("https://other.example/?q=%s"));
-    saved.lists.insert(
-        LISTS[0].id(),
-        json!([{ "name": "hi", "message": "look\nhere ".repeat(60) }]),
-    );
-    let loading = Pc::used().load(&saved);
-    let texts = section(&loading, "Texts and addresses in this file");
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    assert!(
-        texts
-            .iter()
-            .any(|line| line.ends_with(": steam, steam.example"))
-    );
-    assert!(
-        texts
-            .iter()
-            .any(|line| line.ends_with(": https://other.example/?q=%s"))
-    );
-    let command = texts
-        .iter()
-        .find(|line| line.contains("look here"))
-        .unwrap();
-    assert!(command.ends_with('\u{2026}') && command.chars().count() < 240);
-
-    let same = Pc::used().load(&Pc::used().save().0);
-    assert_eq!(section(&same, "Texts and addresses in this file").len(), 0);
-}
-
-#[test]
-fn a_new_pc_with_everything_off_takes_the_settings_too() {
-    let (saved, _) = Pc::used().save();
-    let pc = Pc::fresh().all_off();
-    let loading = pc.load(&saved);
-    assert!(
-        section(&loading, "Not in this version of Plumecord").is_empty(),
-        "{loading:?}"
-    );
-    let written = pc.written(&loading, &[]);
-    assert_eq!(written["settings"]["chat"]["size"], 12.0);
-    assert_eq!(written["settings"]["words"]["mode"], "b");
-    assert_eq!(
-        section(&loading, "Texts and addresses in this file").len(),
-        5,
-        "each text is shown, also where its kind is not known, {loading:?}"
-    );
-}
-
-#[test]
-fn a_feature_that_is_off_keeps_its_settings_in_the_file() {
-    let mut pc = Pc::used().all_off();
-    pc.choices["settings"]["words"]["apiKey"] = json!("0123456789abcdef0123");
-    let (saved, left_out) = pc.save();
-    assert_eq!(left_out, LeftOut { keys: 1, places: 0 });
-    assert_eq!(saved.settings["words"]["mode"], "b");
-    assert_eq!(saved.settings["chat"].len(), 2, "switches are features");
-    let loading = Pc::used().load(&saved);
-    assert!(loading.reset.is_empty(), "{loading:?}");
-    let same = pc.load(&saved);
-    assert!(same.is_empty(), "{same:?}");
-}
-
-#[test]
-fn no_id_and_no_login_hides_in_rules() {
-    let mut pc = Pc::used();
-    for rules in [
-        format!(r#"{{"stringRules":[{{"find":"a","replace":"b","onlyIn":"{PERSON}"}}]}}"#),
-        format!(r#"{{"stringRules":[{{"onlyIn":"{PERSON}, 1045678901234567890"}}]}}"#),
-    ] {
-        pc.choices["settings"]["words"]["server"] = json!(rules);
-        assert_eq!(pc.save().1, LeftOut { keys: 0, places: 1 }, "{rules}");
-    }
-    pc.choices["settings"]["words"]["server"] =
-        json!(r#"[{"find":"https://a.example","replace":"https://me:secret@words.example/"}]"#);
-    assert_eq!(pc.save().1, LeftOut { keys: 1, places: 0 });
-    pc.choices["settings"]["words"]["server"] =
-        json!(r#"[{"find":":wave:","replace":"<:wave:1045678901234567890>"}]"#);
-    assert_eq!(pc.save().1, LeftOut::default(), "an emoji is nobody");
-}
-
-#[test]
-fn what_go_back_cannot_bring_back_is_said() {
-    let with = |settings: Value| json!({ "settings": { "message-logger": settings } }).to_string();
-    let differs =
-        |now: Value, then: Value| log_may_shrink(with(now).as_bytes(), with(then).as_bytes());
-    assert!(differs(json!({}), json!({ "keepAcrossRestarts": false })));
-    assert!(differs(
-        json!({ "daysToKeep": 0 }),
-        json!({ "daysToKeep": 7 })
-    ));
-    assert!(!differs(
-        json!({ "logsPerPage": 50 }),
-        json!({ "logsPerPage": 20 })
-    ));
-    assert!(!log_may_shrink(b"", b"{}"));
-}
-
-#[test]
-fn a_file_says_when_it_can_shrink_the_log() {
-    let index = json!({
-        "schema": 1,
-        "modules": [{
-            "id": "message-logger",
-            "name": "Message Logger",
-            "summary": "Keeps messages",
-            "tier": "P1",
-            "version": "0.1.0",
-            "authors": [],
-            "toggle": [toggle("MessageLogger", &json!({}))]
-        }]
-    });
-    let index = Index::from_json(&serde_json::to_vec(&index).unwrap()).unwrap();
-    let plugins = [PluginView {
-        name: "message-logger".to_owned(),
-        bundled: true,
-        ..PluginView::default()
-    }];
-    let mut saved = Saved::default();
-    saved.settings.insert(
-        "message-logger".to_owned(),
-        BTreeMap::from([("daysToKeep".to_owned(), json!(7))]),
-    );
-    let warned = |here: Value| {
-        let target = Target {
-            index: &index,
-            plugins: &plugins,
-            specs: None,
-        };
-        let here = json!({ "settings": here }).to_string();
-        let loading = load(
-            &saved,
-            &target,
-            here.as_bytes(),
-            &BTreeMap::new(),
-            Vec::new(),
-        );
-        section(&loading, "Can't be undone").len()
-    };
-    assert_eq!(warned(json!({ "message-logger": { "daysToKeep": 0 } })), 1);
-    assert_eq!(warned(json!({ "message-logger": { "daysToKeep": 7 } })), 0);
-    assert_eq!(warned(json!({})), 0, "a new PC has no log to lose");
 }

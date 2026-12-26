@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write as _};
@@ -9,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use plumecord_discovery::DiscordChannel;
-use plumecord_update::pinned::{CI, REVOKED};
 use plumecord_update::{
     Channel, DISCORD_BUILDS, DiscordBuilds, FileEntry, Sha256Hex, TrustStore, asset_name,
     fetch_files, published_name, verify_file, verify_manifest,
@@ -21,12 +19,10 @@ use crate::compat::{self, MANIFEST, SIGNATURE};
 use crate::dist::{self, discord_builds};
 use crate::locators::compare::{self, CompareArgs};
 use crate::locators::{self, parse_rows};
-use crate::publish::{INSTALL, bundle, page, repo_name, run_gh, upload};
-use crate::runner::only_carries_pins;
-use crate::step;
-use crate::sunbird::{git, io_err, root};
+use crate::publish::{repo_name, run_gh};
+use crate::sunbird::{io_err, root};
 use crate::watch::{self, WatchArgs};
-use crate::{DistArgs, XtaskError, parse_discord_build};
+use crate::{XtaskError, parse_discord_build};
 
 pub const CHANNEL_URL: &str = "https://github.com/niccsprojects/plumecord/releases/latest/download";
 pub const CHANNELS: [DiscordChannel; 3] = [
@@ -44,8 +40,6 @@ const PACKAGE_TIME: Duration = Duration::from_mins(20);
 const SCAN_TIME: Duration = Duration::from_mins(20);
 pub(crate) const CHECK_TIME: Duration = Duration::from_mins(5);
 pub(crate) const NEWS: &str = "Works with the newest Discord version";
-const PLAN: &str = "plan.json";
-const REPORT: &str = "report.md";
 const BODY_CAP: usize = 60_000;
 
 #[derive(Debug, Subcommand)]
@@ -79,35 +73,20 @@ pub enum DiscordCmd {
     )]
     Watch(WatchArgs),
     #[command(
-        about = "Scan Discord's new builds and build a release when every critical locator passes"
+        about = "Look for Discord builds the published release does not list, and write a report for each one without an issue"
     )]
-    Stage(StageArgs),
-    #[command(about = "Publish the staged, signed release or open an issue for a blocked build")]
-    Publish(PublishArgs),
+    Look(LookArgs),
 }
 
 #[derive(Debug, Args)]
-pub struct StageArgs {
-    #[arg(long, value_delimiter = ',', value_parser = parse_channel, default_value = "stable")]
+pub struct LookArgs {
+    #[arg(long, value_delimiter = ',', value_parser = parse_channel, default_value = "stable,canary")]
     pub channel: Vec<DiscordChannel>,
-    #[arg(long, help = "Work directory, defaults to target/discord-pipeline")]
-    pub out: Option<PathBuf>,
-    #[arg(long, help = "Scan and decide only, build nothing")]
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct PublishArgs {
     #[arg(
         long,
-        help = "Work directory of the stage, defaults to target/discord-pipeline"
+        help = "Directory for the reports, cleared first. The first line of each is the title of its issue"
     )]
-    pub out: Option<PathBuf>,
-    #[arg(
-        long,
-        help = "Print what would be published or reported, change nothing"
-    )]
-    pub dry_run: bool,
+    pub out: PathBuf,
 }
 
 pub fn parse_channel(value: &str) -> Result<DiscordChannel, String> {
@@ -408,7 +387,6 @@ pub fn parse_check(output: &str, critical: &[String]) -> Scan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
-    Skip,
     Publish,
     Block,
 }
@@ -420,11 +398,6 @@ pub fn verdict(scan: &Scan) -> Verdict {
     } else {
         Verdict::Block
     }
-}
-
-#[must_use]
-pub fn overall(verdicts: impl IntoIterator<Item = Verdict>) -> Verdict {
-    verdicts.into_iter().max().unwrap_or(Verdict::Skip)
 }
 
 #[must_use]
@@ -610,11 +583,6 @@ pub(crate) fn run_bounded(
     Ok((status, String::from_utf8_lossy(&output).into_owned()))
 }
 
-fn absolute(path: Option<&Path>) -> Result<PathBuf, XtaskError> {
-    let path = path.map_or_else(|| root().join("target/discord-pipeline"), Path::to_path_buf);
-    std::path::absolute(&path).map_err(io_err(path.display().to_string()))
-}
-
 pub struct Sigscan {
     exe: PathBuf,
     critical: Vec<String>,
@@ -638,6 +606,19 @@ pub fn build_sigscan() -> Result<Sigscan, XtaskError> {
 }
 
 impl Sigscan {
+    pub fn built(exe: &Path) -> Result<Self, XtaskError> {
+        let critical = compare::told(exe, "critical")?;
+        Ok(Self {
+            exe: exe.to_path_buf(),
+            critical: critical.lines().map(str::to_owned).collect(),
+        })
+    }
+
+    #[must_use]
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+
     pub fn scan(&self, exe: &Path) -> Result<(Scan, String), XtaskError> {
         let log = exe.with_extension("check.txt");
         let (_, output) = run_bounded(
@@ -674,15 +655,6 @@ fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
-#[derive(Debug, Clone)]
-pub struct Checked {
-    pub latest: Latest,
-    pub verdict: Verdict,
-    pub scan: Option<Scan>,
-    pub raw: String,
-    pub refused: Option<String>,
-}
-
 #[must_use]
 pub fn section(
     heading: &str,
@@ -692,7 +664,6 @@ pub fn section(
 ) -> String {
     let mut out = String::new();
     let state = match verdict {
-        Verdict::Skip => "already supported",
         Verdict::Publish => "every critical locator passes",
         Verdict::Block => "blocked",
     };
@@ -729,69 +700,6 @@ pub fn section(
     out
 }
 
-impl Checked {
-    const fn new(latest: Latest, verdict: Verdict) -> Self {
-        Self {
-            latest,
-            verdict,
-            scan: None,
-            raw: String::new(),
-            refused: None,
-        }
-    }
-
-    #[must_use]
-    pub fn heading(&self) -> String {
-        format!(
-            "Discord {} {}",
-            self.latest.channel.name(),
-            self.latest.version
-        )
-    }
-
-    #[must_use]
-    pub fn section(&self) -> String {
-        section(
-            &self.heading(),
-            self.verdict,
-            self.scan.as_ref(),
-            self.refused.as_deref(),
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Issue {
-    pub title: String,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Plan {
-    pub action: Verdict,
-    pub tag: String,
-    pub dry_run: bool,
-    pub issues: Vec<Issue>,
-}
-
-#[must_use]
-pub fn issue(checked: &Checked) -> Issue {
-    let mut body = checked.section();
-    body.push_str(
-        "\nPublishing is blocked until every critical locator passes. Reproduce with `cargo xtask discord fetch` and `cargo xtask discord scan`.\n",
-    );
-    let room = BODY_CAP.saturating_sub(body.len() + 64);
-    let raw: String = checked.raw.chars().take(room).collect();
-    let _ = write!(
-        body,
-        "\n<details><summary>sigscan check</summary>\n\n```\n{raw}\n```\n</details>\n"
-    );
-    Issue {
-        title: format!("{} fails critical locators", checked.heading()),
-        body,
-    }
-}
-
 fn append_env_file(var: &str, text: &str) {
     if let Some(path) = std::env::var_os(var) {
         let _ = OpenOptions::new()
@@ -802,341 +710,131 @@ fn append_env_file(var: &str, text: &str) {
     }
 }
 
-pub fn stage(args: &StageArgs) -> Result<(), XtaskError> {
-    let out = absolute(args.out.as_deref())?;
-    fs::create_dir_all(&out).map_err(io_err(out.display().to_string()))?;
-    for stale in [PLAN, REPORT] {
-        let _ = fs::remove_file(out.join(stale));
-    }
-    let current = current_release(CHANNEL_URL)?;
-    println!(
-        "Published release {} (serial {}) supports {} Discord builds",
-        current.version,
-        current.serial,
-        entries(&current.builds).len()
-    );
-    let work = out.join("discord");
-    let _ = fs::remove_dir_all(&work);
-    let result = check_and_build(args, &out, &work, &current);
-    let _ = fs::remove_dir_all(&work);
-    let (checked, next) = result?;
-    let action = overall(checked.iter().map(|checked| checked.verdict));
-    let mut report = String::new();
-    if action == Verdict::Publish {
-        let _ = writeln!(
-            report,
-            "Plumecord {} (serial {}) adds support for new Discord builds.\n",
-            next.version, next.serial
-        );
-    }
-    for checked in &checked {
-        report.push_str(&checked.section());
-        report.push('\n');
-    }
-    let plan = Plan {
-        action,
-        tag: next.tag,
-        dry_run: args.dry_run,
-        issues: checked
-            .iter()
-            .filter(|checked| checked.verdict == Verdict::Block)
-            .map(issue)
-            .collect(),
-    };
-    let write = |name: &str, bytes: &[u8]| {
-        let path = out.join(name);
-        fs::write(&path, bytes).map_err(io_err(path.display().to_string()))
-    };
-    write(REPORT, report.as_bytes())?;
-    write(PLAN, &serde_json::to_vec_pretty(&plan)?)?;
-    append_env_file("GITHUB_STEP_SUMMARY", &report);
-    let action = serde_json::to_value(plan.action)?;
-    let action = action.as_str().unwrap_or("block");
-    append_env_file(
-        "GITHUB_OUTPUT",
-        &format!("action={action}\ntag={}\n", plan.tag),
-    );
-    print!("{report}");
-    println!("Decision: {action}, plan in {}", out.join(PLAN).display());
-    Ok(())
+#[must_use]
+pub fn title(latest: &Latest) -> String {
+    format!("Discord {} {}", latest.channel.name(), latest.version)
 }
 
 #[must_use]
-pub fn passed_unchanged() -> Scan {
-    Scan {
-        critical: vec![Row {
-            name: "published launcher check".to_owned(),
-            ok: true,
-            detail: "every critical locator passes with the published Plumecord, released without a rebuild".to_owned(),
-        }],
-        feature: Vec::new(),
-    }
-}
-
-fn try_compat(
-    args: &StageArgs,
-    out: &Path,
-    work: &Path,
-    fresh: &[(Latest, PathBuf)],
-) -> Result<Option<Next>, XtaskError> {
-    let dir = work.join("published");
-    download_release(CHANNEL_URL, &dir)?;
-    let published = compat::read_published(&dir, &TrustStore::pinned())?;
-    let builds: Vec<compat::Build> = fresh
-        .iter()
-        .map(|(latest, exe)| compat::Build {
-            channel: latest.channel,
-            version: latest.version.clone(),
-            exe: exe.clone(),
+pub fn reported(latest: &Latest, issues: &str) -> bool {
+    let (title, channel) = (title(latest), format!("Discord {} ", latest.channel.name()));
+    issues
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .any(|(state, seen)| {
+            seen == title
+                || latest.channel != DiscordChannel::Stable
+                    && state == "OPEN"
+                    && seen.starts_with(&channel)
         })
-        .collect();
-    let fresh = published.unlisted(&builds);
-    let tables = work.join(compat::TABLES);
-    dist::reset(&tables)?;
-    let mut sigscan = None;
-    let refused = compat::refusals(&published, &fresh, &mut |launcher, build| {
-        let misses = launcher_misses(launcher, &build.exe)?;
-        if misses.is_empty() && !args.dry_run {
-            compat::ship_located(&mut sigscan, &dir, &build.exe, &tables)?;
-        }
-        Ok(misses)
-    })?;
-    if !refused.is_empty() {
-        println!("The published Plumecord refuses a new build, so it is rebuilt from source");
-        return Ok(None);
-    }
-    let next = published.next(&fresh)?;
-    if !args.dry_run {
-        published.write(&next, &out.join("dist").join("release"), &tables)?;
-    }
-    Ok(Some(next))
 }
 
-fn launcher_misses(launcher: &Path, exe: &Path) -> Result<Vec<String>, XtaskError> {
-    compat::launcher_check(launcher, exe, &exe.with_extension("launcher.txt"))
-}
-
-type Fetched = (Vec<Checked>, Vec<(Latest, PathBuf)>);
-
-fn fetch_new(args: &StageArgs, work: &Path, current: &Current) -> Result<Fetched, XtaskError> {
-    let mut channels = args.channel.clone();
-    channels.sort_by_key(|channel| channel.name());
-    channels.dedup();
-    let mut supported = Vec::new();
-    let mut fresh = Vec::new();
-    for channel in channels {
-        let latest = latest(channel)?;
-        let build = format!("Discord {} {}", channel.name(), latest.version);
-        if listed(&current.builds, channel, &latest.version) {
-            println!("{build} is already supported");
-            supported.push(Checked::new(latest, Verdict::Skip));
-        } else {
-            println!("{build} is new, fetching it");
-            let exe = fetch(&latest, &work.join(channel.name()))?;
-            fresh.push((latest, exe));
-        }
-    }
-    Ok((supported, fresh))
-}
-
-fn check_and_build(
-    args: &StageArgs,
-    out: &Path,
-    work: &Path,
-    current: &Current,
-) -> Result<(Vec<Checked>, Next), XtaskError> {
-    let (mut checked, fresh) = fetch_new(args, work, current)?;
-    if fresh.is_empty() {
-        return Ok((checked, next_release(current, &[])?));
-    }
-    if let Some(next) = try_compat(args, out, work, &fresh)? {
-        checked.extend(fresh.into_iter().map(|(latest, _)| Checked {
-            scan: Some(passed_unchanged()),
-            ..Checked::new(latest, Verdict::Publish)
-        }));
-        return Ok((checked, next));
-    }
-    let sigscan = build_sigscan()?;
-    let mut exes = Vec::new();
-    for (latest, exe) in fresh {
-        let (scan, raw) = sigscan.scan(&exe)?;
-        let verdict = verdict(&scan);
-        checked.push(Checked {
-            scan: Some(scan),
-            raw,
-            ..Checked::new(latest, verdict)
-        });
-        exes.push(exe);
-    }
-    let added: Vec<(DiscordChannel, Version)> = checked
-        .iter()
-        .filter(|checked| checked.verdict == Verdict::Publish)
-        .map(|checked| (checked.latest.channel, checked.latest.version.clone()))
-        .collect();
-    let next = next_release(current, &added)?;
-    if args.dry_run || overall(checked.iter().map(|checked| checked.verdict)) != Verdict::Publish {
-        return Ok((checked, next));
-    }
-    let dist_out = out.join("dist");
-    dist::dist(
-        &DistArgs {
-            channel: current.channel,
-            version: next.version.clone(),
-            serial: next.serial,
-            downgrade_from: Vec::new(),
-            add_key: Vec::new(),
-            revoke_key: Vec::new(),
-            discord_build: entries(&next.builds),
-            discord_exe: exes.clone(),
-            out: Some(dist_out.clone()),
-        },
-        &TrustStore::pinned(),
-    )?;
-    let launcher = dist_out.join("files").join(compat::LAUNCHER);
-    let scanned = checked
-        .iter_mut()
-        .filter(|checked| checked.scan.is_some())
-        .zip(&exes);
-    for (checked, exe) in scanned {
-        if checked.verdict == Verdict::Publish {
-            block_when_refused(checked, &launcher, exe)?;
-        }
-    }
-    Ok((checked, next))
-}
-
-fn block_when_refused(
-    checked: &mut Checked,
-    launcher: &Path,
-    exe: &Path,
-) -> Result<(), XtaskError> {
-    let misses = launcher_misses(launcher, exe)?;
-    if !misses.is_empty() {
-        checked.verdict = Verdict::Block;
-        checked.refused = Some(format!(
-            "the built launcher refused it: {}",
-            misses.join(", ")
-        ));
-    }
-    Ok(())
-}
-
-fn gh<I, S>(args: I) -> Result<std::process::Output, XtaskError>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    Command::new("gh").args(args).output().map_err(io_err("gh"))
-}
-
-fn gh_ok(output: &std::process::Output, what: &str) -> Result<String, XtaskError> {
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+#[must_use]
+pub fn report(
+    latest: &Latest,
+    current: &Version,
+    scan: &Scan,
+    refused: &[String],
+    raw: &str,
+) -> String {
+    let channel = latest.channel.name();
+    let state = if refused.is_empty() {
+        format!(
+            "Plumecord {current} starts with it, but nobody has tried it yet. Features named below may be missing."
+        )
     } else {
-        Err(fail(format!(
-            "gh {what} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
-    }
+        format!(
+            "Plumecord {current} doesn't start with it ({}). Where Discord already has this version, it opens without Plumecord until the next release.",
+            cell(&refused.join(", "))
+        )
+    };
+    let mut out = format!(
+        "{title}\n\nDiscord published a new {channel} version. {state} Plumecord updates itself, so there's nothing you need to do.\n\n{}\nNext step for the maintainer is `cargo xtask discord watch --channel {channel} --release`.\n",
+        section(&title(latest), verdict(scan), Some(scan), None),
+        title = title(latest),
+    );
+    let room = BODY_CAP.saturating_sub(out.len() + 64);
+    let raw: String = raw.chars().take(room).collect();
+    let _ = write!(
+        out,
+        "\n<details><summary>All locators</summary>\n\n```\n{raw}\n```\n</details>\n"
+    );
+    out
 }
 
-fn open_issue(out: &Path, index: usize, issue: &Issue, dry_run: bool) -> Result<(), XtaskError> {
-    if dry_run {
-        println!(
-            "Would open the issue \"{}\" unless one is open",
-            issue.title
-        );
-        return Ok(());
-    }
-    let search = format!("\"{}\" in:title", issue.title);
-    let open = gh_ok(
-        &gh([
-            "issue",
-            "list",
-            "--state",
-            "open",
-            "--search",
-            &search,
-            "--json",
-            "title",
-            "--jq",
-            ".[].title",
-        ])?,
-        "issue list",
-    )?;
-    if open.lines().any(|title| title == issue.title) {
-        println!("The issue \"{}\" is already open", issue.title);
-        return Ok(());
-    }
-    let body = out.join(format!("issue-{index}.md"));
-    fs::write(&body, &issue.body).map_err(io_err(body.display().to_string()))?;
-    let mut args: Vec<&OsStr> = ["issue", "create", "--title", &issue.title, "--body-file"]
-        .into_iter()
-        .map(OsStr::new)
-        .collect();
-    args.push(body.as_os_str());
-    print!("{}", gh_ok(&gh(args)?, "issue create")?);
-    Ok(())
-}
-
-fn release(out: &Path, plan: &Plan, dry_run: bool) -> Result<(), XtaskError> {
-    let dist = out.join("dist");
-    if dry_run {
-        println!("Would publish {} from {}", plan.tag, dist.display());
-        return Ok(());
-    }
-    let root = root();
-    let script = fs::read(root.join(INSTALL)).map_err(io_err(INSTALL))?;
-    step::settle(
-        &dist,
-        step::CiKeys::pinned(),
-        &TrustStore::pinned(),
-        &mut published_file,
-    )?;
-    let bundle = bundle(&dist, &script, &TrustStore::pinned())?;
-    if !only_carries_pins(&bundle.manifest.keys, CI, REVOKED) {
-        return Err(fail(
-            "the staged manifest changes keys, the pipeline never publishes key changes",
-        ));
-    }
-    if bundle.tag != plan.tag {
-        return Err(fail(format!(
-            "the staged manifest is {}, the plan names {}",
-            bundle.tag, plan.tag
-        )));
-    }
-    let listed = dist.join("release").join(DISCORD_BUILDS);
-    let builds: DiscordBuilds =
-        serde_json::from_slice(&fs::read(&listed).map_err(io_err(listed.display().to_string()))?)?;
-    let commit = git(&root, &["rev-parse", "HEAD"])?;
-    let news = [NEWS.to_owned()];
-    fs::write(&bundle.page, page(&bundle, &builds, &commit, None, &news))
-        .map_err(io_err(bundle.page.display().to_string()))?;
-    upload(&bundle, Some(&commit), repo_name(), &mut run_gh)
-}
-
-pub fn publish(args: &PublishArgs) -> Result<(), XtaskError> {
-    let out = absolute(args.out.as_deref())?;
-    let path = out.join(PLAN);
-    let plan: Plan =
-        serde_json::from_slice(&fs::read(&path).map_err(io_err(path.display().to_string()))?)?;
-    if plan.dry_run && !args.dry_run {
-        return Err(fail(
-            "the plan comes from a dry run, stage again without --dry-run",
-        ));
-    }
-    match plan.action {
-        Verdict::Skip => {
-            println!("Every scanned Discord build is already supported, nothing to publish");
-            Ok(())
+fn look(args: &LookArgs) -> Result<(), XtaskError> {
+    let out = std::path::absolute(&args.out).map_err(io_err(args.out.display().to_string()))?;
+    dist::reset(&out)?;
+    let current = current_release(CHANNEL_URL)?;
+    let mut fresh = Vec::new();
+    for &channel in &args.channel {
+        let latest = latest(channel)?;
+        if listed(&current.builds, channel, &latest.version) {
+            println!("Plumecord {} lists {}", current.version, title(&latest));
+        } else {
+            fresh.push(latest);
         }
-        Verdict::Block => plan
-            .issues
-            .iter()
-            .enumerate()
-            .try_for_each(|(index, issue)| open_issue(&out, index, issue, args.dry_run)),
-        Verdict::Publish => release(&out, &plan, args.dry_run),
     }
+    if !fresh.is_empty() {
+        let issues = run_gh(
+            &[
+                "issue",
+                "list",
+                "-R",
+                repo_name(),
+                "--app",
+                "github-actions",
+                "--state",
+                "all",
+                "--limit",
+                "200",
+                "--json",
+                "state,title",
+                "--jq",
+                r#".[] | "\(.state) \(.title)""#,
+            ]
+            .map(str::to_owned),
+        )?;
+        fresh.retain(|latest| !reported(latest, &issues));
+    }
+    append_env_file("GITHUB_OUTPUT", &format!("found={}\n", !fresh.is_empty()));
+    if fresh.is_empty() {
+        println!("Nothing new to report");
+        return Ok(());
+    }
+    let work = std::path::absolute(root())
+        .map_err(io_err("repository root"))?
+        .join("target/discord-look");
+    dist::reset(&work)?;
+    let result = scan_new(&fresh, &current.version, &work, &out);
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+fn scan_new(
+    fresh: &[Latest],
+    current: &Version,
+    work: &Path,
+    out: &Path,
+) -> Result<(), XtaskError> {
+    let published = work.join("published");
+    download_release(CHANNEL_URL, &published)?;
+    let sigscan = build_sigscan()?;
+    for latest in fresh {
+        let name = latest.channel.name();
+        println!("{} is new", title(latest));
+        let exe = fetch(latest, &work.join(name))?;
+        let refused = compat::launcher_check(
+            &published.join(compat::LAUNCHER),
+            &exe,
+            &exe.with_extension("launcher.txt"),
+        )?;
+        let (scan, raw) = sigscan.scan(&exe)?;
+        let path = out.join(format!("{name}.md"));
+        fs::write(&path, report(latest, current, &scan, &refused, &raw))
+            .map_err(io_err(path.display().to_string()))?;
+    }
+    Ok(())
 }
 
 pub fn run(command: &DiscordCmd) -> Result<(), XtaskError> {
@@ -1168,8 +866,7 @@ pub fn run(command: &DiscordCmd) -> Result<(), XtaskError> {
         }
         DiscordCmd::Compare(args) => compare::run(args),
         DiscordCmd::Watch(args) => watch::run(args),
-        DiscordCmd::Stage(args) => stage(args),
-        DiscordCmd::Publish(args) => publish(args),
+        DiscordCmd::Look(args) => look(args),
     }
 }
 

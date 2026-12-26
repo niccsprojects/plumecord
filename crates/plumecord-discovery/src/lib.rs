@@ -11,6 +11,7 @@ pub mod helper;
 pub mod hold;
 pub mod old_app;
 pub mod startup;
+pub mod test_build;
 
 use semver::Version;
 

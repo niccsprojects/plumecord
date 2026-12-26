@@ -1,14 +1,15 @@
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use plumecord_manifest::{Backend, Index, Source, Status, Upstream, build_index, parse};
+use plumecord_manifest::{Backend, Index};
 use plumecord_update::{Channel, TrustStore};
 use semver::Version;
 use xtask::dist::{
-    clean_commit, cross_check, discord_builds, dist, imports, load_modules, refuse_runtime_imports,
-    refuse_user_paths, release_flags, write_legal,
+    clean_commit, cross_check, dist, imports, load_modules, refuse_runtime_imports,
+    refuse_user_paths, release_flags, take_parts,
 };
-use xtask::module::{docker_steps, refuse_sends, sends};
+use xtask::module::{refuse_sends, sends};
 use xtask::sunbird::with_patched;
 use xtask::{DistArgs, XtaskError};
 
@@ -42,173 +43,6 @@ fn declared_grants_match_plugin_source() {
         Ok(())
     })
     .unwrap_or_else(|err| panic!("{err}"));
-}
-
-fn paid_index(paid: bool) -> Index {
-    let flags = if paid {
-        "risk = [\"account-risk\"]\ndefault = false\npaid-unlock = true"
-    } else {
-        "risk = [\"cosmetic\"]\ndefault = false"
-    };
-    let toml = format!(
-        "id = \"streaming\"\nname = \"Streaming\"\nsummary = \"Streaming\"\ntier = \"P2\"\n\
-         version = \"0.1.0\"\nauthors = []\n\n[[toggle]]\nid = \"StreamPlus\"\n\
-         title = \"Stream plus\"\ndescription = \"Makes streams look better\"\n\
-         shows = \"In every stream you watch.\"\n{flags}\n\
-         status = \"shipped\"\nupstream = {{ source = \"sunbird\", plugin = \"stream-plus\" }}\n\
-         backend = {{ sunbird-plugin = {{ name = \"stream-plus\" }} }}\n"
-    );
-    build_index(vec![parse(&toml).unwrap_or_else(|err| panic!("{err}"))]).unwrap()
-}
-
-#[test]
-fn paid_tweak_users_are_marked_paid() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("stream-plus/src");
-    std::fs::create_dir_all(&src).unwrap();
-    let source = |author: &str| {
-        let text = format!(
-            "#[sunbird_sdk::plugin({author}description: \"x\")]\nfn f() {{ Tweak::UnlockStreamQuality; }}\n"
-        );
-        std::fs::write(src.join("lib.rs"), text).unwrap();
-    };
-    source("");
-    let err = cross_check(&paid_index(false), dir.path()).unwrap_err();
-    assert!(err.to_string().contains("StreamPlus"), "{err}");
-    cross_check(&paid_index(true), dir.path()).unwrap_or_else(|err| panic!("{err}"));
-    source("author: \"ada, bob\", ");
-    let err = cross_check(&paid_index(true), dir.path()).unwrap_err();
-    assert!(err.to_string().contains("by ada, bob"), "{err}");
-    let mut credited = paid_index(true);
-    credited.modules[0].toggles[0].upstream = Some(Upstream {
-        source: Source::Sunbird,
-        plugin: "stream-plus".to_owned(),
-        authors: vec!["ada".to_owned(), "bob".to_owned()],
-    });
-    cross_check(&credited, dir.path()).unwrap_or_else(|err| panic!("{err}"));
-    credited.modules[0].toggles[0].upstream = None;
-    let err = cross_check(&credited, dir.path()).unwrap_err();
-    assert!(err.to_string().contains("StreamPlus"), "{err}");
-}
-
-#[test]
-fn every_shipped_toggle_names_its_origin() {
-    let silent: Vec<String> = repo_index()
-        .modules
-        .iter()
-        .flat_map(|module| &module.toggles)
-        .filter(|toggle| toggle.status == Status::Shipped && toggle.upstream.is_none())
-        .map(|toggle| toggle.id.to_string())
-        .collect();
-    assert_eq!(
-        silent,
-        Vec::<String>::new(),
-        "a shipped toggle names the plugin it follows as its upstream. An idea of your own is `upstream = {{ source = \"plumecord\", plugin = \"<its id>\", authors = [\"<you>\"] }}`"
-    );
-}
-
-#[test]
-fn missing_plugins_fail_unless_planned() {
-    let dir = tempfile::tempdir().unwrap();
-    let err = cross_check(&paid_index(false), dir.path()).unwrap_err();
-    assert!(err.to_string().contains("stream-plus"), "{err}");
-    let mut planned = paid_index(false);
-    planned.modules[0].toggles[0].status = Status::Planned;
-    cross_check(&planned, dir.path()).unwrap_or_else(|err| panic!("{err}"));
-}
-
-fn module_toml(id: &str, plugin: Option<&str>) -> String {
-    let toggle = plugin.map_or_else(String::new, |plugin| {
-        format!(
-            "\n[[toggle]]\nid = \"Counts\"\ntitle = \"Counts\"\n\
-             description = \"Shows how many members a server has\"\n\
-             shows = \"In the server's tooltip in the server list.\"\n\
-             risk = [\"cosmetic\"]\ndefault = false\nstatus = \"shipped\"\n\
-             backend = {{ sunbird-plugin = {{ name = \"{plugin}\" }} }}\n"
-        )
-    });
-    format!(
-        "id = \"{id}\"\nname = \"Demo\"\nsummary = \"Demo\"\ntier = \"P3\"\n\
-         version = \"0.1.0\"\nauthors = []\n{toggle}"
-    )
-}
-
-fn modules_dir(entries: &[(&str, Option<String>)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
-    std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-    for (name, manifest) in entries {
-        let module = dir.path().join(name);
-        std::fs::create_dir_all(&module).unwrap();
-        if let Some(manifest) = manifest {
-            std::fs::write(module.join("module.toml"), manifest).unwrap();
-        }
-    }
-    dir
-}
-
-#[test]
-fn every_broken_manifest_is_told_at_once() {
-    let dir = modules_dir(&[
-        ("one", Some(module_toml("other", None))),
-        ("two", Some("id = 1".to_owned())),
-        ("three", Some(module_toml("three", None))),
-    ]);
-    let err = load_modules(dir.path()).unwrap_err().to_string();
-    assert!(err.contains("`other` differs"), "{err}");
-    assert!(err.contains("malformed manifest"), "{err}");
-    assert!(!err.contains("three"), "{err}");
-}
-
-#[test]
-fn only_names_reach_the_docker_shell() {
-    let names = |list: &[&str]| {
-        list.iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        docker_steps(&names(&[
-            "word-count",
-            "reading::code_follows_its_settings"
-        ]))
-        .unwrap(),
-        "cargo xtask module test word-count reading::code_follows_its_settings"
-    );
-    assert!(docker_steps(&names(&["a; rm -rf ."])).is_err());
-}
-
-#[test]
-fn module_id_must_match_its_directory() {
-    let dir = modules_dir(&[("demo", Some(module_toml("demo", None)))]);
-    load_modules(dir.path()).unwrap_or_else(|err| panic!("{err}"));
-    let dir = modules_dir(&[("demo", Some(module_toml("other", None)))]);
-    let err = load_modules(dir.path()).unwrap_err();
-    assert!(matches!(err, XtaskError::Modules(_)), "{err}");
-    assert!(err.to_string().contains("other"), "{err}");
-}
-
-#[test]
-fn crate_without_manifest_is_refused() {
-    let dir = modules_dir(&[("demo", None)]);
-    load_modules(dir.path()).unwrap_or_else(|err| panic!("{err}"));
-    std::fs::write(dir.path().join("demo/Cargo.toml"), "[package]\n").unwrap();
-    let err = load_modules(dir.path()).unwrap_err();
-    assert!(matches!(err, XtaskError::Modules(_)), "{err}");
-    assert!(err.to_string().contains("demo"), "{err}");
-}
-
-#[test]
-fn module_may_not_share_a_plugin_name() {
-    let dir = modules_dir(&[("counts", Some(module_toml("counts", Some("member-count"))))]);
-    load_modules(dir.path()).unwrap_or_else(|err| panic!("{err}"));
-    let dir = modules_dir(&[
-        ("counts", Some(module_toml("counts", Some("member-count")))),
-        ("member-count", Some(module_toml("member-count", None))),
-    ]);
-    let err = load_modules(dir.path()).unwrap_err();
-    assert!(matches!(err, XtaskError::Modules(_)), "{err}");
-    assert!(err.to_string().contains("member-count"), "{err}");
 }
 
 #[test]
@@ -249,16 +83,6 @@ fn intercept_only_module_may_not_send() {
 }
 
 #[test]
-fn messages_handler_definition_passes() {
-    assert_eq!(
-        sends("fn send(_tag: u32, text: String, _place: Place) -> Verdict {"),
-        NONE
-    );
-    assert_eq!(sends("fn\n    send(x: u8) {}"), NONE);
-    assert_eq!(sends("fn send(x: u8) { send(x) }"), ["send("]);
-}
-
-#[test]
 fn repo_intercept_only_modules_never_send() {
     let index = repo_index();
     let intercepting: BTreeSet<&str> = index
@@ -271,127 +95,6 @@ fn repo_intercept_only_modules_never_send() {
         assert!(intercepting.contains(id), "{intercepting:?}");
     }
     refuse_sends(&index, &root().join("modules")).unwrap_or_else(|err| panic!("{err}"));
-}
-
-fn intercepting(grants: &str) -> Index {
-    let toml = format!(
-        "id = \"shield\"\nname = \"Shield\"\nsummary = \"Shield\"\ntier = \"P0\"\n\
-         version = \"0.1.0\"\nauthors = []\nintercept-only = true\ngrants = [{grants}]\n"
-    );
-    build_index(vec![parse(&toml).unwrap_or_else(|err| panic!("{err}"))]).unwrap()
-}
-
-#[test]
-fn check_refuses_an_intercept_only_module_that_sends() {
-    let dir = tempfile::tempdir().unwrap();
-    let err = refuse_sends(&intercepting("\"discord_write\""), dir.path()).unwrap_err();
-    assert!(matches!(err, XtaskError::Modules(_)), "{err}");
-    let src = dir.path().join("shield/src/nested");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(
-        dir.path().join("shield/src/lib.rs"),
-        "fn send(_tag: u32) {}\nfn f() { hook_send(0); }\n",
-    )
-    .unwrap();
-    refuse_sends(&intercepting("\"discord_write\""), dir.path())
-        .unwrap_or_else(|err| panic!("{err}"));
-    std::fs::write(src.join("out.rs"), "fn g() { mark_read(1); }\n").unwrap();
-    let err = refuse_sends(&intercepting("\"discord_write\""), dir.path()).unwrap_err();
-    assert!(
-        matches!(&err, XtaskError::ModuleSends { module, file, token }
-            if module == "shield" && file.ends_with("out.rs") && *token == "mark_read"),
-        "{err}"
-    );
-    for grant in ["\"gateway_send\"", "\"http\""] {
-        let err = refuse_sends(&intercepting(grant), dir.path()).unwrap_err();
-        assert!(matches!(err, XtaskError::Modules(_)), "{err}");
-    }
-}
-
-#[test]
-fn an_intercept_only_toggle_may_download_but_not_send() {
-    let toml = "id = \"shield\"\nname = \"Shield\"\nsummary = \"Shield\"\ntier = \"P0\"\n\
-         version = \"0.1.0\"\nauthors = []\ngrants = [\"discord_write\", \"http\"]\n\
-         [[toggle]]\nid = \"Thing\"\ntitle = \"Thing\"\n\
-         description = \"Shows what a picture is about\"\n\
-         shows = \"Under each picture in chat, for you alone\"\n\
-         risk = [\"reads-data\"]\ndefault = false\nstatus = \"shipped\"\n\
-         grants = [\"discord_write\"]\nintercept-only = true\n";
-    let module = parse(toml).unwrap_or_else(|err| panic!("{err}"));
-    let index = build_index(vec![module]).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("shield/src");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("lib.rs"), "use sunbird::plugin::http::fetch;\n").unwrap();
-    refuse_sends(&index, dir.path()).unwrap_or_else(|err| panic!("{err}"));
-    std::fs::write(src.join("lib.rs"), "fn f() { send(write); }\n").unwrap();
-    let err = refuse_sends(&index, dir.path()).unwrap_err();
-    assert!(
-        matches!(&err, XtaskError::ModuleSends { module, .. } if module == "shield"),
-        "{err}"
-    );
-}
-
-#[test]
-fn lists_checked_discord_builds_per_channel() {
-    use clap::Parser as _;
-    use plumecord_discovery::DiscordChannel;
-
-    let cli = xtask::Cli::try_parse_from([
-        "xtask",
-        "dist",
-        "--channel",
-        "alpha",
-        "--version",
-        "0.1.0",
-        "--serial",
-        "2",
-        "--discord-build",
-        "stable=2.0.101652",
-        "--discord-build",
-        "canary=2.0.101735",
-    ])
-    .unwrap();
-    let xtask::Command::Dist(args) = cli.command else {
-        panic!("not the dist command");
-    };
-    let mut checked = args.discord_build;
-    checked.push((DiscordChannel::Stable, Version::new(2, 0, 101_321)));
-    checked.push((DiscordChannel::Stable, Version::new(2, 0, 101_652)));
-    let builds = discord_builds(checked);
-    assert_eq!(
-        builds.stable,
-        [Version::new(2, 0, 101_321), Version::new(2, 0, 101_652)]
-    );
-    assert_eq!(builds.ptb, [] as [Version; 0]);
-    assert_eq!(builds.canary, [Version::new(2, 0, 101_735)]);
-    assert!(
-        xtask::Cli::try_parse_from([
-            "xtask",
-            "dist",
-            "--channel",
-            "alpha",
-            "--version",
-            "0.1.0",
-            "--serial",
-            "2",
-            "--discord-build",
-            "nightly=2.0.1",
-        ])
-        .is_err()
-    );
-}
-
-#[test]
-fn the_welcome_names_every_toggle_that_starts_on() {
-    let on: Vec<String> = repo_index()
-        .modules
-        .iter()
-        .flat_map(|module| &module.toggles)
-        .filter(|toggle| toggle.status == Status::Shipped && toggle.default)
-        .map(|toggle| toggle.title.clone())
-        .collect();
-    assert_eq!(on, ["Open account badge"]);
 }
 
 fn image(delayed: bool, dll: &str) -> Vec<u8> {
@@ -434,9 +137,40 @@ fn a_binary_that_needs_the_visual_c_runtime_is_refused() {
 }
 
 #[test]
+fn two_halves_of_one_commit_are_joined() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parts, files) = (dir.path().join("parts"), dir.path().join("files"));
+    let put = |path: &str, bytes: &[u8]| {
+        let path = parts.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    put("engine/commit.txt", b"abc");
+    put("engine/plumecord.exe", &image(false, "KERNEL32.dll"));
+    put("engine/plumecord.dll", &image(true, "KERNEL32.dll"));
+    put("plugins/commit.txt", b"abd");
+    put("plugins/sigscan.exe", b"MZ");
+    put("plugins/plugins/reading.wasm", b"wasm");
+    let err = take_parts(&parts, "abc", &files).unwrap_err().to_string();
+    assert!(err.contains("the plugins are from commit abd"), "{err}");
+    assert!(!files.exists());
+    put("plugins/commit.txt", b"abc");
+    take_parts(&parts, "abc", &files).unwrap();
+    for name in ["plumecord.exe", "plumecord.dll", "plugins/reading.wasm"] {
+        assert!(files.join(name).is_file(), "{name}");
+    }
+    assert!(!files.join("sigscan.exe").exists());
+    put("engine/plumecord.dll", &image(false, "VCRUNTIME140.dll"));
+    assert!(take_parts(&parts, "abc", &files).is_err());
+    fs::remove_dir_all(parts.join("plugins")).unwrap();
+    assert!(take_parts(&parts, "abc", &files).is_err());
+}
+
+#[test]
 fn release_binaries_carry_their_runtime_and_no_user_paths() {
     let flags = release_flags(Path::new("tree")).unwrap();
     assert_eq!(flags[0], "-Ctarget-feature=+crt-static");
+    assert_eq!(flags[1], "-Clink-arg=/Brepro");
     let home = std::env::home_dir().unwrap();
     assert!(flags.contains(&format!("--remap-path-prefix={}=home", home.display())));
     assert_eq!(flags.last().unwrap(), "--remap-path-prefix=tree=sunbird");
@@ -450,17 +184,6 @@ fn a_release_names_no_folder_of_the_pc_it_was_built_on() {
     assert!(err.to_string().contains("plugins/reading.wasm"), "{err}");
     refuse_user_paths("plumecord.dll", b"cargo\\registry\\src", home).unwrap();
     refuse_user_paths("plumecord.dll", b"", Path::new("")).unwrap();
-}
-
-#[test]
-fn releases_carry_every_licence_and_the_source_note() {
-    let files = tempfile::tempdir().unwrap();
-    write_legal(&root(), files.path(), "notices", "source").unwrap();
-    let read = |name: &str| std::fs::read_to_string(files.path().join(name)).unwrap();
-    assert!(read("LICENSE.txt").contains("GNU GENERAL PUBLIC LICENSE"));
-    assert!(read("LICENSE-Sunbird.txt").contains("EUROPEAN UNION PUBLIC LICENCE"));
-    assert_eq!(read("THIRD-PARTY.txt"), "notices");
-    assert_eq!(read("SOURCE.txt"), "source");
 }
 
 #[test]

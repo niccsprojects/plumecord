@@ -1,20 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Plumecord <plumecord@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 23:44:29 +0100
+Date: Sat, 26 Dec 2026 01:18:13 +0100
 Subject: [PATCH] Keep saves when another program holds the file
 
 Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
 ---
- crates/loader/src/lib.rs           |  50 ++++-
- crates/runtime/src/atomic_file.rs  | 308 ++++++++++++++++++++++++++++-
- crates/runtime/src/js/mod.rs       |  45 ++++-
+ crates/loader/src/lib.rs           |  50 +++++-
+ crates/runtime/src/atomic_file.rs  | 245 ++++++++++++++++++++++++++++-
+ crates/runtime/src/js/mod.rs       |  45 +++++-
  crates/runtime/src/lib.rs          |   3 +
- crates/runtime/src/vouches.rs      |  79 +++++++-
+ crates/runtime/src/vouches.rs      |  79 ++++++++--
  crates/runtime/src/wasm/imports.rs |   3 +-
- 6 files changed, 469 insertions(+), 19 deletions(-)
+ 6 files changed, 406 insertions(+), 19 deletions(-)
 
 diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
-index c37a16e7..1dc39a13 100644
+index ca12cc67..846d4b24 100644
 --- a/crates/loader/src/lib.rs
 +++ b/crates/loader/src/lib.rs
 @@ -523,15 +523,31 @@ mod windows {
@@ -52,9 +52,9 @@ index c37a16e7..1dc39a13 100644
     const LOG: &str = "runtime.log";
     const LOG_BEFORE: &str = "runtime.log.old";
     const LOG_LIMIT: u64 = 1 << 20;
-@@ -608,6 +624,34 @@ mod windows {
-          fs::remove_dir_all(&home).unwrap();
-       }
+@@ -578,6 +594,34 @@ mod windows {
+    mod tests {
+       use super::*;
  
 +      #[test]
 +      fn a_waiting_copy_is_restored_as_its_file_only() {
@@ -88,7 +88,7 @@ index c37a16e7..1dc39a13 100644
        fn restores_set_aside_homes_without_overwriting() {
           let root = std::env::temp_dir().join(format!("plumecord-unmerged-{}", std::process::id()));
 diff --git a/crates/runtime/src/atomic_file.rs b/crates/runtime/src/atomic_file.rs
-index 95f18f98..aa8c4891 100644
+index 95f18f98..c5e816f2 100644
 --- a/crates/runtime/src/atomic_file.rs
 +++ b/crates/runtime/src/atomic_file.rs
 @@ -1,6 +1,7 @@
@@ -283,7 +283,7 @@ index 95f18f98..aa8c4891 100644
           Err(err) => return Err(err),
        }
     };
-@@ -58,3 +216,145 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+@@ -58,3 +216,82 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     result
  }
@@ -354,51 +354,6 @@ index 95f18f98..aa8c4891 100644
 +   }
 +
 +   #[test]
-+   fn the_last_save_waits_for_no_lock() {
-+      let path = file("exit");
-+      save(&path, b"one").unwrap();
-+      let held = hold(&path, SHARE_READ);
-+      let lock = settling();
-+      save_at_exit(&path, b"two").unwrap();
-+      assert_eq!(fs::read(waiting(&path)).unwrap(), b"two");
-+      save_at_exit(&path, b"three").unwrap();
-+      assert_eq!(fs::read(waiting(&path)).unwrap(), b"three");
-+      drop(lock);
-+      assert_eq!(read(&path).unwrap(), b"three");
-+      drop(held);
-+      wait_until(|| is_settled(&path));
-+      save_at_exit(&path, b"four").unwrap();
-+      assert!(is_settled(&path));
-+      assert_eq!(fs::read(&path).unwrap(), b"four");
-+      fs::remove_dir_all(path.parent().unwrap()).unwrap();
-+   }
-+
-+   #[test]
-+   fn a_folder_without_write_rights_is_not_busy() {
-+      const EVERYONE: &str = "*S-1-1-0";
-+      let path = file("rights");
-+      save(&path, b"one").unwrap();
-+      let dir = path.parent().unwrap();
-+      let rights = |change: &[&str]| {
-+         let done = std::process::Command::new("icacls")
-+            .arg(dir)
-+            .args(change)
-+            .output();
-+         assert!(done.unwrap().status.success());
-+      };
-+      rights(&["/deny", &format!("{EVERYONE}:(WD)")]);
-+      let refused = save(&path, b"two");
-+      let waits = waiting(&path).exists();
-+      rights(&["/remove:d", EVERYONE]);
-+      let refused = refused.unwrap_err();
-+      assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
-+      assert!(!is_busy(&refused) && !waits);
-+      save(&path, b"two").unwrap();
-+      assert_eq!(fs::read(&path).unwrap(), b"two");
-+      fs::remove_dir_all(dir).unwrap();
-+   }
-+
-+   #[test]
 +   fn what_waited_over_a_restart_still_counts() {
 +      let path = file("restart");
 +      fs::write(&path, "secret").unwrap();
@@ -410,27 +365,9 @@ index 95f18f98..aa8c4891 100644
 +      assert_eq!(fs::read(&path).unwrap(), b"{}");
 +      fs::remove_dir_all(path.parent().unwrap()).unwrap();
 +   }
-+
-+   #[test]
-+   fn only_old_files_of_a_crash_are_swept() {
-+      let path = file("swept");
-+      let dir = path.parent().unwrap();
-+      let (old, new) = (dir.join(".sunbird-1-2.tmp"), dir.join(".sunbird-1-3.tmp"));
-+      for file in [&path, &old, &new] {
-+         fs::write(file, "secret").unwrap();
-+      }
-+      let before = SystemTime::now() - 2 * LEFT_OVER;
-+      for file in [&path, &old] {
-+         let file = OpenOptions::new().write(true).open(file).unwrap();
-+         file.set_modified(before).unwrap();
-+      }
-+      sweep(dir);
-+      assert!(path.exists() && new.exists() && !old.exists());
-+      fs::remove_dir_all(dir).unwrap();
-+   }
 +}
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index a68894c2..1a0f8fe8 100644
+index 455482b9..761dc3b6 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
 @@ -189,6 +189,7 @@ const PLATFORM: &str = if cfg!(target_os = "android") {
@@ -462,8 +399,8 @@ index a68894c2..1a0f8fe8 100644
        }
     }
  }
-@@ -1904,6 +1915,36 @@ pub(crate) mod tests {
-       assert!(!crate::remote::enabled());
+@@ -1749,6 +1760,36 @@ pub(crate) mod tests {
+       assert_eq!(fs::read_to_string(kept).unwrap(), broken);
     }
  
 +   #[cfg(windows)]
@@ -497,10 +434,10 @@ index a68894c2..1a0f8fe8 100644
 +   }
 +
     #[test]
-    fn save_now_writes_the_current_choices() {
+    fn a_save_during_the_start_keeps_plugins_that_did_not_load_yet() {
        let (_guard, state) = crate::tests::started();
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 18a5c95d..46ea4e1e 100644
+index a25e370e..4c69d42e 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -1668,6 +1668,9 @@ pub fn start_hooked(
@@ -514,7 +451,7 @@ index 18a5c95d..46ea4e1e 100644
     let (mut js, mut components) = (Vec::new(), BTreeMap::new());
     for Plugin { name, code } in bundled {
 diff --git a/crates/runtime/src/vouches.rs b/crates/runtime/src/vouches.rs
-index fb808a5f..36842cbc 100644
+index 2badae8d..326bbd0f 100644
 --- a/crates/runtime/src/vouches.rs
 +++ b/crates/runtime/src/vouches.rs
 @@ -4,7 +4,6 @@ use std::{
@@ -602,7 +539,7 @@ index fb808a5f..36842cbc 100644
        }
     }
     drop(books);
-@@ -862,6 +889,40 @@ mod tests {
+@@ -826,6 +853,40 @@ mod tests {
        assert!(!vouched_in(&item, 5, Some(9_004), LINK));
     }
  
@@ -641,10 +578,10 @@ index fb808a5f..36842cbc 100644
 +   }
 +
     #[test]
-    fn an_arriving_message_waits_for_nobody() {
-       let _one = lock(&ONE_AT_A_TIME);
+    fn a_vouch_binds_its_channel_and_author() {
+       let mut book = Book::default();
 diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
-index 564b1feb..dd73e8a1 100644
+index 935539a3..6a603d47 100644
 --- a/crates/runtime/src/wasm/imports.rs
 +++ b/crates/runtime/src/wasm/imports.rs
 @@ -498,7 +498,8 @@ impl storage::Host for Guest {

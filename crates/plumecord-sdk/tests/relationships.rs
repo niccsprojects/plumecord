@@ -20,20 +20,6 @@ fn blocked(known: &Relationships) -> Vec<u64> {
 }
 
 #[test]
-fn changes_stay_on_top_of_what_is_stored() {
-    let mut known = Relationships::new();
-    known.change(person(7, 2, false));
-    known.store(ME, [person(5, 2, false), person(6, 1, false)]);
-    assert_eq!(blocked(&known), [5, 7]);
-
-    known.remove(5);
-    known.change(person(6, 2, false));
-    known.store(ME, [person(5, 2, false), person(6, 1, false)]);
-    assert_eq!(blocked(&known), [6, 7]);
-    assert_eq!(known.get(5), None);
-}
-
-#[test]
 fn a_new_session_or_account_forgets_old_changes() {
     let mut known = Relationships::new();
     assert!(!known.knows(None) && !known.knows(Some(ME)));

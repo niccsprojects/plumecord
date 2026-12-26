@@ -10,6 +10,12 @@
     )
     if ($env:PLUMECORD_RELEASES) { $releases = $env:PLUMECORD_RELEASES.TrimEnd('/') }
     $checkOnly = $env:PLUMECORD_CHECK_ONLY -eq '1'
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+        Write-Host 'This PC only allows limited scripts. Download the setup with your browser instead.' -ForegroundColor Red
+        Write-Host 'The setup is here: https://github.com/niccsprojects/plumecord/releases/latest'
+        if ($checkOnly) { throw 'the check failed' }
+        return
+    }
 
     function Stop-Install([string] $text) {
         $stop = New-Object System.Exception $text
@@ -178,9 +184,6 @@
 
     $folder = $null
     try {
-        if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-            Stop-Install 'This PC only allows limited scripts. Download the setup with your browser instead.'
-        }
         if ($PSVersionTable.PSVersion -lt [version] '5.1') {
             Stop-Install 'This needs PowerShell 5.1, which comes with Windows 10 and 11.'
         }

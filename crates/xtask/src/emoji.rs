@@ -91,11 +91,6 @@ fn is_name(name: &str) -> bool {
         })
 }
 
-#[must_use]
-pub fn is_gap(gaps: &[&str], name: &str) -> bool {
-    gap(gaps, name).is_some()
-}
-
 fn gap<'a>(gaps: &[&'a str], name: &str) -> Option<&'a str> {
     gaps.iter().copied().find(|gap| {
         gap.strip_suffix('*')

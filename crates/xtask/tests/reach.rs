@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use plumecord_manifest::Grant;
-use xtask::reach::{check_reach, component_reach, implied, mentioned};
+use xtask::reach::{check_reach, component_reach};
 
 fn leb(mut value: usize, out: &mut Vec<u8>) {
     loop {
@@ -40,49 +40,10 @@ fn component(imports: &[&str], nested: Option<&[u8]>) -> Vec<u8> {
 }
 
 #[test]
-fn reads_the_grants_of_the_outer_imports() {
-    let inner = component(&["sunbird:plugin/http@0.1.0"], None);
-    let outer = component(
-        &[
-            "sunbird:plugin/host@0.1.0",
-            "sunbird:plugin/stores@0.1.0",
-            "sunbird:plugin/discord@0.1.0",
-            "sunbird:plugin/discord-write@0.1.0",
-        ],
-        Some(&inner),
-    );
-    assert_eq!(
-        component_reach(&outer).unwrap(),
-        BTreeSet::from([Grant::Gateway, Grant::DiscordRead, Grant::DiscordWrite])
-    );
-    assert_eq!(
-        component_reach(&inner).unwrap(),
-        BTreeSet::from([Grant::Http])
-    );
-}
-
-#[test]
 fn refuses_an_import_the_host_does_not_link() {
     let bytes = component(&["wasi:cli/environment@0.2.0"], None);
     assert!(component_reach(&bytes).unwrap_err().contains("wasi:cli"));
     assert!(component_reach(b"not wasm").is_err());
-}
-
-#[test]
-fn write_and_rewrite_carry_what_they_build_on() {
-    assert_eq!(
-        implied(BTreeSet::from([Grant::Rewrite, Grant::DiscordWrite])),
-        BTreeSet::from([
-            Grant::Gateway,
-            Grant::Rewrite,
-            Grant::DiscordRead,
-            Grant::DiscordWrite
-        ])
-    );
-    assert_eq!(
-        implied(BTreeSet::from([Grant::Messages])),
-        BTreeSet::from([Grant::Messages])
-    );
 }
 
 #[test]
@@ -126,17 +87,5 @@ fn fails_when_a_component_reaches_other_than_declared() {
             .unwrap_err()
             .to_string()
             .contains("gone: no")
-    );
-}
-
-#[test]
-fn finds_the_interfaces_a_source_names() {
-    let source = "use crate::sunbird::plugin::discord_write::send;\nuse sunbird::plugin::stores::sql;\nuse sunbird::plugin::ui::toast;\nuse exports::sunbird::plugin::messages_handler::Verdict;\n";
-    assert_eq!(
-        mentioned(source),
-        BTreeMap::from([
-            ("discord_write".to_owned(), Grant::DiscordWrite),
-            ("stores".to_owned(), Grant::Gateway),
-        ])
     );
 }

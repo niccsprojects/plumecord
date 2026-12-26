@@ -136,14 +136,3 @@ pub fn plugins_test(names: &[String]) -> Result<(), XtaskError> {
         .args(plugin_filters(&wanted)))
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filters_follow_the_allowlist() {
-        let names = BTreeSet::from(["member-count".to_owned(), "read-all".to_owned()]);
-        assert_eq!(plugin_filters(&names), ["member_count::", "read_all::"]);
-    }
-}

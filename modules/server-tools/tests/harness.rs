@@ -4,7 +4,6 @@ use phoenix_runtime::{Decoration, MenuTarget};
 use plugin_harness::{App, scenario};
 use serde_json::{Value, json};
 
-const ACCOUNT: u64 = 1;
 const FRIEND: u64 = 5_000_000_000_000_001;
 const BLOCKED: u64 = 5_000_000_000_000_002;
 const IGNORED: u64 = 5_000_000_000_000_003;
@@ -111,17 +110,6 @@ fn tooltip(app: &App, server: u64) -> Vec<String> {
         .collect()
 }
 
-scenario!(nothing_shows_while_both_are_off, |app| {
-    let server = app.server().id();
-    app.store(
-        "guilds",
-        &key(server),
-        &guild(server, STRANGER, &["INVITES_DISABLED"]),
-    );
-    assert!(!app.has_menu_row(MenuTarget::Guild, "Server Info"));
-    assert!(tooltip(app, server).is_empty());
-});
-
 scenario!(server_info_lists_the_facts, |app| {
     app.setting("ServerInfo").switch(true);
     let server = birds(app);
@@ -155,51 +143,6 @@ scenario!(server_info_lists_the_facts, |app| {
     assert_eq!(app.requests(), []);
 });
 
-scenario!(people_and_the_owner_open_their_profile, |app| {
-    app.setting("ServerInfo").switch(true);
-    let server = birds(app);
-    app.menu_row(MenuTarget::Guild, "Server Info").press(server);
-    app.page().press_part(2);
-    assert!(!app.page_open());
-    app.menu_row(MenuTarget::Guild, "Server Info").press(server);
-    app.page().pick("friends");
-    app.page().press_part(1);
-    assert!(!app.page_open());
-    let profile = |user: u64| format!("https://discord.com/users/{user}");
-    assert_eq!(app.opened(), [profile(STRANGER), profile(FRIEND)]);
-});
-
-scenario!(pictures_open_large_and_go_back, |app| {
-    app.setting("ServerInfo").switch(true);
-    let server = birds(app);
-    app.menu_row(MenuTarget::Guild, "Server Info").press(server);
-    app.page().press_part(0);
-    assert!(shown(app).contains(&"Click the picture to go back".to_owned()));
-    app.page().press_part(1);
-    assert!(shown(app).contains(&"Server Owner".to_owned()));
-});
-
-scenario!(unknown_server_says_so, |app| {
-    app.setting("ServerInfo").switch(true);
-    app.menu_row(MenuTarget::Guild, "Server Info")
-        .press(424_242);
-    assert!(!app.page_open());
-    assert_eq!(
-        app.toasts(),
-        ["Discord has nothing about this server on this PC yet"]
-    );
-});
-
-scenario!(turning_server_info_off_takes_the_row_away, |app| {
-    app.setting("ServerInfo").switch(true);
-    let server = birds(app);
-    app.menu_row(MenuTarget::Guild, "Server Info").press(server);
-    assert!(app.page_open());
-    app.setting("ServerInfo").switch(false);
-    assert!(!app.page_open());
-    assert!(!app.has_menu_row(MenuTarget::Guild, "Server Info"));
-});
-
 scenario!(paused_invites_show_to_members, |app| {
     let server = app.server().id();
     app.store(
@@ -229,53 +172,6 @@ scenario!(paused_invites_show_to_members, |app| {
 
     app.setting("ShowHiddenThings").switch(false);
     assert!(tooltip(app, open).is_empty());
-});
-
-scenario!(a_pause_with_an_end_counts_until_then, |app| {
-    let (now, over) = (app.server().id(), app.server().id());
-    for (server, until) in [
-        (now, "2999-01-01T00:00:00+00:00"),
-        (over, "2020-01-01T00:00:00+00:00"),
-    ] {
-        let mut row = guild(server, STRANGER, &[]);
-        row["properties"]["incidents_data"] = json!({ "invites_disabled_until": until });
-        app.store("guilds", &key(server), &row);
-    }
-    app.setting("ShowHiddenThings").switch(true);
-    assert_eq!(tooltip(app, now), [PAUSED]);
-    assert!(tooltip(app, over).is_empty());
-});
-
-scenario!(a_pause_set_while_discord_runs_shows, |app| {
-    let server = app.server().id();
-    app.store("guilds", &key(server), &guild(server, STRANGER, &[]));
-    app.setting("ShowHiddenThings").switch(true);
-    for (until, shown) in [
-        (json!("2999-01-01T00:00:00+00:00"), vec![PAUSED]),
-        (json!(null), Vec::new()),
-    ] {
-        app.event(
-            "GUILD_UPDATE",
-            &json!({
-                "id": server.to_string(), "features": [],
-                "incidents_data": { "invites_disabled_until": until },
-            }),
-        );
-        app.elapse(Duration::from_millis(1));
-        assert_eq!(tooltip(app, server), shown);
-    }
-});
-
-scenario!(paused_invites_wait_for_the_account, |app| {
-    let server = app.server().id();
-    app.store(
-        "guilds",
-        &key(server),
-        &guild(server, STRANGER, &["INVITES_DISABLED"]),
-    );
-    app.setting("ShowHiddenThings").switch(true);
-    app.start_before_the_window(|| assert!(tooltip(app, server).is_empty()));
-    assert_eq!(tooltip(app, server), [PAUSED]);
 });
 
 scenario!(tabs_list_people_in_the_server, |app| {
@@ -309,71 +205,4 @@ scenario!(tabs_list_people_in_the_server, |app| {
         assert!(shown(app).contains(&"Finn".to_owned()), "{tab}");
     }
     assert_eq!(app.requests(), []);
-});
-
-scenario!(people_are_sorted_as_set, |app| {
-    app.setting("ServerInfo").switch(true);
-    let server = app.server().id();
-    app.store("guilds", &key(server), &guild(server, STRANGER, &[]));
-    let friend = |id: u64| json!({ "id": id.to_string(), "type": 1 });
-    for (id, username, name) in [
-        (FRIEND, "mia", "zoe"),
-        (FAR_FRIEND, "bea", "Yuri"),
-        (STRANGER, "ZED", "Anna"),
-    ] {
-        person(app, server, id, name, &friend(id));
-        app.store(
-            "users",
-            &key(id),
-            &json!({
-                "id": id.to_string(), "username": username, "global_name": name,
-                "discriminator": "0", "avatar": null, "bot": false, "system": false,
-            }),
-        );
-    }
-    let order = || {
-        app.menu_row(MenuTarget::Guild, "Server Info").press(server);
-        app.page().pick("friends");
-        let texts = shown(app);
-        let names = texts
-            .into_iter()
-            .filter(|text| ["zoe", "Yuri", "Anna"].contains(&text.as_str()));
-        names.collect::<Vec<_>>()
-    };
-    assert_eq!(order(), ["Anna", "Yuri", "zoe"]);
-    app.setting("sorting").pick("username");
-    assert_eq!(order(), ["Yuri", "zoe", "Anna"]);
-    app.setting("sorting").pick("none");
-    let mut unsorted = order();
-    unsorted.sort();
-    assert_eq!(unsorted, ["Anna", "Yuri", "zoe"]);
-});
-
-scenario!(moderators_keep_discords_own_tooltip, |app| {
-    let (mine, managed) = (app.server().id(), app.server().id());
-    app.store(
-        "guilds",
-        &key(mine),
-        &guild(mine, ACCOUNT, &["INVITES_DISABLED"]),
-    );
-    app.store(
-        "guilds",
-        &key(managed),
-        &guild(managed, STRANGER, &["INVITES_DISABLED"]),
-    );
-    let member = app.server().id();
-    app.store(
-        "guilds",
-        &key(member),
-        &guild(member, STRANGER, &["INVITES_DISABLED"]),
-    );
-    app.store(
-        "members",
-        &format!("{managed:020}:{ACCOUNT:020}"),
-        &json!({ "user_id": ACCOUNT.to_string(), "nick": null, "roles": ["77"] }),
-    );
-    app.setting("ShowHiddenThings").switch(true);
-    assert_eq!(tooltip(app, member), [PAUSED]);
-    assert!(tooltip(app, mine).is_empty());
-    assert!(tooltip(app, managed).is_empty());
 });

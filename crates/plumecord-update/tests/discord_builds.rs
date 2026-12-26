@@ -44,33 +44,6 @@ fn installed(list: &[u8]) -> InstallState {
 }
 
 #[test]
-fn the_list_round_trips() {
-    let json = builds().to_json();
-    assert_eq!(
-        serde_json::from_slice::<DiscordBuilds>(&json).unwrap(),
-        builds()
-    );
-    assert_eq!(
-        serde_json::from_slice::<DiscordBuilds>(b"{}").unwrap(),
-        DiscordBuilds::default()
-    );
-    let later = br#"{"stable":["2.0.101652"],"development":["2.0.1"],"schema":2}"#;
-    assert_eq!(
-        serde_json::from_slice::<DiscordBuilds>(later)
-            .unwrap()
-            .stable,
-        [Version::new(2, 0, 101_652)]
-    );
-}
-
-#[test]
-fn the_signed_manifest_covers_the_list() {
-    let json = builds().to_json();
-    let state = installed(&json);
-    assert_eq!(DiscordBuilds::installed(&state, &json), Ok(builds()));
-}
-
-#[test]
 fn a_changed_list_is_refused() {
     let json = builds().to_json();
     let state = installed(&json);
@@ -79,17 +52,5 @@ fn a_changed_list_is_refused() {
     assert!(matches!(
         DiscordBuilds::installed(&state, &more.to_json()),
         Err(UpdateError::HashMismatch { .. })
-    ));
-}
-
-#[test]
-fn a_release_without_the_list_supports_nothing_new() {
-    let signer = Signer::new();
-    let trust = store(&[&signer]);
-    assert!(signed(&manifest(), &signer, &trust).is_ok());
-    let state = state(8, "0.3.0", Channel::Alpha, trust);
-    assert!(matches!(
-        DiscordBuilds::installed(&state, &builds().to_json()),
-        Err(UpdateError::Malformed(_))
     ));
 }

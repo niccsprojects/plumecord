@@ -1,0 +1,912 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:22:14 +0100
+Subject: [PATCH 124/129] Ask before unsaved changes to a theme are lost
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui.rs            |  37 ++-
+ crates/runtime-desktop/src/gpui/themes.rs     |   9 +
+ .../runtime-desktop/src/gpui/themes/editor.rs | 103 +++---
+ .../src/gpui/themes/editor_page.rs            |   6 +-
+ .../src/gpui/themes/leaving.rs                | 304 ++++++++++++++++++
+ crates/runtime-desktop/src/gpui/themes/tab.rs |  11 +-
+ crates/runtime-desktop/src/modal.rs           |  30 +-
+ crates/runtime-desktop/src/onboarding.rs      |   2 +
+ crates/runtime-desktop/src/settings.rs        |  69 +++-
+ 9 files changed, 517 insertions(+), 54 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/gpui/themes/leaving.rs
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index e4af355f1..0c4d8da94 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -700,17 +700,29 @@ enum Action {
+ }
+ 
+ static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
++static BAR_ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
++const IN_BAR: u64 = 1 << 32;
++
++thread_local! {
++   static DRAWS_BAR: Cell<bool> = const { Cell::new(false) };
++}
+ 
+ fn register_action(action: Action) -> u64 {
+-   let mut list = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
++   let (actions, mark) = if DRAWS_BAR.get() {
++      (&BAR_ACTIONS, IN_BAR)
++   } else {
++      (&ACTIONS, 0)
++   };
++   let mut list = actions.lock().unwrap_or_else(PoisonError::into_inner);
+    let id = list.len() as u64;
+    list.push(action);
+-   id
++   id | mark
+ }
+ 
+ fn lookup_action(id: u64) -> Option<Action> {
+-   let list = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+-   usize::try_from(id)
++   let actions = if id & IN_BAR == 0 { &ACTIONS } else { &BAR_ACTIONS };
++   let list = actions.lock().unwrap_or_else(PoisonError::into_inner);
++   usize::try_from(id & !IN_BAR)
+       .ok()
+       .and_then(|idx| list.get(idx).cloned())
+ }
+@@ -907,8 +919,20 @@ fn run(action: Action, _window: *mut c_void, app: *mut c_void) {
+    }));
+ }
+ 
+-pub fn peek_pill() -> Option<RawDiv> {
+-   themes::peek_pill(&Builder::new(SYMBOLS.get()?))
++pub fn settings_layers(peeking: bool) -> [Option<RawDiv>; 2] {
++   let Some(symbols) = SYMBOLS.get() else {
++      return [None, None];
++   };
++   let b = Builder::new(symbols);
++   BAR_ACTIONS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .clear();
++   DRAWS_BAR.set(true);
++   let bar = themes::save_bar(&b);
++   let pill = peeking.then(|| themes::peek_pill(&b)).flatten();
++   DRAWS_BAR.set(false);
++   [bar, pill]
+ }
+ 
+ /// Whether [`locate()`] resolved the builders.
+@@ -3616,6 +3640,7 @@ pub fn render_sunbird_page(
+    let Some(sym) = SYMBOLS.get() else {
+       return false;
+    };
++   DRAWS_BAR.set(false);
+    ACTIONS
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index aeffd9b43..12eead69b 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -18,12 +18,21 @@ use plumecord_themes::link;
+ 
+ mod editor;
+ mod editor_page;
++mod leaving;
+ mod preview;
+ pub(super) mod setting;
+ mod tab;
+ mod work;
+ 
+ pub(crate) use editor::leave;
++#[cfg(any(x86_desktop, target_os = "macos"))]
++pub(crate) use leaving::pressed;
++pub(super) use leaving::save_bar;
++pub(crate) use leaving::{
++   Way,
++   hold,
++   unsaved,
++};
+ pub(super) use tab::{
+    peek_pill,
+    render_tab,
+diff --git a/crates/runtime-desktop/src/gpui/themes/editor.rs b/crates/runtime-desktop/src/gpui/themes/editor.rs
+index cd6acdd06..35ad8d0b3 100644
+--- a/crates/runtime-desktop/src/gpui/themes/editor.rs
++++ b/crates/runtime-desktop/src/gpui/themes/editor.rs
+@@ -58,6 +58,10 @@ use plumecord_themes::{
+ };
+ 
+ use super::{
++   leaving::{
++      self,
++      Way,
++   },
+    preview::{
+       Paint,
+       paint,
+@@ -96,7 +100,7 @@ const COPY: &str = " copy";
+ const MAX_NAME: usize = 64;
+ const MAX_ABOUT: usize = 280;
+ const PREVIEW_AFTER: Duration = Duration::from_millis(150);
+-const PROBE_EVERY: Duration = Duration::from_secs(2);
++const PROBE_EVERY: Duration = Duration::from_millis(500);
+ const PROBE_WAIT: Duration = Duration::from_millis(400);
+ const FORGET_AGAIN: Duration = Duration::from_secs(1);
+ const PROBE_MISSED_MS: u64 = 1_000;
+@@ -575,9 +579,42 @@ pub(super) fn overlaid(draft: &Draft, lists: Option<&Lists>) -> bool {
+    picked.is_some() && picked == draft.id().as_ref()
+ }
+ 
++fn carry<T: PartialEq>(worn: &mut T, before: T, now: T) {
++   if before != now {
++      *worn = now;
++   }
++}
++
++fn worn(draft: &Draft, look: &Theme) -> Theme {
++   let mut look = look.clone();
++   let (before, now) = (&draft.saved.wallpaper, &draft.theme.wallpaper);
++   if before == now {
++      return look;
++   }
++   if let (Some(before), Some(now)) = (before, now)
++      && before.image == now.image
++      && before.video == now.video
++   {
++      if let Some(worn) = &mut look.wallpaper {
++         let mut framing = (worn.zoom, worn.focus);
++         carry(&mut framing, (before.zoom, before.focus), (now.zoom, now.focus));
++         (worn.zoom, worn.focus) = framing;
++         carry(&mut worn.dim, before.dim, now.dim);
++         carry(&mut worn.blur, before.blur, now.blur);
++         carry(&mut worn.surfaces, before.surfaces, now.surfaces);
++         carry(&mut worn.area, before.area, now.area);
++         carry(&mut worn.fit, before.fit, now.fit);
++         carry(&mut worn.animate, before.animate, now.animate);
++      }
++   } else {
++      look.wallpaper = None;
++   }
++   look
++}
++
+ pub(super) fn staged(draft: &Draft, lists: Option<&Lists>, look: &Theme) -> Theme {
+    if overlaid(draft, lists) {
+-      merge(&draft.theme, look)
++      merge(&draft.theme, &worn(draft, look))
+    } else {
+       draft.theme.clone()
+    }
+@@ -1001,8 +1038,10 @@ fn watch() {
+          crate::settings::redraw();
+          std::thread::sleep(PROBE_WAIT);
+          let drawn = DRAWN_AT.load(Ordering::Acquire);
+-         if crate::gpui::now_ms().saturating_sub(drawn) > PROBE_MISSED_MS {
++         let now = crate::gpui::now_ms();
++         if now.saturating_sub(drawn) > PROBE_MISSED_MS {
+             restore();
++            leaving::look_for_close(now);
+             break;
+          }
+       }
+@@ -1063,6 +1102,7 @@ pub(super) fn seen() {
+ 
+ pub(super) fn drawn(editor: &Editor) {
+    seen();
++   leaving::follow();
+    if editor.needs_preview()
+       && !SHOWING.load(Ordering::Acquire)
+       && !waiting(&PENDING, &LATEST)
+@@ -1235,20 +1275,9 @@ fn new_menu() {
+    });
+ }
+ 
+-fn discard_dialog(draft: &Draft) -> (String, Option<ModalSection>, Vec<ChoiceOption>) {
+-   let name = draft.name();
+-   let (title, body) = if draft.slug.is_some() {
+-      (
+-         format!("Discard changes to {name}?"),
+-         "The theme goes back to how it was last saved",
+-      )
+-   } else {
+-      (format!("Discard {name}?"), "This theme was never saved")
+-   };
+-   (title, text(body.to_owned()), vec![
+-      option("Discard", true),
+-      option("Keep Editing", false),
+-   ])
++pub(super) fn theme_name() -> Option<String> {
++   let ui = work::ui();
++   Some(ui.editor.as_ref()?.draft.name().to_owned())
+ }
+ 
+ fn forget(images: Vec<String>) {
+@@ -1274,30 +1303,19 @@ fn forget(images: Vec<String>) {
+    });
+ }
+ 
+-fn close() {
++pub(super) fn close() {
+    let editor = work::ui().editor.take();
+    if let Some(editor) = editor {
+       forget(editor.left_over(&editor.draft.saved));
+    }
+    leave();
++   leaving::follow();
+    crate::settings::redraw();
+ }
+ 
+ fn back() {
+-   let draft = work::ui()
+-      .editor
+-      .as_ref()
+-      .map(|editor| editor.draft.clone());
+-   match draft {
+-      Some(draft) if draft.changed() => {
+-         std::thread::spawn(move || {
+-            let (title, body, options) = discard_dialog(&draft);
+-            if modal::ask(title, body, options, ASK_FOR) == 0 {
+-               close();
+-            }
+-         });
+-      },
+-      _ => close(),
++   if !leaving::hold(Way::List) {
++      close();
+    }
+ }
+ 
+@@ -1316,8 +1334,8 @@ fn revert() {
+    }
+ }
+ 
+-fn save() {
+-   let (mut draft, run, ask) = {
++pub(super) fn save(on: Option<Way>) {
++   let (mut draft, run, ask, worn) = {
+       let ui = work::ui();
+       let Some(editor) = ui.editor.as_ref() else {
+          return;
+@@ -1327,7 +1345,10 @@ fn save() {
+          .as_deref()
+          .filter(|lists| switches(lists, &ui.look, &editor.draft))
+          .map(|lists| (lists.named(lists.picked.as_ref()), ui.look.clone()));
+-      (editor.draft.clone(), editor.run, ask)
++      let worn = overlaid(&editor.draft, ui.lists.as_deref())
++         .then(|| worn(&editor.draft, &ui.look))
++         .filter(|worn| *worn != ui.look);
++      (editor.draft.clone(), editor.run, ask, worn)
+    };
+    if !draft.dirty() || !work::begin(SAVING) {
+       return;
+@@ -1348,7 +1369,11 @@ fn save() {
+          },
+       };
+       let saved = work::job(|dirs, installed| {
++         let before = draft.slug.clone();
+          let slug = store_draft(&mut draft, dirs, installed, keep.as_ref())?;
++         if let Some(worn) = worn.as_ref().filter(|_| before.as_ref() == Some(&slug)) {
++            store::set_look(worn, dirs, installed)?;
++         }
+          work::settle_look();
+          Ok(slug)
+       });
+@@ -1369,6 +1394,12 @@ fn save() {
+             forget(left.unwrap_or_default());
+             log::info!("themes: a theme was saved from the editor");
+             work::say(&format!("Saved {}", draft.name()));
++            if let Some(way) = on {
++               if way == Way::List {
++                  close();
++               }
++               leaving::go(way);
++            }
+          },
+          Err(error) => {
+             log::warn!("themes: a theme was not saved from the editor");
+@@ -1628,7 +1659,7 @@ pub(super) fn act(edit: Edit) {
+       Edit::Open(id) => open(id.as_ref()),
+       Edit::New => new_menu(),
+       Edit::Back => back(),
+-      Edit::Save => save(),
++      Edit::Save => save(None),
+       Edit::Revert => revert(),
+       Edit::Export(id) => export(id),
+       Edit::Duplicate(id) => duplicate(id),
+diff --git a/crates/runtime-desktop/src/gpui/themes/editor_page.rs b/crates/runtime-desktop/src/gpui/themes/editor_page.rs
+index 7a2f9bd76..b80e6226e 100644
+--- a/crates/runtime-desktop/src/gpui/themes/editor_page.rs
++++ b/crates/runtime-desktop/src/gpui/themes/editor_page.rs
+@@ -371,7 +371,9 @@ impl Page<'_> {
+             ),
+          ),
+       );
+-      cluster = self.keeping(cluster, "");
++      if !modal::can_peek() {
++         cluster = self.keeping(cluster, "");
++      }
+       let row = styled(b, b.h_row(16.0, false), |s| s.set(s.at.align_items, START));
+       b.push_div(b.push_div(row, text), cluster)
+    }
+@@ -1284,7 +1286,7 @@ pub(super) fn render(
+       groups,
+       page.group("tokens", "All colors", &tokens, |content| page.tokens(content)),
+    );
+-   if let Some(unsaved) = page.unsaved() {
++   if let Some(unsaved) = page.unsaved().filter(|_| !modal::can_peek()) {
+       groups = b.push_div(groups, unsaved);
+    }
+    b.push_div(root, groups)
+diff --git a/crates/runtime-desktop/src/gpui/themes/leaving.rs b/crates/runtime-desktop/src/gpui/themes/leaving.rs
+new file mode 100644
+index 000000000..99937cb09
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/themes/leaving.rs
+@@ -0,0 +1,304 @@
++use std::{
++   sync::{
++      Arc,
++      LazyLock,
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         AtomicU8,
++         AtomicU64,
++         Ordering,
++      },
++   },
++   time::Duration,
++};
++
++use super::{
++   editor::{
++      self,
++      Edit,
++      SAVING,
++      theme_name,
++   },
++   preview::{
++      ABSOLUTE,
++      CENTER,
++      styled,
++   },
++   work::{
++      self,
++      Act,
++      adjust_now,
++   },
++};
++use crate::{
++   gpui::{
++      BtnSize,
++      BtnVariant,
++      Builder,
++      RawDiv,
++      Tab,
++      chrome::Theme as Palette,
++      fill_row,
++      gpui_px,
++   },
++   modal::{
++      self,
++      ModalButton,
++      ModalSection,
++      OnPress,
++      PageModalSpec,
++   },
++   redraw::Target,
++   settings,
++};
++
++const CAREFUL: &str = "Careful, you have unsaved changes";
++const TITLE: &str = "You have unsaved changes";
++const BAR_PX: f32 = 600.0;
++const BAR_TEXT_PX: f32 = 16.0;
++const BAR_UNDER_PX: f32 = 20.0;
++pub(super) const BAR_ROOM_PX: f32 = 72.0;
++const LOOK_EVERY: Duration = Duration::from_millis(500);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Way {
++   List,
++   Tab(Tab),
++   Page(u8),
++   Escape,
++   Away,
++   Closed,
++}
++
++#[derive(Clone, Copy)]
++struct Asked {
++   page: u64,
++   way:  Way,
++   turn: u64,
++}
++
++static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
++static TURNS: AtomicU64 = AtomicU64::new(0);
++static KEEP: LazyLock<OnPress> = LazyLock::new(|| Arc::new(keep));
++static DRAWN: AtomicU8 = AtomicU8::new(0);
++static LOOKING: AtomicBool = AtomicBool::new(false);
++
++fn asked() -> MutexGuard<'static, Option<Asked>> {
++   ASKED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub(crate) fn unsaved() -> bool {
++   work::ui()
++      .editor
++      .as_ref()
++      .is_some_and(|editor| editor.draft.changed())
++}
++
++fn savable() -> bool {
++   work::ui()
++      .editor
++      .as_ref()
++      .is_some_and(|editor| editor.draft.dirty())
++}
++
++pub(crate) fn hold(way: Way) -> bool {
++   let held = unsaved() && (way == Way::List || modal::can_peek());
++   if held {
++      ask(way);
++   }
++   held
++}
++
++fn question(name: &str, press: [OnPress; 3]) -> PageModalSpec {
++   let [save, discard, keep] = press;
++   let button = |label: &str, danger, primary, on_press| {
++      ModalButton {
++         label: label.to_owned(),
++         icon: None,
++         size: None,
++         danger,
++         primary,
++         on_press,
++      }
++   };
++   PageModalSpec {
++      title:    TITLE.to_owned(),
++      sections: vec![
++         ModalSection::Text {
++            title: None,
++            text:  format!("Save your changes to {name}?"),
++         },
++         ModalSection::Footer(vec![
++            button("Keep Editing", false, false, keep),
++            button("Discard", true, false, discard),
++            button("Save", false, true, save),
++         ]),
++      ],
++      frames:   Vec::new(),
++   }
++}
++
++fn ask(way: Way) {
++   let Some(name) = theme_name() else {
++      return;
++   };
++   let mut asked = asked();
++   if asked.is_some() {
++      return;
++   }
++   let press: [OnPress; 3] = [
++      Arc::new(|| {
++         if let Some(way) = answered() {
++            editor::save(Some(way));
++         }
++      }),
++      Arc::new(|| {
++         if let Some(way) = answered() {
++            editor::close();
++            go(way);
++         }
++      }),
++      Arc::clone(&KEEP),
++   ];
++   let turn = TURNS.fetch_add(1, Ordering::Relaxed);
++   let page = modal::open_page_freeing(
++      question(&name, press),
++      Arc::new(move || {
++         self::asked().take_if(|asked| asked.turn == turn);
++      }),
++   );
++   *asked = Some(Asked { page, way, turn });
++}
++
++fn answered() -> Option<Way> {
++   let Asked { page, way, .. } = asked().take()?;
++   modal::close_page(page);
++   Some(way)
++}
++
++fn keep() {
++   if answered() == Some(Way::Away) {
++      settings::go_to(Tab::Themes);
++   }
++}
++
++#[cfg(any(x86_desktop, target_os = "macos"))]
++pub(crate) fn pressed(press: &OnPress) {
++   let closed = asked().is_some_and(|asked| asked.way == Way::Closed);
++   if closed && Arc::ptr_eq(press, &KEEP) {
++      answered();
++      crate::gpui::select_tab(Tab::Themes);
++      settings::open_from_outside();
++   }
++}
++
++pub(super) fn go(way: Way) {
++   match way {
++      Way::Tab(tab) => settings::go_to(tab),
++      Way::Page(page) => settings::go_to_page(page),
++      Way::List | Way::Escape | Way::Away | Way::Closed => {},
++   }
++}
++
++pub(super) fn look_for_close(since: u64) {
++   if !unsaved() || LOOKING.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   std::thread::spawn(move || {
++      loop {
++         crate::redraw::invalidate(&[Target::SettingsLayer, Target::Overlays]);
++         crate::modal::force_redraw();
++         std::thread::sleep(LOOK_EVERY);
++         if !unsaved() {
++            break;
++         }
++         match modal::settings_drawn_since(since) {
++            None => {},
++            Some(true) => break,
++            Some(false) => {
++               settings::closed();
++               ask(Way::Closed);
++               break;
++            },
++         }
++      }
++      LOOKING.store(false, Ordering::Release);
++   });
++}
++
++pub(super) fn follow() {
++   let now = {
++      let ui = work::ui();
++      let changed = ui
++         .editor
++         .as_ref()
++         .is_some_and(|editor| editor.draft.dirty());
++      u8::from(changed) | u8::from(ui.busy.contains(SAVING)) << 1
++   };
++   if DRAWN.swap(now, Ordering::AcqRel) != now {
++      crate::redraw::invalidate(&[Target::SettingsLayer]);
++   }
++}
++
++pub(in crate::gpui) fn shows() -> bool {
++   savable() && adjust_now().is_none() && settings::on_page(Tab::Themes)
++}
++
++pub(in crate::gpui) fn save_bar(b: &Builder) -> Option<RawDiv> {
++   if !shows() {
++      return None;
++   }
++   let saving = work::ui().busy.contains(SAVING);
++   let edit = |edit: Edit| {
++      crate::gpui::Action::Theme(if saving {
++         Act::Nothing
++      } else {
++         Act::Edit(edit)
++      })
++   };
++   let text = b.text_line_weighted(CAREFUL, b.theme.text, BAR_TEXT_PX, Some(500.0))?;
++   let mut bar = styled(b, b.h_row(8.0, false), |s| {
++      s.length(s.at.size[0], b.px(BAR_PX));
++      s.length(s.at.padding[3], b.px(16.0));
++      s.lengths(
++         &[s.at.padding[0], s.at.padding[1], s.at.padding[2]],
++         b.px(10.0),
++      );
++      s.lengths(&s.at.corner_radii, b.px(8.0));
++      s.lengths(&s.at.border_widths, gpui_px(1.0));
++      s.hsla(s.at.border_color, Palette::alpha(b.theme.border, 0.40));
++      s.solid_background(Palette::alpha(b.theme.code, 1.0));
++   });
++   bar = b.push_div(bar, styled(b, text, fill_row));
++   bar = b.push_button(
++      bar,
++      "plumecord-unsaved-reset",
++      "Reset",
++      BtnVariant::Secondary,
++      BtnSize::Small,
++      edit(Edit::Revert),
++   );
++   bar = b.push_button(
++      bar,
++      "plumecord-unsaved-save",
++      if saving {
++         "Saving\u{2026}"
++      } else {
++         "Save Changes"
++      },
++      BtnVariant::Primary,
++      BtnSize::Small,
++      edit(Edit::Save),
++   );
++   modal::swallow_presses(&mut bar);
++   let holder = styled(b, b.h_row(0.0, false), |s| {
++      s.set(s.at.position, ABSOLUTE);
++      s.lengths(&[s.at.inset[1], s.at.inset[3]], gpui_px(0.0));
++      s.length(s.at.inset[2], b.px(BAR_UNDER_PX));
++      s.set(s.at.justify_content, CENTER);
++   });
++   Some(b.push_div(holder, bar))
++}
+diff --git a/crates/runtime-desktop/src/gpui/themes/tab.rs b/crates/runtime-desktop/src/gpui/themes/tab.rs
+index c64b221bb..920fd342a 100644
+--- a/crates/runtime-desktop/src/gpui/themes/tab.rs
++++ b/crates/runtime-desktop/src/gpui/themes/tab.rs
+@@ -32,6 +32,10 @@ use plumecord_themes::{
+ use super::{
+    editor::Edit,
+    editor_page,
++   leaving::{
++      self,
++      BAR_ROOM_PX,
++   },
+    preview::{
+       ABSOLUTE,
+       CENTER,
+@@ -1771,10 +1775,15 @@ fn pill(b: &Builder, gap: f32, across: f32, down: f32) -> RawDiv {
+ }
+ 
+ fn docked(b: &Builder, pill: RawDiv) -> RawDiv {
++   let under = if leaving::shows() {
++      b.px(28.0 + BAR_ROOM_PX)
++   } else {
++      gpui_px(28.0)
++   };
+    let holder = styled(b, b.h_row(0.0, false), |s| {
+       s.set(s.at.position, ABSOLUTE);
+       s.lengths(&[s.at.inset[1], s.at.inset[3]], gpui_px(0.0));
+-      s.length(s.at.inset[2], gpui_px(28.0));
++      s.length(s.at.inset[2], under);
+       s.set(s.at.justify_content, CENTER);
+    });
+    b.push_div(holder, pill)
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index c6b72a61a..36e99ccb3 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -727,6 +727,7 @@ static ORIG_SETTINGS_LAYER: OnceLock<SettingsLayerFn> = OnceLock::new();
+ static IN_SETTINGS: AtomicBool = AtomicBool::new(false);
+ /// When Settings last rendered, in ms since [`gpui::now_ms`]'s start.
+ static SETTINGS_AT: AtomicU64 = AtomicU64::new(0);
++static OVERLAYS_AT: AtomicU64 = AtomicU64::new(0);
+ /// Settings this recently rendered may still be open: the press that opens a
+ /// modal from it re-renders it first.
+ const SETTINGS_RECENT_MS: u64 = 500;
+@@ -761,6 +762,15 @@ fn covers(drawn: &AtomicU64, left: &AtomicU64, peeking: bool, ask: impl FnOnce()
+    open
+ }
+ 
++pub fn settings_drawn_since(since: u64) -> Option<bool> {
++   const FRAME_MS: u64 = 100;
++   if SETTINGS_AT.load(Ordering::Acquire) >= since {
++      return Some(true);
++   }
++   let under = OVERLAYS_AT.load(Ordering::Acquire);
++   (under >= since && gpui::now_ms().saturating_sub(under) >= FRAME_MS).then_some(false)
++}
++
+ pub fn can_peek() -> bool {
+    ORIG_SETTINGS_LAYER.get().is_some()
+ }
+@@ -2178,7 +2188,13 @@ pub const PHASE_CAPTURE: u8 = 1;
+ unsafe fn dismiss_modal(_data: *const u8, _window: *mut c_void, _app: *mut c_void) {
+    // A stale entry lives until the next frame, so this may find none open.
+    let _ = std::panic::catch_unwind(|| {
+-      if !panes::close_menu() {
++      if panes::close_menu() {
++         return;
++      }
++      let held = !is_open()
++         && crate::settings::on_page(gpui::Tab::Themes)
++         && gpui::themes::hold(gpui::themes::Way::Escape);
++      if !held {
+          close_active();
+       }
+    });
+@@ -4149,6 +4165,7 @@ unsafe extern "C" fn overlay_render_detour(
+       // SAFETY: another window's overlays, forwarded to Discord unchanged.
+       return unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
+    }
++   OVERLAYS_AT.store(gpui::now_ms().max(1), Ordering::Release);
+    let args = OVERLAY_ARGS.load(Ordering::Acquire);
+    let window = ptr::with_exposed_provenance_mut::<c_void>(all[args - 2]);
+    let cx = ptr::with_exposed_provenance_mut::<c_void>(all[args - 1]);
+@@ -4363,14 +4380,19 @@ unsafe extern "C" fn settings_layer_detour(
+          };
+          if scrim.is_some() {
+             register_dismiss("sunbird-modal-over-settings", window, app);
++         } else if gpui::themes::unsaved() && crate::settings::on_page(gpui::Tab::Themes) {
++            register_dismiss("plumecord-unsaved-theme", window, app);
+          }
+          // Settings draws over the workspace's overlays, so banners go on it too.
+          // SAFETY: Discord's live window and app during the Settings render.
+          let notices = unsafe { crate::notices::build(window, app) };
+          (scrim, notices)
+       });
+-      let pill = peeking().then(gpui::peek_pill).flatten();
+-      if scrim.is_none() && notices.is_none() && pill.is_none() {
++      let [bar, pill] = gpui::settings_layers(peeking());
++      if [&scrim, &notices, &pill, &bar]
++         .iter()
++         .all(|layer| layer.is_none())
++      {
+          return;
+       }
+       if scrim.is_some() {
+@@ -4400,7 +4422,7 @@ unsafe extern "C" fn settings_layer_detour(
+          unsafe { ptr::write(sret, settings) };
+          return;
+       }
+-      for layer in [hidden, scrim, notices, pill].into_iter().flatten() {
++      for layer in [hidden, bar, scrim, notices, pill].into_iter().flatten() {
+          over = gpui::push_div(over, layer);
+       }
+       gpui::write_any(over, sret);
+diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
+index ee7a6e4c8..71d88b951 100644
+--- a/crates/runtime-desktop/src/onboarding.rs
++++ b/crates/runtime-desktop/src/onboarding.rs
+@@ -196,6 +196,8 @@ fn done() {
+ }
+ 
+ pub fn pressed(press: &modal::OnPress) {
++   #[cfg(any(x86_desktop, target_os = "macos"))]
++   crate::gpui::themes::pressed(press);
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    if Arc::ptr_eq(press, &OPEN_SETTINGS) {
+       modal::close_page(PAGE.load(Ordering::Acquire));
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index 6eab04970..c3fde7df4 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -278,6 +278,7 @@ thread_local! {
+    static NEXT_CATEGORY: Cell<*mut u8> = const { Cell::new(ptr::null_mut()) };
+    // Set while Sunbird runs the page setter, whose page change keeps it open.
+    static SELECTING: Cell<bool> = const { Cell::new(false) };
++   static HELD: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+ struct Group {
+@@ -317,6 +318,8 @@ static SETTER: OnceLock<SetterFn> = OnceLock::new();
+ static ORIG_SELECT: OnceLock<SelectFn> = OnceLock::new();
+ /// A Sunbird row was clicked and the Privacy page is still to be selected.
+ static PENDING: AtomicBool = AtomicBool::new(false);
++static GOING: AtomicU16 = AtomicU16::new(NOWHERE);
++const NOWHERE: u16 = u16::MAX;
+ static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
+ static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
+ 
+@@ -982,6 +985,8 @@ unsafe fn draw_sidebar(
+          AFTER_EXPERIENCE.set(false);
+          NEXT_CATEGORY.set(ptr::null_mut());
+          sidebar_drawn();
++         go_on(host_state, cx);
++         HELD.set(false);
+          if PENDING.swap(false, Ordering::AcqRel) {
+             select_host(host_state, cx);
+          }
+@@ -1034,6 +1039,25 @@ fn select_host(state: *mut c_void, cx: *mut c_void) {
+    SELECTING.set(false);
+ }
+ 
++fn go_on(state: *mut c_void, cx: *mut c_void) {
++   let Ok(page) = u8::try_from(GOING.swap(NOWHERE, Ordering::AcqRel)) else {
++      return;
++   };
++   let Some(setter) = SETTER.get().copied() else {
++      return;
++   };
++   if state.is_null() || cx.is_null() {
++      return;
++   }
++   PENDING.store(false, Ordering::Release);
++   // SAFETY: as in `select_host`, with a page the sidebar itself picked. The
++   // setter tells `page_changed_detour`, which closes Sunbird.
++   unsafe { setter(state, page, cx) };
++   if OPEN.swap(false, Ordering::AcqRel) {
++      refresh();
++   }
++}
++
+ /// Every sidebar row's select: closes Sunbird, then selects as Discord would.
+ unsafe extern "C" fn select_detour(
+    state: *mut c_void,
+@@ -1045,10 +1069,17 @@ unsafe extern "C" fn select_detour(
+       "settings::select",
+       ORIG_SELECT.get().map_or(0, |orig| unsafe { orig(state, page, cx, spare) }),
+       |kept| {
+-         PENDING.store(false, Ordering::Release);
+-         if !SELECTING.get() && !stays_open() && OPEN.swap(false, Ordering::AcqRel) {
++         let held = !SELECTING.get()
++            && on_page(Tab::Themes)
++            && SETTER.get().is_some()
++            && !stays_open()
++            && gpui::themes::hold(gpui::themes::Way::Page(page.to_le_bytes()[0]));
++         HELD.set(held);
++         PENDING.store(held, Ordering::Release);
++         if !held && !SELECTING.get() && !stays_open() && OPEN.swap(false, Ordering::AcqRel) {
+             crate::modal::set_peek(false);
+             gpui::themes::leave();
++            gpui::themes::hold(gpui::themes::Way::Away);
+             refresh();
+             phoenix_runtime::off_thread::later(phoenix_runtime::offer_pending_restart);
+          }
+@@ -1066,9 +1097,14 @@ unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) ->
+       "settings::page_changed",
+       ORIG_PAGE_CHANGED.get().map_or(0, |orig| unsafe { orig(state, cx) }),
+       |kept| {
+-         if !SELECTING.get() && !stays_open() && OPEN.swap(false, Ordering::AcqRel) {
++         if !HELD.replace(false)
++            && !SELECTING.get()
++            && !stays_open()
++            && OPEN.swap(false, Ordering::AcqRel)
++         {
+             crate::modal::set_peek(false);
+             gpui::themes::leave();
++            gpui::themes::hold(gpui::themes::Way::Away);
+             phoenix_runtime::off_thread::later(phoenix_runtime::offer_pending_restart);
+          }
+          let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
+@@ -1208,8 +1244,12 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
+    _window: *mut c_void,
+    _app: *mut c_void,
+ ) {
+-   gpui::select_tab(Tab::ALL[PAGE]);
+-   open();
++   let tab = Tab::ALL[PAGE];
++   if tab != Tab::Themes && on_page(Tab::Themes) && gpui::themes::hold(gpui::themes::Way::Tab(tab))
++   {
++      return;
++   }
++   go_to(tab);
+    // The Settings redraw target is the page body's view, and the header
+    // showing the tab's title is Discord's own.
+    crate::modal::force_redraw();
+@@ -1273,6 +1313,25 @@ pub fn open_page_from_outside(tab: Tab) {
+    open_from_outside();
+ }
+ 
++pub fn on_page(tab: Tab) -> bool {
++   OPEN.load(Ordering::Acquire) && gpui::selected_tab() == tab
++}
++
++pub fn closed() {
++   PENDING.store(false, Ordering::Release);
++   OPEN.store(false, Ordering::Release);
++}
++
++pub fn go_to(tab: Tab) {
++   gpui::select_tab(tab);
++   open();
++}
++
++pub fn go_to_page(page: u8) {
++   GOING.store(u16::from(page), Ordering::Release);
++   refresh();
++}
++
+ /// Shows Sunbird and has the sidebar's redraw select the Privacy page under it.
+ fn open() {
+    crate::modal::set_peek(false);

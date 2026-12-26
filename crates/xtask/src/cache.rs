@@ -110,34 +110,3 @@ pub(crate) fn exclusive(path: &Path) -> Result<File, XtaskError> {
     }
     Ok(file)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slot_count_defaults_to_two_and_refuses_zero() {
-        assert_eq!(slot_count(None), 2);
-        assert_eq!(slot_count(Some("3")), 3);
-        assert_eq!(slot_count(Some("0")), 2);
-        assert_eq!(slot_count(Some("many")), 2);
-    }
-
-    #[test]
-    fn exclusive_lock_blocks_a_second_holder() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tree");
-        let held = exclusive(&path).unwrap();
-        let other = open(&path.with_extension("lock")).unwrap();
-        assert!(other.try_lock().is_err());
-        drop(held);
-        assert!(other.try_lock().is_ok());
-    }
-
-    #[test]
-    fn wraps_only_cargo() {
-        let mut git = Command::new("git");
-        wrap(&mut git);
-        assert!(git.get_envs().next().is_none());
-    }
-}

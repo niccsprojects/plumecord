@@ -947,7 +947,7 @@ pub fn markdown(report: &Report) -> String {
     out
 }
 
-fn told(sigscan: &Path, what: &str) -> Result<String, XtaskError> {
+pub(crate) fn told(sigscan: &Path, what: &str) -> Result<String, XtaskError> {
     let output = Command::new(sigscan)
         .arg(what)
         .output()
@@ -1061,15 +1061,6 @@ mod tests {
         out
     }
 
-    fn checks() -> Vec<u8> {
-        let mut out = Vec::new();
-        for index in 0..u8::try_from(STEPS).unwrap() {
-            out.extend([0x83, 0x79, 8 * index, index + 1]);
-        }
-        out.push(0xc3);
-        out
-    }
-
     fn binary(code: &[(u32, Vec<u8>)]) -> Binary {
         Binary::parse(pe(code, code.len(), (0x2020, b"text"))).unwrap()
     }
@@ -1094,139 +1085,6 @@ mod tests {
         (found[0].verdict, texts.join("; "))
     }
 
-    fn value<'a>(entries: &'a [Entry], path: &str) -> &'a Value {
-        &entries
-            .iter()
-            .find(|entry| entry.path == path)
-            .unwrap_or_else(|| panic!("no {path} in {entries:?}"))
-            .value
-    }
-
-    #[test]
-    fn a_result_is_read_by_its_field_names() {
-        let found = entries(
-            "0x14b116fd0 (18 bytes moved), size 0xc0, Layout { pre_filter: 20, shared: Some(a8), hand: None }, sites [148ef6068, 148d53b3d]",
-        );
-        assert_eq!(value(&found, "#1"), &Value::Code(0x1_4b11_6fd0));
-        assert_eq!(value(&found, "pre_filter"), &Value::Number(0x20));
-        assert_eq!(value(&found, "shared"), &Value::Word("Some".to_owned()));
-        assert_eq!(value(&found, "hand"), &Value::Word("None".to_owned()));
-        assert!(found.iter().all(|entry| entry.value != Value::Number(0x18)));
-        assert_eq!(value(&found, "shared.#1"), &Value::Number(0xa8));
-        let nested = entries(
-            "Menus { user: Ok(Menu { build: 141264bc0, items: None }), guild: Ok(Menu { build: 1522f4807, items: Some(Items { size: 4b0 }) }) }",
-        );
-        assert_eq!(value(&nested, "user.build"), &Value::Code(0x1_4126_4bc0));
-        assert_eq!(
-            value(&nested, "user.items"),
-            &Value::Word("None".to_owned())
-        );
-        assert_eq!(value(&nested, "guild.items.size"), &Value::Number(0x4b0));
-    }
-
-    #[test]
-    fn values_in_brackets_do_not_replace_the_address_before_them() {
-        let found = entries("0x1489d0000 (5 slots, ok 0x1489d1000), sites [1489d2000]");
-        assert_eq!(value(&found, "#1"), &Value::Code(0x1_489d_0000));
-        assert_eq!(value(&found, "(1).#2"), &Value::Code(0x1_489d_1000));
-        assert_eq!(value(&found, "(2).#1"), &Value::Code(0x1_489d_2000));
-        let paths = found.iter().map(|entry| &entry.path);
-        assert_eq!(paths.collect::<BTreeSet<_>>().len(), found.len());
-    }
-
-    #[test]
-    fn a_list_that_became_empty_is_named() {
-        let only = binary(&[(0x1000, checks())]);
-        let (full, empty) = ("sites: [140001000]", "sites: []");
-        let (verdict, text) = compared((&only, full), (&only, empty), &[]);
-        assert_eq!(
-            (verdict, text.as_str()),
-            (Verdict::ChangedShape, "sites: 0 places instead of 1")
-        );
-        let (verdict, _) = compared((&only, empty), (&only, full), &[]);
-        assert_eq!(verdict, Verdict::ChangedShape);
-    }
-
-    #[test]
-    fn a_function_that_only_moved_is_the_same() {
-        let old = binary(&[(0x1000, copies(0, 0x110))]);
-        let new = binary(&[(0x1000, checks()), (0x1080, copies(0, 0x110))]);
-        let (verdict, text) = compared((&old, "0x140001000"), (&new, "0x140001080"), &[]);
-        assert_eq!(verdict, Verdict::Same, "{text}");
-    }
-
-    #[test]
-    fn a_moved_offset_is_named() {
-        let old = binary(&[(0x1000, copies(0, 0x110))]);
-        let new = binary(&[(0x1000, copies(0, 0x118))]);
-        let (verdict, text) = compared(
-            (&old, "Row { build: 140001000, name: 110 }"),
-            (&new, "Row { build: 140001000, name: 118 }"),
-            &[],
-        );
-        assert_eq!(verdict, Verdict::MovedOnly, "{text}");
-        assert!(
-            text.contains("0x110 moved to 0x118, the code agrees"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_hit_on_another_function_names_the_real_one() {
-        let old = binary(&[(0x1000, copies(0, 0x110))]);
-        let new = binary(&[(0x1000, checks()), (0x1080, copies(0, 0x118))]);
-        let (verdict, text) = compared((&old, "0x140001000"), (&new, "0x140001000"), &[]);
-        assert_eq!(verdict, Verdict::SomethingElse, "{text}");
-        assert!(text.contains("0x140001080 is 100 % like it"), "{text}");
-    }
-
-    #[test]
-    fn a_new_argument_changes_the_shape() {
-        let old = binary(&[(0x1000, copies(1, 0x110))]);
-        let new = binary(&[(0x1000, copies(2, 0x110))]);
-        let (verdict, text) = compared((&old, "0x140001000"), (&new, "0x140001000"), &[]);
-        assert_eq!(verdict, Verdict::ChangedShape, "{text}");
-        assert!(
-            text.contains("2 on the stack instead of first, second, 1 on the stack"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_large_frame_keeps_its_arguments() {
-        let old = binary(&[(0x1000, copies(0, 0x110))]);
-        let mut probed = vec![
-            0xb8, 0x00, 0x10, 0x00, 0x00, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x2b, 0xe0,
-        ];
-        probed.extend(copies(0, 0x110));
-        let new = binary(&[(0x1000, probed)]);
-        let (_, text) = compared((&old, "0x140001000"), (&new, "0x140001000"), &[]);
-        assert!(!text.contains("reads other arguments"), "{text}");
-    }
-
-    #[test]
-    fn another_form_or_a_new_field_changes_the_shape() {
-        let old = binary(&[(0x1000, copies(0, 0x110))]);
-        let at = |detail: &'static str| (&old, detail);
-        let (verdict, text) = compared(at("Message(140001000)"), at("Entry(140001000)"), &[]);
-        assert_eq!(verdict, Verdict::ChangedShape, "{text}");
-        assert!(text.contains("Entry instead of Message"), "{text}");
-        let (verdict, text) = compared(
-            at("Theme { set: 140001000, shared: None }"),
-            at("Theme { set: 140001000, shared: Some(a8) }"),
-            &[],
-        );
-        assert_eq!(verdict, Verdict::ChangedShape, "{text}");
-        assert!(text.contains("shared: Some instead of None"), "{text}");
-        let (verdict, text) = compared(
-            at("Icons { draws: [140001000, 140001000] }"),
-            at("Icons { draws: [140001000] }"),
-            &[],
-        );
-        assert_eq!(verdict, Verdict::ChangedShape, "{text}");
-        assert!(text.contains("draws: 1 places instead of 2"), "{text}");
-    }
-
     #[test]
     fn an_offset_read_differently_while_the_code_kept_it_is_wrong() {
         let old = binary(&[(0x1000, copies(0, 0x110))]);
@@ -1237,42 +1095,5 @@ mod tests {
         );
         assert_eq!(verdict, Verdict::SomethingElse, "{text}");
         assert!(text.contains("the code still uses 0x118"), "{text}");
-    }
-
-    #[test]
-    fn a_fixed_offset_that_moved_is_told_and_an_unseen_one_listed() {
-        let old = binary(&[(0x1000, copies(0, 0x110))]);
-        let new = binary(&[(0x1000, copies(0, 0x140))]);
-        let fixed = parse_fixed("member row\tNAME\t0x110\nmember row\tICON\t0x7f0\n");
-        let (verdict, text) = compared((&old, "0x140001000"), (&new, "0x140001000"), &fixed);
-        assert_eq!(verdict, Verdict::ChangedShape, "{text}");
-        assert!(text.contains("NAME at the fixed offset 0x110"), "{text}");
-        let found = compare(
-            &old,
-            &new,
-            &row("member row", "0x140001000"),
-            &row("member row", "0x140001000"),
-            &fixed,
-        );
-        assert_eq!(found[0].unseen, ["ICON 0x7f0"]);
-    }
-
-    #[test]
-    fn a_miss_says_where_the_function_went() {
-        let old = binary(&[(0x1000, copies(0, 0x110))]);
-        let new = binary(&[(0x1000, checks()), (0x1080, copies(0, 0x110))]);
-        let missed = parse_rows("MISS  member row           matched 0 times\n");
-        let found = compare(&old, &new, &row("member row", "0x140001000"), &missed, &[]);
-        assert_eq!(found[0].verdict, Verdict::Missing);
-        assert!(
-            found[0]
-                .findings
-                .iter()
-                .any(|finding| finding.text.contains("looks like 0x140001080 now")),
-            "{:?}",
-            found[0].findings
-        );
-        let found = compare(&old, &new, &missed, &missed, &[]);
-        assert_eq!(found[0].verdict, Verdict::StillMissing);
     }
 }

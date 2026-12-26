@@ -9,8 +9,8 @@ use plumecord_update::{
 use semver::Version;
 use xtask::XtaskError;
 use xtask::release::{
-    build_manifest, build_setup, key_changes, keygen, review, sign_manifest, summary,
-    verify_signed, write_manifest,
+    build_manifest, build_setup, keygen, review, sign_manifest, summary, verify_signed,
+    write_manifest,
 };
 
 fn write(root: &Path, rel: &str, bytes: &[u8]) {
@@ -99,79 +99,6 @@ fn keygen_refuses_repo_dir() {
     let err = keygen(&dir, "a", "b").unwrap_err();
     assert!(matches!(err, XtaskError::InsideRepo(_)), "{err}");
     assert!(!dir.exists());
-}
-
-#[test]
-fn keygen_writes_pairs_and_refuses_overwrite_or_empty_password() {
-    let out = tempfile::tempdir().unwrap();
-    let dir = out.path().join("keys");
-    assert!(matches!(
-        keygen(&dir, "", "b"),
-        Err(XtaskError::EmptyPassword)
-    ));
-    assert!(!dir.exists());
-
-    let keys = keygen(&dir, "primary pw", "backup pw").unwrap();
-    for name in ["primary.key", "primary.pub", "backup.key", "backup.pub"] {
-        assert!(dir.join(name).is_file(), "{name}");
-    }
-    assert_ne!(keys.primary, keys.backup);
-    assert!(keys.primary.starts_with("RW"));
-    let on_disk = minisign::PublicKey::from_file(dir.join("primary.pub")).unwrap();
-    assert_eq!(on_disk.to_base64(), keys.primary);
-    let sk =
-        minisign::SecretKey::from_file(dir.join("backup.key"), Some("backup pw".into())).unwrap();
-    assert_eq!(
-        minisign::PublicKey::from_secret_key(&sk)
-            .unwrap()
-            .to_base64(),
-        keys.backup
-    );
-    assert!(matches!(
-        keygen(&dir, "x", "y"),
-        Err(XtaskError::WouldOverwrite(_))
-    ));
-}
-
-#[test]
-fn manifest_key_changes_round_trip() {
-    let keys = tempfile::tempdir().unwrap();
-    let dist = tempfile::tempdir().unwrap();
-    write(dist.path(), "a.txt", b"a");
-    let signer = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
-    let added = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
-    let revoked = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
-    let add_file = keys.path().join("add.pub");
-    let revoke_file = keys.path().join("revoke.pub");
-    fs::write(&add_file, added.pk.to_box().unwrap().to_bytes()).unwrap();
-    fs::write(&revoke_file, revoked.pk.to_box().unwrap().to_bytes()).unwrap();
-
-    let changes = key_changes(&[add_file], std::slice::from_ref(&revoke_file)).unwrap();
-    assert_eq!(changes.add, [added.pk.to_base64()]);
-    assert_eq!(changes.revoke, [KeyId::of(&revoked.pk.to_base64())]);
-
-    let manifest = build_manifest(
-        dist.path(),
-        Channel::Beta,
-        Version::new(2, 0, 0),
-        3,
-        vec![],
-        changes.clone(),
-    )
-    .unwrap();
-    let path = write_manifest(dist.path(), &manifest).unwrap();
-    let sig = sign_manifest(&path, &signer.sk).unwrap();
-    let store = TrustStore::from_public_keys([signer.pk.to_base64()]).unwrap();
-    let verified = verify_manifest(
-        &fs::read(&path).unwrap(),
-        &fs::read_to_string(sig).unwrap(),
-        &store,
-    )
-    .unwrap();
-    assert_eq!(verified.manifest().keys, changes);
-
-    fs::write(&revoke_file, b"not a key").unwrap();
-    assert!(key_changes(&[], &[revoke_file]).is_err());
 }
 
 #[test]

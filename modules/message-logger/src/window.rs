@@ -984,6 +984,19 @@ fn fitted(width: u64, height: u64) -> Option<(u32, u32)> {
     ))
 }
 
+fn sized(url: String, width: u32, height: u32) -> String {
+    let proxied = DISCORD_FILES[1..].iter().any(|host| url.starts_with(host));
+    if !proxied || url.contains("width=") {
+        return url;
+    }
+    let join = match url.split_once('?') {
+        None => "?",
+        Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+        Some(_) => "&",
+    };
+    format!("{url}{join}width={width}&height={height}")
+}
+
 fn pictures(snapshot: &Json) -> Vec<Node> {
     let list = |key: &str| snapshot.get(key).map_or_default(|list: Json| list.items());
     let embedded = list("embeds")
@@ -1010,11 +1023,17 @@ fn pictures(snapshot: &Json) -> Vec<Node> {
         .chain(embedded)
         .filter_map(|picture| {
             let number = |key: &str| picture.get(key).and_then(|value| value.unsigned());
-            let (width, height) = fitted(number("width")?, number("height")?)?;
+            let whole = number("width")?;
+            let (width, height) = fitted(whole, number("height")?)?;
             let url = ["proxy_url", "url"]
                 .into_iter()
                 .find_map(|key| picture.get(key)?.text())
                 .filter(|url| DISCORD_FILES.iter().any(|host| url.starts_with(host)))?;
+            let url = if whole > u64::from(width) * 2 {
+                sized(url, width * 2, height * 2)
+            } else {
+                url
+            };
             create(
                 Hook::Window,
                 &Component::Image(Image { url, width, height }),

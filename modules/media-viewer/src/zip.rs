@@ -34,7 +34,6 @@ const ASKING: u16 = 202;
 
 struct Zip {
     url: String,
-    bytes: Vec<u8>,
     listing: Listing,
     root: Folder,
 }
@@ -71,10 +70,12 @@ struct Attached {
     url: String,
 }
 
+type Loaded = (Arc<Zip>, Arc<Vec<u8>>);
+
 thread_local! {
     static PANELS: RefCell<BTreeMap<u64, Panel>> = const { RefCell::new(BTreeMap::new()) };
     static LINKS: RefCell<Links> = RefCell::new(Links::default());
-    static LAST: RefCell<Option<Arc<Zip>>> = const { RefCell::new(None) };
+    static LAST: RefCell<Option<Loaded>> = const { RefCell::new(None) };
     static OPENED: RefCell<Option<Opened>> = const { RefCell::new(None) };
 }
 
@@ -127,21 +128,22 @@ async fn download(url: &str) -> Result<Vec<u8>, &'static str> {
     Ok(response.body)
 }
 
-async fn load(url: String) -> Result<Arc<Zip>, &'static str> {
-    let last = LAST.with_borrow(|last| last.clone().filter(|last| last.url == url));
+async fn load(url: &str) -> Result<Loaded, &'static str> {
+    let last = LAST.with_borrow(|last| last.clone().filter(|(zip, _)| zip.url == url));
     if let Some(last) = last {
         return Ok(last);
     }
-    let bytes = download(&url).await?;
+    LAST.take();
+    let bytes = download(url).await?;
     let listing = zip_entries(&bytes).map_err(ZipError::text)?;
     let zip = Arc::new(Zip {
-        url,
+        url: url.to_owned(),
         root: folders(&listing.entries),
-        bytes,
         listing,
     });
-    LAST.set(Some(Arc::clone(&zip)));
-    Ok(zip)
+    let loaded = (zip, Arc::new(bytes));
+    LAST.set(Some(loaded.clone()));
+    Ok(loaded)
 }
 
 pub async fn toggle(message: &Message) {
@@ -160,7 +162,7 @@ pub async fn toggle(message: &Message) {
         toast("The preview could not be opened");
         return;
     }
-    let loaded = load(url).await;
+    let loaded = load(&url).await;
     match &loaded {
         Ok(_) => say_once(Level::Info, "zip preview: listed a zip"),
         Err(refused) => say_once(Level::Info, &format!("zip preview: refused, {refused}")),
@@ -170,7 +172,7 @@ pub async fn toggle(message: &Message) {
             return;
         };
         match loaded {
-            Ok(zip) => {
+            Ok((zip, _)) => {
                 panel.zip = Some(zip);
                 panel.draw(id);
             }
@@ -281,9 +283,11 @@ async fn save() {
 }
 
 async fn open(zip: &Zip, at: usize) -> Option<()> {
+    let (zip, whole) = load(&zip.url).await.ok()?;
     let entry = zip.listing.entries.get(at)?;
     let how = opens(entry)?;
-    let bytes = unpacked(&zip.bytes, &zip.listing, entry)?;
+    let bytes = unpacked(&whole, &zip.listing, entry)?;
+    drop(whole);
     let picture = if how == Opens::Picture {
         let address = post(OWN_PICTURE.to_owned(), bytes.clone(), KEPT).await?;
         Some(String::from_utf8(address).ok()?)

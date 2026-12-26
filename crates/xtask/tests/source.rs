@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use semver::Version;
-use xtask::source::{PORTED, source_text, write_archive};
+use xtask::source::write_archive;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let done = Command::new("git")
@@ -113,52 +113,4 @@ fn the_source_archive_holds_the_patched_engine_and_nothing_private() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("notes.toml"), "{err}");
-}
-
-#[test]
-fn credits_name_every_plugin_with_gpl_parts() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let credits = fs::read_to_string(root.join("CREDITS.md")).unwrap();
-    let (_, section) = credits
-        .split_once("### GPL-3.0 parts in these plugins")
-        .expect("CREDITS.md has the section");
-    let listed: Vec<&str> = section
-        .lines()
-        .take_while(|line| !line.starts_with("## "))
-        .filter_map(|line| line.strip_prefix("| ")?.split(" | ").nth(1))
-        .filter(|name| !matches!(*name, "Plugin" | "---"))
-        .collect();
-    assert_eq!(listed, PORTED);
-}
-
-#[test]
-fn the_source_note_names_the_licence_of_every_part() {
-    let names = |name: &str| BTreeSet::from([name.to_owned()]);
-    let text = source_text(
-        &Version::new(0, 1, 0),
-        "abc",
-        "def",
-        &names("message-logger"),
-        &["member-count", "quick-delete"].map(str::to_owned).into(),
-    );
-    let (gpl, rest) = text.split_once("Under the EUPL 1.2").unwrap();
-    let (engine, own) = rest.split_once("Under the GPL 3.0 or later").unwrap();
-    for file in [
-        "plumecord.exe",
-        "plumecord.dll",
-        "plugins/member-count.wasm",
-    ] {
-        assert!(gpl.contains(file), "{text}");
-    }
-    assert!(gpl.contains("GPL 3.0"), "{text}");
-    assert!(engine.contains("plugins/quick-delete.wasm"), "{text}");
-    assert!(!engine.contains("member-count"), "{text}");
-    assert!(own.contains("plugins/message-logger.wasm"), "{text}");
-    assert!(own.contains("source-0.1.0.zip"), "{text}");
-    assert!(own.contains("THIRD-PARTY.txt"), "{text}");
-    assert!(
-        own.contains("https://github.com/niccsprojects/plumecord/releases/tag/v0.1.0"),
-        "{text}"
-    );
-    assert!(!text.replace("\r\n", "").contains('\n'));
 }

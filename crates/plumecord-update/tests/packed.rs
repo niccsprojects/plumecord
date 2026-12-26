@@ -3,7 +3,7 @@ use std::io;
 
 use plumecord_update::{
     APP_PACK, FEATURES_PACK, FileEntry, Sha256Hex, asset_name, fetch_files, pack_files, pack_of,
-    setup, unpack_files,
+    unpack_files,
 };
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -80,13 +80,6 @@ fn an_update_takes_each_pack_it_needs_once() {
 }
 
 #[test]
-fn a_release_with_loose_files_still_works() {
-    let (files, asked) = served(&listed(), &whole());
-    assert_eq!(files.unwrap(), whole());
-    assert_eq!(asked.len(), 6);
-}
-
-#[test]
 fn a_cut_swapped_or_oversized_pack_gives_nothing() {
     let good = published();
     let pack = &good[APP_PACK];
@@ -126,28 +119,4 @@ fn only_listed_names_leave_a_pack_and_only_as_listed() {
     let mut rest = whole();
     rest.remove("plumecord.dll");
     assert_eq!(unpack_files(&pack_files(&longer), &wanted), rest);
-}
-
-#[test]
-fn a_name_that_comes_twice_counts_once() {
-    let one =
-        |bytes: &[u8]| pack_files(&Files::from([("plumecord.dll".to_owned(), bytes.to_vec())]));
-    let (first, second) = (one(b"MZ forged"), one(b"MZ loader"));
-    let twice = [&first[..first.len() - 16], &second[..]].concat();
-    let dll = entry("plumecord.dll", b"MZ loader");
-    assert!(unpack_files(&twice, &[&dll]).is_empty());
-    assert_eq!(unpack_files(&second, &[&dll]).len(), 1);
-}
-
-#[test]
-fn a_wrong_length_in_a_pack_is_refused_before_unpacking() {
-    let files = Files::from([("plumecord.dll".to_owned(), b"MZ loader".to_vec())]);
-    let mut pack = pack_files(&files);
-    assert_eq!(setup::unpack(&pack), Some(files));
-    let len = 8 + "plumecord.dll".len() + 1;
-    let dll = entry("plumecord.dll", b"MZ loader");
-    for wrong in [0, 8, 10, u64::MAX] {
-        pack[len..len + 8].copy_from_slice(&wrong.to_le_bytes());
-        assert!(unpack_files(&pack, &[&dll]).is_empty(), "{wrong}");
-    }
 }

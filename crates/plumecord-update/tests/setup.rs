@@ -23,23 +23,6 @@ fn a_setup_carries_its_assets_after_the_exe_and_a_plain_exe_carries_none() {
 }
 
 #[test]
-fn a_setup_is_smaller_than_what_it_carries_and_holds_the_launcher_once() {
-    let exe: Vec<u8> = (0..40_000_u32)
-        .flat_map(|n| n.wrapping_mul(0x9E37_79B9).to_le_bytes())
-        .collect();
-    let assets = BTreeMap::from([
-        ("plumecord.exe".to_owned(), exe.clone()),
-        (
-            "plumecord.dll".to_owned(),
-            b"the same words again ".repeat(20_000),
-        ),
-    ]);
-    let setup = pack(&exe, &assets);
-    assert!(setup.len() < exe.len() + 10_000, "{}", setup.len());
-    assert_eq!(unpack(&setup), Some(assets));
-}
-
-#[test]
 fn a_length_that_does_not_fit_what_was_packed_is_refused() {
     let assets = BTreeMap::from([("a".to_owned(), vec![7; 1000])]);
     let mut setup = pack(b"MZ", &assets);

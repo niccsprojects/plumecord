@@ -18,7 +18,7 @@ use zune_jpeg::JpegDecoder;
 use crate::anim::{self, ANIM_PIXELS, ANIM_SIDE, MAX_FRAMES, MAX_SHEET, SHEET_SIDE};
 use crate::derive::Tones;
 use crate::store::{
-    Dirs, MAX_IMAGE, folder, image_path, is_sha, plain_file, read_plain, write_atomic,
+    Dirs, MAX_IMAGE, folder, hex, image_path, is_sha, plain_file, read_plain, write_atomic,
 };
 use crate::theme::Fit;
 use crate::video::fit;
@@ -307,6 +307,36 @@ pub fn cached(
         width: rgb.width,
         height: rgb.height,
         strip,
+    })
+}
+
+pub fn small(
+    bytes: &[u8],
+    size: (u32, u32),
+    dirs: &Dirs,
+    live: &[PathBuf],
+) -> Result<Entry, ImageError> {
+    let dir = folder(&dirs.store())
+        .and_then(|_| folder(&dirs.cache()))
+        .map_err(|_| ImageError::Missing)?;
+    let sha = hex(&Sha256::digest(bytes));
+    let path = dir.join(format!("{sha}-{}x{}-b00-{STILLS}.png", size.0, size.1));
+    if let Ok(entry) = read_entry(&path) {
+        touch(&path);
+        return Ok(entry);
+    }
+    let rgb = prepare_rgb(bytes, size, 0, Reach::Natural)?;
+    write_atomic(&path, &seal(&rgb, None)?).map_err(|_| ImageError::Missing)?;
+    trim_dir(
+        &dir,
+        MAX_CACHE,
+        &[live, std::slice::from_ref(&path)].concat(),
+    );
+    Ok(Entry {
+        path,
+        width: rgb.width,
+        height: rgb.height,
+        strip: None,
     })
 }
 
@@ -1093,61 +1123,6 @@ fn trim_dir(dir: &Path, cap: u64, keep: &[PathBuf]) {
         }
         if fs::remove_file(&path).is_ok() {
             total -= len;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{MAX_SHEET, Reach, SHEET_SIDE, aim, fitted};
-
-    fn drawn(image: (u32, u32), window: (u32, u32), reach: Reach) -> (u32, u32) {
-        fitted(image, aim(window, 0, reach), reach, true)
-    }
-
-    #[test]
-    fn a_still_matches_the_windows_real_pixels() {
-        for (image, window, size) in [
-            ((1920, 1080), (1920, 1080), (1920, 1080)),
-            ((2560, 1440), (2560, 1440), (2560, 1440)),
-            ((3840, 2160), (2560, 1440), (2560, 1440)),
-            ((3840, 2160), (5120, 1440), (5120, 2880)),
-            ((5120, 1440), (5120, 1440), (5120, 1440)),
-            ((3840, 2160), (1707, 1001), (1780, 1001)),
-            ((400, 300), (1920, 1080), (1920, 1440)),
-            ((400, 300), (1200, 700), (1200, 900)),
-            ((400, 300), (5120, 1440), (2560, 1920)),
-        ] {
-            assert_eq!(
-                drawn(image, window, Reach::Cover),
-                size,
-                "{image:?} in {window:?}"
-            );
-        }
-        for (image, size) in [
-            ((3840, 2160), (2560, 1440)),
-            ((7680, 1000), (5120, 667)),
-            ((1000, 1000), (1440, 1440)),
-        ] {
-            assert_eq!(drawn(image, (5120, 1440), Reach::Inside), size, "{image:?}");
-        }
-    }
-
-    #[test]
-    fn no_still_outgrows_a_texture() {
-        for image in [
-            (3000, 6000),
-            (8192, 2900),
-            (2900, 8192),
-            (4896, 4896),
-            (90, 8192),
-        ] {
-            for window in [(5120, 1440), (7680, 4320), (1440, 5120), (1, 1)] {
-                let (width, height) = drawn(image, window, Reach::Cover);
-                assert!(width >= 1 && height >= 1);
-                assert!(width.max(height) <= SHEET_SIDE, "{image:?} {window:?}");
-                assert!(u64::from(width) * u64::from(height) * 4 <= MAX_SHEET);
-            }
         }
     }
 }

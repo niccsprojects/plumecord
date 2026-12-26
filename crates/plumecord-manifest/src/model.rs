@@ -81,19 +81,6 @@ impl Module {
     }
 
     #[must_use]
-    pub fn unclaimed<'a>(&self, settings: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-        let shipped = self.switches().collect::<Vec<_>>();
-        if shipped.len() < 2 {
-            return Vec::new();
-        }
-        settings
-            .into_iter()
-            .filter(|key| !self.toggles.iter().any(|toggle| toggle.id.as_str() == *key))
-            .filter(|key| !shipped.iter().any(|toggle| toggle.claims(key)))
-            .collect()
-    }
-
-    #[must_use]
     pub fn component_grants(&self) -> BTreeSet<Grant> {
         let shipped = self
             .switches()

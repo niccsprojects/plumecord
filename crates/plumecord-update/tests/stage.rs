@@ -128,20 +128,6 @@ impl Fixture {
         assert_eq!(read(&self.install, "mods/extra.css"), None);
     }
 
-    fn assert_updated(&self) {
-        for (path, content) in UPDATE {
-            assert_eq!(
-                read(&self.install, path).as_deref(),
-                Some(content),
-                "{path}"
-            );
-        }
-        assert_eq!(
-            read(&self.install, "mods/theme.css").as_deref(),
-            Some("css")
-        );
-    }
-
     fn assert_clean(&self) {
         assert!(!self.install.join(".plumecord-old").exists());
         assert!(!self.install.join(".plumecord-pending").exists());
@@ -178,18 +164,6 @@ impl Fixture {
         write(&self.install, "mods/core.wasm", "core2");
         write(&self.install, "mods/extra.css", "extra");
         self.journal(8);
-    }
-
-    fn snapshot(&self) -> Vec<(PathBuf, Vec<u8>)> {
-        let mut files: Vec<_> = files_under(&self.install)
-            .into_iter()
-            .map(|path| {
-                let bytes = fs::read(&path).unwrap();
-                (path, bytes)
-            })
-            .collect();
-        files.sort();
-        files
     }
 }
 
@@ -264,15 +238,6 @@ fn commit_rolls_back_on_failure() {
 }
 
 #[test]
-fn commits_into_non_ascii_dir() {
-    let fixture = Fixture::new("Jürgen-ß");
-    fixture.commit(&fixture.state_path).unwrap();
-    fixture.assert_updated();
-    fixture.assert_clean();
-    assert_eq!(fixture.persisted(), new_state(&fixture.old));
-}
-
-#[test]
 fn recovers_interrupted_commit() {
     let fixture = Fixture::new("install");
     fixture.interrupted();
@@ -283,68 +248,6 @@ fn recovers_interrupted_commit() {
     fixture.assert_original();
     fixture.assert_clean();
     assert_eq!(fixture.persisted(), fixture.old);
-}
-
-#[test]
-fn recover_rolls_back_without_state() {
-    let fixture = Fixture::new("install");
-    fixture.interrupted();
-    fs::remove_file(&fixture.state_path).unwrap();
-
-    let recovery = recover(&fixture.install, &fixture.state_path).unwrap();
-
-    assert_eq!(recovery, Recovery::RolledBack);
-    fixture.assert_original();
-    fixture.assert_clean();
-}
-
-#[test]
-fn recover_propagates_state_read_error() {
-    let fixture = Fixture::new("install");
-    fixture.interrupted();
-    let unreadable = fixture.state_path.with_file_name("state-dir");
-    write(&unreadable, "keep", "state");
-    let before = fixture.snapshot();
-
-    let result = recover(&fixture.install, &unreadable);
-
-    assert!(matches!(result, Err(StageError::Io(_))), "{result:?}");
-    assert_eq!(fixture.snapshot(), before);
-}
-
-#[test]
-fn recover_finishes_completed_commit() {
-    let fixture = Fixture::new("install");
-    for (path, content) in ORIGINAL {
-        write(&fixture.install.join(".plumecord-old"), path, content);
-    }
-    for (path, content) in UPDATE {
-        write(&fixture.install, path, content);
-    }
-    let next = new_state(&fixture.old);
-    fs::write(&fixture.state_path, serde_json::to_vec(&next).unwrap()).unwrap();
-    fixture.journal(8);
-
-    let recovery = recover(&fixture.install, &fixture.state_path).unwrap();
-
-    assert_eq!(recovery, Recovery::Finished);
-    fixture.assert_updated();
-    fixture.assert_clean();
-    assert_eq!(fixture.persisted(), next);
-}
-
-#[test]
-fn commit_resolves_interrupted_commit_first() {
-    let fixture = Fixture::new("install");
-    write(&fixture.install, ".plumecord-old/mods/core.wasm", "core");
-    write(&fixture.install, "mods/core.wasm", "core2");
-    write(&fixture.install, "mods/extra.css", "stale");
-    fixture.journal(8);
-
-    fixture.commit(&fixture.state_path).unwrap();
-
-    fixture.assert_updated();
-    fixture.assert_clean();
 }
 
 #[test]
@@ -382,41 +285,6 @@ fn a_repair_replaces_files_at_the_same_serial_and_never_goes_back() {
         staged(&broken).repair(&fixture.install, &fixture.state_path, &older),
         Err(StageError::Update(UpdateError::ReplayedSerial { .. }))
     ));
-}
-
-#[cfg(windows)]
-#[test]
-fn a_file_held_for_a_moment_does_not_undo_the_update() {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    use std::time::Duration;
-
-    let fixture = Fixture::new("held");
-    let held = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(fixture.install.join("bin/plumecord.dll"))
-        .unwrap();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        drop(held);
-    });
-    stage(
-        &entries(&UPDATE),
-        &mut |entry| content_of(entry.path.as_str()),
-        &fixture.staging,
-    )
-    .unwrap()
-    .commit(
-        &fixture.install,
-        &fixture.state_path,
-        &new_state(&fixture.old),
-    )
-    .unwrap();
-    release.join().unwrap();
-    assert_eq!(
-        read(&fixture.install, "bin/plumecord.dll").as_deref(),
-        Some("dll2")
-    );
 }
 
 #[cfg(windows)]

@@ -1,0 +1,1494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:22:20 +0100
+Subject: [PATCH 128/129] Open Discord with its own icon, without one of ours
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/helper.rs                | 284 ++++++++++++++++++---
+ crates/inject/src/main.rs                  | 132 +++++++---
+ crates/inject/src/setup_window.rs          |  10 +-
+ crates/inject/src/shortcuts.rs             | 187 +++++++++-----
+ crates/inject/src/start.rs                 |   9 +
+ crates/inject/src/update.rs                |   2 +
+ crates/runtime-desktop/src/gpui.rs         |   6 +-
+ crates/runtime-desktop/src/gpui/general.rs | 129 ++--------
+ crates/runtime-desktop/src/lib.rs          |  28 +-
+ crates/runtime-desktop/src/recovery.rs     |   2 +-
+ crates/ui-desktop/src/lib.rs               |   2 +
+ crates/ui-desktop/src/windows.rs           |  42 +++
+ 12 files changed, 570 insertions(+), 263 deletions(-)
+
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index 371a0020d..9c5d44d7a 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -47,6 +47,7 @@ use plumecord_discovery::{
+       HoldState,
+    },
+    startup::{
++      self,
+       ALWAYS_KEY,
+       HELPER_ARG,
+       LOGIN_ARG,
+@@ -54,6 +55,7 @@ use plumecord_discovery::{
+ };
+ 
+ use crate::{
++   hkcu::Hkcu,
+    update::{
+       LAUNCHER,
+       LOADER,
+@@ -102,6 +104,12 @@ const QUERY_LIMITED: u32 = 0x1000;
+ const ALREADY_EXISTS: i32 = 183;
+ const WAIT_ABANDONED: u32 = 0x80;
+ const WINDOW_CLASS: &str = "Zed::Window";
++const CANT_START: &str = "Plumecord couldn't start, so Discord is open without it.\n\nIf an antivirus \
++                          blocked it, allow Plumecord there. If its files are gone, run the setup \
++                          again.";
++const TAKES_OVER: u32 = 10_000;
++const RAN_WELL: Duration = Duration::from_secs(20);
++const LOOK_AGAIN: Duration = Duration::from_secs(2);
+ const FIRST_UPDATE_CHECK: Duration = Duration::from_mins(10);
+ const UPDATE_CHECK_EVERY: Duration = Duration::from_hours(4);
+ 
+@@ -135,6 +143,7 @@ unsafe extern "system" {
+    fn UnhookWinEvent(hook: Handle) -> i32;
+    fn GetClassNameW(window: Handle, name: *mut u16, len: i32) -> i32;
+    fn GetWindowThreadProcessId(window: Handle, process: *mut u32) -> u32;
++   fn GetLastInputInfo(info: *mut [u32; 2]) -> i32;
+    fn EnumWindows(callback: unsafe extern "system" fn(Handle, isize) -> i32, data: isize) -> i32;
+    fn GetMessageW(msg: *mut Msg, window: Handle, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+@@ -156,6 +165,7 @@ unsafe extern "system" {
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    fn SetEvent(event: Handle) -> i32;
+    fn GetLastError() -> i32;
++   fn GetTickCount() -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Handle;
+    fn CloseHandle(handle: Handle) -> i32;
+@@ -173,6 +183,7 @@ unsafe extern "system" {
+       kernel: *mut u64,
+       user: *mut u64,
+    ) -> i32;
++   fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+    fn GetSystemTimeAsFileTime(now: *mut u64);
+    fn TerminateProcess(process: Handle, code: u32) -> i32;
+    fn RegisterWaitForSingleObject(
+@@ -212,6 +223,18 @@ pub fn age(created: u64) -> Duration {
+    Duration::from_nanos(now().saturating_sub(created).saturating_mul(100))
+ }
+ 
++fn untouched(age: Duration) -> bool {
++   let mut input = [8, 0];
++   // SAFETY: a `LASTINPUTINFO` with its size set.
++   let idle = unsafe {
++      if GetLastInputInfo(&raw mut input) == 0 {
++         return false;
++      }
++      GetTickCount().wrapping_sub(input[1])
++   };
++   i32::try_from(idle).is_ok() && Duration::from_millis(idle.into()) > age
++}
++
+ fn post(message: u32, wparam: usize, lparam: isize) {
+    unsafe { PostThreadMessageW(MAIN_THREAD.load(Ordering::Acquire), message, wparam, lparam) };
+ }
+@@ -307,6 +330,23 @@ impl Process {
+    fn alive(&self) -> bool {
+       unsafe { WaitForSingleObject(self.0, 0) != 0 }
+    }
++
++   fn closed_by_hand(&self) -> bool {
++      let (mut created, mut exited, mut kernel, mut user, mut code) = (0, 0, 0, 0, 1);
++      // SAFETY: an open handle and live slots.
++      let known = unsafe {
++         GetProcessTimes(
++            self.0,
++            &raw mut created,
++            &raw mut exited,
++            &raw mut kernel,
++            &raw mut user,
++         ) != 0
++            && GetExitCodeProcess(self.0, &raw mut code) != 0
++      };
++      let ran = Duration::from_nanos(exited.saturating_sub(created).saturating_mul(100));
++      known && !self.alive() && code == 0 && ran >= RAN_WELL
++   }
+ }
+ 
+ impl Drop for Process {
+@@ -333,6 +373,10 @@ struct Helper<'a> {
+    offered:  HashMap<u32, Vanilla>,
+    backoff:  Backoff,
+    launcher: Option<(Child, Handle)>,
++   closed:   PathBuf,
++   ours:     Option<Process>,
++   told:     bool,
++   skipped:  HashSet<(u32, String)>,
+    timer:    usize,
+    updates:  usize,
+    sign_in:  Option<Instant>,
+@@ -371,59 +415,99 @@ impl Helper<'_> {
+       pick(&local, self.home, saved_root(self.home).as_deref())
+    }
+ 
+-   fn others(&self, image: &Path, pid: u32) -> (bool, bool) {
++   fn skip(&mut self, pid: u32, why: &str) {
++      if self.skipped.insert((pid, why.to_owned())) {
++         log(self.home, &format!("helper: left alone, {why}"));
++      }
++   }
++
++   fn others(&self, image: &Path, pid: u32) -> (bool, bool, bool, bool) {
+       let open = running(image);
+       let others: Vec<_> = open.iter().copied().filter(|&(_, other)| other != pid).collect();
+-      let found = others
++      let ours: Vec<u32> = others
+          .iter()
+-         .any(|&(_, other)| has_module(other, OsStr::new(LOADER)));
++         .map(|&(_, other)| other)
++         .filter(|&other| has_module(other, OsStr::new(LOADER)))
++         .collect();
++      let found = ours.iter().any(|&other| has_window(other));
++      let ending = !found && !ours.is_empty();
+       let starting =
+          crate::start::unfinished(self.home, &others).is_some_and(|start| !start.hung);
++      let plain = others.iter().any(|&(process, other)| {
++         let created = created_at(process);
++         !has_module(other, OsStr::new(LOADER))
++            && (age(created) > helper::ACT_WINDOW
++               || helper::started_by_launcher(self.home, other, created)
++                  && !crate::start::in_hooks(other))
++      });
+       close(open, false);
+-      (found, starting)
++      (found, ending, starting, plain)
+    }
+ 
+    fn consider(&mut self, pid: u32, existing: bool) {
+       let Some(process) = Process::open(pid) else {
+-         return;
++         let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
++         return self.skip(pid, &format!("a window can't be looked at, code {code}"));
+       };
+       let (Some(image), created) = (process.image(), created_at(process.0)) else {
+-         return;
++         return self.skip(pid, "a window doesn't say what program it is from");
+       };
+-      if created == 0 || !self.seen.insert((pid, created)) {
++      if created == 0 {
++         return self.skip(pid, "a window doesn't say when it started");
++      }
++      if !self.seen.insert((pid, created)) {
+          return;
+       }
+       let Some(build) = build_of(&image) else {
+          return;
+       };
+-      let Some(install) = self.install().filter(|install| {
++      let install = self.install();
++      if install.is_none() {
++         self.skip(pid, "Discord was seen, but no Phoenix is found");
++         self.look_again(pid, created, existing);
++      }
++      let Some(install) = install.filter(|install| {
+          install
+             .dir
+             .parent()
+             .zip(image.parent().and_then(Path::parent))
+             .is_some_and(|(root, parent)| same_file(root, parent))
+       }) else {
+-         return;
++         return self.skip(pid, "this Discord is not the one Plumecord starts");
+       };
+       if out_of_reach(&image) {
+-         log(self.home, &format!("helper: Discord {build} runs as administrator, left alone"));
+-         return;
++         return self.skip(pid, "Discord runs as administrator");
+       }
+       let supported = supported_builds(self.home, install.channel);
+       let moved_off = hold::moved_off(self.home, install.channel, &build, &supported);
+-      let (plumecord_running, plumecord_starting) = self.others(&image, pid);
++      let (with_window, ending, plumecord_starting, plain_in_use) = self.others(&image, pid);
++      let plumecord_running = with_window || ending && age(created) <= helper::ACT_WINDOW;
++      let with_plumecord = has_module(pid, OsStr::new(LOADER));
++      if !with_plumecord
++         && !plumecord_running
++         && self.ours.take().is_some_and(|ours| ours.closed_by_hand())
++      {
++         self.backoff.ran_well();
++      }
++      let signing_in =
++         self.sign_in.is_some_and(|began| began.elapsed() <= helper::SIGN_IN_WINDOW);
++      let age = if created > now() {
++         Duration::MAX
++      } else {
++         age(created)
++      };
+       let start = Start {
+-         by_launcher:       helper::started_by_launcher(self.home, pid, created)
+-            || has_module(pid, OsStr::new(LOADER)),
++         by_launcher:       with_plumecord
++            || helper::started_by_launcher(self.home, pid, created),
+          plumecord_running,
+          plumecord_starting,
++         plain_in_use,
+          moved_off,
+          listed: supported.contains(&build),
+          existing,
+-         signing_in:        self
+-            .sign_in
+-            .is_some_and(|began| began.elapsed() <= helper::SIGN_IN_WINDOW),
+-         age:               age(created),
++         signing_in,
++         untouched:         signing_in && untouched(age),
++         age,
+          build:             &build,
+       };
+       let conf = fs::read_to_string(conf_path(self.local, &install.dir)).unwrap_or_default();
+@@ -441,21 +525,47 @@ impl Helper<'_> {
+       if moved_off {
+          self.watch_support(!start.by_launcher);
+       }
++      if with_plumecord {
++         self.ours = Some(process);
++      }
+       match response {
+          Response::Ignore => {
+-            if self.backoff.stopped() && !start.by_launcher && !start.plumecord_running {
+-               log(
+-                  self.home,
+-                  &format!("helper: Discord {build} started without Plumecord, left alone"),
+-               );
++            if start.plumecord_running && !start.by_launcher {
++               let always = !conf_off(&conf, ALWAYS_KEY);
++               self.look_again(pid, created, existing || always);
+             }
++            let why = if with_plumecord {
++               "Discord has Plumecord"
++            } else if start.by_launcher {
++               "Plumecord started this Discord without itself"
++            } else if ending && start.plumecord_running {
++               "the Discord before is still ending"
++            } else if with_window {
++               "a Discord with Plumecord is open"
++            } else if start.moved_off {
++               "Discord was updated before Plumecord supports it"
++            } else if self.backoff.stopped(seconds) {
++               "Plumecord couldn't start a moment ago"
++            } else if start.existing && conf_off(&conf, ALWAYS_KEY) {
++               "Discord was open before the helper"
++            } else {
++               "Discord starts without Plumecord for now, see the last start"
++            };
++            self.skip(pid, why);
+          },
+          Response::Restart => {
+             log(
+                self.home,
+                &format!("helper: Discord {build} started without Plumecord, restarting it"),
+             );
+-            let hidden = start.signing_in && conf_is(&conf, "start_minimized", "true");
++            let own = startup::discord_run_name(&image)
++               .map(|name| startup::discord_startup(&Hkcu, &name));
++            let minimized = matches!(
++               own,
++               Some(startup::DiscordStartup::On(command)) if command.contains("--start-minimized")
++            );
++            let hidden =
++               start.signing_in && (minimized || conf_is(&conf, "start_minimized", "true"));
+             self.restart(&image, pid, hidden);
+          },
+          Response::Yield => {
+@@ -467,10 +577,14 @@ impl Helper<'_> {
+                ),
+             );
+             end_plain(&image);
+-            std::thread::spawn(|| message(STILL_STARTING, NOTICE));
++            if !start.signing_in {
++               std::thread::spawn(|| message(STILL_STARTING, NOTICE));
++            }
+          },
+          Response::Offer => {
+-            if helper::first_offer(self.home, pid, created) {
++            if helper::answered(self.home, pid, created) {
++               self.skip(pid, "the question about this Discord was answered");
++            } else if !self.offered.contains_key(&pid) {
+                log(
+                   self.home,
+                   &format!("helper: Discord {build} runs without Plumecord, offering a restart"),
+@@ -481,6 +595,17 @@ impl Helper<'_> {
+       }
+    }
+ 
++   fn look_again(&mut self, pid: u32, created: u64, existing: bool) {
++      if age(created) > helper::SIGN_IN_WINDOW {
++         return;
++      }
++      self.seen.remove(&(pid, created));
++      std::thread::spawn(move || {
++         std::thread::sleep(LOOK_AGAIN);
++         post(WM_SEEN, pid as usize, isize::from(existing));
++      });
++   }
++
+    fn watch_support(&mut self, now: bool) {
+       if self.timer == 0 {
+          self.timer = timer(0, hold::CHECK_EVERY);
+@@ -536,6 +661,12 @@ impl Helper<'_> {
+       let Some(vanilla) = self.offered.remove(&pid) else {
+          return;
+       };
++      if let Err(err) = helper::record_answer(self.home, pid, vanilla.created) {
++         log(self.home, &format!("helper: could not note the answer: {err}"));
++      }
++      if !yes {
++         log(self.home, "helper: Discord stays open without Plumecord as asked");
++      }
+       let still = Process::open(pid)
+          .is_some_and(|process| process.alive() && created_at(process.0) == vanilla.created);
+       if yes && still {
+@@ -547,8 +678,27 @@ impl Helper<'_> {
+       }
+    }
+ 
++   fn give_up(&mut self) {
++      self.backoff.failed(now() / 10_000_000);
++      let open = running(&self.closed);
++      let gone = open.is_empty();
++      close(open, false);
++      if !gone {
++         return;
++      }
++      let exe = startup::root_launcher(&self.closed).unwrap_or_else(|| self.closed.clone());
++      let started = Command::new(&exe)
++         .current_dir(exe.parent().unwrap_or(self.home))
++         .env_remove(hold::SWITCH_VAR)
++         .spawn();
++      match started {
++         Ok(_) => log(self.home, "helper: opened Discord again without Plumecord"),
++         Err(err) => log(self.home, &format!("helper: could not open Discord again: {err}")),
++      }
++   }
++
+    fn restart(&mut self, image: &Path, pid: u32, hidden: bool) {
+-      end_plain(image);
++      self.closed = image.to_path_buf();
+       if let Err(err) = compat::note_restart(self.home, image, SystemTime::now()) {
+          log(
+             self.home,
+@@ -563,6 +713,7 @@ impl Helper<'_> {
+       let spawned = launcher.current_dir(self.home).spawn();
+       match spawned {
+          Ok(child) => {
++            end_plain(image);
+             let handle = child.as_raw_handle();
+             if let Some(wait) = wait_for(handle, WM_LAUNCHER_DONE)
+                && let Some((earlier, wait)) = self.launcher.replace((child, wait))
+@@ -574,9 +725,13 @@ impl Helper<'_> {
+          Err(err) => {
+             log(
+                self.home,
+-               &format!("helper: could not start the launcher: {err}"),
++               &format!("helper: could not start the launcher, Discord stays open: {err}"),
+             );
+-            self.backoff.failed();
++            let _ = fs::remove_file(self.home.join(compat::RESTART));
++            self.backoff.failed(now() / 10_000_000);
++            if !std::mem::replace(&mut self.told, true) {
++               std::thread::spawn(|| message(CANT_START, NOTICE));
++            }
+          },
+       }
+    }
+@@ -594,10 +749,10 @@ impl Helper<'_> {
+       if !matches!(ended, Ok(Some(status)) if status.success()) {
+          log(
+             self.home,
+-            "helper: the launcher it started failed, so Discord starts are left alone until the \
+-             next sign-in",
++            "helper: the launcher it started failed, so Discord starts are left alone for ten \
++             minutes",
+          );
+-         self.backoff.failed();
++         self.give_up();
+       }
+    }
+ }
+@@ -612,8 +767,14 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+       );
+    }
+    if unsafe { GetLastError() } == ALREADY_EXISTS {
+-      unsafe { CloseHandle(mutex) };
+-      return Ok(());
++      // SAFETY: opened above, and closed once when it stays with the other helper.
++      unsafe {
++         let waited = WaitForSingleObject(mutex, TAKES_OVER);
++         if waited != 0 && waited != WAIT_ABANDONED {
++            CloseHandle(mutex);
++            return Ok(());
++         }
++      }
+    }
+    MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+    let stop_name = wide(STOP);
+@@ -642,10 +803,15 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+       offered: HashMap::new(),
+       backoff: Backoff::default(),
+       launcher: None,
++      closed: PathBuf::new(),
++      ours: None,
++      told: false,
++      skipped: HashSet::new(),
+       timer: 0,
+       updates: timer(0, FIRST_UPDATE_CHECK),
+       sign_in: login.then(Instant::now),
+    };
++   log(home, "helper: runs");
+    let mut msg = Msg {
+       window:  ptr::null_mut(),
+       message: 0,
+@@ -672,6 +838,7 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+          },
+       }
+    }
++   log(home, "helper: ended");
+    unsafe {
+       if !hook.is_null() {
+          UnhookWinEvent(hook);
+@@ -730,3 +897,52 @@ pub fn ensure(home: &Path, restart: bool, login: bool) {
+       log(home, &format!("helper: could not start: {err}"));
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::stand_in::{
++      StandIn,
++      WAITS,
++   };
++
++   #[test]
++   fn nobody_loses_discord_when_plumecord_cant_start() {
++      let top = std::env::temp_dir().join(format!("plumecord-gone-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&top);
++      let (home, build) = (top.join("Plumecord"), top.join("Discord/phoenix-2.0.101989"));
++      fs::create_dir_all(&home).unwrap();
++      fs::create_dir_all(&build).unwrap();
++      let image = build.join("plumecord-stand-in.exe");
++      fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
++      let root = top.join("Discord/plumecord-stand-in.exe");
++      fs::copy(r"C:\Windows\System32\rundll32.exe", root).unwrap();
++      fs::write(home.join(LAUNCHER), "no program").unwrap();
++      let mut discord = StandIn::run(&image, WAITS, 0);
++      let mut helper = Helper {
++         local:    &top,
++         home:     &home,
++         seen:     HashSet::new(),
++         offered:  HashMap::new(),
++         backoff:  Backoff::default(),
++         launcher: None,
++         closed:   PathBuf::new(),
++         ours:     None,
++         told:     true,
++         skipped:  HashSet::new(),
++         timer:    0,
++         updates:  0,
++         sign_in:  None,
++      };
++      helper.restart(&image, discord.id(), false);
++      assert!(discord.running(), "it was never closed");
++      assert!(helper.backoff.stopped(now() / 10_000_000));
++      end_plain(&image);
++      assert!(!discord.running());
++      helper.give_up();
++      let log = fs::read_to_string(home.join(crate::update::LOG)).unwrap();
++      assert!(log.contains("opened Discord again without Plumecord"), "{log}");
++      drop(discord);
++      let _ = fs::remove_dir_all(top);
++   }
++}
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 8252138aa..cd52b7bb4 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -132,7 +132,6 @@ mod windows {
+          FIRST_START_VAR,
+          HELPER_ARG,
+          LOGIN_ARG,
+-         SHORTCUTS_ARG,
+          UNINSTALL_ARG,
+       },
+    };
+@@ -148,12 +147,12 @@ mod windows {
+          self,
+          Answer,
+       },
+-      shortcuts::Renamed,
+       update::{
+          CHECK_TIMEOUT,
+          DATA,
+          DISCORD_FILE,
+          DOWNLOAD_LOCK,
++         ICONS_LEFT,
+          Failure,
+          LAUNCHER,
+          LOADER,
+@@ -759,6 +758,20 @@ mod windows {
+       launch
+    }
+ 
++   const ENDS_WITHIN: Duration = Duration::from_secs(5);
++   const OPENS_WITHIN: Duration = Duration::from_secs(60);
++
++   fn opens(open: &[(Handle, u32)]) -> bool {
++      open
++         .iter()
++         .any(|&(process, _)| crate::helper::age(crate::helper::created_at(process)) < OPENS_WITHIN)
++   }
++
++   fn ending(open: &[(Handle, u32)], dll: &OsStr) -> bool {
++      open.iter().any(|&(_, pid)| has_module(pid, dll))
++         && !open.iter().any(|&(_, pid)| crate::helper::has_window(pid))
++   }
++
+    fn past_an_unfinished_start(home: &Path, exe: &Path, quiet: bool) -> bool {
+       let open = running(exe);
+       let Some(start) = crate::start::unfinished(home, &open) else {
+@@ -1113,14 +1126,14 @@ mod windows {
+                                  Discord from its icon in the system tray. If it always starts \
+                                  that way, right-click Discord, choose Properties and then \
+                                  Compatibility, and turn off \"Run this program as an \
+-                                 administrator\". Then open Plumecord again.";
++                                 administrator\". Then open Discord again.";
+ 
+    const fn not_started(code: Option<i32>) -> &'static str {
+       match code {
+          Some(ELEVATION_REQUIRED) => {
+             "Discord is set to run as administrator, so Plumecord can't start it.\n\nRight-click \
+              Discord, choose Properties and then Compatibility, and turn off \"Run this program as \
+-             an administrator\". Then open Plumecord again."
++             an administrator\". Then open Discord again."
+          },
+          _ => {
+             "Plumecord couldn't start Discord. If an antivirus blocked it, allow Plumecord and open \
+@@ -1184,10 +1197,9 @@ mod windows {
+          update_check(&discord_base(&local, &home, None), &home);
+          return Ok(());
+       }
+-      if args.next_if(|arg| arg == SHORTCUTS_ARG).is_some() {
+-         rename_shortcuts(&home, &args.next().unwrap_or_default());
+-      }
++      let mut by_helper = false;
+       if let Some(pid) = wait_pid(&mut args)? {
++         by_helper = home.join(compat::RESTART).is_file();
+          wait_for_exit(pid, Duration::from_secs(15));
+       }
+       let login = args.next_if(|arg| arg == LOGIN_ARG).is_some();
+@@ -1239,6 +1251,15 @@ mod windows {
+          crate::helper::ensure(&home, updated, login);
+          return Ok(());
+       }
++      if by_helper {
++         let began = Instant::now();
++         while discord_open(&phoenix.exe) && began.elapsed() < Duration::from_secs(5) {
++            std::thread::sleep(Duration::from_millis(50));
++         }
++      }
++      if by_helper && crate::start::starting(&home, &phoenix.exe) {
++         return Ok(());
++      }
+       let explicit = args.next_if(|arg| is_dll(arg));
+       if explicit.is_none() && !past_an_unfinished_start(&home, &phoenix.exe, login || check) {
+          crate::helper::ensure(&home, updated, login);
+@@ -1256,7 +1277,16 @@ mod windows {
+             None,
+          )
+       } else {
+-         let Turn::Ours(turn) = take_turn(&home)? else {
++         let turn = if by_helper {
++            wait_for_turn(&home, HELPER_WAIT)?
++         } else {
++            take_turn(&home)?
++         };
++         let Turn::Ours(turn) = turn else {
++            if by_helper {
++               log(&home, "another Plumecord is still busy, the helper opens Discord without it");
++               std::process::exit(BUSY);
++            }
+             return Ok(());
+          };
+          if !login && !check {
+@@ -1279,7 +1309,8 @@ mod windows {
+          let last = if check {
+             None
+          } else {
+-            checked_lately(&home, &phoenix.version, unix_now())
++            let lasts = if by_helper { HELPER_CHECK_LASTS } else { CHECK_LASTS };
++            checked_lately(&home, &phoenix.version, unix_now(), lasts)
+          };
+          let prepared = prepare(
+             &local,
+@@ -1443,9 +1474,21 @@ mod windows {
+ 
+       // A second Discord hands off to the running one and exits, so Sunbird
+       // would never run in the Discord the user sees.
+-      let open = running(exe);
++      let dll_name = dll.file_name().unwrap_or_default();
++      let mut open = running(exe);
++      let began = Instant::now();
++      while ending(&open, dll_name)
++         && (began.elapsed() < ENDS_WITHIN || by_helper && opens(&open))
++      {
++         close(open, false);
++         std::thread::sleep(Duration::from_millis(100));
++         open = running(exe);
++      }
++      if by_helper && ending(&open, dll_name) {
++         log(&home, "the Discord before didn't end by itself, ending it");
++         end_all(std::mem::take(&mut open));
++      }
+       if !open.is_empty() {
+-         let dll_name = dll.file_name().unwrap_or_default();
+          let with_sunbird = open.iter().any(|&(_, pid)| has_module(pid, dll_name));
+          let version = engine(&home);
+          let stale = checked.is_some()
+@@ -1485,6 +1528,9 @@ mod windows {
+          if !restart {
+             // Brings the running Discord forward, or leaves it as the user chose.
+             if with_sunbird {
++               if login || check || by_helper {
++                  return Ok(());
++               }
+                if !past_an_unfinished_start(&home, exe, true) {
+                   if !login {
+                      message(STILL_STARTING, NOTICE);
+@@ -1493,6 +1539,7 @@ mod windows {
+                }
+                Command::new(exe).args(&args).current_dir(app).spawn()?;
+             } else if login || check {
++               log(&home, "Discord is open without Plumecord, the helper takes care of it");
+                return Ok(());
+             }
+             record(
+@@ -1529,6 +1576,9 @@ mod windows {
+          if let Err(err) = start.save(&home) {
+             log(&home, &format!("could not note the start of Discord: {err}"));
+          }
++         let leaves = !login && !check && !conf_off(&conf, startup::ALWAYS_KEY);
++         let told = (leaves && leave_icons(&home, &launcher, &phoenix.dir))
++            .then(|| std::thread::spawn(|| message(ICONS_GONE, BESIDE)));
+          let stage = crate::start::watch(
+             &home,
+             start,
+@@ -1540,6 +1590,9 @@ mod windows {
+          if stage == Stage::KeptOut && !login {
+             message(KEPT_OUT, BESIDE);
+          }
++         if let Some(told) = told {
++            let _ = told.join();
++         }
+       }
+       Ok(())
+    }
+@@ -1719,9 +1772,6 @@ mod windows {
+          fs::copy(&exe, launcher).with_context(failed)?;
+       }
+       forgive(home);
+-      if let Err(err) = crate::shortcuts::sync(launcher, home, true) {
+-         log(home, &format!("could not make every shortcut: {}", describe(&err)));
+-      }
+       Ok(mark)
+    }
+ 
+@@ -1820,6 +1870,27 @@ mod windows {
+       })
+    }
+ 
++   const ICONS_GONE: &str = "Plumecord's own icon is gone, because you no longer need it. Open \
++                             Discord with its own icon, it starts with Plumecord.";
++
++   fn leave_icons(home: &Path, launcher: &Path, build: &Path) -> bool {
++      let done = home.join(ICONS_LEFT);
++      let Some(root) = build.parent().filter(|_| !done.exists() && !startup::own_startup_off(&Hkcu))
++      else {
++         return false;
++      };
++      match crate::shortcuts::leave_to_discord(launcher, home, root) {
++         Ok(went) => {
++            let _ = fs::write(done, "");
++            went
++         },
++         Err(err) => {
++            log(home, &format!("could not look at the shortcuts: {}", describe(&err)));
++            false
++         },
++      }
++   }
++
+    fn entry_points(home: &Path, launcher: &Path, updated: bool, login: bool) {
+       crate::helper::ensure(home, updated, login);
+       if let Err(err) = startup::sync_run_entry(&Hkcu, launcher) {
+@@ -1831,7 +1902,7 @@ mod windows {
+             &format!("could not write the installed apps entry: {err}"),
+          );
+       }
+-      if let Err(err) = crate::shortcuts::sync(launcher, home, false) {
++      if let Err(err) = crate::shortcuts::sync(launcher, home) {
+          log(
+             home,
+             &format!("could not refresh the shortcuts: {}", describe(&err)),
+@@ -1839,23 +1910,6 @@ mod windows {
+       }
+    }
+ 
+-   fn rename_shortcuts(home: &Path, name: &OsStr) -> ! {
+-      let Ok(name) = startup::shortcut_name(&name.to_string_lossy()) else {
+-         std::process::exit(3);
+-      };
+-      match crate::shortcuts::rename(&home.join(LAUNCHER), home, &name) {
+-         Ok(Renamed::Done) => std::process::exit(0),
+-         Ok(Renamed::Taken) => std::process::exit(4),
+-         Err(err) => {
+-            log(
+-               home,
+-               &format!("could not rename the shortcuts: {}", describe(&err)),
+-            );
+-            std::process::exit(1);
+-         },
+-      }
+-   }
+-
+    enum Turn {
+       Ours(fs::File),
+       Taken,
+@@ -1957,7 +2011,7 @@ mod windows {
+       log(home, &format!("the install needs repair: {err}"));
+       misstep::Report::msg(err.to_string()).context(format!(
+          "An update of Plumecord in {} was interrupted and could not be undone, so Discord \
+-          wasn't started.\n\nRestart your PC and open Plumecord again. If that doesn't help, \
++          wasn't started.\n\nRestart your PC and open Discord again. If that doesn't help, \
+           uninstall Plumecord in Windows Settings and run its setup again.",
+          home.display()
+       ))
+@@ -2018,16 +2072,24 @@ mod windows {
+       late:       bool,
+    }
+ 
++   const HELPER_WAIT: Duration = Duration::from_secs(10);
++   const HELPER_CHECK_LASTS: Duration = Duration::from_hours(24);
++   const BUSY: i32 = 5;
+    const CHECK_LASTS: Duration = Duration::from_hours(1);
+ 
+-   fn checked_lately(home: &Path, discord: &semver::Version, now: u64) -> Option<u64> {
++   fn checked_lately(
++      home: &Path,
++      discord: &semver::Version,
++      now: u64,
++      lasts: Duration,
++   ) -> Option<u64> {
+       let status: Status = serde_json::from_slice(&fs::read(home.join(STATUS)).ok()?).ok()?;
+       let newer_out = HoldState::load(home)
+          .and_then(|saved| saved.latest)
+          .is_some_and(|latest| latest.version > *discord);
+       let recent = now
+          .checked_sub(status.checked_at)
+-         .is_some_and(|age| age < CHECK_LASTS.as_secs());
++         .is_some_and(|age| age < lasts.as_secs());
+       (recent
+          && status.update == UpdateOutcome::Current
+          && status.launch == LaunchKind::Inject
+diff --git a/crates/inject/src/setup_window.rs b/crates/inject/src/setup_window.rs
+index 52532c760..270e1ca85 100644
+--- a/crates/inject/src/setup_window.rs
++++ b/crates/inject/src/setup_window.rs
+@@ -405,8 +405,8 @@ unsafe extern "system" fn answered<T: Send + 'static>(
+ 
+ pub const TITLE: &str = "Install Plumecord?";
+ const MORE: &str = "What changes on this PC";
+-const CHANGES: &str = "Plumecord goes into your AppData folder, with shortcuts in the Start menu and \
+-                       on the desktop. Discord's program files are not changed.\n\nThese are on \
++const CHANGES: &str = "Plumecord goes into your AppData folder and makes no icons of its own. \
++                       Discord's icons and program files are not changed.\n\nThese are on \
+                        from the start. Each has a switch in Plumecord Settings.\n\n\u{2022} Discord \
+                        opens with Plumecord when you sign in to Windows\n\u{2022} A small helper \
+                        restarts Discord with Plumecord if it opens without it\n\u{2022} Discord's \
+@@ -442,9 +442,9 @@ pub fn run<T: Send + 'static>(
+       ),
+       done:    Page::new(
+          "Plumecord is installed",
+-         "Discord is opening. The first start can take a minute.\n\nFrom now on, open Discord with \
+-          the Plumecord icon on your desktop. To change things, open User Settings in Discord and \
+-          look for Plumecord Settings.",
++         "Discord is opening. The first start can take a minute.\n\nOpen Discord like you \
++          always do, with the same icon. To change things, open User Settings in Discord and look \
++          for Plumecord Settings.",
+          &[(LEAVE, "Close")],
+          TIMER | ALLOW_CANCEL,
+       ),
+diff --git a/crates/inject/src/shortcuts.rs b/crates/inject/src/shortcuts.rs
+index 87c8c9524..86f26ab1a 100644
+--- a/crates/inject/src/shortcuts.rs
++++ b/crates/inject/src/shortcuts.rs
+@@ -33,11 +33,13 @@ use crate::{
+       self,
+       Guid,
+    },
+-   update::LAUNCHER,
++   windows::same_file,
+ };
+ 
+ const FOLDER_PROGRAMS: Guid = Guid::new(0xA77F_5D77_2E2B_44C3_A6A2_ABA6_0105_4A51);
+ const FOLDER_DESKTOP: Guid = Guid::new(0xB4BF_CC3A_DB2C_424C_B029_7FE9_9A87_C641);
++const FOLDER_PUBLIC_DESKTOP: Guid = Guid::new(0xC4AA_340D_F20F_4863_AFEF_F87E_F2E6_BA25);
++const FOLDER_COMMON_PROGRAMS: Guid = Guid::new(0x0139_D44E_6AFE_49F2_8690_3DAF_CAE6_FFB8);
+ const SHELL_LINK: Guid = Guid::new(0x0002_1401_0000_0000_C000_0000_0000_0046);
+ const ISHELL_LINK_W: Guid = Guid::new(0x0002_14F9_0000_0000_C000_0000_0000_0046);
+ const IPERSIST_FILE: Guid = Guid::new(0x0000_010B_0000_0000_C000_0000_0000_0046);
+@@ -57,9 +59,11 @@ struct ShellLink {
+       unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32,
+    _ids:            [usize; 3],
+    set_description: SetText,
+-   _working_dir:    [usize; 3],
++   _working_dir:    [usize; 2],
++   get_arguments:   unsafe extern "system" fn(*mut c_void, *mut u16, i32) -> i32,
+    set_arguments:   SetText,
+-   _hotkey_show:    [usize; 4],
++   get_hotkey:      unsafe extern "system" fn(*mut c_void, *mut u16) -> i32,
++   _hotkey_show:    [usize; 3],
+    get_icon:        unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> i32,
+    set_icon:        unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
+    _relative:       [usize; 2],
+@@ -211,7 +215,14 @@ fn create(shortcut: &Path, launcher: &Path) -> misstep::Result<()> {
+    )
+ }
+ 
+-fn read(shortcut: &Path) -> Option<(PathBuf, PathBuf, i32)> {
++struct Link {
++   target: PathBuf,
++   icon:   PathBuf,
++   index:  i32,
++   plain:  bool,
++}
++
++fn read(shortcut: &Path) -> Option<Link> {
+    let (link, file) = new_link().ok()?;
+    let path = wide(shortcut);
+    if unsafe { (file.vtable::<PersistFile>().load)(file.0, path.as_ptr(), 0) } < 0 {
+@@ -223,16 +234,26 @@ fn read(shortcut: &Path) -> Option<(PathBuf, PathBuf, i32)> {
+    };
+    let shell = link.vtable::<ShellLink>();
+    let (mut target, mut icon, mut index) = ([0u16; 1024], [0u16; 1024], 0);
++   let (mut args, mut hotkey) = ([0u16; 1024], 0);
+    let len = i32::try_from(target.len()).ok()?;
++   // SAFETY: a live `IShellLinkW`, and slots of the length passed.
+    unsafe {
+       if (shell.get_path)(link.0, target.as_mut_ptr(), len, ptr::null_mut(), 0) != 0 {
+          return None;
+       }
+-      if (shell.get_icon)(link.0, icon.as_mut_ptr(), len, &raw mut index) < 0 {
++      if (shell.get_icon)(link.0, icon.as_mut_ptr(), len, &raw mut index) < 0
++         || (shell.get_arguments)(link.0, args.as_mut_ptr(), len) < 0
++         || (shell.get_hotkey)(link.0, &raw mut hotkey) < 0
++      {
+          return None;
+       }
+    }
+-   Some((text(&target)?, text(&icon).unwrap_or_default(), index))
++   Some(Link {
++      target: text(&target)?,
++      icon: text(&icon).unwrap_or_default(),
++      index,
++      plain: args[0] == 0 && hotkey == 0,
++   })
+ }
+ 
+ pub fn same(a: &Path, b: &Path) -> bool {
+@@ -240,7 +261,7 @@ pub fn same(a: &Path, b: &Path) -> bool {
+ }
+ 
+ fn ours(shortcut: &Path, launcher: &Path) -> bool {
+-   read(shortcut).is_some_and(|(target, ..)| same(&target, launcher))
++   read(shortcut).is_some_and(|link| same(&link.target, launcher))
+ }
+ 
+ fn folders() -> Vec<PathBuf> {
+@@ -250,72 +271,81 @@ fn folders() -> Vec<PathBuf> {
+       .collect()
+ }
+ 
+-fn left_behind(target: &Path) -> bool {
+-   target.file_name().is_some_and(|name| name.eq_ignore_ascii_case(LAUNCHER)) && !target.exists()
+-}
+-
+-pub enum Renamed {
+-   Done,
+-   Taken,
+-}
+-
+-pub fn sync(launcher: &Path, home: &Path, add_missing: bool) -> misstep::Result<()> {
++pub fn sync(launcher: &Path, home: &Path) -> misstep::Result<()> {
+    init_com()?;
+    let name = link_file(&saved_shortcut_name(home));
+    let mut result = Ok(());
+    for folder in folders() {
+-      let synced = sync_link(&folder.join(&name), launcher, add_missing);
++      let synced = sync_link(&folder.join(&name), launcher);
+       result = result.and(synced);
+    }
+    result
+ }
+ 
+-fn sync_link(lnk: &Path, launcher: &Path, add_missing: bool) -> misstep::Result<()> {
+-   let write = if lnk.exists() {
+-      read(lnk).is_some_and(|(target, icon, index)| {
+-         if same(&target, launcher) {
+-            !(same(&icon, launcher) && index == 0)
+-         } else {
+-            add_missing && left_behind(&target)
+-         }
+-      })
+-   } else {
+-      add_missing
+-   };
+-   if write { create(lnk, launcher) } else { Ok(()) }
++fn sync_link(lnk: &Path, launcher: &Path) -> misstep::Result<()> {
++   let old = lnk.exists()
++      && read(lnk).is_some_and(|link| {
++         let of_a_build = link
++            .icon
++            .parent()
++            .and_then(Path::file_name)
++            .is_some_and(|folder| folder.to_string_lossy().starts_with("phoenix-"));
++         same(&link.target, launcher) && link.plain && of_a_build && !link.icon.is_file()
++      });
++   if old { create(lnk, launcher) } else { Ok(()) }
+ }
+ 
+-pub fn rename(launcher: &Path, home: &Path, name: &str) -> misstep::Result<Renamed> {
++pub fn leave_to_discord(launcher: &Path, home: &Path, root: &Path) -> misstep::Result<bool> {
+    init_com()?;
+-   let old = link_file(&saved_shortcut_name(home));
+-   let new = link_file(name);
+-   let folders = folders();
+-   if !old.eq_ignore_ascii_case(&new) {
+-      for folder in &folders {
+-         let lnk = folder.join(&new);
+-         if lnk.exists() && !ours(&lnk, launcher) {
+-            return Ok(Renamed::Taken);
+-         }
+-      }
+-   }
+-   for folder in &folders {
+-      let (from, to) = (folder.join(&old), folder.join(&new));
+-      if from.exists() && ours(&from, launcher) {
+-         create(&to, launcher)?;
+-         retire(&from, &to)?;
+-      }
++   if home.join(SHORTCUT_FILE).exists() {
++      return Ok(false);
+    }
+-   fs::write(home.join(SHORTCUT_FILE), name)?;
+-   Ok(Renamed::Done)
++   let known = |ids: &[&Guid]| {
++      ids.iter().filter_map(|id| known_folder(id).ok()).collect::<Vec<_>>()
++   };
++   let menus = known(&[&FOLDER_PROGRAMS, &FOLDER_COMMON_PROGRAMS])
++      .into_iter()
++      .flat_map(|menu| [menu.join("Discord Inc"), menu])
++      .collect::<Vec<_>>();
++   let desktops = known(&[&FOLDER_DESKTOP, &FOLDER_PUBLIC_DESKTOP]);
++   let menu = known_folder(&FOLDER_PROGRAMS).is_ok_and(|own| leave(&own, &menus, launcher, root));
++   let desktop =
++      known_folder(&FOLDER_DESKTOP).is_ok_and(|own| leave(&own, &desktops, launcher, root));
++   Ok(menu || desktop)
+ }
+ 
+-fn retire(from: &Path, to: &Path) -> std::io::Result<()> {
+-   let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+-   if lower(from) == lower(to) {
+-      fs::rename(from, to)
+-   } else {
+-      fs::remove_file(from)
+-   }
++fn leave(own: &Path, places: &[PathBuf], launcher: &Path, root: &Path) -> bool {
++   let lnk = own.join(link_file(DEFAULT_SHORTCUT));
++   let unchanged = lnk.exists()
++      && read(&lnk).is_some_and(|link| {
++         same(&link.target, launcher)
++            && same(&link.icon, launcher)
++            && link.index == 0
++            && link.plain
++      });
++   unchanged && places.iter().any(|place| opens_discord(place, root)) && fs::remove_file(lnk).is_ok()
++}
++
++fn opens_discord(folder: &Path, root: &Path) -> bool {
++   fs::read_dir(folder)
++      .into_iter()
++      .flatten()
++      .flatten()
++      .map(|entry| entry.path())
++      .filter(|path| {
++         let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
++         name.contains("discord") && name.ends_with(".lnk")
++      })
++      .filter_map(|path| read(&path))
++      .any(|link| {
++         let updater = link
++            .target
++            .file_name()
++            .is_some_and(|name| name.eq_ignore_ascii_case("Update.exe"));
++         !updater
++            && link.target.is_file()
++            && link.target.parent().is_some_and(|dir| same_file(dir, root))
++      })
+ }
+ 
+ pub fn remove(launcher: &Path, home: &Path) -> misstep::Result<()> {
+@@ -351,3 +381,44 @@ fn init_com() -> misstep::Result<()> {
+       "CoInitializeEx",
+    )
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn only_our_own_unchanged_icon_goes_and_only_beside_one_of_discords() {
++      let top = std::env::temp_dir().join(format!("plumecord-icons-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&top);
++      let [desk, menu, root, old] =
++         ["desk", "menu", "Discord", "Discord/app-1.0.9244"].map(|dir| top.join(dir));
++      for dir in [&desk, &menu, &old] {
++         fs::create_dir_all(dir).unwrap();
++      }
++      let (launcher, discord) = (top.join("plumecord.exe"), root.join("Discord.exe"));
++      for exe in [&launcher, &discord, &old.join("Discord.exe")] {
++         fs::write(exe, "MZ").unwrap();
++      }
++      init_com().unwrap();
++      let ours = desk.join("Plumecord.lnk");
++      let theirs = desk.join("Discord.lnk");
++      let places = [menu.clone(), desk.clone()];
++      let gone = || leave(&desk, &places, &launcher, &root);
++
++      create(&ours, &launcher).unwrap();
++      assert!(!gone(), "the only icon on the desktop");
++      create(&theirs, &old.join("Discord.exe")).unwrap();
++      assert!(!gone(), "that one opens the old app");
++      create(&theirs, &discord).unwrap();
++      let before = fs::read(&theirs).unwrap();
++      create(&ours, &discord).unwrap();
++      assert!(!gone(), "somebody else's");
++      create(&ours, &launcher).unwrap();
++      fs::rename(&ours, desk.join("Mine.lnk")).unwrap();
++      assert!(!gone() && desk.join("Mine.lnk").exists(), "renamed");
++      create(&ours, &launcher).unwrap();
++      assert!(gone() && !ours.exists());
++      assert_eq!(fs::read(&theirs).unwrap(), before, "Discord's stays as it was");
++      fs::remove_dir_all(top).unwrap();
++   }
++}
+diff --git a/crates/inject/src/start.rs b/crates/inject/src/start.rs
+index 03ca25a7c..c3661f784 100644
+--- a/crates/inject/src/start.rs
++++ b/crates/inject/src/start.rs
+@@ -23,8 +23,10 @@ use crate::{
+    signal,
+    update::LOADER,
+    windows::{
++      close,
+       has_module,
+       log,
++      running,
+    },
+ };
+ 
+@@ -195,6 +197,13 @@ pub fn unfinished(home: &Path, open: &[(Handle, u32)]) -> Option<Unfinished> {
+    })
+ }
+ 
++pub fn starting(home: &Path, exe: &Path) -> bool {
++   let open = running(exe);
++   let starting = unfinished(home, &open).is_some_and(|start| !start.hung);
++   close(open, false);
++   starting
++}
++
+ pub fn give_up(home: &Path) {
+    let Some(last) = LastStart::load(home) else {
+       return;
+diff --git a/crates/inject/src/update.rs b/crates/inject/src/update.rs
+index bfef53cc2..d138bf722 100644
+--- a/crates/inject/src/update.rs
++++ b/crates/inject/src/update.rs
+@@ -44,6 +44,7 @@ pub const LOG: &str = "launcher.log";
+ pub const LOCK: &str = "launcher.lock";
+ pub const DOWNLOAD_LOCK: &str = "download.lock";
+ pub const SLOW_LINE: &str = "slow-line";
++pub const ICONS_LEFT: &str = "icons-left";
+ pub const DISCORD_FILE: &str = "discord.txt";
+ pub const DATA: &str = "plumecord";
+ const STAGING: &str = "staging";
+@@ -115,6 +116,7 @@ fn launcher_owned(path: &SafePath) -> bool {
+       LOCK,
+       DOWNLOAD_LOCK,
+       SLOW_LINE,
++      ICONS_LEFT,
+       DATA,
+       plumecord_discovery::hold::STATE,
+    ]
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 0c4d8da94..328e49adb 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -696,7 +696,7 @@ enum Action {
+    OpenLogsFolder,
+    ImportVencord,
+    TurnOffDiscordStartup,
+-   RenameShortcut,
++   TurnOnOwnStartup,
+ }
+ 
+ static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+@@ -863,7 +863,9 @@ fn run(action: Action, _window: *mut c_void, app: *mut c_void) {
+          Action::TurnOffDiscordStartup => {
+             std::thread::spawn(general::turn_off_discord_startup);
+          },
+-         Action::RenameShortcut => general::rename_shortcut(),
++         Action::TurnOnOwnStartup => {
++            std::thread::spawn(general::turn_on_own_startup);
++         },
+          // Restarting exits the process, so it runs off Discord's UI thread.
+          Action::RestartWithoutPlugins => {
+             std::thread::spawn(crate::safe_mode::restart_without_plugins);
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 51a9a8254..b8046fa8e 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -321,7 +321,16 @@ fn windows_startup_rows(
+       Action::SetStartupSetting(|config, on| config.always_with_plumecord = on),
+    ));
+    let shown = startup_state();
+-   if shown.discord_on {
++   if shown.own_off {
++      rows.push(b.action_setting(
++         "plumecord-own-startup",
++         "Plumecord is off in Windows",
++         "After you sign in, Discord opens without Plumecord",
++         "Turn On",
++         Action::TurnOnOwnStartup,
++      ));
++   }
++   if shown.discord_on && !config.always_with_plumecord {
+       rows.push(b.action_setting(
+          "plumecord-discord-startup",
+          "Discord's own startup",
+@@ -330,22 +339,13 @@ fn windows_startup_rows(
+          Action::TurnOffDiscordStartup,
+       ));
+    }
+-   if let Some(name) = shown.shortcut {
+-      rows.push(b.action_setting(
+-         "plumecord-shortcut-name",
+-         "Shortcut name",
+-         &format!("{name}, in the Start menu and on the desktop"),
+-         "Rename",
+-         Action::RenameShortcut,
+-      ));
+-   }
+ }
+ 
+ #[cfg(windows)]
+ #[derive(Clone)]
+ struct StartupState {
+    discord_on: bool,
+-   shortcut:   Option<String>,
++   own_off:    bool,
+ }
+ 
+ #[cfg(windows)]
+@@ -367,8 +367,7 @@ fn startup_state() -> StartupState {
+          phoenix_ui_desktop::discord_startup(),
+          plumecord_discovery::startup::DiscordStartup::On(_)
+       ),
+-      shortcut:   crate::managed::install_dir()
+-         .map(plumecord_discovery::startup::saved_shortcut_name),
++      own_off:    phoenix_ui_desktop::own_startup_off(),
+    };
+    *cached = Some((std::time::Instant::now(), state.clone()));
+    state
+@@ -382,114 +381,24 @@ fn forget_startup_state() {
+    crate::settings::refresh();
+ }
+ 
+-pub(super) fn turn_off_discord_startup() {
++pub(super) fn turn_on_own_startup() {
+    #[cfg(windows)]
+    {
+-      crate::turn_off_discord_startup();
++      if let Err(err) = phoenix_ui_desktop::turn_on_own_startup() {
++         phoenix_ui_desktop::toast(&format!("Couldn't turn on Plumecord in Windows: {err}"));
++      }
+       forget_startup_state();
+    }
+ }
+ 
+-#[cfg(windows)]
+-static RENAMING: std::sync::Mutex<(u64, String)> = std::sync::Mutex::new((0, String::new()));
+-
+-pub(super) fn rename_shortcut() {
++pub(super) fn turn_off_discord_startup() {
+    #[cfg(windows)]
+    {
+-      use std::sync::Arc;
+-
+-      use crate::modal::{
+-         ModalButton,
+-         ModalSection,
+-         PageModalSpec,
+-      };
+-
+-      let Some(home) = crate::managed::install_dir() else {
+-         return;
+-      };
+-      let current = plumecord_discovery::startup::saved_shortcut_name(home);
+-      let renaming = || {
+-         RENAMING
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+-      };
+-      renaming().1.clone_from(&current);
+-      let button = |label: &str, primary: bool, on_press: fn()| {
+-         ModalButton {
+-            label: label.to_owned(),
+-            icon: None,
+-            size: None,
+-            danger: false,
+-            primary,
+-            on_press: Arc::new(on_press),
+-         }
+-      };
+-      let id = crate::modal::open_page(PageModalSpec {
+-         title:    "Shortcut name".to_owned(),
+-         frames:   Vec::new(),
+-         sections: vec![
+-            ModalSection::Field {
+-               id:          "plumecord-shortcut-name-field".to_owned(),
+-               label:       "Name".to_owned(),
+-               description: Some(
+-                  "For the Start menu, the desktop and the taskbar. Up to 60 \
+-                   characters, without \\ / : * ? \" < > |."
+-                     .to_owned(),
+-               ),
+-               initial:     current,
+-               multiline:   false,
+-               keep_text:   false,
+-               on_change:   Arc::new(move |text| renaming().1 = text),
+-            },
+-            ModalSection::Footer(vec![
+-               button("Cancel", false, || {
+-                  crate::modal::close_page(
+-                     RENAMING
+-                        .lock()
+-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+-                        .0,
+-                  );
+-               }),
+-               button("Save", true, save_shortcut_name),
+-            ]),
+-         ],
+-      });
+-      renaming().0 = id;
++      crate::turn_off_discord_startup();
++      forget_startup_state();
+    }
+ }
+ 
+-#[cfg(windows)]
+-fn save_shortcut_name() {
+-   let (page, typed) = RENAMING
+-      .lock()
+-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+-      .clone();
+-   let name = match plumecord_discovery::startup::shortcut_name(&typed) {
+-      Ok(name) => name,
+-      Err(err) => {
+-         phoenix_ui_desktop::toast(&err.to_string());
+-         return;
+-      },
+-   };
+-   crate::modal::close_page(page);
+-   let Some(launcher) = crate::managed::install_dir().map(|home| home.join("plumecord.exe")) else {
+-      return;
+-   };
+-   let done = std::process::Command::new(launcher)
+-      .arg(plumecord_discovery::startup::SHORTCUTS_ARG)
+-      .arg(&name)
+-      .status();
+-   let message = match done.map(|status| status.code()) {
+-      Ok(Some(0)) => format!("Plumecord's shortcuts are now named {name}."),
+-      Ok(Some(4)) => {
+-         format!("A shortcut named {name} already exists and isn't Plumecord's. Pick another name.")
+-      },
+-      _ => "Couldn't rename Plumecord's shortcuts.".to_owned(),
+-   };
+-   phoenix_ui_desktop::toast(&message);
+-   forget_startup_state();
+-}
+-
+ fn import_row(b: &Builder) -> RawDiv {
+    b.action_setting(
+       "plumecord-import-vencord",
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index a466cd1c6..fa69a54f5 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -3058,31 +3058,23 @@ fn turn_off_discord_startup() {
+ 
+ #[cfg(windows)]
+ fn discord_startup_notice() {
++   let config = config::load();
++   if config.always_with_plumecord || !config.onboarded {
++      return;
++   }
+    let plumecord_discovery::startup::DiscordStartup::On(command) =
+       phoenix_ui_desktop::discord_startup()
+    else {
+       return;
+    };
+-   let config = config::load();
+-   if !config.onboarded || !phoenix_runtime::first_time("discord-startup-notice", &command) {
++   if !phoenix_runtime::first_time("discord-startup-notice", &command) {
+       return;
+    }
+-   let body = match (config.auto_start, config.always_with_plumecord) {
+-      (true, true) => {
+-         "Discord's own Open on startup is on, so Discord may open twice when you sign in. \
+-          Plumecord already opens it then."
+-      },
+-      (false, true) => {
+-         "Discord's own Open on startup is on, so Discord opens when you sign in and then restarts \
+-          with Plumecord."
+-      },
+-      (true, false) => {
+-         "Discord's own Open on startup is on, so Discord may open without Plumecord when you sign \
+-          in. Plumecord already opens it then."
+-      },
+-      (false, false) => {
+-         "Discord's own Open on startup is on, so Discord opens without Plumecord when you sign in."
+-      },
++   let body = if config.auto_start {
++      "Discord's own Open on startup is on, so Discord may open without Plumecord when you sign \
++       in. Plumecord already opens it then."
++   } else {
++      "Discord's own Open on startup is on, so Discord opens without Plumecord when you sign in."
+    };
+    let _ = notices::show_when_ready(
+       notices::Notice {
+diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
+index b28abc215..2a19c9815 100644
+--- a/crates/runtime-desktop/src/recovery.rs
++++ b/crates/runtime-desktop/src/recovery.rs
+@@ -75,7 +75,7 @@ fn run() {
+       alert(
+          TITLE,
+          &format!(
+-            "Discord could not be restarted ({err}). Quit Discord and open Plumecord again."
++            "Discord could not be restarted ({err}). Quit Discord and open it again."
+          ),
+       );
+    }
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index 25b13ab49..28e76c43c 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -36,7 +36,9 @@ use std::{
+ #[cfg(windows)] use windows::Host as Os;
+ #[cfg(windows)] pub use windows::discord_startup;
+ #[cfg(windows)] pub use windows::steam_path;
++#[cfg(windows)] pub use windows::own_startup_off;
+ #[cfg(windows)] pub use windows::turn_off_discord_startup;
++#[cfg(windows)] pub use windows::turn_on_own_startup;
+ 
+ /// Self-contained HTML/JS/CSS companion dashboard for Desktop settings,
+ /// plugin management, and JS console.
+diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
+index bebc54c8c..34205598e 100644
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -287,6 +287,8 @@ unsafe extern "system" {
+       name: *const u16,
+    ) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
++   fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
++   fn CloseHandle(handle: *mut c_void) -> i32;
+ }
+ 
+ #[link(name = "shell32")]
+@@ -322,6 +324,19 @@ pub fn discord_startup() -> DiscordStartup {
+    })
+ }
+ 
++#[must_use]
++pub fn own_startup_off() -> bool {
++   startup::own_startup_off(&hkcu::Hkcu)
++}
++
++pub fn turn_on_own_startup() -> Result<(), Error> {
++   startup::turn_on_own_startup(&hkcu::Hkcu).map_err(|err| {
++      Error::Platform {
++         message: format!("StartupApproved: {err}"),
++      }
++   })
++}
++
+ pub fn turn_off_discord_startup(home: Option<&std::path::Path>) -> Result<(), Error> {
+    let name = discord_run_name().ok_or_else(|| {
+       Error::Platform {
+@@ -1108,6 +1123,32 @@ fn set_autostart() -> Result<(), Error> {
+    write_units(RUN_KEY, RUN_VALUE, Some(&command))
+ }
+ 
++fn keep_helper() {
++   const EVERY: std::time::Duration = std::time::Duration::from_secs(20);
++   const SYNCHRONIZE: u32 = 0x0010_0000;
++   let name: Vec<u16> = r"Local\PlumecordHelper".encode_utf16().chain([0]).collect();
++   let mut missing = false;
++   loop {
++      std::thread::sleep(EVERY);
++      // SAFETY: a NUL-terminated name, and the handle is closed once.
++      let runs = unsafe {
++         let mutex = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
++         !mutex.is_null() && CloseHandle(mutex) != 0
++      };
++      if !runs
++         && missing
++         && let Some(launcher) = launcher()
++         && let Some(home) = launcher.parent()
++      {
++         let _ = std::process::Command::new(&launcher)
++            .arg(startup::HELPER_ARG)
++            .current_dir(home)
++            .spawn();
++      }
++      missing = !runs && !missing;
++   }
++}
++
+ /// Keeps `discord://` links on the launcher. Discord registers its root
+ /// launcher or its own exe on every start, later than Sunbird starts, so a
+ /// link clicked while Discord is closed would open it without Sunbird.
+@@ -1346,6 +1387,7 @@ impl DesktopHost for Host {
+    }
+ 
+    fn claim_links() -> Result<(), Error> {
++      let _ = std::thread::Builder::new().name("plumecord-helper".to_owned()).spawn(keep_helper);
+       claim_links()
+    }
+ 

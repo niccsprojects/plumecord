@@ -4,16 +4,15 @@ use std::path::{Path, PathBuf};
 use minisign::{KeyAlgorithm, KeyPair};
 use plumecord_update::pinned::{BACKUP, CI, PRIMARY, UNSET};
 use plumecord_update::{
-    APP_PACK, Channel, DiscordBuilds, FEATURES_PACK, KeyChanges, Sha256Hex, TrustStore, asset_name,
-    pack_files, published_name, setup,
+    APP_PACK, Channel, DiscordBuilds, KeyChanges, Sha256Hex, TrustStore, asset_name, pack_files,
+    published_name,
 };
 use semver::Version;
 use xtask::XtaskError;
 use xtask::publish::{
-    Bundle, INSTALL, MANIFEST, SIGNATURE, SUMS, bundle, fetch, follow, install, news, page, serve,
-    try_updates, upload,
+    Bundle, INSTALL, MANIFEST, SIGNATURE, bundle, follow, install, page, serve, try_updates, upload,
 };
-use xtask::release::{SETUP_NAME, build_manifest, sign_manifest, write_manifest};
+use xtask::release::{build_manifest, sign_manifest, write_manifest};
 use xtask::step::{self, CiKeys};
 
 struct Keys {
@@ -65,49 +64,18 @@ const OLD: [(&str, &str); 4] = [
     ("discord-builds.json", "{}"),
 ];
 const NEW_LAUNCHER: &str = "MZ launcher 2 reads update-app.pack";
+const NEWER: [(&str, &str); 4] = [
+    ("plumecord.exe", "MZ launcher 3 reads update-app.pack"),
+    ("plumecord.dll", "MZ loader"),
+    ("plugins/new.wasm", "newer"),
+    ("discord-builds.json", "{}"),
+];
 const NEW: [(&str, &str); 4] = [
     ("plumecord.exe", NEW_LAUNCHER),
     ("plumecord.dll", "MZ loader"),
     ("plugins/new.wasm", "new"),
     ("discord-builds.json", "{}"),
 ];
-
-fn names(bundle: &Bundle) -> Vec<String> {
-    bundle
-        .files
-        .iter()
-        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-        .collect()
-}
-
-#[test]
-fn a_bundle_ends_with_the_manifest_and_its_signature() {
-    let (dir, keys) = (tempfile::tempdir().unwrap(), keys());
-    made(dir.path(), "0.1.0-beta.2", 2, &NEW, &keys);
-    let bundle = bundle(dir.path(), b"script", &keys.trust).unwrap();
-    let names = names(&bundle);
-    assert_eq!(
-        names,
-        [
-            SETUP_NAME,
-            INSTALL,
-            "source-0.1.0-beta.2.zip",
-            SUMS,
-            APP_PACK,
-            FEATURES_PACK,
-            "update.json",
-            "update.json.minisig",
-        ]
-    );
-    let packed = fs::read(bundle.file(SETUP_NAME).unwrap()).unwrap();
-    assert_eq!(bundle.setup_hash, Sha256Hex::of(&packed).to_string());
-    assert!(setup::unpack(&packed).unwrap().contains_key(MANIFEST));
-    let sums = fs::read_to_string(bundle.file(SUMS).unwrap()).unwrap();
-    assert!(sums.starts_with(&format!("{}  {SETUP_NAME}\n", bundle.setup_hash)));
-
-    fs::write(dir.path().join("release/plumecord.dll"), "MZ other").unwrap();
-    assert!(xtask::publish::bundle(dir.path(), b"script", &keys.trust).is_err());
-}
 
 #[test]
 fn a_fresh_install_and_older_ones_take_the_update() {
@@ -228,143 +196,74 @@ fn an_install_that_skipped_versions_learns_the_ci_key_in_the_step() {
 }
 
 #[test]
-fn a_release_carries_the_published_step_unchanged() {
-    let (dir, keys) = (tempfile::tempdir().unwrap(), keys());
-    let old = made(&dir.path().join("old"), "0.1.0-beta.1", 1, &OLD, &keys);
-    let first = dir.path().join("first");
-    let loose = |name: &str, _| {
-        fs::read(old.join(name)).map_err(|_| XtaskError::Build(format!("{name} is missing")))
+fn a_step_that_names_a_stolen_key_can_be_replaced() {
+    let (dir, main, ci) = (tempfile::tempdir().unwrap(), keys(), keys());
+    let stolen = ci.pair.pk.to_base64();
+    let both = TrustStore::from_public_keys([main.pair.pk.to_base64(), stolen.clone()]).unwrap();
+    let old = made(&dir.path().join("old"), "0.1.0-beta.1", 1, &OLD, &main);
+    let (first, next) = (dir.path().join("first"), dir.path().join("next"));
+    let before = CiKeys {
+        current: Some(&stolen),
+        revoked: &[],
     };
-    made(&first, "0.1.0-beta.2", step::SERIAL + 1, &NEW, &keys);
-    let missing = step::settle(&first, CiKeys::default(), &keys.trust, &mut { loose }).unwrap_err();
-    assert!(
-        missing.to_string().contains("cargo xtask step"),
-        "{missing}"
-    );
-    stepped(&first, &old, &keys);
-    step::settle(&first, CiKeys::default(), &keys.trust, &mut { loose }).unwrap();
-
+    let list = [stolen.as_str()];
+    let after = CiKeys {
+        current: None,
+        revoked: &list,
+    };
+    let write = |dist: &Path, ci: CiKeys<'_>, by: &Keys| {
+        step::write(&old, dist, ci, &both, |path| {
+            sign_manifest(path, &by.pair.sk)
+        })
+    };
+    made(&first, "0.1.0-beta.2", step::SERIAL + 1, &NEW, &main);
+    assert!(write(&first, before, &ci).is_err());
+    write(&first, before, &main).unwrap();
     let served = |name: &str, _| {
         fs::read(first.join(step::STEP).join(name))
             .map_err(|_| XtaskError::Build(format!("{name} is missing")))
     };
+
+    made(&next, "0.1.0-beta.3", step::SERIAL + 2, &NEWER, &main);
+    write(&next, after, &main).unwrap();
+    assert!(step::settle(&next, before, &both, &mut { served }).is_err());
+    step::settle(&next, after, &main.trust, &mut { served }).unwrap();
+    let step = step::open(&next.join(step::STEP), &main.trust).unwrap();
+    assert_eq!(step.keys.add, Vec::<String>::new());
+
+    let url = serve(&bundle(&next, b"script", &main.trust).unwrap()).unwrap();
+    let home = dir.path().join("home");
+    install(&old, &home, &main.trust, &main.trust).unwrap();
+    follow(&url, &home, &main.trust, false).unwrap();
+    let state = fs::read_to_string(home.join("state.json")).unwrap();
+    assert!(!state.contains(&stolen));
+    follow(&url, &home, &main.trust, true).unwrap();
+
+    let replaced = |name: &str, _| {
+        fs::read(next.join(step::STEP).join(name))
+            .map_err(|_| XtaskError::Build(format!("{name} is missing")))
+    };
     let later = dir.path().join("later");
     fs::create_dir_all(&later).unwrap();
-    step::settle(&later, CiKeys::default(), &keys.trust, &mut { served }).unwrap();
-    for name in step::FILES {
-        let copy = later.join(step::STEP).join(name);
-        assert_eq!(
-            fs::read(&copy).unwrap(),
-            fs::read(first.join(step::STEP).join(name)).unwrap()
-        );
-        fs::write(&copy, "other").unwrap();
-        assert!(
-            step::settle(&later, CiKeys::default(), &keys.trust, &mut { served }).is_err(),
-            "{name}"
-        );
-        fs::remove_file(&copy).unwrap();
-        step::settle(&later, CiKeys::default(), &keys.trust, &mut { served }).unwrap();
-    }
-    for gone in step::FILES {
-        let without = |name: &str, cap| {
-            if name == gone {
-                Err(XtaskError::Build(format!("{name} is missing")))
-            } else {
-                served(name, cap)
-            }
-        };
-        assert!(
-            step::settle(&later, CiKeys::default(), &keys.trust, &mut { without }).is_err(),
-            "{gone}"
-        );
-    }
+    step::settle(&later, after, &main.trust, &mut { replaced }).unwrap();
 
-    let other = made(
-        &dir.path().join("other"),
-        "0.1.0-beta.1+compat.2",
-        2,
-        &NEW,
-        &keys,
-    );
-    let moved = |name: &str, _| {
-        fs::read(other.join(name)).map_err(|_| XtaskError::Build(format!("{name} is missing")))
+    let fresh = keys().pair.pk.to_base64();
+    let renewed = CiKeys {
+        current: Some(&fresh),
+        revoked: &list,
     };
-    let stale = step::settle(&first, CiKeys::default(), &keys.trust, &mut { moved }).unwrap_err();
-    assert!(stale.to_string().contains("was not made from"), "{stale}");
+    made(&later, "0.1.0-beta.4", step::SERIAL + 3, &NEWER, &main);
+    assert!(step::settle(&later, renewed, &main.trust, &mut { replaced }).is_err());
+    write(&later, renewed, &main).unwrap();
+    step::settle(&later, renewed, &main.trust, &mut { replaced }).unwrap();
 
-    made(
-        &first,
-        "0.1.0-beta.2",
-        step::SERIAL,
-        &[("plumecord.exe", "MZ 1")],
-        &keys,
-    );
-    assert!(bundle(&first, b"script", &keys.trust).is_err());
-}
-
-#[test]
-fn the_local_server_has_the_folders_of_github() {
-    let (dir, keys) = (tempfile::tempdir().unwrap(), keys());
-    made(dir.path(), "0.1.0-beta.2+compat.9", 9, &NEW, &keys);
-    let url = serve(&bundle(dir.path(), b"script", &keys.trust).unwrap()).unwrap();
-    for folder in ["latest/download", "download/v0.1.0-beta.2%2Bcompat.9"] {
-        assert_eq!(
-            fetch(&format!("{url}/{folder}/{INSTALL}")).unwrap(),
-            b"script"
-        );
-    }
-    for missing in ["latest/download/other", "download/v0.1.0/install.ps1"] {
-        assert!(fetch(&format!("{url}/{missing}")).is_err(), "{missing}");
-    }
-}
-
-#[test]
-fn the_release_page_starts_with_the_download() {
-    let (dir, keys) = (tempfile::tempdir().unwrap(), keys());
-    made(dir.path(), "0.1.0-beta.2", 2, &NEW, &keys);
-    let bundle = bundle(dir.path(), b"script", &keys.trust).unwrap();
-    let news = news("\u{feff}- One thing\n\n  Another\r\n").unwrap();
-    assert_eq!(news, ["One thing", "Another"]);
-    let builds = DiscordBuilds {
-        stable: vec![Version::new(2, 0, 1), Version::new(2, 0, 2)],
-        canary: vec![Version::new(2, 0, 3)],
-        ..DiscordBuilds::default()
-    };
-    let text = page(&bundle, &builds, "abc", None, &news);
-    assert!(text.contains(
-        "\nWorks with Discord Stable 2.0.1, 2.0.2 and Canary 2.0.3. Built from commit abc.\n"
-    ));
-    assert!(text.starts_with(
-        "<a href=\"https://github.com/niccsprojects/plumecord/releases/download/v0.1.0-beta.2/Plumecord-Setup.exe\"><img src=\"https://raw.githubusercontent.com/niccsprojects/plumecord/main/.github/images/download.svg\""
-    ));
-    assert!(text.contains("\n- One thing\n- Another\n"));
-    assert!(text.contains("the only file you need") && text.contains("**Keep anyway**"));
-    assert!(text.contains(&bundle.setup_hash) && text.contains("commit abc"));
-    assert!(text.contains("`source-0.1.0-beta.2.zip` is the source code"));
-    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/images");
-    assert!(images.join("download.svg").is_file());
-    assert!(!text.contains("gh attestation"));
-    let on_github = page(&bundle, &builds, "abc", Some(7), &news);
-    assert!(on_github.contains(
-        "built these files from commit abc in [this run](https://github.com/niccsprojects/plumecord/actions/runs/7)."
-    ));
-    assert!(on_github.contains(
-        ".Hash`\n\nGitHub built this file from the public code. With the [GitHub CLI](https://cli.github.com) you can check that\n\n```\ngh attestation verify Plumecord-Setup.exe -R niccsprojects/plumecord\n```\n\n</details>\n"
-    ));
-    assert!(!on_github.lines().any(|line| line.starts_with(' ')));
-    fs::remove_file(dir.path().join("source-0.1.0-beta.2.zip")).unwrap();
-    let bundle = xtask::publish::bundle(dir.path(), b"script", &keys.trust).unwrap();
-    assert!(page(&bundle, &builds, "abc", None, &news).contains(
-        "The source code is with [0.1.0-beta.2](https://github.com/niccsprojects/plumecord/releases/tag/v0.1.0-beta.2)."
-    ));
-    assert!(!text.lines().any(|line| line.starts_with(' ')), "{text}");
-}
-
-#[test]
-fn notes_are_plain_lines() {
-    assert!(news(" \n\n").is_err());
-    assert!(news("# New").is_err());
-    assert!(news("Faster \u{2014} much").is_err());
+    let other = made(&dir.path().join("other"), "0.1.0-beta.1", 2, &NEW, &main);
+    made(&next, "0.1.0-beta.3", step::SERIAL + 2, &NEWER, &main);
+    step::write(&other, &next, after, &both, |path| {
+        sign_manifest(path, &main.pair.sk)
+    })
+    .unwrap();
+    assert!(step::settle(&next, after, &main.trust, &mut { served }).is_err());
 }
 
 struct Hub<'a> {

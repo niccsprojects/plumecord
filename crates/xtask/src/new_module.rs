@@ -22,9 +22,6 @@ const KEYWORDS: &[&str] = &[
 ];
 const HARNESS_PATH: (&str, &str) = ("#[path = \"../../../modules/", "/tests/harness.rs\"]");
 
-const LISTED: &str = "    check! {\n";
-const LISTED_END: &str = "    }";
-
 macro_rules! example {
     ($file:literal) => {
         include_str!(concat!(
@@ -233,11 +230,9 @@ pub fn unregistered(root: &Path, slugs: &[String]) -> Result<Vec<String>, XtaskE
         if !workspace.contains(&format!("\"{slug}\"")) {
             problems.push(format!("{slug}: add \"{slug}\" to members in {WORKSPACE}"));
         }
-        if !tests.contains(&format!("{prefix}{slug}{suffix}"))
-            || !tests.contains(&format!(": \"{slug}\","))
-        {
+        if !tests.contains(&format!("{prefix}{slug}{suffix}")) {
             problems.push(format!(
-                "{slug}: its scenarios never run, add it to both lists in {REGISTRY}"
+                "{slug}: its scenarios never run, add it to {REGISTRY}"
             ));
         }
     }
@@ -274,25 +269,8 @@ pub fn register(workspace_toml: &str, tests_rs: &str, slug: &str) -> (String, St
         let _ = writeln!(tests, "{prefix}{slug}{suffix}\nmod {};", crate_ident(slug));
         tests
     });
-    tests.push_str(&listed(rest, slug));
+    tests.push_str(rest);
     (workspace, tests)
-}
-
-fn listed(rest: &str, slug: &str) -> String {
-    let Some(start) = rest.find(LISTED).map(|at| at + LISTED.len()) else {
-        return rest.to_owned();
-    };
-    let Some(end) = rest[start..].find(LISTED_END).map(|at| start + at) else {
-        return rest.to_owned();
-    };
-    let line = format!("        {}: \"{slug}\",", crate_ident(slug));
-    let mut lines: BTreeSet<&str> = rest[start..end].lines().collect();
-    lines.insert(&line);
-    let lines = lines.into_iter().fold(String::new(), |mut all, line| {
-        let _ = writeln!(all, "{line}");
-        all
-    });
-    format!("{}{lines}{}", &rest[..start], &rest[end..])
 }
 
 fn read(path: &Path) -> Result<String, XtaskError> {

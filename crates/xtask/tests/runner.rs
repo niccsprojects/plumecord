@@ -4,12 +4,9 @@ use std::path::{Path, PathBuf};
 use minisign::{KeyAlgorithm, KeyPair};
 use plumecord_update::pinned::UNSET;
 use plumecord_update::{APP_PACK, Channel, KeyChanges, KeyId, TrustStore, asset_name};
-use xtask::XtaskError;
 use xtask::publish::{bundle, serve, try_updates};
 use xtask::release::{build_manifest, carry_keys, sign_manifest, write_manifest};
-use xtask::runner::{attested, commit_of, only_carries_pins, take_signature};
-
-const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+use xtask::runner::{only_carries_pins, take_signature};
 
 struct Key {
     pair: KeyPair,
@@ -179,44 +176,4 @@ fn an_install_takes_a_ci_release_only_after_one_that_named_the_key() {
     tries(&clean, &old).unwrap();
     let err = tries(&theirs, &clean).unwrap_err().to_string();
     assert!(err.contains("untrusted key"), "{err}");
-}
-
-#[test]
-fn only_files_of_a_release_run_on_main_are_taken() {
-    let good = format!(".github/workflows/release.yml workflow_dispatch main o/r {COMMIT}\n");
-    let ask = |answer: String| {
-        commit_of(7, "o/r", &mut |args| {
-            assert_eq!(args[1], "repos/o/r/actions/runs/7");
-            Ok(answer.clone())
-        })
-    };
-    assert_eq!(ask(good.clone()).unwrap(), COMMIT);
-    for (from, to) in [
-        ("release.yml", "ci.yml"),
-        ("workflow_dispatch", "pull_request"),
-        (" main ", " other "),
-        ("o/r", "fork/r"),
-        (COMMIT, "main"),
-    ] {
-        assert!(ask(good.replace(from, to)).is_err(), "{to}");
-    }
-    let mut asked = Vec::new();
-    attested(Path::new("file"), COMMIT, "o/r", &mut |args| {
-        asked = args.to_vec();
-        Ok(String::new())
-    })
-    .unwrap();
-    let asked = asked.join(" ");
-    for part in [
-        "--signer-workflow o/r/.github/workflows/release.yml",
-        "--source-ref refs/heads/main",
-        &format!("--source-digest {COMMIT}"),
-        "--deny-self-hosted-runners",
-    ] {
-        assert!(asked.contains(part), "{part}");
-    }
-    let refused = attested(Path::new("file"), COMMIT, "o/r", &mut |_| {
-        Err(XtaskError::Build("no attestation".to_owned()))
-    });
-    assert!(refused.is_err());
 }

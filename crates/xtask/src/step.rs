@@ -4,27 +4,30 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use plumecord_update::pinned::{CI, REVOKED, UNSET};
 use plumecord_update::{
-    FileEntry, KeyChanges, Manifest, Sha256Hex, TrustStore, verify_file, verify_manifest,
+    FileEntry, KeyChanges, KeyId, Manifest, Sha256Hex, TrustStore, Verified, verify_file,
+    verify_manifest,
 };
 
 use crate::XtaskError;
 use crate::compat::{LAUNCHER, MANIFEST, SIGNATURE, read, read_published};
-use crate::discord::fail;
+use crate::discord::{download_release, fail};
 use crate::dist::reset;
 use crate::release::{review, secret, sign_manifest, write_manifest};
 use crate::sunbird::{io_err, root};
 
 pub const STEP: &str = "step";
 pub const SERIAL: u64 = 109;
+pub const FROM: &str =
+    "https://github.com/niccsprojects/plumecord/releases/download/v0.1.0-beta.55";
 pub const FILES: [&str; 3] = [LAUNCHER, MANIFEST, SIGNATURE];
 
 #[derive(Debug, Args)]
 pub struct StepArgs {
     #[arg(
         long,
-        help = "The release directory of the last version that was published as single files"
+        help = "The release directory of the last version that was published as single files, downloaded when it is not named"
     )]
-    pub from: PathBuf,
+    pub from: Option<PathBuf>,
     #[arg(
         long,
         help = "The dist directory whose launcher older versions get, default dist"
@@ -70,6 +73,13 @@ impl CiKeys<'_> {
         }
     }
 
+    fn names_a_revoked_one(&self, step: &Manifest) -> bool {
+        step.keys
+            .add
+            .iter()
+            .any(|key| self.revoked.contains(&key.as_str()))
+    }
+
     fn fit(&self, added: &[String]) -> bool {
         match (self.current, added) {
             (Some(current), [added]) => added == current,
@@ -112,10 +122,13 @@ pub fn make(
     })
 }
 
-fn signed(json: &[u8], signature: &[u8], trust: &TrustStore) -> Result<Manifest, XtaskError> {
+fn verified(json: &[u8], signature: &[u8], trust: &TrustStore) -> Result<Verified, XtaskError> {
     verify_manifest(json, &String::from_utf8_lossy(signature), trust)
-        .map(|verified| verified.manifest().clone())
         .map_err(|err| fail(format!("{MANIFEST}: {err}")))
+}
+
+fn signed(json: &[u8], signature: &[u8], trust: &TrustStore) -> Result<Manifest, XtaskError> {
+    verified(json, signature, trust).map(|verified| verified.manifest().clone())
 }
 
 pub fn open(dir: &Path, trust: &TrustStore) -> Result<Manifest, XtaskError> {
@@ -133,6 +146,13 @@ pub fn open(dir: &Path, trust: &TrustStore) -> Result<Manifest, XtaskError> {
 
 pub fn check(dir: &Path, ci: CiKeys<'_>, trust: &TrustStore) -> Result<Manifest, XtaskError> {
     let manifest = open(dir, trust)?;
+    let by = verified(&read(dir, MANIFEST)?, &read(dir, SIGNATURE)?, trust)?;
+    if ci.current.is_some_and(|key| *by.signer() == KeyId::of(key)) {
+        return Err(fail(format!(
+            "{} is signed by the CI key, only the primary or the backup sign it",
+            dir.join(MANIFEST).display()
+        )));
+    }
     if ci.fit(&manifest.keys.add) && manifest.keys.revoke.is_empty() {
         return Ok(manifest);
     }
@@ -170,6 +190,22 @@ pub fn settle(
         }
         return Ok(());
     }
+    if ci.names_a_revoked_one(&published) || !ci.fit(&published.keys.add) {
+        if dir.join(MANIFEST).is_file() && read(&dir, MANIFEST)? != json {
+            let step = check(&dir, ci, trust)?;
+            if ci.names_a_revoked_one(&step) || others(&step) != others(&published) {
+                return Err(fail(format!(
+                    "the step in {} does not replace the published one, make it again with `cargo xtask step`",
+                    dir.display()
+                )));
+            }
+            println!("ok    a new step replaces the published one, whose keys are out of date");
+            return Ok(());
+        }
+        println!(
+            "note  the published step names other keys than this commit, `cargo xtask step` makes a new one"
+        );
+    }
     let exe = get(LAUNCHER, launcher(&published)?.size)?;
     fs::create_dir_all(&dir).map_err(io_err(dir.display().to_string()))?;
     for (name, bytes) in FILES.into_iter().zip([exe, json, signature]) {
@@ -204,10 +240,21 @@ pub fn write(
     check(&dir, ci, trust)
 }
 
+pub fn published(dist: &Path) -> Result<PathBuf, XtaskError> {
+    let from = dist.join("step-from");
+    reset(&from)?;
+    download_release(FROM, &from)?;
+    Ok(from)
+}
+
 pub fn command(args: &StepArgs) -> Result<(), XtaskError> {
     let dist = args.dist.clone().unwrap_or_else(|| root().join("dist"));
+    let from = match &args.from {
+        Some(from) => from.clone(),
+        None => published(&dist)?,
+    };
     let manifest = write(
-        &args.from,
+        &from,
         &dist,
         CiKeys::pinned(),
         &TrustStore::pinned(),

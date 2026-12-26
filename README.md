@@ -36,7 +36,7 @@ Discord decides who gets it. For now that's people with full Nitro (not Basic or
 
 1. Click the button. If your browser holds the file back, open its list of downloads and choose to keep the file. In Edge that's the three dots, **Keep**, **Show more** and **Keep anyway**
 2. Open `Plumecord-Setup.exe`. If a blue Windows window says it protected your PC, click **More info**, the small link in the text, and then **Run anyway** ([why, with a picture](#windows-warning))
-3. Read the note in the setup and click **Install**. Discord opens with Plumecord, the first start can take a minute
+3. Read the note in the setup and click **Install**. Discord opens with Plumecord, the first start can take a minute. From then on, open Discord like you always do
 4. In the welcome window click **Pick Features** and turn on what you like. If you used Vencord or Equicord on this PC, you can bring your setup over instead
 
 The green **Code** button at the top of this page only gives you the source code. GitHub builds the setup from exactly that code, and you can [check it yourself](SECURITY.md#how-releases-are-signed).
@@ -362,11 +362,11 @@ These are on from the start, and each one can be turned off in Plumecord Setting
 | Plumecord has an icon in the system tray | General, Tray icon |
 | The taskbar badge counts only the account you have open | Notifications & Pings, Open account badge |
 
-With the helper turned off, it asks you once instead of restarting Discord.
+You open Discord with the same icon as before. The helper sees that and restarts Discord with Plumecord right away. With its switch off it asks you each time instead, and **No** opens Discord without Plumecord.
 
 While Discord's updates wait, you also don't get the fixes in them. If you don't want that, turn the switch off. Discord then starts without Plumecord until Plumecord supports the new version.
 
-Plumecord goes into `%LOCALAPPDATA%\Plumecord`, with shortcuts in the Start menu and on the desktop. Its settings are in a `plumecord` folder inside Discord's data folder. Discord's program files stay untouched.
+Plumecord goes into `%LOCALAPPDATA%\Plumecord`. It makes no icons of its own and leaves Discord's alone. Its settings are in a `plumecord` folder inside Discord's data folder. Discord's program files stay untouched.
 
 </details>
 
@@ -378,7 +378,7 @@ Plumecord goes into `%LOCALAPPDATA%\Plumecord`, with shortcuts in the Start menu
 
 1. Press **Installed Apps** in Plumecord Settings, General, or open Windows Settings, then Installed apps. Uninstall Plumecord there
 2. **Keep My Settings** leaves your settings, plugins, themes, the messages Message Logger saved and your saved logins for a later install. **Delete Everything** deletes them. Discord closes for this if it's open
-3. Unpin Plumecord from the taskbar if you pinned it
+3. Unpin Plumecord from the taskbar if you pinned it in an older version
 
 Discord, your login and Discord's own data stay. The uninstaller can't delete itself, so a copy named `plumecord-uninstall-*.exe` stays in `%TEMP%`, and you can delete it.
 
@@ -403,6 +403,8 @@ It runs inside Discord and can reach everything Discord can, your account too. T
 > **Copy Report** in Plumecord Settings, **General**, below **Something is wrong**, copies your versions and which features are on. No names, IDs or messages, and nothing is sent.
 
 Paste it into a [bug report](https://github.com/niccsprojects/plumecord/issues/new?template=bug.yml). Please check first whether it also happens without Plumecord, and if it doesn't, don't report it to Discord. Security problems go to [SECURITY.md](SECURITY.md).
+
+Not sure if it's a bug, or just a question? Ask in [Discussions](https://github.com/niccsprojects/plumecord/discussions/new?category=q-a).
 
 ## Building
 
