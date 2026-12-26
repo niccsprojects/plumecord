@@ -87,7 +87,8 @@ impl Pc {
         let last = LastStart::load(&home);
         let boot = Boot {
             attempts: boot_attempts(&self.root(), &self.stamp.version),
-            intended: take_restart(&home, &self.stamp.version, SystemTime::now()),
+            intended: take_restart(&home, &self.stamp.version, SystemTime::now()).is_some(),
+            asked: false,
             alive: false,
             last: last.as_ref(),
             logon: self.logon,

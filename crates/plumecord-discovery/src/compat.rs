@@ -9,7 +9,7 @@ use crate::boot::{LastStart, Stage};
 use crate::{DiscordChannel, PhoenixInstall, write_atomic};
 
 pub const STRIKES_TO_QUARANTINE: u32 = 2;
-pub const TRY_AGAIN: &str = "Discord closed twice right after it started with Plumecord, so it's open without it now. Try Plumecord again? Discord restarts, and a call you are in ends.";
+pub const TRY_AGAIN: &str = "Discord closed twice right after it started with Plumecord, so it's open without it now. Try Plumecord again with your features off? Discord restarts, and a call you are in ends.";
 pub const PROBE_UNFINISHED: &str = "probe did not finish";
 pub const UPDATES_BY_SETUP: &str = "New versions come as a setup file for now";
 pub const UPDATE_CHECK_FAILED: &str = "The update check did not finish";
@@ -228,6 +228,14 @@ pub fn boot_attempts(channel_root: &Path, version: &Version) -> u32 {
 struct Restart {
     version: Version,
     at: u64,
+    #[serde(default)]
+    asked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restarted {
+    Unasked,
+    Asked,
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -235,7 +243,12 @@ fn unix_secs(time: SystemTime) -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-pub fn note_restart(home: &Path, exe: &Path, at: SystemTime) -> std::io::Result<()> {
+pub fn note_restart(
+    home: &Path,
+    exe: &Path,
+    at: SystemTime,
+    how: Restarted,
+) -> std::io::Result<()> {
     let version = exe
         .parent()
         .and_then(crate::build_version)
@@ -243,21 +256,26 @@ pub fn note_restart(home: &Path, exe: &Path, at: SystemTime) -> std::io::Result<
     let bytes = serde_json::to_vec(&Restart {
         version,
         at: unix_secs(at),
+        asked: how == Restarted::Asked,
     })
     .map_err(std::io::Error::other)?;
     std::fs::write(home.join(RESTART), bytes)
 }
 
 #[must_use]
-pub fn take_restart(home: &Path, version: &Version, now: SystemTime) -> bool {
+pub fn take_restart(home: &Path, version: &Version, now: SystemTime) -> Option<Restarted> {
     let path = home.join(RESTART);
     let Ok(bytes) = std::fs::read(&path) else {
-        return false;
+        return None;
     };
     let _ = std::fs::remove_file(&path);
-    serde_json::from_slice::<Restart>(&bytes).is_ok_and(|restart| {
-        restart.version == *version
-            && unix_secs(now).abs_diff(restart.at) <= RESTART_WINDOW.as_secs()
+    let restart = serde_json::from_slice::<Restart>(&bytes).ok()?;
+    let recent = restart.version == *version
+        && unix_secs(now).abs_diff(restart.at) <= RESTART_WINDOW.as_secs();
+    recent.then_some(if restart.asked {
+        Restarted::Asked
+    } else {
+        Restarted::Unasked
     })
 }
 
@@ -265,6 +283,7 @@ pub fn take_restart(home: &Path, version: &Version, now: SystemTime) -> bool {
 pub struct Boot<'a> {
     pub attempts: u32,
     pub intended: bool,
+    pub asked: bool,
     pub alive: bool,
     pub last: Option<&'a LastStart>,
     pub logon: u64,
@@ -344,11 +363,14 @@ pub fn decide(
         if injected && judged.failed {
             entry.strikes += 1;
         }
+        if boot.asked {
+            entry.strikes = entry.strikes.min(STRIKES_TO_QUARANTINE - 1);
+        }
         if entry.strikes >= STRIKES_TO_QUARANTINE {
             entry.quarantined = true;
             entry.notified = false;
             Reason::Quarantined
-        } else if judged.failed || judged.foreign {
+        } else if !boot.asked && (judged.failed || judged.foreign) {
             return Launch::Clean {
                 reason: Reason::BootGuard,
                 notify: true,

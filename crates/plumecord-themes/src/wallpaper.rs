@@ -633,7 +633,11 @@ pub(crate) const fn be32(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-fn decode_png(bytes: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, usize), ImageError> {
+pub(crate) fn decode_png(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, usize), ImageError> {
     let frame_cap = usize::try_from(u64::from(width) * u64::from(height) * 4)
         .map_err(|_| ImageError::TooLarge)?;
     let mut decoder =

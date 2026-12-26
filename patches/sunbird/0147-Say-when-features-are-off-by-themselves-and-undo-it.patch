@@ -1,0 +1,1000 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:28:22 +0100
+Subject: [PATCH 147/148] Say when features are off by themselves and undo it
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/helper.rs                   |  25 +-
+ crates/inject/src/main.rs                     |  38 ++-
+ .../runtime-desktop/src/gpui/find_feature.rs  | 175 +++++++++++++-
+ crates/runtime-desktop/src/gpui/general.rs    |  13 +-
+ crates/runtime-desktop/src/gpui/modules.rs    | 112 +++++++++
+ crates/runtime-desktop/src/gpui/page.rs       |   6 +
+ .../runtime-desktop/src/gpui/settings_file.rs |   2 +-
+ crates/runtime-desktop/src/holds.rs           |   2 +-
+ crates/runtime-desktop/src/lib.rs             |  14 +-
+ crates/runtime-desktop/src/recovery.rs        |   7 +-
+ crates/runtime-desktop/src/safe_mode.rs       | 223 +++++++++++++++---
+ 11 files changed, 553 insertions(+), 64 deletions(-)
+
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index 82ea14ae2..e2d6a1f08 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -42,9 +42,14 @@ use plumecord_discovery::{
+       BuildStamp,
+       CompatCache,
+       Quarantine,
++      Restarted,
+       Status,
+    },
+-   boot::STILL_STARTING,
++   boot::{
++      AFTER_FAILED_STARTS,
++      SAFE_NEXT,
++      STILL_STARTING,
++   },
+    helper::{
+       self,
+       Backoff,
+@@ -747,7 +752,7 @@ impl Helper<'_> {
+             );
+             let hidden =
+                start.signing_in && (minimized || conf_is(&conf, "start_minimized", "true"));
+-            self.restart(&image, pid, hidden);
++            self.restart(&image, pid, hidden, Restarted::Unasked);
+          },
+          Response::Yield => {
+             log(
+@@ -881,7 +886,15 @@ impl Helper<'_> {
+             self.home,
+             "helper: restarting Discord with Plumecord as asked",
+          );
+-         self.restart(&vanilla.image, pid, false);
++         if vanilla.again.is_some()
++            && let Some(build) = vanilla.image.parent()
++         {
++            let next = conf_path(self.local, build).with_file_name(SAFE_NEXT);
++            if let Err(err) = fs::write(next, AFTER_FAILED_STARTS) {
++               log(self.home, &format!("helper: features may be on, {}", err.kind()));
++            }
++         }
++         self.restart(&vanilla.image, pid, false, Restarted::Asked);
+       }
+    }
+ 
+@@ -904,9 +917,9 @@ impl Helper<'_> {
+       }
+    }
+ 
+-   fn restart(&mut self, image: &Path, pid: u32, hidden: bool) {
++   fn restart(&mut self, image: &Path, pid: u32, hidden: bool, how: Restarted) {
+       self.closed = image.to_path_buf();
+-      if let Err(err) = compat::note_restart(self.home, image, SystemTime::now()) {
++      if let Err(err) = compat::note_restart(self.home, image, SystemTime::now(), how) {
+          log(
+             self.home,
+             &format!("helper: could not tell the launcher about the restart: {err}"),
+@@ -1172,7 +1185,7 @@ mod tests {
+          updates:  0,
+          sign_in:  None,
+       };
+-      helper.restart(&image, discord.id(), false);
++      helper.restart(&image, discord.id(), false, Restarted::Unasked);
+       assert!(discord.running(), "it was never closed");
+       assert!(helper.backoff.stopped(now() / 10_000_000));
+       end_plain(&image);
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 7aea19197..25f3cbe61 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -107,6 +107,7 @@ mod windows {
+          LastStart,
+          STILL_STARTING,
+          Stage,
++         UNCLEAN_STARTS,
+       },
+       hold::{
+          self,
+@@ -124,6 +125,7 @@ mod windows {
+          LaunchKind,
+          Probe,
+          Reason,
++         Restarted,
+          Status,
+          UpdateOutcome,
+       },
+@@ -731,7 +733,12 @@ mod windows {
+       }
+    }
+ 
+-   fn decide_launch(home: &Path, phoenix: &PhoenixInstall, intended: bool) -> Launch {
++   fn decide_launch(
++      home: &Path,
++      phoenix: &PhoenixInstall,
++      intended: bool,
++      asked: bool,
++   ) -> Launch {
+       let engine = engine(home);
+       let Ok(stamp) = BuildStamp::of(phoenix, &engine) else {
+          return Launch::Inject;
+@@ -747,6 +754,7 @@ mod windows {
+       let boot = Boot {
+          attempts,
+          intended,
++         asked,
+          alive,
+          last: last.as_ref(),
+          logon: crate::start::logon(),
+@@ -810,6 +818,16 @@ mod windows {
+       end
+    }
+ 
++   fn uncount(conf: &Path) {
++      let path = conf.with_file_name(UNCLEAN_STARTS);
++      let count = fs::read_to_string(&path)
++         .ok()
++         .and_then(|text| text.trim().parse::<u32>().ok());
++      if let Some(count) = count {
++         let _ = fs::write(path, count.saturating_sub(1).to_string());
++      }
++   }
++
+    pub fn save_compat(home: &Path, cache: &CompatCache) {
+       let path = home.join(COMPAT);
+       if let Err(err) = cache.save(&path) {
+@@ -1261,11 +1279,11 @@ mod windows {
+       }
+       let updated = matches!(relaunched, Some((UpdateOutcome::Updated, _)));
+       let restarted = |phoenix: &PhoenixInstall| {
+-         let intended = compat::take_restart(&home, &phoenix.version, SystemTime::now());
+-         if intended {
++         let restarted = compat::take_restart(&home, &phoenix.version, SystemTime::now());
++         if restarted.is_some() {
+             log(&home, &format!("discord {}: restarted by Plumecord", phoenix.version));
+          }
+-         intended
++         restarted
+       };
+       if out_of_reach(&phoenix.exe) {
+          log(&home, "discord runs as administrator, so it is left alone");
+@@ -1417,7 +1435,14 @@ mod windows {
+          });
+          let decided = asked
+             .or(moved)
+-            .unwrap_or_else(|| decide_launch(&home, &phoenix, intended || updated));
++            .unwrap_or_else(|| {
++               decide_launch(
++                  &home,
++                  &phoenix,
++                  intended.is_some() || updated,
++                  intended == Some(Restarted::Asked),
++               )
++            });
+          if prepared.late && update_first(decided) && !slow {
+             log(&home, "this Discord is not supported, waiting longer for an update");
+             let checked = check_for_update(&home, &channel()?, CHECK_TIMEOUT);
+@@ -1557,6 +1582,9 @@ mod windows {
+             }
+          }
+          close(open, restart);
++         if restart && with_sunbird {
++            uncount(&conf_path(&local, &phoenix.dir));
++         }
+          if !restart {
+             // Brings the running Discord forward, or leaves it as the user chose.
+             if with_sunbird {
+diff --git a/crates/runtime-desktop/src/gpui/find_feature.rs b/crates/runtime-desktop/src/gpui/find_feature.rs
+index 00e273d9c..3c3c03b98 100644
+--- a/crates/runtime-desktop/src/gpui/find_feature.rs
++++ b/crates/runtime-desktop/src/gpui/find_feature.rs
+@@ -60,10 +60,14 @@ const NOTICE_WAIT: Duration = Duration::from_secs(30);
+ const NOT_SAVED: &str = "Couldn't write down what is on, so nothing was turned off";
+ const NO_NOTICES: &str = "Couldn't show the question, so your features are back on";
+ const STOPPED: &str = "Stopped. Your features are back on";
++const STOPPED_OFF: &str = "Stopped. Your features stay off for now";
++const UNFINISHED: &str = "Turn everything on again first, the last search isn't finished";
++const NOT_KEPT: &str = "Couldn't turn it off, so nothing was changed";
+ const CUT_SHORT: &str = "Finding the feature didn't finish. Your features are back on";
+ 
+ static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+ static BUSY: AtomicBool = AtomicBool::new(false);
++static FROM_OFF: AtomicBool = AtomicBool::new(false);
+ 
+ struct Running {
+    search: Search,
+@@ -74,8 +78,12 @@ fn running() -> MutexGuard<'static, Option<Running>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++pub(crate) fn runs() -> bool {
++   running().is_some()
++}
++
+ pub(crate) fn in_the_way() -> bool {
+-   let searching = running().is_some();
++   let searching = runs();
+    if searching {
+       phoenix_ui_desktop::toast("Finish or stop finding the feature first, under General");
+    }
+@@ -94,7 +102,7 @@ pub(super) fn row(b: &Builder) -> RawDiv {
+       },
+       None => {
+          (
+-            "Turns features off in halves and asks if the problem is still there".to_owned(),
++            "Checks your features in halves and asks if the problem is still there".to_owned(),
+             "Start",
+             start,
+          )
+@@ -150,6 +158,25 @@ fn write_down(search: &Search) -> bool {
+    })
+ }
+ 
++pub(crate) fn from_off(home: &Path) -> bool {
++   std::fs::read(home.join(SEARCH_FILE))
++      .ok()
++      .and_then(|bytes| Search::parse(&bytes))
++      .is_some_and(|search| search.from_off)
++}
++
++pub(crate) fn unfinished(home: &Path) -> bool {
++   home.join(SEARCH_FILE).exists() && !from_off(home)
++}
++
++pub(crate) fn ended_well() {
++   if FROM_OFF.load(Ordering::Acquire)
++      && let Some(path) = file()
++   {
++      let _ = std::fs::remove_file(path);
++   }
++}
++
+ fn forget(path: &Path) {
+    if let Err(err) = std::fs::remove_file(path)
+       && err.kind() != std::io::ErrorKind::NotFound
+@@ -223,9 +250,59 @@ fn first_question(count: usize, questions: usize) -> String {
+    )
+ }
+ 
++fn first_question_from_off(questions: usize) -> String {
++   format!(
++      "Your features are off now. Plumecord turns half of them on at a time and asks if the \
++       problem is there, about {questions} times. If Discord closes, open it again and it goes on \
++       from there. Nothing you chose is changed."
++   )
++}
++
++pub(crate) fn start_from_off() {
++   step(|| search_from_off(false));
++}
++
++fn search_from_off(asks: bool) {
++   if phoenix_runtime::state().is_none_or(|state| unfinished(&state.home)) {
++      phoenix_ui_desktop::toast(UNFINISHED);
++      return;
++   }
++   let Some((ids, _)) = modules::chosen().map(|loaded| suspects(&loaded)) else {
++      phoenix_ui_desktop::toast(NOT_SAVED);
++      return;
++   };
++   let count = ids.len();
++   let Some(mut search) = Search::start(ids) else {
++      phoenix_ui_desktop::toast("No feature is on");
++      return;
++   };
++   search.from_off = true;
++   let picked = !asks
++      || modal::ask(
++         TITLE.to_owned(),
++         Some(ModalSection::Text {
++            title: None,
++            text:  first_question_from_off(search.questions()),
++         }),
++         vec![option("Start"), option("Cancel")],
++         WAIT,
++      ) == 0;
++   if !picked {
++      return;
++   }
++   if !write_down(&search) {
++      phoenix_ui_desktop::toast(NOT_SAVED);
++      return;
++   }
++   log::info!("finding a feature: {count} were on, from off");
++   FROM_OFF.store(true, Ordering::Release);
++   modules::switch_off(&search.on);
++   go_on(search);
++}
++
+ fn start() {
+    if phoenix_runtime::safe_mode() {
+-      phoenix_ui_desktop::toast("Features are off in safe mode, so there is nothing to check");
++      search_from_off(true);
+       return;
+    }
+    let (ids, _) = suspects(&modules::loaded());
+@@ -277,7 +354,11 @@ fn ask_again() {
+    let notice = notices::show_when_ready(question, NOTICE_WAIT);
+    if notice.is_none() {
+       end();
+-      phoenix_ui_desktop::toast(NO_NOTICES);
++      phoenix_ui_desktop::toast(if phoenix_runtime::safe_mode() {
++         STOPPED_OFF
++      } else {
++         NO_NOTICES
++      });
+       return;
+    }
+    if let Some(running) = running().as_mut() {
+@@ -351,7 +432,56 @@ fn answered(gone: bool) {
+    }
+ }
+ 
++fn found_from_off(id: &str) -> Notice {
++   let off = id.to_owned();
++   banner(
++      format!("It's {}", title(id)),
++      "The problem was only there with this one on. Turn it off and all the others come back. \
++       Discord restarts, and a call you are in ends."
++         .to_owned(),
++      vec![
++         NoticeAction::new("Turn It Off and Restart", true, move || {
++            let off = off.clone();
++            step(move || {
++               if modules::keep_off(&off) {
++                  crate::restart_through_launcher();
++               } else {
++                  phoenix_ui_desktop::toast(NOT_KEPT);
++               }
++            });
++         }),
++         NoticeAction::new("Not Now", false, || {}),
++         NoticeAction::new("Copy Report", false, general::copy_report),
++      ],
++   )
++}
++
++fn cut_off(search: &Search) -> Notice {
++   banner(
++      "Was that the problem?".to_owned(),
++      format!(
++         "Discord ended while Plumecord was looking for the feature behind it. {}.",
++         progress(search)
++      ),
++      vec![
++         NoticeAction::new("Yes", true, || step(|| answered(false))),
++         NoticeAction::new("No, Go On", false, || {
++            step(|| {
++               let held = running().take();
++               if let Some(held) = held {
++                  go_on(held.search);
++               }
++            });
++         }),
++         NoticeAction::new("Stop", false, || step(stop)),
++      ],
++   )
++}
++
+ fn found(id: &str) -> Notice {
++   if phoenix_runtime::safe_mode() {
++      return found_from_off(id);
++   }
+    let off = id.to_owned();
+    banner(
+       format!("It's {}", title(id)),
+@@ -376,6 +506,11 @@ fn found(id: &str) -> Notice {
+ }
+ 
+ fn nothing(restart: &[String]) -> String {
++   if phoenix_runtime::safe_mode() {
++      return "It can come from Discord itself, a plugin you added, two features together, or only \
++              show while Discord starts. Your features stay off for now."
++         .to_owned();
++   }
+    let mut text = "It can come from Discord itself, or from two features together. Restart \
+                    Without Features under General shows if it is Discord. All your features are \
+                    on again."
+@@ -398,7 +533,12 @@ fn end() {
+ }
+ 
+ fn put_back(search: &Search) {
+-   set(&search.on, |_| false);
++   if search.from_off {
++      FROM_OFF.store(false, Ordering::Release);
++      modules::switch_off(&search.on);
++   } else {
++      set(&search.on, |_| false);
++   }
+    if let Some(path) = file() {
+       forget(&path);
+    }
+@@ -406,11 +546,15 @@ fn put_back(search: &Search) {
+ 
+ fn stop() {
+    end();
+-   phoenix_ui_desktop::toast(STOPPED);
++   phoenix_ui_desktop::toast(if phoenix_runtime::safe_mode() {
++      STOPPED_OFF
++   } else {
++      STOPPED
++   });
+ }
+ 
+ pub(crate) fn after_start() {
+-   let Some(path) = file().filter(|_| !phoenix_runtime::safe_mode()) else {
++   let Some(path) = file() else {
+       return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+@@ -421,6 +565,23 @@ pub(crate) fn after_start() {
+       forget(&path);
+       return;
+    };
++   if phoenix_runtime::safe_mode() {
++      if search.from_off {
++         log::info!("finding a feature: Discord ended at question {}", search.question());
++         FROM_OFF.store(true, Ordering::Release);
++         modules::switch_off(&search.on);
++         let notice = cut_off(&search);
++         *running() = Some(Running {
++            search,
++            notice: None,
++         });
++         let shown = notices::show_when_ready(notice, NOTICE_WAIT);
++         if let Some(running) = running().as_mut() {
++            running.notice = shown;
++         }
++      }
++      return;
++   }
+    put_back(&search);
+    log::info!("finding a feature: put back {} features", search.on.len());
+    let _ = notices::show_when_ready(Notice::plain("Plumecord", CUT_SHORT, None), NOTICE_WAIT);
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index e58224335..dfa2f57e3 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -113,11 +113,22 @@ fn developer_rows(b: &Builder) -> Vec<RawDiv> {
+    rows
+ }
+ 
++pub(super) fn off_line(b: &Builder) -> Option<RawDiv> {
++   let (title, why) = crate::safe_mode::off_line()?;
++   Some(b.action_setting(
++      "plumecord-features-off",
++      title,
++      why,
++      crate::safe_mode::ALL_ON,
++      Action::RestartSunbird,
++   ))
++}
++
+ fn problem_rows(b: &Builder) -> Vec<RawDiv> {
+    let (desc, button, action) = if crate::safe_mode::reason().is_some() {
+       (
+          "Features and plugins are off for this start",
+-         "Restart Normally",
++         crate::safe_mode::ALL_ON,
+          Action::RestartSunbird,
+       )
+    } else {
+diff --git a/crates/runtime-desktop/src/gpui/modules.rs b/crates/runtime-desktop/src/gpui/modules.rs
+index f06350a48..4e37020db 100644
+--- a/crates/runtime-desktop/src/gpui/modules.rs
++++ b/crates/runtime-desktop/src/gpui/modules.rs
+@@ -388,6 +388,118 @@ pub fn startup_notice() -> Option<String> {
+    )
+ }
+ 
++fn was_chosen(saved: &serde_json::Value, info: &PluginInfo) -> bool {
++   let (list, listed) = if info.header.default_off {
++      ("enabled", true)
++   } else {
++      ("disabled", false)
++   };
++   let has = saved
++      .get(list)
++      .and_then(serde_json::Value::as_array)
++      .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(&info.name)));
++   has == listed
++}
++
++fn saved_choices() -> Option<serde_json::Value> {
++   let path = phoenix_runtime::state()?.choices_path();
++   match std::fs::read(path) {
++      Ok(bytes) => serde_json::from_slice(&bytes).ok(),
++      Err(err) if err.kind() == io::ErrorKind::NotFound => Some(serde_json::json!({})),
++      Err(_) => None,
++   }
++}
++
++fn as_saved(saved: &serde_json::Value, info: &PluginInfo, view: &PluginView) -> PluginView {
++   let switches = saved
++      .get("settings")
++      .and_then(|settings| settings.get(&view.name))
++      .and_then(serde_json::Value::as_object)
++      .into_iter()
++      .flatten()
++      .filter_map(|(key, value)| Some((key.clone(), value.as_bool()?)))
++      .collect();
++   PluginView {
++      on: was_chosen(saved, info),
++      switches,
++      ..view.clone()
++   }
++}
++
++pub(super) fn chosen() -> Option<Loaded> {
++   let saved = saved_choices()?;
++   let loaded = loaded();
++   let views = loaded
++      .views
++      .iter()
++      .filter_map(|view| {
++         let info = loaded.infos.iter().find(|info| info.name == view.name)?;
++         Some(as_saved(&saved, info, view))
++      })
++      .collect();
++   Some(Loaded {
++      infos: loaded.infos.clone(),
++      views,
++   })
++}
++
++pub(super) fn switch_off(toggles: &[String]) {
++   for toggle in toggles {
++      let loaded = loaded();
++      if let Some(row) = module_of(toggle).and_then(|module| row(&loaded, module, toggle)) {
++         apply(&loaded, &row.target, false);
++      }
++   }
++}
++
++fn without(saved: &mut serde_json::Value, target: &Target, default_off: bool) -> Option<()> {
++   let saved = saved.as_object_mut()?;
++   match target {
++      Target::ModuleSwitch { plugin, key } => {
++         let settings = saved.entry("settings").or_insert_with(|| serde_json::json!({}));
++         let of_plugin = settings
++            .as_object_mut()?
++            .entry(plugin)
++            .or_insert_with(|| serde_json::json!({}));
++         of_plugin.as_object_mut()?.insert(key.clone(), false.into());
++      },
++      Target::Plugin(plugin) if default_off => {
++         if let Some(enabled) = saved.get_mut("enabled") {
++            enabled.as_array_mut()?.retain(|name| name.as_str() != Some(plugin));
++         }
++      },
++      Target::Plugin(plugin) => {
++         let disabled = saved.entry("disabled").or_insert_with(|| serde_json::json!([]));
++         let disabled = disabled.as_array_mut()?;
++         if !disabled.iter().any(|name| name.as_str() == Some(plugin)) {
++            disabled.push(plugin.clone().into());
++         }
++      },
++   }
++   Some(())
++}
++
++pub(super) fn keep_off(toggle: &str) -> bool {
++   let loaded = loaded();
++   let target = module_of(toggle)
++      .and_then(|module| row(&loaded, module, toggle))
++      .map(|row| row.target);
++   let (Some(target), Some(mut saved), Some(state)) =
++      (target, saved_choices(), phoenix_runtime::state())
++   else {
++      return false;
++   };
++   let (Target::Plugin(plugin) | Target::ModuleSwitch { plugin, .. }) = &target;
++   let default_off = loaded
++      .infos
++      .iter()
++      .any(|info| info.name == *plugin && info.header.default_off);
++   without(&mut saved, &target, default_off).is_some()
++      && plumecord_import::write_atomic(&state.choices_path(), saved.to_string().as_bytes())
++         .inspect_err(|err| log::warn!("finding a feature: not turned off, {}", err.kind()))
++         .is_ok()
++}
++
+ fn row(loaded: &Loaded, module: &str, toggle: &str) -> Option<ToggleRow> {
+    page(&loaded.snapshot(), module, "")?
+       .into_iter()
+diff --git a/crates/runtime-desktop/src/gpui/page.rs b/crates/runtime-desktop/src/gpui/page.rs
+index 890e2ca55..2fb7235e3 100644
+--- a/crates/runtime-desktop/src/gpui/page.rs
++++ b/crates/runtime-desktop/src/gpui/page.rs
+@@ -67,6 +67,12 @@ pub(super) fn render(
+       return;
+    }
+ 
++   if matches!(ui.tab, Tab::Modules | Tab::Plugins | Tab::Themes)
++      && let Some(line) = general::off_line(b)
++   {
++      column = b.push_div(column, line);
++   }
++
+    column = match ui.tab {
+       Tab::Modules => modules::render_tab(b, column, &modules::loaded(), ui, window, app),
+       Tab::Plugins => plugins::render_tab(b, column, &modules::loaded()),
+diff --git a/crates/runtime-desktop/src/gpui/settings_file.rs b/crates/runtime-desktop/src/gpui/settings_file.rs
+index 3af0f3dce..f325bc719 100644
+--- a/crates/runtime-desktop/src/gpui/settings_file.rs
++++ b/crates/runtime-desktop/src/gpui/settings_file.rs
+@@ -114,7 +114,7 @@ const NOT_CHANGED: &str = "The change could not be saved. Everything is as it wa
+ const THEME_NOT_SAVED: &str =
+    "The theme can't be saved right now, so nothing was changed. Try again in a moment.";
+ const NOT_KEPT: &str = "Couldn't save the config";
+-const IN_SAFE_MODE: &str = "Restart Discord normally first, features are off in safe mode";
++const IN_SAFE_MODE: &str = "Turn everything on again first, your features are off for now";
+ const FROM_A_FILE: &str =
+    "Only use a file from yourself or somebody you trust, it can change what you send.";
+ const SAVED_FIRST: &str = "Your settings are saved first, so Go Back can bring them back.";
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index e11bd3f7d..4c3f80056 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -847,7 +847,7 @@ fn keeps_channel(held: &[Held]) -> bool {
+ }
+ 
+ fn remember_rpc(held: &[Held]) {
+-   if phoenix_runtime::choices_frozen() {
++   if phoenix_runtime::choices_frozen() || phoenix_runtime::safe_mode() {
+       return;
+    }
+    let wanted = held.iter().any(|entry| entry.hold == Hold::NoRpcServer);
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index f64f9da06..7b0e3d975 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -2216,18 +2216,8 @@ impl Platform for Desktop {
+          on_safe_restart:  Some(Arc::new(safe_mode::restart_without_plugins)),
+          show_icon:        config::load().tray_icon,
+       });
+-      if let Some(reason) = safe_mode::reason() {
+-         let why = match reason {
+-            safe_mode::Reason::Asked => "You restarted without features.",
+-            safe_mode::Reason::Unclean => "Discord crashed or froze twice in a row.",
+-         };
+-         phoenix_ui_desktop::notify(
+-            "Plumecord safe mode",
+-            Some(&format!(
+-               "{why} Features and plugins are off for this start. To turn them back on, press \
+-                Restart Normally in Plumecord Settings, General."
+-            )),
+-         );
++      if safe_mode::reason().is_some() {
++         safe_mode::after_start();
+       } else {
+          holds::settle();
+          let ready_body = "Open User Settings, then Plumecord Settings";
+diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
+index 5a0a1d21b..fb65d1e0d 100644
+--- a/crates/runtime-desktop/src/recovery.rs
++++ b/crates/runtime-desktop/src/recovery.rs
+@@ -112,7 +112,12 @@ fn note_restart() {
+       return;
+    };
+    let noted = std::env::current_exe().and_then(|exe| {
+-      plumecord_discovery::compat::note_restart(home, &exe, std::time::SystemTime::now())
++      plumecord_discovery::compat::note_restart(
++         home,
++         &exe,
++         std::time::SystemTime::now(),
++         plumecord_discovery::compat::Restarted::Unasked,
++      )
+    });
+    if let Err(err) = noted {
+       log::warn!("restart: could not tell the launcher: {err}");
+diff --git a/crates/runtime-desktop/src/safe_mode.rs b/crates/runtime-desktop/src/safe_mode.rs
+index 67ccf88ab..edc71f02e 100644
+--- a/crates/runtime-desktop/src/safe_mode.rs
++++ b/crates/runtime-desktop/src/safe_mode.rs
+@@ -12,9 +12,18 @@ use std::{
+    time::Duration,
+ };
+ 
+-use crate::os::{
+-   DesktopOs as _,
+-   Os,
++use plumecord_discovery::boot::{
++   AFTER_FAILED_STARTS,
++   SAFE_NEXT,
++   UNCLEAN_STARTS,
++};
++
++use crate::{
++   os::{
++      DesktopOs as _,
++      Os,
++   },
++   vencord_import::option,
+ };
+ 
+ /// Sessions in a row that ended badly before plugins start off.
+@@ -30,19 +39,64 @@ const POLL: Duration = Duration::from_secs(5);
+ /// Hung polls in a row that count as a freeze.
+ const HUNG_POLLS: u32 = 2;
+ 
+-/// Sessions in a row that ended badly, as the last one left it.
+-const STREAK_FILE: &str = "unclean-starts";
+-
+-/// Left by the tray's restart without plugins.
+-const ASKED_FILE: &str = "safe-mode-next";
++const TRIED_FILE: &str = "safe-mode-tried";
++const OFF: &str = "off";
++const TRIED: &str = "tried";
+ 
+ /// Why this start keeps plugins off.
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Reason {
+    Asked,
++   FailedStarts,
+    Unclean,
++   Again,
++   Searching,
++}
++
++fn decide(home: &Path) -> (Option<Reason>, u32) {
++   let next = home.join(SAFE_NEXT);
++   let asked = std::fs::read_to_string(&next).ok();
++   let _ = std::fs::remove_file(next);
++   let streak = read_streak(home);
++   let tried = home.join(TRIED_FILE);
++   let reason = match asked {
++      _ if crate::gpui::find_feature::from_off(home) => Some(Reason::Searching),
++      Some(why) if why == AFTER_FAILED_STARTS => Some(Reason::FailedStarts),
++      Some(_) => Some(Reason::Asked),
++      None if streak < LIMIT => None,
++      None if std::fs::read_to_string(&tried).is_ok_and(|text| text == TRIED) => {
++         Some(Reason::Again)
++      },
++      None => Some(Reason::Unclean),
++   };
++   let note = match reason {
++      None => tried.exists().then_some(TRIED),
++      Some(_) => (settled(reason) > 0).then_some(OFF),
++   };
++   if let Some(note) = note
++      && let Err(err) = std::fs::write(tried, note)
++   {
++      log::warn!("safe mode: {TRIED_FILE}: {err}");
++   }
++   (reason, streak)
++}
++
++const fn settled(reason: Option<Reason>) -> u32 {
++   match reason {
++      None | Some(Reason::Asked) => 0,
++      Some(_) => LIMIT - 1,
++   }
+ }
+ 
++fn ran_well(home: &Path, reason: Option<Reason>) {
++   save_streak(home, settled(reason));
++   if reason.is_none() {
++      let _ = std::fs::remove_file(home.join(TRIED_FILE));
++   }
++}
++
++pub const ALL_ON: &str = "Turn Everything On Again";
++
+ static HOME: OnceLock<PathBuf> = OnceLock::new();
+ static REASON: OnceLock<Reason> = OnceLock::new();
+ 
+@@ -50,15 +104,7 @@ static REASON: OnceLock<Reason> = OnceLock::new();
+ /// mode on for the runtime when it should be. Runs before plugins load.
+ pub fn begin(home: &Path) {
+    let _ = HOME.set(home.to_path_buf());
+-   let asked = std::fs::remove_file(home.join(ASKED_FILE)).is_ok();
+-   let streak = read_streak(home);
+-   let reason = if asked {
+-      Some(Reason::Asked)
+-   } else if streak >= LIMIT {
+-      Some(Reason::Unclean)
+-   } else {
+-      None
+-   };
++   let (reason, streak) = decide(home);
+    if let Some(reason) = reason {
+       log::warn!("safe mode: plugins stay off this start ({streak} bad sessions in a row)");
+       let _ = REASON.set(reason);
+@@ -75,14 +121,16 @@ pub fn begin(home: &Path) {
+ }
+ 
+ fn read_streak(home: &Path) -> u32 {
+-   std::fs::read_to_string(home.join(STREAK_FILE))
++   std::fs::read_to_string(home.join(UNCLEAN_STARTS))
+       .ok()
+       .and_then(|text| text.trim().parse::<u32>().ok())
+       .unwrap_or(0)
+ }
+ 
+ pub fn is_next(home: &Path) -> bool {
+-   home.join(ASKED_FILE).exists() || read_streak(home) >= LIMIT
++   home.join(SAFE_NEXT).exists()
++      || read_streak(home) >= LIMIT
++      || crate::gpui::find_feature::from_off(home)
+ }
+ 
+ /// Why plugins are off this start, if they are.
+@@ -95,21 +143,95 @@ pub fn restart_without_plugins() {
+    let Some(home) = HOME.get() else {
+       return;
+    };
+-   if let Err(err) = std::fs::write(home.join(ASKED_FILE), "") {
++   if let Err(err) = std::fs::write(home.join(SAFE_NEXT), "") {
+       phoenix_ui_desktop::toast(&format!("Couldn't restart without features: {err}"));
+       return;
+    }
+    if let Err(err) = crate::recovery::restart() {
+-      let _ = std::fs::remove_file(home.join(ASKED_FILE));
++      let _ = std::fs::remove_file(home.join(SAFE_NEXT));
+       phoenix_ui_desktop::toast(&format!("Couldn't restart without features: {err}"));
+    }
+ }
+ 
++pub fn off_line() -> Option<(&'static str, &'static str)> {
++   let reason = reason()?;
++   let why = if crate::gpui::find_feature::runs() {
++      "Plumecord turns some on while it looks for the feature behind it. Nothing is lost"
++   } else if reason == Reason::Asked {
++      "You restarted without features. Nothing is lost"
++   } else {
++      "Discord closed unexpectedly a few times. Nothing is lost"
++   };
++   Some(("Your features are off for now", why))
++}
++
++pub fn after_start() {
++   let Some(reason) = reason() else {
++      return;
++   };
++   let alone = matches!(reason, Reason::Unclean | Reason::Again);
++   if !alone || !crate::modal::hooked() {
++      if reason != Reason::Searching {
++         let (title, why) = off_line().unwrap_or_default();
++         phoenix_ui_desktop::notify(
++            title,
++            Some(&format!("{why}. {ALL_ON} is at the top of Features.")),
++         );
++      }
++      return;
++   }
++   if !crate::config::load().onboarded {
++      return;
++   }
++   let _ = std::thread::Builder::new()
++      .name("plumecord-features-off".to_owned())
++      .spawn(move || {
++         crate::onboarding::wait_for_window();
++         ask(reason == Reason::Again);
++      });
++}
++
++fn ask(again: bool) {
++   let (title, text, button) = if again {
++      (
++         "Your features are off again",
++         "Discord closed soon after your features came back, so one of them can be the cause. \
++          Nothing is lost.\n\nPlumecord can look for it. It turns your features on in halves and \
++          asks if the problem is there. Turn Everything On Again is at the top of Features.",
++         "Find the Feature",
++      )
++   } else {
++      (
++         "Your features are off for now",
++         "Discord closed unexpectedly a few times, so Plumecord turned off your features and your \
++          theme. Nothing is lost.\n\nTurning them on restarts Discord, and a call you are in ends.",
++         ALL_ON,
++      )
++   };
++   let picked = crate::modal::ask(
++      title.to_owned(),
++      Some(crate::modal::ModalSection::Text {
++         title: None,
++         text:  text.to_owned(),
++      }),
++      vec![option(button), option("Keep Them Off for Now")],
++      Duration::from_secs(600),
++   );
++   log::info!("safe mode: asked, picked {picked}");
++   match (picked, again) {
++      (0, true) => crate::gpui::find_feature::start_from_off(),
++      (0, false) => crate::restart_through_launcher(),
++      _ => {},
++   }
++}
++
+ /// Clears the streak once the session is steady, and counts it as bad again
+ /// while the window is frozen.
+ fn watch(streak: u32) {
+    std::thread::sleep(STEADY);
+-   write_streak(0);
++   if let Some(home) = HOME.get() {
++      ran_well(home, reason());
++   }
+    let (mut hung, mut frozen) = (0, false);
+    loop {
+       std::thread::sleep(POLL);
+@@ -120,24 +242,28 @@ fn watch(streak: u32) {
+          frozen = true;
+       } else if hung == 0 && frozen {
+          log::info!("safe mode: Discord's window answers again");
+-         write_streak(0);
++         write_streak(settled(reason()));
+          frozen = false;
+       }
+    }
+ }
+ 
+ fn write_streak(streak: u32) {
+-   let Some(home) = HOME.get() else {
+-      return;
+-   };
+-   if let Err(err) = std::fs::write(home.join(STREAK_FILE), streak.to_string()) {
+-      log::warn!("safe mode: {STREAK_FILE}: {err}");
++   if let Some(home) = HOME.get() {
++      save_streak(home, streak);
++   }
++}
++
++fn save_streak(home: &Path, streak: u32) {
++   if let Err(err) = std::fs::write(home.join(UNCLEAN_STARTS), streak.to_string()) {
++      log::warn!("safe mode: {UNCLEAN_STARTS}: {err}");
+    }
+ }
+ 
+ /// A process that exits on its own ended well, however early.
+ extern "C" fn clean_exit() {
+-   write_streak(0);
++   write_streak(settled(reason()));
++   crate::gpui::find_feature::ended_well();
+    #[cfg(windows)]
+    crate::message_rows::ended_well();
+ }
+@@ -149,3 +275,40 @@ extern "C" fn flush_vouches() {
+ unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::gpui::find_feature::unfinished;
++
++   #[test]
++   fn a_feature_that_crashes_at_every_start_gets_one_try_and_never_loops() {
++      let home = std::env::temp_dir().join(format!("plumecord-safe-{}", std::process::id()));
++      std::fs::create_dir_all(&home).unwrap();
++      let start = || {
++         let (reason, streak) = decide(&home);
++         save_streak(&home, streak + 1);
++         reason
++      };
++      assert_eq!([start(), start(), start()], [None, None, Some(Reason::Unclean)]);
++      assert_eq!(start(), Some(Reason::Unclean), "features never came back");
++      for _ in 0..3 {
++         ran_well(&home, Some(Reason::Unclean));
++         assert_eq!([start(), start()], [None, Some(Reason::Again)]);
++      }
++      ran_well(&home, Some(Reason::Again));
++      assert_eq!(start(), None);
++      ran_well(&home, None);
++      assert_eq!([start(), start(), start()], [None, None, Some(Reason::Unclean)]);
++
++      let search = home.join(plumecord_settings_ui::narrow::SEARCH_FILE);
++      let held = |more: &str| format!(r#"{{"on":["a"],"suspects":["a"],"off":["a"],"asked":0{more}}}"#);
++      assert!(!unfinished(&home));
++      std::fs::write(&search, held("")).unwrap();
++      assert!(unfinished(&home), "the only list of what was on");
++      std::fs::write(&search, held(r#","from_off":true"#)).unwrap();
++      assert!(!unfinished(&home));
++      assert_eq!(start(), Some(Reason::Searching));
++      std::fs::remove_dir_all(home).unwrap();
++   }
++}

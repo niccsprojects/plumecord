@@ -8,6 +8,8 @@ pub struct Search {
     suspects: Vec<String>,
     off: Vec<String>,
     asked: usize,
+    #[serde(default)]
+    pub from_off: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,7 @@ impl Search {
             suspects: on.clone(),
             on,
             asked: 0,
+            from_off: false,
         })
     }
 

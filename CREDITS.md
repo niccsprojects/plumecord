@@ -151,6 +151,7 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | Server info | ServerInfo | Vendicated, Nuckyz |
 | Show all message buttons | ShowAllMessageButtons | Nuckyz |
 | Show likely spammers | iLoveSpam | botato, Nyako |
+| Show hidden channels | ShowHiddenChannels | BigDuck, Average React Enjoyer, D3SOX, Vendicated, Nuckyz, Nickyux, rini |
 | Show paused invites | ShowHiddenThings | Dolfies |
 | More avatar zoom | UnlockedAvatarZoom | nakoyasha |
 | Typing tweaks | TypingTweaks | zt, sadan, showing yourself after Equicord by MrDiamond |

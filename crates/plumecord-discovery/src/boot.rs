@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::compat::BuildStamp;
 
 pub const LAST_START: &str = "last-start.json";
+pub const UNCLEAN_STARTS: &str = "unclean-starts";
+pub const SAFE_NEXT: &str = "safe-mode-next";
+pub const AFTER_FAILED_STARTS: &str = "after failed starts";
 pub const STILL_STARTING: &str =
     "Discord is still starting with Plumecord. The first start after an update can take a minute.";
 pub const DID_NOT_FINISH: &str = "Discord did not finish starting with Plumecord.\n\nEnd it and start Discord without Plumecord this time?";

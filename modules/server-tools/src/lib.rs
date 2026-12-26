@@ -1,3 +1,4 @@
+mod hidden;
 mod info;
 mod paused;
 
@@ -6,6 +7,7 @@ use std::cell::RefCell;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Status, Switchboard, Unavailable};
 use sunbird::plugin::gateway::Payload;
+use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::settings::Value;
 use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{Action, MenuTarget, Rendered};
@@ -29,6 +31,12 @@ plumecord_sdk::tags! {
         InfoIcon,
         InfoBanner,
         InfoLarge,
+        HiddenPress,
+        HiddenAway,
+        HiddenBack,
+        HiddenVoice,
+        HiddenPart,
+        HiddenPage,
         ..InfoPerson
     }
 }
@@ -37,6 +45,7 @@ plumecord_sdk::tags! {
 enum Held {
     Info(Action),
     Paused(paused::Hooks),
+    Hidden(hidden::Hooks),
 }
 
 thread_local! {
@@ -59,6 +68,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
         Toggle::ServerInfo => info::row().map(Held::Info),
         Toggle::ShowHiddenThings => paused::hooks().map(Held::Paused),
+        Toggle::ShowHiddenChannels => hidden::hooks().map(Held::Hidden),
     }
     .map_err(Unavailable)
 }
@@ -70,6 +80,16 @@ fn sync() -> Status {
     }
     if !is_on(Toggle::ShowHiddenThings) {
         paused::forget();
+    }
+    let applied = SWITCHBOARD.with_borrow(|switchboard| {
+        if let Some(Held::Hidden(hooks)) = switchboard.held(Toggle::ShowHiddenChannels) {
+            return hooks.apply();
+        }
+        hidden::forget();
+        Ok(())
+    });
+    if let Err(reason) = applied {
+        write(Level::Warn, &format!("hidden channels: {reason}"));
     }
     status
 }
@@ -86,7 +106,9 @@ module! {
     tags: Hook,
     impl Plugin for ServerTools {
         async fn init() -> Result<(), String> {
-            host::define(vec![info::sorting()]);
+            let mut settings = vec![info::sorting()];
+            settings.extend(hidden::settings());
+            host::define(settings);
             host::report(&sync());
             load().await;
             Ok(())
@@ -102,11 +124,15 @@ module! {
 
         async fn account_switched(_user: u64) {
             info::close();
+            hidden::close();
             host::report(&sync());
             load().await;
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
+            if tag == Hook::HiddenVoice {
+                return hidden::voice_changed().await;
+            }
             if tag == Hook::PausedUpdate && let Some(guild) = paused::updated(payload).await {
                 redraw(Some(guild));
             }
@@ -126,14 +152,23 @@ module! {
                     info::enlarge(tag == Hook::InfoIcon);
                 }
                 (Hook::InfoLarge, UiEvent::Press) => info::picked("server"),
+                (Hook::HiddenAway, UiEvent::Press) => hidden::turn_open(),
+                (Hook::HiddenPage, UiEvent::Dismissed) => hidden::close(),
                 _ => {}
             }
         }
 
         async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
-            if tag == Hook::ServerInfo && target == MenuTarget::Guild {
-                info::show(id).await;
+            match (tag, target) {
+                (Hook::ServerInfo, MenuTarget::Guild) => info::show(id).await,
+                (Hook::HiddenAway | Hook::HiddenBack, MenuTarget::Guild) => hidden::turn(id),
+                (Hook::HiddenPress, MenuTarget::Channel) => hidden::show(id).await,
+                _ => {}
             }
+        }
+
+        fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
+            hidden::row_shown(tag, id)
         }
     }
 }

@@ -1,0 +1,458 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:28:20 +0100
+Subject: [PATCH 146/148] Draw the chosen emoji in names too
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/emoji_sets.rs | 287 ++++++++++++++++++++++-
+ crates/sigs/src/locate.rs                |  16 ++
+ crates/sigs/src/locate/emoji_sets.rs     |  44 ++++
+ crates/sigs/src/located.rs               |   7 +
+ 4 files changed, 352 insertions(+), 2 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/emoji_sets.rs b/crates/runtime-desktop/src/emoji_sets.rs
+index 230bbfddd..82efe0181 100644
+--- a/crates/runtime-desktop/src/emoji_sets.rs
++++ b/crates/runtime-desktop/src/emoji_sets.rs
+@@ -152,7 +152,11 @@ impl Sets {
+ 
+    fn path(&self, path: &str) -> Option<String> {
+       let stem = path.strip_prefix(ASSETS)?.strip_suffix(SVG)?;
+-      let name = emoji::name(stem)?;
++      let set = self.drawn(emoji::name(stem)?)?;
++      Some(format!("{ASSETS}{stem}{TAG}{set}{SVG}"))
++   }
++
++   fn drawn(&self, name: &'static str) -> Option<&'static str> {
+       let mut active = self.lock();
+       let active = active.as_mut().filter(|active| active.swept)?;
+       if !active.drawn.contains(name) {
+@@ -167,7 +171,28 @@ impl Sets {
+             return None;
+          }
+       }
+-      Some(format!("{ASSETS}{stem}{TAG}{}{SVG}", active.set))
++      Some(active.set)
++   }
++
++   #[cfg(windows)]
++   fn draw(&self, set: &str, name: &'static str, tile: &mut [u8], width: usize) -> bool {
++      let path = self
++         .lock()
++         .as_ref()
++         .filter(|active| active.set == set)
++         .and_then(|active| file(&active.dir, name));
++      let Some(path) = path else {
++         return false;
++      };
++      let drawn =
++         read(&path).is_some_and(|png| plumecord_themes::emoji_glyphs::draw(&png, tile, width));
++      if !drawn {
++         let _ = fs::remove_file(&path);
++         if let Some(active) = self.lock().as_mut().filter(|active| active.set == set) {
++            active.drawn.remove(name);
++         }
++      }
++      drawn
+    }
+ 
+    fn image(&self, stem: &str, own_paths: bool) -> Option<String> {
+@@ -310,6 +335,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    } else {
+       return;
+    }
++   #[cfg(windows)]
++   glyphs::install(image, ix);
+    let remap = match crate::located::EMOJI_PATHS.get(ix) {
+       Ok(remap) => remap,
+       Err(err) => {
+@@ -357,6 +384,8 @@ pub fn set(set: Option<u8>) {
+    let asked = Arc::new(Mutex::new(asked));
+    let home = state.home.clone();
+    thread::spawn(move || {
++      #[cfg(windows)]
++      glyphs::read();
+       if !SETS.sweep(&home, set, turn) {
+          return;
+       }
+@@ -381,6 +410,260 @@ fn serve(asked: &Mutex<Receiver<&'static str>>, set: &'static str, turn: u64) {
+    }
+ }
+ 
++#[cfg(windows)]
++mod glyphs {
++   use std::{
++      cell::Cell,
++      collections::HashSet,
++      ffi::c_void,
++      fs,
++      io::Read as _,
++      path::{
++         Path,
++         PathBuf,
++      },
++      ptr,
++      sync::{
++         Mutex,
++         OnceLock,
++         PoisonError,
++         atomic::{
++            AtomicBool,
++            Ordering,
++         },
++      },
++   };
++
++   use phoenix_hook::image::Image;
++   use plumecord_themes::{
++      emoji,
++      emoji_glyphs::Glyphs,
++   };
++
++   use super::{
++      ON,
++      SETS,
++   };
++
++   type PaintFn = unsafe extern "C" fn(*mut c_void, f32, f32, usize, u32, f32) -> usize;
++   type BuildFn = unsafe extern "C" fn(*mut Built, *mut c_void) -> *mut Built;
++   type Picture = (&'static str, &'static str);
++
++   const FONTS: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
++   const FONT: &str = "Segoe UI Emoji (TrueType)";
++   const MOST_FONT: u64 = 64 << 20;
++   const MACHINE: isize = 0x8000_0002_u32.cast_signed() as isize;
++   const USER: isize = 0x8000_0001_u32.cast_signed() as isize;
++   const TEXT: u32 = 2;
++   const NOT_FOUND: i32 = 2;
++   const MARK: u32 = 0xFFFF;
++   const SET_BITS: u32 = 4;
++
++   static ORIG_PAINT: OnceLock<PaintFn> = OnceLock::new();
++   static ORIG_BUILD: OnceLock<BuildFn> = OnceLock::new();
++   static GLYPHS: OnceLock<Option<Glyphs>> = OnceLock::new();
++   static MISFIT: AtomicBool = AtomicBool::new(false);
++   static FAILED: Mutex<Option<HashSet<Picture>>> = Mutex::new(None);
++
++   thread_local! {
++      static DRAWING: Cell<Option<Picture>> = const { Cell::new(None) };
++   }
++
++   #[link(name = "advapi32")]
++   unsafe extern "system" {
++      fn RegGetValueW(
++         key: isize,
++         path: *const u16,
++         value: *const u16,
++         flags: u32,
++         kind: *mut u32,
++         data: *mut c_void,
++         size: *mut u32,
++      ) -> i32;
++   }
++
++   #[repr(C)]
++   struct Built {
++      size:     [u32; 2],
++      capacity: isize,
++      pixels:   *mut u8,
++      len:      usize,
++   }
++
++   pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++      let found = match crate::located::EMOJI_GLYPHS.get(ix) {
++         Ok(found) => found,
++         Err(err) => {
++            log::warn!("emoji sets: {err}, emoji in names stay Windows' own");
++            return;
++         },
++      };
++      unsafe {
++         let Some(build) = crate::hook::<BuildFn>(
++            image,
++            found.build,
++            build_detour as *const () as usize,
++            "emoji sets: glyph hook failed",
++         ) else {
++            return;
++         };
++         let _ = ORIG_BUILD.set(build);
++         if let Some(paint) = crate::hook::<PaintFn>(
++            image,
++            found.paint,
++            paint_detour as *const () as usize,
++            "emoji sets: emoji in names hook failed",
++         ) {
++            let _ = ORIG_PAINT.set(paint);
++            log::info!("emoji sets: hooked the emoji in names @ {:#x}", found.paint);
++         }
++      }
++   }
++
++   pub fn read() {
++      if ORIG_PAINT.get().is_none() {
++         return;
++      }
++      GLYPHS.get_or_init(|| {
++         let glyphs = font().and_then(|font| {
++            let font = open(&font).map_err(|err| format!("Windows' emoji font: {err}"))?;
++            Glyphs::read(&font).ok_or_else(|| "Windows' emoji font has another form".to_owned())
++         });
++         glyphs
++            .inspect(|glyphs| log::info!("emoji sets: {} emoji in Windows' font", glyphs.len()))
++            .inspect_err(|err| log::warn!("emoji sets: {err}, emoji in names stay Windows' own"))
++            .ok()
++      });
++   }
++
++   fn wide(text: &str) -> Vec<u16> {
++      text.encode_utf16().chain([0]).collect()
++   }
++
++   fn entry(key: isize) -> Result<String, i32> {
++      let (path, value) = (wide(FONTS), wide(FONT));
++      let mut text = [0_u16; 512];
++      let mut size = u32::try_from(size_of_val(&text)).unwrap_or(0);
++      let result = unsafe {
++         RegGetValueW(
++            key,
++            path.as_ptr(),
++            value.as_ptr(),
++            TEXT,
++            ptr::null_mut(),
++            text.as_mut_ptr().cast(),
++            &raw mut size,
++         )
++      };
++      if result != 0 {
++         return Err(result);
++      }
++      let end = text.iter().position(|&unit| unit == 0).unwrap_or(0);
++      Ok(String::from_utf16_lossy(&text[..end]))
++   }
++
++   fn font() -> Result<PathBuf, String> {
++      if entry(USER) != Err(NOT_FOUND) {
++         return Err("this account has an emoji font of its own".to_owned());
++      }
++      let file = entry(MACHINE)
++         .ok()
++         .filter(|file| !file.is_empty())
++         .ok_or("Windows names no emoji font")?;
++      let windows = std::env::var_os("SystemRoot").ok_or("Windows' folder isn't known")?;
++      Ok(PathBuf::from(windows).join("Fonts").join(file))
++   }
++
++   fn open(path: &Path) -> std::io::Result<Vec<u8>> {
++      let mut font = Vec::new();
++      fs::File::open(path)?
++         .take(MOST_FONT + 1)
++         .read_to_end(&mut font)?;
++      if font.len() as u64 > MOST_FONT {
++         return Err(std::io::ErrorKind::FileTooLarge.into());
++      }
++      Ok(font)
++   }
++
++   fn failed(picture: Picture) -> bool {
++      FAILED
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .as_ref()
++         .is_some_and(|failed| failed.contains(&picture))
++   }
++
++   fn marked(size: f32, emoji: u32, set: u32) -> f32 {
++      let near = size.to_bits().saturating_add(MARK / 2 + 1) & !MARK;
++      f32::from_bits(near | (emoji << SET_BITS | set) & MARK)
++   }
++
++   unsafe extern "C" fn paint_detour(
++      window: *mut c_void,
++      x: f32,
++      y: f32,
++      font: usize,
++      glyph: u32,
++      size: f32,
++   ) -> usize {
++      let Some(orig) = ORIG_PAINT.get().copied() else {
++         return 0;
++      };
++      if ON.load(Ordering::Acquire)
++         && !MISFIT.load(Ordering::Acquire)
++         && let Some(Some(glyphs)) = GLYPHS.get()
++         && let Some((index, name)) = glyphs.emoji(glyph)
++         && let Some(set) = SETS.drawn(name)
++         && !failed((set, name))
++         && let Some((at, _)) = (0..).zip(emoji::SETS).find(|(_, known)| *known == set)
++      {
++         DRAWING.set(Some((set, name)));
++         let painted = unsafe { orig(window, x, y, font, glyphs.frame(), marked(size, index, at)) };
++         DRAWING.set(None);
++         return painted;
++      }
++      unsafe { orig(window, x, y, font, glyph, size) }
++   }
++
++   unsafe extern "C" fn build_detour(out: *mut Built, parts: *mut c_void) -> *mut Built {
++      let Some(orig) = ORIG_BUILD.get().copied() else {
++         return out;
++      };
++      let made = unsafe { orig(out, parts) };
++      let Some((set, name)) = DRAWING.get() else {
++         return made;
++      };
++      let built = unsafe { &mut *made };
++      let [width, height] = built.size.map(|side| side as usize);
++      if built.capacity < 0
++         || built.pixels.is_null()
++         || Some(built.len) != width.checked_mul(height).and_then(|all| all.checked_mul(4))
++      {
++         if !MISFIT.swap(true, Ordering::AcqRel) {
++            log::warn!(
++               "emoji sets: Discord's letters have another form, emoji in names stay Windows' own"
++            );
++         }
++         crate::accessories::invalidate_discord_windows();
++         return made;
++      }
++      let tile = unsafe { std::slice::from_raw_parts_mut(built.pixels, built.len) };
++      let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++         SETS.draw(set, name, tile, width)
++      }));
++      if !drawn.unwrap_or(false) {
++         tile.fill(0);
++         FAILED
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .get_or_insert_default()
++            .insert((set, name));
++         crate::accessories::invalidate_discord_windows();
++      }
++      made
++   }
++}
++
+ fn untagged(stem: &[u8]) -> usize {
+    stem
+       .iter()
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 1d2bf64ec..3b4bb637a 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -3296,6 +3296,22 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| emoji_sets::paths(ix).map(|func| format!("{func:#x}")),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "emoji glyphs",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = emoji_sets::glyphs(ix, &paint::paints(ix)?)?;
++         Ok(format!(
++            "paint {}, build {}",
++            hookable(ix, found.paint)?,
++            hookable(ix, found.build)?
++         ))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "onboarding wait",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/emoji_sets.rs b/crates/sigs/src/locate/emoji_sets.rs
+index 4cb2e218a..6d6ab3f43 100644
+--- a/crates/sigs/src/locate/emoji_sets.rs
++++ b/crates/sigs/src/locate/emoji_sets.rs
+@@ -14,11 +14,18 @@ use crate::{
+             Scalar,
+          },
+       },
++      paint::Paints,
+    },
+    one,
+    only,
+ };
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Glyphs {
++   pub paint: usize,
++   pub build: usize,
++}
++
+ const NAMES: &[u8] = b"1f0041f0cf1f170";
+ const SHEET: &[u8] = b"spritesheet-emoji-";
+ const ASSETS: &[u8] = b"emoji/";
+@@ -39,6 +46,43 @@ pub fn loader(ix: &Index<'_>) -> Found<usize> {
+    Ok(loader.start)
+ }
+ 
++pub fn glyphs(ix: &Index<'_>, paints: &Paints) -> Found<Glyphs> {
++   let glyph = ix.func(paints.glyph)?;
++   let mut calls = glyph.calls();
++   calls.sort_unstable();
++   calls.dedup();
++   let mut found = Vec::new();
++   for tile in calls.into_iter().filter_map(|callee| ix.func(callee).ok()) {
++      let users = ix.funcs(ix.call_sites(tile.start));
++      if users.len() != 2 {
++         continue;
++      }
++      let Some(paint) = users.iter().find(|user| user.start != glyph.start) else {
++         continue;
++      };
++      found.extend(
++         tile
++            .loads()
++            .into_iter()
++            .filter_map(|vtable| builder(ix, vtable))
++            .map(|build| (paint.start, build)),
++      );
++   }
++   let (paint, build) = only(found, "emoji glyph painter")?;
++   Ok(Glyphs { paint, build })
++}
++
++fn builder(ix: &Index<'_>, vtable: usize) -> Option<usize> {
++   let word = |at: usize| ix.image.read_usize(vtable + at * 8);
++   let build = word(3)?;
++   (word(0)? == 0
++      && word(1)? == 3 * 8
++      && word(2)? == 8
++      && word(4)? == build
++      && ix.image.is_code(build))
++   .then_some(build)
++}
++
+ pub fn paths(ix: &Index<'_>) -> Found<usize> {
+    let mut builders = Vec::new();
+    for reader in ix.literal(ASSETS) {
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 48e3640e7..170713172 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -647,6 +647,11 @@ pub static EMOJI_SHEETS: Locator<locate::CodePatch> =
+    Locator::new("emoji_sets::sheets", |ix| locate::emoji_sets::sheets(ix));
+ pub static EMOJI_PATHS: Locator<usize> =
+    Locator::new("emoji_sets::paths", |ix| locate::emoji_sets::paths(ix));
++#[cfg(windows)]
++pub static EMOJI_GLYPHS: Locator<locate::emoji_sets::Glyphs> =
++   Locator::new("emoji_sets::glyphs", |ix| {
++      locate::emoji_sets::glyphs(ix, &ELEMENT_PAINTS.get(ix)?)
++   });
+ pub static STAY_AFTER_FORWARD: Locator<locate::CodePatch> =
+    Locator::new("forward::stay_after_forward", |ix| {
+       locate::forward::stay_after_forward(ix)
+@@ -1440,6 +1445,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &EMOJI_LOADER,
+    &EMOJI_SHEETS,
+    &EMOJI_PATHS,
++   #[cfg(windows)]
++   &EMOJI_GLYPHS,
+    &STAY_AFTER_FORWARD,
+    &MENU_ITEM_DROP,
+    #[cfg(windows)]

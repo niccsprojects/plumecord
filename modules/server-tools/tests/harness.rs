@@ -206,3 +206,26 @@ scenario!(tabs_list_people_in_the_server, |app| {
     }
     assert_eq!(app.requests(), []);
 });
+
+scenario!(a_click_on_a_hidden_channel_sends_nothing, |app| {
+    let server = app.server().id();
+    app.setting("ShowHiddenChannels").switch(true);
+    let row = app.menu_row(MenuTarget::Channel, "No Access");
+    let types = [(0, "text"), (15, "forum"), (2, "voice"), (13, "stage")];
+    for (id, (of, kind)) in (6_000_000_000_000_000_001_u64..).zip(types) {
+        app.store(
+            "channels",
+            &format!("{}:{}", key(server), key(id)),
+            &json!({ "id": id.to_string(), "type": of, "name": "x", "flags": 131_072 }),
+        );
+        row.press(id);
+        assert_eq!(
+            app.page().title(),
+            format!(
+                "Hidden {kind} channel\nNo Access\nYou don't have access, so Discord hides its name and contents."
+            )
+        );
+        assert!(!shown(app).contains(&"x".to_owned()));
+    }
+    assert_eq!(app.requests(), []);
+});

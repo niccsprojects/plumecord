@@ -1,0 +1,3973 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:28:19 +0100
+Subject: [PATCH 145/148] Show channels without access and keep a click on them
+ here
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/recorder.rs         |   11 +
+ crates/runtime-desktop/src/channels.rs        |   49 +-
+ crates/runtime-desktop/src/context_menu.rs    |   30 +-
+ crates/runtime-desktop/src/ctrl_enter.rs      |   20 +-
+ crates/runtime-desktop/src/floating_panels.rs |    5 +-
+ crates/runtime-desktop/src/gpui_shortcuts.rs  |   29 +-
+ crates/runtime-desktop/src/hidden_channels.rs | 1850 +++++++++++++++++
+ crates/runtime-desktop/src/holds.rs           |   23 +
+ crates/runtime-desktop/src/kept_place.rs      |   44 +
+ crates/runtime-desktop/src/lib.rs             |   28 +-
+ crates/runtime-desktop/src/modal.rs           |   61 +-
+ crates/runtime/src/hidden_channels.rs         |   26 +
+ crates/runtime/src/lib.rs                     |    3 +
+ crates/runtime/src/platform.rs                |   54 +
+ crates/runtime/src/voice.rs                   |   16 +
+ crates/runtime/src/wasm/imports.rs            |    9 +
+ crates/runtime/src/wasm/pages.rs              |    2 +
+ crates/sigs/src/fixed.rs                      |   10 +
+ crates/sigs/src/locate.rs                     |   32 +
+ crates/sigs/src/locate/hidden_channels.rs     | 1027 +++++++++
+ crates/sigs/src/locate/menu.rs                |   48 +
+ crates/sigs/src/locate/voice_join.rs          |   14 +-
+ crates/sigs/src/located.rs                    |    6 +
+ 23 files changed, 3371 insertions(+), 26 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/hidden_channels.rs
+ create mode 100644 crates/runtime/src/hidden_channels.rs
+ create mode 100644 crates/sigs/src/locate/hidden_channels.rs
+
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 111f40f2c..8d86161e1 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -1711,6 +1711,17 @@ impl Platform for Recorder {
+       Ok(holding)
+    }
+ 
++   fn show_as_channel(&self, channel: u64, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
++      self.asked(format!("show_as_channel {channel:?} {id:?} {page:?}"), Host::desktop_ui)?;
++      self.keep(format!("page {id}"));
++      self.with(|state| {
++         state.fields.clear();
++         fill(&mut state.fields, &page.root);
++         state.page = Some((id, page.clone()));
++      });
++      Ok(())
++   }
++
+    fn show_in_settings(
+       &self,
+       plugin: &str,
+diff --git a/crates/runtime-desktop/src/channels.rs b/crates/runtime-desktop/src/channels.rs
+index aa9fc636f..64a442b46 100644
+--- a/crates/runtime-desktop/src/channels.rs
++++ b/crates/runtime-desktop/src/channels.rs
+@@ -53,6 +53,8 @@ static START_SLOT: AtomicUsize = AtomicUsize::new(0);
+ struct Leading {
+    item:    *mut c_void,
+    channel: u64,
++   #[cfg(windows)]
++   locked:  bool,
+    pieces:  Vec<gpui::Piece>,
+    window:  *mut c_void,
+    app:     *mut c_void,
+@@ -228,7 +230,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
+    }
+    // A row whose start slot call didn't run leaves nothing for the next.
+    LEADING.set(None);
+-   if !CHANNELS.active() || item.is_null() || frame.is_null() {
++   if item.is_null() || frame.is_null() {
+       return;
+    }
+    // SAFETY: the decoded slot holding the channel id is addressed from
+@@ -242,6 +244,35 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
+    if channel_id < MIN_SNOWFLAKE {
+       return;
+    }
++   #[cfg(windows)]
++   if let Some(look) = crate::hidden_channels::row_drawn(channel_id) {
++      let _ = std::panic::catch_unwind(|| {
++         // SAFETY: the setter just stored the label's `AnyElement` at the
++         // decoded slot of the item it returned.
++         unsafe {
++            let slot = item.cast::<u8>().add(LABEL_SLOT.load(Ordering::Relaxed));
++            gpui::with_app(app, || crate::hidden_channels::dim_voice(slot.cast()));
++         }
++      });
++      let locked = look == crate::hidden_channels::RowLook::Lock && ORIG_START.get().is_some();
++      if locked {
++         LEADING.set(Some(Leading {
++            item,
++            channel: channel_id,
++            locked,
++            pieces: Vec::new(),
++            window,
++            app,
++         }));
++      } else {
++         // SAFETY: as below, for the same label.
++         unsafe { wrap(item, &LABEL_SLOT, &[], &[crate::hidden_channels::eye()], window, app) };
++      }
++      return;
++   }
++   if !CHANNELS.active() {
++      return;
++   }
+    let Some(mut pieces) = pieces_for(channel_id) else {
+       return;
+    };
+@@ -249,6 +280,8 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
+       LEADING.set(Some(Leading {
+          item,
+          channel: channel_id,
++         #[cfg(windows)]
++         locked: false,
+          pieces: std::mem::take(&mut pieces.leading),
+          window,
+          app,
+@@ -316,6 +349,20 @@ unsafe extern "C" fn start_detour(
+    let leading = LEADING.take().filter(|leading| leading.item == out);
+    // SAFETY: forwards the setter's own arguments.
+    let item = unsafe { orig(out, item, element) };
++   #[cfg(windows)]
++   if let Some(leading) = &leading
++      && leading.locked
++      && !item.is_null()
++   {
++      phoenix_runtime::guard!("channels: lock", (), {
++         // SAFETY: the setter just stored the start slot's `AnyElement` in the
++         // item it returned.
++         unsafe {
++            let slot = item.cast::<u8>().add(START_SLOT.load(Ordering::Relaxed));
++            gpui::with_app(leading.app, || crate::hidden_channels::lock_icon(slot.cast()));
++         }
++      });
++   }
+    if let Some(leading) = leading
+       && !leading.pieces.is_empty()
+       && !item.is_null()
+diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
+index 2f259e8f1..92d0d5429 100644
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -1962,6 +1962,13 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
+       4 => Target::Folder(id),
+       _ => Target::Guild(id),
+    };
++   #[cfg(windows)]
++   if KIND == 1 && builder.id_arg == 0 && crate::hidden_channels::blocks(id) {
++      const NO_CHANNEL: u64 = 0;
++      // SAFETY: the original's arguments, but for a channel it doesn't know,
++      // for which it makes a menu without rows.
++      return unsafe { (builder.build)(sret, NO_CHANNEL, a2, a3, s0, s1, s2, s3) };
++   }
+    #[cfg_attr(not(windows), expect(unused_mut, reason = "only Windows adds to it"))]
+    let mut wanted = active(target.kind()) > 0;
+    #[cfg(windows)]
+@@ -2327,7 +2334,8 @@ fn drawn_elsewhere(action: &ActionMeta, target: Target) -> bool {
+             Target::Talk(_) => !crate::talk_menus::draws(action),
+             Target::Profile(_) => !crate::profile_menu::draws(action),
+             Target::Channel(id) => {
+-               crate::talk_menus::draws(action) && !crate::talk_menus::has_messages(id)
++               crate::hidden_channels::draws(action)
++                  || crate::talk_menus::draws(action) && !crate::talk_menus::has_messages(id)
+             },
+             _ => false,
+          };
+@@ -3120,6 +3128,9 @@ impl Label {
+    }
+ }
+ 
++const TICKED: &str = "Ticked";
++const UNTICKED: &str = "Unticked";
++
+ /// `action`'s row as an [`ItemMenu`] item. Its id carries a click token,
+ /// which [`select_detour`] turns into the row's handler.
+ fn menu_item(layout: &ItemMenu, action: &ActionMeta) -> RawMenuItem {
+@@ -3136,7 +3147,17 @@ fn menu_item(layout: &ItemMenu, action: &ActionMeta) -> RawMenuItem {
+       text(&raw mut label, action.label.as_ptr(), action.label.len());
+       new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
+    }
+-   if let Some(icon) = row_icon(action) {
++   let ticked = match action.icon.as_deref() {
++      Some(TICKED) => Some(true),
++      Some(UNTICKED) => Some(false),
++      _ => None,
++   };
++   if let Some(on) = ticked
++      && let Some(at) = layout.style.check
++   {
++      item.put(at, 1_u8);
++      item.put(at + 1, u8::from(on));
++   } else if let Some(icon) = row_icon(action) {
+       for at in [layout.style.icon, layout.style.lead].into_iter().flatten() {
+          item.put(at, icon);
+       }
+@@ -3153,7 +3174,10 @@ fn row_icon(action: &ActionMeta) -> Option<u16> {
+    if PLAIN.get() {
+       return None;
+    }
+-   find_icon(action.icon.as_deref()?)
++   match action.icon.as_deref()? {
++      TICKED => find_icon("CheckmarkLarge"),
++      icon => find_icon(icon),
++   }
+ }
+ 
+ /// The click token in `id`, when it is of a row [`menu_item`] made.
+diff --git a/crates/runtime-desktop/src/ctrl_enter.rs b/crates/runtime-desktop/src/ctrl_enter.rs
+index 50cd9212d..9b9d7b9c6 100644
+--- a/crates/runtime-desktop/src/ctrl_enter.rs
++++ b/crates/runtime-desktop/src/ctrl_enter.rs
+@@ -27,7 +27,7 @@ use phoenix_sigs::locate::gpui::composer_input::{
+ 
+ type Observer = unsafe fn(*const u8, *const u8, *mut c_void, *mut c_void);
+ /// GPUI's `FocusId`, a slot key's two halves.
+-type FocusId = [u32; 2];
++pub type FocusId = [u32; 2];
+ 
+ /// Editors and message boxes remembered. A reused slot bumps its version, so
+ /// a key a closed editor left behind never matches a live one.
+@@ -213,18 +213,26 @@ pub unsafe fn on_a_control(window: *const c_void) -> bool {
+ /// # Safety
+ ///
+ /// As for [`swaps`].
+-pub unsafe fn focus_of(window: *const c_void) -> Focus {
+-   let Some(layout) = FOCUS.get() else {
+-      return Focus::Unknown;
+-   };
++pub unsafe fn focused(window: *const c_void) -> Option<FocusId> {
++   let layout = FOCUS.get()?;
+    // SAFETY: the caller's live `Window`, whose `Option<FocusId>` sits at
+    // `focused` with a zero first half for `None`.
+-   let id = unsafe {
++   Some(unsafe {
+       window
+          .cast::<u8>()
+          .add(layout.focused)
+          .cast::<FocusId>()
+          .read_unaligned()
++   })
++}
++
++/// # Safety
++///
++/// As for [`swaps`].
++pub unsafe fn focus_of(window: *const c_void) -> Focus {
++   // SAFETY: the caller's guarantee.
++   let Some(id) = (unsafe { focused(window) }) else {
++      return Focus::Unknown;
+    };
+    if id[0] == 0 {
+       return Focus::Nothing;
+diff --git a/crates/runtime-desktop/src/floating_panels.rs b/crates/runtime-desktop/src/floating_panels.rs
+index c0d4a4a18..905d48eb3 100644
+--- a/crates/runtime-desktop/src/floating_panels.rs
++++ b/crates/runtime-desktop/src/floating_panels.rs
+@@ -624,7 +624,10 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+    // A close that lands between this snapshot and the draw below leaves a
+    // table the draw registers into again, so each frame drops the tables of
+    // panels the list no longer holds.
+-   crate::modal::retain_panel_actions(&drawn.iter().map(|panel| panel.id).collect::<Vec<u64>>());
++   let open = drawn.iter().map(|panel| panel.id);
++   #[cfg(windows)]
++   let open = open.chain(crate::hidden_channels::page());
++   crate::modal::retain_panel_actions(&open.collect::<Vec<u64>>());
+    // Plugins and the server row can need this stack's bounds without a panel.
+    let measures = cfg!(all(target_os = "linux", x86_desktop))
+       && (SIZE_REQUESTED.load(Ordering::Relaxed) || crate::elements::pads_body());
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index 9502ab779..10aa85de8 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -201,9 +201,12 @@ pub fn came_of_it() -> &'static str {
+ ///
+ /// `event` is null or the live `PlatformInput` being dispatched.
+ #[cfg(windows)]
+-unsafe fn backspace_input(event: *const u8, layout: &KeyDown) -> Input {
++unsafe fn backspace_input(window: *const c_void, event: *const u8, layout: &KeyDown) -> Input {
+    // SAFETY: the caller's live event, whose tag opens it.
+-   if event.is_null() || unsafe { event.cast::<u32>().read_unaligned() } != layout.tag {
++   if event.is_null()
++      || unsafe { event.cast::<u32>().read_unaligned() } != layout.tag
++      || crate::hidden_channels::covers_chat(window)
++   {
+       return Input::Other;
+    }
+    // SAFETY: a key-down holds its key string, four modifiers and repeat flag
+@@ -256,7 +259,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+    #[cfg(windows)]
+    phoenix_runtime::guard!("shortcuts: backspace", (), {
+       // SAFETY: this dispatcher's live window, event and app.
+-      unsafe { crate::backspace::input(window, app, backspace_input(event, layout)) };
++      unsafe { crate::backspace::input(window, app, backspace_input(window, event, layout)) };
+    });
+    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
+    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
+@@ -281,6 +284,26 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+          (control == 1, platform != 0)
+       };
+       let bare = !ctrl && alt == 0 && shift == 0 && !extra_modifier;
++      #[cfg(windows)]
++      if !ptr.is_null()
++         && phoenix_runtime::guard!("shortcuts: hidden channel", false, unsafe {
++            // SAFETY: the key string owns len live bytes until the event is
++            // dropped, and the window is the dispatcher's.
++            crate::hidden_channels::takes_key(
++               window,
++               std::slice::from_raw_parts(ptr, len),
++               crate::hidden_channels::Held {
++                  ctrl,
++                  alt: alt != 0,
++                  platform: extra_modifier,
++               },
++            )
++         })
++      {
++         // SAFETY: this call takes ownership of the same input the original would drop.
++         unsafe { (DROP_EVENT.wait())(event) };
++         return (false, true);
++      }
+       // SAFETY: the key string owns len live bytes until the event is dropped.
+       let enter =
+          len == 5 && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == b"enter";
+diff --git a/crates/runtime-desktop/src/hidden_channels.rs b/crates/runtime-desktop/src/hidden_channels.rs
+new file mode 100644
+index 000000000..39db5ec42
+--- /dev/null
++++ b/crates/runtime-desktop/src/hidden_channels.rs
+@@ -0,0 +1,1850 @@
++use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
++   collections::BTreeMap,
++   ffi::c_void,
++   ptr,
++   sync::{
++      Arc,
++      Mutex,
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         AtomicIsize,
++         AtomicU8,
++         AtomicU64,
++         AtomicUsize,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::{
++   HiddenChannels as Shown,
++   HiddenKind,
++   MenuTarget,
++   PageEvent,
++   PageKind,
++   PageNode,
++   PageSpec,
++   WasmAction,
++};
++use phoenix_sigs::locate::hidden_channels::{
++   HiddenChannels,
++   ROW as ROW_SIZE,
++};
++use phoenix_themes::Color;
++
++use crate::{
++   ctrl_enter::{
++      self,
++      Focus,
++      FocusId,
++   },
++   gpui::{
++      self,
++      DISPLAY_NONE,
++      Icon,
++      Piece,
++      RawAnyElement,
++      RawDiv,
++      RcFnVtbl,
++      W_FULL,
++      gpui_px,
++      zoomed,
++   },
++   health::lock,
++   mana_theme::{
++      self,
++      color_to_hsla,
++   },
++   members::MIN_SNOWFLAKE,
++   modal,
++};
++
++type ListFn = unsafe extern "C" fn(usize, usize, u64, usize, usize, usize, usize) -> usize;
++type KeptFn = unsafe extern "C" fn(usize) -> bool;
++type AskFn = unsafe extern "C" fn(usize, *const u8) -> u64;
++type GrantedFn = unsafe extern "C" fn(usize, *const u8, usize) -> bool;
++type CollectFn = unsafe extern "C" fn(usize, *const [*const *const u8; 2]) -> usize;
++type MovesFn = unsafe extern "C" fn(usize, u64, u64, u64) -> bool;
++type RecordFn = unsafe extern "C" fn(*mut u8, usize, u64, usize, usize) -> *mut u8;
++type StateFn = unsafe extern "C" fn(*mut u8, usize, u64, usize) -> *mut u8;
++type PressFn = unsafe extern "C" fn(usize, u64, usize, usize, usize) -> bool;
++type OpenFn = unsafe extern "C" fn(usize, u64, usize, usize, usize);
++type RowFn = unsafe extern "C" fn(*mut RawAnyElement, usize, usize, usize) -> *mut RawAnyElement;
++type BodyFn = unsafe extern "C" fn(
++   *mut RawAnyElement,
++   *mut u8,
++   usize,
++   usize,
++   usize,
++   usize,
++) -> *mut RawAnyElement;
++type AttendedFn = unsafe extern "C" fn(usize, usize) -> bool;
++type HostsFn = unsafe extern "C" fn(*const u8, usize) -> bool;
++type PreloadFn = unsafe extern "C" fn(u64, usize, usize);
++type PaneFn = unsafe extern "C" fn(usize, u64, usize);
++type JumpFn = unsafe extern "C" fn(usize, u64, usize, usize);
++type BurstsFn = unsafe extern "C" fn(*mut RawAnyElement, usize, bool) -> *mut RawAnyElement;
++type TickFn = unsafe extern "C" fn(usize, usize, bool);
++
++const OFF: u8 = 0;
++const ALL: u8 = 1;
++const VOICE: u8 = 2;
++const CONNECTED: u8 = 3;
++
++const VIEW_CHANNEL: u64 = 0x400;
++const CATEGORY: u16 = 4;
++const VOICE_TYPES: [u16; 2] = [2, 13];
++
++const SLOT_BITS: u32 = 15;
++const SLOTS: usize = 1 << SLOT_BITS;
++const PROBES: usize = 64;
++const FREE: u64 = 0;
++const GONE: u64 = 1;
++
++const STILL_SHOWN: Duration = Duration::from_mins(10);
++const SETTLES: Duration = Duration::from_millis(500);
++const REDRAWN: Duration = Duration::from_secs(2);
++const MADE_AGAIN: Duration = Duration::from_secs(90);
++
++const CHANNEL_ROWS: std::ops::RangeInclusive<u8> = 5..=6;
++
++const LOCK: &str = "icons/Lock.svg";
++const EYE_SLASH: &str = "icons/EyeSlash.svg";
++const ROW_ICON_PX: f32 = 20.0;
++const ROW_RADIUS_PX: f32 = 8.0;
++const ROW_EDGE_PX: f32 = 1.0;
++const ROW_LEFT_PX: f32 = 8.0;
++const HEADER_PX: f32 = 49.0;
++const HEADER_ICON_PX: f32 = 24.0;
++const TEXT_PX: f32 = 16.0;
++const LABEL_PX: f32 = 12.0;
++const DISC_PX: f32 = 80.0;
++const DISC_ICON_PX: f32 = 40.0;
++const TITLE_PX: f32 = 24.0;
++const BLOCK_PX: f32 = 520.0;
++const TALLEST_PX: f32 = 8192.0;
++const MEDIUM: f32 = 500.0;
++const SEMIBOLD: f32 = 600.0;
++const BOLD: f32 = 700.0;
++const MUTED_NAME: f32 = 0.5;
++const POSITION_ABSOLUTE: u8 = 1;
++const DISPLAY_FLEX: u8 = 1;
++const ALIGN_CENTER: u8 = 4;
++const JUSTIFY_CENTER: u8 = 4;
++const WRAPS: u8 = 1;
++
++struct Slots {
++   list:     OnceLock<ListFn>,
++   kept:     OnceLock<KeptFn>,
++   ask:      OnceLock<AskFn>,
++   granted:  OnceLock<GrantedFn>,
++   collect:  OnceLock<CollectFn>,
++   moves:    OnceLock<MovesFn>,
++   record:   OnceLock<RecordFn>,
++   state:    OnceLock<StateFn>,
++   press:    OnceLock<PressFn>,
++   open:     OnceLock<OpenFn>,
++   opener:   OnceLock<OpenFn>,
++   row:      OnceLock<RowFn>,
++   body:     OnceLock<BodyFn>,
++   attended: OnceLock<AttendedFn>,
++   hosts:    OnceLock<HostsFn>,
++   preload:  OnceLock<PreloadFn>,
++   tick:     OnceLock<TickFn>,
++   pane:     OnceLock<PaneFn>,
++   jump:     OnceLock<JumpFn>,
++   bursts:   OnceLock<BurstsFn>,
++}
++
++struct Listed {
++   account:  u64,
++   channels: Vec<u64>,
++   asked:    bool,
++}
++
++struct Page {
++   id:    u64,
++   lines: [String; 4],
++   root:  Arc<PageNode>,
++}
++
++struct Behind {
++   page:  u64,
++   since: Instant,
++   focus: FocusId,
++}
++
++struct Teller {
++   owner:   String,
++   tag:     u32,
++   offered: Vec<(u64, String, u32)>,
++}
++
++static FOUND: OnceLock<HiddenChannels> = OnceLock::new();
++static CALLS: Slots = Slots {
++   list:     OnceLock::new(),
++   kept:     OnceLock::new(),
++   ask:      OnceLock::new(),
++   granted:  OnceLock::new(),
++   collect:  OnceLock::new(),
++   moves:    OnceLock::new(),
++   record:   OnceLock::new(),
++   state:    OnceLock::new(),
++   press:    OnceLock::new(),
++   open:     OnceLock::new(),
++   opener:   OnceLock::new(),
++   row:      OnceLock::new(),
++   body:     OnceLock::new(),
++   attended: OnceLock::new(),
++   hosts:    OnceLock::new(),
++   preload:  OnceLock::new(),
++   tick:     OnceLock::new(),
++   pane:     OnceLock::new(),
++   jump:     OnceLock::new(),
++   bursts:   OnceLock::new(),
++};
++static READY: AtomicBool = AtomicBool::new(false);
++static BROKEN: AtomicBool = AtomicBool::new(false);
++
++static WANTED: AtomicU8 = AtomicU8::new(OFF);
++static EYE: AtomicBool = AtomicBool::new(false);
++static USED: AtomicBool = AtomicBool::new(false);
++static CHANGE: AtomicU64 = AtomicU64::new(0);
++static TOLD: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
++static AWAY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++static ANY: AtomicBool = AtomicBool::new(false);
++static REVEALED: [AtomicU64; SLOTS] = [const { AtomicU64::new(FREE) }; SLOTS];
++static LISTED: Mutex<BTreeMap<u64, Listed>> = Mutex::new(BTreeMap::new());
++static SHOWN: Mutex<BTreeMap<(u64, u64), Instant>> = Mutex::new(BTreeMap::new());
++
++static TELLER: Mutex<Teller> = Mutex::new(Teller {
++   owner:   String::new(),
++   tag:     0,
++   offered: Vec::new(),
++});
++
++static PRESSED: AtomicU64 = AtomicU64::new(0);
++static PRESSED_IN: AtomicUsize = AtomicUsize::new(0);
++static PRESSED_FRONT: AtomicIsize = AtomicIsize::new(0);
++static KEYED: AtomicUsize = AtomicUsize::new(0);
++static OPEN: AtomicU64 = AtomicU64::new(0);
++static OPEN_IN: AtomicUsize = AtomicUsize::new(0);
++static FRONT: AtomicIsize = AtomicIsize::new(0);
++static PAGE: Mutex<Option<Page>> = Mutex::new(None);
++static BEHIND: Mutex<Option<Behind>> = Mutex::new(None);
++
++static ROW_PRESS: RcFnVtbl = RcFnVtbl::zst(row_press as *const c_void);
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn GetForegroundWindow() -> isize;
++   fn IsWindow(window: isize) -> i32;
++   fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
++}
++
++thread_local! {
++   static LISTING: Cell<u8> = const { Cell::new(OFF) };
++   static OCCUPIED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++   static GRANTED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++   static MINE: Cell<u64> = const { Cell::new(0) };
++   static SHARED: Cell<bool> = const { Cell::new(false) };
++   static SERVER: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
++   static ADDED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++   static VOICE_ROW: Cell<bool> = const { Cell::new(false) };
++}
++
++const fn first_slot(channel: u64) -> usize {
++   (channel.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - SLOT_BITS)) as usize
++}
++
++fn slots(table: &[AtomicU64; SLOTS], channel: u64) -> impl Iterator<Item = &AtomicU64> {
++   let first = first_slot(channel);
++   (0..PROBES).map(move |step| &table[(first + step) % SLOTS])
++}
++
++fn holds(table: &[AtomicU64; SLOTS], channel: u64) -> bool {
++   slots(table, channel)
++      .map(|slot| slot.load(Ordering::Acquire))
++      .take_while(|&held| held != FREE)
++      .any(|held| held == channel)
++}
++
++fn add(table: &[AtomicU64; SLOTS], channel: u64) -> bool {
++   holds(table, channel)
++      || slots(table, channel).any(|slot| {
++         let held = slot.load(Ordering::Acquire);
++         held <= GONE
++            && slot
++               .compare_exchange(held, channel, Ordering::AcqRel, Ordering::Acquire)
++               .is_ok()
++      })
++}
++
++fn take_out(table: &[AtomicU64; SLOTS], channel: u64) {
++   for slot in slots(table, channel) {
++      match slot.load(Ordering::Acquire) {
++         FREE => return,
++         held if held == channel => {
++            let _ = slot.compare_exchange(channel, GONE, Ordering::AcqRel, Ordering::Acquire);
++         },
++         _ => {},
++      }
++   }
++}
++
++fn revealed(channel: u64) -> bool {
++   ANY.load(Ordering::Acquire) && holds(&REVEALED, channel)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::HIDDEN_CHANNELS.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("hidden channels: {err}, they stay hidden");
++         return;
++      },
++   };
++   let row = match crate::located::CHANNEL_ROW.get(ix) {
++      Ok(row) => row.func,
++      Err(err) => {
++         log::warn!("hidden channels: {err}, they stay hidden");
++         return;
++      },
++   };
++   let _ = FOUND.set(found);
++   // SAFETY: runs before Discord's threads do. The locator read what each
++   // function takes, and every detour forwards all of it.
++   let hooked = unsafe { hook(image, &found, row) };
++   if hooked.is_none() {
++      log::warn!("hidden channels: not every place was hooked, they stay hidden");
++      return;
++   }
++   READY.store(true, Ordering::Release);
++   log::info!(
++      "hidden channels: hooked the channel list @ {:#x}",
++      found.list
++   );
++}
++
++unsafe fn hook(image: &Image<'static>, found: &HiddenChannels, row: usize) -> Option<()> {
++   const WHAT: &str = "hidden channels";
++   macro_rules! entry {
++      ($slot:ident, $of:ty, $at:expr, $detour:expr) => {
++         // SAFETY: forwarded from the caller.
++         CALLS
++            .$slot
++            .set(unsafe { crate::hook::<$of>(image, $at, $detour as *const () as usize, WHAT)? })
++            .ok()?
++      };
++   }
++   macro_rules! call {
++      ($slot:ident, $of:ty, $at:expr, $detour:expr) => {
++         // SAFETY: forwarded from the caller.
++         CALLS
++            .$slot
++            .set(unsafe {
++               crate::hook_call::<$of>(image, $at, $detour as *const () as usize, WHAT)?
++            })
++            .ok()?
++      };
++   }
++   call!(press, PressFn, found.press, press_detour);
++   call!(open, OpenFn, found.open, open_detour);
++   entry!(opener, OpenFn, found.opener, opener_detour);
++   entry!(row, RowFn, row, row_detour);
++   entry!(body, BodyFn, found.body, body_detour);
++   entry!(attended, AttendedFn, found.attended, attended_detour);
++   entry!(preload, PreloadFn, found.preload, preload_detour);
++   entry!(hosts, HostsFn, found.hosting.func, hosts_detour);
++   entry!(tick, TickFn, found.tick, tick_detour);
++   entry!(pane, PaneFn, found.pane, pane_detour);
++   entry!(jump, JumpFn, found.jump, jump_detour);
++   entry!(state, StateFn, found.state, state_detour);
++   entry!(record, RecordFn, found.record, record_detour);
++   call!(kept, KeptFn, found.kept, kept_detour);
++   entry!(granted, GrantedFn, found.granted, granted_detour);
++   entry!(collect, CollectFn, found.collect, collect_detour);
++   crate::arity::calls::<MovesFn>(image, found.moves)
++      .inspect_err(|err| log::warn!("{WHAT}: {err}"))
++      .ok()?;
++   // SAFETY: the locator read these four arguments and the answer.
++   let moves = unsafe { std::mem::transmute::<usize, MovesFn>(found.moves) };
++   CALLS.moves.set(moves).ok()?;
++   let [first, second] = found.asks;
++   call!(ask, AskFn, first, ask_detour);
++   // SAFETY: forwarded from the caller, and both places call the same function.
++   unsafe {
++      crate::hook_call::<AskFn>(image, second, ask_detour as *const () as usize, WHAT)?;
++   }
++   call!(list, ListFn, found.list, list_detour);
++   if let Some(bursts) = found.bursts {
++      // SAFETY: forwarded from the caller.
++      if let Some(original) = unsafe {
++         crate::hook::<BurstsFn>(image, bursts, bursts_detour as *const () as usize, WHAT)
++      } {
++         let _ = CALLS.bursts.set(original);
++      }
++   }
++   Some(())
++}
++
++pub fn ready() -> bool {
++   READY.load(Ordering::Acquire)
++      && crate::kept_place::ready()
++      && gpui::supports_accessories()
++      && modal::listens_mouse_down()
++      && crate::gpui_shortcuts::ready()
++      && ctrl_enter::sees_message_boxes()
++}
++
++pub fn wanted() -> bool {
++   WANTED.load(Ordering::Acquire) != OFF
++}
++
++pub fn hold(shown: Option<(&str, Shown)>, away: Vec<u64>) {
++   let (kind, eye) = shown.map_or((OFF, false), |(owner, shown)| {
++      let mut teller = lock(&TELLER);
++      owner.clone_into(&mut teller.owner);
++      teller.tag = shown.tag;
++      let kind = match shown.kind {
++         HiddenKind::All => ALL,
++         HiddenKind::Voice => VOICE,
++         HiddenKind::Connected => CONNECTED,
++      };
++      (kind, shown.eye)
++   });
++   let servers = away.len();
++   let moved = {
++      let mut held = lock(&AWAY);
++      let moved = *held != away;
++      *held = away;
++      moved
++   };
++   let changed = WANTED.swap(kind, Ordering::AcqRel) != kind;
++   let looks = EYE.swap(eye, Ordering::AcqRel) != eye;
++   if kind != OFF {
++      USED.store(true, Ordering::Release);
++   }
++   if moved {
++      log::info!("hidden channels: put away in {servers} servers");
++   }
++   if changed || moved && kind != OFF {
++      CHANGE.fetch_add(1, Ordering::AcqRel);
++   }
++   if changed || moved || looks {
++      crate::channels::redraw_soon();
++   }
++}
++
++pub fn added(action: &WasmAction) {
++   if action.target == MenuTarget::Channel {
++      lock(&TELLER)
++         .offered
++         .push((action.id, action.plugin.clone(), action.tag));
++   }
++}
++
++pub fn removed(action: u64) {
++   lock(&TELLER).offered.retain(|(id, ..)| *id != action);
++}
++
++pub fn draws(action: u64) -> bool {
++   wanted() && teller() == Some(action)
++}
++
++fn teller() -> Option<u64> {
++   let teller = lock(&TELLER);
++   teller
++      .offered
++      .iter()
++      .find_map(|(id, owner, tag)| (*owner == teller.owner && *tag == teller.tag).then_some(*id))
++}
++
++fn shows_in(window: usize) -> bool {
++   OPEN.load(Ordering::Acquire) != 0 && OPEN_IN.load(Ordering::Acquire) == window
++}
++
++fn pressed(channel: u64, window: usize) {
++   if !wanted() || shows_in(window) && OPEN.load(Ordering::Acquire) == channel {
++      return;
++   }
++   if let Some(action) = teller() {
++      PRESSED_IN.store(window, Ordering::Release);
++      // SAFETY: a plain question to Windows.
++      PRESSED_FRONT.store(unsafe { GetForegroundWindow() }, Ordering::Release);
++      PRESSED.store(channel, Ordering::Release);
++      phoenix_runtime::wasm_menu_press(action, None, MenuTarget::Channel, channel);
++   }
++}
++
++fn listing(guild: u64) -> u8 {
++   let kind = WANTED.load(Ordering::Acquire);
++   if kind == OFF
++      || BROKEN.load(Ordering::Acquire)
++      || crate::safe_mode::reason().is_some()
++      || lock(&AWAY).contains(&guild)
++   {
++      return OFF;
++   }
++   if kind == CONNECTED {
++      OCCUPIED.set(phoenix_runtime::voice::occupied(guild));
++   }
++   MINE.set(phoenix_runtime::voice::own_channel().unwrap_or(0));
++   GRANTED.with_borrow_mut(Vec::clear);
++   ADDED.with_borrow_mut(Vec::clear);
++   kind
++}
++
++unsafe fn account_of(state: usize) -> u64 {
++   const SIGNED_OUT: u32 = 2;
++   let Some(found) = FOUND.get() else { return 0 };
++   let state = ptr::with_exposed_provenance::<u8>(state);
++   // SAFETY: the locator read both fields out of the question Discord asks
++   // with this same state.
++   unsafe {
++      if state.add(found.signed).cast::<u32>().read() == SIGNED_OUT {
++         0
++      } else {
++         state.add(found.account).cast::<u64>().read()
++      }
++   }
++}
++
++fn contested(server: u64, account: u64) -> bool {
++   let other = {
++      let mut shown = lock(&SHOWN);
++      shown.retain(|_, at| at.elapsed() < STILL_SHOWN);
++      shown.insert((server, account), Instant::now());
++      shown.keys().any(|&(at, by)| at == server && by != account)
++   };
++   other && !crate::os::Os::one_window()
++}
++
++fn listed(server: u64, account: u64, contested: bool, channels: Vec<u64>) {
++   let mut listed = lock(&LISTED);
++   if contested
++      && let Some(held) = listed.get_mut(&server)
++      && held.account != account
++   {
++      if !held.channels.is_empty() && !std::mem::replace(&mut held.asked, true) {
++         CHANGE.fetch_add(1, Ordering::AcqRel);
++         let first = held.account;
++         later(MADE_AGAIN, move || give_up(server, first));
++      }
++      return;
++   }
++   let before = listed.insert(server, Listed {
++      account,
++      channels,
++      asked: false,
++   });
++   drop(listed);
++   if contested
++      && let Some(before) = before
++      && !before.channels.is_empty()
++   {
++      later(REDRAWN, move || release(&before.channels));
++   }
++}
++
++fn later(wait: Duration, job: impl FnOnce() + Send + 'static) {
++   let spawned = std::thread::Builder::new()
++      .name("plumecord-hidden-channels".to_owned())
++      .spawn(move || {
++         std::thread::sleep(wait);
++         job();
++      });
++   if let Err(err) = spawned {
++      log::warn!("hidden channels: some stay blocked: {err}");
++   }
++}
++
++fn give_up(server: u64, account: u64) {
++   let channels = {
++      let mut listed = lock(&LISTED);
++      let Some(held) = listed
++         .get_mut(&server)
++         .filter(|held| held.account == account && held.asked)
++      else {
++         return;
++      };
++      held.asked = false;
++      std::mem::take(&mut held.channels)
++   };
++   lock(&SHOWN).remove(&(server, account));
++   release(&channels);
++}
++
++fn release(channels: &[u64]) {
++   let listed = lock(&LISTED);
++   for &channel in channels {
++      if !listed.values().any(|held| held.channels.contains(&channel)) {
++         take_out(&REVEALED, channel);
++      }
++   }
++   drop(listed);
++   CHANGE.fetch_add(1, Ordering::AcqRel);
++   crate::channels::redraw_soon();
++}
++
++unsafe extern "C" fn list_detour(
++   out: usize,
++   state: usize,
++   guild: u64,
++   opened: usize,
++   open: usize,
++   a5: usize,
++   a6: usize,
++) -> usize {
++   let used = USED.load(Ordering::Acquire);
++   // SAFETY: Discord's own argument.
++   let account = if used {
++      unsafe { account_of(state) }
++   } else {
++      0
++   };
++   let shared =
++      used && phoenix_runtime::guard!("hidden channels: account", true, contested(guild, account));
++   let kind = if shared {
++      OFF
++   } else {
++      if opened == 1 {
++         take_out(&REVEALED, open as u64);
++      }
++      phoenix_runtime::guard!("hidden channels: list", OFF, listing(guild))
++   };
++   let before = LISTING.replace(kind);
++   let theirs = SHARED.replace(shared);
++   let outer = SERVER.replace((state, guild));
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { (CALLS.list.wait())(out, state, guild, opened, open, a5, a6) };
++   SERVER.set(outer);
++   LISTING.set(before);
++   SHARED.set(theirs);
++   if used {
++      phoenix_runtime::guard!("hidden channels: listed", (), {
++         listed(guild, account, shared, ADDED.take());
++      });
++   }
++   made
++}
++
++unsafe extern "C" fn tick_detour(list: usize, cx: usize, force: bool) {
++   let change = CHANGE.load(Ordering::Acquire);
++   let ours = change != 0 && lock(&TOLD).insert(list, change) != Some(change);
++   // SAFETY: Discord's own arguments, and it passes both answers itself.
++   unsafe { (CALLS.tick.wait())(list, cx, force || ours) };
++}
++
++unsafe fn hidden_row(list: *const u8, index: usize) -> bool {
++   let Some(at) = FOUND.get().map(|found| found.hosting) else {
++      return false;
++   };
++   // SAFETY: the locator read these fields out of the function this list was
++   // given to, which checks both counts the same way.
++   unsafe {
++      let word = |field: usize| list.add(field).cast::<usize>().read();
++      if index >= word(at.row_count) {
++         return false;
++      }
++      let row = ptr::with_exposed_provenance::<u8>(word(at.rows)).add(index * ROW_SIZE);
++      let channel = row.add(size_of::<usize>()).cast::<usize>().read();
++      if !CHANNEL_ROWS.contains(&row.read()) || channel >= word(at.channel_count) {
++         return false;
++      }
++      let channel =
++         ptr::with_exposed_provenance::<u8>(word(at.channels)).add(channel * at.channel_size);
++      revealed(channel.add(at.id).cast::<u64>().read())
++   }
++}
++
++unsafe extern "C" fn hosts_detour(list: *const u8, index: usize) -> bool {
++   // SAFETY: Discord's own arguments.
++   unsafe { (CALLS.hosts.wait())(list, index) || hidden_row(list, index) }
++}
++
++unsafe extern "C" fn preload_detour(channel: u64, window: usize, cx: usize) {
++   if !revealed(channel) {
++      // SAFETY: Discord's own arguments.
++      unsafe { (CALLS.preload.wait())(channel, window, cx) };
++   }
++}
++
++unsafe extern "C" fn kept_detour(state: usize) -> bool {
++   if USED.load(Ordering::Acquire) {
++      return false;
++   }
++   // SAFETY: Discord's own argument.
++   unsafe { (CALLS.kept.wait())(state) }
++}
++
++fn fits(kind: u8, of: u16, occupied: impl FnOnce() -> bool) -> bool {
++   match kind {
++      ALL => of != CATEGORY,
++      VOICE => VOICE_TYPES.contains(&of),
++      CONNECTED => VOICE_TYPES.contains(&of) && occupied(),
++      _ => false,
++   }
++}
++
++unsafe fn may_move(channels: [*const *const u8; 2]) -> bool {
++   let (Some(found), Some(moves)) = (FOUND.get(), CALLS.moves.get()) else {
++      return true;
++   };
++   let (state, guild) = SERVER.get();
++   let [mut at, end] = channels;
++   // SAFETY: the state is the one this list is made from, and Discord asks the
++   // same with it. The channels lie between the two pointers, and the filter
++   // reads the same two fields of each.
++   unsafe {
++      if moves(state, guild, 0, 0) {
++         return true;
++      }
++      while at < end {
++         let channel = *at;
++         if channel.add(found.kind).cast::<u16>().read() == CATEGORY
++            && moves(state, guild, 1, channel.add(found.id).cast::<u64>().read())
++         {
++            return true;
++         }
++         at = at.add(1);
++      }
++   }
++   false
++}
++
++unsafe extern "C" fn collect_detour(out: usize, channels: *const [*const *const u8; 2]) -> usize {
++   let (state, server) = SERVER.get();
++   if state != 0 && wanted() {
++      // SAFETY: Discord's own argument, read before the original moves it on.
++      let ordered = unsafe { may_move(channels.read()) };
++      phoenix_runtime::hidden_channels::note(server, !ordered);
++      if ordered {
++         LISTING.set(OFF);
++      }
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { (CALLS.collect.wait())(out, channels) }
++}
++
++unsafe extern "C" fn granted_detour(state: usize, channel: *const u8, now: usize) -> bool {
++   // SAFETY: Discord's own arguments.
++   let granted = unsafe { (CALLS.granted.wait())(state, channel, now) };
++   if granted
++      && LISTING.get() != OFF
++      && let Some(found) = FOUND.get()
++   {
++      // SAFETY: the original read this channel's id at the same place.
++      let id = unsafe { channel.add(found.id).cast::<u64>().read() };
++      GRANTED.with_borrow_mut(|granted| granted.push(id));
++   }
++   granted
++}
++
++unsafe extern "C" fn ask_detour(context: usize, channel: *const u8) -> u64 {
++   // SAFETY: Discord's own arguments.
++   let answer = unsafe { (CALLS.ask.wait())(context, channel) };
++   let shown = answer & VIEW_CHANNEL != 0;
++   let kind = LISTING.get();
++   if shown && !ANY.load(Ordering::Acquire)
++      || !shown && kind == OFF
++      || SHARED.get()
++      || SERVER.get().0 == 0
++   {
++      return answer;
++   }
++   let Some(found) = FOUND.get() else {
++      return answer;
++   };
++   // SAFETY: the caller read the same two fields of this channel.
++   let (id, of) = unsafe {
++      (
++         channel.add(found.id).cast::<u64>().read(),
++         channel.add(found.kind).cast::<u16>().read(),
++      )
++   };
++   if shown || id == MINE.get() || GRANTED.with_borrow(|granted| granted.contains(&id)) {
++      take_out(&REVEALED, id);
++      return answer;
++   }
++   let occupied = || OCCUPIED.with_borrow(|there| there.binary_search(&id).is_ok());
++   if id < MIN_SNOWFLAKE || !fits(kind, of, occupied) || !add(&REVEALED, id) {
++      return answer;
++   }
++   ANY.store(true, Ordering::Release);
++   ADDED.with_borrow_mut(|added| added.push(id));
++   answer | VIEW_CHANNEL
++}
++
++unsafe extern "C" fn record_detour(
++   out: *mut u8,
++   state: usize,
++   channel: u64,
++   kind: usize,
++   now: usize,
++) -> *mut u8 {
++   const MENTIONS: usize = 8;
++   const UNREAD: usize = 0xF;
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { (CALLS.record.wait())(out, state, channel, kind, now) };
++   if wanted() && revealed(channel) {
++      // SAFETY: the original filled the record at `out`, whose fields the
++      // locator checked.
++      unsafe {
++         out.add(MENTIONS).cast::<u32>().write(0);
++         out.add(UNREAD).cast::<[u8; 3]>().write([0; 3]);
++      }
++   }
++   made
++}
++
++unsafe extern "C" fn state_detour(out: *mut u8, state: usize, channel: u64, now: usize) -> *mut u8 {
++   const MUTED: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { (CALLS.state.wait())(out, state, channel, now) };
++   if wanted() && revealed(channel) {
++      // SAFETY: the original filled these ten bytes at `out`, which the
++      // locator checked.
++      unsafe { out.cast::<[u8; 10]>().write(MUTED) };
++   }
++   made
++}
++
++fn by_key(workspace: usize, channel: u64) {
++   let window = crate::kept_place::id_of(workspace)
++      .and_then(crate::kept_place::window_of)
++      .unwrap_or_else(|| KEYED.load(Ordering::Acquire));
++   pressed(channel, window);
++}
++
++fn shows(channel: u64) -> bool {
++   if !wanted() || BROKEN.load(Ordering::Acquire) {
++      return false;
++   }
++   let away = lock(&AWAY);
++   lock(&LISTED)
++      .iter()
++      .any(|(server, held)| !away.contains(server) && held.channels.contains(&channel))
++}
++
++unsafe extern "C" fn press_detour(
++   workspace: usize,
++   channel: u64,
++   a2: usize,
++   a3: usize,
++   cx: usize,
++) -> bool {
++   if revealed(channel) {
++      phoenix_runtime::guard!("hidden channels: click", (), by_key(workspace, channel));
++      return true;
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { (CALLS.press.wait())(workspace, channel, a2, a3, cx) }
++}
++
++unsafe extern "C" fn open_detour(workspace: usize, channel: u64, a2: usize, a3: usize, cx: usize) {
++   if revealed(channel) {
++      phoenix_runtime::guard!("hidden channels: open", (), by_key(workspace, channel));
++      return;
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { (CALLS.open.wait())(workspace, channel, a2, a3, cx) }
++}
++
++unsafe extern "C" fn opener_detour(
++   workspace: usize,
++   channel: u64,
++   a2: usize,
++   a3: usize,
++   cx: usize,
++) {
++   if kept_out(workspace, channel) {
++      return;
++   }
++   phoenix_runtime::guard!("hidden channels: leave", (), {
++      leave_in(crate::kept_place::id_of(workspace));
++   });
++   // SAFETY: Discord's own arguments.
++   unsafe { (CALLS.opener.wait())(workspace, channel, a2, a3, cx) }
++}
++
++pub fn blocks(channel: u64) -> bool {
++   revealed(channel) && shows(channel)
++}
++
++fn kept_out(workspace: usize, channel: u64) -> bool {
++   phoenix_runtime::guard!("hidden channels: way in", false, {
++      let ours = blocks(channel);
++      if ours {
++         by_key(workspace, channel);
++      }
++      ours
++   })
++}
++
++unsafe extern "C" fn pane_detour(workspace: usize, channel: u64, cx: usize) {
++   if !kept_out(workspace, channel) {
++      // SAFETY: Discord's own arguments.
++      unsafe { (CALLS.pane.wait())(workspace, channel, cx) }
++   }
++}
++
++unsafe extern "C" fn jump_detour(workspace: usize, channel: u64, message: usize, cx: usize) {
++   if !kept_out(workspace, channel) {
++      // SAFETY: Discord's own arguments.
++      unsafe { (CALLS.jump.wait())(workspace, channel, message, cx) }
++   }
++}
++
++unsafe fn row_press(
++   data: *const u8,
++   event: *mut u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   _app: *mut u8,
++) {
++   phoenix_runtime::guard!("hidden channels: row", (), {
++      if phase == modal::PHASE_BUBBLE
++         && modal::hovered(hitbox, window)
++         // SAFETY: GPUI hands a listener the live press.
++         && unsafe { crate::double_click::is_left(event) }
++      {
++         pressed(data.addr() as u64, window.addr());
++      }
++   });
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum RowLook {
++   Lock,
++   Eye,
++}
++
++pub fn row_drawn(channel: u64) -> Option<RowLook> {
++   if !revealed(channel) {
++      return None;
++   }
++   Some(if EYE.load(Ordering::Acquire) {
++      RowLook::Eye
++   } else {
++      RowLook::Lock
++   })
++}
++
++fn token(name: &str, otherwise: Color) -> Color {
++   mana_theme::read_token(name).unwrap_or(otherwise)
++}
++
++fn icon_color() -> Color {
++   token(
++      "interactive-muted",
++      mana_theme::sunbird_palette().text_muted,
++   )
++}
++
++pub fn eye() -> Piece {
++   Piece {
++      text:  String::new(),
++      color: None,
++      icons: vec![Icon {
++         frames:   [EYE_SLASH].into(),
++         frame_ms: 1,
++         color:    Some(mana_theme::color_to_argb(icon_color())),
++         uri:      None,
++         radius:   0,
++         width:    None,
++         margin:   [0; 2],
++         tip:      None,
++         link:     None,
++      }],
++      owner: None,
++   }
++}
++
++/// # Safety
++///
++/// `slot` holds the row's name, an initialized `AnyElement`.
++pub unsafe fn dim_voice(slot: *mut RawAnyElement) {
++   if !VOICE_ROW.get() {
++      return;
++   }
++   let Some(mut into) = gpui::raw_div() else {
++      return;
++   };
++   gpui::style_div(&mut into, |s| {
++      s.float(s.at.opacity, MUTED_NAME);
++      s.length(s.at.min_size[0], gpui_px(0.0));
++   });
++   // SAFETY: forwarded from the caller. When the push refuses, the slot still
++   // holds the name.
++   let mut name = unsafe { ptr::read(slot) };
++   if gpui::push_any(&mut into, &mut name) {
++      gpui::write_any(into, slot);
++   }
++}
++
++/// # Safety
++///
++/// `slot` holds the row's icon, an initialized `AnyElement`.
++pub unsafe fn lock_icon(slot: *mut RawAnyElement) {
++   let drawn = || {
++      let mut lock = gpui::svg_any(LOCK, zoomed(ROW_ICON_PX), color_to_hsla(icon_color(), None))?;
++      let mut into = gpui::raw_div()?;
++      gpui::style_div(&mut into, |s| s.float(s.at.flex_shrink, 0.0));
++      gpui::push_any(&mut into, &mut lock).then_some(into)
++   };
++   if let Some(lock) = drawn() {
++      // SAFETY: forwarded from the caller.
++      unsafe { put_in_place(slot, lock) };
++   }
++}
++
++unsafe fn put_in_place(slot: *mut RawAnyElement, shown: RawDiv) {
++   // SAFETY: forwarded from the caller.
++   if unsafe { &*slot }.is_none() {
++      return;
++   }
++   let Some(mut gone) = gpui::raw_div() else {
++      return;
++   };
++   gpui::style_div(&mut gone, |s| s.set(s.at.display, DISPLAY_NONE));
++   // SAFETY: `slot` holds an initialized element, moved into `gone`. When the
++   // push refuses, the slot still holds it.
++   let mut before = unsafe { ptr::read(slot) };
++   if gpui::push_any(&mut gone, &mut before) {
++      gpui::write_any(gpui::push_div(shown, gone), slot);
++   }
++}
++
++unsafe extern "C" fn row_detour(
++   out: *mut RawAnyElement,
++   entry: usize,
++   window: usize,
++   cx: usize,
++) -> *mut RawAnyElement {
++   let found = FOUND.get();
++   VOICE_ROW.set(found.is_some_and(|found| {
++      // SAFETY: the locator read where the row's channel keeps its type.
++      let of = unsafe {
++         ptr::with_exposed_provenance::<u8>(entry)
++            .add(found.item + found.hosting.kind)
++            .cast::<u16>()
++            .read()
++      };
++      VOICE_TYPES.contains(&of)
++   }));
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { (CALLS.row.wait())(out, entry, window, cx) };
++   let Some(found) = found else {
++      return made;
++   };
++   // SAFETY: the locator read where the row takes its channel's id from.
++   let channel = unsafe {
++      ptr::with_exposed_provenance::<u8>(entry)
++         .add(found.item + found.hosting.id)
++         .cast::<u64>()
++         .read()
++   };
++   if revealed(channel) && !out.is_null() {
++      phoenix_runtime::guard!("hidden channels: cover", (), {
++         // SAFETY: the original wrote the row's element to `out`.
++         let covered = unsafe {
++            if shows(channel) {
++               cover(out, channel, window)
++            } else {
++               gpui::raw_div().map(|nothing| put_in_place(out, nothing))
++            }
++         };
++         if covered.is_none() && !BROKEN.swap(true, Ordering::AcqRel) {
++            log::warn!("hidden channels: a row took no cover, they stay hidden");
++            CHANGE.fetch_add(1, Ordering::AcqRel);
++            crate::channels::redraw_soon();
++         }
++      });
++   }
++   made
++}
++
++unsafe fn cover(row: *mut RawAnyElement, channel: u64, window: usize) -> Option<()> {
++   let mut over = gpui::raw_div()?;
++   let selected = shows_in(window) && OPEN.load(Ordering::Acquire) == channel;
++   gpui::style_div(&mut over, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, zoomed(ROW_EDGE_PX));
++      s.length(s.at.inset[3], zoomed(ROW_LEFT_PX));
++      s.lengths(&s.at.corner_radii, zoomed(ROW_RADIUS_PX));
++      if selected {
++         let lit = token(
++            "interactive-background-selected",
++            mana_theme::sunbird_palette().icon_over,
++         );
++         s.solid_background(color_to_hsla(lit, None));
++      }
++   });
++   if !selected && gpui::supports_hover_style() {
++      let lit = token(
++         "interactive-background-hover",
++         mana_theme::sunbird_palette().row_over,
++      );
++      gpui::hover_background(
++         &mut over,
++         &format!("plumecord-hidden-row-{channel}"),
++         color_to_hsla(lit, None),
++      );
++   }
++   gpui::pointing(&mut over);
++   let covers = modal::block_below(&mut over, FOUND.get()?.blocks)
++      && modal::swallow_presses(&mut over)
++      && modal::listen_mouse_down(
++         &mut over,
++         ptr::without_provenance_mut(channel as usize),
++         &ROW_PRESS,
++      );
++   covers.then_some(())?;
++   let mut outer = gpui::raw_div()?;
++   gpui::style_div(&mut outer, |s| s.length(s.at.size[0], W_FULL));
++   // SAFETY: the caller's initialized element, moved into `outer`. When the
++   // push refuses, the row still holds it.
++   let mut drawn = unsafe { ptr::read(row) };
++   gpui::push_any(&mut outer, &mut drawn).then_some(())?;
++   gpui::write_any(gpui::push_div(outer, over), row);
++   Some(())
++}
++
++pub fn show(channel: u64, id: u64, page: &PageSpec) -> bool {
++   if PRESSED.swap(0, Ordering::AcqRel) != channel {
++      return false;
++   }
++   let window = PRESSED_IN.load(Ordering::Acquire);
++   let mut lines = page.title.split('\n').map(str::to_owned);
++   *lock(&PAGE) = Some(Page {
++      id,
++      lines: std::array::from_fn(|_| lines.next().unwrap_or_default()),
++      root: Arc::new(page.root.clone()),
++   });
++   FRONT.store(PRESSED_FRONT.load(Ordering::Acquire), Ordering::Release);
++   OPEN_IN.store(window, Ordering::Release);
++   OPEN.store(channel, Ordering::Release);
++   redraw();
++   true
++}
++
++pub fn update(id: u64, root: &PageNode) -> bool {
++   let held = lock(&PAGE)
++      .as_mut()
++      .filter(|page| page.id == id)
++      .map(|page| page.root = Arc::new(root.clone()))
++      .is_some();
++   if held {
++      redraw();
++   }
++   held
++}
++
++fn put_down(id: Option<u64>) -> Option<u64> {
++   let mut page = lock(&PAGE);
++   let gone = page.take_if(|page| id.is_none_or(|id| page.id == id))?.id;
++   OPEN.store(0, Ordering::Release);
++   drop(page);
++   modal::forget_panel_actions(gone);
++   redraw();
++   Some(gone)
++}
++
++pub fn close(id: u64) -> bool {
++   put_down(Some(id)).is_some()
++}
++
++pub fn leave() {
++   PRESSED.store(0, Ordering::Release);
++   if OPEN.load(Ordering::Acquire) != 0
++      && let Some(id) = put_down(None)
++   {
++      modal::dismiss_page(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
++   }
++}
++
++pub fn leave_in(workspace: Option<u64>) {
++   let page = crate::kept_place::shown_in(OPEN_IN.load(Ordering::Acquire));
++   if OPEN.load(Ordering::Acquire) == 0
++      || workspace.is_none()
++      || page.is_none()
++      || workspace == page
++   {
++      leave();
++   }
++}
++
++pub fn covers_chat(window: *const c_void) -> bool {
++   shows_in(window.addr())
++}
++
++pub fn page() -> Option<u64> {
++   lock(&PAGE).as_ref().map(|page| page.id)
++}
++
++fn redraw() {
++   modal::refresh_overlays();
++   crate::channels::redraw_soon();
++}
++
++fn page_lives() -> bool {
++   // SAFETY: takes any number and only looks it up.
++   OPEN.load(Ordering::Acquire) != 0 && unsafe { IsWindow(FRONT.load(Ordering::Acquire)) } != 0
++}
++
++fn front_of_ours() -> Option<isize> {
++   let mut process = 0;
++   // SAFETY: plain questions to Windows, and `process` is a live `u32`.
++   let front = unsafe {
++      let front = GetForegroundWindow();
++      GetWindowThreadProcessId(front, &raw mut process);
++      front
++   };
++   (process == std::process::id()).then_some(front)
++}
++
++unsafe extern "C" fn attended_detour(pane: usize, app: usize) -> bool {
++   let covered =
++      page_lives() && front_of_ours().is_none_or(|front| front == FRONT.load(Ordering::Acquire));
++   // SAFETY: both of Discord's own arguments.
++   !covered && unsafe { (CALLS.attended.wait())(pane, app) }
++}
++
++unsafe extern "C" fn bursts_detour(
++   out: *mut RawAnyElement,
++   service: usize,
++   shown: bool,
++) -> *mut RawAnyElement {
++   let shown = shown && !page_lives();
++   // SAFETY: Discord's own arguments. Without `shown` it draws nothing.
++   unsafe { (CALLS.bursts.wait())(out, service, shown) }
++}
++
++fn focus_behind(window: *const c_void) {
++   // SAFETY: the window of this render.
++   let Some((page, focus)) = page().zip(unsafe { ctrl_enter::focused(window) }) else {
++      return;
++   };
++   let mut behind = lock(&BEHIND);
++   match &mut *behind {
++      Some(held) if held.page == page => {
++         if held.since.elapsed() < SETTLES {
++            held.focus = focus;
++         }
++      },
++      _ => {
++         *behind = Some(Behind {
++            page,
++            since: Instant::now(),
++            focus,
++         });
++      },
++   }
++}
++
++fn is_behind(window: *const c_void) -> bool {
++   // SAFETY: the window a key is being dispatched to.
++   let focused = unsafe { ctrl_enter::focused(window) };
++   page().zip(focused).is_some_and(|(page, focus)| {
++      lock(&BEHIND)
++         .as_ref()
++         .is_some_and(|held| held.page == page && held.focus == focus)
++   })
++}
++
++unsafe extern "C" fn body_detour(
++   out: *mut RawAnyElement,
++   regions: *mut u8,
++   a2: usize,
++   a3: usize,
++   a4: usize,
++   a5: usize,
++) -> *mut RawAnyElement {
++   if let Some(found) = FOUND.get()
++      && let (window, app) = if found.late { (a4, a5) } else { (a2, a3) }
++      && let (window, app) = (window as *mut c_void, app as *mut c_void)
++      && covers_chat(window)
++      && !regions.is_null()
++   {
++      phoenix_runtime::guard!("hidden channels: page", (), {
++         focus_behind(window);
++         // SAFETY: the window and app of this render.
++         if let Some(page) = gpui::with_app(app, || unsafe { draw(window, app) }) {
++            // SAFETY: the locator read the page's element at this place of the
++            // regions, which the original takes over after this.
++            unsafe { put_in_place(regions.add(found.page).cast(), page) };
++         }
++      });
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { (CALLS.body.wait())(out, regions, a2, a3, a4, a5) }
++}
++
++unsafe fn draw(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
++   let (id, [title, name, sentence, note], root) = {
++      let page = lock(&PAGE);
++      let page = page.as_ref()?;
++      (page.id, page.lines.clone(), Arc::clone(&page.root))
++   };
++   let palette = mana_theme::sunbird_palette();
++   let mut outer = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut outer, |s| {
++      s.lengths(&s.at.size, W_FULL);
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      let behind = token("chat-background-default", palette.bg_surface);
++      s.solid_background(color_to_hsla(behind, None));
++   });
++   outer = gpui::push_div(outer, header(&name)?);
++
++   modal::begin_panel_actions(id);
++   let told: Arc<dyn Fn(PageEvent) + Send + Sync> =
++      Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event));
++   let part = |node: &PageNode| {
++      // SAFETY: forwarded from the caller.
++      unsafe {
++         modal::draw_page_tree(
++            node,
++            id,
++            &told,
++            modal::BodyWidth::Fitted(BLOCK_PX),
++            window,
++            app,
++         )
++      }
++   };
++   let mut block = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut block, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.max_size[0], zoomed(BLOCK_PX));
++      s.lengths(&s.at.padding, zoomed(16.0));
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   block = gpui::push_div(block, disc()?);
++   let title = gpui::dialog_line(
++      &title,
++      color_to_hsla(palette.strong, None),
++      TITLE_PX,
++      Some(BOLD),
++   )?;
++   block = gpui::push_div(block, below(title, 16.0));
++   block = gpui::push_div(block, below(centered(&sentence)?, 8.0));
++   if !note.is_empty() {
++      block = gpui::push_div(block, below(centered(&note)?, 4.0));
++   }
++   let mut parts = root.children.iter();
++   if let Some(details) = parts.next() {
++      block = gpui::push_div(block, below(card(details, part)?, 24.0));
++   }
++   for node in parts {
++      block = gpui::push_div(block, below(part(node)?, 12.0));
++   }
++
++   let mut middle = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut middle, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.min_size[1], gpui_px(0.0));
++      fills(s);
++   });
++   for piece in [spacer()?, block, spacer()?] {
++      middle = gpui::push_div(middle, piece);
++   }
++   let scrolled = modal::scrollable(
++      middle,
++      &format!("plumecord-hidden-channel-{id}"),
++      TALLEST_PX,
++   );
++   Some(gpui::push_div(outer, scrolled))
++}
++
++fn fills(style: &gpui::Style) {
++   if let Some(grow) = style.at.flex_grow {
++      style.float(grow, 1.0);
++   }
++   style.float(style.at.flex_shrink, 1.0);
++}
++
++fn spacer() -> Option<RawDiv> {
++   let mut space = gpui::raw_div()?;
++   gpui::style_div(&mut space, |s| fills(s));
++   Some(space)
++}
++
++fn below(mut div: RawDiv, px: f32) -> RawDiv {
++   gpui::style_div(&mut div, |s| s.length(s.at.margin[0], zoomed(px)));
++   div
++}
++
++fn header(name: &str) -> Option<RawDiv> {
++   let palette = mana_theme::sunbird_palette();
++   let mut bar = gpui::dialog_row(8.0, false)?;
++   gpui::style_div(&mut bar, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.size[1], zoomed(HEADER_PX));
++      s.float(s.at.flex_shrink, 0.0);
++      s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(16.0));
++      s.length(s.at.border_widths[2], gpui_px(1.0));
++      s.hsla(s.at.border_color, line_color());
++   });
++   let icon = color_to_hsla(token("channel-icon", palette.icon), None);
++   let mut lock = gpui::svg_any(LOCK, zoomed(HEADER_ICON_PX), icon)?;
++   gpui::push_any(&mut bar, &mut lock).then_some(())?;
++   let name = gpui::dialog_line(
++      name,
++      color_to_hsla(palette.strong, None),
++      TEXT_PX,
++      Some(SEMIBOLD),
++   )?;
++   Some(gpui::push_div(bar, name))
++}
++
++fn line_color() -> [f32; 4] {
++   let otherwise = mana_theme::sunbird_palette().border;
++   color_to_hsla(token("border-subtle", otherwise), None)
++}
++
++fn disc() -> Option<RawDiv> {
++   let palette = mana_theme::sunbird_palette();
++   let mut disc = gpui::raw_div()?;
++   gpui::style_div(&mut disc, |s| {
++      s.set(s.at.display, DISPLAY_FLEX);
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++      s.lengths(&s.at.size, zoomed(DISC_PX));
++      s.lengths(&s.at.corner_radii, zoomed(DISC_PX / 2.0));
++      s.float(s.at.flex_shrink, 0.0);
++      let behind = token("background-mod-muted", palette.row_over);
++      s.solid_background(color_to_hsla(behind, None));
++   });
++   let muted = color_to_hsla(palette.text_muted, None);
++   let mut lock = gpui::svg_any(LOCK, zoomed(DISC_ICON_PX), muted)?;
++   gpui::push_any(&mut disc, &mut lock).then_some(disc)
++}
++
++fn centered(sentence: &str) -> Option<RawDiv> {
++   let muted = color_to_hsla(mana_theme::sunbird_palette().text_muted, None);
++   let mut row = gpui::dialog_row(4.0, false)?;
++   gpui::style_div(&mut row, |s| {
++      s.length(s.at.gap[1], gpui_px(0.0));
++      s.set(s.at.flex_wrap, WRAPS);
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++      s.length(s.at.max_size[0], W_FULL);
++   });
++   for word in sentence.split(' ') {
++      row = gpui::push_div(row, gpui::dialog_line(word, muted, TEXT_PX, None)?);
++   }
++   Some(row)
++}
++
++fn card(node: &PageNode, part: impl Fn(&PageNode) -> Option<RawDiv>) -> Option<RawDiv> {
++   let palette = mana_theme::sunbird_palette();
++   let mut card = gpui::dialog_stack(12.0)?;
++   gpui::style_div(&mut card, |s| {
++      s.length(s.at.max_size[0], W_FULL);
++      s.lengths(&[s.at.padding[0], s.at.padding[2]], zoomed(12.0));
++      s.lengths(&s.at.corner_radii, zoomed(8.0));
++      s.lengths(&s.at.border_widths, gpui_px(1.0));
++      s.hsla(s.at.border_color, line_color());
++      let behind = token("background-mod-subtle", palette.row_over);
++      s.solid_background(color_to_hsla(behind, None));
++   });
++   let mut sections = node.children.iter();
++   card = gpui::push_div(card, facts(sections.next()?)?);
++   for section in sections {
++      let mut inside = gpui::raw_div()?;
++      gpui::style_div(&mut inside, |s| {
++         s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(20.0));
++         s.length(s.at.padding[0], zoomed(12.0));
++         s.length(s.at.border_widths[0], gpui_px(1.0));
++         s.hsla(s.at.border_color, line_color());
++      });
++      card = gpui::push_div(card, gpui::push_div(inside, part(section)?));
++   }
++   Some(card)
++}
++
++fn facts(row: &PageNode) -> Option<RawDiv> {
++   let palette = mana_theme::sunbird_palette();
++   let text = |node: &PageNode| {
++      if let PageKind::Text { text, .. } = &node.kind {
++         text.clone()
++      } else {
++         String::new()
++      }
++   };
++   let mut facts = gpui::dialog_row(0.0, false)?;
++   gpui::style_div(&mut facts, |s| {
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++      s.set(s.at.flex_wrap, WRAPS);
++      s.length(s.at.gap[1], zoomed(8.0));
++   });
++   for (at, fact) in row.children.iter().enumerate() {
++      let [label, value] = &fact.children[..] else {
++         continue;
++      };
++      let mut pair = gpui::v_stack(0.0)?;
++      gpui::style_div(&mut pair, |s| {
++         s.set(s.at.align_items, ALIGN_CENTER);
++         s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(20.0));
++         if at > 0 {
++            s.length(s.at.border_widths[3], gpui_px(1.0));
++            s.hsla(s.at.border_color, line_color());
++         }
++      });
++      let muted = color_to_hsla(palette.text_muted, None);
++      pair = gpui::push_div(
++         pair,
++         gpui::dialog_line(&text(label), muted, LABEL_PX, None)?,
++      );
++      let strong = color_to_hsla(palette.strong, None);
++      let value = gpui::dialog_line(&text(value), strong, TEXT_PX, Some(MEDIUM))?;
++      facts = gpui::push_div(facts, gpui::push_div(pair, value));
++   }
++   Some(facts)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Held {
++   pub ctrl:     bool,
++   pub alt:      bool,
++   pub platform: bool,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum Key {
++   Leaves,
++   Stops,
++   Passes,
++}
++
++fn key_on_page(key: &[u8], held: Held) -> Key {
++   let named = matches!(key, b"tab") || key.len() > 1 && key[0] == b'f' && key[1].is_ascii_digit();
++   match held {
++      _ if held.platform => Key::Passes,
++      Held {
++         ctrl: false,
++         alt: false,
++         ..
++      } if key == b"escape" => Key::Leaves,
++      Held {
++         ctrl: false,
++         alt: false,
++         ..
++      } if named => Key::Passes,
++      Held {
++         ctrl: false,
++         alt: false,
++         ..
++      } => Key::Stops,
++      Held {
++         ctrl: true,
++         alt: true,
++         ..
++      } if key.len() == 1 => Key::Stops,
++      Held {
++         ctrl: true,
++         alt: false,
++         ..
++      } if matches!(
++         key,
++         b"v" | b"u" | b"e" | b"g" | b"s" | b"enter" | b"up" | b"down"
++      ) =>
++      {
++         Key::Stops
++      },
++      _ => Key::Passes,
++   }
++}
++
++/// # Safety
++///
++/// `window` is the live `&mut Window` a key is being dispatched to.
++pub unsafe fn takes_key(window: *const c_void, key: &[u8], held: Held) -> bool {
++   KEYED.store(window.addr(), Ordering::Release);
++   if !covers_chat(window) || modal::is_open() {
++      return false;
++   }
++   // SAFETY: forwarded from the caller.
++   let on_chat = match unsafe { ctrl_enter::focus_of(window) } {
++      Focus::Nothing => true,
++      Focus::Editor(editor) => ctrl_enter::suggesting(editor).is_some(),
++      Focus::Unknown => key == b"escape" && is_behind(window),
++   };
++   if !on_chat {
++      return false;
++   }
++   match key_on_page(key, held) {
++      Key::Leaves => {
++         leave();
++         true
++      },
++      Key::Stops => true,
++      Key::Passes => false,
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use phoenix_sigs::locate::hidden_channels::Hosting;
++
++   use super::*;
++
++   const ID: usize = 0x58;
++   const KIND: usize = 0xBC;
++   const FIRST: u64 = 1_000_000_000_000_000_000;
++   const TYPES: [u16; 7] = [0, 2, 4, 5, 13, 15, 16];
++   const SEEN: u64 = FIRST + 100;
++   const GRANTED_ONE: u64 = FIRST + 200;
++   const THEIR_CATEGORY: u64 = FIRST + 2;
++
++   static OPENED: AtomicUsize = AtomicUsize::new(0);
++   static MOVES_IN: AtomicU64 = AtomicU64::new(NOWHERE);
++   const NOWHERE: u64 = u64::MAX;
++
++   fn channel(id: u64, of: u16) -> Vec<u64> {
++      let mut raw = vec![0_u64; 0xC0 / 8];
++      raw[ID / 8] = id;
++      // SAFETY: `KIND` lies inside the channel just made.
++      unsafe {
++         raw.as_mut_ptr()
++            .cast::<u8>()
++            .add(KIND)
++            .cast::<u16>()
++            .write(of)
++      };
++      raw
++   }
++
++   unsafe extern "C" fn original_ask(_: usize, channel: *const u8) -> u64 {
++      let id = unsafe { channel.add(ID).cast::<u64>().read() };
++      if id == SEEN { VIEW_CHANNEL } else { 0 }
++   }
++
++   unsafe extern "C" fn original_granted(_: usize, channel: *const u8, _: usize) -> bool {
++      unsafe { channel.add(ID).cast::<u64>().read() == GRANTED_ONE }
++   }
++
++   unsafe extern "C" fn original_moves(_: usize, _: u64, inside: u64, category: u64) -> bool {
++      MOVES_IN.load(Ordering::Acquire) == inside * category
++   }
++
++   unsafe extern "C" fn original_collect(out: usize, _: *const [*const *const u8; 2]) -> usize {
++      out
++   }
++
++   unsafe extern "C" fn original_list(
++      out: usize,
++      _: usize,
++      _: u64,
++      opened: usize,
++      open: usize,
++      _: usize,
++      _: usize,
++   ) -> usize {
++      let listed = unsafe { &mut *std::ptr::with_exposed_provenance_mut::<Vec<u64>>(out) };
++      let channels = (FIRST..)
++         .zip(TYPES)
++         .chain([(SEEN, 0), (GRANTED_ONE, 0)])
++         .map(|(id, of)| (id, channel(id, of)))
++         .collect::<Vec<_>>();
++      let granted = channels
++         .iter()
++         .filter(|(_, raw)| unsafe { granted_detour(0, raw.as_ptr().cast(), 0) })
++         .map(|&(id, _)| id)
++         .collect::<Vec<_>>();
++      let held = channels
++         .iter()
++         .map(|(_, raw)| raw.as_ptr().cast::<u8>())
++         .collect::<Vec<_>>();
++      let all = held.as_ptr_range();
++      unsafe { collect_detour(0, &[all.start, all.end]) };
++      for (id, raw) in &channels {
++         if opened == 1 && open as u64 == *id {
++            listed.push(*id);
++            continue;
++         }
++         let answer = unsafe { ask_detour(0, raw.as_ptr().cast()) };
++         if answer & VIEW_CHANNEL != 0 || granted.contains(id) {
++            listed.push(*id);
++         }
++      }
++      out
++   }
++
++   unsafe extern "C" fn original_press(_: usize, _: u64, _: usize, _: usize, _: usize) -> bool {
++      OPENED.fetch_add(1, Ordering::AcqRel);
++      false
++   }
++
++   unsafe extern "C" fn original_open(_: usize, _: u64, _: usize, _: usize, _: usize) {
++      OPENED.fetch_add(1, Ordering::AcqRel);
++   }
++
++   unsafe extern "C" fn original_preload(_: u64, _: usize, _: usize) {
++      OPENED.fetch_add(1, Ordering::AcqRel);
++   }
++
++   unsafe extern "C" fn original_pane(_: usize, _: u64, _: usize) {
++      OPENED.fetch_add(1, Ordering::AcqRel);
++   }
++
++   unsafe extern "C" fn original_jump(_: usize, _: u64, _: usize, _: usize) {
++      OPENED.fetch_add(1, Ordering::AcqRel);
++   }
++
++   unsafe extern "C" fn original_hosts(_: *const u8, _: usize) -> bool {
++      false
++   }
++
++   fn hosted(id: u64) -> bool {
++      let mut channel = [0_u64; 0xD8 / 8];
++      channel[0x90 / 8] = id;
++      let row = [u64::from(*CHANNEL_ROWS.start()), 0, 0];
++      let list = [
++         row.as_ptr().expose_provenance(),
++         1,
++         channel.as_ptr().expose_provenance(),
++         1,
++      ];
++      unsafe { hosts_detour(list.as_ptr().cast(), 0) }
++   }
++
++   #[test]
++   fn a_click_on_a_hidden_channel_never_reaches_discord() {
++      let _ = FOUND.set(HiddenChannels {
++         list:     0,
++         kept:     0,
++         asks:     [0; 2],
++         granted:  0,
++         collect:  0,
++         moves:    0,
++         kind:     KIND,
++         id:       ID,
++         record:   0,
++         state:    0,
++         press:    0,
++         open:     0,
++         opener:   0,
++         body:     0,
++         late:     false,
++         page:     0,
++         attended: 0,
++         blocks:   0,
++         hosting:  Hosting {
++            func:          0,
++            rows:          0,
++            row_count:     8,
++            channels:      16,
++            channel_count: 24,
++            channel_size:  0xD8,
++            id:            0x90,
++            kind:          0xB4,
++         },
++         item:     0,
++         preload:  0,
++         tick:     0,
++         pane:     0,
++         jump:     0,
++         bursts:   None,
++         signed:   0,
++         account:  8,
++      });
++      let _ = CALLS.ask.set(original_ask);
++      let _ = CALLS.granted.set(original_granted);
++      let _ = CALLS.collect.set(original_collect);
++      let _ = CALLS.moves.set(original_moves);
++      let _ = CALLS.list.set(original_list);
++      let _ = CALLS.press.set(original_press);
++      let _ = CALLS.open.set(original_open);
++      let _ = CALLS.opener.set(original_open);
++      let _ = CALLS.preload.set(original_preload);
++      let _ = CALLS.pane.set(original_pane);
++      let _ = CALLS.jump.set(original_jump);
++      let _ = CALLS.hosts.set(original_hosts);
++      USED.store(true, Ordering::Release);
++      let list_with = |opened: Option<u64>| {
++         let mut listed = Vec::<u64>::new();
++         let out = (&raw mut listed).expose_provenance();
++         let (tag, open) = opened.map_or((0, 0), |open| (1, open as usize));
++         let state = [0_u64, 1];
++         let state = state.as_ptr().expose_provenance();
++         unsafe { list_detour(out, state, FIRST, tag, open, 0, 0) };
++         listed
++      };
++      let list = || list_with(None);
++      let offered = || phoenix_runtime::hidden_channels::answer(&FIRST.to_string());
++      assert_eq!(list(), [SEEN, GRANTED_ONE]);
++
++      WANTED.store(ALL, Ordering::Release);
++      let listed = list();
++      let hidden = (FIRST..)
++         .zip(TYPES)
++         .filter_map(|(id, of)| (of != CATEGORY).then_some(id))
++         .collect::<Vec<_>>();
++      assert_eq!(listed, [&hidden[..], &[SEEN, GRANTED_ONE]].concat());
++      for &id in &hidden {
++         assert!(unsafe { press_detour(0, id, 0, 0, 0) });
++         unsafe {
++            open_detour(0, id, 0, 0, 0);
++            opener_detour(0, id, 0, 0, 0);
++            preload_detour(id, 0, 0);
++            pane_detour(0, id, 0);
++            jump_detour(0, id, 0, 0);
++         }
++         assert!(hosted(id), "the newer list has the guarded row draw it");
++      }
++      assert_eq!(OPENED.load(Ordering::Acquire), 0);
++      assert!(!hosted(SEEN));
++      unsafe { preload_detour(SEEN, 0, 0) };
++      assert_eq!(OPENED.swap(0, Ordering::AcqRel), 1);
++
++      for managed in [0, THEIR_CATEGORY] {
++         MOVES_IN.store(managed, Ordering::Release);
++         assert_eq!(
++            list(),
++            [SEEN, GRANTED_ONE],
++            "whoever moves channels sees Discord's own order"
++         );
++         assert_eq!(offered().as_deref(), Some("false"));
++      }
++      MOVES_IN.store(NOWHERE, Ordering::Release);
++
++      assert!(!list().is_empty());
++      assert_eq!(offered().as_deref(), Some("true"));
++
++      let jumped = hidden[0];
++      assert!(list_with(Some(jumped)).contains(&jumped));
++      assert!(
++         !unsafe { press_detour(0, jumped, 0, 0, 0) },
++         "Discord's open channel stays its own"
++      );
++      assert_eq!(OPENED.swap(0, Ordering::AcqRel), 1);
++      let hidden = &hidden[1..];
++
++      WANTED.store(OFF, Ordering::Release);
++      assert!(
++         hidden
++            .iter()
++            .all(|&id| unsafe { press_detour(0, id, 0, 0, 0) })
++      );
++      assert_eq!(OPENED.load(Ordering::Acquire), 0);
++      for id in [SEEN, GRANTED_ONE] {
++         assert!(!unsafe { press_detour(0, id, 0, 0, 0) });
++      }
++      assert_eq!(OPENED.load(Ordering::Acquire), 2);
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index e9c4a1d92..e11bd3f7d 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -153,6 +153,8 @@ pub enum Hold {
+    RoleAction(u32),
+    ProfileAction(u32),
+    ChannelAction(u32),
++   HiddenChannels(phoenix_runtime::HiddenChannels),
++   HiddenChannelsAway(u64),
+    PlaceRow(u32, RowPlace),
+    BackspaceClick(u32),
+    TripleClick(u32),
+@@ -285,6 +287,7 @@ impl Hold {
+          Self::RoleAction(_) => "the menus on a role",
+          Self::ProfileAction(_) => "the menu on a profile",
+          Self::ChannelAction(_) => "the menus on a DM or thread",
++         Self::HiddenChannels(_) | Self::HiddenChannelsAway(_) => "the channel list",
+          Self::BackspaceClick(_)
+          | Self::TripleClick(_)
+          | Self::SingleClick(_)
+@@ -500,6 +503,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::ProfileAction(_) => crate::profile_menu::ready(),
+       #[cfg(windows)]
+       Hold::ChannelAction(_) => crate::talk_menus::ready(),
++      #[cfg(windows)]
++      Hold::HiddenChannels(_) | Hold::HiddenChannelsAway(_) => crate::hidden_channels::ready(),
+       Hold::PlaceRow(..) => crate::context_menu::supports(MenuTarget::Message),
+       #[cfg(windows)]
+       Hold::AvatarCropZoom(_) => crate::avatar_crop::ready(),
+@@ -773,6 +778,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::RoleAction(_)
+          | Hold::ProfileAction(_)
+          | Hold::ChannelAction(_)
++         | Hold::HiddenChannels(_)
++         | Hold::HiddenChannelsAway(_)
+          | Hold::PlaceRow(..)
+          | Hold::BackspaceClick(_)
+          | Hold::TripleClick(_)
+@@ -1142,6 +1149,22 @@ fn apply(held: &[Held]) {
+       if let Hold::ChannelAction(tag) = hold { Some(tag) } else { None }
+    }));
+    #[cfg(windows)]
++   crate::hidden_channels::hold(
++      held.iter().rev().find_map(|entry| {
++         if let Hold::HiddenChannels(shown) = entry.hold {
++            Some((entry.owner.as_str(), shown))
++         } else {
++            None
++         }
++      }),
++      held
++         .iter()
++         .filter_map(|entry| {
++            if let Hold::HiddenChannelsAway(server) = entry.hold { Some(server) } else { None }
++         })
++         .collect(),
++   );
++   #[cfg(windows)]
+    crate::role_menu::hold(tagged(held, |hold| {
+       if let Hold::RoleAction(tag) = hold { Some(tag) } else { None }
+    }));
+diff --git a/crates/runtime-desktop/src/kept_place.rs b/crates/runtime-desktop/src/kept_place.rs
+index a1ced9396..ec337faa8 100644
+--- a/crates/runtime-desktop/src/kept_place.rs
++++ b/crates/runtime-desktop/src/kept_place.rs
+@@ -161,6 +161,8 @@ static HOME: OnceLock<PathBuf> = OnceLock::new();
+ static WANTED: AtomicBool = AtomicBool::new(false);
+ static SETTLED: AtomicBool = AtomicBool::new(false);
+ static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
++static PLACES: Mutex<BTreeMap<usize, (u64, Place)>> = Mutex::new(BTreeMap::new());
++static WINDOWS: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home: &Path) {
+    let found = match crate::located::KEPT_PLACE.get(ix) {
+@@ -261,6 +263,15 @@ unsafe extern "C" fn sync_detour(workspace: Workspace, cx: Context) {
+    if crate::safe_mode::reason().is_some() {
+       return;
+    }
++   if crate::hidden_channels::wanted() {
++      // SAFETY: as Discord's keeper asks for it, on the same thread.
++      let place = unsafe { open_place(discord, workspace, cx) };
++      // SAFETY: the context is live for the whole call.
++      let id = unsafe { crate::clients::workspace_of(cx.cast_const().cast()) };
++      if elsewhere(workspace.addr(), id, place) {
++         crate::hidden_channels::leave_in(Some(id));
++      }
++   }
+    let wanted = WANTED.load(Ordering::Acquire);
+    if !wanted && kept().filled.is_empty() {
+       return;
+@@ -287,10 +298,43 @@ unsafe extern "C" fn sync_detour(workspace: Workspace, cx: Context) {
+    }
+ }
+ 
++fn elsewhere(workspace: usize, id: u64, place: Place) -> bool {
++   let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
++   places.insert(workspace, (id, place)) != Some((id, place))
++}
++
++pub fn id_of(workspace: usize) -> Option<u64> {
++   let places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
++   places.get(&workspace).map(|&(id, _)| id)
++}
++
++pub fn window_of(workspace: u64) -> Option<usize> {
++   let windows = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
++   windows
++      .iter()
++      .find_map(|(&window, &shown)| (shown == workspace).then_some(window))
++}
++
++pub fn shown_in(window: usize) -> Option<u64> {
++   let windows = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
++   windows.get(&window).copied()
++}
++
+ /// # Safety
+ ///
+ /// `cx` points at Discord's `Context` of the workspace that is being drawn.
+ pub unsafe fn drawn(window: *const c_void, cx: *const c_void) {
++   if crate::hidden_channels::wanted() {
++      // SAFETY: forwarded from the caller.
++      let workspace = unsafe { crate::clients::workspace_of(cx) };
++      let before = WINDOWS
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .insert(window.addr(), workspace);
++      if before != Some(workspace) && crate::hidden_channels::covers_chat(window) {
++         crate::hidden_channels::leave();
++      }
++   }
+    if DISCORD.get().is_none() || !WANTED.load(Ordering::Acquire) {
+       return;
+    }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index dabfd3bc9..f64f9da06 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -118,6 +118,8 @@ mod gpui_theme;
+ mod headers;
+ mod health;
+ mod here_guild;
++#[cfg(windows)]
++mod hidden_channels;
+ mod holds;
+ #[cfg(windows)]
+ mod hover_actions;
+@@ -928,6 +930,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    #[cfg(windows)]
+    feature("kept_place", || kept_place::install(&image, &ix, home));
+    #[cfg(windows)]
++   feature("hidden_channels", || hidden_channels::install(&image, &ix));
++   #[cfg(windows)]
+    feature("pin_confirm", || pin_confirm::install(&image, &ix));
+    #[cfg(windows)]
+    feature("pins_list", || pin_confirm::install_list(&image, &ix));
+@@ -1572,6 +1576,20 @@ impl Platform for Desktop {
+       Err(UiRefusal::NotFoundInThisBuild)
+    }
+ 
++   fn show_as_channel(&self, channel: u64, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
++      #[cfg(windows)]
++      if hidden_channels::ready() {
++         return if hidden_channels::show(channel, id, page) {
++            Ok(())
++         } else {
++            Err(UiRefusal::Failed)
++         };
++      }
++      #[cfg(not(windows))]
++      let _ = (channel, id, page);
++      Err(UiRefusal::NotFoundInThisBuild)
++   }
++
+    fn show_in_settings(
+       &self,
+       plugin: &str,
+@@ -1588,7 +1606,7 @@ impl Platform for Desktop {
+          return;
+       }
+       #[cfg(windows)]
+-      if attachment_panel::update(id, &page.root) {
++      if attachment_panel::update(id, &page.root) || hidden_channels::update(id, &page.root) {
+          return;
+       }
+       if floating_panels::holds(id) && floating_panels::update(id, page_modal(id, page, false)) {
+@@ -1619,7 +1637,7 @@ impl Platform for Desktop {
+          return;
+       }
+       #[cfg(windows)]
+-      if attachment_panel::close(id) {
++      if attachment_panel::close(id) || hidden_channels::close(id) {
+          return;
+       }
+       if floating_panels::close(id) {
+@@ -1728,6 +1746,8 @@ impl Platform for Desktop {
+          Tweak::RoleAction(tag) if cfg!(windows) => Hold::RoleAction(tag),
+          Tweak::ProfileAction(tag) if cfg!(windows) => Hold::ProfileAction(tag),
+          Tweak::ChannelAction(tag) if cfg!(windows) => Hold::ChannelAction(tag),
++         Tweak::HiddenChannels(shown) if cfg!(windows) => Hold::HiddenChannels(shown),
++         Tweak::HiddenChannelsAway(server) if cfg!(windows) => Hold::HiddenChannelsAway(server),
+          Tweak::PlaceRow(tag, place) => Hold::PlaceRow(tag, place),
+          Tweak::ReplyPage(reply) if cfg!(windows) => Hold::ReplyPage(reply),
+          Tweak::HiddenDm(channel) if cfg!(windows) => Hold::HiddenDm(channel),
+@@ -2538,6 +2558,8 @@ impl Platform for Desktop {
+       role_menu::added(action);
+       #[cfg(windows)]
+       talk_menus::added(action);
++      #[cfg(windows)]
++      hidden_channels::added(action);
+       Ok(())
+    }
+ 
+@@ -2555,6 +2577,8 @@ impl Platform for Desktop {
+       role_menu::removed(action.id);
+       #[cfg(windows)]
+       talk_menus::removed(action.id);
++      #[cfg(windows)]
++      hidden_channels::removed(action.id);
+    }
+ 
+    fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 916b903f6..6f47b2f14 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -2380,6 +2380,14 @@ unsafe fn card_press(
+ /// are built every frame.
+ static SELECT_UNPRESSABLE: AtomicBool = AtomicBool::new(false);
+ 
++fn takes_page_presses() -> bool {
++   #[cfg(windows)]
++   if crate::hidden_channels::page().is_some() {
++      return true;
++   }
++   active_modal().active.is_some() || crate::floating_panels::any()
++}
++
+ /// Runs the page action in `data` like a button press, see
+ /// [`MODAL_PRESS_VTBL`].
+ unsafe fn modal_press(
+@@ -2394,7 +2402,7 @@ unsafe fn modal_press(
+       if phase != PHASE_BUBBLE
+          || !crate::double_click::primary_press(event)
+          || !hovered(hitbox, window)
+-         || (active_modal().active.is_none() && !crate::floating_panels::any())
++         || !takes_page_presses()
+       {
+          return;
+       }
+@@ -2520,6 +2528,23 @@ pub unsafe fn interactivity_at(div: *mut u8) -> Option<*mut u8> {
+    (!boxed.is_null()).then_some(boxed)
+ }
+ 
++#[cfg(windows)]
++pub fn block_below(div: &mut RawDiv, field: usize) -> bool {
++   const LETS_SCROLL: u8 = 2;
++   interactivity(div).is_some_and(|at| {
++      // SAFETY: the locator read this byte of an `Interactivity` out of GPUI's
++      // own setter, and the live div owns this one.
++      unsafe {
++         let field = at.add(field);
++         let fresh = field.read() == 0;
++         if fresh {
++            field.write(LETS_SCROLL);
++         }
++         fresh
++      }
++   })
++}
++
+ /// Whether [`listen_mouse_down`] can work in this build.
+ pub fn listens() -> bool {
+    DISMISS_SYM.get().is_some()
+@@ -2675,9 +2700,7 @@ unsafe extern "C" fn modal_button_callback(
+       return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+-      // A floating panel draws the same buttons with no modal open, so its
+-      // presses would be dropped by a modal-only guard.
+-      if active_modal().active.is_none() && !crate::floating_panels::any() {
++      if !takes_page_presses() {
+          return;
+       }
+       // SAFETY: `self_ptr` points to `RcInner.action_id`.
+@@ -5161,6 +5184,36 @@ pub unsafe fn draw_page_nodes(
+    .build(root)
+ }
+ 
++/// # Safety
++///
++/// Called during a GPUI render with its live `window` and `app` pointers.
++#[cfg(windows)]
++pub unsafe fn draw_page_tree(
++   root: &PageNode,
++   page: u64,
++   on_event: &Arc<dyn Fn(PageEvent) + Send + Sync>,
++   width: BodyWidth,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> Option<RawDiv> {
++   let page = page_outside_modal(page);
++   let _scope = scope_actions(page);
++   Tree {
++      msym: MODAL_SYM.get()?,
++      page,
++      section: HEADER_SECTION,
++      on_event,
++      width,
++      window,
++      app,
++      compact: false,
++      interactive: true,
++      listing: Listing::Off,
++      in_bar: false,
++   }
++   .build(root)
++}
++
+ /// The header's tree, told apart from the body's: both are drawn for the one
+ /// page, and a track is named by the section it is in.
+ const HEADER_SECTION: usize = usize::MAX;
+diff --git a/crates/runtime/src/hidden_channels.rs b/crates/runtime/src/hidden_channels.rs
+new file mode 100644
+index 000000000..71d1c5b09
+--- /dev/null
++++ b/crates/runtime/src/hidden_channels.rs
+@@ -0,0 +1,26 @@
++use std::{
++   collections::HashMap,
++   sync::{
++      LazyLock,
++      Mutex,
++      PoisonError,
++   },
++};
++
++pub const KEY: &str = "sunbird:hidden-channels:";
++
++static SERVERS: LazyLock<Mutex<HashMap<u64, bool>>> = LazyLock::new(Mutex::default);
++
++pub fn note(server: u64, shows: bool) {
++   SERVERS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .insert(server, shows);
++}
++
++#[must_use]
++pub fn answer(server: &str) -> Option<String> {
++   let server = server.parse::<u64>().ok()?;
++   let servers = SERVERS.lock().unwrap_or_else(PoisonError::into_inner);
++   servers.get(&server).map(bool::to_string)
++}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 348e5f254..ccfb12304 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -92,6 +92,7 @@ pub mod traffic;
+ pub mod update;
+ pub mod folds;
+ pub mod hidden_authors;
++pub mod hidden_channels;
+ pub mod typing;
+ pub mod voice;
+ pub mod vouches;
+@@ -124,6 +125,8 @@ pub use platform::{
+    Glyph,
+    HeldKeys,
+    Here,
++   HiddenChannels,
++   HiddenKind,
+    Hints,
+    Holding,
+    IconSpec,
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index f0ef6827a..86098cc55 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -282,6 +282,8 @@ pub enum Tweak {
+    RoleAction(u32),
+    ProfileAction(u32),
+    ChannelAction(u32),
++   HiddenChannels(HiddenChannels),
++   HiddenChannelsAway(u64),
+    PlaceRow(u32, RowPlace),
+    BackspaceClick(u32),
+    TripleClick(u32),
+@@ -543,6 +545,41 @@ impl FromStr for RowLook {
+    }
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum HiddenKind {
++   All,
++   Voice,
++   Connected,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct HiddenChannels {
++   pub tag:  u32,
++   pub kind: HiddenKind,
++   pub eye:  bool,
++}
++
++impl FromStr for HiddenChannels {
++   type Err = ();
++
++   fn from_str(shown: &str) -> Result<Self, ()> {
++      let (tag, kind) = shown.split_once('-').ok_or(())?;
++      let (kind, eye) = kind
++         .strip_suffix("-eye")
++         .map_or((kind, false), |kind| (kind, true));
++      Ok(Self {
++         tag: tag.parse().map_err(drop)?,
++         kind: match kind {
++            "all" => HiddenKind::All,
++            "voice" => HiddenKind::Voice,
++            "connected" => HiddenKind::Connected,
++            _ => return Err(()),
++         },
++         eye,
++      })
++   }
++}
++
+ /// The name of [`Tweak::HorizontalServers`] before its [`RowLook`].
+ const HORIZONTAL_SERVERS: &str = "horizontal-servers";
+ /// Where [`Tweak::RoleColors`] colors names.
+@@ -604,6 +641,8 @@ const BLUR_MEDIA: &str = "blur-media-";
+ const FOLD_MESSAGE: &str = "fold-message-";
+ const REPLY_PAGE: &str = "reply-page-";
+ const HIDDEN_DM: &str = "hidden-dm-";
++const HIDDEN_CHANNELS_AWAY: &str = "hidden-channels-away-";
++const HIDDEN_CHANNELS: &str = "hidden-channels-";
+ const BUTTON_IN: &str = "button-in-";
+ const BUTTON_NOT_IN: &str = "button-not-in-";
+ const IDLE_TIMEOUT: &str = "idle-timeout-";
+@@ -770,6 +809,12 @@ impl FromStr for Tweak {
+             if let Some(channel) = name.strip_prefix(HIDDEN_DM) {
+                return channel.parse().map(Self::HiddenDm).map_err(drop);
+             }
++            if let Some(server) = name.strip_prefix(HIDDEN_CHANNELS_AWAY) {
++               return server.parse().map(Self::HiddenChannelsAway).map_err(drop);
++            }
++            if let Some(shown) = name.strip_prefix(HIDDEN_CHANNELS) {
++               return shown.parse().map(Self::HiddenChannels);
++            }
+             if let Some(id) = name.strip_prefix(FOLD_MESSAGE) {
+                return id.parse().map(Self::FoldMessage).map_err(drop);
+             }
+@@ -2470,6 +2515,15 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   fn show_as_channel(
++      &self,
++      _channel: u64,
++      _id: u64,
++      _page: &PageSpec,
++   ) -> Result<(), UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
+    fn show_in_settings(
+       &self,
+       _plugin: &str,
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+index 9aebf9111..d7be44e3e 100644
+--- a/crates/runtime/src/voice.rs
++++ b/crates/runtime/src/voice.rs
+@@ -274,6 +274,22 @@ pub fn answer(key: &str) -> Option<Option<String>> {
+    }))
+ }
+ 
++pub fn own_channel() -> Option<u64> {
++   let user = crate::current_user()?;
++   calls().get(&user).map(|call| call.channel)
++}
++
++pub fn occupied(guild: u64) -> Vec<u64> {
++   let mut channels = calls()
++      .values()
++      .filter(|call| call.guild == Some(guild))
++      .map(|call| call.channel)
++      .collect::<Vec<_>>();
++   channels.sort_unstable();
++   channels.dedup();
++   channels
++}
++
+ fn room(calls: &HashMap<u64, Call>, channel: u64) -> Option<String> {
+    let mut people = calls
+       .iter()
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 9b79d77db..96a2b9deb 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -518,6 +518,10 @@ impl storage::Host for Guest {
+       if let Some(call) = crate::voice::answer(&key) {
+          return call.filter(|_| self.plugin.permissions.allows(Permission::Gateway));
+       }
++      if let Some(server) = key.strip_prefix(crate::hidden_channels::KEY) {
++         return crate::hidden_channels::answer(server)
++            .filter(|_| self.plugin.permissions.allows(Permission::Gateway));
++      }
+       if let Some(time) = crate::clock::answer(&key) {
+          return time;
+       }
+@@ -4182,6 +4186,11 @@ impl ui::Host for Guest {
+          let attachment = attachment.parse().map_err(|_| ui::UiError::Invalid)?;
+          return self.show_page(String::new(), &root, pages::How::Attachment(attachment));
+       }
++      if let Some(page) = slot.strip_prefix("channel-page-") {
++         let (channel, title) = page.split_once(':').ok_or(ui::UiError::Invalid)?;
++         let channel = channel.parse().map_err(|_| ui::UiError::Invalid)?;
++         return self.show_page(title.to_owned(), &root, pages::How::Channel(channel));
++      }
+       if let Some(key) = slot.strip_prefix("setting-") {
+          return self.show_page(String::new(), &root, pages::How::Setting(key));
+       }
+diff --git a/crates/runtime/src/wasm/pages.rs b/crates/runtime/src/wasm/pages.rs
+index 4e6ea6b8d..d9cc72c9d 100644
+--- a/crates/runtime/src/wasm/pages.rs
++++ b/crates/runtime/src/wasm/pages.rs
+@@ -559,6 +559,7 @@ pub(crate) enum How<'a> {
+    /// That tab's page on the user's profile.
+    Tab(&'a WasmTab, u64),
+    Attachment(u64),
++   Channel(u64),
+    Setting(&'a str),
+    Dialog(Dialog),
+    /// A floating panel over Discord's own window, with a header tree drawn
+@@ -663,6 +664,7 @@ impl Guest {
+          How::Tab(tab, user) => platform.show_tab(tab, user, id, &spec),
+          How::Page | How::Dialog(_) => platform.open_page(id, &spec),
+          How::Attachment(attachment) => platform.show_on_attachment(attachment, id, &spec),
++         How::Channel(channel) => platform.show_as_channel(channel, id, &spec),
+          How::Floating(look, _) => platform.open_floating_panel(id, &spec, &look),
+          How::Setting(key) => platform.show_in_settings(&self.plugin.name, key, id, &spec),
+       };
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index d6d8e7a98..a9b78e074 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -127,6 +127,15 @@ pub static FIXED: &[&[Fixed]] = &[
+       ("FIRST_ID", 0x18),
+       ("SECOND_ID", 0x20),
+    ]),
++   &all("hidden channels", "sigs/src/locate/hidden_channels.rs", [
++      ("BODY", 0xE8),
++      ("ELEMENT", 0x20),
++      ("ROW", 0x18),
++   ]),
++   &all("hidden channels", "runtime-desktop/src/hidden_channels.rs", [
++      ("MENTIONS", 0x08),
++      ("UNREAD", 0x0F),
++   ]),
+    &all(
+       "mention pictures",
+       "runtime-desktop/src/mention_icons.rs",
+@@ -258,6 +267,7 @@ mod tests {
+          "ZOOMS", "PLACES", "HUES", "SHARES", "DIMS", "CORNERS",
+       ]),
+       ("headers.rs", &["INLINE", "FRAME"]),
++      ("hidden_channels.rs", &["PROBES"]),
+       ("js/native.rs", &["PEEK"]),
+       ("link_look.rs", &["PIECE"]),
+       ("locate/commands.rs", &["TYPED_FIELDS"]),
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 81b6184fb..1d2bf64ec 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -109,6 +109,8 @@ pub mod typing_line;
+ #[cfg(desktop_locators)]
+ pub mod header;
+ #[cfg(desktop_locators)]
++pub mod hidden_channels;
++#[cfg(desktop_locators)]
+ pub mod hosted;
+ #[cfg(desktop_locators)]
+ pub mod hover_bar;
+@@ -3318,6 +3320,36 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "hidden channels",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let layout = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?;
++         let found = hidden_channels::hidden_channels(ix, &layout.div)?;
++         for func in [
++            found.granted,
++            found.collect,
++            found.record,
++            found.state,
++            found.opener,
++            found.body,
++            found.attended,
++            found.hosting.func,
++            found.preload,
++            found.tick,
++            found.pane,
++            found.jump,
++         ] {
++            hookable(ix, func)?;
++         }
++         hookable(ix, channel::channel_row(ix)?.func)?;
++         Ok(format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "home offers",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/hidden_channels.rs b/crates/sigs/src/locate/hidden_channels.rs
+new file mode 100644
+index 000000000..9b34f6138
+--- /dev/null
++++ b/crates/sigs/src/locate/hidden_channels.rs
+@@ -0,0 +1,1027 @@
++use std::collections::{
++   BTreeSet,
++   HashSet,
++   VecDeque,
++};
++
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Native,
++      Op,
++      Reg,
++      Step,
++      Value,
++      flow,
++   },
++   locate::{
++      channel::channel_row,
++      gpui_layout::DivLayout,
++      voice_join::ways_to_open,
++   },
++   one,
++};
++
++const SELECTORS: &str = "libdiscord/crates/channels/src/sidebar_selectors.rs";
++const REORDER: &str = "discord-desktop-channel-list/src/channel_dnd.rs";
++const NEWER_LIST: &str = "discord-desktop-channel-list/src/mana_list.rs";
++const PRELOAD: &str = "discord-desktop-channel-list/src/channel_prefetch.rs";
++const HUB: &str = "list_hub.rs";
++const PANE: &str = "nav/workspace_nav.rs";
++const JUMP: &str = "nav/chat_jump.rs";
++const BURSTS: &str = "discord-desktop-expressions/src/chat/burst.rs";
++const BODY_ID: &[u8] = b"app-body-row";
++const PAGE_ID: &[u8] = b"page";
++const MARKS_READ: &[u8] = b"ack_automatic";
++const QUESTION: usize = 0x100;
++const QUESTION_HEAD: usize = 12;
++const THUNK: usize = 0x40;
++const MODEL: usize = 0x800;
++const SMALL: usize = 0x300;
++const ASKS_KEPT: usize = 0x400;
++const DEEP: usize = 4;
++const FEW: usize = 60;
++const CATEGORY: u64 = 4;
++const VIEW_CHANNEL: u64 = 0x400;
++const MANAGE_CHANNELS: u64 = 0x10;
++const MOVES: usize = 0xC0;
++const HOSTS: usize = 0x200;
++const PRELOADERS: usize = 3;
++const TO_PANE: usize = 0x80;
++const SIGNED_OUT: u64 = 2;
++const UP_TO_HUB: usize = 7;
++const FIRST_CHANNEL_ROW: u64 = 5;
++pub const ROW: usize = 0x18;
++const GRANTS: [u64; 2] = [0x20000, 0x2000];
++const NO_LAYER: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
++const SETTER: usize = 0x60;
++const LETS_SCROLL: u64 = 2;
++const NO_RECORD: u64 = 0xFFFE;
++const BODY: usize = 0xE8;
++const ELEMENT: usize = 0x20;
++const STEPS_TO_CLICK: usize = 4;
++const RECORD: [(isize, u8); 6] = [(0, 8), (8, 4), (0xF, 1), (0x10, 1), (0x11, 1), (0x12, 1)];
++const STATE: [(isize, u8); 7] = [(0, 4), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (9, 1)];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Hosting {
++   pub func:          usize,
++   pub rows:          usize,
++   pub row_count:     usize,
++   pub channels:      usize,
++   pub channel_count: usize,
++   pub channel_size:  usize,
++   pub id:            usize,
++   pub kind:          usize,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct HiddenChannels {
++   pub list:     usize,
++   pub kept:     usize,
++   pub asks:     [usize; 2],
++   pub granted:  usize,
++   pub collect:  usize,
++   pub moves:    usize,
++   pub kind:     usize,
++   pub id:       usize,
++   pub record:   usize,
++   pub state:    usize,
++   pub press:    usize,
++   pub open:     usize,
++   pub opener:   usize,
++   pub body:     usize,
++   pub late:     bool,
++   pub page:     usize,
++   pub attended: usize,
++   pub blocks:   usize,
++   pub hosting:  Hosting,
++   pub item:     usize,
++   pub preload:  usize,
++   pub tick:     usize,
++   pub pane:     usize,
++   pub jump:     usize,
++   pub bursts:   Option<usize>,
++   pub signed:   usize,
++   pub account:  usize,
++}
++
++pub fn hidden_channels(ix: &Index<'_>, div: &DivLayout) -> Found<HiddenChannels> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("hidden channels are found on Windows only".into());
++   }
++   let selectors = ix.source(SELECTORS).iter().copied().collect::<Vec<_>>();
++   let (model, sidebar) = model(ix, &selectors)?;
++   let list = one(
++      "sidebar call of the list model",
++      &sites_in(ix, &sidebar, model.start),
++   )?;
++   let under = below(ix, &[model]);
++   let (asks, kind, id) = asks(ix, &under)?;
++   let record = record(ix, &model)?;
++   let state = state(ix, &record)?;
++   let (opener, row, _) = one("way from a row to a channel", &ways_to_open(ix))?;
++   let open = one(
++      "row's call to open a channel",
++      &sites_in(ix, &row, opener.start),
++   )?;
++   let (body, page) = body(ix)?;
++   let kept = kept(ix, &selectors)?;
++   let hosting = hosting(ix)?;
++   let moves = moves(ix)?;
++   let (signed, account) = account(ix, moves)?;
++   Ok(HiddenChannels {
++      list,
++      kept,
++      hosting,
++      item: item(ix, hosting.id)?,
++      preload: preload(ix)?,
++      tick: tick(ix, kept)?,
++      asks,
++      granted: granted(ix, &under)?,
++      collect: collect(ix, asks)?,
++      moves,
++      signed,
++      account,
++      pane: pane(ix, &opener)?,
++      jump: jump(ix)?,
++      bursts: bursts(ix),
++      kind,
++      id,
++      record: record.start,
++      state: state.start,
++      press: press(ix, &row)?,
++      open,
++      opener: opener.start,
++      body: body.start,
++      late: late_window(ix, &body)?,
++      page,
++      attended: attended(ix)?,
++      blocks: blocks(ix, div)?,
++   })
++}
++
++fn sites_in(ix: &Index<'_>, func: &Func<'_>, callee: usize) -> Vec<usize> {
++   ix.call_sites(callee)
++      .into_iter()
++      .filter(|site| (func.start..func.end).contains(site))
++      .collect()
++}
++
++fn callers<'ix>(ix: &'ix Index<'ix>, func: &Func<'_>) -> Vec<Func<'ix>> {
++   let sites = ix.call_sites(func.start);
++   if sites.len() > FEW {
++      return Vec::new();
++   }
++   let mut seen = HashSet::new();
++   sites
++      .into_iter()
++      .filter_map(|site| ix.function(site))
++      .filter(|caller| seen.insert(caller.start))
++      .collect()
++}
++
++fn below<'ix>(ix: &'ix Index<'ix>, from: &[Func<'ix>]) -> Vec<Func<'ix>> {
++   let mut seen = from.iter().map(|func| func.start).collect::<HashSet<_>>();
++   let mut next = from.iter().map(|&func| (func, 0)).collect::<VecDeque<_>>();
++   let mut found = Vec::new();
++   while let Some((func, depth)) = next.pop_front() {
++      if depth == DEEP {
++         continue;
++      }
++      for callee in func.calls() {
++         if seen.insert(callee)
++            && let Ok(callee) = ix.func(callee)
++         {
++            found.push(callee);
++            next.push_back((callee, depth + 1));
++         }
++      }
++   }
++   found
++}
++
++fn model<'ix>(ix: &'ix Index<'ix>, selectors: &[Func<'ix>]) -> Found<(Func<'ix>, Func<'ix>)> {
++   let found = below(ix, selectors)
++      .into_iter()
++      .filter(|func| func.size() > MODEL && ix.call_sites(func.start).len() == 2)
++      .filter_map(|func| {
++         let (jump, sidebar) = callers(ix, &func)
++            .into_iter()
++            .partition::<Vec<_>, _>(|caller| caller.size() <= THUNK && caller.calls().len() == 1);
++         match (&jump[..], &sidebar[..]) {
++            ([_], &[sidebar]) => Some((func, sidebar)),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   one("channel list model", &found)
++}
++
++fn asks(ix: &Index<'_>, under: &[Func<'_>]) -> Found<([usize; 2], usize, usize)> {
++   let found = under
++      .iter()
++      .filter(|func| func.size() < SMALL && ix.call_sites(func.start).len() == 1)
++      .filter_map(|func| ask(&decoded(ix, func)?))
++      .collect::<Vec<_>>();
++   let &[(first, question, kind, id), (second, same, ..)] = &found[..] else {
++      return Err(format!(
++         "the list asks for a channel's permissions in {} places, not in two",
++         found.len()
++      ));
++   };
++   if question != same || (found[1].2, found[1].3) != (kind, id) {
++      return Err(format!("the list's two questions differ: {found:x?}"));
++   }
++   Ok(([first, second], kind, id))
++}
++
++fn ask(code: &[Instruction]) -> Option<(usize, usize, usize, usize)> {
++   const SOON: usize = 4;
++   let (channel, kind) = code.iter().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_size().size() == 2
++         && insn.try_immediate(1).ok() == Some(CATEGORY))
++      .then(|| (insn.memory_base(), insn.memory_displacement64()))
++   })?;
++   let id = code.iter().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Lea && insn.memory_base() == channel)
++         .then(|| insn.memory_displacement64())
++   })?;
++   let asked = code
++      .iter()
++      .enumerate()
++      .filter(|(at, insn)| {
++         insn.is_call_near()
++            && code[at + 1..].iter().take(SOON).any(|next| {
++               next.mnemonic() == Mnemonic::Test
++                  && next.op0_kind() == OpKind::Register
++                  && next.try_immediate(1).ok() == Some(VIEW_CHANNEL)
++            })
++      })
++      .map(|(_, insn)| insn)
++      .collect::<Vec<_>>();
++   let &[asked] = &asked[..] else {
++      return None;
++   };
++   Some((
++      usize::try_from(asked.ip()).ok()?,
++      usize::try_from(asked.near_branch_target()).ok()?,
++      usize::try_from(kind).ok()?,
++      usize::try_from(id).ok()?,
++   ))
++}
++
++fn granted(ix: &Index<'_>, under: &[Func<'_>]) -> Found<usize> {
++   let found = under
++      .iter()
++      .filter(|func| ix.call_sites(func.start).len() == 2 && callers(ix, func).len() == 2)
++      .filter(|func| {
++         let tested = decoded(ix, func)
++            .unwrap_or_default()
++            .iter()
++            .filter(|insn| insn.mnemonic() == Mnemonic::Test)
++            .filter_map(|insn| insn.try_immediate(1).ok())
++            .collect::<BTreeSet<_>>();
++         GRANTS.iter().all(|flag| tested.contains(flag))
++      })
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   one("channel Discord shows without access", &found)
++}
++
++fn collect(ix: &Index<'_>, asks: [usize; 2]) -> Found<usize> {
++   let mut found = asks
++      .into_iter()
++      .filter_map(|ask| ix.function(ask))
++      .flat_map(|filter| callers(ix, &filter))
++      .map(|caller| caller.start)
++      .collect::<Vec<_>>();
++   if found.len() != asks.len() {
++      return Err(format!(
++         "the list is filtered from {found:x?}, not from one place"
++      ));
++   }
++   found.dedup();
++   one("place that filters a server's channels", &found)
++}
++
++fn moves(ix: &Index<'_>) -> Found<usize> {
++   let found = ix
++      .source(REORDER)
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .filter(|&callee| {
++         ix.func(callee)
++            .ok()
++            .filter(|func| func.size() <= MOVES)
++            .and_then(|func| decoded(ix, &func))
++            .is_some_and(|code| asks_to_move(&code))
++      })
++      .collect::<Vec<_>>();
++   one("question whether channels may be moved", &found)
++}
++
++fn asks_to_move(code: &[Instruction]) -> bool {
++   const HEAD: usize = 10;
++   let in_category = code.iter().take(HEAD).any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Register
++         && insn.op0_register() == Register::R8
++         && insn.try_immediate(1).ok() == Some(1)
++   });
++   in_category
++      && code.array_windows().any(|[bit, down]| {
++         bit.mnemonic() == Mnemonic::And
++            && bit.op0_kind() == OpKind::Register
++            && bit.try_immediate(1).ok() == Some(MANAGE_CHANNELS)
++            && down.mnemonic() == Mnemonic::Shr
++            && down.op0_register() == bit.op0_register()
++            && down.try_immediate(1).ok() == Some(u64::from(MANAGE_CHANNELS.trailing_zeros()))
++      })
++}
++
++fn hosting(ix: &Index<'_>) -> Found<Hosting> {
++   let found = ix
++      .source(NEWER_LIST)
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .filter_map(|callee| ix.func(callee).ok())
++      .filter(|func| func.size() <= HOSTS)
++      .filter_map(|func| hosts(func.start, &decoded(ix, &func)?))
++      .collect::<Vec<_>>();
++   one("question whether the newer list hosts a row", &found)
++}
++
++fn hosts(func: usize, code: &[Instruction]) -> Option<Hosting> {
++   const HEAD: usize = 8;
++   const VOICE: [u64; 2] = [2, 13];
++   let compared = |value: u64| {
++      code.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Cmp
++            && insn.op0_kind() == OpKind::Register
++            && insn.op0_register().size() == 2
++            && insn.try_immediate(1).ok() == Some(value)
++      })
++   };
++   let first_kind = code.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Add
++         && insn.op0_kind() == OpKind::Register
++         && insn.op0_register().size() == 1
++         && insn
++            .try_immediate(1)
++            .is_ok_and(|value| value & 0xFF == FIRST_CHANNEL_ROW.wrapping_neg() & 0xFF)
++   });
++   if !VOICE.into_iter().all(compared) || !first_kind {
++      return None;
++   }
++   let list = code.iter().take(HEAD).find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Register
++         && insn.op1_kind() == OpKind::Register
++         && insn.op1_register() == Register::RCX)
++         .then(|| insn.op0_register())
++   })?;
++   let read = code
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.memory_base() == list
++            && insn.memory_index() == Register::None
++            && insn.memory_displacement64() != 0
++      })
++      .map(|(at, insn)| (at, insn.mnemonic(), insn.memory_displacement64()))
++      .collect::<Vec<_>>();
++   let &[
++      ..,
++      (_, Mnemonic::Cmp, row_count),
++      (_, Mnemonic::Add, rows),
++      (_, Mnemonic::Cmp, channel_count),
++      (last, Mnemonic::Add, channels),
++   ] = &read[..]
++   else {
++      return None;
++   };
++   let fields = [rows, row_count, channels, channel_count];
++   if read.iter().any(|(.., field)| !fields.contains(field)) {
++      return None;
++   }
++   let channel_size = code[..last]
++      .iter()
++      .rev()
++      .find(|insn| insn.mnemonic() == Mnemonic::Imul)?
++      .try_immediate(2)
++      .ok()?;
++   let id = code[last + 1..].iter().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Mov
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_size().size() == 8)
++         .then(|| insn.memory_displacement64())
++   })?;
++   let kind = code.iter().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Movzx
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_size().size() == 2
++         && insn.memory_index() != Register::None)
++         .then(|| insn.memory_displacement64())
++   })?;
++   let size = |value: u64| usize::try_from(value).ok();
++   (id + 8 <= channel_size && kind + 2 <= channel_size).then_some(())?;
++   Some(Hosting {
++      func,
++      rows: size(rows)?,
++      row_count: size(row_count)?,
++      channels: size(channels)?,
++      channel_count: size(channel_count)?,
++      channel_size: size(channel_size)?,
++      id: size(id)?,
++      kind: size(kind)?,
++   })
++}
++
++fn item(ix: &Index<'_>, id: usize) -> Found<usize> {
++   const HEAD: usize = 32;
++   let row = channel_row(ix)?;
++   let func = ix.func(row.func)?;
++   let code = decoded(ix, &func).ok_or("the row's code is unmapped")?;
++   let head = &code[..code.len().min(HEAD)];
++   let copied = head.iter().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Lea
++         && insn.op0_register() == Register::RCX
++         && insn.memory_base() == Register::RBP)
++         .then(|| insn.memory_displacement64())
++   });
++   let from = head.iter().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Add && insn.op0_register() == Register::RDX)
++         .then(|| insn.try_immediate(1).ok())
++         .flatten()
++   });
++   let (Some(copied), Some(from)) = (copied, from) else {
++      return Err("the row does not copy its channel first".into());
++   };
++   let frame = |insn: &Instruction, mnemonic, at: u64| {
++      insn.mnemonic() == mnemonic
++         && insn.memory_base() == Register::RBP
++         && insn.memory_displacement64() == at
++   };
++   let kept = code.array_windows().any(|[load, store]| {
++      frame(load, Mnemonic::Mov, copied.wrapping_add(id as u64))
++         && load.op1_kind() == OpKind::Memory
++         && frame(store, Mnemonic::Mov, row.channel as u64)
++         && store.op0_kind() == OpKind::Memory
++         && store.op1_register() == load.op0_register()
++   });
++   if !kept {
++      return Err("the row's channel is not the one it was given".into());
++   }
++   usize::try_from(from).map_err(|_| "the row's channel lies too far in".into())
++}
++
++fn preload(ix: &Index<'_>) -> Found<usize> {
++   let mut found = ix
++      .source(PRELOAD)
++      .iter()
++      .flat_map(|func| callers(ix, func))
++      .filter(|func| {
++         func.size() < SMALL
++            && ix.call_sites(func.start).len() >= PRELOADERS
++            && ix.pointers_to(func.start).is_empty()
++      })
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   found.sort_unstable();
++   found.dedup();
++   one("preload of a pressed channel", &found)
++}
++
++fn tick(ix: &Index<'_>, kept: usize) -> Found<usize> {
++   let hub = ix
++      .source(HUB)
++      .iter()
++      .map(|func| func.start)
++      .collect::<HashSet<_>>();
++   let mut next = vec![ix.function(kept).ok_or("the kept list is in no function")?];
++   let mut seen = HashSet::new();
++   let mut found = BTreeSet::new();
++   for _ in 0..UP_TO_HUB {
++      let above = next
++         .iter()
++         .flat_map(|func| callers(ix, func))
++         .filter(|func| seen.insert(func.start))
++         .collect::<Vec<_>>();
++      found.extend(above.iter().map(|func| func.start).filter(|&func| {
++         hub.contains(&func) && ix.call_sites(func).is_empty() && !ix.pointers_to(func).is_empty()
++      }));
++      next = above;
++   }
++   one(
++      "refresh of the channel list",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++fn account(ix: &Index<'_>, moves: usize) -> Found<(usize, usize)> {
++   let code = decoded(ix, &ix.func(moves)?).ok_or("the question's code is unmapped")?;
++   let signed = code.iter().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RCX
++         && insn.memory_size().size() == 4
++         && insn.try_immediate(1).ok() == Some(SIGNED_OUT))
++      .then(|| insn.memory_displacement64())
++   });
++   let account = code.iter().find_map(|insn| {
++      (insn.mnemonic() == Mnemonic::Mov
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RCX
++         && insn.memory_size().size() == 8)
++         .then(|| insn.memory_displacement64())
++   });
++   let (Some(signed), Some(account)) = (signed, account) else {
++      return Err("the question names no account".into());
++   };
++   Ok((
++      usize::try_from(signed).map_err(|_| "the account lies too far in")?,
++      usize::try_from(account).map_err(|_| "the account lies too far in")?,
++   ))
++}
++
++fn pane(ix: &Index<'_>, opener: &Func<'_>) -> Found<usize> {
++   let nav = ix
++      .source(PANE)
++      .iter()
++      .map(|func| func.start)
++      .collect::<HashSet<_>>();
++   let found = opener
++      .calls()
++      .into_iter()
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .filter_map(|callee| ix.func(callee).ok())
++      .filter(|func| func.size() <= TO_PANE)
++      .filter_map(|func| func.calls().last().copied())
++      .filter(|last| nav.contains(last))
++      .collect::<BTreeSet<_>>();
++   one("way into the pane", &found.into_iter().collect::<Vec<_>>())
++}
++
++fn jump(ix: &Index<'_>) -> Found<usize> {
++   let found = ix
++      .source(JUMP)
++      .iter()
++      .map(|func| func.start)
++      .filter(|&func| !ix.call_sites(func).is_empty() && ix.pointers_to(func).is_empty())
++      .collect::<BTreeSet<_>>();
++   one(
++      "jump to a message in a channel",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++fn bursts(ix: &Index<'_>) -> Option<usize> {
++   const NEXT_TO_IT: usize = 4;
++   const WORD: usize = size_of::<u64>();
++   const HEAD: usize = 24;
++   let slots = ix
++      .source(BURSTS)
++      .iter()
++      .flat_map(|func| ix.pointers_to(func.start))
++      .collect::<BTreeSet<_>>();
++   let found = slots
++      .iter()
++      .filter(|&&slot| (1..NEXT_TO_IT).all(|at| slots.contains(&(slot + at * WORD))))
++      .filter_map(|slot| ix.image.read_usize(slot - WORD))
++      .filter_map(|func| ix.func(func).ok())
++      .filter(|func| {
++         func.size() < SMALL
++            && decoded(ix, func).is_some_and(|code| {
++               code.iter().take(HEAD).any(|insn| {
++                  insn.mnemonic() == Mnemonic::Mov
++                     && insn.op0_kind() == OpKind::Register
++                     && insn.op1_kind() == OpKind::Register
++                     && insn.op1_register() == Register::R8D
++               })
++            })
++      })
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   one("reaction effects over the chat", &found).ok()
++}
++
++fn blocks(ix: &Index<'_>, div: &DivLayout) -> Found<usize> {
++   let mut found = BTreeSet::new();
++   let layers = ix
++      .text(NO_LAYER)
++      .into_iter()
++      .flat_map(|hit| ix.loaders(hit..hit + 1))
++      .filter(|func| func.size() <= SETTER)
++      .map(|func| func.start)
++      .collect::<BTreeSet<_>>();
++   for site in layers.into_iter().flat_map(|layer| ix.call_sites(layer)) {
++      let Some(setter) = ix.function(site).filter(|func| func.size() <= SETTER) else {
++         continue;
++      };
++      found.extend(setter.steps().iter().find_map(|step| {
++         match step.op {
++            Op::Store {
++               value: Value::Imm(LETS_SCROLL),
++               base,
++               offset,
++               size: 1,
++            } if step.at > site && base == ix.isa.ret() => {
++               usize::try_from(offset)
++                  .ok()
++                  .filter(|field| (div.base_style..div.interactivity_size).contains(field))
++            },
++            _ => None,
++         }
++      }));
++   }
++   one(
++      "field that keeps the pointer from what is below",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++fn stores(steps: &[Step], keep: impl Fn(&Value) -> bool) -> Vec<(Reg, isize, u8)> {
++   steps
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::Store {
++               value,
++               base,
++               offset,
++               size,
++            } if keep(&value) => Some((base, offset, size)),
++            _ => None,
++         }
++      })
++      .collect()
++}
++
++fn writes(func: &Func<'_>, fields: &[(isize, u8)]) -> bool {
++   let stores = stores(&func.steps(), |_| true);
++   let bases = stores
++      .iter()
++      .map(|&(base, ..)| base)
++      .collect::<BTreeSet<_>>();
++   bases.into_iter().any(|base| {
++      fields
++         .iter()
++         .all(|&(offset, size)| stores.contains(&(base, offset, size)))
++   })
++}
++
++fn record<'ix>(ix: &'ix Index<'ix>, model: &Func<'ix>) -> Found<Func<'ix>> {
++   let calls = model.calls_at();
++   let found = calls
++      .iter()
++      .map(|&(_, callee)| callee)
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .filter(|callee| calls.iter().filter(|(_, other)| other == callee).count() >= DEEP)
++      .filter_map(|callee| ix.func(callee).ok())
++      .filter(|func| {
++         func.size() < SMALL
++            && writes(func, &RECORD)
++            && stores(&func.steps(), |value| *value == Value::Imm(NO_RECORD))
++               .iter()
++               .any(|&(_, offset, size)| (offset, size) == (0xC, 2))
++      })
++      .collect::<Vec<_>>();
++   one("record of a channel in the list", &found)
++}
++
++fn state<'ix>(ix: &'ix Index<'ix>, record: &Func<'ix>) -> Found<Func<'ix>> {
++   let mut found = record
++      .calls()
++      .into_iter()
++      .filter(|&callee| ix.call_sites(callee).len() == 2)
++      .filter_map(|callee| ix.func(callee).ok())
++      .filter_map(|asked| {
++         let callers = callers(ix, &asked);
++         match callers[..] {
++            [first, second] if first.start == record.start => Some(second),
++            [first, second] if second.start == record.start => Some(first),
++            _ => None,
++         }
++      })
++      .filter(|func| writes(func, &STATE))
++      .collect::<Vec<_>>();
++   found.sort_unstable_by_key(|func| func.start);
++   found.dedup_by_key(|func| func.start);
++   one("state of a channel's row", &found)
++}
++
++fn asked_first(steps: &[Step], at: usize) -> Option<usize> {
++   let rest = steps
++      .get(at + 1..)?
++      .iter()
++      .filter(|step| !matches!(step.native, Native::X86(Mnemonic::Nop)))
++      .take(2)
++      .collect::<Vec<_>>();
++   match (rest.first()?.op, rest.get(1)?.op) {
++      (
++         Op::Test {
++            lhs,
++            rhs: Value::Reg(rhs),
++            size: 1,
++         },
++         Op::Branch(to),
++      ) if lhs == rhs => Some(to),
++      _ => None,
++   }
++}
++
++fn kept(ix: &Index<'_>, selectors: &[Func<'_>]) -> Found<usize> {
++   let mut found = BTreeSet::new();
++   for selector in selectors {
++      for callee in selector.calls() {
++         if ix.call_sites(callee).len() != 2 {
++            continue;
++         }
++         let Ok(callee) = ix.func(callee) else {
++            continue;
++         };
++         for caller in callers(ix, &callee) {
++            if caller.start == selector.start || caller.size() >= ASKS_KEPT {
++               continue;
++            }
++            let steps = caller.steps();
++            if let Some(first) = steps.iter().position(|step| matches!(step.op, Op::Call(_)))
++               && asked_first(&steps, first).is_some()
++            {
++               found.insert(steps[first].at);
++            }
++         }
++      }
++   }
++   one(
++      "question for a kept channel list",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++fn press(ix: &Index<'_>, row: &Func<'_>) -> Found<usize> {
++   let mut way = *row;
++   for _ in 0..STEPS_TO_CLICK {
++      let click = way.callers().one("click on a channel's row")?;
++      let opens = one(
++         "click's call to open a channel",
++         &sites_in(ix, &click, way.start),
++      )?;
++      way = click;
++      if ix.pointers_to(click.start).is_empty() {
++         continue;
++      }
++      let steps = click.steps();
++      let found = steps
++         .iter()
++         .enumerate()
++         .filter(|(_, step)| step.at < opens && matches!(step.op, Op::Call(_)))
++         .filter(|&(at, _)| asked_first(&steps, at).is_some_and(|to| to > opens))
++         .filter(|&(at, _)| {
++            steps[at + 1..]
++               .iter()
++               .find(|step| matches!(step.op, Op::Branch(_)))
++               .is_some_and(|step| matches!(step.native, Native::X86(Mnemonic::Jne)))
++         })
++         .map(|(_, step)| step.at)
++         .collect::<Vec<_>>();
++      return one("question before a click opens a channel", &found);
++   }
++   Err("no click is behind the way from a row to a channel".into())
++}
++
++fn decoded(ix: &Index<'_>, func: &Func<'_>) -> Option<Vec<Instruction>> {
++   let code = ix.image.read(func.start, func.size())?;
++   Some(
++      Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE)
++         .into_iter()
++         .collect(),
++   )
++}
++
++fn body<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize)> {
++   let found = ix
++      .literal(BODY_ID)
++      .iter()
++      .filter(|func| ix.call_sites(func.start).len() == 1)
++      .filter_map(|func| {
++         let page = page_field(ix, &decoded(ix, func)?)?;
++         Some((*func, page))
++      })
++      .collect::<Vec<_>>();
++   one("body of the window", &found)
++}
++
++fn late_window(ix: &Index<'_>, body: &Func<'_>) -> Found<bool> {
++   let words = crate::locate::stack_arity(ix, body);
++   match words {
++      None => return Ok(false),
++      Some(6) => {},
++      Some(words) => return Err(format!("the window's body takes {words} words")),
++   }
++   let caller = body.callers().one("caller of the window's body")?;
++   let site = one(
++      "call of the window's body",
++      &sites_in(ix, &caller, body.start),
++   )?;
++   let steps = caller.steps();
++   let given = |entry: Option<Reg>, slot: isize| {
++      let mut held = false;
++      if let Some(entry) = entry {
++         flow::follow(ix.isa, &steps, entry, |step, holds| {
++            if step.at < site
++               && let Op::Store {
++                  value: Value::Reg(value),
++                  base,
++                  offset,
++                  size: 8,
++               } = step.op
++               && base == ix.isa.sp()
++               && offset == slot
++            {
++               held = holds(value);
++            }
++         });
++      }
++      held
++   };
++   if given(ix.isa.arg(2), 0x20) && given(ix.isa.arg(3), 0x28) {
++      Ok(true)
++   } else {
++      Err("the window's body takes its window and app another way".to_owned())
++   }
++}
++
++fn moves_vector(insn: &Instruction) -> bool {
++   matches!(
++      insn.mnemonic(),
++      Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movdqa | Mnemonic::Movdqu
++   )
++}
++
++fn vector_load(insn: &Instruction) -> Option<(Register, Register, usize)> {
++   (moves_vector(insn)
++      && insn.op0_kind() == OpKind::Register
++      && insn.op1_kind() == OpKind::Memory
++      && insn.memory_index() == Register::None)
++      .then(|| {
++         (
++            insn.op0_register(),
++            insn.memory_base(),
++            insn.memory_displacement64() as usize,
++         )
++      })
++}
++
++fn page_field(ix: &Index<'_>, code: &[Instruction]) -> Option<usize> {
++   let named = code.iter().enumerate().position(|(at, insn)| {
++      insn.mnemonic() == Mnemonic::Lea
++         && insn.is_ip_rel_memory_operand()
++         && ix
++            .image
++            .read(insn.ip_rel_memory_address() as usize, PAGE_ID.len())
++            == Some(PAGE_ID)
++         && code[at + 1..].iter().take(3).any(|next| {
++            next.mnemonic() == Mnemonic::Mov
++               && next.op0_kind() == OpKind::Memory
++               && next.try_immediate(1).ok() == Some(PAGE_ID.len() as u64)
++         })
++   })?;
++   let mut halves = code[..named]
++      .iter()
++      .rev()
++      .filter_map(vector_load)
++      .take(2)
++      .collect::<Vec<_>>();
++   halves.sort_unstable_by_key(|&(.., at)| at);
++   let &[(_, frame, local), (_, same, upper)] = &halves[..] else {
++      return None;
++   };
++   if frame != same || upper != local + ELEMENT / 2 {
++      return None;
++   }
++   let (stored, value) = code[..named]
++      .iter()
++      .enumerate()
++      .rev()
++      .find_map(|(at, insn)| {
++         (moves_vector(insn)
++            && insn.op0_kind() == OpKind::Memory
++            && insn.memory_base() == frame
++            && insn.memory_displacement64() as usize == local)
++            .then(|| (at, insn.op1_register()))
++      })?;
++   let (loaded, base, field) = code[..stored]
++      .iter()
++      .enumerate()
++      .rev()
++      .find_map(|(at, insn)| {
++         let (into, base, field) = vector_load(insn)?;
++         (into == value).then_some((at, base, field))
++      })?;
++   (holds_second(&code[..loaded], base, frame)
++      && field.is_multiple_of(8)
++      && field + ELEMENT <= BODY)
++      .then_some(field)
++}
++
++fn holds_second(before: &[Instruction], reg: Register, frame: Register) -> bool {
++   const SECOND: Register = Register::RDX;
++   let written = before.iter().rev().find(|insn| {
++      insn.op0_kind() == OpKind::Register
++         && insn.op0_register().full_register() == reg
++         && !matches!(
++            insn.mnemonic(),
++            Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push
++         )
++   });
++   let Some(written) = written else {
++      return reg == SECOND;
++   };
++   if written.mnemonic() != Mnemonic::Mov {
++      return false;
++   }
++   if written.op1_kind() == OpKind::Register {
++      return written.op1_register() == SECOND;
++   }
++   written.op1_kind() == OpKind::Memory
++      && written.memory_base() == frame
++      && before
++         .iter()
++         .find(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Memory
++               && insn.memory_base() == frame
++               && insn.memory_displacement64() == written.memory_displacement64()
++         })
++         .is_some_and(|insn| insn.op1_register() == SECOND)
++}
++
++fn attended(ix: &Index<'_>) -> Found<usize> {
++   let mut found = BTreeSet::new();
++   for marker in ix.literal(MARKS_READ).iter() {
++      let callers = callers(ix, marker);
++      let mut asked = callers
++         .iter()
++         .map(|caller| caller.calls().into_iter().collect::<BTreeSet<_>>());
++      let Some(first) = asked.next() else { continue };
++      let shared = asked.fold(first, |shared, other| &shared & &other);
++      found.extend(
++         shared
++            .into_iter()
++            .filter(|&callee| asks_for_attention(ix, callee)),
++      );
++   }
++   one(
++      "question whether a chat is looked at",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++fn asks_for_attention(ix: &Index<'_>, func: usize) -> bool {
++   let (Ok(func), Some(pane)) = (ix.func(func), ix.isa.arg(0)) else {
++      return false;
++   };
++   if func.size() >= QUESTION {
++      return false;
++   }
++   let flags = func
++      .head(QUESTION_HEAD)
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::CmpMem {
++               base,
++               offset,
++               size: 1,
++               value,
++            } if base == pane => Some((offset, value)),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   flags
++      .iter()
++      .any(|&(covered, value)| value == 0 && flags.contains(&(covered - 1, 1)))
++}
+diff --git a/crates/sigs/src/locate/menu.rs b/crates/sigs/src/locate/menu.rs
+index 8378e5648..ddfe1b653 100644
+--- a/crates/sigs/src/locate/menu.rs
++++ b/crates/sigs/src/locate/menu.rs
+@@ -1339,6 +1339,7 @@ pub struct ItemStyle {
+    /// The color byte, [`ITEM_DANGER`] for red.
+    pub color:     Option<usize>,
+    pub submenu:   Option<ItemSubmenu>,
++   pub check:     Option<usize>,
+ }
+ 
+ /// How an [`ItemMenu`] row opens a submenu.
+@@ -2077,6 +2078,9 @@ fn item_style(
+       _ => (icon, None),
+    };
+    let color = only(color, "the server menu item color").ok();
++   let check = CHECK_ROWS
++      .into_iter()
++      .find_map(|id| item_check(ix, item_new(ix, steps, id).ok()?, new, size));
+    let overlaps = |at| {
+       [icon, lead]
+          .into_iter()
+@@ -2091,9 +2095,53 @@ fn item_style(
+       lead: lead.filter(|_| apart),
+       color: color.filter(|&at| !overlaps(at) && submenu.is_none_or(|s| s.flag != at)),
+       submenu: submenu.filter(|s| !overlaps(s.flag) && color != Some(s.flag)),
++      check: check.filter(|&at| {
++         [at, at + 1].into_iter().all(|at| {
++            !overlaps(at) && color != Some(at) && submenu.is_none_or(|s| s.flag != at)
++         })
++      }),
+    })
+ }
+ 
++#[cfg(desktop_locators)]
++const CHECK_ROWS: [&[u8]; 2] = [b"show-all-channels", b"hide-muted-channels"];
++
++#[cfg(desktop_locators)]
++fn item_check(ix: &Index<'_>, checked: usize, new: usize, size: usize) -> Option<usize> {
++   let func = ix.func(checked).ok()?;
++   if checked == new || !func.calls().contains(&new) {
++      return None;
++   }
++   let steps = func.flat_steps();
++   let found = steps
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::Store {
++               value: Value::Imm(1),
++               base,
++               offset,
++               size: 1,
++            } => Some((base, offset)),
++            _ => None,
++         }
++      })
++      .filter(|&(on, at)| {
++         steps.iter().any(|step| {
++            matches!(step.op, Op::Store {
++               value: Value::Reg(_),
++               base,
++               offset,
++               size: 1,
++            } if base == on && offset == at + 1)
++         })
++      })
++      .filter_map(|(_, at)| usize::try_from(at).ok())
++      .filter(|&at| at >= 8 && at + 2 <= size)
++      .collect::<Vec<_>>();
++   only(found, "the server menu checkbox").ok()
++}
++
+ #[cfg(desktop_locators)]
+ fn icon_pair(ix: &Index<'_>, new: usize, id: u64, size: usize) -> Option<(usize, usize)> {
+    use iced_x86::{
+diff --git a/crates/sigs/src/locate/voice_join.rs b/crates/sigs/src/locate/voice_join.rs
+index 94b680bb2..6120516d0 100644
+--- a/crates/sigs/src/locate/voice_join.rs
++++ b/crates/sigs/src/locate/voice_join.rs
+@@ -163,12 +163,7 @@ fn gates(ix: &Index<'_>, joins: &[usize], labelled: &HashSet<usize>) -> Vec<usiz
+ }
+ 
+ fn picks(ix: &Index<'_>) -> Vec<(usize, usize)> {
+-   let ways = ix
+-      .source(NAVIGATION)
+-      .iter()
+-      .filter_map(|opener| ways_in(ix, opener))
+-      .collect::<Vec<_>>();
+-   let [(row, elsewhere)] = ways[..] else {
++   let [(_, row, elsewhere)] = ways_to_open(ix)[..] else {
+       return Vec::new();
+    };
+    let new_list = ix.source(NEW_LIST);
+@@ -189,6 +184,13 @@ fn picks(ix: &Index<'_>) -> Vec<(usize, usize)> {
+       .collect()
+ }
+ 
++pub(super) fn ways_to_open<'ix>(ix: &'ix Index<'ix>) -> Vec<(Func<'ix>, Func<'ix>, Func<'ix>)> {
++   ix.source(NAVIGATION)
++      .iter()
++      .filter_map(|opener| ways_in(ix, opener).map(|(row, elsewhere)| (*opener, row, elsewhere)))
++      .collect()
++}
++
+ fn ways_in<'ix>(ix: &'ix Index<'ix>, opener: &Func<'ix>) -> Option<(Func<'ix>, Func<'ix>)> {
+    let callers = opener.callers().iter().copied().collect::<Vec<_>>();
+    let mut ways = match callers[..] {
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index cdb879a17..48e3640e7 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1139,6 +1139,10 @@ pub static KEPT_PLACE: Locator<locate::kept_place::KeptPlace> =
+    Locator::new("kept_place::kept_place", |ix| {
+       locate::kept_place::kept_place(ix)
+    });
++pub static HIDDEN_CHANNELS: Locator<locate::hidden_channels::HiddenChannels> =
++   Locator::new("hidden_channels::hidden_channels", |ix| {
++      locate::hidden_channels::hidden_channels(ix, &GPUI_LAYOUTS.get(ix)?.div)
++   });
+ pub static ONBOARDING_WAITS: Locator<[locate::CodePatch; 2]> =
+    Locator::new("onboarding::waits", |ix| locate::onboarding::waits(ix));
+ pub static STATUS_DOTS: Locator<Vec<locate::CodePatch>> =
+@@ -1261,6 +1265,8 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &KEPT_PLACE,
+    #[cfg(windows)]
++   &HIDDEN_CHANNELS,
++   #[cfg(windows)]
+    &MESSAGE_DRAW,
+    #[cfg(windows)]
+    &EMBED_CARD,
