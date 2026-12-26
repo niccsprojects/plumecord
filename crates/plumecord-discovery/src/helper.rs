@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use semver::Version;
 
-use crate::compat::{LaunchKind, Status, UpdateOutcome};
+use crate::compat::{LaunchKind, Quarantine, Status};
 
 pub const ACT_WINDOW: Duration = Duration::from_secs(20);
 pub const SIGN_IN_WINDOW: Duration = Duration::from_mins(1);
@@ -27,6 +27,7 @@ pub struct Start<'a> {
     pub existing: bool,
     pub signing_in: bool,
     pub untouched: bool,
+    pub quarantine: Quarantine,
     pub age: Duration,
     pub build: &'a Version,
 }
@@ -36,6 +37,7 @@ pub enum Response {
     Ignore,
     Restart,
     Offer,
+    TryAgain,
     Yield,
 }
 
@@ -84,14 +86,26 @@ pub fn decide(
     {
         return Response::Yield;
     }
-    if start.by_launcher || start.plumecord_running || start.moved_off || backoff.stopped(now) {
+    if start.plumecord_running || start.moved_off || backoff.stopped(now) {
+        return Response::Ignore;
+    }
+    match start.quarantine {
+        Quarantine::Unanswered if always || start.by_launcher || !start.existing => {
+            return Response::TryAgain;
+        }
+        Quarantine::Unanswered | Quarantine::Declined => return Response::Ignore,
+        Quarantine::None => {}
+    }
+    if start.by_launcher {
         return Response::Ignore;
     }
     let started_clean = |last: &Status| {
         let clean = match last.launch {
             LaunchKind::Unsupported => !start.listed,
-            LaunchKind::Quarantined => last.update != UpdateOutcome::Updated,
-            LaunchKind::BootGuard | LaunchKind::Inject | LaunchKind::Asked => false,
+            LaunchKind::Quarantined
+            | LaunchKind::BootGuard
+            | LaunchKind::Inject
+            | LaunchKind::Asked => false,
         };
         clean && last.discord == *start.build
     };
@@ -164,6 +178,7 @@ pub fn first_offer(home: &Path, pid: u32, created: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compat::UpdateOutcome;
 
     #[test]
     fn a_discord_in_use_is_asked_about_and_one_that_keeps_ending_is_left_open() {
@@ -178,6 +193,7 @@ mod tests {
             existing: false,
             signing_in: false,
             untouched: false,
+            quarantine: Quarantine::None,
             age: Duration::from_secs(2),
             build: &build,
         };
@@ -201,7 +217,21 @@ mod tests {
         assert_eq!(see(&in_use, LaunchKind::Inject, 0), Response::Offer);
         assert_eq!(see(&start, LaunchKind::Inject, 10), Response::Restart);
         assert_eq!(see(&start, LaunchKind::BootGuard, 20), Response::Restart);
-        assert_eq!(see(&start, LaunchKind::Quarantined, 30), Response::Ignore);
+        let twice = Start {
+            by_launcher: true,
+            quarantine: Quarantine::Unanswered,
+            ..start
+        };
+        assert_eq!(see(&twice, LaunchKind::Quarantined, 30), Response::TryAgain);
+        let declined = Start {
+            by_launcher: false,
+            quarantine: Quarantine::Declined,
+            ..start
+        };
+        assert_eq!(
+            see(&declined, LaunchKind::Quarantined, 30),
+            Response::Ignore
+        );
         assert_eq!(see(&start, LaunchKind::Inject, 40), Response::Offer);
         let beside = Start {
             plain_in_use: true,

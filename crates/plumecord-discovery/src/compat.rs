@@ -9,6 +9,7 @@ use crate::boot::{LastStart, Stage};
 use crate::{DiscordChannel, PhoenixInstall, write_atomic};
 
 pub const STRIKES_TO_QUARANTINE: u32 = 2;
+pub const TRY_AGAIN: &str = "Discord closed twice right after it started with Plumecord, so it's open without it now. Try Plumecord again? Discord restarts, and a call you are in ends.";
 pub const PROBE_UNFINISHED: &str = "probe did not finish";
 pub const UPDATES_BY_SETUP: &str = "New versions come as a setup file for now";
 pub const UPDATE_CHECK_FAILED: &str = "The update check did not finish";
@@ -61,6 +62,13 @@ pub enum Reason {
 pub enum Launch {
     Inject,
     Clean { reason: Reason, notify: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quarantine {
+    None,
+    Unanswered,
+    Declined,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +170,33 @@ impl CompatCache {
             entry.strikes = 0;
             entry.quarantined = false;
             entry.notified = false;
+        }
+    }
+
+    #[must_use]
+    pub fn quarantine(&self, channel: DiscordChannel, stamp: &BuildStamp) -> Quarantine {
+        match self
+            .entry(channel)
+            .filter(|entry| entry.quarantined && entry.stamp == *stamp)
+        {
+            None => Quarantine::None,
+            Some(entry) if entry.notified => Quarantine::Declined,
+            Some(_) => Quarantine::Unanswered,
+        }
+    }
+
+    pub fn answer(&mut self, channel: DiscordChannel, again: bool) {
+        let Some(entry) = self
+            .slot(channel)
+            .as_mut()
+            .filter(|entry| entry.quarantined)
+        else {
+            return;
+        };
+        entry.quarantined = !again;
+        entry.notified = !again;
+        if again {
+            entry.strikes = STRIKES_TO_QUARANTINE - 1;
         }
     }
 
@@ -324,7 +359,7 @@ pub fn decide(
         }
     };
     let notify = !entry.notified;
-    entry.notified = true;
+    entry.notified |= reason != Reason::Quarantined;
     Launch::Clean { reason, notify }
 }
 
@@ -344,13 +379,10 @@ pub fn notice(reason: Reason, version: &Version, supported: &[Version]) -> Strin
         Reason::Unfinished => format!(
             "Plumecord could not finish checking Discord {version}, so Discord starts without Plumecord this time. Start Discord again and Plumecord checks it once more."
         ),
-        Reason::Quarantined => format!(
-            "Discord {version} did not start cleanly with Plumecord twice. Discord starts without Plumecord until either one updates. To try it again now, run the Plumecord setup again."
-        ),
         Reason::BootGuard => format!(
             "Discord {version} did not finish its last start, so it runs without Plumecord this time. To use Plumecord again, close Discord and open it again."
         ),
-        Reason::Asked => String::new(),
+        Reason::Quarantined | Reason::Asked => String::new(),
     }
 }
 

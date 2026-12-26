@@ -68,6 +68,10 @@ One line after [Conventional Commits](https://www.conventionalcommits.org), at m
 fix(launcher): handle a missing Discord install
 ```
 
+## Versions
+
+New features raise the middle number, like 0.1.0 to 0.2.0. A version that only has fixes or adds a new Discord version raises the last one, like 0.1.0 to 0.1.1. 1.0.0 comes when the maintainer thinks Plumecord is ready for it.
+
 ## Licence
 
 Your work is licensed under GPL-3.0-or-later, or under EUPL-1.2 for patches to Sunbird.

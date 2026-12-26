@@ -111,6 +111,16 @@ pub fn written(
     format!("{:#}", Value::Object(top)).into_bytes()
 }
 
+#[must_use]
+pub fn starts_with(choices: &[u8], module: &str, toggle: &str) -> bool {
+    let top = top(choices);
+    let listed = |list: &str| names(top.get(list)).contains(module);
+    let on = top
+        .get("settings")
+        .and_then(|settings| settings.get(module)?.get(toggle)?.as_bool());
+    listed("enabled") && !listed("disabled") && on == Some(true)
+}
+
 fn names(value: Option<&Value>) -> BTreeSet<String> {
     value
         .and_then(Value::as_array)

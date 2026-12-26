@@ -1,0 +1,1774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:48:00 +0100
+Subject: [PATCH 131/136] Keep several setups and switch between them
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                    |   1 +
+ crates/loader/src/lib.rs                      |   1 +
+ crates/runtime-desktop/src/gpui.rs            |   2 +
+ crates/runtime-desktop/src/gpui/configs.rs    | 358 +++++++
+ crates/runtime-desktop/src/gpui/page.rs       |   7 +
+ .../runtime-desktop/src/gpui/plugin_page.rs   |   1 +
+ .../runtime-desktop/src/gpui/settings_file.rs | 938 +++++++++++++-----
+ crates/runtime-desktop/src/gpui/themes.rs     |   8 +-
+ .../runtime-desktop/src/gpui/themes/work.rs   |  38 +-
+ crates/runtime-desktop/src/lib.rs             |   1 +
+ 10 files changed, 1114 insertions(+), 241 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/gpui/configs.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 08496c4f2..66c3459dc 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1442,6 +1442,7 @@ dependencies = [
+  "image-webp",
+  "phoenix-themes",
+  "png",
++ "serde",
+  "serde_json",
+  "sha2 0.11.3",
+  "thiserror",
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index b5caa2914..1c078e155 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -469,6 +469,7 @@ mod windows {
+       "databases",
+       "import.json",
+       "import-backups",
++      "configs",
+       "feature-search.json",
+       "launcher.conf",
+    ];
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 328e49adb..9b5a0711b 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -44,6 +44,7 @@ use phoenix_sigs::{
+ };
+ 
+ mod chrome;
++mod configs;
+ mod emoji_field;
+ pub(crate) mod find_feature;
+ mod general;
+@@ -647,6 +648,7 @@ struct UiState {
+ enum Open {
+    Toggle { module: String, toggle: String },
+    Plugin(String),
++   Configs,
+ }
+ 
+ /// The release this build belongs to. `update::VERSION` is the build stamp,
+diff --git a/crates/runtime-desktop/src/gpui/configs.rs b/crates/runtime-desktop/src/gpui/configs.rs
+new file mode 100644
+index 000000000..2cfef6ceb
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/configs.rs
+@@ -0,0 +1,358 @@
++use std::{
++   path::Path,
++   sync::{
++      Arc,
++      Mutex,
++      PoisonError,
++   },
++};
++
++use plumecord_import::{
++   Config,
++   FileError,
++   Held,
++   list,
++   place,
++};
++use plumecord_themes::store::name_of;
++
++use super::{
++   Action,
++   BtnSize,
++   BtnVariant,
++   Builder,
++   ROW_TEXT_PX,
++   RawDiv,
++   modules::{
++      self,
++      shrink,
++   },
++   plugin_page::{
++      above,
++      muted,
++   },
++   settings_file::{
++      self,
++      off_page,
++   },
++   themes,
++};
++use crate::modal::{
++   self,
++   ModalButton,
++   ModalSection,
++   PageModalSpec,
++};
++
++const FLEX_WRAP: u8 = 1;
++const ABOUT: &str = "Keep several setups and switch between them. What you change is saved in the \
++                     one in use. Logins, keys, plugins you added and lists of people and chats \
++                     are the same in all of them.";
++const NONE_YET: &str = "No configs yet. Make one from what is on now, or add a file from a friend.";
++
++struct Shown {
++   rows:  Vec<Row>,
++   theme: Option<String>,
++}
++
++#[derive(Clone)]
++struct Row {
++   id:     String,
++   name:   String,
++   text:   String,
++   works:  bool,
++   in_use: bool,
++}
++
++static SHOWN: Mutex<Option<Arc<Shown>>> = Mutex::new(None);
++static MORE: Mutex<Option<String>> = Mutex::new(None);
++static NAMING: Mutex<(u64, String)> = Mutex::new((0, String::new()));
++
++pub(super) fn changed() {
++   *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = None;
++}
++
++fn shown() -> Arc<Shown> {
++   let mut kept = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
++   Arc::clone(kept.get_or_insert_with(|| Arc::new(settings_file::home().map_or_else(empty, read))))
++}
++
++const fn empty() -> Shown {
++   Shown {
++      rows:  Vec::new(),
++      theme: None,
++   }
++}
++
++fn read(home: &Path) -> Shown {
++   let in_use = place(home).unwrap_or_default().in_use;
++   Shown {
++      rows:  list(home)
++         .into_iter()
++         .map(|held| row_of(held, in_use.as_deref()))
++         .collect(),
++      theme: themes::theme_name(),
++   }
++}
++
++fn row_of(held: Held, in_use: Option<&str>) -> Row {
++   let text = match &held.config {
++      Ok(config) => {
++         let theme = config
++            .saved
++            .turns_on(settings_file::SHOWS_THEMES)
++            .then(|| config.saved.themes.chosen.as_deref().and_then(name_of))
++            .flatten();
++         let known = config
++            .saved
++            .features
++            .iter()
++            .filter(|(id, on)| **on && modules::module_of(id).is_some())
++            .count();
++         let text = line(known, theme.as_deref());
++         if from_a_file(config) {
++            format!("{text}, from a file")
++         } else {
++            text
++         }
++      },
++      Err(FileError::Newer) => "Made by a newer Plumecord. Update Plumecord to use it".to_owned(),
++      Err(_) => "This config can't be read".to_owned(),
++   };
++   Row {
++      in_use: in_use == Some(held.id.as_str()),
++      works: held.config.is_ok(),
++      id: held.id,
++      name: held.name,
++      text,
++   }
++}
++
++const fn from_a_file(config: &Config) -> bool {
++   config.worn.is_none()
++}
++
++fn line(on: usize, theme: Option<&str>) -> String {
++   let features = if on == 1 { "feature" } else { "features" };
++   match theme {
++      Some(theme) => format!("{on} {features} on, theme {theme}"),
++      None => format!("{on} {features} on, no theme"),
++   }
++}
++
++pub(super) fn about() -> String {
++   let what = "Keep several setups, switch between them or share one as a file";
++   match shown().rows.iter().find(|row| row.in_use) {
++      Some(row) => format!("{} is in use. {what}", row.name),
++      None => what.to_owned(),
++   }
++}
++
++pub(super) fn render(b: &Builder) -> RawDiv {
++   let shown = shown();
++   let mut body = b.v_stack(0.0);
++   if let Some(back) = b.back("General", Action::CloseSettings) {
++      body = b.push_div(body, back);
++   }
++   if let Some(mut title) = b.page_title("Configs") {
++      above(b, &mut title, 4.0);
++      body = b.push_div(body, title);
++   }
++   body = muted(b, body, ABOUT, ROW_TEXT_PX, 6.0);
++   let mut top = buttons(b, [
++      (
++         "plumecord-config-new".to_owned(),
++         "New from What's On Now",
++         BtnVariant::Primary,
++         Action::Press(Arc::new(|| {
++            ask_name("New config", "", "Create", settings_file::create);
++         })),
++      ),
++      (
++         "plumecord-config-file".to_owned(),
++         "Add File",
++         BtnVariant::Secondary,
++         press(settings_file::add_file),
++      ),
++   ]);
++   above(b, &mut top, 14.0);
++   body = b.push_div(body, top);
++   body = rule(b, body);
++   if shown.rows.is_empty() {
++      body = muted(b, body, NONE_YET, ROW_TEXT_PX, 12.0);
++   }
++   let more = MORE.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   let now = line(
++      modules::on(&modules::loaded().snapshot()),
++      shown
++         .theme
++         .as_deref()
++         .filter(|_| modules::enabled("look-feel", settings_file::SHOWS_THEMES)),
++   );
++   let rows = shown
++      .rows
++      .iter()
++      .map(|row| draw(b, row, &now, more.as_ref() == Some(&row.id)));
++   body = b.push_div(body, b.plain_rows(rows));
++   if let Some(back) = settings_file::back_row(b) {
++      body = rule(b, body);
++      body = b.push_div(body, b.plain_rows([back]));
++   }
++   body
++}
++
++fn rule(b: &Builder, body: RawDiv) -> RawDiv {
++   let mut line = b.push_div(b.v_stack(0.0), b.divider());
++   above(b, &mut line, 20.0);
++   b.push_div(body, line)
++}
++
++fn press(run: impl Fn() + Clone + Send + Sync + 'static) -> Action {
++   Action::Press(Arc::new(move || off_page(run.clone())))
++}
++
++fn buttons<const N: usize>(
++   b: &Builder,
++   buttons: [(String, &str, BtnVariant, Action); N],
++) -> RawDiv {
++   let mut row = b.h_row(8.0, false);
++   b.style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
++   buttons
++      .into_iter()
++      .fold(row, |row, (id, label, variant, action)| {
++         b.push_button(row, &id, label, variant, BtnSize::Medium, action)
++      })
++}
++
++fn draw(b: &Builder, row: &Row, now: &str, more: bool) -> RawDiv {
++   let mut text = b.v_stack(4.0);
++   if let Some(title) = b.row_title(&row.name) {
++      let mut head = b.push_div(b.h_row(8.0, false), shrink(b, title));
++      if let Some(tag) = row.in_use.then(|| b.tag("In use")).flatten() {
++         head = b.push_div(head, tag);
++      }
++      text = b.push_div(text, head);
++   }
++   let about = if row.in_use && row.works {
++      now
++   } else {
++      &row.text
++   };
++   text = muted(b, text, about, ROW_TEXT_PX, 0.0);
++   let mut control = b.h_row(8.0, false);
++   if row.works && !row.in_use {
++      let id = row.id.clone();
++      control = b.push_button(
++         control,
++         &format!("plumecord-config-switch-{}", row.id),
++         "Switch",
++         BtnVariant::Secondary,
++         BtnSize::Medium,
++         press(move || settings_file::ask_to_switch(&id)),
++      );
++   }
++   let id = row.id.clone();
++   control = b.push_button(
++      control,
++      &format!("plumecord-config-more-{}", row.id),
++      if more { "Less" } else { "More" },
++      BtnVariant::Secondary,
++      BtnSize::Medium,
++      Action::Press(Arc::new(move || {
++         *MORE.lock().unwrap_or_else(PoisonError::into_inner) = (!more).then(|| id.clone());
++         crate::settings::redraw();
++      })),
++   );
++   let line = b.setting_row(text, control);
++   if !more {
++      return line;
++   }
++   b.push_div(b.push_div(b.v_stack(12.0), line), actions(b, row))
++}
++
++fn actions(b: &Builder, row: &Row) -> RawDiv {
++   let id = |what: &str| format!("plumecord-config-{what}-{}", row.id);
++   let own = || (row.id.clone(), row.name.clone());
++   let (gone, name) = own();
++   let in_use = row.in_use;
++   let delete = (
++      id("delete"),
++      "Delete",
++      BtnVariant::Critical,
++      press(move || settings_file::remove(&gone, &name, in_use)),
++   );
++   if !row.works {
++      return buttons(b, [delete]);
++   }
++   let (called, name) = own();
++   let (copied, exported) = (row.id.clone(), row.id.clone());
++   buttons(b, [
++      (
++         id("rename"),
++         "Rename",
++         BtnVariant::Secondary,
++         Action::Press(Arc::new(move || {
++            let id = called.clone();
++            ask_name("Rename config", &name, "Save", move |name| {
++               settings_file::call(&id, name);
++            });
++         })),
++      ),
++      (
++         id("copy"),
++         "Copy",
++         BtnVariant::Secondary,
++         press(move || settings_file::copy(&copied)),
++      ),
++      (
++         id("export"),
++         "Export",
++         BtnVariant::Secondary,
++         press(move || settings_file::export(&exported)),
++      ),
++      delete,
++   ])
++}
++
++fn ask_name(
++   title: &str,
++   name: &str,
++   save: &str,
++   run: impl Fn(&str) + Clone + Send + Sync + 'static,
++) {
++   let naming = || NAMING.lock().unwrap_or_else(PoisonError::into_inner);
++   name.clone_into(&mut naming().1);
++   let id = modal::open_page(PageModalSpec {
++      title:    title.to_owned(),
++      frames:   Vec::new(),
++      sections: vec![
++         ModalSection::Field {
++            id:          "plumecord-config-name".to_owned(),
++            label:       "Name".to_owned(),
++            description: Some("Up to 60 characters".to_owned()),
++            initial:     name.to_owned(),
++            multiline:   false,
++            keep_text:   false,
++            on_change:   Arc::new(move |text| naming().1 = text),
++         },
++         ModalSection::Footer(vec![ModalButton {
++            label:    save.to_owned(),
++            icon:     None,
++            size:     None,
++            danger:   false,
++            primary:  true,
++            on_press: Arc::new(move || {
++               let (page, name) = naming().clone();
++               if name.trim().is_empty() {
++                  phoenix_ui_desktop::toast("Type a name first");
++                  return;
++               }
++               modal::close_page(page);
++               let run = run.clone();
++               off_page(move || run(&name));
++            }),
++         }]),
++      ],
++   });
++   naming().0 = id;
++}
+diff --git a/crates/runtime-desktop/src/gpui/page.rs b/crates/runtime-desktop/src/gpui/page.rs
+index 8fd1e4059..890e2ca55 100644
+--- a/crates/runtime-desktop/src/gpui/page.rs
++++ b/crates/runtime-desktop/src/gpui/page.rs
+@@ -7,12 +7,14 @@ use super::{
+    BtnSize,
+    BtnVariant,
+    Builder,
++   Open,
+    RawAnyElement,
+    RawDiv,
+    Tab,
+    UiState,
+    W_FULL,
+    chrome,
++   configs,
+    general,
+    modules,
+    plugin_page,
+@@ -50,6 +52,11 @@ pub(super) fn render(
+       column = b.push_div(column, b.divider());
+    }
+ 
++   if matches!(ui.open, Some(Open::Configs)) {
++      page_out(b, b.push_div(column, configs::render(b)), sret);
++      return;
++   }
++
+    let page = ui.open.as_ref().and_then(|open| {
+       let from = ui.module.is_none().then(|| ui.tab.title());
+       plugin_page::render(b, &modules::loaded(), open, from, window, app)
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index aa438775d..f0264a24a 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -154,6 +154,7 @@ pub(super) fn render(
+    let page = match open {
+       Open::Toggle { module, toggle } => toggle_page(loaded, module, toggle)?,
+       Open::Plugin(name) => plugin_page(loaded, name)?,
++      Open::Configs => return None,
+    };
+    let mut body = b.v_stack(0.0);
+    if let Some(back) = b.back(from.unwrap_or(&page.back), Action::CloseSettings) {
+diff --git a/crates/runtime-desktop/src/gpui/settings_file.rs b/crates/runtime-desktop/src/gpui/settings_file.rs
+index d19f85722..1344ca867 100644
+--- a/crates/runtime-desktop/src/gpui/settings_file.rs
++++ b/crates/runtime-desktop/src/gpui/settings_file.rs
+@@ -33,20 +33,29 @@ use phoenix_ui_desktop::Pick;
+ use plumecord_import::{
+    Backup,
+    Before,
+-   FILE_NAME,
++   Config,
+    LISTS,
+-   LeftOut,
+    Loading,
+    MAX_FILE,
++   NOTICED,
+    Noted,
++   Place,
+    Saved,
+    Target,
+    Themes,
++   add,
++   delete,
++   free_name,
++   list,
+    newest,
+    note,
++   place,
++   put,
++   rename,
+    restore_from,
++   set_place,
+    snapshot,
+-   undo,
++   stored,
+    write_atomic,
+ };
+ use plumecord_manifest::ToggleId;
+@@ -55,13 +64,20 @@ use plumecord_settings_ui::model::{
+    all_off,
+    third_party,
+ };
+-use plumecord_themes::store::Carried;
++use plumecord_themes::store::{
++   Carried,
++   StoreError,
++   Worn,
++   name_of,
++};
+ use serde_json::Value;
+ 
+ use super::{
+    Action,
+    Builder,
++   Open,
+    RawDiv,
++   configs,
+    find_feature,
+    modules,
+    themes,
+@@ -77,6 +93,7 @@ use crate::{
+    vencord_import::{
+       NOT_RESTORED,
+       frozen,
++      note_next_start,
+       option,
+       specs,
+    },
+@@ -84,22 +101,28 @@ use crate::{
+ 
+ const WAIT: Duration = Duration::from_secs(600);
+ const PICK: Pick = Pick {
+-   title:      "Load Settings from a File",
+-   label:      "Plumecord settings",
++   title:      "Add a Config from a File",
++   label:      "Plumecord config",
+    extensions: &["json"],
+ };
+-const SHOWS_THEMES: &str = "DesktopThemes";
+-const SAVE: &str = "Save to a file";
+-const LOAD: &str = "Load from a file";
++pub(super) const SHOWS_THEMES: &str = "DesktopThemes";
++const AFTER_A_RESTART: [&str; 1] = ["NoRPC"];
++const TITLE: &str = "Configs";
++const FIRST: &str = "My setup";
+ const NOT_READ: &str = "The settings could not be read, so nothing was changed.";
+ const NOT_CHANGED: &str = "The change could not be saved. Everything is as it was.";
++const THEME_NOT_SAVED: &str =
++   "The theme can't be saved right now, so nothing was changed. Try again in a moment.";
++const NOT_KEPT: &str = "Couldn't save the config";
+ const IN_SAFE_MODE: &str = "Restart Discord normally first, features are off in safe mode";
+-const FILE_CHANGES: &str = "Only load a file from yourself or somebody you trust, it can change what \
+-                            you send. This is what changes. Your settings are saved first, so Go Back under \
+-                            General can bring them back. Logins, keys and plugins you added are \
+-                            never in a file, and neither are GIF names, favorite files, hidden \
+-                            chats, ignored calls or lists of user and chat IDs, because they \
+-                            point to people and chats. All of these stay as they are.";
++const FROM_A_FILE: &str =
++   "Only use a file from yourself or somebody you trust, it can change what you send.";
++const SAVED_FIRST: &str = "Your settings are saved first, so Go Back can bring them back.";
++const RESTARTS: &str = "Discord restarts, which ends a call.";
++const STAYS_OPEN: &str = "Discord doesn't have to restart for this.";
++const EXPORTED: &str = "Features, settings, keywords, your own commands and themes go into the \
++                        file. No logins, keys, messages, folders of this PC, plugins you added or \
++                        lists of people and chats. Wallpapers stay out too.";
+ 
+ static BUSY: AtomicBool = AtomicBool::new(false);
+ static PAGE: AtomicU64 = AtomicU64::new(0);
+@@ -107,6 +130,29 @@ static NEWEST: Mutex<Option<Option<(Before, u64)>>> = Mutex::new(None);
+ 
+ pub fn backups_changed() {
+    *NEWEST.lock().unwrap_or_else(PoisonError::into_inner) = None;
++   configs::changed();
++}
++
++pub fn recover(home: &Path) {
++   let wear = |worn: &Worn| {
++      if let Err(err) = themes::wear_at(home, worn) {
++         log::warn!("configs: the theme from before is not back, {err}");
++      }
++   };
++   match plumecord_import::recover(home, wear) {
++      Ok(false) => {},
++      Ok(true) => log::info!("configs: a switch was cut off, the settings from before are back"),
++      Err(err) => {
++         log::error!(
++            "configs: a switch was cut off and not undone, {}",
++            err.kind()
++         );
++      },
++   }
++}
++
++pub(super) fn home() -> Option<&'static Path> {
++   phoenix_runtime::state().map(|state| state.home.as_path())
+ }
+ 
+ fn last_change() -> Option<(Before, u64)> {
+@@ -114,7 +160,7 @@ fn last_change() -> Option<(Before, u64)> {
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+       .get_or_insert_with(|| {
+-         let backup = newest(&phoenix_runtime::state()?.home)?;
++         let backup = newest(home()?)?;
+          Some((backup.noted.before, backup.taken))
+       })
+ }
+@@ -134,38 +180,37 @@ fn when_here(taken: u64) -> String {
+    when(taken, crate::markup::now(), &crate::markup::clock())
+ }
+ 
+-pub(super) fn rows(b: &Builder) -> Vec<RawDiv> {
+-   let press = |run: fn()| Action::Press(Arc::new(move || off_page(run)));
+-   let mut rows = vec![
+-      b.action_setting(
+-         "plumecord-save-settings",
+-         SAVE,
+-         "Features, settings, keywords, your own commands and themes. No logins, keys or lists of \
+-          people and chats",
+-         "Save",
+-         press(save),
+-      ),
+-      b.action_setting(
+-         "plumecord-load-settings",
+-         LOAD,
+-         "To bring your settings to another PC. Shows what changes before anything happens",
+-         "Load",
+-         press(load),
++fn press(run: fn()) -> Action {
++   Action::Press(Arc::new(move || off_page(run)))
++}
++
++pub(super) fn back_row(b: &Builder) -> Option<RawDiv> {
++   let (before, taken) = last_change()?;
++   Some(b.action_setting(
++      "plumecord-go-back",
++      "Go back",
++      &format!(
++         "Your settings as they were before {}, {}. Restarts Discord",
++         before.name(),
++         when_here(taken)
+       ),
+-   ];
+-   if let Some((before, taken)) = last_change() {
+-      rows.push(b.action_setting(
+-         "plumecord-go-back",
+-         "Go back",
+-         &format!(
+-            "Your settings as they were before {}, {}. Restarts Discord",
+-            before.name(),
+-            when_here(taken)
+-         ),
+-         "Go Back",
+-         press(go_back),
+-      ));
+-   }
++      "Go Back",
++      press(go_back),
++   ))
++}
++
++pub(super) fn rows(b: &Builder) -> Vec<RawDiv> {
++   let mut rows = vec![b.action_setting(
++      "plumecord-configs",
++      TITLE,
++      &configs::about(),
++      "Open",
++      Action::Press(Arc::new(|| {
++         backups_changed();
++         super::turn_to(|ui| ui.open = Some(Open::Configs));
++      })),
++   )];
++   rows.extend(back_row(b));
+    rows.push(b.action_setting(
+       "plumecord-all-off",
+       "Turn everything off",
+@@ -176,7 +221,7 @@ pub(super) fn rows(b: &Builder) -> Vec<RawDiv> {
+    rows
+ }
+ 
+-fn off_page(run: fn()) {
++pub(super) fn off_page(run: impl FnOnce() + Send + 'static) {
+    if BUSY.swap(true, Ordering::AcqRel) {
+       return;
+    }
+@@ -210,6 +255,10 @@ fn say(title: &str, text: &str) {
+ }
+ 
+ fn not_now() -> bool {
++   if phoenix_runtime::choices_frozen() {
++      phoenix_ui_desktop::toast("Discord is about to restart");
++      return true;
++   }
+    if phoenix_runtime::safe_mode() {
+       phoenix_ui_desktop::toast(IN_SAFE_MODE);
+       return true;
+@@ -227,6 +276,29 @@ fn lists() -> BTreeMap<String, Value> {
+       .collect()
+ }
+ 
++fn is_unset(plugin: &str, key: &str) -> bool {
++   let Some(state) = phoenix_runtime::state() else {
++      return false;
++   };
++   match std::fs::read(state.storage_path(plugin, false)) {
++      Ok(bytes) => {
++         serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes)
++            .is_ok_and(|stored| !stored.contains_key(key))
++      },
++      Err(err) => err.kind() == io::ErrorKind::NotFound,
++   }
++}
++
++fn known_lists() -> BTreeMap<String, Value> {
++   let mut known = lists();
++   for list in LISTS {
++      if !known.contains_key(&list.id()) && is_unset(list.plugin, list.key) {
++         known.insert(list.id(), Value::Array(Vec::new()));
++      }
++   }
++   known
++}
++
+ fn keep_list(id: &str, value: Option<&Value>) -> bool {
+    if lists().get(id) == value {
+       return true;
+@@ -261,53 +333,204 @@ fn now<T>(run: impl FnOnce(&Target<'_>, &[u8]) -> T) -> Option<T> {
+    ))
+ }
+ 
+-fn save() {
+-   if not_now() {
+-      return;
+-   }
++fn current(name: &str) -> io::Result<Config> {
+    let carried = themes::carried();
+    let themes = Themes {
+       own:    carried.own,
+       chosen: carried.chosen,
+    };
+    let version = crate::managed::running().unwrap_or_default();
+-   let Some((saved, left_out)) =
+-      now(|target, current| plumecord_import::save(target, current, &lists(), themes, version))
+-   else {
+-      say(SAVE, NOT_READ);
++   let (mut saved, left_out) = now(|target, current| {
++      plumecord_import::save(target, current, &known_lists(), themes, version)
++   })
++   .ok_or_else(|| io::Error::other("the settings were not read"))?;
++   log::info!("configs: read what is on, {left_out:?} stay out");
++   name.clone_into(&mut saved.name);
++   let worn = themes::worn().map_err(io::Error::other)?;
++   Ok(Config {
++      saved,
++      worn: Some(worn),
++   })
++}
++
++fn hold(id: &str, config: &Config) -> io::Result<()> {
++   let look = config.worn.as_ref().and_then(|worn| worn.look.as_deref());
++   themes::keep_look(id, look).map_err(io::Error::other)
++}
++
++fn add_held(home: &Path, config: &Config) -> io::Result<String> {
++   let id = add(home, config, SystemTime::now())?;
++   hold(&id, config)?;
++   Ok(id)
++}
++
++fn keep_in_use(home: &Path, first: bool) -> io::Result<Option<String>> {
++   if phoenix_runtime::choices_frozen() {
++      return Err(io::Error::other("a restart is on its way"));
++   }
++   let in_use = place(home)?.in_use;
++   if phoenix_runtime::safe_mode() {
++      return Ok(in_use);
++   }
++   let held = in_use.and_then(|id| Some((stored(home, &id).ok()?, id)));
++   let Some((older, id)) = held else {
++      if !first {
++         return Ok(None);
++      }
++      let config = current(&free_name(FIRST, &list(home)))?;
++      if config.saved.on() == 0 {
++         return Ok(None);
++      }
++      return add_held(home, &config).map(Some);
++   };
++   let mut config = current(&older.saved.name)?;
++   if older.worn.is_some() {
++      let state = phoenix_runtime::state().ok_or_else(|| io::Error::other("nothing runs"))?;
++      config.saved = config
++         .saved
++         .over(older.saved, &choices(&state.choices_path())?);
++   }
++   put(home, &id, &config)?;
++   hold(&id, &config)?;
++   Ok(Some(id))
++}
++
++fn done(what: &str, result: io::Result<()>) {
++   if let Err(err) = result {
++      log::warn!("configs: {what} failed, {err}");
++      phoenix_ui_desktop::toast(NOT_KEPT);
++   }
++   backups_changed();
++   crate::settings::redraw();
++}
++
++pub(super) fn create(name: &str) {
++   let Some(home) = home().filter(|_| !not_now()) else {
+       return;
+    };
+-   let path = match phoenix_ui_desktop::save_path(FILE_NAME) {
+-      Ok(Some(path)) => path,
+-      Ok(None) => return,
++   done(
++      "a new config",
++      keep_in_use(home, false).and_then(|_| {
++         let id = add_held(home, &current(&free_name(name, &list(home)))?)?;
++         set_place(home, &Place {
++            in_use: Some(id),
++            moving: None,
++         })
++      }),
++   );
++}
++
++fn fresh(home: &Path, id: &str) -> io::Result<Config> {
++   if place(home)?.in_use.as_deref() == Some(id) {
++      keep_in_use(home, false)?;
++   }
++   stored(home, id)
++}
++
++pub(super) fn copy(id: &str) {
++   let Some(home) = home().filter(|_| !not_now()) else {
++      return;
++   };
++   done(
++      "a copy",
++      fresh(home, id).and_then(|mut config| {
++         config.saved.name = free_name(&config.saved.name, &list(home));
++         add_held(home, &config).map(drop)
++      }),
++   );
++}
++
++pub(super) fn call(id: &str, name: &str) {
++   let Some(home) = home().filter(|_| !not_now()) else {
++      return;
++   };
++   let mut others = list(home);
++   others.retain(|held| held.id != id);
++   done("a rename", rename(home, id, free_name(name, &others)));
++}
++
++pub(super) fn remove(id: &str, name: &str, in_use: bool) {
++   let text = if in_use {
++      "What is on now stays on, only the config is gone."
++   } else {
++      "It can't be brought back."
++   };
++   let picked = modal::ask(
++      format!("Delete {name}?"),
++      Some(ModalSection::Text {
++         title: None,
++         text:  text.to_owned(),
++      }),
++      vec![
++         ChoiceOption {
++            label:  "Delete".to_owned(),
++            danger: true,
++         },
++         option("Cancel"),
++      ],
++      WAIT,
++   );
++   if let Some(home) = home().filter(|_| picked == 0) {
++      done(
++         "deleting",
++         delete(home, id).and_then(|()| themes::keep_look(id, None).map_err(io::Error::other)),
++      );
++   }
++}
++
++pub(super) fn export(id: &str) {
++   let Some(home) = home().filter(|_| !not_now()) else {
++      return;
++   };
++   let config = match fresh(home, id) {
++      Ok(config) => config,
+       Err(err) => {
+-         log::warn!("settings file: no place to save it, {err}");
+-         phoenix_ui_desktop::toast("Couldn't ask where to save the file");
++         log::warn!("configs: not exported, {err}");
++         phoenix_ui_desktop::toast("Couldn't read the config");
+          return;
+       },
+    };
+-   match write_atomic(&path, &saved.json()) {
+-      Ok(()) => {
+-         log::info!("settings file: saved, {left_out:?}");
+-         phoenix_ui_desktop::toast(&saved_text(left_out));
++   let picked = modal::ask(
++      format!("Export {}?", config.saved.name),
++      Some(ModalSection::Text {
++         title: None,
++         text:  EXPORTED.to_owned(),
++      }),
++      vec![option("Save File"), option("Cancel")],
++      WAIT,
++   );
++   if picked != 0 {
++      return;
++   }
++   let saved = config.saved.open();
++   let name: String = saved
++      .name
++      .chars()
++      .map(|c| {
++         if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') {
++            c
++         } else {
++            '_'
++         }
++      })
++      .collect();
++   let text = match phoenix_ui_desktop::save_path(&format!("Plumecord config {name}.json")) {
++      Ok(None) => return,
++      Ok(Some(path)) => {
++         match write_atomic(&path, &saved.json()) {
++            Ok(()) => "Config exported",
++            Err(err) => {
++               log::warn!("configs: not exported, {}", err.kind());
++               "Couldn't save the file there"
++            },
++         }
+       },
+       Err(err) => {
+-         log::warn!("settings file: not saved, {}", err.kind());
+-         phoenix_ui_desktop::toast("Couldn't save the file there");
++         log::warn!("configs: no place to export to, {err}");
++         "Couldn't ask where to save the file"
+       },
+-   }
+-}
+-
+-fn saved_text(left_out: LeftOut) -> String {
+-   let mut text = match left_out.keys {
+-      0 => "Settings saved".to_owned(),
+-      1 => "Settings saved. 1 entry stayed out, it looks like a login or key".to_owned(),
+-      keys => format!("Settings saved. {keys} entries stayed out, they look like logins or keys"),
+    };
+-   if left_out.places > 0 {
+-      text.push_str(". Lists of people and chats are not in the file");
+-   }
+-   text
++   phoenix_ui_desktop::toast(text);
+ }
+ 
+ fn read(path: &Path) -> Result<Saved, String> {
+@@ -319,113 +542,316 @@ fn read(path: &Path) -> Result<Saved, String> {
+             .read_to_end(&mut bytes)
+       })
+       .map_err(|err| {
+-         log::warn!("settings file: not opened, {}", err.kind());
++         log::warn!("configs: not opened, {}", err.kind());
+          "The file could not be opened.".to_owned()
+       })?;
+    Saved::parse(&bytes).map_err(|err| format!("{err}."))
+ }
+ 
+ struct Work {
++   id:      Option<String>,
++   config:  Config,
+    loading: Loading,
+-   themes:  Carried,
+-   choose:  bool,
++   live:    bool,
+ }
+ 
+-fn load() {
+-   if not_now() {
++pub(super) fn add_file() {
++   let Some(home) = home().filter(|_| !not_now()) else {
+       return;
+-   }
++   };
+    let Some(path) = phoenix_ui_desktop::pick_path(&PICK) else {
+       return;
+    };
+-   let saved = match read(&path) {
+-      Ok(saved) => saved,
++   let mut saved = match read(&path) {
++      Ok(saved) => saved.open(),
+       Err(text) => {
+-         say(LOAD, &text);
++         say(TITLE, &text);
+          return;
+       },
+    };
+-   let carried = Carried {
+-      own:    saved.themes.own.clone(),
+-      chosen: saved.themes.chosen.clone(),
++   if saved.name.is_empty() {
++      saved.name = path
++         .file_stem()
++         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
++   }
++   saved.name = free_name(&saved.name, &list(home));
++   review(home, None, Config { saved, worn: None });
++}
++
++pub(super) fn ask_to_switch(id: &str) {
++   let Some(home) = home().filter(|_| !not_now()) else {
++      return;
+    };
+-   let choose =
+-      saved.turns_on(SHOWS_THEMES) && carried.chosen.is_some() && themes::nothing_chosen();
+-   let mut lines = themes::unknown(&carried);
+-   if choose {
+-      lines.push("The theme from the file, because you haven't picked one here yet".to_owned());
++   match stored(home, id) {
++      Ok(config) => review(home, Some(id.to_owned()), config),
++      Err(err) => {
++         log::warn!("configs: not read, {err}");
++         say(TITLE, NOT_READ);
++      },
+    }
++}
++
++fn brought(config: &Config) -> Carried {
++   Carried {
++      own:    config.saved.themes.own.clone(),
++      chosen: config.saved.themes.chosen.clone(),
++   }
++}
++
++fn chooses(config: &Config) -> bool {
++   let chosen = config.saved.themes.chosen.as_deref();
++   config.saved.turns_on(SHOWS_THEMES)
++      && chosen.is_some_and(|chosen| {
++         name_of(chosen).is_some() && (config.worn.is_some() || themes::is_readable(chosen))
++      })
++}
++
++fn theme_lines(config: &Config) -> Vec<String> {
++   let (mut lines, themed) = match &config.worn {
++      Some(worn) => {
++         let other = themes::worn().is_ok_and(|now| now != *worn);
++         (Vec::new(), other)
++      },
++      None => (themes::unknown(&brought(config)), chooses(config)),
++   };
++   let chosen = config.saved.themes.chosen.as_deref();
++   if config.saved.turns_on(SHOWS_THEMES)
++      && !themed
++      && config.worn.is_none()
++      && let Some(name) = chosen.and_then(name_of)
++   {
++      lines.push(format!(
++         "{name} stays off, its text is almost invisible on the chat"
++      ));
++   }
++   if themed {
++      let name = chosen.filter(|_| chooses(config)).and_then(name_of);
++      lines.push(name.map_or_else(
++         || "Discord's own look is used".to_owned(),
++         |name| format!("{name} is used"),
++      ));
++   }
++   lines
++}
++
++fn review(home: &Path, id: Option<String>, config: Config) {
++   let lines = theme_lines(&config);
+    let themed = !lines.is_empty();
+-   let Some(loading) =
+-      now(|target, current| plumecord_import::load(&saved, target, current, &lists(), lines))
+-   else {
+-      say(LOAD, NOT_READ);
++   let Some(mut loading) = now(|target, current| {
++      plumecord_import::load(&config.saved, target, current, &lists(), lines)
++   }) else {
++      say(TITLE, NOT_READ);
+       return;
+    };
++   if config.worn.is_some() {
++      loading = loading.ours();
++   }
+    log::info!(
+-      "settings file: {} changes, {} to confirm, settings of {} plugins, {} lists",
++      "configs: {} changes, {} to confirm, settings of {} plugins, {} lists",
+       loading.changes.len(),
+       loading.confirm.len(),
+       loading.reset.len(),
+       loading.lists.len()
+    );
+    if loading.is_empty() && !themed {
+-      say(LOAD, nothing_changes(&loading));
++      let same = match &id {
++         Some(id) => {
++            keep_in_use(home, false).and_then(|_| {
++               set_place(home, &Place {
++                  in_use: Some(id.clone()),
++                  moving: None,
++               })
++            })
++         },
++         None => add_held(home, &config).map(drop),
++      };
++      if same.is_ok() {
++         let what = if id.is_some() {
++            "is in use"
++         } else {
++            "was added"
++         };
++         phoenix_ui_desktop::toast(&format!(
++            "{} {what}. Nothing else changes",
++            config.saved.name
++         ));
++      }
++      done("the same config", same);
+       return;
+    }
++   let live = !themed && goes_live(&loading);
+    let work = Arc::new(Work {
++      id,
++      config,
+       loading,
+-      themes: carried,
+-      choose,
++      live,
+    });
+-   PAGE.store(modal::open_page(page(&work, apply_file)), Ordering::Release);
++   PAGE.store(
++      modal::open_page(page(&work, switch, only_add)),
++      Ordering::Release,
++   );
+ }
+ 
+-fn nothing_changes(loading: &Loading) -> &'static str {
+-   if loading.report.is_empty() {
+-      "This file has the settings you already have. Nothing changes."
+-   } else if loading.leaves_some() {
+-      "Nothing changes. The rest of this file can't be used here."
+-   } else {
+-      "Nothing changes. The rest of this file is for features this version of Plumecord doesn't \
+-       have."
++fn goes_live(loading: &Loading) -> bool {
++   let index = modules::index();
++   let waits: BTreeSet<String> = modules::loaded()
++      .infos
++      .iter()
++      .filter(|info| info.header.restart)
++      .map(|info| info.name.clone())
++      .collect();
++   loading.reset.is_empty()
++      && loading.lists.is_empty()
++      && loading
++         .changes
++         .iter()
++         .chain(&loading.confirm)
++         .all(|change| {
++            !AFTER_A_RESTART.contains(&change.toggle.as_str())
++               && index
++                  .modules
++                  .iter()
++                  .find(|module| module.id == change.module)
++                  .and_then(|module| {
++                     let toggle = module
++                        .toggles
++                        .iter()
++                        .find(|toggle| toggle.id == change.toggle)?;
++                     Some(!waits.contains(toggle.backing(module)))
++                  })
++                  .unwrap_or(false)
++         })
++}
++
++fn restarts_after_all() -> bool {
++   modal::ask(
++      "Restart Discord?".to_owned(),
++      Some(ModalSection::Text {
++         title: None,
++         text:  "Not every feature could be switched while Discord runs. After a restart all of \
++                 them are."
++            .to_owned(),
++      }),
++      vec![option("Restart Now"), option("Not Now")],
++      WAIT,
++   ) == 0
++}
++
++fn turned_live(loading: &Loading, confirmed: &BTreeSet<ToggleId>) -> bool {
++   let asked = loading
++      .confirm
++      .iter()
++      .filter(|change| confirmed.contains(&change.toggle));
++   let changes: Vec<_> = loading.changes.iter().chain(asked).collect();
++   for change in &changes {
++      let (module, toggle) = (change.module.as_str(), change.toggle.as_str());
++      if change.on {
++         modules::confirm_toggle(module, toggle);
++      } else {
++         modules::set_toggle(module, toggle, false);
++      }
+    }
++   changes
++      .iter()
++      .all(|change| modules::enabled(change.module.as_str(), change.toggle.as_str()) == change.on)
+ }
+ 
+-fn page(work: &Arc<Work>, run: fn(&Work)) -> PageModalSpec {
++fn turns((on, off): (usize, usize)) -> String {
++   let features = |count: usize, verb: &str| {
++      if count == 1 {
++         format!("1 feature turns {verb}")
++      } else {
++         format!("{count} features turn {verb}")
++      }
++   };
++   match (on, off) {
++      (0, 0) => "No feature turns on or off.".to_owned(),
++      (on, 0) => format!("{}.", features(on, "on")),
++      (0, off) => format!("{}.", features(off, "off")),
++      (on, off) => format!("{}, {}.", features(on, "on"), features(off, "off")),
++   }
++}
++
++fn page(work: &Arc<Work>, switch: fn(&Work), only_add: fn(&Work)) -> PageModalSpec {
++   let name = &work.config.saved.name;
++   let new = work.id.is_none();
++   let turns = turns(work.loading.turned());
++   let restarts = if work.live { STAYS_OPEN } else { RESTARTS };
+    let mut sections = vec![ModalSection::Notice {
+       title:  String::new(),
+-      text:   FILE_CHANGES.to_owned(),
++      text:   if work.config.worn.is_some() {
++         format!("{turns} {SAVED_FIRST} {restarts}")
++      } else {
++         format!("{turns} {FROM_A_FILE} {SAVED_FIRST} {restarts}")
++      },
+       danger: false,
+    }];
+    sections.extend(work.loading.report.iter().map(|section| {
++      if section.title == NOTICED {
++         return ModalSection::Notice {
++            title:  section.title.to_owned(),
++            text:   section.lines.join("\n"),
++            danger: true,
++         };
++      }
+       ModalSection::List {
+          title: section.title.to_owned(),
+          note:  section.note.map(str::to_owned),
+          rows:  section.lines.clone(),
+       }
+    }));
+-   let work = Arc::clone(work);
+-   sections.push(ModalSection::Footer(vec![ModalButton {
+-      label:    "Load and Restart Discord".to_owned(),
+-      icon:     None,
+-      size:     None,
+-      danger:   false,
+-      primary:  true,
+-      on_press: Arc::new(move || {
+-         let work = Arc::clone(&work);
+-         let _ = thread::Builder::new()
+-            .name("plumecord-settings-file".to_owned())
+-            .spawn(move || run(&work));
+-      }),
+-   }]));
++   let button = |label: &str, primary, run: fn(&Work)| {
++      let work = Arc::clone(work);
++      ModalButton {
++         label: label.to_owned(),
++         icon: None,
++         size: None,
++         danger: false,
++         primary,
++         on_press: Arc::new(move || {
++            let work = Arc::clone(&work);
++            off_page(move || run(&work));
++         }),
++      }
++   };
++   let label = match (new, work.live) {
++      (true, true) => "Add and Switch",
++      (true, false) => "Add and Restart Discord",
++      (false, true) => "Switch",
++      (false, false) => "Switch and Restart Discord",
++   };
++   let mut buttons = vec![button(label, true, switch)];
++   if new {
++      buttons.insert(0, button("Only Add", false, only_add));
++   }
++   sections.push(ModalSection::Footer(buttons));
+    PageModalSpec {
+-      title: LOAD.to_owned(),
++      title: if new {
++         format!("Add {name}?")
++      } else {
++         format!("Switch to {name}?")
++      },
+       sections,
+       frames: Vec::new(),
+    }
+ }
+ 
++fn only_add(work: &Work) {
++   if let Some(home) = home().filter(|_| !not_now()) {
++      modal::close_page(PAGE.load(Ordering::Acquire));
++      done("adding", add_held(home, &work.config).map(drop));
++   }
++}
++
++fn switch(work: &Work) {
++   if not_now() {
++      return;
++   }
++   if let Err(text) = switch_now(work) {
++      say(TITLE, text);
++   }
++}
++
+ fn back_up(home: &Path, before: Before) -> io::Result<(PathBuf, Noted)> {
+    phoenix_runtime::save_now();
+    let mut now = lists();
+@@ -436,6 +862,8 @@ fn back_up(home: &Path, before: Before) -> io::Result<(PathBuf, Noted)> {
+          .map(|list| (list.id(), now.remove(&list.id())))
+          .collect(),
+       theme: None,
++      worn: Some(themes::worn().map_err(io::Error::other)?),
++      in_use: place(home)?.in_use,
+    };
+    let path = snapshot(home, SystemTime::now())?;
+    let written = note(&path, &noted).inspect_err(|_| {
+@@ -445,33 +873,58 @@ fn back_up(home: &Path, before: Before) -> io::Result<(PathBuf, Noted)> {
+    written.map(|()| (path, noted))
+ }
+ 
++fn moving(home: &Path, backup: &Path, noted: &Noted) -> io::Result<()> {
++   set_place(home, &Place {
++      in_use: noted.in_use.clone(),
++      moving: backup
++         .file_name()
++         .map(|name| name.to_string_lossy().into_owned()),
++   })
++}
++
++fn dress(noted: &Noted) -> bool {
++   if let Some(theme) = &noted.theme {
++      themes::unchoose(theme);
++   }
++   noted.worn.as_ref().is_none_or(|worn| {
++      themes::wear(worn)
++         .inspect_err(|err| log::warn!("configs: the theme from before is not back, {err}"))
++         .is_ok()
++   })
++}
++
+ fn put_back(home: &Path, path: &Path, noted: &Noted) -> bool {
+    let lists = noted.lists.iter().fold(true, |kept, (id, value)| {
+       keep_list(id, value.as_ref()) && kept
+    });
+-   if let Some(theme) = &noted.theme {
+-      themes::unchoose(theme);
+-   }
+-   let files = undo(home, path).inspect_err(|err| {
+-      log::error!("settings file: putting it back failed, {}", err.kind());
++   let themed = dress(noted);
++   let files = restore_from(home, path).inspect_err(|err| {
++      log::error!("configs: putting it back failed, {}", err.kind());
++   });
++   crate::looks::reload_saved();
++   note_next_start();
++   let whole = lists && themed && files.is_ok();
++   let placed = set_place(home, &Place {
++      in_use: noted.in_use.clone().filter(|_| whole),
++      moving: None,
+    });
+-   crate::vencord_import::note_next_start();
++   if whole && placed.is_ok() {
++      let _ = std::fs::remove_dir_all(path);
++   }
+    backups_changed();
+-   lists && files.is_ok()
++   whole && placed.is_ok()
+ }
+ 
+-fn apply_file(work: &Work) {
+-   if BUSY.swap(true, Ordering::AcqRel) {
+-      return;
+-   }
+-   if let Err(text) = load_now(work) {
+-      say(LOAD, text);
+-   }
+-   BUSY.store(false, Ordering::Release);
++const fn stops(err: &StoreError) -> bool {
++   matches!(
++      err,
++      StoreError::Busy | StoreError::Save | StoreError::Unreadable
++   )
+ }
+ 
+-fn load_now(work: &Work) -> Result<(), &'static str> {
++fn switch_now(work: &Work) -> Result<(), &'static str> {
+    let loading = &work.loading;
++   let ours = work.config.worn.is_some();
+    let confirmed: BTreeSet<ToggleId> = loading
+       .confirm
+       .iter()
+@@ -483,30 +936,80 @@ fn load_now(work: &Work) -> Result<(), &'static str> {
+    };
+    let path = state.choices_path();
+    let home = state.home.as_path();
+-   let (backup, mut noted) = back_up(home, Before::File).map_err(|err| {
+-      log::error!("settings file: no backup, {}", err.kind());
+-      NOT_READ
+-   })?;
+-   let brought = themes::bring(&work.themes, work.choose);
+-   noted.theme = brought.chosen.map(|id| id.to_string());
+-   let done = note(&backup, &noted).and_then(|()| {
+-      if loading
+-         .lists
+-         .iter()
+-         .all(|(id, value)| keep_list(id, Some(value)))
++   let kept = |err: &io::Error| log::error!("configs: not switched, nothing changed, {err}");
++   if !work.live
++      && let Err(err) = themes::can_save()
++      && stops(&err)
++   {
++      log::warn!("configs: not switched, the theme can't be saved, {err}");
++      return Err(THEME_NOT_SAVED);
++   }
++   let before = keep_in_use(home, true)
++      .inspect_err(kept)
++      .map_err(|_| NOT_READ)?;
++   let (backup, mut noted) = back_up(home, Before::Config)
++      .inspect_err(kept)
++      .map_err(|_| NOT_READ)?;
++   let id = match &work.id {
++      Some(id) => id.clone(),
++      None => {
++         add_held(home, &work.config)
++            .inspect_err(kept)
++            .map_err(|_| NOT_READ)?
++      },
++   };
++   noted.in_use = before;
++   let written = note(&backup, &noted)
++      .and_then(|()| moving(home, &backup, &noted))
++      .and_then(|()| {
++         let dressed = if work.live {
++            true
++         } else {
++            match work.config.worn.as_ref().map(themes::wear) {
++               Some(Ok(())) => true,
++               Some(Err(err)) if stops(&err) => return Err(io::Error::other(err)),
++               Some(Err(_)) | None => false,
++            }
++         };
++         if !dressed {
++            let mut carried = brought(&work.config);
++            if ours {
++               carried.own.clear();
++            }
++            let wanted = chooses(&work.config);
++            if themes::bring(&carried, wanted).chosen.is_none() && wanted {
++               return Err(io::Error::other("the theme was not saved"));
++            }
++         }
++         if loading
++            .lists
++            .iter()
++            .all(|(id, value)| keep_list(id, Some(value)))
++         {
++            Ok(())
++         } else {
++            Err(io::Error::other("a list was not saved"))
++         }
++      })
++      .and_then(|()| {
++         phoenix_runtime::save_now();
++         let bytes =
++            plumecord_import::loaded(&choices(&path)?, loading, &confirmed, modules::index());
++         frozen(|| {
++            write_atomic(&path, &bytes)?;
++            set_place(home, &Place {
++               in_use: Some(id.clone()),
++               moving: None,
++            })
++         })
++      });
++   if let Err(err) = written {
++      log::error!("configs: not switched, {err}");
++      if work.id.is_none()
++         && let Err(err) = delete(home, &id)
+       {
+-         Ok(())
+-      } else {
+-         Err(io::Error::other("a list was not saved"))
++         log::warn!("configs: the added one stays, {err}");
+       }
+-   });
+-   let written = done.and_then(|()| {
+-      phoenix_runtime::save_now();
+-      let bytes = plumecord_import::loaded(&choices(&path)?, loading, &confirmed, modules::index());
+-      frozen(|| write_atomic(&path, &bytes))
+-   });
+-   if let Err(err) = written {
+-      log::error!("settings file: not loaded, {}", err.kind());
+       return Err(if put_back(home, &backup, &noted) {
+          NOT_CHANGED
+       } else {
+@@ -515,11 +1018,17 @@ fn load_now(work: &Work) -> Result<(), &'static str> {
+    }
+    modal::close_page(PAGE.load(Ordering::Acquire));
+    log::info!(
+-      "settings file: loaded with {} of {} confirmations and {} themes",
++      "configs: switched with {} of {} confirmations",
+       confirmed.len(),
+-      loading.confirm.len(),
+-      brought.added
++      loading.confirm.len()
+    );
++   if work.live && (turned_live(loading, &confirmed) || !restarts_after_all()) {
++      phoenix_runtime::thaw_choices();
++      phoenix_runtime::save_now();
++      phoenix_ui_desktop::toast(&format!("{} is in use", work.config.saved.name));
++      done("switching", Ok(()));
++      return Ok(());
++   }
+    restart_or_put_back(home, backup, noted);
+    Ok(())
+ }
+@@ -538,7 +1047,7 @@ fn go_back() {
+    if find_feature::in_the_way() {
+       return;
+    }
+-   let Some(home) = phoenix_runtime::state().map(|state| state.home.as_path()) else {
++   let Some(home) = home() else {
+       return;
+    };
+    let Some(to) = newest(home) else {
+@@ -560,7 +1069,11 @@ fn go_back() {
+    if picked != 0 {
+       return;
+    }
+-   let (backup, noted) = match back_up(home, Before::Back) {
++   let made = keep_in_use(home, false).and_then(|_| back_up(home, Before::Back));
++   let (backup, noted) = match made.and_then(|(backup, noted)| {
++      moving(home, &backup, &noted)?;
++      Ok((backup, noted))
++   }) {
+       Ok(made) => made,
+       Err(err) => {
+          log::error!("going back: no backup, {}", err.kind());
+@@ -568,9 +1081,11 @@ fn go_back() {
+          return;
+       },
+    };
+-   if let Some(theme) = &to.noted.theme {
+-      themes::unchoose(theme);
+-   }
++   dress(&to.noted);
++   let in_use = match to.noted.before {
++      Before::Import | Before::File => noted.in_use.clone(),
++      Before::Off | Before::Back | Before::Config => to.noted.in_use.clone(),
++   };
+    let listed = to
+       .noted
+       .lists
+@@ -580,7 +1095,10 @@ fn go_back() {
+       frozen(|| {
+          restore_from(home, &to.path)?;
+          crate::looks::reload_saved();
+-         Ok(())
++         set_place(home, &Place {
++            in_use,
++            moving: None,
++         })
+       })
+    } else {
+       Err(io::Error::other("a list was not saved"))
+@@ -662,13 +1180,13 @@ fn turn_off() {
+       ],
+       WAIT,
+    );
+-   let Some(home) = phoenix_runtime::state()
+-      .map(|state| state.home.as_path())
+-      .filter(|_| picked == 0)
+-   else {
++   let Some(home) = home().filter(|_| picked == 0) else {
+       return;
+    };
+-   if let Err(err) = back_up(home, Before::Off) {
++   let kept = keep_in_use(home, false)
++      .and_then(|_| back_up(home, Before::Off))
++      .and_then(|_| set_place(home, &Place::default()));
++   if let Err(err) = kept {
+       log::error!("everything off: no backup, {}", err.kind());
+       say("Turn everything off", NOT_READ);
+       return;
+@@ -681,59 +1199,3 @@ fn turn_off() {
+ pub(super) const fn is_on(state: &ToggleState, enabled: bool) -> bool {
+    enabled && !matches!(state, ToggleState::Blocked(_) | ToggleState::Missing)
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-   use plumecord_import::{
+-      Loading,
+-      Section,
+-   };
+-   use plumecord_themes::store::Carried;
+-
+-   use super::{
+-      Arc,
+-      ModalSection,
+-      Work,
+-      page,
+-   };
+-
+-   fn section(title: &'static str, lines: &[&str]) -> Section {
+-      Section {
+-         title,
+-         note: None,
+-         lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+-      }
+-   }
+-
+-   #[test]
+-   fn the_page_shows_every_change_before_the_button() {
+-      let work = Arc::new(Work {
+-         loading: Loading {
+-            report: vec![
+-               section("Turned on", &["Clean links", "Quick reply"]),
+-               section("Themes", &["Dusk"]),
+-            ],
+-            ..Loading::default()
+-         },
+-         themes:  Carried::default(),
+-         choose:  false,
+-      });
+-      let spec = page(&work, |_| panic!("nothing runs before the press"));
+-      let [
+-         ModalSection::Notice {
+-            text,
+-            danger: false,
+-            ..
+-         },
+-         ModalSection::List { title, rows, .. },
+-         ModalSection::List { .. },
+-         ModalSection::Footer(buttons),
+-      ] = spec.sections.as_slice()
+-      else {
+-         panic!("notice, one list per report section, footer");
+-      };
+-      assert!(text.contains("lists of user and chat IDs"));
+-      assert_eq!((title.as_str(), rows.len()), ("Turned on", 2));
+-      assert_eq!(buttons[0].label, "Load and Restart Discord");
+-   }
+-}
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index 12eead69b..61fef3632 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -48,11 +48,17 @@ pub(super) use work::{
+ pub(crate) use work::{
+    adjust_ended,
+    bring,
++   can_save,
+    carried,
+    load_saved,
+-   nothing_chosen,
++   is_readable,
++   keep_look,
++   theme_name,
+    unchoose,
+    unknown,
++   wear,
++   wear_at,
++   worn,
+ };
+ 
+ const MAX_FILE: usize = phoenix_themes::import::MAX_THEME_BYTES;
+diff --git a/crates/runtime-desktop/src/gpui/themes/work.rs b/crates/runtime-desktop/src/gpui/themes/work.rs
+index 1e666e7b2..35c386a6a 100644
+--- a/crates/runtime-desktop/src/gpui/themes/work.rs
++++ b/crates/runtime-desktop/src/gpui/themes/work.rs
+@@ -61,6 +61,7 @@ use plumecord_themes::{
+       MAX_IMAGE,
+       OldTheme,
+       StoreError,
++      Worn,
+    },
+    theme::{
+       Area,
+@@ -1416,8 +1417,37 @@ pub(crate) fn unknown(carried: &Carried) -> Vec<String> {
+    dirs().map_or_else(Vec::new, |dirs| store::missing(carried, &dirs))
+ }
+ 
+-pub(crate) fn nothing_chosen() -> bool {
+-   dirs().is_some_and(|dirs| store::untouched(&dirs))
++pub(crate) fn worn() -> Result<Worn, StoreError> {
++   job(|dirs, _| store::worn(dirs))
++}
++
++pub(crate) fn theme_name() -> Option<String> {
++   store::current(&dirs()?).map(|theme| plumecord_themes::text::shown(&theme.name))
++}
++
++pub(crate) fn can_save() -> Result<(), StoreError> {
++   job(|dirs, installed| store::wear(&store::worn(dirs)?, dirs, installed))
++}
++
++pub(crate) fn wear(worn: &Worn) -> Result<(), StoreError> {
++   settle_look();
++   job(|dirs, installed| store::wear(worn, dirs, installed))?;
++   if worn.theme.is_none() {
++      looks::clear_theme();
++   } else if looks::apply_file(Owner::Settings, ACTIVE).is_err() {
++      log::warn!("themes: the theme is not shown");
++   }
++   read_lists();
++   Ok(())
++}
++
++pub(crate) fn wear_at(home: &Path, worn: &Worn) -> Result<(), StoreError> {
++   let fonts = gpui_font::families();
++   store::wear(worn, &home_dirs(home), &installed(&fonts))
++}
++
++pub(crate) fn keep_look(config: &str, look: Option<&str>) -> Result<(), StoreError> {
++   job(|dirs, _| store::hold(config, look, dirs))
+ }
+ 
+ pub(crate) fn bring(carried: &Carried, choose: bool) -> Brought {
+@@ -1453,6 +1483,10 @@ fn unreadable(theme: &Theme) -> bool {
+    })
+ }
+ 
++pub(crate) fn is_readable(chosen: &str) -> bool {
++   plumecord_themes::theme::parse(chosen.as_bytes()).map_or(true, |theme| !unreadable(&theme))
++}
++
+ fn judged(added: store::Added, dirs: &Dirs) -> Result<(store::Added, bool), StoreError> {
+    let id = Id::Mine(added.slug.clone());
+    let hard = store::list(dirs)?
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 3324fcd9e..453e71033 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1060,6 +1060,7 @@ pub fn start(home: PathBuf, mut bundled: Vec<Plugin>) -> Result<Started, Error>
+    managed::module_index();
+    managed::running();
+    safe_mode::begin(&home);
++   gpui::settings_file::recover(&home);
+    #[cfg(windows)]
+    message_rows::begin(&home);
+    gpui::themes::load_saved(&home);

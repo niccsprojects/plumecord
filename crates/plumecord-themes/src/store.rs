@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use phoenix_themes::css::parse_css;
 use phoenix_themes::store::valid_theme_file;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -38,6 +39,9 @@ const MAX_PATH: usize = 32 << 10;
 
 const EXT: &str = ".theme.toml";
 const TOML: &str = ".toml";
+const HELD: &str = "config-";
+const BACKUPS: &str = "import-backups";
+const NOTED: &str = "before.json";
 const BROKEN_LOOK: (&str, &str) = ("look-broken", TOML);
 const BROKEN_STATE: (&str, &str) = ("state-broken", ".json");
 const ODD_NAME: &str = "Its file name may only have small letters, numbers and single dashes";
@@ -505,11 +509,6 @@ pub fn carried(dirs: &Dirs) -> Carried {
 }
 
 #[must_use]
-pub fn untouched(dirs: &Dirs) -> bool {
-    state(dirs).theme.is_none() && unchanged(dirs)
-}
-
-#[must_use]
 pub fn unchanged(dirs: &Dirs) -> bool {
     is_gone(&dirs.store().join(LOOK))
 }
@@ -544,13 +543,78 @@ pub fn bring(carried: &Carried, choose: bool, dirs: &Dirs, installed: Installed)
     let chosen = carried
         .chosen
         .as_deref()
-        .filter(|_| choose && untouched(dirs))
+        .filter(|_| choose)
         .and_then(|chosen| match Id::parse(chosen) {
             Some(id @ Id::BuiltIn(_)) => Some(id),
             _ => place(chosen),
         })
         .filter(|id| select(Some(id), dirs, installed).is_ok());
     Brought { added, chosen }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Worn {
+    pub theme: Option<String>,
+    pub look: Option<String>,
+}
+
+pub fn worn(dirs: &Dirs) -> Result<Worn, StoreError> {
+    let look = match read_plain(&dirs.store().join(LOOK), MAX_TEXT) {
+        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| StoreError::Unreadable)?),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(_) => return Err(StoreError::Unreadable),
+    };
+    Ok(Worn {
+        theme: state(dirs).theme.map(|id| id.to_string()),
+        look,
+    })
+}
+
+pub fn wear(worn: &Worn, dirs: &Dirs, installed: Installed) -> Result<(), StoreError> {
+    let id = match worn.theme.as_deref() {
+        Some(theme) => Some(Id::parse(theme).ok_or(StoreError::Missing)?),
+        None => None,
+    };
+    if let Some(look) = &worn.look {
+        parse(look.as_bytes())?;
+    }
+    select(id.as_ref(), dirs, installed)?;
+    match &worn.look {
+        Some(look) => {
+            let store = folder(&dirs.store())?;
+            write_atomic(&store.join(LOOK), look.as_bytes()).map_err(|_| StoreError::Save)?;
+        }
+        None => drop_look(dirs)?,
+    }
+    compile_active(dirs, installed)
+}
+
+pub fn hold(config: &str, look: Option<&str>, dirs: &Dirs) -> Result<(), StoreError> {
+    let path = dirs.store().join(format!("{HELD}{config}{TOML}"));
+    let before = read_plain(&path, MAX_TEXT)
+        .ok()
+        .and_then(|bytes| image_of(&parse(&bytes).ok()?));
+    if let Some(look) = look {
+        folder(&dirs.store())?;
+        write_atomic(&path, look.as_bytes()).map_err(|_| StoreError::Save)?;
+    } else {
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(StoreError::Save),
+            _ => {}
+        }
+    }
+    release(before.as_deref(), dirs);
+    Ok(())
+}
+
+#[must_use]
+pub fn name_of(chosen: &str) -> Option<String> {
+    let theme = match Id::parse(chosen) {
+        Some(Id::BuiltIn(slug)) => built_in(slug),
+        _ => parse(chosen.as_bytes()).ok(),
+    };
+    theme.map(|theme| shown(&theme.name))
 }
 
 pub fn add_file(path: &Path, dirs: &Dirs) -> Result<Added, StoreError> {
@@ -1066,7 +1130,14 @@ fn named(sha: &str, dirs: &Dirs) -> bool {
             .iter()
             .filter(|name| name.ends_with(TOML))
             .any(|name| holds(&dirs.store().join(name)))
-    })
+    }) || {
+        let backups = dirs.home.join(BACKUPS);
+        fs::read_dir(&backups)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|backup| holds(&backup.path().join(NOTED)))
+    }
 }
 
 fn fingerprint(theme: &Theme) -> String {

@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use plumecord_manifest::{Rule, Status, Toggle};
 use plumecord_settings_ui::model::{Snapshot, ToggleState, page};
-use plumecord_themes::store::sync_dir;
 pub use plumecord_themes::store::write_atomic;
+use plumecord_themes::store::{Worn, sync_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -172,6 +172,7 @@ pub enum Before {
     File,
     Off,
     Back,
+    Config,
 }
 
 impl Before {
@@ -182,6 +183,7 @@ impl Before {
             Self::File => "loading a file",
             Self::Off => "turning everything off",
             Self::Back => "the last Go Back",
+            Self::Config => "the last switch",
         }
     }
 }
@@ -192,6 +194,8 @@ pub struct Noted {
     pub before: Before,
     pub lists: BTreeMap<String, Option<Value>>,
     pub theme: Option<String>,
+    pub worn: Option<Worn>,
+    pub in_use: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,11 +214,15 @@ pub fn note(backup: &Path, noted: &Noted) -> io::Result<()> {
 pub fn newest(home: &Path) -> Option<Backup> {
     let path = latest(home)?;
     let taken = path.file_name()?.to_str()?.parse().ok()?;
-    let noted = fs::read(path.join(NOTED))
+    let noted = noted(&path);
+    Some(Backup { path, taken, noted })
+}
+
+pub fn noted(backup: &Path) -> Noted {
+    fs::read(backup.join(NOTED))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    Some(Backup { path, taken, noted })
+        .unwrap_or_default()
 }
 
 pub fn restore(home: &Path) -> io::Result<()> {
@@ -233,7 +241,8 @@ pub fn restore_from(home: &Path, backup: &Path) -> io::Result<()> {
         .iter()
         .map(|name| existing(&backup.join(name)))
         .collect::<io::Result<_>>()?;
-    let themed = fs::symlink_metadata(backup.join(ADDED_THEMES)).is_ok();
+    let themed =
+        fs::symlink_metadata(backup.join(ADDED_THEMES)).is_ok() || noted(backup).worn.is_some();
     for (name, bytes) in SAVED.iter().zip(saved) {
         if *name == THEMES_FILE && !themed {
             continue;

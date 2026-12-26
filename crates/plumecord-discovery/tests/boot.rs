@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime};
 use plumecord_discovery::DiscordChannel::Stable;
 use plumecord_discovery::boot::{Event, LIMITS, LastStart, Stage};
 use plumecord_discovery::compat::{
-    self, Boot, BuildStamp, CompatCache, Launch, Probe, Reason, boot_attempts, take_restart,
+    self, Boot, BuildStamp, CompatCache, Launch, Probe, Quarantine, Reason, boot_attempts,
+    take_restart,
 };
 use semver::Version;
 
@@ -127,6 +128,17 @@ impl Pc {
         assert_eq!(self.see(TASK_MANAGER, 300), Stage::Failed);
     }
 
+    fn answer(&self, again: bool) {
+        let path = self.home().join("compat.json");
+        let mut cache = CompatCache::load(&path);
+        cache.answer(Stable, again);
+        cache.save(&path).unwrap();
+    }
+
+    fn quarantine(&self) -> Quarantine {
+        CompatCache::load(&self.home().join("compat.json")).quarantine(Stable, &self.stamp)
+    }
+
     fn strikes(&self) -> u32 {
         CompatCache::load(&self.home().join("compat.json"))
             .entry(Stable)
@@ -136,25 +148,25 @@ impl Pc {
 }
 
 #[test]
-fn two_hangs_in_a_row_quarantine_with_a_message() {
+fn after_two_hangs_discord_opens_without_plumecord_and_a_yes_gives_one_try() {
     let mut pc = Pc::new();
     pc.healthy_session();
     pc.hung_start();
     assert_eq!(pc.click(), CLEAN);
     pc.hung_start();
+    for _ in 0..2 {
+        assert_eq!(pc.click(), QUARANTINED);
+        assert_eq!(pc.quarantine(), Quarantine::Unanswered);
+    }
+    pc.answer(true);
+    pc.hung_start();
     assert_eq!(pc.click(), QUARANTINED);
-    let text = compat::notice(Reason::Quarantined, &pc.stamp.version, &[]);
-    assert!(
-        text.contains("twice") && text.contains("without Plumecord"),
-        "{text}"
-    );
-    assert_eq!(
-        pc.click(),
-        Launch::Clean {
-            reason: Reason::Quarantined,
-            notify: false
-        }
-    );
+    pc.answer(false);
+    assert!(matches!(pc.click(), Launch::Clean { .. }));
+    assert_eq!(pc.quarantine(), Quarantine::Declined);
+    pc.stamp.engine = "0.1.0-beta.15".into();
+    assert_eq!(pc.quarantine(), Quarantine::None);
+    assert_eq!(pc.click(), Launch::Inject);
 }
 
 #[test]

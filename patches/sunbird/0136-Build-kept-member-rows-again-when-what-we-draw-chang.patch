@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:48:04 +0100
+Subject: [PATCH 136/136] Build kept member rows again when what we draw
+ changes
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/kept_rows.rs | 128 +++++++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs       |   4 +
+ crates/runtime-desktop/src/modal.rs     |   2 +
+ crates/sigs/src/locate.rs               |  19 ++++
+ crates/sigs/src/locate/kept_rows.rs     | 130 ++++++++++++++++++++++++
+ crates/sigs/src/located.rs              |   5 +
+ 6 files changed, 288 insertions(+)
+ create mode 100644 crates/runtime-desktop/src/kept_rows.rs
+ create mode 100644 crates/sigs/src/locate/kept_rows.rs
+
+diff --git a/crates/runtime-desktop/src/kept_rows.rs b/crates/runtime-desktop/src/kept_rows.rs
+new file mode 100644
+index 000000000..b6aefadcd
+--- /dev/null
++++ b/crates/runtime-desktop/src/kept_rows.rs
+@@ -0,0 +1,128 @@
++use std::{
++   cell::RefCell,
++   ffi::c_void,
++   mem,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicU64,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::kept_rows::KeptRows;
++
++type CompareFn = unsafe extern "C" fn(*mut u8, *const u8, *mut c_void);
++
++const MOST_LISTS: usize = 16;
++
++static COMPARE: OnceLock<(CompareFn, KeptRows)> = OnceLock::new();
++static REDRAWS: AtomicU64 = AtomicU64::new(0);
++
++thread_local! {
++   static BUILT: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::KEPT_ROWS.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("kept rows: {err}, the member list changes when Discord builds a row");
++         return;
++      },
++   };
++   // SAFETY: runs from `prepare` before Discord's threads. The locator found
++   // the method that compares the list's inputs, whose three arguments are
++   // passed on.
++   let compare = unsafe {
++      crate::hook::<CompareFn>(
++         image,
++         found.compare,
++         compare_detour as *const () as usize,
++         "kept rows: hook failed",
++      )
++   };
++   if let Some(compare) = compare {
++      let _ = COMPARE.set((compare, found));
++      log::info!("kept rows: hooked @ {:#x}", found.compare);
++   }
++}
++
++pub fn outdate() {
++   REDRAWS.fetch_add(1, Ordering::AcqRel);
++}
++
++fn is_outdated(list: usize) -> bool {
++   let redraws = REDRAWS.load(Ordering::Acquire);
++   BUILT
++      .try_with(|built| {
++         let mut built = built.borrow_mut();
++         if let Some((_, seen)) = built.iter_mut().find(|(known, _)| *known == list) {
++            return mem::replace(seen, redraws) != redraws;
++         }
++         if built.len() == MOST_LISTS {
++            built.remove(0);
++         }
++         built.push((list, redraws));
++         true
++      })
++      .unwrap_or(false)
++}
++
++unsafe extern "C" fn compare_detour(list: *mut u8, inputs: *const u8, cx: *mut c_void) {
++   let &(compare, at) = COMPARE.wait();
++   if is_outdated(list.addr()) {
++      // SAFETY: the locator read both offsets from this method. Each is a
++      // `bool`, the first in what the list was built from, which the method
++      // compares with the new inputs and then replaces.
++      unsafe { list.add(at.kept).write(inputs.add(at.new).read() ^ 1) };
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { compare(list, inputs, cx) };
++}
++
++#[cfg(test)]
++mod tests {
++   use std::cell::Cell;
++
++   use super::*;
++
++   const AT: KeptRows = KeptRows {
++      compare: 0,
++      kept:    3,
++      new:     1,
++   };
++
++   thread_local! {
++      static REBUILT: Cell<bool> = const { Cell::new(false) };
++   }
++
++   unsafe extern "C" fn compare(list: *mut u8, inputs: *const u8, _: *mut c_void) {
++      // SAFETY: the test's own list and inputs.
++      unsafe {
++         let new = inputs.add(AT.new).read();
++         REBUILT.set(list.add(AT.kept).replace(new) != new);
++      }
++   }
++
++   #[test]
++   fn a_whole_redraw_has_kept_rows_built_again() {
++      let _ = COMPARE.set((compare, AT));
++      let mut list = [0_u8; 8];
++      let mut render = |input: u8| {
++         let inputs = [0, input];
++         // SAFETY: both outlive the call, and `compare` reads no context.
++         unsafe {
++            compare_detour(list.as_mut_ptr(), inputs.as_ptr(), std::ptr::null_mut());
++         }
++         REBUILT.get()
++      };
++      render(1);
++      for input in [1, 0] {
++         crate::modal::force_redraw();
++         assert!(render(input), "input {input}");
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 453e71033..f180cde52 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -167,6 +167,8 @@ mod idle_timeout;
+ mod js;
+ #[cfg(windows)]
+ mod jump_links;
++#[cfg(x86_desktop)]
++mod kept_rows;
+ #[cfg(target_os = "macos")]
+ mod krisp;
+ #[cfg(windows)]
+@@ -817,6 +819,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("account_badge", || account_badge::install(&image, &ix));
+    feature("counts", || counts::install(&image, &ix));
+    feature("server_tooltip", || server_tooltip::install(&image, &ix));
++   #[cfg(x86_desktop)]
++   feature("kept_rows", || kept_rows::install(&image, &ix));
+    feature("member_list_header", || member_header::install(&image, &ix));
+    feature("server_list", || server_list::install(&image, &ix));
+    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index fa95d96ba..5274664c9 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -3459,6 +3459,8 @@ pub fn refresh_overlays() {
+ /// Forces every visible GPUI window in this process to re-render, from any
+ /// thread.
+ pub fn force_redraw() {
++   #[cfg(x86_desktop)]
++   crate::kept_rows::outdate();
+    Os::force_redraw(WINDOW_VAL_OFFSET.load(Ordering::Acquire));
+ }
+ 
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index ddc204cb9..4899f7004 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -123,6 +123,8 @@ pub mod image_link;
+ #[cfg(desktop_locators)]
+ pub mod kept_place;
+ #[cfg(desktop_locators)]
++pub mod kept_rows;
++#[cfg(desktop_locators)]
+ pub mod macos;
+ #[cfg(desktop_locators)]
+ pub mod media_url;
+@@ -1926,6 +1928,23 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "kept member rows",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
++            return Ok("x86-64 only".to_owned());
++         }
++         let found = kept_rows::kept_rows(ix)?;
++         Ok(format!(
++            "{} kept {:#x} new {:#x}",
++            hookable(ix, found.compare)?,
++            found.kept,
++            found.new
++         ))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "member list header",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/kept_rows.rs b/crates/sigs/src/locate/kept_rows.rs
+new file mode 100644
+index 000000000..61aac2a14
+--- /dev/null
++++ b/crates/sigs/src/locate/kept_rows.rs
+@@ -0,0 +1,130 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::insns;
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++   },
++};
++
++const LIST: &str = "src/mana_member_list.rs";
++const KEEPER: &str = "ui-state-contract/src/retained.rs";
++const LONGEST_COPY: u32 = 0x400;
++const COPY_REACH: usize = 6;
++const LOAD_REACH: usize = 3;
++
++#[derive(
++   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
++)]
++pub struct KeptRows {
++   pub compare: usize,
++   pub kept:    usize,
++   pub new:     usize,
++}
++
++pub fn kept_rows(ix: &Index<'_>) -> Found<KeptRows> {
++   let keepers = ix.source(KEEPER);
++   let found = ix
++      .source(LIST)
++      .iter()
++      .filter(|func| {
++         keepers.iter().any(|keeper| {
++            keeper
++               .callers()
++               .iter()
++               .any(|caller| caller.start == func.start)
++         })
++      })
++      .filter_map(|func| {
++         let (kept, new) = compared(ix, func)?;
++         Some(KeptRows {
++            compare: func.start,
++            kept,
++            new,
++         })
++      })
++      .collect::<Vec<_>>();
++   let found = crate::only(found, "what the member list's rows are built from")?;
++   super::entry_hookable(ix, found.compare)?;
++   Ok(found)
++}
++
++struct Pair {
++   list:   Register,
++   kept:   u64,
++   inputs: Register,
++   new:    u64,
++   differ: u64,
++}
++
++fn reads_byte(insn: &Instruction, mnemonic: Mnemonic) -> bool {
++   insn.mnemonic() == mnemonic
++      && insn.op0_kind() == OpKind::Register
++      && insn.op0_register().is_gpr8()
++      && insn.op1_kind() == OpKind::Memory
++      && insn.memory_index() == Register::None
++      && !insn.is_ip_rel_memory_operand()
++}
++
++fn pairs(body: &[Instruction]) -> impl Iterator<Item = (usize, Pair)> {
++   (LOAD_REACH..body.len()).filter_map(|at| {
++      let (compare, jump) = (&body[at - 1], &body[at]);
++      if jump.mnemonic() != Mnemonic::Jne || !reads_byte(compare, Mnemonic::Cmp) {
++         return None;
++      }
++      let load = body[at - LOAD_REACH..at - 1].iter().rfind(|insn| {
++         reads_byte(insn, Mnemonic::Mov) && insn.op0_register() == compare.op0_register()
++      })?;
++      Some((at, Pair {
++         list:   load.memory_base(),
++         kept:   load.memory_displacement64(),
++         inputs: compare.memory_base(),
++         new:    compare.memory_displacement64(),
++         differ: jump.near_branch_target(),
++      }))
++   })
++}
++
++fn compared(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
++   let body = insns(ix, func);
++   let mut pairs = pairs(&body);
++   let ((_, first), (at, second)) = (pairs.next()?, pairs.next()?);
++   let inside = first.kept.checked_sub(first.new)?;
++   let neighbors = second.list == first.list
++      && second.inputs == first.inputs
++      && second.kept == first.kept + 1
++      && second.new == first.new + 1
++      && second.differ == first.differ;
++   let copied = || {
++      (at..body.len()).any(|near| {
++         let into = &body[near];
++         let around = &body[near - COPY_REACH.min(near)..body.len().min(near + COPY_REACH)];
++         into.mnemonic() == Mnemonic::Lea
++            && into.memory_base() == first.list
++            && into.memory_index() == Register::None
++            && into.memory_displacement64() == inside
++            && around.iter().any(|insn| insn.mnemonic() == Mnemonic::Call)
++            && around.iter().any(|insn| {
++               insn.mnemonic() == Mnemonic::Mov
++                  && insn.op1_kind() == OpKind::Immediate32
++                  && insn.immediate32() < LONGEST_COPY
++                  && u64::from(insn.immediate32()) > second.new
++            })
++      })
++   };
++   (neighbors && copied())
++      .then(|| {
++         Some((
++            usize::try_from(first.kept).ok()?,
++            usize::try_from(first.new).ok()?,
++         ))
++      })
++      .flatten()
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index ac2ef4c76..cdb879a17 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -519,6 +519,9 @@ pub static MEMBER_LIST_HEADER: Locator<ListHeader> =
+    Locator::new("rows::member_list_header", |ix| {
+       rows::member_list_header(ix)
+    });
++#[cfg(x86_desktop)]
++pub static KEPT_ROWS: Locator<locate::kept_rows::KeptRows> =
++   Locator::new("kept_rows::kept_rows", |ix| locate::kept_rows::kept_rows(ix));
+ pub static HEADER: Locator<locate::header::MessageHeader> =
+    Locator::new("header::message_header", |ix| {
+       locate::header::message_header(ix)
+@@ -1397,6 +1400,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &SERVER_TOOLTIP,
+    &MEMBER_LIST_HEADER,
+    #[cfg(x86_desktop)]
++   &KEPT_ROWS,
++   #[cfg(x86_desktop)]
+    &MESSAGE_ROW,
+    #[cfg(x86_desktop)]
+    &NAME_STYLE,

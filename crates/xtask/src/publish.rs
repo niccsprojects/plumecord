@@ -296,7 +296,7 @@ pub fn page(
     format!(
         "<a href=\"{link}\"><img src=\"{BUTTON}\" alt=\"Download for Windows\" height=\"56\"></a>\n\
          \n\
-         That's the only file you need. Already using Plumecord? It updates itself, so there's nothing to do.\n\
+         Plumecord updates itself.\n\
          \n\
          > [!IMPORTANT]\n\
          > Needs Discord's new app, Phoenix. To check, search for `Phoenix` in Discord's User Settings. If nothing shows up, [Discord hasn't opened it for your account yet]({PHOENIX}).\n\

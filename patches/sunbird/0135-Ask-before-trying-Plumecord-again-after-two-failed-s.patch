@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:48:03 +0100
+Subject: [PATCH 135/136] Ask before trying Plumecord again after two failed
+ starts
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/helper.rs | 129 ++++++++++++++++++++++++++++++++----
+ crates/inject/src/main.rs   |   6 +-
+ 2 files changed, 119 insertions(+), 16 deletions(-)
+
+diff --git a/crates/inject/src/helper.rs b/crates/inject/src/helper.rs
+index 9c5d44d7a..459f4d3d9 100644
+--- a/crates/inject/src/helper.rs
++++ b/crates/inject/src/helper.rs
+@@ -30,9 +30,13 @@ use std::{
+ };
+ 
+ use plumecord_discovery::{
++   DiscordChannel,
+    PhoenixInstall,
+    compat::{
+       self,
++      BuildStamp,
++      CompatCache,
++      Quarantine,
+       Status,
+    },
+    boot::STILL_STARTING,
+@@ -52,6 +56,7 @@ use plumecord_discovery::{
+       HELPER_ARG,
+       LOGIN_ARG,
+    },
++   test_build,
+ };
+ 
+ use crate::{
+@@ -61,14 +66,15 @@ use crate::{
+       LOADER,
+    },
+    windows::{
++      COMPAT,
+       NOTICE,
+       UPDATE_CHECK_ARG,
+-      ask,
+       close,
+       conf_is,
+       conf_off,
+       conf_path,
+       discord_base,
++      engine,
+       has_module,
+       log,
+       message,
+@@ -76,6 +82,7 @@ use crate::{
+       pick,
+       running,
+       same_file,
++      save_compat,
+       saved_root,
+       supported_builds,
+       wide,
+@@ -91,6 +98,7 @@ const WINEVENT_SKIPOWNPROCESS: u32 = 0x2;
+ const OBJID_WINDOW: i32 = 0;
+ const CHILDID_SELF: i32 = 0;
+ const WM_TIMER: u32 = 0x0113;
++const WM_COMMAND: u32 = 0x0111;
+ const WM_APP: u32 = 0x8000;
+ const WM_STOP: u32 = WM_APP + 1;
+ const WM_SEEN: u32 = WM_APP + 2;
+@@ -104,12 +112,18 @@ const QUERY_LIMITED: u32 = 0x1000;
+ const ALREADY_EXISTS: i32 = 183;
+ const WAIT_ABANDONED: u32 = 0x80;
+ const WINDOW_CLASS: &str = "Zed::Window";
++const BOX_CLASS: &str = "#32770";
++const QUESTION: u32 = 0x5_0024;
++const YES: i32 = 6;
++const NO: i32 = 7;
++const CLOSES_BOX: Duration = Duration::from_millis(100);
+ const CANT_START: &str = "Plumecord couldn't start, so Discord is open without it.\n\nIf an antivirus \
+                           blocked it, allow Plumecord there. If its files are gone, run the setup \
+                           again.";
+ const TAKES_OVER: u32 = 10_000;
+ const RAN_WELL: Duration = Duration::from_secs(20);
+ const LOOK_AGAIN: Duration = Duration::from_secs(2);
++const OWN_KEY_PRESS: Duration = Duration::from_secs(2);
+ const FIRST_UPDATE_CHECK: Duration = Duration::from_mins(10);
+ const UPDATE_CHECK_EVERY: Duration = Duration::from_hours(4);
+ 
+@@ -145,6 +159,12 @@ unsafe extern "system" {
+    fn GetWindowThreadProcessId(window: Handle, process: *mut u32) -> u32;
+    fn GetLastInputInfo(info: *mut [u32; 2]) -> i32;
+    fn EnumWindows(callback: unsafe extern "system" fn(Handle, isize) -> i32, data: isize) -> i32;
++   fn EnumThreadWindows(
++      thread: u32,
++      callback: unsafe extern "system" fn(Handle, isize) -> i32,
++      data: isize,
++   ) -> i32;
++   fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
+    fn GetMessageW(msg: *mut Msg, window: Handle, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+@@ -167,9 +187,16 @@ unsafe extern "system" {
+    fn GetLastError() -> i32;
+    fn GetTickCount() -> u32;
+    fn GetCurrentThreadId() -> u32;
++   fn GetThreadId(thread: Handle) -> u32;
+    fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Handle;
+    fn CloseHandle(handle: Handle) -> i32;
+    fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
++   fn WaitForMultipleObjects(
++      count: u32,
++      handles: *const Handle,
++      all: i32,
++      milliseconds: u32,
++   ) -> u32;
+    fn QueryFullProcessImageNameW(
+       process: Handle,
+       flags: u32,
+@@ -232,17 +259,47 @@ fn untouched(age: Duration) -> bool {
+       }
+       GetTickCount().wrapping_sub(input[1])
+    };
+-   i32::try_from(idle).is_ok() && Duration::from_millis(idle.into()) > age
++   i32::try_from(idle).is_ok() && Duration::from_millis(idle.into()) + OWN_KEY_PRESS > age
+ }
+ 
+ fn post(message: u32, wparam: usize, lparam: isize) {
+    unsafe { PostThreadMessageW(MAIN_THREAD.load(Ordering::Acquire), message, wparam, lparam) };
+ }
+ 
+-fn is_discord_window(window: Handle) -> bool {
++fn is_a(window: Handle, class: &str) -> bool {
+    let mut name = [0u16; 32];
+    let len = unsafe { GetClassNameW(window, name.as_mut_ptr(), 32) };
+-   usize::try_from(len).is_ok_and(|len| name[..len].iter().copied().eq(WINDOW_CLASS.encode_utf16()))
++   usize::try_from(len).is_ok_and(|len| name[..len].iter().copied().eq(class.encode_utf16()))
++}
++
++fn is_discord_window(window: Handle) -> bool {
++   is_a(window, WINDOW_CLASS)
++}
++
++unsafe extern "system" fn close_box(window: Handle, _data: isize) -> i32 {
++   if is_a(window, BOX_CLASS) {
++      unsafe { PostMessageW(window, WM_COMMAND, NO as usize, 0) };
++   }
++   1
++}
++
++fn ask_while_open(discord: &Process, text: &'static str) -> Option<bool> {
++   let asking = std::thread::spawn(move || message(text, QUESTION));
++   let either = [discord.0, asking.as_raw_handle()];
++   // SAFETY: both handles stay open for the call.
++   if unsafe { WaitForMultipleObjects(2, either.as_ptr(), 0, INFINITE) } == 0 {
++      while !asking.is_finished() {
++         // SAFETY: a live thread handle, and a callback that uses no data.
++         unsafe { EnumThreadWindows(GetThreadId(asking.as_raw_handle()), close_box, 0) };
++         std::thread::sleep(CLOSES_BOX);
++      }
++      return None;
++   }
++   match asking.join() {
++      Ok(YES) => Some(true),
++      Ok(NO) => Some(false),
++      _ => None,
++   }
+ }
+ 
+ fn seen(window: Handle, existing: bool) {
+@@ -358,6 +415,13 @@ impl Drop for Process {
+ struct Vanilla {
+    image:   PathBuf,
+    created: u64,
++   again:   Option<DiscordChannel>,
++}
++
++fn quarantine(home: &Path, install: &PhoenixInstall) -> Quarantine {
++   BuildStamp::of(install, &engine(home)).map_or(Quarantine::None, |stamp| {
++      CompatCache::load(&home.join(COMPAT)).quarantine(install.channel, &stamp)
++   })
+ }
+ 
+ fn timer(id: usize, every: Duration) -> usize {
+@@ -496,6 +560,15 @@ impl Helper<'_> {
+       } else {
+          age(created)
+       };
++      let quarantine = if with_plumecord || has_module(pid, OsStr::new(test_build::LOADER)) {
++         Quarantine::None
++      } else {
++         quarantine(self.home, &PhoenixInstall {
++            version: build.clone(),
++            exe: image.clone(),
++            ..install.clone()
++         })
++      };
+       let start = Start {
+          by_launcher:       with_plumecord
+             || helper::started_by_launcher(self.home, pid, created),
+@@ -507,6 +580,7 @@ impl Helper<'_> {
+          existing,
+          signing_in,
+          untouched:         signing_in && untouched(age),
++         quarantine,
+          age,
+          build:             &build,
+       };
+@@ -536,6 +610,8 @@ impl Helper<'_> {
+             }
+             let why = if with_plumecord {
+                "Discord has Plumecord"
++            } else if start.quarantine == Quarantine::Declined {
++               "Plumecord stays off for this version after two failed starts, as asked"
+             } else if start.by_launcher {
+                "Plumecord started this Discord without itself"
+             } else if ending && start.plumecord_running {
+@@ -581,15 +657,25 @@ impl Helper<'_> {
+                std::thread::spawn(|| message(STILL_STARTING, NOTICE));
+             }
+          },
+-         Response::Offer => {
++         Response::Offer | Response::TryAgain => {
++            let again = (response == Response::TryAgain).then_some(install.channel);
+             if helper::answered(self.home, pid, created) {
+                self.skip(pid, "the question about this Discord was answered");
+             } else if !self.offered.contains_key(&pid) {
++               let what = if again.is_some() {
++                  "another try after two failed starts"
++               } else {
++                  "a restart"
++               };
+                log(
+                   self.home,
+-                  &format!("helper: Discord {build} runs without Plumecord, offering a restart"),
++                  &format!("helper: Discord {build} runs without Plumecord, offering {what}"),
+                );
+-               self.offer(pid, Vanilla { image, created });
++               self.offer(pid, Vanilla {
++                  image,
++                  created,
++                  again,
++               });
+             }
+          },
+       }
+@@ -647,23 +733,39 @@ impl Helper<'_> {
+    }
+ 
+    fn offer(&mut self, pid: u32, vanilla: Vanilla) {
++      let text = if vanilla.again.is_some() {
++         compat::TRY_AGAIN
++      } else {
++         "Discord started without Plumecord.\n\nRestart it with Plumecord? A call you are in will \
++          end."
++      };
+       self.offered.insert(pid, vanilla);
+       std::thread::spawn(move || {
+-         let yes = ask(
+-            "Discord started without Plumecord.\n\nRestart it with Plumecord? A call you are in \
+-             will end.",
++         let answer = Process::open(pid).and_then(|discord| ask_while_open(&discord, text));
++         post(
++            WM_ANSWER,
++            pid as usize,
++            answer.map_or(-1, isize::from),
+          );
+-         post(WM_ANSWER, pid as usize, isize::from(yes));
+       });
+    }
+ 
+-   fn answered(&mut self, pid: u32, yes: bool) {
++   fn answered(&mut self, pid: u32, answer: Option<bool>) {
+       let Some(vanilla) = self.offered.remove(&pid) else {
+          return;
+       };
++      let Some(yes) = answer else {
++         log(self.home, "helper: the question went without an answer");
++         return;
++      };
+       if let Err(err) = helper::record_answer(self.home, pid, vanilla.created) {
+          log(self.home, &format!("helper: could not note the answer: {err}"));
+       }
++      if let Some(channel) = vanilla.again {
++         let mut cache = CompatCache::load(&self.home.join(COMPAT));
++         cache.answer(channel, yes);
++         save_compat(self.home, &cache);
++      }
+       if !yes {
+          log(self.home, "helper: Discord stays open without Plumecord as asked");
+       }
+@@ -830,7 +932,8 @@ pub fn run(local: &Path, home: &Path, login: bool) -> misstep::Result<()> {
+          (true, WM_LAUNCHER_DONE) => helper.launcher_done(),
+          (true, WM_TIMER) => helper.timer_fired(msg.wparam),
+          (true, WM_ANSWER) => {
+-            helper.answered(u32::try_from(msg.wparam).unwrap_or(0), msg.lparam != 0);
++            let answer = (msg.lparam >= 0).then_some(msg.lparam != 0);
++            helper.answered(u32::try_from(msg.wparam).unwrap_or(0), answer);
+          },
+          _ => unsafe {
+             TranslateMessage(&raw const msg);
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index b62d12d81..7e311f741 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -708,10 +708,10 @@ mod windows {
+       }
+    }
+ 
+-   const COMPAT: &str = "compat.json";
++   pub const COMPAT: &str = "compat.json";
+    pub const STATUS: &str = "status.json";
+ 
+-   fn engine(home: &Path) -> String {
++   pub fn engine(home: &Path) -> String {
+       crate::update::load_state(&home.join(STATE))
+          .map_or_else(|_| String::new(), |state| state.version.to_string())
+    }
+@@ -810,7 +810,7 @@ mod windows {
+       end
+    }
+ 
+-   fn save_compat(home: &Path, cache: &CompatCache) {
++   pub fn save_compat(home: &Path, cache: &CompatCache) {
+       let path = home.join(COMPAT);
+       if let Err(err) = cache.save(&path) {
+          log(home, &format!("could not save {}: {err}", path.display()));

@@ -10,7 +10,6 @@ use crate::convert::{Chosen, SettingKind, same};
 use crate::plan::{Change, Section, Target};
 use crate::read::{keyed_link, looks_secret, secret_key};
 
-pub const FILE_NAME: &str = "Plumecord settings.json";
 pub const MAX_FILE: usize = 16 << 20;
 
 const FORMAT: u32 = 1;
@@ -18,6 +17,30 @@ const KEY_LENGTH: usize = 16;
 const ID_DIGITS: std::ops::RangeInclusive<usize> = 17..=20;
 
 const LEFT: &str = "Left as they are";
+const ASKED: &str = "Needs your confirmation";
+const ON: &str = "Turned on";
+const TEXTS: &str = "Texts and addresses in this file";
+pub const NOTICED: &str = "Others can notice this";
+const NOTICES: [(&str, bool, &str); 14] = [
+    ("SilentMessageToggle", false, "your messages ping again"),
+    ("SilentTyping", false, "others see when you type"),
+    ("NoReplyMention", false, "your replies ping again"),
+    (
+        "AnonymiseFileNames",
+        false,
+        "others see the names of your files",
+    ),
+    ("ClearUrls", false, "links you send keep their tracking"),
+    ("NoRPC", false, "apps on this PC can show in your status"),
+    ("NoTrack", false, "Discord gets its reports again"),
+    ("TextReplace", true, "it changes words in what you send"),
+    ("Translate", true, "it can translate what you send"),
+    ("FixEmbeds", true, "it changes links you send"),
+    ("GifNames", true, "it changes :name: in what you send"),
+    ("CustomCommands", true, "its commands send messages"),
+    ("KeywordNotify", true, "more messages ping you"),
+    ("MusicRichPresence", true, "others see what you listen to"),
+];
 const LOG: &str = "message-logger";
 const LOG_KEEPS: [&str; 10] = [
     "keepAcrossRestarts",
@@ -102,6 +125,8 @@ pub struct Themes {
 #[serde(default)]
 pub struct Saved {
     pub plumecord_settings: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub version: String,
     pub features: BTreeMap<String, bool>,
     pub settings: Settings,
@@ -151,12 +176,59 @@ impl Saved {
     pub fn turns_on(&self, toggle: &str) -> bool {
         self.features.get(toggle) == Some(&true)
     }
+
+    #[must_use]
+    pub fn on(&self) -> usize {
+        self.features.values().filter(|on| **on).count()
+    }
+
+    #[must_use]
+    pub fn open(mut self) -> Self {
+        for settings in self.settings.values_mut() {
+            settings.retain(|key, value| private(None, key, value).is_none());
+        }
+        for entries in self.lists.values_mut().filter_map(Value::as_array_mut) {
+            entries.retain(|entry| private_entry(entry).is_none());
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn over(mut self, older: Self, choices: &[u8]) -> Self {
+        let here = top(choices).remove("settings").unwrap_or_default();
+        for (id, on) in older.features {
+            self.features.entry(id).or_insert(on);
+        }
+        for (plugin, settings) in older.settings {
+            let hidden = |key: &str| {
+                here.get(&plugin)
+                    .is_some_and(|here| here.get(key).is_some())
+            };
+            match self.settings.get_mut(&plugin) {
+                None => {
+                    self.settings.insert(plugin, settings);
+                }
+                Some(now) => {
+                    for (key, value) in settings {
+                        if hidden(&key) {
+                            now.entry(key).or_insert(value);
+                        }
+                    }
+                }
+            }
+        }
+        for (list, entries) in older.lists {
+            self.lists.entry(list).or_insert(entries);
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Private {
     Key,
     Place,
+    Folder,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -169,7 +241,7 @@ impl LeftOut {
     const fn count(&mut self, private: Private) {
         match private {
             Private::Key => self.keys += 1,
-            Private::Place => self.places += 1,
+            Private::Place | Private::Folder => self.places += 1,
         }
     }
 }
@@ -183,6 +255,34 @@ fn lists_ids(text: &str) -> bool {
         c.is_whitespace() || matches!(c, '"' | ',' | ';' | '|' | '(' | ')' | '[' | ']')
     })
     .any(is_id)
+}
+
+fn is_share(text: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    [(r"\\\\", r"\\"), (r"\\", r"\")]
+        .iter()
+        .any(|(start, next)| {
+            text.strip_prefix(start)
+                .and_then(|rest| rest.split_once(next))
+                .is_some_and(|(server, share)| {
+                    !server.is_empty() && server.chars().all(word) && share.starts_with(word)
+                })
+        })
+}
+
+fn is_folder(text: &str) -> bool {
+    let drive = match text.as_bytes() {
+        [drive, b':', b'\\', ..] => drive.is_ascii_alphabetic(),
+        [drive, b':', b'/', next, ..] => {
+            drive.is_ascii_alphabetic() && next.is_ascii_alphanumeric()
+        }
+        _ => false,
+    };
+    drive
+        || is_share(text)
+        || ["/home/", "/Users/", "file:"]
+            .iter()
+            .any(|start| text.starts_with(start))
 }
 
 fn links(text: &str) -> impl Iterator<Item = &str> {
@@ -199,7 +299,10 @@ fn private(kind: Option<&SettingKind>, key: &str, value: &Value) -> Option<Priva
     {
         return Some(Private::Key);
     }
-    lists_ids(text).then_some(Private::Place)
+    if lists_ids(text) {
+        return Some(Private::Place);
+    }
+    links(text).any(is_folder).then_some(Private::Folder)
 }
 
 fn private_entry(entry: &Value) -> Option<Private> {
@@ -328,11 +431,12 @@ pub fn save(
             let Some(value) = now.setting(plugin, key) else {
                 continue;
             };
-            match private(kind.as_ref(), key, value) {
-                Some(private) => left_out.count(private),
-                None => {
-                    entry.insert(key.clone(), value.clone());
-                }
+            let hidden = private(kind.as_ref(), key, value);
+            if let Some(private) = hidden {
+                left_out.count(private);
+            }
+            if matches!(hidden, None | Some(Private::Folder)) {
+                entry.insert(key.clone(), value.clone());
             }
         }
     }
@@ -352,6 +456,7 @@ pub fn save(
     }
     let saved = Saved {
         plumecord_settings: FORMAT,
+        name: String::new(),
         version: version.to_owned(),
         features: now
             .rows
@@ -380,6 +485,37 @@ impl Loading {
     #[must_use]
     pub fn leaves_some(&self) -> bool {
         self.report.iter().any(|section| section.title == LEFT)
+    }
+
+    #[must_use]
+    pub fn turned(&self) -> (usize, usize) {
+        let on = self.changes.iter().filter(|change| change.on).count();
+        (on + self.confirm.len(), self.changes.len() - on)
+    }
+
+    #[must_use]
+    pub fn ours(mut self) -> Self {
+        self.changes.append(&mut self.confirm);
+        let asked = self
+            .report
+            .iter()
+            .position(|section| section.title == ASKED)
+            .map(|at| self.report.remove(at));
+        if let Some(asked) = asked {
+            match self.report.iter_mut().find(|section| section.title == ON) {
+                Some(on) => on.lines.extend(asked.lines),
+                None => self.report.insert(
+                    0,
+                    Section {
+                        title: ON,
+                        note: None,
+                        lines: asked.lines,
+                    },
+                ),
+            }
+        }
+        self.report.retain(|section| section.title != TEXTS);
+        self
     }
 
     #[must_use]
@@ -469,6 +605,9 @@ pub fn load(
     );
     for (row, module) in &now.rows {
         let Some(wanted) = saved.features.get(&row.id).copied() else {
+            if usable(row) && row.enabled {
+                left.push(row.title.clone());
+            }
             continue;
         };
         if !usable(row) {
@@ -533,8 +672,11 @@ pub fn load(
         for (key, kind) in kinds {
             let before = now.setting(plugin, key);
             let kind = kind.as_ref();
-            if before.is_some_and(|value| private(kind, key, value).is_some()) {
-                chosen.remove(key);
+            let hidden = before.and_then(|value| private(kind, key, value));
+            if hidden.is_some_and(|hidden| hidden != Private::Folder || !chosen.contains_key(key)) {
+                if chosen.remove(key).is_some() {
+                    left.push(format!("{name}, a setting that holds an ID or a key"));
+                }
                 continue;
             }
             if before.and_then(|value| same(value, kind)).as_ref() != chosen.get(key) {
@@ -570,6 +712,10 @@ pub fn load(
     for list in LISTS {
         let id = list.id();
         let Some(value) = saved.lists.get(&id) else {
+            let here = lists.get(&id).and_then(|here| list.entries(here));
+            if here.is_some_and(|here| !here.is_empty()) {
+                left.push(list.title.to_owned());
+            }
             continue;
         };
         let Some(entries) = list.entries(value) else {
@@ -596,23 +742,40 @@ pub fn load(
                 .filter_map(readable)
                 .map(|text| format!("{}: {text}", list.title)),
         );
-        replaced.push(counted(list.title, after.len(), "entry", "entries"));
+        replaced.push(if after.is_empty() {
+            format!("{}, none are left", list.title)
+        } else {
+            counted(list.title, after.len(), "entry", "entries")
+        });
         loading.lists.insert(id, Value::Array(after));
     }
+    let noticed = loading
+        .changes
+        .iter()
+        .chain(&loading.confirm)
+        .filter_map(|change| {
+            let (_, on, what) = NOTICES
+                .iter()
+                .find(|(id, on, _)| *id == change.toggle.as_str() && *on == change.on)?;
+            let turns = if *on { "on" } else { "off" };
+            Some(format!("{} turns {turns}, {what}", change.title))
+        })
+        .collect();
     let section = |title, note, lines| Section { title, note, lines };
     loading.report = [
+        section(NOTICED, None, noticed),
         section("Can't be undone", None, lost),
         section(
-            "Needs your confirmation",
+            ASKED,
             Some("Plumecord asks about each one before it turns on"),
             asked,
         ),
-        section("Turned on", None, on),
+        section(ON, None, on),
         section("Turned off", None, off),
         section("Settings that change", None, changed),
         section("Lists that are replaced", None, replaced),
         section(
-            "Texts and addresses in this file",
+            TEXTS,
             Some("They can end up in what you send or decide which website opens"),
             texts,
         ),

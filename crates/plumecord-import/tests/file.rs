@@ -408,3 +408,41 @@ fn keywords_the_feature_can_not_read_never_replace_the_ones_here() {
         assert_eq!(section(&loading, "Left as they are"), ["Keywords"], "{key}");
     }
 }
+
+#[test]
+fn a_folder_of_this_pc_stays_out_and_an_old_file_with_one_still_loads() {
+    let mut pc = Pc::used();
+    pc.choices["settings"]["words"] = json!({ "server": "C:\\Users\\Anna\\words" });
+    let (mut saved, left_out) = pc.save();
+    assert_eq!(left_out, LeftOut { keys: 0, places: 1 });
+    let file = String::from_utf8(saved.clone().open().json()).unwrap();
+    assert!(!file.contains("Anna"));
+    saved
+        .settings
+        .entry("words".to_owned())
+        .or_default()
+        .insert("server".to_owned(), json!("D:\\words"));
+    let written = pc.written(&pc.load(&saved), &[]);
+    assert_eq!(written["settings"]["words"]["server"], "D:\\words");
+}
+
+#[test]
+fn a_rule_with_an_id_costs_no_other_config_its_rules() {
+    let with_id = "https://words.example/ 123456789012345678";
+    let mut pc = Pc::used();
+    let theirs = pc.save().0;
+    pc.choices["settings"]["words"]["server"] = json!(with_id);
+    let mine = pc.save().0;
+    let round = |pc: &mut Pc, to: &Saved, name: &str| {
+        let loading = pc.load(to);
+        pc.choices = pc.written(&loading, &[]);
+        assert_eq!(pc.choices["settings"]["words"]["server"], with_id, "{name}");
+        pc.save()
+            .0
+            .over(to.clone(), pc.choices.to_string().as_bytes())
+    };
+    let theirs_after = round(&mut pc, &theirs, "there");
+    assert_eq!(theirs_after.settings, theirs.settings);
+    let mine_after = round(&mut pc, &mine, "and back");
+    assert_eq!(mine_after.settings, mine.settings);
+}
